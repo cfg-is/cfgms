@@ -10,11 +10,11 @@ allowed-tools: Bash, Read, Grep, Glob
 
 You review every OPEN epic and decide one of three outcomes per epic:
 
-1. **CLOSE** — sub-tasks all done, AC verification passes on `origin/develop`
+1. **CLOSE** — sub-tasks all done, AC verification passes on `origin/main`
 2. **FLAG + REMEDIATE** — sub-tasks all done, but AC verification fails → write a remediation body for `techlead`
 3. **KEEP OPEN (no-op)** — sub-tasks still in progress, or epic not yet decomposed
 
-Always verify against `origin/develop`, never your local checkout (memory `feedback_verify_against_origin_develop.md`).
+Always verify against `origin/main`, never your local checkout (memory `feedback_verify_against_origin_develop.md`).
 
 ## Inputs
 
@@ -25,7 +25,7 @@ Always verify against `origin/develop`, never your local checkout (memory `feedb
 ## Phase 1: Discover
 
 ```bash
-git fetch origin develop --quiet
+git fetch origin main --quiet
 gh issue list --repo cfg-is/cfgms --label "epic" --state open \
   --json number,title,id,body --limit 100
 ```
@@ -72,7 +72,7 @@ For each epic:
 Read the epic body. Extract 2-4 verifiable claims from its Acceptance Criteria / Success Criteria / Goal sections. Prefer claims most central to the epic's stated outcome.
 
 Verifiable claim types:
-- file paths exist on origin/develop (`pkg/foo/bar.go`)
+- file paths exist on origin/main (`pkg/foo/bar.go`)
 - exported function / type / method names (`Manager.Install`, `CertificateTypeServer`)
 - test names (`TestControllerRestart`, `TestDriftAutoCorrection`)
 - CLI subcommands (`cfg steward run-script`)
@@ -80,23 +80,23 @@ Verifiable claim types:
 - doc file content (`docs/legal/CLA.md` contains "Version 2.0")
 - negative claims (e.g. *"zero hits for `import ... steward/config`"* — these are the highest-signal because they catch incomplete removals)
 
-For each claim, verify on origin/develop:
+For each claim, verify on origin/main:
 
 ```bash
 # File existence
-git cat-file -e "origin/develop:pkg/foo/bar.go" 2>/dev/null && echo PRESENT || echo MISSING
+git cat-file -e "origin/main:pkg/foo/bar.go" 2>/dev/null && echo PRESENT || echo MISSING
 
 # Function / type / symbol presence
-git grep -nE 'func \(.*\) Install\b' origin/develop -- 'pkg/cert/'
+git grep -nE 'func \(.*\) Install\b' origin/main -- 'pkg/cert/'
 
 # Test name
-git grep -nE 'func TestControllerRestart\b' origin/develop -- 'test/e2e/fleet/'
+git grep -nE 'func TestControllerRestart\b' origin/main -- 'test/e2e/fleet/'
 
 # CLI subcommand
-git grep -nE '"run-script"' origin/develop -- 'cmd/cfg/'
+git grep -nE '"run-script"' origin/main -- 'cmd/cfg/'
 
 # Negative claim — hits should be zero
-git grep -l 'features/steward/config' origin/develop -- 'features/controller/' || echo NONE
+git grep -l 'features/steward/config' origin/main -- 'features/controller/' || echo NONE
 ```
 
 Verdict:
@@ -115,7 +115,7 @@ Compose a closeout comment that maps each AC to its delivering sub-issue + PR + 
 cat > /tmp/epic-closeout-<N>.md <<'EOF'
 ## Epic closeout — <YYYY-MM-DD>
 
-All <N> sub-issues closed; AC verification PASSED on `origin/develop`.
+All <N> sub-issues closed; AC verification PASSED on `origin/main`.
 
 **Delivery map:**
 
@@ -154,7 +154,7 @@ work=$(mktemp -d)
 cat > "$work/epic-acfail-<N>.md" <<'EOF'
 ## Epic AC verification FAIL — <YYYY-MM-DD>
 
-All <N> sub-issues are closed, but the following claim(s) from the epic body could not be verified on `origin/develop`:
+All <N> sub-issues are closed, but the following claim(s) from the epic body could not be verified on `origin/main`:
 
 - **<claim 1>** — <why: grep returned X matches expected zero / file missing / function not present>
   ```
@@ -188,8 +188,8 @@ None
 - `<path the fix edits>` — <what changes>
 
 ## Acceptance Criteria
-- [ ] <claim 1> satisfied on origin/develop (verifiable via `<command>`)
-- [ ] <claim 2> satisfied on origin/develop (verifiable via `<command>`)
+- [ ] <claim 1> satisfied on origin/main (verifiable via `<command>`)
+- [ ] <claim 2> satisfied on origin/main (verifiable via `<command>`)
 EOF
 ```
 
@@ -219,7 +219,7 @@ Then `Bodies for techlead:` with one line per body: path, kind, title.
 
 ## Conventions
 
-- `git fetch origin develop` is mandatory before any AC verification. The skill is designed for long-running sessions where the local checkout drifts behind develop.
+- `git fetch origin main` is mandatory before any AC verification. The skill is designed for long-running sessions where the local checkout drifts behind main.
 - AC spot-check uses 2-4 claims chosen for signal, not coverage. Per-sub-issue exhaustive verification is the acceptance-checker agent's job, not this skill's.
 - Closeout comments must cross-link follow-up work that landed in *other* epics — readers should never have to guess whether a deferred concern was tracked forward.
 - Maximum one remediation body per epic per run. Multi-claim failures get one body listing all claims.

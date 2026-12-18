@@ -22,7 +22,7 @@ allowed-tools:
   - "Bash(gh release list --repo *)"
   - "Bash(gh issue view --repo cfg-is/cfgms *)"
   - "Bash(gh run list --repo cfg-is/cfgms *)"
-  - "Bash(git cat-file -p origin/develop:*)"
+  - "Bash(git cat-file -p origin/main:*)"
 ---
 
 # Refresh-Pins Skill

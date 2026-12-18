@@ -20,7 +20,7 @@ owners and known consumers when necessary.
 
 Run `./.claude/tooling/scripts/pr-review-helper.sh doc-scan` for artifact triage. Its
 filename/story-marker hits are candidates, not deletion instructions; `(none)`
-is not a review verdict. The helper compares local `develop...HEAD`, so reconcile
+is not a review verdict. The helper compares local `main...HEAD`, so reconcile
 its output with the actual PR refs when that local branch is stale or the PR
 uses another base. Do not inspect only helper hits.
 

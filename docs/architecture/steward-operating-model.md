@@ -295,6 +295,35 @@ The `drift_mode` field in the controller-delivered cfg selects how the steward r
 
 Controller-side logging captures both the drift event and convergence result regardless of mode, enabling flapping detection (a future enhancement) without wire-protocol changes.
 
+### Launcher Placement (Epic #6896, ADR-013 Amendment 1)
+
+The launcher (`cfgms-steward-launcher`) is the process the OS service runs; it starts, swaps and rolls back the steward. It is its own signed artifact kind, rolled out apart from the steward binary. The steward places a new launcher itself; nothing is asked of the running launcher.
+
+**Declaration.** `steward.upgrade.desired_launcher_version` names the launcher a steward should run. It is steward config and follows config inheritance like other steward config. `steward.upgrade.allow_launcher_downgrade` is the launcher's own downgrade authorization and comes from the same config level as the version; the steward binary's `allow_downgrade` does not apply to launchers. Both come from controller-delivered config only: a value in a local config file is cleared on load.
+
+**When the steward acts.** On config arrival (in the background, so the apply neither waits for nor fails because of the launcher) and on each convergence tick. It does nothing when:
+
+- the declaration is empty or not a semantic version;
+- the steward is not launcher-managed (not started by the launcher) or already runs the declared version;
+- a steward binary download, swap or restart-after-swap is in progress, or a launcher change is pending (its guard owns it);
+- its last change committed the declared version and those bytes are still at the fixed path;
+- its last change to the declared version rolled back, until the steward has seen the declaration change (another version or none) and name that version again;
+- the declared version is older than the running launcher and `allow_launcher_downgrade` is not set.
+
+A failed download or placement is logged and tried again on the next tick. Steward binary upgrades likewise wait while a launcher placement runs or a change is pending.
+
+**Fetch and verify.** The steward downloads the declared launcher from the steward-authenticated route and verifies the publisher signature over `cfgms-launcher-v1|content_hash|version|platform|arch` with the publisher key built into the steward, before it places anything. A steward whose launcher predates version reporting has no running version to compare, so it takes any approved declared version.
+
+**Placement.** The verified launcher is staged under `launchers/<version>/` in the launcher root, and a copy of the running launcher is kept as `launchers/previous/`. The steward writes `launchers/pending.json`, re-checks the SHA-256, then renames the new launcher onto the fixed launcher path. On Windows the running launcher is first renamed aside, because a running executable cannot be overwritten.
+
+**Guard.** A guard runs outside the service, so it survives the service restart: the steward binary from its versioned path, run as `cfgms-steward launcher-guard`. It restarts the service and waits for a commit marker that the new launcher writes once the steward under it has stayed up past the startup window. If no marker comes in time, it puts `launchers/previous/` back at the fixed path and restarts the service. The mechanism is a fixed, declared OS facility: a systemd unit on Linux, a LaunchDaemon on macOS and a scheduled task running as SYSTEM on Windows. The registration stays while the change is pending, so a reboot does not leave a launcher that cannot start in place, and the guard removes it when the change commits or rolls back. Timeouts, directory trust checks and the per-OS registration are in [How a steward replaces its launcher](../deployment/fleet-upgrades.md#how-a-steward-replaces-its-launcher).
+
+**Older stewards.** A steward built before launcher artifacts decodes the delivered config and copies only the fields it knows, so it ignores the launcher fields and places nothing. It gets a steward upgrade through the existing channel first; the upgraded steward then places the launcher on its next config arrival or tick (ADR-013 Amendment 1, point 5).
+
+**Reporting.** The steward adds `steward.launcher.version` and `steward.launcher.sha256` to its local DNA attribute map and sends the launcher version, the launcher's SHA-256 and the state (`pending`, `committed` or `rolled_back`) and target version of the most recent change in each heartbeat. A steward that is not launcher-managed reports none of them. No DNA fragment carries them. `cfg steward status` and the web fleet view show them.
+
+See [Fleet Upgrades: Launchers](../deployment/fleet-upgrades.md#launchers) for the operator procedure and [ADR-013 Amendment 1](decisions/013-steward-controller-trust-and-distribution.md#amendment-1-2026-12-11-the-launcher-is-its-own-signed-artifact) for the decision.
+
 ## Modules
 
 Modules are the code packages that manage resources. Each resource block in the cfg references a module by name and provides module-specific configuration.
@@ -640,6 +669,7 @@ When connected to a controller, the steward also reports upstream:
 | Report | Timing | Content |
 |--------|--------|---------|
 | **Heartbeat** | Periodic (20 s base ± up to 10 s uniform jitter per tick; effective interval always in [20 s, 30 s)) | Health status, uptime |
+| **Launcher identity** | With each heartbeat, when launcher-managed | Launcher version, launcher SHA-256, state and target version of the most recent launcher change (see [Launcher Placement](#launcher-placement-epic-6896-adr-013-amendment-1)) |
 | **Convergence result** | After each convergence run | Per-resource compliance status, changes made, errors |
 | **DNA hash** | With each heartbeat | Hash of current DNA (control plane) |
 | **DNA delta** | As changes detected | Changed attributes only (control plane) |
@@ -1547,6 +1577,7 @@ file content or token.
 | The steward runs under a non-default account that lacks rights the default account has | Runs, reports the missing rights and never claims compliance it cannot establish | `account.insufficient_rights` (component `run_account`; status `degraded`) | Run the steward as SYSTEM or root, or grant the listed rights |
 | The Windows service exits with a failure | The service manager restarts it; see [Windows Service Recovery](#windows-service-recovery-and-launcher-backoff) | None; the controller sees a heartbeat gap | None |
 | The launcher cannot start or keep the steward running | It never exits on a fault: it logs to stderr, backs off and retries | None; the controller sees a heartbeat gap | Fix the named fault (missing binary, unreadable version state) |
+| A newly placed launcher does not start or does not commit within the guard's wait | The guard puts `launchers/previous/` back at the fixed path and restarts the service; the steward does not place that version again until the declaration changes. See [Launcher Placement](#launcher-placement-epic-6896-adr-013-amendment-1) | The heartbeat reports launcher change state `rolled_back` and the target version | Fix or replace the launcher, then declare it again (halt the rollout, then roll it out again) |
 
 ### Tamper Alarm and the Latch
 

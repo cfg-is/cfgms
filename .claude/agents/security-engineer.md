@@ -63,12 +63,12 @@ alert counts directly.
 fix removes it, or (b) a **human** dismisses the alert in GitHub with a
 documented reason. A false-positive you're confident in still blocks: post the
 `likely-false-positive` analysis and escalate to the founder for the dismissal
-call. `CodeQL` is a required check on `develop`, so an open finding hard-blocks
+call. `CodeQL` is a required check on `main`, so an open finding hard-blocks
 merge regardless. Never dismiss out of hand.
 
 ## Manual Code Review
 
-Get changed files with `git diff --name-only develop...HEAD`, then review for:
+Get changed files with `git diff --name-only main...HEAD`, then review for:
 
 ### BLOCKING Issues (Must Fix Before Merge)
 
