@@ -47,7 +47,11 @@ type launcherFixture struct {
 
 func newLauncherFixture(t *testing.T) *launcherFixture {
 	t.Helper()
-	f := newApproveFixture(t)
+	return launcherFixtureOn(newApproveFixture(t))
+}
+
+// launcherFixtureOn registers the launcher routes on f's router.
+func launcherFixtureOn(f *approveFixture) *launcherFixture {
 	registerLauncherRoutes(f.srv, f.router.PathPrefix("/api/v1").Subrouter())
 	return &launcherFixture{approveFixture: f}
 }
