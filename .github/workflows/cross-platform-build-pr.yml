@@ -524,14 +524,18 @@ jobs:
       run: |
         floor=$(awk '$1 == "floor:" {print $2}' test/compat/steward-support.yaml)
         git fetch --no-tags --depth=1 origin "+refs/tags/${floor}:refs/tags/${floor}"
-        src="$RUNNER_TEMP/floor-src"
-        mkdir -p "$src" "$RUNNER_TEMP/floor"
-        git -c core.autocrlf=false archive --format=tar "refs/tags/${floor}" | tar -x -C "$src"
+        # Git Bash's tar cannot open a Windows path (D:\...): use POSIX paths in
+        # bash and hand go a Windows path for its output.
+        ws=$(pwd)
+        tmp=$(cygpath -u "$RUNNER_TEMP")
+        src="$tmp/floor-src"
+        mkdir -p "$src" "$tmp/floor"
+        git -c core.autocrlf=false archive --format=tar "refs/tags/${floor}" | (cd "$src" && tar -x)
         # The tag pins other module versions than the cached ones: fetch them with retries.
-        (cd "$src" && GOWORK=off bash "$GITHUB_WORKSPACE/scripts/go-fetch-retry.sh" mod download)
+        (cd "$src" && GOWORK=off bash "$ws/scripts/go-fetch-retry.sh" mod download)
         (cd "$src" && GOWORK=off go build -buildvcs=false \
           -ldflags "-X github.com/cfgis/cfgms/pkg/version.Version=${floor}" \
-          -o "$RUNNER_TEMP/floor/cfgms-steward-launcher.exe" ./cmd/cfgms-steward-launcher)
+          -o "$(cygpath -w "$tmp/floor/cfgms-steward-launcher.exe")" ./cmd/cfgms-steward-launcher)
         rm -rf "$src"
 
     - name: Run features/steward (no -race)

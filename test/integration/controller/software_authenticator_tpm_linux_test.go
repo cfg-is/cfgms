@@ -97,8 +97,8 @@ func (e *swaEnv) newTPMKey() swaTPMKey {
 
 func (k *swaTPMKeyImpl) authenticator() *softauthn.Authenticator { return k.auth }
 
-func (k *swaTPMKeyImpl) enrollmentRequest(account string) (string, error) {
-	text, _, err := softauthn.NewEnrollmentRequest(k.signer, swaRPID, account, k.credID)
+func (k *swaTPMKeyImpl) enrollmentRequest(account string, scope softauthn.EnrollmentScope) (string, error) {
+	text, _, err := softauthn.NewEnrollmentRequest(k.signer, swaRPID, account, scope, k.credID)
 	return text, err
 }
 

@@ -855,7 +855,6 @@ func TestWebAuthnCluster_SuccessInEarlierWindowDoesNotOffsetLaterWindow(t *testi
 	const limit = 3
 	for _, s := range []*Server{a, b} {
 		s.passkeyLoginSessionClientCap = limit
-		s.passkeyLoginBeginWindowOverride = time.Second
 	}
 	client := loginTestClientKey(a)
 
@@ -868,7 +867,14 @@ func TestWebAuthnCluster_SuccessInEarlierWindowDoesNotOffsetLaterWindow(t *testi
 	require.Equal(t, passkeyLoginStored, res)
 	require.Equal(t, late.beginWindowID, same.beginWindowID, "one window, one identity")
 
-	time.Sleep(a.passkeyLoginBeginWindowDuration() + 200*time.Millisecond)
+	// Move both nodes one full begin window ahead without waiting: each gets a view of
+	// the shared counters whose clock reads one window later, so window 1 has elapsed for
+	// them. The window is the default one, so no later step can roll it over by being
+	// slow. Only the counters are shifted; the ceremonies stay in the nonce store on the
+	// real clock, so w-late is still finishable.
+	ahead := pkgtesting.NewTestRateCounterStoreNodeView(f.counters, a.passkeyLoginBeginWindowDuration())
+	a.SetRateCounterStore(ahead)
+	b.SetRateCounterStore(ahead)
 
 	// Window 2: three abandoned begins fill the cap.
 	var windowTwo *passkeyLoginSession

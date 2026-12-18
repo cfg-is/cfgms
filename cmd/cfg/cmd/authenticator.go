@@ -475,7 +475,7 @@ func printAuthenticatorCreated(out io.Writer, rec *authenticatorRecord, fellBack
 		_, _ = fmt.Fprintln(out, "No platform key provider is available; the key is kept in the encrypted credential store instead.")
 	}
 	_, _ = fmt.Fprintf(out, "Authenticator %q created (not yet registered with a controller)\n", s.Name)
-	_, _ = fmt.Fprintf(out, "Next:          cfg authenticator request %s --account <username>, then have an administrator approve it\n", s.Name)
+	_, _ = fmt.Fprintf(out, "Next:          cfg authenticator request %s --account <username> --tenant-id <tenant>, then have an administrator approve it\n", s.Name)
 	_, _ = fmt.Fprintf(out, "RP ID:         %s\n", s.RPID)
 	_, _ = fmt.Fprintf(out, "Origin:        %s\n", s.Origin)
 	_, _ = fmt.Fprintf(out, "Credential ID: %s\n", s.CredentialID)

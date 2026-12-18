@@ -94,9 +94,15 @@ pass the enrollment request the agent built with 'cfg authenticator request'
 (--enrollment-request <text>, or --enrollment-request-file <path>, "-" for
 standard input). No link is minted: the request's public key is approved for the
 account, and the agent registers it with 'cfg authenticator enroll'. The request
-names the account, so --username may be omitted; if given it must match. The
-key fingerprint is printed before anything is sent: compare it with the one the
-agent operator sees, over a channel other than the one that carried the request.
+names the account and its tenant (or root scope), so --username and --tenant-id
+(or --root-scope) may be omitted; if given they must match, and a value that does
+not is refused before anything is sent. The controller refuses to approve the
+request for an account in any other tenant (ENROLLMENT_REQUEST_WRONG_TENANT). A
+request made by an older cfg names no tenant and is refused
+(ENROLLMENT_REQUEST_VERSION): the agent makes a new one. The key fingerprint and
+the request's tenant are printed before anything is sent: compare the
+fingerprint with the one the agent operator sees, over a channel other than the
+one that carried the request.
 --reset-credentials, allowed only with a request, re-approves a key for an
 existing agent account: the request must come from a new authenticator (a request
 for a credential the account holds is refused with
@@ -129,7 +135,7 @@ Examples:
   cfg account create --username alice --tenant-id acme-corp
   cfg account create --username alice --root-scope
   cfg account create --username alice --permission account:list --permission account:get
-  cfg account create --enrollment-request-file ./agent-1.request --tenant-id acme-corp
+  cfg account create --enrollment-request-file ./agent-1.request
   cfg account create --username agent-1-acme --enrollment-request "$REQUEST" --reset-credentials
   cfg account create --username agent-1-acme --tenant-id acme-corp --enroll-authenticator agent-1`,
 	RunE: runAccountCreate,
@@ -276,8 +282,8 @@ func init() {
 
 	// create flags
 	accountCreateCmd.Flags().StringVar(&accountUsername, "username", "", "Account username (required unless an enrollment request names it)")
-	accountCreateCmd.Flags().StringVar(&accountTenantID, "tenant-id", "", "Tenant ID for the new account")
-	accountCreateCmd.Flags().BoolVar(&accountRootScope, "root-scope", false, "Grant cross-tenant root scope (mutually exclusive with --tenant-id)")
+	accountCreateCmd.Flags().StringVar(&accountTenantID, "tenant-id", "", "Tenant ID for the new account (taken from an enrollment request when omitted)")
+	accountCreateCmd.Flags().BoolVar(&accountRootScope, "root-scope", false, "Grant cross-tenant root scope (mutually exclusive with --tenant-id; taken from an enrollment request when omitted)")
 	accountCreateCmd.Flags().StringArrayVar(&accountPermissions, "permission", nil, "Permission to grant (repeatable)")
 	accountCreateCmd.Flags().BoolVar(&accountJSONOutput, "json", false, "Emit JSON output")
 	accountCreateCmd.Flags().StringVar(&accountEnrollmentRequest, "enrollment-request", "", "Enrollment request text from 'cfg authenticator request' (approves its key; mints no link)")
@@ -486,6 +492,11 @@ func (c *APIClient) AccountCreateStatus(ctx context.Context, req *apiAccountCrea
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+		if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusConflict {
+			if err := enrollmentRequestRefusal(peekAPIErrorCode(resp)); err != nil {
+				return nil, resp.StatusCode, err
+			}
+		}
 		return nil, resp.StatusCode, c.parseError(resp)
 	}
 
@@ -500,6 +511,36 @@ func (c *APIClient) AccountCreateStatus(ctx context.Context, req *apiAccountCrea
 		return nil, resp.StatusCode, fmt.Errorf("failed to decode account data: %w", err)
 	}
 	return &result, resp.StatusCode, nil
+}
+
+// The controller's codes for an enrollment request it refuses because of its tenant
+// binding (features/controller/api/enroll_key.go): 400 for the first two, 409 for a
+// write that would also move the account.
+const (
+	codeEnrollmentRequestWrongTenant = "ENROLLMENT_REQUEST_WRONG_TENANT"
+	codeEnrollmentRequestVersion     = "ENROLLMENT_REQUEST_VERSION"
+	codeEnrollmentRequestScopeChange = "ENROLLMENT_REQUEST_SCOPE_CHANGE"
+)
+
+// enrollmentRequestRefusal explains the controller's refusal of an enrollment request
+// for its tenant binding, or returns nil for any other code. Nothing was written.
+func enrollmentRequestRefusal(code string) error {
+	switch code {
+	case codeEnrollmentRequestWrongTenant:
+		return fmt.Errorf("the controller refused the enrollment request (%s): it was made for an account in a "+
+			"different tenant (or scope) than this account's, and the controller approves it only for an account in "+
+			"the tenant it names; nothing was changed", code)
+	case codeEnrollmentRequestVersion:
+		return fmt.Errorf("the controller refused the enrollment request (%s): it was made by an older cfg and names no "+
+			"tenant; on the agent host make a new request with a current cfg ('cfg authenticator request <name> "+
+			"--account <username> --tenant-id <tenant>'); nothing was changed", code)
+	case codeEnrollmentRequestScopeChange:
+		return fmt.Errorf("the controller refused the enrollment request (%s): this command would also move the "+
+			"account to another tenant or scope, and a key is never approved in the write that moves the account; "+
+			"leave out --tenant-id and --root-scope to keep the account where it is, or move the account first; "+
+			"nothing was changed", code)
+	}
+	return nil
 }
 
 // errAccountNotFound is the error AccountGet wraps when the controller answers 404.
@@ -703,7 +744,8 @@ func enrollmentRequestRequiredError(username string) error {
 		"are not reset with an enrollment link (%s). Re-key it instead:\n"+
 		"  1. On the agent host, make a new authenticator and its request:\n"+
 		"       cfg authenticator create <new-name> --url <controller-url> --ca-cert <controller-ca.pem>\n"+
-		"       cfg authenticator request <new-name> --account %s --output <file>\n"+
+		"       cfg authenticator request <new-name> --account %s --tenant-id <its tenant> --output <file>\n"+
+		"       (--root-scope instead of --tenant-id for a root agent account)\n"+
 		"  2. Approve the request, which removes the account's passkeys (presence tap):\n"+
 		"       cfg account create --username %s --enrollment-request-file <file> --reset-credentials\n"+
 		"  3. A root-scope operator sets the software-authenticator flag again; the reset clears it (presence tap):\n"+
@@ -845,10 +887,14 @@ func buildAccountCreateRequest(cmd *cobra.Command) (*apiAccountCreateRequest, *a
 	if accountRootScope && accountTenantID != "" {
 		return nil, nil, fmt.Errorf("--root-scope and --tenant-id are mutually exclusive")
 	}
+	tenantID, rootScope, err := resolveAccountCreateScope(enroll)
+	if err != nil {
+		return nil, nil, err
+	}
 	req := &apiAccountCreateRequest{
 		Username:    username,
-		TenantID:    accountTenantID,
-		RootScope:   accountRootScope,
+		TenantID:    tenantID,
+		RootScope:   rootScope,
 		Permissions: accountPermissions,
 	}
 	if enroll != nil {
@@ -878,10 +924,36 @@ func resolveAccountCreateUsername(enroll *accountEnrollment) (string, error) {
 	return username, nil
 }
 
-// announceEnrollmentRequest shows the fingerprint of the key about to be approved. It
-// runs before the request is sent, so the fingerprint can be compared with the agent
-// operator's before the administrator's presence tap approves the key. It is on stderr
-// in --json mode so stdout stays one JSON document. It does nothing without a request.
+// resolveAccountCreateScope returns the scope of the account to create: --tenant-id or
+// --root-scope, or the tenant (or root scope) the enrollment request names. A flag that
+// differs from the request's is refused, so a request made for one tenant is never sent
+// for another; the controller refuses such a request too (ENROLLMENT_REQUEST_WRONG_TENANT).
+func resolveAccountCreateScope(enroll *accountEnrollment) (tenantID string, rootScope bool, err error) {
+	if enroll == nil {
+		return accountTenantID, accountRootScope, nil
+	}
+	want := enroll.parsed.Scope()
+	switch {
+	case !accountRootScope && accountTenantID == "":
+		return want.TenantID, want.RootScope, nil
+	case accountRootScope && !want.RootScope:
+		return "", false, fmt.Errorf("--root-scope was given, but the enrollment request was made for an account in "+
+			"tenant %q; nothing was sent", logging.SanitizeLogValue(want.TenantID))
+	case accountTenantID != "" && want.RootScope:
+		return "", false, fmt.Errorf("--tenant-id %q was given, but the enrollment request was made for a root-scope "+
+			"account; nothing was sent", logging.SanitizeLogValue(accountTenantID))
+	case accountTenantID != "" && accountTenantID != want.TenantID:
+		return "", false, fmt.Errorf("--tenant-id %q is not the tenant the enrollment request was made for (%q); "+
+			"nothing was sent", logging.SanitizeLogValue(accountTenantID), logging.SanitizeLogValue(want.TenantID))
+	}
+	return accountTenantID, accountRootScope, nil
+}
+
+// announceEnrollmentRequest shows the fingerprint of the key about to be approved and
+// the tenant the request names. It runs before the request is sent, so the fingerprint
+// can be compared with the agent operator's before the administrator's presence tap
+// approves the key. It is on stderr in --json mode so stdout stays one JSON document.
+// It does nothing without a request.
 func announceEnrollmentRequest(cmd *cobra.Command, enroll *accountEnrollment, username string) {
 	if enroll == nil {
 		return
@@ -890,9 +962,10 @@ func announceEnrollmentRequest(cmd *cobra.Command, enroll *accountEnrollment, us
 	if accountJSONOutput {
 		notice = cmd.ErrOrStderr()
 	}
-	_, _ = fmt.Fprintf(notice, "Enrollment request for account %s, key fingerprint: %s\n"+
+	_, _ = fmt.Fprintf(notice, "Enrollment request for account %s in %s, key fingerprint: %s\n"+
 		"Compare it with the fingerprint the agent operator sees before approving.\n",
-		logging.SanitizeLogValue(username), enroll.parsed.Fingerprint)
+		logging.SanitizeLogValue(username), logging.SanitizeLogValue(enrollScopeWhere(enroll.parsed.Scope())),
+		enroll.parsed.Fingerprint)
 }
 
 // accountEnrollment is a parsed enrollment request and the text that was parsed.
@@ -923,6 +996,11 @@ func readAccountEnrollmentRequest(cmd *cobra.Command) (*accountEnrollment, error
 		return nil, fmt.Errorf("the enrollment request is longer than %d bytes", maxEnrollmentRequestInput)
 	}
 	parsed, err := softauthn.ParseEnrollmentRequest(text)
+	if errors.Is(err, softauthn.ErrEnrollmentRequestVersion) {
+		return nil, errors.New("the enrollment request was made by an older cfg and names no tenant, so the controller " +
+			"refuses it; on the agent host make a new request with a current cfg ('cfg authenticator request <name> " +
+			"--account <username> --tenant-id <tenant>'); nothing was sent")
+	}
 	if err != nil {
 		return nil, fmt.Errorf("the enrollment request is not valid: it must be the %s... text that "+
 			"'cfg authenticator request' printed, complete and unchanged; nothing was sent", softauthn.EnrollmentRequestPrefix)

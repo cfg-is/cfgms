@@ -42,6 +42,12 @@ import (
 // testEnrollAccount is the account the enrollment tests approve a key for.
 const testEnrollAccount = "agent-1-acme"
 
+// testEnrollTenant is the tenant the enrollment tests build their requests for.
+const testEnrollTenant = "acme-corp"
+
+// testEnrollScope is the tenant binding of a request for testEnrollTenant.
+var testEnrollScope = softauthn.EnrollmentScope{TenantID: testEnrollTenant}
+
 // enrollTestServer is a TLS test server for the approved-key enrollment routes. It runs
 // the real go-webauthn registration verification and applies the checks of the
 // controller's routes (features/controller/api/enroll_key.go): the three enrollment
@@ -75,12 +81,17 @@ type enrollTestServer struct {
 	// tpm, when set, makes the begin route behave as the controller does for a
 	// TPM-aware begin (see tpmPolicy); nil leaves begin as it always was.
 	tpm *tpmPolicy
+	// reportScope, when set, is the tenant binding begin reports instead of the
+	// approval's; omitScope makes begin report none.
+	reportScope *softauthn.EnrollmentScope
+	omitScope   bool
 }
 
-// testApproval is an approved enrollment key: the account, the credential ID and the
-// fingerprint of the public key.
+// testApproval is an approved enrollment key: the account, its tenant binding, the
+// credential ID and the fingerprint of the public key.
 type testApproval struct {
 	account     string
+	scope       softauthn.EnrollmentScope
 	credID      []byte
 	fingerprint string
 }
@@ -103,21 +114,56 @@ func newEnrollTestServer(t *testing.T) *enrollTestServer {
 	return es
 }
 
-// approve records the approval an administrator's account create makes.
+// approve records the approval an administrator's account create makes, for an account
+// in testEnrollTenant.
 func (es *enrollTestServer) approve(account string, credID []byte, fingerprint string) {
-	es.mu.Lock()
-	defer es.mu.Unlock()
-	es.approval = &testApproval{account: account, credID: append([]byte(nil), credID...), fingerprint: fingerprint}
+	es.approveIn(account, testEnrollScope, credID, fingerprint)
 }
 
-// approveRequest approves the key of the enrollment request text, as the controller does
-// on `POST /api/v1/accounts` with an enrollment_request.
+// approveIn is approve for an account in the tenant (or root scope) scope names.
+func (es *enrollTestServer) approveIn(account string, scope softauthn.EnrollmentScope, credID []byte, fingerprint string) {
+	es.mu.Lock()
+	defer es.mu.Unlock()
+	es.approval = &testApproval{account: account, scope: scope, credID: append([]byte(nil), credID...), fingerprint: fingerprint}
+}
+
+// approveRequest approves the key of the enrollment request text for an account in the
+// tenant the request names, as the controller does on `POST /api/v1/accounts` with an
+// enrollment_request.
 func (es *enrollTestServer) approveRequest(t *testing.T, text string) *softauthn.EnrollmentRequest {
 	t.Helper()
 	req, err := softauthn.ParseEnrollmentRequest(text)
 	require.NoError(t, err)
-	es.approve(req.Account, req.CredentialID, req.Fingerprint)
+	es.approveIn(req.Account, req.Scope(), req.CredentialID, req.Fingerprint)
 	return req
+}
+
+// beginScope adds the "cfgmsEnrollment" member the controller's begin carries: the
+// tenant binding of the approved account (or reportScope), or none with omitScope.
+func (es *enrollTestServer) beginScope(data any) any {
+	if es.omitScope {
+		return data
+	}
+	scope := es.approval.scope
+	if es.reportScope != nil {
+		scope = *es.reportScope
+	}
+	raw, err := json.Marshal(data)
+	if err != nil {
+		return data
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return data
+	}
+	member := map[string]any{}
+	if scope.RootScope {
+		member["root_scope"] = true
+	} else {
+		member["tenant_id"] = scope.TenantID
+	}
+	m["cfgmsEnrollment"] = member
+	return m
 }
 
 func (es *enrollTestServer) requestCount() int {
@@ -202,7 +248,7 @@ func (es *enrollTestServer) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		es.sessions[nonce] = *session
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"data": withTPMChallenge(creation, challenge)})
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": es.beginScope(withTPMChallenge(creation, challenge))})
 	case enrollFinishPath:
 		es.finish(w, r, user, nonce)
 	default:
@@ -314,7 +360,7 @@ func runAuthenticatorWithEnrollment(t *testing.T, args ...string) (string, error
 // requestText returns the enrollment request text from `request --json` output.
 func requestTextFor(t *testing.T, name, account string) string {
 	t.Helper()
-	out, err := runRequest(t, name, "--account", account, "--json")
+	out, err := runRequest(t, name, "--account", account, "--tenant-id", testEnrollTenant, "--json")
 	require.NoError(t, err, out)
 	var got authenticatorRequestOutput
 	require.NoError(t, json.Unmarshal([]byte(out), &got))
@@ -346,7 +392,8 @@ func TestAuthenticatorEnroll_SucceedsAndRecordsRegistered(t *testing.T) {
 
 	out, err := runEnroll(t, "agent-1")
 	require.NoError(t, err, out)
-	assert.Equal(t, "Authenticator \"agent-1\" enrolled and registered with "+es.origin+" as account "+testEnrollAccount+".\n", out)
+	assert.Equal(t, "Registering authenticator \"agent-1\" as account "+testEnrollAccount+" in tenant "+testEnrollTenant+"\n"+
+		"Authenticator \"agent-1\" enrolled and registered with "+es.origin+" as account "+testEnrollAccount+".\n", out)
 
 	rec, err := loadAuthenticatorRecord(context.Background(), store, "agent-1")
 	require.NoError(t, err)
@@ -1013,4 +1060,68 @@ func TestAuthenticatorEnroll_RealControllerRefusesAnUnapprovedKeyUniformly(t *te
 	rec, err := loadAuthenticatorRecord(context.Background(), store, "agent-1")
 	require.NoError(t, err)
 	assert.False(t, rec.Registered)
+}
+
+// Required: enroll shows the tenant the controller reports before it registers, and
+// refuses to register when it is not the tenant the request was built for, or when the
+// controller reports none. Nothing reaches finish and the record stays unregistered.
+func TestAuthenticatorEnroll_TenantTheControllerReports(t *testing.T) {
+	other := softauthn.EnrollmentScope{TenantID: "other-tenant"}
+	root := softauthn.EnrollmentScope{RootScope: true}
+	for name, tc := range map[string]struct {
+		report *softauthn.EnrollmentScope
+		omit   bool
+		want   []string
+	}{
+		"another tenant": {report: &other, want: []string{
+			"Registering authenticator \"agent-1\" as account " + testEnrollAccount + " in tenant other-tenant\n"}},
+		"root scope": {report: &root, want: []string{
+			"Registering authenticator \"agent-1\" as account " + testEnrollAccount + " in root scope\n"}},
+		"none": {omit: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			es := newEnrollTestServer(t)
+			store := enrollTestRecord(t, es, "agent-1")
+			requestAndApprove(t, es, "agent-1", testEnrollAccount)
+			es.reportScope, es.omitScope = tc.report, tc.omit
+
+			out, err := runEnroll(t, "agent-1")
+			require.Error(t, err, out)
+			for _, w := range tc.want {
+				assert.Contains(t, out, w, "the reported tenant is shown before the refusal")
+			}
+			if tc.omit {
+				assert.Contains(t, err.Error(), "did not report the tenant")
+			} else {
+				assert.Contains(t, err.Error(), "enrollment request was made for tenant "+testEnrollTenant)
+				assert.Contains(t, err.Error(), "nothing was registered")
+			}
+			es.mu.Lock()
+			assert.Len(t, es.headers, 1, "only begin was sent; nothing reached finish")
+			assert.Nil(t, es.registered)
+			es.mu.Unlock()
+			rec, err := loadAuthenticatorRecord(context.Background(), store, "agent-1")
+			require.NoError(t, err)
+			assert.False(t, rec.Registered)
+		})
+	}
+}
+
+// A record whose request a previous cfg built stores no tenant: enroll shows the tenant
+// the controller reports and registers.
+func TestAuthenticatorEnroll_RecordWithoutTenantShowsTheReportedOne(t *testing.T) {
+	es := newEnrollTestServer(t)
+	store := enrollTestRecord(t, es, "agent-1")
+	requestAndApprove(t, es, "agent-1", testEnrollAccount)
+	rec, err := loadAuthenticatorRecord(context.Background(), store, "agent-1")
+	require.NoError(t, err)
+	rec.EnrollTenantID, rec.EnrollRootScope = "", false
+	require.NoError(t, saveAuthenticatorRecord(context.Background(), store, rec))
+
+	out, err := runEnroll(t, "agent-1")
+	require.NoError(t, err, out)
+	assert.Contains(t, out, "as account "+testEnrollAccount+" in tenant "+testEnrollTenant+"\n")
+	rec, err = loadAuthenticatorRecord(context.Background(), store, "agent-1")
+	require.NoError(t, err)
+	assert.True(t, rec.Registered)
 }
