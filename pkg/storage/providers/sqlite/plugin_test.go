@@ -182,90 +182,129 @@ func TestSQLiteProvider_ModeMemoryDirectoryIsDurable(t *testing.T) {
 // file: a record written through one store is read back by a second store on
 // the same path after the first is closed, and the database file exists on disk.
 func TestSQLiteProvider_ModeMemoryDirectoryStandaloneStoresAreDurable(t *testing.T) {
-	ctx := context.Background()
-	p, err := interfaces.GetStorageProvider("sqlite")
-	require.NoError(t, err)
-
-	newConfig := func(t *testing.T) (map[string]interface{}, string) {
+	newPath := func(t *testing.T) string {
 		dir := filepath.Join(t.TempDir(), "mode=memory")
 		require.NoError(t, os.Mkdir(dir, 0o700))
-		dbPath := filepath.Join(dir, "business.db")
-		return map[string]interface{}{"path": dbPath}, dbPath
-	}
-	requireFile := func(t *testing.T, path string) {
-		info, err := os.Stat(path)
-		require.NoError(t, err, "the database must be a file on disk")
-		assert.True(t, info.Mode().IsRegular())
+		return filepath.Join(dir, "business.db")
 	}
 
 	t.Run("upgrade store", func(t *testing.T) {
-		creator, ok := p.(interfaces.UpgradeStoreCreator)
-		require.True(t, ok, "the sqlite provider creates upgrade stores")
-		config, dbPath := newConfig(t)
-		now := time.Now().UTC().Truncate(time.Second)
-
-		first, err := creator.CreateUpgradeStore(config)
-		require.NoError(t, err)
-		require.NoError(t, first.CreateUpgrade(ctx, &business.UpgradeRecord{
-			ID:        "durable-upgrade",
-			StewardID: "steward-1",
-			TenantID:  "tenant-1",
-			Version:   "v1.2.3",
-			Platform:  "linux",
-			Arch:      "amd64",
-			SHA256:    "abc123def456abc123def456abc123def456abc123def456abc123def456abc1",
-			Status:    business.UpgradeStatusDispatched,
-			InitiatedBy: business.InitiatedByIdentity{
-				Subject:    "admin@example.com",
-				TenantID:   "tenant-1",
-				AuthMethod: "api_key",
-			},
-			Publisher:       "cfgms",
-			SignatureDigest: "sha256:deadbeef",
-			BundleSignature: []byte{0x01, 0x02, 0x03, 0x04},
-			OperationNonce:  []byte{0xde, 0xad, 0xbe, 0xef},
-			CreatedAt:       now,
-			DispatchedAt:    now,
-		}))
-		require.NoError(t, first.Close())
-
-		second, err := creator.CreateUpgradeStore(config)
-		require.NoError(t, err)
-		t.Cleanup(func() { _ = second.Close() })
-		got, err := second.GetUpgrade(ctx, "durable-upgrade")
-		require.NoError(t, err)
-		assert.Equal(t, "steward-1", got.StewardID)
-		requireFile(t, dbPath)
+		dbPath := newPath(t)
+		requireUpgradeStoreDurable(t, map[string]interface{}{"path": dbPath}, dbPath)
 	})
-
 	t.Run("batch job store", func(t *testing.T) {
-		creator, ok := p.(interfaces.BatchJobStoreCreator)
-		require.True(t, ok, "the sqlite provider creates batch job stores")
-		config, dbPath := newConfig(t)
-		now := time.Now().UTC().Truncate(time.Millisecond)
-
-		first, err := creator.CreateBatchJobStore(config)
-		require.NoError(t, err)
-		require.NoError(t, first.CreateBatchJob(ctx, &business.BatchJob{
-			ID:        "durable-job",
-			TenantID:  "tenant-1",
-			Selector:  "all",
-			Config:    business.BatchJobConfig{BatchSize: 1},
-			Targets:   []string{"s-1"},
-			Status:    business.BatchJobStatusPending,
-			CreatedAt: now,
-			UpdatedAt: now,
-		}))
-		require.NoError(t, first.Close())
-
-		second, err := creator.CreateBatchJobStore(config)
-		require.NoError(t, err)
-		t.Cleanup(func() { _ = second.Close() })
-		got, err := second.GetBatchJob(ctx, "durable-job")
-		require.NoError(t, err)
-		assert.Equal(t, "tenant-1", got.TenantID)
-		requireFile(t, dbPath)
+		dbPath := newPath(t)
+		requireBatchJobStoreDurable(t, map[string]interface{}{"path": dbPath}, dbPath)
 	})
+}
+
+// TestSQLiteProvider_BarePathQueryStandaloneStoresAreDurable verifies that the
+// upgrade and batch job stores open a configured bare path with a query (for
+// example "<dir>/business.db?mode=memory&k=v") as the durable file named before
+// the "?", the same file every other provider store opens for that path: a
+// record survives a close and reopen, and the file exists on disk.
+func TestSQLiteProvider_BarePathQueryStandaloneStoresAreDurable(t *testing.T) {
+	for name, query := range barePathQueries {
+		t.Run(name, func(t *testing.T) {
+			t.Run("upgrade store", func(t *testing.T) {
+				file := filepath.Join(t.TempDir(), "business.db")
+				requireUpgradeStoreDurable(t, map[string]interface{}{"path": file + query}, file)
+			})
+			t.Run("batch job store", func(t *testing.T) {
+				file := filepath.Join(t.TempDir(), "business.db")
+				requireBatchJobStoreDurable(t, map[string]interface{}{"path": file + query}, file)
+			})
+		})
+	}
+}
+
+// requireRegularFile fails the test unless path is a regular file on disk.
+func requireRegularFile(t *testing.T, path string) {
+	t.Helper()
+	info, err := os.Stat(path)
+	require.NoError(t, err, "the database must be a file on disk")
+	assert.True(t, info.Mode().IsRegular())
+}
+
+// requireUpgradeStoreDurable writes an upgrade record through an upgrade store
+// created from config, closes it, reads the record back through a second store
+// created from the same config, and checks that file exists on disk.
+func requireUpgradeStoreDurable(t *testing.T, config map[string]interface{}, file string) {
+	t.Helper()
+	ctx := context.Background()
+	p, err := interfaces.GetStorageProvider("sqlite")
+	require.NoError(t, err)
+	creator, ok := p.(interfaces.UpgradeStoreCreator)
+	require.True(t, ok, "the sqlite provider creates upgrade stores")
+	now := time.Now().UTC().Truncate(time.Second)
+
+	first, err := creator.CreateUpgradeStore(config)
+	require.NoError(t, err)
+	require.NoError(t, first.CreateUpgrade(ctx, &business.UpgradeRecord{
+		ID:        "durable-upgrade",
+		StewardID: "steward-1",
+		TenantID:  "tenant-1",
+		Version:   "v1.2.3",
+		Platform:  "linux",
+		Arch:      "amd64",
+		SHA256:    "abc123def456abc123def456abc123def456abc123def456abc123def456abc1",
+		Status:    business.UpgradeStatusDispatched,
+		InitiatedBy: business.InitiatedByIdentity{
+			Subject:    "admin@example.com",
+			TenantID:   "tenant-1",
+			AuthMethod: "api_key",
+		},
+		Publisher:       "cfgms",
+		SignatureDigest: "sha256:deadbeef",
+		BundleSignature: []byte{0x01, 0x02, 0x03, 0x04},
+		OperationNonce:  []byte{0xde, 0xad, 0xbe, 0xef},
+		CreatedAt:       now,
+		DispatchedAt:    now,
+	}))
+	require.NoError(t, first.Close())
+
+	second, err := creator.CreateUpgradeStore(config)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = second.Close() })
+	got, err := second.GetUpgrade(ctx, "durable-upgrade")
+	require.NoError(t, err)
+	assert.Equal(t, "steward-1", got.StewardID)
+	requireRegularFile(t, file)
+}
+
+// requireBatchJobStoreDurable writes a batch job through a batch job store
+// created from config, closes it, reads the job back through a second store
+// created from the same config, and checks that file exists on disk.
+func requireBatchJobStoreDurable(t *testing.T, config map[string]interface{}, file string) {
+	t.Helper()
+	ctx := context.Background()
+	p, err := interfaces.GetStorageProvider("sqlite")
+	require.NoError(t, err)
+	creator, ok := p.(interfaces.BatchJobStoreCreator)
+	require.True(t, ok, "the sqlite provider creates batch job stores")
+	now := time.Now().UTC().Truncate(time.Millisecond)
+
+	first, err := creator.CreateBatchJobStore(config)
+	require.NoError(t, err)
+	require.NoError(t, first.CreateBatchJob(ctx, &business.BatchJob{
+		ID:        "durable-job",
+		TenantID:  "tenant-1",
+		Selector:  "all",
+		Config:    business.BatchJobConfig{BatchSize: 1},
+		Targets:   []string{"s-1"},
+		Status:    business.BatchJobStatusPending,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}))
+	require.NoError(t, first.Close())
+
+	second, err := creator.CreateBatchJobStore(config)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = second.Close() })
+	got, err := second.GetBatchJob(ctx, "durable-job")
+	require.NoError(t, err)
+	assert.Equal(t, "tenant-1", got.TenantID)
+	requireRegularFile(t, file)
 }
 
 // barePathQueries are queries a configured bare path (no "file:" prefix) may
