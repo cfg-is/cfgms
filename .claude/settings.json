@@ -114,10 +114,8 @@
       "Bash(/home/jrdn/git/cfg.is/cfgms/.claude/tooling/scripts/pipeline-watch.sh record-cycle *)"
     ],
     "ask": [
-      "Bash(./.claude/tooling/scripts/po-act.sh dispatch *--person-start)",
-      "Bash(./.claude/tooling/scripts/po-act.sh dispatch *--person-start *)",
-      "Bash(./.claude/tooling/scripts/pipeline-helper.sh approve-protected *)",
-      "Bash(.claude/tooling/scripts/pipeline-helper.sh approve-protected *)"
+      "Bash(*po-act.sh*dispatch*--person-start*)",
+      "Bash(*pipeline-helper.sh*approve-protected*)"
     ]
   },
   "hooks": {
