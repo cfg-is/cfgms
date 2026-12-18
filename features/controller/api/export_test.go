@@ -4,6 +4,7 @@ package api
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/http/httptest"
 	"testing"
@@ -48,6 +49,13 @@ func (d *LauncherRolloutDriver) PublisherTrustStore() trust.TrustStore {
 	return d.f.fix.store
 }
 
+// PublisherPublicKeyBase64 is the test publisher's Ed25519 public key in the
+// standard base64 form a release build bakes into the steward
+// (pkg/modules/trust.cfgmsPublisherPublicKey).
+func (d *LauncherRolloutDriver) PublisherPublicKeyBase64() string {
+	return base64.StdEncoding.EncodeToString(d.f.fix.pub)
+}
+
 // PublishLauncher publishes content, signed with the test publisher key, as the
 // launcher of version for platform/arch in LauncherFlowTenant.
 func (d *LauncherRolloutDriver) PublishLauncher(version, platform, arch string, content []byte) *httptest.ResponseRecorder {
@@ -83,3 +91,8 @@ func (d *LauncherRolloutDriver) ConfigUpdateDeliveries(stewardID string) []*busi
 	}
 	return out
 }
+
+// CIError prints msg as a GitHub Actions error annotation titled title (nothing
+// outside GitHub Actions), for failure details a test in package api_test must
+// make readable without the job log.
+func CIError(title, msg string) { ciError(title, msg) }

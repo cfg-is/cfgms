@@ -17,11 +17,19 @@ import (
 // and its first error line.
 func ciReportOnFailure(t testing.TB) {
 	t.Cleanup(func() {
-		if !t.Failed() || os.Getenv("GITHUB_ACTIONS") != "true" {
-			return
+		if t.Failed() {
+			ciError(t.Name(), t.Name()+": failed")
 		}
-		escape := strings.NewReplacer("%", "%25", "\r", "%0D", "\n", "%0A")
-		name := escape.Replace(t.Name())
-		fmt.Printf("::error title=%s::%s\n", strings.NewReplacer(":", "%3A", ",", "%2C").Replace(name), name+": failed")
 	})
+}
+
+// ciError prints msg as a GitHub Actions error command titled title, so it is
+// readable from the check run's annotations where the job log is not. It does
+// nothing outside GitHub Actions.
+func ciError(title, msg string) {
+	if os.Getenv("GITHUB_ACTIONS") != "true" {
+		return
+	}
+	escape := strings.NewReplacer("%", "%25", "\r", "%0D", "\n", "%0A")
+	fmt.Printf("::error title=%s::%s\n", strings.NewReplacer(":", "%3A", ",", "%2C").Replace(escape.Replace(title)), escape.Replace(msg))
 }

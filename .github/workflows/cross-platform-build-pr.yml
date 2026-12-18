@@ -1303,7 +1303,11 @@ jobs:
       contents: read
     needs: changes
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    # 50, not 25: after the real systemd tests (up to 20 minutes) root's build
+    # cache is warmed for the steward and launcher, and the live steward
+    # rollout test runs for up to 25 more; its fallback phase waits out the
+    # guard's 3-minute production commit timeout.
+    timeout-minutes: 50
     if: always() && needs.changes.outputs.code == 'true'
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1334,6 +1338,10 @@ jobs:
       shell: bash
       run: go test -c -o "$RUNNER_TEMP/launcherupdate.test" ./features/steward/launcherupdate
 
+    - name: Build the controller API test binary (runner user)
+      shell: bash
+      run: go test -c -o "$RUNNER_TEMP/controllerapi.test" ./features/controller/api
+
     # The rollout tests also start from the floor release's launcher. Root
     # may not run git on the checkout, so it is built here as the runner user
     # from the floor tag (the checkout has no tags) and passed to the tests.
@@ -1352,6 +1360,35 @@ jobs:
           GOFLAGS=-buildvcs=false GOTOOLCHAIN=local CFGMS_REQUIRE_REAL_MECHANISM=1 \
           "CFGMS_FLOOR_LAUNCHER=$RUNNER_TEMP/floor/cfgms-steward-launcher" \
           "$RUNNER_TEMP/launcherupdate.test" -test.run '^TestRealSystemd' -test.v -test.timeout 20m
+
+    # Root builds the steward and launchers in the live test below with its
+    # own build cache. Compiling them here first, with the test step's
+    # environment and -trimpath (its -ldflags -X values only change the link),
+    # keeps the cold compile out of the test's timeout.
+    - name: Warm root's build cache for the steward and launcher
+      shell: bash
+      run: |
+        sudo env "PATH=$PATH" "GOMODCACHE=$(go env GOMODCACHE)" "GOCACHE=$RUNNER_TEMP/gocache-root" \
+          GOFLAGS=-buildvcs=false GOTOOLCHAIN=local \
+          go build -trimpath -o "$RUNNER_TEMP/warm-steward" ./cmd/steward
+        sudo env "PATH=$PATH" "GOMODCACHE=$(go env GOMODCACHE)" "GOCACHE=$RUNNER_TEMP/gocache-root" \
+          GOFLAGS=-buildvcs=false GOTOOLCHAIN=local \
+          go build -trimpath -o "$RUNNER_TEMP/warm-launcher" ./cmd/cfgms-steward-launcher
+
+    # The real steward installed by its own install command as the production
+    # cfgms-steward.service, with a launcher rollout and a fallback driven
+    # through a controller in the test process (TestLiveStewardLauncherRollout).
+    # CFGMS_LIVE_STEWARD_INSTALL=1 lets it install the production service, which
+    # only this disposable runner may; it builds the steward and the launchers
+    # from ../../../cmd, so it runs from the package directory. GITHUB_ACTIONS
+    # lets it print its failure diagnostics as annotations.
+    - name: Run the live steward launcher rollout test as root
+      shell: bash
+      working-directory: features/controller/api
+      run: |
+        sudo env "PATH=$PATH" "GOMODCACHE=$(go env GOMODCACHE)" "GOCACHE=$RUNNER_TEMP/gocache-root" \
+          GOFLAGS=-buildvcs=false GOTOOLCHAIN=local CFGMS_LIVE_STEWARD_INSTALL=1 "GITHUB_ACTIONS=$GITHUB_ACTIONS" \
+          "$RUNNER_TEMP/controllerapi.test" -test.run '^TestLiveStewardLauncherRollout$' -test.v -test.timeout 25m
 
   macos-launcher-guard-live:
     name: macOS Live Launcher Guard (root, real launchd)
