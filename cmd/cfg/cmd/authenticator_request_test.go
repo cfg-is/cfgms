@@ -25,24 +25,28 @@ func requestLines(out string) []string {
 }
 
 // Required: plain output is the request text alone on the first line, then the
-// fingerprint, then one line telling the operator what to do; the text parses and
-// verifies, names this authenticator's key, and holds no private material.
+// fingerprint, then the tenant, then one line telling the operator what to do; the text
+// parses and verifies, names this authenticator's key and the tenant, and holds no
+// private material.
 func TestAuthenticatorRequest_PlainOutputParsesAndHoldsNoPrivateMaterial(t *testing.T) {
 	_, store := authTestStore(t)
 	createAuth(t, "agent-1")
 
-	out, err := runRequest(t, "agent-1", "--account", testEnrollAccount)
+	out, err := runRequest(t, "agent-1", "--account", testEnrollAccount, "--tenant-id", testEnrollTenant)
 	require.NoError(t, err, out)
 	lines := requestLines(out)
-	require.Len(t, lines, 3, out)
+	require.Len(t, lines, 4, out)
 
 	req, err := softauthn.ParseEnrollmentRequest(lines[0])
 	require.NoError(t, err, "the first line is the request alone")
 	assert.True(t, strings.HasPrefix(lines[0], softauthn.EnrollmentRequestPrefix))
 	assert.Equal(t, "Fingerprint: "+req.Fingerprint, lines[1])
 	assert.Regexp(t, `^Fingerprint: [A-Z2-7]{4}(-[A-Z2-7]{4}){3}$`, lines[1])
-	assert.Contains(t, lines[2], "administrator")
-	assert.Contains(t, lines[2], "fingerprint")
+	assert.Equal(t, "Tenant: "+testEnrollTenant, lines[2])
+	assert.Equal(t, testEnrollScope, req.Scope(), "the request names the tenant")
+	assert.Contains(t, lines[3], "administrator")
+	assert.Contains(t, lines[3], "fingerprint")
+	assert.Contains(t, lines[3], "in tenant "+testEnrollTenant)
 
 	rec, err := loadAuthenticatorRecord(context.Background(), store, "agent-1")
 	require.NoError(t, err)
@@ -51,10 +55,12 @@ func TestAuthenticatorRequest_PlainOutputParsesAndHoldsNoPrivateMaterial(t *test
 	assert.Equal(t, rec.CredentialID, req.CredentialID)
 	signer, err := rec.signer()
 	require.NoError(t, err)
-	_, want, err := softauthn.NewEnrollmentRequest(signer, rec.RPID, testEnrollAccount, rec.CredentialID)
+	_, want, err := softauthn.NewEnrollmentRequest(signer, rec.RPID, testEnrollAccount, testEnrollScope, rec.CredentialID)
 	require.NoError(t, err)
 	assert.Equal(t, want.Fingerprint, req.Fingerprint, "the request names the record's own key")
 	assert.Equal(t, testEnrollAccount, rec.EnrollAccount, "the account is stored for enroll")
+	assert.Equal(t, testEnrollTenant, rec.EnrollTenantID, "the tenant is stored for enroll")
+	assert.False(t, rec.EnrollRootScope)
 
 	assertNoPrivateMaterial(t, out, rec)
 }
@@ -86,11 +92,12 @@ func TestAuthenticatorRequest_JSONOutput(t *testing.T) {
 	_, store := authTestStore(t)
 	createAuth(t, "agent-1")
 
-	out, err := runRequest(t, "agent-1", "--account", testEnrollAccount, "--json")
+	out, err := runRequest(t, "agent-1", "--account", testEnrollAccount, "--tenant-id", testEnrollTenant, "--json")
 	require.NoError(t, err, out)
 	var got map[string]any
 	require.NoError(t, json.Unmarshal([]byte(out), &got))
-	assert.ElementsMatch(t, []string{"account", "authenticator", "credential_id", "fingerprint", "enrollment_request"}, keysOf(got))
+	assert.ElementsMatch(t, []string{"account", "tenant_id", "authenticator", "credential_id", "fingerprint", "enrollment_request"}, keysOf(got))
+	assert.Equal(t, testEnrollTenant, got["tenant_id"])
 
 	rec, err := loadAuthenticatorRecord(context.Background(), store, "agent-1")
 	require.NoError(t, err)
@@ -118,14 +125,14 @@ func TestAuthenticatorRequest_OutputFile(t *testing.T) {
 	createAuth(t, "agent-1")
 	path := filepath.Join(t.TempDir(), "agent-1.request")
 
-	out, err := runRequest(t, "agent-1", "--account", testEnrollAccount, "--output", path)
+	out, err := runRequest(t, "agent-1", "--account", testEnrollAccount, "--tenant-id", testEnrollTenant, "--output", path)
 	require.NoError(t, err, out)
 	data, err := os.ReadFile(path)
 	require.NoError(t, err)
 	require.True(t, strings.HasSuffix(string(data), "\n"))
 	req, err := softauthn.ParseEnrollmentRequest(strings.TrimSuffix(string(data), "\n"))
 	require.NoError(t, err)
-	assert.Equal(t, "Fingerprint: "+req.Fingerprint+"\nEnrollment request written to "+path+"\n", out)
+	assert.Equal(t, "Fingerprint: "+req.Fingerprint+"\nTenant: "+testEnrollTenant+"\nEnrollment request written to "+path+"\n", out)
 	assert.NotContains(t, out, softauthn.EnrollmentRequestPrefix, "the text goes to the file, not stdout")
 	if runtime.GOOS != "windows" {
 		fi, err := os.Stat(path)
@@ -133,7 +140,7 @@ func TestAuthenticatorRequest_OutputFile(t *testing.T) {
 		assert.Equal(t, os.FileMode(0o600), fi.Mode().Perm())
 	}
 
-	out, err = runRequest(t, "agent-1", "--account", testEnrollAccount, "--output", path)
+	out, err = runRequest(t, "agent-1", "--account", testEnrollAccount, "--tenant-id", testEnrollTenant, "--output", path)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "already exists")
 	after, err := os.ReadFile(path)
@@ -144,11 +151,11 @@ func TestAuthenticatorRequest_OutputFile(t *testing.T) {
 	// With --json the object still has every field, including the request text, and
 	// names the file, which holds the same text.
 	path2 := filepath.Join(t.TempDir(), "agent-1.json.request")
-	out, err = runRequest(t, "agent-1", "--account", testEnrollAccount, "--output", path2, "--json")
+	out, err = runRequest(t, "agent-1", "--account", testEnrollAccount, "--tenant-id", testEnrollTenant, "--output", path2, "--json")
 	require.NoError(t, err, out)
 	var raw map[string]any
 	require.NoError(t, json.Unmarshal([]byte(out), &raw))
-	assert.ElementsMatch(t, []string{"account", "authenticator", "credential_id", "fingerprint", "enrollment_request", "output_file"},
+	assert.ElementsMatch(t, []string{"account", "tenant_id", "authenticator", "credential_id", "fingerprint", "enrollment_request", "output_file"},
 		keysOf(raw))
 	var got authenticatorRequestOutput
 	require.NoError(t, json.Unmarshal([]byte(out), &got))
@@ -169,7 +176,7 @@ func TestAuthenticatorRequest_UnwritableOutputLeavesRecordUnchanged(t *testing.T
 	existing := filepath.Join(t.TempDir(), "taken")
 	require.NoError(t, os.WriteFile(existing, []byte("x"), 0o600))
 
-	_, err := runRequest(t, "agent-1", "--account", testEnrollAccount, "--output", existing)
+	_, err := runRequest(t, "agent-1", "--account", testEnrollAccount, "--tenant-id", testEnrollTenant, "--output", existing)
 	require.Error(t, err)
 	rec, err := loadAuthenticatorRecord(context.Background(), store, "agent-1")
 	require.NoError(t, err)
@@ -185,7 +192,7 @@ func TestAuthenticatorRequest_RefusedForRegisteredRecord(t *testing.T) {
 	rec.Registered = true
 	require.NoError(t, saveAuthenticatorRecord(context.Background(), store, rec))
 
-	out, err := runRequest(t, "agent-1", "--account", testEnrollAccount)
+	out, err := runRequest(t, "agent-1", "--account", testEnrollAccount, "--tenant-id", testEnrollTenant)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "already registered")
 	assert.NotContains(t, out, softauthn.EnrollmentRequestPrefix)
@@ -202,13 +209,13 @@ func TestAuthenticatorRequest_InputRefusals(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "--account is required")
 
-	_, err = runRequest(t, "agent-1", "--account", "has space")
+	_, err = runRequest(t, "agent-1", "--account", "has space", "--tenant-id", testEnrollTenant)
 	require.Error(t, err, "an account name with whitespace is not a username")
 
-	_, err = runRequest(t, "missing", "--account", testEnrollAccount)
+	_, err = runRequest(t, "missing", "--account", testEnrollAccount, "--tenant-id", testEnrollTenant)
 	require.Error(t, err)
 
-	_, err = runRequest(t, "../escape", "--account", testEnrollAccount)
+	_, err = runRequest(t, "../escape", "--account", testEnrollAccount, "--tenant-id", testEnrollTenant)
 	require.Error(t, err)
 }
 
@@ -225,7 +232,7 @@ func TestAuthenticatorRequest_KeychainKey(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, authenticatorProtectionKeychain, rec.Protection)
 
-	out, err = runRequest(t, "agent-1", "--account", testEnrollAccount)
+	out, err = runRequest(t, "agent-1", "--account", testEnrollAccount, "--tenant-id", testEnrollTenant)
 	require.NoError(t, err, out)
 	req, err := softauthn.ParseEnrollmentRequest(requestLines(out)[0])
 	require.NoError(t, err)
@@ -240,16 +247,19 @@ func TestAuthenticatorRecord_EnrollAccountIsAdditive(t *testing.T) {
 	raw, err := store.Load(context.Background(), authenticatorCredentialName("agent-1"))
 	require.NoError(t, err)
 	assert.NotContains(t, string(raw), "enroll_account")
+	assert.NotContains(t, string(raw), "enroll_tenant_id")
 	rec, err := decodeAuthenticatorRecord("agent-1", raw)
 	require.NoError(t, err)
 	assert.Empty(t, rec.EnrollAccount)
 	assert.Equal(t, authenticatorRecordVersion, rec.Version, "no version bump: an older cfg still reads the record")
 
-	_, err = runRequest(t, "agent-1", "--account", testEnrollAccount)
+	_, err = runRequest(t, "agent-1", "--account", testEnrollAccount, "--tenant-id", testEnrollTenant)
 	require.NoError(t, err)
 	raw, err = store.Load(context.Background(), authenticatorCredentialName("agent-1"))
 	require.NoError(t, err)
 	assert.Contains(t, string(raw), `"enroll_account":"`+testEnrollAccount+`"`)
+	assert.Contains(t, string(raw), `"enroll_tenant_id":"`+testEnrollTenant+`"`)
+	assert.NotContains(t, string(raw), "enroll_root_scope", "an unset root scope is omitted")
 	var older struct {
 		Version int    `json:"version"`
 		Name    string `json:"name"`
@@ -258,11 +268,72 @@ func TestAuthenticatorRecord_EnrollAccountIsAdditive(t *testing.T) {
 	assert.Equal(t, "agent-1", older.Name)
 }
 
+// Required: exactly one of --tenant-id and --root-scope, and a tenant ID a request can
+// carry; a refusal builds, writes and stores nothing.
+func TestAuthenticatorRequest_RequiresExactlyOneTenantFlag(t *testing.T) {
+	_, store := authTestStore(t)
+	createAuth(t, "agent-1")
+	for name, tc := range map[string]struct {
+		args []string
+		want string
+	}{
+		"neither":         {nil, "--tenant-id is required (or --root-scope"},
+		"both":            {[]string{"--tenant-id", testEnrollTenant, "--root-scope"}, "mutually exclusive"},
+		"tenant space":    {[]string{"--tenant-id", "acme corp"}, "--tenant-id must be a tenant ID"},
+		"tenant control":  {[]string{"--tenant-id", "acme\x1b[2J"}, "--tenant-id must be a tenant ID"},
+		"tenant too long": {[]string{"--tenant-id", strings.Repeat("t", softauthn.MaxEnrollmentTenantIDLen+1)}, "--tenant-id must be a tenant ID"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "agent-1.request")
+			args := append([]string{"agent-1", "--account", testEnrollAccount, "--output", path}, tc.args...)
+			out, err := runRequest(t, args...)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.want)
+			assert.NotContains(t, err.Error(), "\x1b", "the message does not echo the value")
+			assert.NotContains(t, out, softauthn.EnrollmentRequestPrefix)
+			assert.NoFileExists(t, path)
+			rec, err := loadAuthenticatorRecord(context.Background(), store, "agent-1")
+			require.NoError(t, err)
+			assert.Empty(t, rec.EnrollAccount)
+			assert.Empty(t, rec.EnrollTenantID)
+		})
+	}
+}
+
+// --root-scope builds a request for a root-scope account and says so beside the
+// fingerprint, in plain and --json output, and stores it in the record.
+func TestAuthenticatorRequest_RootScope(t *testing.T) {
+	_, store := authTestStore(t)
+	createAuth(t, "agent-1")
+
+	out, err := runRequest(t, "agent-1", "--account", testEnrollAccount, "--root-scope")
+	require.NoError(t, err, out)
+	lines := requestLines(out)
+	require.Len(t, lines, 4, out)
+	req, err := softauthn.ParseEnrollmentRequest(lines[0])
+	require.NoError(t, err)
+	assert.True(t, req.RootScope)
+	assert.Empty(t, req.TenantID)
+	assert.Equal(t, "Tenant: root scope", lines[2])
+	assert.Contains(t, lines[3], "in root scope")
+	rec, err := loadAuthenticatorRecord(context.Background(), store, "agent-1")
+	require.NoError(t, err)
+	assert.True(t, rec.EnrollRootScope)
+	assert.Empty(t, rec.EnrollTenantID)
+
+	out, err = runRequest(t, "agent-1", "--account", testEnrollAccount, "--root-scope", "--json")
+	require.NoError(t, err, out)
+	var got map[string]any
+	require.NoError(t, json.Unmarshal([]byte(out), &got))
+	assert.Equal(t, true, got["root_scope"])
+	assert.NotContains(t, got, "tenant_id")
+}
+
 // create points the operator at the next step.
 func TestAuthenticatorCreate_NamesTheRequestCommand(t *testing.T) {
 	authTestStore(t)
 	out := createAuth(t, "agent-1")
-	assert.Contains(t, out, "cfg authenticator request agent-1 --account <username>")
+	assert.Contains(t, out, "cfg authenticator request agent-1 --account <username> --tenant-id <tenant>")
 	assert.NotContains(t, strings.ToLower(out), "enrollment link")
 }
 
@@ -287,7 +358,7 @@ func TestAuthenticatorRequest_AccountMustBeAControllerUsername(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "agent-1.request")
-			out, err := runRequest(t, "agent-1", "--account", account, "--output", path)
+			out, err := runRequest(t, "agent-1", "--account", account, "--tenant-id", testEnrollTenant, "--output", path)
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "--account")
 			assert.Contains(t, err.Error(), "3-64 characters")
@@ -300,7 +371,7 @@ func TestAuthenticatorRequest_AccountMustBeAControllerUsername(t *testing.T) {
 	}
 
 	for _, account := range []string{"abc", "a.b_c-d", "0agent", strings.Repeat("a", 64)} {
-		out, err := runRequest(t, "agent-1", "--account", account)
+		out, err := runRequest(t, "agent-1", "--account", account, "--tenant-id", testEnrollTenant)
 		require.NoError(t, err, "%q is a controller username: %s", account, out)
 		req, err := softauthn.ParseEnrollmentRequest(requestLines(out)[0])
 		require.NoError(t, err)

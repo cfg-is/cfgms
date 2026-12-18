@@ -87,7 +87,13 @@ type flowController struct {
 func startFlowController(t *testing.T) *flowController {
 	t.Helper()
 	testutil.SetupSecretsEnvForTest(t)
-	root := t.TempDir()
+	// On Windows the controller keeps its CA, certificates and admin bundle inside
+	// the fixed base directory %ProgramData%\cfgms and refuses any other location
+	// (initialization.AdoptControllerDataTree), so the base directory is moved under
+	// a temp dir, as TestBootstrapBundle_BoundCertAuthenticatesAfterRestart does.
+	t.Setenv("ProgramData", t.TempDir())
+	root := initialization.ControllerBaseDir()
+	require.NoError(t, os.MkdirAll(root, 0o700))
 	certPath := filepath.Join(root, "certs")
 	require.NoError(t, os.MkdirAll(certPath, 0o700))
 	cfg := &controllerConfig.Config{
@@ -130,7 +136,7 @@ func startFlowController(t *testing.T) *flowController {
 	_, err = initialization.Run(cfg, logger)
 	require.NoError(t, err, "controller --init")
 	ctrl, err := server.New(cfg, logger)
-	require.NoError(t, err)
+	require.NoError(t, err, "controller server.New")
 	ctrl.GetAPIServer().SetMetricsListener(metrics)
 	started := make(chan error, 1)
 	go func() { started <- ctrl.Start() }()
@@ -163,7 +169,7 @@ func freeLoopbackUDPAddr(t *testing.T) string {
 func (c *flowController) createTenant(t *testing.T, tenantID string) {
 	t.Helper()
 	_, err := c.ctrl.GetTenantManager().CreateTenant(context.Background(), &tenant.TenantRequest{ID: tenantID, Name: tenantID})
-	require.NoError(t, err)
+	require.NoError(t, err, "create tenant")
 }
 
 // registerFlowSteward registers a steward in tenantID over HTTPS with the steward's own
@@ -198,7 +204,7 @@ func (c *flowController) registerFlowSteward(t *testing.T, tenantID string) *ste
 		DeviceID:       hex.EncodeToString(deviceID[:]),
 		IdentityKeyPub: base64.StdEncoding.EncodeToString(identPub),
 	})
-	require.NoError(t, err)
+	require.NoError(t, err, "steward registration")
 	require.Nil(t, pending, "auto-approve admits the steward at once")
 	require.Equal(t, tenantID, reg.TenantID)
 	return reg
@@ -293,21 +299,21 @@ func connectFlowSteward(t *testing.T, base string, reg *stewardregistration.Regi
 		InitialConnectTimeout: 30 * time.Second,
 		Logger:                s.log,
 	})
-	require.NoError(t, err)
+	require.NoError(t, err, "steward NewTransportClient")
 	c.SetStewardID(reg.StewardID)
 	c.SetTenantID(reg.TenantID)
 
 	// Connect's context is the steward's run context: the control stream lives on it.
 	runCtx, stop := context.WithCancel(context.Background())
 	t.Cleanup(stop)
-	require.NoError(t, c.Connect(runCtx))
+	require.NoError(t, c.Connect(runCtx), "steward Connect")
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		_ = c.Disconnect(ctx)
 		_ = dataPlane.Stop(ctx)
 	})
-	require.NoError(t, c.InitializeConfigExecutor(reg.TenantID))
+	require.NoError(t, c.InitializeConfigExecutor(reg.TenantID), "steward InitializeConfigExecutor")
 	s.client = c
 
 	// Connect pulls the steward's config once. Wait for that pull to end, so the

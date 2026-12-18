@@ -518,9 +518,9 @@ describe('createWebAccount with enrollment_request', () => {
   })
 
   it('sends the request text as enrollment_request', async () => {
-    await createWebAccount('agent-01', undefined, undefined, 'CFGMS-ENROLL-1.a.b')
+    await createWebAccount('agent-01', undefined, undefined, 'CFGMS-ENROLL-2.a.b')
     const body = JSON.parse((fetchMock.mock.calls.at(-1)![1] as RequestInit).body as string) as Record<string, unknown>
-    expect(body).toHaveProperty('enrollment_request', 'CFGMS-ENROLL-1.a.b')
+    expect(body).toHaveProperty('enrollment_request', 'CFGMS-ENROLL-2.a.b')
     expect(body).toHaveProperty('username', 'agent-01')
   })
 
@@ -531,7 +531,7 @@ describe('createWebAccount with enrollment_request', () => {
   })
 
   it('returns the approved key and no link', async () => {
-    const result = await createWebAccount('agent-01', undefined, undefined, 'CFGMS-ENROLL-1.a.b')
+    const result = await createWebAccount('agent-01', undefined, undefined, 'CFGMS-ENROLL-2.a.b')
     expect(result.account.enrollment_key?.fingerprint).toBe('DFKS-JCEN-EJMP-LM44')
     expect(result.enrollment_magic_link).toBe('')
   })
@@ -540,7 +540,7 @@ describe('createWebAccount with enrollment_request', () => {
     fetchMock.mockResolvedValue(
       new Response(JSON.stringify({ data: { ...keyData, enrollment_magic_link: 'deadbeef' } }), { status: 201 }),
     )
-    const err = await createWebAccount('agent-01', undefined, undefined, 'CFGMS-ENROLL-1.a.b').catch((e: unknown) => e)
+    const err = await createWebAccount('agent-01', undefined, undefined, 'CFGMS-ENROLL-2.a.b').catch((e: unknown) => e)
     expect(err).toBeInstanceOf(AccountCreateUncertainError)
     expect((err as Error).message).toMatch(/enrollment link/i)
     expect((err as Error).message).toMatch(/may have been created/i)
@@ -551,7 +551,7 @@ describe('createWebAccount with enrollment_request', () => {
     fetchMock.mockResolvedValue(
       new Response(JSON.stringify({ data: { ...keyData, enrollment_key: undefined } }), { status: 201 }),
     )
-    const err = await createWebAccount('agent-01', undefined, undefined, 'CFGMS-ENROLL-1.a.b').catch((e: unknown) => e)
+    const err = await createWebAccount('agent-01', undefined, undefined, 'CFGMS-ENROLL-2.a.b').catch((e: unknown) => e)
     expect(err).toBeInstanceOf(AccountCreateUncertainError)
     expect((err as Error).message).toMatch(/approved key/i)
     expect((err as Error).message).toMatch(/may have been created/i)
@@ -568,7 +568,7 @@ describe('createWebAccount with enrollment_request', () => {
     fetchMock.mockResolvedValue(
       new Response(JSON.stringify({ error: { message: 'Invalid enrollment request' } }), { status: 400 }),
     )
-    const err = await createWebAccount('agent-01', undefined, undefined, 'CFGMS-ENROLL-1.a.b').catch((e: unknown) => e)
+    const err = await createWebAccount('agent-01', undefined, undefined, 'CFGMS-ENROLL-2.a.b').catch((e: unknown) => e)
     expect(err).toBeInstanceOf(Error)
     expect(err).not.toBeInstanceOf(AccountCreateUncertainError)
   })
@@ -577,9 +577,9 @@ describe('createWebAccount with enrollment_request', () => {
     fetchMock.mockImplementation(() =>
       Promise.resolve(new Response(JSON.stringify({ data: keyData }), { status: 201 })),
     )
-    await createWebAccount('agent-01', undefined, undefined, '  CFGMS-ENROLL-1.a.b\u0085\n')
+    await createWebAccount('agent-01', undefined, undefined, '  CFGMS-ENROLL-2.a.b\u0085\n')
     let body = JSON.parse((fetchMock.mock.calls.at(-1)![1] as RequestInit).body as string) as Record<string, unknown>
-    expect(body).toHaveProperty('enrollment_request', '  CFGMS-ENROLL-1.a.b\u0085\n')
+    expect(body).toHaveProperty('enrollment_request', '  CFGMS-ENROLL-2.a.b\u0085\n')
     await createWebAccount('agent-01', undefined, undefined, ' \u0085\u3000\n')
     body = JSON.parse((fetchMock.mock.calls.at(-1)![1] as RequestInit).body as string) as Record<string, unknown>
     expect(body).not.toHaveProperty('enrollment_request')
@@ -1074,14 +1074,14 @@ describe('updateWebAccount with enrollmentRequest', () => {
   })
 
   it('sends reset_credentials and enrollment_request, and returns the approved key with no link', async () => {
-    const result = await updateWebAccount('agent-01', { resetCredentials: true, enrollmentRequest: 'CFGMS-ENROLL-1.a.b' })
-    expect(sentBody()).toEqual({ reset_credentials: true, enrollment_request: 'CFGMS-ENROLL-1.a.b' })
+    const result = await updateWebAccount('agent-01', { resetCredentials: true, enrollmentRequest: 'CFGMS-ENROLL-2.a.b' })
+    expect(sentBody()).toEqual({ reset_credentials: true, enrollment_request: 'CFGMS-ENROLL-2.a.b' })
     expect(result.account.enrollment_key?.fingerprint).toBe('DFKS-JCEN-EJMP-LM44')
     expect(result.enrollmentMagicLink).toBeUndefined()
   })
 
   it('sends the request only together with resetCredentials', async () => {
-    await updateWebAccount('agent-01', { enrollmentRequest: 'CFGMS-ENROLL-1.a.b', disabled: true })
+    await updateWebAccount('agent-01', { enrollmentRequest: 'CFGMS-ENROLL-2.a.b', disabled: true })
     expect(sentBody()).toEqual({ disabled: true })
   })
 
@@ -1102,7 +1102,7 @@ describe('updateWebAccount with enrollmentRequest', () => {
     fetchMock.mockResolvedValue(
       new Response(JSON.stringify({ data: { ...keyData, enrollment_magic_link: 'deadbeef' } }), { status: 200 }),
     )
-    const err = await updateWebAccount('agent-01', { resetCredentials: true, enrollmentRequest: 'CFGMS-ENROLL-1.a.b' }).catch(
+    const err = await updateWebAccount('agent-01', { resetCredentials: true, enrollmentRequest: 'CFGMS-ENROLL-2.a.b' }).catch(
       (e: unknown) => e,
     )
     expect(err).toBeInstanceOf(AccountUpdateUncertainError)
@@ -1116,7 +1116,7 @@ describe('updateWebAccount with enrollmentRequest', () => {
     fetchMock.mockResolvedValue(
       new Response(JSON.stringify({ data: { ...keyData, enrollment_key: undefined } }), { status: 200 }),
     )
-    const err = await updateWebAccount('agent-01', { resetCredentials: true, enrollmentRequest: 'CFGMS-ENROLL-1.a.b' }).catch(
+    const err = await updateWebAccount('agent-01', { resetCredentials: true, enrollmentRequest: 'CFGMS-ENROLL-2.a.b' }).catch(
       (e: unknown) => e,
     )
     expect(err).toBeInstanceOf(AccountUpdateUncertainError)
@@ -1127,7 +1127,7 @@ describe('updateWebAccount with enrollmentRequest', () => {
 
   it('rejects a re-key answer of an unexpected shape with its own message', async () => {
     fetchMock.mockResolvedValue(new Response(JSON.stringify({ data: ['not', 'an', 'account'] }), { status: 200 }))
-    const err = await updateWebAccount('agent-01', { resetCredentials: true, enrollmentRequest: 'CFGMS-ENROLL-1.a.b' }).catch(
+    const err = await updateWebAccount('agent-01', { resetCredentials: true, enrollmentRequest: 'CFGMS-ENROLL-2.a.b' }).catch(
       (e: unknown) => e,
     )
     expect(err).toBeInstanceOf(AccountUpdateUncertainError)
@@ -1138,7 +1138,7 @@ describe('updateWebAccount with enrollmentRequest', () => {
 
   it('treats an unreadable 2xx re-key answer as uncertain, not as a failure to retry', async () => {
     fetchMock.mockResolvedValue(new Response('not json', { status: 200 }))
-    const err = await updateWebAccount('agent-01', { resetCredentials: true, enrollmentRequest: 'CFGMS-ENROLL-1.a.b' }).catch(
+    const err = await updateWebAccount('agent-01', { resetCredentials: true, enrollmentRequest: 'CFGMS-ENROLL-2.a.b' }).catch(
       (e: unknown) => e,
     )
     expect(err).toBeInstanceOf(AccountUpdateUncertainError)
@@ -1151,7 +1151,7 @@ describe('updateWebAccount with enrollmentRequest', () => {
     [409, 'ENROLLMENT_REQUEST_CURRENT_CREDENTIAL', /create a new authenticator/i],
   ])('maps %i %s without a message to a clear one', async (status, code, pattern) => {
     fetchMock.mockResolvedValue(errorResponse(status, code))
-    const err = await updateWebAccount('agent-01', { resetCredentials: true, enrollmentRequest: 'CFGMS-ENROLL-1.a.b' }).catch(
+    const err = await updateWebAccount('agent-01', { resetCredentials: true, enrollmentRequest: 'CFGMS-ENROLL-2.a.b' }).catch(
       (e: unknown) => e,
     )
     expect(err).toBeInstanceOf(AccountRequestError)

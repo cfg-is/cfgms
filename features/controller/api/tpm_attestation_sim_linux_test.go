@@ -520,7 +520,8 @@ func newTPMTApproved(t *testing.T) *tpmtApproved {
 	credID := make([]byte, 32)
 	_, err = rand.Read(credID)
 	require.NoError(t, err)
-	_, enrollReq, err := softauthn.NewEnrollmentRequest(signer, aaguidRPID, tpmtAgent, credID)
+	_, enrollReq, err := softauthn.NewEnrollmentRequest(signer, aaguidRPID, tpmtAgent,
+		softauthn.EnrollmentScope{RootScope: true}, credID)
 	require.NoError(t, err)
 
 	acct, err := f.server.loadAccountFromStore(ctx, tpmtAgent, "")

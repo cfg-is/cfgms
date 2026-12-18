@@ -173,8 +173,8 @@ func TestEligibilityRefusal(t *testing.T) {
 		"caller cannot set the flag": {
 			apiSoftwareAuthenticatorEligibility{TenantID: "acme-corp", SoftwareAuthenticatorAllowed: true}, tenantOpts, sameHostRecord(),
 			[]string{"needs the software-authenticator flag", "account:set-software-authenticator",
-				"'cfg authenticator request agent-1 --account agent-1-acme --output <file>'",
-				"'cfg account create --enrollment-request-file <file> --tenant-id acme-corp'",
+				"'cfg authenticator request agent-1 --account agent-1-acme --tenant-id acme-corp --output <file>'",
+				"'cfg account create --enrollment-request-file <file>'",
 				"'cfg account software-authenticator agent-1-acme --enabled=true'",
 				"'cfg authenticator enroll agent-1'"}},
 		"tpm required, record not tpm": {

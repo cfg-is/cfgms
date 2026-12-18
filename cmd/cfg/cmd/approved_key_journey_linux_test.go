@@ -501,12 +501,14 @@ func (c *journeyController) agentReadsWorkflows(t *testing.T, name string) {
 	assert.Contains(t, ran.stdout, "1.0.0")
 }
 
-// requestToFile runs `cfg authenticator request <name> --account <account> --output
-// <file>` on the agent host and returns the file and the fingerprint it printed.
+// requestToFile runs `cfg authenticator request <name> --account <account> --tenant-id
+// <journeyTenant> --output <file>` on the agent host and returns the file and the
+// fingerprint it printed.
 func requestToFile(t *testing.T, name, account string) (file, fingerprint string) {
 	t.Helper()
 	file = filepath.Join(t.TempDir(), name+".enroll-request")
-	return file, requestFingerprint(t, runAgent(t, "request", name, "--account", account, "--output", file))
+	return file, requestFingerprint(t, runAgent(t, "request", name, "--account", account, "--tenant-id", journeyTenant,
+		"--output", file))
 }
 
 // setupJourney prepares cfg and the controller for an agent enrollment journey: cfg's
@@ -552,12 +554,14 @@ func TestSoftwareAuthenticator_ApprovedKeyJourney(t *testing.T) {
 
 	// 1-2. Agent host: a local key, and the public enrollment request.
 	c.createAgentAuthenticator(t, journeyAgent)
-	reqOut := runAgent(t, "request", journeyAgent, "--account", journeyAgent)
+	reqOut := runAgent(t, "request", journeyAgent, "--account", journeyAgent, "--tenant-id", journeyTenant)
 	text := strings.TrimSpace(strings.SplitN(reqOut, "\n", 2)[0])
 	agentFP := requestFingerprint(t, reqOut)
+	assert.Contains(t, reqOut, "\nTenant: "+journeyTenant+"\n", "the agent sees the tenant it asks for")
 	parsed, err := softauthn.ParseEnrollmentRequest(text)
 	require.NoError(t, err, "the request cfg printed parses")
 	assert.Equal(t, journeyAgent, parsed.Account)
+	assert.Equal(t, journeyTenant, parsed.TenantID, "the request names the tenant")
 	assert.Equal(t, agentFP, parsed.Fingerprint)
 	store, err := newCredentialStore()
 	require.NoError(t, err)
@@ -569,7 +573,8 @@ func TestSoftwareAuthenticator_ApprovedKeyJourney(t *testing.T) {
 	stdout, stderr, err := c.runAdmin(t, "account", "create", "--username", journeyAgent, "--tenant-id", journeyTenant,
 		"--permission", journeyAgentPermissions[0], "--permission", journeyAgentPermissions[1], "--enrollment-request", text)
 	require.NoError(t, err, "account create: %s", stderr)
-	assert.Contains(t, stdout, "key fingerprint: "+agentFP, "cfg shows the administrator the agent's fingerprint")
+	assert.Contains(t, stdout, "in tenant "+journeyTenant+", key fingerprint: "+agentFP,
+		"cfg shows the administrator the agent's fingerprint and the tenant the request names")
 	assert.Contains(t, stdout, "Approved key fingerprint: "+agentFP, "the controller approved that key")
 	assert.Contains(t, stdout, "No enrollment link was issued")
 	noLinkOrToken(t, "account create stdout", stdout)
@@ -585,7 +590,8 @@ func TestSoftwareAuthenticator_ApprovedKeyJourney(t *testing.T) {
 	t.Run("account create --json, from a request file", func(t *testing.T) {
 		c.createAgentAuthenticator(t, journeyAgentJSON)
 		reqFile := filepath.Join(t.TempDir(), journeyAgentJSON+".request")
-		fp := requestFingerprint(t, runAgent(t, "request", journeyAgentJSON, "--account", journeyAgentJSON, "--output", reqFile))
+		fp := requestFingerprint(t, runAgent(t, "request", journeyAgentJSON, "--account", journeyAgentJSON,
+			"--tenant-id", journeyTenant, "--output", reqFile))
 		stdout, stderr, err := c.runAdmin(t, "account", "create", "--tenant-id", journeyTenant,
 			"--permission", journeyAgentPermissions[0], "--enrollment-request-file", reqFile, "--json")
 		require.NoError(t, err, "account create --json: %s", stderr)
@@ -601,6 +607,40 @@ func TestSoftwareAuthenticator_ApprovedKeyJourney(t *testing.T) {
 		fingerprints[journeyAgentJSON] = fp
 	})
 
+	t.Run("the controller refuses a request for another tenant", func(t *testing.T) {
+		// A second tenant, and an agent whose request names it. The administrator tries
+		// to approve the request for an account of the same name in journeyTenant, as an
+		// administrator of another tenant who saw the public request would.
+		const otherTenant, capturedAgent = "msp-other", "agent-03"
+		c.adminCall(http.MethodPost, "/api/v1/tenants",
+			map[string]string{"id": otherTenant, "name": otherTenant, "parent_id": journeyRootTenant}, http.StatusCreated)
+		c.createAgentAuthenticator(t, capturedAgent)
+		reqOut := runAgent(t, "request", capturedAgent, "--account", capturedAgent, "--tenant-id", otherTenant)
+		other := strings.TrimSpace(strings.SplitN(reqOut, "\n", 2)[0])
+		tapsBefore := len(c.tapped())
+
+		// cfg refuses the differing --tenant-id itself and sends nothing ...
+		_, _, err := c.runAdmin(t, "account", "create", "--tenant-id", journeyTenant, "--enrollment-request", other)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "is not the tenant the enrollment request was made for")
+		assert.Len(t, c.tapped(), tapsBefore, "nothing was sent")
+
+		// ... and the controller, the gate, refuses it when cfg's check is bypassed by
+		// calling the API directly (with the presence tap the route requires).
+		raw := c.adminCall(http.MethodPost, "/api/v1/accounts", map[string]any{
+			"username": capturedAgent, "tenant_id": journeyTenant, "permissions": journeyAgentPermissions[:1],
+			"enrollment_request": other,
+		}, http.StatusBadRequest)
+		assert.Contains(t, string(raw), "ENROLLMENT_REQUEST_WRONG_TENANT")
+		assert.NotContains(t, string(raw), otherTenant, "the refusal names neither tenant")
+		assert.NotContains(t, string(raw), journeyTenant, "the refusal names neither tenant")
+		c.adminCall(http.MethodGet, "/api/v1/accounts/"+capturedAgent, nil, http.StatusNotFound)
+		assert.Empty(t, c.accountCreatedAudit(t, capturedAgent), "nothing was created or approved")
+		out, err := runAuthenticatorWithEnrollment(t, "enroll", capturedAgent)
+		require.Error(t, err, out)
+		assert.Contains(t, err.Error(), "ENROLLMENT_KEY_NOT_APPROVED", "the agent finds no approval")
+	})
+
 	t.Run("audit of the creates holds no link or token", func(t *testing.T) {
 		require.Len(t, fingerprints, 2, "both accounts were created")
 		for username, fp := range fingerprints {
@@ -610,6 +650,7 @@ func TestSoftwareAuthenticator_ApprovedKeyJourney(t *testing.T) {
 			assert.Equal(t, false, d["enrollment_link_minted"])
 			assert.Equal(t, true, d["enrollment_key_approved"])
 			assert.Equal(t, fp, d["key_fingerprint"])
+			assert.Equal(t, journeyTenant, d["request_tenant_id"], "the audit records the tenant the request named")
 			assert.NotContains(t, d, "delivery_method", "no link was delivered")
 			raw, err := json.Marshal(created[0])
 			require.NoError(t, err)
@@ -631,6 +672,8 @@ func TestSoftwareAuthenticator_ApprovedKeyJourney(t *testing.T) {
 
 	// 5. Agent host: enroll in a live ceremony, with no link.
 	out := runAgent(t, "enroll", journeyAgent)
+	assert.Contains(t, out, fmt.Sprintf("Registering authenticator %q as account %s in tenant %s\n", journeyAgent,
+		journeyAgent, journeyTenant), "the agent shows the tenant the controller reports before it registers")
 	assert.Contains(t, out, fmt.Sprintf("Authenticator %q enrolled", journeyAgent))
 	rec, err = loadAuthenticatorRecord(context.Background(), store, journeyAgent)
 	require.NoError(t, err)
@@ -642,7 +685,7 @@ func TestSoftwareAuthenticator_ApprovedKeyJourney(t *testing.T) {
 		assert.NotContains(t, c.accountGet(t, journeyAgent), "enrollment_key", "no approved key is pending")
 		// Another key that asks to enroll on the same account finds no approval.
 		c.createAgentAuthenticator(t, "agent-01-spare")
-		runAgent(t, "request", "agent-01-spare", "--account", journeyAgent)
+		runAgent(t, "request", "agent-01-spare", "--account", journeyAgent, "--tenant-id", journeyTenant)
 		out, err := runAuthenticatorWithEnrollment(t, "enroll", "agent-01-spare")
 		require.Error(t, err, out)
 		assert.Contains(t, err.Error(), "ENROLLMENT_KEY_NOT_APPROVED")

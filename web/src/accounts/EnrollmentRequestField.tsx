@@ -108,7 +108,7 @@ export function EnrollmentRequestField({
       </label>
       <textarea
         id={textId}
-        placeholder="CFGMS-ENROLL-1.…"
+        placeholder="CFGMS-ENROLL-2.…"
         rows={3}
         value={value}
         onChange={(e) => onChange(e.target.value)}
@@ -146,7 +146,13 @@ export function EnrollmentRequestField({
               {request.fingerprint}
             </b>
           </div>
-          <div>Compare this fingerprint with the one shown on the agent host before {action}.</div>
+          <div>
+            Tenant:{' '}
+            <b data-testid="account-enrollment-request-tenant">
+              {request.rootScope ? 'root scope' : request.tenantId}
+            </b>
+          </div>
+          <div>Compare this fingerprint and tenant with the ones shown on the agent host before {action}.</div>
         </div>
       )}
       {children}

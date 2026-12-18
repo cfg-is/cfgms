@@ -39,16 +39,16 @@ the PR has been merged into the base branch:
 
 ```bash
 # For each "PR: #MMM" referenced in ## Dependencies:
-git fetch origin develop
+git fetch origin main
 gh pr view <MMM> --repo cfg-is/cfgms --json state,mergeCommit -q '.state + " " + (.mergeCommit.oid // "none")'
 # If state != MERGED, halt.
-# If state == MERGED, verify the merge commit is reachable from origin/develop:
-git merge-base --is-ancestor <MERGE_SHA> origin/develop && echo "OK" || echo "NOT_MERGED_INTO_BASE"
+# If state == MERGED, verify the merge commit is reachable from origin/main:
+git merge-base --is-ancestor <MERGE_SHA> origin/main && echo "OK" || echo "NOT_MERGED_INTO_BASE"
 ```
 
 If any dependency is not yet merged into the base branch:
 1. Do NOT start coding.
-2. Post a comment on the story: `Halted: depends on #MMM (PR #PPP) which is not yet merged into develop. Re-queue when dependency lands.`
+2. Post a comment on the story: `Halted: depends on #MMM (PR #PPP) which is not yet merged into main. Re-queue when dependency lands.`
 3. Exit cleanly (the work is dispatched again later).
 
 Building a story before its dependencies have merged makes the change overwrite

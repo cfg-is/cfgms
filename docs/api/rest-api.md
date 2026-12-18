@@ -5553,7 +5553,7 @@ a new link.
 A request that carries `enrollment_request` approves an agent's authenticator key
 instead and mints **no** link: the account's first passkey is the key the request
 names, registered through the enrollment-key ceremony. The request names the account
-it is for and is refused for any other username. See
+it is for and its tenant, and is refused for any other username or tenant. See
 [Approving an agent key](#approving-an-agent-key-enrollment_request) below.
 
 An agent account is never given an enrollment link. An existing account is an agent
@@ -5636,7 +5636,7 @@ a message naming one of the account's permissions.
 | `tenant_id` | string | Scope account to this tenant subtree. Mutually exclusive with `root_scope`. |
 | `permissions` | array | Permission IDs (e.g. `"steward:list"`). Unknown IDs are rejected. |
 | `reset_credentials` | bool | Re-provision an existing account to zero passkeys and mint a fresh enrollment link (or approve the key in `enrollment_request`). An agent account's reset needs `enrollment_request` (`409 ENROLLMENT_REQUEST_REQUIRED` otherwise). |
-| `enrollment_request` | string | Optional. The text form of an agent's signed enrollment request (`CFGMS-ENROLL-1.…`) made for this `username`. Approves that public key for the account; no enrollment link is minted. |
+| `enrollment_request` | string | Optional. The text form of an agent's signed enrollment request (`CFGMS-ENROLL-2.…`) made for this `username` in the account's tenant (or root scope). Approves that public key for the account; no enrollment link is minted. |
 
 A root-scope account belongs to the deployment's root tenant (the single tenant with no
 parent): responses report that tenant's ID in `tenant_id` alongside `root_scope: true`.
@@ -5645,10 +5645,16 @@ Root authority comes only from `root_scope`; an empty tenant never means root.
 ##### Approving an agent key (`enrollment_request`)
 
 An agent host's software authenticator makes a signed enrollment request: its public
-key, credential ID, the relying party ID of the controller it is for and the username
-of the account it is for, signed by that key. The request holds nothing secret. The
-username binding means an administrator who sees a request meant for another account,
-in another tenant, cannot approve it for an account of their own. When
+key, credential ID, the relying party ID of the controller it is for, the username of
+the account it is for and that account's tenant ID (or root scope), signed by that key.
+The request holds nothing secret. Usernames are unique across all tenants, so the
+username binding alone would let an administrator of another tenant who sees the
+request create that username in their own tenant; the tenant binding refuses that: the
+key is approved only for an account, as the write leaves it, in the tenant the request
+names (on create the body's `tenant_id` or `root_scope`, or the caller's own tenant
+when neither is given; on an upsert the resulting record; on `PUT` the account's
+current tenant). A request in the previous form (`CFGMS-ENROLL-1.…`) names no tenant
+and is refused. When
 `enrollment_request` is present,
 the account records the key as its **approved enrollment key**, and no
 `enrollment_magic_link` is returned (`has_outstanding_enrollment_link` is `false`).
@@ -5664,15 +5670,19 @@ The request is checked with the body, before any account is read:
 
 | Status | Code | Condition |
 |--------|------|-----------|
+| 400 | `ENROLLMENT_REQUEST_VERSION` | The text is a version 1 request (`CFGMS-ENROLL-1.`), made by an older `cfg`; it names no tenant. The agent makes a new request with a current `cfg`. |
 | 400 | `INVALID_ENROLLMENT_REQUEST` | The text does not parse or its signature does not verify. The message does not echo the input. |
 | 503 | `WEBAUTHN_NOT_CONFIGURED` | The controller has no WebAuthn relying party. |
 | 400 | `ENROLLMENT_REQUEST_WRONG_CONTROLLER` | The request is bound to a different relying party ID than this controller's. |
 | 400 | `ENROLLMENT_REQUEST_WRONG_ACCOUNT` | The request was made for a different username than the body's `username`. The message does not echo either. |
 
-After the authorization checks, the account state is checked:
+After the authorization checks, so that a caller outside the account's scope gets the
+scope refusal, the tenant binding and the account state are checked:
 
 | Status | Code | Condition |
 |--------|------|-----------|
+| 400 | `ENROLLMENT_REQUEST_WRONG_TENANT` | The request names another tenant than the account's, as this write leaves it, or names root scope for a tenant-scoped account, or a tenant for a root-scope account. Nothing is written. The message names neither tenant. |
+| 409 | `ENROLLMENT_REQUEST_SCOPE_CHANGE` | An upsert that carries a request would also move the existing account to another tenant or scope. A key is never approved in the write that moves the account, because the request would be checked against the tenant that write chose. Nothing is written; move the account in its own write first. |
 | 409 | `ALREADY_ENROLLED` | The account would still hold a passkey. Send `reset_credentials: true` to wipe them and approve the key. |
 | 409 | `ENROLLMENT_REQUEST_CURRENT_CREDENTIAL` | `reset_credentials: true` with a request whose credential ID is a passkey the account holds before the reset. A re-key never approves the credential it removes: create a new authenticator and its request. |
 | 409 | `CREDENTIAL_REVOKED` | The credential ID is one of the account's revoked passkeys. |
@@ -5699,6 +5709,8 @@ The audit event of the write (`account.created` or `account.reset`) carries:
 |--------|------|
 | `enrollment_key_approved` | Always: whether this request approved a key. |
 | `key_fingerprint` | This request approved a key: its fingerprint. |
+| `request_tenant_id` | This request approved a key for a tenant-scoped account: the tenant the request named (the account's). |
+| `request_root_scope` | This request approved a key: whether the request named root scope. |
 | `carried_key_fingerprint` | An upsert kept the pending key the account already had. |
 | `replaced_key_fingerprint` | The write replaced a pending key: by a newly approved key or by nothing. |
 
@@ -5825,9 +5837,13 @@ the registration. Both routes are public and rate limited like the other passkey
 `begin` resolves the account by username, with one read of the account store, and
 requires an unexpired approval of the credential ID. It answers with the WebAuthn
 creation options (for a root agent account, with the TPM challenge, as on every
-registration of such an account), so a caller holding the public enrollment request
-learns whether the account is a root agent account and its WebAuthn user handle; both
-are bound to that request, whose holder could learn them by enrolling.
+registration of such an account) and one extra top-level member, `cfgmsEnrollment`:
+`{"tenant_id": "<tenant>"}` for a tenant-scoped account or `{"root_scope": true}`.
+`cfg authenticator enroll` shows it and refuses to register when it is not the tenant
+its request named. A caller holding the public enrollment request therefore learns
+whether the account is a root agent account, its WebAuthn user handle and its tenant;
+all are bound to that request, which already names the tenant (the approval was
+refused for any other), and whose holder could learn the rest by enrolling.
 
 Pending ceremonies are capped in total and per account: an account has at most 4
 pending ceremonies, so a party holding one public request cannot fill the total cap
@@ -6041,7 +6057,7 @@ credential (permissions or `disabled` only) is not subject to it.
   "permissions": ["steward:list", "steward:read-scripts"],
   "disabled": false,
   "reset_credentials": false,
-  "enrollment_request": "CFGMS-ENROLL-1...."
+  "enrollment_request": "CFGMS-ENROLL-2...."
 }
 ```
 
@@ -6053,9 +6069,11 @@ software credential held), which is never given a link: its reset must carry
 
 `enrollment_request` re-keys an agent account. It is checked as on
 [`POST /api/v1/accounts`](#approving-an-agent-key-enrollment_request) (`400
-INVALID_ENROLLMENT_REQUEST`, `ENROLLMENT_REQUEST_WRONG_CONTROLLER` or
-`ENROLLMENT_REQUEST_WRONG_ACCOUNT`, before the account is read; then the permission
-ceiling above) and approves the key it names; any link the account held is revoked and
+ENROLLMENT_REQUEST_VERSION`, `INVALID_ENROLLMENT_REQUEST`,
+`ENROLLMENT_REQUEST_WRONG_CONTROLLER` or `ENROLLMENT_REQUEST_WRONG_ACCOUNT`, before the
+account is read; then the permission ceiling above; then `400
+ENROLLMENT_REQUEST_WRONG_TENANT` unless the request names the account's current tenant,
+or root scope for a root-scope account) and approves the key it names; any link the account held is revoked and
 none is minted. The request must come from a new authenticator: one naming a passkey
 the account holds before the reset is refused. It is accepted with
 `reset_credentials: true`, or without it for an account that holds no passkey. The
@@ -6069,6 +6087,7 @@ After the tenant scope and permission checks:
 | 403 | `PERMISSION_ESCALATION` | `reset_credentials: true` or `enrollment_request` for an account that would sign in with a permission the caller does not hold (see Permission ceiling). Nothing is written and no session is revoked. |
 | 409 | `ENROLLMENT_REQUEST_REQUIRED` | `reset_credentials: true` without `enrollment_request` for an agent account. Nothing is written and no session is revoked. |
 | 409 | `ENROLLMENT_REQUEST_CURRENT_CREDENTIAL` | `reset_credentials: true` with a request whose credential ID is a passkey the account holds before the reset. Create a new authenticator and its request. Nothing is written. |
+| 400 | `ENROLLMENT_REQUEST_WRONG_TENANT` | `enrollment_request` made for another tenant than the account's (or for root scope on a tenant-scoped account, or the reverse). Nothing is written. |
 | 409 | `ALREADY_ENROLLED` | `enrollment_request` without `reset_credentials` for an account that holds a passkey. |
 | 409 | `CREDENTIAL_REVOKED` | The request's credential ID is one of the account's revoked passkeys. |
 

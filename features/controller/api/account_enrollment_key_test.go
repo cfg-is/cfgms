@@ -49,15 +49,35 @@ func ekSetWebAuthn(t *testing.T, server *Server) {
 	server.SetWebAuthn(wa)
 }
 
-// ekRequest builds a signed enrollment request for rpID and account with a fresh key.
+// ekRootTenant is the tenant ekRequest binds its request to: the tenant an account
+// created by testAdminPrincipal without tenant_id or root_scope lands in (the caller's
+// own tenant).
+var ekRootTenant = softauthn.EnrollmentScope{TenantID: testRootTenantID}
+
+// ekTenant is the tenant binding of a request for an account in tenantID.
+func ekTenant(tenantID string) softauthn.EnrollmentScope {
+	return softauthn.EnrollmentScope{TenantID: tenantID}
+}
+
+// ekRootScope is the tenant binding of a request for a root-scope account.
+var ekRootScope = softauthn.EnrollmentScope{RootScope: true}
+
+// ekRequest builds a signed enrollment request for rpID and account in ekRootTenant
+// with a fresh key.
 func ekRequest(t *testing.T, rpID, account string) (string, *softauthn.EnrollmentRequest) {
+	t.Helper()
+	return ekRequestIn(t, rpID, account, ekRootTenant)
+}
+
+// ekRequestIn is ekRequest for an account in the tenant (or root scope) scope names.
+func ekRequestIn(t *testing.T, rpID, account string, scope softauthn.EnrollmentScope) (string, *softauthn.EnrollmentRequest) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
 	credID := make([]byte, 32)
 	_, err = rand.Read(credID)
 	require.NoError(t, err)
-	text, req, err := softauthn.NewEnrollmentRequest(key, rpID, account, credID)
+	text, req, err := softauthn.NewEnrollmentRequest(key, rpID, account, scope, credID)
 	require.NoError(t, err)
 	return text, req
 }
@@ -147,7 +167,7 @@ func TestApprovedEnrollmentKey_Matches(t *testing.T) {
 	t.Run("other key with the same credential ID does not", func(t *testing.T) {
 		otherKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		require.NoError(t, err)
-		_, req, err := softauthn.NewEnrollmentRequest(otherKey, aaguidRPID, username, cred.ID)
+		_, req, err := softauthn.NewEnrollmentRequest(otherKey, aaguidRPID, username, ekRootTenant, cred.ID)
 		require.NoError(t, err)
 		assert.False(t, newApprovedEnrollmentKey(req, "admin", time.Now(), time.Hour).matches(&cred))
 	})
@@ -290,7 +310,7 @@ func TestAccounts_CreateWithEnrollmentRequest_Refusals(t *testing.T) {
 	t.Run("another tenant's administrator cannot approve the request for an account of theirs", func(t *testing.T) {
 		server := ekServer(t)
 		seedAccountTenants(t, server)
-		text, parsed := ekRequest(t, ekRPID, "c2-agent")
+		text, parsed := ekRequestIn(t, ekRPID, "c2-agent", ekTenant("client-2"))
 		outsider := &Principal{ID: "client1-admin", TenantID: "client-1", Assurance: session.AssuranceStrong}
 		rec := postAccount(t, server, outsider, AccountRequest{Username: "c1-capture", TenantID: "client-1", EnrollmentRequest: text})
 		assert.Equal(t, http.StatusBadRequest, rec.Code, "body: %s", rec.Body.String())
@@ -432,7 +452,7 @@ func TestAccounts_Upsert_MoveDropsPendingKey(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			server := ekServer(t)
 			seedAccountTenants(t, server)
-			text, parsed := ekRequest(t, ekRPID, "agent-mv")
+			text, parsed := ekRequestIn(t, ekRPID, "agent-mv", ekTenant("client-2"))
 			rec := postAccount(t, server, admin, AccountRequest{Username: "agent-mv", TenantID: "client-2", EnrollmentRequest: text})
 			require.Equal(t, http.StatusCreated, rec.Code, "body: %s", rec.Body.String())
 
@@ -454,7 +474,7 @@ func TestAccounts_Upsert_MoveDropsPendingKey(t *testing.T) {
 	t.Run("same tenant named again keeps it", func(t *testing.T) {
 		server := ekServer(t)
 		seedAccountTenants(t, server)
-		text, _ := ekRequest(t, ekRPID, "agent-st")
+		text, _ := ekRequestIn(t, ekRPID, "agent-st", ekTenant("client-2"))
 		rec := postAccount(t, server, admin, AccountRequest{Username: "agent-st", TenantID: "client-2", EnrollmentRequest: text})
 		require.Equal(t, http.StatusCreated, rec.Code, "body: %s", rec.Body.String())
 		rec = postAccount(t, server, admin, AccountRequest{Username: "agent-st", TenantID: "client-2"})
@@ -606,7 +626,7 @@ func TestAccounts_RevokeEnrollmentKey(t *testing.T) {
 	t.Run("out-of-tenant caller is 403 and learns nothing", func(t *testing.T) {
 		server := ekServer(t)
 		seedAccountTenants(t, server)
-		text, _ := ekRequest(t, ekRPID, "c2-agent")
+		text, _ := ekRequestIn(t, ekRPID, "c2-agent", ekTenant("client-2"))
 		rec := postAccount(t, server, admin, AccountRequest{Username: "c2-agent", TenantID: "client-2", EnrollmentRequest: text})
 		require.Equal(t, http.StatusCreated, rec.Code, "body: %s", rec.Body.String())
 		rec = postAccount(t, server, admin, AccountRequest{Username: "c2-plain", TenantID: "client-2"})
@@ -689,7 +709,7 @@ var ekAgentShapes = []ekAgentShape{
 		ekSetStoredFlag(t, server, username)
 	}},
 	{"approved key pending", func(t *testing.T, server *Server, username string) {
-		text, _ := ekRequest(t, aaguidRPID, username)
+		text, _ := ekRequestIn(t, aaguidRPID, username, ekTenant("msp-a"))
 		rec := postAccount(t, server, testAdminPrincipal(), AccountRequest{Username: username, TenantID: "msp-a", EnrollmentRequest: text})
 		require.Equal(t, http.StatusCreated, rec.Code, "body: %s", rec.Body.String())
 	}},
@@ -840,7 +860,7 @@ func TestAccounts_PutResetWithEnrollmentRequestRekeysAgent(t *testing.T) {
 	credID := make([]byte, 32)
 	_, err = rand.Read(credID)
 	require.NoError(t, err)
-	text, parsed, err := softauthn.NewEnrollmentRequest(key, aaguidRPID, env.username, credID)
+	text, parsed, err := softauthn.NewEnrollmentRequest(key, aaguidRPID, env.username, env.scope(), credID)
 	require.NoError(t, err)
 	env.key, env.credID = key, credID
 
@@ -895,7 +915,7 @@ func TestAccounts_PutEnrollmentRequest(t *testing.T) {
 		env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
 		require.Equal(t, http.StatusCreated, env.register().Code)
 		before := env.stored()
-		text, _ := ekRequest(t, aaguidRPID, env.username)
+		text, _ := ekRequestIn(t, aaguidRPID, env.username, env.scope())
 
 		rec := putAccount(t, env.server, admin, env.username, AccountUpdateRequest{EnrollmentRequest: text})
 		assert.Equal(t, http.StatusConflict, rec.Code, "body: %s", rec.Body.String())
@@ -906,7 +926,7 @@ func TestAccounts_PutEnrollmentRequest(t *testing.T) {
 		server := ekShapeServer(t)
 		ekPersonAccount(t, server, "person-k")
 		require.True(t, enrollmentLinkOutstanding(ekStored(t, server, "person-k")))
-		text, parsed := ekRequest(t, aaguidRPID, "person-k")
+		text, parsed := ekRequestIn(t, aaguidRPID, "person-k", ekTenant("msp-a"))
 
 		rec := putAccount(t, server, admin, "person-k", AccountUpdateRequest{EnrollmentRequest: text})
 		require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())

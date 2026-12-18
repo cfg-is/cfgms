@@ -39,7 +39,7 @@ never paste raw findings into an issue body.
 drive through its three verbs, not something to re-implement by hand:
 
 ```bash
-.claude/tooling/security-review/security-review.sh launch <ref> [--scope-file <path>] [--path <subtree>]...  # start a new sweep (usually `develop`)
+.claude/tooling/security-review/security-review.sh launch <ref> [--scope-file <path>] [--path <subtree>]...  # start a new sweep (usually `main`)
 .claude/tooling/security-review/security-review.sh resume <sweep-id> [--scope-file <path>]                    # continue an interrupted or parked sweep
 .claude/tooling/security-review/security-review.sh status <sweep-id>                                          # print per-lane x per-step coverage plus the G-2/G-3 plan coverage-gate result, read-only
 ```
@@ -67,7 +67,7 @@ omission from a missing file. It is prose only — it does not bound which files
 
 `--path <subtree>` (repeatable, `launch` only) bounds the sweep itself to one or more
 repository-relative subtrees instead of the whole repository — e.g.
-`launch develop --path pkg/cert --path pkg/session`. A bounded sweep is a first-class operation,
+`launch main --path pkg/cert --path pkg/session`. A bounded sweep is a first-class operation,
 not a pruned full-repository plan: the bundle's `01-tree.tsv`/`03-routes.tsv`, the planner prompt's
 file inventory, the finalized plan, and `report/consolidated.md`'s coverage table all describe only
 the named subtree(s), and the report states the scope explicitly so a short-looking step count
@@ -271,7 +271,7 @@ its shape check at runtime; that is a code defect to fix, not a finding to triag
 `report/consolidated.md` opens with a per-lane × per-step coverage table — counts of `complete` /
 `parked` / `refused` / `failed` — before any findings, so a sweep where a lane refused a third of
 its steps is visibly incomplete on the first screen. Findings are de-duplicated on
-`file` + `symbol` + normalised `cwe` (never on line number, which rots as `develop` advances) and
+`file` + `symbol` + normalised `cwe` (never on line number, which rots as `main` advances) and
 sorted by verification verdict first, then multi-lane agreement, then severity, then confidence.
 A single-lane finding is not noise by default — the whole reason for running multiple labs is that
 the unique findings are often the valuable ones.
