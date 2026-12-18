@@ -658,6 +658,8 @@ model.
 |---|---|---|---|---|
 | `allow_downgrade` | boolean | `false` | optional | Permit installing a version older than or equal to the running version |
 | `desired_version` | string | `""` | optional | Controller-declared target steward binary version (e.g. `v0.5.21`). When set and different from the running version, the convergence loop retries the launcher swap for the staged binary. Empty disables version-convergence auto-upgrade. |
+| `desired_launcher_version` | string | `""` | optional | Controller-declared launcher (`cfgms-steward-launcher`) version. When set and different from the running launcher, the steward fetches, verifies and places that launcher on config arrival and on each convergence tick. Empty means no launcher rollout. Delivered by the controller only: a value in a local config file is cleared. Written through the launcher rollout routes, not the general config write. See [Fleet Upgrades: Launchers](../deployment/fleet-upgrades.md#launchers). |
+| `allow_launcher_downgrade` | boolean | `false` | optional | Permit placing a `desired_launcher_version` older than the running launcher. Separate from `allow_downgrade`, and taken from the same config level as `desired_launcher_version`. Delivered by the controller only. |
 
 #### `steward.reboot_window`
 
