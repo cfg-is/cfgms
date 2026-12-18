@@ -9,24 +9,23 @@ platform/backend/integration matrix before running checks.
 
 - [ ] Required CI checks ran for real at the intended revision/merge context;
   distinguish stubbed contexts, credential-dependent skips and deferred jobs.
-- [ ] The latest scheduled (daily) runs of `integration-tests` (`test-suite.yml`),
-  `steward-compat-e2e` (`steward-compat-e2e.yml`), Postgres + schema-compat
-  (`cross-platform-build.yml`) and Controller Integration (`production-gates.yml`)
-  are green on the release SHA. In the merge queue these are stubbed or path-gated
+- [ ] A release is an annotated `vX.Y.Z` tag on a `main` commit (see
+  [Git Tags and Releases](../development/versioning-policy.md#git-tags-and-releases)); the
+  release SHA is that commit. The latest scheduled (daily) runs of
+  `integration-tests` (`test-suite.yml`), `steward-compat-e2e`
+  (`steward-compat-e2e.yml`), Postgres + schema-compat
+  (`cross-platform-build.yml`) and Controller Integration and
+  `security-deployment-gate` (`production-gates.yml`) are green on the release
+  SHA. In the merge queue these are stubbed or path-gated
   (see the [workflows README](../../.github/workflows/README.md#gate-jobs-stubbed-and-path-gated-contexts-ci-trim-phase-1b)),
-  so a passing required context there is not evidence they ran. The develop -> main
-  release pull request runs the real `integration-tests`, `security-deployment-gate`,
-  `trivy-scan`, Controller Integration and `zizmor` jobs and its gates require them;
-  check their `(run)`/`(scan)`/`(audit)` jobs on that pull request. main's four
-  original contexts can already be green from the merge queue's runs on the same
-  SHA, so check that the four `release-gate-*` contexts (`release-gate-tests`,
-  `release-gate-production`, `release-gate-security`, `release-gate-zizmor`) passed
-  on the pull request itself, from a run of that pull request (see
-  [Release pull requests](../../.github/workflows/README.md#release-pull-requests)).
-  A pull request retargeted from develop to main has no `release-gate-*` run until
-  the next push or a close and reopen. `steward-compat-e2e`
-  and Postgres + schema-compat do not run on it: if the release SHA has no green
-  scheduled run of those, dispatch each workflow on it
+  so a passing required context there is not evidence they ran. The `v*` tag
+  push itself runs `integration-tests` (`test-suite.yml`),
+  `steward-compat-e2e` (`steward-compat-e2e.yml`) and `trivy-scan` with the
+  secret scan (`security-scan.yml`; `nancy-scan` runs only on the daily
+  schedule or a dispatch), plus `release.yml` for
+  `v*.*.*` tags; it does not run `production-gates.yml` or
+  `cross-platform-build.yml`. If the release SHA has no green run of a workflow,
+  dispatch it on the release ref
   (`gh workflow run <workflow> --ref <release ref>`) and check the `(run)` jobs.
 - [ ] Relevant unit, integration, architecture, frontend, lint and security checks
   passed. Use [the validation map](testing-strategy.md) and current Makefile.

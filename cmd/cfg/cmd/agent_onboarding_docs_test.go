@@ -652,12 +652,12 @@ func TestAgentOnboardingGuide_StatesTheContract(t *testing.T) {
 		assert.True(t, strings.Contains(lower, strings.ToLower(phrase)), "the guide must state %q", phrase)
 	}
 
-	// The flag is set before the link is redeemed.
+	// The flag is set before `cfg authenticator enroll` runs.
 	flagAt := strings.Index(doc, "cfg account software-authenticator")
 	enrollAt := strings.Index(doc, "cfg authenticator enroll")
 	require.GreaterOrEqual(t, flagAt, 0)
 	require.GreaterOrEqual(t, enrollAt, 0)
-	assert.Less(t, flagAt, enrollAt, "the account flag must be set before the enrollment link is redeemed")
+	assert.Less(t, flagAt, enrollAt, "the account flag must be set before `cfg authenticator enroll` runs")
 
 	// Enrollment is by the approved key: enroll takes the authenticator name and nothing
 	// else, so no command line carries a link, a token or any other input.
@@ -812,11 +812,11 @@ func TestAgentOnboardingDocChecks_RejectBadInput(t *testing.T) {
 			[]string{"--authenticator", "agent-1", "account", "software-authenticator", "agent-admin", "--enabled=true"}))
 	})
 	t.Run("extraction", func(t *testing.T) {
-		doc := "text\n```bash\n# comment\nprintf '%s' \"$LINK\" | cfg authenticator enroll agent-1 --link-stdin\nCFGMS_AUTHENTICATOR=a cfg token list # tail\ncfg tenant break-glass client-1 \\\n  --reason account_recovery\n```\ncfg not-in-a-block\n"
+		doc := "text\n```bash\n# comment\nprintf '%s' \"$REQUEST\" | cfg account create --username agent-1 --enrollment-request-file -\nCFGMS_AUTHENTICATOR=a cfg token list # tail\ncfg tenant break-glass client-1 \\\n  --reason account_recovery\n```\ncfg not-in-a-block\n"
 		got, err := cfgInvocations(codeBlockLines(doc))
 		require.NoError(t, err)
 		assert.Equal(t, [][]string{
-			{"authenticator", "enroll", "agent-1", "--link-stdin"},
+			{"account", "create", "--username", "agent-1", "--enrollment-request-file", "-"},
 			{"token", "list"},
 			{"tenant", "break-glass", "client-1", "--reason", "account_recovery"},
 		}, got)
