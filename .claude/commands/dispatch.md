@@ -81,7 +81,7 @@ For each branch name:
       ```bash
       git ls-remote --heads origin <BRANCH>
       ```
-      If it exists, the run starts from its head (when the head is not already contained in develop). If not, the run starts from develop and publishes a new branch.
+      If it exists, the run starts from its head (when the head is not already contained in main). If not, the run starts from main and publishes a new branch.
 
    b. **Auto-detect issue from branch pattern** `story-(\d+)`:
       If found, fetch the issue for quality context (warnings only).

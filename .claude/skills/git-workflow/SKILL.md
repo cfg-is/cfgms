@@ -12,14 +12,13 @@ user-invocable: false
 - Tooling branches: `tooling/[description]`
 
 ## Merge Target Rules (CRITICAL)
-- `feature/*` → `develop` (ALWAYS — standard development)
+- `feature/*` → `main` (ALWAYS — standard development)
 - `hotfix/*` → `main` (emergency fixes only)
-- `tooling/*` → `develop` (tooling/infrastructure changes)
-- `develop` → `main` (release PRs only)
-- `feature/*` → `main` — **BLOCKED** (violates GitFlow)
+- `tooling/*` → `main` (tooling/infrastructure changes)
+- Any other base — **BLOCKED**. `develop` is retired and read-only.
 
 ## PR Creation
-- Always use `--base develop` for feature and tooling branches
+- Always use `--base main` for feature and tooling branches
 - Check for existing PR on branch before creating: `gh pr list --head [branch] --state=open`
 - If existing PR found, update it with `gh pr edit` instead of creating duplicate
 
@@ -31,8 +30,7 @@ user-invocable: false
 ## Branch Validation
 
 Determine the correct PR base branch from the current branch name:
-- `feature/*` or `tooling/*` → base is `develop`
-- `hotfix/*` → base is `main`
+- `feature/*`, `tooling/*` or `hotfix/*` → base is `main`
 - Anything else → ERROR: unexpected branch pattern
 
 Use `git branch --show-current` to get the current branch, then match the prefix.
