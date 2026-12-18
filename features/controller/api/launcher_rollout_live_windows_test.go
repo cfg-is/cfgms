@@ -79,6 +79,10 @@ func liveServiceDiagnostics() [][2]string {
 }
 
 // liveGuardSettled: on Windows the guard lock alone tells that the guard ended.
+// That holds because the guard keeps guard.lock until after it removed its
+// scheduled task (Guard.Run releases the lock in a defer, and the registration
+// is removed inside Run, features/steward/launcherupdate/guard.go); if that order
+// changes, this wait must also check that the task is gone.
 func liveGuardSettled() (bool, string) { return true, "" }
 
 // writeLiveTokenFile creates path holding token, owned by BUILTIN\Administrators

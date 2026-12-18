@@ -1486,7 +1486,10 @@ jobs:
       contents: read
     needs: changes
     runs-on: windows-latest
-    timeout-minutes: 25
+    # 60, not 25: after the real Windows tests (up to 20 minutes) the live
+    # steward rollout test runs for up to 25 more (see the Linux job), and the
+    # Windows builds are slower.
+    timeout-minutes: 60
     if: always() && needs.changes.outputs.code == 'true'
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1516,6 +1519,10 @@ jobs:
     - name: Build the launcher guard test binary
       shell: bash
       run: go test -c -o "$(cygpath -u "$RUNNER_TEMP")/launcherupdate.test.exe" ./features/steward/launcherupdate
+
+    - name: Build the controller API test binary
+      shell: bash
+      run: go test -c -o "$(cygpath -u "$RUNNER_TEMP")/controllerapi.test.exe" ./features/controller/api
 
     # The rollout tests also start from the floor release's launcher, built
     # here from the floor tag (the checkout has no tags), as in windows-steward.
@@ -1547,6 +1554,25 @@ jobs:
         CFGMS_FLOOR_LAUNCHER: ${{ runner.temp }}/floor/cfgms-steward-launcher.exe
       run: |
         "$(cygpath -u "$RUNNER_TEMP")/launcherupdate.test.exe" -test.run '^TestRealWindows' -test.v -test.timeout 20m
+
+    # The test builds the steward and launchers with -trimpath, whose cache
+    # keys differ from the plain builds above: warm them first so the builds do
+    # not spend the test's own timeout.
+    - name: Warm the build cache for the steward and launcher
+      shell: bash
+      run: |
+        go build -trimpath -o "$(cygpath -u "$RUNNER_TEMP")/warm-steward.exe" ./cmd/steward
+        go build -trimpath -o "$(cygpath -u "$RUNNER_TEMP")/warm-launcher.exe" ./cmd/cfgms-steward-launcher
+
+    # Same as the Linux job: the live steward rollout test against the
+    # production CFGMSSteward service (the runner is already elevated).
+    - name: Run the live steward launcher rollout test (elevated)
+      shell: bash
+      working-directory: features/controller/api
+      env:
+        CFGMS_LIVE_STEWARD_INSTALL: "1"
+      run: |
+        "$(cygpath -u "$RUNNER_TEMP")/controllerapi.test.exe" -test.run '^TestLiveStewardLauncherRollout$' -test.v -test.timeout 25m
 
   # PR-side `Build Gate` context. Docker integration tests and the queue's own
   # re-validation of the merge commit remain deferred to the merge queue, where

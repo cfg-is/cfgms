@@ -27,7 +27,8 @@ package api_test
 //
 // Gate: it installs the production service and writes production paths, so it runs
 // only with CFGMS_LIVE_STEWARD_INSTALL=1, on a disposable CI runner (jobs
-// linux-launcher-guard-live and macos-launcher-guard-live). With the variable it fails unless it runs as root
+// linux-launcher-guard-live, macos-launcher-guard-live and
+// windows-launcher-guard-live). With the variable it fails unless it runs as root
 // (elevated Administrator on Windows) and when a steward install already exists. Its
 // cleanup uninstalls with --purge, stops the guard and removes what the install left
 // at the production paths. The per-OS parts are in launcher_rollout_live_linux_test.go,

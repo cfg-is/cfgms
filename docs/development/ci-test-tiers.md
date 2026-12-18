@@ -393,23 +393,23 @@ so the Linux and macOS unit legs skip them. Three further jobs, none a unit-test
 systemd), `macos-launcher-guard-live` on `macos-latest` (trigger `changes.outputs.macos == 'true'`, runs `^TestRealLaunchd`,
 real launchd) and `windows-launcher-guard-live` on `windows-latest` (trigger `changes.outputs.code == 'true'`, runs
 `^TestRealWindows`, the real Service Control Manager and Task Scheduler). Each job has `permissions: contents: read`;
-the Windows job has `timeout-minutes: 25`, the Linux and macOS jobs 50 because of their second test step (below). Each builds the test binary as the runner user (`go test -c`, so the Go caches stay
+the Linux and macOS jobs have `timeout-minutes: 50`, the Windows job 60, because of their second test step (below). Each builds the test binary as the runner user (`go test -c`, so the Go caches stay
 runner-owned) and runs only that binary, restricted with `-test.run` to its pattern, from the package directory because the
 tests `go build` their helper programs from `./testdata`: under `sudo` on Linux and macOS, directly on Windows, where the
 hosted runner is already elevated. All three set `CFGMS_REQUIRE_REAL_MECHANISM=1`, which turns a skip of a real-mechanism
 test (no root or elevation, no systemd as PID 1) into a failure, so a job cannot pass on skipped tests. The
 `windows-steward` unit leg also runs the Windows tests (the runner is elevated) when its own closure changes; the dedicated
 job makes sure they run on every code change.
-The Linux and macOS jobs then run `TestLiveStewardLauncherRollout` (`features/controller/api`): it builds that package's test
-binary as the runner user, warms root's build cache by building `./cmd/steward` and `./cmd/cfgms-steward-launcher` as root
-with the test step's environment and `-trimpath`, and runs the binary as root from the package directory with
+All three jobs then run `TestLiveStewardLauncherRollout` (`features/controller/api`): it builds that package's test
+binary as the runner user and runs it from the package directory (on Linux and macOS as root, on Windows directly), after warming the
+build cache by building `./cmd/steward` and `./cmd/cfgms-steward-launcher` with the test step's environment and `-trimpath`, with
 `CFGMS_LIVE_STEWARD_INSTALL=1`, restricted to `^TestLiveStewardLauncherRollout$` with `-test.timeout 25m`. The test builds the real steward (the test publisher key
 baked in with the release build's `-ldflags -X`) and launchers, installs the steward with its own `install` command as the
-production service (`cfgms-steward.service` on Linux, the `com.cfgms.steward` LaunchDaemon on macOS) at the production paths, registers it with a controller in the test process, rolls out a
+production service (`cfgms-steward.service` on Linux, the `com.cfgms.steward` LaunchDaemon on macOS, the `CFGMSSteward` service on Windows) at the production paths, registers it with a controller in the test process, rolls out a
 new launcher (committed) and one that cannot start (rolled back to the previous launcher), and asserts the fixed path bytes,
 the guard's result and the reports the controller receives. Without `CFGMS_LIVE_STEWARD_INSTALL=1` it skips, so it never
 installs the production service in a unit leg; with it, it fails without root or when a steward install exists. Its cleanup
-uninstalls with `--purge` and removes what is left at the production paths. The Windows job does not run it yet.
+uninstalls with `--purge` and removes what is left at the production paths.
 The rollout tests also start from the support floor release's launcher (`floor:` in `test/compat/steward-support.yaml`):
 each job fetches the floor tag and builds that launcher as the runner user (Linux and macOS with
 `scripts/compat/build-tag-steward.sh`, Windows from a `git archive` of the tag), passing it to the test run as
