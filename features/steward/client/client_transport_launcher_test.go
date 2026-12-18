@@ -20,6 +20,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/cfgis/cfgms/features/steward/launcherupdate"
+	dataplaneInterfaces "github.com/cfgis/cfgms/pkg/dataplane/interfaces"
+	dpgrpc "github.com/cfgis/cfgms/pkg/dataplane/providers/grpc"
 	"github.com/cfgis/cfgms/pkg/modules/trust"
 	"github.com/cfgis/cfgms/pkg/version"
 )
@@ -418,4 +420,44 @@ func TestPlaceLauncher_NoGuardMechanismRefusedBeforeDownload(t *testing.T) {
 	require.ErrorIs(t, err, launcherupdate.ErrUnsupported)
 	assert.Empty(t, f.rec.seen(), "nothing is downloaded when no guard can run")
 	f.assertNoLauncherChange(t)
+}
+
+// TestNewTransportClient_LauncherUpdateOverrides: the launcher paths and guard
+// spawner a TransportConfig names replace the production ones; left unset, the
+// production ones are used.
+func TestNewTransportClient_LauncherUpdateOverrides(t *testing.T) {
+	paths := launcherupdate.Paths{Root: t.TempDir(), LauncherPath: filepath.Join(t.TempDir(), "cfgms-launcher")}
+	spawner := &recordingGuardSpawner{}
+	c, err := NewTransportClient(&TransportConfig{
+		ControllerURL:        "localhost:4433",
+		LauncherUpdatePaths:  &paths,
+		LauncherGuardSpawner: spawner,
+		Logger:               newTestLogger(t),
+	})
+	require.NoError(t, err)
+	gotPaths, gotSpawner := c.launcherUpdateMechanism()
+	assert.Equal(t, paths, gotPaths)
+	assert.Same(t, spawner, gotSpawner)
+
+	c, err = NewTransportClient(&TransportConfig{ControllerURL: "localhost:4433", Logger: newTestLogger(t)})
+	require.NoError(t, err)
+	gotPaths, _ = c.launcherUpdateMechanism()
+	assert.Equal(t, launcherupdate.DefaultPaths(), gotPaths)
+}
+
+// TestNewTransportClient_DataPlaneProviderOverride: Connect uses the data plane
+// provider a TransportConfig names; left unset, the registered gRPC provider.
+func TestNewTransportClient_DataPlaneProviderOverride(t *testing.T) {
+	own := dpgrpc.New()
+	c, err := NewTransportClient(&TransportConfig{
+		ControllerURL:     "localhost:4433",
+		DataPlaneProvider: own,
+		Logger:            newTestLogger(t),
+	})
+	require.NoError(t, err)
+	assert.Same(t, own, c.dataPlaneProvider())
+
+	c, err = NewTransportClient(&TransportConfig{ControllerURL: "localhost:4433", Logger: newTestLogger(t)})
+	require.NoError(t, err)
+	assert.Same(t, dataplaneInterfaces.GetProvider("grpc"), c.dataPlaneProvider())
 }

@@ -45,16 +45,21 @@ type launcherRolloutFixture struct {
 
 func newLauncherRolloutFixture(t *testing.T) *launcherRolloutFixture {
 	t.Helper()
-	lf := newLauncherFixture(t)
-	registerLauncherRolloutRoutes(lf.srv, lf.router.PathPrefix("/api/v1").Subrouter())
-	commands := pkgtesting.SetupTestStorage(t).GetCommandStore()
-	lf.srv.SetCommandStore(commands)
+	f := launcherRolloutFixtureOn(newLauncherFixture(t))
+	f.commands = pkgtesting.SetupTestStorage(t).GetCommandStore()
+	f.srv.SetCommandStore(f.commands)
 	// Tenant-level deliveries run in the background; let them finish before the
 	// command store's directory is removed.
-	t.Cleanup(lf.srv.configDeliveryWG.Wait)
-	require.NoError(t, lf.srv.controllerService.RegisterSteward(lrSteward, approveTestTenant, "localhost:7000", "online"))
-	require.NoError(t, lf.srv.controllerService.RegisterSteward(lrOtherSteward, lrOtherTenant, "localhost:7001", "online"))
-	return &launcherRolloutFixture{launcherFixture: lf, commands: commands}
+	t.Cleanup(f.srv.configDeliveryWG.Wait)
+	require.NoError(t, f.srv.controllerService.RegisterSteward(lrSteward, approveTestTenant, "localhost:7000", "online"))
+	require.NoError(t, f.srv.controllerService.RegisterSteward(lrOtherSteward, lrOtherTenant, "localhost:7001", "online"))
+	return f
+}
+
+// launcherRolloutFixtureOn registers the launcher rollout routes on lf's router.
+func launcherRolloutFixtureOn(lf *launcherFixture) *launcherRolloutFixture {
+	registerLauncherRolloutRoutes(lf.srv, lf.router.PathPrefix("/api/v1").Subrouter())
+	return &launcherRolloutFixture{launcherFixture: lf}
 }
 
 // publishLauncherOnly publishes a signed launcher of version for linux/amd64 under the
