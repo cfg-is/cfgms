@@ -472,6 +472,10 @@ type TransportClient struct {
 	launcherUpdatePathsOverride  *launcherupdate.Paths
 	launcherGuardSpawnerOverride launcherupdate.GuardSpawner
 
+	// dataPlaneProviderOverride, when set, replaces the registered gRPC data
+	// plane provider in Connect (TransportConfig.DataPlaneProvider).
+	dataPlaneProviderOverride dataplaneInterfaces.DataPlaneProvider
+
 	// launcherPlaceMu serializes PlaceLauncher calls: one launcher placement
 	// at a time per steward process.
 	launcherPlaceMu sync.Mutex
@@ -753,6 +757,20 @@ type TransportConfig struct {
 	// only — production deployments leave this nil. (Issue #1948)
 	UpgradePublisherTrustStore trust.TrustStore
 
+	// LauncherUpdatePaths and LauncherGuardSpawner, when set, replace
+	// launcherupdate.DefaultPaths() and launcherupdate.NewGuardSpawner() for
+	// launcher placement (temp dirs and a recording spawner in tests that run a
+	// whole controller and steward). Intended for test environments only —
+	// production deployments leave both nil.
+	LauncherUpdatePaths  *launcherupdate.Paths
+	LauncherGuardSpawner launcherupdate.GuardSpawner
+
+	// DataPlaneProvider, when set, is the gRPC data plane provider Connect uses
+	// instead of the process-wide registered one. A test that runs a controller
+	// and a steward in one process gives the steward its own instance, as a
+	// separate steward process has. Production deployments leave it nil.
+	DataPlaneProvider dataplaneInterfaces.DataPlaneProvider
+
 	// DNARefreshInterval is how often the connected steward re-collects and
 	// publishes DNA attribute deltas (Issue #1915). Defaults to 30 minutes.
 	DNARefreshInterval time.Duration
@@ -935,6 +953,9 @@ func NewTransportClient(cfg *TransportConfig) (*TransportClient, error) {
 		highestTermSeen:                 highestTermSeen,
 		upgradeAllowDowngrade:           cfg.UpgradeAllowDowngrade,
 		upgradePublisherTrustStore:      cfg.UpgradePublisherTrustStore,
+		launcherUpdatePathsOverride:     cfg.LauncherUpdatePaths,
+		launcherGuardSpawnerOverride:    cfg.LauncherGuardSpawner,
+		dataPlaneProviderOverride:       cfg.DataPlaneProvider,
 		// Self-exit after a pushed-upgrade swap only when a launcher is supervising
 		// this process (it sets EnvStewardLauncherManaged=1 on its child). (Issue #2003)
 		launcherManaged:     os.Getenv(version.EnvStewardLauncherManaged) == "1",
@@ -1128,40 +1149,9 @@ func (c *TransportClient) Connect(ctx context.Context) error {
 	}
 
 	// Initialize gRPC data plane provider eagerly — shares the same transport_address
-	c.logger.Info("Initializing gRPC data plane provider", "addr", transportAddress)
-	dpProvider := dataplaneInterfaces.GetProvider("grpc")
-	if dpProvider == nil {
-		return fmt.Errorf("gRPC data plane provider not registered")
+	if err := c.connectDataPlane(ctx, transportAddress, stewardID, tlsConfig); err != nil {
+		return err
 	}
-
-	dpCfg := map[string]interface{}{
-		"mode":        "client",
-		"server_addr": transportAddress,
-		"steward_id":  stewardID,
-	}
-	if tlsConfig == nil {
-		return fmt.Errorf("refusing to initialize gRPC data plane provider without a TLS configuration; mutual TLS is mandatory")
-	}
-	dpCfg["tls_config"] = tlsConfig
-
-	if err := dpProvider.Initialize(ctx, dpCfg); err != nil {
-		return fmt.Errorf("failed to initialize gRPC data plane provider: %w", err)
-	}
-
-	if err := dpProvider.Start(ctx); err != nil {
-		return fmt.Errorf("failed to start gRPC data plane provider: %w", err)
-	}
-
-	session, err := dpProvider.Connect(ctx, "")
-	if err != nil {
-		return fmt.Errorf("failed to establish data plane session: %w", err)
-	}
-
-	c.mu.Lock()
-	c.dataPlaneSession = session
-	c.mu.Unlock()
-
-	c.logger.Info("gRPC data plane initialized", "session_id", logging.RedactedID(session.ID()))
 
 	// Setup command handler
 	cmdHandler, err := c.setupCommandHandler(ctx, stewardID)
@@ -3245,6 +3235,55 @@ func (c *TransportClient) Disconnect(ctx context.Context) error {
 
 	c.logger.Info("Disconnected from controller")
 	return nil
+}
+
+// connectDataPlane initializes and starts the gRPC data plane provider for
+// transportAddress over tlsConfig and opens the data plane session Connect keeps.
+func (c *TransportClient) connectDataPlane(ctx context.Context, transportAddress, stewardID string, tlsConfig *tls.Config) error {
+	c.logger.Info("Initializing gRPC data plane provider", "addr", transportAddress)
+	dpProvider := c.dataPlaneProvider()
+	if dpProvider == nil {
+		return fmt.Errorf("gRPC data plane provider not registered")
+	}
+
+	dpCfg := map[string]interface{}{
+		"mode":        "client",
+		"server_addr": transportAddress,
+		"steward_id":  stewardID,
+	}
+	if tlsConfig == nil {
+		return fmt.Errorf("refusing to initialize gRPC data plane provider without a TLS configuration; mutual TLS is mandatory")
+	}
+	dpCfg["tls_config"] = tlsConfig
+
+	if err := dpProvider.Initialize(ctx, dpCfg); err != nil {
+		return fmt.Errorf("failed to initialize gRPC data plane provider: %w", err)
+	}
+
+	if err := dpProvider.Start(ctx); err != nil {
+		return fmt.Errorf("failed to start gRPC data plane provider: %w", err)
+	}
+
+	session, err := dpProvider.Connect(ctx, "")
+	if err != nil {
+		return fmt.Errorf("failed to establish data plane session: %w", err)
+	}
+
+	c.mu.Lock()
+	c.dataPlaneSession = session
+	c.mu.Unlock()
+
+	c.logger.Info("gRPC data plane initialized", "session_id", logging.RedactedID(session.ID()))
+	return nil
+}
+
+// dataPlaneProvider returns the data plane provider Connect uses: the
+// configured one, else the process-wide registered gRPC provider.
+func (c *TransportClient) dataPlaneProvider() dataplaneInterfaces.DataPlaneProvider {
+	if c.dataPlaneProviderOverride != nil {
+		return c.dataPlaneProviderOverride
+	}
+	return dataplaneInterfaces.GetProvider("grpc")
 }
 
 // IsConnected returns whether the client is connected.

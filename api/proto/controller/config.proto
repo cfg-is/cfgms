@@ -130,6 +130,14 @@ message StewardSettings {
   // level as desired_launcher_version.
   bool allow_launcher_downgrade = 13;
 
+  // A new field takes a number above every existing one. A steward that predates
+  // a field keeps it as an unknown field, and VerifyProtoConfig checks the
+  // signature over a deterministic re-marshal that writes unknown fields last, so
+  // a newer controller's config verifies on an older steward only while the
+  // fields it does not know are the highest-numbered ones. A new map field (or a
+  // message field holding one) can still break it: the controller sends
+  // proto.Marshal output, whose map order is random, and an older steward keeps
+  // those bytes as they arrived (features/steward/client/launcher_version_skew_test.go).
   reserved 2;
   reserved "mode";
 }

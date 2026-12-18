@@ -495,6 +495,24 @@ func TestAuthenticator_CorruptRecordFailsWithRemedy(t *testing.T) {
 	require.Error(t, err)
 }
 
+// A record that exists but cannot be decoded keeps its own error and remedy: the
+// existence check in loadAuthenticatorRecord must not turn it into "not found".
+func TestAuthenticator_UnreadableRecordIsNotReportedAsNotFound(t *testing.T) {
+	_, store := authTestStore(t)
+	ctx := context.Background()
+	require.NoError(t, store.Store(ctx, "authenticator.bad", []byte("not json")))
+
+	_, err := loadAuthenticatorRecord(ctx, store, "bad")
+	require.Error(t, err)
+	assert.False(t, errors.Is(err, errAuthenticatorNotFound), err.Error())
+	assert.Contains(t, err.Error(), "cfg authenticator delete bad")
+
+	_, err = runRequest(t, "bad", "--account", testEnrollAccount, "--tenant-id", testEnrollTenant)
+	require.Error(t, err)
+	assert.False(t, errors.Is(err, errAuthenticatorNotFound), err.Error())
+	assert.Contains(t, err.Error(), "cfg authenticator delete bad")
+}
+
 func TestAuthenticatorRecord_RejectsUnusableKey(t *testing.T) {
 	rec, err := newAuthenticatorRecord("x")
 	require.NoError(t, err)
