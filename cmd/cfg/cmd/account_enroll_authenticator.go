@@ -39,6 +39,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/cfgis/cfgms/pkg/logging"
+	"github.com/cfgis/cfgms/pkg/softauthn"
 )
 
 // accountEnrollAuthenticator is --enroll-authenticator on cfg account create: the name
@@ -207,8 +208,8 @@ func eligibilityRefusal(e *apiSoftwareAuthenticatorEligibility, o enrollAuthenti
 		return fmt.Errorf("account %s needs the software-authenticator flag, which only a root-scope administrator holding "+
 			"account:set-software-authenticator, at that permission's assurance level, can set, and this session cannot. "+
 			"Do it in steps instead: "+
-			"'cfg authenticator request %s --account %s --output <file>'; 'cfg account create --enrollment-request-file "+
-			"<file> %s'; a root-scope administrator runs 'cfg account software-authenticator %s --enabled=true'; then "+
+			"'cfg authenticator request %s --account %s %s --output <file>'; 'cfg account create --enrollment-request-file "+
+			"<file>'; a root-scope administrator runs 'cfg account software-authenticator %s --enabled=true'; then "+
 			"'cfg authenticator enroll %s'", o.username, o.name, o.username, scopeFlag(o), o.username, o.name)
 	}
 	if e.TPMRequired && rec.Protection != authenticatorProtectionTPM {
@@ -346,7 +347,8 @@ func prepareSameHostEnrollment(ctx context.Context, o enrollAuthenticatorOptions
 	if err := checkTPMProofReady(rec); err != nil {
 		return nil, err
 	}
-	built, err := requestForRecord(store, rec, o.username)
+	built, err := requestForRecord(store, rec, o.username,
+		softauthn.EnrollmentScope{TenantID: o.tenantID, RootScope: o.rootScope})
 	if err != nil {
 		return nil, err
 	}
@@ -360,7 +362,7 @@ func checkAccountAbsent(ctx context.Context, client *APIClient, username string)
 	switch {
 	case err == nil:
 		return fmt.Errorf("account %s already exists; --enroll-authenticator only creates a new account; for an existing "+
-			"agent account use 'cfg authenticator request <name> --account %s --output <file>' and "+
+			"agent account use 'cfg authenticator request <name> --account %s --tenant-id <its tenant> --output <file>' and "+
 			"'cfg account create --enrollment-request-file <file> --reset-credentials'", username, username)
 	case errors.Is(err, errAccountNotFound):
 		return nil
@@ -396,7 +398,8 @@ func loadSameHostRecord(ctx context.Context, name string) (*CredentialStore, *au
 // (its own tap) and registers the authenticator, printing a line for each step to
 // progress.
 func (r *sameHostRun) createAndRegister(ctx context.Context, o enrollAuthenticatorOptions, progress io.Writer) error {
-	_, _ = fmt.Fprintf(progress, "Authenticator %q key fingerprint: %s\n", r.rec.Name, r.built.req.Fingerprint)
+	_, _ = fmt.Fprintf(progress, "Authenticator %q key fingerprint: %s, for account %s in %s\n", r.rec.Name,
+		r.built.req.Fingerprint, logging.SanitizeLogValue(o.username), logging.SanitizeLogValue(enrollScopeWhere(r.built.scope)))
 	if err := r.createAccount(ctx, o); err != nil {
 		return err
 	}
@@ -408,7 +411,7 @@ func (r *sameHostRun) createAndRegister(ctx context.Context, o enrollAuthenticat
 	}
 	_, _ = fmt.Fprintf(progress, "Software-authenticator flag set\n")
 
-	if err := enrollByApprovedKey(ctx, r.store, r.rec); err != nil {
+	if err := enrollByApprovedKey(ctx, progress, r.store, r.rec); err != nil {
 		return sameHostStepFailed(o, "registering the authenticator", err, finishRemedy("cfg authenticator enroll "+o.name))
 	}
 	_, _ = fmt.Fprintf(progress, "Authenticator %q registered as the first passkey of account %s\n", r.rec.Name, o.username)
@@ -433,7 +436,7 @@ func (r *sameHostRun) createAccount(ctx context.Context, o enrollAuthenticatorOp
 	}
 	if err := storeAuthenticatorRequest(ctx, r.built, ""); err != nil {
 		return sameHostStepFailed(o, "saving the account in the local authenticator record", err,
-			finishRemedy("cfg authenticator request "+o.name+" --account "+o.username,
+			finishRemedy("cfg authenticator request "+o.name+" --account "+o.username+" "+scopeFlag(o),
 				"cfg account software-authenticator "+o.username+" --enabled=true", "cfg authenticator enroll "+o.name))
 	}
 	return nil
@@ -450,9 +453,9 @@ func accountCreateFailed(o enrollAuthenticatorOptions, status int, err error) er
 	}
 	return fmt.Errorf("creating account %s did not complete: %w. The account may or may not exist: check with "+
 		"'cfg account get %s'. If it exists with authenticator %q's key approved, revoke the approval with "+
-		"'cfg account revoke-enrollment-key %s', or finish with 'cfg authenticator request %s --account %s', "+
+		"'cfg account revoke-enrollment-key %s', or finish with 'cfg authenticator request %s --account %s %s', "+
 		"'cfg account software-authenticator %s --enabled=true' and 'cfg authenticator enroll %s'",
-		o.username, err, o.username, o.name, o.username, o.name, o.username, o.username, o.name)
+		o.username, err, o.username, o.name, o.username, o.name, o.username, scopeFlag(o), o.username, o.name)
 }
 
 // existingAccountUpdated reports a create the controller answered with a success other

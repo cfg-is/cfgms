@@ -45,7 +45,7 @@ func escalationPersonTarget(t *testing.T, server *Server, username string, perms
 // pending, no credential and the software-authenticator flag set.
 func escalationAgentTarget(t *testing.T, server *Server, username string, perms ...string) *account {
 	t.Helper()
-	text, _ := ekRequest(t, aaguidRPID, username)
+	text, _ := ekRequestIn(t, aaguidRPID, username, ekTenant("msp-a"))
 	rec := postAccount(t, server, testAdminPrincipal(), AccountRequest{Username: username, TenantID: "msp-a", Permissions: perms, EnrollmentRequest: text})
 	require.Equal(t, http.StatusCreated, rec.Code, "body: %s", rec.Body.String())
 	ekSetStoredFlag(t, server, username)
@@ -120,7 +120,7 @@ func TestAccounts_PutEnrollmentRequest_RefusedForAgentHoldingPermissionCallerLac
 	before := escalationAgentTarget(t, server, "privileged-agent", "steward:list", "certificate:rotate")
 	require.NotNil(t, before.ApprovedKey)
 	caller := escalationCaller("msp-a", "account:update", "steward:list")
-	text, _ := ekRequest(t, aaguidRPID, "privileged-agent")
+	text, _ := ekRequestIn(t, aaguidRPID, "privileged-agent", ekTenant("msp-a"))
 
 	rec := putAccount(t, server, caller, "privileged-agent", AccountUpdateRequest{EnrollmentRequest: text})
 	requireEscalationRefused(t, server, rec, "privileged-agent", before)
@@ -136,7 +136,7 @@ func TestAccounts_PutEnrollmentRequest_CallerHoldingEveryPermissionSucceeds(t *t
 	server := ekShapeServer(t)
 	escalationAgentTarget(t, server, "peer-agent", "steward:list", "certificate:rotate")
 	caller := escalationCaller("msp-a", "account:update", "steward:list", "certificate:rotate")
-	text, parsed := ekRequest(t, aaguidRPID, "peer-agent")
+	text, parsed := ekRequestIn(t, aaguidRPID, "peer-agent", ekTenant("msp-a"))
 
 	rec := putAccount(t, server, caller, "peer-agent", AccountUpdateRequest{EnrollmentRequest: text})
 	require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
@@ -152,7 +152,7 @@ func TestAccounts_PutProvisioning_OutOfScopeCallerGets404(t *testing.T) {
 	person := escalationPersonTarget(t, server, "scoped-person", "certificate:rotate")
 	agent := escalationAgentTarget(t, server, "scoped-agent", "certificate:rotate")
 	outsider := escalationCaller("msp-b", "account:update")
-	text, _ := ekRequest(t, aaguidRPID, "scoped-agent")
+	text, _ := ekRequestIn(t, aaguidRPID, "scoped-agent", ekTenant("msp-a"))
 
 	for _, tc := range []struct {
 		username string
@@ -210,7 +210,7 @@ func TestAccounts_PutEnrollmentRequest_RootAgentAccountChecksRootAgentSet(t *tes
 	storeRootAccount(t, server, "root-agent-x", true)
 	before := ekStored(t, server, "root-agent-x")
 	require.True(t, rootAgentSession(before))
-	text, parsed := ekRequest(t, aaguidRPID, "root-agent-x")
+	text, parsed := ekRequestIn(t, aaguidRPID, "root-agent-x", ekRootScope)
 
 	missing := rootEscalationCaller(append([]string{"account:update"}, rootAgentWant[1:]...)...)
 	rec := putAccount(t, server, missing, "root-agent-x", AccountUpdateRequest{EnrollmentRequest: text})
@@ -226,7 +226,7 @@ func TestAccounts_PutEnrollmentRequest_RootAgentAccountChecksRootAgentSet(t *tes
 
 	// A reset clears the flag, so the account would sign in as implicit admin: the
 	// caller that holds the root-agent set is not enough for it.
-	next, _ := ekRequest(t, aaguidRPID, "root-agent-x")
+	next, _ := ekRequestIn(t, aaguidRPID, "root-agent-x", ekRootScope)
 	before = ekStored(t, server, "root-agent-x")
 	rec = putAccount(t, server, whole, "root-agent-x", AccountUpdateRequest{ResetCredentials: true, EnrollmentRequest: next})
 	requireEscalationRefused(t, server, rec, "root-agent-x", before)
@@ -259,7 +259,7 @@ func TestAccounts_Rekey_RefusesTheCredentialBeingReset(t *testing.T) {
 			require.Len(t, before.Credentials, 1)
 
 			// A request for the credential the account holds, signed by its own key.
-			text, _, err := softauthn.NewEnrollmentRequest(env.key, aaguidRPID, env.username, env.credID)
+			text, _, err := softauthn.NewEnrollmentRequest(env.key, aaguidRPID, env.username, env.scope(), env.credID)
 			require.NoError(t, err)
 			code, body := route.send(env, text)
 			assert.Equal(t, http.StatusConflict, code, "body: %s", body)
@@ -268,7 +268,7 @@ func TestAccounts_Rekey_RefusesTheCredentialBeingReset(t *testing.T) {
 			ekRequireUnchanged(t, env.server, env.username, before)
 
 			// A request from a new authenticator re-keys the account.
-			next, parsed := ekRequest(t, aaguidRPID, env.username)
+			next, parsed := ekRequestIn(t, aaguidRPID, env.username, env.scope())
 			code, body = route.send(env, next)
 			require.Equal(t, http.StatusOK, code, "body: %s", body)
 			stored := env.stored()

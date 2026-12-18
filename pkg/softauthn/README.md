@@ -49,12 +49,29 @@ this proof, so an agent that enrolls by a signed enrollment request sets
 
 ## Enrollment requests
 
-`NewEnrollmentRequest(signer, rpID, account, credentialID)` builds the text form
-of a request that asks an administrator to approve the signer's public key for
-the account named `account` on the relying party `rpID`; the request is signed
-by that key. `account` is 1 to 64 bytes of printable ASCII without whitespace.
-`ParseEnrollmentRequest` verifies the signature and refuses unknown fields,
-trailing data and a missing or malformed account. The request holds no secret.
+`NewEnrollmentRequest(signer, rpID, account, scope, credentialID)` builds the
+text form of a request that asks an administrator to approve the signer's public
+key for the account named `account`, in the tenant (or root scope) `scope` names,
+on the relying party `rpID`; the request is signed by that key. `account` is 1 to
+64 bytes of printable ASCII without whitespace. `scope` is an `EnrollmentScope`
+naming exactly one of a `TenantID` (1 to 128 bytes of the same characters) or
+`RootScope`. The request holds no secret.
+
+The text form is `CFGMS-ENROLL-2.<payload>.<signature>`:
+
+- `<payload>` is base64url without padding of a JSON object with the keys
+  `rp_id`, `account`, `tenant_id` (omitted for root scope), `root_scope` (`true`,
+  omitted otherwise), `credential_id` (base64url without padding) and
+  `public_key` (PKIX DER, base64url without padding).
+- `<signature>` is the ASN.1 DER ECDSA P-256 signature over SHA-256 of the bytes
+  `CFGMS-ENROLL-2.<payload>`, base64url without padding.
+
+`ParseEnrollmentRequest` ignores whitespace anywhere in the text, verifies the
+signature and refuses unknown fields, trailing data, a missing or malformed account,
+and a payload that does not name exactly one of a non-empty `tenant_id` and
+`root_scope: true`; each failure is `ErrEnrollmentRequestInvalid`. A version 1 request
+(`CFGMS-ENROLL-1.`, built by an older `cfg`) names no tenant and is refused with
+`ErrEnrollmentRequestVersion`, whether or not it verifies.
 
 ## TPM attestation (optional)
 

@@ -653,14 +653,26 @@ function AccountRow({
 interface CreateFormState {
   username: string
   tenantId: string
+  /** The admin's root-scope choice; exclusive with a tenant. */
+  rootScope: boolean
   permissions: string
   enrollmentRequest: string
   /** The username the form filled in from the request, while the admin has not changed it. */
   autofilledUsername: string | null
+  /** The tenant or root scope the form filled in from the request, while the admin has not changed it. */
+  autofilledScope: { tenantId: string; rootScope: boolean } | null
 }
 
 function defaultCreateForm(): CreateFormState {
-  return { username: '', tenantId: '', permissions: '', enrollmentRequest: '', autofilledUsername: null }
+  return {
+    username: '',
+    tenantId: '',
+    rootScope: false,
+    permissions: '',
+    enrollmentRequest: '',
+    autofilledUsername: null,
+    autofilledScope: null,
+  }
 }
 
 function CreateAccountPanel({
@@ -686,14 +698,21 @@ function CreateAccountPanel({
   // the admin has edited the username since.
   function setRequestText(value: string) {
     setForm((prev) => {
-      if (!isBlankEnrollmentRequest(value) || prev.autofilledUsername === null) {
+      if (!isBlankEnrollmentRequest(value) || (prev.autofilledUsername === null && prev.autofilledScope === null)) {
         return { ...prev, enrollmentRequest: value }
       }
+      const scopeUntouched =
+        prev.autofilledScope !== null &&
+        prev.tenantId === prev.autofilledScope.tenantId &&
+        prev.rootScope === prev.autofilledScope.rootScope
       return {
         ...prev,
         enrollmentRequest: value,
         username: prev.username === prev.autofilledUsername ? '' : prev.username,
         autofilledUsername: null,
+        tenantId: scopeUntouched ? '' : prev.tenantId,
+        rootScope: scopeUntouched ? false : prev.rootScope,
+        autofilledScope: null,
       }
     })
   }
@@ -704,15 +723,33 @@ function CreateAccountPanel({
   const { request, error: requestError } = useParsedEnrollmentRequest(requestText, (info) => {
     // Fill the username from the request when it is empty or was filled from an earlier
     // request; never overwrite a username the admin typed.
-    setForm((prev) =>
-      prev.username.trim() === '' || prev.username === prev.autofilledUsername
-        ? { ...prev, username: info.account, autofilledUsername: info.account }
-        : prev,
-    )
+    setForm((prev) => {
+      let next = prev
+      if (prev.username.trim() === '' || prev.username === prev.autofilledUsername) {
+        next = { ...next, username: info.account, autofilledUsername: info.account }
+      }
+      // The same for the tenant (or root scope): fill it only while nothing is chosen
+      // or the choice is still the one filled in from an earlier request.
+      const nothingChosen = prev.tenantId.trim() === '' && !prev.rootScope
+      const fromEarlier =
+        prev.autofilledScope !== null &&
+        prev.tenantId === prev.autofilledScope.tenantId &&
+        prev.rootScope === prev.autofilledScope.rootScope
+      if (nothingChosen || fromEarlier) {
+        const scope = { tenantId: info.tenantId ?? '', rootScope: info.rootScope }
+        next = { ...next, ...scope, autofilledScope: scope }
+      }
+      return next
+    })
   })
 
   const accountMismatch =
     request !== null && form.username.trim() !== '' && form.username.trim() !== request.account
+
+  // The controller refuses a request made for another tenant; the browser does not offer it.
+  const scopeMismatch =
+    request !== null &&
+    (request.rootScope ? !form.rootScope : form.rootScope || form.tenantId.trim() !== request.tenantId)
 
   async function handleSubmit() {
     if (!form.username.trim()) {
@@ -727,6 +764,10 @@ function CreateAccountPanel({
       }
       if (accountMismatch) {
         setSaveError('The username must match the account named in the enrollment request.')
+        return
+      }
+      if (scopeMismatch) {
+        setSaveError('The tenant must match the tenant named in the enrollment request.')
         return
       }
       submitted = request
@@ -747,6 +788,7 @@ function CreateAccountPanel({
         // Sent exactly as parsed, so the controller verifies the text whose
         // fingerprint the admin was shown.
         submitted !== null ? form.enrollmentRequest : undefined,
+        form.rootScope,
       )
       onSaved(result, submitted)
     } catch (cause: unknown) {
@@ -783,8 +825,19 @@ function CreateAccountPanel({
               aria-label="Tenant ID"
               placeholder="default"
               value={form.tenantId}
+              disabled={form.rootScope}
               onChange={(e) => set('tenantId', e.target.value)}
+              data-testid="account-tenant-input"
             />
+            <label className="wf-form-label">
+              <input
+                type="checkbox"
+                checked={form.rootScope}
+                onChange={(e) => setForm((prev) => ({ ...prev, rootScope: e.target.checked, tenantId: '' }))}
+                data-testid="account-root-scope-input"
+              />{' '}
+              Root scope (no tenant)
+            </label>
           </div>
         </div>
         <div className="wf-form-row">
@@ -814,13 +867,19 @@ function CreateAccountPanel({
                 The username must match the account named in the request ({request.account}).
               </span>
             )}
+            {scopeMismatch && request && (
+              <span className="wf-form-error" role="alert" data-testid="account-enrollment-request-tenant-mismatch">
+                The tenant must match the one named in the request (
+                {request.rootScope ? 'root scope' : request.tenantId}).
+              </span>
+            )}
           </EnrollmentRequestField>
         </div>
         <div className="wf-form-actions">
           <button
             type="button"
             className="wf-btn"
-            disabled={saving}
+            disabled={saving || scopeMismatch}
             onClick={() => void handleSubmit()}
             data-testid="account-save-btn"
           >

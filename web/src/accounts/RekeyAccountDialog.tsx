@@ -24,6 +24,10 @@ import {
 import { EnrollmentRequestField, useParsedEnrollmentRequest } from './EnrollmentRequestField.tsx'
 import { isBlankEnrollmentRequest, type EnrollmentRequestInfo } from './enrollmentRequest.ts'
 
+function describeScope(rootScope: boolean, tenantId: string | undefined): string {
+  return rootScope ? 'root scope' : `tenant ${tenantId || '(none)'}`
+}
+
 export default function RekeyAccountDialog({
   account,
   onRekeyed,
@@ -42,6 +46,11 @@ export default function RekeyAccountDialog({
   const [error, setError] = useState<string | null>(null)
   const { request, error: requestError } = useParsedEnrollmentRequest(text)
   const accountMismatch = request !== null && request.account !== account.username
+  const scopeMismatch =
+    request !== null &&
+    (account.root_scope === true
+      ? !request.rootScope
+      : request.rootScope || request.tenantId !== account.tenant_id)
   const modalRef = useRef<HTMLDivElement>(null)
   // Escape cancels like the Cancel button, which is disabled while the PUT is in flight.
   useModalFocus(modalRef, () => {
@@ -55,6 +64,10 @@ export default function RekeyAccountDialog({
     }
     if (accountMismatch) {
       setError('The request names a different account than the one being re-keyed.')
+      return
+    }
+    if (scopeMismatch) {
+      setError('The request names a different tenant than the account being re-keyed.')
       return
     }
     setSaving(true)
@@ -109,6 +122,12 @@ export default function RekeyAccountDialog({
                   The request names {request.account}, not {account.username}.
                 </span>
               )}
+              {scopeMismatch && request && (
+                <span className="wf-form-error" role="alert" data-testid="rekey-tenant-mismatch">
+                  The request names {describeScope(request.rootScope, request.tenantId)}, but {account.username} is in{' '}
+                  {describeScope(account.root_scope === true, account.tenant_id)}.
+                </span>
+              )}
             </EnrollmentRequestField>
           </div>
         </div>
@@ -130,7 +149,7 @@ export default function RekeyAccountDialog({
           <button
             type="button"
             className="wf-btn-danger"
-            disabled={saving || request === null || accountMismatch}
+            disabled={saving || request === null || accountMismatch || scopeMismatch}
             onClick={() => void handleConfirm()}
             data-testid="rekey-confirm-btn"
           >

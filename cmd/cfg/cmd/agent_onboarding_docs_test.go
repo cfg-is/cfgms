@@ -646,6 +646,8 @@ func TestAgentOnboardingGuide_StatesTheContract(t *testing.T) {
 		"root-scope",
 		"exact match",
 		"inert",
+		"in any other tenant (`400 ENROLLMENT_REQUEST_WRONG_TENANT`)",
+		"name-based ID",
 	} {
 		assert.True(t, strings.Contains(lower, strings.ToLower(phrase)), "the guide must state %q", phrase)
 	}
@@ -661,11 +663,20 @@ func TestAgentOnboardingGuide_StatesTheContract(t *testing.T) {
 	// else, so no command line carries a link, a token or any other input.
 	invocations, err := cfgInvocations(codeBlockLines(doc))
 	require.NoError(t, err)
+	requests := 0
 	for _, inv := range invocations {
 		if len(inv) >= 2 && inv[0] == "authenticator" && inv[1] == "enroll" {
 			assert.Len(t, inv, 3, "enroll takes only the authenticator name: %v", inv)
 		}
+		// Every request names the tenant the controller will hold it to.
+		if len(inv) >= 2 && inv[0] == "authenticator" && inv[1] == "request" {
+			requests++
+			joined := " " + strings.Join(inv, " ") + " "
+			assert.True(t, strings.Contains(joined, " --tenant-id ") || strings.Contains(joined, " --root-scope "),
+				"a request names its tenant: %v", inv)
+		}
 	}
+	assert.NotZero(t, requests, "the guide makes an enrollment request")
 }
 
 // selectedAuthenticatorOf returns the authenticator a call selects, the way cfg

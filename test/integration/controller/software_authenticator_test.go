@@ -400,10 +400,12 @@ type swaAgent struct {
 	e        *swaEnv
 	username string
 	request  string // the enrollment request an administrator approves for the account
-	auth     *softauthn.Authenticator
-	root     bool      // a root-scope agent account rather than a tenant account
-	tpm      swaTPMKey // the TPM-held key of a root agent account (nil: a software key)
-	created  swaResp   // the account create response, when the agent was made by newAgent or newRootAgent
+	// sign builds the agent's enrollment request for the tenant binding the create names.
+	sign    func(scope softauthn.EnrollmentScope) (string, error)
+	auth    *softauthn.Authenticator
+	root    bool      // a root-scope agent account rather than a tenant account
+	tpm     swaTPMKey // the TPM-held key of a root agent account (nil: a software key)
+	created swaResp   // the account create response, when the agent was made by newAgent or newRootAgent
 }
 
 // swaTPMKey is a credential key held in a TPM, with the begin request body and the
@@ -414,9 +416,10 @@ type swaAgent struct {
 type swaTPMKey interface {
 	// authenticator signs assertions with the TPM-held key.
 	authenticator() *softauthn.Authenticator
-	// enrollmentRequest is the signed enrollment request for the named account, made with
-	// the TPM-held key (softauthn.NewEnrollmentRequest).
-	enrollmentRequest(account string) (string, error)
+	// enrollmentRequest is the signed enrollment request for the named account in the
+	// tenant (or root scope) scope names, made with the TPM-held key
+	// (softauthn.NewEnrollmentRequest).
+	enrollmentRequest(account string, scope softauthn.EnrollmentScope) (string, error)
 	// beginBody is the enrollment begin request body carrying the EK certificate chain and
 	// the attestation key.
 	beginBody() []byte
@@ -427,25 +430,41 @@ type swaTPMKey interface {
 
 // agentFor is an agent for the named account with the key it will register: a root-scope
 // account carrying the flag needs a TPM-held key, every other account a software key.
-// The agent holds the enrollment request an administrator approves for the account.
+// The agent builds the enrollment request an administrator approves for the account when
+// the account is created (createFor), for the tenant the create names.
 func (e *swaEnv) agentFor(username string, root bool) *swaAgent {
-	t := e.t
 	if root {
 		key := e.newTPMKey()
-		request, err := key.enrollmentRequest(username)
-		require.NoError(t, err)
-		return &swaAgent{e: e, username: username, request: request, auth: key.authenticator(), root: true, tpm: key}
+		return &swaAgent{e: e, username: username, auth: key.authenticator(), root: true, tpm: key,
+			sign: func(scope softauthn.EnrollmentScope) (string, error) { return key.enrollmentRequest(username, scope) }}
 	}
 	auth, signer := e.newSoftKey()
-	request, _, err := softauthn.NewEnrollmentRequest(signer, swaRPID, username, auth.CredentialID())
-	require.NoError(t, err)
-	return &swaAgent{e: e, username: username, request: request, auth: auth}
+	return &swaAgent{e: e, username: username, auth: auth,
+		sign: func(scope softauthn.EnrollmentScope) (string, error) {
+			text, _, err := softauthn.NewEnrollmentRequest(signer, swaRPID, username, scope, auth.CredentialID())
+			return text, err
+		}}
+}
+
+// swaRequestScope is the tenant binding of the account a create body leaves: root scope,
+// the named tenant, or, with neither, the operator's own tenant (the root tenant).
+func swaRequestScope(req map[string]interface{}) softauthn.EnrollmentScope {
+	if root, _ := req["root_scope"].(bool); root {
+		return softauthn.EnrollmentScope{RootScope: true}
+	}
+	if tenant, _ := req["tenant_id"].(string); tenant != "" {
+		return softauthn.EnrollmentScope{TenantID: tenant}
+	}
+	return softauthn.EnrollmentScope{TenantID: swaRootTenant}
 }
 
 // createFor creates (or re-issues) the agent's account, carrying the agent's enrollment
-// request, as the operator. The enrollment key is approved with the create; the response
-// never holds an enrollment link.
+// request for the tenant the create names, as the operator. The enrollment key is
+// approved with the create; the response never holds an enrollment link.
 func (a *swaAgent) createFor(req map[string]interface{}) swaResp {
+	request, err := a.sign(swaRequestScope(req))
+	require.NoError(a.e.t, err)
+	a.request = request
 	req["username"] = a.username
 	req["enrollment_request"] = a.request
 	resp := a.e.createAccount(req)

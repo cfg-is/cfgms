@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -203,7 +204,7 @@ func TestAccountCreate_InvalidEnrollmentRequestRefusedBeforeAnyRequest(t *testin
 	} else {
 		tampered[idx] = 'A'
 	}
-	for _, bad := range []string{string(tampered), "CFGMS-ENROLL-1.garbage.garbage", "not a request"} {
+	for _, bad := range []string{string(tampered), "CFGMS-ENROLL-2.garbage.garbage", "not a request"} {
 		stdout, stderr, err := runAccountCreateFlags(t, "", "--enrollment-request", bad, "--url", srv.URL)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "enrollment request is not valid")
@@ -374,7 +375,7 @@ func TestAgentEnrollment_RequestApproveEnrollChain(t *testing.T) {
 	es := newEnrollTestServer(t)
 	store := enrollTestRecord(t, es, "agent-1")
 	path := filepath.Join(t.TempDir(), "agent-1.request")
-	out, err := runRequest(t, "agent-1", "--account", testEnrollAccount, "--output", path)
+	out, err := runRequest(t, "agent-1", "--account", testEnrollAccount, "--tenant-id", testEnrollTenant, "--output", path)
 	require.NoError(t, err, out)
 
 	hook := func(req *apiAccountCreateRequest, _ *apiAccountCreateResponse) {
@@ -396,4 +397,127 @@ func TestAgentEnrollment_RequestApproveEnrollChain(t *testing.T) {
 	defer es.mu.Unlock()
 	require.NotNil(t, es.registered)
 	assert.Equal(t, rec.CredentialID, es.registered.ID)
+}
+
+// requestTextIn returns the enrollment request `cfg authenticator request` builds for
+// account with the given scope flags (--tenant-id <id> or --root-scope), in a fresh
+// credential store.
+func requestTextIn(t *testing.T, account string, scopeArgs ...string) (string, *softauthn.EnrollmentRequest) {
+	t.Helper()
+	authTestStore(t)
+	createAuth(t, "agent-1")
+	out, err := runRequest(t, append([]string{"agent-1", "--account", account, "--json"}, scopeArgs...)...)
+	require.NoError(t, err, out)
+	var got authenticatorRequestOutput
+	require.NoError(t, json.Unmarshal([]byte(out), &got))
+	req, err := softauthn.ParseEnrollmentRequest(got.EnrollmentRequest)
+	require.NoError(t, err)
+	return got.EnrollmentRequest, req
+}
+
+// Required: the request names its tenant, so --tenant-id and --root-scope may be left
+// out; the tenant is printed beside the fingerprint before anything is sent.
+func TestAccountCreate_EnrollmentRequestTenantFromRequest(t *testing.T) {
+	for name, tc := range map[string]struct {
+		scopeArgs  []string
+		wantTenant string
+		wantRoot   bool
+		wantWhere  string
+	}{
+		"tenant":     {[]string{"--tenant-id", testEnrollTenant}, testEnrollTenant, false, "in tenant " + testEnrollTenant},
+		"root scope": {[]string{"--root-scope"}, "", true, "in root scope"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			text, req := requestTextIn(t, testEnrollAccount, tc.scopeArgs...)
+			rec := &createRecorder{}
+			srv, restore := setupAccountTest(t, accountServerConfig{createHook: rec.hook})
+			defer restore()
+
+			stdout, stderr, err := runAccountCreateFlags(t, "", "--enrollment-request", text, "--url", srv.URL)
+			require.NoError(t, err, stderr)
+			require.Equal(t, 1, rec.count())
+			assert.Equal(t, tc.wantTenant, rec.seen[0].TenantID, "the tenant comes from the request")
+			assert.Equal(t, tc.wantRoot, rec.seen[0].RootScope)
+			assert.Contains(t, stdout, "Enrollment request for account "+testEnrollAccount+" "+tc.wantWhere+
+				", key fingerprint: "+req.Fingerprint)
+
+			// The same flag the request names is accepted.
+			_, stderr, err = runAccountCreateFlags(t, "", append([]string{"--enrollment-request", text, "--url", srv.URL},
+				tc.scopeArgs...)...)
+			require.NoError(t, err, stderr)
+			assert.Equal(t, 2, rec.count())
+		})
+	}
+}
+
+// Required: a --tenant-id or --root-scope that differs from the request's tenant is
+// refused before any HTTP call.
+func TestAccountCreate_EnrollmentRequestTenantMismatchRefusedBeforeAnyRequest(t *testing.T) {
+	tenantText, _ := requestTextIn(t, testEnrollAccount, "--tenant-id", testEnrollTenant)
+	rootText, _ := requestTextIn(t, testEnrollAccount, "--root-scope")
+	rec := &createRecorder{}
+	srv, restore := setupAccountTest(t, accountServerConfig{createHook: rec.hook})
+	defer restore()
+
+	for name, tc := range map[string]struct {
+		text string
+		args []string
+		want string
+	}{
+		"other tenant":            {tenantText, []string{"--tenant-id", "other-tenant"}, "is not the tenant the enrollment request was made for"},
+		"root scope for a tenant": {tenantText, []string{"--root-scope"}, "was made for an account in tenant"},
+		"tenant for a root-scope": {rootText, []string{"--tenant-id", testEnrollTenant}, "was made for a root-scope account"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			stdout, _, err := runAccountCreateFlags(t, "", append([]string{"--enrollment-request", tc.text, "--url", srv.URL},
+				tc.args...)...)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.want)
+			assert.Contains(t, err.Error(), "nothing was sent")
+			assert.NotContains(t, stdout, "fingerprint", "nothing is shown for a refused create")
+		})
+	}
+	assert.Zero(t, rec.count(), "no HTTP call was made")
+}
+
+// A request a previous cfg built (version 1, no tenant) is refused locally with the
+// remedy, before any HTTP call.
+func TestAccountCreate_Version1EnrollmentRequestRefusedLocally(t *testing.T) {
+	rec := &createRecorder{}
+	srv, restore := setupAccountTest(t, accountServerConfig{createHook: rec.hook})
+	defer restore()
+	v1 := "CFGMS-ENROLL-1.eyJycF9pZCI6IngifQ.c2ln"
+	_, _, err := runAccountCreateFlags(t, "", "--enrollment-request", v1, "--url", srv.URL)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "made by an older cfg and names no tenant")
+	assert.Contains(t, err.Error(), "--tenant-id <tenant>")
+	assert.NotContains(t, err.Error(), v1)
+	assert.Zero(t, rec.count())
+}
+
+// The controller's refusals of a request for its tenant binding are explained.
+func TestAccountCreate_ControllerTenantRefusalsExplained(t *testing.T) {
+	text, _ := requestTextIn(t, testEnrollAccount, "--tenant-id", testEnrollTenant)
+	for code, c := range map[string]struct {
+		status int
+		want   string
+	}{
+		"ENROLLMENT_REQUEST_WRONG_TENANT": {http.StatusBadRequest, "made for an account in a different tenant"},
+		"ENROLLMENT_REQUEST_VERSION":      {http.StatusBadRequest, "made by an older cfg and names no tenant"},
+		"ENROLLMENT_REQUEST_SCOPE_CHANGE": {http.StatusConflict, "never approved in the write that moves the account"},
+	} {
+		want := c.want
+		t.Run(code, func(t *testing.T) {
+			srv, restore := setupAccountTest(t, accountServerConfig{
+				createStatus: c.status,
+				createBody:   `{"error":{"code":"` + code + `","message":"refused"}}`,
+			})
+			defer restore()
+			_, _, err := runAccountCreateFlags(t, "", "--enrollment-request", text, "--url", srv.URL)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), code)
+			assert.Contains(t, err.Error(), want)
+			assert.Contains(t, err.Error(), "nothing was changed")
+		})
+	}
 }

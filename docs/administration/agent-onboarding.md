@@ -54,7 +54,8 @@ refused.
 
 No secret leaves the agent host. The agent's key is made on the host and stays there.
 What travels to the administrator is an *enrollment request*: the authenticator's
-public key and credential ID, signed by that key. It holds nothing secret and may
+public key and credential ID, the account name and the tenant the account is in,
+signed by that key. It holds nothing secret and may
 travel by any channel (a file, chat, a ticket, an assistant's context). The
 administrator approves the key on the account, and the agent then registers in a live
 ceremony with a fresh controller challenge. The controller issues no enrollment link
@@ -83,21 +84,29 @@ default is a per-user CNG key (see [Limits](#limits)). A root agent account need
 
 ### 2. Make the enrollment request on the agent host
 
-Name the account the authenticator is for. The command prints the request and a
-fingerprint (`XXXX-XXXX-XXXX-XXXX`) of the key in it.
+Name the account the authenticator is for and the tenant that account is in. The
+command prints the request, a fingerprint (`XXXX-XXXX-XXXX-XXXX`) of the key in it and
+the tenant.
 
 ```bash
-cfg authenticator request agent-1 --account agent-1 --output ./agent-1.enroll-request
+cfg authenticator request agent-1 --account agent-1 --tenant-id acme-corp --output ./agent-1.enroll-request
 ```
 
 `--account` must be a controller account username (3-64 characters: alphanumerics,
-`.`, `_`, `-`, starting with an alphanumeric). `--output <path>` writes the request to
-a file and prints only the fingerprint and the path; without it the request
-(`CFGMS-ENROLL-1....`) is printed. `--json` prints one object with the request text and
-its fingerprint, also when `--output` is given (the object then names the file). Note
-the fingerprint: the administrator compares it in step 4. The request is public, so the
-file needs no special permissions, but it is only good for the account it names and
-the controller it was made for.
+`.`, `_`, `-`, starting with an alphanumeric). Exactly one of `--tenant-id <tenant>` and
+`--root-scope` (for a root agent account) is required. `--output <path>` writes the
+request to a file and prints only the fingerprint, the tenant and the path; without it
+the request (`CFGMS-ENROLL-2....`) is printed. `--json` prints one object with the
+request text, its fingerprint and `tenant_id` (or `root_scope`), also when `--output`
+is given (the object then names the file). Note the fingerprint: the administrator
+compares it in step 4. The request is public, so the file needs no special
+permissions, but it is only good for the account and tenant it names and the controller
+it was made for. A request made by an older `cfg` (`CFGMS-ENROLL-1....`) names no tenant
+and is refused; make a new one. An approval the controller recorded from such a request
+before it checked tenants no longer lets the agent register: make a new request and
+approve it as a re-key (see "Re-key an enrolled agent"). The controller also stops
+honouring an approval once the account is no longer in the tenant or scope the request
+named.
 
 ### 3. Cross into the client tenant once (root break-glass)
 
@@ -137,11 +146,15 @@ cfg account create --username agent-1 --tenant-id acme-corp \
 ```
 
 Use `--enrollment-request <text>` to pass the request inline, or
-`--enrollment-request-file -` to read it from standard input. `--username` may be left
-out; it is then taken from the request, and a username that differs from the one in the
-request is refused.
+`--enrollment-request-file -` to read it from standard input. `--username` and
+`--tenant-id` may be left out; they are then taken from the request, and a username or
+tenant that differs from the one in the request is refused before anything is sent.
+The tenant comes from the request: the controller refuses to approve it for an account
+in any other tenant (`400 ENROLLMENT_REQUEST_WRONG_TENANT`), so an administrator of
+another tenant who sees the request cannot approve it there, even under the same
+username.
 
-Before it sends anything, `cfg` shows the request's fingerprint. **Compare it with the
+Before it sends anything, `cfg` shows the request's fingerprint and tenant. **Compare it with the
 fingerprint the agent host showed in step 2.** The comparison guards against a key
 swapped in transit: the request is signed, but a signature made by a substituted key
 verifies against that same substituted key. Stop if they differ.
@@ -222,9 +235,13 @@ command runs a live WebAuthn ceremony with a fresh controller challenge.
 cfg authenticator enroll agent-1
 ```
 
-The controller accepts only the approved key. A different key is refused, and a refused
-attempt does not use up the approval. A successful registration consumes it. On success
-`cfg authenticator list` shows the record as registered.
+Before it registers, `cfg` prints the account and the tenant (or root scope) the
+controller reports the approval is for, and refuses to register, sending nothing
+further, when that tenant is not the one the request was made for. The controller's
+own check in step 4 is the gate; this one is the agent's. The controller accepts only
+the approved key. A different key is refused, and a refused attempt does not use up the
+approval. A successful registration consumes it. On success `cfg authenticator list`
+shows the record as registered.
 
 If the controller refuses (`403 SOFTWARE_AUTHENTICATOR_NOT_ALLOWED`), the record stays
 unregistered and the approval stays in place. The cause is one of: the tenant is not in
@@ -334,7 +351,7 @@ client tenant, such as a break-glass as in step 3 of the sequence.
 
    ```bash
    cfg authenticator create agent-1-new --url <controller-url> --ca-cert ./controller-ca.pem --label acme-corp-agent
-   cfg authenticator request agent-1-new --account agent-1 --output ./agent-1.enroll-request
+   cfg authenticator request agent-1-new --account agent-1 --tenant-id acme-corp --output ./agent-1.enroll-request
    ```
 
 2. Approve the new key with a credential reset (presence tap). Compare the fingerprint
@@ -345,8 +362,8 @@ client tenant, such as a break-glass as in step 3 of the sequence.
    ```
 
    The reset removes the account's passkeys and ends its web sessions, so the old
-   authenticator stops working. The account keeps its tenant and permissions when
-   `--tenant-id` and `--permission` are left out. No enrollment link is issued. **The
+   authenticator stops working. The account keeps its permissions when `--permission`
+   is left out, and the request names its tenant. No enrollment link is issued. **The
    reset also clears the account's software-authenticator flag**; `cfg` says so after
    the result (on standard error with `--json`). The approving administrator must hold
    every permission the account holds (a root-scope agent account needs a root-scope
@@ -455,8 +472,10 @@ controller that cannot be reached or answers with an error):
   key certificate, or the key in its store cannot be read.
 
 The run then takes two presence taps, one for the account create and one for the flag,
-and registers the authenticator with a live ceremony. It prints the key fingerprint
-before the create, then one line for each completed step. With `--json` those lines go
+and registers the authenticator with a live ceremony. The request it builds in memory
+names the tenant from `--tenant-id` (or root scope from `--root-scope`). It prints the
+key fingerprint, with the account and tenant, before the create, then one line for
+each completed step. With `--json` those lines go
 to standard error, and standard output is one object: `account` (read back after the
 registration), `authenticator`, `fingerprint`, `flag_set` and `registered`.
 
@@ -513,9 +532,13 @@ has enrollment rights.
 
 The request holds no secret, so a leaked request lets nobody register: only the holder
 of the private key can complete the ceremony, and the approval is single use, bound to
-the account and expires. What needs care is the approval itself. Compare the
-fingerprint in step 4, and revoke an approval that was made in error with
-`cfg account revoke-enrollment-key <username>`.
+the account and expires. Usernames are unique across all tenants, so the request also
+names the tenant: the controller refuses to approve it for an account in any other
+tenant, and an administrator of another tenant who sees it cannot create that username
+in their own tenant and capture the agent. Tenant IDs are derived from the tenant's name
+today, so the request shows that name-based ID to anyone who sees it. What needs care
+is the approval itself. Compare the fingerprint in step 4, and revoke an approval that
+was made in error with `cfg account revoke-enrollment-key <username>`.
 
 A person's account is different: it enrolls a browser passkey through the enrollment
 link that `cfg account create` prints when it is given no request. That link is a

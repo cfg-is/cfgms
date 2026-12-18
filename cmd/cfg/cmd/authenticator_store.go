@@ -107,6 +107,19 @@ type authenticatorRecord struct {
 	// request for; `cfg authenticator enroll` registers on that account. Additive and
 	// omitted when empty, so a cfg that does not know it still reads the record.
 	EnrollAccount string `json:"enroll_account,omitempty"`
+	// EnrollTenantID is the tenant the same request was built for, and EnrollRootScope
+	// is set instead for a root agent account; enroll refuses to register when the
+	// controller reports another. Additive and omitted when empty, like EnrollAccount;
+	// a record whose request a previous cfg built has neither.
+	EnrollTenantID  string `json:"enroll_tenant_id,omitempty"`
+	EnrollRootScope bool   `json:"enroll_root_scope,omitempty"`
+}
+
+// enrollScope is the tenant binding the record's enrollment request was built for, and
+// whether the record knows one.
+func (r *authenticatorRecord) enrollScope() (softauthn.EnrollmentScope, bool) {
+	scope := softauthn.EnrollmentScope{TenantID: r.EnrollTenantID, RootScope: r.EnrollRootScope}
+	return scope, scope.Validate() == nil
 }
 
 // authenticatorSummary is what list prints. It has no field that can carry key bytes.

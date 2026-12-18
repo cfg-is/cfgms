@@ -72,6 +72,10 @@ type accountServerConfig struct {
 	// the server is about to send (it runs after the server's own handling of an
 	// enrollment request).
 	createHook func(req *apiAccountCreateRequest, resp *apiAccountCreateResponse)
+	// createStatus, when set, is the status POST /accounts answers with, and createBody
+	// its body, instead of the created account (after createHook has seen the request).
+	createStatus int
+	createBody   string
 }
 
 // revokeLinkRequest is the revoke request the account test server received.
@@ -187,6 +191,11 @@ func newAccountTestServer(t *testing.T, cfg accountServerConfig) *httptest.Serve
 			}
 			if cfg.createHook != nil {
 				cfg.createHook(&req, &created)
+			}
+			if cfg.createStatus != 0 {
+				w.WriteHeader(cfg.createStatus)
+				_, _ = w.Write([]byte(cfg.createBody))
+				return
 			}
 			w.WriteHeader(http.StatusCreated)
 			writeEnvelope(w, created)
@@ -449,7 +458,7 @@ func TestAccountUpdateResetCredentials_AgentAccountNamesReKeySteps(t *testing.T)
 	assert.Contains(t, msg, `account "agent-1" enrolls its software authenticator by an enrollment request`)
 	steps := []string{
 		"cfg authenticator create <new-name> --url <controller-url> --ca-cert <controller-ca.pem>",
-		"cfg authenticator request <new-name> --account agent-1 --output <file>",
+		"cfg authenticator request <new-name> --account agent-1 --tenant-id <its tenant> --output <file>",
 		"cfg account create --username agent-1 --enrollment-request-file <file> --reset-credentials",
 		"cfg account software-authenticator agent-1 --enabled=true",
 		"cfg authenticator enroll <new-name>",
