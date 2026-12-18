@@ -4,6 +4,7 @@
 package api_test
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"strings"
@@ -86,10 +87,19 @@ func liveServiceDiagnostics() [][2]string {
 	}
 }
 
-// liveGuardSettled reports whether the guard daemon's plist is gone.
+// liveGuardSettled reports whether the guard daemon is gone: its plist removed
+// and its job no longer loaded in the system domain (launchctl print answers
+// 113 for a job that is not loaded). The guard deletes its plist before it boots
+// itself out, so the plist alone would leave a window in which the next Spawn
+// still finds the job.
 func liveGuardSettled() (bool, string) {
 	if _, err := os.Lstat(liveDaemonDir + "/" + liveGuardLabel + ".plist"); err == nil {
 		return false, "the guard plist still exists"
 	}
-	return true, ""
+	out, err := exec.Command("launchctl", "print", "system/"+liveGuardLabel).CombinedOutput() // #nosec G204 -- test: fixed launchctl verb and label
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 113 {
+		return true, ""
+	}
+	return false, "the guard job is still loaded: " + strings.TrimSpace(liveTail(string(out)))
 }

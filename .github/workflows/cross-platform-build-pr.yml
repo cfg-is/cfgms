@@ -1396,7 +1396,9 @@ jobs:
       contents: read
     needs: changes
     runs-on: macos-latest
-    timeout-minutes: 25
+    # 50, not 25: after the real launchd tests (up to 20 minutes) the live
+    # steward rollout test runs for up to 25 more (see the Linux job).
+    timeout-minutes: 50
     if: always() && needs.changes.outputs.macos == 'true'
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1428,6 +1430,10 @@ jobs:
       shell: bash
       run: go test -c -o "$RUNNER_TEMP/launcherupdate.test" ./features/steward/launcherupdate
 
+    - name: Build the controller API test binary (runner user)
+      shell: bash
+      run: go test -c -o "$RUNNER_TEMP/controllerapi.test" ./features/controller/api
+
     # The rollout tests also start from the floor release's launcher. Root
     # may not run git on the checkout, so it is built here as the runner user
     # from the floor tag (the checkout has no tags) and passed to the tests.
@@ -1446,6 +1452,26 @@ jobs:
           GOFLAGS=-buildvcs=false GOTOOLCHAIN=local CFGMS_REQUIRE_REAL_MECHANISM=1 \
           "CFGMS_FLOOR_LAUNCHER=$RUNNER_TEMP/floor/cfgms-steward-launcher" \
           "$RUNNER_TEMP/launcherupdate.test" -test.run '^TestRealLaunchd' -test.v -test.timeout 20m
+
+    # Same as the Linux job: warm root's build cache, then run the live
+    # steward rollout test against the production com.cfgms.steward daemon.
+    - name: Warm root's build cache for the steward and launcher
+      shell: bash
+      run: |
+        sudo env "PATH=$PATH" "GOMODCACHE=$(go env GOMODCACHE)" "GOCACHE=$RUNNER_TEMP/gocache-root" \
+          GOFLAGS=-buildvcs=false GOTOOLCHAIN=local \
+          go build -trimpath -o "$RUNNER_TEMP/warm-steward" ./cmd/steward
+        sudo env "PATH=$PATH" "GOMODCACHE=$(go env GOMODCACHE)" "GOCACHE=$RUNNER_TEMP/gocache-root" \
+          GOFLAGS=-buildvcs=false GOTOOLCHAIN=local \
+          go build -trimpath -o "$RUNNER_TEMP/warm-launcher" ./cmd/cfgms-steward-launcher
+
+    - name: Run the live steward launcher rollout test as root
+      shell: bash
+      working-directory: features/controller/api
+      run: |
+        sudo env "PATH=$PATH" "GOMODCACHE=$(go env GOMODCACHE)" "GOCACHE=$RUNNER_TEMP/gocache-root" \
+          GOFLAGS=-buildvcs=false GOTOOLCHAIN=local CFGMS_LIVE_STEWARD_INSTALL=1 "GITHUB_ACTIONS=$GITHUB_ACTIONS" \
+          "$RUNNER_TEMP/controllerapi.test" -test.run '^TestLiveStewardLauncherRollout$' -test.v -test.timeout 25m
 
   windows-launcher-guard-live:
     # Epic #6896: the launcher guard's real-mechanism tests on Windows (Service

@@ -18,7 +18,8 @@ package api_test
 // routes with the in-package test principals (export_test.go). It runs in the
 // features/controller/api test binary (test-framework-api-sharded on Linux,
 // test-go-group-windows-api on Windows); the controller does not ship for macOS and this
-// package is not in the macOS legs.
+// package is not in the macOS unit legs (the macOS live launcher guard job runs only
+// TestLiveStewardLauncherRollout from it).
 //
 // Steward seams (the only parts that are not production): the launcher root and fixed
 // path are temp dirs, the guard spawner records the start instead of registering an OS
