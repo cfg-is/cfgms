@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 CFGMS Contributors
+
+package api_test
+
+import (
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+)
+
+// The launchd part of TestLiveStewardLauncherRollout. The paths are the ones
+// cmd/steward/service (manager_darwin.go), features/steward/launcherupdate
+// (launchd_plist.go) and the steward's data directories use. The steward daemon
+// keeps its identity under its home directory's Library; a daemon launchd starts
+// without HOME falls back to /tmp, so both are listed.
+
+const (
+	liveStewardLabel = "com.cfgms.steward"
+	liveGuardLabel   = "com.cfgms.launcher-guard"
+	liveDaemonDir    = "/Library/LaunchDaemons"
+)
+
+// liveStewardHomes are the home directories the steward daemon may resolve.
+var liveStewardHomes = []string{"/var/root", "/tmp"}
+
+// liveProductionPaths are the paths an install and the steward write.
+func liveProductionPaths([]string) []string {
+	paths := []string{
+		liveDaemonDir + "/" + liveStewardLabel + ".plist",
+		liveDaemonDir + "/" + liveGuardLabel + ".plist",
+		"/usr/local/bin/cfgms-launcher",
+		"/usr/local/bin/cfgms-steward",
+		"/opt/cfgms",
+		"/etc/cfgms",
+		"/usr/local/var/log/cfgms",
+		"/var/log/cfgms-steward.log",
+		"/var/lib/cfgms",
+		"/Library/Application Support/cfgms-script-helpers",
+	}
+	for _, home := range liveStewardHomes {
+		paths = append(paths, home+"/Library/Application Support/cfgms")
+	}
+	return paths
+}
+
+// liveStewardDataDirs hold a steward identity when a steward ran on this host.
+func liveStewardDataDirs([]string) []string {
+	dirs := make([]string, 0, len(liveStewardHomes))
+	for _, home := range liveStewardHomes {
+		dirs = append(dirs, home+"/Library/Application Support/cfgms/steward")
+	}
+	return dirs
+}
+
+// liveLogPaths are the daemon's log file and the steward's log directory
+// (StandardOutPath and CFGMS_LOG_DIR of the plist).
+func liveLogPaths([]string) []string {
+	return []string{"/var/log/cfgms-steward.log", "/usr/local/var/log/cfgms"}
+}
+
+// livePrepareHost has nothing to prepare on macOS.
+func livePrepareHost(*testing.T, *liveHost) {}
+
+// liveForceRemoveServices boots the steward and guard daemons out, for a cleanup
+// whose uninstall failed.
+func liveForceRemoveServices(t *testing.T) {
+	for _, label := range []string{liveStewardLabel, liveGuardLabel} {
+		if out, err := exec.Command("launchctl", "bootout", "system/"+label).CombinedOutput(); err != nil { // #nosec G204 -- test: fixed launchctl verb and labels
+			t.Logf("cleanup: launchctl bootout system/%s: %v: %s", label, err, strings.TrimSpace(string(out)))
+		}
+	}
+}
+
+// liveAfterRemove has nothing left to do on macOS.
+func liveAfterRemove(*testing.T) {}
+
+// liveServiceDiagnostics is launchd's view of the steward and guard daemons and
+// the unified log of the cfgms processes, one part each.
+func liveServiceDiagnostics() [][2]string {
+	return [][2]string{
+		{"launchctl steward", liveCommandOutput("launchctl", "print", "system/"+liveStewardLabel)},
+		{"launchctl guard", liveCommandOutput("launchctl", "print", "system/"+liveGuardLabel)},
+		{"unified log", liveTail(liveCommandOutput("log", "show", "--last", "20m", "--style", "compact", "--predicate", `process BEGINSWITH "cfgms"`))},
+	}
+}
+
+// liveGuardSettled reports whether the guard daemon's plist is gone.
+func liveGuardSettled() (bool, string) {
+	if _, err := os.Lstat(liveDaemonDir + "/" + liveGuardLabel + ".plist"); err == nil {
+		return false, "the guard plist still exists"
+	}
+	return true, ""
+}

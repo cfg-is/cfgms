@@ -81,10 +81,18 @@ type flowController struct {
 }
 
 // startFlowController starts a controller the way controller --init and the service do,
-// with auto-approved registration and the transport on a loopback port.
+// with auto-approved registration and the transport on a loopback port, logging
+// nowhere.
+func startFlowController(t *testing.T) *flowController {
+	t.Helper()
+	return startFlowControllerLogged(t, logging.NewNoopLogger())
+}
+
+// startFlowControllerLogged is startFlowController with the controller logging to
+// logger.
 //
 //duplication:justified cmd/cfg/cmd/approved_key_journey_linux_test.go -- startJourneyController is a _test.go helper of another package, which cannot be imported; this one adds the transport and registration settings a connected steward needs
-func startFlowController(t *testing.T) *flowController {
+func startFlowControllerLogged(t *testing.T, logger logging.Logger) *flowController {
 	t.Helper()
 	testutil.SetupSecretsEnvForTest(t)
 	// On Windows the controller keeps its CA, certificates and admin bundle inside
@@ -132,7 +140,6 @@ func startFlowController(t *testing.T) *flowController {
 	t.Cleanup(func() { _ = metrics.Close() })
 	cfg.MetricsListenAddr = metrics.Addr().String()
 
-	logger := logging.NewNoopLogger()
 	_, err = initialization.Run(cfg, logger)
 	require.NoError(t, err, "controller --init")
 	ctrl, err := server.New(cfg, logger)
@@ -172,6 +179,28 @@ func (c *flowController) createTenant(t *testing.T, tenantID string) {
 	require.NoError(t, err, "create tenant")
 }
 
+// createRegistrationToken creates a registration token for tenantID and group, for
+// this controller's HTTPS base, and stores it in the controller's token store.
+func (c *flowController) createRegistrationToken(ctx context.Context, t *testing.T, tenantID, group string) *registration.Token {
+	t.Helper()
+	tok, err := registration.CreateToken(&registration.TokenCreateRequest{
+		TenantID:      tenantID,
+		ControllerURL: c.base,
+		Group:         group,
+	})
+	require.NoError(t, err)
+	require.NoError(t, c.ctrl.GetRegistrationTokenStore().SaveToken(ctx, tok))
+	return tok
+}
+
+// caPEM returns the controller's CA certificate (PEM), the one a steward pins.
+func (c *flowController) caPEM(t *testing.T) []byte {
+	t.Helper()
+	pem, err := c.ctrl.GetCertificateManager().GetCACertificate()
+	require.NoError(t, err)
+	return pem
+}
+
 // registerFlowSteward registers a steward in tenantID over HTTPS with the steward's own
 // registration client: a fresh device identity and a locally generated mTLS key.
 func (c *flowController) registerFlowSteward(t *testing.T, tenantID string) *stewardregistration.RegistrationResponse {
@@ -179,19 +208,10 @@ func (c *flowController) registerFlowSteward(t *testing.T, tenantID string) *ste
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	tok, err := registration.CreateToken(&registration.TokenCreateRequest{
-		TenantID:      tenantID,
-		ControllerURL: c.base,
-		Group:         "launcher-flow",
-	})
-	require.NoError(t, err)
-	require.NoError(t, c.ctrl.GetRegistrationTokenStore().SaveToken(ctx, tok))
-
-	caPEM, err := c.ctrl.GetCertificateManager().GetCACertificate()
-	require.NoError(t, err)
+	tok := c.createRegistrationToken(ctx, t, tenantID, "launcher-flow")
 	regClient, err := stewardregistration.NewHTTPClient(&stewardregistration.HTTPConfig{
 		ControllerURL: c.base,
-		CAPEM:         string(caPEM),
+		CAPEM:         string(c.caPEM(t)),
 		Logger:        logging.NewNoopLogger(),
 	})
 	require.NoError(t, err)
