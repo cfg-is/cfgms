@@ -21,6 +21,7 @@ allowed-tools:
   - "Bash(gh release view --repo *)"
   - "Bash(gh release list --repo *)"
   - "Bash(gh issue view --repo cfg-is/cfgms *)"
+  - "Bash(gh issue list --repo cfg-is/cfgms *)"
   - "Bash(gh run list --repo cfg-is/cfgms *)"
   - "Bash(git cat-file -p origin/main:*)"
 ---
@@ -389,7 +390,7 @@ Title text is not a reliable match key — titles have drifted across sweeps
 (`deps: bump X ... (Issue #2675)` vs `ci: bump X ...`), so two issues for the
 identical pin+SHA bump can have completely different titles. Instead:
 
-1. List every open issue for the repo (`gh issue list --state open --json
+1. List every open issue for the repo (`gh issue list --repo cfg-is/cfgms --state open --json
    number,title,body --limit 200`) plus `project-queue.sh list-by-status
    Draft` and `list-by-status Ready` for items that are not started.
 2. Match on the pin's **canonical identifier** appearing in the body/scope —
