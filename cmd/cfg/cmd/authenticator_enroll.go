@@ -70,16 +70,22 @@ func newAuthenticatorEnrollCmd() *cobra.Command {
 administrator approved its public key for. There is no enrollment link or token.
 
 The sequence is:
-  1. cfg authenticator request <name> --account <username>   (on the agent host)
+  1. cfg authenticator request <name> --account <username> --tenant-id <tenant>
+                                                             (on the agent host)
   2. an administrator runs cfg account create --enrollment-request-file <file>
      after comparing the key fingerprint
   3. cfg authenticator enroll <name>                          (on the agent host)
 
 The authenticator must already exist (cfg authenticator create), must not be
 registered (a registered one is refused before anything is sent), and must have
-had a request built (that step stores the account name in the record). The controller registers it only if the administrator's approval
-names this authenticator's key and credential ID; the registration also proves
-the agent holds the private key. On success the stored record shows registered.
+had a request built (that step stores the account name and tenant in the
+record). Before it registers, enroll shows the account and the tenant (or root
+scope) the controller reports the approval is for, and refuses to register when
+that tenant is not the one the request was built for. The controller registers
+it only if the administrator's approval names this authenticator's key and
+credential ID, and approved it only for an account in the request's tenant; the
+registration also proves the agent holds the private key. On success the stored
+record shows registered.
 
 The controller policy may refuse software authenticators (for example HTTP 403); the
 record then stays unregistered and the server's code is shown. A root agent account
@@ -124,7 +130,7 @@ func runAuthenticatorEnroll(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := enrollByApprovedKey(ctx, store, rec); err != nil {
+	if err := enrollByApprovedKey(ctx, cmd.OutOrStdout(), store, rec); err != nil {
 		return err
 	}
 
@@ -135,17 +141,20 @@ func runAuthenticatorEnroll(cmd *cobra.Command, args []string) error {
 
 // enrollByApprovedKey registers rec, in one live ceremony over the public approved-key
 // routes, as the first passkey of the account stored in the record (EnrollAccount). It
-// refuses a registered record and one with no account. On success the record is saved
-// as registered; on any refusal it is left unregistered. `cfg authenticator enroll` and
-// `cfg account create --enroll-authenticator` both register here.
-func enrollByApprovedKey(ctx context.Context, store *CredentialStore, rec *authenticatorRecord) error {
+// refuses a registered record and one with no account. Before the authenticator answers
+// the controller's options it prints to out the account and the tenant the controller
+// reports, and refuses one that is not the tenant the record's request was built for
+// (confirmEnrollScope). On success the record is saved as registered; on any refusal it
+// is left unregistered. `cfg authenticator enroll` and `cfg account create
+// --enroll-authenticator` both register here.
+func enrollByApprovedKey(ctx context.Context, out io.Writer, store *CredentialStore, rec *authenticatorRecord) error {
 	if rec.Registered {
 		return fmt.Errorf("authenticator %q is already registered with a controller: enroll registers an account's "+
 			"first passkey; create a new authenticator to enroll another", rec.Name)
 	}
 	if rec.EnrollAccount == "" {
-		return fmt.Errorf("authenticator %q has no enrollment account: run 'cfg authenticator request %s --account <username>' "+
-			"and give the request to an administrator to approve before enrolling", rec.Name, rec.Name)
+		return fmt.Errorf("authenticator %q has no enrollment account: run 'cfg authenticator request %s --account <username> "+
+			"--tenant-id <tenant>' and give the request to an administrator to approve before enrolling", rec.Name, rec.Name)
 	}
 	nonce := make([]byte, enrollCeremonyNonceBytes)
 	if _, err := rand.Read(nonce); err != nil {
@@ -157,12 +166,56 @@ func enrollByApprovedKey(ctx context.Context, store *CredentialStore, rec *authe
 	}
 	if err := registerAuthenticatorWith(ctx, store, rec, true,
 		func(ctx context.Context, body []byte) (json.RawMessage, error) {
-			return client.begin(ctx, body)
+			options, err := client.begin(ctx, body)
+			if err != nil {
+				return nil, err
+			}
+			if err := confirmEnrollScope(out, rec, options); err != nil {
+				return nil, err
+			}
+			return options, nil
 		},
 		func(ctx context.Context, body []byte) error {
 			return client.finish(ctx, rec.Label, body)
 		}); err != nil {
 		return explainEnrollRefusal(rec, err)
+	}
+	return nil
+}
+
+// enrollBeginScope is the "cfgmsEnrollment" member of the controller's enroll-key begin
+// options: the tenant of the account the approval is for, or root scope.
+type enrollBeginScope struct {
+	TenantID  string `json:"tenant_id"`
+	RootScope bool   `json:"root_scope"`
+}
+
+// confirmEnrollScope prints the account and the tenant (or root scope) the controller's
+// begin options report the approval is for, and refuses when the controller reports no
+// usable tenant, or, for a record that knows the tenant its request was built for, a
+// different one. This check is the agent's own; the controller's approval check, which
+// refused the request for an account in another tenant, is the gate.
+func confirmEnrollScope(out io.Writer, rec *authenticatorRecord, options json.RawMessage) error {
+	var env struct {
+		Scope *enrollBeginScope `json:"cfgmsEnrollment"`
+	}
+	if err := json.Unmarshal(options, &env); err != nil {
+		return errors.New("the controller sent malformed registration options")
+	}
+	if env.Scope == nil {
+		return errors.New("the controller did not report the tenant of the account; nothing was registered")
+	}
+	reported := softauthn.EnrollmentScope{TenantID: env.Scope.TenantID, RootScope: env.Scope.RootScope}
+	if reported.Validate() != nil {
+		return errors.New("the controller reported an unusable tenant for the account; nothing was registered")
+	}
+	_, _ = fmt.Fprintf(out, "Registering authenticator %q as account %s in %s\n",
+		rec.Name, rec.EnrollAccount, escapeControl(enrollScopeWhere(reported)))
+	if want, known := rec.enrollScope(); known && want != reported {
+		return fmt.Errorf("the controller reports account %s in %s, but authenticator %q's enrollment request was made "+
+			"for %s; nothing was registered. Ask the administrator to approve the request for an account in %s",
+			rec.EnrollAccount, escapeControl(enrollScopeWhere(reported)), rec.Name, enrollScopeWhere(want),
+			enrollScopeWhere(want))
 	}
 	return nil
 }
@@ -431,8 +484,8 @@ func explainEnrollRefusal(rec *authenticatorRecord, err error) error {
 	}
 	return fmt.Errorf("this account requires a TPM-held key, as a root agent account does, and authenticator %q is "+
 		"not one: on a host with a TPM, create a new authenticator with 'cfg authenticator create <name> --url "+
-		"<controller URL> --key-provider tpm', build its request with 'cfg authenticator request <name> --account %s', "+
-		"have an administrator approve it and enroll that one instead (%s): %w", rec.Name, rec.EnrollAccount, code, err)
+		"<controller URL> --key-provider tpm', build its request with 'cfg authenticator request <name> --account %s "+
+		"--root-scope', have an administrator approve it and enroll that one instead (%s): %w", rec.Name, rec.EnrollAccount, code, err)
 }
 
 // registrationUserHandle returns the account user handle from the begin options.
@@ -599,7 +652,8 @@ func enrollRefusal(step string, resp *enrollResponse) error {
 	if code == enrollNotApprovedCode {
 		out += "; the controller has no usable approval for this authenticator's key on this account " +
 			"(it was never approved, the approval expired or was revoked, or the account already has a passkey): " +
-			"ask an administrator to approve a request from 'cfg authenticator request <name> --account <username>'"
+			"ask an administrator to approve a request from 'cfg authenticator request <name> --account <username> " +
+			"--tenant-id <tenant>'"
 	}
 	return errors.New(out + "; the authenticator stays unregistered")
 }

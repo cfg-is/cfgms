@@ -60,6 +60,8 @@ export interface WebAccountInfo {
   id: string
   username: string
   tenant_id: string
+  /** True for a root-scope account (no tenant restriction). Absent when false. */
+  root_scope?: boolean
   permissions: string[]
   disabled: boolean // Issue #3132
   created_at: string
@@ -138,6 +140,7 @@ export function parseWebAccountInfo(value: unknown): WebAccountInfo | null {
     id,
     username: str(r.username),
     tenant_id: str(r.tenant_id),
+    ...(r.root_scope === true ? { root_scope: true } : {}),
     permissions: strArr(r.permissions),
     disabled: r.disabled === true,
     created_at: str(r.created_at),
@@ -426,6 +429,19 @@ async function accountRequestError(
 }
 
 /**
+ * What to say when the controller refuses an enrollment request for its tenant or its
+ * version and sends no message of its own (the server's message wins when it has one).
+ */
+export const ENROLLMENT_REQUEST_SCOPE_MESSAGES: Record<string, string> = {
+  ENROLLMENT_REQUEST_WRONG_TENANT:
+    'The enrollment request was made for a different tenant than the account. Make a request for the right tenant on the agent host.',
+  ENROLLMENT_REQUEST_VERSION:
+    'The enrollment request was made by an older cfg. Make a new request with a current cfg on the agent host.',
+  ENROLLMENT_REQUEST_SCOPE_CHANGE:
+    'A key cannot be approved in the same change that moves the account to another tenant or scope. Keep the account where it is, or move it first.',
+}
+
+/**
  * AccountCreateUncertainError is thrown when the controller accepted an account
  * create (2xx) but the response cannot be used as asked: the account may exist
  * now, so the caller must refresh the account list and tell the operator to check
@@ -496,6 +512,7 @@ export async function createWebAccount(
   tenantId?: string,
   permissions?: string[],
   enrollmentRequest?: string,
+  rootScope?: boolean,
 ): Promise<WebAccountCreateResult> {
   const body: Record<string, unknown> = { username }
   // Blank by the controller's own white-space rule; anything else is sent exactly
@@ -503,6 +520,7 @@ export async function createWebAccount(
   const hasRequest = enrollmentRequest !== undefined && !isBlankEnrollmentRequest(enrollmentRequest)
   if (hasRequest) body.enrollment_request = enrollmentRequest
   if (tenantId && tenantId.trim()) body.tenant_id = tenantId.trim()
+  if (rootScope) body.root_scope = true
   if (permissions && permissions.length > 0) body.permissions = permissions
 
   const response = await apiFetch('/api/v1/accounts', {
@@ -511,11 +529,7 @@ export async function createWebAccount(
     body: JSON.stringify(body),
   })
   if (!response.ok) {
-    const errBody = (await response.json().catch(() => ({}))) as Record<string, unknown>
-    const errMsg =
-      (errBody?.error as Record<string, unknown>)?.message as string ||
-      `Create failed — ${response.status}`
-    throw new Error(errMsg)
+    throw await accountRequestError(response, 'Create failed', ENROLLMENT_REQUEST_SCOPE_MESSAGES)
   }
   // From here on the controller has answered 2xx: the account exists (or was
   // updated) whatever goes wrong next, so every failure is AccountCreateUncertainError.
@@ -682,6 +696,7 @@ export async function updateWebAccount(
   if (!response.ok) {
     throw await accountRequestError(response, 'Update failed', {
       PERMISSION_ESCALATION: 'This change involves a permission you do not have, so it was refused.',
+      ...ENROLLMENT_REQUEST_SCOPE_MESSAGES,
       ENROLLMENT_REQUEST_CURRENT_CREDENTIAL:
         'The enrollment request names the credential being reset. Create a new authenticator on the agent host and ' +
         'use the enrollment request it emits.',

@@ -4,6 +4,7 @@
 import { beforeAll, describe, expect, it } from 'vitest'
 import {
   EnrollmentRequestError,
+  EnrollmentRequestVersionError,
   MAX_ENROLLMENT_REQUEST_LEN,
   MAX_ENROLLMENT_REQUEST_TEXT_LEN,
   derSignatureToRaw,
@@ -12,9 +13,14 @@ import {
   parseEnrollmentRequest,
 } from './enrollmentRequest.ts'
 import {
-  VECTOR_FINGERPRINT,
+  PREFIX,
+  PREFIX_V1,
   VECTOR_TEXT,
+  VECTOR_V2_FINGERPRINT,
+  VECTOR_V2_ROOT_TEXT,
+  VECTOR_V2_TENANT_TEXT,
   b64url,
+  buildRequest,
   newTestSigner,
   payloadFields,
   rawSignatureToDer,
@@ -28,34 +34,73 @@ async function expectRefused(text: string) {
 }
 
 describe('parseEnrollmentRequest', () => {
-  it('matches the Go fingerprint and account for a Go-generated request', async () => {
-    const info = await parseEnrollmentRequest(VECTOR_TEXT)
-    expect(info.fingerprint).toBe(VECTOR_FINGERPRINT)
+  let signer: TestSigner
+  let text: string
+
+  beforeAll(async () => {
+    signer = await newTestSigner()
+    text = await buildRequest(signer)
+  })
+
+  it('parses a version 2 request for a tenant', async () => {
+    const info = await parseEnrollmentRequest(text)
+    expect(info.fingerprint).toBe(await keyFingerprint(signer.spki))
     expect(info.account).toBe('agent-01')
+    expect(info.tenantId).toBe('tenant-a')
+    expect(info.rootScope).toBe(false)
+  })
+
+  it('parses a version 2 request for root scope', async () => {
+    const info = await parseEnrollmentRequest(await buildRequest(signer, { rootScope: true }))
+    expect(info.tenantId).toBeUndefined()
+    expect(info.rootScope).toBe(true)
   })
 
   it('ignores whitespace a terminal or chat inserted', async () => {
-    const wrapped = VECTOR_TEXT.match(/.{1,60}/g)!.join('\n  ')
-    expect((await parseEnrollmentRequest(`\n${wrapped}\n`)).fingerprint).toBe(VECTOR_FINGERPRINT)
+    const wrapped = text.match(/.{1,60}/g)!.join('\n  ')
+    expect((await parseEnrollmentRequest(`\n${wrapped}\n`)).fingerprint).toBe(await keyFingerprint(signer.spki))
   })
 
   it('rejects a request whose signature does not verify', async () => {
-    const tampered = VECTOR_TEXT.slice(0, -4) + (VECTOR_TEXT.endsWith('AAAA') ? 'BBBB' : 'AAAA')
+    const tampered = text.slice(0, -4) + (text.endsWith('AAAA') ? 'BBBB' : 'AAAA')
     await expectRefused(tampered)
   })
 
+  it('rejects a request signed by another key', async () => {
+    const other = await newTestSigner()
+    const [, payloadB64] = text.split('.')
+    // The payload names signer's key; other's signature cannot verify against it.
+    const signed = `${PREFIX}${payloadB64}`
+    await expectRefused(`${signed}.${b64url(await other.sign(signed))}`)
+  })
+
+  it('refuses a version 1 request with the older-cfg message, a distinct error, and no echo', async () => {
+    for (const v1 of [VECTOR_TEXT, await buildRequest(signer, { tenantId: null }, { prefix: PREFIX_V1 })]) {
+      const err = await parseEnrollmentRequest(v1).catch((e: unknown) => e)
+      expect(err).toBeInstanceOf(EnrollmentRequestVersionError)
+      expect(err).toBeInstanceOf(EnrollmentRequestError)
+      expect((err as Error).message).toMatch(/older cfg/)
+      expect((err as Error).message).toMatch(/new request with a current cfg on the agent host/)
+      expect((err as Error).message).not.toContain(PREFIX_V1)
+    }
+    const other = await parseEnrollmentRequest('hello').catch((e: unknown) => e)
+    expect(other).not.toBeInstanceOf(EnrollmentRequestVersionError)
+  })
+
   it('rejects a request whose payload was altered after signing', async () => {
-    const [, payloadB64, sig] = VECTOR_TEXT.split('.')
+    const [, payloadB64, sig] = text.split('.')
     const payload = JSON.parse(new TextDecoder().decode(
       Uint8Array.from(atob(payloadB64!.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0)),
     )) as Record<string, string>
     expect(payload.account).toBe('agent-01')
     // Still valid JSON with a well-formed account: only the signature can refuse it.
-    const altered = `CFGMS-ENROLL-1.${b64url(JSON.stringify({ ...payload, account: 'agent-02' }))}.${sig}`
+    const altered = `${PREFIX}${b64url(JSON.stringify({ ...payload, account: 'agent-02' }))}.${sig}`
     await expectRefused(altered)
+    // A tenant swapped after signing is refused the same way.
+    await expectRefused(`${PREFIX}${b64url(JSON.stringify({ ...payload, tenant_id: 'tenant-b' }))}.${sig}`)
   })
 
-  it.each(['', 'hello', 'CFGMS-ENROLL-1.', 'CFGMS-ENROLL-1.!!!.@@@', 'CFGMS-ENROLL-2.abc.def'])(
+  it.each(['', 'hello', 'CFGMS-ENROLL-2.', 'CFGMS-ENROLL-2.!!!.@@@', 'CFGMS-ENROLL-3.abc.def', 'CFGMS-ENROLL-2.abc.def'])(
     'rejects malformed input %j without echoing it',
     async (input) => {
       const err = await parseEnrollmentRequest(input).catch((e: unknown) => e)
@@ -65,7 +110,7 @@ describe('parseEnrollmentRequest', () => {
   )
 
   it('rejects text over the length bound', async () => {
-    await expectRefused(VECTOR_TEXT + 'A'.repeat(5000))
+    await expectRefused(text + 'A'.repeat(5000))
   })
 })
 
@@ -91,10 +136,47 @@ describe('parseEnrollmentRequest — parity with Go ParseEnrollmentRequest', () 
     await expectRefused(await signedRequest(signer, JSON.stringify(fields)))
   })
 
-  it.each(['rp_id', 'account', 'credential_id', 'public_key'])('rejects a payload missing %s', async (field) => {
-    const fields: Record<string, string> = { ...payloadFields(signer) }
-    delete fields[field as keyof typeof fields]
-    await expectRefused(await signedRequest(signer, JSON.stringify(fields)))
+  it.each(['rp_id', 'account', 'tenant_id', 'credential_id', 'public_key'])('rejects a payload missing %s', async (field) => {
+    const fields = new Map(Object.entries(payloadFields(signer)))
+    fields.delete(field)
+    await expectRefused(await signedRequest(signer, JSON.stringify(Object.fromEntries(fields))))
+  })
+
+  describe('tenant scope', () => {
+    it('accepts a tenant of 1 and of 128 characters and rejects 129', async () => {
+      expect((await parseEnrollmentRequest(await buildRequest(signer, { tenantId: 't' }))).tenantId).toBe('t')
+      const long = 'a'.repeat(128)
+      expect((await parseEnrollmentRequest(await buildRequest(signer, { tenantId: long }))).tenantId).toBe(long)
+      await expectRefused(await buildRequest(signer, { tenantId: 'a'.repeat(129) }))
+    })
+
+    it.each(['', 'tenant a', 'tenant\tb', 'tenant-\u00E9', 'tenant\u00A0', 'tenant\u007f', 'ten\u0000ant'])(
+      'rejects the tenant %j',
+      async (tenantId) => {
+        await expectRefused(await buildRequest(signer, { tenantId }))
+      },
+    )
+
+    it('rejects both a tenant and root scope', async () => {
+      await expectRefused(await buildRequest(signer, { tenantId: 'tenant-a', rootScope: true }))
+    })
+
+    it('rejects neither a tenant nor root scope', async () => {
+      await expectRefused(await buildRequest(signer, { tenantId: null }))
+    })
+
+    it('rejects root_scope that is not true, and a non-string tenant_id', async () => {
+      for (const extra of [{ root_scope: false }, { root_scope: 'true' }, { root_scope: 1 }, { root_scope: null }]) {
+        const withoutTenant = Object.entries(payloadFields(signer)).filter(([k]) => k !== 'tenant_id')
+        await expectRefused(await signedRequest(signer, JSON.stringify({ ...Object.fromEntries(withoutTenant), ...extra })))
+      }
+      await expectRefused(await signedRequest(signer, JSON.stringify({ ...payloadFields(signer), tenant_id: 7 })))
+      await expectRefused(await signedRequest(signer, JSON.stringify({ ...payloadFields(signer), tenant_id: null })))
+    })
+
+    it('rejects an empty tenant_id next to root_scope true (a subset of Go)', async () => {
+      await expectRefused(await buildRequest(signer, { tenantId: '', rootScope: true }))
+    })
   })
 
   it('rejects a field name in other case (a documented subset of Go)', async () => {
@@ -228,7 +310,7 @@ describe('parseEnrollmentRequest — parity with Go ParseEnrollmentRequest', () 
 
   it('rejects a signature encoded with a non-minimal INTEGER', async () => {
     const body = json()
-    const signed = `CFGMS-ENROLL-1.${b64url(body)}`
+    const signed = `${PREFIX}${b64url(body)}`
     const der = await signer.sign(signed)
     // Re-encode r with one extra leading zero byte; the value and the key are unchanged.
     const rLen = der[3]!
@@ -309,5 +391,25 @@ describe('derSignatureToRaw', () => {
     ['an INTEGER longer than the scalar', [0x30, 0x26, 0x02, 0x21, 0x01, ...new Array<number>(32).fill(0x11), 0x02, 0x01, 0x05]],
   ])('rejects %s, as Go cryptobyte does', (_name, bytes) => {
     expect(() => derSignatureToRaw(Uint8Array.from(bytes))).toThrow(EnrollmentRequestError)
+  })
+})
+
+describe('parseEnrollmentRequest on requests Go wrote', () => {
+  it('reads a tenant-bound version 2 request', async () => {
+    await expect(parseEnrollmentRequest(VECTOR_V2_TENANT_TEXT)).resolves.toEqual({
+      account: 'agent-1',
+      tenantId: 'acme-corp',
+      rootScope: false,
+      fingerprint: VECTOR_V2_FINGERPRINT,
+    })
+  })
+
+  it('reads a root-scope version 2 request', async () => {
+    await expect(parseEnrollmentRequest(VECTOR_V2_ROOT_TEXT)).resolves.toEqual({
+      account: 'agent-1',
+      tenantId: undefined,
+      rootScope: true,
+      fingerprint: VECTOR_V2_FINGERPRINT,
+    })
   })
 })

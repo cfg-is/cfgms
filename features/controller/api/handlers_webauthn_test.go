@@ -2894,6 +2894,13 @@ type enrollKeyEnv struct {
 	credID   []byte
 	username string
 	tenantID string
+	// rootScope is set for a root-scope account (tenantID is then empty).
+	rootScope bool
+}
+
+// scope is the tenant binding of an enrollment request for the env's account.
+func (e *enrollKeyEnv) scope() softauthn.EnrollmentScope {
+	return softauthn.EnrollmentScope{TenantID: e.tenantID, RootScope: e.rootScope}
 }
 
 type enrollKeySpec struct {
@@ -2926,7 +2933,8 @@ func newEnrollKeyEnv(t *testing.T, spec enrollKeySpec) *enrollKeyEnv {
 	credID := make([]byte, 32)
 	_, err = rand.Read(credID)
 	require.NoError(t, err)
-	env := &enrollKeyEnv{t: t, server: server, key: key, credID: credID, username: "approved-agent", tenantID: spec.tenantID}
+	env := &enrollKeyEnv{t: t, server: server, key: key, credID: credID, username: "approved-agent", tenantID: spec.tenantID,
+		rootScope: spec.rootScope}
 	env.addAccount(env.username, spec)
 	return env
 }
@@ -2934,7 +2942,13 @@ func newEnrollKeyEnv(t *testing.T, spec enrollKeySpec) *enrollKeyEnv {
 // addAccount persists an account approving the env's key, from a request naming username.
 func (e *enrollKeyEnv) addAccount(username string, spec enrollKeySpec) {
 	e.t.Helper()
-	_, req, err := softauthn.NewEnrollmentRequest(e.key, aaguidRPID, username, e.credID)
+	// An account in no tenant and not root scope matches no request; its approval is
+	// stored directly here with root scope, which authorizes nothing for it.
+	scope := e.scope()
+	if scope.TenantID == "" && !scope.RootScope {
+		scope = ekRootTenant
+	}
+	_, req, err := softauthn.NewEnrollmentRequest(e.key, aaguidRPID, username, scope, e.credID)
 	require.NoError(e.t, err)
 	suffix := make([]byte, 8)
 	_, err = rand.Read(suffix)
@@ -3143,7 +3157,7 @@ func TestEnrollKey_HappyPath_ThroughRouter(t *testing.T) {
 	assert.Equal(t, env.credID, cred.ID)
 	assert.True(t, cred.isSoftwareAuthenticator())
 	assert.Equal(t, "packed", cred.AttestationFormat, "the registration proved possession by self attestation")
-	_, req, err := softauthn.NewEnrollmentRequest(env.key, aaguidRPID, env.username, env.credID)
+	_, req, err := softauthn.NewEnrollmentRequest(env.key, aaguidRPID, env.username, env.scope(), env.credID)
 	require.NoError(t, err)
 	approved := newApprovedEnrollmentKey(req, "admin-id", time.Now(), time.Hour)
 	assert.True(t, approved.matches(&cred), "the stored credential is the approved key")
@@ -3591,7 +3605,6 @@ func TestEnrollKey_PolicyGates(t *testing.T) {
 		{"tenant list empty", enrollKeySpec{tenantID: "msp-a", flag: true}, reasonPolicy},
 		{"parent tenant listed, child tenant unlisted", enrollKeySpec{tenantID: "client-1", flag: true, listed: []string{"msp-a"}}, reasonPolicy},
 		{"account in the root tenant", enrollKeySpec{tenantID: testRootTenantID, flag: true, listed: []string{testRootTenantID}}, reasonPolicy},
-		{"empty tenant", enrollKeySpec{flag: true, listed: []string{"msp-a"}}, reasonPolicy},
 		{"root-scope account, tenant list naming the root tenant", enrollKeySpec{rootScope: true, listed: []string{"msp-a", testRootTenantID}}, reasonRootAgentSettingOff},
 		{"root scope without the agent flag", enrollKeySpec{rootScope: true, rootAgent: true, listed: []string{"msp-a"}}, reasonRootAgentFlagUnset},
 	}
@@ -3612,6 +3625,16 @@ func TestEnrollKey_PolicyGates(t *testing.T) {
 		rec := env.register()
 		require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
 		assert.True(t, env.stored().AllowSoftwareAuthenticator, "the flag survives the credential write")
+	})
+	// An account in no tenant and not root scope is refused by the policy on the admin
+	// route (TestSoftwareAuthenticatorPolicy_RefusedAtRegistration). On this route no
+	// approval names its scope, so it is refused before any ceremony starts.
+	t.Run("refused/empty tenant", func(t *testing.T) {
+		env := newEnrollKeyEnv(t, enrollKeySpec{flag: true, listed: []string{"msp-a"}})
+		rec := env.begin(enrollKeyNonce(t))
+		assert.Equal(t, http.StatusUnauthorized, rec.Code, rec.Body.String())
+		assert.Equal(t, "ENROLLMENT_KEY_NOT_APPROVED", errCode(t, rec.Body.Bytes()))
+		env.requireApprovalKept()
 	})
 }
 

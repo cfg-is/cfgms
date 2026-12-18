@@ -65,12 +65,14 @@ func (c *journeyController) accountCredentialIDs(t *testing.T, username string) 
 	return ids
 }
 
-// fingerprintLine returns the fingerprint the run printed before the create.
+// fingerprintLine returns the fingerprint the run printed before the create, which the
+// line follows with the account and its tenant.
 func fingerprintLine(t *testing.T, name, out string) string {
 	t.Helper()
 	prefix := fmt.Sprintf("Authenticator %q key fingerprint: ", name)
 	for _, line := range strings.Split(out, "\n") {
-		if fp, ok := strings.CutPrefix(line, prefix); ok {
+		if rest, ok := strings.CutPrefix(line, prefix); ok {
+			fp, _, _ := strings.Cut(rest, ",")
 			return strings.TrimSpace(fp)
 		}
 	}
@@ -157,6 +159,10 @@ func TestAccountCreate_EnrollAuthenticatorOneCommand(t *testing.T) {
 		"--permission", "workflow:list", "--permission", "account:list", "--enroll-authenticator", sameHostAgent)
 	require.NoError(t, err, "account create --enroll-authenticator: %s", stderr)
 	fp := fingerprintLine(t, sameHostAgent, stdout)
+	assert.Contains(t, stdout, fp+", for account "+sameHostAgent+" in tenant "+journeyTenant,
+		"the tenant the request names is shown beside the fingerprint")
+	assert.Contains(t, stdout, fmt.Sprintf("Registering authenticator %q as account %s in tenant %s", sameHostAgent,
+		sameHostAgent, journeyTenant), "the tenant the controller reports is shown before the registration")
 	assert.Contains(t, stdout, "Account created: "+sameHostAgent)
 	assert.Contains(t, stdout, "Software-authenticator flag set")
 	assert.Contains(t, stdout, fmt.Sprintf("Authenticator %q registered as the first passkey of account %s", sameHostAgent, sameHostAgent))

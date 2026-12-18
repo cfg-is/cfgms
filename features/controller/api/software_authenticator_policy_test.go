@@ -381,7 +381,7 @@ func TestAccount_AllowSoftwareAuthenticatorPersists(t *testing.T) {
 // enrollment request, so its reset carries one.
 func TestAccount_ResetClearsAllowSoftwareAuthenticator(t *testing.T) {
 	server, _ := newPolicyServer(t, []string{"msp-a"}, policyAccountSpec{tenantID: "msp-a", flag: true})
-	text, parsed := ekRequest(t, aaguidRPID, policyUser)
+	text, parsed := ekRequestIn(t, aaguidRPID, policyUser, ekTenant("msp-a"))
 
 	rec := postAccount(t, server, testAdminPrincipal(), AccountRequest{
 		Username: policyUser, TenantID: "msp-a", ResetCredentials: true, EnrollmentRequest: text,

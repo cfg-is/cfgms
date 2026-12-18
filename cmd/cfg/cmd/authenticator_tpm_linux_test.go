@@ -376,7 +376,7 @@ func TestAuthenticatorRequest_TPMKeySignsTheRequest(t *testing.T) {
 	out, err := runAuthenticator(t, "", "create", "agent-1", "--url", testAuthURL, "--key-provider", "tpm")
 	require.NoError(t, err, out)
 
-	out, err = runRequest(t, "agent-1", "--account", testEnrollAccount)
+	out, err = runRequest(t, "agent-1", "--account", testEnrollAccount, "--tenant-id", testEnrollTenant)
 	require.NoError(t, err, out)
 	req, err := softauthn.ParseEnrollmentRequest(requestLines(out)[0])
 	require.NoError(t, err)
@@ -387,7 +387,7 @@ func TestAuthenticatorRequest_TPMKeySignsTheRequest(t *testing.T) {
 	assert.Equal(t, testEnrollAccount, rec.EnrollAccount)
 	signer, err := rec.signer()
 	require.NoError(t, err)
-	_, want, err := softauthn.NewEnrollmentRequest(signer, rec.RPID, testEnrollAccount, rec.CredentialID)
+	_, want, err := softauthn.NewEnrollmentRequest(signer, rec.RPID, testEnrollAccount, testEnrollScope, rec.CredentialID)
 	require.NoError(t, err)
 	assert.Equal(t, want.Fingerprint, req.Fingerprint)
 	assert.NotContains(t, out, string(rec.KeyPrivateBlob))
