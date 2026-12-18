@@ -12,6 +12,7 @@ import (
 	"github.com/gorilla/mux"
 
 	stewardtypes "github.com/cfgis/cfgms/features/config/stewardtypes"
+	"github.com/cfgis/cfgms/features/controller/fleet"
 	"github.com/cfgis/cfgms/features/controller/push"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
@@ -442,42 +443,40 @@ func (s *Server) authorizeLauncherRolloutTenant(w http.ResponseWriter, r *http.R
 	return true
 }
 
-// launcherCoverageTenants returns the tenants whose stewards a declaration on target
-// reaches: the target's tenant and, for a tenant-level target, every tenant in its
-// subtree with a registered steward. Each must be able to fetch an approved launcher.
-// A failed subtree walk is returned as an error, never narrowed to the target tenant.
-func (s *Server) launcherCoverageTenants(ctx context.Context, target launcherRolloutTarget) ([]string, error) {
-	tenants := map[string]bool{target.tenantID: true}
-	if target.stewardID == "" && s.controllerService != nil {
-		subtree, err := s.tenantSubtreeIDsErr(ctx, target.tenantID)
-		if err != nil {
-			return nil, fmt.Errorf("launcher approval coverage: tenant subtree walk: %w", err)
-		}
-		// System-internal fleet read: the subtree filter is the scope, and the caller
-		// was authorized for the target tenant.
-		for _, st := range s.controllerService.ListFleetStewards(ctxkeys.WithSystem(ctx)) {
-			if st != nil && subtree.Contains(st.TenantID) {
-				tenants[st.TenantID] = true
-			}
-		}
+// launcherReachFilter is the fleet filter selecting the stewards a declaration on
+// target reaches: the one steward of a steward-level target, else every steward whose
+// tenant is the target tenant or a descendant. A failed subtree walk is returned as an
+// error, never narrowed to the target tenant.
+func (s *Server) launcherReachFilter(ctx context.Context, target launcherRolloutTarget) (fleet.Filter, error) {
+	if target.stewardID != "" {
+		return fleet.Filter{IDs: []string{target.stewardID}}, nil
 	}
-	return sortedAllowList(tenants), nil
+	subtree, err := s.tenantSubtreeIDsErr(ctx, target.tenantID)
+	if err != nil {
+		return fleet.Filter{}, fmt.Errorf("launcher approval coverage: tenant subtree walk: %w", err)
+	}
+	ids := make([]string, 0, len(subtree))
+	for id := range subtree {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return fleet.Filter{TenantSubtree: target.tenantID, TenantSubtreeIDs: ids}, nil
 }
 
-// launcherVersionApproved reports whether every steward a declaration on target reaches
-// can fetch an approved launcher of version. A steward fetches from its own tenant's
-// blob namespace and then "default", so the version must be approved in "default", or
-// else in the namespace of each tenant launcherCoverageTenants returns. Any read error
-// is returned and never read as approved.
-func (s *Server) launcherVersionApproved(ctx context.Context, target launcherRolloutTarget, version string) (bool, error) {
+// launcherNamespacesApproved is the rule for a declaration that reaches no steward
+// with a known platform and arch: the version must be approved for at least one
+// platform and arch in "default", or else in the namespace of the target tenant and
+// of each tenant a reached steward belongs to. Any read error is returned and never
+// read as approved.
+func (s *Server) launcherNamespacesApproved(ctx context.Context, target launcherRolloutTarget, stewards []fleet.StewardResult, version string) (bool, error) {
 	if ok, err := s.launcherApprovedIn(ctx, "default", version); err != nil || ok {
 		return ok, err
 	}
-	tenants, err := s.launcherCoverageTenants(ctx, target)
-	if err != nil {
-		return false, err
+	tenants := map[string]bool{target.tenantID: true}
+	for _, st := range stewards {
+		tenants[st.TenantID] = true
 	}
-	for _, tenantID := range tenants {
+	for _, tenantID := range sortedAllowList(tenants) {
 		ns := installerBlobTenant(tenantID)
 		if ns == "default" {
 			return false, nil
@@ -504,10 +503,14 @@ func (s *Server) launcherApprovedIn(ctx context.Context, ns, version string) (bo
 	return false, nil
 }
 
-// refuseUnapprovedLauncher writes the refusal and returns true when an approved launcher
-// of version does not cover every steward target reaches (see launcherVersionApproved).
-// The refusal names no tenant or namespace. It fails closed: a missing binary store or
-// approval store, or a failed read, refuses with 503.
+// refuseUnapprovedLauncher writes the refusal and returns true when a declaration on
+// target of version is not covered. Every (platform, arch) among the stewards the
+// declaration reaches needs an approved launcher of version, checked in the order the
+// steward fetches it: its own tenant's namespace, then "default". When it reaches no
+// steward with a known platform and arch, the version must be approved for some
+// platform and arch (launcherNamespacesApproved). The refusal names no tenant or
+// namespace. It fails closed: a missing binary store, approval store or fleet query,
+// a failed subtree walk or a failed read refuses with 503.
 func (s *Server) refuseUnapprovedLauncher(w http.ResponseWriter, r *http.Request, target launcherRolloutTarget, version string) bool {
 	if s.blobStore == nil {
 		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Binary storage not available", "BINARY_STORE_UNAVAILABLE")
@@ -517,19 +520,47 @@ func (s *Server) refuseUnapprovedLauncher(w http.ResponseWriter, r *http.Request
 		s.writeBinaryApprovalUnavailable(w, launcherKind, errStewardBinaryApprovalUnavailable)
 		return true
 	}
-	approved, err := s.launcherVersionApproved(r.Context(), target, version)
+	ctx := r.Context()
+	filter, err := s.launcherReachFilter(ctx, target)
 	if err != nil {
 		s.writeBinaryApprovalUnavailable(w, launcherKind, err)
 		return true
 	}
-	if !approved {
-		s.writeErrorResponse(w, http.StatusForbidden,
-			fmt.Sprintf("No approved launcher for %s; publish and approve the launcher before declaring it",
-				logging.SanitizeLogValue(version)),
-			"NOT_APPROVED")
+	stewards, err := s.approvalFleetStewards(ctx, filter)
+	if err != nil {
+		s.writeErrorResponse(w, http.StatusServiceUnavailable, err.Error(), "FLEET_QUERY_UNAVAILABLE")
 		return true
 	}
-	return false
+	targets := binaryTargetsOf(stewards)
+	var uncovered bool
+	var missing rolloutBinaryTarget
+	if len(targets) == 0 {
+		var approved bool
+		approved, err = s.launcherNamespacesApproved(ctx, target, stewards, version)
+		uncovered = !approved
+	} else {
+		missing, uncovered, err = s.newRolloutApprovalCheck(ctx, launcherKind, version).firstUncovered(targets)
+	}
+	if err != nil {
+		s.writeBinaryApprovalUnavailable(w, launcherKind, err)
+		return true
+	}
+	if uncovered {
+		s.writeErrorResponse(w, http.StatusForbidden, launcherNotApprovedMessage(version, missing), "NOT_APPROVED")
+	}
+	return uncovered
+}
+
+// launcherNotApprovedMessage is the refusal for a version with no approved launcher.
+// missing names the uncovered platform and arch; it is empty when the declaration
+// reaches no steward with a known one. It names no tenant or namespace.
+func launcherNotApprovedMessage(version string, missing rolloutBinaryTarget) string {
+	const advice = "; publish and approve the launcher before declaring it"
+	if missing.platform == "" {
+		return "No approved launcher for " + logging.SanitizeLogValue(version) + advice
+	}
+	return fmt.Sprintf("No approved launcher for %s on %s/%s%s", logging.SanitizeLogValue(version),
+		logging.SanitizeLogValue(missing.platform), logging.SanitizeLogValue(missing.arch), advice)
 }
 
 // writeLauncherDeclaration applies change to the upgrade settings stored at the target

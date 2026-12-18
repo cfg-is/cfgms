@@ -479,13 +479,18 @@ or `?tenant_id=<tenant>` reads the declaration stored at that level. Every route
 `{"steward_id" or "tenant_id", "version", "allow_downgrade", "declared"}`.
 
 - The version must be a semantic version of the form the publish route accepts (`400`
-  `INVALID_VERSION`), and a launcher of that version must be published and approved for at
-  least one platform and arch where every steward the declaration reaches can fetch it
-  (`403` `NOT_APPROVED` otherwise). A steward fetches from its own tenant's namespace and then
-  `default`. A declaration on one steward needs the launcher approved in that steward's tenant
-  namespace or in `default`. A declaration on a tenant needs it approved in `default`, or else
-  in the namespace of the tenant and of every tenant under it that has a registered steward.
-  An approved steward binary of the same version does not count.
+  `INVALID_VERSION`). Every platform and arch among the stewards the declaration reaches needs
+  a published and approved launcher of that version (`403` `NOT_APPROVED` otherwise; the
+  message names the version and the uncovered platform and arch). A steward fetches from its
+  own tenant's namespace and then `default`, so each platform and arch is covered when either
+  holds an approved launcher. A declaration on one steward reaches that steward. A declaration
+  on a tenant reaches every steward in the tenant and in the tenants under it. A steward that
+  has not reported its platform and arch is skipped. When the declaration reaches no steward
+  with a known platform and arch, the version must be approved for at least one platform and
+  arch in `default`, or else in the namespace of the tenant and of every tenant with a
+  reached steward. An approved steward binary of the same version does not count. If the fleet
+  query, the binary store or the approval store is unavailable, or a read fails, the
+  declaration is refused with `503` and nothing is stored.
 - A rollout sets the launcher's downgrade authorization off (`allow_launcher_downgrade:
   false`): a steward that runs a newer launcher keeps it.
 - Every other field stored at that level is kept; the steward binary's own `allow_downgrade`
@@ -548,7 +553,7 @@ any approved version older than the declared one, not only the version declared 
 stewards that had not yet moved to the declared version move to the rollback version too. A
 rollback declares the version and authorizes the downgrade with the launcher's own setting,
 `allow_launcher_downgrade: true`; the steward binary's `allow_downgrade` is never set. The same
-approved-launcher check applies (`403` `NOT_APPROVED`). Rollback needs
+approved-launcher check applies, with the same platform and arch coverage (`403` `NOT_APPROVED`). Rollback needs
 `installer:dispatch:steward` and no passkey tap, and the rollout credential may roll back
 whether or not unattended rollouts are on. A later rollout at the same level turns the
 downgrade authorization off again. Audited as `launcher_rolled_back` with the

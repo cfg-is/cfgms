@@ -279,14 +279,32 @@ var (
 // nothing is handed to it without approval regardless, because self-fetch and
 // dispatch each check the approval record themselves.
 func (s *Server) rolloutBinaryTargets(ctx context.Context, tenantID string) ([]rolloutBinaryTarget, error) {
+	stewards, err := s.approvalFleetStewards(ctx, fleet.Filter{TenantID: tenantID})
+	if err != nil {
+		return nil, err
+	}
+	return binaryTargetsOf(stewards), nil
+}
+
+// approvalFleetStewards runs the fleet query an approval check reads its stewards
+// from. An unconfigured or failing query returns a fixed, caller-safe error: the
+// check fails closed.
+func (s *Server) approvalFleetStewards(ctx context.Context, filter fleet.Filter) ([]fleet.StewardResult, error) {
 	if s.fleetQuery == nil {
 		return nil, errRolloutFleetQueryNotConfigured
 	}
-	stewards, err := s.fleetQuery.Search(ctx, fleet.Filter{TenantID: tenantID})
+	stewards, err := s.fleetQuery.Search(ctx, filter)
 	if err != nil {
-		s.logger.Error("Fleet query failed during rollout approval check", "error", logging.SanitizeLogValue(err.Error()))
+		s.logger.Error("Fleet query failed during binary approval check", "error", logging.SanitizeLogValue(err.Error()))
 		return nil, errRolloutFleetQueryFailed
 	}
+	return stewards, nil
+}
+
+// binaryTargetsOf returns the distinct (blob tenant, platform, arch) targets of
+// stewards in a stable order, skipping a steward that has not reported its
+// platform and arch.
+func binaryTargetsOf(stewards []fleet.StewardResult) []rolloutBinaryTarget {
 	seen := make(map[rolloutBinaryTarget]bool)
 	var targets []rolloutBinaryTarget
 	for _, st := range stewards {
@@ -299,7 +317,7 @@ func (s *Server) rolloutBinaryTargets(ctx context.Context, tenantID string) ([]r
 		targets = append(targets, t)
 	}
 	sortRolloutBinaryTargets(targets)
-	return targets, nil
+	return targets
 }
 
 func sortRolloutBinaryTargets(targets []rolloutBinaryTarget) {
@@ -321,6 +339,7 @@ func sortRolloutBinaryTargets(targets []rolloutBinaryTarget) {
 type rolloutApprovalCheck struct {
 	s       *Server
 	ctx     context.Context
+	kind    binaryArtifactKind
 	version string
 	memo    map[rolloutBinaryTarget]bool
 }
@@ -330,7 +349,7 @@ func (c *rolloutApprovalCheck) blobApproved(t rolloutBinaryTarget) (bool, error)
 	if v, ok := c.memo[t]; ok {
 		return v, nil
 	}
-	v, err := c.s.stewardBinaryBlobApproved(c.ctx, t.tenant, c.version, t.platform, t.arch)
+	v, err := c.s.binaryBlobApproved(c.ctx, c.kind, t.tenant, c.version, t.platform, t.arch)
 	if err == nil {
 		c.memo[t] = v
 	}
@@ -345,6 +364,27 @@ func (c *rolloutApprovalCheck) covered(t rolloutBinaryTarget) (bool, error) {
 		approved, err = c.blobApproved(rolloutBinaryTarget{tenant: "default", platform: t.platform, arch: t.arch})
 	}
 	return approved, err
+}
+
+// newRolloutApprovalCheck returns a check for one version of an artifact kind.
+func (s *Server) newRolloutApprovalCheck(ctx context.Context, kind binaryArtifactKind, version string) *rolloutApprovalCheck {
+	return &rolloutApprovalCheck{s: s, ctx: ctx, kind: kind, version: version, memo: make(map[rolloutBinaryTarget]bool)}
+}
+
+// firstUncovered returns the first target (in targets' order) without an approved
+// binary, and false when every target is covered. A failed read is returned and
+// never read as approved.
+func (c *rolloutApprovalCheck) firstUncovered(targets []rolloutBinaryTarget) (rolloutBinaryTarget, bool, error) {
+	for _, t := range targets {
+		approved, err := c.covered(t)
+		if err != nil {
+			return t, false, err
+		}
+		if !approved {
+			return t, true, nil
+		}
+	}
+	return rolloutBinaryTarget{}, false, nil
 }
 
 // refuseUnapprovedRolloutTarget checks that every (platform, arch) pair among the
@@ -374,20 +414,17 @@ func (s *Server) refuseUnapprovedRolloutTarget(w http.ResponseWriter, r *http.Re
 		s.writeApprovalUnavailable(w, errStewardBinaryApprovalUnavailable)
 		return true
 	}
-	check := &rolloutApprovalCheck{s: s, ctx: r.Context(), version: version, memo: make(map[rolloutBinaryTarget]bool)}
-	for _, t := range targets {
-		approved, err := check.covered(t)
-		if err != nil {
-			s.writeApprovalUnavailable(w, err)
-			return true
-		}
-		if !approved {
-			s.writeErrorResponse(w, http.StatusForbidden,
-				fmt.Sprintf("No approved steward binary for %s on %s/%s; approve the published binary before starting a rollout",
-					logging.SanitizeLogValue(version), logging.SanitizeLogValue(t.platform), logging.SanitizeLogValue(t.arch)),
-				"NOT_APPROVED")
-			return true
-		}
+	t, uncovered, err := s.newRolloutApprovalCheck(r.Context(), stewardBinaryKind, version).firstUncovered(targets)
+	if err != nil {
+		s.writeApprovalUnavailable(w, err)
+		return true
+	}
+	if uncovered {
+		s.writeErrorResponse(w, http.StatusForbidden,
+			fmt.Sprintf("No approved steward binary for %s on %s/%s; approve the published binary before starting a rollout",
+				logging.SanitizeLogValue(version), logging.SanitizeLogValue(t.platform), logging.SanitizeLogValue(t.arch)),
+			"NOT_APPROVED")
+		return true
 	}
 	return false
 }
@@ -406,14 +443,9 @@ func stewardBinaryPlatform(st fleet.StewardResult) (platform, arch string) {
 	return platform, arch
 }
 
-// stewardBinaryBlobApproved reports whether the blob stored under blobTenant for
-// version, platform and arch exists and has an approval record for its recomputed
-// SHA-256. A missing blob is not approved and is not an error.
-func (s *Server) stewardBinaryBlobApproved(ctx context.Context, blobTenant, version, platform, arch string) (bool, error) {
-	return s.binaryBlobApproved(ctx, stewardBinaryKind, blobTenant, version, platform, arch)
-}
-
-// binaryBlobApproved is stewardBinaryBlobApproved for any binary artifact kind.
+// binaryBlobApproved reports whether the blob of artifact kind k stored under
+// blobTenant for version, platform and arch exists and has an approval record for
+// its recomputed SHA-256. A missing blob is not approved and is not an error.
 func (s *Server) binaryBlobApproved(ctx context.Context, k binaryArtifactKind, blobTenant, version, platform, arch string) (bool, error) {
 	if !validPlatforms[platform] || !validArchs[arch] {
 		return false, nil
