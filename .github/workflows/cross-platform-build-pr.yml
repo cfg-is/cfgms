@@ -1410,6 +1410,81 @@ jobs:
           "CFGMS_FLOOR_LAUNCHER=$RUNNER_TEMP/floor/cfgms-steward-launcher" \
           "$RUNNER_TEMP/launcherupdate.test" -test.run '^TestRealLaunchd' -test.v -test.timeout 20m
 
+  windows-launcher-guard-live:
+    # Epic #6896: the launcher guard's real-mechanism tests on Windows (Service
+    # Control Manager, SYSTEM scheduled task, rename-aside at the fixed path),
+    # in a dedicated job like the Linux and macOS ones above, so they run on
+    # every code change and not only when the windows-steward leg's closure
+    # changed. Hosted Windows runners are elevated; the test binary runs from
+    # the package directory because the tests `go build` their helper programs
+    # from ./testdata.
+    name: Windows Live Launcher Guard (elevated, real SCM)
+    permissions:
+      contents: read
+    needs: changes
+    runs-on: windows-latest
+    timeout-minutes: 25
+    if: always() && needs.changes.outputs.code == 'true'
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Set up Go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version: ${{ env.GO_VERSION }}
+        cache: false
+
+    # Restore-only (Issue #4234), as in the unit legs above.
+    - name: Restore Go module/build cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~\AppData\Local\go-build
+          ~\go\pkg\mod
+        key: ${{ runner.os }}-go-modules-${{ hashFiles('**/go.sum') }}
+        restore-keys: |
+          ${{ runner.os }}-go-modules-
+
+    - name: Download dependencies
+      run: bash scripts/go-fetch-retry.sh mod download
+
+    - name: Build the launcher guard test binary
+      shell: bash
+      run: go test -c -o "$(cygpath -u "$RUNNER_TEMP")/launcherupdate.test.exe" ./features/steward/launcherupdate
+
+    # The rollout tests also start from the floor release's launcher, built
+    # here from the floor tag (the checkout has no tags), as in windows-steward.
+    - name: Build the floor release's launcher
+      shell: bash
+      run: |
+        floor=$(awk '$1 == "floor:" {print $2}' test/compat/steward-support.yaml)
+        git fetch --no-tags --depth=1 origin "+refs/tags/${floor}:refs/tags/${floor}"
+        # Git Bash's tar cannot open a Windows path (D:\...): use POSIX paths in
+        # bash and hand go a Windows path for its output.
+        ws=$(pwd)
+        tmp=$(cygpath -u "$RUNNER_TEMP")
+        src="$tmp/floor-src"
+        mkdir -p "$src" "$tmp/floor"
+        git -c core.autocrlf=false archive --format=tar "refs/tags/${floor}" | (cd "$src" && tar -x)
+        # The tag pins other module versions than the cached ones: fetch them with retries.
+        (cd "$src" && GOWORK=off bash "$ws/scripts/go-fetch-retry.sh" mod download)
+        (cd "$src" && GOWORK=off go build -buildvcs=false \
+          -ldflags "-X github.com/cfgis/cfgms/pkg/version.Version=${floor}" \
+          -o "$(cygpath -w "$tmp/floor/cfgms-steward-launcher.exe")" ./cmd/cfgms-steward-launcher)
+        rm -rf "$src"
+
+    - name: Run the real Windows mechanism tests (elevated)
+      shell: bash
+      working-directory: features/steward/launcherupdate
+      env:
+        # Turns a skip of a real-mechanism test (not elevated) into a failure.
+        CFGMS_REQUIRE_REAL_MECHANISM: "1"
+        CFGMS_FLOOR_LAUNCHER: ${{ runner.temp }}/floor/cfgms-steward-launcher.exe
+      run: |
+        "$(cygpath -u "$RUNNER_TEMP")/launcherupdate.test.exe" -test.run '^TestRealWindows' -test.v -test.timeout 20m
+
   # PR-side `Build Gate` context. Docker integration tests and the queue's own
   # re-validation of the merge commit remain deferred to the merge queue, where
   # cross-platform-build.yml's `build-gate` job posts the authoritative result
@@ -1440,6 +1515,7 @@ jobs:
       - macos-brew-live
       - linux-launcher-guard-live
       - macos-launcher-guard-live
+      - windows-launcher-guard-live
     runs-on: ubuntu-latest
     # Pull requests only. The daily schedule and a manual dispatch run every
     # leg on the default branch, but must not post a `Build Gate` check there:
@@ -1475,6 +1551,7 @@ jobs:
         MACOS_BREW_LIVE_RESULT: ${{ needs.macos-brew-live.result }}
         LINUX_LAUNCHER_GUARD_LIVE_RESULT: ${{ needs.linux-launcher-guard-live.result }}
         MACOS_LAUNCHER_GUARD_LIVE_RESULT: ${{ needs.macos-launcher-guard-live.result }}
+        WINDOWS_LAUNCHER_GUARD_LIVE_RESULT: ${{ needs.windows-launcher-guard-live.result }}
         CHANGES_RESULT: ${{ needs.changes.result }}
         CODE_CHANGES: ${{ needs.changes.outputs.code }}
         MACOS_CHANGES: ${{ needs.changes.outputs.macos }}
@@ -1509,6 +1586,7 @@ jobs:
         echo "| macOS: live Homebrew as root | $MACOS_BREW_LIVE_RESULT |" >> $GITHUB_STEP_SUMMARY
         echo "| Linux: live launcher guard as root (systemd) | $LINUX_LAUNCHER_GUARD_LIVE_RESULT |" >> $GITHUB_STEP_SUMMARY
         echo "| macOS: live launcher guard as root (launchd) | $MACOS_LAUNCHER_GUARD_LIVE_RESULT |" >> $GITHUB_STEP_SUMMARY
+        echo "| Windows: live launcher guard, elevated (SCM) | $WINDOWS_LAUNCHER_GUARD_LIVE_RESULT |" >> $GITHUB_STEP_SUMMARY
         echo "| Cross-compile, macOS test compile, E2E (no Docker) | \`validator\` required status |" >> $GITHUB_STEP_SUMMARY
         echo "| Docker Integration + Queue Re-validation | deferred to merge queue |" >> $GITHUB_STEP_SUMMARY
         echo "| Change detection (\`changes\`) | $CHANGES_RESULT (code=${CODE_CHANGES:-<unset>}, macos=${MACOS_CHANGES:-<unset>}) |" >> $GITHUB_STEP_SUMMARY
@@ -1563,9 +1641,10 @@ jobs:
         bash scripts/macos-gate-rule.sh "$CHANGES_RESULT" "$MACOS_CHANGES" "$MACOS_BREW_LIVE_RESULT" || fail=1
 
         # The live launcher guard jobs (Epic #6896): macOS skips with the macOS
-        # closure, Linux only on a PR with no code change.
+        # closure, Linux and Windows only on a PR with no code change.
         bash scripts/macos-gate-rule.sh "$CHANGES_RESULT" "$MACOS_CHANGES" "$MACOS_LAUNCHER_GUARD_LIVE_RESULT" || fail=1
         bash scripts/macos-gate-rule.sh "$CHANGES_RESULT" "$CODE_CHANGES" "$LINUX_LAUNCHER_GUARD_LIVE_RESULT" Linux || fail=1
+        bash scripts/macos-gate-rule.sh "$CHANGES_RESULT" "$CODE_CHANGES" "$WINDOWS_LAUNCHER_GUARD_LIVE_RESULT" Windows || fail=1
 
         if [ "$fail" -eq 0 ]; then
           echo "### BUILD GATE PASSED (PR stub)" >> $GITHUB_STEP_SUMMARY
