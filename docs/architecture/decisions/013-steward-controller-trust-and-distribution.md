@@ -98,6 +98,8 @@ The controller *distributes* steward upgrades (pulling signed artifacts from the
 
 **Implementation status:** not yet built. Delivered by epic [#6896](https://github.com/cfg-is/cfgms/issues/6896).
 
+Note (2026-12-17): built. Launchers are published, approved and rolled out through the API, the `cfg` CLI and the web UI, and stewards place them as described in [Fleet Upgrades](../../deployment/fleet-upgrades.md#launchers) (Epic #6896).
+
 ### Context
 
 The launcher (`cfgms-steward-launcher`) is the process the OS service runs. It starts the steward, swaps it to a staged version and rolls it back. Today it is written once, at install, and never again:
