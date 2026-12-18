@@ -26,14 +26,30 @@ import (
 // 3 under real systemd.
 func TestRealSystemdE2E_NewLauncherReplacesFixedPathAndServiceRunsIt(t *testing.T) {
 	requireRealSystemd(t)
-	runRolloutCommits(t, newSystemdTestService())
+	runRolloutCommits(t, newSystemdTestService(), currentBaseline(t))
 }
 
 // TestRealSystemdE2E_LauncherThatCannotStartRollsBackAndStewardKeepsReachingController:
 // criterion 4 under real systemd.
 func TestRealSystemdE2E_LauncherThatCannotStartRollsBackAndStewardKeepsReachingController(t *testing.T) {
 	requireRealSystemd(t)
-	runRolloutRollsBack(t, newSystemdTestService())
+	runRolloutRollsBack(t, newSystemdTestService(), currentBaseline(t))
+}
+
+// TestRealSystemdE2E_FromFloorLauncher_NewLauncherReplacesFixedPathAndServiceRunsIt:
+// criterion 3 under real systemd for a steward installed with the floor
+// release's launcher, which predates the launcher rollout.
+func TestRealSystemdE2E_FromFloorLauncher_NewLauncherReplacesFixedPathAndServiceRunsIt(t *testing.T) {
+	requireRealSystemd(t)
+	runRolloutCommits(t, newSystemdTestService(), floorBaseline(t))
+}
+
+// TestRealSystemdE2E_FromFloorLauncher_LauncherThatCannotStartRollsBackAndStewardKeepsReachingController:
+// criterion 4 under real systemd for a steward installed with the floor
+// release's launcher: the guard puts the floor launcher back.
+func TestRealSystemdE2E_FromFloorLauncher_LauncherThatCannotStartRollsBackAndStewardKeepsReachingController(t *testing.T) {
+	requireRealSystemd(t)
+	runRolloutRollsBack(t, newSystemdTestService(), floorBaseline(t))
 }
 
 // e2eServiceController is the e2e guard's service controller: the production

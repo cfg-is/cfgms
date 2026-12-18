@@ -35,7 +35,7 @@ import (
 func TestRealWindowsE2E_NewLauncherReplacesFixedPathAndServiceRunsIt(t *testing.T) {
 	ciReportOnFailure(t)
 	requireElevated(t)
-	runRolloutCommits(t, newWindowsTestService(t))
+	runRolloutCommits(t, newWindowsTestService(t), currentBaseline(t))
 }
 
 // TestRealWindowsE2E_LauncherThatCannotStartRollsBackAndStewardKeepsReachingController:
@@ -43,7 +43,74 @@ func TestRealWindowsE2E_NewLauncherReplacesFixedPathAndServiceRunsIt(t *testing.
 func TestRealWindowsE2E_LauncherThatCannotStartRollsBackAndStewardKeepsReachingController(t *testing.T) {
 	ciReportOnFailure(t)
 	requireElevated(t)
-	runRolloutRollsBack(t, newWindowsTestService(t))
+	runRolloutRollsBack(t, newWindowsTestService(t), currentBaseline(t))
+}
+
+// TestRealWindowsE2E_FromFloorLauncher_NewLauncherReplacesFixedPathAndServiceRunsIt:
+// criterion 3 under the real Service Control Manager and Task Scheduler for a
+// steward installed with the floor release's launcher, which predates the
+// launcher rollout.
+func TestRealWindowsE2E_FromFloorLauncher_NewLauncherReplacesFixedPathAndServiceRunsIt(t *testing.T) {
+	ciReportOnFailure(t)
+	requireElevated(t)
+	base := floorBaseline(t)
+	keepStewardServiceRegistered(t)
+	runRolloutCommits(t, newWindowsTestService(t), base)
+}
+
+// TestRealWindowsE2E_FromFloorLauncher_LauncherThatCannotStartRollsBackAndStewardKeepsReachingController:
+// criterion 4 under the real Service Control Manager and Task Scheduler for a
+// steward installed with the floor release's launcher: the guard puts the
+// floor launcher back.
+func TestRealWindowsE2E_FromFloorLauncher_LauncherThatCannotStartRollsBackAndStewardKeepsReachingController(t *testing.T) {
+	ciReportOnFailure(t)
+	requireElevated(t)
+	base := floorBaseline(t)
+	keepStewardServiceRegistered(t)
+	runRolloutRollsBack(t, newWindowsTestService(t), base)
+}
+
+// keepStewardServiceRegistered makes sure a CFGMSSteward service is registered
+// while the floor launcher runs, and removes one it registered at cleanup.
+// The floor launcher, running as any SCM service, re-creates a missing
+// CFGMSSteward registration every 10 seconds (its service self-repair, which
+// later launchers do only when they run as that service). In production it
+// is that service, so the registration exists; without one the floor launcher
+// under the throwaway service would register the real steward service on the
+// runner. The stand-in registration is disabled, so it never starts. It must
+// be in place before newWindowsTestService, which then knows the service
+// existed and leaves it be; cleanups run last-registered first, so it is
+// deleted after the throwaway service stopped.
+func keepStewardServiceRegistered(t *testing.T) {
+	t.Helper()
+	if serviceExists(t, stewardServiceName) {
+		return
+	}
+	exe, err := os.Executable()
+	mustNoError(t, err)
+	scm, err := mgr.Connect()
+	mustNoError(t, err)
+	t.Cleanup(func() { _ = scm.Disconnect() })
+	h, err := scm.CreateService(stewardServiceName, exe, mgr.Config{
+		StartType:   mgr.StartDisabled,
+		DisplayName: "CFGMS launcher rollout test stand-in registration",
+	})
+	mustNoError(t, err, "register the stand-in CFGMSSteward service")
+	t.Cleanup(func() {
+		stopAndDeleteTestService(t, h)
+		// A deleted service stays registered until the SCM drops it. Wait for
+		// that, so the next floor test sees no CFGMSSteward and registers its
+		// own stand-in instead of trusting one that is about to disappear.
+		deadline := time.Now().Add(30 * time.Second)
+		for serviceExists(t, stewardServiceName) {
+			if time.Now().After(deadline) {
+				ciAnnotate(t, "the stand-in CFGMSSteward registration was not removed within 30s")
+				t.Errorf("the stand-in %s registration was not removed within 30s", stewardServiceName)
+				return
+			}
+			time.Sleep(250 * time.Millisecond)
+		}
+	})
 }
 
 // windowsTestService is the throwaway steward service. task is the throwaway

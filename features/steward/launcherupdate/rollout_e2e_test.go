@@ -3,9 +3,11 @@
 
 // The end-to-end launcher rollout flow of the TestRealSystemdE2E_* (Linux),
 // TestRealLaunchdE2E_* (macOS) and TestRealWindowsE2E_* (Windows) tests. A
-// real launcher (built from cmd/cfgms-steward-launcher, stamped 1.0.0) runs
-// from its fixed path under a throwaway service of the real OS service
-// manager, defined like the production steward service, and supervises a
+// real launcher runs from its fixed path under a throwaway service of the real
+// OS service manager (the installed launcher, rolloutBaseline: one built from
+// cmd/cfgms-steward-launcher stamped 1.0.0, or, in the FromFloorLauncher
+// variants, the floor release's launcher, which predates the launcher
+// rollout), defined like the production steward service, and supervises a
 // steward stand-in (testdata/standin) that reports to a test controller over
 // HTTPS. The real Place replaces the launcher and starts the guard through the
 // real spawner and registration of the OS; the guard is a copy of this test
@@ -147,23 +149,46 @@ func (c *testController) summary() string {
 }
 
 // rolloutPrograms are the programs of the rollout tests: the stand-in, the
-// launcher stamped 1.0.0 and 1.1.0, and fakeproc as a launcher that cannot
-// start. newRolloutFixture builds them in parallel, once per test binary.
+// launcher stamped 1.1.0, and fakeproc as a launcher that cannot start.
+// newRolloutFixture builds them in parallel, once per test binary.
 var rolloutPrograms = []binarySpec{
 	{name: "standin", pkg: "./testdata/standin"},
-	{name: "launcher-1.0.0", pkg: launcherPkg, stampVersion: "1.0.0"},
 	{name: "launcher-1.1.0", pkg: launcherPkg, stampVersion: "1.1.0"},
 	{name: "fakeproc", pkg: "./testdata/fakeproc"},
 }
 
+// rolloutBaseline is the launcher a steward was installed with: the program
+// the service runs before the rollout, and the launcher version it puts in
+// its steward's environment (version.EnvLauncherVersion), which the steward
+// passes to Place as RunningVersion.
+type rolloutBaseline struct {
+	launcher string
+	version  string
+}
+
+// currentBaseline is the launcher built from this source, stamped 1.0.0.
+func currentBaseline(t *testing.T) rolloutBaseline {
+	t.Helper()
+	return rolloutBaseline{launcher: buildBinary(t, "launcher-1.0.0", launcherPkg, "1.0.0"), version: "v1.0.0"}
+}
+
+// floorBaseline is the floor release's launcher (floorLauncher). It predates
+// version.EnvLauncherVersion, so its steward reports no launcher version and
+// passes Place an empty RunningVersion.
+func floorBaseline(t *testing.T) rolloutBaseline {
+	t.Helper()
+	return rolloutBaseline{launcher: floorLauncher(t), version: ""}
+}
+
 // rolloutFixture is a launcher root installed like a steward with the old
-// launcher: the stand-in as steward version v1, the launcher stamped 1.0.0 at
-// the fixed path and the e2e guard program under versions/test/.
+// launcher: the stand-in as steward version v1, the baseline launcher at the
+// fixed path and the e2e guard program under versions/test/.
 type rolloutFixture struct {
 	svc      rolloutService
 	p        Paths
 	guardExe string
 	ctrl     *testController
+	base     rolloutBaseline
 	oldBytes []byte
 	// newLauncher (1.1.0) and brokenLauncher (fakeproc) are the built
 	// candidates a test rolls out.
@@ -172,13 +197,13 @@ type rolloutFixture struct {
 	reported bool
 }
 
-func newRolloutFixture(t *testing.T, svc rolloutService) *rolloutFixture {
+func newRolloutFixture(t *testing.T, svc rolloutService, base rolloutBaseline) *rolloutFixture {
 	t.Helper()
 	bins := buildBinaries(t, rolloutPrograms...)
 	root, guardExe := installTestGuard(t, guardModeE2E)
 	writeFile(t, filepath.Join(filepath.Dir(guardExe), "service"), []byte(svc.name()))
 	f := &rolloutFixture{svc: svc, p: realGuardPaths(root), guardExe: guardExe, ctrl: startTestController(t),
-		newLauncher: bins[2], brokenLauncher: bins[3]}
+		base: base, newLauncher: bins[1], brokenLauncher: bins[2]}
 	stewardDir := filepath.Join(root, "versions", "v1")
 	writeFile(t, filepath.Join(stewardDir, testStewardFile), readFile(t, bins[0]))
 	writeFile(t, filepath.Join(stewardDir, "controller-url"), []byte(f.ctrl.url))
@@ -186,7 +211,7 @@ func newRolloutFixture(t *testing.T, svc rolloutService) *rolloutFixture {
 	if err := os.WriteFile(filepath.Join(root, "state.json"), []byte(`{"current":"v1"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	f.oldBytes = readFile(t, bins[1])
+	f.oldBytes = readFile(t, base.launcher)
 	writeFile(t, f.p.LauncherPath, f.oldBytes)
 	trustDirs(t, f.p)
 	return f
@@ -202,14 +227,16 @@ func (f *rolloutFixture) startOldLauncher(t *testing.T) standinReport {
 		"--startup-window", rolloutStartupWindow,
 		"--cert-store-dir", filepath.Join(f.p.Root, "certs")})
 	f.reportOnFailure(t)
-	r := f.awaitReport(t, "v1.0.0", time.Time{})
+	r := f.awaitReport(t, f.base.version, time.Time{})
 	f.svc.requireExecutes(t, r.PPID, f.p.LauncherPath, sha256Hex(f.oldBytes), since)
 	return r
 }
 
 // place rolls launcher out as version 1.1.0 through the real Place and the
-// real guard spawner, and returns its SHA-256.
-func (f *rolloutFixture) place(t *testing.T, launcher string) string {
+// real guard spawner, and returns its SHA-256. RunningVersion is what the
+// steward under the old launcher passes: the launcher version in its
+// environment, as old reported it.
+func (f *rolloutFixture) place(t *testing.T, launcher string, old standinReport) string {
 	t.Helper()
 	sum, err := FileSHA256(launcher)
 	if err != nil {
@@ -220,7 +247,7 @@ func (f *rolloutFixture) place(t *testing.T, launcher string) string {
 	f.reportOnFailure(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	req := PlaceRequest{Version: "1.1.0", SHA256: sum, SourcePath: launcher, RunningVersion: "1.0.0", StewardExe: f.guardExe}
+	req := PlaceRequest{Version: "1.1.0", SHA256: sum, SourcePath: launcher, RunningVersion: old.LauncherVersion, StewardExe: f.guardExe}
 	if err := Place(ctx, f.p, req, spawner, time.Now); err != nil {
 		f.fatalf(t, "Place: %v", err)
 	}
@@ -341,14 +368,15 @@ func diagTail(data []byte) string {
 }
 
 // runRolloutCommits is criterion 3: on a steward installed with an older
-// launcher, a rollout of a newer launcher replaces the bytes at the fixed
-// path, the guard commits, and the service then runs the new launcher, under
-// which the steward reaches the controller.
-func runRolloutCommits(t *testing.T, svc rolloutService) {
-	f := newRolloutFixture(t, svc)
+// launcher (base), a rollout of a newer launcher replaces the bytes at the
+// fixed path, the guard commits, and the service then runs the new launcher,
+// under which the steward reaches the controller and reports the new
+// launcher version.
+func runRolloutCommits(t *testing.T, svc rolloutService, base rolloutBaseline) {
+	f := newRolloutFixture(t, svc, base)
 	old := f.startOldLauncher(t)
 	placed := time.Now()
-	newSHA := f.place(t, f.newLauncher)
+	newSHA := f.place(t, f.newLauncher, old)
 
 	result := f.awaitEnd(t, StateCommitted, rolloutCommitTimeout+time.Minute)
 	f.requireFixedPath(t, readFile(t, f.newLauncher), "the new launcher")
@@ -365,19 +393,20 @@ func runRolloutCommits(t *testing.T, svc rolloutService) {
 
 // runRolloutRollsBack is criterion 4: a rollout whose new launcher cannot
 // start (fakeproc exits 1 when run with arguments) ends with the previous
-// launcher back at the fixed path byte for byte, the service running it, and
-// the steward under it reaching the controller again.
-func runRolloutRollsBack(t *testing.T, svc rolloutService) {
-	f := newRolloutFixture(t, svc)
+// launcher (base) back at the fixed path byte for byte, the service running
+// it, and the steward under it reaching the controller again, reporting the
+// previous launcher's version.
+func runRolloutRollsBack(t *testing.T, svc rolloutService, base rolloutBaseline) {
+	f := newRolloutFixture(t, svc, base)
 	old := f.startOldLauncher(t)
-	f.place(t, f.brokenLauncher)
+	f.place(t, f.brokenLauncher, old)
 
 	result := f.awaitEnd(t, StateRolledBack, rolloutCommitTimeout+time.Minute)
 	if !strings.Contains(result.Reason, "no commit marker") {
 		f.fatalf(t, "rollback reason = %q", result.Reason)
 	}
 	f.requireFixedPath(t, f.oldBytes, "the previous launcher")
-	rep := f.awaitReport(t, "v1.0.0", result.At)
+	rep := f.awaitReport(t, f.base.version, result.At)
 	if rep.PPID == old.PPID {
 		f.fatalf(t, "the service's main process is still PID %d from before the rollout", old.PPID)
 	}

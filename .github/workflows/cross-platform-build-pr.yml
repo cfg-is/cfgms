@@ -481,7 +481,7 @@ jobs:
       contents: read
     needs: changes
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     if: always() && needs.changes.outputs.win_steward == 'true'
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -516,6 +516,28 @@ jobs:
     - name: Download dependencies
       run: bash scripts/go-fetch-retry.sh mod download
 
+    # Epic #6896: the launcherupdate rollout tests also start from the floor
+    # release's launcher. It is built here from the floor tag (the checkout has
+    # no tags) so the build does not count against the package's test timeout.
+    - name: Build the floor release's launcher
+      shell: bash
+      run: |
+        floor=$(awk '$1 == "floor:" {print $2}' test/compat/steward-support.yaml)
+        git fetch --no-tags --depth=1 origin "+refs/tags/${floor}:refs/tags/${floor}"
+        # Git Bash's tar cannot open a Windows path (D:\...): use POSIX paths in
+        # bash and hand go a Windows path for its output.
+        ws=$(pwd)
+        tmp=$(cygpath -u "$RUNNER_TEMP")
+        src="$tmp/floor-src"
+        mkdir -p "$src" "$tmp/floor"
+        git -c core.autocrlf=false archive --format=tar "refs/tags/${floor}" | (cd "$src" && tar -x)
+        # The tag pins other module versions than the cached ones: fetch them with retries.
+        (cd "$src" && GOWORK=off bash "$ws/scripts/go-fetch-retry.sh" mod download)
+        (cd "$src" && GOWORK=off go build -buildvcs=false \
+          -ldflags "-X github.com/cfgis/cfgms/pkg/version.Version=${floor}" \
+          -o "$(cygpath -w "$tmp/floor/cfgms-steward-launcher.exe")" ./cmd/cfgms-steward-launcher)
+        rm -rf "$src"
+
     - name: Run features/steward (no -race)
       shell: bash
       env:
@@ -524,6 +546,7 @@ jobs:
         # The runner is elevated: the launcherupdate real-mechanism tests
         # fail instead of skipping if it is not.
         CFGMS_REQUIRE_REAL_MECHANISM: "1"
+        CFGMS_FLOOR_LAUNCHER: ${{ runner.temp }}/floor/cfgms-steward-launcher.exe
       run: make test-go-group-windows-steward
 
   windows-cmd:
@@ -1280,7 +1303,7 @@ jobs:
       contents: read
     needs: changes
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     if: always() && needs.changes.outputs.code == 'true'
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1311,13 +1334,24 @@ jobs:
       shell: bash
       run: go test -c -o "$RUNNER_TEMP/launcherupdate.test" ./features/steward/launcherupdate
 
+    # The rollout tests also start from the floor release's launcher. Root
+    # may not run git on the checkout, so it is built here as the runner user
+    # from the floor tag (the checkout has no tags) and passed to the tests.
+    - name: Build the floor release's launcher (runner user)
+      shell: bash
+      run: |
+        floor=$(awk '$1 == "floor:" {print $2}' test/compat/steward-support.yaml)
+        git fetch --no-tags --depth=1 origin "+refs/tags/${floor}:refs/tags/${floor}"
+        scripts/compat/build-tag-steward.sh "$floor" "$RUNNER_TEMP/floor"
+
     - name: Run the real systemd tests as root
       shell: bash
       working-directory: features/steward/launcherupdate
       run: |
         sudo env "PATH=$PATH" "GOMODCACHE=$(go env GOMODCACHE)" "GOCACHE=$RUNNER_TEMP/gocache-root" \
           GOFLAGS=-buildvcs=false GOTOOLCHAIN=local CFGMS_REQUIRE_REAL_MECHANISM=1 \
-          "$RUNNER_TEMP/launcherupdate.test" -test.run '^TestRealSystemd' -test.v -test.timeout 12m
+          "CFGMS_FLOOR_LAUNCHER=$RUNNER_TEMP/floor/cfgms-steward-launcher" \
+          "$RUNNER_TEMP/launcherupdate.test" -test.run '^TestRealSystemd' -test.v -test.timeout 20m
 
   macos-launcher-guard-live:
     name: macOS Live Launcher Guard (root, real launchd)
@@ -1325,7 +1359,7 @@ jobs:
       contents: read
     needs: changes
     runs-on: macos-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     if: always() && needs.changes.outputs.macos == 'true'
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1357,13 +1391,24 @@ jobs:
       shell: bash
       run: go test -c -o "$RUNNER_TEMP/launcherupdate.test" ./features/steward/launcherupdate
 
+    # The rollout tests also start from the floor release's launcher. Root
+    # may not run git on the checkout, so it is built here as the runner user
+    # from the floor tag (the checkout has no tags) and passed to the tests.
+    - name: Build the floor release's launcher (runner user)
+      shell: bash
+      run: |
+        floor=$(awk '$1 == "floor:" {print $2}' test/compat/steward-support.yaml)
+        git fetch --no-tags --depth=1 origin "+refs/tags/${floor}:refs/tags/${floor}"
+        scripts/compat/build-tag-steward.sh "$floor" "$RUNNER_TEMP/floor"
+
     - name: Run the real launchd tests as root
       shell: bash
       working-directory: features/steward/launcherupdate
       run: |
         sudo env "PATH=$PATH" "GOMODCACHE=$(go env GOMODCACHE)" "GOCACHE=$RUNNER_TEMP/gocache-root" \
           GOFLAGS=-buildvcs=false GOTOOLCHAIN=local CFGMS_REQUIRE_REAL_MECHANISM=1 \
-          "$RUNNER_TEMP/launcherupdate.test" -test.run '^TestRealLaunchd' -test.v -test.timeout 12m
+          "CFGMS_FLOOR_LAUNCHER=$RUNNER_TEMP/floor/cfgms-steward-launcher" \
+          "$RUNNER_TEMP/launcherupdate.test" -test.run '^TestRealLaunchd' -test.v -test.timeout 20m
 
   # PR-side `Build Gate` context. Docker integration tests and the queue's own
   # re-validation of the merge commit remain deferred to the merge queue, where
