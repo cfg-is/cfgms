@@ -290,9 +290,11 @@ func getPath(config map[string]interface{}) string {
 // CreateUpgradeStore returns a SQLite-backed UpgradeStore (Issue #5977), the
 // single-node home of steward upgrade records. It opens its own connection to the
 // configured file, as the controller did before the store moved behind the
-// provider. Implements interfaces.UpgradeStoreCreator.
+// provider. The configured path goes to openDB as it is, the same as for every
+// other store, so a bare path with a query opens the same file here as there.
+// Implements interfaces.UpgradeStoreCreator.
 func (p *SQLiteProvider) CreateUpgradeStore(config map[string]interface{}) (business.UpgradeStore, error) {
-	return openUpgradeStore(context.Background(), "file:"+getPath(config))
+	return openUpgradeStore(context.Background(), getPath(config))
 }
 
 // openUpgradeStore opens the upgrade store at dsn and creates its schema,
@@ -310,10 +312,11 @@ func openUpgradeStore(ctx context.Context, dsn string) (business.UpgradeStore, e
 }
 
 // CreateBatchJobStore returns a SQLite-backed BatchJobStore (Issue #6568) that
-// serves a single node. It opens its own connection to the configured file.
+// serves a single node. It opens its own connection to the configured file,
+// passing the configured path to openDB as it is, the same as every other store.
 // Implements interfaces.BatchJobStoreCreator.
 func (p *SQLiteProvider) CreateBatchJobStore(config map[string]interface{}) (business.BatchJobStore, error) {
-	return openBatchJobStore(context.Background(), "file:"+getPath(config))
+	return openBatchJobStore(context.Background(), getPath(config))
 }
 
 // openBatchJobStore opens the batch job store at dsn and creates its schema,
