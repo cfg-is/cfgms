@@ -97,10 +97,12 @@ func (p *SQLiteProvider) ClusterCapable() bool { return false }
 // uses. Every other path is a file path, including one that holds the text
 // "mode=memory" elsewhere (a directory name, a bare path's query): its directory
 // must exist and be writable. That directory is the one of
-// sqlitefile.FilePath(basePath), the file openDB opens and sqlitefile.Prepare
-// creates: for a bare path the name before its first "?", for a "file:" URI the
-// name after the prefix and before the query. For a non-existent path it
-// returns false.
+// sqlitefile.FilePath(basePath): for a bare path the name before its first "?",
+// for a "file:" URI the name SQLite opens (the authority dropped, cut at the
+// first "?" or "#", %XX decoded), the file sqlitefile.Prepare creates for it.
+// For a non-existent path, or a "file:" URI that sqlitefile.Prepare refuses (an
+// authority other than localhost, a name that decodes to a NUL byte; FilePath
+// is then ""), it returns false.
 func (p *SQLiteProvider) Available() (bool, error) {
 	if p.basePath == "" {
 		return true, nil // library is available; no specific path to verify
@@ -111,8 +113,8 @@ func (p *SQLiteProvider) Available() (bool, error) {
 		return true, nil
 	}
 
-	// The file SQLite opens: without a "file:" prefix and without the query
-	// (for a bare path, the name before the first "?", see splitBarePath).
+	// The file SQLite opens: for a "file:" URI read as SQLite reads it, for a
+	// bare path the name before the first "?" (see splitBarePath).
 	name := sqlitefile.FilePath(p.basePath)
 	// FilePath is cleaned, which drops a trailing separator; a name that ends
 	// in one (before any query) is a directory whatever its last element's
@@ -249,7 +251,10 @@ func openDB(path string) (*sql.DB, error) {
 // query holds, so they are dropped. The kept params come before openDB's own
 // pragmas, as they do in a "file:" URI path's DSN. openDB opens name with
 // driverParams and Available checks the directory of the same name (through
-// sqlitefile.FilePath), so both act on the file SQLite opens.
+// sqlitefile.FilePath). openDB puts "file:" in front of name, so SQLite decodes
+// a %XX escape in it and cuts it at "#" (sqlitefile.Prepare creates that same
+// file), while Available takes name as written: for a name without "%" or "#"
+// both act on the file SQLite opens.
 func splitBarePath(path string) (name string, driverParams []string) {
 	name, query, _ := strings.Cut(path, "?")
 	for _, param := range strings.Split(query, "&") {
