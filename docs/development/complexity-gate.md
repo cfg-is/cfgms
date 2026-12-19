@@ -79,7 +79,7 @@ Rules are pure functions in `scripts/complexity/gate`; they do no IO.
 
 All three rules compare to **Previous**, the tree at the merge-base with the base branch (`origin/$CFGMS_BASE_BRANCH`, default `main`), measured fresh by the same analyzer on every run. Previous and Current are measured over the same population (the whole tree, same exclusions), so a tree identical to its merge-base produces no findings.
 
-- **Develop is the ratchet.** Develop only receives gate-passing code, so it advances only on passing merges, which is the property a committed ratchet provided.
+- **`main` is the ratchet.** `main` only receives pull requests whose head passed the gate, so it advances only on passing merges, which is the property a committed ratchet provided.
 - **Analyzer changes cannot go stale.** Both sides are re-measured by the running analyzer, so a counting-rule change compares like with like and there is no regeneration procedure.
 - **Nothing is committed.** No baseline, inventory or other measurement output lives in the repository.
 - **Fail closed.** A shallow clone, an unresolvable base ref or an invalid `CFGMS_BASE_BRANCH` exits 2.
