@@ -1,0 +1,34 @@
+# Rootless podman overlay for docker-compose.test.yml.
+#
+# The Makefile adds this file to every compose call that names
+# docker-compose.test.yml when CFGMS_TEST_CONTAINER_ENGINE=podman
+# (COMPOSE_TEST_PODMAN_FILE). Docker runs never read it.
+#
+# Podman rejects the tmpfs options uid=1001,gid=1001 that the main file gives
+# the steward test workspace. The U option instead chowns the mount to the
+# user the container runs as, so the workspace stays writable for the steward.
+#
+# `!override` replaces the main file's tmpfs list. Without it compose merges
+# the two lists, keeps both entries for /test-workspace and then rejects the
+# second mount at the same target.
+#
+# Nothing else may change here: scripts/test-scripts.sh
+# (test_compose_podman_rules) checks that every steward service with a uid=
+# tmpfs in the main file is overridden in this file.
+
+services:
+  steward-standalone:
+    tmpfs: !override
+      - /test-workspace:U,mode=0755,exec
+
+  fleet-steward-1:
+    tmpfs: !override
+      - /test-workspace:U,mode=0755,exec
+
+  fleet-steward-2:
+    tmpfs: !override
+      - /test-workspace:U,mode=0755,exec
+
+  compat-steward-floor:
+    tmpfs: !override
+      - /test-workspace:U,mode=0755,exec

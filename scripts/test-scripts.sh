@@ -3525,6 +3525,280 @@ test_validator_gate_makefile_contract() {
     log_pass "test-agent-complete, check-architecture, test, security-scan and the changed-file gates match the validator contract"
 }
 
+# Rootless podman runs the Docker test suites with docker-compose.test.podman.yml
+# layered over docker-compose.test.yml. _compose_podman_rule_violations prints
+# one line per way the pair would break under podman or change a Docker run:
+#   - an empty entrypoint list in the main file (podman reads it as unset and
+#     keeps the image's entrypoint);
+#   - a service whose tmpfs carries uid= in the main file (podman rejects that
+#     option) and that the podman file does not override with `tmpfs: !override`;
+#   - anything in the podman file besides those services' tmpfs, or a uid= in it.
+# Arguments: <main compose file> <podman compose file>.
+_compose_podman_uid_tmpfs_services() {
+    awk '
+        /^[^[:space:]#]/ { insvc = ($0 ~ /^services:/); svc = ""; intmpfs = 0; next }
+        !insvc { next }
+        /^  [^[:space:]#][^:]*:[[:space:]]*$/ { svc = $1; sub(/:$/, "", svc); intmpfs = 0; next }
+        /^    [^[:space:]#]/ {
+            intmpfs = ($0 ~ /^    tmpfs:/)
+            if (intmpfs && svc != "" && $0 ~ /uid=/) print svc
+            next
+        }
+        intmpfs && svc != "" && /^[[:space:]]+-[[:space:]]/ && /uid=/ { print svc }
+    ' "$1" | sort -u
+}
+
+COMPOSE_PODMAN_TMPFS="/test-workspace:U,mode=0755,exec"
+
+_compose_podman_rule_violations() {
+    local main="$1" podman="$2" svc key
+    if grep -qE "^[[:space:]]*entrypoint:[[:space:]]*(\[[[:space:]]*\]|\"\"|''|null|~)[[:space:]]*(#.*)?\$" "$main"; then
+        echo "$(basename "$main") has an empty entrypoint list; podman keeps the image entrypoint for it (use [\"/usr/bin/env\"])"
+    fi
+    local -a uid_svcs=()
+    mapfile -t uid_svcs < <(_compose_podman_uid_tmpfs_services "$main")
+    if [[ ${#uid_svcs[@]} -eq 0 ]]; then
+        echo "$(basename "$main") gives no service a uid= tmpfs; the override check would prove nothing"
+    fi
+    local -A wanted=()
+    for svc in "${uid_svcs[@]}"; do
+        wanted["$svc"]=1
+        # The service block must hold `tmpfs: !override` with exactly the one
+        # entry COMPOSE_PODMAN_TMPFS.
+        if ! awk -v s="  ${svc}:" -v want="      - ${COMPOSE_PODMAN_TMPFS}" '
+                $0 == s { inside = 1; next }
+                inside && /^  [^[:space:]#]/ { inside = 0 }
+                !inside || /^[[:space:]]*(#.*)?$/ { next }
+                /^    [^[:space:]#]/ { intmpfs = ($0 ~ /^    tmpfs:[[:space:]]*!override[[:space:]]*$/); found += intmpfs; next }
+                intmpfs { entries++; if ($0 == want) exact++ }
+                END { exit (found == 1 && entries == 1 && exact == 1) ? 0 : 1 }
+            ' "$podman"; then
+            echo "$(basename "$podman") does not override the tmpfs of ${svc} with exactly 'tmpfs: !override' and '- ${COMPOSE_PODMAN_TMPFS}' (it has a uid= tmpfs in $(basename "$main"))"
+        fi
+    done
+    if grep -vE '^[[:space:]]*#' "$podman" | grep -qE 'uid=|gid='; then
+        echo "$(basename "$podman") still carries a uid=/gid= tmpfs option, which podman rejects"
+    fi
+    # Nothing else: only the uid= services, and only their tmpfs key.
+    while IFS= read -r line; do
+        if [[ "$line" =~ ^[^[:space:]#] && "$line" != "services:" ]]; then
+            echo "$(basename "$podman") sets the top-level key '${line}'; it may only override steward tmpfs"
+        elif [[ "$line" =~ ^\ \ ([^[:space:]#][^:]*):[[:space:]]*$ ]]; then
+            svc="${BASH_REMATCH[1]}"
+            [[ -n "${wanted[$svc]:-}" ]] || echo "$(basename "$podman") overrides ${svc}, which has no uid= tmpfs in $(basename "$main")"
+        elif [[ "$line" =~ ^\ \ \ \ ([^[:space:]#-][^:]*): ]]; then
+            key="${BASH_REMATCH[1]}"
+            [[ "$key" == "tmpfs" ]] || echo "$(basename "$podman") overrides '${key}' of a service; it may only override tmpfs"
+        fi
+    done < "$podman"
+    return 0
+}
+
+test_compose_podman_rules() {
+    log_test "Testing docker-compose.test.podman.yml against docker-compose.test.yml..."
+
+    local main=docker-compose.test.yml podman=docker-compose.test.podman.yml
+    if [[ ! -f "$main" || ! -f "$podman" ]]; then
+        log_fail "missing $main or $podman"
+        return
+    fi
+    local violations
+    violations=$(_compose_podman_rule_violations "$main" "$podman")
+    if [[ -n "$violations" ]]; then
+        log_fail "compose files break under podman:"
+        echo "$violations" | sed 's/^/    /'
+        return
+    fi
+
+    # The check bites: an empty entrypoint list, a steward service missing
+    # from the podman file, and an extra key in it are each reported.
+    local tmpdir
+    tmpdir=$(mktemp -d)
+    # Output is captured before grep -q: under pipefail a grep -q that exits
+    # early can SIGPIPE the writer and fail the pipeline on a match.
+    local got
+    awk '!done && sub(/entrypoint: \["\/usr\/bin\/env"\]/, "entrypoint: []") { done = 1 } 1' "$main" > "$tmpdir/main.yml"
+    got=$(_compose_podman_rule_violations "$tmpdir/main.yml" "$podman")
+    if ! grep -qF 'empty entrypoint list' <<< "$got"; then
+        rm -rf "$tmpdir"
+        log_fail "the rule check does not report an empty entrypoint list"
+        return
+    fi
+    awk '/^  fleet-steward-2:/ { skip = 1; next } skip && /^  [^[:space:]]/ { skip = 0 } !skip' "$podman" > "$tmpdir/podman.yml"
+    got=$(_compose_podman_rule_violations "$main" "$tmpdir/podman.yml")
+    if ! grep -qF 'does not override the tmpfs of fleet-steward-2' <<< "$got"; then
+        rm -rf "$tmpdir"
+        log_fail "the rule check does not report a steward service missing from the podman file"
+        return
+    fi
+    sed 's/:U,mode=0755,exec$/:mode=0755,exec/' "$podman" > "$tmpdir/podman-no-u.yml"
+    got=$(_compose_podman_rule_violations "$main" "$tmpdir/podman-no-u.yml")
+    if ! grep -qF 'does not override the tmpfs of steward-standalone' <<< "$got"; then
+        rm -rf "$tmpdir"
+        log_fail "the rule check does not report a tmpfs override other than ${COMPOSE_PODMAN_TMPFS}"
+        return
+    fi
+    awk '/^    tmpfs: !override$/ { print "    user: root" } 1' "$podman" > "$tmpdir/podman-extra.yml"
+    got=$(_compose_podman_rule_violations "$main" "$tmpdir/podman-extra.yml")
+    if ! grep -qF "overrides 'user'" <<< "$got"; then
+        rm -rf "$tmpdir"
+        log_fail "the rule check does not report a podman-file change besides tmpfs"
+        return
+    fi
+    rm -rf "$tmpdir"
+
+    if ! { command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; }; then
+        log_skip "docker compose is not on PATH: compose config of the merged files NOT checked"
+        log_pass "compose files have no empty entrypoint list and the podman file overrides every uid= tmpfs (static checks)"
+        return
+    fi
+    # Compose interpolates the whole file and two services require
+    # CFGMS_SECRETS_KEY_FILE; config mounts nothing, so any value satisfies it.
+    local args=(-f "$main" -f "$podman" --profile fleet --profile compat --profile ha)
+    local err
+    if ! err=$(CFGMS_SECRETS_KEY_FILE=/dev/null docker compose "${args[@]}" config -q 2>&1); then
+        log_fail "docker compose config rejects $main + $podman:"
+        grep -v 'level=warning' <<< "$err" | sed 's/^/    /'
+        return
+    fi
+    # The merged config differs from the Docker one only in /test-workspace tmpfs.
+    local base merged extra
+    base=$(CFGMS_SECRETS_KEY_FILE=/dev/null docker compose -f "$main" --profile fleet --profile compat --profile ha config 2>/dev/null) || {
+        log_fail "docker compose config rejects $main alone"
+        return
+    }
+    merged=$(CFGMS_SECRETS_KEY_FILE=/dev/null docker compose "${args[@]}" config 2>/dev/null)
+    extra=$(diff <(echo "$base") <(echo "$merged") | grep -E '^[<>]' \
+        | grep -vE '^<[[:space:]]+- /test-workspace:uid=' \
+        | grep -vxE ">[[:space:]]+- ${COMPOSE_PODMAN_TMPFS}" || true)
+    if [[ -n "$extra" ]]; then
+        log_fail "the podman file changes more than the steward tmpfs in the merged config:"
+        echo "$extra" | sed 's/^/    /'
+        return
+    fi
+    if grep -qF '/test-workspace:uid=' <<< "$merged"; then
+        log_fail "the merged config still has a uid= tmpfs on /test-workspace (missing !override?)"
+        return
+    fi
+    log_pass "compose files run under podman: no empty entrypoint list, every uid= tmpfs overridden, merged config differs only in that tmpfs"
+}
+
+# Every compose call of the Docker test targets that names
+# docker-compose.test.yml must add docker-compose.test.podman.yml after it when
+# CFGMS_TEST_CONTAINER_ENGINE=podman (EXIT traps included), and none may name it
+# otherwise. test-transport-setup leaves DOCKER_BUILDKIT to the caller and keeps
+# --no-cache unless CFGMS_TEST_OFFLINE_BUILD=1.
+# Arguments: <makefile> <target>...; prints one line per violation.
+COMPOSE_PODMAN_TARGETS=(test-integration-setup test-integration-cleanup test-integration-status
+    test-integration-unified test-transport-setup test-transport-cleanup test-e2e-fleet test-e2e-compat)
+
+_compose_podman_make_n() {
+    local mk="$1" target="$2"; shift 2
+    env -u CFGMS_TEST_CONTAINER_ENGINE -u CFGMS_TEST_OFFLINE_BUILD -u DOCKER_BUILDKIT \
+        -u MAKEFLAGS -u MFLAGS -u MAKELEVEL "$@" \
+        make --no-print-directory -f "$mk" -n "$target" 2>&1 \
+        | sed -e ':a' -e '/\\$/N; s/\\\n/ /; ta'
+}
+
+_compose_podman_make_violations() {
+    local mk="$1"; shift
+    local t out calls call n
+    for t in "$@"; do
+        if ! out=$(_compose_podman_make_n "$mk" "$t"); then
+            echo "${t}: make -n failed"
+            continue
+        fi
+        if grep -qF 'docker-compose.test.podman.yml' <<< "$out"; then
+            echo "${t}: names docker-compose.test.podman.yml without CFGMS_TEST_CONTAINER_ENGINE=podman"
+        fi
+        if ! out=$(_compose_podman_make_n "$mk" "$t" CFGMS_TEST_CONTAINER_ENGINE=podman); then
+            echo "${t}: make -n failed with CFGMS_TEST_CONTAINER_ENGINE=podman"
+            continue
+        fi
+        calls=$(grep -oE "docker compose[^;&|'\"]*" <<< "$out" | grep -F 'docker-compose.test.yml' || true)
+        n=0
+        while IFS= read -r call; do
+            [[ -z "$call" ]] && continue
+            n=$((n + 1))
+            if ! grep -qE -- '-f docker-compose\.test\.yml .*-f docker-compose\.test\.podman\.yml( |$)' <<< "$call"; then
+                echo "${t}: under podman this compose call lacks -f docker-compose.test.podman.yml after the main file: ${call}"
+            fi
+        done <<< "$calls"
+        [[ $n -gt 0 ]] || echo "${t}: no compose call names docker-compose.test.yml (the check would prove nothing)"
+
+        if [[ "$t" == "test-transport-setup" ]]; then
+            local build offline
+            build=$(grep -E 'docker compose .* build ' <<< "$out" || true)
+            if grep -qF 'DOCKER_BUILDKIT' <<< "$out"; then
+                echo "${t}: sets DOCKER_BUILDKIT itself"
+            fi
+            if ! grep -qF -- '--no-cache' <<< "$build"; then
+                echo "${t}: the image build lost --no-cache outside an offline build"
+            fi
+            if ! offline=$(_compose_podman_make_n "$mk" "$t" CFGMS_TEST_OFFLINE_BUILD=1); then
+                echo "${t}: make -n failed with CFGMS_TEST_OFFLINE_BUILD=1"
+            elif grep -qF -- '--no-cache' <<< "$offline"; then
+                echo "${t}: still passes --no-cache with CFGMS_TEST_OFFLINE_BUILD=1"
+            fi
+        fi
+    done
+    # A Makefile variable (global, exported or target-specific) would set it
+    # without showing in the recipe text; the database lists each definition as
+    # `[target: ][export ]DOCKER_BUILDKIT <op> value`.
+    local db
+    db=$(env -u DOCKER_BUILDKIT -u MAKEFLAGS -u MFLAGS -u MAKELEVEL \
+        make --no-print-directory -f "$mk" -pq __cfgms_no_such_target__ 2>/dev/null || true)
+    if grep -E '^([^[:space:]#][^:]*:[[:space:]]+)?(export[[:space:]]+)?DOCKER_BUILDKIT[[:space:]]*(:{1,3}|[?+!])?=' <<< "$db" >/dev/null; then
+        echo "the Makefile defines DOCKER_BUILDKIT; the image build must take it from the environment"
+    fi
+    return 0
+}
+
+test_compose_podman_make_calls() {
+    log_test "Testing the Docker test targets' compose calls under podman..."
+
+    local violations
+    violations=$(_compose_podman_make_violations Makefile "${COMPOSE_PODMAN_TARGETS[@]}")
+    if [[ -n "$violations" ]]; then
+        log_fail "Docker test targets are not podman-ready:"
+        echo "$violations" | sed 's/^/    /'
+        return
+    fi
+
+    # The check bites: a trap call without the podman file, the podman file
+    # named unconditionally, a forced BuildKit and an unconditional --no-cache
+    # are each reported.
+    local tmpdir
+    tmpdir=$(mktemp -d)
+    sed '/^	trap .*Fleet E2E failed/s/ \$(COMPOSE_TEST_PODMAN_FILE) down -v/ down -v/' Makefile > "$tmpdir/trap.mk"
+    sed 's/^COMPOSE_TEST_PODMAN_FILE := .*/COMPOSE_TEST_PODMAN_FILE := -f docker-compose.test.podman.yml/' Makefile > "$tmpdir/always.mk"
+    sed 's/^\(	\)\(docker compose .* build \$(TEST_TRANSPORT_BUILD_FLAGS)\)/\1DOCKER_BUILDKIT=1 \2/' Makefile > "$tmpdir/buildkit.mk"
+    sed 's/^TEST_TRANSPORT_BUILD_FLAGS :=$/TEST_TRANSPORT_BUILD_FLAGS := --no-cache/' Makefile > "$tmpdir/nocache.mk"
+    { cat Makefile; echo 'export DOCKER_BUILDKIT := 1'; } > "$tmpdir/exported.mk"
+    { cat Makefile; echo 'test-transport-setup: DOCKER_BUILDKIT = 1'; } > "$tmpdir/targetvar.mk"
+    local -a cases=(
+        "trap.mk|test-e2e-fleet|lacks -f docker-compose.test.podman.yml"
+        "always.mk|test-integration-status|without CFGMS_TEST_CONTAINER_ENGINE=podman"
+        "buildkit.mk|test-transport-setup|sets DOCKER_BUILDKIT itself"
+        "nocache.mk|test-transport-setup|still passes --no-cache"
+        "exported.mk|test-transport-setup|the Makefile defines DOCKER_BUILDKIT"
+        "targetvar.mk|test-transport-setup|the Makefile defines DOCKER_BUILDKIT"
+    )
+    local c mk target want got
+    for c in "${cases[@]}"; do
+        IFS='|' read -r mk target want <<< "$c"
+        got=$(_compose_podman_make_violations "$tmpdir/$mk" "$target")
+        if ! grep -qF -- "$want" <<< "$got"; then
+            rm -rf "$tmpdir"
+            log_fail "the make-call check does not report '${want}' (mutation ${mk})"
+            return
+        fi
+    done
+    rm -rf "$tmpdir"
+
+    log_pass "every compose call of the Docker test targets adds the podman file only under podman; transport build flags follow the environment"
+}
+
 # Every *_test.go that runs `go build` through exec.Command must reference
 # pkg/testutil/buildinputs, or say at each `go` call site why it does not need
 # to with a `//buildinputs:not-needed -- <reason>` comment on or directly above
@@ -5975,6 +6249,8 @@ DISPATCH_TABLE=(
     "test_go_group_split_partition_covers_all_packages:core"
     "test_test_fast_runs_only_tagged_vet:core"
     "test_validator_gate_makefile_contract:core"
+    "test_compose_podman_rules:core"
+    "test_compose_podman_make_calls:core"
     "test_go_group_rest_propagates_early_failure:core"
     "test_all_modules_covers_module_yaml_tree:core"
     "test_api_shard_aggregation_fails_closed:core"

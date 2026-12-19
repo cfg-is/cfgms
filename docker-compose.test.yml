@@ -150,18 +150,21 @@ services:
       CFGMS_LOG_DIR: "/tmp/cfgms"
     user: root
     # cmd/controller/Dockerfile declares ENTRYPOINT ["/app/controller"] with a
-    # default CMD of --config /etc/cfgms/controller.cfg; clearing the entrypoint
-    # restores shell-form startup. --init is idempotent-by-tolerance: it exits
-    # non-zero when the CA already exists, which `|| true` accepts so a rerun
-    # against a warm volume is a no-op rather than a failure.
-    entrypoint: []
+    # default CMD of --config /etc/cfgms/controller.cfg; replacing the entrypoint
+    # with /usr/bin/env restores shell-form startup. An empty entrypoint list
+    # does the same under Docker, but podman reads it as unset and keeps the
+    # image's entrypoint, so the command fails as `unknown command "sh"`.
+    # --init is idempotent-by-tolerance: it exits non-zero when the CA already
+    # exists, which `|| true` accepts so a rerun against a warm volume is a
+    # no-op rather than a failure.
+    entrypoint: ["/usr/bin/env"]
     # After initialising the CA, publish a readable copy of the certificate for
     # the stewards. The CA directory itself is deliberately 0700 with 0600
     # contents because it is private key material, and the stewards run as the
     # unprivileged `cfgms` user, so mounting it directly gave them "Permission
     # denied" and then a TLS failure against their own cluster's CA. Only the
     # public certificate is copied out, and only into its own volume.
-    # Clearing the entrypoint also drops the Dockerfile's default
+    # Replacing the entrypoint also drops the Dockerfile's default
     # `--config /etc/cfgms/controller.cfg`, so it is passed explicitly here.
     command: ["sh", "-c", "mkdir -p /tmp/cfgms && ./controller --config /etc/cfgms/controller.cfg --init || true; mkdir -p /app/ca-public && cp /app/certs/ca/ca.crt /app/ca-public/ca.crt && chmod 0644 /app/ca-public/ca.crt"]
     volumes:
@@ -274,7 +277,7 @@ services:
     # provider does not create its own directory, so these nodes wrote no log
     # records at all and every cluster failure had to be diagnosed from a bare
     # container exit code.
-    entrypoint: []
+    entrypoint: ["/usr/bin/env"]
     command: ["sh", "-c", "mkdir -p /tmp/cfgms && exec ./controller --config /etc/cfgms/controller.cfg"]
     volumes:
       # Shared CA and server certificate minted by ha-ca-init; peer mTLS only
@@ -390,7 +393,7 @@ services:
     # provider does not create its own directory, so these nodes wrote no log
     # records at all and every cluster failure had to be diagnosed from a bare
     # container exit code.
-    entrypoint: []
+    entrypoint: ["/usr/bin/env"]
     command: ["sh", "-c", "mkdir -p /tmp/cfgms && exec ./controller --config /etc/cfgms/controller.cfg"]
     volumes:
       - ha_cluster_certs:/app/certs
@@ -502,7 +505,7 @@ services:
     # provider does not create its own directory, so these nodes wrote no log
     # records at all and every cluster failure had to be diagnosed from a bare
     # container exit code.
-    entrypoint: []
+    entrypoint: ["/usr/bin/env"]
     command: ["sh", "-c", "mkdir -p /tmp/cfgms && exec ./controller --config /etc/cfgms/controller.cfg"]
     volumes:
       - ha_cluster_certs:/app/certs
@@ -794,9 +797,9 @@ services:
     user: root
     # cmd/controller/Dockerfile declares ENTRYPOINT ["/app/controller"], so a bare
     # command would be appended as controller arguments ("unknown command \"sh\"").
-    # Clearing the entrypoint restores shell-form startup — same treatment as
-    # fleet-controller below.
-    entrypoint: []
+    # Replacing the entrypoint with /usr/bin/env restores shell-form startup —
+    # same treatment as ha-ca-init above and fleet-controller below.
+    entrypoint: ["/usr/bin/env"]
     command: ["sh", "-c", "mkdir -p /tmp/cfgms && ./controller --init 2>/dev/null; exec ./controller"]
     volumes:
       - controller_standalone_certs:/app/certs  # Use volume for writable certs
@@ -1062,7 +1065,7 @@ services:
       # from outside the container.
       CFGMS_METRICS_LISTEN_ADDR: "127.0.0.1:9099"
     user: root
-    entrypoint: []
+    entrypoint: ["/usr/bin/env"]
     command: ["sh", "-c", "mkdir -p /tmp/cfgms /app/data && ./controller --init 2>/dev/null; exec ./controller"]
     volumes:
       - fleet_controller_certs:/app/certs
@@ -1215,7 +1218,7 @@ services:
       CFGMS_SECRETS_KEY_FILE: "/run/secrets/cfgms-secrets-key"
       CFGMS_METRICS_LISTEN_ADDR: "127.0.0.1:9099"
     user: root
-    entrypoint: []
+    entrypoint: ["/usr/bin/env"]
     command: ["sh", "-c", "mkdir -p /tmp/cfgms /app/data && ./controller --init 2>/dev/null; exec ./controller"]
     volumes:
       - compat_controller_certs:/app/certs

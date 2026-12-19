@@ -2731,17 +2731,25 @@ prepare-team-workflow:
 .PHONY: test-integration-setup test-integration-cleanup test-with-real-storage test-integration-status
 .PHONY: test-integration-db test-integration-redis
 
+# Rootless podman runs the same suites with CFGMS_TEST_CONTAINER_ENGINE=podman:
+# every compose call that names docker-compose.test.yml then also reads
+# docker-compose.test.podman.yml (tmpfs options podman accepts). Docker runs
+# leave the variable unset and never read that file.
+# scripts/test-scripts.sh (test_compose_podman_make_calls) holds every compose
+# call of the Docker test targets to this.
+COMPOSE_TEST_PODMAN_FILE := $(if $(filter podman,$(CFGMS_TEST_CONTAINER_ENGINE)),-f docker-compose.test.podman.yml)
+
 # Set up Docker test environment with secure credentials
 test-integration-setup:
 	@echo "🐳 Setting up CFGMS Docker test environment..."
 	@echo "=============================================="
 	@./scripts/generate-test-credentials.sh
 	@echo "Starting PostgreSQL and TimescaleDB test services..."
-	@set -a && . ./.env.test && set +a && docker compose -f docker-compose.test.yml -f docker-compose.test.override.yml up -d postgres-test timescaledb-test
+	@set -a && . ./.env.test && set +a && docker compose -f docker-compose.test.yml $(COMPOSE_TEST_PODMAN_FILE) -f docker-compose.test.override.yml up -d postgres-test timescaledb-test
 	@echo ""
 	@echo "⏳ Waiting for Docker healthchecks to pass..."
 	@echo "   (TimescaleDB requires up to 30s start period + health check validation)"
-	@set -a && . ./.env.test && set +a && docker compose -f docker-compose.test.yml -f docker-compose.test.override.yml up -d --wait postgres-test timescaledb-test
+	@set -a && . ./.env.test && set +a && docker compose -f docker-compose.test.yml $(COMPOSE_TEST_PODMAN_FILE) -f docker-compose.test.override.yml up -d --wait postgres-test timescaledb-test
 	@echo "✅ Docker healthchecks passed"
 	@echo ""
 	@echo "🔍 Verifying service connectivity..."
@@ -2770,8 +2778,8 @@ test-integration-cleanup:
 	@echo "================================================"
 	@if [ -f .env.test ]; then set -a; . ./.env.test; set +a; fi; \
 	export CFGMS_SECRETS_KEY_FILE="$${CFGMS_SECRETS_KEY_FILE:-/dev/null}"; \
-	docker compose -f docker-compose.test.yml -f docker-compose.test.override.yml down -v --remove-orphans 2>/dev/null || \
-	docker compose -f docker-compose.test.yml down -v --remove-orphans
+	docker compose -f docker-compose.test.yml $(COMPOSE_TEST_PODMAN_FILE) -f docker-compose.test.override.yml down -v --remove-orphans 2>/dev/null || \
+	docker compose -f docker-compose.test.yml $(COMPOSE_TEST_PODMAN_FILE) down -v --remove-orphans
 	@echo "🔐 Removing generated credentials..."
 	@rm -f .env.test docker-compose.test.override.yml
 	@echo "✅ Docker test environment and credentials cleaned up"
@@ -2780,7 +2788,7 @@ test-integration-cleanup:
 test-integration-status:
 	@echo "📊 CFGMS Docker Test Services Status"
 	@echo "===================================="
-	@docker compose -f docker-compose.test.yml ps
+	@docker compose -f docker-compose.test.yml $(COMPOSE_TEST_PODMAN_FILE) ps
 	@echo ""
 	@echo "🔍 Service Health Checks:"
 	@if [ -f .env.test ]; then \
@@ -2806,7 +2814,7 @@ test-integration-unified:
 	@echo ""
 	@echo "🐳 Starting standalone controller for Docker integration tests..."
 	@set -a && . ./.env.test && set +a && \
-	docker compose -f docker-compose.test.yml --profile ha --profile timescale up -d controller-standalone
+	docker compose -f docker-compose.test.yml $(COMPOSE_TEST_PODMAN_FILE) --profile ha --profile timescale up -d controller-standalone
 	@echo "⏳ Waiting for standalone controller to be healthy..."
 	@sleep 10
 	@echo ""
@@ -2817,7 +2825,7 @@ test-integration-unified:
 	@go test -v -race ./test/integration -run TestDetailedIntegration -timeout=10m || (echo "❌ In-process tests failed"; exit 1)
 	@echo ""
 	@echo "🧹 Cleaning up standalone controller..."
-	@docker compose -f docker-compose.test.yml --profile ha down || true
+	@docker compose -f docker-compose.test.yml $(COMPOSE_TEST_PODMAN_FILE) --profile ha down || true
 	@echo ""
 	@echo "✅ All unified integration tests passed!"
 
@@ -2951,6 +2959,18 @@ test-transport: test-transport-setup
 	@echo "   - Multi-tenant isolation validated"
 	@echo "   - Module execution E2E validated"
 
+# The image build takes DOCKER_BUILDKIT from the caller's environment (unset by
+# default; compose builds with BuildKit then, and podman has no BuildKit).
+# --no-cache forces a fresh build, except with CFGMS_TEST_OFFLINE_BUILD=1, where
+# the build must reuse the layer cache because it has no network to refetch from.
+ifeq ($(CFGMS_TEST_OFFLINE_BUILD),1)
+TEST_TRANSPORT_BUILD_FLAGS :=
+TEST_TRANSPORT_BUILD_NOTE := offline build, layer cache kept
+else
+TEST_TRANSPORT_BUILD_FLAGS := --no-cache
+TEST_TRANSPORT_BUILD_NOTE := no cache
+endif
+
 test-transport-setup:
 	@echo "🐳 Setting up Transport Docker Test Environment"
 	@echo "==============================================="
@@ -2959,10 +2979,10 @@ test-transport-setup:
 		./scripts/generate-test-credentials.sh; \
 	fi
 	@echo "Starting TimescaleDB and standalone controller (gRPC transport)..."
-	@echo "🔨 Force rebuilding Docker images (no cache)..."
+	@echo "🔨 Rebuilding Docker images ($(TEST_TRANSPORT_BUILD_NOTE))..."
 	@set -a && . ./.env.test && set +a && \
-	DOCKER_BUILDKIT=1 docker compose -f docker-compose.test.yml --profile ha build --no-cache controller-standalone steward-standalone && \
-	docker compose -f docker-compose.test.yml --profile ha up -d timescaledb-test controller-standalone steward-standalone || \
+	docker compose -f docker-compose.test.yml $(COMPOSE_TEST_PODMAN_FILE) --profile ha build $(TEST_TRANSPORT_BUILD_FLAGS) controller-standalone steward-standalone && \
+	docker compose -f docker-compose.test.yml $(COMPOSE_TEST_PODMAN_FILE) --profile ha up -d timescaledb-test controller-standalone steward-standalone || \
 	{ echo "❌ Docker compose failed — controller-standalone logs:"; docker logs controller-standalone 2>&1 | tail -30; exit 1; }
 	@echo ""
 	@echo "⏳ Waiting for controller to initialize..."
@@ -3030,7 +3050,7 @@ test-transport-setup:
 test-transport-cleanup:
 	@echo ""
 	@echo "🧹 Cleaning up transport Docker environment..."
-	@docker compose -f docker-compose.test.yml --profile ha down --remove-orphans -v 2>/dev/null || true
+	@docker compose -f docker-compose.test.yml $(COMPOSE_TEST_PODMAN_FILE) --profile ha down --remove-orphans -v 2>/dev/null || true
 	@echo "✅ Transport environment cleaned up"
 
 # Local E2E validation - runs full integration + E2E tests with Docker infrastructure
@@ -3239,8 +3259,8 @@ test-e2e-fleet: build-cli
 	chmod 0600 "$$fleet_key"; \
 	head -c 32 /dev/urandom > "$$fleet_key"; \
 	export CFGMS_SECRETS_KEY_FILE="$$fleet_key"; \
-	trap 'rc=$$?; if [ $$rc -ne 0 ]; then echo ""; echo "❌ Fleet E2E failed (exit $$rc) — dumping container logs before teardown:"; docker compose --profile fleet -f docker-compose.test.yml logs --no-color --tail=200 || true; for c in fleet-controller fleet-steward-1 fleet-steward-2; do echo ""; echo "----- $$c : /tmp/cfgms file logs -----"; docker cp "$$c:/tmp/cfgms/." - 2>/dev/null | tar -xOf - 2>/dev/null || echo "(no file logs)"; done; fi; echo ""; echo "🧹 Tearing down fleet compose..."; docker compose --profile fleet -f docker-compose.test.yml down -v; rm -f "$$fleet_key"' EXIT; \
-	docker compose --profile fleet -f docker-compose.test.yml up -d --build --wait; \
+	trap 'rc=$$?; if [ $$rc -ne 0 ]; then echo ""; echo "❌ Fleet E2E failed (exit $$rc) — dumping container logs before teardown:"; docker compose --profile fleet -f docker-compose.test.yml $(COMPOSE_TEST_PODMAN_FILE) logs --no-color --tail=200 || true; for c in fleet-controller fleet-steward-1 fleet-steward-2; do echo ""; echo "----- $$c : /tmp/cfgms file logs -----"; docker cp "$$c:/tmp/cfgms/." - 2>/dev/null | tar -xOf - 2>/dev/null || echo "(no file logs)"; done; fi; echo ""; echo "🧹 Tearing down fleet compose..."; docker compose --profile fleet -f docker-compose.test.yml $(COMPOSE_TEST_PODMAN_FILE) down -v; rm -f "$$fleet_key"' EXIT; \
+	docker compose --profile fleet -f docker-compose.test.yml $(COMPOSE_TEST_PODMAN_FILE) up -d --build --wait; \
 	echo ""; \
 	echo "Running fleet E2E tests..."; \
 	CFG_BINARY=$(CURDIR)/bin/cfg CFGMS_FLEET_TEST=1 go test -v -timeout 600s ./test/e2e/fleet/...
@@ -3268,10 +3288,10 @@ test-e2e-compat:
 	head -c 32 /dev/urandom > "$$compat_key"; \
 	export CFGMS_SECRETS_KEY_FILE="$$compat_key"; \
 	export CFGMS_COMPAT_STEWARD_DIR="$$stage"; \
-	trap 'rc=$$?; if [ $$rc -ne 0 ]; then echo ""; echo "❌ Steward compat E2E failed (exit $$rc) — dumping container logs before teardown:"; docker compose --profile compat -f docker-compose.test.yml logs --no-color --tail=200 || true; for c in compat-controller compat-steward-floor; do echo ""; echo "----- $$c : /tmp/cfgms file logs -----"; docker cp "$$c:/tmp/cfgms/." - 2>/dev/null | tar -xOf - 2>/dev/null || echo "(no file logs)"; done; fi; echo ""; echo "🧹 Tearing down compat compose..."; docker compose --profile compat -f docker-compose.test.yml down -v; rm -rf "$$stage"; rm -f "$$compat_key"' EXIT; \
+	trap 'rc=$$?; if [ $$rc -ne 0 ]; then echo ""; echo "❌ Steward compat E2E failed (exit $$rc) — dumping container logs before teardown:"; docker compose --profile compat -f docker-compose.test.yml $(COMPOSE_TEST_PODMAN_FILE) logs --no-color --tail=200 || true; for c in compat-controller compat-steward-floor; do echo ""; echo "----- $$c : /tmp/cfgms file logs -----"; docker cp "$$c:/tmp/cfgms/." - 2>/dev/null | tar -xOf - 2>/dev/null || echo "(no file logs)"; done; fi; echo ""; echo "🧹 Tearing down compat compose..."; docker compose --profile compat -f docker-compose.test.yml $(COMPOSE_TEST_PODMAN_FILE) down -v; rm -rf "$$stage"; rm -f "$$compat_key"' EXIT; \
 	STEWARD_CONTROLLER_URL=https://compat-controller:9080 scripts/compat/build-tag-steward.sh "$$floor_tag" "$$stage"; \
 	cp test/compat/Dockerfile.steward "$$stage/Dockerfile.steward"; \
-	docker compose --profile compat -f docker-compose.test.yml up -d --build --wait; \
+	docker compose --profile compat -f docker-compose.test.yml $(COMPOSE_TEST_PODMAN_FILE) up -d --build --wait; \
 	echo ""; \
 	echo "Running steward compat E2E tests..."; \
 	CFGMS_COMPAT_TEST=1 go test -count=1 -v -timeout 600s ./test/e2e/compat/...
