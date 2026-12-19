@@ -64,11 +64,19 @@ func (s *afterApprovalReadStore) GetConfig(ctx context.Context, key *cfgconfig.C
 // the context, so a hook armed ahead of the start request fires on the guard's first
 // call, which is the one that admits step 1. The hook is cleared before it runs, so
 // whatever it calls does not re-trigger it.
+//
+// A grant run a trigger starts has no binding in its context (the binding goes into the
+// context only on the automation routes), so none of its grant reads is run-bound: the
+// trigger fixture selects every grant read with grantRead instead (see
+// installRunGuardHooks) and arms with an explicit skip count.
 type runGuardHookStore struct {
 	cfgconfig.ConfigStore
-	mu     sync.Mutex
-	before func()
-	after  func()
+	// counted selects the grant reads the skip count and the hooks apply to; nil is
+	// runBoundGrantRead.
+	counted func(context.Context, *cfgconfig.ConfigKey) bool
+	mu      sync.Mutex
+	before  func()
+	after   func()
 	// skip is how many run-bound grant reads still pass unhooked: the start check
 	// (authorizeRunStart) reads the grant once before the run starts, and the hooks are
 	// for the guard's reads after it.
@@ -85,9 +93,15 @@ func (s *runGuardHookStore) armBefore(hook func()) {
 // armAfter sets a hook that runs once the guard's first grant read has returned from
 // the store, so the guard has already seen a valid grant.
 func (s *runGuardHookStore) armAfter(hook func()) {
+	s.armAfterSkipping(1, hook)
+}
+
+// armAfterSkipping sets a hook that runs once the counted grant read after the first
+// skip of them has returned from the store.
+func (s *runGuardHookStore) armAfterSkipping(skip int, hook func()) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.after, s.skip = hook, 1
+	s.after, s.skip = hook, skip
 }
 
 // armStartCheck sets a hook that runs before the start check's grant read, the first
@@ -98,15 +112,28 @@ func (s *runGuardHookStore) armStartCheck(hook func()) {
 	s.before, s.skip = hook, 0
 }
 
-// runBoundGrantRead reports whether key is a grant read made for a run.
-func runBoundGrantRead(ctx context.Context, key *cfgconfig.ConfigKey) bool {
-	return key != nil && key.Namespace == automationGrantConfigNamespace && automationRunFromContext(ctx) != nil
+// grantRead reports whether key is a grant read.
+func grantRead(_ context.Context, key *cfgconfig.ConfigKey) bool {
+	return key != nil && key.Namespace == automationGrantConfigNamespace
 }
 
-// skipped reports whether this run-bound grant read is one the hooks let pass (the start
+// runBoundGrantRead reports whether key is a grant read made for a run.
+func runBoundGrantRead(ctx context.Context, key *cfgconfig.ConfigKey) bool {
+	return grantRead(ctx, key) && automationRunFromContext(ctx) != nil
+}
+
+// counts reports whether a read is one the skip count and the hooks apply to.
+func (s *runGuardHookStore) counts(ctx context.Context, key *cfgconfig.ConfigKey) bool {
+	if s.counted != nil {
+		return s.counted(ctx, key)
+	}
+	return runBoundGrantRead(ctx, key)
+}
+
+// skipped reports whether this counted grant read is one the hooks let pass (the start
 // check's), and counts it.
 func (s *runGuardHookStore) skipped(ctx context.Context, key *cfgconfig.ConfigKey) bool {
-	if !runBoundGrantRead(ctx, key) {
+	if !s.counts(ctx, key) {
 		return false
 	}
 	s.mu.Lock()
@@ -118,9 +145,9 @@ func (s *runGuardHookStore) skipped(ctx context.Context, key *cfgconfig.ConfigKe
 	return true
 }
 
-// take returns and clears the hook for a run-bound grant read, or nil for any other read.
+// take returns and clears the hook for a counted grant read, or nil for any other read.
 func (s *runGuardHookStore) take(ctx context.Context, key *cfgconfig.ConfigKey, which func(*runGuardHookStore) *func()) func() {
-	if !runBoundGrantRead(ctx, key) {
+	if !s.counts(ctx, key) {
 		return nil
 	}
 	s.mu.Lock()
@@ -234,10 +261,18 @@ func newWorkflowRunFixture(t *testing.T) *workflowRunFixture {
 // wrapper.
 func (f *workflowRunFixture) hookRunGuard(t *testing.T) *runGuardHookStore {
 	t.Helper()
-	hooks := &runGuardHookStore{ConfigStore: f.store.configs}
-	gs, err := NewAutomationGrantStore(hooks, f.store.secrets)
+	return installRunGuardHooks(t, f.srv, f.store, nil)
+}
+
+// installRunGuardHooks rebuilds grants over a hooking wrapper of its config store and
+// secret store and installs the result on srv. counted selects the reads the hooks count
+// (nil: run-bound grant reads).
+func installRunGuardHooks(t *testing.T, srv *Server, grants *AutomationGrantStore, counted func(context.Context, *cfgconfig.ConfigKey) bool) *runGuardHookStore {
+	t.Helper()
+	hooks := &runGuardHookStore{ConfigStore: grants.configs, counted: counted}
+	gs, err := NewAutomationGrantStore(hooks, grants.secrets)
 	require.NoError(t, err)
-	f.srv.SetAutomationGrantStore(gs)
+	srv.SetAutomationGrantStore(gs)
 	return hooks
 }
 

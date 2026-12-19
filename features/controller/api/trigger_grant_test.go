@@ -362,22 +362,40 @@ func TestTriggerGrantFire_GrantStates(t *testing.T) {
 
 // TestTriggerGrantFire_RevokedMidRunStopsAtTheNextStep: a grant revoked while a
 // trigger-started grant run is running stops that run at its next step, as for a
-// route-started grant run (revoke ends the grant's runs; the run guard refuses).
+// route-started grant run (revoke ends the grant's runs; the run guard refuses). The
+// revoke and the end are issued from a hook that runs straight after the run guard's
+// step-1 grant read returned a valid grant, so step 1 is admitted and the guard call for
+// step 2 is the first to see the stop, with no dependence on timing.
+//
+// A trigger-started run carries no run binding in its context, so the hooks count every
+// grant read. The fire reads the grant once before the run starts (the fire-time check,
+// authorizeRunStart), synchronously and before the engine is started; that read is
+// skipped, and the next one is the guard's for step 1.
 func TestTriggerGrantFire_RevokedMidRunStopsAtTheNextStep(t *testing.T) {
 	two := approvedVersion("1.0.0")
-	two.Steps = []workflow.Step{
-		{Name: "first", Type: workflow.StepTypeDelay, Delay: &workflow.DelayConfig{Duration: 400 * time.Millisecond}},
-		{Name: "second", Type: workflow.StepTypeDelay, Delay: &workflow.DelayConfig{Duration: 10 * time.Millisecond}},
-	}
+	two.Steps = []workflow.Step{delayStep("first", time.Millisecond), delayStep("second", time.Millisecond)}
 	f, alice, grantID := newGrantFireFixture(t, two)
+	hooks := installRunGuardHooks(t, f.server, f.grants, grantRead)
+
+	stopped := false
+	hooks.armAfterSkipping(1, func() {
+		stopped = true
+		// The hook runs on the engine's goroutine: assert, not require.
+		_, err := f.grants.Revoke(context.Background(), tsMSPA, grantID, "admin")
+		assert.NoError(t, err)
+		_, err = f.server.automationRunStore().EndRunsForGrant(context.Background(), grantID)
+		assert.NoError(t, err)
+	})
 	reason, got := f.fireScoped(t, alice, "g", nil)
 	require.Empty(t, reason)
-	_, err := f.grants.Revoke(context.Background(), tsMSPA, grantID, "admin")
-	require.NoError(t, err)
-	_, err = f.server.automationRunStore().EndRunsForGrant(context.Background(), grantID)
-	require.NoError(t, err)
+	require.Len(t, got.LastFire.Runs, 1)
+	require.Empty(t, got.LastFire.Runs[0].ErrorReason)
+
 	exec := waitDoneIn(t, f.engine, scClient1, got.LastFire.Runs[0].ExecutionID)
-	assert.NotEqual(t, workflow.StatusCompleted, exec.GetStatus(), "the second step does not run after the grant is revoked")
+	assert.True(t, stopped, "the revoke was issued after step 1's guard read")
+	assert.Equal(t, workflow.StatusCancelled, exec.GetStatus())
+	assert.Contains(t, exec.Error, "run guard")
+	assert.Equal(t, []string{"first"}, ranSteps(exec), "the second step does not run after the grant is revoked")
 }
 
 // TestTriggerGrantFire_SurvivesRestart: a grant-bound trigger comes back after the
