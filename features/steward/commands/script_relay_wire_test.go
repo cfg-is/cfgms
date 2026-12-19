@@ -58,9 +58,17 @@ type relayWireFx struct {
 
 func newRelayWireFx(t *testing.T, answers map[string]relayAnswer) *relayWireFx {
 	t.Helper()
+	return newRelayWireFxIn(t, answers, t.TempDir())
+}
+
+// newRelayWireFxIn is newRelayWireFx with the handler's ScriptHelperDir set to
+// helperDir (a test that runs the script as another account needs a base that
+// account can traverse).
+func newRelayWireFxIn(t *testing.T, answers map[string]relayAnswer, helperDir string) *relayWireFx {
+	t.Helper()
 	signer, verifier := newTestSignerVerifier(t)
 	key := sigTestRSAKey(t)
-	fx := &relayWireFx{t: t, signer: signer, key: key, answers: answers, helperDir: t.TempDir()}
+	fx := &relayWireFx{t: t, signer: signer, key: key, answers: answers, helperDir: helperDir}
 	h, err := New(&Config{
 		StewardID:       "steward-test",
 		ScriptHelperDir: fx.helperDir,
@@ -163,6 +171,12 @@ func (fx *relayWireFx) answerRelay(e *cpTypes.Event) {
 // details when the run did not complete.
 func (fx *relayWireFx) run(t *testing.T, shell, content, execID string) *cpTypes.Event {
 	t.Helper()
+	return fx.runWith(t, shell, content, execID, nil)
+}
+
+// runWith is run with extra command params (for example execution_context).
+func (fx *relayWireFx) runWith(t *testing.T, shell, content, execID string, extra map[string]interface{}) *cpTypes.Event {
+	t.Helper()
 	cmd := &cpTypes.Command{
 		ID:        "cmd-" + execID,
 		Type:      cpTypes.CommandExecuteScript,
@@ -180,6 +194,9 @@ func (fx *relayWireFx) run(t *testing.T, shell, content, execID string) *cpTypes
 			"signature_public_key": sigTestPubKeyPEM(fx.key),
 		},
 	}
+	for k, v := range extra {
+		cmd.Params[k] = v
+	}
 	sc, err := fx.wire(cmd)
 	require.NoError(t, err)
 	require.NoError(t, fx.h.HandleCommand(context.Background(), sc))
@@ -188,6 +205,33 @@ func (fx *relayWireFx) run(t *testing.T, shell, content, execID string) *cpTypes
 	completed := firstEventOfType(fx.snapshotEvents(), cpTypes.EventScriptCompleted)
 	require.NotNil(t, completed, "script run must complete; events:\n%s", fx.describeEvents())
 	return completed
+}
+
+// runAsync starts runWith in a goroutine. The channel always receives one
+// value: the completed event, or nil when the run failed the test (FailNow ends
+// the goroutine) so a waiter never blocks forever.
+func (fx *relayWireFx) runAsync(t *testing.T, shell, content, execID string, extra map[string]interface{}) <-chan *cpTypes.Event {
+	done := make(chan *cpTypes.Event, 1)
+	go func() {
+		var ev *cpTypes.Event
+		defer func() { done <- ev }()
+		ev = fx.runWith(t, shell, content, execID, extra)
+	}()
+	return done
+}
+
+// awaitRun waits for the event runAsync delivers and fails the test when the run
+// failed or took longer than limit.
+func awaitRun(t *testing.T, done <-chan *cpTypes.Event, limit time.Duration) *cpTypes.Event {
+	t.Helper()
+	select {
+	case ev := <-done:
+		require.NotNil(t, ev, "the script run failed before it completed")
+		return ev
+	case <-time.After(limit):
+		t.Fatalf("the script run did not complete within %s", limit)
+		return nil
+	}
 }
 
 func (fx *relayWireFx) snapshotEvents() []*cpTypes.Event {
