@@ -384,6 +384,34 @@ func TestNewSecretStore_SQLitePersistentPath_PassesGuard(t *testing.T) {
 	assert.Contains(t, err.Error(), "failed to create secret store")
 }
 
+// TestNewSecretStore_SQLiteModeMemoryDirectory_PassesGuard verifies that a
+// durable sqlite database file inside a directory named "mode=memory" passes the
+// ephemeral guard: the SQLite provider opens that path as a file
+// (sqlitefile.IsMemoryDSN), so the guard must not call it in memory.
+func TestNewSecretStore_SQLiteModeMemoryDirectory_PassesGuard(t *testing.T) {
+	persistentBase := persistentDirForGuardTest(t)
+	keyPath := setupKeyFileForGuardTest(t, t.TempDir())
+
+	t.Setenv("CFGMS_SECRETS_KEY_FILE", keyPath)
+	t.Setenv("CFGMS_SECRETS_REPO_PATH", filepath.Join(persistentBase, "secrets"))
+	t.Setenv("CFGMS_ALLOW_EPHEMERAL_SECRETS", "")
+
+	modeMemoryDir := filepath.Join(persistentBase, "mode=memory")
+	require.NoError(t, os.MkdirAll(modeMemoryDir, 0o700))
+
+	cfg := config.DefaultConfig()
+	cfg.Storage = &config.StorageConfig{
+		Provider:   "sqlite",
+		SQLitePath: filepath.Join(modeMemoryDir, "secrets.db"),
+	}
+
+	_, err := NewSecretStore(cfg)
+	require.Error(t, err, "the sqlite provider does not implement a config store")
+	assert.NotContains(t, err.Error(), "refusing ephemeral secret storage",
+		"a durable file in a directory named mode=memory must pass the ephemeral guard")
+	assert.Contains(t, err.Error(), "failed to create secret store")
+}
+
 // TestResolveSecretsBackend_HandsSQLitePathToBackend verifies that the guard and
 // the secrets backend read the same configuration: the map returned for the
 // sqlite provider carries the resolved "path" key the backend consumes, not the
@@ -440,6 +468,30 @@ func TestIsEphemeralSQLitePath(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.Equal(t, tc.want, isEphemeralSQLitePath(tc.path))
 		})
+	}
+}
+
+// TestIsEphemeralSQLitePath_ModeMemoryOutsideQueryIsDurable verifies that the
+// guard decides "in memory" with the SQLite provider's rule
+// (sqlitefile.IsMemoryDSN): the text "mode=memory" outside a "file:" query is a
+// directory name, not an in-memory database, while every in-memory form stays
+// ephemeral.
+func TestIsEphemeralSQLitePath_ModeMemoryOutsideQueryIsDurable(t *testing.T) {
+	dir := persistentDirForGuardTest(t)
+	durable := filepath.Join(dir, "mode=memory", "secrets.db")
+
+	assert.False(t, isEphemeralSQLitePath(durable),
+		"a file in a directory named mode=memory is durable")
+	assert.False(t, isEphemeralSQLitePath("file:"+durable),
+		"a file: URI whose path holds mode=memory outside the query is durable")
+
+	for _, inMemory := range []string{
+		":memory:",
+		"file::memory:",
+		"file::memory:?cache=shared",
+		"file:secrets?mode=memory&cache=shared",
+	} {
+		assert.True(t, isEphemeralSQLitePath(inMemory), "%q is in memory", inMemory)
 	}
 }
 
