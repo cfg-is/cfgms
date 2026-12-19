@@ -16,12 +16,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"io"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -461,7 +463,7 @@ func repairReasonAfterLoss(t *testing.T, srv *roServer, component, code string, 
 			}
 		case <-deadline:
 			t.Logf("heartbeat reasons received while waiting: %s", formatReceivedReasons(received))
-			t.Logf("all goroutine stacks at the deadline:\n%s", allGoroutineStacks())
+			t.Logf("link state at the deadline:\n%s", linkTimeoutReport(srv))
 			t.Fatalf("no heartbeat carried %s/%s", component, code)
 			return cpTypes.HealthReason{}
 		}
@@ -1056,4 +1058,152 @@ func TestRepairPaths_RootsDedupeAndDropShallowDirectories(t *testing.T) {
 	// temp directories are deeper than a direct child of the volume.
 	volRoot := filepath.VolumeName(base) + string(filepath.Separator)
 	assert.Empty(t, repairPaths{dataDir: volRoot, logDir: filepath.Join(volRoot, "steward-shallow")}.roots(), "never the top of a volume or a direct child of it")
+}
+
+// TestRepair_LinkOpenProbe opens and closes the report-only link many times
+// against a series of fresh test controllers, as the repair tests do. An open
+// that has not registered after linkProbeSlow is reported: the timeline of that
+// open on both sides and a summary of the goroutines taken while it was still
+// waiting. One that does not register within the 20 s waitConnected bound fails
+// at once. It is a diagnostic for the link open that sometimes never registers
+// on the Windows cmd/steward 4/4 leg. Its reports are compact and printed last,
+// so they survive a CI log that keeps only its tail.
+func TestRepair_LinkOpenProbe(t *testing.T) {
+	prevBudget := reportOnlyConnectBudget
+	reportOnlyConnectBudget = 10 * time.Second
+	t.Cleanup(func() { reportOnlyConnectBudget = prevBudget })
+
+	const servers, opensPerServer = 15, 20
+	deadline := time.Now().Add(150 * time.Second)
+	var opens []time.Duration
+	var slow []probeReport
+	for i := 0; i < servers && time.Now().Before(deadline); i++ {
+		t.Run(fmt.Sprintf("server-%02d", i), func(t *testing.T) {
+			f := newROFixture(t, trustSourceCompileBaked)
+			for j := 0; j < opensPerServer && time.Now().Before(deadline); j++ {
+				r := probeLinkOpen(t, f, fmt.Sprintf("server %d open %d", i, j))
+				opens = append(opens, r.took)
+				if r.text != "" {
+					slow = append(slow, r)
+				}
+			}
+		})
+		if t.Failed() {
+			return
+		}
+	}
+	require.NotEmpty(t, opens)
+	var longest, total time.Duration
+	for _, d := range opens {
+		total += d
+		longest = max(longest, d)
+	}
+	var slowTimes []string
+	for _, r := range slow[:min(len(slow), 20)] {
+		slowTimes = append(slowTimes, fmt.Sprintf("%s: %s", r.name, r.took.Round(time.Millisecond)))
+	}
+	t.Logf("link opens: %d, mean %s, longest %s; slower than %s: %d %v", len(opens), total/time.Duration(len(opens)), longest, linkProbeSlow, len(slow), slowTimes)
+	if len(slow) == 0 {
+		return
+	}
+	// The two slowest, the slowest last.
+	sort.Slice(slow, func(a, b int) bool { return slow[a].took < slow[b].took })
+	for _, r := range slow[max(0, len(slow)-2):] {
+		t.Log(r.text)
+	}
+	t.Errorf("%d link opens were slower than %s", len(slow), linkProbeSlow)
+}
+
+// linkProbeSlow is when the probe takes a report of an open still waiting.
+const linkProbeSlow = 5 * time.Second
+
+type probeReport struct {
+	name string
+	took time.Duration
+	text string
+}
+
+// probeLinkOpen opens the report-only link on f, waits until the controller has
+// registered it, closes it and waits until the controller has dropped it. The
+// link's context is cancelled after the close, so the host-facts collection the
+// open starts does not outlive it. The report's text is empty unless the open
+// was still waiting at linkProbeSlow.
+func probeLinkOpen(t *testing.T, f *roFixture, name string) probeReport {
+	t.Helper()
+	const bound = 20 * time.Second
+	ctx, cancelLink := context.WithCancel(context.Background())
+	defer cancelLink()
+	start := time.Now()
+	type opened struct {
+		tc  *client.TransportClient
+		err error
+		at  time.Duration
+	}
+	ch := make(chan opened, 1)
+	go func() {
+		tc, err := connectReportOnly(ctx, f.dir, trustSourceCompileBaked, logging.NewLogger("error"))
+		ch <- opened{tc, err, time.Since(start)}
+	}()
+	registered := func() bool { _, ok := f.srv.reg.Get(roStewardID); return ok }
+	var tc *client.TransportClient
+	var connectedAfter time.Duration
+	var waiting []string
+	slowAt := time.NewTimer(linkProbeSlow)
+	defer slowAt.Stop()
+	poll := time.NewTicker(20 * time.Millisecond)
+	defer poll.Stop()
+	timeout := time.NewTimer(bound)
+	defer timeout.Stop()
+	for tc == nil || !registered() {
+		select {
+		case r := <-ch:
+			if r.err != nil {
+				t.Log(probeOpenReport(f.srv, name, start, connectedAfter, waiting))
+				t.Fatalf("%s failed after %s: %v", name, r.at, r.err)
+			}
+			tc, connectedAfter = r.tc, r.at
+		case <-slowAt.C:
+			waiting = goroutineSummary(allGoroutineStacks())
+		case <-poll.C:
+		case <-timeout.C:
+			t.Log(probeOpenReport(f.srv, name, start, connectedAfter, goroutineSummary(allGoroutineStacks())))
+			t.Fatalf("%s did not register within %s", name, bound)
+		}
+	}
+	r := probeReport{name: name, took: time.Since(start)}
+	if waiting != nil {
+		r.text = probeOpenReport(f.srv, name, start, connectedAfter, waiting)
+	}
+
+	dctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, tc.Disconnect(dctx))
+	if !assert.Eventually(t, func() bool { return f.srv.reg.Count() == 0 }, bound, 20*time.Millisecond) {
+		t.Logf("link state:\n%s", linkTimeoutReport(f.srv))
+		t.Fatalf("%s: the controller still holds the link after it closed", name)
+	}
+	return r
+}
+
+// probeOpenReport is the compact report of one link open: when the client's
+// connect returned (0 while it had not), the server timeline and the gRPC log
+// from the start of the open, each offset from it, and the goroutine summary
+// taken while the open waited.
+func probeOpenReport(srv *roServer, name string, start time.Time, connectedAfter time.Duration, goroutines []string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "=== %s: started %s, connect returned after %s, registered: %v\n", name, start.Format("15:04:05.000"), connectedAfter, srv.reg.Count() > 0)
+	b.WriteString(linkStateSummary(srv))
+	b.WriteString("server timeline since the open:\n")
+	for _, l := range srv.trace.since(start) {
+		b.WriteString("  " + l + "\n")
+	}
+	b.WriteString("gRPC log since the open:\n")
+	for _, l := range grpcLogTail.since(start) {
+		b.WriteString("  " + l + "\n")
+	}
+	b.WriteString("goroutines while it waited:\n")
+	for _, l := range goroutines {
+		b.WriteString("  " + l + "\n")
+	}
+	return b.String()
 }
