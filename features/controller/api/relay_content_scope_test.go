@@ -42,9 +42,13 @@ const scopeScriptID = "probe"
 type sendSwitch struct {
 	recordingControlPlane
 	fail atomic.Bool
+	// attempts counts every SendCommand call, failed or not: the signal that the
+	// dispatcher got as far as sending.
+	attempts atomic.Int64
 }
 
 func (c *sendSwitch) SendCommand(ctx context.Context, cmd *cpTypes.SignedCommand) error {
+	defer c.attempts.Add(1)
 	if c.fail.Load() {
 		return errors.New("steward stream gone")
 	}
@@ -95,7 +99,8 @@ func newStepScopeChain(t *testing.T) *stepScopeChain {
 	c.runs = controllerrun.NewManager(store, c.queue)
 	srv.SetRunManager(c.runs, c.queue) // registers ContentAPIScope on the queue, as production does
 
-	c.d, err = dispatcher.New(&dispatcher.Config{Queue: c.queue, ControlPlane: c.cp, PollInterval: 24 * time.Hour, Logger: logging.NewNoopLogger()})
+	c.d, err = dispatcher.New(&dispatcher.Config{Queue: c.queue, ControlPlane: c.cp, PollInterval: 24 * time.Hour,
+		Logger: logging.NewLogger("debug")}) // real logger: a failure's output says why no grant was made
 	require.NoError(t, err)
 	c.d.SetGrantManager(c.runs)
 	c.d.SetRunOriginChecker(srv)
@@ -174,14 +179,23 @@ func (c *stepScopeChain) run(t *testing.T, vw *workflow.VersionedWorkflow) strin
 }
 
 // dispatch lets the dispatcher pick up the device's queued entry and waits until
-// it tried to send (sent or failed) by watching the device's queue state.
+// it attempted a send (sent or failed). The queue state alone is not that signal:
+// the dispatcher marks the entry dispatched at dequeue, before the origin check,
+// prepare, grant creation and send. A heartbeat that finds the device's slot still
+// held by the previous dispatch does nothing, so it is repeated until a send is
+// attempted.
 func (c *stepScopeChain) dispatch(t *testing.T, execID string) {
 	t.Helper()
-	c.d.OnHeartbeat(c.device)
+	before := c.cp.attempts.Load()
 	require.Eventually(t, func() bool {
-		state, err := c.queue.ActiveEntryState(c.device, execID)
-		return err == nil && state == script.QueueStateDispatched
-	}, 5*time.Second, 10*time.Millisecond, "the entry is dispatched")
+		if c.cp.attempts.Load() > before {
+			return true
+		}
+		if state, err := c.queue.ActiveEntryState(c.device, execID); err != nil || state != script.QueueStateDispatched {
+			c.d.OnHeartbeat(c.device)
+		}
+		return false
+	}, 5*time.Second, 10*time.Millisecond, "the dispatcher attempted to send the entry")
 }
 
 // lastScope is the required_api_scope of the last execute_script the chain sent. The

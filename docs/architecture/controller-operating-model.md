@@ -2161,13 +2161,14 @@ This means externally-managed resources get the same convergence loop as local r
 
 ### Event Hooks for Workflow-Managed Resources
 
-Workflow modules can register monitors using platform-native mechanisms:
+No inbound route delivers events to a workflow trigger yet: the controller has no webhook listener and no log or SIEM event feed that fires a trigger. An event trigger can be set up (API, `cfg`, web console) and its firing is tested in-process, but how an event reaches it is planned separately.
+
+Planned event sources, not yet delivered:
 
 - **Log ingestion** — consume audit logs from M365, Azure, AWS to detect changes in near-real-time
 - **Webhook receivers** — receive change notifications from cloud platforms
-- **Polling** — scheduled API checks for platforms without push notifications
 
-When a change is detected, it triggers a convergence check for that resource — the same pattern as a steward's file monitor detecting a local change.
+When delivery exists, a detected change would trigger a convergence check for that resource.
 
 ### Imperative Workflows
 
@@ -2175,7 +2176,7 @@ Not everything is desired state. The workflow engine also supports imperative op
 
 - **User provisioning** — onboard a new employee across M365, create mailbox, assign licenses
 - **Scheduled tasks** — recurring license reconciliation, report generation
-- **Event-driven automation** — respond to alerts, webhooks, or steward events
+- **Event-driven automation** (planned; no inbound route delivers events to a trigger yet) — respond to alerts, webhooks, or steward events
 
 These are authored as step sequences, not convergent cfgs. They execute once (or on schedule) and report results.
 
@@ -2245,7 +2246,7 @@ The workflow engine uses a node-based architecture where each integration is a p
 The workflow engine must support the following capabilities to fulfill its role as a serious automation platform:
 
 - **Authoring** — visual node-based workflow builder with draft/publish lifecycle
-- **Triggers** — webhook, schedule, event-driven, manual, and chained (workflow triggers workflow)
+- **Triggers** — schedule and manual runs fire today; an event trigger can be set up but no inbound route delivers events to it yet (planned separately); also chained (workflow triggers workflow)
 - **Execution** — per-node retry policies, error paths, partial rollback, real-time execution trace
 - **Data flow** — field mapping between service schemas, filtering, and transformation between nodes
 - **Credentials** — tenant-scoped secret injection, never exposed in workflow definitions or logs
@@ -2262,7 +2263,7 @@ The workflow engine must support the following capabilities to fulfill its role 
 | **Runs on** | Steward | Controller | Controller |
 | **Manages** | Local device resources | Cloud/SaaS resources | Any external operation |
 | **Model** | Desired state (Get/Set) | Desired state (Get/Set) | Imperative steps |
-| **Convergence** | Yes (scheduled + hooks) | Yes (scheduled + log/webhook hooks) | No (run once or on schedule) |
+| **Convergence** | Yes (scheduled + hooks) | Yes (scheduled; log/webhook hooks planned) | No (run once or on schedule) |
 | **Example** | Firewall rule | Conditional access policy | Onboard new employee |
 
 ## Identity and Authorization

@@ -925,7 +925,7 @@ Running a library script now is a trigger of a published one-step workflow. The 
 
 `cfg script run-workflow publish` does steps 1 to 4, and `cfg steward run-script` steps 1, 5 and 6; the web script run panel does both (see [Running a library script now](../administration/workflows.md#running-a-library-script-now)).
 
-**On a schedule or on an event.** A [trigger](#workflow-triggers) of `script-run-<id>` pinning the script version, with the run inputs as its `variables` (`{"targets": "...", "param_<name>": "..."}`), runs the script version at each fire with exactly those inputs; set-up refuses inputs the version does not take (`400` `inputs_invalid`), and no event datum sets a run input or the tenant. `cfg workflow trigger create --script` and Schedule / On event in the web script run panel set one up (see [On a schedule or on an event](../administration/workflows.md#on-a-schedule-or-on-an-event)).
+**On a schedule or on an event.** (No inbound route delivers events to an event trigger yet; only a schedule fires on its own.) A [trigger](#workflow-triggers) of `script-run-<id>` pinning the script version, with the run inputs as its `variables` (`{"targets": "...", "param_<name>": "..."}`), runs the script version at each fire with exactly those inputs; set-up refuses inputs the version does not take (`400` `inputs_invalid`), and no event datum sets a run input or the tenant. `cfg workflow trigger create --script` and Schedule / On event in the web script run panel set one up (see [On a schedule or on an event](../administration/workflows.md#on-a-schedule-or-on-an-event)).
 
 The step reads `targets` and the `param_<name>` values only from the run inputs admitted at start (a snapshot the execution keeps, also across an approval resume), never from the run's variables, which a step before it could set. A script step may read only inputs the workflow declares: a save (`POST`/`PUT /api/v1/workflows`) or start of a workflow whose script step names anything else in `target_input` or `parameter_inputs` is refused with `400` and `fields`.
 
@@ -3701,7 +3701,7 @@ Every decision writes a `workflow.approval_decided` audit event recording the pr
 
 ### Workflow Triggers
 
-Trigger endpoints manage scheduled and event-driven workflow execution. The `/triggers` subrouter is registered alongside `/workflows` when a `WorkflowHandler` is wired in via `SetWorkflowHandler()`. All routes inherit the API subrouter's authentication middleware. Trigger types: `schedule`, `webhook`, `siem`, `manual`.
+Trigger endpoints manage scheduled workflow execution and the set-up of event triggers. No inbound route delivers events to a trigger yet (there is no webhook listener and no log or SIEM event feed that fires a trigger); event delivery is planned separately, so a `webhook` or `siem` trigger can be created but nothing fires it today. The `/triggers` subrouter is registered alongside `/workflows` when a `WorkflowHandler` is wired in via `SetWorkflowHandler()`. All routes inherit the API subrouter's authentication middleware. Trigger types: `schedule`, `webhook`, `siem`, `manual`.
 
 **Permission and assurance (applies to every endpoint below):** creating and changing a
 trigger have their own permissions: `POST /api/v1/triggers` needs `trigger:create`, and
