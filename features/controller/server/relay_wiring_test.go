@@ -228,25 +228,37 @@ func relayWiringServesAGrant(t *testing.T, srv *Server) {
 	id := capWiringRegister(t, srv)
 	st := capWiringConnect(t, srv, id, grpcCP.New(grpcCP.ModeClient, grpcCP.WithStewardCapabilities(grpcCP.LocalCapabilities(id))))
 
-	// The dispatcher creates the run's grant (SetGrantManager) when it dispatches. The
-	// entry records its run's origin: the dispatcher sends it only when its origin
-	// check is wired (SetRunOriginChecker) and finds the origin live, and the grant
-	// carries the origin the relay checks on each call.
+	// The dispatcher sends the run's command. The entry records its run's origin: the
+	// dispatcher sends it only when its origin check is wired (SetRunOriginChecker)
+	// and finds the origin live. An unpinned entry decides no API scope, so the
+	// dispatcher makes it no grant.
+	//
+	// Why this test cannot have the dispatcher make the grant: a grant's scope comes
+	// from the stored permission lists of a pinned library script and workflow version,
+	// and the only writer of a list is the person route (PUT .../permissions) behind a
+	// presence ceremony; its record layout is private to features/controller/api, which
+	// owns a test seam for it (setScriptPerms, setWorkflowPerms). A test here would have
+	// to copy that layout. The dispatcher creating the grant from lists, with the real
+	// run manager, queue and relay handler, is proven in features/controller/api
+	// (TestStepRelayScope_*, TestRunAccessEnds_*) and features/controller/dispatcher
+	// (TestDispatcherScope_*). Here the controller's own run manager holds the run's
+	// grant, which its relay handler serves.
 	require.NoError(t, srv.executionQueue.QueueExecution(id, (&scriptmodule.QueuedExecution{
 		ExecutionID: relayWiringExecDispatch,
 		Shell:       scriptmodule.ShellBash,
 		Timeout:     time.Minute,
 		Metadata: map[string]interface{}{
 			"inline_script_content": "true",
-			"required_api_scope":    []string{"steward:list"},
 			"tenant_id":             capWiringTenant,
 		},
 	}).WithOrigin(relayWiringOrigin(t, srv))))
 	srv.jobDispatcher.OnHeartbeat(id)
 	require.Eventually(t, func() bool {
-		_, err := srv.runManager.LookupGrant(id, relayWiringExecDispatch)
-		return err == nil
-	}, capWiringWait, capWiringTick, "dispatching a run with a required API scope must create its grant (Dispatcher.SetGrantManager)")
+		return len(st.inbox.byType(controlplaneTypes.CommandExecuteScript)) > 0
+	}, capWiringWait, capWiringTick, "the dispatcher sends the run's command")
+	_, err := srv.runManager.LookupGrant(id, relayWiringExecDispatch)
+	require.ErrorIs(t, err, controllerrun.ErrGrantNotFound, "a run whose API scope is not decided gets no grant")
+	require.NoError(t, srv.runManager.CreateGrant(id, capWiringTenant, relayWiringExecDispatch, []string{"steward:list"}, time.Hour, relayWiringOrigin(t, srv)))
 
 	got := relayWiringCall(t, st, relayWiringExecDispatch, 1, "/api/v1/stewards")
 	assert.Equal(t, float64(200), got.params["status"], "a permitted read is served")

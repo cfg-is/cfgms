@@ -1643,6 +1643,14 @@ func minimalPrepared() *script.PreparedExecution {
 	}
 }
 
+// scopedPrepared is minimalPrepared with the API scope prepare decided at this
+// dispatch: only a decided scope becomes a relay grant.
+func scopedPrepared(scope ...string) *script.PreparedExecution {
+	p := minimalPrepared()
+	p.APIScope, p.APIScopeDecided = scope, true
+	return p
+}
+
 // newHardenDispatcher creates a Dispatcher wired to a real (non-nil) grant manager
 // so the tenant_id validation path in sendCommand is exercised.
 func newHardenDispatcher(t *testing.T, gm GrantManager) *Dispatcher {
@@ -1680,7 +1688,7 @@ func TestDispatcher_Harden_MissingTenantID_FailsClosed(t *testing.T) {
 		},
 	}
 
-	err := d.sendCommand(context.Background(), "device-1", exec, minimalPrepared())
+	err := d.sendCommand(context.Background(), "device-1", exec, scopedPrepared("steward:read-scripts"))
 	require.Error(t, err, "sendCommand must fail when tenant_id is missing from script metadata")
 	assert.Contains(t, err.Error(), "missing or invalid tenant_id")
 	assert.Empty(t, gm.createdGrants(), "CreateGrant must not be called when tenant_id is missing")
@@ -1705,7 +1713,7 @@ func TestDispatcher_Harden_WrongTypeTenantID_FailsClosed(t *testing.T) {
 		},
 	}
 
-	err := d.sendCommand(context.Background(), "device-1", exec, minimalPrepared())
+	err := d.sendCommand(context.Background(), "device-1", exec, scopedPrepared("steward:read-scripts"))
 	require.Error(t, err, "sendCommand must fail when tenant_id has wrong type")
 	assert.Contains(t, err.Error(), "missing or invalid tenant_id")
 	assert.Empty(t, gm.createdGrants(), "CreateGrant must not be called for wrong-typed tenant_id")
@@ -1735,7 +1743,7 @@ func TestDispatcher_Harden_ValidTenantID_CreatesGrant(t *testing.T) {
 	_, err := d.queue.DequeueForDevice("device-1")
 	require.NoError(t, err)
 
-	err = d.sendCommand(context.Background(), "device-1", exec, minimalPrepared())
+	err = d.sendCommand(context.Background(), "device-1", exec, scopedPrepared("steward:read-scripts"))
 	require.NoError(t, err, "sendCommand must succeed with a valid tenant_id")
 	grants := gm.createdGrants()
 	require.Len(t, grants, 1)

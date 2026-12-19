@@ -47,6 +47,11 @@ type accessFixture struct {
 	d      *dispatcher.Dispatcher
 	relay  *relayScopeEnv
 	seq    int
+	// library, vs and wf are the library script the runs' entries pin and the
+	// workflow version whose list, with the script's, gives them steward:list.
+	library *script.TenantScriptRepository
+	vs      *script.VersionedScript
+	wf      *script.ContentScopeWorkflow
 	// stepChecks counts the engine's origin checks: a test waits on it to know a
 	// step's check was made, never on a step's status.
 	stepChecks atomic.Int64
@@ -57,6 +62,26 @@ func newAccessFixture(t *testing.T) *accessFixture {
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, approvedVersion("1.0.0"))
 	a := &accessFixture{triggerFireFixture: f, dbPath: filepath.Join(t.TempDir(), "runs.db"), qstore: script.NewInMemoryQueueStore()}
+	cs := f.server.PrivilegeStore()
+	var err error
+	a.library, err = script.NewTenantScriptRepository(cs)
+	require.NoError(t, err)
+	_, err = a.library.Publish(context.Background(), tsMSPA, script.PublishInput{
+		Metadata: script.PublishMetadata{ID: "access-probe", Name: "access-probe", Version: "1.0.0",
+			Platform: []string{"linux"}, Shell: script.ShellBash},
+		Content: "#!/bin/bash\ncfgms_api GET /api/v1/stewards\n",
+	}, script.PublishOptions{BeforeStore: func(*script.VersionedScript) error { return nil }})
+	require.NoError(t, err)
+	a.vs, err = a.library.GetForTenant(tsMSPA, "access-probe", "1.0.0")
+	require.NoError(t, err)
+	setScriptPerms(t, cs, tsMSPA, a.vs, "steward:list")
+	sv, err := workflow.ParseSemanticVersion("1.0.0")
+	require.NoError(t, err)
+	vw := &workflow.VersionedWorkflow{Workflow: workflow.Workflow{Name: "access-wf"}, SemanticVersion: *sv}
+	setWorkflowPerms(t, cs, tsMSPA, vw, "steward:list")
+	hash, err := workflow.CanonicalWorkflowHash(vw)
+	require.NoError(t, err)
+	a.wf = &script.ContentScopeWorkflow{OwnerTenant: tsMSPA, ID: "access-wf", Version: "1.0.0", ContentHash: hash}
 	// The real check, counted.
 	f.engine.SetRunOriginCheck(func(ctx context.Context, origin business.RunOrigin, tenantID string) (string, error) {
 		defer a.stepChecks.Add(1)
@@ -78,7 +103,8 @@ func (a *accessFixture) start(t *testing.T) {
 	t.Cleanup(func() { _ = store.Close() })
 	require.NoError(t, store.Init(ctx))
 	a.store = store
-	a.queue = script.NewExecutionQueue(script.NewExecutionMonitor(), time.Hour, a.qstore, nil, time.Hour)
+	a.queue = script.NewExecutionQueue(script.NewExecutionMonitor(), time.Hour, a.qstore, a.library, time.Hour)
+	a.queue.SetAPIScopeLookup(a.server.ContentAPIScope)
 	t.Cleanup(a.queue.Stop)
 	a.runs = controllerrun.NewManager(store, a.queue)
 
@@ -136,17 +162,15 @@ func (a *accessFixture) queueRun(t *testing.T, device string, origin business.Ru
 	require.NoError(t, a.store.CreateJob(&controllerrun.JobRecord{JobID: r.jobID, RunID: runID, DeviceID: device,
 		ExecutionID: r.execID, Status: controllerrun.JobStatusPending, CreatedAt: now}))
 	qe := (&script.QueuedExecution{
-		ExecutionID: r.execID, Shell: script.ShellBash, Timeout: timeout,
+		ExecutionID: r.execID, ScriptID: "access-probe", ScriptRef: "access-probe", Shell: script.ShellBash, Timeout: timeout,
 		Parameters: map[string]string{"n": r.execID},
 		Metadata: map[string]interface{}{
-			"inline_script_content": "true",
-			"required_api_scope":    []string{"steward:list"},
-			"tenant_id":             tsMSPA,
-			"workflow_run_id":       runID,
-			"job_id":                r.jobID,
+			"tenant_id":       tsMSPA,
+			"workflow_run_id": runID,
+			"job_id":          r.jobID,
 		},
-	}).WithOrigin(origin)
-	require.NoError(t, a.queue.QueueExecution(device, qe))
+	}).WithPinStepScope(tsMSPA, "1.0.0", script.ScriptApprovalHash(tsMSPA, a.vs), a.wf).WithOrigin(origin)
+	require.NoError(t, a.queue.QueueStepExecution(script.NewStepCapability(), device, qe))
 	return r
 }
 

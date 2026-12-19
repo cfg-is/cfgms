@@ -5014,7 +5014,7 @@ components:
           type: object
           required: [kind, id]
           properties:
-            kind: {type: string, enum: [user, api_key, automation_grant, trigger]}
+            kind: {type: string, enum: [user, api_key, relay, automation_grant, trigger]}
             id: {type: string}
         authority: {type: string, enum: [caller, grant, owner]}
         version: {type: string, description: The semantic version that ran}
@@ -5060,7 +5060,7 @@ components:
           properties:
             kind:
               type: string
-              enum: [user, api_key]
+              enum: [user, api_key, relay]
             id: {type: string}
         started_at: {type: string, format: date-time}
         state:

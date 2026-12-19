@@ -309,3 +309,88 @@ func TestStepRelayScope_ReceivedWorkflowGetsTheBasicSet(t *testing.T) {
 	assert.ErrorIs(t, err, controllerrun.ErrGrantNotFound)
 	assert.Equal(t, http.StatusForbidden, c.relayCall(t, execID, "/api/v1/stewards"))
 }
+
+// storeN1Entry puts an entry as a controller before the upgrade stored it: pinned
+// to the script version, not a workflow step (no step scope, no workflow version).
+// meta carries the entry's scope keys.
+func (c *stepScopeChain) storeN1Entry(t *testing.T, id string, vs *script.VersionedScript, meta map[string]interface{}) {
+	t.Helper()
+	md := map[string]interface{}{
+		script.MetaPinOwnerTenant:  publishTenant,
+		script.MetaPinVersion:      vs.Metadata.Version.String(),
+		script.MetaPinApprovalHash: script.ScriptApprovalHash(publishTenant, vs),
+		"tenant_id":                publishTenant,
+	}
+	for k, v := range meta {
+		md[k] = v
+	}
+	now := time.Now()
+	require.NoError(t, c.qstore.Enqueue(&script.QueueEntry{
+		ExecutionID: id, DeviceID: c.device, TenantID: publishTenant, ScriptRef: scopeScriptID,
+		Shell: script.ShellBash, Timeout: time.Minute, QueuedAt: now, ExpiresAt: now.Add(time.Hour),
+		State: script.QueueStateQueued, ParamHash: id, Metadata: md,
+	}))
+}
+
+// A stored N-1 entry that is not a workflow step has no workflow version whose
+// list was checked: whatever the script version's list holds beyond the basic set,
+// its relay grant holds only the basic set (Epic #6900).
+func TestStoredNonStepEntryDispatch_BasicSetOnly(t *testing.T) {
+	require.Empty(t, ScriptBasicSet, "precondition: the basic set holds no API permission today")
+	for name, meta := range map[string]map[string]interface{}{
+		"script scope entry": {script.MetaPinAPIScope: "script"},
+		"WithPin entry naming the item": {
+			script.MetaPinAPIAccess: true,
+			"required_api_scope":    []interface{}{"steward:list"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newStepScopeChain(t)
+			vs, _ := c.publishStep(t)
+			setScriptPerms(t, c.cs, publishTenant, vs, "steward:list", "steward:read-scripts")
+			c.storeN1Entry(t, "n1-entry", vs, meta)
+			c.dispatch(t, "n1-entry")
+			require.Eventually(t, func() bool {
+				for _, cmd := range c.cp.SentCommands() {
+					if cmd.Command.Type == cpTypes.CommandExecuteScript {
+						return true
+					}
+				}
+				return false
+			}, 5*time.Second, 10*time.Millisecond, "the entry was sent")
+
+			assert.Nil(t, c.lastScope(t), "no scope: the steward starts no relay")
+			_, err := c.runs.LookupGrant(c.device, "n1-entry")
+			assert.ErrorIs(t, err, controllerrun.ErrGrantNotFound, "no relay grant holds the script list")
+			assert.Equal(t, http.StatusForbidden, c.relayCall(t, "n1-entry", "/api/v1/stewards"))
+		})
+	}
+}
+
+// A stored library entry with no pin (made by a controller between the relay's
+// introduction and the pinning of every entry) that names a required_api_scope gets
+// no scope at dispatch: the steward starts no relay and no grant is created.
+func TestStoredUnpinnedEntryDispatch_NoScopeNoGrant(t *testing.T) {
+	c := newStepScopeChain(t)
+	_, _ = c.publishStep(t)
+	now := time.Now()
+	require.NoError(t, c.qstore.Enqueue(&script.QueueEntry{
+		ExecutionID: "unpinned", DeviceID: c.device, TenantID: publishTenant, ScriptRef: scopeScriptID,
+		Shell: script.ShellBash, Timeout: time.Minute, QueuedAt: now, ExpiresAt: now.Add(time.Hour),
+		State: script.QueueStateQueued, ParamHash: "unpinned",
+		Metadata: map[string]interface{}{"tenant_id": publishTenant, "required_api_scope": []interface{}{"steward:list"}},
+	}))
+	c.dispatch(t, "unpinned")
+	require.Eventually(t, func() bool {
+		for _, cmd := range c.cp.SentCommands() {
+			if cmd.Command.Type == cpTypes.CommandExecuteScript {
+				return true
+			}
+		}
+		return false
+	}, 5*time.Second, 10*time.Millisecond, "the entry was sent")
+	assert.Nil(t, c.lastScope(t), "no scope: the steward starts no relay")
+	_, err := c.runs.LookupGrant(c.device, "unpinned")
+	assert.ErrorIs(t, err, controllerrun.ErrGrantNotFound)
+	assert.Equal(t, http.StatusForbidden, c.relayCall(t, "unpinned", "/api/v1/stewards"))
+}

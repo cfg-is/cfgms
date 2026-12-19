@@ -413,8 +413,6 @@ func deleteRun(t *testing.T, server *Server, principal *Principal, runID string)
 	return serveOnRoute(server, http.MethodDelete, "/api/v1/runs/{run_id}", "steward", "execute-scripts", http.HandlerFunc(server.handleDeleteRun), req)
 }
 
-// ---- [REQUIRED TEST] POST /api/v1/runs/script fan-out ----------------------
-
 // ---- [REQUIRED TEST] admin mTLS (empty-tenant) run dispatch (Issue #1990) ---
 
 // TestRunCommand_AdminMTLSEmptyTenant_NotUnauthorized proves the Issue #1990 fix:

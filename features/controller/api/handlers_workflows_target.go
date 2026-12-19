@@ -391,6 +391,15 @@ func (m manualRun) record(principal *Principal, checkedAt time.Time) workflow.Ru
 func manualRunOrigin(p *Principal, admitted string, checkedAt time.Time) *business.RunOrigin {
 	o := &business.RunOrigin{ID: p.ID, StartedAt: checkedAt.UTC()}
 	switch {
+	case p.Channel == AuthChannelRelay:
+		// A workflow a script starts through the relay is part of the run whose grant
+		// the script holds: it carries that run's origin (and its start), so it stops
+		// when the origin is revoked. A relay principal without one is an origin that
+		// is not known, which fails closed.
+		if p.RunOrigin == nil {
+			return &business.RunOrigin{Kind: business.RunOriginPerson}
+		}
+		return cloneRunOrigin(p.RunOrigin)
 	case p.Channel == AuthChannelAPIKey:
 		o.Kind = business.RunOriginAPIKey
 		if p.TenantID == "" {
@@ -404,12 +413,26 @@ func manualRunOrigin(p *Principal, admitted string, checkedAt time.Time) *busine
 	return o
 }
 
-// runInitiatorFor names the principal that starts a manual run: an API key, or else a
-// person (web, CLI or certificate session).
+// cloneRunOrigin returns a deep copy of o, nil for nil.
+func cloneRunOrigin(o *business.RunOrigin) *business.RunOrigin {
+	if o == nil {
+		return nil
+	}
+	c := *o
+	c.By = cloneRunOrigin(o.By)
+	return &c
+}
+
+// runInitiatorFor names the principal that starts a manual run: an API key, a script
+// run's call through the steward relay, or else a person (web, CLI or certificate
+// session).
 func runInitiatorFor(p *Principal) workflow.RunInitiator {
 	kind := workflow.RunInitiatorUser
-	if p.Channel == AuthChannelAPIKey {
+	switch p.Channel {
+	case AuthChannelAPIKey:
 		kind = workflow.RunInitiatorAPIKey
+	case AuthChannelRelay:
+		kind = workflow.RunInitiatorRelay
 	}
 	return workflow.RunInitiator{Kind: kind, ID: p.ID}
 }

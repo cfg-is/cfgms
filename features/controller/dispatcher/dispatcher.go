@@ -1309,12 +1309,14 @@ func BuildScriptCommandParams(exec *script.QueuedExecution, prepared *script.Pre
 
 // runAPIScope is the API scope of exec's relay grant at this dispatch: for a
 // pinned execution the scope prepare decided from the pinned content's permission
-// lists now; for an unpinned one the required_api_scope its Metadata names.
-func runAPIScope(exec *script.QueuedExecution, prepared *script.PreparedExecution) []string {
+// lists now. An execution whose scope prepare did not decide (no pin) gets none, so
+// the steward starts no relay: a required_api_scope an entry stored by an older
+// controller still carries in its Metadata is never a grant scope.
+func runAPIScope(_ *script.QueuedExecution, prepared *script.PreparedExecution) []string {
 	if prepared != nil && prepared.APIScopeDecided {
 		return prepared.APIScope
 	}
-	return extractMetaStringSlice(exec.Metadata, "required_api_scope")
+	return nil
 }
 
 // sendCommand builds and transmits a CommandExecuteScript via the control plane.

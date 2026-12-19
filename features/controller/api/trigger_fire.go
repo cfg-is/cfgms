@@ -152,6 +152,15 @@ type runStart struct {
 	// workflow:execute. Only a running direct script run names another
 	// (steward:execute-scripts), from its stored origin.
 	permission string
+	// underGrant is set by relayStart for a trigger's run now by a run that acts under a
+	// grant: the content must be approved for automation, as under a grant start.
+	underGrant bool
+}
+
+// actsUnderGrant reports whether the start runs under a grant: a grant start or a
+// trigger under grant authority (plan.grant), or a relay start held to the grant rule.
+func (st runStart) actsUnderGrant(plan *runStartPlan) bool {
+	return plan.grant != nil || st.underGrant
 }
 
 // personPermission is the permission a person's start needs in the run tenant.
@@ -202,6 +211,10 @@ type runStartPlan struct {
 // is nil before the targets are resolved and carries the targets and dropped tenants
 // after.
 func (s *Server) authorizeRunStart(ctx context.Context, start runStart) (*runStartPlan, *trigger.FireRefusal) {
+	start, refusal := s.relayStart(ctx, start)
+	if refusal != nil {
+		return nil, refusal
+	}
 	// A run-now caller who is not the owner is decided first, so a caller who may not
 	// trigger the run learns nothing about the trigger, its owner or its grant.
 	if refusal := s.runNowCallerRefusal(ctx, start); refusal != nil {
@@ -632,7 +645,7 @@ func (s *Server) runStartContent(ctx context.Context, start runStart, plan *runS
 			return fireRefused(trigger.FireReasonVersionNotVerified)
 		}
 	}
-	if plan.grant != nil {
+	if start.actsUnderGrant(plan) {
 		if refusal := s.approvedForAutomation(ctx, start.env, plan, vw, owner); refusal != nil {
 			return refusal
 		}
@@ -707,6 +720,10 @@ func runNowByOrigin(p *Principal, trig *trigger.Trigger) *business.RunOrigin {
 		return nil
 	}
 	if o := manualRunOrigin(p, "", time.Time{}); o != nil {
+		if p.Channel == AuthChannelRelay && o.By != nil {
+			// RunOriginLive checks one level of By: a nested origin is not known.
+			return &business.RunOrigin{Kind: business.RunOriginPerson}
+		}
 		return o
 	}
 	return &business.RunOrigin{Kind: business.RunOriginPerson}
@@ -1166,4 +1183,56 @@ func joinDropped(dropped []trigger.FireDroppedTenant) string {
 		out = append(out, logging.SanitizeLogValue(d.Tenant)+"="+logging.SanitizeLogValue(d.Reason))
 	}
 	return strings.Join(out, ",")
+}
+
+// relayGrantRef names the automation grant a run acts under.
+type relayGrantRef struct{ tenant, id string }
+
+// relayStart applies the grant rule to a start made through the steward relay (Epic
+// #6900): a run that acts under an automation grant (its origin is the grant, or a
+// trigger bound to a grant) may start only what a grant start may, so the start passes
+// the grant's checks: the grant usable and the run tenant in its reach, and the content
+// approved for automation there. A start by any other relay principal (a person's, a
+// key's or an unbound trigger's run) is the person start it was. The trigger is read
+// fresh; when that cannot be decided the start is refused.
+func (s *Server) relayStart(ctx context.Context, start runStart) (runStart, *trigger.FireRefusal) {
+	p := start.person
+	if p == nil || p.Channel != AuthChannelRelay || p.RunOrigin == nil || start.origin == runOriginGrant {
+		return start, nil
+	}
+	ref, under, refusal := s.relayGrantAuthority(ctx, *p.RunOrigin)
+	if refusal != nil || !under {
+		return start, refusal
+	}
+	if start.origin == runOriginPerson {
+		start.origin, start.grantTenant, start.grantID, start.person = runOriginGrant, ref.tenant, ref.id, nil
+		return start, nil
+	}
+	// A trigger's run now: the trigger's own checks stay, and the grant of the run that
+	// asks must be usable and the content approved for automation.
+	if _, refusal := s.readGrant(ctx, ref.tenant, ref.id, nil); refusal != nil {
+		return start, refusal
+	}
+	start.underGrant = true
+	return start, nil
+}
+
+// relayGrantAuthority is the grant the run of origin acts under, and whether it acts
+// under one at all: a grant origin names it; a trigger origin names the grant its
+// stored trigger is bound to. Anything else acts under no grant.
+func (s *Server) relayGrantAuthority(ctx context.Context, origin business.RunOrigin) (relayGrantRef, bool, *trigger.FireRefusal) {
+	switch origin.Kind {
+	case business.RunOriginGrant:
+		return relayGrantRef{tenant: origin.Tenant, id: origin.ID}, true, nil
+	case business.RunOriginTrigger:
+		trig, refusal := s.runningTrigger(ctx, origin)
+		if refusal != nil {
+			return relayGrantRef{}, false, refusal
+		}
+		if trig.EffectiveAuthorityKind() != trigger.AuthorityGrant {
+			return relayGrantRef{}, false, nil
+		}
+		return relayGrantRef{tenant: trig.Authority.GrantTenant, id: trig.Authority.GrantID}, true, nil
+	}
+	return relayGrantRef{}, false, nil
 }

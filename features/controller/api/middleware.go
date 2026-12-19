@@ -32,6 +32,7 @@ import (
 	secretsif "github.com/cfgis/cfgms/pkg/secrets/interfaces"
 	"github.com/cfgis/cfgms/pkg/session"
 	"github.com/cfgis/cfgms/pkg/session/dpop"
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
 // contextKey is a custom type for context keys to avoid collisions
@@ -140,6 +141,11 @@ type Principal struct {
 	LastProvenAt time.Time // time of last strong-factor proof; set by mTLS path (others: follow-on story)
 	Permissions  []string
 	TenantID     string
+	// RunOrigin is the origin of the run whose relay grant a relay principal serves,
+	// set only by the relay handler from the grant (a copy, never shared). A workflow
+	// the script starts through the relay carries it, so it stops when that origin
+	// is revoked. Nil for every other principal.
+	RunOrigin *business.RunOrigin
 	// CredentialKind is the durable kind of the API key behind this principal, copied
 	// from the key record by apiKeyPrincipal (Issue #6066). Empty for every other
 	// principal and for an ordinary key. Gate on isRolloutCredential, never on Permissions.

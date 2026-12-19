@@ -164,7 +164,9 @@ func (w *ContentScopeWorkflow) complete() bool {
 // APIScopeRequest is what an APIScopeLookup decides the API scope of: the pinned
 // script version Script held in ScriptOwner's library and, for a workflow script
 // step (Step true), the pinned workflow version Workflow. A step whose Workflow is
-// nil runs in a workflow version that names no permission list.
+// nil runs in a workflow version that names no permission list. A request that is
+// not a step (an entry stored by an older controller) has no workflow version
+// whose list was checked: the lookup gives it the script basic set only.
 type APIScopeRequest struct {
 	ScriptOwner string
 	Script      *VersionedScript
@@ -188,10 +190,11 @@ const (
 	// entry pinned before any scope key existed).
 	pinScopeNone pinScope = iota
 	// pinScopeQueued: WithPin. The required_api_scope its Metadata names when it
-	// is queued, narrowed at dispatch to what the script version's list allows.
+	// is queued, narrowed at dispatch to what the lookup decides for a request that
+	// is not a step (the script basic set only).
 	pinScopeQueued
-	// pinScopeScript: read from stored entries only; no constructor queues it. Decided at dispatch from the script
-	// version's list.
+	// pinScopeScript: read from stored entries only; no constructor queues it. Not a
+	// step: decided at dispatch as a request that is not a step (the script basic set only).
 	pinScopeScript
 	// pinScopeStep: WithPinStepScope. Decided at dispatch from the script version's
 	// list and the workflow version's list.
@@ -349,6 +352,9 @@ func hasReservedKey(m map[string]interface{}) bool {
 // copy keeps the pin and the guard, so a retry delivers the same library version
 // under the same guard checks. It drops the reserved Metadata keys, which
 // QueueExecution writes again, and the queue times, so the retry gets a new expiry.
+// Other Metadata is copied as stored, a required_api_scope included: the dispatcher
+// never takes a grant scope from it (an unpinned execution gets none), so a retry
+// of an old unpinned entry carries the key without effect.
 // The copy of an entry read back from the queue is the retry of a queued step:
 // QueueExecution queues it again even when it names a library script.
 func (e *QueuedExecution) RetryCopy(executionID string) *QueuedExecution {
@@ -649,11 +655,13 @@ func (q *ExecutionQueue) resolvePinned(scriptRef string, e *QueuedExecution) (*V
 // decideAPIScope returns the API scope the relay grant of the pinned execution e,
 // whose script resolved to vs, holds when it is dispatched now. It is never nil.
 //
-//   - the script scope (stored entries only) and WithPinStepScope: what the APIScopeLookup reads from
-//     the pinned content's permission lists now.
+//   - WithPinStepScope: what the APIScopeLookup reads from the pinned content's
+//     permission lists now.
+//   - the script scope (stored entries only): what the APIScopeLookup decides for a
+//     request that is not a step, the script basic set only.
 //   - WithPin: the required_api_scope named when it was queued, narrowed to what
-//     the APIScopeLookup reads from the script version's list now; none when it
-//     names none.
+//     the APIScopeLookup decides for a request that is not a step (the script basic
+//     set only); none when it names none.
 //   - A pin without API access: none, and a script that requires an API scope is
 //     refused (checkPinnedScope).
 func (q *ExecutionQueue) decideAPIScope(ctx context.Context, e *QueuedExecution, vs *VersionedScript) ([]string, error) {

@@ -22,6 +22,10 @@ const (
 	RunInitiatorAutomationGrant RunInitiatorKind = "automation_grant"
 	// RunInitiatorTrigger is a schedule or trigger; its ID is the trigger ID.
 	RunInitiatorTrigger RunInitiatorKind = "trigger"
+	// RunInitiatorRelay is a script run's call through the steward relay; its ID is the
+	// relay principal (relay:<steward>:<execution>). The run acts with the script run's
+	// content permissions, never as a person.
+	RunInitiatorRelay RunInitiatorKind = "relay"
 )
 
 // RunAuthority names whose permissions an execution acts with.
