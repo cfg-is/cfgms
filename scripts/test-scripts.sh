@@ -490,6 +490,8 @@ test_executable_permissions() {
         "scripts/check-gosec-load-length.sh"
         "scripts/check-gosec-load-length_test.sh"
         "scripts/run-gosec.sh"
+        "scripts/validator-docker-tier.sh"
+        "scripts/validator-docker-tier_test.sh"
     )
 
     for script in "${critical_scripts[@]}"; do
@@ -1109,6 +1111,49 @@ test_check_migration_prefixes() {
         log_pass "check-migration-prefixes_test.sh: All fixture tests passed"
     else
         log_fail "check-migration-prefixes_test.sh: Fixture tests failed (exit $rc)"
+        sed 's/^/    /' "$out_file" >&2
+    fi
+    rm -f "$out_file"
+}
+
+# Fixture suite for scripts/validator-docker-tier.sh — the body of
+# `make test-validator-docker` (the four Docker suites under Docker or podman).
+# Delegates to scripts/validator-docker-tier_test.sh, which uses a fake make on
+# PATH and needs no container engine.
+test_validator_docker_tier() {
+    log_test "Testing validator-docker-tier.sh..."
+
+    local gate_script="scripts/validator-docker-tier.sh"
+    local test_script="scripts/validator-docker-tier_test.sh"
+
+    if [[ ! -f "$gate_script" ]]; then
+        log_fail "validator-docker-tier.sh: Not found"
+        return
+    fi
+
+    if [[ ! -x "$gate_script" ]]; then
+        log_fail "validator-docker-tier.sh: Not executable (chmod +x needed)"
+        return
+    fi
+
+    if [[ ! -f "$test_script" ]]; then
+        log_fail "validator-docker-tier_test.sh: Not found"
+        return
+    fi
+
+    if [[ ! -x "$test_script" ]]; then
+        log_fail "validator-docker-tier_test.sh: Not executable (chmod +x needed)"
+        return
+    fi
+
+    local out_file rc=0
+    out_file=$(mktemp)
+    bash "$test_script" >"$out_file" 2>&1 || rc=$?
+
+    if [[ $rc -eq 0 ]]; then
+        log_pass "validator-docker-tier_test.sh: All tests passed"
+    else
+        log_fail "validator-docker-tier_test.sh: Tests failed (exit $rc)"
         sed 's/^/    /' "$out_file" >&2
     fi
     rm -f "$out_file"
@@ -6298,6 +6343,7 @@ DISPATCH_TABLE=(
     "test_validator_gate_makefile_contract:core"
     "test_compose_podman_rules:core"
     "test_compose_podman_make_calls:core"
+    "test_validator_docker_tier:core"
     "test_go_group_rest_propagates_early_failure:core"
     "test_all_modules_covers_module_yaml_tree:core"
     "test_api_shard_aggregation_fails_closed:core"

@@ -3298,6 +3298,33 @@ test-e2e-compat:
 	@echo ""
 	@echo "✅ STEWARD COMPAT E2E PASSED"
 
+# Validator Docker tier — one command for the four Docker suites GitHub CI runs:
+#   controller_integration  Controller Integration Tests (Linux), production-gates.yml
+#   postgres                Postgres Integration + N / N-1 schema compat, cross-platform-build.yml
+#   fleet                   fleet-e2e-tests (test-e2e-fleet), fleet-e2e.yml
+#   compat                  steward-compat-e2e (test-e2e-compat), steward-compat-e2e.yml
+# Runs them in sequence, cleans up after each, prints one PASS/FAIL line per
+# suite and fails if any suite failed. CFGMS_DOCKER_TIER_SUITES (default
+# "controller_integration postgres fleet compat") limits which suites run;
+# CFGMS_TEST_CONTAINER_ENGINE=podman runs them under rootless podman. The compat
+# suite needs the support floor tag in the clone (git fetch --tags).
+# Logic and tests: scripts/validator-docker-tier.sh, scripts/validator-docker-tier_test.sh.
+.PHONY: test-validator-docker test-validator-docker-controller-integration test-validator-docker-postgres test-validator-docker-fleet test-validator-docker-compat
+test-validator-docker:  ## Run the four Docker test suites (Docker or rootless podman)
+	@./scripts/validator-docker-tier.sh
+
+test-validator-docker-controller-integration:
+	@./scripts/validator-docker-tier.sh suite controller_integration
+
+test-validator-docker-postgres:
+	@./scripts/validator-docker-tier.sh suite postgres
+
+test-validator-docker-fleet:
+	@./scripts/validator-docker-tier.sh suite fleet
+
+test-validator-docker-compat:
+	@./scripts/validator-docker-tier.sh suite compat
+
 # Story completion validation - comprehensive validation for /story-complete
 # Story #315: Now matches ALL CI required checks (100% parity except Windows/macOS native builds)
 # Includes all commit validation PLUS CI integration tests and E2E testing
@@ -3387,14 +3414,12 @@ test-agent-complete: test-commit test-fast test-production-critical build-cross-
 	@echo "- ✅ Linux install.sh tests passed (test-install-sh)"
 	@echo "- ✅ TestE2EScenarios passed in-process (test-e2e-nodocker)"
 	@echo ""
-	@echo "⏩ Deferred to CI (requires Docker daemon):"
-	@echo "   - test-integration-docker (storage/controller Docker tests)"
-	@echo "   - Docker E2E suites (test-e2e-fast: transport + controller over the compose stack)"
+	@echo "🐳 Not run by this target — the Docker tier is its own command (Docker or rootless podman):"
+	@echo "   - make test-validator-docker (controller integration, Postgres + schema compat, fleet E2E, steward compat E2E)"
+	@echo "   Report the Docker tier as not run unless test-validator-docker ran and passed."
 	@echo ""
 	@echo "ℹ️  Acceptable CI-only gaps:"
 	@echo "   - Native Windows/macOS test runs (requires Windows/macOS runners)"
-	@echo "   - Docker integration tests (requires Docker-in-Docker)"
-	@echo "   - Docker E2E tests (requires Docker-in-Docker)"
 	@echo ""
 	@echo "🎯 Agent container validated (~95% of test-complete coverage)"
 
