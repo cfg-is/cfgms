@@ -139,6 +139,17 @@ func fileName(dsnOrPath string) string {
 	return name
 }
 
+// FilePath returns the file-system path of the database file that SQLite opens
+// for dsnOrPath, cleaned: the name without a "file:" (and then "//") prefix and
+// without the query. For a bare path that is the text before the first "?".
+// Prepare creates the file at this path; callers that check where the file
+// will live (a directory's existence or write access) use it so that they check
+// the same file. It is meaningful only for a DSN that IsMemoryDSN reports as a
+// file.
+func FilePath(dsnOrPath string) string {
+	return filepath.Clean(fileName(dsnOrPath))
+}
+
 // Prepare pre-creates the database file owner-only (0600) so that SQLite, which
 // gives the -wal and -shm side files the main file's mode, never creates any of
 // them world-readable. An existing file is left untouched. In-memory targets
@@ -151,7 +162,7 @@ func Prepare(dsnOrPath string) error {
 	if IsMemoryDSN(dsnOrPath) {
 		return nil
 	}
-	path := filepath.Clean(fileName(dsnOrPath))
+	path := FilePath(dsnOrPath)
 	// #nosec G304 -- operator-configured database path (storage config/DSN); same target sql.Open opens next
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {

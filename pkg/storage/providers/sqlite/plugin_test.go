@@ -471,6 +471,65 @@ func TestAvailable_BarePathQueryChecksFileDirectory(t *testing.T) {
 	}
 }
 
+// TestAvailable_FileURIChecksFileDirectory verifies that Available checks a
+// "file:" URI path at the directory of the file SQLite opens, the name after
+// "file:" and before the query, not at a directory that keeps the "file:"
+// prefix. A directory named "mode=memory" does not make the URI in memory: the
+// provider is available, and a store opened on the same path creates the file
+// there. A missing directory in "file:" form is still not available.
+func TestAvailable_FileURIChecksFileDirectory(t *testing.T) {
+	for name, query := range map[string]string{
+		"no query":     "",
+		"cache=shared": "?cache=shared",
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "mode=memory")
+			require.NoError(t, os.Mkdir(dir, 0o700))
+			file := filepath.Join(dir, "x.db")
+			uri := "file:" + filepath.ToSlash(file) + query
+
+			avail, err := sqlite.NewSQLiteProvider(uri).Available()
+			require.NoError(t, err)
+			assert.True(t, avail, "the file's directory exists and is writable")
+
+			store, err := sqlite.NewSQLiteProvider(uri).CreateTenantStore(map[string]interface{}{"path": uri})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = store.Close() })
+			info, err := os.Stat(file)
+			require.NoError(t, err, "Available checked the directory the store creates its file in")
+			assert.True(t, info.Mode().IsRegular())
+
+			missing := "file:" + filepath.ToSlash(filepath.Join(dir, "missing", "x.db")) + query
+			avail, err = sqlite.NewSQLiteProvider(missing).Available()
+			assert.Error(t, err)
+			assert.False(t, avail, "the file's directory does not exist")
+		})
+	}
+}
+
+// TestAvailable_TrailingSeparatorDottedDirectoryIsTheDirectory verifies that
+// a path ending in a separator names a directory even when its last element
+// has a dot ("store.d/"): Available checks that directory, not its parent, in
+// bare and "file:" form.
+func TestAvailable_TrailingSeparatorDottedDirectoryIsTheDirectory(t *testing.T) {
+	for name, prefix := range map[string]string{"bare": "", "file URI": "file:"} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			dir := filepath.Join(root, "store.d")
+			path := func() string { return prefix + filepath.ToSlash(dir) + "/" }
+
+			avail, err := sqlite.NewSQLiteProvider(path()).Available()
+			assert.Error(t, err)
+			assert.False(t, avail, "the directory is missing, though its parent exists")
+
+			require.NoError(t, os.Mkdir(dir, 0o700))
+			avail, err = sqlite.NewSQLiteProvider(path()).Available()
+			require.NoError(t, err)
+			assert.True(t, avail, "the directory exists and is writable")
+		})
+	}
+}
+
 // TestSQLiteProvider_ClusterCapable_False verifies SQLite is not cluster-capable.
 func TestSQLiteProvider_ClusterCapable_False(t *testing.T) {
 	p, err := interfaces.GetStorageProvider("sqlite")

@@ -96,8 +96,10 @@ func (p *SQLiteProvider) ClusterCapable() bool { return false }
 // "file:x?mode=memory"). sqlitefile.IsMemoryDSN decides, the same rule openDB
 // uses. Every other path is a file path, including one that holds the text
 // "mode=memory" elsewhere (a directory name, a bare path's query): its directory
-// must exist and be writable. For a bare path that is the directory of the name
-// before its first "?", the file openDB opens. For a non-existent path it
+// must exist and be writable. That directory is the one of
+// sqlitefile.FilePath(basePath), the file openDB opens and sqlitefile.Prepare
+// creates: for a bare path the name before its first "?", for a "file:" URI the
+// name after the prefix and before the query. For a non-existent path it
 // returns false.
 func (p *SQLiteProvider) Available() (bool, error) {
 	if p.basePath == "" {
@@ -109,13 +111,16 @@ func (p *SQLiteProvider) Available() (bool, error) {
 		return true, nil
 	}
 
-	// A bare path's query is not part of the file name (see splitBarePath).
-	name := p.basePath
-	if !strings.HasPrefix(name, "file:") {
-		name, _ = splitBarePath(name)
-	}
+	// The file SQLite opens: without a "file:" prefix and without the query
+	// (for a bare path, the name before the first "?", see splitBarePath).
+	name := sqlitefile.FilePath(p.basePath)
+	// FilePath is cleaned, which drops a trailing separator; a name that ends
+	// in one (before any query) is a directory whatever its last element's
+	// extension, as in "/var/lib/cfgms.d/".
+	beforeQuery, _, _ := strings.Cut(p.basePath, "?")
+	namesDir := strings.HasSuffix(beforeQuery, "/") || strings.HasSuffix(beforeQuery, string(filepath.Separator))
 	dir := name
-	if ext := filepath.Ext(name); ext != "" {
+	if ext := filepath.Ext(name); ext != "" && !namesDir {
 		// basePath looks like a file path — check its parent directory
 		dir = filepath.Dir(name)
 	}
@@ -243,8 +248,8 @@ func openDB(path string) (*sql.DB, error) {
 // name's query, and sqlitefile.IsMemoryDSN calls a bare path a file whatever its
 // query holds, so they are dropped. The kept params come before openDB's own
 // pragmas, as they do in a "file:" URI path's DSN. openDB opens name with
-// driverParams and Available checks name's directory, so both act on the file
-// SQLite opens.
+// driverParams and Available checks the directory of the same name (through
+// sqlitefile.FilePath), so both act on the file SQLite opens.
 func splitBarePath(path string) (name string, driverParams []string) {
 	name, query, _ := strings.Cut(path, "?")
 	for _, param := range strings.Split(query, "&") {
