@@ -66,6 +66,7 @@ import (
 	blob "github.com/cfgis/cfgms/pkg/storage/interfaces/blob"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
+	"github.com/cfgis/cfgms/pkg/storage/sqlitefile"
 	"github.com/cfgis/cfgms/pkg/transport/registry"
 )
 
@@ -3349,10 +3350,12 @@ func isDatabaseDSNEphemeral(dsn string) bool {
 }
 
 // isEphemeralSQLitePath returns true when a SQLite database path resolves to a
-// database that does not survive a restart: an in-memory database (":memory:"
-// or any "mode=memory" DSN) or a file under a directory wiped on reboot.
+// database that does not survive a restart: an in-memory database, decided by
+// sqlitefile.IsMemoryDSN (the rule the SQLite provider opens the path by, so the
+// guard and the backend cannot disagree), or a file under a directory wiped on
+// reboot.
 func isEphemeralSQLitePath(path string) bool {
-	if path == ":memory:" || strings.Contains(path, "mode=memory") {
+	if sqlitefile.IsMemoryDSN(path) {
 		return true
 	}
 	if strings.HasPrefix(path, "file:") {
