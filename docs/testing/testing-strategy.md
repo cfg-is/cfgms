@@ -11,7 +11,7 @@ composition, not a copied duration or “equivalent go test” table.
 | Run the repository aggregate | `make test` (Go groups and script checks; not just `go test -short ./...`) |
 | Validate a commit | `make test-commit`; inspect its prerequisites in Makefile |
 | Complete an interactive story | `make test-complete` and the story-complete review process |
-| Complete in the agent environment | `make test-agent-complete`; explicitly identify Docker-dependent checks deferred to CI |
+| Complete in the agent environment | `make test-agent-complete`; it does not run the Docker tier, which is its own command, `make test-validator-docker` (Docker or rootless podman); report the Docker tier as not run unless that command ran and passed |
 | Exercise real controller/steward traffic | [E2E guide](e2e-testing-guide.md), focused transport/fleet suites |
 | Validate native Windows/macOS behavior | Native platform suites/jobs and the affected module tests |
 | Prepare a release | [Release validation](release-validation-checklist.md) |
