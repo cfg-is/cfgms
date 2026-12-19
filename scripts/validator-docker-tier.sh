@@ -14,14 +14,28 @@
 #   CFGMS_TEST_CONTAINER_ENGINE  "podman" or empty/unset (docker); anything else exits 2
 #   CFGMS_DOCKER_TIER_SUITES     whitespace separated suite names to run, in order
 #                                (default: all four)
+#   DOCKER_HOST                  docker: left alone (never set or unset here).
+#                                podman: optional, must be unix://<absolute path
+#                                without ':'> naming the podman API socket; any
+#                                other value exits 2. Unset, the socket is
+#                                $XDG_RUNTIME_DIR/podman/podman.sock (what stock
+#                                rootless podman listens on); XDG_RUNTIME_DIR must
+#                                then be set (else exit 2). The socket must exist
+#                                (else exit 1; run: systemctl --user start
+#                                podman.socket). Under podman the script exports
+#                                DOCKER_HOST=unix://<socket> so the `docker compose`
+#                                calls in the Make targets reach podman, and mounts
+#                                the socket into the test runner.
 #
-# Exit codes: 0 all passed, 1 a suite or a cleanup failed, 2 usage error.
+# Exit codes: 0 all passed, 1 a suite or a cleanup failed or the podman socket
+# is missing, 2 usage or configuration error.
 
 set -euo pipefail
 
 VALID_SUITES=(controller_integration postgres fleet compat)
 ENGINE="docker"
 RUNNER_CMD=()
+PODMAN_SOCK=""
 
 die_usage() {
     echo "validator-docker-tier: $*" >&2
@@ -119,10 +133,55 @@ prepull_base_images() {
     done <<<"$refs"
 }
 
-# runner_run_command <engine> <repo_dir> <docker_gid> fills RUNNER_CMD with the
-# run command up to and including the image name.
+# podman_socket_path prints the podman API socket path to use. Returns 2 for a
+# DOCKER_HOST that is not unix://<absolute path without ':'> (the path is used
+# in a -v src:dst mount) or an unset XDG_RUNTIME_DIR when DOCKER_HOST is unset,
+# and 1 when the chosen path is not a socket.
+podman_socket_path() {
+    local sock
+    if [[ -n "${DOCKER_HOST:-}" ]]; then
+        sock="${DOCKER_HOST#unix://}"
+        if [[ "$DOCKER_HOST" != unix://* || "$sock" != /* || "$sock" == *:* ]]; then
+            echo "DOCKER_HOST '$DOCKER_HOST' is not usable under podman; it must be unix://<absolute path without ':'>" >&2
+            return 2
+        fi
+    else
+        if [[ -z "${XDG_RUNTIME_DIR:-}" ]]; then
+            echo "XDG_RUNTIME_DIR is not set; rootless podman needs it for the API socket" >&2
+            return 2
+        fi
+        sock="$XDG_RUNTIME_DIR/podman/podman.sock"
+    fi
+    if [[ ! -S "$sock" ]]; then
+        echo "podman API socket not found at '$sock'; run: systemctl --user start podman.socket" >&2
+        return 1
+    fi
+    printf '%s\n' "$sock"
+}
+
+# use_engine points the docker CLI at podman when ENGINE=podman: it resolves the
+# socket (exit code of podman_socket_path on failure: 2 config, 1 missing
+# socket), records it in PODMAN_SOCK and exports DOCKER_HOST. Under docker it
+# changes nothing. Safe to call twice.
+use_engine() {
+    if [[ "$ENGINE" != "podman" ]]; then
+        return 0
+    fi
+    local sock rc=0
+    sock="$(podman_socket_path)" || rc=$?
+    if [[ $rc -ne 0 ]]; then
+        exit "$rc"
+    fi
+    PODMAN_SOCK="$sock"
+    export DOCKER_HOST="unix://$sock"
+}
+
+# runner_run_command <engine> <repo_dir> <docker_gid> [podman_socket] fills
+# RUNNER_CMD with the run command up to and including the image name. Under
+# podman the socket (default PODMAN_SOCK) is mounted at /var/run/docker.sock and
+# the gid is unused.
 runner_run_command() {
-    local engine="$1" repo="$2" gid="$3"
+    local engine="$1" repo="$2" gid="$3" sock="${4:-${PODMAN_SOCK:-}}"
     case "$engine" in
         docker)
             RUNNER_CMD=(docker run --rm --network cfgms-test --group-add "$gid"
@@ -131,14 +190,17 @@ runner_run_command() {
                 cfgms-test-runner)
             ;;
         podman)
-            if [[ -z "${XDG_RUNTIME_DIR:-}" ]]; then
-                echo "XDG_RUNTIME_DIR is not set; rootless podman needs it for the API socket" >&2
+            if [[ -z "$sock" ]]; then
+                echo "no podman socket path for the runner mount" >&2
                 return 2
             fi
-            RUNNER_CMD=(podman run --rm --userns=keep-id:uid=1001,gid=1001
-                --network cfgms-test
-                -v "$repo:$repo" -v "$XDG_RUNTIME_DIR/podman.sock:/var/run/docker.sock"
-                -w "$repo" -e CFGMS_TEST_INTEGRATION=1 -e GITHUB_ACTIONS=true)
+            # label=disable: on an SELinux host a confined container may not
+            # connect to the user's API socket or read the repo mount.
+            RUNNER_CMD=(podman run --rm "--userns=keep-id:uid=1001,gid=1001"
+                --security-opt label=disable --network cfgms-test
+                -v "$repo:$repo" -v "$sock:/var/run/docker.sock"
+                -w "$repo" -e CFGMS_TEST_INTEGRATION=1 -e GITHUB_ACTIONS=true
+                -e CFGMS_TEST_CONTAINER_ENGINE=podman)
             # podman has no BuildKit; pass the caller's setting through only when set.
             if [[ -n "${DOCKER_BUILDKIT:-}" ]]; then
                 RUNNER_CMD+=(-e "DOCKER_BUILDKIT=$DOCKER_BUILDKIT")
@@ -180,19 +242,9 @@ suite_controller_integration_infra() {
     make --no-print-directory test-transport-setup
 }
 
-check_podman_socket() {
-    local sock="${XDG_RUNTIME_DIR:-}/podman.sock"
-    if [[ -z "${XDG_RUNTIME_DIR:-}" || ! -S "$sock" ]]; then
-        echo "podman API socket not found at '$sock'; run: systemctl --user start podman.socket" >&2
-        return 1
-    fi
-}
-
 suite_controller_integration() {
-    # A missing podman socket fails before the slow setup steps.
-    if [[ "$ENGINE" == "podman" ]]; then
-        check_podman_socket
-    fi
+    # use_engine (called before the suite body) already failed on a missing
+    # podman socket, before any slow setup step.
     suite_controller_integration_infra
     step "controller_integration: pre-pull base images ($ENGINE)"
     prepull_base_images
@@ -303,6 +355,7 @@ orchestrate() {
     local suites
     read -r -a suites <<<"${CFGMS_DOCKER_TIER_SUITES:-${VALID_SUITES[*]}}"
     validate_suites "${suites[@]+"${suites[@]}"}"
+    use_engine
 
     # One summary line per suite. A failed cleanup fails the suite it followed:
     # what it leaves behind can break the next suite.
@@ -343,6 +396,7 @@ main() {
         suite)
             [[ $# -eq 2 ]] || die_usage "usage: $0 suite <name>"
             is_valid_suite "$2" || die_usage "unknown suite '$2' (valid: ${VALID_SUITES[*]})"
+            use_engine
             run_suite "$2"
             ;;
         *) die_usage "usage: $0 [suite <name>]" ;;
