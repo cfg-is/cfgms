@@ -3412,11 +3412,13 @@ func initializeWorkflowHandler(
 }
 
 // workflowEngineAdapter implements trigger.WorkflowTrigger. Every fire — the cron
-// scheduler, a webhook, the SIEM processor and the run-now route — goes through
-// trigger.Firer: the fire-time check (authorizer), then the pinned version started in
-// each target tenant on the owner's authority, then the outcome recorded on the trigger
-// (recorder) and audited (auditor). The run's tenant comes only from the check's plan,
-// never from the event payload or the trigger's variables.
+// scheduler, run now and in-process event processing — goes through trigger.Firer: the
+// fire-time check (authorizer), then the pinned version started in each target tenant,
+// then the outcome recorded on the trigger (recorder) and audited (auditor). The
+// controller opens no inbound event route. A run's permissions come from its content
+// version's declared list; the trigger decides only who may start which version where.
+// The run's tenant comes only from the check's plan, never from the event payload or
+// the trigger's variables.
 type workflowEngineAdapter struct {
 	engine     *workflow.Engine
 	authorizer workflowtrigger.FireAuthorizer

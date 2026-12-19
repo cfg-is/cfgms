@@ -3,19 +3,13 @@
 package trigger
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -25,29 +19,23 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/cfgis/cfgms/features/workflow"
-	"github.com/cfgis/cfgms/pkg/logging"
-	_ "github.com/cfgis/cfgms/pkg/logging/providers/file" // registers the "file" provider used by TestHTTPWebhookHandler_SanitizesRemoteAddrAndUserAgentInLogFile
 )
 
 func TestHTTPWebhookHandler_NewHTTPWebhookHandler(t *testing.T) {
 	mockTriggerManager := &MockTriggerManager{}
 	mockWorkflowTrigger := &MockWorkflowTrigger{}
 
-	handler := NewHTTPWebhookHandler(mockTriggerManager, mockWorkflowTrigger, "localhost", 8080)
+	handler := NewHTTPWebhookHandler(mockTriggerManager, mockWorkflowTrigger)
 
 	assert.NotNil(t, handler)
-	assert.Equal(t, "localhost", handler.address)
-	assert.Equal(t, 8080, handler.port)
-	assert.NotNil(t, handler.router)
 	assert.NotNil(t, handler.webhooks)
-	assert.NotNil(t, handler.rateLimiters)
 	assert.False(t, handler.running)
 }
 
 func TestHTTPWebhookHandler_RegisterWebhook(t *testing.T) {
 	mockTriggerManager := &MockTriggerManager{}
 	mockWorkflowTrigger := &MockWorkflowTrigger{}
-	handler := NewHTTPWebhookHandler(mockTriggerManager, mockWorkflowTrigger, "localhost", 8080)
+	handler := NewHTTPWebhookHandler(mockTriggerManager, mockWorkflowTrigger)
 
 	tests := []struct {
 		name        string
@@ -120,9 +108,6 @@ func TestHTTPWebhookHandler_RegisterWebhook(t *testing.T) {
 			} else {
 				assert.NoError(t, err)
 				assert.Contains(t, handler.webhooks, tt.trigger.ID)
-				if tt.trigger.Webhook.RateLimit != nil {
-					assert.Contains(t, handler.rateLimiters, tt.trigger.ID)
-				}
 			}
 		})
 	}
@@ -131,7 +116,7 @@ func TestHTTPWebhookHandler_RegisterWebhook(t *testing.T) {
 func TestHTTPWebhookHandler_UnregisterWebhook(t *testing.T) {
 	mockTriggerManager := &MockTriggerManager{}
 	mockWorkflowTrigger := &MockWorkflowTrigger{}
-	handler := NewHTTPWebhookHandler(mockTriggerManager, mockWorkflowTrigger, "localhost", 8080)
+	handler := NewHTTPWebhookHandler(mockTriggerManager, mockWorkflowTrigger)
 
 	// Register a webhook first
 	trigger := &Trigger{
@@ -521,151 +506,35 @@ func TestHTTPWebhookHandler_MapPayloadToVariables(t *testing.T) {
 	}
 }
 
-func TestHTTPWebhookHandler_IsMethodAllowed(t *testing.T) {
-	handler := &HTTPWebhookHandler{}
-
-	tests := []struct {
-		name     string
-		webhook  *WebhookConfig
-		method   string
-		expected bool
-	}{
-		{
-			name: "no methods specified - defaults to POST",
-			webhook: &WebhookConfig{
-				Method: []string{},
-			},
-			method:   "POST",
-			expected: true,
-		},
-		{
-			name: "no methods specified - rejects GET",
-			webhook: &WebhookConfig{
-				Method: []string{},
-			},
-			method:   "GET",
-			expected: false,
-		},
-		{
-			name: "POST allowed",
-			webhook: &WebhookConfig{
-				Method: []string{"POST"},
-			},
-			method:   "POST",
-			expected: true,
-		},
-		{
-			name: "multiple methods allowed",
-			webhook: &WebhookConfig{
-				Method: []string{"POST", "PUT", "PATCH"},
-			},
-			method:   "PUT",
-			expected: true,
-		},
-		{
-			name: "method not allowed",
-			webhook: &WebhookConfig{
-				Method: []string{"POST"},
-			},
-			method:   "DELETE",
-			expected: false,
-		},
-		{
-			name: "case insensitive method matching",
-			webhook: &WebhookConfig{
-				Method: []string{"post"},
-			},
-			method:   "POST",
-			expected: true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := handler.isMethodAllowed(tt.webhook, tt.method)
-			assert.Equal(t, tt.expected, result)
-		})
-	}
+// startWebhookProcessor starts handler and stops it when the test ends, so no
+// workflow goroutine it started outlives the test.
+func startWebhookProcessor(t *testing.T, handler *HTTPWebhookHandler) {
+	t.Helper()
+	require.NoError(t, handler.Start(context.Background()))
+	t.Cleanup(func() { assert.NoError(t, handler.Stop(context.Background())) })
 }
 
-func TestHTTPWebhookHandler_IsIPAllowed(t *testing.T) {
-	handler := &HTTPWebhookHandler{}
-
-	tests := []struct {
-		name       string
-		webhook    *WebhookConfig
-		remoteAddr string
-		expected   bool
-	}{
-		{
-			name: "no IP restrictions",
-			webhook: &WebhookConfig{
-				AllowedIPs: []string{},
-			},
-			remoteAddr: "192.168.1.1:12345",
-			expected:   true,
-		},
-		{
-			name: "exact IP match",
-			webhook: &WebhookConfig{
-				AllowedIPs: []string{"192.168.1.1", "10.0.0.1"},
-			},
-			remoteAddr: "192.168.1.1:12345",
-			expected:   true,
-		},
-		{
-			name: "IP not in allowlist",
-			webhook: &WebhookConfig{
-				AllowedIPs: []string{"192.168.1.1", "10.0.0.1"},
-			},
-			remoteAddr: "192.168.1.2:12345",
-			expected:   false,
-		},
-		{
-			name: "CIDR range match",
-			webhook: &WebhookConfig{
-				AllowedIPs: []string{"192.168.1.0/24"},
-			},
-			remoteAddr: "192.168.1.100:12345",
-			expected:   true,
-		},
-		{
-			name: "CIDR range no match",
-			webhook: &WebhookConfig{
-				AllowedIPs: []string{"192.168.1.0/24"},
-			},
-			remoteAddr: "192.168.2.100:12345",
-			expected:   false,
-		},
-		{
-			name: "address without port",
-			webhook: &WebhookConfig{
-				AllowedIPs: []string{"127.0.0.1"},
-			},
-			remoteAddr: "127.0.0.1",
-			expected:   true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := handler.isIPAllowed(tt.webhook, tt.remoteAddr)
-			assert.Equal(t, tt.expected, result)
-		})
-	}
+// startedWebhookHandler builds a webhook processor and starts it for the test.
+func startedWebhookHandler(t *testing.T, triggerManager TriggerManager, workflowTrigger WorkflowTrigger) *HTTPWebhookHandler {
+	t.Helper()
+	handler := NewHTTPWebhookHandler(triggerManager, workflowTrigger)
+	startWebhookProcessor(t, handler)
+	return handler
 }
 
-func TestHTTPWebhookHandler_HandleWebhookRequest(t *testing.T) {
-	mockTriggerManager := &MockTriggerManager{}
-	mockWorkflowTrigger := &MockWorkflowTrigger{}
-	handler := NewHTTPWebhookHandler(mockTriggerManager, mockWorkflowTrigger, "localhost", 8080)
+// TestHTTPWebhookHandler_HandleWebhookInProcess delivers payloads in-process and
+// proves an accepted delivery fires the trigger's workflow with the variables its
+// payload mapping produced, while a refused delivery fires nothing.
+func TestHTTPWebhookHandler_HandleWebhookInProcess(t *testing.T) {
+	workflowTrigger := NewTestWorkflowTrigger()
+	handler := startedWebhookHandler(t, nil, workflowTrigger)
 
-	// Register a test webhook
 	trigger := &Trigger{
 		ID:           "webhook-1",
 		Type:         TriggerTypeWebhook,
 		Status:       TriggerStatusActive,
 		WorkflowName: "test-workflow",
+		Variables:    map[string]interface{}{"environment": "staging"},
 		Webhook: &WebhookConfig{
 			Path:    "/webhook/test",
 			Method:  []string{"POST"},
@@ -674,314 +543,62 @@ func TestHTTPWebhookHandler_HandleWebhookRequest(t *testing.T) {
 				Type:   WebhookAuthAPIKey,
 				APIKey: "test-api-key",
 			},
+			PayloadMapping: map[string]string{"event_name": "event", "event_data": "data"},
 		},
 	}
 
 	ctx := context.Background()
-	err := handler.RegisterWebhook(ctx, trigger)
-	require.NoError(t, err)
+	require.NoError(t, handler.RegisterWebhook(ctx, trigger))
 
-	// Mock successful workflow execution
-	mockWorkflowTrigger.On("TriggerWorkflow", mock.Anything, mock.Anything, mock.Anything).Return(
-		&workflow.WorkflowExecution{
-			ID:           "exec-123",
-			WorkflowName: "test-workflow",
-			Status:       workflow.StatusRunning,
-			StartTime:    time.Now(),
-		}, nil)
-
-	tests := []struct {
-		name           string
-		method         string
-		url            string
-		headers        map[string]string
-		body           string
-		expectedStatus int
-		expectedError  string
+	refused := []struct {
+		name          string
+		triggerID     string
+		headers       map[string]string
+		body          string
+		expectedError string
 	}{
 		{
-			name:   "successful webhook request",
-			method: "POST",
-			url:    "/webhook/test",
-			headers: map[string]string{
-				"Content-Type": "application/json",
-				"X-API-Key":    "test-api-key",
-			},
-			body:           `{"event": "test", "data": "payload"}`,
-			expectedStatus: http.StatusAccepted,
+			name:          "webhook not found",
+			triggerID:     "non-existent",
+			headers:       map[string]string{},
+			expectedError: "not found",
 		},
 		{
-			name:           "webhook not found",
-			method:         "POST",
-			url:            "/webhook/non-existent",
-			headers:        map[string]string{},
-			expectedStatus: http.StatusNotFound,
-			expectedError:  "Webhook trigger not found",
-		},
-		{
-			name:   "method not allowed",
-			method: "GET",
-			url:    "/webhook/test",
-			headers: map[string]string{
-				"X-API-Key": "test-api-key",
-			},
-			expectedStatus: http.StatusMethodNotAllowed,
-			expectedError:  "Method not allowed",
-		},
-		{
-			name:   "authentication failed",
-			method: "POST",
-			url:    "/webhook/test",
-			headers: map[string]string{
-				"Content-Type": "application/json",
-				"X-API-Key":    "wrong-api-key",
-			},
-			body:           `{"event": "test"}`,
-			expectedStatus: http.StatusInternalServerError,
-			expectedError:  "Failed to process webhook",
+			name:          "authentication failed",
+			triggerID:     "webhook-1",
+			headers:       map[string]string{"Content-Type": "application/json", "X-API-Key": "wrong-api-key"},
+			body:          `{"event": "test"}`,
+			expectedError: "invalid API key",
 		},
 	}
-
-	for _, tt := range tests {
+	for _, tt := range refused {
 		t.Run(tt.name, func(t *testing.T) {
-			req, err := http.NewRequest(tt.method, tt.url, strings.NewReader(tt.body))
-			require.NoError(t, err)
-
-			for key, value := range tt.headers {
-				req.Header.Set(key, value)
-			}
-
-			rr := httptest.NewRecorder()
-			handler.router.ServeHTTP(rr, req)
-
-			assert.Equal(t, tt.expectedStatus, rr.Code)
-
-			if tt.expectedError != "" {
-				assert.Contains(t, rr.Body.String(), tt.expectedError)
-			}
+			_, err := handler.HandleWebhook(ctx, tt.triggerID, []byte(tt.body), tt.headers)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.expectedError)
 		})
 	}
-}
+	assert.Empty(t, workflowTrigger.GetExecutions(), "a refused delivery must fire nothing")
 
-// TestHTTPWebhookHandler_SanitizesRemoteAddrAndUserAgentInLogFile covers the
-// log-injection findings at webhook.go:417-418 (Issue #4087): the
-// "Received webhook request" InfoCtx call logs r.RemoteAddr and
-// r.Header.Get("User-Agent") directly off the inbound request, before any
-// trigger lookup or auth check.
-//
-// HTTPWebhookHandler.logger is a concrete *logging.ModuleLogger with no
-// injectable interface, and NewHTTPWebhookHandler takes no logger parameter,
-// so — following #4086's debug_api_test.go pattern rather than
-// constructor-injecting a fake — this points the global logging manager at a
-// real file provider and reads back the written JSON line, exercising the
-// real ModuleLogger -> LoggingManager -> FileProvider path end to end.
-//
-// Honesty note on what this test can and cannot prove, discovered while
-// writing it and worth recording rather than silently working around: unlike
-// debug_api.go's DebugAction field (a distinct named type,
-// features/workflow/debug_api_test.go), r.RemoteAddr and
-// r.Header.Get("User-Agent") are plain Go `string` values. Every field value
-// passed through a *logging.ModuleLogger's *Ctx methods is independently run
-// through pkg/logging's own sanitizeValueRecursive
-// (logWithProvider -> keysAndValuesToMap -> sanitizeMapValues, pkg/logging/
-// logger.go and sanitize.go), whose type switch already calls
-// SanitizeLogValue on any bare `string` -- regardless of whether the call
-// site itself wraps the value. Verified directly: temporarily reverting the
-// webhook.go:417-418 wraps back to bare r.RemoteAddr / r.Header.Get(...) and
-// re-running this exact scenario still produces a sanitized
-// "10.0.0.1_evil:1234" / "ua_evil" in the log file, not the raw
-// control-character input. So this test cannot fail on revert of the
-// call-site wrap alone (the same limitation #4086 already documented for
-// this file's execution_id/error-shaped fields) -- the wrap remains required
-// because `make lint-log-injection` is a static syntactic check with no
-// knowledge of this runtime sanitization, and as defense-in-depth if the
-// value ever flows through a path that skips ModuleLogger's own sanitizer.
-// What this test DOES verify, genuinely: the field reaches the log file
-// sanitized end-to-end, which is real regression coverage against breaking
-// SanitizeLogValue or ModuleLogger's sanitization pipeline itself.
-//
-// Global logging state is process-wide; this test cannot run t.Parallel()
-// and must be the only test in this package touching it.
-func TestHTTPWebhookHandler_SanitizesRemoteAddrAndUserAgentInLogFile(t *testing.T) {
-	if manager := logging.GetGlobalLoggingManager(); manager != nil {
-		_ = manager.Close()
-	}
-	logging.InitializeGlobalLoggerFactory("", "")
-
-	tmpDir := t.TempDir()
-	loggingConfig := &logging.LoggingConfig{
-		Provider:      "file",
-		Level:         "DEBUG",
-		ServiceName:   "test-service",
-		Component:     "workflow-trigger-webhook",
-		AsyncWrites:   false,
-		BatchSize:     1,
-		FlushInterval: time.Second,
-		Config: map[string]interface{}{
-			"directory":        tmpDir,
-			"file_prefix":      "test",
-			"max_file_size":    1024 * 1024,
-			"max_files":        5,
-			"compress_rotated": false,
-		},
-	}
-	require.NoError(t, logging.InitializeGlobalLogging(loggingConfig))
-	logging.InitializeGlobalLoggerFactory("test-service", "workflow-trigger-webhook")
-
-	t.Cleanup(func() {
-		if manager := logging.GetGlobalLoggingManager(); manager != nil {
-			_ = manager.Close()
-		}
-		logging.InitializeGlobalLoggerFactory("", "")
-	})
-
-	// CFGMS mandates real-component testing, so the webhook handler is wired
-	// with the genuine TriggerManagerImpl (real in-memory storage provider and
-	// real workflow trigger) rather than a mock of the TriggerManager /
-	// WorkflowTrigger interfaces — matching how api_test.go exercises the
-	// sibling API-handler path.
-	workflowTrigger := NewTestWorkflowTrigger()
-	handler := NewHTTPWebhookHandler(
-		NewControllerTriggerManager(NewTestStorageProvider(), workflowTrigger),
-		workflowTrigger,
-		"localhost",
-		8080,
-	)
-	// Registered after the logging cleanup so it runs first (LIFO): background
-	// workflow goroutines must finish before logging is closed.
-	t.Cleanup(handler.workflowWg.Wait)
-
-	const controlRemoteAddr = "10.0.0.1\x07evil:1234"
-	const controlUserAgent = "ua\x07evil"
-
-	req, err := http.NewRequest(http.MethodPost, "/webhook/nonexistent-trigger", strings.NewReader("{}"))
+	execution, err := handler.HandleWebhook(ctx, "webhook-1", []byte(`{"event": "test", "data": "payload"}`),
+		map[string]string{"Content-Type": "application/json", "X-API-Key": "test-api-key"})
 	require.NoError(t, err)
-	req.RemoteAddr = controlRemoteAddr
-	req.Header.Set("User-Agent", controlUserAgent)
+	require.NotNil(t, execution)
+	assert.Equal(t, "webhook-1", execution.TriggerID)
 
-	rr := httptest.NewRecorder()
-	handler.router.ServeHTTP(rr, req)
-	// The trigger doesn't exist, so the handler 404s after logging the
-	// request -- expected, and irrelevant to what this test is checking.
-	require.Equal(t, http.StatusNotFound, rr.Code)
+	require.Eventually(t, func() bool { return len(workflowTrigger.GetFiredData()) == 1 },
+		5*time.Second, 10*time.Millisecond, "the accepted delivery must fire the workflow")
+	executions := workflowTrigger.GetExecutions()
+	require.Len(t, executions, 1)
+	assert.Equal(t, "test-workflow", executions[0].WorkflowName)
 
-	require.NoError(t, logging.GetGlobalLoggingManager().Flush(context.Background()))
-
-	entries := readWebhookLogEntries(t, tmpDir)
-	found := false
-	for _, e := range entries {
-		if e["message"] != "Received webhook request" {
-			continue
-		}
-		fields, _ := e["fields"].(map[string]interface{})
-		remoteAddr, _ := fields["remote_addr"].(string)
-		userAgent, _ := fields["user_agent"].(string)
-		found = true
-
-		if strings.Contains(remoteAddr, controlRemoteAddr) || strings.ContainsAny(remoteAddr, "\x07") {
-			t.Fatalf("log entry contains the raw control-character remote_addr: %q", remoteAddr)
-		}
-		if strings.Contains(userAgent, controlUserAgent) || strings.ContainsAny(userAgent, "\x07") {
-			t.Fatalf("log entry contains the raw control-character user_agent: %q", userAgent)
-		}
-		require.Equal(t, logging.SanitizeLogValue(controlRemoteAddr), remoteAddr)
-		require.Equal(t, logging.SanitizeLogValue(controlUserAgent), userAgent)
-	}
-	require.True(t, found, "expected a 'Received webhook request' log entry")
-}
-
-// readWebhookLogEntries reads every JSON-lines log file under dir and decodes
-// each line into a generic map for field-level assertions.
-func readWebhookLogEntries(t *testing.T, dir string) []map[string]interface{} {
-	t.Helper()
-	files, err := os.ReadDir(dir)
-	require.NoError(t, err)
-
-	var entries []map[string]interface{}
-	for _, f := range files {
-		if f.IsDir() {
-			continue
-		}
-		file, err := os.Open(filepath.Join(dir, f.Name()))
-		require.NoError(t, err)
-		scanner := bufio.NewScanner(file)
-		for scanner.Scan() {
-			line := scanner.Bytes()
-			if len(bytes.TrimSpace(line)) == 0 {
-				continue
-			}
-			var entry map[string]interface{}
-			require.NoError(t, json.Unmarshal(line, &entry))
-			entries = append(entries, entry)
-		}
-		require.NoError(t, scanner.Err())
-		require.NoError(t, file.Close())
-	}
-	return entries
-}
-
-func TestHTTPWebhookHandler_HealthCheck(t *testing.T) {
-	mockTriggerManager := &MockTriggerManager{}
-	mockWorkflowTrigger := &MockWorkflowTrigger{}
-	handler := NewHTTPWebhookHandler(mockTriggerManager, mockWorkflowTrigger, "localhost", 8080)
-
-	req, err := http.NewRequest("GET", "/health", nil)
-	require.NoError(t, err)
-
-	rr := httptest.NewRecorder()
-	handler.router.ServeHTTP(rr, req)
-
-	assert.Equal(t, http.StatusOK, rr.Code)
-	assert.Equal(t, "application/json", rr.Header().Get("Content-Type"))
-
-	var response map[string]string
-	err = json.Unmarshal(rr.Body.Bytes(), &response)
-	require.NoError(t, err)
-
-	assert.Equal(t, "healthy", response["status"])
-	assert.NotEmpty(t, response["time"])
-}
-
-func TestHTTPWebhookHandler_RateLimit(t *testing.T) {
-	mockTriggerManager := &MockTriggerManager{}
-	mockWorkflowTrigger := &MockWorkflowTrigger{}
-	handler := NewHTTPWebhookHandler(mockTriggerManager, mockWorkflowTrigger, "localhost", 8080)
-
-	// Register a rate-limited webhook
-	trigger := &Trigger{
-		ID:     "webhook-ratelimited",
-		Type:   TriggerTypeWebhook,
-		Status: TriggerStatusActive,
-		Webhook: &WebhookConfig{
-			Path:    "/webhook/ratelimited",
-			Method:  []string{"POST"},
-			Enabled: true,
-			RateLimit: &WebhookRateLimit{
-				RequestsPerMinute: 2, // Very low limit for testing
-				BurstSize:         1,
-			},
-		},
-	}
-
-	ctx := context.Background()
-	err := handler.RegisterWebhook(ctx, trigger)
-	require.NoError(t, err)
-
-	// Mock workflow execution
-	mockWorkflowTrigger.On("TriggerWorkflow", mock.Anything, mock.Anything, mock.Anything).Return(
-		&workflow.WorkflowExecution{ID: "exec-1", WorkflowName: "test", Status: workflow.StatusRunning, StartTime: time.Now()}, nil)
-
-	// First request should succeed
-	req1, _ := http.NewRequest("POST", "/webhook/webhook-ratelimited", strings.NewReader(`{"test": "data"}`))
-	rr1 := httptest.NewRecorder()
-	handler.router.ServeHTTP(rr1, req1)
-	assert.Equal(t, http.StatusAccepted, rr1.Code)
-
-	// Second request should be rate limited
-	req2, _ := http.NewRequest("POST", "/webhook/webhook-ratelimited", strings.NewReader(`{"test": "data"}`))
-	rr2 := httptest.NewRecorder()
-	handler.router.ServeHTTP(rr2, req2)
-	assert.Equal(t, http.StatusTooManyRequests, rr2.Code)
+	fired := workflowTrigger.GetFiredData()[0]
+	assert.Equal(t, "test", fired["event_name"], "payload field event is mapped to event_name")
+	assert.Equal(t, "payload", fired["event_data"], "payload field data is mapped to event_data")
+	assert.Equal(t, "staging", fired["environment"], "the trigger's own variables are carried")
+	assert.Equal(t, "webhook", fired["trigger_type"])
+	assert.Equal(t, "webhook-1", fired["trigger_id"])
+	assert.NotContains(t, fired, "header_x-api-key", "the credential header must not reach the workflow")
 }
 
 // TestValidateBearerTokenConstantTimeCompare verifies that validateBearerToken uses
@@ -1015,11 +632,11 @@ func TestValidateBearerTokenFailClosed(t *testing.T) {
 }
 
 // TestAuthFailureRateLimit asserts that 11 consecutive bearer auth failures for the same
-// trigger ID return HTTP 429 on the 11th attempt.
+// trigger ID are refused with the rate-limit error on the 11th attempt.
 func TestAuthFailureRateLimit(t *testing.T) {
 	mockTriggerManager := &MockTriggerManager{}
 	mockWorkflowTrigger := &MockWorkflowTrigger{}
-	handler := NewHTTPWebhookHandler(mockTriggerManager, mockWorkflowTrigger, "localhost", 0)
+	handler := startedWebhookHandler(t, mockTriggerManager, mockWorkflowTrigger)
 
 	trigger := &Trigger{
 		ID:     "rate-limit-trigger",
@@ -1040,25 +657,22 @@ func TestAuthFailureRateLimit(t *testing.T) {
 	err := handler.RegisterWebhook(ctx, trigger)
 	require.NoError(t, err)
 
-	// First 10 failures should return 500 (auth failed, limiter not yet exhausted)
-	for i := 0; i < 10; i++ {
-		req, _ := http.NewRequest("POST", "/webhook/rate-limit-trigger",
-			strings.NewReader(`{"test": "data"}`))
-		req.Header.Set("Authorization", "Bearer wrong-token")
-		rr := httptest.NewRecorder()
-		handler.router.ServeHTTP(rr, req)
-		assert.Equal(t, http.StatusInternalServerError, rr.Code,
-			fmt.Sprintf("request %d should fail with 500 (auth error)", i+1))
+	deliver := func() error {
+		_, err := handler.HandleWebhook(ctx, "rate-limit-trigger", []byte(`{"test": "data"}`),
+			map[string]string{"Authorization": "Bearer wrong-token"})
+		return err
 	}
 
-	// 11th failure should return 429 (rate limit exhausted)
-	req, _ := http.NewRequest("POST", "/webhook/rate-limit-trigger",
-		strings.NewReader(`{"test": "data"}`))
-	req.Header.Set("Authorization", "Bearer wrong-token")
-	rr := httptest.NewRecorder()
-	handler.router.ServeHTTP(rr, req)
-	assert.Equal(t, http.StatusTooManyRequests, rr.Code,
-		"11th consecutive auth failure should return HTTP 429")
+	// First 10 failures are plain auth errors (limiter not yet exhausted)
+	for i := 0; i < 10; i++ {
+		err := deliver()
+		require.Error(t, err, "request %d must fail", i+1)
+		assert.NotErrorIs(t, err, errBearerAuthRateLimited, "request %d must be an auth error", i+1)
+	}
+
+	// 11th failure is refused by the rate limit
+	assert.ErrorIs(t, deliver(), errBearerAuthRateLimited,
+		"11th consecutive auth failure must be rate limited")
 }
 
 // TestMapPayloadToVariablesHeaderSanitization asserts that auth-related headers are stripped
@@ -1105,7 +719,7 @@ func TestMapPayloadToVariablesHeaderSanitization(t *testing.T) {
 func TestHandleWebhookNoAuthHeadersInWorkflowVariables(t *testing.T) {
 	mockTriggerManager := &MockTriggerManager{}
 	mockWorkflowTrigger := &MockWorkflowTrigger{}
-	handler := NewHTTPWebhookHandler(mockTriggerManager, mockWorkflowTrigger, "localhost", 0)
+	handler := startedWebhookHandler(t, mockTriggerManager, mockWorkflowTrigger)
 
 	trigger := &Trigger{
 		ID:           "sanitize-e2e",
@@ -1369,12 +983,10 @@ func TestWebhookBasicAuth(t *testing.T) {
 	}
 }
 
-// TestWebhookBasicAuthHTTP verifies that the HTTP handler returns 401 for missing or wrong
-// Basic auth credentials and 202 for correct credentials.
-func TestWebhookBasicAuthHTTP(t *testing.T) {
+func TestWebhookBasicAuthDelivery(t *testing.T) {
 	mockTriggerManager := &MockTriggerManager{}
 	mockWorkflowTrigger := &MockWorkflowTrigger{}
-	handler := NewHTTPWebhookHandler(mockTriggerManager, mockWorkflowTrigger, "localhost", 0)
+	handler := startedWebhookHandler(t, mockTriggerManager, mockWorkflowTrigger)
 
 	trigger := &Trigger{
 		ID:           "webhook-basic",
@@ -1396,8 +1008,7 @@ func TestWebhookBasicAuthHTTP(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	err := handler.RegisterWebhook(ctx, trigger)
-	require.NoError(t, err)
+	require.NoError(t, handler.RegisterWebhook(ctx, trigger))
 
 	mockWorkflowTrigger.On("TriggerWorkflow", mock.Anything, mock.Anything, mock.Anything).Return(
 		&workflow.WorkflowExecution{
@@ -1412,51 +1023,36 @@ func TestWebhookBasicAuthHTTP(t *testing.T) {
 	}
 
 	tests := []struct {
-		name           string
-		authHeader     string
-		expectedStatus int
+		name       string
+		authHeader string
+		expectErr  bool
 	}{
-		{
-			name:           "missing Authorization header returns 401",
-			authHeader:     "",
-			expectedStatus: http.StatusUnauthorized,
-		},
-		{
-			name:           "wrong password returns 401",
-			authHeader:     basicHeader("user", "wrong"),
-			expectedStatus: http.StatusUnauthorized,
-		},
-		{
-			name:           "correct credentials returns 202",
-			authHeader:     basicHeader("user", "pass"),
-			expectedStatus: http.StatusAccepted,
-		},
+		{name: "missing Authorization header is refused", authHeader: "", expectErr: true},
+		{name: "wrong password is refused", authHeader: basicHeader("user", "wrong"), expectErr: true},
+		{name: "correct credentials are accepted", authHeader: basicHeader("user", "pass")},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			req, err := http.NewRequest("POST", "/webhook/basic-auth-test",
-				strings.NewReader(`{"event": "test"}`))
-			require.NoError(t, err)
-			req.Header.Set("Content-Type", "application/json")
+			headers := map[string]string{"Content-Type": "application/json"}
 			if tt.authHeader != "" {
-				req.Header.Set("Authorization", tt.authHeader)
+				headers["Authorization"] = tt.authHeader
 			}
-
-			rr := httptest.NewRecorder()
-			handler.router.ServeHTTP(rr, req)
-
-			assert.Equal(t, tt.expectedStatus, rr.Code)
+			_, err := handler.HandleWebhook(ctx, "webhook-basic", []byte(`{"event": "test"}`), headers)
+			if tt.expectErr {
+				require.Error(t, err)
+				assert.ErrorIs(t, err, errBasicAuthUnauthorized)
+				return
+			}
+			assert.NoError(t, err)
 		})
 	}
 }
 
-// TestWebhookPayloadSchemaValidationHTTP verifies that the HTTP handler returns 400 for
-// payloads that fail JSON schema validation and 202 for valid payloads.
-func TestWebhookPayloadSchemaValidationHTTP(t *testing.T) {
+func TestWebhookPayloadSchemaValidationDelivery(t *testing.T) {
 	mockTriggerManager := &MockTriggerManager{}
 	mockWorkflowTrigger := &MockWorkflowTrigger{}
-	handler := NewHTTPWebhookHandler(mockTriggerManager, mockWorkflowTrigger, "localhost", 0)
+	handler := startedWebhookHandler(t, mockTriggerManager, mockWorkflowTrigger)
 
 	trigger := &Trigger{
 		ID:           "webhook-schema",
@@ -1474,8 +1070,7 @@ func TestWebhookPayloadSchemaValidationHTTP(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	err := handler.RegisterWebhook(ctx, trigger)
-	require.NoError(t, err)
+	require.NoError(t, handler.RegisterWebhook(ctx, trigger))
 
 	mockWorkflowTrigger.On("TriggerWorkflow", mock.Anything, mock.Anything, mock.Anything).Return(
 		&workflow.WorkflowExecution{
@@ -1486,38 +1081,25 @@ func TestWebhookPayloadSchemaValidationHTTP(t *testing.T) {
 		}, nil)
 
 	tests := []struct {
-		name           string
-		payload        string
-		expectedStatus int
+		name      string
+		payload   string
+		expectErr bool
 	}{
-		{
-			name:           "schema-invalid payload returns 400",
-			payload:        `{"name": "missing-id-field"}`,
-			expectedStatus: http.StatusBadRequest,
-		},
-		{
-			name:           "wrong root type returns 400",
-			payload:        `["not", "an", "object"]`,
-			expectedStatus: http.StatusBadRequest,
-		},
-		{
-			name:           "valid payload returns 202",
-			payload:        `{"id": "abc123"}`,
-			expectedStatus: http.StatusAccepted,
-		},
+		{name: "schema-invalid payload is refused", payload: `{"name": "missing-id-field"}`, expectErr: true},
+		{name: "wrong root type is refused", payload: `["not", "an", "object"]`, expectErr: true},
+		{name: "valid payload is accepted", payload: `{"id": "abc123"}`},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			req, err := http.NewRequest("POST", "/webhook/schema-test",
-				strings.NewReader(tt.payload))
-			require.NoError(t, err)
-			req.Header.Set("Content-Type", "application/json")
-
-			rr := httptest.NewRecorder()
-			handler.router.ServeHTTP(rr, req)
-
-			assert.Equal(t, tt.expectedStatus, rr.Code)
+			_, err := handler.HandleWebhook(ctx, "webhook-schema", []byte(tt.payload),
+				map[string]string{"Content-Type": "application/json"})
+			if tt.expectErr {
+				require.Error(t, err)
+				assert.ErrorIs(t, err, errPayloadValidationFailed)
+				return
+			}
+			assert.NoError(t, err)
 		})
 	}
 }
@@ -1529,10 +1111,11 @@ func generateHMACSignature(secret string, payload []byte) string {
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
-func TestHTTPWebhookHandler_InactiveStatusReturns503(t *testing.T) {
+func TestHTTPWebhookHandler_InactiveStatusRefusesDelivery(t *testing.T) {
 	h := newTriggerHarness(t)
 	workflowTrigger := h.workflowTrigger
 	handler := h.webhookHandler
+	startWebhookProcessor(t, handler)
 
 	trigger := &Trigger{
 		ID:           "webhook-inactive",
@@ -1547,13 +1130,8 @@ func TestHTTPWebhookHandler_InactiveStatusReturns503(t *testing.T) {
 	}
 	require.NoError(t, handler.RegisterWebhook(context.Background(), trigger))
 
-	// A disallowed method must still yield 503: the status check precedes method handling.
-	for _, method := range []string{http.MethodPost, http.MethodGet} {
-		req := httptest.NewRequest(method, "/webhook/inactive", strings.NewReader(`{}`))
-		rec := httptest.NewRecorder()
-		handler.handleWebhookRequest(rec, req)
-		assert.Equal(t, http.StatusServiceUnavailable, rec.Code, method)
-		assert.Contains(t, rec.Body.String(), "Webhook trigger is disabled")
-	}
+	_, err := handler.HandleWebhook(context.Background(), "webhook-inactive", []byte(`{}`), nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "disabled")
 	assert.Empty(t, workflowTrigger.GetExecutions())
 }

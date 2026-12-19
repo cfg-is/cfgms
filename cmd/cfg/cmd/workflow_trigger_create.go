@@ -38,8 +38,8 @@ var workflowTriggerCreateCmd = &cobra.Command{
 	Use:   "create <name> (--workflow <name> | --script <id>) --version <MAJOR.MINOR.PATCH> (--cron <expr> | --webhook-path <path>)",
 	Short: "Set up a schedule or an event trigger of a published workflow version",
 	Long: `Set up a trigger: a schedule (--cron, with --timezone) or an event (--webhook-path) that starts one
-exact, published workflow version. You become its owner; each run acts on your authority (or a named
-automation grant's) in the tenants the trigger runs in.
+exact, published workflow version. You become its owner; your access to run the workflow in each tenant (or a named
+automation grant's reach) is what lets the trigger start there.
 
 --workflow names the workflow; --input name=value (repeatable) stores a value the run gets.
 
@@ -49,10 +49,7 @@ publish'). --target is the device selector inside each run tenant (required) and
 name=value is a literal parameter value. They are stored on the trigger and are the run inputs of
 every fire; an event's payload never sets them, nor the tenant.
 
-An event (webhook) trigger can be set up and is tested in-process. Delivering events from outside
-the controller (an inbound route, or internal events) is a separate epic.
-
-Without --scope, --tenants or --grant the trigger runs in your own tenant with your authority. A
+Without --scope, --tenants or --grant the trigger runs in your own tenant. A
 trigger decides who may start which workflow version where. What a run may do comes from the
 permission list of the workflow version it runs ('cfg workflow permissions'), not from the trigger.
 
@@ -77,14 +74,14 @@ func init() {
 	f.StringVar(&workflowTriggerOwnVersion, "version", "", "Workflow (or script) version to pin, MAJOR.MINOR.PATCH (required)")
 	f.StringVar(&triggerCreateCron, "cron", "", "Schedule: a cron expression")
 	f.StringVar(&triggerCreateTimezone, "timezone", "", "Schedule: the IANA time zone the cron expression is read in (default UTC)")
-	f.StringVar(&triggerCreateWebhookPath, "webhook-path", "", "Event: the webhook path the event arrives on")
+	f.StringVar(&triggerCreateWebhookPath, "webhook-path", "", "Event: the webhook path stored on the event trigger")
 	f.StringVar(&triggerCreateDescription, "description", "", "Description of the trigger")
 	f.StringArrayVar(&triggerCreateInputs, "input", nil, "With --workflow: a stored input value, name=value (repeatable)")
 	f.StringVar(&triggerCreateTarget, "target", "", "With --script: the devices to run on, a selector inside each run tenant")
 	f.StringArrayVar(&triggerCreateParams, "param", nil, "With --script: a script parameter value, name=value (repeatable)")
 	f.StringVar(&workflowTriggerOwnScope, "scope", "", "Where the trigger runs: own or clients")
 	f.StringSliceVar(&workflowTriggerOwnTenants, "tenants", nil, "Run in exactly these tenants (comma list, at most 200)")
-	f.StringVar(&workflowTriggerOwnGrant, "grant", "", "Run with this automation grant instead of your authority")
+	f.StringVar(&workflowTriggerOwnGrant, "grant", "", "Have this automation grant authorize the start instead of your own access")
 	_ = c.MarkFlagRequired("version")
 	c.MarkFlagsMutuallyExclusive("workflow", "script")
 	c.MarkFlagsOneRequired("workflow", "script")

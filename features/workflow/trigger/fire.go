@@ -16,10 +16,11 @@ import (
 )
 
 // Fire time (ADR-036 Amendment 3, point 3, Epic #6490). Every trigger fire — the cron
-// scheduler, a webhook, the SIEM processor and the manual run-now route — reaches the
+// scheduler, in-process event processing and the manual run-now route — reaches the
 // controller's WorkflowTrigger, which runs Firer.Fire. Fire asks the one
 // FireAuthorizer whether the trigger may start a run now and, only when it may, starts
-// the pinned, published version in each target tenant on the owner's authority. The
+// the pinned, published version in each target tenant, attributed to the trigger's
+// owner. A run's permissions come from the content version's declared list. The
 // outcome is stored on the trigger (FireRecorder) and audited (FireAuditor). The
 // trigger package knows no accounts, tenants or publications: the check lives behind
 // FireAuthorizer, in the controller.
@@ -514,7 +515,7 @@ func RunOrigin(trig *Trigger, by *business.RunOrigin, checkedAt time.Time) *busi
 		AuthorizedAt: trig.AuthorizedAt.UTC(), StartedAt: checkedAt.UTC(), By: by}
 }
 
-// startRun starts plan's version in target on the owner's authority. The run is
+// startRun starts plan's version in target, attributed to the trigger's owner. The run is
 // detached from the caller: it carries neither the caller's cancellation nor the
 // caller's identity, only the target tenant, the version and the run record. The
 // trigger's timeout bounds the run when it is shorter than the workflow's own.

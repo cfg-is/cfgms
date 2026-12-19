@@ -21,14 +21,13 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
-	"github.com/cfgis/cfgms/features/workflow"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 )
 
 func TestSecurityEdgeCases_WebhookAuthentication(t *testing.T) {
 	mockTriggerManager := &MockTriggerManager{}
 	mockWorkflowTrigger := &MockWorkflowTrigger{}
-	handler := NewHTTPWebhookHandler(mockTriggerManager, mockWorkflowTrigger, "localhost", 8080)
+	handler := NewHTTPWebhookHandler(mockTriggerManager, mockWorkflowTrigger)
 
 	tests := []struct {
 		name           string
@@ -265,71 +264,6 @@ func TestSecurityEdgeCases_PayloadValidation(t *testing.T) {
 			} else {
 				assert.NoError(t, err, tt.description)
 			}
-		})
-	}
-}
-
-func TestSecurityEdgeCases_IPFiltering(t *testing.T) {
-	handler := &HTTPWebhookHandler{}
-
-	tests := []struct {
-		name        string
-		webhook     *WebhookConfig
-		remoteAddr  string
-		expected    bool
-		description string
-	}{
-		{
-			name: "IPv4 spoofing attempt",
-			webhook: &WebhookConfig{
-				AllowedIPs: []string{"192.168.1.100"},
-			},
-			remoteAddr:  "192.168.1.100, 10.0.0.1", // Attempt to spoof with comma
-			expected:    false,
-			description: "Should prevent IP spoofing attempts",
-		},
-		{
-			name: "IPv6 bypass attempt",
-			webhook: &WebhookConfig{
-				AllowedIPs: []string{"192.168.1.0/24"},
-			},
-			remoteAddr:  "[::ffff:192.168.1.100]:8080", // IPv4-mapped IPv6
-			expected:    false,
-			description: "Should handle IPv6 addresses consistently",
-		},
-		{
-			name: "Private IP range bypass",
-			webhook: &WebhookConfig{
-				AllowedIPs: []string{"10.0.0.0/8"},
-			},
-			remoteAddr:  "127.0.0.1:12345", // Localhost bypass attempt
-			expected:    false,
-			description: "Should not allow localhost when not explicitly permitted",
-		},
-		{
-			name: "Malformed IP address",
-			webhook: &WebhookConfig{
-				AllowedIPs: []string{"192.168.1.100"},
-			},
-			remoteAddr:  "192.168.1.999:8080", // Invalid IP
-			expected:    false,
-			description: "Should handle malformed IP addresses gracefully",
-		},
-		{
-			name: "CIDR notation bypass attempt",
-			webhook: &WebhookConfig{
-				AllowedIPs: []string{"192.168.1.0/24"},
-			},
-			remoteAddr:  "192.168.2.1:8080", // Outside CIDR range
-			expected:    false,
-			description: "Should enforce CIDR boundaries correctly",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := handler.isIPAllowed(tt.webhook, tt.remoteAddr)
-			assert.Equal(t, tt.expected, result, tt.description)
 		})
 	}
 }
@@ -620,71 +554,6 @@ func TestSecurityEdgeCases_APIEndpointSecurity(t *testing.T) {
 	}
 }
 
-func TestSecurityEdgeCases_RateLimitBypass(t *testing.T) {
-	mockTriggerManager := &MockTriggerManager{}
-	mockWorkflowTrigger := &MockWorkflowTrigger{}
-	handler := NewHTTPWebhookHandler(mockTriggerManager, mockWorkflowTrigger, "localhost", 8080)
-
-	// Create a severely rate-limited webhook
-	trigger := &Trigger{
-		ID:     "rate-limited-webhook",
-		Type:   TriggerTypeWebhook,
-		Status: TriggerStatusActive,
-		Webhook: &WebhookConfig{
-			Path:    "/webhook/ratelimited",
-			Enabled: true,
-			RateLimit: &WebhookRateLimit{
-				RequestsPerMinute: 1, // Only 1 request per minute
-				BurstSize:         1,
-			},
-		},
-	}
-
-	ctx := context.Background()
-	err := handler.RegisterWebhook(ctx, trigger)
-	require.NoError(t, err)
-
-	// Mock workflow execution
-	mockWorkflowTrigger.On("TriggerWorkflow", mock.Anything, mock.Anything, mock.Anything).Return(
-		&workflow.WorkflowExecution{ID: "exec-1", WorkflowName: "test", Status: workflow.StatusRunning, StartTime: time.Now()}, nil)
-
-	tests := []struct {
-		name        string
-		attempts    int
-		description string
-	}{
-		{
-			name:        "Rapid fire requests",
-			attempts:    10,
-			description: "Should rate limit rapid consecutive requests",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			successCount := 0
-			rateLimitedCount := 0
-
-			for i := 0; i < tt.attempts; i++ {
-				req, _ := http.NewRequest("POST", "/webhook/rate-limited-webhook", strings.NewReader(`{"test": "data"}`))
-				rr := httptest.NewRecorder()
-				handler.router.ServeHTTP(rr, req)
-
-				switch rr.Code {
-				case http.StatusAccepted:
-					successCount++
-				case http.StatusTooManyRequests:
-					rateLimitedCount++
-				}
-			}
-
-			// Should only allow 1 successful request, rest should be rate limited
-			assert.Equal(t, 1, successCount, "Should only allow one request through")
-			assert.Equal(t, tt.attempts-1, rateLimitedCount, "Remaining requests should be rate limited")
-		})
-	}
-}
-
 // Helper function to generate deeply nested JSON for testing
 func generateDeeplyNestedJSON(depth int) []byte {
 	var buffer bytes.Buffer
@@ -768,7 +637,7 @@ func TestSecurityEdgeCases_CryptographicSafety(t *testing.T) {
 func TestWebhookHandler_TamperedSignatureRejected(t *testing.T) {
 	// authenticateRequest only uses webhook config + payload; triggerManager and
 	// workflowTrigger are never called, so nil is safe here.
-	handler := NewHTTPWebhookHandler(nil, nil, "localhost", 8080)
+	handler := NewHTTPWebhookHandler(nil, nil)
 
 	secret := "test-webhook-secret"
 	payload := []byte(`{"event":"push","repo":"example"}`)

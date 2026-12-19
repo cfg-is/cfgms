@@ -668,7 +668,7 @@ func runNowRefusalReason(err error) string {
 }
 
 // WorkflowTrigger returns the seam every fire path of this manager starts a run
-// through: the cron scheduler, the webhook handler, the SIEM processor and run now
+// through: the cron scheduler, the in-process webhook and SIEM processors and run now
 // (in the controller, the adapter that runs trigger.Firer).
 func (tm *TriggerManagerImpl) WorkflowTrigger() WorkflowTrigger {
 	return tm.workflowTrigger

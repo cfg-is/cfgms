@@ -107,7 +107,7 @@ var workflowTriggerListCmd = &cobra.Command{
 	Short: "List workflow triggers",
 	Long: `Print a table of workflow triggers, sorted by name: id, name, type, status, workflow, the next
 execution time the controller reports for the trigger, the pinned version, the owner, where it runs
-(RUNS IN: own, clients or N tenants), whose authority it runs with (RUNS AS: owner or grant <id>) and
+(RUNS IN: own, clients or N tenants), who authorizes its start (RUNS AS: owner or grant <id>) and
 what needs attention (ATTENTION: owner_unknown, not_pinned, stopped). "-" marks a value the controller
 does not report.
 
@@ -144,7 +144,7 @@ var workflowTriggerExecutionsCmd = &cobra.Command{
 	Use:   "executions <id>",
 	Short: "List the recent fires of a workflow trigger",
 	Long: `Print a table of the trigger's recent fires, newest first, from the controller's durable
-record: every schedule firing, run now and webhook call, one row per run it started (or
+record: every schedule firing and run now, one row per run it started (or
 failed to start, or refused). Columns: id, status, tenant the run started in, start and end
 time, workflow execution id and error (the refusal reason for a skipped fire).
 --limit caps the rows, one per run (a fire that started runs in many tenants can fill the

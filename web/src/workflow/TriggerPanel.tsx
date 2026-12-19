@@ -8,7 +8,7 @@
  * GET/PUT/DELETE /api/v1/triggers/{id}, and POST /api/v1/triggers/{id}/enable|disable.
  *
  * Owner and pinned version (Issue #6490): every trigger runs one pinned published
- * workflow version on the authority of its owner. The list shows both, marks a
+ * workflow version, started with its owner's access. The list shows both, marks a
  * trigger that does not run (no owner, no pinned version, stopped) and its last
  * fire; Claim (POST /api/v1/triggers/{id}/claim) makes the caller the owner and
  * pins a version; Run now (POST /api/v1/triggers/{id}/execute) answers a refused
@@ -64,7 +64,7 @@ const VERSION_HELP =
   'A trigger always runs this published version. Publishing a newer version does not change it.'
 const CLAIM_REACTIVATES = 'A trigger the controller had stopped becomes active again.'
 const CLAIM_SENTENCE =
-  'You become the owner. The trigger runs on your authority and stops if your account is disabled.'
+  'You become the owner. Your access lets the trigger start runs, and it stops if your account is disabled.'
 
 /* Why a version cannot be pinned, or null when it can. */
 function versionProblem(version: string): string | null {
@@ -456,7 +456,7 @@ export default function TriggerPanel({
     }
   }
 
-  // Run now asks first: the run uses the authority of the trigger's owner.
+  // Run now asks first: the owner authorizes the start, not the caller.
   async function handleConfirmRun() {
     if (runningRef.current || confirmRun === null) return
     const trigger = confirmRun
@@ -708,12 +708,6 @@ export default function TriggerPanel({
                   data-testid="trigger-webhook-path-input"
                 />
               </div>
-            )}
-            {form.type === 'webhook' && (
-              <span className="mut" data-testid="trigger-webhook-note">
-                A webhook trigger can be set up and is tested in-process. Delivering events from outside the
-                controller is a separate epic.
-              </span>
             )}
           </div>
           <div className="wf-form-actions">
@@ -993,8 +987,8 @@ export default function TriggerPanel({
           <div className="wf-modal">
             <h3 id="trigger-run-title">Run trigger now?</h3>
             <p data-testid="trigger-run-confirm-text">
-              Run {confirmRun.name} now? The run uses the authority of the trigger&apos;s owner (
-              {confirmRun.owner || 'no owner'}), not yours.
+              Run {confirmRun.name} now? The trigger starts the run, authorized by its owner (
+              {confirmRun.owner || 'no owner'}), not by you.
             </p>
             <div className="wf-modal-actions">
               <button

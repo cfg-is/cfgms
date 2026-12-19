@@ -196,10 +196,14 @@ func (t *TestStorageProvider) GetVersion() string {
 func (t *TestStorageProvider) ClusterCapable() bool { return false }
 
 // TestWorkflowTrigger implements a test workflow trigger that records executions
+// and the variables each fire carried. BlockFires holds fires until released.
 type TestWorkflowTrigger struct {
 	executions []*workflow.WorkflowExecution
+	firedData  []map[string]interface{}
 	mutex      sync.RWMutex
 	failNext   bool
+	gate       chan struct{}
+	entered    chan struct{}
 }
 
 func NewTestWorkflowTrigger() *TestWorkflowTrigger {
@@ -209,6 +213,17 @@ func NewTestWorkflowTrigger() *TestWorkflowTrigger {
 }
 
 func (t *TestWorkflowTrigger) TriggerWorkflow(ctx context.Context, trigger *Trigger, data map[string]interface{}) (*workflow.WorkflowExecution, error) {
+	t.mutex.RLock()
+	gate, entered := t.gate, t.entered
+	t.mutex.RUnlock()
+	if gate != nil {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-gate
+	}
+
 	t.mutex.Lock()
 	defer t.mutex.Unlock()
 
@@ -225,7 +240,31 @@ func (t *TestWorkflowTrigger) TriggerWorkflow(ctx context.Context, trigger *Trig
 	}
 
 	t.executions = append(t.executions, execution)
+	fired := make(map[string]interface{}, len(data))
+	for k, v := range data {
+		fired[k] = v
+	}
+	t.firedData = append(t.firedData, fired)
 	return execution, nil
+}
+
+// GetFiredData returns the variables each recorded fire carried, in fire order.
+func (t *TestWorkflowTrigger) GetFiredData() []map[string]interface{} {
+	t.mutex.RLock()
+	defer t.mutex.RUnlock()
+	return append([]map[string]interface{}{}, t.firedData...)
+}
+
+// BlockFires makes every later TriggerWorkflow call wait until release is
+// called. entered receives once a fire has reached the wait.
+func (t *TestWorkflowTrigger) BlockFires() (entered <-chan struct{}, release func()) {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	t.gate = make(chan struct{})
+	t.entered = make(chan struct{}, 1)
+	gate := t.gate
+	var once sync.Once
+	return t.entered, func() { once.Do(func() { close(gate) }) }
 }
 
 func (t *TestWorkflowTrigger) ValidateTrigger(ctx context.Context, trigger *Trigger) error {
@@ -281,7 +320,7 @@ func setupIntegrationTest(t *testing.T) *IntegrationTestSuite {
 	scheduler.SetTickerInterval(100 * time.Millisecond)
 
 	// Create webhook handler
-	webhookHandler := NewHTTPWebhookHandler(manager, workflowTrigger, "localhost", 0)
+	webhookHandler := NewHTTPWebhookHandler(manager, workflowTrigger)
 
 	// Create SIEM processor
 	siemProcessor := NewSIEMProcessor(manager, workflowTrigger)

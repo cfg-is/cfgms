@@ -94,7 +94,7 @@ func TestTriggers_ClusterNodesShareTheStore(t *testing.T) {
 	bearer := hex.EncodeToString(token)
 	require.NoError(t, a.CreateTrigger(ctx, &Trigger{
 		ID: "on-push", Name: "on-push", Type: TriggerTypeWebhook, Status: TriggerStatusActive, WorkflowName: "deploy",
-		Webhook: &WebhookConfig{Path: "/on-push", Authentication: &WebhookAuth{Type: WebhookAuthBearer, BearerToken: bearer}},
+		Webhook: &WebhookConfig{Path: "/on-push", Enabled: true, Authentication: &WebhookAuth{Type: WebhookAuthBearer, BearerToken: bearer}},
 	}))
 	_, err = b.GetTrigger(ctx, "on-push")
 	require.NoError(t, err)
@@ -171,7 +171,7 @@ func TestTriggers_FailedRestoreOfChangedTriggerFailsClosed(t *testing.T) {
 
 	require.NoError(t, a.CreateTrigger(ctx, &Trigger{
 		ID: "on-push", Name: "on-push", Type: TriggerTypeWebhook, Status: TriggerStatusActive, WorkflowName: "deploy",
-		Webhook: &WebhookConfig{Path: "/on-push", Authentication: &WebhookAuth{Type: WebhookAuthBearer, BearerToken: oldToken}},
+		Webhook: &WebhookConfig{Path: "/on-push", Enabled: true, Authentication: &WebhookAuth{Type: WebhookAuthBearer, BearerToken: oldToken}},
 	}))
 	_, err := b.GetTrigger(ctx, "on-push")
 	require.NoError(t, err)

@@ -3042,7 +3042,7 @@ Workflow endpoints are registered only when a `WorkflowHandler` is wired in via 
 
 **Tenant scope:** A tenant-scoped caller's workflows live in its own tenant. A root-scoped caller's workflows live in the deployment's root tenant; it may select another tenant with the `tenant` query parameter (`?tenant=<id>`) on any workflow route, and a client tenant selected that way requires an active tenant crossing (`401` with `WWW-Authenticate: ... required="tenant-crossing"` otherwise; `404` for an unknown tenant). When no root tenant can be resolved, a root-scoped request without `?tenant=` returns `400`. An execution runs under the tenant its workflow was resolved in, so its tenant-scoped steps (script dispatch, config writes) act on that tenant's own devices only. The crossing is checked when the execution starts; an execution already running continues to completion if the crossing expires meanwhile, and later requests for that tenant are challenged again.
 
-**Target tenant for tenant-scoped callers:** on the read and run routes — `GET /api/v1/workflows`, `GET /api/v1/workflows/{id}`, `POST /api/v1/workflows/{id}/execute`, `GET /api/v1/workflows/{id}/executions`, `GET /api/v1/workflows/{id}/executions/{exec_id}` and `POST /api/v1/workflows/{id}/executions/{exec_id}/cancel` — a tenant-scoped caller may pass `?tenant=<id>` naming its own tenant or one of its descendants. The request then acts in that tenant with the caller's own permissions: executions run, are stored and are read and cancelled under it. Any other value — a sibling, the caller's parent, another MSP's tenant, an unknown ID, an empty value or a repeated parameter — returns `404` with the same body an unknown tenant returns (`{"error":{"code":"TENANT_NOT_FOUND","message":"Tenant not found"},"timestamp":"..."}`), so the response never says whether the tenant exists. A caller whose own tenant is the root tenant without being root-scoped (an API key minted with no tenant, an account created in the root tenant) is held to the ADR-025 boundary like a root-scoped caller: any tenant below the root needs an active crossing, and without one the route answers the same `401` crossing challenge a root-scoped caller gets. Whether a caller lives in the root tenant is decided from its own tenant record (no parent, confirmed as the deployment's root); when that cannot be decided, a `?tenant=` naming another tenant answers `503` `SERVICE_UNAVAILABLE` and nothing is read or started. Without `?tenant=` the caller's own tenant is used, as before. A refused `?tenant=` is audited under the caller's own tenant with the requested value sanitized, as a denied `workflow.run` on execute and a denied `workflow.target_refused` on the other five routes; the record does not say whether that tenant exists. The two [approval routes](#workflow-approvals) take `?tenant=` with exactly the same decision, answers and audit (a refusal is a denied `workflow.target_refused`). The write routes (create, update, delete, validate, parse and render), the [share routes](#put-apiv1workflowsidshare) and the trigger routes ignore `?tenant=` for a tenant-scoped caller and always act in its own tenant. To run one workflow in several tenants at once, see [MSP-wide runs](#post-apiv1workflowsidfanout).
+**Target tenant for tenant-scoped callers:** on the read and run routes — `GET /api/v1/workflows`, `GET /api/v1/workflows/{id}`, `POST /api/v1/workflows/{id}/execute`, `GET /api/v1/workflows/{id}/executions`, `GET /api/v1/workflows/{id}/executions/{exec_id}` and `POST /api/v1/workflows/{id}/executions/{exec_id}/cancel` — a tenant-scoped caller may pass `?tenant=<id>` naming its own tenant or one of its descendants. The request then acts in that tenant, authorized by the caller's own permissions there: executions run, are stored and are read and cancelled under it, and a run's permissions come from the permission list of the version it runs. Any other value — a sibling, the caller's parent, another MSP's tenant, an unknown ID, an empty value or a repeated parameter — returns `404` with the same body an unknown tenant returns (`{"error":{"code":"TENANT_NOT_FOUND","message":"Tenant not found"},"timestamp":"..."}`), so the response never says whether the tenant exists. A caller whose own tenant is the root tenant without being root-scoped (an API key minted with no tenant, an account created in the root tenant) is held to the ADR-025 boundary like a root-scoped caller: any tenant below the root needs an active crossing, and without one the route answers the same `401` crossing challenge a root-scoped caller gets. Whether a caller lives in the root tenant is decided from its own tenant record (no parent, confirmed as the deployment's root); when that cannot be decided, a `?tenant=` naming another tenant answers `503` `SERVICE_UNAVAILABLE` and nothing is read or started. Without `?tenant=` the caller's own tenant is used, as before. A refused `?tenant=` is audited under the caller's own tenant with the requested value sanitized, as a denied `workflow.run` on execute and a denied `workflow.target_refused` on the other five routes; the record does not say whether that tenant exists. The two [approval routes](#workflow-approvals) take `?tenant=` with exactly the same decision, answers and audit (a refusal is a denied `workflow.target_refused`). The write routes (create, update, delete, validate, parse and render), the [share routes](#put-apiv1workflowsidshare) and the trigger routes ignore `?tenant=` for a tenant-scoped caller and always act in its own tenant. To run one workflow in several tenants at once, see [MSP-wide runs](#post-apiv1workflowsidfanout).
 
 **Name resolution:** a workflow name resolves along a chain of holders. Up to the caller's own tenant, from the target tenant (or the caller's own tenant when no other target is named), a tenant holds a name when it stores any version of it and resolves to its latest version (the latest non-deprecated one; a tenant holding only deprecated versions is a holder and resolves to its latest). Above the caller's own tenant, up to but not including the root tenant, an ancestor holds a name only when it [shares](#put-apiv1workflowsidshare) it, and then holds exactly the pinned version: never its latest, never another version, nothing it did not share. A root-scoped caller's selected tenant, and the target of a caller whose own tenant is the root tenant, resolve names in that tenant only; for them no ancestor holds anything.
 
@@ -3305,8 +3305,8 @@ the run-workflow state.
 
 **Run record:** every execution started by this route, and every execution an automation grant starts, carries `run_record`:
 
-- `started_by.kind` — `user` (a person's session), `api_key`, `relay` (a script run's call through the steward relay; it acts with the script run's content permissions, never as a person), `automation_grant`, or `trigger` (a schedule, webhook, SIEM or run-now fire of a trigger). `started_by.id` is the account, API key, relay principal (`relay:<steward>:<execution>`), grant or trigger ID.
-- `authority` — `caller` for a manual run (the caller's own permissions), `grant` for an automation grant run, `owner` for a trigger run (the trigger owner's permissions, checked at each fire; see [Workflow Triggers](#workflow-triggers)).
+- `started_by.kind` — `user` (a person's session), `api_key`, `relay` (a script run's call through the steward relay; it acts with the script run's content permissions, never as a person), `automation_grant`, or `trigger` (a schedule or run-now fire of a trigger). `started_by.id` is the account, API key, relay principal (`relay:<steward>:<execution>`), grant or trigger ID.
+- `authority` — `caller` for a manual run whose start the caller's own permissions authorized, `grant` for an automation grant run whose start the grant authorized, `owner` for a trigger run whose start the owner's `workflow:execute` authorized, checked at each fire (see [Workflow Triggers](#workflow-triggers)). For all three the run's permissions come from the permission list of the version it runs.
 - `version` — the semantic version that ran.
 - `owner_tenant` — the tenant that owns that version, present only when it is not the run tenant.
 - `shared` — `true` when the version ran through its owner's share; absent otherwise.
@@ -3348,7 +3348,7 @@ input and the rule it broke; the supplied value is never echoed.
 
 #### POST /api/v1/workflows/{id}/fanout
 
-Run one workflow across several tenants of the caller's subtree at once (an MSP-wide run). The controller starts one run per target tenant. Each run is locked to its tenant alone, exactly as a [targeted run](#post-apiv1workflowsidexecute) with `?tenant=<target>&origin=<caller tenant>`: it executes, is stored and is audited under that tenant, with the caller's own permissions, and has its own outcome. No run acts in two tenants, and one failed run does not hide the others.
+Run one workflow across several tenants of the caller's subtree at once (an MSP-wide run). The controller starts one run per target tenant. Each run is locked to its tenant alone, exactly as a [targeted run](#post-apiv1workflowsidexecute) with `?tenant=<target>&origin=<caller tenant>`: it executes, is stored and is audited under that tenant, its start is authorized by the caller's own permissions there, its permissions come from the permission list of the version it runs, and it has its own outcome. No run acts in two tenants, and one failed run does not hide the others.
 
 **Required permission:** `workflow:execute`, through the same gate as execute: strong assurance and a presence tap for a human session, no tap for a scoped API key. An automation-grant credential is refused (`403` `AUTOMATION_ROUTE_DENIED`).
 
@@ -3733,7 +3733,7 @@ trigger runs, and a pinned version overwritten in place and published again does
 (`version_not_verified`) until its owner pins it again with an update or a claim. Only the
 owner can change a trigger with `PUT`; anyone else gets `409` (`not_owner`) and claims it
 first. Set-up refuses an owner the fire-time check would refuse at once (`403`
-`permission_missing`). Each fire runs on the owner's authority.
+`permission_missing`). The owner's `workflow:execute` in each run tenant is what lets a fire start there.
 
 **What a trigger decides:** a trigger decides who may start which workflow version, and
 where. What a run may do comes from the permission list of the version it runs
@@ -3761,8 +3761,9 @@ check every run passes.
     the same set as `"all_clients": true` of a fan-out. Never the trigger's own tenant.
 
   Under `tenants` and `clients` each fire is one run per tenant, a fan-out (below).
-- `authority` — `{"kind": "owner"}` (the default): runs act with the owner's permissions;
-  or `{"kind": "grant", "grant_id": "..."}`: each run is a restricted grant run of that
+- `authority` — who authorizes the start, not what the run may do. `{"kind": "owner"}`
+  (the default): the owner's `workflow:execute` in each run tenant;
+  or `{"kind": "grant", "grant_id": "..."}`: the grant's reach, and each run is a restricted grant run of that
   automation grant (see [Automation Grants](../security/automation-grants.md)). The
   server adds `grant_tenant`, the tenant the grant belongs to; a value in a request body
   is ignored.
@@ -3784,7 +3785,7 @@ A request body that sets `owner`, `workflow_hash`, `authorized_by`, `authorized_
 `attention`, `stopped`, `last_fire` or `recent_fires` is ignored for those fields. The fire
 history behind `recent_fires` is read with `GET /api/v1/triggers/{id}/executions`.
 
-**Fire-time check:** every fire — a schedule, a webhook, a SIEM match and
+**Fire-time check:** every fire — a schedule and
 `POST /api/v1/triggers/{id}/execute` — passes one check before a run starts. The check
 reads the trigger fresh from the trigger store (a node's own copy is never used, so a
 change made through another controller node counts at once) and reads the owner's
@@ -3834,10 +3835,9 @@ the caller (`run_now_by`), and the run's origin stays the trigger.
    `workflow_hash`. The trigger is not stopped.
 
 A trigger with grant authority reads its grant right after the owner's account (see
-**Grant authority at fire** below), before the targets are resolved; a mapped event tenant
-narrows the targets after step 5, and approval for automation is checked per target after
-step 6. The run's tenants come only from the trigger, never from the event payload, the request body
-of a run-now or the trigger's `variables`.
+**Grant authority at fire** below), before the targets are resolved; approval for automation is
+checked per target after step 6. The run's tenants come only from the trigger, never from an event
+payload, the request body of a run-now or the trigger's `variables`.
 
 **One run per target:** an allowed fire starts the pinned version once in each target,
 each run locked to its tenant with its own run record (`started_by` the trigger,
@@ -3856,17 +3856,13 @@ record are best effort. A start that fails or panics in one target is that targe
 `start_failed`; the other targets, the fan-out record, the fire record and the audit
 still complete. Each run gets its own deep copy of the trigger's variables and the event
 data. When the pinned version's script steps read run inputs (a script's one-step
-workflow), only the trigger's stored `variables` set them: an event datum (a webhook
-payload or header, even through `payload_mapping`, a schedule's or SIEM event's field, the
+workflow), only the trigger's stored `variables` set them: an event datum (a payload
+or header, even through `payload_mapping`, a schedule's or event's field, the
 body of a run now) named like a run input the steps read, or `param_<name>`, is dropped
 before the run starts. Other event data still reaches the run as variables. A calling
 workflow (a workflow step, an error workflow or a component) never maps a variable onto a
 run input of the called workflow's script steps: the step fails with the input named before
 the called workflow starts.
-
-A webhook or event trigger can be set up and is tested in-process. Delivering events from
-outside the controller (an inbound route, or internal events) is a separate epic, so no
-event sender outside the controller reaches one yet.
 
 **Audit:** every fire is recorded in `last_fire` and audited as `trigger.fire` under the
 trigger's tenant: a started fire as a success naming `trigger_id`, `owner`, `runs_as` (`owner` or `grant`),
@@ -3938,14 +3934,10 @@ with `authorization_unavailable`. A target outside the grant's reach (its tenant
 subtree) is dropped (`outside_grant_reach`), and the pinned version must be approved for
 automation for each target (`version_not_approved`). Each target then gets its own grant
 run binding (event source `trigger`; a target whose binding the grant refuses, for example
-at its open-run cap, fails with `grant_run_refused`) and a restricted run (read plus
-pre-approved content, the grant's limits), with a run record naming the trigger, authority
+at its open-run cap, fails with `grant_run_refused`) and a restricted run (the restricted step set and bounds,
+pre-approved content; its permissions come from the pinned version's permission list), with a run record naming the trigger, authority
 `grant` and `grant_id`; the binding ends when the run finishes. `trigger.fire` for a grant
 fire is audited with the grant as the user and `grant_id` in the details.
-
-**Event tenant:** trusted ingress code that maps an event to a client tenant fires the
-trigger for that tenant only; it must be one of the trigger's resolved targets, else the
-fire is refused with `event_tenant_outside_scope`. No payload value names a tenant.
 
 **Tenant scope (applies to every endpoint below):** every trigger operation is
 scoped strictly to one resolved tenant, resolved exactly as for the workflow
@@ -4209,7 +4201,7 @@ Disable an active trigger without deleting it.
 #### POST /api/v1/triggers/{id}/execute
 
 Manually fire a trigger immediately, bypassing its schedule or conditions. The fire passes
-the fire-time check above and runs the pinned version on the owner's authority, not the
+the fire-time check above and runs the pinned version, authorized by the owner's access and not the
 caller's: the run record names the trigger (`started_by.kind` `trigger`) and authority
 `owner`.
 
@@ -4266,7 +4258,7 @@ its `workflow_execution_id`.
 #### GET /api/v1/triggers/{id}/executions
 
 List the trigger's recent fires, newest first, from the controller's durable record: every
-schedule firing, run now, webhook call and SIEM event, whichever controller node handled it,
+schedule firing and run now, whichever controller node handled it,
 and the same list after a restart. The controller keeps the 50 most recent fires of a trigger
 (a fire that starts runs in several tenants counts once and lists one entry per run). A trigger
 outside the caller's tenant answers `404`.
@@ -4288,7 +4280,7 @@ Each entry is one run of a fire:
 - `id` is the workflow execution id of a started run, otherwise derived from the fire time; it
   is the same on every read.
 - `start_time` is the time of the fire. `trigger_data.trigger_type` says what fired it
-  (`schedule`, `webhook`, `siem`, or `manual` for a run now, which also names `run_now_by`).
+  (`schedule`, or `manual` for a run now, which also names `run_now_by`).
   The workflow run itself is read with its execution id from the workflow routes.
 - A history entry of a wide fan-out keeps its first 20 runs and the number left out; the
   workflow executions of every tenant stay readable through the workflow execution routes.
