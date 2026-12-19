@@ -5,7 +5,7 @@
 # security-precommit_test.sh — runs the real `make security-precommit` target
 # against throwaway git repositories and asserts what reaches gitleaks.
 #
-# Each fixture is an origin with a develop branch that carries this
+# Each fixture is an origin with a main branch that carries this
 # repository's Makefile, scripts/changed-files.sh, scripts/gitleaks-scan-change.sh
 # and .gitleaks.toml, plus a clone in which a change is made. The target runs
 # with CFGMS_VALIDATOR=1, the validator's setting (truffleHog is skipped there,
@@ -131,13 +131,13 @@ if [[ "${1:-}" == "--stopword-load-only" ]]; then
     exit 0
 fi
 
-# new_clone prints a clone of a fresh origin whose develop carries the target's
-# inputs; the clone is on branch feature at origin/develop. With the argument
-# "no-config" the origin's develop has no .gitleaks.toml.
+# new_clone prints a clone of a fresh origin whose main carries the target's
+# inputs; the clone is on branch feature at origin/main. With the argument
+# "no-config" the origin's main has no .gitleaks.toml.
 new_clone() {
     local origin clone
     origin="$(mktemp -d "$SCRATCH/origin.XXXXXX")"
-    git -C "$origin" init -q -b develop
+    git -C "$origin" init -q -b main
     mkdir -p "$origin/scripts" "$origin/config"
     cp "$REPO_ROOT/Makefile" "$origin/Makefile"
     cp "$REPO_ROOT/scripts/changed-files.sh" "$origin/scripts/changed-files.sh"
@@ -242,7 +242,7 @@ test_changed_files_failure_fails() {
     local c; c=$(new_clone)
     echo "x=1" >>"$c/config/app.env"
     commit_all "$c" x
-    git -C "$c" update-ref -d refs/remotes/origin/develop
+    git -C "$c" update-ref -d refs/remotes/origin/main
     run_target "$c"
     if [[ $RC -ne 0 && "$OUT" == *"refusing to report a secret-scan pass"* ]]; then
         _pass "a changed-files.sh failure fails security-precommit"
@@ -279,29 +279,29 @@ write_secret() {
     esac
 }
 
-# run_dev_scan DIR: runs the scan script as a developer's pre-commit does (no
+# run_dev_scan DIR: runs the scan script as a pre-commit on a dev machine does (no
 # CFGMS_VALIDATOR; gitleaks reads the working tree, where git applies the
 # change's .gitattributes). The script is called directly, so truffleHog never
 # runs. Sets RC and OUT.
 run_dev_scan() {
     local mb
     RC=0
-    mb=$(git -C "$1" merge-base HEAD refs/remotes/origin/develop)
+    mb=$(git -C "$1" merge-base HEAD refs/remotes/origin/main)
     (cd "$1" && env -u CFGMS_VALIDATOR bash scripts/gitleaks-scan-change.sh "$mb") >"$SCRATCH/out" 2>&1 || RC=$?
     OUT=$(tr -d '\0' <"$SCRATCH/out")
 }
 
 expect_dev_found() {
     if [[ $RC -eq 1 && "$OUT" == *"leaks found:"* ]]; then
-        _pass "$1 (developer pre-commit)"
+        _pass "$1 (dev-machine pre-commit)"
     else
-        _fail "$1 (developer pre-commit, rc=$RC)"
+        _fail "$1 (dev-machine pre-commit, rc=$RC)"
         echo "$OUT" | tail -15 | sed 's/^/    /'
     fi
 }
 
 # Each hidden-content case runs both as the validator (make, CFGMS_VALIDATOR=1)
-# and as a developer's pre-commit.
+# and as a pre-commit on a dev machine.
 test_hidden_staged() {
     local c; c=$(new_clone)
     write_secret "$c" "$1"
@@ -365,7 +365,7 @@ test_missing_base_config_fails() {
     cp "$REPO_ROOT/.gitleaks.toml" "$c/.gitleaks.toml"
     commit_all "$c" config
     run_target "$c"
-    if [[ $RC -ne 0 && "$OUT" == *"could not read .gitleaks.toml from refs/remotes/origin/develop"* ]]; then
+    if [[ $RC -ne 0 && "$OUT" == *"could not read .gitleaks.toml from refs/remotes/origin/main"* ]]; then
         _pass "a base branch without .gitleaks.toml fails the validator scan"
     else
         _fail "missing base .gitleaks.toml: rc=$RC"
