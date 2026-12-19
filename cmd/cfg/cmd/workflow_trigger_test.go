@@ -25,7 +25,7 @@ var triggerVerbNames = []string{"list", "show", "executions", "disable", "enable
 
 // triggerOwnershipVerbNames are the verbs that act on trigger ownership; they take flags and bodies the
 // verbs above do not, so the shared error-status table leaves them out.
-var triggerOwnershipVerbNames = []string{"create", "claim", "set", "run"}
+var triggerOwnershipVerbNames = []string{"create", "claim", "set", "run", "delete"}
 
 // resetWorkflowTriggerFlags puts the trigger flags and the root flags the presence test sets
 // back to their defaults with Changed cleared; the cobra commands are package singletons.

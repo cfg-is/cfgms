@@ -4051,7 +4051,8 @@ List triggers with optional filtering.
 - `created_after` / `created_before` — RFC 3339 timestamps
 - `attention` — `owner_unknown` | `not_pinned` | `stopped` | `any` (a trigger with at
   least one marker); any other value is `400`. `?attention=owner_unknown` lists the
-  triggers an admin must claim or delete.
+  triggers an admin must claim or delete (`cfg workflow trigger claim` or
+  `cfg workflow trigger delete`).
 - `limit` / `offset` — pagination (default limit: server-defined)
 
 **Response:**
