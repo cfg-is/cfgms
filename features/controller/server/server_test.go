@@ -1342,6 +1342,77 @@ func TestInitializeTagStore_HappyPath_ReturnsUsableStore(t *testing.T) {
 	assert.Equal(t, []string{"env-prod"}, tags)
 }
 
+// TestInitializeRunAndTagStores_ConfiguredPathIsDurable verifies that the run
+// store and the tag store open the configured SQLitePath as the SQLite business
+// provider does: a bare path is a durable file whatever its query holds, and a
+// directory named "mode=memory" is only a directory. Data written through each
+// store is read back after a close and a reopen on the same path, and the file
+// exists on disk. With "file:" put in front of a bare path, "?mode=memory" made
+// both stores private in-memory databases that lost every write on close: the
+// two "?mode=memory" cases fail without the fix. The "mode=memory" directory and
+// the "file:" URI cases were durable before it too and guard that they stay so.
+func TestInitializeRunAndTagStores_ConfiguredPathIsDurable(t *testing.T) {
+	cases := []struct {
+		name string
+		path func(dir string) string
+	}{
+		{name: "bare path with a mode=memory query", path: func(dir string) string {
+			return filepath.Join(dir, "business.db") + "?mode=memory"
+		}},
+		{name: "bare path with a mode=memory query and another parameter", path: func(dir string) string {
+			return filepath.Join(dir, "business.db") + "?mode=memory&cache=shared"
+		}},
+		{name: "directory named mode=memory", path: func(dir string) string {
+			sub := filepath.Join(dir, "mode=memory")
+			require.NoError(t, os.Mkdir(sub, 0o700))
+			return filepath.Join(sub, "business.db")
+		}},
+		{name: "file: URI", path: func(dir string) string {
+			return "file:" + filepath.ToSlash(filepath.Join(dir, "business.db")) + "?cache=shared"
+		}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			path := tc.path(t.TempDir())
+			cfg := &config.Config{Storage: &config.StorageConfig{SQLitePath: path}}
+
+			tags := initializeTagStore(ctx, cfg, logging.NewNoopLogger())
+			require.NotNil(t, tags, "the tag store must open the configured path")
+			t.Cleanup(func() { _ = tags.Close() })
+			require.NoError(t, tags.Set(ctx, "steward-durable", []string{"env-prod"}))
+			require.NoError(t, tags.Close())
+
+			runs := initializeRunManager(ctx, cfg, nil, nil, logging.NewNoopLogger())
+			require.NotNil(t, runs, "the run manager must open the configured path")
+			t.Cleanup(func() { _ = runs.Close() })
+			origin := business.RunOrigin{Kind: business.RunOriginPerson, ID: "person-durable"}
+			require.NoError(t, runs.CreateGrant("device-durable", "tenant-durable", "exec-durable",
+				[]string{"scripts:read"}, time.Hour, origin))
+			require.NoError(t, runs.Close())
+
+			_, err := os.Stat(sqlitefile.FilePath(path))
+			require.NoError(t, err, "the configured path must be a file on disk")
+
+			reopenedTags := initializeTagStore(ctx, cfg, logging.NewNoopLogger())
+			require.NotNil(t, reopenedTags)
+			t.Cleanup(func() { _ = reopenedTags.Close() })
+			got, err := reopenedTags.Get(ctx, "steward-durable")
+			require.NoError(t, err)
+			assert.Equal(t, []string{"env-prod"}, got, "a tag written before the reopen must survive it")
+
+			reopenedRuns := initializeRunManager(ctx, cfg, nil, nil, logging.NewNoopLogger())
+			require.NotNil(t, reopenedRuns)
+			t.Cleanup(func() { _ = reopenedRuns.Close() })
+			grant, err := reopenedRuns.LookupGrant("device-durable", "exec-durable")
+			require.NoError(t, err, "a grant written before the reopen must survive it")
+			require.NotNil(t, grant)
+			assert.Equal(t, "tenant-durable", grant.TenantID)
+		})
+	}
+}
+
 // TestInitializeSessionStore_SQLitePath verifies that a configured SQLite path yields a
 // durable, disk-backed session store rather than the in-memory fallback. The assertion is
 // behavioral (durability across a fresh store on the same path) plus a negative check on the
