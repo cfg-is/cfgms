@@ -497,7 +497,7 @@ cfg workflow promote-hv-role MyVM hv01 --cluster fc-east
 
 ### cfg workflow trigger
 
-List workflow triggers, show one, print its executions, disable or enable it, create one, claim it, change its pinned version, scope or authority, and run it now, through the `/api/v1/triggers` routes. The permission, assurance and presence-tap rules of those routes are in [Workflow Triggers](#workflow-triggers).
+List workflow triggers, show one, print its executions, disable or enable it, create one, claim it, change its pinned version, scope or authority, run it now, and delete it, through the `/api/v1/triggers` routes. The permission, assurance and presence-tap rules of those routes are in [Workflow Triggers](#workflow-triggers).
 
 ```bash
 cfg workflow trigger list [--attention owner_unknown|not_pinned|stopped|any] [--tenant <id>]
@@ -509,9 +509,10 @@ cfg workflow trigger create <name> (--workflow <name> [--input name=value]... | 
 cfg workflow trigger claim <id> --version <MAJOR.MINOR.PATCH> [--scope own|clients | --tenants a,b] [--grant <grant-id>] [--tenant <id>]
 cfg workflow trigger set <id> [--version <MAJOR.MINOR.PATCH>] [--scope own|clients | --tenants a,b] [--grant <grant-id> | --owner-authority] [--tenant <id>]
 cfg workflow trigger run <id> [--tenant <id>]
+cfg workflow trigger delete <id> [--force] [--tenant <id>]
 ```
 
-`<id>` is the trigger id, as printed in the ID column of `list`. An empty id, the id `.`, and an id that contains `/`, `\` or `..` are refused before a request is sent; `claim`, `set` and `run` also refuse an id that contains control or invisible formatting characters.
+`<id>` is the trigger id, as printed in the ID column of `list`. An empty id, the id `.`, and an id that contains `/`, `\` or `..` are refused before a request is sent; `claim`, `set`, `run` and `delete` also refuse an id that contains control or invisible formatting characters.
 
 **`list`** prints a plain-text table sorted by name with columns ID, NAME, TYPE, STATUS, WORKFLOW, NEXT RUN, VERSION, OWNER, RUNS IN, RUNS AS and ATTENTION. STATUS is the trigger's status as the controller reports it (`active`, `inactive`, `paused` or `error`). NEXT RUN prints the trigger's `schedule.next_execution` in UTC, and `-` when the trigger is not `active`, because a trigger that is not active does not fire at that time, or when the controller reports none (it does so only after the schedule has fired once). VERSION is the pinned workflow version and OWNER the account that owns the trigger. RUNS IN is `own`, `clients` or `N tenants`; RUNS AS is `owner` or `grant <grant-id>`. ATTENTION is a comma list of `owner_unknown`, `not_pinned` and `stopped`. `-` stands for a value the controller does not report, so a controller without trigger ownership prints `-` in each of the last five columns.
 
@@ -640,9 +641,16 @@ Trigger trigger_3f0c9a52-6f0e-4a59-9d0b-7f8f4f1f2a10 fired (workflow execution: 
 Every run of this fire: cfg workflow trigger show trigger_3f0c9a52-6f0e-4a59-9d0b-7f8f4f1f2a10
 ```
 
-`enable`, `claim`, `set` and `run` ask for a presence tap, because their routes need one (see the table in [Workflow Triggers](#workflow-triggers)). When the controller answers with a presence challenge, `cfg` answers it and repeats the request with the same body: through the presence relay, which prints a code and a confirmation URL and waits for the passkey tap, or by itself in a session opened with `--authenticator` when the account can give presence (see [Presence-protected actions](operator-credentials.md#presence-protected-actions)). `disable` takes no tap.
+**`delete <id>`** removes a trigger (`DELETE /api/v1/triggers/{id}`, `trigger:manage`). A deleted trigger never fires again, and the controller also removes the credentials it holds for a webhook trigger. It works for any trigger you may manage, including one with no owner (`owner_unknown`), which is the other way to deal with such a trigger besides `claim`. `cfg` asks for confirmation first; `--force` skips the question. It prints `Trigger <id> deleted`. The route takes no presence tap. An unknown trigger and a trigger of another tenant both end with `trigger "<id>" not found`.
 
-When the controller refuses `claim`, `set` or `run`, `cfg` prints one sentence for the refusal code and exits non-zero; an unknown code prints the controller's text. A refusal about a grant does not say whether the grant exists, and a refusal about a tenant of the scope does not say which tenant. For every verb that takes an id, a `404` from the controller ends with the error `trigger "<id>" not found`; an unknown trigger and a trigger of another tenant answer the same. Text that comes from the controller is printed with control characters and invisible formatting characters replaced by `?`.
+```bash
+cfg workflow trigger list --attention owner_unknown
+cfg workflow trigger delete trigger_b81d2c77-0a35-4c1e-8a44-51c6d1c0e9aa
+```
+
+`enable`, `claim`, `set` and `run` ask for a presence tap, because their routes need one (see the table in [Workflow Triggers](#workflow-triggers)). When the controller answers with a presence challenge, `cfg` answers it and repeats the request with the same body: through the presence relay, which prints a code and a confirmation URL and waits for the passkey tap, or by itself in a session opened with `--authenticator` when the account can give presence (see [Presence-protected actions](operator-credentials.md#presence-protected-actions)). `disable` and `delete` take no tap.
+
+When the controller refuses `claim`, `set`, `run` or `delete`, `cfg` prints one sentence for the refusal code and exits non-zero; an unknown code prints the controller's text. A refusal about a grant does not say whether the grant exists, and a refusal about a tenant of the scope does not say which tenant. For every verb that takes an id, a `404` from the controller ends with the error `trigger "<id>" not found`; an unknown trigger and a trigger of another tenant answer the same. Text that comes from the controller is printed with control characters and invisible formatting characters replaced by `?`.
 
 With `--output json`, `list`, `show`, `claim`, `set` and `run` print the controller's answer as it was returned.
 
@@ -663,6 +671,7 @@ cfg workflow trigger claim <id> --version 1.2.0 --tenant client-1
 | `--tenants` | — | Run in exactly these tenants, comma list, at most 200 (`claim`, `set`) |
 | `--grant` | — | Run with this automation grant (`claim`, `set`) |
 | `--owner-authority` | false | The owner authorizes the start, not a grant (`set` only) |
+| `--force` | false | Skip the confirmation question (`delete` only) |
 | `--tenant` | — | Act on the triggers of this tenant (a root-scoped caller names the tenant; needs an active tenant crossing); every verb |
 | `--url` | — | Controller API URL (env: CFGMS_API_URL) |
 | `--tls-insecure` | false | Skip TLS verification (development only, env: CFGMS_TLS_INSECURE) |
@@ -877,7 +886,7 @@ cfg workflow fanout-list
 
 ## Workflow Triggers
 
-A trigger starts a workflow later, on a schedule or on an event, with no one present. [`cfg workflow trigger`](#cfg-workflow-trigger) lists triggers (with their owner, pinned version, where they run and why one does not run), shows one, prints its executions, enables and disables it, creates a schedule or event trigger, claims it, changes its pinned version, scope or authority, and runs it now; the web console creates, edits, claims, enables, disables, deletes and runs triggers. Creating a trigger is done with `cfg workflow trigger create`, in the web console or through the API. Both use the `/api/v1/triggers` routes, which are gated by `trigger:create` (create), `trigger:update` (update and claim) and `trigger:manage` (every other route). `cfg workflow trigger enable` asks for a presence tap, as the Enable row of the table below requires; `cfg workflow trigger disable` does not.
+A trigger starts a workflow later, on a schedule or on an event, with no one present. [`cfg workflow trigger`](#cfg-workflow-trigger) lists triggers (with their owner, pinned version, where they run and why one does not run), shows one, prints its executions, enables and disables it, creates a schedule or event trigger, claims it, changes its pinned version, scope or authority, runs it now and deletes it; the web console creates, edits, claims, enables, disables, deletes and runs triggers. Creating a trigger is done with `cfg workflow trigger create`, in the web console or through the API. Both use the `/api/v1/triggers` routes, which are gated by `trigger:create` (create), `trigger:update` (update and claim) and `trigger:manage` (every other route). `cfg workflow trigger enable` asks for a presence tap, as the Enable row of the table below requires; `cfg workflow trigger disable` does not.
 
 A trigger is a persistent way to run a workflow, so the controller holds trigger changes to the same bar as running the workflow once:
 
@@ -938,7 +947,7 @@ In the web console the trigger form and the claim dialog ask for the workflow ve
 
 ### Claiming a trigger
 
-An admin lists the triggers that need attention with `GET /api/v1/triggers?attention=owner_unknown` (no owner), `?attention=not_pinned`, `?attention=stopped` or `?attention=any`, and claims or deletes each one. A claim (`POST /api/v1/triggers/{id}/claim`) is a full set-up: a presence tap, `trigger:update` and `workflow:execute` in the trigger's tenant, and the choice of a published version to pin (`{"workflow_version": "1.2.0"}`, always required). The claimant becomes the owner and inherits none of the previous owner's choices: the scope and authority go back to the trigger's own tenant and the owner unless the claim names them. A claim of a trigger the fire-time check stopped makes it active again; a trigger an admin disabled stays disabled until it is enabled.
+An admin lists the triggers that need attention with `GET /api/v1/triggers?attention=owner_unknown` (no owner), `?attention=not_pinned`, `?attention=stopped` or `?attention=any`, and claims or deletes each one: `cfg workflow trigger list --attention owner_unknown`, then `cfg workflow trigger claim` or `cfg workflow trigger delete`, or the same in the web console. A claim (`POST /api/v1/triggers/{id}/claim`) is a full set-up: a presence tap, `trigger:update` and `workflow:execute` in the trigger's tenant, and the choice of a published version to pin (`{"workflow_version": "1.2.0"}`, always required). The claimant becomes the owner and inherits none of the previous owner's choices: the scope and authority go back to the trigger's own tenant and the owner unless the claim names them. A claim of a trigger the fire-time check stopped makes it active again; a trigger an admin disabled stays disabled until it is enabled.
 
 > **Upgrade note:** triggers created before this change have no owner and no pinned version. They **do not fire** until a person claims them and pins a published version. A creator recorded in `created_by` is not taken as the owner. List them with `?attention=owner_unknown`.
 
