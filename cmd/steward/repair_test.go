@@ -461,7 +461,7 @@ func repairReasonAfterLoss(t *testing.T, srv *roServer, component, code string, 
 			}
 		case <-deadline:
 			t.Logf("heartbeat reasons received while waiting: %s", formatReceivedReasons(received))
-			t.Logf("all goroutine stacks at the deadline:\n%s", allGoroutineStacks())
+			t.Logf("link state at the deadline:\n%s", linkTimeoutReport(srv))
 			t.Fatalf("no heartbeat carried %s/%s", component, code)
 			return cpTypes.HealthReason{}
 		}
