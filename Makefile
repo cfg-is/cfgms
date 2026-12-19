@@ -2490,7 +2490,7 @@ complexity-report:
 	@go run ./scripts/complexity report -root . -manifest scripts/complexity/manifest.json -out $(COMPLEXITY_OUT)
 
 # Complexity gate. complexity-check compares the working tree against a fresh measurement of
-# the merge-base with origin/$CFGMS_BASE_BRANCH (default develop); it needs full git history
+# the merge-base with origin/$CFGMS_BASE_BRANCH (default main); it needs full git history
 # (see docs/development/complexity-gate.md).
 complexity-check:
 	@go run ./scripts/complexity check -root . -manifest scripts/complexity/manifest.json
@@ -2513,7 +2513,7 @@ duplication-replay:
 	@go run ./scripts/complexity duplication replay -n $(or $(DUPLICATION_REPLAY_N),30) $(if $(DUPLICATION_THRESHOLD),-threshold $(DUPLICATION_THRESHOLD)) $(if $(DUPLICATION_BASELINE),-baseline $(DUPLICATION_BASELINE))
 
 # duplication-check compares the working tree against a fresh measurement of the merge-base with
-# origin/$CFGMS_BASE_BRANCH (default develop) and fails on any duplication gate finding; it needs full git history (see
+# origin/$CFGMS_BASE_BRANCH (default main) and fails on any duplication gate finding; it needs full git history (see
 # docs/development/duplication-gate.md). Part of test-commit.
 duplication-check:
 	@go run ./scripts/complexity duplication check -root .
@@ -3308,7 +3308,7 @@ test-quality: test lint check-license-headers test-production-critical build-cro
 # CI red instead of being caught locally before the PR (observed on #2740, #2755, #2759).
 # CFGMS_BASE_BRANCH is the pipeline's base branch (the same setting cfgms-tooling
 # and the complexity/duplication gates read); an environment value wins.
-CFGMS_BASE_BRANCH ?= develop
+CFGMS_BASE_BRANCH ?= main
 .PHONY: test-frontend
 test-frontend:
 	@MERGE_BASE=$$(git merge-base HEAD "origin/$(CFGMS_BASE_BRANCH)" 2>/dev/null || true); \

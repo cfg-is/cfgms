@@ -26,7 +26,7 @@ var errShallow = errors.New("history too shallow to compute merge-base; fetch fu
 const baseBranchEnv = "CFGMS_BASE_BRANCH"
 
 // defaultBaseBranch is the base branch when CFGMS_BASE_BRANCH is unset or empty.
-const defaultBaseBranch = "develop"
+const defaultBaseBranch = "main"
 
 // errInvalidBaseBranch is returned when CFGMS_BASE_BRANCH is not a plain
 // branch name. Callers report it and exit 2 (fail closed).
@@ -46,7 +46,7 @@ func validBaseBranch(v string) bool {
 }
 
 // BaseBranch returns the branch a change is measured against:
-// CFGMS_BASE_BRANCH from the environment, else develop. It is read on each
+// CFGMS_BASE_BRANCH from the environment, else main. It is read on each
 // call. A value that is not a plain branch name is refused with an error.
 func BaseBranch() (string, error) {
 	v := os.Getenv(baseBranchEnv)
