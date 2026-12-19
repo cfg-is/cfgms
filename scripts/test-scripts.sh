@@ -1068,6 +1068,52 @@ test_check_dead_packages() {
     rm -f "$out_file"
 }
 
+# Fixture suite for scripts/check-migration-prefixes.sh — the check that the
+# numeric prefixes in pkg/storage/providers/database/migrations/ are unique,
+# well formed and contiguous, so two pull requests that each add the same
+# migration number cannot both merge unnoticed. Delegates to
+# scripts/check-migration-prefixes_test.sh, which builds throwaway directories
+# (duplicate, gap, malformed name, empty) and also runs the checker against the
+# real migrations directory. Same shape as test_check_dead_packages above.
+test_check_migration_prefixes() {
+    log_test "Testing check-migration-prefixes.sh..."
+
+    local gate_script="scripts/check-migration-prefixes.sh"
+    local test_script="scripts/check-migration-prefixes_test.sh"
+
+    if [[ ! -f "$gate_script" ]]; then
+        log_fail "check-migration-prefixes.sh: Not found"
+        return
+    fi
+
+    if [[ ! -x "$gate_script" ]]; then
+        log_fail "check-migration-prefixes.sh: Not executable (chmod +x needed)"
+        return
+    fi
+
+    if [[ ! -f "$test_script" ]]; then
+        log_fail "check-migration-prefixes_test.sh: Not found"
+        return
+    fi
+
+    if [[ ! -x "$test_script" ]]; then
+        log_fail "check-migration-prefixes_test.sh: Not executable (chmod +x needed)"
+        return
+    fi
+
+    local out_file rc=0
+    out_file=$(mktemp)
+    bash "$test_script" >"$out_file" 2>&1 || rc=$?
+
+    if [[ $rc -eq 0 ]]; then
+        log_pass "check-migration-prefixes_test.sh: All fixture tests passed"
+    else
+        log_fail "check-migration-prefixes_test.sh: Fixture tests failed (exit $rc)"
+        sed 's/^/    /' "$out_file" >&2
+    fi
+    rm -f "$out_file"
+}
+
 # The no-Python gate (Issue #4303) blocks pull requests through the
 # `validator` required status: the validator runs `make test-agent-complete`,
 # which depends on test-commit, which depends on check-architecture, whose
@@ -6217,6 +6263,7 @@ DISPATCH_TABLE=(
     "test_check_build_boundary:core"
     "test_check_no_banned_exec_patterns:core"
     "test_check_dead_packages:core"
+    "test_check_migration_prefixes:core"
     "test_no_python_gate_in_validator:core"
     "test_codeql_context_present_on_merge_group:core"
     "test_codeql_merge_group_stub_behaviour:core"
