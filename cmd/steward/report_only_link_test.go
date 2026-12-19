@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -73,6 +74,50 @@ type roServer struct {
 	handshakes  []string
 	// lastAdmitErr is the most recent admission refusal, for timeout diagnostics.
 	lastAdmitErr error
+
+	// ln is the QUIC listener, kept so a timeout report can say how many QUIC
+	// connections hold a slot.
+	ln *quictransport.Listener
+	// trace is the server-side timeline of a link open (TLS ClientHello, client
+	// certificate check, gRPC accept, ControlChannel entry), for timeout reports.
+	traceMu sync.Mutex
+	trace   []string
+}
+
+// roTraceCap bounds roServer.trace; the oldest entries are dropped first.
+const roTraceCap = 400
+
+// note appends a timestamped entry to the server timeline.
+func (s *roServer) note(format string, args ...any) {
+	line := time.Now().Format("15:04:05.000") + " " + fmt.Sprintf(format, args...)
+	s.traceMu.Lock()
+	defer s.traceMu.Unlock()
+	if len(s.trace) >= roTraceCap {
+		s.trace = append(s.trace[:0], s.trace[1:]...)
+	}
+	s.trace = append(s.trace, line)
+}
+
+// timeline returns the server timeline, oldest first.
+func (s *roServer) timeline() []string {
+	s.traceMu.Lock()
+	defer s.traceMu.Unlock()
+	return append([]string(nil), s.trace...)
+}
+
+// roTraceListener notes every connection the gRPC server accepts from the
+// QUIC listener.
+type roTraceListener struct {
+	net.Listener
+	srv *roServer
+}
+
+func (l roTraceListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err == nil {
+		l.srv.note("grpc server accepted a QUIC stream from %s", c.RemoteAddr())
+	}
+	return c, err
 }
 
 // lastAdmissionError returns the most recent admission refusal, or nil.
@@ -114,15 +159,26 @@ func (s *roServer) admit(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 	if _, revoked := s.revoked.Load(serial); revoked {
 		err := fmt.Errorf("client certificate %s is revoked", serial)
 		s.recordAdmission(serial, err)
+		s.note("client certificate %s refused: revoked", serial)
 		return err
 	}
 	s.recordAdmission(serial, nil)
+	s.note("client certificate %s admitted", serial)
 	return nil
 }
 
 type roTransport struct {
 	transportpb.StewardTransportServer
 	srv *roServer
+}
+
+// ControlChannel notes that the gRPC handler was entered, then runs the
+// provider's handler.
+func (s *roTransport) ControlChannel(stream grpc.BidiStreamingServer[transportpb.ControlMessage, transportpb.ControlMessage]) error {
+	s.srv.note("ControlChannel handler entered")
+	err := s.StewardTransportServer.ControlChannel(stream)
+	s.srv.note("ControlChannel handler returned: %v", err)
+	return err
 }
 
 func (s *roTransport) SyncConfig(*transportpb.ConfigSyncRequest, grpc.ServerStreamingServer[transportpb.ConfigChunk]) error {
@@ -189,9 +245,18 @@ func newROServer(t *testing.T) *roServer {
 		heartbeats: make(chan *cpTypes.Heartbeat, 64), events: make(chan *cpTypes.Event, 64), logs: make(chan *transportpb.LogEntry, 64),
 	}
 	serverTLS.VerifyPeerCertificate = s.admit
+	serverTLS.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+		from := "unknown"
+		if hello.Conn != nil {
+			from = hello.Conn.RemoteAddr().String()
+		}
+		s.note("TLS ClientHello from %s", from)
+		return nil, nil
+	}
 
 	ln, err := roListen("127.0.0.1:0", serverTLS, nil)
 	require.NoError(t, err)
+	s.ln = ln
 	s.addr = ln.Addr().String()
 	grpcSrv := grpc.NewServer(grpc.Creds(quictransport.TransportCredentials()))
 	s.cp = grpcCP.New(grpcCP.ModeServer)
@@ -200,7 +265,7 @@ func newROServer(t *testing.T) *roServer {
 	}))
 	require.NoError(t, s.cp.Start(context.Background()))
 	transportpb.RegisterStewardTransportServer(grpcSrv, &roTransport{StewardTransportServer: s.cp.ServerHandler(), srv: s})
-	go func() { _ = grpcSrv.Serve(ln) }()
+	go func() { _ = grpcSrv.Serve(roTraceListener{Listener: ln, srv: s}) }()
 	t.Cleanup(grpcSrv.Stop)
 	require.NoError(t, s.cp.SubscribeHeartbeats(context.Background(), func(_ context.Context, hb *cpTypes.Heartbeat) error {
 		s.heartbeats <- hb
@@ -287,7 +352,11 @@ func connectRO(t *testing.T, f *roFixture, src TrustSource) *client.TransportCli
 		defer cancel()
 		_ = tc.Disconnect(ctx)
 	})
-	require.Eventually(t, func() bool { _, ok := f.srv.reg.Get(roStewardID); return ok }, 10*time.Second, 20*time.Millisecond)
+	registered := func() bool { _, ok := f.srv.reg.Get(roStewardID); return ok }
+	if !assert.Eventually(t, registered, 10*time.Second, 20*time.Millisecond) {
+		t.Logf("report-only link connected but never registered:\n%s", linkTimeoutReport(f.srv))
+		t.FailNow()
+	}
 	return tc
 }
 

@@ -18,6 +18,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/grpclog"
 
 	"github.com/cfgis/cfgms/features/steward/client"
 	"github.com/cfgis/cfgms/pkg/cert"
@@ -340,17 +341,97 @@ func allGoroutineStacks() []byte {
 	}
 }
 
+// grpcLogTail keeps the last grpcLogTailCap entries gRPC logged in this test
+// process (channel and subchannel state changes, each failed connect attempt
+// with its error), so a link timeout report shows what the client's gRPC
+// channel did while the test waited. Nothing is written to the test output
+// unless a report includes it.
+var grpcLogTail = &logTail{max: grpcLogTailCap}
+
+const grpcLogTailCap = 800
+
+func init() {
+	// gRPC requires its logger to be set before any gRPC call; package init
+	// runs before every test in the package.
+	grpclog.SetLoggerV2(grpclog.NewLoggerV2WithVerbosity(grpcLogTail, grpcLogTail, grpcLogTail, 2))
+}
+
+// logTail is an io.Writer that keeps the last max entries written to it. Each
+// Write is one entry: its whitespace is collapsed onto one line, it is cut at
+// logTailEntryMax bytes and prefixed with the wall-clock time it was written at.
+type logTail struct {
+	mu    sync.Mutex
+	max   int
+	lines []string
+}
+
+const logTailEntryMax = 400
+
+func (l *logTail) Write(p []byte) (int, error) {
+	entry := strings.Join(strings.Fields(string(p)), " ")
+	if len(entry) > logTailEntryMax {
+		entry = entry[:logTailEntryMax] + "..."
+	}
+	entry = time.Now().Format("15:04:05.000") + " " + entry
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.lines) >= l.max {
+		l.lines = append(l.lines[:0], l.lines[1:]...)
+	}
+	l.lines = append(l.lines, entry)
+	return len(p), nil
+}
+
+// snapshot returns the kept lines, oldest first.
+func (l *logTail) snapshot() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.lines...)
+}
+
+func TestLogTail_KeepsTheLastEntriesInOrderOnOneLineEach(t *testing.T) {
+	tail := &logTail{max: 3}
+	long := strings.Repeat("x", logTailEntryMax+10)
+	for _, entry := range []string{"one\n", "two {\n  \"a\": 1\n}\n", "three\n", long} {
+		n, err := tail.Write([]byte(entry))
+		require.NoError(t, err)
+		assert.Equal(t, len(entry), n)
+	}
+	got := tail.snapshot()
+	require.Len(t, got, 3)
+	for i, want := range []string{`two { "a": 1 }`, "three", long[:logTailEntryMax] + "..."} {
+		assert.True(t, strings.HasSuffix(got[i], " "+want), "entry %d is %q", i, got[i])
+	}
+}
+
 // linkTimeoutReport describes what the test server can observe about the
-// alarm link (registry contents, admission attempts, last admission error)
-// followed by an all-goroutine stack dump.
+// alarm link (registry contents, admission attempts, last admission error, the
+// server-side timeline of link opens and the QUIC connections holding a
+// slot), the last lines gRPC logged in this process, and an all-goroutine
+// stack dump.
 func linkTimeoutReport(srv *roServer) string {
 	lastErr := "none"
 	if err := srv.lastAdmissionError(); err != nil {
 		lastErr = err.Error()
 	}
 	serials := srv.handshakeSerials()
-	return fmt.Sprintf("registered stewards: %d\nadmission attempts: %d (client serials %v)\nlast admission error: %s\nall goroutine stacks:\n%s",
-		srv.reg.Count(), len(serials), serials, lastErr, allGoroutineStacks())
+	quicConns := -1
+	if srv.ln != nil {
+		quicConns = srv.ln.ActiveConnections()
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "report time: %s\nregistered stewards: %d\nadmission attempts: %d (client serials %v)\nlast admission error: %s\nQUIC connections holding a listener slot: %d\n",
+		time.Now().Format("15:04:05.000"), srv.reg.Count(), len(serials), serials, lastErr, quicConns)
+	b.WriteString("server timeline:\n")
+	for _, line := range srv.timeline() {
+		b.WriteString("  " + line + "\n")
+	}
+	b.WriteString("gRPC log tail:\n")
+	for _, line := range grpcLogTail.snapshot() {
+		b.WriteString("  " + line + "\n")
+	}
+	fmt.Fprintf(&b, "all goroutine stacks:\n%s", allGoroutineStacks())
+	return b.String()
 }
 
 // reasonTimeoutReport takes no tamperAlarm: it is called while run is live, and

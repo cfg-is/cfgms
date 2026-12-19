@@ -16,6 +16,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"io"
 	"math/big"
 	"net/http"
@@ -461,7 +462,7 @@ func repairReasonAfterLoss(t *testing.T, srv *roServer, component, code string, 
 			}
 		case <-deadline:
 			t.Logf("heartbeat reasons received while waiting: %s", formatReceivedReasons(received))
-			t.Logf("all goroutine stacks at the deadline:\n%s", allGoroutineStacks())
+			t.Logf("link state at the deadline:\n%s", linkTimeoutReport(srv))
 			t.Fatalf("no heartbeat carried %s/%s", component, code)
 			return cpTypes.HealthReason{}
 		}
@@ -1056,4 +1057,82 @@ func TestRepairPaths_RootsDedupeAndDropShallowDirectories(t *testing.T) {
 	// temp directories are deeper than a direct child of the volume.
 	volRoot := filepath.VolumeName(base) + string(filepath.Separator)
 	assert.Empty(t, repairPaths{dataDir: volRoot, logDir: filepath.Join(volRoot, "steward-shallow")}.roots(), "never the top of a volume or a direct child of it")
+}
+
+// TestRepair_LinkOpenProbe opens and reopens the report-only link against a
+// series of fresh test controllers, as the repair tests do, and fails with the
+// link timeout report when one open does not register within the 20 s bound
+// waitConnected uses. It is a diagnostic for the link open that sometimes
+// never registers on the Windows cmd/steward 4/4 leg.
+func TestRepair_LinkOpenProbe(t *testing.T) {
+	prevBudget := reportOnlyConnectBudget
+	reportOnlyConnectBudget = 10 * time.Second
+	t.Cleanup(func() { reportOnlyConnectBudget = prevBudget })
+
+	const servers, opensPerServer = 20, 2
+	deadline := time.Now().Add(60 * time.Second)
+	var opens []time.Duration
+	for i := 0; i < servers && time.Now().Before(deadline); i++ {
+		t.Run(fmt.Sprintf("server-%02d", i), func(t *testing.T) {
+			f := newROFixture(t, trustSourceCompileBaked)
+			for j := 0; j < opensPerServer; j++ {
+				opens = append(opens, probeLinkOpen(t, f, j))
+			}
+		})
+		if t.Failed() {
+			return
+		}
+	}
+	var longest, total time.Duration
+	for _, d := range opens {
+		total += d
+		longest = max(longest, d)
+	}
+	require.NotEmpty(t, opens)
+	t.Logf("link opens: %d, mean %s, longest %s", len(opens), total/time.Duration(len(opens)), longest)
+}
+
+// probeLinkOpen opens the report-only link on f, waits until the controller has
+// registered it, closes it and waits until the controller has dropped it. It
+// returns the time from the start of the open to the registration.
+func probeLinkOpen(t *testing.T, f *roFixture, n int) time.Duration {
+	t.Helper()
+	const bound = 20 * time.Second
+	start := time.Now()
+	type opened struct {
+		tc  *client.TransportClient
+		err error
+	}
+	ch := make(chan opened, 1)
+	go func() {
+		tc, err := connectReportOnly(context.Background(), f.dir, trustSourceCompileBaked, logging.NewLogger("error"))
+		ch <- opened{tc, err}
+	}()
+	var tc *client.TransportClient
+	select {
+	case r := <-ch:
+		if r.err != nil {
+			t.Logf("link state:\n%s", linkTimeoutReport(f.srv))
+			t.Fatalf("open %d failed after %s: %v", n, time.Since(start), r.err)
+		}
+		tc = r.tc
+	case <-time.After(bound):
+		t.Logf("link state:\n%s", linkTimeoutReport(f.srv))
+		t.Fatalf("open %d: connect did not return within %s", n, bound)
+	}
+	registered := func() bool { _, ok := f.srv.reg.Get(roStewardID); return ok }
+	if !assert.Eventually(t, registered, bound-time.Since(start), 20*time.Millisecond) {
+		t.Logf("link state:\n%s", linkTimeoutReport(f.srv))
+		t.Fatalf("open %d: connected after %s but never registered", n, time.Since(start))
+	}
+	took := time.Since(start)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, tc.Disconnect(ctx))
+	if !assert.Eventually(t, func() bool { return f.srv.reg.Count() == 0 }, bound, 20*time.Millisecond) {
+		t.Logf("link state:\n%s", linkTimeoutReport(f.srv))
+		t.Fatalf("open %d: the controller still holds the link after it closed", n)
+	}
+	return took
 }
