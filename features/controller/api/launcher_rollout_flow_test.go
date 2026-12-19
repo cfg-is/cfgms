@@ -350,10 +350,25 @@ func connectFlowSteward(t *testing.T, base string, reg *stewardregistration.Regi
 // waitFor polls cond, bounded, until it holds.
 func (s *flowSteward) waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(30 * time.Second)
+	s.waitForWithin(t, 30*time.Second, what, cond)
+}
+
+// waitPlacement is waitFor for a launcher placement: the steward places a
+// declared launcher only once its process has run client.LauncherPlacementSettle,
+// and this test's steward runs in the test binary's process, which may have
+// started less than that ago.
+func (s *flowSteward) waitPlacement(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	s.waitForWithin(t, client.LauncherPlacementSettle+30*time.Second, what, cond)
+}
+
+// waitForWithin polls cond until it holds, for at most limit.
+func (s *flowSteward) waitForWithin(t *testing.T, limit time.Duration, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(limit)
 	for !cond() {
 		if time.Now().After(deadline) {
-			t.Fatalf("%s did not happen within 30s", what)
+			t.Fatalf("%s did not happen within %s", what, limit)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
@@ -418,7 +433,7 @@ func TestLauncherRolloutFlow_DeclarationReachesPlacement(t *testing.T) {
 	rec = driver.StartLauncherRollout(steward.id, flowDeclaredLauncher)
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 
-	steward.waitFor(t, "the placement of the declared launcher", func() bool { return len(steward.spawner.spawned()) > 0 })
+	steward.waitPlacement(t, "the placement of the declared launcher", func() bool { return len(steward.spawner.spawned()) > 0 })
 	steward.assertDeliveredBySyncConfig(t, driver)
 
 	staged, err := steward.paths.StagedPath(flowDeclaredLauncher)
@@ -450,7 +465,7 @@ func TestLauncherRolloutFlow_DeclarationReachesPlacement(t *testing.T) {
 	rec = driver.StartLauncherRollout(distrusting.id, flowDeclaredLauncher)
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	const placementFailed = "Launcher convergence: placement failed; retrying on the next convergence tick"
-	distrusting.waitFor(t, "the refused placement", func() bool {
+	distrusting.waitPlacement(t, "the refused placement", func() bool {
 		_, ok := distrusting.log.FindWarn(placementFailed)
 		return ok
 	})

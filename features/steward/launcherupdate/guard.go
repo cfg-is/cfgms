@@ -17,9 +17,18 @@ import (
 )
 
 const (
+	// DefaultStartupWindow is the launcher's default startup window (its
+	// --startup-window flag): a steward run that ends sooner, a service stop
+	// included, counts as a failed startup, and the launcher rolls the steward
+	// back unless that steward version is already known-good. No installed
+	// service definition sets the flag. The floor launcher (v0.10.5) has the
+	// same 30 s default. The steward waits past it before it places a declared
+	// launcher, because the guard's service restart would otherwise roll back
+	// a steward version that has just started.
+	DefaultStartupWindow = 30 * time.Second
 	// DefaultCommitTimeout is how long a guard waits for the new launcher's
 	// commit marker before it restores the previous launcher. It covers the
-	// service restart plus the launcher's startup window (30 s by default).
+	// service restart plus the launcher's startup window (DefaultStartupWindow).
 	DefaultCommitTimeout = 3 * time.Minute
 	// DefaultRespawnCommitTimeout is how long a re-spawned guard (one that
 	// finds RestartedAt set, for example started by its boot registration

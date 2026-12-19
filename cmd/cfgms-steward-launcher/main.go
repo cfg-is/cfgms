@@ -30,6 +30,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/cfgis/cfgms/features/steward/launcherupdate"
 )
 
 func main() {
@@ -92,7 +94,7 @@ func runRun(args []string) int {
 func runSuperviseWithCtx(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	root := fs.String("root", defaultRoot(), "Install root holding current.txt + versions/")
-	startupWindow := fs.Duration("startup-window", 30*time.Second, "How long a child must run to be considered healthy")
+	startupWindow := fs.Duration("startup-window", launcherupdate.DefaultStartupWindow, "How long a child must run to be considered healthy")
 	maxRollbacks := fs.Int("max-rollbacks", 1, "Cap on auto-rollback attempts per Supervise call")
 	childArgs := fs.String("child-args", "", "Space-separated args forwarded to the supervised steward (e.g. \"--regtoken-file <path>\")")
 	certStoreDir := fs.String("cert-store-dir", defaultCertStoreDir(), "Directory where upgrade flag files are written for the steward to pick up on reconnect")
