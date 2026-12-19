@@ -57,3 +57,22 @@ func TestSQLiteProvider_ExistingDatabaseModeUnchanged(t *testing.T) {
 
 	requireMode(t, path, 0o644)
 }
+
+func TestSQLiteProvider_URIEscapedNameOwnerOnly(t *testing.T) {
+	dir := t.TempDir()
+	db, err := openDB(dir + "/a%41b#c.db")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	_, err = db.Exec("CREATE TABLE t (id INTEGER)")
+	require.NoError(t, err)
+	_, err = db.Exec("INSERT INTO t (id) VALUES (1)")
+	require.NoError(t, err)
+
+	requireMode(t, filepath.Join(dir, "aAb"), 0o600)
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	for _, e := range entries {
+		require.Contains(t, []string{"aAb", "aAb-wal", "aAb-shm"}, e.Name())
+		requireMode(t, filepath.Join(dir, e.Name()), 0o600)
+	}
+}

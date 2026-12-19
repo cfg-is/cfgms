@@ -1059,45 +1059,66 @@ func TestRepairPaths_RootsDedupeAndDropShallowDirectories(t *testing.T) {
 	assert.Empty(t, repairPaths{dataDir: volRoot, logDir: filepath.Join(volRoot, "steward-shallow")}.roots(), "never the top of a volume or a direct child of it")
 }
 
-// TestRepair_LinkOpenProbe opens and reopens the report-only link against a
-// series of fresh test controllers, as the repair tests do, and fails with the
-// link timeout report when one open does not register within the 20 s bound
-// waitConnected uses. It is a diagnostic for the link open that sometimes
-// never registers on the Windows cmd/steward 4/4 leg.
+// TestRepair_LinkOpenProbe opens and closes the report-only link many times
+// against a series of fresh test controllers, as the repair tests do. An open
+// that has not registered after linkProbeSlow is reported with the link timeout
+// report taken while it is still waiting; one that does not register within the
+// 20 s waitConnected bound fails at once. It is a diagnostic for the link open
+// that sometimes never registers on the Windows cmd/steward 4/4 leg.
 func TestRepair_LinkOpenProbe(t *testing.T) {
 	prevBudget := reportOnlyConnectBudget
 	reportOnlyConnectBudget = 10 * time.Second
 	t.Cleanup(func() { reportOnlyConnectBudget = prevBudget })
 
-	const servers, opensPerServer = 20, 2
-	deadline := time.Now().Add(60 * time.Second)
+	const servers, opensPerServer = 15, 20
+	deadline := time.Now().Add(150 * time.Second)
 	var opens []time.Duration
+	var slow []string
 	for i := 0; i < servers && time.Now().Before(deadline); i++ {
 		t.Run(fmt.Sprintf("server-%02d", i), func(t *testing.T) {
 			f := newROFixture(t, trustSourceCompileBaked)
-			for j := 0; j < opensPerServer; j++ {
-				opens = append(opens, probeLinkOpen(t, f, j))
+			for j := 0; j < opensPerServer && time.Now().Before(deadline); j++ {
+				took, report := probeLinkOpen(t, f, j)
+				opens = append(opens, took)
+				if report != "" {
+					slow = append(slow, fmt.Sprintf("server %d open %d registered after %s; state while it waited:\n%s", i, j, took, report))
+				}
 			}
 		})
 		if t.Failed() {
 			return
 		}
 	}
+	require.NotEmpty(t, opens)
 	var longest, total time.Duration
 	for _, d := range opens {
 		total += d
 		longest = max(longest, d)
 	}
-	require.NotEmpty(t, opens)
-	t.Logf("link opens: %d, mean %s, longest %s", len(opens), total/time.Duration(len(opens)), longest)
+	t.Logf("link opens: %d, mean %s, longest %s, slower than %s: %d", len(opens), total/time.Duration(len(opens)), longest, linkProbeSlow, len(slow))
+	for i, r := range slow {
+		if i == 2 {
+			break
+		}
+		t.Log(r)
+	}
+	assert.Empty(t, slow, "link opens slower than %s", linkProbeSlow)
 }
 
+// linkProbeSlow is when the probe takes a report of an open still waiting.
+const linkProbeSlow = 5 * time.Second
+
 // probeLinkOpen opens the report-only link on f, waits until the controller has
-// registered it, closes it and waits until the controller has dropped it. It
-// returns the time from the start of the open to the registration.
-func probeLinkOpen(t *testing.T, f *roFixture, n int) time.Duration {
+// registered it, closes it and waits until the controller has dropped it. The
+// link's context is cancelled after the close, so the host-facts collection the
+// open starts does not outlive it. It returns the time from the start of the
+// open to the registration, and the report taken at linkProbeSlow when the open
+// was still waiting then.
+func probeLinkOpen(t *testing.T, f *roFixture, n int) (time.Duration, string) {
 	t.Helper()
 	const bound = 20 * time.Second
+	ctx, cancelLink := context.WithCancel(context.Background())
+	defer cancelLink()
 	start := time.Now()
 	type opened struct {
 		tc  *client.TransportClient
@@ -1105,34 +1126,42 @@ func probeLinkOpen(t *testing.T, f *roFixture, n int) time.Duration {
 	}
 	ch := make(chan opened, 1)
 	go func() {
-		tc, err := connectReportOnly(context.Background(), f.dir, trustSourceCompileBaked, logging.NewLogger("error"))
+		tc, err := connectReportOnly(ctx, f.dir, trustSourceCompileBaked, logging.NewLogger("error"))
 		ch <- opened{tc, err}
 	}()
-	var tc *client.TransportClient
-	select {
-	case r := <-ch:
-		if r.err != nil {
-			t.Logf("link state:\n%s", linkTimeoutReport(f.srv))
-			t.Fatalf("open %d failed after %s: %v", n, time.Since(start), r.err)
-		}
-		tc = r.tc
-	case <-time.After(bound):
-		t.Logf("link state:\n%s", linkTimeoutReport(f.srv))
-		t.Fatalf("open %d: connect did not return within %s", n, bound)
-	}
 	registered := func() bool { _, ok := f.srv.reg.Get(roStewardID); return ok }
-	if !assert.Eventually(t, registered, bound-time.Since(start), 20*time.Millisecond) {
-		t.Logf("link state:\n%s", linkTimeoutReport(f.srv))
-		t.Fatalf("open %d: connected after %s but never registered", n, time.Since(start))
+	var tc *client.TransportClient
+	var slowReport string
+	slowAt := time.NewTimer(linkProbeSlow)
+	defer slowAt.Stop()
+	poll := time.NewTicker(20 * time.Millisecond)
+	defer poll.Stop()
+	timeout := time.NewTimer(bound)
+	defer timeout.Stop()
+	for tc == nil || !registered() {
+		select {
+		case r := <-ch:
+			if r.err != nil {
+				t.Logf("link state:\n%s", linkTimeoutReport(f.srv))
+				t.Fatalf("open %d failed after %s: %v", n, time.Since(start), r.err)
+			}
+			tc = r.tc
+		case <-slowAt.C:
+			slowReport = fmt.Sprintf("connect returned: %v\n%s", tc != nil, linkTimeoutReport(f.srv))
+		case <-poll.C:
+		case <-timeout.C:
+			t.Logf("connect returned: %v\nlink state:\n%s", tc != nil, linkTimeoutReport(f.srv))
+			t.Fatalf("open %d did not register within %s", n, bound)
+		}
 	}
 	took := time.Since(start)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	dctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	require.NoError(t, tc.Disconnect(ctx))
+	require.NoError(t, tc.Disconnect(dctx))
 	if !assert.Eventually(t, func() bool { return f.srv.reg.Count() == 0 }, bound, 20*time.Millisecond) {
 		t.Logf("link state:\n%s", linkTimeoutReport(f.srv))
 		t.Fatalf("open %d: the controller still holds the link after it closed", n)
 	}
-	return took
+	return took, slowReport
 }
