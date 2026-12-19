@@ -54,13 +54,17 @@ func (allowAllAuthorizer) AuthorizeTriggerSetup(context.Context, SetupAction, *T
 	return nil
 }
 
-// recordingAuditor keeps every event; fail makes it refuse to record.
+// recordingAuditor keeps every event; fail makes it refuse to record, and so does an
+// ended request context.
 type recordingAuditor struct {
 	events []SetupAuditEvent
 	fail   bool
 }
 
-func (a *recordingAuditor) RecordTriggerSetup(_ context.Context, ev SetupAuditEvent) error {
+func (a *recordingAuditor) RecordTriggerSetup(ctx context.Context, ev SetupAuditEvent) error {
+	if err := ctx.Err(); err != nil {
+		return err // as a real audit store refuses a request that has ended
+	}
 	if a.fail {
 		return errors.New("audit store down")
 	}

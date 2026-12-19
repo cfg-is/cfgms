@@ -25,6 +25,9 @@ var _ business.TriggerStore = (*SQLiteTriggerStore)(nil)
 // Compile-time assertion that SQLiteTriggerStore offers the conditional state update.
 var _ business.TriggerStateUpdater = (*SQLiteTriggerStore)(nil)
 
+// Compile-time assertion that SQLiteTriggerStore offers the conditional full-record write.
+var _ business.TriggerConditionalStorer = (*SQLiteTriggerStore)(nil)
+
 // UpdateTriggerState changes the status and payload of an existing trigger while its
 // updated_at still equals expectedUpdatedAt (business.TriggerStateUpdater).
 func (s *SQLiteTriggerStore) UpdateTriggerState(ctx context.Context, id string, expectedUpdatedAt time.Time, status string, payload []byte, newUpdatedAt time.Time) (bool, error) {
@@ -62,19 +65,9 @@ func (s *SQLiteTriggerStore) Close() error {
 // the one it replaces (business.NextTriggerUpdatedAt). The value is computed in Go, not
 // in SQL: updated_at is RFC3339Nano text, which does not compare in time order.
 func (s *SQLiteTriggerStore) StoreTrigger(ctx context.Context, record *business.TriggerRecord) error {
-	if record == nil {
-		return fmt.Errorf("sqlite: trigger record cannot be nil")
-	}
-	if record.ID == "" {
-		return fmt.Errorf("sqlite: trigger ID is required")
-	}
-	if record.TenantID == "" {
-		return fmt.Errorf("sqlite: trigger TenantID is required")
-	}
-
-	methodJSON, err := marshalJSONSlice(record.WebhookMethod)
+	methodJSON, err := writableTrigger(record)
 	if err != nil {
-		return fmt.Errorf("sqlite: failed to marshal webhook_method: %w", err)
+		return err
 	}
 
 	// A BEGIN IMMEDIATE that meets another writer's lock rolls back whole, so a retry
@@ -119,22 +112,91 @@ func storeTriggerOnConn(ctx context.Context, conn *sql.Conn, record *business.Tr
 	updatedAt := business.NextTriggerUpdatedAt(stored, now)
 
 	// Use INSERT OR REPLACE for upsert semantics.
-	_, err := conn.ExecContext(ctx, `
-		INSERT OR REPLACE INTO triggers
-			(id, tenant_id, name, type, status, workflow_name,
-			 created_at, updated_at,
+	args := append([]interface{}{record.ID, formatTime(record.CreatedAt), formatTime(updatedAt)},
+		triggerWriteArgs(record, methodJSON)...)
+	_, err := conn.ExecContext(ctx, `INSERT OR REPLACE INTO triggers `+triggerInsertColumns, args...)
+	return updatedAt, err
+}
+
+// writableTrigger checks that record may be written (non-nil, non-empty ID and TenantID)
+// and returns its webhook methods as JSON text.
+func writableTrigger(record *business.TriggerRecord) (string, error) {
+	if record == nil {
+		return "", fmt.Errorf("sqlite: trigger record cannot be nil")
+	}
+	if record.ID == "" {
+		return "", fmt.Errorf("sqlite: trigger ID is required")
+	}
+	if record.TenantID == "" {
+		return "", fmt.Errorf("sqlite: trigger TenantID is required")
+	}
+	methodJSON, err := marshalJSONSlice(record.WebhookMethod)
+	if err != nil {
+		return "", fmt.Errorf("sqlite: failed to marshal webhook_method: %w", err)
+	}
+	return methodJSON, nil
+}
+
+// triggerInsertColumns is the column list and placeholders of a whole-record insert:
+// id, created_at, updated_at, then triggerWriteArgs.
+const triggerInsertColumns = `
+			(id, created_at, updated_at,
+			 tenant_id, name, type, status, workflow_name,
 			 webhook_path, webhook_method,
 			 bearer_ref, hmac_ref, apikey_ref, basic_user_ref, basic_pass_ref,
 			 payload)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		record.ID,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+
+// Compile-time assertion that SQLiteTriggerStore offers the insert-only create.
+var _ business.TriggerInserter = (*SQLiteTriggerStore)(nil)
+
+// InsertTrigger creates record only when no trigger with its ID exists, in any tenant
+// (business.TriggerInserter). An existing ID returns false with a nil error and leaves
+// the stored record untouched. created_at is the record's, or now when zero; updated_at
+// is a first write's (business.NextTriggerUpdatedAt of no stored value). On success
+// record.CreatedAt and record.UpdatedAt carry the stored values.
+func (s *SQLiteTriggerStore) InsertTrigger(ctx context.Context, record *business.TriggerRecord) (bool, error) {
+	methodJSON, err := writableTrigger(record)
+	if err != nil {
+		return false, err
+	}
+	now := nowUTC()
+	createdAt := record.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = now
+	}
+	updatedAt := business.NextTriggerUpdatedAt(time.Time{}, now)
+	args := append([]interface{}{record.ID, formatTime(createdAt), formatTime(updatedAt)},
+		triggerWriteArgs(record, methodJSON)...)
+	var inserted bool
+	err = retryOnBusy(ctx, func() error {
+		res, err := s.db.ExecContext(ctx, `INSERT INTO triggers `+triggerInsertColumns+` ON CONFLICT(id) DO NOTHING`, args...)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		inserted = n == 1
+		return err
+	})
+	if err != nil {
+		return false, fmt.Errorf("sqlite: failed to insert trigger %s: %w", record.ID, err)
+	}
+	if inserted {
+		record.CreatedAt, record.UpdatedAt = createdAt, updatedAt
+	}
+	return inserted, nil
+}
+
+// triggerWriteArgs is the values of the columns a write of record sets, other than its
+// identity and timestamps, in the order both StoreTrigger and StoreTriggerIfUnchanged
+// name them.
+func triggerWriteArgs(record *business.TriggerRecord, methodJSON string) []interface{} {
+	return []interface{}{
 		record.TenantID,
 		record.Name,
 		record.Type,
 		record.Status,
 		record.WorkflowName,
-		formatTime(record.CreatedAt),
-		formatTime(updatedAt),
 		record.WebhookPath,
 		methodJSON,
 		record.BearerTokenRef,
@@ -143,8 +205,71 @@ func storeTriggerOnConn(ctx context.Context, conn *sql.Conn, record *business.Tr
 		record.BasicUsernameRef,
 		record.BasicCredentialRef,
 		record.ConfigPayload,
-	)
-	return updatedAt, err
+	}
+}
+
+// StoreTriggerIfUnchanged writes the whole of an existing trigger record while its stored
+// updated_at still equals expectedUpdatedAt (business.TriggerConditionalStorer). The read
+// and the write run in one BEGIN IMMEDIATE transaction; the record is never created and
+// its stored created_at is kept. On success record.UpdatedAt and record.CreatedAt carry
+// the stored values.
+func (s *SQLiteTriggerStore) StoreTriggerIfUnchanged(ctx context.Context, record *business.TriggerRecord, expectedUpdatedAt time.Time) (bool, error) {
+	methodJSON, err := writableTrigger(record)
+	if err != nil {
+		return false, err
+	}
+	var applied bool
+	var updatedAt, createdAt time.Time
+	err = retryOnBusy(ctx, func() error {
+		return inImmediateTx(ctx, s.db, func(conn *sql.Conn) error {
+			var err error
+			applied, updatedAt, createdAt, err = storeTriggerIfUnchangedOnConn(ctx, conn, record, methodJSON, expectedUpdatedAt)
+			return err
+		})
+	})
+	if err != nil {
+		return false, fmt.Errorf("sqlite: failed to store trigger %s: %w", record.ID, err)
+	}
+	if applied {
+		record.UpdatedAt, record.CreatedAt = updatedAt, createdAt
+	}
+	return applied, nil
+}
+
+// storeTriggerIfUnchangedOnConn writes record on conn, inside the caller's transaction,
+// only when the stored updated_at is expectedUpdatedAt. It returns whether it wrote and
+// the updated_at and created_at the row then holds.
+func storeTriggerIfUnchangedOnConn(ctx context.Context, conn *sql.Conn, record *business.TriggerRecord, methodJSON string, expectedUpdatedAt time.Time) (bool, time.Time, time.Time, error) {
+	var storedStr, createdStr string
+	switch err := conn.QueryRowContext(ctx, `SELECT updated_at, created_at FROM triggers WHERE id = ?`, record.ID).Scan(&storedStr, &createdStr); {
+	case errors.Is(err, sql.ErrNoRows):
+		return false, time.Time{}, time.Time{}, nil
+	case err != nil:
+		return false, time.Time{}, time.Time{}, err
+	}
+	// Readers see the stored text through parseTime (a value that does not parse reads
+	// as the zero time), so the comparison is on what the caller was able to read.
+	stored := parseTime(storedStr)
+	if formatTime(stored) != formatTime(expectedUpdatedAt) {
+		return false, time.Time{}, time.Time{}, nil
+	}
+	updatedAt := business.NextTriggerUpdatedAt(stored, nowUTC())
+	args := append(triggerWriteArgs(record, methodJSON), formatTime(updatedAt), record.ID, storedStr)
+	res, err := conn.ExecContext(ctx, `
+		UPDATE triggers SET
+			tenant_id = ?, name = ?, type = ?, status = ?, workflow_name = ?,
+			webhook_path = ?, webhook_method = ?,
+			bearer_ref = ?, hmac_ref = ?, apikey_ref = ?, basic_user_ref = ?, basic_pass_ref = ?,
+			payload = ?, updated_at = ?
+		WHERE id = ? AND updated_at = ?`, args...)
+	if err != nil {
+		return false, time.Time{}, time.Time{}, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, time.Time{}, time.Time{}, err
+	}
+	return n == 1, updatedAt, parseTime(createdStr), nil
 }
 
 // GetTrigger retrieves a trigger by ID. Returns ErrTriggerNotFound when absent.

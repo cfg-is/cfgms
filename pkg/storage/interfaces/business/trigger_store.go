@@ -114,3 +114,25 @@ type TriggerStore interface {
 type TriggerStateUpdater interface {
 	UpdateTriggerState(ctx context.Context, id string, expectedUpdatedAt time.Time, status string, payload []byte, newUpdatedAt time.Time) (bool, error)
 }
+
+// TriggerConditionalStorer is an optional TriggerStore capability: it writes a whole
+// existing record, as StoreTrigger does, but only while the stored updated_at still
+// equals expectedUpdatedAt (a compare-and-swap). The record is never created. The new
+// updated_at is NextTriggerUpdatedAt of the stored value, applied atomically with the
+// write, and record.UpdatedAt is set to it on success. It returns false with a nil error
+// when the record no longer exists or was changed since it was read. A trigger
+// manager uses it for every write of an existing trigger that is decided on a read of
+// the stored record, so a change stored after that read (a revocation, a stop) is
+// never overwritten from a stale copy.
+type TriggerConditionalStorer interface {
+	StoreTriggerIfUnchanged(ctx context.Context, record *TriggerRecord, expectedUpdatedAt time.Time) (bool, error)
+}
+
+// TriggerInserter is an optional TriggerStore capability: it creates a record only when
+// no record with its ID exists (insert-only). It never replaces an existing record of
+// any tenant. It returns false with a nil error when the ID is taken. created_at and
+// updated_at are set as StoreTrigger sets them for a new record, and record.UpdatedAt
+// (and record.CreatedAt when zero) is set to the stored value on success.
+type TriggerInserter interface {
+	InsertTrigger(ctx context.Context, record *TriggerRecord) (bool, error)
+}

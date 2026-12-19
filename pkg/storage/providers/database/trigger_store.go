@@ -7,6 +7,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -20,6 +21,9 @@ var _ business.TriggerStore = (*DatabaseTriggerStore)(nil)
 
 // Compile-time assertion that DatabaseTriggerStore offers the conditional state update.
 var _ business.TriggerStateUpdater = (*DatabaseTriggerStore)(nil)
+
+// Compile-time assertion that DatabaseTriggerStore offers the conditional full-record write.
+var _ business.TriggerConditionalStorer = (*DatabaseTriggerStore)(nil)
 
 // UpdateTriggerState changes the status and payload of an existing trigger while its
 // updated_at still equals expectedUpdatedAt (business.TriggerStateUpdater).
@@ -42,6 +46,65 @@ func (s *DatabaseTriggerStore) UpdateTriggerState(ctx context.Context, id string
 		return false, fmt.Errorf("database: failed to update trigger %s: %w", id, err)
 	}
 	return n == 1, nil
+}
+
+// triggerWriteArgs is the values of the columns a write of record sets, other than its
+// identity and timestamps, in the order both StoreTrigger and StoreTriggerIfUnchanged
+// name them.
+func triggerWriteArgs(record *business.TriggerRecord, methodJSON []byte) []interface{} {
+	return []interface{}{
+		record.TenantID,
+		record.Name,
+		record.Type,
+		record.Status,
+		record.WorkflowName,
+		record.WebhookPath,
+		methodJSON,
+		nullableString(record.BearerTokenRef),
+		nullableString(record.HMACSecretRef),
+		nullableString(record.APICredentialRef),
+		nullableString(record.BasicUsernameRef),
+		nullableString(record.BasicCredentialRef),
+		nullableBytes(record.ConfigPayload),
+	}
+}
+
+// StoreTriggerIfUnchanged writes the whole of an existing trigger record while its stored
+// updated_at still equals expectedUpdatedAt (business.TriggerConditionalStorer). It is
+// one UPDATE, so the compare and the write are atomic; the record is never created and
+// its stored created_at is kept. The new updated_at is the later of now and the stored
+// value plus one microsecond (business.NextTriggerUpdatedAt, applied in SQL as in
+// StoreTrigger). On success record.UpdatedAt and record.CreatedAt carry the stored values.
+func (s *DatabaseTriggerStore) StoreTriggerIfUnchanged(ctx context.Context, record *business.TriggerRecord, expectedUpdatedAt time.Time) (bool, error) {
+	if record == nil {
+		return false, fmt.Errorf("database: trigger record cannot be nil")
+	}
+	methodJSON, err := writableTrigger(record)
+	if err != nil {
+		return false, err
+	}
+	args := append(triggerWriteArgs(record, methodJSON), time.Now().UTC(), record.ID, expectedUpdatedAt)
+	var updatedAt, createdAt time.Time
+	// The GREATEST step matches business.TriggerUpdatedAtStep.
+	err = s.db.QueryRowContext(ctx, `
+		UPDATE cfgms_triggers SET
+			tenant_id = $1, name = $2, type = $3, status = $4, workflow_name = $5,
+			webhook_path = $6, webhook_method = $7,
+			bearer_token_ref = $8, hmac_secret_ref = $9, apikey_ref = $10,
+			basic_username_ref = $11, basic_password_ref = $12,
+			config_payload = $13,
+			updated_at = GREATEST($14::timestamptz, updated_at + interval '1 microsecond')
+		WHERE id = $15 AND updated_at = $16
+		RETURNING updated_at, created_at`, args...,
+	).Scan(&updatedAt, &createdAt)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return false, nil
+	case err != nil:
+		return false, fmt.Errorf("database: failed to store trigger %s: %w", record.ID, err)
+	}
+	record.UpdatedAt, record.CreatedAt = updatedAt.UTC(), createdAt.UTC()
+	return true, nil
 }
 
 // DatabaseTriggerStore implements business.TriggerStore using PostgreSQL.
@@ -85,11 +148,9 @@ func (s *DatabaseTriggerStore) StoreTrigger(ctx context.Context, record *busines
 	if record == nil {
 		return fmt.Errorf("database: trigger record cannot be nil")
 	}
-	if record.ID == "" {
-		return fmt.Errorf("database: trigger ID is required")
-	}
-	if record.TenantID == "" {
-		return fmt.Errorf("database: trigger TenantID is required")
+	methodJSON, err := writableTrigger(record)
+	if err != nil {
+		return err
 	}
 
 	now := time.Now().UTC()
@@ -97,21 +158,10 @@ func (s *DatabaseTriggerStore) StoreTrigger(ctx context.Context, record *busines
 		record.CreatedAt = now
 	}
 
-	methodJSON, err := json.Marshal(record.WebhookMethod)
-	if err != nil {
-		return fmt.Errorf("database: failed to marshal webhook_method for trigger %s: %w", record.ID, err)
-	}
-
 	// The GREATEST step matches business.TriggerUpdatedAtStep.
 	var stored time.Time
-	err = s.db.QueryRowContext(ctx, `
-		INSERT INTO cfgms_triggers
-			(id, tenant_id, name, type, status, workflow_name,
-			 created_at, updated_at,
-			 webhook_path, webhook_method,
-			 bearer_token_ref, hmac_secret_ref, apikey_ref, basic_username_ref, basic_password_ref,
-			 config_payload)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+	args := append([]interface{}{record.ID, record.CreatedAt, now}, triggerWriteArgs(record, methodJSON)...)
+	err = s.db.QueryRowContext(ctx, dbTriggerInsert+`
 		ON CONFLICT (id) DO UPDATE SET
 			tenant_id          = EXCLUDED.tenant_id,
 			name               = EXCLUDED.name,
@@ -127,29 +177,76 @@ func (s *DatabaseTriggerStore) StoreTrigger(ctx context.Context, record *busines
 			basic_username_ref = EXCLUDED.basic_username_ref,
 			basic_password_ref = EXCLUDED.basic_password_ref,
 			config_payload     = EXCLUDED.config_payload
-		RETURNING updated_at`,
-		record.ID,
-		record.TenantID,
-		record.Name,
-		record.Type,
-		record.Status,
-		record.WorkflowName,
-		record.CreatedAt,
-		now,
-		record.WebhookPath,
-		methodJSON,
-		nullableString(record.BearerTokenRef),
-		nullableString(record.HMACSecretRef),
-		nullableString(record.APICredentialRef),
-		nullableString(record.BasicUsernameRef),
-		nullableString(record.BasicCredentialRef),
-		nullableBytes(record.ConfigPayload),
+		RETURNING updated_at`, args...,
 	).Scan(&stored)
 	if err != nil {
 		return fmt.Errorf("database: failed to store trigger %s: %w", record.ID, err)
 	}
 	record.UpdatedAt = stored.UTC()
 	return nil
+}
+
+// dbTriggerInsert is the insert of a whole record: id, created_at, updated_at, then
+// triggerWriteArgs.
+const dbTriggerInsert = `
+		INSERT INTO cfgms_triggers
+			(id, created_at, updated_at,
+			 tenant_id, name, type, status, workflow_name,
+			 webhook_path, webhook_method,
+			 bearer_token_ref, hmac_secret_ref, apikey_ref, basic_username_ref, basic_password_ref,
+			 config_payload)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`
+
+// writableTrigger checks that a non-nil record may be written (non-empty ID and
+// TenantID) and returns its webhook methods as JSON.
+func writableTrigger(record *business.TriggerRecord) ([]byte, error) {
+	if record.ID == "" {
+		return nil, fmt.Errorf("database: trigger ID is required")
+	}
+	if record.TenantID == "" {
+		return nil, fmt.Errorf("database: trigger TenantID is required")
+	}
+	methodJSON, err := json.Marshal(record.WebhookMethod)
+	if err != nil {
+		return nil, fmt.Errorf("database: failed to marshal webhook_method for trigger %s: %w", record.ID, err)
+	}
+	return methodJSON, nil
+}
+
+// Compile-time assertion that DatabaseTriggerStore offers the insert-only create.
+var _ business.TriggerInserter = (*DatabaseTriggerStore)(nil)
+
+// InsertTrigger creates record only when no trigger with its ID exists, in any tenant
+// (business.TriggerInserter): one INSERT ... ON CONFLICT (id) DO NOTHING, so an existing
+// record is never replaced and an existing ID returns false with a nil error. created_at
+// is the record's, or now when zero; updated_at is now. On success record.CreatedAt and
+// record.UpdatedAt carry the stored values.
+func (s *DatabaseTriggerStore) InsertTrigger(ctx context.Context, record *business.TriggerRecord) (bool, error) {
+	if record == nil {
+		return false, fmt.Errorf("database: trigger record cannot be nil")
+	}
+	methodJSON, err := writableTrigger(record)
+	if err != nil {
+		return false, err
+	}
+	now := time.Now().UTC()
+	createdAt := record.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = now
+	}
+	args := append([]interface{}{record.ID, createdAt, now}, triggerWriteArgs(record, methodJSON)...)
+	var updatedAt, storedCreated time.Time
+	err = s.db.QueryRowContext(ctx, dbTriggerInsert+`
+		ON CONFLICT (id) DO NOTHING
+		RETURNING updated_at, created_at`, args...).Scan(&updatedAt, &storedCreated)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return false, nil
+	case err != nil:
+		return false, fmt.Errorf("database: failed to insert trigger %s: %w", record.ID, err)
+	}
+	record.UpdatedAt, record.CreatedAt = updatedAt.UTC(), storedCreated.UTC()
+	return true, nil
 }
 
 // GetTrigger retrieves a trigger by ID. Returns ErrTriggerNotFound when absent.

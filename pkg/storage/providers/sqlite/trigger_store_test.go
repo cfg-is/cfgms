@@ -407,3 +407,115 @@ func TestSQLiteTriggerStore_UpdateTriggerState(t *testing.T) {
 	_, err = store.GetTrigger(ctx, "cas-1")
 	assert.ErrorIs(t, err, business.ErrTriggerNotFound, "a deleted record is never re-created")
 }
+
+// TestSQLiteTriggerStore_StoreTriggerIfUnchanged: the conditional full-record write
+// applies to an unchanged record only, advances updated_at, keeps created_at, and never
+// creates a record.
+func TestSQLiteTriggerStore_StoreTriggerIfUnchanged(t *testing.T) {
+	store := newTestTriggerStore(t)
+	ctx := context.Background()
+	require.NoError(t, store.StoreTrigger(ctx, testTriggerRecord("cond-1", "tenant-a")))
+	read, err := store.GetTrigger(ctx, "cond-1")
+	require.NoError(t, err)
+
+	next := testTriggerRecord("cond-1", "tenant-a")
+	next.Name, next.Status, next.ConfigPayload = "renamed", "inactive", []byte(`{"v":3}`)
+	next.HMACSecretRef = ""
+	ok, err := store.StoreTriggerIfUnchanged(ctx, next, read.UpdatedAt)
+	require.NoError(t, err)
+	require.True(t, ok)
+	got, err := store.GetTrigger(ctx, "cond-1")
+	require.NoError(t, err)
+	assert.Equal(t, "renamed", got.Name)
+	assert.Equal(t, "inactive", got.Status)
+	assert.Equal(t, []byte(`{"v":3}`), got.ConfigPayload)
+	assert.Empty(t, got.HMACSecretRef, "the whole record is written")
+	assert.True(t, got.UpdatedAt.After(read.UpdatedAt), "updated_at advances")
+	assert.True(t, next.UpdatedAt.Equal(got.UpdatedAt), "the record carries the stored updated_at")
+	assert.True(t, got.CreatedAt.Equal(read.CreatedAt), "created_at is kept")
+	assert.True(t, next.CreatedAt.Equal(read.CreatedAt))
+
+	stale := testTriggerRecord("cond-1", "tenant-a")
+	stale.Name = "stale"
+	ok, err = store.StoreTriggerIfUnchanged(ctx, stale, read.UpdatedAt)
+	require.NoError(t, err)
+	assert.False(t, ok, "a record changed since it was read is not written")
+	after, err := store.GetTrigger(ctx, "cond-1")
+	require.NoError(t, err)
+	assert.Equal(t, "renamed", after.Name)
+	assert.True(t, after.UpdatedAt.Equal(got.UpdatedAt), "the refused write leaves the record alone")
+
+	ok, err = store.StoreTriggerIfUnchanged(ctx, testTriggerRecord("cond-missing", "tenant-a"), read.UpdatedAt)
+	require.NoError(t, err)
+	assert.False(t, ok)
+	_, err = store.GetTrigger(ctx, "cond-missing")
+	assert.ErrorIs(t, err, business.ErrTriggerNotFound, "a missing record is never created")
+
+	_, err = store.StoreTriggerIfUnchanged(ctx, nil, read.UpdatedAt)
+	assert.Error(t, err)
+	_, err = store.StoreTriggerIfUnchanged(ctx, &business.TriggerRecord{TenantID: "tenant-a"}, read.UpdatedAt)
+	assert.Error(t, err)
+}
+
+// TestSQLiteTriggerStore_StoreTriggerIfUnchangedAfterFutureStamp: when the stored
+// updated_at is ahead of this writer's clock, the conditional write still stores a later
+// one, so other nodes see the change.
+func TestSQLiteTriggerStore_StoreTriggerIfUnchangedAfterFutureStamp(t *testing.T) {
+	store := newTestTriggerStore(t)
+	ctx := context.Background()
+	require.NoError(t, store.StoreTrigger(ctx, testTriggerRecord("cond-2", "tenant-a")))
+	read, err := store.GetTrigger(ctx, "cond-2")
+	require.NoError(t, err)
+	future := time.Now().UTC().Add(time.Hour)
+	ok, err := store.UpdateTriggerState(ctx, "cond-2", read.UpdatedAt, read.Status, read.ConfigPayload, future)
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	rec := testTriggerRecord("cond-2", "tenant-a")
+	ok, err = store.StoreTriggerIfUnchanged(ctx, rec, future)
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.True(t, rec.UpdatedAt.After(future), "updated_at %s must be after the stored %s", rec.UpdatedAt, future)
+}
+
+// TestSQLiteTriggerStore_InsertTriggerIsInsertOnly: InsertTrigger creates a record,
+// and an insert of a taken id (here naming another tenant) writes nothing and reports
+// false, leaving the first record whole.
+func TestSQLiteTriggerStore_InsertTriggerIsInsertOnly(t *testing.T) {
+	store := newTestTriggerStore(t)
+	ctx := context.Background()
+	first := testTriggerRecord("ins-1", "tenant-a")
+	first.Status = "inactive"
+	ok, err := store.InsertTrigger(ctx, first)
+	require.NoError(t, err)
+	require.True(t, ok)
+	got, err := store.GetTrigger(ctx, "ins-1")
+	require.NoError(t, err)
+	assert.Equal(t, "tenant-a", got.TenantID)
+	assert.Equal(t, first.Name, got.Name)
+	assert.Equal(t, "inactive", got.Status)
+	assert.Equal(t, first.HMACSecretRef, got.HMACSecretRef)
+	assert.Equal(t, first.WebhookMethod, got.WebhookMethod)
+	assert.Equal(t, first.ConfigPayload, got.ConfigPayload)
+	assert.True(t, first.UpdatedAt.Equal(got.UpdatedAt), "the record carries the stored updated_at")
+	assert.True(t, first.CreatedAt.Equal(got.CreatedAt))
+
+	other := testTriggerRecord("ins-1", "tenant-b")
+	other.Status, other.ConfigPayload = "active", []byte(`{"owner":"mallory"}`)
+	ok, err = store.InsertTrigger(ctx, other)
+	require.NoError(t, err)
+	assert.False(t, ok, "a taken id is never replaced")
+	kept, err := store.GetTrigger(ctx, "ins-1")
+	require.NoError(t, err)
+	assert.Equal(t, "tenant-a", kept.TenantID)
+	assert.Equal(t, "inactive", kept.Status)
+	assert.Equal(t, first.ConfigPayload, kept.ConfigPayload)
+	assert.True(t, kept.UpdatedAt.Equal(got.UpdatedAt), "the refused insert leaves the record alone")
+
+	_, err = store.InsertTrigger(ctx, nil)
+	assert.Error(t, err)
+	_, err = store.InsertTrigger(ctx, &business.TriggerRecord{TenantID: "tenant-a"})
+	assert.Error(t, err)
+	_, err = store.InsertTrigger(ctx, &business.TriggerRecord{ID: "ins-2"})
+	assert.Error(t, err)
+}

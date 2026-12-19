@@ -53,6 +53,7 @@ var rootReadClassification = map[string]rootReadEntry{
 	"/api/v1/accounts":                                               {rootReadCrossing, ""},
 	"/api/v1/accounts/{username}":                                    {rootReadCrossing, ""},
 	"/api/v1/accounts/{username}/certs":                              {rootReadCrossing, ""},
+	"/api/v1/accounts/{username}/set-up":                             {rootReadCrossing, ""},
 	"/api/v1/accounts/{username}/webauthn/credentials":               {rootReadCrossing, ""},
 	"/api/v1/api-keys":                                               {rootReadCrossing, ""},
 	"/api/v1/api-keys/{id}":                                          {rootReadCrossing, ""},

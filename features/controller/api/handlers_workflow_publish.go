@@ -142,15 +142,22 @@ func (s *Server) accountHoldsPermissionIn(ctx context.Context, acct *account, pe
 		return false
 	}
 	if acct.RootScope {
-		if rootAgentSession(acct) || s.tenantManager == nil {
-			return false
-		}
-		return s.authorizeRootScopedTenantAccess(ctx, acct.ID, tenantID) == tenantAuthAllowed
+		return s.rootScopeReach(ctx, acct, tenantID)
 	}
 	if !slices.Contains(acct.Permissions, permission) {
 		return false
 	}
 	return s.tenantSubtreeContains(ctx, acct.TenantID, tenantID)
+}
+
+// rootScopeReach reports whether acct, a root-scope account, reaches tenantID now: the
+// root tenant itself, or a tenant authorizeRootScopedTenantAccess allows for it (an
+// active ADR-025 crossing). A root agent account reaches nothing here.
+func (s *Server) rootScopeReach(ctx context.Context, acct *account, tenantID string) bool {
+	if rootAgentSession(acct) || s.tenantManager == nil {
+		return false
+	}
+	return s.authorizeRootScopedTenantAccess(ctx, acct.ID, tenantID) == tenantAuthAllowed
 }
 
 // publicationSigner adapts a live account to workflow.PublicationSigner.

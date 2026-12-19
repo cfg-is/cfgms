@@ -412,3 +412,90 @@ func TestDatabaseTriggerStore_StoreTriggerUpdatedAtAdvances(t *testing.T) {
 	assert.True(t, got.UpdatedAt.After(future), "updated_at %s must be after the stored %s", got.UpdatedAt, future)
 	assert.True(t, rec.UpdatedAt.Equal(got.UpdatedAt), "the record carries the stored updated_at")
 }
+
+// TestDatabaseTriggerStore_StoreTriggerIfUnchangedIsConditional: the conditional
+// full-record write applies to an unchanged record only, stores an updated_at later than
+// the one it replaced, keeps created_at and never creates a record.
+func TestDatabaseTriggerStore_StoreTriggerIfUnchangedIsConditional(t *testing.T) {
+	store := newTestTriggerStore(t)
+	ctx := context.Background()
+	require.NoError(t, store.StoreTrigger(ctx, testTriggerRecord("pg-cond", "tenant-a")))
+	read, err := store.GetTrigger(ctx, "pg-cond")
+	require.NoError(t, err)
+
+	rec := testTriggerRecord("pg-cond", "tenant-a")
+	rec.Status, rec.Name = "inactive", "renamed"
+	rec.BearerTokenRef, rec.HMACSecretRef = "", "secrets/tenant-a/pg-cond/hmac-2"
+	rec.APICredentialRef, rec.BasicUsernameRef, rec.BasicCredentialRef = "secrets/tenant-a/pg-cond/api", "secrets/tenant-a/pg-cond/user", "secrets/tenant-a/pg-cond/pass"
+	ok, err := store.StoreTriggerIfUnchanged(ctx, rec, read.UpdatedAt)
+	require.NoError(t, err)
+	require.True(t, ok)
+	got, err := store.GetTrigger(ctx, "pg-cond")
+	require.NoError(t, err)
+	assert.Equal(t, "inactive", got.Status)
+	assert.Equal(t, "renamed", got.Name)
+	assert.Empty(t, got.BearerTokenRef, "the secret references are rewritten with the whole record")
+	assert.Equal(t, "secrets/tenant-a/pg-cond/hmac-2", got.HMACSecretRef)
+	assert.Equal(t, "secrets/tenant-a/pg-cond/api", got.APICredentialRef)
+	assert.Equal(t, "secrets/tenant-a/pg-cond/user", got.BasicUsernameRef)
+	assert.Equal(t, "secrets/tenant-a/pg-cond/pass", got.BasicCredentialRef)
+	assert.True(t, got.UpdatedAt.After(read.UpdatedAt))
+	assert.True(t, rec.UpdatedAt.Equal(got.UpdatedAt))
+	assert.True(t, got.CreatedAt.Equal(read.CreatedAt), "created_at is kept")
+
+	ok, err = store.StoreTriggerIfUnchanged(ctx, testTriggerRecord("pg-cond", "tenant-a"), read.UpdatedAt)
+	require.NoError(t, err)
+	assert.False(t, ok, "a stale expected updated_at writes nothing")
+	kept, err := store.GetTrigger(ctx, "pg-cond")
+	require.NoError(t, err)
+	assert.Equal(t, "renamed", kept.Name)
+
+	ok, err = store.StoreTriggerIfUnchanged(ctx, testTriggerRecord("pg-cond-missing", "tenant-a"), read.UpdatedAt)
+	require.NoError(t, err)
+	assert.False(t, ok)
+	_, err = store.GetTrigger(ctx, "pg-cond-missing")
+	assert.ErrorIs(t, err, business.ErrTriggerNotFound)
+
+	_, err = store.StoreTriggerIfUnchanged(ctx, nil, read.UpdatedAt)
+	assert.Error(t, err)
+	_, err = store.StoreTriggerIfUnchanged(ctx, &business.TriggerRecord{TenantID: "tenant-a"}, read.UpdatedAt)
+	assert.Error(t, err)
+}
+
+// TestDatabaseTriggerStore_InsertTriggerIsInsertOnly: InsertTrigger creates a record,
+// and an insert of a taken id (here naming another tenant) writes nothing and reports
+// false, leaving the first record whole.
+func TestDatabaseTriggerStore_InsertTriggerIsInsertOnly(t *testing.T) {
+	store := newTestTriggerStore(t)
+	ctx := context.Background()
+	first := testTriggerRecord("pg-ins", "tenant-a")
+	first.Status = "inactive"
+	ok, err := store.InsertTrigger(ctx, first)
+	require.NoError(t, err)
+	require.True(t, ok)
+	got, err := store.GetTrigger(ctx, "pg-ins")
+	require.NoError(t, err)
+	assert.Equal(t, "tenant-a", got.TenantID)
+	assert.Equal(t, first.Name, got.Name)
+	assert.Equal(t, first.HMACSecretRef, got.HMACSecretRef)
+	assert.Equal(t, first.ConfigPayload, got.ConfigPayload)
+	assert.True(t, first.UpdatedAt.Equal(got.UpdatedAt), "the record carries the stored updated_at")
+	assert.True(t, first.CreatedAt.Equal(got.CreatedAt))
+
+	other := testTriggerRecord("pg-ins", "tenant-b")
+	other.Status, other.ConfigPayload = "active", []byte(`{"owner":"mallory"}`)
+	ok, err = store.InsertTrigger(ctx, other)
+	require.NoError(t, err)
+	assert.False(t, ok, "a taken id is never replaced")
+	kept, err := store.GetTrigger(ctx, "pg-ins")
+	require.NoError(t, err)
+	assert.Equal(t, "tenant-a", kept.TenantID)
+	assert.Equal(t, "inactive", kept.Status)
+	assert.Equal(t, first.ConfigPayload, kept.ConfigPayload)
+	assert.True(t, kept.UpdatedAt.Equal(got.UpdatedAt))
+
+	_, err = store.InsertTrigger(ctx, nil)
+	assert.Error(t, err)
+	_, err = store.InsertTrigger(ctx, &business.TriggerRecord{TenantID: "tenant-a"})
+	assert.Error(t, err)
+}
