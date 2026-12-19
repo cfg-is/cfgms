@@ -113,6 +113,31 @@ echo "unrelated" > "$repo/scripts/other.sh"
 git -C "$repo" add scripts/other.sh
 expect 0 "ignores an unstaged dirty placeholder (staged mode)" "$repo" --staged
 
+# 7. The committed-mode repair hint names origin/main when CFGMS_BASE_BRANCH is
+#    unset, and origin/<value> when it is set.
+# expect_hint <description> <want> [ENV=VALUE]
+expect_hint() {
+    local desc="$1" want="$2" repo out
+    shift 2
+    repo="$(make_repo)"
+    printf '%s\n' "$BUILT_OUTPUT" > "$repo/web/dist/index.html"
+    git -C "$repo" add web/dist/index.html
+    git -C "$repo" commit --quiet -m "bypassed the hook"
+    out="$( cd "$repo" && env -u CFGMS_BASE_BRANCH "$@" bash "$CHECKER" 2>&1 )"
+    if [[ "$out" == *"$want"* ]]; then
+        echo "  ✅ $desc"
+        PASS=$((PASS + 1))
+    else
+        echo "  ❌ $desc (hint [$want] not in output)"
+        FAIL=$((FAIL + 1))
+    fi
+    rm -rf "$repo"
+}
+expect_hint "repair hint names origin/main when CFGMS_BASE_BRANCH is unset" \
+    "git checkout origin/main -- web/dist/index.html"
+expect_hint "repair hint names origin/<value> when CFGMS_BASE_BRANCH is set" \
+    "git checkout origin/release/1.2 -- web/dist/index.html" CFGMS_BASE_BRANCH=release/1.2
+
 echo ""
 echo "Passed: $PASS  Failed: $FAIL"
 [ "$FAIL" -eq 0 ] || exit 1

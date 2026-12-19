@@ -8,7 +8,7 @@
 # A change is the union of:
 #   * the staged files:    git diff --cached --name-only --diff-filter=ACMRT
 #   * the committed range: merge-base(HEAD, origin/<base>)..HEAD, same filter
-# where <base> is CFGMS_BASE_BRANCH (default develop). A rename is listed under
+# where <base> is CFGMS_BASE_BRANCH (default main). A rename is listed under
 # its new path; a deleted file is not listed (there is nothing left to scan).
 #
 # Both clone shapes the validator uses are covered: a slice clone has HEAD at
@@ -64,7 +64,7 @@ validator=false
 # components of [A-Za-z0-9][A-Za-z0-9._-]* joined by single "/", at most 100
 # characters, no "..", not ending in ".lock" or ".", not HEAD. An accepted
 # value can never start with "-", so it is never read as a git option.
-base="${CFGMS_BASE_BRANCH:-develop}"
+base="${CFGMS_BASE_BRANCH:-main}"
 if [[ ${#base} -lt 1 || ${#base} -gt 100 ]] ||
     ! [[ "$base" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*$ ]] ||
     [[ "$base" == *..* || "$base" == *.lock || "$base" == *. || "$base" == "HEAD" ]]; then

@@ -7,7 +7,7 @@
 # changed-files.sh feeds the changed-file gates (security-precommit's secret
 # scan and check-architecture's first block). An empty or short list makes
 # those gates pass without scanning, so every case here asserts the exact list.
-# Fixtures are real git repositories: an "origin" with a develop branch and a
+# Fixtures are real git repositories: an "origin" with a main branch and a
 # clone of it, in the two shapes the validator uses (HEAD at the base with the
 # change staged; the change committed on HEAD), plus the fail-closed paths.
 #
@@ -33,12 +33,12 @@ export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid
 export GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid
 unset CFGMS_VALIDATOR CFGMS_BASE_BRANCH
 
-# new_clone prints the path of a clone whose origin has develop with base.txt
-# and old.txt committed; the clone is checked out at origin/develop.
+# new_clone prints the path of a clone whose origin has main with base.txt
+# and old.txt committed; the clone is checked out at origin/main.
 new_clone() {
     local origin clone
     origin="$(mktemp -d "$SCRATCH/origin.XXXXXX")"
-    git -C "$origin" init -q -b develop
+    git -C "$origin" init -q -b main
     echo base >"$origin/base.txt"
     echo old >"$origin/old.txt"
     git -C "$origin" add base.txt old.txt
@@ -127,24 +127,51 @@ test_base_advanced() {
 }
 
 # CFGMS_BASE_BRANCH selects the base; origin/<base> is used.
-test_custom_base_branch() {
-    local c origin; c=$(new_clone)
+# The base defaults to main; an explicit CFGMS_BASE_BRANCH still wins. The
+# origin has main and develop at different commits: develop forks at the base
+# commit and adds develop-only.txt, main then adds main-only.txt, and the change
+# x.txt is committed on a branch from origin/main.
+test_default_and_explicit_base() {
+    local c origin fork main_tip
+    c=$(new_clone)
     origin=$(git -C "$c" remote get-url origin)
-    git -C "$origin" branch main
+    fork=$(git -C "$origin" rev-parse HEAD)
+    git -C "$origin" checkout -q -b develop
+    echo d >"$origin/develop-only.txt"
+    git -C "$origin" add develop-only.txt
+    git -C "$origin" commit -q -m develop-only
+    git -C "$origin" checkout -q main
+    echo m >"$origin/main-only.txt"
+    git -C "$origin" add main-only.txt
+    git -C "$origin" commit -q -m main-only
+    main_tip=$(git -C "$origin" rev-parse HEAD)
     git -C "$c" fetch -q origin
     git -C "$c" checkout -q -b feature origin/main
     echo x >"$c/x.txt"
     git -C "$c" add x.txt
     git -C "$c" commit -q -m x
-    run_in "$c" CFGMS_VALIDATOR=1 CFGMS_BASE_BRANCH=main --
-    expect_list "CFGMS_BASE_BRANCH=main measures against origin/main" "x.txt"
+
+    run_in "$c" CFGMS_VALIDATOR=1 --
+    expect_list "CFGMS_BASE_BRANCH unset measures against origin/main" "x.txt"
+    run_in "$c" CFGMS_VALIDATOR=1 -- --merge-base
+    expect_list "CFGMS_BASE_BRANCH unset: --merge-base is the main merge base" "$main_tip"
+    run_in "$c" --
+    expect_list "CFGMS_BASE_BRANCH unset on a dev machine measures against main" "x.txt"
+    run_in "$c" -- --merge-base
+    expect_list "CFGMS_BASE_BRANCH unset on a dev machine: --merge-base is the main merge base" "$main_tip"
+
+    run_in "$c" CFGMS_VALIDATOR=1 CFGMS_BASE_BRANCH=develop --
+    expect_list "CFGMS_BASE_BRANCH=develop measures against origin/develop" "main-only.txt
+x.txt"
+    run_in "$c" CFGMS_VALIDATOR=1 CFGMS_BASE_BRANCH=develop -- --merge-base
+    expect_list "CFGMS_BASE_BRANCH=develop: --merge-base is the develop merge base" "$fork"
 }
 
 # Fail closed: no merge base under the validator, never an empty list.
 test_no_merge_base_validator_fails() {
     local c; c=$(new_clone)
-    git -C "$c" update-ref -d refs/remotes/origin/develop
-    git -C "$c" branch -q -m develop feature 2>/dev/null || true
+    git -C "$c" update-ref -d refs/remotes/origin/main
+    git -C "$c" branch -q -m main feature 2>/dev/null || true
     echo s >"$c/s.txt"
     git -C "$c" add s.txt
     run_in "$c" CFGMS_VALIDATOR=1 --
@@ -235,15 +262,15 @@ test_local_branch_fallback() {
     echo f >"$c/f.txt"
     git -C "$c" add f.txt
     git -C "$c" commit -q -m f
-    git -C "$c" update-ref -d refs/remotes/origin/develop
+    git -C "$c" update-ref -d refs/remotes/origin/main
     run_in "$c" CFGMS_VALIDATOR=1 --
     if [[ $RC -eq 2 && -z "$OUT" ]]; then
-        _pass "under CFGMS_VALIDATOR=1 a local develop is not used in place of origin/develop"
+        _pass "under CFGMS_VALIDATOR=1 a local main is not used in place of origin/main"
     else
         _fail "validator local-branch fallback: rc=$RC out=[$OUT]"
     fi
     run_in "$c" --
-    expect_list "a dev machine falls back to the local develop branch" "f.txt"
+    expect_list "a dev machine falls back to the local main branch" "f.txt"
 }
 
 # A shallow clone: the validator refuses it; a dev machine lists staged files.
@@ -294,7 +321,7 @@ arch_fixture() {
     printf 'module example.invalid/x\n\ngo 1.22\n' >"$c/go.mod"
     git -C "$c" add -A
     git -C "$c" commit -q -m "fixture base"
-    git -C "$c" update-ref refs/remotes/origin/develop HEAD
+    git -C "$c" update-ref refs/remotes/origin/main HEAD
     git -C "$c" checkout -q -b feature
     printf 'package x\n\nimport "crypto/tls"\n\nvar c = tls.Config{}\n' >"$c/features/x/a b.go"
     printf 'package x\n\nimport "crypto/tls"\n\nvar k, _ = tls.LoadX509KeyPair("", "")\n' >"$c/features/x/c"$'\n'"d.go"
@@ -380,7 +407,7 @@ test_not_a_repo_and_usage() {
 test_staged_at_base
 test_committed_head
 test_base_advanced
-test_custom_base_branch
+test_default_and_explicit_base
 test_no_merge_base_validator_fails
 test_renames
 test_deletion_only_range

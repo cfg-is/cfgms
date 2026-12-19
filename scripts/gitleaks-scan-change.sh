@@ -24,10 +24,10 @@
 # commit is never referenced by a branch; git gc removes it.
 #
 # Configuration. Off the validator, gitleaks reads the working tree's
-# .gitleaks.toml and .gitleaksignore (a developer's pre-commit). Under
+# .gitleaks.toml and .gitleaksignore (a pre-commit on a dev machine). Under
 # CFGMS_VALIDATOR=1 the change under test must not configure its own gate:
 #   * .gitleaks.toml and .gitleaksignore are read from origin/<base> (base is
-#     CFGMS_BASE_BRANCH, default develop). A missing or unreadable base
+#     CFGMS_BASE_BRANCH, default main). A missing or unreadable base
 #     .gitleaks.toml fails the scan; a base with no .gitleaksignore means no
 #     ignore entries.
 #   * gitleaks is pointed at the git directory, not the working tree, because
@@ -58,7 +58,7 @@ gitleaks_args=(--redact --verbose)
 source_dir="."
 
 if [[ "${CFGMS_VALIDATOR:-}" == "1" ]]; then
-    base="${CFGMS_BASE_BRANCH:-develop}"
+    base="${CFGMS_BASE_BRANCH:-main}"
     base_ref="refs/remotes/origin/${base}"
     if ! git rev-parse --verify --quiet "${base_ref}^{commit}" >/dev/null; then
         echo "❌ ${base_ref} does not exist; under CFGMS_VALIDATOR=1 the gitleaks config is read from it"
