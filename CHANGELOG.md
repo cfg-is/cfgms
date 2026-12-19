@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A trigger's fire history is durable and lists every fire (Epic #6900).
+  `GET /api/v1/triggers/{id}/executions` and `cfg workflow trigger executions <id>` list the
+  trigger's 50 most recent fires from the controller's stored trigger record, newest first:
+  schedule firings, run now, webhook calls and refused fires, one entry per run with its
+  tenant. The history is kept across a restart and, with a trigger store that updates
+  conditionally (the SQLite and database stores), shared by every controller node; a store
+  without that update keeps it on the node that fired. Before, the list held only run now
+  calls of this node and was lost on restart. Enable, disable, update and claim keep the
+  stored history as read just before their write (a fire recorded in that gap can still be
+  lost), and during a rolling upgrade a node one version behind drops the history when it
+  records a fire. `cfg` prints a TENANT column.
+
 - A schedule or an event trigger of a library script, from `cfg` and the web UI (Epic #6900).
   `cfg workflow trigger create <name>` sets up a schedule (`--cron`, `--timezone`) or an event
   (`--webhook-path`) trigger through `POST /api/v1/triggers` (a tap) and prints the trigger id

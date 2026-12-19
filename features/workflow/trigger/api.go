@@ -96,7 +96,7 @@ func (api *APIHandler) handleCreateTrigger(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	api.sendJSONResponse(w, http.StatusCreated, trigger)
+	api.sendJSONResponse(w, http.StatusCreated, withoutHistory(&trigger))
 	logger.InfoCtx(ctx, "Trigger created successfully via API",
 		"trigger_id", logging.SanitizeLogValue(trigger.ID))
 }
@@ -158,7 +158,7 @@ func (api *APIHandler) handleGetTrigger(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	api.sendJSONResponse(w, http.StatusOK, trigger)
+	api.sendJSONResponse(w, http.StatusOK, withoutHistory(trigger))
 }
 
 // handleUpdateTrigger updates an existing trigger
@@ -197,7 +197,7 @@ func (api *APIHandler) handleUpdateTrigger(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	api.sendJSONResponse(w, http.StatusOK, trigger)
+	api.sendJSONResponse(w, http.StatusOK, withoutHistory(&trigger))
 	logger.InfoCtx(ctx, "Trigger updated successfully via API",
 		"trigger_id", logging.SanitizeLogValue(triggerID))
 }
@@ -238,7 +238,7 @@ func (api *APIHandler) handleClaimTrigger(w http.ResponseWriter, r *http.Request
 		api.sendErrorResponse(w, http.StatusInternalServerError, "Failed to claim trigger", nil)
 		return
 	}
-	api.sendJSONResponse(w, http.StatusOK, claimed)
+	api.sendJSONResponse(w, http.StatusOK, withoutHistory(claimed))
 }
 
 // removedTriggerFields are request fields a release removed, with the message a body
@@ -637,4 +637,13 @@ func parseRFC3339Param(v string) *time.Time {
 		return nil
 	}
 	return &ts
+}
+
+// withoutHistory is t as answered to a caller: the fire history is listed only by the
+// executions route, so no trigger response carries recent_fires. The stored trigger is
+// not changed.
+func withoutHistory(t *Trigger) *Trigger {
+	c := *t
+	c.RecentFires = nil
+	return &c
 }

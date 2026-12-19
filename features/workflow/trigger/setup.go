@@ -218,6 +218,9 @@ func attentionMarkers(t *Trigger) []string {
 // defaults filled in. Stored state is never mutated.
 func readCopy(t *Trigger) *Trigger {
 	c := *t
+	// The fire history is listed by GetTriggerExecutions only; trigger responses carry
+	// last_fire, as before.
+	c.RecentFires = nil
 	c.Ownerless = c.Owner == ""
 	c.Attention = attentionMarkers(&c)
 	if c.Scope == nil {

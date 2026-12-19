@@ -247,7 +247,7 @@ func TestWorkflowTriggerExecutions_PrintsWorkflowExecutionID(t *testing.T) {
 	end := start.Add(time.Minute)
 	ts := newTriggerServer(t, respondTriggerJSON(t, http.StatusOK, executionsBody(
 		map[string]any{"id": "ex-run", "trigger_id": "trg-1", "status": "running", "start_time": start.Add(time.Hour)},
-		map[string]any{"id": "ex-fail", "trigger_id": "trg-1", "status": "failed", "start_time": start, "end_time": end,
+		map[string]any{"id": "ex-fail", "trigger_id": "trg-1", "status": "failed", "tenant_id": "client-1", "start_time": start, "end_time": end,
 			"workflow_execution_id": "wfx-77", "error": "step two broke"},
 	)))
 
@@ -255,9 +255,9 @@ func TestWorkflowTriggerExecutions_PrintsWorkflowExecutionID(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Equal(t, []triggerRequest{{http.MethodGet, "/api/v1/triggers/trg-1/executions", "limit=5"}}, ts.requests())
-	assert.Regexp(t, `^ID\s+STATUS\s+STARTED\s+ENDED\s+WORKFLOW EXECUTION\s+ERROR\n`, out)
-	assert.Regexp(t, `ex-fail\s+failed\s+2030-01-02T03:04:05Z\s+2030-01-02T03:05:05Z\s+wfx-77\s+step two broke$`, rowWith(t, out, "ex-fail"))
-	assert.Regexp(t, `ex-run\s+running\s+2030-01-02T04:04:05Z\s+-\s+-\s+-$`, rowWith(t, out, "ex-run"))
+	assert.Regexp(t, `^ID\s+STATUS\s+TENANT\s+STARTED\s+ENDED\s+WORKFLOW EXECUTION\s+ERROR\n`, out)
+	assert.Regexp(t, `ex-fail\s+failed\s+client-1\s+2030-01-02T03:04:05Z\s+2030-01-02T03:05:05Z\s+wfx-77\s+step two broke$`, rowWith(t, out, "ex-fail"))
+	assert.Regexp(t, `ex-run\s+running\s+-\s+2030-01-02T04:04:05Z\s+-\s+-\s+-$`, rowWith(t, out, "ex-run"))
 	assert.Less(t, strings.Index(out, "ex-run"), strings.Index(out, "ex-fail"), "route order is kept")
 
 	t.Run("empty", func(t *testing.T) {

@@ -166,6 +166,13 @@ type Trigger struct {
 	// LastFire is the outcome of the trigger's last fire (fire.go). Server-set only.
 	LastFire *FireRecord `json:"last_fire,omitempty" yaml:"-"`
 
+	// RecentFires is the trigger's fire history, newest first, at most MaxRecentFires
+	// records. Server-set only, written with LastFire by the same read-modify-write
+	// (applyFireRecord), never from a request body. It lives in the config payload as
+	// additive JSON: a node one version behind ignores it and may drop it when it
+	// writes its own fire record, which loses history, not data it depends on.
+	RecentFires []FireRecord `json:"recent_fires,omitempty" yaml:"-"`
+
 	// Stopped records why a fire stopped the trigger (its owner was deleted or
 	// disabled). A successful update, claim or enable clears it. Server-set only.
 	Stopped *StopRecord `json:"stopped,omitempty" yaml:"-"`
@@ -601,6 +608,10 @@ type TriggerExecution struct {
 
 	// WorkflowExecutionID is the ID of the resulting workflow execution
 	WorkflowExecutionID string `json:"workflow_execution_id,omitempty"`
+
+	// TenantID is the tenant the run started in (one fire starts one run per target
+	// tenant). Empty for a refused fire, which started nothing.
+	TenantID string `json:"tenant_id,omitempty"`
 
 	// Status is the execution status
 	Status TriggerExecutionStatus `json:"status"`

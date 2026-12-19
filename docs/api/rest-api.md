@@ -3781,7 +3781,8 @@ check every run passes.
   `since` (when the current run of fires with this same outcome and reason began).
 
 A request body that sets `owner`, `workflow_hash`, `authorized_by`, `authorized_at`,
-`attention`, `stopped` or `last_fire` is ignored for those fields.
+`attention`, `stopped`, `last_fire` or `recent_fires` is ignored for those fields. The fire
+history behind `recent_fires` is read with `GET /api/v1/triggers/{id}/executions`.
 
 **Fire-time check:** every fire — a schedule, a webhook, a SIEM match and
 `POST /api/v1/triggers/{id}/execute` — passes one check before a run starts. The check
@@ -4245,27 +4246,56 @@ refuses the fire, nothing starts and the answer is `409 Conflict` with the reaso
 }
 ```
 
-A start that fails for another reason keeps its existing answer.
+A start that fails for another reason keeps its existing answer: `status` `failed` with
+`error`. A started run answers `status` `success`:
 
 ```json
 {
-  "id": "texec-def456",
+  "id": "exec_4f2c0b9e-6a1d-4b7e-9a35-1c0d2e8f7a64",
   "trigger_id": "trigger-xyz789",
-  "status": "running",
+  "workflow_execution_id": "wfx-123",
+  "status": "success",
   "start_time": "2026-07-07T12:00:00Z"
 }
 ```
 
+The `id` of this answer is generated for the call and is not the id the
+[executions list](#get-apiv1triggersidexecutions) shows: the list identifies a started run by
+its `workflow_execution_id`.
+
 #### GET /api/v1/triggers/{id}/executions
 
-Get execution history for a trigger.
+List the trigger's recent fires, newest first, from the controller's durable record: every
+schedule firing, run now, webhook call and SIEM event, whichever controller node handled it,
+and the same list after a restart. The controller keeps the 50 most recent fires of a trigger
+(a fire that starts runs in several tenants counts once and lists one entry per run). A trigger
+outside the caller's tenant answers `404`.
 
 **Authentication:** Required
 
 **Parameters:**
 
 - `id` (path): Trigger ID
-- `limit` (query, optional): Maximum records to return (default: 50; must be > 0)
+- `limit` (query, optional): Maximum entries (runs, not fires) to return (default: 50; must be > 0). A
+  fire that started runs in many tenants can fill the default limit by itself.
+
+Each entry is one run of a fire:
+
+- `status` `success` for a run that started (`workflow_execution_id` is its id and `tenant_id`
+  the tenant it runs in), `failed` for a target whose start failed (`error` is the reason code,
+  for example `start_failed`) and `skipped` for a refused fire (`error` is the refusal reason
+  code; no run started, no `tenant_id`).
+- `id` is the workflow execution id of a started run, otherwise derived from the fire time; it
+  is the same on every read.
+- `start_time` is the time of the fire. `trigger_data.trigger_type` says what fired it
+  (`schedule`, `webhook`, `siem`, or `manual` for a run now, which also names `run_now_by`).
+  The workflow run itself is read with its execution id from the workflow routes.
+- A history entry of a wide fan-out keeps its first 20 runs and the number left out; the
+  workflow executions of every tenant stay readable through the workflow execution routes.
+- A trigger whose scope covers several tenants lists the run of each target tenant, each with
+  its `tenant_id`; the list is visible to callers of the trigger's own tenant.
+- Consecutive refusals with the same reason are kept as one entry (the latest), so a trigger
+  that is refused fire after fire does not push its run history out.
 
 **Response:**
 
@@ -4274,10 +4304,13 @@ Get execution history for a trigger.
   "trigger_id": "trigger-xyz789",
   "executions": [
     {
-      "id": "texec-def456",
+      "id": "wfx-123",
       "trigger_id": "trigger-xyz789",
+      "workflow_execution_id": "wfx-123",
       "status": "success",
-      "start_time": "2026-07-07T02:00:00Z"
+      "tenant_id": "client-1",
+      "start_time": "2026-07-07T02:00:00Z",
+      "trigger_data": {"trigger_id": "trigger-xyz789", "trigger_type": "schedule"}
     }
   ],
   "count": 1,
