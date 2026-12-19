@@ -6523,12 +6523,10 @@ func initializeRunManager(
 		return nil
 	}
 
-	dsn := cfg.Storage.SQLitePath
-	if !strings.HasPrefix(dsn, "file:") {
-		dsn = "file:" + dsn
-	}
-
-	store, err := controllerrun.NewRunStoreSQLFromDSN(dsn)
+	// The configured path goes to sqlitefile.Open as it is, as the SQLite
+	// provider passes it to its stores: with "file:" in front, a bare path's
+	// query would become URI parameters and "?mode=memory" an in-memory database.
+	store, err := controllerrun.NewRunStoreSQLFromDSN(cfg.Storage.SQLitePath)
 	if err != nil {
 		logger.Warn("Run manager: failed to open SQLite", "error", err)
 		return nil
@@ -6557,12 +6555,9 @@ func initializeTagStore(
 		return nil
 	}
 
-	dsn := cfg.Storage.SQLitePath
-	if !strings.HasPrefix(dsn, "file:") {
-		dsn = "file:" + dsn
-	}
-
-	store, err := tagstore.NewFromDSN(dsn, logger)
+	// The configured path goes to sqlitefile.Open as it is (see
+	// initializeRunManager).
+	store, err := tagstore.NewFromDSN(cfg.Storage.SQLitePath, logger)
 	if err != nil {
 		logger.Warn("Tag store: failed to open SQLite, tag persistence disabled", "error", err)
 		return nil
