@@ -74,7 +74,10 @@ func TestRequirePermission_PresenceBrowserTap_EveryPresenceGatedPermission(t *te
 			return req
 		}
 		// serve binds a token to `bound`, then presents it on `actual`.
-		serve := func(s *Server, bound, actual *http.Request, permID string, relay bool, expires time.Time) *httptest.ResponseRecorder {
+		// It takes the subtest's t so the cleanups that hold s are released when
+		// that subtest ends, not when the parent test ends.
+		serve := func(t *testing.T, s *Server, bound, actual *http.Request, permID string, relay bool, expires time.Time) *httptest.ResponseRecorder {
+			t.Helper()
 			bindTestAdminCertOn(t, s, adminCert)
 			actual.Header.Set(presenceTokenHeader, storeBoundTokenWithExpiry(t, s, bound, permID, relay, expires))
 			rec := httptest.NewRecorder()
@@ -90,7 +93,7 @@ func TestRequirePermission_PresenceBrowserTap_EveryPresenceGatedPermission(t *te
 				name = "relay"
 			}
 			t.Run(id+"/"+name+"-minted-exact-request-passes", func(t *testing.T) {
-				rec := serve(setupTestServer(t), newReq(http.MethodPost, path+"?a=1", `{"x":1}`),
+				rec := serve(t, setupTestServer(t), newReq(http.MethodPost, path+"?a=1", `{"x":1}`),
 					newReq(http.MethodPost, path+"?a=1", `{"x":1}`), id, relay, valid)
 				assert.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
 			})
@@ -116,7 +119,7 @@ func TestRequirePermission_PresenceBrowserTap_EveryPresenceGatedPermission(t *te
 		for field, mk := range mismatches {
 			t.Run(id+"/mismatched-"+field+"-refused", func(t *testing.T) {
 				bound, actual, permID := mk()
-				rec := serve(setupTestServer(t), bound, actual, permID, false, valid)
+				rec := serve(t, setupTestServer(t), bound, actual, permID, false, valid)
 				require.Equal(t, http.StatusUnauthorized, rec.Code)
 				assert.Contains(t, rec.Body.String(), "presence_token_action_mismatch")
 			})
@@ -141,7 +144,7 @@ func TestRequirePermission_PresenceBrowserTap_EveryPresenceGatedPermission(t *te
 		})
 
 		t.Run(id+"/expired-refused", func(t *testing.T) {
-			rec := serve(setupTestServer(t), newReq(http.MethodPost, path, ""),
+			rec := serve(t, setupTestServer(t), newReq(http.MethodPost, path, ""),
 				newReq(http.MethodPost, path, ""), id, false, time.Now().Add(-time.Second))
 			require.Equal(t, http.StatusUnauthorized, rec.Code)
 			assert.Contains(t, rec.Body.String(), "presence_token_expired")
