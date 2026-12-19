@@ -125,6 +125,9 @@ func newLauncherFixture(t *testing.T, cfg selfFetchServerConfig, ts trust.TrustS
 	c.launcherGuardSpawnerOverride = f.spawner
 	c.mu.Unlock()
 	t.Setenv(version.EnvLauncherVersion, "v1.0.0")
+	// The fixture steward has run past the launcher's startup window, so it
+	// places a declared launcher at once; startedAgo makes one that has not.
+	f.startedAgo(LauncherPlacementSettle)
 	return f
 }
 

@@ -8,6 +8,7 @@ import (
 	"context"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/cfgis/cfgms/features/steward/launcherupdate"
 	"github.com/cfgis/cfgms/pkg/logging"
@@ -31,6 +32,29 @@ const (
 	launcherWarnBinaryPendingUnreadable = "binary_pending_unreadable"
 )
 
+// stewardProcessStart is when this steward process started, read once at
+// package initialization. It carries a monotonic clock reading, so time.Since
+// on it is not moved by changes to the wall clock.
+var stewardProcessStart = time.Now()
+
+// launcherPlacementSettleMargin is how far past the launcher's startup window
+// a steward process must have run before it places a declared launcher. The
+// launcher starts measuring its child before the steward's runtime records
+// stewardProcessStart, so the window alone would already be enough; the
+// margin keeps the guard's restart clear of the boundary instead of on it,
+// whatever the timer slack and scheduling delay on a loaded host.
+const launcherPlacementSettleMargin = 15 * time.Second
+
+// LauncherPlacementSettle is how long a steward process must have run before
+// it places a declared launcher (ADR-013 Amendment 1). Placing starts the
+// guard, which restarts the service at once. The launcher takes a service stop
+// that ends a steward run shorter than its startup window for a failed startup
+// and rolls the steward back unless that version is already known-good, so a
+// placement right after a steward binary upgrade would roll the upgrade back.
+// A run longer than the window ends as a clean shutdown whatever the
+// known-good state.
+const LauncherPlacementSettle = launcherupdate.DefaultStartupWindow + launcherPlacementSettleMargin
+
 // launcherConvergeState is the per-process launcher-convergence state. The
 // zero value is ready to use.
 type launcherConvergeState struct {
@@ -40,6 +64,11 @@ type launcherConvergeState struct {
 
 	// async tracks the convergence runs the config-apply path started.
 	async sync.WaitGroup
+
+	// applySeq numbers the declarations the config-apply path observed. A
+	// convergence run that waited for the steward to settle acts only if its
+	// declaration is still the latest one; a later apply runs its own.
+	applySeq atomic.Uint64
 
 	mu sync.Mutex
 	// warned holds, per warning kind, the value last warned about, so a
@@ -52,6 +81,46 @@ type launcherConvergeState struct {
 	declarationSeen    bool
 	firstDeclaration   string
 	declarationChanged bool
+
+	// processStart, when set, replaces stewardProcessStart, and settleAfter,
+	// when set, replaces time.After in the settle wait. Injectable for
+	// testing. Protected by mu.
+	processStart time.Time
+	settleAfter  func(time.Duration) <-chan time.Time
+}
+
+// untilSettled is how much longer this steward process must run before it may
+// place a launcher (LauncherPlacementSettle), or 0 once it has run that long.
+func (s *launcherConvergeState) untilSettled() time.Duration {
+	s.mu.Lock()
+	start := s.processStart
+	s.mu.Unlock()
+	if start.IsZero() {
+		start = stewardProcessStart
+	}
+	return max(LauncherPlacementSettle-time.Since(start), 0)
+}
+
+// waitSettled blocks until this steward process has run LauncherPlacementSettle
+// and reports true, or reports false once ctx ends first.
+func (s *launcherConvergeState) waitSettled(ctx context.Context) bool {
+	for {
+		d := s.untilSettled()
+		if d == 0 {
+			return true
+		}
+		s.mu.Lock()
+		after := s.settleAfter
+		s.mu.Unlock()
+		if after == nil {
+			after = time.After
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-after(d):
+		}
+	}
 }
 
 // observeDeclaration records a launcher declaration seen on a convergence call.
@@ -108,7 +177,8 @@ func (s *launcherConvergeState) warnOnce(kind, value string) bool {
 // It never fails the caller: every refusal or error is logged and the next
 // tick tries again, except a version whose change rolled back, which is not
 // retried until this process has seen the declaration change (another version
-// or a halt) and name it again.
+// or a halt) and name it again. Until this steward process has run
+// LauncherPlacementSettle a tick does nothing and does not wait.
 func (c *TransportClient) triggerLauncherConvergence(ctx context.Context, desiredLauncherVersion string, allowLauncherDowngrade bool) {
 	c.launcherConverge.observeDeclaration(desiredLauncherVersion)
 	c.convergeLauncher(ctx, desiredLauncherVersion, allowLauncherDowngrade)
@@ -120,7 +190,13 @@ func (c *TransportClient) triggerLauncherConvergence(ctx context.Context, desire
 // goroutine's context is the steward's run context when wired and is
 // cancelled when the client disconnects. The running flag keeps it from
 // overlapping a tick.
+//
+// On a steward that has not yet run LauncherPlacementSettle, the goroutine
+// first waits until it has, so a steward that has just started places the
+// launcher soon after the startup window instead of on a later tick. After the
+// wait it acts only if no later config apply observed another declaration.
 func (c *TransportClient) startLauncherConvergence(desiredLauncherVersion string, allowLauncherDowngrade bool) {
+	seq := c.launcherConverge.applySeq.Add(1)
 	c.launcherConverge.observeDeclaration(desiredLauncherVersion)
 	if desiredLauncherVersion == "" {
 		return
@@ -130,6 +206,11 @@ func (c *TransportClient) startLauncherConvergence(desiredLauncherVersion string
 	go func() {
 		defer c.launcherConverge.async.Done()
 		defer cancel()
+		if !c.launcherConverge.waitSettled(ctx) || c.launcherConverge.applySeq.Load() != seq {
+			c.logger.Debug("Launcher convergence from the config apply ended before placement (client stopped or a later config arrived)",
+				"desired_launcher_version", logging.SanitizeLogValue(desiredLauncherVersion))
+			return
+		}
 		c.convergeLauncher(ctx, desiredLauncherVersion, allowLauncherDowngrade)
 	}()
 }
@@ -160,6 +241,14 @@ func (c *TransportClient) launcherConvergenceContext() (context.Context, context
 // convergeLauncher is one launcher convergence run for an observed declaration.
 func (c *TransportClient) convergeLauncher(ctx context.Context, desiredLauncherVersion string, allowLauncherDowngrade bool) {
 	if desiredLauncherVersion == "" {
+		return
+	}
+	if wait := c.launcherConverge.untilSettled(); wait > 0 {
+		// The guard's restart would end this run inside the launcher's
+		// startup window; the next tick (or a waiting config apply) retries.
+		c.logger.Debug("Steward has not run past the launcher's startup window; launcher convergence waits",
+			"desired_launcher_version", logging.SanitizeLogValue(desiredLauncherVersion),
+			"wait", wait.Round(time.Second).String())
 		return
 	}
 	if !c.launcherConverge.running.CompareAndSwap(false, true) {

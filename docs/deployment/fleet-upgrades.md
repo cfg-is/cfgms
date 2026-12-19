@@ -573,9 +573,14 @@ when the new launcher did not come up and the guard put the previous one back.
 A steward acts on the launcher version its config declares in
 `steward.upgrade.desired_launcher_version`, which follows config inheritance. It checks the
 declaration when config arrives and on each convergence tick, so a steward that was offline
-converges when it is back. When the steward is launcher-managed and its running launcher is
-not the declared version, it downloads that launcher from the steward-authenticated route,
-verifies its signature and places it. A declared version older than the running launcher is
+converges when it is back. A steward places a declared launcher only after its own process
+has run past the launcher's startup window (30 s) plus a 15 s margin: placing restarts the
+service, and the launcher rolls back a steward stopped inside that window unless its version
+is already known-good, so a steward version that has just started (for example right after a
+steward binary upgrade) is never rolled back by the restart. Config that arrives earlier is
+acted on once that time has passed; a tick before it does nothing. When the steward is
+launcher-managed and its running launcher is not the declared version, it downloads that
+launcher from the steward-authenticated route, verifies its signature and places it. A declared version older than the running launcher is
 placed only when the same config level also sets `steward.upgrade.allow_launcher_downgrade:
 true`; the steward binary's `allow_downgrade` does not apply to launchers. A steward whose
 launcher predates version reporting has no running launcher version to compare, so it places
