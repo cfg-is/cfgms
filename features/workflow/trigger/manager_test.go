@@ -102,7 +102,6 @@ func TestTriggerManagerImpl_NewTriggerManager(t *testing.T) {
 	assert.Same(t, h.workflowTrigger, h.manager.workflowTrigger)
 	assert.Same(t, h.secretStore, h.manager.secretStore)
 	assert.NotNil(t, h.manager.triggers)
-	assert.NotNil(t, h.manager.executions)
 	assert.False(t, h.manager.running)
 
 	// The manager must derive its TriggerStore from the storage provider.
@@ -873,9 +872,6 @@ func TestTriggerManagerImpl_ExecuteTrigger(t *testing.T) {
 	require.Len(t, workflowExecutions, 1)
 	assert.Equal(t, "test-workflow", workflowExecutions[0].WorkflowName)
 	assert.Equal(t, workflowExecutions[0].ID, execution.WorkflowExecutionID)
-
-	// Verify execution is stored
-	assert.Contains(t, h.manager.executions, execution.ID)
 }
 
 func TestTriggerManagerImpl_ExecuteTriggerFailure(t *testing.T) {
@@ -906,10 +902,9 @@ func TestTriggerManagerImpl_NilStoragePersistence(t *testing.T) {
 	// When storage is nil (e.g. composite OSS manager where GetProvider returns nil),
 	// save and delete should be no-ops, not panics.
 	manager := &TriggerManagerImpl{
-		storage:    nil,
-		triggers:   make(map[string]*Trigger),
-		executions: make(map[string]*TriggerExecution),
-		logger:     logging.ForModule("workflow.trigger.manager.test"),
+		storage:  nil,
+		triggers: make(map[string]*Trigger),
+		logger:   logging.ForModule("workflow.trigger.manager.test"),
 	}
 
 	ctx := contextWithTenant("tenant-test")
@@ -935,7 +930,6 @@ func TestTriggerManagerSaveRejectsCredentialsWithoutSecretStore(t *testing.T) {
 		triggerStore: ts,
 		secretStore:  nil,
 		triggers:     make(map[string]*Trigger),
-		executions:   make(map[string]*TriggerExecution),
 	}
 
 	tests := []struct {
@@ -1083,7 +1077,6 @@ func newManagerWithPersistence(t *testing.T, tenantID string) (*TriggerManagerIm
 		triggerStore: ts,
 		secretStore:  ss,
 		triggers:     make(map[string]*Trigger),
-		executions:   make(map[string]*TriggerExecution),
 	}
 	return mgr, ts, ss
 }
@@ -1167,7 +1160,6 @@ func TestTriggerManagerPersistenceRoundTrip(t *testing.T) {
 		triggerStore: ts,
 		secretStore:  ss,
 		triggers:     make(map[string]*Trigger),
-		executions:   make(map[string]*TriggerExecution),
 	}
 
 	original := &Trigger{
@@ -1201,7 +1193,6 @@ func TestTriggerManagerPersistenceRoundTrip(t *testing.T) {
 		triggerStore: ts,
 		secretStore:  ss,
 		triggers:     make(map[string]*Trigger),
-		executions:   make(map[string]*TriggerExecution),
 	}
 	require.NoError(t, load.loadTriggersFromStorage(ctx))
 
@@ -1234,14 +1225,12 @@ func TestTriggerSecretKeyTenantIsolation(t *testing.T) {
 		triggerStore: tsA,
 		secretStore:  ss,
 		triggers:     make(map[string]*Trigger),
-		executions:   make(map[string]*TriggerExecution),
 	}
 	mgrB := &TriggerManagerImpl{
 		logger:       logging.ForModule("workflow.trigger.manager.test"),
 		triggerStore: tsB,
 		secretStore:  ss,
 		triggers:     make(map[string]*Trigger),
-		executions:   make(map[string]*TriggerExecution),
 	}
 
 	trigA := &Trigger{
@@ -1304,7 +1293,6 @@ func TestTriggerManagerDegradedLoad(t *testing.T) {
 		triggerStore: ts,
 		secretStore:  ss,
 		triggers:     make(map[string]*Trigger),
-		executions:   make(map[string]*TriggerExecution),
 	}
 
 	require.NoError(t, mgr.loadTriggersFromStorage(ctx))
@@ -1328,7 +1316,6 @@ func TestTriggerDeleteCleansSecrets(t *testing.T) {
 		triggerStore: ts,
 		secretStore:  ss,
 		triggers:     make(map[string]*Trigger),
-		executions:   make(map[string]*TriggerExecution),
 	}
 
 	trigger := &Trigger{
@@ -1669,7 +1656,6 @@ func TestTriggers_RecordOwner(t *testing.T) {
 		triggerStore: h.triggerStore,
 		secretStore:  h.secretStore,
 		triggers:     make(map[string]*Trigger),
-		executions:   make(map[string]*TriggerExecution),
 	}
 	require.NoError(t, reloaded.loadTriggersFromStorage(creatorCtx))
 	restored, ok := reloaded.triggers["owned-1"]

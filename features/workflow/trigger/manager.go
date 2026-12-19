@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -70,7 +71,6 @@ type TriggerManagerImpl struct {
 	siemIntegration SIEMIntegration
 	workflowTrigger WorkflowTrigger
 	triggers        map[string]*Trigger
-	executions      map[string]*TriggerExecution
 	mutex           sync.RWMutex
 	// syncStop ends the periodic reconcile loop started by Start; syncInterval
 	// is how often it runs (triggerSyncInterval unless a test shortens it).
@@ -117,7 +117,6 @@ func NewTriggerManager(
 		siemIntegration: siemIntegration,
 		workflowTrigger: workflowTrigger,
 		triggers:        make(map[string]*Trigger),
-		executions:      make(map[string]*TriggerExecution),
 	}
 }
 
@@ -325,6 +324,7 @@ func (tm *TriggerManagerImpl) CreateTrigger(ctx context.Context, trigger *Trigge
 	tm.setCreatedOwner(trigger, principal, now)
 	// The fire record is server-set only, never taken from a request body.
 	trigger.LastFire = nil
+	trigger.RecentFires = nil
 	trigger.Stopped = nil
 	trigger.LastDisabledAt = time.Time{}
 
@@ -428,6 +428,7 @@ func (tm *TriggerManagerImpl) UpdateTrigger(ctx context.Context, trigger *Trigge
 	// The fire record is server-set: the last fire is carried over and a successful
 	// update clears a stop.
 	trigger.LastFire = existingTrigger.LastFire
+	trigger.RecentFires = existingTrigger.RecentFires
 	trigger.Stopped = nil
 	carryLastDisabled(trigger, existingTrigger)
 	// The pinned content hash and the grant tenant are set by the set-up authorizer,
@@ -731,18 +732,9 @@ func (tm *TriggerManagerImpl) ExecuteTrigger(ctx context.Context, triggerID stri
 		workflowVariables[k] = v
 	}
 
-	// Store execution
-	tm.mutex.Lock()
-	tm.executions[execution.ID] = execution
-	// Update status to running while still holding the lock
-	execution.Status = TriggerExecutionStatusRunning
-	tm.mutex.Unlock()
-
 	// Execute workflow
 	workflowExecution, err := tm.workflowTrigger.TriggerWorkflow(ctx, trigger, workflowVariables)
 
-	// Update execution results with proper synchronization
-	tm.mutex.Lock()
 	endTime := time.Now()
 	execution.EndTime = &endTime
 	execution.Duration = execution.EndTime.Sub(execution.StartTime)
@@ -751,9 +743,6 @@ func (tm *TriggerManagerImpl) ExecuteTrigger(ctx context.Context, triggerID stri
 		// The fire-time check refused the run, or the caller may not trigger it: nothing
 		// started, and the caller is told so (the REST route answers 409 with the
 		// reason code, or 403 for the caller).
-		execution.Status = TriggerExecutionStatusSkipped
-		execution.Error = err.Error()
-		tm.mutex.Unlock()
 		logger.WarnCtx(ctx, "Manual trigger execution refused",
 			"trigger_id", logging.RedactedID(triggerID), "reason", logging.SanitizeLogValue(reason))
 		return nil, err
@@ -761,8 +750,6 @@ func (tm *TriggerManagerImpl) ExecuteTrigger(ctx context.Context, triggerID stri
 	if err != nil {
 		execution.Status = TriggerExecutionStatusFailed
 		execution.Error = err.Error()
-
-		tm.mutex.Unlock()
 		logger.ErrorCtx(ctx, "Manual trigger execution failed",
 			"trigger_id", logging.SanitizeLogValue(triggerID),
 			"execution_id", logging.SanitizeLogValue(execution.ID),
@@ -770,8 +757,6 @@ func (tm *TriggerManagerImpl) ExecuteTrigger(ctx context.Context, triggerID stri
 	} else {
 		execution.Status = TriggerExecutionStatusSuccess
 		execution.WorkflowExecutionID = workflowExecution.ID
-
-		tm.mutex.Unlock()
 		logger.InfoCtx(ctx, "Manual trigger execution successful",
 			"trigger_id", logging.SanitizeLogValue(triggerID),
 			"execution_id", logging.SanitizeLogValue(execution.ID),
@@ -781,49 +766,112 @@ func (tm *TriggerManagerImpl) ExecuteTrigger(ctx context.Context, triggerID stri
 	return execution, nil
 }
 
-// GetTriggerExecutions retrieves execution history for a trigger
+// GetTriggerExecutions lists the trigger's recent fires, newest first, one entry per run
+// of each fire, at most limit (limit <= 0 lists the whole history, MaxRecentFires fires).
+// It reads the trigger fresh from the durable store, not this node's copy: a fire record
+// does not change updated_at, so another node's fires would not reach the copy. A
+// manager whose store cannot update conditionally, or has none, reads its own copy. A trigger outside the caller's tenant is
+// not found.
 func (tm *TriggerManagerImpl) GetTriggerExecutions(ctx context.Context, triggerID string, limit int) ([]*TriggerExecution, error) {
-	tm.reconcileFromStore(ctx)
+	trigger, err := tm.loadForHistory(ctx, triggerID)
+	if err != nil {
+		return nil, err
+	}
+	if trigger.TenantID != extractTenantFromContext(ctx) {
+		return nil, ErrTriggerNotFound
+	}
+	return executionsOfFires(trigger, limit), nil
+}
+
+// loadForHistory returns the trigger as stored now (see GetTriggerExecutions).
+func (tm *TriggerManagerImpl) loadForHistory(ctx context.Context, triggerID string) (*Trigger, error) {
 	tm.mutex.RLock()
-	defer tm.mutex.RUnlock()
-
-	tenantID := extractTenantFromContext(ctx)
-
-	// Check if trigger exists and tenant has access
-	trigger, exists := tm.triggers[triggerID]
-	if !exists {
+	store := tm.triggerStore
+	tm.mutex.RUnlock()
+	// A store without the conditional update never receives fire records
+	// (RecordTriggerFire keeps them on this node), so this node's copy is the history.
+	if _, durable := store.(business.TriggerStateUpdater); store == nil || !durable {
+		tm.mutex.RLock()
+		defer tm.mutex.RUnlock()
+		existing, ok := tm.triggers[triggerID]
+		if !ok {
+			return nil, ErrTriggerNotFound
+		}
+		c := *existing
+		return &c, nil
+	}
+	record, err := store.GetTrigger(ctx, triggerID)
+	if errors.Is(err, business.ErrTriggerNotFound) {
 		return nil, ErrTriggerNotFound
 	}
-
-	if trigger.TenantID != tenantID {
-		return nil, ErrTriggerNotFound
+	if err != nil {
+		return nil, fmt.Errorf("failed to read trigger fire history: %w", err)
 	}
+	return triggerFromRecord(record)
+}
 
-	var executions []*TriggerExecution
-
-	for _, execution := range tm.executions {
-		if execution.TriggerID == triggerID {
-			// Create a copy to prevent external modification
-			executionCopy := *execution
-			executions = append(executions, &executionCopy)
+// executionsOfFires turns the trigger's fire history into trigger executions: a started
+// run is success with its workflow execution id and tenant, a target whose start failed
+// is failed with its error reason, a refused fire is skipped with its reason code. IDs
+// derive from the fire time and the run, so they are the same on every read.
+func executionsOfFires(trigger *Trigger, limit int) []*TriggerExecution {
+	out := make([]*TriggerExecution, 0)
+	for _, fire := range trigger.RecentFires {
+		for _, e := range executionsOfFire(trigger.ID, fire) {
+			if limit > 0 && len(out) >= limit {
+				return out
+			}
+			out = append(out, e)
 		}
 	}
+	return out
+}
 
-	// Sort by start time (most recent first)
-	for i := 0; i < len(executions)-1; i++ {
-		for j := i + 1; j < len(executions); j++ {
-			if executions[i].StartTime.Before(executions[j].StartTime) {
-				executions[i], executions[j] = executions[j], executions[i]
+func executionsOfFire(triggerID string, fire FireRecord) []*TriggerExecution {
+	kind := fire.Kind
+	if kind == "" {
+		kind = "unknown"
+	}
+	data := map[string]interface{}{"trigger_type": kind, "trigger_id": triggerID}
+	if fire.RunNowBy != "" {
+		data["run_now_by"] = fire.RunNowBy
+	}
+	base := func(id string) *TriggerExecution {
+		return &TriggerExecution{ID: id, TriggerID: triggerID, StartTime: fire.At, TriggerData: data}
+	}
+	stamp := strconv.FormatInt(fire.At.UnixNano(), 10)
+	if fire.Outcome == FireOutcomeRefused {
+		e := base("fire-" + stamp)
+		e.Status, e.Error = TriggerExecutionStatusSkipped, fire.Reason
+		return []*TriggerExecution{e}
+	}
+	var out []*TriggerExecution
+	for i, run := range fire.Runs {
+		id := run.ExecutionID
+		if id == "" {
+			id = fmt.Sprintf("fire-%s-%d", stamp, i)
+		}
+		e := base(id)
+		e.TenantID = run.Tenant
+		if run.ExecutionID != "" {
+			e.Status, e.WorkflowExecutionID = TriggerExecutionStatusSuccess, run.ExecutionID
+		} else {
+			e.Status, e.Error = TriggerExecutionStatusFailed, run.ErrorReason
+		}
+		out = append(out, e)
+	}
+	if len(out) == 0 { // a record without Runs (written before they existed)
+		e := base("fire-" + stamp)
+		e.Status, e.Error = TriggerExecutionStatusFailed, fire.Reason
+		if fire.Outcome == FireOutcomeStarted {
+			e.Status, e.Error = TriggerExecutionStatusSuccess, ""
+			if len(fire.ExecutionIDs) > 0 {
+				e.WorkflowExecutionID = fire.ExecutionIDs[0]
 			}
 		}
+		out = append(out, e)
 	}
-
-	// Apply limit
-	if limit > 0 && limit < len(executions) {
-		executions = executions[:limit]
-	}
-
-	return executions, nil
+	return out
 }
 
 // Helper methods
@@ -1271,95 +1319,15 @@ func (tm *TriggerManagerImpl) saveTriggerToStorage(ctx context.Context, trigger 
 		CreatedAt:    trigger.CreatedAt,
 		UpdatedAt:    trigger.UpdatedAt,
 	}
-
-	if trigger.Webhook != nil {
-		record.WebhookPath = trigger.Webhook.Path
-		record.WebhookMethod = trigger.Webhook.Method
-
-		if trigger.Webhook.Authentication != nil {
-			auth := trigger.Webhook.Authentication
-
-			if auth.BearerToken != "" {
-				if tm.secretStore == nil {
-					return fmt.Errorf("secret store required to persist trigger credentials")
-				}
-				refKey := triggerCredentialRef(trigger.ID, "bearer")
-				if err := tm.secretStore.StoreSecret(ctx, &secretsif.SecretRequest{
-					Key:      refKey,
-					Value:    auth.BearerToken,
-					TenantID: trigger.TenantID,
-				}); err != nil {
-					return fmt.Errorf("failed to store bearer token: %w", err)
-				}
-				record.BearerTokenRef = refKey
-			}
-
-			if auth.Secret != "" {
-				if tm.secretStore == nil {
-					return fmt.Errorf("secret store required to persist trigger credentials")
-				}
-				refKey := triggerCredentialRef(trigger.ID, "hmac-secret")
-				if err := tm.secretStore.StoreSecret(ctx, &secretsif.SecretRequest{
-					Key:      refKey,
-					Value:    auth.Secret,
-					TenantID: trigger.TenantID,
-				}); err != nil {
-					return fmt.Errorf("failed to store hmac secret: %w", err)
-				}
-				record.HMACSecretRef = refKey
-			}
-
-			if auth.APIKey != "" {
-				if tm.secretStore == nil {
-					return fmt.Errorf("secret store required to persist trigger credentials")
-				}
-				refKey := triggerCredentialRef(trigger.ID, "api-key")
-				if err := tm.secretStore.StoreSecret(ctx, &secretsif.SecretRequest{
-					Key:      refKey,
-					Value:    auth.APIKey,
-					TenantID: trigger.TenantID,
-				}); err != nil {
-					return fmt.Errorf("failed to store api key: %w", err)
-				}
-				record.APICredentialRef = refKey
-			}
-
-			if auth.BasicAuth != nil {
-				if auth.BasicAuth.Username != "" {
-					if tm.secretStore == nil {
-						return fmt.Errorf("secret store required to persist trigger credentials")
-					}
-					refKey := triggerCredentialRef(trigger.ID, "basic-user")
-					if err := tm.secretStore.StoreSecret(ctx, &secretsif.SecretRequest{
-						Key:      refKey,
-						Value:    auth.BasicAuth.Username,
-						TenantID: trigger.TenantID,
-					}); err != nil {
-						return fmt.Errorf("failed to store basic username: %w", err)
-					}
-					record.BasicUsernameRef = refKey
-				}
-
-				if auth.BasicAuth.Password != "" {
-					if tm.secretStore == nil {
-						return fmt.Errorf("secret store required to persist trigger credentials")
-					}
-					refKey := triggerCredentialRef(trigger.ID, "basic-pass")
-					if err := tm.secretStore.StoreSecret(ctx, &secretsif.SecretRequest{
-						Key:      refKey,
-						Value:    auth.BasicAuth.Password,
-						TenantID: trigger.TenantID,
-					}); err != nil {
-						return fmt.Errorf("failed to store basic password: %w", err)
-					}
-					record.BasicCredentialRef = refKey
-				}
-			}
-		}
-
+	if err := tm.persistWebhookCredentials(ctx, trigger, record); err != nil {
+		return err
 	}
 
-	configBytes, err := marshalTriggerConfig(trigger)
+	payload, err := tm.payloadWithStoredFires(ctx, trigger)
+	if err != nil {
+		return err
+	}
+	configBytes, err := marshalTriggerConfig(payload)
 	if err != nil {
 		return err
 	}
@@ -1375,6 +1343,97 @@ func (tm *TriggerManagerImpl) saveTriggerToStorage(ctx context.Context, trigger 
 		trigger.UpdatedAt = stored.UpdatedAt
 	}
 	return nil
+}
+
+// webhookCredential is one credential of a webhook: its reference kind, its value, the
+// name used in an error, and the record field that names its reference.
+type webhookCredential struct {
+	kind, value, label string
+	ref                *string
+}
+
+// persistWebhookCredentials stores each credential of trigger's webhook in the secret
+// store and names its reference on record; the record never holds a credential.
+func (tm *TriggerManagerImpl) persistWebhookCredentials(ctx context.Context, trigger *Trigger, record *business.TriggerRecord) error {
+	if trigger.Webhook == nil {
+		return nil
+	}
+	record.WebhookPath = trigger.Webhook.Path
+	record.WebhookMethod = trigger.Webhook.Method
+	auth := trigger.Webhook.Authentication
+	if auth == nil {
+		return nil
+	}
+	creds := []webhookCredential{
+		{"bearer", auth.BearerToken, "bearer token", &record.BearerTokenRef},
+		{"hmac-secret", auth.Secret, "hmac secret", &record.HMACSecretRef},
+		{"api-key", auth.APIKey, "api key", &record.APICredentialRef},
+	}
+	if auth.BasicAuth != nil {
+		creds = append(creds,
+			webhookCredential{"basic-user", auth.BasicAuth.Username, "basic username", &record.BasicUsernameRef},
+			webhookCredential{"basic-pass", auth.BasicAuth.Password, "basic password", &record.BasicCredentialRef})
+	}
+	for _, c := range creds {
+		if err := tm.storeTriggerCredential(ctx, trigger, c); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// storeTriggerCredential stores c's value, when set, under the trigger's credential
+// reference for its kind and names that reference in its record field.
+func (tm *TriggerManagerImpl) storeTriggerCredential(ctx context.Context, trigger *Trigger, c webhookCredential) error {
+	if c.value == "" {
+		return nil
+	}
+	if tm.secretStore == nil {
+		return fmt.Errorf("secret store required to persist trigger credentials")
+	}
+	refKey := triggerCredentialRef(trigger.ID, c.kind)
+	if err := tm.secretStore.StoreSecret(ctx, &secretsif.SecretRequest{
+		Key:      refKey,
+		Value:    c.value,
+		TenantID: trigger.TenantID,
+	}); err != nil {
+		return fmt.Errorf("failed to store %s: %w", c.label, err)
+	}
+	*c.ref = refKey
+	return nil
+}
+
+// payloadWithStoredFires returns the copy of trigger whose config payload is written.
+// A fire is recorded by another node without changing updated_at, so this node's
+// copy of the fire fields can be stale. Every write of an existing trigger keeps the
+// fire fields (LastFire, RecentFires) as the store holds them now. This is a read
+// just before the write, not an atomic update: a fire recorded between the two is
+// lost (the store's conditional update writes only status and payload, not the
+// record columns this write sets). A create has no stored record and writes none.
+// A store without the conditional update never holds fire records (they stay in this
+// node's memory), so the history is not persisted there.
+// The stored fire fields go on the copy: the caller's trigger (a rollback passes the
+// registered one) is not changed. A failed read fails the write rather than writing
+// this node's stale history; only a missing record (a create) has nothing to keep.
+func (tm *TriggerManagerImpl) payloadWithStoredFires(ctx context.Context, trigger *Trigger) (*Trigger, error) {
+	payload := *trigger
+	if _, holdsFires := tm.triggerStore.(business.TriggerStateUpdater); !holdsFires {
+		payload.RecentFires = nil
+		return &payload, nil
+	}
+	current, err := tm.triggerStore.GetTrigger(ctx, trigger.ID)
+	if errors.Is(err, business.ErrTriggerNotFound) {
+		return &payload, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to read stored fire history: %w", err)
+	}
+	stored, err := triggerFromRecord(current)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read stored fire history: %w", err)
+	}
+	payload.LastFire, payload.RecentFires = stored.LastFire, stored.RecentFires
+	return &payload, nil
 }
 
 func (tm *TriggerManagerImpl) deleteTriggerFromStorage(ctx context.Context, triggerID string) error {
@@ -1487,6 +1546,7 @@ func applyTriggerConfig(trigger *Trigger, payload []byte) (*WebhookConfig, error
 		trigger.AuthorizedAt = stored.AuthorizedAt
 		// Fire-time record (fire.go).
 		trigger.LastFire = stored.LastFire
+		trigger.RecentFires = stored.RecentFires
 		trigger.Stopped = stored.Stopped
 		trigger.LastDisabledAt = stored.LastDisabledAt
 		return stored.Webhook, nil

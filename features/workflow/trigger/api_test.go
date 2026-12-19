@@ -806,8 +806,7 @@ func TestAPIHandler_HandleGetTriggerExecutions(t *testing.T) {
 			Status:       TriggerStatusActive,
 			WorkflowName: "test-workflow",
 		})
-		_, err := mgr.ExecuteTrigger(context.WithValue(context.Background(), ctxkeys.TenantID, testTenantID), "test-1", map[string]interface{}{"run": 1})
-		require.NoError(t, err)
+		require.NoError(t, mgr.RecordTriggerFire(context.Background(), "test-1", FireRecord{At: time.Now().UTC().Add(1 * time.Second), Outcome: FireOutcomeStarted, Kind: "manual", Runs: []FireRun{{Tenant: testTenantID, ExecutionID: "run-1"}}}, nil))
 
 		handler := NewAPIHandler(mgr)
 		router := newTestTriggerRouter(handler)
@@ -834,10 +833,8 @@ func TestAPIHandler_HandleGetTriggerExecutions(t *testing.T) {
 			Status:       TriggerStatusActive,
 			WorkflowName: "test-workflow",
 		})
-		_, err := mgr.ExecuteTrigger(context.WithValue(context.Background(), ctxkeys.TenantID, testTenantID), "test-1", map[string]interface{}{"run": 1})
-		require.NoError(t, err)
-		_, err = mgr.ExecuteTrigger(context.WithValue(context.Background(), ctxkeys.TenantID, testTenantID), "test-1", map[string]interface{}{"run": 2})
-		require.NoError(t, err)
+		require.NoError(t, mgr.RecordTriggerFire(context.Background(), "test-1", FireRecord{At: time.Now().UTC().Add(1 * time.Second), Outcome: FireOutcomeStarted, Kind: "manual", Runs: []FireRun{{Tenant: testTenantID, ExecutionID: "run-1"}}}, nil))
+		require.NoError(t, mgr.RecordTriggerFire(context.Background(), "test-1", FireRecord{At: time.Now().UTC().Add(2 * time.Second), Outcome: FireOutcomeStarted, Kind: "manual", Runs: []FireRun{{Tenant: testTenantID, ExecutionID: "run-2"}}}, nil))
 
 		handler := NewAPIHandler(mgr)
 		router := newTestTriggerRouter(handler)
@@ -1120,4 +1117,33 @@ func mustJSON(t *testing.T, v interface{}) []byte {
 	b, err := json.Marshal(v)
 	require.NoError(t, err)
 	return b
+}
+
+// TestAPIHandler_TriggerResponsesCarryNoFireHistory: PUT, POST and GET answer without
+// recent_fires even when the stored trigger holds a history and the body sent one.
+func TestAPIHandler_TriggerResponsesCarryNoFireHistory(t *testing.T) {
+	mgr := newRealTriggerManager()
+	router := newTestTriggerRouter(NewAPIHandler(mgr))
+	send := func(method, path, body string) map[string]interface{} {
+		req, err := http.NewRequest(method, path, strings.NewReader(body))
+		require.NoError(t, err)
+		req.Header.Set("Content-Type", "application/json")
+		rr := httptest.NewRecorder()
+		router.ServeHTTP(rr, withTestTenant(req))
+		require.Contains(t, []int{http.StatusOK, http.StatusCreated}, rr.Code, rr.Body.String())
+		assert.NotContains(t, rr.Body.String(), "recent_fires", method+" "+path)
+		var out map[string]interface{}
+		require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &out))
+		return out
+	}
+	forged := `"recent_fires":[{"at":"2030-01-01T00:00:00Z","outcome":"started"}]`
+	send("POST", "/triggers", `{"id":"h-1","name":"h","type":"manual","workflow_name":"wf",`+forged+`}`)
+	require.NoError(t, mgr.RecordTriggerFire(context.Background(), "h-1", FireRecord{At: time.Now().UTC(), Outcome: FireOutcomeStarted, Runs: []FireRun{{Tenant: testTenantID, ExecutionID: "x"}}}, nil))
+	send("PUT", "/triggers/h-1", `{"id":"h-1","name":"h2","type":"manual","workflow_name":"wf",`+forged+`}`)
+	send("GET", "/triggers/h-1", "")
+	send("GET", "/triggers", "")
+	got, err := mgr.GetTriggerExecutions(context.WithValue(context.Background(), ctxkeys.TenantID, testTenantID), "h-1", 0)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	assert.Equal(t, "x", got[0].WorkflowExecutionID)
 }

@@ -194,7 +194,25 @@ type FireRecord struct {
 	// refused; empty for a schedule, webhook or SIEM fire. Set by the Firer from the
 	// authenticated context, never from a request body.
 	RunNowBy string `json:"run_now_by,omitempty"`
+	// Kind is what fired the trigger: "manual" for a run now, else the trigger's type
+	// (schedule, webhook, siem). Set by the Firer; empty on a record written before it
+	// existed.
+	Kind string `json:"kind,omitempty"`
+	// RunsOmitted is how many runs of a wide fan-out a history entry (Trigger.RecentFires)
+	// does not list; always 0 on LastFire.
+	RunsOmitted int `json:"runs_omitted,omitempty"`
 }
+
+// MaxRunsPerHistoryEntry caps the runs one history entry keeps.
+const MaxRunsPerHistoryEntry = 20
+
+// MaxRecentFires caps Trigger.RecentFires (fires, not runs). It equals the default limit of
+// GET /api/v1/triggers/{id}/executions, which lists one entry per run: a fan-out fire
+// has several, so the default limit can cut the oldest fires of a fan-out listing short.
+const MaxRecentFires = 50
+
+// FireKindManual is the Kind of a run now.
+const FireKindManual = "manual"
 
 // FireRun is one target of a fire and the run started there.
 type FireRun struct {
@@ -598,6 +616,7 @@ func (f *Firer) recordRefusal(ctx context.Context, trig *Trigger, plan *FirePlan
 // change what started or stopped.
 func (f *Firer) record(ctx context.Context, trig *Trigger, rec FireRecord, stop *StopRecord) {
 	rec.RunNowBy = runNowCaller(ctx)
+	rec.Kind = fireKind(ctx, trig)
 	if f.Recorder != nil {
 		if err := f.Recorder.RecordTriggerFire(ctx, trig.ID, rec, stop); err != nil {
 			firerLogger.Warn("Trigger fire could not be recorded on the trigger",
@@ -734,6 +753,7 @@ func applyFireRecord(stored *Trigger, rec FireRecord, stop *StopRecord) bool {
 		last.Since = prev.Since
 	}
 	stored.LastFire = &last
+	stored.RecentFires = prependFire(stored.RecentFires, historyEntry(last))
 	if stop == nil || stop.DecidedOwner == "" || stored.Owner != stop.DecidedOwner {
 		return false
 	}
@@ -750,6 +770,53 @@ func applyFireRecord(stored *Trigger, rec FireRecord, stop *StopRecord) bool {
 	return true
 }
 
+// prependFire returns history with rec first, cut to MaxRecentFires. It copies, so a
+// copy of the trigger sharing the old slice is never changed.
+//
+// A refusal with the same reason, kind and run-now caller as the newest entry (also a
+// refusal) replaces that entry
+// and keeps its Since, so a trigger that is refused fire after fire holds one entry and
+// cannot push real run history out.
+func prependFire(history []FireRecord, rec FireRecord) []FireRecord {
+	if head := history; len(head) > 0 && rec.Outcome == FireOutcomeRefused && head[0].Outcome == FireOutcomeRefused &&
+		head[0].Reason == rec.Reason && head[0].Kind == rec.Kind && head[0].RunNowBy == rec.RunNowBy {
+		if !history[0].Since.IsZero() {
+			rec.Since = history[0].Since
+		}
+		next := append([]FireRecord(nil), history...)
+		next[0] = rec
+		return next
+	}
+	n := len(history) + 1
+	if n > MaxRecentFires {
+		n = MaxRecentFires
+	}
+	next := make([]FireRecord, 0, n)
+	next = append(next, rec)
+	return append(next, history[:n-1]...)
+}
+
+// historyEntry is rec as kept in the history: the per-run list (Runs) carries the targets
+// and execution ids, so the two plain lists and the dropped tenants are not kept, and a
+// wide fan-out keeps its first MaxRunsPerHistoryEntry runs with the number left out
+// (RunsOmitted), to bound the stored payload. LastFire keeps the full record.
+func historyEntry(rec FireRecord) FireRecord {
+	rec.Targets, rec.ExecutionIDs, rec.Dropped = nil, nil, nil
+	if len(rec.Runs) > MaxRunsPerHistoryEntry {
+		rec.RunsOmitted = len(rec.Runs) - MaxRunsPerHistoryEntry
+		rec.Runs = append([]FireRun(nil), rec.Runs[:MaxRunsPerHistoryEntry]...)
+	}
+	return rec
+}
+
+// fireKind is what fired trig under ctx.
+func fireKind(ctx context.Context, trig *Trigger) string {
+	if IsRunNow(ctx) {
+		return FireKindManual
+	}
+	return string(trig.Type)
+}
+
 // mirrorFireRecordLocked replaces this node's entry with a copy carrying the written
 // fire record and, for a stop, the stop, the inactive status and the written UpdatedAt;
 // a stopped trigger is unregistered. Caller holds tm.mutex.
@@ -760,6 +827,7 @@ func (tm *TriggerManagerImpl) mirrorFireRecordLocked(ctx context.Context, trigge
 	}
 	next := *existing
 	next.LastFire = stored.LastFire
+	next.RecentFires = stored.RecentFires
 	if stopping {
 		next.Stopped, next.Status, next.UpdatedAt = stored.Stopped, stored.Status, stored.UpdatedAt
 		next.LastDisabledAt = stored.LastDisabledAt

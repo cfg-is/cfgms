@@ -77,6 +77,7 @@ type triggerListResponse struct {
 type triggerExecutionRecord struct {
 	ID                  string     `json:"id"`
 	Status              string     `json:"status"`
+	TenantID            string     `json:"tenant_id"`
 	StartTime           time.Time  `json:"start_time"`
 	EndTime             *time.Time `json:"end_time"`
 	WorkflowExecutionID string     `json:"workflow_execution_id"`
@@ -97,7 +98,7 @@ type triggerStatusResponse struct {
 var workflowTriggerCmd = &cobra.Command{
 	Use:   "trigger",
 	Short: "Inspect and enable or disable workflow triggers",
-	Long:  `Commands for listing workflow triggers, showing one, printing the executions the controller returns for it, and enabling or disabling it.`,
+	Long:  `Commands for listing workflow triggers, showing one, printing its recent fires, and enabling or disabling it.`,
 }
 
 // workflowTriggerListCmd prints a table of the triggers registered on the controller.
@@ -141,9 +142,14 @@ Examples:
 // workflowTriggerExecutionsCmd prints the execution history of one trigger.
 var workflowTriggerExecutionsCmd = &cobra.Command{
 	Use:   "executions <id>",
-	Short: "List the executions the controller returns for a workflow trigger",
-	Long: `Print a table of the executions the controller returns for a trigger, in the order it returns
-them (newest first): id, status, start and end time, workflow execution id and error.
+	Short: "List the recent fires of a workflow trigger",
+	Long: `Print a table of the trigger's recent fires, newest first, from the controller's durable
+record: every schedule firing, run now and webhook call, one row per run it started (or
+failed to start, or refused). Columns: id, status, tenant the run started in, start and end
+time, workflow execution id and error (the refusal reason for a skipped fire).
+--limit caps the rows, one per run (a fire that started runs in many tenants can fill the
+default limit); the controller keeps the 50 most recent fires, and a fire of more than 20
+tenants keeps its first 20 runs.
 
 The workflow execution id is the id 'cfg workflow status <execution-id> --workflow <name>' takes.
 
@@ -505,9 +511,9 @@ func runWorkflowTriggerExecutions(cmd *cobra.Command, args []string) error {
 	if len(result.Executions) == 0 {
 		return writeTriggerLine(cmd.OutOrStdout(), "No executions.")
 	}
-	rows := [][]string{{"ID", "STATUS", "STARTED", "ENDED", "WORKFLOW EXECUTION", "ERROR"}}
+	rows := [][]string{{"ID", "STATUS", "TENANT", "STARTED", "ENDED", "WORKFLOW EXECUTION", "ERROR"}}
 	for _, e := range result.Executions {
-		rows = append(rows, []string{triggerCell(e.ID), triggerCell(e.Status), triggerTime(&e.StartTime),
+		rows = append(rows, []string{triggerCell(e.ID), triggerCell(e.Status), triggerCell(e.TenantID), triggerTime(&e.StartTime),
 			triggerTime(e.EndTime), triggerCell(e.WorkflowExecutionID), triggerCell(e.Error)})
 	}
 	return writeTriggerRows(cmd.OutOrStdout(), rows)

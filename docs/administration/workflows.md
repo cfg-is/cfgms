@@ -570,7 +570,7 @@ last_fire:         2026-12-01T02:00:00Z started
   fanout:          fan_5d1c (cfg workflow fanout-status fan_5d1c)
 ```
 
-**`executions <id>`** prints the executions that `GET /api/v1/triggers/{id}/executions` returns for the trigger, in the order the controller returns them (newest first), with columns ID, STATUS, STARTED, ENDED, WORKFLOW EXECUTION, ERROR. Times are UTC; `-` stands for a value the execution does not have. `--limit` is sent to the controller as the `limit` query parameter.
+**`executions <id>`** prints the trigger's recent fires that `GET /api/v1/triggers/{id}/executions` returns, newest first, from the controller's durable record: every schedule firing, run now and webhook call, one row per run it started, per target whose start failed and per refused fire, with columns ID, STATUS, TENANT, STARTED, ENDED, WORKFLOW EXECUTION, ERROR. A started run is `success` with its workflow execution id, a start that failed is `failed`, and a refused fire is `skipped` with its reason code in ERROR. Times are UTC; `-` stands for a value the row does not have. The controller keeps the 50 most recent fires of a trigger. `--limit` is sent to the controller as the `limit` query parameter and counts rows (runs), not fires: a fire that started runs in many tenants can fill the default 50. The history keeps the first 20 runs of a fire of more than 20 tenants; every tenant's workflow execution stays readable through the workflow execution routes.
 
 ```bash
 cfg workflow trigger executions trigger_3f0c9a52-6f0e-4a59-9d0b-7f8f4f1f2a10 --limit 10
