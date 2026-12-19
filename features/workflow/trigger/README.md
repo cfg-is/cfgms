@@ -12,10 +12,9 @@ This package implements a comprehensive workflow trigger system for CFGMS that s
 - **Error Handling**: Configurable retry policies and failure actions
 
 ### ✅ Webhook Triggers
-- **HTTP Endpoints**: Secure webhook endpoints with authentication
-- **Multiple Auth Types**: HMAC, API Key, Bearer token, Basic auth
-- **Rate Limiting**: Per-trigger rate limiting with burst support
-- **IP Filtering**: Restrict webhook access to specific IP ranges
+- **In-process delivery**: `HTTPWebhookHandler.HandleWebhook` takes a delivered payload; the package opens no listener and serves no HTTP route
+- **Auth Types**: a trigger can require HMAC, API Key, Bearer token or Basic auth; a payload is checked against the trigger's configured authentication, and a trigger with none configured is not authenticated
+- **Auth-failure Rate Limiting**: repeated bearer-token failures for one trigger are refused
 - **Payload Validation**: JSON schema and field validation
 - **Payload Mapping**: Map webhook data to workflow variables
 
@@ -147,10 +146,10 @@ The trigger system is built with a modular architecture:
 - High-precision timing and scheduling
 
 #### Webhook Handler
-- HTTP server with configurable endpoints
-- Multiple authentication methods
-- Rate limiting and IP filtering
+- In-process processor: registers webhook triggers and handles a delivered payload; it opens no listener
+- Checks a payload against the trigger's configured authentication (HMAC, API key, Bearer, Basic); a trigger with none configured is not authenticated
 - Payload validation and mapping
+- Fires the workflow through `WorkflowTrigger.TriggerWorkflow`
 
 #### SIEM Processor
 - Real-time log processing
@@ -170,7 +169,7 @@ The trigger system is built with a modular architecture:
 - **Trigger Validation**: Comprehensive configuration validation
 - **Payload Validation**: JSON schema and field validation
 - **SQL Injection Prevention**: Parameterized queries only
-- **Rate Limiting**: Protection against abuse
+- **Auth-failure Rate Limiting**: Repeated bearer-token failures are refused
 
 ### Audit & Monitoring
 - **Execution Tracking**: Complete audit trail of executions
@@ -183,10 +182,6 @@ The trigger system is built with a modular architecture:
 ### Environment Variables
 
 ```bash
-# Webhook Handler
-WEBHOOK_HANDLER_ADDRESS=0.0.0.0
-WEBHOOK_HANDLER_PORT=8080
-
 # Scheduler
 SCHEDULER_CHECK_INTERVAL=1m
 SCHEDULER_MAX_CONCURRENT=100
@@ -295,7 +290,7 @@ The trigger system provides comprehensive error handling:
 ### Trigger Errors
 - **Validation Errors**: Configuration validation with detailed messages
 - **Authentication Errors**: Webhook authentication failures
-- **Rate Limit Errors**: Rate limiting with retry-after headers
+- **Rate Limit Errors**: Repeated bearer-token failures for one trigger are refused
 - **Storage Errors**: Persistent storage operation failures
 
 ### Workflow Errors
@@ -343,7 +338,7 @@ workflowTrigger := &MyWorkflowTrigger{
 
 // Create components
 scheduler := trigger.NewCronScheduler(triggerManager, workflowTrigger)
-webhookHandler := trigger.NewHTTPWebhookHandler(triggerManager, workflowTrigger, "0.0.0.0", 8080)
+webhookHandler := trigger.NewHTTPWebhookHandler(triggerManager, workflowTrigger)
 siemProcessor := trigger.NewSIEMProcessor(triggerManager, workflowTrigger)
 
 // Create trigger manager
@@ -394,9 +389,10 @@ variables the version does not take, including a `targets` selector that names a
 maps a variable onto a run input of the called workflow (`CheckMappedRunInputs`).
 
 **Webhook delivery:** a webhook trigger can be set up, and it fires and is tested in-process
-through `HTTPWebhookHandler`, which the controller binds to localhost on an ephemeral port.
+through `HTTPWebhookHandler.HandleWebhook`. The handler opens no network listener and serves
+no HTTP route, and `TestTriggerPackageOpensNoListener` fails if the package gains one.
 Delivering events from outside the controller (an inbound route, or internal events) is a
-separate epic.
+separate piece of work with its own design and security review.
 
 ## Development
 

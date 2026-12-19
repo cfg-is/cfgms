@@ -13,8 +13,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -22,7 +20,6 @@ import (
 
 	"golang.org/x/text/unicode/norm"
 
-	"github.com/gorilla/mux"
 	"golang.org/x/time/rate"
 
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
@@ -38,49 +35,43 @@ var errBasicAuthUnauthorized = errors.New("basic auth unauthorized")
 // errPayloadValidationFailed is returned when a webhook payload fails schema or structural validation.
 var errPayloadValidationFailed = errors.New("payload validation failed")
 
-// HTTPWebhookHandler implements the WebhookHandler interface using HTTP endpoints
+// errWebhookProcessorNotRunning is returned when a payload is delivered to a
+// processor that has not been started or has been stopped: it fires nothing.
+var errWebhookProcessorNotRunning = errors.New("webhook trigger processor is not running")
+
+// HTTPWebhookHandler is the in-process webhook trigger processor. It keeps the
+// registered webhook triggers, validates a delivered payload, checks it against
+// the trigger's configured authentication (a trigger with none configured is not
+// authenticated), maps it to workflow variables and fires the workflow through
+// WorkflowTrigger.TriggerWorkflow, the fire-time authorization point.
+//
+// It opens no network listener and serves no HTTP route: the controller has no
+// inbound event route. Callers hand it a payload through HandleWebhook. The type
+// name is historical.
 type HTTPWebhookHandler struct {
 	logger              *logging.ModuleLogger
 	triggerManager      TriggerManager
 	workflowTrigger     WorkflowTrigger
-	server              *http.Server
-	router              *mux.Router
 	webhooks            map[string]*Trigger
-	pathToTrigger       map[string]string // Maps webhook paths to trigger IDs
-	rateLimiters        map[string]*rate.Limiter
 	authFailureLimiters map[string]*rate.Limiter
 	mutex               sync.RWMutex
 	running             bool
 	workflowWg          sync.WaitGroup // tracks asynchronous workflow goroutines
-	address             string
-	port                int
 }
 
-// NewHTTPWebhookHandler creates a new HTTP-based webhook handler
-func NewHTTPWebhookHandler(triggerManager TriggerManager, workflowTrigger WorkflowTrigger, address string, port int) *HTTPWebhookHandler {
-	logger := logging.ForModule("workflow.trigger.webhook").WithField("component", "http_handler")
-
-	router := mux.NewRouter()
-	handler := &HTTPWebhookHandler{
-		logger:              logger,
+// NewHTTPWebhookHandler creates the in-process webhook trigger processor. It
+// opens no socket.
+func NewHTTPWebhookHandler(triggerManager TriggerManager, workflowTrigger WorkflowTrigger) *HTTPWebhookHandler {
+	return &HTTPWebhookHandler{
+		logger:              logging.ForModule("workflow.trigger.webhook").WithField("component", "webhook_processor"),
 		triggerManager:      triggerManager,
 		workflowTrigger:     workflowTrigger,
-		router:              router,
 		webhooks:            make(map[string]*Trigger),
-		pathToTrigger:       make(map[string]string),
-		rateLimiters:        make(map[string]*rate.Limiter),
 		authFailureLimiters: make(map[string]*rate.Limiter),
-		address:             address,
-		port:                port,
 	}
-
-	// Set up webhook routes
-	handler.setupRoutes()
-
-	return handler
 }
 
-// Start starts the webhook handler HTTP server
+// Start marks the processor running. It opens no listener.
 func (wh *HTTPWebhookHandler) Start(ctx context.Context) error {
 	wh.mutex.Lock()
 	defer wh.mutex.Unlock()
@@ -89,37 +80,17 @@ func (wh *HTTPWebhookHandler) Start(ctx context.Context) error {
 		return fmt.Errorf("webhook handler is already running")
 	}
 
-	tenantID := extractTenantFromContext(ctx)
-	logger := wh.logger.WithTenant(tenantID)
-
-	addr := fmt.Sprintf("%s:%d", wh.address, wh.port)
-	wh.server = &http.Server{
-		Addr:         addr,
-		Handler:      wh.router,
-		ReadTimeout:  30 * time.Second,
-		WriteTimeout: 30 * time.Second,
-		IdleTimeout:  60 * time.Second,
-	}
-
-	logger.InfoCtx(ctx, "Starting webhook handler server",
-		"address", addr)
-
-	go func() {
-		if err := wh.server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			logger.ErrorCtx(ctx, "Webhook handler server error",
-				"error", err.Error())
-		}
-	}()
-
 	wh.running = true
 
-	logger.InfoCtx(ctx, "Webhook handler started successfully",
-		"address", addr)
+	wh.logger.WithTenant(extractTenantFromContext(ctx)).InfoCtx(ctx, "Webhook trigger processor started")
 
 	return nil
 }
 
-// Stop stops the webhook handler HTTP server
+// Stop marks the processor stopped and waits for in-flight workflow goroutines.
+// HandleWebhook adds to workflowWg only while holding wh.mutex and seeing
+// running set, so once stop has cleared running no new run can start and the
+// Wait below covers every run that did.
 func (wh *HTTPWebhookHandler) Stop(ctx context.Context) error {
 	err := wh.stop(ctx)
 	// Wait outside wh.mutex: the workflow goroutines take it to update statistics.
@@ -135,23 +106,9 @@ func (wh *HTTPWebhookHandler) stop(ctx context.Context) error {
 		return fmt.Errorf("webhook handler is not running")
 	}
 
-	tenantID := extractTenantFromContext(ctx)
-	logger := wh.logger.WithTenant(tenantID)
-
-	logger.InfoCtx(ctx, "Stopping webhook handler server")
-
-	shutdownCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-
-	if err := wh.server.Shutdown(shutdownCtx); err != nil {
-		logger.ErrorCtx(ctx, "Error during webhook handler shutdown",
-			"error", err.Error())
-		return err
-	}
-
 	wh.running = false
 
-	logger.InfoCtx(ctx, "Webhook handler stopped successfully")
+	wh.logger.WithTenant(extractTenantFromContext(ctx)).InfoCtx(ctx, "Webhook trigger processor stopped")
 
 	return nil
 }
@@ -180,20 +137,7 @@ func (wh *HTTPWebhookHandler) RegisterWebhook(ctx context.Context, trigger *Trig
 	trigger = &registered
 	wh.webhooks[trigger.ID] = trigger
 
-	// Store path-to-trigger mapping
-	wh.pathToTrigger[trigger.Webhook.Path] = trigger.ID
-
-	// Set up rate limiter if configured
-	if trigger.Webhook.RateLimit != nil {
-		rateLimit := rate.Limit(trigger.Webhook.RateLimit.RequestsPerMinute / 60.0) // Convert to requests per second
-		burstSize := trigger.Webhook.RateLimit.BurstSize
-		if burstSize <= 0 {
-			burstSize = trigger.Webhook.RateLimit.RequestsPerMinute
-		}
-		wh.rateLimiters[trigger.ID] = rate.NewLimiter(rateLimit, burstSize)
-	}
-
-	logger.InfoCtx(ctx, "Webhook endpoint registered successfully",
+	logger.InfoCtx(ctx, "Webhook trigger registered successfully",
 		"trigger_id", logging.SanitizeLogValue(trigger.ID),
 		"path", logging.SanitizeLogValue(trigger.Webhook.Path))
 
@@ -216,27 +160,24 @@ func (wh *HTTPWebhookHandler) UnregisterWebhook(ctx context.Context, triggerID s
 	}
 
 	delete(wh.webhooks, triggerID)
-	delete(wh.rateLimiters, triggerID)
 	delete(wh.authFailureLimiters, triggerID)
 
-	// Clean up path mapping
-	delete(wh.pathToTrigger, trigger.Webhook.Path)
-
-	logger.InfoCtx(ctx, "Webhook endpoint unregistered successfully",
+	logger.InfoCtx(ctx, "Webhook trigger unregistered successfully",
 		"trigger_id", logging.SanitizeLogValue(triggerID),
 		"path", logging.SanitizeLogValue(trigger.Webhook.Path))
 
 	return nil
 }
 
-// HandleWebhook processes an incoming webhook request
+// HandleWebhook processes a webhook delivery in-process: it validates the
+// payload, checks it against the trigger's configured authentication, maps it
+// to variables and fires the workflow. A trigger with no authentication
+// configured does not authenticate the payload at all. A processor that is not
+// running refuses the delivery and fires nothing.
 func (wh *HTTPWebhookHandler) HandleWebhook(ctx context.Context, triggerID string, payload []byte, headers map[string]string) (*TriggerExecution, error) {
-	wh.mutex.RLock()
-	trigger, exists := wh.webhooks[triggerID]
-	wh.mutex.RUnlock()
-
-	if !exists {
-		return nil, fmt.Errorf("webhook trigger %s not found", triggerID)
+	trigger, err := wh.deliverableTrigger(triggerID)
+	if err != nil {
+		return nil, err
 	}
 
 	tenantID := extractTenantFromContext(ctx)
@@ -321,10 +262,13 @@ func (wh *HTTPWebhookHandler) HandleWebhook(ctx context.Context, triggerID strin
 		workflowVariables[k] = v
 	}
 
+	if err := wh.beginRun(); err != nil {
+		return nil, err
+	}
+
 	// Execute workflow asynchronously
 	execution.Status = TriggerExecutionStatusRunning
 
-	wh.workflowWg.Add(1)
 	// #nosec G118 -- the accepted webhook returns an execution handle while the
 	// workflow continues; the configured trigger timeout bounds it when present.
 	go func() {
@@ -373,182 +317,40 @@ func (wh *HTTPWebhookHandler) HandleWebhook(ctx context.Context, triggerID strin
 	return execution, nil
 }
 
-// setupRoutes sets up the HTTP routes for webhook handling
-func (wh *HTTPWebhookHandler) setupRoutes() {
-	// Health check endpoint
-	wh.router.HandleFunc("/health", wh.healthCheck).Methods("GET")
-
-	// Generic webhook endpoint
-	wh.router.HandleFunc("/webhook/{trigger_id}", wh.handleWebhookRequest)
-
-	// Trigger-specific paths will be handled by the generic handler
-	wh.router.PathPrefix("/triggers/").HandlerFunc(wh.handleWebhookRequest)
-}
-
-// healthCheck handles health check requests
-func (wh *HTTPWebhookHandler) healthCheck(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	if err := json.NewEncoder(w).Encode(map[string]string{
-		"status": "healthy",
-		"time":   time.Now().Format(time.RFC3339),
-	}); err != nil {
-		wh.logger.Error("Failed to encode health check response", "error", err.Error())
-	}
-}
-
-// handleWebhookRequest handles incoming webhook HTTP requests
-func (wh *HTTPWebhookHandler) handleWebhookRequest(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-
-	// First try to resolve trigger ID by path (for webhook.Path-based routing)
+// deliverableTrigger returns the registered trigger a delivery may fire. It
+// refuses when the processor is not running, the trigger is not registered, or
+// the trigger is inactive or its webhook disabled.
+func (wh *HTTPWebhookHandler) deliverableTrigger(triggerID string) (*Trigger, error) {
 	wh.mutex.RLock()
-	triggerID, foundByPath := wh.pathToTrigger[r.URL.Path]
-	wh.mutex.RUnlock()
-
-	// If not found by path, extract trigger ID from URL
-	if !foundByPath {
-		vars := mux.Vars(r)
-		triggerID = vars["trigger_id"]
-
-		// If not found in vars, try to extract from path
-		if triggerID == "" {
-			path := r.URL.Path
-			if strings.HasPrefix(path, "/triggers/webhook/") {
-				triggerID = strings.TrimPrefix(path, "/triggers/webhook/")
-			}
-		}
-	}
-
-	if triggerID == "" {
-		http.Error(w, "Trigger ID not found in request", http.StatusBadRequest)
-		return
-	}
-
-	tenantID := extractTenantFromContext(ctx)
-	logger := wh.logger.WithTenant(tenantID)
-
-	logger.InfoCtx(ctx, "Received webhook request",
-		"trigger_id", logging.SanitizeLogValue(triggerID),
-		"method", r.Method,
-		"remote_addr", logging.SanitizeLogValue(r.RemoteAddr),
-		"user_agent", logging.SanitizeLogValue(r.Header.Get("User-Agent")))
-
-	// Get trigger configuration
-	wh.mutex.RLock()
+	running := wh.running
 	trigger, exists := wh.webhooks[triggerID]
 	wh.mutex.RUnlock()
 
+	if !running {
+		return nil, errWebhookProcessorNotRunning
+	}
 	if !exists {
-		logger.WarnCtx(ctx, "Webhook request for unknown trigger",
-			"trigger_id", logging.SanitizeLogValue(triggerID))
-		http.Error(w, "Webhook trigger not found", http.StatusNotFound)
-		return
+		return nil, fmt.Errorf("webhook trigger %s not found", triggerID)
 	}
-
-	// Check if webhook is enabled and the trigger is active
-	if trigger.Status != TriggerStatusActive || !trigger.Webhook.Enabled {
-		logger.WarnCtx(ctx, "Webhook request for disabled trigger",
-			"trigger_id", logging.SanitizeLogValue(triggerID))
-		http.Error(w, "Webhook trigger is disabled", http.StatusServiceUnavailable)
-		return
+	// An inactive trigger or a disabled webhook starts nothing.
+	if trigger.Status != TriggerStatusActive || trigger.Webhook == nil || !trigger.Webhook.Enabled {
+		return nil, fmt.Errorf("webhook trigger %s is disabled", triggerID)
 	}
+	return trigger, nil
+}
 
-	// Check HTTP method
-	if !wh.isMethodAllowed(trigger.Webhook, r.Method) {
-		logger.WarnCtx(ctx, "Webhook request with disallowed method",
-			"trigger_id", logging.SanitizeLogValue(triggerID),
-			"method", r.Method,
-			"allowed_methods", trigger.Webhook.Method)
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-		return
+// beginRun counts one workflow run on workflowWg under the lock stop takes to
+// clear running. A processor stopped since deliverableTrigger checked starts
+// nothing, and Stop's Wait cannot miss a run that was counted. The caller must
+// call workflowWg.Done when the run ends.
+func (wh *HTTPWebhookHandler) beginRun() error {
+	wh.mutex.Lock()
+	defer wh.mutex.Unlock()
+	if !wh.running {
+		return errWebhookProcessorNotRunning
 	}
-
-	// Check IP allowlist
-	if !wh.isIPAllowed(trigger.Webhook, r.RemoteAddr) {
-		logger.WarnCtx(ctx, "Webhook request from disallowed IP",
-			"trigger_id", logging.SanitizeLogValue(triggerID),
-			"remote_addr", logging.SanitizeLogValue(r.RemoteAddr),
-			"allowed_ips", trigger.Webhook.AllowedIPs)
-		http.Error(w, "Access denied", http.StatusForbidden)
-		return
-	}
-
-	// Check rate limit
-	if !wh.checkRateLimit(triggerID) {
-		logger.WarnCtx(ctx, "Webhook request rate limited",
-			"trigger_id", logging.SanitizeLogValue(triggerID),
-			"remote_addr", logging.SanitizeLogValue(r.RemoteAddr))
-		http.Error(w, "Rate limit exceeded", http.StatusTooManyRequests)
-		return
-	}
-
-	// Read payload
-	payload, err := wh.readPayload(r, trigger.Webhook)
-	if err != nil {
-		logger.ErrorCtx(ctx, "Failed to read webhook payload",
-			"trigger_id", logging.SanitizeLogValue(triggerID),
-			"error", logging.SanitizeLogValue(err.Error()))
-		http.Error(w, "Failed to read payload", http.StatusBadRequest)
-		return
-	}
-
-	// Extract headers
-	headers := make(map[string]string)
-	for name, values := range r.Header {
-		if len(values) > 0 {
-			headers[name] = values[0]
-		}
-	}
-
-	// Process webhook
-	execution, err := wh.HandleWebhook(ctx, triggerID, payload, headers)
-	if err != nil {
-		if errors.Is(err, errBearerAuthRateLimited) {
-			logger.WarnCtx(ctx, "Webhook bearer auth rate limit exceeded",
-				"trigger_id", logging.SanitizeLogValue(triggerID),
-				"remote_addr", logging.SanitizeLogValue(r.RemoteAddr))
-			http.Error(w, "Rate limit exceeded", http.StatusTooManyRequests)
-			return
-		}
-		if errors.Is(err, errBasicAuthUnauthorized) {
-			logger.WarnCtx(ctx, "Webhook basic auth failed",
-				"trigger_id", logging.SanitizeLogValue(triggerID),
-				"remote_addr", logging.SanitizeLogValue(r.RemoteAddr))
-			http.Error(w, "Unauthorized", http.StatusUnauthorized)
-			return
-		}
-		if errors.Is(err, errPayloadValidationFailed) {
-			logger.WarnCtx(ctx, "Webhook payload validation failed",
-				"trigger_id", logging.SanitizeLogValue(triggerID),
-				"remote_addr", logging.SanitizeLogValue(r.RemoteAddr))
-			http.Error(w, "Bad Request", http.StatusBadRequest)
-			return
-		}
-		logger.ErrorCtx(ctx, "Failed to process webhook",
-			"trigger_id", logging.SanitizeLogValue(triggerID),
-			"error", logging.SanitizeLogValue(err.Error()))
-		http.Error(w, "Failed to process webhook", http.StatusInternalServerError)
-		return
-	}
-
-	// Return success response
-	response := map[string]interface{}{
-		"status":       "accepted",
-		"execution_id": execution.ID,
-		"trigger_id":   triggerID,
-		"timestamp":    time.Now().Format(time.RFC3339),
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusAccepted)
-	if err := json.NewEncoder(w).Encode(response); err != nil {
-		logger.ErrorCtx(ctx, "Failed to encode webhook response", "error", logging.SanitizeLogValue(err.Error()))
-	}
-
-	logger.InfoCtx(ctx, "Webhook request processed successfully",
-		"trigger_id", logging.SanitizeLogValue(triggerID),
-		"execution_id", logging.SanitizeLogValue(execution.ID))
+	wh.workflowWg.Add(1)
+	return nil
 }
 
 // validatePayload validates the webhook payload
@@ -944,101 +746,6 @@ func (wh *HTTPWebhookHandler) mapPayloadToVariables(trigger *Trigger, payload []
 	return variables, nil
 }
 
-// isMethodAllowed checks if the HTTP method is allowed for the webhook
-func (wh *HTTPWebhookHandler) isMethodAllowed(webhook *WebhookConfig, method string) bool {
-	if len(webhook.Method) == 0 {
-		// Default to POST if no methods specified
-		return method == "POST"
-	}
-
-	for _, allowedMethod := range webhook.Method {
-		if strings.EqualFold(allowedMethod, method) {
-			return true
-		}
-	}
-
-	return false
-}
-
-// isIPAllowed checks if the client IP is allowed
-func (wh *HTTPWebhookHandler) isIPAllowed(webhook *WebhookConfig, remoteAddr string) bool {
-	if len(webhook.AllowedIPs) == 0 {
-		return true // No IP restrictions
-	}
-
-	clientIP, _, err := net.SplitHostPort(remoteAddr)
-	if err != nil {
-		clientIP = remoteAddr // Fallback if no port
-	}
-
-	parsedIP := net.ParseIP(clientIP)
-	if parsedIP == nil {
-		return false // Invalid IP address
-	}
-
-	for _, allowedIP := range webhook.AllowedIPs {
-		// Support CIDR notation
-		_, cidr, err := net.ParseCIDR(allowedIP)
-		if err == nil {
-			// Prevent IPv4-mapped IPv6 addresses from bypassing IPv4 allowlists
-			// Check if client IP is IPv4-mapped IPv6 and CIDR is IPv4
-			if strings.Contains(clientIP, "::ffff:") && cidr.IP.To4() != nil {
-				continue // Block IPv4-mapped IPv6 from matching IPv4 CIDRs
-			}
-
-			if cidr.Contains(parsedIP) {
-				return true
-			}
-		} else {
-			// Exact IP match
-			allowedParsed := net.ParseIP(allowedIP)
-			if allowedParsed != nil && parsedIP.Equal(allowedParsed) {
-				return true
-			}
-		}
-	}
-
-	return false
-}
-
-// checkRateLimit checks if the request is within rate limits
-func (wh *HTTPWebhookHandler) checkRateLimit(triggerID string) bool {
-	wh.mutex.RLock()
-	rateLimiter, exists := wh.rateLimiters[triggerID]
-	wh.mutex.RUnlock()
-
-	if !exists {
-		return true // No rate limit configured
-	}
-
-	return rateLimiter.Allow()
-}
-
-// readPayload reads and validates the request payload
-func (wh *HTTPWebhookHandler) readPayload(r *http.Request, webhook *WebhookConfig) ([]byte, error) {
-	// Check content type if specified
-	if webhook.ContentType != "" {
-		contentType := r.Header.Get("Content-Type")
-		if !strings.Contains(contentType, webhook.ContentType) {
-			return nil, fmt.Errorf("unsupported content type: %s, expected: %s", contentType, webhook.ContentType)
-		}
-	}
-
-	// Read payload with size limit
-	maxSize := int64(10 * 1024 * 1024) // Default 10MB limit
-	if webhook.PayloadValidation != nil && webhook.PayloadValidation.MaxSize > 0 {
-		maxSize = webhook.PayloadValidation.MaxSize
-	}
-
-	body := http.MaxBytesReader(nil, r.Body, maxSize)
-	payload, err := io.ReadAll(body)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read request body: %w", err)
-	}
-
-	return payload, nil
-}
-
 // updateWebhookStatistics updates statistics for a webhook
 func (wh *HTTPWebhookHandler) updateWebhookStatistics(triggerID string, success bool, duration time.Duration) {
 	wh.mutex.Lock()
@@ -1089,21 +796,6 @@ func generateExecutionID() string {
 		uint64(randBytes[6])<<8 | uint64(randBytes[7])
 
 	return fmt.Sprintf("exec_%d_%d", time.Now().UnixNano(), randValue)
-}
-
-// GetWebhookStatistics returns statistics for all webhooks (for monitoring)
-func (wh *HTTPWebhookHandler) GetWebhookStatistics() map[string]*WebhookStatistics {
-	wh.mutex.RLock()
-	defer wh.mutex.RUnlock()
-
-	result := make(map[string]*WebhookStatistics)
-	for id, trigger := range wh.webhooks {
-		if trigger.Webhook.Statistics != nil {
-			result[id] = trigger.Webhook.Statistics
-		}
-	}
-
-	return result
 }
 
 // GetRegisteredWebhooks returns all registered webhooks (for monitoring)

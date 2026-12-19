@@ -23,9 +23,10 @@ func NewControllerTriggerManager(
 	// Phase 2: Create each component with the manager reference.
 	scheduler := NewCronScheduler(manager, workflowTrigger)
 
-	// Webhook handler binds to port 0 (disabled) by default.
-	// The controller's existing REST API handles inbound webhook delivery.
-	webhookHandler := NewHTTPWebhookHandler(manager, workflowTrigger, "localhost", 0)
+	// The webhook processor is in-process only: it opens no listener. The
+	// controller has no inbound event route; event triggers are set up through
+	// the controller REST API and fire through HandleWebhook.
+	webhookHandler := NewHTTPWebhookHandler(manager, workflowTrigger)
 
 	siemProcessor := NewSIEMProcessor(manager, workflowTrigger)
 

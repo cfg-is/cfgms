@@ -397,7 +397,7 @@ func TestWorkflowTriggerRun_FiresAndPrintsRefusal(t *testing.T) {
 	out, err := runTriggerCmd(t, "workflow", "trigger", "run", "trg-1", "--url", ts.URL)
 	require.NoError(t, err)
 	assert.Equal(t, []triggerRequest{{http.MethodPost, "/api/v1/triggers/trg-1/execute", ""}}, ts.requests())
-	assert.Equal(t, "Trigger trg-1 fired (workflow execution: exec-1) (runs on the trigger's authority)\nEvery run of this fire: cfg workflow trigger show trg-1\n", out)
+	assert.Equal(t, "Trigger trg-1 fired (workflow execution: exec-1) (started by the trigger)\nEvery run of this fire: cfg workflow trigger show trg-1\n", out)
 
 	refused := newTriggerServer(t, respondTriggerJSON(t, http.StatusConflict, map[string]any{"error": "x", "code": "owner_unknown"}))
 	_, err = runTriggerCmd(t, "workflow", "trigger", "run", "trg-1", "--url", refused.URL)
@@ -526,7 +526,7 @@ func TestWorkflowTriggerRun_AnswersPresenceChallenge(t *testing.T) {
 
 	out, err := runTriggerCmd(t, "workflow", "trigger", "run", "trg-1", "--authenticator", "agent-1")
 	require.NoError(t, err)
-	assert.Contains(t, out, "runs on the trigger's authority")
+	assert.Contains(t, out, "started by the trigger")
 	g.assertAnswered(t, pc, "trigger:manage", path, nil)
 }
 

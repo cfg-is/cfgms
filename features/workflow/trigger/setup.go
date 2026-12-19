@@ -46,7 +46,7 @@ type TriggerScope struct {
 type TriggerAuthorityKind string
 
 const (
-	// AuthorityOwner runs on the owner's authority (the default when Authority is nil).
+	// AuthorityOwner starts runs attributed to the trigger's owner (the default when Authority is nil).
 	AuthorityOwner TriggerAuthorityKind = "owner"
 	// AuthorityGrant runs under the named automation grant (ADR-036 section 3).
 	AuthorityGrant TriggerAuthorityKind = "grant"

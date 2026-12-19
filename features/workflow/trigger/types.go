@@ -216,7 +216,8 @@ type ScheduleConfig struct {
 
 // WebhookConfig defines configuration for webhook-based triggers
 type WebhookConfig struct {
-	// Path is the webhook endpoint path (e.g., "/triggers/webhook/{id}")
+	// Path is the webhook path stored on the trigger (e.g., "/hooks/on-push"). It is
+	// configuration only: the controller serves no route at this path.
 	Path string `json:"path" yaml:"path"`
 
 	// Method specifies allowed HTTP methods (defaults to POST)
@@ -738,19 +739,20 @@ type Scheduler interface {
 
 // WebhookHandler defines the interface for handling webhook triggers
 type WebhookHandler interface {
-	// RegisterWebhook registers a webhook endpoint
+	// RegisterWebhook registers a webhook trigger with the in-process processor
 	RegisterWebhook(ctx context.Context, trigger *Trigger) error
 
-	// UnregisterWebhook removes a webhook endpoint
+	// UnregisterWebhook removes a webhook trigger from the in-process processor
 	UnregisterWebhook(ctx context.Context, triggerID string) error
 
-	// HandleWebhook processes an incoming webhook request
+	// HandleWebhook processes a payload handed to the processor in-process and
+	// fires the trigger's workflow; no network request is involved
 	HandleWebhook(ctx context.Context, triggerID string, payload []byte, headers map[string]string) (*TriggerExecution, error)
 
-	// Start starts the webhook handler
+	// Start marks the in-process processor running; it opens no listener
 	Start(ctx context.Context) error
 
-	// Stop stops the webhook handler
+	// Stop marks the in-process processor stopped and waits for in-flight runs
 	Stop(ctx context.Context) error
 }
 

@@ -29,7 +29,7 @@ import (
 // version's permission list, which the engine resolves and enforces.
 //
 // Every start path calls it: AuthorizeTriggerFire (the fire-time point the cron
-// scheduler, a webhook, the SIEM processor and the run-now route reach through
+// scheduler, in-process event processing and the run-now route reach through
 // trigger.Firer), the manual run and fan-out (launchManualRun) and the automation grant's
 // workflow route (handleAutomationPostWorkflowRun). It fails closed.
 

@@ -62,7 +62,7 @@ export function triggerReasonSentence(code: string): string {
     case 'run_now_not_permitted':
       return 'You are not this trigger’s owner and may not run its workflow (workflow:execute) in a tenant it runs in.'
     case 'authorization_unavailable':
-      return 'The controller could not check the owner’s authority right now. Try again shortly.'
+      return 'The controller could not check the owner’s access right now. Try again shortly.'
     // Set-up
     case 'not_a_person':
       return 'Only a person can own a trigger. An automation account cannot set one up.'
@@ -75,7 +75,7 @@ export function triggerReasonSentence(code: string): string {
     case 'scope_unsupported':
       return 'This trigger scope is not supported. A trigger runs in its own tenant.'
     case 'authority_unsupported':
-      return 'This trigger authority is not supported. A trigger runs on its owner’s authority.'
+      return 'This trigger authority is not supported. A trigger is authorized by its owner or an automation grant.'
     case 'audit_failed':
       return 'The change could not be written to the audit log, so nothing was changed. Try again shortly.'
     case 'inputs_invalid':
@@ -195,8 +195,6 @@ export async function saveTrigger(id: string | null, body: Record<string, unknow
 
 /*
  * What starts a trigger: a schedule (cron, read in timezone) or an event on a webhook path.
- * A webhook trigger can be set up and is tested in-process; delivering events from outside
- * the controller is a separate epic.
  */
 export type TriggerStart =
   | { kind: 'schedule'; cron: string; timezone: string }

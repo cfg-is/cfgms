@@ -162,7 +162,9 @@ func TestRunWorkflowTrigger_EventPayloadNeverSetsRunInputs(t *testing.T) {
 	})
 	stored, err := f.mgr.GetTrigger(context.WithValue(context.Background(), ctxkeys.TenantID, publishTenant), tr.ID)
 	require.NoError(t, err)
-	wh := trigger.NewHTTPWebhookHandler(f.mgr, firerTrigger{f: f.firer}, "localhost", 0)
+	wh := trigger.NewHTTPWebhookHandler(f.mgr, firerTrigger{f: f.firer})
+	require.NoError(t, wh.Start(context.Background()))
+	t.Cleanup(func() { assert.NoError(t, wh.Stop(context.Background())) })
 	require.NoError(t, wh.RegisterWebhook(context.Background(), stored))
 
 	payload := []byte(`{"devices":"name:` + rwOtherDev + `","zone":"us","ticket":"T-7"}`)

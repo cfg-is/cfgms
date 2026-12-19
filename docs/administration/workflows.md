@@ -123,7 +123,7 @@ Owner tenant:  msp-a
 Shared:        yes (runs exactly the version its owner shares)
 ```
 
-Run in a client tenant below yours (the run acts there with your own permissions; a root-scoped caller needs an active tenant crossing):
+Run in a client tenant below yours (your own permissions there authorize the start, and the run acts with the version's permission list; a root-scoped caller needs an active tenant crossing):
 
 ```bash
 cfg workflow execute nightly-report --tenant client-1
@@ -185,7 +185,7 @@ owner_tenant:  msp-a
 shared:        yes (runs exactly the version its owner shares)
 ```
 
-`started_by` is the kind (`user`, `api_key`, `automation_grant`, `trigger` or `relay`) and id of who started the run, `authority` is what it ran with, `version` is the version that ran. `owner_tenant` appears only when the version belongs to another tenant, and `shared` only for a run through a share. An execution recorded without a run record prints `started_by:  -`.
+`started_by` is the kind (`user`, `api_key`, `automation_grant`, `trigger` or `relay`) and id of who started the run, `authority` is who authorized the start (`caller`, `owner` or `grant`; the run's permissions come from the version's permission list), `version` is the version that ran. `owner_tenant` appears only when the version belongs to another tenant, and `shared` only for a run through a share. An execution recorded without a run record prints `started_by:  -`.
 
 **Flags:**
 
@@ -415,12 +415,11 @@ same published one-step workflow, set up through the same trigger create
 trigger pins `script-run-<id>` at the script version and stores the devices and the
 parameter values as its `variables`: `targets` (a selector inside each run tenant) and
 `param_<name>` (literal values). Every fire runs that version with exactly those run
-inputs, in the trigger's tenants (its scope), on its owner's authority (or a bound
-grant's). Set-up refuses (`400 inputs_invalid`) stored inputs the version does not take: no
+inputs, in the trigger's tenants (its scope). Set-up refuses (`400 inputs_invalid`) stored inputs the version does not take: no
 `targets`, a `param_<name>` the script version does not declare, or a value that is not a
 literal, and a `targets` selector that names a tenant or does not parse. Only the stored
-variables set the run inputs: when the fire starts the pinned version, a webhook payload or
-header (even through the trigger's `payload_mapping`), a schedule's or SIEM event's field and
+variables set the run inputs: when the fire starts the pinned version, an event payload or
+header (even through the trigger's `payload_mapping`), a schedule's or event's field and
 the body of a run now named `targets` or `param_<name>` (or like any other run input its
 script steps read) are dropped, and the tenant comes only from the trigger's scope; other
 event data still reaches the run as variables. A workflow that calls another workflow (a
@@ -428,10 +427,6 @@ workflow step, an error workflow or a component) cannot map one of its variables
 input of the called workflow's script steps: that step fails before the called workflow
 starts. Setting the trigger up decides who may start which version where; what a run may do
 comes from the version's permission list.
-
-A webhook or event trigger can be set up and is tested in-process. Delivering events from
-outside the controller (an inbound route, or internal events) is a separate epic, so no
-event sender outside the controller reaches one yet.
 
 - **cfg:** `cfg workflow trigger create <name> --script <id> --version <version> --target
   <selector> [--param name=value ...] (--cron <expr> [--timezone <zone>] | --webhook-path
@@ -520,7 +515,7 @@ cfg workflow trigger run <id> [--tenant <id>]
 
 **`list`** prints a plain-text table sorted by name with columns ID, NAME, TYPE, STATUS, WORKFLOW, NEXT RUN, VERSION, OWNER, RUNS IN, RUNS AS and ATTENTION. STATUS is the trigger's status as the controller reports it (`active`, `inactive`, `paused` or `error`). NEXT RUN prints the trigger's `schedule.next_execution` in UTC, and `-` when the trigger is not `active`, because a trigger that is not active does not fire at that time, or when the controller reports none (it does so only after the schedule has fired once). VERSION is the pinned workflow version and OWNER the account that owns the trigger. RUNS IN is `own`, `clients` or `N tenants`; RUNS AS is `owner` or `grant <grant-id>`. ATTENTION is a comma list of `owner_unknown`, `not_pinned` and `stopped`. `-` stands for a value the controller does not report, so a controller without trigger ownership prints `-` in each of the last five columns.
 
-**`create <name>`** sets up a schedule (`--cron`, read in `--timezone`, default UTC) or an event (`--webhook-path`, which must start with `/`; see the note on webhook triggers in [On a schedule or on an event](#on-a-schedule-or-on-an-event)) trigger that pins `--version` of a published workflow; you become its owner. `--workflow` names the workflow and each `--input name=value` is a stored variable. `--script <id>` names the script version's one-step workflow `script-run-<id>` instead, stores `--target` as `targets` (required; a selector that names a tenant is refused, use `--tenant`; the same check applies to `--input targets=` of a `--workflow script-run-<id>`) and each `--param name=value` as `param_<name>` (see [On a schedule or on an event](#on-a-schedule-or-on-an-event)). `--scope`, `--tenants` and `--grant` are those of `claim`. Every value is checked before a request is sent. The controller asks for a presence tap. The output names the trigger `id`, its `type`, the `workflow`, the pinned `version` and `content_hash` (the controller's `workflow_hash`), the cron expression and time zone or the webhook path, one `input` line per stored input, the `owner`, `runs_in`, `runs_as` and `status`; `--output json` prints the controller's answer. A refused set-up prints the reason sentence and code; for `inputs_invalid` it also prints the inputs the controller named.
+**`create <name>`** sets up a schedule (`--cron`, read in `--timezone`, default UTC) or an event (`--webhook-path`, which must start with `/`) trigger that pins `--version` of a published workflow; you become its owner. `--workflow` names the workflow and each `--input name=value` is a stored variable. `--script <id>` names the script version's one-step workflow `script-run-<id>` instead, stores `--target` as `targets` (required; a selector that names a tenant is refused, use `--tenant`; the same check applies to `--input targets=` of a `--workflow script-run-<id>`) and each `--param name=value` as `param_<name>` (see [On a schedule or on an event](#on-a-schedule-or-on-an-event)). `--scope`, `--tenants` and `--grant` are those of `claim`. Every value is checked before a request is sent. The controller asks for a presence tap. The output names the trigger `id`, its `type`, the `workflow`, the pinned `version` and `content_hash` (the controller's `workflow_hash`), the cron expression and time zone or the webhook path, one `input` line per stored input, the `owner`, `runs_in`, `runs_as` and `status`; `--output json` prints the controller's answer. A refused set-up prints the reason sentence and code; for `inputs_invalid` it also prints the inputs the controller named.
 
 `--attention` lists only the triggers that need that attention (`any` lists every trigger that needs some); a value other than `owner_unknown`, `not_pinned`, `stopped` or `any` is refused before a request is sent.
 
@@ -570,7 +565,7 @@ last_fire:         2026-12-01T02:00:00Z started
   fanout:          fan_5d1c (cfg workflow fanout-status fan_5d1c)
 ```
 
-**`executions <id>`** prints the trigger's recent fires that `GET /api/v1/triggers/{id}/executions` returns, newest first, from the controller's durable record: every schedule firing, run now and webhook call, one row per run it started, per target whose start failed and per refused fire, with columns ID, STATUS, TENANT, STARTED, ENDED, WORKFLOW EXECUTION, ERROR. A started run is `success` with its workflow execution id, a start that failed is `failed`, and a refused fire is `skipped` with its reason code in ERROR. Times are UTC; `-` stands for a value the row does not have. The controller keeps the 50 most recent fires of a trigger. `--limit` is sent to the controller as the `limit` query parameter and counts rows (runs), not fires: a fire that started runs in many tenants can fill the default 50. The history keeps the first 20 runs of a fire of more than 20 tenants; every tenant's workflow execution stays readable through the workflow execution routes.
+**`executions <id>`** prints the trigger's recent fires that `GET /api/v1/triggers/{id}/executions` returns, newest first, from the controller's durable record: every schedule firing and run now, one row per run it started, per target whose start failed and per refused fire, with columns ID, STATUS, TENANT, STARTED, ENDED, WORKFLOW EXECUTION, ERROR. A started run is `success` with its workflow execution id, a start that failed is `failed`, and a refused fire is `skipped` with its reason code in ERROR. Times are UTC; `-` stands for a value the row does not have. The controller keeps the 50 most recent fires of a trigger. `--limit` is sent to the controller as the `limit` query parameter and counts rows (runs), not fires: a fire that started runs in many tenants can fill the default 50. The history keeps the first 20 runs of a fire of more than 20 tenants; every tenant's workflow execution stays readable through the workflow execution routes.
 
 ```bash
 cfg workflow trigger executions trigger_3f0c9a52-6f0e-4a59-9d0b-7f8f4f1f2a10 --limit 10
@@ -610,7 +605,7 @@ cfg workflow trigger list --attention any
 cfg workflow trigger claim trigger_b81d2c77-0a35-4c1e-8a44-51c6d1c0e9aa --version 1.2.0
 ```
 
-**`claim <id>`** makes you the owner of the trigger and pins `--version` (required, `MAJOR.MINOR.PATCH` in plain digits). Without `--scope`, `--tenants` or `--grant` the trigger runs in your own tenant with your authority. `--scope clients` runs it in your client tenants; `--tenants a,b` runs it in exactly those tenants; `--grant <grant-id>` runs it with that automation grant. A trigger the controller had stopped becomes active again. It prints the new owner, version, scope, authority and status:
+**`claim <id>`** makes you the owner of the trigger and pins `--version` (required, `MAJOR.MINOR.PATCH` in plain digits). Without `--scope`, `--tenants` or `--grant` the trigger runs in your own tenant, your `workflow:execute` authorizing each start. `--scope clients` runs it in your client tenants; `--tenants a,b` runs it in exactly those tenants; `--grant <grant-id>` has that automation grant authorize the start. A trigger the controller had stopped becomes active again. It prints the new owner, version, scope, authority and status:
 
 ```bash
 cfg workflow trigger claim trigger_b81d2c77-0a35-4c1e-8a44-51c6d1c0e9aa --version 1.2.0 --tenants client-1,client-2 --grant grant-7
@@ -626,7 +621,7 @@ runs_as:  grant grant-7
 status:   active
 ```
 
-**`set <id>`** changes the pinned version, scope or authority of a trigger you own; at least one flag is required. `cfg` reads the trigger, changes only the fields the flags name and writes the whole trigger back; every other field is sent as the controller returned it. Because the whole object is written, a change someone else made between the read and the write is overwritten, its status included. The controller re-checks the owner, the pinned version, the scope and the grant on every write and again every time the trigger fires. `--owner-authority` runs the trigger with the owner's own authority again. Anyone but the owner is refused with `Only the owner can change this trigger. Take it over with: cfg workflow trigger claim <id> --version <version>`.
+**`set <id>`** changes the pinned version, scope or authority of a trigger you own; at least one flag is required. `cfg` reads the trigger, changes only the fields the flags name and writes the whole trigger back; every other field is sent as the controller returned it. Because the whole object is written, a change someone else made between the read and the write is overwritten, its status included. The controller re-checks the owner, the pinned version, the scope and the grant on every write and again every time the trigger fires. `--owner-authority` has the owner authorize the start again, instead of a grant. Anyone but the owner is refused with `Only the owner can change this trigger. Take it over with: cfg workflow trigger claim <id> --version <version>`.
 
 ```bash
 cfg workflow trigger set trigger_3f0c9a52-6f0e-4a59-9d0b-7f8f4f1f2a10 --version 1.3.0 --scope clients --owner-authority
@@ -634,14 +629,14 @@ cfg workflow trigger set trigger_3f0c9a52-6f0e-4a59-9d0b-7f8f4f1f2a10 --version 
 
 `--scope` and `--tenants` cannot be given together, nor can `--grant` and `--owner-authority`. `--tenants` names at most 200 tenants, each once; a list that breaks either rule, a `--tenants` or `--grant` value with whitespace (leading, trailing or inside, as in `a, b`) or control characters, a bad version and a `--scope` other than `own` or `clients` are refused before a request is sent, and the error names the malformed value. The same rules apply to `claim`.
 
-**`run <id>`** fires the trigger now: the run starts at once and its origin is the trigger, on the authority of the trigger's owner or of the grant it is bound to, not on the authority of the person who runs the command. It goes through the same check the controller makes each time the trigger fires; a person who is not the trigger's owner must also hold `workflow:execute` in every tenant the trigger runs in, or the run is refused (`run_now_not_permitted`) before anything about the trigger is checked; the refusal is not recorded on the trigger. The `trigger.fire` audit event names who ran it now (`run_now_by`). It prints the workflow execution it started (the first one, when the trigger runs in several tenants; `show` lists every run of the fire):
+**`run <id>`** fires the trigger now: the run starts at once and its origin is the trigger, authorized by the trigger's owner or the grant it is bound to, not by the person who runs the command. It goes through the same check the controller makes each time the trigger fires; a person who is not the trigger's owner must also hold `workflow:execute` in every tenant the trigger runs in, or the run is refused (`run_now_not_permitted`) before anything about the trigger is checked; the refusal is not recorded on the trigger. The `trigger.fire` audit event names who ran it now (`run_now_by`). It prints the workflow execution it started (the first one, when the trigger runs in several tenants; `show` lists every run of the fire):
 
 ```bash
 cfg workflow trigger run trigger_3f0c9a52-6f0e-4a59-9d0b-7f8f4f1f2a10
 ```
 
 ```
-Trigger trigger_3f0c9a52-6f0e-4a59-9d0b-7f8f4f1f2a10 fired (workflow execution: exec_1782879897336049056_1) (runs on the trigger's authority)
+Trigger trigger_3f0c9a52-6f0e-4a59-9d0b-7f8f4f1f2a10 fired (workflow execution: exec_1782879897336049056_1) (started by the trigger)
 Every run of this fire: cfg workflow trigger show trigger_3f0c9a52-6f0e-4a59-9d0b-7f8f4f1f2a10
 ```
 
@@ -667,7 +662,7 @@ cfg workflow trigger claim <id> --version 1.2.0 --tenant client-1
 | `--scope` | — | Where the trigger runs: `own` or `clients` (`claim`, `set`) |
 | `--tenants` | — | Run in exactly these tenants, comma list, at most 200 (`claim`, `set`) |
 | `--grant` | — | Run with this automation grant (`claim`, `set`) |
-| `--owner-authority` | false | Run with the owner's own authority (`set` only) |
+| `--owner-authority` | false | The owner authorizes the start, not a grant (`set` only) |
 | `--tenant` | — | Act on the triggers of this tenant (a root-scoped caller names the tenant; needs an active tenant crossing); every verb |
 | `--url` | — | Controller API URL (env: CFGMS_API_URL) |
 | `--tls-insecure` | false | Skip TLS verification (development only, env: CFGMS_TLS_INSECURE) |
@@ -882,7 +877,7 @@ cfg workflow fanout-list
 
 ## Workflow Triggers
 
-A trigger starts a workflow later, on a schedule, on a webhook or on a SIEM event, with no one present. [`cfg workflow trigger`](#cfg-workflow-trigger) lists triggers (with their owner, pinned version, where they run and why one does not run), shows one, prints its executions, enables and disables it, creates a schedule or event trigger, claims it, changes its pinned version, scope or authority, and runs it now; the web console creates, edits, claims, enables, disables, deletes and runs triggers. Creating a trigger is done with `cfg workflow trigger create`, in the web console or through the API. Both use the `/api/v1/triggers` routes, which are gated by `trigger:create` (create), `trigger:update` (update and claim) and `trigger:manage` (every other route). `cfg workflow trigger enable` asks for a presence tap, as the Enable row of the table below requires; `cfg workflow trigger disable` does not.
+A trigger starts a workflow later, on a schedule or on an event, with no one present. [`cfg workflow trigger`](#cfg-workflow-trigger) lists triggers (with their owner, pinned version, where they run and why one does not run), shows one, prints its executions, enables and disables it, creates a schedule or event trigger, claims it, changes its pinned version, scope or authority, and runs it now; the web console creates, edits, claims, enables, disables, deletes and runs triggers. Creating a trigger is done with `cfg workflow trigger create`, in the web console or through the API. Both use the `/api/v1/triggers` routes, which are gated by `trigger:create` (create), `trigger:update` (update and claim) and `trigger:manage` (every other route). `cfg workflow trigger enable` asks for a presence tap, as the Enable row of the table below requires; `cfg workflow trigger disable` does not.
 
 A trigger is a persistent way to run a workflow, so the controller holds trigger changes to the same bar as running the workflow once:
 
@@ -906,14 +901,14 @@ A trigger is a persistent way to run a workflow, so the controller holds trigger
 
 Every trigger has an **owner** and a **pinned version**:
 
-- The owner is the person who created the trigger, or who last claimed it. It is set by the controller, never from a request body, and is shown as `owner`. Only the owner can change the trigger; anyone else claims it first. Each run the trigger starts acts with the owner's permissions, and the run record says so (started by the trigger, authority `owner`).
+- The owner is the person who created the trigger, or who last claimed it. It is set by the controller, never from a request body, and is shown as `owner`. Only the owner can change the trigger; anyone else claims it first. The owner's standing `workflow:execute` in each run tenant is what lets the trigger start there; the run record names the trigger and authority `owner`. The run's own permissions come from the pinned version's permission list, not from the owner.
 - The pinned version (`workflow_version`) is one exact, published version of the workflow, chosen when the trigger is created or claimed. It is required. The pin is the content, not only the number: the controller stores the version's content hash (`workflow_hash`). A trigger always runs that content: saving or publishing a newer version does not change what it runs, and a pinned version that is overwritten in place and published again does not run (`version_not_verified`) until its owner pins it again with an update or a claim. Nothing is pinned automatically.
 - The controller refuses to set up a trigger whose owner the fire-time check would refuse at once (`permission_missing`), for example a root agent account.
-- A trigger runs on its owner's authority, or, when it is bound to an automation grant (`{"kind": "grant", "grant_id": "..."}`), as restricted grant runs of that grant. Binding needs `automation-grant:create` in the grant's tenant; a revoked or expired grant stops the trigger. See [Automation Grants](../security/automation-grants.md).
+- A trigger is authorized by its owner's `workflow:execute` in each tenant, or, when it is bound to an automation grant (`{"kind": "grant", "grant_id": "..."}`), by that grant's reach, and each run is then a restricted grant run of that grant (the restricted step set, bounds and run guard apply). Either way the run's permissions come from the pinned version's permission list. Binding needs `automation-grant:create` in the grant's tenant; a revoked or expired grant stops the trigger. See [Automation Grants](../security/automation-grants.md).
 
   Each target of a grant-bound trigger opens one run binding, and a grant has at most 5 open runs (`maxOpenAutomationRunsPerGrant`): beyond that a target fails with `grant_run_refused`. Trigger runs share that cap with the runs the grant's credential holder starts. A binding left open by a controller stop ends after the run lifetime (`MaxAutomationRunLifetime`).
 
-Each time a trigger fires (schedule, webhook, SIEM or run now), the controller reads the trigger and the owner's account fresh from the store, so a change made through any controller node counts at once, and checks, in this order, that the trigger is active, has an owner and a pinned version, that the owner's account still exists and is enabled, that a bound grant is still usable, that the owner (or, under a grant, the grant's reach) still covers each target tenant, and that the pinned version still exists, its publication still verifies and its content is the pinned content. An owner whose account lives in the root tenant holds no standing reach into other tenants: like a root-scope owner, it needs an active tenant crossing there. A run now by a person who is not the trigger's owner also needs that person to hold `workflow:execute` in every tenant the trigger runs in; the run's origin stays the trigger. If any check fails, nothing runs. Run now answers `409` with the reason code, or `403 run_now_not_permitted` for a person who may not start it; the reasons are listed in the [REST reference](../api/rest-api.md#workflow-triggers).
+Each time a trigger fires (schedule or run now), the controller reads the trigger and the owner's account fresh from the store, so a change made through any controller node counts at once, and checks, in this order, that the trigger is active, has an owner and a pinned version, that the owner's account still exists and is enabled, that a bound grant is still usable, that the owner (or, under a grant, the grant's reach) still covers each target tenant, and that the pinned version still exists, its publication still verifies and its content is the pinned content. An owner whose account lives in the root tenant holds no standing reach into other tenants: like a root-scope owner, it needs an active tenant crossing there. A run now by a person who is not the trigger's owner also needs that person to hold `workflow:execute` in every tenant the trigger runs in; the run's origin stays the trigger. If any check fails, nothing runs. Run now answers `409` with the reason code, or `403 run_now_not_permitted` for a person who may not start it; the reasons are listed in the [REST reference](../api/rest-api.md#workflow-triggers).
 
 ### A trigger across client tenants
 
@@ -924,7 +919,7 @@ By default a trigger runs in its own tenant. Its `scope` can name more tenants; 
 
 You must hold `workflow:execute` in every tenant you name (for `clients`, in every current client); a tenant that is unknown, outside the trigger tenant's subtree or outside your reach refuses the set-up with one answer (`scope_tenant_unavailable`) that does not say which. An account of the root tenant, a root-scope account and a trigger of the root tenant can only use the trigger's own tenant (`scope_root_unsupported`): a run set never spans MSPs. The scope is never taken from workflow inputs, the trigger's variables or an event payload.
 
-Each fire starts one run per tenant, each in its own tenant on the trigger's authority (the owner's, or the bound grant's). A start that fails in one tenant does not stop the others. Such a fire is a fan-out: it appears in `GET /api/v1/workflows/fanouts` and `GET /api/v1/workflows/fanouts/{fanout_id}` like a person's fan-out, started by the trigger, and `last_fire` shows `fanout_id` and each tenant's run (`runs`). Before the runs start, each tenant is checked again: one that was deleted, suspended or moved out of the subtree is left out (`tenant_unavailable`), one the owner can no longer run in is left out (`owner_lost_access`), and under `clients` tenants after the first 200 by ID are left out (`over_limit`). Left-out tenants show in `last_fire.dropped` and each is audited as a denied `trigger.fire` under the trigger's tenant. Leaving a tenant out never stops the trigger; when no tenant is left the fire is refused (`owner_lost_access`, or `no_target` when tenants were left out for other reasons). If the tenant tree cannot be read, or the fan-out record cannot be stored (`record_unavailable`), the whole fire is refused and nothing starts. Each client's audit shows only its own run; the full list of tenants is audited under the trigger's tenant.
+Each fire starts one run per tenant, each in its own tenant, authorized by the owner's access there or the bound grant's reach. A start that fails in one tenant does not stop the others. Such a fire is a fan-out: it appears in `GET /api/v1/workflows/fanouts` and `GET /api/v1/workflows/fanouts/{fanout_id}` like a person's fan-out, started by the trigger, and `last_fire` shows `fanout_id` and each tenant's run (`runs`). Before the runs start, each tenant is checked again: one that was deleted, suspended or moved out of the subtree is left out (`tenant_unavailable`), one the owner can no longer run in is left out (`owner_lost_access`), and under `clients` tenants after the first 200 by ID are left out (`over_limit`). Left-out tenants show in `last_fire.dropped` and each is audited as a denied `trigger.fire` under the trigger's tenant. Leaving a tenant out never stops the trigger; when no tenant is left the fire is refused (`owner_lost_access`, or `no_target` when tenants were left out for other reasons). If the tenant tree cannot be read, or the fan-out record cannot be stored (`record_unavailable`), the whole fire is refused and nothing starts. Each client's audit shows only its own run; the full list of tenants is audited under the trigger's tenant.
 
 ### What a trigger decides
 
@@ -939,7 +934,7 @@ The outcome of the last fire is shown on the trigger as `last_fire`: when, `star
 
 ### Where these are set
 
-In the web console the trigger form and the claim dialog ask for the workflow version to pin, where the trigger runs ("Runs in": this tenant, all client tenants, or chosen tenants) and on whose authority ("Runs as": the owner, or an automation grant the user may bind). The trigger list shows the owner, the pinned version, where and as whom each trigger runs, why a trigger does not run, and the last fire with one line per tenant. `cfg workflow trigger list` and `show` print the same; `claim` and `set` change the pinned version (`--version`), the scope (`--scope own|clients`, `--tenants`) and the authority (`--grant`, `--owner-authority`). See [cfg workflow trigger](#cfg-workflow-trigger).
+In the web console the trigger form and the claim dialog ask for the workflow version to pin, where the trigger runs ("Runs in": this tenant, all client tenants, or chosen tenants) and who authorizes the start ("Runs as": the owner, or an automation grant the user may bind). The trigger list shows the owner, the pinned version, where and as whom each trigger runs, why a trigger does not run, and the last fire with one line per tenant. `cfg workflow trigger list` and `show` print the same; `claim` and `set` change the pinned version (`--version`), the scope (`--scope own|clients`, `--tenants`) and the authority (`--grant`, `--owner-authority`). See [cfg workflow trigger](#cfg-workflow-trigger).
 
 ### Claiming a trigger
 

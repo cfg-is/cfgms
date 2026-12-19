@@ -8,11 +8,8 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -60,7 +57,7 @@ func newTriggerHarness(t *testing.T) *triggerHarness {
 	// These tests assert scheduling state, not fired executions: a long tick keeps
 	// the scheduler loop from executing triggers concurrently with the assertions.
 	scheduler.SetTickerInterval(time.Hour)
-	webhookHandler := NewHTTPWebhookHandler(manager, workflowTrigger, "127.0.0.1", 0)
+	webhookHandler := NewHTTPWebhookHandler(manager, workflowTrigger)
 	siemProcessor := NewSIEMProcessor(manager, workflowTrigger)
 
 	manager.scheduler = scheduler
@@ -1516,6 +1513,7 @@ func TestStoreRequirements_TriggerStoreDeclined_FailsStartup(t *testing.T) {
 // webhook trigger stops launching workflows and fires again once re-enabled.
 func TestTriggerManagerImpl_DisableEnable_SIEMAndWebhook(t *testing.T) {
 	h := newTriggerHarness(t)
+	startWebhookProcessor(t, h.webhookHandler)
 	const tenantID = "tenant-test"
 	ctx := contextWithTenant(tenantID)
 
@@ -1552,13 +1550,10 @@ func TestTriggerManagerImpl_DisableEnable_SIEMAndWebhook(t *testing.T) {
 	require.NoError(t, h.manager.CreateTrigger(ctx, webhookTrigger))
 
 	entry := LogEntry{Timestamp: time.Now(), Level: "error", Message: "boom", Source: "svc", TenantID: tenantID}
-	postWebhook := func() int {
-		req := httptest.NewRequest(http.MethodPost, "/webhook/toggle", strings.NewReader(`{"a":1}`))
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-API-Key", "toggle-api-key")
-		rec := httptest.NewRecorder()
-		h.webhookHandler.handleWebhookRequest(rec, req)
-		return rec.Code
+	postWebhook := func() error {
+		_, err := h.webhookHandler.HandleWebhook(ctx, "webhook-toggle", []byte(`{"a":1}`),
+			map[string]string{"Content-Type": "application/json", "X-API-Key": "toggle-api-key"})
+		return err
 	}
 	executionsFor := func(workflowName string) int {
 		n := 0
@@ -1574,9 +1569,9 @@ func TestTriggerManagerImpl_DisableEnable_SIEMAndWebhook(t *testing.T) {
 	require.NoError(t, h.manager.DisableTrigger(ctx, "webhook-toggle"))
 
 	h.siemProcessor.processLogEntry(ctx, entry)
-	// Unregistration drops the route, so the request is refused before the
-	// handler's 503 status check (covered directly in webhook_test.go).
-	assert.GreaterOrEqual(t, postWebhook(), http.StatusBadRequest, "disabled webhook must refuse requests")
+	// Unregistration drops the trigger, so the delivery is refused before the
+	// handler's status check (covered directly in webhook_test.go).
+	assert.Error(t, postWebhook(), "disabled webhook must refuse deliveries")
 	time.Sleep(100 * time.Millisecond)
 	assert.Zero(t, executionsFor("siem-workflow"), "disabled SIEM trigger must not start a workflow")
 	assert.Zero(t, executionsFor("webhook-workflow"), "disabled webhook trigger must not start a workflow")
@@ -1585,7 +1580,7 @@ func TestTriggerManagerImpl_DisableEnable_SIEMAndWebhook(t *testing.T) {
 	require.NoError(t, h.manager.EnableTrigger(ctx, "webhook-toggle"))
 
 	h.siemProcessor.processLogEntry(ctx, entry)
-	assert.Equal(t, http.StatusAccepted, postWebhook())
+	assert.NoError(t, postWebhook())
 	assert.Eventually(t, func() bool {
 		return executionsFor("siem-workflow") > 0 && executionsFor("webhook-workflow") > 0
 	}, 5*time.Second, 10*time.Millisecond, "re-enabled triggers must start workflows again")

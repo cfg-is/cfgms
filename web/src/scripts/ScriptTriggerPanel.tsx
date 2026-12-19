@@ -114,7 +114,7 @@ export default function ScriptTriggerPanel({ runWorkflow, selector, params }: Sc
             {form.kind === 'schedule' ? 'On a schedule' : 'On an event'}, runs workflow{' '}
             <code>{runWorkflow.workflow_id}</code> version <code>{runWorkflow.workflow_version}</code> on{' '}
             <code>{selector === '' ? '(no selector)' : selector}</code>
-            {paramText !== '' && <> with {paramText}</>}. You become its owner; it runs on your authority.
+            {paramText !== '' && <> with {paramText}</>}. You become its owner; your access to run it lets the trigger start.
             The targets and values are stored on the trigger; an event never changes them.
           </p>
           <div className="cfg-push-field">
@@ -142,10 +142,6 @@ export default function ScriptTriggerPanel({ runWorkflow, selector, params }: Sc
                 <input type="text" aria-label="Webhook path" placeholder="/hooks/my-event" value={form.webhookPath}
                   onChange={(e) => patch({ webhookPath: e.target.value })} data-testid="script-trigger-webhook-path" />
               </div>
-              <span className="mut" data-testid="script-trigger-webhook-note">
-                A webhook trigger can be set up and is tested in-process. Delivering events from outside the
-                controller is a separate epic.
-              </span>
             </>
           )}
           <div className="cfg-push-actions">

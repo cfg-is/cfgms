@@ -1306,7 +1306,7 @@ describe('TriggerPanel — claim', () => {
 
     const dialog = screen.getByRole('dialog')
     expect(dialog).toHaveTextContent(
-      'You become the owner. The trigger runs on your authority and stops if your account is disabled.',
+      'You become the owner. Your access lets the trigger start runs, and it stops if your account is disabled.',
     )
     expect(within(dialog).getByTestId('claim-reactivates')).toHaveTextContent(
       'A trigger the controller had stopped becomes active again.',
@@ -1612,7 +1612,7 @@ describe('TriggerPanel — run now confirm', () => {
     await screen.findAllByTestId('trigger-row')
     fireEvent.click(screen.getByTestId('trigger-run-btn'))
     expect(screen.getByTestId('trigger-run-confirm-text')).toHaveTextContent(
-      "Run Daily sync now? The run uses the authority of the trigger's owner (acct-7), not yours.",
+      "Run Daily sync now? The trigger starts the run, authorized by its owner (acct-7), not by you.",
     )
     fireEvent.click(screen.getByRole('button', { name: /^cancel$/i }))
     expect(screen.queryByRole('dialog')).toBeNull()

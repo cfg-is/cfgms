@@ -311,9 +311,9 @@ var workflowTriggerClaimCmd = &cobra.Command{
 pinned version does not fire; claiming it makes it fire again, and a trigger the controller had stopped
 becomes active again.
 
-Without --scope, --tenants or --grant the trigger runs in your own tenant with your authority. --scope
+Without --scope, --tenants or --grant the trigger runs in your own tenant, your access authorizing each start. --scope
 clients runs it in your client tenants; --tenants a,b runs it in exactly those tenants (at most 200);
---grant runs it with a named automation grant instead of your own authority.
+--grant has a named automation grant authorize the start instead of your own access.
 
 A trigger decides who may start which workflow version where. What a run may do comes from the
 permission list of the workflow version it runs ('cfg workflow permissions'), not from the trigger.
@@ -354,8 +354,8 @@ Examples:
 var workflowTriggerRunCmd = &cobra.Command{
 	Use:   "run <id>",
 	Short: "Run a workflow trigger now",
-	Long: `Fire a trigger now. The run starts at once and its origin is the trigger: it runs on the authority of
-the trigger's owner or of the grant it is bound to, not on yours. The controller applies the same check it
+	Long: `Fire a trigger now. The run starts at once and its origin is the trigger: the trigger's owner or
+the grant it is bound to authorizes the start, not you. The controller applies the same check it
 applies every time the trigger fires (owner, pinned version, scope and authority) and refuses with a
 reason when the check fails. If you are not the trigger's owner you must also be allowed to run the
 workflow (workflow:execute) in every tenant the trigger runs in.
@@ -382,11 +382,11 @@ func init() {
 		f.StringVar(&workflowTriggerOwnVersion, "version", "", "Workflow version to pin, MAJOR.MINOR.PATCH")
 		f.StringVar(&workflowTriggerOwnScope, "scope", "", "Where the trigger runs: own or clients")
 		f.StringSliceVar(&workflowTriggerOwnTenants, "tenants", nil, "Run in exactly these tenants (comma list, at most 200)")
-		f.StringVar(&workflowTriggerOwnGrant, "grant", "", "Run with this automation grant instead of the owner's authority")
+		f.StringVar(&workflowTriggerOwnGrant, "grant", "", "Have this automation grant authorize the start instead of the owner")
 		c.MarkFlagsMutuallyExclusive("scope", "tenants")
 	}
 	_ = workflowTriggerClaimCmd.MarkFlagRequired("version")
-	workflowTriggerSetCmd.Flags().BoolVar(&workflowTriggerOwnOwnerAuthority, "owner-authority", false, "Run with the owner's own authority")
+	workflowTriggerSetCmd.Flags().BoolVar(&workflowTriggerOwnOwnerAuthority, "owner-authority", false, "Have the owner authorize the start, not a grant")
 	workflowTriggerSetCmd.MarkFlagsMutuallyExclusive("grant", "owner-authority")
 }
 
@@ -615,7 +615,7 @@ func runWorkflowTriggerRun(cmd *cobra.Command, args []string) error {
 	if out.WorkflowExecutionID != "" {
 		execution = triggerText(out.WorkflowExecutionID)
 	}
-	if err := writeTriggerLine(cmd.OutOrStdout(), "Trigger %s fired (workflow execution: %s) (runs on the trigger's authority)", triggerText(id), execution); err != nil {
+	if err := writeTriggerLine(cmd.OutOrStdout(), "Trigger %s fired (workflow execution: %s) (started by the trigger)", triggerText(id), execution); err != nil {
 		return err
 	}
 	return writeTriggerLine(cmd.OutOrStdout(), "Every run of this fire: cfg workflow trigger show %s", triggerText(id))

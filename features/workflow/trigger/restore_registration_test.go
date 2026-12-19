@@ -53,7 +53,7 @@ func TestRestoredTriggersFire(t *testing.T) {
 	}))
 	require.NoError(t, first.CreateTrigger(ctxB, &Trigger{
 		ID: "on-push", Name: "on-push", Type: TriggerTypeWebhook, Status: TriggerStatusActive, WorkflowName: "deploy",
-		Webhook: &WebhookConfig{Path: "/on-push", Authentication: &WebhookAuth{Type: WebhookAuthBearer, BearerToken: bearer}},
+		Webhook: &WebhookConfig{Path: "/on-push", Enabled: true, Authentication: &WebhookAuth{Type: WebhookAuthBearer, BearerToken: bearer}},
 	}))
 	require.NoError(t, first.Stop(context.Background()))
 
@@ -142,7 +142,7 @@ func TestMarshalTriggerConfig_NoCredentialPersisted(t *testing.T) {
 
 	payload, err := marshalTriggerConfig(&Trigger{
 		ID: "hook", TenantID: "tenant-a", Type: TriggerTypeWebhook, WorkflowName: "wf",
-		Webhook: &WebhookConfig{Path: "/hook", Authentication: auth},
+		Webhook: &WebhookConfig{Path: "/hook", Enabled: true, Authentication: auth},
 	})
 	require.NoError(t, err)
 	assert.NotContains(t, string(payload), marker, "no credential value may be persisted in the trigger config")
@@ -177,7 +177,7 @@ func TestNestedTenantTriggerCredential_RestoreAndDelete(t *testing.T) {
 	require.NoError(t, first.Start(context.Background()))
 	require.NoError(t, first.CreateTrigger(ctx, &Trigger{
 		ID: "msp-hook", Name: "msp-hook", Type: TriggerTypeWebhook, Status: TriggerStatusActive, WorkflowName: "deploy",
-		Webhook: &WebhookConfig{Path: "/msp-hook", Authentication: &WebhookAuth{Type: WebhookAuthBearer, BearerToken: bearer}},
+		Webhook: &WebhookConfig{Path: "/msp-hook", Enabled: true, Authentication: &WebhookAuth{Type: WebhookAuthBearer, BearerToken: bearer}},
 	}))
 	require.NoError(t, first.Stop(context.Background()))
 
