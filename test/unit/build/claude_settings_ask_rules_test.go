@@ -10,7 +10,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -99,7 +98,7 @@ func TestClaudeSettingsAskRulesMatchEveryPathForm(t *testing.T) {
 		`'./.claude/tooling/scripts/po-act.sh' dispatch --epic 1 --person-start`,
 	)
 	for _, cmd := range mustAsk {
-		assert.Equal(t, "ask", permissionOutcome(ask, allow, cmd), "command must ask: %s", cmd)
+		require.Equal(t, "ask", permissionOutcome(ask, allow, cmd), "command must ask: %s", cmd)
 	}
 
 	mustNotAsk := []string{
@@ -107,11 +106,11 @@ func TestClaudeSettingsAskRulesMatchEveryPathForm(t *testing.T) {
 		"./.claude/tooling/scripts/po-act.sh dispatch --epic 1",
 	}
 	for _, cmd := range mustNotAsk {
-		assert.NotEqual(t, "ask", permissionOutcome(ask, allow, cmd), "command must not ask: %s", cmd)
+		require.NotEqual(t, "ask", permissionOutcome(ask, allow, cmd), "command must not ask: %s", cmd)
 	}
 
 	for _, rule := range perms.Allow {
-		assert.NotContains(t, rule, "approve-protected", "allow rule names approve-protected")
-		assert.NotContains(t, rule, "--person-start", "allow rule names --person-start")
+		require.NotContains(t, rule, "approve-protected", "allow rule names approve-protected")
+		require.NotContains(t, rule, "--person-start", "allow rule names --person-start")
 	}
 }
