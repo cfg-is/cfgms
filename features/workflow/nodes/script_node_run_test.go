@@ -290,8 +290,13 @@ func TestRunStep_EngineSnapshotsTheAdmittedInputs(t *testing.T) {
 // startWithOrigin is start with the run record naming origin, as the engine's run
 // entry points record it.
 func (f *runStepFixture) startWithOrigin(vw *workflow.VersionedWorkflow, origin business.RunOrigin) (*workflow.WorkflowExecution, error) {
+	return f.startAs(vw, workflow.RunInitiator{Kind: workflow.RunInitiatorUser, ID: "alice"}, origin)
+}
+
+// startAs starts vw like startWithOrigin, recorded as started by by.
+func (f *runStepFixture) startAs(vw *workflow.VersionedWorkflow, by workflow.RunInitiator, origin business.RunOrigin) (*workflow.WorkflowExecution, error) {
 	ctx := workflow.WithRunRecord(workflow.WithExecutingVersion(tenantCtx(), vw), workflow.RunRecord{
-		StartedBy: workflow.RunInitiator{Kind: workflow.RunInitiatorUser, ID: "alice"},
+		StartedBy: by,
 		Authority: workflow.RunAuthorityCaller, Version: vw.SemanticVersion.String(), Origin: &origin,
 	})
 	return f.engine.ExecuteWorkflow(ctx, vw.Workflow, map[string]interface{}{"targets": "all", "param_zone": "eu"})
@@ -338,6 +343,26 @@ func TestRunStep_OperatorPrincipalOnlyForAPersonsRunNow(t *testing.T) {
 	}
 }
 
+// A run of the script-run workflow that a script starts through the steward relay
+// carries the starting run's origin, which may be a person's (Epic #6900), but it is
+// not that person's run now: its queue entries never carry the operator principal,
+// so it never reaches a locked-down steward.
+func TestRunStep_RelayStartedRunHasNoOperatorPrincipal(t *testing.T) {
+	f := newRunStepFixture(t, true)
+	vw := f.publishedRunWorkflow(t)
+	person := business.RunOrigin{Kind: business.RunOriginPerson, ID: "acct-alice", StartedAt: time.Now().UTC()}
+	exec, err := f.startAs(vw, workflow.RunInitiator{Kind: workflow.RunInitiatorRelay, ID: "relay:dev-a:exec-1"}, person)
+	require.NoError(t, err)
+	waitExecution(t, exec)
+	require.Equal(t, workflow.StatusCompleted, exec.GetStatus(), exec.GetError())
+	for _, device := range []string{paramDeviceA, paramDeviceB} {
+		peek := f.queue.PeekForDevice(device)
+		require.Len(t, peek, 1)
+		_, has := peek[0].Metadata[script.MetaOperatorPrincipal]
+		assert.False(t, has, "a relay-started run is not a person's run now")
+	}
+}
+
 // The principal is decided from the run's origin, the workflow's name and its stored
 // content: a workflow that is not exactly the script's script-run workflow never
 // yields one.
@@ -356,7 +381,7 @@ func TestRunStepOperatorPrincipal_OnlyForTheScriptsOwnRunWorkflow(t *testing.T) 
 			config:    &ScriptStepConfig{ScriptID: "inventory"},
 			runOrigin: person,
 			origin: runStepOrigin{workflowName: name, recordVersion: recordVersion,
-				publishedHash: publishedHash, publishedVersion: "1.0.0"},
+				publishedHash: publishedHash, publishedVersion: "1.0.0", startedByKind: workflow.RunInitiatorUser},
 		}
 	}
 	assert.Equal(t, "acct-alice", node("script-run-inventory", "1.0.0", hash).runStepOperatorPrincipal(vs))

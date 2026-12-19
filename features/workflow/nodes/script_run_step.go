@@ -67,6 +67,7 @@ func runStepOriginOf(execution *workflow.WorkflowExecution) runStepOrigin {
 	o := runStepOrigin{executionID: execution.ID, workflowName: execution.WorkflowName}
 	if execution.Record != nil {
 		o.startedBy = execution.Record.StartedBy.ID
+		o.startedByKind = execution.Record.StartedBy.Kind
 		o.recordVersion = execution.Record.Version
 	}
 	o.publishedHash, o.publishedVersion = execution.PublishedContentHash, execution.PublishedVersion
@@ -224,8 +225,10 @@ func (n *ScriptNode) runStepSpec(vs *script.VersionedScript, devices []fleet.Ste
 // runStepOperatorPrincipal is the person a run step records on its queue entries as
 // the operator principal, which the dispatcher sends as the operator-origin marker
 // a locked-down steward accepts. Only a person's run now, started by the caller, of
-// the script's own one-step workflow has one: the run's origin is a person with an
-// account ID, the run is not nested (its record names the version the caller ran,
+// the script's own one-step workflow has one: the run record says a person started
+// it (a run a script starts through the steward relay carries its parent's origin,
+// which may be a person's, but is not that person's run now), the run's origin is a
+// person with an account ID, the run is not nested (its record names the version the caller ran,
 // so a parent workflow's call of script-run-X never qualifies), the workflow is
 // named workflow.ScriptRunWorkflowName(script id), and the executing stored version
 // (the version the engine admitted and verified, whether or not a person set a
@@ -236,7 +239,8 @@ func (n *ScriptNode) runStepSpec(vs *script.VersionedScript, devices []fleet.Ste
 // inputs.
 func (n *ScriptNode) runStepOperatorPrincipal(vs *script.VersionedScript) string {
 	origin := n.runOrigin
-	if origin.Kind != business.RunOriginPerson || origin.ID == "" || !n.isTopLevelScriptRunWorkflow(vs) {
+	if n.origin.startedByKind != workflow.RunInitiatorUser || origin.Kind != business.RunOriginPerson || origin.ID == "" ||
+		!n.isTopLevelScriptRunWorkflow(vs) {
 		return ""
 	}
 	return origin.ID

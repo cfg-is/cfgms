@@ -254,9 +254,10 @@ func (st contentPerms) beyondBasic() []string {
 //   - A workflow script step (req.Step): (script version list ∩ workflow version
 //     list) ∪ the script basic set. A received script version, or a step whose
 //     workflow version names no list or whose list nobody set, has the basic set.
-//   - An entry queued outside a workflow step (only by a removed route: a library
-//     script now runs only as a workflow step, Epic #6900): the script version list
-//     ∪ the basic set.
+//   - An entry that is not a workflow step (only an entry stored by a controller
+//     before the one-way-in change: a library script now runs only as a workflow
+//     step, Epic #6900) has no workflow version whose list was checked: the script
+//     basic set only.
 //
 // A store read failure is an error the dispatch retries; a damaged list record
 // wraps script.ErrAPIScopeRecordDamaged, which fails the run for good.
@@ -270,10 +271,7 @@ func contentAPIScope(ctx context.Context, store cfgconfig.ConfigStore, req scrip
 	if err != nil {
 		return nil, apiScopeReadError(err)
 	}
-	if !req.Step {
-		return sc.effective, nil
-	}
-	if !sc.edited || req.Workflow == nil {
+	if !req.Step || !sc.edited || req.Workflow == nil {
 		return normalizePerms(sc.basic), nil
 	}
 	wf := req.Workflow

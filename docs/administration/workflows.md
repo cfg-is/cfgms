@@ -185,7 +185,7 @@ owner_tenant:  msp-a
 shared:        yes (runs exactly the version its owner shares)
 ```
 
-`started_by` is the kind (`user` or `api_key`) and id of who started the run, `authority` is what it ran with, `version` is the version that ran. `owner_tenant` appears only when the version belongs to another tenant, and `shared` only for a run through a share. An execution recorded without a run record prints `started_by:  -`.
+`started_by` is the kind (`user`, `api_key`, `automation_grant`, `trigger` or `relay`) and id of who started the run, `authority` is what it ran with, `version` is the version that ran. `owner_tenant` appears only when the version belongs to another tenant, and `shared` only for a run through a share. An execution recorded without a run record prints `started_by:  -`.
 
 **Flags:**
 

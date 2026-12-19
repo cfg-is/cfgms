@@ -436,7 +436,7 @@ func TestContentPermissionRecordsHaveOneWriter(t *testing.T) {
 
 // ContentAPIScope is the one function that decides a script run's relay scope
 // (Epic #6900): (script list ∩ workflow list) ∪ the basic set for a workflow
-// step, script list ∪ the basic set for a run outside a workflow. A received
+// step, the basic set only for an entry that is not a workflow step. A received
 // script or workflow version contributes only the basic set.
 func TestContentAPIScope_FromThePinnedVersionsLists(t *testing.T) {
 	f := newPermsFixture(t)
@@ -467,8 +467,8 @@ func TestContentAPIScope_FromThePinnedVersionsLists(t *testing.T) {
 		req  script.APIScopeRequest
 		want []string
 	}{
-		{"direct run: the script list", script.APIScopeRequest{ScriptOwner: permsMSP, Script: edited}, []string{permDNA, permRead}},
-		{"direct run, received script: the basic set", script.APIScopeRequest{ScriptOwner: permsMSP, Script: received}, ScriptBasicSet},
+		{"not a step: the basic set, never the script list", script.APIScopeRequest{ScriptOwner: permsMSP, Script: edited}, ScriptBasicSet},
+		{"not a step, received script: the basic set", script.APIScopeRequest{ScriptOwner: permsMSP, Script: received}, ScriptBasicSet},
 		{"step: the intersection", script.APIScopeRequest{ScriptOwner: permsMSP, Script: edited, Step: true, Workflow: wfBoth}, []string{permRead}},
 		{"step, empty workflow list", script.APIScopeRequest{ScriptOwner: permsMSP, Script: edited, Step: true, Workflow: wfEmpty}, ScriptBasicSet},
 		{"step, received workflow", script.APIScopeRequest{ScriptOwner: permsMSP, Script: edited, Step: true, Workflow: wfReceived}, ScriptBasicSet},
@@ -496,4 +496,19 @@ func TestContentAPIScope_FromThePinnedVersionsLists(t *testing.T) {
 		script.APIScopeRequest{ScriptOwner: permsMSP, Script: edited, Step: true, Workflow: wfBoth})
 	require.Error(t, err)
 	assert.NotErrorIs(t, err, script.ErrAPIScopeRecordDamaged)
+}
+
+// An entry that is not a workflow step (an N-1 entry stored by the removed direct
+// run route) has no workflow version whose list was checked: it gets the script
+// basic set, whatever its script version's list holds.
+func TestContentAPIScope_NonStepEntryGetsBasicSetOnly(t *testing.T) {
+	f := newPermsFixture(t)
+	vs := f.publish(t, permsMSP, "s1", "1.0.0")
+	setScriptPerms(t, f.cs, permsMSP, vs, "workflow:execute", permRead)
+
+	got, err := f.srv.ContentAPIScope(context.Background(), script.APIScopeRequest{ScriptOwner: permsMSP, Script: vs})
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.ElementsMatch(t, ScriptBasicSet, got)
+	assert.NotContains(t, got, "workflow:execute")
 }

@@ -366,6 +366,7 @@ func (h *RelayHandler) relayPrincipal(ctx context.Context, rr *relayRequest) (*P
 		GlobalScope: false,
 		Permissions: perms,
 		TenantID:    grant.TenantID,
+		RunOrigin:   cloneRunOrigin(&grant.Origin),
 	}, 0
 }
 

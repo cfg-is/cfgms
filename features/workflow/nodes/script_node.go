@@ -165,6 +165,9 @@ type ScriptNode struct {
 // and who started it, set by the step executor from the execution.
 type runStepOrigin struct {
 	executionID, workflowName, startedBy string
+	// startedByKind is what the run record says started the run (a person, an API
+	// key, the steward relay, a trigger or a grant).
+	startedByKind workflow.RunInitiatorKind
 	// recordVersion is the version the run record names: set for a run a caller
 	// started, empty for a nested run (a workflow step, error workflow or component).
 	recordVersion string

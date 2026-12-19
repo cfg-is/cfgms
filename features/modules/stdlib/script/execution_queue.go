@@ -518,8 +518,8 @@ type PreparedExecution struct {
 
 	// APIScope is the API scope the execution's relay grant holds, decided at this
 	// dispatch from the pinned content (decideAPIScope); APIScopeDecided is true
-	// for every pinned execution. An unpinned execution leaves both unset and
-	// keeps the required_api_scope of its Metadata.
+	// for every pinned execution. An unpinned execution leaves both unset and gets no
+	// API scope (a stored required_api_scope is never a grant scope).
 	APIScope        []string `json:"api_scope,omitempty"`
 	APIScopeDecided bool     `json:"-"`
 }
