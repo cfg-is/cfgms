@@ -9,6 +9,8 @@ package sqlitefile
 
 import (
 	"database/sql"
+	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -32,10 +34,7 @@ const lockWaitPragma = "_pragma=busy_timeout(15000)"
 // open the first connection is returned here, not on first use.
 func Open(dsnOrPath string) (*sql.DB, error) {
 	dsn, inMemory := lockWaitDSN(dsnOrPath)
-	if err := Prepare(dsn); err != nil {
-		return nil, err
-	}
-	db, err := sql.Open("sqlite", dsn)
+	db, err := PrepareAndOpen(dsn)
 	if err != nil {
 		return nil, err
 	}
@@ -49,12 +48,23 @@ func Open(dsnOrPath string) (*sql.DB, error) {
 	return db, nil
 }
 
+// PrepareAndOpen runs Prepare on dsnOrPath and opens the same name with the
+// "sqlite" driver, adding nothing to it: for an open site that sets its own
+// pragmas and pool. The pool is not pinged.
+func PrepareAndOpen(dsnOrPath string) (*sql.DB, error) {
+	if err := Prepare(dsnOrPath); err != nil {
+		return nil, err
+	}
+	return sql.Open("sqlite", dsnOrPath)
+}
+
 // lockWaitDSN returns dsnOrPath carrying lockWaitPragma, and whether it names
-// an in-memory database. A bare path stays bare: with a "file:" prefix SQLite
-// would decode %XX and cut the name at "#", and open another file than the one
-// Prepare created owner-only.
+// an in-memory database. A bare path stays bare, so SQLite opens it as written;
+// with a "file:" prefix SQLite would read it as a URI, decode %XX and cut the
+// name at "#".
 func lockWaitDSN(dsnOrPath string) (dsn string, inMemory bool) {
-	if name := fileName(dsnOrPath); name == "" || name == ":memory:" {
+	// A name fileName refuses is not in memory: Prepare returns the error.
+	if name, err := fileName(dsnOrPath); err == nil && (name == "" || name == ":memory:") {
 		return "file::memory:?" + lockWaitPragma, true
 	}
 	sep := "?"
@@ -79,7 +89,7 @@ func lockWaitDSN(dsnOrPath string) (dsn string, inMemory bool) {
 // storage provider, all decide with this function, so they cannot disagree on
 // which targets are files.
 func IsMemoryDSN(dsnOrPath string) bool {
-	if name := fileName(dsnOrPath); name == "" || name == ":memory:" {
+	if name, err := fileName(dsnOrPath); err == nil && (name == "" || name == ":memory:") {
 		return true
 	}
 	return uriMode(dsnOrPath) == "memory"
@@ -126,43 +136,109 @@ func pinToOneConnection(db *sql.DB) {
 	db.SetConnMaxIdleTime(0)
 }
 
-// fileName returns the database name in dsnOrPath, without a "file:" (and then
-// "//") prefix and without the query.
-func fileName(dsnOrPath string) string {
-	name := strings.TrimPrefix(dsnOrPath, "file:")
-	if name != dsnOrPath {
-		name = strings.TrimPrefix(name, "//")
+// errAuthority is returned for a "file:" URI authority that SQLite refuses.
+// errNUL is returned for a "file:" name that decodes to a NUL byte: SQLite
+// silently ends the name there, so the open is refused instead of guessing the
+// file SQLite would use.
+var (
+	errAuthority = errors.New("sqlitefile: a file: URI authority other than localhost is not supported")
+	errNUL       = errors.New("sqlitefile: a file: URI name that decodes to a NUL byte is not supported")
+)
+
+// fileName returns the name of the file SQLite opens for dsnOrPath.
+//
+// modernc.org/sqlite hands a DSN that starts with "file:" to sqlite3_open_v2
+// whole, with SQLITE_OPEN_URI, so SQLite reads it as a URI filename
+// (https://www.sqlite.org/uri.html), and fileName reads it the same way: after
+// "file://" the authority runs to the next "/", and an empty or "localhost"
+// authority is dropped while any other one is an error; the name ends at the
+// first "?" or "#"; then each "%" followed by two hex digits is decoded (so a
+// decoded "?" or "#" stays in the name), and a decoded NUL byte is an error.
+// Any other DSN is cut at the first "?" (the driver strips that query and hands
+// SQLite the rest as a plain file name) and taken as written.
+func fileName(dsnOrPath string) (string, error) {
+	rest, isURI := strings.CutPrefix(dsnOrPath, "file:")
+	if !isURI {
+		name, _, _ := strings.Cut(dsnOrPath, "?")
+		return name, nil
 	}
-	if i := strings.IndexByte(name, '?'); i >= 0 {
-		name = name[:i]
+	if afterSlashes, ok := strings.CutPrefix(rest, "//"); ok {
+		authority, _, _ := strings.Cut(afterSlashes, "/")
+		if authority != "" && authority != "localhost" {
+			return "", errAuthority
+		}
+		rest = afterSlashes[len(authority):]
 	}
-	return name
+	if i := strings.IndexAny(rest, "?#"); i >= 0 {
+		rest = rest[:i]
+	}
+	return unescapeURIName(rest)
+}
+
+// unescapeURIName decodes each "%" followed by two hex digits (either case) in
+// name to that byte, as SQLite does for a URI filename. A "%" without two hex
+// digits stays as written; net/url would reject it, so it is not used here. A
+// name that decodes to a NUL byte is refused with errNUL.
+func unescapeURIName(name string) (string, error) {
+	if !strings.Contains(name, "%") {
+		return name, nil
+	}
+	var b strings.Builder
+	b.Grow(len(name))
+	for i := 0; i < len(name); i++ {
+		if name[i] == '%' && i+2 < len(name) {
+			if v, err := hex.DecodeString(name[i+1 : i+3]); err == nil {
+				if v[0] == 0 {
+					return "", errNUL
+				}
+				b.WriteByte(v[0])
+				i += 2
+				continue
+			}
+		}
+		b.WriteByte(name[i])
+	}
+	return b.String(), nil
 }
 
 // FilePath returns the file-system path of the database file that SQLite opens
-// for dsnOrPath, cleaned: the name without a "file:" (and then "//") prefix and
-// without the query. For a bare path that is the text before the first "?".
-// Prepare creates the file at this path; callers that check where the file
-// will live (a directory's existence or write access) use it so that they check
-// the same file. It is meaningful only for a DSN that IsMemoryDSN reports as a
-// file.
+// for dsnOrPath, cleaned (see fileName): for a "file:" URI the name read as
+// SQLite reads a URI filename, with the authority dropped, cut at the first "?"
+// or "#" and %XX decoded; for a bare path the text before the first "?", as
+// written. Prepare(dsnOrPath) creates the file at FilePath(dsnOrPath); callers
+// that check where the file will live (a directory's existence or write access) use it so that they
+// check the same file. It is meaningful only for a DSN that IsMemoryDSN reports
+// as a file. For a "file:" URI that Prepare refuses (an authority other than
+// localhost, a name that decodes to a NUL byte) it returns "".
 func FilePath(dsnOrPath string) string {
-	return filepath.Clean(fileName(dsnOrPath))
+	name, err := fileName(dsnOrPath)
+	if err != nil {
+		return ""
+	}
+	return filepath.Clean(name)
 }
 
 // Prepare pre-creates the database file owner-only (0600) so that SQLite, which
 // gives the -wal and -shm side files the main file's mode, never creates any of
-// them world-readable. An existing file is left untouched. In-memory targets
+// them world-readable. The file is the one SQLite opens for dsnOrPath (see
+// fileName): a "file:" DSN is resolved as a URI filename, so a %XX escape, a
+// "#" or a "//localhost" authority names the same file for both. A "file:" DSN
+// with an authority SQLite refuses, or with a name that decodes to a NUL byte,
+// is an error and no file is created. An existing file is left untouched. In-memory targets
 // (see IsMemoryDSN: an empty name, ":memory:", or a "file:" URI in which the
 // last mode= parameter of the query, which ends at "#", is memory) are ignored;
 // every other DSN, a bare path with any query included, is a file. Call it
-// immediately before sql.Open("sqlite", ...). Unix mode bits only; Windows ACLs
-// are not handled here.
+// immediately before sql.Open("sqlite", ...) with the same DSN (PrepareAndOpen
+// does both). Unix mode bits only; Windows ACLs are not handled here.
 func Prepare(dsnOrPath string) error {
 	if IsMemoryDSN(dsnOrPath) {
 		return nil
 	}
-	path := FilePath(dsnOrPath)
+	name, err := fileName(dsnOrPath)
+	if err != nil {
+		return err
+	}
+	path := filepath.Clean(name)
 	// #nosec G304 -- operator-configured database path (storage config/DSN); same target sql.Open opens next
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {

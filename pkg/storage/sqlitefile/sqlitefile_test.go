@@ -6,6 +6,7 @@
 package sqlitefile
 
 import (
+	"database/sql"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -204,8 +205,6 @@ func TestOpen_ModeMemoryAsSQLiteReadsTheURI(t *testing.T) {
 		assert.Empty(t, entries, "an in-memory target must not create a file")
 	})
 
-	// The mode check on c.db waits for fileName to cut a "file:" name at "#"
-	// (#6725): until then Prepare pre-creates "c.db#x", not c.db.
 	t.Run("mode after the fragment mark: a file", func(t *testing.T) {
 		ctx := testCtx(t)
 		dir := t.TempDir()
@@ -225,6 +224,125 @@ func TestOpen_ModeMemoryAsSQLiteReadsTheURI(t *testing.T) {
 		var n int
 		require.NoError(t, c2.QueryRowContext(ctx, "SELECT count(*) FROM t").Scan(&n))
 		assert.Equal(t, 0, n)
-		assert.FileExists(t, filepath.Join(dir, "c.db"))
+		requireMode0600(t, filepath.Join(dir, "c.db"))
 	})
+}
+
+func dirEntries(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	return names
+}
+
+func TestOpen_FileURINameMatchesSQLite(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open("file:" + dir + "/a%41b#c.db")
+	require.NoError(t, err)
+	_, err = db.Exec("CREATE TABLE t (id INTEGER)")
+	require.NoError(t, err)
+	_, err = db.Exec("INSERT INTO t (id) VALUES (1)")
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+
+	assert.Equal(t, []string{"aAb"}, dirEntries(t, dir))
+	fi, err := os.Stat(filepath.Join(dir, "aAb"))
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o600), fi.Mode().Perm())
+}
+
+func TestPrepare_FileURIResolution(t *testing.T) {
+	cases := []struct {
+		name string
+		dsn  func(dir string) string
+		want string
+	}{
+		{"percent-escape", func(d string) string { return "file:" + d + "/x%41y.db" }, "xAy.db"},
+		{"fragment", func(d string) string { return "file:" + d + "/h.db#frag" }, "h.db"},
+		{"fragment-before-query", func(d string) string { return "file:" + d + "/q.db#f?x=y" }, "q.db"},
+		{"stray-percent", func(d string) string { return "file:" + d + "/p%2.db" }, "p%2.db"},
+		{"escaped-question-mark", func(d string) string { return "file:" + d + "/e%3Fq.db?mode=rwc" }, "e?q.db"},
+		{"localhost-authority", func(d string) string { return "file://localhost" + d + "/l.db" }, "l.db"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			require.NoError(t, Prepare(tc.dsn(dir)))
+			assert.Equal(t, []string{tc.want}, dirEntries(t, dir))
+			fi, err := os.Stat(filepath.Join(dir, tc.want))
+			require.NoError(t, err)
+			assert.Equal(t, os.FileMode(0o600), fi.Mode().Perm())
+
+			// SQLite itself opens the file Prepare created.
+			db, err := sql.Open("sqlite", tc.dsn(dir))
+			require.NoError(t, err)
+			_, err = db.Exec("CREATE TABLE t (id INTEGER)")
+			require.NoError(t, err)
+			require.NoError(t, db.Close())
+			assert.Equal(t, []string{tc.want}, dirEntries(t, dir))
+		})
+	}
+}
+
+func TestPrepare_FileURIRefused(t *testing.T) {
+	cases := map[string]func(dir string) string{
+		"other-authority": func(d string) string { return "file://otherhost" + d + "/o.db" },
+		"nul-escape":      func(d string) string { return "file:" + d + "/n%00x.db" },
+	}
+	for name, dsn := range cases {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			require.Error(t, Prepare(dsn(dir)))
+			assert.Empty(t, dirEntries(t, dir))
+		})
+	}
+}
+
+func TestPrepareAndOpen_BarePathOpensNameAsWritten(t *testing.T) {
+	dir := t.TempDir()
+	db, err := PrepareAndOpen(dir + "/b%41r#z.db")
+	require.NoError(t, err)
+	_, err = db.Exec("CREATE TABLE t (id INTEGER)")
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+
+	assert.Equal(t, []string{"b%41r#z.db"}, dirEntries(t, dir))
+	fi, err := os.Stat(filepath.Join(dir, "b%41r#z.db"))
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o600), fi.Mode().Perm())
+}
+
+func TestFilePath_ResolvesAsPrepareDoes(t *testing.T) {
+	for dsn, want := range map[string]string{
+		"file:/d/x%41y.db?mode=rwc":  "/d/xAy.db",
+		"file:/d/h.db#frag":          "/d/h.db",
+		"file://localhost/d/l.db":    "/d/l.db",
+		"file:///d/t.db":             "/d/t.db",
+		"/d/b%41r#z.db?_pragma=x(1)": "/d/b%41r#z.db",
+		"file://otherhost/d/o.db":    "",
+		"file:/d/n%00x.db":           "",
+		"file:/d/e%3fq.db":           "/d/e?q.db",
+		"file:/d/p%2541.db":          "/d/p%41.db",
+		"file:/d/s%2Fs.db":           "/d/s/s.db",
+		"file://localhost?x":         "",
+	} {
+		assert.Equal(t, want, FilePath(dsn), dsn)
+	}
+}
+
+func TestOpen_RefusedFileURICreatesNoFile(t *testing.T) {
+	dir := t.TempDir()
+	for _, dsn := range []string{
+		"file://otherhost" + dir + "/o.db",
+		"file:" + dir + "/n%00x.db",
+	} {
+		db, err := Open(dsn)
+		require.Error(t, err, dsn)
+		assert.Nil(t, db, dsn)
+	}
+	assert.Empty(t, dirEntries(t, dir))
 }
