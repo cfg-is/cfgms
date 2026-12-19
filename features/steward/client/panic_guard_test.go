@@ -167,16 +167,38 @@ func TestGuard_DNARefresh_ReasonClearsAfterSuccess(t *testing.T) {
 	assert.Empty(t, c.HealthReasons())
 }
 
+// panicInfoLogger is a real logging.Logger whose Info panics with panicSecret.
+// As an executor's logger it makes ApplyConfiguration raise a Go panic at its
+// first log call, so the guard recovers a known value rather than a runtime fault.
+type panicInfoLogger struct{ *logging.CapturingLogger }
+
+func (panicInfoLogger) Info(string, ...interface{}) { panic(panicSecret) }
+
 func TestGuard_Convergence_PanicRecordedAndHeartbeatContinues(t *testing.T) {
 	c, hc := newGuardClient(t)
-	// A zero-value executor is the real execution.Executor without its logger:
-	// applying a configuration through it panics.
-	c.configExecutor = &execution.Executor{}
+	executor, err := execution.NewExecutor(&execution.ExecutorConfig{
+		Logger: panicInfoLogger{logging.NewCapturingLogger()},
+	})
+	require.NoError(t, err)
+	c.configExecutor = executor
 	c.lastConfigYAML = []byte("steward:\n  id: x\n")
+	// The client's own logger is set before any goroutine starts; it records the
+	// recovered panic and must not panic itself.
+	clientLog := logging.NewCapturingLogger()
+	c.logger = clientLog
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(func() { cancel(); close(c.convergenceStop) })
 	startBeating(t, c)
 	c.StartConvergenceLoop(ctx)
+
+	var entry logging.LogEntry
+	require.Eventually(t, func() bool {
+		var ok bool
+		entry, ok = clientLog.FindError("Recovered from panic")
+		return ok
+	}, 5*time.Second, 5*time.Millisecond, "the convergence guard must log the recovered panic")
+	assert.Equal(t, componentConvergence, entry["component"])
+	assert.Equal(t, panicSecret, entry["panic"], "the recovered value must be the panic the executor raised")
 
 	r := waitReason(t, hc, componentConvergence)
 	assertFixedPanicReason(t, r, componentConvergence, panicSecret)
