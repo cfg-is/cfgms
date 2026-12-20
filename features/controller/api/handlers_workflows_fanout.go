@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -203,12 +204,17 @@ func (h *WorkflowHandler) beginFanout(w http.ResponseWriter, r *http.Request) (s
 	if err := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(fanoutWriteTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
 		h.logger.Warn("Could not extend the write deadline for a workflow fan-out", "error", logging.SanitizeLogValue(err.Error()))
 	}
-	if h.engine == nil || h.configStore == nil || h.fanoutTargetsFn == nil || h.fanoutRecheckFn == nil {
+	name := mux.Vars(r)["id"]
+	switch {
+	case strings.HasPrefix(name, workflow.ScriptRunWorkflowPrefix):
+		// A script-run workflow runs only through execute, derived from the script
+		// library; a stored version of the name is never fanned out.
+		h.sendJSON(w, http.StatusConflict, scriptRunReservedBody())
+		return "", nil, false
+	case h.engine == nil || h.configStore == nil || h.fanoutTargetsFn == nil || h.fanoutRecheckFn == nil:
 		h.sendError(w, http.StatusServiceUnavailable, "workflow engine not available")
 		return "", nil, false
-	}
-	name := mux.Vars(r)["id"]
-	if name == "" {
+	case name == "":
 		h.sendError(w, http.StatusBadRequest, "workflow name is required")
 		return "", nil, false
 	}

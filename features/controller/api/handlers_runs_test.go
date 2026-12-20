@@ -355,15 +355,24 @@ func startStepRun(t *testing.T, server *Server, tenantID, createdBy, scriptID st
 	return runID
 }
 
-// readRunScriptAs reads the version body names (script_id, script_version) from
-// pinTenant's library through readRunScript, as a script's run-workflow route does.
-// The recorder holds the refusal, or 200 when the version was read.
+// readRunScriptAs reads the version body names (script_id, script_version) through
+// pinTenant's library chain (resolveRunScript), as run now of a script and its
+// run-workflow route do, and answers as the run-workflow route does
+// (writeScriptRunError). The recorder holds the refusal, or 200 when the version was
+// read.
 func readRunScriptAs(t *testing.T, server *Server, body map[string]interface{}) *httptest.ResponseRecorder {
 	t.Helper()
+	ctx := context.Background()
+	require.NoError(t, ensureTestRootTenant(ctx, server.tenantManager))
+	if _, err := server.tenantManager.CreateTenant(ctx, &tenant.TenantRequest{ID: pinTenant, ParentID: testRootTenantID}); err != nil {
+		require.ErrorIs(t, err, tenant.ErrTenantExists)
+	}
 	id, _ := body["script_id"].(string)
 	version, _ := body["script_version"].(string)
 	rec := httptest.NewRecorder()
-	if _, ok := server.readRunScript(rec, pinTenant, &runScriptRef{ScriptID: id, ScriptVersion: version}); ok {
+	if _, _, err := server.resolveRunScript(ctx, workflowRunScope{tenant: pinTenant, ceiling: pinTenant}, id, version); err != nil {
+		server.writeScriptRunError(rec, err)
+	} else {
 		rec.WriteHeader(http.StatusOK)
 	}
 	return rec
@@ -2370,10 +2379,15 @@ func TestScriptRefNamesStoredObject_WindowsFileNameRule(t *testing.T) {
 }
 
 // TestPostRunScript_ValidReferencesFoundWhenStored: the pre-check does not hide a
-// script the store accepts, and an over-long reference is a 404, not a 500.
+// script the store accepts, and an over-long reference is a 404, not a 500. An id
+// holding ".." (which no publish produces) is not resolved through the library chain:
+// a 404, not a library failure.
 func TestPostRunScript_ValidReferencesFoundWhenStored(t *testing.T) {
 	server, manager, queue := setupRunServer(t, pinStewards())
-	ids := []string{"a..b", "My-Script_v1.2", "UPPER", strings.Repeat("a", 64)}
+	storeRunScript(t, server, pinTenant, "a..b", "1.0.0", "echo a..b\n")
+	dotted := readRunScriptAs(t, server, map[string]interface{}{"script_id": "a..b", "script_version": "1.0.0"})
+	require.Equal(t, http.StatusNotFound, dotted.Code, dotted.Body.String())
+	ids := []string{"My-Script_v1.2", "UPPER", strings.Repeat("a", 64)}
 	for _, id := range ids {
 		storeRunScript(t, server, pinTenant, id, "1.0.0", "echo "+id+"\n")
 		for _, version := range []string{"1.0.0"} {

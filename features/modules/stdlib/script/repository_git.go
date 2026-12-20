@@ -103,12 +103,16 @@ func (r *GitScriptRepository) Get(id string, version string) (*VersionedScript, 
 		return nil, fmt.Errorf("%w: script integrity check failed: hash mismatch", ErrStoredScriptDamaged)
 	}
 
-	// Apply system default timeout for scripts stored with Timeout == 0.
-	if script.Metadata != nil && script.Metadata.Timeout == 0 {
-		script.Metadata.Timeout = 15 * time.Minute
-	}
-
+	applyReadDefaults(&script)
 	return &script, nil
+}
+
+// applyReadDefaults applies the defaults every read of a stored version applies:
+// the system default timeout for a version stored with Timeout == 0.
+func applyReadDefaults(vs *VersionedScript) {
+	if vs.Metadata != nil && vs.Metadata.Timeout == 0 {
+		vs.Metadata.Timeout = 15 * time.Minute
+	}
 }
 
 // List lists all scripts with optional filtering

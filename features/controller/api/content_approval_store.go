@@ -18,14 +18,25 @@ import (
 )
 
 // Config-store namespaces owned by ContentApprovalStore (ADR-036 section 2).
-// ContentApprovalStore is the only writer: no route and no sync path may store
-// into them (see TestContentApprovalNamespaces_OnlyStoreWrites). The
-// publication namespace is reserved here for the workflow publication record so
-// the same guard covers it when it is introduced.
+// ContentApprovalStore is the only product code that names them, and no route
+// addresses them (TestContentApprovalNamespaces_OnlyStoreWrites); git sync refuses a
+// binding into any of them (pkg/gitsync reservedNamespacePrefixes). That does not
+// make the config store itself refuse another writer, so the approval and
+// publication reads accept only an entry carrying the store's own Source tag
+// (readOwnEntry). The publication namespace holds the script publication records
+// (ScriptPublication).
 const (
 	contentApprovalNamespace     = "content-approval"
 	contentApprovalModeNamespace = "content-library-mode"
 	contentPublicationNamespace  = "content-publication"
+)
+
+// Source tags the store writes its entries with. An approval or a publication record
+// is read only when it carries the store's tag: an entry another writer put in the
+// namespace is no record.
+const (
+	contentApprovalSource    = "content-approval"
+	contentPublicationSource = "content-publication"
 )
 
 // ApprovalMode is the approval mode of one content library.
@@ -166,12 +177,13 @@ func (s *ContentApprovalStore) GetMode(ctx context.Context, tenantID string, kin
 	if !kind.Valid() {
 		return "", fmt.Errorf("content approval store: unknown library kind %q", string(kind))
 	}
-	entry, err := s.store.GetConfig(ctx, modeKey(tenantID, kind))
+	entry, err := s.readOwnEntry(ctx, modeKey(tenantID, kind), contentApprovalSource, "library mode")
 	if err != nil {
-		if errors.Is(err, cfgconfig.ErrConfigNotFound) {
-			return ApprovalModeSigned, nil
-		}
-		return "", fmt.Errorf("content approval store: read library mode: %w", err)
+		return "", err
+	}
+	if entry == nil {
+		// None, or one the store did not write (another source): the default mode.
+		return ApprovalModeSigned, nil
 	}
 	var rec libraryModeRecord
 	if err := json.Unmarshal(entry.Data, &rec); err != nil {
@@ -209,7 +221,7 @@ func (s *ContentApprovalStore) SetMode(ctx context.Context, tenantID string, kin
 	if err != nil {
 		return fmt.Errorf("content approval store: encode library mode: %w", err)
 	}
-	return s.write(ctx, modeKey(tenantID, kind), data, actor, rec.SetAt)
+	return s.write(ctx, modeKey(tenantID, kind), data, actor, rec.SetAt, contentApprovalSource)
 }
 
 // PutApproval records an approval. The record is immutable: storing the same
@@ -236,7 +248,7 @@ func (s *ContentApprovalStore) PutApproval(ctx context.Context, a ContentApprova
 	if err != nil {
 		return fmt.Errorf("content approval store: encode approval: %w", err)
 	}
-	return s.write(ctx, key, data, a.ApprovedBy, a.ApprovedAt)
+	return s.write(ctx, key, data, a.ApprovedBy, a.ApprovedAt, contentApprovalSource)
 }
 
 // DeleteApproval withdraws the approval for the owner tenant, kind, id, version
@@ -278,18 +290,16 @@ func (l approvalLookup) matches(a *ContentApproval) bool {
 }
 
 // GetApproval returns the approval for the owner tenant, kind, id, version and
-// approval hash. It returns (nil, nil) unless all of them match.
+// approval hash. It returns (nil, nil) unless all of them match and the store wrote
+// the entry (contentApprovalSource).
 func (s *ContentApprovalStore) GetApproval(ctx context.Context, ownerTenant string, kind LibraryKind, id, version, hash string) (*ContentApproval, error) {
 	l := approvalLookup{tenant: ownerTenant, id: id, version: version, hash: hash, kind: kind}
 	if !l.complete() {
 		return nil, nil
 	}
-	entry, err := s.store.GetConfig(ctx, approvalKey(ownerTenant, kind, id, version, hash))
-	if errors.Is(err, cfgconfig.ErrConfigNotFound) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("content approval store: read approval: %w", err)
+	entry, err := s.readOwnEntry(ctx, approvalKey(ownerTenant, kind, id, version, hash), contentApprovalSource, "approval")
+	if entry == nil || err != nil {
+		return nil, err
 	}
 	a, err := decodeApproval(entry)
 	if err != nil {
@@ -334,7 +344,7 @@ func decodeApproval(e *cfgconfig.ConfigEntry) (*ContentApproval, error) {
 	return &a, nil
 }
 
-func (s *ContentApprovalStore) write(ctx context.Context, key *cfgconfig.ConfigKey, data []byte, actor string, at time.Time) error {
+func (s *ContentApprovalStore) write(ctx context.Context, key *cfgconfig.ConfigKey, data []byte, actor string, at time.Time, source string) error {
 	return s.store.StoreConfig(ctx, &cfgconfig.ConfigEntry{
 		Key:       key,
 		Data:      data,
@@ -342,6 +352,112 @@ func (s *ContentApprovalStore) write(ctx context.Context, key *cfgconfig.ConfigK
 		Checksum:  fmt.Sprintf("%x", sha256.Sum256(data)),
 		UpdatedAt: at,
 		UpdatedBy: actor,
-		Source:    "content-approval",
+		Source:    source,
 	})
+}
+
+// ScriptPublication records that a person published one script version with a tap
+// (POST /scripts, POST /scripts/{id}/versions; Epic #6900): the owner tenant whose
+// library holds it, the script id and version, the ScriptApprovalHash of the version
+// as published, and the account that published it and when. It is what makes the
+// version runnable now (Server.scriptVersionPublished), and only while the account
+// still exists, is enabled and holds script:publish in the owner tenant. A version
+// written to the library any other way (git sync) has none. A record bound to another
+// approval hash says nothing about the version as it is now.
+type ScriptPublication struct {
+	TenantID     string    `json:"tenant_id"`
+	ScriptID     string    `json:"script_id"`
+	Version      string    `json:"version"`
+	ApprovalHash string    `json:"approval_hash"`
+	PublishedBy  string    `json:"published_by"`
+	PublishedAt  time.Time `json:"published_at"`
+}
+
+func publicationKey(tenantID, id, version, hash string) *cfgconfig.ConfigKey {
+	return &cfgconfig.ConfigKey{TenantID: tenantID, Namespace: contentPublicationNamespace,
+		Name: approvalName(LibraryKindScript, id, version, hash)}
+}
+
+// PutScriptPublication records a person's publish of a script version. A later
+// publish of the same version and hash replaces the record: the latest person who
+// published it is the one re-checked.
+func (s *ContentApprovalStore) PutScriptPublication(ctx context.Context, p ScriptPublication) error {
+	if p.TenantID == "" || p.ScriptID == "" || p.Version == "" || p.ApprovalHash == "" || p.PublishedBy == "" {
+		return errors.New("content approval store: tenant, script id, version, hash and publisher are required")
+	}
+	if p.PublishedAt.IsZero() {
+		p.PublishedAt = s.now()
+	}
+	data, err := json.Marshal(p)
+	if err != nil {
+		return fmt.Errorf("content approval store: encode publication: %w", err)
+	}
+	return s.write(ctx, publicationKey(p.TenantID, p.ScriptID, p.Version, p.ApprovalHash), data, p.PublishedBy,
+		p.PublishedAt, contentPublicationSource)
+}
+
+// readOwnEntry reads the entry at key when the store wrote it with source; nil (and
+// no error) when there is none or another source wrote it. what names the record in
+// a read error.
+func (s *ContentApprovalStore) readOwnEntry(ctx context.Context, key *cfgconfig.ConfigKey, source, what string) (*cfgconfig.ConfigEntry, error) {
+	entry, err := s.store.GetConfig(ctx, key)
+	if errors.Is(err, cfgconfig.ErrConfigNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("content approval store: read %s: %w", what, err)
+	}
+	if entry == nil || entry.Source != source {
+		return nil, nil
+	}
+	return entry, nil
+}
+
+// names reports whether the record carries exactly this tuple and names a publisher.
+func (p *ScriptPublication) names(ownerTenant, id, version, hash string) bool {
+	return p.TenantID == ownerTenant && p.ScriptID == id && p.Version == version && p.ApprovalHash == hash && p.PublishedBy != ""
+}
+
+// GetScriptPublication returns the publication record of the script version id at
+// version in ownerTenant bound to approval hash hash, or (nil, nil) when there is none.
+// An entry the store did not write (another source), or whose record does not carry
+// exactly this tuple, is none.
+func (s *ContentApprovalStore) GetScriptPublication(ctx context.Context, ownerTenant, id, version, hash string) (*ScriptPublication, error) {
+	if ownerTenant == "" || id == "" || version == "" || hash == "" {
+		return nil, nil
+	}
+	entry, err := s.readOwnEntry(ctx, publicationKey(ownerTenant, id, version, hash), contentPublicationSource, "publication")
+	if entry == nil || err != nil {
+		return nil, err
+	}
+	var p ScriptPublication
+	if err := json.Unmarshal(entry.Data, &p); err != nil {
+		return nil, fmt.Errorf("content approval store: decode publication: %w", err)
+	}
+	if !p.names(ownerTenant, id, version, hash) {
+		return nil, nil
+	}
+	return &p, nil
+}
+
+// GetTappedScriptApproval returns the approval of the script version id at version in
+// ownerTenant bound to approval hash hash when a person approved it with a tap
+// (ApprovalMethodApproveTap) and the store wrote it, else (nil, nil).
+func (s *ContentApprovalStore) GetTappedScriptApproval(ctx context.Context, ownerTenant, id, version, hash string) (*ContentApproval, error) {
+	l := approvalLookup{tenant: ownerTenant, id: id, version: version, hash: hash, kind: LibraryKindScript}
+	if !l.complete() {
+		return nil, nil
+	}
+	entry, err := s.readOwnEntry(ctx, approvalKey(ownerTenant, LibraryKindScript, id, version, hash), contentApprovalSource, "approval")
+	if entry == nil || err != nil {
+		return nil, err
+	}
+	a, err := decodeApproval(entry)
+	if err != nil {
+		return nil, err
+	}
+	if !l.matches(a) || a.Method != ApprovalMethodApproveTap || a.ApprovedBy == "" {
+		return nil, nil
+	}
+	return a, nil
 }

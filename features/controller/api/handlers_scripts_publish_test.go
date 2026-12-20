@@ -830,3 +830,39 @@ func TestScriptPublish_ConcurrentIdenticalIncompleteWritesAlreadyStored(t *testi
 	}
 	assert.Equal(t, 1, followUps)
 }
+
+// The publication record binds what the person submitted: a read-back that is not
+// the submitted version (the store returned another record) answers
+// PUBLISH_INCOMPLETE and writes no record; a matching one writes the record.
+func TestScriptPublish_PublicationRecordBindsTheSubmittedVersion(t *testing.T) {
+	f := newScriptPublishFixture(t)
+	ctx := context.Background()
+	rec := f.publishIn(t, runMSP, publishInput("bound", "1.0.0", silentBody))
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	stored := f.stored(t, runMSP, "bound", "1.0.0")
+	require.NotNil(t, stored)
+	pub, err := f.approvals.GetScriptPublication(ctx, runMSP, "bound", "1.0.0", script.ScriptApprovalHash(runMSP, stored))
+	require.NoError(t, err)
+	require.NotNil(t, pub, "a publish whose read-back is what was submitted is recorded")
+
+	other := f.stored(t, runMSP, "bound", "1.0.0")
+	v2, err := script.ParseVersion("2.0.0")
+	require.NoError(t, err)
+	other.Metadata.Version = v2
+	submitted := *other
+	submitted.Content = silentBody + "# other\n"
+	submitted.Hash = "deadbeef"
+	p := f.operator(runMSP)
+	w := httptest.NewRecorder()
+	req := withPrincipal(httptest.NewRequest(http.MethodPost, publishPath, nil), p)
+	f.srv.answerPublish(w, req, runMSP, p, nil, script.PublishResult{Script: other, Submitted: &submitted, Created: true})
+	require.Equal(t, http.StatusInternalServerError, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), "PUBLISH_INCOMPLETE")
+	pub, err = f.approvals.GetScriptPublication(ctx, runMSP, "bound", "2.0.0", script.ScriptApprovalHash(runMSP, other))
+	require.NoError(t, err)
+	assert.Nil(t, pub, "no record binds a version the person did not submit")
+
+	w = httptest.NewRecorder()
+	f.srv.answerPublish(w, req, runMSP, p, nil, script.PublishResult{Script: other, Created: true})
+	require.Equal(t, http.StatusInternalServerError, w.Code, "a result without the submitted version is never recorded")
+}

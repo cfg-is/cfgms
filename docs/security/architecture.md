@@ -389,7 +389,7 @@ The table lists every presence-gated permission. A route in the third column is 
 | `script:publish` | `POST /api/v1/scripts`, `POST /api/v1/scripts/{id}/versions` | — | `403` |
 | `hyperv-profile:create` | `POST /api/v1/hyperv/profiles` | — | `403` |
 | `hyperv-profile:delete` | `DELETE /api/v1/hyperv/profiles/{name}` | — | `403` |
-| `workflow:write` | `POST /api/v1/workflows`, `PUT /api/v1/workflows/{id}`, `DELETE /api/v1/workflows/{id}`, `POST /api/v1/scripts/{id}/versions/{version}/run-workflow` | — | passes |
+| `workflow:write` | `POST /api/v1/workflows`, `PUT /api/v1/workflows/{id}`, `DELETE /api/v1/workflows/{id}` | — | passes |
 | `workflow:execute` | `POST /api/v1/workflows/{id}/execute` | `DELETE /api/v1/runs/{run_id}` (a run a workflow execution started) | passes |
 | `workflow:share` | `PUT /api/v1/workflows/{id}/share` | `DELETE /api/v1/workflows/{id}/share` | `403` |
 | `trigger:create` | `POST /api/v1/triggers` | — | `403` |

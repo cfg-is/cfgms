@@ -127,6 +127,7 @@ type Engine struct {
 	moveResourceToClusterExecutor MoveResourceToClusterStepExecutor
 	scriptExecutor                ScriptStepExecutor
 	publicationVerifier           PublicationVerifier
+	scriptRunVerifier             ScriptRunVerifier
 	notifyChannels                NotifyChannelResolver
 	// contentPerms reads a workflow version's permission list (step_permissions.go).
 	// Without one every run follows the received rule.
@@ -253,6 +254,34 @@ type PublicationVerifier func(ctx context.Context, vw *VersionedWorkflow) error
 // outside a grant is refused.
 func WithPublicationVerifier(verifier PublicationVerifier) EngineOption {
 	return func(e *Engine) { e.publicationVerifier = verifier }
+}
+
+// ScriptRunPublication is what a ScriptRunVerifier returns for the one-step workflow
+// of a library script version (BuildScriptRunWorkflow) when a person published that
+// script version with a tap: the canonical content hash of the workflow it rebuilt
+// from the script version, and the one binding of that script version (script id,
+// version, ScriptApprovalHash in the tenant that owns it). The engine treats them
+// exactly as the content hash and the script bindings of a verified Publication.
+type ScriptRunPublication struct {
+	ContentHash string
+	Bindings    []ScriptBinding
+}
+
+// ScriptRunVerifier decides whether vw, named ScriptRunWorkflowName(script id) and
+// versioned as a script version, is the one-step workflow of a script version a person
+// published with a tap (Epic #6900). The one-step workflow adds nothing to the script
+// version: it rebuilds the workflow from the script version held by the version's
+// owner tenant (PublicationTenant), requires its canonical hash to equal vw's, and
+// requires a person's tapped publish or approval of that script version, re-checked
+// now. A nil error with a non-nil result means it may run. It never reads a stored
+// workflow version and nothing is stored.
+type ScriptRunVerifier func(ctx context.Context, vw *VersionedWorkflow) (*ScriptRunPublication, error)
+
+// WithScriptRunVerifier gives the engine the verifier of script-run workflows
+// (ScriptRunWorkflowPrefix). A workflow of that name is verified only by it, never by
+// a stored Publication: without one, its script step is refused outside a grant.
+func WithScriptRunVerifier(verifier ScriptRunVerifier) EngineOption {
+	return func(e *Engine) { e.scriptRunVerifier = verifier }
 }
 
 // executingVersionKey keys the stored version a caller says it is running.
@@ -412,73 +441,127 @@ func nestedSteps(step Step) []Step {
 	return nested
 }
 
-// verifyExecutingVersion reports whether workflow is the run of a stored version
-// whose Publication verifies right now. It is asked only for a workflow that
-// contains a script step: a workflow without one needs no Publication. The
-// Publication is verified at each start and nothing is cached: a passkey removed
-// during a run does not stop that run, but the next start is refused. It is false
-// when the caller named no version, the engine has no verifier, the workflow is
-// not the named version's definition, or the verifier refuses. owner is the tenant
-// that holds the version when it is not the execution's tenant; the verifier reads
-// it through PublicationTenant.
-func (e *Engine) verifyExecutingVersion(ctx context.Context, workflow Workflow, vw *VersionedWorkflow, owner string) bool {
-	if vw == nil || e.publicationVerifier == nil {
-		return false
-	}
+// verifiedContent is what a start's verification established: the script bindings of
+// the verified Publication (or of the script version a script-run workflow is built
+// from), and the canonical content hash and version of the version that runs.
+type verifiedContent struct {
+	scripts     []ScriptBinding
+	contentHash string
+	version     string
+}
+
+// verifyExecutingVersion returns what verified when workflow is the run of a version
+// whose publication verifies right now, else nil. It is asked only for a workflow that
+// contains a script step: a workflow without one needs no Publication. Nothing is
+// cached: a passkey removed during a run does not stop that run, but the next start is
+// refused. It is nil when the caller named no version, the workflow is not the named
+// version's definition, or the verifier refuses. owner is the tenant that holds the
+// version when it is not the execution's tenant; the verifier reads it through
+// PublicationTenant. A version named ScriptRunWorkflowName(...) is verified only by the
+// script-run verifier (verifyScriptRun); every other version by its stored Publication.
+func (e *Engine) verifyExecutingVersion(ctx context.Context, workflow Workflow, vw *VersionedWorkflow, owner string) *verifiedContent {
 	// The Publication covers the stored version, so it speaks for this run only if
 	// the run is that version's definition.
-	if vw.Name != workflow.Name || !reflect.DeepEqual(vw.Steps, workflow.Steps) {
-		return false
+	if vw == nil || vw.Name != workflow.Name || !reflect.DeepEqual(vw.Steps, workflow.Steps) {
+		return nil
 	}
 	verifyCtx := ctx
 	if owner != "" {
 		verifyCtx = context.WithValue(ctx, publicationTenantKey{}, owner)
 	}
-	if err := e.publicationVerifier(verifyCtx, vw); err != nil {
-		e.logger.WarnCtx(ctx, "Workflow publication did not verify; script steps will be refused",
-			"operation", "workflow_publication_verify",
-			"workflow", logging.SanitizeLogValue(workflow.Name),
-			"error", logging.SanitizeLogValue(err.Error()))
-		return false
+	if strings.HasPrefix(vw.Name, ScriptRunWorkflowPrefix) {
+		return e.verifyScriptRun(ctx, verifyCtx, workflow, vw)
 	}
-	return true
-}
-
-// publishedScripts returns a copy of the script bindings of version's Publication when
-// that Publication verified at start, else nil.
-func publishedScripts(verified bool, version *VersionedWorkflow) []ScriptBinding {
-	if !verified || version == nil || version.Publication == nil {
+	if e.publicationVerifier == nil {
 		return nil
 	}
-	return slices.Clone(version.Publication.ScriptBindings)
+	if err := e.publicationVerifier(verifyCtx, vw); err != nil {
+		e.logPublicationRefused(ctx, workflow.Name, err)
+		return nil
+	}
+	v := &verifiedContent{version: vw.SemanticVersion.String()}
+	if vw.Publication != nil {
+		v.scripts = slices.Clone(vw.Publication.ScriptBindings)
+	}
+	if h, err := CanonicalWorkflowHash(vw); err == nil {
+		v.contentHash = h
+	} else {
+		v.version = ""
+	}
+	return v
 }
 
-// publishedContent returns the canonical content hash and the version of the stored
-// version whose Publication verified at start, or empty strings.
-func publishedContent(verified bool, version *VersionedWorkflow) (hash, semver string) {
-	if !verified || version == nil {
-		return "", ""
+// verifyScriptRun verifies the one-step workflow of a library script version through
+// the script-run verifier: the version adds nothing to the script version, so its
+// publication is the person's tapped publish or approval of the script version. The
+// run's inputs must be the version's too (they are what the step reads), and the
+// verifier's content hash must be vw's own.
+func (e *Engine) verifyScriptRun(ctx, verifyCtx context.Context, workflow Workflow, vw *VersionedWorkflow) *verifiedContent {
+	if e.scriptRunVerifier == nil || !reflect.DeepEqual(vw.Inputs, workflow.Inputs) {
+		return nil
 	}
-	h, err := CanonicalWorkflowHash(version)
+	pub, err := e.scriptRunVerifier(verifyCtx, vw)
+	if err == nil && pub == nil {
+		err = errors.New("the script-run verifier returned no publication")
+	}
 	if err != nil {
-		return "", ""
+		e.logPublicationRefused(ctx, workflow.Name, err)
+		return nil
 	}
-	return h, version.SemanticVersion.String()
+	hash, err := CanonicalWorkflowHash(vw)
+	if err != nil || hash != pub.ContentHash {
+		e.logPublicationRefused(ctx, workflow.Name, errors.New("the workflow is not the one-step workflow of the script version"))
+		return nil
+	}
+	return &verifiedContent{scripts: slices.Clone(pub.Bindings), contentHash: hash, version: vw.SemanticVersion.String()}
+}
+
+// publishedScripts are the bindings that verified; nil for no verification.
+func (v *verifiedContent) publishedScripts() []ScriptBinding {
+	if v == nil {
+		return nil
+	}
+	return v.scripts
+}
+
+// publishedContentHash is the content hash that verified; "" for no verification.
+func (v *verifiedContent) publishedContentHash() string {
+	if v == nil {
+		return ""
+	}
+	return v.contentHash
+}
+
+// publishedVersion is the version that verified; "" for no verification.
+func (v *verifiedContent) publishedVersion() string {
+	if v == nil {
+		return ""
+	}
+	return v.version
+}
+
+// logPublicationRefused logs a start whose publication did not verify.
+func (e *Engine) logPublicationRefused(ctx context.Context, name string, err error) {
+	e.logger.WarnCtx(ctx, "Workflow publication did not verify; script steps will be refused",
+		"operation", "workflow_publication_verify",
+		"workflow", logging.SanitizeLogValue(name),
+		"error", logging.SanitizeLogValue(err.Error()))
 }
 
 // admitWorkflow runs the checks a workflow must pass before an execution starts and
-// returns whether its Publication verified and its resolved inputs. version and owner
-// are the stored version the caller named and the tenant that owns it.
-func (e *Engine) admitWorkflow(ctx context.Context, workflow Workflow, variables map[string]interface{}, restricted *RestrictedRun, version *VersionedWorkflow, owner string) (bool, map[string]interface{}, error) {
+// returns what verified (nil when no publication was verified) and its resolved
+// inputs. version and owner are the stored version the caller named and the tenant
+// that owns it.
+func (e *Engine) admitWorkflow(ctx context.Context, workflow Workflow, variables map[string]interface{}, restricted *RestrictedRun, version *VersionedWorkflow, owner string) (*verifiedContent, map[string]interface{}, error) {
 	// A script step runs only in a restricted execution or from a version a human
 	// published. Refuse before anything starts so nothing is queued;
 	// executeScriptStep checks again for steps reached through a path this walk
 	// cannot see.
-	publicationVerified := false
+	var verified *verifiedContent
 	if restricted == nil && containsScriptStep(workflow.Steps) {
-		publicationVerified = e.verifyExecutingVersion(ctx, workflow, version, owner)
-		if !publicationVerified {
-			return false, nil, ErrScriptStepNotRestricted
+		verified = e.verifyExecutingVersion(ctx, workflow, version, owner)
+		if verified == nil {
+			return nil, nil, ErrScriptStepNotRestricted
 		}
 	}
 
@@ -487,7 +570,7 @@ func (e *Engine) admitWorkflow(ctx context.Context, workflow Workflow, variables
 	// restricted run, so there is no restricted execution without validation.
 	if restricted != nil {
 		if err := e.validateRestrictedWorkflow(ctx, workflow); err != nil {
-			return false, nil, err
+			return nil, nil, err
 		}
 	}
 
@@ -497,14 +580,14 @@ func (e *Engine) admitWorkflow(ctx context.Context, workflow Workflow, variables
 	// error is recorded and returned alongside the *InputsError.
 	resolvedInputs, inputErr := workflow.ResolveInputs(variables)
 	if inputErr != nil {
-		return false, nil, inputErr
+		return nil, nil, inputErr
 	}
 	// A script step that reads run inputs (a script's one-step workflow) takes
 	// literal values only, and only for the parameters its script version declares.
 	if inputErr = CheckRunInputs(workflow, resolvedInputs); inputErr != nil {
-		return false, nil, inputErr
+		return nil, nil, inputErr
 	}
-	return publicationVerified, resolvedInputs, nil
+	return verified, resolvedInputs, nil
 }
 
 func (e *Engine) startWorkflow(ctx context.Context, workflow Workflow, variables map[string]interface{}, restricted *RestrictedRun, opts RestrictedOptions) (*WorkflowExecution, error) {
@@ -528,10 +611,10 @@ func (e *Engine) startWorkflow(ctx context.Context, workflow Workflow, variables
 	// The Publication is verified in the owner the caller named for the version, and
 	// the definition is read from the record's owner: one value, or no start.
 	err := checkVersionOwner(tenantID, version, owner, record)
-	var publicationVerified bool
+	var verified *verifiedContent
 	var grant *stepGrant
 	if err == nil {
-		publicationVerified, variables, err = e.admitWorkflow(ctx, workflow, variables, restricted, version, owner)
+		verified, variables, err = e.admitWorkflow(ctx, workflow, variables, restricted, version, owner)
 	}
 	if err == nil {
 		grant, err = e.admitStepPermissions(ctx, workflow, version, owner, permsVersion, tenantID)
@@ -548,7 +631,6 @@ func (e *Engine) startWorkflow(ctx context.Context, workflow Workflow, variables
 	AssignStepIDs(workflow.Steps)
 
 	executionID := generateExecutionID()
-	publishedHash, publishedVersion := publishedContent(publicationVerified, version)
 
 	// Create execution context with timeout if specified
 	var execCtx context.Context
@@ -580,10 +662,10 @@ func (e *Engine) startWorkflow(ctx context.Context, workflow Workflow, variables
 		WorkflowName:         workflow.Name,
 		TenantID:             tenantID,
 		Restricted:           restricted,
-		PublicationVerified:  publicationVerified,
-		PublishedScripts:     publishedScripts(publicationVerified, version),
-		PublishedContentHash: publishedHash,
-		PublishedVersion:     publishedVersion,
+		PublicationVerified:  verified != nil,
+		PublishedScripts:     verified.publishedScripts(),
+		PublishedContentHash: verified.publishedContentHash(),
+		PublishedVersion:     verified.publishedVersion(),
 		RunInputs:            RunInputSnapshot(workflow, variables),
 		stepPerms:            grant,
 		Record:               record,

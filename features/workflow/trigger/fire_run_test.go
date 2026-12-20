@@ -130,7 +130,7 @@ func TestFirer_GrantTriggerWithoutStarterIsRefused(t *testing.T) {
 func TestWithoutRunInputs(t *testing.T) {
 	v, err := script.ParseVersion("1.0.0")
 	require.NoError(t, err)
-	vw, err := workflow.BuildScriptRunWorkflow(&script.VersionedScript{Metadata: &script.ScriptMetadata{
+	vw, err := workflow.BuildScriptRunWorkflow("msp-a", &script.VersionedScript{Metadata: &script.ScriptMetadata{
 		ID: "probe", Version: v, Parameters: []script.ScriptParameter{{Name: "zone", Type: "string"}},
 	}})
 	require.NoError(t, err)

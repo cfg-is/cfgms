@@ -359,6 +359,9 @@ func validateInheritedLookup(configStore cfgconfig.ConfigStore, chain []string, 
 // resolveLatestInTenant looks up the latest version of the workflow in a single
 // tenant. held reports whether the tenant holds any version of the name.
 func resolveLatestInTenant(ctx context.Context, configStore cfgconfig.ConfigStore, tenantID, name string) (*VersionedWorkflow, string, bool, error) {
+	if IsScriptRunName(name) {
+		return nil, "", false, nil
+	}
 	store := NewWorkflowStore(configStore, tenantID)
 	versions, err := store.ListWorkflowVersions(ctx, name)
 	if err != nil || len(versions) == 0 {
@@ -380,6 +383,9 @@ func resolveLatestInTenant(ctx context.Context, configStore cfgconfig.ConfigStor
 // (workflow or error) is final and the caller must not fall through to an
 // ancestor.
 func resolveInTenant(ctx context.Context, configStore cfgconfig.ConfigStore, tenantID, name string, sv SemanticVersion) (*VersionedWorkflow, string, bool, error) {
+	if IsScriptRunName(name) {
+		return nil, "", false, nil
+	}
 	store := NewWorkflowStore(configStore, tenantID)
 	versions, err := store.ListWorkflowVersions(ctx, name)
 	if err != nil {

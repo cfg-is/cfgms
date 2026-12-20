@@ -168,6 +168,9 @@ func (ws *WorkflowStore) ListWorkflows(ctx context.Context) ([]*VersionedWorkflo
 		if err := yaml.Unmarshal(entry.Data, &workflow); err != nil {
 			continue // Skip invalid entries
 		}
+		if IsScriptRunName(workflow.Name) {
+			continue // a stored script-run copy is never listed (derived from the script library)
+		}
 
 		existing, exists := workflowMap[workflow.Name]
 		if !exists || workflow.SemanticVersion.Compare(existing.SemanticVersion) > 0 {

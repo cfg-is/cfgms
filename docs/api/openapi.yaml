@@ -791,7 +791,13 @@ paths:
         parameter is refused. Unknown fields and trailing data are refused; the
         body is limited to 8 MiB and the content to 1 MiB. The controller
         computes the content hash. A signature is verified against its own
-        public_key only; trust in the key is not checked at publish. The audit
+        public_key only; trust in the key is not checked at publish. A publish by a
+        person (an account-bound session) also writes a publication record (the
+        person, tenant, script id, version and approval hash) after the event and
+        the version store, also on an identical re-publish; it lets the version run
+        now while the publisher still holds script:publish in the tenant. If it
+        cannot be written the answer is 500 PUBLISH_INCOMPLETE; without the store
+        that keeps it the route answers 503 and stores nothing. The audit
         event script.publish (high, result success) is stored before the
         version; if it cannot be stored nothing is stored (follow-up events are
         best effort; the library is the record of whether a version exists). A follow-up script.publish
@@ -913,7 +919,13 @@ paths:
         parameter is refused. Unknown fields and trailing data are refused; the
         body is limited to 8 MiB and the content to 1 MiB. The controller
         computes the content hash. A signature is verified against its own
-        public_key only; trust in the key is not checked at publish. The audit
+        public_key only; trust in the key is not checked at publish. A publish by a
+        person (an account-bound session) also writes a publication record (the
+        person, tenant, script id, version and approval hash) after the event and
+        the version store, also on an identical re-publish; it lets the version run
+        now while the publisher still holds script:publish in the tenant. If it
+        cannot be written the answer is 500 PUBLISH_INCOMPLETE; without the store
+        that keeps it the route answers 503 and stores nothing. The audit
         event script.publish (high, result success) is stored before the
         version; if it cannot be stored nothing is stored (follow-up events are
         best effort; the library is the record of whether a version exists). A follow-up script.publish
@@ -1208,19 +1220,30 @@ paths:
         schema:
           type: string
     get:
-      summary: State of a script version's one-step workflow
+      summary: Whether a script version runs now
       description: >-
-        Run now of a library script is a trigger of its published one-step workflow
-        script-run-<id>, version = the script version, whose one script step reads the
-        run inputs targets and param_<name>. Requires workflow:read and script:admin
-        (the script library read permission); no tap. The tenant is resolved as on the workflow read routes. state
-        is missing, saved, published, stale (the script version changed since the
-        workflow version was built or published) or foreign (an ancestor holds the
-        name; it is not named). may_publish is whether the caller may publish
-        in the tenant now.
+        Run now of a library script is one request, POST
+        /workflows/script-run-<id>/execute with version = the exact script version;
+        script-run-<id> names the one-step workflow the script version builds,
+        whose one script step reads the run inputs targets and param_<name>. It is
+        never saved or published; it runs only while a person published the script
+        version with a tap (the publisher, or a person who approved it with a tap,
+        still exists, is enabled and holds script:publish or content-approval:approve
+        in the tenant whose library holds the script). Requires workflow:read and
+        script:admin (the script library read permission); no tap. The tenant is
+        resolved as on the workflow read routes; the script is read from its library
+        chain, inherited scripts included. Every tenant of the chain whose own library
+        holds the id is a holder; origin names the one meant, and without it more than
+        one holder (or, in a targeted request, a single holder that is the target or
+        below the caller) is 409 WORKFLOW_NAME_AMBIGUOUS. state is published or
+        unpublished. content_hash binds the holder tenant and the script content; send
+        it with the execute request.
       operationId: getScriptRunWorkflow
       tags:
         - Scripts
+      parameters:
+        - $ref: '#/components/parameters/workflowTargetTenant'
+        - $ref: '#/components/parameters/workflowOrigin'
       responses:
         '200':
           description: The state
@@ -1234,41 +1257,10 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '404':
           description: SCRIPT_NOT_FOUND, or TENANT_NOT_FOUND for a tenant the caller may not act in
+        '409':
+          description: WORKFLOW_NAME_AMBIGUOUS (with holders, nearest first); more than one library holds the script
         '422':
           description: SCRIPT_NOT_RUNNABLE; a parameter name cannot name a run input
-        '503':
-          description: WORKFLOW_UNAVAILABLE or SERVICE_UNAVAILABLE
-    post:
-      summary: Save a script version's one-step workflow
-      description: >-
-        Requires workflow:write: strong assurance and a presence tap for a human
-        session. Saves the workflow version built from the script version in the
-        caller's own tenant and answers the state. A version already saved with the
-        same content is kept, its Publication included; a missing or stale one is
-        written and must be published again (the workflow publish ceremony). Saving
-        never publishes.
-      operationId: saveScriptRunWorkflow
-      tags:
-        - Scripts
-      responses:
-        '200':
-          description: The state after the save
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ScriptRunWorkflowEnvelope'
-        '400':
-          description: INVALID_SCRIPT_VERSION
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '403':
-          description: FORBIDDEN (a descendant named with ?tenant=), or the permission, assurance or tap is not met
-        '404':
-          description: SCRIPT_NOT_FOUND
-        '409':
-          description: RUN_WORKFLOW_FOREIGN; an ancestor holds the workflow name
-        '422':
-          description: SCRIPT_NOT_RUNNABLE
         '503':
           description: WORKFLOW_UNAVAILABLE or SERVICE_UNAVAILABLE
 
@@ -1525,6 +1517,9 @@ paths:
         the version and is part of the version's content hash. A definition that
         references a workflow by workflow_path, or a script step whose config sets
         generate_api_key or api_key_ttl, is refused with 400.
+        A name with the reserved prefix script-run- is refused with 409
+        SCRIPT_RUN_WORKFLOW_RESERVED, whatever the content (also on PUT and the publish
+        ceremony): run now of a library script builds that workflow from the script.
       operationId: createWorkflow
       tags:
         - Workflows
@@ -1698,7 +1693,19 @@ paths:
                     is the version the name resolves to and it carries a Publication
                     (INVALID_VERSION 400, VERSION_NOT_FOUND 404, VERSION_NOT_LATEST or
                     VERSION_NOT_PUBLISHED 409; nothing starts). An input or variable named
-                    run_id is refused with 400 for every workflow.
+                    run_id is refused with 400 for every workflow. For a script-run-<id> name the
+                    version is required and is the exact script version (it need not be the
+                    latest): the one-step workflow is built from that script version in the
+                    run tenant's library chain, never read from the workflow store, and runs
+                    only while a person published it with a tap (INVALID_VERSION 400,
+                    VERSION_NOT_FOUND 404, SCRIPT_NOT_RUNNABLE 422, VERSION_NOT_PUBLISHED 409,
+                    WORKFLOW_NAME_AMBIGUOUS 409 when more than one library holds the script).
+                content_hash:
+                  type: string
+                  description: >-
+                    The canonical content hash the client read. When set the run starts only
+                    if the version the name resolves to has that hash (CONTENT_HASH_MISMATCH
+                    409; nothing starts).
       responses:
         '202':
           description: Run started
@@ -1730,7 +1737,7 @@ paths:
         '404':
           description: Unknown workflow, TENANT_NOT_FOUND for a tenant the caller may not act in, or VERSION_NOT_FOUND for a named version the owner does not hold
         '409':
-          description: WORKFLOW_NAME_AMBIGUOUS (with holders), SHARED_VERSION_NOT_VERIFIED, WORKFLOW_NOT_SHAREABLE (a shared version that calls other workflows), VERSION_NOT_LATEST or VERSION_NOT_PUBLISHED (a named version that is not the latest, or carries no Publication). The body is {"error", "code"}; nothing started.
+          description: WORKFLOW_NAME_AMBIGUOUS (with holders), CONTENT_HASH_MISMATCH, SHARED_VERSION_NOT_VERIFIED, WORKFLOW_NOT_SHAREABLE (a shared version that calls other workflows), VERSION_NOT_LATEST or VERSION_NOT_PUBLISHED (a named version that is not the latest, or carries no Publication). The body is {"error", "code"}; nothing started.
         '500':
           description: The engine could not start the run
         '503':
@@ -4278,6 +4285,7 @@ paths:
         canonical content hash, script bindings, nonce and expiry). Requires workflow:publish at strong assurance, a
         cookie-authenticated web session and a registered passkey. The signer must
         hold workflow:publish in the workflow's tenant.
+        A workflow named script-run-<id> is refused with 409 SCRIPT_RUN_WORKFLOW_RESERVED.
       operationId: beginWorkflowPublish
       tags:
         - Workflows
@@ -4407,7 +4415,8 @@ paths:
         assurance with a presence tap; an API key is refused. The version must be
         stored in the caller's tenant and its publication must verify there now.
         Audit action workflow.share under the owner tenant, recorded before the
-        share record is written.
+        share record is written. A workflow named script-run-<id> is refused with 409
+        SCRIPT_RUN_WORKFLOW_RESERVED.
       operationId: shareWorkflow
       tags:
         - Workflows
@@ -4549,7 +4558,7 @@ paths:
         '404':
           description: TENANT_NOT_FOUND (a target outside the caller's subtree or unknown), or the caller's tenant does not hold the workflow
         '409':
-          description: FANOUT_UNAVAILABLE (root-scoped caller or a caller in the root tenant), or FANOUT_IN_PROGRESS (a fan-out of the caller's tenant is being started on this node)
+          description: FANOUT_UNAVAILABLE (root-scoped caller or a caller in the root tenant), FANOUT_IN_PROGRESS (a fan-out of the caller's tenant is being started on this node), or SCRIPT_RUN_WORKFLOW_RESERVED (a script-run-<id> name)
         '413':
           description: The body is larger than 256 KiB
         '503':
@@ -5349,11 +5358,10 @@ components:
           properties:
             state:
               type: string
-              enum: [missing, saved, published, stale, foreign]
+              enum: [published, unpublished]
             workflow_id: {type: string, description: 'script-run-<script id>'}
             workflow_version: {type: string, description: The script version}
-            content_hash: {type: string, description: Canonical hash of the workflow version built from the script version now}
-            may_publish: {type: boolean}
+            content_hash: {type: string, description: Canonical hash of the one-step workflow the script version builds; it binds the holder tenant and the script content}
     ScriptVersionPermissionsEnvelope:
       type: object
       properties:

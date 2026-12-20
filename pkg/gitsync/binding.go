@@ -66,8 +66,11 @@ type ScopeBinding struct {
 
 // reservedNamespacePrefixes are config namespaces that only a controller route
 // writes: a binding may not sync into them. "content-permissions-" holds the
-// permission lists a person sets on a library content version.
-var reservedNamespacePrefixes = []string{"content-permissions-"}
+// permission lists a person sets on a library content version; "content-publication"
+// holds the record of a person's tapped publish of a script version, which is what
+// lets that version run now; "content-approval" holds content approvals and
+// "content-library-mode" the approval mode of each content library.
+var reservedNamespacePrefixes = []string{"content-permissions-", "content-publication", "content-approval", "content-library-mode"}
 
 // key returns a unique string identifier for this binding.
 func (b ScopeBinding) key() string {
@@ -82,8 +85,9 @@ func (b ScopeBinding) validate() error {
 	if b.Namespace == "" {
 		return fmt.Errorf("gitsync: ScopeBinding has empty Namespace")
 	}
+	ns := strings.ToLower(b.Namespace)
 	for _, prefix := range reservedNamespacePrefixes {
-		if strings.HasPrefix(b.Namespace, prefix) {
+		if strings.HasPrefix(ns, prefix) {
 			return ErrReservedNamespace
 		}
 	}

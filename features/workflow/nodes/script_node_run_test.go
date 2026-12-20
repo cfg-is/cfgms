@@ -4,7 +4,10 @@ package nodes
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,7 +24,7 @@ import (
 )
 
 // Run now of a library script (Epic #6900): the script's one-step workflow, built
-// from the script version and published, runs through the real engine; its script
+// from a script version a person published, runs through the real engine; its script
 // step reads the targets and parameter values from the run inputs and starts a
 // script run through the same function a direct run uses (controllerrun.StartScriptStep),
 // over a real run store and the real queue.
@@ -33,12 +36,17 @@ type runStepFixture struct {
 	publisher *testPublisher
 	runs      *controllerrun.Manager
 	engine    *workflow.Engine
+	// published is whether a person published the script version with a tap: the
+	// controller's decision (api.Server.scriptVersionPublished, tested with real
+	// accounts in the api package) that the engine's script-run verifier reports.
+	published atomic.Bool
 }
 
 func newRunStepFixture(t *testing.T, wireRuns bool) *runStepFixture {
 	t.Helper()
 	f := &runStepFixture{restrictedFixture: newRestrictedFixture(t), publisher: newTestPublisher(t)}
 	f.publisher.library = f.repo
+	f.published.Store(true)
 	db, err := sqlitefile.Open(filepath.Join(t.TempDir(), "runs.db"))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
@@ -57,20 +65,49 @@ func newRunStepFixture(t *testing.T, wireRuns bool) *runStepFixture {
 		e.SetRunManager(f.runs)
 	}
 	f.engine = workflow.NewEngine(nil, logging.NewNoopLogger(), nil, nil, nil, nil, nil,
-		workflow.WithScriptStepExecutor(e), workflow.WithPublicationVerifier(f.publisher.verifier()))
+		workflow.WithScriptStepExecutor(e), workflow.WithPublicationVerifier(f.publisher.verifier()),
+		workflow.WithScriptRunVerifier(f.scriptRunVerifier))
 	t.Cleanup(f.engine.Shutdown)
 	return f
 }
 
+// scriptRunVerifier is the engine's script-run verifier as the controller wires it
+// (api.Server.VerifyScriptRunWorkflow): it reads the script version the workflow name
+// and version name from the owner tenant's real library, builds its one-step
+// workflow and binds the version's approval hash, while a person published it.
+func (f *runStepFixture) scriptRunVerifier(ctx context.Context, vw *workflow.VersionedWorkflow) (*workflow.ScriptRunPublication, error) {
+	if !f.published.Load() {
+		return nil, errors.New("the script version is not published")
+	}
+	owner := workflow.PublicationTenant(ctx)
+	lib, err := f.repo.ForTenant(owner)
+	if err != nil {
+		return nil, err
+	}
+	vs, err := lib.Get(strings.TrimPrefix(vw.Name, workflow.ScriptRunWorkflowPrefix), vw.Version)
+	if err != nil {
+		return nil, err
+	}
+	built, err := workflow.BuildScriptRunWorkflow(owner, vs)
+	if err != nil {
+		return nil, err
+	}
+	hash, err := workflow.CanonicalWorkflowHash(built)
+	if err != nil {
+		return nil, err
+	}
+	return &workflow.ScriptRunPublication{ContentHash: hash, Bindings: []workflow.ScriptBinding{{
+		ScriptID: vs.Metadata.ID, ScriptVersion: vs.Metadata.Version.String(), ApprovalHash: script.ScriptApprovalHash(owner, vs)}}}, nil
+}
+
 // publishedRunWorkflow stores the script with a DNA-bound and a plain parameter and
-// returns its one-step workflow, published.
+// returns its one-step workflow; the fixture reports the script version published.
 func (f *runStepFixture) publishedRunWorkflow(t *testing.T) *workflow.VersionedWorkflow {
 	t.Helper()
 	vs := f.put(t, rsRunTenant, "inventory", "echo ok\n", siteParam(true),
 		script.ScriptParameter{Name: "zone", Type: "string", Required: true})
-	vw, err := workflow.BuildScriptRunWorkflow(vs)
+	vw, err := workflow.BuildScriptRunWorkflow(rsRunTenant, vs)
 	require.NoError(t, err)
-	f.publisher.publish(t, rsRunTenant, vw)
 	return vw
 }
 
@@ -184,27 +221,28 @@ func TestRunStep_RefusedWithoutARunManager(t *testing.T) {
 
 func TestRunStep_UnpublishedVersionNeverStarts(t *testing.T) {
 	f := newRunStepFixture(t, true)
+	f.published.Store(false)
 	vs := f.put(t, rsRunTenant, "inventory", "echo ok\n")
-	vw, err := workflow.BuildScriptRunWorkflow(vs)
+	vw, err := workflow.BuildScriptRunWorkflow(rsRunTenant, vs)
 	require.NoError(t, err)
 	_, err = f.start(vw, map[string]interface{}{"targets": "all"})
 	assert.ErrorIs(t, err, workflow.ErrScriptStepNotRestricted)
 	f.assertNothingStarted(t)
 }
 
-// A run step never takes devices or parameters from its content, and a restricted
-// (grant) execution refuses its run-input keys.
+// A run step never takes devices or parameters from its content: content that adds
+// devices to the step is not what the script version builds, so the run never starts
+// (a stored Publication over it does not help); a restricted (grant) execution
+// refuses its run-input keys.
 func TestRunStep_ContentCarriesNoTargetsOrParameters(t *testing.T) {
 	f := newRunStepFixture(t, true)
 	vs := f.put(t, rsRunTenant, "inventory", "echo ok\n")
-	vw, err := workflow.BuildScriptRunWorkflow(vs)
+	vw, err := workflow.BuildScriptRunWorkflow(rsRunTenant, vs)
 	require.NoError(t, err)
 	vw.Steps[0].Config["devices"] = []interface{}{paramDeviceA}
 	f.publisher.publish(t, rsRunTenant, vw)
-	exec, err := f.start(vw, map[string]interface{}{"targets": "all"})
-	require.NoError(t, err)
-	waitExecution(t, exec)
-	assert.Equal(t, workflow.StatusFailed, exec.GetStatus())
+	_, err = f.start(vw, map[string]interface{}{"targets": "all"})
+	assert.ErrorIs(t, err, workflow.ErrScriptStepNotRestricted)
 	f.assertNothingStarted(t)
 
 	assert.Error(t, validateRestrictedStepConfig(map[string]interface{}{"script_id": "x", "target_input": "targets"}))
@@ -224,7 +262,9 @@ func (f *runStepFixture) runStepNode(t *testing.T, vw *workflow.VersionedWorkflo
 	n.SetExecutionQueue(f.queue)
 	n.SetFleetQuery(fleet.NewMemoryQuery(&testStewardProvider{stewards: stewards}))
 	n.SetTenantID(rsRunTenant)
-	n.SetPublishedFrom("", vw.Publication.ScriptBindings)
+	bindings, err := workflow.ResolveScriptBindings(rsRunTenant, vw, f.repo)
+	require.NoError(t, err)
+	n.SetPublishedFrom("", bindings)
 	n.runs, n.runInputs = f.runs, snapshot
 	n.origin = runStepOrigin{executionID: "exec-1", workflowName: vw.Name, startedBy: "alice"}
 	return n
@@ -379,7 +419,7 @@ func TestRunStepOperatorPrincipal_OnlyForTheScriptsOwnRunWorkflow(t *testing.T) 
 	node := func(name, recordVersion, publishedHash string) *ScriptNode {
 		return &ScriptNode{
 			config:    &ScriptStepConfig{ScriptID: "inventory"},
-			runOrigin: person,
+			runOrigin: person, libraryTenant: rsRunTenant,
 			origin: runStepOrigin{workflowName: name, recordVersion: recordVersion,
 				publishedHash: publishedHash, publishedVersion: "1.0.0", startedByKind: workflow.RunInitiatorUser},
 		}
@@ -392,11 +432,15 @@ func TestRunStepOperatorPrincipal_OnlyForTheScriptsOwnRunWorkflow(t *testing.T) 
 	assert.Empty(t, node("script-run-inventory", "", hash).runStepOperatorPrincipal(vs),
 		"a nested run (a parent workflow's call) names no version")
 	assert.Empty(t, node("", "", "").runStepOperatorPrincipal(vs))
+	other := node("script-run-inventory", "1.0.0", hash)
+	other.libraryTenant = "other-client"
+	assert.Empty(t, other.runStepOperatorPrincipal(vs), "the same script read from another tenant's library builds other content")
 }
 
-// A person's run now of a published script-run workflow with no permission list set
-// is marked (the check rests on the admitted version's own content), and the same
-// run of a published version whose definition is not what the script builds is not.
+// A person's run now of a published script version with no permission list set is
+// marked (the check rests on the admitted version's own content). A script-run
+// definition that is not what the script builds never starts, even with a stored
+// Publication over it, so nothing of it is queued or marked.
 func TestRunStep_PrincipalNeedsTheBuiltContentNotAList(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -414,12 +458,17 @@ func TestRunStep_PrincipalNeedsTheBuiltContentNotAList(t *testing.T) {
 			f := newRunStepFixture(t, true)
 			vs := f.put(t, rsRunTenant, "inventory", "echo ok\n", siteParam(true),
 				script.ScriptParameter{Name: "zone", Type: "string", Required: true})
-			vw, err := workflow.BuildScriptRunWorkflow(vs)
+			vw, err := workflow.BuildScriptRunWorkflow(rsRunTenant, vs)
 			require.NoError(t, err)
 			tc.tamper(vw)
 			f.publisher.publish(t, rsRunTenant, vw)
 			origin := business.RunOrigin{Kind: business.RunOriginPerson, ID: "acct-alice", StartedAt: time.Now().UTC()}
 			exec, err := f.startWithOrigin(vw, origin)
+			if !tc.wantMark {
+				require.ErrorIs(t, err, workflow.ErrScriptStepNotRestricted, "content the script does not build never starts")
+				f.assertNothingStarted(t)
+				return
+			}
 			require.NoError(t, err)
 			waitExecution(t, exec)
 			queued := 0

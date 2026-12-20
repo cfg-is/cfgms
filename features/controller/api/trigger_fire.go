@@ -44,26 +44,54 @@ var (
 
 // loadPublishedVersion loads exactly version of name from tenantID's workflow store,
 // verifies its stored Publication now and returns it with its current canonical content
-// hash (the hash the Publication covers, workflow.CanonicalWorkflowHash). It is the one
-// "load version X and verify its Publication" step of both the trigger set-up check
-// (which pins the hash) and the start check (which compares it). An unparsable version
-// or a missing one is errPinnedVersionNotFound; a version without a Publication, whose
-// Publication no longer verifies or whose content cannot be hashed is
-// errPinnedVersionNotVerified.
-func (s *Server) loadPublishedVersion(ctx context.Context, store cfgconfig.ConfigStore, tenantID, name, version string) (*workflow.VersionedWorkflow, string, error) {
+// hash (the hash the Publication covers, workflow.CanonicalWorkflowHash) and the tenant
+// that owns it. It is the one "load version X and verify its Publication" step of both
+// the trigger set-up check (which pins the hash) and the start check (which compares
+// it). An unparsable version or a missing one is errPinnedVersionNotFound; a version
+// without a Publication, whose Publication no longer verifies or whose content cannot be
+// hashed is errPinnedVersionNotVerified. A script-run workflow is never read from the
+// store: it is derived from the script library (loadScriptRunVersion).
+func (s *Server) loadPublishedVersion(ctx context.Context, store cfgconfig.ConfigStore, tenantID, name, version string) (*workflow.VersionedWorkflow, string, string, error) {
+	if scriptID, ok := scriptRunID(name); ok {
+		return s.loadScriptRunVersion(ctx, tenantID, scriptID, version)
+	}
 	sv, err := workflow.ParseSemanticVersion(version)
 	if err != nil || store == nil {
-		return nil, "", errPinnedVersionNotFound
+		return nil, "", "", errPinnedVersionNotFound
 	}
 	vw, err := workflow.NewWorkflowStore(store, tenantID).GetWorkflow(ctx, name, *sv)
 	if err != nil || vw == nil {
-		return nil, "", errPinnedVersionNotFound
+		return nil, "", "", errPinnedVersionNotFound
 	}
 	hash, err := s.publishedContentHash(ctx, tenantID, vw)
 	if err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
-	return vw, hash, nil
+	return vw, hash, tenantID, nil
+}
+
+// loadScriptRunVersion is loadPublishedVersion for the one-step workflow of script
+// scriptID at version (Epic #6900): built from the script version tenantID's library
+// chain holds, published while a person's tapped publish or approval of that script
+// version holds (scriptVersionPublished), owned by the tenant whose library holds the
+// script. A version the chain does not hold, or that cannot run as a workflow, is
+// errPinnedVersionNotFound; one no person published with a tap, or whose publication
+// cannot be decided now, is errPinnedVersionNotVerified.
+func (s *Server) loadScriptRunVersion(ctx context.Context, tenantID, scriptID, version string) (*workflow.VersionedWorkflow, string, string, error) {
+	if !isExactScriptVersion(version) {
+		return nil, "", "", errPinnedVersionNotFound
+	}
+	// A trigger resolves in its own tenant's request: a script id two libraries of its
+	// chain hold is ambiguous, and not found for the trigger.
+	c, err := s.deriveScriptRun(ctx, workflowRunScope{tenant: tenantID, ceiling: tenantID}, scriptID, version)
+	var ambiguous *workflow.AmbiguousWorkflowError
+	switch {
+	case errors.Is(err, errScriptRunNotFound) || errors.Is(err, errScriptRunNotRunnable) || errors.As(err, &ambiguous):
+		return nil, "", "", errPinnedVersionNotFound
+	case err != nil || !c.published:
+		return nil, "", "", errPinnedVersionNotVerified
+	}
+	return c.vw, c.hash, c.owner, nil
 }
 
 // publishedContentHash verifies vw's stored Publication now in owner, the tenant that
@@ -186,12 +214,15 @@ type runContent struct {
 // with the reason, the version and, under a grant, the grant read now and the approval
 // decision of the version.
 type runStartPlan struct {
-	targets  []string
-	dropped  []trigger.FireDroppedTenant
-	version  *workflow.VersionedWorkflow
-	owner    *account
-	grant    *AutomationGrant
-	approval Decision
+	targets []string
+	dropped []trigger.FireDroppedTenant
+	version *workflow.VersionedWorkflow
+	// versionOwner is the tenant that owns version: the trigger's tenant, or for a
+	// script-run workflow the tenant whose library holds the script.
+	versionOwner string
+	owner        *account
+	grant        *AutomationGrant
+	approval     Decision
 }
 
 // authorizeRunStart is the one start check (see the top of this file). The checks run in
@@ -633,10 +664,9 @@ func (s *Server) runStartContent(ctx context.Context, start runStart, plan *runS
 	switch {
 	case start.origin == runOriginTrigger:
 		var refusal *trigger.FireRefusal
-		if vw, refusal = s.triggerContent(ctx, start.trig); refusal != nil {
+		if vw, owner, refusal = s.triggerContent(ctx, start.trig); refusal != nil {
 			return refusal
 		}
-		owner = start.trig.TenantID
 	case start.content.pinnedHash != "":
 		if vw.Publication == nil || vw.Publication.ContentHash != start.content.pinnedHash {
 			return fireRefused(trigger.FireReasonVersionNotVerified)
@@ -650,7 +680,7 @@ func (s *Server) runStartContent(ctx context.Context, start runStart, plan *runS
 			return refusal
 		}
 	}
-	plan.version = vw
+	plan.version, plan.versionOwner = vw, owner
 	return nil
 }
 
@@ -701,6 +731,11 @@ func (s *Server) AuthorizeTriggerFire(ctx context.Context, trig *trigger.Trigger
 		return plan, refusal
 	}
 	plan.Version = rp.version
+	if rp.versionOwner != "" {
+		// A script-run workflow runs from the library that holds its script, which may
+		// be an ancestor's: it is the version's owner, not the trigger's tenant.
+		plan.OwnerTenant = rp.versionOwner
+	}
 	plan.RunNowBy = runNowByOrigin(start.person, trig)
 	plan.CheckedAt = checkedAt
 	if rp.grant != nil {
@@ -1011,26 +1046,27 @@ func (s *Server) accountMayActIn(ctx context.Context, acct *account, permission,
 
 // triggerContent loads and verifies the trigger's pinned version from the trigger's
 // tenant: it exists, its Publication verifies now and its content hash is the one pinned
-// at set-up.
-func (s *Server) triggerContent(ctx context.Context, trig *trigger.Trigger) (*workflow.VersionedWorkflow, *trigger.FireRefusal) {
+// at set-up. It returns the version and the tenant that owns it (the trigger's tenant,
+// or for a script-run workflow the tenant whose library holds the script).
+func (s *Server) triggerContent(ctx context.Context, trig *trigger.Trigger) (*workflow.VersionedWorkflow, string, *trigger.FireRefusal) {
 	s.mu.RLock()
 	h := s.workflowHandler
 	s.mu.RUnlock()
 	if h == nil || h.configStore == nil {
-		return nil, fireRefused(trigger.FireReasonAuthorizationUnavailable)
+		return nil, "", fireRefused(trigger.FireReasonAuthorizationUnavailable)
 	}
-	vw, hash, err := s.loadPublishedVersion(ctx, h.configStore, trig.TenantID, trig.WorkflowName, trig.WorkflowVersion)
+	vw, hash, owner, err := s.loadPublishedVersion(ctx, h.configStore, trig.TenantID, trig.WorkflowName, trig.WorkflowVersion)
 	switch {
 	case errors.Is(err, errPinnedVersionNotVerified):
-		return nil, fireRefused(trigger.FireReasonVersionNotVerified)
+		return nil, "", fireRefused(trigger.FireReasonVersionNotVerified)
 	case err != nil:
-		return nil, fireRefused(trigger.FireReasonVersionNotFound)
+		return nil, "", fireRefused(trigger.FireReasonVersionNotFound)
 	case hash != trig.WorkflowHash:
 		// The version was changed in place since it was pinned (and published again):
 		// it is not the content the owner pinned.
-		return nil, fireRefused(trigger.FireReasonVersionNotVerified)
+		return nil, "", fireRefused(trigger.FireReasonVersionNotVerified)
 	}
-	return vw, nil
+	return vw, owner, nil
 }
 
 // AuditTriggerFire implements trigger.FireAuditor: trigger.fire under the trigger's

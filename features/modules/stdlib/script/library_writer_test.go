@@ -870,11 +870,17 @@ func TestPublish_ResultIsTheRecordReadersSee(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, got, res.Script)
 			assert.Equal(t, ScriptApprovalHash(publishTenant, got), ScriptApprovalHash(publishTenant, res.Script))
+			require.NotNil(t, res.Submitted, "the result carries what this request submitted")
+			assert.Equal(t, in.Content, res.Submitted.Content)
+			assert.Equal(t, ScriptApprovalHash(publishTenant, res.Script), ScriptApprovalHash(publishTenant, res.Submitted),
+				"the submitted version, read as a reader reads it, hashes as the stored one")
 
 			again, err := tenantRepo.Publish(context.Background(), publishTenant, in, PublishOptions{BeforeStore: noAudit})
 			require.NoError(t, err)
 			require.False(t, again.Created)
 			assert.Equal(t, got, again.Script, "an identical re-publish returns the record readers see")
+			require.NotNil(t, again.Submitted)
+			assert.Equal(t, ScriptApprovalHash(publishTenant, again.Script), ScriptApprovalHash(publishTenant, again.Submitted))
 
 			raw, err := decodeStoredScript(rawEntry(t, store, publishTenant, "hello", "1.0.0").Data)
 			require.NoError(t, err)

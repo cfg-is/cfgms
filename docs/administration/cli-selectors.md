@@ -322,7 +322,7 @@ cfg steward process web-01 end --pid 4120 --image notepad.exe --justification "h
 version published after you chose one never runs in its place. Without `--version`
 the command fails before it sends any request.
 
-`run-script` runs the script version's published one-step workflow
+`run-script` runs the one-step workflow of a script version a person published with a tap
 (`script-run-<script id>`; see
 [Running a library script now](workflows.md#running-a-library-script-now)). Its
 `--target` selects stewards inside the run tenant only: a selector that names a

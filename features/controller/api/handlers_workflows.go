@@ -69,13 +69,13 @@ type WorkflowHandler struct {
 	// runStartFn is the one start check of a run (Server.authorizeRunStart), wired from
 	// the Server in SetWorkflowHandler. While unset, no manual run starts (fail closed).
 	runStartFn func(ctx context.Context, start runStart) (*runStartPlan, *trigger.FireRefusal)
-	// scriptRunContentFn checks that a version saved under the reserved name prefix
-	// workflow.ScriptRunWorkflowPrefix is exactly the one-step workflow of the script
-	// version it names (Server.checkScriptRunContent). While unset, every such save is
-	// refused.
-	scriptRunContentFn func(ctx context.Context, tenantID string, vw *workflow.VersionedWorkflow) error
-	fanoutTargetsFn    func(w http.ResponseWriter, r *http.Request, req fanoutTargetRequest) (fanoutTargetSet, fanoutTargetOutcome)
-	fanoutRecheckFn    func(r *http.Request, own, target string) bool
+	// scriptRuns derives the one-step workflow of a library script version
+	// (script-run-<id>, Epic #6900) from the script library; it is never read from the
+	// workflow store (Server, wired in SetWorkflowHandler). While unset, a run of such a
+	// name is refused.
+	scriptRuns      scriptRunDeriver
+	fanoutTargetsFn func(w http.ResponseWriter, r *http.Request, req fanoutTargetRequest) (fanoutTargetSet, fanoutTargetOutcome)
+	fanoutRecheckFn func(r *http.Request, own, target string) bool
 	// fanoutsStarting holds the caller tenants with a fan-out being started in this
 	// process (claimFanoutSlot); it bounds work and holds no data.
 	fanoutsStarting sync.Map
@@ -472,27 +472,24 @@ func (h *WorkflowHandler) refuseUndeclaredRunInputs(w http.ResponseWriter, wf *w
 	return !refused
 }
 
-// SetScriptRunContentCheck wires the check of a version saved under the reserved
-// name prefix of a script's one-step workflow (Server.checkScriptRunContent).
-func (h *WorkflowHandler) SetScriptRunContentCheck(check func(ctx context.Context, tenantID string, vw *workflow.VersionedWorkflow) error) {
-	h.scriptRunContentFn = check
-}
-
 // admitScriptRunContent refuses a save of a workflow named with the reserved prefix
-// workflow.ScriptRunWorkflowPrefix unless its content is exactly the one-step workflow
-// the named script version builds in the tenant (409 SCRIPT_RUN_WORKFLOW_RESERVED). It
-// writes the response and returns false on refusal.
-func (h *WorkflowHandler) admitScriptRunContent(w http.ResponseWriter, r *http.Request, store *workflow.WorkflowStore, vw *workflow.VersionedWorkflow) bool {
+// workflow.ScriptRunWorkflowPrefix (409 SCRIPT_RUN_WORKFLOW_RESERVED): the one-step
+// workflow of a script version is derived from the script library whenever it runs and
+// is never stored. It writes the response and returns false on refusal.
+func (h *WorkflowHandler) admitScriptRunContent(w http.ResponseWriter, _ *http.Request, _ *workflow.WorkflowStore, vw *workflow.VersionedWorkflow) bool {
 	if !strings.HasPrefix(vw.Name, workflow.ScriptRunWorkflowPrefix) {
 		return true
 	}
-	if h.scriptRunContentFn != nil && h.scriptRunContentFn(r.Context(), store.TenantID(), vw) == nil {
-		return true
-	}
-	h.sendJSON(w, http.StatusConflict, map[string]interface{}{
-		"error": "a workflow named " + workflow.ScriptRunWorkflowPrefix + "<script id> holds only the one-step workflow of that script version; save it with POST /api/v1/scripts/{id}/versions/{version}/run-workflow",
-		"code":  "SCRIPT_RUN_WORKFLOW_RESERVED"})
+	h.sendJSON(w, http.StatusConflict, scriptRunReservedBody())
 	return false
+}
+
+// scriptRunReservedBody is the 409 answer to a save or publish of a workflow named with
+// the reserved prefix workflow.ScriptRunWorkflowPrefix.
+func scriptRunReservedBody() map[string]interface{} {
+	return map[string]interface{}{
+		"error": "a workflow named " + workflow.ScriptRunWorkflowPrefix + "<script id> is the one-step workflow of a library script version; it is derived from the script library, never saved or published; run it with POST /api/v1/workflows/" + workflow.ScriptRunWorkflowPrefix + "<script id>/execute",
+		"code":  "SCRIPT_RUN_WORKFLOW_RESERVED"}
 }
 
 // workflowLastExecution is the most recent run of a workflow in the list summary.
@@ -998,6 +995,11 @@ type ExecuteWorkflowRequest struct {
 	// unless it is the version the request resolves (the latest) and it carries a
 	// Publication, so a client runs exactly the published version it checked.
 	Version string `json:"version,omitempty"`
+	// ContentHash, when set, is the canonical content hash of the version the caller read
+	// (for a script-run workflow, the content_hash of GET run-workflow): the run is refused
+	// (409 CONTENT_HASH_MISMATCH) unless the version the request resolves has exactly that
+	// content, so a client never runs content other than what it showed.
+	ContentHash string `json:"content_hash,omitempty"`
 }
 
 // suppliedValues merges the request's variables and inputs into one map; an input
@@ -1045,35 +1047,78 @@ func (h *WorkflowHandler) handleExecuteWorkflow(w http.ResponseWriter, r *http.R
 	if !ok {
 		return
 	}
-	found, err := h.resolveWorkflow(r.Context(), rs, name)
-	if err != nil {
-		h.sendResolveError(w, name, err)
-		return
-	}
-	if !h.admitRunRequest(w, r, found, &req) {
-		return
-	}
-	run := manualRun{scope: rs, vw: found.Workflow, owner: found.OwnerTenant, share: found.Share}
-	if !h.admitSharedRun(w, r, principal, run) {
+	run, ok := h.resolveManualRun(w, r, principal, rs, name, &req)
+	if !ok {
 		return
 	}
 	h.startManualRun(w, r, principal, run, req.suppliedValues())
+}
+
+// resolveManualRun resolves what a manual run of name in rs runs: for a script-run
+// workflow (workflow.ScriptRunWorkflowPrefix) the one-step workflow of the exact script
+// version the request names, derived from the library (resolveScriptRun), never a
+// stored version; for any other name the version resolveWorkflow resolves, admitted
+// (admitRunInputs, admitRequestedVersion, admitSharedRun); a content hash the request
+// names must be the resolved version's (admitContentHash). It writes the refusal and
+// returns false.
+func (h *WorkflowHandler) resolveManualRun(w http.ResponseWriter, r *http.Request, principal *Principal, rs workflowRunScope, name string, req *ExecuteWorkflowRequest) (manualRun, bool) {
+	if !h.admitRunInputs(w, req) {
+		return manualRun{}, false
+	}
+	run, ok := h.resolveManualContent(w, r, principal, rs, name, req)
+	if !ok || !h.admitContentHash(w, run.vw, req.ContentHash) {
+		return manualRun{}, false
+	}
+	return run, true
+}
+
+// resolveManualContent is the content resolveManualRun resolves, admitted. It writes the
+// refusal and returns false.
+func (h *WorkflowHandler) resolveManualContent(w http.ResponseWriter, r *http.Request, principal *Principal, rs workflowRunScope, name string, req *ExecuteWorkflowRequest) (manualRun, bool) {
+	if strings.HasPrefix(name, workflow.ScriptRunWorkflowPrefix) {
+		return h.resolveScriptRun(w, r, rs, name, req.Version)
+	}
+	found, err := h.resolveWorkflow(r.Context(), rs, name)
+	if err != nil {
+		h.sendResolveError(w, name, err)
+		return manualRun{}, false
+	}
+	if !h.admitRequestedVersion(w, r, found, req.Version) {
+		return manualRun{}, false
+	}
+	run := manualRun{scope: rs, vw: found.Workflow, owner: found.OwnerTenant, share: found.Share}
+	return run, h.admitSharedRun(w, r, principal, run)
+}
+
+// admitContentHash refuses a run whose request names a content hash (want != "") other
+// than the canonical content hash of vw, the version it resolved: 409
+// CONTENT_HASH_MISMATCH, nothing starts. It writes the response and returns false.
+func (h *WorkflowHandler) admitContentHash(w http.ResponseWriter, vw *workflow.VersionedWorkflow, want string) bool {
+	if want == "" {
+		return true
+	}
+	if got, err := workflow.CanonicalWorkflowHash(vw); err == nil && got == want {
+		return true
+	}
+	h.sendJSON(w, http.StatusConflict, map[string]interface{}{
+		"error": "the workflow content is not the content the request names; read it again", "code": "CONTENT_HASH_MISMATCH"})
+	return false
 }
 
 // reservedRunInput is the execution variable a run step sets to the run it starts;
 // a caller never supplies it, so a client reading it always reads the step's value.
 const reservedRunInput = "run_id"
 
-// admitRunRequest refuses a request that supplies the reserved run_id as an input or
-// variable (400, as an invalid input), then a version that is not admitted
-// (admitRequestedVersion). It writes the response and returns false on refusal.
-func (h *WorkflowHandler) admitRunRequest(w http.ResponseWriter, r *http.Request, found *workflow.InheritedWorkflow, req *ExecuteWorkflowRequest) bool {
+// admitRunInputs refuses a request that supplies the reserved run_id as an input or
+// variable (400, as an invalid input). It writes the response and returns false on
+// refusal.
+func (h *WorkflowHandler) admitRunInputs(w http.ResponseWriter, req *ExecuteWorkflowRequest) bool {
 	if _, supplied := req.suppliedValues()[reservedRunInput]; supplied {
 		h.sendJSON(w, http.StatusBadRequest, map[string]interface{}{"error": "invalid workflow inputs",
 			"fields": []workflow.InputFieldError{{Field: reservedRunInput, Message: "is reserved"}}})
 		return false
 	}
-	return h.admitRequestedVersion(w, r, found, req.Version)
+	return true
 }
 
 // admitRequestedVersion refuses a run that names an exact version (version != "")

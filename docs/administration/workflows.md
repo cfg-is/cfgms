@@ -331,40 +331,57 @@ or `publish refused at finish (status 409): VERSION_CHANGED: …`.
 
 A library script runs only as a step of a workflow run: the controller has no other route
 that starts one and refuses to queue one from any other path. Running a library script now
-is a trigger of a published one-step workflow: one workflow
-per library script (`script-run-<script id>`), one version per script version, whose one
-script step runs exactly that script version. The devices (`targets`, a selector inside
-the run tenant) and the parameter values (`param_<name>`, literal values of the
-parameters the script version declares) are given with each run; they are never part of
-the workflow. On the controller the flow is:
+is one act with one tap: one request runs the script version's one-step workflow
+(`script-run-<script id>`, numbered as the script version, whose one script step runs
+exactly that script version). The devices (`targets`, a selector inside the run tenant)
+and the parameter values (`param_<name>`, literal values of the parameters the script
+version declares) are given with each run; they are never part of the workflow.
+
+The one-step workflow is never saved or published: it adds nothing to the script version,
+so the controller builds it from the script version whenever it is run. It runs only while
+a person published the script version with a tap: the person who published it
+(`POST /api/v1/scripts/{id}/versions`, `script:publish`, a tap) still exists, is enabled and
+holds `script:publish` in the tenant whose library holds the script, or a person approved
+that version with a tap (`content-approval:approve`, the script approvals of the web
+console) and still holds that permission there. A script version that reached the library
+any other way, such as by git sync, does not run now until a person publishes or approves
+it with a tap, and a version whose content changed under the same id and version does not
+run. A script of an ancestor tenant's library runs now in a child tenant on the
+ancestor person's publish. When more than one library of the run tenant's chain holds the
+script id, the controller does not pick one: it answers `409` `WORKFLOW_NAME_AMBIGUOUS` with
+the holders, and `?origin=<tenant>` names the library meant. The one-step workflow's content
+hash covers the library that holds the script and the script content, so it changes when
+either does. On the controller the flow is:
+
+1. Optionally, `GET /api/v1/scripts/{id}/versions/{version}/run-workflow` shows whether
+   the script version runs now (`published` or `unpublished`). It needs `workflow:read`
+   and `script:admin`.
+2. Run it: `POST /api/v1/workflows/script-run-<id>/execute` with
+   `{"version": "<version>", "inputs": {"targets": "tag:web", "param_zone": "eu"}}`
+   (`workflow:execute`; no `workflow:write` or `workflow:publish`). A person takes a tap; a
+   scoped API key that holds `workflow:execute` runs it with no tap, and its run is never
+   operator-origin. `version` is the exact script version; it need not be the latest. Send
+   the `content_hash` step 1 answered (`cfg` and the web console do): when the content the
+   script version builds has changed since, the run is refused (`409`
+   `CONTENT_HASH_MISMATCH`). A version no person published with a tap is refused (`409`
+   `VERSION_NOT_PUBLISHED`) and nothing starts.
+3. The execution's `run_id` variable names the run; read its status and per-device
+   results with `GET /api/v1/runs/{run_id}` and `GET /api/v1/runs/{run_id}/jobs`, and
+   cancel it with `DELETE /api/v1/runs/{run_id}`. `workflow:read` and `workflow:execute`
+   in the run tenant are enough for these three.
 
 Only a person's run now of a `script-run-<id>` workflow reaches a locked-down (tampered)
 steward: its script runs there, with no controller API answers. A trigger's run now, a
 schedule, an event, a grant and an API key never reach one, and neither does any other
-workflow. A fan-out marks each tenant's commands the same way. A "person" is an
-account-bound principal.
-
-1. `GET /api/v1/scripts/{id}/versions/{version}/run-workflow` shows the state:
-   `missing`, `saved`, `published`, `stale` (the script version changed; save and publish
-   again) or `foreign` (an ancestor tenant holds the name), and whether you may publish.
-   It needs `workflow:read` and `script:admin`.
-2. `POST` on the same path saves the workflow version in your tenant (`workflow:write`,
-   a tap).
-3. A person who holds `workflow:publish` publishes it with the publish ceremony
-   (`cfg workflow publish script-run-<id> <version> --authenticator <name>`).
-4. Set its permission list (`cfg workflow permissions`, a tap). The script's relay
-   gets the items on both this list and the script version's list.
-5. Run it: `POST /api/v1/workflows/script-run-<id>/execute` with
-   `{"version": "<version>", "inputs": {"targets": "tag:web", "param_zone": "eu"}}`
-   (`workflow:execute`, a tap). The execution's `run_id` variable names the run; read
-   its status and per-device results with `GET /api/v1/runs/{run_id}` and
-   `GET /api/v1/runs/{run_id}/jobs`, and cancel it with `DELETE /api/v1/runs/{run_id}`.
-   `workflow:read` and `workflow:execute` in the run tenant are enough for these three.
+workflow. A fan-out never carries a `script-run-<id>` workflow (it is refused), so it has no such commands. A "person" is an
+account-bound principal. The script's relay gets the items on the script version's
+permission list and the script basic set.
 
 A parameter you give no value is filled per device (admin DNA binding,
 then the parameter's `dna_path`, then its default); a value you give, even an empty one,
-wins over all three. The names `script-run-*` (for any other content) and the input
-`run_id` are reserved. A `param_<name>` the script version
+wins over all three. The names `script-run-*` cannot be saved, published, shared or fanned
+out as workflows, a stored version under such a name is never read (it is not found, and a
+workflow step that calls one fails), and the input `run_id` is reserved. A `param_<name>` the script version
 does not declare, or a value holding `{{` or `${`, is refused before the run starts. A
 `targets` selector that names a tenant, matches no device of the run tenant, or names a
 device the run tenant does not hold, fails the run with nothing queued. During a rolling
@@ -372,53 +389,49 @@ upgrade a controller node that predates this step fails the run with nothing que
 
 #### From cfg
 
-`cfg script run-workflow publish <id> --version <version> --authenticator <name>` does
-steps 1 to 4 for one script version: it reads the state, saves the workflow version when
-it is `missing` or `stale` (a tap), publishes it through the publish ceremony unless it
-is already published (a passkey tap; cfg refuses to sign when the ceremony names other
-content than the state read), and, when the script version's permission list holds a
-permission beyond the script basic set, sets the workflow version's list to the script
-version's items (a tap) unless it already holds exactly those. It needs `workflow:read`,
-`workflow:write`, `workflow:publish` and `script:admin`, and it never runs the script.
-A `foreign` name is refused.
-
 `cfg steward run-script --script <id> --version <version> --target <selector>
-[--param name=value ...] [--tenant <tenant>] [--wait]` is step 5. It reads the state
-first; when the workflow is not `published` it runs nothing and prints the
-`cfg script run-workflow publish` command to run (and says when your account may not
-publish). Otherwise it confirms the matched stewards (`--yes` for more than one), runs
+[--param name=value ...] [--tenant <tenant>] [--origin <tenant>] [--wait]` runs one script version now. It
+reads whether the version runs now first; when it is not `published` it runs nothing.
+Otherwise it confirms the matched stewards (`--yes` for more than one), runs
 the workflow at that exact version with `--target` as `targets` and each `--param` as
 `param_<name>` (a tap), waits at most a minute for the execution to name its run, and
 prints the run ID. `cfg steward run-status`, `run-result` and `run-cancel` then read and
 cancel that run as any other; `run-status` also names the workflow execution. `--target`
 selects devices inside the run tenant only; name a child tenant with `--tenant`, never
-in the selector. `--skip-offline` is not available for a library script.
+in the selector. When more than one library of the run tenant's chain holds the script id,
+the read is refused (`409` `WORKFLOW_NAME_AMBIGUOUS`): `cfg` prints the holders and the
+`--origin <tenant>` that picks one, and nothing runs. `--origin` is sent on the read and on
+the run. `--skip-offline` is not available for a library script.
 
 #### From the web UI
 
-The script run panel (Scripts, then a row of the library table) shows the state of the one-step
-workflow of the script version you picked. A person who may publish gets a Publish
-action that does what `cfg script run-workflow publish` does: save (a tap), the
-passkey ceremony, and the permission list when the script version needs one (a tap).
-Run script is enabled only for a published workflow: after you resolve the target
-count, the confirm step shows the script, its version, the workflow version and the
-count; Confirm run runs the workflow (a tap), waits for its run, and shows the run's
+The script run panel (Scripts, then a row of the library table) shows whether the script
+version you picked runs now. Run script is enabled only for a published version: after
+you resolve the target count, the confirm step shows the script, its version and the
+count; Confirm run runs it (a tap), waits for its run, and shows the run's
 status, per-device results and a Cancel run control. Runs a workflow started name the
 workflow in the run list and the run detail. Inline commands (Run command) stay
-outside workflows.
+outside workflows. When more than one library of the chain holds the script, the panel
+lists the holders in a Library select; the one you pick is sent as `?origin=` on the read
+and on the run, and nothing runs until you pick.
 
 #### On a schedule or on an event
 
 A schedule or an event trigger of a library script is a [trigger](#workflow-triggers) of the
-same published one-step workflow, set up through the same trigger create
-(`POST /api/v1/triggers`, a tap, the set-up check that pins the published content). A schedule
-fires on its time. An event trigger can be set up, but no inbound route delivers events to a
-trigger yet (the controller has no webhook listener and no log or SIEM event feed that fires a
-trigger); event delivery is planned separately. The
+same one-step workflow, set up through the same trigger create
+(`POST /api/v1/triggers`, a tap, the set-up check that pins the content the published
+script version builds). A schedule fires on its time. An event trigger can be set up, but no
+inbound route delivers events to a trigger yet (the controller has no webhook listener and no
+log or SIEM event feed that fires a trigger); event delivery is planned separately. The
 trigger pins `script-run-<id>` at the script version and stores the devices and the
 parameter values as its `variables`: `targets` (a selector inside each run tenant) and
 `param_<name>` (literal values). Every fire runs that version with exactly those run
-inputs, in the trigger's tenants (its scope). Set-up refuses (`400 inputs_invalid`) stored inputs the version does not take: no
+inputs, in the trigger's tenants (its scope). Set-up refuses a script version no person published
+with a tap (`version_not_published`), and a fire is refused (`version_not_verified`) once
+that no longer holds (the publisher was disabled or lost `script:publish`) or the content
+the script version builds is no longer the pinned content (its content, or the library that
+holds it, changed). A script id more than one library of the trigger tenant's chain holds is
+refused at set-up and at fire (`version_not_found`). Set-up also refuses (`400 inputs_invalid`) stored inputs the version does not take: no
 `targets`, a `param_<name>` the script version does not declare, or a value that is not a
 literal, and a `targets` selector that names a tenant or does not parse. Only the stored
 variables set the run inputs: when the fire starts the pinned version, an event payload or
@@ -434,7 +447,7 @@ comes from the version's permission list.
 - **cfg:** `cfg workflow trigger create <name> --script <id> --version <version> --target
   <selector> [--param name=value ...] (--cron <expr> [--timezone <zone>] | --webhook-path
   <path>)`. See [cfg workflow trigger](#cfg-workflow-trigger).
-- **Web UI:** in the script run panel, once the one-step workflow is published, Schedule
+- **Web UI:** in the script run panel, once the script version is published, Schedule
   (a name, a cron expression and an optional time zone) or On event (a name, a webhook
   path; set-up only, as no inbound route delivers events yet) creates the trigger with the target selector and parameter values the panel holds
   (a tap). The panel lists the triggers of that workflow, with when they fire, the pinned

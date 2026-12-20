@@ -254,6 +254,13 @@ func (st contentPerms) beyondBasic() []string {
 //   - A workflow script step (req.Step): (script version list ∩ workflow version
 //     list) ∪ the script basic set. A received script version, or a step whose
 //     workflow version names no list or whose list nobody set, has the basic set.
+//   - The step of a script's one-step workflow (Epic #6900): that workflow adds
+//     nothing to the script version, so when the workflow version is
+//     script-run-<id> at the script version, owned by the script's owner, and its
+//     content hash is the one the pinned script version builds
+//     (isScriptRunOf), the workflow side of the intersection is the script
+//     version's own list: script version list ∪ the script basic set. No copy is
+//     stored.
 //   - An entry that is not a workflow step (only an entry stored by a controller
 //     before the one-way-in change: a library script now runs only as a workflow
 //     step, Epic #6900) has no workflow version whose list was checked: the script
@@ -275,6 +282,9 @@ func contentAPIScope(ctx context.Context, store cfgconfig.ConfigStore, req scrip
 		return normalizePerms(sc.basic), nil
 	}
 	wf := req.Workflow
+	if isScriptRunOf(wf, req.ScriptOwner, req.Script) {
+		return sc.effective, nil
+	}
 	wst, err := readContentPerms(ctx, store, contentPermsKindWorkflow, wf.OwnerTenant, wf.ID, wf.Version,
 		WorkflowApprovalHash(wf.OwnerTenant, wf.ID, wf.Version, wf.ContentHash))
 	if err != nil {
@@ -291,6 +301,21 @@ func contentAPIScope(ctx context.Context, store cfgconfig.ConfigStore, req scrip
 		}
 	}
 	return normalizePerms(scope), nil
+}
+
+// isScriptRunOf reports whether wf is the one-step workflow of vs, held in owner's
+// library: named workflow.ScriptRunWorkflowName(vs id), at vs's version, owned by
+// owner, with the canonical content hash workflow.BuildScriptRunWorkflow gives vs.
+func isScriptRunOf(wf *script.ContentScopeWorkflow, owner string, vs *script.VersionedScript) bool {
+	if wf == nil || wf.OwnerTenant != owner || !hasVersion(vs, wf.Version) || wf.ID != workflow.ScriptRunWorkflowName(vs.Metadata.ID) {
+		return false
+	}
+	built, err := workflow.BuildScriptRunWorkflow(owner, vs)
+	if err != nil {
+		return false
+	}
+	hash, err := workflow.CanonicalWorkflowHash(built)
+	return err == nil && hash != "" && hash == wf.ContentHash
 }
 
 // apiScopeReadError marks a damaged list record as script.ErrAPIScopeRecordDamaged.
@@ -768,11 +793,13 @@ func (s *Server) workflowPermsHandler() (*WorkflowHandler, *permsRefusal) {
 }
 
 // workflowPermsRoute reads the workflow id and version of the route. A version that
-// is not a semantic version names no stored version.
+// is not a semantic version names no stored version. A script-run workflow has no stored version
+// and no list of its own (its relay scope is the script version's list): its name names
+// none either.
 func workflowPermsRoute(r *http.Request) (string, workflow.SemanticVersion, *permsRefusal) {
 	id := mux.Vars(r)["id"]
 	sv, err := workflow.ParseSemanticVersion(mux.Vars(r)["version"])
-	if id == "" || err != nil {
+	if id == "" || err != nil || strings.HasPrefix(id, workflow.ScriptRunWorkflowPrefix) {
 		return "", workflow.SemanticVersion{}, refusePermsWorkflowNotFound
 	}
 	return id, *sv, nil

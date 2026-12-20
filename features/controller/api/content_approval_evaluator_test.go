@@ -356,7 +356,7 @@ func TestContentApprovalEvaluator_FailsClosed(t *testing.T) {
 		env := newEvalEnv(t)
 		vs := env.publish(evalMSP, "s1", requestedBody, nil)
 		require.NoError(t, env.cs.StoreConfig(ctx, &cfgconfig.ConfigEntry{
-			Key: modeKey(evalMSP, LibraryKindScript), Data: []byte(`{"mode":"yes"}`), Format: cfgconfig.ConfigFormatJSON, Checksum: "x",
+			Key: modeKey(evalMSP, LibraryKindScript), Data: []byte(`{"mode":"yes"}`), Format: cfgconfig.ConfigFormatJSON, Checksum: "x", Source: contentApprovalSource,
 		}))
 		d, err := env.ev.Evaluate(ctx, evalMSP, vs, evalMSP)
 		require.Error(t, err)

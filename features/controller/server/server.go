@@ -2724,6 +2724,7 @@ func (w *apiWiring) wireWorkflow() error {
 		Fleet:   controllerFleet.NewMemoryQuery(&serverFleetStewardProvider{svc: s.controllerService}),
 
 		VerifyPublication: s.httpServer.VerifyWorkflowPublication,
+		VerifyScriptRun:   s.httpServer.VerifyScriptRunWorkflow,
 		ScriptApprover:    s.httpServer.AutomationScriptApprover(),
 		NotifyChannels:    s.httpServer.NotifyChannelResolver(),
 		RunAudit:          s.auditManager,
@@ -3248,6 +3249,11 @@ type workflowScriptDeps struct {
 	// by tenantID (api.Server.VerifyWorkflowPublication). Without it no script step
 	// runs outside an automation grant.
 	VerifyPublication func(ctx context.Context, tenantID string, vw *workflow.VersionedWorkflow) error
+	// VerifyScriptRun verifies the one-step workflow of a library script version held by
+	// tenantID (api.Server.VerifyScriptRunWorkflow): a person's tapped publish or approval
+	// of the script version, re-checked at each start (Epic #6900). Without it no
+	// script-run workflow runs outside an automation grant.
+	VerifyScriptRun func(ctx context.Context, tenantID string, vw *workflow.VersionedWorkflow) (*workflow.ScriptRunPublication, error)
 	// ScriptApprover is the content-approval approver a script step of a restricted
 	// (grant-started) execution asks before it queues a library script
 	// (api.Server.AutomationScriptApprover). When nil it stays nil on the executor, so
@@ -3314,6 +3320,14 @@ func enginePublicationVerifier(verify func(ctx context.Context, tenantID string,
 	}
 }
 
+// engineScriptRunVerifier adapts the controller's script-run check to the engine's
+// verifier, in workflow.PublicationTenant: the tenant whose library holds the script.
+func engineScriptRunVerifier(verify func(ctx context.Context, tenantID string, vw *workflow.VersionedWorkflow) (*workflow.ScriptRunPublication, error)) workflow.ScriptRunVerifier {
+	return func(ctx context.Context, vw *workflow.VersionedWorkflow) (*workflow.ScriptRunPublication, error) {
+		return verify(ctx, workflow.PublicationTenant(ctx), vw)
+	}
+}
+
 // initializeWorkflowHandler creates the workflow engine, trigger manager, and API handler.
 // Returns nil, nil on failure so the controller starts without workflow support rather than failing.
 // secrets is the controller's central secret store (Issue #2374); it is threaded through
@@ -3372,6 +3386,12 @@ func initializeWorkflowHandler(
 	// version (enginePublicationVerifier).
 	if verify := scriptDeps.VerifyPublication; verify != nil {
 		engineOpts = append(engineOpts, workflow.WithPublicationVerifier(enginePublicationVerifier(verify)))
+	}
+	// The one-step workflow of a library script version (script-run-<id>) is never
+	// published as a workflow: it runs on the strength of a person's tapped publish of
+	// the script version, verified at each start in the tenant that owns the script.
+	if verify := scriptDeps.VerifyScriptRun; verify != nil {
+		engineOpts = append(engineOpts, workflow.WithScriptRunVerifier(engineScriptRunVerifier(verify)))
 	}
 	// A run that carries a run record (manual, fan-out and automation-grant runs) is
 	// audited when it finishes, under its tenant, after its terminal state is stored.

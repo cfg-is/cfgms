@@ -283,6 +283,11 @@ func enterComposedWorkflow(ctx context.Context, execution *WorkflowExecution, na
 // resolver it reads the in-memory registry populated by RegisterWorkflow. On error
 // ctx is returned unchanged.
 func (e *Engine) loadWorkflowByName(ctx context.Context, execution *WorkflowExecution, name string) (Workflow, context.Context, error) {
+	if strings.HasPrefix(name, ScriptRunWorkflowPrefix) {
+		// A script-run workflow is derived from the script library for a run of its own;
+		// a stored version of the name is never read, so none is ever composed.
+		return Workflow{}, ctx, fmt.Errorf("workflow '%s' is the one-step workflow of a library script and cannot be called from another workflow", name)
+	}
 	nestedCtx, err := enterComposedWorkflow(ctx, execution, name)
 	if err != nil {
 		return Workflow{}, ctx, err

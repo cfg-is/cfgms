@@ -18,43 +18,77 @@ import (
 	"github.com/cfgis/cfgms/features/controller/fleet"
 	controllerrun "github.com/cfgis/cfgms/features/controller/run"
 	"github.com/cfgis/cfgms/features/modules/stdlib/script"
+	"github.com/cfgis/cfgms/features/tenant"
 	"github.com/cfgis/cfgms/features/workflow"
+	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
+	"github.com/cfgis/cfgms/pkg/session"
+	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
 )
 
-// Run now of a library script is a trigger of its published one-step workflow (Epic
-// #6900). These tests drive the real routes (each behind its real permission gate)
-// over a real library, workflow store, engine, script step, run manager and queue:
-// build -> save -> publish (the real ceremony, real passkey signatures) -> set the
-// list -> execute with targets and parameters -> the queue holds one entry per
-// device with the pins and resolved parameters -> /runs/{id} and its jobs show the
-// run -> DELETE cancels it.
+// Run now of a published library script is one act and one tap (Epic #6900): a person
+// publishes a script version with a tap (POST /scripts, the publication record), and a
+// tech who holds only workflow:execute runs it now with one request, POST
+// /workflows/script-run-<id>/execute naming the exact script version, the targets and
+// the parameter values. The one-step workflow is derived from the script library; it
+// is never saved or published, and nothing is stored at run time. These tests drive the
+// real routes (each behind its real permission gate) over a real library, approval
+// store, engine (with the controller's script-run verifier), script step, run manager,
+// queue and dispatcher.
 
 const (
-	rwScriptID   = "patch-probe"
-	rwRunsRoute  = "/api/v1/runs/{run_id}"
-	rwJobsRoute  = "/api/v1/runs/{run_id}/jobs"
-	rwRouteState = "/api/v1/scripts/{id}/versions/{version}/run-workflow"
-	rwExecRoute  = "/api/v1/workflows/{id}/execute"
-	rwOtherDev   = "rw-dev-other"
+	rwScriptID    = "patch-probe"
+	rwRunsRoute   = "/api/v1/runs/{run_id}"
+	rwJobsRoute   = "/api/v1/runs/{run_id}/jobs"
+	rwRouteState  = "/api/v1/scripts/{id}/versions/{version}/run-workflow"
+	rwExecRoute   = "/api/v1/workflows/{id}/execute"
+	rwOtherDev    = "rw-dev-other"
+	rwChildDev    = "rw-dev-child"
+	rwChildTenant = "rw-client"
 )
 
 var rwDevices = map[string]string{"rw-dev-a": "site-a", "rw-dev-b": "site-b"}
 
 type runWorkflowFixture struct {
 	*stepScopeChain
-	srv  *Server
-	name string
-	// person may read, write, execute and publish workflows in publishTenant; it is
-	// the fixture's publisher account.
+	srv       *Server
+	name      string
+	approvals *ContentApprovalStore
+	// person is the fixture's publisher account: it publishes scripts (script:publish)
+	// and may read, write, execute and publish workflows in publishTenant.
 	person *Principal
+	// tech is an account of publishTenant that holds workflow:execute and nothing else.
+	tech *Principal
 }
 
 func newRunWorkflowFixture(t *testing.T) *runWorkflowFixture {
 	t.Helper()
 	c := newStepScopeChain(t)
 	srv := c.f.server
-	stewards := []fleet.StewardData{{ID: rwOtherDev, TenantID: "tenant-b", Status: "online", LastHeartbeat: time.Now()}}
+	ctx := context.Background()
+	require.NoError(t, ensureTestRootTenant(ctx, srv.tenantManager))
+	for id, parent := range map[string]string{publishTenant: testRootTenantID} {
+		if _, err := srv.tenantManager.CreateTenant(ctx, &tenant.TenantRequest{ID: id, ParentID: parent}); err != nil {
+			require.ErrorIs(t, err, tenant.ErrTenantExists)
+		}
+	}
+	if _, err := srv.tenantManager.CreateTenant(ctx, &tenant.TenantRequest{ID: rwChildTenant, ParentID: publishTenant}); err != nil {
+		require.ErrorIs(t, err, tenant.ErrTenantExists)
+	}
+	// The assurance resolution reads the path of every tenant a request acts in.
+	srv.SetTenantStore(newTestTenantStoreWithPath(map[string][]string{
+		publishTenant: {testRootTenantID, publishTenant}, rwChildTenant: {testRootTenantID, publishTenant, rwChildTenant}}))
+	approvals, err := NewContentApprovalStore(c.cs)
+	require.NoError(t, err)
+	srv.SetContentApprovalStore(approvals)
+
+	stewards := []fleet.StewardData{
+		{ID: rwOtherDev, TenantID: "tenant-b", Status: "online", LastHeartbeat: time.Now()},
+		{ID: rwChildDev, TenantID: rwChildTenant, Status: "online", LastHeartbeat: time.Now(),
+			DNAAttributes: map[string]string{"network.site_code": "site-child"}},
+		{ID: c.device, TenantID: publishTenant, Status: "online", LastHeartbeat: time.Now(),
+			DNAAttributes: map[string]string{"network.site_code": "site-relay"}},
+	}
 	for id, site := range rwDevices {
 		stewards = append(stewards, fleet.StewardData{ID: id, TenantID: publishTenant, Status: "online", LastHeartbeat: time.Now(),
 			DNAAttributes: map[string]string{"network.site_code": site}})
@@ -64,31 +98,88 @@ func newRunWorkflowFixture(t *testing.T) *runWorkflowFixture {
 	c.steps.SetParamBindingLookup(srv.ScriptParamBindings)
 	h := NewWorkflowHandler(c.engine, c.cs, nil, logging.NewNoopLogger())
 	h.SetRunStartCheck(srv.authorizeRunStart)
-	h.SetScriptRunContentCheck(srv.checkScriptRunContent)
+	h.scriptRuns = srv
 	srv.workflowHandler = h
+	h.SetTargetTenantResolution(srv.selectWorkflowTargetTenant, srv.workflowLibraryChain)
 	c.f.handler = h
 
-	person := wfEditor(testAccountID(t, srv, c.f.username), publishTenant, workflow.PublishPermission, "steward:list", "script:admin")
+	person := wfEditor(testAccountID(t, srv, c.f.username), publishTenant, workflow.PublishPermission, "steward:list",
+		"script:admin", "script:publish")
 	person.AccountBound = true
-	// The start check reads the person's account fresh: it holds workflow:execute too.
-	c.f.mutateAccount(t, func(a *account) { a.Permissions = append(a.Permissions, "workflow:execute") })
-	f := &runWorkflowFixture{stepScopeChain: c, srv: srv, name: workflow.ScriptRunWorkflowName(rwScriptID), person: person}
+	// The publish record and the start check read the account fresh.
+	c.f.mutateAccount(t, func(a *account) {
+		a.Permissions = append(a.Permissions, "workflow:execute", "script:publish", "script:admin")
+	})
+	tech := &Principal{ID: c.origin.ID, Name: "chain-runner", Channel: AuthChannelWebCookie, Assurance: session.AssuranceStrong,
+		TenantID: publishTenant, Permissions: []string{"workflow:execute"}, AccountBound: true}
+	f := &runWorkflowFixture{stepScopeChain: c, srv: srv, name: workflow.ScriptRunWorkflowName(rwScriptID),
+		approvals: approvals, person: person, tech: tech}
 	f.publishScript(t, "1.0.0", "#!/bin/bash\necho probe\n")
 	return f
 }
 
-// publishScript stores version of the script, with a DNA-bound and a plain parameter.
-func (f *runWorkflowFixture) publishScript(t *testing.T, version, content string) {
-	t.Helper()
-	_, err := f.f.library.Publish(context.Background(), publishTenant, script.PublishInput{
-		Metadata: script.PublishMetadata{ID: rwScriptID, Name: "Patch probe", Version: version, Platform: []string{"linux"},
+// rwPublishInput is a version of the fixture's script with a DNA-bound and a plain
+// parameter.
+func rwPublishInput(version, content string) script.PublishInput {
+	return rwPublishInputOf(rwScriptID, version, content)
+}
+
+// rwPublishInputOf is rwPublishInput for script id.
+func rwPublishInputOf(id, version, content string) script.PublishInput {
+	return script.PublishInput{
+		Metadata: script.PublishMetadata{ID: id, Name: "Patch probe", Version: version, Platform: []string{"linux"},
 			Shell: script.ShellBash, Parameters: []script.ScriptParameter{
 				{Name: "site", Type: "string", Required: true, DNAPath: "network.site_code"},
 				{Name: "zone", Type: "string", Required: true},
 			}},
 		Content: content,
-	}, script.PublishOptions{BeforeStore: func(*script.VersionedScript) error { return nil }})
+	}
+}
+
+// publishScript publishes version of the script as the person, with a tap, through the
+// real publish route: the publish writes the publication record.
+func (f *runWorkflowFixture) publishScript(t *testing.T, version, content string) {
+	t.Helper()
+	rec := f.publishScriptAs(t, f.person, version, content)
+	require.Contains(t, []int{http.StatusCreated, http.StatusOK}, rec.Code, rec.Body.String())
+}
+
+func (f *runWorkflowFixture) publishScriptAs(t *testing.T, p *Principal, version, content string) *httptest.ResponseRecorder {
+	t.Helper()
+	body, err := json.Marshal(rwPublishInput(version, content))
 	require.NoError(t, err)
+	return f.serve(t, p, http.MethodPost, "/api/v1/scripts", "/api/v1/scripts", string(body), "script:publish",
+		f.srv.requirePermission("script", "publish"), f.srv.handlePublishScript)
+}
+
+// receive writes version of the script into tenantID's library as git sync does: the
+// library entry exists, written by sync, and no person published it in cfg.
+func (f *runWorkflowFixture) receive(t *testing.T, tenantID, version, content string) {
+	t.Helper()
+	f.receiveScript(t, tenantID, rwScriptID, version, content)
+}
+
+// receiveScript is receive for script id.
+func (f *runWorkflowFixture) receiveScript(t *testing.T, tenantID, id, version, content string) {
+	t.Helper()
+	ctx := context.Background()
+	_, err := f.f.library.Publish(ctx, tenantID, rwPublishInputOf(id, version, content),
+		script.PublishOptions{BeforeStore: func(*script.VersionedScript) error { return nil }})
+	require.NoError(t, err)
+	for _, scope := range []string{version, "latest"} {
+		e, err := f.cs.GetConfig(ctx, &cfgconfig.ConfigKey{TenantID: tenantID, Namespace: "scripts", Name: id, Scope: scope})
+		require.NoError(t, err)
+		e.Source = "git-sync:acme-corp/scripts"
+		require.NoError(t, f.cs.StoreConfig(ctx, e))
+	}
+}
+
+// libraryVersion reads version of the script from tenantID's own library.
+func (f *runWorkflowFixture) libraryVersion(t *testing.T, tenantID, version string) *script.VersionedScript {
+	t.Helper()
+	vs, err := f.f.library.GetForTenant(tenantID, rwScriptID, version)
+	require.NoError(t, err)
+	return vs
 }
 
 // serve sends one request through gate to handler on template, as p, with a
@@ -109,36 +200,28 @@ func (f *runWorkflowFixture) serve(t *testing.T, p *Principal, method, template,
 	return rec
 }
 
-func rwStatePath() string { return rwVersionPath("1.0.0") }
-
 func rwVersionPath(version string) string {
 	return "/api/v1/scripts/" + rwScriptID + "/versions/" + version + "/run-workflow"
 }
 
-func (f *runWorkflowFixture) state(t *testing.T) ScriptRunWorkflowResponse {
+func (f *runWorkflowFixture) state(t *testing.T, version string) ScriptRunWorkflowResponse {
 	t.Helper()
-	return rwStateView(t, f.getState(t, f.person))
+	return rwStateView(t, f.getState(t, f.person, version))
 }
 
 // getState serves GET run-workflow through its two gates, as routes_scripts.go does.
-func (f *runWorkflowFixture) getState(t *testing.T, p *Principal) *httptest.ResponseRecorder {
+func (f *runWorkflowFixture) getState(t *testing.T, p *Principal, version string) *httptest.ResponseRecorder {
+	t.Helper()
+	return f.getStateQuery(t, p, version, "")
+}
+
+// getStateQuery is getState with query ("" or "?...") on the path.
+func (f *runWorkflowFixture) getStateQuery(t *testing.T, p *Principal, version, query string) *httptest.ResponseRecorder {
 	t.Helper()
 	gate := func(h http.Handler) http.Handler {
 		return f.srv.requirePermission("workflow", "read")(f.srv.requirePermission("script", "admin")(h))
 	}
-	return f.serve(t, p, http.MethodGet, rwRouteState, rwStatePath(), "", "", gate, f.srv.handleGetScriptRunWorkflow)
-}
-
-func (f *runWorkflowFixture) save(t *testing.T) ScriptRunWorkflowResponse {
-	t.Helper()
-	return f.saveVersion(t, "1.0.0")
-}
-
-func (f *runWorkflowFixture) saveVersion(t *testing.T, version string) ScriptRunWorkflowResponse {
-	t.Helper()
-	rec := f.serve(t, f.person, http.MethodPost, rwRouteState, rwVersionPath(version), "", "workflow:write",
-		f.srv.requirePermission("workflow", "write"), f.srv.handlePostScriptRunWorkflow)
-	return rwStateView(t, rec)
+	return f.serve(t, p, http.MethodGet, rwRouteState, rwVersionPath(version)+query, "", "", gate, f.srv.handleGetScriptRunWorkflow)
 }
 
 func rwStateView(t *testing.T, rec *httptest.ResponseRecorder) ScriptRunWorkflowResponse {
@@ -151,30 +234,37 @@ func rwStateView(t *testing.T, rec *httptest.ResponseRecorder) ScriptRunWorkflow
 	return env.Data
 }
 
-// setList sets the version's permission list through the PUT route, as the person.
-func (f *runWorkflowFixture) setList(t *testing.T, items ...string) {
-	t.Helper()
-	path := wfPermsPath(f.name, "1.0.0")
-	cur := wfPermsView(t, f.serve(t, f.person, http.MethodGet, wfPermsRoute, path, "", "",
-		f.srv.requirePermission("workflow", "read"), f.srv.handleGetWorkflowVersionPermissions))
-	set := wfPermsView(t, f.serve(t, f.person, http.MethodPut, wfPermsRoute, path,
-		permsBody(t, cur.ApprovalHash, cur.Revision, items...), "workflow:write",
-		f.srv.requirePermission("workflow", "write"), f.srv.handlePutWorkflowVersionPermissions))
-	require.Equal(t, items, set.Items)
-}
-
-// execute posts a run of the one-step workflow as p.
+// execute posts a run of the one-step workflow as p: the one request of run now.
 func (f *runWorkflowFixture) execute(t *testing.T, p *Principal, version string, inputs map[string]interface{}) *httptest.ResponseRecorder {
 	t.Helper()
-	body, err := json.Marshal(ExecuteWorkflowRequest{Version: version, Inputs: inputs})
+	return f.executeIn(t, p, "", version, inputs)
+}
+
+// executeIn is execute with ?tenant=target when target is not "".
+func (f *runWorkflowFixture) executeIn(t *testing.T, p *Principal, target, version string, inputs map[string]interface{}) *httptest.ResponseRecorder {
+	t.Helper()
+	query := ""
+	if target != "" {
+		query = "?tenant=" + target
+	}
+	return f.executeReq(t, p, f.name, query, ExecuteWorkflowRequest{Version: version, Inputs: inputs})
+}
+
+// executeReq posts body to the execute route of workflow name, with query ("" or
+// "?...") on the path, as p.
+func (f *runWorkflowFixture) executeReq(t *testing.T, p *Principal, name, query string, req ExecuteWorkflowRequest) *httptest.ResponseRecorder {
+	t.Helper()
+	body, err := json.Marshal(req)
 	require.NoError(t, err)
-	return f.serve(t, p, http.MethodPost, rwExecRoute, "/api/v1/workflows/"+f.name+"/execute", string(body), "workflow:execute",
+	path := "/api/v1/workflows/" + name + "/execute" + query
+	return f.serve(t, p, http.MethodPost, rwExecRoute, path, string(body), "workflow:execute",
 		f.srv.requirePermission("workflow", "execute"), f.srv.workflowHandler.handleExecuteWorkflow)
 }
 
 func rwInputs(targets string) map[string]interface{} {
 	return map[string]interface{}{"targets": targets, "param_zone": "eu"}
 }
+
 func rwCode(t *testing.T, rec *httptest.ResponseRecorder) string {
 	t.Helper()
 	var body map[string]interface{}
@@ -185,8 +275,8 @@ func rwCode(t *testing.T, rec *httptest.ResponseRecorder) string {
 	return publishErrorCode(t, rec)
 }
 
-// finished waits for the started execution and returns it.
-func (f *runWorkflowFixture) finished(t *testing.T, rec *httptest.ResponseRecorder) *workflow.WorkflowExecution {
+// finished waits for the started execution in tenantID and returns it.
+func (f *runWorkflowFixture) finishedIn(t *testing.T, tenantID string, rec *httptest.ResponseRecorder) *workflow.WorkflowExecution {
 	t.Helper()
 	require.Equal(t, http.StatusAccepted, rec.Code, rec.Body.String())
 	var started struct {
@@ -196,20 +286,49 @@ func (f *runWorkflowFixture) finished(t *testing.T, rec *httptest.ResponseRecord
 	var exec *workflow.WorkflowExecution
 	require.Eventually(t, func() bool {
 		var err error
-		exec, err = f.engine.GetExecution(context.Background(), publishTenant, started.ExecutionID)
+		exec, err = f.engine.GetExecution(context.Background(), tenantID, started.ExecutionID)
 		// A terminal status: an execution can be read before its status is first set.
 		return err == nil && exec.GetStatus().IsTerminal()
 	}, 10*time.Second, 10*time.Millisecond)
 	return exec
 }
 
-// published saves and publishes the one-step workflow and sets its list.
-func (f *runWorkflowFixture) published(t *testing.T) {
+func (f *runWorkflowFixture) finished(t *testing.T, rec *httptest.ResponseRecorder) *workflow.WorkflowExecution {
 	t.Helper()
-	require.Equal(t, runWorkflowSaved, f.save(t).State)
-	rec := f.f.publishNamed(t, f.name, "1.0.0")
-	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-	f.setList(t, "steward:list")
+	return f.finishedIn(t, publishTenant, rec)
+}
+
+// derivedHash is the canonical hash of the one-step workflow vs builds in publishTenant's
+// library.
+func derivedHash(t *testing.T, vs *script.VersionedScript) string {
+	t.Helper()
+	built, err := workflow.BuildScriptRunWorkflow(publishTenant, vs)
+	require.NoError(t, err)
+	hash, err := workflow.CanonicalWorkflowHash(built)
+	require.NoError(t, err)
+	return hash
+}
+
+// assertNothingStarted checks that no command was queued and no run was recorded.
+func (f *runWorkflowFixture) assertNothingStarted(t *testing.T) {
+	t.Helper()
+	assert.Zero(t, f.queue.GetTotalQueueDepth(), "nothing was queued")
+	runs, err := f.runs.ListRuns(context.Background(), publishTenant, 10, 0)
+	require.NoError(t, err)
+	assert.Empty(t, runs, "no run was started")
+}
+
+// assertNoWorkflowStored checks that run now stored no workflow version and no
+// workflow permission list.
+func (f *runWorkflowFixture) assertNoWorkflowStored(t *testing.T, tenantID string) {
+	t.Helper()
+	versions, err := workflow.NewWorkflowStore(f.cs, tenantID).ListWorkflowVersions(context.Background(), f.name)
+	require.NoError(t, err)
+	assert.Empty(t, versions, "the one-step workflow is never stored")
+	lists, err := f.cs.ListConfigs(context.Background(), &cfgconfig.ConfigFilter{TenantID: tenantID,
+		Namespace: contentPermsKey(contentPermsKindWorkflow, tenantID, f.name, "").Namespace})
+	require.NoError(t, err)
+	assert.Empty(t, lists, "no workflow permission list is stored")
 }
 
 func (f *runWorkflowFixture) runRoute(t *testing.T, p *Principal, method, template, runID string, scriptAction, wfAction string,
@@ -219,37 +338,23 @@ func (f *runWorkflowFixture) runRoute(t *testing.T, p *Principal, method, templa
 	return f.serve(t, p, method, template, path, "", "", f.srv.requireRunPermission(scriptAction, wfAction), handler)
 }
 
-func TestRunWorkflow_BuildSavePublishListExecuteReadCancel(t *testing.T) {
+// 1. A person publishes a script version with a tap; a tech who holds only
+// workflow:execute runs it now with targets and parameter values in one request.
+func TestRunWorkflow_PublishedScriptRunsNowInOneRequest(t *testing.T) {
 	f := newRunWorkflowFixture(t)
+	vs := f.libraryVersion(t, publishTenant, "1.0.0")
+	hash := derivedHash(t, vs)
 
-	st := f.state(t)
-	assert.Equal(t, runWorkflowMissing, st.State)
-	assert.Equal(t, f.name, st.WorkflowID)
-	assert.Equal(t, "1.0.0", st.WorkflowVersion)
-	assert.True(t, st.MayPublish, "the person may publish in the tenant")
-	assert.Equal(t, http.StatusNotFound, f.execute(t, f.person, "1.0.0", rwInputs("all")).Code, "nothing is saved yet")
+	st := f.state(t, "1.0.0")
+	assert.Equal(t, ScriptRunWorkflowResponse{State: runWorkflowPublished, WorkflowID: f.name, WorkflowVersion: "1.0.0",
+		ContentHash: hash}, st)
 
-	saved := f.save(t)
-	assert.Equal(t, runWorkflowSaved, saved.State)
-	assert.Equal(t, st.ContentHash, saved.ContentHash, "the saved version is the built content")
-	unpublished := f.execute(t, f.person, "1.0.0", rwInputs("all"))
-	assert.Equal(t, http.StatusConflict, unpublished.Code)
-	assert.Equal(t, "VERSION_NOT_PUBLISHED", rwCode(t, unpublished))
-
-	rec := f.f.publishNamed(t, f.name, "1.0.0")
-	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-	assert.Equal(t, runWorkflowPublished, f.state(t).State)
-	assert.Equal(t, runWorkflowPublished, f.save(t).State, "saving the same content keeps the Publication")
-	f.setList(t, "steward:list")
-
-	exec := f.finished(t, f.execute(t, f.person, "1.0.0", rwInputs("all")))
+	exec := f.finished(t, f.execute(t, f.tech, "1.0.0", rwInputs("id:rw-dev-a,rw-dev-b")))
 	require.Equal(t, workflow.StatusCompleted, exec.GetStatus(), exec.GetError())
 	runID, _ := exec.GetVariables()["run_id"].(string)
 	require.NotEmpty(t, runID, "the execution exposes the run id")
+	assert.Equal(t, f.name, exec.WorkflowName)
 
-	vw := storedWorkflow(t, f.cs, publishTenant, f.name, "1.0.0")
-	wfHash, err := workflow.CanonicalWorkflowHash(vw)
-	require.NoError(t, err)
 	for device, site := range rwDevices {
 		queued := f.queue.PeekForDevice(device)
 		require.Len(t, queued, 1, device)
@@ -260,12 +365,14 @@ func TestRunWorkflow_BuildSavePublishListExecuteReadCancel(t *testing.T) {
 		assert.NotEmpty(t, md["job_id"])
 		assert.Equal(t, publishTenant, md[script.MetaPinOwnerTenant])
 		assert.Equal(t, "1.0.0", md[script.MetaPinVersion])
+		assert.Equal(t, script.ScriptApprovalHash(publishTenant, vs), md[script.MetaPinApprovalHash])
 		assert.Equal(t, "step", md[script.MetaPinAPIScope])
 		assert.Equal(t, f.name, md[script.MetaPinWorkflowID])
-		assert.Equal(t, wfHash, md[script.MetaPinWorkflowContentHash], "the step pins the version whose list bounds it")
-		assert.Equal(t, f.person.ID, md[script.MetaOperatorPrincipal], "a person's run now of a script-run workflow is operator-origin: the person is the principal")
+		assert.Equal(t, hash, md[script.MetaPinWorkflowContentHash], "the step pins the derived content")
+		assert.Equal(t, f.tech.ID, md[script.MetaOperatorPrincipal], "a person's run now is operator-origin: the person is the principal")
 	}
 	assert.Empty(t, f.queue.PeekForDevice(rwOtherDev))
+	f.assertNoWorkflowStored(t, publishTenant)
 
 	// The run reads and cancels with the workflow permissions in its tenant.
 	reader := wfEditor("rw-reader", publishTenant)
@@ -280,104 +387,309 @@ func TestRunWorkflow_BuildSavePublishListExecuteReadCancel(t *testing.T) {
 	require.NoError(t, json.Unmarshal(jobs.Body.Bytes(), &jobsEnv))
 	assert.Len(t, jobsEnv.Data, 2)
 
+	// The execution reads by workflow id too.
+	execs := f.serve(t, reader, http.MethodGet, "/api/v1/workflows/{id}/executions", "/api/v1/workflows/"+f.name+"/executions", "", "",
+		f.srv.requirePermission("workflow", "read"), f.srv.workflowHandler.handleGetWorkflowExecutions)
+	require.Equal(t, http.StatusOK, execs.Code, execs.Body.String())
+	assert.Contains(t, execs.Body.String(), exec.ID)
+
 	nobody := &Principal{ID: "rw-nobody", Channel: AuthChannelWebCookie, Assurance: reader.Assurance, TenantID: publishTenant}
 	assert.Equal(t, http.StatusForbidden,
 		f.runRoute(t, nobody, http.MethodGet, rwRunsRoute, runID, "read-scripts", "read", f.srv.handleGetRun).Code)
 
 	cancel := f.runRoute(t, reader, http.MethodDelete, rwRunsRoute, runID, "execute-scripts", "execute", f.srv.handleDeleteRun)
 	require.Equal(t, http.StatusOK, cancel.Code, cancel.Body.String())
-	rec2, err := f.runs.GetRun(context.Background(), runID)
+	rec, err := f.runs.GetRun(context.Background(), runID)
 	require.NoError(t, err)
-	assert.Equal(t, controllerrun.RunStatusCancelled, rec2.Status)
+	assert.Equal(t, controllerrun.RunStatusCancelled, rec.Status)
 	for device := range rwDevices {
 		assert.Empty(t, f.queue.PeekForDevice(device), "the cancel removed the queued command")
 	}
 }
 
-// The workflow permissions reach only a run a workflow execution started, not an
-// inline command run.
-func TestRunWorkflow_WorkflowPermissionsDoNotReachACommandRun(t *testing.T) {
+// 2. A version received by git sync and never published in cfg does not run now.
+func TestRunWorkflow_ReceivedVersionDoesNotRunNow(t *testing.T) {
 	f := newRunWorkflowFixture(t)
-	runID, err := controllerrun.SynthesizeCommandRunForDevices(context.Background(), f.runs, f.queue,
-		[]fleet.StewardResult{{ID: "rw-dev-a", TenantID: publishTenant}}, publishTenant, "op", fleet.Filter{},
-		"echo hi", script.ShellBash, nil, nil, nil, nil, "", time.Time{}, 0)
+	f.receive(t, publishTenant, "1.1.0", "#!/bin/bash\necho received\n")
+
+	assert.Equal(t, runWorkflowUnpublished, f.state(t, "1.1.0").State)
+	rec := f.execute(t, f.tech, "1.1.0", rwInputs("all"))
+	assert.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+	assert.Equal(t, "VERSION_NOT_PUBLISHED", rwCode(t, rec))
+	f.assertNothingStarted(t)
+
+	// The engine refuses it on its own too: the derived workflow started directly.
+	_, err := f.srv.VerifyScriptRunWorkflow(context.Background(), publishTenant, mustBuild(t, f.libraryVersion(t, publishTenant, "1.1.0")))
+	require.ErrorIs(t, err, errScriptRunUnpublished)
+	vw := mustBuild(t, f.libraryVersion(t, publishTenant, "1.1.0"))
+	ctx := workflow.WithExecutingVersion(context.WithValue(context.Background(), ctxkeys.TenantID, publishTenant), vw)
+	_, err = f.engine.ExecuteWorkflow(ctx, vw.Workflow, rwInputs("all"))
+	require.ErrorIs(t, err, workflow.ErrScriptStepNotRestricted)
+	f.assertNothingStarted(t)
+}
+
+// 3. A person's approval of the received version given with a tap makes it runnable;
+// an approval of any other method does not.
+func TestRunWorkflow_TappedApprovalMakesAReceivedVersionRunnable(t *testing.T) {
+	f := newRunWorkflowFixture(t)
+	f.receive(t, publishTenant, "1.1.0", "#!/bin/bash\necho received\n")
+	vs := f.libraryVersion(t, publishTenant, "1.1.0")
+	rec := postAccount(t, f.srv, testAdminPrincipal(), AccountRequest{
+		Username: "rw-approver", TenantID: publishTenant, Permissions: []string{"content-approval:approve"},
+	})
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	approver := testAccountID(t, f.srv, "rw-approver")
+	hash := script.ScriptApprovalHash(publishTenant, vs)
+	approve := func(method ApprovalMethod) {
+		t.Helper()
+		ctx := context.Background()
+		_, err := f.approvals.DeleteApproval(ctx, publishTenant, LibraryKindScript, rwScriptID, "1.1.0", hash)
+		require.NoError(t, err)
+		require.NoError(t, f.approvals.PutApproval(ctx, ContentApproval{TenantID: publishTenant, Kind: LibraryKindScript,
+			ContentID: rwScriptID, Version: "1.1.0", ContentHash: hash, ApprovedBy: approver, Method: method}))
+	}
+
+	for _, method := range []ApprovalMethod{ApprovalMethodSignature, ApprovalMethodWorkflowPublish} {
+		approve(method)
+		assert.Equal(t, runWorkflowUnpublished, f.state(t, "1.1.0").State, method)
+		rec := f.execute(t, f.tech, "1.1.0", rwInputs("all"))
+		assert.Equal(t, http.StatusConflict, rec.Code, "%s: %s", method, rec.Body.String())
+		f.assertNothingStarted(t)
+	}
+
+	approve(ApprovalMethodApproveTap)
+	assert.Equal(t, runWorkflowPublished, f.state(t, "1.1.0").State)
+	exec := f.finished(t, f.execute(t, f.tech, "1.1.0", rwInputs("all")))
+	require.Equal(t, workflow.StatusCompleted, exec.GetStatus(), exec.GetError())
+	assert.Len(t, f.queue.PeekForDevice("rw-dev-a"), 1)
+
+	// The approver loses the permission: the next run is refused.
+	acct, err := f.srv.getAccount(context.Background(), "rw-approver")
 	require.NoError(t, err)
-	reader := wfEditor("rw-reader", publishTenant)
-	assert.Equal(t, http.StatusNotFound,
-		f.runRoute(t, reader, http.MethodGet, rwRunsRoute, runID, "read-scripts", "read", f.srv.handleGetRun).Code)
-	assert.Equal(t, http.StatusNotFound,
-		f.runRoute(t, reader, http.MethodDelete, rwRunsRoute, runID, "execute-scripts", "execute", f.srv.handleDeleteRun).Code)
+	acct.Permissions = nil
+	require.NoError(t, f.srv.persistAccount(context.Background(), acct, "test-mutator"))
+	f.srv.cacheAccount(acct)
+	assert.Equal(t, http.StatusConflict, f.execute(t, f.tech, "1.1.0", rwInputs("all")).Code)
+}
+
+// 4. The publisher disabled, or no longer holding script:publish, stops the next run.
+func TestRunWorkflow_PublisherDisabledOrWithoutThePermissionStopsTheNextRun(t *testing.T) {
+	f := newRunWorkflowFixture(t)
+	vw := mustBuild(t, f.libraryVersion(t, publishTenant, "1.0.0"))
+	_, err := f.srv.VerifyScriptRunWorkflow(context.Background(), publishTenant, vw)
+	require.NoError(t, err)
+
+	f.f.mutateAccount(t, func(a *account) { a.Disabled = true })
+	rec := f.execute(t, f.tech, "1.0.0", rwInputs("all"))
+	assert.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+	assert.Equal(t, "VERSION_NOT_PUBLISHED", rwCode(t, rec))
+	_, err = f.srv.VerifyScriptRunWorkflow(context.Background(), publishTenant, vw)
+	require.ErrorIs(t, err, errScriptRunUnpublished, "the engine's verifier re-checks the publisher too")
+
+	f.f.mutateAccount(t, func(a *account) {
+		a.Disabled = false
+		perms := a.Permissions[:0]
+		for _, p := range a.Permissions {
+			if p != "script:publish" {
+				perms = append(perms, p)
+			}
+		}
+		a.Permissions = perms
+	})
+	rec = f.execute(t, f.tech, "1.0.0", rwInputs("all"))
+	assert.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+	assert.Equal(t, runWorkflowUnpublished, f.state(t, "1.0.0").State)
+	f.assertNothingStarted(t)
+
+	f.f.mutateAccount(t, func(a *account) { a.Permissions = append(a.Permissions, "script:publish") })
+	exec := f.finished(t, f.execute(t, f.tech, "1.0.0", rwInputs("all")))
+	assert.Equal(t, workflow.StatusCompleted, exec.GetStatus(), exec.GetError())
+}
+
+// 5. A script version changed under the same id and version (a forged store write with
+// other content) has another approval hash: the publication record does not hold it.
+func TestRunWorkflow_ChangedScriptVersionIsRefused(t *testing.T) {
+	f := newRunWorkflowFixture(t)
+	before := f.state(t, "1.0.0").ContentHash
+	repo, err := f.f.library.ForTenant(publishTenant)
+	require.NoError(t, err)
+	require.NoError(t, repo.Delete(rwScriptID, "1.0.0"))
+	f.receive(t, publishTenant, "1.0.0", "#!/bin/bash\necho changed\n")
+
+	assert.Equal(t, runWorkflowUnpublished, f.state(t, "1.0.0").State)
+	rec := f.execute(t, f.tech, "1.0.0", rwInputs("all"))
+	assert.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+	f.assertNothingStarted(t)
+	assert.NotEqual(t, before, f.state(t, "1.0.0").ContentHash, "the content hash binds the script content")
+
+	// The identical re-publish by a person records it again.
+	f.publishScript(t, "1.0.0", "#!/bin/bash\necho changed\n")
+	assert.Equal(t, runWorkflowPublished, f.state(t, "1.0.0").State)
+}
+
+// 6. A script of an ancestor's library, published there by the ancestor's person, runs
+// now in a child tenant: the child's tech starts it in the child, on the child's devices,
+// pinned to the ancestor's library.
+func TestRunWorkflow_InheritedScriptRunsNowInAChildTenant(t *testing.T) {
+	f := newRunWorkflowFixture(t)
+	rec := postAccount(t, f.srv, testAdminPrincipal(), AccountRequest{
+		Username: "rw-child-tech", TenantID: rwChildTenant, Permissions: []string{"workflow:execute"},
+	})
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	childTech := &Principal{ID: testAccountID(t, f.srv, "rw-child-tech"), Channel: AuthChannelWebCookie,
+		Assurance: session.AssuranceStrong, TenantID: rwChildTenant, Permissions: []string{"workflow:execute"}, AccountBound: true}
+
+	exec := f.finishedIn(t, rwChildTenant, f.execute(t, childTech, "1.0.0", rwInputs("all")))
+	require.Equal(t, workflow.StatusCompleted, exec.GetStatus(), exec.GetError())
+	assert.Equal(t, publishTenant, exec.DefinitionTenant(), "the run's content is the ancestor's library")
+	queued := f.queue.PeekForDevice(rwChildDev)
+	require.Len(t, queued, 1)
+	assert.Equal(t, publishTenant, queued[0].Metadata[script.MetaPinOwnerTenant])
+	assert.Equal(t, map[string]string{"site": "site-child", "zone": "eu"}, queued[0].Parameters)
+	for device := range rwDevices {
+		assert.Empty(t, f.queue.PeekForDevice(device), "only the child's devices")
+	}
+	f.assertNoWorkflowStored(t, rwChildTenant)
+}
+
+// 7. The relay scope of the run is the script version's own list ∪ the basic set: the
+// one-step workflow adds nothing, and no workflow list is set anywhere.
+func TestRunWorkflow_RelayScopeIsTheScriptList(t *testing.T) {
+	f := newRunWorkflowFixture(t)
+	vs := f.libraryVersion(t, publishTenant, "1.0.0")
+	setScriptPerms(t, f.cs, publishTenant, vs, "steward:list", "steward:read-scripts")
+
+	exec := f.finished(t, f.execute(t, f.tech, "1.0.0", rwInputs("id:"+f.device)))
+	require.Equal(t, workflow.StatusCompleted, exec.GetStatus(), exec.GetError())
+	queued := f.queue.PeekForDevice(f.device)
+	require.Len(t, queued, 1)
+	f.dispatch(t, queued[0].ExecutionID)
+
+	g := f.waitGrant(t, queued[0].ExecutionID)
+	assert.Equal(t, normalizePerms(append([]string{"steward:list", "steward:read-scripts"}, ScriptBasicSet...)), g.Scope,
+		"script list ∪ basic set")
+	assert.Equal(t, http.StatusOK, f.relayCall(t, queued[0].ExecutionID, "/api/v1/stewards"))
+	f.assertNoWorkflowStored(t, publishTenant)
+}
+
+// Stored script-run-* versions are ignored: a version planted in the workflow store,
+// Publication or not, neither runs nor changes what runs.
+func TestRunWorkflow_StoredScriptRunVersionsAreIgnored(t *testing.T) {
+	f := newRunWorkflowFixture(t)
+	planted := mustBuild(t, f.libraryVersion(t, publishTenant, "1.0.0"))
+	planted.Description = "planted"
+	require.NoError(t, workflow.NewWorkflowStore(f.cs, publishTenant).StoreWorkflow(context.Background(), planted))
+
+	exec := f.finished(t, f.execute(t, f.tech, "1.0.0", rwInputs("all")))
+	require.Equal(t, workflow.StatusCompleted, exec.GetStatus(), exec.GetError())
+	queued := f.queue.PeekForDevice("rw-dev-a")
+	require.Len(t, queued, 1)
+	assert.Equal(t, derivedHash(t, f.libraryVersion(t, publishTenant, "1.0.0")), queued[0].Metadata[script.MetaPinWorkflowContentHash],
+		"the derived content ran, never the stored one")
+
+	// A run of a version the library does not hold is not found, stored or not.
+	planted110 := *planted
+	planted110.SemanticVersion = workflow.SemanticVersion{Major: 1, Minor: 1}
+	planted110.Version = "1.1.0"
+	require.NoError(t, workflow.NewWorkflowStore(f.cs, publishTenant).StoreWorkflow(context.Background(), &planted110))
+	rec := f.execute(t, f.tech, "1.1.0", rwInputs("all"))
+	assert.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+	assert.Equal(t, "VERSION_NOT_FOUND", rwCode(t, rec))
+
+	// No other workflow route reads the planted versions either.
+	h := f.srv.workflowHandler
+	wfPath := "/api/v1/workflows/" + f.name
+	read := f.serve(t, f.person, http.MethodGet, "/api/v1/workflows/{id}", wfPath, "", "",
+		f.srv.requirePermission("workflow", "read"), h.handleGetWorkflow)
+	assert.Equal(t, http.StatusNotFound, read.Code, "GET /workflows/{id}: %s", read.Body.String())
+	fanout := f.serve(t, f.person, http.MethodPost, "/api/v1/workflows/{id}/fanout", wfPath+"/fanout",
+		`{"all_clients":true,"inputs":{"targets":"all"}}`, "workflow:execute", f.srv.requirePermission("workflow", "execute"), h.handleFanoutWorkflow)
+	assert.Equal(t, http.StatusConflict, fanout.Code, "fan-out: %s", fanout.Body.String())
+	assert.Equal(t, "SCRIPT_RUN_WORKFLOW_RESERVED", rwCode(t, fanout))
+	share := f.serve(t, f.person, http.MethodPut, "/api/v1/workflows/{id}/share", wfPath+"/share", `{"version":"1.0.0"}`, "",
+		func(next http.Handler) http.Handler { return next }, h.handleShareWorkflow)
+	assert.Equal(t, http.StatusConflict, share.Code, "share: %s", share.Body.String())
+	assert.Equal(t, "SCRIPT_RUN_WORKFLOW_RESERVED", rwCode(t, share))
+	permsPath := wfPath + "/versions/1.0.0/permissions"
+	permsRoute := "/api/v1/workflows/{id}/versions/{version}/permissions"
+	getPerms := f.serve(t, f.person, http.MethodGet, permsRoute, permsPath, "", "",
+		f.srv.requirePermission("workflow", "read"), f.srv.handleGetWorkflowVersionPermissions)
+	assert.Equal(t, http.StatusNotFound, getPerms.Code, "GET permissions: %s", getPerms.Body.String())
+	putPerms := f.serve(t, f.person, http.MethodPut, permsRoute, permsPath, `{"items":[],"approval_hash":"x","revision":0}`,
+		"workflow:write", f.srv.requirePermission("workflow", "write"), f.srv.handlePutWorkflowVersionPermissions)
+	assert.Equal(t, http.StatusNotFound, putPerms.Code, "PUT permissions: %s", putPerms.Body.String())
+
+	// The grant workflow-run resolver, the workflow approval route and the lists read
+	// no stored script-run copy either.
+	f.assertStoredCopyUnreadable(t, planted)
+
+	// A workflow step naming the script-run workflow is refused: the planted version is
+	// never composed into another run.
+	parent := workflow.Workflow{Name: "calls-script-run", Steps: []workflow.Step{{Name: "call", Type: workflow.StepTypeWorkflow,
+		WorkflowCall: &workflow.WorkflowCallConfig{WorkflowName: f.name}}}}
+	ctx := context.WithValue(context.Background(), ctxkeys.TenantID, publishTenant)
+	if exec, err := f.engine.ExecuteWorkflow(ctx, parent, nil); err == nil {
+		require.Eventually(t, func() bool {
+			got, err := f.engine.GetExecution(context.Background(), publishTenant, exec.ID)
+			return err == nil && got.GetStatus().IsTerminal()
+		}, 10*time.Second, 10*time.Millisecond)
+		got, err := f.engine.GetExecution(context.Background(), publishTenant, exec.ID)
+		require.NoError(t, err)
+		assert.Equal(t, workflow.StatusFailed, got.GetStatus())
+	}
+	assert.Len(t, f.queue.PeekForDevice("rw-dev-a"), 1, "only the derived run queued anything")
+}
+
+// The version a run names is the exact script version; it need not be the latest.
+func TestRunWorkflow_AnyPublishedVersionRunsByItsExactVersion(t *testing.T) {
+	f := newRunWorkflowFixture(t)
+	f.publishScript(t, "1.1.0", "#!/bin/bash\necho newer\n")
+	exec := f.finished(t, f.execute(t, f.tech, "1.0.0", rwInputs("all")))
+	require.Equal(t, workflow.StatusCompleted, exec.GetStatus(), exec.GetError())
+	assert.Equal(t, "1.0.0", f.queue.PeekForDevice("rw-dev-a")[0].Metadata[script.MetaPinVersion])
 }
 
 func TestRunWorkflow_StartRefusals(t *testing.T) {
 	f := newRunWorkflowFixture(t)
-	f.published(t)
 	for name, tc := range map[string]struct {
 		inputs map[string]interface{}
 		code   int
 	}{
 		"param not declared": {map[string]interface{}{"targets": "all", "param_other": "x"}, http.StatusBadRequest},
 		"non-literal param":  {map[string]interface{}{"targets": "all", "param_zone": "${zone}"}, http.StatusBadRequest},
+		"no targets":         {map[string]interface{}{"param_zone": "eu"}, http.StatusBadRequest},
 	} {
 		t.Run(name, func(t *testing.T) {
-			assert.Equal(t, tc.code, f.execute(t, f.person, "1.0.0", tc.inputs).Code)
+			assert.Equal(t, tc.code, f.execute(t, f.tech, "1.0.0", tc.inputs).Code)
 		})
 	}
-	notPresent := f.execute(t, f.person, "1.0.1", rwInputs("all"))
-	assert.Equal(t, http.StatusNotFound, notPresent.Code)
-	assert.Equal(t, "VERSION_NOT_FOUND", rwCode(t, notPresent))
+	for version, code := range map[string]string{"1.0.1": "VERSION_NOT_FOUND", "": "INVALID_VERSION", "latest": "INVALID_VERSION",
+		"v1.0.0": "INVALID_VERSION"} {
+		rec := f.execute(t, f.tech, version, rwInputs("all"))
+		assert.Equal(t, code, rwCode(t, rec), "version %q: %s", version, rec.Body.String())
+	}
 
 	noExecute := wfEditor("rw-no-exec", publishTenant)
 	noExecute.Permissions = []string{"workflow:read"}
 	assert.Equal(t, http.StatusForbidden, f.execute(t, noExecute, "1.0.0", rwInputs("all")).Code)
 
-	exec := f.finished(t, f.execute(t, f.person, "1.0.0", rwInputs("tenant-b/all")))
+	exec := f.finished(t, f.execute(t, f.tech, "1.0.0", rwInputs("tenant-b/all")))
 	assert.Equal(t, workflow.StatusFailed, exec.GetStatus(), "a target input naming another tenant")
-	assert.Zero(t, f.queue.GetTotalQueueDepth())
-	runs, err := f.runs.ListRuns(context.Background(), publishTenant, 10, 0)
-	require.NoError(t, err)
-	assert.Empty(t, runs, "nothing was started")
-}
-
-// A run names the exact version its client checked: an older one is refused.
-func TestRunWorkflow_ExecuteRefusesAVersionThatIsNotTheLatest(t *testing.T) {
-	f := newRunWorkflowFixture(t)
-	f.published(t)
-	f.publishScript(t, "1.1.0", "#!/bin/bash\necho newer\n")
-	assert.Equal(t, runWorkflowSaved, f.saveVersion(t, "1.1.0").State)
-	rec := f.execute(t, f.person, "1.0.0", rwInputs("all"))
-	assert.Equal(t, http.StatusConflict, rec.Code)
-	assert.Equal(t, "VERSION_NOT_LATEST", rwCode(t, rec))
-	assert.Zero(t, f.queue.GetTotalQueueDepth())
-}
-
-// A script version changed after the workflow was published is stale: it does not
-// run until the workflow version is saved and published again.
-func TestRunWorkflow_StaleAfterTheScriptVersionChanged(t *testing.T) {
-	f := newRunWorkflowFixture(t)
-	f.published(t)
-	repo, err := f.f.library.ForTenant(publishTenant)
-	require.NoError(t, err)
-	require.NoError(t, repo.Delete(rwScriptID, "1.0.0"))
-	f.publishScript(t, "1.0.0", "#!/bin/bash\necho changed\n")
-
-	assert.Equal(t, runWorkflowStale, f.state(t).State)
-	exec := f.finished(t, f.execute(t, f.person, "1.0.0", rwInputs("all")))
-	assert.Equal(t, workflow.StatusFailed, exec.GetStatus())
-	assert.Zero(t, f.queue.GetTotalQueueDepth())
+	f.assertNothingStarted(t)
 }
 
 // Reading the state reads the script library too: workflow:read alone is refused.
 func TestRunWorkflow_StateNeedsTheScriptLibraryPermission(t *testing.T) {
 	f := newRunWorkflowFixture(t)
 	wfOnly := wfEditor("rw-wf-only", publishTenant)
-	assert.Equal(t, http.StatusForbidden, f.getState(t, wfOnly).Code)
+	assert.Equal(t, http.StatusForbidden, f.getState(t, wfOnly, "1.0.0").Code)
+	assert.Equal(t, http.StatusNotFound, f.getState(t, f.person, "9.9.9").Code)
+	assert.Equal(t, http.StatusBadRequest, f.getState(t, f.person, "latest").Code)
 }
 
 // run_id names the run a run step starts; a caller never supplies it.
 func TestRunWorkflow_RunIDIsReservedOnExecute(t *testing.T) {
 	f := newRunWorkflowFixture(t)
-	f.published(t)
 	for name, body := range map[string]ExecuteWorkflowRequest{
 		"input":    {Version: "1.0.0", Inputs: map[string]interface{}{"targets": "all", "param_zone": "eu", "run_id": "forged"}},
 		"variable": {Version: "1.0.0", Inputs: rwInputs("all"), Variables: map[string]interface{}{"run_id": "forged"}},
@@ -385,11 +697,11 @@ func TestRunWorkflow_RunIDIsReservedOnExecute(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			b, err := json.Marshal(body)
 			require.NoError(t, err)
-			rec := f.serve(t, f.person, http.MethodPost, rwExecRoute, "/api/v1/workflows/"+f.name+"/execute", string(b), "workflow:execute",
+			rec := f.serve(t, f.tech, http.MethodPost, rwExecRoute, "/api/v1/workflows/"+f.name+"/execute", string(b), "workflow:execute",
 				f.srv.requirePermission("workflow", "execute"), f.srv.workflowHandler.handleExecuteWorkflow)
 			require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
 			assert.Contains(t, rec.Body.String(), "run_id")
-			assert.Zero(t, f.queue.GetTotalQueueDepth())
+			f.assertNothingStarted(t)
 		})
 	}
 }
@@ -403,35 +715,31 @@ func (f *runWorkflowFixture) create(t *testing.T, req CreateWorkflowRequest) *ht
 		f.srv.requirePermission("workflow", "write"), f.srv.workflowHandler.handleCreateWorkflow)
 }
 
-// The script-run- name prefix holds only the one-step workflow its script version
-// builds; a generic save of other content under it is refused.
-func TestRunWorkflow_ReservedNamePrefixOnGenericSave(t *testing.T) {
+// 9. A workflow named with the script-run- prefix is never saved or published through
+// the generic routes, whatever its content.
+func TestRunWorkflow_ReservedNamePrefixOnGenericSaveAndPublish(t *testing.T) {
 	f := newRunWorkflowFixture(t)
-	vs, err := f.f.library.GetForTenant(publishTenant, rwScriptID, "1.0.0")
-	require.NoError(t, err)
-	built, err := workflow.BuildScriptRunWorkflow(vs)
-	require.NoError(t, err)
+	built := mustBuild(t, f.libraryVersion(t, publishTenant, "1.0.0"))
 	exact := CreateWorkflowRequest{Name: built.Name, Description: built.Description, Version: built.Version,
 		Steps: built.Steps, Inputs: built.Inputs}
-
 	twoSteps := exact
 	twoSteps.Steps = append(workflow.CloneSteps(built.Steps), workflow.Step{Name: "extra", Type: workflow.StepTypeDelay})
-	otherScript := exact
-	otherScript.Steps = workflow.CloneSteps(built.Steps)
-	otherScript.Steps[0].Config = map[string]interface{}{"script_id": "other", "script_version": "1.0.0",
-		workflow.StepConfigTargetInput: workflow.ScriptRunTargetsInput}
-	noScript := exact
-	noScript.Name = workflow.ScriptRunWorkflowName("no-such-script")
-	for name, req := range map[string]CreateWorkflowRequest{"two steps": twoSteps, "another script": otherScript, "unknown script": noScript} {
+	for name, req := range map[string]CreateWorkflowRequest{"exact content": exact, "two steps": twoSteps} {
 		t.Run(name, func(t *testing.T) {
 			rec := f.create(t, req)
 			assert.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
 			assert.Equal(t, "SCRIPT_RUN_WORKFLOW_RESERVED", rwCode(t, rec))
 		})
 	}
-	rec := f.create(t, exact)
-	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
-	assert.Equal(t, runWorkflowSaved, f.state(t).State, "the exact content is the one-step workflow")
+	f.assertNoWorkflowStored(t, publishTenant)
+
+	// The publish ceremony refuses the name, even for a version planted in the store.
+	require.NoError(t, workflow.NewWorkflowStore(f.cs, publishTenant).StoreWorkflow(context.Background(), built))
+	rec := f.f.callNamed(t, f.name, "begin", "1.0.0", "rw-sess", publishTenant, nil)
+	assert.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+	assert.Equal(t, "SCRIPT_RUN_WORKFLOW_RESERVED", rwCode(t, rec))
+	stored := storedWorkflow(t, f.cs, publishTenant, f.name, "1.0.0")
+	assert.Nil(t, stored.Publication, "nothing was published")
 }
 
 // A script step may read only declared inputs; the save is refused otherwise.
@@ -446,33 +754,204 @@ func TestRunWorkflow_UndeclaredRunInputRefusedOnSave(t *testing.T) {
 	assert.Contains(t, rec.Body.String(), "fetch_body")
 }
 
-// An ancestor that shares the name makes the state foreign; the ancestor is not
-// named, and the save is refused.
-func TestRunWorkflow_ForeignWhenAnAncestorSharesTheName(t *testing.T) {
-	f := newShareFixture(t)
-	library, err := script.NewTenantScriptRepository(f.cs)
+// A publish records its publisher only after the audit event and the version store: a
+// publish refused before the store leaves no record.
+func TestRunWorkflow_RefusedPublishLeavesNoRecord(t *testing.T) {
+	f := newRunWorkflowFixture(t)
+	invalid := rwPublishInput("2.0.0", "")
+	body, err := json.Marshal(invalid)
 	require.NoError(t, err)
-	f.srv.SetScriptRepository(library)
-	_, err = library.Publish(context.Background(), mrClient1, script.PublishInput{
-		Metadata: script.PublishMetadata{ID: rwScriptID, Name: "Patch probe", Version: "1.0.0", Platform: []string{"linux"},
-			Shell: script.ShellBash},
-		Content: "#!/bin/bash\necho probe\n",
-	}, script.PublishOptions{BeforeStore: func(*script.VersionedScript) error { return nil }})
+	rec := f.serve(t, f.person, http.MethodPost, "/api/v1/scripts", "/api/v1/scripts", string(body), "script:publish",
+		f.srv.requirePermission("script", "publish"), f.srv.handlePublishScript)
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	entries, err := f.cs.ListConfigs(context.Background(), &cfgconfig.ConfigFilter{TenantID: publishTenant, Namespace: contentPublicationNamespace})
 	require.NoError(t, err)
-	f.publishAndShare(t, mrMSP, workflow.ScriptRunWorkflowName(rwScriptID), "1.0.0")
+	assert.Len(t, entries, 1, "only the fixture's own publish of 1.0.0 is recorded")
+}
 
-	client := wfEditor("rw-client", mrClient1, "script:admin")
-	gate := func(h http.Handler) http.Handler {
-		return f.srv.requirePermission("workflow", "read")(f.srv.requirePermission("script", "admin")(h))
+// mustBuild builds the one-step workflow of vs, held in publishTenant's library.
+func mustBuild(t *testing.T, vs *script.VersionedScript) *workflow.VersionedWorkflow {
+	t.Helper()
+	vw, err := workflow.BuildScriptRunWorkflow(publishTenant, vs)
+	require.NoError(t, err)
+	return vw
+}
+
+// rwChildTech is an account of the child tenant that holds workflow:execute only.
+func (f *runWorkflowFixture) rwChildTech(t *testing.T) *Principal {
+	t.Helper()
+	rec := postAccount(t, f.srv, testAdminPrincipal(), AccountRequest{
+		Username: "rw-child-tech", TenantID: rwChildTenant, Permissions: []string{"workflow:execute"},
+	})
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	return &Principal{ID: testAccountID(t, f.srv, "rw-child-tech"), Channel: AuthChannelWebCookie,
+		Assurance: session.AssuranceStrong, TenantID: rwChildTenant, Permissions: []string{"workflow:execute"}, AccountBound: true}
+}
+
+// rwHolders is the holders a WORKFLOW_NAME_AMBIGUOUS answer names.
+func rwHolders(t *testing.T, rec *httptest.ResponseRecorder) []string {
+	t.Helper()
+	require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+	var body struct {
+		Code    string   `json:"code"`
+		Holders []string `json:"holders"`
 	}
-	path := rwVersionPath("1.0.0")
-	get := (&runWorkflowFixture{srv: f.srv}).serve(t, client, http.MethodGet, rwRouteState, path, "", "", gate, f.srv.handleGetScriptRunWorkflow)
-	st := rwStateView(t, get)
-	assert.Equal(t, runWorkflowForeign, st.State)
-	assert.NotContains(t, get.Body.String(), mrMSP, "the ancestor holding the name is not named")
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	require.Equal(t, "WORKFLOW_NAME_AMBIGUOUS", body.Code)
+	return body.Holders
+}
 
-	post := (&runWorkflowFixture{srv: f.srv}).serve(t, client, http.MethodPost, rwRouteState, path, "", "workflow:write",
-		f.srv.requirePermission("workflow", "write"), f.srv.handlePostScriptRunWorkflow)
-	assert.Equal(t, http.StatusConflict, post.Code, post.Body.String())
-	assert.Equal(t, "RUN_WORKFLOW_FOREIGN", rwCode(t, post))
+// A script id the run tenant's library and an ancestor's library both hold is never
+// picked silently: run now and the state answer WORKFLOW_NAME_AMBIGUOUS with both
+// holders until ?origin= names one, and then that library's version runs, or not.
+func TestRunWorkflow_ScriptHeldByTwoLibrariesNeedsOrigin(t *testing.T) {
+	f := newRunWorkflowFixture(t)
+	childTech := f.rwChildTech(t)
+	f.receive(t, rwChildTenant, "1.0.0", "#!/bin/bash\necho child copy\n")
+
+	run := func(query string) *httptest.ResponseRecorder {
+		return f.executeReq(t, childTech, f.name, query, ExecuteWorkflowRequest{Version: "1.0.0", Inputs: rwInputs("all")})
+	}
+	assert.ElementsMatch(t, []string{rwChildTenant, publishTenant}, rwHolders(t, run("")))
+	assert.ElementsMatch(t, []string{rwChildTenant, publishTenant},
+		rwHolders(t, f.getStateQuery(t, f.person, "1.0.0", "?tenant="+rwChildTenant)), "the state too")
+	f.assertNothingStarted(t)
+
+	notPublished := run("?origin=" + rwChildTenant)
+	assert.Equal(t, http.StatusConflict, notPublished.Code, notPublished.Body.String())
+	assert.Equal(t, "VERSION_NOT_PUBLISHED", rwCode(t, notPublished), "the child's own copy was received, never published")
+	other := run("?origin=tenant-b")
+	assert.Equal(t, http.StatusNotFound, other.Code, other.Body.String())
+	f.assertNothingStarted(t)
+
+	exec := f.finishedIn(t, rwChildTenant, run("?origin="+publishTenant))
+	require.Equal(t, workflow.StatusCompleted, exec.GetStatus(), exec.GetError())
+	queued := f.queue.PeekForDevice(rwChildDev)
+	require.Len(t, queued, 1)
+	assert.Equal(t, publishTenant, queued[0].Metadata[script.MetaPinOwnerTenant])
+	assert.Equal(t, derivedHash(t, f.libraryVersion(t, publishTenant, "1.0.0")), queued[0].Metadata[script.MetaPinWorkflowContentHash])
+
+	st := rwStateView(t, f.getStateQuery(t, f.person, "1.0.0", "?tenant="+rwChildTenant+"&origin="+rwChildTenant))
+	assert.Equal(t, runWorkflowUnpublished, st.State)
+	childVW, err := workflow.BuildScriptRunWorkflow(rwChildTenant, f.libraryVersion(t, rwChildTenant, "1.0.0"))
+	require.NoError(t, err)
+	childHash, err := workflow.CanonicalWorkflowHash(childVW)
+	require.NoError(t, err)
+	assert.Equal(t, childHash, st.ContentHash, "the content hash names the library it was derived from")
+}
+
+// A targeted request (a caller naming a tenant below its own) never silently picks a
+// library below the caller's own tenant: a script only the target holds is named with
+// ?origin=. A script the caller's own tenant holds runs in the target as before.
+func TestRunWorkflow_TargetedRunNeverSilentlyPicksALibraryBelowTheCaller(t *testing.T) {
+	f := newRunWorkflowFixture(t)
+	exec := f.finishedIn(t, rwChildTenant, f.executeIn(t, f.tech, rwChildTenant, "1.0.0", rwInputs("all")))
+	require.Equal(t, workflow.StatusCompleted, exec.GetStatus(), exec.GetError())
+	require.Len(t, f.queue.PeekForDevice(rwChildDev), 1)
+
+	f.receiveScript(t, rwChildTenant, "child-only", "1.0.0", "#!/bin/bash\necho child\n")
+	name := workflow.ScriptRunWorkflowName("child-only")
+	body := ExecuteWorkflowRequest{Version: "1.0.0", Inputs: rwInputs("all")}
+	assert.Equal(t, []string{rwChildTenant}, rwHolders(t, f.executeReq(t, f.tech, name, "?tenant="+rwChildTenant, body)))
+	named := f.executeReq(t, f.tech, name, "?tenant="+rwChildTenant+"&origin="+rwChildTenant, body)
+	assert.Equal(t, http.StatusConflict, named.Code, named.Body.String())
+	assert.Equal(t, "VERSION_NOT_PUBLISHED", rwCode(t, named), "named, it resolves in that library")
+}
+
+// Execute takes the content hash the client read: other content refuses the run.
+func TestRunWorkflow_ExecuteRefusesAnotherContentHash(t *testing.T) {
+	f := newRunWorkflowFixture(t)
+	read := f.state(t, "1.0.0").ContentHash
+	stale := f.executeReq(t, f.tech, f.name, "", ExecuteWorkflowRequest{Version: "1.0.0", Inputs: rwInputs("all"),
+		ContentHash: "sha256:not-what-was-read"})
+	assert.Equal(t, http.StatusConflict, stale.Code, stale.Body.String())
+	assert.Equal(t, "CONTENT_HASH_MISMATCH", rwCode(t, stale))
+	f.assertNothingStarted(t)
+
+	exec := f.finished(t, f.executeReq(t, f.tech, f.name, "", ExecuteWorkflowRequest{Version: "1.0.0", Inputs: rwInputs("all"),
+		ContentHash: read}))
+	require.Equal(t, workflow.StatusCompleted, exec.GetStatus(), exec.GetError())
+}
+
+// A root-scoped publisher is checked with the breadth a request of its own would get
+// (accountPrincipalBreadth, hasPermission): a root-scope account holds every
+// permission, so its publish holds while it keeps root scope; flagged as a root agent
+// it holds nothing here, and demoted to a tenant-scoped account it holds script:publish
+// only while the permission is on its account.
+func TestRunWorkflow_RootScopedPublisherIsCheckedAsARequestOfItsOwn(t *testing.T) {
+	f := newRunWorkflowFixture(t)
+	ctx := context.Background()
+	rec := postAccount(t, f.srv, testAdminPrincipal(), AccountRequest{Username: "rw-root-publisher", RootScope: true})
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	f.receiveScript(t, testRootTenantID, "root-probe", "1.0.0", "#!/bin/bash\necho root\n")
+	vs, err := f.f.library.GetForTenant(testRootTenantID, "root-probe", "1.0.0")
+	require.NoError(t, err)
+	require.NoError(t, f.approvals.PutScriptPublication(ctx, ScriptPublication{TenantID: testRootTenantID, ScriptID: "root-probe",
+		Version: "1.0.0", ApprovalHash: script.ScriptApprovalHash(testRootTenantID, vs), PublishedBy: testAccountID(t, f.srv, "rw-root-publisher")}))
+	published := func() bool {
+		t.Helper()
+		ok, err := f.srv.scriptVersionPublished(ctx, testRootTenantID, vs)
+		require.NoError(t, err)
+		return ok
+	}
+	mutate := func(change func(*account)) {
+		t.Helper()
+		acct, err := f.srv.getAccount(ctx, "rw-root-publisher")
+		require.NoError(t, err)
+		change(acct)
+		require.NoError(t, f.srv.persistAccount(ctx, acct, "test-mutator"))
+		f.srv.cacheAccount(acct)
+	}
+
+	assert.True(t, published(), "a root-scope account holds every permission, as on a request of its own")
+	mutate(func(a *account) { a.AllowSoftwareAuthenticator = true })
+	assert.False(t, published(), "a root agent account holds nothing here")
+	mutate(func(a *account) {
+		a.AllowSoftwareAuthenticator = false
+		a.RootScope, a.TenantID, a.Permissions = false, testRootTenantID, []string{"script:admin"}
+	})
+	assert.False(t, published(), "demoted to a tenant-scoped account without script:publish")
+	mutate(func(a *account) { a.Permissions = append(a.Permissions, "script:publish") })
+	assert.True(t, published())
+	mutate(func(a *account) { a.Disabled = true })
+	assert.False(t, published())
+}
+
+// assertStoredCopyUnreadable checks the readers that resolve a workflow by name in the
+// store (grant route resolver, approval resolver, ListWorkflows, the chain lists and
+// resolvers) treat the stored script-run copy planted as not held.
+func (f *runWorkflowFixture) assertStoredCopyUnreadable(t *testing.T, planted *workflow.VersionedWorkflow) {
+	t.Helper()
+	ctx := context.Background()
+
+	run := &RunBinding{ID: "rw-run", GrantID: "rw-grant", TenantID: publishTenant, GrantTenantID: publishTenant}
+	env, err := f.srv.automationWorkflowEnv()
+	require.NoError(t, err)
+	grantRec := httptest.NewRecorder()
+	grantReq := httptest.NewRequest(http.MethodPost, "/api/v1/automation/runs/rw-run/workflows/"+f.name, nil)
+	res, ok := f.srv.resolveGrantWorkflow(grantRec, grantReq, run, env,
+		&AutomationWorkflowRunRequest{Version: planted.SemanticVersion.String()}, &workflowRunEvidence{name: f.name})
+	assert.False(t, ok, "grant route resolved a stored script-run copy: %+v", res)
+	assert.Equal(t, http.StatusNotFound, grantRec.Code, grantRec.Body.String())
+
+	_, _, err = f.srv.resolveApprovableWorkflow(ctx, f.cs, publishTenant, f.name, planted.SemanticVersion.String())
+	assert.ErrorIs(t, err, workflow.ErrWorkflowNotFound)
+
+	listed, err := workflow.NewWorkflowStore(f.cs, publishTenant).ListWorkflows(ctx)
+	require.NoError(t, err)
+	for _, vw := range listed {
+		assert.NotEqual(t, f.name, vw.Name, "ListWorkflows listed the stored copy")
+	}
+	inChain, err := workflow.ListInherited(ctx, f.cs, []string{publishTenant})
+	require.NoError(t, err)
+	for _, e := range inChain {
+		assert.NotEqual(t, f.name, e.Workflow.Name, "ListInherited listed the stored copy")
+	}
+	_, _, err = workflow.ResolveLatestInherited(ctx, f.cs, []string{publishTenant}, f.name, "")
+	assert.ErrorIs(t, err, workflow.ErrWorkflowNotFound)
+
+	rec := f.serve(t, f.person, http.MethodGet, "/api/v1/workflows", "/api/v1/workflows", "", "",
+		f.srv.requirePermission("workflow", "read"), f.srv.workflowHandler.handleListWorkflows)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.NotContains(t, rec.Body.String(), f.name, "the list route showed the stored copy")
 }

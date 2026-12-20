@@ -285,7 +285,7 @@ func (a *triggerSetupAuthorizer) findGrant(ctx context.Context, t *trigger.Trigg
 // variables hold (checkTriggerRunInputs); for a grant authority it must also be approved
 // for automation.
 func (a *triggerSetupAuthorizer) checkVersion(ctx context.Context, t *trigger.Trigger) error {
-	vw, err := a.loadPinnedVersion(ctx, t)
+	vw, owner, err := a.loadPinnedVersion(ctx, t)
 	if err != nil {
 		return err
 	}
@@ -295,7 +295,7 @@ func (a *triggerSetupAuthorizer) checkVersion(ctx context.Context, t *trigger.Tr
 	if t.EffectiveAuthorityKind() != trigger.AuthorityGrant {
 		return nil
 	}
-	return a.checkApprovedForAutomation(ctx, t, vw)
+	return a.checkApprovedForAutomation(ctx, t, vw, owner)
 }
 
 // checkTriggerRunInputs refuses a trigger of a version whose script steps read run inputs
@@ -345,37 +345,40 @@ func checkTriggerTargets(w workflow.Workflow, values map[string]interface{}) err
 
 // loadPinnedVersion loads the exact pinned version from the trigger's tenant store,
 // verifies its publication and pins its content hash on t (WorkflowHash), through the
-// same loadPublishedVersion the fire-time check uses.
-func (a *triggerSetupAuthorizer) loadPinnedVersion(ctx context.Context, t *trigger.Trigger) (*workflow.VersionedWorkflow, error) {
+// same loadPublishedVersion the fire-time check uses. It returns the version and the
+// tenant that owns it (for a script-run workflow, the tenant whose library holds the
+// script).
+func (a *triggerSetupAuthorizer) loadPinnedVersion(ctx context.Context, t *trigger.Trigger) (*workflow.VersionedWorkflow, string, error) {
 	if t.WorkflowVersion == "" {
-		return nil, trigger.NewSetupError(trigger.ErrSetupInvalid, "not_pinned", "a pinned workflow_version is required")
+		return nil, "", trigger.NewSetupError(trigger.ErrSetupInvalid, "not_pinned", "a pinned workflow_version is required")
 	}
 	if _, err := workflow.ParseSemanticVersion(t.WorkflowVersion); err != nil {
-		return nil, trigger.NewSetupError(trigger.ErrSetupInvalid, "version_invalid", "workflow_version must be an exact semantic version")
+		return nil, "", trigger.NewSetupError(trigger.ErrSetupInvalid, "version_invalid", "workflow_version must be an exact semantic version")
 	}
 	if a.h == nil || a.h.configStore == nil {
-		return nil, errors.New("workflow store not available")
+		return nil, "", errors.New("workflow store not available")
 	}
-	vw, hash, err := a.s.loadPublishedVersion(ctx, a.h.configStore, t.TenantID, t.WorkflowName, t.WorkflowVersion)
+	vw, hash, owner, err := a.s.loadPublishedVersion(ctx, a.h.configStore, t.TenantID, t.WorkflowName, t.WorkflowVersion)
 	switch {
 	case errors.Is(err, errPinnedVersionNotVerified):
-		return nil, setupForbidden("version_not_published", "the pinned workflow version is not published")
+		return nil, "", setupForbidden("version_not_published", "the pinned workflow version is not published")
 	case err != nil:
-		return nil, trigger.NewSetupError(trigger.ErrSetupInvalid, "version_not_found", "the pinned workflow version was not found")
+		return nil, "", trigger.NewSetupError(trigger.ErrSetupInvalid, "version_not_found", "the pinned workflow version was not found")
 	}
 	t.WorkflowHash = hash
-	return vw, nil
+	return vw, owner, nil
 }
 
 // checkApprovedForAutomation requires vw to be approved for automation the way an
-// automation grant's workflow run requires (ContentApprovalEvaluator.EvaluateWorkflow).
-func (a *triggerSetupAuthorizer) checkApprovedForAutomation(ctx context.Context, t *trigger.Trigger, vw *workflow.VersionedWorkflow) error {
+// automation grant's workflow run requires (ContentApprovalEvaluator.EvaluateWorkflow),
+// evaluated against owner, the tenant that owns the version.
+func (a *triggerSetupAuthorizer) checkApprovedForAutomation(ctx context.Context, t *trigger.Trigger, vw *workflow.VersionedWorkflow, owner string) error {
 	notApproved := trigger.NewSetupError(trigger.ErrSetupInvalid, "version_not_approved", "the pinned workflow version is not approved for automation")
 	env, err := a.s.automationWorkflowEnv()
 	if err != nil {
 		return notApproved
 	}
-	d, err := env.evaluator.EvaluateWorkflow(ctx, t.TenantID, vw, t.TenantID)
+	d, err := env.evaluator.EvaluateWorkflow(ctx, t.TenantID, vw, owner)
 	if err != nil || d.State != ContentDecisionApproved {
 		return notApproved
 	}

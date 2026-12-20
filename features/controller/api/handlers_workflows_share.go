@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/gorilla/mux"
@@ -262,6 +263,12 @@ func (h *WorkflowHandler) loadShareTarget(w http.ResponseWriter, r *http.Request
 func (h *WorkflowHandler) handleShareWorkflow(w http.ResponseWriter, r *http.Request) {
 	target, ok := h.loadShareTarget(w, r)
 	if !ok {
+		return
+	}
+	if strings.HasPrefix(target.name, workflow.ScriptRunWorkflowPrefix) {
+		// A script-run workflow is derived from the script library and never stored: a
+		// stored version of the name is never shared.
+		h.sendJSON(w, http.StatusConflict, scriptRunReservedBody())
 		return
 	}
 	sv, ok := h.decodeShareRequest(w, r)

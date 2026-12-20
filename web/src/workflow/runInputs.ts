@@ -91,7 +91,8 @@ export class RunError extends Error {
  * per-input errors) throws a RunError whose fieldErrors maps input name to
  * message; any other failure throws a RunError with no field errors. `version`,
  * when set, is the exact version the run must start (refused unless it is the
- * published version the name resolves to).
+ * published version the name resolves to). `contentHash`, when set, is the content
+ * hash the client read: the run is refused (CONTENT_HASH_MISMATCH) for other content.
  */
 export async function startWorkflowRun(
   workflowName: string,
@@ -100,10 +101,12 @@ export async function startWorkflowRun(
   target?: WorkflowTarget,
   label?: TenantLabeler,
   version?: string,
+  contentHash?: string,
 ): Promise<string | null> {
   const body: Record<string, unknown> = { variables }
   if (Object.keys(inputs).length > 0) body.inputs = inputs
   if (version !== undefined) body.version = version
+  if (contentHash !== undefined) body.content_hash = contentHash
   const response = await apiFetch(`/api/v1/workflows/${encodeURIComponent(workflowName)}/execute${workflowQuery(target)}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
