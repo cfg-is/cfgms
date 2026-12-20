@@ -38,8 +38,14 @@ and launchd on macOS. The source contract is
 [`cfgms-steward install`](../../cmd/steward/main.go) and its
 [service managers](../../cmd/steward/service/). Installation requires the
 appropriate elevated privileges. Use `--regtoken-file` with the required
-platform access controls. The legacy `--regtoken` argument has been removed. Do not hand-create service definitions that bypass installation
-and trust setup.
+platform access controls. `--regtoken` is not accepted for installation. A
+service definition installed by release v0.10.5, which passes `--regtoken TOKEN`
+through the launcher, still runs: the launcher drops the pair, and a registered
+steward rewrites the definition so the value becomes the placeholder
+`legacy-token-removed` (on macOS the loaded launchd job keeps the old arguments
+until the plist is next loaded, normally at reboot); see the
+[steward operating model](../architecture/steward-operating-model.md#floor-installed-service-definitions).
+Do not hand-create service definitions that bypass installation and trust setup.
 
 ## Deployment and release instructions
 

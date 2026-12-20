@@ -86,13 +86,17 @@ func serviceRegistrationOK(name string) (bool, error) {
 // than the ~10-line duplication for a story this size. The const comments above
 // call out the fields that MUST stay in sync.
 //
+// A legacy --regtoken pair in the --child-args value (a floor-installed
+// definition, see legacy_regtoken.go) keeps the flag with its value replaced
+// by the placeholder, as the steward's service definition rewrite does
+// (launcherArgsForRepair), so the re-created service never carries the token
+// and a fallback to the v0.10.5 steward still starts.
+//
 // name is a parameter (not the launcherServiceName const) so tests can exercise
 // this against a unique throwaway service without ever touching the host's real
 // CFGMSSteward registration.
 func repairServiceRegistration(name, exePath string, args []string) error {
-	if err := rejectRegtokenValue(args); err != nil {
-		return err
-	}
+	args = launcherArgsForRepair(args)
 	scm, err := mgr.Connect()
 	if err != nil {
 		return fmt.Errorf("connect SCM: %w", err)
@@ -137,7 +141,8 @@ func repairServiceRegistration(name, exePath string, args []string) error {
 // re-creates the service from the currently-running process's own arguments
 // (os.Args[1:]) so a repaired service starts with the same
 // --root/--child-args the operator originally configured. Those child args carry
-// only the registration token file path (--regtoken-file), never the token.
+// only the registration token file path (--regtoken-file); a legacy token
+// value is replaced by the placeholder in repairServiceRegistration.
 //
 // It acts ONLY when this process is actually running AS the CFGMSSteward SCM
 // service: the SCM started it as a service under that name

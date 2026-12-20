@@ -84,6 +84,9 @@ func TestHelperProcess(t *testing.T) {
 	if mf := os.Getenv("FAKE_STEWARD_RECORD_MANAGED_FILE"); mf != "" {
 		_ = os.WriteFile(mf, []byte(os.Getenv(version.EnvStewardLauncherManaged)), 0o600)
 	}
+	if cf := os.Getenv("FAKE_STEWARD_RECORD_CHILD_FILE"); cf != "" {
+		_ = os.WriteFile(cf, []byte(os.Getenv(version.EnvStewardLauncherChild)), 0o600)
+	}
 	if lf := os.Getenv("FAKE_STEWARD_RECORD_LAUNCHER_VERSION_FILE"); lf != "" {
 		_ = os.WriteFile(lf, []byte(os.Getenv(version.EnvLauncherVersion)), 0o600)
 	}
@@ -211,34 +214,6 @@ func envForChild(t *testing.T, knobs map[string]string) {
 	t.Setenv("GO_WANT_HELPER_PROCESS", "1")
 	for k, v := range knobs {
 		t.Setenv(k, v)
-	}
-}
-
-func TestSupervise_RejectsRegtokenChildArg(t *testing.T) {
-	for _, extra := range [][]string{
-		{"--regtoken", "abc"},
-		{"--regtoken=abc"},
-		{"--regtoken abc"},
-	} {
-		l := newLayout(t)
-		var stdout bytes.Buffer
-		s := &Supervisor{Layout: l, Stdout: &stdout, Stderr: &bytes.Buffer{}, ExtraArgs: extra}
-		err := runSupervisor(t, s, 2*time.Second)
-		if err == nil || !strings.Contains(err.Error(), "--regtoken-file") {
-			t.Fatalf("ExtraArgs %q: want error naming --regtoken-file, got %v", extra, err)
-		}
-		if strings.Contains(err.Error(), "abc") {
-			t.Fatalf("ExtraArgs %q: error echoed the value: %v", extra, err)
-		}
-	}
-
-	// The file form is accepted: it gets past the check and fails later on the
-	// missing current.txt, not on the argument.
-	s := &Supervisor{Layout: newLayout(t), Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{},
-		ExtraArgs: []string{"--regtoken-file", "/p"}}
-	err := runSupervisor(t, s, 2*time.Second)
-	if err != nil && strings.Contains(err.Error(), "--regtoken") {
-		t.Fatalf("--regtoken-file must be accepted, got %v", err)
 	}
 }
 
@@ -826,6 +801,38 @@ func TestExecOnce_SetsLauncherManagedEnvOnChild(t *testing.T) {
 	if string(got) != "1" {
 		t.Errorf("child saw %s=%q, want \"1\" — execOnce must mark the steward child as launcher-managed (#2003)",
 			version.EnvStewardLauncherManaged, string(got))
+	}
+}
+
+// TestExecOnce_SetsLauncherChildEnvOnChild: the launcher marks the steward it
+// starts with CFGMS_STEWARD_LAUNCHER_CHILD=1, the child-only marker the steward
+// needs to run without flags as a service steward (it removes the marker from
+// its own environment at start, so its children never see it).
+func TestExecOnce_SetsLauncherChildEnvOnChild(t *testing.T) {
+	recordFile := filepath.Join(t.TempDir(), "child")
+	t.Setenv("GO_WANT_HELPER_PROCESS", "1")
+	t.Setenv("FAKE_STEWARD_RECORD_CHILD_FILE", recordFile)
+	t.Setenv("FAKE_STEWARD_EXIT_CODE", "0")
+	t.Setenv(version.EnvStewardLauncherChild, "")
+
+	s := &Supervisor{
+		Layout:    newLayout(t),
+		Stdout:    &bytes.Buffer{},
+		Stderr:    &bytes.Buffer{},
+		ExtraArgs: []string{"-test.run=TestHelperProcess"},
+		clock:     &scriptedClock{},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := s.execOnce(ctx, "v1", helperExe(t)); err != nil {
+		t.Fatalf("execOnce returned error: %v", err)
+	}
+	got, err := os.ReadFile(recordFile) //nolint:gosec // test temp path
+	if err != nil {
+		t.Fatalf("read recorded child marker: %v", err)
+	}
+	if string(got) != "1" {
+		t.Errorf("child saw %s=%q, want \"1\"", version.EnvStewardLauncherChild, string(got))
 	}
 }
 
