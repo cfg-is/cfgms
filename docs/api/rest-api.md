@@ -1629,8 +1629,10 @@ caller scope is refused with `403 FORBIDDEN` (Issue #4316 fail-closed contract).
 
 **Account binding:** the certificate carries the caller's account ID in a CFGMS
 account-binding extension; verifiers authorize against that ID, and the `CommonName` is
-display-only. A caller that is not account-bound (the bootstrap mTLS admin, an API key, a
-CLI session with no bound account) is refused with `403 ACCOUNT_BINDING_REQUIRED` and
+display-only. An admin certificate with no bound account is refused at authentication
+with `403 ADMIN_CERT_UNBOUND`, and a scoped API key is refused by the assurance floor with
+`403 INSUFFICIENT_PERMISSIONS`, before the handler runs. The handler refuses any other
+principal that is not account-bound with `403 ACCOUNT_BINDING_REQUIRED`. In each case
 nothing is issued. A certificate issued without the extension is refused by the
 controller and the steward; request a new credential.
 

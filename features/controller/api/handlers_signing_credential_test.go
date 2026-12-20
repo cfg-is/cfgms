@@ -42,10 +42,10 @@ func generateSigningCredentialTestKey(t *testing.T) (*ecdsa.PrivateKey, string) 
 	return priv, string(pubPEM)
 }
 
-// issueSigningCredentialAdminCert issues an mTLS admin certificate (bootstrap-fallback
-// principal — no bound account) usable to drive the full router path in tests, mirroring
-// TestHandleRotateSigningCert_AdminSuccess in handlers_certificates_test.go.
-func issueSigningCredentialAdminCert(t *testing.T, certMgr *cert.Manager, commonName string) *x509.Certificate {
+// issueUnboundSigningCredentialAdminCert issues an admin-marked mTLS certificate whose
+// serial is bound to no account, so a request presenting it is refused at authentication
+// (ADMIN_CERT_UNBOUND).
+func issueUnboundSigningCredentialAdminCert(t *testing.T, certMgr *cert.Manager, commonName string) *x509.Certificate {
 	t.Helper()
 	issued, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
 		CommonName:       commonName,
@@ -56,6 +56,15 @@ func issueSigningCredentialAdminCert(t *testing.T, certMgr *cert.Manager, common
 	require.NoError(t, err)
 	x509Cert, err := cert.ParseCertificateFromPEM(issued.CertificatePEM)
 	require.NoError(t, err)
+	return x509Cert
+}
+
+// issueSigningCredentialAdminCert issues an mTLS admin certificate and binds it to a test
+// administrator account, usable to drive the full router path in tests, mirroring
+// TestHandleRotateSigningCert_AdminSuccess in handlers_certificates_test.go.
+func issueSigningCredentialAdminCert(t *testing.T, certMgr *cert.Manager, commonName string) *x509.Certificate {
+	t.Helper()
+	x509Cert := issueUnboundSigningCredentialAdminCert(t, certMgr, commonName)
 	bindTestAdminCert(t, x509Cert)
 	return x509Cert
 }
@@ -603,4 +612,69 @@ func TestHandleRequestSigningCredential_NoActor_Returns401(t *testing.T) {
 	entries := auditEntriesByAction(t, server, "signing_credential_issued")
 	require.Len(t, entries, 1)
 	assert.Equal(t, accountID, entries[0].UserID)
+}
+
+// TestHandleRequestSigningCredential_UnboundAdminCert_Returns403AdminCertUnbound: an
+// admin-marked certificate bound to no account is refused at the authentication edge with
+// 403 ADMIN_CERT_UNBOUND, before the handler runs, and no credential is issued.
+func TestHandleRequestSigningCredential_UnboundAdminCert_Returns403AdminCertUnbound(t *testing.T) {
+	server, certMgr := setupCertTestServer(t)
+	adminCert := issueUnboundSigningCredentialAdminCert(t, certMgr, "unbound-operator-admin")
+	_, pubPEM := generateSigningCredentialTestKey(t)
+	body, err := json.Marshal(SigningCredentialRequest{PublicKeyPEM: pubPEM})
+	require.NoError(t, err)
+
+	before, err := certMgr.ListCertificates()
+	require.NoError(t, err)
+
+	req := httptest.NewRequest("POST", "/api/v1/signing-credential/request", bytes.NewReader(body))
+	req.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{adminCert}}
+	rec := httptest.NewRecorder()
+	server.router.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+	var errResp ErrorResponse
+	require.NoError(t, json.NewDecoder(rec.Body).Decode(&errResp))
+	assert.Equal(t, "ADMIN_CERT_UNBOUND", errResp.Error.Code)
+
+	after, err := certMgr.ListCertificates()
+	require.NoError(t, err)
+	assert.Len(t, after, len(before), "no credential may be issued")
+}
+
+// TestHandleRequestSigningCredential_NotAccountBound_Returns403AccountBindingRequired: a
+// Strong-assurance principal with an ID but no bound account that reaches the handler is
+// refused by the handler's own check with 403 ACCOUNT_BINDING_REQUIRED; no credential is
+// issued and nothing is audited.
+func TestHandleRequestSigningCredential_NotAccountBound_Returns403AccountBindingRequired(t *testing.T) {
+	server, certMgr := setupCertTestServer(t)
+	_, pubPEM := generateSigningCredentialTestKey(t)
+	body, err := json.Marshal(SigningCredentialRequest{PublicKeyPEM: pubPEM})
+	require.NoError(t, err)
+
+	before, err := certMgr.ListCertificates()
+	require.NoError(t, err)
+
+	principal := &Principal{
+		ID:           "not-account-bound",
+		Name:         "not-account-bound",
+		Assurance:    session.AssuranceStrong,
+		AccountBound: false,
+	}
+	req := httptest.NewRequest("POST", "/api/v1/signing-credential/request", bytes.NewReader(body))
+	ctx := context.WithValue(req.Context(), principalContextKey, principal)
+	ctx = context.WithValue(ctx, ctxkeys.TenantScopeKey, ctxkeys.NewRootScope())
+	req = req.WithContext(ctx)
+	rec := httptest.NewRecorder()
+	server.handleRequestSigningCredential(rec, req)
+
+	require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+	var errResp ErrorResponse
+	require.NoError(t, json.NewDecoder(rec.Body).Decode(&errResp))
+	assert.Equal(t, "ACCOUNT_BINDING_REQUIRED", errResp.Error.Code)
+
+	after, err := certMgr.ListCertificates()
+	require.NoError(t, err)
+	assert.Len(t, after, len(before), "no credential may be issued")
+	assert.Empty(t, auditEntriesByAction(t, server, "signing_credential_issued"))
 }
