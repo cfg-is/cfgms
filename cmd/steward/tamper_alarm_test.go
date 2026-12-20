@@ -7,8 +7,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -18,6 +20,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/grpclog"
 
 	"github.com/cfgis/cfgms/features/steward/client"
 	"github.com/cfgis/cfgms/pkg/cert"
@@ -340,17 +343,214 @@ func allGoroutineStacks() []byte {
 	}
 }
 
+// grpcLogTail keeps the last grpcLogTailCap entries gRPC logged in this test
+// process (channel and subchannel state changes, each failed connect attempt
+// with its error), so a link timeout report shows what the client's gRPC
+// channel did while the test waited. Nothing is written to the test output
+// unless a report includes it. Entries that only restate the dial target or the
+// balancer configuration are dropped.
+var grpcLogTail = &logTail{max: grpcLogTailCap, drop: []string{
+	"original dial target is", "parsed dial target is", "Channel authority set to",
+	"Resolver state updated", "Channel switches to new LB policy", "Received new config",
+	"health listener is disabled", "Closing the name resolver", "ccBalancerWrapper: closing",
+	"Subchannel created", "Subchannel deleted", "Channel deleted", "Channel created for target",
+}}
+
+const grpcLogTailCap = 800
+
+func init() {
+	// gRPC requires its logger to be set before any gRPC call; package init
+	// runs before every test in the package. The info writer already receives
+	// every warning and error, so the higher levels discard theirs. gRPC's own
+	// stderr output is off for this package's tests; reports carry the tail.
+	grpclog.SetLoggerV2(grpclog.NewLoggerV2WithVerbosity(grpcLogTail, io.Discard, io.Discard, 2))
+}
+
+// logTail is an io.Writer that keeps the last max entries written to it, with
+// the time each was written. Each Write is one entry: its whitespace is
+// collapsed onto one line, a leading log date and time is removed, and it is cut
+// at logTailEntryMax bytes. An entry containing one of drop is not kept.
+type logTail struct {
+	mu      sync.Mutex
+	max     int
+	drop    []string
+	entries []tailEntry
+}
+
+type tailEntry struct {
+	at   time.Time
+	text string
+}
+
+const logTailEntryMax = 300
+
+// logDateTime matches the date and time the standard logger puts first.
+var logDateTime = regexp.MustCompile(`^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} `)
+
+func (l *logTail) Write(p []byte) (int, error) {
+	l.add(time.Now(), string(p))
+	return len(p), nil
+}
+
+func (l *logTail) add(at time.Time, text string) {
+	entry := logDateTime.ReplaceAllString(strings.Join(strings.Fields(text), " "), "")
+	for _, d := range l.drop {
+		if strings.Contains(entry, d) {
+			return
+		}
+	}
+	if len(entry) > logTailEntryMax {
+		entry = entry[:logTailEntryMax] + "..."
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.entries) >= l.max {
+		l.entries = append(l.entries[:0], l.entries[1:]...)
+	}
+	l.entries = append(l.entries, tailEntry{at: at, text: entry})
+}
+
+// snapshot returns the kept entries, oldest first, each prefixed with the
+// wall-clock time it was written at.
+func (l *logTail) snapshot() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make([]string, 0, len(l.entries))
+	for _, e := range l.entries {
+		out = append(out, e.at.Format("15:04:05.000")+" "+e.text)
+	}
+	return out
+}
+
+func TestLogTail_KeepsTheLastEntriesInOrderOnOneLineEach(t *testing.T) {
+	tail := &logTail{max: 3, drop: []string{"noise"}}
+	long := strings.Repeat("x", logTailEntryMax+10)
+	for _, entry := range []string{"one\n", "two {\n  \"a\": 1\n}\n", "some noise\n", "2026/12/19 19:59:56 three\n", long} {
+		n, err := tail.Write([]byte(entry))
+		require.NoError(t, err)
+		assert.Equal(t, len(entry), n)
+	}
+	got := tail.snapshot()
+	require.Len(t, got, 3)
+	for i, want := range []string{`two { "a": 1 }`, "three", long[:logTailEntryMax] + "..."} {
+		assert.True(t, strings.HasSuffix(got[i], " "+want), "entry %d is %q", i, got[i])
+	}
+}
+
 // linkTimeoutReport describes what the test server can observe about the
-// alarm link (registry contents, admission attempts, last admission error)
-// followed by an all-goroutine stack dump.
+// alarm link (registry contents, admission attempts, last admission error, the
+// server-side timeline of link opens and the QUIC connections holding a
+// slot), the last lines gRPC logged in this process, an all-goroutine stack
+// dump, and last a one-line-per-stack goroutine summary.
 func linkTimeoutReport(srv *roServer) string {
+	var b strings.Builder
+	b.WriteString(linkStateSummary(srv))
+	b.WriteString("server timeline:\n")
+	for _, line := range srv.trace.snapshot() {
+		b.WriteString("  " + line + "\n")
+	}
+	b.WriteString("gRPC log tail:\n")
+	for _, line := range grpcLogTail.snapshot() {
+		b.WriteString("  " + line + "\n")
+	}
+	stacks := allGoroutineStacks()
+	fmt.Fprintf(&b, "all goroutine stacks:\n%s", stacks)
+	// The summary comes last: a CI log that keeps only its tail keeps it.
+	b.WriteString("\ngoroutine summary:\n")
+	for _, line := range goroutineSummary(stacks) {
+		b.WriteString("  " + line + "\n")
+	}
+	return b.String()
+}
+
+// waitMinutes matches the wait time a goroutine header carries.
+var waitMinutes = regexp.MustCompile(`, \d+ minutes?`)
+
+// goroutineSummary condenses an all-goroutine stack dump to one line per
+// distinct stack that runs QUIC, gRPC or CFGMS code: the count, the wait state
+// and the innermost functions, with module prefixes shortened. Other stacks are
+// only counted.
+func goroutineSummary(dump []byte) []string {
+	interesting := []string{"quic-go", "google.golang.org/grpc", "cfgis/cfgms"}
+	shorten := strings.NewReplacer("github.com/cfgis/cfgms/", "", "google.golang.org/grpc/", "grpc/",
+		"google.golang.org/grpc.", "grpc.", "github.com/quic-go/quic-go", "quic")
+	counts := map[string]int{}
+	var order []string
+	other := 0
+	for _, block := range strings.Split(string(dump), "\n\n") {
+		lines := strings.Split(strings.TrimSpace(block), "\n")
+		if len(lines) < 2 || !strings.HasPrefix(lines[0], "goroutine ") {
+			continue
+		}
+		state := lines[0]
+		if i := strings.Index(state, "["); i >= 0 {
+			state = waitMinutes.ReplaceAllString(strings.TrimSuffix(state[i:], ":"), "")
+		}
+		var funcs []string
+		hit := false
+		for _, line := range lines[1:] {
+			if strings.HasPrefix(line, "\t") || strings.HasPrefix(line, "created by ") {
+				continue
+			}
+			for _, k := range interesting {
+				if strings.Contains(line, k) {
+					hit = true
+				}
+			}
+			if i := strings.LastIndex(line, "("); i > 0 {
+				line = line[:i]
+			}
+			if len(funcs) < 8 {
+				funcs = append(funcs, shorten.Replace(line))
+			}
+		}
+		if !hit {
+			other++
+			continue
+		}
+		key := state + " " + strings.Join(funcs, " < ")
+		if counts[key] == 0 {
+			order = append(order, key)
+		}
+		counts[key]++
+	}
+	out := make([]string, 0, len(order)+1)
+	for _, k := range order {
+		out = append(out, fmt.Sprintf("x%d %s", counts[k], k))
+	}
+	return append(out, fmt.Sprintf("other goroutines: %d", other))
+}
+
+func TestGoroutineSummary_GroupsInterestingStacks(t *testing.T) {
+	dump := "goroutine 1 [running]:\nmain.main()\n\t/x/main.go:1 +0x1\n\n" +
+		"goroutine 7 [select, 2 minutes]:\ngithub.com/quic-go/quic-go.(*Conn).run(0x1)\n\t/q/conn.go:9 +0x2\ncreated by github.com/quic-go/quic-go.dial in goroutine 6\n\t/q/client.go:3 +0x3\n\n" +
+		"goroutine 8 [select]:\ngithub.com/quic-go/quic-go.(*Conn).run(0x2)\n\t/q/conn.go:9 +0x2\n"
+	assert.Equal(t, []string{"x2 [select] quic.(*Conn).run", "other goroutines: 1"}, goroutineSummary([]byte(dump)))
+}
+
+func TestLinkTimeoutReport_EndsWithTheGoroutineSummary(t *testing.T) {
+	srv := newROServer(t)
+	report := linkTimeoutReport(srv)
+	i := strings.LastIndex(report, "goroutine summary:\n")
+	require.Greater(t, i, strings.Index(report, "all goroutine stacks:"), "the summary follows the full dump")
+	tail := report[i:]
+	assert.Contains(t, tail, "cmd/steward.TestLinkTimeoutReport_EndsWithTheGoroutineSummary", "the summary names the calling test's stack")
+	assert.Contains(t, tail, "other goroutines: ")
+}
+
+// linkStateSummary is the counters part of linkTimeoutReport.
+func linkStateSummary(srv *roServer) string {
 	lastErr := "none"
 	if err := srv.lastAdmissionError(); err != nil {
 		lastErr = err.Error()
 	}
 	serials := srv.handshakeSerials()
-	return fmt.Sprintf("registered stewards: %d\nadmission attempts: %d (client serials %v)\nlast admission error: %s\nall goroutine stacks:\n%s",
-		srv.reg.Count(), len(serials), serials, lastErr, allGoroutineStacks())
+	quicConns := -1
+	if srv.ln != nil {
+		quicConns = srv.ln.ActiveConnections()
+	}
+	return fmt.Sprintf("report time: %s\nregistered stewards: %d\nadmission attempts: %d (client serials %v)\nlast admission error: %s\nQUIC connections holding a listener slot: %d\n",
+		time.Now().Format("15:04:05.000"), srv.reg.Count(), len(serials), serials, lastErr, quicConns)
 }
 
 // reasonTimeoutReport takes no tamperAlarm: it is called while run is live, and
