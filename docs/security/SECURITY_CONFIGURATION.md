@@ -148,12 +148,25 @@ an admin certificate bound to it. It holds only 16 permissions:
 `module:list-approvals`. Everything else is refused with `403`, including credential,
 role, API-key, trust and tenant-crossing administration, and the refusal is audited
 (`authorization.root_agent_denied`) with the software-authenticator marker,
-`root_scope: true` and a `reason`. The limit follows the flag, not the credential
-used and not the setting: a human credential added later, or the setting being turned
-off, does not return the account to full administrator. Clearing the flag does, and
+`root_scope: true`, a `reason` and the `channel` of the credential that made the
+request (`mtls`, `cfg_bearer`, `web_cookie`). A refusal of a request made with an
+admin certificate also records `cert_serial`, the serial of that certificate, so an
+operator can tell it from a session request and revoke it. The limit follows the
+flag, not the credential used and not the setting: a human credential added later, or
+the setting being turned off, does not return the account to full administrator. Clearing the flag does, and
 needs another root caller and a presence tap; a flagged account cannot clear its own
 flag. `account:create` is limited to creating a new tenant-scoped account (no
 `root_scope`, no existing username, no `reset_credentials`).
+
+A root agent account may hold an admin certificate. An administrator binds or rotates
+it, or approves a credential request onto the account, and the account renews the
+certificate itself with `POST /api/v1/credential-renewal`; the renewed certificate
+carries the same markers as the one presented. The certificate adds no permission: it
+authenticates with Strong assurance, still holds only the 16 permissions above, and a
+permission that needs a presence tap still needs one. The account cannot bind or rotate
+its own certificates. While an admin certificate is bound, the account's software
+authenticator is not usable (`root_agent_cert_bound`), and the flag cannot be set on an
+account that already holds one.
 
 Tenant crossing is unchanged: the account acts below root only through a crossing
 grant or break-glass, and it cannot create one.
