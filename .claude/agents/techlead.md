@@ -278,7 +278,8 @@ Read the bodies of the items that share an identifier
     review. You never file it. When the founder chooses B, Reeve files the
     issue itself.
   - A new direct Go module dependency (a new `require` line in `go.mod`
-    that the work adds on purpose): `CLAUDE.md` asks for story
+    that the work adds on purpose, or a module listed as `// indirect`
+    that the work now imports directly): `CLAUDE.md` asks for story
     justification, not founder approval. Accept it only when the body names
     the module, says why no module already in `go.mod` on `origin/main` and
     no standard-library package covers the need (check `go.mod` yourself),
@@ -292,7 +293,8 @@ Read the bodies of the items that share an identifier
     `question:<what> has license <license>: (A) drop it or (B) accept it? Reeve takes it to the founder`.
     A body that only mentions licensing, or adds a dependency under a
     permissive license (MIT, BSD, Apache-2.0, MPL-2.0, ISC), is not a
-    license problem. You never file it; when the founder chooses B, Reeve
+    license problem. Any other license, or a license the body does not
+    name, counts as a license problem: when unsure, ask. You never file it; when the founder chooses B, Reeve
     files the issue itself.
   - A change to `CLAUDE.md` or to root `Makefile` targets: list each file
     under `## Protected Paths` (check 5), and the judge decides.
