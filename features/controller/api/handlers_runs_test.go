@@ -717,6 +717,42 @@ func TestGetRunJobs_RejectedJobNamesTheStewardReason(t *testing.T) {
 	assert.EqualValues(t, 1, job["exit_code"])
 }
 
+// TestGetRunJobs_DeduplicatedJobSaysWhy verifies that a second identical library
+// script run for a device whose queue still holds the first run's execution reads
+// back cancelled, and its job cancelled with result_code "deduplicated" and a
+// result_detail that says why it did not run.
+func TestGetRunJobs_DeduplicatedJobSaysWhy(t *testing.T) {
+	stewards := []fleet.StewardResult{{ID: "device-dedup", TenantID: "test-tenant"}}
+	server, _, queue := setupRunServer(t, stewards)
+	execPrincipal := runPrincipal("exec-caller", []string{"steward:execute-scripts"}, "test-tenant")
+	storeRunScript(t, server, "test-tenant", "check", "1.0.0", "echo check\n")
+	readKey := NewTestKey(t, server, []string{"steward:read-scripts"})
+
+	startStepRun(t, server, "test-tenant", execPrincipal.ID, "check")
+	runID := startStepRun(t, server, "test-tenant", execPrincipal.ID, "check")
+	require.Equal(t, 1, queue.GetQueueDepth("device-dedup"), "the queue keeps only the first run's entry")
+
+	runRec := getRun(t, server, readKey, runID)
+	require.Equal(t, http.StatusOK, runRec.Code, runRec.Body.String())
+	var runResp APIResponse
+	require.NoError(t, json.Unmarshal(runRec.Body.Bytes(), &runResp))
+	runData, ok := runResp.Data.(map[string]interface{})
+	require.True(t, ok, "GET response data must be an object")
+	assert.Equal(t, "cancelled", runData["status"])
+
+	jobsRec := getRunJobs(t, server, readKey, runID)
+	require.Equal(t, http.StatusOK, jobsRec.Code, jobsRec.Body.String())
+	var jobsResp struct {
+		Data []map[string]interface{} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(jobsRec.Body.Bytes(), &jobsResp))
+	require.Len(t, jobsResp.Data, 1)
+	job := jobsResp.Data[0]
+	assert.Equal(t, "cancelled", job["status"])
+	assert.Equal(t, "deduplicated", job["result_code"])
+	assert.Equal(t, "not run: the same script run was already queued for this device", job["result_detail"])
+}
+
 // ---- [REQUIRED TEST] Permission gates ---------------------------------------
 
 // TestRunEndpoints_PermissionGates verifies that POST/DELETE require

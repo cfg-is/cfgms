@@ -362,6 +362,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A library script run started for a device whose queue already holds the same execution, not
+  yet sent, no longer stays `running` (Epic #7176). The new run's job for that device ends at
+  once as `cancelled` with result code `deduplicated` ("not run: the same script run was already
+  queued for this device"), and the run ends by the normal rules. A run whose jobs are all
+  cancelled now ends `cancelled` instead of `completed`. `cfg steward run-result` shows that
+  text, and names the code in plain words for a job that carries no detail.
+
 - A steward that has no configuration assigned yet no longer logs `Failed to retrieve
   configuration` at ERROR on every start and reconnect (Issue #7034). The controller answers
   its config sync with the gRPC code `NotFound`, and the steward logs at Info that no

@@ -551,6 +551,42 @@ func TestManager_RecordJobCompletion_CancelledJobIsTerminal(t *testing.T) {
 	assert.Equal(t, 0, got.FailedJobs)
 }
 
+// TestManager_RefreshRun_AllJobsCancelledEndsCancelled verifies that a run
+// whose every job is cancelled ends cancelled with no completed or failed job,
+// while a run with a completed job beside a cancelled one still ends completed.
+func TestManager_RefreshRun_AllJobsCancelledEndsCancelled(t *testing.T) {
+	for name, tc := range map[string]struct {
+		statuses  []JobStatus
+		want      RunStatus
+		completed int
+	}{
+		"all cancelled":           {[]JobStatus{JobStatusCancelled, JobStatusCancelled}, RunStatusCancelled, 0},
+		"one cancelled, one done": {[]JobStatus{JobStatusCancelled, JobStatusCompleted}, RunStatusCompleted, 1},
+		"single job, cancelled":   {[]JobStatus{JobStatusCancelled}, RunStatusCancelled, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			manager, store := newTestManager(t)
+			run := sampleRun("run-refresh", "tenant-abc")
+			run.Status = RunStatusRunning
+			run.JobCount = len(tc.statuses)
+			require.NoError(t, store.CreateRun(run))
+			for i, status := range tc.statuses {
+				job := sampleJob(fmt.Sprintf("job-refresh-%d", i), "run-refresh", fmt.Sprintf("dev-%d", i))
+				job.Status = status
+				require.NoError(t, store.CreateJob(job))
+			}
+
+			require.NoError(t, manager.refreshRun("run-refresh"))
+
+			got, err := store.GetRun("run-refresh")
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got.Status)
+			assert.Equal(t, tc.completed, got.CompletedJobs)
+			assert.Equal(t, 0, got.FailedJobs)
+		})
+	}
+}
+
 // TestManager_RecordJobResult_CancelledJobIsNotOverwritten: a late result for a
 // cancelled job returns ErrJobAlreadyTerminal and leaves every field alone.
 func TestManager_RecordJobResult_CancelledJobIsNotOverwritten(t *testing.T) {

@@ -84,7 +84,7 @@ const (
 // Result codes recorded on JobRecord.ResultCode. The steward-action codes from
 // "ok" to "failed" are reported by the steward; the others are recorded by the
 // controller. "refused", "not_delivered" and "rejected" can also end a script
-// job.
+// job; "deduplicated" ends only a library script job.
 const (
 	ResultCodeOK             = "ok"
 	ResultCodeSelfProtect    = "self_protect"
@@ -107,6 +107,11 @@ const (
 	// a dispatched execute_script on its receive path: nothing ran. Like
 	// "refused" it is never accepted from a steward as a result.
 	ResultCodeRejected = "rejected"
+	// ResultCodeDeduplicated is recorded by the controller when a library script
+	// run found the same execution already queued and not yet sent for the
+	// device: nothing was queued for the job, which ends cancelled, not failed.
+	// Like "refused" it is never accepted from a steward as a result.
+	ResultCodeDeduplicated = "deduplicated"
 )
 
 // rejectedDetailPrefix starts the controller text of a "rejected" job; the
@@ -168,7 +173,9 @@ type JobRecord struct {
 
 	// ResultCode is the steward-action outcome (Issue #4625). A script job carries
 	// one only when the controller ended it: "rejected" when the steward refused
-	// the command, "refused" or "not_delivered"; otherwise it is empty for scripts.
+	// the command, "refused" or "not_delivered", or "deduplicated" on a cancelled
+	// library script job whose execution was already queued; otherwise it is
+	// empty for scripts.
 	// DispatchedAt is when an action job was handed to its steward.
 	ResultCode   string     `json:"result_code,omitempty"`
 	DispatchedAt *time.Time `json:"dispatched_at,omitempty"`
@@ -1192,29 +1199,16 @@ func (m *Manager) alreadyTerminal(runID, jobID string) error {
 
 // refreshRun recomputes a run's job counts from its jobs and, once every job is
 // terminal, moves the run to completed (or failed when any job failed, expired
-// or produced no result). A run that is already terminal (e.g. cancelled) is
-// left untouched so a late callback cannot resurrect it.
+// or produced no result). A run whose jobs are all cancelled (for instance every
+// one de-duplicated) moves to cancelled. A run that is already terminal (e.g.
+// cancelled) is left untouched so a late callback cannot resurrect it.
 func (m *Manager) refreshRun(runID string) error {
 	jobs, err := m.store.ListRunJobs(runID)
 	if err != nil {
 		return fmt.Errorf("record job completion: list jobs for run %s: %w", runID, err)
 	}
 
-	completed, failedCount := 0, 0
-	allTerminal := true
-	for _, j := range jobs {
-		switch j.Status {
-		case JobStatusCompleted:
-			completed++
-		case JobStatusFailed, JobStatusExpired, JobStatusNoResult:
-			failedCount++
-		case JobStatusCancelled:
-			// Terminal, but counts toward neither completed nor failed.
-		default:
-			allTerminal = false
-		}
-	}
-
+	completed, failedCount, allTerminal := countRunJobs(jobs)
 	if err := m.store.UpdateRunCounts(runID, completed, failedCount); err != nil {
 		return fmt.Errorf("record job completion: update counts for run %s: %w", runID, err)
 	}
@@ -1231,14 +1225,42 @@ func (m *Manager) refreshRun(runID string) error {
 		return nil
 	}
 
-	finalStatus := RunStatusCompleted
-	if failedCount > 0 {
-		finalStatus = RunStatusFailed
-	}
-	if err := m.store.UpdateRunStatus(runID, finalStatus); err != nil {
+	if err := m.store.UpdateRunStatus(runID, finalRunStatus(completed, failedCount, len(jobs))); err != nil {
 		return fmt.Errorf("record job completion: update run status for run %s: %w", runID, err)
 	}
 	return nil
+}
+
+// countRunJobs counts the completed jobs and the failed ones (failed, expired or
+// no result) and reports whether every job is terminal. A cancelled job is
+// terminal but counts toward neither.
+func countRunJobs(jobs []*JobRecord) (completed, failedCount int, allTerminal bool) {
+	allTerminal = true
+	for _, j := range jobs {
+		switch j.Status {
+		case JobStatusCompleted:
+			completed++
+		case JobStatusFailed, JobStatusExpired, JobStatusNoResult:
+			failedCount++
+		case JobStatusCancelled:
+		default:
+			allTerminal = false
+		}
+	}
+	return completed, failedCount, allTerminal
+}
+
+// finalRunStatus is the status of a run whose jobs are all terminal: failed when
+// any job failed, cancelled when it has jobs and every one was cancelled,
+// otherwise completed.
+func finalRunStatus(completed, failedCount, jobCount int) RunStatus {
+	switch {
+	case failedCount > 0:
+		return RunStatusFailed
+	case completed == 0 && jobCount > 0:
+		return RunStatusCancelled
+	}
+	return RunStatusCompleted
 }
 
 // ClaimActionDispatch is the compare-and-set that must succeed before a
@@ -1307,6 +1329,26 @@ func (m *Manager) recordControllerFailure(ctx context.Context, runID, jobID, exe
 		return m.alreadyTerminal(runID, jobID)
 	}
 	return m.RecordJobResult(ctx, runID, jobID, executionID, true, "", text, 1)
+}
+
+// markJobDeduplicated ends the pending job of a library script run whose
+// execution the device's queue already held: result code "deduplicated" first
+// (UpdateJobResultCode changes only a non-terminal job), then status cancelled.
+// It does not advance the run; StartScriptStep does once every device is queued.
+// The code is assigned here only: NormalizeResultCode maps a steward-reported
+// "deduplicated" to failed.
+func (m *Manager) markJobDeduplicated(jobID string) error {
+	changed, err := m.store.UpdateJobResultCode(jobID, ResultCodeDeduplicated)
+	if err != nil {
+		return fmt.Errorf("record deduplicated job: update job %s: %w", jobID, err)
+	}
+	if !changed {
+		return fmt.Errorf("record deduplicated job: job %s is not pending", jobID)
+	}
+	if err := m.store.UpdateJobStatus(jobID, JobStatusCancelled, ""); err != nil {
+		return fmt.Errorf("record deduplicated job: cancel job %s: %w", jobID, err)
+	}
+	return nil
 }
 
 // RecordJobNotDelivered ends a job whose pinned library script the controller can
@@ -1389,6 +1431,8 @@ func ResultCodeDetail(code string) string {
 		return "steward too old: it does not support this action"
 	case ResultCodeRejected:
 		return rejectedDetailPrefix
+	case ResultCodeDeduplicated:
+		return "not run: the same script run was already queued for this device"
 	}
 	return ""
 }

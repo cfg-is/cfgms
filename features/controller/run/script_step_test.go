@@ -232,3 +232,175 @@ func TestStartScriptStep_DifferentPinnedVersionsAreNotDeduplicated(t *testing.T)
 	require.NoError(t, err)
 	assert.Equal(t, 2, queue.GetQueueDepth("device-001"))
 }
+
+// deduplicatedDetail is the result_detail of a job whose device already had the
+// same execution queued.
+const deduplicatedDetail = "not run: the same script run was already queued for this device"
+
+// oneDeviceStep is workflowStep on the given devices only.
+func oneDeviceStep(deviceIDs ...string) ScriptStep {
+	step := workflowStep()
+	step.Devices = nil
+	for _, id := range deviceIDs {
+		step.Devices = append(step.Devices, fleet.StewardResult{ID: id, TenantID: "t"})
+	}
+	return step
+}
+
+// onlyJob returns the single job of runID.
+func onlyJob(t *testing.T, manager *Manager, runID string) *JobRecord {
+	t.Helper()
+	jobs, err := manager.ListRunJobs(context.Background(), runID)
+	require.NoError(t, err)
+	require.Len(t, jobs, 1)
+	return jobs[0]
+}
+
+// assertDeduplicated checks a job ended cancelled with result code deduplicated.
+func assertDeduplicated(t *testing.T, job *JobRecord) {
+	t.Helper()
+	assert.Equal(t, JobStatusCancelled, job.Status)
+	assert.Equal(t, ResultCodeDeduplicated, job.ResultCode)
+	assert.NotNil(t, job.CompletedAt, "a de-duplicated job records when it ended")
+	assert.Equal(t, deduplicatedDetail, JobResultDetail(job))
+}
+
+// A second run of the same step for a device whose queue still holds the first
+// run's execution queues nothing: its job ends cancelled with result code
+// deduplicated and the run, whose every job is cancelled, ends cancelled. The
+// queue keeps the first run's entry, and the first run's result does not reach
+// the second run.
+func TestStartScriptStep_DeduplicatedJobEndsCancelled(t *testing.T) {
+	ctx := context.Background()
+	manager := newTestSynthesisManager(t)
+	queue := newTestExecutionQueue()
+
+	run1, err := StartScriptStep(ctx, manager, queue, oneDeviceStep("device-001"))
+	require.NoError(t, err)
+	run2, err := StartScriptStep(ctx, manager, queue, oneDeviceStep("device-001"))
+	require.NoError(t, err)
+
+	job1 := onlyJob(t, manager, run1)
+	require.Equal(t, 1, queue.GetQueueDepth("device-001"))
+	queued := queue.PeekForDevice("device-001")
+	require.Len(t, queued, 1)
+	assert.Equal(t, job1.ExecutionID, queued[0].ExecutionID, "the queue keeps the first run's entry")
+
+	job2 := onlyJob(t, manager, run2)
+	assertDeduplicated(t, job2)
+
+	rec2, err := manager.GetRun(ctx, run2)
+	require.NoError(t, err)
+	assert.Equal(t, RunStatusCancelled, rec2.Status, "a run whose every job is cancelled ends cancelled")
+	assert.Equal(t, 0, rec2.CompletedJobs)
+	assert.Equal(t, 0, rec2.FailedJobs)
+
+	require.NoError(t, manager.RecordJobResult(ctx, run1, job1.JobID, job1.ExecutionID, false, "out", "", 0))
+
+	rec1, err := manager.GetRun(ctx, run1)
+	require.NoError(t, err)
+	assert.Equal(t, RunStatusCompleted, rec1.Status)
+
+	rec2, err = manager.GetRun(ctx, run2)
+	require.NoError(t, err)
+	assert.Equal(t, RunStatusCancelled, rec2.Status, "the first run's result does not reach the second run")
+	assert.Equal(t, 0, rec2.CompletedJobs)
+	after := onlyJob(t, manager, run2)
+	assertDeduplicated(t, after)
+	assert.Empty(t, after.Output, "the second job does not follow the first run's entry")
+	assert.Equal(t, job2.CompletedAt, after.CompletedAt)
+}
+
+// A run de-duplicated on one of its devices keeps running for the others and
+// finishes on their results; the cancelled job counts toward neither total.
+func TestStartScriptStep_PartlyDeduplicatedRunFinishes(t *testing.T) {
+	ctx := context.Background()
+	manager := newTestSynthesisManager(t)
+	queue := newTestExecutionQueue()
+
+	_, err := StartScriptStep(ctx, manager, queue, oneDeviceStep("device-a"))
+	require.NoError(t, err)
+	run2, err := StartScriptStep(ctx, manager, queue, oneDeviceStep("device-a", "device-b"))
+	require.NoError(t, err)
+
+	rec2, err := manager.GetRun(ctx, run2)
+	require.NoError(t, err)
+	assert.Equal(t, RunStatusRunning, rec2.Status)
+
+	jobs, err := manager.ListRunJobs(ctx, run2)
+	require.NoError(t, err)
+	require.Len(t, jobs, 2)
+	byDevice := map[string]*JobRecord{}
+	for _, j := range jobs {
+		byDevice[j.DeviceID] = j
+	}
+	assertDeduplicated(t, byDevice["device-a"])
+	jobB := byDevice["device-b"]
+	assert.Equal(t, JobStatusPending, jobB.Status)
+	assert.Empty(t, jobB.ResultCode)
+	assert.Equal(t, 1, queue.GetQueueDepth("device-a"), "device-a keeps only the first run's entry")
+	queuedB := queue.PeekForDevice("device-b")
+	require.Len(t, queuedB, 1)
+	assert.Equal(t, jobB.ExecutionID, queuedB[0].ExecutionID)
+
+	require.NoError(t, manager.RecordJobResult(ctx, run2, jobB.JobID, jobB.ExecutionID, false, "out", "", 0))
+
+	rec2, err = manager.GetRun(ctx, run2)
+	require.NoError(t, err)
+	assert.Equal(t, RunStatusCompleted, rec2.Status)
+	assert.Equal(t, 1, rec2.CompletedJobs)
+	assert.Equal(t, 0, rec2.FailedJobs)
+}
+
+// failingResultCodeStore is the real run store with UpdateJobResultCode failing,
+// so recording a de-duplicated job's outcome fails.
+type failingResultCodeStore struct{ RunStore }
+
+func (failingResultCodeStore) UpdateJobResultCode(string, string) (bool, error) {
+	return false, errors.New("injected result code failure")
+}
+
+// When the outcome of a de-duplicated job cannot be recorded, the run is rolled
+// back (failed, its jobs cancelled) and the first run's queue entry, which this
+// run did not queue, stays queued.
+func TestStartScriptStep_DeduplicateStoreFailureRollsBackAndKeepsTheOtherRunsEntry(t *testing.T) {
+	ctx := context.Background()
+	store := newTestRunStore(t)
+	manager := NewManager(store, nil)
+	failing := NewManager(failingResultCodeStore{RunStore: store}, nil)
+	queue := newTestExecutionQueue()
+
+	run1, err := StartScriptStep(ctx, manager, queue, oneDeviceStep("device-001"))
+	require.NoError(t, err)
+	job1 := onlyJob(t, manager, run1)
+
+	_, err = StartScriptStep(ctx, failing, queue, oneDeviceStep("device-001"))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "injected result code failure")
+
+	runs, err := store.ListRuns("t", 10, 0)
+	require.NoError(t, err)
+	require.Len(t, runs, 2)
+	var run2 string
+	for _, r := range runs {
+		if r.RunID != run1 {
+			run2 = r.RunID
+		}
+	}
+	rec2, err := manager.GetRun(ctx, run2)
+	require.NoError(t, err)
+	assert.Equal(t, RunStatusFailed, rec2.Status)
+	jobs2, err := manager.ListRunJobs(ctx, run2)
+	require.NoError(t, err)
+	require.Len(t, jobs2, 1)
+	assert.Equal(t, JobStatusCancelled, jobs2[0].Status)
+
+	require.Equal(t, 1, queue.GetQueueDepth("device-001"))
+	queued := queue.PeekForDevice("device-001")
+	require.Len(t, queued, 1)
+	assert.Equal(t, job1.ExecutionID, queued[0].ExecutionID, "the rollback does not cancel the first run's entry")
+
+	rec1, err := manager.GetRun(ctx, run1)
+	require.NoError(t, err)
+	assert.Equal(t, RunStatusRunning, rec1.Status)
+}
