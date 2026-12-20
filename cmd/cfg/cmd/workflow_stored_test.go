@@ -605,6 +605,34 @@ func TestWorkflowExecute_AnswersPresenceChallenge(t *testing.T) {
 	g.assertAnswered(t, pc, "workflow:execute", path, []byte(`{}`))
 }
 
+// TestWorkflowExecute_CrossingChallengeAfterTheTap: a route checks the tap before the
+// tenant, so the request replayed with the presence token can get the tenant-crossing
+// challenge. cfg names the crossing remedy for it, as for a first answer.
+func TestWorkflowExecute_CrossingChallengeAfterTheTap(t *testing.T) {
+	const path = "/api/v1/workflows/patch/execute"
+	pc := newPresenceController(t)
+	guardPresenceRoute(t, pc, path, "workflow:execute", http.StatusAccepted, startedBody("acme", nil))
+	guarded := pc.f.srv.Config.Handler
+	pc.f.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.EscapedPath() != path || r.Header.Get("X-Presence-Token") == "" {
+			guarded.ServeHTTP(w, r)
+			return
+		}
+		w.Header().Set("WWW-Authenticate", `CFGMS-StepUp realm="cfgms", required="tenant-crossing"`)
+		pc.f.reply(w, http.StatusUnauthorized, map[string]any{"error": "tenant_crossing_required",
+			"required_assurance": "tenant-crossing", "break_glass_endpoint": "/api/v1/tenants/msp-b/break-glass"})
+	})
+
+	_, err := runWorkflowStored(t, "workflow", "execute", "patch", "--tenant", "client-b1", "--authenticator", "agent-1")
+	require.Error(t, err)
+
+	assert.Contains(t, err.Error(), "request refused: tenant_crossing_required; ask an administrator of the target tenant")
+	assert.Contains(t, err.Error(), "(break-glass endpoint: /api/v1/tenants/msp-b/break-glass)")
+	begins, finishes, _, _, _ := pc.snapshot()
+	assert.Len(t, begins, 1, "one tap was asked")
+	assert.Equal(t, 1, finishes)
+}
+
 func TestWorkflowStoredVerbs_JSONOutputPassesBodyThrough(t *testing.T) {
 	cases := []struct {
 		args   []string

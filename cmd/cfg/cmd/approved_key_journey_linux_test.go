@@ -473,21 +473,34 @@ func (c *journeyController) accountDetail(t *testing.T, username string) map[str
 	return env.Data
 }
 
-// agentWorkflowList runs `cfg --authenticator <name> workflow list --url <controller>`
-// on the agent host: the agent signs in with its software authenticator and runs a
-// permitted command. workflow list requires --url; with --authenticator it must equal
-// the bound URL.
+// runWithAuthenticator runs `cfg --authenticator <name> <args...>` through the root
+// command with no bundle and an empty CFGMS_API_URL. It saves every global it changes
+// (bundlePath, noBundle, authenticatorSelection, workflowURL and the workflow verbs'
+// flags) and restores them when the run returns, so a later bundle run in the same test
+// does not carry --authenticator; the one t.Cleanup restores them should the run never
+// return (a fatal assertion inside it).
+func runWithAuthenticator(t *testing.T, name string, args ...string) (captured, error) {
+	t.Helper()
+	origBundle, origNoBundle, origSelection, origURL := bundlePath, noBundle, authenticatorSelection, workflowURL
+	restore := func() {
+		resetWorkflowStoredFlags()
+		bundlePath, noBundle, authenticatorSelection, workflowURL = origBundle, origNoBundle, origSelection, origURL
+	}
+	t.Cleanup(restore)
+	defer restore()
+	t.Setenv("CFGMS_API_URL", "")
+	resetWorkflowStoredFlags()
+	resetJourneyAccountFlags()
+	bundlePath, noBundle, authenticatorSelection, workflowURL = "", false, "", ""
+	return runRoot(t, append([]string{"--authenticator", name}, args...)...)
+}
+
+// agentWorkflowList runs `cfg --authenticator <name> workflow list` on the agent host:
+// the agent signs in with its software authenticator and runs a permitted command. No
+// --url: the controller comes from the authenticator the agent signs in with.
 func (c *journeyController) agentWorkflowList(t *testing.T, name string) (captured, error) {
 	t.Helper()
-	// No --url: the controller comes from the authenticator the agent signs in with.
-	bundlePath, noBundle = "", false
-	origWorkflowURL := workflowURL
-	workflowURL = ""
-	t.Cleanup(func() { workflowURL = origWorkflowURL })
-	t.Setenv("CFGMS_API_URL", "")
-	ran, err := runRoot(t, "--authenticator", name, "workflow", "list")
-	authenticatorSelection = ""
-	return ran, err
+	return runWithAuthenticator(t, name, "workflow", "list")
 }
 
 // agentReadsWorkflows asserts that the agent, signed in with the authenticator name,
