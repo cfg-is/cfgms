@@ -452,3 +452,29 @@ func TestDefaultRenewWindow(t *testing.T) {
 	assert.Equal(t, 7*24*time.Hour, defaultRenewWindow(10*24*time.Hour), "short lifetimes use the 7 day floor")
 	assert.Equal(t, 25*24*time.Hour, defaultRenewWindow(100*24*time.Hour), "long lifetimes use 25%")
 }
+
+// TestIdentityLifecycle_DisconnectEndsSlowCollection: Disconnect of a client
+// from the approved-registration connect path ends the slow software collection
+// its collector is running, and releases WaitForBackground.
+func TestIdentityLifecycle_DisconnectEndsSlowCollection(t *testing.T) {
+	g := installGatedHostDNACollector(t)
+	h := newLifecycleHarness(t, time.Hour, time.Hour)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	require.NoError(t, h.tc.RefreshCurrentDNA(ctx))
+	receiveWithin(t, g.started, 30*time.Second, "RefreshCurrentDNA must start a slow software collection")
+	collectors := g.collectors()
+	require.Len(t, collectors, 1)
+
+	require.NoError(t, h.tc.Disconnect(ctx))
+	receiveWithin(t, g.ended, 30*time.Second, "Disconnect must end the slow software collection")
+
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer waitCancel()
+	collectors[0].WaitForBackground(waitCtx)
+	require.NoError(t, waitCtx.Err(), "a cancelled first run must still release WaitForBackground")
+	assert.True(t, collectors[0].SlowCollectedAt().IsZero(), "a cancelled run keeps no result")
+	assert.Zero(t, g.live.Load())
+	assert.Zero(t, g.opened.Load(), "the gate was never opened")
+}

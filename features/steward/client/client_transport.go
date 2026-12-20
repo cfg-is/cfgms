@@ -328,6 +328,10 @@ type TransportClient struct {
 	// channel panics, so the close is gated on this flag under c.mu.
 	disconnected bool
 
+	// onDisconnect is the hook SetOnDisconnect installs. The first Disconnect
+	// takes it under c.mu and runs it after releasing c.mu. Guarded by c.mu.
+	onDisconnect func()
+
 	// Heartbeat
 	heartbeatInterval time.Duration
 	heartbeatStop     chan struct{}
@@ -3183,12 +3187,42 @@ func (c *TransportClient) SetShutdownFunc(runCtx context.Context, fn func()) {
 	}
 }
 
-// Disconnect closes all gRPC connections to the controller.
+// Disconnect closes all gRPC connections to the controller. The first call
+// then runs the SetOnDisconnect hook, if one is set, without holding c.mu.
 func (c *TransportClient) Disconnect(ctx context.Context) error {
+	if hook := c.disconnectLocked(ctx); hook != nil {
+		hook()
+	}
+	return nil
+}
+
+// SetOnDisconnect installs fn to run once, on the first Disconnect, after the
+// client has released its lock, so fn may call other client methods. When the
+// client is already disconnected, fn runs at once. A later call replaces a hook
+// that has not run yet. The connect paths use it to end work bound to one
+// connection, such as the slow DNA collection of the connection's collector.
+func (c *TransportClient) SetOnDisconnect(fn func()) {
+	c.mu.Lock()
+	if !c.disconnected {
+		c.onDisconnect = fn
+		c.mu.Unlock()
+		return
+	}
+	c.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+// disconnectLocked tears the client down under c.mu and returns the
+// SetOnDisconnect hook when this is the first Disconnect, nil otherwise.
+func (c *TransportClient) disconnectLocked(ctx context.Context) func() {
 	c.logger.Info("Disconnecting from controller")
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
+
+	var hook func()
 
 	// Disconnect can be called more than once — e.g. a signal/SCM stop racing a
 	// pushed-upgrade graceful self-exit (Issue #2001). Closing the stop channels
@@ -3197,6 +3231,7 @@ func (c *TransportClient) Disconnect(ctx context.Context) error {
 	// idempotent at their own layers) and return cleanly.
 	if !c.disconnected {
 		c.disconnected = true
+		hook, c.onDisconnect = c.onDisconnect, nil
 		// Stop heartbeat, convergence, and DNA refresh loops.
 		close(c.heartbeatStop)
 		close(c.convergenceStop)
@@ -3234,7 +3269,7 @@ func (c *TransportClient) Disconnect(ctx context.Context) error {
 	c.connected = false
 
 	c.logger.Info("Disconnected from controller")
-	return nil
+	return hook
 }
 
 // connectDataPlane initializes and starts the gRPC data plane provider for

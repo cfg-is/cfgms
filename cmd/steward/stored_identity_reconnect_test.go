@@ -22,6 +22,7 @@ import (
 
 	"github.com/cfgis/cfgms/features/steward/client"
 	stewardconfig "github.com/cfgis/cfgms/features/steward/config"
+	"github.com/cfgis/cfgms/features/steward/dna"
 	"github.com/cfgis/cfgms/pkg/cert"
 	controlplaneInterfaces "github.com/cfgis/cfgms/pkg/controlplane/interfaces"
 	grpcCP "github.com/cfgis/cfgms/pkg/controlplane/providers/grpc"
@@ -414,4 +415,68 @@ func TestStoredIdentityReconnect_FetchesRevocationManifestFromControllerURL(t *t
 	releaseReconnected(t, tc)
 
 	requireManifestFetched(t, gets)
+}
+
+// receiveWithin fails the test with msg when nothing arrives on ch within bound.
+func receiveWithin(t *testing.T, ch <-chan struct{}, bound time.Duration, msg string) {
+	t.Helper()
+	timer := time.NewTimer(bound)
+	defer timer.Stop()
+	select {
+	case <-ch:
+	case <-timer.C:
+		t.Fatalf("%s (waited %s)", msg, bound)
+	}
+}
+
+// TestStoredIdentityReconnect_DisconnectEndsSlowCollection: three successive
+// stored-identity connects in one process each start a slow software collection
+// that never finishes by itself; Disconnect ends it before the next connect, so
+// at most one run is ever alive. One connect succeeds through the previous
+// address: the failed first dial is disconnected by the dialer and must not stop
+// the collector the fallback dial then uses.
+func TestStoredIdentityReconnect_DisconnectEndsSlowCollection(t *testing.T) {
+	fastReconnectTimings(t)
+	g := installGatedHostDNACollector(t)
+	f := newStoredIdentityFixture(t, "placeholder")
+	liveAddr, _ := f.startAcceptingController(t)
+	refused := f.refusedQUICAddr(t)
+	t.Cleanup(func() {
+		dctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = dataplaneInterfaces.GetProvider("grpc").Stop(dctx)
+	})
+
+	const bound = 30 * time.Second
+	for i, viaFallback := range []bool{false, true, false} {
+		id, err := loadIdentity(f.certStoreDir)
+		require.NoError(t, err)
+		id.TransportAddress, id.PreviousTransportAddress = liveAddr, ""
+		if viaFallback {
+			id.TransportAddress, id.PreviousTransportAddress = refused, liveAddr
+		}
+		require.NoError(t, saveIdentity(f.certStoreDir, *id))
+
+		tc, err := reconnectStored(t, f)
+		require.NoError(t, err, "connect %d", i+1)
+		require.NotNil(t, tc)
+		receiveWithin(t, g.started, bound, "the connect must start a slow software collection")
+		assert.Len(t, g.collectors(), i+1, "each connect builds its own collector")
+
+		dctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		require.NoError(t, tc.Disconnect(dctx), "connect %d", i+1)
+		receiveWithin(t, g.ended, bound, "Disconnect must end the slow software collection")
+		require.Zero(t, g.live.Load(), "no slow run may outlive its connection")
+		require.NoError(t, dataplaneInterfaces.GetProvider("grpc").Stop(dctx))
+		cancel()
+	}
+
+	assert.LessOrEqual(t, g.maxLive.Load(), int32(1), "at most one slow run is alive at a time")
+	assert.Zero(t, g.opened.Load(), "the gate was never opened")
+	seen := map[*dna.Collector]bool{}
+	for _, c := range g.collectors() {
+		assert.False(t, seen[c], "collectors must be distinct")
+		seen[c] = true
+	}
+	assert.Len(t, seen, 3)
 }
