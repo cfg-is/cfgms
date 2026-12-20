@@ -357,8 +357,13 @@ form the parser reads:
     `.claude/tooling/scripts/pipeline-helper.sh` and
     `.claude/tooling/scripts/fsm/snapshot.py`), `.claude/settings.json`,
     `.claude/settings.local.json` and every path under `.github/workflows/`.
-    You may still file a body that lists one. Name each such path in your
-    explanation and say that it needs the founder's approval on the host.
+    - A body that lists a path under `.github/workflows/` is a REJECT with
+      `question:<paths> change GitHub workflows; build it in an interactive session`.
+      Workflow changes are founder work in an interactive session, never a
+      pipeline issue.
+    - For any other path in the list you may still file the body. Name each
+      such path in your explanation and say that it needs the founder's
+      approval on the host.
   - Leave `## Protected Paths` out when the work changes no protected path.
 - **Use only `##` headings.** A `###` inside `## Dependencies` or
   `## Files In Scope` is read as part of that section.
