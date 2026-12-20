@@ -229,12 +229,91 @@ func (tm *TriggerManagerImpl) Stop(ctx context.Context) error {
 	return nil
 }
 
-// triggerCredentialRef names a trigger credential within its tenant's secrets
+// triggerCredentialRef names a new trigger credential within its tenant's secrets
 // (Issue #4641). The tenant is not part of the name: the credential is stored
 // with the trigger's tenant, and a tenant ID may itself contain "/", which in
-// the name would make the combined "<tenant>/<ref>" key ambiguous.
+// the name would make the combined "<tenant>/<ref>" key ambiguous. Every write gets a
+// fresh name (Epic #6490): a write that does not apply (a refused insert, a lost
+// compare, an undo) deletes only its own new keys and never touches the credential of
+// the stored trigger. Readers follow the reference in the record, never rebuild the
+// name; records written with the earlier fixed names keep working.
 func triggerCredentialRef(triggerID, kind string) string {
-	return "trigger-" + triggerID + "-" + kind
+	return "trigger-" + triggerID + "-" + kind + "-" + uuid.New().String()
+}
+
+// credentialRefsIn lists record's non-empty webhook credential references.
+func credentialRefsIn(record *business.TriggerRecord) []string {
+	var refs []string
+	for _, ref := range []string{record.BearerTokenRef, record.HMACSecretRef, record.APICredentialRef,
+		record.BasicUsernameRef, record.BasicCredentialRef} {
+		if ref != "" {
+			refs = append(refs, ref)
+		}
+	}
+	return refs
+}
+
+// deleteTriggerSecrets deletes refs, credentials of a trigger of tenantID; a failure is
+// logged only (an orphaned credential is referenced by no record).
+func (tm *TriggerManagerImpl) deleteTriggerSecrets(ctx context.Context, tenantID string, refs []string) {
+	if tm.secretStore == nil {
+		return
+	}
+	for _, ref := range refs {
+		if err := tm.deleteTriggerSecret(ctx, tenantID, ref); err != nil {
+			tm.logger.WarnCtx(ctx, "failed to clean up a trigger credential",
+				"ref", logging.SanitizeLogValue(ref), "error", logging.SanitizeLogValue(err.Error()))
+		}
+	}
+}
+
+// dropUnreferencedRefs deletes the credentials of refs that triggerID's stored record,
+// re-read now, does not reference. It follows a store call whose error leaves open
+// whether the write applied; a failed re-read leaves every credential in place (an
+// orphaned credential is acceptable, a record naming a deleted one is not). It reads
+// detached from the request.
+func (tm *TriggerManagerImpl) dropUnreferencedRefs(ctx context.Context, tenantID, triggerID string, refs []string) {
+	if len(refs) == 0 || tm.triggerStore == nil {
+		return
+	}
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), setupTailTimeout)
+	defer cancel()
+	record, err := tm.storedRecord(rctx, triggerID)
+	if err != nil {
+		tm.logger.WarnCtx(ctx, "trigger credentials left in place: the stored record could not be read",
+			"trigger_id", logging.SanitizeLogValue(triggerID), "error", logging.SanitizeLogValue(err.Error()))
+		return
+	}
+	keep := map[string]bool{}
+	for _, ref := range credentialRefsIn(record) {
+		keep[ref] = true
+	}
+	var drop []string
+	for _, ref := range refs {
+		if !keep[ref] {
+			drop = append(drop, ref)
+		}
+	}
+	tm.deleteTriggerSecrets(rctx, tenantID, drop)
+}
+
+// dropReplacedRefs deletes the credentials before references that after no longer
+// does: run once a write that replaced before with after is final.
+func (tm *TriggerManagerImpl) dropReplacedRefs(ctx context.Context, before, after *business.TriggerRecord) {
+	if before == nil || after == nil {
+		return
+	}
+	kept := map[string]bool{}
+	for _, ref := range credentialRefsIn(after) {
+		kept[ref] = true
+	}
+	var gone []string
+	for _, ref := range credentialRefsIn(before) {
+		if !kept[ref] {
+			gone = append(gone, ref)
+		}
+	}
+	tm.deleteTriggerSecrets(ctx, before.TenantID, gone)
 }
 
 // validateTriggerID refuses a trigger ID that could not be used safely as part
@@ -291,7 +370,8 @@ func (tm *TriggerManagerImpl) CreateTrigger(ctx context.Context, trigger *Trigge
 	logger := tm.logger.WithTenant(tenantID)
 
 	// Generate ID if not provided
-	if trigger.ID == "" {
+	generatedID := trigger.ID == ""
+	if generatedID {
 		trigger.ID = tm.generateTriggerID()
 	}
 	if err := validateTriggerID(trigger.ID); err != nil {
@@ -355,8 +435,8 @@ func (tm *TriggerManagerImpl) CreateTrigger(ctx context.Context, trigger *Trigge
 	// Store in memory
 	tm.triggers[trigger.ID] = trigger
 
-	// Persist to storage
-	if err := tm.saveTriggerToStorage(ctx, trigger); err != nil {
+	// Persist to storage: insert-only, never over an existing record of any tenant.
+	if err := tm.insertTriggerLocked(ctx, trigger, generatedID); err != nil {
 		// Remove from memory if storage fails
 		delete(tm.triggers, trigger.ID)
 		logger.ErrorCtx(ctx, "Failed to save trigger to storage",
@@ -384,10 +464,24 @@ func (tm *TriggerManagerImpl) CreateTrigger(ctx context.Context, trigger *Trigge
 	return nil
 }
 
-// UpdateTrigger updates an existing trigger
+// UpdateTrigger updates an existing trigger. The write is conditional on the stored
+// record the update was decided on (writeExistingLocked); when it changed in between, the
+// update is decided again once on the fresh record.
 func (tm *TriggerManagerImpl) UpdateTrigger(ctx context.Context, trigger *Trigger) error {
 	tm.mutex.Lock()
 	defer tm.mutex.Unlock()
+	status, stopped := trigger.Status, trigger.Stopped
+	err := tm.retryOnChangeLocked(func() error {
+		trigger.Status, trigger.Stopped = status, stopped
+		return tm.updateTriggerLocked(ctx, trigger)
+	})
+	tm.recordLostCompare(ctx, SetupActionUpdate, trigger, err)
+	return err
+}
+
+// updateTriggerLocked is one attempt of UpdateTrigger on this node's copy, reconciled
+// from the store first. Caller holds tm.mutex.
+func (tm *TriggerManagerImpl) updateTriggerLocked(ctx context.Context, trigger *Trigger) error {
 	tm.reconcileFromStoreLocked(ctx)
 
 	tenantID := extractTenantFromContext(ctx)
@@ -396,18 +490,19 @@ func (tm *TriggerManagerImpl) UpdateTrigger(ctx context.Context, trigger *Trigge
 	logger.InfoCtx(ctx, "Updating trigger",
 		"trigger_id", logging.SanitizeLogValue(trigger.ID))
 
-	// Check if trigger exists
-	existingTrigger, exists := tm.triggers[trigger.ID]
-	if !exists {
-		return ErrTriggerNotFound
+	// Decided on the stored record as read now (this node's copy when it is current).
+	base, err := tm.decisionBaseLocked(ctx, trigger.ID)
+	if err != nil {
+		return err
 	}
+	existingTrigger := base.t
 
 	// Ensure tenant ID matches (security check)
 	if existingTrigger.TenantID != tenantID {
 		logger.WarnCtx(ctx, "Attempted to update trigger from different tenant",
 			"trigger_id", logging.SanitizeLogValue(trigger.ID),
-			"existing_tenant", existingTrigger.TenantID,
-			"request_tenant", tenantID)
+			"existing_tenant", logging.SanitizeLogValue(existingTrigger.TenantID),
+			"request_tenant", logging.SanitizeLogValue(tenantID))
 		return ErrTriggerNotFound
 	}
 
@@ -429,7 +524,9 @@ func (tm *TriggerManagerImpl) UpdateTrigger(ctx context.Context, trigger *Trigge
 	// update clears a stop.
 	trigger.LastFire = existingTrigger.LastFire
 	trigger.RecentFires = existingTrigger.RecentFires
-	trigger.Stopped = nil
+	// A revoked set-up stays revoked and inactive (only a claim resumes it); any other
+	// stop is cleared.
+	keepRevokedInactive(trigger, existingTrigger)
 	carryLastDisabled(trigger, existingTrigger)
 	// The pinned content hash and the grant tenant are set by the set-up authorizer,
 	// never by the body.
@@ -446,8 +543,9 @@ func (tm *TriggerManagerImpl) UpdateTrigger(ctx context.Context, trigger *Trigge
 		return fmt.Errorf("trigger validation failed: %w", err)
 	}
 
-	// Set-up check and audit, before anything is stored.
-	if err := tm.checkSetup(ctx, SetupActionUpdate, trigger, existingTrigger); err != nil {
+	// Set-up check before anything is stored; its success is audited once the write
+	// applied.
+	if err := tm.authorizeSetupAudited(ctx, SetupActionUpdate, trigger, existingTrigger); err != nil {
 		return err
 	}
 	if tm.setupAuthorizer == nil {
@@ -459,7 +557,9 @@ func (tm *TriggerManagerImpl) UpdateTrigger(ctx context.Context, trigger *Trigge
 		trigger.AuthorizedAt = existingTrigger.AuthorizedAt
 	}
 
-	if err := tm.replaceTriggerLocked(ctx, existingTrigger, trigger); err != nil {
+	// The update body decides the webhook credentials, as on this node's copy.
+	update := setupWrite{action: SetupActionUpdate, rule: keepRevocation, plan: writeCredentials, inMemory: true}
+	if err := tm.replaceTriggerLocked(ctx, base, trigger, update); err != nil {
 		return err
 	}
 
@@ -469,51 +569,170 @@ func (tm *TriggerManagerImpl) UpdateTrigger(ctx context.Context, trigger *Trigge
 	return nil
 }
 
-// replaceTriggerLocked swaps existingTrigger for trigger in memory, in storage and in
-// its handler, restoring the old trigger on failure. The caller holds tm.mutex.
-func (tm *TriggerManagerImpl) replaceTriggerLocked(ctx context.Context, existingTrigger, trigger *Trigger) error {
-	logger := tm.logger.WithTenant(existingTrigger.TenantID)
+// setupWrite is how replaceTriggerLocked writes an update or a claim: the audited
+// action, the rule for a revocation found at write time, the credential plan, and
+// whether the written trigger goes into memory (false: it holds no credential values,
+// so the next reconcile loads it from the store).
+type setupWrite struct {
+	action   SetupAction
+	rule     revocationRule
+	plan     credPlan
+	inMemory bool
+}
 
-	// Unregister old trigger
-	if err := tm.unregisterTriggerFromHandler(ctx, existingTrigger); err != nil {
-		logger.WarnCtx(ctx, "Failed to unregister old trigger",
-			"trigger_id", logging.SanitizeLogValue(trigger.ID),
-			"error", logging.SanitizeLogValue(err.Error()))
-		// Continue with update despite unregistration failure
-	}
+// setupTailTimeout bounds what follows an applied update or claim (registration, the
+// success audit, an undo and the credential clean-up). That runs detached from the
+// request, so a client that goes away cannot leave an applied change unaudited.
+const setupTailTimeout = 30 * time.Second
 
-	// Update in memory
-	tm.triggers[trigger.ID] = trigger
-
-	// Persist to storage
-	if err := tm.saveTriggerToStorage(ctx, trigger); err != nil {
-		// Restore old trigger on storage failure
-		tm.triggers[trigger.ID] = existingTrigger
-		if regErr := tm.registerTriggerWithHandler(ctx, existingTrigger); regErr != nil {
-			logger.ErrorCtx(ctx, "Failed to re-register old trigger during rollback", "trigger_id", existingTrigger.ID, "error", logging.SanitizeLogValue(regErr.Error()))
-		}
-		logger.ErrorCtx(ctx, "Failed to save updated trigger to storage",
-			"trigger_id", logging.SanitizeLogValue(trigger.ID),
-			"error", logging.SanitizeLogValue(err.Error()))
+// replaceTriggerLocked writes trigger over base (the record it was decided on),
+// conditional on base.expected (writeExistingLocked), swaps it in memory and in its
+// handler, and makes it final: its success is audited and the credentials it replaced
+// are deleted. A write that fails restores base. Once the write applied, the rest runs
+// detached from the request (setupTailTimeout). It fails closed: a registration or a
+// success audit that fails undoes the write (undoOrReportLocked). Only an active trigger
+// is registered with its handler. The caller holds tm.mutex.
+func (tm *TriggerManagerImpl) replaceTriggerLocked(ctx context.Context, base writeBase, trigger *Trigger, w setupWrite) error {
+	tm.unregisterReplacedLocked(ctx, base, trigger.ID)
+	applied, err := tm.writeExistingLocked(ctx, trigger, base.expected, w.rule, w.plan)
+	if err != nil {
+		tm.restoreUnwrittenLocked(ctx, base, trigger.ID, err)
 		return fmt.Errorf("failed to save trigger: %w", err)
 	}
+	tail, cancel := context.WithTimeout(context.WithoutCancel(ctx), setupTailTimeout)
+	defer cancel()
+	if err := tm.installWrittenLocked(tail, trigger, w.inMemory); err != nil {
+		return tm.undoOrReportLocked(tail, w.action, base, trigger, applied, "register_failed_not_undone",
+			fmt.Errorf("failed to register trigger: %w", err))
+	}
+	if err := tm.recordSetupSuccess(tail, w.action, trigger); err != nil {
+		return tm.undoOrReportLocked(tail, w.action, base, trigger, applied, "audit_failed_not_undone", err)
+	}
+	tm.dropReplacedRefs(tail, applied.prev, applied.written)
+	return nil
+}
 
-	// Register updated trigger
+// restoreUnwrittenLocked puts base back after a write over it failed (a base rebuilt
+// from the store is left for the next reconcile). The caller holds tm.mutex.
+func (tm *TriggerManagerImpl) restoreUnwrittenLocked(ctx context.Context, base writeBase, triggerID string, cause error) {
+	if base.fromStore {
+		tm.forgetCopyLocked(ctx, triggerID)
+	} else {
+		tm.registerIfActive(ctx, base.t, "Failed to re-register old trigger during rollback")
+	}
+	tm.logger.WithTenant(base.t.TenantID).ErrorCtx(ctx, "Failed to save updated trigger to storage",
+		"trigger_id", logging.SanitizeLogValue(triggerID),
+		"error", logging.SanitizeLogValue(cause.Error()))
+}
+
+// installWrittenLocked puts the written trigger in memory and, when active, registers
+// it with its handler; without inMemory it leaves this node's copy for the next
+// reconcile. The caller holds tm.mutex.
+func (tm *TriggerManagerImpl) installWrittenLocked(ctx context.Context, trigger *Trigger, inMemory bool) error {
+	if !inMemory {
+		tm.forgetCopyLocked(ctx, trigger.ID)
+		return nil
+	}
+	tm.triggers[trigger.ID] = trigger
+	if trigger.Status != TriggerStatusActive {
+		return nil
+	}
 	if err := tm.registerTriggerWithHandler(ctx, trigger); err != nil {
-		// Restore old trigger on registration failure
-		tm.triggers[trigger.ID] = existingTrigger
-		if saveErr := tm.saveTriggerToStorage(ctx, existingTrigger); saveErr != nil {
-			logger.ErrorCtx(ctx, "Failed to restore trigger to storage during rollback", "trigger_id", existingTrigger.ID, "error", logging.SanitizeLogValue(saveErr.Error()))
-		}
-		if regErr := tm.registerTriggerWithHandler(ctx, existingTrigger); regErr != nil {
-			logger.ErrorCtx(ctx, "Failed to re-register old trigger during rollback", "trigger_id", existingTrigger.ID, "error", logging.SanitizeLogValue(regErr.Error()))
-		}
-		logger.ErrorCtx(ctx, "Failed to register updated trigger",
+		tm.logger.WithTenant(trigger.TenantID).ErrorCtx(ctx, "Failed to register updated trigger",
 			"trigger_id", logging.SanitizeLogValue(trigger.ID),
 			"error", logging.SanitizeLogValue(err.Error()))
-		return fmt.Errorf("failed to register trigger: %w", err)
+		return err
 	}
 	return nil
+}
+
+// errSetupUnaudited: a written update or claim could not be completed and audited and
+// could not be undone either, so it stays. The answer does not say it was not made.
+var errSetupUnaudited = NewSetupError(ErrSetupAuditUnavailable, "audit_failed",
+	"the change could not be audited; reload the trigger to see its current state")
+
+// undoOrReportLocked undoes an applied write that could not be completed (cause): when
+// the undo applies, the change was not made and cause is returned. When it does not,
+// the write stays: a failure event with reason says it was not undone, and the answer
+// (errSetupUnaudited) does not claim the change was not made. The caller holds tm.mutex.
+func (tm *TriggerManagerImpl) undoOrReportLocked(ctx context.Context, action SetupAction, base writeBase, written *Trigger, applied *appliedWrite, reason string, cause error) error {
+	if tm.undoWriteLocked(ctx, base, written, applied) {
+		return cause
+	}
+	tm.recordSetupEvent(ctx, tm.setupAuditor, SetupAuditEvent{Action: "trigger." + string(action), Trigger: written,
+		Result: SetupAuditFailure, Reason: reason})
+	return errSetupUnaudited
+}
+
+// unregisterReplacedLocked unregisters what a write over base replaces: base itself, or,
+// for a base rebuilt from the store, this node's own copy, which may still be registered
+// while not current. The caller holds tm.mutex.
+func (tm *TriggerManagerImpl) unregisterReplacedLocked(ctx context.Context, base writeBase, triggerID string) {
+	if base.fromStore {
+		if local, ok := tm.triggers[triggerID]; ok {
+			tm.unregisterActiveLocked(ctx, local, "failed to unregister this node's copy of a trigger written from the store")
+		}
+		return
+	}
+	if err := tm.unregisterTriggerFromHandler(ctx, base.t); err != nil {
+		tm.logger.WithTenant(base.t.TenantID).WarnCtx(ctx, "Failed to unregister old trigger",
+			"trigger_id", logging.SanitizeLogValue(triggerID),
+			"error", logging.SanitizeLogValue(err.Error()))
+	}
+}
+
+// undoWriteLocked undoes the applied write of written over base: base is written back
+// with the credential references it had (their credentials are not deleted until a
+// write is final), conditional on what was just written, the new credentials are
+// deleted, and base takes written's place in memory and in its handler (a base rebuilt
+// from the store is left for the next reconcile). It reports whether the undo applied;
+// when it did not, the write stays, this node's copy is left for the next reconcile and
+// nothing of base is registered. The caller holds tm.mutex.
+func (tm *TriggerManagerImpl) undoWriteLocked(ctx context.Context, base writeBase, written *Trigger, applied *appliedWrite) bool {
+	logger := tm.logger.WithTenant(base.t.TenantID)
+	if current, ok := tm.triggers[written.ID]; ok && current == written {
+		tm.unregisterActiveLocked(ctx, written, "failed to unregister a trigger being restored")
+	}
+	rollback := *base.t
+	undone, err := tm.writeExistingLocked(ctx, &rollback, written.UpdatedAt, liftRevocation, credPlan{from: applied.prev})
+	if err != nil {
+		logger.ErrorCtx(ctx, "Failed to undo a trigger write; the write stays", "trigger_id", logging.SanitizeLogValue(base.t.ID), "error", logging.SanitizeLogValue(err.Error()))
+		tm.forgetCopyLocked(ctx, written.ID)
+		// Which credentials the store still names is read, not assumed: the undo may
+		// have applied before its error.
+		refs := append(credentialRefsIn(applied.prev), credentialRefsIn(applied.written)...)
+		tm.dropUnreferencedRefs(ctx, base.t.TenantID, written.ID, refs)
+		return false
+	}
+	tm.dropReplacedRefs(ctx, applied.written, undone.written)
+	if base.fromStore {
+		tm.forgetCopyLocked(ctx, written.ID)
+		return true
+	}
+	tm.triggers[written.ID] = &rollback
+	tm.registerIfActive(ctx, &rollback, "Failed to re-register old trigger during rollback")
+	return true
+}
+
+// recordLostCompare records, once per request, an update or claim that lost its
+// conditional write twice (ErrTriggerChanged) as a failure.
+func (tm *TriggerManagerImpl) recordLostCompare(ctx context.Context, action SetupAction, t *Trigger, err error) {
+	if !errors.Is(err, ErrTriggerChanged) || t == nil {
+		return
+	}
+	tm.recordSetupEvent(ctx, tm.setupAuditor, SetupAuditEvent{Action: "trigger." + string(action), Trigger: t,
+		Result: SetupAuditFailure, Reason: ReasonTriggerChanged})
+}
+
+// registerIfActive registers t with its handler when it is active, logging msg on a
+// failure.
+func (tm *TriggerManagerImpl) registerIfActive(ctx context.Context, t *Trigger, msg string) {
+	if t.Status != TriggerStatusActive {
+		return
+	}
+	if err := tm.registerTriggerWithHandler(ctx, t); err != nil {
+		tm.logger.WithTenant(t.TenantID).ErrorCtx(ctx, msg, "trigger_id", logging.SanitizeLogValue(t.ID), "error", logging.SanitizeLogValue(err.Error()))
+	}
 }
 
 // DeleteTrigger deletes a trigger
@@ -538,8 +757,8 @@ func (tm *TriggerManagerImpl) DeleteTrigger(ctx context.Context, triggerID strin
 	if trigger.TenantID != tenantID {
 		logger.WarnCtx(ctx, "Attempted to delete trigger from different tenant",
 			"trigger_id", logging.SanitizeLogValue(triggerID),
-			"trigger_tenant", trigger.TenantID,
-			"request_tenant", tenantID)
+			"trigger_tenant", logging.SanitizeLogValue(trigger.TenantID),
+			"request_tenant", logging.SanitizeLogValue(tenantID))
 		return ErrTriggerNotFound
 	}
 
@@ -1018,22 +1237,37 @@ func carryLastDisabled(next, existing *Trigger) {
 	}
 }
 
+// setTriggerStatus enables or disables a trigger. The write is conditional on the
+// stored record the change was decided on; when it changed in between (a revocation, a
+// stop, a claim), the change is decided again once on the fresh record.
 func (tm *TriggerManagerImpl) setTriggerStatus(ctx context.Context, triggerID string, status TriggerStatus) error {
 	tm.mutex.Lock()
 	defer tm.mutex.Unlock()
+	return tm.retryOnChangeLocked(func() error { return tm.setTriggerStatusLocked(ctx, triggerID, status) })
+}
+
+// setTriggerStatusLocked is one attempt of setTriggerStatus on this node's copy,
+// reconciled from the store first. Caller holds tm.mutex.
+func (tm *TriggerManagerImpl) setTriggerStatusLocked(ctx context.Context, triggerID string, status TriggerStatus) error {
 	tm.reconcileFromStoreLocked(ctx)
 
 	tenantID := extractTenantFromContext(ctx)
 	logger := tm.logger.WithTenant(tenantID)
 
-	trigger, exists := tm.triggers[triggerID]
-	if !exists {
-		return ErrTriggerNotFound
+	// Decided on the stored record as read now (this node's copy when it is current), so
+	// a trigger whose reload failed on this node can still be disabled.
+	base, err := tm.decisionBaseLocked(ctx, triggerID)
+	if err != nil {
+		return err
 	}
+	trigger := base.t
 
 	// Ensure tenant ID matches (security check)
 	if trigger.TenantID != tenantID {
 		return ErrTriggerNotFound
+	}
+	if err := tm.refuseRevokedEnable(ctx, trigger, status); err != nil {
+		return err
 	}
 
 	// Copy-on-write: scheduler, webhook and fire goroutines may hold the old object.
@@ -1050,20 +1284,30 @@ func (tm *TriggerManagerImpl) setTriggerStatus(ctx context.Context, triggerID st
 	next.UpdatedBy = extractPrincipalFromContext(ctx)
 	// Enabling clears a stop (the next fire checks the owner again); an admin's disable
 	// clears it too, since the disable is now why the trigger is inactive, so a later
-	// claim does not re-activate it. The last fire is kept either way.
-	next.Stopped = nil
+	// claim does not re-activate it. A revocation is kept by a disable (an enable of a
+	// revoked trigger is refused above): only a claim resumes it. The last fire is kept
+	// either way.
+	next.Stopped = revocationKeptBy(keptRevocation(trigger), status)
 
-	// Update in storage
-	if err := tm.saveTriggerToStorage(ctx, &next); err != nil {
+	// Update in storage, conditional on the record this was decided on.
+	rule := keepRevocation
+	if status == TriggerStatusActive {
+		rule = refuseIfRevoked
+	}
+	if _, err := tm.writeExistingLocked(ctx, &next, base.expected, rule, keepCredentials); err != nil {
 		logger.ErrorCtx(ctx, "Failed to update trigger status in storage",
 			"trigger_id", logging.SanitizeLogValue(triggerID),
 			"error", logging.SanitizeLogValue(err.Error()))
 		return fmt.Errorf("failed to update trigger status: %w", err)
 	}
-	tm.triggers[triggerID] = &next
 	trigger = &next
-
-	tm.syncHandlerForStatus(ctx, trigger, oldStatus, status)
+	if base.fromStore {
+		// No credential values in memory: the next reconcile loads it from the store.
+		tm.forgetCopyLocked(ctx, triggerID)
+	} else {
+		tm.triggers[triggerID] = &next
+		tm.syncHandlerForStatus(ctx, trigger, oldStatus, status)
+	}
 	if status == TriggerStatusActive {
 		tm.recordDone(ctx, "trigger.enable", trigger)
 	} else {
@@ -1072,10 +1316,20 @@ func (tm *TriggerManagerImpl) setTriggerStatus(ctx context.Context, triggerID st
 
 	logger.InfoCtx(ctx, "Trigger status updated",
 		"trigger_id", logging.SanitizeLogValue(triggerID),
-		"old_status", oldStatus,
-		"new_status", status)
+		"old_status", logging.SanitizeLogValue(string(oldStatus)),
+		"new_status", logging.SanitizeLogValue(string(status)))
 
 	return nil
+}
+
+// refuseRevokedEnable refuses, and audits as a denied trigger.enable, an enable of a
+// trigger whose set-up was revoked with its owner's access: a person must claim it.
+func (tm *TriggerManagerImpl) refuseRevokedEnable(ctx context.Context, t *Trigger, status TriggerStatus) error {
+	if status != TriggerStatusActive || !t.Revoked() {
+		return nil
+	}
+	tm.recordDenied(ctx, "trigger.enable", t, errTriggerRevoked)
+	return errTriggerRevoked
 }
 
 // syncHandlerForStatus registers or unregisters the trigger with its handler when a
@@ -1308,31 +1562,20 @@ func (tm *TriggerManagerImpl) saveTriggerToStorage(ctx context.Context, trigger 
 	if tm.triggerStore == nil {
 		return nil
 	}
-
-	record := &business.TriggerRecord{
-		ID:           trigger.ID,
-		TenantID:     trigger.TenantID,
-		Name:         trigger.Name,
-		Type:         string(trigger.Type),
-		Status:       string(trigger.Status),
-		WorkflowName: trigger.WorkflowName,
-		CreatedAt:    trigger.CreatedAt,
-		UpdatedAt:    trigger.UpdatedAt,
-	}
-	if err := tm.persistWebhookCredentials(ctx, trigger, record); err != nil {
-		return err
-	}
-
-	payload, err := tm.payloadWithStoredFires(ctx, trigger)
+	record, newRefs, err := tm.triggerRecordFor(ctx, trigger, true)
 	if err != nil {
 		return err
 	}
-	configBytes, err := marshalTriggerConfig(payload)
-	if err != nil {
+	if err := tm.storeRecordMirrored(ctx, trigger, record); err != nil {
+		tm.dropUnreferencedRefs(ctx, record.TenantID, record.ID, newRefs)
 		return err
 	}
-	record.ConfigPayload = configBytes
+	return nil
+}
 
+// storeRecordMirrored writes record with the store's upsert and sets trigger.UpdatedAt
+// to the stored value.
+func (tm *TriggerManagerImpl) storeRecordMirrored(ctx context.Context, trigger *Trigger, record *business.TriggerRecord) error {
 	if err := tm.triggerStore.StoreTrigger(ctx, record); err != nil {
 		return err
 	}
@@ -1343,6 +1586,50 @@ func (tm *TriggerManagerImpl) saveTriggerToStorage(ctx context.Context, trigger 
 		trigger.UpdatedAt = stored.UpdatedAt
 	}
 	return nil
+}
+
+// triggerRecordFor is the store record of trigger: its columns, its config payload
+// with the fire fields as the store holds them now (payloadWithStoredFires) and, when
+// writeCreds, its webhook credentials stored in the secret store under fresh names
+// (newRefs) and named by reference. Without writeCreds the record names no credential:
+// the caller sets the references. On an error every new credential is deleted again.
+func (tm *TriggerManagerImpl) triggerRecordFor(ctx context.Context, trigger *Trigger, writeCreds bool) (record *business.TriggerRecord, newRefs []string, err error) {
+	record = &business.TriggerRecord{
+		ID:           trigger.ID,
+		TenantID:     trigger.TenantID,
+		Name:         trigger.Name,
+		Type:         string(trigger.Type),
+		Status:       string(trigger.Status),
+		WorkflowName: trigger.WorkflowName,
+		CreatedAt:    trigger.CreatedAt,
+		UpdatedAt:    trigger.UpdatedAt,
+	}
+	defer func() {
+		if err != nil {
+			tm.deleteTriggerSecrets(ctx, trigger.TenantID, newRefs)
+			newRefs = nil
+		}
+	}()
+	if trigger.Webhook != nil {
+		record.WebhookPath, record.WebhookMethod = trigger.Webhook.Path, trigger.Webhook.Method
+	}
+	if writeCreds {
+		if err = tm.persistWebhookCredentials(ctx, trigger, record); err != nil {
+			return nil, credentialRefsIn(record), err
+		}
+		newRefs = credentialRefsIn(record)
+	}
+
+	payload, err := tm.payloadWithStoredFires(ctx, trigger)
+	if err != nil {
+		return nil, newRefs, err
+	}
+	configBytes, err := marshalTriggerConfig(payload)
+	if err != nil {
+		return nil, newRefs, err
+	}
+	record.ConfigPayload = configBytes
+	return record, newRefs, nil
 }
 
 // webhookCredential is one credential of a webhook: its reference kind, its value, the
@@ -1358,8 +1645,6 @@ func (tm *TriggerManagerImpl) persistWebhookCredentials(ctx context.Context, tri
 	if trigger.Webhook == nil {
 		return nil
 	}
-	record.WebhookPath = trigger.Webhook.Path
-	record.WebhookMethod = trigger.Webhook.Method
 	auth := trigger.Webhook.Authentication
 	if auth == nil {
 		return nil

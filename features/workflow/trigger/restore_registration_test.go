@@ -194,7 +194,7 @@ func TestNestedTenantTriggerCredential_RestoreAndDelete(t *testing.T) {
 	require.NoError(t, err, "the restored trigger must accept its credential")
 	require.Eventually(t, func() bool { return len(workflows.GetExecutions()) == 1 }, 5*time.Second, 10*time.Millisecond)
 
-	ref := triggerCredentialRef("msp-hook", "bearer")
+	ref := storedRecordOf(t, triggerStore, "msp-hook").BearerTokenRef
 	_, err = accessor.GetTenantSecret(context.Background(), tenant, ref)
 	require.NoError(t, err)
 	require.NoError(t, restarted.DeleteTrigger(ctx, "msp-hook"))

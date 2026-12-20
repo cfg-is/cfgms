@@ -173,8 +173,11 @@ type Trigger struct {
 	// writes its own fire record, which loses history, not data it depends on.
 	RecentFires []FireRecord `json:"recent_fires,omitempty" yaml:"-"`
 
-	// Stopped records why a fire stopped the trigger (its owner was deleted or
-	// disabled). A successful update, claim or enable clears it. Server-set only.
+	// Stopped records why the trigger was stopped: by a fire (its owner was deleted,
+	// its grant revoked) or by an administrator who revoked its owner's set-up
+	// (StopReasonOwnerAccessRevoked). A claim clears any stop; an update, enable or
+	// disable clears any stop but a revocation, which only a claim clears (an enable
+	// of a revoked trigger is refused). Server-set only.
 	Stopped *StopRecord `json:"stopped,omitempty" yaml:"-"`
 
 	// Tags for trigger organization and filtering

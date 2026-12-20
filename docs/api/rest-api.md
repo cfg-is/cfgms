@@ -81,7 +81,7 @@ Bulk approvals (approve-all, approve-by-CIDR) skip registrations the caller may 
 **Identity and credential reads.** A client tenant's accounts, certificates, tokens, sessions, roles and cases are that tenant's business data. A root caller subject to the boundary reads them per owning tenant:
 
 - **Lists** (`GET /api/v1/accounts`, `/certificates`, `/sessions`, `/credential-requests`, `/credential-requests/orphaned`, `/registration/tokens`, `/registration/pending`, `/api-keys`, `/cases`, `/rbac/roles`; `/roles` and `/registration/ip-trust` take an explicit `tenant` and answer the challenge for a client tenant) return only records owned by the root tenant plus tenants covered by an active crossing. Root-scope operator accounts belong to the root tenant. Records of other tenants are omitted silently.
-- **By-ID reads** (`GET /api/v1/accounts/{username}` and its `/certs` and `/webauthn/credentials` sub-routes, `/certificates/{serial}`, `/registration/tokens/{token}`, `/api-keys/{id}`, `/cases/{id}`, `/rbac/roles/{id}`, `/roles/{name}`, `/rbac/subjects/{id}/roles`) of a client tenant's record return `401` with the tenant-crossing challenge. An unknown ID is still `404`.
+- **By-ID reads** (`GET /api/v1/accounts/{username}` and its `/certs`, `/webauthn/credentials` and `/set-up` sub-routes, `/certificates/{serial}`, `/registration/tokens/{token}`, `/api-keys/{id}`, `/cases/{id}`, `/rbac/roles/{id}`, `/roles/{name}`, `/rbac/subjects/{id}/roles`) of a client tenant's record return `401` with the tenant-crossing challenge. An unknown ID is still `404`.
 - A root operator still reads their own account, passkeys, sessions and API keys, root-tenant records, and system roles (which belong to no tenant) with no crossing.
 - `GET /api/v1/certificates/revocation-manifest` stays available to an unrestricted root caller without a crossing. It is a signed, fleet-wide platform trust artifact that lists revoked serials with no tenant attribution, not tenant business data; tenant-scoped callers still receive `403`.
 
@@ -3770,10 +3770,14 @@ check every run passes.
 - `authorized_by`, `authorized_at` — who last set the owner, workflow, scope, authority,
   version or pinned content, and when.
 - `attention` — computed on every read: `owner_unknown` (no owner), `not_pinned` (no
-  pinned version), `stopped` (a fire stopped the trigger).
-- `stopped` — `{"reason": ..., "at": ...}` when a fire stopped the trigger. A successful
-  update, claim, enable or disable clears it; a claim also makes the trigger `active`
-  again, and a disable makes the admin's disable the reason it is inactive.
+  pinned version), `stopped` (the trigger was stopped).
+- `stopped` — `{"reason": ..., "at": ..., "by": ...}` when the trigger was stopped: by a
+  fire (`owner_deleted`, `grant_revoked`, `grant_expired`, `grant_unavailable`; no `by`), or
+  by an administrator who revoked what its owner set up (`owner_access_revoked`, `by` the
+  administrator's principal ID). A claim clears any stop and makes the trigger `active`
+  again. A successful update, enable or disable clears a fire's stop (a disable makes the
+  admin's disable the reason it is inactive) but never `owner_access_revoked`: enabling such
+  a trigger is refused, and an update or a disable keeps it revoked and inactive.
 - `last_fire` — the outcome of the last fire: `at`, `outcome` (`started`, `refused`, or
   `failed` when the check allowed the fire but the engine started no run), `reason`,
   `targets`, `dropped` (`[{"tenant": ..., "reason": ...}]`), `execution_ids` (the runs
@@ -3805,13 +3809,17 @@ the caller (`run_now_by`), and the run's origin stays the trigger.
 2. `owner_unknown` — the trigger has no owner.
 3. `no_pinned_version` — the trigger has no pinned version or no pinned content hash.
 4. The owner's account: `authorization_unavailable` when it cannot be read (or no account
-   store is available); `owner_deleted` when the store holds no such account, and
-   `owner_disabled` when it is disabled. A disabled owner stops the trigger at once. A
-   missing owner record refuses every fire at once and stops the trigger only once it has
-   been missing, fire after fire, for at least five minutes (`last_fire.since`): an account
+   store is available); `owner_deleted` when the store holds no such account. A missing
+   owner record refuses every fire at once and stops the trigger only once it has been
+   missing, fire after fire, for at least five minutes (`last_fire.since`): an account
    store that cannot read a record may list it as missing for a moment, and a stop needs a
    person to undo it. A stopped trigger's status becomes `inactive`, `stopped` records the
-   reason, and it does not fire again until it is enabled or claimed.
+   reason, and it does not fire again until it is enabled or claimed. A disabled owner, or
+   one who lost a permission or a role, is not a reason: the trigger keeps running under
+   its recorded owner, while its pinned version still verifies (step 6), until an
+   administrator revokes what the owner set up (see
+   [What an account set up](#what-an-account-set-up)). Earlier releases refused a fire
+   with `owner_disabled`; that code can still appear in an older `last_fire` or `stopped`.
 5. The targets: the scope is resolved now (`own`: the trigger's tenant; `tenants`: the
    stored list; `clients`: the active direct children read now, a suspended child is
    dropped). A listing error, a stored scope mode this release does not know, or a scope
@@ -3819,14 +3827,14 @@ the caller (`run_now_by`), and the run's origin stays the trigger.
    `authorization_unavailable`. Each candidate tenant is dropped, with the reason in
    `last_fire.dropped`, when it no longer exists, is not active or is no longer inside the
    trigger tenant's subtree (`tenant_unavailable`; a tenant-tree read error is not a
-   drop, it refuses the whole fire with `authorization_unavailable`), or when the owner no
-   longer holds
-   `workflow:execute` there (`owner_lost_access`); under `clients` the candidates after
-   the first 200 by tenant ID are dropped (`over_limit`). A root-scope owner, and an owner
-   account that lives in the root tenant without being root-scope, holds the permission
-   only in the root tenant itself, or in another tenant while it has an active tenant
-   crossing there; when the root tenant cannot be resolved the fire is refused with
-   `authorization_unavailable`. With no target left the fire is refused with
+   drop, it refuses the whole fire with `authorization_unavailable`), or when an owner of
+   the root tenant may no longer run there (`owner_lost_access`): a root-scope owner, and
+   an owner account that lives in the root tenant without being root-scope, runs only in
+   the root tenant itself, or in another tenant while it has an active tenant crossing
+   there, and a root agent account never owns a run; when the root tenant cannot be
+   resolved the fire is refused with `authorization_unavailable`. The owner's permissions
+   are not checked at fire. Under `clients` the candidates after the first 200 by tenant
+   ID are dropped (`over_limit`). With no target left the fire is refused with
    `owner_lost_access` when every drop had that reason, else `no_target`. A drop never
    stops the trigger.
 6. `version_not_found` — the pinned version does not exist; `version_not_verified` — it
@@ -3925,8 +3933,8 @@ cover every tenant of the scope, and the caller to hold `automation-grant:create
 grant's tenant; any of these failing is one identical `404` `grant_unavailable`. A pinned
 version not approved for automation is `400` `version_not_approved`.
 
-**Grant authority at fire:** the owner's account must still exist and be enabled, but the
-owner's `workflow:execute` is not required: the grant, read fresh from the grant store,
+**Grant authority at fire:** the owner's account must still exist (its disabled state is
+not a reason, as under owner authority), and the owner's reach is not checked: the grant, read fresh from the grant store,
 takes its place. A revoked grant (`grant_revoked`) or an expired one (`grant_expired`)
 stops the trigger; a grant record that is missing is refused (`grant_unavailable`) and
 stops the trigger only after five minutes missing; a grant that cannot be read refuses
@@ -3980,7 +3988,10 @@ Health status of the trigger subsystem.
 
 #### POST /api/v1/triggers
 
-Create a new trigger.
+Create a new trigger. The controller generates the `id` unless the body names one. The
+store write is insert-only, so a create never replaces a stored trigger: a body `id`
+that is already taken, in any tenant, is refused with the same `500` and message as any
+other failed create, saying nothing about the trigger that holds it.
 
 **Authentication:** Required  
 **Required permission:** `trigger:create` and `workflow:execute`  
@@ -4084,8 +4095,10 @@ Get a trigger by ID.
 
 Update a trigger. The `{id}` path value overrides any `id` field in the body. Only the
 trigger's owner may update it; anyone else gets `409` with code `not_owner` and claims
-the trigger first. The owner and `last_fire` are kept; a successful update clears
-`stopped` (the status is the one in the body).
+the trigger first. The owner and `last_fire` are kept; a successful update clears a
+fire's `stopped` (the status is the one in the body). A trigger revoked with its owner's
+access (`stopped.reason` `owner_access_revoked`) stays revoked and `inactive` whatever the
+body says.
 
 **Authentication:** Required  
 **Required permission:** `trigger:update` and `workflow:execute`  
@@ -4133,9 +4146,10 @@ claimant and now. Unknown fields are refused with `400`.
 The claimant picks the published version the trigger runs. Nothing is pinned
 automatically.
 
-**Response:** `200 OK` — returns the claimed `Trigger` object. A claim of a trigger the
-fire-time check stopped (`stopped` set) clears `stopped` and makes it `active` again; a
-trigger an admin disabled (no `stopped`) keeps its status. The claim is audited as
+**Response:** `200 OK` — returns the claimed `Trigger` object. A claim of a stopped trigger
+(`stopped` set: by the fire-time check, or revoked with its owner's access) clears
+`stopped` and makes it `active` again; a trigger an admin disabled (no `stopped`) keeps
+its status. The claim is audited as
 `trigger.claim`.
 
 #### DELETE /api/v1/triggers/{id}
@@ -4152,10 +4166,12 @@ Delete a trigger.
 
 #### POST /api/v1/triggers/{id}/enable
 
-Enable a previously disabled trigger. Enabling clears `stopped` and keeps `last_fire`.
-Disabling also clears `stopped` and keeps `last_fire`, so a later claim leaves a trigger an
-admin disabled inactive.
-The next fire checks the owner again: a trigger whose owner is still disabled stops again.
+Enable a previously disabled trigger. Enabling clears a fire's `stopped` and keeps
+`last_fire`. Disabling also clears it and keeps `last_fire`, so a later claim leaves a
+trigger an admin disabled inactive. A trigger revoked with its owner's access
+(`stopped.reason` `owner_access_revoked`) is not enabled: the request answers `409` with
+code `TRIGGER_REVOKED` (audited as a denied `trigger.enable`), and only a claim resumes it.
+A disable keeps such a trigger revoked.
 
 **Authentication:** Required  
 **Required permission:** `trigger:manage`  
@@ -6082,11 +6098,15 @@ credential (permissions or `disabled` only) is not subject to it.
   "permissions": ["steward:list", "steward:read-scripts"],
   "disabled": false,
   "reset_credentials": false,
-  "enrollment_request": "CFGMS-ENROLL-2...."
+  "enrollment_request": "CFGMS-ENROLL-2....",
+  "revoke_set_up": false
 }
 ```
 
-Every field is optional. `reset_credentials: true` removes the account's passkeys,
+Every field is optional. `revoke_set_up: true` also revokes every trigger and schedule
+the account owns once the update is written (see
+[What an account set up](#what-an-account-set-up)); without it, the triggers keep
+running whatever the update changes. `reset_credentials: true` removes the account's passkeys,
 clears its software-authenticator flag, revokes its live sessions and mints a fresh
 enrollment link, except for an agent account (flag set, key pending or a CFGMS
 software credential held), which is never given a link: its reset must carry
@@ -6119,7 +6139,9 @@ After the tenant scope and permission checks:
 **Response (200 OK):** the updated `AccountInfo` (with `enrollment_key` while a key is
 pending), plus `enrollment_magic_link` when `reset_credentials: true` minted a fresh
 one. A reset without `enrollment_request` leaves no pending key; any other update
-without `enrollment_request` keeps it.
+without `enrollment_request` keeps it. The response also carries `revoked_set_up` (and
+`revoke_failed`, `revoke_incomplete`), as described in
+[What an account set up](#what-an-account-set-up).
 
 #### GET /api/v1/accounts/{username}/webauthn/credentials
 
@@ -6360,6 +6382,11 @@ delete any account.
 **Parameters:**
 
 - `username` (path): Username of the account to delete
+- `revoke_set_up` (query, optional): `true` also revokes every trigger and schedule the
+  account owns once the account is deleted (never when the delete fails: `500
+  ACCOUNT_DELETE_FAILED`, the account stays disabled; retry to complete) (see
+  [What an account set up](#what-an-account-set-up)). Without it, a deleted owner's
+  triggers are refused with `owner_deleted` and stopped after five minutes.
 
 **Response (200 OK):**
 
@@ -6367,13 +6394,156 @@ delete any account.
 {
   "data": {
     "username": "alice",
-    "deleted": true
+    "deleted": true,
+    "revoked_set_up": []
   },
   "timestamp": "2026-01-12T10:30:00Z"
 }
 ```
 
-Returns `404 ACCOUNT_NOT_FOUND` if the account does not exist.
+Returns `404 ACCOUNT_NOT_FOUND` if the account does not exist. Returns `500 ACCOUNT_DELETE_FAILED` when the durable record
+could not be deleted: the account stays disabled, its sessions and certificates are
+already revoked, nothing it set up is revoked, and a retry completes the delete.
+
+#### What an account set up
+
+A change to a person's access (account disabled, a permission or role removed, the
+account moved out of a tenant) leaves the triggers and schedules they own running while
+their pinned version still verifies. Verification needs the version's publisher account
+to exist, be enabled and hold `workflow:publish`, so a trigger pinned to a version its
+owner published is refused at every fire with `version_not_verified` once that owner is
+disabled or loses `workflow:publish`.
+The only access change that stops them on its own is deleting the account: a trigger
+whose owner is gone is refused at fire with `owner_deleted` and stopped after five
+minutes. An administrator who changes or removes a person's access may also revoke
+what the person set up, in every tenant:
+
+- `PUT /api/v1/accounts/{username}` with `"revoke_set_up": true` in the body;
+- `DELETE /api/v1/accounts/{username}?revoke_set_up=true`;
+- `DELETE /api/v1/rbac/subjects/{id}/roles/{role_id}?revoke_set_up=true`, for a user
+  subject that is an account of the subject's own tenant, inside the caller's tenant
+  scope, by a caller who also holds `account:update`. Otherwise the whole request is
+  refused with `403 REVOKE_SET_UP_NOT_PERMITTED` before the role is revoked, so nothing
+  half-happens;
+- `POST /api/v1/accounts/{username}/revoke-set-up`, on its own (below).
+
+The revocation runs only after the account change was written: a refused or failed
+change revokes nothing (an account delete whose durable delete fails answers `500
+ACCOUNT_DELETE_FAILED`, leaves the account disabled and revokes nothing). It runs to the
+end even when the client disconnects. Each trigger the account owns becomes inactive and is
+unregistered, with `stopped` set to `{"reason": "owner_access_revoked", "at": ..., "by":
+<administrator>}`. The write is conditional on the stored owner: a trigger claimed by
+someone else in the meantime, or deleted, is left alone. Revoking twice is harmless. A
+revoked trigger cannot be re-enabled (`POST /api/v1/triggers/{id}/enable` returns `409
+TRIGGER_REVOKED`), an update or a disable keeps it revoked, and only a
+[claim](#post-apiv1triggersidclaim) lifts the revocation, under the claimer; the claim
+makes the trigger active again only when it was active when revoked (`stopped.resume_active`),
+so a trigger an administrator had disabled stays disabled. A run already in progress
+from a revoked trigger is cancelled before its next step (`trigger_not_active`).
+
+An update, enable, disable or claim of a trigger writes it only while the stored record
+is still the one it was decided on, and checks the stored record for a revocation at
+write time, so a revocation stored meanwhile is never overwritten. Such a request is
+decided again on the fresh trigger; when the trigger changes again it answers `409
+TRIGGER_CHANGED` ("the trigger changed while it was being written; reload and retry").
+A claim lifts a revocation only when it was decided on a read that showed it.
+
+**Limits.** A revocation does not stop the person from claiming the triggers back,
+since a claim needs only their current access: for a compromise, disable the account
+(or remove its trigger and `workflow:execute` permissions) in the same change. During a
+rolling upgrade, a controller node of the previous release that enables or updates a
+revoked trigger clears the revocation: finish the upgrade of every node before relying
+on a revocation, and run the standalone revoke again after it.
+
+Each of these responses carries:
+
+| Field | Meaning |
+|-------|---------|
+| `revoked_set_up` | IDs of the triggers this request revoked (an empty list when none were, or none was asked). |
+| `revoke_failed` | IDs of triggers that could not be revoked. Omitted when empty. |
+| `revoke_incomplete` | `true` when anything was not revoked: a trigger failed, a stored trigger could not be read (its owner is not known, so it is counted but not named), or the account's triggers could not be listed. Retry with the standalone route. Omitted when `false`. |
+
+Both lists name only triggers in tenants the caller can reach; the revocation itself
+covers every tenant. A trigger that was already revoked, was claimed by someone else or
+is gone is in neither list.
+
+**Audit:** the account change's event (`account.updated`, `account.disabled`, `account.enabled`, `account.credentials_reset`,
+`account.deleted`, the new `account.role_revoked` for a role revoke, or
+`account.set_up_revoked` for the standalone route) records the choice as
+`revoke_set_up` and, when it was asked for, its outcome over every tenant, not only
+the tenants the caller can see: `revoked_count`, `revoke_failed_count`,
+`revoke_unreadable_count`, `revoke_not_listed` (the account's triggers could not be
+listed) and `revoke_incomplete`. Each trigger revoked is audited as `trigger.revoke` under the
+trigger's own tenant, naming the administrator; a trigger that could not be revoked is
+audited as a `trigger.revoke` failure.
+
+#### POST /api/v1/accounts/{username}/revoke-set-up
+
+Revoke every trigger and schedule the account owns, without changing the account.
+
+**Authentication:** Required  
+**Required permission:** `account:update`  
+**Assurance:** as for [`PUT /api/v1/accounts/{username}`](#put-apiv1accountsusername)
+(strong session and a presence tap)
+
+**Tenant scope:** as for `PUT /api/v1/accounts/{username}`: an account owned by another
+tenant returns `404 ACCOUNT_NOT_FOUND`.
+
+**Response (200 OK):**
+
+```json
+{
+  "data": {
+    "username": "alice",
+    "revoked_set_up": ["trg-1", "trg-2"]
+  },
+  "timestamp": "2026-01-12T10:30:00Z"
+}
+```
+
+The route emits one `account.set_up_revoked` event (the outcome fields above, with
+`revoked_count` the total over every tenant) plus a `trigger.revoke` event per trigger.
+
+#### GET /api/v1/accounts/{username}/set-up
+
+List the triggers and schedules the account owns: what a revoke would stop.
+
+**Authentication:** Required  
+**Required permission:** `trigger:manage` (the route gate) and `account:get` (checked in
+the handler: `403 INSUFFICIENT_PERMISSIONS` without it)  
+**Assurance:** as the `trigger:manage` reads (`GET /api/v1/triggers`): a Strong session
+from a human session and no presence tap; a scoped API key holding both permissions
+needs no Strong session
+
+**Tenant scope:** as for `GET /api/v1/accounts/{username}`: an account owned by another
+tenant returns `404 ACCOUNT_NOT_FOUND`, and a root caller reading a client tenant's
+account needs the tenant-crossing challenge. The list holds only triggers in tenants
+the caller can reach.
+
+**Response (200 OK):**
+
+```json
+{
+  "data": {
+    "username": "alice",
+    "set_up": [
+      {
+        "id": "trg-1",
+        "name": "nightly-report",
+        "type": "schedule",
+        "tenant_id": "acme-corp",
+        "status": "inactive",
+        "stopped_reason": "owner_access_revoked"
+      }
+    ]
+  },
+  "timestamp": "2026-01-12T10:30:00Z"
+}
+```
+
+`stopped_reason` is present only for a stopped trigger. Returns `503
+SERVICE_UNAVAILABLE` when triggers are not available and `500 STORE_ERROR` when the
+store cannot be read.
 
 ## Alerts
 

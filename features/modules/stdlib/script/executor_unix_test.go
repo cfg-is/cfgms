@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -560,4 +561,20 @@ func TestParseAccountID(t *testing.T) {
 		require.NoError(t, err, "input %q", tc.in)
 		assert.Equal(t, tc.want, got, "input %q", tc.in)
 	}
+}
+
+// TestOverrideLoggedInUserDetection_NilIsIgnoredAndRestores proves a nil
+// detector leaves detection in place and that restore puts the previous
+// detector back.
+func TestOverrideLoggedInUserDetection_NilIsIgnoredAndRestores(t *testing.T) {
+	original := reflect.ValueOf(unixDetectLoggedInUser).Pointer()
+	restoreA := OverrideLoggedInUserDetection(func() (string, error) { return "", ErrNoUserLoggedIn })
+	restoreNil := OverrideLoggedInUserDetection(nil)
+	_, err := unixDetectLoggedInUser()
+	require.ErrorIs(t, err, ErrNoUserLoggedIn, "a nil detector must not replace the current one")
+	restoreNil()
+	_, err = unixDetectLoggedInUser()
+	require.ErrorIs(t, err, ErrNoUserLoggedIn)
+	restoreA()
+	require.Equal(t, original, reflect.ValueOf(unixDetectLoggedInUser).Pointer(), "restore puts the original detector back")
 }
