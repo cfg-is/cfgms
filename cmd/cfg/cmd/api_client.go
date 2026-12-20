@@ -1081,10 +1081,21 @@ func (c *APIClient) handleStepUp(ctx context.Context, resp *http.Response, wwwAu
 	if stepUpErr != nil {
 		return nil, stepUpErr
 	}
-	if token != "" {
-		return c.execRequest(ctx, method, path, bodyBytes, contentType, false, token)
+	if token == "" {
+		return nil, fmt.Errorf("step-up required")
 	}
-	return nil, fmt.Errorf("step-up required")
+	replayed, err := c.execRequest(ctx, method, path, bodyBytes, contentType, false, token)
+	if err != nil {
+		return nil, err
+	}
+	// A route checks the tap before the tenant, so the replay can be the crossing
+	// challenge: it gets the same remedy as a first answer would.
+	if replayed.StatusCode == http.StatusUnauthorized {
+		if crossingErr := tenantCrossingStepUpError(replayed.Header.Get("WWW-Authenticate"), replayed); crossingErr != nil {
+			return nil, crossingErr
+		}
+	}
+	return replayed, nil
 }
 
 // APITenantCreateRequest is the request body for POST /api/v1/tenants.
