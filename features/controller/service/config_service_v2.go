@@ -378,6 +378,11 @@ func NewConfigurationServiceV2(logger logging.Logger, storageManager *interfaces
 	} else {
 		ir = config.NewInheritanceResolver(router, storageManager.GetTenantStore())
 	}
+	// The launcher declaration is written only by the launcher rollout routes, into the
+	// raw config store (ADR-013 Amendment 1, point 4). Resolve it from there for every
+	// tenant, including one whose other settings come from a git source, and never from
+	// a git file, a cluster-policies document or a role fragment.
+	ir = ir.WithLauncherDeclarationStore(storageManager.GetConfigStore())
 
 	svc := &ConfigurationServiceV2{
 		logger:              logger,

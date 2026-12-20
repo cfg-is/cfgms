@@ -571,7 +571,10 @@ when the new launcher did not come up and the guard put the previous one back.
 ### How a steward replaces its launcher
 
 A steward acts on the launcher version its config declares in
-`steward.upgrade.desired_launcher_version`, which follows config inheritance. It checks the
+`steward.upgrade.desired_launcher_version`. The controller reads the declaration from the
+steward's own document and its tenants' policy documents in the controller's config store,
+which only the launcher rollout routes write; the most specific declaring level wins. Values
+in git-sourced documents, cluster-policies documents and role fragments are ignored. It checks the
 declaration when config arrives and on each convergence tick, so a steward that was offline
 converges when it is back. A steward places a declared launcher only after its own process
 has run past the launcher's startup window (30 s) plus a 15 s margin: placing restarts the

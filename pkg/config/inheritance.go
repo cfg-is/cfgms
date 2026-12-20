@@ -90,6 +90,9 @@ type InheritanceResolver struct {
 	roleProvider    roleConfigProvider // optional; nil means no role-policies cascade
 	logger          logging.Logger     // never nil after construction; see log()
 	auditManager    *audit.Manager     // optional; nil means posture-downgrade refusals are logged but not audited
+	// launcherStore is optional; when set, the launcher declaration is resolved from it
+	// alone (see WithLauncherDeclarationStore).
+	launcherStore cfgconfig.ConfigStore
 }
 
 // log returns the resolver's logger, defaulting to a NoopLogger when the resolver
@@ -123,6 +126,25 @@ func (ir *InheritanceResolver) WithLogger(logger logging.Logger) *InheritanceRes
 // steward-side or test caller) that have no durable audit store to write to.
 func (ir *InheritanceResolver) WithAuditManager(m *audit.Manager) *InheritanceResolver {
 	ir.auditManager = m
+	return ir
+}
+
+// WithLauncherDeclarationStore makes store the only source of the launcher declaration
+// (steward.upgrade.desired_launcher_version and steward.upgrade.allow_launcher_downgrade;
+// ADR-013 Amendment 1, point 4). store is the controller's own config store, the one the
+// launcher rollout routes write: it is read whatever config source (git or controller)
+// serves the tenant's other settings. With it set, the launcher fields of every document
+// the cascade reads through the router, of cluster-policies documents and of role
+// fragments are ignored; the declaration is taken from the tenant policy documents of the
+// tenant path and the steward's own document in store, with the usual rule (a level that
+// declares a version sets the version and the authorization to its own values; the most
+// specific declaring level wins; the steward level last). Only the two launcher fields
+// of those documents are parsed. A missing document declares nothing; any other read
+// error, a document that is not YAML, or either field of the wrong type fails resolution.
+// Passing nil restores the default, under which the declaration cascades with the other
+// fields.
+func (ir *InheritanceResolver) WithLauncherDeclarationStore(store cfgconfig.ConfigStore) *InheritanceResolver {
+	ir.launcherStore = store
 	return ir
 }
 
@@ -274,37 +296,134 @@ func (ir *InheritanceResolver) ResolveConfiguration(ctx context.Context, tenantI
 		}
 	}
 
-	// Apply role-policies after cluster-policies and before device config.
-	// Each role whose selector matches this steward contributes a config fragment.
-	// Fragments are applied in alphabetical role-name order so multiple matching
-	// roles produce a deterministic merge (later name overrides earlier for the same
-	// resource). A role fragment can carry security posture or required modules, so a
-	// failed role lookup fails closed: resolving without the role layer would silently
-	// serve a steward a config missing them.
-	if ir.roleProvider != nil {
-		fragments, err := ir.roleProvider.MatchingRoleFragments(ctx, stewardID)
-		if err != nil {
-			stewardID = strings.ReplaceAll(stewardID, "\n", "_")
-			stewardID = strings.ReplaceAll(stewardID, "\r", "_")
-			tenantID = strings.ReplaceAll(tenantID, "\n", "_")
-			tenantID = strings.ReplaceAll(tenantID, "\r", "_")
-			ir.log().WarnCtx(ctx, "failed to read role-policies; failing resolution",
-				"steward_id", stewardID,
-				"tenant_id", tenantID,
-				"error", logging.SanitizeLogValue(err.Error()))
-			return nil, fmt.Errorf("failed to resolve role-policies for steward: %w", err)
-		}
-		for _, frag := range fragments {
-			ir.applyRoleFragment(ctx, effective, tenantID, frag)
-		}
+	if err := ir.applyRoleLayer(ctx, effective, tenantID, stewardID); err != nil {
+		return nil, err
 	}
 
-	// Apply device-specific configuration last (highest priority)
-	if err := ir.applyDeviceConfiguration(ctx, effective, tenantID, stewardID); err != nil {
-		return nil, fmt.Errorf("failed to apply device configuration: %w", err)
+	// Apply device-specific configuration last (highest priority), then the launcher
+	// declaration when it has its own store.
+	if err := ir.applyFinalLevels(ctx, effective, tenantPath, tenantID, stewardID); err != nil {
+		return nil, err
 	}
 
 	return effective, nil
+}
+
+// applyFinalLevels applies the steward's own document, then, when the resolver has a
+// launcher declaration store, the launcher declaration resolved from it.
+func (ir *InheritanceResolver) applyFinalLevels(ctx context.Context, effective *EffectiveConfiguration, tenantPath []string, tenantID, stewardID string) error {
+	if err := ir.applyDeviceConfiguration(ctx, effective, tenantID, stewardID); err != nil {
+		return fmt.Errorf("failed to apply device configuration: %w", err)
+	}
+	if ir.launcherStore == nil {
+		return nil
+	}
+	if err := ir.applyLauncherDeclaration(ctx, effective, tenantPath, tenantID, stewardID); err != nil {
+		return fmt.Errorf("failed to resolve launcher declaration: %w", err)
+	}
+	return nil
+}
+
+// Sources keys of the launcher declaration.
+const (
+	launcherVersionSourceKey = "steward.upgrade.desired_launcher_version"
+	launcherAllowSourceKey   = "steward.upgrade.allow_launcher_downgrade"
+)
+
+// applyLauncherDeclaration replaces the launcher declaration the cascade produced with
+// the one resolved from ir.launcherStore (see WithLauncherDeclarationStore): the tenant
+// policy documents of tenantPath, root first, then the steward's own document.
+func (ir *InheritanceResolver) applyLauncherDeclaration(ctx context.Context, effective *EffectiveConfiguration, tenantPath []string, tenantID, stewardID string) error {
+	effective.Config.Steward.Upgrade.DesiredLauncherVersion = ""
+	effective.Config.Steward.Upgrade.AllowLauncherDowngrade = false
+	delete(effective.Sources, launcherVersionSourceKey)
+	delete(effective.Sources, launcherAllowSourceKey)
+
+	for depth, currentTenantID := range tenantPath {
+		level := TenantLevelForDepth(depth)
+		key, ok := TenantLevelConfigKey(level, currentTenantID)
+		if !ok {
+			continue
+		}
+		if err := ir.applyLauncherDeclarationDocument(ctx, effective, key, func(entry *cfgconfig.ConfigEntry) *InheritanceSource {
+			return tenantLevelSource(int(level), currentTenantID, key, entry)
+		}); err != nil {
+			return err
+		}
+	}
+	if stewardID == "" {
+		return nil // a tenant-only resolution has no steward document
+	}
+	key := stewardDocumentKey(tenantID, stewardID)
+	return ir.applyLauncherDeclarationDocument(ctx, effective, key, func(entry *cfgconfig.ConfigEntry) *InheritanceSource {
+		return deviceSource(tenantID, stewardID, entry)
+	})
+}
+
+// applyLauncherDeclarationDocument applies the launcher declaration of the document
+// stored under key in ir.launcherStore, attributing it to source(entry). A missing
+// document declares nothing.
+func (ir *InheritanceResolver) applyLauncherDeclarationDocument(ctx context.Context, effective *EffectiveConfiguration, key *cfgconfig.ConfigKey, source func(*cfgconfig.ConfigEntry) *InheritanceSource) error {
+	entry, err := ir.launcherStore.GetConfig(ctx, key)
+	if err != nil {
+		if errors.Is(err, cfgconfig.ErrConfigNotFound) {
+			return nil
+		}
+		return fmt.Errorf("failed to read launcher declaration from %s/%s for tenant %q: %w", key.Namespace, key.Name, key.TenantID, err)
+	}
+	var doc launcherDeclarationDocument
+	if err := yaml.Unmarshal(entry.Data, &doc); err != nil {
+		return fmt.Errorf("failed to parse launcher declaration in %s/%s for tenant %q: %w", key.Namespace, key.Name, key.TenantID, err)
+	}
+	applyUpgradeSettings(effective, stewardconfig.UpgradeConfig{
+		DesiredLauncherVersion: doc.Steward.Upgrade.DesiredLauncherVersion,
+		AllowLauncherDowngrade: doc.Steward.Upgrade.AllowLauncherDowngrade,
+	}, source(entry))
+	return nil
+}
+
+// launcherDeclarationDocument is the part of a steward config document the launcher
+// declaration store is read for, with the yaml keys of stewardconfig.StewardConfig. Only
+// these two fields are parsed, so a field of the wrong type elsewhere in the document
+// does not fail resolution; a document that is not YAML, or that holds either field
+// with the wrong type, still does.
+type launcherDeclarationDocument struct {
+	Steward struct {
+		Upgrade struct {
+			DesiredLauncherVersion string `yaml:"desired_launcher_version"`
+			AllowLauncherDowngrade bool   `yaml:"allow_launcher_downgrade"`
+		} `yaml:"upgrade"`
+	} `yaml:"steward"`
+}
+
+// stewardDocumentKey is the key of a steward's own (device-level) config document.
+func stewardDocumentKey(tenantID, stewardID string) *cfgconfig.ConfigKey {
+	return &cfgconfig.ConfigKey{TenantID: tenantID, Namespace: "stewards", Name: stewardID}
+}
+
+// tenantLevelSource attributes a field to the tenant policy document entry, stored
+// under key at the given hierarchy level.
+func tenantLevelSource(level int, tenantID string, key *cfgconfig.ConfigKey, entry *cfgconfig.ConfigEntry) *InheritanceSource {
+	return &InheritanceSource{
+		Level:      level,
+		TenantID:   tenantID,
+		ConfigName: key.Name,
+		Version:    entry.Version,
+		UpdatedAt:  entry.UpdatedAt,
+		Source:     fmt.Sprintf("Level %d (%s)", level, key.Namespace),
+	}
+}
+
+// deviceSource attributes a field to the steward's own document entry.
+func deviceSource(tenantID, stewardID string, entry *cfgconfig.ConfigEntry) *InheritanceSource {
+	return &InheritanceSource{
+		Level:      int(LevelDevice),
+		TenantID:   tenantID,
+		ConfigName: stewardID,
+		Version:    entry.Version,
+		UpdatedAt:  entry.UpdatedAt,
+		Source:     "Device Configuration",
+	}
 }
 
 // getTenantPath returns the tenant hierarchy path from root to the specified tenant
@@ -394,8 +513,6 @@ func (ir *InheritanceResolver) applyConfigurationLevel(ctx context.Context, effe
 	if !ok {
 		return nil // Skip unknown levels
 	}
-	configName := configKey.Name
-
 	configEntry, err := ir.configStore.GetConfig(ctx, configKey)
 	if err != nil {
 		// Only a genuinely absent document means "no config at this level";
@@ -412,18 +529,8 @@ func (ir *InheritanceResolver) applyConfigurationLevel(ctx context.Context, effe
 		return fmt.Errorf("failed to parse configuration at level %d: %w", level, err)
 	}
 
-	// Create inheritance source tracking
-	inheritSrc := &InheritanceSource{
-		Level:      level,
-		TenantID:   tenantID,
-		ConfigName: configName,
-		Version:    configEntry.Version,
-		UpdatedAt:  configEntry.UpdatedAt,
-		Source:     fmt.Sprintf("Level %d (%s)", level, configKey.Namespace),
-	}
-
 	// Apply configuration using declarative merging (named resources replace entirely)
-	ir.applyConfigurationWithSource(ctx, effective, &levelConfig, inheritSrc)
+	ir.applyConfigurationWithSource(ctx, effective, &levelConfig, tenantLevelSource(level, tenantID, configKey, configEntry))
 
 	return nil
 }
@@ -487,15 +594,38 @@ func (ir *InheritanceResolver) applyRoleFragment(ctx context.Context, effective 
 	ir.applyConfigurationWithSource(ctx, effective, &frag.Config, inheritSrc)
 }
 
+// applyRoleLayer applies role-policies after cluster-policies and before device config.
+// Each role whose selector matches this steward contributes a config fragment.
+// Fragments are applied in alphabetical role-name order so multiple matching
+// roles produce a deterministic merge (later name overrides earlier for the same
+// resource). A role fragment can carry security posture or required modules, so a
+// failed role lookup fails closed: resolving without the role layer would silently
+// serve a steward a config missing them.
+func (ir *InheritanceResolver) applyRoleLayer(ctx context.Context, effective *EffectiveConfiguration, tenantID, stewardID string) error {
+	if ir.roleProvider == nil {
+		return nil
+	}
+	fragments, err := ir.roleProvider.MatchingRoleFragments(ctx, stewardID)
+	if err != nil {
+		stewardID = strings.ReplaceAll(stewardID, "\n", "_")
+		stewardID = strings.ReplaceAll(stewardID, "\r", "_")
+		tenantID = strings.ReplaceAll(tenantID, "\n", "_")
+		tenantID = strings.ReplaceAll(tenantID, "\r", "_")
+		ir.log().WarnCtx(ctx, "failed to read role-policies; failing resolution",
+			"steward_id", stewardID,
+			"tenant_id", tenantID,
+			"error", logging.SanitizeLogValue(err.Error()))
+		return fmt.Errorf("failed to resolve role-policies for steward: %w", err)
+	}
+	for _, frag := range fragments {
+		ir.applyRoleFragment(ctx, effective, tenantID, frag)
+	}
+	return nil
+}
+
 // applyDeviceConfiguration applies device-specific configuration
 func (ir *InheritanceResolver) applyDeviceConfiguration(ctx context.Context, effective *EffectiveConfiguration, tenantID, stewardID string) error {
-	configKey := &cfgconfig.ConfigKey{
-		TenantID:  tenantID,
-		Namespace: "stewards",
-		Name:      stewardID,
-	}
-
-	configEntry, err := ir.configStore.GetConfig(ctx, configKey)
+	configEntry, err := ir.configStore.GetConfig(ctx, stewardDocumentKey(tenantID, stewardID))
 	if err != nil {
 		if errors.Is(err, cfgconfig.ErrConfigNotFound) {
 			return nil
@@ -509,18 +639,8 @@ func (ir *InheritanceResolver) applyDeviceConfiguration(ctx context.Context, eff
 		return fmt.Errorf("failed to parse device configuration: %w", err)
 	}
 
-	// Create inheritance source tracking
-	source := &InheritanceSource{
-		Level:      int(LevelDevice),
-		TenantID:   tenantID,
-		ConfigName: stewardID,
-		Version:    configEntry.Version,
-		UpdatedAt:  configEntry.UpdatedAt,
-		Source:     "Device Configuration",
-	}
-
 	// Apply device configuration (highest priority)
-	ir.applyConfigurationWithSource(ctx, effective, &deviceConfig, source)
+	ir.applyConfigurationWithSource(ctx, effective, &deviceConfig, deviceSource(tenantID, stewardID, configEntry))
 
 	return nil
 }
@@ -755,8 +875,8 @@ func applyUpgradeSettings(effective *EffectiveConfiguration, upgrade stewardconf
 	if upgrade.DesiredLauncherVersion != "" {
 		effective.Config.Steward.Upgrade.DesiredLauncherVersion = upgrade.DesiredLauncherVersion
 		effective.Config.Steward.Upgrade.AllowLauncherDowngrade = upgrade.AllowLauncherDowngrade
-		effective.Sources["steward.upgrade.desired_launcher_version"] = source
-		effective.Sources["steward.upgrade.allow_launcher_downgrade"] = source
+		effective.Sources[launcherVersionSourceKey] = source
+		effective.Sources[launcherAllowSourceKey] = source
 	}
 }
 
