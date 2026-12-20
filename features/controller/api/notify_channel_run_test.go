@@ -16,7 +16,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/cfgis/cfgms/features/workflow"
-	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
 	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
 )
@@ -51,26 +50,22 @@ func (r *notifyReceiver) received() []map[string]any {
 }
 
 // newNotifyRunFixture is the workflow run fixture with the engine rebuilt the way
-// the controller builds it for notify: the real resolver over the server's real
-// notify channel store. Verification of the receiver's certificate stays on; the
-// engine's client trusts the receiver's own generated certificate only, and may
-// dial the loopback address because the receiver lives there.
-func newNotifyRunFixture(t *testing.T, rcv *notifyReceiver) (*workflowRunFixture, *NotifyChannelStore) {
+// the controller builds it for notify. Verification of the receiver's certificate
+// stays on; the engine's client trusts the receiver's own generated certificate only,
+// and may dial the loopback address because the receiver lives there.
+func newNotifyRunFixture(t *testing.T, rcv *notifyReceiver) *workflowRunFixture {
 	t.Helper()
 	f := newWorkflowRunFixture(t)
-	store, err := NewNotifyChannelStore(f.raw)
-	require.NoError(t, err)
-	f.srv.SetNotifyChannelStore(store)
 
 	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: rcv.Certificate().Raw})
 	client := workflow.NewHTTPClient(workflow.HTTPClientConfig{AllowPrivateNetworks: true, RootCAPEM: caPEM})
 	f.engine.Shutdown()
 	f.engine = workflow.NewEngine(workflow.NewWorkflowModuleFactory(nil, nil), logging.NewNoopLogger(), nil, nil, nil, nil, nil,
-		workflow.WithNotifyChannels(f.srv.NotifyChannelResolver()), workflow.WithHTTPClient(client),
+		workflow.WithHTTPClient(client),
 		workflow.WithContentPermissionLookup(workflowStepPermissionsIn(f.raw)))
 	t.Cleanup(f.engine.Shutdown)
 	f.srv.SetWorkflowHandler(NewWorkflowHandler(f.engine, f.trip, nil, logging.NewNoopLogger()))
-	return f, store
+	return f
 }
 
 func notifyRunStep(url string) workflow.Step {
@@ -88,36 +83,11 @@ func stageNotifyWorkflow(t *testing.T, f *workflowRunFixture, url string) string
 	return f.beginOK(t, f.cred, runClient1, "ticket-1")
 }
 
-func assertNotifyRefused(t *testing.T, f *workflowRunFixture, rcv *notifyReceiver, runID string) {
-	t.Helper()
-	before := len(rcv.received())
-	rec := f.start(runID, wfRunName, map[string]any{"version": "1.0.0"})
-	assert.Equal(t, http.StatusUnprocessableEntity, rec.Code, rec.Body.String())
-	assert.Equal(t, "WORKFLOW_NOT_RESTRICTED_SAFE", codeOf(t, rec))
-	assert.Len(t, rcv.received(), before, "nothing may be delivered")
-
-	// The route answers every restricted refusal with one code. Ask the same engine for
-	// the violation, so the refusal is shown to come from the notify channel check and
-	// from nothing else.
-	ctx := context.WithValue(context.Background(), ctxkeys.TenantID, runClient1)
-	_, err := f.engine.ExecuteRestrictedWorkflowWithOptions(ctx,
-		workflow.Workflow{Name: wfRunName, Version: "1.0.0", Steps: []workflow.Step{notifyRunStep(rcv.URL)}}, nil,
-		workflow.RestrictedRun{RunID: runID, GrantID: "grant-reason-check", Ceiling: runClient1}, workflow.RestrictedOptions{})
-	var refused *workflow.RestrictedWorkflowError
-	require.ErrorAs(t, err, &refused)
-	require.Len(t, refused.Violations, 1)
-	assert.Equal(t, workflow.StepTypeNotify, refused.Violations[0].Type)
-	assert.Equal(t, "notify destination is not a tenant-configured channel", refused.Violations[0].Reason)
-	assert.Len(t, rcv.received(), before, "nothing may be delivered")
-}
-
-// A grant-started pinned workflow delivers a notify step to a channel registered in the
-// run tenant.
-func TestNotifyChannelRun_DeliversToChannelOfRunTenant(t *testing.T) {
+// A grant-started pinned workflow whose list allows notifying delivers a notify step,
+// as a scheduled run of the same version does.
+func TestNotifyChannelRun_DeliversWhenTheListAllowsNotify(t *testing.T) {
 	rcv := newNotifyReceiver(t)
-	f, store := newNotifyRunFixture(t, rcv)
-	_, err := store.Create(context.Background(), runClient1, "ops", rcv.URL, "admin-1")
-	require.NoError(t, err)
+	f := newNotifyRunFixture(t, rcv)
 	runID := stageNotifyWorkflow(t, f, rcv.URL)
 
 	resp := f.startOK(t, runID, wfRunName, "1.0.0", nil)
@@ -132,65 +102,13 @@ func TestNotifyChannelRun_DeliversToChannelOfRunTenant(t *testing.T) {
 	assert.Equal(t, resp.ExecutionID, got[0]["execution_id"])
 }
 
-// A channel registered in the parent tenant, a sibling tenant or a child tenant is not the
-// run tenant's channel: no inheritance in either direction.
-func TestNotifyChannelRun_RefusedWhenRegisteredOnlyInAnotherTenant(t *testing.T) {
-	for _, other := range []string{runMSP, runClient2, runSiteA, runOther} {
-		t.Run(other, func(t *testing.T) {
-			rcv := newNotifyReceiver(t)
-			f, store := newNotifyRunFixture(t, rcv)
-			_, err := store.Create(context.Background(), other, "ops", rcv.URL, "admin-1")
-			require.NoError(t, err)
-			runID := stageNotifyWorkflow(t, f, rcv.URL)
-			assertNotifyRefused(t, f, rcv, runID)
-		})
-	}
-}
-
-func TestNotifyChannelRun_RefusedWhenNotRegistered(t *testing.T) {
-	rcv := newNotifyReceiver(t)
-	f, store := newNotifyRunFixture(t, rcv)
-	_, err := store.Create(context.Background(), runClient1, "ops", rcv.URL+"/other-path", "admin-1")
-	require.NoError(t, err)
-	runID := stageNotifyWorkflow(t, f, rcv.URL)
-	assertNotifyRefused(t, f, rcv, runID)
-}
-
-func TestNotifyChannelRun_RefusedAfterChannelDeleted(t *testing.T) {
-	rcv := newNotifyReceiver(t)
-	f, store := newNotifyRunFixture(t, rcv)
-	ch, err := store.Create(context.Background(), runClient1, "ops", rcv.URL, "admin-1")
-	require.NoError(t, err)
-	runID := stageNotifyWorkflow(t, f, rcv.URL)
-
-	resp := f.startOK(t, runID, wfRunName, "1.0.0", nil)
-	require.Equal(t, workflow.StatusCompleted, f.waitStatus(t, resp.ExecutionID, finished).Status)
-	require.Len(t, rcv.received(), 1)
-
-	require.NoError(t, store.Delete(context.Background(), runClient1, ch.ID))
-	assertNotifyRefused(t, f, rcv, runID)
-}
-
-// With no store wired the resolver the controller installs refuses every destination.
-func TestNotifyChannelRun_RefusedWithoutStore(t *testing.T) {
-	rcv := newNotifyReceiver(t)
-	f, store := newNotifyRunFixture(t, rcv)
-	_, err := store.Create(context.Background(), runClient1, "ops", rcv.URL, "admin-1")
-	require.NoError(t, err)
-	runID := stageNotifyWorkflow(t, f, rcv.URL)
-	f.srv.SetNotifyChannelStore(nil)
-	assertNotifyRefused(t, f, rcv, runID)
-}
-
 // A failed delivery reports scheme and host only, also on the grant-side execution
 // reads: a grant holder must not read a webhook token out of a transport error.
 func TestNotifyChannelRun_FailedDeliveryErrorCarriesNoPathOrQueryToGrantReads(t *testing.T) {
 	const pathToken, queryToken = "PATHTOKEN-6490-abcdef", "QUERYTOKEN-6490-123456"
 	dest := "https://notify-nohost.invalid/hooks/" + pathToken + "?key=" + queryToken
 	rcv := newNotifyReceiver(t)
-	f, store := newNotifyRunFixture(t, rcv)
-	_, err := store.Create(context.Background(), runClient1, "ops", dest, "admin-1")
-	require.NoError(t, err)
+	f := newNotifyRunFixture(t, rcv)
 	runID := stageNotifyWorkflow(t, f, dest)
 
 	resp := f.startOK(t, runID, wfRunName, "1.0.0", nil)
@@ -216,9 +134,7 @@ func TestNotifyChannelRun_FailedDeliveryErrorCarriesNoPathOrQueryToGrantReads(t 
 // step is refused before any step runs, and nothing is delivered (Epic #6900).
 func TestNotifyChannelRun_ReceivedVersionIsRefused(t *testing.T) {
 	rcv := newNotifyReceiver(t)
-	f, store := newNotifyRunFixture(t, rcv)
-	_, err := store.Create(context.Background(), runClient1, "ops", rcv.URL, "admin-1")
-	require.NoError(t, err)
+	f := newNotifyRunFixture(t, rcv)
 	f.stageApproved(t, versionedWorkflow(t, wfRunName, "1.0.0", nil, notifyRunStep(rcv.URL)))
 	runID := f.beginOK(t, f.cred, runClient1, "ticket-1")
 
@@ -231,9 +147,7 @@ func TestNotifyChannelRun_ReceivedVersionIsRefused(t *testing.T) {
 // A grant run whose version's list cannot be read is refused with 503, not a 500.
 func TestNotifyChannelRun_UnreadableListIs503(t *testing.T) {
 	rcv := newNotifyReceiver(t)
-	f, store := newNotifyRunFixture(t, rcv)
-	_, err := store.Create(context.Background(), runClient1, "ops", rcv.URL, "admin-1")
-	require.NoError(t, err)
+	f := newNotifyRunFixture(t, rcv)
 	stored := f.stageApproved(t, versionedWorkflow(t, wfRunName, "1.0.0", nil, notifyRunStep(rcv.URL)))
 	tg, refusal := workflowPermsTarget(runMSP, stored)
 	require.Nil(t, refusal)

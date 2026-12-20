@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/cfgis/cfgms/features/steward/client"
@@ -132,7 +133,7 @@ func connectReportOnlyLink(ctx context.Context, certStoreDir string, trustSrc Tr
 		HostAttributes:        hostAttributes,
 		InitialConnectTimeout: reportOnlyConnectBudget,
 		// Host facts only: no module DNA source, no osquery source.
-		DNACollector: newDNACollectorAdapter(logger, nil),
+		DNACollector: reportOnlyHostFacts(logger),
 		Logger:       logger,
 		// The revocation manifest for locked operator actions is fetched from
 		// here and verified against the baked root alone.
@@ -156,6 +157,34 @@ func connectReportOnlyLink(ctx context.Context, certStoreDir string, trustSrc Tr
 		return nil, fmt.Errorf("report-only link: connect failed: %w", err)
 	}
 	return tc, nil
+}
+
+// reportOnlyDNA is the host-facts DNA collector every report-only link in this
+// process shares, built by the first link that needs it.
+//
+// A dna.Collector caches hardware facts for its own lifetime and starts its slow
+// software and security collection detached from any link, bounded only by its
+// own timeout. With a collector per link, every open of the tamper alarm's link
+// (a redial after a repair among them) re-ran the hardware collection and left
+// one more slow collection running after the link closed. On Windows each run
+// starts many PowerShell and WMI processes; enough of them at once starve the
+// host until opening the link takes tens of seconds. One shared collector caches
+// hardware once and runs at most one slow collection at a time, no more often
+// than its re-collection interval.
+var (
+	reportOnlyDNAMu sync.Mutex
+	reportOnlyDNA   *dnaCollectorAdapter
+)
+
+// reportOnlyHostFacts returns the shared report-only host-facts collector,
+// building it with logger on first use.
+func reportOnlyHostFacts(logger logging.Logger) *dnaCollectorAdapter {
+	reportOnlyDNAMu.Lock()
+	defer reportOnlyDNAMu.Unlock()
+	if reportOnlyDNA == nil {
+		reportOnlyDNA = newDNACollectorAdapter(logger, nil)
+	}
+	return reportOnlyDNA
 }
 
 // loadReportOnlyCertManager opens the cert store and requires a valid client

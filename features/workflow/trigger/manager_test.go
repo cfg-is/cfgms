@@ -1246,8 +1246,8 @@ func TestTriggerSecretKeyTenantIsolation(t *testing.T) {
 
 	// The secret is stored under the tenant-A key; tenant-B's key for the same
 	// trigger ID and field must not exist.
-	keyA := triggerCredentialRef("t-iso", "bearer")
-	keyB := triggerCredentialRef("t-iso", "bearer")
+	keyA := storedRecordOf(t, tsA, "t-iso").BearerTokenRef
+	keyB := keyA
 
 	secretA, err := ss.GetSecret(ctxA, "tenant-A/"+keyA)
 	require.NoError(t, err, "tenant-A secret must be retrievable")
@@ -1335,14 +1335,9 @@ func TestTriggerDeleteCleansSecrets(t *testing.T) {
 
 	require.NoError(t, mgr.saveTriggerToStorage(ctx, trigger))
 
-	// Verify secrets were stored.
-	refKeys := []string{
-		"trigger-t-del-bearer",
-		"trigger-t-del-hmac-secret",
-		"trigger-t-del-api-key",
-		"trigger-t-del-basic-user",
-		"trigger-t-del-basic-pass",
-	}
+	// Verify secrets were stored, under the references the record holds.
+	refKeys := credentialRefsIn(storedRecordOf(t, ts, "t-del"))
+	require.Len(t, refKeys, 5)
 	for _, k := range refKeys {
 		_, err := ss.GetSecret(ctx, "tenant-del/"+k)
 		require.NoError(t, err, "secret %q must exist before delete", k)

@@ -225,21 +225,6 @@ func TestNotifyChannelStore_IsTenantChannelFailsClosed(t *testing.T) {
 	ok, err := nilStore.IsTenantChannel(context.Background(), "client-1", channelURL)
 	assert.False(t, ok)
 	assert.Error(t, err)
-
-	// A server with no store wired refuses through the resolver the engine holds.
-	srv := setupTestServer(t)
-	res := srv.NotifyChannelResolver()
-	ok, err = res.IsTenantChannel(context.Background(), "client-1", channelURL)
-	assert.False(t, ok)
-	assert.Error(t, err)
-
-	store, _ := newNotifyChannelStoreT(t)
-	srv.SetNotifyChannelStore(store)
-	_, err = store.Create(context.Background(), "client-1", "ops", channelURL, "admin-1")
-	require.NoError(t, err)
-	ok, err = res.IsTenantChannel(context.Background(), "client-1", channelURL)
-	require.NoError(t, err)
-	assert.True(t, ok, "the resolver built earlier sees the store wired later")
 }
 
 func TestNotifyChannelStore_UndecodableRecordIsIgnoredAndFailsClosedForItsChannel(t *testing.T) {

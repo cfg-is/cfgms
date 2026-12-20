@@ -160,6 +160,14 @@ window. A contract step therefore takes effect one rollout after the expansion i
 follows. Finish the rollout so no N-1 node remains, wait out the staleness window, then
 restart one node to apply it.
 
+### Trigger revocations during the rollout
+
+A node of the previous revision does not know that a trigger's set-up was revoked with
+its owner's access: an enable or update made through it clears the revocation. Finish
+the rollout before relying on a revocation, and run the standalone revoke
+(`POST /api/v1/accounts/{username}/revoke-set-up`) again for any account revoked during
+it. See [Workflows: when the owner's access changes](../administration/workflows.md#when-the-owners-access-changes).
+
 ### Which controls are automatic
 
 The version gate and the contract guard run on every node start. The static checks of

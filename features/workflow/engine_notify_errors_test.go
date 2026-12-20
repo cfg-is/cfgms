@@ -68,8 +68,7 @@ func TestNotifyStep_FailureReportsSchemeAndHostOnly(t *testing.T) {
 
 	for _, restricted := range []bool{false, true} {
 		t.Run(fmt.Sprintf("restricted=%v", restricted), func(t *testing.T) {
-			engine := NewEngine(createTestFactory(), logging.NewNoopLogger(), nil, nil, nil, nil, nil,
-				WithNotifyChannels(&tenantChannels{channels: map[string]map[string]bool{restrictedTestTenant: {dest: true}}}))
+			engine := NewEngine(createTestFactory(), logging.NewNoopLogger(), nil, nil, nil, nil, nil)
 			t.Cleanup(engine.Shutdown)
 			var exec *WorkflowExecution
 			var err error
@@ -142,8 +141,7 @@ func TestNotifyStep_RestrictedRunFollowsNoRedirect(t *testing.T) {
 	client := NewHTTPClient(HTTPClientConfig{AllowPrivateNetworks: true, RootCAPEM: testServerCAPEM(rcv.Server)})
 	wf := Workflow{Name: "tell", Steps: []Step{notifyStep("n", dest)}}
 	newEngine := func(t *testing.T) *Engine {
-		e := NewEngine(createTestFactory(), logging.NewNoopLogger(), nil, nil, nil, nil, nil, WithHTTPClient(client),
-			WithNotifyChannels(&tenantChannels{channels: map[string]map[string]bool{restrictedTestTenant: {dest: true}}}))
+		e := NewEngine(createTestFactory(), logging.NewNoopLogger(), nil, nil, nil, nil, nil, WithHTTPClient(client))
 		t.Cleanup(e.Shutdown)
 		return e
 	}
@@ -174,8 +172,7 @@ func TestNotifyStep_RestrictedRunFollowsNoRedirect(t *testing.T) {
 func probeExecution(t *testing.T, dest string, restricted bool) *WorkflowExecution {
 	t.Helper()
 	client := NewHTTPClient(HTTPClientConfig{AllowPrivateNetworks: true})
-	engine := NewEngine(createTestFactory(), logging.NewNoopLogger(), nil, nil, nil, nil, nil, WithHTTPClient(client),
-		WithNotifyChannels(&tenantChannels{channels: map[string]map[string]bool{restrictedTestTenant: {dest: true}}}))
+	engine := NewEngine(createTestFactory(), logging.NewNoopLogger(), nil, nil, nil, nil, nil, WithHTTPClient(client))
 	t.Cleanup(engine.Shutdown)
 	wf := Workflow{Name: "tell", Steps: []Step{{
 		Name: "n", Type: StepTypeNotify,

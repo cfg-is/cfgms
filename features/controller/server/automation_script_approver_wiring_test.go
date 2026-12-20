@@ -40,6 +40,7 @@ const (
 type approverWiringFixture struct {
 	srv     *Server
 	cred    string
+	grantID string
 	runID   string
 	steward string
 	repo    *script.TenantScriptRepository
@@ -91,7 +92,8 @@ func newApproverWiringFixture(t *testing.T) *approverWiringFixture {
 	require.NoError(t, f.store.SetMode(ctx, approverWiringTenant, api.LibraryKindWorkflow, api.ApprovalModeApprove, "admin"))
 
 	grantEnd := time.Now().Add(time.Hour)
-	_, f.cred, _ = srv.httpServer.AutomationGrantStore().Create(ctx, approverWiringTenant, "deploy", "operator-1", &grantEnd)
+	grant, cred, _ := srv.httpServer.AutomationGrantStore().Create(ctx, approverWiringTenant, "deploy", "operator-1", &grantEnd)
+	f.cred, f.grantID = cred, grant.ID
 	require.NotEmpty(t, f.cred)
 
 	rec := f.call(http.MethodPost, approverRunsPath, map[string]any{

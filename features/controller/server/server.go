@@ -2726,13 +2726,14 @@ func (w *apiWiring) wireWorkflow() error {
 		VerifyPublication: s.httpServer.VerifyWorkflowPublication,
 		VerifyScriptRun:   s.httpServer.VerifyScriptRunWorkflow,
 		ScriptApprover:    s.httpServer.AutomationScriptApprover(),
-		NotifyChannels:    s.httpServer.NotifyChannelResolver(),
 		RunAudit:          s.auditManager,
 		FireAuthorizer:    s.httpServer,
 		FireAuditor:       s.httpServer,
 		ParamBindings:     s.httpServer.ScriptParamBindings,
 
 		ContentPermissions: s.httpServer.WorkflowStepPermissions,
+		ResumeGuard:        s.httpServer.ResumeRunGuard,
+		EndRunBinding:      s.httpServer.EndResumedRun,
 		Runs:               s.runManager,
 	})
 	w.workflowHandler = workflowHandler
@@ -3259,11 +3260,6 @@ type workflowScriptDeps struct {
 	// (api.Server.AutomationScriptApprover). When nil it stays nil on the executor, so
 	// the engine's fail-closed refusal still applies.
 	ScriptApprover workflow.ScriptApprover
-	// NotifyChannels resolves the notify channels a tenant registered
-	// (api.Server.NotifyChannelResolver). A notify step of a restricted
-	// (grant-started) execution is delivered only to a channel of the run tenant. When
-	// nil the engine refuses every restricted notify step.
-	NotifyChannels workflow.NotifyChannelResolver
 	// RunAudit records workflow.run.finished for every run that reached a terminal state
 	// (api.RunFinishedAuditHook, through the engine's run-finished hook). When nil no
 	// such event is recorded.
@@ -3282,15 +3278,15 @@ type workflowScriptDeps struct {
 	// resume and runs a step only when its permission is on the list. When nil every
 	// run follows the received rule: script steps and control flow only.
 	ContentPermissions workflow.ContentPermissionLookup
+	// ResumeGuard rebuilds the run guard of a grant-bound run resumed after an approval
+	// gate (api.Server.ResumeRunGuard). When nil such a resume fails closed.
+	ResumeGuard workflow.ResumeGuardFunc
+	// EndRunBinding ends the automation run of a resumed grant-bound execution that
+	// finished (api.Server.EndResumedRun).
+	EndRunBinding func(ctx context.Context, run workflow.RestrictedRun)
 	// Runs records the run a script's one-step workflow starts (its run step). When
 	// nil such a step refuses to run.
 	Runs *controllerrun.Manager
-}
-
-// restrictedRunEngineOptions are the engine options that serve restricted
-// (grant-started) executions and come from collaborators the controller wires.
-func restrictedRunEngineOptions(deps workflowScriptDeps) []workflow.EngineOption {
-	return []workflow.EngineOption{workflow.WithNotifyChannels(deps.NotifyChannels)}
 }
 
 // newWorkflowScriptExecutor builds the script step executor from the queue,
@@ -3377,7 +3373,11 @@ func initializeWorkflowHandler(
 	// store lazily at each decision and denies when any is missing.
 	scriptExecutor := newWorkflowScriptExecutor(scriptDeps)
 	engineOpts = append(engineOpts, workflow.WithScriptStepExecutor(scriptExecutor))
-	engineOpts = append(engineOpts, restrictedRunEngineOptions(scriptDeps)...)
+	// A grant-bound run resumed after an approval gate gets its run guard rebuilt over
+	// its automation run and grant; without one it fails closed.
+	engineOpts = append(engineOpts, workflow.WithResumeGuard(scriptDeps.ResumeGuard))
+	// Its automation run ends when the resumed tail reaches a terminal status.
+	engineOpts = append(engineOpts, workflow.WithRunBindingEnd(scriptDeps.EndRunBinding))
 	// Every run is held to its version's permission list (Epic #6900).
 	engineOpts = append(engineOpts, workflow.WithContentPermissionLookup(scriptDeps.ContentPermissions))
 	// A script step runs outside an automation grant only from a version a human

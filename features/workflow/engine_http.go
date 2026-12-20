@@ -22,6 +22,10 @@ func (e *Engine) executeHTTPStep(ctx context.Context, step Step, execution *Work
 		return fmt.Errorf("template rendering failed for step %q: %w", step.Name, err)
 	}
 
+	if err := e.checkOutboundDestination(ctx, step, execution, renderedHTTP.URL); err != nil {
+		return err
+	}
+
 	// Execute HTTP request
 	response, err := e.httpClient.ExecuteRequest(ctx, renderedHTTP)
 	if err != nil {
@@ -104,6 +108,10 @@ func (e *Engine) executeWebhookStep(ctx context.Context, step Step, execution *W
 		return fmt.Errorf("template rendering failed for step %q: %w", step.Name, err)
 	}
 
+	if err := e.checkOutboundDestination(ctx, step, execution, renderedWebhook.URL); err != nil {
+		return err
+	}
+
 	// Convert webhook config to HTTP config
 	httpConfig := &HTTPConfig{
 		URL:            renderedWebhook.URL,
@@ -152,6 +160,10 @@ func (e *Engine) executeNotifyStep(ctx context.Context, step Step, execution *Wo
 	rendered, err := renderNotifyConfig(step.Notify, vars)
 	if err != nil {
 		return fmt.Errorf("template rendering failed for step %q: %w", step.Name, err)
+	}
+
+	if err := e.checkOutboundDestination(ctx, step, execution, rendered.URL); err != nil {
+		return err
 	}
 
 	severity := rendered.Severity

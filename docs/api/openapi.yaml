@@ -3595,16 +3595,17 @@ paths:
     post:
       summary: Start a pinned workflow version under a run
       description: >-
-        Starts one workflow version as a restricted execution under the run
+        Starts one workflow version as a grant-bound execution under the run
         tenant. The version is required and must be an exact semantic version;
         there is no latest. The version is resolved once through the run tenant's
         library chain and evaluated under the owner tenant's mode and records. A
         stored publication must verify, and the version must carry
-        preapproved_for_automation in every mode. The restricted step set in v1
-        is the control-flow types, delay, notify to a channel configured for the
-        run tenant and the library-script step; sub-workflow steps are refused
-        (422 WORKFLOW_NOT_RESTRICTED_SAFE) and nothing runs. A restricted run is
-        bounded to 500 steps, 250 loop iterations, 10 parallel branches and 15
+        preapproved_for_automation in every mode. The run acts with the
+        permission list of the version it runs plus the script basic set, as a
+        scheduled run or a run now of the same version does; a step the list
+        does not allow is refused (403 STEP_NOT_PERMITTED) and nothing runs. The
+        grant decides only which approved version it may start and where. A
+        grant-bound run is bounded to 500 steps, 250 loop iterations, 10 parallel branches and 15
         minutes, and the run guard is checked before every step. Audited as
         automation.workflow.run.
       operationId: startAutomationRunWorkflow
@@ -3649,8 +3650,6 @@ paths:
           description: WORKFLOW_NOT_FOUND
         '409':
           description: 'APPROVAL_PENDING: the version awaits approval or does not opt in with preapproved_for_automation'
-        '422':
-          description: WORKFLOW_NOT_RESTRICTED_SAFE
         '503':
           description: A dependency is not wired or authorization data is unavailable
 

@@ -572,7 +572,12 @@ var triggerManageExemptRoutes = []string{
 	"DELETE /api/v1/triggers/{id}",
 	"POST /api/v1/triggers/{id}/disable",
 	"GET /api/v1/triggers/{id}/executions",
+	// Not a /api/v1/triggers route: the account set-up list is gated on trigger:manage.
+	accountSetUpListRoute,
 }
+
+// accountSetUpListRoute is the one trigger:manage route outside /api/v1/triggers.
+const accountSetUpListRoute = "GET /api/v1/accounts/{username}/set-up"
 
 // TestPermissionAssurance_TriggerManage_FloorEnforced is a REQUIRED test (Issue #6488): creating,
 // re-targeting, enabling or manually running a trigger takes the same Strong floor and presence
@@ -748,6 +753,10 @@ func TestPermissionAssurance_TriggerManage_RouteClassification(t *testing.T) {
 	for route := range registered {
 		assert.True(t, decided[route], "trigger route %q has no presence classification: add it to the tap-required or the exempt list deliberately", route)
 	}
+	// The account set-up list lives outside /api/v1/triggers; its exemption is checked
+	// by TestPermissionAssurance_AccountSetUpListNeedsStrongNoTap.
+	delete(exempt, accountSetUpListRoute)
+	delete(decided, accountSetUpListRoute)
 	for e := range exempt {
 		assert.True(t, registered[e], "presence-exempt entry %q matches no registered trigger route", e)
 	}
@@ -881,4 +890,27 @@ func TestAutomationPermissions_APIKeyRefused(t *testing.T) {
 			assert.False(t, reached)
 		})
 	}
+}
+
+// TestPermissionAssurance_AccountSetUpListNeedsStrongNoTap: GET
+// /api/v1/accounts/{username}/set-up is a read under trigger:manage: a Strong session
+// reaches the handler without a tap (here an unknown account, 404 from the handler), and a
+// Basic session is stepped up.
+func TestPermissionAssurance_AccountSetUpListNeedsStrongNoTap(t *testing.T) {
+	server, _, _ := triggerGateFixture(t)
+	router := mux.NewRouter()
+	registerAccountSetUpRoutes(server, router.PathPrefix("/api/v1").Subrouter())
+	perms := []string{"trigger:manage", "account:get"}
+	serve := func(p *Principal) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, triggerGateRequest(http.MethodGet, "/api/v1/accounts/nobody/set-up", "", p))
+		return rec
+	}
+	rec := serve(triggerGatePrincipal("strong-user", session.AssuranceStrong, perms...))
+	assert.Equal(t, http.StatusNotFound, rec.Code, "a Strong session needs no tap: %s", rec.Body.String())
+	assert.Empty(t, rec.Header().Get("WWW-Authenticate"))
+
+	rec = serve(triggerGatePrincipal("basic-user", session.AssuranceBasic, perms...))
+	assert.Equal(t, http.StatusUnauthorized, rec.Code)
+	assert.Contains(t, rec.Header().Get("WWW-Authenticate"), "CFGMS-StepUp")
 }

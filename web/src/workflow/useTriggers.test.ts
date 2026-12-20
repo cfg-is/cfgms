@@ -19,6 +19,7 @@ import {
   saveTrigger,
   triggerErrorMessage,
   triggerReasonSentence,
+  stoppedSentence,
 } from './useTriggers.ts'
 
 const fetchMock = vi.fn<typeof fetch>()
@@ -43,6 +44,7 @@ describe('triggerReasonSentence', () => {
     'owner_deleted',
     'owner_disabled',
     'owner_lost_access',
+    'owner_access_revoked',
     'version_not_found',
     'version_not_verified',
     'authorization_unavailable',
@@ -347,5 +349,20 @@ describe('parseTriggerItem — scope, grant and fan-out fields', () => {
       since: 's',
       runs: [{ tenant: 'c1', execution_id: 'e1' }, { tenant: 'c2', error_reason: 'grant_run_refused' }],
     })
+  })
+})
+
+describe('stoppedSentence', () => {
+  it('names who revoked a trigger and when, and that a person must claim it', () => {
+    expect(stoppedSentence({ reason: 'owner_access_revoked', at: '2026-12-02T10:00:00Z', by: 'admin-1' })).toBe(
+      'Revoked with its owner’s access by admin-1 on 2026-12-02T10:00:00Z. A person must claim it to resume it.',
+    )
+  })
+
+  it('leaves out an unknown by or at, and answers other reasons with their own sentence', () => {
+    expect(stoppedSentence({ reason: 'owner_access_revoked', at: '' })).toBe(
+      'Revoked with its owner’s access. A person must claim it to resume it.',
+    )
+    expect(stoppedSentence({ reason: 'owner_deleted', at: 't' })).toBe(triggerReasonSentence('owner_deleted'))
   })
 })

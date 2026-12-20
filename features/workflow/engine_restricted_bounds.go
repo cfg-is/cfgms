@@ -88,9 +88,15 @@ type restrictedState struct {
 	cancel context.CancelFunc
 	timer  *time.Timer
 
+	// started and deadline are the run's wall-time window: deadline is absolute, so a
+	// child run of the grant-bound run is bound by it after the run's timer stopped.
+	started  time.Time
+	deadline time.Time
+
 	mu         sync.Mutex
 	steps      int
 	iterations int
+	branches   int
 	stopErr    error
 	stopStatus ExecutionStatus
 }
@@ -108,25 +114,131 @@ type loopBody struct {
 	n     int
 }
 
+// RestrictedBudget is what a grant-bound run has consumed of its bounds. A run suspended at an approval gate keeps it in its checkpoint,
+// so the tail that resumes continues the same budget. It holds no guard.
+type RestrictedBudget struct {
+	Steps      int           `json:"steps"`
+	Iterations int           `json:"iterations"`
+	Elapsed    time.Duration `json:"elapsed"`
+}
+
 // newRestrictedState starts the accounting for a run. cancel stops the run's
 // execution; the wall-time timer stops it when MaxWallTime elapses.
 func newRestrictedState(opts RestrictedOptions, cancel context.CancelFunc) *restrictedState {
-	s := &restrictedState{opts: opts.withDefaults(), cancel: cancel}
-	s.timer = time.AfterFunc(s.opts.MaxWallTime, func() {
+	return newRestrictedStateFrom(opts, cancel, RestrictedBudget{})
+}
+
+// newRestrictedStateFrom is newRestrictedState for a run that already consumed
+// part of its budget: the counters continue, and the wall time left is what the
+// run had not used.
+func newRestrictedStateFrom(opts RestrictedOptions, cancel context.CancelFunc, used RestrictedBudget) *restrictedState {
+	now := time.Now()
+	s := &restrictedState{opts: opts.withDefaults(), cancel: cancel, steps: used.Steps, iterations: used.Iterations}
+	s.started = now.Add(-used.Elapsed)
+	s.deadline = s.started.Add(s.opts.MaxWallTime)
+	s.timer = time.AfterFunc(time.Until(s.deadline), func() {
 		_ = s.exceeded("wall time %s", s.opts.MaxWallTime)
 	})
 	return s
 }
 
+// budget returns what the run has consumed so far and the bounds it runs under.
+func (s *restrictedState) budget() RestrictedBudget {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return RestrictedBudget{Steps: s.steps, Iterations: s.iterations, Elapsed: time.Since(s.started)}
+}
+
+// acquireBranches reserves n concurrent branches of the whole grant-bound run (its
+// parallel steps, fan-out workers, composed components and asynchronous children
+// share one counter). The returned function gives them back. More than MaxFanOut at
+// once stops the run.
+func (s *restrictedState) acquireBranches(n int) (func(), error) {
+	if _, err := s.stopped(); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	over := s.branches+n > s.opts.MaxFanOut
+	if !over {
+		s.branches += n
+	}
+	s.mu.Unlock()
+	if over {
+		return nil, s.exceeded("more than %d parallel branches at once", s.opts.MaxFanOut)
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.mu.Lock()
+			s.branches -= n
+			s.mu.Unlock()
+		})
+	}, nil
+}
+
 // withRestrictedState returns ctx carrying the accounting of a restricted run,
 // and the function that releases it once the run has ended. An unrestricted run
 // gets ctx back unchanged and a release that does nothing.
-func withRestrictedState(ctx context.Context, cancel context.CancelFunc, restricted bool, opts RestrictedOptions) (context.Context, func()) {
+func withRestrictedState(ctx context.Context, cancel context.CancelFunc, restricted bool, opts RestrictedOptions, used RestrictedBudget) (context.Context, func()) {
 	if !restricted {
 		return ctx, func() {}
 	}
-	state := newRestrictedState(opts, cancel)
+	state := newRestrictedStateFrom(opts, cancel, used)
 	return context.WithValue(ctx, restrictedStateKey{}, state), state.release
+}
+
+// restrictedRunKey carries the grant binding of a run in its context, so a child
+// the run starts (sub-workflow, composed workflow, error workflow) is bound to the
+// same grant, guard, ceiling, script approver and shared bounds.
+type restrictedRunKey struct{}
+
+// withGrantBinding returns ctx naming run as the grant binding of every run started
+// under it.
+func withGrantBinding(ctx context.Context, run *RestrictedRun) context.Context {
+	return context.WithValue(ctx, restrictedRunKey{}, run)
+}
+
+// inheritedGrantBinding returns the grant binding ctx carries, or nil.
+func inheritedGrantBinding(ctx context.Context) *RestrictedRun {
+	run, _ := ctx.Value(restrictedRunKey{}).(*RestrictedRun)
+	return run
+}
+
+// bindGrantRun gives a grant-bound run its accounting and grant binding in ctx. A run
+// that inherited its binding from a parent shares the parent's accounting (already in
+// ctx) and is bound by the parent's absolute deadline, which it cancels on release;
+// the parent's own timer stopping when the parent ends does not free it. used is what
+// a run resumed from a checkpoint already consumed. guarded reports whether the run
+// guard decides the grant before every step, which makes the origin check redundant.
+func bindGrantRun(ctx context.Context, cancel context.CancelFunc, restricted *RestrictedRun, inherited bool, opts RestrictedOptions, used RestrictedBudget) (out context.Context, release func(), guarded bool) {
+	switch {
+	case restricted == nil:
+		return ctx, func() {}, false
+	case inherited:
+		state := restrictedStateFrom(ctx)
+		if state == nil {
+			return ctx, func() {}, false
+		}
+		ctx, cancelDeadline := context.WithDeadline(ctx, state.deadline)
+		return ctx, cancelDeadline, state.opts.RunGuard != nil
+	}
+	ctx, release = withRestrictedState(ctx, cancel, true, opts, used)
+	return withGrantBinding(ctx, restricted), release, opts.RunGuard != nil
+}
+
+// holdBranches reserves n concurrent branches of the grant-bound run ctx belongs to
+// and returns the function that gives them back. A run with no bounds in ctx (a plain
+// run) holds nothing.
+func (e *Engine) holdBranches(ctx context.Context, step Step, n int) (func(), error) {
+	state := restrictedStateFrom(ctx)
+	if state == nil {
+		return func() {}, nil
+	}
+	release, err := state.acquireBranches(n)
+	if err != nil {
+		return func() {}, restrictedStopError(step, err)
+	}
+	return release, nil
 }
 
 func restrictedStateFrom(ctx context.Context) *restrictedState {

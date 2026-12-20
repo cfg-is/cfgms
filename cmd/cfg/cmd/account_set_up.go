@@ -1,0 +1,292 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Jordan Ritz
+package cmd
+
+// What an account set up (Epic #6490): cfg account update/delete --revoke-set-up, cfg account
+// set-up and cfg account revoke-set-up. A change to a person's access leaves the schedules and
+// triggers they own running; an administrator who asks may also revoke them.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+
+	"github.com/spf13/cobra"
+)
+
+// accountUpdateRevokeSetUp and accountDeleteRevokeSetUp are --revoke-set-up of cfg account
+// update and cfg account delete.
+var accountUpdateRevokeSetUp, accountDeleteRevokeSetUp bool
+
+// apiSetUpRevocation mirrors api.SetUpRevocation, the revoke-set-up part of a response.
+// RevokedSetUp is a pointer so that a response without the key (an old controller, a 204, a
+// rewritten body) is told apart from an empty revocation: it is not confirmed.
+type apiSetUpRevocation struct {
+	RevokedSetUp     *[]string `json:"revoked_set_up,omitempty"`
+	RevokeFailed     []string  `json:"revoke_failed,omitempty"`
+	RevokeIncomplete bool      `json:"revoke_incomplete,omitempty"`
+}
+
+// confirmed reports whether the controller answered with the revoked list.
+func (r apiSetUpRevocation) confirmed() bool { return r.RevokedSetUp != nil }
+
+// revokedIDs is the ids the controller says it revoked.
+func (r apiSetUpRevocation) revokedIDs() []string {
+	if r.RevokedSetUp == nil {
+		return nil
+	}
+	return *r.RevokedSetUp
+}
+
+// apiSetUpItem mirrors api.SetUpItem.
+type apiSetUpItem struct {
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	Type          string `json:"type"`
+	TenantID      string `json:"tenant_id"`
+	Status        string `json:"status"`
+	StoppedReason string `json:"stopped_reason,omitempty"`
+}
+
+// apiAccountSetUp mirrors api.AccountSetUpResponse.
+type apiAccountSetUp struct {
+	Username string         `json:"username"`
+	SetUp    []apiSetUpItem `json:"set_up"`
+}
+
+// apiAccountRevokeSetUp is the answer of POST /accounts/{username}/revoke-set-up.
+type apiAccountRevokeSetUp struct {
+	Username string `json:"username"`
+	apiSetUpRevocation
+}
+
+const revokeSetUpFlagHelp = "Also revoke the schedules and triggers this person set up. Without it they keep running under the person"
+
+// accountSetUpCmd implements cfg account set-up.
+var accountSetUpCmd = &cobra.Command{
+	Use:   "set-up <username>",
+	Short: "List the schedules and triggers an account set up",
+	Long: `List the schedules and triggers the account owns, in the tenants you can see: ID, NAME,
+TYPE, TENANT, STATUS and STOPPED (why the controller stopped it, "-" when it did not). This is
+what 'cfg account revoke-set-up <username>' and the --revoke-set-up flag of 'cfg account update'
+and 'cfg account delete' would stop.
+
+Without a revocation, changing or removing an account's access leaves its schedules and
+triggers running under it.
+
+Examples:
+  cfg account set-up alice
+  cfg account set-up alice --json`,
+	Args: cobra.ExactArgs(1),
+	RunE: runAccountSetUp,
+}
+
+// accountRevokeSetUpCmd implements cfg account revoke-set-up.
+var accountRevokeSetUpCmd = &cobra.Command{
+	Use:   "revoke-set-up <username>",
+	Short: "Revoke the schedules and triggers an account set up",
+	Long: `Revoke every schedule and trigger the account owns, in the tenants you can see. A revoked
+trigger stops with the reason owner_access_revoked and your name; it cannot be enabled again, and
+runs only after a person claims it ('cfg workflow trigger claim <id> --version <version>'). The
+account itself is not changed.
+
+This is the same revocation as --revoke-set-up on 'cfg account update' and 'cfg account delete';
+use it to retry one that was incomplete, or to revoke later. Without a revocation, the person's
+schedules and triggers keep running under them. Use --force to skip the confirmation prompt.
+
+Exit status is non-zero when the revocation is incomplete (a trigger could not be revoked); the
+warning on standard error names the triggers that failed. Run the command again to retry them.
+
+Examples:
+  cfg account revoke-set-up alice
+  cfg account revoke-set-up alice --force`,
+	Args: cobra.ExactArgs(1),
+	RunE: runAccountRevokeSetUp,
+}
+
+func init() {
+	accountUpdateCmd.Flags().BoolVar(&accountUpdateRevokeSetUp, "revoke-set-up", false, revokeSetUpFlagHelp+
+		". Only with --disabled=true or --permission (a change that can remove access). The exit status is non-zero "+
+		"when the revocation is incomplete or the controller does not confirm it")
+	accountDeleteCmd.Flags().BoolVar(&accountDeleteRevokeSetUp, "revoke-set-up", false, revokeSetUpFlagHelp+
+		". The exit status is non-zero when the revocation is incomplete or the controller does not confirm it")
+	accountSetUpCmd.Flags().BoolVar(&accountJSONOutput, "json", false, "Emit JSON output")
+	accountRevokeSetUpCmd.Flags().BoolVar(&accountForce, "force", false, "Skip confirmation prompt")
+	accountRevokeSetUpCmd.Flags().BoolVar(&accountJSONOutput, "json", false, "Emit JSON output")
+	accountCmd.AddCommand(accountSetUpCmd)
+	accountCmd.AddCommand(accountRevokeSetUpCmd)
+}
+
+// accountPath is /api/v1/accounts/<username><suffix> with the username escaped.
+func accountPath(username, suffix string) string {
+	return "/api/v1/accounts/" + url.PathEscape(username) + suffix
+}
+
+// AccountSetUp calls GET /api/v1/accounts/{username}/set-up.
+func (c *APIClient) AccountSetUp(ctx context.Context, username string) (*apiAccountSetUp, error) {
+	resp, err := c.doRequest(ctx, http.MethodGet, accountPath(username, "/set-up"), nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, fmt.Errorf("account not found: %s", username)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, c.parseError(resp)
+	}
+	var out apiAccountSetUp
+	if err := decodeAccountData(resp.Body, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// AccountRevokeSetUp calls POST /api/v1/accounts/{username}/revoke-set-up.
+func (c *APIClient) AccountRevokeSetUp(ctx context.Context, username string) (*apiAccountRevokeSetUp, error) {
+	resp, err := c.doRequest(ctx, http.MethodPost, accountPath(username, "/revoke-set-up"), nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, fmt.Errorf("account not found: %s", username)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, c.parseError(resp)
+	}
+	// A body that does not decode is left unconfirmed, and the caller says so.
+	var out apiAccountRevokeSetUp
+	if decodeAccountData(resp.Body, &out) != nil {
+		out = apiAccountRevokeSetUp{}
+	}
+	return &out, nil
+}
+
+// decodeAccountData decodes the "data" member of a controller success envelope into out.
+func decodeAccountData(r io.Reader, out any) error {
+	var envelope struct {
+		Data json.RawMessage `json:"data"`
+	}
+	if err := json.NewDecoder(r).Decode(&envelope); err != nil {
+		return fmt.Errorf("failed to decode response: %w", err)
+	}
+	if err := json.Unmarshal(envelope.Data, out); err != nil {
+		return fmt.Errorf("failed to decode account data: %w", err)
+	}
+	return nil
+}
+
+// decodeSetUpRevocation reads the revoke-set-up part of a 200 response body; a body with none
+// (or none that decodes) is an unconfirmed revocation (confirmed reports false).
+func decodeSetUpRevocation(r io.Reader) apiSetUpRevocation {
+	var out apiSetUpRevocation
+	if decodeAccountData(r, &out) != nil {
+		return apiSetUpRevocation{}
+	}
+	return out
+}
+
+// reportSetUpRevocation prints what a revoke-set-up request revoked and, when it is incomplete
+// or not confirmed, the warning on standard error. It returns an error (non-zero exit status)
+// in either case. changeWritten says the account change was written before the revocation ran;
+// deleted says the account no longer exists, so the standalone route cannot retry it.
+func reportSetUpRevocation(cmd *cobra.Command, username string, rev apiSetUpRevocation, changeWritten, deleted bool) error {
+	written := ""
+	if changeWritten {
+		written = " The account change itself was written."
+	}
+	if !rev.confirmed() {
+		_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "Warning: the controller did not confirm the revocation, so the schedules and triggers may not be revoked."+
+			written+setUpRetryAdvice(username, deleted))
+		return errors.New("the revocation of what the account set up was not confirmed")
+	}
+	ids := rev.revokedIDs()
+	if !accountJSONOutput {
+		line := fmt.Sprintf("Revoked %d schedules and triggers", len(ids))
+		if len(ids) > 0 {
+			line += ": " + joinTriggerIDs(ids)
+		}
+		_, _ = fmt.Fprintln(cmd.OutOrStdout(), line)
+	}
+	if !rev.RevokeIncomplete {
+		return nil
+	}
+	msg := "Warning: the revocation is incomplete." + written
+	if len(rev.RevokeFailed) > 0 {
+		msg += " Not revoked: " + joinTriggerIDs(rev.RevokeFailed) + "."
+	}
+	_, _ = fmt.Fprintln(cmd.ErrOrStderr(), msg+setUpRetryAdvice(username, deleted))
+	return errors.New("the revocation of what the account set up is incomplete")
+}
+
+// setUpRetryAdvice is what to do about a trigger that was not revoked. The standalone route
+// answers 404 for a deleted account, so after a delete the advice is the owner_deleted path.
+func setUpRetryAdvice(username string, deleted bool) string {
+	if deleted {
+		return " The account is deleted, so those triggers are refused as owner_deleted and stop five minutes after the " +
+			"delete; or claim or delete them with 'cfg workflow trigger claim|delete <id>'."
+	}
+	return fmt.Sprintf(" Retry with: cfg account revoke-set-up %s", triggerText(username))
+}
+
+// joinTriggerIDs is ids, each made safe to print, joined with ", ".
+func joinTriggerIDs(ids []string) string {
+	safe := make([]string, len(ids))
+	for i, id := range ids {
+		safe[i] = triggerText(id)
+	}
+	return strings.Join(safe, ", ")
+}
+
+func runAccountSetUp(cmd *cobra.Command, args []string) error {
+	client, err := getAccountClient()
+	if err != nil {
+		return err
+	}
+	res, err := client.AccountSetUp(cmd.Context(), args[0])
+	if err != nil {
+		return fmt.Errorf("failed to list what the account set up: %w", err)
+	}
+	if accountJSONOutput {
+		return json.NewEncoder(cmd.OutOrStdout()).Encode(res)
+	}
+	if len(res.SetUp) == 0 {
+		_, _ = fmt.Fprintln(cmd.OutOrStdout(), "This account owns no schedules or triggers you can see.")
+		return nil
+	}
+	rows := [][]string{{"ID", "NAME", "TYPE", "TENANT", "STATUS", "STOPPED"}}
+	for _, it := range res.SetUp {
+		rows = append(rows, []string{triggerCell(it.ID), triggerCell(it.Name), triggerCell(it.Type),
+			triggerCell(it.TenantID), triggerCell(it.Status), triggerCell(it.StoppedReason)})
+	}
+	return writeTriggerRows(cmd.OutOrStdout(), rows)
+}
+
+func runAccountRevokeSetUp(cmd *cobra.Command, args []string) error {
+	username := args[0]
+	if err := confirmDestructive(cmd,
+		fmt.Sprintf("Revoke the schedules and triggers account %q set up? A person must claim each to resume it.", username),
+		accountForce); err != nil {
+		return err
+	}
+	client, err := getAccountClient()
+	if err != nil {
+		return err
+	}
+	res, err := client.AccountRevokeSetUp(cmd.Context(), username)
+	if err != nil {
+		return fmt.Errorf("failed to revoke what the account set up: %w", err)
+	}
+	if accountJSONOutput {
+		if err := json.NewEncoder(cmd.OutOrStdout()).Encode(res); err != nil {
+			return err
+		}
+	}
+	return reportSetUpRevocation(cmd, username, res.apiSetUpRevocation, false, false)
+}

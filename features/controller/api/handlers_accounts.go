@@ -31,6 +31,7 @@ import (
 	"github.com/gorilla/mux"
 
 	controller "github.com/cfgis/cfgms/api/proto/controller"
+	"github.com/cfgis/cfgms/features/workflow/trigger"
 	"github.com/cfgis/cfgms/pkg/audit"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
@@ -211,6 +212,9 @@ type AccountUpdateRequest struct {
 	Disabled          *bool     `json:"disabled"`
 	ResetCredentials  bool      `json:"reset_credentials,omitempty"`
 	EnrollmentRequest string    `json:"enrollment_request,omitempty"`
+	// RevokeSetUp also revokes every trigger and schedule the account owns, after the
+	// update was written (Epic #6490). Without it they keep running.
+	RevokeSetUp bool `json:"revoke_set_up,omitempty"`
 }
 
 // AccountUpdateResponse is returned by PUT /api/v1/accounts/{username}.
@@ -221,6 +225,7 @@ type AccountUpdateRequest struct {
 type AccountUpdateResponse struct {
 	AccountInfo
 	EnrollmentMagicLink string `json:"enrollment_magic_link,omitempty"`
+	SetUpRevocation
 }
 
 // AccountCreateResponse is returned by POST /api/v1/accounts only.
@@ -1569,36 +1574,8 @@ func (s *Server) revokeSessionsForPrincipal(ctx context.Context, principalID str
 // Returns the account's identity and status — no secret material, no WebAuthn credentials.
 // A cross-tenant caller gets 404 to avoid disclosing account existence.
 func (s *Server) handleGetAccount(w http.ResponseWriter, r *http.Request) {
-	username := mux.Vars(r)["username"]
-	if err := validateUsername(username); err != nil {
-		s.writeErrorResponse(w, http.StatusBadRequest, err.Error(), "INVALID_USERNAME")
-		return
-	}
-
-	acct, err := s.getAccount(r.Context(), username)
-	if err != nil {
-		s.logger.Error("Failed to look up account", "error", logging.SanitizeLogValue(err.Error()),
-			"username", logging.SanitizeLogValue(username))
-		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to look up account", "STORE_ERROR")
-		return
-	}
-	if acct == nil {
-		s.writeErrorResponse(w, http.StatusNotFound, "Account not found", "ACCOUNT_NOT_FOUND")
-		return
-	}
-
-	// Issue #3126: enforce tenant-subtree scope. A cross-tenant caller gets 404 —
-	// not 403 — to avoid disclosing that the account exists in another tenant.
-	callerTenant := callerTenantFilter(r.Context())
-	// A boundary-subject root caller reaches a client tenant's account only through
-	// a crossing; a root-scope account belongs to the root tenant.
-	if !s.authorizeCrossingRead(w, r, s.accountPrincipalTenant(r.Context(), acct), "GET /api/v1/accounts/{username}", func() {
-		s.writeErrorResponse(w, http.StatusNotFound, "Account not found", "ACCOUNT_NOT_FOUND")
-	}) {
-		return
-	}
-	if !s.isWithinTenantScope(r.Context(), callerTenant, acct.TenantID) { //architecture:allow-root-scope -- tenant-scoped subtree check; a boundary-subject root caller is decided by authorizeCrossingRead above
-		s.writeErrorResponse(w, http.StatusNotFound, "Account not found", "ACCOUNT_NOT_FOUND")
+	acct, ok := s.accountForRead(w, r, "GET /api/v1/accounts/{username}")
+	if !ok {
 		return
 	}
 
@@ -1616,6 +1593,41 @@ func (s *Server) handleGetAccount(w http.ResponseWriter, r *http.Request) {
 		},
 		AllowSoftwareAuthenticator: acct.AllowSoftwareAuthenticator,
 	})
+}
+
+// accountForRead loads the account the request's {username} names for a read on route
+// and enforces the caller's scope (Issue #3126): a cross-tenant caller gets 404 — not
+// 403 — to avoid disclosing that the account exists in another tenant, and a
+// boundary-subject root caller reaches a client tenant's account only through a crossing
+// (a root-scope account belongs to the root tenant). It writes the refusal and returns
+// false when the account may not be read.
+func (s *Server) accountForRead(w http.ResponseWriter, r *http.Request, route string) (*account, bool) {
+	username := mux.Vars(r)["username"]
+	if err := validateUsername(username); err != nil {
+		s.writeErrorResponse(w, http.StatusBadRequest, err.Error(), "INVALID_USERNAME")
+		return nil, false
+	}
+	acct, err := s.getAccount(r.Context(), username)
+	if err != nil {
+		s.logger.Error("Failed to look up account", "error", logging.SanitizeLogValue(err.Error()),
+			"username", logging.SanitizeLogValue(username))
+		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to look up account", "STORE_ERROR")
+		return nil, false
+	}
+	notFound := func() { s.writeErrorResponse(w, http.StatusNotFound, "Account not found", "ACCOUNT_NOT_FOUND") }
+	if acct == nil {
+		notFound()
+		return nil, false
+	}
+	callerTenant := callerTenantFilter(r.Context())
+	if !s.authorizeCrossingRead(w, r, s.accountPrincipalTenant(r.Context(), acct), route, notFound) {
+		return nil, false
+	}
+	if !s.isWithinTenantScope(r.Context(), callerTenant, acct.TenantID) { //architecture:allow-root-scope -- tenant-scoped subtree check; a boundary-subject root caller is decided by authorizeCrossingRead above
+		notFound()
+		return nil, false
+	}
+	return acct, true
 }
 
 // accountInCallerScope loads the account named by username for a mutation and enforces
@@ -1689,17 +1701,8 @@ func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	actingPrincipalID := principal.ID
 
-	// Issue #4334: a caller may not grant a permission it does not itself hold — the
-	// catalogue check above only proves the permission exists, not that this caller
-	// holds it.
-	if req.Permissions != nil {
-		for _, p := range *req.Permissions {
-			if !s.hasPermission(principal, p) {
-				s.writeErrorResponse(w, http.StatusForbidden,
-					"Cannot grant a permission you do not hold: "+p, "PERMISSION_ESCALATION")
-				return
-			}
-		}
+	if s.refuseUnheldPermissions(w, principal, req.Permissions) {
+		return
 	}
 
 	// Apply partial updates — only modify fields that were provided.
@@ -1736,6 +1739,9 @@ func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	updated.Version = newVersion
 	s.cacheAccount(&updated)
+	// Only after the account change was written: what the person set up keeps running
+	// unless the administrator also asked to revoke it.
+	setUpRev := s.revokeSetUpIf(r.Context(), req.RevokeSetUp, updated.ID, actingPrincipalID, "PUT /api/v1/accounts/{username}")
 
 	// Issue #3126: both containment operations terminate the account's live browser
 	// sessions. The login gate alone would leave an already-authenticated session
@@ -1768,6 +1774,7 @@ func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 	actions := s.emitAccountUpdateAudits(r.Context(), actingPrincipalID, accountUpdateChange{
 		existing: acct, updated: &updated, enrollReq: enrollReq,
 		disabledChanged: disabledChanged, reset: req.ResetCredentials, rawToken: rawToken, flagCleared: flagCleared,
+		setUp: setUpRev,
 	})
 	s.logger.Info("Web admin account updated",
 		"actions", logging.SanitizeLogValue(strings.Join(actions, ",")),
@@ -1788,7 +1795,25 @@ func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 			EnrollmentKey:                updated.ApprovedKey.info(),
 		},
 		EnrollmentMagicLink: rawToken,
+		SetUpRevocation:     setUpRev,
 	})
+}
+
+// refuseUnheldPermissions writes 403 PERMISSION_ESCALATION and returns true when perms
+// (nil for none) names a permission principal does not itself hold (Issue #4334): the
+// catalogue check only proves the permission exists, not that this caller holds it.
+func (s *Server) refuseUnheldPermissions(w http.ResponseWriter, principal *Principal, perms *[]string) bool {
+	if perms == nil {
+		return false
+	}
+	for _, p := range *perms {
+		if !s.hasPermission(principal, p) {
+			s.writeErrorResponse(w, http.StatusForbidden,
+				"Cannot grant a permission you do not hold: "+p, "PERMISSION_ESCALATION")
+			return true
+		}
+	}
+	return false
 }
 
 // applyAccountUpdateEnrollment applies the credential half of PUT /accounts/{username}
@@ -1917,6 +1942,9 @@ type accountUpdateChange struct {
 	reset             bool
 	rawToken          string
 	flagCleared       bool
+	// setUp is the administrator's choice to revoke what the person set up and its outcome,
+	// recorded on every event of the update.
+	setUp SetUpRevocation
 }
 
 // emitAccountUpdateAudits emits the audit events of PUT /accounts/{username} and
@@ -1938,7 +1966,7 @@ func (s *Server) emitAccountUpdateAudits(ctx context.Context, actingPrincipalID 
 			action = "account.disabled"
 		}
 		actions = append(actions, action)
-		s.emitAccountAudit(ctx, action, updated.TenantID, actingPrincipalID, updated.Username, nil)
+		s.emitAccountAudit(ctx, action, updated.TenantID, actingPrincipalID, updated.Username, c.setUp.auditDetails(nil))
 	}
 	switch {
 	case c.reset:
@@ -1946,15 +1974,15 @@ func (s *Server) emitAccountUpdateAudits(ctx context.Context, actingPrincipalID 
 		// approving an enrollment key.
 		actions = append(actions, "account.credentials_reset")
 		s.emitAccountAudit(ctx, "account.credentials_reset", updated.TenantID, actingPrincipalID, updated.Username,
-			addEnrollmentKeyAudit(accountMintAuditDetails(c.rawToken, c.flagCleared), updated, c.existing, c.enrollReq))
+			c.setUp.auditDetails(addEnrollmentKeyAudit(accountMintAuditDetails(c.rawToken, c.flagCleared), updated, c.existing, c.enrollReq)))
 	case c.enrollReq != nil:
 		actions = append(actions, "account.updated")
 		s.emitAccountAudit(ctx, "account.updated", updated.TenantID, actingPrincipalID, updated.Username,
-			addEnrollmentKeyAudit(accountMintAuditDetails(c.rawToken, false), updated, c.existing, c.enrollReq))
+			c.setUp.auditDetails(addEnrollmentKeyAudit(accountMintAuditDetails(c.rawToken, false), updated, c.existing, c.enrollReq)))
 	}
 	if len(actions) == 0 {
 		actions = append(actions, "account.updated")
-		s.emitAccountAudit(ctx, "account.updated", updated.TenantID, actingPrincipalID, updated.Username, nil)
+		s.emitAccountAudit(ctx, "account.updated", updated.TenantID, actingPrincipalID, updated.Username, c.setUp.auditDetails(nil))
 	}
 	return actions
 }
@@ -2051,26 +2079,7 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 
 	// Step 2: revoke every bound certificate (best effort per serial — try all even
 	// when one fails, then stop before delete if any revocation could not be completed).
-	certsRevoked := 0
-	var certRevokeFailed bool
-	for _, binding := range acct.CertBindings {
-		if s.certManager == nil {
-			s.logger.Warn("Cannot revoke certificate binding: certManager not configured; account remains disabled",
-				"username", logging.SanitizeLogValue(username),
-				"serial", logging.SanitizeLogValue(binding.Serial))
-			certRevokeFailed = true
-			continue
-		}
-		if revokeErr := s.certManager.Revoke(binding.Serial); revokeErr != nil {
-			s.logger.Warn("Failed to revoke bound certificate during account offboarding; continuing to attempt remaining certs",
-				"username", logging.SanitizeLogValue(username),
-				"serial", logging.SanitizeLogValue(binding.Serial),
-				"error", logging.SanitizeLogValue(revokeErr.Error()))
-			certRevokeFailed = true
-			continue
-		}
-		certsRevoked++
-	}
+	certsRevoked, certRevokeFailed := s.revokeOffboardedCertBindings(username, acct)
 	if certRevokeFailed {
 		s.logger.Error("One or more certificate revocations failed during offboarding; account is disabled but not deleted — retry to complete",
 			"username", logging.SanitizeLogValue(username),
@@ -2120,11 +2129,15 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 
 	storeKey := fmt.Sprintf("%s/%s", accountStorageTenant(acct.TenantID), accountStoreKey(username))
 	if delErr := s.secretStore.DeleteSecret(r.Context(), storeKey); delErr != nil {
-		s.logger.Warn("Failed to delete account from secret store (memory cache already cleared)",
+		// The durable record stays (disabled), so the account is not deleted: the
+		// deleted-owner rule does not apply to what it set up. Say so rather than answer
+		// deleted, and revoke nothing; a retry completes the delete.
+		s.logger.Error("Failed to delete account from secret store; account is disabled but not deleted — retry to complete",
 			"username", logging.SanitizeLogValue(username),
 			"error", logging.SanitizeLogValue(delErr.Error()))
-		// Continue — mirrors handleDeleteAPIKey; the cache entry is gone and
-		// the durable record will be unreachable once re-listed accounts are pruned.
+		s.writeErrorResponse(w, http.StatusInternalServerError,
+			"The account could not be deleted; it is disabled — retry to complete", "ACCOUNT_DELETE_FAILED")
+		return
 	}
 
 	s.emitAccountAudit(r.Context(), "account.offboarded", acct.TenantID, actingPrincipalID, username,
@@ -2133,7 +2146,10 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 			"cli_sessions_revoked": cliSessionsRevoked,
 			"web_sessions_revoked": webSessionsRevoked,
 		})
-	s.emitAccountAudit(r.Context(), "account.deleted", acct.TenantID, actingPrincipalID, username, nil)
+	// Only after the account record was deleted: what the person set up keeps running
+	// unless the administrator also asked to revoke it.
+	setUpRev := s.revokeSetUpIf(r.Context(), revokeSetUpRequested(r), acct.ID, actingPrincipalID, "DELETE /api/v1/accounts/{username}")
+	s.emitAccountAudit(r.Context(), "account.deleted", acct.TenantID, actingPrincipalID, username, setUpRev.auditDetails(nil))
 	s.logger.Info("Web admin account offboarded and deleted",
 		"username", logging.SanitizeLogValue(username),
 		"tenant_id", logging.SanitizeLogValue(acct.TenantID),
@@ -2143,10 +2159,38 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 		"web_sessions_revoked", webSessionsRevoked,
 		"principal_id", logging.SanitizeLogValue(actingPrincipalID))
 
-	s.writeSuccessResponse(w, map[string]interface{}{
-		"username": username,
-		"deleted":  true,
-	})
+	s.writeSuccessResponse(w, struct {
+		Username string `json:"username"`
+		Deleted  bool   `json:"deleted"`
+		SetUpRevocation
+	}{Username: username, Deleted: true, SetUpRevocation: setUpRev})
+}
+
+// revokeOffboardedCertBindings is step 2 of the offboarding cascade: it revokes every
+// certificate bound to acct, trying all even when one fails, and returns how many were
+// revoked and whether any could not be.
+func (s *Server) revokeOffboardedCertBindings(username string, acct *account) (int, bool) {
+	certsRevoked := 0
+	var certRevokeFailed bool
+	for _, binding := range acct.CertBindings {
+		if s.certManager == nil {
+			s.logger.Warn("Cannot revoke certificate binding: certManager not configured; account remains disabled",
+				"username", logging.SanitizeLogValue(username),
+				"serial", logging.SanitizeLogValue(binding.Serial))
+			certRevokeFailed = true
+			continue
+		}
+		if revokeErr := s.certManager.Revoke(binding.Serial); revokeErr != nil {
+			s.logger.Warn("Failed to revoke bound certificate during account offboarding; continuing to attempt remaining certs",
+				"username", logging.SanitizeLogValue(username),
+				"serial", logging.SanitizeLogValue(binding.Serial),
+				"error", logging.SanitizeLogValue(revokeErr.Error()))
+			certRevokeFailed = true
+			continue
+		}
+		certsRevoked++
+	}
+	return certsRevoked, certRevokeFailed
 }
 
 // credentialIDRevoked reports whether id was removed from the account by a
@@ -2158,4 +2202,227 @@ func (a *account) credentialIDRevoked(id []byte) bool {
 		}
 	}
 	return false
+}
+
+// What a person set up (Epic #6490). A change to a person's access leaves the triggers
+// and schedules they own running. An administrator who changes or removes that access
+// may also revoke what the person set up: PUT /accounts/{username} with revoke_set_up,
+// DELETE /accounts/{username}?revoke_set_up=true, DELETE
+// /rbac/subjects/{id}/roles/{role_id}?revoke_set_up=true for an account subject, and
+// POST /accounts/{username}/revoke-set-up on its own. The revocation runs only after the
+// account change was written; it removes authority only, so it needs nothing beyond the
+// route's own gate and assurance. GET /accounts/{username}/set-up lists what a revoke
+// would stop.
+
+// revokeSetUpQuery is the query parameter of the DELETE routes that asks to revoke
+// what the person set up.
+const revokeSetUpQuery = "revoke_set_up"
+
+// revokeSetUpTimeout bounds a revocation: it runs without the request's cancellation (a
+// client that goes away must not cut it short), so it gets its own deadline. Two minutes
+// covers listing every stored trigger and one conditional write per owned trigger; a
+// revocation cut short is reported incomplete and is completed by the standalone route.
+const revokeSetUpTimeout = 2 * time.Minute
+
+// SetUpRevocation is the revoke-set-up part of a route's response. RevokedSetUp lists
+// the triggers this request revoked, RevokeFailed the ones it could not revoke, both
+// only in tenants the caller may see; RevokeIncomplete is true when anything was not
+// revoked (a trigger failed, a stored trigger could not be read, or the owner's triggers
+// could not be listed). A trigger that was already revoked, was claimed by someone else
+// or is gone is in neither list. The unexported fields are the totals over every tenant,
+// for the audit only.
+type SetUpRevocation struct {
+	RevokedSetUp     []string `json:"revoked_set_up"`
+	RevokeFailed     []string `json:"revoke_failed,omitempty"`
+	RevokeIncomplete bool     `json:"revoke_incomplete,omitempty"`
+
+	requested  bool
+	notListed  bool
+	revoked    int
+	failed     int
+	unreadable int
+}
+
+// SetUpItem is one trigger or schedule an account owns (GET /accounts/{username}/set-up).
+type SetUpItem struct {
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	Type          string `json:"type"`
+	TenantID      string `json:"tenant_id"`
+	Status        string `json:"status"`
+	StoppedReason string `json:"stopped_reason,omitempty"`
+}
+
+// AccountSetUpResponse is GET /accounts/{username}/set-up.
+type AccountSetUpResponse struct {
+	Username string      `json:"username"`
+	SetUp    []SetUpItem `json:"set_up"`
+}
+
+// ownerSetUp is the wired trigger manager's view of what an account set up, or nil.
+func (s *Server) ownerSetUp() trigger.OwnerSetUp {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.workflowHandler == nil {
+		return nil
+	}
+	setUp, _ := s.workflowHandler.triggerManager.(trigger.OwnerSetUp)
+	return setUp
+}
+
+// revokeSetUpIf revokes what ownerID set up when requested, for by, the acting
+// administrator, and returns the response part; an empty revocation when not requested.
+// route names the request for the caller-scope check of the listed triggers.
+func (s *Server) revokeSetUpIf(ctx context.Context, requested bool, ownerID, by, route string) SetUpRevocation {
+	out := SetUpRevocation{RevokedSetUp: []string{}, requested: requested}
+	if !requested {
+		return out
+	}
+	setUp := s.ownerSetUp()
+	if setUp == nil {
+		s.logger.Warn("Revoke set-up requested but no trigger manager is wired", "route", logging.SanitizeLogValue(route))
+		out.RevokeIncomplete, out.notListed = true, true
+		return out
+	}
+	// A client that goes away mid-loop must not leave a partial, unaudited revocation:
+	// the revocation keeps the request's values but not its cancellation. Each
+	// trigger.revoke event names the administrator who revoked it; an empty by never
+	// replaces the request's actor.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), revokeSetUpTimeout)
+	defer cancel()
+	if by != "" {
+		ctx = context.WithValue(ctx, ctxkeys.UserIDKey, by)
+	}
+	results, err := setUp.RevokeTriggersOwnedBy(ctx, ownerID, by)
+	if err != nil {
+		s.logger.Warn("Revoke set-up: the owner's triggers could not be listed",
+			"owner", logging.RedactedID(ownerID), "error", logging.SanitizeLogValue(err.Error()))
+		out.RevokeIncomplete, out.notListed = true, true
+		return out
+	}
+	scope, _ := ctx.Value(ctxkeys.TenantScopeKey).(ctxkeys.TenantScope)
+	for _, r := range results {
+		out.add(r, s.isAuthorizedForTenant(ctx, scope, r.TenantID, route))
+	}
+	return out
+}
+
+// add records one trigger's outcome, naming it only when visible to the caller. A
+// stored record that could not be read is counted, never named: it may not be the
+// owner's.
+func (o *SetUpRevocation) add(r trigger.OwnerRevocation, visible bool) {
+	switch r.Outcome {
+	case trigger.RevokeOutcomeRevoked:
+		o.revoked++
+		if visible {
+			o.RevokedSetUp = append(o.RevokedSetUp, r.TriggerID)
+		}
+	case trigger.RevokeOutcomeFailed:
+		o.failed++
+		o.RevokeIncomplete = true
+		if visible {
+			o.RevokeFailed = append(o.RevokeFailed, r.TriggerID)
+		}
+	case trigger.RevokeOutcomeUnreadable:
+		o.unreadable++
+		o.RevokeIncomplete = true
+	}
+}
+
+// revokeSetUpRequested reports whether a DELETE request asks to revoke what the person
+// set up (?revoke_set_up=true).
+func revokeSetUpRequested(r *http.Request) bool {
+	return r.URL.Query().Get(revokeSetUpQuery) == "true"
+}
+
+// auditDetails adds to details (a new map when nil) the administrator's revoke-set-up
+// choice and, when it was asked for, its outcome over every tenant: how many triggers
+// were revoked, failed and could not be read, whether the owner's triggers could not be
+// listed at all, and whether anything was left unrevoked.
+func (o SetUpRevocation) auditDetails(details map[string]interface{}) map[string]interface{} {
+	if details == nil {
+		details = map[string]interface{}{}
+	}
+	details["revoke_set_up"] = o.requested
+	if o.requested {
+		details["revoked_count"] = o.revoked
+		details["revoke_failed_count"] = o.failed
+		details["revoke_unreadable_count"] = o.unreadable
+		details["revoke_not_listed"] = o.notListed
+		details["revoke_incomplete"] = o.RevokeIncomplete
+	}
+	return details
+}
+
+// handleRevokeAccountSetUp handles POST /api/v1/accounts/{username}/revoke-set-up: it
+// revokes every trigger and schedule the account owns, with the account update gate and
+// the same caller-scope rule (accountInCallerScope). The account itself is not changed.
+func (s *Server) handleRevokeAccountSetUp(w http.ResponseWriter, r *http.Request) {
+	const route = "POST /api/v1/accounts/{username}/revoke-set-up"
+	username := mux.Vars(r)["username"]
+	if err := validateUsername(username); err != nil {
+		s.writeErrorResponse(w, http.StatusBadRequest, err.Error(), "INVALID_USERNAME")
+		return
+	}
+	acct, ok := s.accountInCallerScope(w, r, username, route)
+	if !ok {
+		return
+	}
+	principal, ok := s.requireActingPrincipal(w, r)
+	if !ok {
+		return
+	}
+	rev := s.revokeSetUpIf(r.Context(), true, acct.ID, principal.ID, route)
+	s.emitAccountAudit(r.Context(), "account.set_up_revoked", acct.TenantID, principal.ID, username, rev.auditDetails(nil))
+	s.writeSuccessResponse(w, struct {
+		Username string `json:"username"`
+		SetUpRevocation
+	}{Username: username, SetUpRevocation: rev})
+}
+
+// handleGetAccountSetUp handles GET /api/v1/accounts/{username}/set-up: the triggers and
+// schedules the account owns, read from the durable store, in tenants the caller may see.
+// The route is gated on trigger:manage, so it has the trigger routes' assurance; the
+// caller must also hold account:get. The account lookup is GET /accounts/{username}'s:
+// an unknown account and one outside the caller's scope answer the same 404.
+func (s *Server) handleGetAccountSetUp(w http.ResponseWriter, r *http.Request) {
+	const route = "GET /api/v1/accounts/{username}/set-up"
+	principal, _ := r.Context().Value(principalContextKey).(*Principal)
+	if !s.hasPermission(principal, "account:get") {
+		s.writeErrorResponse(w, http.StatusForbidden, "Insufficient permissions", "INSUFFICIENT_PERMISSIONS")
+		return
+	}
+	acct, ok := s.accountForRead(w, r, route)
+	if !ok {
+		return
+	}
+	setUp := s.ownerSetUp()
+	if setUp == nil {
+		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Triggers are not available", "SERVICE_UNAVAILABLE")
+		return
+	}
+	owned, err := setUp.TriggersOwnedBy(r.Context(), acct.ID)
+	if err != nil {
+		s.logger.Error("Failed to list an account's triggers", "error", logging.SanitizeLogValue(err.Error()))
+		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to list the account's set-up", "STORE_ERROR")
+		return
+	}
+	s.writeSuccessResponse(w, AccountSetUpResponse{Username: acct.Username, SetUp: s.visibleSetUp(r.Context(), owned, route)})
+}
+
+// visibleSetUp is owned cut to the triggers in tenants the caller may see.
+func (s *Server) visibleSetUp(ctx context.Context, owned []*trigger.Trigger, route string) []SetUpItem {
+	scope, _ := ctx.Value(ctxkeys.TenantScopeKey).(ctxkeys.TenantScope)
+	out := []SetUpItem{}
+	for _, t := range owned {
+		if !s.isAuthorizedForTenant(ctx, scope, t.TenantID, route) {
+			continue
+		}
+		item := SetUpItem{ID: t.ID, Name: t.Name, Type: string(t.Type), TenantID: t.TenantID, Status: string(t.Status)}
+		if t.Stopped != nil {
+			item.StoppedReason = t.Stopped.Reason
+		}
+		out = append(out, item)
+	}
+	return out
 }

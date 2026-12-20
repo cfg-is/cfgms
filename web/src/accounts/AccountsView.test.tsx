@@ -62,6 +62,14 @@ function makeAccount(overrides: Partial<Record<string, unknown>> = {}) {
   }
 }
 
+/** GET /api/v1/accounts/{username}/set-up: the dialogs read it when they open. */
+function makeSetUpResponse(setUp: object[] = []) {
+  return new Response(JSON.stringify({ data: { username: 'fleet-admin', set_up: setUp } }), {
+    status: 200,
+    headers: { 'Content-Type': 'application/json' },
+  })
+}
+
 function makeRole(overrides: Partial<Record<string, unknown>> = {}) {
   return {
     id: 'role-1',
@@ -1587,6 +1595,7 @@ describe('AccountsView — enable/disable toggle (Issue #3132)', () => {
   it('account stays in the list after being disabled', async () => {
     fetchMock
       .mockResolvedValueOnce(makeAccountsResponse([makeAccount()]))
+      .mockResolvedValueOnce(makeSetUpResponse())
       .mockResolvedValueOnce(makeUpdateResponse({ disabled: true }))
       .mockResolvedValueOnce(makeAccountsResponse([makeAccount({ disabled: true })]))
     renderAccountsView()
@@ -1602,6 +1611,7 @@ describe('AccountsView — enable/disable toggle (Issue #3132)', () => {
   it('shows disable error when the PUT fails', async () => {
     fetchMock
       .mockResolvedValueOnce(makeAccountsResponse([makeAccount()]))
+      .mockResolvedValueOnce(makeSetUpResponse())
       .mockResolvedValueOnce(
         new Response(
           JSON.stringify({ error: { message: 'Cannot disable the last admin' } }),

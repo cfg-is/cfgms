@@ -21,7 +21,7 @@ import (
 // whoever starts it — a person (a manual run), a schedule or event trigger a person set
 // up, a person's run now of such a trigger, or an automation grant — authorizeRunStart
 // decides, and nothing else is checked at start, that the origin is not revoked (the
-// trigger is active and its owner's account enabled; the grant is neither revoked nor
+// trigger is active and its owner's account exists; the grant is neither revoked nor
 // expired), that the origin may trigger the content in each run tenant, and that the
 // content is the content the start names (a pinned version exists, its Publication
 // verifies now and its content hash is the pinned one; a grant's content is approved
@@ -229,12 +229,14 @@ type runStartPlan struct {
 // this order and the first that fails refuses the start: a trigger's run-now caller who is
 // not its owner may trigger in every tenant of the scope (runNowCallerRefusal, before
 // anything else is read); the origin is live (for a
-// trigger: active, owned, pinned, its owner's account read fresh exists and is enabled —
-// a deleted or disabled owner stops the trigger — and under grant authority the bound
-// grant read fresh is usable; for a grant: the grant read fresh is usable); the run
-// tenants (a trigger's scope, read now; else the one run tenant); for each, the origin
-// may trigger there (a person: personMayTriggerIn; a trigger's owner: workflow:execute in
-// the tenant, or under grant authority the grant's reach) and a tenant where it may not
+// trigger: active, owned, pinned, its owner's account read fresh exists — a deleted owner
+// stops the trigger after ownerMissingStopAfter; a disabled owner or one who lost a
+// permission does not, the trigger keeps running until an administrator revokes it — and
+// under grant authority the bound grant read fresh is usable; for a grant: the grant read
+// fresh is usable); the run tenants (a trigger's scope, read now; else the one run
+// tenant); for each, the origin may trigger there (a person: personMayTriggerIn; a
+// trigger's owner: ownerReachAllows, the root-tenant rule only, or under grant authority
+// the grant's reach) and a tenant where it may not
 // is dropped, with none left the start is refused; a trigger fired for an event is
 // narrowed to the event's tenant; the content (a trigger's pinned version exists, its Publication verifies
 // now and its content hash is the pinned one; a person's pinned version likewise; under a
@@ -495,8 +497,11 @@ func (s *Server) RunOriginLive(ctx context.Context, origin business.RunOrigin, t
 }
 
 // runningRefusal is RunOriginLive's decision for origin itself: the origin rebuilt
-// from the stores (runningStart), its liveness (originLiveness), no revocation since
-// the run started (revokedSinceStart) and its reach in tenantID (mayTriggerIn).
+// from the stores (runningStart, which also ends a trigger run whose trigger was made
+// inactive or revoked since it started), its liveness (originLiveness) and its reach in
+// tenantID (mayTriggerIn). A trigger's owner disabled since the run started does not end
+// it: a trigger keeps running through its owner's access change until an administrator
+// revokes it.
 func (s *Server) runningRefusal(ctx context.Context, origin business.RunOrigin, tenantID string) *trigger.FireRefusal {
 	start, refusal := s.runningStart(ctx, origin, tenantID)
 	if refusal != nil {
@@ -506,25 +511,11 @@ func (s *Server) runningRefusal(ctx context.Context, origin business.RunOrigin, 
 	if refusal != nil {
 		return refusal
 	}
-	if refusal := revokedSinceStart(origin, plan); refusal != nil {
-		return refusal
-	}
 	reason, err := s.mayTriggerIn(ctx, start, plan, tenantID)
 	if err != nil {
 		return fireRefused(trigger.FireReasonAuthorizationUnavailable)
 	}
 	return fireRefusedIf(reason)
-}
-
-// revokedSinceStart refuses a trigger run whose owner was disabled at or after the run
-// started: a revocation is permanent for a run that already started, so the owner
-// enabled again does not revive it. (A person's own account and the trigger itself
-// are decided in runningStart.)
-func revokedSinceStart(origin business.RunOrigin, plan *runStartPlan) *trigger.FireRefusal {
-	if origin.Kind == business.RunOriginTrigger && plan.owner != nil && disabledSince(plan.owner.LastDisabledAt, origin.StartedAt) {
-		return fireRefused(trigger.FireReasonOwnerDisabled)
-	}
-	return nil
 }
 
 // disabledSince reports whether something last disabled at disabledAt was disabled at
@@ -852,9 +843,11 @@ func fireStateRefusal(trig *trigger.Trigger) *trigger.FireRefusal {
 const ownerMissingStopAfter = 5 * time.Minute
 
 // fireOwner reads the owner's account fresh from the durable store. A store that is not
-// wired or a read error refuses without stopping. A disabled account stops the trigger at
-// once. No record refuses with owner_deleted and stops the trigger only when the stored
-// last fire shows the owner missing continuously for ownerMissingStopAfter.
+// wired or a read error refuses without stopping. No record refuses with owner_deleted
+// and stops the trigger only when the stored last fire shows the owner missing
+// continuously for ownerMissingStopAfter. A disabled account is not a reason: the
+// person stays the owner and the trigger keeps running until an administrator revokes
+// what they set up (trigger.StopReasonOwnerAccessRevoked).
 func (s *Server) fireOwner(ctx context.Context, trig *trigger.Trigger) (*account, *trigger.FireRefusal) {
 	ownerID := trig.Owner
 	acct, err := s.loadAccountByIDFresh(ctx, ownerID)
@@ -865,9 +858,6 @@ func (s *Server) fireOwner(ctx context.Context, trig *trigger.Trigger) (*account
 	}
 	if acct == nil {
 		return nil, &trigger.FireRefusal{Reason: trigger.FireReasonOwnerDeleted, Stop: missingLongEnough(trig.LastFire, trigger.FireReasonOwnerDeleted, time.Now())}
-	}
-	if acct.Disabled {
-		return nil, &trigger.FireRefusal{Reason: trigger.FireReasonOwnerDisabled, Stop: true}
 	}
 	return acct, nil
 }
@@ -941,7 +931,7 @@ func (s *Server) fireTargetDecision(ctx context.Context, acct *account, grant *A
 	if grant != nil {
 		return s.grantReachDecision(ctx, grant, id)
 	}
-	held, err := s.ownerMayRunIn(ctx, acct, id)
+	held, err := s.ownerReachAllows(ctx, acct, id)
 	if err != nil {
 		return "", err
 	}
@@ -1015,33 +1005,50 @@ func (s *Server) scopeCandidates(ctx context.Context, t *trigger.Trigger) ([]str
 // errUnknownScopeMode is a stored scope mode this release does not run.
 var errUnknownScopeMode = errors.New("unknown trigger scope mode")
 
-// ownerMayRunIn reports whether acct may own a trigger run in tenantID: the set-up check
-// and the fire-time check both apply it. It is accountHoldsPermissionIn for
-// workflow:execute plus the root-tenant rule: an account that is not root-scope but
-// lives in the root tenant holds no standing reach below it, so for any other tenant it
-// needs an active ADR-025 crossing exactly as a root-scope account does. Publish does not
-// apply this rule. A root tenant that cannot be resolved is errRootTenantUnresolved.
+// ownerMayRunIn reports whether acct may set up a trigger run in tenantID: the set-up
+// check applies it (a person sets up only with their current access). It is
+// accountHoldsPermissionIn for workflow:execute plus the root-tenant rule
+// (ownerReachAllows). Publish does not apply this rule. A root tenant that cannot be
+// resolved is errRootTenantUnresolved. The fire-time check applies ownerReachAllows only.
 func (s *Server) ownerMayRunIn(ctx context.Context, acct *account, tenantID string) (bool, error) {
 	return s.accountMayActIn(ctx, acct, triggerSetupPermission, tenantID)
 }
 
-// accountMayActIn is ownerMayRunIn for any permission: enabled, not a root agent, the
-// permission in tenantID, and the root-tenant rule.
+// accountMayActIn is ownerMayRunIn for any permission: enabled, the root-tenant rule
+// (ownerReachAllows) and the permission in tenantID.
 func (s *Server) accountMayActIn(ctx context.Context, acct *account, permission, tenantID string) (bool, error) {
-	if acct == nil || acct.Disabled || rootAgentSession(acct) {
+	if acct == nil || acct.Disabled {
 		return false, nil
 	}
-	if !acct.RootScope {
-		root := s.rootTenantID(ctx)
-		if root == "" {
-			return false, errRootTenantUnresolved
-		}
-		if acct.TenantID == root && tenantID != root &&
-			s.authorizeRootScopedTenantAccess(ctx, acct.ID, tenantID) != tenantAuthAllowed {
-			return false, nil
-		}
+	if ok, err := s.ownerReachAllows(ctx, acct, tenantID); err != nil || !ok {
+		return false, err
 	}
 	return s.accountHoldsPermissionIn(ctx, acct, permission, tenantID), nil
+}
+
+// ownerReachAllows is the owner test a trigger's fire and its running runs apply in
+// tenantID, and the part of the set-up test (accountMayActIn) that is not the person's
+// current access: a root agent session account never owns a run, and an account that is
+// root-scope or lives in the root tenant holds no standing reach below the root tenant,
+// so for any other tenant it needs an active ADR-025 crossing (rootScopeReach). The
+// account's disabled state and its permissions are not decided here: a person's access
+// change leaves their triggers running. A root tenant that cannot be resolved is
+// errRootTenantUnresolved.
+func (s *Server) ownerReachAllows(ctx context.Context, acct *account, tenantID string) (bool, error) {
+	switch {
+	case acct == nil || rootAgentSession(acct):
+		return false, nil
+	case acct.RootScope:
+		return s.rootScopeReach(ctx, acct, tenantID), nil
+	}
+	root := s.rootTenantID(ctx)
+	if root == "" {
+		return false, errRootTenantUnresolved
+	}
+	if acct.TenantID == root && tenantID != root {
+		return s.authorizeRootScopedTenantAccess(ctx, acct.ID, tenantID) == tenantAuthAllowed, nil
+	}
+	return true, nil
 }
 
 // triggerContent loads and verifies the trigger's pinned version from the trigger's

@@ -109,27 +109,29 @@ func TestTriggerScopeFire_Clients(t *testing.T) {
 	assert.Equal(t, []string{scClient1, scClient2, "ts-client-1d"}, got.LastFire.Targets, "a client added after set-up runs at the next fire")
 }
 
-// TestTriggerScopeFire_OwnerReachShrinks: a tenant the owner can no longer run in is
-// dropped and recorded; with none left the fire is refused; the trigger never stops.
+// TestTriggerScopeFire_OwnerReachShrinks: the owner's own reach shrinking (the account
+// moved to another tenant) drops no tenant of the scope and never stops the trigger.
 func TestTriggerScopeFire_OwnerReachShrinks(t *testing.T) {
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
 	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
 	require.NoError(t, f.mgr.CreateTrigger(ctxFor(alice, tsMSPA), setupTrigger("reach", "1.0.0", tenantsScope(scClient1, scClient2))))
 
+	// The owner's account moves below the trigger's tenant, then out of it: a person's
+	// access change keeps the trigger running in every tenant of its scope.
 	f.moveAccount(t, "ts-alice", scClient1)
 	reason, got := f.fireScoped(t, alice, "reach", nil)
 	require.Empty(t, reason)
-	assert.Equal(t, []string{scClient1}, got.LastFire.Targets)
-	assert.Equal(t, map[string]string{scClient2: trigger.FireReasonOwnerLostAccess}, dropped(got.LastFire))
+	assert.ElementsMatch(t, []string{scClient1, scClient2}, got.LastFire.Targets)
+	assert.Empty(t, got.LastFire.Dropped)
 	assert.Nil(t, got.Stopped)
 
 	f.moveAccount(t, "ts-alice", scClient9)
 	reason, got = f.fireScoped(t, alice, "reach", nil)
-	assert.Equal(t, trigger.FireReasonOwnerLostAccess, reason)
+	require.Empty(t, reason)
+	assert.ElementsMatch(t, []string{scClient1, scClient2}, got.LastFire.Targets)
 	assert.Nil(t, got.Stopped)
 	assert.Equal(t, trigger.TriggerStatusActive, got.Status)
-	assert.Len(t, got.LastFire.Dropped, 2)
 }
 
 // TestTriggerScopeFire_TenantDeletedOrMoved: a named tenant deleted, or moved under

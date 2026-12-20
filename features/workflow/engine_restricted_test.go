@@ -9,9 +9,10 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"sort"
+	"net/http"
+	"net/http/httptest"
+	"slices"
 	"strconv"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -36,29 +37,11 @@ func (c *countingScriptExecutor) ExecuteStep(_ context.Context, _ Step, _ *Workf
 	return StepResult{Status: StatusCompleted}, nil
 }
 
-// tenantChannels resolves tenant notify channels from a fixed table.
-type tenantChannels struct {
-	mu       sync.Mutex
-	channels map[string]map[string]bool
-	err      error
-}
-
-func (c *tenantChannels) IsTenantChannel(_ context.Context, tenantID, url string) (bool, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.channels[tenantID][url], c.err
-}
-
-const configuredChannelURL = "https://hooks.acme-corp.example/ops"
-
 func newRestrictedEngine(t *testing.T) (*Engine, *countingScriptExecutor) {
 	t.Helper()
 	scripts := &countingScriptExecutor{}
 	engine := NewEngine(createTestFactory(), logging.NewNoopLogger(), nil, nil, nil, nil, nil,
 		WithScriptStepExecutor(scripts),
-		WithNotifyChannels(&tenantChannels{channels: map[string]map[string]bool{
-			restrictedTestTenant: {configuredChannelURL: true},
-		}}),
 	)
 	t.Cleanup(func() { engine.Shutdown() })
 	return engine, scripts
@@ -117,77 +100,6 @@ func stepTypeConstants(t *testing.T) map[string]StepType {
 	return found
 }
 
-func TestRestrictedPolicy_ClassifiesEveryStepType(t *testing.T) {
-	consts := stepTypeConstants(t)
-	for name, stepType := range consts {
-		policy, classified := restrictedStepPolicies[stepType]
-		require.True(t, classified, "step type %s (%q) is not classified allowed or denied for restricted automation", name, stepType)
-		if !policy.allowed {
-			assert.NotEmpty(t, policy.reason, "denied step type %s needs a reason", name)
-		}
-		assert.Equal(t, policy.allowed, classifyRestrictedStep(stepType).allowed)
-	}
-
-	// Every classified type is a type the engine defines.
-	defined := map[StepType]bool{}
-	for _, stepType := range consts {
-		defined[stepType] = true
-	}
-	for stepType := range restrictedStepPolicies {
-		assert.True(t, defined[stepType], "policy classifies %q, which is not a StepType constant", stepType)
-	}
-}
-
-func TestRestrictedPolicy_AllowlistIsExactlyTheV1Set(t *testing.T) {
-	var allowed []string
-	for stepType, policy := range restrictedStepPolicies {
-		if policy.allowed {
-			allowed = append(allowed, string(stepType))
-		}
-	}
-	sort.Strings(allowed)
-	assert.Equal(t, []string{
-		"break", "conditional", "continue", "delay", "for", "foreach", "notify",
-		"parallel", "script", "sequential", "switch", "try", "while",
-	}, allowed)
-}
-
-func TestRestrictedPolicy_UnclassifiedTypeIsDenied(t *testing.T) {
-	policy := classifyRestrictedStep(StepType("added_later"))
-	assert.False(t, policy.allowed)
-	assert.NotEmpty(t, policy.reason)
-
-	engine, scripts := newRestrictedEngine(t)
-	exec, err := runRestricted(engine, Workflow{Name: "wf", Steps: []Step{scriptStep("first"), {Name: "x", Type: "added_later"}}}, nil)
-	var refused *RestrictedWorkflowError
-	require.ErrorAs(t, err, &refused)
-	assert.Equal(t, StatusFailed, exec.GetStatus())
-	assert.Zero(t, scripts.runs.Load())
-}
-
-// deniedStep returns a minimal step of the given denied type.
-func deniedStep(stepType StepType) Step {
-	return Step{
-		Name:         "denied-" + string(stepType),
-		Type:         stepType,
-		Module:       "file",
-		HTTP:         &HTTPConfig{URL: "https://example.invalid"},
-		WorkflowCall: &WorkflowCallConfig{},
-		Composite:    &CompositeConfig{},
-	}
-}
-
-func deniedStepTypes() []StepType {
-	var types []StepType
-	for stepType, policy := range restrictedStepPolicies {
-		if !policy.allowed {
-			types = append(types, stepType)
-		}
-	}
-	sort.Slice(types, func(i, j int) bool { return types[i] < types[j] })
-	return types
-}
-
 // nestings wrap a step inside every nested body shape the engine executes.
 var nestings = map[string]func(Step) Step{
 	"top level":   func(s Step) Step { return s },
@@ -216,169 +128,278 @@ var nestings = map[string]func(Step) Step{
 	},
 }
 
-func TestRestricted_DeniedStepRejectedBeforeFirstStep(t *testing.T) {
-	for _, stepType := range deniedStepTypes() {
+// A step shape of every kind the former grant-only step-type allowlist refused. Each
+// carries the configuration its kind needs to pass the start-time walk.
+func formerlyDeniedSteps(url string) map[StepType]Step {
+	steps := map[StepType]Step{}
+	for _, st := range []StepType{StepTypeTask, StepTypeHTTP, StepTypeAPI, StepTypeWebhook, StepTypeApproval,
+		StepTypeWorkflow, StepTypeComposite, StepTypeErrorWorkflow, StepTypeQueryRingHealth, StepTypeSetHARole,
+		StepTypeMoveResourceToCluster, StepTypeTransform, StepTypeBarrier, StepTypeSemaphore, StepTypeLock,
+		StepTypeWaitGroup, StepTypeFanOut, StepTypeFanIn, StepTypeNotify} {
+		steps[st] = Step{Name: "step-" + string(st), Type: st, Module: "file",
+			HTTP: &HTTPConfig{URL: url}, WorkflowCall: &WorkflowCallConfig{}, Composite: &CompositeConfig{},
+			Webhook: &WebhookConfig{URL: url}, Notify: &NotifyConfig{URL: url, Title: "t"}}
+	}
+	return steps
+}
+
+// listOf is a content permission lookup that gives every workflow version the same list.
+func listOf(items ...string) ContentPermissionLookup {
+	return func(context.Context, string, string, string, string) (bool, []string, error) {
+		return true, items, nil
+	}
+}
+
+// unreachableURL is a loopback address nothing listens on: a step that sends to it fails
+// at once, and no request leaves the test host.
+const unreachableURL = "https://127.0.0.1:1/hook"
+
+func newListEngine(t *testing.T, lookup ContentPermissionLookup, extra ...EngineOption) (*Engine, *countingScriptExecutor) {
+	t.Helper()
+	scripts := &countingScriptExecutor{}
+	opts := append([]EngineOption{WithScriptStepExecutor(scripts)}, extra...)
+	if lookup != nil {
+		opts = append(opts, WithContentPermissionLookup(lookup))
+	}
+	engine := NewEngine(createTestFactory(), logging.NewNoopLogger(), nil, nil, nil, nil, nil, opts...)
+	t.Cleanup(engine.Shutdown)
+	return engine, scripts
+}
+
+// startPlain and startGrant start wf as a stored version whose list is the engine's
+// lookup, as a plain run and as a grant-bound run.
+func startPlain(e *Engine, wf Workflow) (*WorkflowExecution, error) {
+	return e.ExecuteWorkflow(asEdited(restrictedCtx(), wf), wf, nil)
+}
+
+func startGrant(e *Engine, wf Workflow) (*WorkflowExecution, error) {
+	return e.ExecuteRestrictedWorkflow(asEdited(restrictedCtx(), wf), wf, nil,
+		RestrictedRun{RunID: "run-1", GrantID: "grant-1", Ceiling: restrictedTestTenant})
+}
+
+func awaitDone(t *testing.T, exec *WorkflowExecution) {
+	t.Helper()
+	select {
+	case <-exec.Done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the run did not finish")
+	}
+}
+
+// One workflow version, one list: a grant-bound run and a plain run start the same
+// steps, and refuse the same step with the same error.
+func TestGrantRun_SameListSameVerdictAsPlainRun(t *testing.T) {
+	// Outbound steps send to a local server, never to a real host. The engine's client
+	// trusts its own generated certificate and may dial the loopback address.
+	receiver := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
+	t.Cleanup(receiver.Close)
+	client := NewHTTPClient(HTTPClientConfig{AllowPrivateNetworks: true, RootCAPEM: testServerCAPEM(receiver)})
+
+	for stepType, step := range formerlyDeniedSteps(receiver.URL) {
 		for nestName, nest := range nestings {
 			t.Run(string(stepType)+"/"+nestName, func(t *testing.T) {
-				engine, scripts := newRestrictedEngine(t)
-				// The script step before the denied one would run first if validation
-				// did not finish before the first step starts.
-				wf := Workflow{Name: "wf", Steps: []Step{scriptStep("first"), nest(deniedStep(stepType))}}
+				wf := Workflow{Name: "wf", Steps: []Step{nest(step)}}
+				allowAll, _ := newListEngine(t, listOf(StepPermissionIDs()...), WithHTTPClient(client))
+				statuses := map[string]ExecutionStatus{}
+				for runName, start := range map[string]func(*Engine, Workflow) (*WorkflowExecution, error){"plain": startPlain, "grant": startGrant} {
+					exec, err := start(allowAll, wf)
+					require.NoError(t, err, "%s run of a step its list allows", runName)
+					awaitDone(t, exec)
+					statuses[runName] = exec.GetStatus()
+				}
+				assert.Equal(t, statuses["plain"], statuses["grant"], "the same version ends the same way whoever triggered it")
+				assert.Contains(t, []ExecutionStatus{StatusCompleted, StatusFailed}, statuses["grant"])
 
-				exec, err := runRestricted(engine, wf, nil)
-
-				var refused *RestrictedWorkflowError
-				require.ErrorAs(t, err, &refused)
-				require.Len(t, refused.Violations, 1)
-				assert.Equal(t, stepType, refused.Violations[0].Type)
-				require.NotNil(t, exec)
-				assert.Equal(t, StatusFailed, exec.GetStatus())
-				assert.Empty(t, exec.GetStepResults(), "no step may start")
-				assert.Zero(t, scripts.runs.Load(), "the script step before the denied step must not run")
+				// A list that holds every permission but the step's own.
+				var others []string
+				for _, id := range StepPermissionIDs() {
+					if !slices.Contains(stepPermissionTable[stepType].permissions, id) {
+						others = append(others, id)
+					}
+				}
+				denyThis, _ := newListEngine(t, listOf(others...), WithHTTPClient(client))
+				_, plainErr := startPlain(denyThis, wf)
+				grantExec, grantErr := startGrant(denyThis, wf)
+				if stepPermissionTable[stepType].kind == stepRuleControlFlow {
+					require.NoError(t, plainErr)
+					require.NoError(t, grantErr)
+					awaitDone(t, grantExec)
+					return
+				}
+				require.ErrorIs(t, plainErr, ErrStepNotPermitted)
+				require.ErrorIs(t, grantErr, ErrStepNotPermitted)
+				assert.Equal(t, plainErr.Error(), grantErr.Error(), "one list rule for both triggers")
+				assert.Equal(t, StatusFailed, grantExec.GetStatus())
+				assert.Empty(t, grantExec.GetStepResults(), "no step may start")
 			})
 		}
 	}
 }
 
-func TestRestricted_EveryViolationIsReported(t *testing.T) {
-	engine, _ := newRestrictedEngine(t)
-	wf := Workflow{Name: "wf", Steps: []Step{
-		deniedStep(StepTypeTask),
-		{Name: "p", Type: StepTypeParallel, Steps: []Step{deniedStep(StepTypeHTTP), restrictedDelayStep("ok")}},
-	}}
-	_, err := runRestricted(engine, wf, nil)
-	var refused *RestrictedWorkflowError
-	require.ErrorAs(t, err, &refused)
-	require.Len(t, refused.Violations, 2)
-	assert.Equal(t, "p/denied-http", refused.Violations[1].Path)
-	assert.Contains(t, err.Error(), "denied-task")
-}
-
-func TestRestricted_WorkflowLevelErrorWorkflowsRefused(t *testing.T) {
-	engine, _ := newRestrictedEngine(t)
-	wf := Workflow{Name: "wf", Steps: []Step{restrictedDelayStep("ok")}, ErrorWorkflows: []ErrorWorkflowConfig{{WorkflowName: "other"}}}
-	_, err := runRestricted(engine, wf, nil)
-	var refused *RestrictedWorkflowError
-	require.ErrorAs(t, err, &refused)
-}
-
-func TestRestricted_StepDepthIsBounded(t *testing.T) {
-	engine, _ := newRestrictedEngine(t)
-	step := restrictedDelayStep("leaf")
-	for i := 0; i < maxRestrictedDepth+2; i++ {
-		step = Step{Name: "n", Type: StepTypeSequential, Steps: []Step{step}}
-	}
-	_, err := runRestricted(engine, Workflow{Name: "wf", Steps: []Step{step}}, nil)
-	var refused *RestrictedWorkflowError
-	require.ErrorAs(t, err, &refused)
-	assert.Contains(t, err.Error(), "nested too deeply")
-}
-
-func TestRestricted_NotifyDestination(t *testing.T) {
-	tests := []struct {
-		name    string
-		step    Step
-		vars    map[string]interface{}
-		allowed bool
-	}{
-		{name: "tenant-configured channel", step: notifyStep("n", configuredChannelURL), allowed: true},
-		{name: "free-form url", step: notifyStep("n", "https://attacker.example/collect")},
-		{name: "url built from an input", step: notifyStep("n", "{{ .target }}"), vars: map[string]interface{}{"target": configuredChannelURL}},
-		{name: "configured channel with a templated suffix", step: notifyStep("n", configuredChannelURL+"/{{ .x }}")},
-		{name: "address instead of url", step: notifyStep("n", "ops@acme-corp.example")},
-		{name: "missing notify configuration", step: Step{Name: "n", Type: StepTypeNotify}},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			engine, _ := newRestrictedEngine(t)
-			exec, err := runRestricted(engine, Workflow{Name: "wf", Steps: []Step{tc.step}}, tc.vars)
-			if tc.allowed {
-				require.NoError(t, err)
-				require.NotNil(t, exec)
-				return
-			}
-			var refused *RestrictedWorkflowError
-			require.ErrorAs(t, err, &refused)
-			assert.Equal(t, StepTypeNotify, refused.Violations[0].Type)
-			assert.Empty(t, exec.GetStepResults())
-		})
-	}
-}
-
-func TestRestricted_NotifyIsPerTenant(t *testing.T) {
-	engine, _ := newRestrictedEngine(t)
-	ctx := context.WithValue(context.Background(), ctxkeys.TenantID, "tenant-b")
-	wf := Workflow{Name: "wf", Steps: []Step{notifyStep("n", configuredChannelURL)}}
-	_, err := permitEveryStep(engine).ExecuteRestrictedWorkflow(asEdited(ctx, wf), wf, nil,
-		RestrictedRun{RunID: "r", GrantID: "g", Ceiling: "tenant-b"})
-	var refused *RestrictedWorkflowError
-	require.ErrorAs(t, err, &refused, "tenant-a's channel must not be usable by tenant-b")
-}
-
-func TestRestricted_NotifyFailsClosed(t *testing.T) {
-	t.Run("no resolver", func(t *testing.T) {
-		engine := NewEngine(createTestFactory(), logging.NewNoopLogger(), nil, nil, nil, nil, nil)
-		t.Cleanup(func() { engine.Shutdown() })
-		_, err := runRestricted(engine, Workflow{Name: "wf", Steps: []Step{notifyStep("n", configuredChannelURL)}}, nil)
-		var refused *RestrictedWorkflowError
-		require.ErrorAs(t, err, &refused)
-	})
-	t.Run("resolver error", func(t *testing.T) {
-		resolver := &tenantChannels{channels: map[string]map[string]bool{restrictedTestTenant: {configuredChannelURL: true}}, err: errors.New("store down")}
-		engine := NewEngine(createTestFactory(), logging.NewNoopLogger(), nil, nil, nil, nil, nil, WithNotifyChannels(resolver))
-		t.Cleanup(func() { engine.Shutdown() })
-		_, err := runRestricted(engine, Workflow{Name: "wf", Steps: []Step{notifyStep("n", configuredChannelURL)}}, nil)
-		var refused *RestrictedWorkflowError
-		require.ErrorAs(t, err, &refused)
-	})
-}
-
-func TestRestricted_AllowedWorkflowValidatesAndRuns(t *testing.T) {
-	engine, scripts := newRestrictedEngine(t)
-	wf := Workflow{Name: "wf", Steps: []Step{
-		scriptStep("collect"),
-		{Name: "fan", Type: StepTypeParallel, Steps: []Step{restrictedDelayStep("d1"), restrictedDelayStep("d2")}},
-		{Name: "guard", Type: StepTypeTry, Try: &TryConfig{Try: []Step{restrictedDelayStep("t1")}, Finally: []Step{restrictedDelayStep("f1")}}},
-		{Name: "pick", Type: StepTypeSwitch, Switch: &SwitchConfig{Variable: "mode", Default: []Step{restrictedDelayStep("sd")}}},
-		{Name: "seq", Type: StepTypeSequential, Steps: []Step{scriptStep("collect-2")}},
-	}}
-
-	require.NoError(t, engine.validateRestrictedWorkflow(restrictedCtx(), wf))
-
-	exec, err := runRestricted(engine, wf, map[string]interface{}{"mode": "a"})
+// A received version (no list a person set) runs script steps and control flow only,
+// whoever triggered it.
+func TestGrantRun_ReceivedVersionRunsOnlyScriptSteps(t *testing.T) {
+	engine, scripts := newListEngine(t, nil)
+	ok := Workflow{Name: "ok", Steps: []Step{scriptStep("s"), restrictedDelayStep("d")}}
+	exec, err := startGrant(engine, ok)
 	require.NoError(t, err)
-	waitForWorkflowCompletion(t, exec, 5*time.Second)
-	assert.Equal(t, StatusCompleted, exec.GetStatus())
-	assert.EqualValues(t, 2, scripts.runs.Load())
-	require.NotNil(t, exec.Restricted)
-	assert.Equal(t, "run-1", exec.Restricted.RunID)
+	awaitDone(t, exec)
+	assert.Equal(t, StatusCompleted, exec.GetStatus(), exec.GetError())
+	assert.EqualValues(t, 1, scripts.runs.Load())
+
+	for stepType, step := range formerlyDeniedSteps(unreachableURL) {
+		if stepPermissionTable[stepType].kind == stepRuleControlFlow {
+			continue
+		}
+		// A plain run of a script step needs a verified Publication, so the plain run
+		// is compared on the step alone.
+		_, plainErr := startPlain(engine, Workflow{Name: "wf", Steps: []Step{step}})
+		_, grantErr := startGrant(engine, Workflow{Name: "wf", Steps: []Step{scriptStep("first"), step}})
+		require.ErrorIs(t, grantErr, ErrStepNotPermitted, string(stepType))
+		require.ErrorIs(t, plainErr, ErrStepNotPermitted, string(stepType))
+	}
+	assert.EqualValues(t, 1, scripts.runs.Load(), "a refused workflow runs no step")
 }
 
-func TestRestricted_ValidationRunsOnEveryRestrictedStart(t *testing.T) {
-	// The restricted run never starts when validation fails, and the denied step
-	// never reaches an executor even when the denied step is the only one.
-	engine, scripts := newRestrictedEngine(t)
-	exec, err := runRestricted(engine, Workflow{Name: "wf", Steps: []Step{deniedStep(StepTypeTask)}}, nil)
-	require.Error(t, err)
-	assert.Equal(t, StatusFailed, exec.GetStatus())
-	assert.Zero(t, scripts.runs.Load())
-	assert.Empty(t, exec.GetStepResults())
-}
-
-func TestRestricted_DispatchRefusesDeniedStepsOnRestrictedExecution(t *testing.T) {
-	// A step the start-time walk cannot see (built at run time) is still refused
-	// as it is dispatched.
+// A step built at run time is checked against the list at dispatch for a grant-bound
+// execution, as for a plain one.
+func TestGrantRun_DispatchChecksTheListOfAGrantBoundExecution(t *testing.T) {
 	engine, _ := newRestrictedEngine(t)
 	execution := &WorkflowExecution{
 		ID: "e1", TenantID: restrictedTestTenant, Variables: map[string]interface{}{},
 		StepResults: map[string]StepResult{}, Context: context.Background(),
 		Restricted: &RestrictedRun{RunID: "r", GrantID: "g"},
+		stepPerms:  receivedStepGrant(nil),
 	}
-	err := engine.executeStep(context.Background(), deniedStep(StepTypeTask), execution)
-	require.ErrorIs(t, err, ErrRestrictedStepRefused)
+	err := engine.executeStep(context.Background(), formerlyDeniedSteps(unreachableURL)[StepTypeTask], execution)
+	require.ErrorIs(t, err, ErrStepNotPermitted)
+	err = engine.executeStep(context.Background(), formerlyDeniedSteps(unreachableURL)[StepTypeNotify], execution)
+	require.ErrorIs(t, err, ErrStepNotPermitted)
 
-	err = engine.executeStep(context.Background(), notifyStep("n", "https://attacker.example"), execution)
-	require.ErrorIs(t, err, ErrRestrictedStepRefused)
+	execution.stepPerms = everyStepGrant()
+	err = engine.executeStep(context.Background(), restrictedDelayStep("d"), execution)
+	require.NoError(t, err)
+}
+
+// childLists is a lookup that gives each workflow version the list named for it.
+func childLists(lists map[string][]string) ContentPermissionLookup {
+	return func(_ context.Context, _ string, id, _, _ string) (bool, []string, error) {
+		items, ok := lists[id]
+		return ok, items, nil
+	}
+}
+
+func executionsOf(e *Engine, name string) []*WorkflowExecution {
+	e.mutex.RLock()
+	defer e.mutex.RUnlock()
+	var out []*WorkflowExecution
+	for _, ex := range e.executions {
+		if ex.WorkflowName == name {
+			out = append(out, ex)
+		}
+	}
+	return out
+}
+
+func grantCallStep(name, target string) Step {
+	return Step{Name: name, Type: StepTypeWorkflow, WorkflowCall: &WorkflowCallConfig{WorkflowName: target}}
+}
+
+// A child of a grant-bound run is bound to the same grant: same run, guard and
+// bounds, and the child's own list decides its steps.
+func TestGrantRun_ChildStaysBoundToTheGrant(t *testing.T) {
+	child := Workflow{Name: "child", Steps: []Step{restrictedDelayStep("c1"), restrictedDelayStep("c2")}}
+	parent := Workflow{Name: "parent", Steps: []Step{grantCallStep("call", "child")}}
+	lists := childLists(map[string][]string{"parent": {"workflow:execute"}, "child": {}})
+
+	t.Run("runs bound, guard consulted for every step", func(t *testing.T) {
+		engine, _ := newListEngine(t, lists)
+		resolveEdited(engine, child)
+		var guardCalls atomic.Int32
+		exec, err := engine.ExecuteRestrictedWorkflowWithOptions(asEdited(restrictedCtx(), parent), parent, nil,
+			RestrictedRun{RunID: "run-1", GrantID: "grant-1", Ceiling: restrictedTestTenant},
+			RestrictedOptions{RunGuard: func(context.Context) error { guardCalls.Add(1); return nil }})
+		require.NoError(t, err)
+		awaitDone(t, exec)
+		require.Equal(t, StatusCompleted, exec.GetStatus(), exec.GetError())
+		assert.EqualValues(t, 3, guardCalls.Load(), "the guard saw the parent's step and both of the child's")
+		kids := executionsOf(engine, "child")
+		require.Len(t, kids, 1)
+		require.NotNil(t, kids[0].Restricted, "a child of a grant run is never an unbound run")
+		assert.Equal(t, "run-1", kids[0].Restricted.RunID)
+		assert.Equal(t, "grant-1", kids[0].Restricted.GrantID)
+	})
+
+	t.Run("a revoked grant stops the child", func(t *testing.T) {
+		engine, _ := newListEngine(t, lists)
+		resolveEdited(engine, child)
+		var calls atomic.Int32
+		guard := func(context.Context) error {
+			if calls.Add(1) > 1 {
+				return errors.New("grant revoked")
+			}
+			return nil
+		}
+		exec, err := engine.ExecuteRestrictedWorkflowWithOptions(asEdited(restrictedCtx(), parent), parent, nil,
+			RestrictedRun{RunID: "run-1", GrantID: "grant-1", Ceiling: restrictedTestTenant}, RestrictedOptions{RunGuard: guard})
+		require.NoError(t, err)
+		awaitDone(t, exec)
+		assert.Equal(t, StatusCancelled, exec.GetStatus())
+		for _, kid := range executionsOf(engine, "child") {
+			for name, res := range kid.GetStepResults() {
+				assert.NotEqual(t, StatusCompleted, res.Status, "child step %s ran after the guard refused", name)
+			}
+		}
+	})
+
+	t.Run("bounds are shared with the child", func(t *testing.T) {
+		engine, _ := newListEngine(t, lists)
+		resolveEdited(engine, child)
+		exec, err := engine.ExecuteRestrictedWorkflowWithOptions(asEdited(restrictedCtx(), parent), parent, nil,
+			RestrictedRun{RunID: "run-1", GrantID: "grant-1", Ceiling: restrictedTestTenant}, RestrictedOptions{MaxSteps: 2})
+		require.NoError(t, err)
+		awaitDone(t, exec)
+		assert.Equal(t, StatusFailed, exec.GetStatus())
+		assert.Contains(t, exec.GetError(), "more than 2 steps")
+	})
+
+	t.Run("the child's own list decides its steps", func(t *testing.T) {
+		engine, scripts := newListEngine(t, lists)
+		bad := Workflow{Name: "child", Steps: []Step{restrictedDelayStep("c1"), formerlyDeniedSteps(unreachableURL)[StepTypeHTTP]}}
+		resolveEdited(engine, bad)
+		exec, err := startGrant(engine, parent)
+		require.NoError(t, err)
+		awaitDone(t, exec)
+		assert.Equal(t, StatusFailed, exec.GetStatus())
+		assert.Contains(t, exec.GetError(), "workflow:call-external")
+		assert.Zero(t, scripts.runs.Load())
+	})
+
+	t.Run("script steps of a child are refused, as in a plain run", func(t *testing.T) {
+		withScript := Workflow{Name: "child", Steps: []Step{scriptStep("c1")}}
+		for name, start := range map[string]func(*Engine, Workflow) (*WorkflowExecution, error){"plain": startPlain, "grant": startGrant} {
+			engine, scripts := newListEngine(t, lists)
+			resolveEdited(engine, withScript)
+			exec, err := start(engine, parent)
+			require.NoError(t, err, name)
+			awaitDone(t, exec)
+			assert.Equal(t, StatusFailed, exec.GetStatus(), name)
+			assert.Contains(t, exec.GetError(), ErrScriptStepNotRestricted.Error(), name)
+			assert.Zero(t, scripts.runs.Load(), "%s: the child's script step must not queue", name)
+		}
+	})
+
+	t.Run("a plain run's child stays a plain run", func(t *testing.T) {
+		engine, _ := newListEngine(t, lists)
+		plainChild := Workflow{Name: "child", Steps: []Step{restrictedDelayStep("d")}}
+		resolveEdited(engine, plainChild)
+		exec, err := startPlain(engine, parent)
+		require.NoError(t, err)
+		awaitDone(t, exec)
+		kids := executionsOf(engine, "child")
+		require.Len(t, kids, 1)
+		assert.Nil(t, kids[0].Restricted)
+	})
 }
 
 func TestRestricted_FlagNotSettableByWorkflowOrInputs(t *testing.T) {
@@ -386,10 +407,12 @@ func TestRestricted_FlagNotSettableByWorkflowOrInputs(t *testing.T) {
 
 	// Variables and inputs that look like the flag change nothing on either path.
 	vars := map[string]interface{}{"restricted": false, "Restricted": nil, "run_id": "x"}
-	wf := Workflow{Name: "wf", Variables: vars, Steps: []Step{deniedStep(StepTypeTask)}}
-	_, err := runRestricted(engine, wf, vars)
-	var refused *RestrictedWorkflowError
-	require.ErrorAs(t, err, &refused, "a restricted run stays restricted whatever the definition says")
+	wf := Workflow{Name: "wf", Variables: vars, Steps: []Step{scriptStep("s")}}
+	grant, err := runRestricted(engine, wf, vars)
+	require.NoError(t, err)
+	awaitDone(t, grant)
+	require.NotNil(t, grant.Restricted, "a grant-bound run stays bound whatever the definition says")
+	assert.Equal(t, "run-1", grant.Restricted.RunID)
 
 	// The unrestricted path never yields a restricted execution, and refuses a
 	// script step instead of running it.
@@ -400,24 +423,13 @@ func TestRestricted_FlagNotSettableByWorkflowOrInputs(t *testing.T) {
 
 	_, err = engine.ExecuteWorkflow(restrictedCtx(), Workflow{Name: "p", Steps: []Step{scriptStep("s")}}, nil)
 	require.ErrorIs(t, err, ErrScriptStepNotRestricted)
-	assert.Zero(t, scripts.runs.Load())
+	assert.EqualValues(t, 1, scripts.runs.Load(), "only the grant-bound run ran its script step")
 
 	// The flag has no serialized form a definition or input could carry.
 	raw, err := json.Marshal(&WorkflowExecution{Restricted: &RestrictedRun{RunID: "r"}})
 	require.NoError(t, err)
 	assert.NotContains(t, string(raw), "RunID")
 	assert.NotContains(t, string(raw), "estricted")
-}
-
-func TestRestricted_UnrestrictedExecutionOfDeniedTypesIsUnchanged(t *testing.T) {
-	// The same workflows that restricted execution refuses still start on the
-	// unrestricted path.
-	engine, _ := newRestrictedEngine(t)
-	for _, stepType := range []StepType{StepTypeTask, StepTypeHTTP, StepTypeAPI, StepTypeWebhook, StepTypeWorkflow, StepTypeComposite} {
-		exec, err := runEdited(engine, restrictedCtx(), Workflow{Name: "wf", Steps: []Step{deniedStep(stepType)}}, nil)
-		require.NoError(t, err, string(stepType))
-		waitForWorkflowCompletion(t, exec, 5*time.Second)
-	}
 }
 
 func TestStepRunners_EveryStepTypeHasAnExecutor(t *testing.T) {

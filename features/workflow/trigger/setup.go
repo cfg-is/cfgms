@@ -135,12 +135,13 @@ type SetupAuthorizer interface {
 // SetupAuditEvent is one trigger set-up action and its outcome.
 type SetupAuditEvent struct {
 	// Action is trigger.create, trigger.update, trigger.claim, trigger.delete,
-	// trigger.enable or trigger.disable.
+	// trigger.enable, trigger.disable or trigger.revoke.
 	Action  string
 	Trigger *Trigger
-	// Result is "success" or "denied".
+	// Result is "success", "denied" or "failure".
 	Result string
-	// Reason is the refusal code of a denied event.
+	// Reason is the refusal code of a denied event, the outcome of a failed one, and
+	// the stop reason of a revocation.
 	Reason string
 }
 
@@ -148,6 +149,9 @@ type SetupAuditEvent struct {
 const (
 	SetupAuditSuccess = "success"
 	SetupAuditDenied  = "denied"
+	// SetupAuditFailure: an action that was asked for but not done (a revocation that
+	// could not be written).
+	SetupAuditFailure = "failure"
 )
 
 // SetupAuditor records trigger set-up actions. For create, update and claim the
@@ -384,15 +388,31 @@ func (tm *TriggerManagerImpl) authorizeSetup(ctx context.Context, action SetupAc
 // event before anything is stored. A refusal records a denied event (best effort); an
 // allowed action that cannot be recorded is refused.
 func (tm *TriggerManagerImpl) checkSetup(ctx context.Context, action SetupAction, proposed, stored *Trigger) error {
-	auditAction := "trigger." + string(action)
+	if err := tm.authorizeSetupAudited(ctx, action, proposed, stored); err != nil {
+		return err
+	}
+	return tm.recordSetupSuccess(ctx, action, proposed)
+}
+
+// authorizeSetupAudited is the set-up check without its success event: a refusal is
+// audited as denied. An update and a claim record the success only once their
+// conditional write applied (recordSetupSuccess).
+func (tm *TriggerManagerImpl) authorizeSetupAudited(ctx context.Context, action SetupAction, proposed, stored *Trigger) error {
 	err := validateSetupFields(proposed)
 	if err == nil {
 		err = tm.authorizeSetup(ctx, action, proposed, stored)
 	}
 	if err != nil {
-		tm.recordDenied(ctx, auditAction, proposed, err)
-		return err
+		tm.recordDenied(ctx, "trigger."+string(action), proposed, err)
 	}
+	return err
+}
+
+// recordSetupSuccess records a set-up action as done. It fails closed: an audit that
+// cannot be recorded is ErrSetupAuditUnavailable, and the caller does not make (or
+// undoes) the change.
+func (tm *TriggerManagerImpl) recordSetupSuccess(ctx context.Context, action SetupAction, proposed *Trigger) error {
+	auditAction := "trigger." + string(action)
 	if tm.setupAuditor == nil {
 		return nil
 	}
@@ -406,24 +426,24 @@ func (tm *TriggerManagerImpl) checkSetup(ctx context.Context, action SetupAction
 
 // recordDenied records a refused set-up action. Failures are logged only.
 func (tm *TriggerManagerImpl) recordDenied(ctx context.Context, action string, t *Trigger, cause error) {
-	if tm.setupAuditor == nil || t == nil {
-		return
-	}
-	if err := tm.setupAuditor.RecordTriggerSetup(ctx, SetupAuditEvent{Action: action, Trigger: t, Result: SetupAuditDenied, Reason: setupReason(cause)}); err != nil {
-		tm.logger.WarnCtx(ctx, "Trigger denied-event audit failed",
-			"trigger_id", logging.RedactedID(t.ID), "error", logging.SanitizeLogValue(err.Error()))
-	}
+	tm.recordSetupEvent(ctx, tm.setupAuditor, SetupAuditEvent{Action: action, Trigger: t, Result: SetupAuditDenied, Reason: setupReason(cause)})
 }
 
 // recordDone records a completed delete, enable or disable. Failures are logged only:
 // these actions keep their existing behaviour.
 func (tm *TriggerManagerImpl) recordDone(ctx context.Context, action string, t *Trigger) {
-	if tm.setupAuditor == nil || t == nil {
+	tm.recordSetupEvent(ctx, tm.setupAuditor, SetupAuditEvent{Action: action, Trigger: t, Result: SetupAuditSuccess})
+}
+
+// recordSetupEvent records ev through auditor, the manager's set-up auditor read by the
+// caller. Failures are logged only.
+func (tm *TriggerManagerImpl) recordSetupEvent(ctx context.Context, auditor SetupAuditor, ev SetupAuditEvent) {
+	if auditor == nil || ev.Trigger == nil {
 		return
 	}
-	if err := tm.setupAuditor.RecordTriggerSetup(ctx, SetupAuditEvent{Action: action, Trigger: t, Result: SetupAuditSuccess}); err != nil {
+	if err := auditor.RecordTriggerSetup(ctx, ev); err != nil {
 		tm.logger.WarnCtx(ctx, "Trigger audit failed",
-			"trigger_id", logging.RedactedID(t.ID), "error", logging.SanitizeLogValue(err.Error()))
+			"trigger_id", logging.RedactedID(ev.Trigger.ID), "error", logging.SanitizeLogValue(err.Error()))
 	}
 }
 
@@ -450,11 +470,29 @@ func (tm *TriggerManagerImpl) SetSetupAuditor(a SetupAuditor) {
 func (tm *TriggerManagerImpl) ClaimTrigger(ctx context.Context, triggerID string, req *ClaimRequest) (*Trigger, error) {
 	tm.mutex.Lock()
 	defer tm.mutex.Unlock()
+	var claimed *Trigger
+	err := tm.retryOnChangeLocked(func() error {
+		var err error
+		claimed, err = tm.claimTriggerLocked(ctx, triggerID, req)
+		return err
+	})
+	tm.recordLostCompare(ctx, SetupActionClaim, &Trigger{ID: triggerID, TenantID: extractTenantFromContext(ctx)}, err)
+	return claimed, err
+}
+
+// claimTriggerLocked is one attempt of ClaimTrigger on this node's copy, reconciled from
+// the store first. The write is conditional on the record the claim was decided on, so a
+// claim lifts a revocation only when it read it. Caller holds tm.mutex.
+func (tm *TriggerManagerImpl) claimTriggerLocked(ctx context.Context, triggerID string, req *ClaimRequest) (*Trigger, error) {
 	tm.reconcileFromStoreLocked(ctx)
 
 	tenantID := extractTenantFromContext(ctx)
-	existing, exists := tm.triggers[triggerID]
-	if !exists || existing.TenantID != tenantID || tenantID == "" {
+	base, err := tm.decisionBaseLocked(ctx, triggerID)
+	if err != nil {
+		return nil, err
+	}
+	existing := base.t
+	if existing.TenantID != tenantID || tenantID == "" {
 		return nil, ErrTriggerNotFound
 	}
 	principal := extractPrincipalFromContext(ctx)
@@ -467,10 +505,12 @@ func (tm *TriggerManagerImpl) ClaimTrigger(ctx context.Context, triggerID string
 		return nil, err
 	}
 	next := claimedCopy(existing, req, principal, time.Now())
-	if err := tm.checkSetup(ctx, SetupActionClaim, next, existing); err != nil {
+	if err := tm.authorizeSetupAudited(ctx, SetupActionClaim, next, existing); err != nil {
 		return nil, err
 	}
-	if err := tm.replaceTriggerLocked(ctx, existing, next); err != nil {
+	// A claim changes no credential: it keeps the stored credential references.
+	claim := setupWrite{action: SetupActionClaim, rule: liftRevocation, plan: keepCredentials, inMemory: !base.fromStore}
+	if err := tm.replaceTriggerLocked(ctx, base, next, claim); err != nil {
 		return nil, err
 	}
 	return readCopy(next), nil
@@ -489,9 +529,13 @@ func claimedCopy(existing *Trigger, req *ClaimRequest, principal string, now tim
 	next.UpdatedAt = now
 	next.Ownerless = false
 	next.Attention = nil
-	if existing.Stopped != nil {
-		// The fire-time check stopped it; the claimant's full set-up re-arms it. Missed
-		// runs are never replayed. The re-activation is stamped like any (Epic #6900).
+	// A fire only stops an active trigger, so a stop that is not a revocation resumes
+	// whether or not it records ResumeActive (stops stored before the field existed).
+	if existing.Stopped != nil && (existing.Stopped.ResumeActive || !existing.Revoked()) {
+		// The fire-time check stopped it, or its set-up was revoked, while it was
+		// active; the claimant's full set-up re-arms it. A trigger an administrator had
+		// disabled before it was revoked stays disabled. Missed runs are never replayed.
+		// The re-activation is stamped like any (Epic #6900).
 		next.Status = TriggerStatusActive
 		next.LastDisabledAt = now.UTC()
 	}
