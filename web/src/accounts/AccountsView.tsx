@@ -5,7 +5,8 @@
  * Accounts view (Issue #2733, #2974, #3134, #3132) — the /accounts route entry point.
  * Fetches GET /api/v1/accounts, renders a table, and exposes
  * account create, edit, delete, password reset, and enable/disable.
- * Roles are surfaced read-only in a tab.
+ * Roles are surfaced read-only in a tab, and the deleted accounts (Issue #6490) in another,
+ * with "Revoke what this person set up" for each (DeletedAccountsSection).
  *
  * Issue #2974: "+ New account" is step-up gated (AssuranceStrong) via the
  * apiFetch interceptor — the StepUpModal appears automatically on 401 CFGMS-StepUp.
@@ -50,6 +51,7 @@ import {
   revokeSubjectRole,
   deleteWebAccount,
   revokeAccountSetUp,
+  revokeDeletedAccountSetUp,
   type SetUpRevocation,
   validateJustification,
   EscalationError,
@@ -65,6 +67,7 @@ import CertBindingsSection from './CertBindingsSection.tsx'
 import ApprovedKeyPanel, { type ApprovedKeyOutcome } from './ApprovedKeyPanel.tsx'
 import RekeyAccountDialog, { RekeyUncertainNotice } from './RekeyAccountDialog.tsx'
 import { SetUpChoice, SetUpList, SetUpResultNotice } from './SetUpSection.tsx'
+import DeletedAccountsSection from './DeletedAccountsSection.tsx'
 import SoftwareAuthenticatorControl from './SoftwareAuthenticatorControl.tsx'
 import { EnrollmentRequestField, useParsedEnrollmentRequest } from './EnrollmentRequestField.tsx'
 import { isBlankEnrollmentRequest, type EnrollmentRequestInfo } from './enrollmentRequest.ts'
@@ -1027,7 +1030,7 @@ function EditAccountPanel({
 
 export default function AccountsView() {
   const { accounts, loading, error, retry } = useWebAccountList()
-  const [tab, setTab] = useState<'accounts' | 'roles'>('accounts')
+  const [tab, setTab] = useState<'accounts' | 'deleted' | 'roles'>('accounts')
   const [showCreate, setShowCreate] = useState(false)
   const [expandedAccountId, setExpandedAccountId] = useState<string | null>(null)
   const [deletingAccount, setDeletingAccount] = useState<WebAccountInfo | null>(null)
@@ -1065,7 +1068,8 @@ export default function AccountsView() {
   // Issue #6490: also revoke what the person set up. Off by default in each confirm step.
   const [deleteRevokeSetUp, setDeleteRevokeSetUp] = useState(false)
   const [disableRevokeSetUp, setDisableRevokeSetUp] = useState(false)
-  const [setUpNotice, setSetUpNotice] = useState<{ username: string; result: SetUpRevocation; fromDelete: boolean } | null>(null)
+  // deletedId: the change was a delete, so a retry goes through the deleted-account record.
+  const [setUpNotice, setSetUpNotice] = useState<{ username: string; result: SetUpRevocation; deletedId?: string } | null>(null)
   const [setUpRetrying, setSetUpRetrying] = useState(false)
   const [setUpRetryError, setSetUpRetryError] = useState<string | null>(null)
   const [revokeSetUpAccount, setRevokeSetUpAccount] = useState<WebAccountInfo | null>(null)
@@ -1073,20 +1077,20 @@ export default function AccountsView() {
   const [revokeSetUpError, setRevokeSetUpError] = useState<string | null>(null)
 
   // No new result leaves an earlier notice alone; only Dismiss or a new result clears it.
-  function showSetUpResult(username: string, result: SetUpRevocation | undefined, fromDelete = false) {
+  function showSetUpResult(username: string, result: SetUpRevocation | undefined, deletedId?: string) {
     if (result === undefined) return
     setSetUpRetryError(null)
-    setSetUpNotice({ username, result, fromDelete })
+    setSetUpNotice({ username, result, ...(deletedId !== undefined ? { deletedId } : {}) })
   }
 
   async function handleRetrySetUp() {
     if (!setUpNotice) return
-    const { username } = setUpNotice
+    const { username, deletedId } = setUpNotice
     setSetUpRetrying(true)
     setSetUpRetryError(null)
     try {
-      const result = await revokeAccountSetUp(username)
-      setSetUpNotice({ username, result, fromDelete: false })
+      const result = deletedId !== undefined ? await revokeDeletedAccountSetUp(deletedId) : await revokeAccountSetUp(username)
+      setSetUpNotice({ username, result, ...(deletedId !== undefined ? { deletedId } : {}) })
     } catch (cause: unknown) {
       setSetUpRetryError(cause instanceof Error && cause.message ? cause.message : 'Revoke failed')
     } finally {
@@ -1148,7 +1152,7 @@ export default function AccountsView() {
 
   async function handleConfirmDelete() {
     if (!deletingAccount) return
-    const username = deletingAccount.username
+    const { username, id } = deletingAccount
     setDeleting(true)
     setDeleteError(null)
     setDeletePublicationsRevoked(undefined)
@@ -1156,7 +1160,7 @@ export default function AccountsView() {
     const alsoRevokeSetUp = deleteRevokeSetUp
     try {
       const result = await deleteWebAccount(username, { revokeSetUp: alsoRevokeSetUp })
-      showSetUpResult(username, result, true)
+      showSetUpResult(username, result, id)
       retry()
     } catch (cause: unknown) {
       setDeleteError(
@@ -1312,6 +1316,16 @@ export default function AccountsView() {
         <button
           type="button"
           role="tab"
+          aria-selected={tab === 'deleted'}
+          className={tab === 'deleted' ? 'wf-tab active' : 'wf-tab'}
+          onClick={() => setTab('deleted')}
+          data-testid="tab-deleted"
+        >
+          Deleted accounts
+        </button>
+        <button
+          type="button"
+          role="tab"
           aria-selected={tab === 'roles'}
           className={tab === 'roles' ? 'wf-tab active' : 'wf-tab'}
           onClick={() => setTab('roles')}
@@ -1424,7 +1438,7 @@ export default function AccountsView() {
             <SetUpResultNotice
               username={setUpNotice.username}
               result={setUpNotice.result}
-              fromDelete={setUpNotice.fromDelete}
+              fromDelete={setUpNotice.deletedId !== undefined}
               retrying={setUpRetrying}
               retryError={setUpRetryError}
               onRetry={() => void handleRetrySetUp()}
@@ -1532,6 +1546,8 @@ export default function AccountsView() {
           )}
         </section>
       )}
+
+      {tab === 'deleted' && <DeletedAccountsSection />}
 
       {tab === 'roles' && <RolesView />}
 
@@ -1712,8 +1728,9 @@ export default function AccountsView() {
           <div className="wf-modal">
             <h3 id="revoke-set-up-title">Revoke what this person set up?</h3>
             <p>
-              This revokes every schedule and trigger <b>{revokeSetUpAccount.username}</b> owns and every
-              workflow version they published. The account is not changed. A person must claim a revoked
+              This revokes every schedule and trigger <b>{revokeSetUpAccount.username}</b> owns, in every
+              tenant, and every workflow version they published; the list below names only those in tenants you
+              can see. The account is not changed. A person must claim a revoked
               trigger to resume it, and publish a revoked workflow version again before it runs.
             </p>
             <SetUpList username={revokeSetUpAccount.username} />

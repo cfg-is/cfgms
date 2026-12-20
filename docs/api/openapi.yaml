@@ -795,8 +795,10 @@ paths:
         person (an account-bound session) also writes a publication record (the
         person, tenant, script id, version and approval hash) after the event and
         the version store, also on an identical re-publish; it lets the version run
-        now while the publisher's account exists, until what the publisher set up
-        is revoked (being disabled or losing script:publish does not stop it). If it
+        now while the publisher's account exists, or the controller holds the
+        deleted-account record of a deleted publisher, until what the publisher
+        set up is revoked (a person deleted with no such record leaves nothing
+        that stands; being disabled or losing script:publish does not stop it). If it
         cannot be written the answer is 500 PUBLISH_INCOMPLETE; without the store
         that keeps it the route answers 503 and stores nothing. The audit
         event script.publish (high, result success) is stored before the
@@ -924,8 +926,10 @@ paths:
         person (an account-bound session) also writes a publication record (the
         person, tenant, script id, version and approval hash) after the event and
         the version store, also on an identical re-publish; it lets the version run
-        now while the publisher's account exists, until what the publisher set up
-        is revoked (being disabled or losing script:publish does not stop it). If it
+        now while the publisher's account exists, or the controller holds the
+        deleted-account record of a deleted publisher, until what the publisher
+        set up is revoked (a person deleted with no such record leaves nothing
+        that stands; being disabled or losing script:publish does not stop it). If it
         cannot be written the answer is 500 PUBLISH_INCOMPLETE; without the store
         that keeps it the route answers 503 and stores nothing. The audit
         event script.publish (high, result success) is stored before the
@@ -1230,8 +1234,9 @@ paths:
         whose one script step reads the run inputs targets and param_<name>. It is
         never saved or published; it runs only while a person published the script
         version with a tap (the publisher, or a person who approved it with a tap,
-        still exists, and what that person set up was not revoked after the publish
-        or approval; being disabled or losing the permission does not stop it). Requires workflow:read and
+        still exists or, once deleted, the controller holds that person's
+        deleted-account record, and what that person set up was not revoked after
+        the publish or approval; being disabled or losing the permission does not stop it). Requires workflow:read and
         script:admin (the script library read permission); no tap. The tenant is
         resolved as on the workflow read routes; the script is read from its library
         chain, inherited scripts included. Every tenant of the chain whose own library
@@ -3076,6 +3081,128 @@ paths:
         '409':
           description: Account concurrently modified
 
+  /deleted-accounts:
+    get:
+      summary: List the deleted accounts in the caller's scope
+      description: >-
+        Requires account:list (a read: no Strong session or presence tap). Lists
+        the deleted-account records the account list would show for a live
+        account in the record's tenant, most recently deleted first. A deleted
+        person's triggers keep running and the workflow versions they published
+        keep verifying until POST /deleted-accounts/{id}/revoke-set-up. A record
+        whose account record still exists is not listed. skipped counts stored
+        records that do not decode, for an unrestricted root caller only (0
+        otherwise); they are never named.
+      responses:
+        '200':
+          description: Deleted accounts
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      deleted_accounts:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/DeletedAccountInfo'
+                      skipped:
+                        type: integer
+                  timestamp:
+                    type: string
+                    format: date-time
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /deleted-accounts/{id}/set-up:
+    get:
+      summary: List the triggers and schedules a deleted account owns
+      description: >-
+        Requires trigger:manage (the route gate, a Strong session and no
+        presence tap) and account:get. The response is that of GET
+        /accounts/{username}/set-up. An unknown ID and one outside the caller's
+        scope return the same 404 ACCOUNT_NOT_FOUND; an ID whose account record
+        still exists returns 404 ACCOUNT_NOT_DELETED to a caller who may reach
+        that account.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The deleted account's ID
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The triggers and schedules the deleted account owns, in tenants the caller can reach
+        '401':
+          description: Step-up required (Strong assurance), or the tenant-crossing challenge
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /deleted-accounts/{id}/revoke-set-up:
+    post:
+      summary: Revoke what a deleted account set up
+      description: >-
+        Requires account:update at strong assurance with a presence tap, as POST
+        /accounts/{username}/revoke-set-up. Stores the person's set-up
+        revocation record, which revokes every workflow version they published,
+        then revokes every trigger and schedule they own in every tenant (the
+        response names only those in tenants the caller can reach). An unknown
+        ID, one outside the caller's scope and a record that is not valid return
+        the same 404 ACCOUNT_NOT_FOUND; an ID whose account record still exists
+        returns 404 ACCOUNT_NOT_DELETED to a caller who may reach that account. Audited as account.set_up_revoked with
+        deleted true under the deleted account's tenant.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The deleted account's ID
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Revocation outcome
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      id:
+                        type: string
+                      username:
+                        type: string
+                      revoked_set_up:
+                        type: array
+                        items:
+                          type: string
+                        description: Triggers this request revoked, in tenants the caller can reach
+                      revoke_failed:
+                        type: array
+                        items:
+                          type: string
+                      publications_revoked:
+                        type: boolean
+                        description: The set-up revocation record was stored, so every workflow version the person published is revoked
+                      revoke_incomplete:
+                        type: boolean
+                        description: Something was not revoked; retry the route
+                  timestamp:
+                    type: string
+                    format: date-time
+        '401':
+          description: Step-up or presence tap required, or the tenant-crossing challenge
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
   /automation/grants:
     post:
       summary: Create an automation grant
@@ -4363,8 +4490,10 @@ paths:
         registered to the signer, when the controller holds no record of the
         signer account, or when an administrator revoked what the signer set up
         (a publication whose ceremony began before the revocation, or within
-        about a minute after it). The signer being disabled or losing
-        workflow:publish does not stop it. A ceremony is single use. Audit
+        about a minute after it). The signer being disabled, losing
+        workflow:publish or being deleted (verified against the public keys
+        its deleted-account record keeps) does not stop it. A ceremony is
+        single use. Audit
         action workflow.publish.
       operationId: finishWorkflowPublish
       tags:
@@ -5180,6 +5309,23 @@ components:
           type: string
           format: date-time
 
+    DeletedAccountInfo:
+      type: object
+      description: A deleted-account record (public data only)
+      properties:
+        id:
+          type: string
+          description: The account ID; a deleted account is named by it
+        username:
+          type: string
+        tenant_id:
+          type: string
+          description: The account's tenant (the root tenant for a root-scope account)
+        root_scope:
+          type: boolean
+        deleted_at:
+          type: string
+          format: date-time
     ErrorResponse:
       type: object
       properties:

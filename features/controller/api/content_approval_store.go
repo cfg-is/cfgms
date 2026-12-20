@@ -360,9 +360,9 @@ func (s *ContentApprovalStore) write(ctx context.Context, key *cfgconfig.ConfigK
 // (POST /scripts, POST /scripts/{id}/versions; Epic #6900): the owner tenant whose
 // library holds it, the script id and version, the ScriptApprovalHash of the version
 // as published, and the account that published it and when. It is what makes the
-// version runnable now (Server.scriptVersionPublished) while the account still
-// exists, whatever its state or permissions now, until that person's set-up is
-// revoked (Server.personRecordStands). A version
+// version runnable now (Server.scriptVersionPublished) while the account exists or,
+// once deleted, its deleted-account record does, whatever its state or permissions
+// now, until that person's set-up is revoked (Server.personRecordStands). A version
 // written to the library any other way (git sync) has none. A record bound to another
 // approval hash says nothing about the version as it is now.
 type ScriptPublication struct {

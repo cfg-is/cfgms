@@ -301,14 +301,15 @@ describe('the choice on delete', () => {
     expect(screen.queryByTestId('delete-error-publications')).toBeNull()
   })
 
-  it('says that deleting the account stops the person\'s publications', async () => {
+  it('says that a deleted person\'s publications keep verifying until revoked', async () => {
     route({})
     await ready()
     await click('account-delete-btn')
     expect(screen.getByTestId('set-up-choice-delete-note')).toHaveTextContent(
-      'Deleting the account stops every workflow version this person published from verifying',
+      'the workflow versions this person published keep verifying after the delete',
     )
-    expect(screen.getByTestId('set-up-choice')).not.toHaveTextContent('keep verifying')
+    expect(screen.getByTestId('set-up-choice-delete-note')).toHaveTextContent('Deleted accounts')
+    expect(screen.getByTestId('set-up-choice')).not.toHaveTextContent('stops every workflow version this person published from verifying')
   })
 
   it('sends ?revoke_set_up=true when checked', async () => {
@@ -434,6 +435,9 @@ describe('the standalone action', () => {
     await ready()
     await click('account-revoke-set-up-btn')
     expect(screen.getByTestId('revoke-set-up-overlay')).toHaveTextContent('every workflow version they published')
+    expect(screen.getByTestId('revoke-set-up-overlay')).toHaveTextContent(
+      'in every tenant, and every workflow version they published; the list below names only those in tenants you can see',
+    )
     expect(await screen.findByTestId('set-up-item')).toHaveTextContent('nightly-report')
     expect(writes(sent)).toHaveLength(0)
     await click('revoke-set-up-confirm-btn')
@@ -481,18 +485,22 @@ describe('an answer that does not confirm the revocation', () => {
     await waitFor(() => expect(screen.getByTestId('set-up-incomplete')).toBeInTheDocument())
     expect(screen.getByTestId('set-up-result-summary')).toHaveTextContent('The controller did not confirm the revocation.')
     expect(screen.getByTestId('set-up-result-summary')).not.toHaveTextContent('Revoked 0')
-    if (method === 'PUT') expect(screen.getByTestId('set-up-retry-btn')).toBeInTheDocument()
-    else expect(screen.queryByTestId('set-up-retry-btn')).toBeNull()
+    expect(screen.getByTestId('set-up-retry-btn')).toBeInTheDocument()
   })
 })
 
 describe('after a delete', () => {
-  it('offers no Retry for an incomplete revocation and says what happens to the triggers', async () => {
-    route({
-      answer: (m) =>
-        m === 'DELETE'
-          ? json(200, { data: { username: 'alice', deleted: true, revoked_set_up: [], revoke_failed: ['trg-2'], revoke_incomplete: true } })
-          : undefined,
+  it('retries an incomplete revocation through the deleted-account record and says what happens until then', async () => {
+    const sent = route({
+      answer: (m, url) => {
+        if (m === 'DELETE') {
+          return json(200, { data: { username: 'alice', deleted: true, revoked_set_up: [], revoke_failed: ['trg-2'], revoke_incomplete: true } })
+        }
+        if (m === 'POST' && url === '/api/v1/deleted-accounts/acc-1/revoke-set-up') {
+          return json(200, { data: { id: 'acc-1', username: 'alice', revoked_set_up: ['trg-2'], publications_revoked: true } })
+        }
+        return undefined
+      },
     })
     await ready()
     await click('account-delete-btn')
@@ -500,10 +508,16 @@ describe('after a delete', () => {
     await click('delete-confirm-btn')
     await waitFor(() => expect(screen.getByTestId('set-up-incomplete')).toBeInTheDocument())
     expect(screen.getByTestId('set-up-incomplete')).toHaveTextContent('trg-2 could not be revoked')
-    expect(screen.queryByTestId('set-up-retry-btn')).toBeNull()
     expect(screen.getByTestId('set-up-deleted-note')).toHaveTextContent(
-      'revoked keep running, except one outside the root tenant whose owner was root-bound (root-scope or in the root tenant): it is refused as owner_deleted fire after fire and stopped once it has been refused for at least five minutes. They can be claimed or deleted from the trigger list.',
+      'Until the revoke is retried, the triggers that were not revoked keep running, except one outside the root tenant whose owner was root-bound (root-scope or in the root tenant): it is refused as owner_deleted fire after fire and stopped once it has been refused for at least five minutes.',
     )
+    await click('set-up-retry-btn')
+    await waitFor(() => expect(screen.queryByTestId('set-up-incomplete')).toBeNull())
+    expect(screen.getByTestId('set-up-result-summary')).toHaveTextContent('alice: Revoked 1 schedule and trigger: trg-2.')
+    expect(writes(sent).map((w) => `${w.method} ${w.url}`)).toEqual([
+      'DELETE /api/v1/accounts/alice?revoke_set_up=true',
+      'POST /api/v1/deleted-accounts/acc-1/revoke-set-up',
+    ])
   })
 })
 

@@ -429,6 +429,9 @@ func TestAccountSetUp_RoutesAreServed(t *testing.T) {
 	}
 	assert.Equal(t, http.StatusUnauthorized, serve(http.MethodGet, "/api/v1/accounts/someone/set-up"))
 	assert.Equal(t, http.StatusUnauthorized, serve(http.MethodPost, "/api/v1/accounts/someone/revoke-set-up"))
+	assert.Equal(t, http.StatusUnauthorized, serve(http.MethodGet, "/api/v1/deleted-accounts"))
+	assert.Equal(t, http.StatusUnauthorized, serve(http.MethodGet, "/api/v1/deleted-accounts/some-id/set-up"))
+	assert.Equal(t, http.StatusUnauthorized, serve(http.MethodPost, "/api/v1/deleted-accounts/some-id/revoke-set-up"))
 	assert.Equal(t, http.StatusUnauthorized, serve(http.MethodGet, "/api/v1/accounts/someone"), "the account route still matches")
 	assert.NotEqual(t, http.StatusUnauthorized, serve(http.MethodGet, "/api/v1/accounts/someone/no-such-route"))
 }

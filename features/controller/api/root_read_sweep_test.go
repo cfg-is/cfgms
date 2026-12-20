@@ -129,6 +129,14 @@ func newRootReadSweepFixture(t *testing.T) *rootReadSweepFixture {
 		Username: "sweep-user-" + sweepMarker, TenantID: sweepClient, Permissions: []string{"steward:list"}})
 	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
 
+	// A deleted account of the client tenant.
+	rec = postAccount(t, server, testAdminPrincipal(), AccountRequest{
+		Username: "sweep-gone-" + sweepMarker, TenantID: sweepClient, Permissions: []string{"steward:list"}})
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	deletedID := testAccountID(t, server, "sweep-gone-"+sweepMarker)
+	rec = deleteAccount(t, server, testAdminPrincipal(), "sweep-gone-"+sweepMarker)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
 	// Command, push, batch job, upgrade, rollout and run.
 	commandStore := sm.GetCommandStore()
 	require.NotNil(t, commandStore)
@@ -212,7 +220,7 @@ func newRootReadSweepFixture(t *testing.T) *rootReadSweepFixture {
 		"platform": "linux", "arch": "amd64", "version": "v1.0.0",
 		"serial": clientCert.SerialNumber, "token": tok.Token, "name": clusterName,
 		"rollback_id": "rollback-unseeded", "exec_id": "exec-unseeded", "execution_id": "exec-unseeded",
-		"role_id": "role-sweep",
+		"role_id": "role-sweep", "deleted_id": deletedID,
 	}}
 }
 
@@ -240,6 +248,7 @@ var rootReadSweepRoutes = map[string]rootReadSweepRoute{
 	"/api/v1/cases/{id}":                                        {Vars: map[string]string{"id": "$case_id"}},
 	"/api/v1/cases/{id}/watch":                                  {Vars: map[string]string{"id": "$case_id"}},
 	"/api/v1/commands/{id}":                                     {Vars: map[string]string{"id": "cmd-" + sweepMarker}},
+	"/api/v1/deleted-accounts/{id}/set-up":                      {Vars: map[string]string{"id": "$deleted_id"}},
 	"/api/v1/config/push/{id}":                                  {Vars: map[string]string{"id": "push-" + sweepMarker}},
 	"/api/v1/jobs/{id}":                                         {Vars: map[string]string{"id": "job-" + sweepMarker}},
 	"/api/v1/runs/{run_id}":                                     {Vars: map[string]string{"run_id": "run-" + sweepMarker}},

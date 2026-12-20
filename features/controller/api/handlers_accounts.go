@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -445,8 +446,9 @@ const (
 
 // deletedAccountRecord is what the controller keeps of a deleted account (Epic #6490):
 // public data only, enough to show whether the person was root-bound (the fire-time
-// trigger check) and to verify what they signed (the registered WebAuthn public keys
-// and the revoked credential IDs). It holds no secret.
+// trigger check) and to verify what they signed (the registered WebAuthn public keys,
+// the revoked credential IDs and the bound certificates the software-authenticator
+// policy reads). It holds no secret.
 type deletedAccountRecord struct {
 	ID                         string               `json:"id"`
 	Username                   string               `json:"username"`
@@ -455,7 +457,12 @@ type deletedAccountRecord struct {
 	AllowSoftwareAuthenticator bool                 `json:"allow_software_authenticator,omitempty"`
 	Credentials                []WebAuthnCredential `json:"credentials,omitempty"`
 	RevokedCredentialIDs       [][]byte             `json:"revoked_credential_ids,omitempty"`
-	DeletedAt                  time.Time            `json:"deleted_at"`
+	// CertBindings are the account's bound admin certificates (public data: serial,
+	// fingerprint, label and times), kept so the software-authenticator policy decides a
+	// deleted root agent account as it decided the live one: a root-scope account with a
+	// bound certificate may not use a software credential (rootAgentRefusalReason).
+	CertBindings []CertBinding `json:"cert_bindings,omitempty"`
+	DeletedAt    time.Time     `json:"deleted_at"`
 }
 
 // errDeletedAccountInvalid: a stored deleted-account record that does not decode or is
@@ -487,14 +494,25 @@ func (s *Server) persistDeletedAccount(ctx context.Context, acct *account, by st
 	if acct.ID == "" {
 		return nil
 	}
-	raw, err := json.Marshal(deletedAccountRecord{ID: acct.ID, Username: acct.Username, TenantID: acct.TenantID,
+	req, err := deletedAccountSecretRequest(&deletedAccountRecord{ID: acct.ID, Username: acct.Username, TenantID: acct.TenantID,
 		RootScope: acct.RootScope, AllowSoftwareAuthenticator: acct.AllowSoftwareAuthenticator,
-		Credentials: acct.Credentials, RevokedCredentialIDs: acct.RevokedCredentialIDs, DeletedAt: time.Now().UTC()})
+		Credentials: acct.Credentials, RevokedCredentialIDs: acct.RevokedCredentialIDs, CertBindings: acct.CertBindings,
+		DeletedAt: time.Now().UTC()}, by)
 	if err != nil {
-		return fmt.Errorf("failed to encode deleted-account record: %w", err)
+		return err
 	}
-	return s.secretStore.StoreSecret(ctx, &secretsif.SecretRequest{
-		Key:         deletedAccountKeyPrefix + acct.ID,
+	return s.secretStore.StoreSecret(ctx, req)
+}
+
+// deletedAccountSecretRequest is the store request that writes rec as the
+// deleted-account record of rec.ID.
+func deletedAccountSecretRequest(rec *deletedAccountRecord, by string) (*secretsif.SecretRequest, error) {
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		return nil, fmt.Errorf("failed to encode deleted-account record: %w", err)
+	}
+	return &secretsif.SecretRequest{
+		Key:         deletedAccountKeyPrefix + rec.ID,
 		Value:       "", // public data only, in the metadata like an account record
 		TenantID:    deletedAccountStorageTenant,
 		CreatedBy:   by,
@@ -502,10 +520,10 @@ func (s *Server) persistDeletedAccount(ctx context.Context, acct *account, by st
 		Tags:        []string{deletedAccountSecretType},
 		Metadata: map[string]string{
 			secretsif.MetadataKeySecretType: deletedAccountSecretType,
-			"id":                            acct.ID,
+			"id":                            rec.ID,
 			"record":                        string(raw),
 		},
-	})
+	}, nil
 }
 
 // readDeletedAccountSecret reads the stored record deleted-account-<id> directly by its
@@ -523,9 +541,15 @@ func (s *Server) readDeletedAccountSecret(ctx context.Context, key string) (*sec
 // record of id: errDeletedAccountInvalid unless it is stored under key, is of the
 // deleted-account kind, names id in its metadata and its record, and is consistent.
 func decodeDeletedAccount(sec *secretsif.Secret, key, id string) (*deletedAccountRecord, error) {
+	return decodeDeletedAccountMetadata(sec.Key, sec.Metadata, key, id)
+}
+
+// decodeDeletedAccountMetadata is decodeDeletedAccount over a record's stored key and
+// metadata, as a read by key and a listing both return them.
+func decodeDeletedAccountMetadata(storedKey string, md map[string]string, key, id string) (*deletedAccountRecord, error) {
 	var rec deletedAccountRecord
-	if sec.Key != key || sec.Metadata[secretsif.MetadataKeySecretType] != deletedAccountSecretType ||
-		sec.Metadata["id"] != id || json.Unmarshal([]byte(sec.Metadata["record"]), &rec) != nil || !rec.consistent(id) {
+	if storedKey != key || md[secretsif.MetadataKeySecretType] != deletedAccountSecretType ||
+		md["id"] != id || json.Unmarshal([]byte(md["record"]), &rec) != nil || !rec.consistent(id) {
 		return nil, errDeletedAccountInvalid
 	}
 	return &rec, nil
@@ -537,9 +561,21 @@ func decodeDeletedAccount(sec *secretsif.Secret, key, id string) (*deletedAccoun
 // it does not decode, is not of the deleted-account kind, names another ID or key, or
 // is neither root-scope with no tenant nor of a real tenant). The account it returns is
 // a view of the record: its identity, tenant, root scope, software-authenticator flag
-// (so rootAgentSession decides it as it did the account) and credentials, disabled (a
-// deleted person never logs in) and with no permissions. A live account record wins
-// over it: callers read the account first.
+// and bound certificates (so the software-authenticator policy decides it as it did the
+// account) and credentials, disabled (a deleted person never logs in) and with no
+// permissions. A live account record wins over it: callers read the account first.
+// accountOrDeletedRecord reads the account with this id fresh and, when it is gone,
+// its deleted-account record (deletedAccountByID), so a person's publication or tapped
+// record keeps standing after the account is deleted until what they set up is
+// revoked. It returns nil when neither exists; a failed read of either is an error.
+func (s *Server) accountOrDeletedRecord(ctx context.Context, id string) (*account, error) {
+	acct, err := s.loadAccountByIDFresh(ctx, id)
+	if err != nil || acct != nil {
+		return acct, err
+	}
+	return s.deletedAccountByID(ctx, id)
+}
+
 func (s *Server) deletedAccountByID(ctx context.Context, id string) (*account, error) {
 	if s.secretStore == nil {
 		return nil, errAccountStoreUnavailable
@@ -563,7 +599,7 @@ func (s *Server) deletedAccountByID(ctx context.Context, id string) (*account, e
 	}
 	return &account{ID: rec.ID, Username: rec.Username, TenantID: rec.TenantID, RootScope: rec.RootScope,
 		AllowSoftwareAuthenticator: rec.AllowSoftwareAuthenticator, Credentials: rec.Credentials,
-		RevokedCredentialIDs: rec.RevokedCredentialIDs, Disabled: true, storedDisabled: true,
+		RevokedCredentialIDs: rec.RevokedCredentialIDs, CertBindings: rec.CertBindings, Disabled: true, storedDisabled: true,
 		LastDisabledAt: rec.DeletedAt}, nil
 }
 
@@ -640,7 +676,10 @@ func (s *Server) loadAccountFromStore(ctx context.Context, username, tenantHint 
 // (same seam as API keys — handlers_apikeys.go). WebAuthn credentials (public keys)
 // are serialized to JSON in the metadata.
 func (s *Server) persistAccount(ctx context.Context, acct *account, createdBy string) error {
-	return s.secretStore.StoreSecret(ctx, buildAccountSecretRequest(acct, createdBy))
+	if err := s.secretStore.StoreSecret(ctx, buildAccountSecretRequest(acct, createdBy)); err != nil {
+		return err
+	}
+	return s.narrowDeletedAccountRecord(ctx, acct, createdBy)
 }
 
 // persistAccountCAS writes acct through CompareAndSwapSecret, keyed on
@@ -648,9 +687,96 @@ func (s *Server) persistAccount(ctx context.Context, acct *account, createdBy st
 // race (ok=false) means a concurrent writer already modified this account; the
 // caller must treat that as a conflict, never retry with the stale in-memory value
 // (Issue #3775).
+//
+// Like persistAccount, a written account that is disabled also narrows its
+// deleted-account record when there is one (narrowDeletedAccountRecord); an error from
+// that comes back with ok=true: the account record was written.
 func (s *Server) persistAccountCAS(ctx context.Context, acct *account, createdBy string) (newVersion int, ok bool, err error) {
 	req := buildAccountSecretRequest(acct, createdBy)
-	return s.secretStore.CompareAndSwapSecret(ctx, accountStorageTenant(acct.TenantID)+"/"+req.Key, acct.Version, req)
+	newVersion, ok, err = s.secretStore.CompareAndSwapSecret(ctx, accountStorageTenant(acct.TenantID)+"/"+req.Key, acct.Version, req)
+	if err != nil || !ok {
+		return newVersion, ok, err
+	}
+	return newVersion, true, s.narrowDeletedAccountRecord(ctx, acct, createdBy)
+}
+
+// errDeletedAccountRecordContended: the deleted-account record kept changing while a
+// credential removal was being carried into it.
+var errDeletedAccountRecordContended = errors.New("deleted-account record was concurrently modified")
+
+// narrowDeletedAccountRecord carries a credential removal on acct, just written, into
+// acct's deleted-account record when there is one: the record keeps only the
+// credentials acct still holds and every credential ID acct records as revoked. Only a
+// disabled account can have a record that matters (a delete disables the account first,
+// and a record left by a failed delete is read only once the account is gone), so it
+// does nothing for an enabled account. Without it a passkey revoked (or reset away)
+// between the delete's record write and its removal of the account record would stay
+// in the record, and what it signed would verify again after the delete. A record that
+// is not valid is left as it is (every reader already refuses it); a store failure is
+// returned, so the write that removed the credential is answered as failed and can be
+// retried.
+func (s *Server) narrowDeletedAccountRecord(ctx context.Context, acct *account, by string) error {
+	if acct == nil || !acct.Disabled || acct.ID == "" {
+		return nil
+	}
+	for attempt := 0; attempt < 3; attempt++ {
+		if done, err := s.narrowDeletedAccountRecordOnce(ctx, acct, by); done || err != nil {
+			return err
+		}
+	}
+	return errDeletedAccountRecordContended
+}
+
+// narrowDeletedAccountRecordOnce is one read-narrow-swap attempt of
+// narrowDeletedAccountRecord: done is false only when the swap lost to a concurrent
+// write of the record.
+func (s *Server) narrowDeletedAccountRecordOnce(ctx context.Context, acct *account, by string) (bool, error) {
+	key := deletedAccountKeyPrefix + acct.ID
+	sec, readErr := s.readDeletedAccountSecret(ctx, key)
+	switch {
+	case errors.Is(readErr, secretsif.ErrSecretNotFound), readErr == nil && sec == nil:
+		return true, nil
+	case readErr != nil:
+		return true, fmt.Errorf("failed to read deleted-account record: %w", readErr)
+	}
+	rec, decodeErr := decodeDeletedAccount(sec, key, acct.ID)
+	if decodeErr != nil || !rec.narrowTo(acct) {
+		return true, nil
+	}
+	req, encErr := deletedAccountSecretRequest(rec, by)
+	if encErr != nil {
+		return true, encErr
+	}
+	_, ok, casErr := s.secretStore.CompareAndSwapSecret(ctx, keyRecordRef(deletedAccountStorageTenant, key), sec.Version, req)
+	if casErr != nil {
+		return true, fmt.Errorf("failed to update deleted-account record: %w", casErr)
+	}
+	return ok, nil
+}
+
+// narrowTo drops from rec every credential live no longer holds and adds every
+// credential ID live records as revoked, reporting whether rec changed.
+func (rec *deletedAccountRecord) narrowTo(live *account) bool {
+	held := make(map[string]bool, len(live.Credentials))
+	for i := range live.Credentials {
+		held[string(live.Credentials[i].ID)] = true
+	}
+	kept := make([]WebAuthnCredential, 0, len(rec.Credentials))
+	for i := range rec.Credentials {
+		if held[string(rec.Credentials[i].ID)] {
+			kept = append(kept, rec.Credentials[i])
+		}
+	}
+	changed := len(kept) != len(rec.Credentials)
+	rec.Credentials = kept
+	known := (&account{RevokedCredentialIDs: rec.RevokedCredentialIDs})
+	for _, id := range live.RevokedCredentialIDs {
+		if !known.credentialIDRevoked(id) {
+			rec.RevokedCredentialIDs = append(rec.RevokedCredentialIDs, id)
+			changed = true
+		}
+	}
+	return changed
 }
 
 // decodeMetadataJSON restores a JSON-encoded account field from record metadata.
@@ -1548,31 +1674,16 @@ func (s *Server) handleListAccounts(w http.ResponseWriter, r *http.Request) {
 
 	accounts := make([]AccountInfo, 0, len(metas))
 	for _, meta := range metas {
-		// Issue #3137: enforce tenant-subtree scope. Skip accounts outside the
-		// caller's subtree. Unscoped admins (callerTenant == "") see everything.
-		if callerTenant != "" { //architecture:allow-root-scope -- tenant-scoped subtree filter; a boundary-subject root caller is decided by readScope below
-			if !subtree.Contains(meta.TenantID) {
-				continue
-			}
+		rootScope := meta.Metadata["root_scope"] == "true"
+		tenantID, listed := s.listedAccountTenant(r.Context(), callerTenant, subtree, readScope, meta.TenantID, rootScope)
+		if !listed {
+			continue
 		}
-
 		createdAt := meta.CreatedAt
 		if ts, ok := meta.Metadata["created_at"]; ok {
 			if t, parseErr := time.Parse(time.RFC3339, ts); parseErr == nil {
 				createdAt = t
 			}
-		}
-		// Issue #2919: root-scoped accounts are stored under the system sentinel;
-		// a root account belongs to the deployment's root tenant (Issue #4665).
-		rootScope := meta.Metadata["root_scope"] == "true"
-		tenantID := meta.TenantID
-		if rootScope {
-			tenantID = s.rootTenantID(r.Context())
-		}
-		// A root-scope account belongs to the root tenant, so it stays listed; a
-		// client tenant's account needs a crossing for a boundary-subject root caller.
-		if readScope.Skips(tenantID) {
-			continue
 		}
 		hasOutstandingLink := outstandingLinkInMetadata(meta.Metadata)
 
@@ -1594,6 +1705,30 @@ func (s *Server) handleListAccounts(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.writeSuccessResponse(w, accounts)
+}
+
+// listedAccountTenant decides whether an account list shows a record of an account
+// stored under storageTenant (root-scope when rootScope) to the caller, and the tenant
+// it is listed under. It is the one list rule of the account list and the
+// deleted-account list. Issue #3137: an account outside the caller's subtree is not
+// listed; an unscoped admin (callerTenant == "") sees every tenant. Issue #2919: a
+// root-scope account is stored under the system sentinel, which no tenant subtree holds,
+// and belongs to the deployment's root tenant (Issue #4665), so it stays listed for a
+// root caller; a client tenant's account needs a crossing for a boundary-subject root
+// caller (readScope).
+func (s *Server) listedAccountTenant(ctx context.Context, callerTenant string, subtree tenantSubtreeSet,
+	readScope *tenantReadScope, storageTenant string, rootScope bool) (string, bool) {
+	if callerTenant != "" && !subtree.Contains(storageTenant) { //architecture:allow-root-scope -- tenant-scoped subtree filter; a boundary-subject root caller is decided by readScope below
+		return "", false
+	}
+	tenantID := storageTenant
+	if rootScope {
+		tenantID = s.rootTenantID(ctx)
+	}
+	if readScope.Skips(tenantID) {
+		return "", false
+	}
+	return tenantID, true
 }
 
 // outstandingLinkInMetadata reports whether stored account metadata holds an
@@ -1759,20 +1894,33 @@ func (s *Server) accountForRead(w http.ResponseWriter, r *http.Request, route st
 		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to look up account", "STORE_ERROR")
 		return nil, false
 	}
-	notFound := func() { s.writeErrorResponse(w, http.StatusNotFound, "Account not found", "ACCOUNT_NOT_FOUND") }
 	if acct == nil {
-		notFound()
+		s.writeAccountNotFound(w)
 		return nil, false
 	}
+	return acct, s.accountReadable(w, r, acct, route)
+}
+
+// writeAccountNotFound writes the one 404 every account route answers for an account
+// that does not exist and for one outside the caller's scope alike.
+func (s *Server) writeAccountNotFound(w http.ResponseWriter) {
+	s.writeErrorResponse(w, http.StatusNotFound, "Account not found", "ACCOUNT_NOT_FOUND")
+}
+
+// accountReadable enforces the caller's read scope on acct for route (accountForRead's
+// rule, shared with the deleted-account routes): it writes the refusal and returns false
+// when the account may not be read.
+func (s *Server) accountReadable(w http.ResponseWriter, r *http.Request, acct *account, route string) bool {
+	notFound := func() { s.writeAccountNotFound(w) }
 	callerTenant := callerTenantFilter(r.Context())
 	if !s.authorizeCrossingRead(w, r, s.accountPrincipalTenant(r.Context(), acct), route, notFound) {
-		return nil, false
+		return false
 	}
 	if !s.isWithinTenantScope(r.Context(), callerTenant, acct.TenantID) { //architecture:allow-root-scope -- tenant-scoped subtree check; a boundary-subject root caller is decided by authorizeCrossingRead above
 		notFound()
-		return nil, false
+		return false
 	}
-	return acct, true
+	return true
 }
 
 // accountInCallerScope loads the account named by username for a mutation and enforces
@@ -1791,17 +1939,25 @@ func (s *Server) accountInCallerScope(w http.ResponseWriter, r *http.Request, us
 		return nil, false
 	}
 	if acct == nil {
-		s.writeErrorResponse(w, http.StatusNotFound, "Account not found", "ACCOUNT_NOT_FOUND")
+		s.writeAccountNotFound(w)
 		return nil, false
 	}
+	return acct, s.accountChangeAllowed(w, r, acct, route)
+}
+
+// accountChangeAllowed enforces the caller's tenant-subtree scope on acct for a change
+// on route (accountInCallerScope's rule, shared with the deleted-account routes): it
+// writes the refusal (the crossing challenge or the account 404) and returns false when
+// the account may not be changed.
+func (s *Server) accountChangeAllowed(w http.ResponseWriter, r *http.Request, acct *account, route string) bool {
 	scope, _ := r.Context().Value(ctxkeys.TenantScopeKey).(ctxkeys.TenantScope)
 	if access := s.tenantAccessForScope(r.Context(), scope, acct.TenantID, route); access != tenantAuthAllowed {
 		if !s.writeTenantCrossingIfNeeded(w, access, acct.TenantID) {
-			s.writeErrorResponse(w, http.StatusNotFound, "Account not found", "ACCOUNT_NOT_FOUND")
+			s.writeAccountNotFound(w)
 		}
-		return nil, false
+		return false
 	}
-	return acct, true
+	return true
 }
 
 // handleUpdateAccount handles PUT /api/v1/accounts/{username} (Issue #3126, Tier-3).
@@ -2191,9 +2347,9 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 	// With the revoke choice, the person's set-up revocation record is stored now, right
 	// after the disable: a later step failing leaves the account undeleted and its
 	// triggers running, but the person's publications revoked. Every error from here says
-	// so (offboardingError). When it cannot be stored the delete stops: the revocation the
-	// administrator asked for would be incomplete, and the standalone route cannot reach a
-	// deleted account to complete it.
+	// so (offboardingError). When it cannot be stored the delete stops: a delete that asked
+	// for the revocation never completes without it (a deleted signer's publications keep
+	// verifying until POST /deleted-accounts/{id}/revoke-set-up revokes them).
 	setUpRev := s.storeSetUpRevocationIf(r.Context(), revokeSetUpRequested(r), acct.ID, actingPrincipalID)
 	fail := func(status int, message, code string) {
 		s.offboardingError(w, r, acct, username, actingPrincipalID, setUpRev, status, message, code)
@@ -2372,12 +2528,25 @@ func (s *Server) revokeOffboardedSessions(ctx context.Context, username, account
 // removeOffboardedAccount is step 5 of the offboarding cascade: it writes the
 // deleted-account record (persistDeletedAccount), then removes the account record. The
 // deleted-account record is written first so no reader ever sees the account gone
-// without it (the fire-time trigger check decides a deleted owner on it). When either
-// write fails it logs the failure and returns false (the caller answers 500
-// ACCOUNT_DELETE_FAILED): the account record stays (disabled), so the account is not
-// deleted and no trigger it set up is revoked; a retry completes the delete. A
-// deleted-account record left by a failed removal is harmless: the live account record
-// wins on every read.
+// without it (the fire-time trigger check decides a deleted owner on it).
+//
+// The record is built from the account as stored now, never from the copy taken at the
+// disable: a passkey revoked on the live record during steps 2-4 must not come back in
+// the record a deleted signer's publications are verified on. After the record write the
+// stored account is rewritten unchanged at the version it was read at (a fence): a lost
+// swap means the account changed after the read, and the read, the record and the fence
+// run again on the new version, at most maxDeletedRecordAttempts times. The store offers
+// no conditional delete, so the removal follows the fence; a change landing between the
+// two is the one it does not see.
+//
+// When the account is no longer the disabled account being deleted (a different ID, no
+// longer disabled, or a certificate bound since step 2 that was not revoked), when it
+// keeps changing, or when a write fails, it logs the failure and returns false (the
+// caller answers 500 ACCOUNT_DELETE_FAILED): the account record stays (disabled), so the
+// account is not deleted and no trigger it set up is revoked; a retry completes the
+// delete. A deleted-account record left by a failed removal is ignored while the live
+// account record exists: the live record wins on every read, the deleted-account list
+// leaves it out and the deleted-account routes answer 404.
 func (s *Server) removeOffboardedAccount(ctx context.Context, acct *account, actingPrincipalID string) bool {
 	fail := func(msg string, err error) bool {
 		s.logger.Error(msg,
@@ -2385,17 +2554,84 @@ func (s *Server) removeOffboardedAccount(ctx context.Context, acct *account, act
 			"error", logging.SanitizeLogValue(err.Error()))
 		return false
 	}
-	if err := s.persistDeletedAccount(ctx, acct, actingPrincipalID); err != nil {
-		return fail("Failed to record the deleted account; account is disabled but not deleted — retry to complete", err)
+	const maxDeletedRecordAttempts = 3
+	for attempt := 0; attempt < maxDeletedRecordAttempts; attempt++ {
+		fresh, readErr := s.loadAccountFromStore(ctx, acct.Username, accountStorageTenant(acct.TenantID))
+		if readErr != nil {
+			return fail("Failed to re-read the account before recording its deletion; account is disabled but not deleted — retry to complete", readErr)
+		}
+		if fresh == nil {
+			return s.offboardedByAnotherDelete(ctx, acct)
+		}
+		if changeErr := offboardedAccountUnchanged(acct, fresh); changeErr != nil {
+			return fail("Account changed during offboarding; account is not deleted — retry to complete", changeErr)
+		}
+		if writeErr := s.persistDeletedAccount(ctx, fresh, actingPrincipalID); writeErr != nil {
+			return fail("Failed to record the deleted account; account is disabled but not deleted — retry to complete", writeErr)
+		}
+		_, unchanged, fenceErr := s.persistAccountCAS(ctx, fresh, actingPrincipalID)
+		if fenceErr != nil {
+			return fail("Failed to confirm the account before deleting it; account is disabled but not deleted — retry to complete", fenceErr)
+		}
+		if !unchanged {
+			continue
+		}
+		s.mu.Lock()
+		delete(s.accounts, acct.Username)
+		s.mu.Unlock()
+		storeKey := fmt.Sprintf("%s/%s", accountStorageTenant(acct.TenantID), accountStoreKey(acct.Username))
+		if delErr := s.secretStore.DeleteSecret(ctx, storeKey); delErr != nil {
+			return fail("Failed to delete account from secret store; account is disabled but not deleted — retry to complete", delErr)
+		}
+		return true
+	}
+	return fail("Account kept changing during offboarding; account is disabled but not deleted — retry to complete",
+		errAccountChangedDuringOffboarding)
+}
+
+// offboardedByAnotherDelete decides step 5 when the account record is already gone: a
+// concurrent delete of the same account completed it when the deleted-account record of
+// acct.ID is there and valid, and this delete is then done too (true). With no such
+// record, or one that cannot be read, the account was not deleted by this cascade and it
+// fails (false).
+func (s *Server) offboardedByAnotherDelete(ctx context.Context, acct *account) bool {
+	deleted, err := s.deletedAccountByID(ctx, acct.ID)
+	if err == nil && deleted == nil {
+		err = errAccountChangedDuringOffboarding
+	}
+	if err != nil {
+		s.logger.Error("Account record gone during offboarding with no deleted-account record; not deleted by this request",
+			"username", logging.SanitizeLogValue(acct.Username),
+			"error", logging.SanitizeLogValue(err.Error()))
+		return false
 	}
 	s.mu.Lock()
 	delete(s.accounts, acct.Username)
 	s.mu.Unlock()
-	storeKey := fmt.Sprintf("%s/%s", accountStorageTenant(acct.TenantID), accountStoreKey(acct.Username))
-	if err := s.secretStore.DeleteSecret(ctx, storeKey); err != nil {
-		return fail("Failed to delete account from secret store; account is disabled but not deleted — retry to complete", err)
-	}
 	return true
+}
+
+// errAccountChangedDuringOffboarding: the stored account is no longer the disabled
+// account the offboarding cascade revoked the certificates and sessions of.
+var errAccountChangedDuringOffboarding = errors.New("account changed during offboarding")
+
+// offboardedAccountUnchanged reports whether fresh, the account as stored now, is still
+// the account the cascade disabled as acct: the same ID, still disabled, and holding no
+// certificate binding step 2 did not revoke.
+func offboardedAccountUnchanged(acct, fresh *account) error {
+	if fresh == nil || fresh.ID != acct.ID || !fresh.Disabled {
+		return errAccountChangedDuringOffboarding
+	}
+	revoked := make(map[string]bool, len(acct.CertBindings))
+	for _, b := range acct.CertBindings {
+		revoked[b.Serial] = true
+	}
+	for _, b := range fresh.CertBindings {
+		if !revoked[b.Serial] {
+			return errAccountChangedDuringOffboarding
+		}
+	}
+	return nil
 }
 
 // revokeOffboardedCertBindings is step 2 of the offboarding cascade: it revokes every
@@ -2818,15 +3054,31 @@ func (s *Server) handleRevokeAccountSetUp(w http.ResponseWriter, r *http.Request
 // an unknown account and one outside the caller's scope answer the same 404.
 func (s *Server) handleGetAccountSetUp(w http.ResponseWriter, r *http.Request) {
 	const route = "GET /api/v1/accounts/{username}/set-up"
-	principal, _ := r.Context().Value(principalContextKey).(*Principal)
-	if !s.hasPermission(principal, "account:get") {
-		s.writeErrorResponse(w, http.StatusForbidden, "Insufficient permissions", "INSUFFICIENT_PERMISSIONS")
+	if !s.callerHoldsAccountGet(w, r) {
 		return
 	}
 	acct, ok := s.accountForRead(w, r, route)
 	if !ok {
 		return
 	}
+	s.writeAccountSetUp(w, r, acct, route)
+}
+
+// callerHoldsAccountGet reports whether the caller holds account:get, the second
+// permission of the set-up lists (their gate is trigger:manage), and writes the 403
+// when it does not.
+func (s *Server) callerHoldsAccountGet(w http.ResponseWriter, r *http.Request) bool {
+	principal, _ := r.Context().Value(principalContextKey).(*Principal)
+	if !s.hasPermission(principal, "account:get") {
+		s.writeErrorResponse(w, http.StatusForbidden, "Insufficient permissions", "INSUFFICIENT_PERMISSIONS")
+		return false
+	}
+	return true
+}
+
+// writeAccountSetUp writes the triggers and schedules acct owns, read from the durable
+// store, cut to the tenants the caller may see on route.
+func (s *Server) writeAccountSetUp(w http.ResponseWriter, r *http.Request, acct *account, route string) {
 	setUp := s.ownerSetUp()
 	if setUp == nil {
 		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Triggers are not available", "SERVICE_UNAVAILABLE")
@@ -2856,4 +3108,230 @@ func (s *Server) visibleSetUp(ctx context.Context, owned []*trigger.Trigger, rou
 		out = append(out, item)
 	}
 	return out
+}
+
+// The deleted accounts (Epic #6490). A deleted person's triggers keep running and their
+// workflow publications keep verifying until an administrator revokes what they set up,
+// so that revocation stays possible after the delete: GET /deleted-accounts lists the
+// deleted-account records in the caller's scope, POST /deleted-accounts/{id}/revoke-set-up
+// revokes what the person set up and GET /deleted-accounts/{id}/set-up lists what that
+// would stop. The routes live under their own prefix, never under /accounts: "deleted"
+// is a valid username. Each route decides the caller's scope on a record as the account
+// routes decide it for a live account in the record's tenant, and an unknown ID and one
+// outside the caller's scope answer the same 404.
+
+// DeletedAccountInfo is one deleted-account record as GET /deleted-accounts lists it:
+// public data only. TenantID is the deployment's root tenant for a root-scope account,
+// as in the account list.
+type DeletedAccountInfo struct {
+	ID        string    `json:"id"`
+	Username  string    `json:"username"`
+	TenantID  string    `json:"tenant_id"`
+	RootScope bool      `json:"root_scope"`
+	DeletedAt time.Time `json:"deleted_at"`
+}
+
+// DeletedAccountList is GET /deleted-accounts: the records in the caller's scope, most
+// recently deleted first, and how many stored records did not decode (Skipped). A record
+// that does not decode is counted, never named: its tenant cannot be known, so the count
+// is given to an unrestricted root caller only and is 0 for every other caller.
+type DeletedAccountList struct {
+	DeletedAccounts []DeletedAccountInfo `json:"deleted_accounts"`
+	Skipped         int                  `json:"skipped"`
+}
+
+// handleListDeletedAccounts handles GET /api/v1/deleted-accounts behind account:list: it
+// reads every deleted-account record of the system storage tenant and lists the ones the
+// account list would show for a live account in the record's tenant (listedAccountTenant),
+// most recently deleted first. A record whose live account still exists (a delete that
+// did not complete) is not listed. A record that does not decode is never named; only an
+// unrestricted root caller is told how many were skipped (0 for every other caller).
+func (s *Server) handleListDeletedAccounts(w http.ResponseWriter, r *http.Request) {
+	const route = "GET /api/v1/deleted-accounts"
+	if s.secretStore == nil {
+		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Secret store not available", "SERVICE_UNAVAILABLE")
+		return
+	}
+	recs, skipped, err := s.storedDeletedAccounts(r.Context())
+	if err != nil {
+		s.logger.Error("Failed to list deleted accounts", "error", logging.SanitizeLogValue(err.Error()))
+		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to list deleted accounts", "STORE_ERROR")
+		return
+	}
+	callerTenant := callerTenantFilter(r.Context())
+	subtree := s.tenantSubtreeIDs(r.Context(), callerTenant)
+	readScope := s.tenantReadScope(r, route)
+	defer readScope.LogSummary()
+	out := DeletedAccountList{DeletedAccounts: []DeletedAccountInfo{}}
+	for _, rec := range recs {
+		tenantID, listed := s.listedAccountTenant(r.Context(), callerTenant, subtree, readScope,
+			accountStorageTenant(rec.TenantID), rec.RootScope)
+		if listed {
+			out.DeletedAccounts = append(out.DeletedAccounts, DeletedAccountInfo{ID: rec.ID, Username: rec.Username,
+				TenantID: tenantID, RootScope: rec.RootScope, DeletedAt: rec.DeletedAt})
+		}
+	}
+	if skipped > 0 {
+		s.logger.Warn("Deleted-account records that do not decode were skipped", "count", skipped)
+	}
+	// An undecodable record names no tenant, so only a caller of the whole deployment is
+	// told how many there are.
+	if callerTenant == "" { //architecture:allow-root-scope -- the skipped count is for unrestricted root callers only
+		out.Skipped = skipped
+	}
+	sort.SliceStable(out.DeletedAccounts, func(i, j int) bool {
+		return out.DeletedAccounts[i].DeletedAt.After(out.DeletedAccounts[j].DeletedAt)
+	})
+	s.writeSuccessResponse(w, out)
+}
+
+// storedDeletedAccounts reads every deleted-account record of the system storage tenant:
+// the valid records of accounts that are deleted (a record whose live account record
+// still exists, left by a delete that did not complete, is left out) and how many stored
+// records do not decode.
+func (s *Server) storedDeletedAccounts(ctx context.Context) ([]*deletedAccountRecord, int, error) {
+	metas, err := s.secretStore.ListSecrets(ctx, &secretsif.SecretFilter{
+		TenantID: deletedAccountStorageTenant,
+		Metadata: map[string]string{secretsif.MetadataKeySecretType: deletedAccountSecretType},
+	})
+	if err != nil {
+		return nil, 0, fmt.Errorf("failed to list deleted accounts: %w", err)
+	}
+	live, err := s.liveAccountIDs(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	var recs []*deletedAccountRecord
+	skipped := 0
+	for _, meta := range metas {
+		id := meta.Metadata["id"]
+		rec, decodeErr := decodeDeletedAccountMetadata(meta.Key, meta.Metadata, deletedAccountKeyPrefix+id, id)
+		switch {
+		case decodeErr != nil || meta.TenantID != deletedAccountStorageTenant:
+			skipped++
+		case !live[rec.ID]:
+			recs = append(recs, rec)
+		}
+	}
+	return recs, skipped, nil
+}
+
+// liveAccountIDs is the set of the IDs of every live account record, in every tenant.
+func (s *Server) liveAccountIDs(ctx context.Context) (map[string]bool, error) {
+	metas, err := s.secretStore.ListSecrets(ctx, &secretsif.SecretFilter{
+		Tags:     []string{"account"},
+		Metadata: map[string]string{secretsif.MetadataKeySecretType: accountSecretType},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to list accounts: %w", err)
+	}
+	ids := make(map[string]bool, len(metas))
+	for _, m := range metas {
+		if id := m.Metadata["id"]; id != "" {
+			ids[id] = true
+		}
+	}
+	return ids, nil
+}
+
+// deletedAccountForRoute loads the deleted account the request's {id} names and enforces
+// the caller's scope on it: the change rule (accountChangeAllowed) when change, else the
+// read rule (accountReadable). An ID that cannot be an account ID, an unknown ID, a
+// record that is not valid and an ID outside the caller's scope all answer the account
+// 404; a store failure answers 500. A live account record with the ID (its removal
+// failed after the record was written) means the account is not deleted: the scope is
+// decided on the live account and a caller who may reach it gets 404
+// ACCOUNT_NOT_DELETED, pointing at the account routes. It writes the refusal and returns
+// false when the route may not go on.
+func (s *Server) deletedAccountForRoute(w http.ResponseWriter, r *http.Request, route string, change bool) (*account, bool) {
+	id := mux.Vars(r)["id"]
+	if !setUpRevocationAccountID.MatchString(id) {
+		s.writeAccountNotFound(w)
+		return nil, false
+	}
+	deleted, readErr := s.deletedAccountByID(r.Context(), id)
+	switch {
+	case errors.Is(readErr, errDeletedAccountInvalid):
+		s.logger.Warn("A deleted-account record is not valid", "route", logging.SanitizeLogValue(route),
+			"account", logging.RedactedID(id))
+		s.writeAccountNotFound(w)
+		return nil, false
+	case readErr != nil:
+		s.logger.Error("Failed to look up a deleted account", "route", logging.SanitizeLogValue(route),
+			"error", logging.SanitizeLogValue(readErr.Error()))
+		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to look up account", "STORE_ERROR")
+		return nil, false
+	case deleted == nil:
+		s.writeAccountNotFound(w)
+		return nil, false
+	}
+	// A record left by a delete that did not complete: the live account wins. The caller
+	// is answered on the live account's scope (the plain 404 when it is out of it), and
+	// one who may reach it is pointed at the account routes: nothing here acts on an
+	// account that is not deleted.
+	live, liveErr := s.loadAccountByIDFresh(r.Context(), id)
+	if liveErr != nil {
+		s.logger.Error("Failed to look up the live account of a deleted-account record", "route", logging.SanitizeLogValue(route),
+			"error", logging.SanitizeLogValue(liveErr.Error()))
+		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to look up account", "STORE_ERROR")
+		return nil, false
+	}
+	target := deleted
+	if live != nil {
+		target = live
+	}
+	allowed := s.accountReadable
+	if change {
+		allowed = s.accountChangeAllowed
+	}
+	if !allowed(w, r, target, route) {
+		return nil, false
+	}
+	if live != nil {
+		s.writeErrorResponse(w, http.StatusNotFound,
+			"The account is not deleted; use /api/v1/accounts/{username}", "ACCOUNT_NOT_DELETED")
+		return nil, false
+	}
+	return deleted, true
+}
+
+// handleRevokeDeletedAccountSetUp handles POST /api/v1/deleted-accounts/{id}/revoke-set-up:
+// POST /accounts/{username}/revoke-set-up for a deleted person, with its gate
+// (account:update) and assurance. It stores the person's set-up revocation record, which
+// revokes every workflow publication they signed before it, revokes the triggers and
+// schedules they own, audits account.set_up_revoked (deleted: true) under the record's
+// tenant and answers the same revocation report.
+func (s *Server) handleRevokeDeletedAccountSetUp(w http.ResponseWriter, r *http.Request) {
+	const route = "POST /api/v1/deleted-accounts/{id}/revoke-set-up"
+	acct, ok := s.deletedAccountForRoute(w, r, route, true)
+	if !ok {
+		return
+	}
+	principal, ok := s.requireActingPrincipal(w, r)
+	if !ok {
+		return
+	}
+	rev := s.revokeSetUpIf(r.Context(), true, acct.ID, principal.ID, route)
+	details := rev.auditDetails(map[string]interface{}{"deleted": true, "account_id": acct.ID})
+	s.emitAccountAuditResult(r.Context(), "account.set_up_revoked", acct.TenantID, principal.ID, acct.Username, rev.auditResult(), details)
+	s.writeSuccessResponse(w, struct {
+		ID       string `json:"id"`
+		Username string `json:"username"`
+		SetUpRevocation
+	}{ID: acct.ID, Username: acct.Username, SetUpRevocation: rev})
+}
+
+// handleGetDeletedAccountSetUp handles GET /api/v1/deleted-accounts/{id}/set-up: GET
+// /accounts/{username}/set-up for a deleted person, with its gate (trigger:manage and
+// account:get) and the account read scope.
+func (s *Server) handleGetDeletedAccountSetUp(w http.ResponseWriter, r *http.Request) {
+	const route = "GET /api/v1/deleted-accounts/{id}/set-up"
+	if !s.callerHoldsAccountGet(w, r) {
+		return
+	}
+	acct, ok := s.deletedAccountForRoute(w, r, route, false)
+	if !ok {
+		return
+	}
+	s.writeAccountSetUp(w, r, acct, route)
 }

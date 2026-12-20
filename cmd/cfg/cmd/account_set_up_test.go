@@ -32,6 +32,22 @@ type setUpServer struct {
 	deleteNoContent bool
 	setUpStatus     int
 	setUp           []map[string]any
+	// deletedList answers GET /deleted-accounts; revokeStatus, when set, answers POST
+	// .../revoke-set-up with that status and an error body.
+	deletedList  map[string]any
+	revokeStatus int
+	// errorCode, when set, is the code of the error body setUpStatus and revokeStatus
+	// answer with.
+	errorCode string
+}
+
+// errorBody is the error body s answers a set status with: errorCode, else fallback.
+func (s *setUpServer) errorBody(fallback string) []byte {
+	code := s.errorCode
+	if code == "" {
+		code = fallback
+	}
+	return []byte(`{"error":{"code":"` + code + `","message":"refused"}}`)
 }
 
 func newSetUpServer(t *testing.T, s *setUpServer) *setUpServer {
@@ -58,7 +74,7 @@ func newSetUpServer(t *testing.T, s *setUpServer) *setUpServer {
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/set-up"):
 			if s.setUpStatus != 0 {
 				w.WriteHeader(s.setUpStatus)
-				_, _ = w.Write([]byte(`{"error":{"code":"STORE_ERROR","message":"boom"}}`))
+				_, _ = w.Write(s.errorBody("STORE_ERROR"))
 				return
 			}
 			items := s.setUp
@@ -66,6 +82,11 @@ func newSetUpServer(t *testing.T, s *setUpServer) *setUpServer {
 				items = []map[string]any{}
 			}
 			writeEnvelope(w, map[string]any{"username": "alice", "set_up": items})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/deleted-accounts":
+			writeEnvelope(w, s.deletedList)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/revoke-set-up") && s.revokeStatus != 0:
+			w.WriteHeader(s.revokeStatus)
+			_, _ = w.Write(s.errorBody("ACCOUNT_NOT_FOUND"))
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/revoke-set-up"):
 			out := map[string]any{"username": "alice"}
 			for k, v := range rev {
@@ -117,7 +138,8 @@ func runSetUp(t *testing.T, stdin string, args ...string) (string, string, error
 	rootCmd.SetIn(strings.NewReader(stdin))
 	rootCmd.SetArgs(append([]string{"account"}, args...))
 	t.Cleanup(func() { rootCmd.SetOut(nil); rootCmd.SetErr(nil); rootCmd.SetIn(nil); rootCmd.SetArgs(nil) })
-	for _, c := range []*cobra.Command{accountUpdateCmd, accountDeleteCmd, accountSetUpCmd, accountRevokeSetUpCmd} {
+	for _, c := range []*cobra.Command{accountUpdateCmd, accountDeleteCmd, accountSetUpCmd, accountRevokeSetUpCmd,
+		accountDeletedListCmd, accountDeletedSetUpCmd, accountDeletedRevokeSetUpCmd} {
 		c.Flags().VisitAll(func(f *pflag.Flag) {
 			if sv, ok := f.Value.(pflag.SliceValue); ok {
 				_ = sv.Replace(nil)
@@ -240,7 +262,7 @@ func TestAccountDelete_RevokeSetUpFlag(t *testing.T) {
 		assert.Contains(t, errOut, "those triggers keep running")
 		assert.Contains(t, errOut, "root-bound (root-scope or in the root tenant): it is refused as owner_deleted")
 		assert.Contains(t, errOut, "fire after fire and stopped once it has been refused for at least five minutes")
-		assert.Contains(t, errOut, "cfg workflow trigger claim|delete")
+		assert.Contains(t, errOut, "retry with 'cfg account deleted revoke-set-up <id>'")
 	})
 	t.Run("204 without a body is not confirmed", func(t *testing.T) {
 		s := newSetUpServer(t, &setUpServer{deleteNoContent: true})
@@ -356,7 +378,8 @@ func TestAccountRevokeSetUp(t *testing.T) {
 	})
 	t.Run("help says the default and the exit status", func(t *testing.T) {
 		assert.Contains(t, accountRevokeSetUpCmd.Long, "keep running under them")
-		assert.Contains(t, accountRevokeSetUpCmd.Long, "every\nworkflow version the account published")
+		assert.Contains(t, accountRevokeSetUpCmd.Long, "every workflow version the account published")
+		assert.Contains(t, accountRevokeSetUpCmd.Long, "in every tenant (the response names\nonly those in tenants you can see)")
 		assert.Contains(t, accountRevokeSetUpCmd.Short, "workflow publications")
 		assert.Contains(t, accountRevokeSetUpCmd.Long, "Exit status is non-zero")
 	})

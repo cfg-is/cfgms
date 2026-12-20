@@ -297,10 +297,11 @@ func signWithKey(t *testing.T, key *ecdsa.PrivateKey, f *publishFixture, vw *wor
 }
 
 // TestWorkflowPublish_DeniedAfterSignerLosesCredentialOrAccount: a publication stops
-// verifying when its passkey is removed from the signer, when the signer account is
-// deleted (with or without its deleted-account record, and with the delete's revoke
-// choice), and when what the signer set up is revoked. The signer being disabled or
-// losing workflow:publish does not stop it (TestPublication_SignerAccessChangeKeepsVerifying).
+// verifying when its passkey is removed from the signer, when the controller holds no
+// record of the signer account (neither the account nor its deleted-account record),
+// and when what the signer set up is revoked, also with the delete. The signer being
+// disabled, losing workflow:publish or being deleted does not stop it
+// (TestPublication_SignerAccessChangeKeepsVerifying, TestPublication_DeletedSigner).
 func TestWorkflowPublish_DeniedAfterSignerLosesCredentialOrAccount(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -308,10 +309,6 @@ func TestWorkflowPublish_DeniedAfterSignerLosesCredentialOrAccount(t *testing.T)
 	}{
 		{"passkey removed", func(t *testing.T, f *publishFixture) {
 			f.mutateAccount(t, func(a *account) { a.Credentials = nil })
-		}},
-		{"account deleted", func(t *testing.T, f *publishFixture) {
-			rec := deleteAccount(t, f.server, testAdminPrincipal(), f.username)
-			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 		}},
 		{"account record gone with no deleted-account record", func(t *testing.T, f *publishFixture) {
 			removeAccountSecret(t, f.server, f.username)
