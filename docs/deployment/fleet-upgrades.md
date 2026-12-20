@@ -505,7 +505,12 @@ or `?tenant_id=<tenant>` reads the declaration stored at that level. Every route
 - **Only through these routes:** the general config write (`PUT /api/v1/stewards/{id}/config`)
   keeps a stored declaration and refuses to set or change one (`403`
   `LAUNCHER_DECLARATION_MANAGED`); deleting a steward's config document is refused while it
-  declares a launcher, and a role fragment cannot declare one.
+  declares a launcher, and a role fragment cannot declare one. Git sync carries a stored
+  declaration into each document it imports and refuses a repository document that sets or
+  changes one (the scope's sync status reports the refused file, whose stored content is
+  kept and which is imported again with the next commit after the declaration has changed,
+  for example after a halt); a file removed from the repository leaves a document holding
+  only the declaration.
 - **When it arrives:** every write that changes the declaration is delivered the way a
   per-steward config update is: a `sync_config` delivery record and an immediate sync trigger.
   A write on one steward goes to that steward before the response. A write on a tenant goes,

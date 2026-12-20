@@ -55,13 +55,7 @@ func LauncherDeclarationSet(c *stewardtypes.StewardConfig) bool {
 // so a general write never sets, pins or drops one. A stored document that does not
 // parse holds no declaration this rule can carry, and is replaced as before.
 func carryLauncherDeclaration(current *cfgconfig.ConfigEntry, next *stewardtypes.StewardConfig, requested, inherited launcherDeclaration) error {
-	stored := launcherDeclaration{}
-	if current != nil {
-		parsed := &stewardtypes.StewardConfig{}
-		if yaml.Unmarshal(current.Data, parsed) == nil {
-			stored = launcherDeclarationOf(parsed)
-		}
-	}
+	stored := storedLauncherDeclaration(current)
 	if requested.set() && requested != stored && (stored.set() || requested != inherited) {
 		return ErrLauncherDeclarationManaged
 	}
@@ -74,14 +68,23 @@ func carryLauncherDeclaration(current *cfgconfig.ConfigEntry, next *stewardtypes
 // is refused with ErrLauncherDeclarationManaged. A document that does not parse holds
 // no declaration the resolver could apply, and may be deleted.
 func refuseDeclaredLauncher(current *cfgconfig.ConfigEntry) error {
-	if current == nil {
-		return nil
-	}
-	parsed := &stewardtypes.StewardConfig{}
-	if yaml.Unmarshal(current.Data, parsed) == nil && LauncherDeclarationSet(parsed) {
+	if storedLauncherDeclaration(current).set() {
 		return ErrLauncherDeclarationManaged
 	}
 	return nil
+}
+
+// storedLauncherDeclaration is the launcher declaration the stored document current
+// holds: the zero value when nothing is stored or the document does not parse.
+func storedLauncherDeclaration(current *cfgconfig.ConfigEntry) launcherDeclaration {
+	if current == nil {
+		return launcherDeclaration{}
+	}
+	parsed := &stewardtypes.StewardConfig{}
+	if yaml.Unmarshal(current.Data, parsed) != nil {
+		return launcherDeclaration{}
+	}
+	return launcherDeclarationOf(parsed)
 }
 
 // effectiveLauncherDeclaration returns the launcher declaration in stewardID's effective

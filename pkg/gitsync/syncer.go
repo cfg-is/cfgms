@@ -66,7 +66,16 @@ type ScopeStatus struct {
 	State         SyncState  `json:"state"`
 	LastSyncedSHA string     `json:"last_synced_sha,omitempty"`
 	LastSyncedAt  *time.Time `json:"last_synced_at,omitempty"`
-	LastError     string     `json:"last_error,omitempty"`
+	// LastError describes the newest outcome: the error of the last sync, with
+	// the refusals of the last import attempt appended when there were any, or,
+	// when it succeeded but refused documents, a message naming them.
+	LastError string `json:"last_error,omitempty"`
+	// Refused lists the config files the most recent import attempt (also one
+	// that then failed) did not apply because the document guard refused them
+	// (see WithDocumentGuard), with the reason. A successful sync's commit still
+	// counts as synced: a refused file is imported again with the
+	// next commit, not on every poll. Held in memory, like the rest of the status.
+	Refused []RefusedEntry `json:"refused,omitempty"`
 }
 
 // Syncer pulls config entries from external git origins and writes them
@@ -102,6 +111,10 @@ type Syncer struct {
 	// auditManager, when non-nil, receives one event per store entry pruned
 	// because its config file was removed at the origin.
 	auditManager *audit.Manager
+
+	// guard, when non-nil, judges every document a sync stores or prunes (see
+	// WithDocumentGuard).
+	guard DocumentGuard
 
 	webhookPending    sync.Map // scope key -> *webhookWaiter; a webhook sync is waiting for the lease
 	webhookLeaseRetry time.Duration
@@ -341,7 +354,7 @@ func (s *Syncer) TriggerSync(ctx context.Context, b ScopeBinding) error {
 	now := time.Now()
 	if err != nil {
 		status.State = SyncStateError
-		status.LastError = err.Error()
+		status.LastError = syncOutcome(err, status.Refused)
 		s.logger.Error("gitsync: sync failed",
 			"tenant_path", logging.SanitizeLogValue(b.TenantPath),
 			"namespace", logging.SanitizeLogValue(b.Namespace),
@@ -349,7 +362,8 @@ func (s *Syncer) TriggerSync(ctx context.Context, b ScopeBinding) error {
 			"error", logging.SanitizeLogValue(err.Error()))
 	} else {
 		status.State = SyncStateIdle
-		status.LastError = ""
+		// A sync whose last import refused documents is not reported clean.
+		status.LastError = syncOutcome(nil, status.Refused)
 		status.LastSyncedAt = &now
 	}
 	s.mu.Unlock()
@@ -582,18 +596,40 @@ func (s *Syncer) syncScope(ctx context.Context, b ScopeBinding) error {
 	}
 
 	// Import all config files from the repo root.
-	written, err := s.importConfigs(ctx, b, repoDir, currentSHA)
-	if err != nil {
+	if err := s.importScope(ctx, b, repoDir, currentSHA); err != nil {
 		return err
 	}
 
-	// Remove store entries for config files deleted or renamed at the origin.
-	if err := s.pruneRemoved(ctx, b, written); err != nil {
-		return err
-	}
+	s.recordSynced(b, currentSHA)
+	s.logger.Info("gitsync: sync complete",
+		"tenant_path", logging.SanitizeLogValue(b.TenantPath),
+		"namespace", logging.SanitizeLogValue(b.Namespace),
+		"sha", currentSHA[:min(8, len(currentSHA))])
+	return nil
+}
 
-	// Advance last-synced SHA in persistent store.
-	if updateErr := s.bindings.UpdateSHA(b.TenantPath, b.Namespace, currentSHA); updateErr != nil {
+// importScope imports the config files of the checkout at sha and removes the
+// store entries of files deleted or renamed at the origin. The files the
+// document guard refused in this attempt are recorded in the scope status
+// whatever its outcome, so the status never shows an older attempt's refusals.
+func (s *Syncer) importScope(ctx context.Context, b ScopeBinding, repoDir, sha string) error {
+	var refused []RefusedEntry
+	written, err := s.importConfigs(ctx, b, repoDir, sha, &refused)
+	if err == nil {
+		err = s.pruneRemoved(ctx, b, written, &refused)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if st := s.statusMap[b.key()]; st != nil {
+		st.Refused = refused
+	}
+	return err
+}
+
+// recordSynced advances the scope's last-synced SHA in the persistent store and
+// records the imported commit in the in-memory status.
+func (s *Syncer) recordSynced(b ScopeBinding, sha string) {
+	if updateErr := s.bindings.UpdateSHA(b.TenantPath, b.Namespace, sha); updateErr != nil {
 		// Non-fatal: configs were imported; only the idempotency check for the
 		// next call is affected.
 		s.logger.Error("gitsync: failed to update last-synced SHA",
@@ -602,25 +638,20 @@ func (s *Syncer) syncScope(ctx context.Context, b ScopeBinding) error {
 			"error", logging.SanitizeLogValue(updateErr.Error()))
 	}
 
-	// Update in-memory status.
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if st := s.statusMap[b.key()]; st != nil {
-		st.LastSyncedSHA = currentSHA
+		st.LastSyncedSHA = sha
 	}
-	s.mu.Unlock()
-
-	s.logger.Info("gitsync: sync complete",
-		"tenant_path", logging.SanitizeLogValue(b.TenantPath),
-		"namespace", logging.SanitizeLogValue(b.Namespace),
-		"sha", currentSHA[:min(8, len(currentSHA))])
-	return nil
 }
 
 // importConfigs scans the top-level directory of repoDir for YAML and JSON
 // files and writes each one as a ConfigEntry to the ConfigStore. Subdirectories
 // are skipped (v1 flat-file-per-config layout only). It returns the set of
-// config names written; the set is only valid when the error is nil.
-func (s *Syncer) importConfigs(ctx context.Context, b ScopeBinding, repoDir, sha string) (map[string]struct{}, error) {
+// config names written or refused by the document guard (whose stored entries
+// are kept, so a prune must leave them); the set is only valid when the error is
+// nil. Each refusal is reported and appended to refused.
+func (s *Syncer) importConfigs(ctx context.Context, b ScopeBinding, repoDir, sha string, refused *[]RefusedEntry) (map[string]struct{}, error) {
 	dirEntries, err := os.ReadDir(repoDir)
 	if err != nil {
 		return nil, fmt.Errorf("gitsync: failed to read repo directory: %w", err)
@@ -648,20 +679,8 @@ func (s *Syncer) importConfigs(ctx context.Context, b ScopeBinding, repoDir, sha
 		}
 
 		name := dirEntry.Name()
-		var format cfgconfig.ConfigFormat
-		var configName string
-
-		switch {
-		case strings.HasSuffix(name, ".yaml"):
-			format = cfgconfig.ConfigFormatYAML
-			configName = strings.TrimSuffix(name, ".yaml")
-		case strings.HasSuffix(name, ".yml"):
-			format = cfgconfig.ConfigFormatYAML
-			configName = strings.TrimSuffix(name, ".yml")
-		case strings.HasSuffix(name, ".json"):
-			format = cfgconfig.ConfigFormatJSON
-			configName = strings.TrimSuffix(name, ".json")
-		default:
+		configName, format, ok := configFileKind(name)
+		if !ok {
 			continue // skip non-config files
 		}
 
@@ -699,12 +718,30 @@ func (s *Syncer) importConfigs(ctx context.Context, b ScopeBinding, repoDir, sha
 			UpdatedBy: "git-sync",
 		}
 
-		if storeErr := s.store.StoreConfig(ctx, configEntry); storeErr != nil {
-			return nil, fmt.Errorf("gitsync: failed to store config %s: %w", configName, storeErr)
+		refusal, storeErr := s.storeEntry(ctx, configEntry)
+		if storeErr != nil {
+			return nil, configOpFailure("store", configName, storeErr)
+		}
+		if refusal != nil {
+			s.reportRefused(ctx, b, configName, refusal, refused)
 		}
 		written[configName] = struct{}{}
 	}
 	return written, nil
+}
+
+// configFileKind returns the config name and format of a config file name
+// (.yaml, .yml or .json); ok is false for any other file.
+func configFileKind(name string) (configName string, format cfgconfig.ConfigFormat, ok bool) {
+	switch {
+	case strings.HasSuffix(name, ".yaml"):
+		return strings.TrimSuffix(name, ".yaml"), cfgconfig.ConfigFormatYAML, true
+	case strings.HasSuffix(name, ".yml"):
+		return strings.TrimSuffix(name, ".yml"), cfgconfig.ConfigFormatYAML, true
+	case strings.HasSuffix(name, ".json"):
+		return strings.TrimSuffix(name, ".json"), cfgconfig.ConfigFormatJSON, true
+	}
+	return "", "", false
 }
 
 // gitSyncSourcePrefix marks store entries written by importConfigs.
@@ -713,8 +750,10 @@ const gitSyncSourcePrefix = "git-sync:"
 // pruneRemoved deletes every entry in the binding's tenant and namespace that
 // git sync wrote (Source starts with "git-sync:") but whose name is not in
 // written. A tenant and namespace pair has exactly one binding, so any such
-// entry belongs to it. Entries not written by git sync are never deleted.
-func (s *Syncer) pruneRemoved(ctx context.Context, b ScopeBinding, written map[string]struct{}) error {
+// entry belongs to it. Entries not written by git sync are never deleted. With
+// a document guard, the guard may have an entry replaced instead of deleted, or
+// refuse the prune (reported and appended to refused; the entry is kept).
+func (s *Syncer) pruneRemoved(ctx context.Context, b ScopeBinding, written map[string]struct{}, refused *[]RefusedEntry) error {
 	entries, err := s.store.ListConfigs(ctx, &cfgconfig.ConfigFilter{
 		TenantID:  b.TenantPath,
 		Namespace: b.Namespace,
@@ -723,6 +762,25 @@ func (s *Syncer) pruneRemoved(ctx context.Context, b ScopeBinding, written map[s
 		return fmt.Errorf("gitsync: failed to list configs for pruning: %w", err)
 	}
 
+	stale := staleEntries(entries, written)
+	if len(stale) > 0 && len(written) == 0 {
+		s.logger.Warn("gitsync: repository root yielded no config files, removing all git-sync entries",
+			"tenant_path", logging.SanitizeLogValue(b.TenantPath),
+			"namespace", logging.SanitizeLogValue(b.Namespace),
+			"count", len(stale))
+	}
+
+	for _, key := range stale {
+		if err := s.pruneStale(ctx, b, key, refused); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// staleEntries returns the keys of the git-sync entries whose names are not in
+// written.
+func staleEntries(entries []*cfgconfig.ConfigEntry, written map[string]struct{}) []*cfgconfig.ConfigKey {
 	var stale []*cfgconfig.ConfigKey
 	for _, e := range entries {
 		if e == nil || e.Key == nil || !strings.HasPrefix(e.Source, gitSyncSourcePrefix) {
@@ -733,19 +791,26 @@ func (s *Syncer) pruneRemoved(ctx context.Context, b ScopeBinding, written map[s
 		}
 		stale = append(stale, e.Key)
 	}
+	return stale
+}
 
-	if len(stale) > 0 && len(written) == 0 {
-		s.logger.Warn("gitsync: repository root yielded no config files, removing all git-sync entries",
+// pruneStale prunes one stale entry and reports what was done.
+func (s *Syncer) pruneStale(ctx context.Context, b ScopeBinding, key *cfgconfig.ConfigKey, refused *[]RefusedEntry) error {
+	out, err := s.pruneEntry(ctx, key)
+	if err != nil {
+		return configOpFailure("delete", key.Name, err)
+	}
+	switch {
+	case out.refusal != nil:
+		s.reportRefused(ctx, b, key.Name, out.refusal, refused)
+	case out.action == pruneDeleted:
+		s.auditPrune(ctx, b, key)
+	case out.action == pruneReplaced:
+		s.logger.Warn("gitsync: config file removed at the origin; the guard kept part of its stored entry",
 			"tenant_path", logging.SanitizeLogValue(b.TenantPath),
 			"namespace", logging.SanitizeLogValue(b.Namespace),
-			"count", len(stale))
-	}
-
-	for _, key := range stale {
-		if delErr := s.store.DeleteConfig(ctx, key); delErr != nil {
-			return fmt.Errorf("gitsync: failed to delete config %s: %w", key.Name, delErr)
-		}
-		s.auditPrune(ctx, b, key)
+			"config_name", logging.SanitizeLogValue(key.Name))
+		s.auditGuard(ctx, b, key.Name, "git_sync_config_retained", business.AuditResultSuccess, "")
 	}
 	return nil
 }
@@ -754,26 +819,7 @@ func (s *Syncer) pruneRemoved(ctx context.Context, b ScopeBinding, written map[s
 // record is logged, not returned: the delete already happened and a retry
 // would not repeat it.
 func (s *Syncer) auditPrune(ctx context.Context, b ScopeBinding, key *cfgconfig.ConfigKey) {
-	if s.auditManager == nil {
-		return
-	}
-	if err := s.auditManager.RecordEvent(ctx, audit.NewEventBuilder().
-		Tenant(b.TenantPath).
-		Type(business.AuditEventConfiguration).
-		Action("git_sync_config_pruned").
-		User(audit.SystemUserID, business.AuditUserTypeSystem).
-		Resource("config", key.Name, key.Name).
-		Result(business.AuditResultSuccess).
-		Severity(business.AuditSeverityHigh).
-		Detail("tenant_path", logging.SanitizeLogValue(b.TenantPath)).
-		Detail("namespace", logging.SanitizeLogValue(b.Namespace)).
-		Detail("config_name", logging.SanitizeLogValue(key.Name)).
-		Detail("origin_url", logging.SanitizeLogValue(b.OriginURL))); err != nil {
-		s.logger.Warn("gitsync: failed to record prune audit event",
-			"tenant_path", logging.SanitizeLogValue(b.TenantPath),
-			"namespace", logging.SanitizeLogValue(b.Namespace),
-			"error_category", "audit_failure")
-	}
+	s.auditGuard(ctx, b, key.Name, "git_sync_config_pruned", business.AuditResultSuccess, "")
 }
 
 // Status returns a snapshot of the current sync status for all known scopes.
