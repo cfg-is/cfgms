@@ -198,11 +198,16 @@ func (we *WorkflowExecution) derivedExecution(id, name string, ctx context.Conte
 		WorkflowName: name,
 		TenantID:     we.TenantID,
 		Record:       copyRunRecord(we.Record),
-		stepPerms:    we.stepPerms,
-		Status:       StatusPending,
-		StartTime:    time.Now(),
-		StepResults:  make(map[string]StepResult),
-		Variables:    we.GetVariables(),
-		Context:      ctx,
+		// A worker of a grant-bound run stays bound to the grant (guard, ceiling,
+		// shared bounds, no redirect); it has no Publication, so its script steps are
+		// refused as in a plain run.
+		Restricted:  we.Restricted,
+		noScripts:   true,
+		stepPerms:   we.stepPerms,
+		Status:      StatusPending,
+		StartTime:   time.Now(),
+		StepResults: make(map[string]StepResult),
+		Variables:   we.GetVariables(),
+		Context:     ctx,
 	}
 }

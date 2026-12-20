@@ -18,6 +18,7 @@ import (
 	"github.com/cfgis/cfgms/features/modules/stdlib/script"
 	"github.com/cfgis/cfgms/features/workflow"
 	workflownodes "github.com/cfgis/cfgms/features/workflow/nodes"
+	"github.com/cfgis/cfgms/features/workflow/trigger"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
@@ -759,16 +760,25 @@ func TestAutomationWorkflowRun_EditAfterEvaluationCannotRun(t *testing.T) {
 	assert.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
 }
 
-// [REQUIRED TEST] A grant-started execution is always restricted: a body that asks
-// otherwise is refused, a workflow that needs unrestricted steps does not start, and the
-// only engine entry point the route uses is the restricted one.
-func TestAutomationWorkflowRun_ExecutionIsAlwaysRestricted(t *testing.T) {
+// [REQUIRED TEST] A grant-started run acts with its content's permission list, like any
+// other trigger: a version whose list allows a step kind the former grant-only allowlist
+// refused starts, a version whose list does not allow it is refused 403 STEP_NOT_PERMITTED,
+// and the run stays bound to its grant whatever the body asks.
+func TestAutomationWorkflowRun_ExecutionFollowsTheContentList(t *testing.T) {
 	f := newWorkflowRunFixture(t)
 	f.stageApproved(t, versionedWorkflow(t, wfRunName, "1.0.0", nil, delayStep("s", time.Millisecond)))
-	f.approveWorkflow(t, runMSP, f.putWorkflow(t, runMSP, versionedWorkflow(t, "writes", "1.0.0", nil,
-		workflow.Step{Name: "write", Type: workflow.StepTypeTask, Module: "file"})))
-	f.approveWorkflow(t, runMSP, f.putWorkflow(t, runMSP, versionedWorkflow(t, "reaches-out", "1.0.0", nil,
-		workflow.Step{Name: "call", Type: workflow.StepTypeHTTP})))
+	writes := f.putWorkflow(t, runMSP, versionedWorkflow(t, "writes", "1.0.0", nil,
+		workflow.Step{Name: "write", Type: workflow.StepTypeTask, Module: "file"}))
+	f.approveWorkflow(t, runMSP, writes)
+	reaches := f.putWorkflow(t, runMSP, versionedWorkflow(t, "reaches-out", "1.0.0", nil,
+		workflow.Step{Name: "call", Type: workflow.StepTypeHTTP}))
+	f.approveWorkflow(t, runMSP, reaches)
+	received := f.putWorkflow(t, runMSP, versionedWorkflow(t, "received", "1.0.0", nil,
+		workflow.Step{Name: "write", Type: workflow.StepTypeTask, Module: "file"}))
+	f.approveWorkflow(t, runMSP, received)
+	// The list allows a module run and nothing else.
+	setWorkflowPerms(t, f.raw, runMSP, writes, "workflow:run-module")
+	setWorkflowPerms(t, f.raw, runMSP, reaches, "workflow:run-module")
 	runID := f.beginOK(t, f.cred, runClient1, "ticket-1")
 
 	for _, extra := range []string{"restricted", "unrestricted", "mode", "variables", "grant_id", "run_id", "tenant_id"} {
@@ -777,26 +787,34 @@ func TestAutomationWorkflowRun_ExecutionIsAlwaysRestricted(t *testing.T) {
 	}
 	assert.Empty(t, f.executionsOfRunTenant(t))
 
-	for _, name := range []string{"writes", "reaches-out"} {
+	// A step kind the former allowlist refused starts when the list allows it.
+	resp := f.startOK(t, runID, "writes", "1.0.0", nil)
+	assert.NotEmpty(t, resp.ExecutionID)
+	f.waitStatus(t, resp.ExecutionID, finished)
+
+	// A step the list does not allow is refused, as it is for a scheduled run; so is a
+	// version no person set a list on.
+	for _, name := range []string{"reaches-out", "received"} {
 		rec := f.start(runID, name, map[string]any{"version": "1.0.0"})
-		assert.Equal(t, http.StatusUnprocessableEntity, rec.Code, "%s: %s", name, rec.Body.String())
-		assert.Equal(t, "WORKFLOW_NOT_RESTRICTED_SAFE", codeOf(t, rec), name)
+		assert.Equal(t, http.StatusForbidden, rec.Code, "%s: %s", name, rec.Body.String())
+		assert.Equal(t, "STEP_NOT_PERMITTED", codeOf(t, rec), name)
 	}
 	for _, ex := range f.executionsOfRunTenant(t) {
-		assert.Equal(t, workflow.StatusFailed, ex.Status, "a refused workflow only leaves a failed record: %s", ex.WorkflowName)
+		if ex.WorkflowName != "writes" {
+			assert.Equal(t, workflow.StatusFailed, ex.Status, "a refused workflow only leaves a failed record: %s", ex.WorkflowName)
+		}
 	}
-	refused := f.workflowAudit(t)
-	require.NotEmpty(t, refused)
+	require.NotEmpty(t, f.workflowAudit(t))
 
-	// A script step is possible only in a restricted execution; the unrestricted engine
-	// path refuses it, so reaching one through this route proves the restricted entry.
+	// A script step runs only in a grant-bound execution; the plain engine path refuses
+	// it, so reaching one through this route proves the run is bound to its grant.
 	f.setMode(t, runMSP, ApprovalModeApprove)
 	vs := f.publish(t, runMSP, wfRunScript, requestedBody, nil)
 	f.approve(t, runMSP, vs)
 	f.approveWorkflow(t, runMSP, f.putWorkflow(t, runMSP, versionedWorkflow(t, "with-script", "1.0.0", nil, f.scriptStep("collect", wfRunScript, "1.0.0"))))
 	_, err := f.engine.ExecuteWorkflow(runTenantCtx(runClient1), versionedWorkflow(t, "with-script", "1.0.0", nil, f.scriptStep("collect", wfRunScript, "1.0.0")).Workflow, nil)
 	require.ErrorIs(t, err, workflow.ErrScriptStepNotRestricted)
-	resp := f.startOK(t, runID, "with-script", "1.0.0", nil)
+	resp = f.startOK(t, runID, "with-script", "1.0.0", nil)
 	assert.NotEmpty(t, resp.ExecutionID)
 	f.waitStatus(t, resp.ExecutionID, finished)
 	f.assertPinnedEntry(t, runID, vs)
@@ -976,4 +994,99 @@ func TestStartGrantRun_RecordsArtifactOnGivenStoreAfterGrantStoreCleared(t *test
 	has, err := rs.HasArtifact(ctx, run.ID, automationArtifactKindExecution, exec.ID)
 	require.NoError(t, err)
 	assert.True(t, has, "the execution is recorded on the run store that opened the run")
+}
+
+// [REQUIRED TEST] The run guard rebuilt for a grant-bound run that resumes after an
+// approval gate is the start's guard: it passes while the automation run is open and its
+// grant valid, and refuses once the grant is revoked or the run has ended, so a tail
+// resumed after either stops at its first step. It cannot be built without the stores.
+func TestAutomationWorkflowRun_ResumeGuardFollowsTheRunAndTheGrant(t *testing.T) {
+	for name, stop := range automationStops {
+		t.Run(name, func(t *testing.T) {
+			f := newWorkflowRunFixture(t)
+			runID := f.beginOK(t, f.cred, runClient1, "ticket-1")
+			run := workflow.RestrictedRun{RunID: runID, GrantID: f.grant.ID, Ceiling: runMSP}
+
+			guard, err := f.srv.ResumeRunGuard(context.Background(), run, runClient1)
+			require.NoError(t, err)
+			require.NoError(t, guard(context.Background()), "open run, valid grant")
+
+			stop(t, f, runID)
+			require.Error(t, guard(context.Background()), "the stop reaches a run suspended at a gate")
+		})
+	}
+
+	t.Run("expired run", func(t *testing.T) {
+		f := newWorkflowRunFixture(t)
+		runID := f.beginOK(t, f.cred, runClient1, "ticket-1")
+		guard, err := f.srv.ResumeRunGuard(context.Background(), workflow.RestrictedRun{RunID: runID, GrantID: f.grant.ID, Ceiling: runMSP}, runClient1)
+		require.NoError(t, err)
+		f.store.now = func() time.Time { return time.Now().Add(MaxAutomationRunLifetime + time.Minute) }
+		require.Error(t, guard(context.Background()), "a tail resumed after the run's lifetime is stopped")
+	})
+
+	t.Run("run of another grant", func(t *testing.T) {
+		f := newWorkflowRunFixture(t)
+		runID := f.beginOK(t, f.cred, runClient1, "ticket-1")
+		guard, err := f.srv.ResumeRunGuard(context.Background(), workflow.RestrictedRun{RunID: runID, GrantID: "another-grant", Ceiling: runMSP}, runClient1)
+		require.Error(t, err, "a checkpoint naming another grant's run is refused")
+		require.Nil(t, guard)
+	})
+
+	t.Run("run of another tenant or ceiling", func(t *testing.T) {
+		f := newWorkflowRunFixture(t)
+		runID := f.beginOK(t, f.cred, runClient1, "ticket-1")
+		run := workflow.RestrictedRun{RunID: runID, GrantID: f.grant.ID, Ceiling: runMSP}
+		_, err := f.srv.ResumeRunGuard(context.Background(), run, "another-tenant")
+		require.Error(t, err, "the approval's tenant must be the run's tenant")
+		run.Ceiling = "another-ceiling"
+		_, err = f.srv.ResumeRunGuard(context.Background(), run, runClient1)
+		require.Error(t, err, "the checkpoint's ceiling must be the run's grant tenant")
+	})
+
+	t.Run("stores not wired", func(t *testing.T) {
+		srv := setupTestServer(t)
+		_, err := srv.ResumeRunGuard(context.Background(), workflow.RestrictedRun{RunID: "r", GrantID: "g"}, "t")
+		require.Error(t, err)
+	})
+}
+
+// [REQUIRED TEST] A trigger-started grant run that suspends at an approval gate keeps its
+// run binding open (the tail resumes under it, until MaxAutomationRunLifetime); a run that
+// reaches a terminal status ends it.
+func TestTriggerGrantRun_BindingEndsOnATerminalStatusNotAtASuspend(t *testing.T) {
+	for name, tc := range map[string]struct {
+		status workflow.ExecutionStatus
+		ended  bool
+	}{
+		"awaiting approval": {workflow.StatusAwaitingApproval, false},
+		"completed":         {workflow.StatusCompleted, true},
+		"failed":            {workflow.StatusFailed, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newWorkflowRunFixture(t)
+			runID := f.beginOK(t, f.cred, runClient1, "ticket-1")
+			store := f.srv.automationRunStore()
+			run, err := store.Get(context.Background(), runMSP, runID)
+			require.NoError(t, err)
+
+			exec := &workflow.WorkflowExecution{Done: make(chan struct{})}
+			exec.SetStatus(tc.status)
+			g := &grantFireStarter{s: f.srv, trig: &trigger.Trigger{ID: "t1"}}
+			g.endRunWhenDone(context.Background(), store, run, exec)
+			close(exec.Done)
+
+			isOpen := func() bool {
+				got, err := store.Get(context.Background(), runMSP, runID)
+				require.NoError(t, err)
+				return got.Open(time.Now())
+			}
+			if tc.ended {
+				require.Eventually(t, func() bool { return !isOpen() }, 5*time.Second, 10*time.Millisecond)
+				return
+			}
+			time.Sleep(200 * time.Millisecond)
+			assert.True(t, isOpen(), "a suspended run keeps its binding")
+		})
+	}
 }

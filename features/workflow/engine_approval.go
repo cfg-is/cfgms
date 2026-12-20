@@ -106,6 +106,18 @@ type approvalCheckpoint struct {
 	PermissionSource *stepPermsSource `json:"permission_source,omitempty"`
 	// RunInputs is the execution's admitted run-input snapshot, restored on resume.
 	RunInputs map[string]interface{} `json:"run_inputs,omitempty"`
+	// Restricted is the grant binding of a grant-bound run (RunID, GrantID, Ceiling),
+	// so its resume stays bound to the grant: its script steps run under the same
+	// approver and ceiling, its run guard is rebuilt by the controller, and the grant
+	// is checked as the run's origin before every step. A checkpoint without it
+	// resumes an unbound run.
+	Restricted *RestrictedRun `json:"restricted,omitempty"`
+	// Bounds is what that run had consumed of its bounds when it suspended, so the tail
+	// continues the same budget (steps, loop iterations and wall time used).
+	Bounds *RestrictedBudget `json:"bounds,omitempty"`
+	// NoScripts is true for a run whose script steps are refused although it is
+	// grant-bound (a child run resolved by name): restored on resume.
+	NoScripts bool `json:"no_scripts,omitempty"`
 }
 
 func approvalID(executionID, stepID string) string {
@@ -190,6 +202,9 @@ func (e *Engine) persistApprovalGate(execution *WorkflowExecution, workflow Work
 		RunOrigin:        storedOrigin(execution.Record),
 		RunInputs:        execution.RunInputs,
 		PermissionSource: stepPermsSourceOf(execution),
+		Restricted:       execution.Restricted,
+		Bounds:           budgetOf(execution),
+		NoScripts:        execution.noScripts,
 	})
 	if err != nil {
 		return fmt.Errorf("checkpoint could not be encoded: %w", err)
@@ -306,7 +321,8 @@ func (e *Engine) ResumeFromApproval(ctx context.Context, tenantID, approvalID st
 		return nil, fmt.Errorf("checkpoint cannot be restored: %w", err)
 	}
 
-	execution := e.restoredExecution(rec, cp)
+	guard, guardErr := e.resumeGuard(ctx, cp, rec.TenantID)
+	execution := e.restoredExecution(rec, cp, guard)
 
 	workflow := cp.Workflow
 	AssignStepIDs(workflow.Steps)
@@ -315,6 +331,7 @@ func (e *Engine) ResumeFromApproval(ctx context.Context, tenantID, approvalID st
 
 	var failure error
 	execution.StepResults[cp.GateStepID], failure = decideGateResult(execution.StepResults[cp.GateStepID], rec, gate)
+	failure = firstError(failure, guardErr)
 	if failure == nil {
 		failure = e.resumeStepPermissions(ctx, execution, cp.PermissionSource, workflow, tail)
 	}
@@ -328,6 +345,7 @@ func (e *Engine) ResumeFromApproval(ctx context.Context, tenantID, approvalID st
 		e.failExecution(execution, failure)
 		close(execution.Done)
 		execution.Cancel()
+		e.endGrantBinding(execution)
 		e.finishResume(rec, release, true)
 		return execution, nil
 	}
@@ -338,6 +356,7 @@ func (e *Engine) ResumeFromApproval(ctx context.Context, tenantID, approvalID st
 		e.runWorkflowSteps(execution, workflow, tail, func() {
 			// A run cut short by engine shutdown keeps its claim so the lease
 			// lapses and another engine finishes it; anything else is done.
+			e.endGrantBinding(execution)
 			e.finishResume(rec, release, e.baseCtx.Err() == nil)
 		})
 	}()
@@ -349,19 +368,24 @@ func (e *Engine) ResumeFromApproval(ctx context.Context, tenantID, approvalID st
 // caller's request. Tenant comes from the approval record; checkpointed variables
 // never decide it. The run record comes back from the checkpoint, and the nested runs
 // of the tail inherit it as the original run's did.
-func (e *Engine) restoredExecution(rec *business.WorkflowApproval, cp *approvalCheckpoint) *WorkflowExecution {
+func (e *Engine) restoredExecution(rec *business.WorkflowApproval, cp *approvalCheckpoint, guard RunGuard) *WorkflowExecution {
 	runCtx, cancel := context.WithCancel(e.baseCtx)
 	runCtx = context.WithValue(runCtx, ctxkeys.TenantID, rec.TenantID)
 	record := withStoredOrigin(cp.RunRecord, cp.RunOrigin)
 	runCtx = withNestedRunRecord(withComposedWorkflowBudget(runCtx), record)
 	// The resumed run checks its stored origin before every step of the tail.
 	runCtx = e.withOriginGate(runCtx, cancel, record, rec.TenantID, false)
+	// A grant-bound run resumes bound to its grant: the guard the controller rebuilt for
+	// its automation run, and the budget it had left when it suspended.
+	runCtx, releaseBounds, _ := bindGrantRun(runCtx, cancel, cp.Restricted, false, cp.Bounds.options(guard), cp.Bounds.used())
 
 	execution := &WorkflowExecution{
 		ID:           rec.ExecutionID,
 		WorkflowName: cp.Workflow.Name,
 		TenantID:     rec.TenantID,
 		Record:       copyRunRecord(record),
+		Restricted:   cp.Restricted,
+		noScripts:    cp.NoScripts,
 		RunInputs:    cp.RunInputs,
 		Status:       StatusPending,
 		StartTime:    cp.StartTime,
@@ -378,6 +402,8 @@ func (e *Engine) restoredExecution(rec *business.WorkflowApproval, cp *approvalC
 		execution.Variables = make(map[string]any)
 	}
 	execution.SetCurrentStep(cp.GateStepID)
+	// The wall-time timer of a grant-bound run stops with the run.
+	context.AfterFunc(runCtx, releaseBounds)
 	return execution
 }
 
@@ -541,6 +567,24 @@ func (e *Engine) failRunOfApproval(rec *business.WorkflowApproval, reason string
 		return
 	}
 	e.failExecution(execution, errors.New(reason))
+	e.endBindingOfApproval(rec, execution)
+}
+
+// endBindingOfApproval ends the run binding of a run an approval failed (expired,
+// rejected-unrestorable, checkpoint lost). The grant binding comes from the execution
+// this node holds, else from the checkpoint when it can still be read.
+func (e *Engine) endBindingOfApproval(rec *business.WorkflowApproval, execution *WorkflowExecution) {
+	run := execution.Restricted
+	if run == nil && e.endRunBinding != nil && e.secrets != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), approvalStoreTimeout)
+		defer cancel()
+		if cp, err := e.loadCheckpoint(ctx, rec); err == nil {
+			run = cp.Restricted
+		}
+	}
+	if run != nil && e.endRunBinding != nil {
+		e.endRunBinding(context.Background(), *run)
+	}
 }
 
 // RecoverApprovals expires approvals past their deadline and fails their runs, and
@@ -613,4 +657,123 @@ func (e *Engine) StartApprovalRecovery(ctx context.Context, interval time.Durati
 func (e *Engine) Shutdown() {
 	e.baseCancel()
 	e.background.Wait()
+}
+
+// budgetOf returns what a grant-bound execution has consumed of its bounds, or nil for
+// an unbound one.
+func budgetOf(execution *WorkflowExecution) *RestrictedBudget {
+	if execution.Restricted == nil || execution.Context == nil {
+		return nil
+	}
+	state := restrictedStateFrom(execution.Context)
+	if state == nil {
+		return nil
+	}
+	b := state.budget()
+	return &b
+}
+
+// options returns the bounds a resumed tail runs under: the defaults, with guard as the
+// run guard. The tail never takes bounds from the checkpoint, which is stored data.
+func (b *RestrictedBudget) options(guard RunGuard) RestrictedOptions {
+	return RestrictedOptions{RunGuard: guard}
+}
+
+// used returns what b recorded as consumed, never below zero; a nil budget consumed
+// nothing.
+func (b *RestrictedBudget) used() RestrictedBudget {
+	if b == nil {
+		return RestrictedBudget{}
+	}
+	return RestrictedBudget{Steps: max(b.Steps, 0), Iterations: max(b.Iterations, 0), Elapsed: max(b.Elapsed, 0)}
+}
+
+// ResumeGuardFunc rebuilds the run guard of a grant-bound run that resumes after an
+// approval, from its grant binding. It must return an error when the automation run or
+// grant cannot be found; the resume then fails closed.
+type ResumeGuardFunc func(ctx context.Context, run RestrictedRun, tenantID string) (RunGuard, error)
+
+// WithResumeGuard gives the engine the way to rebuild the run guard of a grant-bound run
+// resumed from an approval checkpoint. Without it such a run fails closed on resume.
+func WithResumeGuard(fn ResumeGuardFunc) EngineOption {
+	return func(e *Engine) { e.resumeGuardFn = fn }
+}
+
+// errResumeUnbound is returned for a checkpoint whose grant binding does not match the
+// run record it was stored with.
+var errResumeUnbound = errors.New("the suspended run's grant binding does not match its run record")
+
+// ErrResumeGuardUnavailable is returned when a grant-bound run cannot resume because its
+// run guard could not be rebuilt.
+var ErrResumeGuardUnavailable = errors.New("the suspended run's grant guard is not available")
+
+// failingGuard is the guard of a resume that was refused: every step is refused.
+func failingGuard(err error) RunGuard { return func(context.Context) error { return err } }
+
+// resumeGuard cross-checks the grant binding a checkpoint carries against its run
+// record and origin, and rebuilds the run guard. For an unbound run it returns nil. On
+// any refusal it returns a guard that refuses every step with the error.
+func (e *Engine) resumeGuard(ctx context.Context, cp *approvalCheckpoint, tenantID string) (RunGuard, error) {
+	if cp.Restricted == nil {
+		// A run record of grant authority with no grant binding is a binding that was lost.
+		if cp.RunRecord != nil && cp.RunRecord.Authority == RunAuthorityGrant {
+			return failingGuard(errResumeUnbound), errResumeUnbound
+		}
+		return nil, nil
+	}
+	if err := checkResumeBinding(cp); err != nil {
+		return failingGuard(err), err
+	}
+	if e.resumeGuardFn == nil {
+		return failingGuard(ErrResumeGuardUnavailable), ErrResumeGuardUnavailable
+	}
+	guard, err := e.resumeGuardFn(ctx, *cp.Restricted, tenantID)
+	if err != nil || guard == nil {
+		return failingGuard(ErrResumeGuardUnavailable), ErrResumeGuardUnavailable
+	}
+	return guard, nil
+}
+
+// checkResumeBinding requires a checkpoint with a grant binding to carry a run record of
+// grant authority naming the same grant and an origin; an origin of the grant itself
+// must name the same grant and the binding's tenant ceiling.
+func checkResumeBinding(cp *approvalCheckpoint) error {
+	rec, origin, run := cp.RunRecord, cp.RunOrigin, cp.Restricted
+	if rec == nil || origin == nil || rec.Authority != RunAuthorityGrant || rec.GrantID == "" || rec.GrantID != run.GrantID {
+		return errResumeUnbound
+	}
+	if origin.Kind == business.RunOriginGrant && (origin.ID != run.GrantID || origin.Tenant != run.Ceiling) {
+		return errResumeUnbound
+	}
+	return nil
+}
+
+// firstError returns the first non-nil error of errs.
+func firstError(errs ...error) error {
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// WithRunBindingEnd gives the engine the function that ends the automation run a
+// grant-bound execution belongs to. The engine calls it once a resumed grant-bound
+// execution reaches a terminal status (a run that never suspended is ended by whoever
+// started it), so the run no longer holds one of its grant's open-run slots.
+func WithRunBindingEnd(fn func(ctx context.Context, run RestrictedRun)) EngineOption {
+	return func(e *Engine) { e.endRunBinding = fn }
+}
+
+// endGrantBinding ends the run binding of a resumed grant-bound execution that reached
+// a terminal status. A run cut short by shutdown, or suspended at another gate, keeps it.
+func (e *Engine) endGrantBinding(execution *WorkflowExecution) {
+	if e.endRunBinding == nil || execution.Restricted == nil || e.baseCtx.Err() != nil {
+		return
+	}
+	switch execution.GetStatus() {
+	case StatusCompleted, StatusFailed, StatusCancelled:
+		e.endRunBinding(context.WithoutCancel(execution.Context), *execution.Restricted)
+	}
 }

@@ -3763,7 +3763,7 @@ check every run passes.
   Under `tenants` and `clients` each fire is one run per tenant, a fan-out (below).
 - `authority` — who authorizes the start, not what the run may do. `{"kind": "owner"}`
   (the default): the owner's `workflow:execute` in each run tenant;
-  or `{"kind": "grant", "grant_id": "..."}`: the grant's reach, and each run is a restricted grant run of that
+  or `{"kind": "grant", "grant_id": "..."}`: the grant's reach, and each run is a grant-bound run of that
   automation grant (see [Automation Grants](../security/automation-grants.md)). The
   server adds `grant_tenant`, the tenant the grant belongs to; a value in a request body
   is ignored.
@@ -3934,7 +3934,7 @@ with `authorization_unavailable`. A target outside the grant's reach (its tenant
 subtree) is dropped (`outside_grant_reach`), and the pinned version must be approved for
 automation for each target (`version_not_approved`). Each target then gets its own grant
 run binding (event source `trigger`; a target whose binding the grant refuses, for example
-at its open-run cap, fails with `grant_run_refused`) and a restricted run (the restricted step set and bounds,
+at its open-run cap, fails with `grant_run_refused`) and a grant-bound run (the version's permission list and the run bounds,
 pre-approved content; its permissions come from the pinned version's permission list), with a run record naming the trigger, authority
 `grant` and `grant_id`; the binding ends when the run finishes. `trigger.fire` for a grant
 fire is audited with the grant as the user and `grant_id` in the details.
@@ -4361,7 +4361,7 @@ Revokes a grant and ends its open runs: `{ "grant": {...}, "runs_ended": N }`. `
 
 #### Notify channels
 
-The notify channels of a tenant are the destinations the notify steps of its grant-started workflow runs may reach (see [Restricted workflow runs](../architecture/controller-operating-model.md#restricted-workflow-runs)). A channel is registered for exactly one tenant and counts only for runs in that tenant. The registry keeps the name, the SHA-256 of the exact URL and the scheme and host. It does not store, log, audit or return the URL, and no response returns the hash either. The workflow definition that names a channel holds the URL exactly as written, and anyone who can read the workflow can read it. A restricted run follows no redirect from a channel, and a failed delivery reports the scheme and host and a short fixed reason (for example name resolution failed, connection refused, TLS verification failed, timed out or redirect not followed), never the server's own text.
+The notify channels of a tenant are the destinations the tenant registered (see [Grant-bound workflow runs](../architecture/controller-operating-model.md#grant-bound-workflow-runs)). A channel is registered for exactly one tenant. Registered channels are stored and listed, but no run consults them today: whether a run may notify is decided by `workflow:notify` on its version's permission list, for every trigger alike, and a grant-bound run follows the same outbound rules as every other run. The registry keeps the name, the SHA-256 of the exact URL and the scheme and host. It does not store, log, audit or return the URL, and no response returns the hash either. The workflow definition that names a channel holds the URL exactly as written, and anyone who can read the workflow can read it. A grant-bound run follows no redirect from a notify destination, and a failed delivery reports the scheme and host and a short fixed reason (for example name resolution failed, connection refused, TLS verification failed, timed out or redirect not followed), never the server's own text.
 
 | Method and path | Permission | Assurance |
 |---|---|---|
@@ -4475,7 +4475,7 @@ Lists the scripts the run tenant sees through its library chain (the run tenant,
 
 ##### POST /api/v1/automation/runs/{run_id}/workflows/{name}
 
-Starts one pinned workflow version as a restricted execution under the run tenant. Body: `version` (required, an exact semantic version; there is no latest) and `inputs` (values for the workflow's declared inputs, at most 64, each at most 4096 encoded bytes). The restricted mode, the run, the grant and the ceiling are never request fields.
+Starts one pinned workflow version as a grant-bound execution under the run tenant. Body: `version` (required, an exact semantic version; there is no latest) and `inputs` (values for the workflow's declared inputs, at most 64, each at most 4096 encoded bytes). The restricted mode, the run, the grant and the ceiling are never request fields.
 
 `202 Accepted`: `execution_id`, `tenant_id`, `owner_tenant`, `workflow_name`, `version`, `approval_hash` and `status`. Read it with `/executions/{exec_id}`. The execution's `run_record` names `started_by` `{"kind": "automation_grant", "id": "<grant ID>"}`, `authority` `grant`, the `version` and, for an inherited version, `owner_tenant` (see [run record](#post-apiv1workflowsidexecute)).
 
@@ -4486,12 +4486,11 @@ Starts one pinned workflow version as a restricted execution under the run tenan
 | 403 | `CONTENT_NOT_APPROVED` | The evaluator denied this version (publication does not verify, or the library mode refuses it) |
 | 404 | `WORKFLOW_NOT_FOUND` | No such version in the library chain |
 | 409 | `APPROVAL_PENDING` | The version awaits approval, or does not opt in with `preapproved_for_automation` (set it in the `POST` or `PUT /api/v1/workflows` body, the workflow file, or the builder; saving a changed value needs a new publication or approval) |
-| 422 | `WORKFLOW_NOT_RESTRICTED_SAFE` | A step type is not allowed in restricted automation; nothing ran |
 | 403 | `STEP_NOT_PERMITTED` | The version's [permission list](#workflow-version-permissions) does not allow one of its steps; nothing ran |
 | 503 | `SERVICE_UNAVAILABLE` | The version's permission list cannot be read; nothing ran |
 | 503 | `SERVICE_UNAVAILABLE` | The workflow engine is not wired or authorization data is unavailable |
 
-The restricted step set in v1 is the control-flow types, `delay`, `notify` to a channel configured for the run tenant and the library-script step. Automated workflow runs refuse sub-workflow steps. A restricted run is bounded to 500 steps, 250 loop iterations, 10 parallel branches at once and 15 minutes, and the run guard is checked before every step. Audit event `automation.workflow.run`.
+A grant-started run acts with the permission list of the version it runs plus the script basic set, as a scheduled run or a run now of the same version does: a step the list does not allow is refused with `403` `STEP_NOT_PERMITTED` and nothing runs, and a step it allows (including a sub-workflow, whose child stays bound to the same grant) starts. The grant decides only which approved version it may start and in which tenant. A grant-bound run is bounded to 500 steps, 250 loop iterations, 10 parallel branches at once and 15 minutes, and the run guard is checked before every step. Audit event `automation.workflow.run`.
 
 #### Content approvals
 
@@ -4640,11 +4639,11 @@ The controller holds no workflow-signing key. A publication is re-verified at ev
 
 #### Script step
 
-A workflow step of `type: script` runs a library script on devices of the execution's tenant. It runs only in one of two places: a restricted execution started by a grant, or an execution of a workflow version published with a tap. Anywhere else (a nested workflow, a resumed approval tail, an unpublished version) the engine refuses the run with nothing queued.
+A workflow step of `type: script` runs a library script on devices of the execution's tenant. It runs only in one of two places: the workflow a grant started, or an execution of a workflow version published with a tap. Anywhere else (a nested workflow, including a child of a grant-started run, a fan-out worker, an unpublished version) the engine refuses the run with nothing queued. The tail of a grant-started run resumed after an approval gate still runs its script steps, bound to the same grant.
 
 Step `config` keys in both places: `script_id` (required), `script_version` (required; the step never runs the latest), `parameters`, `devices` or `device_filter` (resolved through the fleet query inside the execution's tenant; a device or filter reaching another tenant refuses the whole step), `timeout`, `shell`, `execution_context` and `capture_output`. An inline script, a script path, a command and secret bindings are refused. A step whose `config` sets `generate_api_key` or `api_key_ttl`, with any value, is refused before anything is queued, with the message create and update give: a script run is never given an API key. In a restricted run parameters must be literal values for parameters the approved version declares, and the step is judged by the script evaluator under the script's owner tenant's mode; the step waits for the queued results and publishes them to later steps as the variable `<step name>_result`. In a published run the publisher's tap covers the step through the publication's script binding, so there is no evaluator check and no wait for results: before anything is queued, the step's `script_id` and `script_version` must have a binding in the publication and the library version read now must have the bound approval hash. A step with no binding (a version published before bindings existed: publish it again) or whose library version changed since publication (rewritten, or its shell, timeout or parameter schema changed) is refused with nothing queued. A published run reads, pins and dispatches the script version from the library of the tenant that owns the workflow version: the run tenant for its own workflow, the owner tenant for an ancestor's version run in a descendant. A same-id script in the run tenant's library is never used for an ancestor's version, and a script only the run tenant holds is not found for it.
 
-A script step's result output (`step_results[<step>].output` on the execution read, and `<step name>_result` in a restricted run) carries `script_version`, the library version every command the step queued is pinned to, and `script_hash`, the content hash of that library object. Both are present in a published run and in a restricted run, also when the restricted step fails because a device failed. They are absent when the fleet filter matched no device, when the step is refused or ends without a result output (a restricted step that is cancelled or times out while it waits), and in a restricted run when the library object was replaced after it was approved: the output names the pinned object or nothing. A delivery sends exactly that version or nothing.
+A script step's result output (`step_results[<step>].output` on the execution read, and `<step name>_result` in a grant-bound run) carries `script_version`, the library version every command the step queued is pinned to, and `script_hash`, the content hash of that library object. Both are present in a published run and in a restricted run, also when the restricted step fails because a device failed. They are absent when the fleet filter matched no device, when the step is refused or ends without a result output (a restricted step that is cancelled or times out while it waits), and in a restricted run when the library object was replaced after it was approved: the output names the pinned object or nothing. A delivery sends exactly that version or nothing.
 
 #### cfg commands
 

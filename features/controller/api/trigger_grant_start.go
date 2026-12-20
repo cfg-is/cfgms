@@ -88,6 +88,11 @@ func (g *grantFireStarter) endRunWhenDone(ctx context.Context, store *Automation
 		defer g.s.grantRunEndWG.Done()
 		select {
 		case <-exec.Done:
+			// A run suspended at an approval gate has not ended: its tail resumes under
+			// the same run binding, which expires after MaxAutomationRunLifetime.
+			if exec.GetStatus() == workflow.StatusAwaitingApproval {
+				return
+			}
 			g.endRun(ctx, store, run)
 		case <-shutdown.Done():
 		}

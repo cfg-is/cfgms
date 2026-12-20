@@ -130,6 +130,44 @@ func (s *Server) workflowRunGuard(run *RunBinding) workflow.RunGuard {
 	return func(ctx context.Context) error { return s.automationRunGuard(ctx, run.ID, run.GrantID) }
 }
 
+// ResumeRunGuard rebuilds the run guard of a grant-bound run that resumes after an
+// approval gate (workflow.WithResumeGuard): the same guard the start used, over the
+// automation run and grant the run was bound to. The stored run must be the run the
+// checkpoint names: opened in the approval's tenant, by the grant, whose tenant is the
+// ceiling the checkpoint carries. The automation run must still be open (its lifetime is
+// MaxAutomationRunLifetime) and the grant valid, or the first step of the resumed tail is
+// refused. It refuses to build a guard when the automation stores are not wired.
+func (s *Server) ResumeRunGuard(ctx context.Context, run workflow.RestrictedRun, tenantID string) (workflow.RunGuard, error) {
+	if s.grantStoreOrNil() == nil || s.automationRunStore() == nil {
+		return nil, errors.New("automation stores are not wired")
+	}
+	stored, err := s.automationRunStore().findByID(ctx, run.RunID)
+	if err != nil || stored.TenantID != tenantID || stored.GrantTenantID != run.Ceiling || stored.GrantID != run.GrantID {
+		return nil, errors.New("the checkpoint's automation run does not match the stored run")
+	}
+	return func(ctx context.Context) error { return s.automationRunGuard(ctx, run.RunID, run.GrantID) }, nil
+}
+
+// EndResumedRun ends the automation run a grant-bound execution belonged to once its
+// resumed tail reached a terminal status or its approval failed
+// (workflow.WithRunBindingEnd), so the run stops holding one of its grant's open-run
+// slots. Only a run a trigger opened is ended here: the client of a REST-route run owns
+// that run and ends it itself. Ending an ended run changes nothing; a failure is logged
+// and the binding still expires after MaxAutomationRunLifetime.
+func (s *Server) EndResumedRun(ctx context.Context, run workflow.RestrictedRun) {
+	store := s.automationRunStore()
+	if store == nil {
+		return
+	}
+	stored, err := store.Get(ctx, run.Ceiling, run.RunID)
+	if err != nil || stored.EventSource != triggerEventSource {
+		return
+	}
+	if _, err := store.End(ctx, run.Ceiling, run.RunID); err != nil {
+		s.logger.Warn("Resumed grant run binding could not be ended", "error", logging.SanitizeLogValue(err.Error()))
+	}
+}
+
 // handleAutomationPostWorkflowRun handles
 // POST /api/v1/automation/runs/{run_id}/workflows/{name}.
 //
@@ -416,15 +454,9 @@ func (s *Server) startGrantRun(ctx context.Context, engine *workflow.Engine, run
 	return exec, nil
 }
 
-// refuseWorkflowStart answers a start the engine refused. A workflow that fails the
-// restricted step-type validation is unprocessable; anything else is an internal error.
+// refuseWorkflowStart answers a start the engine refused. A step the version's
+// permission list does not allow is forbidden; anything else is an internal error.
 func (s *Server) refuseWorkflowStart(w http.ResponseWriter, r *http.Request, run *RunBinding, ev *workflowRunEvidence, err error) {
-	var violations *workflow.RestrictedWorkflowError
-	if errors.As(err, &violations) {
-		s.refuseWorkflowRun(w, r, run, ev, http.StatusUnprocessableEntity,
-			"This workflow is not permitted in restricted automation", "WORKFLOW_NOT_RESTRICTED_SAFE", "restricted_validation_failed")
-		return
-	}
 	if errors.Is(err, workflow.ErrStepNotPermitted) {
 		// The version's permission list does not allow a step (Epic #6900).
 		s.refuseWorkflowRun(w, r, run, ev, http.StatusForbidden,
