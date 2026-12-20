@@ -1255,9 +1255,10 @@ request queues nothing. A queued action that is not delivered within 2 minutes e
 /api/v1/runs/{run_id}/jobs` returns each job's `status` and, for an action, `result_code`:
 `ok`, `self_protect`, `process_changed`, `unsupported`, `not_found`, `permission_denied`,
 `failed`, `expired` or `no_result`. A script job carries a `result_code` only when the
-controller ended it: `rejected`, `not_delivered` or `refused`. `result_detail` carries the
-controller's text for an outcome it assigned itself: `expired, not run`, `sent, no result
-reported`, `refused: locked down`, `steward too old: it does not support this action`, or
+controller ended it: `rejected`, `not_delivered`, `refused` or `deduplicated`. `result_detail`
+carries the controller's text for an outcome it assigned itself: `expired, not run`, `sent, no
+result reported`, `refused: locked down`, `steward too old: it does not support this action`,
+`not run: the same script run was already queued for this device`, or
 `rejected by steward: <reason>`, which names the steward's refusal code. The steward's raw error
 text is never returned. A `self_protect` refusal is visible only as the job `result_code`;
 there is no synchronous 409.
@@ -1275,6 +1276,15 @@ damaged, or a permission list its relay scope is read from is damaged) ends `fai
 `not_delivered`, which only the controller assigns and a steward cannot report; nothing was sent to
 the device. `stderr` carries the reason as text for people to read. The retry of an idempotent run
 that cannot be delivered ends `failed` without that code, because an earlier attempt ran.
+
+A library script job whose device already has the same execution queued and not yet sent (same
+script, device, parameters and pinned version) ends `cancelled` as soon as its run starts, with
+`result_code` `deduplicated` and `result_detail`
+`not run: the same script run was already queued for this device`. Only the controller assigns
+`deduplicated`; a steward cannot report it. Nothing is queued for that job: the queue keeps the
+earlier run's entry, and the job does not follow that entry's result. A run whose jobs are all
+`cancelled` ends `cancelled`, with 0 completed and 0 failed jobs; any other finished run ends `failed`
+when a job failed, expired or reported no result, and `completed` otherwise.
 
 A job whose run's origin was revoked while its command waited in the queue (the person or API key
 that started the run is disabled, deleted or no longer holds `steward:execute-scripts` in the run

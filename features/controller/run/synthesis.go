@@ -103,17 +103,19 @@ func rollbackSynthesis(manager *Manager, executionQueue *scriptmodule.ExecutionQ
 // enqueue queues one execution through queue (the queue entry its caller is
 // allowed: QueueExecution for an inline command or a steward action,
 // QueueStepExecution for a workflow script step) and records it in progress. An
-// execution the queue already holds (ErrDuplicateExecution) is not an error and is
-// not recorded, so a rollback never cancels an entry this synthesis did not queue.
-func (p *synthesisProgress) enqueue(deviceID, executionID string, queue func() error) error {
+// execution the queue already holds (ErrDuplicateExecution) is not an error: it
+// is reported as duplicate and not recorded, so a rollback never cancels an entry
+// this synthesis did not queue. A library script step ends the job of a duplicate
+// (StartScriptStep); an inline command or steward action run leaves it as it is.
+func (p *synthesisProgress) enqueue(deviceID, executionID string, queue func() error) (duplicate bool, err error) {
 	if err := queue(); err != nil {
 		if errors.Is(err, scriptmodule.ErrDuplicateExecution) {
-			return nil
+			return true, nil
 		}
-		return err
+		return false, err
 	}
 	p.queued = append(p.queued, queuedRef{deviceID: deviceID, executionID: executionID})
-	return nil
+	return false, nil
 }
 
 // stampOperatorPrincipal records the operator who created the run on a queue
@@ -256,7 +258,7 @@ func SynthesizeCommandRunForDevices(
 			Metadata:    metadata,
 			Timeout:     timeout,
 		}
-		if err := progress.enqueue(device.ID, qe.ExecutionID, func() error { return executionQueue.QueueExecution(device.ID, qe) }); err != nil {
+		if _, err := progress.enqueue(device.ID, qe.ExecutionID, func() error { return executionQueue.QueueExecution(device.ID, qe) }); err != nil {
 			return "", rollbackSynthesis(manager, executionQueue, runID, progress, fmt.Errorf("synthesize command run: enqueue for device %s: %w", device.ID, err))
 		}
 	}
@@ -397,7 +399,7 @@ func SynthesizeActionRunForDevices(
 			ExpiresAt:   now.Add(scriptmodule.StewardActionTTL),
 			Metadata:    metadata,
 		}
-		if err := progress.enqueue(device.ID, qe.ExecutionID, func() error { return executionQueue.QueueExecution(device.ID, qe) }); err != nil {
+		if _, err := progress.enqueue(device.ID, qe.ExecutionID, func() error { return executionQueue.QueueExecution(device.ID, qe) }); err != nil {
 			return "", rollbackSynthesis(manager, executionQueue, runID, progress, fmt.Errorf("synthesize action run: enqueue for device %s: %w", device.ID, err))
 		}
 	}
