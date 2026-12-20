@@ -177,6 +177,13 @@ func (e *Engine) executeNestedWorkflowAsync(ctx context.Context, workflow Workfl
 	// For async execution, we start the workflow and return immediately
 	// The caller can check the status later if needed
 
+	// The child runs beside its parent: it holds one branch of a grant-bound run until
+	// it ends.
+	releaseBranch, err := e.holdBranches(ctx, Step{Name: workflow.Name, Type: StepTypeWorkflow}, 1)
+	if err != nil {
+		return nil, err
+	}
+
 	// Create timeout context if specified
 	var execCtx context.Context
 	var cancel context.CancelFunc
@@ -190,11 +197,13 @@ func (e *Engine) executeNestedWorkflowAsync(ctx context.Context, workflow Workfl
 	// Start async execution
 	execution, err := e.ExecuteWorkflow(execCtx, workflow, parameters)
 	if err != nil {
+		releaseBranch()
 		if cancel != nil {
 			cancel()
 		}
 		return nil, err
 	}
+	releaseWhenDone(execution, releaseBranch)
 
 	// Release the timeout context when the execution finishes to avoid leaking resources.
 	if cancel != nil {
@@ -475,6 +484,10 @@ func (e *Engine) executeErrorWorkflowAsync(ctx context.Context, workflow Workflo
 	// Create context with timeout if specified. Its cancel is released when the
 	// execution finishes — a deferred cancel would stop the asynchronous error
 	// workflow as soon as this function returned.
+	releaseBranch, err := e.holdBranches(ctx, Step{Name: workflow.Name, Type: StepTypeErrorWorkflow}, 1)
+	if err != nil {
+		return nil, err
+	}
 	execCtx := ctx
 	var cancel context.CancelFunc
 	if timeout > 0 {
@@ -484,11 +497,13 @@ func (e *Engine) executeErrorWorkflowAsync(ctx context.Context, workflow Workflo
 	// Execute the error workflow asynchronously
 	execution, err := e.ExecuteWorkflow(execCtx, workflow, parameters)
 	if err != nil {
+		releaseBranch()
 		if cancel != nil {
 			cancel()
 		}
 		return nil, err
 	}
+	releaseWhenDone(execution, releaseBranch)
 	if cancel != nil {
 		go func() {
 			<-execution.Done
@@ -781,10 +796,16 @@ func (e *Engine) executeComponentSync(ctx context.Context, workflow Workflow, pa
 
 // executeComponentAsync executes a component workflow asynchronously
 func (e *Engine) executeComponentAsync(ctx context.Context, workflow Workflow, parameters map[string]interface{}) (*WorkflowExecution, error) {
-	execution, err := e.ExecuteWorkflow(ctx, workflow, parameters)
+	releaseBranch, err := e.holdBranches(ctx, Step{Name: workflow.Name, Type: StepTypeComposite}, 1)
 	if err != nil {
 		return nil, err
 	}
+	execution, err := e.ExecuteWorkflow(ctx, workflow, parameters)
+	if err != nil {
+		releaseBranch()
+		return nil, err
+	}
+	releaseWhenDone(execution, releaseBranch)
 
 	// Return immediately for async execution
 	return execution, nil
@@ -889,56 +910,98 @@ type compResult struct {
 	err error
 }
 
-// executeTopological runs components in topological order, dispatching all
-// zero-in-degree components in parallel and unlocking dependents as each finishes.
+// topologicalRun is the scheduling state of one executeTopological call.
+type topologicalRun struct {
+	e         *Engine
+	runCtx    context.Context
+	config    *CompositeConfig
+	execution *WorkflowExecution
+	stepName  string
+	limit     int
+	ready     []int
+	running   int
+	results   chan compResult
+}
+
+// startReady starts ready components while fewer than limit are running.
+func (t *topologicalRun) startReady() {
+	for t.running < t.limit && len(t.ready) > 0 {
+		i := t.ready[0]
+		t.ready = t.ready[1:]
+		t.running++
+		go func() {
+			comp := t.config.Components[i]
+			err := t.e.executeComponent(t.runCtx, comp, t.execution, t.stepName)
+			if err != nil {
+				err = t.e.handleComponentFailure(err, comp, t.config.FailurePolicy)
+			}
+			t.results <- compResult{idx: i, err: err}
+		}()
+	}
+}
+
+// executeTopological runs components in topological order, dispatching the
+// zero-in-degree components and unlocking dependents as each finishes. At most
+// MaxConcurrency components run at once (every component when unset): the branches a
+// grant-bound run reserved for the step (componentBranches). Components run under a
+// context the first failure cancels, and the step returns only after every running
+// component has finished, so nothing keeps running (or holding its branch) past it.
 func (e *Engine) executeTopological(ctx context.Context, config *CompositeConfig, execution *WorkflowExecution, stepName string, adjList [][]int, inDegree []int) error {
 	n := len(config.Components)
 	if n == 0 {
 		return nil
 	}
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
 
+	t := &topologicalRun{e: e, runCtx: runCtx, config: config, execution: execution, stepName: stepName,
+		limit: componentLimit(config.MaxConcurrency, n), results: make(chan compResult, n)}
 	// Work on a copy so the original slice is not mutated.
-	curInDegree := make([]int, n)
-	copy(curInDegree, inDegree)
-
-	// Buffer accommodates one result per component so goroutines never block on send.
-	resultChan := make(chan compResult, n)
-
-	dispatch := func(idx int) {
-		go func(i int) {
-			err := e.executeComponent(ctx, config.Components[i], execution, stepName)
-			if err != nil {
-				err = e.handleComponentFailure(err, config.Components[i], config.FailurePolicy)
-			}
-			resultChan <- compResult{idx: i, err: err}
-		}(idx)
-	}
-
-	// Enqueue all components that have no dependencies.
+	curInDegree := append([]int(nil), inDegree...)
 	for i := 0; i < n; i++ {
 		if curInDegree[i] == 0 {
-			dispatch(i)
+			t.ready = append(t.ready, i)
 		}
 	}
+	t.startReady()
 
-	for completed := 0; completed < n; completed++ {
+	var firstErr error
+	done := ctx.Done()
+	for t.running > 0 {
 		select {
-		case res := <-resultChan:
-			if res.err != nil {
-				return res.err
+		case res := <-t.results:
+			t.running--
+			if firstErr = firstError(firstErr, res.err); firstErr != nil {
+				cancelRun()
+			} else {
+				t.unlock(adjList[res.idx], curInDegree)
 			}
-			// Unlock dependents whose last dependency just completed.
-			for _, next := range adjList[res.idx] {
-				curInDegree[next]--
-				if curInDegree[next] == 0 {
-					dispatch(next)
-				}
-			}
-		case <-ctx.Done():
-			return ctx.Err()
+		case <-done:
+			done = nil
+			firstErr = firstError(firstErr, ctx.Err())
+			cancelRun()
 		}
 	}
-	return nil
+	return firstErr
+}
+
+// unlock readies the dependents whose last dependency just completed and starts them.
+func (t *topologicalRun) unlock(dependents, inDegree []int) {
+	for _, next := range dependents {
+		inDegree[next]--
+		if inDegree[next] == 0 {
+			t.ready = append(t.ready, next)
+		}
+	}
+	t.startReady()
+}
+
+// componentLimit is the number of components that may run at once.
+func componentLimit(maxConcurrency, n int) int {
+	if maxConcurrency > 0 && maxConcurrency < n {
+		return maxConcurrency
+	}
+	return n
 }
 
 // executeFanInStep executes a fan-in step that collects and combines results from multiple sources
@@ -1086,4 +1149,33 @@ func (e *Engine) fanInCustom(sourceData []interface{}, transform string) (interf
 	default:
 		return nil, fmt.Errorf("unsupported custom fan-in transform expression: %q", transform)
 	}
+}
+
+// releaseWhenDone calls release once execution has finished.
+func releaseWhenDone(execution *WorkflowExecution, release func()) {
+	go func() {
+		<-execution.Done
+		release()
+	}()
+}
+
+// componentBranches is how many components a composite step runs at once: every
+// synchronous component for the parallel and dependency strategies (MaxConcurrency at a
+// time when it is set), none for the others. An asynchronous component holds its own
+// branch until it ends (executeComponentAsync), so it is not counted here as well.
+func componentBranches(step Step, _ *WorkflowExecution) int {
+	config := step.Composite
+	if config == nil || (config.Strategy != CompositionStrategyParallel && config.Strategy != CompositionStrategyDependency) {
+		return 0
+	}
+	n := 0
+	for _, c := range config.Components {
+		if !c.Async {
+			n++
+		}
+	}
+	if c := config.MaxConcurrency; c > 0 && c < n {
+		return c
+	}
+	return n
 }

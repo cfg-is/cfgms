@@ -127,7 +127,8 @@ type Engine struct {
 	moveResourceToClusterExecutor MoveResourceToClusterStepExecutor
 	scriptExecutor                ScriptStepExecutor
 	publicationVerifier           PublicationVerifier
-	notifyChannels                NotifyChannelResolver
+	resumeGuardFn                 ResumeGuardFunc
+	endRunBinding                 func(ctx context.Context, run RestrictedRun)
 	// contentPerms reads a workflow version's permission list (step_permissions.go).
 	// Without one every run follows the received rule.
 	contentPerms ContentPermissionLookup
@@ -334,16 +335,18 @@ func (e *Engine) ExecuteWorkflow(ctx context.Context, workflow Workflow, variabl
 	return e.startWorkflow(ctx, workflow, variables, nil, RestrictedOptions{})
 }
 
-// ExecuteRestrictedWorkflow starts a workflow as a restricted automation
-// execution bound to run. Only this path lets a script step run: the step queues
-// library scripts under the run's guard reference and the run tenant (the tenant
-// in ctx). It refuses a run without a run id, grant id or authenticated tenant.
+// ExecuteRestrictedWorkflow starts a workflow as a grant-bound execution bound to
+// run. What it may do is its content's permission list plus the script basic set, as
+// for any other trigger; the binding adds the guard, ceiling, bounds and script
+// approver. A script step of the run's own workflow queues library scripts under the
+// run's guard reference and the run tenant (the tenant in ctx). It refuses a run
+// without a run id, grant id or authenticated tenant.
 func (e *Engine) ExecuteRestrictedWorkflow(ctx context.Context, workflow Workflow, variables map[string]interface{}, run RestrictedRun) (*WorkflowExecution, error) {
 	return e.ExecuteRestrictedWorkflowWithOptions(ctx, workflow, variables, run, RestrictedOptions{})
 }
 
 // ExecuteRestrictedWorkflowWithOptions is ExecuteRestrictedWorkflow with the
-// run's bounds and run guard. Every restricted run is bounded: a bound left unset
+// run's bounds and run guard. Every grant-bound run is bounded: a bound left unset
 // in opts takes its default. The guard, when set, runs before every step.
 func (e *Engine) ExecuteRestrictedWorkflowWithOptions(ctx context.Context, workflow Workflow, variables map[string]interface{}, run RestrictedRun, opts RestrictedOptions) (*WorkflowExecution, error) {
 	if run.RunID == "" || run.GrantID == "" {
@@ -469,25 +472,23 @@ func publishedContent(verified bool, version *VersionedWorkflow) (hash, semver s
 // admitWorkflow runs the checks a workflow must pass before an execution starts and
 // returns whether its Publication verified and its resolved inputs. version and owner
 // are the stored version the caller named and the tenant that owns it.
-func (e *Engine) admitWorkflow(ctx context.Context, workflow Workflow, variables map[string]interface{}, restricted *RestrictedRun, version *VersionedWorkflow, owner string) (bool, map[string]interface{}, error) {
+func (e *Engine) admitWorkflow(ctx context.Context, workflow Workflow, variables map[string]interface{}, restricted *RestrictedRun, inherited bool, version *VersionedWorkflow, owner string) (bool, map[string]interface{}, error) {
 	// A script step runs only in a restricted execution or from a version a human
 	// published. Refuse before anything starts so nothing is queued;
 	// executeScriptStep checks again for steps reached through a path this walk
 	// cannot see.
 	publicationVerified := false
-	if restricted == nil && containsScriptStep(workflow.Steps) {
-		publicationVerified = e.verifyExecutingVersion(ctx, workflow, version, owner)
-		if !publicationVerified {
+	if containsScriptStep(workflow.Steps) {
+		switch {
+		case inherited:
+			// A child of a grant-bound run is resolved by name and has no Publication
+			// of its own: its script steps are refused, as in a plain run's child.
 			return false, nil, ErrScriptStepNotRestricted
-		}
-	}
-
-	// A restricted execution is validated against the positive step-type
-	// allowlist before anything starts. This is the only start path for a
-	// restricted run, so there is no restricted execution without validation.
-	if restricted != nil {
-		if err := e.validateRestrictedWorkflow(ctx, workflow); err != nil {
-			return false, nil, err
+		case restricted == nil:
+			publicationVerified = e.verifyExecutingVersion(ctx, workflow, version, owner)
+			if !publicationVerified {
+				return false, nil, ErrScriptStepNotRestricted
+			}
 		}
 	}
 
@@ -513,6 +514,15 @@ func (e *Engine) startWorkflow(ctx context.Context, workflow Workflow, variables
 	version, owner, ctx := takeExecutingVersion(ctx)
 	permsVersion, ctx := takePermissionVersion(ctx)
 
+	// A run a grant-bound run starts is bound to the same grant: it shares the
+	// parent's bounds and guard (already in ctx) and never becomes an unbound run.
+	inherited := false
+	if restricted == nil {
+		if parent := inheritedGrantBinding(ctx); parent != nil {
+			restricted, inherited = parent, true
+		}
+	}
+
 	// Resolve the caller's authenticated tenant from the canonical context key —
 	// never from logging.ExtractTenantFromContext, a logging-only accessor never
 	// meant to gate authorization decisions (Issue #4326) — and inject it into
@@ -531,7 +541,7 @@ func (e *Engine) startWorkflow(ctx context.Context, workflow Workflow, variables
 	var publicationVerified bool
 	var grant *stepGrant
 	if err == nil {
-		publicationVerified, variables, err = e.admitWorkflow(ctx, workflow, variables, restricted, version, owner)
+		publicationVerified, variables, err = e.admitWorkflow(ctx, workflow, variables, restricted, inherited, version, owner)
 	}
 	if err == nil {
 		grant, err = e.admitStepPermissions(ctx, workflow, version, owner, permsVersion, tenantID)
@@ -562,9 +572,9 @@ func (e *Engine) startWorkflow(ctx context.Context, workflow Workflow, variables
 
 	// A restricted run carries its bounds and guard in its context, so every step
 	// reaches them. The wall-time timer starts here and stops with the run.
-	execCtx, releaseRestricted := withRestrictedState(execCtx, cancel, restricted != nil, opts)
+	execCtx, releaseRestricted, guarded := bindGrantRun(execCtx, cancel, restricted, inherited, opts, RestrictedBudget{})
 	// Every step first checks that the run's origin is still live (Epic #6900).
-	execCtx = e.withOriginGate(execCtx, cancel, record, tenantID, restricted != nil && opts.RunGuard != nil)
+	execCtx = e.withOriginGate(execCtx, cancel, record, tenantID, guarded)
 
 	// Merge workflow variables with provided variables
 	mergedVars := make(map[string]interface{})
@@ -580,6 +590,7 @@ func (e *Engine) startWorkflow(ctx context.Context, workflow Workflow, variables
 		WorkflowName:         workflow.Name,
 		TenantID:             tenantID,
 		Restricted:           restricted,
+		noScripts:            inherited,
 		PublicationVerified:  publicationVerified,
 		PublishedScripts:     publishedScripts(publicationVerified, version),
 		PublishedContentHash: publishedHash,
@@ -982,15 +993,14 @@ func (e *Engine) executeStep(ctx context.Context, step Step, execution *Workflow
 }
 
 // dispatchStep runs step through the executor for its type. A restricted
-// execution first checks the step against the restricted-automation policy, so a
-// step reached through a path the start-time walk cannot see (a step built at
-// run time, a fan-out worker) is refused here before anything runs.
+// execution first counts the step against its bounds and run guard. Every
+// execution, grant-bound or not, then checks the step against the permission list of
+// the version it runs (checkDispatchedStep), so a step reached through a path the
+// start-time walk cannot see (a step built at run time, a fan-out worker) is refused
+// here before anything runs.
 func (e *Engine) dispatchStep(ctx context.Context, step Step, execution *WorkflowExecution, key string) error {
 	if execution.Restricted != nil {
 		if err := e.admitRestrictedStep(ctx, step); err != nil {
-			return err
-		}
-		if err := e.checkRestrictedStep(ctx, step, execution.TenantID); err != nil {
 			return err
 		}
 		ctx = markRestrictedLoopBody(ctx, step)
@@ -1018,6 +1028,70 @@ func plainRunner(run func(e *Engine, ctx context.Context, step Step, execution *
 	return func(e *Engine, ctx context.Context, step Step, execution *WorkflowExecution, _ string) error {
 		return run(e, ctx, step, execution)
 	}
+}
+
+// holdingBranches wraps a step runner that starts concurrent work: the branches count
+// returns are reserved against the grant-bound run's concurrent-branch bound for the
+// step's duration (nothing in a plain run).
+func holdingBranches(count func(Step, *WorkflowExecution) int, run func(e *Engine, ctx context.Context, step Step, execution *WorkflowExecution) error) stepRunner {
+	return func(e *Engine, ctx context.Context, step Step, execution *WorkflowExecution, _ string) error {
+		release, err := e.holdBranches(ctx, step, count(step, execution))
+		if err != nil {
+			return err
+		}
+		defer release()
+		return run(e, ctx, step, execution)
+	}
+}
+
+// fanOutRunner runs a fan-out step: the data source is read once, the workers it runs at
+// once are reserved against a grant-bound run's concurrent branches, and the same slice
+// is what the workers are started over.
+func fanOutRunner(e *Engine, ctx context.Context, step Step, execution *WorkflowExecution, _ string) error {
+	data, err := fanOutData(step, execution)
+	if err != nil || len(data) == 0 {
+		if err == nil {
+			e.logger.Info("Fan-out with empty data source", "step", step.Name)
+		}
+		return err
+	}
+	release, err := e.holdBranches(ctx, step, fanOutWorkers(step.FanOut, len(data)))
+	if err != nil {
+		return err
+	}
+	defer release()
+	return e.executeFanOutStep(ctx, step, execution, data)
+}
+
+// fanOutData reads the data source of a fan-out step as a slice.
+func fanOutData(step Step, execution *WorkflowExecution) ([]interface{}, error) {
+	if step.FanOut == nil {
+		return nil, NewWorkflowError(
+			ErrorCodeValidation,
+			"fan-out configuration is required",
+			step.Name,
+			step.Type,
+			fmt.Errorf("fan-out configuration is nil"),
+		).WithVariableState(execution.GetVariables())
+	}
+	dataSource, exists := execution.GetVariable(step.FanOut.DataSource)
+	if !exists {
+		return nil, fmt.Errorf("step %s: data source variable '%s' not found", step.Name, step.FanOut.DataSource)
+	}
+	dataSlice, ok := dataSource.([]interface{})
+	if !ok {
+		return nil, fmt.Errorf("step %s: data source must be an array, got %T", step.Name, dataSource)
+	}
+	return dataSlice, nil
+}
+
+// fanOutWorkers is how many workers a fan-out over items runs at once: every item, or
+// MaxConcurrency at a time when it is set.
+func fanOutWorkers(config *FanOutConfig, items int) int {
+	if config.MaxConcurrency > 0 && config.MaxConcurrency < items {
+		return config.MaxConcurrency
+	}
+	return items
 }
 
 func init() {
@@ -1053,10 +1127,10 @@ func init() {
 		StepTypeSemaphore:             plainRunner((*Engine).executeSemaphoreStep),
 		StepTypeLock:                  plainRunner((*Engine).executeLockStep),
 		StepTypeWaitGroup:             plainRunner((*Engine).executeWaitGroupStep),
-		StepTypeFanOut:                plainRunner((*Engine).executeFanOutStep),
+		StepTypeFanOut:                fanOutRunner,
 		StepTypeFanIn:                 plainRunner((*Engine).executeFanInStep),
 		StepTypeErrorWorkflow:         plainRunner((*Engine).executeErrorWorkflowStep),
-		StepTypeComposite:             plainRunner((*Engine).executeCompositeStep),
+		StepTypeComposite:             holdingBranches(componentBranches, (*Engine).executeCompositeStep),
 		StepTypeTransform:             extension,
 		StepTypeQueryRingHealth:       extension,
 		StepTypeSetHARole:             extension,
@@ -1105,7 +1179,7 @@ func (e *Engine) executeExtensionStep(ctx context.Context, step Step, execution 
 // backstop behind the start-time walk: a step the walk missed still fails closed.
 func (e *Engine) executeScriptStep(ctx context.Context, step Step, execution *WorkflowExecution, key string) error {
 	switch {
-	case execution.Restricted == nil && !execution.PublicationVerified:
+	case execution.noScripts, execution.Restricted == nil && !execution.PublicationVerified:
 		return ErrScriptStepNotRestricted
 	case e.scriptExecutor == nil:
 		return fmt.Errorf("script executor not configured")
@@ -1214,6 +1288,11 @@ func (e *Engine) executeParallelStep(ctx context.Context, step Step, execution *
 			return err
 		}
 	}
+	releaseBranches, err := e.holdBranches(ctx, step, len(step.Steps))
+	if err != nil {
+		return err
+	}
+	defer releaseBranches()
 	var wg sync.WaitGroup
 	errChan := make(chan error, len(step.Steps))
 
@@ -1728,35 +1807,8 @@ func (e *Engine) runFanOutWorker(workCtx context.Context, step Step, execution *
 	return result
 }
 
-func (e *Engine) executeFanOutStep(ctx context.Context, step Step, execution *WorkflowExecution) error {
-	if step.FanOut == nil {
-		return NewWorkflowError(
-			ErrorCodeValidation,
-			"fan-out configuration is required",
-			step.Name,
-			step.Type,
-			fmt.Errorf("fan-out configuration is nil"),
-		).WithVariableState(execution.GetVariables())
-	}
-
+func (e *Engine) executeFanOutStep(ctx context.Context, step Step, execution *WorkflowExecution, dataSlice []interface{}) error {
 	config := step.FanOut
-
-	// Get the data source
-	dataSource, exists := execution.GetVariable(config.DataSource)
-	if !exists {
-		return fmt.Errorf("step %s: data source variable '%s' not found", step.Name, config.DataSource)
-	}
-
-	// Convert data source to slice for iteration
-	dataSlice, ok := dataSource.([]interface{})
-	if !ok {
-		return fmt.Errorf("step %s: data source must be an array, got %T", step.Name, dataSource)
-	}
-
-	if len(dataSlice) == 0 {
-		e.logger.Info("Fan-out with empty data source", "step", step.Name)
-		return nil
-	}
 
 	e.logger.Info("Starting fan-out", "step", step.Name, "items", len(dataSlice), "max_concurrency", config.MaxConcurrency)
 
@@ -1898,16 +1950,12 @@ func rejectionReason(cause error) string {
 	case errors.Is(cause, ErrScriptStepNotRestricted):
 		return "script_step_not_permitted"
 	}
-	var restricted *RestrictedWorkflowError
-	if errors.As(cause, &restricted) {
-		return "restricted_validation_failed"
-	}
 	return "refused"
 }
 
 // recordRejectedExecution stores an execution that failed before starting (its
 // inputs violated the workflow's declaration, a script step was not permitted, a
-// restricted run failed validation, or the executing version's owner did not match
+// step was not on the version's permission list, or the executing version's owner did not match
 // the run record) so the failure is visible in the execution history. No steps run.
 func (e *Engine) recordRejectedExecution(ctx context.Context, workflow Workflow, cause error, record *RunRecord) *WorkflowExecution {
 	tenantID, _ := ctx.Value(ctxkeys.TenantID).(string)

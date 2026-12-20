@@ -360,12 +360,9 @@ func TestRestrictedBounds_GuardSeesEveryStepType(t *testing.T) {
 
 func TestRestrictedBounds_GuardRunsBeforeEveryAllowedStepType(t *testing.T) {
 	// Whatever the step type, a failing guard stops the run before the step's
-	// executor runs: each allowed type, alone, is stopped after one guard call.
+	// executor runs: each step type, alone, is stopped after one guard call.
 	allowed := 0
-	for stepType, policy := range restrictedStepPolicies {
-		if !policy.allowed {
-			continue
-		}
+	for stepType := range stepPermissionTable {
 		allowed++
 		t.Run(string(stepType), func(t *testing.T) {
 			engine, scripts := newRestrictedEngine(t)
@@ -373,9 +370,6 @@ func TestRestrictedBounds_GuardRunsBeforeEveryAllowedStepType(t *testing.T) {
 			guard := func(context.Context) error { calls.Add(1); return errors.New("grant revoked") }
 
 			step := Step{Name: "only", Type: stepType}
-			if stepType == StepTypeNotify {
-				step = notifyStep("only", configuredChannelURL)
-			}
 			exec := runBounded(t, engine, Workflow{Name: "wf", Steps: []Step{step}}, nil, RestrictedOptions{RunGuard: guard})
 
 			assertStoppedWith(t, exec, StatusCancelled, ErrRestrictedRunGuardStopped, "grant revoked")
@@ -384,6 +378,23 @@ func TestRestrictedBounds_GuardRunsBeforeEveryAllowedStepType(t *testing.T) {
 		})
 	}
 	assert.NotZero(t, allowed)
+
+	// The workers of a real fan-out are guarded too: the guard allows the fan-out step
+	// itself and refuses the first worker step, which stops the other workers.
+	t.Run("fan_out workers", func(t *testing.T) {
+		engine, scripts := newRestrictedEngine(t)
+		var calls atomic.Int32
+		guard := func(context.Context) error {
+			if calls.Add(1) > 1 {
+				return errors.New("grant revoked")
+			}
+			return nil
+		}
+		exec := runBounded(t, engine, fanOutWorkflow(3, 0, restrictedDelayStep("w")), fanOutItems(3), RestrictedOptions{RunGuard: guard})
+		assertStoppedWith(t, exec, StatusCancelled, ErrRestrictedRunGuardStopped, "grant revoked")
+		assert.EqualValues(t, 2, calls.Load())
+		assert.Zero(t, scripts.runs.Load())
+	})
 }
 
 func TestRestrictedBounds_RunWithoutGuardRuns(t *testing.T) {

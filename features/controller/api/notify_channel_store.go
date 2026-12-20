@@ -17,7 +17,6 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/cfgis/cfgms/features/workflow"
 	"github.com/cfgis/cfgms/pkg/logging"
 	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
 )
@@ -431,21 +430,4 @@ func (s *NotifyChannelStore) IsTenantChannel(ctx context.Context, tenantID, rawU
 		}
 	}
 	return found, nil
-}
-
-// NotifyChannelResolver returns the resolver to install on the workflow engine
-// (workflow.WithNotifyChannels). It answers from the notify channel store the
-// server holds when it is asked, so it can be built before the store is wired. With
-// no store it refuses every destination.
-func (s *Server) NotifyChannelResolver() workflow.NotifyChannelResolver {
-	return serverNotifyChannelResolver{s: s}
-}
-
-// serverNotifyChannelResolver reads the store through the server on every call.
-type serverNotifyChannelResolver struct{ s *Server }
-
-var _ workflow.NotifyChannelResolver = serverNotifyChannelResolver{}
-
-func (r serverNotifyChannelResolver) IsTenantChannel(ctx context.Context, tenantID, rawURL string) (bool, error) {
-	return r.s.NotifyChannelStore().IsTenantChannel(ctx, tenantID, rawURL)
 }

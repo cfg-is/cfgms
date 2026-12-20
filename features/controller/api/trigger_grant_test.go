@@ -520,35 +520,28 @@ func TestTriggerGrantFire_GrantTenantMismatchIsUnavailable(t *testing.T) {
 }
 
 // withNotifyEngine rebuilds the fixture's engine the way the controller builds it for
-// notify (the real resolver over the server's notify channel store, a client trusting
-// rcv's own certificate) and returns the channel store.
-func (f *triggerFireFixture) withNotifyEngine(t *testing.T, rcv *notifyReceiver) *NotifyChannelStore {
+// notify (a client trusting rcv's own certificate).
+func (f *triggerFireFixture) withNotifyEngine(t *testing.T, rcv *notifyReceiver) {
 	t.Helper()
-	store, err := NewNotifyChannelStore(f.server.workflowHandler.configStore)
-	require.NoError(t, err)
-	f.server.SetNotifyChannelStore(store)
 	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: rcv.Certificate().Raw})
 	client := workflow.NewHTTPClient(workflow.HTTPClientConfig{AllowPrivateNetworks: true, RootCAPEM: caPEM})
 	engine := workflow.NewEngine(workflow.NewWorkflowModuleFactory(nil, nil), logging.NewNoopLogger(), nil, nil, nil, nil, nil,
-		workflow.WithNotifyChannels(f.server.NotifyChannelResolver()), workflow.WithHTTPClient(client),
+		workflow.WithHTTPClient(client),
 		workflow.WithContentPermissionLookup(workflowStepPermissionsIn(f.server.workflowHandler.configStore)))
 	t.Cleanup(engine.Shutdown)
 	f.engine, f.firer.Engine, f.server.workflowHandler.engine = engine, engine, engine
-	return store
 }
 
-// TestTriggerGrantFire_NotifyOnlyToRegisteredChannels: a trigger-started grant run is a
-// restricted run: its notify step is delivered to a channel registered in the run's
-// tenant, and refused by the engine (the target's start fails) when the destination is
-// not registered there.
-func TestTriggerGrantFire_NotifyOnlyToRegisteredChannels(t *testing.T) {
+// TestTriggerGrantFire_NotifyFollowsTheVersionList: a trigger-started grant run acts with
+// its version's permission list like any other trigger: a version whose list holds
+// workflow:notify delivers its notify step, whatever the tenant's channel registry holds.
+func TestTriggerGrantFire_NotifyFollowsTheVersionList(t *testing.T) {
 	rcv := newNotifyReceiver(t)
 	f := newTriggerFireFixture(t)
-	channels := f.withNotifyEngine(t, rcv)
+	f.withNotifyEngine(t, rcv)
 	vw := approvedVersion("1.0.0")
 	vw.Steps = []workflow.Step{notifyRunStep(rcv.URL)}
 	f.publishVersion(t, vw)
-	// A notify step runs only in a version a person set a list on (Epic #6900).
 	cs := f.server.workflowHandler.configStore
 	setWorkflowPerms(t, cs, tsMSPA, storedWorkflow(t, cs, tsMSPA, vw.Name, "1.0.0"), "workflow:notify")
 	alice := f.person(t, "ts-alice", tsMSPA, false, grantPerms...)
@@ -556,18 +549,10 @@ func TestTriggerGrantFire_NotifyOnlyToRegisteredChannels(t *testing.T) {
 	require.NoError(t, f.mgr.CreateTrigger(ctxFor(alice, tsMSPA), grantTrigger("n", "1.0.0", grantID, tenantsScope(scClient1))))
 
 	reason, got := f.fireScoped(t, alice, "n", nil)
-	require.Empty(t, reason, "a refused start of the only target is the fire's failure, not a refusal")
-	assert.Equal(t, trigger.FireOutcomeFailed, got.LastFire.Outcome)
-	assert.Equal(t, trigger.FireReasonStartFailed, got.LastFire.Runs[0].ErrorReason, "unregistered destination: the restricted engine refuses")
-	assert.Empty(t, rcv.received(), "nothing delivered")
-
-	_, err := channels.Create(context.Background(), scClient1, "ops", rcv.URL, "admin-1")
-	require.NoError(t, err)
-	reason, got = f.fireScoped(t, alice, "n", nil)
 	require.Empty(t, reason)
 	exec := waitDoneIn(t, f.engine, scClient1, got.LastFire.Runs[0].ExecutionID)
 	require.Equal(t, workflow.StatusCompleted, exec.GetStatus(), "%v", exec.GetError())
-	require.Len(t, rcv.received(), 1, "delivered to the run tenant's registered channel")
+	require.Len(t, rcv.received(), 1, "delivered: the list allows notify and no channel rule applies")
 }
 
 // scriptTriggerFixture is the grant route's workflow-run fixture (real script library,

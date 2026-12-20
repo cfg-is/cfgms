@@ -285,7 +285,9 @@ const (
 	StepTypeScript StepType = "script"
 )
 
-// RestrictedRun identifies the automation run a restricted execution belongs to.
+// RestrictedRun identifies the automation run a grant-bound execution belongs to. The
+// binding holds the run to its grant (guard, ceiling, bounds, script approver); what
+// the run may do is its content's permission list plus the script basic set.
 // RunID and GrantID are the persisted guard reference a queued command carries, so
 // revoking the grant or ending the run cancels the commands the run queued.
 // Ceiling is the tenant bound the library approval is resolved under.
@@ -408,6 +410,12 @@ type WorkflowExecution struct {
 	// under a restricted automation run (script) read it; the unrestricted path
 	// leaves it nil.
 	Restricted *RestrictedRun `json:"-"`
+
+	// noScripts is true for an execution whose script steps are refused even though
+	// it is grant-bound: a child run resolved by name and a fan-out worker. Neither
+	// has a Publication of its own, so in a plain run both are refused; a grant-bound
+	// run follows the same rule. Set by the engine only.
+	noScripts bool
 
 	// PublicationVerified is true only for an execution outside an automation
 	// grant whose caller named the stored version it runs (WithExecutingVersion)
