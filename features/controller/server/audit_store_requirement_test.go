@@ -104,7 +104,7 @@ func TestServer_New_FailsWhenProviderDeclinesAuditStore(t *testing.T) {
 	cfg := &config.Config{
 		ListenAddr:  "127.0.0.1:0",
 		Certificate: &config.CertificateConfig{EnableCertManagement: false},
-		Storage:     createTestStorageConfig(tempDir, "audit-declined"),
+		Storage:     createTestStorageConfig(t, tempDir, "audit-declined"),
 	}
 
 	srv, newErr := New(cfg, logging.NewNoopLogger())
@@ -130,7 +130,7 @@ func TestServer_New_SucceedsWhenAuditStoreAvailable(t *testing.T) {
 	cfg := &config.Config{
 		ListenAddr:  "127.0.0.1:0",
 		Certificate: &config.CertificateConfig{EnableCertManagement: false},
-		Storage:     createTestStorageConfig(tempDir, "audit-available"),
+		Storage:     createTestStorageConfig(t, tempDir, "audit-available"),
 	}
 
 	srv, err := New(cfg, logging.NewNoopLogger())

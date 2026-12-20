@@ -20,7 +20,6 @@ import (
 	"github.com/cfgis/cfgms/features/controller/config"
 	"github.com/cfgis/cfgms/features/modules/stdlib/script"
 	"github.com/cfgis/cfgms/features/workflow"
-	"github.com/cfgis/cfgms/pkg/cert"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
 )
@@ -53,11 +52,7 @@ func approverWiringConfig(t *testing.T) *config.Config {
 	t.Helper()
 	tempDir := t.TempDir()
 	caDir := tempDir + "/ca"
-	_, err := cert.NewManager(&cert.ManagerConfig{
-		StoragePath: tempDir,
-		CAConfig:    &cert.CAConfig{Organization: "Script Approver Wiring Test", Country: "US", ValidityDays: 3650},
-	})
-	require.NoError(t, err, "failed to create test CA")
+	PreInitControllerForTest(t, tempDir, caDir)
 	return &config.Config{
 		ListenAddr: "127.0.0.1:0",
 		Certificate: &config.CertificateConfig{
@@ -66,13 +61,12 @@ func approverWiringConfig(t *testing.T) *config.Config {
 			Server:               &config.ServerCertificateConfig{CommonName: "script-approver-wiring-controller", Organization: "Script Approver Wiring Test"},
 		},
 		Transport: &config.TransportConfig{ListenAddr: "127.0.0.1:0", UseCertManager: true, MaxConnections: 10},
-		Storage:   createTestStorageConfig(tempDir, "script-approver-wiring"),
+		Storage:   createTestStorageConfig(t, tempDir, "script-approver-wiring"),
 	}
 }
 
 func newApproverWiringFixture(t *testing.T) *approverWiringFixture {
 	t.Helper()
-	t.Setenv("CFGMS_SECRETS_REPO_PATH", t.TempDir())
 	srv := servernewCharNewServer(t, approverWiringConfig(t), logging.NewNoopLogger())
 	require.NotNil(t, srv.httpServer)
 	require.NotNil(t, srv.workflowEngine, "the workflow engine must be wired")

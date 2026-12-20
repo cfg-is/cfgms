@@ -14,6 +14,7 @@ import (
 
 	"github.com/cfgis/cfgms/features/controller/config"
 	"github.com/cfgis/cfgms/features/controller/initialization"
+	"github.com/cfgis/cfgms/pkg/cert"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
@@ -28,10 +29,14 @@ import (
 // package without name clashes.
 
 // servernewCharConfig returns a single-node OSS-composite config whose data
-// lives entirely under t.TempDir().
+// lives under t.TempDir(), with a secrets repository of the test's own
+// (testSecretsRepo) and a SQLite file that already holds the schema
+// (seedSQLiteSchemaForTest).
 func servernewCharConfig(t *testing.T) *config.Config {
 	t.Helper()
 	dir := t.TempDir()
+	testSecretsRepo(t)
+	seedSQLiteSchemaForTest(t, filepath.Join(dir, "cfgms.db"))
 	return &config.Config{
 		ListenAddr:  "127.0.0.1:0",
 		Certificate: &config.CertificateConfig{EnableCertManagement: false},
@@ -341,6 +346,17 @@ func TestServernewChar_CertificateManager(t *testing.T) {
 
 	t.Run("enabled with custom validity days and common names", func(t *testing.T) {
 		cfg := servernewCharCertConfig(t)
+		// The custom names and validity apply when New mints the transport and
+		// signing certificates, so this controller gets a CA of its own that
+		// holds neither yet, not the pre-provisioned template.
+		certDir := t.TempDir()
+		_, err := cert.NewManager(&cert.ManagerConfig{
+			StoragePath: certDir,
+			CAConfig:    &cert.CAConfig{Organization: "Test Org", Country: "US", ValidityDays: 3650},
+		})
+		require.NoError(t, err)
+		cfg.Certificate.CAPath = filepath.Join(certDir, "ca")
+		require.NoError(t, initialization.CreateLegacyMarker(cfg.Certificate.CAPath))
 		cfg.Certificate.InternalCertValidityDays = 30
 		cfg.Certificate.SigningCertValidityDays = 365
 		cfg.Certificate.Internal = &config.InternalCertConfig{CommonName: "servernew-char-internal"}
@@ -349,6 +365,12 @@ func TestServernewChar_CertificateManager(t *testing.T) {
 
 		require.NotNil(t, srv.certManager)
 		assert.NotNil(t, srv.certProvisioningService)
+		signing, err := srv.certManager.GetCurrentCertForPurpose(cert.PurposeSigning)
+		require.NoError(t, err)
+		assert.Equal(t, "servernew-char-signer", signing.CommonName, "New mints the signing certificate from the configured name")
+		transport, err := srv.certManager.GetCurrentCertForPurpose(cert.PurposeTransport)
+		require.NoError(t, err)
+		assert.Equal(t, "servernew-char-internal", transport.CommonName, "New mints the transport certificate from the configured name")
 	})
 
 	t.Run("an uninitialized CA is refused with ErrNotInitialized", func(t *testing.T) {

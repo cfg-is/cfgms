@@ -11,7 +11,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/cfgis/cfgms/features/controller/config"
-	"github.com/cfgis/cfgms/pkg/cert"
 	"github.com/cfgis/cfgms/pkg/logging"
 )
 
@@ -31,16 +30,7 @@ func TestServer_New_WiresNonceStoreIntoAPIServer(t *testing.T) {
 
 	tempDir := t.TempDir()
 	caDir := tempDir + "/ca"
-	_, err := cert.NewManager(&cert.ManagerConfig{
-		StoragePath: tempDir,
-		CAConfig: &cert.CAConfig{
-			Organization: "Nonce Store Wiring Test",
-			Country:      "US",
-			ValidityDays: 3650,
-		},
-		LoadExistingCA: false,
-	})
-	require.NoError(t, err, "failed to create test CA")
+	PreInitControllerForTest(t, tempDir, caDir)
 
 	cfg := &config.Config{
 		ListenAddr: "127.0.0.1:0",
@@ -62,7 +52,7 @@ func TestServer_New_WiresNonceStoreIntoAPIServer(t *testing.T) {
 		// IPTrustStore and AlertStore); SQLitePath is required for the rest of
 		// the composite. Without both, GetNonceStore returns nil and this test
 		// would be a false positive.
-		Storage: createTestStorageConfig(tempDir, "nonce-wiring"),
+		Storage: createTestStorageConfig(t, tempDir, "nonce-wiring"),
 	}
 
 	srv, err := New(cfg, logger)

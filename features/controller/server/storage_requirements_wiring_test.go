@@ -14,7 +14,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/cfgis/cfgms/features/controller/config"
-	"github.com/cfgis/cfgms/pkg/cert"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
@@ -178,16 +177,7 @@ func newRegistrationWorkflowTestConfig(t *testing.T, workflow string) *config.Co
 	// cert.NewManager with StoragePath=tempDir stores the CA at tempDir/ca/;
 	// CAPath is tempDir+"/ca" so loadExistingCertificateManager derives StoragePath=tempDir.
 	caDir := tempDir + "/ca"
-	_, err := cert.NewManager(&cert.ManagerConfig{
-		StoragePath: tempDir,
-		CAConfig: &cert.CAConfig{
-			Organization: "Storage Requirements Test",
-			Country:      "US",
-			ValidityDays: 3650,
-		},
-		LoadExistingCA: false,
-	})
-	require.NoError(t, err, "failed to create test CA")
+	PreInitControllerForTest(t, tempDir, caDir)
 
 	return &config.Config{
 		ListenAddr: "127.0.0.1:0",
@@ -204,7 +194,7 @@ func newRegistrationWorkflowTestConfig(t *testing.T, workflow string) *config.Co
 			UseCertManager: true,
 			MaxConnections: 10,
 		},
-		Storage:      createTestStorageConfig(tempDir, "storage-requirements"),
+		Storage:      createTestStorageConfig(t, tempDir, "storage-requirements"),
 		Registration: &config.RegistrationConfig{Workflow: workflow},
 	}
 }

@@ -12,7 +12,6 @@ import (
 
 	"github.com/cfgis/cfgms/features/controller/config"
 	"github.com/cfgis/cfgms/features/workflow"
-	"github.com/cfgis/cfgms/pkg/cert"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
 )
@@ -29,16 +28,7 @@ func TestServer_New_WiresWorkflowScriptExecutor(t *testing.T) {
 
 	tempDir := t.TempDir()
 	caDir := tempDir + "/ca"
-	_, err := cert.NewManager(&cert.ManagerConfig{
-		StoragePath: tempDir,
-		CAConfig: &cert.CAConfig{
-			Organization: "Workflow Script Wiring Test",
-			Country:      "US",
-			ValidityDays: 3650,
-		},
-		LoadExistingCA: false,
-	})
-	require.NoError(t, err, "failed to create test CA")
+	PreInitControllerForTest(t, tempDir, caDir)
 
 	cfg := &config.Config{
 		ListenAddr: "127.0.0.1:0",
@@ -55,7 +45,7 @@ func TestServer_New_WiresWorkflowScriptExecutor(t *testing.T) {
 			UseCertManager: true,
 			MaxConnections: 10,
 		},
-		Storage: createTestStorageConfig(tempDir, "workflow-script-wiring"),
+		Storage: createTestStorageConfig(t, tempDir, "workflow-script-wiring"),
 	}
 
 	srv, err := New(cfg, logger)

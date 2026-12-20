@@ -1081,7 +1081,7 @@ func TestServerNewPublicBetaRejectsInvalidSigningRoots(t *testing.T) {
 	cfg.SecurityProfile = config.SecurityProfilePublicBeta
 	cfg.Execution.RequireSignedAdhoc = true
 	cfg.DataDir = filepath.Join(root, "data")
-	cfg.Storage = createTestStorageConfig(root, "public-beta-invalid-roots")
+	cfg.Storage = createTestStorageConfig(t, root, "public-beta-invalid-roots")
 	cfg.Certificate.CAPath = caRoot
 	cfg.Transport.ExternalAddress = "controller.test"
 
@@ -1118,7 +1118,7 @@ func TestServerNewPublicBetaRejectsExpiredSigningRoots(t *testing.T) {
 	cfg.SecurityProfile = config.SecurityProfilePublicBeta
 	cfg.Execution.RequireSignedAdhoc = true
 	cfg.DataDir = filepath.Join(root, "data")
-	cfg.Storage = createTestStorageConfig(root, "public-beta-expired-roots")
+	cfg.Storage = createTestStorageConfig(t, root, "public-beta-expired-roots")
 	cfg.Certificate.CAPath = caRoot
 	cfg.Transport.ExternalAddress = "controller.test"
 

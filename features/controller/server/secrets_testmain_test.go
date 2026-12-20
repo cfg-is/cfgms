@@ -19,8 +19,10 @@ func TestMain(m *testing.M) {
 		fmt.Fprintf(os.Stderr, "provision server test secrets: %v\n", err)
 		os.Exit(1)
 	}
+	sharedSecretsRepo = os.Getenv("CFGMS_SECRETS_REPO_PATH")
 
 	exitCode := m.Run()
+	removeControllerTemplates()
 	cleanup()
 	os.Exit(exitCode)
 }

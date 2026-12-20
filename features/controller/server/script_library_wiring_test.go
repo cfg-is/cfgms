@@ -9,7 +9,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/cfgis/cfgms/features/controller/config"
-	"github.com/cfgis/cfgms/pkg/cert"
 	"github.com/cfgis/cfgms/pkg/logging"
 )
 
@@ -21,16 +20,7 @@ func TestServer_New_WiresScriptLibrary(t *testing.T) {
 
 	tempDir := t.TempDir()
 	caDir := tempDir + "/ca"
-	_, err := cert.NewManager(&cert.ManagerConfig{
-		StoragePath: tempDir,
-		CAConfig: &cert.CAConfig{
-			Organization: "Script Library Wiring Test",
-			Country:      "US",
-			ValidityDays: 3650,
-		},
-		LoadExistingCA: false,
-	})
-	require.NoError(t, err, "failed to create test CA")
+	PreInitControllerForTest(t, tempDir, caDir)
 
 	cfg := &config.Config{
 		ListenAddr: "127.0.0.1:0",
@@ -51,7 +41,7 @@ func TestServer_New_WiresScriptLibrary(t *testing.T) {
 		// which always includes a CaseStore (SQLiteCaseStore). Without SQLitePath
 		// the bundle is absent and GetCaseStore returns nil, which would make this
 		// test a false positive.
-		Storage: createTestStorageConfig(tempDir, "script-library-wiring"),
+		Storage: createTestStorageConfig(t, tempDir, "script-library-wiring"),
 	}
 
 	srv, err := New(cfg, logger)

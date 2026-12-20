@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"net"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -49,10 +50,9 @@ type revocationTestEnv struct {
 // blocks until its (possibly interceptor-wrapped) context is done.
 func startRevocationServer(t *testing.T, checker streamRevocationChecker, interval time.Duration, observer ...revokedPeerObserver) *revocationTestEnv {
 	t.Helper()
-	mgr, err := cert.NewManager(&cert.ManagerConfig{
-		StoragePath: t.TempDir(),
-		CAConfig:    &cert.CAConfig{Organization: "Test", Country: "US", ValidityDays: 30},
-	})
+	certRoot := t.TempDir()
+	PreInitControllerForTest(t, certRoot, filepath.Join(certRoot, "ca"))
+	mgr, err := cert.NewManager(&cert.ManagerConfig{StoragePath: certRoot, LoadExistingCA: true})
 	require.NoError(t, err)
 	if checker == nil {
 		checker = mgr

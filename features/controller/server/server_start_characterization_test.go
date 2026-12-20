@@ -13,7 +13,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/cfgis/cfgms/features/controller/config"
-	"github.com/cfgis/cfgms/features/controller/initialization"
 	"github.com/cfgis/cfgms/pkg/audit"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
@@ -78,7 +77,7 @@ func serverstartCharBuild(t *testing.T, logger logging.Logger, withTransport boo
 		CertPath:          certPath,
 		DataDir:           root + "/data",
 		AdminBundlePath:   root + "/admin.bundle.yaml",
-		Storage:           createTestStorageConfig(root, "serverstart-char"),
+		Storage:           createTestStorageConfig(t, root, "serverstart-char"),
 		Certificate: &config.CertificateConfig{
 			EnableCertManagement: true,
 			CAPath:               certPath + "/ca",
@@ -97,8 +96,11 @@ func serverstartCharBuild(t *testing.T, logger logging.Logger, withTransport boo
 			MaxConnections: 10,
 		}
 	}
-	_, err = initialization.Run(cfg, logger)
-	require.NoError(t, err, "initialization.Run")
+	templateName := "serverstart-char"
+	if withTransport {
+		templateName += "-transport"
+	}
+	initializeControllerForTest(t, templateName, root, cfg)
 
 	srv, err := New(cfg, logger)
 	require.NoError(t, err)

@@ -11,7 +11,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/cfgis/cfgms/features/controller/config"
-	"github.com/cfgis/cfgms/pkg/cert"
 	eginterfaces "github.com/cfgis/cfgms/pkg/entitygraph/interfaces"
 	egtypes "github.com/cfgis/cfgms/pkg/entitygraph/types"
 	"github.com/cfgis/cfgms/pkg/logging"
@@ -34,16 +33,7 @@ func TestServer_New_WiresEntityGraphProviderIntoAPIServer(t *testing.T) {
 	// cert.NewManager with StoragePath=tempDir stores the CA at tempDir/ca/;
 	// CAPath is tempDir+"/ca" so loadExistingCertificateManager derives StoragePath=tempDir.
 	caDir := tempDir + "/ca"
-	_, err := cert.NewManager(&cert.ManagerConfig{
-		StoragePath: tempDir,
-		CAConfig: &cert.CAConfig{
-			Organization: "EG Wiring Test",
-			Country:      "US",
-			ValidityDays: 3650,
-		},
-		LoadExistingCA: false,
-	})
-	require.NoError(t, err, "failed to create test CA")
+	PreInitControllerForTest(t, tempDir, caDir)
 
 	cfg := &config.Config{
 		ListenAddr: "127.0.0.1:0",
@@ -63,7 +53,7 @@ func TestServer_New_WiresEntityGraphProviderIntoAPIServer(t *testing.T) {
 		// createTestStorageConfig sets FlatfileRoot and SQLitePath, putting the
 		// controller into OSS composite mode so initializeEntityGraphProvider
 		// opens a dedicated entitygraph.db alongside the main SQLite file.
-		Storage: createTestStorageConfig(tempDir, "eg-wiring"),
+		Storage: createTestStorageConfig(t, tempDir, "eg-wiring"),
 	}
 
 	srv, err := New(cfg, logger)
@@ -106,16 +96,7 @@ func TestServer_New_WiresTenantResolverIntoEntityGraphProvider(t *testing.T) {
 
 	tempDir := t.TempDir()
 	caDir := tempDir + "/ca"
-	_, err := cert.NewManager(&cert.ManagerConfig{
-		StoragePath: tempDir,
-		CAConfig: &cert.CAConfig{
-			Organization: "EG Tenant Resolver Wiring Test",
-			Country:      "US",
-			ValidityDays: 3650,
-		},
-		LoadExistingCA: false,
-	})
-	require.NoError(t, err, "failed to create test CA")
+	PreInitControllerForTest(t, tempDir, caDir)
 
 	cfg := &config.Config{
 		ListenAddr: "127.0.0.1:0",
@@ -132,7 +113,7 @@ func TestServer_New_WiresTenantResolverIntoEntityGraphProvider(t *testing.T) {
 			UseCertManager: true,
 			MaxConnections: 10,
 		},
-		Storage: createTestStorageConfig(tempDir, "eg-tenant-resolver-wiring"),
+		Storage: createTestStorageConfig(t, tempDir, "eg-tenant-resolver-wiring"),
 	}
 
 	srv, err := New(cfg, logger)

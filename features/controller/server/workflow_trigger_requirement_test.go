@@ -99,7 +99,7 @@ func TestServer_New_FailsWhenProviderDeclinesTriggerStore(t *testing.T) {
 	cfg := &config.Config{
 		ListenAddr:  "127.0.0.1:0",
 		Certificate: &config.CertificateConfig{EnableCertManagement: false},
-		Storage:     createTestStorageConfig(tempDir, "trigger-declined"),
+		Storage:     createTestStorageConfig(t, tempDir, "trigger-declined"),
 	}
 
 	srv, newErr := New(cfg, logging.NewNoopLogger())
@@ -125,7 +125,7 @@ func TestServer_New_SucceedsWhenTriggerStoreAvailable(t *testing.T) {
 	cfg := &config.Config{
 		ListenAddr:  "127.0.0.1:0",
 		Certificate: &config.CertificateConfig{EnableCertManagement: false},
-		Storage:     createTestStorageConfig(tempDir, "trigger-available"),
+		Storage:     createTestStorageConfig(t, tempDir, "trigger-available"),
 	}
 
 	srv, err := New(cfg, logging.NewNoopLogger())

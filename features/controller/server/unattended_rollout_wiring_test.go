@@ -9,7 +9,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/cfgis/cfgms/features/controller/config"
-	"github.com/cfgis/cfgms/pkg/cert"
 	"github.com/cfgis/cfgms/pkg/logging"
 )
 
@@ -19,16 +18,7 @@ import (
 func TestUnattendedRolloutStoreWiredAtStartup(t *testing.T) {
 	tempDir := t.TempDir()
 	caDir := tempDir + "/ca"
-	_, err := cert.NewManager(&cert.ManagerConfig{
-		StoragePath: tempDir,
-		CAConfig: &cert.CAConfig{
-			Organization: "Unattended Rollout Wiring Test",
-			Country:      "US",
-			ValidityDays: 3650,
-		},
-		LoadExistingCA: false,
-	})
-	require.NoError(t, err, "failed to create test CA")
+	PreInitControllerForTest(t, tempDir, caDir)
 
 	cfg := &config.Config{
 		ListenAddr: "127.0.0.1:0",
@@ -45,7 +35,7 @@ func TestUnattendedRolloutStoreWiredAtStartup(t *testing.T) {
 			UseCertManager: true,
 			MaxConnections: 10,
 		},
-		Storage: createTestStorageConfig(tempDir, "unattended-wiring"),
+		Storage: createTestStorageConfig(t, tempDir, "unattended-wiring"),
 	}
 	srv, err := New(cfg, logging.NewNoopLogger())
 	require.NoError(t, err)
