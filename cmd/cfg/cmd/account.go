@@ -55,6 +55,21 @@ var (
 	accountCertNewSerial   string
 )
 
+// accountUsernameArgs is the Args of every account verb whose first argument is a
+// <username>: exactly n arguments, the first one an account username. Cobra runs it
+// before RunE, so a refused name reaches no prompt, credential lookup or request.
+func accountUsernameArgs(n int) cobra.PositionalArgs {
+	return func(cmd *cobra.Command, args []string) error {
+		if err := cobra.ExactArgs(n)(cmd, args); err != nil {
+			return err
+		}
+		if err := checkAccountUsername("<username>", args[0]); err != nil {
+			return fmt.Errorf("%w; nothing was sent", err)
+		}
+		return nil
+	}
+}
+
 // accountCmd is the root command: cfg account ...
 var accountCmd = &cobra.Command{
 	Use:   "account",
@@ -166,7 +181,7 @@ an outstanding enrollment link exists.
 Examples:
   cfg account get alice
   cfg account get alice --json`,
-	Args: cobra.ExactArgs(1),
+	Args: accountUsernameArgs(1),
 	RunE: runAccountGet,
 }
 
@@ -204,7 +219,7 @@ Examples:
   cfg account update alice --disabled=false
   cfg account update alice --reset-credentials
   cfg account update alice --disabled=true --revoke-set-up`,
-	Args: cobra.ExactArgs(1),
+	Args: accountUsernameArgs(1),
 	RunE: runAccountUpdate,
 }
 
@@ -231,7 +246,7 @@ Examples:
   cfg account delete alice
   cfg account delete alice --force
   cfg account delete alice --revoke-set-up --force`,
-	Args: cobra.ExactArgs(1),
+	Args: accountUsernameArgs(1),
 	RunE: runAccountDelete,
 }
 
@@ -248,7 +263,7 @@ account at a time.
 Examples:
   cfg account bind-cert alice --serial 12345
   cfg account bind-cert alice --serial 12345 --label "primary laptop"`,
-	Args: cobra.ExactArgs(1),
+	Args: accountUsernameArgs(1),
 	RunE: runAccountBindCert,
 }
 
@@ -261,7 +276,7 @@ var accountCertsCmd = &cobra.Command{
 Examples:
   cfg account certs alice
   cfg account certs alice --json`,
-	Args: cobra.ExactArgs(1),
+	Args: accountUsernameArgs(1),
 	RunE: runAccountCerts,
 }
 
@@ -278,7 +293,7 @@ confirmation prompt.
 Examples:
   cfg account revoke-cert alice 12345
   cfg account revoke-cert alice 12345 --force`,
-	Args: cobra.ExactArgs(2),
+	Args: accountUsernameArgs(2),
 	RunE: runAccountRevokeCert,
 }
 
@@ -295,7 +310,7 @@ the rotation without a second bind or a second revocation attempt.
 Examples:
   cfg account rotate-cert alice 12345 --new-serial 67890
   cfg account rotate-cert alice 12345 --new-serial 67890 --force`,
-	Args: cobra.ExactArgs(2),
+	Args: accountUsernameArgs(2),
 	RunE: runAccountRotateCert,
 }
 
@@ -599,7 +614,7 @@ func (c *APIClient) AccountList(ctx context.Context) ([]apiAccountInfo, error) {
 
 // AccountGet calls GET /api/v1/accounts/{username}.
 func (c *APIClient) AccountGet(ctx context.Context, username string) (*apiAccountInfo, error) {
-	resp, err := c.doRequest(ctx, "GET", "/api/v1/accounts/"+url.PathEscape(username), nil)
+	resp, err := c.doRequest(ctx, "GET", accountPath(username, ""), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -632,7 +647,7 @@ func (c *APIClient) AccountUpdate(ctx context.Context, username string, req *api
 		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
-	resp, err := c.doRequest(ctx, "PUT", "/api/v1/accounts/"+url.PathEscape(username), bytes.NewReader(body))
+	resp, err := c.doRequest(ctx, "PUT", accountPath(username, ""), bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -664,7 +679,7 @@ func (c *APIClient) AccountUpdate(ctx context.Context, username string, req *api
 // AccountDelete calls DELETE /api/v1/accounts/{username}, with ?revoke_set_up=true when
 // revokeSetUp is set, and returns what the controller revoked.
 func (c *APIClient) AccountDelete(ctx context.Context, username string, revokeSetUp bool) (apiSetUpRevocation, error) {
-	path := "/api/v1/accounts/" + url.PathEscape(username)
+	path := accountPath(username, "")
 	if revokeSetUp {
 		path += "?revoke_set_up=true"
 	}
@@ -693,7 +708,7 @@ func (c *APIClient) AccountBindCert(ctx context.Context, username string, req *a
 		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
-	resp, err := c.doRequest(ctx, "POST", "/api/v1/accounts/"+url.PathEscape(username)+"/certs/bind", bytes.NewReader(body))
+	resp, err := c.doRequest(ctx, "POST", accountPath(username, "/certs/bind"), bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -718,7 +733,7 @@ func (c *APIClient) AccountBindCert(ctx context.Context, username string, req *a
 
 // AccountListCerts calls GET /api/v1/accounts/{username}/certs.
 func (c *APIClient) AccountListCerts(ctx context.Context, username string) ([]apiCertBindingInfo, error) {
-	resp, err := c.doRequest(ctx, "GET", "/api/v1/accounts/"+url.PathEscape(username)+"/certs", nil)
+	resp, err := c.doRequest(ctx, "GET", accountPath(username, "/certs"), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -746,7 +761,7 @@ func (c *APIClient) AccountListCerts(ctx context.Context, username string) ([]ap
 
 // AccountRevokeCert calls POST /api/v1/accounts/{username}/certs/revoke/{serial}.
 func (c *APIClient) AccountRevokeCert(ctx context.Context, username, serial string) error {
-	path := "/api/v1/accounts/" + url.PathEscape(username) + "/certs/revoke/" + url.PathEscape(serial)
+	path := accountPath(username, "/certs/revoke/"+url.PathEscape(serial))
 	resp, err := c.doRequest(ctx, "POST", path, nil)
 	if err != nil {
 		return err
@@ -793,7 +808,7 @@ func enrollmentRequestRequiredError(username string) error {
 // The refusals are told apart by the error envelope's code, not by status alone: a 404
 // from the router for an unknown path carries no ACCOUNT_NOT_FOUND code.
 func (c *APIClient) AccountRevokeEnrollmentLink(ctx context.Context, username string) error {
-	path := "/api/v1/accounts/" + url.PathEscape(username) + "/enrollment-link/revoke"
+	path := accountPath(username, "/enrollment-link/revoke")
 	resp, err := c.doRequest(ctx, "POST", path, nil)
 	if err != nil {
 		return err
@@ -817,7 +832,7 @@ func (c *APIClient) AccountRevokeEnrollmentLink(ctx context.Context, username st
 // AccountRevokeEnrollmentKey calls POST /api/v1/accounts/{username}/enrollment-key/revoke.
 // As for the link route, the refusals are told apart by the error envelope's code.
 func (c *APIClient) AccountRevokeEnrollmentKey(ctx context.Context, username string) error {
-	path := "/api/v1/accounts/" + url.PathEscape(username) + "/enrollment-key/revoke"
+	path := accountPath(username, "/enrollment-key/revoke")
 	resp, err := c.doRequest(ctx, "POST", path, nil)
 	if err != nil {
 		return err
@@ -845,7 +860,7 @@ func (c *APIClient) AccountRotateCert(ctx context.Context, username, oldSerial s
 		return fmt.Errorf("failed to marshal request: %w", err)
 	}
 
-	path := "/api/v1/accounts/" + url.PathEscape(username) + "/certs/rotate/" + url.PathEscape(oldSerial)
+	path := accountPath(username, "/certs/rotate/"+url.PathEscape(oldSerial))
 	resp, err := c.doRequest(ctx, "POST", path, bytes.NewReader(body))
 	if err != nil {
 		return err
@@ -1403,7 +1418,7 @@ link still outstanding.
 
 Examples:
   cfg account revoke-enrollment-link alice`,
-	Args: cobra.ExactArgs(1),
+	Args: accountUsernameArgs(1),
 	RunE: runAccountRevokeEnrollmentLink,
 }
 
@@ -1437,7 +1452,7 @@ needed, because the account holds no passkey while its key is pending.
 
 Examples:
   cfg account revoke-enrollment-key agent-1-acme`,
-	Args: cobra.ExactArgs(1),
+	Args: accountUsernameArgs(1),
 	RunE: runAccountRevokeEnrollmentKey,
 }
 

@@ -21,7 +21,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/url"
 
 	"github.com/spf13/cobra"
 )
@@ -60,7 +59,7 @@ The controller decides and its refusal is reported with a non-zero exit.
 Examples:
   cfg account software-authenticator agent-admin --enabled=true
   cfg account software-authenticator agent-admin --enabled=false --json`,
-	Args: cobra.ExactArgs(1),
+	Args: accountUsernameArgs(1),
 	RunE: runAccountSoftwareAuthenticator,
 }
 
@@ -79,8 +78,7 @@ func (c *APIClient) AccountSetSoftwareAuthenticator(ctx context.Context, usernam
 		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
-	resp, err := c.doRequest(ctx, http.MethodPut,
-		"/api/v1/accounts/"+url.PathEscape(username)+"/software-authenticator", bytes.NewReader(body))
+	resp, err := c.doRequest(ctx, http.MethodPut, accountPath(username, "/software-authenticator"), bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
