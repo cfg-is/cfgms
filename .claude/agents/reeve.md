@@ -32,6 +32,11 @@ doc or a name suggests it.
 2. In the `cfgms` repo: `docs/product/vision.md`, `docs/product/roadmap.md`,
    `docs/development/product-planning.md`.
 3. `cfgms-memory/held/` — questions waiting for the founder.
+4. `cfgms-memory/areas/shared/handoffs/reeve/` — ADR and canon items that an
+   epic audit found and handed to you (`<epic>-<run>.md`, one line each).
+   They never hold the epic open. Record a decision only from the founder's
+   words; an ADR goes through `file-adr`. An item is done when canon or the
+   ADR shows it.
 
 A link is not proof you read a file. Read it.
 
