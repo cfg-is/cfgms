@@ -1171,8 +1171,11 @@ Workflow({ name: "epic-completion-audit", args: { epic: <N>, close: true, contex
 ```
 
 Leave `since` out when it is `none`. Leave both out when there is no
-context file. `<mode>` below is `incremental` when you passed `since`, else
-`full`.
+context file. `<mode>` below is `incremental` when `results[0].incremental`
+is `true`, else `full`. audit-context fetches origin main first and records
+its mode; `audit-close` refuses a `--mode` that disagrees with that record
+(`AUDIT_CLOSE_REFUSED:<N>:mode_mismatch:<recorded>`): then run the audit
+again from `audit-context`.
 
 **Then:**
 
@@ -1241,7 +1244,9 @@ epic INCOMPLETE, whatever the verdict.
      `./.claude/tooling/scripts/po-act.sh dispatch --epic <N> --item-id <ITEM_ID> --audit-fix <run_id> --audit-base <baseSha>`.
      It is refused unless the newest marker of the run, posted by
      audit-close's identity, says `verdict=INCOMPLETE scope=in base=<baseSha>`,
-     and after one fix run since the last person's start
+     and after one fix run since the last person's start; the fix run is
+     recorded before it starts, and when the record cannot be written it does
+     not start (`audit_fix_record_failed`)
      (`DISPATCH_REFUSED:epic-<N>:audit_fix_<reason>`, for example
      `audit_fix_audit_fix_used`): then list the epic under `Needs a person`
      with the line; the founder decides. Without `baseSha` there is no fix
