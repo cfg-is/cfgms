@@ -273,17 +273,27 @@ Read the bodies of the items that share an identifier
   something never counts as approval, because any session can write that
   note.
   - A new central provider: always REJECT with
-    `question:new central provider <name>; Reeve takes it to the founder`.
+    `question:new central provider <name>: (A) extend <existing provider> or (B) add the new provider? Reeve takes it to the founder`.
     `CLAUDE.md` says to extend an existing provider or flag it for human
-    review.
-  - A new Go module dependency: `CLAUDE.md` asks for story justification,
-    not founder approval. Accept it only when the body names the module,
-    says why no existing dependency or the standard library covers the
-    need, and names the module's license, which must be compatible with the
-    AGPL-3.0 licensing boundary in `CLAUDE.md`. Otherwise REJECT with
-    `scope`.
-  - Anything that crosses the licensing boundary: always REJECT with
-    `question:crosses the licensing boundary: <what>; Reeve takes it to the founder`.
+    review. You never file it. When the founder chooses B, Reeve files the
+    issue itself.
+  - A new direct Go module dependency (a new `require` line in `go.mod`
+    that the work adds on purpose): `CLAUDE.md` asks for story
+    justification, not founder approval. Accept it only when the body names
+    the module, says why no module already in `go.mod` on `origin/main` and
+    no standard-library package covers the need (check `go.mod` yourself),
+    and names the module's license. Without that justification, REJECT with
+    `criteria`. This rule does not apply to a pin body that bumps a module
+    already in `go.mod`, or to indirect modules that such a bump pulls in.
+  - A license problem: work that adds code or a dependency whose license is
+    not compatible with AGPL-3.0 (for example a GPL-2.0-only or SSPL
+    module), or that changes the commercial embedding license terms in
+    `CLAUDE.md`. Always REJECT with
+    `question:<what> has license <license>: (A) drop it or (B) accept it? Reeve takes it to the founder`.
+    A body that only mentions licensing, or adds a dependency under a
+    permissive license (MIT, BSD, Apache-2.0, MPL-2.0, ISC), is not a
+    license problem. You never file it; when the founder chooses B, Reeve
+    files the issue itself.
   - A change to `CLAUDE.md` or to root `Makefile` targets: list each file
     under `## Protected Paths` (check 5), and the judge decides.
   - A change to `.github/workflows/` follows check 5.
