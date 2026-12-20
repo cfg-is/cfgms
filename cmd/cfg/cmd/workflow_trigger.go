@@ -3,6 +3,7 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -129,7 +130,8 @@ var workflowTriggerShowCmd = &cobra.Command{
 shows its cron expression, whether the schedule is enabled, and the last and next execution
 times the controller reports ("-" when it reports none). Then its owner, pinned version, scope
 (with the tenant list), authority (with the grant's tenant), who authorized it and when, what needs
-attention, why the controller stopped it, and the last time it fired: the outcome and reason, the
+attention, why the controller stopped it (for a trigger revoked with its owner's access, who revoked it
+and when), and the last time it fired: the outcome and reason, the
 run in each tenant, the tenants dropped and the fan-out id.
 
 Examples:
@@ -179,6 +181,10 @@ var workflowTriggerEnableCmd = &cobra.Command{
 	Short: "Enable a workflow trigger",
 	Long: `Enable a trigger and print the status the controller returns. The controller asks for a
 presence tap for this action, and cfg answers the challenge through its normal step-up path.
+
+A trigger an administrator revoked with its owner's access (stopped with owner_access_revoked)
+cannot be enabled: the controller refuses with 409 TRIGGER_REVOKED. A person must claim it with
+'cfg workflow trigger claim <id> --version <version>'.
 
 Examples:
   cfg workflow trigger enable nightly-backup --url=https://controller.example.com
@@ -295,6 +301,12 @@ func callWorkflowTriggerRaw(ctx context.Context, method, path, id string) ([]byt
 	switch {
 	case resp.StatusCode == http.StatusNotFound && id != "":
 		return nil, fmt.Errorf("trigger %q not found", id)
+	case resp.StatusCode == http.StatusConflict:
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxTriggerErrorBodyBytes))
+		if e := parseWorkflowAPIError(resp.StatusCode, raw); e.code == "TRIGGER_REVOKED" {
+			return nil, fmt.Errorf("trigger %s: %s", triggerText(id), triggerCodeSentences[e.code])
+		}
+		return nil, fmt.Errorf("controller returned %s: %s", triggerText(resp.Status), readTriggerErrorBody(bytes.NewReader(raw), maxTriggerErrorBodyBytes))
 	case resp.StatusCode != http.StatusOK:
 		return nil, fmt.Errorf("controller returned %s: %s", triggerText(resp.Status), readTriggerErrorBody(resp.Body, maxTriggerErrorBodyBytes))
 	}

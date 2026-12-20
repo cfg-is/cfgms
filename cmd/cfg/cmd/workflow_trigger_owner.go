@@ -49,6 +49,8 @@ type triggerAuthorityView struct {
 type triggerStoppedView struct {
 	Reason string     `json:"reason"`
 	At     *time.Time `json:"at"`
+	// By is the administrator who revoked the trigger with its owner's access.
+	By string `json:"by,omitempty"`
 }
 
 // triggerLastFireView is the outcome of the last time a trigger fired.
@@ -105,6 +107,8 @@ var triggerCodeSentences = map[string]string{
 	"over_limit":                 "the trigger reaches more tenants than allowed",
 	"no_target":                  "the trigger's scope reaches no tenant",
 	"record_unavailable":         "the controller could not record the run, so nothing ran",
+	"owner_access_revoked":       "revoked with its owner's access; a person must claim it to resume it ('cfg workflow trigger claim <id> --version <version>')",
+	"TRIGGER_REVOKED":            "this trigger was revoked with its owner's access, so it cannot be enabled; a person must claim it to resume it ('cfg workflow trigger claim <id> --version <version>')",
 	"grant_revoked":              "the automation grant the trigger runs as was revoked",
 	"grant_expired":              "the automation grant the trigger runs as has expired",
 	"outside_grant_reach":        "the trigger's scope reaches beyond what its automation grant allows",
@@ -240,6 +244,16 @@ func triggerAttentionText(items []string) string {
 	return strings.Join(parts, ",")
 }
 
+// triggerStoppedText is the sentence of the stopped row of show: the reason, and for a trigger
+// revoked with its owner's access who revoked it and when.
+func triggerStoppedText(s *triggerStoppedView) string {
+	if s.Reason == "owner_access_revoked" && s.By != "" {
+		return "revoked with its owner's access by " + triggerText(s.By) + " on " + triggerTime(s.At) +
+			"; a person must claim it to resume it ('cfg workflow trigger claim <id> --version <version>')"
+	}
+	return triggerCodeSentence(s.Reason, "") + " (" + triggerTime(s.At) + ")"
+}
+
 // triggerOwnershipRows are the owner, version, scope, authority, attention and stopped rows of show.
 func triggerOwnershipRows(t triggerRecord) [][]string {
 	scope := triggerRunsIn(t.Scope)
@@ -257,7 +271,7 @@ func triggerOwnershipRows(t triggerRecord) [][]string {
 	}
 	rows = append(rows, []string{"attention:", triggerAttentionText(t.Attention)})
 	if s := t.Stopped; s != nil {
-		rows = append(rows, []string{"stopped:", triggerCodeSentence(s.Reason, "") + " (" + triggerTime(s.At) + ")"})
+		rows = append(rows, []string{"stopped:", triggerStoppedText(s)})
 	} else {
 		rows = append(rows, []string{"stopped:", "-"})
 	}

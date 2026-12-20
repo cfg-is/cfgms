@@ -70,6 +70,8 @@ Subcommands:
   get         Get a single web-admin account
   update      Update account permissions or disabled state
   delete      Delete an account (offboarding cascade)
+  set-up      List the schedules and triggers an account set up
+  revoke-set-up Revoke the schedules and triggers an account set up
 
   bind-cert   Bind an mTLS certificate serial to an account
   certs       List bound mTLS certificates for an account
@@ -177,6 +179,14 @@ credentials.
 
 All fields are optional — omitted flags retain existing values.
 
+Without --revoke-set-up the schedules and triggers the person set up keep running under
+them, whatever the change. --revoke-set-up is accepted only with --disabled=true or
+--permission (a change that can remove access); any other update refuses it before sending
+anything. With it they are revoked once the change is written: each stops,
+cannot be enabled again and runs only after a person claims it. The exit status is non-zero
+when the revocation is incomplete or the controller does not confirm it; retry it with
+'cfg account revoke-set-up <username>'. See what is covered with 'cfg account set-up <username>'.
+
 --reset-credentials removes the account's passkeys, ends its web sessions and
 issues a new enrollment link. It is for a person account, and is refused with
 PERMISSION_ESCALATION when the account holds a permission you do not hold (a
@@ -192,7 +202,8 @@ Examples:
   cfg account update alice --permission account:list --permission account:get
   cfg account update alice --disabled=true
   cfg account update alice --disabled=false
-  cfg account update alice --reset-credentials`,
+  cfg account update alice --reset-credentials
+  cfg account update alice --disabled=true --revoke-set-up`,
 	Args: cobra.ExactArgs(1),
 	RunE: runAccountUpdate,
 }
@@ -206,9 +217,20 @@ disable → revoke bound certificates → revoke sessions → delete.
 
 This is irreversible. Use --force to skip the interactive confirmation prompt.
 
+Without --revoke-set-up the schedules and triggers the person set up stay as they are:
+the owner no longer exists, so every fire is refused (owner_deleted) and the controller stops
+the trigger after it has been missing its owner for five minutes. With it they are revoked
+once the account is deleted: each stops, cannot be enabled again and runs only after a person
+claims it. The exit status is non-zero when the revocation is incomplete or the controller
+does not confirm it; the account is gone then, so the standalone route cannot retry it:
+the triggers not revoked are refused as owner_deleted and stopped five minutes after the
+delete, or can be claimed or deleted ('cfg workflow trigger claim|delete'). See what is
+covered with 'cfg account set-up <username>' first.
+
 Examples:
   cfg account delete alice
-  cfg account delete alice --force`,
+  cfg account delete alice --force
+  cfg account delete alice --revoke-set-up --force`,
 	Args: cobra.ExactArgs(1),
 	RunE: runAccountDelete,
 }
@@ -394,6 +416,9 @@ type apiAccountUpdateRequest struct {
 	Disabled    *bool     `json:"disabled"`
 	// ResetCredentials is omitted unless set so plain updates never reset passkeys.
 	ResetCredentials bool `json:"reset_credentials,omitempty"`
+	// RevokeSetUp asks to revoke the schedules and triggers the account set up; sent only
+	// when set, so a plain update leaves them running.
+	RevokeSetUp bool `json:"revoke_set_up,omitempty"`
 }
 
 // apiAccountInfo mirrors api.AccountInfo.
@@ -432,6 +457,7 @@ func enrollmentKeyLine(k *apiEnrollmentKeyInfo) string {
 type apiAccountCreateResponse struct {
 	apiAccountInfo
 	EnrollmentMagicLink string `json:"enrollment_magic_link,omitempty"`
+	apiSetUpRevocation
 }
 
 // apiCertBindingInfo mirrors api.CertBindingInfo.
@@ -635,21 +661,29 @@ func (c *APIClient) AccountUpdate(ctx context.Context, username string, req *api
 	return &result, nil
 }
 
-// AccountDelete calls DELETE /api/v1/accounts/{username}.
-func (c *APIClient) AccountDelete(ctx context.Context, username string) error {
-	resp, err := c.doRequest(ctx, "DELETE", "/api/v1/accounts/"+url.PathEscape(username), nil)
+// AccountDelete calls DELETE /api/v1/accounts/{username}, with ?revoke_set_up=true when
+// revokeSetUp is set, and returns what the controller revoked.
+func (c *APIClient) AccountDelete(ctx context.Context, username string, revokeSetUp bool) (apiSetUpRevocation, error) {
+	path := "/api/v1/accounts/" + url.PathEscape(username)
+	if revokeSetUp {
+		path += "?revoke_set_up=true"
+	}
+	resp, err := c.doRequest(ctx, "DELETE", path, nil)
 	if err != nil {
-		return err
+		return apiSetUpRevocation{}, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode == http.StatusNotFound {
-		return fmt.Errorf("account not found: %s", username)
+		return apiSetUpRevocation{}, fmt.Errorf("account not found: %s", username)
 	}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
-		return c.parseError(resp)
+		return apiSetUpRevocation{}, c.parseError(resp)
 	}
-	return nil
+	if resp.StatusCode == http.StatusNoContent {
+		return apiSetUpRevocation{}, nil
+	}
+	return decodeSetUpRevocation(resp.Body), nil
 }
 
 // AccountBindCert calls POST /api/v1/accounts/{username}/certs/bind.
@@ -1171,27 +1205,34 @@ func runAccountGet(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-func runAccountUpdate(cmd *cobra.Command, args []string) error {
-	username := args[0]
-
-	req := &apiAccountUpdateRequest{ResetCredentials: accountResetCredentials}
-
+// accountUpdateRequestFromFlags is the update request the flags describe, or the refusal of a
+// flag combination that must not be sent.
+func accountUpdateRequestFromFlags() (*apiAccountUpdateRequest, error) {
+	if accountUpdateRevokeSetUp && accountDisabled != "true" && len(accountPermissions) == 0 {
+		return nil, fmt.Errorf("--revoke-set-up needs --disabled=true or --permission: only a change that can remove access revokes what the person set up (nothing was sent)")
+	}
+	req := &apiAccountUpdateRequest{ResetCredentials: accountResetCredentials, RevokeSetUp: accountUpdateRevokeSetUp}
 	if len(accountPermissions) > 0 {
 		perms := accountPermissions
 		req.Permissions = &perms
 	}
+	switch accountDisabled {
+	case "":
+	case "true", "false":
+		b := accountDisabled == "true"
+		req.Disabled = &b
+	default:
+		return nil, fmt.Errorf("--disabled must be 'true' or 'false'")
+	}
+	return req, nil
+}
 
-	if accountDisabled != "" {
-		switch accountDisabled {
-		case "true":
-			b := true
-			req.Disabled = &b
-		case "false":
-			b := false
-			req.Disabled = &b
-		default:
-			return fmt.Errorf("--disabled must be 'true' or 'false'")
-		}
+func runAccountUpdate(cmd *cobra.Command, args []string) error {
+	username := args[0]
+
+	req, err := accountUpdateRequestFromFlags()
+	if err != nil {
+		return err
 	}
 
 	client, err := getAccountClient()
@@ -1204,14 +1245,24 @@ func runAccountUpdate(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to update account: %w", err)
 	}
 
+	if err := printAccountUpdate(cmd, client.BaseURL(), result); err != nil {
+		return err
+	}
+	if accountUpdateRevokeSetUp {
+		return reportSetUpRevocation(cmd, username, result.apiSetUpRevocation, true, false)
+	}
+	return nil
+}
+
+// printAccountUpdate prints the updated account as JSON or text.
+func printAccountUpdate(cmd *cobra.Command, baseURL string, result *apiAccountCreateResponse) error {
 	if accountJSONOutput {
 		return json.NewEncoder(cmd.OutOrStdout()).Encode(result)
 	}
-
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Account updated: %s\n", result.Username)
 	printAccountInfo(cmd, &result.apiAccountInfo)
 	if result.EnrollmentMagicLink != "" {
-		printEnrollmentLink(cmd, client.BaseURL(), result.EnrollmentMagicLink)
+		printEnrollmentLink(cmd, baseURL, result.EnrollmentMagicLink)
 	}
 	return nil
 }
@@ -1230,11 +1281,15 @@ func runAccountDelete(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	if err := client.AccountDelete(context.Background(), username); err != nil {
+	rev, err := client.AccountDelete(context.Background(), username, accountDeleteRevokeSetUp)
+	if err != nil {
 		return fmt.Errorf("failed to delete account: %w", err)
 	}
 
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Account deleted: %s\n", username)
+	if accountDeleteRevokeSetUp {
+		return reportSetUpRevocation(cmd, username, rev, true, true)
+	}
 	return nil
 }
 

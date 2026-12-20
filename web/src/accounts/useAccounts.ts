@@ -646,9 +646,16 @@ export interface WebAccountUpdateOptions {
    * is refused before any request is sent.
    */
   enrollmentRequest?: string
+  /**
+   * Also revoke the schedules and triggers the account owns. Sent as revoke_set_up only
+   * when true; without it the person's triggers keep running under them.
+   */
+  revokeSetUp?: boolean
 }
 
 export interface WebAccountUpdateResult {
+  /** The revocation outcome, present only when revokeSetUp was asked for. */
+  setUpRevocation?: SetUpRevocation
   account: WebAccountInfo
   /** Present only when reset_credentials was true without a request and a new link was minted. */
   enrollmentMagicLink?: string
@@ -681,6 +688,7 @@ export async function updateWebAccount(
   if (options.permissions !== undefined) body.permissions = options.permissions
   if (options.disabled !== undefined) body.disabled = options.disabled
   if (options.resetCredentials) body.reset_credentials = true
+  if (options.revokeSetUp === true) body.revoke_set_up = true
   // Sent exactly as given, so the controller verifies the same text the browser parsed.
   const hasRequest = options.resetCredentials === true && options.enrollmentRequest !== undefined
   if (hasRequest) body.enrollment_request = options.enrollmentRequest
@@ -725,7 +733,108 @@ export async function updateWebAccount(
   // controller did something other than what was asked: never show it.
   if (hasRequest && enrollmentMagicLink) throw new AccountUpdateUncertainError('link-issued')
   if (hasRequest && !account.enrollment_key) throw new AccountUpdateUncertainError('no-key')
-  return { account, enrollmentMagicLink }
+  return {
+    account,
+    enrollmentMagicLink,
+    ...(options.revokeSetUp === true ? { setUpRevocation: parseSetUpRevocation(data) } : {}),
+  }
+}
+
+// ── What an account set up (Issue #6490) ─────────────────────────────────────
+
+/** One trigger or schedule an account owns (GET /api/v1/accounts/{username}/set-up). */
+export interface SetUpItem {
+  id: string
+  name: string
+  type: string
+  tenantId: string
+  status: string
+  stoppedReason: string
+}
+
+/** The revoke-set-up part of an answer: what was revoked, what failed, and whether to retry. */
+export interface SetUpRevocation {
+  revoked: string[]
+  failed: string[]
+  incomplete: boolean
+  /** The answer did not carry revoked_set_up: the revocation is not confirmed. */
+  unconfirmed?: boolean
+}
+
+function idList(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((v): v is string => typeof v === 'string') : []
+}
+
+/** Reads revoked_set_up, revoke_failed and revoke_incomplete off an answer's data. */
+export function parseSetUpRevocation(data: unknown): SetUpRevocation {
+  const d = typeof data === 'object' && data !== null ? (data as Record<string, unknown>) : {}
+  // Asked for, so the controller always answers revoked_set_up (an empty list when none).
+  // Anything else is an old controller or an unreadable answer: not a false "Revoked 0".
+  if (!Array.isArray(d.revoked_set_up)) return { revoked: [], failed: [], incomplete: true, unconfirmed: true }
+  return {
+    revoked: idList(d.revoked_set_up),
+    failed: idList(d.revoke_failed),
+    incomplete: d.revoke_incomplete === true,
+  }
+}
+
+export function parseSetUpList(data: unknown): SetUpItem[] {
+  const d = typeof data === 'object' && data !== null ? (data as Record<string, unknown>) : {}
+  if (!Array.isArray(d.set_up)) return []
+  const items: SetUpItem[] = []
+  for (const v of d.set_up) {
+    if (typeof v !== 'object' || v === null) continue
+    const r = v as Record<string, unknown>
+    if (typeof r.id !== 'string' || r.id === '') continue
+    const text = (x: unknown) => (typeof x === 'string' ? x : '')
+    items.push({
+      id: r.id,
+      name: text(r.name),
+      type: text(r.type),
+      tenantId: text(r.tenant_id),
+      status: text(r.status),
+      stoppedReason: text(r.stopped_reason),
+    })
+  }
+  return items
+}
+
+/** GET /api/v1/accounts/{username}/set-up: what a revoke would stop (account:get). */
+export async function getAccountSetUp(username: string): Promise<SetUpItem[]> {
+  const response = await apiFetch(`/api/v1/accounts/${encodeURIComponent(username)}/set-up`)
+  if (!response.ok) throw await accountRequestError(response, 'Could not load what this person set up')
+  const body = (await response.json().catch(() => ({}))) as Record<string, unknown>
+  return parseSetUpList(body?.data ?? body)
+}
+
+/** POST /api/v1/accounts/{username}/revoke-set-up: the standalone revoke (account:update). */
+export async function revokeAccountSetUp(username: string): Promise<SetUpRevocation> {
+  const response = await apiFetch(
+    `/api/v1/accounts/${encodeURIComponent(username)}/revoke-set-up`,
+    { method: 'POST' },
+  )
+  if (!response.ok) throw await accountRequestError(response, 'Revoke failed')
+  const body = (await response.json().catch(() => ({}))) as Record<string, unknown>
+  return parseSetUpRevocation(body?.data ?? body)
+}
+
+/**
+ * DELETE /api/v1/accounts/{username}, with ?revoke_set_up=true only when asked. The
+ * revocation outcome is present only when it was asked for.
+ */
+export async function deleteWebAccount(
+  username: string,
+  options: { revokeSetUp?: boolean } = {},
+): Promise<SetUpRevocation | undefined> {
+  const query = options.revokeSetUp === true ? '?revoke_set_up=true' : ''
+  const response = await apiFetch(
+    `/api/v1/accounts/${encodeURIComponent(username)}${query}`,
+    { method: 'DELETE' },
+  )
+  if (!response.ok) throw await accountRequestError(response, 'Delete failed')
+  if (options.revokeSetUp !== true) return undefined
+  const body = (await response.json().catch(() => ({}))) as Record<string, unknown>
+  return parseSetUpRevocation(body?.data ?? body)
 }
 
 // ── Justification (M-AUTH-2) ──────────────────────────────────────────────────
@@ -975,9 +1084,11 @@ export async function revokeSubjectRole(
   subjectId: string,
   roleId: string,
   justification: string,
-): Promise<void> {
+  options: { revokeSetUp?: boolean } = {},
+): Promise<SetUpRevocation | undefined> {
+  const query = options.revokeSetUp === true ? '?revoke_set_up=true' : ''
   const response = await apiFetch(
-    `/api/v1/rbac/subjects/${encodeURIComponent(subjectId)}/roles/${encodeURIComponent(roleId)}`,
+    `/api/v1/rbac/subjects/${encodeURIComponent(subjectId)}/roles/${encodeURIComponent(roleId)}${query}`,
     { method: 'DELETE', headers: mutationHeaders(justification, false) },
   )
   if (!response.ok) {
@@ -985,4 +1096,7 @@ export async function revokeSubjectRole(
     const errMsg = errorMessage(errBody) || `Revoke failed — ${response.status}`
     throw new Error(errMsg)
   }
+  if (options.revokeSetUp !== true) return undefined
+  const body = (await response.json().catch(() => ({}))) as Record<string, unknown>
+  return parseSetUpRevocation(body?.data ?? body)
 }

@@ -51,6 +51,11 @@ export function triggerReasonSentence(code: string): string {
       return 'The owner’s account was deleted. Someone must claim the trigger for it to run again.'
     case 'owner_disabled':
       return 'The owner’s account is disabled. Someone must claim the trigger for it to run again.'
+    case 'owner_access_revoked':
+      return 'Revoked with its owner’s access. A person must claim it to resume it.'
+    case 'trigger_revoked':
+    case 'TRIGGER_REVOKED':
+      return 'This trigger was revoked with its owner’s access. A person must claim it to resume it; it cannot be enabled.'
     case 'owner_lost_access':
       return 'The owner no longer has the permission to run this workflow.'
     case 'version_not_found':
@@ -121,6 +126,17 @@ export function triggerReasonSentence(code: string): string {
     default:
       return code
   }
+}
+
+/*
+ * The sentence for a stopped record. A revoked trigger names who revoked it and when:
+ * "Revoked with its owner's access by <by> on <at>. A person must claim it to resume it."
+ */
+export function stoppedSentence(stopped: { reason: string; at?: string; by?: string }): string {
+  if (stopped.reason !== 'owner_access_revoked') return triggerReasonSentence(stopped.reason)
+  const by = stopped.by ? ` by ${stopped.by}` : ''
+  const at = stopped.at ? ` on ${stopped.at}` : ''
+  return `Revoked with its owner’s access${by}${at}. A person must claim it to resume it.`
 }
 
 /* A known code's sentence, else the controller's own text, else the caller's fallback. */

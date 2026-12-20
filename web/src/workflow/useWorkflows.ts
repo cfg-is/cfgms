@@ -235,7 +235,7 @@ export interface TriggerItem {
   /** Any of owner_unknown, not_pinned, stopped. */
   attention?: string[]
   /** Set when the controller stopped the trigger; reason is a fire-time code. */
-  stopped?: { reason: string; at: string }
+  stopped?: { reason: string; at: string; by?: string }
   last_fire?: TriggerLastFire
 }
 
@@ -534,7 +534,10 @@ function addTriggerOwnership(t: TriggerItem, r: Record<string, unknown>): Trigge
   if (str(r.authorized_at) !== '') t.authorized_at = str(r.authorized_at)
   if (Array.isArray(r.attention)) t.attention = strings(r.attention)
   const stopped = obj(r.stopped)
-  if (stopped !== null) t.stopped = { reason: str(stopped.reason), at: str(stopped.at) }
+  if (stopped !== null) {
+    t.stopped = { reason: str(stopped.reason), at: str(stopped.at) }
+    if (str(stopped.by) !== '') t.stopped.by = str(stopped.by)
+  }
   const lastFire = parseLastFire(r.last_fire)
   if (lastFire !== null) t.last_fire = lastFire
   return t
