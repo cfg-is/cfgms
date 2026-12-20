@@ -403,10 +403,7 @@ func (a *triggerSetupAuditor) RecordTriggerSetup(ctx context.Context, ev trigger
 		}
 	}
 	actor, _ := ctx.Value(ctxkeys.UserIDKey).(string)
-	result := business.AuditResultSuccess
-	if ev.Result != trigger.SetupAuditSuccess {
-		result = business.AuditResultDenied
-	}
+	result := setupAuditResult(ev.Result)
 	full := triggerAuditDetails(t, ev.Reason)
 	for _, tenantID := range tenants {
 		details := full
@@ -434,6 +431,18 @@ func (a *triggerSetupAuditor) RecordTriggerSetup(ctx context.Context, ev trigger
 		}
 	}
 	return nil
+}
+
+// setupAuditResult is the audit result of a set-up event's result: success, failure (an
+// action asked for but not done, as a revocation that could not be written), else denied.
+func setupAuditResult(result string) business.AuditResult {
+	switch result {
+	case trigger.SetupAuditSuccess:
+		return business.AuditResultSuccess
+	case trigger.SetupAuditFailure:
+		return business.AuditResultFailure
+	}
+	return business.AuditResultDenied
 }
 
 // triggerAuditDetails names the owner or grant, the scope, the pinned version and the

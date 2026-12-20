@@ -227,10 +227,18 @@ type FanoutRecorder interface {
 	Put(ctx context.Context, fanout *workflow.RunFanout) error
 }
 
-// StopRecord says why and when a fire stopped the trigger.
+// StopRecord says why and when the trigger was stopped: by a fire, or by an
+// administrator who revoked what its owner set up (StopReasonOwnerAccessRevoked).
 type StopRecord struct {
 	Reason string    `json:"reason"`
 	At     time.Time `json:"at"`
+	// By is the principal who stopped the trigger: the administrator of a revocation.
+	// Empty for a stop a fire decided.
+	By string `json:"by,omitempty"`
+	// ResumeActive records that the trigger was active when it was stopped, so a claim
+	// re-activates it; a trigger an administrator had disabled before it was stopped (a
+	// revocation of an inactive trigger) stays inactive after a claim.
+	ResumeActive bool `json:"resume_active,omitempty"`
 	// DecidedOwner is the owner the stop decision was made for. It is not stored: a stop
 	// is applied only while the stored trigger still has this owner, so a trigger
 	// claimed between the decision and the write is not stopped.
@@ -702,25 +710,49 @@ func (tm *TriggerManagerImpl) RecordTriggerFire(ctx context.Context, triggerID s
 		defer tm.mutex.Unlock()
 		return tm.recordFireInMemoryLocked(ctx, triggerID, rec, stop)
 	}
+	_, _, err := tm.updateStoredState(ctx, store, updater, triggerID, func(stored *Trigger) (bool, bool) {
+		return true, applyFireRecord(stored, rec, stop)
+	})
+	if errors.Is(err, errStoredStateChanged) {
+		return fmt.Errorf("trigger changed while its fire was recorded; fire record dropped")
+	}
+	return err
+}
+
+// stateApply changes the trigger as stored now (a fresh copy) and reports whether the
+// change is to be written and whether it stops the trigger.
+type stateApply func(stored *Trigger) (write, stopping bool)
+
+// errStoredStateChanged: the stored record changed on every attempt of updateStoredState.
+var errStoredStateChanged = errors.New("trigger changed while its state was written")
+
+// updateStoredState is the conditional read-modify-write of a trigger's server-set state
+// (its fire record and its stop): apply runs on the record as read now, and only the
+// status and config payload are written back, through the store's conditional update,
+// which never re-creates a deleted record. A record changed in between is re-read and
+// retried up to fireRecordAttempts times (then errStoredStateChanged). It returns the
+// trigger as written and whether the write stopped it; nil when the record is gone or
+// apply wrote nothing. This node's copy mirrors a written change.
+func (tm *TriggerManagerImpl) updateStoredState(ctx context.Context, store business.TriggerStore, updater business.TriggerStateUpdater, triggerID string, apply stateApply) (*Trigger, bool, error) {
 	for attempt := 0; attempt < fireRecordAttempts; attempt++ {
-		stored, stopping, written, err := writeFireRecord(ctx, store, updater, triggerID, rec, stop)
+		stored, stopping, written, err := writeTriggerState(ctx, store, updater, triggerID, apply)
 		if err != nil || stored == nil {
-			return err
+			return nil, false, err
 		}
 		if written {
 			tm.mutex.Lock()
 			tm.mirrorFireRecordLocked(ctx, triggerID, stored, stopping)
 			tm.mutex.Unlock()
-			return nil
+			return stored, stopping, nil
 		}
 	}
-	return fmt.Errorf("trigger changed while its fire was recorded; fire record dropped")
+	return nil, false, errStoredStateChanged
 }
 
-// writeFireRecord is one read-modify-write attempt. It returns the trigger as written,
+// writeTriggerState is one read-modify-write attempt. It returns the trigger as written,
 // whether the write stops it and whether the conditional write applied; a nil trigger
-// means the record is gone.
-func writeFireRecord(ctx context.Context, store business.TriggerStore, updater business.TriggerStateUpdater, triggerID string, rec FireRecord, stop *StopRecord) (*Trigger, bool, bool, error) {
+// means the record is gone or apply chose not to write.
+func writeTriggerState(ctx context.Context, store business.TriggerStore, updater business.TriggerStateUpdater, triggerID string, apply stateApply) (*Trigger, bool, bool, error) {
 	record, err := store.GetTrigger(ctx, triggerID)
 	if errors.Is(err, business.ErrTriggerNotFound) {
 		return nil, false, false, nil
@@ -732,7 +764,10 @@ func writeFireRecord(ctx context.Context, store business.TriggerStore, updater b
 	if err != nil {
 		return nil, false, false, err
 	}
-	stopping := applyFireRecord(stored, rec, stop)
+	write, stopping := apply(stored)
+	if !write {
+		return nil, false, false, nil
+	}
 	payload, err := marshalTriggerConfig(stored)
 	if err != nil {
 		return nil, false, false, err
@@ -755,11 +790,21 @@ func applyFireRecord(stored *Trigger, rec FireRecord, stop *StopRecord) bool {
 	}
 	stored.LastFire = &last
 	stored.RecentFires = prependFire(stored.RecentFires, historyEntry(last))
-	if stop == nil || stop.DecidedOwner == "" || stored.Owner != stop.DecidedOwner {
+	return applyStop(stored, stop)
+}
+
+// applyStop sets stop on stored when it still applies: stored still has the owner the
+// stop was decided for and its set-up was not revoked (a revocation is never replaced by
+// another stop; only a claim lifts it). It makes the trigger inactive, records whether
+// it was active (ResumeActive), stamps LastDisabledAt (a run started before it ends at
+// its next step) and reports whether it stopped it.
+func applyStop(stored *Trigger, stop *StopRecord) bool {
+	if stop == nil || stop.DecidedOwner == "" || stored.Owner != stop.DecidedOwner || stored.Revoked() {
 		return false
 	}
 	s := *stop
 	s.DecidedOwner = ""
+	s.ResumeActive = stored.Status == TriggerStatusActive
 	stored.Stopped = &s
 	stored.Status = TriggerStatusInactive
 	// Microseconds: the PostgreSQL store keeps that precision, so this node's copy
@@ -819,8 +864,12 @@ func fireKind(ctx context.Context, trig *Trigger) string {
 }
 
 // mirrorFireRecordLocked replaces this node's entry with a copy carrying the written
-// fire record and, for a stop, the stop, the inactive status and the written UpdatedAt;
-// a stopped trigger is unregistered. Caller holds tm.mutex.
+// fire record and, for a stop, the stop and the inactive status; a stopped trigger is
+// unregistered. The written UpdatedAt is not copied: this node's copy may be older than
+// the record the stop was written on, so the next reconcile sees the difference and
+// reloads the whole record rather than keep a stale copy under the new UpdatedAt (a
+// conditional write decided on that copy would otherwise pass its compare). Caller
+// holds tm.mutex.
 func (tm *TriggerManagerImpl) mirrorFireRecordLocked(ctx context.Context, triggerID string, stored *Trigger, stopping bool) {
 	existing, ok := tm.triggers[triggerID]
 	if !ok {
@@ -830,7 +879,7 @@ func (tm *TriggerManagerImpl) mirrorFireRecordLocked(ctx context.Context, trigge
 	next.LastFire = stored.LastFire
 	next.RecentFires = stored.RecentFires
 	if stopping {
-		next.Stopped, next.Status, next.UpdatedAt = stored.Stopped, stored.Status, stored.UpdatedAt
+		next.Stopped, next.Status = stored.Stopped, stored.Status
 		next.LastDisabledAt = stored.LastDisabledAt
 	}
 	tm.triggers[triggerID] = &next
@@ -841,15 +890,29 @@ func (tm *TriggerManagerImpl) mirrorFireRecordLocked(ctx context.Context, trigge
 
 // recordFireInMemoryLocked is RecordTriggerFire for a manager without persistence.
 func (tm *TriggerManagerImpl) recordFireInMemoryLocked(ctx context.Context, triggerID string, rec FireRecord, stop *StopRecord) error {
+	tm.applyInMemoryLocked(ctx, triggerID, func(stored *Trigger) (bool, bool) {
+		return true, applyFireRecord(stored, rec, stop)
+	})
+	return nil
+}
+
+// applyInMemoryLocked is updateStoredState for this node's copy only (a manager without
+// persistence): apply runs on a copy that replaces the entry when it writes. It returns
+// the copy written, nil when there is none or apply wrote nothing, and whether it
+// stopped the trigger. Caller holds tm.mutex.
+func (tm *TriggerManagerImpl) applyInMemoryLocked(ctx context.Context, triggerID string, apply stateApply) (*Trigger, bool) {
 	existing, ok := tm.triggers[triggerID]
 	if !ok {
-		return nil
+		return nil, false
 	}
 	next := *existing
-	stopping := applyFireRecord(&next, rec, stop)
+	write, stopping := apply(&next)
+	if !write {
+		return nil, false
+	}
 	tm.triggers[triggerID] = &next
 	if stopping {
 		tm.syncHandlerForStatus(ctx, &next, existing.Status, next.Status)
 	}
-	return nil
+	return &next, stopping
 }

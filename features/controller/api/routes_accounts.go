@@ -8,6 +8,9 @@ import (
 	"github.com/gorilla/mux"
 )
 
+// The set-up routes register first, as they did from their own file.
+func init() { RegisterRoutes(registerAccountSetUpRoutes) }
+
 func init() { RegisterRoutes(registerAccountRoutes) }
 
 func registerAccountRoutes(s *Server, api *mux.Router) {
@@ -58,4 +61,13 @@ func registerAccountRoutes(s *Server, api *mux.Router) {
 		s.requirePermission("cert-binding", "revoke")(http.HandlerFunc(s.handleRevokeCertBinding))).Methods("POST")
 	accounts.Handle("/{username}/certs/rotate/{old_serial}",
 		s.requirePermission("cert-binding", "rotate")(http.HandlerFunc(s.handleRotateCert))).Methods("POST")
+}
+
+// registerAccountSetUpRoutes registers what an account set up (Epic #6490): the list
+// behind the account get gate and the revoke behind the account update gate.
+func registerAccountSetUpRoutes(s *Server, api *mux.Router) {
+	api.Methods("GET").Path("/accounts/{username}/set-up").
+		Handler(s.requirePermission("trigger", "manage")(http.HandlerFunc(s.handleGetAccountSetUp)))
+	api.Methods("POST").Path("/accounts/{username}/revoke-set-up").
+		Handler(s.requirePermission("account", "update")(http.HandlerFunc(s.handleRevokeAccountSetUp)))
 }

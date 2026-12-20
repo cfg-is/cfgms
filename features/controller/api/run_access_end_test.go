@@ -264,10 +264,12 @@ func (a *accessFixture) origins(t *testing.T) map[string]accessOrigin {
 		_, err := a.mgr.ClaimTrigger(ctxFor(claimer, tsMSPA), "acc-claim", &trigger.ClaimRequest{WorkflowVersion: "1.0.0"})
 		require.NoError(t, err)
 	}, runReasonTriggerReclaimed}
-	_, o = trig("ownerdis")
-	out["trigger owner disabled"] = accessOrigin{o, func(t *testing.T) {
-		a.mutatePerson(t, "acc-owner-ownerdis", func(acct *account) { acct.Disabled = true })
-	}, trigger.FireReasonOwnerDisabled}
+	revokedOwner, o := trig("ownerrev")
+	out["trigger owner's set-up revoked"] = accessOrigin{o, func(t *testing.T) {
+		// An owner's access change alone keeps the trigger's runs going; revoking what
+		// the owner set up ends them (the trigger is made inactive).
+		revokeSetUp(t, a.mgr, revokedOwner.ID)
+	}, trigger.FireReasonTriggerNotActive}
 
 	grantID := a.newGrant(t, tsMSPA, nil)
 	out["grant revoked"] = accessOrigin{business.RunOrigin{Kind: business.RunOriginGrant, ID: grantID, Tenant: tsMSPA}, func(t *testing.T) {
@@ -692,15 +694,16 @@ func TestRunAccessEnds_RevocationIsPermanent(t *testing.T) {
 		_, err := a.mgr.ClaimTrigger(ctxFor(claimer, tsMSPA), "acc-perm-reclaim", &trigger.ClaimRequest{WorkflowVersion: "1.0.0"})
 		require.NoError(t, err)
 	}, runReasonTriggerSetUpAgain}
-	_, o = trig("ownerback")
-	cases["trigger owner disabled, then enabled again"] = struct {
+	revokedOwner, o := trig("ownerback")
+	cases["trigger owner's set-up revoked, then claimed again by the owner"] = struct {
 		origin       business.RunOrigin
 		revokeUndone func(t *testing.T)
 		reason       string
 	}{o, func(t *testing.T) {
-		a.mutatePerson(t, "acc-perm-ownerback", func(acct *account) { acct.Disabled = true })
-		a.mutatePerson(t, "acc-perm-ownerback", func(acct *account) { acct.Disabled = false })
-	}, trigger.FireReasonOwnerDisabled}
+		revokeSetUp(t, a.mgr, revokedOwner.ID)
+		_, err := a.mgr.ClaimTrigger(ctxFor(revokedOwner, tsMSPA), "acc-perm-ownerback", &trigger.ClaimRequest{WorkflowVersion: "1.0.0"})
+		require.NoError(t, err)
+	}, runReasonTriggerSetUpAgain}
 	p := a.person(t, "acc-perm-person", tsMSPA, false, setupPerms...)
 	cases["person disabled, then enabled again"] = struct {
 		origin       business.RunOrigin

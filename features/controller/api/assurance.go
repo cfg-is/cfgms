@@ -346,6 +346,9 @@ var permissionAssurance = map[string]Requirement{
 			"DELETE /api/v1/triggers/{id}",
 			"POST /api/v1/triggers/{id}/disable",
 			"GET /api/v1/triggers/{id}/executions",
+			// The list of what an account set up (the route also needs account:get):
+			// a read, so it takes a Strong session and no tap (Epic #6490).
+			"GET /api/v1/accounts/{username}/set-up",
 		},
 	},
 

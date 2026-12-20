@@ -241,17 +241,19 @@ func TestTriggerFire_Matrix(t *testing.T) {
 		assert.Nil(t, f.stored(t, alice, "root-owned").Stopped)
 	})
 
-	t.Run("owner lost workflow:execute", func(t *testing.T) {
+	t.Run("owner lost workflow:execute keeps running", func(t *testing.T) {
 		erin := f.person(t, "ts-erin", tsMSPA, false, setupPerms...)
 		require.NoError(t, f.mgr.CreateTrigger(ctxFor(erin, tsMSPA), setupTrigger("lost", "1.0.0", nil)))
 		f.mutatePerson(t, "ts-erin", func(a *account) { a.Permissions = []string{"trigger:manage"} })
-		reason, _ := f.fire(t, caller, "lost", nil)
-		assert.Equal(t, trigger.FireReasonOwnerLostAccess, reason)
+		reason, exec := f.fire(t, caller, "lost", nil)
+		require.Empty(t, reason, "a lost permission is not a reason")
+		assert.Equal(t, tsMSPA, exec.TenantID)
 		got := f.stored(t, alice, "lost")
-		assert.Nil(t, got.Stopped, "a lost tenant is not a stop")
+		assert.Nil(t, got.Stopped)
 		assert.Equal(t, trigger.TriggerStatusActive, got.Status)
+		assert.Equal(t, erin.ID, got.Owner, "the person stays the owner")
 		require.NotNil(t, got.LastFire)
-		assert.Equal(t, []trigger.FireDroppedTenant{{Tenant: tsMSPA, Reason: trigger.FireReasonOwnerLostAccess}}, got.LastFire.Dropped)
+		assert.Empty(t, got.LastFire.Dropped)
 	})
 
 	t.Run("owner deleted refuses at once and stops after five minutes missing", func(t *testing.T) {
@@ -273,23 +275,21 @@ func TestTriggerFire_Matrix(t *testing.T) {
 		assert.Contains(t, got.Attention, trigger.AttentionStopped)
 	})
 
-	t.Run("owner disabled stops the trigger, and stops it again after an enable", func(t *testing.T) {
+	t.Run("owner disabled keeps running and the run names the owner", func(t *testing.T) {
 		gus := f.person(t, "ts-gus", tsMSPA, false, setupPerms...)
 		require.NoError(t, f.mgr.CreateTrigger(ctxFor(gus, tsMSPA), setupTrigger("disabled", "1.0.0", nil)))
 		f.mutatePerson(t, "ts-gus", func(a *account) { a.Disabled = true })
-		reason, _ := f.fire(t, caller, "disabled", nil)
-		assert.Equal(t, trigger.FireReasonOwnerDisabled, reason)
+		reason, exec := f.fire(t, caller, "disabled", nil)
+		require.Empty(t, reason, "a disabled owner is not a reason")
+		require.NotNil(t, exec.Record)
+		assert.Equal(t, workflow.RunAuthorityOwner, exec.Record.Authority)
+		require.NotNil(t, exec.Record.Origin)
+		assert.Equal(t, gus.ID, exec.Record.Origin.Owner, "the run's origin names the owner")
+		assert.Equal(t, []string{"v1-step"}, firedSteps(waitDone(t, f.engine, exec.ID)))
 		got := f.stored(t, alice, "disabled")
-		require.NotNil(t, got.Stopped)
-		assert.Equal(t, trigger.TriggerStatusInactive, got.Status)
-
-		require.NoError(t, f.mgr.EnableTrigger(ctxA, "disabled"))
-		got = f.stored(t, alice, "disabled")
 		assert.Nil(t, got.Stopped)
-		assert.NotNil(t, got.LastFire, "enable keeps the last fire")
-		reason, _ = f.fire(t, caller, "disabled", nil)
-		assert.Equal(t, trigger.FireReasonOwnerDisabled, reason)
-		require.NotNil(t, f.stored(t, alice, "disabled").Stopped, "still disabled: stopped again")
+		assert.Equal(t, trigger.TriggerStatusActive, got.Status)
+		assert.Equal(t, gus.ID, got.Owner)
 	})
 
 	// Last: the publisher loses workflow:publish, so no version verifies any more.
@@ -435,13 +435,15 @@ func TestTriggerFire_Audit(t *testing.T) {
 	hal := f.person(t, "ts-hal", tsMSPA, false, setupPerms...)
 	require.NoError(t, f.mgr.CreateTrigger(ctxFor(alice, tsMSPA), setupTrigger("a-ok", "1.0.0", nil)))
 	require.NoError(t, f.mgr.CreateTrigger(ctxFor(hal, tsMSPA), setupTrigger("a-stop", "1.0.0", nil)))
-	f.mutatePerson(t, "ts-hal", func(a *account) { a.Disabled = true })
+	rec := deleteAccount(t, f.server, testAdminPrincipal(), "ts-hal")
+	require.Less(t, rec.Code, 300, rec.Body.String())
+	f.backdateMissingOwner(t, "a-stop", 6*time.Minute)
 
 	reason, exec := f.fire(t, alice, "a-ok", nil)
 	require.Empty(t, reason)
 	waitDone(t, f.engine, exec.ID)
 	reason, _ = f.fire(t, alice, "a-stop", nil)
-	require.Equal(t, trigger.FireReasonOwnerDisabled, reason)
+	require.Equal(t, trigger.FireReasonOwnerDeleted, reason)
 
 	am := f.server.auditManager
 	var fires map[string]*business.AuditEntry
@@ -478,7 +480,7 @@ func TestTriggerFire_Audit(t *testing.T) {
 	}
 	denied := fires["a-stop"]
 	assert.Equal(t, business.AuditResultDenied, denied.Result)
-	assert.Equal(t, "owner_disabled", denied.Details["reason"])
+	assert.Equal(t, "owner_deleted", denied.Details["reason"])
 	assert.Equal(t, true, denied.Details["stopped"])
 	assert.Equal(t, hal.ID, denied.UserID)
 

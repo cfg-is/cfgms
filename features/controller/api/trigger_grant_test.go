@@ -351,12 +351,16 @@ func TestTriggerGrantFire_GrantStates(t *testing.T) {
 		assert.Equal(t, trigger.FireReasonVersionNotApproved, reason)
 		assert.Nil(t, got.Stopped)
 	})
-	t.Run("owner disabled stops under a grant", func(t *testing.T) {
+	t.Run("owner disabled keeps running under a grant", func(t *testing.T) {
 		f, alice, _ := newGrantFireFixture(t, approvedVersion("1.0.0"))
 		f.mutatePerson(t, "ts-alice", func(a *account) { a.Disabled = true })
 		reason, got := f.fireScoped(t, alice, "g", nil)
-		assert.Equal(t, trigger.FireReasonOwnerDisabled, reason)
-		require.NotNil(t, got.Stopped)
+		assert.Empty(t, reason, "a disabled owner is not a reason under a grant either")
+		assert.Nil(t, got.Stopped)
+		assert.Equal(t, trigger.TriggerStatusActive, got.Status)
+		assert.Equal(t, alice.ID, got.Owner)
+		require.NotNil(t, got.LastFire)
+		assert.Equal(t, trigger.FireOutcomeStarted, got.LastFire.Outcome)
 	})
 }
 

@@ -164,7 +164,7 @@ func TestTriggers_ReconcileIgnoresClockSkew(t *testing.T) {
 // credential is unreadable — the node unregisters it and marks it errored
 // instead of leaving the old registration, and the old credential, in force.
 func TestTriggers_FailedRestoreOfChangedTriggerFailsClosed(t *testing.T) {
-	a, b, _, _, secrets := twoNodesWithStores(t, time.Hour)
+	a, b, _, store, secrets := twoNodesWithStores(t, time.Hour)
 	ctx := context.WithValue(context.Background(), ctxkeys.TenantID, "tenant-a")
 	oldToken := hex.EncodeToString([]byte("old-token-4660-xx"))
 	newToken := hex.EncodeToString([]byte("new-token-4660-yy"))
@@ -188,7 +188,7 @@ func TestTriggers_FailedRestoreOfChangedTriggerFailsClosed(t *testing.T) {
 	require.NoError(t, a.UpdateTrigger(ctx, &update))
 	accessor, ok := secrets.(secretsif.TenantSecretAccessor)
 	require.True(t, ok)
-	require.NoError(t, accessor.DeleteTenantSecret(context.Background(), "tenant-a", triggerCredentialRef("on-push", "bearer")))
+	require.NoError(t, accessor.DeleteTenantSecret(context.Background(), "tenant-a", storedRecordOf(t, store, "on-push").BearerTokenRef))
 
 	got, err := b.GetTrigger(ctx, "on-push")
 	require.NoError(t, err)

@@ -3,6 +3,7 @@
 package trigger
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -86,13 +87,16 @@ func (api *APIHandler) handleCreateTrigger(w http.ResponseWriter, r *http.Reques
 	if !api.decodeTriggerBody(w, r.Body, &trigger, false) {
 		return
 	}
+	// A taken id (ErrTriggerExists, also another tenant's) is answered with a generic
+	// 500 and no details. A create that names an id can still tell from 500 against 201
+	// whether that id is taken; it learns nothing else, and generated ids are random.
 
 	if err := api.triggerManager.CreateTrigger(ctx, &trigger); err != nil {
 		logger.ErrorCtx(ctx, "Failed to create trigger", "error", logging.SanitizeLogValue(err.Error()))
 		if api.sendSetupError(w, err) {
 			return
 		}
-		api.sendErrorResponse(w, http.StatusInternalServerError, "Failed to create trigger", err)
+		api.sendErrorResponse(w, http.StatusInternalServerError, "Failed to create trigger", nil)
 		return
 	}
 
@@ -117,7 +121,7 @@ func (api *APIHandler) handleListTriggers(w http.ResponseWriter, r *http.Request
 	triggers, err := api.triggerManager.ListTriggers(ctx, filter)
 	if err != nil {
 		logger.ErrorCtx(ctx, "Failed to list triggers", "error", logging.SanitizeLogValue(err.Error()))
-		api.sendErrorResponse(w, http.StatusInternalServerError, "Failed to list triggers", err)
+		api.sendErrorResponse(w, http.StatusInternalServerError, "Failed to list triggers", nil)
 		return
 	}
 
@@ -153,7 +157,7 @@ func (api *APIHandler) handleGetTrigger(w http.ResponseWriter, r *http.Request) 
 			api.sendErrorResponse(w, http.StatusNotFound, "Trigger not found", nil)
 		} else {
 			logger.ErrorCtx(ctx, "Failed to get trigger", "trigger_id", logging.SanitizeLogValue(triggerID), "error", logging.SanitizeLogValue(err.Error()))
-			api.sendErrorResponse(w, http.StatusInternalServerError, "Failed to get trigger", err)
+			api.sendErrorResponse(w, http.StatusInternalServerError, "Failed to get trigger", nil)
 		}
 		return
 	}
@@ -192,7 +196,7 @@ func (api *APIHandler) handleUpdateTrigger(w http.ResponseWriter, r *http.Reques
 			api.sendErrorResponse(w, http.StatusNotFound, "Trigger not found", nil)
 		} else {
 			logger.ErrorCtx(ctx, "Failed to update trigger", "trigger_id", logging.SanitizeLogValue(triggerID), "error", logging.SanitizeLogValue(err.Error()))
-			api.sendErrorResponse(w, http.StatusInternalServerError, "Failed to update trigger", err)
+			api.sendErrorResponse(w, http.StatusInternalServerError, "Failed to update trigger", nil)
 		}
 		return
 	}
@@ -299,7 +303,7 @@ func (api *APIHandler) sendSetupError(w http.ResponseWriter, err error) bool {
 		status = http.StatusForbidden
 	case errors.Is(err, ErrScopeTenantUnavailable), errors.Is(err, ErrGrantUnavailable):
 		status = http.StatusNotFound
-	case errors.Is(err, ErrNotTriggerOwner):
+	case errors.Is(err, ErrNotTriggerOwner), errors.Is(err, ErrTriggerRevoked), errors.Is(err, ErrTriggerChanged):
 		status = http.StatusConflict
 	case errors.Is(err, ErrSetupAuditUnavailable):
 		status = http.StatusServiceUnavailable
@@ -335,7 +339,7 @@ func (api *APIHandler) handleDeleteTrigger(w http.ResponseWriter, r *http.Reques
 			api.sendErrorResponse(w, http.StatusNotFound, "Trigger not found", nil)
 		} else {
 			logger.ErrorCtx(ctx, "Failed to delete trigger", "trigger_id", logging.SanitizeLogValue(triggerID), "error", logging.SanitizeLogValue(err.Error()))
-			api.sendErrorResponse(w, http.StatusInternalServerError, "Failed to delete trigger", err)
+			api.sendErrorResponse(w, http.StatusInternalServerError, "Failed to delete trigger", nil)
 		}
 		return
 	}
@@ -351,70 +355,44 @@ func (api *APIHandler) handleDeleteTrigger(w http.ResponseWriter, r *http.Reques
 
 // handleEnableTrigger enables a trigger
 func (api *APIHandler) handleEnableTrigger(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	tenantID := extractTenantFromContext(ctx)
-	logger := api.logger.WithTenant(tenantID)
-
-	vars := mux.Vars(r)
-	triggerID := vars["id"]
-
-	if triggerID == "" {
-		api.sendErrorResponse(w, http.StatusBadRequest, "Trigger ID is required", nil)
-		return
-	}
-
-	if err := api.triggerManager.EnableTrigger(ctx, triggerID); err != nil {
-		if strings.Contains(err.Error(), "not found") {
-			api.sendErrorResponse(w, http.StatusNotFound, "Trigger not found", nil)
-		} else {
-			logger.ErrorCtx(ctx, "Failed to enable trigger", "trigger_id", logging.SanitizeLogValue(triggerID), "error", logging.SanitizeLogValue(err.Error()))
-			api.sendErrorResponse(w, http.StatusInternalServerError, "Failed to enable trigger", err)
-		}
-		return
-	}
-
-	api.sendJSONResponse(w, http.StatusOK, map[string]string{
-		"message":    "Trigger enabled successfully",
-		"trigger_id": triggerID,
-		"status":     string(TriggerStatusActive),
-	})
-
-	logger.InfoCtx(ctx, "Trigger enabled successfully via API",
-		"trigger_id", logging.SanitizeLogValue(triggerID))
+	api.handleSetTriggerStatus(w, r, api.triggerManager.EnableTrigger, TriggerStatusActive, "enable", "enabled")
 }
 
 // handleDisableTrigger disables a trigger
 func (api *APIHandler) handleDisableTrigger(w http.ResponseWriter, r *http.Request) {
+	api.handleSetTriggerStatus(w, r, api.triggerManager.DisableTrigger, TriggerStatusInactive, "disable", "disabled")
+}
+
+// handleSetTriggerStatus serves an enable or a disable: set changes the trigger's status
+// to status; verb and done name the action in messages. A refused change (a revoked
+// trigger's enable, a write that kept losing its compare) is answered by sendSetupError.
+func (api *APIHandler) handleSetTriggerStatus(w http.ResponseWriter, r *http.Request,
+	set func(context.Context, string) error, status TriggerStatus, verb, done string) {
 	ctx := r.Context()
-	tenantID := extractTenantFromContext(ctx)
-	logger := api.logger.WithTenant(tenantID)
-
-	vars := mux.Vars(r)
-	triggerID := vars["id"]
-
+	logger := api.logger.WithTenant(extractTenantFromContext(ctx))
+	triggerID := mux.Vars(r)["id"]
 	if triggerID == "" {
 		api.sendErrorResponse(w, http.StatusBadRequest, "Trigger ID is required", nil)
 		return
 	}
-
-	if err := api.triggerManager.DisableTrigger(ctx, triggerID); err != nil {
+	if err := set(ctx, triggerID); err != nil {
+		if api.sendSetupError(w, err) {
+			return
+		}
 		if strings.Contains(err.Error(), "not found") {
 			api.sendErrorResponse(w, http.StatusNotFound, "Trigger not found", nil)
 		} else {
-			logger.ErrorCtx(ctx, "Failed to disable trigger", "trigger_id", logging.SanitizeLogValue(triggerID), "error", logging.SanitizeLogValue(err.Error()))
-			api.sendErrorResponse(w, http.StatusInternalServerError, "Failed to disable trigger", err)
+			logger.ErrorCtx(ctx, "Failed to "+verb+" trigger", "trigger_id", logging.SanitizeLogValue(triggerID), "error", logging.SanitizeLogValue(err.Error()))
+			api.sendErrorResponse(w, http.StatusInternalServerError, "Failed to "+verb+" trigger", nil)
 		}
 		return
 	}
-
 	api.sendJSONResponse(w, http.StatusOK, map[string]string{
-		"message":    "Trigger disabled successfully",
+		"message":    "Trigger " + done + " successfully",
 		"trigger_id": triggerID,
-		"status":     string(TriggerStatusInactive),
+		"status":     string(status),
 	})
-
-	logger.InfoCtx(ctx, "Trigger disabled successfully via API",
-		"trigger_id", logging.SanitizeLogValue(triggerID))
+	logger.InfoCtx(ctx, "Trigger "+done+" successfully via API", "trigger_id", logging.SanitizeLogValue(triggerID))
 }
 
 // handleExecuteTrigger manually executes a trigger
@@ -454,7 +432,7 @@ func (api *APIHandler) handleExecuteTrigger(w http.ResponseWriter, r *http.Reque
 			api.sendErrorResponse(w, http.StatusNotFound, "Trigger not found", nil)
 		} else {
 			logger.ErrorCtx(ctx, "Failed to execute trigger", "trigger_id", logging.SanitizeLogValue(triggerID), "error", logging.SanitizeLogValue(err.Error()))
-			api.sendErrorResponse(w, http.StatusInternalServerError, "Failed to execute trigger", err)
+			api.sendErrorResponse(w, http.StatusInternalServerError, "Failed to execute trigger", nil)
 		}
 		return
 	}
@@ -501,7 +479,7 @@ func (api *APIHandler) handleGetTriggerExecutions(w http.ResponseWriter, r *http
 			api.sendErrorResponse(w, http.StatusNotFound, "Trigger not found", nil)
 		} else {
 			logger.ErrorCtx(ctx, "Failed to get trigger executions", "trigger_id", logging.SanitizeLogValue(triggerID), "error", logging.SanitizeLogValue(err.Error()))
-			api.sendErrorResponse(w, http.StatusInternalServerError, "Failed to get trigger executions", err)
+			api.sendErrorResponse(w, http.StatusInternalServerError, "Failed to get trigger executions", nil)
 		}
 		return
 	}

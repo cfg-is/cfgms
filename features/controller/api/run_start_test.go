@@ -102,12 +102,16 @@ func TestAuthorizeRunStart_Origins(t *testing.T) {
 		"account principal with no account": {start: personIn(&Principal{ID: "gone", AccountBound: true, Permissions: []string{"workflow:execute"}}, tsMSPA), reason: runStartReasonNotPermitted},
 
 		"trigger allowed": {start: runStart{origin: runOriginTrigger, trig: trig(nil)}, targets: []string{tsMSPA}},
-		"trigger owner may not trigger in the tenant": {start: runStart{origin: runOriginTrigger,
-			trig: trig(func(tr *trigger.Trigger) { tr.Owner = nox.ID })}, reason: trigger.FireReasonOwnerLostAccess},
+		// A person's access change keeps their triggers running: a lost permission or a
+		// disabled account is not a reason; a deleted account still is.
+		"trigger owner without workflow:execute": {start: runStart{origin: runOriginTrigger,
+			trig: trig(func(tr *trigger.Trigger) { tr.Owner = nox.ID })}, targets: []string{tsMSPA}},
 		"trigger not active": {start: runStart{origin: runOriginTrigger,
 			trig: trig(func(tr *trigger.Trigger) { tr.Status = trigger.TriggerStatusInactive })}, reason: trigger.FireReasonTriggerNotActive},
 		"trigger owner disabled": {start: runStart{origin: runOriginTrigger,
-			trig: trig(func(tr *trigger.Trigger) { tr.Owner = gus.ID })}, reason: trigger.FireReasonOwnerDisabled, stop: true},
+			trig: trig(func(tr *trigger.Trigger) { tr.Owner = gus.ID })}, targets: []string{tsMSPA}},
+		"trigger owner deleted": {start: runStart{origin: runOriginTrigger,
+			trig: trig(func(tr *trigger.Trigger) { tr.Owner = "no-such-account" })}, reason: trigger.FireReasonOwnerDeleted},
 		"trigger content hash mismatch": {start: runStart{origin: runOriginTrigger,
 			trig: trig(func(tr *trigger.Trigger) { tr.WorkflowHash = "changed-in-place" })}, reason: trigger.FireReasonVersionNotVerified},
 		"trigger pinned version unpublished": {start: runStart{origin: runOriginTrigger,
