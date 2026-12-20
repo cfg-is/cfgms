@@ -226,11 +226,12 @@ func reportSetUpRevocation(cmd *cobra.Command, username string, rev apiSetUpRevo
 }
 
 // setUpRetryAdvice is what to do about a trigger that was not revoked. The standalone route
-// answers 404 for a deleted account, so after a delete the advice is the owner_deleted path.
+// answers 404 for a deleted account, so after a delete the advice is the deleted-owner rule.
 func setUpRetryAdvice(username string, deleted bool) string {
 	if deleted {
-		return " The account is deleted, so those triggers are refused as owner_deleted and stop five minutes after the " +
-			"delete; or claim or delete them with 'cfg workflow trigger claim|delete <id>'."
+		return " The account is deleted, so those triggers keep running, except one outside the root tenant whose owner " +
+			"was root-bound (root-scope or in the root tenant): it is refused as owner_deleted fire after fire and " +
+			"stopped once it has been refused for at least five minutes. Claim or delete them with 'cfg workflow trigger claim|delete <id>'."
 	}
 	return fmt.Sprintf(" Retry with: cfg account revoke-set-up %s", triggerText(username))
 }

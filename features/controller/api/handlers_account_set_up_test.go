@@ -208,8 +208,8 @@ func TestAccountSetUp_RefusedWriteRevokesNothing(t *testing.T) {
 }
 
 // TestAccountSetUp_DeleteWithRevoke: DELETE ?revoke_set_up=true revokes after the
-// account is deleted; without it the triggers keep their deleted owner (the fire-time
-// check refuses them as owner_deleted).
+// account is deleted; without it the triggers keep their deleted owner and keep
+// running (the owner was not root-bound).
 func TestAccountSetUp_DeleteWithRevoke(t *testing.T) {
 	f := newSetUpFixture(t)
 	admin := testAdminPrincipal()

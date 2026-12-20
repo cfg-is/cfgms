@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"testing"
 	"time"
 
@@ -84,13 +85,30 @@ func delayVersion(version, step string) *workflow.VersionedWorkflow {
 	return vw
 }
 
-// firedSteps lists the delay messages of a finished run's steps.
+// firedSteps lists the delay messages of a finished run's steps in the order the steps
+// started (ties by message), so a caller can compare the run order: the step results
+// are a map, whose iteration order is random.
 func firedSteps(exec *workflow.WorkflowExecution) []string {
-	var out []string
-	for _, r := range exec.GetStepResults() {
+	results := exec.GetStepResults()
+	type fired struct {
+		at  time.Time
+		msg string
+	}
+	var steps []fired
+	for _, r := range results {
 		if m, ok := r.Output["message"].(string); ok {
-			out = append(out, m)
+			steps = append(steps, fired{at: r.StartTime, msg: m})
 		}
+	}
+	sort.Slice(steps, func(i, j int) bool {
+		if !steps[i].at.Equal(steps[j].at) {
+			return steps[i].at.Before(steps[j].at)
+		}
+		return steps[i].msg < steps[j].msg
+	})
+	out := make([]string, 0, len(steps))
+	for _, st := range steps {
+		out = append(out, st.msg)
 	}
 	return out
 }
@@ -256,11 +274,26 @@ func TestTriggerFire_Matrix(t *testing.T) {
 		assert.Empty(t, got.LastFire.Dropped)
 	})
 
-	t.Run("owner deleted refuses at once and stops after five minutes missing", func(t *testing.T) {
+	t.Run("owner deleted keeps running and the run names the owner", func(t *testing.T) {
+		ivy := f.person(t, "ts-ivy", tsMSPA, false, setupPerms...)
+		require.NoError(t, f.mgr.CreateTrigger(ctxFor(ivy, tsMSPA), setupTrigger("deleted-kept", "1.0.0", nil)))
+		rec := deleteAccount(t, f.server, testAdminPrincipal(), "ts-ivy")
+		require.Less(t, rec.Code, 300, rec.Body.String())
+		reason, exec := f.fire(t, caller, "deleted-kept", nil)
+		require.Empty(t, reason, "a deleted owner who was not root-bound is not a reason")
+		require.NotNil(t, exec.Record)
+		require.NotNil(t, exec.Record.Origin)
+		assert.Equal(t, ivy.ID, exec.Record.Origin.Owner, "the run's origin names the deleted owner")
+		assert.Equal(t, []string{"v1-step"}, firedSteps(waitDone(t, f.engine, exec.ID)))
+		got := f.stored(t, alice, "deleted-kept")
+		assert.Nil(t, got.Stopped)
+		assert.Equal(t, ivy.ID, got.Owner)
+	})
+
+	t.Run("owner gone without a deleted-account record refuses at once and stops after five minutes missing", func(t *testing.T) {
 		dan := f.person(t, "ts-dan", tsMSPA, false, setupPerms...)
 		require.NoError(t, f.mgr.CreateTrigger(ctxFor(dan, tsMSPA), setupTrigger("deleted", "1.0.0", nil)))
-		rec := deleteAccount(t, f.server, testAdminPrincipal(), "ts-dan")
-		require.Less(t, rec.Code, 300, rec.Body.String())
+		f.removeAccountRecord(t, "ts-dan", tsMSPA)
 		reason, _ := f.fire(t, caller, "deleted", nil)
 		assert.Equal(t, trigger.FireReasonOwnerDeleted, reason)
 		got := f.stored(t, alice, "deleted")
@@ -435,8 +468,7 @@ func TestTriggerFire_Audit(t *testing.T) {
 	hal := f.person(t, "ts-hal", tsMSPA, false, setupPerms...)
 	require.NoError(t, f.mgr.CreateTrigger(ctxFor(alice, tsMSPA), setupTrigger("a-ok", "1.0.0", nil)))
 	require.NoError(t, f.mgr.CreateTrigger(ctxFor(hal, tsMSPA), setupTrigger("a-stop", "1.0.0", nil)))
-	rec := deleteAccount(t, f.server, testAdminPrincipal(), "ts-hal")
-	require.Less(t, rec.Code, 300, rec.Body.String())
+	f.removeAccountRecord(t, "ts-hal", tsMSPA)
 	f.backdateMissingOwner(t, "a-stop", 6*time.Minute)
 
 	reason, exec := f.fire(t, alice, "a-ok", nil)

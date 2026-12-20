@@ -217,15 +217,15 @@ disable → revoke bound certificates → revoke sessions → delete.
 
 This is irreversible. Use --force to skip the interactive confirmation prompt.
 
-Without --revoke-set-up the schedules and triggers the person set up stay as they are:
-the owner no longer exists, so every fire is refused (owner_deleted) and the controller stops
-the trigger after it has been missing its owner for five minutes. With it they are revoked
-once the account is deleted: each stops, cannot be enabled again and runs only after a person
-claims it. The exit status is non-zero when the revocation is incomplete or the controller
-does not confirm it; the account is gone then, so the standalone route cannot retry it:
-the triggers not revoked are refused as owner_deleted and stopped five minutes after the
-delete, or can be claimed or deleted ('cfg workflow trigger claim|delete'). See what is
-covered with 'cfg account set-up <username>' first.
+Without --revoke-set-up the schedules and triggers the person set up keep running. Only a
+trigger outside the root tenant whose owner was root-bound (root-scope or in the root tenant),
+or was deleted with no deleted-account record, is refused (owner_deleted) fire after fire
+and stopped once it has been refused for at least five minutes. With --revoke-set-up they are revoked once the account is deleted:
+each stops, cannot be enabled again and runs only after a person claims it. The exit status
+is non-zero when the revocation is incomplete or the controller does not confirm it; the
+account is gone then, so the standalone route cannot retry it: the triggers not revoked
+follow the rule above, or can be claimed or deleted ('cfg workflow trigger claim|delete').
+See what is covered with 'cfg account set-up <username>' first.
 
 Examples:
   cfg account delete alice

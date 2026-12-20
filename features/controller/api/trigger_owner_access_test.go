@@ -66,10 +66,11 @@ func TestTriggerOwnerAccess_ChangeKeepsTriggersRunning(t *testing.T) {
 	}
 }
 
-// TestTriggerOwnerAccess_OwnerDeletedUnchanged: a deleted owner still refuses each fire
-// (owner_deleted) and stops the trigger once missing for five minutes (binding interim
-// ruling: a deleted account cannot be shown to have not been root-bound).
-func TestTriggerOwnerAccess_OwnerDeletedUnchanged(t *testing.T) {
+// TestTriggerOwnerAccess_OwnerDeletedKeepsRunning: a deleted owner who was not
+// root-bound is an access change like any other: each fire runs and the trigger is not
+// stopped, however long the owner has been gone (the root-bound and unknown cases are
+// in trigger_deleted_owner_test.go).
+func TestTriggerOwnerAccess_OwnerDeletedKeepsRunning(t *testing.T) {
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
 	dan := f.person(t, "ts-dan", tsMSPA, false, setupPerms...)
@@ -78,13 +79,13 @@ func TestTriggerOwnerAccess_OwnerDeletedUnchanged(t *testing.T) {
 	require.Less(t, rec.Code, 300, rec.Body.String())
 
 	reason, got := f.scheduledFire(t, "del")
-	assert.Equal(t, trigger.FireReasonOwnerDeleted, reason)
+	assert.Empty(t, reason)
 	assert.Nil(t, got.Stopped)
 	f.backdateMissingOwner(t, "del", 6*time.Minute)
 	reason, got = f.scheduledFire(t, "del")
-	assert.Equal(t, trigger.FireReasonOwnerDeleted, reason)
-	require.NotNil(t, got.Stopped)
-	assert.Equal(t, trigger.FireReasonOwnerDeleted, got.Stopped.Reason)
+	assert.Empty(t, reason)
+	assert.Nil(t, got.Stopped)
+	assert.Equal(t, dan.ID, got.Owner)
 }
 
 // TestTriggerOwnerAccess_RootRuleUnchanged: the ADR-025 root rule stays for an owner of
