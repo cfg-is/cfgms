@@ -34,7 +34,9 @@ import (
 type testPublisher struct {
 	key       *ecdsa.PrivateKey
 	accountID string
-	holdsPerm atomic.Bool
+	// setUpRevokedAt, when set, is when an administrator revoked what the publisher set
+	// up.
+	setUpRevokedAt atomic.Pointer[time.Time]
 	// library is the tenant script library the publisher binds script steps against.
 	library script.TenantScriptResolver
 }
@@ -43,12 +45,8 @@ func newTestPublisher(t *testing.T) *testPublisher {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
-	p := &testPublisher{key: key, accountID: "publisher-1"}
-	p.holdsPerm.Store(true)
-	return p
+	return &testPublisher{key: key, accountID: "publisher-1"}
 }
-
-func (p *testPublisher) Enabled() bool { return true }
 
 func (p *testPublisher) VerifyAssertion(envelope operatorpayload.Envelope, pub *workflow.Publication) error {
 	hash, err := operatorpayload.ChallengeHash(envelope)
@@ -77,7 +75,8 @@ func (p *testPublisher) publish(t *testing.T, tenantID string, vw *workflow.Vers
 // publishBound signs vw in tenantID with exactly the given script bindings.
 func (p *testPublisher) publishBound(t *testing.T, tenantID string, vw *workflow.VersionedWorkflow, bindings []workflow.ScriptBinding) {
 	t.Helper()
-	expires := time.Now().Add(time.Hour).UTC()
+	// The ceremony expiry the controller sets: the publish ceremony's TTL from now.
+	expires := time.Now().Add(operatorpayload.WorkflowEnvelopeMaxTTL).UTC()
 	env, hash, err := workflow.PublicationEnvelope(tenantID, vw, bindings, "nonce-1", expires)
 	require.NoError(t, err)
 	challenge, err := operatorpayload.ChallengeHash(env)
@@ -105,8 +104,11 @@ func (p *testPublisher) verifier() workflow.PublicationVerifier {
 				}
 				return p, nil
 			},
-			func(_ context.Context, id, permission, _ string) bool {
-				return id == p.accountID && permission == workflow.PublishPermission && p.holdsPerm.Load()
+			func(_ context.Context, id string) (time.Time, bool, error) {
+				if at := p.setUpRevokedAt.Load(); at != nil && id == p.accountID {
+					return *at, true, nil
+				}
+				return time.Time{}, false, nil
 			})
 	}
 }
@@ -223,6 +225,25 @@ func TestPublished_UnattendedStartQueuesScriptSteps(t *testing.T) {
 	assert.Len(t, stewardRuns(t, f.serveSteward(t, rsDevice, "ok\n"), 2), 2)
 }
 
+// A revocation of what the publisher set up, made more than the skew allowance before
+// the version's publish ceremony began, does not reach it: the person published again
+// after the revocation, and that version runs.
+func TestPublished_RevocationBeforeTheCeremonyDoesNotReachIt(t *testing.T) {
+	f := newPublishedFixture(t)
+	vw := twoScriptVersion(1)
+	f.publisher.publish(t, rsRunTenant, vw)
+	earlier := vw.Publication.ExpiresAt.Add(-operatorpayload.WorkflowEnvelopeMaxTTL - workflow.PublicationRevocationSkew - time.Second)
+	f.publisher.setUpRevokedAt.Store(&earlier)
+
+	ctx := context.WithValue(context.WithoutCancel(context.Background()), ctxkeys.TenantID, rsRunTenant)
+	exec, err := f.engine.ExecuteWorkflow(workflow.WithExecutingVersion(ctx, vw), vw.Workflow, nil)
+	require.NoError(t, err)
+	waitExecution(t, exec)
+
+	require.Equal(t, workflow.StatusCompleted, exec.GetStatus(), exec.GetError())
+	assert.Equal(t, 2, f.queued())
+}
+
 // [REQUIRED TEST] A version with a script step and no Publication, a tampered
 // Publication, or a Publication over another version's hash is refused before any
 // step runs, and nothing is queued.
@@ -265,9 +286,10 @@ func TestPublished_RefusedWithoutValidPublication(t *testing.T) {
 		})
 	}
 
-	t.Run("signer lost workflow:publish", func(t *testing.T) {
-		f.publisher.holdsPerm.Store(false)
-		defer f.publisher.holdsPerm.Store(true)
+	t.Run("what the signer set up was revoked", func(t *testing.T) {
+		now := time.Now().UTC()
+		f.publisher.setUpRevokedAt.Store(&now)
+		defer f.publisher.setUpRevokedAt.Store(nil)
 
 		_, err := f.start(t, revoked)
 

@@ -378,24 +378,13 @@ func TestWorkflowShare_PinnedVersionAndRepin(t *testing.T) {
 }
 
 // A shared version is checked against its owner tenant at every start, also without a
-// script step: a signer who lost workflow:publish, or content changed under the pinned
+// script step: a signer whose set-up was revoked, or content changed under the pinned
 // version, is refused with SHARED_VERSION_NOT_VERIFIED and a denied workflow.run, and
 // nothing starts.
 func TestWorkflowShare_RunRefusedWhenSharedVersionNoLongerVerifies(t *testing.T) {
 	cases := map[string]func(t *testing.T, f *shareFixture){
-		"signer lost workflow:publish": func(t *testing.T, f *shareFixture) {
-			acct, err := f.srv.getAccount(context.Background(), f.publisher(t, mrMSP).username)
-			require.NoError(t, err)
-			acct.Permissions = nil
-			require.NoError(t, f.srv.persistAccount(context.Background(), acct, "test-mutator"))
-			f.srv.cacheAccount(acct)
-		},
-		"signer disabled": func(t *testing.T, f *shareFixture) {
-			acct, err := f.srv.getAccount(context.Background(), f.publisher(t, mrMSP).username)
-			require.NoError(t, err)
-			acct.Disabled = true
-			require.NoError(t, f.srv.persistAccount(context.Background(), acct, "test-mutator"))
-			f.srv.cacheAccount(acct)
+		"signer's set-up revoked": func(t *testing.T, f *shareFixture) {
+			revokeSetUpOf(t, f.srv, f.publisher(t, mrMSP).username)
 		},
 		"content changed under the pinned version": func(t *testing.T, f *shareFixture) {
 			ws := workflow.NewWorkflowStore(f.cs, mrMSP)

@@ -371,7 +371,7 @@ func TestPublication_VerifiedInOwnerTenant(t *testing.T) {
 		asked = append(asked, tenantID)
 		return VerifyPublication(ctx, tenantID, vw,
 			func(_ context.Context, id string) (PublicationSigner, error) { return publisher, nil },
-			func(_ context.Context, id, permission, _ string) bool { return permission == PublishPermission })
+			notRevoked)
 	}
 	e := NewEngine(createTestFactory(), logging.NewNoopLogger(), nil, nil, nil, nil, nil,
 		WithScriptStepExecutor(scripts), WithPublicationVerifier(verifier))

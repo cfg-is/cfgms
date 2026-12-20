@@ -41,8 +41,6 @@ func newEnginePublisher(t *testing.T) *enginePublisher {
 	return &enginePublisher{key: key, accountID: "publisher-1"}
 }
 
-func (p *enginePublisher) Enabled() bool { return true }
-
 func (p *enginePublisher) VerifyAssertion(envelope operatorpayload.Envelope, pub *Publication) error {
 	hash, err := operatorpayload.ChallengeHash(envelope)
 	if err != nil {
@@ -92,9 +90,7 @@ func (p *enginePublisher) verifier(calls *atomic.Int32) PublicationVerifier {
 				}
 				return p, nil
 			},
-			func(_ context.Context, id, permission, _ string) bool {
-				return id == p.accountID && permission == PublishPermission
-			})
+			notRevoked)
 	}
 }
 

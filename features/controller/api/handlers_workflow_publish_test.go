@@ -296,7 +296,12 @@ func signWithKey(t *testing.T, key *ecdsa.PrivateKey, f *publishFixture, vw *wor
 	return base64.RawURLEncoding.EncodeToString(a.Signature)
 }
 
-func TestWorkflowPublish_DeniedAfterSignerLosesCredentialAccountOrPermission(t *testing.T) {
+// TestWorkflowPublish_DeniedAfterSignerLosesCredentialOrAccount: a publication stops
+// verifying when its passkey is removed from the signer, when the signer account is
+// deleted (with or without its deleted-account record, and with the delete's revoke
+// choice), and when what the signer set up is revoked. The signer being disabled or
+// losing workflow:publish does not stop it (TestPublication_SignerAccessChangeKeepsVerifying).
+func TestWorkflowPublish_DeniedAfterSignerLosesCredentialOrAccount(t *testing.T) {
 	cases := []struct {
 		name   string
 		revoke func(t *testing.T, f *publishFixture)
@@ -304,18 +309,20 @@ func TestWorkflowPublish_DeniedAfterSignerLosesCredentialAccountOrPermission(t *
 		{"passkey removed", func(t *testing.T, f *publishFixture) {
 			f.mutateAccount(t, func(a *account) { a.Credentials = nil })
 		}},
-		{"account disabled", func(t *testing.T, f *publishFixture) {
-			f.mutateAccount(t, func(a *account) { a.Disabled = true })
-		}},
 		{"account deleted", func(t *testing.T, f *publishFixture) {
 			rec := deleteAccount(t, f.server, testAdminPrincipal(), f.username)
 			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 		}},
-		{"permission removed", func(t *testing.T, f *publishFixture) {
-			f.mutateAccount(t, func(a *account) { a.Permissions = nil })
+		{"account record gone with no deleted-account record", func(t *testing.T, f *publishFixture) {
+			removeAccountSecret(t, f.server, f.username)
 		}},
-		{"moved to another tenant", func(t *testing.T, f *publishFixture) {
-			f.mutateAccount(t, func(a *account) { a.TenantID = "tenant-z" })
+		{"account deleted with its set-up revoked", func(t *testing.T, f *publishFixture) {
+			rec := accountCall(t, f.server.handleDeleteAccount, http.MethodDelete, "/api/v1/accounts/"+f.username+"?revoke_set_up=true", nil,
+				map[string]string{"username": f.username}, testAdminPrincipal())
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		}},
+		{"set-up revoked", func(t *testing.T, f *publishFixture) {
+			revokeSetUpOf(t, f.server, f.username)
 		}},
 	}
 	for _, tc := range cases {
@@ -324,7 +331,7 @@ func TestWorkflowPublish_DeniedAfterSignerLosesCredentialAccountOrPermission(t *
 			published := f.publishedVersion(t, "1.0.0")
 			require.NoError(t, f.verify(t, published))
 			tc.revoke(t, f)
-			assert.Error(t, f.verify(t, published))
+			assert.ErrorIs(t, f.verify(t, published), workflow.ErrPublicationInvalid)
 		})
 	}
 }

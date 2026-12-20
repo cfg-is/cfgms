@@ -9,10 +9,12 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/gorilla/mux"
 
 	"github.com/cfgis/cfgms/features/modules/stdlib/script"
+	"github.com/cfgis/cfgms/features/workflow"
 	"github.com/cfgis/cfgms/pkg/audit"
 	"github.com/cfgis/cfgms/pkg/logging"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
@@ -347,13 +349,14 @@ func (s *Server) recordScriptPublication(ctx context.Context, tenant string, p *
 
 // scriptVersionPublished reports whether a person published vs, held in owner's
 // library, with a tap (Epic #6900): a publication record bound to its approval hash
-// now (recordScriptPublication) whose account still exists, is enabled and holds
-// script:publish in owner, or an approval given with a tap (approve-tap, bound to the
-// same hash) whose account still exists, is enabled and holds content-approval:approve
-// in owner. It is the one decision that lets the version run now as its one-step
-// workflow; nothing is cached, every account is read fresh. A version no person
-// published with a tap (git sync wrote it) is not published. An error means it could
-// not be decided; callers fail closed.
+// now (recordScriptPublication), or an approval given with a tap (approve-tap, bound to
+// the same hash), that still stands (personRecordStands: the person's account still
+// exists and what they set up was not revoked after they made it). Whether that person
+// is enabled now, or holds script:publish or content-approval:approve now, is not read
+// (Epic #6490): the same rule as a workflow publication. It is the one decision that
+// lets the version run now as its one-step workflow; nothing is cached, every record is
+// read fresh. A version no person published with a tap (git sync wrote it) is not
+// published. An error means it could not be decided; callers fail closed.
 func (s *Server) scriptVersionPublished(ctx context.Context, owner string, vs *script.VersionedScript) (bool, error) {
 	st := s.ContentApprovalStore()
 	if st == nil {
@@ -363,14 +366,14 @@ func (s *Server) scriptVersionPublished(ctx context.Context, owner string, vs *s
 	if !ok {
 		return false, nil
 	}
-	if ok, err := s.publisherStillHolds(ctx, st, ref); err != nil || ok {
+	if ok, err := s.publicationStands(ctx, st, ref); err != nil || ok {
 		return ok, err
 	}
 	approval, err := st.GetTappedScriptApproval(ctx, ref.owner, ref.id, ref.version, ref.hash)
 	if err != nil || approval == nil {
 		return false, err
 	}
-	return s.personStillHolds(ctx, approval.ApprovedBy, "content-approval:approve", ref.owner)
+	return s.personRecordStands(ctx, approval.ApprovedBy, approval.ApprovedAt)
 }
 
 // scriptVersionRef names one script version of owner's library bound to its approval
@@ -389,22 +392,32 @@ func publishedScriptRef(owner string, vs *script.VersionedScript) (scriptVersion
 	return scriptVersionRef{owner: owner, id: vs.Metadata.ID, version: vs.Metadata.Version.String(), hash: hash}, hash != ""
 }
 
-// publisherStillHolds reports whether ref has a publication record whose publisher,
-// read fresh, still holds script:publish in its owner tenant.
-func (s *Server) publisherStillHolds(ctx context.Context, st *ContentApprovalStore, ref scriptVersionRef) (bool, error) {
+// publicationStands reports whether ref has a publication record that still stands
+// (personRecordStands, at the record's PublishedAt).
+func (s *Server) publicationStands(ctx context.Context, st *ContentApprovalStore, ref scriptVersionRef) (bool, error) {
 	rec, err := st.GetScriptPublication(ctx, ref.owner, ref.id, ref.version, ref.hash)
 	if err != nil || rec == nil {
 		return false, err
 	}
-	return s.personStillHolds(ctx, rec.PublishedBy, "script:publish", ref.owner)
+	return s.personRecordStands(ctx, rec.PublishedBy, rec.PublishedAt)
 }
 
-// personStillHolds reports whether the account accountID, read fresh, exists, is
-// enabled and holds permission in tenantID now (accountHoldsPermissionIn).
-func (s *Server) personStillHolds(ctx context.Context, accountID, permission, tenantID string) (bool, error) {
+// personRecordStands decides a record the person accountID made at madeAt (a script
+// publication or a tapped approval) by the rule a workflow publication follows
+// (Epic #6490): the account, read fresh, must still exist (a deleted person's record
+// does not stand), its enabled state and permissions are not read, and the person's
+// set-up revocation record (setUpRevokedAt) revokes it when it reaches madeAt
+// (workflow.SetUpRevocationReaches). madeAt is the time the controller wrote when it
+// stored the record (ScriptPublication.PublishedAt, ContentApproval.ApprovedAt), never a
+// time the person sent. A failed read of either record is an error.
+func (s *Server) personRecordStands(ctx context.Context, accountID string, madeAt time.Time) (bool, error) {
 	acct, err := s.loadAccountByIDFresh(ctx, accountID)
+	if err != nil || acct == nil {
+		return false, err
+	}
+	revokedAt, found, err := s.setUpRevokedAt(ctx, accountID)
 	if err != nil {
 		return false, err
 	}
-	return s.accountHoldsPermissionIn(ctx, acct, permission, tenantID), nil
+	return !found || !workflow.SetUpRevocationReaches(madeAt, revokedAt), nil
 }

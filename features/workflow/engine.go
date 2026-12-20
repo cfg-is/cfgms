@@ -245,7 +245,7 @@ func WithScriptStepExecutor(executor ScriptStepExecutor) EngineOption {
 
 // PublicationVerifier re-verifies the Publication stored on vw. It is the
 // composition root's wrapper of VerifyPublication: it supplies the signer account
-// and permission lookups and reads the version's tenant from ctx
+// and set-up revocation lookups and reads the version's tenant from ctx
 // (ctxkeys.TenantID). A nil error means a human published exactly this version.
 type PublicationVerifier func(ctx context.Context, vw *VersionedWorkflow) error
 

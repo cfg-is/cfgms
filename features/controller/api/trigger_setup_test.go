@@ -254,8 +254,12 @@ func TestTriggerSetup_VersionRules(t *testing.T) {
 	}
 	require.NoError(t, f.mgr.CreateTrigger(ctx, setupTrigger("v", "1.0.0", nil)))
 
-	// The signer loses workflow:publish: the publication no longer verifies.
+	// The signer losing workflow:publish leaves the publication verifying.
 	f.pub.mutateAccount(t, func(a *account) { a.Permissions = nil })
+	require.NoError(t, f.mgr.CreateTrigger(ctx, setupTrigger("v1", "1.0.0", nil)))
+
+	// What the signer set up is revoked: the publication no longer verifies.
+	revokeSetUpOf(t, f.server, f.pub.username)
 	err := f.mgr.CreateTrigger(ctx, setupTrigger("v2", "1.0.0", nil))
 	var se *trigger.SetupError
 	require.ErrorAs(t, err, &se)

@@ -52,7 +52,7 @@ func newSetUpServer(t *testing.T, s *setUpServer) *setUpServer {
 		w.Header().Set("Content-Type", "application/json")
 		rev := s.revocation
 		if rev == nil {
-			rev = map[string]any{"revoked_set_up": []string{}}
+			rev = map[string]any{"revoked_set_up": []string{}, "publications_revoked": true}
 		}
 		switch {
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/set-up"):
@@ -142,11 +142,12 @@ func TestAccountUpdate_RevokeSetUpFlag(t *testing.T) {
 		assert.NotContains(t, out, "Revoked")
 	})
 	t.Run("sent and reported with the flag", func(t *testing.T) {
-		s := newSetUpServer(t, &setUpServer{revocation: map[string]any{"revoked_set_up": []string{"t-1", "t-2"}}})
+		s := newSetUpServer(t, &setUpServer{revocation: map[string]any{"revoked_set_up": []string{"t-1", "t-2"}, "publications_revoked": true}})
 		out, errOut, err := runSetUp(t, "", "update", "alice", "--disabled=true", "--revoke-set-up", "--url", s.URL)
 		require.NoError(t, err)
 		assert.Contains(t, s.lastBody(), `"revoke_set_up":true`)
 		assert.Contains(t, out, "Revoked 2 schedules and triggers: t-1, t-2")
+		assert.Contains(t, out, "Revoked the workflow versions this person published")
 		assert.Empty(t, errOut)
 	})
 	t.Run("incomplete warns on stderr and exits non-zero", func(t *testing.T) {
@@ -158,8 +159,20 @@ func TestAccountUpdate_RevokeSetUpFlag(t *testing.T) {
 		assert.Contains(t, errOut, "t-2")
 		assert.Contains(t, errOut, "cfg account revoke-set-up alice")
 	})
+	t.Run("publications not revoked warns and exits non-zero", func(t *testing.T) {
+		s := newSetUpServer(t, &setUpServer{revocation: map[string]any{
+			"revoked_set_up": []string{"t-1"}, "publications_revoked": false, "revoke_incomplete": true}})
+		out, errOut, err := runSetUp(t, "", "update", "alice", "--disabled=true", "--revoke-set-up", "--url", s.URL)
+		require.Error(t, err)
+		assert.Contains(t, out, "Revoked 1 schedules and triggers: t-1")
+		assert.NotContains(t, out, "Revoked the workflow versions")
+		assert.Contains(t, errOut, "workflow versions this person published were not revoked")
+		assert.Contains(t, errOut, "cfg account revoke-set-up alice")
+	})
 	t.Run("help names the default and the exit status", func(t *testing.T) {
 		assert.Contains(t, accountUpdateCmd.Long, "Without --revoke-set-up the schedules and triggers the person set up keep running")
+		assert.Contains(t, accountUpdateCmd.Long, "workflow versions they published keep verifying")
+		assert.Contains(t, accountUpdateCmd.Flags().Lookup("revoke-set-up").Usage, "workflow versions they published")
 		assert.Contains(t, accountUpdateCmd.Flags().Lookup("revoke-set-up").Usage, "non-zero")
 	})
 }
@@ -209,12 +222,13 @@ func TestAccountDelete_RevokeSetUpFlag(t *testing.T) {
 		assert.NotContains(t, out, "Revoked")
 	})
 	t.Run("sent and reported with the flag", func(t *testing.T) {
-		s := newSetUpServer(t, &setUpServer{revocation: map[string]any{"revoked_set_up": []string{"t-1"}}})
+		s := newSetUpServer(t, &setUpServer{revocation: map[string]any{"revoked_set_up": []string{"t-1"}, "publications_revoked": true}})
 		out, _, err := runSetUp(t, "", "delete", "alice", "--force", "--revoke-set-up", "--url", s.URL)
 		require.NoError(t, err)
 		assert.Equal(t, []triggerRequest{{http.MethodDelete, "/api/v1/accounts/alice", "revoke_set_up=true"}}, s.requests())
 		assert.Contains(t, out, "Account deleted: alice")
 		assert.Contains(t, out, "Revoked 1 schedules and triggers: t-1")
+		assert.Contains(t, out, "Revoked the workflow versions this person published")
 	})
 	t.Run("incomplete warns and exits non-zero", func(t *testing.T) {
 		s := newSetUpServer(t, &setUpServer{revocation: map[string]any{
@@ -293,11 +307,13 @@ func TestAccountRevokeSetUp(t *testing.T) {
 		assert.Empty(t, s.requests())
 	})
 	t.Run("confirmed prompt revokes", func(t *testing.T) {
-		s := newSetUpServer(t, &setUpServer{revocation: map[string]any{"revoked_set_up": []string{"t-1", "t-2"}}})
+		s := newSetUpServer(t, &setUpServer{revocation: map[string]any{"revoked_set_up": []string{"t-1", "t-2"}, "publications_revoked": true}})
 		out, _, err := runSetUp(t, "y\n", "revoke-set-up", "alice", "--url", s.URL)
 		require.NoError(t, err)
 		assert.Equal(t, []triggerRequest{{http.MethodPost, "/api/v1/accounts/alice/revoke-set-up", ""}}, s.requests())
 		assert.Contains(t, out, "Revoked 2 schedules and triggers: t-1, t-2")
+		assert.Contains(t, out, "Revoked the workflow versions this person published")
+		assert.Contains(t, out, "workflow publications", "the prompt names the publications")
 	})
 	t.Run("force skips the prompt", func(t *testing.T) {
 		s := newSetUpServer(t, &setUpServer{})
@@ -313,9 +329,35 @@ func TestAccountRevokeSetUp(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, errOut, "t-3")
 		assert.Contains(t, errOut, "cfg account revoke-set-up alice")
+		assert.NotContains(t, errOut, "were not revoked", "a controller that does not say is not reported as not revoked")
+	})
+	t.Run("a controller that does not say whether publications were revoked warns and exits non-zero", func(t *testing.T) {
+		s := newSetUpServer(t, &setUpServer{revocation: map[string]any{"revoked_set_up": []string{"t-1"}}})
+		out, errOut, err := runSetUp(t, "", "revoke-set-up", "alice", "--force", "--url", s.URL)
+		require.Error(t, err)
+		assert.Contains(t, out, "Revoked 1 schedules and triggers: t-1")
+		assert.NotContains(t, out, "Revoked the workflow versions")
+		assert.Contains(t, errOut, "did not say whether the workflow versions this person published were revoked")
+	})
+	t.Run("publications not revoked warns and exits non-zero", func(t *testing.T) {
+		s := newSetUpServer(t, &setUpServer{revocation: map[string]any{
+			"revoked_set_up": []string{"t-1"}, "publications_revoked": false, "revoke_incomplete": true}})
+		out, errOut, err := runSetUp(t, "", "revoke-set-up", "alice", "--force", "--url", s.URL)
+		require.Error(t, err)
+		assert.Contains(t, out, "Revoked 1 schedules and triggers: t-1")
+		assert.Contains(t, errOut, "workflow versions this person published were not revoked")
+		assert.Contains(t, errOut, "cfg account revoke-set-up alice")
+	})
+	t.Run("json carries publications_revoked", func(t *testing.T) {
+		s := newSetUpServer(t, &setUpServer{revocation: map[string]any{"revoked_set_up": []string{}, "publications_revoked": true}})
+		out, _, err := runSetUp(t, "", "revoke-set-up", "alice", "--force", "--json", "--url", s.URL)
+		require.NoError(t, err)
+		assert.Contains(t, out, `"publications_revoked":true`)
 	})
 	t.Run("help says the default and the exit status", func(t *testing.T) {
 		assert.Contains(t, accountRevokeSetUpCmd.Long, "keep running under them")
+		assert.Contains(t, accountRevokeSetUpCmd.Long, "every\nworkflow version the account published")
+		assert.Contains(t, accountRevokeSetUpCmd.Short, "workflow publications")
 		assert.Contains(t, accountRevokeSetUpCmd.Long, "Exit status is non-zero")
 	})
 }
@@ -354,4 +396,23 @@ func TestWorkflowTrigger_RevokedSentences(t *testing.T) {
 		assert.Contains(t, err.Error(), "409")
 		assert.Contains(t, err.Error(), "busy")
 	})
+}
+
+// A controller that answers a revoke-set-up request without publications_revoked (one
+// that predates it) is not taken to have revoked the person's workflow publications:
+// every verb warns and exits non-zero.
+func TestAccountSetUp_PublicationsRevokedMissing(t *testing.T) {
+	verbs := map[string][]string{
+		"update":        {"update", "alice", "--disabled=true", "--revoke-set-up"},
+		"delete":        {"delete", "alice", "--force", "--revoke-set-up"},
+		"revoke-set-up": {"revoke-set-up", "alice", "--force"},
+	}
+	for name, args := range verbs {
+		t.Run(name, func(t *testing.T) {
+			s := newSetUpServer(t, &setUpServer{revocation: map[string]any{"revoked_set_up": []string{}}})
+			_, errOut, err := runSetUp(t, "", append(args, "--url", s.URL)...)
+			require.Error(t, err)
+			assert.Contains(t, errOut, "did not say whether the workflow versions this person published were revoked")
+		})
+	}
 }

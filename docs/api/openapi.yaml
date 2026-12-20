@@ -795,7 +795,8 @@ paths:
         person (an account-bound session) also writes a publication record (the
         person, tenant, script id, version and approval hash) after the event and
         the version store, also on an identical re-publish; it lets the version run
-        now while the publisher still holds script:publish in the tenant. If it
+        now while the publisher's account exists, until what the publisher set up
+        is revoked (being disabled or losing script:publish does not stop it). If it
         cannot be written the answer is 500 PUBLISH_INCOMPLETE; without the store
         that keeps it the route answers 503 and stores nothing. The audit
         event script.publish (high, result success) is stored before the
@@ -923,7 +924,8 @@ paths:
         person (an account-bound session) also writes a publication record (the
         person, tenant, script id, version and approval hash) after the event and
         the version store, also on an identical re-publish; it lets the version run
-        now while the publisher still holds script:publish in the tenant. If it
+        now while the publisher's account exists, until what the publisher set up
+        is revoked (being disabled or losing script:publish does not stop it). If it
         cannot be written the answer is 500 PUBLISH_INCOMPLETE; without the store
         that keeps it the route answers 503 and stores nothing. The audit
         event script.publish (high, result success) is stored before the
@@ -1228,8 +1230,8 @@ paths:
         whose one script step reads the run inputs targets and param_<name>. It is
         never saved or published; it runs only while a person published the script
         version with a tap (the publisher, or a person who approved it with a tap,
-        still exists, is enabled and holds script:publish or content-approval:approve
-        in the tenant whose library holds the script). Requires workflow:read and
+        still exists, and what that person set up was not revoked after the publish
+        or approval; being disabled or losing the permission does not stop it). Requires workflow:read and
         script:admin (the script library read permission); no tap. The tenant is
         resolved as on the workflow read routes; the script is read from its library
         chain, inherited scripts included. Every tenant of the chain whose own library
@@ -4357,8 +4359,12 @@ paths:
         controller holds no workflow-signing key. A publication is re-verified at
         every evaluation and start, applies no maximum age, and stops verifying
         when the version changes or moves tenant, when its stored script bindings
-        differ from the signed ones, or when the signer's credential, account or
-        workflow:publish permission is gone. A ceremony is single use. Audit
+        differ from the signed ones, when the signing passkey is no longer
+        registered to the signer, when the controller holds no record of the
+        signer account, or when an administrator revoked what the signer set up
+        (a publication whose ceremony began before the revocation, or within
+        about a minute after it). The signer being disabled or losing
+        workflow:publish does not stop it. A ceremony is single use. Audit
         action workflow.publish.
       operationId: finishWorkflowPublish
       tags:

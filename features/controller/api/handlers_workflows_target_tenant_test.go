@@ -818,9 +818,9 @@ func TestManualRun_PublishedVersionVerifiesAgainstOwnerTenant(t *testing.T) {
 		assert.Equal(t, publishTenant, entry.Metadata[scriptmodule.MetaPinOwnerTenant], "the script is pinned in the owner tenant's library")
 	}
 
-	f.mutateAccount(t, func(a *account) { a.Permissions = nil })
+	revokeSetUpOf(t, f.server, f.username)
 	rec, exec = runPublishedInClient(t, f)
-	assert.NotEqual(t, http.StatusAccepted, rec.Code, "the signer lost workflow:publish: the start is refused")
+	assert.NotEqual(t, http.StatusAccepted, rec.Code, "the signer's set-up was revoked: the start is refused")
 	assert.Nil(t, exec)
 	assert.Equal(t, 2, f.queue.GetQueueDepth(publishedRunDevice), "nothing more is queued")
 }
