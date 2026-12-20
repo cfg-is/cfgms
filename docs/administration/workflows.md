@@ -49,6 +49,17 @@ cfg workflow permissions set nightly-maintenance --version 1.2.0 --permission st
 
 `set` without `--permission` sets an empty list, which still marks the version edited. In the web console the workflow drawer has a **Permissions** tab with the same list. See [Workflow Version Permissions](../api/rest-api.md#workflow-version-permissions) for the routes.
 
+### Where an outbound step sends
+
+An `http`, `webhook` or `notify` step writes the scheme, host and port of its URL literally in the workflow. Only the path, query and fragment, and the body and headers, may use `{{ }}` templates, so a run input, a variable, a trigger payload or an earlier step's output can never move a request to another host. The rule is the same for a run now, a schedule, an event and an automation grant.
+
+```yaml
+url: "https://hooks.acme-corp.example:8443/deploy/{{ .env }}"   # saved
+url: "https://{{ .host }}/deploy"                               # refused
+```
+
+Saving (create or update, from `cfg` or the web console) a workflow whose step builds the scheme, host or port from a template is refused with `400`: `step "<name>": the scheme, host and port of an outbound step's URL must be written literally in the workflow; only the path, query and body may come from inputs, variables or earlier steps`. The dry-run routes (`POST /api/v1/workflows/validate`, `POST /api/v1/workflows/parse-yaml`) report it as an issue, and a stored version that carries such a step cannot be published. A step that reaches the controller another way is refused when it runs. To use another host, edit the literal host and save a new version. An `api` step names a built-in provider operation and has no URL.
+
 ### cfg workflow list
 
 List all workflow definitions registered on the controller.
@@ -992,22 +1003,6 @@ An admin lists the triggers that need attention with `GET /api/v1/triggers?atten
 
 > **Upgrade note:** triggers created before this change have no owner and no pinned version. They **do not fire** until a person claims them and pins a published version. A creator recorded in `created_by` is not taken as the owner. List them with `?attention=owner_unknown`.
 
-## Notify Channels for Automated Runs
+## Notify Steps in Automated Runs
 
-A notify step runs when the version's permission list holds `workflow:notify`, whoever triggered the run: a grant-started run follows the same rule as a scheduled run or a run now. The tenant's channel registry stores registered destinations without the URL and lists them; no run consults it today, and a grant-started run follows the same outbound rules as every other run. The workflow that names a destination holds it as written, so keep a secret out of the URL where the workflow is widely readable. A grant-bound run follows no redirect from a notify destination, and a failed delivery reports the scheme and host only. See [automation grants](../security/automation-grants.md#notify-channels-and-notify-steps) for the security properties.
-
-```bash
-# Register a channel (needs a presence tap). The URL is read from a variable so it
-# stays out of shell history; cfg never prints it back.
-cfg automation notify-channel add --name ops-alerts --channel-url "$OPS_ALERTS_URL" [--tenant <id>]
-
-# List the channels of your tenant subtree (name and scheme + host; the registry returns neither the URL nor its hash)
-cfg automation notify-channel list [--tenant <id>]
-
-# Remove a channel (strong session, no tap); removing it changes nothing a run does
-cfg automation notify-channel remove <id>
-```
-
-`--tenant` is optional; a root-scoped caller must name the tenant for `add`, and `list` shows the root tenant's channels when it names none. The URL must be `https`, name a host, carry no user information and contain no template, quote, backslash, space, control or non-ASCII character (percent-encode those); a tenant holds at most 50 channels, and a channel name and a URL are each unique within a tenant. The same actions are available through `POST`, `GET` and `DELETE /api/v1/automation/notify-channels` ([REST API](../api/rest-api.md#notify-channels)).
-
-In the web console the same three actions are on the **Notify channels** screen (`/automation/notify-channels`, listed in the navigation after **Automation grants**). The table shows each channel's name, destination (scheme and host), tenant, creator and creation time, with a **Remove** action behind a confirmation; removing takes effect on the next run. The register form takes a name, an address and a tenant, and saving needs the same presence tap. The form checks the registration rules above before it sends anything (limits counted in bytes); when it refuses, nothing is sent and the address stays in the field so it can be corrected. Once the request is sent the field is cleared, whatever the outcome, and the address is never shown again; while the passkey prompt is open, the pending request is held by the shared step-up handler. The screen says that a failed delivery reports only the host. A dismissed or refused passkey step reads "The passkey step was not completed. Nothing was saved." A success answer is treated as saved even when its body cannot be read.
+A notify, http or webhook step of any run, whoever triggered it, may send only when its version's declared list holds the act (`workflow:notify` or `workflow:call-external`) and the scheme, host and port of its URL are written literally in the workflow (save refuses a templated host, and the run refuses it too). None of these steps follows a redirect to another origin, and a failed request reports the scheme and host only. See [automation grants](../security/automation-grants.md#notify-steps) for the security properties.

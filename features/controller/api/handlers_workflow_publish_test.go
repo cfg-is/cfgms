@@ -575,3 +575,54 @@ func TestWorkflowPublish_LibraryScriptRemovedBetweenBeginAndFinishRefused(t *tes
 	assert.Equal(t, "SCRIPT_REFERENCE_UNRESOLVED", publishErrorCode(t, fin))
 	assert.Nil(t, f.stored(t, "1.0.0").Publication)
 }
+
+// templatedOutboundSteps are one stored outbound step of each kind whose URL builds its
+// host or port from a template, nested so the check must walk the definition.
+func templatedOutboundSteps() map[string]workflow.Step {
+	wrap := func(inner workflow.Step) workflow.Step {
+		return workflow.Step{Name: "wrap", Type: workflow.StepTypeSequential, Steps: []workflow.Step{inner}}
+	}
+	return map[string]workflow.Step{
+		"http": wrap(workflow.Step{Name: "call", Type: workflow.StepTypeHTTP,
+			HTTP: &workflow.HTTPConfig{URL: "https://{{ .host }}/x", Method: "GET"}}),
+		"webhook": wrap(workflow.Step{Name: "hook", Type: workflow.StepTypeWebhook,
+			Webhook: &workflow.WebhookConfig{URL: "{{ .url }}"}}),
+		"notify": wrap(workflow.Step{Name: "tell", Type: workflow.StepTypeNotify,
+			Notify: &workflow.NotifyConfig{URL: "https://h.example.com:{{ .port }}/x", Title: "t"}}),
+	}
+}
+
+func TestWorkflowPublish_StoredVersionWithTemplatedOutboundHostRefused(t *testing.T) {
+	for kind, step := range templatedOutboundSteps() {
+		t.Run(kind, func(t *testing.T) {
+			f := newPublishFixture(t)
+			f.seedSteps(t, "1.0.0", step)
+
+			rec := f.call(t, "begin", "1.0.0", "outbound-sess", publishTenant, nil)
+
+			require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+			assert.Equal(t, "OUTBOUND_DESTINATION_NOT_LITERAL", publishErrorCode(t, rec))
+			assert.Nil(t, f.stored(t, "1.0.0").Publication)
+		})
+	}
+}
+
+// A version rewritten between begin and finish to template its destination is refused
+// by the finish-time rebuild with the rule, and nothing is published.
+func TestWorkflowPublish_TemplatedOutboundHostWrittenBetweenBeginAndFinishRefused(t *testing.T) {
+	for kind, step := range templatedOutboundSteps() {
+		t.Run(kind, func(t *testing.T) {
+			f := newPublishFixture(t)
+			f.seedSteps(t, "1.0.0", workflow.Step{Name: "call", Type: workflow.StepTypeHTTP,
+				HTTP: &workflow.HTTPConfig{URL: "https://h.example.com/x", Method: "GET"}})
+
+			challenge := f.begin(t, "1.0.0", "outbound-fin-sess")
+			f.seedSteps(t, "1.0.0", step)
+
+			fin := f.call(t, "finish", "1.0.0", "outbound-fin-sess", publishTenant, f.assertion(t, challenge, 0x05))
+			require.Equal(t, http.StatusBadRequest, fin.Code, fin.Body.String())
+			assert.Equal(t, "OUTBOUND_DESTINATION_NOT_LITERAL", publishErrorCode(t, fin))
+			assert.Nil(t, f.stored(t, "1.0.0").Publication)
+		})
+	}
+}

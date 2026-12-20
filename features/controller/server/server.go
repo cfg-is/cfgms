@@ -714,11 +714,6 @@ func wireHTTPConfigNamespaceStores(httpServer *api.Server, cs cfgconfig.ConfigSt
 		return fmt.Errorf("failed to create automation grant store: %w", err)
 	}
 	httpServer.SetAutomationGrantStore(grantStore)
-	notifyChannelStore, err := api.NewNotifyChannelStore(cs)
-	if err != nil {
-		return fmt.Errorf("failed to create notify channel store: %w", err)
-	}
-	httpServer.SetNotifyChannelStore(notifyChannelStore)
 	return nil
 }
 

@@ -59,8 +59,10 @@ func scrubURLs(text, destination string) string {
 	})
 }
 
-// sanitizeNotifyError returns err with no URL beyond scheme and host and none of the
-// free text of its cause.
+// sanitizeOutboundError returns err with no URL beyond scheme and host and none of the
+// free text of its cause. Every notify, http and webhook step wraps its failed request
+// with it, so a URL's path or query (where a token is often written) never reaches the
+// step result, the execution error or the log.
 //
 // When the chain holds a *url.Error (every failure of the HTTP round trip is one) the
 // message is rebuilt, not filtered: the wrapper text before the *url.Error, its
@@ -70,7 +72,7 @@ func scrubURLs(text, destination string) string {
 // url.Error writes the URL with %q, which defeats matching its text. When there is no
 // *url.Error the text is kept with every URL reduced, including the quoted form of
 // the destination.
-func sanitizeNotifyError(err error, destination string) error {
+func sanitizeOutboundError(err error, destination string) error {
 	if err == nil {
 		return nil
 	}
@@ -124,8 +126,6 @@ func classifyNotifyCause(cause error) string {
 		protoErr textproto.ProtocolError
 	)
 	switch {
-	case errors.Is(cause, errRedirectNotFollowed):
-		return "redirect not followed"
 	case errors.As(cause, &redirect):
 		return "redirect refused"
 	case errors.Is(cause, context.Canceled):

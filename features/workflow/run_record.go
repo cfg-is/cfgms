@@ -199,7 +199,7 @@ func (we *WorkflowExecution) derivedExecution(id, name string, ctx context.Conte
 		TenantID:     we.TenantID,
 		Record:       copyRunRecord(we.Record),
 		// A worker of a grant-bound run stays bound to the grant (guard, ceiling,
-		// shared bounds, no redirect); it has no Publication, so its script steps are
+		// shared bounds); it has no Publication, so its script steps are
 		// refused as in a plain run.
 		Restricted:  we.Restricted,
 		noScripts:   true,

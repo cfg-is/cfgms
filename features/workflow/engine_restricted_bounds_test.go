@@ -380,8 +380,27 @@ func TestRestrictedBounds_GuardRunsBeforeEveryAllowedStepType(t *testing.T) {
 	assert.NotZero(t, allowed)
 
 	// The workers of a real fan-out are guarded too: the guard allows the fan-out step
-	// itself and refuses the first worker step, which stops the other workers.
+	// itself and refuses the first worker step. With one worker at a time that refusal
+	// stops the run before any other worker starts.
 	t.Run("fan_out workers", func(t *testing.T) {
+		engine, scripts := newRestrictedEngine(t)
+		var calls atomic.Int32
+		guard := func(context.Context) error {
+			if calls.Add(1) > 1 {
+				return errors.New("grant revoked")
+			}
+			return nil
+		}
+		exec := runBounded(t, engine, fanOutWorkflow(3, 1, restrictedDelayStep("w")), fanOutItems(3), RestrictedOptions{RunGuard: guard})
+		assertStoppedWith(t, exec, StatusCancelled, ErrRestrictedRunGuardStopped, "grant revoked")
+		assert.EqualValues(t, 2, calls.Load())
+		assert.Zero(t, scripts.runs.Load())
+	})
+
+	// Workers that run at the same time each meet the guard before their step: the
+	// workers that reach it before the first refusal cancels the run are refused too, so
+	// the guard is called for the fan-out step and for one to three workers.
+	t.Run("concurrent fan_out workers", func(t *testing.T) {
 		engine, scripts := newRestrictedEngine(t)
 		var calls atomic.Int32
 		guard := func(context.Context) error {
@@ -392,7 +411,8 @@ func TestRestrictedBounds_GuardRunsBeforeEveryAllowedStepType(t *testing.T) {
 		}
 		exec := runBounded(t, engine, fanOutWorkflow(3, 0, restrictedDelayStep("w")), fanOutItems(3), RestrictedOptions{RunGuard: guard})
 		assertStoppedWith(t, exec, StatusCancelled, ErrRestrictedRunGuardStopped, "grant revoked")
-		assert.EqualValues(t, 2, calls.Load())
+		assert.GreaterOrEqual(t, calls.Load(), int32(2))
+		assert.LessOrEqual(t, calls.Load(), int32(4))
 		assert.Zero(t, scripts.runs.Load())
 	})
 }

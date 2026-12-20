@@ -328,3 +328,16 @@ func TestCanonicalWorkflowBytes_RejectsInvalidUTF8(t *testing.T) {
 	_, err = CanonicalWorkflowBytes(vw)
 	require.Error(t, err)
 }
+
+func TestCanonicalWorkflowHash_OutboundHostCovered(t *testing.T) {
+	build := func(url string) *VersionedWorkflow {
+		vw := sampleVersionedWorkflow()
+		vw.Steps = []Step{{Name: "call", Type: StepTypeHTTP, HTTP: &HTTPConfig{URL: url, Method: "GET"}}}
+		return vw
+	}
+	a := mustHash(t, build("https://a.example.com/x"))
+	assert.NotEqual(t, a, mustHash(t, build("https://b.example.com/x")), "the host is part of the approved content")
+	assert.NotEqual(t, a, mustHash(t, build("https://a.example.com:8443/x")), "the port is part of the approved content")
+	assert.NotEqual(t, a, mustHash(t, build("http://a.example.com/x")), "the scheme is part of the approved content")
+	assert.Equal(t, a, mustHash(t, build("https://a.example.com/x")))
+}
