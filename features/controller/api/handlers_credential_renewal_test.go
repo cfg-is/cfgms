@@ -69,6 +69,14 @@ func encodeTestCSR(t *testing.T, key *ecdsa.PrivateKey, commonName string) strin
 // over "mutual TLS" in the renewal request.
 func issueRenewableCredential(t *testing.T, server *Server, tenantID, username string, grant ApproveCredentialRequestBody, approver *Principal) renewalFixture {
 	t.Helper()
+	acct := createApprovalTestAccount(t, server, username, tenantID)
+	return issueRenewableCredentialOnto(t, server, tenantID, acct.ID, acct.Username, grant, approver)
+}
+
+// issueRenewableCredentialOnto is issueRenewableCredential for an account that already
+// exists: the request is approved onto accountID instead of a fresh tenant account.
+func issueRenewableCredentialOnto(t *testing.T, server *Server, tenantID, accountID, username string, grant ApproveCredentialRequestBody, approver *Principal) renewalFixture {
+	t.Helper()
 	minted := mintTestEnrolmentToken(t, server, tenantID)
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
@@ -78,10 +86,8 @@ func issueRenewableCredential(t *testing.T, server *Server, tenantID, username s
 	require.Equal(t, http.StatusCreated, lodgeRec.Code, lodgeRec.Body.String())
 	lodged := decodeLodgeResponse(t, lodgeRec)
 
-	acct := createApprovalTestAccount(t, server, username, tenantID)
-
 	grant.Fingerprint = lodged.PublicKeyFingerprint
-	grant.AccountID = acct.ID
+	grant.AccountID = accountID
 	if approver == nil {
 		approver = implicitAdminPrincipal("renew-approver-" + username)
 	}
@@ -93,8 +99,8 @@ func issueRenewableCredential(t *testing.T, server *Server, tenantID, username s
 	collected := decodeCollectResponse(t, collectRec)
 
 	return renewalFixture{
-		accountID:   acct.ID,
-		accountUser: acct.Username,
+		accountID:   accountID,
+		accountUser: username,
 		tenantID:    tenantID,
 		oldSerial:   collected.SerialNumber,
 		oldCert:     parseCertPEM(t, collected.CertificatePEM),
@@ -678,4 +684,42 @@ func TestRenewCredential_AuditEvent(t *testing.T) {
 	require.NotNil(t, renewedEntry, "account.cert_binding.renewed audit event must be recorded")
 	assert.Equal(t, fx.oldSerial, renewedEntry.Details["old_serial"])
 	assert.Equal(t, resp.SerialNumber, renewedEntry.Details["new_serial"])
+}
+
+// TestRenewCredential_FlaggedRootAgentKeepsItsMarkers verifies a flagged root-scope agent
+// account renews its certificate: the new serial is bound to the same account, the old
+// serial is revoked and the new certificate carries exactly the presented one's markers.
+func TestRenewCredential_FlaggedRootAgentKeepsItsMarkers(t *testing.T) {
+	server := setupRenewalTestServer(t)
+	agent := storeRootAccount(t, server, "renew-root-agent", true)
+	fx := issueRenewableCredentialOnto(t, server, testRootTenantID, agent.ID, agent.Username,
+		ApproveCredentialRequestBody{GrantAdminMarker: true, GrantRootScopeMarker: true},
+		certifiedRootScopeApprover("renew-root-agent-approver"))
+	dropAccountCache(server)
+	require.True(t, cert.HasAdminMarker(fx.oldCert))
+	require.True(t, cert.HasRootScopeMarker(fx.oldCert))
+	presented := withNotAfter(fx.oldCert, time.Now().UTC().Add(10*24*time.Hour))
+
+	rec, _ := renewCredential(t, server, presented)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	resp := decodeRenewResponse(t, rec)
+	renewed := parseCertPEM(t, resp.CertificatePEM)
+
+	assert.NotEqual(t, fx.oldSerial, resp.SerialNumber)
+	assert.Equal(t, agent.ID, resp.AccountID)
+	assert.Equal(t, markersFromCertificate(presented), markersFromCertificate(renewed))
+	assert.Equal(t, markersFromCertificate(presented), resp.GrantedMarkers)
+	assert.ElementsMatch(t, []string{credentialMarkerAdmin, credentialMarkerRootScope}, resp.GrantedMarkers)
+
+	revoked, err := server.certManager.IsRevoked(fx.oldSerial)
+	require.NoError(t, err)
+	assert.True(t, revoked, "the old serial must be revoked after a successful renewal")
+
+	dropAccountCache(server)
+	bound, err := server.getAccountByCertSerial(context.Background(), resp.SerialNumber)
+	require.NoError(t, err)
+	require.NotNil(t, bound)
+	assert.Equal(t, agent.ID, bound.ID)
+	assert.True(t, bound.AllowSoftwareAuthenticator)
+	assert.Nil(t, certBindingBySerial(t, server, agent.Username, fx.oldSerial), "the old binding is replaced")
 }
