@@ -49,21 +49,23 @@ were retired end-to-end (no migration shim; pre-production clean break):
   Basic-assurance session callers receive `401` with a
   `WWW-Authenticate: CFGMS-StepUp` challenge; a Strong caller without a
   presence token receives the same challenge with `presence="required"`.
-  Two identities can complete an account creation:
+  Three identities can complete an account creation:
   - **A root-scope account with a passkey.** It reaches Strong with a passkey
     login session, a WebAuthn-elevated session or its bound mTLS admin
     certificate, and gives the tap with its passkey.
+  - **A tenant-scoped account with a passkey that holds `account:create`.** It
+    creates accounts in its own tenant only, grants only permissions it holds
+    itself, and gives the tap with its own passkey.
   - **The root agent account.** Its fixed permission list holds
     `account:create` but not `account:update` or `account:delete`, and the
     handler limits it to creating a new tenant-scoped account: a root-scope
     account, an existing username or a credential reset is refused with
     `403 ROOT_AGENT_LIMITED`.
 
-  Both are root-scope identities, so creating an account in a client tenant
-  also needs an active tenant crossing into that tenant. A tenant-scoped
-  account cannot give the tap (see
-  [Who can give a tap](#who-can-give-a-tap)). The operator steps are in
-  [Account creation and module approval need a root-scope identity](../administration/agent-onboarding.md#account-creation-and-module-approval-need-a-root-scope-identity).
+  A root-scope identity creating an account in a client tenant also needs an
+  active tenant crossing into that tenant. Who can give the tap is described in
+  [Who can give a tap](#who-can-give-a-tap). The operator steps are in
+  [Account creation and module approval need a presence tap](../administration/agent-onboarding.md#account-creation-and-module-approval-need-a-presence-tap).
   Every create/reset/delete emits an audit event with the sanitized username
   and the acting admin principal. Passkeys are registered separately through
   the existing WebAuthn enrollment ceremony (Issue #2782) and are never
@@ -322,7 +324,7 @@ Routes that require elevated assurance are declared in `permissionAssurance` (`f
 | `account:revoke-enrollment-link` | `POST /api/v1/accounts/{username}/enrollment-link/revoke`, `POST /api/v1/accounts/{username}/enrollment-key/revoke` |
 | `webauthn:revoke` | `POST /api/v1/accounts/{username}/webauthn/revoke/{credential_id}` |
 | `webauthn:rename` | `PATCH /api/v1/accounts/{username}/webauthn/credentials/{credential_id}` |
-| `webauthn:assert-presence` | `POST /api/v1/webauthn/presence/begin`, `POST /api/v1/webauthn/presence/finish` — not grantable; see [Who can give a tap](#who-can-give-a-tap) |
+| `webauthn:assert-presence` | `POST /api/v1/webauthn/presence/begin`, `POST /api/v1/webauthn/presence/finish` — not grantable, held by every passkey account; see [Who can give a tap](#who-can-give-a-tap) |
 | `cert-binding:revoke` | `POST /api/v1/accounts/{username}/certs/revoke/{serial}` — `cert-binding:list` is permission-gated only (reads are outside the elevated surface) |
 | `session:create` | `POST /api/v1/sessions` — grantable to tenant-scoped accounts (Issue #3584); `session:list` and `session:revoke` are also grantable but absent from this table (no elevated assurance required for list/revoke) |
 | `cli-login:approve` | `GET /api/v1/cli-login/{id}`, `POST /api/v1/cli-login/{id}/approve` |
@@ -421,12 +423,19 @@ The read-only dry run for the CIDR match set — `GET /api/v1/registration/appro
 
 #### Who can give a tap
 
-The presence routes (`POST /api/v1/webauthn/presence/begin` and `/finish`) require `webauthn:assert-presence` at `AssuranceStrong`, and the account that calls them must have a registered WebAuthn credential that it is permitted to use (`409 NO_CREDENTIALS` otherwise). `webauthn:assert-presence` is not a grantable permission: account and API-key creation accept only the IDs in `knownPermissions`, and it is not one of them. Two kinds of identity hold it:
+The presence routes (`POST /api/v1/webauthn/presence/begin` and `/finish`) require `webauthn:assert-presence` at `AssuranceStrong`, and the account that calls them must have a registered WebAuthn credential that it is permitted to use (`409 NO_CREDENTIALS` otherwise). The step-up routes need `webauthn:elevate` and follow the same rule for who holds it. Neither is a grantable permission: account, API-key and automation-grant creation accept only the IDs in `knownPermissions`, and these two are not among them. A permission list that names them grants nothing.
 
-- **A root-scope account** that is not a root agent account. It holds every permission as an implicit admin (see [Principal Model and Implicit Admin](#principal-model-and-implicit-admin-adr-025-amendment-3)), so with a passkey it can give the tap on every route in the table. A route that acts on a client tenant still needs a tenant crossing.
+`hasPermission` holds both IDs for every principal of an account on a channel a person signs in on: a web session cookie, a `cfg` session, or an admin certificate bound to the account (see [Principal Model and Implicit Admin](#principal-model-and-implicit-admin-adr-025-amendment-3)). That includes tenant-scoped accounts, people and agents. API keys, automation grants, rollout credentials, relay principals and stewards never hold them. Three kinds of account give a tap:
+
+- **A root-scope account** that is not a root agent account. It holds every permission as an implicit admin, so with a passkey it can give the tap on every route in the table. A route that acts on a client tenant still needs a tenant crossing.
+- **A tenant-scoped account**, person or agent. With a passkey it gives the tap for the actions whose permission it holds, in its own tenant subtree. An account that is not root-scope but belongs to the root tenant itself does not give a tap: its tenant subtree is every tenant, which a root-scope identity reaches only inside a tenant crossing, so it is refused on the presence and step-up routes with `403 INSUFFICIENT_PERMISSIONS`.
 - **The root agent account** (ADR-021 Amendment 11): a root-scope account that carries the software-authenticator flag. It is not an implicit admin; its fixed permission list (`rootAgentPermissions` in `features/controller/api/root_agent_permissions.go`) is all it holds, and that list includes `webauthn:assert-presence`. It taps with its software authenticator, for the three presence-gated permissions on that list: `account:create`, `module:approve` and `steward:execute-scripts`. [Presence-protected actions](../administration/operator-credentials.md#presence-protected-actions) describes how its `cfg` session answers the challenge.
 
-A tenant-scoped account cannot give a tap, whatever permissions it has been granted, because it cannot hold `webauthn:assert-presence`: it receives the `401` presence challenge on the gated route and `403 INSUFFICIENT_PERMISSIONS` on the presence routes.
+A tap adds no permission. The guarded route checks its own permission first, and tenant isolation and the tenant crossing rules are unchanged, so a tenant-scoped account completes a presence-gated action exactly when it holds that action's permission and the target is in its own tenant subtree. Without the permission it receives `403 INSUFFICIENT_PERMISSIONS` on the guarded route. A presence token is single-use, short-lived, and bound to the account that ran the ceremony and to the exact request: method, path, body hash and permission. The presence ceremony needs a Strong session; the step-up needs only Basic.
+
+The routes that change controller-wide settings refuse a tenant-scoped caller: `PUT /api/v1/rollout-settings/unattended` answers `403 FORBIDDEN`, and module approval stays with a root-scope identity. The routes that provision a credential to another account (passkey registration on the admin path, certificate bind and rotate, credential-request approval bound to an existing account, account create and reset) apply the caller's permission ceiling: the caller must hold the whole breadth of the target account, or the request ends with `403 PERMISSION_ESCALATION`. Granting the root-scope marker in a credential-request approval needs a root-scope account (`403 MARKER_NOT_GRANTABLE`). The two passkey ceremony permissions cannot be named in an assurance-policy override: `PUT /api/v1/tenants/{tenant_path}/assurance-policy` refuses one with `400`, and an override stored earlier is ignored when requirements are resolved. A tap therefore never widens what the caller can reach.
+
+A tenant agent account's software credential is usable, also for a tap, only when its tenant is listed in `controller.cfg` and the account's software-authenticator flag is set; each use is marked in the audit record. Only a root-scope caller may enable the flag. A tenant administrator who manages the tenant may clear it, which takes a tap.
 
 ### Principal Model and Implicit Admin (ADR-025 Amendment 3)
 
@@ -447,7 +456,10 @@ sites set `ImplicitAdmin: true`:
 
 All other principals — API keys, relay principals, tenant-scoped accounts, and
 any `account.RootScope == false` account — have `ImplicitAdmin: false` and are
-held to their `Permissions` slice verbatim.
+held to their `Permissions` slice verbatim. The one exception is the two passkey
+ceremony permissions (`webauthn:assert-presence`, `webauthn:elevate`): a principal
+of a passkey account holds them whatever its slice lists, and no other principal
+does (see [Who can give a tap](#who-can-give-a-tap)).
 
 **Zero-value safety:** A zero-valued `Principal{}` has `ImplicitAdmin == false`
 and `Permissions == nil` (empty range). `hasPermission` returns false for every

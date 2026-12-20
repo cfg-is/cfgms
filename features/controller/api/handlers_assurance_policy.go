@@ -219,24 +219,10 @@ func (s *Server) resolveAssuranceRequirementForPath(ctx context.Context, path []
 			)
 			return floor, found
 		}
-		for _, ov := range policy.Overrides {
-			// Same alias-aware match as resolveAssuranceRequirement: the ancestor bar used
-			// for tighten-only validation must include overrides stored under a pre-rename
-			// permission ID (Issue #3574).
-			if !overrideAppliesTo(ov.PermissionID, permissionID) {
-				continue
-			}
-			found = true
-			if ov.MinOverride != nil {
-				if ovMin := session.AssuranceLevel(*ov.MinOverride); ovMin > result.Min {
-					result.Min = ovMin
-				}
-			}
-			if ov.RequireUserPresence {
-				result.RequireUserPresence = true
-				result.PresenceExemptRoutes = nil
-			}
-		}
+		// Same alias-aware match as resolveAssuranceRequirement: the ancestor bar used
+		// for tighten-only validation must include overrides stored under a pre-rename
+		// permission ID (Issue #3574).
+		result, found = applyAssuranceOverrides(result, found, policy.Overrides, permissionID)
 	}
 	return result, found
 }
@@ -264,10 +250,18 @@ func overridesToDTO(overrides []business.AssurancePolicyOverride) []AssurancePol
 }
 
 // dtosToOverrides converts DTO overrides to their business model representation,
-// validating MinOverride values in the process.
+// validating MinOverride values in the process. An override naming a passkey ceremony
+// permission (passkeyCeremonyPermissions) is refused for every caller: the presence tap
+// and the step-up are how every other requirement is met, so an override on them
+// (require_user_presence would make the tap need a tap; min_override "strong" on the
+// step-up would need the assurance it grants) could break every tap and step-up in the
+// tenant's subtree.
 func dtosToOverrides(dtos []AssurancePolicyOverrideDTO) ([]business.AssurancePolicyOverride, error) {
 	overrides := make([]business.AssurancePolicyOverride, 0, len(dtos))
 	for _, dto := range dtos {
+		if passkeyCeremonyPermissions[dto.PermissionID] {
+			return nil, ceremonyOverrideError(dto.PermissionID)
+		}
 		ov := business.AssurancePolicyOverride{
 			PermissionID:        dto.PermissionID,
 			RequireUserPresence: dto.RequireUserPresence,
@@ -292,3 +286,10 @@ func (e invalidMinOverrideError) Error() string {
 }
 
 func errInvalidMinOverride(s string) error { return invalidMinOverrideError(s) }
+
+// ceremonyOverrideError refuses an override on a passkey ceremony permission.
+type ceremonyOverrideError string
+
+func (e ceremonyOverrideError) Error() string {
+	return "permission_id \"" + string(e) + "\" is a passkey ceremony and cannot be overridden"
+}

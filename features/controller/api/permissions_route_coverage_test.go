@@ -115,8 +115,9 @@ func routePermissionIDs(t *testing.T) (ids map[string][]string, unresolved map[s
 
 // TestEveryRoutePermissionIsGrantableOrExempt is a [REQUIRED TEST] for Issue #6383: every
 // permission a route checks with requirePermission must be grantable through account and API
-// key create (isKnownPermission), or be one of the named ungrantable IDs. Without it a route
-// can require a permission no account can hold, so only an implicit-admin principal reaches it.
+// key create (isKnownPermission), or be one of the two passkey ceremony IDs, which every passkey
+// account principal holds and nothing can be granted (passkeyCeremonyPermissions). Without it a
+// route can require a permission no account can hold, so only an implicit-admin principal reaches it.
 func TestEveryRoutePermissionIsGrantableOrExempt(t *testing.T) {
 	ids, unresolved := routePermissionIDs(t)
 	require.NotEmpty(t, ids, "the AST walk must find the package's requirePermission call sites")
@@ -128,7 +129,7 @@ func TestEveryRoutePermissionIsGrantableOrExempt(t *testing.T) {
 			continue
 		}
 		for _, id := range want {
-			assert.True(t, isKnownPermission(id) || ungrantablePermissions[id],
+			assert.True(t, isKnownPermission(id) || passkeyCeremonyPermissions[id],
 				"%s: closure-supplied permission %q is neither grantable nor exempt", file, id)
 		}
 	}
@@ -138,22 +139,22 @@ func TestEveryRoutePermissionIsGrantableOrExempt(t *testing.T) {
 
 	var bad []string
 	for id, sites := range ids {
-		if !isKnownPermission(id) && !ungrantablePermissions[id] {
+		if !isKnownPermission(id) && !passkeyCeremonyPermissions[id] {
 			bad = append(bad, id+" ("+strings.Join(sites, ", ")+")")
 		}
 	}
 	sort.Strings(bad)
-	assert.Empty(t, bad, "route permissions that no account or API key can be granted; add to knownPermissions or, if deliberately ungrantable, to ungrantablePermissions")
+	assert.Empty(t, bad, "route permissions that no account or API key can be granted; add to knownPermissions; only the passkey ceremonies are held without a grant")
 }
 
-// TestUngrantablePermissionsAreExactlyTheWebAuthnPair pins the exemption list: widening it
+// TestPasskeyCeremonyPermissionsAreExactlyTheWebAuthnPair pins the exemption list: widening it
 // reopens the drift this story closed, so a change here must be deliberate.
-func TestUngrantablePermissionsAreExactlyTheWebAuthnPair(t *testing.T) {
+func TestPasskeyCeremonyPermissionsAreExactlyTheWebAuthnPair(t *testing.T) {
 	assert.Equal(t, map[string]bool{
 		"webauthn:assert-presence": true,
 		"webauthn:elevate":         true,
-	}, ungrantablePermissions)
-	for id := range ungrantablePermissions {
+	}, passkeyCeremonyPermissions)
+	for id := range passkeyCeremonyPermissions {
 		assert.False(t, isKnownPermission(id), "%s is exempt because it is not grantable", id)
 		_, ok := permissionAssurance[id]
 		assert.True(t, ok, "%s lives in permissionAssurance", id)

@@ -462,7 +462,7 @@ func TestApproveCredentialRequest_RootScopeMarker_RequiresCertifiedRootScope(t *
 		acct := createApprovalTestAccount(t, server, "root-owner-certified", testRootTenantID)
 		approver := &Principal{
 			ID: "certified-root", Assurance: session.AssuranceStrong,
-			GlobalScope: true, RootScoped: true, CertSerial: "real-cert-serial-1", ImplicitAdmin: true,
+			GlobalScope: true, RootScoped: true, CertSerial: "real-cert-serial-1", ImplicitAdmin: true, AccountBound: true,
 		}
 
 		rec := approveCredentialRequest(t, server, approver, lodged.RequestID, ApproveCredentialRequestBody{
@@ -676,14 +676,34 @@ func TestPrincipalHasCertifiedRootScope_RevokedCertFallsBackToOrdinarySession(t 
 
 // TestPrincipalHasCertifiedRootScope_ValidCertGrants is the positive-path sibling: a
 // genuinely valid (non-revoked), certificate-authenticated root-scope-marked principal
-// must satisfy the predicate — the gate must refuse the negative cases above without
-// over-blocking the legitimate one.
+// bound to a root-scope account must satisfy the predicate — the gate must refuse the
+// negative cases above without over-blocking the legitimate one. The same certificate
+// unbound, or bound to a tenant account, must not (Epic #6576): the marker on the
+// certificate is not the root scope, the bound account is.
 func TestPrincipalHasCertifiedRootScope_ValidCertGrants(t *testing.T) {
 	srv := setupTestServer(t)
 	peerCert := makeAdminCertWithAttrs(t, 4242, "root-op", true)
 	req := requestWithTLSCert(http.MethodGet, "/api/v1/test", peerCert)
+
+	unbound := srv.extractAdminPrincipal(req)
+	require.NotNil(t, unbound)
+	require.True(t, unbound.RootScoped)
+	assert.False(t, principalHasCertifiedRootScope(unbound), "an unbound certificate confers nothing")
+
+	tenantAcct := &account{ID: "tenant-op", Username: "tenant-op", TenantID: "msp-a",
+		Permissions: []string{"credential-request:approve"}, CertBindings: []CertBinding{{Serial: peerCert.SerialNumber.String()}}}
+	srv.cacheAccount(tenantAcct)
+	tenantBound := srv.extractAdminPrincipal(req)
+	require.NotNil(t, tenantBound)
+	require.True(t, tenantBound.RootScoped && tenantBound.AccountBound)
+	assert.False(t, principalHasCertifiedRootScope(tenantBound), "a marker certificate bound to a tenant account")
+
+	rootAcct := *tenantAcct
+	rootAcct.TenantID, rootAcct.RootScope, rootAcct.Permissions = "", true, nil
+	srv.cacheAccount(&rootAcct)
 	p := srv.extractAdminPrincipal(req)
 	require.NotNil(t, p)
+	require.True(t, p.GlobalScope)
 	assert.True(t, principalHasCertifiedRootScope(p))
 }
 

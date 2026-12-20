@@ -48,7 +48,25 @@ func (s *Server) handleGetUnattendedRollout(w http.ResponseWriter, r *http.Reque
 	s.writeSuccessResponse(w, setting)
 }
 
+// unattendedRolloutScopeAllowed reports whether principal may change the unattended
+// rollout setting. The setting is one value for the whole cell (it gates the rollout
+// credential of every tenant) and has no resource tenant, and rollout-automation:set is
+// grantable to a tenant-scoped account, so without this check a tenant account could
+// turn unattended rollouts on or off for every tenant. Only a principal with no tenant
+// confinement may change it, as with moduleApprovalScopeAllowed.
+func unattendedRolloutScopeAllowed(r *http.Request, principal *Principal) bool {
+	if subjectToTenantCrossingBoundary(principal) {
+		return true
+	}
+	scope, _ := r.Context().Value(ctxkeys.TenantScopeKey).(ctxkeys.TenantScope)
+	return scope.IsRoot() //architecture:allow-root-scope -- the unattended rollout setting is one cell-wide value with no resource tenant
+}
+
 // handlePutUnattendedRollout handles PUT /api/v1/rollout-settings/unattended.
+//
+// Only an unscoped principal may change the setting (unattendedRolloutScopeAllowed); a
+// tenant-scoped caller holding rollout-automation:set is refused 403 FORBIDDEN before
+// the body is read or anything is recorded.
 //
 // The setting bounds what a phished admin can leave running, so the change is
 // audited before it is made: if the audit event cannot be recorded the setting is
@@ -62,6 +80,11 @@ func (s *Server) handlePutUnattendedRollout(w http.ResponseWriter, r *http.Reque
 	}
 	principal, ok := s.requireActingPrincipal(w, r)
 	if !ok {
+		return
+	}
+	if !unattendedRolloutScopeAllowed(r, principal) {
+		s.writeErrorResponse(w, http.StatusForbidden,
+			"The unattended rollout setting requires an unscoped principal", "FORBIDDEN")
 		return
 	}
 	enabled, ok := s.decodeUnattendedRolloutRequest(w, r)

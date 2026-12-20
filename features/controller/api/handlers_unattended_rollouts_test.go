@@ -41,9 +41,12 @@ func newUnattendedRolloutFixture(t *testing.T) *unattendedRolloutFixture {
 	return &unattendedRolloutFixture{tb: t, srv: srv, store: st, mux: r}
 }
 
+// unattendedAdmin is a root-scope principal holding both permissions: the setting is
+// one value for the whole cell, so only an unscoped principal may change it
+// (unattendedRolloutScopeAllowed).
 func unattendedAdmin() *Principal {
 	return &Principal{
-		ID: "rollout-admin", Assurance: session.AssuranceStrong, TenantID: unattendedTestTenant,
+		ID: "rollout-admin", Assurance: session.AssuranceStrong,
 		Permissions: []string{"rollout-automation:set", "rollout-automation:read"},
 	}
 }

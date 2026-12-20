@@ -62,8 +62,8 @@ func authChannelAuditName(channel AuthChannel) string {
 
 // rootAgentPermissions is the exact allowlist of a RootAgent principal (16 entries).
 // Only webauthn:assert-presence and webauthn:elevate are outside knownPermissions (they
-// are in permissionAssurance); a RootAgent principal reaches them here, where an
-// ordinary account can reach them only through ImplicitAdmin.
+// are in permissionAssurance); a RootAgent principal reaches them here, where every other
+// passkey account holds them through passkeyAccountPrincipal or ImplicitAdmin.
 //
 // operator-payload:sign and workflow:publish must stay members:
 // accountHoldsOperatorPayloadSigning and accountHoldsWorkflowPublish answer true for

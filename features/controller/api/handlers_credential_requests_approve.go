@@ -112,7 +112,12 @@ func (s *Server) principalMayGrantPayloadSigningMarker(p *Principal) bool {
 //
 // Two evidence paths admit a principal that is RootScoped:
 //
-//   - an mTLS admin certificate (CertSerial != ""), as described below; or
+//   - an mTLS admin certificate (CertSerial != "") bound to a root-scope account
+//     (AccountBound and GlobalScope), as described below. The certificate's own
+//     root-scope marker is not enough: a marker certificate bound to a tenant account
+//     is RootScoped but its principal is tenant-scoped, and since a tenant account can
+//     now complete the presence tap credential-request:approve needs, it must not
+//     grant the marker (Epic #6576); or
 //   - a session principal (cfg Bearer or web cookie) that is AccountBound with
 //     Assurance >= AssuranceStrong and GlobalScope (the live account's RootScope).
 //     RootScoped alone is not trusted here: on the cfg Bearer path it is
@@ -146,11 +151,12 @@ func principalHasCertifiedRootScope(p *Principal) bool {
 	if p.RootAgent {
 		return false
 	}
+	// GlobalScope equals the bound account's RootScope on both paths, so neither a
+	// root-scope-marker certificate bound to a tenant account nor a Bearer session whose
+	// sticky RootScoped marker outlived a demoted account can pass.
 	if p.CertSerial != "" {
-		return true
+		return p.AccountBound && p.GlobalScope
 	}
-	// GlobalScope equals the bound account's RootScope, so a Bearer session whose
-	// sticky RootScoped marker outlived a demoted account cannot pass.
 	return p.AccountBound && p.GlobalScope && p.Assurance >= session.AssuranceStrong
 }
 
@@ -199,6 +205,41 @@ func fingerprintsMatch(supplied, storedFull string) bool {
 	}
 	shortStored := normalize(shortFingerprintFromFull(storedFull))
 	return normSupplied == shortStored
+}
+
+// existingApprovalAccount resolves the existing account an approval binds its credential
+// to and returns its ID, or writes the refusal and returns false: 500 on a store error,
+// 404 for an unknown account or one outside the approver's tenant scope (or the crossing
+// response), 409 for a disabled account, and 403 PERMISSION_ESCALATION when the approver
+// does not hold the account's whole breadth. The collected certificate is bound to the
+// account and, with the markers granted, signs in or signs payloads as it, so the ceiling
+// is the one account create/reset and cert-binding:bind apply
+// (refuseCredentialEscalation; Epic #6576).
+func (s *Server) existingApprovalAccount(w http.ResponseWriter, r *http.Request, principal *Principal, accountID string) (string, bool) {
+	acct, err := s.getAccountByID(r.Context(), accountID)
+	if err != nil {
+		s.logger.Error("Failed to look up account for approval", "error", logging.SanitizeLogValue(err.Error()))
+		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to look up account", "STORE_ERROR")
+		return "", false
+	}
+	if acct == nil {
+		s.writeErrorResponse(w, http.StatusNotFound, "Account not found", "ACCOUNT_NOT_FOUND")
+		return "", false
+	}
+	if access := s.tenantAccessForScope(r.Context(), callerTenantScope(r), acct.TenantID, "POST /api/v1/credential-requests/{id}/approve"); access != tenantAuthAllowed {
+		if !s.writeTenantCrossingIfNeeded(w, access, acct.TenantID) {
+			s.writeErrorResponse(w, http.StatusNotFound, "Account not found", "ACCOUNT_NOT_FOUND")
+		}
+		return "", false
+	}
+	if acct.Disabled {
+		s.writeErrorResponse(w, http.StatusConflict, "Account is disabled", "ACCOUNT_DISABLED")
+		return "", false
+	}
+	if s.refuseCredentialEscalation(w, principal, acct) {
+		return "", false
+	}
+	return acct.ID, true
 }
 
 // ---- handler --------------------------------------------------------------------------
@@ -277,27 +318,9 @@ func (s *Server) handleApproveCredentialRequest(w http.ResponseWriter, r *http.R
 
 	var boundAccountID string
 	if hasExisting {
-		acct, err := s.getAccountByID(r.Context(), body.AccountID)
-		if err != nil {
-			s.logger.Error("Failed to look up account for approval", "error", logging.SanitizeLogValue(err.Error()))
-			s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to look up account", "STORE_ERROR")
+		if boundAccountID, ok = s.existingApprovalAccount(w, r, principal, body.AccountID); !ok {
 			return
 		}
-		if acct == nil {
-			s.writeErrorResponse(w, http.StatusNotFound, "Account not found", "ACCOUNT_NOT_FOUND")
-			return
-		}
-		if access := s.tenantAccessForScope(r.Context(), callerTenantScope(r), acct.TenantID, "POST /api/v1/credential-requests/{id}/approve"); access != tenantAuthAllowed {
-			if !s.writeTenantCrossingIfNeeded(w, access, acct.TenantID) {
-				s.writeErrorResponse(w, http.StatusNotFound, "Account not found", "ACCOUNT_NOT_FOUND")
-			}
-			return
-		}
-		if acct.Disabled {
-			s.writeErrorResponse(w, http.StatusConflict, "Account is disabled", "ACCOUNT_DISABLED")
-			return
-		}
-		boundAccountID = acct.ID
 	} else {
 		if err := validateUsername(body.NewAccountUsername); err != nil {
 			s.writeErrorResponse(w, http.StatusBadRequest, err.Error(), "INVALID_USERNAME")
