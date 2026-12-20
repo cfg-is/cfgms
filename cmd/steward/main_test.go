@@ -77,7 +77,12 @@ func TestBuildRootCommandFlags(t *testing.T) {
 	}
 
 	// log-level and log-provider must not be registered as CLI flags.
-	assert.Nil(t, cmd.Flags().Lookup("regtoken"), "the command-line token flag must not exist")
+	// --regtoken exists only as a hidden flag for floor-installed service
+	// definitions (legacy_regtoken.go); install does not define it.
+	if flag := cmd.Flags().Lookup("regtoken"); assert.NotNil(t, flag) {
+		assert.True(t, flag.Hidden, "the command-line token flag must stay hidden")
+	}
+	assert.Nil(t, buildInstallCommand().Flags().Lookup("regtoken"), "install must not define the command-line token flag")
 	assert.Nil(t, cmd.Flags().Lookup("log-level"), "log-level flag must not be registered")
 	assert.Nil(t, cmd.Flags().Lookup("log-provider"), "log-provider flag must not be registered")
 }
@@ -132,10 +137,12 @@ func TestInstallCommandRegtokenFile(t *testing.T) {
 }
 
 // TestRootCommand_RejectsRegtokenFlag asserts the command-line token flag is
-// gone from the root command and from install: it fails at argument parsing,
-// names --regtoken-file, and the value never reaches registration.
+// refused by install, and by the root command on a host with no stored
+// identity (legacy_regtoken.go): the error names --regtoken-file and the value
+// never reaches registration.
 func TestRootCommand_RejectsRegtokenFlag(t *testing.T) {
 	const secret = "abc"
+	useCertStoreDir(t, false)
 	for _, sub := range [][]string{nil, {"install"}} {
 		for _, form := range [][]string{{"--regtoken", secret}, {"--regtoken=" + secret}} {
 			args := append(append([]string{}, sub...), form...)
@@ -1886,6 +1893,7 @@ func TestRegTokenFileStartsStewardWithToken(t *testing.T) {
 }
 
 func TestRegTokenAndRegTokenFileTogetherIsError(t *testing.T) {
+	useCertStoreDir(t, false)
 	path := filepath.Join(t.TempDir(), "registration-token")
 	require.NoError(t, os.WriteFile(path, []byte("tok_from_file_123\n"), 0o600))
 

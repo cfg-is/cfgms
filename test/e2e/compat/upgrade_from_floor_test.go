@@ -725,7 +725,8 @@ func TestCurrentVersionSortsAboveFloor(t *testing.T) {
 
 func TestLauncherScriptsPassTheTokenOnlyInTheFormEachBuildTakes(t *testing.T) {
 	// The floor takes --regtoken; the current build takes --regtoken-file, and
-	// refuses --regtoken. The launcher is always given the file form.
+	// ignores --regtoken only on a registered host. The launcher is always given
+	// the file form.
 	assert.Contains(t, floorAdapter, "--regtoken ")
 	assert.NotContains(t, floorAdapter, "--regtoken-file")
 	assert.Contains(t, launcherShim, "--regtoken-file "+regTokenFile)

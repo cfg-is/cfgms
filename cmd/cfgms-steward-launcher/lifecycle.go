@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/cfgis/cfgms/pkg/version"
@@ -58,9 +57,11 @@ type Supervisor struct {
 	Stderr io.Writer
 
 	// ExtraArgs are appended to the child's argv after argv[0]. Production
-	// callers leave it empty; the OS service manager arranges --regtoken-file
-	// (and any other steward CLI flags) via the registered service-binPath
-	// arguments. Tests set this to control what their fake child does.
+	// callers set it from --child-args, which the OS service definition fills
+	// with --regtoken-file (and any other steward CLI flags). A legacy
+	// --regtoken pair from a floor-installed definition is dropped before the
+	// child starts (normalize). Tests set this to control what their fake
+	// child does.
 	ExtraArgs []string
 
 	// clock is injectable for tests; production uses time.Now / time.Since.
@@ -217,12 +218,9 @@ type superviseLoop struct {
 // (unreadable or missing layout, missing binary, rollback failure, a child
 // that keeps failing) is written to Stderr and retried with capped backoff.
 //
-// Returns nil on context cancellation. The only error returned is an
-// invalid ExtraArgs value, rejected before the loop starts.
+// Returns nil on context cancellation.
 func (s *Supervisor) Supervise(ctx context.Context) error {
-	if err := s.normalize(); err != nil {
-		return err
-	}
+	s.normalize()
 	s.cacheLauncherHash()
 
 	// The repair goroutine stops when Supervise returns (any path).
@@ -282,10 +280,14 @@ func (s *Supervisor) startServiceRegistrationRepair(ctx context.Context) context
 	return cancelRepair
 }
 
-// normalize validates ExtraArgs and fills in the Supervisor defaults.
-func (s *Supervisor) normalize() error {
-	if err := rejectRegtokenValue(s.ExtraArgs); err != nil {
-		return err
+// normalize drops a legacy --regtoken pair from ExtraArgs (logging only that
+// it did, never the value) and fills in the Supervisor defaults.
+func (s *Supervisor) normalize() {
+	if kept, dropped := dropLegacyRegtoken(s.ExtraArgs); dropped {
+		s.ExtraArgs = kept
+		if s.Stderr != nil {
+			_, _ = fmt.Fprintln(s.Stderr, legacyTokenDroppedMessage)
+		}
 	}
 	if s.clock == nil {
 		s.clock = realClock{}
@@ -305,7 +307,6 @@ func (s *Supervisor) normalize() error {
 	if s.MaxRollbackCycles < 0 {
 		s.MaxRollbackCycles = 0
 	}
-	return nil
 }
 
 // retryAfter waits out the current backoff (honouring ctx) and doubles it.
@@ -606,9 +607,13 @@ func (s *Supervisor) execOnce(ctx context.Context, current, exe string) error {
 	// binary) when supervised by a launcher. A bare/standalone steward must not
 	// self-exit. (Issue #2003)
 	// The launcher also reports its own version so the steward can publish
-	// which launcher supervises it.
+	// which launcher supervises it, and marks this process as its direct child
+	// (EnvStewardLauncherChild, which the steward removes from its own
+	// environment at start): only that child runs without flags as a service
+	// steward.
 	cmd.Env = append(os.Environ(),
 		version.EnvStewardLauncherManaged+"=1",
+		version.EnvStewardLauncherChild+"=1",
 		version.EnvLauncherVersion+"="+version.Short())
 	if err := cmd.Start(); err != nil {
 		// exec.Cmd.Start declines to fork when ctx is already done and returns
@@ -681,22 +686,4 @@ func (s *Supervisor) writeFlagFile(name, version string) error {
 		return err
 	}
 	return os.Rename(tmp, dst)
-}
-
-// rejectedTokenFlag is the removed token-on-the-command-line flag; use --regtoken-file.
-const rejectedTokenFlag = "--regtoken" // use --regtoken-file
-
-// rejectRegtokenValue refuses child arguments that carry the registration token
-// as a command-line value, which other local users could read from the process
-// list. Each argument is split on whitespace because a service definition holds
-// the whole --child-args value as one argument.
-func rejectRegtokenValue(args []string) error {
-	for _, arg := range args {
-		for _, field := range strings.Fields(arg) {
-			if name, _, _ := strings.Cut(field, "="); name == rejectedTokenFlag {
-				return errors.New("--regtoken is not supported in child arguments: pass the token in a root-only file with --regtoken-file PATH")
-			}
-		}
-	}
-	return nil
 }

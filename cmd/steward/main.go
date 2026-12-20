@@ -524,6 +524,10 @@ func pinTOFUCA(caPath, caPEM string, id *StewardIdentity) error {
 }
 
 func main() {
+	// Read the launcher's child-only marker before anything can start a
+	// process that would inherit it (legacy_regtoken.go).
+	launcherChild = consumeLauncherChildMarker()
+
 	// On Windows: detect if launched by the Service Control Manager and run as
 	// a Windows service. This must happen before any cobra / flag parsing.
 	if checkAndRunAsWindowsService() {
@@ -569,9 +573,12 @@ Entry paths:
 	root.Flags().StringVar(&regTokenFile, "regtoken-file", "", "Path to a root-only file holding the registration token")
 	root.Flags().StringVar(&controllerURL, "controller-url", "", "Controller URL (overrides compile-time URL; set at install time via service definition)")
 
-	// A token on the command line is visible in the process list, so the flag
-	// does not exist; the error for it points at the file form. Child commands
-	// inherit this handler.
+	// A token on the command line is visible in the process list. The root
+	// command accepts --regtoken only from a floor-installed service definition
+	// and ignores its value (legacy_regtoken.go); subcommands do not define it,
+	// and the error for it points at the file form. Child commands inherit this
+	// handler.
+	addLegacyTokenFlag(root)
 	root.SetFlagErrorFunc(regtokenFlagError)
 
 	// Subcommands.
@@ -587,13 +594,26 @@ Entry paths:
 	return root
 }
 
+// rootRunInteractive is the interactive mode the root command enters; tests
+// substitute it so they never prompt.
+var rootRunInteractive = runInteractive
+
 // runRootCommand implements the default (foreground) run behaviour.
-// When no meaningful flags are provided it enters interactive mode.
+// When no meaningful flags are provided it enters interactive mode, unless a
+// current launcher started this process as its steward child (launcherChild):
+// a floor-installed service definition may leave it no flags once the launcher
+// drops the legacy --regtoken pair, and it then runs as a service steward from
+// its stored identity. version.EnvStewardLauncherManaged alone is not enough:
+// scripts and installers the steward runs inherit it.
 func runRootCommand(cmd *cobra.Command, regTokenFile, controllerURL, configPath string) error {
+	legacyToken, err := checkLegacyTokenFlag(cmd, regTokenFile, logging.NewLogger(logLevelFromEnv()))
+	if err != nil {
+		return err
+	}
 	// Interactive mode: no flags set and no subcommand selected.
-	noFlags := regTokenFile == "" && configPath == ""
-	if noFlags {
-		return runInteractive()
+	noFlags := regTokenFile == "" && configPath == "" && !legacyToken
+	if noFlags && !launcherChild {
+		return rootRunInteractive()
 	}
 
 	// The token is read into memory only; it is never placed in process arguments.
@@ -612,18 +632,6 @@ func runRootCommand(cmd *cobra.Command, regTokenFile, controllerURL, configPath 
 	}()
 
 	return rootRunSteward(ctx, regToken, controllerURL, configPath)
-}
-
-// rejectedTokenFlag is the removed token-on-the-command-line flag; use --regtoken-file.
-const rejectedTokenFlag = "--regtoken" // use --regtoken-file
-
-// regtokenFlagError turns pflag's unknown-flag error for that flag into an error that
-// names --regtoken-file. The rejected value is never echoed.
-func regtokenFlagError(_ *cobra.Command, err error) error {
-	if err != nil && err.Error() == "unknown flag: "+rejectedTokenFlag {
-		return errors.New("--regtoken is not supported: pass the token in a root-only file with --regtoken-file PATH")
-	}
-	return err
 }
 
 // rootRunSteward is the steward entry the root command calls; tests substitute
@@ -699,13 +707,11 @@ func runStewardInternal(ctx context.Context, regToken, controllerURL, configPath
 	// A refusal does not end the process: it raises the tamper latch, and the
 	// steward reports it on a report-only link (tamper_alarm.go) without reading
 	// config, module cache or token from the directory.
+	// Once the check has completed, a registered, launcher-managed steward
+	// starts replacing the registration token a floor-installed service
+	// definition still holds (lockDownDataDirAtStart).
 	consoleLogger := logging.NewLogger(logLevelFromEnv())
-	dirErr := dataDirCheck(consoleLogger)
-	latch := openTamperLatch(certStoreDirResolver(), consoleLogger)
-	if dirErr != nil {
-		latch.raise(cpTypes.ReasonCodeTamperDataDir)
-		regToken = "" // never used from a tampered directory
-	}
+	latch, regToken := lockDownDataDirAtStart(regToken, consoleLogger)
 
 	// ── File logging provider ─────────────────────────────────────────────────
 	// Best-effort: if the file provider fails, fall back to a stdout logger so
@@ -765,6 +771,27 @@ func runStewardInternal(ctx context.Context, regToken, controllerURL, configPath
 			regToken = ""
 		}
 	}
+}
+
+// lockDownDataDirAtStart runs the data directory check and opens the tamper
+// latch. A refused directory raises the latch, and the token is returned empty:
+// it is never used from a tampered directory. Otherwise regToken is returned
+// as it is, and, when the latch is clear, the removal of the registration
+// token from a floor-installed service definition starts in the background
+// (startLegacyTokenRemoval). The removal reads the stored identity, so it
+// starts only after the check has completed and never from a refused or
+// latched directory; it runs beside the start, never before it.
+func lockDownDataDirAtStart(regToken string, logger logging.Logger) (*tamperLatch, string) {
+	dirErr := dataDirCheck(logger)
+	latch := openTamperLatch(certStoreDirResolver(), logger)
+	if dirErr != nil {
+		latch.raise(cpTypes.ReasonCodeTamperDataDir)
+		return latch, ""
+	}
+	if !latch.isLatched() {
+		startLegacyTokenRemoval(logger)
+	}
+	return latch, regToken
 }
 
 // startFileLogging initialises the file logging provider and returns the logger

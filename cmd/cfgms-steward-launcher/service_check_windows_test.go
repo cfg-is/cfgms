@@ -15,26 +15,55 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc/mgr"
+
+	"github.com/cfgis/cfgms/features/steward/legacytoken"
 )
 
 // These tests exercise the real Windows Service Control Manager (CLAUDE.md
 // forbids mocks). Creating/deleting a service requires Administrator, so they
 // skip when the process is not elevated — the same mgr.Connect()-succeeds gate
-// cmd/steward/service's windowsManager.IsElevated uses. They ALWAYS operate on
-// a unique throwaway service name, never the real CFGMSSteward registration, so
-// a run on the live lab host cannot disturb the running steward.
+// cmd/steward/service's windowsManager.IsElevated uses — unless
+// CFGMS_REQUIRE_REAL_MECHANISM=1, which makes them fail instead. They ALWAYS
+// operate on a unique throwaway service name, never the real CFGMSSteward
+// registration, so a run on the live lab host cannot disturb the running
+// steward.
 
-// requireSCM skips the test when the SCM is not writable (non-elevated), and
-// otherwise returns a connected manager closed at test end.
+// requireRealMechanismEnv, set to 1, makes requireSCM fail where it would
+// skip, as it makes requireElevatedToken in cmd/steward/service and the
+// launcherupdate real-mechanism tests fail: the native Windows CI leg that runs
+// this package sets it, so a runner without an elevated token fails instead of
+// passing on skipped tests.
+const requireRealMechanismEnv = "CFGMS_REQUIRE_REAL_MECHANISM"
+
+// realMechanismRequired reports whether requireRealMechanismEnv is "1".
+func realMechanismRequired() bool { return os.Getenv(requireRealMechanismEnv) == "1" }
+
+// requireSCM skips the test when the SCM is not writable (non-elevated), or
+// fails it when realMechanismRequired, and otherwise returns a connected
+// manager closed at test end.
 func requireSCM(t *testing.T) *mgr.Mgr {
 	t.Helper()
 	scm, err := mgr.Connect()
 	if err != nil {
-		t.Skipf("skipping — requires Administrator (SCM connect failed: %v)", err)
+		msg := fmt.Sprintf("requires Administrator (SCM connect failed: %v)", err)
+		if realMechanismRequired() {
+			t.Fatalf("%s (%s=1 requires the SCM tests to run)", msg, requireRealMechanismEnv)
+		}
+		t.Skip("skipping — " + msg)
 	}
 	t.Cleanup(func() { _ = scm.Disconnect() })
 	return scm
+}
+
+// TestRealMechanismRequired: CFGMS_REQUIRE_REAL_MECHANISM=1, and only that
+// value, makes a missing elevation fail the SCM tests instead of skipping them.
+func TestRealMechanismRequired(t *testing.T) {
+	for value, want := range map[string]bool{"1": true, "": false, "0": false, "true": false} {
+		t.Setenv(requireRealMechanismEnv, value)
+		assert.Equal(t, want, realMechanismRequired(), "%s=%q", requireRealMechanismEnv, value)
+	}
 }
 
 // uniqueTestServiceName returns a throwaway service name distinct from the real
@@ -163,21 +192,48 @@ func TestRepairServiceRegistration_RecreatesService(t *testing.T) {
 	assert.True(t, nonCrash, "recovery must apply to non-crash failures")
 }
 
-// TestRepairServiceRegistration_RefusesRegtokenValue: arguments carrying a
-// token value are refused and no service is created.
-func TestRepairServiceRegistration_RefusesRegtokenValue(t *testing.T) {
+// TestRepairServiceRegistration_ReplacesLegacyRegtokenWithPlaceholder: a
+// launcher started by a floor-installed (v0.10.5) definition carries
+// `--regtoken VALUE` in its --child-args. The re-created service keeps
+// --regtoken with the placeholder value (a fallback to the v0.10.5 steward
+// still starts) and the other child arguments, and never the token.
+func TestRepairServiceRegistration_ReplacesLegacyRegtokenWithPlaceholder(t *testing.T) {
 	requireSCM(t)
-	name := uniqueTestServiceName(t)
+	const secret = "tok_legacy_c0ffee"
+	for _, tc := range []struct {
+		childArgs string
+		want      []string
+	}{
+		{"--regtoken " + secret + " --controller-url https://ctrl.example.com:8443",
+			[]string{"--child-args", "--regtoken " + legacytoken.Placeholder + " --controller-url https://ctrl.example.com:8443"}},
+		{"--regtoken " + secret, []string{"--child-args", "--regtoken " + legacytoken.Placeholder}},
+	} {
+		t.Run(tc.want[1], func(t *testing.T) {
+			name := uniqueTestServiceName(t)
+			args := []string{"run", "--root", `C:\Program Files\CFGMS`, "--child-args", tc.childArgs}
+			require.NoError(t, repairServiceRegistration(name, testRepairExePath, args))
 
-	args := []string{"run", "--root", `C:\Program Files\CFGMS`, "--child-args", "--regtoken abc"}
-	err := repairServiceRegistration(name, testRepairExePath, args)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "--regtoken-file")
-	assert.NotContains(t, err.Error(), "abc")
+			cfg := serviceConfig(t, name)
+			assert.NotContains(t, cfg.BinaryPathName, secret, "the token value is never written")
+			argv, err := windows.DecomposeCommandLine(cfg.BinaryPathName)
+			require.NoError(t, err)
+			assert.Equal(t, append([]string{testRepairExePath, "run", "--root", `C:\Program Files\CFGMS`}, tc.want...), argv)
+		})
+	}
+}
 
-	ok, err := serviceRegistrationOK(name)
+// serviceConfig reads the configuration of the named service.
+func serviceConfig(t *testing.T, name string) mgr.Config {
+	t.Helper()
+	scm, err := mgr.Connect()
 	require.NoError(t, err)
-	assert.False(t, ok, "no service may be created for arguments carrying a token value")
+	defer func() { _ = scm.Disconnect() }()
+	s, err := scm.OpenService(name)
+	require.NoError(t, err, "repaired service must exist")
+	defer func() { _ = s.Close() }()
+	cfg, err := s.Config()
+	require.NoError(t, err)
+	return cfg
 }
 
 // TestRepairServiceIfMissing_CarriesTokenFilePathOnly (REQUIRED, #5623) is a

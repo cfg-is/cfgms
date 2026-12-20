@@ -69,7 +69,12 @@ work around a connection error.
 A registered steward can start with its stored identity without a fresh token.
 Missing `--regtoken-file` is not proof that it is standalone; explicit `--config`
 selects standalone mode. Inspect service arguments, identity-store access and
-connection logs. The old `--regtoken` flag is removed.
+connection logs. `--regtoken` remains only for service definitions installed
+by release v0.10.5: a steward with a stored identity ignores its value, a
+launcher-managed steward with a stored identity also replaces it in the
+definition with `legacy-token-removed`, and a steward without a stored identity
+refuses it
+([floor-installed service definitions](../architecture/steward-operating-model.md#floor-installed-service-definitions)).
 
 For a new install, use `cfgms-steward install --regtoken-file PATH` with the
 required platform access controls and configured trust. Do not reinstall a

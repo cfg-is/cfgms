@@ -24,6 +24,16 @@ import (
 // steward client can reference one constant without an import cycle. (Issue #2003)
 const EnvStewardLauncherManaged = "CFGMS_STEWARD_LAUNCHER_MANAGED"
 
+// EnvStewardLauncherChild is the environment variable the steward launcher sets,
+// with value "1", on the steward process it starts, beside
+// EnvStewardLauncherManaged. Unlike that variable it marks only the launcher's
+// direct child: the steward reads it once at process start and removes it from
+// its own environment at once, so the scripts and installers it runs never
+// inherit it. The steward runs as a service steward without any flags only
+// when it carries this marker; any other cfgms-steward started without flags
+// (including one a script runs) enters interactive mode.
+const EnvStewardLauncherChild = "CFGMS_STEWARD_LAUNCHER_CHILD"
+
 // EnvLauncherVersion is the environment variable the steward launcher sets on
 // its steward child to report the launcher's own build version (version.Short()
 // of the launcher binary). The steward publishes it as the DNA attribute
