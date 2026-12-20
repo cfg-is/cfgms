@@ -3107,6 +3107,8 @@ with `permission="workflow:write"` in the challenge.
 
 A definition with a `script` step, at any depth, whose `config` sets `generate_api_key` or `api_key_ttl` is refused with `400 Bad Request` (`script step sets "<key>": a script run is never given an API key; ...`) and nothing is stored. The same keys in the config of a step of another type are not refused.
 
+A definition with an `http`, `webhook` or `notify` step, at any depth, whose `url` builds its scheme, host or port from a template (`https://{{ .host }}/x`, `{{ .base }}/x`) is refused with `400 Bad Request` (`step "<name>": the scheme, host and port of an outbound step's URL must be written literally in the workflow; ...`) and nothing is stored. The path, query and body may use templates. See [Outbound destinations](../architecture/workflow-engine.md#outbound-destinations).
+
 #### GET /api/v1/workflows/{id}
 
 Get the latest version of a workflow by name, resolved as described in [name resolution](#workflow-engine).
@@ -3154,7 +3156,7 @@ with `permission="workflow:write"` in the challenge.
 
 **Response:** `200 OK` — returns the updated `VersionedWorkflow` object.
 
-A definition whose `script` step sets `generate_api_key` or `api_key_ttl` is refused with `400 Bad Request` as on create, and the stored workflow is unchanged.
+A definition whose `script` step sets `generate_api_key` or `api_key_ttl`, or whose outbound step builds its scheme, host or port from a template, is refused with `400 Bad Request` as on create, and the stored workflow is unchanged.
 
 #### DELETE /api/v1/workflows/{id}
 
@@ -3632,7 +3634,7 @@ Validate a workflow definition without saving or running it. The body has the sa
 
 **Response:** `200 OK`
 
-An approval step nested inside a parallel, loop, try, switch or conditional block is reported at its own path with "approval steps must be top-level". A `script` step that sets `generate_api_key` or `api_key_ttl`, which create and update refuse, is reported at path `steps` with the same message. A valid definition returns `{"valid": true, "issues": []}`. A body that is not valid JSON returns `400 Bad Request`.
+An approval step nested inside a parallel, loop, try, switch or conditional block is reported at its own path with "approval steps must be top-level". A `script` step that sets `generate_api_key` or `api_key_ttl`, which create and update refuse, is reported at path `steps` with the same message, and an `http`, `webhook` or `notify` step whose `url` does not write its scheme, host and port literally is reported at path `steps.<type>.url` with the step's name. A valid definition returns `{"valid": true, "issues": []}`. A body that is not valid JSON returns `400 Bad Request`.
 
 ### Parse and Render Workflow YAML
 
@@ -4376,59 +4378,6 @@ Lists the grants inside the caller's tenant subtree: `{ "grants": [...], "count"
 
 Revokes a grant and ends its open runs: `{ "grant": {...}, "runs_ended": N }`. `404` `GRANT_NOT_FOUND` for an unknown grant or one outside the caller's subtree. A grant with no expiry has no `expires_at` field. The audit event `automation_grant.revoke` is written first; if it cannot be recorded the grant is left unchanged (`503` `AUDIT_UNAVAILABLE`). Repeating the request on a revoked grant keeps the original revocation record and ends any run still open.
 
-#### Notify channels
-
-The notify channels of a tenant are the destinations the tenant registered (see [Grant-bound workflow runs](../architecture/controller-operating-model.md#grant-bound-workflow-runs)). A channel is registered for exactly one tenant. Registered channels are stored and listed, but no run consults them today: whether a run may notify is decided by `workflow:notify` on its version's permission list, for every trigger alike, and a grant-bound run follows the same outbound rules as every other run. The registry keeps the name, the SHA-256 of the exact URL and the scheme and host. It does not store, log, audit or return the URL, and no response returns the hash either. The workflow definition that names a channel holds the URL exactly as written, and anyone who can read the workflow can read it. A grant-bound run follows no redirect from a notify destination, and a failed delivery reports the scheme and host and a short fixed reason (for example name resolution failed, connection refused, TLS verification failed, timed out or redirect not followed), never the server's own text.
-
-| Method and path | Permission | Assurance |
-|---|---|---|
-| `POST /api/v1/automation/notify-channels` | `notify-channel:create` | strong, presence tap, no API key |
-| `GET /api/v1/automation/notify-channels` | `notify-channel:read` | none beyond the permission |
-| `DELETE /api/v1/automation/notify-channels/{id}` | `notify-channel:delete` | strong, no tap, no API key |
-
-A caller that is not root-scoped but belongs to the root tenant (an API key minted with no tenant, or an account created in the root tenant) is held to the root crossing rule on these routes: for any tenant other than the root tenant it gets the tenant-crossing challenge or a `404`, and its list covers the one tenant it selects with `?tenant=` (default the root tenant). Every other caller acts inside its own tenant subtree. When the root tenant cannot be resolved, a caller that is not root-scoped gets `503` `SERVICE_UNAVAILABLE` and nothing is read or changed.
-
-A grant credential is refused on all three (`403` `AUTOMATION_ROUTE_DENIED`).
-
-##### POST /api/v1/automation/notify-channels
-
-**Required permission:** `notify-channel:create`  
-**Assurance:** Strong session and a presence tap from a human session: a fresh `X-Presence-Token` for each request. An API key is refused.
-
-**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with `permission="notify-channel:create"` in the challenge. `DELETE` and `GET` take no tap.
-
-Registers a channel. Body: `name` (required, at most 128 bytes, unique in the tenant), `url` (required, `https`, a host, no user information, no `{{`, no `"`, `\`, space, control or non-ASCII character (percent-encode them), at most 2048 bytes) and `tenant_id` (optional; defaults to the caller's tenant; a root-scoped caller must supply it and passes the tenant-crossing rule). Unknown fields are refused.
-
-`201 Created`:
-
-```json
-{
-  "data": {
-    "id": "7d1e...",
-    "tenant_id": "msp-a",
-    "name": "ops-alerts",
-    "display": "https://hooks.acme-corp.example",
-    "created_by": "acct-123",
-    "created_at": "2026-12-05T10:00:00Z"
-  }
-}
-```
-
-Errors: `400` `INVALID_NOTIFY_CHANNEL`, `INVALID_REQUEST` or `TENANT_REQUIRED`; `404` `TENANT_NOT_FOUND` (a tenant outside the caller's subtree is indistinguishable from an unknown one); `409` `NOTIFY_CHANNEL_EXISTS` (the tenant already has a channel with this name or this URL) or `NOTIFY_CHANNEL_LIMIT` (50 channels per tenant); `503` `SERVICE_UNAVAILABLE` or `AUDIT_UNAVAILABLE` (the create event could not be recorded; nothing is written). Audit event `notify_channel.create` (high), filed under the channel's tenant, with the channel id, name and display host and the actor, never the URL; it is recorded before the channel is written, and a write that then fails records a failure event. Names are free of control and Unicode formatting characters. Name and URL uniqueness and the 50-channel cap hold inside one controller process; two controller nodes registering at the same moment can each pass them.
-
-##### GET /api/v1/automation/notify-channels
-
-**Required permission:** `notify-channel:read`
-
-Lists the channels inside the caller's tenant subtree: `{ "channels": [...], "count": N }`. A root-scoped caller lists one tenant with `?tenant=` (default the root tenant) through the tenant-crossing rule.
-
-##### DELETE /api/v1/automation/notify-channels/{id}
-
-**Required permission:** `notify-channel:delete`  
-**Assurance:** Strong session, no presence tap. An API key is refused.
-
-Removes a channel: `{ "deleted": "<id>" }`. `404` `NOTIFY_CHANNEL_NOT_FOUND` for an unknown channel, one outside the caller's subtree and an id that is not 32 hexadecimal characters. No tap is needed because removing a channel only removes power. A registry record that cannot be read is removed the same way, found by its storage key. The audit event `notify_channel.delete` is written first; if it cannot be recorded the channel is left unchanged (`503` `AUDIT_UNAVAILABLE`). The next notify step that names the channel is refused.
-
 #### Authenticating as a grant
 
 Send the credential as `Authorization: Bearer cfgag_<id>_<secret>`. Sending `X-API-Key` as well is refused with `400` `CONFLICTING_CREDENTIALS`. A revoked, expired, unknown or wrong credential is `401` `INVALID_AUTOMATION_GRANT` with no detail; repeated failures from one source address are throttled (`429` `THROTTLED`). The grant principal has no permissions.
@@ -4646,7 +4595,7 @@ Loads the exact stored version, resolves every library script its script steps r
 
 `script_bindings` holds one entry per distinct `script_id` and `script_version` the steps name, with the approval hash of that exact library version (the hash a script approval is bound to: content, shell, timeout and parameter schema under the workflow's tenant). It is `[]` for a version without script steps. The bindings are part of what the passkey assertion signs.
 
-Errors: `400` `INVALID_VERSION` or `SESSION_REQUIRED`; `400` `SCRIPT_REFERENCE_UNRESOLVED` when a script step names no `script_id` or no `script_version`, or names a version the workflow tenant's library does not hold under exactly that version string (an alias such as `latest` is refused), and no ceremony is started; `403` `FORBIDDEN`, `404` `NOT_FOUND`, `409` `NO_CREDENTIALS`, `503` `WEBAUTHN_NOT_CONFIGURED`.
+Errors: `400` `INVALID_VERSION` or `SESSION_REQUIRED`; `400` `OUTBOUND_DESTINATION_NOT_LITERAL` when an `http`, `webhook` or `notify` step does not write the scheme, host and port of its `url` literally; `400` `SCRIPT_REFERENCE_UNRESOLVED` when a script step names no `script_id` or no `script_version`, or names a version the workflow tenant's library does not hold under exactly that version string (an alias such as `latest` is refused), and no ceremony is started; `403` `FORBIDDEN`, `404` `NOT_FOUND`, `409` `NO_CREDENTIALS`, `503` `WEBAUTHN_NOT_CONFIGURED`.
 
 ##### POST /api/v1/workflows/{id}/versions/{version}/publish/finish
 
@@ -4678,11 +4627,6 @@ A script step's result output (`step_results[<step>].output` on the execution re
 | `cfg automation pending [--kind script\|workflow] [--show-diff]` | `GET /api/v1/automation/approvals/scripts/pending`, or the workflow approvals list with `--kind workflow` |
 | `cfg automation mode get [--kind script\|workflow]` | `GET /api/v1/automation/libraries/{kind}/mode` |
 | `cfg automation mode set <signed\|approve\|comment> [--kind script\|workflow]` | `PUT /api/v1/automation/libraries/{kind}/mode` |
-| `cfg automation notify-channel add --name <name> --channel-url <url> [--tenant <id>]` | `POST /api/v1/automation/notify-channels` |
-| `cfg automation notify-channel list [--tenant <id>]` | `GET /api/v1/automation/notify-channels` |
-| `cfg automation notify-channel remove <id>` | `DELETE /api/v1/automation/notify-channels/{id}` |
-
-The `add` command never prints the channel URL back, and removes it from any error text.
 
 Workflow publication is a passkey ceremony over a web session. `cfg workflow publish <id> <version> --authenticator <name>` drives it with a software authenticator (see [Workflow Operations](../administration/workflows.md#cfg-workflow-publish)).
 

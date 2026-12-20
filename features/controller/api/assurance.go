@@ -391,13 +391,6 @@ var permissionAssurance = map[string]Requirement{
 	"workflow:publish":         {Min: session.AssuranceStrong},                            // POST /workflows/{id}/versions/{version}/publish/begin|finish
 	"content-approval:revoke":  {Min: session.AssuranceStrong},                            // DELETE /automation/approvals/scripts|workflows/{id}/{version}/{approval_hash}
 
-	// notify-channel:create registers a destination restricted workflow runs may
-	// notify: a tap, no machine access, as for content-library:set-mode. Removing a
-	// channel only takes power away, so delete needs Strong and no tap. The read is
-	// outside this table.
-	"notify-channel:create": {Min: session.AssuranceStrong, RequireUserPresence: true},
-	"notify-channel:delete": {Min: session.AssuranceStrong},
-
 	// rollout-automation:set gates PUT /rollout-settings/unattended (Issue #6065): turning
 	// machine-initiated rollouts on is a tap-gated human decision, so no API key may use it.
 	// rollout-automation:read is intentionally absent (a read).

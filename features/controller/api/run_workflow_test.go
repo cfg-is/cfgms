@@ -755,7 +755,7 @@ func TestRunWorkflow_ReservedNamePrefixOnGenericSaveAndPublish(t *testing.T) {
 func TestRunWorkflow_UndeclaredRunInputRefusedOnSave(t *testing.T) {
 	f := newRunWorkflowFixture(t)
 	rec := f.create(t, CreateWorkflowRequest{Name: "reads-a-variable", Version: "1.0.0", Steps: []workflow.Step{
-		{Name: "fetch", Type: workflow.StepTypeHTTP},
+		{Name: "fetch", Type: workflow.StepTypeHTTP, HTTP: &workflow.HTTPConfig{URL: "https://api.example.com/x", Method: "GET"}},
 		{Name: "run", Type: workflow.StepTypeScript, Config: map[string]interface{}{
 			"script_id": rwScriptID, "script_version": "1.0.0", workflow.StepConfigTargetInput: "fetch_body"}},
 	}})

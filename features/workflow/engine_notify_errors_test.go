@@ -99,15 +99,15 @@ func TestSanitizeNotifyError(t *testing.T) {
 		"redirect error": fmt.Errorf("notify request failed: %w", redirect),
 		"bare text":      errors.New("could not send to " + dest + "."),
 	} {
-		got := sanitizeNotifyError(err, dest)
+		got := sanitizeOutboundError(err, dest)
 		require.Error(t, got, name)
 		assert.NotContains(t, got.Error(), notifyPathToken, name)
 		assert.NotContains(t, got.Error(), notifyQueryToken, name)
 		assert.Contains(t, got.Error(), "https://hooks.example.com", name)
 	}
-	assert.NoError(t, sanitizeNotifyError(nil, dest))
+	assert.NoError(t, sanitizeOutboundError(nil, dest))
 
-	cancelled := sanitizeNotifyError(fmt.Errorf("x: %w", &url.Error{Op: "Post", URL: dest, Err: context.Canceled}), dest)
+	cancelled := sanitizeOutboundError(fmt.Errorf("x: %w", &url.Error{Op: "Post", URL: dest, Err: context.Canceled}), dest)
 	assert.ErrorIs(t, cancelled, context.Canceled, "a cancellation still reads as one")
 	assert.NotContains(t, cancelled.Error(), notifyPathToken)
 }
@@ -135,7 +135,7 @@ func newRedirectingReceiver(t *testing.T) *redirectingReceiver {
 	return r
 }
 
-func TestNotifyStep_RestrictedRunFollowsNoRedirect(t *testing.T) {
+func TestNotifyStep_RedirectRulesAreTheSameForEveryTrigger(t *testing.T) {
 	rcv := newRedirectingReceiver(t)
 	dest := rcv.URL + "/hook"
 	client := NewHTTPClient(HTTPClientConfig{AllowPrivateNetworks: true, RootCAPEM: testServerCAPEM(rcv.Server)})
@@ -146,24 +146,51 @@ func TestNotifyStep_RestrictedRunFollowsNoRedirect(t *testing.T) {
 		return e
 	}
 
-	t.Run("restricted run fails and never requests the second path", func(t *testing.T) {
-		exec, err := runRestricted(newEngine(t), wf, nil)
-		require.NoError(t, err)
-		waitExecution(t, exec)
-		assert.Equal(t, StatusFailed, exec.GetStatus())
-		assert.Contains(t, exec.Error, "redirect not followed")
-		assert.Equal(t, int32(1), rcv.hook.Load())
-		assert.Zero(t, rcv.second.Load(), "the redirect target is never requested")
-		assertNoTokenAnywhere(t, exec, notifyPathToken, "/hook", "/second")
-	})
-
-	t.Run("unrestricted run keeps the redirect rules", func(t *testing.T) {
+	t.Run("a same-origin redirect is followed by a plain run", func(t *testing.T) {
 		before := rcv.second.Load()
 		exec, err := runEdited(newEngine(t), restrictedCtx(), wf, nil)
 		require.NoError(t, err)
 		waitExecution(t, exec)
 		assert.Equal(t, StatusCompleted, exec.GetStatus(), exec.Error)
-		assert.Equal(t, before+1, rcv.second.Load(), "a same-origin redirect is still followed outside a restricted run")
+		assert.Equal(t, before+1, rcv.second.Load())
+	})
+
+	t.Run("a same-origin redirect is followed by a grant run", func(t *testing.T) {
+		before := rcv.second.Load()
+		exec, err := runRestricted(newEngine(t), wf, nil)
+		require.NoError(t, err)
+		waitExecution(t, exec)
+		assert.Equal(t, StatusCompleted, exec.GetStatus(), exec.Error)
+		assert.Equal(t, before+1, rcv.second.Load())
+	})
+
+	t.Run("a cross-origin redirect is refused for both", func(t *testing.T) {
+		var otherHits atomic.Int32
+		other := httptest.NewTLSServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) { otherHits.Add(1) }))
+		t.Cleanup(other.Close)
+		start := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			http.Redirect(w, req, other.URL+"/landed", http.StatusTemporaryRedirect)
+		}))
+		t.Cleanup(start.Close)
+		pool := append(testServerCAPEM(start), testServerCAPEM(other)...)
+		xclient := NewHTTPClient(HTTPClientConfig{AllowPrivateNetworks: true, RootCAPEM: pool})
+		xwf := Workflow{Name: "tell", Steps: []Step{notifyStep("n", start.URL+"/hook")}}
+		for _, restricted := range []bool{false, true} {
+			e := NewEngine(createTestFactory(), logging.NewNoopLogger(), nil, nil, nil, nil, nil, WithHTTPClient(xclient))
+			t.Cleanup(e.Shutdown)
+			var exec *WorkflowExecution
+			var err error
+			if restricted {
+				exec, err = runRestricted(e, xwf, nil)
+			} else {
+				exec, err = runEdited(e, restrictedCtx(), xwf, nil)
+			}
+			require.NoError(t, err)
+			waitExecution(t, exec)
+			assert.Equal(t, StatusFailed, exec.GetStatus())
+			assert.Contains(t, exec.Error, "redirect refused")
+		}
+		assert.Zero(t, otherHits.Load(), "the other origin is never requested")
 	})
 }
 
@@ -258,12 +285,13 @@ func TestNotifyStep_FailureTextIsRebuiltNotFiltered(t *testing.T) {
 		"non-ascii Location":    "/x/SECRETLOCéSECRETLQ",
 		"absolute other host":   `http://other.invalid/p/SECRETLOC"x?q=SECRETLQ`,
 	} {
-		t.Run("restricted run, "+name, func(t *testing.T) {
-			exec := probeExecution(t, redirectingTo(location)+"/hook", true)
-			assert.Equal(t, StatusFailed, exec.GetStatus())
-			assert.Contains(t, exec.Error, "notify request failed")
-			assert.Contains(t, exec.Error, "redirect not followed")
-			assertNoTokenAnywhere(t, exec, "SECRETLOC", "SECRETLQ", "/elsewhere", "/hook")
+		t.Run("redirect, "+name, func(t *testing.T) {
+			for _, restricted := range []bool{false, true} {
+				exec := probeExecution(t, redirectingTo(location)+"/hook", restricted)
+				assert.Equal(t, StatusFailed, exec.GetStatus())
+				assert.Contains(t, exec.Error, "notify request failed")
+				assertNoTokenAnywhere(t, exec, "SECRETLOC", "SECRETLQ", "/elsewhere", "/hook")
+			}
 		})
 	}
 
@@ -287,7 +315,6 @@ func TestClassifyNotifyCause(t *testing.T) {
 		"refused":           {&net.OpError{Op: "dial", Err: &os.SyscallError{Syscall: "connect", Err: syscall.ECONNREFUSED}}, "connection refused"},
 		"cancelled":         {context.Canceled, "cancelled"},
 		"deadline":          {context.DeadlineExceeded, "timed out"},
-		"redirect":          {errRedirectNotFollowed, "redirect not followed"},
 		"redirect policy":   {&redirectRefusedError{err: errors.New("cross-origin redirects are not permitted")}, "redirect refused"},
 		"unknown authority": {x509.UnknownAuthorityError{}, "TLS verification failed"},
 		"hostname":          {x509.HostnameError{Host: "SECRET"}, "TLS verification failed"},
@@ -303,7 +330,7 @@ func TestClassifyNotifyCause(t *testing.T) {
 func TestSanitizeNotifyError_NoURLErrorKeepsQuotedFormsOut(t *testing.T) {
 	dest := `https://hooks.example.com/p/SECRETP?k=a"SECRETQ`
 	err := fmt.Errorf("something failed for %q and %s", dest, dest)
-	got := sanitizeNotifyError(err, dest).Error()
+	got := sanitizeOutboundError(err, dest).Error()
 	assert.NotContains(t, got, "SECRETP")
 	assert.NotContains(t, got, "SECRETQ")
 	assert.Contains(t, got, "https://hooks.example.com")
@@ -312,6 +339,6 @@ func TestSanitizeNotifyError_NoURLErrorKeepsQuotedFormsOut(t *testing.T) {
 func TestSanitizeNotifyError_UnparseableURLFallsBackToDestinationHost(t *testing.T) {
 	dest := "https://hooks.example.com/p/SECRETP"
 	err := fmt.Errorf("notify request failed: %w", &url.Error{Op: "Post", URL: "::not a url SECRETU", Err: errors.New("boom SECRETC")})
-	got := sanitizeNotifyError(err, dest).Error()
+	got := sanitizeOutboundError(err, dest).Error()
 	assert.Equal(t, `notify request failed: Post "https://hooks.example.com": request failed`, got)
 }

@@ -31,8 +31,6 @@ variables:
   github_repo: "your-repo"
   # REQUIRED: update to match github_owner/github_repo above.
   repo_url: "https://github.com/your-org/your-repo"
-  # REQUIRED: replace with the URL of your CFGMS controller instance.
-  controller_url: "https://controller.example.com:8443"
   # REQUIRED: replace with the enrolled steward ID of the CI host to provision.
   steward_id: "your-steward-id"
   # Target OS for the runner: "linux" or "windows".
@@ -95,12 +93,16 @@ steps:
   #    config-push endpoint (StepTypeHTTP -> handleConfigPush -> push.Fanout ->
   #    CommandSyncConfig). This is the data-defined path; the workflow never
   #    calls commands.Publisher.TriggerConfigSync directly.
+  #    REQUIRED: replace the literal host https://controller.example.com:8443
+  #    (here and in the poll step below) with your CFGMS controller. The scheme,
+  #    host and port of an http step's URL are written literally; only the path
+  #    may use {{ }} templates.
   - name: trigger-config-sync
     type: http
     timeout: 30s
     http:
       method: POST
-      url: "{{ .controller_url }}/api/v1/config/push"
+      url: "https://controller.example.com:8443/api/v1/config/push"
       headers:
         Content-Type: application/json
       body:
@@ -140,6 +142,6 @@ steps:
         timeout: 15s
         http:
           method: GET
-          url: "{{ .controller_url }}/api/v1/stewards/{{ .steward_id }}/dna"
+          url: "https://controller.example.com:8443/api/v1/stewards/{{ .steward_id }}/dna"
           expected_status:
             - 200

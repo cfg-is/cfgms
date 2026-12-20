@@ -90,7 +90,7 @@ func (s *Server) resolveGrantCreateTenant(w http.ResponseWriter, r *http.Request
 }
 
 // tenantTargetAuthorizer decides whether principal may act on a tenant, writing the
-// response when it may not (authorizeGrantTenant, authorizeTenantTargetAcrossRootSeam).
+// response when it may not (authorizeGrantTenant).
 type tenantTargetAuthorizer func(w http.ResponseWriter, r *http.Request, principal *Principal, tenantID, notFound, notFoundCode string) bool
 
 // resolveCreateTenant is resolveGrantCreateTenant with the tenant boundary check supplied.

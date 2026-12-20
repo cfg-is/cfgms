@@ -343,9 +343,19 @@ func nonNilBindings(bindings []workflow.ScriptBinding) []workflow.ScriptBinding 
 }
 
 // publishScriptBindings resolves the library script versions vw's script steps reference
-// in tenantID's CURRENT library. It writes a 400 SCRIPT_REFERENCE_UNRESOLVED (or a 500)
+// in tenantID's CURRENT library. It writes a 400 OUTBOUND_DESTINATION_NOT_LITERAL, a 400 SCRIPT_REFERENCE_UNRESOLVED (or a 500)
 // and returns false when they cannot all be bound.
 func (s *Server) publishScriptBindings(w http.ResponseWriter, tenantID string, vw *workflow.VersionedWorkflow) ([]workflow.ScriptBinding, bool) {
+	// A stored version that predates the outbound destination rule is never published.
+	if err := workflow.CheckOutboundDestinationInDefinition(vw.Workflow); err != nil {
+		if !errors.Is(err, workflow.ErrOutboundDestinationNotLiteral) {
+			s.logger.Error("Workflow publish: definition cannot be inspected", "error", logging.SanitizeLogValue(err.Error()))
+			s.writeErrorResponse(w, http.StatusInternalServerError, "Workflow version cannot be published", "INTERNAL_ERROR")
+			return nil, false
+		}
+		s.writeErrorResponse(w, http.StatusBadRequest, err.Error(), "OUTBOUND_DESTINATION_NOT_LITERAL")
+		return nil, false
+	}
 	s.mu.RLock()
 	repo := s.scriptRepo
 	s.mu.RUnlock()

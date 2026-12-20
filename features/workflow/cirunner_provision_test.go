@@ -50,6 +50,11 @@ func TestCIRunnerProvisionWorkflowDescriptor(t *testing.T) {
 	assert.Equal(t, "POST", httpStep.Method)
 	assert.Contains(t, httpStep.URL, "/api/v1/config/push")
 
+	// The destination of every outbound step is a literal origin, and the
+	// descriptor no longer carries a controller_url variable.
+	assert.NoError(t, CheckOutboundDestinationInDefinition(wf), "outbound steps must write scheme, host and port literally")
+	assert.NotContains(t, wf.Variables, "controller_url")
+
 	// AC #1 + AC #2: the stage step uses the real script module stage schema —
 	// nested stage:{id,version} block (ScriptConfig.Stage / scriptConfigFromMap),
 	// not flat script_id/script_version which scriptConfigFromMap never reads.

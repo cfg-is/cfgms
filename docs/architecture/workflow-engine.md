@@ -158,9 +158,26 @@ provider, and the run needs a tenant. Without them the run fails with a clear er
 Approval steps inside a workflow that another workflow calls are not supported: the called
 run would stop at the gate while its caller waits for it.
 
+## Outbound destinations
+
+An `http`, `webhook` or `notify` step sends a request to the URL it names. The scheme, host and port of that URL are written literally in the workflow version. No run input, variable (including the workflow's own `variables:`), trigger payload or earlier step output may set them; the path, query and fragment, and the body and headers, may still use `{{ }}` templates:
+
+```yaml
+url: "https://hooks.acme-corp.example:8443/deploy/{{ .env }}"   # allowed
+url: "https://{{ .host }}/deploy"                               # refused
+url: "{{ .base_url }}/deploy"                                   # refused
+```
+
+The rule is the same for every run, however it started (run now, schedule, event or automation grant), and it is enforced in two places:
+
+- **At save.** Creating or updating a workflow whose step, at any depth, builds the scheme, host or port from a template is refused with `400` and an error that names the rule. `POST /api/v1/workflows/validate` and `POST /api/v1/workflows/parse-yaml` report the same defect as an issue. Publishing a stored version that carries such a step is refused with `OUTBOUND_DESTINATION_NOT_LITERAL`.
+- **At run time.** Content can reach the engine without the save route (git sync, an older stored version), so every `http`, `webhook` and `notify` step is checked again before its request is made, in one place (`checkOutboundDestination`). The step is refused when its unrendered URL does not start with a literal `http://` or `https://` origin, or when the rendered URL's scheme or `host:port` differs from that origin (compared case-insensitively). The refusal names the rule and does not echo the URL, which may carry a token. A failed request of any of these steps reports only the scheme and host of its URL and a short fixed reason, and a webhook step logs only the scheme and host of its destination.
+
+Because the destination is part of the version's content, changing it changes the content hash that approval and publication bind. The HTTP client's own rules apply on top: certificate verification, no private or loopback destinations unless the client allows them, and no redirect to another origin (up to five same-origin redirects are followed). An `api` step names a built-in provider operation, not a URL, and is not affected.
+
 ## Notify steps
 
-A `notify` step sends a structured message to a destination URL. It does not introduce a separate notification service: delivery goes through the same outbound HTTP client as `webhook` steps, so the same URL validation applies. Loopback, private, link-local and other internal destinations are refused, as are non-HTTP(S) schemes and URLs carrying credentials.
+A `notify` step sends a structured message to a destination URL. It does not introduce a separate notification service: delivery goes through the same outbound HTTP client as `webhook` steps, so the same URL validation and the [destination rule](#outbound-destinations) apply. Loopback, private, link-local and other internal destinations are refused, as are non-HTTP(S) schemes and URLs carrying credentials.
 
 ```yaml
 - name: tell-ops
@@ -178,7 +195,7 @@ A `notify` step sends a structured message to a destination URL. It does not int
       retryable_status_codes: [502, 503]
 ```
 
-`url` and `title` are required, and `severity` must be `info`, `warning` or `critical`; the parser rejects the workflow otherwise. `url`, `title`, `message` and `headers` are rendered as templates against the execution variables.
+`url` and `title` are required, and `severity` must be `info`, `warning` or `critical`; the parser rejects the workflow otherwise. `title`, `message`, `headers` and the path, query and fragment of `url` are rendered as templates against the execution variables; the scheme, host and port of `url` are literal.
 
 The step POSTs this JSON body (a 200, 201, 202 or 204 response is success):
 

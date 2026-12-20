@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"time"
+
+	"github.com/cfgis/cfgms/pkg/logging"
 )
 
 // executeHTTPStep executes an HTTP-based workflow step
@@ -29,7 +31,7 @@ func (e *Engine) executeHTTPStep(ctx context.Context, step Step, execution *Work
 	// Execute HTTP request
 	response, err := e.httpClient.ExecuteRequest(ctx, renderedHTTP)
 	if err != nil {
-		return fmt.Errorf("HTTP request failed: %w", err)
+		return sanitizeOutboundError(fmt.Errorf("HTTP request failed: %w", err), renderedHTTP.URL)
 	}
 
 	// Store response in variables safely
@@ -132,7 +134,7 @@ func (e *Engine) executeWebhookStep(ctx context.Context, step Step, execution *W
 	// Execute webhook request
 	response, err := e.httpClient.ExecuteRequest(ctx, httpConfig)
 	if err != nil {
-		return fmt.Errorf("webhook request failed: %w", err)
+		return sanitizeOutboundError(fmt.Errorf("webhook request failed: %w", err), renderedWebhook.URL)
 	}
 
 	// Store webhook response in variables safely
@@ -143,7 +145,7 @@ func (e *Engine) executeWebhookStep(ctx context.Context, step Step, execution *W
 
 	e.logger.Info("Webhook step completed",
 		"step", step.Name,
-		"url", renderedWebhook.URL,
+		"destination", logging.SanitizeLogValue(schemeAndHost(renderedWebhook.URL)),
 		"status_code", response.StatusCode)
 
 	return nil
@@ -189,13 +191,9 @@ func (e *Engine) executeNotifyStep(ctx context.Context, step Step, execution *Wo
 		ExpectedStatus: []int{200, 201, 202, 204},
 	}
 
-	// A channel is an exact URL: a restricted run follows no redirect from it.
-	if execution.Restricted != nil {
-		ctx = withNoRedirects(ctx)
-	}
 	response, err := e.httpClient.ExecuteRequest(ctx, httpConfig)
 	if err != nil {
-		return sanitizeNotifyError(fmt.Errorf("notify request failed: %w", err), rendered.URL)
+		return sanitizeOutboundError(fmt.Errorf("notify request failed: %w", err), rendered.URL)
 	}
 
 	e.mutex.Lock()
