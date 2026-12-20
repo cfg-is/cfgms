@@ -99,7 +99,7 @@ func NewTriggerManager(
 		ts, err := storage.CreateTriggerStore(nil)
 		if err != nil {
 			if !errors.Is(err, business.ErrNotSupported) {
-				logger.Warn("failed to initialize trigger store", "error", err.Error())
+				logger.Warn("failed to initialize trigger store", "error", logging.SanitizeLogValue(err.Error()))
 			}
 			// ErrNotSupported: provider does not implement trigger persistence — silent skip
 		} else {
@@ -147,7 +147,7 @@ func (tm *TriggerManagerImpl) Start(ctx context.Context) error {
 	}
 
 	tenantID := extractTenantFromContext(ctx)
-	logger := tm.logger.WithTenant(tenantID)
+	logger := tm.logger.WithTenant(logging.SanitizeLogValue(tenantID))
 
 	logger.InfoCtx(ctx, "Starting trigger manager")
 
@@ -206,7 +206,7 @@ func (tm *TriggerManagerImpl) Stop(ctx context.Context) error {
 	scheduler, webhookHandler, siem := tm.scheduler, tm.webhookHandler, tm.siemIntegration
 	tm.mutex.Unlock()
 
-	logger := tm.logger.WithTenant(extractTenantFromContext(ctx))
+	logger := tm.logger.WithTenant(logging.SanitizeLogValue(extractTenantFromContext(ctx)))
 	logger.InfoCtx(ctx, "Stopping trigger manager")
 
 	var errs []error
@@ -367,7 +367,7 @@ func (tm *TriggerManagerImpl) CreateTrigger(ctx context.Context, trigger *Trigge
 	if tenantID == "" {
 		return fmt.Errorf("tenant context required to create a trigger")
 	}
-	logger := tm.logger.WithTenant(tenantID)
+	logger := tm.logger.WithTenant(logging.SanitizeLogValue(tenantID))
 
 	// Generate ID if not provided
 	generatedID := trigger.ID == ""
@@ -485,7 +485,7 @@ func (tm *TriggerManagerImpl) updateTriggerLocked(ctx context.Context, trigger *
 	tm.reconcileFromStoreLocked(ctx)
 
 	tenantID := extractTenantFromContext(ctx)
-	logger := tm.logger.WithTenant(tenantID)
+	logger := tm.logger.WithTenant(logging.SanitizeLogValue(tenantID))
 
 	logger.InfoCtx(ctx, "Updating trigger",
 		"trigger_id", logging.SanitizeLogValue(trigger.ID))
@@ -620,7 +620,7 @@ func (tm *TriggerManagerImpl) restoreUnwrittenLocked(ctx context.Context, base w
 	} else {
 		tm.registerIfActive(ctx, base.t, "Failed to re-register old trigger during rollback")
 	}
-	tm.logger.WithTenant(base.t.TenantID).ErrorCtx(ctx, "Failed to save updated trigger to storage",
+	tm.logger.WithTenant(logging.SanitizeLogValue(base.t.TenantID)).ErrorCtx(ctx, "Failed to save updated trigger to storage",
 		"trigger_id", logging.SanitizeLogValue(triggerID),
 		"error", logging.SanitizeLogValue(cause.Error()))
 }
@@ -638,7 +638,7 @@ func (tm *TriggerManagerImpl) installWrittenLocked(ctx context.Context, trigger 
 		return nil
 	}
 	if err := tm.registerTriggerWithHandler(ctx, trigger); err != nil {
-		tm.logger.WithTenant(trigger.TenantID).ErrorCtx(ctx, "Failed to register updated trigger",
+		tm.logger.WithTenant(logging.SanitizeLogValue(trigger.TenantID)).ErrorCtx(ctx, "Failed to register updated trigger",
 			"trigger_id", logging.SanitizeLogValue(trigger.ID),
 			"error", logging.SanitizeLogValue(err.Error()))
 		return err
@@ -675,7 +675,7 @@ func (tm *TriggerManagerImpl) unregisterReplacedLocked(ctx context.Context, base
 		return
 	}
 	if err := tm.unregisterTriggerFromHandler(ctx, base.t); err != nil {
-		tm.logger.WithTenant(base.t.TenantID).WarnCtx(ctx, "Failed to unregister old trigger",
+		tm.logger.WithTenant(logging.SanitizeLogValue(base.t.TenantID)).WarnCtx(ctx, "Failed to unregister old trigger",
 			"trigger_id", logging.SanitizeLogValue(triggerID),
 			"error", logging.SanitizeLogValue(err.Error()))
 	}
@@ -689,7 +689,7 @@ func (tm *TriggerManagerImpl) unregisterReplacedLocked(ctx context.Context, base
 // when it did not, the write stays, this node's copy is left for the next reconcile and
 // nothing of base is registered. The caller holds tm.mutex.
 func (tm *TriggerManagerImpl) undoWriteLocked(ctx context.Context, base writeBase, written *Trigger, applied *appliedWrite) bool {
-	logger := tm.logger.WithTenant(base.t.TenantID)
+	logger := tm.logger.WithTenant(logging.SanitizeLogValue(base.t.TenantID))
 	if current, ok := tm.triggers[written.ID]; ok && current == written {
 		tm.unregisterActiveLocked(ctx, written, "failed to unregister a trigger being restored")
 	}
@@ -731,7 +731,7 @@ func (tm *TriggerManagerImpl) registerIfActive(ctx context.Context, t *Trigger, 
 		return
 	}
 	if err := tm.registerTriggerWithHandler(ctx, t); err != nil {
-		tm.logger.WithTenant(t.TenantID).ErrorCtx(ctx, msg, "trigger_id", logging.SanitizeLogValue(t.ID), "error", logging.SanitizeLogValue(err.Error()))
+		tm.logger.WithTenant(logging.SanitizeLogValue(t.TenantID)).ErrorCtx(ctx, msg, "trigger_id", logging.SanitizeLogValue(t.ID), "error", logging.SanitizeLogValue(err.Error()))
 	}
 }
 
@@ -742,7 +742,7 @@ func (tm *TriggerManagerImpl) DeleteTrigger(ctx context.Context, triggerID strin
 	tm.reconcileFromStoreLocked(ctx)
 
 	tenantID := extractTenantFromContext(ctx)
-	logger := tm.logger.WithTenant(tenantID)
+	logger := tm.logger.WithTenant(logging.SanitizeLogValue(tenantID))
 
 	logger.InfoCtx(ctx, "Deleting trigger",
 		"trigger_id", logging.SanitizeLogValue(triggerID))
@@ -912,7 +912,7 @@ func (tm *TriggerManagerImpl) ExecuteTrigger(ctx context.Context, triggerID stri
 
 	tenantID := extractTenantFromContext(ctx)
 	// Create a fresh logger instance to avoid race conditions in concurrent tests
-	logger := logging.ForModule("workflow.trigger.manager").WithTenant(tenantID)
+	logger := logging.ForModule("workflow.trigger.manager").WithTenant(logging.SanitizeLogValue(tenantID))
 
 	// Ensure tenant ID matches (security check)
 	if trigger.TenantID != tenantID {
@@ -1252,7 +1252,7 @@ func (tm *TriggerManagerImpl) setTriggerStatusLocked(ctx context.Context, trigge
 	tm.reconcileFromStoreLocked(ctx)
 
 	tenantID := extractTenantFromContext(ctx)
-	logger := tm.logger.WithTenant(tenantID)
+	logger := tm.logger.WithTenant(logging.SanitizeLogValue(tenantID))
 
 	// Decided on the stored record as read now (this node's copy when it is current), so
 	// a trigger whose reload failed on this node can still be disabled.
@@ -1336,7 +1336,7 @@ func (tm *TriggerManagerImpl) refuseRevokedEnable(ctx context.Context, t *Trigge
 // status change activates or deactivates a handler-backed trigger. Handler failures
 // are logged and never fail the status update.
 func (tm *TriggerManagerImpl) syncHandlerForStatus(ctx context.Context, trigger *Trigger, oldStatus, status TriggerStatus) {
-	logger := tm.logger.WithTenant(trigger.TenantID)
+	logger := tm.logger.WithTenant(logging.SanitizeLogValue(trigger.TenantID))
 	// Handle handler registration/unregistration for every handler-backed trigger type
 	if trigger.Type == TriggerTypeSchedule || trigger.Type == TriggerTypeWebhook || trigger.Type == TriggerTypeSIEM {
 		if status == TriggerStatusActive && oldStatus != TriggerStatusActive {

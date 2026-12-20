@@ -858,8 +858,46 @@ func (c *APIClient) buildRequest(ctx context.Context, r apiRequest, presenceToke
 
 	req.Header.Set("Content-Type", r.contentType)
 	req.Header.Set("Accept", "application/json")
+	for name, values := range requestHeadersFrom(ctx) {
+		if allowedRequestHeaders[name] {
+			req.Header[name] = append([]string(nil), values...)
+		}
+	}
 	c.setCredentialHeaders(req, presenceToken)
 	return req, nil
+}
+
+// requestHeadersKey is the context key of the extra headers one call sends (X-Justification).
+type requestHeadersKey struct{}
+
+// allowedRequestHeaders are the only headers withRequestHeader accepts, canonicalized. A
+// credential, session, CSRF, presence or content header is never one of them: those are
+// the client's own and are set by buildRequest alone.
+var allowedRequestHeaders = map[string]bool{
+	http.CanonicalHeaderKey(justificationHeader): true,
+}
+
+// withRequestHeader returns ctx carrying the header name: value for the requests made with
+// it. buildRequest sets it on every send of the call, so the presence-tap retry and the
+// bundle fallback carry it too. A name outside allowedRequestHeaders is refused with an
+// error and ctx is returned unchanged, whatever credential the client holds.
+func withRequestHeader(ctx context.Context, name, value string) (context.Context, error) {
+	canonical := http.CanonicalHeaderKey(name)
+	if !allowedRequestHeaders[canonical] {
+		return ctx, fmt.Errorf("header %q may not be set on a request by a command", canonical)
+	}
+	h := requestHeadersFrom(ctx).Clone()
+	if h == nil {
+		h = http.Header{}
+	}
+	h.Set(canonical, value)
+	return context.WithValue(ctx, requestHeadersKey{}, h), nil
+}
+
+// requestHeadersFrom is the extra headers ctx carries, or nil.
+func requestHeadersFrom(ctx context.Context) http.Header {
+	h, _ := ctx.Value(requestHeadersKey{}).(http.Header)
+	return h
 }
 
 // isStepUpChallenge reports whether a 401 carries the CFGMS-StepUp scheme.

@@ -82,7 +82,7 @@ func (sp *SIEMProcessor) Start(ctx context.Context) error {
 	}
 
 	tenantID := extractTenantFromContext(ctx)
-	logger := sp.logger.WithTenant(tenantID)
+	logger := sp.logger.WithTenant(logging.SanitizeLogValue(tenantID))
 
 	logger.InfoCtx(ctx, "Starting SIEM processor",
 		"buffer_size", sp.bufferSize,
@@ -121,7 +121,7 @@ func (sp *SIEMProcessor) Stop(ctx context.Context) error {
 	}
 
 	tenantID := extractTenantFromContext(ctx)
-	logger := sp.logger.WithTenant(tenantID)
+	logger := sp.logger.WithTenant(logging.SanitizeLogValue(tenantID))
 
 	logger.InfoCtx(ctx, "Stopping SIEM processor")
 
@@ -159,7 +159,7 @@ func (sp *SIEMProcessor) RegisterSIEMTrigger(ctx context.Context, trigger *Trigg
 	}
 
 	tenantID := extractTenantFromContext(ctx)
-	logger := sp.logger.WithTenant(tenantID)
+	logger := sp.logger.WithTenant(logging.SanitizeLogValue(tenantID))
 
 	logger.InfoCtx(ctx, "Registering SIEM trigger",
 		"trigger_id", logging.SanitizeLogValue(trigger.ID),
@@ -206,7 +206,7 @@ func (sp *SIEMProcessor) UnregisterSIEMTrigger(ctx context.Context, triggerID st
 	defer sp.mutex.Unlock()
 
 	tenantID := extractTenantFromContext(ctx)
-	logger := sp.logger.WithTenant(tenantID)
+	logger := sp.logger.WithTenant(logging.SanitizeLogValue(tenantID))
 
 	if _, exists := sp.siemTriggers[triggerID]; !exists {
 		logger.WarnCtx(ctx, "Attempted to unregister non-existent SIEM trigger",
@@ -255,10 +255,10 @@ func (sp *SIEMProcessor) ProcessLogEntry(ctx context.Context, logEntry map[strin
 		return nil
 	default:
 		// Buffer is full, drop the log entry
-		logger := sp.logger.WithTenant(tenantID)
+		logger := sp.logger.WithTenant(logging.SanitizeLogValue(tenantID))
 		logger.WarnCtx(ctx, "Log buffer full, dropping log entry",
-			"source", entry.Source,
-			"message", entry.Message)
+			"source", logging.SanitizeLogValue(entry.Source),
+			"message", logging.SanitizeLogValue(entry.Message))
 		return fmt.Errorf("log buffer full")
 	}
 }
@@ -268,7 +268,7 @@ func (sp *SIEMProcessor) ProcessLogEntry(ctx context.Context, logEntry map[strin
 // Start reassigning sp.logBuffer / sp.stopChan cannot race with this goroutine.
 func (sp *SIEMProcessor) processLogEntries(ctx context.Context, logBuffer <-chan LogEntry, stopChan <-chan struct{}) {
 	tenantID := extractTenantFromContext(ctx)
-	logger := sp.logger.WithTenant(tenantID)
+	logger := sp.logger.WithTenant(logging.SanitizeLogValue(tenantID))
 
 	logger.InfoCtx(ctx, "Started log entry processing loop")
 
@@ -716,7 +716,7 @@ func (sp *SIEMProcessor) thresholdMet(triggerID string, siemConfig *SIEMConfig) 
 // fireTrigger fires a SIEM trigger
 func (sp *SIEMProcessor) fireTrigger(ctx context.Context, triggerID string, trigger *Trigger) {
 	tenantID := extractTenantFromContext(ctx)
-	logger := sp.logger.WithTenant(tenantID)
+	logger := sp.logger.WithTenant(logging.SanitizeLogValue(tenantID))
 
 	// Copy the aggregation data under the lock: the entry can be removed by
 	// UnregisterSIEMTrigger, and addToAggregation / window resets write these fields.
@@ -746,8 +746,8 @@ func (sp *SIEMProcessor) fireTrigger(ctx context.Context, triggerID string, trig
 	sp.mutex.RUnlock()
 
 	logger.InfoCtx(ctx, "Firing SIEM trigger",
-		"trigger_id", triggerID,
-		"workflow_name", trigger.WorkflowName)
+		"trigger_id", logging.SanitizeLogValue(triggerID),
+		"workflow_name", logging.SanitizeLogValue(trigger.WorkflowName))
 
 	// Prepare trigger data
 	triggerData := map[string]interface{}{
@@ -784,16 +784,16 @@ func (sp *SIEMProcessor) fireTrigger(ctx context.Context, triggerID string, trig
 		execution, err := sp.workflowTrigger.TriggerWorkflow(execCtx, trigger, triggerData)
 		if err != nil {
 			logger.ErrorCtx(execCtx, "Failed to trigger workflow from SIEM",
-				"trigger_id", triggerID,
-				"workflow_name", trigger.WorkflowName,
-				"error", err.Error())
+				"trigger_id", logging.SanitizeLogValue(triggerID),
+				"workflow_name", logging.SanitizeLogValue(trigger.WorkflowName),
+				"error", logging.SanitizeLogValue(err.Error()))
 			return
 		}
 
 		logger.InfoCtx(execCtx, "Workflow triggered successfully from SIEM",
-			"trigger_id", triggerID,
-			"workflow_name", trigger.WorkflowName,
-			"execution_id", execution.ID)
+			"trigger_id", logging.SanitizeLogValue(triggerID),
+			"workflow_name", logging.SanitizeLogValue(trigger.WorkflowName),
+			"execution_id", logging.SanitizeLogValue(execution.ID))
 	}()
 
 	// Reset aggregation window after firing
@@ -827,7 +827,7 @@ func (sp *SIEMProcessor) cleanupAggregationData(ctx context.Context, stopChan <-
 	defer ticker.Stop()
 
 	tenantID := extractTenantFromContext(ctx)
-	logger := sp.logger.WithTenant(tenantID)
+	logger := sp.logger.WithTenant(logging.SanitizeLogValue(tenantID))
 
 	for {
 		select {

@@ -1275,6 +1275,61 @@ controller does not say whether they were), with the retry `cfg account deleted
 revoke-set-up <id>`. An unknown ID and one outside your scope both answer `deleted account
 not found`.
 
+### cfg role assign, cfg role revoke and cfg role assigned
+
+Assign an RBAC role to an account, revoke it, and list the roles an account holds. They
+call the RBAC subject routes with the account's ID as the subject, as the web console's
+Roles panel does. Each verb first looks the account up by username
+(`GET /api/v1/accounts/{username}`), which needs `account:get`; without it cfg says that
+`account:get` is missing and sends nothing else.
+
+```
+cfg role assign <role-id> --account <username> --justification <text> [--output json]
+cfg role revoke <role-id> --account <username> --justification <text> [--revoke-set-up] [--output json]
+cfg role assigned --account <username> [--output json]
+```
+
+Example:
+
+```
+cfg role assign 6f1c2d9e-role --account alice --justification "on-call rotation, ticket OPS-123"
+cfg role assigned --account alice
+cfg role revoke 6f1c2d9e-role --account alice --justification "left the company" --revoke-set-up
+```
+
+**Flags:**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--account` | — | Username of the account (required) |
+| `--justification` | — | `assign` and `revoke`: why the change is made, 10 to 1000 plain-text characters, sent as `X-Justification` (required). A missing or unusable justification is refused before anything is sent |
+| `--revoke-set-up` | false | `revoke`: also revoke the schedules and triggers the person set up and the workflow versions they published, once the role is revoked (`?revoke_set_up=true`). Sent only when given |
+| `--output json` | text | Print the controller's response unchanged |
+| `--url` | env/bundle | Override controller URL |
+
+`assign` first reads the account's roles (`GET /api/v1/rbac/subjects/{account-id}/roles`,
+which needs `rbac:list-subject-roles`) and refuses, with nothing assigned, when the account
+already holds the role; then it calls `POST /api/v1/rbac/subjects/{account-id}/roles`, which
+needs `rbac:assign-role` and takes a presence tap (cfg shows where to approve it). The controller
+refuses a system role, a role outside the tenants you can reach and a role holding
+permissions you do not hold yourself, and cfg says which in one sentence.
+
+`revoke` first reads the account's roles (`rbac:list-subject-roles`) and refuses, with nothing revoked, when the role is not assigned to the account; then it
+calls `DELETE /api/v1/rbac/subjects/{account-id}/roles/{role-id}`, which needs
+`rbac:revoke-role`. Without `--revoke-set-up` the schedules and triggers the person set up
+keep running under them and the workflow versions they published keep verifying, and cfg
+prints one line saying so and naming `cfg account revoke-set-up <username>`, which revokes
+them later. With it they are revoked as for `cfg account update --revoke-set-up`, with the
+same output (`Revoked N schedules and triggers: <ids>`, `Revoked the workflow versions this
+person published`), the same warning on standard error and the same non-zero exit status
+when the revocation is incomplete or not confirmed (the warning also says that the role itself
+was revoked); the retry is `cfg account revoke-set-up <username>`. `--revoke-set-up` also needs `account:update`; without it, or for
+an account outside the subject's own tenant or your scope, the controller refuses the whole
+request (`403 REVOKE_SET_UP_NOT_PERMITTED`) and revokes nothing, the role included.
+
+`assigned` prints ID, NAME, TENANT and DESCRIPTION for each role; the ID is what `revoke`
+takes. It needs `rbac:list-subject-roles`.
+
 ### cfg account bind-cert
 
 Binds an mTLS certificate serial to a web-admin account. A serial can be bound

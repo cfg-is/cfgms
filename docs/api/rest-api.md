@@ -6424,6 +6424,11 @@ tenant: their triggers and schedules, and every workflow version they published:
 - `POST /api/v1/deleted-accounts/{id}/revoke-set-up`, on its own, for an account that
   was deleted ([Deleted accounts](#deleted-accounts)).
 
+With `cfg` the role revoke is `cfg role revoke <role-id> --account <username>
+--justification <text> [--revoke-set-up]`; `cfg role assign` and `cfg role assigned` call
+`POST` and `GET /api/v1/rbac/subjects/{id}/roles` (see
+[cfg role assign, revoke and assigned](../administration/operator-credentials.md#cfg-role-assign-cfg-role-revoke-and-cfg-role-assigned)).
+
 The revocation runs only after the account change was written: a refused or failed
 change revokes nothing (an account delete whose durable delete fails answers `500
 ACCOUNT_DELETE_FAILED`, leaves the account disabled and revokes nothing). It runs to the
