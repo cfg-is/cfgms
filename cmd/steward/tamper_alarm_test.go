@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1071,4 +1072,223 @@ func startupReasonFor(t *testing.T, component string) (code, msg string) {
 	}
 	t.Fatalf("no startup reason for component %q", component)
 	return "", ""
+}
+
+// linkOpenTimes records how long report-only links in this test process took
+// to open. A link that opens slowly still passes until it outlasts a
+// registration wait, so a passing CI run says nothing about how close it came;
+// TestMain prints these times as one GitHub Actions notice (ciNotice), so every
+// CI run of the package that ends normally shows them. Recording only: nothing
+// waits on it. Every time ends at a ControlChannel handler entry on the test
+// server (linkClock); a link that never opens records nothing, and the test
+// that waited for it fails and is annotated (ciReportOnFailure).
+var linkOpenTimes = &linkOpenLog{}
+
+// Kinds of link-open time linkOpenTimes records.
+const (
+	// linkOpenAlarm runs from repairFixture.start starting the tamper alarm to
+	// its link's ControlChannel handler entry. It includes any retry wait of an
+	// alarm whose first dial failed.
+	linkOpenAlarm = "alarm start to ControlChannel entry"
+	// linkOpenConnectRO runs from connectRO's connect call to the link's
+	// ControlChannel handler entry.
+	linkOpenConnectRO = "connectRO call to ControlChannel entry"
+	// linkOpenRedial runs from the last open link on a test server closing to
+	// the next link's ControlChannel handler entry, when no open was announced
+	// (as when the alarm redials after a repair closes its link). It includes
+	// any wait between the close and the next dial.
+	linkOpenRedial = "link close to next ControlChannel entry"
+)
+
+// linkOpenLog is a concurrency-safe record of link-open durations by kind.
+type linkOpenLog struct {
+	mu      sync.Mutex
+	samples map[string][]time.Duration
+}
+
+func (l *linkOpenLog) record(kind string, d time.Duration) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.samples == nil {
+		l.samples = map[string][]time.Duration{}
+	}
+	l.samples[kind] = append(l.samples[kind], d)
+}
+
+// summary returns one "<kind> n=<count> median=<d> max=<d>" part per kind,
+// in kind order and joined by "; ", or "" when nothing was recorded. The
+// median of an even count is the upper of the two middle values.
+func (l *linkOpenLog) summary() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	kinds := make([]string, 0, len(l.samples))
+	for k := range l.samples {
+		kinds = append(kinds, k)
+	}
+	sort.Strings(kinds)
+	parts := make([]string, 0, len(kinds))
+	for _, k := range kinds {
+		d := append([]time.Duration(nil), l.samples[k]...)
+		sort.Slice(d, func(i, j int) bool { return d[i] < d[j] })
+		parts = append(parts, fmt.Sprintf("%s n=%d median=%s max=%s", k, len(d),
+			d[len(d)/2].Round(time.Millisecond), d[len(d)-1].Round(time.Millisecond)))
+	}
+	return strings.Join(parts, "; ")
+}
+
+// ciNotice writes the summary to w as a GitHub Actions notice command, so the
+// check run's annotations carry it. It writes nothing outside GitHub Actions
+// or when nothing was recorded.
+func (l *linkOpenLog) ciNotice(w io.Writer) {
+	if s := l.summary(); s != "" {
+		ciCommandLine(w, "notice", "cmd/steward report-only link open times ("+runtime.GOOS+")", s)
+	}
+}
+
+// linkClock times link opens on one test server from its ControlChannel
+// handler entries and returns. A link is open from entry to return.
+type linkClock struct {
+	mu       sync.Mutex
+	active   int       // ControlChannel handlers running
+	openFrom time.Time // when an announced open started; zero when none is pending
+	openKind string
+	closedAt time.Time // when the last open link closed; zero while one is open
+}
+
+// expectOpen announces that a client starts opening a link at now: the next
+// handler entry is recorded as kind, timed from now.
+func (c *linkClock) expectOpen(kind string, now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.openFrom, c.openKind = now, kind
+}
+
+// entered notes a handler entry at now and returns the time to record, if
+// any: an announced open's, else, when no other link is open, the time since
+// the last one closed.
+func (c *linkClock) entered(now time.Time) (kind string, d time.Duration, ok bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.active++
+	switch {
+	case !c.openFrom.IsZero():
+		kind, d, ok = c.openKind, now.Sub(c.openFrom), true
+		c.openFrom = time.Time{}
+	case c.active == 1 && !c.closedAt.IsZero():
+		kind, d, ok = linkOpenRedial, now.Sub(c.closedAt), true
+	}
+	c.closedAt = time.Time{}
+	return kind, d, ok
+}
+
+// returned notes a handler return at now.
+func (c *linkClock) returned(now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.active--
+	if c.active == 0 {
+		c.closedAt = now
+	}
+}
+
+//duplication:justified features/steward/launcherupdate/ci_annotate_windows_test.go -- test-only helpers per package (Go test helpers cannot be shared across packages without a new exported package); here the command line takes its writer so a test can read it, and escapes a title in one pass (the original escapes the "%" of its own %3A again)
+
+// ciCommandLine writes a workflow command of level (error, notice) with title
+// and msg to w on GitHub Actions and does nothing elsewhere.
+func ciCommandLine(w io.Writer, level, title, msg string) {
+	if os.Getenv("GITHUB_ACTIONS") != "true" {
+		return
+	}
+	// One replacer per field, so an escape's own "%" is never escaped again.
+	escapeMsg := strings.NewReplacer("%", "%25", "\r", "%0D", "\n", "%0A")
+	escapeTitle := strings.NewReplacer("%", "%25", "\r", "%0D", "\n", "%0A", ":", "%3A", ",", "%2C")
+	_, _ = fmt.Fprintf(w, "::%s title=%s::%s\n", level, escapeTitle.Replace(title), escapeMsg.Replace(msg))
+}
+
+// ciReported holds the tests ciReportOnFailure already registered.
+var ciReported sync.Map
+
+// ciReportOnFailure annotates the test's name when it ends failed, so the
+// check run's annotations name a failed test. Calling it more than once for a
+// test registers one report.
+func ciReportOnFailure(t testing.TB) {
+	if _, dup := ciReported.LoadOrStore(t, true); dup {
+		return
+	}
+	t.Cleanup(func() {
+		if t.Failed() {
+			ciCommandLine(os.Stdout, "error", t.Name(), t.Name()+": failed")
+		}
+	})
+}
+
+func TestLinkOpenLog_SummaryGivesCountMedianAndMaxPerKind(t *testing.T) {
+	var l linkOpenLog
+	assert.Empty(t, l.summary(), "nothing recorded, nothing to say")
+
+	for _, ms := range []int{300, 100, 200} {
+		l.record(linkOpenConnectRO, time.Duration(ms)*time.Millisecond)
+	}
+	// An even count: the median is the upper middle value.
+	l.record(linkOpenAlarm, 1500*time.Millisecond)
+	l.record(linkOpenAlarm, 500*time.Millisecond)
+
+	assert.Equal(t, linkOpenAlarm+" n=2 median=1.5s max=1.5s; "+linkOpenConnectRO+" n=3 median=200ms max=300ms", l.summary())
+}
+
+func TestLinkOpenLog_CINoticeOnlyInGitHubActions(t *testing.T) {
+	var l linkOpenLog
+	l.record(linkOpenRedial, 250*time.Millisecond)
+
+	t.Setenv("GITHUB_ACTIONS", "")
+	var out strings.Builder
+	l.ciNotice(&out)
+	assert.Empty(t, out.String(), "no notice outside GitHub Actions")
+
+	t.Setenv("GITHUB_ACTIONS", "true")
+	l.ciNotice(&out)
+	assert.Equal(t, "::notice title=cmd/steward report-only link open times ("+runtime.GOOS+")::"+linkOpenRedial+" n=1 median=250ms max=250ms\n", out.String())
+
+	var empty linkOpenLog
+	out.Reset()
+	empty.ciNotice(&out)
+	assert.Empty(t, out.String(), "no notice when no link opened")
+}
+
+func TestCICommandLine_EscapesTitleAndMessage(t *testing.T) {
+	t.Setenv("GITHUB_ACTIONS", "true")
+	var out strings.Builder
+	ciCommandLine(&out, "error", "Test/a:b,c", "50% done\r\nnext")
+	assert.Equal(t, "::error title=Test/a%3Ab%2Cc::50%25 done%0D%0Anext\n", out.String())
+}
+
+func TestLinkClock_TimesAnnouncedOpensAndRedials(t *testing.T) {
+	var c linkClock
+	t0 := time.Now()
+	at := func(ms int) time.Time { return t0.Add(time.Duration(ms) * time.Millisecond) }
+
+	_, _, ok := c.entered(at(0))
+	assert.False(t, ok, "an unannounced first link has nothing to be timed from")
+	c.returned(at(10))
+
+	c.expectOpen(linkOpenAlarm, at(100))
+	kind, d, ok := c.entered(at(400))
+	require.True(t, ok)
+	assert.Equal(t, linkOpenAlarm, kind)
+	assert.Equal(t, 300*time.Millisecond, d, "an announced open is timed from its announcement")
+	c.returned(at(500))
+
+	kind, d, ok = c.entered(at(550))
+	require.True(t, ok)
+	assert.Equal(t, linkOpenRedial, kind)
+	assert.Equal(t, 50*time.Millisecond, d, "an unannounced open is timed from the last close")
+
+	_, _, ok = c.entered(at(600))
+	assert.False(t, ok, "a link opening while another is open is not a redial")
+	c.returned(at(700))
+	c.returned(at(800))
+	kind, d, ok = c.entered(at(900))
+	require.True(t, ok)
+	assert.Equal(t, linkOpenRedial, kind)
+	assert.Equal(t, 100*time.Millisecond, d, "timed from when the last open link closed")
 }

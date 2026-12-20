@@ -81,6 +81,8 @@ type roServer struct {
 	// trace is the server-side timeline of link opens (TLS ClientHello, client
 	// certificate check, gRPC accept, ControlChannel entry), for timeout reports.
 	trace *logTail
+	// links times link opens for linkOpenTimes.
+	links linkClock
 }
 
 // roTraceCap bounds roServer.trace; the oldest entries are dropped first.
@@ -162,8 +164,12 @@ type roTransport struct {
 // provider's handler.
 func (s *roTransport) ControlChannel(stream grpc.BidiStreamingServer[transportpb.ControlMessage, transportpb.ControlMessage]) error {
 	s.srv.note("ControlChannel handler entered")
+	if kind, d, ok := s.srv.links.entered(time.Now()); ok {
+		linkOpenTimes.record(kind, d)
+	}
 	err := s.StewardTransportServer.ControlChannel(stream)
 	s.srv.note("ControlChannel handler returned: %v", err)
+	s.srv.links.returned(time.Now())
 	return err
 }
 
@@ -313,6 +319,7 @@ func fingerprintOf(t *testing.T, caPEM string) string {
 
 func newROFixture(t *testing.T, trustMode TrustSource) *roFixture {
 	t.Helper()
+	ciReportOnFailure(t)
 	srv := newROServer(t)
 	clientCert, err := srv.mgr.GenerateClientCertificate(&cert.ClientCertConfig{CommonName: roStewardID, ClientID: roStewardID, ValidityDays: 30})
 	require.NoError(t, err)
@@ -332,6 +339,7 @@ func newROFixture(t *testing.T, trustMode TrustSource) *roFixture {
 
 func connectRO(t *testing.T, f *roFixture, src TrustSource) *client.TransportClient {
 	t.Helper()
+	f.srv.links.expectOpen(linkOpenConnectRO, time.Now())
 	tc, err := connectReportOnly(context.Background(), f.dir, src, logging.NewLogger("error"))
 	require.NoError(t, err)
 	t.Cleanup(func() {

@@ -371,6 +371,7 @@ func (f *repairFixture) start() {
 	f.cancel = cancel
 	f.done = done
 	f.lifeMu.Unlock()
+	f.env.f.srv.links.expectOpen(linkOpenAlarm, time.Now())
 	go func() {
 		defer close(done)
 		_, _ = alarm.run(ctx)
