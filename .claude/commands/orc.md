@@ -119,7 +119,7 @@ Never write outside the project. Two exceptions, both in the cfgms-memory checko
    writes the item in two cases only, both after the epic audit, through
    `po-act.sh audit-close`: `Done` and `Blocked`. Never set `Fix` on an epic.
    After an audit whose gaps are all inside the epic's scope, orc starts the
-   fix run with `dispatch --epic <N> --audit-fix <run_id>`, not
+   fix run with `dispatch --epic <N> --audit-fix <run_id> --audit-base <sha>` (once per person's start), not
    `--person-start` ([Epic audit](#epic-audit)).
 6. **Never decompose an epic.** There are no stories. Never run
    `pipeline-helper.sh create-story` for an epic.
@@ -1149,14 +1149,19 @@ no memory of a finished audit; that comment is the memory.
 ```
 
 It writes `.pipeline-scratch/audit/context-<N>.md`: the owner's `done.md`
-of the last run, the judge verdicts of the epic in the notes folder
-(`<memory>/areas/<area>/epics/<N>/verdicts/`) and the gaps of the previous
-audit (the newest audit marker on the epic). Its last line is
-`AUDIT_CONTEXT:<N>:<file>:run=<id>:since=<sha|none>:prev=<run|none>:verdicts=<n>:done=<yes|no>`.
-`since` is the commit the previous audit verified; with it, the audit checks
-only the previous gaps and what changed after it. On
-`AUDIT_CONTEXT_FAILED` or no output, run the audit without `contextFile`
-and `since` (a full audit).
+of the last run, the judge verdict files of the epic in the notes folder
+(`<memory>/areas/<area>/epics/<N>/verdicts/`), the gaps of the previous
+audit (the newest marker that audit-close posted) and the files changed
+since it. The owner can write done.md and the verdict files: they are
+claims, context only, and every criterion still needs evidence on main.
+Its last line is
+`AUDIT_CONTEXT:<N>:<file>:run=<id>:since=<sha|none>:prev=<run|none>:verdicts=<n>:done=<yes|no>:mode=<full|incremental>:why=<reason>`.
+With `mode=incremental`, `since` is the commit the previous audit verified,
+and the audit checks only the previous gaps and what changed after it.
+`mode=full` (`since=none`) after a COMPLETE or redacted audit, after two
+incremental audits, when the base is not reachable, or when a Files In
+Scope path changed. On `AUDIT_CONTEXT_FAILED` or no output, run the audit
+without `contextFile` and `since` (a full audit, `<mode>` is `full`).
 
 **Run** one audit for each epic. `args` must be an object. A string is
 ignored, and the workflow then audits every open epic in report-only mode.
@@ -1166,7 +1171,8 @@ Workflow({ name: "epic-completion-audit", args: { epic: <N>, close: true, contex
 ```
 
 Leave `since` out when it is `none`. Leave both out when there is no
-context file.
+context file. `<mode>` below is `incremental` when you passed `since`, else
+`full`.
 
 **Then:**
 
@@ -1206,7 +1212,7 @@ epic INCOMPLETE, whatever the verdict.
     yourself (rule 11).
 
   Close-out:
-  `./.claude/tooling/scripts/po-act.sh audit-close <N> --verdict COMPLETE --expect-run <run_id> --base <baseSha>`
+  `./.claude/tooling/scripts/po-act.sh audit-close <N> --verdict COMPLETE --expect-run <run_id> --base <baseSha> --mode <mode>`
   (leave `--base` out when `baseSha` is empty). It sets the item to `Done`,
   closes the epic when it is open and posts the marker last. Tell the
   founder in one line.
@@ -1214,9 +1220,10 @@ epic INCOMPLETE, whatever the verdict.
   1. Write a gaps file with the Write tool to
      `.pipeline-scratch/orc/audit-<N>.md` (repo-relative): one line for each
      gap in `results[0].gaps`, in your own words; never paste the workflow's
-     text (rule 11). For a security gap write only that a gap exists.
+     text (rule 11). For a security gap write exactly the line
+     `security gap: detail in the notes` (the next audit is then a full one).
   2. Close out with the scope:
-     `./.claude/tooling/scripts/po-act.sh audit-close <N> --verdict INCOMPLETE --gaps-file .pipeline-scratch/orc/audit-<N>.md --scope <gapScope> --expect-run <run_id> --base <baseSha>`
+     `./.claude/tooling/scripts/po-act.sh audit-close <N> --verdict INCOMPLETE --gaps-file .pipeline-scratch/orc/audit-<N>.md --scope <gapScope> --expect-run <run_id> --base <baseSha> --mode <mode>`
      (`<gapScope>` is `in` or `out` from the result; `out` when it is
      anything else; leave `--base` out when `baseSha` is empty). It sets the
      item to `Blocked`, posts the block comment and posts the marker with the
@@ -1231,10 +1238,14 @@ epic INCOMPLETE, whatever the verdict.
      security gap goes in the notes file only, never in a comment (rule 11).
   4. **`gapScope` is `in`** (every gap is inside the epic's declared scope):
      start the fix run yourself, with no founder start:
-     `./.claude/tooling/scripts/po-act.sh dispatch --epic <N> --item-id <ITEM_ID> --audit-fix <run_id>`.
-     It is refused unless the run's marker says `verdict=INCOMPLETE scope=in`
-     (`DISPATCH_REFUSED:epic-<N>:audit_fix_<reason>`): then list the epic
-     under `Needs a person` with the line. `DISPATCH_DEFERRED` (resources,
+     `./.claude/tooling/scripts/po-act.sh dispatch --epic <N> --item-id <ITEM_ID> --audit-fix <run_id> --audit-base <baseSha>`.
+     It is refused unless the newest marker of the run, posted by
+     audit-close's identity, says `verdict=INCOMPLETE scope=in base=<baseSha>`,
+     and after one fix run since the last person's start
+     (`DISPATCH_REFUSED:epic-<N>:audit_fix_<reason>`, for example
+     `audit_fix_audit_fix_used`): then list the epic under `Needs a person`
+     with the line; the founder decides. Without `baseSha` there is no fix
+     run: treat it as `out`. `DISPATCH_DEFERRED` (resources,
      lease): run the same command in the next cycle. Report the start to the
      founder in one line. Never add `--person-start` here.
   5. **`gapScope` is `out`**: leave the epic open and `Blocked`. Do not
