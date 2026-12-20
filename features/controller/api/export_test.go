@@ -79,6 +79,15 @@ func (d *LauncherRolloutDriver) StartLauncherRollout(stewardID, version string) 
 	return d.f.start(string(body))
 }
 
+// RollbackLauncher declares the older version for stewardID through POST
+// /api/v1/launcher-rollout/rollback as a person with the dispatch permission (the
+// route takes no presence tap); it carries the downgrade authorization.
+func (d *LauncherRolloutDriver) RollbackLauncher(stewardID, version string) *httptest.ResponseRecorder {
+	body, err := json.Marshal(launcherRolloutRequest{StewardID: stewardID, Version: version})
+	require.NoError(d.f.t, err)
+	return d.f.rollback(string(body))
+}
+
 // PublishStewardBinary publishes content, signed with the test publisher key, as
 // the steward binary of version for platform/arch in LauncherFlowTenant, through
 // the publish handler as a machine principal of that tenant (the publish route

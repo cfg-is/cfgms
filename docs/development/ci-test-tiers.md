@@ -406,7 +406,8 @@ build cache by building `./cmd/steward` and `./cmd/cfgms-steward-launcher` with 
 `CFGMS_LIVE_STEWARD_INSTALL=1`, restricted to `^TestLiveStewardLauncherRollout$` with `-test.timeout 25m`. The test builds the real steward (the test publisher key
 baked in with the release build's `-ldflags -X`) and launchers, installs the steward with its own `install` command as the
 production service (`cfgms-steward.service` on Linux, the `com.cfgms.steward` LaunchDaemon on macOS, the `CFGMSSteward` service on Windows) at the production paths, registers it with a controller in the test process, rolls out a
-new launcher (committed) and one that cannot start (rolled back to the previous launcher), and asserts the fixed path bytes,
+new launcher (committed) and one that cannot start (rolled back to the previous launcher), then calls the launcher rollback route
+to make the steward run the older installed launcher again (committed), and asserts the fixed path bytes,
 the guard's result and the reports the controller receives. Without `CFGMS_LIVE_STEWARD_INSTALL=1` it skips, so it never
 installs the production service in a unit leg; with it, it fails without root or when a steward install exists. Its cleanup
 uninstalls with `--purge` and removes what is left at the production paths.
