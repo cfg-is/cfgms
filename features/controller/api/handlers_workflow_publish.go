@@ -173,13 +173,11 @@ func (s *Server) rootScopeReach(ctx context.Context, acct *account, tenantID str
 	return s.authorizeRootScopedTenantAccess(ctx, acct.ID, tenantID) == tenantAuthAllowed
 }
 
-// publicationSigner adapts a live account to workflow.PublicationSigner.
+// publicationSigner adapts the signer's account record to workflow.PublicationSigner.
 type publicationSigner struct {
 	s    *Server
 	acct *account
 }
-
-func (p publicationSigner) Enabled() bool { return !p.acct.Disabled }
 
 func (p publicationSigner) VerifyAssertion(envelope operatorpayload.Envelope, pub *workflow.Publication) error {
 	proof, err := proofFromPublication(pub)
@@ -211,26 +209,29 @@ func proofFromPublication(pub *workflow.Publication) (*OperatorWebAuthnProof, er
 }
 
 // VerifyWorkflowPublication re-verifies the stored Publication of vw, a version stored in
-// tenantID. It reads the signer account live on every call and caches nothing.
+// tenantID. It is the one check of a publication at every run start (a manual run, a
+// trigger fire, an automation grant run and a script step outside a grant) and caches
+// nothing. It reads, fresh, the signer's set-up revocation record (setUpRevokedAt), so a
+// revocation of what the signer set up revokes the publication everywhere at once, and
+// the signer's account record (publicationSignerByID), whose registered credential the
+// stored assertion must verify under. The signer's account being disabled or losing
+// workflow:publish does not stop the publication.
 func (s *Server) VerifyWorkflowPublication(ctx context.Context, tenantID string, vw *workflow.VersionedWorkflow) error {
-	return workflow.VerifyPublication(ctx, tenantID, vw,
-		func(ctx context.Context, accountID string) (workflow.PublicationSigner, error) {
-			acct, err := s.getAccountByID(ctx, accountID)
-			if err != nil || acct == nil {
-				return nil, err
-			}
-			// Issue #6143: a publication signed by a software credential the policy no
-			// longer permits stops verifying (and verifies again when it is back on).
-			permitted, _ := s.permittedAccountView(ctx, acct)
-			return publicationSigner{s: s, acct: permitted}, nil
-		},
-		func(ctx context.Context, accountID, permissionID, tenantID string) bool {
-			if permissionID != workflow.PublishPermission {
-				return false
-			}
-			acct, err := s.getAccountByID(ctx, accountID)
-			return err == nil && s.accountHoldsWorkflowPublish(ctx, acct, tenantID)
-		})
+	return workflow.VerifyPublication(ctx, tenantID, vw, s.publicationSignerByID, s.setUpRevokedAt)
+}
+
+// publicationSignerByID is the signer account accountID as the durable store holds it
+// now, never the account cache, seen through permittedAccountView (Issue #6143: a
+// publication signed by a software credential the policy no longer permits stops
+// verifying, and verifies again when it is back on). It is (nil, nil) when the store
+// holds no such account: a deleted signer's publications do not verify.
+func (s *Server) publicationSignerByID(ctx context.Context, accountID string) (workflow.PublicationSigner, error) {
+	acct, err := s.loadAccountByIDFresh(ctx, accountID)
+	if err != nil || acct == nil {
+		return nil, err
+	}
+	permitted, _ := s.permittedAccountView(ctx, acct)
+	return publicationSigner{s: s, acct: permitted}, nil
 }
 
 // ceremonyAccount loads the calling account for a publish ceremony call. It writes the
@@ -284,7 +285,7 @@ func (s *Server) handleWorkflowPublishBegin(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	tenantID := target.store.TenantID()
-	// A publication the signer could not later pass VerifyPublication with is refused now.
+	// Only a person who holds workflow:publish in the tenant now may publish in it.
 	if !s.accountHoldsWorkflowPublish(r.Context(), acct, tenantID) {
 		s.writeErrorResponse(w, http.StatusForbidden, "Insufficient permissions", "FORBIDDEN")
 		return
@@ -656,7 +657,8 @@ func (s *Server) auditWorkflowPublish(ctx context.Context, tenantID string, sign
 // Run-workflow states of GET /scripts/{id}/versions/{version}/run-workflow.
 const (
 	// runWorkflowPublished: a person published (or approved with a tap) the script
-	// version as it is now, and that person still may: it runs now.
+	// version as it is now, and that record still stands (personRecordStands): it runs
+	// now.
 	runWorkflowPublished = "published"
 	// runWorkflowUnpublished: it does not run now.
 	runWorkflowUnpublished = "unpublished"
@@ -923,7 +925,7 @@ func scriptRunErrorAnswer(err error) (int, string, string) {
 
 // handleGetScriptRunWorkflow handles GET /api/v1/scripts/{id}/versions/{version}/run-workflow:
 // whether the script version runs now in the tenant the request acts in (published: a
-// person published or approved it with a tap and still may; unpublished: not), with
+// person published or approved it with a tap and that record still stands; unpublished: not), with
 // the id, version and content hash of its one-step workflow.
 func (s *Server) handleGetScriptRunWorkflow(w http.ResponseWriter, r *http.Request) {
 	s.mu.RLock()

@@ -388,10 +388,13 @@ func TestEvaluateWorkflow_FailsClosed(t *testing.T) {
 		assert.Equal(t, ContentDecisionDenied, d.State)
 	})
 
-	t.Run("publication revoked with the signer", func(t *testing.T) {
+	t.Run("publication revoked with what the signer set up", func(t *testing.T) {
 		env.setWFMode(ApprovalModeComment)
 		require.Equal(t, ContentDecisionApproved, env.evalWF(wfOwner, published, wfOwner).State)
 		env.f.mutateAccount(t, func(a *account) { a.Disabled = true })
+		require.Equal(t, ContentDecisionApproved, env.evalWF(wfOwner, published, wfOwner).State,
+			"the signer being disabled leaves the publication verifying")
+		revokeSetUpOf(t, env.f.server, env.f.username)
 		assert.Equal(t, ContentDecisionDenied, env.evalWF(wfOwner, published, wfOwner).State)
 	})
 }

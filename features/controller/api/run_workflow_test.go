@@ -463,31 +463,33 @@ func TestRunWorkflow_TappedApprovalMakesAReceivedVersionRunnable(t *testing.T) {
 	require.Equal(t, workflow.StatusCompleted, exec.GetStatus(), exec.GetError())
 	assert.Len(t, f.queue.PeekForDevice("rw-dev-a"), 1)
 
-	// The approver loses the permission: the next run is refused.
+	// The approver disabled and without the permission: the approval still stands
+	// (Epic #6490); a revocation of what the approver set up refuses the next run.
 	acct, err := f.srv.getAccount(context.Background(), "rw-approver")
 	require.NoError(t, err)
-	acct.Permissions = nil
+	acct.Permissions, acct.Disabled = nil, true
 	require.NoError(t, f.srv.persistAccount(context.Background(), acct, "test-mutator"))
 	f.srv.cacheAccount(acct)
+	exec = f.finished(t, f.execute(t, f.tech, "1.1.0", rwInputs("all")))
+	require.Equal(t, workflow.StatusCompleted, exec.GetStatus(), exec.GetError())
+	depth := f.queue.GetTotalQueueDepth()
+	revokeSetUpOf(t, f.srv, "rw-approver")
 	assert.Equal(t, http.StatusConflict, f.execute(t, f.tech, "1.1.0", rwInputs("all")).Code)
+	assert.Equal(t, runWorkflowUnpublished, f.state(t, "1.1.0").State)
+	assert.Equal(t, depth, f.queue.GetTotalQueueDepth())
 }
 
-// 4. The publisher disabled, or no longer holding script:publish, stops the next run.
-func TestRunWorkflow_PublisherDisabledOrWithoutThePermissionStopsTheNextRun(t *testing.T) {
+// 4. The publisher disabled, or no longer holding script:publish, leaves the version
+// runnable (Epic #6490: the person's account state is not read); a revocation of what
+// the publisher set up stops the next run.
+func TestRunWorkflow_PublisherAccessChangeKeepsTheVersionRunnableUntilRevoked(t *testing.T) {
 	f := newRunWorkflowFixture(t)
 	vw := mustBuild(t, f.libraryVersion(t, publishTenant, "1.0.0"))
 	_, err := f.srv.VerifyScriptRunWorkflow(context.Background(), publishTenant, vw)
 	require.NoError(t, err)
 
-	f.f.mutateAccount(t, func(a *account) { a.Disabled = true })
-	rec := f.execute(t, f.tech, "1.0.0", rwInputs("all"))
-	assert.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
-	assert.Equal(t, "VERSION_NOT_PUBLISHED", rwCode(t, rec))
-	_, err = f.srv.VerifyScriptRunWorkflow(context.Background(), publishTenant, vw)
-	require.ErrorIs(t, err, errScriptRunUnpublished, "the engine's verifier re-checks the publisher too")
-
 	f.f.mutateAccount(t, func(a *account) {
-		a.Disabled = false
+		a.Disabled = true
 		perms := a.Permissions[:0]
 		for _, p := range a.Permissions {
 			if p != "script:publish" {
@@ -496,14 +498,21 @@ func TestRunWorkflow_PublisherDisabledOrWithoutThePermissionStopsTheNextRun(t *t
 		}
 		a.Permissions = perms
 	})
-	rec = f.execute(t, f.tech, "1.0.0", rwInputs("all"))
-	assert.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
-	assert.Equal(t, runWorkflowUnpublished, f.state(t, "1.0.0").State)
-	f.assertNothingStarted(t)
-
-	f.f.mutateAccount(t, func(a *account) { a.Permissions = append(a.Permissions, "script:publish") })
 	exec := f.finished(t, f.execute(t, f.tech, "1.0.0", rwInputs("all")))
 	assert.Equal(t, workflow.StatusCompleted, exec.GetStatus(), exec.GetError())
+	assert.Equal(t, runWorkflowPublished, f.state(t, "1.0.0").State)
+	_, err = f.srv.VerifyScriptRunWorkflow(context.Background(), publishTenant, vw)
+	require.NoError(t, err)
+	depth := f.queue.GetTotalQueueDepth()
+
+	revokeSetUpOf(t, f.srv, f.f.username)
+	rec := f.execute(t, f.tech, "1.0.0", rwInputs("all"))
+	assert.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+	assert.Equal(t, "VERSION_NOT_PUBLISHED", rwCode(t, rec))
+	assert.Equal(t, runWorkflowUnpublished, f.state(t, "1.0.0").State)
+	_, err = f.srv.VerifyScriptRunWorkflow(context.Background(), publishTenant, vw)
+	require.ErrorIs(t, err, errScriptRunUnpublished, "the engine's verifier applies the revocation too")
+	assert.Equal(t, depth, f.queue.GetTotalQueueDepth())
 }
 
 // 5. A script version changed under the same id and version (a forged store write with
@@ -873,12 +882,11 @@ func TestRunWorkflow_ExecuteRefusesAnotherContentHash(t *testing.T) {
 	require.Equal(t, workflow.StatusCompleted, exec.GetStatus(), exec.GetError())
 }
 
-// A root-scoped publisher is checked with the breadth a request of its own would get
-// (accountPrincipalBreadth, hasPermission): a root-scope account holds every
-// permission, so its publish holds while it keeps root scope; flagged as a root agent
-// it holds nothing here, and demoted to a tenant-scoped account it holds script:publish
-// only while the permission is on its account.
-func TestRunWorkflow_RootScopedPublisherIsCheckedAsARequestOfItsOwn(t *testing.T) {
+// A publisher's account state is not read (Epic #6490): a root-scoped publisher flagged
+// as a root agent, demoted to a tenant-scoped account without script:publish, or
+// disabled keeps its publish standing. Deleting the account ends it
+// (TestManualRunAndTriggerFire_DeletedPublisherRefusesThePublication).
+func TestRunWorkflow_PublisherAccountStateIsNotRead(t *testing.T) {
 	f := newRunWorkflowFixture(t)
 	ctx := context.Background()
 	rec := postAccount(t, f.srv, testAdminPrincipal(), AccountRequest{Username: "rw-root-publisher", RootScope: true})
@@ -903,18 +911,16 @@ func TestRunWorkflow_RootScopedPublisherIsCheckedAsARequestOfItsOwn(t *testing.T
 		f.srv.cacheAccount(acct)
 	}
 
-	assert.True(t, published(), "a root-scope account holds every permission, as on a request of its own")
+	assert.True(t, published())
 	mutate(func(a *account) { a.AllowSoftwareAuthenticator = true })
-	assert.False(t, published(), "a root agent account holds nothing here")
+	assert.True(t, published(), "flagged as a root agent")
 	mutate(func(a *account) {
 		a.AllowSoftwareAuthenticator = false
 		a.RootScope, a.TenantID, a.Permissions = false, testRootTenantID, []string{"script:admin"}
 	})
-	assert.False(t, published(), "demoted to a tenant-scoped account without script:publish")
-	mutate(func(a *account) { a.Permissions = append(a.Permissions, "script:publish") })
-	assert.True(t, published())
+	assert.True(t, published(), "demoted to a tenant-scoped account without script:publish")
 	mutate(func(a *account) { a.Disabled = true })
-	assert.False(t, published())
+	assert.True(t, published(), "disabled")
 }
 
 // assertStoredCopyUnreadable checks the readers that resolve a workflow by name in the

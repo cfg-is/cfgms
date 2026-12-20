@@ -622,7 +622,7 @@ function AccountRow({
             className="wf-btn-sm-secondary"
             onClick={onRevokeSetUp}
             data-testid="account-revoke-set-up-btn"
-            title="Revoke the schedules and triggers this person set up"
+            title="Revoke the schedules, triggers and workflow publications this person set up"
           >
             Revoke what this person set up
           </button>{' '}
@@ -1032,6 +1032,8 @@ export default function AccountsView() {
   const [expandedAccountId, setExpandedAccountId] = useState<string | null>(null)
   const [deletingAccount, setDeletingAccount] = useState<WebAccountInfo | null>(null)
   const [deleteError, setDeleteError] = useState<string | null>(null)
+  /** error.details.publications_revoked of a failed delete, when it says. */
+  const [deletePublicationsRevoked, setDeletePublicationsRevoked] = useState<boolean | undefined>(undefined)
   const [deleting, setDeleting] = useState(false)
   // Issue #2974: enrollment link shown once after create or credential reset.
   const [enrollmentLink, setEnrollmentLink] = useState<{ username: string; token: string } | null>(null)
@@ -1149,6 +1151,7 @@ export default function AccountsView() {
     const username = deletingAccount.username
     setDeleting(true)
     setDeleteError(null)
+    setDeletePublicationsRevoked(undefined)
     setDeletingAccount(null)
     const alsoRevokeSetUp = deleteRevokeSetUp
     try {
@@ -1159,6 +1162,7 @@ export default function AccountsView() {
       setDeleteError(
         cause instanceof Error && cause.message ? cause.message : 'Delete failed',
       )
+      if (cause instanceof AccountRequestError) setDeletePublicationsRevoked(cause.publicationsRevoked)
     } finally {
       setDeleting(false)
     }
@@ -1431,6 +1435,13 @@ export default function AccountsView() {
           {deleteError && (
             <div className="wf-form-error" style={{ padding: '8px 14px' }} data-testid="delete-error">
               {deleteError}
+              {deletePublicationsRevoked !== undefined && (
+                <small style={{ display: 'block' }} data-testid="delete-error-publications">
+                  {deletePublicationsRevoked
+                    ? 'The workflow versions this person published were revoked before the delete stopped.'
+                    : 'The workflow versions this person published were not revoked.'}
+                </small>
+              )}
             </div>
           )}
 
@@ -1543,6 +1554,7 @@ export default function AccountsView() {
               checked={deleteRevokeSetUp}
               onChange={setDeleteRevokeSetUp}
               disabled={deleting}
+              forDelete
             />
             <div className="wf-modal-actions">
               <button
@@ -1700,8 +1712,9 @@ export default function AccountsView() {
           <div className="wf-modal">
             <h3 id="revoke-set-up-title">Revoke what this person set up?</h3>
             <p>
-              This revokes every schedule and trigger <b>{revokeSetUpAccount.username}</b> owns. The
-              account is not changed. A person must claim a revoked trigger to resume it.
+              This revokes every schedule and trigger <b>{revokeSetUpAccount.username}</b> owns and every
+              workflow version they published. The account is not changed. A person must claim a revoked
+              trigger to resume it, and publish a revoked workflow version again before it runs.
             </p>
             <SetUpList username={revokeSetUpAccount.username} />
             {revokeSetUpError !== null && (

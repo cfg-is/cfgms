@@ -772,6 +772,12 @@ func buildAccountSecretRequest(acct *account, createdBy string) *secretsif.Secre
 // details is optional extra context (delivery_method, etc.); the raw token is
 // NEVER a key or value here (Issue #2974 audit requirement).
 func (s *Server) emitAccountAudit(ctx context.Context, action, tenantID, actingPrincipalID, username string, details map[string]interface{}) {
+	s.emitAccountAuditResult(ctx, action, tenantID, actingPrincipalID, username, business.AuditResultSuccess, details)
+}
+
+// emitAccountAuditResult is emitAccountAudit with the event's result given, for an
+// account action that can be left partly done (a revocation of what a person set up).
+func (s *Server) emitAccountAuditResult(ctx context.Context, action, tenantID, actingPrincipalID, username string, result business.AuditResult, details map[string]interface{}) {
 	if s.auditManager == nil {
 		return
 	}
@@ -784,7 +790,7 @@ func (s *Server) emitAccountAudit(ctx context.Context, action, tenantID, actingP
 		Action(action).
 		User(actingPrincipalID, business.AuditUserTypeHuman).
 		Resource("account", logging.SanitizeLogValue(username), "").
-		Result(business.AuditResultSuccess).
+		Result(result).
 		Severity(business.AuditSeverityHigh)
 	if len(details) > 0 {
 		b = b.Details(details)
@@ -2127,7 +2133,11 @@ func (s *Server) emitAccountUpdateAudits(ctx context.Context, actingPrincipalID 
 }
 
 // handleDeleteAccount handles DELETE /api/v1/accounts/{username} (Tier-3).
-// It executes the offboarding cascade: disable → revoke certs → revoke sessions → delete.
+// It executes the offboarding cascade: disable → (with ?revoke_set_up=true) store the
+// person's set-up revocation record → revoke certs → revoke sessions → write the
+// deleted-account record and delete → (with the revoke choice) revoke the person's
+// triggers. A set-up revocation record that cannot be stored stops the cascade
+// (SET_UP_REVOCATION_FAILED) before any revocation step, leaving the account disabled.
 //
 // Ordering is the safety property (Issue #3581): the account is disabled before any
 // revocation attempt so that a bound certificate or live session is rejected by the
@@ -2173,50 +2183,27 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 	// concurrent cert bind, credential revocation or permission change moves the version, the
 	// swap loses, and the handler reloads and retries on the fresh record rather than
 	// reverting that change. Step 2 revokes the bindings of the record actually written.
-	const maxDisableAttempts = 3
-	var disabled account
-	disableCommitted := false
-	for attempt := 0; attempt < maxDisableAttempts; attempt++ {
-		if attempt > 0 {
-			var err error
-			acct, err = s.loadAccountFromStore(r.Context(), username, accountStorageTenant(acct.TenantID))
-			if err != nil {
-				s.logger.Error("Failed to reload account before offboarding",
-					"username", logging.SanitizeLogValue(username),
-					"error", logging.SanitizeLogValue(err.Error()))
-				s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to look up account", "STORE_ERROR")
-				return
-			}
-			if acct == nil {
-				s.writeErrorResponse(w, http.StatusNotFound, "Account not found", "ACCOUNT_NOT_FOUND")
-				return
-			}
-		}
-		disabled = *acct
-		disabled.Disabled = true
-		newVersion, swapped, persistErr := s.persistAccountCAS(r.Context(), &disabled, actingPrincipalID)
-		if persistErr != nil {
-			s.logger.Error("Failed to disable account before offboarding",
-				"username", logging.SanitizeLogValue(username),
-				"error", logging.SanitizeLogValue(persistErr.Error()))
-			s.writeErrorResponse(w, http.StatusInternalServerError,
-				"Failed to disable account before offboarding", "STORE_ERROR")
-			return
-		}
-		if swapped {
-			disabled.Version = newVersion
-			disableCommitted = true
-			break
-		}
-	}
-	if !disableCommitted {
-		// Nothing cached; no revocation or delete runs on a record we did not disable.
-		s.writeErrorResponse(w, http.StatusConflict,
-			"Account was concurrently modified; retry", "ACCOUNT_MODIFIED")
+	acct, ok = s.disableForOffboarding(w, r, username, acct, actingPrincipalID)
+	if !ok {
 		return
 	}
-	s.cacheAccount(&disabled)
-	acct = &disabled
+
+	// With the revoke choice, the person's set-up revocation record is stored now, right
+	// after the disable: a later step failing leaves the account undeleted and its
+	// triggers running, but the person's publications revoked. Every error from here says
+	// so (offboardingError). When it cannot be stored the delete stops: the revocation the
+	// administrator asked for would be incomplete, and the standalone route cannot reach a
+	// deleted account to complete it.
+	setUpRev := s.storeSetUpRevocationIf(r.Context(), revokeSetUpRequested(r), acct.ID, actingPrincipalID)
+	fail := func(status int, message, code string) {
+		s.offboardingError(w, r, acct, username, actingPrincipalID, setUpRev, status, message, code)
+	}
+	if setUpRev.recordFailed() {
+		fail(http.StatusInternalServerError,
+			"The revocation of what the person set up could not be stored; the account is disabled but not deleted — retry to complete",
+			"SET_UP_REVOCATION_FAILED")
+		return
+	}
 
 	// Step 2: revoke every bound certificate (best effort per serial — try all even
 	// when one fails, then stop before delete if any revocation could not be completed).
@@ -2226,34 +2213,31 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 			"username", logging.SanitizeLogValue(username),
 			"certs_revoked", certsRevoked,
 			"binding_count", len(acct.CertBindings))
-		s.writeErrorResponse(w, http.StatusInternalServerError,
+		fail(http.StatusInternalServerError,
 			"One or more certificate revocations failed; account is disabled but not deleted",
 			"CERT_REVOKE_FAILED")
 		return
 	}
 
-	// Step 3: revoke all CLI Bearer sessions (cluster-safe via RevokeAllForPrincipal).
-	cliSessionsRevoked, ok := s.revokeOffboardedCLISessions(w, r, acct)
-	if !ok {
-		return
-	}
-
-	// Step 4: revoke all web sessions (cluster-safe via retrofitted revokeSessionsForPrincipal).
-	// Abort before delete on failure — same escalation risk as step 3.
-	webSessionsRevoked, webRevokeErr := s.revokeSessionsForPrincipal(r.Context(), acct.ID)
-	if webRevokeErr != nil {
-		s.logger.Error("Failed to revoke web sessions during account offboarding; account is disabled but not deleted — retry to complete",
-			"username", logging.SanitizeLogValue(username),
-			"error", logging.SanitizeLogValue(webRevokeErr.Error()))
-		s.writeErrorResponse(w, http.StatusInternalServerError,
+	// Steps 3–4: revoke all CLI Bearer and web sessions (cluster-safe). Abort before delete
+	// on failure: a surviving session for a deleted account would resolve to acct==nil in
+	// the CLI Bearer middleware, yielding ImplicitAdmin=true.
+	cliSessionsRevoked, webSessionsRevoked, sessionsOK := s.revokeOffboardedSessions(r.Context(), username, acct.ID)
+	if !sessionsOK {
+		fail(http.StatusInternalServerError,
 			"One or more session revocations failed; account is disabled but not deleted",
 			"SESSION_REVOKE_FAILED")
 		return
 	}
 
 	// Step 5: record the deleted account, then delete the account record. Reached only
-	// when all revocations succeeded.
-	if !s.removeOffboardedAccount(w, r, acct, actingPrincipalID) {
+	// when all revocations succeeded. When it fails the account record stays (disabled),
+	// so the account is not deleted: the deleted-owner rule does not apply to what it set
+	// up. Say so rather than answer deleted, and revoke no trigger; a retry completes the
+	// delete.
+	if !s.removeOffboardedAccount(r.Context(), acct, actingPrincipalID) {
+		fail(http.StatusInternalServerError,
+			"The account could not be deleted; it is disabled — retry to complete", "ACCOUNT_DELETE_FAILED")
 		return
 	}
 
@@ -2263,9 +2247,10 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 			"cli_sessions_revoked": cliSessionsRevoked,
 			"web_sessions_revoked": webSessionsRevoked,
 		})
-	// Only after the account record was deleted: what the person set up keeps running
-	// unless the administrator also asked to revoke it.
-	setUpRev := s.revokeSetUpIf(r.Context(), revokeSetUpRequested(r), acct.ID, actingPrincipalID, "DELETE /api/v1/accounts/{username}")
+	// Only after the account record was deleted: the triggers and schedules the person set
+	// up keep running unless the administrator also asked to revoke them (the record was
+	// stored after the disable).
+	s.revokeOwnedSetUp(r.Context(), &setUpRev, acct.ID, actingPrincipalID, "DELETE /api/v1/accounts/{username}")
 	s.emitAccountAudit(r.Context(), "account.deleted", acct.TenantID, actingPrincipalID, username, setUpRev.auditDetails(nil))
 	s.logger.Info("Web admin account offboarded and deleted",
 		"username", logging.SanitizeLogValue(username),
@@ -2283,53 +2268,131 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 	}{Username: username, Deleted: true, SetUpRevocation: setUpRev})
 }
 
-// revokeOffboardedCLISessions is step 3 of the offboarding cascade: it revokes every CLI
-// Bearer session of acct (cluster-safe via RevokeAllForPrincipal) and returns how many.
-// On failure it answers 500 SESSION_REVOKE_FAILED and returns false, and the delete
-// stops: a surviving session for a deleted account would resolve to acct==nil in the
-// CLI Bearer middleware, yielding ImplicitAdmin=true.
-func (s *Server) revokeOffboardedCLISessions(w http.ResponseWriter, r *http.Request, acct *account) (int, bool) {
-	if s.sessionManager == nil {
-		return 0, true
+// disableForOffboarding is step 1 of handleDeleteAccount: it stores acct disabled with a
+// compare-and-swap keyed on the version read, reloading and retrying on a lost swap, then
+// caches the disabled record and returns it. It writes the response and returns false
+// when the account cannot be disabled (store error, gone, or modified on every attempt).
+func (s *Server) disableForOffboarding(w http.ResponseWriter, r *http.Request, username string, acct *account, actingPrincipalID string) (*account, bool) {
+	const maxDisableAttempts = 3
+	var disabled account
+	disableCommitted := false
+	for attempt := 0; attempt < maxDisableAttempts; attempt++ {
+		if attempt > 0 {
+			var err error
+			acct, err = s.loadAccountFromStore(r.Context(), username, accountStorageTenant(acct.TenantID))
+			if err != nil {
+				s.logger.Error("Failed to reload account before offboarding",
+					"username", logging.SanitizeLogValue(username),
+					"error", logging.SanitizeLogValue(err.Error()))
+				s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to look up account", "STORE_ERROR")
+				return nil, false
+			}
+			if acct == nil {
+				s.writeErrorResponse(w, http.StatusNotFound, "Account not found", "ACCOUNT_NOT_FOUND")
+				return nil, false
+			}
+		}
+		disabled = *acct
+		disabled.Disabled = true
+		newVersion, swapped, persistErr := s.persistAccountCAS(r.Context(), &disabled, actingPrincipalID)
+		if persistErr != nil {
+			s.logger.Error("Failed to disable account before offboarding",
+				"username", logging.SanitizeLogValue(username),
+				"error", logging.SanitizeLogValue(persistErr.Error()))
+			s.writeErrorResponse(w, http.StatusInternalServerError,
+				"Failed to disable account before offboarding", "STORE_ERROR")
+			return nil, false
+		}
+		if swapped {
+			disabled.Version = newVersion
+			disableCommitted = true
+			break
+		}
 	}
-	revoked, err := s.sessionManager.RevokeAllForPrincipal(r.Context(), acct.ID)
-	if err != nil {
-		s.logger.Error("Failed to revoke CLI sessions during account offboarding; account is disabled but not deleted — retry to complete",
-			"username", logging.SanitizeLogValue(acct.Username),
-			"error", logging.SanitizeLogValue(err.Error()))
-		s.writeErrorResponse(w, http.StatusInternalServerError,
-			"One or more session revocations failed; account is disabled but not deleted",
-			"SESSION_REVOKE_FAILED")
-		return 0, false
+	if !disableCommitted {
+		// Nothing cached; no revocation or delete runs on a record we did not disable.
+		s.writeErrorResponse(w, http.StatusConflict,
+			"Account was concurrently modified; retry", "ACCOUNT_MODIFIED")
+		return nil, false
 	}
-	return revoked, true
+	s.cacheAccount(&disabled)
+	return &disabled, true
+}
+
+// offboardingError answers a DELETE /accounts/{username} that failed after the account
+// was disabled. With the revoke choice the error carries the set-up revocation's outcome
+// in its details (publications_revoked: whether the person's set-up revocation record
+// was stored; revoke_incomplete: always, since no trigger was revoked), and the
+// revocation is audited as account.set_up_revoked; the triggers keep running until a
+// retry completes the delete.
+func (s *Server) offboardingError(w http.ResponseWriter, r *http.Request, acct *account, username, by string, rev SetUpRevocation, status int, message, code string) {
+	if !rev.requested {
+		s.writeErrorResponse(w, status, message, code)
+		return
+	}
+	rev.RevokeIncomplete = true
+	s.emitAccountAuditResult(r.Context(), "account.set_up_revoked", acct.TenantID, by, username, rev.auditResult(), rev.auditDetails(nil))
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	s.encodeJSONBody(w, ErrorResponse{
+		Error: &APIError{Code: code, Message: message, Details: map[string]interface{}{
+			"publications_revoked": rev.PublicationsRevoked,
+			"revoke_incomplete":    true,
+		}},
+		Timestamp: time.Now().UTC(),
+	}, "error")
+}
+
+// revokeOffboardedSessions is steps 3–4 of the offboarding cascade: it revokes every CLI
+// Bearer session (cluster-safe via RevokeAllForPrincipal) and then every web session
+// (cluster-safe via revokeSessionsForPrincipal) of accountID, and returns how many of each
+// were revoked and false when either step failed (the failure is logged).
+func (s *Server) revokeOffboardedSessions(ctx context.Context, username, accountID string) (int, int, bool) {
+	cliSessionsRevoked := 0
+	if s.sessionManager != nil {
+		revoked, revokeErr := s.sessionManager.RevokeAllForPrincipal(ctx, accountID)
+		if revokeErr != nil {
+			s.logger.Error("Failed to revoke CLI sessions during account offboarding; account is disabled but not deleted — retry to complete",
+				"username", logging.SanitizeLogValue(username),
+				"error", logging.SanitizeLogValue(revokeErr.Error()))
+			return 0, 0, false
+		}
+		cliSessionsRevoked = revoked
+	}
+	webSessionsRevoked, webRevokeErr := s.revokeSessionsForPrincipal(ctx, accountID)
+	if webRevokeErr != nil {
+		s.logger.Error("Failed to revoke web sessions during account offboarding; account is disabled but not deleted — retry to complete",
+			"username", logging.SanitizeLogValue(username),
+			"error", logging.SanitizeLogValue(webRevokeErr.Error()))
+		return cliSessionsRevoked, 0, false
+	}
+	return cliSessionsRevoked, webSessionsRevoked, true
 }
 
 // removeOffboardedAccount is step 5 of the offboarding cascade: it writes the
 // deleted-account record (persistDeletedAccount), then removes the account record. The
 // deleted-account record is written first so no reader ever sees the account gone
 // without it (the fire-time trigger check decides a deleted owner on it). When either
-// write fails it answers 500 ACCOUNT_DELETE_FAILED and returns false: the account record
-// stays (disabled), so the account is not deleted and nothing it set up is revoked; a
-// retry completes the delete. A deleted-account record left by a failed removal is
-// harmless: the live account record wins on every read.
-func (s *Server) removeOffboardedAccount(w http.ResponseWriter, r *http.Request, acct *account, actingPrincipalID string) bool {
+// write fails it logs the failure and returns false (the caller answers 500
+// ACCOUNT_DELETE_FAILED): the account record stays (disabled), so the account is not
+// deleted and no trigger it set up is revoked; a retry completes the delete. A
+// deleted-account record left by a failed removal is harmless: the live account record
+// wins on every read.
+func (s *Server) removeOffboardedAccount(ctx context.Context, acct *account, actingPrincipalID string) bool {
 	fail := func(msg string, err error) bool {
 		s.logger.Error(msg,
 			"username", logging.SanitizeLogValue(acct.Username),
 			"error", logging.SanitizeLogValue(err.Error()))
-		s.writeErrorResponse(w, http.StatusInternalServerError,
-			"The account could not be deleted; it is disabled — retry to complete", "ACCOUNT_DELETE_FAILED")
 		return false
 	}
-	if err := s.persistDeletedAccount(r.Context(), acct, actingPrincipalID); err != nil {
+	if err := s.persistDeletedAccount(ctx, acct, actingPrincipalID); err != nil {
 		return fail("Failed to record the deleted account; account is disabled but not deleted — retry to complete", err)
 	}
 	s.mu.Lock()
 	delete(s.accounts, acct.Username)
 	s.mu.Unlock()
 	storeKey := fmt.Sprintf("%s/%s", accountStorageTenant(acct.TenantID), accountStoreKey(acct.Username))
-	if err := s.secretStore.DeleteSecret(r.Context(), storeKey); err != nil {
+	if err := s.secretStore.DeleteSecret(ctx, storeKey); err != nil {
 		return fail("Failed to delete account from secret store; account is disabled but not deleted — retry to complete", err)
 	}
 	return true
@@ -2395,17 +2458,21 @@ const revokeSetUpTimeout = 2 * time.Minute
 
 // SetUpRevocation is the revoke-set-up part of a route's response. RevokedSetUp lists
 // the triggers this request revoked, RevokeFailed the ones it could not revoke, both
-// only in tenants the caller may see; RevokeIncomplete is true when anything was not
-// revoked (a trigger failed, a stored trigger could not be read, or the owner's triggers
-// could not be listed). A trigger that was already revoked, was claimed by someone else
-// or is gone is in neither list. The unexported fields are the totals over every tenant,
-// for the audit only.
+// only in tenants the caller may see; PublicationsRevoked is true when the person's
+// set-up revocation record was stored, which revokes every workflow publication they
+// signed before it; RevokeIncomplete is true when anything was not revoked (the record
+// could not be stored, a trigger failed, a stored trigger could not be read, or the
+// owner's triggers could not be listed). A trigger that was already revoked, was claimed
+// by someone else or is gone is in neither list. The unexported fields are the totals
+// over every tenant and the revocation time, for the audit only.
 type SetUpRevocation struct {
-	RevokedSetUp     []string `json:"revoked_set_up"`
-	RevokeFailed     []string `json:"revoke_failed,omitempty"`
-	RevokeIncomplete bool     `json:"revoke_incomplete,omitempty"`
+	RevokedSetUp        []string `json:"revoked_set_up"`
+	RevokeFailed        []string `json:"revoke_failed,omitempty"`
+	PublicationsRevoked bool     `json:"publications_revoked"`
+	RevokeIncomplete    bool     `json:"revoke_incomplete,omitempty"`
 
 	requested  bool
+	revokedAt  time.Time
 	notListed  bool
 	revoked    int
 	failed     int
@@ -2442,16 +2509,54 @@ func (s *Server) ownerSetUp() trigger.OwnerSetUp {
 // revokeSetUpIf revokes what ownerID set up when requested, for by, the acting
 // administrator, and returns the response part; an empty revocation when not requested.
 // route names the request for the caller-scope check of the listed triggers.
+//
+// It stores the person's set-up revocation record first (storeSetUpRevocation), which
+// revokes every workflow publication they signed before it, then revokes the triggers
+// and schedules they own (revokeOwnedSetUp). A record that could not be stored leaves
+// the revocation incomplete; the triggers are still revoked.
 func (s *Server) revokeSetUpIf(ctx context.Context, requested bool, ownerID, by, route string) SetUpRevocation {
-	out := SetUpRevocation{RevokedSetUp: []string{}, requested: requested}
+	out := s.storeSetUpRevocationIf(ctx, requested, ownerID, by)
+	s.revokeOwnedSetUp(ctx, &out, ownerID, by, route)
+	return out
+}
+
+// storeSetUpRevocationIf is storeSetUpRevocation when requested, and an empty revocation
+// that was not asked for otherwise.
+func (s *Server) storeSetUpRevocationIf(ctx context.Context, requested bool, ownerID, by string) SetUpRevocation {
 	if !requested {
+		return SetUpRevocation{RevokedSetUp: []string{}}
+	}
+	return s.storeSetUpRevocation(ctx, ownerID, by)
+}
+
+// storeSetUpRevocation stores ownerID's set-up revocation record for by, the acting
+// administrator, and returns a requested revocation carrying its outcome: the stored
+// time and PublicationsRevoked, or RevokeIncomplete when it could not be stored. The
+// triggers are revoked separately (revokeOwnedSetUp), so a route can store the record
+// as early as it must.
+func (s *Server) storeSetUpRevocation(ctx context.Context, ownerID, by string) SetUpRevocation {
+	out := SetUpRevocation{RevokedSetUp: []string{}, requested: true}
+	// A client that goes away must not leave the record unwritten: the write keeps the
+	// request's values but not its cancellation.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), revokeSetUpTimeout)
+	defer cancel()
+	at, err := s.recordSetUpRevocation(ctx, ownerID, by, time.Now())
+	if err != nil {
+		s.logger.Warn("Revoke set-up: the person's set-up revocation record could not be stored",
+			"owner", logging.RedactedID(ownerID), "error", logging.SanitizeLogValue(err.Error()))
+		out.RevokeIncomplete = true
 		return out
 	}
-	setUp := s.ownerSetUp()
-	if setUp == nil {
-		s.logger.Warn("Revoke set-up requested but no trigger manager is wired", "route", logging.SanitizeLogValue(route))
-		out.RevokeIncomplete, out.notListed = true, true
-		return out
+	out.revokedAt, out.PublicationsRevoked = at, true
+	return out
+}
+
+// revokeOwnedSetUp revokes the triggers and schedules ownerID owns, for by, adding the
+// outcome to out, whose set-up revocation record was stored first. It does nothing for a
+// revocation that was not asked for.
+func (s *Server) revokeOwnedSetUp(ctx context.Context, out *SetUpRevocation, ownerID, by, route string) {
+	if !out.requested {
+		return
 	}
 	// A client that goes away mid-loop must not leave a partial, unaudited revocation:
 	// the revocation keeps the request's values but not its cancellation. Each
@@ -2459,6 +2564,12 @@ func (s *Server) revokeSetUpIf(ctx context.Context, requested bool, ownerID, by,
 	// replaces the request's actor.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), revokeSetUpTimeout)
 	defer cancel()
+	setUp := s.ownerSetUp()
+	if setUp == nil {
+		s.logger.Warn("Revoke set-up requested but no trigger manager is wired", "route", logging.SanitizeLogValue(route))
+		out.RevokeIncomplete, out.notListed = true, true
+		return
+	}
 	if by != "" {
 		ctx = context.WithValue(ctx, ctxkeys.UserIDKey, by)
 	}
@@ -2467,13 +2578,27 @@ func (s *Server) revokeSetUpIf(ctx context.Context, requested bool, ownerID, by,
 		s.logger.Warn("Revoke set-up: the owner's triggers could not be listed",
 			"owner", logging.RedactedID(ownerID), "error", logging.SanitizeLogValue(err.Error()))
 		out.RevokeIncomplete, out.notListed = true, true
-		return out
+		return
 	}
 	scope, _ := ctx.Value(ctxkeys.TenantScopeKey).(ctxkeys.TenantScope)
 	for _, r := range results {
 		out.add(r, s.isAuthorizedForTenant(ctx, scope, r.TenantID, route))
 	}
-	return out
+}
+
+// auditResult is the result of an account.set_up_revoked event: success only when the
+// revocation fully happened (the record stored and nothing left unrevoked), else failure.
+func (o SetUpRevocation) auditResult() business.AuditResult {
+	if o.PublicationsRevoked && !o.RevokeIncomplete {
+		return business.AuditResultSuccess
+	}
+	return business.AuditResultFailure
+}
+
+// recordFailed reports whether the revocation was asked for and its set-up revocation
+// record could not be stored.
+func (o SetUpRevocation) recordFailed() bool {
+	return o.requested && !o.PublicationsRevoked
 }
 
 // add records one trigger's outcome, naming it only when visible to the caller. A
@@ -2505,15 +2630,22 @@ func revokeSetUpRequested(r *http.Request) bool {
 }
 
 // auditDetails adds to details (a new map when nil) the administrator's revoke-set-up
-// choice and, when it was asked for, its outcome over every tenant: how many triggers
-// were revoked, failed and could not be read, whether the owner's triggers could not be
-// listed at all, and whether anything was left unrevoked.
+// choice and, when it was asked for, its outcome over every tenant: when it was made
+// (the time stored in the set-up revocation record, when stored), whether that record
+// was stored and
+// so the person's workflow publications revoked, how many triggers were revoked, failed
+// and could not be read, whether the owner's triggers could not be listed at all, and
+// whether anything was left unrevoked.
 func (o SetUpRevocation) auditDetails(details map[string]interface{}) map[string]interface{} {
 	if details == nil {
 		details = map[string]interface{}{}
 	}
 	details["revoke_set_up"] = o.requested
 	if o.requested {
+		if o.PublicationsRevoked {
+			details["set_up_revoked_at"] = o.revokedAt.Format(time.RFC3339Nano)
+		}
+		details["publications_revoked"] = o.PublicationsRevoked
 		details["revoked_count"] = o.revoked
 		details["revoke_failed_count"] = o.failed
 		details["revoke_unreadable_count"] = o.unreadable
@@ -2521,6 +2653,136 @@ func (o SetUpRevocation) auditDetails(details map[string]interface{}) map[string
 		details["revoke_incomplete"] = o.RevokeIncomplete
 	}
 	return details
+}
+
+// The set-up revocation record (Epic #6490) is the one durable record of "an
+// administrator revoked what this person set up", one per account, keyed by account ID:
+// the one per-person revocation record that any check of what a person set up must
+// read. Every revoke-set-up route stores it before it revokes the person's triggers.
+// Every run start checks it through Server.VerifyWorkflowPublication
+// (workflow.VerifyPublication): a workflow publication the person signed before it no
+// longer verifies, at a manual run, a trigger fire and an automation grant run alike.
+//
+// It is stored in the same secret store as accounts but never with them: its own secret
+// type and key prefix, under the system tenant, so no account lookup or listing (each
+// filters on accountSecretType) ever reads it, and it can never log in. It is separate
+// from the account record on purpose: a controller of the previous release rewrites a
+// whole account record and would drop a field it does not know, and it never writes this
+// record. It outlives the account: deleting the account leaves it in place. Its stored
+// time only moves forward (recordSetUpRevocation), and that holds across controller
+// nodes only because the store's compare-and-swap is atomic across the cluster.
+const (
+	// setUpRevocationSecretType is the secret_type metadata of a set-up revocation record.
+	setUpRevocationSecretType = "set-up-revocation"
+	// setUpRevocationKeyPrefix namespaces set-up revocation records: the key is the
+	// prefix and the account ID.
+	setUpRevocationKeyPrefix = "set-up-revocation-"
+	// setUpRevocationAccountKey is the metadata field naming the record's account.
+	setUpRevocationAccountKey = "account_id"
+	// setUpRevocationWriteAttempts bounds the compare-and-swap retries of one write.
+	setUpRevocationWriteAttempts = 5
+)
+
+// setUpRevocationAccountID keeps an account ID usable in a record key: account IDs are
+// UUIDs, and nothing else is written.
+var setUpRevocationAccountID = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
+
+// errSetUpRevocationContended is returned when a record write kept losing its
+// compare-and-swap to concurrent writers.
+var errSetUpRevocationContended = errors.New("set-up revocation record kept changing during the write")
+
+// setUpRevocationRecord reads accountID's set-up revocation record fresh from the
+// durable store by its exact key, (nil, nil) when there is none. Only the store's
+// not-found answer means there is none: any other failure (a record that no longer
+// decrypts included) is an error, never "no record", because a listing would skip such
+// a record silently. A record that is not a set-up revocation of accountID is an error.
+func (s *Server) setUpRevocationRecord(ctx context.Context, accountID string) (*secretsif.Secret, error) {
+	if s.secretStore == nil {
+		return nil, errAccountStoreUnavailable
+	}
+	if !setUpRevocationAccountID.MatchString(accountID) {
+		return nil, errors.New("account id cannot name a set-up revocation record")
+	}
+	key := setUpRevocationKeyPrefix + accountID
+	var rec *secretsif.Secret
+	var err error
+	if a, ok := s.secretStore.(secretsif.TenantSecretAccessor); ok {
+		rec, err = a.GetTenantSecret(ctx, audit.SystemTenantID, key)
+	} else {
+		rec, err = s.secretStore.GetSecret(ctx, keyRecordRef(audit.SystemTenantID, key))
+	}
+	if errors.Is(err, secretsif.ErrSecretNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to read set-up revocation record: %w", err)
+	}
+	if rec == nil || rec.Metadata[secretsif.MetadataKeySecretType] != setUpRevocationSecretType ||
+		rec.Metadata[setUpRevocationAccountKey] != accountID {
+		return nil, errors.New("stored set-up revocation record does not match its key")
+	}
+	return rec, nil
+}
+
+// setUpRevokedAt is when an administrator last revoked what accountID set up, read fresh
+// from the durable store on every call (no cache): found is false when that was never
+// done. A store that is not wired, a failed read or a record whose time does not parse
+// is an error, never "not revoked".
+func (s *Server) setUpRevokedAt(ctx context.Context, accountID string) (time.Time, bool, error) {
+	rec, err := s.setUpRevocationRecord(ctx, accountID)
+	if err != nil || rec == nil {
+		return time.Time{}, false, err
+	}
+	at, err := time.Parse(time.RFC3339Nano, rec.Metadata["revoked_at"])
+	if err != nil {
+		return time.Time{}, false, errors.New("set-up revocation record has no valid revoked_at")
+	}
+	return at.UTC(), true, nil
+}
+
+// recordSetUpRevocation stores that by revoked what accountID set up at at, and returns
+// the time stored. It only moves the stored time forward: an earlier at leaves a later
+// stored revocation (and who made it) in place, and that later time is returned. Each
+// write is a compare-and-swap on the version read, retried on a lost race; a record
+// whose stored time does not parse is replaced, and one that cannot be read is an error.
+func (s *Server) recordSetUpRevocation(ctx context.Context, accountID, by string, at time.Time) (time.Time, error) {
+	at = at.UTC()
+	for attempt := 0; attempt < setUpRevocationWriteAttempts; attempt++ {
+		existing, err := s.setUpRevocationRecord(ctx, accountID)
+		if err != nil {
+			return time.Time{}, err
+		}
+		version, revokedAt, revokedBy := 0, at, by
+		if existing != nil {
+			version = existing.Version
+			if prev, perr := time.Parse(time.RFC3339Nano, existing.Metadata["revoked_at"]); perr == nil && prev.After(at) {
+				revokedAt, revokedBy = prev.UTC(), existing.Metadata["revoked_by"]
+			}
+		}
+		req := &secretsif.SecretRequest{
+			Key:         setUpRevocationKeyPrefix + accountID,
+			Value:       "",
+			TenantID:    audit.SystemTenantID,
+			CreatedBy:   by,
+			Description: "revocation of what a person set up",
+			Tags:        []string{setUpRevocationSecretType},
+			Metadata: map[string]string{
+				secretsif.MetadataKeySecretType: setUpRevocationSecretType,
+				setUpRevocationAccountKey:       accountID,
+				"revoked_at":                    revokedAt.Format(time.RFC3339Nano),
+				"revoked_by":                    revokedBy,
+				"updated_at":                    time.Now().UTC().Format(time.RFC3339Nano),
+			},
+		}
+		_, ok, err := s.secretStore.CompareAndSwapSecret(ctx, keyRecordRef(audit.SystemTenantID, req.Key), version, req)
+		if err != nil {
+			return time.Time{}, fmt.Errorf("failed to store set-up revocation record: %w", err)
+		}
+		if ok {
+			return revokedAt, nil
+		}
+	}
+	return time.Time{}, errSetUpRevocationContended
 }
 
 // handleRevokeAccountSetUp handles POST /api/v1/accounts/{username}/revoke-set-up: it
@@ -2542,7 +2804,7 @@ func (s *Server) handleRevokeAccountSetUp(w http.ResponseWriter, r *http.Request
 		return
 	}
 	rev := s.revokeSetUpIf(r.Context(), true, acct.ID, principal.ID, route)
-	s.emitAccountAudit(r.Context(), "account.set_up_revoked", acct.TenantID, principal.ID, username, rev.auditDetails(nil))
+	s.emitAccountAuditResult(r.Context(), "account.set_up_revoked", acct.TenantID, principal.ID, username, rev.auditResult(), rev.auditDetails(nil))
 	s.writeSuccessResponse(w, struct {
 		Username string `json:"username"`
 		SetUpRevocation

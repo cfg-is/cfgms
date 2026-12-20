@@ -433,10 +433,11 @@ func TestAccountSetUp_RoutesAreServed(t *testing.T) {
 	assert.NotEqual(t, http.StatusUnauthorized, serve(http.MethodGet, "/api/v1/accounts/someone/no-such-route"))
 }
 
-// TestAccountSetUp_DeleteStoreFailureRevokesNothing: when the durable delete fails the
-// account is not deleted, so the request answers 500 ACCOUNT_DELETE_FAILED, not
-// deleted, and revokes nothing.
-func TestAccountSetUp_DeleteStoreFailureRevokesNothing(t *testing.T) {
+// TestAccountSetUp_DeleteStoreFailureRevokesNoTrigger: when the durable delete fails
+// the account is not deleted, so the request answers 500 ACCOUNT_DELETE_FAILED, not
+// deleted, and revokes no trigger (the person's set-up revocation record, stored after
+// the disable, is covered by TestDeleteAccount_RevokeSetUpStoresTheRecordBeforeAnEarlyFailure).
+func TestAccountSetUp_DeleteStoreFailureRevokesNoTrigger(t *testing.T) {
 	f := newSetUpFixture(t)
 	f.server.secretStore = &errDeleteSecretStore{SecretStore: f.server.secretStore}
 	rec := accountCall(t, f.server.handleDeleteAccount, http.MethodDelete, "/api/v1/accounts/ts-alice?revoke_set_up=true", nil,
