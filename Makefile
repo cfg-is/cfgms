@@ -2778,8 +2778,8 @@ test-integration-cleanup:
 	@echo "================================================"
 	@if [ -f .env.test ]; then set -a; . ./.env.test; set +a; fi; \
 	export CFGMS_SECRETS_KEY_FILE="$${CFGMS_SECRETS_KEY_FILE:-/dev/null}"; \
-	docker compose -f docker-compose.test.yml $(COMPOSE_TEST_PODMAN_FILE) -f docker-compose.test.override.yml down -v --remove-orphans 2>/dev/null || \
-	docker compose -f docker-compose.test.yml $(COMPOSE_TEST_PODMAN_FILE) down -v --remove-orphans
+	docker compose -f docker-compose.test.yml $(COMPOSE_TEST_PODMAN_FILE) -f docker-compose.test.override.yml --profile database --profile timescale down -v --remove-orphans 2>/dev/null || \
+	docker compose -f docker-compose.test.yml $(COMPOSE_TEST_PODMAN_FILE) --profile database --profile timescale down -v --remove-orphans
 	@echo "🔐 Removing generated credentials..."
 	@rm -f .env.test docker-compose.test.override.yml
 	@echo "✅ Docker test environment and credentials cleaned up"
@@ -3050,7 +3050,10 @@ test-transport-setup:
 test-transport-cleanup:
 	@echo ""
 	@echo "🧹 Cleaning up transport Docker environment..."
-	@docker compose -f docker-compose.test.yml $(COMPOSE_TEST_PODMAN_FILE) --profile ha down --remove-orphans -v 2>/dev/null || true
+	@# CFGMS_SECRETS_KEY_FILE defaults for `down`: see the comment above test-integration-cleanup.
+	@if [ -f .env.test ]; then set -a; . ./.env.test; set +a; fi; \
+	export CFGMS_SECRETS_KEY_FILE="$${CFGMS_SECRETS_KEY_FILE:-/dev/null}"; \
+	docker compose -f docker-compose.test.yml $(COMPOSE_TEST_PODMAN_FILE) --profile ha down --remove-orphans -v || true
 	@echo "✅ Transport environment cleaned up"
 
 # Local E2E validation - runs full integration + E2E tests with Docker infrastructure
@@ -3308,6 +3311,8 @@ test-e2e-compat:
 # "controller_integration postgres fleet compat") limits which suites run;
 # CFGMS_TEST_CONTAINER_ENGINE=podman runs them under rootless podman. The compat
 # suite needs the support floor tag in the clone (git fetch --tags).
+# Host prerequisites: make, git, go, the docker CLI with the compose plugin (also
+# under podman), and psql + jq for the postgres suite.
 # Logic and tests: scripts/validator-docker-tier.sh, scripts/validator-docker-tier_test.sh.
 .PHONY: test-validator-docker test-validator-docker-controller-integration test-validator-docker-postgres test-validator-docker-fleet test-validator-docker-compat
 test-validator-docker:  ## Run the four Docker test suites (Docker or rootless podman)
