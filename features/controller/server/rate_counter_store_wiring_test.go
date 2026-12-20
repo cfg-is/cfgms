@@ -41,7 +41,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/cfgis/cfgms/features/controller/config"
-	"github.com/cfgis/cfgms/pkg/cert"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
@@ -55,16 +54,7 @@ func newRateCounterWiringTestConfig(t *testing.T) *config.Config {
 
 	tempDir := t.TempDir()
 	caDir := filepath.Join(tempDir, "ca")
-	_, err := cert.NewManager(&cert.ManagerConfig{
-		StoragePath: tempDir,
-		CAConfig: &cert.CAConfig{
-			Organization: "Rate Counter Wiring Test",
-			Country:      "US",
-			ValidityDays: 3650,
-		},
-		LoadExistingCA: false,
-	})
-	require.NoError(t, err, "failed to create test CA")
+	PreInitControllerForTest(t, tempDir, caDir)
 
 	return &config.Config{
 		ListenAddr: "127.0.0.1:0",
@@ -81,7 +71,7 @@ func newRateCounterWiringTestConfig(t *testing.T) *config.Config {
 			UseCertManager: true,
 			MaxConnections: 10,
 		},
-		Storage: createTestStorageConfig(tempDir, "rate-counter-wiring"),
+		Storage: createTestStorageConfig(t, tempDir, "rate-counter-wiring"),
 	}
 }
 

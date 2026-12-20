@@ -52,10 +52,9 @@ func startCredentialRevocationServer(t *testing.T, checker streamRevocationCheck
 	t.Helper()
 	logger := logging.NewNoopLogger()
 
-	mgr, err := cert.NewManager(&cert.ManagerConfig{
-		StoragePath: t.TempDir(),
-		CAConfig:    &cert.CAConfig{Organization: "Test", Country: "US", ValidityDays: 30},
-	})
+	certRoot := t.TempDir()
+	PreInitControllerForTest(t, certRoot, filepath.Join(certRoot, "ca"))
+	mgr, err := cert.NewManager(&cert.ManagerConfig{StoragePath: certRoot, LoadExistingCA: true})
 	require.NoError(t, err)
 	if checker == nil {
 		checker = mgr

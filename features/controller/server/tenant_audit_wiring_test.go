@@ -30,7 +30,7 @@ func TestServer_TenantManager_AuditWiring_RecordsConfigSourceEvent(t *testing.T)
 		Certificate: &config.CertificateConfig{
 			EnableCertManagement: false,
 		},
-		Storage: createTestStorageConfig(tempDir, "tenant-audit-wiring"),
+		Storage: createTestStorageConfig(t, tempDir, "tenant-audit-wiring"),
 	}
 
 	srv, err := New(cfg, logging.NewNoopLogger())

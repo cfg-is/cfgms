@@ -25,12 +25,17 @@ import (
 
 // Security-focused tests for the controller server
 
-// Helper function to create storage configuration for all tests
-func createTestStorageConfig(tempDir, suffix string) *config.StorageConfig {
+// createTestStorageConfig returns the flatfile + SQLite storage configuration
+// most tests use, with the SQLite file already holding the provider's schema
+// (seedSQLiteSchemaForTest).
+func createTestStorageConfig(t *testing.T, tempDir, suffix string) *config.StorageConfig {
+	t.Helper()
+	sqlitePath := tempDir + "/" + suffix + ".db"
+	seedSQLiteSchemaForTest(t, sqlitePath)
 	return &config.StorageConfig{
 		Provider:     "flatfile",
 		FlatfileRoot: tempDir + "/" + suffix + "-flatfile",
-		SQLitePath:   tempDir + "/" + suffix + ".db",
+		SQLitePath:   sqlitePath,
 	}
 }
 
@@ -62,7 +67,7 @@ func createDockerTestStorageConfig(t *testing.T, provider string) *config.Storag
 			},
 		}
 	default:
-		return createTestStorageConfig(t.TempDir(), provider)
+		return createTestStorageConfig(t, t.TempDir(), provider)
 	}
 }
 
@@ -262,7 +267,7 @@ func TestServer_StorageProviderValidation(t *testing.T) {
 						return
 					default:
 						// Use git or other local providers
-						storageConfig = createTestStorageConfig(tempDir, providerInfo.Name)
+						storageConfig = createTestStorageConfig(t, tempDir, providerInfo.Name)
 					}
 				}
 
@@ -646,7 +651,7 @@ func TestConcurrentStorageConfigs_GetDistinctEntityGraphDirectories(t *testing.T
 	seen := make(map[string]int, numConcurrent)
 	for i := 0; i < numConcurrent; i++ {
 		dir := filepath.Join(tempDir, fmt.Sprintf("concurrent-%d", i))
-		cfg := createTestStorageConfig(dir, "server")
+		cfg := createTestStorageConfig(t, dir, "server")
 
 		// Mirrors server.go:3432 exactly.
 		egDir := filepath.Dir(cfg.SQLitePath)
@@ -719,7 +724,7 @@ func TestServer_ConcurrentSecurity_And_RaceConditions(t *testing.T) {
 					EnableCertManagement: false,
 				},
 				// Epic 6: Storage configuration required for all server creation
-				Storage: createTestStorageConfig(goroutineDirs[index], "server"),
+				Storage: createTestStorageConfig(t, goroutineDirs[index], "server"),
 			}
 			server, err := New(uniqueConfig, logger)
 			if err != nil {
@@ -777,7 +782,7 @@ func TestServer_RBAC_SecurityIntegration(t *testing.T) {
 			EnableCertManagement: false,
 		},
 		// Epic 6: Storage configuration required for server creation
-		Storage: createTestStorageConfig(tempDir, "rbac"),
+		Storage: createTestStorageConfig(t, tempDir, "rbac"),
 	}
 
 	server, err := New(config, logger)
@@ -846,7 +851,7 @@ func TestServer_NetworkSecurity_And_Binding(t *testing.T) {
 					EnableCertManagement: false,
 				},
 				// Epic 6: Storage configuration required for server creation
-				Storage: createTestStorageConfig(tempDir, "network"),
+				Storage: createTestStorageConfig(t, tempDir, "network"),
 			}
 
 			server, err := New(config, logger)
@@ -954,7 +959,7 @@ func TestServer_CertificateSecurityValidation(t *testing.T) {
 			defer func() { _ = os.RemoveAll(storageDir) }()
 
 			cfg := tt.configFunc()
-			cfg.Storage = createTestStorageConfig(storageDir, "cert")
+			cfg.Storage = createTestStorageConfig(t, storageDir, "cert")
 
 			server, err := New(cfg, logger)
 			require.NoError(t, err)
@@ -1001,7 +1006,7 @@ func TestServer_EnvironmentSecurityIsolation(t *testing.T) {
 				Organization: "Server1 Org",
 			},
 		},
-		Storage: createTestStorageConfig(tempDir1, "env1"),
+		Storage: createTestStorageConfig(t, tempDir1, "env1"),
 	}
 
 	config2 := &config.Config{
@@ -1015,7 +1020,7 @@ func TestServer_EnvironmentSecurityIsolation(t *testing.T) {
 				Organization: "Server2 Org",
 			},
 		},
-		Storage: createTestStorageConfig(tempDir2, "env2"),
+		Storage: createTestStorageConfig(t, tempDir2, "env2"),
 	}
 
 	server1, err := New(config1, logger)
@@ -1064,7 +1069,7 @@ func TestServer_DataDirectorySecurity(t *testing.T) {
 			EnableCertManagement: false,
 		},
 		// Epic 6: Storage configuration required for server creation
-		Storage: createTestStorageConfig(tempDir, "data"),
+		Storage: createTestStorageConfig(t, tempDir, "data"),
 	}
 
 	server, err := New(config, logger)
@@ -1100,7 +1105,7 @@ func TestServer_New_RefusesWithoutInit(t *testing.T) {
 				Organization: "Test Org",
 			},
 		},
-		Storage: createTestStorageConfig(tempDir, "init-guard"),
+		Storage: createTestStorageConfig(t, tempDir, "init-guard"),
 	}
 
 	srv, err := New(cfg, logger)
@@ -1147,7 +1152,7 @@ func TestServer_New_LegacyCompatibility(t *testing.T) {
 				Organization: "Legacy Org",
 			},
 		},
-		Storage: createTestStorageConfig(tempDir, "legacy"),
+		Storage: createTestStorageConfig(t, tempDir, "legacy"),
 	}
 
 	srv, err := New(cfg, logger)
@@ -1192,7 +1197,7 @@ func TestServer_New_MarkerButNoCA(t *testing.T) {
 				Organization: "Test Org",
 			},
 		},
-		Storage: createTestStorageConfig(tempDir, "orphan"),
+		Storage: createTestStorageConfig(t, tempDir, "orphan"),
 	}
 
 	srv, err := New(cfg, logger)

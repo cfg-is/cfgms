@@ -16,7 +16,6 @@ import (
 	"github.com/cfgis/cfgms/features/config/signature"
 	"github.com/cfgis/cfgms/features/controller/api"
 	"github.com/cfgis/cfgms/features/controller/config"
-	"github.com/cfgis/cfgms/features/controller/initialization"
 	controllerrun "github.com/cfgis/cfgms/features/controller/run"
 	scriptmodule "github.com/cfgis/cfgms/features/modules/stdlib/script"
 	stewardcommands "github.com/cfgis/cfgms/features/steward/commands"
@@ -57,7 +56,7 @@ func relayWiringConfig(t *testing.T) *config.Config {
 		CertPath:        certPath,
 		DataDir:         root + "/data",
 		AdminBundlePath: root + "/admin.bundle.yaml",
-		Storage:         createTestStorageConfig(root, "relay-wiring"),
+		Storage:         createTestStorageConfig(t, root, "relay-wiring"),
 		Certificate: &config.CertificateConfig{
 			EnableCertManagement: true,
 			CAPath:               certPath + "/ca",
@@ -70,8 +69,7 @@ func relayWiringConfig(t *testing.T) *config.Config {
 		},
 		Transport: &config.TransportConfig{ListenAddr: "127.0.0.1:0", UseCertManager: true, MaxConnections: 10},
 	}
-	_, err := initialization.Run(cfg, logging.NewNoopLogger())
-	require.NoError(t, err, "initialization.Run")
+	initializeControllerForTest(t, "relay-wiring", root, cfg)
 	return cfg
 }
 

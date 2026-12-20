@@ -27,7 +27,7 @@ func TestServer_New_DefaultAuditSinkLogsADRBound(t *testing.T) {
 	cfg := &config.Config{
 		ListenAddr:  "127.0.0.1:0",
 		Certificate: &config.CertificateConfig{EnableCertManagement: false},
-		Storage:     createTestStorageConfig(tempDir, "audit-sink-default"),
+		Storage:     createTestStorageConfig(t, tempDir, "audit-sink-default"),
 	}
 
 	logger := logging.NewCapturingLogger()
@@ -59,7 +59,7 @@ func TestServer_New_WormSinkRequiresBlobStoreConfig(t *testing.T) {
 	cfg := &config.Config{
 		ListenAddr:  "127.0.0.1:0",
 		Certificate: &config.CertificateConfig{EnableCertManagement: false},
-		Storage:     createTestStorageConfig(tempDir, "audit-sink-worm"),
+		Storage:     createTestStorageConfig(t, tempDir, "audit-sink-worm"),
 		Audit:       &config.AuditSinkConfig{Sink: config.AuditSinkWORM},
 	}
 
@@ -81,7 +81,7 @@ func TestServer_New_UnknownAuditSinkFailsStartup(t *testing.T) {
 	cfg := &config.Config{
 		ListenAddr:  "127.0.0.1:0",
 		Certificate: &config.CertificateConfig{EnableCertManagement: false},
-		Storage:     createTestStorageConfig(tempDir, "audit-sink-unknown"),
+		Storage:     createTestStorageConfig(t, tempDir, "audit-sink-unknown"),
 		Audit:       &config.AuditSinkConfig{Sink: "s3-glacier"},
 	}
 
@@ -128,7 +128,7 @@ func TestServer_New_WormSinkMarkerStoreUnwritableFailsStartup(t *testing.T) {
 	cfg := &config.Config{
 		ListenAddr:  "127.0.0.1:0",
 		Certificate: &config.CertificateConfig{EnableCertManagement: false},
-		Storage:     createTestStorageConfig(tempDir, "audit-sink-worm-marker-unwritable"),
+		Storage:     createTestStorageConfig(t, tempDir, "audit-sink-worm-marker-unwritable"),
 		Audit: &config.AuditSinkConfig{
 			Sink:       config.AuditSinkWORM,
 			WORM:       map[string]interface{}{"bucket": "cfgms-audit-test"},

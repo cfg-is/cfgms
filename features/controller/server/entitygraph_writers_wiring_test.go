@@ -27,8 +27,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/cfgis/cfgms/features/controller/config"
-	"github.com/cfgis/cfgms/features/controller/initialization"
-	"github.com/cfgis/cfgms/pkg/cert"
 	eginterfaces "github.com/cfgis/cfgms/pkg/entitygraph/interfaces"
 	egtypes "github.com/cfgis/cfgms/pkg/entitygraph/types"
 	"github.com/cfgis/cfgms/pkg/ha"
@@ -57,16 +55,7 @@ func newWiredEntityGraphTestServer(t *testing.T, logger logging.Logger) *Server 
 
 	tempDir := t.TempDir()
 	caDir := tempDir + "/ca"
-	_, err := cert.NewManager(&cert.ManagerConfig{
-		StoragePath: tempDir,
-		CAConfig: &cert.CAConfig{
-			Organization: "EG Writers Wiring Test",
-			Country:      "US",
-			ValidityDays: 3650,
-		},
-		LoadExistingCA: false,
-	})
-	require.NoError(t, err, "failed to create test CA")
+	PreInitControllerForTest(t, tempDir, caDir)
 
 	cfg := &config.Config{
 		ListenAddr: "127.0.0.1:0",
@@ -83,7 +72,7 @@ func newWiredEntityGraphTestServer(t *testing.T, logger logging.Logger) *Server 
 			UseCertManager: true,
 			MaxConnections: 10,
 		},
-		Storage: createTestStorageConfig(tempDir, "eg-writers-wiring"),
+		Storage: createTestStorageConfig(t, tempDir, "eg-writers-wiring"),
 	}
 
 	srv, err := New(cfg, logger)
@@ -117,7 +106,7 @@ func newStartableWiredEntityGraphTestServer(t *testing.T, logger logging.Logger)
 		CertPath:          certPath,
 		DataDir:           root + "/data",
 		AdminBundlePath:   root + "/admin.bundle.yaml",
-		Storage:           createTestStorageConfig(root, "eg-writers-startable-wiring"),
+		Storage:           createTestStorageConfig(t, root, "eg-writers-startable-wiring"),
 		Certificate: &config.CertificateConfig{
 			EnableCertManagement: true,
 			CAPath:               certPath + "/ca",
@@ -133,8 +122,7 @@ func newStartableWiredEntityGraphTestServer(t *testing.T, logger logging.Logger)
 	// First-run initialization (`controller --init`): New() refuses to start an
 	// uninitialized controller (ErrNotInitialized) when cert management is
 	// enabled, matching test/integration/controller/health_routes_test.go.
-	_, err = initialization.Run(cfg, logger)
-	require.NoError(t, err, "initialization.Run")
+	initializeControllerForTest(t, "eg-writers-startable-wiring", root, cfg)
 
 	srv, err := New(cfg, logger)
 	require.NoError(t, err)
