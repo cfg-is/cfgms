@@ -222,6 +222,23 @@ CFGMS_DOCKER_TIER_SUITES="postgres bogus" run_tier
 grep -q 'bogus' <<<"$OUT"; expect "unknown name: output names it" $?
 [[ ! -s "$MAKE_LOG" ]]; expect "unknown name: nothing ran" $?
 
+CFGMS_DOCKER_TIER_SUITES=$'postgres\nfleet' FAKE_MAKE_FAIL="test-validator-docker-fleet" run_tier
+[[ $RC -eq 1 ]]; expect "line break: suite after it fails the script" $?
+[[ "$(suite_targets)" == $'test-validator-docker-postgres\ntest-validator-docker-fleet' ]]
+expect "line break: both suites ran in order" $?
+has_line "FAIL fleet (exit 3)" "$OUT"; expect "line break: FAIL line for the second suite" $?
+
+CFGMS_DOCKER_TIER_SUITES=$'\tfleet\t\n  compat\n\n' run_tier
+[[ $RC -eq 0 && "$(suite_targets)" == $'test-validator-docker-fleet\ntest-validator-docker-compat' ]]
+expect "tabs and line breaks: fleet then compat" $?
+
+CFGMS_DOCKER_TIER_SUITES=$'postgres\nbogus' run_tier
+[[ $RC -eq 2 && ! -s "$MAKE_LOG" ]]; expect "unknown name after line break: exit 2, nothing ran" $?
+grep -q 'bogus' <<<"$OUT"; expect "unknown name after line break: output names it" $?
+
+CFGMS_DOCKER_TIER_SUITES=$' \t\n ' run_tier
+[[ $RC -eq 2 && ! -s "$MAKE_LOG" ]]; expect "whitespace-only list with line break: exit 2, nothing ran" $?
+
 CFGMS_DOCKER_TIER_SUITES="   " run_tier
 [[ $RC -eq 2 && ! -s "$MAKE_LOG" ]]; expect "empty list: exit 2, nothing ran" $?
 
