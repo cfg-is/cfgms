@@ -2191,6 +2191,8 @@ describe('TriggerPanel — edit sends exactly what it shows', () => {
       'Automation grants could not be read. The trigger stays bound to its current grant.',
     )
     const select = screen.getByTestId('trigger-grant-select') as HTMLSelectElement
+    // The select is enabled once the form state holds the check result, the state a save reads.
+    await waitFor(() => expect(select).not.toBeDisabled())
     expect(select.selectedOptions[0]!.textContent).toBe('g-ok (could not be checked)')
     expect(screen.getByTestId('trigger-runs-as-select')).toHaveValue('grant')
     expect(await save(sent)).toEqual(expectedPut({ authority: { kind: 'grant', grant_id: 'g-ok' } }))

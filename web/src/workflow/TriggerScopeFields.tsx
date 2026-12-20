@@ -30,6 +30,7 @@ const ROOT_ONLY =
 const READ_ONLY_SCOPE =
   "Where this trigger runs can be changed from the workflow's Schedule tab in the workflow list."
 const GRANTS_UNAVAILABLE = 'The automation grants could not be listed, so the trigger runs as you.'
+const GRANT_CHECKING = 'The automation grant is still being checked. Wait a moment, then save.'
 const GRANTS_UNCHECKED = 'Automation grants could not be read. The trigger stays bound to its current grant.'
 const GRANT_UNUSABLE =
   "This trigger's automation grant can no longer be used. Choose another grant, or Me (the owner)."
@@ -95,6 +96,9 @@ export function scopeAuthorityProblem(v: ScopeAuthority, chooser: TenantChooser)
   if (v.authority.kind === 'grant') {
     if (!v.authority.grant_id) return 'Choose an automation grant.'
     if (v.grantCheck === 'unusable') return GRANT_UNUSABLE
+    // The check reaches the form state one render after the grant list answers; until it has,
+    // what the form holds is not yet known to be usable.
+    if (v.grantCheck === undefined || v.grantCheck === 'pending') return GRANT_CHECKING
   }
   return null
 }
@@ -158,7 +162,7 @@ function GrantSelect({
       <select
         id={id}
         value={grantId}
-        disabled={loading}
+        disabled={loading || value.grantCheck !== check}
         onChange={(e) => {
           const next = e.target.value
           onChange((prev) => ({ ...prev, authority: { kind: 'grant', grant_id: next } }))
