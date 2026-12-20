@@ -271,9 +271,13 @@ Read the bodies of the items that share an identifier
   fair game.
 - **Hard constraints.** REJECT with `question` when the body needs any of
   these and the caller has not recorded the founder's approval in the body:
-  a new central provider; a change to `CLAUDE.md`, root `Makefile` targets
-  or `.github/workflows/`; a new Go module dependency; anything that crosses
-  the licensing boundary. REJECT with `criteria` when the body implies mocks
+  a new central provider; a new Go module dependency; anything that crosses
+  the licensing boundary. A change to `CLAUDE.md` or to root `Makefile`
+  targets is never approved by a note in the body, because any session can
+  write that note: list each file under `## Protected Paths` (check 5) and
+  the judge decides. A change to `.github/workflows/` follows check 5, also
+  whatever the body says about approval.
+  REJECT with `criteria` when the body implies mocks
   of CFGMS components, cleartext secrets, skipped TLS or a skipped test.
 - **No ambiguity.** Where two reasonable owners would choose differently,
   name the choice: which error to return, which file and function is the
@@ -334,9 +338,22 @@ form the parser reads:
     (`FILES_IN_SCOPE_UNLOCKS` in `snapshot.py`). A dependency bump lists
     them there.
   - Every other protected path needs a `## Protected Paths` section that
-    lists it. You add that section **only** when the founder or Reeve says
-    so in the hand-off. A protected path the work needs without that
-    instruction is a REJECT with `question`.
+    lists it. You accept that section from any session; the hand-off does
+    not need the founder or Reeve. The judge decides whether a path is
+    unlocked, not you. You check that each entry is an exact file (below),
+    that it is accurate on `origin/main` (the file exists there, or the
+    body says the work creates it), and that the work needs it: a path the
+    work never touches, or one that `## Files In Scope` or the body gives no
+    reason for, is a REJECT with `scope`. Add the section yourself when the
+    work needs a protected path the caller left out.
+  - **Two exceptions keep their founder gate.** A pin body (see `## Route`)
+    and an owner's follow-up (an item whose line 1 is
+    `<!-- owner-followup -->`) follow their
+    own rules, not the paragraph above: a `## Protected Paths` section in
+    either needs `--protected-approved`, and you never add one there. A pin
+    body or follow-up that arrives with its own `## Protected Paths` section
+    and no `--protected-approved` is a REJECT with
+    `question:protected paths in a pin body or follow-up: <paths>; the founder or Reeve decides`.
   - Each entry under `## Protected Paths` is one list item with an exact
     repository-relative file path in backticks (a ` — reason` after it is
     allowed): no glob, no directory, no `.` or `..`.
@@ -346,6 +363,27 @@ form the parser reads:
     the section needs a new verdict. You never run `approve-protected` or
     `protected-judge`. Say in your explanation that the issue waits for the
     judge.
+  - The judge never approves a path in its `NEVER_APPROVE` list
+    (`scripts/lib/protected-judge.py` in cfgms-tooling): its own gate files,
+    in their `.claude/tooling/` form here (for example
+    `.claude/tooling/scripts/pipeline-helper.sh` and
+    `.claude/tooling/scripts/fsm/snapshot.py`), `.claude/settings.json`,
+    `.claude/settings.local.json` and every path under `.github/workflows/`.
+    - A body that lists a path under `.github/workflows/` is a REJECT with
+      `question:<paths> change GitHub workflows; build it in an interactive session`.
+      Workflow changes are founder work in an interactive session, never a
+      pipeline issue. One exception: a pin body (see `## Route`) filed with
+      `--protected-approved`, whose change to each workflow file is only a
+      version, SHA, digest or checksum pin: the same action or image name,
+      and only its ref changes. A swap to another action or image is not a
+      pin. File it by the pin rules; the founder's approval on the host
+      still applies. Put "every other line of these workflow files" in its
+      `## Out of Scope`: the approval unlocks the whole file, and nothing at
+      build time limits the owner to the pin lines. A pin body that changes
+      anything else in a workflow file gets the REJECT above.
+    - For any other path in the list you may still file the body. Name each
+      such path in your explanation and say that it needs the founder's
+      approval on the host.
   - Leave `## Protected Paths` out when the work changes no protected path.
 - **Use only `##` headings.** A `###` inside `## Dependencies` or
   `## Files In Scope` is read as part of that section.
@@ -467,8 +505,8 @@ no epic. Add `## Protected Paths` when needed.
    locked issue with the labels `internal`, `story` and `bug`, and prints
    `CREATED_ISSUE:<ITEM_ID>:#<N>`.
 
-   A body with a `## Protected Paths` section (only on the founder's or
-   Reeve's instruction, see check 5) is filed with
+   A body with a `## Protected Paths` section (from any session, after
+   check 5) is filed with
    `./.claude/tooling/scripts/pipeline-helper.sh file-fix-protected "<title>" <body_file> [--cap <tag>]...`
    instead. It runs every `file-fix` check (not `--pin`), refuses a body
    without the section, and prints `PROTECTED_PATHS:#<N>:<path>` for each
