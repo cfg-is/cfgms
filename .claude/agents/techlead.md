@@ -344,8 +344,9 @@ form the parser reads:
     work never touches, or one that `## Files In Scope` or the body gives no
     reason for, is a REJECT with `scope`. Add the section yourself when the
     work needs a protected path the caller left out.
-  - **Two exceptions keep their founder gate.** A pin body (check 1) and an
-    owner's follow-up (an `--item` run whose item has no issue) follow their
+  - **Two exceptions keep their founder gate.** A pin body (see `## Route`)
+    and an owner's follow-up (an item whose line 1 is
+    `<!-- owner-followup -->`) follow their
     own rules, not the paragraph above: a `## Protected Paths` section in
     either needs `--protected-approved`, and you never add one there. A pin
     body or follow-up that arrives with its own `## Protected Paths` section
