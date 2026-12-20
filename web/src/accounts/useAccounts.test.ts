@@ -10,6 +10,7 @@ import {
   JUSTIFICATION_MIN_LENGTH,
   JUSTIFICATION_MAX_LENGTH,
   parseWebAccountInfo,
+  parseSetUpRevocation,
   parseWebAccountList,
   parseWebAccountCreateResult,
   parseRoleInfo,
@@ -1237,5 +1238,26 @@ describe('software-authenticator flag', () => {
     expect(err).toBeInstanceOf(AccountRequestError)
     expect((err as AccountRequestError).code).toBe(code)
     expect((err as Error).message).toMatch(pattern)
+  })
+})
+
+describe('parseSetUpRevocation', () => {
+  it('reads publications_revoked when the controller says it', () => {
+    expect(parseSetUpRevocation({ revoked_set_up: ['t-1'], publications_revoked: true })).toEqual({
+      revoked: ['t-1'],
+      failed: [],
+      publicationsRevoked: true,
+      incomplete: false,
+    })
+    expect(
+      parseSetUpRevocation({ revoked_set_up: [], publications_revoked: false, revoke_incomplete: true }),
+    ).toEqual({ revoked: [], failed: [], publicationsRevoked: false, incomplete: true })
+  })
+
+  it('leaves it unset and the revocation incomplete when the controller does not say', () => {
+    expect(parseSetUpRevocation({ revoked_set_up: [] })).toEqual({ revoked: [], failed: [], incomplete: true })
+    const notABool = parseSetUpRevocation({ revoked_set_up: [], publications_revoked: 'yes' })
+    expect(notABool).not.toHaveProperty('publicationsRevoked')
+    expect(notABool.incomplete).toBe(true)
   })
 })

@@ -147,7 +147,9 @@ func TestRunWorkflowTrigger_ScheduleQueuesStoredInputs(t *testing.T) {
 	f.assertNoWorkflowStored(t, publishTenant)
 
 	// The publisher (here also the trigger's owner, who keeps workflow:execute) may no
-	// longer publish scripts: the next fire is refused, nothing more is queued.
+	// longer publish scripts: the publish still stands (Epic #6490) and the next fire
+	// runs; a revocation of what the publisher set up refuses the fire after it, and
+	// nothing more is queued.
 	f.f.mutateAccount(t, func(a *account) {
 		perms := a.Permissions[:0]
 		for _, p := range a.Permissions {
@@ -157,6 +159,13 @@ func TestRunWorkflowTrigger_ScheduleQueuesStoredInputs(t *testing.T) {
 		}
 		a.Permissions = perms
 	})
+	exec, err = f.firer.Fire(context.Background(), &trigger.Trigger{ID: tr.ID}, map[string]interface{}{"trigger_type": "schedule"})
+	require.NoError(t, err, "losing script:publish does not stop the version")
+	done = f.finishedExec(t, exec.ID)
+	require.Equal(t, workflow.StatusCompleted, done.GetStatus(), done.GetError())
+	setUpRevoked, err := f.srv.recordSetUpRevocation(context.Background(), f.person.ID, "admin", time.Now())
+	require.NoError(t, err)
+	require.False(t, setUpRevoked.IsZero())
 	depth := f.queue.GetTotalQueueDepth()
 	_, err = f.firer.Fire(context.Background(), &trigger.Trigger{ID: tr.ID}, map[string]interface{}{"trigger_type": "schedule"})
 	require.Error(t, err)

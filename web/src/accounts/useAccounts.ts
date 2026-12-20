@@ -402,11 +402,18 @@ export function usePermissionList(): UsePermissionListResult {
 export class AccountRequestError extends Error {
   readonly status: number
   readonly code: string
-  constructor(message: string, status: number, code: string) {
+  /**
+   * error.details.publications_revoked of a failed account delete asked to revoke what the
+   * person set up: whether the person's workflow publications were revoked before the
+   * failure. Undefined when the answer does not say.
+   */
+  readonly publicationsRevoked?: boolean
+  constructor(message: string, status: number, code: string, publicationsRevoked?: boolean) {
     super(message)
     this.name = 'AccountRequestError'
     this.status = status
     this.code = code
+    if (publicationsRevoked !== undefined) this.publicationsRevoked = publicationsRevoked
   }
 }
 
@@ -421,10 +428,15 @@ async function accountRequestError(
   const envelope = typeof err === 'object' && err !== null ? (err as Record<string, unknown>) : {}
   const code = typeof envelope.code === 'string' ? envelope.code : ''
   const message = typeof envelope.message === 'string' ? envelope.message : ''
+  const details =
+    typeof envelope.details === 'object' && envelope.details !== null
+      ? (envelope.details as Record<string, unknown>)
+      : {}
   return new AccountRequestError(
     message || Object.entries(byCode).find(([k]) => k === code)?.[1] || `${fallback} — ${response.status}`,
     response.status,
     code,
+    typeof details.publications_revoked === 'boolean' ? details.publications_revoked : undefined,
   )
 }
 
@@ -647,8 +659,9 @@ export interface WebAccountUpdateOptions {
    */
   enrollmentRequest?: string
   /**
-   * Also revoke the schedules and triggers the account owns. Sent as revoke_set_up only
-   * when true; without it the person's triggers keep running under them.
+   * Also revoke the schedules and triggers the account owns and the workflow versions it
+   * published. Sent as revoke_set_up only when true; without it the person's triggers keep
+   * running under them and the versions they published keep verifying.
    */
   revokeSetUp?: boolean
 }
@@ -756,6 +769,12 @@ export interface SetUpItem {
 export interface SetUpRevocation {
   revoked: string[]
   failed: string[]
+  /**
+   * publications_revoked: true when the controller revoked the workflow versions the person
+   * published, false when it says it could not, undefined when the answer did not say (the
+   * revocation is then incomplete).
+   */
+  publicationsRevoked?: boolean
   incomplete: boolean
   /** The answer did not carry revoked_set_up: the revocation is not confirmed. */
   unconfirmed?: boolean
@@ -765,16 +784,23 @@ function idList(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((v): v is string => typeof v === 'string') : []
 }
 
-/** Reads revoked_set_up, revoke_failed and revoke_incomplete off an answer's data. */
+/**
+ * Reads revoked_set_up, revoke_failed, publications_revoked and revoke_incomplete off an
+ * answer's data.
+ */
 export function parseSetUpRevocation(data: unknown): SetUpRevocation {
   const d = typeof data === 'object' && data !== null ? (data as Record<string, unknown>) : {}
   // Asked for, so the controller always answers revoked_set_up (an empty list when none).
   // Anything else is an old controller or an unreadable answer: not a false "Revoked 0".
   if (!Array.isArray(d.revoked_set_up)) return { revoked: [], failed: [], incomplete: true, unconfirmed: true }
+  // A controller that does not say whether it revoked the person's workflow publications
+  // (one that predates it) is not taken to have revoked them: the revocation is incomplete.
+  const saysPublications = typeof d.publications_revoked === 'boolean'
   return {
     revoked: idList(d.revoked_set_up),
     failed: idList(d.revoke_failed),
-    incomplete: d.revoke_incomplete === true,
+    ...(saysPublications ? { publicationsRevoked: d.publications_revoked as boolean } : {}),
+    incomplete: d.revoke_incomplete === true || !saysPublications,
   }
 }
 

@@ -106,8 +106,9 @@ describe('the choice on disable', () => {
     await click('account-toggle-disable-btn')
     expect(screen.getByTestId('set-up-choice-checkbox')).not.toBeChecked()
     expect(screen.getByTestId('set-up-choice')).toHaveTextContent(
-      'Also revoke the schedules and triggers this person set up',
+      'Also revoke the schedules, triggers and workflow publications this person set up',
     )
+    expect(screen.getByTestId('set-up-choice')).toHaveTextContent('workflow versions they published keep verifying')
     await click('disable-confirm-btn')
     await waitFor(() => expect(writes(sent)).toHaveLength(1))
     expect(writes(sent)[0]!.body).toEqual({ disabled: true })
@@ -117,7 +118,11 @@ describe('the choice on disable', () => {
   it('sends revoke_set_up when checked and shows how many were revoked', async () => {
     const sent = route({
       answer: (m) =>
-        m === 'PUT' ? json(200, { data: { ...ACCOUNT, disabled: true, revoked_set_up: ['trg-1', 'trg-2'] } }) : undefined,
+        m === 'PUT'
+          ? json(200, {
+              data: { ...ACCOUNT, disabled: true, revoked_set_up: ['trg-1', 'trg-2'], publications_revoked: true },
+            })
+          : undefined,
     })
     await ready()
     await click('account-toggle-disable-btn')
@@ -126,7 +131,7 @@ describe('the choice on disable', () => {
     await waitFor(() => expect(screen.getByTestId('set-up-result-summary')).toBeInTheDocument())
     expect(writes(sent)[0]!.body).toEqual({ disabled: true, revoke_set_up: true })
     expect(screen.getByTestId('set-up-result-summary')).toHaveTextContent(
-      'alice: Revoked 2 schedules and triggers: trg-1, trg-2.',
+      'alice: Revoked 2 schedules and triggers: trg-1, trg-2. Revoked the workflow versions this person published.',
     )
     expect(screen.queryByTestId('set-up-incomplete')).toBeNull()
   })
@@ -260,10 +265,58 @@ describe('the choice on delete', () => {
     expect(writes(sent)[0]!.url).toBe('/api/v1/accounts/alice')
   })
 
+  it('shows, with a failed delete, whether the publications were revoked', async () => {
+    route({
+      answer: (m) =>
+        m === 'DELETE'
+          ? json(500, {
+              error: {
+                code: 'SESSION_REVOKE_FAILED',
+                message: 'One or more session revocations failed; account is disabled but not deleted',
+                details: { publications_revoked: true, revoke_incomplete: true },
+              },
+            })
+          : undefined,
+    })
+    await ready()
+    await click('account-delete-btn')
+    fireEvent.click(screen.getByTestId('set-up-choice-checkbox'))
+    await click('delete-confirm-btn')
+    await waitFor(() => expect(screen.getByTestId('delete-error')).toBeInTheDocument())
+    expect(screen.getByTestId('delete-error')).toHaveTextContent('account is disabled but not deleted')
+    expect(screen.getByTestId('delete-error-publications')).toHaveTextContent(
+      'The workflow versions this person published were revoked before the delete stopped.',
+    )
+  })
+
+  it('says nothing of publications when a failed delete does not', async () => {
+    route({
+      answer: (m) =>
+        m === 'DELETE' ? json(500, { error: { code: 'ACCOUNT_DELETE_FAILED', message: 'The account could not be deleted' } }) : undefined,
+    })
+    await ready()
+    await click('account-delete-btn')
+    await click('delete-confirm-btn')
+    await waitFor(() => expect(screen.getByTestId('delete-error')).toBeInTheDocument())
+    expect(screen.queryByTestId('delete-error-publications')).toBeNull()
+  })
+
+  it('says that deleting the account stops the person\'s publications', async () => {
+    route({})
+    await ready()
+    await click('account-delete-btn')
+    expect(screen.getByTestId('set-up-choice-delete-note')).toHaveTextContent(
+      'Deleting the account stops every workflow version this person published from verifying',
+    )
+    expect(screen.getByTestId('set-up-choice')).not.toHaveTextContent('keep verifying')
+  })
+
   it('sends ?revoke_set_up=true when checked', async () => {
     const sent = route({
       answer: (m) =>
-        m === 'DELETE' ? json(200, { data: { username: 'alice', deleted: true, revoked_set_up: ['trg-1'] } }) : undefined,
+        m === 'DELETE'
+          ? json(200, { data: { username: 'alice', deleted: true, revoked_set_up: ['trg-1'], publications_revoked: true } })
+          : undefined,
     })
     await ready()
     await click('account-delete-btn')
@@ -286,7 +339,7 @@ describe('an incomplete revocation', () => {
         }
         if (m === 'POST' && u === '/api/v1/accounts/alice/revoke-set-up') {
           retried = true
-          return json(200, { data: { username: 'alice', revoked_set_up: ['trg-2'] } })
+          return json(200, { data: { username: 'alice', revoked_set_up: ['trg-2'], publications_revoked: true } })
         }
         return undefined
       },
@@ -302,6 +355,52 @@ describe('an incomplete revocation', () => {
     expect(retried).toBe(true)
     expect(writes(sent).some((s) => s.method === 'POST' && s.url.endsWith('/revoke-set-up'))).toBe(true)
     expect(screen.getByTestId('set-up-result-summary')).toHaveTextContent('Revoked 1 schedule and trigger: trg-2.')
+  })
+
+  it('says when the workflow publications were not revoked, and the retry revokes them', async () => {
+    route({
+      answer: (m, u) => {
+        if (m === 'PUT') {
+          return json(200, {
+            data: { ...ACCOUNT, disabled: true, revoked_set_up: ['trg-1'], publications_revoked: false, revoke_incomplete: true },
+          })
+        }
+        if (m === 'POST' && u === '/api/v1/accounts/alice/revoke-set-up') {
+          return json(200, { data: { username: 'alice', revoked_set_up: [], publications_revoked: true } })
+        }
+        return undefined
+      },
+    })
+    await ready()
+    await click('account-toggle-disable-btn')
+    fireEvent.click(screen.getByTestId('set-up-choice-checkbox'))
+    await click('disable-confirm-btn')
+    await waitFor(() => expect(screen.getByTestId('set-up-incomplete')).toBeInTheDocument())
+    expect(screen.getByTestId('set-up-result-summary')).toHaveTextContent('Revoked 1 schedule and trigger: trg-1.')
+    expect(screen.getByTestId('set-up-result-summary')).not.toHaveTextContent('workflow versions')
+    expect(screen.getByTestId('set-up-publications-not-revoked')).toHaveTextContent(
+      'The workflow versions this person published were not revoked.',
+    )
+    await click('set-up-retry-btn')
+    await waitFor(() => expect(screen.queryByTestId('set-up-incomplete')).toBeNull())
+    expect(screen.getByTestId('set-up-result-summary')).toHaveTextContent('Revoked the workflow versions this person published.')
+  })
+
+  it('warns when the controller does not say whether the workflow publications were revoked', async () => {
+    route({
+      answer: (m) =>
+        m === 'PUT' ? json(200, { data: { ...ACCOUNT, disabled: true, revoked_set_up: ['trg-1'] } }) : undefined,
+    })
+    await ready()
+    await click('account-toggle-disable-btn')
+    fireEvent.click(screen.getByTestId('set-up-choice-checkbox'))
+    await click('disable-confirm-btn')
+    await waitFor(() => expect(screen.getByTestId('set-up-incomplete')).toBeInTheDocument())
+    expect(screen.getByTestId('set-up-result-summary')).not.toHaveTextContent('workflow versions')
+    expect(screen.getByTestId('set-up-publications-unknown')).toHaveTextContent(
+      'did not say whether the workflow versions this person published were revoked',
+    )
+    expect(screen.queryByTestId('set-up-publications-not-revoked')).toBeNull()
   })
 
   it('shows the error when the retry itself fails', async () => {
@@ -329,18 +428,21 @@ describe('the standalone action', () => {
       setUp: () => json(200, { data: { username: 'alice', set_up: [ITEM] } }),
       answer: (m, u) =>
         m === 'POST' && u === '/api/v1/accounts/alice/revoke-set-up'
-          ? json(200, { data: { username: 'alice', revoked_set_up: ['trg-1'] } })
+          ? json(200, { data: { username: 'alice', revoked_set_up: ['trg-1'], publications_revoked: true } })
           : undefined,
     })
     await ready()
     await click('account-revoke-set-up-btn')
+    expect(screen.getByTestId('revoke-set-up-overlay')).toHaveTextContent('every workflow version they published')
     expect(await screen.findByTestId('set-up-item')).toHaveTextContent('nightly-report')
     expect(writes(sent)).toHaveLength(0)
     await click('revoke-set-up-confirm-btn')
     await waitFor(() => expect(screen.getByTestId('set-up-result-summary')).toBeInTheDocument())
     expect(writes(sent)).toHaveLength(1)
     expect(writes(sent)[0]).toMatchObject({ method: 'POST', url: '/api/v1/accounts/alice/revoke-set-up' })
-    expect(screen.getByTestId('set-up-result-summary')).toHaveTextContent('Revoked 1 schedule and trigger: trg-1.')
+    expect(screen.getByTestId('set-up-result-summary')).toHaveTextContent(
+      'Revoked 1 schedule and trigger: trg-1. Revoked the workflow versions this person published.',
+    )
     expect(screen.queryByTestId('revoke-set-up-overlay')).toBeNull()
   })
 

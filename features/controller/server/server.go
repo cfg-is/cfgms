@@ -3382,8 +3382,8 @@ func initializeWorkflowHandler(
 	engineOpts = append(engineOpts, workflow.WithContentPermissionLookup(scriptDeps.ContentPermissions))
 	// A script step runs outside an automation grant only from a version a human
 	// published with a tap: the engine verifies the Publication at each start through
-	// the controller's account and permission lookups, in the tenant that owns the
-	// version (enginePublicationVerifier).
+	// the controller's signer account and set-up revocation lookups, in the tenant that
+	// owns the version (enginePublicationVerifier).
 	if verify := scriptDeps.VerifyPublication; verify != nil {
 		engineOpts = append(engineOpts, workflow.WithPublicationVerifier(enginePublicationVerifier(verify)))
 	}

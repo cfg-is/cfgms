@@ -727,7 +727,7 @@ Publishes a version; the script id is the path `{id}`. When `metadata.id` is pre
 
 **Publishing approves nothing.** Whether a published version may run under an automation grant is decided as before by the content-approval evaluator and the library mode (`signed`, `approve` or `comment`); see [Automation Grants and Approvals](#automation-grants-and-approvals). Pre-approval is a separate action. The response carries `approval_hash`, the hash a later approval names. In `comment` library mode a version whose content carries the pre-approval header declaration is pre-approved by the declaration alone, so publishing it makes it runnable under a grant ([residual risk (c)](../security/automation-grants.md#c-comment-mode-makes-repository-write-access-equal-to-system-execution-through-automation)).
 
-**Publishing records the publisher.** A publish by a person (an account-bound session; an admin certificate has no account) also writes a publication record naming the person, the tenant, the script id, the version and its approval hash, after the `script.publish` event and the version store; an identical re-publish (`200`, `"created": false`) writes it again and names the latest publisher. The record is what lets a person [run the version now](#run-now-of-a-library-script) while the publisher still exists, is enabled and holds `script:publish` in the tenant. If the record cannot be written the response is `500` `PUBLISH_INCOMPLETE` and the version, which is stored, does not run now until it is published again. Without the store that keeps the record the routes answer `503` `SERVICE_UNAVAILABLE` and nothing is stored. Only the controller writes the record; git sync never does, so a version received by sync does not run now until a person publishes or approves it with a tap.
+**Publishing records the publisher.** A publish by a person (an account-bound session; an admin certificate has no account) also writes a publication record naming the person, the tenant, the script id, the version and its approval hash, after the `script.publish` event and the version store; an identical re-publish (`200`, `"created": false`) writes it again and names the latest publisher. The record is what lets a person [run the version now](#run-now-of-a-library-script) while the publisher's account exists and until what the publisher set up is revoked; the publisher being disabled or no longer holding `script:publish` does not stop it. If the record cannot be written the response is `500` `PUBLISH_INCOMPLETE` and the version, which is stored, does not run now until it is published again. Without the store that keeps the record the routes answer `503` `SERVICE_UNAVAILABLE` and nothing is stored. Only the controller writes the record; git sync never does, so a version received by sync does not run now until a person publishes or approves it with a tap.
 
 **Audit.** A new version stores the high-severity audit event `script.publish` (result `success`, details `id`, `version`, `content_hash`, `signed`, `actor`) in the audit store before anything is stored. If the event cannot be stored the response is `500` `AUDIT_UNAVAILABLE` and nothing is stored. A follow-up `script.publish` event, written after that first event, always carries the detail `outcome`:
 
@@ -918,7 +918,7 @@ A run of a library script is started by the script step of a workflow execution 
 
 Running a library script now is one act with one tap: [`POST /api/v1/workflows/script-run-<id>/execute`](#post-apiv1workflowsidexecute) (`workflow:execute`: a person takes its tap; a scoped API key that holds `workflow:execute` runs it with no tap, as it runs any workflow, and its run is never operator-origin) with the body `{"version": "<script version>", "inputs": {"targets": "...", "param_<name>": "..."}}`. The caller needs no `workflow:write` or `workflow:publish`. `script-run-<id>` names the one-step workflow of the library script `<id>`, numbered as the script version: its one `script` step pins that script version and reads the run inputs `targets` (a device selector, required) and `param_<name>` for each parameter the script version declares. The targets and parameter values are run inputs, never content. The run tenant is the tenant the run acts in (the caller's, or the one it names with `?tenant=`), never an input.
 
-The one-step workflow is never saved or published: the controller builds it from the script version each time it resolves `script-run-<id>`, reading the script from the run tenant's library or, for an inherited script, from the ancestor library that holds it. That library is found as a workflow name's holder is ([name resolution](#workflow-engine)): every tenant of the run tenant's library chain whose own library holds `<id>` is a holder, and `?origin=<tenant>` names the one meant. Without `origin`, more than one holder answers `409` `WORKFLOW_NAME_AMBIGUOUS` with the holders, nearest first, and so does, in a targeted request (`?tenant=`), a single holder that is the target or a tenant between the target and the caller; the controller never picks one silently. The one-step workflow's content hash binds the holder tenant and the script content: its step carries the script version's approval hash (`script_approval_hash`), so the hash changes when another library comes to hold the id or the content changes. It runs only while a person published the script version with a tap: either the person who published it (`POST /api/v1/scripts` or `POST /api/v1/scripts/{id}/versions`, `script:publish` with a tap) still exists, is enabled and holds `script:publish` in the tenant whose library holds the script, or a person approved that version with a tap (`POST /api/v1/automation/approvals/scripts`, see [Automation Grants and Approvals](#automation-grants-and-approvals)) and still holds `content-approval:approve` there. Both are bound to the version's approval hash: a version changed under the same id and version does not run. A version that reached the library another way, such as by git sync, does not run now until a person publishes or approves it with a tap. Every start checks this again.
+The one-step workflow is never saved or published: the controller builds it from the script version each time it resolves `script-run-<id>`, reading the script from the run tenant's library or, for an inherited script, from the ancestor library that holds it. That library is found as a workflow name's holder is ([name resolution](#workflow-engine)): every tenant of the run tenant's library chain whose own library holds `<id>` is a holder, and `?origin=<tenant>` names the one meant. Without `origin`, more than one holder answers `409` `WORKFLOW_NAME_AMBIGUOUS` with the holders, nearest first, and so does, in a targeted request (`?tenant=`), a single holder that is the target or a tenant between the target and the caller; the controller never picks one silently. The one-step workflow's content hash binds the holder tenant and the script content: its step carries the script version's approval hash (`script_approval_hash`), so the hash changes when another library comes to hold the id or the content changes. It runs only while a person published the script version with a tap: a person published it (`POST /api/v1/scripts` or `POST /api/v1/scripts/{id}/versions`, `script:publish` with a tap) or approved that version with a tap (`POST /api/v1/automation/approvals/scripts`, see [Automation Grants and Approvals](#automation-grants-and-approvals)), and that person's account still exists. That person being disabled or no longer holding the permission does not stop it; a revocation of what the person set up does, for a publish or approval made before it or within about a minute after it, and the same person publishing the version again after that makes it runnable again. Both are bound to the version's approval hash: a version changed under the same id and version does not run. A version that reached the library another way, such as by git sync, does not run now until a person publishes or approves it with a tap. Every start checks this again.
 
 1. Optionally read the state with `GET /api/v1/scripts/{id}/versions/{version}/run-workflow`.
 2. Run it with `POST /api/v1/workflows/script-run-<id>/execute` (a tap). `version` is required and is the exact script version; it need not be the latest. Send the `content_hash` the read answered, so the run starts only on the content that was shown (`409` `CONTENT_HASH_MISMATCH` otherwise).
@@ -955,7 +955,7 @@ The step creates one run record and one job per targeted device. Every queued co
 }
 ```
 
-`state` is `published` when the script version runs now (a person published or approved it with a tap and still may) and `unpublished` otherwise. `content_hash` binds the holder tenant and the script content; send it with the execute request. Nothing is saved or published by this route, and there is no other route under this path.
+`state` is `published` when the script version runs now (a person published or approved it with a tap, that person's account still exists and what they set up has not been revoked since; a later change to their access does not stop it) and `unpublished` otherwise. `content_hash` binds the holder tenant and the script content; send it with the execute request. Nothing is saved or published by this route, and there is no other route under this path.
 
 | Status | Code | Meaning |
 |--------|------|---------|
@@ -3837,9 +3837,10 @@ the caller (`run_now_by`), and the run's origin stays the trigger.
    `owner_lost_access` when every drop had that reason, else `no_target`. A drop never
    stops the trigger.
 6. `version_not_found` — the pinned version does not exist; `version_not_verified` — it
-   has no publication, its publication no longer verifies (for example its publisher lost
-   `workflow:publish` or was disabled), or its content is not the content pinned in
-   `workflow_hash`. The trigger is not stopped.
+   has no publication, its publication no longer verifies (for example its passkey was
+   removed from its publisher, or an administrator revoked what its publisher set up; its
+   publisher being disabled or losing `workflow:publish` does not stop it), or its content
+   is not the content pinned in `workflow_hash`. The trigger is not stopped.
 
 A trigger with grant authority reads its grant right after the owner's account (see
 **Grant authority at fire** below), before the targets are resolved; approval for automation is
@@ -4651,7 +4652,7 @@ Errors: `400` `INVALID_VERSION` or `SESSION_REQUIRED`; `400` `SCRIPT_REFERENCE_U
 
 Body: the WebAuthn assertion produced for the `begin` challenge. The controller reloads the version and resolves its script references again, rebuilds the envelope from the current canonical hash and script bindings and refuses with `409` `VERSION_CHANGED` if it no longer equals the one issued (the version or a referenced library version changed since `begin`; a reference that no longer resolves is `400` `SCRIPT_REFERENCE_UNRESOLVED`), verifies the assertion under the account's registered credential and stores it, with the script bindings, as the version's publication. `200` with `name`, `version`, `content_hash`, `signer_account_id` and `signed_at`. A ceremony is single use: `400` `NO_ACTIVE_PUBLISH_SESSION`, `SESSION_EXPIRED` or `WEBAUTHN_VERIFY_ERROR`, `429` `THROTTLED`. Audit event `workflow.publish`.
 
-The controller holds no workflow-signing key. A publication is re-verified at every evaluation and start, applies no maximum age, and stops verifying when the version changes or moves tenant, when its stored script bindings differ from the signed ones, or when the signer's credential, account or `workflow:publish` permission is gone.
+The controller holds no workflow-signing key. A publication is re-verified at every evaluation and start, applies no maximum age, and stops verifying when the version changes or moves tenant, when its stored script bindings differ from the signed ones, when the signing passkey is no longer registered to the signer, when the controller holds no record of the signer account, or when an administrator revoked what the signer set up (a publication whose ceremony began before the revocation, or within about a minute after it). The signer being disabled or losing `workflow:publish` does not stop it.
 
 #### Script step
 
@@ -6104,7 +6105,7 @@ credential (permissions or `disabled` only) is not subject to it.
 ```
 
 Every field is optional. `revoke_set_up: true` also revokes every trigger and schedule
-the account owns once the update is written (see
+the account owns and every workflow version it published once the update is written (see
 [What an account set up](#what-an-account-set-up)); without it, the triggers keep
 running whatever the update changes. `reset_credentials: true` removes the account's passkeys,
 clears its software-authenticator flag, revokes its live sessions and mints a fresh
@@ -6139,8 +6140,8 @@ After the tenant scope and permission checks:
 **Response (200 OK):** the updated `AccountInfo` (with `enrollment_key` while a key is
 pending), plus `enrollment_magic_link` when `reset_credentials: true` minted a fresh
 one. A reset without `enrollment_request` leaves no pending key; any other update
-without `enrollment_request` keeps it. The response also carries `revoked_set_up` (and
-`revoke_failed`, `revoke_incomplete`), as described in
+without `enrollment_request` keeps it. The response also carries `revoked_set_up` and
+`publications_revoked` (and `revoke_failed`, `revoke_incomplete`), as described in
 [What an account set up](#what-an-account-set-up).
 
 #### GET /api/v1/accounts/{username}/webauthn/credentials
@@ -6382,9 +6383,9 @@ delete any account.
 **Parameters:**
 
 - `username` (path): Username of the account to delete
-- `revoke_set_up` (query, optional): `true` also revokes every trigger and schedule the
-  account owns once the account is deleted (never when the delete fails: `500
-  ACCOUNT_DELETE_FAILED`, the account stays disabled; retry to complete) (see
+- `revoke_set_up` (query, optional): `true` also revokes every workflow version the
+  account published, right after the account is disabled, and every trigger and schedule
+  it owns once the account is deleted (see
   [What an account set up](#what-an-account-set-up)). Without it, a deleted owner's
   triggers keep running when the owner was not root-bound (not root-scope, not of the root
   tenant); a root-bound owner's triggers outside the root tenant are refused with
@@ -6397,7 +6398,8 @@ delete any account.
   "data": {
     "username": "alice",
     "deleted": true,
-    "revoked_set_up": []
+    "revoked_set_up": [],
+    "publications_revoked": false
   },
   "timestamp": "2026-01-12T10:30:00Z"
 }
@@ -6406,27 +6408,38 @@ delete any account.
 Before the account record is removed the controller writes a deleted-account record (the
 account's ID, username, tenant, root scope, software-authenticator flag, passkey public
 keys and revoked credential IDs, and the delete time; no secret) that no account list,
-lookup or login reads; the fire-time trigger check decides a deleted owner on it.
+lookup or login reads; the fire-time trigger check decides a deleted owner on it. A
+publication the account signed stops verifying once the account is deleted.
 
 Returns `404 ACCOUNT_NOT_FOUND` if the account does not exist. Returns `500 ACCOUNT_DELETE_FAILED` when the deleted-account
 record could not be written or the durable record could not be deleted: the account stays disabled, its sessions and certificates are
-already revoked, nothing it set up is revoked, and a retry completes the delete.
+already revoked, no trigger it set up is revoked, and a retry completes the delete.
+`500 CERT_REVOKE_FAILED` and `500 SESSION_REVOKE_FAILED` likewise leave the account
+disabled and undeleted for a retry. With `revoke_set_up=true`, the account's set-up
+revocation record is stored right after the account is disabled, before any of these
+steps; when it cannot be stored the delete stops with `500 SET_UP_REVOCATION_FAILED`
+and the account stays disabled and undeleted for a retry. Every error after the disable
+carries `error.details.publications_revoked` (`true` when the record was stored and the
+account's workflow publications are revoked) and `error.details.revoke_incomplete: true`
+(no trigger was revoked), and the revocation is audited as `account.set_up_revoked`. A
+delete that succeeds with `revoke_set_up=true` has therefore always revoked the
+account's publications; only triggers can be left unrevoked.
 
 #### What an account set up
 
 A change to a person's access (account disabled, a permission or role removed, the
-account moved out of a tenant) leaves the triggers and schedules they own running while
-their pinned version still verifies. Verification needs the version's publisher account
-to exist, be enabled and hold `workflow:publish`, so a trigger pinned to a version its
-owner published is refused at every fire with `version_not_verified` once that owner is
-disabled or loses `workflow:publish`.
-Deleting the account stops them on its own only when the controller cannot show the
-owner was not root-bound (the account was root-scope or of the root tenant, or was
+account moved out of a tenant) leaves the triggers and schedules they own running, and
+the workflow versions they published verifying: verification of a publication checks its
+passkey signature against the credential registered to the publisher account, never
+whether that account is enabled or holds `workflow:publish`. Deleting the publisher's
+account stops their publications from verifying.
+Deleting the account stops its triggers on its own only when the controller cannot show
+the owner was not root-bound (the account was root-scope or of the root tenant, or was
 deleted by an earlier release): such a trigger outside the root tenant is refused with
 `owner_deleted` fire after fire and stopped once refused for at least five minutes; a
-deleted owner who was not
-root-bound keeps their triggers running. An administrator who changes or removes a person's access may also revoke
-what the person set up, in every tenant:
+deleted owner who was not root-bound keeps their triggers running. An administrator who
+changes or removes a person's access may also revoke what the person set up, in every
+tenant: their triggers and schedules, and every workflow version they published:
 
 - `PUT /api/v1/accounts/{username}` with `"revoke_set_up": true` in the body;
 - `DELETE /api/v1/accounts/{username}?revoke_set_up=true`;
@@ -6440,7 +6453,20 @@ what the person set up, in every tenant:
 The revocation runs only after the account change was written: a refused or failed
 change revokes nothing (an account delete whose durable delete fails answers `500
 ACCOUNT_DELETE_FAILED`, leaves the account disabled and revokes nothing). It runs to the
-end even when the client disconnects. Each trigger the account owns becomes inactive and is
+end even when the client disconnects.
+
+It first stores the account's set-up revocation record: one durable record per account,
+holding the time of the latest revocation (a later revocation moves it forward, an
+earlier one never moves it back), kept after the account is deleted. Every run start
+reads it fresh when it verifies a workflow publication (a manual run, a trigger fire and
+an automation grant run): a publication the account signed whose publish ceremony began
+before that time no longer verifies, in every tenant, so the start is refused
+(`version_not_verified` for a trigger, `SHARED_VERSION_NOT_VERIFIED` for a shared
+version, a refused start otherwise), whoever starts it or owns the trigger. A record that
+cannot be read refuses the start. Publishing the version again with a fresh ceremony makes
+it run again. A run already in progress is not stopped by it.
+
+Then each trigger the account owns becomes inactive and is
 unregistered, with `stopped` set to `{"reason": "owner_access_revoked", "at": ..., "by":
 <administrator>}`. The write is conditional on the stored owner: a trigger claimed by
 someone else in the meantime, or deleted, is left alone. Revoking twice is harmless. A
@@ -6471,7 +6497,8 @@ Each of these responses carries:
 |-------|---------|
 | `revoked_set_up` | IDs of the triggers this request revoked (an empty list when none were, or none was asked). |
 | `revoke_failed` | IDs of triggers that could not be revoked. Omitted when empty. |
-| `revoke_incomplete` | `true` when anything was not revoked: a trigger failed, a stored trigger could not be read (its owner is not known, so it is counted but not named), or the account's triggers could not be listed. Retry with the standalone route. Omitted when `false`. |
+| `publications_revoked` | `true` when the account's set-up revocation record was stored, so every workflow version it published is revoked; `false` when it was not asked for or the record could not be stored (the triggers are still revoked, and `revoke_incomplete` is `true`). |
+| `revoke_incomplete` | `true` when anything was not revoked: the set-up revocation record could not be stored, a trigger failed, a stored trigger could not be read (its owner is not known, so it is counted but not named), or the account's triggers could not be listed. Retry with the standalone route. Omitted when `false`. |
 
 Both lists name only triggers in tenants the caller can reach; the revocation itself
 covers every tenant. A trigger that was already revoked, was claimed by someone else or
@@ -6481,7 +6508,8 @@ is gone is in neither list.
 `account.deleted`, the new `account.role_revoked` for a role revoke, or
 `account.set_up_revoked` for the standalone route) records the choice as
 `revoke_set_up` and, when it was asked for, its outcome over every tenant, not only
-the tenants the caller can see: `revoked_count`, `revoke_failed_count`,
+the tenants the caller can see: `set_up_revoked_at` (the time stored in the set-up
+revocation record), `publications_revoked`, `revoked_count`, `revoke_failed_count`,
 `revoke_unreadable_count`, `revoke_not_listed` (the account's triggers could not be
 listed) and `revoke_incomplete`. Each trigger revoked is audited as `trigger.revoke` under the
 trigger's own tenant, naming the administrator; a trigger that could not be revoked is
@@ -6489,7 +6517,8 @@ audited as a `trigger.revoke` failure.
 
 #### POST /api/v1/accounts/{username}/revoke-set-up
 
-Revoke every trigger and schedule the account owns, without changing the account.
+Revoke every trigger and schedule the account owns and every workflow version it
+published, without changing the account.
 
 **Authentication:** Required  
 **Required permission:** `account:update`  
@@ -6505,7 +6534,8 @@ tenant returns `404 ACCOUNT_NOT_FOUND`.
 {
   "data": {
     "username": "alice",
-    "revoked_set_up": ["trg-1", "trg-2"]
+    "revoked_set_up": ["trg-1", "trg-2"],
+    "publications_revoked": true
   },
   "timestamp": "2026-01-12T10:30:00Z"
 }

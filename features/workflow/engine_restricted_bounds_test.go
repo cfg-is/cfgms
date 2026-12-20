@@ -380,7 +380,10 @@ func TestRestrictedBounds_GuardRunsBeforeEveryAllowedStepType(t *testing.T) {
 	assert.NotZero(t, allowed)
 
 	// The workers of a real fan-out are guarded too: the guard allows the fan-out step
-	// itself and refuses the first worker step, which stops the other workers.
+	// itself and refuses every worker step after it, which stops the run. The three
+	// workers run concurrently, so one, two or all three of them may reach the guard
+	// before the stop cancels the others: the guard runs once for the fan-out step and
+	// once for each worker that started, never fewer than two times nor more than four.
 	t.Run("fan_out workers", func(t *testing.T) {
 		engine, scripts := newRestrictedEngine(t)
 		var calls atomic.Int32
@@ -392,7 +395,8 @@ func TestRestrictedBounds_GuardRunsBeforeEveryAllowedStepType(t *testing.T) {
 		}
 		exec := runBounded(t, engine, fanOutWorkflow(3, 0, restrictedDelayStep("w")), fanOutItems(3), RestrictedOptions{RunGuard: guard})
 		assertStoppedWith(t, exec, StatusCancelled, ErrRestrictedRunGuardStopped, "grant revoked")
-		assert.EqualValues(t, 2, calls.Load())
+		assert.GreaterOrEqual(t, calls.Load(), int32(2), "the fan-out step and at least one worker are guarded")
+		assert.LessOrEqual(t, calls.Load(), int32(4), "no worker is guarded twice")
 		assert.Zero(t, scripts.runs.Load())
 	})
 }

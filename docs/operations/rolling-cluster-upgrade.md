@@ -166,7 +166,10 @@ A node of the previous revision does not know that a trigger's set-up was revoke
 its owner's access: an enable or update made through it clears the revocation. Finish
 the rollout before relying on a revocation, and run the standalone revoke
 (`POST /api/v1/accounts/{username}/revoke-set-up`) again for any account revoked during
-it. See [Workflows: when the owner's access changes](../administration/workflows.md#when-the-owners-access-changes).
+it. A node of the previous revision also neither stores nor reads the set-up revocation
+record that revokes a person's workflow publications: a run it starts still verifies a
+revoked person's publications, and a revoke made through it revokes their triggers only.
+It still refuses a publication whose signer is disabled or lacks `workflow:publish`. See [Workflows: when the owner's access changes](../administration/workflows.md#when-the-owners-access-changes).
 
 ### Which controls are automatic
 

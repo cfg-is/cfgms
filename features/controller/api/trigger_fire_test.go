@@ -325,9 +325,9 @@ func TestTriggerFire_Matrix(t *testing.T) {
 		assert.Equal(t, gus.ID, got.Owner)
 	})
 
-	// Last: the publisher loses workflow:publish, so no version verifies any more.
+	// Last: what the publisher set up is revoked, so no version verifies any more.
 	t.Run("pinned version whose publication no longer verifies", func(t *testing.T) {
-		f.pub.mutateAccount(t, func(a *account) { a.Permissions = nil })
+		revokeSetUpOf(t, f.server, f.pub.username)
 		reason, _ := f.fire(t, caller, "ok", nil)
 		assert.Equal(t, trigger.FireReasonVersionNotVerified, reason)
 		got := f.stored(t, alice, "ok")
@@ -336,16 +336,17 @@ func TestTriggerFire_Matrix(t *testing.T) {
 	})
 }
 
-// TestTriggerFire_PublisherDisabledVersionNotVerified: a disabled publisher's version
-// does not verify.
-func TestTriggerFire_PublisherDisabledVersionNotVerified(t *testing.T) {
+// TestTriggerFire_PublisherDisabledVersionStillVerified: a disabled publisher's version
+// still verifies, so a trigger pinned to it still fires.
+func TestTriggerFire_PublisherDisabledVersionStillVerified(t *testing.T) {
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
 	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
 	require.NoError(t, f.mgr.CreateTrigger(ctxFor(alice, tsMSPA), setupTrigger("p", "1.0.0", nil)))
 	f.pub.mutateAccount(t, func(a *account) { a.Disabled = true })
-	reason, _ := f.fire(t, alice, "p", nil)
-	assert.Equal(t, trigger.FireReasonVersionNotVerified, reason)
+	reason, exec := f.fire(t, alice, "p", nil)
+	assert.Empty(t, reason)
+	require.NotNil(t, exec)
 }
 
 // TestTriggerFire_AccountLookupErrorIsUnavailable: when the owner's account cannot be
