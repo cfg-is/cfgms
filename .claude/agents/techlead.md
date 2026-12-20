@@ -374,8 +374,12 @@ form the parser reads:
       Workflow changes are founder work in an interactive session, never a
       pipeline issue. One exception: a pin body (see `## Route`) filed with
       `--protected-approved`, whose change to each workflow file is only a
-      version, SHA, digest or checksum pin. File it by the pin rules; the
-      founder's approval on the host still applies. A pin body that changes
+      version, SHA, digest or checksum pin: the same action or image name,
+      and only its ref changes. A swap to another action or image is not a
+      pin. File it by the pin rules; the founder's approval on the host
+      still applies. Put "every other line of these workflow files" in its
+      `## Out of Scope`: the approval unlocks the whole file, and nothing at
+      build time limits the owner to the pin lines. A pin body that changes
       anything else in a workflow file gets the REJECT above.
     - For any other path in the list you may still file the body. Name each
       such path in your explanation and say that it needs the founder's
