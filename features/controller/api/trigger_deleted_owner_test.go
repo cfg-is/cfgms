@@ -285,8 +285,8 @@ func TestDeletedOwner_NonRootOwnerKeepsRunning(t *testing.T) {
 }
 
 // TestDeletedOwner_RevokeChoiceStillRevokes: a delete with the revoke choice revokes
-// what the person set up; without it their trigger keeps running. The standalone revoke
-// route answers 404 for a deleted username, as before.
+// what the person set up; without it their trigger keeps running. The username revoke
+// route answers 404 for a deleted username; the deleted-account route revokes it.
 func TestDeletedOwner_RevokeChoiceStillRevokes(t *testing.T) {
 	f := newSetUpFixture(t)
 	admin := testAdminPrincipal()
@@ -309,6 +309,10 @@ func TestDeletedOwner_RevokeChoiceStillRevokes(t *testing.T) {
 	assert.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
 	assert.Equal(t, "ACCOUNT_NOT_FOUND", errorCode(t, rec))
 	f.assertRunning(t, "b-msp")
+
+	rev := revokeDeletedSetUpOf(t, f.server, f.bob.ID)
+	assert.Equal(t, []string{"b-msp"}, rev.RevokedSetUp, "the deleted-account route revokes it")
+	f.assertRevoked(t, "b-msp", admin.ID)
 }
 
 // TestDeletedOwner_RootBoundOwnerFailsClosedOutsideRoot: a root-scope owner and an owner

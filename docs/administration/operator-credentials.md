@@ -1187,12 +1187,12 @@ cfg account delete <username> [--force] [--revoke-set-up]
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--force` | false | Skip confirmation prompt |
-| `--revoke-set-up` | false | Also revoke the schedules and triggers the person set up, once the account is deleted (the person's set-up revocation is stored before the account is removed). Sent only when given |
+| `--revoke-set-up` | false | Also revoke the workflow versions the person published (before the account is removed) and the schedules and triggers they set up (once it is deleted). Sent only when given |
 | `--url` | env/bundle | Override controller URL |
 
-Deleting the account stops the workflow versions the person published from verifying, with
-or without `--revoke-set-up`. Without `--revoke-set-up`, the triggers the person set up are
-left as they are: when the
+Without `--revoke-set-up`, the workflow versions the person published keep verifying (the
+deleted-account record keeps their passkey public keys), and the triggers the person set up
+are left as they are: when the
 person was not root-bound (not root-scope and not of the root tenant) they keep running;
 otherwise a trigger outside the root tenant is refused (`owner_deleted`) and the controller
 stops it once it has been refused, fire after fire, for at least five minutes (see
@@ -1202,12 +1202,11 @@ when the revocation is incomplete or not confirmed. The person's set-up revocati
 which revokes their workflow versions, is stored before the account is removed: when it
 cannot be stored the delete fails (`SET_UP_REVOCATION_FAILED`), the account stays disabled,
 and running the delete again retries both. So after a delete only triggers can be left
-unrevoked. The account is gone by then, so
-`cfg account revoke-set-up` answers 404 and is not the retry: the warning says instead that
-the triggers not revoked keep running, except one outside the root tenant whose owner was
-root-bound, which is refused as `owner_deleted` fire after fire and stopped once refused for
-at least five minutes, and
-that they can be claimed or deleted (`cfg workflow trigger claim|delete`).
+unrevoked. The account is gone by then, so `cfg account revoke-set-up <username>` answers
+404; the warning names the retry, `cfg account deleted revoke-set-up <id>` (the account ID
+is in `cfg account deleted list`), and says that until then the triggers not revoked keep
+running, except one outside the root tenant whose owner was root-bound, which is refused as
+`owner_deleted` fire after fire and stopped once refused for at least five minutes.
 
 ### cfg account set-up
 
@@ -1225,8 +1224,9 @@ answer (`GET /api/v1/accounts/{username}/set-up`). The list needs `trigger:manag
 
 ### cfg account revoke-set-up
 
-Revokes every schedule and trigger the account owns, in the tenants you can see, and every
-workflow version the account published, without changing the account. Use it to retry an incomplete revocation or to revoke later. It asks
+Revokes every schedule and trigger the account owns, in every tenant (the response names
+only those in tenants you can see), and every workflow version the account published,
+without changing the account. Use it to retry an incomplete revocation or to revoke later. It asks
 for confirmation unless `--force` is given, and calls
 `POST /api/v1/accounts/{username}/revoke-set-up`.
 
@@ -1235,6 +1235,45 @@ cfg account revoke-set-up <username> [--force] [--json]
 ```
 
 The output and the exit status are those of `--revoke-set-up` on `cfg account update`.
+
+### cfg account deleted
+
+A deleted person's schedules and triggers keep running (unless the person was root-bound;
+see `cfg account delete` above) and the workflow versions they published keep verifying
+until an administrator revokes what that person set up. `cfg account deleted` keeps that
+possible after the delete. A deleted account is named by its account ID: a username can be
+used again by a new account.
+
+```
+cfg account deleted list [--json]
+cfg account deleted set-up <id> [--json]
+cfg account deleted revoke-set-up <id> [--force] [--json]
+```
+
+`list` prints the deleted accounts in the tenants you can see
+(`GET /api/v1/deleted-accounts`, which needs `account:list`), most recently deleted first,
+with the columns ID, USERNAME, TENANT (the root tenant for a root-scope account), ROOT
+(`yes` for a root-scope account) and DELETED. A stored record that cannot be read is not
+listed; for a root administrator the count of such records is printed as a warning on
+standard error. A record whose account still exists (a delete that did not complete) is
+not listed, and `set-up` and `revoke-set-up` answer that the account is not deleted: use
+the account commands on it, or retry the delete.
+
+`set-up` lists the schedules and triggers the deleted account owns, as `cfg account
+set-up` does for a live account (`GET /api/v1/deleted-accounts/{id}/set-up`, which needs
+`trigger:manage` and `account:get`).
+
+`revoke-set-up` revokes every schedule and trigger the deleted account owns, in every
+tenant (the response names only those in tenants you can see), and every workflow version
+the person published
+(`POST /api/v1/deleted-accounts/{id}/revoke-set-up`, which needs `account:update` and takes
+a presence tap, as `cfg account revoke-set-up` does). It asks for confirmation unless
+`--force` is given. The output and the exit status are those of `cfg account
+revoke-set-up`: the warning on standard error and a non-zero exit status when the
+revocation is incomplete (including when the publications were not revoked or the
+controller does not say whether they were), with the retry `cfg account deleted
+revoke-set-up <id>`. An unknown ID and one outside your scope both answer `deleted account
+not found`.
 
 ### cfg account bind-cert
 
@@ -1404,9 +1443,7 @@ cfg account rotate-cert <username> <old_serial> --new-serial <s> [--force]
 
 Changing a person's access does not stop the schedules and triggers they set up or the
 workflow versions they published: by default the triggers keep running, the person stays
-their owner and the published versions keep verifying. Deleting the account is the
-exception for publications: it stops the person's published versions from verifying, and
-the delete dialog says so. In the web console, the
+their owner and the published versions keep verifying. In the web console, the
 **Accounts** screen offers an explicit choice, off by default, **Also revoke the
 schedules, triggers and workflow publications this person set up**, in the confirm step of each change that
 takes access away: disabling the account, saving a permission list that lacks a
@@ -1425,18 +1462,29 @@ IDs, and that the workflow versions the person published were revoked. When the 
 reports the revocation as incomplete, or its answer does not confirm the revocation, the
 screen names the triggers that could not be revoked, says when the workflow publications
 were not revoked or the controller did not say whether they were, and offers
-**Retry revoke**, which calls the standalone route. After a delete there is no Retry,
-because the route needs the account: the triggers not revoked keep running, except one
+**Retry revoke**, which calls the standalone route; after a delete it calls the
+deleted-account route (`POST /api/v1/deleted-accounts/{id}/revoke-set-up`), and the
+screen says that until the retry succeeds the triggers not revoked keep running, except one
 outside the root tenant whose owner was root-bound, which is refused as `owner_deleted` fire
-after fire and stopped once refused for at least five minutes; they can be claimed or deleted
-from the trigger list.
+after fire and stopped once refused for at least five minutes.
 
 Each account row also has **Revoke what this person set up**, which lists the same
 things and, after a confirmation, revokes them without changing the account
 (`POST /api/v1/accounts/{username}/revoke-set-up`, which needs `account:update`). The
 console does not hide the action from a caller without that permission; the controller
-refuses it and the dialog shows the refusal. See
-[Workflow Triggers: when the owner's access changes](workflows.md#when-the-owners-access-changes)
+refuses it and the dialog shows the refusal.
+
+The **Deleted accounts** tab lists the deleted accounts you can see
+(`GET /api/v1/deleted-accounts`): username, tenant (marked root scope for a root-scope
+account), when it was deleted and the account ID, and, for a root administrator, a count
+of stored records that could not be read when there are any. Each row has **Revoke what this person set up**, with the
+same confirmation (listing the schedules and triggers the deleted account owns, from
+`GET /api/v1/deleted-accounts/{id}/set-up`) and the same outcome display and **Retry
+revoke** as for a live account (`POST /api/v1/deleted-accounts/{id}/revoke-set-up`, which
+needs `account:update`). Until it is used, a deleted person's triggers keep running
+(unless the person was root-bound) and the workflow versions they published keep verifying.
+
+See [Workflow Triggers: when the owner's access changes](workflows.md#when-the-owners-access-changes)
 and [REST API: what an account set up](../api/rest-api.md#what-an-account-set-up).
 
 ## Agent software authenticator

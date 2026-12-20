@@ -87,6 +87,7 @@ Subcommands:
   delete      Delete an account (offboarding cascade)
   set-up      List the schedules and triggers an account set up
   revoke-set-up Revoke the schedules, triggers and workflow publications an account set up
+  deleted     List deleted accounts and revoke what a deleted person set up
 
   bind-cert   Bind an mTLS certificate serial to an account
   certs       List bound mTLS certificates for an account
@@ -234,19 +235,18 @@ disable → revoke bound certificates → revoke sessions → delete.
 
 This is irreversible. Use --force to skip the interactive confirmation prompt.
 
-The workflow versions the person published stop verifying once the account is deleted.
-Without --revoke-set-up the schedules and triggers the person set up keep running. Only a
-trigger outside the root tenant whose owner was root-bound (root-scope or in the root
-tenant), or was deleted with no deleted-account record, is refused (owner_deleted) fire after
-fire and stopped once it has been refused for at least five minutes. With --revoke-set-up the
-person's set-up revocation is stored before the account is removed (when that cannot be
-stored the delete fails and the account stays, disabled: run the delete again), and the
-triggers are revoked once the account is deleted: each stops, cannot be enabled again and
-runs only after a person claims it. The exit status is non-zero when the revocation is
-incomplete or the controller does not confirm it; the account is gone then, so the
-standalone route cannot retry it: the triggers not revoked follow the rule above, or can be
-claimed or deleted ('cfg workflow trigger claim|delete'). See what is covered with
-'cfg account set-up <username>' first.
+Without --revoke-set-up the schedules and triggers the person set up keep running, and the
+workflow versions they published keep verifying. Only a trigger outside the root tenant whose
+owner was root-bound (root-scope or in the root tenant), or was deleted with no deleted-account
+record, is refused (owner_deleted) fire after fire and stopped once it has been refused for at
+least five minutes. With --revoke-set-up every workflow version the person published is
+revoked before the account is removed (when that cannot be stored the delete fails and the
+account stays, disabled: run the delete again), and the triggers are revoked once the account
+is deleted: each stops, cannot be enabled again and runs only after a person claims it. The
+exit status is non-zero when the revocation is incomplete or the controller does not confirm
+it; retry it with 'cfg account deleted revoke-set-up <id>' (the account ID is in 'cfg account
+deleted list'). That verb also revokes, at any later time, what a person deleted without
+--revoke-set-up set up. See what is covered with 'cfg account set-up <username>' first.
 
 Examples:
   cfg account delete alice

@@ -80,8 +80,8 @@ Bulk approvals (approve-all, approve-by-CIDR) skip registrations the caller may 
 
 **Identity and credential reads.** A client tenant's accounts, certificates, tokens, sessions, roles and cases are that tenant's business data. A root caller subject to the boundary reads them per owning tenant:
 
-- **Lists** (`GET /api/v1/accounts`, `/certificates`, `/sessions`, `/credential-requests`, `/credential-requests/orphaned`, `/registration/tokens`, `/registration/pending`, `/api-keys`, `/cases`, `/rbac/roles`; `/roles` and `/registration/ip-trust` take an explicit `tenant` and answer the challenge for a client tenant) return only records owned by the root tenant plus tenants covered by an active crossing. Root-scope operator accounts belong to the root tenant. Records of other tenants are omitted silently.
-- **By-ID reads** (`GET /api/v1/accounts/{username}` and its `/certs`, `/webauthn/credentials` and `/set-up` sub-routes, `/certificates/{serial}`, `/registration/tokens/{token}`, `/api-keys/{id}`, `/cases/{id}`, `/rbac/roles/{id}`, `/roles/{name}`, `/rbac/subjects/{id}/roles`) of a client tenant's record return `401` with the tenant-crossing challenge. An unknown ID is still `404`.
+- **Lists** (`GET /api/v1/accounts`, `/deleted-accounts`, `/certificates`, `/sessions`, `/credential-requests`, `/credential-requests/orphaned`, `/registration/tokens`, `/registration/pending`, `/api-keys`, `/cases`, `/rbac/roles`; `/roles` and `/registration/ip-trust` take an explicit `tenant` and answer the challenge for a client tenant) return only records owned by the root tenant plus tenants covered by an active crossing. Root-scope operator accounts belong to the root tenant. Records of other tenants are omitted silently.
+- **By-ID reads** (`GET /api/v1/accounts/{username}` and its `/certs`, `/webauthn/credentials` and `/set-up` sub-routes, `/deleted-accounts/{id}/set-up`, `/certificates/{serial}`, `/registration/tokens/{token}`, `/api-keys/{id}`, `/cases/{id}`, `/rbac/roles/{id}`, `/roles/{name}`, `/rbac/subjects/{id}/roles`) of a client tenant's record return `401` with the tenant-crossing challenge. An unknown ID is still `404`.
 - A root operator still reads their own account, passkeys, sessions and API keys, root-tenant records, and system roles (which belong to no tenant) with no crossing.
 - `GET /api/v1/certificates/revocation-manifest` stays available to an unrestricted root caller without a crossing. It is a signed, fleet-wide platform trust artifact that lists revoked serials with no tenant attribution, not tenant business data; tenant-scoped callers still receive `403`.
 
@@ -727,7 +727,7 @@ Publishes a version; the script id is the path `{id}`. When `metadata.id` is pre
 
 **Publishing approves nothing.** Whether a published version may run under an automation grant is decided as before by the content-approval evaluator and the library mode (`signed`, `approve` or `comment`); see [Automation Grants and Approvals](#automation-grants-and-approvals). Pre-approval is a separate action. The response carries `approval_hash`, the hash a later approval names. In `comment` library mode a version whose content carries the pre-approval header declaration is pre-approved by the declaration alone, so publishing it makes it runnable under a grant ([residual risk (c)](../security/automation-grants.md#c-comment-mode-makes-repository-write-access-equal-to-system-execution-through-automation)).
 
-**Publishing records the publisher.** A publish by a person (an account-bound session; an admin certificate has no account) also writes a publication record naming the person, the tenant, the script id, the version and its approval hash, after the `script.publish` event and the version store; an identical re-publish (`200`, `"created": false`) writes it again and names the latest publisher. The record is what lets a person [run the version now](#run-now-of-a-library-script) while the publisher's account exists and until what the publisher set up is revoked; the publisher being disabled or no longer holding `script:publish` does not stop it. If the record cannot be written the response is `500` `PUBLISH_INCOMPLETE` and the version, which is stored, does not run now until it is published again. Without the store that keeps the record the routes answer `503` `SERVICE_UNAVAILABLE` and nothing is stored. Only the controller writes the record; git sync never does, so a version received by sync does not run now until a person publishes or approves it with a tap.
+**Publishing records the publisher.** A publish by a person (an account-bound session; an admin certificate has no account) also writes a publication record naming the person, the tenant, the script id, the version and its approval hash, after the `script.publish` event and the version store; an identical re-publish (`200`, `"created": false`) writes it again and names the latest publisher. The record is what lets a person [run the version now](#run-now-of-a-library-script) while the publisher's account exists, or the controller holds the deleted-account record of a deleted publisher, and until what the publisher set up is revoked (a person deleted with no such record leaves nothing that stands); the publisher being disabled or no longer holding `script:publish` does not stop it. If the record cannot be written the response is `500` `PUBLISH_INCOMPLETE` and the version, which is stored, does not run now until it is published again. Without the store that keeps the record the routes answer `503` `SERVICE_UNAVAILABLE` and nothing is stored. Only the controller writes the record; git sync never does, so a version received by sync does not run now until a person publishes or approves it with a tap.
 
 **Audit.** A new version stores the high-severity audit event `script.publish` (result `success`, details `id`, `version`, `content_hash`, `signed`, `actor`) in the audit store before anything is stored. If the event cannot be stored the response is `500` `AUDIT_UNAVAILABLE` and nothing is stored. A follow-up `script.publish` event, written after that first event, always carries the detail `outcome`:
 
@@ -955,7 +955,7 @@ The step creates one run record and one job per targeted device. Every queued co
 }
 ```
 
-`state` is `published` when the script version runs now (a person published or approved it with a tap, that person's account still exists and what they set up has not been revoked since; a later change to their access does not stop it) and `unpublished` otherwise. `content_hash` binds the holder tenant and the script content; send it with the execute request. Nothing is saved or published by this route, and there is no other route under this path.
+`state` is `published` when the script version runs now (a person published or approved it with a tap, that person's account exists or, once deleted, the controller holds their deleted-account record, and what they set up has not been revoked since; a later change to their access does not stop it) and `unpublished` otherwise. `content_hash` binds the holder tenant and the script content; send it with the execute request. Nothing is saved or published by this route, and there is no other route under this path.
 
 | Status | Code | Meaning |
 |--------|------|---------|
@@ -4652,7 +4652,7 @@ Errors: `400` `INVALID_VERSION` or `SESSION_REQUIRED`; `400` `SCRIPT_REFERENCE_U
 
 Body: the WebAuthn assertion produced for the `begin` challenge. The controller reloads the version and resolves its script references again, rebuilds the envelope from the current canonical hash and script bindings and refuses with `409` `VERSION_CHANGED` if it no longer equals the one issued (the version or a referenced library version changed since `begin`; a reference that no longer resolves is `400` `SCRIPT_REFERENCE_UNRESOLVED`), verifies the assertion under the account's registered credential and stores it, with the script bindings, as the version's publication. `200` with `name`, `version`, `content_hash`, `signer_account_id` and `signed_at`. A ceremony is single use: `400` `NO_ACTIVE_PUBLISH_SESSION`, `SESSION_EXPIRED` or `WEBAUTHN_VERIFY_ERROR`, `429` `THROTTLED`. Audit event `workflow.publish`.
 
-The controller holds no workflow-signing key. A publication is re-verified at every evaluation and start, applies no maximum age, and stops verifying when the version changes or moves tenant, when its stored script bindings differ from the signed ones, when the signing passkey is no longer registered to the signer, when the controller holds no record of the signer account, or when an administrator revoked what the signer set up (a publication whose ceremony began before the revocation, or within about a minute after it). The signer being disabled or losing `workflow:publish` does not stop it.
+The controller holds no workflow-signing key. A publication is re-verified at every evaluation and start, applies no maximum age, and stops verifying when the version changes or moves tenant, when its stored script bindings differ from the signed ones, when the signing passkey is no longer registered to the signer, when the controller holds no record of the signer account, or when an administrator revoked what the signer set up (a publication whose ceremony began before the revocation, or within about a minute after it). The signer being disabled, losing `workflow:publish` or being deleted does not stop it: a deleted signer is verified against the passkey public keys its deleted-account record keeps. An account deleted by an earlier release has no such record, and its publications stop verifying.
 
 #### Script step
 
@@ -6408,12 +6408,25 @@ delete any account.
 Before the account record is removed the controller writes a deleted-account record (the
 account's ID, username, tenant, root scope, software-authenticator flag, passkey public
 keys and revoked credential IDs, and the delete time; no secret) that no account list,
-lookup or login reads; the fire-time trigger check decides a deleted owner on it. A
-publication the account signed stops verifying once the account is deleted.
+lookup or login reads; the fire-time trigger check decides a deleted owner on it, and
+a publication the account signed keeps verifying against the public keys it keeps.
 
-Returns `404 ACCOUNT_NOT_FOUND` if the account does not exist. Returns `500 ACCOUNT_DELETE_FAILED` when the deleted-account
-record could not be written or the durable record could not be deleted: the account stays disabled, its sessions and certificates are
-already revoked, no trigger it set up is revoked, and a retry completes the delete.
+Returns `404 ACCOUNT_NOT_FOUND` if the account does not exist. The deleted-account record
+is written from the account record as stored at that point, and the account record is
+then confirmed unchanged at the version read before it is removed (a change in between,
+such as a passkey revoked meanwhile, writes the record again from the changed account).
+A passkey revoked, or reset away, on a disabled account that has a deleted-account record
+(a delete in progress or one that failed) is removed from that record as well; when the
+record cannot be updated the revoke answers `500` and a retry completes it. When another
+delete of the same account completed first, the delete finds the account record gone and
+the deleted-account record there and answers as a successful delete (running its
+`revoke_set_up` choice).
+Returns `500 ACCOUNT_DELETE_FAILED` when the deleted-account record could not be written,
+the durable record could not be deleted, or the account changed in a way the delete
+cannot carry (it is no longer disabled, it holds a certificate bound after the
+certificates were revoked, or it kept changing): the account stays disabled, its sessions
+and certificates are already revoked, no trigger it set up is revoked, and a retry
+completes the delete.
 `500 CERT_REVOKE_FAILED` and `500 SESSION_REVOKE_FAILED` likewise leave the account
 disabled and undeleted for a retry. With `revoke_set_up=true`, the account's set-up
 revocation record is stored right after the account is disabled, before any of these
@@ -6430,9 +6443,10 @@ account's publications; only triggers can be left unrevoked.
 A change to a person's access (account disabled, a permission or role removed, the
 account moved out of a tenant) leaves the triggers and schedules they own running, and
 the workflow versions they published verifying: verification of a publication checks its
-passkey signature against the credential registered to the publisher account, never
-whether that account is enabled or holds `workflow:publish`. Deleting the publisher's
-account stops their publications from verifying.
+passkey signature against the credential registered to the publisher account (or, for
+a deleted account, kept in its deleted-account record), never whether that account is
+enabled or holds `workflow:publish`. An account deleted by an earlier release has no
+deleted-account record, and its publications stop verifying.
 Deleting the account stops its triggers on its own only when the controller cannot show
 the owner was not root-bound (the account was root-scope or of the root tenant, or was
 deleted by an earlier release): such a trigger outside the root tenant is refused with
@@ -6448,7 +6462,9 @@ tenant: their triggers and schedules, and every workflow version they published:
   scope, by a caller who also holds `account:update`. Otherwise the whole request is
   refused with `403 REVOKE_SET_UP_NOT_PERMITTED` before the role is revoked, so nothing
   half-happens;
-- `POST /api/v1/accounts/{username}/revoke-set-up`, on its own (below).
+- `POST /api/v1/accounts/{username}/revoke-set-up`, on its own (below);
+- `POST /api/v1/deleted-accounts/{id}/revoke-set-up`, on its own, for an account that
+  was deleted ([Deleted accounts](#deleted-accounts)).
 
 The revocation runs only after the account change was written: a refused or failed
 change revokes nothing (an account delete whose durable delete fails answers `500
@@ -6498,7 +6514,7 @@ Each of these responses carries:
 | `revoked_set_up` | IDs of the triggers this request revoked (an empty list when none were, or none was asked). |
 | `revoke_failed` | IDs of triggers that could not be revoked. Omitted when empty. |
 | `publications_revoked` | `true` when the account's set-up revocation record was stored, so every workflow version it published is revoked; `false` when it was not asked for or the record could not be stored (the triggers are still revoked, and `revoke_incomplete` is `true`). |
-| `revoke_incomplete` | `true` when anything was not revoked: the set-up revocation record could not be stored, a trigger failed, a stored trigger could not be read (its owner is not known, so it is counted but not named), or the account's triggers could not be listed. Retry with the standalone route. Omitted when `false`. |
+| `revoke_incomplete` | `true` when anything was not revoked: the set-up revocation record could not be stored, a trigger failed, a stored trigger could not be read (its owner is not known, so it is counted but not named), or the account's triggers could not be listed. Retry with the standalone route (`POST /api/v1/deleted-accounts/{id}/revoke-set-up` once the account is deleted). Omitted when `false`. |
 
 Both lists name only triggers in tenants the caller can reach; the revocation itself
 covers every tenant. A trigger that was already revoked, was claimed by someone else or
@@ -6506,12 +6522,14 @@ is gone is in neither list.
 
 **Audit:** the account change's event (`account.updated`, `account.disabled`, `account.enabled`, `account.credentials_reset`,
 `account.deleted`, the new `account.role_revoked` for a role revoke, or
-`account.set_up_revoked` for the standalone route) records the choice as
+`account.set_up_revoked` for the standalone routes) records the choice as
 `revoke_set_up` and, when it was asked for, its outcome over every tenant, not only
 the tenants the caller can see: `set_up_revoked_at` (the time stored in the set-up
 revocation record), `publications_revoked`, `revoked_count`, `revoke_failed_count`,
 `revoke_unreadable_count`, `revoke_not_listed` (the account's triggers could not be
-listed) and `revoke_incomplete`. Each trigger revoked is audited as `trigger.revoke` under the
+listed) and `revoke_incomplete`. An `account.set_up_revoked` event has the result
+`failure` unless the set-up revocation record was stored and nothing was left unrevoked.
+Each trigger revoked is audited as `trigger.revoke` under the
 trigger's own tenant, naming the administrator; a trigger that could not be revoked is
 audited as a `trigger.revoke` failure.
 
@@ -6584,6 +6602,123 @@ the caller can reach.
 `stopped_reason` is present only for a stopped trigger. Returns `503
 SERVICE_UNAVAILABLE` when triggers are not available and `500 STORE_ERROR` when the
 store cannot be read.
+
+### Deleted accounts
+
+A deleted person's triggers and schedules keep running (unless the controller cannot show
+the owner was not root-bound; see [What an account set up](#what-an-account-set-up)) and
+the workflow versions they published keep verifying, against the passkey public keys
+the deleted-account record keeps, until an administrator revokes what that person set
+up. These routes keep that revocation possible after the delete. They name a deleted
+account by its account ID, under their own prefix: a username can be used again, and
+`deleted` is a valid username.
+
+Each route decides the caller's scope on a deleted-account record as the account routes
+decide it for a live account in the record's tenant: a tenant administrator reaches the
+records of the tenants in their subtree, a root-scope account's record only a caller who
+can reach a root-scope account, and a root caller subject to the tenant-crossing
+boundary needs a crossing for a client tenant's record. When the account record with
+that ID still exists (its removal failed after the deleted-account record was written),
+the account is not deleted: the list leaves the record out, and the `{id}` routes decide
+the scope on the account record and answer a caller who may reach it `404
+ACCOUNT_NOT_DELETED` (use the [account routes](#web-accounts) on it, or retry the delete), a
+caller who may not the plain `404 ACCOUNT_NOT_FOUND`.
+
+The deleted-account record is written from the account record as stored at the end of
+the delete, never from the copy read when it started: a passkey revoked while the delete
+runs is not kept. The record also keeps the account's bound certificates (public data),
+which the software-authenticator policy reads for a root-scope account.
+
+#### GET /api/v1/deleted-accounts
+
+List the deleted accounts in the caller's scope, most recently deleted first.
+
+**Authentication:** Required  
+**Required permission:** `account:list`  
+**Assurance:** as for `GET /api/v1/accounts` (a read: no Strong session or presence tap)
+
+**Response (200 OK):**
+
+```json
+{
+  "data": {
+    "deleted_accounts": [
+      {
+        "id": "3f0c6a52-1c1e-4b7e-9d43-2a7f6c1e9b10",
+        "username": "alice",
+        "tenant_id": "acme-corp",
+        "root_scope": false,
+        "deleted_at": "2026-01-12T10:30:00Z"
+      }
+    ],
+    "skipped": 0
+  },
+  "timestamp": "2026-01-12T10:35:00Z"
+}
+```
+
+`tenant_id` is the deployment's root tenant for a root-scope account (`root_scope:
+true`), as in the account list. `skipped` counts the stored deleted-account records that
+do not decode, for an unrestricted root caller only (`0` for every other caller); they are
+never named, since their tenant cannot be known. Returns `503 SERVICE_UNAVAILABLE` when
+the account store is not wired and `500 STORE_ERROR` when it (or the account records it
+is checked against) cannot be listed.
+
+#### POST /api/v1/deleted-accounts/{id}/revoke-set-up
+
+Revoke every trigger and schedule the deleted account owns, in every tenant (the response
+names only those in tenants the caller can reach), and every workflow version it
+published: [`POST /api/v1/accounts/{username}/revoke-set-up`](#post-apiv1accountsusernamerevoke-set-up)
+for a deleted account.
+
+**Authentication:** Required  
+**Required permission:** `account:update`  
+**Assurance:** as for `POST /api/v1/accounts/{username}/revoke-set-up` (strong session
+and a presence tap)
+
+**Tenant scope:** an unknown ID, an ID outside the caller's scope and a record that is not
+valid all return the same `404 ACCOUNT_NOT_FOUND`; a root caller subject to the
+tenant-crossing boundary gets the crossing challenge for a client tenant's record. An ID
+whose account record still exists returns `404 ACCOUNT_NOT_DELETED` (see above) and
+revokes nothing. A store failure returns `500 STORE_ERROR`. A second call succeeds again:
+it moves the recorded revocation time to that call and names no trigger already revoked.
+
+**Response (200 OK):**
+
+```json
+{
+  "data": {
+    "id": "3f0c6a52-1c1e-4b7e-9d43-2a7f6c1e9b10",
+    "username": "alice",
+    "revoked_set_up": ["trg-1", "trg-2"],
+    "publications_revoked": true
+  },
+  "timestamp": "2026-01-12T10:40:00Z"
+}
+```
+
+The fields are those of [What an account set up](#what-an-account-set-up):
+`publications_revoked: false` with `revoke_incomplete: true` when the set-up revocation
+record could not be stored (the triggers are still revoked); retry the route. The route
+emits one `account.set_up_revoked` event under the deleted account's tenant (the system
+tenant for a root-scope account), with `deleted: true`, `account_id` and the outcome
+fields above, plus a `trigger.revoke` event per trigger.
+
+#### GET /api/v1/deleted-accounts/{id}/set-up
+
+List the triggers and schedules the deleted account owns: what a revoke would stop. The
+response is that of [`GET /api/v1/accounts/{username}/set-up`](#get-apiv1accountsusernameset-up).
+
+**Authentication:** Required  
+**Required permission:** `trigger:manage` (the route gate) and `account:get` (checked in
+the handler: `403 INSUFFICIENT_PERMISSIONS` without it)  
+**Assurance:** as for `GET /api/v1/accounts/{username}/set-up` (a Strong session and no
+presence tap)
+
+**Tenant scope:** as for the revoke above, with the read rule of `GET
+/api/v1/accounts/{username}`: an unknown ID and one outside the caller's scope return the
+same `404 ACCOUNT_NOT_FOUND`, and an ID whose account record still exists `404
+ACCOUNT_NOT_DELETED`. The list holds only triggers in tenants the caller can reach.
 
 ## Alerts
 

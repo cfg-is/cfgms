@@ -223,10 +223,14 @@ func (s *Server) VerifyWorkflowPublication(ctx context.Context, tenantID string,
 // publicationSignerByID is the signer account accountID as the durable store holds it
 // now, never the account cache, seen through permittedAccountView (Issue #6143: a
 // publication signed by a software credential the policy no longer permits stops
-// verifying, and verifies again when it is back on). It is (nil, nil) when the store
-// holds no such account: a deleted signer's publications do not verify.
+// verifying, and verifies again when it is back on). When the account is gone it is the
+// account's deleted-account record (deletedAccountByID), which keeps the passkey public
+// keys and revoked credential IDs, seen the same way: a deleted signer counts like a
+// disabled one (Epic #6490). It is (nil, nil) when the store holds neither, as for an
+// account deleted by an earlier release; a deleted-account record that cannot be read or
+// is not valid is an error. Either way the publication does not verify.
 func (s *Server) publicationSignerByID(ctx context.Context, accountID string) (workflow.PublicationSigner, error) {
-	acct, err := s.loadAccountByIDFresh(ctx, accountID)
+	acct, err := s.accountOrDeletedRecord(ctx, accountID)
 	if err != nil || acct == nil {
 		return nil, err
 	}

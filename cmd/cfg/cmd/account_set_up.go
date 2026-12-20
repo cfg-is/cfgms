@@ -103,12 +103,13 @@ Examples:
 var accountRevokeSetUpCmd = &cobra.Command{
 	Use:   "revoke-set-up <username>",
 	Short: "Revoke the schedules, triggers and workflow publications an account set up",
-	Long: `Revoke every schedule and trigger the account owns, in the tenants you can see, and every
-workflow version the account published. A revoked trigger stops with the reason
-owner_access_revoked and your name; it cannot be enabled again, and runs only after a person
-claims it ('cfg workflow trigger claim <id> --version <version>'). A revoked publication stops
-verifying in every tenant, so no manual run, trigger or automation grant starts that version
-until a person who may publish publishes it again. The account itself is not changed.
+	Long: `Revoke every schedule and trigger the account owns, in every tenant (the response names
+only those in tenants you can see), and every workflow version the account published. A
+revoked trigger stops with the reason owner_access_revoked and your name; it cannot be
+enabled again, and runs only after a person claims it ('cfg workflow trigger claim <id>
+--version <version>'). A revoked publication stops verifying in every tenant, so no manual
+run, trigger or automation grant starts that version until a person who may publish
+publishes it again. The account itself is not changed.
 
 This is the same revocation as --revoke-set-up on 'cfg account update' and 'cfg account delete';
 use it to retry one that was incomplete, or to revoke later. Without a revocation, the person's
@@ -130,10 +131,8 @@ func init() {
 	accountUpdateCmd.Flags().BoolVar(&accountUpdateRevokeSetUp, "revoke-set-up", false, revokeSetUpFlagHelp+
 		". Only with --disabled=true or --permission (a change that can remove access). The exit status is non-zero "+
 		"when the revocation is incomplete or the controller does not confirm it")
-	accountDeleteCmd.Flags().BoolVar(&accountDeleteRevokeSetUp, "revoke-set-up", false,
-		"Also revoke the schedules and triggers this person set up. Without it they keep running, except as the deleted-owner "+
-			"rule refuses them; the workflow versions the person published stop verifying once the account is deleted either way. "+
-			"The exit status is non-zero when the revocation is incomplete or the controller does not confirm it")
+	accountDeleteCmd.Flags().BoolVar(&accountDeleteRevokeSetUp, "revoke-set-up", false, revokeSetUpFlagHelp+
+		". The exit status is non-zero when the revocation is incomplete or the controller does not confirm it")
 	accountSetUpCmd.Flags().BoolVar(&accountJSONOutput, "json", false, "Emit JSON output")
 	accountRevokeSetUpCmd.Flags().BoolVar(&accountForce, "force", false, "Skip confirmation prompt")
 	accountRevokeSetUpCmd.Flags().BoolVar(&accountJSONOutput, "json", false, "Emit JSON output")
@@ -214,15 +213,21 @@ func decodeSetUpRevocation(r io.Reader) apiSetUpRevocation {
 // reportSetUpRevocation prints what a revoke-set-up request revoked and, when it is incomplete
 // or not confirmed, the warning on standard error. It returns an error (non-zero exit status)
 // in either case. changeWritten says the account change was written before the revocation ran;
-// deleted says the account no longer exists, so the standalone route cannot retry it.
+// deleted says the account no longer exists, so the retry is the deleted-account verb.
 func reportSetUpRevocation(cmd *cobra.Command, username string, rev apiSetUpRevocation, changeWritten, deleted bool) error {
+	return reportSetUpRevocationRetry(cmd, rev, changeWritten, setUpRetryAdvice(username, deleted))
+}
+
+// reportSetUpRevocationRetry is reportSetUpRevocation with retry, the advice its warning
+// ends with.
+func reportSetUpRevocationRetry(cmd *cobra.Command, rev apiSetUpRevocation, changeWritten bool, retry string) error {
 	written := ""
 	if changeWritten {
 		written = " The account change itself was written."
 	}
 	if !rev.confirmed() {
 		_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "Warning: the controller did not confirm the revocation, so the schedules, triggers and workflow publications may not be revoked."+
-			written+setUpRetryAdvice(username, deleted))
+			written+retry)
 		return errors.New("the revocation of what the account set up was not confirmed")
 	}
 	if !accountJSONOutput {
@@ -234,7 +239,7 @@ func reportSetUpRevocation(cmd *cobra.Command, username string, rev apiSetUpRevo
 		return nil
 	}
 	msg := "Warning: the revocation is incomplete." + written + setUpNotRevoked(rev)
-	_, _ = fmt.Fprintln(cmd.ErrOrStderr(), msg+setUpRetryAdvice(username, deleted))
+	_, _ = fmt.Fprintln(cmd.ErrOrStderr(), msg+retry)
 	return errors.New("the revocation of what the account set up is incomplete")
 }
 
@@ -268,13 +273,15 @@ func setUpNotRevoked(rev apiSetUpRevocation) string {
 	return msg
 }
 
-// setUpRetryAdvice is what to do about a trigger that was not revoked. The standalone route
-// answers 404 for a deleted account, so after a delete the advice is the deleted-owner rule.
+// setUpRetryAdvice is what to do about a trigger that was not revoked. The username route
+// answers 404 for a deleted account, so after a delete the retry is the deleted-account
+// verb, which takes the account ID, and the advice says what happens until then.
 func setUpRetryAdvice(username string, deleted bool) string {
 	if deleted {
-		return " The account is deleted, so those triggers keep running, except one outside the root tenant whose owner " +
-			"was root-bound (root-scope or in the root tenant): it is refused as owner_deleted fire after fire and " +
-			"stopped once it has been refused for at least five minutes. Claim or delete them with 'cfg workflow trigger claim|delete <id>'."
+		return " The account is deleted: retry with 'cfg account deleted revoke-set-up <id>' (the ID is in " +
+			"'cfg account deleted list'). Until then those triggers keep running, except one outside the root tenant whose " +
+			"owner was root-bound (root-scope or in the root tenant): it is refused as owner_deleted fire after fire and " +
+			"stopped once it has been refused for at least five minutes."
 	}
 	return fmt.Sprintf(" Retry with: cfg account revoke-set-up %s", triggerText(username))
 }
@@ -297,6 +304,11 @@ func runAccountSetUp(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("failed to list what the account set up: %w", err)
 	}
+	return printAccountSetUp(cmd, res)
+}
+
+// printAccountSetUp prints what an account set up, as JSON with --json, else as a table.
+func printAccountSetUp(cmd *cobra.Command, res *apiAccountSetUp) error {
 	if accountJSONOutput {
 		return json.NewEncoder(cmd.OutOrStdout()).Encode(res)
 	}

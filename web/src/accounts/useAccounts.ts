@@ -844,6 +844,74 @@ export async function revokeAccountSetUp(username: string): Promise<SetUpRevocat
   return parseSetUpRevocation(body?.data ?? body)
 }
 
+// ── Deleted accounts (Issue #6490) ────────────────────────────────────────────
+
+/**
+ * One deleted-account record (GET /api/v1/deleted-accounts): public data only. A deleted
+ * account is named by its account ID; a username can be used again by a new account.
+ */
+export interface DeletedAccountInfo {
+  id: string
+  username: string
+  tenantId: string
+  rootScope: boolean
+  deletedAt: string
+}
+
+/** The deleted accounts in the caller's scope, and how many stored records could not be read. */
+export interface DeletedAccountList {
+  accounts: DeletedAccountInfo[]
+  skipped: number
+}
+
+export function parseDeletedAccounts(data: unknown): DeletedAccountList {
+  const d = typeof data === 'object' && data !== null ? (data as Record<string, unknown>) : {}
+  const accounts: DeletedAccountInfo[] = []
+  for (const v of Array.isArray(d.deleted_accounts) ? d.deleted_accounts : []) {
+    if (typeof v !== 'object' || v === null) continue
+    const r = v as Record<string, unknown>
+    if (typeof r.id !== 'string' || r.id === '') continue
+    const text = (x: unknown) => (typeof x === 'string' ? x : '')
+    accounts.push({
+      id: r.id,
+      username: text(r.username),
+      tenantId: text(r.tenant_id),
+      rootScope: r.root_scope === true,
+      deletedAt: text(r.deleted_at),
+    })
+  }
+  const skipped = typeof d.skipped === 'number' && d.skipped > 0 ? d.skipped : 0
+  return { accounts, skipped }
+}
+
+function deletedAccountPath(id: string, suffix: string): string {
+  return `/api/v1/deleted-accounts/${encodeURIComponent(id)}${suffix}`
+}
+
+/** GET /api/v1/deleted-accounts: the deleted accounts in the caller's scope (account:list). */
+export async function listDeletedAccounts(): Promise<DeletedAccountList> {
+  const response = await apiFetch('/api/v1/deleted-accounts')
+  if (!response.ok) throw await accountRequestError(response, 'Could not load the deleted accounts')
+  const body = (await response.json().catch(() => ({}))) as Record<string, unknown>
+  return parseDeletedAccounts(body?.data ?? body)
+}
+
+/** GET /api/v1/deleted-accounts/{id}/set-up: what a revoke would stop. */
+export async function getDeletedAccountSetUp(id: string): Promise<SetUpItem[]> {
+  const response = await apiFetch(deletedAccountPath(id, '/set-up'))
+  if (!response.ok) throw await accountRequestError(response, 'Could not load what this person set up')
+  const body = (await response.json().catch(() => ({}))) as Record<string, unknown>
+  return parseSetUpList(body?.data ?? body)
+}
+
+/** POST /api/v1/deleted-accounts/{id}/revoke-set-up: revoke what a deleted person set up (account:update). */
+export async function revokeDeletedAccountSetUp(id: string): Promise<SetUpRevocation> {
+  const response = await apiFetch(deletedAccountPath(id, '/revoke-set-up'), { method: 'POST' })
+  if (!response.ok) throw await accountRequestError(response, 'Revoke failed')
+  const body = (await response.json().catch(() => ({}))) as Record<string, unknown>
+  return parseSetUpRevocation(body?.data ?? body)
+}
+
 /**
  * DELETE /api/v1/accounts/{username}, with ?revoke_set_up=true only when asked. The
  * revocation outcome is present only when it was asked for.

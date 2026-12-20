@@ -64,10 +64,20 @@ func registerAccountRoutes(s *Server, api *mux.Router) {
 }
 
 // registerAccountSetUpRoutes registers what an account set up (Epic #6490): the list
-// behind the account get gate and the revoke behind the account update gate.
+// behind the trigger:manage gate (the handler also requires account:get) and the revoke
+// behind the account update gate, for a live account and for a deleted one.
 func registerAccountSetUpRoutes(s *Server, api *mux.Router) {
 	api.Methods("GET").Path("/accounts/{username}/set-up").
 		Handler(s.requirePermission("trigger", "manage")(http.HandlerFunc(s.handleGetAccountSetUp)))
 	api.Methods("POST").Path("/accounts/{username}/revoke-set-up").
 		Handler(s.requirePermission("account", "update")(http.HandlerFunc(s.handleRevokeAccountSetUp)))
+	// What a deleted person set up, under its own prefix ("deleted" is a valid username):
+	// the list behind the account list gate, the set-up list and the revoke behind the
+	// gates of the live-account routes above.
+	api.Methods("GET").Path("/deleted-accounts").
+		Handler(s.requirePermission("account", "list")(http.HandlerFunc(s.handleListDeletedAccounts)))
+	api.Methods("GET").Path("/deleted-accounts/{id}/set-up").
+		Handler(s.requirePermission("trigger", "manage")(http.HandlerFunc(s.handleGetDeletedAccountSetUp)))
+	api.Methods("POST").Path("/deleted-accounts/{id}/revoke-set-up").
+		Handler(s.requirePermission("account", "update")(http.HandlerFunc(s.handleRevokeDeletedAccountSetUp)))
 }
