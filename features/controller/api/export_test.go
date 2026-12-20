@@ -79,13 +79,36 @@ func (d *LauncherRolloutDriver) StartLauncherRollout(stewardID, version string) 
 	return d.f.start(string(body))
 }
 
-// RollbackLauncher declares the older version for stewardID through POST
-// /api/v1/launcher-rollout/rollback as a person with the dispatch permission (the
-// route takes no presence tap); it carries the downgrade authorization.
+// StartTenantLauncherRollout declares version for tenantID's policy document through
+// POST /api/v1/launcher-rollout as a person with the dispatch permission and a tap.
+func (d *LauncherRolloutDriver) StartTenantLauncherRollout(tenantID, version string) *httptest.ResponseRecorder {
+	return d.launcherRollout("", launcherRolloutRequest{TenantID: tenantID, Version: version}, true)
+}
+
+// RollbackLauncher declares the older version for stewardID, with the launcher
+// downgrade authorized, through POST /api/v1/launcher-rollout/rollback.
 func (d *LauncherRolloutDriver) RollbackLauncher(stewardID, version string) *httptest.ResponseRecorder {
-	body, err := json.Marshal(launcherRolloutRequest{StewardID: stewardID, Version: version})
+	return d.launcherRollout("/rollback", launcherRolloutRequest{StewardID: stewardID, Version: version}, false)
+}
+
+// HaltLauncherRollout removes stewardID's own launcher declaration through POST
+// /api/v1/launcher-rollout/halt.
+func (d *LauncherRolloutDriver) HaltLauncherRollout(stewardID string) *httptest.ResponseRecorder {
+	return d.launcherRollout("/halt", launcherRolloutRequest{StewardID: stewardID}, false)
+}
+
+// HaltTenantLauncherRollout removes tenantID's launcher declaration through POST
+// /api/v1/launcher-rollout/halt.
+func (d *LauncherRolloutDriver) HaltTenantLauncherRollout(tenantID string) *httptest.ResponseRecorder {
+	return d.launcherRollout("/halt", launcherRolloutRequest{TenantID: tenantID}, false)
+}
+
+// launcherRollout posts req to the launcher rollout route at lrPath+suffix as the
+// dispatching person, with a presence tap when tap is set.
+func (d *LauncherRolloutDriver) launcherRollout(suffix string, req launcherRolloutRequest, tap bool) *httptest.ResponseRecorder {
+	body, err := json.Marshal(req)
 	require.NoError(d.f.t, err)
-	return d.f.rollback(string(body))
+	return d.f.do(lrDispatcher(), http.MethodPost, lrPath+suffix, string(body), tap)
 }
 
 // PublishStewardBinary publishes content, signed with the test publisher key, as

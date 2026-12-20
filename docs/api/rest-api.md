@@ -488,6 +488,10 @@ the steward's document. The stored document is read and
 written in one atomic update. `DELETE /api/v1/stewards/{id}/config` is refused
 the same way while the document declares a launcher (halt the launcher rollout
 first), and `POST /api/v1/roles` refuses a fragment that sets either field.
+The effective declaration is read only from the steward's and its tenants'
+documents in the controller's config store, which the launcher rollout routes
+write; values in git-sourced documents, cluster-policies documents and role
+fragments are ignored.
 
 #### GET /api/v1/stewards/{id}/config/effective
 
