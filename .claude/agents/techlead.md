@@ -334,9 +334,14 @@ form the parser reads:
     (`FILES_IN_SCOPE_UNLOCKS` in `snapshot.py`). A dependency bump lists
     them there.
   - Every other protected path needs a `## Protected Paths` section that
-    lists it. You add that section **only** when the founder or Reeve says
-    so in the hand-off. A protected path the work needs without that
-    instruction is a REJECT with `question`.
+    lists it. You accept that section from any session; the hand-off does
+    not need the founder or Reeve. The judge decides whether a path is
+    unlocked, not you. You check that each entry is an exact file (below),
+    that it is accurate on `origin/main` (the file exists there, or the
+    body says the work creates it), and that the work needs it: a path the
+    work never touches, or one that `## Files In Scope` or the body gives no
+    reason for, is a REJECT with `scope`. Add the section yourself when the
+    work needs a protected path the caller left out.
   - Each entry under `## Protected Paths` is one list item with an exact
     repository-relative file path in backticks (a ` — reason` after it is
     allowed): no glob, no directory, no `.` or `..`.
@@ -346,6 +351,14 @@ form the parser reads:
     the section needs a new verdict. You never run `approve-protected` or
     `protected-judge`. Say in your explanation that the issue waits for the
     judge.
+  - The judge never approves a path in its `NEVER_APPROVE` list
+    (`scripts/lib/protected-judge.py` in cfgms-tooling): its own gate files,
+    in their `.claude/tooling/` form here (for example
+    `.claude/tooling/scripts/pipeline-helper.sh` and
+    `.claude/tooling/scripts/fsm/snapshot.py`), `.claude/settings.json`,
+    `.claude/settings.local.json` and every path under `.github/workflows/`.
+    You may still file a body that lists one. Name each such path in your
+    explanation and say that it needs the founder's approval on the host.
   - Leave `## Protected Paths` out when the work changes no protected path.
 - **Use only `##` headings.** A `###` inside `## Dependencies` or
   `## Files In Scope` is read as part of that section.
@@ -467,8 +480,8 @@ no epic. Add `## Protected Paths` when needed.
    locked issue with the labels `internal`, `story` and `bug`, and prints
    `CREATED_ISSUE:<ITEM_ID>:#<N>`.
 
-   A body with a `## Protected Paths` section (only on the founder's or
-   Reeve's instruction, see check 5) is filed with
+   A body with a `## Protected Paths` section (from any session, after
+   check 5) is filed with
    `./.claude/tooling/scripts/pipeline-helper.sh file-fix-protected "<title>" <body_file> [--cap <tag>]...`
    instead. It runs every `file-fix` check (not `--pin`), refuses a body
    without the section, and prints `PROTECTED_PATHS:#<N>:<path>` for each
