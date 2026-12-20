@@ -22,6 +22,7 @@ package dna
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"os"
 	"runtime"
@@ -147,6 +148,11 @@ type Collector struct {
 	slowAttempted   bool      // at least one run has been started
 	slowLastAttempt time.Time // start time of the most recent run
 	slowCollectedAt time.Time // completion time of the last run whose result was kept
+
+	// stopCtx is the parent of every slow run's context. Stop cancels it, which
+	// ends a run in progress and keeps any new run from starting.
+	stopCtx    context.Context
+	stopCancel context.CancelFunc
 }
 
 // DefaultSlowCollectionInterval is how often slow software and security
@@ -174,10 +180,13 @@ func WithSlowCollectionInterval(d time.Duration) CollectorOption {
 // applied after construction (e.g. WithOsquerySource to enable osquery-sourced
 // host:* fragment collection per ADR-017 Amendment 3).
 func NewCollector(logger logging.Logger, opts ...CollectorOption) *Collector {
+	stopCtx, stopCancel := context.WithCancel(context.Background())
 	c := &Collector{
 		logger:       logger,
 		bgDone:       make(chan struct{}),
 		slowInterval: DefaultSlowCollectionInterval,
+		stopCtx:      stopCtx,
+		stopCancel:   stopCancel,
 	}
 	for _, opt := range opts {
 		opt(c)
@@ -356,15 +365,31 @@ func (c *Collector) SlowCollectedAt() time.Time {
 	return c.slowCollectedAt
 }
 
-// maybeStartSlowCollection starts a slow collection goroutine when none is
-// running and either none has been attempted yet or the slow-collection
-// interval has elapsed since the last attempt started. It never blocks.
+// Stop ends the collector's slow software and security collection: it cancels
+// a run in progress and returns without waiting for it to finish. After Stop,
+// Collect and RawAttributes still return facts (with the slow attributes of
+// the last completed run, if any), but no new slow run starts. A run that Stop
+// cancelled keeps no partial result and does not advance SlowCollectedAt; if
+// it was the first run it still releases WaitForBackground.
 //
-// The goroutine uses a fresh context.Background() with a bounded timeout so it
-// runs to completion even if the caller's context is short-lived.
+// The owner of a collector calls Stop when the collector's user is gone, for
+// example when the connection the collector was built for is disconnected.
+// Stop is safe to call more than once and concurrently with Collect.
+func (c *Collector) Stop() {
+	c.stopCancel()
+}
+
+// maybeStartSlowCollection starts a slow collection goroutine when none is
+// running, the collector has not been stopped, and either none has been
+// attempted yet or the slow-collection interval has elapsed since the last
+// attempt started. It never blocks.
+//
+// The goroutine's context is bounded by slowCollectionTimeout and derives from
+// the collector's stop context, not from the caller's, so the run outlives a
+// short-lived Collect context but ends when Stop is called.
 func (c *Collector) maybeStartSlowCollection() {
 	c.slowStateMu.Lock()
-	if c.slowRunning ||
+	if c.slowRunning || c.stopCtx.Err() != nil ||
 		(c.slowAttempted && time.Since(c.slowLastAttempt) < c.slowInterval) {
 		c.slowStateMu.Unlock()
 		return
@@ -375,7 +400,7 @@ func (c *Collector) maybeStartSlowCollection() {
 	c.slowLastAttempt = time.Now()
 	c.slowStateMu.Unlock()
 
-	bgCtx, bgCancel := context.WithTimeout(context.Background(), slowCollectionTimeout)
+	bgCtx, bgCancel := context.WithTimeout(c.stopCtx, slowCollectionTimeout)
 	go func() {
 		defer bgCancel()
 		c.runBackgroundCollection(bgCtx, first)
@@ -438,8 +463,8 @@ func (c *Collector) RawAttributes(ctx context.Context) map[string]string {
 // runBackgroundCollection collects slow software and security data asynchronously.
 // Software and security run concurrently since they write to separate attribute keys.
 // It replaces slowAttrs atomically when finished and closes bgDone after the
-// first run. A re-run (first == false) that ends with its context expired or
-// cancelled keeps the previous result.
+// first run. A run whose result is dropped (see discardSlowRun: any run ended
+// by Stop, or a re-run that hit its timeout) leaves slowAttrs as they were.
 func (c *Collector) runBackgroundCollection(ctx context.Context, first bool) {
 	c.logger.Debug("Starting background DNA collection (software + security)")
 	start := time.Now()
@@ -467,13 +492,7 @@ func (c *Collector) runBackgroundCollection(ctx context.Context, first bool) {
 		slowAttrs[k] = v
 	}
 
-	if ctxErr := ctx.Err(); ctxErr != nil && !first {
-		c.slowStateMu.Lock()
-		c.slowRunning = false
-		c.slowStateMu.Unlock()
-		c.logger.Warn("Background DNA re-collection did not complete; keeping previous slow attributes",
-			"error", logging.SanitizeLogValue(ctxErr.Error()),
-			"duration", time.Since(start))
+	if c.discardSlowRun(ctx, first, start) {
 		return
 	}
 
@@ -490,6 +509,36 @@ func (c *Collector) runBackgroundCollection(ctx context.Context, first bool) {
 	c.logger.Info("Background DNA collection completed",
 		"attributes", len(slowAttrs),
 		"duration", time.Since(start))
+}
+
+// discardSlowRun reports whether a finished slow run's result must be dropped,
+// and when it is, ends the run without touching slowAttrs or slowCollectedAt.
+// A run cancelled by Stop is always dropped; a first run cancelled that way
+// still closes bgDone so WaitForBackground returns. A re-run that hit its own
+// timeout is dropped and keeps the previous result; a first run that hit its
+// timeout is kept, partial as it is.
+func (c *Collector) discardSlowRun(ctx context.Context, first bool, start time.Time) bool {
+	ctxErr := ctx.Err()
+	// The run's context is cancelled (not expired) only through stopCtx: the
+	// goroutine's own cancel runs after runBackgroundCollection returns.
+	stopped := errors.Is(ctxErr, context.Canceled)
+	if ctxErr == nil || (first && !stopped) {
+		return false
+	}
+
+	c.slowStateMu.Lock()
+	c.slowRunning = false
+	c.slowStateMu.Unlock()
+	if stopped {
+		c.bgDoneOnce.Do(func() { close(c.bgDone) })
+		c.logger.Debug("Background DNA collection stopped; result discarded",
+			"duration", time.Since(start))
+		return true
+	}
+	c.logger.Warn("Background DNA re-collection did not complete; keeping previous slow attributes",
+		"error", logging.SanitizeLogValue(ctxErr.Error()),
+		"duration", time.Since(start))
+	return true
 }
 
 // collectBasicInfo collects basic system information.

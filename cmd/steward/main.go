@@ -2197,6 +2197,7 @@ func connectWithApprovedRegistration(
 		},
 	})
 	if err != nil {
+		dnaAdapter.stop()
 		return nil, fmt.Errorf("failed to create transport client: %w", err)
 	}
 
@@ -2208,8 +2209,11 @@ func connectWithApprovedRegistration(
 	applyPendingRuntimeConfigFault(transportClient)
 
 	if err := transportClient.Connect(ctx); err != nil {
+		dnaAdapter.stop()
 		return nil, fmt.Errorf("failed to connect to controller: %w", err)
 	}
+	// This connection's slow DNA collection ends when the connection does.
+	transportClient.SetOnDisconnect(dnaAdapter.stop)
 
 	logger.Info("Connected to controller via gRPC transport",
 		"transport_address", reg.TransportAddress)
@@ -2217,6 +2221,7 @@ func connectWithApprovedRegistration(
 	sendInitialHeartbeat(ctx, transportClient, "Failed to send initial heartbeat", logger)
 
 	if err := transportClient.InitializeConfigExecutor(reg.TenantID); err != nil {
+		dnaAdapter.stop()
 		return nil, fmt.Errorf("failed to initialize config executor: %w", err)
 	}
 
@@ -2460,8 +2465,13 @@ func tryReconnectWithStoredIdentity(ctx context.Context, certStoreDir, token, co
 		return dials.connect(ctx, id, addr)
 	}, logger)
 	if err != nil {
+		dnaAdapterReconnect.stop()
 		return nil, err
 	}
+	// Set here, not in the dialer: the dialer shares this adapter across the
+	// stored and the previous address and disconnects the client of a failed
+	// dial, which must not stop the collector the next dial uses.
+	transportClient.SetOnDisconnect(dnaAdapterReconnect.stop)
 
 	logger.Info("Reconnected to controller via stored identity",
 		"steward_id", logging.SanitizeLogValue(id.StewardID),
@@ -2472,12 +2482,13 @@ func tryReconnectWithStoredIdentity(ctx context.Context, certStoreDir, token, co
 	// source is wired in later (after InitializeConfigExecutor), but partial
 	// hardware-fact DNA is still a truthful, non-empty hash. (Issue #2521)
 	if err := transportClient.RefreshCurrentDNA(ctx); err != nil {
-		logger.Warn("Initial DNA refresh failed; first heartbeat DNA hash will be empty", "error", err)
+		logger.Warn("Initial DNA refresh failed; first heartbeat DNA hash will be empty", "error", logging.SanitizeLogValue(err.Error()))
 	}
 
 	sendInitialHeartbeat(ctx, transportClient, "Failed to send initial heartbeat after reconnect", logger)
 
 	if err := transportClient.InitializeConfigExecutor(id.TenantID); err != nil {
+		dnaAdapterReconnect.stop()
 		return nil, fmt.Errorf("failed to initialize config executor: %w", err)
 	}
 
@@ -3515,7 +3526,21 @@ type dnaCollectorAdapter struct {
 // call setModuleDNASource after InitializeConfigExecutor to wire the real producer
 // (Issue #2435).
 func newDNACollectorAdapter(logger logging.Logger, modules moduleDNASource) *dnaCollectorAdapter {
-	return &dnaCollectorAdapter{collector: dna.NewCollector(logger), logger: logger, modules: modules}
+	return &dnaCollectorAdapter{collector: newHostDNACollector(logger), logger: logger, modules: modules}
+}
+
+// newHostDNACollector builds the host-fact collector behind every
+// dnaCollectorAdapter: the platform collectors in production. Tests replace it
+// to hold a slow collection open on a gate.
+var newHostDNACollector = func(logger logging.Logger) *dna.Collector {
+	return dna.NewCollector(logger)
+}
+
+// stop ends the adapter's slow host-fact collection (dna.Collector.Stop). A
+// full connect gets its own adapter and calls stop when its client is
+// disconnected, or when the connect fails after the adapter was built.
+func (a *dnaCollectorAdapter) stop() {
+	a.collector.Stop()
 }
 
 // setModuleDNASource wires the module DNA producer after construction. Thread-safe:
