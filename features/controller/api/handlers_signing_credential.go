@@ -164,10 +164,12 @@ func (s *Server) handleRequestSigningCredential(w http.ResponseWriter, r *http.R
 //
 // Every payload-signing credential traces to an account: the account ID goes into the
 // certificate (cert.SetAccountBinding), and verification compares it with the dispatching
-// principal's account. A principal with no durable account — the bootstrap mTLS admin, an
-// API key, a CLI session with no bound account — has nothing to bind, so it is refused
-// here rather than issued a credential every verifier would reject. Checked before any
-// certificate is signed, so a refusal leaves nothing in the certificate store.
+// principal's account. A principal that is not account-bound has nothing to bind, so this
+// is the handler's own fail-closed refusal of it, rather than issuing a credential every
+// verifier would reject. The middleware already refuses an admin certificate with no bound
+// account (ADMIN_CERT_UNBOUND) and an API key (assurance floor) before this handler runs.
+// Checked before any certificate is signed, so a refusal leaves nothing in the certificate
+// store.
 //
 // The certificate's identity is the authenticated principal's own identity, never a
 // client-supplied field — a caller-chosen CommonName would let any principal holding this

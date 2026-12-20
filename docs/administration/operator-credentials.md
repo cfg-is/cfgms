@@ -42,10 +42,11 @@ in an account-binding extension; the `CommonName` is display-only and is never u
 authorization. The resulting keypair signs `operatorpayload.Envelope`s; it is never used
 for mTLS session authentication.
 
-**Who can sign.** Every signer traces to an account. The request is refused
-(`ACCOUNT_BINDING_REQUIRED`) for a principal with no account — the bootstrap mTLS admin
-or a CLI session with no bound account — and such a principal cannot sign an operator
-payload. When a command is submitted, the controller requires that the certificate's
+**Who can sign.** Every signer traces to an account. An admin certificate with no bound
+account is refused at authentication (`ADMIN_CERT_UNBOUND`), and the request handler
+refuses any other principal that is not account-bound (`ACCOUNT_BINDING_REQUIRED`); such
+a principal cannot sign an operator payload. When a command is submitted, the controller
+requires that the certificate's
 account is the account of the authenticated caller (the credential is bound to the
 account of the bundle that requested it, and works from `cfg` with a bundle of that
 account or from a web session of that same account), and that the account is enabled
