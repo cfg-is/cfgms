@@ -27,6 +27,7 @@ import (
 // watch provider for the cockpit WebSocket fan-out (Issue #3613) — all wired
 // from the same egProvider instance.
 func TestServer_New_WiresEntityGraphProviderIntoAPIServer(t *testing.T) {
+	t.Parallel()
 	logger := logging.NewNoopLogger()
 
 	tempDir := t.TempDir()
@@ -92,6 +93,7 @@ func TestServer_New_WiresEntityGraphProviderIntoAPIServer(t *testing.T) {
 // registry-resolved tenant won, not the empty fail-closed default and not the
 // payload's claim.
 func TestServer_New_WiresTenantResolverIntoEntityGraphProvider(t *testing.T) {
+	t.Parallel()
 	logger := logging.NewNoopLogger()
 
 	tempDir := t.TempDir()

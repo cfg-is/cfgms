@@ -24,6 +24,7 @@ import (
 // tenant and script do not exist), with nothing queued. The approved path is
 // covered by TestServer_New_InstallsScriptApprover_*.
 func TestServer_New_WiresWorkflowScriptExecutor(t *testing.T) {
+	t.Parallel()
 	logger := logging.NewNoopLogger()
 
 	tempDir := t.TempDir()

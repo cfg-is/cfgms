@@ -166,7 +166,9 @@ func (l localGitTransport) NewReceivePackSession(ep *transport.Endpoint, _ trans
 
 // installLocalGitTransport replaces go-git's "https" protocol handler with a
 // localGitTransport over dirs for the duration of the test. t.Cleanup restores the
-// original handler.
+// original handler. go-git's protocol table is a plain global map, so while it is
+// installed no other test may clone or fetch over https: the test that uses this
+// runs in parallel only with tests that do no git transport at all.
 func installLocalGitTransport(t *testing.T, dirs map[string]string) {
 	t.Helper()
 	original := gitclient.Protocols["https"]
@@ -296,6 +298,7 @@ func gitSourceMetadata(url string) map[string]string {
 // REQUIRED containment test, exercised in the same single tick window so only one
 // test pays the 1-minute floor).
 func TestWiredSyncService_PullsAndCascadesWithinRootOnly(t *testing.T) {
+	t.Parallel() // waits about a minute on the production poll floor; overlap that wait with the other parallel tests
 	inRootDir, inRootRepo := newSeededRepo(t, "app.yaml", []byte("version: 1\n"))
 	outOfRootDir, outOfRootRepo := newSeededRepo(t, "app.yaml", []byte("other: 1\n"))
 
