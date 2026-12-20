@@ -25,7 +25,40 @@
 #                                podman.socket). Under podman the script exports
 #                                DOCKER_HOST=unix://<socket> so the `docker compose`
 #                                calls in the Make targets reach podman, and mounts
-#                                the socket into the test runner.
+#                                the socket into the test runner. Podman builds
+#                                through its native classic build API, so under
+#                                podman the script also exports DOCKER_BUILDKIT=0
+#                                and COMPOSE_BAKE=false (overriding the caller):
+#                                the BuildKit path through the podman socket fails
+#                                ("unable to join session keyring").
+#   COMPOSE_PROJECT_NAME         compose project of this run (default: the
+#                                repository directory name). Normalised like
+#                                compose does (lowercase, only [a-z0-9_-], first
+#                                char [a-z0-9]) and exported; empty exits 2.
+#   RUNNER_HOST_UID/_GID         docker only: ids the runner container runs as
+#                                (default: the ids of the calling user).
+#
+# Host prerequisites (checked per suite before any slow step, all missing tools
+# reported at once): make, git, go, the docker CLI with the compose plugin (also
+# under podman, where it talks to the podman socket), podman under podman, stat
+# for controller_integration under docker, psql and jq for postgres
+# (scripts/check-schema-compat.sh needs them). The preflight also fails when a
+# container that is not from this checkout (its compose working_dir label is not
+# the repository root) holds a fixed container_name of docker-compose.test.yml
+# that the suite starts, and, under podman, when the network backend is not
+# netavark (every suite) or when the cfgms-test subnet overlaps a host interface
+# address (controller_integration and postgres). An enabled SELinux only warns.
+# It names what it found and never removes anything of another checkout.
+#
+# Cleanup: after each suite both cleanup Make targets run, then everything this
+# checkout left is swept: containers whose compose working_dir label is the
+# repository root (any project, including the fixed cfgms-test project of the Go
+# integration helpers), and the networks and volumes of this run's project, of
+# cfgms-test and of the removed containers' projects, unless a container of
+# another working dir still uses that project (then it warns and leaves them).
+# The same sweep runs once before the first suite. controller_integration also
+# deletes the gitignored test/integration/data and transport/certs of earlier
+# runs before it generates new certificates.
 #
 # Exit codes: 0 all passed, 1 a suite or a cleanup failed or the podman socket
 # is missing, 2 usage or configuration error.
@@ -36,6 +69,7 @@ VALID_SUITES=(controller_integration postgres fleet compat)
 ENGINE="docker"
 RUNNER_CMD=()
 PODMAN_SOCK=""
+PROJECT=""
 
 die_usage() {
     echo "validator-docker-tier: $*" >&2
@@ -48,6 +82,25 @@ resolve_engine() {
         "") ENGINE="docker" ;;
         *) die_usage "CFGMS_TEST_CONTAINER_ENGINE must be 'podman' or empty (docker), got '${CFGMS_TEST_CONTAINER_ENGINE}'" ;;
     esac
+}
+
+# normalize_project_name <raw> prints the name the way compose normalises it:
+# lowercase, every char outside [a-z0-9_-] deleted, then leading chars that are
+# not [a-z0-9] stripped. May print nothing.
+normalize_project_name() {
+    local p
+    # ASCII only on purpose: compose lowercases ASCII letters, whatever the locale.
+    # shellcheck disable=SC2018,SC2019
+    p="$(printf '%s' "$1" | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9_-')"
+    printf '%s' "${p#"${p%%[a-z0-9]*}"}"
+}
+
+# resolve_project sets PROJECT from COMPOSE_PROJECT_NAME or the repository
+# directory name (the current directory) and exports COMPOSE_PROJECT_NAME.
+resolve_project() {
+    PROJECT="$(normalize_project_name "${COMPOSE_PROJECT_NAME:-${PWD##*/}}")"
+    [[ -n "$PROJECT" ]] || die_usage "compose project name is empty after normalisation; set COMPOSE_PROJECT_NAME"
+    export COMPOSE_PROJECT_NAME="$PROJECT"
 }
 
 is_valid_suite() {
@@ -161,8 +214,9 @@ podman_socket_path() {
 
 # use_engine points the docker CLI at podman when ENGINE=podman: it resolves the
 # socket (exit code of podman_socket_path on failure: 2 config, 1 missing
-# socket), records it in PODMAN_SOCK and exports DOCKER_HOST. Under docker it
-# changes nothing. Safe to call twice.
+# socket), records it in PODMAN_SOCK and exports DOCKER_HOST, and forces the
+# classic build API for compose (DOCKER_BUILDKIT=0, COMPOSE_BAKE=false). Under
+# docker it changes nothing. Safe to call twice.
 use_engine() {
     if [[ "$ENGINE" != "podman" ]]; then
         return 0
@@ -174,6 +228,7 @@ use_engine() {
     fi
     PODMAN_SOCK="$sock"
     export DOCKER_HOST="unix://$sock"
+    export DOCKER_BUILDKIT=0 COMPOSE_BAKE=false
 }
 
 # runner_run_command <engine> <repo_dir> <docker_gid> [podman_socket] fills
@@ -184,10 +239,25 @@ runner_run_command() {
     local engine="$1" repo="$2" gid="$3" sock="${4:-${PODMAN_SOCK:-}}"
     case "$engine" in
         docker)
+            local uid="${RUNNER_HOST_UID:-}" gids="${RUNNER_HOST_GID:-}"
+            [[ -n "$uid" ]] || uid="$(id -u)" || return 2
+            [[ -n "$gids" ]] || gids="$(id -g)" || return 2
+            if [[ ! "$uid" =~ ^[0-9]+$ || ! "$gids" =~ ^[0-9]+$ ]]; then
+                echo "runner user ids must be numeric, got uid '$uid' gid '$gids' (RUNNER_HOST_UID/RUNNER_HOST_GID)" >&2
+                return 2
+            fi
             RUNNER_CMD=(docker run --rm --network cfgms-test --group-add "$gid"
                 -v "$repo:$repo" -v /var/run/docker.sock:/var/run/docker.sock
-                -w "$repo" -e CFGMS_TEST_INTEGRATION=1 -e GITHUB_ACTIONS=true
-                cfgms-test-runner)
+                -w "$repo" -e CFGMS_TEST_INTEGRATION=1 -e GITHUB_ACTIONS=true)
+            # The runner image runs as uid 1001 (the GitHub runner user). On any
+            # other host that user cannot read the 0700 directories the host user
+            # generated in the repository (test/integration/data, the transport
+            # CA dir), so the container runs as the host user: the Docker
+            # equivalent of podman's keep-id.
+            if [[ "$uid" != 1001 ]]; then
+                RUNNER_CMD+=(--user "$uid:$gids" -e HOME=/tmp)
+            fi
+            RUNNER_CMD+=(cfgms-test-runner)
             ;;
         podman)
             if [[ -z "$sock" ]]; then
@@ -196,16 +266,14 @@ runner_run_command() {
             fi
             # label=disable: on an SELinux host a confined container may not
             # connect to the user's API socket or read the repo mount.
+            # podman builds through its native classic API, not BuildKit.
             RUNNER_CMD=(podman run --rm "--userns=keep-id:uid=1001,gid=1001"
                 --security-opt label=disable --network cfgms-test
                 -v "$repo:$repo" -v "$sock:/var/run/docker.sock"
                 -w "$repo" -e CFGMS_TEST_INTEGRATION=1 -e GITHUB_ACTIONS=true
-                -e CFGMS_TEST_CONTAINER_ENGINE=podman)
-            # podman has no BuildKit; pass the caller's setting through only when set.
-            if [[ -n "${DOCKER_BUILDKIT:-}" ]]; then
-                RUNNER_CMD+=(-e "DOCKER_BUILDKIT=$DOCKER_BUILDKIT")
-            fi
-            RUNNER_CMD+=(cfgms-test-runner)
+                -e CFGMS_TEST_CONTAINER_ENGINE=podman
+                -e DOCKER_BUILDKIT=0 -e COMPOSE_BAKE=false
+                cfgms-test-runner)
             ;;
         *)
             echo "unknown engine '$engine'" >&2
@@ -230,6 +298,227 @@ go test -v -race -timeout=10m $pkgs
 SCRIPT
 }
 
+# compose_services prints one line per service of docker-compose.test.yml:
+# "<service>|<container_name>|<profiles, space separated>". The container name
+# and profiles are empty when the service declares none. Quotes and trailing
+# comments are stripped; profiles may be a block list or an inline [a, b] list.
+compose_services() {
+    awk '
+        function emit() { if (svc != "") print svc "|" cname "|" prof }
+        function clean(v) { sub(/#.*/, "", v); gsub(/["\047]/, "", v); gsub(/^[ \t]+|[ \t]+$/, "", v); return v }
+        /^[^ #]/ { insvc = ($1 == "services:"); if (!insvc) { emit(); svc = "" } ; inprof = 0; next }
+        !insvc { next }
+        /^  [A-Za-z0-9_.-]+:[ \t]*(#.*)?$/ { emit(); svc = $1; sub(/:$/, "", svc); cname = ""; prof = ""; inprof = 0; next }
+        /^    container_name:/ { v = $0; sub(/^    container_name:/, "", v); cname = clean(v); inprof = 0; next }
+        /^    profiles:/ {
+            v = $0; sub(/^    profiles:/, "", v); v = clean(v); gsub(/[\[\],]/, " ", v)
+            prof = v; inprof = 1; next
+        }
+        inprof && /^      - / { v = $0; sub(/^      - /, "", v); prof = prof " " clean(v); next }
+        /^    [A-Za-z_]/ { inprof = 0 }
+        END { emit() }
+    ' docker-compose.test.yml | sed 's/|  */|/; s/  */ /g'
+}
+
+# suite_services <suite> prints the compose services the suite starts, one per
+# line. controller_integration and postgres start a fixed set (their Make
+# targets name them); fleet and compat start every service of their profile.
+suite_services() {
+    case "$1" in
+        controller_integration)
+            printf '%s\n' postgres-test timescaledb-test controller-standalone steward-standalone steward-true-standalone ;;
+        postgres) printf '%s\n' postgres-test timescaledb-test ;;
+        fleet | compat) compose_services | awk -F'|' -v p="$1" '{ n = split($3, a, " "); for (i = 1; i <= n; i++) if (a[i] == p) print $1 }' ;;
+    esac
+}
+
+# suite_container_names <suite> prints the container_name of every service the
+# suite starts. A listed service the compose file lacks (or one without a
+# container_name) is drift between this script and the compose file: it fails.
+suite_container_names() {
+    local suite="$1" svc table row cname rc=0 n=0
+    table="$(compose_services)"
+    while IFS= read -r svc; do
+        [[ -n "$svc" ]] || continue
+        n=$((n + 1))
+        row="$(awk -F'|' -v s="$svc" '$1 == s { print $2; found = 1 } END { exit !found }' <<<"$table")" || {
+            echo "validator-docker-tier: suite $suite lists service '$svc', which docker-compose.test.yml does not declare; update suite_services" >&2
+            rc=1
+            continue
+        }
+        cname="$row"
+        if [[ -z "$cname" ]]; then
+            echo "validator-docker-tier: service '$svc' of suite $suite has no container_name in docker-compose.test.yml" >&2
+            rc=1
+            continue
+        fi
+        printf '%s\n' "$cname"
+    done < <(suite_services "$suite")
+    if [[ $n -eq 0 ]]; then
+        echo "validator-docker-tier: no service of docker-compose.test.yml belongs to suite $suite; update suite_services" >&2
+        rc=1
+    fi
+    return "$rc"
+}
+
+# repo_root_matches <path> succeeds when <path> is this checkout's root, as the
+# logical or the physical working directory (compose records one of them in the
+# com.docker.compose.project.working_dir label).
+repo_root_matches() {
+    [[ -n "$1" && ( "$1" == "$(pwd -L)" || "$1" == "$(pwd -P)" ) ]]
+}
+
+# compose_network_subnet <network> prints the first ipam subnet of a top-level
+# network of docker-compose.test.yml.
+compose_network_subnet() {
+    awk -v net="$1" '
+        /^[^ #]/ { top = ($1 == "networks:"); cur = ""; next }
+        top && /^  [A-Za-z0-9_.-]+:/ { cur = $1; sub(/:$/, "", cur); next }
+        top && cur == net {
+            for (i = 1; i < NF; i++) if ($i == "subnet:") {
+                v = $(i + 1); sub(/#.*/, "", v); gsub(/["\047]/, "", v)
+                print v; exit
+            }
+        }' docker-compose.test.yml
+}
+
+# preflight_tools <suite> fails, naming every missing host tool at once.
+preflight_tools() {
+    local suite="$1" t missing=() list="" hint=0
+    local tools=(make git go docker)
+    [[ "$ENGINE" == "podman" ]] && tools+=(podman)
+    [[ "$suite" == "controller_integration" && "$ENGINE" == "docker" ]] && tools+=(stat)
+    [[ "$suite" == "postgres" ]] && tools+=(psql jq)
+    for t in "${tools[@]}"; do
+        command -v "$t" >/dev/null 2>&1 || missing+=("$t")
+    done
+    # The Make targets call `docker compose` under both engines.
+    if command -v docker >/dev/null 2>&1 && ! docker compose version >/dev/null 2>&1; then
+        missing+=("docker compose (the compose plugin)")
+    fi
+    [[ ${#missing[@]} -gt 0 ]] || return 0
+    for t in "${missing[@]}"; do
+        list="${list:+$list, }$t"
+        [[ "$t" == psql || "$t" == jq ]] && hint=1
+    done
+    echo "validator-docker-tier: suite $suite cannot run, missing host tools: $list" >&2
+    if [[ $hint -eq 1 ]]; then
+        echo "scripts/check-schema-compat.sh needs psql and jq on the host; install the PostgreSQL client and jq" >&2
+    fi
+    return 1
+}
+
+# preflight_foreign_containers <suite> fails when a container that is not from
+# this checkout (its com.docker.compose.project.working_dir label is not our
+# repository root; a missing label counts as foreign) holds a container_name the
+# suite starts. It only reports; it never removes them.
+preflight_foreign_containers() {
+    local suite="$1" wanted listing line name proj wd desc foreign=() list=""
+    wanted="$(suite_container_names "$suite")" || return 1
+    listing="$(docker ps -a --format '{{.Names}}|{{.Label "com.docker.compose.project"}}|{{.Label "com.docker.compose.project.working_dir"}}')" || {
+        echo "validator-docker-tier: cannot list containers with docker ps" >&2
+        return 1
+    }
+    while IFS='|' read -r name proj wd; do
+        [[ -n "$name" ]] || continue
+        grep -qxF -- "$name" <<<"$wanted" || continue
+        ! repo_root_matches "$wd" || continue
+        foreign+=("$name")
+        desc="no compose project"
+        [[ -z "$proj" ]] || desc="compose project '$proj'"
+        if [[ -n "$wd" ]]; then desc="$desc, working dir '$wd'"; else desc="$desc, no working dir label"; fi
+        list="$list  $name ($desc)"$'\n'
+    done <<<"$listing"
+    [[ ${#foreign[@]} -gt 0 ]] || return 0
+    {
+        echo "validator-docker-tier: containers of another checkout hold fixed container names that suite $suite starts:"
+        printf '%s' "$list"
+        echo "remove them yourself if they are stale: $ENGINE rm -f ${foreign[*]}"
+    } >&2
+    return 1
+}
+
+# ip4_to_int <a.b.c.d> prints the address as an integer.
+ip4_to_int() {
+    local a b c d
+    IFS=. read -r a b c d <<<"$1"
+    echo $(((a << 24) + (b << 16) + (c << 8) + d))
+}
+
+# cidr_overlap <a.b.c.d/n> <a.b.c.d/n> succeeds when one network contains the
+# other (what podman checks before it creates a network).
+cidr_overlap() {
+    local ia ib na nb k
+    ia="$(ip4_to_int "${1%/*}")" ib="$(ip4_to_int "${2%/*}")" na="${1#*/}" nb="${2#*/}"
+    k=$((na < nb ? na : nb))
+    (((ia >> (32 - k)) == (ib >> (32 - k))))
+}
+
+# preflight_podman_subnet fails under podman when the subnet of network
+# cfgms-test overlaps an address of a host interface: podman refuses to create
+# the network then. Prints the overlapping interface lines.
+preflight_podman_subnet() {
+    local subnet addrs line cidr hits=""
+    subnet="$(compose_network_subnet cfgms-test)"
+    if [[ -z "$subnet" ]]; then
+        echo "note: no subnet for network cfgms-test in docker-compose.test.yml; subnet check skipped"
+        return 0
+    fi
+    if ! command -v ip >/dev/null 2>&1; then
+        echo "note: ip not found; cannot check whether subnet $subnet of network cfgms-test overlaps a host interface"
+        return 0
+    fi
+    addrs="$(ip -4 -o addr show 2>/dev/null)" || addrs=""
+    while IFS= read -r line; do
+        cidr="$(awk '{ for (i = 1; i < NF; i++) if ($i == "inet") { print $(i + 1); exit } }' <<<"$line")"
+        [[ "$cidr" == */* ]] || continue
+        if cidr_overlap "$subnet" "$cidr"; then hits="$hits$line"$'\n'; fi
+    done <<<"$addrs"
+    [[ -n "$hits" ]] || return 0
+    {
+        echo "validator-docker-tier: subnet $subnet of network cfgms-test overlaps a host interface address:"
+        printf '%s' "$hits"
+        echo "podman cannot create network cfgms-test. If a Docker network holds it, remove it on the Docker engine:"
+        echo "  env -u DOCKER_HOST docker network ls"
+        echo "  env -u DOCKER_HOST docker network rm <name>"
+    } >&2
+    return 1
+}
+
+# preflight_podman_host checks the podman setup the test containers rely on:
+# the netavark network backend (container name lookup between test containers
+# needs netavark with aardvark-dns) and, as a warning only, SELinux.
+preflight_podman_host() {
+    local backend selinux
+    backend="$(podman info --format '{{.Host.NetworkBackend}}' 2>&1)" || {
+        echo "validator-docker-tier: podman info failed: $backend" >&2
+        return 1
+    }
+    if [[ "$backend" != netavark ]]; then
+        echo "validator-docker-tier: podman network backend is '$backend'; container name lookup between test containers needs netavark with aardvark-dns" >&2
+        return 1
+    fi
+    selinux="$(podman info --format '{{.Host.Security.SELinuxEnabled}}' 2>/dev/null)" || selinux=""
+    if [[ "$selinux" == true ]]; then
+        echo "WARNING: SELinux is enabled; bind mounts of compose-created containers need '[containers] label=false' in ~/.config/containers/containers.conf, then: systemctl --user restart podman.service"
+    fi
+}
+
+# preflight_suite <name> fails the suite fast, before any slow step, when the
+# host cannot run it.
+preflight_suite() {
+    local suite="$1" rc=0
+    preflight_tools "$suite" || return 1
+    if [[ "$ENGINE" == "podman" ]]; then
+        preflight_podman_host || return 1
+    fi
+    preflight_foreign_containers "$suite" || rc=1
+    if [[ "$ENGINE" == "podman" && ( "$suite" == "controller_integration" || "$suite" == "postgres" ) ]]; then
+        preflight_podman_subnet || rc=1
+    fi
+    return "$rc"
+}
+
 step() {
     echo ""
     echo "==> $*"
@@ -238,16 +527,22 @@ step() {
 suite_controller_integration_infra() {
     step "controller_integration: test infrastructure"
     make --no-print-directory test-integration-setup
+    # A reused checkout holds the CA and data of an earlier run, and the
+    # controller refuses to initialise when test/integration/transport/certs/ca
+    # has .cfgms-initialized. Both directories are gitignored (nothing tracked),
+    # and the next step regenerates them.
+    rm -rf test/integration/transport/certs test/integration/data
     make --no-print-directory generate-test-certificates
     make --no-print-directory test-transport-setup
 }
 
 suite_controller_integration() {
-    # use_engine (called before the suite body) already failed on a missing
-    # podman socket, before any slow setup step.
-    suite_controller_integration_infra
+    preflight_suite controller_integration || return 1
+    # Before the infrastructure: test-transport-setup builds images from these
+    # base images.
     step "controller_integration: pre-pull base images ($ENGINE)"
     prepull_base_images
+    suite_controller_integration_infra
     step "controller_integration: build runner image"
     "$ENGINE" build -t cfgms-test-runner -f Dockerfile.test-runner .
     step "controller_integration: run tests in runner"
@@ -265,6 +560,7 @@ suite_controller_integration() {
 }
 
 suite_postgres() {
+    preflight_suite postgres || return 1
     step "postgres: test infrastructure"
     make --no-print-directory test-integration-setup
     set -a
@@ -299,6 +595,7 @@ export_compose_bake() {
 }
 
 suite_fleet() {
+    preflight_suite fleet || return 1
     step "fleet: make test-e2e-fleet"
     export_compose_bake
     make --no-print-directory test-e2e-fleet
@@ -320,6 +617,7 @@ compat_floor_tag_check() {
 }
 
 suite_compat() {
+    preflight_suite compat || return 1
     step "compat: floor tag check"
     compat_floor_tag_check
     step "compat: make test-e2e-compat"
@@ -343,11 +641,68 @@ run_one_suite() {
     make --no-print-directory "test-validator-docker-${1//_/-}"
 }
 
-# cleanup_after runs both cleanup targets, even when the first one fails.
+# sweep_own_project removes what this checkout's runs leave behind, including
+# services of disabled profiles that `compose down` cannot reach:
+#  - every container whose com.docker.compose.project.working_dir label is this
+#    repository root, whatever its project (the Go integration helpers use a
+#    fixed project cfgms-test);
+#  - the networks and volumes of the project PROJECT, of cfgms-test and of the
+#    projects of the removed containers, but only when no container of another
+#    working dir still uses the project (networks and volumes carry no
+#    working_dir label); otherwise it warns and leaves them.
+# Prints one warning line naming what it removes. Returns 1 when a listing or a
+# removal fails.
+sweep_own_project() {
+    local listing line id name proj wd rc=0 ids=() names="" others="" projects id_list
+    local p nets vols all_nets="" all_vols="" rm_nets=() rm_vols=() other_dirs
+    listing="$(docker ps -a --format '{{.ID}}|{{.Names}}|{{.Label "com.docker.compose.project"}}|{{.Label "com.docker.compose.project.working_dir"}}')" || return 1
+    projects="$PROJECT"$'\n'"cfgms-test"
+    while IFS='|' read -r id name proj wd; do
+        [[ -n "$id" ]] || continue
+        if repo_root_matches "$wd"; then
+            ids+=("$id")
+            names="${names:+$names }$name"
+            [[ -z "$proj" ]] || projects="$projects"$'\n'"$proj"
+        else
+            others="$others$proj|$wd"$'\n'
+        fi
+    done <<<"$listing"
+    projects="$(printf '%s\n' "$projects" | awk 'NF && !seen[$0]++')"
+    while IFS= read -r p; do
+        other_dirs="$(awk -F'|' -v p="$p" '$1 == p { print $2 }' <<<"$others" | awk '!seen[$0]++' | tr '\n' ' ')"
+        if [[ -n "${other_dirs// /}" ]]; then
+            echo "warning: leaving the networks and volumes of compose project '$p': containers of other working dirs still use it: ${other_dirs% }"
+            continue
+        fi
+        nets="$(docker network ls -q --filter "label=com.docker.compose.project=$p")" || return 1
+        vols="$(docker volume ls -q --filter "label=com.docker.compose.project=$p")" || return 1
+        all_nets="$all_nets${nets:+$nets$'\n'}"
+        all_vols="$all_vols${vols:+$vols$'\n'}"
+    done <<<"$projects"
+    [[ ${#ids[@]} -gt 0 || -n "$all_nets$all_vols" ]] || return 0
+    id_list="${all_nets//$'\n'/ }"
+    echo "warning: removing leftovers of this checkout ($(pwd -P)): containers [$names] networks [${id_list% }] volumes [$(printf '%s' "${all_vols//$'\n'/ }" | sed 's/ $//')]"
+    if [[ ${#ids[@]} -gt 0 ]]; then
+        docker rm -f -v "${ids[@]}" || rc=1
+    fi
+    if [[ -n "$all_nets" ]]; then
+        read -r -a rm_nets <<<"${all_nets//$'\n'/ }"
+        docker network rm "${rm_nets[@]}" || rc=1
+    fi
+    if [[ -n "$all_vols" ]]; then
+        read -r -a rm_vols <<<"${all_vols//$'\n'/ }"
+        docker volume rm "${rm_vols[@]}" || rc=1
+    fi
+    return "$rc"
+}
+
+# cleanup_after runs both cleanup targets, even when the first one fails, then
+# sweeps what is left of this compose project.
 cleanup_after() {
     local rc=0
     make --no-print-directory test-transport-cleanup || rc=1
     make --no-print-directory test-integration-cleanup || rc=1
+    sweep_own_project || rc=1
     return "$rc"
 }
 
@@ -356,6 +711,8 @@ orchestrate() {
     read -r -a suites <<<"${CFGMS_DOCKER_TIER_SUITES:-${VALID_SUITES[*]}}"
     validate_suites "${suites[@]+"${suites[@]}"}"
     use_engine
+
+    sweep_own_project || echo "warning: could not sweep leftovers of compose project '$PROJECT'; continuing"
 
     # One summary line per suite. A failed cleanup fails the suite it followed:
     # what it leaves behind can break the next suite.
@@ -391,6 +748,7 @@ orchestrate() {
 main() {
     cd "$(dirname "${BASH_SOURCE[0]}")/.."
     resolve_engine
+    resolve_project
     case "${1:-}" in
         "") orchestrate ;;
         suite)

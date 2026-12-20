@@ -9,10 +9,21 @@
 # builder cases source the script and call its functions. Nothing here needs
 # Docker or podman.
 #
+# One fake tool (fake-tool) is symlinked as the tools: docker, podman,
+# psql, jq, ip, id, stat, go, sleep (and the two schema-compat scripts), so a
+# real docker, podman, psql, jq, ip or id on the host is never reached. It logs
+# every call, with the environment variables that matter, to $FAKE_LOG, and is
+# configured by environment variables:
+#   FAKE_FAIL   exit 3 when this text occurs in the call line (name + arguments)
+#   FAKE_RULES  newline separated rules "<text>|||<stdout>": the first rule whose
+#               <text> occurs in the call line prints <stdout> (printf %b, so \n
+#               works) and the call exits 0. Used for `docker ps`,
+#               `docker network ls`, `ip -4 -o addr`, `id -u` and the like.
+#               Without a rule, `podman info` answers netavark / SELinux off.
 # The suite-body cases run the real script in suite mode as a child process
-# against a fixture repo, with one fake tool symlinked as make, go, docker,
-# podman, stat and sleep (and as the two schema-compat scripts). It logs every
-# call, with the environment variables that matter, to one call log.
+# against a fixture repo, with a PATH of fakes in front of the real one; the
+# "tool missing" cases use a PATH that holds only symlinks to basic tools plus
+# the chosen fakes, so their result does not depend on the host.
 #
 # Usage: bash scripts/validator-docker-tier_test.sh
 #
@@ -32,7 +43,7 @@ export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
 
 # The cases set these themselves; a caller's values must not leak in.
 for v in $(compgen -e | grep -E '^(CFGMS_|FAKE_)'); do unset "$v"; done
-unset DOCKER_BUILDKIT DOCKER_HOST XDG_RUNTIME_DIR COMPOSE_BAKE
+unset DOCKER_BUILDKIT DOCKER_HOST XDG_RUNTIME_DIR COMPOSE_BAKE COMPOSE_PROJECT_NAME RUNNER_HOST_UID RUNNER_HOST_GID
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SCRIPT="$REPO_ROOT/scripts/validator-docker-tier.sh"
@@ -77,13 +88,54 @@ mkdir -p "$XDG_NONE"
 BIN="$TMP_ROOT/bin"
 MAKE_LOG="$TMP_ROOT/make.log"
 DH_LOG="$TMP_ROOT/dh.log"
+ENV_LOG="$TMP_ROOT/env.log"
+ORCH_CALLS="$TMP_ROOT/orch-calls.log"
 mkdir -p "$BIN"
+cat >"$TMP_ROOT/fake-tool" <<'FAKE'
+#!/usr/bin/env bash
+# Fake tool: log the call and its environment; exit 3 when FAKE_FAIL occurs in
+# the call; print the stdout of the first matching FAKE_RULES rule.
+name="$(basename "$0")"
+args="${*//$'\n'/ }"
+line="$name${args:+ $args}"
+echo "$line @@ DOCKER_HOST=${DOCKER_HOST:-} CFGMS_TEST_INTEGRATION=${CFGMS_TEST_INTEGRATION:-} COMPOSE_BAKE=${COMPOSE_BAKE:-} CFGMS_SCHEMA_COMPAT_BASE_SHA=${CFGMS_SCHEMA_COMPAT_BASE_SHA:-} CFGMS_FIXTURE_ENV=${CFGMS_FIXTURE_ENV:-} DOCKER_BUILDKIT=${DOCKER_BUILDKIT-unset} COMPOSE_PROJECT_NAME=${COMPOSE_PROJECT_NAME:-}" >>"$FAKE_LOG"
+if [[ -n "${FAKE_FAIL:-}" && "$line" == *"$FAKE_FAIL"* ]]; then
+    exit 3
+fi
+while IFS= read -r rule; do
+    [[ -n "$rule" ]] || continue
+    if [[ "$line" == *"${rule%%|||*}"* ]]; then
+        printf '%b\n' "${rule#*|||}"
+        exit 0
+    fi
+done <<<"${FAKE_RULES:-}"
+case "$name" in
+    stat) echo 998 ;;
+    id) echo 1001 ;;
+    docker | podman) [[ "${1:-}" == image && "${2:-}" == inspect ]] && exit 1 ;;
+esac
+if [[ "$name" == podman && "${1:-}" == info ]]; then
+    case "$line" in
+        *NetworkBackend*) echo netavark ;;
+        *SELinuxEnabled*) echo false ;;
+    esac
+fi
+# make generate-test-certificates: record whether the stale dirs are still there.
+if [[ "$name" == make && "$line" == *generate-test-certificates* ]]; then
+    echo "data=$([[ -e test/integration/data ]] && echo present || echo gone) certs=$([[ -e test/integration/transport/certs ]] && echo present || echo gone)" >>"$FAKE_LOG.gen"
+fi
+exit 0
+FAKE
+chmod +x "$TMP_ROOT/fake-tool"
+for t in docker podman psql jq ip id; do ln -s "$TMP_ROOT/fake-tool" "$BIN/$t"; done
 cat >"$BIN/make" <<'FAKE'
 #!/usr/bin/env bash
 # Fake make: log the target, fail with exit 3 when it is listed in FAKE_MAKE_FAIL.
 target="${*: -1}"
 echo "$*" >>"$FAKE_MAKE_LOG"
 echo "${DOCKER_HOST:-}" >>"$FAKE_DH_LOG"
+echo "BK=${DOCKER_BUILDKIT-unset} BAKE=${COMPOSE_BAKE-unset} PROJECT=${COMPOSE_PROJECT_NAME-unset}" >>"$FAKE_ENV_LOG"
+echo "make $target" >>"$FAKE_LOG"
 for t in ${FAKE_MAKE_FAIL:-}; do
     [[ "$t" == "$target" ]] && exit 3
 done
@@ -94,11 +146,15 @@ chmod +x "$BIN/make"
 OUT=""
 RC=0
 
-# run_tier <args>... runs the real script as a child process with the fake make.
+# run_tier <args>... runs the real script (or $TIER_SCRIPT) as a child process
+# with the fake make and the fake docker family in front of PATH.
 run_tier() {
     : >"$MAKE_LOG"
     : >"$DH_LOG"
-    OUT="$(PATH="$BIN:$PATH" FAKE_MAKE_LOG="$MAKE_LOG" FAKE_DH_LOG="$DH_LOG" bash "$SCRIPT" "$@" 2>&1)"
+    : >"$ENV_LOG"
+    : >"$ORCH_CALLS"
+    OUT="$(PATH="$BIN:$PATH" FAKE_MAKE_LOG="$MAKE_LOG" FAKE_DH_LOG="$DH_LOG" FAKE_ENV_LOG="$ENV_LOG" FAKE_LOG="$ORCH_CALLS" \
+        bash "${TIER_SCRIPT:-$SCRIPT}" "$@" 2>&1)"
     RC=$?
 }
 
@@ -193,6 +249,98 @@ expect "podman, no socket: fails before anything ran" $?
 CFGMS_TEST_CONTAINER_ENGINE=podman XDG_RUNTIME_DIR="$XDG_NONE" CFGMS_DOCKER_TIER_SUITES="postgres bogus" run_tier
 [[ $RC -eq 2 && ! -s "$MAKE_LOG" ]]; expect "podman, no socket, unknown suite: still exit 2" $?
 
+echo "orchestrator: engine build env"
+
+CFGMS_TEST_CONTAINER_ENGINE=podman XDG_RUNTIME_DIR="$XDG_OK" COMPOSE_PROJECT_NAME=tierproj run_tier
+[[ $RC -eq 0 && "$(wc -l <"$ENV_LOG")" == 12 && "$(sort -u "$ENV_LOG")" == "BK=0 BAKE=false PROJECT=tierproj" ]]
+expect "podman: every make call sees DOCKER_BUILDKIT=0, COMPOSE_BAKE=false and the project" $?
+CFGMS_TEST_CONTAINER_ENGINE=podman XDG_RUNTIME_DIR="$XDG_OK" DOCKER_BUILDKIT=1 COMPOSE_BAKE=true COMPOSE_PROJECT_NAME=tierproj run_tier
+[[ $RC -eq 0 && "$(sort -u "$ENV_LOG")" == "BK=0 BAKE=false PROJECT=tierproj" ]]
+expect "podman: a caller's DOCKER_BUILDKIT=1 and COMPOSE_BAKE=true are overridden" $?
+COMPOSE_PROJECT_NAME=tierproj run_tier
+[[ $RC -eq 0 && "$(sort -u "$ENV_LOG")" == "BK=unset BAKE=unset PROJECT=tierproj" ]]
+expect "docker: the script does not set DOCKER_BUILDKIT or COMPOSE_BAKE" $?
+DOCKER_BUILDKIT=1 COMPOSE_PROJECT_NAME=tierproj run_tier
+[[ "$(sort -u "$ENV_LOG")" == "BK=1 BAKE=unset PROJECT=tierproj" ]]; expect "docker: a caller's DOCKER_BUILDKIT is left alone" $?
+
+echo "orchestrator: compose project"
+
+PDIR="$TMP_ROOT/My.Repo_X"
+mkdir -p "$PDIR/scripts"
+cp "$SCRIPT" "$PDIR/scripts/validator-docker-tier.sh"
+TIER_SCRIPT="$PDIR/scripts/validator-docker-tier.sh" run_tier
+[[ $RC -eq 0 && "$(sort -u "$ENV_LOG")" == "BK=unset BAKE=unset PROJECT=myrepo_x" ]]
+expect "project: directory My.Repo_X is normalised to myrepo_x and exported to make" $?
+TIER_SCRIPT="$PDIR/scripts/validator-docker-tier.sh" COMPOSE_PROJECT_NAME="Custom.P-1" run_tier
+[[ $RC -eq 0 && "$(sort -u "$ENV_LOG")" == "BK=unset BAKE=unset PROJECT=customp-1" ]]
+expect "project: COMPOSE_PROJECT_NAME wins over the directory and is normalised" $?
+TIER_SCRIPT="$PDIR/scripts/validator-docker-tier.sh" run_tier
+grep -q 'network ls -q --filter label=com.docker.compose.project=myrepo_x$' <(sed 's/ @@ .*//' "$ORCH_CALLS"); expect "project: the sweep looks at the networks of the normalised name" $?
+EDIR="$TMP_ROOT/..."
+mkdir -p "$EDIR/scripts"
+cp "$SCRIPT" "$EDIR/scripts/validator-docker-tier.sh"
+TIER_SCRIPT="$EDIR/scripts/validator-docker-tier.sh" run_tier
+[[ $RC -eq 2 && ! -s "$MAKE_LOG" && "$OUT" == *COMPOSE_PROJECT_NAME* ]]; expect "project: empty after normalisation exits 2, nothing ran" $?
+TIER_SCRIPT="$EDIR/scripts/validator-docker-tier.sh" COMPOSE_PROJECT_NAME="..." run_tier
+[[ $RC -eq 2 && ! -s "$MAKE_LOG" ]]; expect "project: empty COMPOSE_PROJECT_NAME value after normalisation exits 2" $?
+TIER_SCRIPT="$EDIR/scripts/validator-docker-tier.sh" run_tier suite fleet
+[[ $RC -eq 2 ]]; expect "project: suite mode also exits 2 on an empty project" $?
+
+echo "orchestrator: own-checkout sweep"
+
+# Containers are ours by their working_dir label, not by project name.
+ROOT_P="$(cd "$REPO_ROOT" && pwd -P)"
+PS_KEY='ps -a --format {{.ID}}'
+OURS_ONLY="$PS_KEY|||cid1|name-one|tierproj|$ROOT_P\\ncid2|name-two|cfgms-test|$REPO_ROOT"
+NETS=$'network ls -q --filter label=com.docker.compose.project=cfgms-test|||ctnet\nnetwork ls -q --filter label=com.docker.compose.project=tierproj|||projnet\nvolume ls -q --filter label=com.docker.compose.project=cfgms-test|||ctvol\nvolume ls -q --filter label=com.docker.compose.project=tierproj|||projvol'
+removed_calls() { sed 's/ @@ .*//' "$ORCH_CALLS" | grep -E '^docker (rm|network rm|volume rm) '; }
+
+FAKE_RULES="$OURS_ONLY"$'\n'"$NETS" COMPOSE_PROJECT_NAME=tierproj run_tier
+[[ $RC -eq 0 && "$(summary_lines | grep -c '^PASS ')" == 4 ]]; expect "sweep: leftovers removed, all four suites still PASS" $?
+grep -qF "warning: removing leftovers of this checkout ($ROOT_P): containers [name-one name-two] networks [projnet ctnet] volumes [projvol ctvol]" <<<"$OUT"
+expect "sweep: warning line names the leftovers" $?
+want=$(for _ in 1 2 3 4 5; do printf '%s\n' "docker rm -f -v cid1 cid2" "docker network rm projnet ctnet" "docker volume rm projvol ctvol"; done)
+[[ "$(removed_calls)" == "$want" ]]; expect "sweep: once before the first suite and after each of the four cleanups; containers of any project with our working dir, networks and volumes of tierproj and cfgms-test" $?
+first_rm="$(grep -n '^docker rm ' "$ORCH_CALLS" | head -n 1 | cut -d: -f1)"
+first_suite="$(grep -n '^make test-validator-docker-' "$ORCH_CALLS" | head -n 1 | cut -d: -f1)"
+[[ -n "$first_rm" && -n "$first_suite" && "$first_rm" -lt "$first_suite" ]]; expect "sweep: runs before the first suite" $?
+cleanup_one="$(grep -n '^make test-integration-cleanup' "$ORCH_CALLS" | head -n 1 | cut -d: -f1)"
+[[ "$(sed -n "$((cleanup_one + 1))p" "$ORCH_CALLS")" == "docker ps -a --format {{.ID}}"* ]]; expect "sweep: runs right after the cleanup targets" $?
+[[ "$(sed 's/ @@ .*//' "$ORCH_CALLS" | grep -E '^docker (network|volume) ls ' | grep -vc 'label=com.docker.compose.project=')" == 0 ]]
+expect "sweep: every network and volume listing filters on a project label" $?
+
+# A container of the same project name but another working dir is never touched.
+FOREIGN_SAME="$PS_KEY|||cid1|name-one|tierproj|$REPO_ROOT\\ncid9|alien|tierproj|/other/checkout\\ncid8|alien2||/other/none"
+FAKE_RULES="$FOREIGN_SAME"$'\n'"$NETS" COMPOSE_PROJECT_NAME=tierproj run_tier
+[[ $RC -eq 0 ]] && ! removed_calls | grep -qE 'cid9|cid8|alien'; expect "sweep: a same-named project from another working dir: its containers are never passed to rm" $?
+! removed_calls | grep -qE 'projnet|projvol' && ! grep -qE 'network ls .*project=tierproj|volume ls .*project=tierproj' "$ORCH_CALLS"
+expect "sweep: its networks and volumes are neither listed nor removed" $?
+grep -qF "warning: leaving the networks and volumes of compose project 'tierproj': containers of other working dirs still use it: /other/checkout" <<<"$OUT"
+expect "sweep: a warning names the shared project and the other working dir" $?
+removed_calls | grep -qxF 'docker network rm ctnet'; expect "sweep: networks of cfgms-test are removed when no foreign cfgms-test container remains" $?
+
+# Containers of the fixed Go-helper project cfgms-test with our working dir are removed.
+CT_OURS="$PS_KEY|||cid3|ct-one|cfgms-test|$REPO_ROOT\\ncid4|ct-two|cfgms-test|$ROOT_P"
+FAKE_RULES="$CT_OURS"$'\n'"$NETS" COMPOSE_PROJECT_NAME=tierproj run_tier
+removed_calls | grep -qxF 'docker rm -f -v cid3 cid4'; expect "sweep: cfgms-test containers with our working dir (logical or physical) are removed" $?
+# ... but their networks and volumes stay while a foreign cfgms-test container is left.
+CT_MIXED="$PS_KEY|||cid3|ct-one|cfgms-test|$REPO_ROOT\\ncid7|ct-alien|cfgms-test|/other/checkout"
+FAKE_RULES="$CT_MIXED"$'\n'"$NETS" COMPOSE_PROJECT_NAME=tierproj run_tier
+removed_calls | grep -qxF 'docker rm -f -v cid3' && ! removed_calls | grep -qE 'cid7|ctnet|ctvol'; expect "sweep: cfgms-test networks and volumes stay while another working dir's cfgms-test container exists; that container is not removed" $?
+grep -qF "warning: leaving the networks and volumes of compose project 'cfgms-test': containers of other working dirs still use it: /other/checkout" <<<"$OUT"
+expect "sweep: warning names cfgms-test and the other working dir" $?
+removed_calls | grep -qxF 'docker network rm projnet'; expect "sweep: our own project's networks are removed meanwhile" $?
+
+FAKE_RULES="" COMPOSE_PROJECT_NAME=tierproj run_tier
+! removed_calls && [[ "$OUT" != *"removing leftovers"* ]]; expect "sweep: nothing to remove, no rm call and no warning" $?
+FAKE_RULES="$OURS_ONLY" FAKE_FAIL="docker rm -f" COMPOSE_PROJECT_NAME=tierproj run_tier
+[[ $RC -eq 1 && "$(summary_lines | grep -c '^FAIL .* (cleanup failed)$')" == 4 ]]; expect "sweep: failing docker rm fails the cleanup of every suite" $?
+grep -q "could not sweep leftovers of compose project 'tierproj'" <<<"$OUT"; expect "sweep: failing first sweep only warns" $?
+FAKE_FAIL="network ls" COMPOSE_PROJECT_NAME=tierproj run_tier
+[[ $RC -eq 1 && "$(summary_lines | grep -c '^FAIL .* (cleanup failed)$')" == 4 ]]; expect "sweep: failing listing fails the cleanup" $?
+FAKE_RULES="$OURS_ONLY" CFGMS_DOCKER_TIER_SUITES="fleet" FAKE_MAKE_FAIL="test-validator-docker-fleet" COMPOSE_PROJECT_NAME=tierproj run_tier
+has_line "FAIL fleet (exit 3)" "$OUT"; expect "sweep: a removal that worked does not turn a suite failure into a cleanup failure" $?
+
 echo "builders"
 
 # in_script <code>: runs <code> in a subshell that has sourced the script.
@@ -214,9 +362,10 @@ OUT="$(in_script "runner_run_command podman /repo/x 999 $PSOCK && echo \"\${RUNN
 [[ "$OUT" == *" --security-opt label=disable "* ]]; expect "podman: SELinux label separation off for the socket and repo mounts" $?
 [[ "$OUT" != *"--group-add"* ]]; expect "podman: no group-add" $?
 [[ "$OUT" == *" cfgms-test-runner" ]]; expect "podman: ends with image" $?
-[[ "$OUT" != *DOCKER_BUILDKIT* ]]; expect "podman: no BuildKit env when unset" $?
-OUT="$(DOCKER_BUILDKIT=0 in_script "runner_run_command podman /repo/x 999 $PSOCK && echo \"\${RUNNER_CMD[*]}\"")"
-[[ "$OUT" == *" -e DOCKER_BUILDKIT=0 "* && "$OUT" == *" cfgms-test-runner" ]]; expect "podman: BuildKit env passed when set" $?
+[[ "$OUT" == *" -e DOCKER_BUILDKIT=0 -e COMPOSE_BAKE=false cfgms-test-runner" ]]; expect "podman: classic build env, then the image" $?
+OUT="$(DOCKER_BUILDKIT=1 COMPOSE_BAKE=true in_script "runner_run_command podman /repo/x 999 $PSOCK && echo \"\${RUNNER_CMD[*]}\"")"
+[[ "$OUT" == *" -e DOCKER_BUILDKIT=0 -e COMPOSE_BAKE=false cfgms-test-runner" && "$OUT" != *DOCKER_BUILDKIT=1* && "$OUT" != *COMPOSE_BAKE=true* ]]
+expect "podman: the caller's BuildKit setting is not passed through" $?
 OUT="$(in_script 'runner_run_command podman /repo/x 999; echo "rc=$?"')"
 [[ "$OUT" == *"rc=2" ]]; expect "podman: no socket path fails" $?
 OUT="$(in_script 'PODMAN_SOCK=/s/p.sock; runner_run_command podman /repo/x 999 && echo "${RUNNER_CMD[*]}"')"
@@ -224,8 +373,10 @@ OUT="$(in_script 'PODMAN_SOCK=/s/p.sock; runner_run_command podman /repo/x 999 &
 
 OUT="$(XDG_RUNTIME_DIR="$XDG_OK" in_script 'ENGINE=podman; use_engine; use_engine; echo "$DOCKER_HOST|$PODMAN_SOCK"')"
 [[ "$OUT" == "unix://$SOCK_OK|$SOCK_OK" ]]; expect "use_engine podman: twice is harmless, exports DOCKER_HOST" $?
-OUT="$(in_script 'ENGINE=docker; use_engine; echo "[${DOCKER_HOST-unset}]"')"
-[[ "$OUT" == "[unset]" ]]; expect "use_engine docker: leaves DOCKER_HOST unset" $?
+OUT="$(XDG_RUNTIME_DIR="$XDG_OK" DOCKER_BUILDKIT=1 COMPOSE_BAKE=true in_script 'ENGINE=podman; use_engine; echo "$DOCKER_BUILDKIT|$COMPOSE_BAKE"')"
+[[ "$OUT" == "0|false" ]]; expect "use_engine podman: forces DOCKER_BUILDKIT=0 and COMPOSE_BAKE=false" $?
+OUT="$(in_script 'ENGINE=docker; use_engine; echo "[${DOCKER_HOST-unset}|${DOCKER_BUILDKIT-unset}|${COMPOSE_BAKE-unset}]"')"
+[[ "$OUT" == "[unset|unset|unset]" ]]; expect "use_engine docker: leaves DOCKER_HOST, DOCKER_BUILDKIT and COMPOSE_BAKE unset" $?
 OUT="$(DOCKER_HOST=tcp://h:1 in_script 'ENGINE=docker; use_engine; echo "[$DOCKER_HOST]"')"
 [[ "$OUT" == "[tcp://h:1]" ]]; expect "use_engine docker: leaves DOCKER_HOST as set" $?
 OUT="$(XDG_RUNTIME_DIR="$XDG_NONE" in_script 'ENGINE=podman; (use_engine); echo "rc=$?"')"
@@ -237,7 +388,7 @@ done
 OUT="$(XDG_RUNTIME_DIR="" in_script 'podman_socket_path; echo "rc=$?"')"
 [[ "$OUT" == *"rc=2" ]]; expect "podman_socket_path: empty XDG_RUNTIME_DIR and no DOCKER_HOST exits 2" $?
 
-OUT="$(in_script 'runner_run_command docker /repo/x 999 && echo "${RUNNER_CMD[*]}"')"
+OUT="$(RUNNER_HOST_UID=1001 RUNNER_HOST_GID=1001 in_script 'runner_run_command docker /repo/x 999 && echo "${RUNNER_CMD[*]}"')"
 want="docker run --rm --network cfgms-test --group-add 999 -v /repo/x:/repo/x -v /var/run/docker.sock:/var/run/docker.sock -w /repo/x -e CFGMS_TEST_INTEGRATION=1 -e GITHUB_ACTIONS=true cfgms-test-runner"
 [[ "$OUT" == "$want" ]]; expect "docker: command equals the expected line" $?
 # The same line, read from the Controller Integration job: the words from
@@ -251,6 +402,52 @@ ci_line="$(awk '
 ci_line="${ci_line//\$DOCKER_GID/999}"
 ci_line="${ci_line//\$(pwd)//repo/x}"
 [[ -n "$ci_line" && "$OUT" == "$ci_line" ]]; expect "docker: command equals the production-gates.yml line; got CI line: $ci_line" $?
+OUT="$(RUNNER_HOST_UID=1000 RUNNER_HOST_GID=1000 in_script 'runner_run_command docker /repo/x 999 && echo "${RUNNER_CMD[*]}"')"
+want="${ci_line% cfgms-test-runner} --user 1000:1000 -e HOME=/tmp cfgms-test-runner"
+[[ "$OUT" == "$want" ]]; expect "docker: uid 1000 adds --user 1000:1000 -e HOME=/tmp before the image; got: $OUT" $?
+OUT="$(RUNNER_HOST_UID=1000 RUNNER_HOST_GID=1234 in_script 'runner_run_command docker /repo/x 999 && echo "${RUNNER_CMD[*]}"')"
+[[ "$OUT" == *" --user 1000:1234 -e HOME=/tmp cfgms-test-runner" ]]; expect "docker: the gid of --user comes from RUNNER_HOST_GID" $?
+OUT="$(PATH="$BIN:$PATH" FAKE_LOG="$TMP_ROOT/id.log" FAKE_RULES=$'id -u|||4321\nid -g|||8765' in_script 'runner_run_command docker /repo/x 999 && echo "${RUNNER_CMD[*]}"')"
+[[ "$OUT" == *" --user 4321:8765 -e HOME=/tmp cfgms-test-runner" ]]; expect "docker: without RUNNER_HOST_UID/GID the ids come from id -u / id -g" $?
+for bad in "RUNNER_HOST_UID=abc RUNNER_HOST_GID=1000" "RUNNER_HOST_UID=1000 RUNNER_HOST_GID=-1" "RUNNER_HOST_UID=10;0 RUNNER_HOST_GID=1000"; do
+    OUT="$(env "${bad%% *}" "${bad#* }" bash -c "source '$SCRIPT'"'; set +e; runner_run_command docker /repo/x 999; echo "rc=$?"' 2>&1)"
+    [[ "$OUT" == *"must be numeric"* && "$OUT" == *"rc=2" ]]; expect "docker: non-numeric runner ids ($bad) are rejected with rc 2" $?
+done
+FAKE_RC_BIN="$TMP_ROOT/idfail"
+mkdir -p "$FAKE_RC_BIN"
+printf '#!/usr/bin/env bash\nexit 4\n' >"$FAKE_RC_BIN/id"
+chmod +x "$FAKE_RC_BIN/id"
+OUT="$(PATH="$FAKE_RC_BIN:$PATH" in_script 'runner_run_command docker /repo/x 999; echo "rc=$?"')"
+[[ "$OUT" == "rc=2" ]]; expect "docker: a failing id -u is not masked, rc 2" $?
+OUT="$(PATH="$BIN:$PATH" FAKE_LOG="$TMP_ROOT/id.log" in_script 'runner_run_command docker /repo/x 999 && echo "${RUNNER_CMD[*]}"')"
+[[ "$OUT" == "$ci_line" ]]; expect "docker: default ids of uid 1001 give exactly the CI line" $?
+
+OUT="$(in_script 'normalize_project_name "My.Repo_X"; echo "|"; normalize_project_name "__A-b C"; echo "|"; normalize_project_name "..."; echo "|"')"
+[[ "$OUT" == $'myrepo_x|\na-bc|\n|' ]]; expect "normalize_project_name: lowercase, drop other chars, strip leading non-alnum; got: $OUT" $?
+
+OUT="$(cd "$REPO_ROOT" && in_script 'compose_network_subnet cfgms-test')"
+want="$(grep -m1 -oE 'subnet: *[0-9./]+' "$REPO_ROOT/docker-compose.test.yml" | awk '{print $2}')"
+[[ -n "$want" && "$OUT" == "$want" ]]; expect "compose_network_subnet: reads the cfgms-test subnet of the real compose file" $?
+OUT="$(cd "$REPO_ROOT" && in_script 'compose_services | wc -l')"
+[[ "$OUT" == "$(grep -cE '^[[:space:]]+container_name:' "$REPO_ROOT/docker-compose.test.yml")" && "$OUT" -gt 10 ]]
+expect "compose_services: one row per container_name of the real compose file" $?
+OUT="$(cd "$REPO_ROOT" && in_script 'compose_services | grep -c "^postgres-test|cfgms-postgres-test|database$"')"
+[[ "$OUT" == 1 ]]; expect "compose_services: service, container name and profiles of postgres-test" $?
+OUT="$(cd "$REPO_ROOT" && in_script 'compose_services | grep "^timescaledb-test|"')"
+[[ "$OUT" == "timescaledb-test|cfgms-timescaledb-test|timescale ha" ]]; expect "compose_services: several profiles of timescaledb-test" $?
+# The suite lists, against the real compose file: fleet and compat are the
+# services of their profile (counted independently with grep), the other two
+# are fixed lists that must resolve. A new fleet/compat service or a renamed
+# one fails here until the expectation is updated.
+for pair in fleet:"fleet-controller fleet-steward-1 fleet-steward-2" compat:"compat-controller compat-steward-floor" \
+    postgres:"cfgms-postgres-test cfgms-timescaledb-test" \
+    controller_integration:"cfgms-postgres-test cfgms-timescaledb-test controller-standalone steward-standalone steward-true-standalone"; do
+    st="${pair%%:*}"
+    OUT="$(cd "$REPO_ROOT" && in_script "suite_container_names $st | tr '\n' ' '")"
+    [[ "$OUT" == "${pair#*:} " ]]; expect "suite_container_names $st: the real compose file declares exactly ${pair#*:}; got: $OUT" $?
+done
+[[ "$(grep -cE '^      - fleet( |$)' "$REPO_ROOT/docker-compose.test.yml")" == 3 && "$(grep -cE '^      - compat( |$)' "$REPO_ROOT/docker-compose.test.yml")" == 2 ]]
+expect "compose file: three fleet and two compat profile entries (matches the lists above)" $?
 
 OUT="$(in_script 'runner_test_script')"
 ok=0
@@ -352,24 +549,47 @@ for f in cmd/steward/Dockerfile cmd/steward/Dockerfile.debian cmd/controller/Doc
 done
 echo 'CFGMS_FIXTURE_ENV=from-env-test' >"$FXR/.env.test"
 echo 'floor: v9.9.9' >"$FXR/test/compat/steward-support.yaml"
-cat >"$TMP_ROOT/fake-tool" <<'FAKE'
-#!/usr/bin/env bash
-# Fake tool: log the call and its environment; exit 3 when FAKE_FAIL occurs in the call.
-name="$(basename "$0")"
-args="${*//$'\n'/ }"
-line="$name${args:+ $args}"
-echo "$line @@ DOCKER_HOST=${DOCKER_HOST:-} CFGMS_TEST_INTEGRATION=${CFGMS_TEST_INTEGRATION:-} COMPOSE_BAKE=${COMPOSE_BAKE:-} CFGMS_SCHEMA_COMPAT_BASE_SHA=${CFGMS_SCHEMA_COMPAT_BASE_SHA:-} CFGMS_FIXTURE_ENV=${CFGMS_FIXTURE_ENV:-}" >>"$FAKE_LOG"
-if [[ -n "${FAKE_FAIL:-}" && "$line" == *"$FAKE_FAIL"* ]]; then
-    exit 3
-fi
-case "$name" in
-    stat) echo 998 ;;
-    docker | podman) [[ "${1:-}" == image && "${2:-}" == inspect ]] && exit 1 ;;
-esac
-exit 0
-FAKE
-chmod +x "$TMP_ROOT/fake-tool"
-for t in make go docker podman stat sleep; do ln -s "$TMP_ROOT/fake-tool" "$FBIN/$t"; done
+cat >"$FXR/docker-compose.test.yml" <<'YML'
+services:
+  postgres-test:
+    container_name: cfgms-postgres-test
+    profiles:
+      - database  # a comment
+  timescaledb-test:
+    container_name: "quoted-ts"  # a comment
+    profiles: [timescale, ha]
+  controller-standalone:
+    container_name: ctl-standalone
+  steward-standalone:
+    container_name: 'sq-name'
+  steward-true-standalone:
+    container_name: st-true
+  redis-test:
+    container_name: cfgms-redis-test
+  fleet-controller:
+    container_name: fleet-controller
+    profiles:
+      - fleet
+  fleet-steward-1:
+    container_name: fleet-s1
+    profiles:
+      - fleet
+  compat-controller:
+    container_name: compat-c
+    profiles:
+      - compat
+networks:
+  cfgms-test:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16
+  cfgms-fleet:
+    ipam:
+      config:
+        - subnet: 10.88.0.0/16
+YML
+for t in make go docker podman stat sleep psql jq ip id; do ln -s "$TMP_ROOT/fake-tool" "$FBIN/$t"; done
 for t in check-schema-compat.sh check-schema-compat_test.sh; do ln -s "$TMP_ROOT/fake-tool" "$FXR/scripts/$t"; done
 (
     cd "$FXR" || exit 1
@@ -386,13 +606,19 @@ run_fx() {
     local suite="$1"
     shift
     : >"$CALLS"
-    OUT="$(env PATH="$FBIN:$PATH" FAKE_LOG="$CALLS" "$@" \
+    : >"$CALLS.gen"
+    mkdir -p "$FXR/test/integration/data" "$FXR/test/integration/transport/certs/ca"
+    touch "$FXR/test/integration/data/stale" "$FXR/test/integration/transport/certs/ca/.cfgms-initialized"
+    OUT="$(env PATH="$FBIN:$PATH" FAKE_LOG="$CALLS" RUNNER_HOST_UID=1001 RUNNER_HOST_GID=1001 "$@" \
         bash "$FXR/scripts/validator-docker-tier.sh" suite "$suite" 2>&1)"
     RC=$?
 }
 
-# calls prints the logged calls without their environment part.
-calls() { sed 's/ @@ .*//' "$CALLS"; }
+# rawcalls prints every logged call without its environment part; calls drops
+# the preflight probes (docker compose version, the docker ps listing, podman info, ip, id)
+# so the cases on the suite's own work stay exact.
+rawcalls() { sed 's/ @@ .*//' "$CALLS"; }
+calls() { rawcalls | grep -vE '^(docker compose version|docker ps -a --format|podman info|ip |id )' || true; }
 # envs prints the environment part of every call whose line starts with $1.
 envs() { grep -F -- "$1" "$CALLS" | sed 's/.* @@ //'; }
 
@@ -411,8 +637,8 @@ INFRA=$'make --no-print-directory test-integration-setup\nmake --no-print-direct
 run_fx controller_integration
 [[ $RC -eq 0 ]]; expect "ci docker: exit 0" $?
 [[ "$(calls | grep '^make ')" == "$INFRA" ]]; expect "ci docker: make calls are exactly the three setup targets" $?
-want="$INFRA"$'\n'"$(expected_prepull docker)"$'\n'"docker build -t cfgms-test-runner -f Dockerfile.test-runner ."$'\n'"stat -c %g /var/run/docker.sock"
-[[ "$(calls | sed '$d')" == "$want" ]]; expect "ci docker: setup, pull of every base image, build, gid lookup, then run" $?
+want="$(expected_prepull docker)"$'\n'"$INFRA"$'\n'"docker build -t cfgms-test-runner -f Dockerfile.test-runner ."$'\n'"stat -c %g /var/run/docker.sock"
+[[ "$(calls | sed '$d')" == "$want" ]]; expect "ci docker: pull of every base image, then setup, build, gid lookup, then run" $?
 [[ -n "$BASES" && "$(calls | grep -c '^docker pull ')" == "$(wc -l <<<"$BASES")" ]]; expect "ci docker: every Dockerfile base image pulled" $?
 want="docker run --rm --network cfgms-test --group-add 998 -v $FXR:$FXR -v /var/run/docker.sock:/var/run/docker.sock -w $FXR -e CFGMS_TEST_INTEGRATION=1 -e GITHUB_ACTIONS=true cfgms-test-runner sh -c $RUNNER_SCRIPT_FLAT"
 [[ "$(calls | tail -n 1)" == "$want" ]]; expect "ci docker: run line is the CI line with the docker gid, ending in sh -c <script>" $?
@@ -424,7 +650,13 @@ for f in test-transport-setup build "run --rm"; do
     [[ $RC -ne 0 && "$last" == *"$f"* ]]; expect "ci docker: failing '$f' fails the suite and stops there" $?
 done
 run_fx controller_integration FAKE_FAIL="test-transport-setup"
-! grep -q -E '^docker ' <<<"$(calls)"; expect "ci docker: setup failure: no docker call after it" $?
+! grep -q -E '^docker (build|run) ' <<<"$(calls)"; expect "ci docker: setup failure: no runner build and no run after it" $?
+run_fx controller_integration FAKE_FAIL="docker pull"
+! grep -q '^make ' <<<"$(calls)"; expect "ci docker: a failed base image pull stops before any make call" $?
+run_fx controller_integration
+[[ "$(cat "$CALLS.gen")" == "data=gone certs=gone" ]]; expect "ci docker: stale test/integration/data and transport/certs are gone before generate-test-certificates" $?
+calls_flat="$(calls | tr '\n' '~')"
+[[ "$calls_flat" == *"make --no-print-directory test-integration-setup~make --no-print-directory generate-test-certificates~"* ]]; expect "ci docker: generate-test-certificates follows test-integration-setup" $?
 run_fx controller_integration FAKE_FAIL="build"
 ! grep -q '^docker run' <<<"$(calls)"; expect "ci docker: build failure: no run" $?
 run_fx controller_integration FAKE_FAIL="docker pull"
@@ -445,6 +677,10 @@ run="$(calls | grep '^podman run')"
     && "$run" == *" -e CFGMS_TEST_CONTAINER_ENGINE=podman "* && "$run" != *"--group-add"* && "$run" == *" cfgms-test-runner sh -c "* ]]
 expect "ci podman: run line has keep-id, socket mount and engine env, no group-add" $?
 ! grep -qE '^(docker|stat) ' <<<"$(calls)"; expect "ci podman: no docker and no stat call" $?
+[[ "$(envs 'make ' | sort -u | grep -c 'DOCKER_BUILDKIT=0 ')" == 1 && "$(envs 'make ' | sort -u | grep -c 'COMPOSE_BAKE=false ')" == 1 ]]
+expect "ci podman: make calls see DOCKER_BUILDKIT=0 and COMPOSE_BAKE=false" $?
+[[ "$run" == *" -e DOCKER_BUILDKIT=0 -e COMPOSE_BAKE=false cfgms-test-runner sh -c "* ]]; expect "ci podman: run line passes the classic build env" $?
+[[ "$(envs 'make ' | sort -u)" == *"COMPOSE_PROJECT_NAME=fxr" ]]; expect "ci podman: make calls see COMPOSE_PROJECT_NAME=fxr" $?
 
 run_fx controller_integration "${CIP[@]}" XDG_RUNTIME_DIR="$XDG_NONE" DOCKER_HOST="unix://$SOCK_OTHER"
 run="$(calls | grep '^podman run')"
@@ -472,7 +708,7 @@ run_fx postgres
 [[ $RC -eq 0 ]]; expect "postgres: exit 0" $?
 want="make --no-print-directory test-integration-setup"$'\n'"$GO1"$'\n'"$GO2"$'\n'"check-schema-compat.sh"$'\n'"check-schema-compat_test.sh"
 [[ "$(calls)" == "$want" ]]; expect "postgres: setup, the two workflow go test lines in order, compat, compat self-test" $?
-[[ "$(envs 'go ')" == "$(printf '%s\n' "DOCKER_HOST= CFGMS_TEST_INTEGRATION=1 COMPOSE_BAKE= CFGMS_SCHEMA_COMPAT_BASE_SHA= CFGMS_FIXTURE_ENV=from-env-test" "DOCKER_HOST= CFGMS_TEST_INTEGRATION=1 COMPOSE_BAKE= CFGMS_SCHEMA_COMPAT_BASE_SHA= CFGMS_FIXTURE_ENV=from-env-test")" ]]
+[[ "$(envs 'go ')" == "$(printf '%s\n' "DOCKER_HOST= CFGMS_TEST_INTEGRATION=1 COMPOSE_BAKE= CFGMS_SCHEMA_COMPAT_BASE_SHA= CFGMS_FIXTURE_ENV=from-env-test DOCKER_BUILDKIT=unset COMPOSE_PROJECT_NAME=fxr" "DOCKER_HOST= CFGMS_TEST_INTEGRATION=1 COMPOSE_BAKE= CFGMS_SCHEMA_COMPAT_BASE_SHA= CFGMS_FIXTURE_ENV=from-env-test DOCKER_BUILDKIT=unset COMPOSE_PROJECT_NAME=fxr")" ]]
 expect "postgres: go test runs with CFGMS_TEST_INTEGRATION=1 and .env.test loaded" $?
 [[ "$(envs 'check-schema-compat.sh')" == *"CFGMS_SCHEMA_COMPAT_BASE_SHA=$FXSHA "* ]]; expect "postgres: compat base is the HEAD sha" $?
 run_fx postgres CFGMS_SCHEMA_COMPAT_BASE_SHA=abc123
@@ -486,19 +722,243 @@ run_fx fleet
 [[ $RC -eq 0 && "$(calls)" == "make --no-print-directory test-e2e-fleet" && "$(envs make)" == *"COMPOSE_BAKE=1 "* ]]
 expect "fleet docker: one make test-e2e-fleet with COMPOSE_BAKE=1" $?
 run_fx fleet "${CIP[@]}" XDG_RUNTIME_DIR="$XDG_OK"
-[[ $RC -eq 0 && "$(calls)" == "make --no-print-directory test-e2e-fleet" && "$(envs make)" == "DOCKER_HOST=unix://$SOCK_OK CFGMS_TEST_INTEGRATION= COMPOSE_BAKE= "* ]]
-expect "fleet podman: COMPOSE_BAKE empty, DOCKER_HOST=unix://<socket>" $?
+[[ $RC -eq 0 && "$(calls)" == "make --no-print-directory test-e2e-fleet" && "$(envs make)" == "DOCKER_HOST=unix://$SOCK_OK CFGMS_TEST_INTEGRATION= COMPOSE_BAKE=false "* ]]
+expect "fleet podman: COMPOSE_BAKE=false, DOCKER_HOST=unix://<socket>" $?
 run_fx fleet FAKE_FAIL=test-e2e-fleet
 [[ $RC -ne 0 ]]; expect "fleet: failing make fails the suite" $?
 
 run_fx compat
-[[ $RC -ne 0 && "$OUT" == *v9.9.9* && "$OUT" == *"git fetch --tags"* && ! -s "$CALLS" ]]; expect "compat: missing floor tag fails, names it, no make call" $?
+[[ $RC -ne 0 && "$OUT" == *v9.9.9* && "$OUT" == *"git fetch --tags"* && -z "$(calls)" ]]; expect "compat: missing floor tag fails, names it, no make call" $?
 git -C "$FXR" tag v9.9.9
 run_fx compat
 [[ $RC -eq 0 && "$(calls)" == "make --no-print-directory test-e2e-compat" && "$(envs make)" == *"COMPOSE_BAKE=1 "* ]]
 expect "compat: with the tag, make test-e2e-compat runs" $?
 run_fx compat "${CIP[@]}" XDG_RUNTIME_DIR="$XDG_OK"
 [[ $RC -eq 0 && "$(envs make)" == "DOCKER_HOST=unix://$SOCK_OK "* ]]; expect "compat podman: DOCKER_HOST exported to make" $?
+
+echo "suite bodies: docker runner user and build env"
+
+run_fx controller_integration
+[[ "$(envs 'make ' | sort -u | grep -c 'DOCKER_BUILDKIT=unset ')" == 1 && "$(envs 'make ' | sort -u | wc -l)" == 1 ]]
+expect "ci docker: the script sets no DOCKER_BUILDKIT" $?
+run_fx controller_integration RUNNER_HOST_UID=1000 RUNNER_HOST_GID=1000
+want="docker run --rm --network cfgms-test --group-add 998 -v $FXR:$FXR -v /var/run/docker.sock:/var/run/docker.sock -w $FXR -e CFGMS_TEST_INTEGRATION=1 -e GITHUB_ACTIONS=true --user 1000:1000 -e HOME=/tmp cfgms-test-runner sh -c $RUNNER_SCRIPT_FLAT"
+[[ $RC -eq 0 && "$(calls | tail -n 1)" == "$want" ]]; expect "ci docker: uid 1000 run line carries --user 1000:1000 -e HOME=/tmp before the image" $?
+run_fx controller_integration RUNNER_HOST_UID= RUNNER_HOST_GID= FAKE_RULES=$'id -u|||1234\nid -g|||5678'
+[[ $RC -eq 0 && "$(calls | tail -n 1)" == *" --user 1234:5678 -e HOME=/tmp cfgms-test-runner sh -c "* ]]; expect "ci docker: default host ids come from id -u / id -g" $?
+
+# hermetic_path <dir> <fake>... fills <dir> with symlinks to basic tools and to
+# the fake tool under each given name, and prints the dir.
+hermetic_path() {
+    local d="$1" t real
+    shift
+    mkdir -p "$d"
+    for t in bash env awk sed grep git cat mkdir rm dirname basename tr sort head tail wc cut; do
+        [[ "$t" == git && -n "${HERMETIC_NO_GIT:-}" ]] && continue
+        real="$(type -P "$t")" && ln -sf "$real" "$d/$t"
+    done
+    for t in "$@"; do ln -sf "$TMP_ROOT/fake-tool" "$d/$t"; done
+    printf '%s' "$d"
+}
+
+echo "preflight: host tools"
+
+# missing_list prints the tools named after "missing host tools:" in the output.
+missing_list() { grep 'missing host tools' <<<"$OUT" | sed 's/.*missing host tools: //'; }
+
+HB="$(hermetic_path "$TMP_ROOT/hb1" make go docker jq)"
+run_fx postgres PATH="$HB"
+[[ $RC -ne 0 && "$(missing_list)" == "psql" && "$OUT" == *check-schema-compat.sh* && "$OUT" == *"PostgreSQL client"* ]] && ! grep -q '^make ' <<<"$(rawcalls)"
+expect "postgres without psql: fails fast naming psql only, no make call" $?
+HB="$(hermetic_path "$TMP_ROOT/hb2" make docker)"
+run_fx postgres PATH="$HB"
+[[ $RC -ne 0 && "$(missing_list)" == "go, psql, jq" && "$(grep -c 'missing host tools' <<<"$OUT")" == 1 ]]
+expect "postgres without go, psql and jq: one message names all three" $?
+HB="$(hermetic_path "$TMP_ROOT/hb3" make go docker psql jq)"
+run_fx postgres PATH="$HB"
+[[ $RC -eq 0 ]]; expect "postgres with exactly its tools on PATH: passes (hermetic PATH works)" $?
+HB="$(hermetic_path "$TMP_ROOT/hb4" make go docker)"
+run_fx fleet PATH="$HB"
+[[ $RC -eq 0 ]]; expect "fleet without psql and jq: passes" $?
+HB="$(hermetic_path "$TMP_ROOT/hb5" make docker psql jq)"
+run_fx fleet PATH="$HB"
+[[ $RC -ne 0 && "$(missing_list)" == "go" && -z "$(calls)" ]]; expect "fleet without go: fails naming go" $?
+HB="$(HERMETIC_NO_GIT=1 hermetic_path "$TMP_ROOT/hb5g" make go docker)"
+run_fx fleet PATH="$HB"
+[[ $RC -ne 0 && "$(missing_list)" == "git" && -z "$(calls)" ]]; expect "fleet without git: fails naming git" $?
+HB="$(hermetic_path "$TMP_ROOT/hb6" make go docker)"
+run_fx controller_integration PATH="$HB"
+[[ $RC -ne 0 && "$(missing_list)" == "stat" && -z "$(calls)" ]]; expect "controller_integration under docker without stat: fails naming stat" $?
+HB="$(hermetic_path "$TMP_ROOT/hb7" make go docker)"
+run_fx compat PATH="$HB"
+[[ $RC -eq 0 ]]; expect "compat with make go docker git: passes" $?
+HB="$(hermetic_path "$TMP_ROOT/hb8" make go docker)"
+run_fx fleet "${CIP[@]}" XDG_RUNTIME_DIR="$XDG_OK" PATH="$HB"
+[[ $RC -ne 0 && "$(missing_list)" == "podman" ]]; expect "podman without the podman tool: fails naming podman only" $?
+HB="$(hermetic_path "$TMP_ROOT/hb9" make go podman)"
+run_fx fleet "${CIP[@]}" XDG_RUNTIME_DIR="$XDG_OK" PATH="$HB"
+[[ $RC -ne 0 && "$(missing_list)" == "docker" ]]; expect "podman without the docker CLI: the missing list is exactly docker" $?
+HB="$(hermetic_path "$TMP_ROOT/hb10" make go docker podman)"
+run_fx fleet "${CIP[@]}" XDG_RUNTIME_DIR="$XDG_OK" PATH="$HB"
+[[ $RC -eq 0 ]]; expect "podman with make go docker podman: fleet passes without stat, psql, jq" $?
+
+for s in controller_integration postgres fleet compat; do
+    run_fx "$s" FAKE_FAIL="compose version"
+    [[ $RC -ne 0 && "$(missing_list)" == *"docker compose"* ]] && ! grep -q '^make ' <<<"$(rawcalls)"
+    expect "$s: missing docker compose plugin fails the suite, no make call" $?
+done
+run_fx fleet "${CIP[@]}" XDG_RUNTIME_DIR="$XDG_OK" FAKE_FAIL="compose version"
+[[ $RC -ne 0 && "$(missing_list)" == *"docker compose"* ]]; expect "podman: missing docker compose plugin fails the suite" $?
+
+echo "preflight: foreign containers"
+
+# Lines are <name>|<compose project>|<working dir>. Ownership is the working dir.
+FXR_P="$(cd "$FXR" && pwd -P)"
+PSN='ps -a --format {{.Names}}'
+F_PG="$PSN|||cfgms-postgres-test|other|/elsewhere\\nquoted-ts||\\nunrelated|other|/elsewhere\\nsq-name|fxr|$FXR"
+for s in controller_integration postgres; do
+    run_fx "$s" FAKE_RULES="$F_PG"
+    [[ $RC -ne 0 && "$OUT" == *"cfgms-postgres-test (compose project 'other', working dir '/elsewhere')"* && "$OUT" == *"quoted-ts (no compose project, no working dir label)"* \
+        && "$OUT" != *unrelated* && "$OUT" != *sq-name* && "$OUT" == *"docker rm -f cfgms-postgres-test quoted-ts"* ]]
+    expect "$s: foreign containers named with project and working dir, plus the docker rm -f command" $?
+    ! grep -qE '^(docker rm|make )' <<<"$(rawcalls)"; expect "$s: foreign containers: no rm call and no make call" $?
+done
+for s in fleet compat; do
+    run_fx "$s" FAKE_RULES="$F_PG"
+    [[ $RC -eq 0 ]]; expect "$s: a foreign postgres/timescale container is no failure (the suite never starts them)" $?
+done
+run_fx fleet FAKE_RULES="$PSN|||fleet-controller|other|/elsewhere"
+[[ $RC -ne 0 && "$OUT" == *"fleet-controller (compose project 'other'"* ]]; expect "fleet: a foreign fleet-controller fails the suite" $?
+for s in controller_integration postgres compat; do
+    run_fx "$s" FAKE_RULES="$PSN|||fleet-controller|other|/elsewhere"
+    [[ $RC -eq 0 ]]; expect "$s: a foreign fleet-controller is no failure" $?
+done
+run_fx compat FAKE_RULES="$PSN|||compat-c|other|/elsewhere"
+[[ $RC -ne 0 && "$OUT" == *"compat-c (compose project 'other'"* ]]; expect "compat: a foreign compat container fails the suite" $?
+run_fx controller_integration FAKE_RULES="$PSN|||st-true|other|/elsewhere"
+[[ $RC -ne 0 && "$OUT" == *st-true* ]]; expect "controller_integration: the container of steward-true-standalone is checked" $?
+run_fx postgres "${CIP[@]}" XDG_RUNTIME_DIR="$XDG_OK" FAKE_RULES="$F_PG"
+[[ $RC -ne 0 && "$OUT" == *"podman rm -f cfgms-postgres-test quoted-ts"* ]] && ! grep -q ' rm ' <<<"$(rawcalls)"
+expect "podman: the remove command names podman and nothing is removed" $?
+run_fx postgres FAKE_RULES="$PSN|||cfgms-postgres-test|fxr|$FXR\\nquoted-ts|cfgms-test|$FXR_P"
+[[ $RC -eq 0 ]]; expect "containers with our working dir (logical or physical), whatever their project, are no failure" $?
+run_fx postgres FAKE_RULES="$PSN|||cfgms-postgres-test|fxr|/elsewhere"
+[[ $RC -ne 0 && "$OUT" == *"working dir '/elsewhere'"* ]]; expect "a container of our project name from another working dir is foreign" $?
+run_fx postgres FAKE_RULES="$PSN|||somebody|other|/elsewhere\\nunrelated||"
+[[ $RC -eq 0 ]]; expect "foreign containers with other names are no failure" $?
+cp "$FXR/docker-compose.test.yml" "$TMP_ROOT/compose.bak"
+sed '/^  steward-true-standalone:/,/^  redis-test:/{/^  redis-test:/!d}' "$TMP_ROOT/compose.bak" >"$FXR/docker-compose.test.yml"
+run_fx controller_integration
+[[ $RC -ne 0 && "$OUT" == *"lists service 'steward-true-standalone', which docker-compose.test.yml does not declare"* ]] && ! grep -q '^make ' <<<"$(rawcalls)"
+expect "drift: a suite service missing from the compose file fails loudly, before any make call" $?
+run_fx postgres
+[[ $RC -eq 0 ]]; expect "drift in another suite's service does not fail postgres" $?
+sed '/^  fleet-controller:/,/^  compat-controller:/{/^  compat-controller:/!d}' "$TMP_ROOT/compose.bak" >"$FXR/docker-compose.test.yml"
+run_fx fleet
+[[ $RC -ne 0 && "$OUT" == *"no service of docker-compose.test.yml belongs to suite fleet"* ]]; expect "drift: no service with the fleet profile fails the suite" $?
+sed '/^    container_name: cfgms-postgres-test$/d' "$TMP_ROOT/compose.bak" >"$FXR/docker-compose.test.yml"
+run_fx postgres
+[[ $RC -ne 0 && "$OUT" == *"service 'postgres-test' of suite postgres has no container_name"* ]]; expect "drift: a suite service without container_name fails the suite" $?
+cp "$TMP_ROOT/compose.bak" "$FXR/docker-compose.test.yml"
+
+echo "preflight: podman host"
+
+for s in controller_integration postgres fleet compat; do
+    run_fx "$s" "${CIP[@]}" XDG_RUNTIME_DIR="$XDG_OK" FAKE_RULES=$'NetworkBackend|||cni'
+    [[ $RC -ne 0 && "$OUT" == *"network backend is 'cni'"* && "$OUT" == *"netavark with aardvark-dns"* ]] && ! grep -q '^make ' <<<"$(rawcalls)"
+    expect "$s under podman: a cni network backend fails the suite before any make call" $?
+done
+run_fx fleet "${CIP[@]}" XDG_RUNTIME_DIR="$XDG_OK" FAKE_FAIL="info --format {{.Host.NetworkBackend}}"
+[[ $RC -ne 0 && "$OUT" == *"podman info failed"* ]] && ! grep -q '^make ' <<<"$(rawcalls)"; expect "podman: a failing podman info fails the suite" $?
+run_fx fleet "${CIP[@]}" XDG_RUNTIME_DIR="$XDG_OK" FAKE_RULES=$'SELinuxEnabled|||true'
+[[ $RC -eq 0 && "$OUT" == *"WARNING: SELinux is enabled"* && "$OUT" == *"label=false"* && "$OUT" == *"systemctl --user restart podman.service"* ]]
+expect "podman: SELinux enabled is a warning, not a failure" $?
+run_fx fleet "${CIP[@]}" XDG_RUNTIME_DIR="$XDG_OK"
+[[ $RC -eq 0 && "$OUT" != *WARNING* ]]; expect "podman: SELinux off prints no warning" $?
+run_fx fleet
+! grep -q '^podman ' <<<"$(rawcalls)"; expect "docker: podman info is never called" $?
+
+echo "preflight: podman subnet"
+
+# addr_rule <interface line>... builds the FAKE_RULES text for ip -4 -o addr show.
+IPK='ip -4 -o addr'
+for cidr in 172.20.0.1/16 172.16.5.1/12 172.20.5.5/24 172.20.0.0/16; do
+    for s in controller_integration postgres; do
+        run_fx "$s" "${CIP[@]}" XDG_RUNTIME_DIR="$XDG_OK" FAKE_RULES="$IPK|||1: lo    inet 127.0.0.1/8 scope host lo\\n3: br-x    inet $cidr brd 0.0.0.0 scope global br-x"
+        [[ $RC -ne 0 && "$OUT" == *"172.20.0.0/16"* && "$OUT" == *"inet $cidr"* && "$OUT" != *"inet 127.0.0.1"* && "$OUT" == *"env -u DOCKER_HOST docker network rm"* ]] && ! grep -q '^make ' <<<"$(rawcalls)"
+        expect "$s under podman: interface $cidr overlaps the compose subnet and fails, naming the interface line" $?
+    done
+done
+[[ "$(rawcalls | grep '^ip ')" == "ip -4 -o addr show" ]]; expect "podman: the interfaces are read with ip -4 -o addr show" $?
+for cidr in 10.0.0.5/24 127.0.0.1/8 172.21.0.1/16 192.168.1.2/24; do
+    run_fx postgres "${CIP[@]}" XDG_RUNTIME_DIR="$XDG_OK" FAKE_RULES="$IPK|||1: lo    inet $cidr scope host lo"
+    [[ $RC -eq 0 ]]; expect "postgres under podman: interface $cidr does not overlap and passes" $?
+done
+for s in fleet compat; do
+    run_fx "$s" "${CIP[@]}" XDG_RUNTIME_DIR="$XDG_OK" FAKE_RULES="$IPK|||3: br-x    inet 172.20.0.1/16 scope global br-x"
+    [[ $RC -eq 0 ]] && ! grep -q '^ip ' <<<"$(rawcalls)"; expect "$s under podman: the subnet is not checked" $?
+done
+run_fx controller_integration FAKE_RULES="$IPK|||3: br-x    inet 172.20.0.1/16 scope global br-x"
+[[ $RC -eq 0 ]] && ! grep -q '^ip ' <<<"$(rawcalls)"; expect "controller_integration under docker: the subnet is not checked" $?
+HB="$(hermetic_path "$TMP_ROOT/hb11" make go docker podman psql jq)"
+run_fx postgres "${CIP[@]}" XDG_RUNTIME_DIR="$XDG_OK" PATH="$HB"
+[[ $RC -eq 0 && "$OUT" == *"ip not found"* && "$OUT" == *172.20.0.0/16* ]] && grep -q '^make ' <<<"$(rawcalls)"
+expect "postgres under podman without ip: one note, then the suite continues" $?
+
+echo "makefile cleanup recipes (real runs in a fixture dir)"
+
+# The recipes run against a copy of the Makefile in a temp dir with a fake
+# docker first on PATH; never in the real repository (integration cleanup
+# deletes .env.test there).
+MKF="$TMP_ROOT/mkfx"
+MKBIN="$TMP_ROOT/mkbin"
+MKLOG="$TMP_ROOT/mk.log"
+mkdir -p "$MKF" "$MKBIN"
+cp "$REPO_ROOT/Makefile" "$MKF/Makefile"
+cat >"$MKBIN/docker" <<'FAKE'
+#!/usr/bin/env bash
+# Fake docker: log the arguments and the key file variable; fail calls naming
+# the override file when FAKE_DOCKER_FAIL_OVERRIDE is set.
+echo "$* @@ KEY=${CFGMS_SECRETS_KEY_FILE-unset}" >>"$MK_LOG"
+[[ -n "${FAKE_DOCKER_FAIL_OVERRIDE:-}" && "$*" == *docker-compose.test.override.yml* ]] && exit 1
+exit 0
+FAKE
+chmod +x "$MKBIN/docker"
+# mk_run <target> [with-env] [VAR=value]... runs the recipe in the fixture.
+mk_run() {
+    local target="$1" withenv="$2"
+    shift 2
+    : >"$MKLOG"
+    rm -f "$MKF/.env.test" "$MKF/docker-compose.test.override.yml"
+    if [[ "$withenv" == with-env ]]; then
+        echo 'CFGMS_SECRETS_KEY_FILE=/tmp/dummy-key' >"$MKF/.env.test"
+    fi
+    echo 'services: {}' >"$MKF/docker-compose.test.override.yml"
+    OUT="$(env -u CFGMS_TEST_CONTAINER_ENGINE -u CFGMS_SECRETS_KEY_FILE -u MAKEFLAGS -u MFLAGS -u MAKELEVEL \
+        PATH="$MKBIN:$PATH" MK_LOG="$MKLOG" "$@" make --no-print-directory -C "$MKF" "$target" 2>&1)"
+    RC=$?
+}
+mk_run test-transport-cleanup with-env
+[[ $RC -eq 0 && "$(wc -l <"$MKLOG")" == 1 && "$(cat "$MKLOG")" == *"--profile ha down --remove-orphans -v @@ KEY=/tmp/dummy-key" ]]
+expect "test-transport-cleanup: the compose down sees CFGMS_SECRETS_KEY_FILE from .env.test, with --profile ha" $?
+mk_run test-transport-cleanup no-env
+[[ $RC -eq 0 && "$(cat "$MKLOG")" == *"--profile ha down --remove-orphans -v @@ KEY=/dev/null" ]]
+expect "test-transport-cleanup: without .env.test the key file defaults to /dev/null" $?
+mk_run test-transport-cleanup no-env FAKE_DOCKER_FAIL_OVERRIDE=1 CFGMS_SECRETS_KEY_FILE=/tmp/own-key
+[[ "$(cat "$MKLOG")" == *"KEY=/tmp/own-key" ]]; expect "test-transport-cleanup: a key file already in the environment is kept" $?
+cp "$MKBIN/docker" "$MKBIN/docker.real"
+printf '#!/usr/bin/env bash\necho "boom: engine down" >&2\nexit 1\n' >"$MKBIN/docker"
+mk_run test-transport-cleanup no-env
+[[ $RC -eq 0 && "$OUT" == *"boom: engine down"* ]]; expect "test-transport-cleanup: a failing down stays visible (stderr kept) and does not fail the target" $?
+mv "$MKBIN/docker.real" "$MKBIN/docker"
+mk_run test-integration-cleanup with-env
+[[ $RC -eq 0 && "$(wc -l <"$MKLOG")" == 1 && "$(cat "$MKLOG")" == *"-f docker-compose.test.override.yml --profile database --profile timescale down -v --remove-orphans @@ KEY=/tmp/dummy-key" ]]
+expect "test-integration-cleanup: down with --profile database --profile timescale and the key file from .env.test" $?
+mk_run test-integration-cleanup no-env FAKE_DOCKER_FAIL_OVERRIDE=1
+[[ $RC -eq 0 && "$(wc -l <"$MKLOG")" == 2 && "$(grep -c -- '--profile database --profile timescale down -v --remove-orphans @@ KEY=/dev/null' "$MKLOG")" == 2 ]] \
+    && ! grep -q 'override' <<<"$(sed -n 2p "$MKLOG")"
+expect "test-integration-cleanup: both down calls (with and without the override file) carry both profiles; key file /dev/null without .env.test" $?
+[[ ! -e "$MKF/.env.test" && ! -e "$MKF/docker-compose.test.override.yml" ]]; expect "test-integration-cleanup: removes the generated .env.test and override file" $?
 
 echo "static checks"
 bash -n "$SCRIPT" && bash -n "${BASH_SOURCE[0]}"; expect "bash -n" $?
