@@ -82,7 +82,7 @@ func (wh *HTTPWebhookHandler) Start(ctx context.Context) error {
 
 	wh.running = true
 
-	wh.logger.WithTenant(extractTenantFromContext(ctx)).InfoCtx(ctx, "Webhook trigger processor started")
+	wh.logger.WithTenant(logging.SanitizeLogValue(extractTenantFromContext(ctx))).InfoCtx(ctx, "Webhook trigger processor started")
 
 	return nil
 }
@@ -108,7 +108,7 @@ func (wh *HTTPWebhookHandler) stop(ctx context.Context) error {
 
 	wh.running = false
 
-	wh.logger.WithTenant(extractTenantFromContext(ctx)).InfoCtx(ctx, "Webhook trigger processor stopped")
+	wh.logger.WithTenant(logging.SanitizeLogValue(extractTenantFromContext(ctx))).InfoCtx(ctx, "Webhook trigger processor stopped")
 
 	return nil
 }
@@ -123,7 +123,7 @@ func (wh *HTTPWebhookHandler) RegisterWebhook(ctx context.Context, trigger *Trig
 	}
 
 	tenantID := extractTenantFromContext(ctx)
-	logger := wh.logger.WithTenant(tenantID)
+	logger := wh.logger.WithTenant(logging.SanitizeLogValue(tenantID))
 
 	logger.InfoCtx(ctx, "Registering webhook endpoint",
 		"trigger_id", logging.SanitizeLogValue(trigger.ID),
@@ -150,7 +150,7 @@ func (wh *HTTPWebhookHandler) UnregisterWebhook(ctx context.Context, triggerID s
 	defer wh.mutex.Unlock()
 
 	tenantID := extractTenantFromContext(ctx)
-	logger := wh.logger.WithTenant(tenantID)
+	logger := wh.logger.WithTenant(logging.SanitizeLogValue(tenantID))
 
 	trigger, exists := wh.webhooks[triggerID]
 	if !exists {
@@ -181,7 +181,7 @@ func (wh *HTTPWebhookHandler) HandleWebhook(ctx context.Context, triggerID strin
 	}
 
 	tenantID := extractTenantFromContext(ctx)
-	logger := wh.logger.WithTenant(tenantID)
+	logger := wh.logger.WithTenant(logging.SanitizeLogValue(tenantID))
 
 	logger.InfoCtx(ctx, "Processing webhook request",
 		"trigger_id", logging.SanitizeLogValue(triggerID),
@@ -303,7 +303,7 @@ func (wh *HTTPWebhookHandler) HandleWebhook(ctx context.Context, triggerID strin
 			logger.InfoCtx(execCtx, "Workflow triggered successfully from webhook",
 				"trigger_id", logging.SanitizeLogValue(triggerID),
 				"execution_id", logging.SanitizeLogValue(execution.ID),
-				"workflow_execution_id", workflowExecution.ID)
+				"workflow_execution_id", logging.SanitizeLogValue(workflowExecution.ID))
 		}
 
 		// Update webhook statistics

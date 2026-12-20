@@ -62,7 +62,9 @@ A role config couples a selector expression with a StewardConfig fragment.
 During config resolution (S4) matching stewards receive the fragment merged
 into their effective config.
 
-Supported sub-commands: create, ls, show, delete`,
+assign, revoke and assigned manage the RBAC roles of an account (see their help).
+
+Supported sub-commands: create, ls, show, delete, assign, revoke, assigned`,
 }
 
 // roleCreateCmd implements cfg role create <name> --selector <expr> --config <file>.
@@ -137,6 +139,9 @@ func init() {
 	roleCmd.AddCommand(roleLsCmd)
 	roleCmd.AddCommand(roleShowCmd)
 	roleCmd.AddCommand(roleDeleteCmd)
+	roleCmd.AddCommand(roleAssignCmd)
+	roleCmd.AddCommand(roleRevokeCmd)
+	roleCmd.AddCommand(roleAssignedCmd)
 	rootCmd.AddCommand(roleCmd)
 }
 

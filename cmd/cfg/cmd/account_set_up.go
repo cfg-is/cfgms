@@ -225,12 +225,20 @@ func reportSetUpRevocationRetry(cmd *cobra.Command, rev apiSetUpRevocation, chan
 	if changeWritten {
 		written = " The account change itself was written."
 	}
+	return reportSetUpRevocationTo(cmd, rev, written, retry, accountJSONOutput)
+}
+
+// reportSetUpRevocationTo is reportSetUpRevocationRetry with written, the sentence its
+// warnings say about the change made before the revocation ("" for none); quiet leaves out
+// the lines that say what was revoked (the caller printed the controller's JSON), never
+// the warning.
+func reportSetUpRevocationTo(cmd *cobra.Command, rev apiSetUpRevocation, written, retry string, quiet bool) error {
 	if !rev.confirmed() {
 		_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "Warning: the controller did not confirm the revocation, so the schedules, triggers and workflow publications may not be revoked."+
 			written+retry)
 		return errors.New("the revocation of what the account set up was not confirmed")
 	}
-	if !accountJSONOutput {
+	if !quiet {
 		printSetUpRevoked(cmd, rev)
 	}
 	// A controller that does not say whether it revoked the publications (one that
