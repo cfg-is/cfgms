@@ -1856,6 +1856,7 @@ func TestMain(m *testing.M) {
 	}
 	stewardDataDirResolver = func() string { return filepath.Join(dir, "cfgms") }
 	code := m.Run()
+	linkOpenTimes.ciNotice(os.Stdout)
 	_ = os.RemoveAll(dir)
 	os.Exit(code)
 }
