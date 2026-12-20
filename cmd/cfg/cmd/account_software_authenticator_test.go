@@ -185,13 +185,14 @@ func TestAccountSoftwareAuthenticatorRequiresUsername(t *testing.T) {
 	assert.Zero(t, capture.calls)
 }
 
-func TestAccountSoftwareAuthenticatorEscapesUsername(t *testing.T) {
+func TestAccountSoftwareAuthenticatorRefusesInvalidUsername(t *testing.T) {
 	srv, capture := setupSoftwareAuthenticatorTest(t, http.StatusOK, "", "")
 
 	_, err := executeAccountCommand(t, "",
 		"account", "software-authenticator", "a/b c", "--enabled=false", "--url", srv.URL)
-	require.NoError(t, err)
-	assert.Equal(t, "/api/v1/accounts/a%2Fb%20c/software-authenticator", capture.rawPath)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), usernameRuleText)
+	assert.Zero(t, capture.calls)
 }
 
 func TestAccountSoftwareAuthenticatorRegistered(t *testing.T) {

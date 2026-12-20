@@ -1256,9 +1256,9 @@ func TestAccountRevokeEnrollmentLink_SendsPOSTAndPrintsOneLine(t *testing.T) {
 
 	seen = revokeLinkRequest{}
 	_, _, err = executeAccountCommandSplit(t, "account", "revoke-enrollment-link", "a/b", "--url", srv.URL)
-	require.NoError(t, err)
-	assert.Equal(t, "/api/v1/accounts/a%2Fb/enrollment-link/revoke", seen.requestURI,
-		"the username is one escaped path segment")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), usernameRuleText)
+	assert.Empty(t, seen.method, "a refused username sends nothing")
 }
 
 func TestAccountRevokeEnrollmentLink_Refusals(t *testing.T) {
@@ -1342,9 +1342,9 @@ func TestAccountRevokeEnrollmentKey_SendsPOSTAndPrintsOneLine(t *testing.T) {
 
 	seen = revokeLinkRequest{}
 	_, _, err = executeAccountCommandSplit(t, "account", "revoke-enrollment-key", "a/b", "--url", srv.URL)
-	require.NoError(t, err)
-	assert.Equal(t, "/api/v1/accounts/a%2Fb/enrollment-key/revoke", seen.requestURI,
-		"the username is one escaped path segment")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), usernameRuleText)
+	assert.Empty(t, seen.method, "a refused username sends nothing")
 }
 
 func TestAccountRevokeEnrollmentKey_Refusals(t *testing.T) {

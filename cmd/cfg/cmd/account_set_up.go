@@ -82,7 +82,7 @@ triggers running under it.
 Examples:
   cfg account set-up alice
   cfg account set-up alice --json`,
-	Args: cobra.ExactArgs(1),
+	Args: accountUsernameArgs(1),
 	RunE: runAccountSetUp,
 }
 
@@ -105,7 +105,7 @@ warning on standard error names the triggers that failed. Run the command again 
 Examples:
   cfg account revoke-set-up alice
   cfg account revoke-set-up alice --force`,
-	Args: cobra.ExactArgs(1),
+	Args: accountUsernameArgs(1),
 	RunE: runAccountRevokeSetUp,
 }
 

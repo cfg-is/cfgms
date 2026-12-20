@@ -21,13 +21,24 @@ func init() {
 	authenticatorCmd.AddCommand(newAuthenticatorRequestCmd())
 }
 
-// enrollAccountUsernameRE mirrors the controller's account username rule
-// (usernameRegex and validateUsername in features/controller/api/handlers_accounts.go),
-// so a request is never built for a name the controller refuses as an account or as
-// the X-Enrollment-Account header of enroll. It is a copy because that rule is
+// accountUsernameRE mirrors the controller's account username rule (usernameRegex and
+// validateUsername in features/controller/api/handlers_accounts.go), so a request is never
+// built for a name the controller refuses: as the <username> of a cfg account verb (a dot
+// segment such as ".." would otherwise be cleaned out of the request path by the router),
+// or as the X-Enrollment-Account header of enroll. It is a copy because that rule is
 // unexported in the controller API package, which cmd/cfg does not import outside its
-// tests, and no pkg/ package holds it.
-var enrollAccountUsernameRE = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{2,63}$`)
+// tests, and no pkg/ package holds it. Use checkAccountUsername; do not copy the pattern.
+var accountUsernameRE = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{2,63}$`)
+
+// checkAccountUsername refuses a name that is not an account username. what names the
+// input in the message (a flag or an argument); the value itself is not echoed.
+func checkAccountUsername(what, name string) error {
+	if !accountUsernameRE.MatchString(name) {
+		return fmt.Errorf("%s must be an account username: 3-64 characters: alphanumerics, '.', '_', '-', "+
+			"starting with an alphanumeric", what)
+	}
+	return nil
+}
 
 // validateEnrollAccount applies the controller's username rule to --account. The
 // message does not echo the value.
@@ -35,11 +46,7 @@ func validateEnrollAccount(account string) error {
 	if account == "" {
 		return errors.New("--account is required: the username of the agent account an administrator approves the key for")
 	}
-	if !enrollAccountUsernameRE.MatchString(account) {
-		return errors.New("--account must be an account username: 3-64 characters: alphanumerics, '.', '_', '-', " +
-			"starting with an alphanumeric")
-	}
-	return nil
+	return checkAccountUsername("--account", account)
 }
 
 // validateEnrollScope reads --tenant-id and --root-scope: exactly one must be given,

@@ -144,9 +144,11 @@ func (o enrollAuthenticatorOptions) validate() error {
 			"'cfg account create --enrollment-request-file <file> --reset-credentials'")
 	case o.username == "":
 		return errors.New("--username is required with --enroll-authenticator: the account to create for the authenticator")
-	case !enrollAccountUsernameRE.MatchString(o.username):
-		return errors.New("--username must be an account username: 3-64 characters: alphanumerics, '.', '_', '-', " +
-			"starting with an alphanumeric")
+	}
+	if err := checkAccountUsername("--username", o.username); err != nil {
+		return err
+	}
+	switch {
 	case o.rootScope && o.tenantID != "":
 		return errors.New("--root-scope and --tenant-id are mutually exclusive")
 	case !o.rootScope && o.tenantID == "":
