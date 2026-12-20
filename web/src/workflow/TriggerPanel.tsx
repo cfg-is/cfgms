@@ -42,7 +42,9 @@ import {
   runTriggerNow,
   saveTrigger,
   triggerReasonSentence,
+  stoppedSentence,
 } from './useTriggers.ts'
+import { parseApiError } from './workflowErrors.ts'
 
 const TRIGGER_TYPES = ['schedule', 'webhook', 'siem', 'manual'] as const
 
@@ -106,7 +108,7 @@ function attentionMarkers(t: TriggerItem): { key: string; text: string; tone: st
       case 'stopped':
         markers.push({
           key: a,
-          text: t.stopped?.reason ? `Stopped: ${triggerReasonSentence(t.stopped.reason)}` : 'Stopped',
+          text: t.stopped?.reason ? `Stopped: ${stoppedSentence(t.stopped)}` : 'Stopped',
           tone: 'crit',
         })
         break
@@ -565,8 +567,12 @@ export default function TriggerPanel({
           unknown
         >
         const verb = enable ? 'Enable' : 'Disable'
+        const info = parseApiError(response.status, errBody)
         throw new Error(
-          (errBody?.error as string) || `${verb} failed — ${response.status}`,
+          info.code === 'TRIGGER_REVOKED'
+            ? triggerReasonSentence('TRIGGER_REVOKED')
+            : (typeof errBody?.error === 'string' ? errBody.error : info.message) ||
+                `${verb} failed — ${response.status}`,
         )
       }
       retry()
@@ -1193,6 +1199,8 @@ function TriggerRow({
     trigger.status === 'active' ||
     trigger.status === 'inactive' ||
     trigger.status === 'paused'
+  // A revoked trigger is not enabled again: only a claim resumes it.
+  const revoked = trigger.stopped?.reason === 'owner_access_revoked'
   const shouldEnable = trigger.status !== 'active'
   const markers = attentionMarkers(trigger)
 
@@ -1268,7 +1276,7 @@ function TriggerRow({
         >
           Claim / take over
         </button>
-        {canToggle && (
+        {canToggle && !(revoked && shouldEnable) && (
           <button
             type="button"
             className="wf-btn-sm"

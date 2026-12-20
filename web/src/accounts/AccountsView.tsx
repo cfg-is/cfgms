@@ -38,7 +38,6 @@
  * Delete requires a confirm step (modal) per implementation notes.
  */
 import { useState } from 'react'
-import { apiFetch } from '../api/client.ts'
 import {
   useWebAccountList,
   useSubjectRoles,
@@ -49,6 +48,9 @@ import {
   updateWebAccount,
   assignSubjectRole,
   revokeSubjectRole,
+  deleteWebAccount,
+  revokeAccountSetUp,
+  type SetUpRevocation,
   validateJustification,
   EscalationError,
   AccountCreateUncertainError,
@@ -62,6 +64,7 @@ import RolesView, { JustificationField } from './RolesView.tsx'
 import CertBindingsSection from './CertBindingsSection.tsx'
 import ApprovedKeyPanel, { type ApprovedKeyOutcome } from './ApprovedKeyPanel.tsx'
 import RekeyAccountDialog, { RekeyUncertainNotice } from './RekeyAccountDialog.tsx'
+import { SetUpChoice, SetUpList, SetUpResultNotice } from './SetUpSection.tsx'
 import SoftwareAuthenticatorControl from './SoftwareAuthenticatorControl.tsx'
 import { EnrollmentRequestField, useParsedEnrollmentRequest } from './EnrollmentRequestField.tsx'
 import { isBlankEnrollmentRequest, type EnrollmentRequestInfo } from './enrollmentRequest.ts'
@@ -265,7 +268,15 @@ function RoleChips({ roles }: { roles: string[] | undefined }) {
  * confirm, plus a role picker + Assign button for new assignments. A 403
  * from the assign endpoint is surfaced as a distinct non-generic message.
  */
-function AccountExpandPanel({ account, onFlagChanged }: { account: WebAccountInfo; onFlagChanged: () => void }) {
+function AccountExpandPanel({
+  account,
+  onFlagChanged,
+  onSetUpResult,
+}: {
+  account: WebAccountInfo
+  onFlagChanged: () => void
+  onSetUpResult: (username: string, result: SetUpRevocation) => void
+}) {
   const { roles: subjectRoles, loading: subjectRolesLoading, error: subjectRolesError, retry: retrySubjectRoles } = useSubjectRoles(account.id)
   const { roles: allRoles, loading: allRolesLoading } = useRoleList()
   const [selectedRoleId, setSelectedRoleId] = useState('')
@@ -278,6 +289,7 @@ function AccountExpandPanel({ account, onFlagChanged }: { account: WebAccountInf
   const [revokeError, setRevokeError] = useState<string | null>(null)
   const [revokeJustification, setRevokeJustification] = useState('')
   const [revokeJustificationError, setRevokeJustificationError] = useState<string | null>(null)
+  const [revokeSetUp, setRevokeSetUp] = useState(false)
 
   const assignedIds = new Set(subjectRoles.map((r) => r.id))
   const availableRoles = allRoles.filter((r) => !assignedIds.has(r.id))
@@ -290,6 +302,7 @@ function AccountExpandPanel({ account, onFlagChanged }: { account: WebAccountInf
     setRevokingRole(null)
     setRevokeJustification('')
     setRevokeJustificationError(null)
+    setRevokeSetUp(false)
   }
 
   async function handleAssign() {
@@ -332,11 +345,13 @@ function AccountExpandPanel({ account, onFlagChanged }: { account: WebAccountInf
     }
     const role = revokingRole
     const justification = revokeJustification
+    const alsoRevokeSetUp = revokeSetUp
     setRevoking(true)
     setRevokeError(null)
     closeRevokeModal()
     try {
-      await revokeSubjectRole(account.id, role.id, justification)
+      const result = await revokeSubjectRole(account.id, role.id, justification, { revokeSetUp: alsoRevokeSetUp })
+      if (result !== undefined) onSetUpResult(account.username, result)
       retrySubjectRoles()
     } catch (cause: unknown) {
       setRevokeError(cause instanceof Error && cause.message ? cause.message : 'Revoke failed')
@@ -460,6 +475,7 @@ function AccountExpandPanel({ account, onFlagChanged }: { account: WebAccountInf
               This removes <b>{revokingRole.name}</b> from <b>{account.username}</b>.
               They will lose any access that role alone granted.
             </p>
+            <SetUpChoice username={account.username} checked={revokeSetUp} onChange={setRevokeSetUp} disabled={revoking} />
             <div className="wf-form">
               <div className="wf-form-row">
                 <JustificationField
@@ -519,6 +535,8 @@ function AccountRow({
   onEdit,
   onResetPasskey,
   onToggleDisable,
+  onRevokeSetUp,
+  onSetUpResult,
 }: {
   account: WebAccountInfo
   selected: boolean
@@ -533,6 +551,8 @@ function AccountRow({
   onEdit: () => void
   onResetPasskey: () => void
   onToggleDisable: () => void
+  onRevokeSetUp: () => void
+  onSetUpResult: (username: string, result: SetUpRevocation) => void
 }) {
   return (
     <>
@@ -597,6 +617,15 @@ function AccountRow({
           >
             {account.disabled ? 'Enable' : 'Disable'}
           </button>{' '}
+          <button
+            type="button"
+            className="wf-btn-sm-secondary"
+            onClick={onRevokeSetUp}
+            data-testid="account-revoke-set-up-btn"
+            title="Revoke the schedules and triggers this person set up"
+          >
+            Revoke what this person set up
+          </button>{' '}
           {account.has_outstanding_enrollment_link && (
             <button
               type="button"
@@ -642,7 +671,7 @@ function AccountRow({
       {selected && (
         <tr data-testid="account-roles-row">
           <td colSpan={6} style={{ paddingTop: 0 }} onClick={(e) => e.stopPropagation()}>
-            <AccountExpandPanel account={account} onFlagChanged={onFlagChanged} />
+            <AccountExpandPanel account={account} onFlagChanged={onFlagChanged} onSetUpResult={onSetUpResult} />
           </td>
         </tr>
       )}
@@ -910,24 +939,30 @@ function EditAccountPanel({
   onClose,
 }: {
   account: WebAccountInfo
-  onSaved: () => void
+  onSaved: (result?: SetUpRevocation) => void
   onClose: () => void
 }) {
   const [permissions, setPermissions] = useState(account.permissions.join(', '))
+  const [revokeSetUp, setRevokeSetUp] = useState(false)
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
 
-  async function handleSubmit() {
-    const permList = permissions
-      .split(',')
-      .map((p) => p.trim())
-      .filter(Boolean)
+  const permList = permissions
+    .split(',')
+    .map((p) => p.trim())
+    .filter(Boolean)
+  // The choice is offered whenever the new list lacks a permission the account has now.
+  const removesPermission = account.permissions.some((p) => !permList.includes(p))
 
+  async function handleSubmit() {
     setSaving(true)
     setSaveError(null)
     try {
-      await updateWebAccount(account.username, { permissions: permList })
-      onSaved()
+      const result = await updateWebAccount(account.username, {
+        permissions: permList,
+        revokeSetUp: removesPermission && revokeSetUp ? true : undefined,
+      })
+      onSaved(result.setUpRevocation)
     } catch (cause: unknown) {
       setSaveError(
         cause instanceof Error && cause.message ? cause.message : 'Update failed',
@@ -961,6 +996,11 @@ function EditAccountPanel({
             />
           </div>
         </div>
+        {removesPermission && (
+          <div className="wf-form-row">
+            <SetUpChoice username={account.username} checked={revokeSetUp} onChange={setRevokeSetUp} disabled={saving} />
+          </div>
+        )}
         <div className="wf-form-actions">
           <button
             type="button"
@@ -1020,6 +1060,53 @@ export default function AccountsView() {
   const [toggleDisableAccount, setToggleDisableAccount] = useState<WebAccountInfo | null>(null)
   const [disableError, setDisableError] = useState<string | null>(null)
   const [disabling, setDisabling] = useState(false)
+  // Issue #6490: also revoke what the person set up. Off by default in each confirm step.
+  const [deleteRevokeSetUp, setDeleteRevokeSetUp] = useState(false)
+  const [disableRevokeSetUp, setDisableRevokeSetUp] = useState(false)
+  const [setUpNotice, setSetUpNotice] = useState<{ username: string; result: SetUpRevocation; fromDelete: boolean } | null>(null)
+  const [setUpRetrying, setSetUpRetrying] = useState(false)
+  const [setUpRetryError, setSetUpRetryError] = useState<string | null>(null)
+  const [revokeSetUpAccount, setRevokeSetUpAccount] = useState<WebAccountInfo | null>(null)
+  const [revokingSetUp, setRevokingSetUp] = useState(false)
+  const [revokeSetUpError, setRevokeSetUpError] = useState<string | null>(null)
+
+  // No new result leaves an earlier notice alone; only Dismiss or a new result clears it.
+  function showSetUpResult(username: string, result: SetUpRevocation | undefined, fromDelete = false) {
+    if (result === undefined) return
+    setSetUpRetryError(null)
+    setSetUpNotice({ username, result, fromDelete })
+  }
+
+  async function handleRetrySetUp() {
+    if (!setUpNotice) return
+    const { username } = setUpNotice
+    setSetUpRetrying(true)
+    setSetUpRetryError(null)
+    try {
+      const result = await revokeAccountSetUp(username)
+      setSetUpNotice({ username, result, fromDelete: false })
+    } catch (cause: unknown) {
+      setSetUpRetryError(cause instanceof Error && cause.message ? cause.message : 'Revoke failed')
+    } finally {
+      setSetUpRetrying(false)
+    }
+  }
+
+  async function handleConfirmRevokeSetUp() {
+    if (!revokeSetUpAccount) return
+    const { username } = revokeSetUpAccount
+    setRevokingSetUp(true)
+    setRevokeSetUpError(null)
+    try {
+      const result = await revokeAccountSetUp(username)
+      setRevokeSetUpAccount(null)
+      showSetUpResult(username, result)
+    } catch (cause: unknown) {
+      setRevokeSetUpError(cause instanceof Error && cause.message ? cause.message : 'Revoke failed')
+    } finally {
+      setRevokingSetUp(false)
+    }
+  }
 
   function handleAccountExpand(id: string) {
     setExpandedAccountId((prev) => (prev === id ? null : id))
@@ -1063,18 +1150,10 @@ export default function AccountsView() {
     setDeleting(true)
     setDeleteError(null)
     setDeletingAccount(null)
+    const alsoRevokeSetUp = deleteRevokeSetUp
     try {
-      const response = await apiFetch(
-        `/api/v1/accounts/${encodeURIComponent(username)}`,
-        { method: 'DELETE' },
-      )
-      if (!response.ok) {
-        const errBody = (await response.json().catch(() => ({}))) as Record<string, unknown>
-        const errMsg =
-          (errBody?.error as Record<string, unknown>)?.message as string ||
-          `Delete failed — ${response.status}`
-        throw new Error(errMsg)
-      }
+      const result = await deleteWebAccount(username, { revokeSetUp: alsoRevokeSetUp })
+      showSetUpResult(username, result, true)
       retry()
     } catch (cause: unknown) {
       setDeleteError(
@@ -1147,7 +1226,8 @@ export default function AccountsView() {
     setEditingAccount(account)
   }
 
-  function handleEditSaved() {
+  function handleEditSaved(result?: SetUpRevocation) {
+    if (editingAccount) showSetUpResult(editingAccount.username, result)
     setEditingAccount(null)
     retry()
   }
@@ -1192,8 +1272,11 @@ export default function AccountsView() {
     setDisabling(true)
     setToggleDisableAccount(null)
     setDisableError(null)
+    // Only disabling takes access away; enabling never offers the choice.
+    const alsoRevokeSetUp = !disabled && disableRevokeSetUp
     try {
-      await updateWebAccount(username, { disabled: !disabled })
+      const result = await updateWebAccount(username, { disabled: !disabled, revokeSetUp: alsoRevokeSetUp ? true : undefined })
+      showSetUpResult(username, result.setUpRevocation)
       retry()
     } catch (cause: unknown) {
       setDisableError(
@@ -1333,6 +1416,18 @@ export default function AccountsView() {
             />
           )}
 
+          {setUpNotice !== null && (
+            <SetUpResultNotice
+              username={setUpNotice.username}
+              result={setUpNotice.result}
+              fromDelete={setUpNotice.fromDelete}
+              retrying={setUpRetrying}
+              retryError={setUpRetryError}
+              onRetry={() => void handleRetrySetUp()}
+              onDismiss={() => setSetUpNotice(null)}
+            />
+          )}
+
           {deleteError && (
             <div className="wf-form-error" style={{ padding: '8px 14px' }} data-testid="delete-error">
               {deleteError}
@@ -1384,6 +1479,7 @@ export default function AccountsView() {
                     onDelete={() => {
                       setKeyRevoked(null)
                       setDeleteError(null)
+                      setDeleteRevokeSetUp(false)
                       setDeletingAccount(account)
                     }}
                     onRevoke={() => void handleRevokeLink(account.username)}
@@ -1409,8 +1505,15 @@ export default function AccountsView() {
                     onToggleDisable={() => {
                       setKeyRevoked(null)
                       setDisableError(null)
+                      setDisableRevokeSetUp(false)
                       setToggleDisableAccount(account)
                     }}
+                    onRevokeSetUp={() => {
+                      setKeyRevoked(null)
+                      setRevokeSetUpError(null)
+                      setRevokeSetUpAccount(account)
+                    }}
+                    onSetUpResult={showSetUpResult}
                   />
                 ))}
               </tbody>
@@ -1435,6 +1538,12 @@ export default function AccountsView() {
               <b>{deletingAccount.username}</b>.
             </p>
             <p>This action cannot be undone.</p>
+            <SetUpChoice
+              username={deletingAccount.username}
+              checked={deleteRevokeSetUp}
+              onChange={setDeleteRevokeSetUp}
+              disabled={deleting}
+            />
             <div className="wf-modal-actions">
               <button
                 type="button"
@@ -1543,6 +1652,14 @@ export default function AccountsView() {
                 </>
               )}
             </p>
+            {!toggleDisableAccount.disabled && (
+              <SetUpChoice
+                username={toggleDisableAccount.username}
+                checked={disableRevokeSetUp}
+                onChange={setDisableRevokeSetUp}
+                disabled={disabling}
+              />
+            )}
             <div className="wf-modal-actions">
               <button
                 type="button"
@@ -1566,6 +1683,49 @@ export default function AccountsView() {
                   : toggleDisableAccount.disabled
                     ? 'Enable account'
                     : 'Disable account'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {revokeSetUpAccount !== null && (
+        <div
+          className="wf-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="revoke-set-up-title"
+          data-testid="revoke-set-up-overlay"
+        >
+          <div className="wf-modal">
+            <h3 id="revoke-set-up-title">Revoke what this person set up?</h3>
+            <p>
+              This revokes every schedule and trigger <b>{revokeSetUpAccount.username}</b> owns. The
+              account is not changed. A person must claim a revoked trigger to resume it.
+            </p>
+            <SetUpList username={revokeSetUpAccount.username} />
+            {revokeSetUpError !== null && (
+              <p className="wf-form-error" data-testid="revoke-set-up-error">
+                {revokeSetUpError}
+              </p>
+            )}
+            <div className="wf-modal-actions">
+              <button
+                type="button"
+                className="wf-btn-secondary"
+                disabled={revokingSetUp}
+                onClick={() => setRevokeSetUpAccount(null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="wf-btn-danger"
+                disabled={revokingSetUp}
+                onClick={() => void handleConfirmRevokeSetUp()}
+                data-testid="revoke-set-up-confirm-btn"
+              >
+                {revokingSetUp ? 'Revoking…' : 'Revoke'}
               </button>
             </div>
           </div>

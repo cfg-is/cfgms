@@ -1105,7 +1105,7 @@ Updates account permissions and/or disabled state, or resets a person account's
 passkeys. All flags are optional — omitted flags retain existing values.
 
 ```
-cfg account update <username> [--permission <p>]... [--disabled=true|false] [--reset-credentials] [--json]
+cfg account update <username> [--permission <p>]... [--disabled=true|false] [--reset-credentials] [--revoke-set-up] [--json]
 ```
 
 Example:
@@ -1114,6 +1114,7 @@ Example:
 cfg account update alice --disabled=true
 cfg account update alice --permission account:list --permission account:get
 cfg account update alice --reset-credentials
+cfg account update alice --disabled=true --revoke-set-up
 ```
 
 **Flags:**
@@ -1123,8 +1124,19 @@ cfg account update alice --reset-credentials
 | `--permission` | — | Permissions to set (repeatable; replaces the full existing set) |
 | `--disabled` | — | Set disabled state: `true` or `false` |
 | `--reset-credentials` | false | Person account: revoke the account's existing passkeys, end its web sessions and issue a new enrollment link. Refused for an agent account (see below), and refused with `403 PERMISSION_ESCALATION` when the account holds a permission you do not hold |
+| `--revoke-set-up` | false | Also revoke the schedules and triggers the person set up, once the change is written. Sent only when given, and accepted only with `--disabled=true` or `--permission` (a change that can remove access); any other update refuses it locally and sends nothing |
 | `--json` | false | Output as JSON |
 | `--url` | env/bundle | Override controller URL |
+
+By default a change to an account's access leaves the schedules and triggers the person
+set up running under them. With `--revoke-set-up` each one stops with the reason
+`owner_access_revoked`, cannot be enabled again and runs only after a person claims it
+(`cfg workflow trigger claim`). The output adds `Revoked N schedules and triggers: <ids>`.
+When the revocation is incomplete, a warning on standard error names the triggers not
+revoked and the retry command, and the exit status is non-zero; the account change itself
+was written. The same happens when the controller's answer does not confirm the revocation
+(no `revoked_set_up` list, or an answer that cannot be read): cfg prints no "Revoked 0"
+line, warns that the revocation could not be confirmed and exits non-zero. See what is covered first with `cfg account set-up <username>`.
 
 A reset hands out a credential for the account, so the controller refuses it with
 `403 PERMISSION_ESCALATION` when the account holds a permission you do not hold, or
@@ -1159,7 +1171,7 @@ certificates → revoke sessions → delete. Requires `--force` or interactive
 confirmation (mirrors `cfg webauthn revoke`).
 
 ```
-cfg account delete <username> [--force]
+cfg account delete <username> [--force] [--revoke-set-up]
 ```
 
 **Flags:**
@@ -1167,7 +1179,44 @@ cfg account delete <username> [--force]
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--force` | false | Skip confirmation prompt |
+| `--revoke-set-up` | false | Also revoke the schedules and triggers the person set up, once the account is deleted. Sent only when given |
 | `--url` | env/bundle | Override controller URL |
+
+Without `--revoke-set-up`, the triggers the person set up are left as they are: the
+owner no longer exists, so every fire is refused (`owner_deleted`) and the controller stops
+the trigger once the owner has been missing for five minutes. With it they are revoked as
+for `cfg account update --revoke-set-up`, including the output and the non-zero exit status
+when the revocation is incomplete or not confirmed. The account is gone by then, so
+`cfg account revoke-set-up` answers 404 and is not the retry: the warning says instead that
+the triggers not revoked are refused as `owner_deleted` and stop five minutes after the
+delete, or can be claimed or deleted (`cfg workflow trigger claim|delete`).
+
+### cfg account set-up
+
+Lists the schedules and triggers an account owns, in the tenants you can see.
+
+```
+cfg account set-up <username> [--json]
+```
+
+The table has the columns ID, NAME, TYPE, TENANT, STATUS and STOPPED (the stop reason, `-`
+when there is none). An account that owns nothing you can see prints
+`This account owns no schedules or triggers you can see.` `--json` prints the controller's
+answer (`GET /api/v1/accounts/{username}/set-up`). The list needs `trigger:manage` and
+`account:get`; without them the controller refuses it, and a revoke can still be asked for.
+
+### cfg account revoke-set-up
+
+Revokes every schedule and trigger the account owns, in the tenants you can see, without
+changing the account. Use it to retry an incomplete revocation or to revoke later. It asks
+for confirmation unless `--force` is given, and calls
+`POST /api/v1/accounts/{username}/revoke-set-up`.
+
+```
+cfg account revoke-set-up <username> [--force] [--json]
+```
+
+The output and the exit status are those of `--revoke-set-up` on `cfg account update`.
 
 ### cfg account bind-cert
 
@@ -1332,6 +1381,38 @@ cfg account rotate-cert <username> <old_serial> --new-serial <s> [--force]
 | `--fingerprint` | — | New certificate fingerprint (optional; for audit) |
 | `--force` | false | Skip confirmation prompt |
 | `--url` | env/bundle | Override controller URL |
+
+### Revoking what an account set up in the web console
+
+Changing a person's access does not stop the schedules and triggers they set up: by
+default they keep running and the person stays their owner. In the web console, the
+**Accounts** screen offers an explicit choice, off by default, **Also revoke the
+schedules and triggers this person set up**, in the confirm step of each change that
+takes access away: disabling the account, saving a permission list that lacks a
+permission the account holds now, revoking one of its roles and deleting it. Enabling
+an account and adding permissions do not offer it. The choice shows what it covers, read
+from `GET /api/v1/accounts/{username}/set-up`: each schedule or trigger the account owns
+that you can see, with its name, type, tenant and status, or "This person owns no
+schedules or triggers you can see." The list needs `trigger:manage` and `account:get`.
+When it cannot be loaded (for example without those permissions) the dialog says so
+and the choice stays available; the account change is never blocked by it. The flag is
+sent (`revoke_set_up`) only when the box is checked.
+
+After the change the screen says how many schedules and triggers were revoked and their
+IDs. When the controller reports the revocation as incomplete, or its answer does not
+confirm the revocation, the screen names the ones that could not be revoked and offers
+**Retry revoke**, which calls the standalone route. After a delete there is no Retry,
+because the route needs the account: the triggers not revoked are refused as
+`owner_deleted` and stop five minutes after the delete, or can be claimed or deleted from
+the trigger list.
+
+Each account row also has **Revoke what this person set up**, which lists the same
+things and, after a confirmation, revokes them without changing the account
+(`POST /api/v1/accounts/{username}/revoke-set-up`, which needs `account:update`). The
+console does not hide the action from a caller without that permission; the controller
+refuses it and the dialog shows the refusal. See
+[Workflow Triggers: when the owner's access changes](workflows.md#when-the-owners-access-changes)
+and [REST API: what an account set up](../api/rest-api.md#what-an-account-set-up).
 
 ## Agent software authenticator
 

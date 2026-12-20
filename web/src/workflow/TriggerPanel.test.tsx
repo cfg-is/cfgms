@@ -671,6 +671,55 @@ describe('TriggerPanel — enable/disable toggle', () => {
   })
 })
 
+describe('TriggerPanel — a trigger revoked with its owner’s access', () => {
+  const revoked = {
+    status: 'inactive',
+    owner: 'alice',
+    workflow_version: '1.0.0',
+    stopped: { reason: 'owner_access_revoked', at: '2026-12-02T10:00:00Z', by: 'admin-1' },
+  }
+
+  it('says who revoked it and when, and that a person must claim it', async () => {
+    routeFetch(() => [makeTrigger(revoked)])
+    renderTriggerPanel()
+    await screen.findAllByTestId('trigger-row')
+    expect(screen.getByTestId('trigger-attention')).toHaveTextContent(
+      'Stopped: Revoked with its owner’s access by admin-1 on 2026-12-02T10:00:00Z. A person must claim it to resume it.',
+    )
+  })
+
+  it('offers claim and no Enable', async () => {
+    routeFetch(() => [makeTrigger(revoked)])
+    renderTriggerPanel()
+    await screen.findAllByTestId('trigger-row')
+    expect(screen.getByTestId('trigger-claim-btn')).toBeInTheDocument()
+    expect(screen.queryByTestId('trigger-toggle-btn')).toBeNull()
+  })
+
+  it('still offers Enable for a trigger stopped for another reason', async () => {
+    routeFetch(() => [makeTrigger({ ...revoked, stopped: { reason: 'owner_disabled', at: 't' } })])
+    renderTriggerPanel()
+    await screen.findAllByTestId('trigger-row')
+    expect(screen.getByTestId('trigger-toggle-btn')).toHaveTextContent(/enable/i)
+  })
+
+  it('shows the revoked sentence when the controller answers 409 TRIGGER_REVOKED', async () => {
+    routeFetch(
+      () => [makeTrigger({ status: 'inactive' })],
+      (method, url) =>
+        method === 'POST' && url.endsWith('/enable')
+          ? json(409, { error: { code: 'TRIGGER_REVOKED', message: 'trigger revoked' } })
+          : undefined,
+    )
+    renderTriggerPanel()
+    await screen.findAllByTestId('trigger-row')
+    fireEvent.click(screen.getByTestId('trigger-toggle-btn'))
+    await waitFor(() =>
+      expect(screen.getByTestId('trigger-toggle-error')).toHaveTextContent(/must claim it to resume it/i),
+    )
+  })
+})
+
 describe('TriggerPanel — delete confirm', () => {
   it('shows delete confirm dialog when delete button is clicked', async () => {
     fetchMock.mockResolvedValue(makeTriggersResponse([makeTrigger()]))
