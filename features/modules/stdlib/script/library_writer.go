@@ -64,10 +64,13 @@ type PublishOptions struct {
 // system default timeout for a version stored without one) are applied exactly as
 // GetForTenant applies them, and an approval hash computed over it matches the one
 // approvals and grant runs compute. Created is false when an identical version was
-// already stored.
+// already stored. Submitted is the version this request built from its input, with
+// the same reader defaults applied, so a caller can confirm that what it records
+// for the person's publish (an approval hash) is what the person submitted.
 type PublishResult struct {
-	Script  *VersionedScript
-	Created bool
+	Script    *VersionedScript
+	Submitted *VersionedScript
+	Created   bool
 }
 
 var (
@@ -181,7 +184,19 @@ func (t *TenantScriptRepository) Publish(ctx context.Context, tenantID string, i
 		}
 		return PublishResult{}, publishIncomplete(readErr)
 	}
-	return PublishResult{Script: stored, Created: created}, nil
+	return PublishResult{Script: stored, Submitted: submittedAsRead(vs), Created: created}, nil
+}
+
+// submittedAsRead returns a copy of the submitted version with the defaults a
+// reader applies (applyReadDefaults), leaving vs as it was stored.
+func submittedAsRead(vs *VersionedScript) *VersionedScript {
+	out := *vs
+	if vs.Metadata != nil {
+		meta := *vs.Metadata
+		out.Metadata = &meta
+	}
+	applyReadDefaults(&out)
+	return &out
 }
 
 func buildPublishedScript(in PublishInput) (*VersionedScript, error) {

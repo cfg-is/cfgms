@@ -110,7 +110,7 @@ func TestContentApprovalStore_InvalidStoredModeIsError(t *testing.T) {
 	for _, raw := range []string{"comments", "", "SIGNED"} {
 		data := []byte(`{"tenant_id":"msp","kind":"script","mode":"` + raw + `"}`)
 		require.NoError(t, cs.StoreConfig(ctx, &cfgconfig.ConfigEntry{
-			Key: modeKey("msp", LibraryKindScript), Data: data, Format: cfgconfig.ConfigFormatJSON, Checksum: "x",
+			Key: modeKey("msp", LibraryKindScript), Data: data, Format: cfgconfig.ConfigFormatJSON, Checksum: "x", Source: contentApprovalSource,
 		}))
 		m, err := st.GetMode(ctx, "msp", LibraryKindScript)
 		require.Error(t, err, "stored mode %q", raw)
@@ -118,7 +118,7 @@ func TestContentApprovalStore_InvalidStoredModeIsError(t *testing.T) {
 		assert.Empty(t, string(m))
 	}
 	require.NoError(t, cs.StoreConfig(ctx, &cfgconfig.ConfigEntry{
-		Key: modeKey("msp", LibraryKindScript), Data: []byte(`{not json`), Format: cfgconfig.ConfigFormatJSON, Checksum: "x",
+		Key: modeKey("msp", LibraryKindScript), Data: []byte(`{not json`), Format: cfgconfig.ConfigFormatJSON, Checksum: "x", Source: contentApprovalSource,
 	}))
 	_, err := st.GetMode(ctx, "msp", LibraryKindScript)
 	require.Error(t, err)
@@ -387,7 +387,9 @@ func TestContentApprovalNamespaces_OnlyStoreWrites(t *testing.T) {
 	sort.Strings(writers)
 	// The only file that names a protected namespace is the store; the
 	// constants carry the names, so any other writer would have to repeat them.
-	assert.Equal(t, []string{"features/controller/api/content_approval_store.go"}, writers)
+	// pkg/gitsync names the protected namespaces only to refuse a binding into them
+	// (reservedNamespacePrefixes); it writes nothing there.
+	assert.Equal(t, []string{"features/controller/api/content_approval_store.go", "pkg/gitsync/binding.go"}, writers)
 
 	// The git sync entry points write caller-chosen namespaces. No code outside
 	// pkg/gitsync reaches them today; a new caller must add a reserved-namespace
@@ -399,9 +401,129 @@ func TestContentApprovalNamespaces_OnlyStoreWrites(t *testing.T) {
 	ctx := context.Background()
 	require.NoError(t, st.SetMode(ctx, "msp", LibraryKindScript, ApprovalModeApprove, "alice"))
 	require.NoError(t, st.PutApproval(ctx, approvalFor("msp", "H1")))
-	for _, ns := range []string{contentApprovalNamespace, contentApprovalModeNamespace} {
+	require.NoError(t, st.PutScriptPublication(ctx, ScriptPublication{TenantID: "msp", ScriptID: "s1", Version: "1.0.0",
+		ApprovalHash: "H1", PublishedBy: "alice"}))
+	for _, ns := range []string{contentApprovalNamespace, contentApprovalModeNamespace, contentPublicationNamespace} {
 		entries, err := cs.ListConfigs(ctx, &cfgconfig.ConfigFilter{TenantID: "msp", Namespace: ns})
 		require.NoError(t, err)
 		assert.Len(t, entries, 1, ns)
 	}
+}
+
+// A script publication record is bound to the owner tenant, script id, version and
+// approval hash, and is read only when the store wrote it: an entry another writer
+// put in the namespace (a git sync, say) is no record.
+func TestContentApprovalStore_ScriptPublicationRecord(t *testing.T) {
+	st, cs := newApprovalStore(t)
+	ctx := context.Background()
+	rec := ScriptPublication{TenantID: "msp", ScriptID: "s1", Version: "1.0.0", ApprovalHash: "H1", PublishedBy: "alice"}
+	require.NoError(t, st.PutScriptPublication(ctx, rec))
+
+	got, err := st.GetScriptPublication(ctx, "msp", "s1", "1.0.0", "H1")
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.Equal(t, "alice", got.PublishedBy)
+	assert.False(t, got.PublishedAt.IsZero())
+
+	for name, args := range map[string][4]string{
+		"other hash":    {"msp", "s1", "1.0.0", "H2"},
+		"other version": {"msp", "s1", "1.0.1", "H1"},
+		"other owner":   {"client", "s1", "1.0.0", "H1"},
+		"other id":      {"msp", "s2", "1.0.0", "H1"},
+		"empty hash":    {"msp", "s1", "1.0.0", ""},
+	} {
+		got, err := st.GetScriptPublication(ctx, args[0], args[1], args[2], args[3])
+		require.NoError(t, err, name)
+		assert.Nil(t, got, name)
+	}
+
+	// A re-publish by another person replaces the record.
+	rec.PublishedBy = "bob"
+	require.NoError(t, st.PutScriptPublication(ctx, rec))
+	got, err = st.GetScriptPublication(ctx, "msp", "s1", "1.0.0", "H1")
+	require.NoError(t, err)
+	assert.Equal(t, "bob", got.PublishedBy)
+
+	// The same record written by another source is no record.
+	key := publicationKey("msp", "s1", "1.0.0", "H1")
+	entry, err := cs.GetConfig(ctx, key)
+	require.NoError(t, err)
+	forged := *entry
+	forged.Source = "git-sync:acme-corp"
+	require.NoError(t, cs.StoreConfig(ctx, &forged))
+	got, err = st.GetScriptPublication(ctx, "msp", "s1", "1.0.0", "H1")
+	require.NoError(t, err)
+	assert.Nil(t, got, "an entry the store did not write is no record")
+
+	require.Error(t, st.PutScriptPublication(ctx, ScriptPublication{TenantID: "msp", ScriptID: "s1", Version: "1.0.0", ApprovalHash: "H1"}),
+		"a record names its publisher")
+}
+
+// Only an approval a person gave with a tap, written by the store, counts as a tapped
+// approval of a script version.
+func TestContentApprovalStore_TappedScriptApproval(t *testing.T) {
+	st, cs := newApprovalStore(t)
+	ctx := context.Background()
+	tapped := approvalFor("msp", "H1")
+	tapped.Method = ApprovalMethodApproveTap
+	require.NoError(t, st.PutApproval(ctx, tapped))
+	signed := approvalFor("msp", "H2")
+	signed.Method = ApprovalMethodSignature
+	require.NoError(t, st.PutApproval(ctx, signed))
+
+	got, err := st.GetTappedScriptApproval(ctx, "msp", tapped.ContentID, tapped.Version, "H1")
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	got, err = st.GetTappedScriptApproval(ctx, "msp", signed.ContentID, signed.Version, "H2")
+	require.NoError(t, err)
+	assert.Nil(t, got, "a signature approval is not a tap")
+
+	entry, err := cs.GetConfig(ctx, approvalKey("msp", LibraryKindScript, tapped.ContentID, tapped.Version, "H1"))
+	require.NoError(t, err)
+	forged := *entry
+	forged.Source = "git-sync:acme-corp"
+	require.NoError(t, cs.StoreConfig(ctx, &forged))
+	got, err = st.GetTappedScriptApproval(ctx, "msp", tapped.ContentID, tapped.Version, "H1")
+	require.NoError(t, err)
+	assert.Nil(t, got, "an approval the store did not write is not a tap")
+}
+
+// GetApproval reads only an approval the store wrote: an approval-shaped entry
+// another writer put in the namespace (a sync, a forged write) approves nothing.
+func TestContentApprovalStore_GetApprovalIgnoresAnotherSource(t *testing.T) {
+	st, cs := newApprovalStore(t)
+	ctx := context.Background()
+	a := approvalFor("msp", "H1")
+	require.NoError(t, st.PutApproval(ctx, a))
+	got, err := st.GetApproval(ctx, "msp", LibraryKindScript, a.ContentID, a.Version, "H1")
+	require.NoError(t, err)
+	require.NotNil(t, got)
+
+	entry, err := cs.GetConfig(ctx, approvalKey("msp", LibraryKindScript, a.ContentID, a.Version, "H1"))
+	require.NoError(t, err)
+	forged := *entry
+	forged.Source = "git-sync:acme-corp"
+	require.NoError(t, cs.StoreConfig(ctx, &forged))
+	got, err = st.GetApproval(ctx, "msp", LibraryKindScript, a.ContentID, a.Version, "H1")
+	require.NoError(t, err)
+	assert.Nil(t, got, "an approval the store did not write approves nothing")
+}
+
+// A library mode entry the store did not write (another source) is no mode: the default.
+func TestContentApprovalStore_GetModeIgnoresForeignSource(t *testing.T) {
+	st, cs := newApprovalStore(t)
+	ctx := context.Background()
+	require.NoError(t, st.SetMode(ctx, "msp", LibraryKindScript, ApprovalModeApprove, "alice"))
+	got, err := st.GetMode(ctx, "msp", LibraryKindScript)
+	require.NoError(t, err)
+	require.Equal(t, ApprovalModeApprove, got)
+
+	entry, err := cs.GetConfig(ctx, modeKey("msp", LibraryKindScript))
+	require.NoError(t, err)
+	forged := *entry
+	forged.Source = "git-sync:acme-corp"
+	require.NoError(t, cs.StoreConfig(ctx, &forged))
+	got, err = st.GetMode(ctx, "msp", LibraryKindScript)
+	require.NoError(t, err)
+	assert.Equal(t, ApprovalModeSigned, got, "an entry the store did not write is no mode")
 }

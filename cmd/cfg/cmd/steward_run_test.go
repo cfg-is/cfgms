@@ -138,6 +138,7 @@ func saveStewardRunGlobals(t *testing.T) {
 	origWait := stewardRunWait
 	origSkipOffline := stewardRunSkipOffline
 	origRunTenant := stewardRunTenant
+	origRunOrigin := stewardRunOrigin
 	origWaitTimeout := stewardRunWaitTimeout
 	origShell := stewardRunShell
 	origDevice := stewardRunResultDevice
@@ -168,6 +169,7 @@ func saveStewardRunGlobals(t *testing.T) {
 		stewardRunWait = origWait
 		stewardRunSkipOffline = origSkipOffline
 		stewardRunTenant = origRunTenant
+		stewardRunOrigin = origRunOrigin
 		stewardRunWaitTimeout = origWaitTimeout
 		stewardRunShell = origShell
 		stewardRunResultDevice = origDevice

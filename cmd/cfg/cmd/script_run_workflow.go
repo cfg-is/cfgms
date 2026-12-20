@@ -2,14 +2,13 @@
 // Copyright 2026 Jordan Ritz
 package cmd
 
-// Run now of a library script is a trigger of the script version's published one-step
-// workflow (Epic #6900): GET /api/v1/scripts/{id}/versions/{version}/run-workflow reads
-// its state, POST on that path saves it, the workflow publish ceremony publishes it,
-// PUT /api/v1/workflows/{id}/versions/{version}/permissions sets its list, and POST
-// /api/v1/workflows/{id}/execute with the exact version and the run inputs runs it.
-// The execution names the run (variables.run_id); the run is then read and cancelled
-// on /api/v1/runs/{run_id} like any other run. Publish, set-list and run are separate
-// acts, each with its own tap.
+// Run now of a library script is one act (Epic #6900): GET
+// /api/v1/scripts/{id}/versions/{version}/run-workflow reads whether the script version
+// is published (a person published or approved it with a tap), and POST
+// /api/v1/workflows/{id}/execute with the exact version and the run inputs runs the
+// one-step workflow the controller derives from the script version. Nothing is saved or
+// published at run time. The execution names the run (variables.run_id); the run is then
+// read and cancelled on /api/v1/runs/{run_id} like any other run.
 
 import (
 	"context"
@@ -19,34 +18,26 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"slices"
 	"strings"
 	"time"
 
-	"github.com/spf13/cobra"
-
 	"github.com/cfgis/cfgms/features/controller/fleet/selector"
 	wfpkg "github.com/cfgis/cfgms/features/workflow"
-	"github.com/cfgis/cfgms/pkg/softauthn"
 )
 
-// States of a script version's one-step workflow, as the run-workflow route answers them.
+// States of a script version's run now, as the run-workflow route answers them.
 const (
-	runWorkflowStateMissing   = "missing"
-	runWorkflowStateSaved     = "saved"
-	runWorkflowStatePublished = "published"
-	runWorkflowStateStale     = "stale"
-	runWorkflowStateForeign   = "foreign"
+	runWorkflowStatePublished   = "published"
+	runWorkflowStateUnpublished = "unpublished"
 )
 
-// scriptRunWorkflowState is the data of GET and POST
+// scriptRunWorkflowState is the data of GET
 // /api/v1/scripts/{id}/versions/{version}/run-workflow.
 type scriptRunWorkflowState struct {
 	State           string `json:"state"`
 	WorkflowID      string `json:"workflow_id"`
 	WorkflowVersion string `json:"workflow_version"`
 	ContentHash     string `json:"content_hash"`
-	MayPublish      bool   `json:"may_publish"`
 }
 
 var (
@@ -58,91 +49,71 @@ var (
 	runIDWaitTimeout = time.Minute
 )
 
-var scriptRunWorkflowVersion string
-
-var scriptRunWorkflowCmd = &cobra.Command{
-	Use:   "run-workflow",
-	Short: "Publish the one-step workflow a library script version runs through",
-	Long: `Running a library script now ('cfg steward run-script', the web script run
-panel) runs its published one-step workflow: script-run-<script id>, one version
-per script version, numbered as the script version. Its one script step pins the
-script version; the targets and parameter values are given at each run.
-
-A person who may publish (workflow:publish) publishes it once per script version
-with 'cfg script run-workflow publish'. After a script version changes, its
-workflow is stale and must be published again.`,
-}
-
-var scriptRunWorkflowPublishCmd = &cobra.Command{
-	Use:   "publish <id> --version <version>",
-	Short: "Save and publish the one-step workflow of a script version",
-	Long: `Save and publish the one-step workflow of one library script version, so the
-script version can be run now from cfg and the web UI.
-
-The command reads the workflow's state, then:
-
-  1. saves it when it is missing or stale (a presence check),
-  2. publishes it through the workflow publish ceremony (a passkey tap of the
-     authenticator; the controller binds the script version and its approval
-     hash), unless it is already published,
-  3. when the script version's permission list holds a permission beyond the
-     script basic set, sets the workflow version's permission list to the
-     script version's items (a presence check), unless it already holds exactly
-     those items. A run of the version gets only what both lists hold.
-
-Each step is a separate act with its own tap. The command does not run the
-script. The workflow is saved in your own tenant.
-
---authenticator (or CFGMS_AUTHENTICATOR) is required: the controller accepts the
-publish ceremony only over a passkey-authenticated web session, and the account
-must hold workflow:read, workflow:write, workflow:publish and script:admin.
-
-Examples:
-  cfg script run-workflow publish backup-all --version 1.2.0 --authenticator agent-1`,
-	Args: cobra.ExactArgs(1),
-	RunE: runScriptRunWorkflowPublish,
-}
-
-func init() {
-	c := scriptRunWorkflowPublishCmd
-	c.Flags().StringVar(&scriptLibURL, "url", "", "Controller API URL; must be omitted or equal the authenticator's controller (env: CFGMS_API_URL)")
-	c.Flags().StringVar(&scriptLibServerName, "server-name", "", "Override TLS server name for certificate verification")
-	c.Flags().StringVar(&scriptRunWorkflowVersion, "version", "", "Exact script version (required)")
-	_ = c.MarkFlagRequired("version")
-	scriptRunWorkflowCmd.AddCommand(c)
-	scriptCmd.AddCommand(scriptRunWorkflowCmd)
-}
-
-// errRunWorkflowPublishNeedsAuthenticator is returned, before any network call, when no
-// authenticator is selected.
-var errRunWorkflowPublishNeedsAuthenticator = errors.New(
-	"cfg script run-workflow publish requires --authenticator <name> (or " + authenticatorEnvVar + "): " +
-		"the controller accepts a publish ceremony only over a passkey-authenticated web session")
-
 // scriptRunWorkflowPath is the run-workflow route of one script version, naming the
-// tenant only when one is set.
-func scriptRunWorkflowPath(id, version, tenant string) string {
-	p := scriptVersionPath(id, version, "/run-workflow")
-	if tenant != "" {
-		p += "?tenant=" + url.QueryEscape(tenant)
-	}
-	return p
+// tenant and the origin library only when set.
+func scriptRunWorkflowPath(id, version, tenant, origin string) string {
+	return scriptVersionPath(id, version, "/run-workflow") + runScriptQuery(tenant, origin)
 }
 
-// callScriptRunWorkflow reads (GET) or saves (POST) the one-step workflow of script
-// version id@version and refuses an answer that names another workflow or version.
-func callScriptRunWorkflow(client *APIClient, method, id, version, tenant string) (*scriptRunWorkflowState, error) {
-	data, err := automationCall(client, method, scriptRunWorkflowPath(id, version, tenant), nil)
-	if err != nil {
-		action := "read"
-		if method == http.MethodPost {
-			action = "save"
+// runScriptQuery is the query string of --tenant and --origin ("" when neither is set).
+func runScriptQuery(tenant, origin string) string {
+	q := url.Values{}
+	if tenant != "" {
+		q.Set("tenant", tenant)
+	}
+	if origin != "" {
+		q.Set("origin", origin)
+	}
+	if len(q) == 0 {
+		return ""
+	}
+	return "?" + q.Encode()
+}
+
+// scriptRunCall is automationCall whose 409 WORKFLOW_NAME_AMBIGUOUS answer names the
+// holders and the --origin flag that picks one.
+func scriptRunCall(client *APIClient, method, path, scriptID string) (json.RawMessage, error) {
+	return envelopeCall(client, method, path, nil, func(resp *http.Response) error {
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxWorkflowResponseBytes))
+		if err != nil {
+			return fmt.Errorf("API error (status %d)", resp.StatusCode)
 		}
-		return nil, fmt.Errorf("failed to %s the run workflow of script %s version %s: %w", action, escapeControl(id), escapeControl(version), err)
+		if e := parseWorkflowAPIError(resp.StatusCode, body); resp.StatusCode == http.StatusConflict &&
+			e.code == "WORKFLOW_NAME_AMBIGUOUS" && len(e.holders) > 0 {
+			return scriptRunAmbiguousError(scriptID, e.holders)
+		}
+		return withProofRefusal(resp, body, apiErrorText(resp, body))
+	})
+}
+
+// scriptRunAmbiguousError names the libraries that hold the script and the flag that
+// picks one. Nothing was run.
+func scriptRunAmbiguousError(scriptID string, holders []string) error {
+	var b strings.Builder
+	fmt.Fprintf(&b, "script %s is held by more than one library of the tenant's chain and nothing was run.\nHolders: ", escapeControl(scriptID))
+	for i, h := range holders {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteString(escapeControl(h))
+	}
+	b.WriteString("\nName the library meant with --origin <tenant> and run it again, with one of:")
+	for _, h := range holders {
+		fmt.Fprintf(&b, "\n  --origin %s", escapeControl(h))
+	}
+	return errors.New(b.String())
+}
+
+// callScriptRunWorkflow reads the run-now state of script version id@version and
+// refuses an answer that names another workflow or version.
+func callScriptRunWorkflow(client *APIClient, id, version, tenant, origin string) (*scriptRunWorkflowState, error) {
+	data, err := scriptRunCall(client, http.MethodGet, scriptRunWorkflowPath(id, version, tenant, origin), id)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read the run state of script %s version %s: %w", escapeControl(id), escapeControl(version), err)
 	}
 	var st scriptRunWorkflowState
 	if err := json.Unmarshal(data, &st); err != nil {
-		return nil, fmt.Errorf("failed to decode the run workflow state: %w", err)
+		return nil, fmt.Errorf("failed to decode the run state: %w", err)
 	}
 	if st.WorkflowID != wfpkg.ScriptRunWorkflowName(id) || st.WorkflowVersion != version {
 		return nil, fmt.Errorf("the controller answered for workflow %s %s, not %s %s; nothing was done",
@@ -151,36 +122,19 @@ func callScriptRunWorkflow(client *APIClient, method, id, version, tenant string
 	return &st, nil
 }
 
-// runWorkflowNotRunnable explains a state other than published and names exactly what
+// runWorkflowNotRunnable explains a state other than published. Nothing was run. a state other than published and names exactly what
 // to do. Nothing was run.
 func runWorkflowNotRunnable(st *scriptRunWorkflowState, id, version, tenant string) error {
 	where := "this tenant"
 	if tenant != "" {
 		where = "tenant " + tenant
 	}
-	var why string
-	switch st.State {
-	case runWorkflowStateForeign:
-		return fmt.Errorf("an ancestor tenant holds the workflow name %s, so script %s cannot be run now in %s; nothing was run",
-			st.WorkflowID, id, where)
-	case runWorkflowStateMissing:
-		why = "has no saved run workflow"
-	case runWorkflowStateSaved:
-		why = "has a run workflow that is saved but not published"
-	case runWorkflowStateStale:
-		why = "changed since its run workflow was saved or published (stale)"
-	default:
-		return fmt.Errorf("the run workflow of script %s version %s is in state %q; nothing was run", id, version, escapeControl(st.State))
+	if st.State != runWorkflowStateUnpublished {
+		return fmt.Errorf("the run state of script %s version %s is %q; nothing was run", id, version, escapeControl(st.State))
 	}
-	var b strings.Builder
-	fmt.Fprintf(&b, "script %s version %s %s in %s, so it cannot be run now; nothing was run.\n", id, version, why, where)
-	fmt.Fprintf(&b, "A person who may publish (workflow:publish) in %s publishes it with:\n", where)
-	fmt.Fprintf(&b, "  cfg script run-workflow publish %s --version %s --authenticator <name>\n", id, version)
-	b.WriteString("then run this command again.")
-	if !st.MayPublish {
-		b.WriteString(" Your account may not publish there.")
-	}
-	return errors.New(b.String())
+	return fmt.Errorf("script %s version %s has not been published or approved by a person with a tap in %s, so it cannot be run now; nothing was run.\n"+
+		"A person who may publish scripts (script:publish) publishes the version in the web script library, or a person approves it in the script approvals; then run this command again",
+		id, version, where)
 }
 
 // runWorkflowInputs is the inputs object of an execute of the one-step workflow: the
@@ -203,21 +157,27 @@ func workflowTenantQuery(tenant string) string {
 }
 
 // startScriptRunWorkflow executes the published one-step workflow st names at its exact
-// version with the run inputs, and returns the execution ID.
-func startScriptRunWorkflow(ctx context.Context, client *APIClient, st *scriptRunWorkflowState, tenant, targets string, params map[string]string) (string, error) {
+// version with the run inputs, and returns the execution ID. It sends the content hash st
+// read, so the controller refuses (CONTENT_HASH_MISMATCH) content other than that.
+func startScriptRunWorkflow(ctx context.Context, client *APIClient, st *scriptRunWorkflowState, tenant, origin, targets string, params map[string]string) (string, error) {
 	if err := validateWorkflowName(st.WorkflowID); err != nil {
 		return "", err
 	}
-	body, err := json.Marshal(map[string]any{"version": st.WorkflowVersion, "inputs": runWorkflowInputs(targets, params)})
+	body, err := json.Marshal(map[string]any{"version": st.WorkflowVersion, "content_hash": st.ContentHash,
+		"inputs": runWorkflowInputs(targets, params)})
 	if err != nil {
 		return "", fmt.Errorf("failed to encode request: %w", err)
 	}
-	res, err := workflowClientRequest(ctx, client, http.MethodPost, workflowExecutePath(st.WorkflowID, workflowTenantQuery(tenant)), body)
+	res, err := workflowClientRequest(ctx, client, http.MethodPost, workflowExecutePath(st.WorkflowID, runScriptQuery(tenant, origin)), body)
 	if err != nil {
 		return "", err
 	}
-	if err := workflowExpect(res, http.StatusAccepted, "run script", st.WorkflowID); err != nil {
-		return "", err
+	if res.status != http.StatusAccepted {
+		e := parseWorkflowAPIError(res.status, res.body)
+		if e.code == "WORKFLOW_NAME_AMBIGUOUS" && len(e.holders) > 0 {
+			return "", scriptRunAmbiguousError(strings.TrimPrefix(st.WorkflowID, wfpkg.ScriptRunWorkflowPrefix), e.holders)
+		}
+		return "", workflowFailure("run script", e, st.WorkflowID)
 	}
 	started, err := decodeWorkflowStarted(res.body)
 	if err != nil {
@@ -315,139 +275,4 @@ func runScriptResolveSelector(target, tenant string) string {
 		return target
 	}
 	return tenant + "/" + target
-}
-
-func runScriptRunWorkflowPublish(cmd *cobra.Command, args []string) error {
-	id, version := args[0], strings.TrimSpace(scriptRunWorkflowVersion)
-	ctx := cmd.Context()
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	auth, err := runWorkflowPublishAuthenticator(ctx, version)
-	if err != nil {
-		return err
-	}
-	client, err := getScriptLibClient()
-	if err != nil {
-		return fmt.Errorf("failed to create API client: %w", err)
-	}
-	out := cmd.OutOrStdout()
-	st, err := saveRunWorkflowIfNeeded(client, out, id, version)
-	if err != nil {
-		return err
-	}
-	if err := publishRunWorkflowIfNeeded(ctx, client, auth, out, id, version, st); err != nil {
-		return err
-	}
-	return ensureRunWorkflowPermissions(client, out, id, version, st)
-}
-
-// runWorkflowPublishAuthenticator checks, before any network call, that an
-// authenticator is selected and a version named, and loads the authenticator.
-func runWorkflowPublishAuthenticator(ctx context.Context, version string) (*softauthn.Authenticator, error) {
-	name := selectedAuthenticator()
-	if name == "" {
-		return nil, errRunWorkflowPublishNeedsAuthenticator
-	}
-	if version == "" {
-		return nil, errors.New("--version is required: name the exact script version")
-	}
-	rec, err := loadRegisteredAuthenticator(ctx, name)
-	if err != nil {
-		return nil, err
-	}
-	return rec.authenticator()
-}
-
-// saveRunWorkflowIfNeeded reads the state and saves the workflow version when it is
-// missing or stale (a tap). A name an ancestor holds is refused.
-func saveRunWorkflowIfNeeded(client *APIClient, out io.Writer, id, version string) (*scriptRunWorkflowState, error) {
-	st, err := callScriptRunWorkflow(client, http.MethodGet, id, version, "")
-	if err != nil {
-		return nil, err
-	}
-	switch st.State {
-	case runWorkflowStateForeign:
-		return nil, runWorkflowNotRunnable(st, id, version, "")
-	case runWorkflowStateMissing, runWorkflowStateStale:
-		if st, err = callScriptRunWorkflow(client, http.MethodPost, id, version, ""); err != nil {
-			return nil, err
-		}
-		_, _ = fmt.Fprintf(out, "Saved %s %s\n", st.WorkflowID, st.WorkflowVersion)
-	}
-	return st, nil
-}
-
-// publishRunWorkflowIfNeeded publishes a saved workflow version through the publish
-// ceremony, refusing to sign content other than the state named.
-func publishRunWorkflowIfNeeded(ctx context.Context, client *APIClient, auth *softauthn.Authenticator, out io.Writer, id, version string, st *scriptRunWorkflowState) error {
-	switch st.State {
-	case runWorkflowStatePublished:
-		_, _ = fmt.Fprintf(out, "%s %s is already published\n", st.WorkflowID, st.WorkflowVersion)
-		return nil
-	case runWorkflowStateSaved:
-	default:
-		return fmt.Errorf("the run workflow of script %s version %s is in state %q after saving; nothing was published", id, version, escapeControl(st.State))
-	}
-	if !st.MayPublish {
-		return fmt.Errorf("%s %s is saved, but your account may not publish in this tenant (workflow:publish); a person who may publish runs this command", st.WorkflowID, st.WorkflowVersion)
-	}
-	result, err := publishWorkflowVersionExpecting(ctx, client, auth, st.WorkflowID, st.WorkflowVersion, st.ContentHash)
-	if err != nil {
-		return err
-	}
-	return writeWorkflowPublishResult(out, result, false)
-}
-
-// ensureRunWorkflowPermissions sets the list of the workflow version st names to the
-// items of the script version's list when that list holds a permission beyond the
-// script basic set, and the workflow version's list does not already hold exactly them.
-func ensureRunWorkflowPermissions(client *APIClient, out io.Writer, id, version string, st *scriptRunWorkflowState) error {
-	sp, err := scriptPermissionsCall(client, http.MethodGet, scriptVersionPath(id, version, "/permissions"), nil)
-	if err != nil {
-		return fmt.Errorf("failed to read the permission list of script %s version %s: %w", id, version, err)
-	}
-	if !beyondBasicSet(sp.Items, sp.BasicSet) {
-		_, _ = fmt.Fprintln(out, "Permission list: the script version needs nothing beyond the script basic set")
-		return nil
-	}
-	path, err := workflowPermissionsPath(st.WorkflowID, st.WorkflowVersion)
-	if err != nil {
-		return err
-	}
-	current, err := workflowPermissionsCall(client, http.MethodGet, path, nil)
-	if err != nil {
-		return fmt.Errorf("failed to read the permission list of %s %s: %w", st.WorkflowID, st.WorkflowVersion, err)
-	}
-	if current.ContentHash != st.ContentHash {
-		return fmt.Errorf("%s %s holds other content than was published; its permission list was not changed", st.WorkflowID, st.WorkflowVersion)
-	}
-	if current.State == "edited" && sameItems(current.Items, sp.Items) {
-		_, _ = fmt.Fprintf(out, "Permission list: already %s\n", permissionListText(current.Items))
-		return nil
-	}
-	set, err := putWorkflowPermissions(client, path, current, append([]string{}, sp.Items...))
-	if err != nil {
-		return fmt.Errorf("failed to set the permission list of %s %s: %w", st.WorkflowID, st.WorkflowVersion, err)
-	}
-	_, _ = fmt.Fprintf(out, "Permission list set: %s\n", permissionListText(set.Items))
-	return nil
-}
-
-// beyondBasicSet reports whether items holds a permission basic does not.
-func beyondBasicSet(items, basic []string) bool {
-	for _, it := range items {
-		if !slices.Contains(basic, it) {
-			return true
-		}
-	}
-	return false
-}
-
-// sameItems reports whether a and b hold the same permissions, in any order.
-func sameItems(a, b []string) bool {
-	x, y := slices.Clone(a), slices.Clone(b)
-	slices.Sort(x)
-	slices.Sort(y)
-	return slices.Equal(slices.Compact(x), slices.Compact(y))
 }

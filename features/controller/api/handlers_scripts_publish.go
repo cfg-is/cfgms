@@ -47,7 +47,9 @@ func (s *Server) publishDeps(w http.ResponseWriter, r *http.Request) (scriptPubl
 	repo := s.scriptRepo
 	s.mu.RUnlock()
 	pub, isPublisher := repo.(scriptPublisher)
-	if !isPublisher {
+	// A publish records who published the version (ScriptPublication): without the
+	// store that holds the record, nothing is published.
+	if !isPublisher || s.ContentApprovalStore() == nil {
 		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Script publishing not available", "SERVICE_UNAVAILABLE")
 		return nil, "", false
 	}
@@ -251,7 +253,9 @@ func (s *Server) failPublish(w http.ResponseWriter, r *http.Request, tenant stri
 
 // handlePublishScript handles POST /api/v1/scripts and
 // POST /api/v1/scripts/{id}/versions: one immutable version into the caller's own
-// tenant library. Publishing approves nothing.
+// tenant library. Publishing approves nothing for automation; it records who
+// published the version (recordScriptPublication), which is what lets a person run it
+// now (scriptVersionPublished).
 func (s *Server) handlePublishScript(w http.ResponseWriter, r *http.Request) {
 	pub, tenant, ok := s.publishDeps(w, r)
 	if !ok {
@@ -279,6 +283,21 @@ func (s *Server) handlePublishScript(w http.ResponseWriter, r *http.Request) {
 		s.failPublish(w, r, tenant, p, preStored, err)
 		return
 	}
+	s.answerPublish(w, r, tenant, p, preStored, result)
+}
+
+// answerPublish completes a publish the writer stored (or found stored, identical):
+// it records the person's publish of the version (recordScriptPublication), after the
+// audit event and the version store, so a refused publish leaves no record, then
+// answers 201 for a new version and 200 for an identical one. A record that could not
+// be written answers PUBLISH_INCOMPLETE: the identical re-publish writes it.
+func (s *Server) answerPublish(w http.ResponseWriter, r *http.Request, tenant string, p *Principal, preStored *script.VersionedScript, result script.PublishResult) {
+	if err := s.recordScriptPublication(r.Context(), tenant, p, result); err != nil {
+		s.logger.Error("Script publish stored the version but its publication record was not written",
+			"error", logging.SanitizeLogValue(err.Error()))
+		s.writeErrorResponse(w, http.StatusInternalServerError, publishIncompleteMessage, "PUBLISH_INCOMPLETE")
+		return
+	}
 	status := http.StatusOK
 	if result.Created {
 		status = http.StatusCreated
@@ -294,4 +313,98 @@ func (s *Server) handlePublishScript(w http.ResponseWriter, r *http.Request) {
 		ApprovalHash: script.ScriptApprovalHash(tenant, result.Script),
 		Created:      result.Created,
 	})
+}
+
+// recordScriptPublication records that p, a person, published the version in
+// tenant's library with a tap (ScriptPublication), bound to its approval hash as
+// stored. The record binds only what the person submitted: the approval hash of the
+// submitted version must equal the stored one's, else nothing is recorded. A
+// principal with no account (an admin certificate) has no account to re-check
+// later: no record is written, and the version does not run now on the strength of
+// that publish.
+func (s *Server) recordScriptPublication(ctx context.Context, tenant string, p *Principal, result script.PublishResult) error {
+	if !p.AccountBound || p.ID == "" {
+		return nil
+	}
+	st := s.ContentApprovalStore()
+	if st == nil {
+		return errors.New("content approval store not configured")
+	}
+	vs := result.Script
+	if vs == nil || vs.Metadata == nil || vs.Metadata.Version == nil {
+		return errors.New("the published version is incomplete")
+	}
+	hash := script.ScriptApprovalHash(tenant, vs)
+	if hash == "" {
+		return errors.New("the published version has no approval hash")
+	}
+	if result.Submitted == nil || script.ScriptApprovalHash(tenant, result.Submitted) != hash {
+		return errors.New("the stored version is not the version submitted")
+	}
+	return st.PutScriptPublication(context.WithoutCancel(ctx), ScriptPublication{TenantID: tenant, ScriptID: vs.Metadata.ID,
+		Version: vs.Metadata.Version.String(), ApprovalHash: hash, PublishedBy: p.ID})
+}
+
+// scriptVersionPublished reports whether a person published vs, held in owner's
+// library, with a tap (Epic #6900): a publication record bound to its approval hash
+// now (recordScriptPublication) whose account still exists, is enabled and holds
+// script:publish in owner, or an approval given with a tap (approve-tap, bound to the
+// same hash) whose account still exists, is enabled and holds content-approval:approve
+// in owner. It is the one decision that lets the version run now as its one-step
+// workflow; nothing is cached, every account is read fresh. A version no person
+// published with a tap (git sync wrote it) is not published. An error means it could
+// not be decided; callers fail closed.
+func (s *Server) scriptVersionPublished(ctx context.Context, owner string, vs *script.VersionedScript) (bool, error) {
+	st := s.ContentApprovalStore()
+	if st == nil {
+		return false, errors.New("content approval store not configured")
+	}
+	ref, ok := publishedScriptRef(owner, vs)
+	if !ok {
+		return false, nil
+	}
+	if ok, err := s.publisherStillHolds(ctx, st, ref); err != nil || ok {
+		return ok, err
+	}
+	approval, err := st.GetTappedScriptApproval(ctx, ref.owner, ref.id, ref.version, ref.hash)
+	if err != nil || approval == nil {
+		return false, err
+	}
+	return s.personStillHolds(ctx, approval.ApprovedBy, "content-approval:approve", ref.owner)
+}
+
+// scriptVersionRef names one script version of owner's library bound to its approval
+// hash now.
+type scriptVersionRef struct {
+	owner, id, version, hash string
+}
+
+// publishedScriptRef is the reference scriptVersionPublished looks up for vs in
+// owner; false when vs is incomplete or has no approval hash.
+func publishedScriptRef(owner string, vs *script.VersionedScript) (scriptVersionRef, bool) {
+	if owner == "" || vs == nil || vs.Metadata == nil || vs.Metadata.Version == nil {
+		return scriptVersionRef{}, false
+	}
+	hash := script.ScriptApprovalHash(owner, vs)
+	return scriptVersionRef{owner: owner, id: vs.Metadata.ID, version: vs.Metadata.Version.String(), hash: hash}, hash != ""
+}
+
+// publisherStillHolds reports whether ref has a publication record whose publisher,
+// read fresh, still holds script:publish in its owner tenant.
+func (s *Server) publisherStillHolds(ctx context.Context, st *ContentApprovalStore, ref scriptVersionRef) (bool, error) {
+	rec, err := st.GetScriptPublication(ctx, ref.owner, ref.id, ref.version, ref.hash)
+	if err != nil || rec == nil {
+		return false, err
+	}
+	return s.personStillHolds(ctx, rec.PublishedBy, "script:publish", ref.owner)
+}
+
+// personStillHolds reports whether the account accountID, read fresh, exists, is
+// enabled and holds permission in tenantID now (accountHoldsPermissionIn).
+func (s *Server) personStillHolds(ctx context.Context, accountID, permission, tenantID string) (bool, error) {
+	acct, err := s.loadAccountByIDFresh(ctx, accountID)
+	if err != nil {
+		return false, err
+	}
+	return s.accountHoldsPermissionIn(ctx, acct, permission, tenantID), nil
 }

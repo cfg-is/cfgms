@@ -1583,18 +1583,18 @@ describe('formatScriptVersion', () => {
 
 // ── Run now through the one-step workflow (Epic #6900) ────────────────────────
 
-const RW = { state: 'published', workflow_id: 'script-run-s 1', workflow_version: '1.0.0', content_hash: 'h', may_publish: false }
+const RW = { state: 'published', workflow_id: 'script-run-s 1', workflow_version: '1.0.0', content_hash: 'h' }
 
 describe('parseScriptRunWorkflow', () => {
   it('parses each state', () => {
-    for (const state of ['missing', 'saved', 'published', 'stale', 'foreign']) {
+    for (const state of ['published', 'unpublished']) {
       expect(parseScriptRunWorkflow({ ...RW, state })?.state).toBe(state)
     }
   })
 
   it('refuses an unknown state or a malformed field', () => {
     expect(parseScriptRunWorkflow({ ...RW, state: 'ready' })).toBeNull()
-    expect(parseScriptRunWorkflow({ ...RW, may_publish: 'yes' })).toBeNull()
+    expect(parseScriptRunWorkflow({ ...RW, state: 'stale' })).toBeNull()
     expect(parseScriptRunWorkflow({ ...RW, content_hash: 1 })).toBeNull()
     expect(parseScriptRunWorkflow(null)).toBeNull()
   })
@@ -1612,7 +1612,7 @@ describe('getScriptRunWorkflow', () => {
 })
 
 describe('startScriptRun', () => {
-  it('posts the exact version with the targets and param_<name> inputs and returns the execution', async () => {
+  it('posts the exact version, the content hash read, the targets and param_<name> inputs and returns the execution', async () => {
     fetchMock.mockResolvedValueOnce(
       new Response(JSON.stringify({ execution_id: 'exec_9' }), { status: 202, headers: { 'Content-Type': 'application/json' } }),
     )
@@ -1623,6 +1623,7 @@ describe('startScriptRun', () => {
     expect(JSON.parse(String(init!.body))).toEqual({
       variables: {},
       version: '1.0.0',
+      content_hash: 'h',
       inputs: { param_env: 'prod', targets: 'tag:prod' },
     })
   })

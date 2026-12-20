@@ -33,6 +33,13 @@ const (
 	// input holding its literal value.
 	StepConfigTargetInput     = "target_input"
 	StepConfigParameterInputs = "parameter_inputs"
+	// StepConfigScriptApprovalHash carries, in the step of a script's one-step
+	// workflow, the approval hash of the script version in the tenant whose library holds
+	// it (script.ScriptApprovalHash): the owner tenant, id, version, content hash, shell,
+	// timeout and parameters. The canonical content hash of the workflow covers it, so
+	// the hash a client reads, a trigger pins and the engine verifies changes when the
+	// script content changes or another tenant's library holds the script.
+	StepConfigScriptApprovalHash = "script_approval_hash"
 )
 
 // ScriptRunWorkflowName is the name of the one-step workflow of library script scriptID.
@@ -40,16 +47,26 @@ func ScriptRunWorkflowName(scriptID string) string {
 	return ScriptRunWorkflowPrefix + scriptID
 }
 
+// IsScriptRunName reports whether name is in the reserved script-run namespace. A stored
+// workflow of such a name is never read: the store lookups of this package treat it as
+// not held, because the workflow is derived from the script library.
+func IsScriptRunName(name string) bool {
+	return strings.HasPrefix(name, ScriptRunWorkflowPrefix)
+}
+
 // BuildScriptRunWorkflow returns the one-step workflow version that runs exactly the
-// library script version vs: named ScriptRunWorkflowName, versioned as the script
-// version, with one script step pinning that version and reading the run inputs
-// (targets and one param_<name> per declared parameter). It is deterministic: the
-// same script version always yields the same content hash. A script whose version
+// library script version vs, held in ownerTenant's library: named
+// ScriptRunWorkflowName, versioned as the script version, with one script step pinning
+// that version, carrying its approval hash in ownerTenant (StepConfigScriptApprovalHash)
+// and reading the run inputs (targets and one param_<name> per declared parameter). It
+// is deterministic: the same script version of the same owner always yields the same
+// content hash, and other content or another owner another one. A script whose version
 // is not one exact version, or whose parameter name cannot name a run input, is
-// refused.
-func BuildScriptRunWorkflow(vs *script.VersionedScript) (*VersionedWorkflow, error) {
-	if vs == nil || vs.Metadata == nil || vs.Metadata.Version == nil || vs.Metadata.ID == "" {
-		return nil, errors.New("build script run workflow: the script version is incomplete")
+// refused, and so is an empty owner.
+func BuildScriptRunWorkflow(ownerTenant string, vs *script.VersionedScript) (*VersionedWorkflow, error) {
+	approvalHash, err := scriptRunApprovalHash(ownerTenant, vs)
+	if err != nil {
+		return nil, err
 	}
 	version := vs.Metadata.Version.String()
 	sv, err := ParseSemanticVersion(version)
@@ -61,9 +78,10 @@ func BuildScriptRunWorkflow(vs *script.VersionedScript) (*VersionedWorkflow, err
 		return nil, err
 	}
 	config := map[string]interface{}{
-		"script_id":           vs.Metadata.ID,
-		"script_version":      version,
-		StepConfigTargetInput: ScriptRunTargetsInput,
+		"script_id":                  vs.Metadata.ID,
+		"script_version":             version,
+		StepConfigTargetInput:        ScriptRunTargetsInput,
+		StepConfigScriptApprovalHash: approvalHash,
 	}
 	if len(paramInputs) > 0 {
 		config[StepConfigParameterInputs] = paramInputs
@@ -78,6 +96,19 @@ func BuildScriptRunWorkflow(vs *script.VersionedScript) (*VersionedWorkflow, err
 		},
 		SemanticVersion: *sv,
 	}, nil
+}
+
+// scriptRunApprovalHash is the approval hash of vs in ownerTenant, the library that holds
+// it; an incomplete script version, an empty owner or no hash is refused.
+func scriptRunApprovalHash(ownerTenant string, vs *script.VersionedScript) (string, error) {
+	if ownerTenant == "" || vs == nil || vs.Metadata == nil || vs.Metadata.Version == nil || vs.Metadata.ID == "" {
+		return "", errors.New("build script run workflow: the script version or its owner tenant is incomplete")
+	}
+	hash := script.ScriptApprovalHash(ownerTenant, vs)
+	if hash == "" {
+		return "", errors.New("build script run workflow: the script version has no approval hash")
+	}
+	return hash, nil
 }
 
 // scriptRunInputs declares the run inputs of a script's parameters, sorted by name,

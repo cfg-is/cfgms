@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -28,10 +29,9 @@ type runWorkflowController struct {
 	t   *testing.T
 	srv *httptest.Server
 
-	mu         sync.Mutex
-	state      string
-	mayPublish bool
-	matches    []map[string]any
+	mu      sync.Mutex
+	state   string
+	matches []map[string]any
 	// pendingReads is how many execution reads answer "running" without a run_id.
 	pendingReads int
 	// execFailure, when set, ends the execution "failed" with this error and no run.
@@ -39,6 +39,9 @@ type runWorkflowController struct {
 	// executeStatus and executeBody, when set, refuse the execute.
 	executeStatus int
 	executeBody   map[string]any
+	// holders, when set, are the libraries holding the script: a run-workflow read or
+	// an execute without ?origin= naming one answers 409 WORKFLOW_NAME_AMBIGUOUS.
+	holders []string
 	// runStatuses are the statuses GET /api/v1/runs/{id} answers, in order; the last repeats.
 	runStatuses []string
 
@@ -57,7 +60,7 @@ const (
 
 func newRunWorkflowController(t *testing.T) *runWorkflowController {
 	t.Helper()
-	c := &runWorkflowController{t: t, state: "published", mayPublish: true,
+	c := &runWorkflowController{t: t, state: "published",
 		matches: []map[string]any{{"id": "s1", "status": "online"}}, runStatuses: []string{"completed"}}
 	c.srv = httptest.NewServer(http.HandlerFunc(c.serve))
 	t.Cleanup(c.srv.Close)
@@ -81,9 +84,12 @@ func (c *runWorkflowController) serve(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodGet && strings.HasPrefix(path, "/api/v1/scripts/") && strings.HasSuffix(path, "/run-workflow"):
 		parts := strings.Split(path, "/")
 		id, _ := url.PathUnescape(parts[4])
+		if c.ambiguous(w, r) {
+			return
+		}
 		version, _ := url.PathUnescape(parts[6])
 		writeRunAPIResponse(w, map[string]any{"state": c.state, "workflow_id": wfpkg.ScriptRunWorkflowName(id),
-			"workflow_version": version, "content_hash": "hash-1", "may_publish": c.mayPublish})
+			"workflow_version": version, "content_hash": "hash-1"})
 	case r.Method == http.MethodPost && path == "/api/v1/fleet/resolve":
 		writeRunAPIResponse(w, c.matches)
 	case r.Method == http.MethodPost && path == "/api/v1/workflows/"+wfID+"/execute":
@@ -91,6 +97,9 @@ func (c *runWorkflowController) serve(w http.ResponseWriter, r *http.Request) {
 		c.executeQuery = r.URL.RawQuery
 		c.gotExecute = map[string]any{}
 		_ = json.Unmarshal(raw, &c.gotExecute)
+		if c.ambiguous(w, r) {
+			return
+		}
 		if c.executeStatus != 0 {
 			writeTriggerJSON(c.t, w, c.executeStatus, c.executeBody)
 			return
@@ -115,6 +124,17 @@ func (c *runWorkflowController) serve(w http.ResponseWriter, r *http.Request) {
 	default:
 		w.WriteHeader(http.StatusNotFound)
 	}
+}
+
+// ambiguous answers 409 WORKFLOW_NAME_AMBIGUOUS when the script has several holders and
+// the request names none of them with ?origin=. It reports whether it answered.
+func (c *runWorkflowController) ambiguous(w http.ResponseWriter, r *http.Request) bool {
+	if len(c.holders) == 0 || slices.Contains(c.holders, r.URL.Query().Get("origin")) {
+		return false
+	}
+	writeTriggerJSON(c.t, w, http.StatusConflict, map[string]any{"error": "the workflow name does not resolve to one library",
+		"code": "WORKFLOW_NAME_AMBIGUOUS", "holders": c.holders})
+	return true
 }
 
 func (c *runWorkflowController) snapshot() (requests []string, query string, body map[string]any) {
@@ -169,9 +189,10 @@ func TestStewardRunScript_RunsThePublishedWorkflowAndPrintsTheRunID(t *testing.T
 	}, reqs)
 	assert.Empty(t, query)
 	assert.Equal(t, map[string]any{
-		"version": rwVersion,
-		"inputs":  map[string]any{"targets": "os:linux", "param_env": "prod", "param_region": "us-east-1"},
-	}, body, "the exact version, the targets and each parameter as a run input")
+		"version":      rwVersion,
+		"content_hash": "hash-1",
+		"inputs":       map[string]any{"targets": "os:linux", "param_env": "prod", "param_region": "us-east-1"},
+	}, body, "the exact version, the content hash read, the targets and each parameter as a run input")
 }
 
 func TestStewardRunScript_TenantNamedOnEveryWorkflowRequest(t *testing.T) {
@@ -191,32 +212,21 @@ func TestStewardRunScript_TenantNamedOnEveryWorkflowRequest(t *testing.T) {
 	}
 }
 
-func TestStewardRunScript_NotPublishedSaysWhatToDoAndRunsNothing(t *testing.T) {
+func TestStewardRunScript_UnpublishedSaysWhatToDoAndRunsNothing(t *testing.T) {
 	ciReportOnFailure(t)
-	for state, want := range map[string]string{
-		"missing": "has no saved run workflow",
-		"saved":   "saved but not published",
-		"stale":   "(stale)",
-	} {
-		t.Run(state, func(t *testing.T) {
-			ciReportOnFailure(t)
-			c := newRunWorkflowController(t)
-			c.state = state
-			c.mayPublish = false
-			useRunWorkflowController(t, c)
+	c := newRunWorkflowController(t)
+	c.state = "unpublished"
+	useRunWorkflowController(t, c)
 
-			err := runRunScript(stewardRunScriptCmd, nil)
-			require.Error(t, err)
-			assert.Contains(t, err.Error(), want)
-			assert.Contains(t, err.Error(), "cfg script run-workflow publish "+rwScript+" --version "+rwVersion+" --authenticator <name>")
-			assert.Contains(t, err.Error(), "nothing was run")
-			assert.Contains(t, err.Error(), "Your account may not publish there.")
-			assert.False(t, c.executed(), "nothing is executed")
-		})
-	}
+	err := runRunScript(stewardRunScriptCmd, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "has not been published or approved by a person with a tap")
+	assert.Contains(t, err.Error(), "nothing was run")
+	assert.NotContains(t, err.Error(), "run-workflow publish")
+	assert.False(t, c.executed(), "nothing is executed")
 }
 
-func TestStewardRunScript_ForeignIsRefused(t *testing.T) {
+func TestStewardRunScript_UnknownStateIsRefused(t *testing.T) {
 	ciReportOnFailure(t)
 	c := newRunWorkflowController(t)
 	c.state = "foreign"
@@ -224,8 +234,7 @@ func TestStewardRunScript_ForeignIsRefused(t *testing.T) {
 
 	err := runRunScript(stewardRunScriptCmd, nil)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "an ancestor tenant holds the workflow name script-run-"+rwScript)
-	assert.NotContains(t, err.Error(), "run-workflow publish", "the caller cannot publish a name an ancestor holds")
+	assert.Contains(t, err.Error(), "nothing was run")
 	assert.False(t, c.executed())
 }
 
@@ -403,7 +412,8 @@ func TestStewardRunStatus_NamesTheWorkflowExecution(t *testing.T) {
 
 func TestStewardRunScript_HelpAndFlags(t *testing.T) {
 	ciReportOnFailure(t)
-	assert.Contains(t, stewardRunScriptCmd.Long, "cfg script run-workflow publish")
+	assert.NotContains(t, stewardRunScriptCmd.Long, "run-workflow publish")
+	assert.Contains(t, stewardRunScriptCmd.Long, "published it or approved it with a")
 	assert.Contains(t, stewardRunScriptCmd.Long, "--tenant acme-corp --target web-01")
 	for _, flag := range []string{"target", "script", "version", "param", "wait", "wait-timeout", "tenant", "json"} {
 		assert.NotNil(t, stewardRunScriptCmd.Flags().Lookup(flag), "--%s", flag)
@@ -445,8 +455,55 @@ func TestStewardRunScript_ExecuteAnswersPresenceChallenge(t *testing.T) {
 	require.NoError(t, err, out)
 	assert.Equal(t, rwRunID+"\n", stdout)
 
-	body, mErr := json.Marshal(map[string]any{"version": rwVersion,
+	body, mErr := json.Marshal(map[string]any{"version": rwVersion, "content_hash": "hash-1",
 		"inputs": map[string]string{"targets": "os:linux", "param_env": "prod"}})
 	require.NoError(t, mErr)
 	g.assertAnswered(t, pc, "workflow:execute", path, body)
+}
+
+// A script held by two libraries is refused with the holders and the --origin hint, and
+// nothing is run.
+func TestStewardRunScript_AmbiguousScriptNamesTheHoldersAndOrigin(t *testing.T) {
+	ciReportOnFailure(t)
+	c := newRunWorkflowController(t)
+	c.holders = []string{"acme-corp", "msp-a"}
+	useRunWorkflowController(t, c)
+
+	err := runRunScript(stewardRunScriptCmd, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "acme-corp, msp-a")
+	assert.Contains(t, err.Error(), "--origin acme-corp")
+	assert.Contains(t, err.Error(), "--origin msp-a")
+	assert.False(t, c.executed(), "an ambiguous script runs nothing")
+}
+
+// --origin is sent on the run-workflow read and on the execute.
+func TestStewardRunScript_OriginSentOnReadAndExecute(t *testing.T) {
+	ciReportOnFailure(t)
+	c := newRunWorkflowController(t)
+	c.holders = []string{"acme-corp", "msp-a"}
+	useRunWorkflowController(t, c)
+	stewardRunOrigin, stewardRunTenant = "msp-a", "acme-corp"
+	t.Cleanup(func() { stewardRunOrigin = "" })
+
+	_ = captureStdout(t, func() { require.NoError(t, runRunScript(stewardRunScriptCmd, nil)) })
+
+	reqs, query, _ := c.snapshot()
+	assert.Equal(t, "origin=msp-a&tenant=acme-corp", query)
+	assert.Equal(t, "GET /api/v1/scripts/"+rwScript+"/versions/"+rwVersion+"/run-workflow?origin=msp-a&tenant=acme-corp", reqs[0])
+}
+
+// A refusal of the execute that names holders (the library set changed after the read)
+// is explained the same way.
+func TestStewardRunScript_ExecuteAmbiguousNamesTheHolders(t *testing.T) {
+	ciReportOnFailure(t)
+	c := newRunWorkflowController(t)
+	c.executeStatus = http.StatusConflict
+	c.executeBody = map[string]any{"error": "x", "code": "WORKFLOW_NAME_AMBIGUOUS", "holders": []string{"msp-a", "root"}}
+	useRunWorkflowController(t, c)
+
+	err := runRunScript(stewardRunScriptCmd, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "--origin msp-a")
+	assert.Contains(t, err.Error(), "--origin root")
 }

@@ -255,7 +255,7 @@ func (n *ScriptNode) isTopLevelScriptRunWorkflow(vs *script.VersionedScript) boo
 		n.origin.recordVersion == "", n.origin.publishedHash == "", vs == nil || vs.Metadata == nil:
 		return false
 	}
-	built, err := workflow.BuildScriptRunWorkflow(vs)
+	built, err := workflow.BuildScriptRunWorkflow(n.libraryTenantID(), vs)
 	if err != nil || vs.Metadata.ID != scriptID {
 		return false
 	}

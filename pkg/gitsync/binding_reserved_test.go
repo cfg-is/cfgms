@@ -12,11 +12,13 @@ import (
 )
 
 // A binding may not sync into a namespace only a controller route writes: the
-// permission lists a person sets on library content versions.
+// permission lists a person sets on library content versions, the records of a
+// person's tapped publish of a script version, content approvals and library
+// approval modes.
 func TestBindingStore_RefusesReservedNamespace(t *testing.T) {
 	bindings, err := gitsync.NewBindingStore(t.TempDir())
 	require.NoError(t, err)
-	for _, ns := range []string{"content-permissions-script", "content-permissions-workflow", "content-permissions-"} {
+	for _, ns := range []string{"content-permissions-script", "content-permissions-workflow", "content-permissions-", "content-publication", "content-approval", "content-library-mode", "Content-Library-Mode", "CONTENT-PUBLICATION", "Content-Permissions-Script"} {
 		err := bindings.Add(gitsync.ScopeBinding{TenantPath: "root/msp-a", Namespace: ns, OriginURL: "https://git.example.invalid/repo.git"})
 		require.ErrorIs(t, err, gitsync.ErrReservedNamespace, ns)
 		_, found := bindings.Get("root/msp-a", ns)

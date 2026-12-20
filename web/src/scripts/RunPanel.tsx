@@ -5,18 +5,17 @@
  * Run panel (Issue #2988): selector-targeted script run with a confirm step
  * that shows the resolved steward count before committing.
  *
- * Running a library script version now is a trigger of its published one-step
- * workflow (Epic #6900): the panel reads the workflow's state for the script
- * version (GET .../run-workflow) and shows it. A person who may publish gets a
- * Publish action: it saves the workflow when it is missing or stale (a tap),
- * publishes it through the passkey ceremony, and sets its permission list when the
- * script version needs one (a tap). Only a published workflow can be run. Run now
- * executes it at its exact version with the selector and the parameter values as
- * run inputs (one tap), waits for the execution to name its run, and RunDetail
- * then renders the run's status and per-device jobs from GET /api/v1/runs/{run_id}
- * and GET /api/v1/runs/{run_id}/jobs, with cancel. Publishing and running are
- * separate acts. Schedule and On event (ScriptTriggerPanel) set up a trigger of the
- * same published workflow version with the same targets and parameter values.
+ * Running a library script version now is one act (Epic #6900): the panel reads
+ * whether the script version is published (GET .../run-workflow) and shows it. A
+ * version a person published or approved with a tap can be run; for any other the
+ * panel says so and runs nothing. Run now executes the one-step workflow the
+ * controller derives from the script version, at its exact version, with the
+ * selector and the parameter values as run inputs (one tap), waits for the
+ * execution to name its run, and RunDetail then renders the run's status and
+ * per-device jobs from GET /api/v1/runs/{run_id} and GET /api/v1/runs/{run_id}/jobs,
+ * with cancel. Nothing is saved or published at run time. Schedule and On event
+ * (ScriptTriggerPanel) set up a trigger of the same workflow version with the same
+ * targets and parameter values.
  *
  * Security A9.1: script names, params, run/job output, and status strings are
  * untrusted-origin data — rendered as JSX text nodes only, never
@@ -39,7 +38,6 @@ import { useState } from 'react'
 import { apiFetch } from '../api/client.ts'
 import SelectorInput from '../shell/SelectorInput.tsx'
 import {
-  ContentMismatchError,
   ControlHttpError,
   NoPasskeyError,
   SignCancelledError,
@@ -51,7 +49,6 @@ import ScriptTriggerPanel from './ScriptTriggerPanel.tsx'
 import {
   awaitScriptRunId,
   formatScriptVersion,
-  publishScriptRunWorkflow,
   startScriptRun,
   useScriptRunWorkflow,
   type RunWorkflowState,
@@ -72,6 +69,8 @@ interface ConfirmState {
   scriptName: string
   version: string
   runWorkflow: ScriptRunWorkflow
+  /** The library picked when more than one holds the script; '' when none was needed. */
+  origin: string
 }
 
 interface CommandConfirmState {
@@ -85,23 +84,8 @@ const COMMAND_SHELLS = ['bash', 'sh', 'powershell', 'pwsh', 'cmd']
 
 const RUN_WORKFLOW_TEXT: Record<RunWorkflowState, string> = {
   published: 'published — ready to run',
-  missing: 'not saved yet — it must be published before this script can be run',
-  saved: 'saved, not published — it must be published before this script can be run',
-  stale: 'the script version changed since it was published — it must be published again',
-  foreign: 'an ancestor tenant holds this workflow name — this script cannot be run now here',
-}
-
-function publishErrorMessage(cause: unknown): string {
-  if (cause instanceof SignCancelledError) return 'Passkey prompt cancelled — nothing was published'
-  if (cause instanceof NoPasskeyError) return 'Register a passkey before publishing'
-  if (cause instanceof ContentMismatchError) {
-    return 'The controller offered other content to sign — nothing was published'
-  }
-  if (cause instanceof ControlHttpError) {
-    if (cause.status === 403) return 'You do not have permission to publish this workflow'
-    return `Publish failed — ${cause.status}`
-  }
-  return cause instanceof Error && cause.message ? cause.message : 'Publish failed'
+  unpublished:
+    'this script version has not been published or approved by a person with a tap — a person with script:publish publishes it before it can be run',
 }
 
 function runErrorMessage(cause: unknown): string {
@@ -142,15 +126,20 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
   const [activeRunId, setActiveRunId] = useState<string | null>(null)
   const [startedExecId, setStartedExecId] = useState<string | null>(null)
 
+  // The library picked when more than one library of the chain holds the script.
+  const [origin, setOrigin] = useState('')
   const scriptVersion = formatScriptVersion(script.version)
   const {
     runWorkflow,
     loading: runWorkflowLoading,
     error: runWorkflowError,
-    reload: reloadRunWorkflow,
-  } = useScriptRunWorkflow(script.id, scriptVersion)
-  const [publishing, setPublishing] = useState(false)
-  const [publishError, setPublishError] = useState<string | null>(null)
+    holders: answeredHolders,
+  } = useScriptRunWorkflow(script.id, scriptVersion, origin || undefined)
+  // The holders stay listed once named, so the pick can be changed after it resolves.
+  const [holders, setHolders] = useState<string[]>([])
+  if (answeredHolders.length > 0 && answeredHolders.join('\n') !== holders.join('\n')) {
+    setHolders(answeredHolders)
+  }
 
   async function handleResolve() {
     if (!selector.trim()) {
@@ -194,7 +183,7 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
       return
     }
     if (runWorkflow === null || runWorkflow.state !== 'published') {
-      setRunError('Publish the run workflow before running this script')
+      setRunError('This script version has not been published — a person with script:publish publishes it before it can be run')
       return
     }
     setRunError(null)
@@ -206,33 +195,20 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
       scriptName: script.name,
       version,
       runWorkflow,
+      origin,
     })
-  }
-
-  async function handlePublish() {
-    if (scriptVersion === null || publishing) return
-    setPublishing(true)
-    setPublishError(null)
-    try {
-      await publishScriptRunWorkflow(script.id, scriptVersion)
-    } catch (cause: unknown) {
-      setPublishError(publishErrorMessage(cause))
-    } finally {
-      setPublishing(false)
-      reloadRunWorkflow()
-    }
   }
 
   async function handleConfirmRun() {
     if (!confirm) return
-    const { runWorkflow: wf, selector: targets, params: runParams } = confirm
+    const { runWorkflow: wf, selector: targets, params: runParams, origin: runOrigin } = confirm
     setRunning(true)
     setRunError(null)
     setActiveRunId(null)
     setStartedExecId(null)
     setConfirm(null)
     try {
-      const execId = await startScriptRun(wf, targets, runParams)
+      const execId = await startScriptRun(wf, targets, runParams, runOrigin || undefined)
       setStartedExecId(execId)
       setActiveRunId(await awaitScriptRunId(wf.workflow_id, execId))
     } catch (cause: unknown) {
@@ -308,11 +284,6 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
   const canResolve = selector.trim().length > 0 && !resolving
   const hasVersion = script.version !== null
   const runWorkflowPublished = runWorkflow?.state === 'published'
-  const mayPublishHere =
-    runWorkflow !== null &&
-    runWorkflow.may_publish &&
-    runWorkflow.state !== 'published' &&
-    runWorkflow.state !== 'foreign'
   const canRequestRun =
     hasVersion &&
     runWorkflowPublished &&
@@ -406,34 +377,28 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
                 {runWorkflowError}
               </span>
             )}
+            {holders.length > 0 && (
+              <label className="cfg-push-field">
+                <span className="cfg-push-label">Library</span>
+                <select
+                  aria-label="Library"
+                  value={origin}
+                  onChange={(e) => setOrigin(e.target.value)}
+                  data-testid="run-origin"
+                >
+                  <option value="">Pick the library that holds the script</option>
+                  {holders.map((h) => (
+                    <option key={h} value={h}>
+                      {h}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
             {runWorkflow !== null && (
               <span className="mono2" data-testid="run-workflow-state">
                 Runs through workflow <code>{runWorkflow.workflow_id}</code> version{' '}
                 <code>{runWorkflow.workflow_version}</code>: {RUN_WORKFLOW_TEXT[runWorkflow.state]}
-              </span>
-            )}
-            {mayPublishHere && (
-              <button
-                type="button"
-                className="cfg-btn-secondary"
-                disabled={publishing}
-                onClick={handlePublish}
-                data-testid="run-workflow-publish-btn"
-              >
-                {publishing ? 'Publishing…' : 'Publish'}
-              </button>
-            )}
-            {runWorkflow !== null &&
-              !runWorkflow.may_publish &&
-              runWorkflow.state !== 'published' &&
-              runWorkflow.state !== 'foreign' && (
-                <span className="mut" data-testid="run-workflow-no-publish">
-                  A person who may publish (workflow:publish) must publish it before it can be run.
-                </span>
-              )}
-            {publishError !== null && (
-              <span className="cfg-validation-err" role="alert" data-testid="run-workflow-publish-error">
-                {publishError}
               </span>
             )}
           </div>

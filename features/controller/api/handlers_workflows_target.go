@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/gorilla/mux"
@@ -162,10 +163,16 @@ func (h *WorkflowHandler) resolveHolder(ctx context.Context, rs workflowRunScope
 	return h.resolveInChain(ctx, chain, name, rs.origin)
 }
 
-// resolveInChain is workflow.ResolveLatestInChain over the handler's stores. A chain of
+// resolveInChain is workflow.ResolveLatestInChain over the handler's stores; a
+// script-run name (workflow.ScriptRunWorkflowPrefix) is never found in them. A chain of
 // the tenant alone, with nothing shared to it, reads the tenant's own store directly, as
 // the routes always have (resolveOwnTenant).
 func (h *WorkflowHandler) resolveInChain(ctx context.Context, chain workflow.LookupChain, name, origin string) (*workflow.InheritedWorkflow, error) {
+	if strings.HasPrefix(name, workflow.ScriptRunWorkflowPrefix) {
+		// A script-run workflow is derived from the script library (deriveScriptRun); a
+		// stored version of the name, received by sync or planted, is never read.
+		return nil, workflow.ErrWorkflowNotFound
+	}
 	if len(chain.Own) == 1 && len(chain.Shared) == 0 {
 		return h.resolveOwnTenant(ctx, chain.Own[0], name, origin)
 	}
@@ -257,6 +264,9 @@ func (h *WorkflowHandler) executionHolders(ctx context.Context, rs workflowRunSc
 	if h.configStore == nil {
 		return nameHolders{}
 	}
+	if scriptID, ok := scriptRunID(name); ok {
+		return h.scriptRunHolders(ctx, rs, scriptID)
+	}
 	chain, err := h.lookupChain(ctx, rs)
 	if err != nil {
 		h.logger.Warn("Workflow execution holders could not be resolved", "error", logging.SanitizeLogValue(err.Error()))
@@ -269,6 +279,27 @@ func (h *WorkflowHandler) executionHolders(ctx context.Context, rs workflowRunSc
 	case err == nil:
 		holders.tenants = []string{found.OwnerTenant}
 	case errors.As(err, &ambiguous):
+		holders.tenants = ambiguous.Holders
+	}
+	return holders
+}
+
+// scriptRunHolders is who holds the script-run workflow of scriptID for rs: the
+// tenant whose library holds the script for rs's tenant (its one-step workflow is
+// derived from that library and runs under that owner), never a workflow store.
+func (h *WorkflowHandler) scriptRunHolders(ctx context.Context, rs workflowRunScope, scriptID string) nameHolders {
+	holders := nameHolders{checked: true}
+	if h.scriptRuns == nil {
+		return holders
+	}
+	owner, err := h.scriptRuns.scriptRunOwner(ctx, rs, scriptID)
+	var ambiguous *workflow.AmbiguousWorkflowError
+	switch {
+	case err == nil && owner != "":
+		holders.tenants = []string{owner}
+	case errors.As(err, &ambiguous):
+		// Several libraries hold the id: a run of any of them is the request's to see,
+		// as for a workflow name several tenants hold.
 		holders.tenants = ambiguous.Holders
 	}
 	return holders
@@ -536,7 +567,8 @@ func (h *WorkflowHandler) launchManualRun(ctx context.Context, principal *Princi
 
 // refuseManualRunStart answers a refused start: one the start check refused
 // (manualStartRefusal), invalid inputs as a 400 naming the fields, a version permission
-// list refusal, anything else a 500.
+// list refusal, a script-run workflow whose script version the engine found
+// unpublished at start as a 409 VERSION_NOT_PUBLISHED, anything else a 500.
 func (h *WorkflowHandler) refuseManualRunStart(w http.ResponseWriter, name string, err error) {
 	var refused *runStartRefusedError
 	if errors.As(err, &refused) {
@@ -559,6 +591,13 @@ func (h *WorkflowHandler) refuseManualRunStart(w http.ResponseWriter, name strin
 		h.logger.Warn("Workflow start refused by the version's permission list", "name", logging.SanitizeLogValue(name),
 			"error", logging.SanitizeLogValue(err.Error()))
 		h.sendJSON(w, status, refused)
+		return
+	}
+	if errors.Is(err, workflow.ErrScriptStepNotRestricted) && strings.HasPrefix(name, workflow.ScriptRunWorkflowPrefix) {
+		// The engine re-decided the script version's publication at start and it no
+		// longer holds: the same answer the route gives before the start.
+		h.logger.Warn("Script run refused: the script version is not published", "name", logging.SanitizeLogValue(name))
+		h.sendJSON(w, http.StatusConflict, scriptRunNotPublishedBody())
 		return
 	}
 	if errors.Is(err, workflow.ErrExecutingVersionOwnerMismatch) {

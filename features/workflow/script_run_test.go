@@ -31,7 +31,7 @@ func TestBuildScriptRunWorkflow_OneScriptStepReadingTheRunInputs(t *testing.T) {
 		script.ScriptParameter{Name: "zone", Type: "string", Required: true},
 		script.ScriptParameter{Name: "mode", Type: "string", AllowedValues: []string{"a", "b"}},
 		script.ScriptParameter{Name: "host", Type: "string", DNAPath: "host.name"})
-	vw, err := BuildScriptRunWorkflow(vs)
+	vw, err := BuildScriptRunWorkflow(scriptRunTestOwner, vs)
 	require.NoError(t, err)
 
 	assert.Equal(t, "script-run-probe", vw.Name)
@@ -59,27 +59,33 @@ func TestBuildScriptRunWorkflow_OneScriptStepReadingTheRunInputs(t *testing.T) {
 	assert.Equal(t, InputTypeString, byName["param_host"].Type)
 }
 
-// The same script version always yields the same content hash; another version or
-// another parameter set does not.
+// The same script version always yields the same content hash; another version, another
+// parameter set or the same parameters in another order (another parameter schema of
+// the script version, which its approval hash covers) does not.
 func TestBuildScriptRunWorkflow_DeterministicContentHash(t *testing.T) {
 	p := []script.ScriptParameter{{Name: "a"}, {Name: "b"}, {Name: "c"}}
-	first, err := BuildScriptRunWorkflow(runScript("1.0.0", p...))
+	first, err := BuildScriptRunWorkflow(scriptRunTestOwner, runScript("1.0.0", p...))
 	require.NoError(t, err)
 	h1, err := CanonicalWorkflowHash(first)
 	require.NoError(t, err)
 	for i := 0; i < 5; i++ {
-		again, err := BuildScriptRunWorkflow(runScript("1.0.0", p[2], p[0], p[1]))
+		again, err := BuildScriptRunWorkflow(scriptRunTestOwner, runScript("1.0.0", p...))
 		require.NoError(t, err)
 		h, err := CanonicalWorkflowHash(again)
 		require.NoError(t, err)
 		assert.Equal(t, h1, h)
 	}
-	other, err := BuildScriptRunWorkflow(runScript("1.0.1", p...))
+	reordered, err := BuildScriptRunWorkflow(scriptRunTestOwner, runScript("1.0.0", p[2], p[0], p[1]))
+	require.NoError(t, err)
+	hr, err := CanonicalWorkflowHash(reordered)
+	require.NoError(t, err)
+	assert.NotEqual(t, h1, hr)
+	other, err := BuildScriptRunWorkflow(scriptRunTestOwner, runScript("1.0.1", p...))
 	require.NoError(t, err)
 	h2, err := CanonicalWorkflowHash(other)
 	require.NoError(t, err)
 	assert.NotEqual(t, h1, h2)
-	fewer, err := BuildScriptRunWorkflow(runScript("1.0.0", p[0]))
+	fewer, err := BuildScriptRunWorkflow(scriptRunTestOwner, runScript("1.0.0", p[0]))
 	require.NoError(t, err)
 	h3, err := CanonicalWorkflowHash(fewer)
 	require.NoError(t, err)
@@ -87,20 +93,20 @@ func TestBuildScriptRunWorkflow_DeterministicContentHash(t *testing.T) {
 }
 
 func TestBuildScriptRunWorkflow_RefusesWhatCannotBeARunInput(t *testing.T) {
-	_, err := BuildScriptRunWorkflow(nil)
+	_, err := BuildScriptRunWorkflow(scriptRunTestOwner, nil)
 	assert.Error(t, err)
-	_, err = BuildScriptRunWorkflow(&script.VersionedScript{})
+	_, err = BuildScriptRunWorkflow(scriptRunTestOwner, &script.VersionedScript{})
 	assert.Error(t, err)
-	_, err = BuildScriptRunWorkflow(runScript("1.0.0", script.ScriptParameter{Name: "bad-name"}))
+	_, err = BuildScriptRunWorkflow(scriptRunTestOwner, runScript("1.0.0", script.ScriptParameter{Name: "bad-name"}))
 	assert.Error(t, err, "a parameter whose input name is not a valid input name")
 	withBuild := runScript("1.0.0")
 	withBuild.Metadata.Version.BuildMeta = "b1"
-	_, err = BuildScriptRunWorkflow(withBuild)
+	_, err = BuildScriptRunWorkflow(scriptRunTestOwner, withBuild)
 	assert.Error(t, err, "a run pins one exact version")
 }
 
 func TestCheckRunInputs_RefusesUndeclaredAndNonLiteralParameters(t *testing.T) {
-	vw, err := BuildScriptRunWorkflow(runScript("1.0.0", script.ScriptParameter{Name: "zone"}))
+	vw, err := BuildScriptRunWorkflow(scriptRunTestOwner, runScript("1.0.0", script.ScriptParameter{Name: "zone"}))
 	require.NoError(t, err)
 
 	assert.NoError(t, CheckRunInputs(vw.Workflow, map[string]interface{}{"targets": "all", "param_zone": "eu"}))
@@ -128,7 +134,7 @@ func TestCheckRunInputs_RefusesUndeclaredAndNonLiteralParameters(t *testing.T) {
 
 // A script step may read only declared inputs: never a variable another step sets.
 func TestCheckRunInputSteps_RefusesAnUndeclaredRunInput(t *testing.T) {
-	vw, err := BuildScriptRunWorkflow(runScript("1.0.0", script.ScriptParameter{Name: "zone"}))
+	vw, err := BuildScriptRunWorkflow(scriptRunTestOwner, runScript("1.0.0", script.ScriptParameter{Name: "zone"}))
 	require.NoError(t, err)
 	require.NoError(t, CheckRunInputSteps(vw.Workflow))
 
@@ -165,7 +171,7 @@ func TestRunID_IsAReservedInputName(t *testing.T) {
 // the called workflow's script steps (event data and earlier steps set variables);
 // other mappings, and mappings onto a workflow without run inputs, are allowed.
 func TestCheckMappedRunInputs(t *testing.T) {
-	vw, err := BuildScriptRunWorkflow(runScript("1.0.0", script.ScriptParameter{Name: "zone", Type: "string"}))
+	vw, err := BuildScriptRunWorkflow(scriptRunTestOwner, runScript("1.0.0", script.ScriptParameter{Name: "zone", Type: "string"}))
 	require.NoError(t, err)
 	err = CheckMappedRunInputs(vw.Workflow, map[string]string{"targets": "webhook_devices", "param_zone": "webhook_zone",
 		"param_other": "x", "note": "webhook_note"})
@@ -181,11 +187,13 @@ func TestCheckMappedRunInputs(t *testing.T) {
 }
 
 // TestComposition_MappedRunInputRefused: a workflow step whose parameter mappings would
-// set the called one-step workflow's targets from a variable fails before the called
-// workflow starts.
+// set the called workflow's targets (its script step reads run inputs) from a variable
+// fails before the called workflow starts. (A script's own one-step workflow is never
+// called at all: TestScriptRun_NeverComposedIntoAnotherWorkflow.)
 func TestComposition_MappedRunInputRefused(t *testing.T) {
-	vw, err := BuildScriptRunWorkflow(runScript("1.0.0"))
+	vw, err := BuildScriptRunWorkflow(scriptRunTestOwner, runScript("1.0.0"))
 	require.NoError(t, err)
+	vw.Name = "inventory-run"
 	engine := NewEngine(createTestFactory(), logging.NewNoopLogger(), nil, nil, nil, nil, nil)
 	engine.SetWorkflowResolver(func(_ context.Context, _, name string) (*VersionedWorkflow, error) {
 		if name != vw.Name {
@@ -200,4 +208,32 @@ func TestComposition_MappedRunInputRefused(t *testing.T) {
 	done := waitForTerminal(t, engine, execution.ID)
 	assert.Equal(t, StatusFailed, done.Status)
 	assert.Contains(t, done.Error, "targets: is a run input of the called workflow")
+}
+
+// scriptRunTestOwner is the tenant whose library holds the test script.
+const scriptRunTestOwner = "acme-corp"
+
+// The content hash binds the owner tenant and the script content: the same script
+// version in another tenant's library, or with other content under the same id and
+// version, builds another hash (StepConfigScriptApprovalHash).
+func TestBuildScriptRunWorkflow_HashBindsTheOwnerAndTheScriptContent(t *testing.T) {
+	hashOf := func(owner string, vs *script.VersionedScript) string {
+		t.Helper()
+		vw, err := BuildScriptRunWorkflow(owner, vs)
+		require.NoError(t, err)
+		assert.Equal(t, script.ScriptApprovalHash(owner, vs), vw.Steps[0].Config[StepConfigScriptApprovalHash])
+		h, err := CanonicalWorkflowHash(vw)
+		require.NoError(t, err)
+		return h
+	}
+	base := hashOf(scriptRunTestOwner, runScript("1.0.0"))
+	assert.Equal(t, base, hashOf(scriptRunTestOwner, runScript("1.0.0")))
+	assert.NotEqual(t, base, hashOf("acme-corp-client", runScript("1.0.0")), "another owner's library")
+
+	changed := runScript("1.0.0")
+	changed.Hash = "other-content-hash"
+	assert.NotEqual(t, base, hashOf(scriptRunTestOwner, changed), "other content under the same id and version")
+
+	_, err := BuildScriptRunWorkflow("", runScript("1.0.0"))
+	assert.Error(t, err, "a script-run workflow always names the library that holds the script")
 }

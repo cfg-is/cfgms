@@ -78,7 +78,7 @@ function install(state = 'published', create: () => Response = () => plain({ id:
     const url = String(input)
     const method = init?.method ?? 'GET'
     if (url.endsWith('/run-workflow')) {
-      return Promise.resolve(envelope({ state, workflow_id: WF_ID, workflow_version: '1.0.0', content_hash: 'h', may_publish: true }))
+      return Promise.resolve(envelope({ state, workflow_id: WF_ID, workflow_version: '1.0.0', content_hash: 'h' }))
     }
     if (url === '/api/v1/triggers' && method === 'POST') return Promise.resolve(create())
     if (url === '/api/v1/triggers') return Promise.resolve(plain({ triggers: listed, count: listed.length }))
@@ -120,8 +120,8 @@ describe('versionTriggerBody', () => {
 })
 
 describe('RunPanel — Schedule and On event', () => {
-  it('offers nothing until the one-step workflow is published', async () => {
-    install('saved')
+  it('offers nothing until the script version is published', async () => {
+    install('unpublished')
     renderPanel()
     await waitFor(() => expect(screen.getByTestId('run-workflow-state')).toBeInTheDocument())
     expect(screen.queryByTestId('script-schedule-btn')).not.toBeInTheDocument()

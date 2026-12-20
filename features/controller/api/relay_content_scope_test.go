@@ -118,6 +118,9 @@ func newStepScopeChain(t *testing.T) *stepScopeChain {
 		workflow.WithPublicationVerifier(func(ctx context.Context, vw *workflow.VersionedWorkflow) error {
 			return srv.VerifyWorkflowPublication(ctx, workflow.PublicationTenant(ctx), vw)
 		}),
+		workflow.WithScriptRunVerifier(func(ctx context.Context, vw *workflow.VersionedWorkflow) (*workflow.ScriptRunPublication, error) {
+			return srv.VerifyScriptRunWorkflow(ctx, workflow.PublicationTenant(ctx), vw)
+		}),
 		workflow.WithContentPermissionLookup(srv.WorkflowStepPermissions))
 	t.Cleanup(c.engine.Shutdown)
 	c.engine.SetRunOriginCheck(srv.RunOriginLive)

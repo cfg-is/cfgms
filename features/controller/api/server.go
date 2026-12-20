@@ -1890,7 +1890,8 @@ func (s *Server) SetWorkflowHandler(h *WorkflowHandler) {
 	if h.engine != nil {
 		h.engine.SetRunOriginCheck(s.RunOriginLive)
 	}
-	h.SetScriptRunContentCheck(s.checkScriptRunContent)
+	// Epic #6900: script-run-<id> is derived from the script library whenever it runs.
+	h.scriptRuns = s
 	// ADR-036 Amendment 3: the trigger manager checks and audits every set-up.
 	s.installTriggerSetup(h)
 	workflowRouter := s.apiRouter.PathPrefix("/workflows").Subrouter()

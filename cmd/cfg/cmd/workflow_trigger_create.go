@@ -44,8 +44,8 @@ automation grant's reach) is what lets the trigger start there.
 --workflow names the workflow; --input name=value (repeatable) stores a value the run gets.
 
 --script names a library script: the trigger runs the script version's published one-step workflow
-(script-run-<id>, version = the script version; publish it first with 'cfg script run-workflow
-publish'). --target is the device selector inside each run tenant (required) and each --param
+(script-run-<id>, version = the script version; a person must have published or approved the
+script version with a tap, else set-up is refused). --target is the device selector inside each run tenant (required) and each --param
 name=value is a literal parameter value. They are stored on the trigger and are the run inputs of
 every fire; an event's payload never sets them, nor the tenant.
 

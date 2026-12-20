@@ -224,15 +224,13 @@ describe('RunPanel — Run command mode', () => {
 const WF_ID = 'script-run-script-1'
 const EXEC_ID = 'exec_1'
 
-function runWorkflow(state: string, mayPublish = true, version = '1.0.0') {
-  return { state, workflow_id: WF_ID, workflow_version: version, content_hash: 'hash-1', may_publish: mayPublish }
+function runWorkflow(state: string, version = '1.0.0') {
+  return { state, workflow_id: WF_ID, workflow_version: version, content_hash: 'hash-1' }
 }
 
 interface ScriptRoutes {
   /** The run-workflow states GET answers, in order; the last repeats. */
   states?: Record<string, unknown>[]
-  /** What POST run-workflow (save) answers. */
-  saved?: Record<string, unknown>
   fleetTotal?: number
   /** The execute answer; default 202 with EXEC_ID. */
   execute?: (init: RequestInit | undefined) => Response
@@ -242,6 +240,8 @@ interface ScriptRoutes {
   jobs?: Record<string, unknown>[]
   scriptPerms?: Record<string, unknown>
   workflowPerms?: Record<string, unknown>
+  /** Libraries holding the script: a run-workflow read without ?origin= naming one is a 409. */
+  holders?: string[]
 }
 
 function plainJson(body: unknown, status = 200, headers: Record<string, string> = {}) {
@@ -259,12 +259,16 @@ function installScriptRoutes(r: ScriptRoutes = {}) {
   fetchMock.mockImplementation((input, init) => {
     const url = String(input)
     const method = init?.method ?? 'GET'
-    if (url.endsWith('/run-workflow')) {
-      if (method === 'POST') return Promise.resolve(jsonResponse(r.saved ?? runWorkflow('saved')))
+    if (url.includes('/run-workflow')) {
+      if (r.holders && !r.holders.includes(new URL(url, 'http://x').searchParams.get('origin') ?? '')) {
+        return Promise.resolve(
+          plainJson({ error: 'the name does not resolve to one library', code: 'WORKFLOW_NAME_AMBIGUOUS', holders: r.holders }, 409),
+        )
+      }
       return Promise.resolve(jsonResponse(states[Math.min(stateReads++, states.length - 1)]))
     }
     if (url.startsWith('/api/v1/stewards')) return Promise.resolve(makeFleetResponse(r.fleetTotal ?? 2))
-    if (url.endsWith('/execute')) {
+    if (/\/execute(\?|$)/.test(url)) {
       if (r.execute) return Promise.resolve(r.execute(init))
       return Promise.resolve(plainJson({ execution_id: EXEC_ID, workflow_name: WF_ID, status: 'running' }, 202))
     }
@@ -312,7 +316,7 @@ async function resolveAndConfirm(selector = 'tag:prod') {
 }
 
 function executeCalls() {
-  return fetchMock.mock.calls.filter((c) => String(c[0]).endsWith('/execute'))
+  return fetchMock.mock.calls.filter((c) => /\/execute(\?|$)/.test(String(c[0])))
 }
 
 describe('RunPanel — the run workflow state', () => {
@@ -328,141 +332,29 @@ describe('RunPanel — the run workflow state', () => {
     expect(screen.queryByTestId('run-workflow-publish-btn')).not.toBeInTheDocument()
   })
 
-  for (const state of ['missing', 'saved', 'stale']) {
-    it(`a ${state} workflow cannot be run and offers Publish to a person who may publish`, async () => {
-      installScriptRoutes({ states: [runWorkflow(state)] })
-      renderRunPanel()
-      await waitFor(() => expect(screen.getByTestId('run-workflow-publish-btn')).toBeInTheDocument())
-      fireEvent.change(screen.getByRole('textbox', { name: /target selector/i }), {
-        target: { value: 'tag:prod' },
-      })
-      fireEvent.click(screen.getByTestId('resolve-btn'))
-      await waitFor(() => expect(screen.getByTestId('run-target-count')).toBeInTheDocument())
-      expect(screen.getByTestId('run-btn')).toBeDisabled()
-    })
-  }
-
-  it('a person who may not publish is told who must', async () => {
-    installScriptRoutes({ states: [runWorkflow('saved', false)] })
+  it('an unpublished version says so, offers no publish and cannot be run', async () => {
+    installScriptRoutes({ states: [runWorkflow('unpublished')] })
     renderRunPanel()
-    await waitFor(() => expect(screen.getByTestId('run-workflow-no-publish')).toBeInTheDocument())
-    expect(screen.queryByTestId('run-workflow-publish-btn')).not.toBeInTheDocument()
-  })
-
-  it('a foreign name offers nothing', async () => {
-    installScriptRoutes({ states: [runWorkflow('foreign')] })
-    renderRunPanel()
-    await waitFor(() => expect(screen.getByTestId('run-workflow-state')).toHaveTextContent('ancestor tenant'))
-    expect(screen.queryByTestId('run-workflow-publish-btn')).not.toBeInTheDocument()
-    expect(screen.queryByTestId('run-workflow-no-publish')).not.toBeInTheDocument()
-  })
-
-  it('refuses an answer about another workflow version', async () => {
-    installScriptRoutes({ states: [runWorkflow('published', true, '9.9.9')] })
-    renderRunPanel()
-    await waitFor(() => expect(screen.getByTestId('run-workflow-error')).toHaveTextContent('another workflow version'))
-    expect(screen.queryByTestId('run-workflow-state')).not.toBeInTheDocument()
-  })
-})
-
-describe('RunPanel — Publish (each step its own tap)', () => {
-  const PUBLISH_BEGIN = {
-    assertion: { publicKey: { challenge: 'Y2hhbGxlbmdl', rpId: 'localhost', userVerification: 'required' } },
-    name: WF_ID,
-    version: '1.0.0',
-    content_hash: 'hash-1',
-  }
-  const PUBLISH_FINISH = {
-    name: WF_ID,
-    version: '1.0.0',
-    content_hash: 'hash-1',
-    signer_account_id: 'acct-1',
-    signed_at: '2026-12-01T00:00:00Z',
-  }
-
-  function withPublish(begin: Record<string, unknown> = PUBLISH_BEGIN) {
-    const inner = fetchMock.getMockImplementation()!
-    fetchMock.mockImplementation((input, init) => {
-      const url = String(input)
-      if (url.endsWith('/publish/begin')) return Promise.resolve(jsonResponse(begin))
-      if (url.endsWith('/publish/finish')) return Promise.resolve(jsonResponse(PUBLISH_FINISH))
-      return inner(input, init)
-    })
-  }
-
-  it('saves a missing workflow, publishes it with a passkey and sets the list the script needs', async () => {
-    const get = vi.fn().mockResolvedValue(makeAssertion())
-    vi.stubGlobal('navigator', { credentials: { get } })
-    installScriptRoutes({
-      states: [runWorkflow('missing'), runWorkflow('missing'), runWorkflow('published')],
-      scriptPerms: { script_id: 'script-1', version: '1.0.0', state: 'edited', items: ['steward:read-dna'], basic_set: [], effective: ['steward:read-dna'], revision: 2, approval_hash: 'sa' },
-      workflowPerms: { workflow_id: WF_ID, version: '1.0.0', state: 'received', items: [], basic_set: [], effective: [], revision: 0, approval_hash: 'wa', content_hash: 'hash-1' },
-    })
-    withPublish()
-    renderRunPanel()
-    await waitFor(() => expect(screen.getByTestId('run-workflow-publish-btn')).toBeInTheDocument())
-    fireEvent.click(screen.getByTestId('run-workflow-publish-btn'))
-
     await waitFor(() =>
-      expect(screen.getByTestId('run-workflow-state')).toHaveTextContent('published — ready to run'),
+      expect(screen.getByTestId('run-workflow-state')).toHaveTextContent(
+        'has not been published or approved by a person with a tap',
+      ),
     )
-    const order = fetchMock.mock.calls.map((c) => `${c[1]?.method ?? 'GET'} ${String(c[0])}`)
-    const save = order.indexOf('POST /api/v1/scripts/script-1/versions/1.0.0/run-workflow')
-    const begin = order.indexOf(`POST /api/v1/workflows/${WF_ID}/versions/1.0.0/publish/begin`)
-    const finish = order.indexOf(`POST /api/v1/workflows/${WF_ID}/versions/1.0.0/publish/finish`)
-    const put = order.indexOf(`PUT /api/v1/workflows/${WF_ID}/versions/1.0.0/permissions`)
-    expect(save).toBeGreaterThan(0)
-    expect(begin).toBeGreaterThan(save)
-    expect(finish).toBeGreaterThan(begin)
-    expect(put).toBeGreaterThan(finish)
-    expect(get).toHaveBeenCalledTimes(1)
-    const putCall = callsTo(`/workflows/${WF_ID}/versions/1.0.0/permissions`).find((c) => c[1]?.method === 'PUT')
-    expect(JSON.parse(String(putCall?.[1]?.body))).toEqual({
-      items: ['steward:read-dna'],
-      approval_hash: 'wa',
-      revision: 0,
+    expect(screen.queryByTestId('run-workflow-publish-btn')).not.toBeInTheDocument()
+    fireEvent.change(screen.getByRole('textbox', { name: /target selector/i }), {
+      target: { value: 'tag:prod' },
     })
+    fireEvent.click(screen.getByTestId('resolve-btn'))
+    await waitFor(() => expect(screen.getByTestId('run-target-count')).toBeInTheDocument())
+    expect(screen.getByTestId('run-btn')).toBeDisabled()
     expect(executeCalls()).toHaveLength(0)
   })
 
-  it('a script within the basic set needs no list', async () => {
-    vi.stubGlobal('navigator', { credentials: { get: vi.fn().mockResolvedValue(makeAssertion()) } })
-    installScriptRoutes({ states: [runWorkflow('saved'), runWorkflow('saved'), runWorkflow('published')] })
-    withPublish()
+  it('refuses an answer about another workflow version', async () => {
+    installScriptRoutes({ states: [runWorkflow('published', '9.9.9')] })
     renderRunPanel()
-    await waitFor(() => expect(screen.getByTestId('run-workflow-publish-btn')).toBeInTheDocument())
-    fireEvent.click(screen.getByTestId('run-workflow-publish-btn'))
-    await waitFor(() => expect(screen.getByTestId('run-workflow-state')).toHaveTextContent('ready to run'))
-    expect(callsTo(`/workflows/${WF_ID}/versions/1.0.0/permissions`)).toHaveLength(0)
-    expect(callsTo('/run-workflow').filter((c) => c[1]?.method === 'POST')).toHaveLength(0)
-  })
-
-  it('never prompts for other content than the state named', async () => {
-    const get = vi.fn().mockResolvedValue(makeAssertion())
-    vi.stubGlobal('navigator', { credentials: { get } })
-    installScriptRoutes({ states: [runWorkflow('saved')] })
-    withPublish({ ...PUBLISH_BEGIN, content_hash: 'other' })
-    renderRunPanel()
-    await waitFor(() => expect(screen.getByTestId('run-workflow-publish-btn')).toBeInTheDocument())
-    fireEvent.click(screen.getByTestId('run-workflow-publish-btn'))
-    await waitFor(() =>
-      expect(screen.getByTestId('run-workflow-publish-error')).toHaveTextContent('nothing was published'),
-    )
-    expect(get).not.toHaveBeenCalled()
-    expect(callsTo('/publish/finish')).toHaveLength(0)
-  })
-
-  it('a dismissed passkey prompt publishes nothing', async () => {
-    vi.stubGlobal('navigator', { credentials: { get: vi.fn().mockRejectedValue(new DOMException('x', 'NotAllowedError')) } })
-    installScriptRoutes({ states: [runWorkflow('saved')] })
-    withPublish()
-    renderRunPanel()
-    await waitFor(() => expect(screen.getByTestId('run-workflow-publish-btn')).toBeInTheDocument())
-    fireEvent.click(screen.getByTestId('run-workflow-publish-btn'))
-    await waitFor(() =>
-      expect(screen.getByTestId('run-workflow-publish-error')).toHaveTextContent('Passkey prompt cancelled'),
-    )
-    expect(callsTo('/publish/finish')).toHaveLength(0)
+    await waitFor(() => expect(screen.getByTestId('run-workflow-error')).toHaveTextContent('another workflow version'))
+    expect(screen.queryByTestId('run-workflow-state')).not.toBeInTheDocument()
   })
 })
 
@@ -516,6 +408,7 @@ describe('RunPanel — Run now [REQUIRED]', () => {
     expect(JSON.parse(String(calls[0]![1]!.body))).toEqual({
       variables: {},
       version: '1.0.0',
+      content_hash: 'hash-1',
       inputs: { targets: 'id:steward-1', param_timeout: '30', param_env: 'production' },
     })
     expect(callsTo('/api/v1/runs/script')).toHaveLength(0)
@@ -607,6 +500,33 @@ describe('RunPanel — Run now [REQUIRED]', () => {
     })
     fireEvent.change(screen.getByTestId('command-content'), { target: { value: 'uptime' } })
     expect(screen.getByTestId('run-command-btn')).toBeEnabled()
+  })
+})
+
+describe('RunPanel — a script held by two libraries', () => {
+  it('shows the holders, reads and runs with the library picked as ?origin=', async () => {
+    installScriptRoutes({ holders: ['acme-corp', 'msp-a'] })
+    renderRunPanel()
+
+    const pick = await screen.findByTestId('run-origin')
+    expect(within(pick).getAllByRole('option').map((o) => o.textContent)).toEqual([
+      'Pick the library that holds the script',
+      'acme-corp',
+      'msp-a',
+    ])
+    expect(screen.getByTestId('run-workflow-error')).toHaveTextContent('More than one library')
+    expect(screen.queryByTestId('run-workflow-state')).not.toBeInTheDocument()
+
+    fireEvent.change(pick, { target: { value: 'msp-a' } })
+    await waitFor(() => expect(screen.getByTestId('run-workflow-state')).toBeInTheDocument())
+    expect(callsTo('/api/v1/scripts/script-1/versions/1.0.0/run-workflow?origin=msp-a')).toHaveLength(1)
+    expect(screen.getByTestId('run-origin')).toBeInTheDocument()
+
+    await resolveAndConfirm('tag:prod')
+    fireEvent.click(screen.getByTestId('run-confirm-btn'))
+    await screen.findByTestId('run-detail')
+    expect(executeCalls()).toHaveLength(1)
+    expect(executeCalls()[0]![0]).toBe(`/api/v1/workflows/${WF_ID}/execute?origin=msp-a`)
   })
 })
 

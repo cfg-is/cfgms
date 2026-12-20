@@ -727,6 +727,8 @@ Publishes a version; the script id is the path `{id}`. When `metadata.id` is pre
 
 **Publishing approves nothing.** Whether a published version may run under an automation grant is decided as before by the content-approval evaluator and the library mode (`signed`, `approve` or `comment`); see [Automation Grants and Approvals](#automation-grants-and-approvals). Pre-approval is a separate action. The response carries `approval_hash`, the hash a later approval names. In `comment` library mode a version whose content carries the pre-approval header declaration is pre-approved by the declaration alone, so publishing it makes it runnable under a grant ([residual risk (c)](../security/automation-grants.md#c-comment-mode-makes-repository-write-access-equal-to-system-execution-through-automation)).
 
+**Publishing records the publisher.** A publish by a person (an account-bound session; an admin certificate has no account) also writes a publication record naming the person, the tenant, the script id, the version and its approval hash, after the `script.publish` event and the version store; an identical re-publish (`200`, `"created": false`) writes it again and names the latest publisher. The record is what lets a person [run the version now](#run-now-of-a-library-script) while the publisher still exists, is enabled and holds `script:publish` in the tenant. If the record cannot be written the response is `500` `PUBLISH_INCOMPLETE` and the version, which is stored, does not run now until it is published again. Without the store that keeps the record the routes answer `503` `SERVICE_UNAVAILABLE` and nothing is stored. Only the controller writes the record; git sync never does, so a version received by sync does not run now until a person publishes or approves it with a tap.
+
 **Audit.** A new version stores the high-severity audit event `script.publish` (result `success`, details `id`, `version`, `content_hash`, `signed`, `actor`) in the audit store before anything is stored. If the event cannot be stored the response is `500` `AUDIT_UNAVAILABLE` and nothing is stored. A follow-up `script.publish` event, written after that first event, always carries the detail `outcome`:
 
 - Result `failure` with `outcome` set to the response status: this request stored nothing (the version write failed and the controller found nothing stored, or another node stored a different version under the same number first and the response is `409`).
@@ -914,32 +916,31 @@ A run of a library script is started by the script step of a workflow execution 
 
 ### Run now of a library script
 
-Running a library script now is a trigger of a published one-step workflow. The workflow is content: one workflow per library script, named `script-run-<script id>`, with one version per script version, numbered as the script version. Its one `script` step pins that script version and reads the run inputs: `targets` (a device selector, required) and `param_<name>` for each parameter the script version declares. The targets and parameter values are run inputs, never content. The run tenant is the tenant the run acts in (the caller's, or the one it names with `?tenant=`), never an input.
+Running a library script now is one act with one tap: [`POST /api/v1/workflows/script-run-<id>/execute`](#post-apiv1workflowsidexecute) (`workflow:execute`: a person takes its tap; a scoped API key that holds `workflow:execute` runs it with no tap, as it runs any workflow, and its run is never operator-origin) with the body `{"version": "<script version>", "inputs": {"targets": "...", "param_<name>": "..."}}`. The caller needs no `workflow:write` or `workflow:publish`. `script-run-<id>` names the one-step workflow of the library script `<id>`, numbered as the script version: its one `script` step pins that script version and reads the run inputs `targets` (a device selector, required) and `param_<name>` for each parameter the script version declares. The targets and parameter values are run inputs, never content. The run tenant is the tenant the run acts in (the caller's, or the one it names with `?tenant=`), never an input.
 
-1. Read the state with `GET /api/v1/scripts/{id}/versions/{version}/run-workflow`.
-2. Save the workflow version with `POST` on the same path (a tap).
-3. A person who may publish publishes it with the [publish ceremony](#post-apiv1workflowsidversionsversionpublishbegin) (a passkey tap). The Publication binds the script version and its approval hash.
-4. Set its [permission list](#put-apiv1workflowsidversionsversionpermissions) (a tap, checked against the person setting it).
-5. Run it with [`POST /api/v1/workflows/script-run-<id>/execute`](#post-apiv1workflowsidexecute) and the body `{"version": "<version>", "inputs": {"targets": "...", "param_<name>": "..."}}` (a tap). Each step is a separate act with its own tap.
-6. Poll `GET /api/v1/workflows/script-run-<id>/executions/{exec_id}` until its `variables.run_id` is set (the step's output `run_id` carries it too), then read the run with [`GET /api/v1/runs/{run_id}`](#get-apiv1runsrun_id-and-get-apiv1runsrun_idjobs) and its jobs, and cancel it with `DELETE /api/v1/runs/{run_id}`.
+The one-step workflow is never saved or published: the controller builds it from the script version each time it resolves `script-run-<id>`, reading the script from the run tenant's library or, for an inherited script, from the ancestor library that holds it. That library is found as a workflow name's holder is ([name resolution](#workflow-engine)): every tenant of the run tenant's library chain whose own library holds `<id>` is a holder, and `?origin=<tenant>` names the one meant. Without `origin`, more than one holder answers `409` `WORKFLOW_NAME_AMBIGUOUS` with the holders, nearest first, and so does, in a targeted request (`?tenant=`), a single holder that is the target or a tenant between the target and the caller; the controller never picks one silently. The one-step workflow's content hash binds the holder tenant and the script content: its step carries the script version's approval hash (`script_approval_hash`), so the hash changes when another library comes to hold the id or the content changes. It runs only while a person published the script version with a tap: either the person who published it (`POST /api/v1/scripts` or `POST /api/v1/scripts/{id}/versions`, `script:publish` with a tap) still exists, is enabled and holds `script:publish` in the tenant whose library holds the script, or a person approved that version with a tap (`POST /api/v1/automation/approvals/scripts`, see [Automation Grants and Approvals](#automation-grants-and-approvals)) and still holds `content-approval:approve` there. Both are bound to the version's approval hash: a version changed under the same id and version does not run. A version that reached the library another way, such as by git sync, does not run now until a person publishes or approves it with a tap. Every start checks this again.
 
-`cfg script run-workflow publish` does steps 1 to 4, and `cfg steward run-script` steps 1, 5 and 6; the web script run panel does both (see [Running a library script now](../administration/workflows.md#running-a-library-script-now)).
+1. Optionally read the state with `GET /api/v1/scripts/{id}/versions/{version}/run-workflow`.
+2. Run it with `POST /api/v1/workflows/script-run-<id>/execute` (a tap). `version` is required and is the exact script version; it need not be the latest. Send the `content_hash` the read answered, so the run starts only on the content that was shown (`409` `CONTENT_HASH_MISMATCH` otherwise).
+3. Poll `GET /api/v1/workflows/script-run-<id>/executions/{exec_id}` until its `variables.run_id` is set (the step's output `run_id` carries it too), then read the run with [`GET /api/v1/runs/{run_id}`](#get-apiv1runsrun_id-and-get-apiv1runsrun_idjobs) and its jobs, and cancel it with `DELETE /api/v1/runs/{run_id}`.
 
-**On a schedule or on an event.** (No inbound route delivers events to an event trigger yet; only a schedule fires on its own.) A [trigger](#workflow-triggers) of `script-run-<id>` pinning the script version, with the run inputs as its `variables` (`{"targets": "...", "param_<name>": "..."}`), runs the script version at each fire with exactly those inputs; set-up refuses inputs the version does not take (`400` `inputs_invalid`), and no event datum sets a run input or the tenant. `cfg workflow trigger create --script` and Schedule / On event in the web script run panel set one up (see [On a schedule or on an event](../administration/workflows.md#on-a-schedule-or-on-an-event)).
+**Execute answers for `script-run-<id>`.** `400` `INVALID_VERSION` when `version` is missing or not one exact version; `404` `VERSION_NOT_FOUND` when the run tenant's library chain holds no such script version; `422` `SCRIPT_NOT_RUNNABLE` when a parameter name cannot name a run input; `409` `VERSION_NOT_PUBLISHED` when no person published or approved that version with a tap (also when the engine finds it so at start); `409` `WORKFLOW_NAME_AMBIGUOUS` with `holders` when more than one library holds the script (name one with `?origin=`); `409` `CONTENT_HASH_MISMATCH` when the request's `content_hash` is not the hash the script version builds now; `503` when it cannot be decided. Nothing starts on a refusal.
+
+**On a schedule or on an event.** (No inbound route delivers events to an event trigger yet; only a schedule fires on its own.) A [trigger](#workflow-triggers) of `script-run-<id>` pinning the script version, with the run inputs as its `variables` (`{"targets": "...", "param_<name>": "..."}`), runs the script version at each fire with exactly those inputs; set-up resolves the script from the trigger's tenant without `origin` (a grant-authority trigger's approval for automation is checked against the library that holds it) and refuses a version no person published with a tap (`403` `version_not_published`), a script more than one library holds (`version_not_found`) and inputs the version does not take (`400` `inputs_invalid`). A fire is refused when the script no longer resolves to one library (`version_not_found`), and when the content it builds now (its holder tenant or its content) is not the pinned content or no person's tapped publish holds (`version_not_verified`). No event datum sets a run input or the tenant. `cfg workflow trigger create --script` and Schedule / On event in the web script run panel set one up (see [On a schedule or on an event](../administration/workflows.md#on-a-schedule-or-on-an-event)).
 
 The step reads `targets` and the `param_<name>` values only from the run inputs admitted at start (a snapshot the execution keeps, also across an approval resume), never from the run's variables, which a step before it could set. A script step may read only inputs the workflow declares: a save (`POST`/`PUT /api/v1/workflows`) or start of a workflow whose script step names anything else in `target_input` or `parameter_inputs` is refused with `400` and `fields`.
 
-The name prefix `script-run-` is reserved: `POST` and `PUT /api/v1/workflows` save a version under it only when its content is exactly the one-step workflow the named script version builds in the tenant (same content hash); anything else, such as more steps or another script, is refused with `409` `SCRIPT_RUN_WORKFLOW_RESERVED`. `run_id` is reserved too: `POST /api/v1/workflows/{id}/execute` refuses, for every workflow, an input or variable named `run_id` with `400` and `fields`, and no input may be declared with that name, so the execution's `run_id` is always the one its run step set. Only a run step sets it.
+The name prefix `script-run-` is reserved: `POST` and `PUT /api/v1/workflows` and the publish ceremony refuse any workflow under it, whatever its content, with `409` `SCRIPT_RUN_WORKFLOW_RESERVED`, and a stored `script-run-` version (for example one received by sync) is never read: `GET /api/v1/workflows/{id}` and the version permission routes answer `404` for it, fan-out and share refuse the name with `409` `SCRIPT_RUN_WORKFLOW_RESERVED`, and a `workflow`, composite or error-workflow step that names a `script-run-` workflow fails. `run_id` is reserved too: `POST /api/v1/workflows/{id}/execute` refuses, for every workflow, an input or variable named `run_id` with `400` and `fields`, and no input may be declared with that name, so the execution's `run_id` is always the one its run step set. Only a run step sets it.
 
-The step creates one run record and one job per targeted device. Every queued command is pinned to the script version and to the workflow version whose list bounds its relay scope: (script version list ∩ workflow version list) ∪ the script basic set, decided at each dispatch. A person's run now of a script's `script-run-<id>` workflow is operator-origin (a locked-down steward accepts its command, without a controller-resolved environment and with no API answers); a schedule, event, grant, API key or any other workflow run is not. Parameters with no input value are filled per device: the admin DNA binding, then the parameter's `dna_path`, then its default. A supplied value wins over all three, an empty string included: send no `param_<name>` to let a DNA binding fill it.
+The step creates one run record and one job per targeted device. Every queued command is pinned to the script version and to the one-step workflow version; the relay scope of a run now is the script version list ∪ the script basic set (no workflow list is involved), decided at each dispatch. A person's run now of a script's `script-run-<id>` workflow is operator-origin (a locked-down steward accepts its command, without a controller-resolved environment and with no API answers); a schedule, event, grant, API key or any other workflow run is not. Parameters with no input value are filled per device: the admin DNA binding, then the parameter's `dna_path`, then its default. A supplied value wins over all three, an empty string included: send no `param_<name>` to let a DNA binding fill it.
 
 **Refusals.** A `param_<name>` input the script version does not declare, and a `targets` or parameter value that is not a literal string (it holds `{{` or `${`), refuse the start with `400` and `fields`; nothing starts. A `targets` selector that names a tenant (`<tenant>/...`), does not parse, matches no device of the run tenant, or names with `id:` a device the run tenant's matches do not hold (a device of another tenant, or an unknown one) fails the execution before anything is created or queued; a device of another tenant is never targeted.
 
-**Mixed versions.** During a rolling upgrade, a controller node that predates this step does not know `target_input`: it runs the step with no devices or device filter and fails it with nothing queued and no run created. Start such runs once every node runs the new version. A version that is not published, not the latest or not present is refused by the `version` check of execute. A script version changed after publication (its approval hash differs from the one the Publication binds) is `stale`: its step fails and nothing is queued until the workflow version is saved and published again.
+**Mixed versions.** During a rolling upgrade, a controller node that predates this step does not know `target_input`: it runs the step with no devices or device filter and fails it with nothing queued and no run created. Start such runs once every node runs the new version.
 
 #### GET /api/v1/scripts/{id}/versions/{version}/run-workflow
 
-**Required permission:** `workflow:read` and `script:admin` (the permission of the script library reads, `GET /api/v1/scripts/{id}`), each at its own assurance; no tap. The tenant is resolved as on the workflow read routes (`?tenant=` for a tenant-scoped caller's descendant, the ADR-025 crossing for a root caller). The script version is read from that tenant's library.
+**Required permission:** `workflow:read` and `script:admin` (the permission of the script library reads, `GET /api/v1/scripts/{id}`), each at its own assurance; no tap. The tenant is resolved as on the workflow read routes (`?tenant=` for a tenant-scoped caller's descendant, the ADR-025 crossing for a root caller). The script version is read from that tenant's library chain (an inherited script included), from the library found as for execute (`?origin=` names it; see [Run now of a library script](#run-now-of-a-library-script)).
 
 `200 OK`:
 
@@ -949,36 +950,20 @@ The step creates one run record and one job per targeted device. Every queued co
     "state": "published",
     "workflow_id": "script-run-patch-probe",
     "workflow_version": "1.0.0",
-    "content_hash": "<canonical hash of the version built from the script version now>",
-    "may_publish": true
+    "content_hash": "<canonical hash of the one-step workflow the script version builds>"
   }
 }
 ```
 
-`state` is one of:
-
-| State | Meaning |
-|-------|---------|
-| `missing` | No version of the one-step workflow is saved for this script version |
-| `saved` | Saved with the content built now; not published, or its Publication no longer verifies |
-| `published` | Saved, published, and the Publication binds the script version as it is now |
-| `stale` | Saved, but its content differs from what the script version builds now, or the Publication binds an earlier state of the script version |
-| `foreign` | The workflow name is held by an ancestor tenant; the ancestor is not named |
-
-`may_publish` is whether the caller's account may publish in the tenant now (`workflow:publish` in the tenant, as the Publication verifies it).
+`state` is `published` when the script version runs now (a person published or approved it with a tap and still may) and `unpublished` otherwise. `content_hash` binds the holder tenant and the script content; send it with the execute request. Nothing is saved or published by this route, and there is no other route under this path.
 
 | Status | Code | Meaning |
 |--------|------|---------|
 | 400 | `INVALID_SCRIPT_VERSION` | `{version}` is not one exact version |
-| 404 | `SCRIPT_NOT_FOUND` | The script version is not in the tenant library |
+| 404 | `SCRIPT_NOT_FOUND` | The script version is not in the tenant's library chain |
+| 409 | `WORKFLOW_NAME_AMBIGUOUS` | More than one library holds the script (`holders`, nearest first); name one with `?origin=` |
 | 422 | `SCRIPT_NOT_RUNNABLE` | A parameter name cannot name a run input (`param_<name>` must match `^[A-Za-z_][A-Za-z0-9_]*$`) |
 | 503 | `WORKFLOW_UNAVAILABLE` / `SERVICE_UNAVAILABLE` | No workflow engine, or the library could not be read |
-
-#### POST /api/v1/scripts/{id}/versions/{version}/run-workflow
-
-**Required permission:** `workflow:write`, strong assurance with a presence tap (`permission="workflow:write"` in the challenge); a scoped API key needs no tap.
-
-Saves the one-step workflow version built from the script version in the caller's own tenant and answers the state as `GET` does. A version already saved with the same content is kept as it is, its Publication included; a `missing` or `stale` one is written and must be published again. Saving never publishes. `409` `RUN_WORKFLOW_FOREIGN` when an ancestor holds the name; `403` `FORBIDDEN` for a tenant-scoped caller that names a descendant with `?tenant=` (the workflow is saved in the caller's own tenant only). The other answers are those of `GET`.
 
 ### Batch Jobs
 
@@ -3267,7 +3252,8 @@ Each run is audited as `workflow.run` under the run tenant when it starts, namin
 {
   "variables": { "target_group": "staging" },
   "inputs": { "environment": "prod" },
-  "version": "1.2.0"
+  "version": "1.2.0",
+  "content_hash": "<canonical content hash the client read>"
 }
 ```
 
@@ -3281,9 +3267,14 @@ Publication: `400` `INVALID_VERSION` for a value that is not a semantic version,
 `VERSION_NOT_FOUND` when the owner holds no such version, `409` `VERSION_NOT_LATEST` when
 a later version is the one the name resolves to, and `409` `VERSION_NOT_PUBLISHED` when it
 carries no Publication. Nothing starts on a refusal. The engine still verifies the
-Publication at start. A client that runs a library script now (see
-[Run now of a library script](#run-now-of-a-library-script)) sends the version it read from
-the run-workflow state.
+Publication at start. For a `script-run-<id>` name, `version` is required and names the
+exact script version, which need not be the latest; it runs only while a person published
+it with a tap (see [Run now of a library script](#run-now-of-a-library-script)), and no
+stored workflow version is read.
+
+`content_hash` (optional) is the canonical content hash the client read. When it is set
+the run starts only if the version the name resolution picks has that hash, else `409`
+`CONTENT_HASH_MISMATCH` and nothing starts.
 
 **Response:** `202 Accepted`
 
@@ -3568,7 +3559,7 @@ Before any step of a run starts, the engine walks every step, nested steps, `try
 | Step kinds | Runs when |
 |---|---|
 | `sequential`, `parallel`, `conditional`, `delay`, `for`, `while`, `foreach`, `switch`, `try`, `break`, `continue`, `barrier`, `semaphore`, `lock`, `waitgroup`, `fanout`, `fanin`, `transform` (control flow) | always |
-| `script` | always; its relay serves (script version items ∩ workflow version items) ∪ the script basic set, read when its command is dispatched |
+| `script` | always; its relay serves (script version items ∩ workflow version items) ∪ the script basic set (for run now of a script, `script-run-<id>`: script version items ∪ the script basic set), read when its command is dispatched |
 | `set_ha_role` | `steward:write-config` is on the list |
 | `move_resource_to_cluster` | `steward:write-config` (the device half) and `cluster:write-policy` (the cluster-policies write) are on the list |
 | `workflow`, `composite`, `error_workflow` (and a workflow-level `error_workflows` entry) | `workflow:execute` is on the list; the child workflow runs under its own version's list |

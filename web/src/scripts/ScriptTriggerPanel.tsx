@@ -3,8 +3,9 @@
 
 /*
  * Schedule and On event for a library script (Epic #6900). A schedule or an event
- * trigger of a script runs the script version's published one-step workflow
- * (script-run-<id> at the script version). It is set up through the existing trigger
+ * trigger of a script runs the script version's one-step workflow
+ * (script-run-<id> at the script version; the script version must be one a person
+ * published or approved with a tap). It is set up through the existing trigger
  * create (POST /api/v1/triggers, one tap, the set-up check pins the published
  * content) with the targets and parameter values the run panel collected, stored as
  * the trigger's variables: the run inputs of every fire. An event's payload never

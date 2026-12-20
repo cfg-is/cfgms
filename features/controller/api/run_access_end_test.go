@@ -591,22 +591,21 @@ func TestRunAccessEnds_SetWorkflowHandlerWiresTheStepCheck(t *testing.T) {
 	assert.Empty(t, firedSteps(exec))
 }
 
-// TestRunAccessEnds_RunNowOfAScriptRevoked: a person's run now of a published one-step
-// script-run workflow records the person as the origin of every command its script
-// step queues (StartScriptStep). Once the person is disabled, the command already
-// running on one steward is refused on the relay (its grant ends) and the command
-// still queued for the other steward is cancelled and never sent.
+// TestRunAccessEnds_RunNowOfAScriptRevoked: a person's run now of a published script
+// version (its one-step script-run workflow) records the person as the origin of
+// every command its script step queues (StartScriptStep). Once the person is disabled,
+// the command already running on one steward is refused on the relay (its grant ends)
+// and the command still queued for the other steward is cancelled and never sent.
 func TestRunAccessEnds_RunNowOfAScriptRevoked(t *testing.T) {
 	ciReportOnFailure(t)
 	f := newRunWorkflowFixture(t)
-	f.published(t)
 	vs, err := f.f.library.GetForTenant(publishTenant, rwScriptID, "1.0.0")
 	require.NoError(t, err)
 	setScriptPerms(t, f.cs, publishTenant, vs, "steward:list")
 
-	exec := f.finished(t, f.execute(t, f.person, "1.0.0", rwInputs("all")))
+	exec := f.finished(t, f.execute(t, f.tech, "1.0.0", rwInputs("all")))
 	require.Equal(t, workflow.StatusCompleted, exec.GetStatus(), exec.GetError())
-	want := business.RunOrigin{Kind: business.RunOriginPerson, ID: f.person.ID}
+	want := business.RunOrigin{Kind: business.RunOriginPerson, ID: f.tech.ID}
 	entries := map[string]string{}
 	for device := range rwDevices {
 		queued := f.queue.PeekForDevice(device)
@@ -630,7 +629,11 @@ func TestRunAccessEnds_RunNowOfAScriptRevoked(t *testing.T) {
 	assert.Equal(t, want, g.Origin, "the relay grant carries the origin")
 	require.Equal(t, http.StatusOK, f.relay.call(t, running, entries[running], http.MethodGet, "/api/v1/stewards", "").status)
 
-	f.f.mutateAccount(t, func(a *account) { a.Disabled = true })
+	tech, err := f.srv.getAccount(context.Background(), "chain-runner")
+	require.NoError(t, err)
+	tech.Disabled = true
+	require.NoError(t, f.srv.persistAccount(context.Background(), tech, "test-mutator"))
+	f.srv.cacheAccount(tech)
 
 	assert.Equal(t, http.StatusForbidden, f.relay.call(t, running, entries[running], http.MethodGet, "/api/v1/stewards", "").status,
 		"the running command's relay is refused once the person is disabled")

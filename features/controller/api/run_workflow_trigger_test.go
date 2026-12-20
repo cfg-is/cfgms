@@ -16,7 +16,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/cfgis/cfgms/features/modules/stdlib/script"
-	"github.com/cfgis/cfgms/features/tenant"
 	"github.com/cfgis/cfgms/features/workflow"
 	"github.com/cfgis/cfgms/features/workflow/trigger"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
@@ -24,11 +23,13 @@ import (
 )
 
 // A schedule or an event trigger of a script's one-step workflow (Epic #6900). The
-// trigger is set up through the real create route and set-up check; it pins the
-// published script-run-<id> version and stores the run inputs (targets and
-// param_<name>) as its variables. A fire starts the version through the real Firer,
-// fire-time check, engine, script step, run manager and queue: one entry per targeted
-// device, with the stored parameter values. The event data never sets a run input.
+// trigger is set up through the real create route and set-up check; it pins
+// script-run-<id> at the script version (the content hash the published script version
+// builds) and stores the run inputs (targets and param_<name>) as its variables. A
+// fire derives the workflow from the library again and starts it through the real
+// Firer, fire-time check, engine, script step, run manager and queue: one entry per
+// targeted device, with the stored parameter values. The event data never sets a run
+// input. Nothing is ever stored as a workflow version.
 
 // rwTriggers is the run-workflow fixture with a trigger manager that fires through the
 // real fire path and the real trigger routes.
@@ -41,13 +42,8 @@ type rwTriggers struct {
 
 func newRWTriggers(t *testing.T) *rwTriggers {
 	t.Helper()
+	// The fixture builds the tenant tree the set-up and fire-time checks read.
 	f := newRunWorkflowFixture(t)
-	// The set-up and fire-time checks read the tenant tree.
-	ctx := context.Background()
-	require.NoError(t, ensureTestRootTenant(ctx, f.srv.tenantManager))
-	if _, err := f.srv.tenantManager.CreateTenant(ctx, &tenant.TenantRequest{ID: publishTenant, ParentID: testRootTenantID}); err != nil {
-		require.ErrorIs(t, err, tenant.ErrTenantExists)
-	}
 	firer := &trigger.Firer{Authorizer: f.srv, Engine: f.engine, Auditor: f.srv,
 		Fanouts: workflow.NewRunFanoutStore(f.cs, nil)}
 	mgr := trigger.NewControllerTriggerManager(nil, firerTrigger{f: firer})
@@ -127,17 +123,16 @@ func (f *rwTriggers) finishedExec(t *testing.T, id string) *workflow.WorkflowExe
 	return exec
 }
 
+// 8. A schedule of a published script version fires and runs, and refuses once no
+// person's tapped publish of the script version holds.
 func TestRunWorkflowTrigger_ScheduleQueuesStoredInputs(t *testing.T) {
 	f := newRWTriggers(t)
-	f.published(t)
 	tr := f.created(t, map[string]interface{}{
 		"name": "nightly-probe", "type": "schedule", "variables": storedInputs(),
 		"schedule": map[string]interface{}{"cron_expression": "0 2 * * *", "timezone": "UTC", "enabled": true},
 	})
-	vw := storedWorkflow(t, f.cs, publishTenant, f.name, "1.0.0")
-	hash, err := workflow.CanonicalWorkflowHash(vw)
-	require.NoError(t, err)
-	assert.Equal(t, hash, tr.WorkflowHash, "set-up pins the published content")
+	hash := derivedHash(t, f.libraryVersion(t, publishTenant, "1.0.0"))
+	assert.Equal(t, hash, tr.WorkflowHash, "set-up pins the content the published script version builds")
 	assert.Equal(t, f.person.ID, tr.Owner)
 
 	// The data a schedule fire carries (scheduler.go), plus keys an event could try.
@@ -149,11 +144,32 @@ func TestRunWorkflowTrigger_ScheduleQueuesStoredInputs(t *testing.T) {
 	done := f.finishedExec(t, exec.ID)
 	require.Equal(t, workflow.StatusCompleted, done.GetStatus(), done.GetError())
 	f.assertQueuedStored(t)
+	f.assertNoWorkflowStored(t, publishTenant)
+
+	// The publisher (here also the trigger's owner, who keeps workflow:execute) may no
+	// longer publish scripts: the next fire is refused, nothing more is queued.
+	f.f.mutateAccount(t, func(a *account) {
+		perms := a.Permissions[:0]
+		for _, p := range a.Permissions {
+			if p != "script:publish" {
+				perms = append(perms, p)
+			}
+		}
+		a.Permissions = perms
+	})
+	depth := f.queue.GetTotalQueueDepth()
+	_, err = f.firer.Fire(context.Background(), &trigger.Trigger{ID: tr.ID}, map[string]interface{}{"trigger_type": "schedule"})
+	require.Error(t, err)
+	fired, err := f.mgr.GetTrigger(context.WithValue(context.Background(), ctxkeys.TenantID, publishTenant), tr.ID)
+	require.NoError(t, err)
+	require.NotNil(t, fired.LastFire)
+	assert.Equal(t, trigger.FireOutcomeRefused, fired.LastFire.Outcome)
+	assert.Equal(t, trigger.FireReasonVersionNotVerified, fired.LastFire.Reason)
+	assert.Equal(t, depth, f.queue.GetTotalQueueDepth())
 }
 
 func TestRunWorkflowTrigger_EventPayloadNeverSetsRunInputs(t *testing.T) {
 	f := newRWTriggers(t)
-	f.published(t)
 	tr := f.created(t, map[string]interface{}{
 		"name": "on-ticket", "type": "webhook", "variables": storedInputs(),
 		"webhook": map[string]interface{}{"path": "/hooks/on-ticket", "enabled": true,
@@ -187,7 +203,7 @@ func TestRunWorkflowTrigger_EventPayloadNeverSetsRunInputs(t *testing.T) {
 
 func TestRunWorkflowTrigger_SetupRefusals(t *testing.T) {
 	f := newRWTriggers(t)
-	require.Equal(t, runWorkflowSaved, f.save(t).State)
+	f.receive(t, publishTenant, "1.1.0", "#!/bin/bash\necho received\n")
 	sched := func(vars map[string]interface{}) map[string]interface{} {
 		return map[string]interface{}{"name": "probe", "type": "schedule", "variables": vars,
 			"schedule": map[string]interface{}{"cron_expression": "0 2 * * *", "enabled": true}}
@@ -200,12 +216,11 @@ func TestRunWorkflowTrigger_SetupRefusals(t *testing.T) {
 		return body.Code
 	}
 
-	rec := f.create(t, sched(storedInputs()))
+	received := sched(storedInputs())
+	received["workflow_version"] = "1.1.0"
+	rec := f.create(t, received)
 	assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
-	assert.Equal(t, "version_not_published", reason(rec), "a saved, unpublished version cannot be pinned")
-
-	rec = f.f.publishNamed(t, f.name, "1.0.0")
-	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.Equal(t, "version_not_published", reason(rec), "a script version no person published cannot be pinned")
 
 	for name, vars := range map[string]map[string]interface{}{
 		"undeclared param": {"targets": "all", "param_bogus": "x"},
@@ -223,4 +238,48 @@ func TestRunWorkflowTrigger_SetupRefusals(t *testing.T) {
 	list, err := f.mgr.ListTriggers(context.WithValue(context.Background(), ctxkeys.TenantID, publishTenant), nil)
 	require.NoError(t, err)
 	assert.Empty(t, list, "no refused trigger was stored")
+}
+
+// fireRefusedFor fires tr once more, checks that the fire was refused with nothing
+// queued, and returns the reason the trigger records.
+func (f *rwTriggers) fireRefusedFor(t *testing.T, tr *trigger.Trigger) string {
+	t.Helper()
+	depth := f.queue.GetTotalQueueDepth()
+	_, err := f.firer.Fire(context.Background(), &trigger.Trigger{ID: tr.ID}, map[string]interface{}{"trigger_type": "schedule"})
+	require.Error(t, err)
+	fired, err := f.mgr.GetTrigger(context.WithValue(context.Background(), ctxkeys.TenantID, publishTenant), tr.ID)
+	require.NoError(t, err)
+	require.NotNil(t, fired.LastFire)
+	assert.Equal(t, trigger.FireOutcomeRefused, fired.LastFire.Outcome)
+	assert.Equal(t, depth, f.queue.GetTotalQueueDepth(), "nothing more was queued")
+	return fired.LastFire.Reason
+}
+
+// A fire derives the workflow again and refuses it when what it derives is not what
+// set-up pinned: content changed under the same script version (published again by a
+// person), or another library of the trigger tenant's chain holding the same script id.
+func TestRunWorkflowTrigger_FireRefusedWhenTheDerivedContentIsNotThePin(t *testing.T) {
+	schedule := func(f *rwTriggers) *trigger.Trigger {
+		return f.created(t, map[string]interface{}{
+			"name": "nightly-probe", "type": "schedule", "variables": storedInputs(),
+			"schedule": map[string]interface{}{"cron_expression": "0 2 * * *", "timezone": "UTC", "enabled": true},
+		})
+	}
+	t.Run("content changed and published again", func(t *testing.T) {
+		f := newRWTriggers(t)
+		tr := schedule(f)
+		repo, err := f.f.library.ForTenant(publishTenant)
+		require.NoError(t, err)
+		require.NoError(t, repo.Delete(rwScriptID, "1.0.0"))
+		f.receive(t, publishTenant, "1.0.0", "#!/bin/bash\necho changed\n")
+		f.publishScript(t, "1.0.0", "#!/bin/bash\necho changed\n")
+		require.Equal(t, runWorkflowPublished, f.state(t, "1.0.0").State)
+		assert.Equal(t, trigger.FireReasonVersionNotVerified, f.fireRefusedFor(t, tr))
+	})
+	t.Run("an ancestor library holds the same id", func(t *testing.T) {
+		f := newRWTriggers(t)
+		tr := schedule(f)
+		f.receive(t, testRootTenantID, "1.0.0", "#!/bin/bash\necho root copy\n")
+		assert.Equal(t, trigger.FireReasonVersionNotFound, f.fireRefusedFor(t, tr))
+	})
 }

@@ -24,12 +24,10 @@ func registerScriptRoutes(s *Server, api *mux.Router) {
 		s.requirePermission("script", "admin")(http.HandlerFunc(s.handleGetScriptVersionPermissions))).Methods("GET")
 	scripts.Handle("/{id}/versions/{version}/permissions",
 		s.requirePermission("script", "admin")(http.HandlerFunc(s.handlePutScriptVersionPermissions))).Methods("PUT")
-	// The script version's one-step workflow (Epic #6900): its state is a workflow
-	// read that also reads the script library (script:admin, as GET /scripts/{id});
-	// saving it is a workflow write, with a tap. Publishing it is the workflow publish
-	// ceremony and its permission list the workflow version permissions PUT.
+	// Whether the script version runs now as its one-step workflow (Epic #6900): a
+	// workflow read that also reads the script library (script:admin, as GET
+	// /scripts/{id}). The one-step workflow is derived from the library, never saved or
+	// published; it runs with POST /workflows/script-run-<id>/execute.
 	scripts.Handle("/{id}/versions/{version}/run-workflow", s.requirePermission("workflow", "read")(
 		s.requirePermission("script", "admin")(http.HandlerFunc(s.handleGetScriptRunWorkflow)))).Methods("GET")
-	scripts.Handle("/{id}/versions/{version}/run-workflow",
-		s.requirePermission("workflow", "write")(http.HandlerFunc(s.handlePostScriptRunWorkflow))).Methods("POST")
 }

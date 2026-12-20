@@ -152,6 +152,7 @@ var (
 	stewardRunShell        string
 	stewardRunResultDevice string
 	stewardRunTenant       string
+	stewardRunOrigin       string
 )
 
 // Package-level vars for steward exec. Declared separately from run-command
@@ -182,17 +183,18 @@ var stewardRunScriptCmd = &cobra.Command{
 	Long: `Run one exact version of a library script now on the stewards --target
 matches, and print the run ID.
 
-The run goes through the script version's published one-step workflow
-(script-run-<script id>, numbered as the script version): cfg reads its state,
+The run goes through the one-step workflow the controller derives from the script
+version (script-run-<script id>, numbered as the script version): cfg reads its state,
 executes it at that exact version with --target and each --param as run inputs
 (a presence check), and waits, at most a minute, for the execution to name the
 run it started. Read the run with 'cfg steward run-status', 'run-result' and
 'run-cancel' as any other run.
 
-When the workflow is not published (missing, saved but not published, or stale
-after the script version changed), nothing is run and cfg names the command
-that publishes it: 'cfg script run-workflow publish <id> --version <version>'.
-Publishing and running are separate acts, each with its own tap.
+A script version runs now only when a person published it or approved it with a
+tap. When it has not been, nothing is run and cfg says so: a person with
+script:publish publishes the version (web script library) or approves it (script
+approvals), then runs it. Running is one act with one tap; nothing is saved or
+published at run time.
 
 --target selects stewards inside the run tenant: your own, or the one --tenant
 names. It never names a tenant itself. A --param value is used as given; a
@@ -210,6 +212,9 @@ Examples:
 
   # A device of a child tenant: name the tenant with --tenant
   cfg steward run-script --tenant acme-corp --target web-01 --script my-script --version 1.2.0
+
+  # The script id is held by two libraries of the chain: name the one meant
+  cfg steward run-script --target web-01 --script my-script --version 1.2.0 --origin msp-a
 
   # Attribute filter with a parameter
   cfg steward run-script --target os:linux --script my-script --version 1.2.0 --param env=prod
@@ -804,6 +809,7 @@ func init() {
 	_ = stewardRunScriptCmd.Flags().MarkHidden("skip-offline")
 	stewardRunScriptCmd.Flags().DurationVar(&stewardRunWaitTimeout, "wait-timeout", 5*time.Minute, "Maximum time to wait when --wait is set")
 	stewardRunScriptCmd.Flags().StringVar(&stewardRunTenant, "tenant", "", "Tenant to run in (root-scoped callers)")
+	stewardRunScriptCmd.Flags().StringVar(&stewardRunOrigin, "origin", "", "Tenant whose script library is meant, when more than one library of the chain holds the script")
 	stewardRunScriptCmd.Flags().BoolVar(&stewardRunScriptJSONOutput, "json", false, "Emit keyed-by-steward JSON dispatch results (requires --target)")
 
 	// run-command flags
@@ -1779,7 +1785,7 @@ func runRunScript(_ *cobra.Command, _ []string) error {
 		return fmt.Errorf("failed to create API client: %w", err)
 	}
 
-	st, err := callScriptRunWorkflow(client, http.MethodGet, stewardRunScript, stewardRunVersion, stewardRunTenant)
+	st, err := callScriptRunWorkflow(client, stewardRunScript, stewardRunVersion, stewardRunTenant, stewardRunOrigin)
 	if err != nil {
 		return err
 	}
@@ -1793,7 +1799,7 @@ func runRunScript(_ *cobra.Command, _ []string) error {
 	}
 
 	ctx := context.Background()
-	execID, err := startScriptRunWorkflow(ctx, client, st, stewardRunTenant, stewardRunTarget, params)
+	execID, err := startScriptRunWorkflow(ctx, client, st, stewardRunTenant, stewardRunOrigin, stewardRunTarget, params)
 	if err != nil {
 		return err
 	}
