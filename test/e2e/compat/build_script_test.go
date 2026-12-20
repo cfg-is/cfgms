@@ -34,6 +34,14 @@ func runBuildScript(t *testing.T, dir string, args ...string) (string, int) {
 	return string(out), exitErr.ExitCode()
 }
 
+// fakeMakefile is a tag's recipe stand-in: it records the arguments it was run
+// with in the two programs it writes.
+const fakeMakefile = "build-steward build-steward-launcher:\n" +
+	"\t@mkdir -p bin\n" +
+	"\t@printf '#!/bin/sh\\necho %s\\n' '$(VERSION) $(STEWARD_CONTROLLER_URL)' > bin/cfgms-steward\n" +
+	"\t@cp bin/cfgms-steward bin/cfgms-steward-launcher\n" +
+	"\t@chmod +x bin/cfgms-steward bin/cfgms-steward-launcher\n"
+
 // newRepo returns a throwaway git repository with one commit and no tags, whose
 // Makefile records the arguments it was run with.
 func newRepo(t *testing.T) string {
@@ -52,12 +60,7 @@ func newRepo(t *testing.T) string {
 	run("config", "user.name", "test")
 	run("config", "commit.gpgsign", "false")
 	run("config", "tag.gpgsign", "false")
-	makefile := "build-steward build-steward-launcher:\n" +
-		"\t@mkdir -p bin\n" +
-		"\t@printf '#!/bin/sh\\necho %s\\n' '$(VERSION) $(STEWARD_CONTROLLER_URL)' > bin/cfgms-steward\n" +
-		"\t@cp bin/cfgms-steward bin/cfgms-steward-launcher\n" +
-		"\t@chmod +x bin/cfgms-steward bin/cfgms-steward-launcher\n"
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "Makefile"), []byte(makefile), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "Makefile"), []byte(fakeMakefile), 0o600))
 	run("add", "Makefile")
 	run("commit", "--quiet", "-m", "release")
 	return dir
@@ -69,6 +72,9 @@ func TestBuildScriptUsageErrors(t *testing.T) {
 		{},
 		{"v0.10.5"},
 		{"v0.10.5", "out", "extra"},
+		{"--source-dir"},
+		{"--source-dir", "", "v0.10.5", "out"},
+		{"--source-dir", dir, "v0.10.5"},
 	} {
 		out, code := runBuildScript(t, dir, args...)
 		assert.Equal(t, 2, code, "args %v: %s", args, out)
@@ -138,4 +144,37 @@ func TestBuildScriptPassesControllerURLToTheRecipe(t *testing.T) {
 	ran, err := exec.Command(filepath.Join(outdir, "cfgms-steward")).CombinedOutput()
 	require.NoError(t, err)
 	assert.Equal(t, "v0.10.5 https://compat-controller:9080", strings.TrimSpace(string(ran)))
+}
+
+// TestBuildScriptBuildsFromASourceDirectory: with --source-dir the script
+// builds the tree already extracted there, in a copy, without git: it runs in a
+// directory that is no git repository, and the source directory is left as it
+// was (the copy gets the bin/ the recipe writes).
+func TestBuildScriptBuildsFromASourceDirectory(t *testing.T) {
+	src := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(src, "Makefile"), []byte(fakeMakefile), 0o600))
+
+	t.Setenv("STEWARD_CONTROLLER_URL", "https://compat-controller:9080")
+	outdir := filepath.Join(t.TempDir(), "out")
+	out, code := runBuildScript(t, t.TempDir(), "--source-dir", src, "v0.10.5", outdir)
+	require.Equal(t, 0, code, out)
+
+	// #nosec G204 -- the binary is the fake one this test just built
+	ran, err := exec.Command(filepath.Join(outdir, "cfgms-steward")).CombinedOutput()
+	require.NoError(t, err)
+	assert.Equal(t, "v0.10.5 https://compat-controller:9080", strings.TrimSpace(string(ran)))
+	assert.FileExists(t, filepath.Join(outdir, "cfgms-steward-launcher"))
+
+	entries, err := os.ReadDir(src)
+	require.NoError(t, err)
+	require.Len(t, entries, 1, "the source directory is not written")
+	assert.Equal(t, "Makefile", entries[0].Name())
+}
+
+func TestBuildScriptFailsWhenTheSourceDirectoryHasNoMakefile(t *testing.T) {
+	outdir := filepath.Join(t.TempDir(), "out")
+	out, code := runBuildScript(t, t.TempDir(), "--source-dir", t.TempDir(), "v0.10.5", outdir)
+	assert.Equal(t, 1, code, out)
+	assert.Contains(t, out, "holds no Makefile")
+	assert.NoFileExists(t, filepath.Join(outdir, "cfgms-steward"))
 }

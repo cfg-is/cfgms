@@ -33,3 +33,14 @@ func ciError(title, msg string) {
 	escape := strings.NewReplacer("%", "%25", "\r", "%0D", "\n", "%0A")
 	fmt.Printf("::error title=%s::%s\n", strings.NewReplacer(":", "%3A", ",", "%2C").Replace(escape.Replace(title)), escape.Replace(msg))
 }
+
+// ciMask registers value as a secret with GitHub Actions (::add-mask::), so the
+// runner prints *** for it in every later line of the job log. It does nothing
+// outside GitHub Actions, and nothing for a value a log line could not mask
+// (empty or multi-line).
+func ciMask(value string) {
+	if os.Getenv("GITHUB_ACTIONS") != "true" || value == "" || strings.ContainsAny(value, "\r\n") {
+		return
+	}
+	fmt.Printf("::add-mask::%s\n", value)
+}

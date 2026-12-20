@@ -81,20 +81,31 @@ type flowController struct {
 	base string
 }
 
+// flowAnyHTTPPort is the HTTPS listen address of a flow controller whose API port
+// the operating system picks.
+const flowAnyHTTPPort = "127.0.0.1:0"
+
 // startFlowController starts a controller the way controller --init and the service do,
 // with auto-approved registration and the transport on a loopback port, logging
 // nowhere.
 func startFlowController(t *testing.T) *flowController {
 	t.Helper()
-	return startFlowControllerLogged(t, logging.NewNoopLogger())
+	return startFlowControllerLogged(t, logging.NewNoopLogger(), flowAnyHTTPPort)
 }
 
 // startFlowControllerLogged is startFlowController with the controller logging to
-// logger.
+// logger and its HTTPS API listening on httpAddr (a loopback host:port). With a
+// concrete port the controller's external URL carries it: the controller builds
+// the steward binary download URL of a steward upgrade from its external URL,
+// and the steward downloads from exactly that URL.
 //
 //duplication:justified cmd/cfg/cmd/approved_key_journey_linux_test.go -- startJourneyController is a _test.go helper of another package, which cannot be imported; this one adds the transport and registration settings a connected steward needs
-func startFlowControllerLogged(t *testing.T, logger logging.Logger) *flowController {
+func startFlowControllerLogged(t *testing.T, logger logging.Logger, httpAddr string) *flowController {
 	t.Helper()
+	externalURL := "https://127.0.0.1"
+	if _, port, err := net.SplitHostPort(httpAddr); err == nil && port != "0" {
+		externalURL = "https://" + httpAddr
+	}
 	testutil.SetupSecretsEnvForTest(t)
 	// On Windows the controller keeps its CA, certificates and admin bundle inside
 	// the fixed base directory %ProgramData%\cfgms and refuses any other location
@@ -106,8 +117,8 @@ func startFlowControllerLogged(t *testing.T, logger logging.Logger) *flowControl
 	certPath := filepath.Join(root, "certs")
 	require.NoError(t, os.MkdirAll(certPath, 0o700))
 	cfg := &controllerConfig.Config{
-		ListenAddr:      "127.0.0.1:0",
-		ExternalURL:     "https://127.0.0.1",
+		ListenAddr:      httpAddr,
+		ExternalURL:     externalURL,
 		CertPath:        certPath,
 		DataDir:         filepath.Join(root, "data"),
 		AdminBundlePath: filepath.Join(root, "admin.bundle.yaml"),
