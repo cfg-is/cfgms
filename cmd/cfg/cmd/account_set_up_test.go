@@ -223,7 +223,9 @@ func TestAccountDelete_RevokeSetUpFlag(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, errOut, "t-9")
 		assert.NotContains(t, errOut, "Retry with")
-		assert.Contains(t, errOut, "owner_deleted")
+		assert.Contains(t, errOut, "those triggers keep running")
+		assert.Contains(t, errOut, "root-bound (root-scope or in the root tenant): it is refused as owner_deleted")
+		assert.Contains(t, errOut, "fire after fire and stopped once it has been refused for at least five minutes")
 		assert.Contains(t, errOut, "cfg workflow trigger claim|delete")
 	})
 	t.Run("204 without a body is not confirmed", func(t *testing.T) {

@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/cfgis/cfgms/features/tenant"
 	"github.com/cfgis/cfgms/features/workflow"
 	workflowtrigger "github.com/cfgis/cfgms/features/workflow/trigger"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
@@ -35,13 +36,22 @@ func TestWorkflowEngineAdapter_NilAuthorizerRefusesEveryFire(t *testing.T) {
 // wires the trigger manager's adapter to the API server's fire-time check, the manager
 // as recorder and the API server as auditor. An ownerless trigger is refused with
 // owner_unknown; an owned, pinned trigger whose owner account does not exist is refused
-// with owner_deleted (a stop needs the owner missing for five minutes). Both are recorded on the trigger and audited.
+// with owner_deleted outside the root tenant (a stop needs the owner missing for five
+// minutes). Both are recorded on the trigger and audited.
 func TestComposition_TriggerFireGoesThroughTheControllerCheck(t *testing.T) {
 	t.Setenv("CFGMS_SECRETS_REPO_PATH", t.TempDir())
 	srv := servernewCharNewServer(t, approverWiringConfig(t), logging.NewNoopLogger())
 	require.NotNil(t, srv.triggerManager)
-	const tenant = "fire-wiring-tenant"
-	mustCreateTenantForWiring(t, srv.storageManager.GetTenantStore(), tenant, tenant, "")
+	// The trigger lives in an MSP tenant below the root tenant: an owner with no account
+	// and no deleted-account record cannot be shown not root-bound, so outside the root
+	// tenant the fire is refused with owner_deleted.
+	const tenantID = "fire-wiring-tenant"
+	// Created through the tenant manager, which drops its cached root tenant.
+	for _, req := range []*tenant.TenantRequest{{ID: "fire-wiring-root"}, {ID: tenantID, ParentID: "fire-wiring-root"}} {
+		_, err := srv.tenantManager.CreateTenant(context.Background(), req)
+		require.NoError(t, err)
+	}
+	require.Equal(t, "fire-wiring-root", srv.tenantManager.RootTenantID(context.Background()))
 
 	ts := srv.storageManager.GetTriggerStore()
 	require.NotNil(t, ts)
@@ -49,13 +59,13 @@ func TestComposition_TriggerFireGoesThroughTheControllerCheck(t *testing.T) {
 	store := func(id, extra string) {
 		payload := fmt.Sprintf(`{"v":2,"trigger":{"id":%q,"name":%q,"type":"manual","workflow_name":"wf"%s}}`, id, id, extra)
 		require.NoError(t, ts.StoreTrigger(context.Background(), &business.TriggerRecord{
-			ID: id, TenantID: tenant, Name: id, Type: "manual", Status: "active", WorkflowName: "wf",
+			ID: id, TenantID: tenantID, Name: id, Type: "manual", Status: "active", WorkflowName: "wf",
 			CreatedAt: now, UpdatedAt: now, ConfigPayload: []byte(payload),
 		}))
 	}
 	store("ownerless", `,"created_by":"someone"`)
 	store("gone-owner", `,"owner":"no-such-account","workflow_version":"1.0.0","workflow_hash":"pinned-content-hash"`)
-	ctx := context.WithValue(context.Background(), ctxkeys.TenantID, tenant)
+	ctx := context.WithValue(context.Background(), ctxkeys.TenantID, tenantID)
 
 	// A run now with no authenticated person is refused for its caller before the
 	// trigger is checked: nothing is recorded on the trigger.
@@ -90,7 +100,7 @@ func TestComposition_TriggerFireGoesThroughTheControllerCheck(t *testing.T) {
 	assert.Equal(t, workflowtrigger.FireReasonOwnerDeleted, got.LastFire.Reason)
 
 	require.NoError(t, srv.auditManager.Flush(context.Background()))
-	entries, err := srv.auditManager.QueryEntries(context.Background(), &business.AuditFilter{TenantID: tenant})
+	entries, err := srv.auditManager.QueryEntries(context.Background(), &business.AuditFilter{TenantID: tenantID})
 	require.NoError(t, err)
 	reasons := map[string][]interface{}{}
 	for _, e := range entries {

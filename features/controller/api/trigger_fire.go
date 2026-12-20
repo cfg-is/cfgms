@@ -21,12 +21,13 @@ import (
 // whoever starts it — a person (a manual run), a schedule or event trigger a person set
 // up, a person's run now of such a trigger, or an automation grant — authorizeRunStart
 // decides, and nothing else is checked at start, that the origin is not revoked (the
-// trigger is active and its owner's account exists; the grant is neither revoked nor
-// expired), that the origin may trigger the content in each run tenant, and that the
-// content is the content the start names (a pinned version exists, its Publication
-// verifies now and its content hash is the pinned one; a grant's content is approved
-// for automation). What the run may do is not decided here: it comes from the content
-// version's permission list, which the engine resolves and enforces.
+// trigger is active and its owner's account exists, or its owner was deleted without
+// having been root-bound; the grant is neither revoked nor expired), that the origin
+// may trigger the content in each run tenant, and that the content is the content the
+// start names (a pinned version exists, its Publication verifies now and its content
+// hash is the pinned one; a grant's content is approved for automation). What the run
+// may do is not decided here: it comes from the content version's permission list,
+// which the engine resolves and enforces.
 //
 // Every start path calls it: AuthorizeTriggerFire (the fire-time point the cron
 // scheduler, in-process event processing and the run-now route reach through
@@ -198,9 +199,11 @@ type runStartPlan struct {
 // this order and the first that fails refuses the start: a trigger's run-now caller who is
 // not its owner may trigger in every tenant of the scope (runNowCallerRefusal, before
 // anything else is read); the origin is live (for a
-// trigger: active, owned, pinned, its owner's account read fresh exists — a deleted owner
-// stops the trigger after ownerMissingStopAfter; a disabled owner or one who lost a
-// permission does not, the trigger keeps running until an administrator revokes it — and
+// trigger: active, owned, pinned, its owner's account read fresh exists or the owner was
+// deleted without having been root-bound (deletedFireOwner: an owner who cannot be shown
+// not root-bound runs only a root-tenant trigger, and stops any other after
+// ownerMissingStopAfter); a disabled owner or one who lost a permission keeps the
+// trigger running until an administrator revokes it — and
 // under grant authority the bound grant read fresh is usable; for a grant: the grant read
 // fresh is usable); the run tenants (a trigger's scope, read now; else the one run
 // tenant); for each, the origin may trigger there (a person: personMayTriggerIn; a
@@ -808,11 +811,10 @@ func fireStateRefusal(trig *trigger.Trigger) *trigger.FireRefusal {
 const ownerMissingStopAfter = 5 * time.Minute
 
 // fireOwner reads the owner's account fresh from the durable store. A store that is not
-// wired or a read error refuses without stopping. No record refuses with owner_deleted
-// and stops the trigger only when the stored last fire shows the owner missing
-// continuously for ownerMissingStopAfter. A disabled account is not a reason: the
+// wired or a read error refuses without stopping. A disabled account is not a reason: the
 // person stays the owner and the trigger keeps running until an administrator revokes
-// what they set up (trigger.StopReasonOwnerAccessRevoked).
+// what they set up (trigger.StopReasonOwnerAccessRevoked). With no account record the
+// owner is decided on the deleted-account record (deletedFireOwner).
 func (s *Server) fireOwner(ctx context.Context, trig *trigger.Trigger) (*account, *trigger.FireRefusal) {
 	ownerID := trig.Owner
 	acct, err := s.loadAccountByIDFresh(ctx, ownerID)
@@ -822,9 +824,41 @@ func (s *Server) fireOwner(ctx context.Context, trig *trigger.Trigger) (*account
 		return nil, fireRefused(trigger.FireReasonAuthorizationUnavailable)
 	}
 	if acct == nil {
-		return nil, &trigger.FireRefusal{Reason: trigger.FireReasonOwnerDeleted, Stop: missingLongEnough(trig.LastFire, trigger.FireReasonOwnerDeleted, time.Now())}
+		return s.deletedFireOwner(ctx, trig)
 	}
 	return acct, nil
+}
+
+// deletedFireOwner decides a trigger whose owner's account record is gone (Epic #6490).
+// A deleted owner who was not root-bound (not root-scope, not of the root tenant, so
+// not a root agent either) stays the owner: the trigger runs on the deleted-account
+// record's view (deletedAccountByID), whose reach is decided as a live owner's. An owner
+// who cannot be shown not to have been root-bound (a root-bound record, or no record: a
+// delete by a release that kept none, or a record lost) runs only a trigger of the root
+// tenant, read as an owner of the root tenant (it reaches nothing below it); any other
+// trigger is refused with owner_deleted and stopped once the owner has been missing for
+// ownerMissingStopAfter. A deleted-account read that fails or a root tenant that cannot
+// be resolved refuses without stopping (authorization_unavailable).
+func (s *Server) deletedFireOwner(ctx context.Context, trig *trigger.Trigger) (*account, *trigger.FireRefusal) {
+	gone, err := s.deletedAccountByID(ctx, trig.Owner)
+	if err != nil {
+		s.logger.Warn("Trigger fire: deleted owner lookup failed",
+			"owner", logging.RedactedID(trig.Owner), "error", logging.SanitizeLogValue(err.Error()))
+		return nil, fireRefused(trigger.FireReasonAuthorizationUnavailable)
+	}
+	root := s.rootTenantID(ctx)
+	switch {
+	case root == "":
+		return nil, fireRefused(trigger.FireReasonAuthorizationUnavailable)
+	case gone != nil && !gone.RootScope && gone.TenantID != root:
+		return gone, nil
+	case trig.TenantID != root:
+		return nil, &trigger.FireRefusal{Reason: trigger.FireReasonOwnerDeleted,
+			Stop: missingLongEnough(trig.LastFire, trigger.FireReasonOwnerDeleted, time.Now())}
+	case gone != nil:
+		return gone, nil
+	}
+	return &account{ID: trig.Owner, TenantID: root, Disabled: true, storedDisabled: true}, nil
 }
 
 // missingLongEnough reports whether last records a refusal with reason (an owner or a

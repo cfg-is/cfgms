@@ -3809,9 +3809,15 @@ the caller (`run_now_by`), and the run's origin stays the trigger.
 2. `owner_unknown` — the trigger has no owner.
 3. `no_pinned_version` — the trigger has no pinned version or no pinned content hash.
 4. The owner's account: `authorization_unavailable` when it cannot be read (or no account
-   store is available); `owner_deleted` when the store holds no such account. A missing
-   owner record refuses every fire at once and stops the trigger only once it has been
-   missing, fire after fire, for at least five minutes (`last_fire.since`): an account
+   store is available). When the store holds no such account the owner is decided on the
+   deleted-account record the account delete keeps: an owner who was not root-bound (not
+   root-scope, not of the root tenant) stays the owner and the fire goes on; an owner who
+   was root-bound, or one with no such record (deleted by an earlier release), runs only a
+   trigger of the root tenant, and any other trigger is refused with `owner_deleted`; a
+   deleted-account record that cannot be read, or a root tenant that cannot be resolved,
+   is `authorization_unavailable`. An `owner_deleted` refusal refuses every fire at once
+   and stops the trigger only once the owner has been missing, fire after fire, for at
+   least five minutes (`last_fire.since`): an account
    store that cannot read a record may list it as missing for a moment, and a stop needs a
    person to undo it. A stopped trigger's status becomes `inactive`, `stopped` records the
    reason, and it does not fire again until it is enabled or claimed. A disabled owner, or
@@ -3933,8 +3939,9 @@ cover every tenant of the scope, and the caller to hold `automation-grant:create
 grant's tenant; any of these failing is one identical `404` `grant_unavailable`. A pinned
 version not approved for automation is `400` `version_not_approved`.
 
-**Grant authority at fire:** the owner's account must still exist (its disabled state is
-not a reason, as under owner authority), and the owner's reach is not checked: the grant, read fresh from the grant store,
+**Grant authority at fire:** the owner's account must still exist, or the owner must have
+been deleted without having been root-bound (step 4; its disabled state is not a reason,
+as under owner authority), and the owner's reach is not checked: the grant, read fresh from the grant store,
 takes its place. A revoked grant (`grant_revoked`) or an expired one (`grant_expired`)
 stops the trigger; a grant record that is missing is refused (`grant_unavailable`) and
 stops the trigger only after five minutes missing; a grant that cannot be read refuses
@@ -6386,7 +6393,9 @@ delete any account.
   account owns once the account is deleted (never when the delete fails: `500
   ACCOUNT_DELETE_FAILED`, the account stays disabled; retry to complete) (see
   [What an account set up](#what-an-account-set-up)). Without it, a deleted owner's
-  triggers are refused with `owner_deleted` and stopped after five minutes.
+  triggers keep running when the owner was not root-bound (not root-scope, not of the root
+  tenant); a root-bound owner's triggers outside the root tenant are refused with
+  `owner_deleted` fire after fire and stopped once refused for at least five minutes.
 
 **Response (200 OK):**
 
@@ -6401,8 +6410,13 @@ delete any account.
 }
 ```
 
-Returns `404 ACCOUNT_NOT_FOUND` if the account does not exist. Returns `500 ACCOUNT_DELETE_FAILED` when the durable record
-could not be deleted: the account stays disabled, its sessions and certificates are
+Before the account record is removed the controller writes a deleted-account record (the
+account's ID, username, tenant, root scope, software-authenticator flag, passkey public
+keys and revoked credential IDs, and the delete time; no secret) that no account list,
+lookup or login reads; the fire-time trigger check decides a deleted owner on it.
+
+Returns `404 ACCOUNT_NOT_FOUND` if the account does not exist. Returns `500 ACCOUNT_DELETE_FAILED` when the deleted-account
+record could not be written or the durable record could not be deleted: the account stays disabled, its sessions and certificates are
 already revoked, nothing it set up is revoked, and a retry completes the delete.
 
 #### What an account set up
@@ -6413,9 +6427,12 @@ their pinned version still verifies. Verification needs the version's publisher 
 to exist, be enabled and hold `workflow:publish`, so a trigger pinned to a version its
 owner published is refused at every fire with `version_not_verified` once that owner is
 disabled or loses `workflow:publish`.
-The only access change that stops them on its own is deleting the account: a trigger
-whose owner is gone is refused at fire with `owner_deleted` and stopped after five
-minutes. An administrator who changes or removes a person's access may also revoke
+Deleting the account stops them on its own only when the controller cannot show the
+owner was not root-bound (the account was root-scope or of the root tenant, or was
+deleted by an earlier release): such a trigger outside the root tenant is refused with
+`owner_deleted` fire after fire and stopped once refused for at least five minutes; a
+deleted owner who was not
+root-bound keeps their triggers running. An administrator who changes or removes a person's access may also revoke
 what the person set up, in every tenant:
 
 - `PUT /api/v1/accounts/{username}` with `"revoke_set_up": true` in the body;

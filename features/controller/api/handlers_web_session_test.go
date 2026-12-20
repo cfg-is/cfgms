@@ -71,6 +71,16 @@ func setupPasskeySessionServer(t *testing.T) (*Server, string) {
 // userHandle = acct.ID so that FinishDiscoverableLogin can resolve the account.
 func doPasskeyLogin(t *testing.T, srv *Server, username, existingSession string) *httptest.ResponseRecorder {
 	t.Helper()
+	acct, lookupErr := srv.getAccount(context.Background(), username)
+	require.NoError(t, lookupErr)
+	require.NotNil(t, acct, "account %q must exist before passkey login", username)
+	return doPasskeyLoginAs(t, srv, username, acct.ID, existingSession)
+}
+
+// doPasskeyLoginAs is doPasskeyLogin with the assertion's userHandle set to accountID,
+// so a login can be attempted for an account that no longer exists.
+func doPasskeyLoginAs(t *testing.T, srv *Server, username, accountID, existingSession string) *httptest.ResponseRecorder {
+	t.Helper()
 
 	credIDBytes, err := hex.DecodeString(svAuthCredentialIDHex)
 	require.NoError(t, err)
@@ -82,10 +92,6 @@ func doPasskeyLogin(t *testing.T, srv *Server, username, existingSession string)
 	require.NoError(t, err)
 	sigBytes, err := hex.DecodeString(svAuthSignatureHex)
 	require.NoError(t, err)
-
-	acct, lookupErr := srv.getAccount(context.Background(), username)
-	require.NoError(t, lookupErr)
-	require.NotNil(t, acct, "account %q must exist before passkey login", username)
 
 	challenge := base64.RawURLEncoding.EncodeToString(challengeBytes)
 	// Discoverable session: UserID = nil (required by FinishDiscoverableLogin).
@@ -106,7 +112,7 @@ func doPasskeyLogin(t *testing.T, srv *Server, username, existingSession string)
 	})
 
 	// Include userHandle so FinishDiscoverableLogin can resolve the account by UUID.
-	body := bytes.NewReader(webauthntest.RawAssertionBody(credIDBytes, authDataBytes, clientDataJSONBytes, sigBytes, []byte(acct.ID)))
+	body := bytes.NewReader(webauthntest.RawAssertionBody(credIDBytes, authDataBytes, clientDataJSONBytes, sigBytes, []byte(accountID)))
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/web/passkey/login/finish", body)
 	req.AddCookie(&http.Cookie{Name: cookiePasskeyCeremony, Value: ceremonyID})
 	if existingSession != "" {

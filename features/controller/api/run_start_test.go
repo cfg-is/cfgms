@@ -103,7 +103,8 @@ func TestAuthorizeRunStart_Origins(t *testing.T) {
 
 		"trigger allowed": {start: runStart{origin: runOriginTrigger, trig: trig(nil)}, targets: []string{tsMSPA}},
 		// A person's access change keeps their triggers running: a lost permission or a
-		// disabled account is not a reason; a deleted account still is.
+		// disabled account is not a reason; an owner gone with no deleted-account record
+		// still is outside the root tenant.
 		"trigger owner without workflow:execute": {start: runStart{origin: runOriginTrigger,
 			trig: trig(func(tr *trigger.Trigger) { tr.Owner = nox.ID })}, targets: []string{tsMSPA}},
 		"trigger not active": {start: runStart{origin: runOriginTrigger,

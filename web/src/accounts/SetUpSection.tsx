@@ -145,8 +145,10 @@ export function SetUpResultNotice({
           {fromDelete ? (
             <span data-testid="set-up-deleted-note">
               The account was deleted, so the revoke cannot be retried. The triggers that were not
-              revoked are refused as owner_deleted and stop five minutes after the delete, or can be
-              claimed or deleted from the trigger list.
+              revoked keep running, except one outside the root tenant whose owner was root-bound
+              (root-scope or in the root tenant): it is refused as owner_deleted fire after fire and
+              stopped once it has been refused for at least five minutes. They can be claimed or
+              deleted from the trigger list.
             </span>
           ) : (
             <>

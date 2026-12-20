@@ -1182,14 +1182,18 @@ cfg account delete <username> [--force] [--revoke-set-up]
 | `--revoke-set-up` | false | Also revoke the schedules and triggers the person set up, once the account is deleted. Sent only when given |
 | `--url` | env/bundle | Override controller URL |
 
-Without `--revoke-set-up`, the triggers the person set up are left as they are: the
-owner no longer exists, so every fire is refused (`owner_deleted`) and the controller stops
-the trigger once the owner has been missing for five minutes. With it they are revoked as
+Without `--revoke-set-up`, the triggers the person set up are left as they are: when the
+person was not root-bound (not root-scope and not of the root tenant) they keep running;
+otherwise a trigger outside the root tenant is refused (`owner_deleted`) and the controller
+stops it once it has been refused, fire after fire, for at least five minutes (see
+[When the owner's access changes](workflows.md#when-the-owners-access-changes)). With it they are revoked as
 for `cfg account update --revoke-set-up`, including the output and the non-zero exit status
 when the revocation is incomplete or not confirmed. The account is gone by then, so
 `cfg account revoke-set-up` answers 404 and is not the retry: the warning says instead that
-the triggers not revoked are refused as `owner_deleted` and stop five minutes after the
-delete, or can be claimed or deleted (`cfg workflow trigger claim|delete`).
+the triggers not revoked keep running, except one outside the root tenant whose owner was
+root-bound, which is refused as `owner_deleted` fire after fire and stopped once refused for
+at least five minutes, and
+that they can be claimed or deleted (`cfg workflow trigger claim|delete`).
 
 ### cfg account set-up
 
@@ -1402,9 +1406,10 @@ After the change the screen says how many schedules and triggers were revoked an
 IDs. When the controller reports the revocation as incomplete, or its answer does not
 confirm the revocation, the screen names the ones that could not be revoked and offers
 **Retry revoke**, which calls the standalone route. After a delete there is no Retry,
-because the route needs the account: the triggers not revoked are refused as
-`owner_deleted` and stop five minutes after the delete, or can be claimed or deleted from
-the trigger list.
+because the route needs the account: the triggers not revoked keep running, except one
+outside the root tenant whose owner was root-bound, which is refused as `owner_deleted` fire
+after fire and stopped once refused for at least five minutes; they can be claimed or deleted
+from the trigger list.
 
 Each account row also has **Revoke what this person set up**, which lists the same
 things and, after a confirmation, revokes them without changing the account

@@ -400,7 +400,7 @@ describe('after a delete', () => {
     expect(screen.getByTestId('set-up-incomplete')).toHaveTextContent('trg-2 could not be revoked')
     expect(screen.queryByTestId('set-up-retry-btn')).toBeNull()
     expect(screen.getByTestId('set-up-deleted-note')).toHaveTextContent(
-      'refused as owner_deleted and stop five minutes after the delete, or can be claimed or deleted from the trigger list',
+      'revoked keep running, except one outside the root tenant whose owner was root-bound (root-scope or in the root tenant): it is refused as owner_deleted fire after fire and stopped once it has been refused for at least five minutes. They can be claimed or deleted from the trigger list.',
     )
   })
 })
