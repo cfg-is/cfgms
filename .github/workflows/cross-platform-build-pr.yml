@@ -1303,11 +1303,14 @@ jobs:
       contents: read
     needs: changes
     runs-on: ubuntu-latest
-    # 50, not 25: after the real systemd tests (up to 20 minutes) root's build
-    # cache is warmed for the steward and launcher, and the live steward
-    # rollout test runs for up to 25 more; its fallback phase waits out the
-    # guard's 3-minute production commit timeout.
-    timeout-minutes: 50
+    # 90, not 25: after the real systemd tests (up to 20 minutes) root's build
+    # cache is warmed for the steward, the launcher and the floor release, the
+    # live steward rollout test runs for up to 25 more (its fallback phase waits
+    # out the guard's 3-minute production commit timeout) and the live floor
+    # steward test for up to 30 more (a steward upgrade, then a launcher
+    # placement only after the upgraded steward ran 45 seconds and a commit one
+    # startup window after the guard's restart).
+    timeout-minutes: 90
     if: always() && needs.changes.outputs.code == 'true'
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1345,12 +1348,16 @@ jobs:
     # The rollout tests also start from the floor release's launcher. Root
     # may not run git on the checkout, so it is built here as the runner user
     # from the floor tag (the checkout has no tags) and passed to the tests.
-    - name: Build the floor release's launcher (runner user)
+    # The live floor steward test builds the floor steward itself, with the
+    # publisher key it generates, from the floor tag's tree extracted here.
+    - name: Build the floor release's launcher and extract its tree (runner user)
       shell: bash
       run: |
         floor=$(awk '$1 == "floor:" {print $2}' test/compat/steward-support.yaml)
         git fetch --no-tags --depth=1 origin "+refs/tags/${floor}:refs/tags/${floor}"
         scripts/compat/build-tag-steward.sh "$floor" "$RUNNER_TEMP/floor"
+        mkdir "$RUNNER_TEMP/floor-src"
+        git archive --format=tar "refs/tags/${floor}" | tar -x -C "$RUNNER_TEMP/floor-src"
 
     - name: Run the real systemd tests as root
       shell: bash
@@ -1361,11 +1368,13 @@ jobs:
           "CFGMS_FLOOR_LAUNCHER=$RUNNER_TEMP/floor/cfgms-steward-launcher" \
           "$RUNNER_TEMP/launcherupdate.test" -test.run '^TestRealSystemd' -test.v -test.timeout 20m
 
-    # Root builds the steward and launchers in the live test below with its
+    # Root builds the steward and launchers in the live tests below with its
     # own build cache. Compiling them here first, with the test step's
     # environment and -trimpath (its -ldflags -X values only change the link),
-    # keeps the cold compile out of the test's timeout.
-    - name: Warm root's build cache for the steward and launcher
+    # keeps the cold compile out of the tests' timeouts. The floor release is
+    # built the way the live floor steward test builds it (the tag's recipe
+    # uses -trimpath, so the copy's directory does not change the cache key).
+    - name: Warm root's build cache for the steward, the launcher and the floor release
       shell: bash
       run: |
         sudo env "PATH=$PATH" "GOMODCACHE=$(go env GOMODCACHE)" "GOCACHE=$RUNNER_TEMP/gocache-root" \
@@ -1374,6 +1383,10 @@ jobs:
         sudo env "PATH=$PATH" "GOMODCACHE=$(go env GOMODCACHE)" "GOCACHE=$RUNNER_TEMP/gocache-root" \
           GOFLAGS=-buildvcs=false GOTOOLCHAIN=local \
           go build -trimpath -o "$RUNNER_TEMP/warm-launcher" ./cmd/cfgms-steward-launcher
+        floor=$(awk '$1 == "floor:" {print $2}' test/compat/steward-support.yaml)
+        sudo env "PATH=$PATH" "GOMODCACHE=$(go env GOMODCACHE)" "GOCACHE=$RUNNER_TEMP/gocache-root" \
+          GOFLAGS=-buildvcs=false GOTOOLCHAIN=local \
+          bash scripts/compat/build-tag-steward.sh --source-dir "$RUNNER_TEMP/floor-src" "$floor" "$RUNNER_TEMP/warm-floor"
 
     # The real steward installed by its own install command as the production
     # cfgms-steward.service, with a launcher rollout and a fallback driven
@@ -1389,6 +1402,25 @@ jobs:
         sudo env "PATH=$PATH" "GOMODCACHE=$(go env GOMODCACHE)" "GOCACHE=$RUNNER_TEMP/gocache-root" \
           GOFLAGS=-buildvcs=false GOTOOLCHAIN=local CFGMS_LIVE_STEWARD_INSTALL=1 "GITHUB_ACTIONS=$GITHUB_ACTIONS" \
           "$RUNNER_TEMP/controllerapi.test" -test.run '^TestLiveStewardLauncherRollout$' -test.v -test.timeout 25m
+
+    # A steward installed by the floor release's own install (its launcher, its
+    # service definition with the registration token) through a steward upgrade
+    # to the current steward and its first rolled-out launcher, driven through a
+    # controller in the test process (TestLiveFloorStewardFirstLauncherRollout).
+    # It builds the floor steward from CFGMS_FLOOR_SRC with the publisher key it
+    # generates; it asserts the token is gone from the unit file and the
+    # launcher's argv and masks it in the job log.
+    # It runs even when the rollout test above failed: it refuses a host that
+    # test left installed, and its result is separate evidence.
+    - name: Run the live floor steward first launcher rollout test as root
+      if: ${{ !cancelled() }}
+      shell: bash
+      working-directory: features/controller/api
+      run: |
+        sudo env "PATH=$PATH" "GOMODCACHE=$(go env GOMODCACHE)" "GOCACHE=$RUNNER_TEMP/gocache-root" \
+          GOFLAGS=-buildvcs=false GOTOOLCHAIN=local CFGMS_LIVE_STEWARD_INSTALL=1 "GITHUB_ACTIONS=$GITHUB_ACTIONS" \
+          "CFGMS_FLOOR_SRC=$RUNNER_TEMP/floor-src" \
+          "$RUNNER_TEMP/controllerapi.test" -test.run '^TestLiveFloorStewardFirstLauncherRollout$' -test.v -test.timeout 30m
 
   macos-launcher-guard-live:
     name: macOS Live Launcher Guard (root, real launchd)

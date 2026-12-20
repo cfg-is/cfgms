@@ -393,7 +393,7 @@ so the Linux and macOS unit legs skip them. Three further jobs, none a unit-test
 systemd), `macos-launcher-guard-live` on `macos-latest` (trigger `changes.outputs.macos == 'true'`, runs `^TestRealLaunchd`,
 real launchd) and `windows-launcher-guard-live` on `windows-latest` (trigger `changes.outputs.code == 'true'`, runs
 `^TestRealWindows`, the real Service Control Manager and Task Scheduler). Each job has `permissions: contents: read`;
-the Linux and macOS jobs have `timeout-minutes: 50`, the Windows job 60, because of their second test step (below). Each builds the test binary as the runner user (`go test -c`, so the Go caches stay
+the Linux job has `timeout-minutes: 90` (its second and third test steps, below), the macOS job 50 and the Windows job 60, because of their second test step (below). Each builds the test binary as the runner user (`go test -c`, so the Go caches stay
 runner-owned) and runs only that binary, restricted with `-test.run` to its pattern, from the package directory because the
 tests `go build` their helper programs from `./testdata`: under `sudo` on Linux and macOS, directly on Windows, where the
 hosted runner is already elevated. All three set `CFGMS_REQUIRE_REAL_MECHANISM=1`, which turns a skip of a real-mechanism
@@ -415,6 +415,21 @@ each job fetches the floor tag and builds that launcher as the runner user (Linu
 `scripts/compat/build-tag-steward.sh`, Windows from a `git archive` of the tag), passing it to the test run as
 `CFGMS_FLOOR_LAUNCHER`. The `windows-steward` leg builds the floor launcher the same way before its test step. Without
 `CFGMS_FLOOR_LAUNCHER` the tests build it from a local floor tag.
+The Linux job then runs `TestLiveFloorStewardFirstLauncherRollout` (`features/controller/api`, a Linux-only test file) as
+root with `CFGMS_LIVE_STEWARD_INSTALL=1`, restricted to `^TestLiveFloorStewardFirstLauncherRollout$` with
+`-test.timeout 30m`. The runner user extracts the floor tag's tree with `git archive` into `$RUNNER_TEMP/floor-src`
+(passed as `CFGMS_FLOOR_SRC`), and the warm step builds the floor release from it as root. The test builds the floor
+steward and launcher from that tree with `scripts/compat/build-tag-steward.sh --source-dir` (the tag's own recipe, the
+test publisher key baked in), installs the floor steward with its own `install --regtoken` (its launcher, its
+`cfgms-steward.service` with the token in the launcher's `--child-args`), declares a launcher (the floor steward places
+nothing), upgrades the steward to the current build through `POST /api/v1/stewards/upgrade` (the upgrade record commits and
+the same steward reports the new version under the floor launcher), and waits for the current steward to place the declared
+launcher, the guard to commit it and the controller to receive launcher v1.5.0 with change state committed. It then asserts
+the token is gone from the unit file and from the argv of the service's main process (which runs the new launcher's
+bytes), replaced by the placeholder `legacy-token-removed`, and that the steward the launcher started is given no
+`--regtoken`. It registers the token with `::add-mask::` and prints `***` for it in its diagnostics. With
+`CFGMS_LIVE_STEWARD_INSTALL=1` and no `CFGMS_FLOOR_SRC` it fails. Its cleanup uninstalls with the current steward's
+`uninstall --purge` and removes what the floor install left at the production paths.
 `build-gate-pr-stub` judges each job with its own
 `scripts/macos-gate-rule.sh` call (Linux and Windows with `$CODE_CHANGES` and the labels `Linux` and `Windows`, macOS with
 `$MACOS_CHANGES`), never in the unit-leg loop.

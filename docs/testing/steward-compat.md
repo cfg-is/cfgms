@@ -59,6 +59,16 @@ that for the floor version only, with a two-line adapter in the launcher layout 
 starts the unmodified floor binary. Broken-binary rollback is covered by the fleet
 tests (`test/e2e/fleet/launcher_upgrade_test.go`), not here.
 
+The adapter belongs to this harness, which starts the floor steward in a container
+rather than with the floor's own `install`. A steward installed by the floor
+release's own `install` keeps the floor's service definition, which passes
+`--regtoken <token>` to the launcher's child, across the upgrade to the current
+steward. That path is covered on a real Linux host with real systemd by
+`TestLiveFloorStewardFirstLauncherRollout` (`features/controller/api`, CI job
+`linux-launcher-guard-live`; see [CI test tiers](../development/ci-test-tiers.md)):
+the upgraded steward places its first rolled-out launcher, and the token is replaced
+by the placeholder `legacy-token-removed` in the unit file and the launcher's argv.
+
 Out of scope here: sending an unsupported command type to the floor steward (no
 operator route does so without an operator-signed envelope, which the harness
 does not have; the controller-side refusal is covered by controller tests),
@@ -95,6 +105,12 @@ stewards:
 3. runs the tag's own recipe there:
    `make build-steward build-steward-launcher VERSION=<tag>`;
 4. copies `cfgms-steward` and `cfgms-steward-launcher` to `<outdir>`.
+
+With `--source-dir <dir>` the script skips steps 1 and 2 and copies the tag's
+tree from `<dir>` (extracted earlier with `git archive`) into the fresh directory
+instead; `<dir>` is not written. A caller that may not run git on the checkout uses
+it: root in the `linux-launcher-guard-live` CI job, where the runner user extracts
+the floor tree first.
 
 The script never composes `go build` flags. The version, publisher-key default and
 other linker flags come from the tag's `Makefile`; a plain `go build` of the tag

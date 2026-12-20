@@ -104,6 +104,30 @@ func TestLiveStewardLauncherRollout(t *testing.T) {
 	if os.Getenv(liveInstallEnv) != "1" {
 		t.Skip("skipping: installs the production steward service at its production paths; set " + liveInstallEnv + "=1 on a disposable CI runner only")
 	}
+	r := setupLiveRollout(t, flowAnyHTTPPort, nil)
+	r.fail.enter("build")
+	r.build(t)
+	r.fail.enter("prepare host")
+	livePrepareHost(t, r.h)
+	r.reportOnFailure(t)
+	r.fail.enter("install")
+	r.install(t)
+
+	r.fail.enter("installed")
+	r.phaseInstalled(t)
+	r.fail.enter("rollout")
+	r.phaseRollout(t)
+	r.fail.enter("fallback")
+	r.phaseFallback(t)
+}
+
+// setupLiveRollout checks the host (privilege, no existing install, then check
+// when it is set), registers the cleanup that removes the install, and starts
+// the controller with its HTTPS API on httpAddr, LauncherFlowTenant created and
+// the route driver wired. The phases it ran report as "check host" and "setup
+// controller".
+func setupLiveRollout(t *testing.T, httpAddr string, check func(*liveHost)) *liveRollout {
+	t.Helper()
 	fail := newLiveFail(t)
 	// The machine's environment before any t.Setenv: install and uninstall get it.
 	// startFlowController moves ProgramData (Windows) for the in-process
@@ -112,6 +136,9 @@ func TestLiveStewardLauncherRollout(t *testing.T) {
 	fail.enter("check host")
 	h.requirePrivileged(t)
 	h.requireNoInstall(t)
+	if check != nil {
+		check(h)
+	}
 	// The bundle outlives the uninstall cleanup, which runs its steward:
 	// registered first, its removal runs last.
 	h.makeBundle(t)
@@ -119,24 +146,10 @@ func TestLiveStewardLauncherRollout(t *testing.T) {
 
 	fail.enter("setup controller")
 	ctrlLog := &liveControllerLog{Logger: logging.NewNoopLogger()}
-	ctrl := startFlowControllerLogged(t, ctrlLog)
+	ctrl := startFlowControllerLogged(t, ctrlLog, httpAddr)
 	ctrl.createTenant(t, controllerapi.LauncherFlowTenant)
 	driver := controllerapi.NewLauncherRolloutDriver(t, ctrl.ctrl.GetAPIServer())
-	r := &liveRollout{h: h, fail: fail, ctrl: ctrl, ctrlLog: ctrlLog, driver: driver, names: map[string]string{}}
-	fail.enter("build")
-	r.build(t)
-	fail.enter("prepare host")
-	livePrepareHost(t, h)
-	r.reportOnFailure(t)
-	fail.enter("install")
-	r.install(t)
-
-	fail.enter("installed")
-	r.phaseInstalled(t)
-	fail.enter("rollout")
-	r.phaseRollout(t)
-	fail.enter("fallback")
-	r.phaseFallback(t)
+	return &liveRollout{h: h, fail: fail, ctrl: ctrl, ctrlLog: ctrlLog, driver: driver, names: map[string]string{}}
 }
 
 // liveMaxAnnotations bounds the error annotations of the test: GitHub Actions
@@ -395,6 +408,12 @@ type liveRollout struct {
 	names      map[string]string
 	stewardID  string
 	installOut string
+	// secret is a value the diagnostics never print (a registration token
+	// written into the service definition); they show liveSecretMask instead.
+	secret string
+	// moreDiagnostics, when set, adds parts to the failure diagnostics, after
+	// the controller view and launcher markers.
+	moreDiagnostics func() [][2]string
 
 	mu sync.Mutex
 	// seen are the distinct controller views observed, oldest first.
@@ -513,23 +532,39 @@ func (r *liveRollout) install(t *testing.T) {
 // phaseInstalled: the installed steward registers and reports launcher v1.0.0.
 func (r *liveRollout) phaseInstalled(t *testing.T) {
 	t.Helper()
-	cs := r.ctrl.ctrl.GetControllerService()
-	r.waitFor(t, 4*time.Minute, "the installed steward to register in tenant "+controllerapi.LauncherFlowTenant, func() (bool, string) {
-		fleet := cs.ListFleetStewards(ctxkeys.WithSystem(context.Background()))
-		for _, s := range fleet {
-			if s.TenantID == controllerapi.LauncherFlowTenant {
-				r.stewardID = s.ID
-				return true, ""
-			}
-		}
-		return false, fmt.Sprintf("%d stewards in the fleet, none in tenant %s", len(fleet), controllerapi.LauncherFlowTenant)
-	})
-	t.Logf("installed steward registered as %s", r.stewardID)
+	r.waitRegistered(t)
 	rep := r.waitReport(t, 2*time.Minute, "a report with launcher version "+liveInstalledLauncher, func(rep liveReport) bool {
 		return rep.LauncherVersion == liveInstalledLauncher
 	})
 	r.requireFixedPath(t, r.bins.installed, "the installed launcher "+liveInstalledLauncher)
 	t.Logf("phase installed: controller view %s", rep)
+}
+
+// waitRegistered waits until the installed steward registered in
+// LauncherFlowTenant and records its ID.
+func (r *liveRollout) waitRegistered(t *testing.T) {
+	t.Helper()
+	r.waitFor(t, 4*time.Minute, "the installed steward to register in tenant "+controllerapi.LauncherFlowTenant, func() (bool, string) {
+		ids := r.tenantStewards()
+		if len(ids) > 0 {
+			r.stewardID = ids[0]
+			return true, ""
+		}
+		return false, "no steward in tenant " + controllerapi.LauncherFlowTenant
+	})
+	t.Logf("installed steward registered as %s", r.stewardID)
+}
+
+// tenantStewards returns the IDs of the stewards the controller's fleet holds
+// in LauncherFlowTenant.
+func (r *liveRollout) tenantStewards() []string {
+	var ids []string
+	for _, s := range r.ctrl.ctrl.GetControllerService().ListFleetStewards(ctxkeys.WithSystem(context.Background())) {
+		if s.TenantID == controllerapi.LauncherFlowTenant {
+			ids = append(ids, s.ID)
+		}
+	}
+	return ids
 }
 
 // phaseRollout: v1.5.0 is published, approved and declared; the steward places it,
@@ -741,8 +776,9 @@ func (r *liveRollout) reportOnFailure(t *testing.T) {
 		}
 		r.fail.reportPhase()
 		for _, part := range r.diagnostics() {
-			t.Logf("--- %s ---\n%s", part[0], part[1])
-			r.fail.annotate(part[0], part[1])
+			text := r.masked(part[1])
+			t.Logf("--- %s ---\n%s", part[0], text)
+			r.fail.annotate(part[0], text)
 		}
 	})
 }
@@ -773,6 +809,9 @@ func (r *liveRollout) diagnostics() [][2]string {
 
 	// Most telling first: the annotations stop at liveMaxAnnotations.
 	parts := [][2]string{{"controller view and launcher markers", view.String() + markers.String()}}
+	if r.moreDiagnostics != nil {
+		parts = append(parts, r.moreDiagnostics()...)
+	}
 	parts = append(parts, liveServiceDiagnostics()...)
 	parts = append(parts, [2]string{"guard log " + launcherupdate.GuardLogPath(p), liveFileText(launcherupdate.GuardLogPath(p))})
 	for _, l := range liveNewestLogs(liveLogPaths(r.h.env), liveLogFiles) {
@@ -781,6 +820,18 @@ func (r *liveRollout) diagnostics() [][2]string {
 	return append(parts,
 		[2]string{"controller warnings and errors", r.ctrlLog.String()},
 		[2]string{"install output", r.installOut})
+}
+
+// liveSecretMask replaces a secret in the diagnostics and the test log.
+const liveSecretMask = "***"
+
+// masked is s with every occurrence of the rollout's secret replaced by
+// liveSecretMask.
+func (r *liveRollout) masked(s string) string {
+	if r.secret == "" {
+		return s
+	}
+	return strings.ReplaceAll(s, r.secret, liveSecretMask)
 }
 
 // liveLogFiles is how many steward log files the diagnostics print.

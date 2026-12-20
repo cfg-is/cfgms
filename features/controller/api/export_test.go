@@ -6,7 +6,9 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -34,13 +36,14 @@ type LauncherRolloutDriver struct {
 }
 
 // NewLauncherRolloutDriver wires a test publisher key into srv (the key publish
-// verifies launcher signatures with) and registers the launcher and launcher
-// rollout routes on a router of its own over srv.
+// verifies launcher and steward binary signatures with) and registers the steward
+// binary, steward upgrade, launcher and launcher rollout routes on a router of its
+// own over srv.
 func NewLauncherRolloutDriver(t *testing.T, srv *Server) *LauncherRolloutDriver {
 	t.Helper()
-	return &LauncherRolloutDriver{
-		f: launcherRolloutFixtureOn(launcherFixtureOn(newApproveFixtureOn(t, srv, newStewardBinaryFixture(t)))),
-	}
+	f := launcherRolloutFixtureOn(launcherFixtureOn(newApproveFixtureOn(t, srv, newStewardBinaryFixture(t))))
+	registerStewardUpgradeRoutes(srv, f.router.PathPrefix("/api/v1").Subrouter())
+	return &LauncherRolloutDriver{f: f}
 }
 
 // PublisherTrustStore holds the test publisher key. A steward given it verifies
@@ -76,6 +79,38 @@ func (d *LauncherRolloutDriver) StartLauncherRollout(stewardID, version string) 
 	return d.f.start(string(body))
 }
 
+// PublishStewardBinary publishes content, signed with the test publisher key, as
+// the steward binary of version for platform/arch in LauncherFlowTenant, through
+// the publish handler as a machine principal of that tenant (the publish route
+// admits one; an approval is still a person's).
+func (d *LauncherRolloutDriver) PublishStewardBinary(version, platform, arch string, content []byte) *httptest.ResponseRecorder {
+	return publishKind(d.f.srv, d.f.srv.handlePublishStewardBinary,
+		"/api/v1/installer/steward-binaries/"+version+"/"+platform+"/"+arch, version, platform, arch,
+		d.f.fix.signContent(content, version, platform, arch), content, false)
+}
+
+// ApproveStewardBinary approves the published steward binary content through POST
+// /api/v1/installer/steward-binaries/{version}/{platform}/{arch}/approve as a
+// person with a presence tap.
+func (d *LauncherRolloutDriver) ApproveStewardBinary(version, platform, arch string, content []byte) *httptest.ResponseRecorder {
+	return d.f.approveHash(approverPrincipal("alice"), version, platform, arch, hexSHA256(content))
+}
+
+// DispatchStewardUpgrade dispatches the approved steward binary of version for
+// platform/arch to stewardID through POST /api/v1/stewards/upgrade as a person
+// with the dispatch permission and a tap. A 202 response carries data.upgrade_id.
+func (d *LauncherRolloutDriver) DispatchStewardUpgrade(stewardID, version, platform, arch string) *httptest.ResponseRecorder {
+	body, err := json.Marshal(dispatchUpgradeRequest{Selector: "id:" + stewardID, Version: version, Platform: platform, Arch: arch})
+	require.NoError(d.f.t, err)
+	return d.f.do(lrDispatcher(), http.MethodPost, "/api/v1/stewards/upgrade", string(body), true)
+}
+
+// StewardUpgradeStatus reads the upgrade record upgradeID through GET
+// /api/v1/stewards/upgrade/{upgrade_id}; data.status is its state.
+func (d *LauncherRolloutDriver) StewardUpgradeStatus(upgradeID string) *httptest.ResponseRecorder {
+	return d.f.do(lrDispatcher(), http.MethodGet, "/api/v1/stewards/upgrade/"+url.PathEscape(upgradeID), "", false)
+}
+
 // ConfigUpdateDeliveries returns the durable config-update delivery records
 // (sync_config) the controller holds for stewardID.
 func (d *LauncherRolloutDriver) ConfigUpdateDeliveries(stewardID string) []*business.CommandRecord {
@@ -96,3 +131,7 @@ func (d *LauncherRolloutDriver) ConfigUpdateDeliveries(stewardID string) []*busi
 // outside GitHub Actions), for failure details a test in package api_test must
 // make readable without the job log.
 func CIError(title, msg string) { ciError(title, msg) }
+
+// CIMask registers value as a secret with GitHub Actions, so the job log shows
+// *** for it (nothing outside GitHub Actions).
+func CIMask(value string) { ciMask(value) }
