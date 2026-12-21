@@ -13,9 +13,12 @@ One-time bootstrap for agent dispatch. Builds the container image, sets up crede
 
 ## Execution Flow
 
+Every `docker` command below runs after `source .claude/tooling/scripts/lib/container-runtime.sh` in the same shell. `docker` is then a function that calls the host's selected runtime (`~/.config/cfgms/container-runtime`: docker or podman). Without it, a podman host builds into Docker's image store, which the pipeline never reads.
+
 1. **Check prerequisites**:
    ```bash
-   docker info >/dev/null 2>&1  # Docker running?
+   source .claude/tooling/scripts/lib/container-runtime.sh
+   docker info >/dev/null 2>&1  # container runtime running?
    gh auth status               # GitHub authenticated?
    ```
    If either fails, provide specific fix instructions and stop.
@@ -48,6 +51,7 @@ One-time bootstrap for agent dispatch. Builds the container image, sets up crede
    ```bash
    CC_VERSION=$(curl -fsSL "https://registry.npmjs.org/@anthropic-ai/claude-code" | jq -r '.["dist-tags"].stable')
    CODEX_VERSION=$(curl -fsSL "https://registry.npmjs.org/@openai/codex" | jq -r '.["dist-tags"].latest')
+   source .claude/tooling/scripts/lib/container-runtime.sh
    docker build --label "cfgms.build_inputs_hash=$(git -C .claude/tooling rev-parse --verify HEAD:devcontainer)" --build-arg "CLAUDE_CODE_VERSION_OVERRIDE=${CC_VERSION}" --label "cfgms.claude_code_version=${CC_VERSION}" --build-arg "CODEX_CLI_VERSION_OVERRIDE=${CODEX_VERSION}" --label "cfgms.codex_version=${CODEX_VERSION}" -t cfg-agent:latest -f .claude/tooling/devcontainer/Dockerfile .
    ```
    For rebuild: `docker build --no-cache --label "cfgms.build_inputs_hash=$(git -C .claude/tooling rev-parse --verify HEAD:devcontainer)" --build-arg "CLAUDE_CODE_VERSION_OVERRIDE=${CC_VERSION}" --label "cfgms.claude_code_version=${CC_VERSION}" --build-arg "CODEX_CLI_VERSION_OVERRIDE=${CODEX_VERSION}" --label "cfgms.codex_version=${CODEX_VERSION}" -t cfg-agent:latest -f .claude/tooling/devcontainer/Dockerfile .`
@@ -110,6 +114,7 @@ One-time bootstrap for agent dispatch. Builds the container image, sets up crede
 
 9. **Verify setup** (after image build completes):
    ```bash
+   source .claude/tooling/scripts/lib/container-runtime.sh
    docker run --rm --entrypoint claude cfg-agent:latest --version  # Should print claude version
    ```
 

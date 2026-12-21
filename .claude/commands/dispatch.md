@@ -31,7 +31,8 @@ Headless issue, branch and PR-fix work runs under the FSM supervisor (`.claude/t
    - `--dry-run` → set dry run flag (preview without side effects)
 
 3. **Check prerequisites** (skip in dry-run):
-   - Verify Docker is running: `docker info >/dev/null 2>&1`
+   - Use the host's selected runtime: run `source .claude/tooling/scripts/lib/container-runtime.sh` first, in the same shell; `docker` is then a function over it. `<runtime>` below is `$CFGMS_CONTAINER_RUNTIME` (docker or podman).
+   - Verify the runtime is running: `docker info >/dev/null 2>&1`
    - Verify agent image exists: `docker image inspect cfg-agent:latest >/dev/null 2>&1`
    - If image missing, tell user to run `/agent-setup` first
    - The headless launch path refuses a stale image: when `cfg-agent:latest`'s `cfgms.build_inputs_hash` label is not this checkout's `.claude/tooling/devcontainer` tree, `po-act.sh` prints `IMAGE_STALE:<image>:<checkout>` and `…_REFUSED:<target>:image_stale` (exit 3) and never rebuilds the image itself. Tell the user to run `/agent-setup rebuild`.
@@ -154,8 +155,8 @@ The target determines how the clone is created; the launch is always the same (`
 
    d. **Tell the user**:
       "Interactive session starting. Connect at https://claude.ai/code — look for session named `<BRANCH>`."
-      "To view the session URL: `docker logs cfg-agent-interactive-<sanitized>`"
-      "To drop into a shell: `docker exec -it cfg-agent-interactive-<sanitized> bash`"
+      "To view the session URL: `<runtime> logs cfg-agent-interactive-<sanitized>`"
+      "To drop into a shell: `<runtime> exec -it cfg-agent-interactive-<sanitized> bash`"
       No label updates — interactive is user-driven.
 
 ### 4e. Acceptance-Review Dispatch
