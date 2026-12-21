@@ -328,7 +328,7 @@ The judge answers in one of three ways:
 |---|---|
 | **Decided**, with the canon decision it rests on | Follow it. It is binding. Name the verdict file in the slice claim. |
 | **Sent back** | Your question was wrong or already answered. Fix the question or read what it points to. |
-| **Held** for the founder | Keep working on what does not depend on the answer. Do not take the path that cannot be undone. The answer appears live as `held-<slug>.md` in this epic's notes folder in `/memory/`, or in `/canon/decisions/`. Look there at the start of each turn. |
+| **Held** for the founder | Keep working on what does not depend on the answer. Do not take the path that cannot be undone. The answer appears live as `orc-held-<slug>.md` in this epic's notes folder in `/memory/`, or in `/canon/decisions/`. Look there at the start of each turn. |
 
 Do not ask the same question twice in other words to get another answer. Do
 not decide a held question yourself.
