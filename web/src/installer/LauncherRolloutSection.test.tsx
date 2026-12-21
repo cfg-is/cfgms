@@ -5,6 +5,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import LauncherRolloutSection from './LauncherRolloutSection.tsx'
+import { contractCall, contractResponse } from './launcherApiContract.ts'
 
 const fetchMock = vi.fn<typeof fetch>()
 
@@ -17,9 +18,6 @@ afterEach(() => {
   cleanup()
   vi.unstubAllGlobals()
 })
-
-const res = (status: number, body: unknown) =>
-  new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
 
 const type = (id: string, value: string) => fireEvent.change(screen.getByTestId(id), { target: { value } })
 const click = (id: string) => fireEvent.click(screen.getByTestId(id))
@@ -48,39 +46,46 @@ describe('LauncherRolloutSection', () => {
   })
 
   it('shows a declared launcher with its downgrade state', async () => {
-    fetchMock.mockResolvedValue(res(200, { steward_id: 's1', version: 'v1.2.3', allow_downgrade: true, declared: true }))
+    fetchMock.mockResolvedValue(contractResponse('rollout.get.steward.rolled_back', { steward_id: 's1', older_version: 'v1.2.3' }))
     render(<LauncherRolloutSection />)
     type('launcher-target', 's1')
     click('launcher-load-btn')
     await waitFor(() => expect(screen.getByTestId('launcher-declaration')).toHaveTextContent('v1.2.3'))
     expect(screen.getByTestId('launcher-declaration')).toHaveTextContent('downgrade authorized')
-    expect(call(0).url).toBe('/api/v1/launcher-rollout?steward_id=s1')
+    const want = contractCall('rollout.get.steward.rolled_back', { steward_id: 's1' })
+    expect(want.url).toBe('/api/v1/launcher-rollout?steward_id=s1')
+    expect(call(0)).toMatchObject({ url: want.url, method: want.method })
   })
 
   it('shows the undeclared state', async () => {
-    fetchMock.mockResolvedValue(res(200, { tenant_id: 'root/a', version: '', allow_downgrade: false, declared: false }))
+    fetchMock.mockResolvedValue(contractResponse('rollout.get.tenant.undeclared', { tenant_id: 'root/a' }))
     render(<LauncherRolloutSection />)
     fireEvent.change(screen.getByTestId('launcher-target-kind'), { target: { value: 'tenant' } })
     type('launcher-target', 'root/a')
     click('launcher-load-btn')
     await waitFor(() => expect(screen.getByTestId('launcher-declaration')).toHaveTextContent('No launcher rollout declared'))
-    expect(call(0).url).toBe('/api/v1/launcher-rollout?tenant_id=root%2Fa')
+    const want = contractCall('rollout.get.tenant.undeclared', { tenant_id: 'root/a' })
+    expect(want.url).toBe('/api/v1/launcher-rollout?tenant_id=root%2Fa')
+    expect(call(0)).toMatchObject({ url: want.url, method: want.method })
   })
 
   it('rolls out without a confirm and shows the result', async () => {
-    fetchMock.mockResolvedValue(res(200, { tenant_id: 'root/a', version: 'v2.0.0', allow_downgrade: false, declared: true }))
+    const vars = { tenant_id: 'root/a', version: 'v2.0.0' }
+    fetchMock.mockResolvedValue(contractResponse('rollout.start.tenant', vars))
     render(<LauncherRolloutSection />)
     fireEvent.change(screen.getByTestId('launcher-target-kind'), { target: { value: 'tenant' } })
     type('launcher-target', 'root/a')
     type('launcher-version', 'v2.0.0')
     click('launcher-rollout-btn')
     await waitFor(() => expect(screen.getByTestId('launcher-note')).toHaveTextContent('Launcher v2.0.0 declared.'))
-    expect(call(0)).toEqual({ url: '/api/v1/launcher-rollout', method: 'POST', body: { tenant_id: 'root/a', version: 'v2.0.0' } })
+    const want = contractCall('rollout.start.tenant', vars)
+    expect(want).toMatchObject({ url: '/api/v1/launcher-rollout', method: 'POST', body: { tenant_id: 'root/a', version: 'v2.0.0' } })
+    expect(call(0)).toEqual({ url: want.url, method: want.method, body: want.body })
     expect(screen.getByTestId('launcher-declaration')).toHaveTextContent('downgrade not authorized')
   })
 
   it('halt needs a confirm and can be cancelled', async () => {
-    fetchMock.mockResolvedValue(res(200, { steward_id: 's1', version: '', allow_downgrade: false, declared: false }))
+    fetchMock.mockResolvedValue(contractResponse('rollout.halt.steward', { steward_id: 's1' }))
     render(<LauncherRolloutSection />)
     type('launcher-target', 's1')
     click('launcher-halt-btn')
@@ -91,12 +96,14 @@ describe('LauncherRolloutSection', () => {
     click('launcher-halt-btn')
     click('launcher-confirm-btn')
     await waitFor(() => expect(screen.getByTestId('launcher-declaration')).toHaveTextContent('No launcher rollout declared'))
-    expect(call(0)).toEqual({ url: '/api/v1/launcher-rollout/halt', method: 'POST', body: { steward_id: 's1' } })
+    const want = contractCall('rollout.halt.steward', { steward_id: 's1' })
+    expect(want).toMatchObject({ url: '/api/v1/launcher-rollout/halt', method: 'POST', body: { steward_id: 's1' } })
+    expect(call(0)).toEqual({ url: want.url, method: want.method, body: want.body })
     expect(screen.queryByTestId('launcher-confirm-row')).toBeNull()
   })
 
   it('roll back needs a shown declaration and says from/to in the confirm', async () => {
-    fetchMock.mockResolvedValue(res(200, { steward_id: 's1', version: 'v2.0.0', allow_downgrade: false, declared: true }))
+    fetchMock.mockResolvedValue(contractResponse('rollout.get.steward.declared', { steward_id: 's1', version: 'v2.0.0' }))
     render(<LauncherRolloutSection />)
     type('launcher-target', 's1')
     type('launcher-version', 'v1.0.0')
@@ -104,18 +111,21 @@ describe('LauncherRolloutSection', () => {
     click('launcher-load-btn')
     await waitFor(() => expect(screen.getByTestId('launcher-rollback-btn')).toBeEnabled())
     fetchMock.mockClear()
-    fetchMock.mockResolvedValue(res(200, { steward_id: 's1', version: 'v1.0.0', allow_downgrade: true, declared: true }))
+    const vars = { steward_id: 's1', older_version: 'v1.0.0' }
+    fetchMock.mockResolvedValue(contractResponse('rollout.rollback.steward', vars))
     click('launcher-rollback-btn')
     expect(screen.getByTestId('launcher-confirm-row')).toHaveTextContent('from v2.0.0 to v1.0.0')
     expect(screen.getByTestId('launcher-confirm-row')).toHaveTextContent('authorizes a launcher downgrade')
     expect(fetchMock).not.toHaveBeenCalled()
     click('launcher-confirm-btn')
     await waitFor(() => expect(screen.getByTestId('launcher-declaration')).toHaveTextContent('downgrade authorized'))
-    expect(call(0)).toEqual({ url: '/api/v1/launcher-rollout/rollback', method: 'POST', body: { steward_id: 's1', version: 'v1.0.0' } })
+    const want = contractCall('rollout.rollback.steward', vars)
+    expect(want).toMatchObject({ url: '/api/v1/launcher-rollout/rollback', method: 'POST', body: { steward_id: 's1', version: 'v1.0.0' } })
+    expect(call(0)).toEqual({ url: want.url, method: want.method, body: want.body })
   })
 
   it('roll back stays disabled when nothing is declared', async () => {
-    fetchMock.mockResolvedValueOnce(res(200, { steward_id: 's1', version: '', allow_downgrade: false, declared: false }))
+    fetchMock.mockResolvedValueOnce(contractResponse('rollout.get.steward.undeclared', { steward_id: 's1' }))
     render(<LauncherRolloutSection />)
     type('launcher-target', 's1')
     type('launcher-version', 'v1.0.0')
@@ -125,13 +135,15 @@ describe('LauncherRolloutSection', () => {
   })
 
   it('shows the 409 refusal of a rollback', async () => {
-    fetchMock.mockResolvedValueOnce(res(200, { steward_id: 's1', version: 'v2.0.0', allow_downgrade: false, declared: true }))
+    fetchMock.mockResolvedValueOnce(contractResponse('rollout.get.steward.declared', { steward_id: 's1', version: 'v2.0.0' }))
     render(<LauncherRolloutSection />)
     type('launcher-target', 's1')
     type('launcher-version', 'v3.0.0')
     click('launcher-load-btn')
     await waitFor(() => expect(screen.getByTestId('launcher-rollback-btn')).toBeEnabled())
-    fetchMock.mockResolvedValueOnce(res(409, { error: { message: 'version is not older than the declaration' } }))
+    fetchMock.mockResolvedValueOnce(
+      contractResponse('rollout.rollback.not_older', { message: 'version is not older than the declaration' }),
+    )
     click('launcher-rollback-btn')
     click('launcher-confirm-btn')
     expect(await screen.findByRole('alert')).toHaveTextContent('Rollback failed — version is not older than the declaration')
@@ -144,14 +156,14 @@ describe('LauncherRolloutSection', () => {
     type('launcher-target', 'A')
     click('launcher-load-btn')
     type('launcher-target', 'B')
-    resolveA(res(200, { steward_id: 'A', version: 'v9.9.9', allow_downgrade: false, declared: true }))
+    resolveA(contractResponse('rollout.get.steward.declared', { steward_id: 'A', version: 'v9.9.9' }))
     await new Promise((r) => setTimeout(r, 20))
     expect(screen.queryByTestId('launcher-declaration')).toBeNull()
     expect(screen.getByTestId('launcher-rollback-btn')).toBeDisabled()
   })
 
   it('switching target clears the declaration and pending confirm', async () => {
-    fetchMock.mockResolvedValue(res(200, { steward_id: 's1', version: 'v1.2.3', allow_downgrade: false, declared: true }))
+    fetchMock.mockResolvedValue(contractResponse('rollout.get.steward.declared', { steward_id: 's1', version: 'v1.2.3' }))
     render(<LauncherRolloutSection />)
     type('launcher-target', 's1')
     click('launcher-load-btn')
@@ -160,11 +172,11 @@ describe('LauncherRolloutSection', () => {
     fireEvent.change(screen.getByTestId('launcher-target-kind'), { target: { value: 'tenant' } })
     expect(screen.queryByTestId('launcher-declaration')).toBeNull()
     expect(screen.queryByTestId('launcher-confirm-row')).toBeNull()
-    expect(screen.getByTestId('launcher-target')).toHaveAttribute('placeholder', 'root/msp-a/client-1')
+    expect(screen.getByTestId('launcher-target')).toHaveAttribute('placeholder', 'acme-corp')
   })
 
   it('shows a server error in an alert', async () => {
-    fetchMock.mockResolvedValue(res(404, { error: { message: 'launcher v9.9.9 is not approved' } }))
+    fetchMock.mockResolvedValue(contractResponse('rollout.start.unapproved', { message: 'launcher v9.9.9 is not approved' }))
     render(<LauncherRolloutSection />)
     type('launcher-target', 's1')
     type('launcher-version', 'v9.9.9')

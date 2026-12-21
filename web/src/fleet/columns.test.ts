@@ -4,8 +4,18 @@
 import { describe, expect, it } from 'vitest'
 import { COLUMNS, launcherChangeDisplay, launcherDisplay } from './columns.ts'
 import type { Steward } from './columns.ts'
+import { parseStewardPage } from './useStewards.ts'
+import { unwrapEnvelope } from '../api/client.ts'
+import { contractCall } from '../installer/launcherApiContract.ts'
 
 const launcher = COLUMNS.find((c) => c.key === 'launcher')
+
+/** The first steward of the controller's list response in the launcher API contract. */
+function contractSteward(vars: Record<string, string>): Steward {
+  const steward = parseStewardPage(unwrapEnvelope(contractCall('stewards.list', vars).response)).stewards[0]
+  if (steward === undefined) throw new Error('the contract steward list is empty')
+  return steward
+}
 
 function withAttrs(attributes: Record<string, string>, extra: Partial<Steward> = {}): Steward {
   return { id: 'stw-1', dna: { hostname: 'h', attributes }, ...extra }
@@ -21,6 +31,7 @@ describe('launcher column', () => {
 
   it('shows the API launcher_version', () => {
     expect(launcher?.value({ id: 's', launcher_version: '1.4.2' })).toBe('1.4.2')
+    expect(launcher?.value(contractSteward({ steward_id: 's', launcher_version: '1.4.2', launcher_sha256: 'ff'.repeat(32) }))).toBe('1.4.2')
   })
 
   it('falls back to the DNA attribute', () => {
@@ -79,6 +90,8 @@ describe('launcher change column', () => {
   it('shows the API state and version', () => {
     const s = { id: 's', launcher_change_state: 'committed', launcher_change_version: 'v1.4.0' }
     expect(change?.value(s)).toBe('committed (v1.4.0)')
+    // The state the controller sends in the contract, with its version.
+    expect(change?.value(contractSteward({ steward_id: 's', launcher_change_version: 'v1.4.0' }))).toBe('rolled back (v1.4.0)')
   })
 
   it('falls back to the DNA attributes and prefers the API fields', () => {

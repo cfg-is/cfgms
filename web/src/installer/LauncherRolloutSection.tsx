@@ -3,7 +3,7 @@
 
 /*
  * Launcher rollout (Epic #6896) — declare, halt or roll back the launcher
- * version for one steward or one tenant path. The approved-launcher list is not
+ * version for one steward or one tenant (by tenant ID). The approved-launcher list is not
  * exposed by useArtifacts, so the version is a validated text input. Server
  * values reach the DOM as JSX text only.
  */
@@ -29,7 +29,7 @@ export default function LauncherRolloutSection() {
   const versionOk = isValidLauncherVersion(version)
   const versionInvalid = version.trim() !== '' && !versionOk
   const declaredVersion = declaration?.declared ? declaration.version : null
-  const noun = kind === 'steward' ? 'steward' : 'tenant path'
+  const noun = kind === 'steward' ? 'steward' : 'tenant ID'
 
   function changeTarget(next: () => void) {
     next()
@@ -62,17 +62,17 @@ export default function LauncherRolloutSection() {
             data-testid="launcher-target-kind"
           >
             <option value="steward">Steward</option>
-            <option value="tenant">Group (tenant path)</option>
+            <option value="tenant">Group (tenant)</option>
           </select>
         </label>
         <label className="field-label">
-          {kind === 'steward' ? 'Steward ID' : 'Tenant path'}
+          {kind === 'steward' ? 'Steward ID' : 'Tenant ID'}
           <input
             type="text"
             className="wf-input mono2"
             value={targetValue}
             onChange={(e) => changeTarget(() => setTargetValue(e.target.value))}
-            placeholder={kind === 'steward' ? 'steward-1' : 'root/msp-a/client-1'}
+            placeholder={kind === 'steward' ? 'steward-1' : 'acme-corp'}
             data-testid="launcher-target"
           />
         </label>
