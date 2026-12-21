@@ -245,7 +245,35 @@ func (e *QueuedExecution) Pinned() bool { return e.pin != nil }
 // stored still match. A pinned one also covers the pin's owner tenant, version and
 // approval hash, so two runs pinned to different versions or content are separate
 // executions.
+//
+// An execution that records an origin also covers the origin's identity (kind, ID,
+// tenant, owner, permission, set-up time and, for a trigger run now, who ran it),
+// so a person's run now is never dropped as a duplicate of a schedule's queued
+// entry for the same content: revoking the schedule cancels its entry only, and
+// only a person's run reaches a locked-down steward. The run's start time is not
+// part of it, so repeat fires of one set-up, and repeat runs now by one person,
+// still de-duplicate. An execution without an origin keeps the key it always had.
 func (e *QueuedExecution) dedupKey(scriptRef, deviceID string) string {
+	base := e.contentDedupKey(scriptRef, deviceID)
+	if e.origin == nil {
+		return base
+	}
+	return ApprovalDigest("cfgms/queue-dedup/with-origin/v1", append([]string{base}, originDedupFields(e.origin)...)...)
+}
+
+// originDedupFields lists the identity fields of an origin, and of the origin
+// behind it (By), for the de-duplication key. StartedAt is left out on purpose.
+func originDedupFields(o *business.RunOrigin) []string {
+	fields := []string{o.Kind, o.ID, o.Tenant, o.Owner, o.Permission, o.AuthorizedAt.UTC().Format(time.RFC3339Nano)}
+	if o.By == nil {
+		return append(fields, "by:none")
+	}
+	return append(append(fields, "by:some"), originDedupFields(o.By)...)
+}
+
+// contentDedupKey is the part of the key that covers the script, device,
+// parameters and pin.
+func (e *QueuedExecution) contentDedupKey(scriptRef, deviceID string) string {
 	base := ComputeParamHash(scriptRef, deviceID, e.Parameters, e.Kind, e.Action)
 	if e.pin == nil {
 		return base
