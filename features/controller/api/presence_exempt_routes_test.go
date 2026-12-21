@@ -73,6 +73,12 @@ var exemptCases = []exemptCase{
 	// the read takes workflow:read, which carries no tap.
 	{http.MethodPut, "/api/v1/workflows/{id}/versions/{version}/permissions", "/api/v1/workflows/w1/versions/1.0.0/permissions", "workflow:write", "workflow", "write", true},
 	{http.MethodGet, "/api/v1/workflows/{id}/versions/{version}/permissions", "/api/v1/workflows/w1/versions/1.0.0/permissions", "workflow:read", "workflow", "read", false},
+	// workflow:execute (Epic #6900): the library reads that pick a script and the run state
+	// of a version change nothing and take no tap; the run itself still does.
+	{http.MethodGet, "/api/v1/scripts", "/api/v1/scripts", "workflow:execute", "workflow", "execute", false},
+	{http.MethodGet, "/api/v1/scripts/{id}", "/api/v1/scripts/s1", "workflow:execute", "workflow", "execute", false},
+	{http.MethodGet, "/api/v1/scripts/{id}/versions/{version}/run-workflow", "/api/v1/scripts/s1/versions/1.0.0/run-workflow", "workflow:execute", "workflow", "execute", false},
+	{http.MethodPost, "/api/v1/workflows/{id}/execute", "/api/v1/workflows/w1/execute", "workflow:execute", "workflow", "execute", true},
 }
 
 func presenceStrongPrincipal(perm string) *Principal {
@@ -102,7 +108,7 @@ func assertPresenceChallenge(t *testing.T, rec *httptest.ResponseRecorder, permi
 func TestPresenceExemptRoutes_GatedAndExempt(t *testing.T) {
 	server := setupTestServer(t)
 	for _, c := range exemptCases {
-		t.Run(c.method+" "+c.template, func(t *testing.T) {
+		t.Run(c.method+" "+c.template+" "+c.permission, func(t *testing.T) {
 			rec := serveOnRoute(server, c.method, c.template, c.resource, c.action, presenceOK, newExemptRequest(c))
 			if c.gated {
 				assertPresenceChallenge(t, rec, c.permission)

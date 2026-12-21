@@ -81,6 +81,10 @@ var scriptListCmd = &cobra.Command{
 	Short: "List scripts in the controller's library",
 	Long: `Display scripts from the git-backed script library on the controller.
 
+Prints the ID and name of each script. Needs script:admin, or workflow:execute
+to pick a script to run (the run-pick view; 'cfg script show <id>' prints its
+fields for one script).
+
 Examples:
   cfg script list --url=https://controller.example.com --bundle=/path/to/admin.bundle.yaml`,
 	RunE: runScriptList,
@@ -91,6 +95,9 @@ var scriptShowCmd = &cobra.Command{
 	Use:   "show <id>",
 	Short: "Show a script from the library",
 	Long: `Display metadata and content for a specific script from the controller's library.
+
+With only workflow:execute (no script:admin) the answer is the run-pick view: no
+script content and no administrator fields.
 
 Examples:
   cfg script show backup-all --url=https://controller.example.com --bundle=/path/to/admin.bundle.yaml`,

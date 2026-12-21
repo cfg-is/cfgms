@@ -50,6 +50,7 @@ function makeScript(overrides: Partial<ScriptMetadata> = {}): ScriptMetadata {
     created_at: '2026-01-01T00:00:00Z',
     updated_at: '2026-01-01T00:00:00Z',
     idempotent: true,
+    run_pick: false,
     ...overrides,
   }
 }
@@ -500,6 +501,61 @@ describe('RunPanel — Run now [REQUIRED]', () => {
     })
     fireEvent.change(screen.getByTestId('command-content'), { target: { value: 'uptime' } })
     expect(screen.getByTestId('run-command-btn')).toBeEnabled()
+  })
+})
+
+describe('RunPanel — a person with workflow:execute only', () => {
+  it('an execution read refused with 403 says the run started and shows the execution id, not a failure', async () => {
+    installScriptRoutes()
+    const base = fetchMock.getMockImplementation()!
+    fetchMock.mockImplementation((input, init) => {
+      if (String(input).includes(`/executions/${EXEC_ID}`)) {
+        return Promise.resolve(plainJson({ error: 'forbidden', code: 'FORBIDDEN' }, 403))
+      }
+      return base(input, init)
+    })
+    renderRunPanel()
+    await resolveAndConfirm()
+    fireEvent.click(screen.getByTestId('run-confirm-btn'))
+
+    const note = await screen.findByTestId('run-started-unfollowed')
+    expect(note).toHaveTextContent('The run started')
+    expect(note).toHaveTextContent(EXEC_ID)
+    expect(note).toHaveTextContent('workflow:read')
+    expect(screen.queryByTestId('run-error')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('run-detail')).not.toBeInTheDocument()
+    expect(executeCalls()).toHaveLength(1)
+  })
+
+  it('a refused steward listing (403) does not block the run: the confirm has no count', async () => {
+    installScriptRoutes()
+    const base = fetchMock.getMockImplementation()!
+    fetchMock.mockImplementation((input, init) => {
+      if (String(input).startsWith('/api/v1/stewards')) {
+        return Promise.resolve(plainJson({ error: 'forbidden' }, 403))
+      }
+      return base(input, init)
+    })
+    renderRunPanel()
+    fireEvent.change(screen.getByRole('textbox', { name: /target selector/i }), { target: { value: 'tag:prod' } })
+    fireEvent.click(screen.getByTestId('resolve-btn'))
+    await waitFor(() => expect(screen.getByTestId('run-resolve-unavailable')).toBeInTheDocument())
+    expect(screen.queryByTestId('run-resolve-error')).not.toBeInTheDocument()
+    await waitFor(() => expect(screen.getByTestId('run-btn')).toBeEnabled())
+    fireEvent.click(screen.getByTestId('run-btn'))
+    expect(screen.getByTestId('run-confirm-count')).toHaveTextContent('The stewards that match will execute this script')
+    expect(executeCalls()).toHaveLength(0)
+  })
+
+  it('reads the run state with no script:admin read and an unpublished version cannot be run', async () => {
+    installScriptRoutes({ states: [runWorkflow('unpublished')] })
+    renderRunPanel(makeScript({ run_pick: true, author: '', tags: [], platform: [] }))
+    await waitFor(() => expect(screen.getByTestId('run-workflow-state')).toHaveTextContent('has not been published'))
+    fireEvent.change(screen.getByRole('textbox', { name: /target selector/i }), { target: { value: 'tag:prod' } })
+    fireEvent.click(screen.getByTestId('resolve-btn'))
+    await waitFor(() => expect(screen.getByTestId('run-target-count')).toBeInTheDocument())
+    expect(screen.getByTestId('run-btn')).toBeDisabled()
+    expect(callsTo('/permissions')).toHaveLength(0)
   })
 })
 

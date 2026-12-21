@@ -76,6 +76,7 @@ function makeScript(overrides: Partial<Record<string, unknown>> = {}) {
     created_at: '2026-01-01T00:00:00Z',
     updated_at: '2026-01-01T00:00:00Z',
     idempotent: true,
+    run_pick: false,
     ...overrides,
   }
 }
@@ -144,6 +145,32 @@ function makeSuccessResponse(data: unknown, status = 200) {
 }
 
 // ── parseScriptMetadata ───────────────────────────────────────────────────────
+
+describe('parseScriptMetadata — the run-pick view', () => {
+  it('reads run_pick and leaves the administrator fields empty when they are absent', () => {
+    const s = parseScriptMetadata({
+      run_pick: true,
+      id: 'script-1',
+      name: 'Patch System',
+      description: 'Apply OS patches',
+      shell: 'bash',
+      version: { major: 1, minor: 0, patch: 0 },
+      parameters: [{ name: 'env', type: 'string', required: true, allowed_values: ['prod', 'dev'], description: 'Where' }],
+    })
+    expect(s).not.toBeNull()
+    expect(s?.run_pick).toBe(true)
+    expect(s?.author).toBe('')
+    expect(s?.tags).toEqual([])
+    expect(s?.platform).toEqual([])
+    expect(s?.parameters).toEqual([
+      expect.objectContaining({ name: 'env', type: 'string', required: true, allowed_values: ['prod', 'dev'], description: 'Where' }),
+    ])
+  })
+
+  it('is not a run-pick view without run_pick', () => {
+    expect(parseScriptMetadata(makeScript())?.run_pick).toBe(false)
+  })
+})
 
 describe('parseScriptMetadata', () => {
   it('parses a valid script', () => {

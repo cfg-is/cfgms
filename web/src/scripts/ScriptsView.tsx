@@ -95,6 +95,9 @@ export default function ScriptsView() {
   const [selectedScript, setSelectedScript] = useState<ScriptMetadata | null>(null)
   const [showHistory, setShowHistory] = useState(false)
   const [showApprovals, setShowApprovals] = useState(false)
+  // A person with workflow:execute and not script:admin reads the run-pick view: they pick and run a
+  // script, and the administrator's panels (approvals, privilege and permission list) are not offered.
+  const runPickOnly = scripts.some((s) => s.run_pick)
 
   function handleRowClick(script: ScriptMetadata) {
     setSelectedScript((prev) => (prev?.id === script.id ? null : script))
@@ -121,14 +124,16 @@ export default function ScriptsView() {
           >
             {showHistory ? 'Close history' : 'Run history'}
           </button>
-          <button
-            type="button"
-            className={showApprovals ? 'wf-btn' : 'wf-btn-secondary'}
-            onClick={() => setShowApprovals((v) => !v)}
-            data-testid="toggle-approvals-btn"
-          >
-            {showApprovals ? 'Close approvals' : 'Approvals'}
-          </button>
+          {!runPickOnly && (
+            <button
+              type="button"
+              className={showApprovals ? 'wf-btn' : 'wf-btn-secondary'}
+              onClick={() => setShowApprovals((v) => !v)}
+              data-testid="toggle-approvals-btn"
+            >
+              {showApprovals ? 'Close approvals' : 'Approvals'}
+            </button>
+          )}
           {!loading && error === null && (
             <span className="cnt" data-testid="script-count">
               {scripts.length} script{scripts.length !== 1 ? 's' : ''}
@@ -176,11 +181,11 @@ export default function ScriptsView() {
         />
       )}
 
-      {selectedScript !== null && (
+      {selectedScript !== null && !selectedScript.run_pick && (
         <ScriptPrivilegePanel key={selectedScript.id} script={selectedScript} />
       )}
 
-      {showApprovals && <ApprovalsSection scriptId={selectedScript?.id ?? null} />}
+      {showApprovals && !runPickOnly && <ApprovalsSection scriptId={selectedScript?.id ?? null} />}
     </>
   )
 }

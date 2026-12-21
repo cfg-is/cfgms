@@ -39,6 +39,7 @@ const script: ScriptMetadata = {
   created_at: '',
   updated_at: '',
   idempotent: false,
+  run_pick: false,
 }
 
 function renderPanel() {

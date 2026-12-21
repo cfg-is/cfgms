@@ -367,8 +367,10 @@ hash covers the library that holds the script and the script content, so it chan
 either does. On the controller the flow is:
 
 1. Optionally, `GET /api/v1/scripts/{id}/versions/{version}/run-workflow` shows whether
-   the script version runs now (`published` or `unpublished`). It needs `workflow:read`
-   and `script:admin`.
+   the script version runs now (`published` or `unpublished`). It needs `workflow:execute`
+   only, as the library read that picks the script does (`GET /api/v1/scripts`: `script:admin`,
+   or `workflow:execute` for the run-pick view of id, name, description, shell, version and
+   parameters, with no script content).
 2. Run it: `POST /api/v1/workflows/script-run-<id>/execute` with
    `{"version": "<version>", "inputs": {"targets": "tag:web", "param_zone": "eu"}}`
    (`workflow:execute`; no `workflow:write` or `workflow:publish`). A person takes a tap; a
@@ -416,6 +418,20 @@ the read is refused (`409` `WORKFLOW_NAME_AMBIGUOUS`): `cfg` prints the holders 
 `--origin <tenant>` that picks one, and nothing runs. `--origin` is sent on the read and on
 the run. `--skip-offline` is not available for a library script.
 
+`workflow:execute` in the run tenant is the only permission the run itself needs. A person
+who holds only that cannot list stewards (`steward:list`) or read the execution (`workflow:read`),
+so: with `--yes` cfg runs without the matched-stewards preview and says the stewards could not
+be listed; without `--yes` it refuses before anything runs and names `--yes` and
+`steward:list`. When the execution cannot be read for the run ID, cfg prints the execution ID
+and that the run started (exit 0; `--json` gives `execution_id` and an empty `run_id`);
+`--wait` returns an error that says the run started and that following it needs
+`workflow:read`, because the run ID is learned only from that read. `--json` prints an
+array with one entry per matched steward (`key`, `success`, and `payload` with `run_id`
+and `execution_id`); when the stewards could not be listed it has the same shape, with one
+entry whose `key` is the `--target` selector as given. `cfg script list` and `cfg script show <id>`
+read the library with `script:admin` as before, or with `workflow:execute` alone as the
+run-pick view.
+
 #### From the web UI
 
 The script run panel (Scripts, then a row of the library table) shows whether the script
@@ -427,6 +443,13 @@ workflow in the run list and the run detail. Inline commands (Run command) stay
 outside workflows. When more than one library of the chain holds the script, the panel
 lists the holders in a Library select; the one you pick is sent as `?origin=` on the read
 and on the run, and nothing runs until you pick.
+
+A person who holds `workflow:execute` and not `script:admin` picks and runs a script in the
+same panel: the library table loads the run-pick view (name, description, shell, version,
+parameters), the approvals, privilege and permission-list panels are not offered, an
+unpublished version cannot be run, and a refused steward listing does not block the run (the
+confirm step has no count). When reading the execution is refused, the panel says the run
+started, names the execution, and says that following it needs `workflow:read`.
 
 #### On a schedule or on an event
 
@@ -441,7 +464,7 @@ parameter values as its `variables`: `targets` (a selector inside each run tenan
 `param_<name>` (literal values). Every fire runs that version with exactly those run
 inputs, in the trigger's tenants (its scope). Set-up refuses a script version no person published
 with a tap (`version_not_published`), and a fire is refused (`version_not_verified`) once
-that no longer holds (the publisher was disabled or lost `script:publish`) or the content
+that no longer holds (an administrator revoked what the publisher set up, or the publisher was deleted and the controller holds no deleted-account record of them; the publisher being disabled or losing `script:publish` does not stop it) or the content
 the script version builds is no longer the pinned content (its content, or the library that
 holds it, changed). A script id more than one library of the trigger tenant's chain holds is
 refused at set-up and at fire (`version_not_found`). Set-up also refuses (`400 inputs_invalid`) stored inputs the version does not take: no

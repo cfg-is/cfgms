@@ -48,6 +48,7 @@ import RunDetail from './RunDetail.tsx'
 import ScriptTriggerPanel from './ScriptTriggerPanel.tsx'
 import {
   awaitScriptRunId,
+  ExecutionReadRefusedError,
   formatScriptVersion,
   startScriptRun,
   useScriptRunWorkflow,
@@ -62,7 +63,8 @@ interface RunPanelProps {
 }
 
 interface ConfirmState {
-  targetCount: number
+  /** The stewards the selector matches; null when the caller may not list stewards. */
+  targetCount: number | null
   selector: string
   params: Record<string, string>
   scriptId: string
@@ -119,12 +121,17 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
   const [resolving, setResolving] = useState(false)
   const [resolveError, setResolveError] = useState<string | null>(null)
   const [resolvedCount, setResolvedCount] = useState<number | null>(null)
+  // The steward listing is refused (a person with workflow:execute and not steward:list): the
+  // run still goes to the stewards the selector matches, without a count to confirm.
+  const [resolveUnavailable, setResolveUnavailable] = useState(false)
 
   const [confirm, setConfirm] = useState<ConfirmState | null>(null)
   const [running, setRunning] = useState(false)
   const [runError, setRunError] = useState<string | null>(null)
   const [activeRunId, setActiveRunId] = useState<string | null>(null)
   const [startedExecId, setStartedExecId] = useState<string | null>(null)
+  // The execution of a run that started but cannot be followed (reading it is refused).
+  const [unfollowedExecId, setUnfollowedExecId] = useState<string | null>(null)
 
   // The library picked when more than one library of the chain holds the script.
   const [origin, setOrigin] = useState('')
@@ -149,11 +156,16 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
     setResolving(true)
     setResolveError(null)
     setResolvedCount(null)
+    setResolveUnavailable(false)
     try {
       const qp = new URLSearchParams()
       qp.set('limit', '1')
       qp.set('q', selector.trim())
       const response = await apiFetch(`/api/v1/stewards?${qp.toString()}`)
+      if (response.status === 403) {
+        setResolveUnavailable(true)
+        return
+      }
       if (!response.ok) throw new Error(`Fleet query failed — ${response.status}`)
       const body = (await response.json()) as Record<string, unknown>
       const data = body?.data as Record<string, unknown> | undefined
@@ -173,7 +185,7 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
       setRunError('Selector is required')
       return
     }
-    if (resolvedCount === null) {
+    if (resolvedCount === null && !resolveUnavailable) {
       setRunError('Resolve target count first')
       return
     }
@@ -206,13 +218,19 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
     setRunError(null)
     setActiveRunId(null)
     setStartedExecId(null)
+    setUnfollowedExecId(null)
     setConfirm(null)
     try {
       const execId = await startScriptRun(wf, targets, runParams, runOrigin || undefined)
       setStartedExecId(execId)
       setActiveRunId(await awaitScriptRunId(wf.workflow_id, execId))
     } catch (cause: unknown) {
-      setRunError(runErrorMessage(cause))
+      if (cause instanceof ExecutionReadRefusedError) {
+        // The run started; only following it is refused. Not a failure.
+        setUnfollowedExecId(cause.executionId)
+      } else {
+        setRunError(runErrorMessage(cause))
+      }
     } finally {
       setRunning(false)
     }
@@ -288,7 +306,7 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
     hasVersion &&
     runWorkflowPublished &&
     selector.trim().length > 0 &&
-    resolvedCount !== null &&
+    (resolvedCount !== null || resolveUnavailable) &&
     !running &&
     !activeRunId
 
@@ -324,6 +342,7 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
               onChange={(next) => {
                 setSelector(next)
                 setResolvedCount(null)
+                setResolveUnavailable(false)
               }}
               className="wide"
               ariaLabel="Target selector"
@@ -447,6 +466,13 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
             </span>
           )}
 
+          {resolveUnavailable && (
+            <span className="mono2" data-testid="run-resolve-unavailable">
+              Your permissions do not list stewards, so there is no count to confirm; the run goes to the
+              stewards the selector matches
+            </span>
+          )}
+
           {resolveError && (
             <span className="cfg-validation-err" data-testid="run-resolve-error">
               {resolveError}
@@ -499,6 +525,13 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
         {running && startedExecId !== null && activeRunId === null && (
           <div className="mono2" data-testid="run-waiting">
             Execution {startedExecId} started — waiting for its run…
+          </div>
+        )}
+
+        {unfollowedExecId !== null && (
+          <div className="mono2" data-testid="run-started-unfollowed">
+            The run started as execution <code>{unfollowedExecId}</code>. Following it needs workflow:read,
+            which your permissions do not include.
           </div>
         )}
 
@@ -572,8 +605,9 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
               <code>{confirm.runWorkflow.workflow_version}</code>.
             </p>
             <div className="cfg-modal-count" data-testid="run-confirm-count">
-              {confirm.targetCount} steward{confirm.targetCount !== 1 ? 's' : ''} will
-              execute this script
+              {confirm.targetCount === null
+                ? 'The stewards that match will execute this script'
+                : `${confirm.targetCount} steward${confirm.targetCount !== 1 ? 's' : ''} will execute this script`}
             </div>
             <p>This action will run against active endpoints. You may be asked to confirm with your passkey. Proceed?</p>
             <div className="cfg-modal-actions">

@@ -775,6 +775,42 @@ paths:
           description: Per-principal action budget exceeded (ACTION_BUDGET_EXCEEDED)
 
   /scripts:
+    get:
+      summary: List the caller's tenant script library
+      description: >-
+        Requires script:admin or workflow:execute at strong assurance; no tap.
+        Only the library of the tenant the caller acts in is read. A caller with
+        script:admin gets the script metadata. A caller that holds workflow:execute
+        and not script:admin gets the run-pick view: run_pick (true), id, name,
+        description, shell, version and parameters (name, type, required,
+        description, allowed_values), and no script content, hash, signature,
+        author, parameter default or DNA binding, privilege setting or permission
+        list. Whether a version runs now is the answer of
+        /scripts/{id}/versions/{version}/run-workflow.
+      operationId: listScripts
+      tags:
+        - Scripts
+      responses:
+        '200':
+          description: The library
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      oneOf:
+                        - type: object
+                          description: Script metadata (script:admin)
+                        - $ref: '#/components/schemas/ScriptRunPick'
+        '403':
+          description: INSUFFICIENT_PERMISSIONS (neither script:admin nor workflow:execute)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
     post:
       summary: Publish a script version into the caller's tenant library
       description: >-
@@ -903,6 +939,47 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+
+  /scripts/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Script id
+        schema:
+          type: string
+    get:
+      summary: Read one script of the caller's tenant library
+      description: >-
+        Requires script:admin or workflow:execute at strong assurance; no tap. The
+        script is read from the library of the tenant the caller acts in only. A
+        caller with script:admin gets the script with its content, hash and
+        signature. A caller that holds workflow:execute and not script:admin gets
+        the run-pick view (ScriptRunPick) and never the script content.
+      operationId: getScript
+      tags:
+        - Scripts
+      responses:
+        '200':
+          description: The script
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    oneOf:
+                      - type: object
+                        description: The script with its content (script:admin)
+                      - $ref: '#/components/schemas/ScriptRunPick'
+        '403':
+          description: INSUFFICIENT_PERMISSIONS (neither script:admin nor workflow:execute)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          $ref: '#/components/responses/NotFound'
 
   /scripts/{id}/versions:
     post:
@@ -1236,8 +1313,8 @@ paths:
         version with a tap (the publisher, or a person who approved it with a tap,
         still exists or, once deleted, the controller holds that person's
         deleted-account record, and what that person set up was not revoked after
-        the publish or approval; being disabled or losing the permission does not stop it). Requires workflow:read and
-        script:admin (the script library read permission); no tap. The tenant is
+        the publish or approval; being disabled or losing the permission does not stop it). Requires workflow:execute and
+        nothing else; no tap. The tenant is
         resolved as on the workflow read routes; the script is read from its library
         chain, inherited scripts included. Every tenant of the chain whose own library
         holds the id is a holder; origin names the one meant, and without it more than
@@ -5371,6 +5448,36 @@ components:
         set_at: {type: string, format: date-time, description: Only for state edited in the caller's own library}
         revision: {type: integer}
         approval_hash: {type: string}
+    ScriptRunPick:
+      type: object
+      description: What a caller with workflow:execute and not script:admin reads of a library script
+      properties:
+        run_pick: {type: boolean, description: Always true}
+        id: {type: string}
+        name: {type: string}
+        description: {type: string}
+        shell: {type: string}
+        version:
+          type: object
+          description: The current version
+          properties:
+            major: {type: integer}
+            minor: {type: integer}
+            patch: {type: integer}
+            prerelease: {type: string}
+            build_meta: {type: string}
+        parameters:
+          type: array
+          items:
+            type: object
+            properties:
+              name: {type: string}
+              description: {type: string}
+              type: {type: string}
+              required: {type: boolean}
+              allowed_values:
+                type: array
+                items: {type: string}
     ScriptRunWorkflowEnvelope:
       type: object
       properties:

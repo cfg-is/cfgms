@@ -42,6 +42,10 @@ type runWorkflowController struct {
 	// holders, when set, are the libraries holding the script: a run-workflow read or
 	// an execute without ?origin= naming one answers 409 WORKFLOW_NAME_AMBIGUOUS.
 	holders []string
+	// executeOnly models a principal that holds workflow:execute and nothing else: the
+	// steward listing (steward:list), the execution read (workflow:read) and the run read
+	// answer 403; the run-workflow read and the execute are served.
+	executeOnly bool
 	// runStatuses are the statuses GET /api/v1/runs/{id} answers, in order; the last repeats.
 	runStatuses []string
 
@@ -77,6 +81,10 @@ func (c *runWorkflowController) serve(w http.ResponseWriter, r *http.Request) {
 	c.requests = append(c.requests, line)
 	wfID := wfpkg.ScriptRunWorkflowName(rwScript)
 	path := r.URL.EscapedPath()
+	if c.executeOnly && (path == "/api/v1/fleet/resolve" || strings.Contains(path, "/executions/") || strings.HasPrefix(path, "/api/v1/runs/")) {
+		writeTriggerJSON(c.t, w, http.StatusForbidden, map[string]any{"error": "insufficient permissions", "code": "FORBIDDEN"})
+		return
+	}
 	switch {
 	case path == "/api/v1/runs/script":
 		c.t.Errorf("cfg must not use POST /api/v1/runs/script")
@@ -506,4 +514,156 @@ func TestStewardRunScript_ExecuteAmbiguousNamesTheHolders(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "--origin msp-a")
 	assert.Contains(t, err.Error(), "--origin root")
+}
+
+// A person who holds workflow:execute and nothing else runs a published script version now
+// (Epic #6900): the run-workflow read and the execute need only that permission. The steward
+// listing (steward:list) and the execution read (workflow:read) are refused for them.
+
+func TestStewardRunScript_ExecuteOnlyWithYesRunsWithoutThePreview(t *testing.T) {
+	ciReportOnFailure(t)
+	c := newRunWorkflowController(t)
+	c.executeOnly = true
+	useRunWorkflowController(t, c)
+	stewardYes = true
+
+	var out string
+	stderr := captureStderr(t, func() {
+		out = captureStdout(t, func() { require.NoError(t, runRunScript(stewardRunScriptCmd, nil)) })
+	})
+
+	assert.Contains(t, stderr, "could not be listed")
+	assert.Contains(t, out, "The run started")
+	assert.Contains(t, out, "Execution ID: "+rwExecID)
+	assert.Contains(t, out, "workflow:read")
+	assert.True(t, c.executed(), "the run was started")
+}
+
+func TestStewardRunScript_ExecuteOnlyWithoutYesRefusesBeforeAnythingRuns(t *testing.T) {
+	ciReportOnFailure(t)
+	c := newRunWorkflowController(t)
+	c.executeOnly = true
+	useRunWorkflowController(t, c)
+	stewardYes = false
+
+	err := runRunScript(stewardRunScriptCmd, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "--yes")
+	assert.Contains(t, err.Error(), "steward:list")
+	assert.Contains(t, err.Error(), "nothing was run")
+	assert.False(t, c.executed())
+}
+
+func TestStewardRunScript_ExecuteOnlyJSONHasAnEmptyRunID(t *testing.T) {
+	ciReportOnFailure(t)
+	c := newRunWorkflowController(t)
+	c.executeOnly = true
+	useRunWorkflowController(t, c)
+	stewardYes = true
+	stewardRunScriptJSONOutput = true
+
+	var out string
+	_ = captureStderr(t, func() {
+		out = captureStdout(t, func() { require.NoError(t, runRunScript(stewardRunScriptCmd, nil)) })
+	})
+
+	// The same top-level shape as a caller whose stewards were listed: the keyed array, here
+	// with one entry keyed by the --target selector as given.
+	var entries []map[string]any
+	require.NoError(t, json.Unmarshal([]byte(out), &entries), "the output is the keyed array, not a bare object")
+	require.Len(t, entries, 1)
+	assert.Equal(t, map[string]any{
+		"key":     stewardRunTarget,
+		"success": true,
+		"payload": map[string]any{"run_id": "", "execution_id": rwExecID},
+	}, entries[0])
+}
+
+func TestStewardRunScript_ExecuteOnlyWaitSaysTheRunStarted(t *testing.T) {
+	ciReportOnFailure(t)
+	c := newRunWorkflowController(t)
+	c.executeOnly = true
+	useRunWorkflowController(t, c)
+	stewardYes = true
+	stewardRunWait = true
+
+	var err error
+	_ = captureStderr(t, func() {
+		_ = captureStdout(t, func() { err = runRunScript(stewardRunScriptCmd, nil) })
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "the run started")
+	assert.Contains(t, err.Error(), rwExecID)
+	// The run ID is learned only from the execution read, so workflow:read is what following
+	// it needs; steward:read-scripts alone does not give the run ID.
+	assert.Contains(t, err.Error(), "following it needs workflow:read")
+	assert.NotContains(t, err.Error(), "steward:read-scripts")
+	assert.True(t, c.executed())
+}
+
+// A principal that may list stewards but not read the execution still gets the keyed output
+// with an empty run_id.
+func TestStewardRunScript_ExecutionReadRefusedWithListedStewards(t *testing.T) {
+	ciReportOnFailure(t)
+	c := newRunWorkflowController(t)
+	c.matches = []map[string]any{{"id": "s1", "dna": map[string]any{"hostname": "host-one"}}}
+	useRunWorkflowController(t, c)
+	stewardRunScriptJSONOutput = true
+	c.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/executions/") {
+			writeTriggerJSON(t, w, http.StatusForbidden, map[string]any{"error": "no"})
+			return
+		}
+		c.serve(w, r)
+	})
+
+	out := captureStdout(t, func() { require.NoError(t, runRunScript(stewardRunScriptCmd, nil)) })
+
+	var entries []map[string]any
+	require.NoError(t, json.Unmarshal([]byte(out), &entries))
+	require.Len(t, entries, 1)
+	payload := entries[0]["payload"].(map[string]any)
+	assert.Equal(t, "", payload["run_id"])
+	assert.Equal(t, rwExecID, payload["execution_id"])
+}
+
+// A refused steward listing is only forgiven when it is a 403: any other failure stops the run.
+func TestStewardRunScript_StewardListFailureOtherThanForbiddenStopsTheRun(t *testing.T) {
+	ciReportOnFailure(t)
+	c := newRunWorkflowController(t)
+	useRunWorkflowController(t, c)
+	stewardYes = true
+	c.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/fleet/resolve" {
+			writeTriggerJSON(t, w, http.StatusInternalServerError, map[string]any{"error": "boom"})
+			return
+		}
+		c.serve(w, r)
+	})
+
+	require.Error(t, runRunScript(stewardRunScriptCmd, nil))
+	assert.False(t, c.executed())
+}
+
+// The execution ID cfg prints when the run started but cannot be followed is escaped like
+// every other controller-supplied string: a control character never reaches the terminal raw.
+func TestStewardRunScript_UnfollowedRunEscapesTheExecutionID(t *testing.T) {
+	saveStewardRunGlobals(t)
+	const raw = "exec-\x1b[31m-1"
+	const escaped = "exec-\\x1b[31m-1"
+
+	stewardRunWait, stewardRunScriptJSONOutput = false, false
+	out := captureStdout(t, func() { require.NoError(t, reportRunStartedUnfollowed(nil, raw)) })
+	assert.Contains(t, out, "Execution ID: "+escaped)
+	assert.NotContains(t, out, "\x1b")
+
+	stewardRunWait = true
+	err := reportRunStartedUnfollowed(nil, raw)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), escaped)
+	assert.NotContains(t, err.Error(), "\x1b")
+
+	refused := (&executionReadRefusedError{executionID: raw}).Error()
+	assert.Contains(t, refused, escaped)
+	assert.NotContains(t, refused, "\x1b")
 }
