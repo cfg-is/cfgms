@@ -270,6 +270,9 @@ func TestHandleCreateRoleConfig_NoActor_Returns401(t *testing.T) {
 	server := setupRoleConfigServer(t)
 	ctx := context.Background()
 	const tenantID = "role-actor-tenant"
+	// The operator is tenant-scoped, and the roles route admits a tenant-scoped caller
+	// only in a tenant that exists.
+	createRoleTestTenants(t, server, tenantID)
 	payload := validRolePayload("actor-role", "os:windows")
 	create := func(p *Principal) *httptest.ResponseRecorder {
 		rec := httptest.NewRecorder()

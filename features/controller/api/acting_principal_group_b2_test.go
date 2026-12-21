@@ -92,6 +92,9 @@ func TestHandleDeleteRoleConfig_NoActor_Returns401(t *testing.T) {
 	_, cmdStore := newSyncRecorder(t, server)
 	ctx := context.Background()
 	const tenantID = "role-del-tenant"
+	// The operator is tenant-scoped, and the roles route admits a tenant-scoped caller
+	// only in a tenant that exists.
+	createRoleTestTenants(t, server, tenantID)
 	addTagTestSteward(t, server, "s-role-del", tenantID)
 	_, err := server.tagStore.Update(ctx, "s-role-del", func([]string) ([]string, error) {
 		return []string{"b2-role"}, nil
