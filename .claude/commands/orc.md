@@ -1121,7 +1121,7 @@ audit, because only the main session has the `Workflow` tool.
 - the cycle summary's `Epic audit due` list;
 - a watcher event `container_exited … run=epic-<N>-… state=REPORT`;
 - the founder asks for the audit of epic `<N>` (for example an epic at
-  `In Progress` with no run). Use the run id `manual-<UTC yyyymmddThhmm>`; a newer audit of an
+  `In Progress` with no run). Use the run id `manual-<UTC yyyymmddThhmm>`, also for `audit-context <N> --run manual-<UTC>`; a newer audit of an
   epic that an earlier audit left INCOMPLETE is recorded the same way.
 
 A run that ended in `FAILED`, `REFUSED`, `ABANDONED` or `gone` starts no
@@ -1162,8 +1162,9 @@ Its last line is
   epic.
 - `light`: a fix issue with one merged slice, one checker.
 
-The tool records the mode and the origin commit it fetched; `audit-close`
-reads both, so pass neither. When `mode=full` follows an earlier audit, say
+The tool records the mode and the origin commit it fetched for exactly this
+audit; `audit-close` reads the base from it and checks `--mode` against it.
+A close-out uses the record once, within 24 hours. When `mode=full` follows an earlier audit, say
 `why` in the summary. On `AUDIT_CONTEXT_FAILED` or no output, run the audit
 without `contextFile`.
 
@@ -1192,12 +1193,14 @@ INCOMPLETE, out of scope.
   `.pipeline-scratch/orc/closeout-<N>.md`: `results[0].closeoutComment`, or
   when that is empty `Epic completion audit: COMPLETE. All acceptance criteria verified against origin/main.`.
   Then close out:
-  `./.claude/tooling/scripts/po-act.sh audit-close <N> --verdict COMPLETE --expect-run <run_id> --closeout-file .pipeline-scratch/orc/closeout-<N>.md`.
+  `./.claude/tooling/scripts/po-act.sh audit-close <N> --verdict COMPLETE --expect-run <run_id> --mode <results[0].mode> --closeout-file .pipeline-scratch/orc/closeout-<N>.md`.
   It posts the comment, sets the item to `Done`, closes the epic when it is
   open and posts the marker last. Tell the founder in one line.
   `AUDIT_CLOSE_REFUSED:<N>:complete_needs_full_audit` (the audit was a repeat
   audit): nothing is changed. Run `audit-context` and the audit again; it is
-  now a full audit.
+  now a full audit. `complete_needs_context:<why>`, `complete_needs_base` or
+  `complete_head_moved` (a commit in the epic's Files In Scope landed since the
+  audit): nothing is changed. Run `audit-context` and the audit again.
 - **INCOMPLETE:** the workflow posts nothing.
   1. Write a gaps file with the Write tool to
      `.pipeline-scratch/orc/audit-<N>.md` (repo-relative): one line for each
@@ -1205,7 +1208,7 @@ INCOMPLETE, out of scope.
      text (rule 11). For a security gap write exactly the line
      `security gap: detail in the notes` (the next audit is then a full one).
   2. Close out with the scope:
-     `./.claude/tooling/scripts/po-act.sh audit-close <N> --verdict INCOMPLETE --gaps-file .pipeline-scratch/orc/audit-<N>.md --scope <gapScope> --expect-run <run_id>`
+     `./.claude/tooling/scripts/po-act.sh audit-close <N> --verdict INCOMPLETE --gaps-file .pipeline-scratch/orc/audit-<N>.md --scope <gapScope> --expect-run <run_id> --mode <results[0].mode>`
      (`<gapScope>` is `in` or `out` from the result; `out` when it is
      anything else). It sets the item to `Blocked`, posts the block comment
      and posts the marker with the gap lines last. Its `AUDIT_BASE:<N>:<sha>`

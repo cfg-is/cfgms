@@ -105,7 +105,7 @@ const cases = [
   ['a repeat audit: the context is untrusted, the diff goes through po-act, no skeptics, a short scope', async () => {
     const { r, calls } = await audit({ args: INCR, verdict: inc([gap('a', 'scope', true)]) })
     assert.equal(r.incremental, true)
-    assert.equal(r.mode, 'repeat')
+    assert.equal(r.mode, 'incremental')
     assert.equal(calls.filter(c => c.label.startsWith('refute:')).length, 0)
     assert.deepEqual(calls.map(c => c.label), ['discover-epics', 'scope:#7', 'evidence:#7', 'verdict:#7'])
     const sc = calls.find(c => c.label.startsWith('scope:')).prompt

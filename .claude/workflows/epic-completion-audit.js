@@ -470,7 +470,7 @@ const discovered = await agent(
 )
 
 const epics = (discovered && discovered.epics) || []
-const mode = light ? 'light' : incremental ? 'repeat' : 'full'
+const mode = light ? 'light' : incremental ? 'incremental' : 'full' // the values of audit-close --mode
 if (targetEpic) log(contextFile ? `Context: ${contextFile}; ${mode} audit${since ? ` since ${since}` : ''}.` : 'No context file: full audit.')
 if (!epics.length) {
   log(targetEpic ? `Epic #${targetEpic} is not an open epic — nothing to audit.` : 'No open epics to audit.')
