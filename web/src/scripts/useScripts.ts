@@ -5,7 +5,8 @@
  * Scripts, runs, and jobs fetch/mutation hooks (Issue #2988).
  *
  * Endpoints covered:
- *   GET  /api/v1/scripts                        → useScriptList
+ *   GET  /api/v1/scripts                        → useScriptList (script:admin: the library;
+ *                                                 workflow:execute alone: the run-pick view, run_pick: true)
  *   GET  /api/v1/runs                           → useRunList
  *   GET  /api/v1/runs/{run_id}                  → useRunStatus (polls)
  *   GET  /api/v1/runs/{run_id}/jobs             → useRunJobs (polls while run is non-terminal)
@@ -94,6 +95,12 @@ export interface ScriptMetadata {
   created_at: string
   updated_at: string
   idempotent: boolean
+  /**
+   * True when the controller answered the run-pick view (a caller with workflow:execute and not
+   * script:admin): only what a run needs, so the administrator's fields above are empty and the
+   * administrator's panels are not offered.
+   */
+  run_pick: boolean
 }
 
 export interface RunRecord {
@@ -230,6 +237,7 @@ export function parseScriptMetadata(value: unknown): ScriptMetadata | null {
     created_at: str(r.created_at),
     updated_at: str(r.updated_at),
     idempotent: bool(r.idempotent),
+    run_pick: bool(r.run_pick),
   }
 }
 
@@ -890,7 +898,7 @@ export function scriptRunWorkflowName(scriptId: string): string {
   return `script-run-${scriptId}`
 }
 
-/** GET .../run-workflow (workflow:read and script:admin, no tap). */
+/** GET .../run-workflow (workflow:execute, no tap). */
 export async function getScriptRunWorkflow(
   scriptId: string,
   version: string,
@@ -1000,6 +1008,19 @@ export async function startScriptRun(
   return execId
 }
 
+/**
+ * Reading the execution a run now started is refused (403): the run started, but the caller
+ * does not hold workflow:read, so its run ID cannot be learned. It is not a failed run.
+ */
+export class ExecutionReadRefusedError extends Error {
+  readonly executionId: string
+  constructor(executionId: string) {
+    super(`The run started as execution ${executionId}; following it needs workflow:read`)
+    this.name = 'ExecutionReadRefusedError'
+    this.executionId = executionId
+  }
+}
+
 export const RUN_ID_POLL_INTERVAL = 1000
 export const RUN_ID_WAIT_LIMIT = 60_000
 
@@ -1018,6 +1039,7 @@ export async function awaitScriptRunId(
   const deadline = Date.now() + limitMs
   for (;;) {
     const response = await apiFetch(path)
+    if (response.status === 403) throw new ExecutionReadRefusedError(execId)
     if (!response.ok) {
       throw new Error((await serverErrorMessage(response)) || `GET ${path} — ${response.status}`)
     }

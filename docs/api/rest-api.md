@@ -764,6 +764,17 @@ The effective list of a version is the person-set items, when a record exists an
 
 **Required permission:** `script:admin` at strong assurance, on both routes.
 
+#### GET /api/v1/scripts and GET /api/v1/scripts/{id}
+
+Read the caller's tenant script library: the list, and one script. Both resolve the library of the tenant the caller acts in and nothing else; another tenant's library is never visible, and a script of it answers `404`.
+
+**Required permission:** `script:admin` or `workflow:execute`, at strong assurance, no tap. Neither permission answers `403` `INSUFFICIENT_PERMISSIONS`.
+
+- A caller with `script:admin` gets the library entry as before: the script metadata (and, for one script, its content, hash and signature).
+- A caller that holds `workflow:execute` and not `script:admin` gets the **run-pick view**, only what a person needs to pick a script and fill in a run now: `run_pick` (always `true`), `id`, `name`, `description`, `shell`, `version` (the current version) and `parameters`, each with `name`, `type`, `required`, `description` and `allowed_values`. It carries no script content, no hash or signature, no author, tags, platform or timestamps, no parameter default or DNA binding, no privilege setting and no permission list of a version. Whether a version runs now is the answer of [`GET .../run-workflow`](#get-apiv1scriptsidversionsversionrun-workflow), which a version that no person published with a tap answers `unpublished`.
+
+Every write under `/api/v1/scripts` stays `script:admin` (or `script:publish` to publish).
+
 #### GET /api/v1/scripts/{id}/versions/{version}/permissions
 
 Reads the list of one version. No presence tap. The version is resolved from the caller's tenant library, then its ancestors; the nearest library holding the script id wins.
@@ -924,9 +935,9 @@ Running a library script now is one act with one tap: [`POST /api/v1/workflows/s
 
 The one-step workflow is never saved or published: the controller builds it from the script version each time it resolves `script-run-<id>`, reading the script from the run tenant's library or, for an inherited script, from the ancestor library that holds it. That library is found as a workflow name's holder is ([name resolution](#workflow-engine)): every tenant of the run tenant's library chain whose own library holds `<id>` is a holder, and `?origin=<tenant>` names the one meant. Without `origin`, more than one holder answers `409` `WORKFLOW_NAME_AMBIGUOUS` with the holders, nearest first, and so does, in a targeted request (`?tenant=`), a single holder that is the target or a tenant between the target and the caller; the controller never picks one silently. The one-step workflow's content hash binds the holder tenant and the script content: its step carries the script version's approval hash (`script_approval_hash`), so the hash changes when another library comes to hold the id or the content changes. It runs only while a person published the script version with a tap: a person published it (`POST /api/v1/scripts` or `POST /api/v1/scripts/{id}/versions`, `script:publish` with a tap) or approved that version with a tap (`POST /api/v1/automation/approvals/scripts`, see [Automation Grants and Approvals](#automation-grants-and-approvals)), and that person's account still exists. That person being disabled or no longer holding the permission does not stop it; a revocation of what the person set up does, for a publish or approval made before it or within about a minute after it, and the same person publishing the version again after that makes it runnable again. Both are bound to the version's approval hash: a version changed under the same id and version does not run. A version that reached the library another way, such as by git sync, does not run now until a person publishes or approves it with a tap. Every start checks this again.
 
-1. Optionally read the state with `GET /api/v1/scripts/{id}/versions/{version}/run-workflow`.
+1. Optionally read the library with `GET /api/v1/scripts` to pick the script and the state with `GET /api/v1/scripts/{id}/versions/{version}/run-workflow`; both take `workflow:execute` ([the library reads](#get-apiv1scripts-and-get-apiv1scriptsid)).
 2. Run it with `POST /api/v1/workflows/script-run-<id>/execute` (a tap). `version` is required and is the exact script version; it need not be the latest. Send the `content_hash` the read answered, so the run starts only on the content that was shown (`409` `CONTENT_HASH_MISMATCH` otherwise).
-3. Poll `GET /api/v1/workflows/script-run-<id>/executions/{exec_id}` until its `variables.run_id` is set (the step's output `run_id` carries it too), then read the run with [`GET /api/v1/runs/{run_id}`](#get-apiv1runsrun_id-and-get-apiv1runsrun_idjobs) and its jobs, and cancel it with `DELETE /api/v1/runs/{run_id}`.
+3. Poll `GET /api/v1/workflows/script-run-<id>/executions/{exec_id}` (`workflow:read`) until its `variables.run_id` is set (the step's output `run_id` carries it too). A caller that holds `workflow:execute` and not `workflow:read` has started the run but gets `403` on this read: it learns the execution id from the execute answer and follows the run when it holds `workflow:read`. Then read the run with [`GET /api/v1/runs/{run_id}`](#get-apiv1runsrun_id-and-get-apiv1runsrun_idjobs) and its jobs, and cancel it with `DELETE /api/v1/runs/{run_id}`.
 
 **Execute answers for `script-run-<id>`.** `400` `INVALID_VERSION` when `version` is missing or not one exact version; `404` `VERSION_NOT_FOUND` when the run tenant's library chain holds no such script version; `422` `SCRIPT_NOT_RUNNABLE` when a parameter name cannot name a run input; `409` `VERSION_NOT_PUBLISHED` when no person published or approved that version with a tap (also when the engine finds it so at start); `409` `WORKFLOW_NAME_AMBIGUOUS` with `holders` when more than one library holds the script (name one with `?origin=`); `409` `CONTENT_HASH_MISMATCH` when the request's `content_hash` is not the hash the script version builds now; `503` when it cannot be decided. Nothing starts on a refusal.
 
@@ -944,7 +955,7 @@ The step creates one run record and one job per targeted device. Every queued co
 
 #### GET /api/v1/scripts/{id}/versions/{version}/run-workflow
 
-**Required permission:** `workflow:read` and `script:admin` (the permission of the script library reads, `GET /api/v1/scripts/{id}`), each at its own assurance; no tap. The tenant is resolved as on the workflow read routes (`?tenant=` for a tenant-scoped caller's descendant, the ADR-025 crossing for a root caller). The script version is read from that tenant's library chain (an inherited script included), from the library found as for execute (`?origin=` names it; see [Run now of a library script](#run-now-of-a-library-script)).
+**Required permission:** `workflow:execute` and nothing else (it tells what the execute tells), at its assurance; no tap. The tenant is resolved as on the workflow read routes (`?tenant=` for a tenant-scoped caller's descendant, the ADR-025 crossing for a root caller). The script version is read from that tenant's library chain (an inherited script included), from the library found as for execute (`?origin=` names it; see [Run now of a library script](#run-now-of-a-library-script)).
 
 `200 OK`:
 
@@ -3225,7 +3236,7 @@ Make one published version of the caller's own workflow available to every desce
 
 - `404` `WORKFLOW_VERSION_NOT_FOUND` — the caller's tenant stores no such version of the workflow.
 - `409` `WORKFLOW_VERSION_NOT_PUBLISHED` — the version has no [Publication](#workflow-publication).
-- `409` `WORKFLOW_PUBLICATION_NOT_VERIFIED` — the Publication no longer verifies in the caller's tenant (the signer is disabled or no longer holds `workflow:publish` there, or the content changed).
+- `409` `WORKFLOW_PUBLICATION_NOT_VERIFIED` — the Publication no longer verifies in the caller's tenant (an administrator revoked what the signer set up, the signing passkey was removed or the credential policy no longer permits it, the signer was deleted and the controller holds no deleted-account record of them, or the version changed or moved tenant; the signer being disabled or losing `workflow:publish` does not stop it). See [Workflow publication](#workflow-publication).
 - `409` `WORKFLOW_NOT_SHAREABLE` — the version calls other workflows (a `workflow`, `error_workflow` or `composite` step, or a workflow-level error workflow, at any depth); a called workflow would resolve at the owner's latest version, so a shared workflow must not call other workflows. A run through a share record of such a version is refused with the same code, audited as a denied `workflow.run`, and nothing starts.
 - `409` `WORKFLOW_SHARE_UNAVAILABLE` — the caller's tenant is the root tenant. The root tenant is not a sharing ancestor, so nothing it shares would reach an MSP or a client.
 - `500` `AUDIT_ERROR` — the audit event could not be recorded; nothing changed.

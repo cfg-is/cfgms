@@ -201,6 +201,19 @@ names. It never names a tenant itself. A --param value is used as given; a
 parameter you do not give is filled per device from its DNA binding, then its
 dna_path, then its default.
 
+Permissions: workflow:execute in the run tenant is the only permission the run
+itself needs. With only that, the matched stewards cannot be listed for the
+confirm (steward:list): pass --yes to run without the preview, or cfg refuses
+before anything runs. Reading the run's execution for its run ID needs
+workflow:read; without it cfg prints the execution ID and says the run started
+(exit 0; --json gives an empty run_id), and --wait returns an error that says the
+run started and that following it needs workflow:read.
+
+--json prints an array with one entry per matched steward ({"key", "success",
+"payload": {"run_id", "execution_id"}}). When the stewards could not be listed,
+the array has one entry whose key is the --target selector as given.
+'cfg script list' lists the library for picking with workflow:execute or script:admin.
+
 Exits immediately (async) by default. Use --wait to block until completion.
 
 Examples:
@@ -1736,19 +1749,6 @@ type runJobRecord struct {
 // run-script
 // ---------------------------------------------------------------------------
 
-// resolveRunScriptTargets resolves the --target selector inside the run tenant to the
-// stewards it matches and asks for confirmation when it matches more than one.
-func resolveRunScriptTargets(client *APIClient) ([]StewardInfo, error) {
-	matches, err := resolveOrFailFast(context.Background(), client, runScriptResolveSelector(stewardRunTarget, stewardRunTenant))
-	if err != nil {
-		return nil, err
-	}
-	if err := confirmMultiHost(matches, stewardYes); err != nil {
-		return nil, err
-	}
-	return matches, nil
-}
-
 // runScriptInputs validates the flags that must hold before any request is made:
 // the exact script version and the targets are required, --skip-offline is refused,
 // then the --param values are parsed.
@@ -1804,12 +1804,21 @@ func runRunScript(_ *cobra.Command, _ []string) error {
 		return err
 	}
 	runID, err := awaitScriptRunID(ctx, client, st.WorkflowID, execID, stewardRunTenant)
-	if err != nil {
-		return err
+	return reportRunScript(ctx, client, matches, execID, runID, err)
+}
+
+// reportRunScript prints the outcome of a run now: the run ID (or the JSON, or the wait for the
+// run), or the error that kept the run ID from being learned.
+func reportRunScript(ctx context.Context, client *APIClient, matches []StewardInfo, execID, runID string, awaitErr error) error {
+	if _, unfollowable := runStartedUnfollowable(awaitErr); unfollowable {
+		return reportRunStartedUnfollowed(matches, execID)
+	}
+	if awaitErr != nil {
+		return awaitErr
 	}
 
 	if stewardRunScriptJSONOutput {
-		return emitKeyedDispatchOutput(matches, map[string]interface{}{"run_id": runID, "execution_id": execID})
+		return emitRunScriptJSON(matches, stewardRunTarget, runID, execID)
 	}
 
 	if stewardRunWait {
@@ -1819,6 +1828,22 @@ func runRunScript(_ *cobra.Command, _ []string) error {
 	}
 
 	fmt.Println(runID)
+	return nil
+}
+
+// reportRunStartedUnfollowed answers a run now that started but whose execution the caller may
+// not read (workflow:execute without workflow:read), so its run ID is unknown. The run ID is
+// learned only from that execution read, so following the run needs workflow:read. The run is
+// not a failure: it prints the execution ID and exits 0, with --json an empty run_id. --wait
+// needs the run ID, so it returns an error that says the run started and what following it needs.
+func reportRunStartedUnfollowed(matches []StewardInfo, execID string) error {
+	if stewardRunWait {
+		return fmt.Errorf("the run started as execution %s and cannot be waited for: following it needs workflow:read", escapeControl(execID))
+	}
+	if stewardRunScriptJSONOutput {
+		return emitRunScriptJSON(matches, stewardRunTarget, "", execID)
+	}
+	fmt.Printf("The run started. Execution ID: %s\nFollowing it needs workflow:read; your permissions do not read the execution, so the run ID is not shown.\n", escapeControl(execID))
 	return nil
 }
 

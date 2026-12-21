@@ -214,13 +214,13 @@ var permissionAssurance = map[string]Requirement{
 	},
 	// script:admin: PUT /scripts/{id}/privilege and PUT
 	// /scripts/{id}/versions/{version}/permissions are gated; the three reads are
-	// exempt because they change nothing.
+	// exempt because they change nothing. GET /scripts and GET /scripts/{id} also admit
+	// workflow:execute (the run-pick view), exempt under it for the same reason.
 	"script:admin": {
 		Min:                 session.AssuranceStrong,
 		RequireUserPresence: true,
 		PresenceExemptRoutes: []string{"GET /api/v1/scripts", "GET /api/v1/scripts/{id}",
-			"GET /api/v1/scripts/{id}/versions/{version}/permissions",
-			"GET /api/v1/scripts/{id}/versions/{version}/run-workflow"},
+			"GET /api/v1/scripts/{id}/versions/{version}/permissions"},
 	},
 	// script:publish: POST /scripts and POST /scripts/{id}/versions add a version to
 	// the caller's tenant library. Every route under it takes a tap, none is exempt.
@@ -319,9 +319,13 @@ var permissionAssurance = map[string]Requirement{
 	// workflow:read is unchanged.
 	"workflow:write": {Min: session.AssuranceStrong, RequireUserPresence: true, AllowMachine: true},
 	// DELETE /runs/{run_id} cancels the run a workflow execution started (Epic #6900):
-	// it stops work rather than starting it, as under steward:execute-scripts.
+	// it stops work rather than starting it, as under steward:execute-scripts. The
+	// library reads that let a person pick a script and see whether a version runs now
+	// (GET /scripts, GET /scripts/{id}, GET .../run-workflow) change nothing.
 	"workflow:execute": {Min: session.AssuranceStrong, RequireUserPresence: true, AllowMachine: true,
-		PresenceExemptRoutes: []string{"DELETE /api/v1/runs/{run_id}"}},
+		PresenceExemptRoutes: []string{"DELETE /api/v1/runs/{run_id}",
+			"GET /api/v1/scripts", "GET /api/v1/scripts/{id}",
+			"GET /api/v1/scripts/{id}/versions/{version}/run-workflow"}},
 
 	// A trigger is a persistent way to run a workflow later without the person present, so
 	// creating, re-targeting, re-scheduling, enabling or manually running one takes the same

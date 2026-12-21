@@ -1848,7 +1848,7 @@ func (c *APIClient) ResolveSelector(ctx context.Context, selector string) ([]Ste
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, c.parseError(resp)
+		return nil, &apiStatusError{Status: resp.StatusCode, Err: c.parseError(resp)}
 	}
 
 	var envelope struct {
@@ -1859,6 +1859,16 @@ func (c *APIClient) ResolveSelector(ctx context.Context, selector string) ([]Ste
 	}
 	return envelope.Data, nil
 }
+
+// apiStatusError is an API error that also carries the HTTP status of the refusal, so a
+// caller can tell a refused permission (403) from any other failure. Its text is Err's.
+type apiStatusError struct {
+	Status int
+	Err    error
+}
+
+func (e *apiStatusError) Error() string { return e.Err.Error() }
+func (e *apiStatusError) Unwrap() error { return e.Err }
 
 // parseError extracts error message from HTTP response
 func (c *APIClient) parseError(resp *http.Response) error {

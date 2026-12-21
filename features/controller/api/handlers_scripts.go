@@ -88,6 +88,61 @@ func (s *Server) getScriptForCaller(r *http.Request, id string) (*script.Version
 	return s.scriptRepo.Get(id, "")
 }
 
+// scriptRunPickKey marks a library read admitted by workflow:execute alone.
+type scriptRunPickKey struct{}
+
+// requireScriptLibraryRead gates GET /scripts and GET /scripts/{id} (Epic #6900): script:admin
+// reads the library as always; a caller that holds only workflow:execute passes it for the
+// tenant it acts in and gets the run-pick view (ScriptRunPick), because a person who may
+// trigger a script must be able to pick one. Neither permission is a 403.
+func (s *Server) requireScriptLibraryRead() func(http.Handler) http.Handler {
+	return s.requireEitherPermission(
+		"script:admin", s.requirePermission("script", "admin"),
+		"workflow:execute", s.requirePermission("workflow", "execute"),
+		scriptRunPickKey{})
+}
+
+// ScriptRunPick is what a caller with workflow:execute and not script:admin reads of a
+// library script: the fields a run needs to pick it and fill its parameters, and nothing
+// else. It carries no script content, hash, signature, author, DNA binding, privilege or
+// permission list. The runnable state of a version is the run-workflow read.
+type ScriptRunPick struct {
+	// RunPick is always true: the entry is the run-pick view, not the administrator's.
+	RunPick     bool                     `json:"run_pick"`
+	ID          string                   `json:"id"`
+	Name        string                   `json:"name"`
+	Description string                   `json:"description"`
+	Shell       script.ShellType         `json:"shell"`
+	Version     *script.Version          `json:"version"`
+	Parameters  []ScriptRunPickParameter `json:"parameters,omitempty"`
+}
+
+// ScriptRunPickParameter is one declared parameter of a ScriptRunPick.
+type ScriptRunPickParameter struct {
+	Name          string   `json:"name"`
+	Description   string   `json:"description,omitempty"`
+	Type          string   `json:"type"`
+	Required      bool     `json:"required"`
+	AllowedValues []string `json:"allowed_values,omitempty"`
+}
+
+// scriptRunPick shapes the library metadata of one script into its run-pick view.
+func scriptRunPick(m *script.ScriptMetadata) ScriptRunPick {
+	pick := ScriptRunPick{RunPick: true, ID: m.ID, Name: m.Name, Description: m.Description,
+		Shell: m.Shell, Version: m.Version}
+	for _, p := range m.Parameters {
+		pick.Parameters = append(pick.Parameters, ScriptRunPickParameter{Name: p.Name, Description: p.Description,
+			Type: p.Type, Required: p.Required, AllowedValues: p.AllowedValues})
+	}
+	return pick
+}
+
+// runPickCaller reports whether the library read was admitted by workflow:execute alone.
+func runPickCaller(r *http.Request) bool {
+	pick, _ := r.Context().Value(scriptRunPickKey{}).(bool)
+	return pick
+}
+
 // handleListScripts handles GET /api/v1/scripts.
 func (s *Server) handleListScripts(w http.ResponseWriter, r *http.Request) {
 	if s.scriptRepo == nil {
@@ -106,6 +161,14 @@ func (s *Server) handleListScripts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if runPickCaller(r) {
+		picks := make([]ScriptRunPick, 0, len(scripts))
+		for _, m := range scripts {
+			picks = append(picks, scriptRunPick(m))
+		}
+		s.writeSuccessResponse(w, picks)
+		return
+	}
 	s.writeSuccessResponse(w, scripts)
 }
 
@@ -141,6 +204,14 @@ func (s *Server) handleGetScriptLibraryItem(w http.ResponseWriter, r *http.Reque
 	}
 
 	s.logger.Info("Retrieved script", "id", sanitizedID)
+	if runPickCaller(r) {
+		if vs.Metadata == nil {
+			s.writeErrorResponse(w, http.StatusNotFound, "Script not found", "NOT_FOUND")
+			return
+		}
+		s.writeSuccessResponse(w, scriptRunPick(vs.Metadata))
+		return
+	}
 	s.writeSuccessResponse(w, vs)
 }
 

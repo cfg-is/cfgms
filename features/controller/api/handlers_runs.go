@@ -488,20 +488,33 @@ type runWorkflowPermissionKey struct{}
 // then admits only a run a workflow execution started: the run of a script's
 // one-step workflow is read and cancelled with the workflow permissions in its tenant.
 func (s *Server) requireRunPermission(scriptAction, workflowAction string) func(http.Handler) http.Handler {
-	viaScript := s.requirePermission("steward", scriptAction)
-	viaWorkflow := s.requirePermission("workflow", workflowAction)
+	return s.requireEitherPermission(
+		"steward:"+scriptAction, s.requirePermission("steward", scriptAction),
+		"workflow:"+workflowAction, s.requirePermission("workflow", workflowAction),
+		runWorkflowPermissionKey{})
+}
+
+// requireEitherPermission gates a route by two permissions, either of which admits the
+// caller. A caller that holds primaryID passes viaPrimary, as always. A caller that holds
+// only fallbackID passes viaFallback (every stage: assurance, presence, tenant scope), and
+// the handler sees markKey set to true in the request context so it can narrow what it
+// answers. A caller that holds neither is refused by viaPrimary. viaPrimary and viaFallback
+// are requirePermission gates, so each permission is still a route permission the
+// coverage test resolves.
+func (s *Server) requireEitherPermission(primaryID string, viaPrimary func(http.Handler) http.Handler,
+	fallbackID string, viaFallback func(http.Handler) http.Handler, markKey any) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
-		script := viaScript(next)
-		wf := viaWorkflow(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), runWorkflowPermissionKey{}, true)))
+		primary := viaPrimary(next)
+		fallback := viaFallback(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), markKey, true)))
 		}))
 		return permissionGate(func(w http.ResponseWriter, r *http.Request) {
 			p, _ := r.Context().Value(principalContextKey).(*Principal)
-			if !s.hasPermission(p, "steward:"+scriptAction) && s.hasPermission(p, "workflow:"+workflowAction) {
-				wf.ServeHTTP(w, r)
+			if !s.hasPermission(p, primaryID) && s.hasPermission(p, fallbackID) {
+				fallback.ServeHTTP(w, r)
 				return
 			}
-			script.ServeHTTP(w, r)
+			primary.ServeHTTP(w, r)
 		})
 	}
 }
