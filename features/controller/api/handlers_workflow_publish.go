@@ -867,27 +867,50 @@ func buildScriptRunContent(vs *script.VersionedScript, owner string) (*scriptRun
 // hash and the one binding (script id, version, ScriptApprovalHash in ownerTenant). It
 // reads no workflow store and stores nothing.
 func (s *Server) VerifyScriptRunWorkflow(ctx context.Context, ownerTenant string, vw *workflow.VersionedWorkflow) (*workflow.ScriptRunPublication, error) {
-	vs, err := s.scriptRunVersionIn(ownerTenant, vw)
+	vs, hash, err := s.verifiedScriptRunVersion(ctx, ownerTenant, vw)
 	if err != nil {
 		return nil, err
+	}
+	scriptID, _ := scriptRunID(vw.Name)
+	return &workflow.ScriptRunPublication{ContentHash: hash, Bindings: []workflow.ScriptBinding{{
+		ScriptID: scriptID, ScriptVersion: vw.SemanticVersion.String(), ApprovalHash: script.ScriptApprovalHash(ownerTenant, vs)}}}, nil
+}
+
+// verifiedScriptRunVersion is the check VerifyScriptRunWorkflow and the approval
+// evaluator share: the script version the script-run workflow vw names in ownerTenant's
+// library, vw's canonical hash, and nil only when vw is exactly the one-step workflow of
+// that version and a person's tapped publish or approval of it stands now.
+func (s *Server) verifiedScriptRunVersion(ctx context.Context, ownerTenant string, vw *workflow.VersionedWorkflow) (*script.VersionedScript, string, error) {
+	vs, err := s.scriptRunVersionIn(ownerTenant, vw)
+	if err != nil {
+		return nil, "", err
 	}
 	c, err := buildScriptRunContent(vs, ownerTenant)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if got, err := workflow.CanonicalWorkflowHash(vw); err != nil || got != c.hash {
-		return nil, errors.New("the workflow is not the one-step workflow of the script version")
+		return nil, "", errors.New("the workflow is not the one-step workflow of the script version")
 	}
 	published, err := s.scriptVersionPublished(ctx, ownerTenant, vs)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", errScriptRunUnavailable, err)
+		return nil, "", fmt.Errorf("%w: %w", errScriptRunUnavailable, err)
 	}
 	if !published {
-		return nil, errScriptRunUnpublished
+		return nil, "", errScriptRunUnpublished
 	}
-	scriptID, _ := scriptRunID(vw.Name)
-	return &workflow.ScriptRunPublication{ContentHash: c.hash, Bindings: []workflow.ScriptBinding{{
-		ScriptID: scriptID, ScriptVersion: vw.SemanticVersion.String(), ApprovalHash: script.ScriptApprovalHash(ownerTenant, vs)}}}, nil
+	return vs, c.hash, nil
+}
+
+// ScriptRunVersionResolver resolves the script version a script-run workflow vw names in
+// ownerTenant's library, proving vw is that version's built-in one-step workflow and that
+// a person's publication of it stands. Server.ResolveScriptRunVersion is the production one.
+type ScriptRunVersionResolver func(ctx context.Context, ownerTenant string, vw *workflow.VersionedWorkflow) (*script.VersionedScript, error)
+
+// ResolveScriptRunVersion implements ScriptRunVersionResolver through verifiedScriptRunVersion.
+func (s *Server) ResolveScriptRunVersion(ctx context.Context, ownerTenant string, vw *workflow.VersionedWorkflow) (*script.VersionedScript, error) {
+	vs, _, err := s.verifiedScriptRunVersion(ctx, ownerTenant, vw)
+	return vs, err
 }
 
 // scriptRunVersionIn reads the script version the script-run workflow vw names (its

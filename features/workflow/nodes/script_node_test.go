@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1547,10 +1548,11 @@ const (
 // the owner's version and returns the pin the queue verifies. It stands in for
 // the evaluator-backed adapter, which is built by its own story.
 type libraryApprover struct {
-	repo  *script.TenantScriptRepository
-	owner string
-	state workflow.ScriptApprovalState
-	err   error
+	repo   *script.TenantScriptRepository
+	owner  string
+	state  workflow.ScriptApprovalState
+	err    error
+	reason string
 
 	mu       sync.Mutex
 	asked    int
@@ -1570,6 +1572,7 @@ func (a *libraryApprover) Approve(_ context.Context, runTenant, ceiling, id, ver
 	}
 	return workflow.ScriptApprovalDecision{
 		State:        a.state,
+		Reason:       a.reason,
 		OwnerTenant:  a.owner,
 		Version:      vs.Metadata.Version.String(),
 		ApprovalHash: script.ScriptApprovalHash(a.owner, vs),
@@ -1934,6 +1937,32 @@ func TestRestrictedNode_ApprovalGate(t *testing.T) {
 		assert.False(t, out.Success)
 		assert.Equal(t, 1, f.approver.pendingCount(), "a pending decision goes to the record-and-notify hook once")
 		assert.Zero(t, f.queued())
+	})
+
+	// Only a safe, actionable reason is shown as it is; any other is the generic one.
+	t.Run("the decision's reason ends the error", func(t *testing.T) {
+		missing := script.PreapprovalMissingReason(script.ShellBash)
+		for reason, shown := range map[string]string{
+			missing:                           missing,
+			workflow.ApprovalReasonNoApproval: workflow.ApprovalReasonNoApproval,
+			"script header is not valid: unknown script header directive \"cfgms-secret-x\"": workflow.ApprovalReasonNotApproved,
+			"signature does not verify under the trusted keys of the run tenant":             workflow.ApprovalReasonNotApproved,
+		} {
+			for _, state := range []workflow.ScriptApprovalState{workflow.ScriptApprovalPending, workflow.ScriptApprovalDenied} {
+				f := newRestrictedFixture(t)
+				f.put(t, rsOwnerTenant, "inventory", "echo ok\n")
+				f.approver.state = state
+				f.approver.reason = reason
+				n := f.node(f.config("1.0.0"), fleetOf(devices))
+
+				_, err := n.Execute(context.Background(), workflow.NodeInput{})
+
+				require.Error(t, err)
+				assert.True(t, strings.HasSuffix(err.Error(), "nothing was queued: "+shown), "%s: %s", state, err)
+				assert.NotContains(t, err.Error(), "cfgms-secret-x")
+				assert.Zero(t, f.queued())
+			}
+		}
 	})
 
 	t.Run("denied queues nothing and records nothing", func(t *testing.T) {

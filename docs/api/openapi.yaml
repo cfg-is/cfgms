@@ -5558,6 +5558,15 @@ components:
             method:
               type: string
               enum: [approve-tap, signature, workflow-publish]
+        note:
+          type: string
+          description: >-
+            Present only on the answer to approving a script version whose header
+            does not request pre-approval for automation. The approval is recorded;
+            the note names the header line to add in the script's comment syntax (for
+            example "# cfgms-preapproved: automation", or "REM cfgms-preapproved: automation"
+            for cmd) before an automation grant runs the version, or, for an invalid
+            header, says the header is not valid without quoting it.
     AutomationLibraryMode:
       type: object
       properties:

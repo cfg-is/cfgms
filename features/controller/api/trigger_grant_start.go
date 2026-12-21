@@ -27,7 +27,10 @@ type grantFireStarter struct {
 	grant   *AutomationGrant
 	trig    *trigger.Trigger
 	version *workflow.VersionedWorkflow
-	firedAt time.Time
+	// versionOwner is the tenant that owns version (FirePlan.OwnerTenant): the trigger's
+	// tenant, or for a script-run workflow the tenant whose library holds the script.
+	versionOwner string
+	firedAt      time.Time
 	// runNowBy is the person who ran the trigger now when that is not its owner.
 	runNowBy *business.RunOrigin
 }
@@ -48,10 +51,11 @@ func (g *grantFireStarter) StartRun(ctx context.Context, target string, vars map
 		return nil, fmt.Errorf("%w: %v", trigger.ErrGrantRunRefused, err)
 	}
 	owner := ""
-	if g.trig.TenantID != target {
-		owner = g.trig.TenantID
+	if g.versionOwner != target {
+		owner = g.versionOwner
 	}
-	// The run is held to the permission list of the trigger tenant's version (Epic #6900).
+	// The run is held to the permission list of the version's owner (Epic #6900): for a
+	// script-run workflow whose script an ancestor's library holds, that ancestor.
 	listCtx := workflow.WithPermissionListOf(ctx, g.version, owner)
 	exec, err := g.s.startGrantRun(listCtx, g.engine, store, run, trigger.RunWorkflow(g.trig, g.version), workflow.RunRecord{
 		StartedBy:   workflow.RunInitiator{Kind: workflow.RunInitiatorTrigger, ID: g.trig.ID},

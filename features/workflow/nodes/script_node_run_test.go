@@ -232,8 +232,9 @@ func TestRunStep_UnpublishedVersionNeverStarts(t *testing.T) {
 
 // A run step never takes devices or parameters from its content: content that adds
 // devices to the step is not what the script version builds, so the run never starts
-// (a stored Publication over it does not help); a restricted (grant) execution
-// refuses its run-input keys.
+// (a stored Publication over it does not help). A restricted (grant) execution
+// accepts the run-input keys of the built-in workflow but refuses a step that mixes
+// them with devices, a filter or parameter values.
 func TestRunStep_ContentCarriesNoTargetsOrParameters(t *testing.T) {
 	f := newRunStepFixture(t, true)
 	vs := f.put(t, rsRunTenant, "inventory", "echo ok\n")
@@ -245,7 +246,19 @@ func TestRunStep_ContentCarriesNoTargetsOrParameters(t *testing.T) {
 	assert.ErrorIs(t, err, workflow.ErrScriptStepNotRestricted)
 	f.assertNothingStarted(t)
 
-	assert.Error(t, validateRestrictedStepConfig(map[string]interface{}{"script_id": "x", "target_input": "targets"}))
+	assert.NoError(t, validateRestrictedStepConfig(map[string]interface{}{"script_id": "x", "target_input": "targets",
+		"parameter_inputs": map[string]interface{}{"zone": "param_zone"}, "script_approval_hash": "h"}))
+	for name, cfg := range map[string]*ScriptStepConfig{
+		"devices":    {ScriptID: "x", TargetInput: "targets", Devices: []string{paramDeviceA}},
+		"parameters": {ScriptID: "x", TargetInput: "targets", Parameters: map[string]string{"zone": "eu"}},
+		"no targets": {ScriptID: "x", ParameterInputs: map[string]string{"zone": "param_zone"}},
+	} {
+		n := &ScriptNode{config: cfg}
+		step, devices, err := n.bindRestrictedRunInputs(context.Background(), vs)
+		assert.Error(t, err, name)
+		assert.Nil(t, step, name)
+		assert.Nil(t, devices, name)
+	}
 }
 
 // runStepNode is the run step of the published one-step workflow vw, as the step

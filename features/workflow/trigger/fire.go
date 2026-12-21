@@ -90,7 +90,7 @@ type FireAuthorizer interface {
 // FirePlan is what an allowed fire starts.
 type FirePlan struct {
 	Version     *workflow.VersionedWorkflow // the pinned, verified version
-	OwnerTenant string                      // tenant that stores the version (the trigger's tenant)
+	OwnerTenant string                      // tenant that holds the version: the trigger's tenant, or for a script-run workflow the library that holds its script
 	Targets     []string                    // tenants to run in
 	Dropped     []FireDroppedTenant         // tenants left out of this run, with the reason
 	// Starter starts the run of one target when the authority needs its own start (a

@@ -104,7 +104,7 @@ func (s *Server) automationWorkflowEnv() (*automationWorkflowEnv, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &automationWorkflowEnv{handler: h, evaluator: ev.WithWorkflowPublicationVerifier(s.VerifyWorkflowPublication)}, nil
+	return &automationWorkflowEnv{handler: h, evaluator: ev.WithWorkflowPublicationVerifier(s.VerifyWorkflowPublication).WithScriptRunResolver(s.ResolveScriptRunVersion)}, nil
 }
 
 // auditWorkflowCall records one outcome of a workflow route under the grant, run and

@@ -682,3 +682,11 @@ func TestWorkflowTriggerRun_NotPermittedRefusalShown(t *testing.T) {
 	assert.Contains(t, err.Error(), triggerCodeSentences["run_now_not_permitted"])
 	assert.NotContains(t, err.Error(), "raw controller text")
 }
+
+func TestTriggerRefusal_VersionNotApprovedNamesTheReason(t *testing.T) {
+	body := []byte(`{"success":false,"error":{"code":"version_not_approved","message":"the pinned workflow version is not approved for automation: script header does not request pre-approval for automation: add the line ` + "`# cfgms-preapproved: automation`" + ` at the top of the script"}}`)
+	err := triggerRefusal("set trigger", "", &workflowResult{status: 422, body: body})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "the version is not approved: script header does not request pre-approval")
+	assert.Contains(t, err.Error(), "# cfgms-preapproved: automation")
+}

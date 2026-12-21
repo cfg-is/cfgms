@@ -141,6 +141,12 @@ export function stoppedSentence(stopped: { reason: string; at?: string; by?: str
 
 /* A known code's sentence, else the controller's own text, else the caller's fallback. */
 export function triggerErrorMessage(info: ApiErrorInfo, fallback: string): string {
+  if (info.code === 'version_not_approved') {
+    // The controller names why (for a script's built-in workflow, the header line to add).
+    const at = info.message.indexOf(': ')
+    const reason = at >= 0 ? info.message.slice(at + 2).trim() : ''
+    if (reason !== '') return `${triggerReasonSentence(info.code)} ${reason}`
+  }
   if (info.code !== '' && triggerReasonSentence(info.code) !== info.code) return triggerReasonSentence(info.code)
   if (info.status === 401) return sessionEndedSentence
   return info.message !== '' ? info.message : fallback
