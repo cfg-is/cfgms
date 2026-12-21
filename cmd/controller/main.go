@@ -304,9 +304,15 @@ func configureWebAuthn(apiServer *controllerapi.Server, cfg *config.Config) erro
 		return err
 	}
 	apiServer.SetRootAgentTPMRoots(tpmRoots)
+	rootAgentX509Proof := cfg.SoftwareAuthenticatorRootAgentX509OperatorProof()
+	apiServer.SetSoftwareAuthenticatorRootAgentX509OperatorProof(rootAgentX509Proof)
 	if rootAgents {
 		logging.ForComponent("controller").Info("Software authenticators are permitted for dedicated root-scope agent accounts",
 			"setting", "webauthn.allow_software_authenticators.root_agent_accounts", "enabled", true)
+	}
+	if rootAgentX509Proof {
+		logging.ForComponent("controller").Info("X.509 operator proofs of root agent accounts are permitted",
+			"setting", "webauthn.allow_software_authenticators.root_agent_x509_operator_proof", "enabled", true)
 	}
 	return nil
 }
