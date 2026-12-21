@@ -5,6 +5,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, renderHook } from '@testing-library/react'
 import { isValidLauncherVersion, parseLauncherDeclaration, useLauncherRollout } from './useLauncherRollout.ts'
+import { contractCall, contractResponse } from './launcherApiContract.ts'
 
 const fetchMock = vi.fn<typeof fetch>()
 
@@ -21,52 +22,81 @@ afterEach(() => {
 const res = (status: number, body: unknown) =>
   new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
 
-const decl = { steward_id: 's1', version: 'v1.2.3', allow_downgrade: false, declared: true }
+// Requests and stand-in responses come from the launcher API contract the
+// controller test replays through the real router.
+const S1 = { steward_id: 's1', version: 'v1.2.3' }
+const TENANT = { tenant_id: 'root/a', version: 'v1.2.3' }
+const declared = (vars: Record<string, string>) => contractResponse('rollout.get.steward.declared', vars)
 
 function lastCall() {
   const [url, init] = fetchMock.mock.calls.at(-1) ?? []
   return { url: String(url), method: init?.method ?? 'GET', body: init?.body ? JSON.parse(String(init.body)) : undefined }
 }
 
+function lastContentType(): string | null {
+  return new Headers(fetchMock.mock.calls.at(-1)?.[1]?.headers).get('Content-Type')
+}
+
 describe('useLauncherRollout', () => {
   it('load sends GET with steward_id and stores the declaration', async () => {
-    fetchMock.mockResolvedValue(res(200, decl))
+    fetchMock.mockResolvedValue(declared(S1))
     const { result } = renderHook(() => useLauncherRollout())
     await act(() => result.current.load({ kind: 'steward', value: ' s1 ' }))
-    expect(lastCall()).toMatchObject({ url: '/api/v1/launcher-rollout?steward_id=s1', method: 'GET' })
+    const want = contractCall('rollout.get.steward.declared', S1)
+    expect(want.url).toBe('/api/v1/launcher-rollout?steward_id=s1')
+    expect(lastCall()).toMatchObject({ url: want.url, method: want.method })
     expect(result.current.declaration).toMatchObject({ version: 'v1.2.3', declared: true, allowDowngrade: false })
   })
 
   it('load encodes a tenant path', async () => {
-    fetchMock.mockResolvedValue(res(200, { tenant_id: 'root/a', version: '', allow_downgrade: false, declared: false }))
+    fetchMock.mockResolvedValue(contractResponse('rollout.get.tenant.undeclared', TENANT))
     const { result } = renderHook(() => useLauncherRollout())
     await act(() => result.current.load({ kind: 'tenant', value: 'root/a' }))
-    expect(lastCall().url).toBe('/api/v1/launcher-rollout?tenant_id=root%2Fa')
+    const want = contractCall('rollout.get.tenant.undeclared', TENANT)
+    expect(want.url).toBe('/api/v1/launcher-rollout?tenant_id=root%2Fa')
+    expect(lastCall()).toMatchObject({ url: want.url, method: want.method })
     expect(result.current.declaration?.declared).toBe(false)
   })
 
   it('rollOut posts one target field and the version', async () => {
-    fetchMock.mockResolvedValue(res(200, decl))
+    fetchMock.mockResolvedValueOnce(contractResponse('rollout.start.steward', S1))
     const { result } = renderHook(() => useLauncherRollout())
     await act(() => result.current.rollOut({ kind: 'steward', value: 's1' }, ' v1.2.3 '))
-    expect(lastCall()).toEqual({ url: '/api/v1/launcher-rollout', method: 'POST', body: { steward_id: 's1', version: 'v1.2.3' } })
+    const steward = contractCall('rollout.start.steward', S1)
+    expect(steward.body).toEqual({ steward_id: 's1', version: 'v1.2.3' })
+    expect(lastCall()).toEqual({ url: steward.url, method: steward.method, body: steward.body })
+    expect(lastContentType()).toBe(steward.contentType)
+    expect(steward.url).toBe('/api/v1/launcher-rollout')
+    expect(result.current.declaration).toMatchObject({ stewardId: 's1', version: 'v1.2.3', declared: true })
+    fetchMock.mockResolvedValueOnce(contractResponse('rollout.start.tenant', TENANT))
     await act(() => result.current.rollOut({ kind: 'tenant', value: 'root/a' }, 'v1.2.3'))
-    expect(lastCall().body).toEqual({ tenant_id: 'root/a', version: 'v1.2.3' })
+    const tenant = contractCall('rollout.start.tenant', TENANT)
+    expect(tenant.body).toEqual({ tenant_id: 'root/a', version: 'v1.2.3' })
+    expect(lastCall()).toEqual({ url: tenant.url, method: tenant.method, body: tenant.body })
+    expect(lastContentType()).toBe(tenant.contentType)
+    expect(result.current.declaration).toMatchObject({ tenantId: 'root/a', version: 'v1.2.3', declared: true })
   })
 
   it('halt posts only the target', async () => {
-    fetchMock.mockResolvedValue(res(200, { ...decl, declared: false }))
+    fetchMock.mockResolvedValue(contractResponse('rollout.halt.tenant', TENANT))
     const { result } = renderHook(() => useLauncherRollout())
     await act(() => result.current.halt({ kind: 'tenant', value: 'root/a' }))
-    expect(lastCall()).toEqual({ url: '/api/v1/launcher-rollout/halt', method: 'POST', body: { tenant_id: 'root/a' } })
+    const want = contractCall('rollout.halt.tenant', TENANT)
+    expect(want).toMatchObject({ url: '/api/v1/launcher-rollout/halt', method: 'POST', body: { tenant_id: 'root/a' } })
+    expect(lastCall()).toEqual({ url: want.url, method: want.method, body: want.body })
+    expect(lastContentType()).toBe(want.contentType)
     expect(result.current.declaration?.declared).toBe(false)
   })
 
   it('rollBack posts target and version', async () => {
-    fetchMock.mockResolvedValue(res(200, { ...decl, allow_downgrade: true }))
+    const vars = { steward_id: 's1', older_version: 'v1.0.0' }
+    fetchMock.mockResolvedValue(contractResponse('rollout.rollback.steward', vars))
     const { result } = renderHook(() => useLauncherRollout())
     await act(() => result.current.rollBack({ kind: 'steward', value: 's1' }, 'v1.0.0'))
-    expect(lastCall()).toEqual({ url: '/api/v1/launcher-rollout/rollback', method: 'POST', body: { steward_id: 's1', version: 'v1.0.0' } })
+    const want = contractCall('rollout.rollback.steward', vars)
+    expect(want).toMatchObject({ url: '/api/v1/launcher-rollout/rollback', method: 'POST', body: { steward_id: 's1', version: 'v1.0.0' } })
+    expect(lastCall()).toEqual({ url: want.url, method: want.method, body: want.body })
+    expect(lastContentType()).toBe(want.contentType)
     expect(result.current.declaration?.allowDowngrade).toBe(true)
   })
 
@@ -105,7 +135,7 @@ describe('useLauncherRollout', () => {
     act(() => result.current.reset())
     expect(result.current.busy).toBe(false)
     await act(async () => {
-      resolveA(res(200, { ...decl, steward_id: 'A' }))
+      resolveA(declared({ ...S1, steward_id: 'A' }))
       await pending
     })
     expect(result.current.declaration).toBeNull()
@@ -121,9 +151,9 @@ describe('useLauncherRollout', () => {
     act(() => { p1 = result.current.load({ kind: 'steward', value: 'A' }) })
     act(() => { p2 = result.current.load({ kind: 'steward', value: 'B' }) })
     await act(async () => {
-      resolvers[1]?.(res(200, { ...decl, steward_id: 'B', version: 'v2.0.0' }))
+      resolvers[1]?.(declared({ steward_id: 'B', version: 'v2.0.0' }))
       await p2
-      resolvers[0]?.(res(200, { ...decl, steward_id: 'A' }))
+      resolvers[0]?.(declared({ ...S1, steward_id: 'A' }))
       await p1
     })
     expect(result.current.declaration?.stewardId).toBe('B')

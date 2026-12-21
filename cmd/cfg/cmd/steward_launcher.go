@@ -36,7 +36,7 @@ lines) or the Launcher columns of the web fleet view.`,
 }
 
 var stewardLauncherShowCmd = &cobra.Command{
-	Use:   "show (--steward ID | --tenant PATH)",
+	Use:   "show (--steward ID | --tenant ID)",
 	Short: "Show the launcher declaration stored on a steward or tenant",
 	Long: `Show the launcher declaration stored at exactly one level.
 
@@ -51,7 +51,7 @@ Examples:
 }
 
 var stewardLauncherRolloutCmd = &cobra.Command{
-	Use:   "rollout <version> (--steward ID | --tenant PATH)",
+	Use:   "rollout <version> (--steward ID | --tenant ID)",
 	Short: "Declare an approved launcher version on a steward or tenant",
 	Long: `Declare an approved launcher version on one steward or one tenant.
 
@@ -66,7 +66,7 @@ Examples:
 }
 
 var stewardLauncherHaltCmd = &cobra.Command{
-	Use:   "halt (--steward ID | --tenant PATH)",
+	Use:   "halt (--steward ID | --tenant ID)",
 	Short: "Remove the launcher declaration from a steward or tenant",
 	Long: `Remove the launcher declaration stored on one steward or one tenant.
 
@@ -81,7 +81,7 @@ Examples:
 }
 
 var stewardLauncherRollbackCmd = &cobra.Command{
-	Use:   "rollback <version> (--steward ID | --tenant PATH)",
+	Use:   "rollback <version> (--steward ID | --tenant ID)",
 	Short: "Declare an older approved launcher version and authorize the downgrade",
 	Long: `Declare an approved launcher version on one steward or one tenant and authorize
 stewards to place it even when it is older than the launcher they run
@@ -100,7 +100,7 @@ func init() {
 	for _, c := range []*cobra.Command{stewardLauncherShowCmd, stewardLauncherRolloutCmd, stewardLauncherHaltCmd, stewardLauncherRollbackCmd} {
 		addStewardConnFlags(stewardTLSInsecureUsage, c)
 		c.Flags().StringVar(&stewardLauncherSteward, "steward", "", "Steward ID to write or read")
-		c.Flags().StringVar(&stewardLauncherTenant, "tenant", "", "Tenant ID (path) to write or read")
+		c.Flags().StringVar(&stewardLauncherTenant, "tenant", "", "Tenant ID to write or read")
 		c.Flags().BoolVar(&stewardLauncherJSONOutput, "json", false, "Emit JSON output instead of human-readable text")
 		c.MarkFlagsMutuallyExclusive("steward", "tenant")
 		c.MarkFlagsOneRequired("steward", "tenant")

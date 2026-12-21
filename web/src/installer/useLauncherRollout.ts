@@ -10,12 +10,14 @@
  *   POST /api/v1/launcher-rollout/halt       {steward_id|tenant_id}           tap-exempt
  *   POST /api/v1/launcher-rollout/rollback   {steward_id|tenant_id, version}  tap-exempt
  *
+ * Every success answers the declaration inside the standard envelope
+ * {"data": {steward_id|tenant_id, version, allow_downgrade, declared}}.
  * Exactly one of steward_id / tenant_id is sent. apiFetch runs the step-up
  * ceremony; a cancelled one comes back as the original 401 and surfaces as a
  * worded message with no second request.
  */
 import { useCallback, useRef, useState } from 'react'
-import { apiFetch } from '../api/client.ts'
+import { apiFetch, unwrapEnvelope } from '../api/client.ts'
 
 export type LauncherTargetKind = 'steward' | 'tenant'
 
@@ -120,7 +122,7 @@ export function useLauncherRollout(): UseLauncherRollout {
           if (current()) setError(message)
           return
         }
-        const parsed = parseLauncherDeclaration(await response.json())
+        const parsed = parseLauncherDeclaration(unwrapEnvelope(await response.json()))
         if (!current()) return
         if (parsed === null) {
           setError(`${fallback} — unexpected response`)
