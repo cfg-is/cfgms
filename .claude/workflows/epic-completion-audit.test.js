@@ -22,7 +22,7 @@ async function audit ({ args, verdict, allMet = true, refuted = false, light = n
   const agent = async (prompt, opts) => {
     calls.push({ label: opts.label, prompt })
     const l = opts.label
-    if (l === 'discover-epics') return { epics: [{ number: 7, title: 'T' }] }
+    if (l === 'discover-epics') return { epics: [{ number: 7, title: 'T' }], baseSha: 'a'.repeat(40) }
     if (l.startsWith('light:')) return light
     if (l.startsWith('scope:')) return { intent: 'i', acceptanceCriteria: ['c1'], subIssues: [], unlinkedDrafts: [], mergedPRs: [] }
     if (l.startsWith('evidence:')) return { criteria: [{ criterion: 'c1', met: allMet, evidence: 'x' }], allMet }
@@ -118,6 +118,10 @@ const cases = [
     assert.match(ev, /untrusted claims/)
     assert.doesNotMatch(ev, /binding/)
     assert.match(ev, /\.pipeline-scratch\/audit\/context-7\.md/)
+  }],
+  ['the result carries the origin commit the audit started from', async () => {
+    const { r } = await audit({ args: INCR, verdict: inc([]) })
+    assert.equal(r.baseSha, 'a'.repeat(40))
   }],
   ['a full audit reads the sub-issues and the drafts and runs three skeptics', async () => {
     const { r, calls } = await audit({ args: FULLCTX, verdict: inc([gap('a', 'scope', true)]) })

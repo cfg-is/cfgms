@@ -1164,7 +1164,9 @@ Its last line is
 
 The tool records the mode and the origin commit it fetched for exactly this
 audit; `audit-close` reads the base from it and checks `--mode` against it.
-A close-out uses the record once, within 24 hours. When `mode=full` follows an earlier audit, say
+A close-out uses the record once, within 24 hours. `--base` is the
+workflow's `baseSha` (leave it out when empty; a COMPLETE needs it): the
+record may be older than it, never newer (`base_mismatch`). When `mode=full` follows an earlier audit, say
 `why` in the summary. On `AUDIT_CONTEXT_FAILED` or no output, run the audit
 without `contextFile`.
 
@@ -1193,7 +1195,7 @@ INCOMPLETE, out of scope.
   `.pipeline-scratch/orc/closeout-<N>.md`: `results[0].closeoutComment`, or
   when that is empty `Epic completion audit: COMPLETE. All acceptance criteria verified against origin/main.`.
   Then close out:
-  `./.claude/tooling/scripts/po-act.sh audit-close <N> --verdict COMPLETE --expect-run <run_id> --mode <results[0].mode> --closeout-file .pipeline-scratch/orc/closeout-<N>.md`.
+  `./.claude/tooling/scripts/po-act.sh audit-close <N> --verdict COMPLETE --expect-run <run_id> --mode <results[0].mode> --base <results[0].baseSha> --closeout-file .pipeline-scratch/orc/closeout-<N>.md`.
   It posts the comment, sets the item to `Done`, closes the epic when it is
   open and posts the marker last. Tell the founder in one line.
   `AUDIT_CLOSE_REFUSED:<N>:complete_needs_full_audit` (the audit was a repeat
@@ -1208,7 +1210,7 @@ INCOMPLETE, out of scope.
      text (rule 11). For a security gap write exactly the line
      `security gap: detail in the notes` (the next audit is then a full one).
   2. Close out with the scope:
-     `./.claude/tooling/scripts/po-act.sh audit-close <N> --verdict INCOMPLETE --gaps-file .pipeline-scratch/orc/audit-<N>.md --scope <gapScope> --expect-run <run_id> --mode <results[0].mode>`
+     `./.claude/tooling/scripts/po-act.sh audit-close <N> --verdict INCOMPLETE --gaps-file .pipeline-scratch/orc/audit-<N>.md --scope <gapScope> --expect-run <run_id> --mode <results[0].mode> --base <results[0].baseSha>`
      (`<gapScope>` is `in` or `out` from the result; `out` when it is
      anything else). It sets the item to `Blocked`, posts the block comment
      and posts the marker with the gap lines last. Its `AUDIT_BASE:<N>:<sha>`

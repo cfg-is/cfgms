@@ -127,6 +127,7 @@ const EPIC_LIST_SCHEMA = {
         },
       },
     },
+    baseSha: { type: 'string', description: 'the output of `git rev-parse origin/main` after the fetch' },
   },
 }
 
@@ -464,12 +465,14 @@ const decideVerdict = (raw, evidence, votes) => {
 phase('Discover')
 const discovered = await agent(
   targetEpic
-    ? `Run \`git fetch origin main\`, then \`gh issue view --repo cfg-is/cfgms ${targetEpic} --json number,title,id,state,labels\`. Return it as a one-element epics array ONLY if it is state OPEN and labeled "epic" or "bug" (put the GraphQL node id in nodeId). If it is closed or neither, return {"epics":[]} and say why in your text.`
+    ? `Run \`git fetch origin main\`, then, as separate calls, \`git rev-parse origin/main\` (return its output as baseSha) and \`gh issue view --repo cfg-is/cfgms ${targetEpic} --json number,title,id,state,labels\`. Return it as a one-element epics array ONLY if it is state OPEN and labeled "epic" or "bug" (put the GraphQL node id in nodeId). If it is closed or neither, return {"epics":[]} and say why in your text.`
     : `Run \`git fetch origin main\`, then, as a separate call, \`gh issue list --repo cfg-is/cfgms --label epic --state open --json number,title,id --limit 100\`. Return every open epic (map the id field to nodeId).`,
   { label: 'discover-epics', phase: 'Discover', schema: EPIC_LIST_SCHEMA, agentType: 'general-purpose' },
 )
 
 const epics = (discovered && discovered.epics) || []
+// the origin commit the audit started from; audit-close checks it against its record
+const baseSha = discovered && typeof discovered.baseSha === 'string' && /^[0-9a-f]{40}$/.test(discovered.baseSha) ? discovered.baseSha : ''
 const mode = light ? 'light' : incremental ? 'incremental' : 'full' // the values of audit-close --mode
 if (targetEpic) log(contextFile ? `Context: ${contextFile}; ${mode} audit${since ? ` since ${since}` : ''}.` : 'No context file: full audit.')
 if (!epics.length) {
@@ -531,6 +534,7 @@ const finish = async (bundle, epic, raw) => {
       gapScope,
       handoffs,
       mode,
+      baseSha,
       incremental,
       since: since || '',
       confidence: verdict.confidence,
