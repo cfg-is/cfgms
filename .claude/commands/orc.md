@@ -1466,8 +1466,8 @@ Run in the main session, in the background (it can take up to 15 minutes):
   revert).
 - `PROTECTED_JUDGED:#<N>:rejected:<reason>` → `Needs a person`, with the
   reason and: "the founder may say `approve protected for #<N>` to orc".
-  A path on the judge's deny list (its own gate files and
-  `.github/workflows/`) is always rejected; only a person approves those,
+  A gate file or a CI change that is not pin-only is always rejected; only
+  a person approves those,
   with `approve-protected` (below).
 - `PROTECTED_JUDGE_REFUSED:#<N>:already judged ...` → the judge already
   ruled on this exact section. Do not run it again. `Needs a person`: the
@@ -2043,10 +2043,8 @@ so only a comment from a trusted author counts as the marker.
      cycle, each with the exact command from its "Steps for the main
      session" section. A person runs those commands in an interactive
      session; `/refresh-pins` does not run them either.
-   - A pin body that changes protected files (workflow files under
-     `.github/workflows/`, for example) comes back from `techlead` as
-     `TECHLEAD_REJECT:question:pin body changes protected files: …`. Put the
-     line under `Needs a person`: the founder approves through Reeve.
+   - A pin body that changes protected files is filed with
+     `## Protected Paths`; run the [judge](#protected-path-judge) for it.
    - Only when a **pre-approved** step failed, or the skill crashed, is the
      sweep failed: post no marker; the attempt file holds the next try for
      a day.
