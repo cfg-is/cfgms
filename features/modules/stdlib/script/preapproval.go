@@ -162,3 +162,42 @@ func truncateForError(s string) string {
 	}
 	return s
 }
+
+// PreapprovalHeaderLine returns the header comment line that requests
+// pre-approval for automation, written in the comment syntax of shell
+// (for example "# cfgms-preapproved: automation"). It is "" for an
+// unsupported shell. The line is a request only; it grants nothing.
+func PreapprovalHeaderLine(shell ShellType) string {
+	scanner, err := newHeaderScanner(shell)
+	if err != nil {
+		return ""
+	}
+	marker := scanner.lineMarkers[0]
+	if marker == "REM" || marker == "::" {
+		marker = "REM"
+	}
+	return marker + " " + preapprovalKey + ": " + preapprovalValue
+}
+
+// preapprovalShells are the shells whose header comment syntax the pre-approval
+// declaration is parsed in (newHeaderScanner).
+var preapprovalShells = []ShellType{ShellBash, ShellZsh, ShellSh, ShellPython, ShellPython3, ShellPowerShell, ShellPwsh, ShellCmd}
+
+// PreapprovalMissingReason is the reason a version of shell whose header does not
+// request pre-approval for automation is not run by an automation grant: it names
+// the exact line to add (PreapprovalHeaderLine). It carries no content of the script.
+func PreapprovalMissingReason(shell ShellType) string {
+	return "script header does not request pre-approval for automation: add the line `" +
+		PreapprovalHeaderLine(shell) + "` at the top of the script"
+}
+
+// IsPreapprovalMissingReason reports whether reason is exactly the
+// PreapprovalMissingReason of a shell the declaration is parsed for.
+func IsPreapprovalMissingReason(reason string) bool {
+	for _, shell := range preapprovalShells {
+		if reason == PreapprovalMissingReason(shell) {
+			return true
+		}
+	}
+	return false
+}

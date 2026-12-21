@@ -63,15 +63,22 @@ func newRWTriggers(t *testing.T) *rwTriggers {
 // create posts a trigger of the one-step workflow as the fixture's person.
 func (f *rwTriggers) create(t *testing.T, body map[string]interface{}) *httptest.ResponseRecorder {
 	t.Helper()
+	return f.createAs(t, f.person, "", body)
+}
+
+// createAs posts a trigger of the one-step workflow as p, with query ("" or "?...") on
+// the path.
+func (f *rwTriggers) createAs(t *testing.T, p *Principal, query string, body map[string]interface{}) *httptest.ResponseRecorder {
+	t.Helper()
 	body["workflow_name"] = f.name
 	if _, ok := body["workflow_version"]; !ok {
 		body["workflow_version"] = "1.0.0"
 	}
 	raw, err := json.Marshal(body)
 	require.NoError(t, err)
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/triggers", bytes.NewReader(raw))
-	req = withPrincipal(req, f.person)
-	req = req.WithContext(context.WithValue(req.Context(), ctxkeys.UserIDKey, f.person.ID))
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/triggers"+query, bytes.NewReader(raw))
+	req = withPrincipal(req, p)
+	req = req.WithContext(context.WithValue(req.Context(), ctxkeys.UserIDKey, p.ID))
 	rec := httptest.NewRecorder()
 	f.router.ServeHTTP(rec, req)
 	return rec

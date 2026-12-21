@@ -36,10 +36,34 @@ const (
 	reasonRootAgentPermissionNotAllowed = "root_agent_permission_not_allowed"
 )
 
+// Detail keys naming the credential behind a refused root agent request. Neither
+// contains a term of audit.RedactedKeys, so both read back unredacted.
+const (
+	auditKeyChannel    = "channel"
+	auditKeyCertSerial = "cert_serial"
+)
+
+var authChannelAuditNames = map[AuthChannel]string{
+	AuthChannelWebCookie:       "web_cookie",
+	AuthChannelCfgBearer:       "cfg_bearer",
+	AuthChannelMTLS:            "mtls",
+	AuthChannelAPIKey:          "api_key",
+	AuthChannelRelay:           "relay",
+	AuthChannelAutomationGrant: "automation_grant",
+}
+
+// authChannelAuditName returns the audit name of channel, "unknown" for any other value.
+func authChannelAuditName(channel AuthChannel) string {
+	if name, ok := authChannelAuditNames[channel]; ok {
+		return name
+	}
+	return "unknown"
+}
+
 // rootAgentPermissions is the exact allowlist of a RootAgent principal (16 entries).
 // Only webauthn:assert-presence and webauthn:elevate are outside knownPermissions (they
-// are in permissionAssurance); a RootAgent principal reaches them here, where an
-// ordinary account can reach them only through ImplicitAdmin.
+// are in permissionAssurance); a RootAgent principal reaches them here, where every other
+// passkey account holds them through passkeyAccountPrincipal or ImplicitAdmin.
 //
 // operator-payload:sign and workflow:publish must stay members:
 // accountHoldsOperatorPayloadSigning and accountHoldsWorkflowPublish answer true for
@@ -106,7 +130,8 @@ func rootAgentRefusalDetails(ctx context.Context, acct *account, reason string) 
 }
 
 // auditRootAgentRefusal records a request refused to a RootAgent principal, in the same
-// shape as the credential-use events (softwareAuthenticatorAuditDetails). permissionID,
+// shape as the credential-use events (softwareAuthenticatorAuditDetails), plus the
+// principal's channel and, for an admin certificate, its serial. permissionID,
 // when non-empty, names the refused permission. The refusal stands even when the audit
 // trail cannot take the event.
 func (s *Server) auditRootAgentRefusal(r *http.Request, principal *Principal, reason, permissionID string) {
@@ -121,6 +146,11 @@ func (s *Server) auditRootAgentRefusal(r *http.Request, principal *Principal, re
 		return
 	}
 	details := rootAgentRefusalDetails(ctx, acct, reason)
+	// Read from the resolved principal, never from request headers or TLS state.
+	details[auditKeyChannel] = authChannelAuditName(principal.Channel)
+	if principal.CertSerial != "" {
+		details[auditKeyCertSerial] = logging.SanitizeLogValue(principal.CertSerial)
+	}
 	details["method"] = r.Method
 	details["request_path"] = redactCredentialPath(r.URL.Path)
 	if permissionID != "" {

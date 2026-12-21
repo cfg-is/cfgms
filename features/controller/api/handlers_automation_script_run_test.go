@@ -16,6 +16,7 @@ import (
 	"github.com/cfgis/cfgms/features/controller/fleet"
 	controllerrun "github.com/cfgis/cfgms/features/controller/run"
 	"github.com/cfgis/cfgms/features/modules/stdlib/script"
+	"github.com/cfgis/cfgms/features/workflow"
 	pkgconfig "github.com/cfgis/cfgms/pkg/config"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
@@ -117,6 +118,13 @@ func (f *scriptRunFixture) approve(t *testing.T, owner string, vs *script.Versio
 // cascade reads (the same one that builds the configuration a steward enforces).
 func (f *scriptRunFixture) trustKeys(t *testing.T, tenantID string, keys ...evalSigner) {
 	t.Helper()
+	trustScriptKeys(t, f.srv, tenantID, keys...)
+}
+
+// trustScriptKeys makes tenantID trust keys for script signing on srv, by writing the
+// tenant-level configuration document the configuration service's cascade reads.
+func trustScriptKeys(t *testing.T, srv *Server, tenantID string, keys ...evalSigner) {
+	t.Helper()
 	ctx := ctxkeys.WithSystem(context.Background())
 	var refs []stewardtypes.TrustedKeyRef
 	for _, k := range keys {
@@ -127,11 +135,11 @@ func (f *scriptRunFixture) trustKeys(t *testing.T, tenantID string, keys ...eval
 		ScriptSigning: stewardtypes.ScriptSigningConfig{TrustMode: stewardtypes.TrustModeTrustedKeys, TrustedKeys: refs},
 	}})
 	require.NoError(t, err)
-	path, err := f.srv.tenantManager.GetTenantPath(ctx, tenantID)
+	path, err := srv.tenantManager.GetTenantPath(ctx, tenantID)
 	require.NoError(t, err)
 	key, ok := pkgconfig.TenantLevelConfigKey(pkgconfig.TenantLevelForDepth(len(path)-1), tenantID)
 	require.True(t, ok)
-	require.NoError(t, f.srv.configService.GetConfigStore().StoreConfig(ctx, &cfgconfig.ConfigEntry{
+	require.NoError(t, srv.configService.GetConfigStore().StoreConfig(ctx, &cfgconfig.ConfigEntry{
 		Key: key, Data: data, Format: cfgconfig.ConfigFormatYAML, CreatedBy: "test", UpdatedBy: "test",
 	}))
 }
@@ -288,4 +296,32 @@ func TestAutomationScripts_ListShowsOwnerAndState(t *testing.T) {
 	assert.NotContains(t, rec.Body.String(), requestedBody, "no script text is listed")
 
 	assert.Len(t, f.scriptAudit(t, automationActionScriptList), 1)
+}
+
+// TestAutomationScripts_ListShowsOnlyCallerReasons: the grant's script list names the
+// missing pre-approval line, and maps any other reason that is not an approval (here a
+// misspelled header directive, whose parse error quotes the header) to the generic one,
+// so the grant client never reads the library's header text or state (Epic #6900).
+func TestAutomationScripts_ListShowsOnlyCallerReasons(t *testing.T) {
+	f := newScriptRunFixture(t)
+	f.setMode(t, runMSP, ApprovalModeComment)
+	const typoBody = "#!/bin/bash\n# cfgms-preaproved: automation\necho hello\n"
+	f.publish(t, runMSP, "typo", typoBody, nil)
+	f.publish(t, runMSP, "silent", silentBody, nil)
+	runID := f.beginOK(t, f.cred, runClient1, "ticket-1")
+
+	rec := f.get(f.runPath(runID, "/scripts"), f.cred)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	got := map[string]AutomationScriptEntry{}
+	for _, e := range dataOf[[]AutomationScriptEntry](t, rec) {
+		got[e.ScriptID] = e
+	}
+	require.Contains(t, got, "typo")
+	require.Contains(t, got, "silent")
+	assert.NotEqual(t, ContentDecisionApproved, got["typo"].State)
+	assert.Equal(t, workflow.ApprovalReasonNotApproved, got["typo"].Reason)
+	assert.NotContains(t, rec.Body.String(), "preaproved", "the header text is never listed")
+	assert.Equal(t, ContentDecisionPending, got["silent"].State)
+	assert.Contains(t, got["silent"].Reason, script.PreapprovalHeaderLine(script.ShellBash),
+		"the missing line is named")
 }

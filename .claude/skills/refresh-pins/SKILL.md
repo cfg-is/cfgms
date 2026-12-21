@@ -358,7 +358,7 @@ For each body (the routine body, or one CVE bump):
      `web/package-lock.json` (`## Files In Scope` already unlocks those).
      `none` when there is no such file. This fills a plain line at the top
      of the body, above the first `##` heading. Never add a
-     `## Protected Paths` section yourself: `techlead` asks the founder.
+     `## Protected Paths` section yourself: `techlead` adds it.
 
    **Executing vs. prose (for AC2's grep verification):** a version string
    surviving in the tree after the bump is not automatically a failure — only

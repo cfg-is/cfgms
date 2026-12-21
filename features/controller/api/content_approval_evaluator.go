@@ -118,6 +118,7 @@ type ContentApprovalEvaluator struct {
 	store       *ContentApprovalStore
 	keys        ScriptTrustedKeyResolver
 	publication WorkflowPublicationVerifier
+	scriptRun   ScriptRunVersionResolver
 }
 
 // NewContentApprovalEvaluator builds an evaluator over the approval store and a
@@ -134,6 +135,14 @@ func NewContentApprovalEvaluator(store *ContentApprovalStore, keys ScriptTrusted
 // version is denied: a publication that cannot be verified is not trusted.
 func (e *ContentApprovalEvaluator) WithWorkflowPublicationVerifier(v WorkflowPublicationVerifier) *ContentApprovalEvaluator {
 	e.publication = v
+	return e
+}
+
+// WithScriptRunResolver wires the resolver EvaluateWorkflow uses for a script-run
+// workflow (workflow.IsScriptRunName) and returns the evaluator. Without it such a
+// workflow is denied: the built-in workflow of a script version cannot be proven.
+func (e *ContentApprovalEvaluator) WithScriptRunResolver(r ScriptRunVersionResolver) *ContentApprovalEvaluator {
+	e.scriptRun = r
 	return e
 }
 
@@ -167,7 +176,7 @@ func (e *ContentApprovalEvaluator) Evaluate(ctx context.Context, runTenant strin
 		return d, nil
 	}
 	if !requested {
-		d.State, d.Reason = ContentDecisionPending, "script header does not request pre-approval for automation"
+		d.State, d.Reason = ContentDecisionPending, script.PreapprovalMissingReason(vs.Metadata.Shell)
 		return d, nil
 	}
 
@@ -212,7 +221,7 @@ func (e *ContentApprovalEvaluator) evaluateApprove(ctx context.Context, d Decisi
 	}
 	d.ApprovalHash = hash
 	if state != ScriptApprovalApproved {
-		d.State, d.Reason, d.AwaitingApproval = ContentDecisionPending, "no approval exists for this exact version and content", true
+		d.State, d.Reason, d.AwaitingApproval = ContentDecisionPending, workflow.ApprovalReasonNoApproval, true
 		return d, nil
 	}
 	d.State, d.Method, d.Reason = ContentDecisionApproved, rec.Method, "an approval is recorded for this exact version and content"
@@ -304,6 +313,9 @@ func (e *ContentApprovalEvaluator) EvaluateWorkflow(ctx context.Context, runTena
 	d.ContentHash = hash
 	d.ApprovalHash = WorkflowApprovalHash(ownerTenant, vw.Name, vw.SemanticVersion.String(), hash)
 
+	if workflow.IsScriptRunName(vw.Name) {
+		return e.evaluateScriptRun(ctx, d, runTenant, vw)
+	}
 	published := vw.Publication != nil
 	if published {
 		if denied, err := e.checkPublication(ctx, &d, ownerTenant, vw); denied {
@@ -320,6 +332,30 @@ func (e *ContentApprovalEvaluator) EvaluateWorkflow(ctx context.Context, runTena
 	}
 
 	return e.evaluateUnpublishedWorkflow(ctx, d, runTenant, vw)
+}
+
+// evaluateScriptRun decides the built-in one-step workflow of a library script
+// version (ADR-036 sections 1 and 2): it is approved for automation exactly when
+// the script version it names is (Evaluate), provided vw is what that version
+// builds and a person's publication of it stands. The workflow carries no
+// pre-approval flag of its own and no stored publication. Anything that cannot be
+// proven is denied, and an unwired resolver fails closed. d carries the workflow's
+// content hash; the approval hash is the script version's.
+func (e *ContentApprovalEvaluator) evaluateScriptRun(ctx context.Context, d Decision, runTenant string, vw *workflow.VersionedWorkflow) (Decision, error) {
+	if e.scriptRun == nil {
+		return failClosed(d, "script run resolver is not available", errors.New("resolver is not wired"))
+	}
+	vs, err := e.scriptRun(ctx, d.OwnerTenant, vw)
+	if err != nil {
+		if errors.Is(err, errScriptRunUnavailable) {
+			return failClosed(d, "the script library could not be read", err)
+		}
+		d.Reason = "the workflow is not the built-in workflow of a published script version"
+		return d, nil
+	}
+	sd, err := e.Evaluate(ctx, runTenant, vs, d.OwnerTenant)
+	sd.ContentHash = d.ContentHash
+	return sd, err
 }
 
 // evaluateUnpublishedWorkflow decides an opted-in, unpublished version by the
@@ -381,7 +417,7 @@ func (e *ContentApprovalEvaluator) evaluateWorkflowApprove(ctx context.Context, 
 		return failClosed(d, "approval record could not be read", err)
 	}
 	if rec == nil {
-		d.State, d.Reason, d.AwaitingApproval = ContentDecisionPending, "no approval exists for this exact version and content", true
+		d.State, d.Reason, d.AwaitingApproval = ContentDecisionPending, workflow.ApprovalReasonNoApproval, true
 		return d, nil
 	}
 	d.State, d.Method, d.Reason = ContentDecisionApproved, rec.Method, "an approval is recorded for this exact version and content"

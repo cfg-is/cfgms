@@ -863,3 +863,86 @@ func TestQueueOrigin_SurvivesRestartAndCannotBeForged(t *testing.T) {
 		}
 	}
 }
+
+// TestQueueDedup_CoversTheRunOrigin: the de-duplication key covers who the run is for
+// (Epic #6900), so a person's run now is not dropped as a duplicate of a schedule's
+// queued entry, while repeat runs of one origin still de-duplicate.
+func TestQueueDedup_CoversTheRunOrigin(t *testing.T) {
+	authorized := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+	trigger := func(started time.Time, authorizedAt time.Time) business.RunOrigin {
+		return business.RunOrigin{Kind: business.RunOriginTrigger, ID: "trig-1", Tenant: "msp", Owner: "owner-o",
+			StartedAt: started, AuthorizedAt: authorizedAt}
+	}
+	person := func(id string) business.RunOrigin {
+		return business.RunOrigin{Kind: business.RunOriginPerson, ID: id, StartedAt: time.Now()}
+	}
+	queue := func(q *script.ExecutionQueue, id string, vs *script.VersionedScript, o *business.RunOrigin) error {
+		qe := pinned(id, "msp", vs)
+		if o != nil {
+			qe.WithOrigin(*o)
+		}
+		return q.QueueStepExecution(script.NewStepCapability(), pinDevice, qe)
+	}
+	setup := func(t *testing.T) (*pinFixture, *script.ExecutionQueue, *script.VersionedScript) {
+		f := newPinFixture(t)
+		vs := f.put(t, "msp", "dup", "echo one\n")
+		return f, f.queue(t), vs
+	}
+
+	t.Run("a person's run now beside a schedule's entry, and a revocation cancels only the schedule's", func(t *testing.T) {
+		_, q, vs := setup(t)
+		tr := trigger(time.Now(), authorized)
+		p := person("alice")
+		require.NoError(t, queue(q, "e-trigger", vs, &tr))
+		require.NoError(t, queue(q, "e-person", vs, &p))
+		assert.Equal(t, 2, q.GetQueueDepth(pinDevice))
+
+		require.NoError(t, q.CancelExecution(pinDevice, "e-trigger"))
+		left := q.PeekForDevice(pinDevice)
+		require.Len(t, left, 1)
+		assert.Equal(t, "e-person", left[0].ExecutionID)
+	})
+
+	t.Run("a repeat fire of one set-up is a duplicate", func(t *testing.T) {
+		_, q, vs := setup(t)
+		a, b := trigger(time.Now(), authorized), trigger(time.Now().Add(time.Hour), authorized)
+		require.NoError(t, queue(q, "e1", vs, &a))
+		require.ErrorIs(t, queue(q, "e2", vs, &b), script.ErrDuplicateExecution)
+	})
+
+	t.Run("a trigger set up again is separate", func(t *testing.T) {
+		_, q, vs := setup(t)
+		a, b := trigger(time.Now(), authorized), trigger(time.Now(), authorized.Add(time.Second))
+		require.NoError(t, queue(q, "e1", vs, &a))
+		require.NoError(t, queue(q, "e2", vs, &b))
+	})
+
+	t.Run("one person twice is a duplicate, two people are not", func(t *testing.T) {
+		_, q, vs := setup(t)
+		p1, p2, q1 := person("alice"), person("alice"), person("bob")
+		require.NoError(t, queue(q, "e1", vs, &p1))
+		require.ErrorIs(t, queue(q, "e2", vs, &p2), script.ErrDuplicateExecution)
+		require.NoError(t, queue(q, "e3", vs, &q1))
+	})
+
+	t.Run("a trigger run now by different people is separate", func(t *testing.T) {
+		_, q, vs := setup(t)
+		by := func(id string) *business.RunOrigin { p := person(id); return &p }
+		a, b := trigger(time.Now(), authorized), trigger(time.Now(), authorized)
+		a.By, b.By = by("alice"), by("bob")
+		require.NoError(t, queue(q, "e1", vs, &a))
+		require.NoError(t, queue(q, "e2", vs, &b))
+	})
+
+	t.Run("no origin keeps the key it always had", func(t *testing.T) {
+		f, q, vs := setup(t)
+		require.NoError(t, queue(q, "e1", vs, nil))
+		entries, err := f.store.List(pinDevice)
+		require.NoError(t, err)
+		require.Len(t, entries, 1)
+		qe := pinned("x", "msp", vs)
+		base := script.ComputeParamHash("dup", pinDevice, qe.Parameters, qe.Kind, qe.Action)
+		want := script.ApprovalDigest("cfgms/queue-dedup/pinned/v1", base, "msp", "1.0.0", script.ScriptApprovalHash("msp", vs))
+		assert.Equal(t, want, entries[0].ParamHash)
+	})
+}

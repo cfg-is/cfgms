@@ -214,13 +214,13 @@ var permissionAssurance = map[string]Requirement{
 	},
 	// script:admin: PUT /scripts/{id}/privilege and PUT
 	// /scripts/{id}/versions/{version}/permissions are gated; the three reads are
-	// exempt because they change nothing.
+	// exempt because they change nothing. GET /scripts and GET /scripts/{id} also admit
+	// workflow:execute (the run-pick view), exempt under it for the same reason.
 	"script:admin": {
 		Min:                 session.AssuranceStrong,
 		RequireUserPresence: true,
 		PresenceExemptRoutes: []string{"GET /api/v1/scripts", "GET /api/v1/scripts/{id}",
-			"GET /api/v1/scripts/{id}/versions/{version}/permissions",
-			"GET /api/v1/scripts/{id}/versions/{version}/run-workflow"},
+			"GET /api/v1/scripts/{id}/versions/{version}/permissions"},
 	},
 	// script:publish: POST /scripts and POST /scripts/{id}/versions add a version to
 	// the caller's tenant library. Every route under it takes a tap, none is exempt.
@@ -319,9 +319,13 @@ var permissionAssurance = map[string]Requirement{
 	// workflow:read is unchanged.
 	"workflow:write": {Min: session.AssuranceStrong, RequireUserPresence: true, AllowMachine: true},
 	// DELETE /runs/{run_id} cancels the run a workflow execution started (Epic #6900):
-	// it stops work rather than starting it, as under steward:execute-scripts.
+	// it stops work rather than starting it, as under steward:execute-scripts. The
+	// library reads that let a person pick a script and see whether a version runs now
+	// (GET /scripts, GET /scripts/{id}, GET .../run-workflow) change nothing.
 	"workflow:execute": {Min: session.AssuranceStrong, RequireUserPresence: true, AllowMachine: true,
-		PresenceExemptRoutes: []string{"DELETE /api/v1/runs/{run_id}"}},
+		PresenceExemptRoutes: []string{"DELETE /api/v1/runs/{run_id}",
+			"GET /api/v1/scripts", "GET /api/v1/scripts/{id}",
+			"GET /api/v1/scripts/{id}/versions/{version}/run-workflow"}},
 
 	// A trigger is a persistent way to run a workflow later without the person present, so
 	// creating, re-targeting, re-scheduling, enabling or manually running one takes the same
@@ -346,9 +350,11 @@ var permissionAssurance = map[string]Requirement{
 			"DELETE /api/v1/triggers/{id}",
 			"POST /api/v1/triggers/{id}/disable",
 			"GET /api/v1/triggers/{id}/executions",
-			// The list of what an account set up (the route also needs account:get):
-			// a read, so it takes a Strong session and no tap (Epic #6490).
+			// The lists of what an account and a deleted account set up (the routes
+			// also need account:get): reads, so they take a Strong session and no tap
+			// (Epic #6490).
 			"GET /api/v1/accounts/{username}/set-up",
+			"GET /api/v1/deleted-accounts/{id}/set-up",
 		},
 	},
 
@@ -388,13 +394,6 @@ var permissionAssurance = map[string]Requirement{
 	"content-library:set-mode": {Min: session.AssuranceStrong, RequireUserPresence: true}, // PUT /automation/libraries/{kind}/mode
 	"workflow:publish":         {Min: session.AssuranceStrong},                            // POST /workflows/{id}/versions/{version}/publish/begin|finish
 	"content-approval:revoke":  {Min: session.AssuranceStrong},                            // DELETE /automation/approvals/scripts|workflows/{id}/{version}/{approval_hash}
-
-	// notify-channel:create registers a destination restricted workflow runs may
-	// notify: a tap, no machine access, as for content-library:set-mode. Removing a
-	// channel only takes power away, so delete needs Strong and no tap. The read is
-	// outside this table.
-	"notify-channel:create": {Min: session.AssuranceStrong, RequireUserPresence: true},
-	"notify-channel:delete": {Min: session.AssuranceStrong},
 
 	// rollout-automation:set gates PUT /rollout-settings/unattended (Issue #6065): turning
 	// machine-initiated rollouts on is a tap-gated human decision, so no API key may use it.

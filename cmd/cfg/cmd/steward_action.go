@@ -199,6 +199,7 @@ var stewardActionResultTexts = map[string]string{
 	"refused":         "refused: locked down",
 	"not_delivered":   "not delivered",
 	"rejected":        "rejected by steward",
+	"deduplicated":    "not run: already queued",
 	"failed":          "failed",
 	"expired":         "expired, not run",
 	"no_result":       "sent, no result reported: the action may have run",

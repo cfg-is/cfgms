@@ -18,7 +18,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	stewardtypes "github.com/cfgis/cfgms/features/config/stewardtypes"
+	"github.com/cfgis/cfgms/features/tenant"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
+	"github.com/cfgis/cfgms/pkg/session"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
@@ -30,7 +32,50 @@ func setupRoleConfigServer(t *testing.T) *Server {
 	server := setupTestServer(t)
 	sm := pkgtesting.SetupTestStorage(t)
 	server.SetRoleConfigStore(sm.GetConfigStore())
+	createRoleTestTenants(t, server, roleTestTenantIDs...)
 	return server
+}
+
+// roleTestTenantIDs are the tenants the role tests name: a tenant-scoped caller's
+// own tenant and the tenants a root administrator targets with ?tenant=. The
+// roles route judges the tenant a caller names with authorizeTenantAccess, which
+// admits a tenant-scoped caller only for a tenant that exists in the tenant
+// manager (the production shape: a caller lives in a real tenant), so each of
+// these exists as a child of the root tenant.
+var roleTestTenantIDs = []string{"test-tenant", "tenant-a", "tenant-b", "infra-x", "other-tenant"}
+
+// createRoleTestTenants creates each id as a child of the test root tenant,
+// tolerating a tenant that already exists.
+func createRoleTestTenants(t *testing.T, server *Server, ids ...string) {
+	t.Helper()
+	ctx := context.Background()
+	require.NoError(t, ensureTestRootTenant(ctx, server.tenantManager))
+	for _, id := range ids {
+		_, err := server.tenantManager.CreateTenant(ctx, &tenant.TenantRequest{ID: id, ParentID: testRootTenantID})
+		if err != nil {
+			require.ErrorIs(t, err, tenant.ErrTenantExists, "create tenant %s", id)
+		}
+	}
+}
+
+// certRootAdminPrincipal is the package's hand-built certificate administrator, the
+// shape makeAdminRequest carries: GlobalScope on the root tenant, a certificate
+// serial, ImplicitAdmin and strong assurance. authorizeTenantAccess admits it on any
+// tenant through its certificate exception; production builds no such principal (a
+// certificate bound to a root account is AccountBound). Tests that call a handler
+// directly use it where makeAdminRequest does not fit.
+func certRootAdminPrincipal(id string) *Principal {
+	return &Principal{
+		Channel:         AuthChannelMTLS,
+		ID:              id,
+		Name:            "mtls-admin:" + id,
+		Assurance:       session.AssuranceStrong,
+		GlobalScope:     true,
+		TenantID:        testRootTenantID,
+		CertSerial:      "1",
+		CertFingerprint: "test-fingerprint",
+		ImplicitAdmin:   true,
+	}
 }
 
 // minimalFragment returns a StewardConfig fragment with no required fields set
@@ -301,9 +346,9 @@ func TestHandleRoleConfig_TenantScoping(t *testing.T) {
 	// query parameter — the old divergent-ctxkeys.TenantID fallback this test used to
 	// exploit is not reachable through real authentication, where ctxkeys.TenantID is
 	// always set from the same principal.TenantID).
-	rootPrincipal := &Principal{ID: "admin"}
+	rootPrincipal := certRootAdminPrincipal("admin")
 	ctx := context.WithValue(context.Background(), principalContextKey, rootPrincipal)
-	ctx = context.WithValue(ctx, ctxkeys.TenantScopeKey, scopeForVerifiedAdminCert(rootPrincipal.TenantID))
+	ctx = context.WithValue(ctx, ctxkeys.TenantScopeKey, ctxkeys.NewRootScope())
 
 	body := validRolePayload("tenant-b-role", "all")
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/roles?tenant=tenant-b", bytes.NewReader(body))
@@ -363,9 +408,9 @@ func TestHandleRoleConfig_UnsetScope_Refused(t *testing.T) {
 		"unset scope must be refused, not fall through to ?tenant= as if root: %s", rec.Body.String())
 
 	// Confirm nothing was written: list tenant-b as a genuine root admin.
-	rootPrincipal := &Principal{ID: "verify-root"}
+	rootPrincipal := certRootAdminPrincipal("verify-root")
 	rootCtx := context.WithValue(context.Background(), principalContextKey, rootPrincipal)
-	rootCtx = context.WithValue(rootCtx, ctxkeys.TenantScopeKey, scopeForVerifiedAdminCert(rootPrincipal.TenantID))
+	rootCtx = context.WithValue(rootCtx, ctxkeys.TenantScopeKey, ctxkeys.NewRootScope())
 	listReq := httptest.NewRequest(http.MethodGet, "/api/v1/roles?tenant=tenant-b", nil)
 	listReq = listReq.WithContext(rootCtx)
 	listRec := httptest.NewRecorder()
@@ -464,14 +509,13 @@ func TestHandleRoleConfig_RootAdminTenantTargeting(t *testing.T) {
 	// The API-key auth path cannot represent this (it requires a tenant), so drive
 	// the handlers directly with a root Principal in context — the tenant-
 	// resolution logic under test lives in the handler, not the middleware.
-	rootPrincipal := &Principal{ID: "root-admin"}
+	rootPrincipal := certRootAdminPrincipal("root-admin")
 	withRoot := func(req *http.Request) *http.Request {
 		ctx := context.WithValue(req.Context(), principalContextKey, rootPrincipal)
-		// Issue #4336: roleTenantFromRequest now resolves from ctxkeys.TenantScope
-		// rather than principal.TenantID directly, mirroring what
-		// authenticationMiddleware sets alongside the principal for a verified mTLS
-		// admin cert (scopeForVerifiedAdminCert).
-		ctx = context.WithValue(ctx, ctxkeys.TenantScopeKey, scopeForVerifiedAdminCert(rootPrincipal.TenantID))
+		// Issue #4336: roleTenantFromRequest resolves from ctxkeys.TenantScope rather
+		// than principal.TenantID, so the request carries the root scope
+		// authenticationMiddleware sets for a GlobalScope principal (principalTenantScope).
+		ctx = context.WithValue(ctx, ctxkeys.TenantScopeKey, ctxkeys.NewRootScope())
 		return req.WithContext(ctx)
 	}
 
@@ -540,6 +584,7 @@ func TestHandleRoleConfig_RootAdminTenantTargeting(t *testing.T) {
 func TestRoleConfigChangeTriggersConfigSyncForMatchingStewards(t *testing.T) {
 	server := setupTagServer(t)
 	server.SetRoleConfigStore(pkgtesting.SetupTestStorage(t).GetConfigStore())
+	createRoleTestTenants(t, server, roleTestTenantIDs...)
 	// Production wires the same tag store into the controller service (server.go).
 	server.controllerService.SetTagStore(server.tagStore)
 	cp, store := newSyncRecorder(t, server)
@@ -601,6 +646,7 @@ func TestRoleConfigChangeTriggersConfigSyncForMatchingStewards(t *testing.T) {
 func TestRoleConfigChangeSyncWithoutPublisherIsNoOp(t *testing.T) {
 	server := setupTagServer(t)
 	server.SetRoleConfigStore(pkgtesting.SetupTestStorage(t).GetConfigStore())
+	createRoleTestTenants(t, server, roleTestTenantIDs...)
 	apiKey := newStrongBearerHeader(t, server, []string{"role:write"}, "test-tenant")
 	addTagTestSteward(t, server, "s-np", "test-tenant")
 

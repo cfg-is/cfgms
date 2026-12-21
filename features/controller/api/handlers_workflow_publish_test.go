@@ -297,10 +297,11 @@ func signWithKey(t *testing.T, key *ecdsa.PrivateKey, f *publishFixture, vw *wor
 }
 
 // TestWorkflowPublish_DeniedAfterSignerLosesCredentialOrAccount: a publication stops
-// verifying when its passkey is removed from the signer, when the signer account is
-// deleted (with or without its deleted-account record, and with the delete's revoke
-// choice), and when what the signer set up is revoked. The signer being disabled or
-// losing workflow:publish does not stop it (TestPublication_SignerAccessChangeKeepsVerifying).
+// verifying when its passkey is removed from the signer, when the controller holds no
+// record of the signer account (neither the account nor its deleted-account record),
+// and when what the signer set up is revoked, also with the delete. The signer being
+// disabled, losing workflow:publish or being deleted does not stop it
+// (TestPublication_SignerAccessChangeKeepsVerifying, TestPublication_DeletedSigner).
 func TestWorkflowPublish_DeniedAfterSignerLosesCredentialOrAccount(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -308,10 +309,6 @@ func TestWorkflowPublish_DeniedAfterSignerLosesCredentialOrAccount(t *testing.T)
 	}{
 		{"passkey removed", func(t *testing.T, f *publishFixture) {
 			f.mutateAccount(t, func(a *account) { a.Credentials = nil })
-		}},
-		{"account deleted", func(t *testing.T, f *publishFixture) {
-			rec := deleteAccount(t, f.server, testAdminPrincipal(), f.username)
-			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 		}},
 		{"account record gone with no deleted-account record", func(t *testing.T, f *publishFixture) {
 			removeAccountSecret(t, f.server, f.username)
@@ -581,4 +578,55 @@ func TestWorkflowPublish_LibraryScriptRemovedBetweenBeginAndFinishRefused(t *tes
 	require.Equal(t, http.StatusBadRequest, fin.Code, fin.Body.String())
 	assert.Equal(t, "SCRIPT_REFERENCE_UNRESOLVED", publishErrorCode(t, fin))
 	assert.Nil(t, f.stored(t, "1.0.0").Publication)
+}
+
+// templatedOutboundSteps are one stored outbound step of each kind whose URL builds its
+// host or port from a template, nested so the check must walk the definition.
+func templatedOutboundSteps() map[string]workflow.Step {
+	wrap := func(inner workflow.Step) workflow.Step {
+		return workflow.Step{Name: "wrap", Type: workflow.StepTypeSequential, Steps: []workflow.Step{inner}}
+	}
+	return map[string]workflow.Step{
+		"http": wrap(workflow.Step{Name: "call", Type: workflow.StepTypeHTTP,
+			HTTP: &workflow.HTTPConfig{URL: "https://{{ .host }}/x", Method: "GET"}}),
+		"webhook": wrap(workflow.Step{Name: "hook", Type: workflow.StepTypeWebhook,
+			Webhook: &workflow.WebhookConfig{URL: "{{ .url }}"}}),
+		"notify": wrap(workflow.Step{Name: "tell", Type: workflow.StepTypeNotify,
+			Notify: &workflow.NotifyConfig{URL: "https://h.example.com:{{ .port }}/x", Title: "t"}}),
+	}
+}
+
+func TestWorkflowPublish_StoredVersionWithTemplatedOutboundHostRefused(t *testing.T) {
+	for kind, step := range templatedOutboundSteps() {
+		t.Run(kind, func(t *testing.T) {
+			f := newPublishFixture(t)
+			f.seedSteps(t, "1.0.0", step)
+
+			rec := f.call(t, "begin", "1.0.0", "outbound-sess", publishTenant, nil)
+
+			require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+			assert.Equal(t, "OUTBOUND_DESTINATION_NOT_LITERAL", publishErrorCode(t, rec))
+			assert.Nil(t, f.stored(t, "1.0.0").Publication)
+		})
+	}
+}
+
+// A version rewritten between begin and finish to template its destination is refused
+// by the finish-time rebuild with the rule, and nothing is published.
+func TestWorkflowPublish_TemplatedOutboundHostWrittenBetweenBeginAndFinishRefused(t *testing.T) {
+	for kind, step := range templatedOutboundSteps() {
+		t.Run(kind, func(t *testing.T) {
+			f := newPublishFixture(t)
+			f.seedSteps(t, "1.0.0", workflow.Step{Name: "call", Type: workflow.StepTypeHTTP,
+				HTTP: &workflow.HTTPConfig{URL: "https://h.example.com/x", Method: "GET"}})
+
+			challenge := f.begin(t, "1.0.0", "outbound-fin-sess")
+			f.seedSteps(t, "1.0.0", step)
+
+			fin := f.call(t, "finish", "1.0.0", "outbound-fin-sess", publishTenant, f.assertion(t, challenge, 0x05))
+			require.Equal(t, http.StatusBadRequest, fin.Code, fin.Body.String())
+			assert.Equal(t, "OUTBOUND_DESTINATION_NOT_LITERAL", publishErrorCode(t, fin))
+			assert.Nil(t, f.stored(t, "1.0.0").Publication)
+		})
+	}
 }

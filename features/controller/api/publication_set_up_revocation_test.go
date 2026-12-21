@@ -767,69 +767,167 @@ func removeAccountSecret(t *testing.T, srv *Server, username string) {
 		accountStorageTenant(acct.TenantID)+"/"+accountStoreKey(username)))
 }
 
-// TestPublication_DeletedSigner: a deleted signer's publication does not verify,
-// whether the delete left a deleted-account record (the account route), left none (the
-// account record removed as an earlier release did) or also revoked what they set up.
-func TestPublication_DeletedSigner(t *testing.T) {
-	deletes := map[string]func(t *testing.T, f *publishFixture){
-		"deleted through the account route": func(t *testing.T, f *publishFixture) {
-			id := testAccountID(t, f.server, f.username)
-			rec := deleteAccount(t, f.server, testAdminPrincipal(), f.username)
-			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-			acct, err := f.server.deletedAccountByID(context.Background(), id)
-			require.NoError(t, err)
-			require.NotNil(t, acct, "the delete left a deleted-account record")
-		},
-		"deleted with no deleted-account record": func(t *testing.T, f *publishFixture) {
-			removeAccountSecret(t, f.server, f.username)
-		},
-		"deleted with the revoke choice": func(t *testing.T, f *publishFixture) {
-			rec := accountCall(t, f.server.handleDeleteAccount, http.MethodDelete, "/api/v1/accounts/"+f.username+"?revoke_set_up=true", nil,
-				map[string]string{"username": f.username}, testAdminPrincipal())
-			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-			require.True(t, decodeRevocation(t, rec).PublicationsRevoked)
-		},
-	}
-	for name, del := range deletes {
-		t.Run(name, func(t *testing.T) {
-			f := newPublishFixture(t)
-			published := f.publishedVersion(t, "1.0.0")
-			require.NoError(t, f.verify(t, published))
-			del(t, f)
-			assert.ErrorIs(t, f.verify(t, published), workflow.ErrPublicationInvalid)
-		})
-	}
+// unreadableDeletedAccounts is the real secret store with every stored deleted-account
+// record failing to read, as one that no longer decrypts does; a record that does not
+// exist still reads as not found.
+type unreadableDeletedAccounts struct {
+	secretsif.SecretStore
 }
 
-// TestManualRunAndTriggerFire_DeletedPublisherRefusesThePublication: another person's
+func (s *unreadableDeletedAccounts) GetTenantSecret(ctx context.Context, tenantID, key string) (*secretsif.Secret, error) {
+	sec, err := s.SecretStore.(secretsif.TenantSecretAccessor).GetTenantSecret(ctx, tenantID, key)
+	if err == nil && strings.HasPrefix(key, deletedAccountKeyPrefix) {
+		return nil, errUndecryptable
+	}
+	return sec, err
+}
+
+func (s *unreadableDeletedAccounts) DeleteTenantSecret(ctx context.Context, tenantID, key string) error {
+	return s.SecretStore.(secretsif.TenantSecretAccessor).DeleteTenantSecret(ctx, tenantID, key)
+}
+
+func (s *unreadableDeletedAccounts) GetSecret(ctx context.Context, ref string) (*secretsif.Secret, error) {
+	sec, err := s.SecretStore.GetSecret(ctx, ref)
+	if err == nil && strings.Contains(ref, deletedAccountKeyPrefix) {
+		return nil, errUndecryptable
+	}
+	return sec, err
+}
+
+// TestPublication_DeletedSigner: a signer deleted through the account route leaves a
+// deleted-account record that keeps their passkey public keys, so their publication keeps
+// verifying while the passkey that signed it was still held at the delete; with that
+// passkey revoked before the delete, with no such record (the account record removed as
+// an earlier release did), with the delete's revoke choice, or with a record that cannot
+// be read, it is refused.
+func TestPublication_DeletedSigner(t *testing.T) {
+	t.Run("deleted: keeps verifying", func(t *testing.T) {
+		f := newPublishFixture(t)
+		published := f.publishedVersion(t, "1.0.0")
+		rec := deleteAccount(t, f.server, testAdminPrincipal(), f.username)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		assert.NoError(t, f.verify(t, published))
+	})
+	t.Run("deleted with no deleted-account record: refused", func(t *testing.T) {
+		f := newPublishFixture(t)
+		published := f.publishedVersion(t, "1.0.0")
+		removeAccountSecret(t, f.server, f.username)
+		assert.ErrorIs(t, f.verify(t, published), workflow.ErrPublicationInvalid)
+	})
+	t.Run("deleted with the revoke choice: refused", func(t *testing.T) {
+		f := newPublishFixture(t)
+		published := f.publishedVersion(t, "1.0.0")
+		rec := accountCall(t, f.server.handleDeleteAccount, http.MethodDelete, "/api/v1/accounts/"+f.username+"?revoke_set_up=true", nil,
+			map[string]string{"username": f.username}, testAdminPrincipal())
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		require.True(t, decodeRevocation(t, rec).PublicationsRevoked)
+		assert.ErrorIs(t, f.verify(t, published), workflow.ErrPublicationInvalid)
+	})
+	t.Run("credential revoked before the delete: refused", func(t *testing.T) {
+		f := newPublishFixture(t)
+		published := f.publishedVersion(t, "1.0.0")
+		require.NoError(t, f.verify(t, published), "precondition: it verifies while the passkey is held")
+		f.mutateAccount(t, func(a *account) {
+			a.Credentials = nil
+			a.RevokedCredentialIDs = append(a.RevokedCredentialIDs, f.credID)
+		})
+		rec := deleteAccount(t, f.server, testAdminPrincipal(), f.username)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		assert.ErrorIs(t, f.verify(t, published), workflow.ErrPublicationInvalid)
+	})
+	t.Run("deleted-account record unreadable: refused", func(t *testing.T) {
+		f := newPublishFixture(t)
+		published := f.publishedVersion(t, "1.0.0")
+		id := testAccountID(t, f.server, f.username)
+		rec := deleteAccount(t, f.server, testAdminPrincipal(), f.username)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		f.server.secretStore = &unreadableDeletedAccounts{SecretStore: f.server.secretStore}
+		_, err := f.server.deletedAccountByID(context.Background(), id)
+		require.Error(t, err, "precondition: the record really cannot be read")
+		assert.ErrorIs(t, f.verify(t, published), workflow.ErrPublicationInvalid)
+	})
+	t.Run("deleted-account record not valid: refused", func(t *testing.T) {
+		f := newPublishFixture(t)
+		published := f.publishedVersion(t, "1.0.0")
+		id := testAccountID(t, f.server, f.username)
+		rec := deleteAccount(t, f.server, testAdminPrincipal(), f.username)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		ref := deletedAccountStorageTenant + "/" + deletedAccountKeyPrefix + id
+		sec, err := f.server.secretStore.GetSecret(context.Background(), ref)
+		require.NoError(t, err)
+		meta := map[string]string{}
+		for k, v := range sec.Metadata {
+			meta[k] = v
+		}
+		meta["record"] = "{not json"
+		_, ok, err := f.server.secretStore.CompareAndSwapSecret(context.Background(), ref, sec.Version, &secretsif.SecretRequest{
+			Key: deletedAccountKeyPrefix + id, TenantID: deletedAccountStorageTenant, CreatedBy: "test", Tags: sec.Tags, Metadata: meta,
+		})
+		require.NoError(t, err)
+		require.True(t, ok)
+		assert.ErrorIs(t, f.verify(t, published), workflow.ErrPublicationInvalid)
+	})
+}
+
+// TestManualRunAndTriggerFire_DeletedPublisherKeepsThePublication: another person's
 // run now of a published script version, and a trigger pinned to a published workflow
-// version, stop once the publisher is deleted: the start is refused with nothing queued, and the fire is refused with
-// version_not_verified without stopping the trigger (it is not the publisher's).
-func TestManualRunAndTriggerFire_DeletedPublisherRefusesThePublication(t *testing.T) {
+// version, keep running after the publisher is deleted; a revocation of what the
+// deleted publisher set up, through POST /deleted-accounts/{id}/revoke-set-up, refuses
+// both. A publisher deleted with no deleted-account record leaves nothing that stands.
+func TestManualRunAndTriggerFire_DeletedPublisherKeepsThePublication(t *testing.T) {
 	t.Run("script run now", func(t *testing.T) {
 		f := newRunWorkflowFixture(t)
+		publisherID := testAccountID(t, f.srv, f.f.username)
+		del := deleteAccount(t, f.srv, testAdminPrincipal(), f.f.username)
+		require.Equal(t, http.StatusOK, del.Code, del.Body.String())
+
+		assert.Equal(t, runWorkflowPublished, f.state(t, "1.0.0").State)
 		exec := f.finished(t, f.execute(t, f.tech, "1.0.0", rwInputs("all")))
 		require.Equal(t, workflow.StatusCompleted, exec.GetStatus(), exec.GetError())
 		queued := f.queue.GetTotalQueueDepth()
+		require.Positive(t, queued, "the run queued its steps")
 
-		del := deleteAccount(t, f.srv, testAdminPrincipal(), f.f.username)
-		require.Equal(t, http.StatusOK, del.Code, del.Body.String())
+		revokeDeletedSetUpOf(t, f.srv, publisherID)
+		assert.Equal(t, runWorkflowUnpublished, f.state(t, "1.0.0").State)
 		refused := f.execute(t, f.tech, "1.0.0", rwInputs("all"))
 		assert.Equal(t, http.StatusConflict, refused.Code, refused.Body.String())
 		assert.Equal(t, queued, f.queue.GetTotalQueueDepth(), "nothing more is queued")
+	})
+	t.Run("script run now, deleted with no deleted-account record", func(t *testing.T) {
+		f := newRunWorkflowFixture(t)
+		require.Equal(t, runWorkflowPublished, f.state(t, "1.0.0").State, "precondition: it runs now")
+		removeAccountSecret(t, f.srv, f.f.username)
+
+		assert.Equal(t, runWorkflowUnpublished, f.state(t, "1.0.0").State)
+		refused := f.execute(t, f.tech, "1.0.0", rwInputs("all"))
+		assert.Equal(t, http.StatusConflict, refused.Code, refused.Body.String())
+		f.assertNothingStarted(t)
+	})
+	t.Run("script run now, deleted-account record unreadable", func(t *testing.T) {
+		f := newRunWorkflowFixture(t)
+		del := deleteAccount(t, f.srv, testAdminPrincipal(), f.f.username)
+		require.Equal(t, http.StatusOK, del.Code, del.Body.String())
+		f.srv.secretStore = &unreadableDeletedAccounts{SecretStore: f.srv.secretStore}
+
+		refused := f.execute(t, f.tech, "1.0.0", rwInputs("all"))
+		assert.NotEqual(t, http.StatusAccepted, refused.Code, refused.Body.String())
+		f.assertNothingStarted(t)
 	})
 	t.Run("trigger fire", func(t *testing.T) {
 		f := newTriggerFireFixture(t)
 		f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
 		alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
 		require.NoError(t, f.mgr.CreateTrigger(ctxFor(alice, tsMSPA), setupTrigger("p", "1.0.0", nil)))
-		reason, _ := f.scheduledFire(t, "p")
-		require.Empty(t, reason)
+		publisherID := testAccountID(t, f.server, f.pub.username)
 
 		del := deleteAccount(t, f.server, testAdminPrincipal(), f.pub.username)
 		require.Equal(t, http.StatusOK, del.Code, del.Body.String())
+		reason, _ := f.scheduledFire(t, "p")
+		require.Empty(t, reason, "the deleted publisher's version still verifies")
+
+		revokeDeletedSetUpOf(t, f.server, publisherID)
 		reason, got := f.scheduledFire(t, "p")
 		assert.Equal(t, trigger.FireReasonVersionNotVerified, reason)
-		assert.Nil(t, got.Stopped, "alice's trigger is not stopped: the version is refused")
+		assert.Nil(t, got.Stopped)
 	})
 }

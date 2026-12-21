@@ -85,7 +85,7 @@ func stageNotifyWorkflow(t *testing.T, f *workflowRunFixture, url string) string
 
 // A grant-started pinned workflow whose list allows notifying delivers a notify step,
 // as a scheduled run of the same version does.
-func TestNotifyChannelRun_DeliversWhenTheListAllowsNotify(t *testing.T) {
+func TestNotifyRun_DeliversWhenTheListAllowsNotify(t *testing.T) {
 	rcv := newNotifyReceiver(t)
 	f := newNotifyRunFixture(t, rcv)
 	runID := stageNotifyWorkflow(t, f, rcv.URL)
@@ -104,7 +104,7 @@ func TestNotifyChannelRun_DeliversWhenTheListAllowsNotify(t *testing.T) {
 
 // A failed delivery reports scheme and host only, also on the grant-side execution
 // reads: a grant holder must not read a webhook token out of a transport error.
-func TestNotifyChannelRun_FailedDeliveryErrorCarriesNoPathOrQueryToGrantReads(t *testing.T) {
+func TestNotifyRun_FailedDeliveryErrorCarriesNoPathOrQueryToGrantReads(t *testing.T) {
 	const pathToken, queryToken = "PATHTOKEN-6490-abcdef", "QUERYTOKEN-6490-123456"
 	dest := "https://notify-nohost.invalid/hooks/" + pathToken + "?key=" + queryToken
 	rcv := newNotifyReceiver(t)
@@ -132,7 +132,7 @@ func TestNotifyChannelRun_FailedDeliveryErrorCarriesNoPathOrQueryToGrantReads(t 
 
 // A grant-started run of a version whose list no person set is received: its notify
 // step is refused before any step runs, and nothing is delivered (Epic #6900).
-func TestNotifyChannelRun_ReceivedVersionIsRefused(t *testing.T) {
+func TestNotifyRun_ReceivedVersionIsRefused(t *testing.T) {
 	rcv := newNotifyReceiver(t)
 	f := newNotifyRunFixture(t, rcv)
 	f.stageApproved(t, versionedWorkflow(t, wfRunName, "1.0.0", nil, notifyRunStep(rcv.URL)))
@@ -145,7 +145,7 @@ func TestNotifyChannelRun_ReceivedVersionIsRefused(t *testing.T) {
 }
 
 // A grant run whose version's list cannot be read is refused with 503, not a 500.
-func TestNotifyChannelRun_UnreadableListIs503(t *testing.T) {
+func TestNotifyRun_UnreadableListIs503(t *testing.T) {
 	rcv := newNotifyReceiver(t)
 	f := newNotifyRunFixture(t, rcv)
 	stored := f.stageApproved(t, versionedWorkflow(t, wfRunName, "1.0.0", nil, notifyRunStep(rcv.URL)))

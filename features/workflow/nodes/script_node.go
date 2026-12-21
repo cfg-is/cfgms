@@ -4,6 +4,7 @@ package nodes
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -72,6 +73,12 @@ type ScriptStepConfig struct {
 	// holding its literal value. A parameter with no value is resolved per device
 	// (DNA binding, dna_path, default).
 	ParameterInputs map[string]string `yaml:"parameter_inputs,omitempty" json:"parameter_inputs,omitempty"`
+
+	// ScriptApprovalHash is the approval hash of the script version the step pins
+	// (workflow.StepConfigScriptApprovalHash), which the built-in one-step workflow of a
+	// script carries. A restricted step that carries it runs only the version whose
+	// approved decision has exactly this hash (checkPinnedApproval).
+	ScriptApprovalHash string `yaml:"script_approval_hash,omitempty" json:"script_approval_hash,omitempty"`
 
 	// OnSuccess defines actions to take on successful execution
 	OnSuccess *ScriptActionConfig `yaml:"on_success,omitempty" json:"on_success,omitempty"`
@@ -582,6 +589,12 @@ var restrictedStepKeys = map[string]bool{
 	"script_id": true, "script_version": true, "parameters": true,
 	"devices": true, "device_filter": true, "timeout": true,
 	"shell": true, "execution_context": true, "capture_output": true,
+	// A script's built-in one-step workflow reads its targets and parameter values
+	// from the run's inputs (workflow.BuildScriptRunWorkflow) and pins the approval hash
+	// of its script version. The run-input keys are accepted only in that workflow
+	// (checkRestrictedRunInputForm); see bindRestrictedRunInputs and checkPinnedApproval.
+	workflow.StepConfigTargetInput: true, workflow.StepConfigParameterInputs: true,
+	workflow.StepConfigScriptApprovalHash: true,
 }
 
 // restrictedRefusedKeys name the forms a restricted step refuses, for a precise
@@ -654,10 +667,16 @@ func (n *ScriptNode) executeRestricted(ctx context.Context, input workflow.NodeI
 	if err != nil {
 		return refuseStep(err)
 	}
-	if err := n.checkRestrictedScript(vs); err != nil {
+	step, devices, err := n.bindRestrictedRunInputs(ctx, vs)
+	if err != nil {
 		return refuseStep(err)
 	}
-	devices, err := n.resolveRestrictedDevices(ctx)
+	if err := step.checkRestrictedScript(vs); err != nil {
+		return refuseStep(err)
+	}
+	if devices == nil {
+		devices, err = step.resolveRestrictedDevices(ctx)
+	}
 	if err != nil {
 		return refuseStep(fmt.Errorf("failed to resolve device IDs: %w", err))
 	}
@@ -668,11 +687,43 @@ func (n *ScriptNode) executeRestricted(ctx context.Context, input workflow.NodeI
 			Data:    map[string]interface{}{"warning": "fleet filter matched no devices"},
 		}, nil
 	}
-	runs, deduped, err := n.queueRestricted(ctx, input, vs, decision, devices)
+	runs, deduped, err := step.queueRestricted(ctx, input, vs, decision, devices)
 	if err != nil {
 		return refuseStep(err)
 	}
-	return n.awaitRestricted(ctx, recordPinned(vs, decision.OwnerTenant, decision.Version, decision.ApprovalHash), runs, deduped)
+	return step.awaitRestricted(ctx, recordPinned(vs, decision.OwnerTenant, decision.Version, decision.ApprovalHash), runs, deduped)
+}
+
+// bindRestrictedRunInputs binds the targets and parameter values of a restricted run
+// step (a script's built-in one-step workflow, run under a grant), read from the
+// execution's admitted run-input snapshot and never from input.Data, and returns the
+// step to run with them and its devices. The binding is made on a copy of the node
+// and its config, so the node itself is never changed and a repeat Execute behaves
+// the same. They are then checked like a restricted step's: the devices against the
+// run tenant, the values against the approved version's declared schema. A step that
+// reads no run inputs returns n itself and nil devices. A run step that also carries
+// devices, a filter or parameter values is refused.
+func (n *ScriptNode) bindRestrictedRunInputs(ctx context.Context, vs *script.VersionedScript) (*ScriptNode, []fleet.StewardResult, error) {
+	c := n.config
+	if !c.readsRunInputs() {
+		return n, nil, nil
+	}
+	if c.TargetInput == "" || len(c.Devices) > 0 || c.DeviceFilter != nil || len(c.Parameters) > 0 {
+		return nil, nil, fmt.Errorf("a restricted script step that reads run inputs needs a target_input and takes its targets and parameter values only from the run inputs")
+	}
+	bound := *c
+	step := *n
+	step.config = &bound
+	params, err := step.runStepParams(vs, step.runInputs)
+	if err != nil {
+		return nil, nil, err
+	}
+	devices, _, err := step.runStepTargets(ctx, step.runInputs)
+	if err != nil {
+		return nil, nil, err
+	}
+	bound.Parameters = params
+	return &step, devices, nil
 }
 
 // checkRestrictedConfig refuses what a restricted step may not carry and what it
@@ -697,6 +748,24 @@ func (n *ScriptNode) checkRestrictedForms() error {
 		return fmt.Errorf("a restricted script step does not allow an inline script")
 	case len(c.SecretBindings) > 0:
 		return fmt.Errorf("a restricted script step does not allow secret bindings")
+	}
+	return n.checkRestrictedRunInputForm()
+}
+
+// checkRestrictedRunInputForm refuses a restricted step that reads run inputs anywhere
+// but in the built-in one-step workflow of its own script (workflow.ScriptRunWorkflowName,
+// a name no stored workflow can have), so a stored workflow run under a grant never lets
+// the grant's caller choose its targets and parameter values; and one that does not pin
+// the approval hash of its script version, which checkPinnedApproval then requires.
+func (n *ScriptNode) checkRestrictedRunInputForm() error {
+	c := n.config
+	switch {
+	case !c.readsRunInputs():
+		return nil
+	case n.origin.workflowName != workflow.ScriptRunWorkflowName(c.ScriptID):
+		return fmt.Errorf("a restricted script step reads run inputs only in the built-in workflow of its script; nothing was queued")
+	case c.ScriptApprovalHash == "":
+		return fmt.Errorf("a restricted script step that reads run inputs needs the %s of its script version; nothing was queued", workflow.StepConfigScriptApprovalHash)
 	}
 	return nil
 }
@@ -737,8 +806,32 @@ func (n *ScriptNode) authorizeRestricted(ctx context.Context) (*script.Versioned
 	if err := n.checkDecision(ctx, d); err != nil {
 		return nil, d, err
 	}
+	if err := n.checkPinnedApproval(d); err != nil {
+		return nil, d, err
+	}
 	vs, err := n.readApproved(d)
 	return vs, d, err
+}
+
+// checkPinnedApproval refuses an approved decision for other content than the step
+// pins. The approver resolves (id, version) nearest library first in the run tenant's
+// chain, so a nearer library holding the same id and version would otherwise run its
+// own content under the grant. A step that pins an approval hash (the built-in
+// workflow of a script always does) runs only a decision with exactly that hash,
+// compared in constant time; a step that pins none was refused earlier if it reads
+// run inputs.
+func (n *ScriptNode) checkPinnedApproval(d workflow.ScriptApprovalDecision) error {
+	pinned := n.config.ScriptApprovalHash
+	if pinned == "" {
+		return nil
+	}
+	if subtle.ConstantTimeCompare([]byte(pinned), []byte(d.ApprovalHash)) != 1 {
+		scriptNodeLogger.Warn("restricted script step refused: the approved content is not the pinned content",
+			"script_id", logging.SanitizeLogValue(n.config.ScriptID))
+		return fmt.Errorf("script %q version %q: the approved content differs from the content this workflow pins; nothing was queued",
+			n.config.ScriptID, n.config.ScriptVersion)
+	}
+	return nil
 }
 
 // checkDecision accepts only an approved, complete decision. A pending one is
@@ -749,14 +842,30 @@ func (n *ScriptNode) checkDecision(ctx context.Context, d workflow.ScriptApprova
 	case workflow.ScriptApprovalApproved:
 	case workflow.ScriptApprovalPending:
 		n.recordPending(ctx, d)
-		return fmt.Errorf("script %q version %q is pending approval; nothing was queued", id, version)
+		return fmt.Errorf("script %q version %q is pending approval; nothing was queued%s", id, version, decisionReasonSuffix(d))
 	default:
-		return fmt.Errorf("script %q version %q is not approved; nothing was queued", id, version)
+		return fmt.Errorf("script %q version %q is not approved; nothing was queued%s", id, version, decisionReasonSuffix(d))
 	}
 	if d.OwnerTenant == "" || d.Version == "" || d.ApprovalHash == "" {
 		return fmt.Errorf("the script approver returned an incomplete decision for %q; nothing was queued", id)
 	}
 	return nil
+}
+
+// decisionReasonSuffix is ": <reason>" for a decision that states one, so the run's
+// error names why the script did not run, and "" otherwise. Only a safe, actionable
+// reason is shown as it is (workflow.CallerApprovalReason: the header line to add, or
+// that no approval exists for this exact content); any other is the generic
+// workflow.ApprovalReasonNotApproved, and the reason itself is logged, sanitized.
+func decisionReasonSuffix(d workflow.ScriptApprovalDecision) string {
+	if d.Reason == "" {
+		return ""
+	}
+	shown := workflow.CallerApprovalReason(d.Reason)
+	if shown != d.Reason {
+		scriptNodeLogger.Info("restricted script step not approved", "reason", logging.SanitizeLogValue(d.Reason))
+	}
+	return ": " + shown
 }
 
 // readApproved reads the approved version from the decision's owner tenant, to

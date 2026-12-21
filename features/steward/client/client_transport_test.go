@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -572,4 +573,54 @@ func TestAdvertiseTransportAddress_NilPersistFuncLearnsNothing(t *testing.T) {
 	c, err := NewTransportClient(&TransportConfig{ControllerURL: "old.example:4433", Logger: newTestLogger(t)})
 	require.NoError(t, err)
 	require.NoError(t, c.handleAdvertiseTransportAddress(context.Background(), advertiseCmd("adv-nil", "s", "new.example:4433")))
+}
+
+func TestSetOnDisconnect_RunsOnce(t *testing.T) {
+	newClient := func(t *testing.T) *TransportClient {
+		t.Helper()
+		c, err := NewTransportClient(&TransportConfig{
+			ControllerURL: "localhost:4433",
+			Logger:        logging.NewLogger("error"),
+		})
+		require.NoError(t, err)
+		return c
+	}
+
+	t.Run("runs on first Disconnect only and may call client methods", func(t *testing.T) {
+		c := newClient(t)
+		var count atomic.Int32
+		c.SetOnDisconnect(func() {
+			count.Add(1)
+			// IsConnected takes c.mu; it deadlocks if the hook runs under the lock.
+			_ = c.IsConnected()
+		})
+		assert.EqualValues(t, 0, count.Load(), "hook must not run before Disconnect")
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			assert.NoError(t, c.Disconnect(t.Context()))
+		}()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatal("Disconnect did not return: the hook likely ran while holding c.mu (deadlock)")
+		}
+		assert.EqualValues(t, 1, count.Load(), "hook runs on the first Disconnect")
+
+		require.NoError(t, c.Disconnect(t.Context()))
+		assert.EqualValues(t, 1, count.Load(), "hook does not run on a second Disconnect")
+	})
+
+	t.Run("runs at once when already disconnected", func(t *testing.T) {
+		c := newClient(t)
+		require.NoError(t, c.Disconnect(t.Context()))
+
+		var count atomic.Int32
+		c.SetOnDisconnect(func() { count.Add(1) })
+		assert.EqualValues(t, 1, count.Load(), "hook runs before SetOnDisconnect returns")
+
+		require.NoError(t, c.Disconnect(t.Context()))
+		assert.EqualValues(t, 1, count.Load(), "hook does not run again")
+	})
 }

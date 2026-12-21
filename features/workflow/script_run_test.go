@@ -237,3 +237,23 @@ func TestBuildScriptRunWorkflow_HashBindsTheOwnerAndTheScriptContent(t *testing.
 	_, err := BuildScriptRunWorkflow("", runScript("1.0.0"))
 	assert.Error(t, err, "a script-run workflow always names the library that holds the script")
 }
+
+// Only the safe, actionable reasons reach a caller; every other one is generic.
+func TestCallerApprovalReason(t *testing.T) {
+	for _, passed := range []string{
+		ApprovalReasonNoApproval,
+		script.PreapprovalMissingReason(script.ShellBash),
+		script.PreapprovalMissingReason(script.ShellCmd),
+	} {
+		assert.Equal(t, passed, CallerApprovalReason(passed))
+	}
+	for _, mapped := range []string{
+		"script header is not valid: unknown script header directive \"cfgms-x\"",
+		"signature does not verify under the trusted keys of the owner tenant",
+		"workflow does not request pre-approval for automation",
+		"library approval mode is not recognised",
+		"",
+	} {
+		assert.Equal(t, ApprovalReasonNotApproved, CallerApprovalReason(mapped), mapped)
+	}
+}

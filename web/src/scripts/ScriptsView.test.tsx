@@ -383,3 +383,63 @@ describe('ScriptsView privilege', () => {
     )
   })
 })
+
+// ── The run-pick view: workflow:execute without script:admin ───────────────────
+
+describe('ScriptsView — a person with workflow:execute and not script:admin', () => {
+  const pick = () => ({
+    run_pick: true,
+    id: 'script-1',
+    name: 'Patch System',
+    description: 'Apply OS patches',
+    shell: 'bash',
+    version: { major: 1, minor: 2, patch: 0 },
+    parameters: [{ name: 'env', type: 'string', required: true }],
+  })
+
+  it('loads the library table from the run-pick view', async () => {
+    fetchMock.mockResolvedValue(makeScriptListResponse([pick()]))
+    renderScriptsView()
+    await waitFor(() => expect(screen.getByTestId('scripts-table')).toBeInTheDocument())
+    expect(screen.getByTestId('script-row')).toHaveTextContent('Patch System')
+    expect(screen.getByTestId('script-row')).toHaveTextContent('1.2.0')
+  })
+
+  it('opens the run panel without the administrator panels and reads no admin-only route', async () => {
+    fetchMock.mockImplementation((input) => {
+      const url = String(input)
+      if (url.includes('/run-workflow')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ data: { state: 'published', workflow_id: 'script-run-script-1', workflow_version: '1.2.0', content_hash: 'h' } }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        )
+      }
+      return Promise.resolve(makeScriptListResponse([pick()]))
+    })
+    renderScriptsView()
+    await waitFor(() => expect(screen.getByTestId('script-row')).toBeInTheDocument())
+    fireEvent.click(screen.getByTestId('script-row'))
+
+    expect(screen.getByTestId('run-panel')).toBeInTheDocument()
+    expect(screen.getByTestId('param-input-env')).toBeInTheDocument()
+    expect(screen.queryByTestId('toggle-approvals-btn')).not.toBeInTheDocument()
+    expect(screen.queryByText(/Permissions for a version/i)).not.toBeInTheDocument()
+    expect(screen.queryByTestId('script-permissions-relay-rule')).not.toBeInTheDocument()
+    await waitFor(() => expect(screen.getByTestId('run-workflow-state')).toBeInTheDocument())
+    const urls = fetchMock.mock.calls.map((c) => String(c[0]))
+    expect(urls.some((u) => u.includes('/permissions'))).toBe(false)
+    expect(urls.some((u) => u.includes('/privilege'))).toBe(false)
+    expect(urls.some((u) => u.includes('/automation/'))).toBe(false)
+  })
+
+  it('keeps the administrator panels for the full library answer', async () => {
+    fetchMock.mockResolvedValue(makeScriptListResponse([makeScript()]))
+    renderScriptsView()
+    await waitFor(() => expect(screen.getByTestId('script-row')).toBeInTheDocument())
+    expect(screen.getByTestId('toggle-approvals-btn')).toBeInTheDocument()
+    fireEvent.click(screen.getByTestId('script-row'))
+    expect(screen.getByTestId('script-permissions-relay-rule')).toBeInTheDocument()
+  })
+})

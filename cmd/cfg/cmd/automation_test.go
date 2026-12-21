@@ -743,3 +743,37 @@ func TestAutomationCommands_NoCredentialIsAnError(t *testing.T) {
 	assert.Contains(t, err.Error(), "failed to create API client")
 	assert.ErrorIs(t, err, errNoCredential)
 }
+
+func TestAutomationApprove_PrintsTheHeaderNote(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body map[string]any
+		want bool
+	}{
+		{"with note", map[string]any{"state": "approved", "note": "add the line `# cfgms-preapproved: automation` at the top"}, true},
+		{"without note", map[string]any{"state": "approved"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("X-Presence-Token") != automationTestPresenceToken {
+					challengePresence(w, "content-approval:approve")
+					return
+				}
+				writeAutomationData(w, http.StatusCreated, tc.body)
+			}))
+			defer srv.Close()
+			h := newAutomationHarness(t, srv.URL)
+			answerPresenceWith(t, automationTestPresenceToken)
+			automationVersion, automationApprovalHash, automationContentHash = "1.2.0", "hash-a", ""
+
+			require.NoError(t, runAutomationApprove(h.cmd, automationKindScript, "s-1"))
+
+			assert.Contains(t, h.out.String(), "Approved script s-1 version 1.2.0.")
+			if tc.want {
+				assert.Contains(t, h.out.String(), "Note: add the line `# cfgms-preapproved: automation` at the top")
+			} else {
+				assert.NotContains(t, h.out.String(), "Note:")
+			}
+		})
+	}
+}

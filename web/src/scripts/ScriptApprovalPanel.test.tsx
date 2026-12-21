@@ -231,7 +231,7 @@ describe('ScriptApprovalPanel approve', () => {
   let posts: { token: string | null; body: unknown }[]
 
   /** The approve route demands a presence tap: 401 step-up until the token is sent. */
-  function serveApprove(routes: Routes) {
+  function serveApprove(routes: Routes, note = '') {
     posts = []
     serve(routes, (url, init) => {
       if (url.includes('presence/begin')) {
@@ -254,7 +254,7 @@ describe('ScriptApprovalPanel approve', () => {
       if (url === LIST && init?.method === 'POST') {
         const token = new Headers(init.headers).get('X-Presence-Token')
         posts.push({ token, body: bodyOf(init) })
-        if (['tap-token-1'].includes(token ?? '')) return json(201, envelope({ state: 'approved' }))
+        if (['tap-token-1'].includes(token ?? '')) return json(201, envelope(note ? { state: 'approved', note } : { state: 'approved' }))
         return json(
           401,
           { error: 'step_up_required', required_assurance: 'strong', presence_required: true },
@@ -294,6 +294,19 @@ describe('ScriptApprovalPanel approve', () => {
       ([u, i]) => String(u) === LIST && (i?.method ?? 'GET') === 'GET',
     )
     expect(listCalls.length).toBeGreaterThanOrEqual(2)
+  })
+
+  it('shows the note of an approval whose header does not request pre-approval', async () => {
+    vi.stubGlobal('navigator', { credentials: { get: vi.fn().mockResolvedValue(credential) } })
+    serveApprove({ entries: [newEntry] }, 'add the line `# cfgms-preapproved: automation`')
+    renderPanel()
+
+    fireEvent.click(await screen.findByTestId('approval-approve-btn'))
+    fireEvent.click(await screen.findByTestId('step-up-verify-btn'))
+
+    await waitFor(() =>
+      expect(screen.getByTestId('approval-notice')).toHaveTextContent('# cfgms-preapproved: automation'),
+    )
   })
 
   it('approves a pending change with the hash of its pending record', async () => {

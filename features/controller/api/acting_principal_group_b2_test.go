@@ -92,6 +92,9 @@ func TestHandleDeleteRoleConfig_NoActor_Returns401(t *testing.T) {
 	_, cmdStore := newSyncRecorder(t, server)
 	ctx := context.Background()
 	const tenantID = "role-del-tenant"
+	// The operator is tenant-scoped, and the roles route admits a tenant-scoped caller
+	// only in a tenant that exists.
+	createRoleTestTenants(t, server, tenantID)
 	addTagTestSteward(t, server, "s-role-del", tenantID)
 	_, err := server.tagStore.Update(ctx, "s-role-del", func([]string) ([]string, error) {
 		return []string{"b2-role"}, nil
@@ -232,11 +235,11 @@ func TestHandlePutUnattendedRollout_NoActor_Returns401(t *testing.T) {
 	put := func(p *Principal) *httptest.ResponseRecorder {
 		rec := httptest.NewRecorder()
 		f.srv.handlePutUnattendedRollout(rec, actorRequest(http.MethodPut, "/api/v1/rollout-settings/unattended",
-			[]byte(`{"enabled":true}`), nil, unattendedTestTenant, p))
+			[]byte(`{"enabled":true}`), nil, "", p))
 		return rec
 	}
 
-	for _, tc := range noActorCases(unattendedTestTenant) {
+	for _, tc := range noActorCases("") {
 		t.Run(tc.name, func(t *testing.T) {
 			auditBefore := auditEntryCount(t, f.srv)
 			assertAuthenticationRequired(t, put(tc.principal))
@@ -245,7 +248,8 @@ func TestHandlePutUnattendedRollout_NoActor_Returns401(t *testing.T) {
 		})
 	}
 
-	operator := &Principal{ID: "operator-7", TenantID: unattendedTestTenant, Assurance: session.AssuranceStrong, ImplicitAdmin: true}
+	// The setting is cell-wide, so the authenticated principal is a root-scope operator.
+	operator := &Principal{ID: "operator-7", Assurance: session.AssuranceStrong, ImplicitAdmin: true}
 	rec := put(operator)
 	require.Equal(t, http.StatusOK, rec.Code, "the same request from an authenticated principal succeeds: %s", rec.Body.String())
 	assert.True(t, f.enabled(t))

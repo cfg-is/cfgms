@@ -20,13 +20,13 @@ import (
 // [REQUIRED TEST] The engine New builds holds a grant-bound run to its version's
 // permission list and to nothing else: an unversioned (received) run of a notify step is
 // refused before any step, and a version whose list allows notify starts whatever the
-// destination (a destination nobody registered gets past start and is then stopped by
-// the engine's own refusal of a loopback destination), as a scheduled run does.
+// literal destination (it gets past start and is then stopped by the engine's own
+// refusal of a loopback destination), as a scheduled run does.
 func TestServer_New_GrantRunNotifyFollowsTheVersionList(t *testing.T) {
 	t.Parallel()
 	f := newApproverWiringFixture(t)
 
-	const dest = "https://127.0.0.1:1/hook/unregistered"
+	const dest = "https://127.0.0.1:1/hook"
 	base := context.WithValue(context.Background(), ctxkeys.TenantID, approverWiringTenant)
 	run := workflow.RestrictedRun{RunID: "run-1", GrantID: "grant-1", Ceiling: "msp"}
 	notify := workflow.Workflow{Name: "tell", Steps: []workflow.Step{{

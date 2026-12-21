@@ -79,7 +79,7 @@ func (api *APIHandler) RegisterGatedRoutes(router *mux.Router, wrap func(action 
 func (api *APIHandler) handleCreateTrigger(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	tenantID := extractTenantFromContext(ctx)
-	logger := api.logger.WithTenant(tenantID)
+	logger := api.logger.WithTenant(logging.SanitizeLogValue(tenantID))
 
 	logger.InfoCtx(ctx, "Creating trigger via API")
 
@@ -109,7 +109,7 @@ func (api *APIHandler) handleCreateTrigger(w http.ResponseWriter, r *http.Reques
 func (api *APIHandler) handleListTriggers(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	tenantID := extractTenantFromContext(ctx)
-	logger := api.logger.WithTenant(tenantID)
+	logger := api.logger.WithTenant(logging.SanitizeLogValue(tenantID))
 
 	// Parse query parameters for filtering
 	filter, err := api.parseFilterFromQuery(r)
@@ -141,7 +141,7 @@ func (api *APIHandler) handleListTriggers(w http.ResponseWriter, r *http.Request
 func (api *APIHandler) handleGetTrigger(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	tenantID := extractTenantFromContext(ctx)
-	logger := api.logger.WithTenant(tenantID)
+	logger := api.logger.WithTenant(logging.SanitizeLogValue(tenantID))
 
 	vars := mux.Vars(r)
 	triggerID := vars["id"]
@@ -169,7 +169,7 @@ func (api *APIHandler) handleGetTrigger(w http.ResponseWriter, r *http.Request) 
 func (api *APIHandler) handleUpdateTrigger(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	tenantID := extractTenantFromContext(ctx)
-	logger := api.logger.WithTenant(tenantID)
+	logger := api.logger.WithTenant(logging.SanitizeLogValue(tenantID))
 
 	vars := mux.Vars(r)
 	triggerID := vars["id"]
@@ -213,7 +213,7 @@ const claimBodyMaxBytes = 64 << 10
 // {scope, authority, workflow_version} replacing the stored fields.
 func (api *APIHandler) handleClaimTrigger(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	logger := api.logger.WithTenant(extractTenantFromContext(ctx))
+	logger := api.logger.WithTenant(logging.SanitizeLogValue(extractTenantFromContext(ctx)))
 	triggerID := mux.Vars(r)["id"]
 	if triggerID == "" {
 		api.sendErrorResponse(w, http.StatusBadRequest, "Trigger ID is required", nil)
@@ -324,7 +324,7 @@ func (api *APIHandler) sendSetupError(w http.ResponseWriter, err error) bool {
 func (api *APIHandler) handleDeleteTrigger(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	tenantID := extractTenantFromContext(ctx)
-	logger := api.logger.WithTenant(tenantID)
+	logger := api.logger.WithTenant(logging.SanitizeLogValue(tenantID))
 
 	vars := mux.Vars(r)
 	triggerID := vars["id"]
@@ -369,7 +369,7 @@ func (api *APIHandler) handleDisableTrigger(w http.ResponseWriter, r *http.Reque
 func (api *APIHandler) handleSetTriggerStatus(w http.ResponseWriter, r *http.Request,
 	set func(context.Context, string) error, status TriggerStatus, verb, done string) {
 	ctx := r.Context()
-	logger := api.logger.WithTenant(extractTenantFromContext(ctx))
+	logger := api.logger.WithTenant(logging.SanitizeLogValue(extractTenantFromContext(ctx)))
 	triggerID := mux.Vars(r)["id"]
 	if triggerID == "" {
 		api.sendErrorResponse(w, http.StatusBadRequest, "Trigger ID is required", nil)
@@ -399,7 +399,7 @@ func (api *APIHandler) handleSetTriggerStatus(w http.ResponseWriter, r *http.Req
 func (api *APIHandler) handleExecuteTrigger(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	tenantID := extractTenantFromContext(ctx)
-	logger := api.logger.WithTenant(tenantID)
+	logger := api.logger.WithTenant(logging.SanitizeLogValue(tenantID))
 
 	vars := mux.Vars(r)
 	triggerID := vars["id"]
@@ -448,7 +448,7 @@ func (api *APIHandler) handleExecuteTrigger(w http.ResponseWriter, r *http.Reque
 func (api *APIHandler) handleGetTriggerExecutions(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	tenantID := extractTenantFromContext(ctx)
-	logger := api.logger.WithTenant(tenantID)
+	logger := api.logger.WithTenant(logging.SanitizeLogValue(tenantID))
 
 	vars := mux.Vars(r)
 	triggerID := vars["id"]

@@ -319,7 +319,7 @@ func (s *Server) handleWebAuthnRegisterBegin(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	acct, beginPrincipal, ok := s.resolveAccountForCredentials(w, r)
+	acct, beginPrincipal, ok := s.resolveAccountForRegistration(w, r)
 	if !ok {
 		return
 	}
@@ -379,7 +379,7 @@ func (s *Server) handleWebAuthnRegisterFinish(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	acct, principal, ok := s.resolveAccountForCredentials(w, r)
+	acct, principal, ok := s.resolveAccountForRegistration(w, r)
 	if !ok {
 		return
 	}
@@ -463,9 +463,10 @@ func (s *Server) handleWebAuthnRegisterFinish(w http.ResponseWriter, r *http.Req
 
 // checkReloadedAccountForRegistration vets the account record reloaded from the
 // durable store before an admin-route credential is persisted: it must still be the
-// account the request began with, enabled, not have revoked this authenticator, and
-// pass the software-authenticator policy (Issue #6140), which is evaluated on the
-// reloaded record. It writes the refusal and returns false when registration must
+// account the request began with, enabled, not have revoked this authenticator, stay
+// within the caller's permission ceiling (refuseRegisterEscalation), and pass the
+// software-authenticator policy (Issue #6140), which is evaluated on the reloaded
+// record. It writes the refusal and returns false when registration must
 // not proceed.
 func (s *Server) checkReloadedAccountForRegistration(w http.ResponseWriter, r *http.Request, acct, freshAcct *account, stored *WebAuthnCredential) bool {
 	switch {
@@ -481,10 +482,42 @@ func (s *Server) checkReloadedAccountForRegistration(w http.ResponseWriter, r *h
 		// Re-adding a revoked ID would revive the sessions its revocation ended (Issue #5166).
 		s.writeErrorResponse(w, http.StatusConflict,
 			"This authenticator was revoked and cannot be registered again", "CREDENTIAL_REVOKED")
+	case s.refuseRegisterEscalation(w, r, freshAcct):
+		// The account may have been broadened since begin: the ceiling holds on the record
+		// the credential is written to.
 	default:
 		return s.enforceSoftwareAuthenticatorPolicy(w, r, freshAcct, stored)
 	}
 	return false
+}
+
+// resolveAccountForRegistration is resolveAccountForCredentials for the register begin
+// and finish routes, with the permission ceiling of refuseRegisterEscalation applied to
+// the resolved account. It writes the refusal and returns ok=false when the registration
+// must not proceed.
+func (s *Server) resolveAccountForRegistration(w http.ResponseWriter, r *http.Request) (*account, *Principal, bool) {
+	acct, principal, ok := s.resolveAccountForCredentials(w, r)
+	if !ok || s.refuseRegisterEscalation(w, r, acct) {
+		return nil, nil, false
+	}
+	return acct, principal, true
+}
+
+// refuseRegisterEscalation applies the account create/reset permission ceiling
+// (refuseCredentialEscalation) to a passkey registration on the admin path, where the
+// caller names the target account by path username. A passkey registered there signs in
+// as the target, so a caller may only register one on an account whose breadth it holds
+// itself: a tenant account holding webauthn:register cannot add its key to a broader
+// account in its tenant and sign in as it (Epic #6576). An implicit-admin root caller
+// holds every breadth and is unaffected. A cookie-authenticated caller registers on its
+// own account only (resolveAccountForCredentials), so the ceiling does not apply there.
+// It writes 403 PERMISSION_ESCALATION and returns true when the registration must stop.
+func (s *Server) refuseRegisterEscalation(w http.ResponseWriter, r *http.Request, target *account) bool {
+	if isCookieAuthenticated(r) {
+		return false
+	}
+	principal, _ := r.Context().Value(principalContextKey).(*Principal)
+	return s.refuseCredentialEscalation(w, principal, target)
 }
 
 // checkEnrollmentLinkPreconditions vets a registration on the enrollment-link route,
@@ -1625,18 +1658,9 @@ func (s *Server) handleWebAuthnRevokeCredential(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	found := false
-	remaining := make([]WebAuthnCredential, 0, len(freshAcct.Credentials))
-	for _, c := range freshAcct.Credentials {
-		if bytes.Equal(c.ID, credIDBytes) {
-			found = true
-			continue
-		}
-		remaining = append(remaining, c)
-	}
+	remaining, found := credentialsWithout(freshAcct.Credentials, credIDBytes)
 	if !found {
-		s.writeErrorResponse(w, http.StatusNotFound,
-			"Credential not found on this account", "CREDENTIAL_NOT_FOUND")
+		s.writeRevokedCredentialNotFound(w, r, freshAcct, actingPrincipalID)
 		return
 	}
 
@@ -1655,6 +1679,9 @@ func (s *Server) handleWebAuthnRevokeCredential(w http.ResponseWriter, r *http.R
 	updatedAcct.Credentials = remaining
 	// Issue #5166: remember the revoked ID so it cannot be registered again.
 	updatedAcct.RevokedCredentialIDs = append(append([][]byte(nil), freshAcct.RevokedCredentialIDs...), credIDBytes)
+	// On a disabled account the write also removes the credential from its deleted-account
+	// record, if any (persistAccountCAS); when that fails the error answers 500 and a retry
+	// completes it (the !found branch above).
 	newVersion, ok, persistErr := s.persistAccountCAS(r.Context(), &updatedAcct, actingPrincipalID)
 	if persistErr != nil {
 		s.logger.Error("Failed to persist credential revocation",
@@ -1682,6 +1709,38 @@ func (s *Server) handleWebAuthnRevokeCredential(w http.ResponseWriter, r *http.R
 	s.emitPasskeyRevokedAudit(r.Context(), &updatedAcct, base64.RawURLEncoding.EncodeToString(credIDBytes), actingPrincipalID)
 
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// credentialsWithout is creds without the credential id, and whether creds held it.
+func credentialsWithout(creds []WebAuthnCredential, id []byte) ([]WebAuthnCredential, bool) {
+	found := false
+	remaining := make([]WebAuthnCredential, 0, len(creds))
+	for _, c := range creds {
+		if bytes.Equal(c.ID, id) {
+			found = true
+			continue
+		}
+		remaining = append(remaining, c)
+	}
+	return remaining, found
+}
+
+// writeRevokedCredentialNotFound answers a credential revoke whose credential acct does
+// not hold: 404 CREDENTIAL_NOT_FOUND. It may be the retry of a revocation whose account
+// write succeeded but whose deleted-account record update failed, so the removal is
+// carried into the record first (narrowDeletedAccountRecord); when that fails it
+// answers 500.
+func (s *Server) writeRevokedCredentialNotFound(w http.ResponseWriter, r *http.Request, acct *account, by string) {
+	if narrowErr := s.narrowDeletedAccountRecord(r.Context(), acct, by); narrowErr != nil {
+		s.logger.Error("Failed to carry a credential revocation into the deleted-account record",
+			"username", logging.SanitizeLogValue(acct.Username),
+			"error", logging.SanitizeLogValue(narrowErr.Error()))
+		s.writeErrorResponse(w, http.StatusInternalServerError,
+			"Failed to persist credential revocation", "STORE_ERROR")
+		return
+	}
+	s.writeErrorResponse(w, http.StatusNotFound,
+		"Credential not found on this account", "CREDENTIAL_NOT_FOUND")
 }
 
 // emitPasskeyAddedAudit records a passkey-added audit event (Issue #2992).

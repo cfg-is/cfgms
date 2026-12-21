@@ -505,7 +505,12 @@ or `?tenant_id=<tenant>` reads the declaration stored at that level. Every route
 - **Only through these routes:** the general config write (`PUT /api/v1/stewards/{id}/config`)
   keeps a stored declaration and refuses to set or change one (`403`
   `LAUNCHER_DECLARATION_MANAGED`); deleting a steward's config document is refused while it
-  declares a launcher, and a role fragment cannot declare one.
+  declares a launcher, and a role fragment cannot declare one. Git sync carries a stored
+  declaration into each document it imports and refuses a repository document that sets or
+  changes one (the scope's sync status reports the refused file, whose stored content is
+  kept and which is imported again with the next commit after the declaration has changed,
+  for example after a halt); a file removed from the repository leaves a document holding
+  only the declaration.
 - **When it arrives:** every write that changes the declaration is delivered the way a
   per-steward config update is: a `sync_config` delivery record and an immediate sync trigger.
   A write on one steward goes to that steward before the response. A write on a tenant goes,
@@ -571,7 +576,10 @@ when the new launcher did not come up and the guard put the previous one back.
 ### How a steward replaces its launcher
 
 A steward acts on the launcher version its config declares in
-`steward.upgrade.desired_launcher_version`, which follows config inheritance. It checks the
+`steward.upgrade.desired_launcher_version`. The controller reads the declaration from the
+steward's own document and its tenants' policy documents in the controller's config store,
+which only the launcher rollout routes write; the most specific declaring level wins. Values
+in git-sourced documents, cluster-policies documents and role fragments are ignored. It checks the
 declaration when config arrives and on each convergence tick, so a steward that was offline
 converges when it is back. A steward places a declared launcher only after its own process
 has run past the launcher's startup window (30 s) plus a 15 s margin: placing restarts the

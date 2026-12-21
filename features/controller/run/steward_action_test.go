@@ -363,7 +363,7 @@ func TestNormalizeResultCode(t *testing.T) {
 	for _, code := range []string{"ok", "self_protect", "process_changed", "unsupported", "failed", "not_found", "permission_denied"} {
 		assert.Equal(t, code, NormalizeResultCode(code))
 	}
-	for _, code := range []string{"", "expired", "no_result", "refused", "not_delivered", "anything else", "<b>x</b>"} {
+	for _, code := range []string{"", "expired", "no_result", "refused", "not_delivered", "deduplicated", "anything else", "<b>x</b>"} {
 		assert.Equal(t, ResultCodeFailed, NormalizeResultCode(code), "%q is not a steward-reportable code", code)
 	}
 }

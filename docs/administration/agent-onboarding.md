@@ -26,8 +26,9 @@ One root-scope operator crosses into the client tenant **once** (break-glass) to
 the first account and set its flag. After that the agent logs in with its own
 authenticator and acts inside its tenant with no further crossing and no operator
 present, for the permissions you gave the account. The exception is a request that
-needs a presence tap, such as creating an account or approving a module: see
-[Account creation and module approval need a root-scope identity](#account-creation-and-module-approval-need-a-root-scope-identity).
+needs a presence tap, such as creating an account or approving a module: the agent's
+account gives that tap itself with its own passkey. See
+[Account creation and module approval need a presence tap](#account-creation-and-module-approval-need-a-presence-tap).
 
 The setting is deliberately hard to widen. The tenant list lives in `controller.cfg`,
 which has no API writer, so a phished administrator cannot enable it. Read
@@ -279,25 +280,44 @@ cfg disconnect --authenticator agent-1
 - **Workflow publish.** The version must already be stored on the controller; `publish`
   does not create or edit it. It signs the version with the passkey and prints the
   content hash; compare it with the hash you expect. Saving a workflow
-  (`workflow:write`) needs a presence tap from a passkey session, which the agent's
-  account cannot give (see
-  [Account creation and module approval need a root-scope identity](#account-creation-and-module-approval-need-a-root-scope-identity)),
-  so step 4 does not grant it. A root-scope operator with a passkey saves the version
-  in the tenant, inside a crossing into it, or an API key of the tenant that holds
-  `workflow:write` saves it through the REST API; an API key is not asked for a tap.
+  (`workflow:write`) needs a presence tap from a passkey session (see
+  [Account creation and module approval need a presence tap](#account-creation-and-module-approval-need-a-presence-tap)),
+  and step 4 does not grant the permission. Add `--permission workflow:write` to the
+  account if the agent should save versions; its account then gives the tap itself.
+  Otherwise a root-scope operator with a passkey saves the version in the tenant, inside
+  a crossing into it, or an API key of the tenant that holds `workflow:write` saves it
+  through the REST API; an API key is not asked for a tap.
 
-#### Account creation and module approval need a root-scope identity
+#### Account creation and module approval need a presence tap
 
-`account:create` and `module:approve` require a fresh proof of presence for each request,
-and a tenant-scoped account cannot give one: the presence routes need
-`webauthn:assert-presence`, which no tenant account can hold. Granting the agent's
-account `account:create` or `module:approve` does not change that. A tenant-scoped agent
-that holds the permission and runs `cfg account create` or `cfg module approve` is
-stopped at the presence step: the controller answers `403 INSUFFICIENT_PERMISSIONS`, and
-the error details name `webauthn:assert-presence` as the missing permission
-(`permission_id`).
+`account:create` and `module:approve` require a fresh proof of presence for each
+request. Every account with a registered passkey that the software-authenticator policy
+permits gives that tap itself, a tenant-scoped agent account included. A `cfg` session
+opened with `--authenticator` answers the presence challenge with the agent's own
+passkey, with no browser and no person involved.
 
-Two identities can make these requests:
+A tap adds no permission. The agent's account must hold the permission of the action,
+for example `account:create` for `cfg account create`, and the target must be in the
+account's own tenant or a tenant below it. Without the permission the controller answers
+`403 INSUFFICIENT_PERMISSIONS` before it asks for a tap, and a target in another tenant
+is refused as it is without a tap. An account can grant only permissions it holds
+itself. Module approval is one decision for the whole fleet, so only a root-scope
+identity can approve a module: a tenant-scoped account is refused whatever it holds. The
+tap permissions `webauthn:assert-presence` and `webauthn:elevate` are not in any
+permission list you grant: the controller holds them for every account that signs in
+with a passkey, and never for API keys, automation grants or stewards.
+
+The agent's software credential gives a tap only while its tenant is listed in
+`controller.cfg` and the account's flag is set. Each use is marked in the audit record.
+
+Three identities can make these requests:
+
+- **The tenant-scoped agent account**, for account creation in its own tenant or a tenant below it, when it
+  holds `account:create`:
+
+  ```bash
+  cfg --authenticator agent-1 account create --username ops-user-1 --tenant-id acme-corp --permission steward:list
+  ```
 
 - **A root-scope operator with a passkey**, in the web console or with `cfg`, which
   prints a confirmation URL for the passkey tap. Step 4 creates the agent's account
@@ -308,12 +328,12 @@ Two identities can make these requests:
   and creates new tenant-scoped accounts; see
   [Root agent accounts](../security/SECURITY_CONFIGURATION.md#root-agent-accounts).
 
-Both are root-scope, so creating an account in a client tenant needs an active
-[tenant crossing](tenant-management.md#tenant-crossings) into that tenant. The
-break-glass of step 3 is the operator's crossing: it admits only the operator who
-started it. A root agent account cannot start a crossing, so it creates an account in a
-client tenant only while a grant given by the tenant's MSP administrator is active
-(`cfg tenant grant`).
+Step 4 creates the agent's first account in the tenant from root scope. A root-scope
+identity creating an account in a client tenant needs an active
+[tenant crossing](tenant-management.md#tenant-crossings) into that tenant. The break-glass of step 3 is the operator's crossing: it admits only the
+operator who started it. A root agent account cannot start a crossing, so it creates an
+account in a client tenant only while a grant given by the tenant's MSP administrator
+is active (`cfg tenant grant`).
 
 ```bash
 cfg --authenticator root-agent-1 module list --status pending
@@ -456,8 +476,8 @@ controller that cannot be reached or answers with an error):
 - the tenant is not in `webauthn.allow_software_authenticators.tenants` (or, for
   `--root-scope`, `root_agent_accounts` is off), or the tenant is the root tenant;
 - the session cannot set the flag. Only a root-scope administrator holding
-  `account:set-software-authenticator`, at that permission's assurance level, can, so a
-  tenant-scoped account is refused here. The message gives the step-by-step
+  `account:set-software-authenticator`, at that permission's assurance level, can set
+  it, so a tenant-scoped account is refused here. The message gives the step-by-step
   alternative: `cfg authenticator request`, `cfg account create
   --enrollment-request-file`, a root-scope operator's `cfg account
   software-authenticator`, then `cfg authenticator enroll`;
@@ -570,11 +590,12 @@ cfg webauthn revoke <credential-id> --username agent-1
 cfg authenticator delete agent-1
 ```
 
-Clearing the flag needs a presence tap, as setting it does, and a tenant-scoped account
-cannot give one (see
-[Account creation and module approval need a root-scope identity](#account-creation-and-module-approval-need-a-root-scope-identity)).
-A root-scope operator clears it inside a crossing into the tenant, such as a break-glass
-as in step 3.
+Clearing the flag needs a presence tap, as setting it does (see
+[Account creation and module approval need a presence tap](#account-creation-and-module-approval-need-a-presence-tap)). A
+tenant administrator who manages the tenant and holds `account:set-software-authenticator`
+clears it with its own passkey tap. A root-scope operator clears it inside a crossing
+into the tenant, such as a break-glass as in step 3. Only a root-scope identity sets it
+again.
 
 ## Verify
 

@@ -714,11 +714,6 @@ func wireHTTPConfigNamespaceStores(httpServer *api.Server, cs cfgconfig.ConfigSt
 		return fmt.Errorf("failed to create automation grant store: %w", err)
 	}
 	httpServer.SetAutomationGrantStore(grantStore)
-	notifyChannelStore, err := api.NewNotifyChannelStore(cs)
-	if err != nil {
-		return fmt.Errorf("failed to create notify channel store: %w", err)
-	}
-	httpServer.SetNotifyChannelStore(notifyChannelStore)
 	return nil
 }
 
@@ -2898,7 +2893,13 @@ func initializeGitSync(
 	leaseJobFactory := func(name string) (lease.SingletonJob, error) {
 		return haManager.NewBackgroundLoopLease(name, logger)
 	}
-	syncer, err := gitsync.NewSyncer(configStore, bindingStore, workDir, logger, gitsync.WithLeaseJobFactory(leaseJobFactory), gitsync.WithAuditManager(auditManager))
+	// The launcher declaration guard keeps the general config write rule for every
+	// document a sync stores or prunes: a repository document never sets, changes or
+	// drops a launcher declaration (ADR-013 Amendment 1, point 4).
+	syncer, err := gitsync.NewSyncer(configStore, bindingStore, workDir, logger,
+		gitsync.WithLeaseJobFactory(leaseJobFactory),
+		gitsync.WithAuditManager(auditManager),
+		gitsync.WithDocumentGuard(service.LauncherDeclarationGuard{}))
 	if err != nil {
 		logger.Warn("git-sync: failed to create syncer, git-sync disabled", "error", err)
 		return nil, nil

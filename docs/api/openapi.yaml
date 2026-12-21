@@ -775,6 +775,42 @@ paths:
           description: Per-principal action budget exceeded (ACTION_BUDGET_EXCEEDED)
 
   /scripts:
+    get:
+      summary: List the caller's tenant script library
+      description: >-
+        Requires script:admin or workflow:execute at strong assurance; no tap.
+        Only the library of the tenant the caller acts in is read. A caller with
+        script:admin gets the script metadata. A caller that holds workflow:execute
+        and not script:admin gets the run-pick view: run_pick (true), id, name,
+        description, shell, version and parameters (name, type, required,
+        description, allowed_values), and no script content, hash, signature,
+        author, parameter default or DNA binding, privilege setting or permission
+        list. Whether a version runs now is the answer of
+        /scripts/{id}/versions/{version}/run-workflow.
+      operationId: listScripts
+      tags:
+        - Scripts
+      responses:
+        '200':
+          description: The library
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      oneOf:
+                        - type: object
+                          description: Script metadata (script:admin)
+                        - $ref: '#/components/schemas/ScriptRunPick'
+        '403':
+          description: INSUFFICIENT_PERMISSIONS (neither script:admin nor workflow:execute)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
     post:
       summary: Publish a script version into the caller's tenant library
       description: >-
@@ -795,8 +831,10 @@ paths:
         person (an account-bound session) also writes a publication record (the
         person, tenant, script id, version and approval hash) after the event and
         the version store, also on an identical re-publish; it lets the version run
-        now while the publisher's account exists, until what the publisher set up
-        is revoked (being disabled or losing script:publish does not stop it). If it
+        now while the publisher's account exists, or the controller holds the
+        deleted-account record of a deleted publisher, until what the publisher
+        set up is revoked (a person deleted with no such record leaves nothing
+        that stands; being disabled or losing script:publish does not stop it). If it
         cannot be written the answer is 500 PUBLISH_INCOMPLETE; without the store
         that keeps it the route answers 503 and stores nothing. The audit
         event script.publish (high, result success) is stored before the
@@ -902,6 +940,47 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
 
+  /scripts/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Script id
+        schema:
+          type: string
+    get:
+      summary: Read one script of the caller's tenant library
+      description: >-
+        Requires script:admin or workflow:execute at strong assurance; no tap. The
+        script is read from the library of the tenant the caller acts in only. A
+        caller with script:admin gets the script with its content, hash and
+        signature. A caller that holds workflow:execute and not script:admin gets
+        the run-pick view (ScriptRunPick) and never the script content.
+      operationId: getScript
+      tags:
+        - Scripts
+      responses:
+        '200':
+          description: The script
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    oneOf:
+                      - type: object
+                        description: The script with its content (script:admin)
+                      - $ref: '#/components/schemas/ScriptRunPick'
+        '403':
+          description: INSUFFICIENT_PERMISSIONS (neither script:admin nor workflow:execute)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
   /scripts/{id}/versions:
     post:
       summary: Publish a version of one script into the caller's tenant library
@@ -924,8 +1003,10 @@ paths:
         person (an account-bound session) also writes a publication record (the
         person, tenant, script id, version and approval hash) after the event and
         the version store, also on an identical re-publish; it lets the version run
-        now while the publisher's account exists, until what the publisher set up
-        is revoked (being disabled or losing script:publish does not stop it). If it
+        now while the publisher's account exists, or the controller holds the
+        deleted-account record of a deleted publisher, until what the publisher
+        set up is revoked (a person deleted with no such record leaves nothing
+        that stands; being disabled or losing script:publish does not stop it). If it
         cannot be written the answer is 500 PUBLISH_INCOMPLETE; without the store
         that keeps it the route answers 503 and stores nothing. The audit
         event script.publish (high, result success) is stored before the
@@ -1230,9 +1311,10 @@ paths:
         whose one script step reads the run inputs targets and param_<name>. It is
         never saved or published; it runs only while a person published the script
         version with a tap (the publisher, or a person who approved it with a tap,
-        still exists, and what that person set up was not revoked after the publish
-        or approval; being disabled or losing the permission does not stop it). Requires workflow:read and
-        script:admin (the script library read permission); no tap. The tenant is
+        still exists or, once deleted, the controller holds that person's
+        deleted-account record, and what that person set up was not revoked after
+        the publish or approval; being disabled or losing the permission does not stop it). Requires workflow:execute and
+        nothing else; no tap. The tenant is
         resolved as on the workflow read routes; the script is read from its library
         chain, inherited scripts included. Every tenant of the chain whose own library
         holds the id is a holder; origin names the one meant, and without it more than
@@ -1318,7 +1400,13 @@ paths:
         not_delivered, which only the controller assigns; nothing was sent to the
         device, and stderr carries the reason as text for people to read. The
         retry of an idempotent run that cannot be delivered ends failed without
-        that code, because an earlier attempt ran. Each job of
+        that code, because an earlier attempt ran. A library script job whose
+        device already has the same execution queued and not yet sent ends
+        cancelled with result_code deduplicated, which only the controller
+        assigns, and result_detail "not run: the same script run was already
+        queued for this device"; nothing is queued for it and the queue keeps
+        the earlier run's entry. A run whose jobs are all cancelled ends
+        cancelled. Each job of
         a library script run carries
         script_version and script_hash, the pinned version and its content hash;
         for a job that ran they are what its steward received. Requires
@@ -1518,7 +1606,9 @@ paths:
         1.0.0. preapproved_for_automation only requests that automation grants may run
         the version and is part of the version's content hash. A definition that
         references a workflow by workflow_path, or a script step whose config sets
-        generate_api_key or api_key_ttl, is refused with 400.
+        generate_api_key or api_key_ttl, is refused with 400. So is a definition
+        whose http, webhook or notify step, at any depth, builds the scheme, host
+        or port of its url from a template: they must be written literally.
         A name with the reserved prefix script-run- is refused with 409
         SCRIPT_RUN_WORKFLOW_RESERVED, whatever the content (also on PUT and the publish
         ceremony): run now of a library script builds that workflow from the script.
@@ -1952,7 +2042,8 @@ paths:
         Validates a workflow definition and returns every issue found, without
         saving or running anything. Always returns 200 for a well-formed JSON
         body; a definition with defects returns valid=false and a list of
-        issues. Requires the workflow:read permission.
+        issues (an http, webhook or notify step whose url does not write its
+        scheme, host and port literally is one). Requires the workflow:read permission.
       operationId: validateWorkflow
       tags:
         - Workflows
@@ -3076,6 +3167,128 @@ paths:
         '409':
           description: Account concurrently modified
 
+  /deleted-accounts:
+    get:
+      summary: List the deleted accounts in the caller's scope
+      description: >-
+        Requires account:list (a read: no Strong session or presence tap). Lists
+        the deleted-account records the account list would show for a live
+        account in the record's tenant, most recently deleted first. A deleted
+        person's triggers keep running and the workflow versions they published
+        keep verifying until POST /deleted-accounts/{id}/revoke-set-up. A record
+        whose account record still exists is not listed. skipped counts stored
+        records that do not decode, for an unrestricted root caller only (0
+        otherwise); they are never named.
+      responses:
+        '200':
+          description: Deleted accounts
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      deleted_accounts:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/DeletedAccountInfo'
+                      skipped:
+                        type: integer
+                  timestamp:
+                    type: string
+                    format: date-time
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /deleted-accounts/{id}/set-up:
+    get:
+      summary: List the triggers and schedules a deleted account owns
+      description: >-
+        Requires trigger:manage (the route gate, a Strong session and no
+        presence tap) and account:get. The response is that of GET
+        /accounts/{username}/set-up. An unknown ID and one outside the caller's
+        scope return the same 404 ACCOUNT_NOT_FOUND; an ID whose account record
+        still exists returns 404 ACCOUNT_NOT_DELETED to a caller who may reach
+        that account.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The deleted account's ID
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The triggers and schedules the deleted account owns, in tenants the caller can reach
+        '401':
+          description: Step-up required (Strong assurance), or the tenant-crossing challenge
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /deleted-accounts/{id}/revoke-set-up:
+    post:
+      summary: Revoke what a deleted account set up
+      description: >-
+        Requires account:update at strong assurance with a presence tap, as POST
+        /accounts/{username}/revoke-set-up. Stores the person's set-up
+        revocation record, which revokes every workflow version they published,
+        then revokes every trigger and schedule they own in every tenant (the
+        response names only those in tenants the caller can reach). An unknown
+        ID, one outside the caller's scope and a record that is not valid return
+        the same 404 ACCOUNT_NOT_FOUND; an ID whose account record still exists
+        returns 404 ACCOUNT_NOT_DELETED to a caller who may reach that account. Audited as account.set_up_revoked with
+        deleted true under the deleted account's tenant.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The deleted account's ID
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Revocation outcome
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      id:
+                        type: string
+                      username:
+                        type: string
+                      revoked_set_up:
+                        type: array
+                        items:
+                          type: string
+                        description: Triggers this request revoked, in tenants the caller can reach
+                      revoke_failed:
+                        type: array
+                        items:
+                          type: string
+                      publications_revoked:
+                        type: boolean
+                        description: The set-up revocation record was stored, so every workflow version the person published is revoked
+                      revoke_incomplete:
+                        type: boolean
+                        description: Something was not revoked; retry the route
+                  timestamp:
+                    type: string
+                    format: date-time
+        '401':
+          description: Step-up or presence tap required, or the tenant-crossing challenge
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
   /automation/grants:
     post:
       summary: Create an automation grant
@@ -3207,147 +3420,6 @@ paths:
           description: The grant was revoked but its open runs could not all be ended; repeat the request
         '503':
           description: Automation grants or the audit trail are not available
-
-  /automation/notify-channels:
-    post:
-      summary: Register a tenant notify channel
-      description: >-
-        Registers a destination the notify steps of the tenant's grant-started
-        workflow runs may reach. Requires notify-channel:create at strong
-        assurance with a presence tap; an API key is refused. The URL must be
-        https, name a host, carry no user information, contain no template and be
-        at most 2048 bytes. The name is required, at most 128 bytes and unique in
-        the tenant; a tenant holds at most 50 channels. The controller stores the
-        SHA-256 of the exact URL and its scheme and host. The registry does not store
-        the URL and no response returns it or the hash (the workflow that names
-        the channel holds the URL as written). The create event is audited before
-        the channel is written; if it cannot be recorded nothing is written and
-        503 AUDIT_UNAVAILABLE is returned. A tenant outside the caller's subtree is a
-        404 TENANT_NOT_FOUND. A root-scoped caller must supply tenant_id.
-      operationId: createNotifyChannel
-      tags:
-        - Automation
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/NotifyChannelCreateRequest'
-      responses:
-        '201':
-          description: Channel registered
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  data:
-                    $ref: '#/components/schemas/NotifyChannel'
-                  timestamp:
-                    type: string
-                    format: date-time
-        '400':
-          $ref: '#/components/responses/BadRequest'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/Forbidden'
-        '404':
-          $ref: '#/components/responses/NotFound'
-        '409':
-          description: The tenant already has a channel with this name or URL (NOTIFY_CHANNEL_EXISTS) or is at its limit of 50 (NOTIFY_CHANNEL_LIMIT)
-        '503':
-          description: Notify channels or the audit trail are not available (SERVICE_UNAVAILABLE, AUDIT_UNAVAILABLE)
-    get:
-      summary: List tenant notify channels
-      description: >-
-        Lists the channels inside the caller's tenant subtree. A channel record
-        never contains the URL. A root-scoped caller lists one tenant with the
-        tenant query parameter (default the root tenant). Requires
-        notify-channel:read.
-      operationId: listNotifyChannels
-      tags:
-        - Automation
-      parameters:
-        - name: tenant
-          in: query
-          required: false
-          description: Tenant to list, for root-scoped callers only
-          schema:
-            type: string
-      responses:
-        '200':
-          description: Channels
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  data:
-                    type: object
-                    properties:
-                      channels:
-                        type: array
-                        items:
-                          $ref: '#/components/schemas/NotifyChannel'
-                      count:
-                        type: integer
-                  timestamp:
-                    type: string
-                    format: date-time
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/Forbidden'
-        '503':
-          description: Notify channels are not available
-
-  /automation/notify-channels/{id}:
-    delete:
-      summary: Remove a tenant notify channel
-      description: >-
-        Removes the channel; the next notify step that names it is refused.
-        Requires notify-channel:delete at strong assurance with no presence tap;
-        an API key is refused. The delete event is audited before it is applied;
-        if it cannot be recorded the channel is left unchanged (503
-        AUDIT_UNAVAILABLE). A channel outside the caller's subtree is a 404
-        NOTIFY_CHANNEL_NOT_FOUND, as is an id that is not 32 hexadecimal characters.
-        An unreadable registry record is removed the same way, by its storage key.
-      operationId: deleteNotifyChannel
-      tags:
-        - Automation
-      parameters:
-        - name: id
-          in: path
-          required: true
-          schema:
-            type: string
-      responses:
-        '200':
-          description: Channel removed
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  data:
-                    type: object
-                    properties:
-                      deleted:
-                        type: string
-                  timestamp:
-                    type: string
-                    format: date-time
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/Forbidden'
-        '404':
-          $ref: '#/components/responses/NotFound'
-        '500':
-          description: The channel could not be removed
-        '503':
-          description: Notify channels or the audit trail are not available
 
   /automation/runs:
     post:
@@ -4287,6 +4359,8 @@ paths:
         cookie-authenticated web session and a registered passkey. The signer must
         hold workflow:publish in the workflow's tenant.
         A workflow named script-run-<id> is refused with 409 SCRIPT_RUN_WORKFLOW_RESERVED.
+        A version with an http, webhook or notify step whose url does not write its
+        scheme, host and port literally is refused with 400 OUTBOUND_DESTINATION_NOT_LITERAL.
       operationId: beginWorkflowPublish
       tags:
         - Workflows
@@ -4363,8 +4437,10 @@ paths:
         registered to the signer, when the controller holds no record of the
         signer account, or when an administrator revoked what the signer set up
         (a publication whose ceremony began before the revocation, or within
-        about a minute after it). The signer being disabled or losing
-        workflow:publish does not stop it. A ceremony is single use. Audit
+        about a minute after it). The signer being disabled, losing
+        workflow:publish or being deleted (verified against the public keys
+        its deleted-account record keeps) does not stop it. A ceremony is
+        single use. Audit
         action workflow.publish.
       operationId: finishWorkflowPublish
       tags:
@@ -5180,6 +5256,23 @@ components:
           type: string
           format: date-time
 
+    DeletedAccountInfo:
+      type: object
+      description: A deleted-account record (public data only)
+      properties:
+        id:
+          type: string
+          description: The account ID; a deleted account is named by it
+        username:
+          type: string
+        tenant_id:
+          type: string
+          description: The account's tenant (the root tenant for a root-scope account)
+        root_scope:
+          type: boolean
+        deleted_at:
+          type: string
+          format: date-time
     ErrorResponse:
       type: object
       properties:
@@ -5355,6 +5448,36 @@ components:
         set_at: {type: string, format: date-time, description: Only for state edited in the caller's own library}
         revision: {type: integer}
         approval_hash: {type: string}
+    ScriptRunPick:
+      type: object
+      description: What a caller with workflow:execute and not script:admin reads of a library script
+      properties:
+        run_pick: {type: boolean, description: Always true}
+        id: {type: string}
+        name: {type: string}
+        description: {type: string}
+        shell: {type: string}
+        version:
+          type: object
+          description: The current version
+          properties:
+            major: {type: integer}
+            minor: {type: integer}
+            patch: {type: integer}
+            prerelease: {type: string}
+            build_meta: {type: string}
+        parameters:
+          type: array
+          items:
+            type: object
+            properties:
+              name: {type: string}
+              description: {type: string}
+              type: {type: string}
+              required: {type: boolean}
+              allowed_values:
+                type: array
+                items: {type: string}
     ScriptRunWorkflowEnvelope:
       type: object
       properties:
@@ -5431,27 +5554,6 @@ components:
           description: End date of the grant; absent for a grant with no expiry
         revoked_at: {type: string, format: date-time}
         revoked_by: {type: string}
-    NotifyChannel:
-      type: object
-      properties:
-        id: {type: string}
-        tenant_id: {type: string}
-        name: {type: string}
-        display:
-          type: string
-          description: Scheme and host of the URL only
-        created_by: {type: string}
-        created_at: {type: string, format: date-time}
-    NotifyChannelCreateRequest:
-      type: object
-      required: [name, url]
-      properties:
-        name:
-          type: string
-          maxLength: 128
-        url:
-          type: string
-          maxLength: 2048
           description: https only, a host, no user information, no template
         tenant_id:
           type: string
@@ -5563,6 +5665,15 @@ components:
             method:
               type: string
               enum: [approve-tap, signature, workflow-publish]
+        note:
+          type: string
+          description: >-
+            Present only on the answer to approving a script version whose header
+            does not request pre-approval for automation. The approval is recorded;
+            the note names the header line to add in the script's comment syntax (for
+            example "# cfgms-preapproved: automation", or "REM cfgms-preapproved: automation"
+            for cmd) before an automation grant runs the version, or, for an invalid
+            header, says the header is not valid without quoting it.
     AutomationLibraryMode:
       type: object
       properties:

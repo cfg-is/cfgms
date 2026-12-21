@@ -23,7 +23,13 @@ package api_test
 //     once at the launcher's argv (features/steward/launcherupdate/testdata/fakeproc).
 //     The guard finds no commit within its commit timeout and puts v1.5.0 back; the
 //     controller receives a report dated after the restore with launcher v1.5.0 and
-//     change state rolled_back for v1.6.0.
+//     change state rolled_back for v1.6.0;
+//  4. rollback: publishes and approves the installed launcher's own bytes (v1.0.0) and
+//     calls the launcher rollback route (POST /api/v1/launcher-rollout/rollback) for
+//     the steward. The declared v1.6.0 is newer, so v1.0.0 is admitted and carries the
+//     downgrade authorization; the steward, which runs v1.5.0, places the older
+//     launcher, the guard commits it and the controller receives a report made after
+//     the placement with launcher v1.0.0 and change state committed for v1.0.0.
 //
 // Gate: it installs the production service and writes production paths, so it runs
 // only with CFGMS_LIVE_STEWARD_INSTALL=1, on a disposable CI runner (jobs
@@ -39,6 +45,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -119,6 +126,8 @@ func TestLiveStewardLauncherRollout(t *testing.T) {
 	r.phaseRollout(t)
 	r.fail.enter("fallback")
 	r.phaseFallback(t)
+	r.fail.enter("rollback")
+	r.phaseRollback(t)
 }
 
 // setupLiveRollout checks the host (privilege, no existing install, then check
@@ -610,9 +619,42 @@ func (r *liveRollout) phaseFallback(t *testing.T) {
 		placed.Format(time.RFC3339Nano), res.At.Format(time.RFC3339Nano), res.Reason, rep)
 }
 
+// phaseRollback: the installed launcher's own bytes (v1.0.0) are published and
+// approved, and the rollback route declares v1.0.0 under the declared v1.6.0; the
+// steward, running v1.5.0, places the older launcher under the downgrade
+// authorization, the guard commits it and the steward reports it from a process
+// started after the placement.
+func (r *liveRollout) phaseRollback(t *testing.T) {
+	t.Helper()
+	r.publishApproveThen(t, liveInstalledLauncher, r.bins.installed, "rollback", r.driver.RollbackLauncher)
+	want := sha256Hex(r.bins.installed)
+	placed := r.waitFixedPath(t, 3*time.Minute, want, "the steward to place the older "+liveInstalledLauncher+" at the fixed path")
+	res := r.waitResult(t, liveLauncherStartupWindow+launcherupdate.DefaultCommitTimeout+time.Minute, launcherupdate.StateCommitted, liveInstalledLauncher)
+	if res.SHA256 != want {
+		r.fatalf(t, "the guard committed SHA-256 %s; want the published %s (%s)", res.SHA256, want, liveInstalledLauncher)
+	}
+	r.requireFixedPath(t, r.bins.installed, "the committed launcher "+liveInstalledLauncher)
+	rep := r.waitReport(t, 2*liveHeartbeatEvery+time.Minute,
+		fmt.Sprintf("a report after the placement (%s) with launcher %s and change committed/%s", placed.Format(time.RFC3339Nano), liveInstalledLauncher, liveInstalledLauncher),
+		func(rep liveReport) bool {
+			return rep.LastHeartbeat.After(placed) && rep.LauncherVersion == liveInstalledLauncher &&
+				rep.ChangeState == string(launcherupdate.StateCommitted) && rep.ChangeVersion == liveInstalledLauncher
+		})
+	t.Logf("phase rollback: placed by %s, guard committed at %s, controller view %s", placed.Format(time.RFC3339Nano), res.At.Format(time.RFC3339Nano), rep)
+	r.waitGuardSettled(t)
+}
+
 // publishApproveDeclare publishes content as launcher version for this host's
 // platform and arch, approves it and declares it for the steward.
 func (r *liveRollout) publishApproveDeclare(t *testing.T, version string, content []byte) {
+	t.Helper()
+	r.publishApproveThen(t, version, content, "declare", r.driver.StartLauncherRollout)
+}
+
+// publishApproveThen publishes and approves content as launcher version, then makes
+// the final call for the steward: the start route ("declare") or the rollback route
+// ("rollback"); what names that step in the failure message.
+func (r *liveRollout) publishApproveThen(t *testing.T, version string, content []byte, what string, declare func(stewardID, version string) *httptest.ResponseRecorder) {
 	t.Helper()
 	platform, arch := runtime.GOOS, runtime.GOARCH
 	for _, step := range []struct {
@@ -627,8 +669,8 @@ func (r *liveRollout) publishApproveDeclare(t *testing.T, version string, conten
 			rec := r.driver.ApproveLauncher(version, platform, arch, content)
 			return rec.Code, rec.Body.String()
 		}},
-		{"declare", func() (int, string) {
-			rec := r.driver.StartLauncherRollout(r.stewardID, version)
+		{what, func() (int, string) {
+			rec := declare(r.stewardID, version)
 			return rec.Code, rec.Body.String()
 		}},
 	} {
@@ -636,7 +678,7 @@ func (r *liveRollout) publishApproveDeclare(t *testing.T, version string, conten
 			r.fatalf(t, "%s launcher %s for %s/%s: HTTP %d: %s", step.what, version, platform, arch, code, body)
 		}
 	}
-	t.Logf("launcher %s published, approved and declared for steward %s", version, r.stewardID)
+	t.Logf("launcher %s published, approved and sent through the %s route for steward %s", version, what, r.stewardID)
 }
 
 // waitFor polls cond until it holds or limit passes (capped so the cleanup still

@@ -708,7 +708,9 @@ cleanup_after() {
 
 orchestrate() {
     local suites
-    read -r -a suites <<<"${CFGMS_DOCKER_TIER_SUITES:-${VALID_SUITES[*]}}"
+    # -d '' reads the whole value, so names split on any whitespace (space,
+    # tab, line break); read then returns 1 at end of input.
+    read -r -d '' -a suites <<<"${CFGMS_DOCKER_TIER_SUITES:-${VALID_SUITES[*]}}" || true
     validate_suites "${suites[@]+"${suites[@]}"}"
     use_engine
 

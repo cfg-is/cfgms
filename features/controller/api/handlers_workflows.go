@@ -454,11 +454,29 @@ func (h *WorkflowHandler) refuseScriptAPIKey(w http.ResponseWriter, wf *workflow
 	return true
 }
 
+// refuseNonLiteralOutboundDestination writes a 400 and returns false when an http,
+// webhook or notify step of wf, at any depth, does not write the scheme, host and
+// port of its URL literally (workflow.CheckOutboundDestinationInDefinition).
+func (h *WorkflowHandler) refuseNonLiteralOutboundDestination(w http.ResponseWriter, wf *workflow.Workflow) bool {
+	err := workflow.CheckOutboundDestinationInDefinition(*wf)
+	if err == nil {
+		return true
+	}
+	if !errors.Is(err, workflow.ErrOutboundDestinationNotLiteral) {
+		h.logger.Error("Failed to inspect workflow definition", "error", logging.SanitizeLogValue(err.Error()))
+		h.sendError(w, http.StatusBadRequest, "invalid workflow definition")
+		return false
+	}
+	h.sendError(w, http.StatusBadRequest, err.Error())
+	return false
+}
+
 // refuseUnsupportedDefinition writes a 400 and returns false when wf holds content
-// a stored definition may not carry: a filesystem workflow reference, or a script
-// step that sets an API key field. Create and update call it before storing.
+// a stored definition may not carry: a filesystem workflow reference, a script
+// step that sets an API key field, or an outbound step whose URL builds its scheme,
+// host or port from a template. Create and update call it before storing.
 func (h *WorkflowHandler) refuseUnsupportedDefinition(w http.ResponseWriter, wf *workflow.Workflow) bool {
-	return h.refuseFilesystemWorkflowReference(w, wf) && h.refuseScriptAPIKey(w, wf) && h.refuseUndeclaredRunInputs(w, wf)
+	return h.refuseFilesystemWorkflowReference(w, wf) && h.refuseScriptAPIKey(w, wf) && h.refuseNonLiteralOutboundDestination(w, wf) && h.refuseUndeclaredRunInputs(w, wf)
 }
 
 // refuseUndeclaredRunInputs refuses a definition whose script step reads a run input
@@ -774,6 +792,7 @@ func (h *WorkflowHandler) handleValidateWorkflow(w http.ResponseWriter, r *http.
 		ErrorWorkflows: req.ErrorWorkflows,
 	}
 	issues := append(workflow.NewParser().ValidateWorkflowDetailed(wf), workflow.ScriptAPIKeyIssues(wf)...)
+	issues = append(issues, workflow.OutboundDestinationIssues(wf)...)
 	if req.Version != "" {
 		if _, err := workflow.ParseSemanticVersion(req.Version); err != nil {
 			issues = append(issues, workflow.ValidationIssue{Path: "version", Message: "invalid version format"})
@@ -827,6 +846,7 @@ func (h *WorkflowHandler) handleParseWorkflowYAML(w http.ResponseWriter, r *http
 	}
 
 	issues := append(parser.ValidateWorkflowDetailed(wf), workflow.ScriptAPIKeyIssues(wf)...)
+	issues = append(issues, workflow.OutboundDestinationIssues(wf)...)
 	if issues == nil {
 		issues = []workflow.ValidationIssue{}
 	}

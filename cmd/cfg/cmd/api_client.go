@@ -858,8 +858,46 @@ func (c *APIClient) buildRequest(ctx context.Context, r apiRequest, presenceToke
 
 	req.Header.Set("Content-Type", r.contentType)
 	req.Header.Set("Accept", "application/json")
+	for name, values := range requestHeadersFrom(ctx) {
+		if allowedRequestHeaders[name] {
+			req.Header[name] = append([]string(nil), values...)
+		}
+	}
 	c.setCredentialHeaders(req, presenceToken)
 	return req, nil
+}
+
+// requestHeadersKey is the context key of the extra headers one call sends (X-Justification).
+type requestHeadersKey struct{}
+
+// allowedRequestHeaders are the only headers withRequestHeader accepts, canonicalized. A
+// credential, session, CSRF, presence or content header is never one of them: those are
+// the client's own and are set by buildRequest alone.
+var allowedRequestHeaders = map[string]bool{
+	http.CanonicalHeaderKey(justificationHeader): true,
+}
+
+// withRequestHeader returns ctx carrying the header name: value for the requests made with
+// it. buildRequest sets it on every send of the call, so the presence-tap retry and the
+// bundle fallback carry it too. A name outside allowedRequestHeaders is refused with an
+// error and ctx is returned unchanged, whatever credential the client holds.
+func withRequestHeader(ctx context.Context, name, value string) (context.Context, error) {
+	canonical := http.CanonicalHeaderKey(name)
+	if !allowedRequestHeaders[canonical] {
+		return ctx, fmt.Errorf("header %q may not be set on a request by a command", canonical)
+	}
+	h := requestHeadersFrom(ctx).Clone()
+	if h == nil {
+		h = http.Header{}
+	}
+	h.Set(canonical, value)
+	return context.WithValue(ctx, requestHeadersKey{}, h), nil
+}
+
+// requestHeadersFrom is the extra headers ctx carries, or nil.
+func requestHeadersFrom(ctx context.Context) http.Header {
+	h, _ := ctx.Value(requestHeadersKey{}).(http.Header)
+	return h
 }
 
 // isStepUpChallenge reports whether a 401 carries the CFGMS-StepUp scheme.
@@ -1043,10 +1081,21 @@ func (c *APIClient) handleStepUp(ctx context.Context, resp *http.Response, wwwAu
 	if stepUpErr != nil {
 		return nil, stepUpErr
 	}
-	if token != "" {
-		return c.execRequest(ctx, method, path, bodyBytes, contentType, false, token)
+	if token == "" {
+		return nil, fmt.Errorf("step-up required")
 	}
-	return nil, fmt.Errorf("step-up required")
+	replayed, err := c.execRequest(ctx, method, path, bodyBytes, contentType, false, token)
+	if err != nil {
+		return nil, err
+	}
+	// A route checks the tap before the tenant, so the replay can be the crossing
+	// challenge: it gets the same remedy as a first answer would.
+	if replayed.StatusCode == http.StatusUnauthorized {
+		if crossingErr := tenantCrossingStepUpError(replayed.Header.Get("WWW-Authenticate"), replayed); crossingErr != nil {
+			return nil, crossingErr
+		}
+	}
+	return replayed, nil
 }
 
 // APITenantCreateRequest is the request body for POST /api/v1/tenants.
@@ -1799,7 +1848,7 @@ func (c *APIClient) ResolveSelector(ctx context.Context, selector string) ([]Ste
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, c.parseError(resp)
+		return nil, &apiStatusError{Status: resp.StatusCode, Err: c.parseError(resp)}
 	}
 
 	var envelope struct {
@@ -1810,6 +1859,16 @@ func (c *APIClient) ResolveSelector(ctx context.Context, selector string) ([]Ste
 	}
 	return envelope.Data, nil
 }
+
+// apiStatusError is an API error that also carries the HTTP status of the refusal, so a
+// caller can tell a refused permission (403) from any other failure. Its text is Err's.
+type apiStatusError struct {
+	Status int
+	Err    error
+}
+
+func (e *apiStatusError) Error() string { return e.Err.Error() }
+func (e *apiStatusError) Unwrap() error { return e.Err }
 
 // parseError extracts error message from HTTP response
 func (c *APIClient) parseError(resp *http.Response) error {

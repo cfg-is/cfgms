@@ -71,6 +71,9 @@ type ScriptApprovalEntry struct {
 	ApprovalHash string              `json:"approval_hash"`
 	State        ScriptApprovalState `json:"state"`
 	Approval     *ScriptApprovalInfo `json:"approval,omitempty"`
+	// Note is set on an approval answer when the approval was recorded but an
+	// automation grant will not run the version yet; it names what to add.
+	Note string `json:"note,omitempty"`
 }
 
 // ScriptApprovalListResponse is the body of GET /api/v1/automation/approvals/scripts.
@@ -294,7 +297,27 @@ func (s *Server) handleApproveScript(w http.ResponseWriter, r *http.Request) {
 		State: ScriptApprovalApproved, Approval: &ScriptApprovalInfo{
 			ApprovedBy: p.ID, ApprovedAt: time.Now().UTC().Format(time.RFC3339), Method: string(ApprovalMethodApproveTap),
 		},
+		Note: s.preapprovalNote(vs),
 	})
+}
+
+// preapprovalNote is the note of an approval of vs: "" when its header requests
+// pre-approval for automation, otherwise why an automation grant does not run the
+// version yet: the line to add (script.PreapprovalMissingReason), or that the header is
+// not valid. The parser's detail of an invalid header quotes header text, so it stays in
+// the log (sanitized) and never reaches the caller. The approval itself stands either
+// way (it also counts as a person's publication for run now).
+func (s *Server) preapprovalNote(vs *script.VersionedScript) string {
+	requested, err := script.ParsePreapprovalRequest(vs.Content, vs.Metadata.Shell)
+	if err != nil {
+		s.logger.Info("Approved script version has an invalid header",
+			"script_id", logging.SanitizeLogValue(vs.Metadata.ID), "error", logging.SanitizeLogValue(err.Error()))
+		return "the script header is not valid; an automation grant does not run this version until it is fixed"
+	}
+	if requested {
+		return ""
+	}
+	return script.PreapprovalMissingReason(vs.Metadata.Shell) + "; an automation grant does not run this version until then"
 }
 
 // handleRevokeScriptApproval handles

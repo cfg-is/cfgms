@@ -246,8 +246,11 @@ func TestHandleListIPTrust(t *testing.T) {
 	})
 
 	t.Run("root-scoped caller with tenant_id sees the named tenant", func(t *testing.T) {
+		// A root scope is only ever held by a GlobalScope principal; the test uses the
+		// certificate administrator fixture (certRootAdminPrincipal).
 		req := httptest.NewRequest(http.MethodGet, "/api/v1/registration/ip-trust?tenant_id=tenant-b", nil)
-		req = req.WithContext(context.WithValue(req.Context(), ctxkeys.TenantScopeKey, ctxkeys.NewRootScope()))
+		ctx := context.WithValue(req.Context(), principalContextKey, certRootAdminPrincipal("root-admin"))
+		req = req.WithContext(context.WithValue(ctx, ctxkeys.TenantScopeKey, ctxkeys.NewRootScope()))
 		rec := httptest.NewRecorder()
 		server.handleListIPTrust(rec, req)
 

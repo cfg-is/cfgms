@@ -5,12 +5,13 @@ package controller
 // Issue #6151: the server half of Epic #6075 (ADR-021 Amendments 10 and 11), proved
 // end to end against a real running controller: real storage, real certificates, real
 // HTTPS, the real audit manager. A CFGMS software authenticator (pkg/softauthn, the
-// same core cfg runs) is driven on two accounts, because direct presence is held only
-// through root scope:
+// same core cfg runs) is driven on two accounts:
 //
 //   - a tenant-scoped account (its tenant listed through the API server's setter for
 //     the controller.cfg list, its flag set through the tap-gated route) enrolls, logs
-//     in with a passkey, signs an operator payload and publishes a workflow;
+//     in with a passkey, gives direct presence for a guarded request (module approval,
+//     which then stays refused because only root scope approves modules), signs an
+//     operator payload and publishes a workflow;
 //   - a dedicated root agent account (the controller.cfg root_agent_accounts setting on,
 //     its flag set, no bound certificate) enrolls, logs in, gives direct presence for a
 //     guarded request and approves a module with it.
@@ -901,18 +902,20 @@ func TestSoftwareAuthenticator_PolicyOnJourney(t *testing.T) {
 	s := agent.mustLogin()
 	assert.Equal(t, http.StatusOK, s.live().Status, "the passkey session works")
 
-	t.Run("a tenant account holds no presence permission", func(t *testing.T) {
+	t.Run("a tenant account gives presence, which adds no permission", func(t *testing.T) {
 		// module:approve carries RequireUserPresence: the controller answers the bare
-		// request with a presence challenge. The direct presence endpoints need
-		// webauthn:assert-presence, which a tenant account never holds (the root agent
-		// journey is where presence is given), so the ceremony is refused for it.
+		// request with a presence challenge. A tenant account with a passkey gives the
+		// tap itself (Epic #6576), with its software authenticator while the policy is on.
+		// The tap adds nothing the account's scope lacks: module approval is one decision
+		// for the whole fleet, so the tenant account is refused after the tap.
 		approve := s.do(http.MethodPost, e.approvePath(), nil, nil)
 		require.Equal(t, http.StatusUnauthorized, approve.Status, "%s", approve)
 		assert.Contains(t, approve.Header.Get("WWW-Authenticate"), `presence="required"`)
 		token, resp := agent.presence(s, http.MethodPost, e.approvePath(), nil, "module:approve")
-		assert.Empty(t, token)
-		assert.Equal(t, http.StatusForbidden, resp.Status, "%s", resp)
-		assert.Equal(t, "INSUFFICIENT_PERMISSIONS", resp.errCode())
+		require.NotEmpty(t, token, "the tenant account completes the presence ceremony: %s", resp)
+		approve = s.do(http.MethodPost, e.approvePath(), nil, map[string]string{"X-Presence-Token": token})
+		assert.Equal(t, http.StatusForbidden, approve.Status, "%s", approve)
+		assert.Equal(t, "FORBIDDEN", approve.errCode())
 	})
 
 	t.Run("operator-payload sign", func(t *testing.T) {
@@ -960,6 +963,7 @@ func TestSoftwareAuthenticator_PolicyOnJourney(t *testing.T) {
 		b64, hexID := base64.RawURLEncoding.EncodeToString(credID), hex.EncodeToString(credID)
 		requireStepAudit(t, events, "account.passkey_enrolled", b64)
 		requireRootScopeMarker(t, requireStepAudit(t, events, "web.passkey.login.success", b64), false)
+		requireRootScopeMarker(t, requireStepAudit(t, events, "web.presence.success", b64), false)
 		requireStepAudit(t, events, "operator_payload.dispatch", hexID)
 		requireStepAudit(t, events, "workflow.publish", b64)
 		assert.Equal(t, 1, flagEvents(events, agent.username, true), "the flag change is audited")

@@ -335,8 +335,7 @@ func TestPermissionAssurance_Issue3687_StrongCredentialFloor(t *testing.T) {
 			Min:                 session.AssuranceStrong,
 			RequireUserPresence: true,
 			PresenceExemptRoutes: []string{"GET /api/v1/scripts", "GET /api/v1/scripts/{id}",
-				"GET /api/v1/scripts/{id}/versions/{version}/permissions",
-				"GET /api/v1/scripts/{id}/versions/{version}/run-workflow"},
+				"GET /api/v1/scripts/{id}/versions/{version}/permissions"},
 		},
 		"operator-payload:sign":      {Min: session.AssuranceStrong},
 		"signing-credential:request": {Min: session.AssuranceStrong, RequireUserPresence: true},
@@ -404,7 +403,6 @@ func TestPermissionAssurance_NonCatastrophicNoUserPresence(t *testing.T) {
 		"automation-grant:create":             true, // Issue #5831: grants standing automation authority
 		"content-approval:approve":            true, // Issue #5831: approves content for automated use
 		"content-library:set-mode":            true, // Issue #5831: switches the content library mode
-		"notify-channel:create":               true, // ADR-036 section 3: a tap to register where restricted runs may notify
 		"rollout-automation:set":              true, // Issue #6065: a tap to turn unattended rollouts on or off
 		"rollout-credential:create":           true, // Issue #6066: a tap to mint the scoped rollout credential
 		"account:set-software-authenticator":  true, // Issue #6141: a tap to allow a software authenticator for an account
@@ -572,12 +570,17 @@ var triggerManageExemptRoutes = []string{
 	"DELETE /api/v1/triggers/{id}",
 	"POST /api/v1/triggers/{id}/disable",
 	"GET /api/v1/triggers/{id}/executions",
-	// Not a /api/v1/triggers route: the account set-up list is gated on trigger:manage.
+	// Not /api/v1/triggers routes: the account set-up lists are gated on trigger:manage.
 	accountSetUpListRoute,
+	deletedAccountSetUpListRoute,
 }
 
-// accountSetUpListRoute is the one trigger:manage route outside /api/v1/triggers.
-const accountSetUpListRoute = "GET /api/v1/accounts/{username}/set-up"
+// accountSetUpListRoute and deletedAccountSetUpListRoute are the trigger:manage routes
+// outside /api/v1/triggers.
+const (
+	accountSetUpListRoute        = "GET /api/v1/accounts/{username}/set-up"
+	deletedAccountSetUpListRoute = "GET /api/v1/deleted-accounts/{id}/set-up"
+)
 
 // TestPermissionAssurance_TriggerManage_FloorEnforced is a REQUIRED test (Issue #6488): creating,
 // re-targeting, enabling or manually running a trigger takes the same Strong floor and presence
@@ -753,10 +756,12 @@ func TestPermissionAssurance_TriggerManage_RouteClassification(t *testing.T) {
 	for route := range registered {
 		assert.True(t, decided[route], "trigger route %q has no presence classification: add it to the tap-required or the exempt list deliberately", route)
 	}
-	// The account set-up list lives outside /api/v1/triggers; its exemption is checked
+	// The account set-up lists live outside /api/v1/triggers; their exemption is checked
 	// by TestPermissionAssurance_AccountSetUpListNeedsStrongNoTap.
-	delete(exempt, accountSetUpListRoute)
-	delete(decided, accountSetUpListRoute)
+	for _, route := range []string{accountSetUpListRoute, deletedAccountSetUpListRoute} {
+		delete(exempt, route)
+		delete(decided, route)
+	}
 	for e := range exempt {
 		assert.True(t, registered[e], "presence-exempt entry %q matches no registered trigger route", e)
 	}
@@ -835,15 +840,13 @@ var automationStrongPermissions = map[string]Requirement{
 	"content-library:set-mode": {Min: session.AssuranceStrong, RequireUserPresence: true},
 	"workflow:publish":         {Min: session.AssuranceStrong},
 	"content-approval:revoke":  {Min: session.AssuranceStrong},
-	"notify-channel:create":    {Min: session.AssuranceStrong, RequireUserPresence: true},
-	"notify-channel:delete":    {Min: session.AssuranceStrong},
 }
 
 var automationReadPermissions = []string{
-	"automation-grant:read", "automation-approval:read", "content-library:read", "notify-channel:read",
+	"automation-grant:read", "automation-approval:read", "content-library:read",
 }
 
-// TestAutomationPermissions_Registered is a REQUIRED test (Issue #5831): the nine automation
+// TestAutomationPermissions_Registered is a REQUIRED test (Issue #5831): the automation
 // permissions exist with the stated requirements, none sets AllowMachine, the presence-required
 // ones carry Strong and RequireUserPresence, and reads stay out of permissionAssurance.
 func TestAutomationPermissions_Registered(t *testing.T) {
@@ -856,7 +859,7 @@ func TestAutomationPermissions_Registered(t *testing.T) {
 		assert.Empty(t, got.PresenceExemptRoutes, perm)
 		assert.True(t, isKnownPermission(perm), "%s must be a known permission", perm)
 	}
-	for _, perm := range []string{"automation-grant:create", "content-approval:approve", "content-library:set-mode", "notify-channel:create"} {
+	for _, perm := range []string{"automation-grant:create", "content-approval:approve", "content-library:set-mode"} {
 		got := permissionAssurance[perm]
 		assert.True(t, got.RequireUserPresence, perm)
 		assert.Equal(t, session.AssuranceStrong, got.Min, perm)
@@ -901,16 +904,18 @@ func TestPermissionAssurance_AccountSetUpListNeedsStrongNoTap(t *testing.T) {
 	router := mux.NewRouter()
 	registerAccountSetUpRoutes(server, router.PathPrefix("/api/v1").Subrouter())
 	perms := []string{"trigger:manage", "account:get"}
-	serve := func(p *Principal) *httptest.ResponseRecorder {
-		rec := httptest.NewRecorder()
-		router.ServeHTTP(rec, triggerGateRequest(http.MethodGet, "/api/v1/accounts/nobody/set-up", "", p))
-		return rec
-	}
-	rec := serve(triggerGatePrincipal("strong-user", session.AssuranceStrong, perms...))
-	assert.Equal(t, http.StatusNotFound, rec.Code, "a Strong session needs no tap: %s", rec.Body.String())
-	assert.Empty(t, rec.Header().Get("WWW-Authenticate"))
+	for _, url := range []string{"/api/v1/accounts/nobody/set-up", "/api/v1/deleted-accounts/no-such-id/set-up"} {
+		serve := func(p *Principal) *httptest.ResponseRecorder {
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, triggerGateRequest(http.MethodGet, url, "", p))
+			return rec
+		}
+		rec := serve(triggerGatePrincipal("strong-user", session.AssuranceStrong, perms...))
+		assert.Equal(t, http.StatusNotFound, rec.Code, "%s: a Strong session needs no tap: %s", url, rec.Body.String())
+		assert.Empty(t, rec.Header().Get("WWW-Authenticate"), url)
 
-	rec = serve(triggerGatePrincipal("basic-user", session.AssuranceBasic, perms...))
-	assert.Equal(t, http.StatusUnauthorized, rec.Code)
-	assert.Contains(t, rec.Header().Get("WWW-Authenticate"), "CFGMS-StepUp")
+		rec = serve(triggerGatePrincipal("basic-user", session.AssuranceBasic, perms...))
+		assert.Equal(t, http.StatusUnauthorized, rec.Code, url)
+		assert.Contains(t, rec.Header().Get("WWW-Authenticate"), "CFGMS-StepUp", url)
+	}
 }

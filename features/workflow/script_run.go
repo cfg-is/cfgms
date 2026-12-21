@@ -290,3 +290,25 @@ func isLiteralString(v interface{}) bool {
 	s, ok := v.(string)
 	return ok && IsLiteralRunInput(s)
 }
+
+const (
+	// ApprovalReasonNoApproval is the reason content that needs an approval record is
+	// not approved: no approval exists for its exact version and content.
+	ApprovalReasonNoApproval = "no approval exists for this exact version and content"
+	// ApprovalReasonNotApproved is the reason a caller is shown for every other
+	// decision that is not approved (CallerApprovalReason).
+	ApprovalReasonNotApproved = "not approved for automation"
+)
+
+// CallerApprovalReason is the reason of a decision that is not approved for
+// automation as a caller sees it (a trigger set-up refusal, a script step's error).
+// Only the reasons that are safe and actionable pass: the missing pre-approval header,
+// which names the exact line to add (script.PreapprovalMissingReason), and
+// ApprovalReasonNoApproval. Every other reason, which may carry header text or name
+// backend state, is ApprovalReasonNotApproved; the caller's logs keep the detail.
+func CallerApprovalReason(reason string) string {
+	if reason == ApprovalReasonNoApproval || script.IsPreapprovalMissingReason(reason) {
+		return reason
+	}
+	return ApprovalReasonNotApproved
+}

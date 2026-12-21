@@ -10,9 +10,6 @@ import (
 
 	gogit "github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing/object"
-	"github.com/go-git/go-git/v5/plumbing/transport"
-	gitclient "github.com/go-git/go-git/v5/plumbing/transport/client"
-	gitfile "github.com/go-git/go-git/v5/plumbing/transport/file"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -27,6 +24,7 @@ import (
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
+	"github.com/cfgis/cfgms/pkg/testutil"
 )
 
 // This file proves the Issue #4408 wiring — NewConfigurationServiceV2 built with
@@ -128,58 +126,8 @@ func (r *cascadeRecorder) count(tenantID string) int {
 	return r.calls[tenantID]
 }
 
-// localGitTransport serves "https://" remote URLs from on-disk repositories through
-// go-git's file transport, which runs the real git upload-pack binary. Tenant
-// metadata's config_source_url must satisfy pkg/config's https-only SSRF guard
-// (validateSourceURL), so the remote has to be addressed by a real "https://" URL;
-// this transport maps each such URL to a local repository without any network or TLS
-// listener. The real upload-pack is used (not go-git's in-process server) because the
-// controller's git config store makes shallow (depth 1) clones and pulls, which the
-// in-process server does not support.
-type localGitTransport struct {
-	dirs map[string]string // https URL -> local repository directory
-}
-
-func (l localGitTransport) localEndpoint(ep *transport.Endpoint) (*transport.Endpoint, error) {
-	dir, ok := l.dirs[ep.String()]
-	if !ok {
-		return nil, transport.ErrRepositoryNotFound
-	}
-	return transport.NewEndpoint(dir)
-}
-
-func (l localGitTransport) NewUploadPackSession(ep *transport.Endpoint, _ transport.AuthMethod) (transport.UploadPackSession, error) {
-	local, err := l.localEndpoint(ep)
-	if err != nil {
-		return nil, err
-	}
-	return gitfile.DefaultClient.NewUploadPackSession(local, nil)
-}
-
-func (l localGitTransport) NewReceivePackSession(ep *transport.Endpoint, _ transport.AuthMethod) (transport.ReceivePackSession, error) {
-	local, err := l.localEndpoint(ep)
-	if err != nil {
-		return nil, err
-	}
-	return gitfile.DefaultClient.NewReceivePackSession(local, nil)
-}
-
-// installLocalGitTransport replaces go-git's "https" protocol handler with a
-// localGitTransport over dirs for the duration of the test. t.Cleanup restores the
-// original handler. go-git's protocol table is a plain global map, so while it is
-// installed no other test may clone or fetch over https: the test that uses this
-// runs in parallel only with tests that do no git transport at all.
-func installLocalGitTransport(t *testing.T, dirs map[string]string) {
-	t.Helper()
-	original := gitclient.Protocols["https"]
-	gitclient.InstallProtocol("https", localGitTransport{dirs: dirs})
-	t.Cleanup(func() {
-		gitclient.InstallProtocol("https", original)
-	})
-}
-
 // newSeededRepo creates an on-disk repository (under t.TempDir) containing one
-// commit and returns its directory, to register with installLocalGitTransport,
+// commit and returns its directory, to register with testutil.InstallLocalGitHTTPS,
 // together with a *gogit.Repository handle the test uses to commit further
 // changes. The system under test reads the remote through a separate git
 // upload-pack process, so the two share only the files on disk.
@@ -209,7 +157,7 @@ func newSeededRepo(t *testing.T, path string, content []byte) (string, *gogit.Re
 }
 
 // pushCommit adds a second commit to repo's worktree — equivalent to a
-// remote receiving a push, since repo and the localGitTransport entry the
+// remote receiving a push, since repo and the testutil.InstallLocalGitHTTPS entry the
 // system-under-test clones/pulls from are the same on-disk directory.
 func pushCommit(t *testing.T, repo *gogit.Repository, path string, content []byte) {
 	t.Helper()
@@ -298,13 +246,17 @@ func gitSourceMetadata(url string) map[string]string {
 // REQUIRED containment test, exercised in the same single tick window so only one
 // test pays the 1-minute floor).
 func TestWiredSyncService_PullsAndCascadesWithinRootOnly(t *testing.T) {
-	t.Parallel() // waits about a minute on the production poll floor; overlap that wait with the other parallel tests
+	// Waits about a minute on the production poll floor; overlap that wait with the
+	// other parallel tests. testutil.InstallLocalGitHTTPS swaps a process-global map, so
+	// this is safe only while no other parallel test in this package installs it or
+	// clones or fetches over https.
+	t.Parallel()
 	inRootDir, inRootRepo := newSeededRepo(t, "app.yaml", []byte("version: 1\n"))
 	outOfRootDir, outOfRootRepo := newSeededRepo(t, "app.yaml", []byte("other: 1\n"))
 
 	const inRootURL = "https://configsync-wiring-test.cfgms.local/in-root-repo"
 	const outOfRootURL = "https://configsync-wiring-test.cfgms.local/out-of-root-repo"
-	installLocalGitTransport(t, map[string]string{
+	testutil.InstallLocalGitHTTPS(t, map[string]string{
 		inRootURL:    inRootDir,
 		outOfRootURL: outOfRootDir,
 	})
@@ -413,7 +365,7 @@ func TestSyncService_RegisterRejectsCrossRootTenant(t *testing.T) {
 func TestSyncService_LifecycleTiedToContextCancellation(t *testing.T) {
 	repoDir, _ := newSeededRepo(t, "app.yaml", []byte("version: 1\n"))
 	const url = "https://configsync-wiring-test.cfgms.local/lifecycle-repo"
-	installLocalGitTransport(t, map[string]string{url: repoDir})
+	testutil.InstallLocalGitHTTPS(t, map[string]string{url: repoDir})
 
 	storageManager := pkgtesting.SetupTestStorage(t)
 	tenantStore := storageManager.GetTenantStore()

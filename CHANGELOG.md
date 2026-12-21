@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The scheme, host and port of an outbound step's URL are written literally in the workflow
+  (Epic #6900). For every `http`, `webhook` and `notify` step of every run, whether run now,
+  schedule, event or automation grant, no input, variable, trigger payload or earlier step output
+  can set them; the path, query, body and headers may still use `{{ }}` templates. Creating or
+  updating a workflow that builds them from a template is refused with `400` naming the rule,
+  `POST /api/v1/workflows/validate` and `/parse-yaml` report it as an issue, a stored version with
+  such a step cannot be published (`OUTBOUND_DESTINATION_NOT_LITERAL`), and the engine refuses the
+  step at run time when its raw URL has no literal origin or the rendered URL goes to another
+  origin. A notify step of a grant-started run now follows same-origin redirects like every other
+  run; cross-origin redirects are refused for all runs. A failed `http` or `webhook` request now
+  reports the scheme and host of its URL and a short fixed reason, as a failed notify already did,
+  and a webhook step logs only the scheme and host of its destination. The `cirunner-provision`
+  example names its controller host literally. Upgrading: a stored workflow version whose outbound
+  step templates its host, and any schedule or trigger pinned to it, fails that step at run time
+  and cannot be published; save a version that writes the host literally.
+
 - A trigger's fire history is durable and lists every fire (Epic #6900).
   `GET /api/v1/triggers/{id}/executions` and `cfg workflow trigger executions <id>` list the
   trigger's 50 most recent fires from the controller's stored trigger record, newest first:
@@ -141,18 +157,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `workflow.run.finished` is audited under the run tenant when a run that carries a run record
   (manual, fan-out or automation-grant run) reaches a terminal state: the final status, execution
   ID, who started it and the fan-out ID when set (Issue #6490).
-- A tenant can register the notify channels it owns (`POST`, `GET` and `DELETE
-  /api/v1/automation/notify-channels`; `cfg automation notify-channel add|list|remove`;
-  permissions `notify-channel:create` with a presence tap, `notify-channel:delete` and
-  `notify-channel:read`). A notify step of a grant-started workflow run is now delivered to a
-  channel registered in the run tenant and refused for every other destination; before, every
-  such step was refused. The registry stores a hash and the scheme and host of a channel URL and returns neither the
-  URL nor the hash; the workflow that names a channel holds the URL as written. A restricted
-  run follows no redirect from a channel, and a failed notify delivery reports the scheme and
-  host only (Issue #6490).
-- The web console has a **Notify channels** screen (`/automation/notify-channels`, in the
-  navigation after Automation grants) to list, register and remove a tenant's notify channels. The
-  address is sent once and is not shown again (Issue #6490).
 - Each workflow version carries a permission list of existing permission ids, read with
   `GET /api/v1/workflows/{id}/versions/{version}/permissions` (`workflow:read`) and set with `PUT`
   on the same path (`workflow:write`, a person only, a presence tap), bound to the version's content.
@@ -358,6 +362,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A library script run started for a device whose queue already holds the same execution, not
+  yet sent, no longer stays `running` (Epic #7176). The new run's job for that device ends at
+  once as `cancelled` with result code `deduplicated` ("not run: the same script run was already
+  queued for this device"), and the run ends by the normal rules. A run whose jobs are all
+  cancelled now ends `cancelled` instead of `completed`. `cfg steward run-result` shows that
+  text, and names the code in plain words for a job that carries no detail.
+
 - A steward that has no configuration assigned yet no longer logs `Failed to retrieve
   configuration` at ERROR on every start and reconnect (Issue #7034). The controller answers
   its config sync with the gRPC code `NotFound`, and the steward logs at Info that no
@@ -373,6 +384,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `variables`, schedule and webhook back whole (time zone, authentication, allowed IPs,
   methods, payload validation, rate limit and `enabled` as stored) with only the edited cron
   expression or path; before, it sent only the expression or path and lost the rest.
+
+### Removed
+
+- The tenant notify channel registry is removed (Epic #6900): `POST`, `GET` and `DELETE
+  /api/v1/automation/notify-channels`, the permissions `notify-channel:create`, `notify-channel:delete`
+  and `notify-channel:read`, `cfg automation notify-channel add|list|remove` and the **Notify
+  channels** screen in the web console. Nothing at run time read the registry. Where a step may
+  send is decided by the workflow itself: its version's declared list must hold the act and the
+  URL's scheme, host and port must be written literally. Entries already stored under the
+  `notify-channels` config namespace are no longer read. A custom role or API key that still names
+  a `notify-channel:*` permission carries an unknown permission id: remove it from the role or key.
 
 ## [0.10.6] - Unreleased
 

@@ -26,7 +26,8 @@ func escalationCaller(tenantID string, perms ...string) *Principal {
 }
 
 // rootEscalationCaller is a root-scope principal that is not implicit admin: it holds
-// exactly perms.
+// exactly perms, and not the passkey ceremony permissions, which a permission list never
+// grants.
 func rootEscalationCaller(perms ...string) *Principal {
 	return &Principal{ID: "root-limited", Assurance: session.AssuranceStrong, GlobalScope: true, RootScoped: true, Permissions: perms}
 }
@@ -212,23 +213,39 @@ func TestAccounts_PutEnrollmentRequest_RootAgentAccountChecksRootAgentSet(t *tes
 	require.True(t, rootAgentSession(before))
 	text, parsed := ekRequestIn(t, aaguidRPID, "root-agent-x", ekRootScope)
 
-	missing := rootEscalationCaller(append([]string{"account:update"}, rootAgentWant[1:]...)...)
+	var withoutAccountCreate []string
+	for _, p := range rootAgentWant {
+		if p != "account:create" {
+			withoutAccountCreate = append(withoutAccountCreate, p)
+		}
+	}
+	missing := rootEscalationCaller(append([]string{"account:update"}, withoutAccountCreate...)...)
 	rec := putAccount(t, server, missing, "root-agent-x", AccountUpdateRequest{EnrollmentRequest: text})
 	requireEscalationRefused(t, server, rec, "root-agent-x", before)
-	assert.Contains(t, rec.Body.String(), "Cannot grant a permission you do not hold: "+rootAgentWant[0])
+	assert.Contains(t, rec.Body.String(), "Cannot grant a permission you do not hold: account:create")
 
-	whole := rootEscalationCaller(append([]string{"account:update"}, rootAgentWant...)...)
-	rec = putAccount(t, server, whole, "root-agent-x", AccountUpdateRequest{EnrollmentRequest: text})
+	// A ceremony permission written into a permission list is not held (Epic #6576): a
+	// caller that lists the whole root-agent set still lacks the ceremonies.
+	listed := rootEscalationCaller(append([]string{"account:update"}, rootAgentWant...)...)
+	rec = putAccount(t, server, listed, "root-agent-x", AccountUpdateRequest{EnrollmentRequest: text})
+	requireEscalationRefused(t, server, rec, "root-agent-x", before)
+	assert.Contains(t, rec.Body.String(), "Cannot grant a permission you do not hold: webauthn:assert-presence\"",
+		"the sorted root-agent set meets webauthn:assert-presence before webauthn:elevate")
+
+	// The ceremonies are held only by a passkey account outside the root tenant, which
+	// cannot reach a root-scope account, and by implicit admins: so only an implicit admin
+	// holds the whole root-agent set and approves the key.
+	rec = putAccount(t, server, testAdminPrincipal(), "root-agent-x", AccountUpdateRequest{EnrollmentRequest: text})
 	require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
 	stored := ekStored(t, server, "root-agent-x")
 	require.NotNil(t, stored.ApprovedKey)
 	assert.Equal(t, parsed.Fingerprint, stored.ApprovedKey.Fingerprint)
 
-	// A reset clears the flag, so the account would sign in as implicit admin: the
-	// caller that holds the root-agent set is not enough for it.
+	// A reset clears the flag, so the account would sign in as implicit admin: a caller
+	// that is not implicit admin is refused whatever it lists.
 	next, _ := ekRequestIn(t, aaguidRPID, "root-agent-x", ekRootScope)
 	before = ekStored(t, server, "root-agent-x")
-	rec = putAccount(t, server, whole, "root-agent-x", AccountUpdateRequest{ResetCredentials: true, EnrollmentRequest: next})
+	rec = putAccount(t, server, listed, "root-agent-x", AccountUpdateRequest{ResetCredentials: true, EnrollmentRequest: next})
 	requireEscalationRefused(t, server, rec, "root-agent-x", before)
 	assert.Contains(t, rec.Body.String(), "broader than your own")
 }

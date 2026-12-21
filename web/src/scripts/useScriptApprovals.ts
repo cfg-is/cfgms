@@ -65,7 +65,8 @@ export interface PendingScriptChange {
   diff_unavailable: string
 }
 
-export type ActionResult = { ok: true } | { ok: false; error: string }
+/** note is set when the approval was recorded but the script will not yet run under an automation grant. */
+export type ActionResult = { ok: true; note?: string } | { ok: false; error: string }
 
 // ── Parse helpers ─────────────────────────────────────────────────────────────
 
@@ -198,6 +199,17 @@ function thrownMessage(cause: unknown): string {
 
 // ── Mutations ─────────────────────────────────────────────────────────────────
 
+/** The note of an approval answer, or undefined when it carries none or is not readable. */
+async function approvalNote(response: Response): Promise<string | undefined> {
+  try {
+    const body = record(unwrapEnvelope<unknown>(await response.json()))
+    const note = body === null ? '' : str(body.note)
+    return note === '' ? undefined : note
+  } catch {
+    return undefined
+  }
+}
+
 /**
  * POST /api/v1/automation/approvals/scripts. approval_hash and content_hash are
  * the server record's own values; they are sent back unchanged so the controller
@@ -217,7 +229,7 @@ export async function approveScriptVersion(
         content_hash: entry.content_hash,
       }),
     })
-    if (response.ok) return { ok: true }
+    if (response.ok) return { ok: true, note: await approvalNote(response) }
     return { ok: false, error: await refusal(response, 'Approval failed', 'nothing was approved') }
   } catch (cause: unknown) {
     return { ok: false, error: thrownMessage(cause) }

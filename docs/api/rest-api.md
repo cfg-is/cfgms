@@ -80,8 +80,8 @@ Bulk approvals (approve-all, approve-by-CIDR) skip registrations the caller may 
 
 **Identity and credential reads.** A client tenant's accounts, certificates, tokens, sessions, roles and cases are that tenant's business data. A root caller subject to the boundary reads them per owning tenant:
 
-- **Lists** (`GET /api/v1/accounts`, `/certificates`, `/sessions`, `/credential-requests`, `/credential-requests/orphaned`, `/registration/tokens`, `/registration/pending`, `/api-keys`, `/cases`, `/rbac/roles`; `/roles` and `/registration/ip-trust` take an explicit `tenant` and answer the challenge for a client tenant) return only records owned by the root tenant plus tenants covered by an active crossing. Root-scope operator accounts belong to the root tenant. Records of other tenants are omitted silently.
-- **By-ID reads** (`GET /api/v1/accounts/{username}` and its `/certs`, `/webauthn/credentials` and `/set-up` sub-routes, `/certificates/{serial}`, `/registration/tokens/{token}`, `/api-keys/{id}`, `/cases/{id}`, `/rbac/roles/{id}`, `/roles/{name}`, `/rbac/subjects/{id}/roles`) of a client tenant's record return `401` with the tenant-crossing challenge. An unknown ID is still `404`.
+- **Lists** (`GET /api/v1/accounts`, `/deleted-accounts`, `/certificates`, `/sessions`, `/credential-requests`, `/credential-requests/orphaned`, `/registration/tokens`, `/registration/pending`, `/api-keys`, `/cases`, `/rbac/roles`; `/roles` and `/registration/ip-trust` take an explicit `tenant` and answer the challenge for a client tenant) return only records owned by the root tenant plus tenants covered by an active crossing. Root-scope operator accounts belong to the root tenant. Records of other tenants are omitted silently.
+- **By-ID reads** (`GET /api/v1/accounts/{username}` and its `/certs`, `/webauthn/credentials` and `/set-up` sub-routes, `/deleted-accounts/{id}/set-up`, `/certificates/{serial}`, `/registration/tokens/{token}`, `/api-keys/{id}`, `/cases/{id}`, `/rbac/roles/{id}`, `/roles/{name}`, `/rbac/subjects/{id}/roles`) of a client tenant's record return `401` with the tenant-crossing challenge. An unknown ID is still `404`.
 - A root operator still reads their own account, passkeys, sessions and API keys, root-tenant records, and system roles (which belong to no tenant) with no crossing.
 - `GET /api/v1/certificates/revocation-manifest` stays available to an unrestricted root caller without a crossing. It is a signed, fleet-wide platform trust artifact that lists revoked serials with no tenant attribution, not tenant business data; tenant-scoped callers still receive `403`.
 
@@ -488,6 +488,10 @@ the steward's document. The stored document is read and
 written in one atomic update. `DELETE /api/v1/stewards/{id}/config` is refused
 the same way while the document declares a launcher (halt the launcher rollout
 first), and `POST /api/v1/roles` refuses a fragment that sets either field.
+The effective declaration is read only from the steward's and its tenants'
+documents in the controller's config store, which the launcher rollout routes
+write; values in git-sourced documents, cluster-policies documents and role
+fragments are ignored.
 
 #### GET /api/v1/stewards/{id}/config/effective
 
@@ -727,7 +731,7 @@ Publishes a version; the script id is the path `{id}`. When `metadata.id` is pre
 
 **Publishing approves nothing.** Whether a published version may run under an automation grant is decided as before by the content-approval evaluator and the library mode (`signed`, `approve` or `comment`); see [Automation Grants and Approvals](#automation-grants-and-approvals). Pre-approval is a separate action. The response carries `approval_hash`, the hash a later approval names. In `comment` library mode a version whose content carries the pre-approval header declaration is pre-approved by the declaration alone, so publishing it makes it runnable under a grant ([residual risk (c)](../security/automation-grants.md#c-comment-mode-makes-repository-write-access-equal-to-system-execution-through-automation)).
 
-**Publishing records the publisher.** A publish by a person (an account-bound session; an admin certificate has no account) also writes a publication record naming the person, the tenant, the script id, the version and its approval hash, after the `script.publish` event and the version store; an identical re-publish (`200`, `"created": false`) writes it again and names the latest publisher. The record is what lets a person [run the version now](#run-now-of-a-library-script) while the publisher's account exists and until what the publisher set up is revoked; the publisher being disabled or no longer holding `script:publish` does not stop it. If the record cannot be written the response is `500` `PUBLISH_INCOMPLETE` and the version, which is stored, does not run now until it is published again. Without the store that keeps the record the routes answer `503` `SERVICE_UNAVAILABLE` and nothing is stored. Only the controller writes the record; git sync never does, so a version received by sync does not run now until a person publishes or approves it with a tap.
+**Publishing records the publisher.** A publish by a person (an account-bound session; an admin certificate has no account) also writes a publication record naming the person, the tenant, the script id, the version and its approval hash, after the `script.publish` event and the version store; an identical re-publish (`200`, `"created": false`) writes it again and names the latest publisher. The record is what lets a person [run the version now](#run-now-of-a-library-script) while the publisher's account exists, or the controller holds the deleted-account record of a deleted publisher, and until what the publisher set up is revoked (a person deleted with no such record leaves nothing that stands); the publisher being disabled or no longer holding `script:publish` does not stop it. If the record cannot be written the response is `500` `PUBLISH_INCOMPLETE` and the version, which is stored, does not run now until it is published again. Without the store that keeps the record the routes answer `503` `SERVICE_UNAVAILABLE` and nothing is stored. Only the controller writes the record; git sync never does, so a version received by sync does not run now until a person publishes or approves it with a tap.
 
 **Audit.** A new version stores the high-severity audit event `script.publish` (result `success`, details `id`, `version`, `content_hash`, `signed`, `actor`) in the audit store before anything is stored. If the event cannot be stored the response is `500` `AUDIT_UNAVAILABLE` and nothing is stored. A follow-up `script.publish` event, written after that first event, always carries the detail `outcome`:
 
@@ -759,6 +763,17 @@ Each script version carries a permission list: existing permission ids from the 
 The effective list of a version is the person-set items, when a record exists and is bound to the version's current approval hash, together with the script basic set. Otherwise it is the basic set alone and the state is `received`: the version came from git sync, share-down or import, was never edited, or changed after its list was set. The basic set holds no API permission today, because running a script on the endpoint needs none. The record is stored per version in the owner tenant's config store; only the `PUT` route writes it. Library sync, share-down and import never do, and a git sync binding may not name the `content-permissions-` namespaces. A stored entry the route did not write (another source, or a key that is not exactly the version's) is not a person-set list: the version reads as `received` and the controller logs a warning. A record the route wrote that cannot be decoded fails closed: `GET` answers `500` `INTERNAL_ERROR`, a person's run of that version is refused, and a queued run of it ends `not_delivered` when it is dispatched.
 
 **Required permission:** `script:admin` at strong assurance, on both routes.
+
+#### GET /api/v1/scripts and GET /api/v1/scripts/{id}
+
+Read the caller's tenant script library: the list, and one script. Both resolve the library of the tenant the caller acts in and nothing else; another tenant's library is never visible, and a script of it answers `404`.
+
+**Required permission:** `script:admin` or `workflow:execute`, at strong assurance, no tap. Neither permission answers `403` `INSUFFICIENT_PERMISSIONS`.
+
+- A caller with `script:admin` gets the library entry as before: the script metadata (and, for one script, its content, hash and signature).
+- A caller that holds `workflow:execute` and not `script:admin` gets the **run-pick view**, only what a person needs to pick a script and fill in a run now: `run_pick` (always `true`), `id`, `name`, `description`, `shell`, `version` (the current version) and `parameters`, each with `name`, `type`, `required`, `description` and `allowed_values`. It carries no script content, no hash or signature, no author, tags, platform or timestamps, no parameter default or DNA binding, no privilege setting and no permission list of a version. Whether a version runs now is the answer of [`GET .../run-workflow`](#get-apiv1scriptsidversionsversionrun-workflow), which a version that no person published with a tap answers `unpublished`.
+
+Every write under `/api/v1/scripts` stays `script:admin` (or `script:publish` to publish).
 
 #### GET /api/v1/scripts/{id}/versions/{version}/permissions
 
@@ -920,19 +935,19 @@ Running a library script now is one act with one tap: [`POST /api/v1/workflows/s
 
 The one-step workflow is never saved or published: the controller builds it from the script version each time it resolves `script-run-<id>`, reading the script from the run tenant's library or, for an inherited script, from the ancestor library that holds it. That library is found as a workflow name's holder is ([name resolution](#workflow-engine)): every tenant of the run tenant's library chain whose own library holds `<id>` is a holder, and `?origin=<tenant>` names the one meant. Without `origin`, more than one holder answers `409` `WORKFLOW_NAME_AMBIGUOUS` with the holders, nearest first, and so does, in a targeted request (`?tenant=`), a single holder that is the target or a tenant between the target and the caller; the controller never picks one silently. The one-step workflow's content hash binds the holder tenant and the script content: its step carries the script version's approval hash (`script_approval_hash`), so the hash changes when another library comes to hold the id or the content changes. It runs only while a person published the script version with a tap: a person published it (`POST /api/v1/scripts` or `POST /api/v1/scripts/{id}/versions`, `script:publish` with a tap) or approved that version with a tap (`POST /api/v1/automation/approvals/scripts`, see [Automation Grants and Approvals](#automation-grants-and-approvals)), and that person's account still exists. That person being disabled or no longer holding the permission does not stop it; a revocation of what the person set up does, for a publish or approval made before it or within about a minute after it, and the same person publishing the version again after that makes it runnable again. Both are bound to the version's approval hash: a version changed under the same id and version does not run. A version that reached the library another way, such as by git sync, does not run now until a person publishes or approves it with a tap. Every start checks this again.
 
-1. Optionally read the state with `GET /api/v1/scripts/{id}/versions/{version}/run-workflow`.
+1. Optionally read the library with `GET /api/v1/scripts` to pick the script and the state with `GET /api/v1/scripts/{id}/versions/{version}/run-workflow`; both take `workflow:execute` ([the library reads](#get-apiv1scripts-and-get-apiv1scriptsid)).
 2. Run it with `POST /api/v1/workflows/script-run-<id>/execute` (a tap). `version` is required and is the exact script version; it need not be the latest. Send the `content_hash` the read answered, so the run starts only on the content that was shown (`409` `CONTENT_HASH_MISMATCH` otherwise).
-3. Poll `GET /api/v1/workflows/script-run-<id>/executions/{exec_id}` until its `variables.run_id` is set (the step's output `run_id` carries it too), then read the run with [`GET /api/v1/runs/{run_id}`](#get-apiv1runsrun_id-and-get-apiv1runsrun_idjobs) and its jobs, and cancel it with `DELETE /api/v1/runs/{run_id}`.
+3. Poll `GET /api/v1/workflows/script-run-<id>/executions/{exec_id}` (`workflow:read`) until its `variables.run_id` is set (the step's output `run_id` carries it too). A caller that holds `workflow:execute` and not `workflow:read` has started the run but gets `403` on this read: it learns the execution id from the execute answer and follows the run when it holds `workflow:read`. Then read the run with [`GET /api/v1/runs/{run_id}`](#get-apiv1runsrun_id-and-get-apiv1runsrun_idjobs) and its jobs, and cancel it with `DELETE /api/v1/runs/{run_id}`.
 
 **Execute answers for `script-run-<id>`.** `400` `INVALID_VERSION` when `version` is missing or not one exact version; `404` `VERSION_NOT_FOUND` when the run tenant's library chain holds no such script version; `422` `SCRIPT_NOT_RUNNABLE` when a parameter name cannot name a run input; `409` `VERSION_NOT_PUBLISHED` when no person published or approved that version with a tap (also when the engine finds it so at start); `409` `WORKFLOW_NAME_AMBIGUOUS` with `holders` when more than one library holds the script (name one with `?origin=`); `409` `CONTENT_HASH_MISMATCH` when the request's `content_hash` is not the hash the script version builds now; `503` when it cannot be decided. Nothing starts on a refusal.
 
-**On a schedule or on an event.** (No inbound route delivers events to an event trigger yet; only a schedule fires on its own.) A [trigger](#workflow-triggers) of `script-run-<id>` pinning the script version, with the run inputs as its `variables` (`{"targets": "...", "param_<name>": "..."}`), runs the script version at each fire with exactly those inputs; set-up resolves the script from the trigger's tenant without `origin` (a grant-authority trigger's approval for automation is checked against the library that holds it) and refuses a version no person published with a tap (`403` `version_not_published`), a script more than one library holds (`version_not_found`) and inputs the version does not take (`400` `inputs_invalid`). A fire is refused when the script no longer resolves to one library (`version_not_found`), and when the content it builds now (its holder tenant or its content) is not the pinned content or no person's tapped publish holds (`version_not_verified`). No event datum sets a run input or the tenant. `cfg workflow trigger create --script` and Schedule / On event in the web script run panel set one up (see [On a schedule or on an event](../administration/workflows.md#on-a-schedule-or-on-an-event)).
+**On a schedule or on an event.** (No inbound route delivers events to an event trigger yet; only a schedule fires on its own.) A [trigger](#workflow-triggers) of `script-run-<id>` pinning the script version, with the run inputs as its `variables` (`{"targets": "...", "param_<name>": "..."}`), runs the script version at each fire with exactly those inputs; set-up resolves the script from the trigger's tenant without `origin` and refuses a version no person published with a tap (`403` `version_not_published`), a script more than one library holds (`version_not_found`) and inputs the version does not take (`400` `inputs_invalid`). A fire is refused when the script no longer resolves to one library (`version_not_found`), and when the content it builds now (its holder tenant or its content) is not the pinned content or no person's tapped publish holds (`version_not_verified`). A trigger bound to an automation grant needs the script version approved for automation as well (the header line `cfgms-preapproved: automation` and the owner library's mode, as for any script run under a grant, with the library that holds the script as the owner); the built-in workflow needs no separate publish. Set-up evaluates the approval in the trigger's tenant; each fire evaluates it again in every target tenant. Set-up refuses a version that is not approved with `400` `version_not_approved`. Its message names the reason only when that reason is safe to show and tells the caller what to do: a missing header (the message names the exact line to add, in the script's comment syntax, for example `# cfgms-preapproved: automation` or `REM cfgms-preapproved: automation`) or `no approval exists for this exact version and content`; every other reason (an invalid header, a signature that does not verify, and so on) is the generic `the pinned workflow version is not approved for automation`. The fire is refused with `version_not_approved` when the approval is lost (for example its approval record is revoked), and with `version_not_verified` when no person's tapped publish holds. A grant fire runs the built-in workflow as a restricted grant run, not as a run now: its script step asks the approver about the script version in the target tenant again and queues one command per device, guarded by the grant run and pinned to the script version; it creates no script run (no run record or job records under `/api/v1/runs`) and sets no `run_id`, and the step's output (`run_result`: `queued`, `results` per device, `execution_id`) is read from the execution. The step runs only the content the trigger pinned: its `script_approval_hash` must equal the approval hash of the version the approver approves, so a nearer library in the target tenant's chain holding the same id and version does not run in its place (the step fails, `the approved content differs from the content this workflow pins`, with nothing queued). The step's error names the reason a script version is pending or not approved under the same rule as set-up. Each queued command's relay scope is the script version's permission list plus the script basic set, decided at each dispatch: the command pins the built-in workflow of the library that holds the script as its workflow version, which adds nothing to the script version. No event datum sets a run input or the tenant. `cfg workflow trigger create --script` and Schedule / On event in the web script run panel set one up (see [On a schedule or on an event](../administration/workflows.md#on-a-schedule-or-on-an-event)).
 
 The step reads `targets` and the `param_<name>` values only from the run inputs admitted at start (a snapshot the execution keeps, also across an approval resume), never from the run's variables, which a step before it could set. A script step may read only inputs the workflow declares: a save (`POST`/`PUT /api/v1/workflows`) or start of a workflow whose script step names anything else in `target_input` or `parameter_inputs` is refused with `400` and `fields`.
 
 The name prefix `script-run-` is reserved: `POST` and `PUT /api/v1/workflows` and the publish ceremony refuse any workflow under it, whatever its content, with `409` `SCRIPT_RUN_WORKFLOW_RESERVED`, and a stored `script-run-` version (for example one received by sync) is never read: `GET /api/v1/workflows/{id}` and the version permission routes answer `404` for it, fan-out and share refuse the name with `409` `SCRIPT_RUN_WORKFLOW_RESERVED`, and a `workflow`, composite or error-workflow step that names a `script-run-` workflow fails. `run_id` is reserved too: `POST /api/v1/workflows/{id}/execute` refuses, for every workflow, an input or variable named `run_id` with `400` and `fields`, and no input may be declared with that name, so the execution's `run_id` is always the one its run step set. Only a run step sets it.
 
-The step creates one run record and one job per targeted device. Every queued command is pinned to the script version and to the one-step workflow version; the relay scope of a run now is the script version list ∪ the script basic set (no workflow list is involved), decided at each dispatch. A person's run now of a script's `script-run-<id>` workflow is operator-origin (a locked-down steward accepts its command, without a controller-resolved environment and with no API answers); a schedule, event, grant, API key or any other workflow run is not. Parameters with no input value are filled per device: the admin DNA binding, then the parameter's `dna_path`, then its default. A supplied value wins over all three, an empty string included: send no `param_<name>` to let a DNA binding fill it.
+A run now, and a trigger fire under its owner's authority, creates one run record and one job per targeted device; a grant-bound fire creates neither (see above). Every queued command is pinned to the script version and to the one-step workflow version; the relay scope is the script version list ∪ the script basic set (no workflow list is involved), decided at each dispatch. A person's run now of a script's `script-run-<id>` workflow is operator-origin (a locked-down steward accepts its command, without a controller-resolved environment and with no API answers); a schedule, event, grant, API key or any other workflow run is not. Parameters with no input value are filled per device: the admin DNA binding, then the parameter's `dna_path`, then its default. A supplied value wins over all three, an empty string included: send no `param_<name>` to let a DNA binding fill it.
 
 **Refusals.** A `param_<name>` input the script version does not declare, and a `targets` or parameter value that is not a literal string (it holds `{{` or `${`), refuse the start with `400` and `fields`; nothing starts. A `targets` selector that names a tenant (`<tenant>/...`), does not parse, matches no device of the run tenant, or names with `id:` a device the run tenant's matches do not hold (a device of another tenant, or an unknown one) fails the execution before anything is created or queued; a device of another tenant is never targeted.
 
@@ -940,7 +955,7 @@ The step creates one run record and one job per targeted device. Every queued co
 
 #### GET /api/v1/scripts/{id}/versions/{version}/run-workflow
 
-**Required permission:** `workflow:read` and `script:admin` (the permission of the script library reads, `GET /api/v1/scripts/{id}`), each at its own assurance; no tap. The tenant is resolved as on the workflow read routes (`?tenant=` for a tenant-scoped caller's descendant, the ADR-025 crossing for a root caller). The script version is read from that tenant's library chain (an inherited script included), from the library found as for execute (`?origin=` names it; see [Run now of a library script](#run-now-of-a-library-script)).
+**Required permission:** `workflow:execute` and nothing else (it tells what the execute tells), at its assurance; no tap. The tenant is resolved as on the workflow read routes (`?tenant=` for a tenant-scoped caller's descendant, the ADR-025 crossing for a root caller). The script version is read from that tenant's library chain (an inherited script included), from the library found as for execute (`?origin=` names it; see [Run now of a library script](#run-now-of-a-library-script)).
 
 `200 OK`:
 
@@ -955,7 +970,7 @@ The step creates one run record and one job per targeted device. Every queued co
 }
 ```
 
-`state` is `published` when the script version runs now (a person published or approved it with a tap, that person's account still exists and what they set up has not been revoked since; a later change to their access does not stop it) and `unpublished` otherwise. `content_hash` binds the holder tenant and the script content; send it with the execute request. Nothing is saved or published by this route, and there is no other route under this path.
+`state` is `published` when the script version runs now (a person published or approved it with a tap, that person's account exists or, once deleted, the controller holds their deleted-account record, and what they set up has not been revoked since; a later change to their access does not stop it) and `unpublished` otherwise. `content_hash` binds the holder tenant and the script content; send it with the execute request. Nothing is saved or published by this route, and there is no other route under this path.
 
 | Status | Code | Meaning |
 |--------|------|---------|
@@ -1255,9 +1270,10 @@ request queues nothing. A queued action that is not delivered within 2 minutes e
 /api/v1/runs/{run_id}/jobs` returns each job's `status` and, for an action, `result_code`:
 `ok`, `self_protect`, `process_changed`, `unsupported`, `not_found`, `permission_denied`,
 `failed`, `expired` or `no_result`. A script job carries a `result_code` only when the
-controller ended it: `rejected`, `not_delivered` or `refused`. `result_detail` carries the
-controller's text for an outcome it assigned itself: `expired, not run`, `sent, no result
-reported`, `refused: locked down`, `steward too old: it does not support this action`, or
+controller ended it: `rejected`, `not_delivered`, `refused` or `deduplicated`. `result_detail`
+carries the controller's text for an outcome it assigned itself: `expired, not run`, `sent, no
+result reported`, `refused: locked down`, `steward too old: it does not support this action`,
+`not run: the same script run was already queued for this device`, or
 `rejected by steward: <reason>`, which names the steward's refusal code. The steward's raw error
 text is never returned. A `self_protect` refusal is visible only as the job `result_code`;
 there is no synchronous 409.
@@ -1275,6 +1291,15 @@ damaged, or a permission list its relay scope is read from is damaged) ends `fai
 `not_delivered`, which only the controller assigns and a steward cannot report; nothing was sent to
 the device. `stderr` carries the reason as text for people to read. The retry of an idempotent run
 that cannot be delivered ends `failed` without that code, because an earlier attempt ran.
+
+A library script job whose device already has the same execution queued and not yet sent (same
+script, device, parameters and pinned version) ends `cancelled` as soon as its run starts, with
+`result_code` `deduplicated` and `result_detail`
+`not run: the same script run was already queued for this device`. Only the controller assigns
+`deduplicated`; a steward cannot report it. Nothing is queued for that job: the queue keeps the
+earlier run's entry, and the job does not follow that entry's result. A run whose jobs are all
+`cancelled` ends `cancelled`, with 0 completed and 0 failed jobs; any other finished run ends `failed`
+when a job failed, expired or reported no result, and `completed` otherwise.
 
 A job whose run's origin was revoked while its command waited in the queue (the person or API key
 that started the run is disabled, deleted or no longer holds `steward:execute-scripts` in the run
@@ -1753,9 +1778,10 @@ request
 
 **Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
 `permission="rbac:create-role"` in the challenge. The root agent account does not hold
-`rbac:create-role`, so only a root-scope account with a passkey completes this request.
-A tenant-scoped account, a person or an agent, is refused on the presence routes with
-`403 INSUFFICIENT_PERMISSIONS`, and an API key on this route.
+`rbac:create-role`. Any other account with a passkey that holds it completes this request,
+tenant-scoped accounts included, for a target in its own tenant or a tenant below it. The tap adds no
+permission: an account without `rbac:create-role` is refused with `403 INSUFFICIENT_PERMISSIONS`,
+and so is an API key on this route.
 
 **Tenant scope:** derived from the authenticated session. `tenant_id` may be omitted;
 when present it must equal the session tenant, otherwise the request is rejected with
@@ -1852,9 +1878,10 @@ request
 
 **Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
 `permission="api-key:create"` in the challenge. The root agent account does not hold
-`api-key:create`, so only a root-scope account with a passkey completes this request.
-A tenant-scoped account, a person or an agent, is refused on the presence routes with
-`403 INSUFFICIENT_PERMISSIONS`, and an API key on this route.
+`api-key:create`. Any other account with a passkey that holds it completes this request,
+tenant-scoped accounts included, for a target in its own tenant or a tenant below it. The tap adds no
+permission: an account without `api-key:create` is refused with `403 INSUFFICIENT_PERMISSIONS`,
+and so is an API key on this route.
 
 **Tenant scope:** the created key's `tenant_id` (explicit, or the caller's own
 tenant when omitted) must equal or descend from the caller's own tenant subtree —
@@ -1910,7 +1937,7 @@ callers may delete any key.
 | `cfg api-key create --name <name> --permission <permission>... [--expires <duration \| RFC 3339>] [--tenant <id>] [--store-credential <target>]` | `POST /api/v1/api-keys` | `api-key:create` |
 | `cfg api-key revoke <id>` | `DELETE /api/v1/api-keys/{id}` | `api-key:delete` |
 
-**Credentials.** `create` and `revoke` need a Strong credential: the admin mTLS bundle or a `--authenticator` passkey session. `create` also needs a presence check: with the admin bundle `cfg` prints a code and a confirmation URL and retries once you touch your key in the browser; with `--authenticator` no agent account completes it: a tenant-scoped agent account cannot give presence (see [Presence-protected actions](../administration/operator-credentials.md#presence-protected-actions)), and the root agent account does not hold `api-key:create`. A `cfg login` or `cfg connect` browser session is Basic: it can `list` and `get`, and the controller refuses `create` and `revoke` from it with a step-up challenge that `cfg` reports as an error.
+**Credentials.** `create` and `revoke` need a Strong credential: the admin mTLS bundle or a `--authenticator` passkey session. `create` also needs a presence check: with the admin bundle `cfg` prints a code and a confirmation URL and retries once you touch your key in the browser; with `--authenticator` the agent's own passkey answers it, so a tenant-scoped agent account that holds `api-key:create` completes it for a key in its own tenant (see [Presence-protected actions](../administration/operator-credentials.md#presence-protected-actions)); the root agent account does not hold `api-key:create`. A `cfg login` or `cfg connect` browser session is Basic: it can `list` and `get`, and the controller refuses `create` and `revoke` from it with a step-up challenge that `cfg` reports as an error.
 
 **Where the key goes.** `create` writes the key to stdout, alone on one line, and the id, name, tenant and expiry to stderr. With `--output json` stdout carries the create response, including `key`. The key is shown once.
 
@@ -3107,6 +3134,8 @@ with `permission="workflow:write"` in the challenge.
 
 A definition with a `script` step, at any depth, whose `config` sets `generate_api_key` or `api_key_ttl` is refused with `400 Bad Request` (`script step sets "<key>": a script run is never given an API key; ...`) and nothing is stored. The same keys in the config of a step of another type are not refused.
 
+A definition with an `http`, `webhook` or `notify` step, at any depth, whose `url` builds its scheme, host or port from a template (`https://{{ .host }}/x`, `{{ .base }}/x`) is refused with `400 Bad Request` (`step "<name>": the scheme, host and port of an outbound step's URL must be written literally in the workflow; ...`) and nothing is stored. The path, query and body may use templates. See [Outbound destinations](../architecture/workflow-engine.md#outbound-destinations).
+
 #### GET /api/v1/workflows/{id}
 
 Get the latest version of a workflow by name, resolved as described in [name resolution](#workflow-engine).
@@ -3154,7 +3183,7 @@ with `permission="workflow:write"` in the challenge.
 
 **Response:** `200 OK` — returns the updated `VersionedWorkflow` object.
 
-A definition whose `script` step sets `generate_api_key` or `api_key_ttl` is refused with `400 Bad Request` as on create, and the stored workflow is unchanged.
+A definition whose `script` step sets `generate_api_key` or `api_key_ttl`, or whose outbound step builds its scheme, host or port from a template, is refused with `400 Bad Request` as on create, and the stored workflow is unchanged.
 
 #### DELETE /api/v1/workflows/{id}
 
@@ -3209,7 +3238,7 @@ Make one published version of the caller's own workflow available to every desce
 
 - `404` `WORKFLOW_VERSION_NOT_FOUND` — the caller's tenant stores no such version of the workflow.
 - `409` `WORKFLOW_VERSION_NOT_PUBLISHED` — the version has no [Publication](#workflow-publication).
-- `409` `WORKFLOW_PUBLICATION_NOT_VERIFIED` — the Publication no longer verifies in the caller's tenant (the signer is disabled or no longer holds `workflow:publish` there, or the content changed).
+- `409` `WORKFLOW_PUBLICATION_NOT_VERIFIED` — the Publication no longer verifies in the caller's tenant (an administrator revoked what the signer set up, the signing passkey was removed or the credential policy no longer permits it, the signer was deleted and the controller holds no deleted-account record of them, or the version changed or moved tenant; the signer being disabled or losing `workflow:publish` does not stop it). See [Workflow publication](#workflow-publication).
 - `409` `WORKFLOW_NOT_SHAREABLE` — the version calls other workflows (a `workflow`, `error_workflow` or `composite` step, or a workflow-level error workflow, at any depth); a called workflow would resolve at the owner's latest version, so a shared workflow must not call other workflows. A run through a share record of such a version is refused with the same code, audited as a denied `workflow.run`, and nothing starts.
 - `409` `WORKFLOW_SHARE_UNAVAILABLE` — the caller's tenant is the root tenant. The root tenant is not a sharing ancestor, so nothing it shares would reach an MSP or a client.
 - `500` `AUDIT_ERROR` — the audit event could not be recorded; nothing changed.
@@ -3632,7 +3661,7 @@ Validate a workflow definition without saving or running it. The body has the sa
 
 **Response:** `200 OK`
 
-An approval step nested inside a parallel, loop, try, switch or conditional block is reported at its own path with "approval steps must be top-level". A `script` step that sets `generate_api_key` or `api_key_ttl`, which create and update refuse, is reported at path `steps` with the same message. A valid definition returns `{"valid": true, "issues": []}`. A body that is not valid JSON returns `400 Bad Request`.
+An approval step nested inside a parallel, loop, try, switch or conditional block is reported at its own path with "approval steps must be top-level". A `script` step that sets `generate_api_key` or `api_key_ttl`, which create and update refuse, is reported at path `steps` with the same message, and an `http`, `webhook` or `notify` step whose `url` does not write its scheme, host and port literally is reported at path `steps.<type>.url` with the step's name. A valid definition returns `{"valid": true, "issues": []}`. A body that is not valid JSON returns `400 Bad Request`.
 
 ### Parse and Render Workflow YAML
 
@@ -3944,8 +3973,8 @@ subtree) is dropped (`outside_grant_reach`), and the pinned version must be appr
 automation for each target (`version_not_approved`). Each target then gets its own grant
 run binding (event source `trigger`; a target whose binding the grant refuses, for example
 at its open-run cap, fails with `grant_run_refused`) and a grant-bound run (the version's permission list and the run bounds,
-pre-approved content; its permissions come from the pinned version's permission list), with a run record naming the trigger, authority
-`grant` and `grant_id`; the binding ends when the run finishes. `trigger.fire` for a grant
+pre-approved content; its permissions come from the pinned version's permission list, read in the tenant that owns the version: for `script-run-<id>`, the tenant whose library holds the script), with a run record naming the trigger, authority
+`grant`, `grant_id` and that owner tenant when it is not the target; the binding ends when the run finishes. `trigger.fire` for a grant
 fire is audited with the grant as the user and `grant_id` in the details.
 
 **Tenant scope (applies to every endpoint below):** every trigger operation is
@@ -4376,59 +4405,6 @@ Lists the grants inside the caller's tenant subtree: `{ "grants": [...], "count"
 
 Revokes a grant and ends its open runs: `{ "grant": {...}, "runs_ended": N }`. `404` `GRANT_NOT_FOUND` for an unknown grant or one outside the caller's subtree. A grant with no expiry has no `expires_at` field. The audit event `automation_grant.revoke` is written first; if it cannot be recorded the grant is left unchanged (`503` `AUDIT_UNAVAILABLE`). Repeating the request on a revoked grant keeps the original revocation record and ends any run still open.
 
-#### Notify channels
-
-The notify channels of a tenant are the destinations the tenant registered (see [Grant-bound workflow runs](../architecture/controller-operating-model.md#grant-bound-workflow-runs)). A channel is registered for exactly one tenant. Registered channels are stored and listed, but no run consults them today: whether a run may notify is decided by `workflow:notify` on its version's permission list, for every trigger alike, and a grant-bound run follows the same outbound rules as every other run. The registry keeps the name, the SHA-256 of the exact URL and the scheme and host. It does not store, log, audit or return the URL, and no response returns the hash either. The workflow definition that names a channel holds the URL exactly as written, and anyone who can read the workflow can read it. A grant-bound run follows no redirect from a notify destination, and a failed delivery reports the scheme and host and a short fixed reason (for example name resolution failed, connection refused, TLS verification failed, timed out or redirect not followed), never the server's own text.
-
-| Method and path | Permission | Assurance |
-|---|---|---|
-| `POST /api/v1/automation/notify-channels` | `notify-channel:create` | strong, presence tap, no API key |
-| `GET /api/v1/automation/notify-channels` | `notify-channel:read` | none beyond the permission |
-| `DELETE /api/v1/automation/notify-channels/{id}` | `notify-channel:delete` | strong, no tap, no API key |
-
-A caller that is not root-scoped but belongs to the root tenant (an API key minted with no tenant, or an account created in the root tenant) is held to the root crossing rule on these routes: for any tenant other than the root tenant it gets the tenant-crossing challenge or a `404`, and its list covers the one tenant it selects with `?tenant=` (default the root tenant). Every other caller acts inside its own tenant subtree. When the root tenant cannot be resolved, a caller that is not root-scoped gets `503` `SERVICE_UNAVAILABLE` and nothing is read or changed.
-
-A grant credential is refused on all three (`403` `AUTOMATION_ROUTE_DENIED`).
-
-##### POST /api/v1/automation/notify-channels
-
-**Required permission:** `notify-channel:create`  
-**Assurance:** Strong session and a presence tap from a human session: a fresh `X-Presence-Token` for each request. An API key is refused.
-
-**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with `permission="notify-channel:create"` in the challenge. `DELETE` and `GET` take no tap.
-
-Registers a channel. Body: `name` (required, at most 128 bytes, unique in the tenant), `url` (required, `https`, a host, no user information, no `{{`, no `"`, `\`, space, control or non-ASCII character (percent-encode them), at most 2048 bytes) and `tenant_id` (optional; defaults to the caller's tenant; a root-scoped caller must supply it and passes the tenant-crossing rule). Unknown fields are refused.
-
-`201 Created`:
-
-```json
-{
-  "data": {
-    "id": "7d1e...",
-    "tenant_id": "msp-a",
-    "name": "ops-alerts",
-    "display": "https://hooks.acme-corp.example",
-    "created_by": "acct-123",
-    "created_at": "2026-12-05T10:00:00Z"
-  }
-}
-```
-
-Errors: `400` `INVALID_NOTIFY_CHANNEL`, `INVALID_REQUEST` or `TENANT_REQUIRED`; `404` `TENANT_NOT_FOUND` (a tenant outside the caller's subtree is indistinguishable from an unknown one); `409` `NOTIFY_CHANNEL_EXISTS` (the tenant already has a channel with this name or this URL) or `NOTIFY_CHANNEL_LIMIT` (50 channels per tenant); `503` `SERVICE_UNAVAILABLE` or `AUDIT_UNAVAILABLE` (the create event could not be recorded; nothing is written). Audit event `notify_channel.create` (high), filed under the channel's tenant, with the channel id, name and display host and the actor, never the URL; it is recorded before the channel is written, and a write that then fails records a failure event. Names are free of control and Unicode formatting characters. Name and URL uniqueness and the 50-channel cap hold inside one controller process; two controller nodes registering at the same moment can each pass them.
-
-##### GET /api/v1/automation/notify-channels
-
-**Required permission:** `notify-channel:read`
-
-Lists the channels inside the caller's tenant subtree: `{ "channels": [...], "count": N }`. A root-scoped caller lists one tenant with `?tenant=` (default the root tenant) through the tenant-crossing rule.
-
-##### DELETE /api/v1/automation/notify-channels/{id}
-
-**Required permission:** `notify-channel:delete`  
-**Assurance:** Strong session, no presence tap. An API key is refused.
-
-Removes a channel: `{ "deleted": "<id>" }`. `404` `NOTIFY_CHANNEL_NOT_FOUND` for an unknown channel, one outside the caller's subtree and an id that is not 32 hexadecimal characters. No tap is needed because removing a channel only removes power. A registry record that cannot be read is removed the same way, found by its storage key. The audit event `notify_channel.delete` is written first; if it cannot be recorded the channel is left unchanged (`503` `AUDIT_UNAVAILABLE`). The next notify step that names the channel is refused.
-
 #### Authenticating as a grant
 
 Send the credential as `Authorization: Bearer cfgag_<id>_<secret>`. Sending `X-API-Key` as well is refused with `400` `CONFLICTING_CREDENTIALS`. A revoked, expired, unknown or wrong credential is `401` `INVALID_AUTOMATION_GRANT` with no detail; repeated failures from one source address are throttled (`429` `THROTTLED`). The grant principal has no permissions.
@@ -4524,7 +4500,7 @@ Approval routes act on the caller's own tenant's library. An approval is bound t
 | `DELETE /api/v1/automation/approvals/workflows/{id}/{version}/{approval_hash}` | `content-approval:revoke` | strong, no tap |
 
 - **List** returns `{ "mode": "...", "scripts": [...] }` (or `"workflows"`): every version in the caller's library with `content_hash`, `approval_hash`, `state` (`approved` or `pending`) and the `approval` record (`approved_by`, `approved_at`, `method`). Workflow entries also carry `reason`.
-- **Approve** takes `script_id` (or `workflow_id`), `version`, `approval_hash` (required) and `content_hash` (optional; must equal the stored one). `201 Created` with the entry. `400` `MISSING_FIELDS`, `404` `NOT_FOUND`, `409` `HASH_MISMATCH` (the body no longer names what the controller holds), `422` `NOT_APPROVABLE`. Audit event `content_approval.approve`.
+- **Approve** takes `script_id` (or `workflow_id`), `version`, `approval_hash` (required) and `content_hash` (optional; must equal the stored one). `201 Created` with the entry. The approval of a script version whose header does not request pre-approval (no `cfgms-preapproved: automation` line in the leading comment block, or an invalid one) is still recorded, and counts as a person's publication for run now, but the entry carries a `note`: for a missing line it names the line to add in the script's comment syntax (for example `# cfgms-preapproved: automation`, or `REM cfgms-preapproved: automation` for `cmd`); for an invalid header it says the header is not valid, without quoting it. An automation grant does not run the version until the header carries the line. `cfg automation approve script` and the web approval panel show the note. `400` `MISSING_FIELDS`, `404` `NOT_FOUND`, `409` `HASH_MISMATCH` (the body no longer names what the controller holds), `422` `NOT_APPROVABLE`. Audit event `content_approval.approve`.
 - **Withdraw** finds the approval by its stored key, so an approval of a version that has since changed can still be withdrawn. `204 No Content`, or `404` `NOT_FOUND`. Audit event `content_approval.revoke`.
 - **Pending** lists approved scripts whose new version awaits approval: `{ "changes": [...] }` with `script_id`, `version`, `content_hash`, `approval_hash`, `previous_version`, `previous_approval_hash`, `first_seen` and a unified `diff` against the previously approved content. The diff is shown only to an administrator of the owner tenant. The `cfg` command lists a workflow's pending versions from the workflow approvals list.
 
@@ -4544,7 +4520,7 @@ Approval routes act on the caller's own tenant's library. An approval is bound t
 | `GET /api/v1/rollout-settings/unattended` | `rollout-automation:read` | none beyond the permission |
 | `PUT /api/v1/rollout-settings/unattended` | `rollout-automation:set` | strong, presence tap, no API key |
 
-One setting for the whole cell, off by default. `GET` returns `{ "enabled": false, "changed_by": "", "changed_at": null }` until a value is stored. `PUT` takes `{ "enabled": true }` (`400` `INVALID_REQUEST` for a missing or non-boolean value) and returns the stored setting. Setting the value the cell already has goes through the same permission, tap and audit. Audit event `unattended_rollouts_changed` (high; principal, previous and new value), recorded before the change; `503` `AUDIT_UNAVAILABLE` leaves the setting unchanged.
+One setting for the whole cell, off by default. `GET` returns `{ "enabled": false, "changed_by": "", "changed_at": null }` until a value is stored. `PUT` takes `{ "enabled": true }` (`400` `INVALID_REQUEST` for a missing or non-boolean value) and returns the stored setting. Setting the value the cell already has goes through the same permission, tap and audit. The setting is one value for every tenant, so `PUT` is open only to a caller with no tenant confinement (root scope); a tenant-scoped caller, even one holding `rollout-automation:set`, is refused with `403 FORBIDDEN`. `GET` is unchanged. Audit event `unattended_rollouts_changed` (high; principal, previous and new value), recorded before the change; `503` `AUDIT_UNAVAILABLE` leaves the setting unchanged.
 
 While the setting is off, a rollout credential is refused on `POST /api/v1/rollout`, `POST /api/v1/stewards/upgrade`, `POST /api/v1/installer/steward-binaries/{version}/{platform}/{arch}`, `POST /api/v1/installer/launchers/{version}/{platform}/{arch}` and `POST /api/v1/launcher-rollout` (see [Start a rollout](#start-a-rollout) for the refusals). The setting is read on every gated request, with no cache, so a change takes effect on the next request. `POST /api/v1/rollout/{rollout_id}/halt`, `POST /api/v1/stewards/upgrade/{upgrade_id}/rollback`, `POST /api/v1/launcher-rollout/halt` and `POST /api/v1/launcher-rollout/rollback` are not gated: the credential can halt and roll back with the setting off. Every other principal is not affected by the setting. For the rollout credential and the deploy-agent flow, see [Test cell deploy agent](../operations/test-cell-deploy-agent.md).
 
@@ -4646,13 +4622,13 @@ Loads the exact stored version, resolves every library script its script steps r
 
 `script_bindings` holds one entry per distinct `script_id` and `script_version` the steps name, with the approval hash of that exact library version (the hash a script approval is bound to: content, shell, timeout and parameter schema under the workflow's tenant). It is `[]` for a version without script steps. The bindings are part of what the passkey assertion signs.
 
-Errors: `400` `INVALID_VERSION` or `SESSION_REQUIRED`; `400` `SCRIPT_REFERENCE_UNRESOLVED` when a script step names no `script_id` or no `script_version`, or names a version the workflow tenant's library does not hold under exactly that version string (an alias such as `latest` is refused), and no ceremony is started; `403` `FORBIDDEN`, `404` `NOT_FOUND`, `409` `NO_CREDENTIALS`, `503` `WEBAUTHN_NOT_CONFIGURED`.
+Errors: `400` `INVALID_VERSION` or `SESSION_REQUIRED`; `400` `OUTBOUND_DESTINATION_NOT_LITERAL` when an `http`, `webhook` or `notify` step does not write the scheme, host and port of its `url` literally; `400` `SCRIPT_REFERENCE_UNRESOLVED` when a script step names no `script_id` or no `script_version`, or names a version the workflow tenant's library does not hold under exactly that version string (an alias such as `latest` is refused), and no ceremony is started; `403` `FORBIDDEN`, `404` `NOT_FOUND`, `409` `NO_CREDENTIALS`, `503` `WEBAUTHN_NOT_CONFIGURED`.
 
 ##### POST /api/v1/workflows/{id}/versions/{version}/publish/finish
 
 Body: the WebAuthn assertion produced for the `begin` challenge. The controller reloads the version and resolves its script references again, rebuilds the envelope from the current canonical hash and script bindings and refuses with `409` `VERSION_CHANGED` if it no longer equals the one issued (the version or a referenced library version changed since `begin`; a reference that no longer resolves is `400` `SCRIPT_REFERENCE_UNRESOLVED`), verifies the assertion under the account's registered credential and stores it, with the script bindings, as the version's publication. `200` with `name`, `version`, `content_hash`, `signer_account_id` and `signed_at`. A ceremony is single use: `400` `NO_ACTIVE_PUBLISH_SESSION`, `SESSION_EXPIRED` or `WEBAUTHN_VERIFY_ERROR`, `429` `THROTTLED`. Audit event `workflow.publish`.
 
-The controller holds no workflow-signing key. A publication is re-verified at every evaluation and start, applies no maximum age, and stops verifying when the version changes or moves tenant, when its stored script bindings differ from the signed ones, when the signing passkey is no longer registered to the signer, when the controller holds no record of the signer account, or when an administrator revoked what the signer set up (a publication whose ceremony began before the revocation, or within about a minute after it). The signer being disabled or losing `workflow:publish` does not stop it.
+The controller holds no workflow-signing key. A publication is re-verified at every evaluation and start, applies no maximum age, and stops verifying when the version changes or moves tenant, when its stored script bindings differ from the signed ones, when the signing passkey is no longer registered to the signer, when the controller holds no record of the signer account, or when an administrator revoked what the signer set up (a publication whose ceremony began before the revocation, or within about a minute after it). The signer being disabled, losing `workflow:publish` or being deleted does not stop it: a deleted signer is verified against the passkey public keys its deleted-account record keeps. An account deleted by an earlier release has no such record, and its publications stop verifying.
 
 #### Script step
 
@@ -4678,11 +4654,6 @@ A script step's result output (`step_results[<step>].output` on the execution re
 | `cfg automation pending [--kind script\|workflow] [--show-diff]` | `GET /api/v1/automation/approvals/scripts/pending`, or the workflow approvals list with `--kind workflow` |
 | `cfg automation mode get [--kind script\|workflow]` | `GET /api/v1/automation/libraries/{kind}/mode` |
 | `cfg automation mode set <signed\|approve\|comment> [--kind script\|workflow]` | `PUT /api/v1/automation/libraries/{kind}/mode` |
-| `cfg automation notify-channel add --name <name> --channel-url <url> [--tenant <id>]` | `POST /api/v1/automation/notify-channels` |
-| `cfg automation notify-channel list [--tenant <id>]` | `GET /api/v1/automation/notify-channels` |
-| `cfg automation notify-channel remove <id>` | `DELETE /api/v1/automation/notify-channels/{id}` |
-
-The `add` command never prints the channel URL back, and removes it from any error text.
 
 Workflow publication is a passkey ceremony over a web session. `cfg workflow publish <id> <version> --authenticator <name>` drives it with a software authenticator (see [Workflow Operations](../administration/workflows.md#cfg-workflow-publish)).
 
@@ -5617,21 +5588,24 @@ unused.
 **Presence:** without a presence token the controller answers `401` with a
 `CFGMS-StepUp` challenge (`presence="required"`, `permission="account:create"`). The
 token comes from `POST /api/v1/webauthn/presence/begin` and `.../finish`, which need
-`webauthn:assert-presence`. No account can be granted that permission. Two kinds of
-account hold it, and only they complete this request:
+`webauthn:assert-presence`. No account can be granted that permission; the controller
+holds it for every account with a passkey, except an account that is not root-scope but
+belongs to the root tenant itself, which is refused on the presence routes with
+`403 INSUFFICIENT_PERMISSIONS`. Three kinds of account complete this request:
 
 - a root-scope account with a passkey;
+- a tenant-scoped account with a passkey that holds `account:create`, for an account in
+  its own tenant or a tenant below it;
 - the [root agent account](../security/SECURITY_CONFIGURATION.md#root-agent-accounts),
   which may only create a new tenant-scoped account. A reset, an existing username or
   `root_scope: true` is refused with `403 ROOT_AGENT_LIMITED`.
 
-A tenant-scoped account, a person or an agent, is refused on the presence routes with
-`403 INSUFFICIENT_PERMISSIONS`; `error.details.permission_id` is
-`webauthn:assert-presence`. It gets no token, so it does not complete this request,
-whatever permissions it holds. An API key is below Strong assurance and is refused on
-this route with `403 INSUFFICIENT_PERMISSIONS`.
+The tap adds no permission. An account without `account:create` is refused with
+`403 INSUFFICIENT_PERMISSIONS` before the presence step, and so is an API key, which is
+below Strong assurance. An account that holds no registered passkey it may use gets
+`409 NO_CREDENTIALS` on the presence routes.
 
-**Tenant scope:** checked after the presence step, so it applies to the two callers
+**Tenant scope:** checked after the presence step, so it applies to all three callers
 above. Both the account being replaced (on reset) and the requested destination scope
 must be within the caller's tenant subtree, otherwise `403 FORBIDDEN`. A root-scope
 caller's subtree is every tenant, subject to the tenant-crossing boundary: an account
@@ -5660,6 +5634,15 @@ The same check guards a credential-provisioning
 [`PUT /api/v1/accounts/{username}`](#put-apiv1accountsusername). It runs after the
 tenant check, so a caller outside the account's subtree gets `403 FORBIDDEN` and never
 a message naming one of the account's permissions.
+
+The same ceiling applies to the routes that attach another credential to an existing
+account, each refused with `403 PERMISSION_ESCALATION`: passkey registration on the admin
+path (`POST /api/v1/accounts/{username}/webauthn/register/begin` and `/finish`, where the
+caller names an account other than its own; a web session registering a passkey on its own
+account is not subject to it), [`POST /api/v1/accounts/{username}/certs/bind`](#post-apiv1accountsusernamecertsbind),
+`POST /api/v1/accounts/{username}/certs/rotate/{old_serial}`, and
+`POST /api/v1/credential-requests/{id}/approve` when the request is bound to an existing
+account.
 
 **Request body:**
 
@@ -6068,9 +6051,10 @@ request
 
 **Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
 `permission="account:update"` in the challenge. The root agent account does not hold
-`account:update`, so only a root-scope account with a passkey completes this request.
-A tenant-scoped account, a person or an agent, is refused on the presence routes with
-`403 INSUFFICIENT_PERMISSIONS`, and an API key on this route.
+`account:update`. Any other account with a passkey that holds it completes this request,
+tenant-scoped accounts included, for a target in its own tenant or a tenant below it. The tap adds no
+permission: an account without `account:update` is refused with `403 INSUFFICIENT_PERMISSIONS`,
+and so is an API key on this route.
 
 **Tenant scope:** checked after the presence step. An account owned by another tenant
 returns `404 ACCOUNT_NOT_FOUND`
@@ -6183,15 +6167,21 @@ request
 
 **Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
 `permission="cert-binding:bind"` in the challenge. The root agent account does not hold
-`cert-binding:bind`, so only a root-scope account with a passkey completes this request.
-A tenant-scoped account, a person or an agent, is refused on the presence routes with
-`403 INSUFFICIENT_PERMISSIONS`, and an API key on this route.
+`cert-binding:bind`. Any other account with a passkey that holds it completes this request,
+tenant-scoped accounts included, for a target in its own tenant or a tenant below it. The tap adds no
+permission: an account without `cert-binding:bind` is refused with `403 INSUFFICIENT_PERMISSIONS`,
+and so is an API key on this route.
 
 **Tenant scope:** the target account must be within the caller's own tenant
 subtree, checked after confirming the account exists — an unknown username
 returns `404 ACCOUNT_NOT_FOUND` first, an existing but out-of-subtree account
 returns `403 FORBIDDEN`. Root/unscoped callers may bind a certificate to any
 account.
+
+**Permission ceiling:** a bound admin certificate signs in as the account, so the
+account create/reset ceiling applies: the caller must hold everything the account
+signs in with (see Permission ceiling on [`POST /api/v1/accounts`](#post-apiv1accounts)),
+or the request is refused with `403 PERMISSION_ESCALATION`.
 
 **Parameters:**
 
@@ -6315,13 +6305,17 @@ request
 
 **Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
 `permission="cert-binding:rotate"` in the challenge. The root agent account does not hold
-`cert-binding:rotate`, so only a root-scope account with a passkey completes this request.
-A tenant-scoped account, a person or an agent, is refused on the presence routes with
-`403 INSUFFICIENT_PERMISSIONS`, and an API key on this route.
+`cert-binding:rotate`. Any other account with a passkey that holds it completes this request,
+tenant-scoped accounts included, for a target in its own tenant or a tenant below it. The tap adds no
+permission: an account without `cert-binding:rotate` is refused with `403 INSUFFICIENT_PERMISSIONS`,
+and so is an API key on this route.
 
 **Tenant scope:** same rule as bind above — an unknown username returns
 `404 ACCOUNT_NOT_FOUND`; an existing but out-of-subtree account returns
 `403 FORBIDDEN`. Root/unscoped callers may rotate a binding on any account.
+
+**Permission ceiling:** as for bind: the caller must hold the account's whole
+breadth, or the request is refused with `403 PERMISSION_ESCALATION`.
 
 **Parameters:**
 
@@ -6408,12 +6402,25 @@ delete any account.
 Before the account record is removed the controller writes a deleted-account record (the
 account's ID, username, tenant, root scope, software-authenticator flag, passkey public
 keys and revoked credential IDs, and the delete time; no secret) that no account list,
-lookup or login reads; the fire-time trigger check decides a deleted owner on it. A
-publication the account signed stops verifying once the account is deleted.
+lookup or login reads; the fire-time trigger check decides a deleted owner on it, and
+a publication the account signed keeps verifying against the public keys it keeps.
 
-Returns `404 ACCOUNT_NOT_FOUND` if the account does not exist. Returns `500 ACCOUNT_DELETE_FAILED` when the deleted-account
-record could not be written or the durable record could not be deleted: the account stays disabled, its sessions and certificates are
-already revoked, no trigger it set up is revoked, and a retry completes the delete.
+Returns `404 ACCOUNT_NOT_FOUND` if the account does not exist. The deleted-account record
+is written from the account record as stored at that point, and the account record is
+then confirmed unchanged at the version read before it is removed (a change in between,
+such as a passkey revoked meanwhile, writes the record again from the changed account).
+A passkey revoked, or reset away, on a disabled account that has a deleted-account record
+(a delete in progress or one that failed) is removed from that record as well; when the
+record cannot be updated the revoke answers `500` and a retry completes it. When another
+delete of the same account completed first, the delete finds the account record gone and
+the deleted-account record there and answers as a successful delete (running its
+`revoke_set_up` choice).
+Returns `500 ACCOUNT_DELETE_FAILED` when the deleted-account record could not be written,
+the durable record could not be deleted, or the account changed in a way the delete
+cannot carry (it is no longer disabled, it holds a certificate bound after the
+certificates were revoked, or it kept changing): the account stays disabled, its sessions
+and certificates are already revoked, no trigger it set up is revoked, and a retry
+completes the delete.
 `500 CERT_REVOKE_FAILED` and `500 SESSION_REVOKE_FAILED` likewise leave the account
 disabled and undeleted for a retry. With `revoke_set_up=true`, the account's set-up
 revocation record is stored right after the account is disabled, before any of these
@@ -6430,9 +6437,10 @@ account's publications; only triggers can be left unrevoked.
 A change to a person's access (account disabled, a permission or role removed, the
 account moved out of a tenant) leaves the triggers and schedules they own running, and
 the workflow versions they published verifying: verification of a publication checks its
-passkey signature against the credential registered to the publisher account, never
-whether that account is enabled or holds `workflow:publish`. Deleting the publisher's
-account stops their publications from verifying.
+passkey signature against the credential registered to the publisher account (or, for
+a deleted account, kept in its deleted-account record), never whether that account is
+enabled or holds `workflow:publish`. An account deleted by an earlier release has no
+deleted-account record, and its publications stop verifying.
 Deleting the account stops its triggers on its own only when the controller cannot show
 the owner was not root-bound (the account was root-scope or of the root tenant, or was
 deleted by an earlier release): such a trigger outside the root tenant is refused with
@@ -6448,7 +6456,14 @@ tenant: their triggers and schedules, and every workflow version they published:
   scope, by a caller who also holds `account:update`. Otherwise the whole request is
   refused with `403 REVOKE_SET_UP_NOT_PERMITTED` before the role is revoked, so nothing
   half-happens;
-- `POST /api/v1/accounts/{username}/revoke-set-up`, on its own (below).
+- `POST /api/v1/accounts/{username}/revoke-set-up`, on its own (below);
+- `POST /api/v1/deleted-accounts/{id}/revoke-set-up`, on its own, for an account that
+  was deleted ([Deleted accounts](#deleted-accounts)).
+
+With `cfg` the role revoke is `cfg role revoke <role-id> --account <username>
+--justification <text> [--revoke-set-up]`; `cfg role assign` and `cfg role assigned` call
+`POST` and `GET /api/v1/rbac/subjects/{id}/roles` (see
+[cfg role assign, revoke and assigned](../administration/operator-credentials.md#cfg-role-assign-cfg-role-revoke-and-cfg-role-assigned)).
 
 The revocation runs only after the account change was written: a refused or failed
 change revokes nothing (an account delete whose durable delete fails answers `500
@@ -6498,7 +6513,7 @@ Each of these responses carries:
 | `revoked_set_up` | IDs of the triggers this request revoked (an empty list when none were, or none was asked). |
 | `revoke_failed` | IDs of triggers that could not be revoked. Omitted when empty. |
 | `publications_revoked` | `true` when the account's set-up revocation record was stored, so every workflow version it published is revoked; `false` when it was not asked for or the record could not be stored (the triggers are still revoked, and `revoke_incomplete` is `true`). |
-| `revoke_incomplete` | `true` when anything was not revoked: the set-up revocation record could not be stored, a trigger failed, a stored trigger could not be read (its owner is not known, so it is counted but not named), or the account's triggers could not be listed. Retry with the standalone route. Omitted when `false`. |
+| `revoke_incomplete` | `true` when anything was not revoked: the set-up revocation record could not be stored, a trigger failed, a stored trigger could not be read (its owner is not known, so it is counted but not named), or the account's triggers could not be listed. Retry with the standalone route (`POST /api/v1/deleted-accounts/{id}/revoke-set-up` once the account is deleted). Omitted when `false`. |
 
 Both lists name only triggers in tenants the caller can reach; the revocation itself
 covers every tenant. A trigger that was already revoked, was claimed by someone else or
@@ -6506,12 +6521,14 @@ is gone is in neither list.
 
 **Audit:** the account change's event (`account.updated`, `account.disabled`, `account.enabled`, `account.credentials_reset`,
 `account.deleted`, the new `account.role_revoked` for a role revoke, or
-`account.set_up_revoked` for the standalone route) records the choice as
+`account.set_up_revoked` for the standalone routes) records the choice as
 `revoke_set_up` and, when it was asked for, its outcome over every tenant, not only
 the tenants the caller can see: `set_up_revoked_at` (the time stored in the set-up
 revocation record), `publications_revoked`, `revoked_count`, `revoke_failed_count`,
 `revoke_unreadable_count`, `revoke_not_listed` (the account's triggers could not be
-listed) and `revoke_incomplete`. Each trigger revoked is audited as `trigger.revoke` under the
+listed) and `revoke_incomplete`. An `account.set_up_revoked` event has the result
+`failure` unless the set-up revocation record was stored and nothing was left unrevoked.
+Each trigger revoked is audited as `trigger.revoke` under the
 trigger's own tenant, naming the administrator; a trigger that could not be revoked is
 audited as a `trigger.revoke` failure.
 
@@ -6584,6 +6601,123 @@ the caller can reach.
 `stopped_reason` is present only for a stopped trigger. Returns `503
 SERVICE_UNAVAILABLE` when triggers are not available and `500 STORE_ERROR` when the
 store cannot be read.
+
+### Deleted accounts
+
+A deleted person's triggers and schedules keep running (unless the controller cannot show
+the owner was not root-bound; see [What an account set up](#what-an-account-set-up)) and
+the workflow versions they published keep verifying, against the passkey public keys
+the deleted-account record keeps, until an administrator revokes what that person set
+up. These routes keep that revocation possible after the delete. They name a deleted
+account by its account ID, under their own prefix: a username can be used again, and
+`deleted` is a valid username.
+
+Each route decides the caller's scope on a deleted-account record as the account routes
+decide it for a live account in the record's tenant: a tenant administrator reaches the
+records of the tenants in their subtree, a root-scope account's record only a caller who
+can reach a root-scope account, and a root caller subject to the tenant-crossing
+boundary needs a crossing for a client tenant's record. When the account record with
+that ID still exists (its removal failed after the deleted-account record was written),
+the account is not deleted: the list leaves the record out, and the `{id}` routes decide
+the scope on the account record and answer a caller who may reach it `404
+ACCOUNT_NOT_DELETED` (use the [account routes](#web-accounts) on it, or retry the delete), a
+caller who may not the plain `404 ACCOUNT_NOT_FOUND`.
+
+The deleted-account record is written from the account record as stored at the end of
+the delete, never from the copy read when it started: a passkey revoked while the delete
+runs is not kept. The record also keeps the account's bound certificates (public data),
+which the software-authenticator policy reads for a root-scope account.
+
+#### GET /api/v1/deleted-accounts
+
+List the deleted accounts in the caller's scope, most recently deleted first.
+
+**Authentication:** Required  
+**Required permission:** `account:list`  
+**Assurance:** as for `GET /api/v1/accounts` (a read: no Strong session or presence tap)
+
+**Response (200 OK):**
+
+```json
+{
+  "data": {
+    "deleted_accounts": [
+      {
+        "id": "3f0c6a52-1c1e-4b7e-9d43-2a7f6c1e9b10",
+        "username": "alice",
+        "tenant_id": "acme-corp",
+        "root_scope": false,
+        "deleted_at": "2026-01-12T10:30:00Z"
+      }
+    ],
+    "skipped": 0
+  },
+  "timestamp": "2026-01-12T10:35:00Z"
+}
+```
+
+`tenant_id` is the deployment's root tenant for a root-scope account (`root_scope:
+true`), as in the account list. `skipped` counts the stored deleted-account records that
+do not decode, for an unrestricted root caller only (`0` for every other caller); they are
+never named, since their tenant cannot be known. Returns `503 SERVICE_UNAVAILABLE` when
+the account store is not wired and `500 STORE_ERROR` when it (or the account records it
+is checked against) cannot be listed.
+
+#### POST /api/v1/deleted-accounts/{id}/revoke-set-up
+
+Revoke every trigger and schedule the deleted account owns, in every tenant (the response
+names only those in tenants the caller can reach), and every workflow version it
+published: [`POST /api/v1/accounts/{username}/revoke-set-up`](#post-apiv1accountsusernamerevoke-set-up)
+for a deleted account.
+
+**Authentication:** Required  
+**Required permission:** `account:update`  
+**Assurance:** as for `POST /api/v1/accounts/{username}/revoke-set-up` (strong session
+and a presence tap)
+
+**Tenant scope:** an unknown ID, an ID outside the caller's scope and a record that is not
+valid all return the same `404 ACCOUNT_NOT_FOUND`; a root caller subject to the
+tenant-crossing boundary gets the crossing challenge for a client tenant's record. An ID
+whose account record still exists returns `404 ACCOUNT_NOT_DELETED` (see above) and
+revokes nothing. A store failure returns `500 STORE_ERROR`. A second call succeeds again:
+it moves the recorded revocation time to that call and names no trigger already revoked.
+
+**Response (200 OK):**
+
+```json
+{
+  "data": {
+    "id": "3f0c6a52-1c1e-4b7e-9d43-2a7f6c1e9b10",
+    "username": "alice",
+    "revoked_set_up": ["trg-1", "trg-2"],
+    "publications_revoked": true
+  },
+  "timestamp": "2026-01-12T10:40:00Z"
+}
+```
+
+The fields are those of [What an account set up](#what-an-account-set-up):
+`publications_revoked: false` with `revoke_incomplete: true` when the set-up revocation
+record could not be stored (the triggers are still revoked); retry the route. The route
+emits one `account.set_up_revoked` event under the deleted account's tenant (the system
+tenant for a root-scope account), with `deleted: true`, `account_id` and the outcome
+fields above, plus a `trigger.revoke` event per trigger.
+
+#### GET /api/v1/deleted-accounts/{id}/set-up
+
+List the triggers and schedules the deleted account owns: what a revoke would stop. The
+response is that of [`GET /api/v1/accounts/{username}/set-up`](#get-apiv1accountsusernameset-up).
+
+**Authentication:** Required  
+**Required permission:** `trigger:manage` (the route gate) and `account:get` (checked in
+the handler: `403 INSUFFICIENT_PERMISSIONS` without it)  
+**Assurance:** as for `GET /api/v1/accounts/{username}/set-up` (a Strong session and no
+presence tap)
+
+**Tenant scope:** as for the revoke above, with the read rule of `GET
+/api/v1/accounts/{username}`: an unknown ID and one outside the caller's scope return the
+same `404 ACCOUNT_NOT_FOUND`, and an ID whose account record still exists `404
+ACCOUNT_NOT_DELETED`. The list holds only triggers in tenants the caller can reach.
 
 ## Alerts
 

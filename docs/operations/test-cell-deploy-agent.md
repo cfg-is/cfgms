@@ -69,7 +69,7 @@ routes, which are served on the private metrics listener only.
 
 ### 1. Enable the setting (tap)
 
-A person with the `rollout-automation:set` permission sends:
+A person with the `rollout-automation:set` permission and no tenant confinement (root scope) sends it; a tenant-scoped caller is refused with `403 FORBIDDEN`:
 
 ```http
 PUT /api/v1/rollout-settings/unattended

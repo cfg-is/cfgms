@@ -223,10 +223,14 @@ func (s *Server) VerifyWorkflowPublication(ctx context.Context, tenantID string,
 // publicationSignerByID is the signer account accountID as the durable store holds it
 // now, never the account cache, seen through permittedAccountView (Issue #6143: a
 // publication signed by a software credential the policy no longer permits stops
-// verifying, and verifies again when it is back on). It is (nil, nil) when the store
-// holds no such account: a deleted signer's publications do not verify.
+// verifying, and verifies again when it is back on). When the account is gone it is the
+// account's deleted-account record (deletedAccountByID), which keeps the passkey public
+// keys and revoked credential IDs, seen the same way: a deleted signer counts like a
+// disabled one (Epic #6490). It is (nil, nil) when the store holds neither, as for an
+// account deleted by an earlier release; a deleted-account record that cannot be read or
+// is not valid is an error. Either way the publication does not verify.
 func (s *Server) publicationSignerByID(ctx context.Context, accountID string) (workflow.PublicationSigner, error) {
-	acct, err := s.loadAccountByIDFresh(ctx, accountID)
+	acct, err := s.accountOrDeletedRecord(ctx, accountID)
 	if err != nil || acct == nil {
 		return nil, err
 	}
@@ -339,9 +343,19 @@ func nonNilBindings(bindings []workflow.ScriptBinding) []workflow.ScriptBinding 
 }
 
 // publishScriptBindings resolves the library script versions vw's script steps reference
-// in tenantID's CURRENT library. It writes a 400 SCRIPT_REFERENCE_UNRESOLVED (or a 500)
+// in tenantID's CURRENT library. It writes a 400 OUTBOUND_DESTINATION_NOT_LITERAL, a 400 SCRIPT_REFERENCE_UNRESOLVED (or a 500)
 // and returns false when they cannot all be bound.
 func (s *Server) publishScriptBindings(w http.ResponseWriter, tenantID string, vw *workflow.VersionedWorkflow) ([]workflow.ScriptBinding, bool) {
+	// A stored version that predates the outbound destination rule is never published.
+	if err := workflow.CheckOutboundDestinationInDefinition(vw.Workflow); err != nil {
+		if !errors.Is(err, workflow.ErrOutboundDestinationNotLiteral) {
+			s.logger.Error("Workflow publish: definition cannot be inspected", "error", logging.SanitizeLogValue(err.Error()))
+			s.writeErrorResponse(w, http.StatusInternalServerError, "Workflow version cannot be published", "INTERNAL_ERROR")
+			return nil, false
+		}
+		s.writeErrorResponse(w, http.StatusBadRequest, err.Error(), "OUTBOUND_DESTINATION_NOT_LITERAL")
+		return nil, false
+	}
 	s.mu.RLock()
 	repo := s.scriptRepo
 	s.mu.RUnlock()
@@ -853,27 +867,50 @@ func buildScriptRunContent(vs *script.VersionedScript, owner string) (*scriptRun
 // hash and the one binding (script id, version, ScriptApprovalHash in ownerTenant). It
 // reads no workflow store and stores nothing.
 func (s *Server) VerifyScriptRunWorkflow(ctx context.Context, ownerTenant string, vw *workflow.VersionedWorkflow) (*workflow.ScriptRunPublication, error) {
-	vs, err := s.scriptRunVersionIn(ownerTenant, vw)
+	vs, hash, err := s.verifiedScriptRunVersion(ctx, ownerTenant, vw)
 	if err != nil {
 		return nil, err
+	}
+	scriptID, _ := scriptRunID(vw.Name)
+	return &workflow.ScriptRunPublication{ContentHash: hash, Bindings: []workflow.ScriptBinding{{
+		ScriptID: scriptID, ScriptVersion: vw.SemanticVersion.String(), ApprovalHash: script.ScriptApprovalHash(ownerTenant, vs)}}}, nil
+}
+
+// verifiedScriptRunVersion is the check VerifyScriptRunWorkflow and the approval
+// evaluator share: the script version the script-run workflow vw names in ownerTenant's
+// library, vw's canonical hash, and nil only when vw is exactly the one-step workflow of
+// that version and a person's tapped publish or approval of it stands now.
+func (s *Server) verifiedScriptRunVersion(ctx context.Context, ownerTenant string, vw *workflow.VersionedWorkflow) (*script.VersionedScript, string, error) {
+	vs, err := s.scriptRunVersionIn(ownerTenant, vw)
+	if err != nil {
+		return nil, "", err
 	}
 	c, err := buildScriptRunContent(vs, ownerTenant)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if got, err := workflow.CanonicalWorkflowHash(vw); err != nil || got != c.hash {
-		return nil, errors.New("the workflow is not the one-step workflow of the script version")
+		return nil, "", errors.New("the workflow is not the one-step workflow of the script version")
 	}
 	published, err := s.scriptVersionPublished(ctx, ownerTenant, vs)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", errScriptRunUnavailable, err)
+		return nil, "", fmt.Errorf("%w: %w", errScriptRunUnavailable, err)
 	}
 	if !published {
-		return nil, errScriptRunUnpublished
+		return nil, "", errScriptRunUnpublished
 	}
-	scriptID, _ := scriptRunID(vw.Name)
-	return &workflow.ScriptRunPublication{ContentHash: c.hash, Bindings: []workflow.ScriptBinding{{
-		ScriptID: scriptID, ScriptVersion: vw.SemanticVersion.String(), ApprovalHash: script.ScriptApprovalHash(ownerTenant, vs)}}}, nil
+	return vs, c.hash, nil
+}
+
+// ScriptRunVersionResolver resolves the script version a script-run workflow vw names in
+// ownerTenant's library, proving vw is that version's built-in one-step workflow and that
+// a person's publication of it stands. Server.ResolveScriptRunVersion is the production one.
+type ScriptRunVersionResolver func(ctx context.Context, ownerTenant string, vw *workflow.VersionedWorkflow) (*script.VersionedScript, error)
+
+// ResolveScriptRunVersion implements ScriptRunVersionResolver through verifiedScriptRunVersion.
+func (s *Server) ResolveScriptRunVersion(ctx context.Context, ownerTenant string, vw *workflow.VersionedWorkflow) (*script.VersionedScript, error) {
+	vs, _, err := s.verifiedScriptRunVersion(ctx, ownerTenant, vw)
+	return vs, err
 }
 
 // scriptRunVersionIn reads the script version the script-run workflow vw names (its

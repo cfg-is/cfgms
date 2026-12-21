@@ -708,3 +708,78 @@ func TestSlowRerunWithExpiredContextKeepsPreviousResult(t *testing.T) {
 	c.slowStateMu.Unlock()
 	assert.False(t, running, "single-flight flag released")
 }
+
+func TestCollectorStop_EndsSlowCollection(t *testing.T) {
+	const interval = 5 * time.Millisecond
+	gate := make(chan struct{}) // never opened: only Stop can end the run
+	started := make(chan struct{}, 1)
+	sw := &filePackageCollector{gate: gate, started: started}
+	c, _ := newFilePackageCollector(t, "pkg-v1", sw, WithSlowCollectionInterval(interval))
+	ctx := t.Context()
+
+	dna, err := c.Collect(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, dna)
+	select {
+	case <-started:
+	case <-time.After(30 * time.Second):
+		t.Fatal("slow collection run did not start")
+	}
+
+	// Stop concurrently with Collect and with itself to exercise the race detector.
+	var wg sync.WaitGroup
+	for i := 0; i < 3; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			c.Stop()
+		}()
+		go func() {
+			defer wg.Done()
+			_, cerr := c.Collect(ctx)
+			assert.NoError(t, cerr)
+		}()
+	}
+	wg.Wait()
+	stoppedAt := time.Now()
+	c.Stop() // a repeated Stop must not panic
+
+	waitCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	c.WaitForBackground(waitCtx)
+	require.NoError(t, waitCtx.Err(), "WaitForBackground must return once Stop cancels the first run")
+
+	assert.True(t, c.SlowCollectedAt().IsZero(), "a stopped run must not advance SlowCollectedAt")
+	_, present := c.RawAttributes(ctx)[testPackageAttr]
+	assert.False(t, present, "a stopped run keeps no partial result")
+
+	// Wait until the re-collection interval has long elapsed, then confirm no run starts.
+	require.Eventually(t, func() bool {
+		return time.Since(stoppedAt) > 10*interval
+	}, 30*time.Second, interval)
+	for i := 0; i < 3; i++ {
+		dna, err = c.Collect(ctx)
+		require.NoError(t, err)
+		require.NotNil(t, dna)
+	}
+	assert.NotEmpty(t, c.RawAttributes(ctx), "RawAttributes still returns facts after Stop")
+	assert.EqualValues(t, 1, sw.calls.Load(), "no slow run starts after Stop")
+	select {
+	case <-started:
+		t.Fatal("a slow run started after Stop")
+	default:
+	}
+}
+
+func TestCollectorStop_BeforeCollectStartsNoRun(t *testing.T) {
+	sw := &filePackageCollector{}
+	c, _ := newFilePackageCollector(t, "pkg-v1", sw, WithSlowCollectionInterval(time.Millisecond))
+	c.Stop()
+
+	dna, err := c.Collect(t.Context())
+	require.NoError(t, err)
+	require.NotNil(t, dna)
+	assert.NotEmpty(t, c.RawAttributes(t.Context()))
+	assert.EqualValues(t, 0, sw.calls.Load(), "Stop before Collect means no slow run")
+	assert.True(t, c.SlowCollectedAt().IsZero())
+}

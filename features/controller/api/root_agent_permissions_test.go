@@ -347,3 +347,118 @@ func TestRootAgentPermissions_AdminCertPrincipalIsLimited(t *testing.T) {
 	rec = serve(http.MethodGet, "/api/v1/accounts", nil)
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 }
+
+// rootAgentDenials returns the authorization.root_agent_denied events, read back
+// through the audit manager.
+func rootAgentDenials(t *testing.T, server *Server) []*business.AuditEntry {
+	t.Helper()
+	ctx := context.Background()
+	require.NoError(t, server.auditManager.Flush(ctx))
+	entries, err := server.auditManager.QueryEntries(ctx,
+		&business.AuditFilter{Actions: []string{"authorization.root_agent_denied"}})
+	require.NoError(t, err)
+	return entries
+}
+
+func assertRootAgentRefusalDetails(t *testing.T, e *business.AuditEntry, reason string) {
+	t.Helper()
+	assert.Equal(t, business.AuditResultDenied, e.Result)
+	assert.Contains(t, e.Details, auditKeySoftwareAuthenticator)
+	assert.Equal(t, true, e.Details[auditKeyRootScope])
+	assert.Equal(t, reason, e.Details[auditKeyReason])
+	assert.NotEmpty(t, e.Details["method"])
+	assert.NotEmpty(t, e.Details["request_path"])
+}
+
+// TestRootAgentRefusalAudit_AdminCertRecordsChannelAndSerial covers a root agent that
+// came with an admin certificate: both refusals record the mtls channel and the
+// certificate's serial.
+func TestRootAgentRefusalAudit_AdminCertRecordsChannelAndSerial(t *testing.T) {
+	t.Run("permission outside the allowlist", func(t *testing.T) {
+		f := newFlaggedAgent(t, "audit-cert-perm")
+		peer := f.bindNewCert(t, "audit-cert-perm")
+
+		rec := f.serve(http.MethodGet, "/api/v1/accounts", peer, nil)
+		require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+		assert.Equal(t, "INSUFFICIENT_PERMISSIONS", errCode(t, rec.Body.Bytes()))
+
+		denied := rootAgentDenials(t, f.server)
+		require.Len(t, denied, 1)
+		e := denied[0]
+		assert.Equal(t, "mtls", e.Details[auditKeyChannel])
+		assert.Equal(t, peer.SerialNumber.String(), e.Details[auditKeyCertSerial])
+		assert.Equal(t, "account:list", e.Details["permission_id"])
+		assert.Equal(t, http.MethodGet, e.Details["method"])
+		assertRootAgentRefusalDetails(t, e, reasonRootAgentPermissionNotAllowed)
+	})
+
+	t.Run("account write refused as ROOT_AGENT_LIMITED", func(t *testing.T) {
+		f := newFlaggedAgent(t, "audit-cert-write")
+		peer := f.bindNewCert(t, "audit-cert-write")
+		p := f.server.extractAdminPrincipal(requestWithTLSCert(http.MethodGet, "/api/v1/test", peer))
+		require.NotNil(t, p)
+		require.True(t, p.RootAgent)
+
+		rec := postAccount(t, f.server, p, AccountRequest{Username: "audit-cert-new", RootScope: true})
+		require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+		assert.Equal(t, errCodeRootAgentLimited, errCode(t, rec.Body.Bytes()))
+
+		denied := rootAgentDenials(t, f.server)
+		require.Len(t, denied, 1)
+		e := denied[0]
+		assert.Equal(t, "mtls", e.Details[auditKeyChannel])
+		assert.Equal(t, peer.SerialNumber.String(), e.Details[auditKeyCertSerial])
+		assert.NotContains(t, e.Details, "permission_id")
+		assert.Equal(t, http.MethodPost, e.Details["method"])
+		assertRootAgentRefusalDetails(t, e, "root_agent_creates_root_scope")
+	})
+}
+
+// TestRootAgentRefusalAudit_SessionRecordsChannelWithoutSerial covers a cfg Bearer
+// session of a flagged account through the real router: both refusals record the
+// cfg_bearer channel and no certificate serial.
+func TestRootAgentRefusalAudit_SessionRecordsChannelWithoutSerial(t *testing.T) {
+	f := newAgentFixture(t)
+	bearer := f.agentBearer(t)
+
+	rec := f.agentRequest(t, bearer, http.MethodGet, "/api/v1/accounts", "")
+	require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+	assert.Equal(t, "INSUFFICIENT_PERMISSIONS", errCode(t, rec.Body.Bytes()))
+
+	rec = f.agentTappedRequest(t, bearer, http.MethodPost, "/api/v1/accounts",
+		`{"username":"audit-session-root","root_scope":true}`, "account:create")
+	require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+	assert.Equal(t, errCodeRootAgentLimited, errCode(t, rec.Body.Bytes()))
+
+	denied := rootAgentDenials(t, f.server)
+	require.Len(t, denied, 2)
+	byReason := map[interface{}]*business.AuditEntry{}
+	for _, e := range denied {
+		assert.Equal(t, "cfg_bearer", e.Details[auditKeyChannel])
+		assert.NotContains(t, e.Details, auditKeyCertSerial)
+		byReason[e.Details[auditKeyReason]] = e
+	}
+	perm := byReason[reasonRootAgentPermissionNotAllowed]
+	require.NotNil(t, perm)
+	assert.Equal(t, "account:list", perm.Details["permission_id"])
+	assertRootAgentRefusalDetails(t, perm, reasonRootAgentPermissionNotAllowed)
+	write := byReason["root_agent_creates_root_scope"]
+	require.NotNil(t, write)
+	assert.NotContains(t, write.Details, "permission_id")
+	assertRootAgentRefusalDetails(t, write, "root_agent_creates_root_scope")
+}
+
+func TestAuthChannelAuditName(t *testing.T) {
+	for channel, want := range map[AuthChannel]string{
+		AuthChannelUnknown:         "unknown",
+		AuthChannelWebCookie:       "web_cookie",
+		AuthChannelCfgBearer:       "cfg_bearer",
+		AuthChannelMTLS:            "mtls",
+		AuthChannelAPIKey:          "api_key",
+		AuthChannelRelay:           "relay",
+		AuthChannelAutomationGrant: "automation_grant",
+		AuthChannel(99):            "unknown",
+	} {
+		assert.Equal(t, want, authChannelAuditName(channel), "channel %d", channel)
+	}
+}

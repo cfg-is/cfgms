@@ -32,24 +32,37 @@ var agentGuideVendorDenylist = []string{
 	"datto", "connectwise", "kaseya", "ninjaone", "salt", "terraform", "puppet", "ansible",
 }
 
-// Issue #6600: the guide's account-creation contract. agentGuideTenantAgent is
-// the name the guide gives the tenant-scoped agent, as account and as local
-// authenticator; the root agent account is root-agent-1.
+// The guide's presence-tap contract (Issue #6600, reworked by epic #6576).
+// agentGuideTenantAgent is the name the guide gives the tenant-scoped agent, as
+// account and as local authenticator; the root agent account is root-agent-1.
 const (
 	agentGuideTenantAgent       = "agent-1"
-	agentGuideRootScopeHeading  = "Account creation and module approval need a root-scope identity"
+	agentGuideTenant            = "acme-corp" // the tenant of agent-1, as the guide shows it
+	agentGuideTapHeading        = "Account creation and module approval need a presence tap"
 	cfgAccountCreateCommandPath = "cfg account create"
 )
 
-// agentGuideAccountCreationPhrases are the statements of the guide's root-scope
-// identity section that TestAgentOnboardingGuide_AccountCreationNeedsRootScopeIdentity
-// pins (matched on the lower-cased guide).
-var agentGuideAccountCreationPhrases = []string{
-	agentGuideRootScopeHeading,
+// agentGuideTapPhrases are the statements of the guide's presence-tap section that
+// TestAgentOnboardingGuide_TenantAccountGivesItsOwnTap pins (matched on the
+// lower-cased text of that section only): a tenant account with a passkey gives its own tap, the tap
+// adds no permission, and the tenant stays the boundary.
+var agentGuideTapPhrases = []string{
+	agentGuideTapHeading,
+	"gives that tap itself",
+	"a tap adds no permission",
+	"in its own tenant",
 	"webauthn:assert-presence",
 	"403 INSUFFICIENT_PERMISSIONS",
-	"presence tap",
 	"tenant crossing",
+}
+
+// agentGuideRetiredPhrases are statements of the retired root-only rule. The guide
+// must not make them again (matched on the lower-cased guide).
+var agentGuideRetiredPhrases = []string{
+	"need a root-scope identity",
+	"no tenant account can hold",
+	"tenant-scoped account cannot give",
+	"which no tenant-scoped account can",
 }
 
 var (
@@ -696,20 +709,20 @@ func selectedAuthenticatorOf(call cfgCall, flags map[string]string) string {
 	return name
 }
 
-// tenantAgentAccountCreate returns every call that runs `cfg account create` as
-// tenantAgent: with `--authenticator <tenantAgent>` or
-// `--authenticator=<tenantAgent>`, before or after the command words, or with
-// CFGMS_AUTHENTICATOR=<tenantAgent> in its env (see selectedAuthenticatorOf).
-// The command is resolved through root, so the value of another flag cannot
-// hide the command words. A call that does not resolve is an error.
-func tenantAgentAccountCreate(root *cobra.Command, calls []cfgCall, tenantAgent string) ([]cfgCall, error) {
+// accountCreateCallsAs returns every call that runs `cfg account create` as the
+// authenticator name: with `--authenticator <name>` or `--authenticator=<name>`,
+// before or after the command words, or with CFGMS_AUTHENTICATOR=<name> in its
+// env (see selectedAuthenticatorOf). The command is resolved through root, so the
+// value of another flag cannot hide the command words. A call that does not
+// resolve is an error.
+func accountCreateCallsAs(root *cobra.Command, calls []cfgCall, name string) ([]cfgCall, error) {
 	var found []cfgCall
 	for _, call := range calls {
 		cmd, flags, err := resolveCfgInvocation(root, call.args)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", call, err)
 		}
-		if cmd.CommandPath() == cfgAccountCreateCommandPath && selectedAuthenticatorOf(call, flags) == tenantAgent {
+		if cmd.CommandPath() == cfgAccountCreateCommandPath && selectedAuthenticatorOf(call, flags) == name {
 			found = append(found, call)
 		}
 	}
@@ -726,23 +739,76 @@ func runsAsAuthenticator(root *cobra.Command, calls []cfgCall, name string) bool
 	return false
 }
 
-// accountCreationContractProblems checks the text of the guide against the
-// account-creation contract (features/controller/api/assurance.go:
-// account:create needs a fresh presence proof, and the presence routes need
-// webauthn:assert-presence, which only a root-scope identity holds). It returns
-// one line for each way doc breaks it: the root-scope identity section or one of
-// its statements is gone, or a code block has tenantAgent run `cfg account create`.
-func accountCreationContractProblems(root *cobra.Command, doc, tenantAgent string) ([]string, error) {
+// tapSectionOf returns the text of the section headed agentGuideTapHeading: from its
+// heading line to the next heading of the same or a higher level (fewer or equal #),
+// ignoring lines inside fenced code blocks. ok is false when the heading is absent.
+func tapSectionOf(doc string) (section string, ok bool) {
+	heading := regexp.MustCompile(`^(#{2,6})[ \t]+` + regexp.QuoteMeta(agentGuideTapHeading) + `[ \t]*$`)
+	anyHeading := regexp.MustCompile(`^(#{1,6})[ \t]+\S`)
+	var out []string
+	level, inFence := 0, false
+	for _, line := range strings.Split(doc, "\n") {
+		if codeFenceRE.MatchString(line) {
+			inFence = !inFence
+		}
+		if level == 0 {
+			if m := heading.FindStringSubmatch(line); m != nil && !inFence {
+				level, ok = len(m[1]), true
+				out = append(out, line)
+			}
+			continue
+		}
+		if m := anyHeading.FindStringSubmatch(line); m != nil && !inFence && len(m[1]) <= level {
+			break
+		}
+		out = append(out, line)
+	}
+	return strings.Join(out, "\n"), ok
+}
+
+// accountCreateCallsInTenant returns the calls accountCreateCallsAs finds that also
+// target tenant with --tenant-id (the flag value, `--tenant-id=<t>` or `--tenant-id <t>`).
+func accountCreateCallsInTenant(root *cobra.Command, calls []cfgCall, name, tenant string) ([]cfgCall, error) {
+	as, err := accountCreateCallsAs(root, calls, name)
+	if err != nil {
+		return nil, err
+	}
+	var found []cfgCall
+	for _, call := range as {
+		_, flags, err := resolveCfgInvocation(root, call.args)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", call, err)
+		}
+		if flags["tenant-id"] == tenant {
+			found = append(found, call)
+		}
+	}
+	return found, nil
+}
+
+// tapContractProblems checks the text of the guide against the presence-tap
+// contract (features/controller/api: a principal of a passkey account holds
+// webauthn:assert-presence, tenant-scoped accounts included, and a tap adds no
+// permission). It returns one line for each way doc breaks it: the presence-tap
+// section or one of its statements is gone, the guide states the retired
+// root-only rule, or its tenant agent no longer shows `cfg account create`.
+func tapContractProblems(root *cobra.Command, doc, tenantAgent, tenant string) ([]string, error) {
 	var problems []string
 
-	heading := regexp.MustCompile(`(?im)^#{2,6}[ \t]+` + regexp.QuoteMeta(agentGuideRootScopeHeading) + `[ \t]*$`)
-	if !heading.MatchString(doc) {
-		problems = append(problems, fmt.Sprintf("the guide has no section headed %q", agentGuideRootScopeHeading))
+	section, found := tapSectionOf(doc)
+	if !found {
+		problems = append(problems, fmt.Sprintf("the guide has no section headed %q", agentGuideTapHeading))
+	}
+	lowerSection := strings.ToLower(section)
+	for _, phrase := range agentGuideTapPhrases {
+		if !strings.Contains(lowerSection, strings.ToLower(phrase)) {
+			problems = append(problems, fmt.Sprintf("the presence-tap section must state %q", phrase))
+		}
 	}
 	lower := strings.ToLower(doc)
-	for _, phrase := range agentGuideAccountCreationPhrases {
-		if !strings.Contains(lower, strings.ToLower(phrase)) {
-			problems = append(problems, fmt.Sprintf("the guide must state %q", phrase))
+	for _, phrase := range agentGuideRetiredPhrases {
+		if strings.Contains(lower, strings.ToLower(phrase)) {
+			problems = append(problems, fmt.Sprintf("the guide must not state the retired root-only rule %q", phrase))
 		}
 	}
 
@@ -753,24 +819,24 @@ func accountCreationContractProblems(root *cobra.Command, doc, tenantAgent strin
 	// The check below looks for tenantAgent by name, so the guide must still run
 	// its tenant agent under that name; otherwise a renamed agent passes unseen.
 	if !runsAsAuthenticator(root, calls, tenantAgent) {
-		problems = append(problems, fmt.Sprintf("no cfg command in the guide runs as the tenant agent %q", tenantAgent))
+		return append(problems, fmt.Sprintf("no cfg command in the guide runs as the tenant agent %q", tenantAgent)), nil
 	}
-	offending, err := tenantAgentAccountCreate(root, calls, tenantAgent)
+	creating, err := accountCreateCallsInTenant(root, calls, tenantAgent, tenant)
 	if err != nil {
 		return nil, err
 	}
-	for _, call := range offending {
-		problems = append(problems, fmt.Sprintf("the tenant-scoped agent cannot create accounts, but the guide shows `%s`", call))
+	if len(creating) == 0 {
+		problems = append(problems, fmt.Sprintf("the guide must show the tenant agent %q running `cfg account create --tenant-id %s`", tenantAgent, tenant))
 	}
 	return problems, nil
 }
 
-// TestAgentOnboardingGuide_AccountCreationNeedsRootScopeIdentity pins the
-// guide's account-creation contract (Issue #6600): no code block has the
-// tenant-scoped agent run `cfg account create`, and the guide still says that
-// account creation needs a presence tap only a root-scope identity can give.
-func TestAgentOnboardingGuide_AccountCreationNeedsRootScopeIdentity(t *testing.T) {
-	problems, err := accountCreationContractProblems(rootCmd, readAgentOnboardingGuide(t), agentGuideTenantAgent)
+// TestAgentOnboardingGuide_TenantAccountGivesItsOwnTap pins the guide's
+// presence-tap contract: a tenant account with a passkey gives the tap for the
+// actions its permissions allow in its own tenant, a tap adds no permission, and
+// the guide shows the tenant agent creating an account in its tenant.
+func TestAgentOnboardingGuide_TenantAccountGivesItsOwnTap(t *testing.T) {
+	problems, err := tapContractProblems(rootCmd, readAgentOnboardingGuide(t), agentGuideTenantAgent, agentGuideTenant)
 	require.NoError(t, err)
 	for _, problem := range problems {
 		t.Error(problem)
@@ -832,13 +898,13 @@ func TestAgentOnboardingDocChecks_RejectBadInput(t *testing.T) {
 		assert.Empty(t, ipv4LiteralRE.FindAllString("version 1.2.3", -1))
 	})
 
-	// Issue #6600: the tenant-agent `account create` check.
+	// Authenticator selection for `cfg account create`: which calls run as agent-1.
 	found := func(t *testing.T, line string) []string {
 		t.Helper()
 		calls, err := cfgCalls([]string{line})
 		require.NoError(t, err)
 		require.Len(t, calls, 1, "the line must hold one cfg call")
-		offending, err := tenantAgentAccountCreate(rootCmd, calls, agentGuideTenantAgent)
+		offending, err := accountCreateCallsAs(rootCmd, calls, agentGuideTenantAgent)
 		require.NoError(t, err)
 		var out []string
 		for _, call := range offending {
@@ -847,23 +913,23 @@ func TestAgentOnboardingDocChecks_RejectBadInput(t *testing.T) {
 		return out
 	}
 	for name, line := range map[string]string{
-		"tenant agent account create, flag before the command":                "cfg --authenticator agent-1 account create --username x --tenant-id acme-corp",
-		"tenant agent account create, flag=value after it":                    "cfg account create --authenticator=agent-1 --username x",
-		"tenant agent account create, flag=value before it":                   "cfg --authenticator=agent-1 account create --username x",
-		"tenant agent account create, flag after the command":                 "cfg account create --username x --authenticator agent-1",
-		"tenant agent account create, a flag value between the command words": "cfg account --url https://controller.example.com create --authenticator agent-1 --username x",
-		"tenant agent account create, environment variable":                   "CFGMS_AUTHENTICATOR=agent-1 cfg account create --username x --tenant-id acme-corp",
-		"tenant agent account create, flag wins over the env":                 "CFGMS_AUTHENTICATOR=root-agent-1 cfg --authenticator agent-1 account create --username x",
-		"tenant agent account create, last flag wins":                         "cfg --authenticator root-agent-1 account create --username x --authenticator agent-1",
-		"tenant agent account create, quoted authenticator name":              `cfg --authenticator "agent-1" account create --username x`,
+		"agent-1 account create, flag before the command":                "cfg --authenticator agent-1 account create --username x --tenant-id acme-corp",
+		"agent-1 account create, flag=value after it":                    "cfg account create --authenticator=agent-1 --username x",
+		"agent-1 account create, flag=value before it":                   "cfg --authenticator=agent-1 account create --username x",
+		"agent-1 account create, flag after the command":                 "cfg account create --username x --authenticator agent-1",
+		"agent-1 account create, a flag value between the command words": "cfg account --url https://controller.example.com create --authenticator agent-1 --username x",
+		"agent-1 account create, environment variable":                   "CFGMS_AUTHENTICATOR=agent-1 cfg account create --username x --tenant-id acme-corp",
+		"agent-1 account create, flag wins over the env":                 "CFGMS_AUTHENTICATOR=root-agent-1 cfg --authenticator agent-1 account create --username x",
+		"agent-1 account create, last flag wins":                         "cfg --authenticator root-agent-1 account create --username x --authenticator agent-1",
+		"agent-1 account create, quoted authenticator name":              `cfg --authenticator "agent-1" account create --username x`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			assert.Equal(t, []string{strings.ReplaceAll(line, `"`, "")}, found(t, line), "the check must report the line")
 		})
 	}
 	for name, line := range map[string]string{
-		"root agent account create is allowed":                 "cfg --authenticator root-agent-1 account create --username x --tenant-id acme-corp",
-		"root agent account create by environment is allowed":  "CFGMS_AUTHENTICATOR=root-agent-1 cfg account create --username x --tenant-id acme-corp",
+		"root agent account create":                            "cfg --authenticator root-agent-1 account create --username x --tenant-id acme-corp",
+		"root agent account create by environment":             "CFGMS_AUTHENTICATOR=root-agent-1 cfg account create --username x --tenant-id acme-corp",
 		"root agent flag wins over a tenant agent environment": "CFGMS_AUTHENTICATOR=agent-1 cfg --authenticator root-agent-1 account create --username x",
 		"operator account create without an authenticator":     "cfg account create --username agent-1 --tenant-id acme-corp",
 		"tenant agent running another command":                 "cfg --authenticator agent-1 account software-authenticator agent-admin --enabled=true",
@@ -877,41 +943,95 @@ func TestAgentOnboardingDocChecks_RejectBadInput(t *testing.T) {
 	t.Run("a call that does not resolve is an error, not a pass", func(t *testing.T) {
 		calls, err := cfgCalls([]string{"cfg --authenticator agent-1 account no-such-verb"})
 		require.NoError(t, err)
-		_, err = tenantAgentAccountCreate(rootCmd, calls, agentGuideTenantAgent)
+		_, err = accountCreateCallsAs(rootCmd, calls, agentGuideTenantAgent)
 		assert.Error(t, err)
 	})
 
 	// The contract check on the real guide, changed in the ways the test exists to
-	// catch. TestAgentOnboardingGuide_AccountCreationNeedsRootScopeIdentity is the
-	// check on the guide as it is.
+	// catch. TestAgentOnboardingGuide_TenantAccountGivesItsOwnTap is the check on
+	// the guide as it is.
 	guide := readAgentOnboardingGuide(t)
-	t.Run("guide without the root-scope identity section", func(t *testing.T) {
-		cut := cutSection(t, guide, "#### "+agentGuideRootScopeHeading, "## ")
+	t.Run("guide without the presence-tap section", func(t *testing.T) {
+		cut := cutSection(t, guide, "#### "+agentGuideTapHeading, "## ")
 		require.NotEqual(t, guide, cut)
-		problems, err := accountCreationContractProblems(rootCmd, cut, agentGuideTenantAgent)
+		problems, err := tapContractProblems(rootCmd, cut, agentGuideTenantAgent, agentGuideTenant)
 		require.NoError(t, err)
 		joined := strings.Join(problems, "\n")
 		assert.Contains(t, joined, "no section headed")
-		assert.Contains(t, joined, "webauthn:assert-presence")
-		assert.Contains(t, joined, "403 INSUFFICIENT_PERMISSIONS")
+		assert.Contains(t, joined, "a tap adds no permission")
 	})
-	t.Run("guide with a tenant agent account create line", func(t *testing.T) {
-		line := "cfg --authenticator agent-1 account create --username x --tenant-id acme-corp"
-		problems, err := accountCreationContractProblems(rootCmd, guide+"\n```bash\n"+line+"\n```\n", agentGuideTenantAgent)
+	for _, phrase := range agentGuideRetiredPhrases {
+		t.Run("guide that states the retired rule "+strconv.Quote(phrase), func(t *testing.T) {
+			problems, err := tapContractProblems(rootCmd, guide+"\nThe guide says: "+phrase+".\n", agentGuideTenantAgent, agentGuideTenant)
+			require.NoError(t, err)
+			require.Len(t, problems, 1)
+			assert.Contains(t, problems[0], "retired root-only rule")
+			assert.Contains(t, problems[0], phrase)
+		})
+	}
+	t.Run("guide whose tap section lacks the presence-permission statement", func(t *testing.T) {
+		section, ok := tapSectionOf(guide)
+		require.True(t, ok)
+		require.Contains(t, section, "`webauthn:assert-presence`")
+		changed := strings.Replace(guide, section, strings.ReplaceAll(section, "webauthn:assert-presence", "the presence permission"), 1)
+		require.NotEqual(t, guide, changed)
+		problems, err := tapContractProblems(rootCmd, changed, agentGuideTenantAgent, agentGuideTenant)
 		require.NoError(t, err)
 		require.Len(t, problems, 1)
-		assert.Contains(t, problems[0], line)
+		assert.Contains(t, problems[0], "webauthn:assert-presence")
 	})
-	t.Run("guide with the tenant agent account create line in the environment form", func(t *testing.T) {
-		line := "CFGMS_AUTHENTICATOR=agent-1 cfg account create --username x --tenant-id acme-corp"
-		problems, err := accountCreationContractProblems(rootCmd, guide+"\n```bash\n"+line+"\n```\n", agentGuideTenantAgent)
+	t.Run("a tap statement outside the tap section does not satisfy it", func(t *testing.T) {
+		section, ok := tapSectionOf(guide)
+		require.True(t, ok)
+		moved := strings.Replace(guide, section, strings.ReplaceAll(section, "tenant crossing", "a crossing"), 1)
+		require.NotEqual(t, guide, moved)
+		require.Contains(t, strings.ToLower(moved), "tenant crossing", "the phrase is still elsewhere in the guide")
+		problems, err := tapContractProblems(rootCmd, moved, agentGuideTenantAgent, agentGuideTenant)
 		require.NoError(t, err)
 		require.Len(t, problems, 1)
-		assert.Contains(t, problems[0], line)
+		assert.Contains(t, problems[0], "tenant crossing")
+	})
+	t.Run("the tap section ends at the next heading of its level or higher", func(t *testing.T) {
+		section, ok := tapSectionOf("## A\n\n#### " + agentGuideTapHeading + "\n\nbody\n```bash\n# not a heading\n```\n##### deeper\nmore\n### Next\nafter\n")
+		require.True(t, ok)
+		assert.Contains(t, section, "more")
+		assert.Contains(t, section, "# not a heading")
+		assert.NotContains(t, section, "after")
+	})
+	t.Run("guide whose tenant agent no longer creates an account", func(t *testing.T) {
+		changed := strings.ReplaceAll(guide, "cfg --authenticator agent-1 account create", "cfg --authenticator root-agent-1 account create")
+		require.NotEqual(t, guide, changed)
+		problems, err := tapContractProblems(rootCmd, changed, agentGuideTenantAgent, agentGuideTenant)
+		require.NoError(t, err)
+		require.Len(t, problems, 1)
+		assert.Contains(t, problems[0], "running `cfg account create --tenant-id acme-corp`")
+	})
+	t.Run("guide whose tenant agent creates in another tenant", func(t *testing.T) {
+		changed := strings.ReplaceAll(guide, "cfg --authenticator agent-1 account create --username ops-user-1 --tenant-id acme-corp",
+			"cfg --authenticator agent-1 account create --username ops-user-1 --tenant-id other-tenant")
+		require.NotEqual(t, guide, changed)
+		problems, err := tapContractProblems(rootCmd, changed, agentGuideTenantAgent, agentGuideTenant)
+		require.NoError(t, err)
+		require.Len(t, problems, 1)
+		assert.Contains(t, problems[0], "--tenant-id "+agentGuideTenant)
+	})
+	t.Run("account create in its own tenant is found, in another tenant is not", func(t *testing.T) {
+		for line, want := range map[string]int{
+			"cfg --authenticator agent-1 account create --username x --tenant-id acme-corp":    1,
+			"cfg --authenticator agent-1 account create --username x --tenant-id=acme-corp":    1,
+			"cfg --authenticator agent-1 account create --username x --tenant-id other-tenant": 0,
+			"cfg --authenticator agent-1 account create --username x":                          0,
+		} {
+			calls, err := cfgCalls([]string{line})
+			require.NoError(t, err)
+			got, err := accountCreateCallsInTenant(rootCmd, calls, agentGuideTenantAgent, agentGuideTenant)
+			require.NoError(t, err)
+			assert.Len(t, got, want, line)
+		}
 	})
 	t.Run("guide whose tenant agent has another name", func(t *testing.T) {
 		renamed := strings.ReplaceAll(guide, "--authenticator agent-1", "--authenticator agent-9")
-		problems, err := accountCreationContractProblems(rootCmd, renamed, agentGuideTenantAgent)
+		problems, err := tapContractProblems(rootCmd, renamed, agentGuideTenantAgent, agentGuideTenant)
 		require.NoError(t, err)
 		require.Len(t, problems, 1)
 		assert.Contains(t, problems[0], "runs as the tenant agent")
@@ -932,7 +1052,7 @@ func TestAgentOnboardingDocChecks_RejectBadInput(t *testing.T) {
 		t.Helper()
 		calls, err := cfgCalls(block)
 		require.NoError(t, err)
-		offending, err := tenantAgentAccountCreate(rootCmd, calls, agentGuideTenantAgent)
+		offending, err := accountCreateCallsAs(rootCmd, calls, agentGuideTenantAgent)
 		require.NoError(t, err)
 		out := []string{}
 		for _, call := range offending {
@@ -983,16 +1103,19 @@ func TestAgentOnboardingDocChecks_RejectBadInput(t *testing.T) {
 	t.Run("an exported authenticator selects the later calls of its code block", func(t *testing.T) {
 		export := "export CFGMS_AUTHENTICATOR=agent-1"
 		line := "cfg account create --username x --tenant-id acme-corp"
-		problems, err := accountCreationContractProblems(rootCmd, guide+"\n```bash\n"+export+"\n"+line+"\n```\n", agentGuideTenantAgent)
+		calls, err := cfgCallsInBlocks(codeBlocks("```bash\n" + export + "\n" + line + "\n```\n"))
 		require.NoError(t, err)
-		require.Len(t, problems, 1)
-		assert.Contains(t, problems[0], line)
+		found, err := accountCreateCallsAs(rootCmd, calls, agentGuideTenantAgent)
+		require.NoError(t, err)
+		require.Len(t, found, 1)
+		assert.Contains(t, found[0].String(), line)
 
 		// The export ends with its code block.
-		problems, err = accountCreationContractProblems(rootCmd,
-			guide+"\n```bash\n"+export+"\n```\n\ntext\n\n```bash\n"+line+"\n```\n", agentGuideTenantAgent)
+		calls, err = cfgCallsInBlocks(codeBlocks("```bash\n" + export + "\n```\n\ntext\n\n```bash\n" + line + "\n```\n"))
 		require.NoError(t, err)
-		assert.Empty(t, problems)
+		found, err = accountCreateCallsAs(rootCmd, calls, agentGuideTenantAgent)
+		require.NoError(t, err)
+		assert.Empty(t, found)
 	})
 	t.Run("a quoted | does not split the line", func(t *testing.T) {
 		calls, err := cfgCalls([]string{`cfg tenant break-glass acme-corp --reason account_recovery --justification "a|b"`})

@@ -43,7 +43,7 @@ Read these with the Read tool. A link is not proof that you read a file.
 ### What the caller passes
 
 ```
-<kind> <body_file> [--title "<title>"] [--item <ITEM_ID>] [--pin-update] [--release-private] [--protected-approved] [--cap <c1,c2>]
+<kind> <body_file> [--title "<title>"] [--item <ITEM_ID>] [--pin-update] [--release-private] [--cap <c1,c2>]
 ```
 
 | Argument | Meaning |
@@ -54,7 +54,6 @@ Read these with the Read tool. A link is not proof that you read a file.
 | `--item <ITEM_ID>` | The work already exists as a project item. Read its body with `project-queue.sh get-item`; `<body_file>` is then optional and, when given, replaces the item's body. Which statuses you accept: see [An existing project item](#an-existing-project-item---item). |
 | `--pin-update` | Only the `refresh-pins` hand-off passes it: a corrected body for a pin-bump issue that is already at `Ready`. |
 | `--release-private` | Only Reeve passes it, and only after the founder said that the body of a legacy private draft may be public. `/orc` never passes it. It counts only as a separate argument after `--item <ITEM_ID>`, with an explicit kind `fix` or `feature`. With the kind `auto`, or in any other place, ignore it and REJECT with `kind`. |
-| `--protected-approved` | Only Reeve passes it, and only after the founder approved the protected files that a body asks for. `/orc` never passes it. Two forms: (1) after `--item <ITEM_ID>` with an explicit kind `fix` or `feature`, for an owner's follow-up and its supervisor note "Protected paths asked for by the run were removed: …"; (2) after `fix <body_file>`, for a pin body (title `deps: …`) and its line "Protected files this bump changes: …". With `auto`, or in any other place, REJECT with `kind`. |
 | `--cap` | `cap:*` capability tags (`docs/product/roadmap.md`, Capability Tags). Optional. |
 
 A caller starts you with the `Agent` tool, `subagent_type: techlead`, and puts
@@ -132,17 +131,12 @@ Three rules on the route:
   `feature`. File it with `file-fix --pin`.
 - A pin body starts with the plain line
   `Protected files this bump changes: <files or none>`. When it names
-  files:
-  - without `--protected-approved`: REJECT with
-    `question:pin body changes protected files: <files>; to approve, Reeve runs techlead "fix <body_file> --protected-approved" on the founder's yes`,
-    with the body file's path in place of `<body_file>`;
-  - with `--protected-approved` (form 2 above): list exactly those files
-    under `## Protected Paths`, one exact file path per list item, and leave
-    the plain line out of the body you file. A name that is not an exact
-    file path is a REJECT with `question`. File it with `file-fix-protected`
-    (not `file-fix --pin`, which refuses the section).
-  Never add `## Protected Paths` to a pin body without the flag. A line that
-  says `none`: leave it out of the body you file.
+  files, list exactly those files under `## Protected Paths` by check 5,
+  one exact file path per list item, and leave the plain line out of the
+  body you file. A name that is not an exact file path is a REJECT with
+  `question`. File it with `file-fix-protected` (not `file-fix --pin`,
+  which refuses the section). A line that says `none`: leave it out of the
+  body you file.
 
 **`auto` (the Draft drain).** Decide the kind yourself. A `fix` needs a named
 contract that the behaviour breaks, quoted in the body: a `file:line` of the
@@ -368,14 +362,6 @@ form the parser reads:
     work never touches, or one that `## Files In Scope` or the body gives no
     reason for, is a REJECT with `scope`. Add the section yourself when the
     work needs a protected path the caller left out.
-  - **Two exceptions keep their founder gate.** A pin body (see `## Route`)
-    and an owner's follow-up (an item whose line 1 is
-    `<!-- owner-followup -->`) follow their
-    own rules, not the paragraph above: a `## Protected Paths` section in
-    either needs `--protected-approved`, and you never add one there. A pin
-    body or follow-up that arrives with its own `## Protected Paths` section
-    and no `--protected-approved` is a REJECT with
-    `question:protected paths in a pin body or follow-up: <paths>; the founder or Reeve decides`.
   - Each entry under `## Protected Paths` is one list item with an exact
     repository-relative file path in backticks (a ` — reason` after it is
     allowed): no glob, no directory, no `.` or `..`.
@@ -390,22 +376,16 @@ form the parser reads:
     in their `.claude/tooling/` form here (for example
     `.claude/tooling/scripts/pipeline-helper.sh` and
     `.claude/tooling/scripts/fsm/snapshot.py`), `.claude/settings.json`,
-    `.claude/settings.local.json` and every path under `.github/workflows/`.
-    - A body that lists a path under `.github/workflows/` is a REJECT with
-      `question:<paths> change GitHub workflows; build it in an interactive session`.
-      Workflow changes are founder work in an interactive session, never a
-      pipeline issue. One exception: a pin body (see `## Route`) filed with
-      `--protected-approved`, whose change to each workflow file is only a
-      version, SHA, digest or checksum pin: the same action or image name,
-      and only its ref changes. A swap to another action or image is not a
-      pin. File it by the pin rules; the founder's approval on the host
-      still applies. Put "every other line of these workflow files" in its
-      `## Out of Scope`: the approval unlocks the whole file, and nothing at
-      build time limits the owner to the pin lines. A pin body that changes
-      anything else in a workflow file gets the REJECT above.
-    - For any other path in the list you may still file the body. Name each
-      such path in your explanation and say that it needs the founder's
-      approval on the host.
+    `.claude/settings.local.json`, `.github/dependabot.yml` and
+    `.github/codeql/codeql-config.yml`. A body that lists one is a REJECT
+    with `question:<paths> are gate files; build it in an interactive session`.
+  - A CI path (`.github/workflows/**`, `.github/actions/**`,
+    `.github/scripts/**`, `.github/ci-images.yml`) goes to the judge only
+    for a pin-only change: the same action or image name, and only its
+    version, SHA, digest or checksum changes. Write its entry exactly
+    ``- `<path>` -- pin-only: version, SHA, digest or checksum pins; every other line of these workflow files is out of scope``.
+    The build refuses any other CI change. Any other CI change is a REJECT
+    with `question:<paths> change GitHub workflows; build it in an interactive session`.
   - Leave `## Protected Paths` out when the work changes no protected path.
 - **Use only `##` headings.** A `###` inside `## Dependencies` or
   `## Files In Scope` is read as part of that section.
@@ -532,7 +512,7 @@ no epic. Add `## Protected Paths` when needed.
    `./.claude/tooling/scripts/pipeline-helper.sh file-fix-protected "<title>" <body_file> [--cap <tag>]...`
    instead. It runs every `file-fix` check (not `--pin`), refuses a body
    without the section, and prints `PROTECTED_PATHS:#<N>:<path>` for each
-   path after the `CREATED_ISSUE` line. An approved pin body is filed this way too.
+   path after the `CREATED_ISSUE` line. A pin body with protected files is filed this way too.
    `file-fix-protected` does not take `--pin`, so that issue does not get
    the `dependencies` label; say so in your explanation. It writes no
    approval record and prints `PROTECTED_APPROVAL:#<N>:pending`. Orc runs
@@ -610,18 +590,11 @@ quote it: REJECT with `private:held for the founder`, write the record, and stop
   line 1, `<!-- owner-followup -->`, and may have put a line near the top
   that starts `Protected paths asked for by the run were removed: …`.
   Leave both lines out of the body you file: the marker is a routing mark,
-  not content. Never add a `## Protected Paths` section for a follow-up on
-  your own. When the note names paths:
-  - without `--protected-approved`: REJECT with
-    `question:protected paths asked for by the run: <paths>; the founder or Reeve decides`,
-    so that the request reaches the founder;
-  - with `--protected-approved` (the founder said yes, through Reeve): list
-    exactly the paths the note names under `## Protected Paths` in the body
-    you file, one per list item, each an exact file path. No glob and no
-    directory: the owner run matches exact paths only, so a glob unlocks
-    nothing. A note entry that is not an exact file path is a REJECT with
-    `question`. A fix with this section is filed with `file-fix-protected`.
-    Otherwise create the issue from
+  not content. When the note names paths, list exactly those under
+  `## Protected Paths` by check 5, one exact file path per list item; a
+  note entry that is not an exact file path is a REJECT with `question`. A
+  fix with this section is filed with `file-fix-protected`.
+  Create the issue from
   your checked body with the fix or feature steps above, then remove the old
   draft so that it is not built twice:
   `./.claude/tooling/scripts/project-queue.sh delete-item <OLD_ITEM_ID>`.

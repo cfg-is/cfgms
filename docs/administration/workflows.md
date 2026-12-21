@@ -49,6 +49,17 @@ cfg workflow permissions set nightly-maintenance --version 1.2.0 --permission st
 
 `set` without `--permission` sets an empty list, which still marks the version edited. In the web console the workflow drawer has a **Permissions** tab with the same list. See [Workflow Version Permissions](../api/rest-api.md#workflow-version-permissions) for the routes.
 
+### Where an outbound step sends
+
+An `http`, `webhook` or `notify` step writes the scheme, host and port of its URL literally in the workflow. Only the path, query and fragment, and the body and headers, may use `{{ }}` templates, so a run input, a variable, a trigger payload or an earlier step's output can never move a request to another host. The rule is the same for a run now, a schedule, an event and an automation grant.
+
+```yaml
+url: "https://hooks.acme-corp.example:8443/deploy/{{ .env }}"   # saved
+url: "https://{{ .host }}/deploy"                               # refused
+```
+
+Saving (create or update, from `cfg` or the web console) a workflow whose step builds the scheme, host or port from a template is refused with `400`: `step "<name>": the scheme, host and port of an outbound step's URL must be written literally in the workflow; only the path, query and body may come from inputs, variables or earlier steps`. The dry-run routes (`POST /api/v1/workflows/validate`, `POST /api/v1/workflows/parse-yaml`) report it as an issue, and a stored version that carries such a step cannot be published. A step that reaches the controller another way is refused when it runs. To use another host, edit the literal host and save a new version. An `api` step names a built-in provider operation and has no URL.
+
 ### cfg workflow list
 
 List all workflow definitions registered on the controller.
@@ -341,7 +352,7 @@ The one-step workflow is never saved or published: it adds nothing to the script
 so the controller builds it from the script version whenever it is run. It runs only while
 a person published the script version with a tap (`POST /api/v1/scripts/{id}/versions`,
 `script:publish`, a tap) or approved it with a tap (`content-approval:approve`, the script
-approvals of the web console), and that person's account still exists. As for a workflow
+approvals of the web console), and that person's account exists or, after it was deleted, the controller holds that person's deleted-account record. A person deleted with no such record (an account removed as an earlier release did) leaves nothing that stands. As for a workflow
 publication, that person being disabled or no longer holding the permission does not stop
 the version; a revocation of what the person set up does, for a publish or approval made
 before it or within about a minute after it. The same person publishing the version
@@ -356,8 +367,10 @@ hash covers the library that holds the script and the script content, so it chan
 either does. On the controller the flow is:
 
 1. Optionally, `GET /api/v1/scripts/{id}/versions/{version}/run-workflow` shows whether
-   the script version runs now (`published` or `unpublished`). It needs `workflow:read`
-   and `script:admin`.
+   the script version runs now (`published` or `unpublished`). It needs `workflow:execute`
+   only, as the library read that picks the script does (`GET /api/v1/scripts`: `script:admin`,
+   or `workflow:execute` for the run-pick view of id, name, description, shell, version and
+   parameters, with no script content).
 2. Run it: `POST /api/v1/workflows/script-run-<id>/execute` with
    `{"version": "<version>", "inputs": {"targets": "tag:web", "param_zone": "eu"}}`
    (`workflow:execute`; no `workflow:write` or `workflow:publish`). A person takes a tap; a
@@ -405,6 +418,20 @@ the read is refused (`409` `WORKFLOW_NAME_AMBIGUOUS`): `cfg` prints the holders 
 `--origin <tenant>` that picks one, and nothing runs. `--origin` is sent on the read and on
 the run. `--skip-offline` is not available for a library script.
 
+`workflow:execute` in the run tenant is the only permission the run itself needs. A person
+who holds only that cannot list stewards (`steward:list`) or read the execution (`workflow:read`),
+so: with `--yes` cfg runs without the matched-stewards preview and says the stewards could not
+be listed; without `--yes` it refuses before anything runs and names `--yes` and
+`steward:list`. When the execution cannot be read for the run ID, cfg prints the execution ID
+and that the run started (exit 0; `--json` gives `execution_id` and an empty `run_id`);
+`--wait` returns an error that says the run started and that following it needs
+`workflow:read`, because the run ID is learned only from that read. `--json` prints an
+array with one entry per matched steward (`key`, `success`, and `payload` with `run_id`
+and `execution_id`); when the stewards could not be listed it has the same shape, with one
+entry whose `key` is the `--target` selector as given. `cfg script list` and `cfg script show <id>`
+read the library with `script:admin` as before, or with `workflow:execute` alone as the
+run-pick view.
+
 #### From the web UI
 
 The script run panel (Scripts, then a row of the library table) shows whether the script
@@ -416,6 +443,13 @@ workflow in the run list and the run detail. Inline commands (Run command) stay
 outside workflows. When more than one library of the chain holds the script, the panel
 lists the holders in a Library select; the one you pick is sent as `?origin=` on the read
 and on the run, and nothing runs until you pick.
+
+A person who holds `workflow:execute` and not `script:admin` picks and runs a script in the
+same panel: the library table loads the run-pick view (name, description, shell, version,
+parameters), the approvals, privilege and permission-list panels are not offered, an
+unpublished version cannot be run, and a refused steward listing does not block the run (the
+confirm step has no count). When reading the execution is refused, the panel says the run
+started, names the execution, and says that following it needs `workflow:read`.
 
 #### On a schedule or on an event
 
@@ -430,7 +464,7 @@ parameter values as its `variables`: `targets` (a selector inside each run tenan
 `param_<name>` (literal values). Every fire runs that version with exactly those run
 inputs, in the trigger's tenants (its scope). Set-up refuses a script version no person published
 with a tap (`version_not_published`), and a fire is refused (`version_not_verified`) once
-that no longer holds (the publisher was disabled or lost `script:publish`) or the content
+that no longer holds (an administrator revoked what the publisher set up, or the publisher was deleted and the controller holds no deleted-account record of them; the publisher being disabled or losing `script:publish` does not stop it) or the content
 the script version builds is no longer the pinned content (its content, or the library that
 holds it, changed). A script id more than one library of the trigger tenant's chain holds is
 refused at set-up and at fire (`version_not_found`). Set-up also refuses (`400 inputs_invalid`) stored inputs the version does not take: no
@@ -957,27 +991,27 @@ A trigger decides who may start which workflow version, and where. What a run ma
 
 ### When the owner's access changes
 
-A trigger keeps running when its owner's access changes (the account is disabled, a permission or a role is removed, or the account moves to another tenant), and so does its pinned version's publication when its publisher's access changes: verification checks the publication's passkey signature against the credential registered to the publisher account, never whether that account is enabled or holds `workflow:publish`. Such a change never stops, by itself, anything that person set up; only a revocation of what they set up does (below), and it stops their triggers and their publications at once. Deleting the account is different: it stops the person's publications, and it decides their triggers as described for a deleted owner below. The person stays the recorded owner, and the trigger's fires, and the runs it already started, go on as before. An owner of the root tenant (root-scope, or an account of the root tenant) runs a trigger below the root tenant only while an active ADR-025 crossing allows it, else that tenant is left out (`owner_lost_access`). Changing or creating a trigger, and claiming one, still needs the person's current access.
+A trigger keeps running when its owner's access changes (the account is disabled, a permission or a role is removed, or the account moves to another tenant), and so does its pinned version's publication when its publisher's access changes: verification checks the publication's passkey signature against the credential registered to the publisher account, never whether that account is enabled or holds `workflow:publish`. A change to a person's access never stops, by itself, anything that person set up; only a revocation of what they set up does (below), and it stops their triggers and their publications at once. The person stays the recorded owner, and the trigger's fires, and the runs it already started, go on as before. An owner of the root tenant (root-scope, or an account of the root tenant) runs a trigger below the root tenant only while an active ADR-025 crossing allows it, else that tenant is left out (`owner_lost_access`). Changing or creating a trigger, and claiming one, still needs the person's current access.
 
-A **deleted** owner is decided on what the controller kept of the account. Deleting an account (`DELETE /api/v1/accounts/{username}`) first writes a deleted-account record to the same secret store: the account's ID, username, tenant, root scope, software-authenticator flag, registered passkey public keys and revoked credential IDs, and when it was deleted. It holds no secret, and no account list, lookup or login ever reads it as an account. If it cannot be written the delete fails (`500 ACCOUNT_DELETE_FAILED`) and the account stays, disabled. At each fire, and for each run the trigger already started, an owner with no account record is decided as follows:
+A **deleted** owner is decided on what the controller kept of the account. Deleting an account (`DELETE /api/v1/accounts/{username}`) first writes a deleted-account record to the same secret store: the account's ID, username, tenant, root scope, software-authenticator flag, registered passkey public keys and revoked credential IDs, bound admin certificates (serial, fingerprint, label and times) and when it was deleted, taken from the account as stored at the end of the delete. It holds no secret, and no account list, lookup or login ever reads it as an account. If it cannot be written the delete fails (`500 ACCOUNT_DELETE_FAILED`) and the account stays, disabled. At each fire, and for each run the trigger already started, an owner with no account record is decided as follows:
 
 - **Deleted, and not root-bound** (the deleted account was not root-scope and did not live in the root tenant): the trigger keeps running, in its own tenant and in every tenant of its scope, exactly as for a disabled owner. It is never stopped for the delete, and the runs name the deleted person as owner.
 - **Root-bound, or not known** (the deleted account was root-scope or lived in the root tenant, or there is no deleted-account record, for example the account was deleted by an earlier release): the controller cannot show that the trigger is not root-owned, so a trigger outside the root tenant does not fire (`owner_deleted`), a run it already started ends at its next step, relay call or send, and the trigger is stopped once it has been refused, fire after fire, for at least five minutes (below). A trigger of the root tenant keeps running as it did for the live owner: it reaches nothing outside the root tenant.
 - If the deleted-account record cannot be read, or the root tenant cannot be resolved, the fire is refused with `authorization_unavailable` and the trigger is not stopped.
 
-A **deleted publisher's** publications stop verifying: a version a deleted person published is refused for a manual run by another person, a trigger fire (`version_not_verified`) and an automation grant run alike, until a person who may publish publishes it again. Disabling the publisher or removing their `workflow:publish` does not stop their publications; deleting the account does.
+A **deleted publisher's** publications keep verifying too: verification checks the signature against the passkey public keys the deleted-account record keeps, so a version a deleted person published still runs, for a manual run by another person, a trigger fire and an automation grant run alike, until what that person set up is revoked (below). An account deleted by an earlier release has no deleted-account record, and its publications stop verifying; a deleted-account record that cannot be read refuses the publication.
 
 An administrator who changes or removes a person's access can also **revoke what the person set up**: every trigger and schedule the account owns, in every tenant, and every workflow version the account published. The controller first stores one set-up revocation record for the account (kept after the account is deleted). Every run start reads it: a publication whose publish ceremony began before it, or within about a minute after it (an allowance for clock skew between controller nodes), stops verifying, so a manual run, a trigger fire (`version_not_verified`) and an automation grant run of that version are refused in every tenant, whoever owns the trigger, until a person who may publish publishes the version again. Each revoked trigger becomes `inactive`, `stopped` records `owner_access_revoked`, the time and the administrator (`by`), and it carries the attention marker `stopped`. A run it already started ends at its next step, relay call or send. A trigger claimed by someone else in the meantime is not revoked; one already revoked is left as it is. A revoked trigger cannot be enabled (`409 TRIGGER_REVOKED`), an update or a disable keeps it revoked, and only a claim resumes it, under the person who claims it; a trigger an administrator had disabled before it was revoked stays disabled after the claim. An update, enable, disable or claim that meets a change stored by another node or request meanwhile (a revocation, a stop, another update) never overwrites it: it is decided again on the fresh trigger, and if the trigger changes again it answers `409 TRIGGER_CHANGED` (reload and retry).
 
-The choice is offered where the access is changed: `revoke_set_up: true` in the body of `PUT /api/v1/accounts/{username}`, and `?revoke_set_up=true` on `DELETE /api/v1/accounts/{username}` and on `DELETE /api/v1/rbac/subjects/{id}/roles/{role_id}` (for a subject that is an account). `POST /api/v1/accounts/{username}/revoke-set-up` revokes on its own, for example when a compromise is found later, and `GET /api/v1/accounts/{username}/set-up` lists what a revoke would stop. The revocation runs only after the account change was written. Each response lists the triggers revoked (`revoked_set_up`) and any that could not be (`revoke_failed`, with `revoke_incomplete: true`), naming only triggers in tenants you can see, and says whether the person's publications were revoked (`publications_revoked`; when the record could not be stored it is `false`, `revoke_incomplete` is `true` and the triggers are still revoked: retry with the standalone route). The account change's audit event records the choice (`revoke_set_up`) and its outcome over every tenant (when it was made, `set_up_revoked_at`; whether the publications were revoked, `publications_revoked`; how many triggers were revoked, failed or could not be read; and whether anything was left unrevoked), and each revoked trigger is audited as `trigger.revoke` under its own tenant. See [REST API: what an account set up](../api/rest-api.md#what-an-account-set-up).
+The choice is offered where the access is changed: `revoke_set_up: true` in the body of `PUT /api/v1/accounts/{username}`, and `?revoke_set_up=true` on `DELETE /api/v1/accounts/{username}` and on `DELETE /api/v1/rbac/subjects/{id}/roles/{role_id}` (for a subject that is an account). `POST /api/v1/accounts/{username}/revoke-set-up` revokes on its own, for example when a compromise is found later, and `GET /api/v1/accounts/{username}/set-up` lists what a revoke would stop. For a person already deleted, `GET /api/v1/deleted-accounts` lists the deleted accounts in your scope, `POST /api/v1/deleted-accounts/{id}/revoke-set-up` revokes what that person set up (the same revocation, gate and response) and `GET /api/v1/deleted-accounts/{id}/set-up` lists what it would stop; a deleted person's triggers and publications keep running until then. The revocation runs only after the account change was written. Each response lists the triggers revoked (`revoked_set_up`) and any that could not be (`revoke_failed`, with `revoke_incomplete: true`), naming only triggers in tenants you can see, and says whether the person's publications were revoked (`publications_revoked`; when the record could not be stored it is `false`, `revoke_incomplete` is `true` and the triggers are still revoked: retry with the standalone route, or the deleted-account route after a delete). The account change's audit event records the choice (`revoke_set_up`) and its outcome over every tenant (when it was made, `set_up_revoked_at`; whether the publications were revoked, `publications_revoked`; how many triggers were revoked, failed or could not be read; and whether anything was left unrevoked), and each revoked trigger is audited as `trigger.revoke` under its own tenant; a revoke through the deleted-account route is audited as `account.set_up_revoked` with `deleted: true`. See [REST API: what an account set up](../api/rest-api.md#what-an-account-set-up).
 
 > **Revoke together with the access change.** A revocation alone does not stop the person from claiming the triggers back: a claim needs only their current access. When an account may be compromised, disable it (or remove its trigger and `workflow:execute` permissions) in the same change as the revoke.
 
 > **Rolling upgrades.** A controller node of the previous release that enables or updates a revoked trigger clears the revocation. Finish the upgrade of every controller node before relying on a revocation, and run `POST /api/v1/accounts/{username}/revoke-set-up` again after the upgrade.
 
-In the web console the choice is a checkbox, off by default, in the confirm step of disabling an account, saving a permission list that removes a permission, revoking a role and deleting an account, and each account row has **Revoke what this person set up** for the standalone route; see [Revoking what an account set up in the web console](operator-credentials.md#revoking-what-an-account-set-up-in-the-web-console).
+In the web console the choice is a checkbox, off by default, in the confirm step of disabling an account, saving a permission list that removes a permission, revoking a role and deleting an account, and each account row has **Revoke what this person set up** for the standalone route; the **Deleted accounts** tab offers the same action for each deleted account in your scope; see [Revoking what an account set up in the web console](operator-credentials.md#revoking-what-an-account-set-up-in-the-web-console).
 
-With `cfg`, the choice is `--revoke-set-up` on `cfg account update` and `cfg account delete`; without it nothing is sent: after an update the person's triggers keep running, and after a delete they are decided as described above for a deleted owner. `cfg account set-up <username>` lists what a revoke would stop, and `cfg account revoke-set-up <username>` revokes on its own. All three print `Revoked N schedules and triggers: <ids>`, and `Revoked the workflow versions this person published` when the controller says so; when the revocation is incomplete (the warning says when the publications were not revoked) or the controller does not confirm it they warn on standard error and exit non-zero. The warning names the failed ids and the retry command, except after `cfg account delete`: the account is gone and the standalone route answers 404, so the warning says the triggers not revoked keep running, except one outside the root tenant whose owner was root-bound, which is refused as `owner_deleted` fire after fire and stopped once refused for at least five minutes, and that they can be claimed or deleted (`cfg workflow trigger claim|delete`). A delete with `--revoke-set-up` stores the person's set-up revocation record before the account is removed and fails, leaving the account disabled, when it cannot be stored, so after a delete only triggers can be left unrevoked. `--revoke-set-up` on `cfg account update` is accepted only with `--disabled=true` or `--permission`. See [cfg account](operator-credentials.md#cfg-account-update).
+With `cfg`, the choice is `--revoke-set-up` on `cfg account update`, `cfg account delete` and `cfg role revoke` (the role revoke prints one line, without it, saying that what the person set up keeps running and naming `cfg account revoke-set-up <username>`); without it nothing is sent: after an update the person's triggers keep running, and after a delete they are decided as described above for a deleted owner. `cfg account set-up <username>` lists what a revoke would stop, and `cfg account revoke-set-up <username>` revokes on its own. Each prints `Revoked N schedules and triggers: <ids>`, and `Revoked the workflow versions this person published` when the controller says so; when the revocation is incomplete (the warning says when the publications were not revoked) or the controller does not confirm it they warn on standard error and exit non-zero. The warning names the failed ids and the retry command; after `cfg account delete` the account is gone, so the retry is `cfg account deleted revoke-set-up <id>` (the ID is in `cfg account deleted list`), and the warning says that until then the triggers not revoked keep running, except one outside the root tenant whose owner was root-bound, which is refused as `owner_deleted` fire after fire and stopped once refused for at least five minutes. `cfg account deleted list` lists the deleted accounts in your scope, and `cfg account deleted set-up <id>` and `cfg account deleted revoke-set-up <id>` list and revoke what a deleted person set up, at any time after the delete. A delete with `--revoke-set-up` stores the person's set-up revocation record before the account is removed and fails, leaving the account disabled, when it cannot be stored, so after a delete only triggers can be left unrevoked. `--revoke-set-up` on `cfg account update` is accepted only with `--disabled=true` or `--permission`. See [cfg account](operator-credentials.md#cfg-account-update) and [cfg role revoke](operator-credentials.md#cfg-role-assign-cfg-role-revoke-and-cfg-role-assigned).
 
 ### What stops a trigger, and how it is shown
 
@@ -997,22 +1031,6 @@ An admin lists the triggers that need attention with `GET /api/v1/triggers?atten
 
 > **Upgrade note:** triggers created before this change have no owner and no pinned version. They **do not fire** until a person claims them and pins a published version. A creator recorded in `created_by` is not taken as the owner. List them with `?attention=owner_unknown`.
 
-## Notify Channels for Automated Runs
+## Notify Steps in Automated Runs
 
-A notify step runs when the version's permission list holds `workflow:notify`, whoever triggered the run: a grant-started run follows the same rule as a scheduled run or a run now. The tenant's channel registry stores registered destinations without the URL and lists them; no run consults it today, and a grant-started run follows the same outbound rules as every other run. The workflow that names a destination holds it as written, so keep a secret out of the URL where the workflow is widely readable. A grant-bound run follows no redirect from a notify destination, and a failed delivery reports the scheme and host only. See [automation grants](../security/automation-grants.md#notify-channels-and-notify-steps) for the security properties.
-
-```bash
-# Register a channel (needs a presence tap). The URL is read from a variable so it
-# stays out of shell history; cfg never prints it back.
-cfg automation notify-channel add --name ops-alerts --channel-url "$OPS_ALERTS_URL" [--tenant <id>]
-
-# List the channels of your tenant subtree (name and scheme + host; the registry returns neither the URL nor its hash)
-cfg automation notify-channel list [--tenant <id>]
-
-# Remove a channel (strong session, no tap); removing it changes nothing a run does
-cfg automation notify-channel remove <id>
-```
-
-`--tenant` is optional; a root-scoped caller must name the tenant for `add`, and `list` shows the root tenant's channels when it names none. The URL must be `https`, name a host, carry no user information and contain no template, quote, backslash, space, control or non-ASCII character (percent-encode those); a tenant holds at most 50 channels, and a channel name and a URL are each unique within a tenant. The same actions are available through `POST`, `GET` and `DELETE /api/v1/automation/notify-channels` ([REST API](../api/rest-api.md#notify-channels)).
-
-In the web console the same three actions are on the **Notify channels** screen (`/automation/notify-channels`, listed in the navigation after **Automation grants**). The table shows each channel's name, destination (scheme and host), tenant, creator and creation time, with a **Remove** action behind a confirmation; removing takes effect on the next run. The register form takes a name, an address and a tenant, and saving needs the same presence tap. The form checks the registration rules above before it sends anything (limits counted in bytes); when it refuses, nothing is sent and the address stays in the field so it can be corrected. Once the request is sent the field is cleared, whatever the outcome, and the address is never shown again; while the passkey prompt is open, the pending request is held by the shared step-up handler. The screen says that a failed delivery reports only the host. A dismissed or refused passkey step reads "The passkey step was not completed. Nothing was saved." A success answer is treated as saved even when its body cannot be read.
+A notify, http or webhook step of any run, whoever triggered it, may send only when its version's declared list holds the act (`workflow:notify` or `workflow:call-external`) and the scheme, host and port of its URL are written literally in the workflow (save refuses a templated host, and the run refuses it too). None of these steps follows a redirect to another origin, and a failed request reports the scheme and host only. See [automation grants](../security/automation-grants.md#notify-steps) for the security properties.

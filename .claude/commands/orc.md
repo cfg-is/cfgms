@@ -113,11 +113,14 @@ Never write outside the project. Two exceptions, both in the cfgms-memory checko
    open (a FAILED run or a retry run since the last person's start) is
    refused (`retry_flag_required`) unless the item is at `Ready` or the call has
    `--person-start`. Only `/orc start` (the founder's word) uses
-   `--person-start`. While the item is at `Blocked`, its slice PRs are not
+   `--person-start`; the fix run after an in-scope audit uses `--audit-fix`. While the item is at `Blocked`, its slice PRs are not
    reviewed or enqueued.
    A `Blocked` write that fails is only logged. This command
-   writes the item in two cases only, both after the epic audit: `Done` and
-   `Blocked`. Never set `Fix` on an epic.
+   writes the item in two cases only, both after the epic audit, through
+   `po-act.sh audit-close`: `Done` and `Blocked`. Never set `Fix` on an epic.
+   After an audit whose gaps are all inside the epic's scope, orc starts the
+   fix run with `dispatch --epic <N> --audit-fix <run_id> --audit-base <sha>` (once per person's start), not
+   `--person-start` ([Epic audit](#epic-audit)).
 6. **Never decompose an epic.** There are no stories. Never run
    `pipeline-helper.sh create-story` for an epic.
 7. **Merge through `po-act.sh enqueue` only, for every PR.** Never
@@ -202,9 +205,8 @@ For a watcher event, the main session takes the step numbers from the
 After the subagent returns:
 
 1. Run the [epic audit](#epic-audit) for each epic under `Epic audit due` in
-   the summary. First, run the board write again for each epic whose
-   "audit marker posted, board write failed" line stands
-   ([Epic audit](#epic-audit), Rate limit).
+   the summary. An `audit-close` that stopped at a rate limit (exit 75)
+   runs again first, with the same arguments.
 2. Handle each entry under `Failed runs` in the summary
    ([Failed runs](#failed-runs)).
 3. Handle each PR under `Red PRs` in the summary
@@ -1139,22 +1141,57 @@ marker for `epic-7-ab` does not count for the run `epic-7-a`.
 Skip the epic when `state` is `CLOSED` or `audited` is not 0. The list has
 no memory of a finished audit; that comment is the memory.
 
+**Read what earlier work settled** (canon
+`decisions/2026-12-20-pipeline-speed-plan.md`, item 2):
+
+```bash
+./.claude/tooling/scripts/po-act.sh audit-context <N>
+```
+
+It writes `.pipeline-scratch/audit/context-<N>.md`: the owner's `done.md`
+of the last run, the judge verdict files of the epic in the notes folder
+(`<memory>/areas/<area>/epics/<N>/verdicts/`), the gaps of the previous
+audit (the newest marker that audit-close posted) and the files changed
+since it. The owner can write done.md and the verdict files: they are
+claims, context only, and every criterion still needs evidence on main.
+Its last line is
+`AUDIT_CONTEXT:<N>:<file>:run=<id>:since=<sha|none>:prev=<run|none>:verdicts=<n>:done=<yes|no>:mode=<full|incremental>:why=<reason>`.
+With `mode=incremental`, `since` is the commit the previous audit verified,
+and the audit checks only the previous gaps and what changed after it.
+`mode=full` (`since=none`) after a COMPLETE or redacted audit, after two
+incremental audits, when the base is not reachable, or when a Files In
+Scope path changed. On `AUDIT_CONTEXT_FAILED` or no output, run the audit
+without `contextFile` and `since` (a full audit, `<mode>` is `full`).
+
 **Run** one audit for each epic. `args` must be an object. A string is
 ignored, and the workflow then audits every open epic in report-only mode.
 
 ```
-Workflow({ name: "epic-completion-audit", args: { epic: <N>, close: true } })
+Workflow({ name: "epic-completion-audit", args: { epic: <N>, close: true, contextFile: ".pipeline-scratch/audit/context-<N>.md", since: "<since>" } })
 ```
+
+Leave `since` out when it is `none`. Leave both out when there is no
+context file. `<mode>` below is `incremental` when `results[0].incremental`
+is `true`, else `full`. audit-context fetches origin main first and records
+its mode; `audit-close` refuses a `--mode` that disagrees with that record
+(`AUDIT_CLOSE_REFUSED:<N>:mode_mismatch:<recorded>`): then run the audit
+again from `audit-context`.
 
 **Then:**
 
-Read `results[0].verdict` and `results[0].closed` in the workflow's result.
+Read `results[0].verdict`, `results[0].closed`, `results[0].gapScope`,
+`results[0].handoffs` and `results[0].baseSha` in the workflow's result.
 (The top-level `closed` is a count, not a yes or no.) When `results` is
 empty, the workflow audited nothing: `Needs a person`.
 
+Only a gap in the product (code, tests, product docs, config) makes an epic
+INCOMPLETE. The workflow sorts the other items it finds into `handoffs`:
+`housekeeping` (to orc), `adr` and `canon` (to Reeve). They never make an
+epic INCOMPLETE, whatever the verdict.
+
 - **COMPLETE:** the workflow posts the closeout comment and then closes the
   epic. It closes only after the comment was posted. When
-  `results[0].closed` is true, go on with step 1 below. When it is not
+  `results[0].closed` is true, go on with the close-out below. When it is not
   true, the close step may have stopped before the comment or after it.
   Read the epic's state and its last comment by the OWNER, MEMBER or
   COLLABORATOR associations:
@@ -1165,79 +1202,87 @@ empty, the workflow audited nothing: `Needs a person`.
 
   The closeout text is `results[0].closeoutComment`; when that is the empty
   string, it is the workflow's default sentence
-  `Epic completion audit: COMPLETE. All acceptance criteria verified against origin/develop.`.
+  `Epic completion audit: COMPLETE. All acceptance criteria verified against origin/main.`.
   Compare `last` with the closeout text after trimming leading and trailing
-  whitespace from both. The close step comments right before it closes,
-  and you post nothing on the epic before the close, so a posted closeout
-  comment is the last comment by those associations.
-  - `state` is `CLOSED`: the workflow closed the epic. Go on with step 1.
-  - `state` is `OPEN` and `last` equals the closeout text: the comment is
-    posted and only the close failed. Close the epic with
-    `gh api -X PATCH repos/cfg-is/cfgms/issues/<N> -f state=closed -f state_reason=completed`.
-    Do not post the closeout comment a second time. When the PATCH exits
-    0, go on with step 1; when it fails, list the epic under
-    `Needs a person` with the error and stop here.
+  whitespace from both.
+  - `state` is `CLOSED`, or `state` is `OPEN` and `last` equals the
+    closeout text: go on with the close-out (it closes an open epic).
   - `state` is `OPEN` and `last` does not equal the closeout text: the
-    comment is not posted. Do not close the epic, post no marker and do
-    not set `Done`. Put the epic under `Needs a person`: "epic <N>: audit
-    COMPLETE, closeout comment not posted; the next audit retries". No
-    marker names the run, so the epic stays in `Epic audit due` and the
-    next cycle runs the audit again; its close step posts the comment. (A
-    `manual-…` audit is not in that list: it runs again when the founder
-    asks again.) You never post the closeout comment yourself (rule 11).
+    comment is not posted. Do not close the epic and post no marker. Put the
+    epic under `Needs a person`: "epic <N>: audit COMPLETE, closeout comment
+    not posted; the next audit retries". No marker names the run, so the
+    epic stays in `Epic audit due`. You never post the closeout comment
+    yourself (rule 11).
 
-  Only when the epic is closed (by the workflow, or by the PATCH above):
-  1. post the marker:
-     `./.claude/tooling/scripts/pipeline-helper.sh comment-inline <N> "<!-- cfgms-owner-epic-audit run=<run_id> verdict=COMPLETE -->"`;
-  2. set the item to `Done`:
-     `./.claude/tooling/scripts/project-queue.sh update-field <ITEM_ID> status Done`;
-  3. tell the founder in one line.
+  Close-out:
+  `./.claude/tooling/scripts/po-act.sh audit-close <N> --verdict COMPLETE --expect-run <run_id> --base <baseSha> --mode <mode>`
+  (leave `--base` out when `baseSha` is empty). It sets the item to `Done`,
+  closes the epic when it is open and posts the marker last. Tell the
+  founder in one line.
 - **INCOMPLETE:** the workflow posts nothing.
-  1. Write a body file with the Write tool to `.pipeline-scratch/orc/audit-<N>.md` (repo-relative). Its first line is
-     `<!-- cfgms-owner-epic-audit run=<run_id> verdict=INCOMPLETE -->`. Then
-     one line for each gap, in your own words; never paste the workflow's
-     text (rule 11). Post it:
-     `./.claude/tooling/scripts/pipeline-helper.sh comment <N> <body_file>`.
-  2. Take the epic out of the flow:
-     `./.claude/tooling/scripts/po-act.sh block <N> "Epic audit of owner run <run_id>: INCOMPLETE. No new owner run starts until the founder decides."`
-     `BLOCKED:<N>` prints also when the status write failed; check with
-     `/orc status`.
-  3. Report the gaps to the founder. Leave the epic open. Do not start a new
-     owner run and do not make stories: the founder decides the next step.
-  4. When the founder chooses that a new owner run fixes the gaps: before
-     the person-start, add the gap detail for the next owner (paths,
-     symbols, what to change) at the end of the epic's notes file
+  1. Write a gaps file with the Write tool to
+     `.pipeline-scratch/orc/audit-<N>.md` (repo-relative): one line for each
+     gap in `results[0].gaps`, in your own words; never paste the workflow's
+     text (rule 11). For a security gap write exactly the line
+     `security gap: detail in the notes` (the next audit is then a full one).
+  2. Close out with the scope:
+     `./.claude/tooling/scripts/po-act.sh audit-close <N> --verdict INCOMPLETE --gaps-file .pipeline-scratch/orc/audit-<N>.md --scope <gapScope> --expect-run <run_id> --base <baseSha> --mode <mode>`
+     (`<gapScope>` is `in` or `out` from the result; `out` when it is
+     anything else; leave `--base` out when `baseSha` is empty). It sets the
+     item to `Blocked`, posts the block comment and posts the marker with the
+     gap lines last.
+  3. Add the gap detail for the next owner (paths, symbols, what to change)
+     at the end of the epic's notes file
      `<memory>/areas/<area>/epics/<N>/state.md` (`<memory>` as in
-     [Red and green PRs](#red-and-green-prs)). At that time no owner run
-     is active. Append
-     only: Read the file, then write it again with the old text unchanged
-     and the new section at the end. Then run
-     `./.claude/tooling/scripts/po-act.sh notes-sync`. Then the founder's
-     start, `/orc start <N>` ([Start one owner](#start-one-owner)), which
-     runs `dispatch --epic <N> --item-id <ITEM_ID> --person-start`. Never
-     put task detail in cfgms-canon: canon holds the founder's decisions
-     only. The detail of a security gap goes in the notes file only, never
-     in the issue comment (rule 11).
+     [Red and green PRs](#red-and-green-prs)). No owner run is active now.
+     Append only: Read the file, then write it again with the old text
+     unchanged and the new section at the end. Then run
+     `./.claude/tooling/scripts/po-act.sh notes-sync`. The detail of a
+     security gap goes in the notes file only, never in a comment (rule 11).
+  4. **`gapScope` is `in`** (every gap is inside the epic's declared scope):
+     start the fix run yourself, with no founder start:
+     `./.claude/tooling/scripts/po-act.sh dispatch --epic <N> --item-id <ITEM_ID> --audit-fix <run_id> --audit-base <baseSha>`.
+     It is refused unless the newest marker of the run, posted by
+     audit-close's identity, says `verdict=INCOMPLETE scope=in base=<baseSha>`,
+     and after one fix run since the last person's start; the fix run is
+     recorded before it starts, and when the record cannot be written it does
+     not start (`audit_fix_record_failed`)
+     (`DISPATCH_REFUSED:epic-<N>:audit_fix_<reason>`, for example
+     `audit_fix_audit_fix_used`): then list the epic under `Needs a person`
+     with the line; the founder decides. Without `baseSha` there is no fix
+     run: treat it as `out`. `DISPATCH_DEFERRED` (resources,
+     lease): run the same command in the next cycle. Report the start to the
+     founder in one line. Never add `--person-start` here.
+  5. **`gapScope` is `out`**: leave the epic open and `Blocked`. Do not
+     start a new owner run and do not make stories: report the gaps to the
+     founder, who decides. When the founder chooses a new owner run, it is
+     the founder's start, `/orc start <N>` ([Start one owner](#start-one-owner)),
+     which runs `dispatch --epic <N> --item-id <ITEM_ID> --person-start`,
+     after step 3.
 
-**Rate limit.** When `pipeline-helper.sh comment` fails with a GitHub
-GraphQL rate-limit error, post the same body file through REST, which has
-its own limit:
-`gh api repos/cfg-is/cfgms/issues/<N>/comments -F body=@<body_file>`.
-For a `comment-inline` text, write it to a body file under
-`.pipeline-scratch/orc/` first. The REST post may ask a person for
-approval. Under the same limit, the board write (`Done`, or the status
-write of `po-act.sh block`) can also fail: the marker is then posted, but
-the item is not set. Put the epic under `Needs a person` ("epic <N>: audit
-marker posted, board write failed"). In the next cycle, Part 2 step 1 runs
-the board write again while that line stands, before the check-first read
-(that read skips the epic, because the marker is posted):
-`./.claude/tooling/scripts/project-queue.sh update-field <ITEM_ID> status Done`,
-or for the INCOMPLETE case
-`./.claude/tooling/scripts/project-queue.sh update-field <ITEM_ID> status Blocked`
-(never `po-act.sh block` again: it posts one more public comment). Remove
-the line when the write exits 0. A later tooling helper, `po-act.sh audit-close`
-(cfgms-tooling #150), will replace the manual steps of this section; it
-posts the marker last, to prevent this.
+**Hand-offs** (`results[0].handoffs`, with any verdict):
+
+- `housekeeping` (to orc): do it in this cycle when one of your rules
+  allows it (for example a board write that `audit-close` did not make, or
+  a slice PR to close through the cleanup helpers). Else list it under
+  `Needs a person` in one line.
+- `adr` and `canon` (to Reeve): write one file with the Write tool to
+  `<memory>/areas/shared/handoffs/reeve/<N>-<run_id>.md` with the header of a
+  note (`area: shared`, `author: orc`, `date`, `commit: <baseSha>`,
+  `replaces: none`, `expires: none`) and one line for each item, in your own
+  words. When the file is already there, leave it. Then run
+  `./.claude/tooling/scripts/po-act.sh notes-sync`. Never write into
+  cfgms-canon. Name the file in the summary.
+
+Hand-offs never block the close-out, the fix run or the `Done` status.
+
+**Exit codes of `audit-close`.** `AUDIT_CLOSED:<N>:<verdict>:run=<id>` or
+`AUDIT_CLOSED_ALREADY:…` (exit 0): done. `AUDIT_CLOSE_FAILED:<N>:<step>:rate_limited reset=<UTC>`
+(exit 75): run the same command again after the reset; the marker is posted
+last, so the epic stays in `Epic audit due` until every step is done.
+`AUDIT_CLOSE_FAILED:<N>:<step>:error` (exit 1) or `AUDIT_CLOSE_REFUSED:…`
+(exit 2 or 3): list the epic under `Needs a person` with the line; do not
+retry it in this cycle (rule 14).
 
 After a `po-act.sh` call in this section, run `po-act.sh cycle-end` one
 time: a `po-act.sh` call within 30 minutes after a cycle ends reopens that
@@ -1421,8 +1466,8 @@ Run in the main session, in the background (it can take up to 15 minutes):
   revert).
 - `PROTECTED_JUDGED:#<N>:rejected:<reason>` → `Needs a person`, with the
   reason and: "the founder may say `approve protected for #<N>` to orc".
-  A path on the judge's deny list (its own gate files and
-  `.github/workflows/`) is always rejected; only a person approves those,
+  A gate file or a CI change that is not pin-only is always rejected; only
+  a person approves those,
   with `approve-protected` (below).
 - `PROTECTED_JUDGE_REFUSED:#<N>:already judged ...` → the judge already
   ruled on this exact section. Do not run it again. `Needs a person`: the
@@ -1998,10 +2043,8 @@ so only a comment from a trusted author counts as the marker.
      cycle, each with the exact command from its "Steps for the main
      session" section. A person runs those commands in an interactive
      session; `/refresh-pins` does not run them either.
-   - A pin body that changes protected files (workflow files under
-     `.github/workflows/`, for example) comes back from `techlead` as
-     `TECHLEAD_REJECT:question:pin body changes protected files: …`. Put the
-     line under `Needs a person`: the founder approves through Reeve.
+   - A pin body that changes protected files is filed with
+     `## Protected Paths`; run the [judge](#protected-path-judge) for it.
    - Only when a **pre-approved** step failed, or the skill crashed, is the
      sweep failed: post no marker; the attempt file holds the next try for
      a day.

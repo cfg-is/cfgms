@@ -2149,7 +2149,8 @@ func (s *Server) enrollmentConfinementMiddleware(next http.Handler) http.Handler
 // requirePermission creates middleware that enforces specific permission requirements.
 // Implicit-admin principals (ImplicitAdmin: true) are authorized for every permission,
 // a RootAgent principal for rootAgentPermissions only; all other principals are held to
-// their Permissions slice verbatim.
+// their Permissions slice verbatim, except that a passkey account principal holds the
+// passkeyCeremonyPermissions.
 //
 // The returned handler runs these stages in order, each of which writes its own
 // rejection and reports whether to continue: the permission, the assurance floor, the
@@ -2833,7 +2834,11 @@ func (s *Server) getAuditSeverity(decision *AuthorizationDecision) string {
 // certificate, is RootAgent and holds rootAgentPermissions only (ADR-021 Amendment 11).
 // All other principals — API keys, relay principals, tenant-scoped accounts, and a
 // zero-valued Principal{} — have ImplicitAdmin: false and are held to their Permissions
-// slice verbatim.
+// slice verbatim. The two passkey ceremony permissions (passkeyCeremonyPermissions) are
+// the exception: a principal of a passkey account holds them, and no other principal
+// does, whatever its Permissions slice lists (Epic #6576). Holding them confers nothing
+// else: what the tap then authorizes is decided by the guarded route's own permission and
+// tenant checks.
 //
 // This decides permission BREADTH only, never proof strength. requirePermission
 // consults permissionAssurance immediately after this returns, so an implicit admin
@@ -2857,12 +2862,41 @@ func (s *Server) hasPermission(principal *Principal, permissionID string) bool {
 	if principal.ImplicitAdmin {
 		return true
 	}
+	if passkeyCeremonyPermissions[permissionID] {
+		return s.passkeyAccountPrincipal(principal)
+	}
 	for _, p := range principal.Permissions {
 		if p == permissionID {
 			return true
 		}
 	}
 	return false
+}
+
+// passkeyAccountPrincipal reports whether p is a principal of an account, resolved from
+// the durable account record on a channel a person signs in on: a web session, a cfg
+// session or a bound admin certificate. Such a principal holds the two passkey ceremony
+// permissions; the ceremony handlers still need a passkey the software-authenticator
+// policy permits on that account, and the guarded route still checks its own permission
+// and tenant. API keys, automation grants, relay principals and any principal built
+// without an account never hold them.
+//
+// hasPermission has already answered for root-scope accounts (implicit admin) and the
+// root agent, so p here is a tenant-scoped account. One whose tenant is the root tenant
+// itself, or is unknown, does not hold them: its tenant scope covers every MSP tenant
+// with no ADR-025 crossing (tenantAccessForScope), so a tap there would open a reach into
+// every tenant that root-scope accounts only have inside a crossing (Epic #6576).
+func (s *Server) passkeyAccountPrincipal(p *Principal) bool {
+	if !p.AccountBound || p.Assurance < session.AssuranceBasic || p.GlobalScope || p.TenantID == "" {
+		return false
+	}
+	switch p.Channel {
+	case AuthChannelWebCookie, AuthChannelCfgBearer, AuthChannelMTLS:
+	default:
+		return false
+	}
+	root := s.rootTenantID(context.Background())
+	return root != "" && p.TenantID != root
 }
 
 // csrfMiddleware enforces session-bound double-submit CSRF for unsafe HTTP methods on
@@ -2996,7 +3030,11 @@ var boundaryTenantIDResources = map[string]bool{"notification": true}
 // would silently drop that tenant's stricter policy. Callers must fail closed.
 func (s *Server) resolveAssuranceRequirement(ctx context.Context, tenantID, permissionID string) (Requirement, bool, error) {
 	floor, found := permissionAssurance[permissionID]
-	if s.assurancePolicyStore == nil || s.tenantStore == nil || tenantID == "" {
+	// A tenant override never applies to a passkey ceremony: the tap and the step-up are
+	// how every other requirement is met (an override on them could only lock the
+	// subtree out of both), and handleSetAssurancePolicy refuses new ones, so one stored
+	// before that refusal is ignored here (Epic #6576).
+	if s.assurancePolicyStore == nil || s.tenantStore == nil || tenantID == "" || passkeyCeremonyPermissions[permissionID] {
 		return floor, found, nil
 	}
 
@@ -3011,27 +3049,34 @@ func (s *Server) resolveAssuranceRequirement(ctx context.Context, tenantID, perm
 		if err != nil {
 			return Requirement{}, false, fmt.Errorf("get assurance policy: %w", err)
 		}
-		for _, ov := range policy.Overrides {
-			// overrideAppliesTo matches the exact ID and any pre-rename ID for the same
-			// operation, so a stored override survives a permission-ID rename instead of
-			// silently dropping the admin's raised bar (Issue #3574).
-			if !overrideAppliesTo(ov.PermissionID, permissionID) {
-				continue
-			}
-			found = true
-			if ov.MinOverride != nil {
-				if ovMin := session.AssuranceLevel(*ov.MinOverride); ovMin > result.Min {
-					result.Min = ovMin
-				}
-			}
-			if ov.RequireUserPresence {
-				result.RequireUserPresence = true
-				// A tenant that demands presence withdraws the built-in exemptions.
-				result.PresenceExemptRoutes = nil
-			}
-		}
+		result, found = applyAssuranceOverrides(result, found, policy.Overrides, permissionID)
 	}
 	return result, found, nil
+}
+
+// applyAssuranceOverrides raises result by every override in overrides that applies to
+// permissionID, and reports found as true when one did. An override only ever raises:
+// the higher Min wins, and an override that demands presence also withdraws the built-in
+// exemptions. overrideAppliesTo matches the exact ID and any pre-rename ID for the same
+// operation, so a stored override survives a permission-ID rename instead of silently
+// dropping the admin's raised bar (Issue #3574).
+func applyAssuranceOverrides(result Requirement, found bool, overrides []business.AssurancePolicyOverride, permissionID string) (Requirement, bool) {
+	for _, ov := range overrides {
+		if !overrideAppliesTo(ov.PermissionID, permissionID) {
+			continue
+		}
+		found = true
+		if ov.MinOverride != nil {
+			if ovMin := session.AssuranceLevel(*ov.MinOverride); ovMin > result.Min {
+				result.Min = ovMin
+			}
+		}
+		if ov.RequireUserPresence {
+			result.RequireUserPresence = true
+			result.PresenceExemptRoutes = nil
+		}
+	}
+	return result, found
 }
 
 // authSessionRef identifies the session that authenticated a request and the manager

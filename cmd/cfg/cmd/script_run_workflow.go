@@ -18,6 +18,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -229,6 +230,9 @@ func readRunWorkflowExecution(ctx context.Context, client *APIClient, path, work
 	if err != nil {
 		return nil, err
 	}
+	if res.status == http.StatusForbidden {
+		return nil, &executionReadRefusedError{executionID: execID}
+	}
 	if err := workflowExpectExecution(res, http.StatusOK, "read the run's execution", execID, workflowID); err != nil {
 		return nil, err
 	}
@@ -275,4 +279,66 @@ func runScriptResolveSelector(target, tenant string) string {
 		return target
 	}
 	return tenant + "/" + target
+}
+
+// executionReadRefusedError is the 403 of reading the execution a run now started. The run
+// started (the execute was accepted); the caller may not read the execution to learn its run
+// id, which takes workflow:read.
+type executionReadRefusedError struct{ executionID string }
+
+func (e *executionReadRefusedError) Error() string {
+	return fmt.Sprintf("the run started as execution %s, but reading the execution to learn its run ID is refused: following it needs workflow:read", escapeControl(e.executionID))
+}
+
+// runStartedUnfollowable reports whether err says the run started but its execution cannot
+// be read, and the execution it names.
+func runStartedUnfollowable(err error) (execID string, ok bool) {
+	var refused *executionReadRefusedError
+	if errors.As(err, &refused) {
+		return refused.executionID, true
+	}
+	return "", false
+}
+
+// resolveRunScriptTargets resolves --target inside the run tenant for the multi-host confirm.
+// A principal that may run but not list stewards (workflow:execute without steward:list) gets a
+// 403: with --yes the run goes ahead without the local preview and the matches are nil; without
+// --yes nothing runs, because there is no count to confirm.
+func resolveRunScriptTargets(client *APIClient) ([]StewardInfo, error) {
+	matches, err := resolveOrFailFast(context.Background(), client, runScriptResolveSelector(stewardRunTarget, stewardRunTenant))
+	var refused *apiStatusError
+	if errors.As(err, &refused) && refused.Status == http.StatusForbidden {
+		if !stewardYes {
+			return nil, errors.New("the stewards --target matches cannot be listed with your permissions (steward:list), so there is no count to confirm; nothing was run.\n" +
+				"Pass --yes to run without the preview")
+		}
+		fmt.Fprintln(os.Stderr, "the matched stewards could not be listed (steward:list is not granted); running without the local preview")
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := confirmMultiHost(matches, stewardYes); err != nil {
+		return nil, err
+	}
+	return matches, nil
+}
+
+// emitRunScriptJSON writes the --json output of run-script: the keyed array of
+// emitKeyedDispatchOutput, one entry per matched steward, each with the run and execution IDs.
+// When the matched stewards could not be listed (matches nil: steward:list refused, --yes
+// given) the array has the same shape with one entry keyed by the --target selector as given,
+// so every caller parses one top-level shape.
+func emitRunScriptJSON(matches []StewardInfo, target, runID, execID string) error {
+	payload := map[string]interface{}{"run_id": runID, "execution_id": execID}
+	if matches != nil {
+		return emitKeyedDispatchOutput(matches, payload)
+	}
+	payloadJSON, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("failed to marshal payload: %w", err)
+	}
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode([]KeyedOutputEntry{{Key: target, Success: true, Payload: payloadJSON}})
 }

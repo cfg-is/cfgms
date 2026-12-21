@@ -16,13 +16,21 @@ collection. The first `Collect` starts the slow collection; it is then re-collec
 on an interval (`DefaultSlowCollectionInterval`, 30 minutes; override with
 `WithSlowCollectionInterval`, a non-positive value keeps the default), so software
 or security state that changes after start-up appears in DNA within one interval.
-Only one slow collection runs at a time. `Collect` and `RawAttributes` never wait
-for it: they merge the last completed result. A re-run whose 5-minute context
-expires or is cancelled keeps the previous result and waits one interval before
-the next attempt. `SlowCollectedAt()` returns the completion time of the last kept
-run (zero before the first completes); it is not written into the attributes or
-fragments, so it does not change fragment hashes. Platform factories choose the concrete hardware, network, software
-and security collectors. The `*_linux.go`, `*_windows.go`, `*_darwin.go` sources
+Only one slow collection runs at a time per `Collector`. `Collect` and
+`RawAttributes` never wait for it: they merge the last completed result. A re-run
+whose 5-minute context expires keeps the previous result and waits one interval
+before the next attempt. `Stop()` cancels a slow run in progress, without waiting
+for it, and keeps any new run from starting; a stopped run keeps no partial result
+and does not advance `SlowCollectedAt`, and a stopped first run still releases
+`WaitForBackground`. After `Stop`, `Collect` and `RawAttributes` still return
+facts. In the steward each full controller connection builds its own `Collector`
+and stops it when that connection is disconnected, so repeated connects in one
+process never leave an earlier connection's slow run going; report-only links
+share one `Collector` for the life of the process. `SlowCollectedAt()` returns
+the completion time of the last kept run (zero before the first completes); it is
+not written into the attributes or fragments, so it does not change fragment
+hashes. Platform factories choose the concrete hardware, network, software and
+security collectors. The `*_linux.go`, `*_windows.go`, `*_darwin.go` sources
 and their tests own exact field names and failure/platform availability.
 
 The collector covers host identity/hardware, network interfaces/routing/DNS,

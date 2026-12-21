@@ -14,12 +14,13 @@
  *
  * SetUpResultNotice shows what the change revoked (the triggers, and whether the workflow
  * publications were revoked) and, when the controller says the revocation was incomplete,
- * names what failed with a "Retry revoke" action that calls the standalone route.
+ * names what failed with a "Retry revoke" action that calls the standalone route (for a
+ * deleted account, POST /api/v1/deleted-accounts/{id}/revoke-set-up).
  *
  * Names and IDs come from the controller and render as text nodes only.
  */
 import { useEffect, useState } from 'react'
-import { getAccountSetUp, type SetUpItem, type SetUpRevocation } from './useAccounts.ts'
+import { getAccountSetUp, getDeletedAccountSetUp, type SetUpItem, type SetUpRevocation } from './useAccounts.ts'
 
 export const SET_UP_CHOICE_LABEL = 'Also revoke the schedules, triggers and workflow publications this person set up'
 
@@ -28,11 +29,16 @@ type ListState =
   | { kind: 'loaded'; items: SetUpItem[] }
   | { kind: 'failed' }
 
-export function SetUpList({ username }: { username: string }) {
+/**
+ * The schedules and triggers a revoke would stop: of the live account username, or, with
+ * deletedId, of that deleted account (GET /api/v1/deleted-accounts/{id}/set-up).
+ */
+export function SetUpList({ username, deletedId }: { username: string; deletedId?: string }) {
   const [state, setState] = useState<ListState>({ kind: 'loading' })
   useEffect(() => {
     let cancelled = false
-    getAccountSetUp(username).then(
+    const load = deletedId !== undefined ? getDeletedAccountSetUp(deletedId) : getAccountSetUp(username)
+    load.then(
       (items) => {
         if (!cancelled) setState({ kind: 'loaded', items })
       },
@@ -43,7 +49,7 @@ export function SetUpList({ username }: { username: string }) {
     return () => {
       cancelled = true
     }
-  }, [username])
+  }, [username, deletedId])
 
   if (state.kind === 'loading') {
     return <p role="status" data-testid="set-up-loading">Loading what this person set up…</p>
@@ -93,7 +99,7 @@ export function SetUpChoice({
   checked: boolean
   onChange: (next: boolean) => void
   disabled?: boolean
-  /** The choice is offered with an account delete, which itself stops the person's publications. */
+  /** The choice is offered with an account delete: the sentence says what the delete leaves running. */
   forDelete?: boolean
 }) {
   return (
@@ -110,9 +116,10 @@ export function SetUpChoice({
       </label>
       {forDelete ? (
         <p data-testid="set-up-choice-delete-note">
-          Deleting the account stops every workflow version this person published from verifying until a
-          person who may publish publishes it again. Without this, the schedules and triggers keep running,
-          except as the deleted-owner rule refuses them.
+          Without this, the workflow versions this person published keep verifying after the delete, and the
+          schedules and triggers keep running except as the deleted-owner rule refuses them, until what this
+          person set up is revoked from the Deleted accounts tab. With it, every workflow version they published
+          stops verifying until a person who may publish publishes it again.
         </p>
       ) : (
         <p>
@@ -144,7 +151,10 @@ export function SetUpResultNotice({
 }: {
   username: string
   result: SetUpRevocation
-  /** The change was a delete: the account is gone, so the standalone route cannot retry. */
+  /**
+   * The change was a delete: the account is gone, so the retry goes through its
+   * deleted-account record, and until it succeeds the deleted-owner rule applies.
+   */
   fromDelete: boolean
   retrying: boolean
   retryError: string | null
@@ -171,28 +181,24 @@ export function SetUpResultNotice({
               revoked; they may still verify.{' '}
             </span>
           )}
-          {fromDelete ? (
+          {fromDelete && (
             <span data-testid="set-up-deleted-note">
-              The account was deleted, so the revoke cannot be retried. The triggers that were not
-              revoked keep running, except one outside the root tenant whose owner was root-bound
-              (root-scope or in the root tenant): it is refused as owner_deleted fire after fire and
-              stopped once it has been refused for at least five minutes. They can be claimed or
-              deleted from the trigger list.
+              The account was deleted. Until the revoke is retried, the triggers that were not revoked
+              keep running, except one outside the root tenant whose owner was root-bound (root-scope or
+              in the root tenant): it is refused as owner_deleted fire after fire and stopped once it has
+              been refused for at least five minutes.{' '}
             </span>
-          ) : (
-            <>
-              Retry the revoke.{' '}
-              <button
-                type="button"
-                className="wf-btn-sm-secondary"
-                disabled={retrying}
-                onClick={onRetry}
-                data-testid="set-up-retry-btn"
-              >
-                {retrying ? 'Retrying…' : 'Retry revoke'}
-              </button>
-            </>
           )}
+          Retry the revoke.{' '}
+          <button
+            type="button"
+            className="wf-btn-sm-secondary"
+            disabled={retrying}
+            onClick={onRetry}
+            data-testid="set-up-retry-btn"
+          >
+            {retrying ? 'Retrying…' : 'Retry revoke'}
+          </button>
         </p>
       )}
       {retryError !== null && (

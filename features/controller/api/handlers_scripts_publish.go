@@ -404,14 +404,15 @@ func (s *Server) publicationStands(ctx context.Context, st *ContentApprovalStore
 
 // personRecordStands decides a record the person accountID made at madeAt (a script
 // publication or a tapped approval) by the rule a workflow publication follows
-// (Epic #6490): the account, read fresh, must still exist (a deleted person's record
-// does not stand), its enabled state and permissions are not read, and the person's
+// (Epic #6490): the account, read fresh, must still exist or have left a deleted-account
+// record (accountOrDeletedRecord; a person deleted with no record leaves nothing that
+// stands), its enabled state and permissions are not read, and the person's
 // set-up revocation record (setUpRevokedAt) revokes it when it reaches madeAt
 // (workflow.SetUpRevocationReaches). madeAt is the time the controller wrote when it
 // stored the record (ScriptPublication.PublishedAt, ContentApproval.ApprovedAt), never a
 // time the person sent. A failed read of either record is an error.
 func (s *Server) personRecordStands(ctx context.Context, accountID string, madeAt time.Time) (bool, error) {
-	acct, err := s.loadAccountByIDFresh(ctx, accountID)
+	acct, err := s.accountOrDeletedRecord(ctx, accountID)
 	if err != nil || acct == nil {
 		return false, err
 	}

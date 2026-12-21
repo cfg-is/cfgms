@@ -37,7 +37,6 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -128,26 +127,10 @@ func applyRootCAPEM(transport *http.Transport, caPEM []byte) {
 	transport.TLSClientConfig = tlsConfig
 }
 
-type noRedirectsKey struct{}
-
-// errRedirectNotFollowed is the error of a request that was answered with a redirect
-// while its context forbids redirects. It names no location.
-var errRedirectNotFollowed = errors.New("redirects are not followed")
-
-// withNoRedirects returns a context under which a request made through the client
-// follows no redirect: the destination is exactly the URL named, as for a notify
-// step of a restricted run. Requests under any other context keep redirectPolicy.
-func withNoRedirects(ctx context.Context) context.Context {
-	return context.WithValue(ctx, noRedirectsKey{}, true)
-}
-
-// redirectPolicy is the client's CheckRedirect: none at all under withNoRedirects,
-// otherwise at most 5, each to a permitted URL on the origin of the first request.
+// redirectPolicy is the client's CheckRedirect: at most 5 redirects, each to a
+// permitted URL on the origin of the first request.
 func redirectPolicy(allowPrivate bool) func(*http.Request, []*http.Request) error {
 	return func(req *http.Request, via []*http.Request) error {
-		if forbidden, _ := req.Context().Value(noRedirectsKey{}).(bool); forbidden {
-			return errRedirectNotFollowed
-		}
 		if err := checkRedirect(req, via, allowPrivate); err != nil {
 			return &redirectRefusedError{err: err}
 		}

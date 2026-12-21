@@ -78,3 +78,14 @@ func TestStewardRunResult_PrintsResultColumnForRejectedJob(t *testing.T) {
 	assert.Equal(t, []string{"device-alpha", "failed", "job-001", "rejected", "by", "steward"}, strings.Fields(lines[2]))
 	assert.NotContains(t, output, "unrecognised")
 }
+
+func TestStewardRunResult_PrintsDeduplicatedJob(t *testing.T) {
+	output := runResultOutput(t, []map[string]interface{}{
+		{"job_id": "job-001", "device_id": "device-alpha", "status": "cancelled", "result_code": "deduplicated"},
+	})
+
+	lines := strings.Split(strings.TrimSpace(output), "\n")
+	require.Len(t, lines, 3)
+	assert.True(t, strings.HasSuffix(lines[2], "not run: already queued"), lines[2])
+	assert.NotContains(t, output, "unrecognised result")
+}
