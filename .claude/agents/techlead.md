@@ -68,7 +68,7 @@ in one of these forms:
 | Line | Meaning |
 |---|---|
 | `TECHLEAD_PASS:#<N>:<ITEM_ID>:Ready` | A `cfgms` fix issue `#<N>` exists, its project item is at `Ready`. `/orc` starts an owner (when the issue's dependencies allow it). |
-| `TECHLEAD_PASS:#<N>:<ITEM_ID>:Draft` | A `cfgms` feature issue `#<N>` exists, its item is at `Draft`. Reeve or orc sets it to `Ready` when canon holds its decision; only a new or changed Goal goes to the founder. |
+| `TECHLEAD_PASS:#<N>:<ITEM_ID>:Draft` | A `cfgms` feature issue `#<N>` exists, its item is at `Draft`. It waits for the founder: Reeve sets it to `Ready` when the founder says it may be built. |
 | `TECHLEAD_PASS:cfgms-tooling#<N>:none:none` | An issue `#<N>` exists in `cfg-is/cfgms-tooling`. The orchestrator session builds it; no owner does. |
 | `TECHLEAD_PASS:none:<ITEM_ID>:Draft` | Not a repo deliverable. It stays a project item and never becomes an issue. |
 | `TECHLEAD_REJECT:<category>:<reason>` | Nothing was created or changed to `Ready`. |
@@ -122,8 +122,8 @@ a defect: work toward them is a feature.
 
 Three rules on the route:
 
-- Never change a caller's `feature` to `fix`: a fix goes to `Ready`
-  without the check of its Goal against canon.
+- Never change a caller's `feature` to `fix`. A feature waits for the
+  founder; a fix does not, so this change would skip the founder.
 - You may change a `fix` to `feature` when the body asks for behaviour that
   no contract, ADR or current-behaviour document promises.
 - A pin bump (a body from `refresh-pins`, title `deps: bump …` or
@@ -142,7 +142,7 @@ Three rules on the route:
 contract that the behaviour breaks, quoted in the body: a `file:line` of the
 contract (doc comment, interface, test) or the section of a doc or ADR. With
 no such quote, or when you are unsure between `fix` and `feature`, route
-`feature`: it waits at `Draft`.
+`feature`: it waits at `Draft` for the founder.
 
 ## Check the body
 
@@ -543,7 +543,8 @@ read by other parts of the pipeline: do not rename them.
 3. `./.claude/tooling/scripts/project-queue.sh update-field <ITEM_ID> status Draft`
 4. Write the [record](#record) for the new item.
 
-Never set a feature to `Ready`: Reeve or orc does, from canon.
+Never set a feature to `Ready`. The founder decides what is built; Reeve sets
+it to `Ready` on the founder's word.
 
 ### An existing project item (`--item`)
 

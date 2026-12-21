@@ -762,8 +762,8 @@ holds an owner start; it is information only. Show it under `Owners held`
 or `Owners started` as "may edit the same files as #<N>".
 
 **`Ready` is the start signal.** An issue gets an owner by itself only when
-its project item is at `Ready`. For an epic whose decision canon holds,
-Reeve or orc sets it (only a new or changed Goal waits for the founder) with
+its project item is at `Ready`. For an epic the founder decides that: the
+founder, or Reeve on the founder's word, sets it with
 `./.claude/tooling/scripts/project-queue.sh update-field <ITEM_ID> status Ready`.
 For a fix issue, `techlead` sets it after its check passes.
 The run sets the item to `In Progress` as its last gate, before the owner
@@ -1824,9 +1824,7 @@ new.
 `techlead`'s line:
 
 - `TECHLEAD_PASS:…:Ready`: the next preflight starts an owner (step 6).
-- `TECHLEAD_PASS:…:Draft` (a feature): when canon holds its decision, set
-  it to `Ready` and cite the entry; else ask the founder for its Goal in one
-  line.
+- `TECHLEAD_PASS:…:Draft` (a feature): tell the founder in one line.
 - `TECHLEAD_REJECT:helper_failed:…`: the next full cycle tries again.
   `techlead` counts these in the record (`result: helper_failed`, `count`).
   When a record shows `helper_failed` with a `count` of 3 or more, do not hand
