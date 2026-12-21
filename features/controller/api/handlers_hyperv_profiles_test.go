@@ -352,7 +352,7 @@ func TestHandleHypervProfile_ServiceUnavailable(t *testing.T) {
 // TestHandleRoleConfig_RootAdminTenantTargeting (#2548).
 func TestHandleHypervProfile_RootAdminTenantTargeting(t *testing.T) {
 	server := setupHypervProfileServer(t)
-	rootPrincipal := &Principal{ID: "root-admin", Assurance: session.AssuranceStrong, ImplicitAdmin: true}
+	rootPrincipal := certRootAdminPrincipal("root-admin")
 
 	// Without ?tenant= -> 400.
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/hyperv/profiles", bytes.NewReader(validHypervProfilePayload("infra-profile")))
