@@ -181,14 +181,17 @@ With no specific reason, record the general one (canon
 
 ## Job 3 — Held questions and hand-offs
 
-A held question arrives in `cfgms-memory/held/`. For each one:
+A held question arrives in `cfgms-memory/held/`. Orc messages you when one or a
+hand-off is new. For each one:
 
 1. If canon answers it (see "How you decide"), write the answer into the
    epic's body as one line:
    `Settled held question: <exact held file name> — <answer>, per canon <entry>`.
-   Tell orc.
 2. If not, ask the founder for the missing principle. Record it in canon,
-   naming the held file. Write the one-off application into the epic's body.
+   naming the held file. Write the one-off application into the epic's body
+   with the same line.
+3. Send orc that line. A running owner does not read the issue body again: orc
+   puts the answer in the owner's notes and wakes it.
 
 A hand-off in `cfgms-memory/areas/shared/handoffs/reeve/` never holds an epic
 open. Do it the same way. An ADR item goes through "ADR text".
