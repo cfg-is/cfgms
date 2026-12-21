@@ -10,6 +10,7 @@ import (
 
 	"github.com/cfgis/cfgms/features/modules/stdlib/script"
 	"github.com/cfgis/cfgms/features/tenant"
+	"github.com/cfgis/cfgms/features/workflow"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
@@ -185,7 +186,12 @@ func (s *Server) scriptEntry(ctx context.Context, run *RunBinding, env *automati
 	d, evalErr := env.evaluator.Evaluate(ctx, run.TenantID, vs, owner)
 	entry.State, entry.ApprovalHash = d.State, d.ApprovalHash
 	if evalErr == nil {
+		// A reason that is not an approval may name the library's state or quote the
+		// script header: the grant client sees only what a caller may (Epic #6900).
 		entry.Reason = d.Reason
+		if d.State != ContentDecisionApproved {
+			entry.Reason = workflow.CallerApprovalReason(d.Reason)
+		}
 	}
 	return entry, nil
 }

@@ -300,7 +300,13 @@ func (f *runWorkflowFixture) finished(t *testing.T, rec *httptest.ResponseRecord
 // library.
 func derivedHash(t *testing.T, vs *script.VersionedScript) string {
 	t.Helper()
-	built, err := workflow.BuildScriptRunWorkflow(publishTenant, vs)
+	return derivedHashIn(t, publishTenant, vs)
+}
+
+// derivedHashIn is the canonical hash of the one-step workflow vs builds in owner's library.
+func derivedHashIn(t *testing.T, owner string, vs *script.VersionedScript) string {
+	t.Helper()
+	built, err := workflow.BuildScriptRunWorkflow(owner, vs)
 	require.NoError(t, err)
 	hash, err := workflow.CanonicalWorkflowHash(built)
 	require.NoError(t, err)

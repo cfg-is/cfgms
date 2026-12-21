@@ -379,8 +379,17 @@ func (a *triggerSetupAuthorizer) checkApprovedForAutomation(ctx context.Context,
 		return notApproved
 	}
 	d, err := env.evaluator.EvaluateWorkflow(ctx, t.TenantID, vw, owner)
-	if err != nil || d.State != ContentDecisionApproved {
+	if err != nil {
 		return notApproved
+	}
+	if d.State != ContentDecisionApproved {
+		// Only a safe, actionable reason reaches the caller (workflow.CallerApprovalReason):
+		// the header line to add, or that no approval exists for this exact content.
+		reason := workflow.CallerApprovalReason(d.Reason)
+		if reason == workflow.ApprovalReasonNotApproved {
+			return notApproved
+		}
+		return trigger.NewSetupError(trigger.ErrSetupInvalid, "version_not_approved", "the pinned workflow version is not approved for automation: "+reason)
 	}
 	return nil
 }

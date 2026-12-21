@@ -194,7 +194,7 @@ export default function ScriptApprovalPanel({
     setNotice(null)
     const result = await action()
     setBusyKey(null)
-    if (result.ok) setNotice(done)
+    if (result.ok) setNotice(result.note ? `${done} ${result.note}` : done)
     else setActionError(result.error)
   }
 

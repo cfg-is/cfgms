@@ -92,6 +92,15 @@ describe('triggerReasonSentence', () => {
 })
 
 describe('triggerErrorMessage', () => {
+  it('names the reason a version is not approved when the controller gives one', () => {
+    const message = 'the pinned workflow version is not approved for automation: script header does not request pre-approval for automation: add the line `# cfgms-preapproved: automation` at the top of the script'
+    const text = triggerErrorMessage({ status: 400, code: 'version_not_approved', message, holders: [] }, 'fb')
+    expect(text).toContain('# cfgms-preapproved: automation')
+    expect(triggerErrorMessage({ status: 400, code: 'version_not_approved', message: 'plain', holders: [] }, 'fb')).toBe(
+      triggerReasonSentence('version_not_approved'),
+    )
+  })
+
   it('uses the sentence of a known code', () => {
     expect(triggerErrorMessage({ status: 403, code: 'permission_missing', message: 'x', holders: [] }, 'fb')).toBe(
       triggerReasonSentence('permission_missing'),

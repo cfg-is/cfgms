@@ -33,16 +33,36 @@ func isRunStep(step workflow.Step) bool {
 	return step.Type == workflow.StepTypeScript && (target || params)
 }
 
-// parseRunInputConfig reads the run-input keys of a step config: target_input, a
-// string, and parameter_inputs, a mapping of parameter names to input names.
+// parseRunInputConfig reads the keys of the built-in one-step workflow's step config:
+// target_input, a string; script_approval_hash, a string; and parameter_inputs, a
+// mapping of parameter names to input names.
 func parseRunInputConfig(configMap map[string]interface{}, config *ScriptStepConfig) error {
-	if v, present := configMap[workflow.StepConfigTargetInput]; present {
-		s, ok := v.(string)
-		if !ok {
-			return fmt.Errorf("%s must name a run input", workflow.StepConfigTargetInput)
-		}
-		config.TargetInput = s
+	if err := parseStringKey(configMap, workflow.StepConfigTargetInput, "must name a run input", &config.TargetInput); err != nil {
+		return err
 	}
+	if err := parseStringKey(configMap, workflow.StepConfigScriptApprovalHash, "must be an approval hash", &config.ScriptApprovalHash); err != nil {
+		return err
+	}
+	return parseParameterInputs(configMap, config)
+}
+
+// parseStringKey sets dst to the string value of key when configMap holds it; a value
+// that is not a string is an error naming key and what it must be.
+func parseStringKey(configMap map[string]interface{}, key, must string, dst *string) error {
+	v, present := configMap[key]
+	if !present {
+		return nil
+	}
+	s, ok := v.(string)
+	if !ok {
+		return fmt.Errorf("%s %s", key, must)
+	}
+	*dst = s
+	return nil
+}
+
+// parseParameterInputs reads parameter_inputs, a mapping of parameter names to input names.
+func parseParameterInputs(configMap map[string]interface{}, config *ScriptStepConfig) error {
 	raw, present := configMap[workflow.StepConfigParameterInputs]
 	if !present || raw == nil {
 		return nil

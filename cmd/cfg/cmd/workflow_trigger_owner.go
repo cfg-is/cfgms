@@ -145,14 +145,29 @@ func triggerRefusal(action, id string, res *workflowResult) error {
 	if text == "" {
 		return fmt.Errorf("%s: controller returned status %d", action, e.status)
 	}
-	if e.code == "inputs_invalid" && e.message != "" {
-		// The controller names each refused input: the operator needs that list to fix the flags.
-		text += ": " + triggerText(e.message)
-	}
+	text += triggerRefusalDetail(e.code, e.message)
 	if _, known := triggerCodeSentences[e.code]; known {
 		return fmt.Errorf("%s: %s (%s)", action, text, e.code)
 	}
 	return fmt.Errorf("%s: controller returned status %d: %s", action, e.status, text)
+}
+
+// triggerRefusalDetail is what the controller's message adds to the sentence of a code:
+// for inputs_invalid the list of refused inputs the operator needs to fix the flags, and
+// for version_not_approved the reason (for a script's built-in workflow, the header line
+// to add). It is "" for every other code.
+func triggerRefusalDetail(code, message string) string {
+	switch code {
+	case "inputs_invalid":
+		if message != "" {
+			return ": " + triggerText(message)
+		}
+	case "version_not_approved":
+		if _, reason, ok := strings.Cut(message, ": "); ok && reason != "" {
+			return ": " + triggerText(reason)
+		}
+	}
+	return ""
 }
 
 // triggerCall sends one trigger request and returns the answer when its status is want.

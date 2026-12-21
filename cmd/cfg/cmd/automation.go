@@ -525,6 +525,13 @@ func runAutomationApprove(cmd *cobra.Command, kind, id string) error {
 		return printAutomationJSON(cmd, data)
 	}
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Approved %s %s version %s.\n", kind, escapeControl(id), escapeControl(automationVersion))
+	// The approval stands; the note says why an automation grant does not run it yet.
+	var answer struct {
+		Note string `json:"note"`
+	}
+	if json.Unmarshal(data, &answer) == nil && answer.Note != "" {
+		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Note: %s\n", escapeControl(answer.Note))
+	}
 	return nil
 }
 

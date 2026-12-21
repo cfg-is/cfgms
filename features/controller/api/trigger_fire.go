@@ -734,7 +734,7 @@ func (s *Server) AuthorizeTriggerFire(ctx context.Context, trig *trigger.Trigger
 	plan.CheckedAt = checkedAt
 	if rp.grant != nil {
 		plan.Starter = &grantFireStarter{s: s, engine: s.workflowEngineOrNil(), grant: rp.grant, trig: trig, version: rp.version,
-			firedAt: checkedAt, runNowBy: plan.RunNowBy}
+			versionOwner: plan.OwnerTenant, firedAt: checkedAt, runNowBy: plan.RunNowBy}
 	}
 	return plan, nil
 }
