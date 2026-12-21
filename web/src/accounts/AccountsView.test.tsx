@@ -3078,3 +3078,156 @@ describe('AccountsView — agent key lifecycle', () => {
     expectNoCfgCommand()
   })
 })
+
+// ── Tenant-scoped account: presence tap and step-up (Epic #6576) ───────────────
+//
+// A principal with rootScope false and a tenant (here msp-a) that signed in with a
+// passkey completes the same presence tap and step-up as a root operator. The web app
+// is a plain REST client: no code path hides or refuses the dialog by scope.
+
+describe('AccountsView — tenant-scoped account presence tap and step-up (Epic #6576)', () => {
+  const TENANT_PRINCIPAL = { username: 'msp-admin', tenant_id: 'msp-a', root_scope: false }
+
+  function makeTenantCreateResponse() {
+    return new Response(
+      JSON.stringify({
+        data: {
+          id: 'acc-msp-new',
+          username: 'tech-1',
+          tenant_id: 'msp-a',
+          permissions: [],
+          created_at: '2026-01-01T00:00:00Z',
+          has_outstanding_enrollment_link: true,
+          enrollment_magic_link: 'aabbcc112233445566778899aabbcc1122334455aabb',
+        },
+      }),
+      { status: 201, headers: { 'Content-Type': 'application/json' } },
+    )
+  }
+
+  function stubTenantSession() {
+    vi.stubGlobal('fetch', withSessionProbe(fetchMock, TENANT_PRINCIPAL))
+  }
+
+  async function fillAndSubmitCreate() {
+    renderAccountsView()
+    await waitFor(() => expect(screen.getByTestId('toggle-create-btn')).toBeInTheDocument())
+    fireEvent.click(screen.getByTestId('toggle-create-btn'))
+    fireEvent.change(screen.getByLabelText(/username/i), { target: { value: 'tech-1' } })
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('account-save-btn'))
+    })
+  }
+
+  async function sha256Hex(text: string): Promise<string> {
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))
+    return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('')
+  }
+
+  it('creating an account in msp-a opens the dialog, binds the exact request, taps and retries with the presence token', async () => {
+    stubWebAuthn()
+    stubTenantSession()
+    fetchMock.mockImplementation((url, init) => {
+      const u = String(url)
+      const presence = presenceEndpoint(u)
+      if (presence) return Promise.resolve(presence)
+      if (u === '/api/v1/accounts' && init?.method === 'POST') {
+        return Promise.resolve(
+          presenceToken(init) === TAP_TOKEN ? makeTenantCreateResponse() : presenceChallenge('account:create'),
+        )
+      }
+      return Promise.resolve(makeAccountsResponse([]))
+    })
+    await fillAndSubmitCreate()
+
+    await waitFor(() => expect(screen.getByTestId('step-up-overlay')).toBeInTheDocument())
+    expect(screen.queryByText(/403/)).not.toBeInTheDocument()
+    await runTap()
+    await waitFor(() => expect(screen.getByTestId('enrollment-link-panel')).toBeInTheDocument())
+    expect(screen.queryByTestId('account-save-error')).not.toBeInTheDocument()
+
+    const posts = callsTo('POST', (u) => u === '/api/v1/accounts')
+    expectTapped(posts)
+    const sentBody = String(posts[0]?.[1]?.body)
+    expect(JSON.parse(sentBody)).toMatchObject({ username: 'tech-1' })
+    expect(String(posts[1]?.[1]?.body)).toBe(sentBody)
+
+    const begin = callsTo('POST', (u) => u.includes('presence/begin'))
+    expect(begin).toHaveLength(1)
+    expect(JSON.parse(String(begin[0]?.[1]?.body))).toMatchObject({
+      method: 'POST',
+      path: '/api/v1/accounts',
+      body_hash: await sha256Hex(sentBody),
+      permission_id: 'account:create',
+    })
+    expect(callsTo('POST', (u) => u.includes('presence/finish'))).toHaveLength(1)
+  })
+
+  it('a step-up (elevation) challenge runs elevate/begin and elevate/finish and the retry succeeds', async () => {
+    stubWebAuthn()
+    stubTenantSession()
+    let elevated = false
+    fetchMock.mockImplementation((url, init) => {
+      const u = String(url)
+      const envelope = (data: unknown) =>
+        new Response(JSON.stringify({ data, timestamp: new Date().toISOString() }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      if (u.includes('elevate/begin')) return Promise.resolve(envelope(ASSERTION_OPTIONS))
+      if (u.includes('elevate/finish')) {
+        elevated = true
+        return Promise.resolve(envelope({ assurance: 'strong', elevated_at: '2026-01-01T00:00:00Z' }))
+      }
+      if (u === '/api/v1/accounts' && init?.method === 'POST') {
+        if (elevated) return Promise.resolve(makeTenantCreateResponse())
+        return Promise.resolve(
+          new Response(JSON.stringify({ error: 'step_up_required', required_assurance: 'strong' }), {
+            status: 401,
+            headers: {
+              'Content-Type': 'application/json',
+              'WWW-Authenticate': 'CFGMS-StepUp realm="cfgms", required="strong"',
+            },
+          }),
+        )
+      }
+      return Promise.resolve(makeAccountsResponse([]))
+    })
+    await fillAndSubmitCreate()
+
+    await runTap()
+    await waitFor(() => expect(screen.getByTestId('enrollment-link-panel')).toBeInTheDocument())
+    expect(callsTo('POST', (u) => u.includes('elevate/begin'))).toHaveLength(1)
+    expect(callsTo('POST', (u) => u.includes('elevate/finish'))).toHaveLength(1)
+    expect(fetchMock.mock.calls.some(([u]) => String(u).includes('presence/'))).toBe(false)
+    const posts = callsTo('POST', (u) => u === '/api/v1/accounts')
+    expect(posts).toHaveLength(2)
+    expect(presenceToken(posts[1]?.[1])).toBeNull()
+  })
+
+  it('a 403 INSUFFICIENT_PERMISSIONS after the tap is shown as an error and no account is shown created', async () => {
+    stubWebAuthn()
+    stubTenantSession()
+    fetchMock.mockImplementation((url, init) => {
+      const u = String(url)
+      const presence = presenceEndpoint(u)
+      if (presence) return Promise.resolve(presence)
+      if (u === '/api/v1/accounts' && init?.method === 'POST') {
+        if (presenceToken(init) !== TAP_TOKEN) return Promise.resolve(presenceChallenge('account:create'))
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ error: { code: 'INSUFFICIENT_PERMISSIONS', message: 'permission account:create is required' } }),
+            { status: 403, headers: { 'Content-Type': 'application/json' } },
+          ),
+        )
+      }
+      return Promise.resolve(makeAccountsResponse([]))
+    })
+    await fillAndSubmitCreate()
+
+    await runTap()
+    await waitFor(() => expect(screen.getByTestId('account-save-error')).toBeInTheDocument())
+    expect(screen.queryByTestId('enrollment-link-panel')).not.toBeInTheDocument()
+    expectTapped(callsTo('POST', (u) => u === '/api/v1/accounts'))
+  })
+})
