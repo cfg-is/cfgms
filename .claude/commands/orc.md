@@ -762,8 +762,8 @@ holds an owner start; it is information only. Show it under `Owners held`
 or `Owners started` as "may edit the same files as #<N>".
 
 **`Ready` is the start signal.** An issue gets an owner by itself only when
-its project item is at `Ready`. For an epic the founder decides that: the
-founder, or Reeve on the founder's word, sets it with
+its project item is at `Ready`. For an epic whose decision canon holds,
+Reeve or orc sets it (only a new or changed Goal waits for the founder) with
 `./.claude/tooling/scripts/project-queue.sh update-field <ITEM_ID> status Ready`.
 For a fix issue, `techlead` sets it after its check passes.
 The run sets the item to `In Progress` as its last gate, before the owner
@@ -1466,8 +1466,8 @@ Run in the main session, in the background (it can take up to 15 minutes):
   revert).
 - `PROTECTED_JUDGED:#<N>:rejected:<reason>` → `Needs a person`, with the
   reason and: "the founder may say `approve protected for #<N>` to orc".
-  A path on the judge's deny list (its own gate files and
-  `.github/workflows/`) is always rejected; only a person approves those,
+  A gate file or a CI change that is not pin-only is always rejected; only
+  a person approves those,
   with `approve-protected` (below).
 - `PROTECTED_JUDGE_REFUSED:#<N>:already judged ...` → the judge already
   ruled on this exact section. Do not run it again. `Needs a person`: the
@@ -1824,7 +1824,9 @@ new.
 `techlead`'s line:
 
 - `TECHLEAD_PASS:…:Ready`: the next preflight starts an owner (step 6).
-- `TECHLEAD_PASS:…:Draft` (a feature): tell the founder in one line.
+- `TECHLEAD_PASS:…:Draft` (a feature): when canon holds its decision, set
+  it to `Ready` and cite the entry; else ask the founder for its Goal in one
+  line.
 - `TECHLEAD_REJECT:helper_failed:…`: the next full cycle tries again.
   `techlead` counts these in the record (`result: helper_failed`, `count`).
   When a record shows `helper_failed` with a `count` of 3 or more, do not hand
@@ -2043,10 +2045,8 @@ so only a comment from a trusted author counts as the marker.
      cycle, each with the exact command from its "Steps for the main
      session" section. A person runs those commands in an interactive
      session; `/refresh-pins` does not run them either.
-   - A pin body that changes protected files (workflow files under
-     `.github/workflows/`, for example) comes back from `techlead` as
-     `TECHLEAD_REJECT:question:pin body changes protected files: …`. Put the
-     line under `Needs a person`: the founder approves through Reeve.
+   - A pin body that changes protected files is filed with
+     `## Protected Paths`; run the [judge](#protected-path-judge) for it.
    - Only when a **pre-approved** step failed, or the skill crashed, is the
      sweep failed: post no marker; the attempt file holds the next try for
      a day.
