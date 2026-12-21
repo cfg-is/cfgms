@@ -367,8 +367,8 @@ form the parser reads:
     allowed): no glob, no directory, no `.` or `..`.
   - The section unlocks nothing until this host holds an approval record.
     Orc runs an independent judge (`pipeline-helper.sh protected-judge <N>`)
-    before it starts the owner; the judge writes the record. Any change to
-    the section needs a new verdict. You never run `approve-protected` or
+    before it starts the owner; the judge writes the record. Any edit
+    of the title or body needs a new verdict. You never run `approve-protected` or
     `protected-judge`. Say in your explanation that the issue waits for the
     judge.
   - The judge never approves a path in its `NEVER_APPROVE` list

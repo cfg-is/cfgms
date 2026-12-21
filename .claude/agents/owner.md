@@ -142,10 +142,10 @@ Change the plan when the code teaches you something; write the change down.
   - *Model.* Helpers run on Sonnet unless something says otherwise. The
     named helpers (`developer`, `security-engineer`, the reviewers) carry
     their own model; leave it. For a helper you make up, pass a stronger
-    model only when the job is hard enough that Sonnet would cost you a
-    redo, and say why in your brief on a line that starts with
-    `Model reason:` and gives at least 5 words. In an autonomous session a
-    hook refuses an Opus helper start without that line.
+    model only in two cases, and put one line in your brief: `opus-class:
+    authorization|trust|crypto|concurrency -- <what>`, or `opus-after:
+    <agentId or "description" of the failed Sonnet helper> -- <what failed>`.
+    A hook refuses any other Opus start.
 - **Have the work attacked before you submit it.** Run the `story-review`
   workflow, or start reviewers (`qa-code-reviewer`, `security-engineer`,
   `acceptance-checker`) on the slice. Tell them to find what is wrong, not to

@@ -434,6 +434,7 @@ For a slice PR the preflight gives only the actions below.
 | Output of `review-pr` | Exit | Meaning |
 |---|---|---|
 | `REVIEW_DISPATCHED:<PR>:…` | 0 | The review runs. |
+| `REVIEW_DEFERRED:<PR>:<context>:missing` or `:pending` | 0 | A required check has not reported on the head. Nothing started. The next cycle asks again. |
 | `REVIEW_REFUSED:<PR>:no_story_files_unknown`, `:closing_refs_unknown` or `:tooling_pointer_unknown` (each with `: <hint>`) | 3 | GitHub did not answer. The next cycle tries again. |
 | `REVIEW_REFUSED:<PR>:no_story_product_code (<path>): <hint>` | 3 | A PR with no story changes a path that only a story PR may change. `Needs a person`: "PR #<PR> changes <path>; it needs an issue (Fixes #N)". |
 | `REVIEW_REFUSED:<PR>:no_story_draft`, `:no_story_bad_mode (<path>)`, `:tooling_pointer_not_on_main` or `:tooling_pointer_not_forward` (each with `: <hint>`) | 3 | `Needs a person`, with the line. The hint says what must change (mark it ready; no symlink and no other gitlink; merge the tooling change first; a pointer moves forward only). This repeats each cycle until a person acts. |
@@ -656,7 +657,7 @@ whose body has `<!-- owner-flow -->`. Its `number` is null; use its
     `./.claude/tooling/scripts/po-act.sh dispatch --epic <number> --item-id <item_id>`
     with the entry's `number` and `item_id`. The entry's `command` field has
     no path; do not run it as written.
-  - `not_approved` or `changed` → start nothing. List `#<number>` under
+  - `not_approved`, `changed` or `needs_new_judgement` → start nothing. List `#<number>` under
     `Protected judge`. The main session runs the judge; the next cycle
     starts the owner when the judge approves.
   - `invalid` → start nothing. `Needs a person`, with the
@@ -927,7 +928,7 @@ Orc cycle <UTC time>
 Needs a person: <each item, one line: what, where, the helper's own line>
 Owners started: <epic numbers + run ids>
 Owners held: <epic number: reason>
-Protected judge: <issue numbers whose protected-status was not_approved or changed, from step 6>
+Protected judge: <issue numbers whose protected-status was not_approved, changed or needs_new_judgement, from step 6>
 Failed runs: <one line for each action: diagnose entry, as step 6 says>
 Flakes: <the main session adds this in Part 2: one line for each flake retry: epic, run id, diagnosis, the note path>
 Runs: <one line for each run that is not ended: run id, status, state>
@@ -1435,7 +1436,8 @@ a new run for an epic at `Blocked`.
 An issue's `## Protected Paths` section unlocks protected paths for its
 owner run only with an approval record on this host. An independent judge
 writes that record; the founder is not a required approval step, but may
-approve a section by hand (end of this section).
+approve by hand (end of this section). Any edit of the issue's title or body
+voids the record.
 
 Run in the main session, in the background (it can take up to 15 minutes):
 
@@ -1454,8 +1456,8 @@ Run in the main session, in the background (it can take up to 15 minutes):
   a person approves those,
   with `approve-protected` (below).
 - `PROTECTED_JUDGE_REFUSED:#<N>:already judged ...` → the judge already
-  ruled on this exact section. Do not run it again. `Needs a person`: the
-  section must change (a new hash gets a new judge), or the founder may say
+  ruled on this exact title and body. Do not run it again. `Needs a person`:
+  the issue must change (any edit gets a new judge), or the founder may say
   `approve protected for #<N>` to orc.
 - Any other output or exit → `Needs a person`, with the output.
 
