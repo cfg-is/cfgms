@@ -1121,7 +1121,8 @@ audit, because only the main session has the `Workflow` tool.
 - the cycle summary's `Epic audit due` list;
 - a watcher event `container_exited … run=epic-<N>-… state=REPORT`;
 - the founder asks for the audit of epic `<N>` (for example an epic at
-  `In Progress` with no run). Use the run id `manual-<UTC yyyymmddThhmm>`.
+  `In Progress` with no run). Use the run id `manual-<UTC yyyymmddThhmm>`; a newer audit of an
+  epic that an earlier audit left INCOMPLETE is recorded the same way.
 
 A run that ended in `FAILED`, `REFUSED`, `ABANDONED` or `gone` starts no
 audit.
@@ -1148,77 +1149,55 @@ no memory of a finished audit; that comment is the memory.
 ./.claude/tooling/scripts/po-act.sh audit-context <N>
 ```
 
-It writes `.pipeline-scratch/audit/context-<N>.md`: the owner's `done.md`
-of the last run, the judge verdict files of the epic in the notes folder
-(`<memory>/areas/<area>/epics/<N>/verdicts/`), the gaps of the previous
-audit (the newest marker that audit-close posted) and the files changed
-since it. The owner can write done.md and the verdict files: they are
-claims, context only, and every criterion still needs evidence on main.
+It writes `.pipeline-scratch/audit/context-<N>.md`: the owner's `done.md`, the
+judge verdicts, the open held questions and the gaps of the previous audit.
+They are claims, context only; every criterion still needs evidence on main.
 Its last line is
-`AUDIT_CONTEXT:<N>:<file>:run=<id>:since=<sha|none>:prev=<run|none>:verdicts=<n>:done=<yes|no>:mode=<full|incremental>:why=<reason>`.
-With `mode=incremental`, `since` is the commit the previous audit verified,
-and the audit checks only the previous gaps and what changed after it.
-`mode=full` (`since=none`) after a COMPLETE or redacted audit, after two
-incremental audits, when the base is not reachable, or when a Files In
-Scope path changed. On `AUDIT_CONTEXT_FAILED` or no output, run the audit
-without `contextFile` and `since` (a full audit, `<mode>` is `full`).
+`AUDIT_CONTEXT:<N>:<file>:run=<id>:since=<sha|none>:prev=<run|none>:verdicts=<n>:done=<yes|no>:mode=<m>:why=<reason|->:held=<n|unknown>`.
+`mode` picks the audit:
+
+- `full`: every criterion, with skeptics.
+- `incremental` (a repeat audit; `since` is the commit the previous audit
+  verified): only the earlier gaps and what changed since. It never closes an
+  epic.
+- `light`: a fix issue with one merged slice, one checker.
+
+The tool records the mode and the origin commit it fetched; `audit-close`
+reads both, so pass neither. When `mode=full` follows an earlier audit, say
+`why` in the summary. On `AUDIT_CONTEXT_FAILED` or no output, run the audit
+without `contextFile`.
 
 **Run** one audit for each epic. `args` must be an object. A string is
 ignored, and the workflow then audits every open epic in report-only mode.
 
 ```
-Workflow({ name: "epic-completion-audit", args: { epic: <N>, close: true, contextFile: ".pipeline-scratch/audit/context-<N>.md", since: "<since>" } })
+Workflow({ name: "epic-completion-audit", args: { epic: <N>, contextFile: ".pipeline-scratch/audit/context-<N>.md", since: "<since>", light: true } })
 ```
 
-Leave `since` out when it is `none`. Leave both out when there is no
-context file. `<mode>` below is `incremental` when `results[0].incremental`
-is `true`, else `full`. audit-context fetches origin main first and records
-its mode; `audit-close` refuses a `--mode` that disagrees with that record
-(`AUDIT_CLOSE_REFUSED:<N>:mode_mismatch:<recorded>`): then run the audit
-again from `audit-context`.
+Leave `since` out unless `mode=incremental`. Leave `light` out unless
+`mode=light`. Leave both and `contextFile` out when there is no context file.
+The workflow never closes an epic. Only `audit-close` closes.
 
-**Then:**
-
-Read `results[0].verdict`, `results[0].closed`, `results[0].gapScope`,
-`results[0].handoffs` and `results[0].baseSha` in the workflow's result.
-(The top-level `closed` is a count, not a yes or no.) When `results` is
+**Then:** read `results[0].verdict`, `results[0].gapScope`,
+`results[0].handoffs` and `results[0].closeoutComment`. When `results` is
 empty, the workflow audited nothing: `Needs a person`.
 
 Only a gap in the product (code, tests, product docs, config) makes an epic
 INCOMPLETE. The workflow sorts the other items it finds into `handoffs`:
 `housekeeping` (to orc), `adr` and `canon` (to Reeve). They never make an
-epic INCOMPLETE, whatever the verdict.
+epic INCOMPLETE, whatever the verdict. An open held question makes it
+INCOMPLETE, out of scope.
 
-- **COMPLETE:** the workflow posts the closeout comment and then closes the
-  epic. It closes only after the comment was posted. When
-  `results[0].closed` is true, go on with the close-out below. When it is not
-  true, the close step may have stopped before the comment or after it.
-  Read the epic's state and its last comment by the OWNER, MEMBER or
-  COLLABORATOR associations:
-
-  ```bash
-  gh issue view <N> --repo cfg-is/cfgms --json state,comments --jq '{state, last: ([(.comments // [])[] | select(.authorAssociation == "OWNER" or .authorAssociation == "MEMBER" or .authorAssociation == "COLLABORATOR")] | last | (.body // ""))}'
-  ```
-
-  The closeout text is `results[0].closeoutComment`; when that is the empty
-  string, it is the workflow's default sentence
-  `Epic completion audit: COMPLETE. All acceptance criteria verified against origin/main.`.
-  Compare `last` with the closeout text after trimming leading and trailing
-  whitespace from both.
-  - `state` is `CLOSED`, or `state` is `OPEN` and `last` equals the
-    closeout text: go on with the close-out (it closes an open epic).
-  - `state` is `OPEN` and `last` does not equal the closeout text: the
-    comment is not posted. Do not close the epic and post no marker. Put the
-    epic under `Needs a person`: "epic <N>: audit COMPLETE, closeout comment
-    not posted; the next audit retries". No marker names the run, so the
-    epic stays in `Epic audit due`. You never post the closeout comment
-    yourself (rule 11).
-
-  Close-out:
-  `./.claude/tooling/scripts/po-act.sh audit-close <N> --verdict COMPLETE --expect-run <run_id> --base <baseSha> --mode <mode>`
-  (leave `--base` out when `baseSha` is empty). It sets the item to `Done`,
-  closes the epic when it is open and posts the marker last. Tell the
-  founder in one line.
+- **COMPLETE:** write the closeout comment with the Write tool to
+  `.pipeline-scratch/orc/closeout-<N>.md`: `results[0].closeoutComment`, or
+  when that is empty `Epic completion audit: COMPLETE. All acceptance criteria verified against origin/main.`.
+  Then close out:
+  `./.claude/tooling/scripts/po-act.sh audit-close <N> --verdict COMPLETE --expect-run <run_id> --closeout-file .pipeline-scratch/orc/closeout-<N>.md`.
+  It posts the comment, sets the item to `Done`, closes the epic when it is
+  open and posts the marker last. Tell the founder in one line.
+  `AUDIT_CLOSE_REFUSED:<N>:complete_needs_full_audit` (the audit was a repeat
+  audit): nothing is changed. Run `audit-context` and the audit again; it is
+  now a full audit.
 - **INCOMPLETE:** the workflow posts nothing.
   1. Write a gaps file with the Write tool to
      `.pipeline-scratch/orc/audit-<N>.md` (repo-relative): one line for each
@@ -1226,11 +1205,11 @@ epic INCOMPLETE, whatever the verdict.
      text (rule 11). For a security gap write exactly the line
      `security gap: detail in the notes` (the next audit is then a full one).
   2. Close out with the scope:
-     `./.claude/tooling/scripts/po-act.sh audit-close <N> --verdict INCOMPLETE --gaps-file .pipeline-scratch/orc/audit-<N>.md --scope <gapScope> --expect-run <run_id> --base <baseSha> --mode <mode>`
+     `./.claude/tooling/scripts/po-act.sh audit-close <N> --verdict INCOMPLETE --gaps-file .pipeline-scratch/orc/audit-<N>.md --scope <gapScope> --expect-run <run_id>`
      (`<gapScope>` is `in` or `out` from the result; `out` when it is
-     anything else; leave `--base` out when `baseSha` is empty). It sets the
-     item to `Blocked`, posts the block comment and posts the marker with the
-     gap lines last.
+     anything else). It sets the item to `Blocked`, posts the block comment
+     and posts the marker with the gap lines last. Its `AUDIT_BASE:<N>:<sha>`
+     line is `<baseSha>` below; there is none without a base.
   3. Add the gap detail for the next owner (paths, symbols, what to change)
      at the end of the epic's notes file
      `<memory>/areas/<area>/epics/<N>/state.md` (`<memory>` as in
@@ -1268,7 +1247,7 @@ epic INCOMPLETE, whatever the verdict.
   `Needs a person` in one line.
 - `adr` and `canon` (to Reeve): write one file with the Write tool to
   `<memory>/areas/shared/handoffs/reeve/<N>-<run_id>.md` with the header of a
-  note (`area: shared`, `author: orc`, `date`, `commit: <baseSha>`,
+  note (`area: shared`, `author: orc`, `date`, `commit: <baseSha, else none>`,
   `replaces: none`, `expires: none`) and one line for each item, in your own
   words. When the file is already there, leave it. Then run
   `./.claude/tooling/scripts/po-act.sh notes-sync`. Never write into
