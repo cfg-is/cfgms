@@ -68,7 +68,7 @@ in one of these forms:
 | Line | Meaning |
 |---|---|
 | `TECHLEAD_PASS:#<N>:<ITEM_ID>:Ready` | A `cfgms` fix issue `#<N>` exists, its project item is at `Ready`. `/orc` starts an owner (when the issue's dependencies allow it). |
-| `TECHLEAD_PASS:#<N>:<ITEM_ID>:Draft` | A `cfgms` feature issue `#<N>` exists, its item is at `Draft`. It waits for the founder: Reeve sets it to `Ready` when the founder says it may be built. |
+| `TECHLEAD_PASS:#<N>:<ITEM_ID>:Draft` | A `cfgms` feature issue `#<N>` exists, its item is at `Draft`. Reeve sets it to `Ready` when the founder approved its Goal or canon covers the case. |
 | `TECHLEAD_PASS:cfgms-tooling#<N>:none:none` | An issue `#<N>` exists in `cfg-is/cfgms-tooling`. The orchestrator session builds it; no owner does. |
 | `TECHLEAD_PASS:none:<ITEM_ID>:Draft` | Not a repo deliverable. It stays a project item and never becomes an issue. |
 | `TECHLEAD_REJECT:<category>:<reason>` | Nothing was created or changed to `Ready`. |
@@ -543,8 +543,8 @@ read by other parts of the pipeline: do not rename them.
 3. `./.claude/tooling/scripts/project-queue.sh update-field <ITEM_ID> status Draft`
 4. Write the [record](#record) for the new item.
 
-Never set a feature to `Ready`. The founder decides what is built; Reeve sets
-it to `Ready` on the founder's word.
+Never set a feature to `Ready`. Reeve does, on the founder's approved Goal or
+from canon.
 
 ### An existing project item (`--item`)
 

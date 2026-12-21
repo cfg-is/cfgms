@@ -142,4 +142,5 @@ Rules for what you write:
 - You do not write to `/canon/`. Only Reeve does, and only from the founder's
   words.
 - When canon is thin, most answers are "held". That is correct, not a
-  failure. Each held answer becomes a decision, and the next judge can use it.
+  failure. A held answer that sets a principle goes into canon, and the next
+  judge can use it.
