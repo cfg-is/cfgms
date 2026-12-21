@@ -13,12 +13,11 @@ One-time bootstrap for agent dispatch. Builds the container image, sets up crede
 
 ## Execution Flow
 
-Every `docker` command below runs after `source .claude/tooling/scripts/lib/container-runtime.sh` in the same shell. `docker` is then a function that calls the host's selected runtime (`~/.config/cfgms/container-runtime`: docker or podman). Without it, a podman host builds into Docker's image store, which the pipeline never reads.
+The container runtime is rootless podman. The tooling refuses docker.
 
 1. **Check prerequisites**:
    ```bash
-   source .claude/tooling/scripts/lib/container-runtime.sh
-   docker info >/dev/null 2>&1  # container runtime running?
+   podman info >/dev/null 2>&1  # podman working?
    gh auth status               # GitHub authenticated?
    ```
    If either fails, provide specific fix instructions and stop.
@@ -51,10 +50,9 @@ Every `docker` command below runs after `source .claude/tooling/scripts/lib/cont
    ```bash
    CC_VERSION=$(curl -fsSL "https://registry.npmjs.org/@anthropic-ai/claude-code" | jq -r '.["dist-tags"].stable')
    CODEX_VERSION=$(curl -fsSL "https://registry.npmjs.org/@openai/codex" | jq -r '.["dist-tags"].latest')
-   source .claude/tooling/scripts/lib/container-runtime.sh
-   docker build --label "cfgms.build_inputs_hash=$(git -C .claude/tooling rev-parse --verify HEAD:devcontainer)" --build-arg "CLAUDE_CODE_VERSION_OVERRIDE=${CC_VERSION}" --label "cfgms.claude_code_version=${CC_VERSION}" --build-arg "CODEX_CLI_VERSION_OVERRIDE=${CODEX_VERSION}" --label "cfgms.codex_version=${CODEX_VERSION}" -t cfg-agent:latest -f .claude/tooling/devcontainer/Dockerfile .
+   podman build --format docker --label "cfgms.build_inputs_hash=$(git -C .claude/tooling rev-parse --verify HEAD:devcontainer)" --build-arg "CLAUDE_CODE_VERSION_OVERRIDE=${CC_VERSION}" --label "cfgms.claude_code_version=${CC_VERSION}" --build-arg "CODEX_CLI_VERSION_OVERRIDE=${CODEX_VERSION}" --label "cfgms.codex_version=${CODEX_VERSION}" -t cfg-agent:latest -f .claude/tooling/devcontainer/Dockerfile .
    ```
-   For rebuild: `docker build --no-cache --label "cfgms.build_inputs_hash=$(git -C .claude/tooling rev-parse --verify HEAD:devcontainer)" --build-arg "CLAUDE_CODE_VERSION_OVERRIDE=${CC_VERSION}" --label "cfgms.claude_code_version=${CC_VERSION}" --build-arg "CODEX_CLI_VERSION_OVERRIDE=${CODEX_VERSION}" --label "cfgms.codex_version=${CODEX_VERSION}" -t cfg-agent:latest -f .claude/tooling/devcontainer/Dockerfile .`
+   For rebuild: `podman build --format docker --no-cache --label "cfgms.build_inputs_hash=$(git -C .claude/tooling rev-parse --verify HEAD:devcontainer)" --build-arg "CLAUDE_CODE_VERSION_OVERRIDE=${CC_VERSION}" --label "cfgms.claude_code_version=${CC_VERSION}" --build-arg "CODEX_CLI_VERSION_OVERRIDE=${CODEX_VERSION}" --label "cfgms.codex_version=${CODEX_VERSION}" -t cfg-agent:latest -f .claude/tooling/devcontainer/Dockerfile .`
 
    This is also how the Claude Code version actually moves forward: there is
    no automatic trigger — the git-tree-hash staleness gate above only fires
@@ -66,14 +64,13 @@ Every `docker` command below runs after `source .claude/tooling/scripts/lib/cont
 
    **Reclaiming old images and cache:** each rebuild leaves the previous image and
    its layers behind. You do not need to prune by hand — `agent-dispatch.sh
-   cleanup-stale` (run by every `/orc` cycle) prunes unused images and BuildKit cache
+   cleanup-stale` (run by every `/orc` cycle) prunes unused and dangling images
    once disk usage reaches `CFGMS_AGENT_DOCKER_PRUNE_AT` (default `0.80`),
-   keeping anything newer than `CFGMS_AGENT_DOCKER_PRUNE_IMAGE_AGE` /
-   `CFGMS_AGENT_DOCKER_PRUNE_CACHE_AGE` (default `168h` each, so recent cache and
-   base layers survive Docker Hub's anonymous pull limit). It never touches an
-   image used by any container, `cfg-agent:latest`, or any volume, and skips
-   (`DOCKER_PRUNED:skipped=build_in_progress`) while a rebuild holds the rebuild
-   lock. Result line: `DOCKER_PRUNED:images=<bytes>:cache=<bytes>`.
+   keeping unused images newer than `CFGMS_AGENT_DOCKER_PRUNE_IMAGE_AGE`
+   (default `168h`). It never touches an image used by any container,
+   `cfg-agent:latest`, the newest backup tag or any volume, and skips
+   (`PODMAN_PRUNED:skipped=build_in_progress`) while a rebuild holds the rebuild
+   lock. Result line: `PODMAN_PRUNED:images=<count>:cache=<count>`.
 
    While waiting, proceed with steps 6-8 (they're independent).
 
@@ -114,8 +111,7 @@ Every `docker` command below runs after `source .claude/tooling/scripts/lib/cont
 
 9. **Verify setup** (after image build completes):
    ```bash
-   source .claude/tooling/scripts/lib/container-runtime.sh
-   docker run --rm --entrypoint claude cfg-agent:latest --version  # Should print claude version
+   podman run --rm --entrypoint claude cfg-agent:latest --version  # Should print claude version
    ```
 
 10. **Print summary**:
@@ -127,7 +123,7 @@ Every `docker` command below runs after `source .claude/tooling/scripts/lib/cont
 
 ## Error Handling
 
-- **Docker not installed**: Provide install link, stop
+- **podman not installed**: Provide install link, stop
 - **GitHub not authenticated**: Tell user to run `gh auth login`, stop
 - **Image build fails**: Show build output, suggest checking Dockerfile
 - **OAuth flow fails**: Tell user to retry by running `claude` normally on the host to re-authenticate

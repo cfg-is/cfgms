@@ -31,9 +31,8 @@ Headless issue, branch and PR-fix work runs under the FSM supervisor (`.claude/t
    - `--dry-run` → set dry run flag (preview without side effects)
 
 3. **Check prerequisites** (skip in dry-run):
-   - Use the host's selected runtime: run `source .claude/tooling/scripts/lib/container-runtime.sh` first, in the same shell; `docker` is then a function over it. `<runtime>` below is `$CFGMS_CONTAINER_RUNTIME` (docker or podman).
-   - Verify the runtime is running: `docker info >/dev/null 2>&1`
-   - Verify agent image exists: `docker image inspect cfg-agent:latest >/dev/null 2>&1`
+   - Verify podman works: `podman info >/dev/null 2>&1`
+   - Verify agent image exists: `podman image exists cfg-agent:latest`
    - If image missing, tell user to run `/agent-setup` first
    - The headless launch path refuses a stale image: when `cfg-agent:latest`'s `cfgms.build_inputs_hash` label is not this checkout's `.claude/tooling/devcontainer` tree, `po-act.sh` prints `IMAGE_STALE:<image>:<checkout>` and `…_REFUSED:<target>:image_stale` (exit 3) and never rebuilds the image itself. Tell the user to run `/agent-setup rebuild`.
    - **Check credential validity**:
@@ -155,8 +154,8 @@ The target determines how the clone is created; the launch is always the same (`
 
    d. **Tell the user**:
       "Interactive session starting. Connect at https://claude.ai/code — look for session named `<BRANCH>`."
-      "To view the session URL: `<runtime> logs cfg-agent-interactive-<sanitized>`"
-      "To drop into a shell: `<runtime> exec -it cfg-agent-interactive-<sanitized> bash`"
+      "To view the session URL: `podman logs cfg-agent-interactive-<sanitized>`"
+      "To drop into a shell: `podman exec -it cfg-agent-interactive-<sanitized> bash`"
       No label updates — interactive is user-driven.
 
 ### 4e. Acceptance-Review Dispatch
@@ -174,7 +173,7 @@ For each `acceptance-review <PR_NUM>`:
       Output is one of:
       - `REVIEW_DISPATCHED:<PR>:<STORY>:<container_id>` — running headless; check `/isoagents` for progress
       - `REVIEW_REFUSED:<PR>:<reason>: <hint>` — the reason line is self-explanatory; act on the trailing hint directly, no doc lookup needed (`resources` refusals come from the shared capacity gate and already embed their own reason). The full reason→hint table lives in `agent-dispatch.sh`'s `_review_refusal_hint()`, one place, so it can't drift from what the script actually does — don't duplicate it here.
-      - `LAUNCH_FAILED:<container_name>:<error>` — Docker error; the script auto-strips the in-flight label
+      - `LAUNCH_FAILED:<container_name>:<error>` — podman error; the script auto-strips the in-flight label
 
    d. **Tell the user**:
       "Acceptance Reviewer dispatched headless for PR #<NUM>. Container: cfg-agent-review-pr-<NUM>. The review comment will appear on the PR when it's done (~5-15 min). Use `/isoagents` to check progress."
@@ -229,7 +228,7 @@ On every outcome that leaves no run working on the story, a claimed story goes b
 
 ## Error Handling
 
-- **Docker not running**: Tell user to start Docker and retry
+- **podman not working**: Tell user to fix podman and retry
 - **Image not found**: Tell user to run `/agent-setup`
 - **Issue/PR fetch fails**: Skip that target, continue with others
 - **Unfinished run (`run_in_flight`) or crashed run (`run_resumable:<run>`)**: Skip with warning; for a crashed run suggest `./.claude/tooling/scripts/po-act.sh dispatch resume <run>` (it abandons the run with `FSM_ABANDONED:…` instead when the work already finished)

@@ -318,11 +318,11 @@ an internal PR.
 ```
 
 - `cleanup-stale` removes containers and run directories of ended runs,
-  collects expired leases and frees Docker space when the disk is nearly
+  collects expired leases and frees podman image space when the disk is nearly
   full. It never removes anything of a run that is not ended. Lines to carry
   into the summary: `KEPT:clone:<path>:unpushed_work`,
   `ORPHAN_KEPT:<dir>:dirty`, `FSM_ABANDONED:<run>:<reason>:lease=<…>`,
-  `DOCKER_PRUNED:…`.
+  `PODMAN_PRUNED:…`.
 - `cleanup-stale-reviews` removes review containers that ended more than 30
   minutes ago, so that the PR can get a new review.
 - `lock-sweep` locks open pipeline PRs (`feature/story-*`, `feature/item-*`
@@ -941,7 +941,7 @@ Drain candidates: <the JSON of the drain read above, as printed; full cycle only
 Other open PRs: <PR, story or "no story": action taken + result line>
 External PR quarantine: <PR: author, branch, title>
 Notes: <the NOTES_SYNC line>
-Cleanup: <KEPT / ORPHAN_KEPT / DOCKER_PRUNED lines>
+Cleanup: <KEPT / ORPHAN_KEPT / PODMAN_PRUNED lines>
 Legacy story items: <the counts from the read above, when not 0; the PR numbers from story_repair_prs, and the story PRs with REBASE_NOOP or REBASE_CONFLICT from step 5 (after rebase_then_investigate), from what you saw. Each PR also goes under Needs a person>
 Gates: <dispatch_blocked, degraded_reasons, code_health.skipped, SYNC_FAILED>
 Work done: yes | no
