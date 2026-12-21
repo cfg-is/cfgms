@@ -35,25 +35,22 @@ func (s *Server) rootTenantID(ctx context.Context) string {
 	return s.tenantManager.RootTenantID(ctx)
 }
 
-// authorizeSelectedTenant applies ADR-025's tenant-crossing boundary to a tenant
-// the caller selected in the request (query parameter, body field or a stored
-// record's tenant) rather than through a tenant path variable the boundary
-// middleware sees (Issue #4571). For a caller subject to the boundary (a
-// root-scoped principal) the tenant must be the root tenant itself or one covered
-// by an active crossing: otherwise the crossing challenge is written when a
-// crossing would admit it, 404 when not, and false returned. The decision is
-// evaluated and audited through authorizeTenantAccess. Other callers, and an
-// empty tenant (handlers reject or scope that themselves), pass unchanged.
+// authorizeSelectedTenant applies ADR-025's tenant-access decision to a tenant the
+// caller selected in the request (query parameter, body field or a stored record's
+// tenant) rather than through a tenant path variable the boundary middleware sees
+// (Issue #4571). Every caller that names a tenant is judged by authorizeTenantAccess
+// and admitted only on tenantAuthAllowed: a root-scoped principal needs the root
+// tenant itself or an active crossing, and an unmarked, non-certificate root
+// principal is refused (ADR-025 Amendment 4 A4.2). A refusal writes the crossing
+// challenge when a crossing would admit the tenant and 404 TENANT_NOT_FOUND
+// otherwise, and returns false. Only an empty tenant passes unjudged: handlers
+// reject or scope that themselves.
 func (s *Server) authorizeSelectedTenant(w http.ResponseWriter, r *http.Request, tenantID string) bool {
-	principal, _ := r.Context().Value(principalContextKey).(*Principal)
-	if tenantID == "" || !subjectToTenantCrossingBoundary(principal) {
+	if tenantID == "" {
 		return true
 	}
-	if s.tenantManager == nil {
-		s.writeTenantCrossingChallenge(w, tenantID)
-		return false
-	}
-	switch s.authorizeTenantAccess(r.Context(), principal, tenantID) {
+	principal, _ := r.Context().Value(principalContextKey).(*Principal)
+	switch s.selectedTenantDecision(r.Context(), principal, tenantID) {
 	case tenantAuthAllowed:
 		return true
 	case tenantAuthNeedsCrossing:
@@ -64,12 +61,31 @@ func (s *Server) authorizeSelectedTenant(w http.ResponseWriter, r *http.Request,
 	return false
 }
 
+// selectedTenantDecision is authorizeTenantAccess for authorizeSelectedTenant. With no
+// tenant manager, a boundary-subject caller keeps the crossing challenge (its tenant
+// cannot be resolved, but a crossing is still the remedy), a root principal outside
+// the boundary is decided by authorizeTenantAccess (that branch never consults the
+// tenant manager), and every other caller is denied: the tenant-scoped branch needs
+// the tenant manager to check ancestry.
+func (s *Server) selectedTenantDecision(ctx context.Context, principal *Principal, tenantID string) tenantAuthDecision {
+	switch {
+	case s.tenantManager != nil:
+		return s.authorizeTenantAccess(ctx, principal, tenantID)
+	case subjectToTenantCrossingBoundary(principal):
+		return tenantAuthNeedsCrossing
+	case principal != nil && principal.GlobalScope:
+		return s.authorizeTenantAccess(ctx, principal, tenantID)
+	default:
+		return tenantAuthDenied
+	}
+}
+
 // selectAuthorizedTenant applies authorizeSelectedTenant to a tenant the caller
 // selected and returns that tenant's stored ID (Issue #4576). Handlers carry the
 // stored ID onward — into storage keys, execution contexts and logs — never the
 // raw request value: for an existing tenant it is the same string, and a tenant
-// that does not exist is a 404 even for a caller the crossing boundary does not
-// apply to. It writes the response and returns false when the tenant is refused.
+// that does not exist is a 404. It writes the response and returns false when the
+// tenant is refused.
 func (s *Server) selectAuthorizedTenant(w http.ResponseWriter, r *http.Request, tenantID string) (string, bool) {
 	if !s.authorizeSelectedTenant(w, r, tenantID) {
 		return "", false
@@ -209,9 +225,8 @@ func (s *Server) authorizeTenantAccess(ctx context.Context, principal *Principal
 }
 
 // authorizeRootScopedTenantAccess applies ADR-025 Decision 1's root<->MSP boundary.
-// Only reachable for a RootScoped principal — an unscoped non-root-scoped principal
-// returns tenantAuthAllowed unconditionally in authorizeTenantAccess above and never
-// reaches here.
+// Only reachable for a principal subjectToTenantCrossingBoundary — authorizeTenantAccess
+// above decides every other root principal itself and never reaches here.
 func (s *Server) authorizeRootScopedTenantAccess(ctx context.Context, principalID, resourceTenant string) tenantAuthDecision {
 	rootTenantID := s.rootTenantID(ctx)
 	if resourceTenant == "" || (rootTenantID != "" && resourceTenant == rootTenantID) {

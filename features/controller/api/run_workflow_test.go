@@ -209,7 +209,7 @@ func (f *runWorkflowFixture) state(t *testing.T, version string) ScriptRunWorkfl
 	return rwStateView(t, f.getState(t, f.person, version))
 }
 
-// getState serves GET run-workflow through its two gates, as routes_scripts.go does.
+// getState serves GET run-workflow through its gate, as routes_scripts.go does.
 func (f *runWorkflowFixture) getState(t *testing.T, p *Principal, version string) *httptest.ResponseRecorder {
 	t.Helper()
 	return f.getStateQuery(t, p, version, "")
@@ -218,10 +218,8 @@ func (f *runWorkflowFixture) getState(t *testing.T, p *Principal, version string
 // getStateQuery is getState with query ("" or "?...") on the path.
 func (f *runWorkflowFixture) getStateQuery(t *testing.T, p *Principal, version, query string) *httptest.ResponseRecorder {
 	t.Helper()
-	gate := func(h http.Handler) http.Handler {
-		return f.srv.requirePermission("workflow", "read")(f.srv.requirePermission("script", "admin")(h))
-	}
-	return f.serve(t, p, http.MethodGet, rwRouteState, rwVersionPath(version)+query, "", "", gate, f.srv.handleGetScriptRunWorkflow)
+	return f.serve(t, p, http.MethodGet, rwRouteState, rwVersionPath(version)+query, "", "",
+		f.srv.requirePermission("workflow", "execute"), f.srv.handleGetScriptRunWorkflow)
 }
 
 func rwStateView(t *testing.T, rec *httptest.ResponseRecorder) ScriptRunWorkflowResponse {
@@ -693,11 +691,14 @@ func TestRunWorkflow_StartRefusals(t *testing.T) {
 	f.assertNothingStarted(t)
 }
 
-// Reading the state reads the script library too: workflow:read alone is refused.
-func TestRunWorkflow_StateNeedsTheScriptLibraryPermission(t *testing.T) {
+// Reading the state tells what the execute tells, so it takes the permission of the
+// execute and nothing else: workflow:read alone is refused, workflow:execute alone reads it.
+func TestRunWorkflow_StateNeedsOnlyTheExecutePermission(t *testing.T) {
 	f := newRunWorkflowFixture(t)
-	wfOnly := wfEditor("rw-wf-only", publishTenant)
-	assert.Equal(t, http.StatusForbidden, f.getState(t, wfOnly, "1.0.0").Code)
+	wfReadOnly := &Principal{ID: "rw-wf-read", Channel: AuthChannelWebCookie, Assurance: session.AssuranceStrong,
+		TenantID: publishTenant, Permissions: []string{"workflow:read", "script:admin"}}
+	assert.Equal(t, http.StatusForbidden, f.getState(t, wfReadOnly, "1.0.0").Code)
+	assert.Equal(t, runWorkflowPublished, rwStateView(t, f.getState(t, f.tech, "1.0.0")).State)
 	assert.Equal(t, http.StatusNotFound, f.getState(t, f.person, "9.9.9").Code)
 	assert.Equal(t, http.StatusBadRequest, f.getState(t, f.person, "latest").Code)
 }

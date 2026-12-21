@@ -827,7 +827,7 @@ func (n *ScriptNode) checkPinnedApproval(d workflow.ScriptApprovalDecision) erro
 	}
 	if subtle.ConstantTimeCompare([]byte(pinned), []byte(d.ApprovalHash)) != 1 {
 		scriptNodeLogger.Warn("restricted script step refused: the approved content is not the pinned content",
-			"script_id", logging.SanitizeLogValue(n.config.ScriptID), "owner_tenant", logging.SanitizeLogValue(d.OwnerTenant))
+			"script_id", logging.SanitizeLogValue(n.config.ScriptID))
 		return fmt.Errorf("script %q version %q: the approved content differs from the content this workflow pins; nothing was queued",
 			n.config.ScriptID, n.config.ScriptVersion)
 	}

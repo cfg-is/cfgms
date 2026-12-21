@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/registration"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
@@ -436,8 +437,13 @@ func TestF3_IPTrustTenantScope(t *testing.T) {
 	})
 
 	t.Run("unscoped admin can list any tenant by query param", func(t *testing.T) {
+		// The administrator is the certificate administrator fixture
+		// (certRootAdminPrincipal), carrying a root scope.
 		req := httptest.NewRequest("GET", "/api/v1/registration/ip-trust?tenant_id=tenant-b", nil)
-		req = withAdminPrincipal(req)
+		admin := certRootAdminPrincipal("mtls-admin:cn")
+		ctx := context.WithValue(req.Context(), principalContextKey, admin)
+		ctx = context.WithValue(ctx, ctxkeys.TenantScopeKey, ctxkeys.NewRootScope())
+		req = req.WithContext(ctx)
 		rec := httptest.NewRecorder()
 		server.handleListIPTrust(rec, req)
 

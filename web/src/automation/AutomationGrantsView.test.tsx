@@ -10,6 +10,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { MemoryRouter } from 'react-router'
 import { AuthProvider } from '../auth/AuthContext.tsx'
 import AutomationGrantsView from './AutomationGrantsView.tsx'
+import { withSessionProbe } from '../test/sessionProbe.ts'
 
 const fetchMock = vi.fn<typeof fetch>()
 const grantsUrl = '/api/v1/automation/grants'
@@ -410,5 +411,110 @@ describe('AutomationGrantsView revoke', () => {
     fireEvent.click(screen.getByTestId('grant-confirm-btn'))
     expect(await screen.findByTestId('grant-revoke-error')).toHaveTextContent('grant not revoked')
     expect(screen.getByTestId('grant-status')).toHaveTextContent('active')
+  })
+})
+
+describe('AutomationGrantsView tenant-scoped account presence tap (Epic #6576)', () => {
+  const TENANT_PRINCIPAL = { username: 'msp-admin', tenant_id: 'msp-a', root_scope: false }
+  const challenge = () =>
+    jsonResponse(
+      401,
+      { error: 'step_up_required', required_assurance: 'strong', presence_required: true },
+      {
+        'WWW-Authenticate':
+          'CFGMS-StepUp realm="cfgms", required="strong", presence="required", permission="automation-grant:create"',
+      },
+    )
+
+  function stubTenantFetch(onGatedPost: (init: RequestInit) => Response) {
+    const cred = {
+      id: 'cred-id-b64u',
+      type: 'public-key',
+      rawId: new TextEncoder().encode('cred-id-b64u').buffer,
+      response: {
+        clientDataJSON: new TextEncoder().encode('{"type":"webauthn.get"}').buffer,
+        authenticatorData: new TextEncoder().encode('ad').buffer,
+        signature: new TextEncoder().encode('sig').buffer,
+        userHandle: null,
+      },
+      getClientExtensionResults: () => ({}),
+      authenticatorAttachment: null,
+      toJSON: () => ({}),
+    }
+    vi.stubGlobal('navigator', { credentials: { get: vi.fn().mockResolvedValue(cred) } })
+    const envelope = (data: unknown) => ({ data, timestamp: new Date().toISOString() })
+    fetchMock.mockImplementation((url, init) => {
+      const u = String(url)
+      if (u.includes('presence/begin')) {
+        return Promise.resolve(
+          jsonResponse(
+            200,
+            envelope({
+              publicKey: {
+                challenge: 'Y2hhbGxlbmdl',
+                timeout: 60000,
+                rpId: 'localhost',
+                allowCredentials: [{ type: 'public-key', id: 'Y3JlZA', transports: ['internal'] }],
+                userVerification: 'required',
+              },
+            }),
+          ),
+        )
+      }
+      if (u.includes('presence/finish')) {
+        return Promise.resolve(jsonResponse(200, envelope({ presence_token: 'tap-token-1', expires_in: 30 })))
+      }
+      if (u === grantsUrl && init?.method === 'POST') {
+        if (new Headers(init.headers).get('X-Presence-Token') !== 'tap-token-1') return Promise.resolve(challenge())
+        return Promise.resolve(onGatedPost(init))
+      }
+      return Promise.resolve(jsonResponse(200, { data: { grants: [] } }))
+    })
+    vi.stubGlobal('fetch', withSessionProbe(fetchMock, TENANT_PRINCIPAL))
+  }
+
+  async function sha256Hex(text: string): Promise<string> {
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))
+    return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('')
+  }
+
+  it('creating a grant in msp-a binds the exact request, taps and retries with the presence token', async () => {
+    stubTenantFetch(() => jsonResponse(201, created()))
+    renderView()
+    await createGrant()
+    await waitFor(() => expect(screen.getByTestId('step-up-overlay')).toBeInTheDocument())
+    expect(screen.queryByTestId('grant-credential-panel')).toBeNull()
+    fireEvent.click(await screen.findByTestId('step-up-verify-btn'))
+
+    expect(await screen.findByTestId('grant-credential-value')).toHaveProperty('value', CREDENTIAL)
+    const posts = callsTo('POST').filter(([u]) => String(u) === grantsUrl)
+    expect(posts).toHaveLength(2)
+    expect(new Headers(posts[0]?.[1]?.headers).get('X-Presence-Token')).toBeNull()
+    expect(new Headers(posts[1]?.[1]?.headers).get('X-Presence-Token')).toBe('tap-token-1')
+    const sentBody = String(posts[0]?.[1]?.body)
+    // The form defaults the tenant to the principal's own tenant.
+    expect(JSON.parse(sentBody).tenant_id).toBe('msp-a')
+
+    const begin = fetchMock.mock.calls.filter(([u]) => String(u).includes('presence/begin'))
+    expect(begin).toHaveLength(1)
+    expect(JSON.parse(String(begin[0]?.[1]?.body))).toMatchObject({
+      method: 'POST',
+      path: grantsUrl,
+      body_hash: await sha256Hex(sentBody),
+      permission_id: 'automation-grant:create',
+    })
+  })
+
+  it('a 403 INSUFFICIENT_PERMISSIONS after the tap shows the error and no credential', async () => {
+    stubTenantFetch(() =>
+      jsonResponse(403, { error: { code: 'INSUFFICIENT_PERMISSIONS', message: 'permission automation-grant:create is required' } }),
+    )
+    renderView()
+    await createGrant()
+    fireEvent.click(await screen.findByTestId('step-up-verify-btn'))
+
+    expect(await screen.findByTestId('grant-create-error')).toBeInTheDocument()
+    expect(screen.queryByTestId('grant-credential-panel')).toBeNull()
+    expect(callsTo('POST').filter(([u]) => String(u) === grantsUrl)).toHaveLength(2)
   })
 })
