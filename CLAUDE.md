@@ -34,7 +34,8 @@ architecture or runtime-validation claim.
 ## Execution Mode
 
 Two modes, detected automatically. Both enforce quality requirements, but their
-local targets differ: Docker-dependent checks are deferred to CI in agent mode.
+local targets differ: in agent mode, `make test-agent-complete` does not run the
+Docker tier; the Docker tier is its own command, `make test-validator-docker`.
 
 - **Agent Mode** (`CFGMS_AGENT_MODE=true`): Follow [Agent Workflow](#agent-implementation-workflow)
 - **Interactive Mode** (default): Use [slash commands](#slash-commands)
@@ -93,8 +94,10 @@ Installs pre-commit (artifact detection) and pre-push (`make test`) hooks. Bypas
 - **No insecure defaults.** If it needs TLS in production, it needs TLS in dev.
 - **Feature branches only.** `feature/story-[NUMBER]-[description]` from main.
 - **Validation before PR:** interactive story completion uses `make test-complete`;
-  agent mode uses `make test-agent-complete` and identifies Docker-dependent checks
-  deferred to CI. Never report deferred or skipped checks as passed.
+  agent mode uses `make test-agent-complete`, which does not run the Docker tier;
+  the Docker tier is `make test-validator-docker` (Docker or rootless podman).
+  Report the Docker tier as not run unless `make test-validator-docker` ran and
+  passed. Never report deferred or skipped checks as passed.
 - **`git add <specific files>` only.** Never `git add .` or `git add -A`.
 - **Issues come from the private project board, through `techlead`.** The rules
   below are unchanged; they are split so each one reads on its own.
@@ -220,8 +223,9 @@ The merge queue validates the combined revision; do not treat a merge itself as
 proof that every real scan ran. Acceptance review with findings cannot auto-merge.
 
 **Local coverage:** `make test-complete` includes local comprehensive checks,
-Docker integration and E2E targets. `make test-agent-complete` defers
-Docker-dependent checks to CI. Neither substitutes for native Windows/macOS CI
+Docker integration and E2E targets. `make test-agent-complete` does not run the
+Docker tier; that tier is `make test-validator-docker`. Neither substitutes
+for native Windows/macOS CI
 or every hosted security check. Read the current Makefile and workflow results;
 record skipped, deferred and unavailable checks explicitly.
 
