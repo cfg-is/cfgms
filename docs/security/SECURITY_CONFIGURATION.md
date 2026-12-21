@@ -265,8 +265,10 @@ path. A root agent account is the exception: its key must be TPM-attested, above
 but is not non-exportable: code running as the agent's user can recover it. The
 signature counter is always 0, so a cloned key cannot be detected by counter regression.
 An agent's enrollment request holds no secret: the administrator approves its public key on the account, and the agent registers in a live ceremony that only the holder of that key can complete. The request names the account and its tenant (or root scope), and the controller refuses to approve it for an account in any other tenant, so an administrator of another tenant who sees it cannot capture the agent by creating the same username in their own tenant.
-A tenant-scoped account cannot give presence, so presence-gated actions such as module
-approval stay with the root agent account above. The tenant list is the control an
+A tenant-scoped account with a passkey gives presence itself, for the actions whose
+permission it holds, in its own tenant or a tenant below it. A presence-gated action that is not tenant-scoped,
+such as module approval, stays with a root-scope identity, the root agent account above
+among them. The tenant list is the control an
 operator keeps: it has no API writer, is read at controller startup, and removing a
 tenant from it makes that tenant's software credentials and sessions inert at the next
 request. The operator sequence is in [Agent onboarding](../administration/agent-onboarding.md).

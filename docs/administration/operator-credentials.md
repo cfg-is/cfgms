@@ -133,9 +133,8 @@ runs on a terminal, and waits. Once the same account has confirmed with its pass
 in the web console, `cfg` repeats the request with the presence token. With no
 terminal, with `--no-browser` or with `CFGMS_NO_BROWSER` set, it prints the URL and
 waits without opening a browser; it stops with a timeout error after five minutes.
-The confirming account needs `webauthn:assert-presence`, which a root-scope account
-holds and a tenant-scoped account cannot (see
-[Presence-protected actions](#presence-protected-actions)).
+The confirming account is any account with a passkey, tenant-scoped accounts included
+(see [Presence-protected actions](#presence-protected-actions)).
 
 **Where the private key is kept:** the generated key is stored encrypted at rest in
 the machine-bound credential store — `<user config dir>/cfgms/credentials/signing-key.<connection>.enc` (`signing-key.enc` for the legacy name, `signing-key.authenticator.<name>.enc` for an authenticator),
@@ -633,7 +632,12 @@ silently dropping it:
 |---|---|---|
 | `AdminMarkerOID` | `grant_admin_marker` | The approver is themselves a platform administrator (`Principal.ImplicitAdmin`) |
 | `PayloadSigningMarkerOID` | `grant_payload_signing_marker` | The approver holds `signing-credential:request` at `AssuranceStrong` — the same gate `POST /api/v1/signing-credential/request` enforces on itself |
-| `RootScopeMarkerOID` | `grant_root_scope_marker` | The approver's own request was authenticated by a certified, non-revoked root-scope-marked certificate (`Principal.RootScoped && Principal.CertSerial != ""`) — a session or a cookie can never satisfy this, however many permissions it holds |
+| `RootScopeMarkerOID` | `grant_root_scope_marker` | The approver is a root-scope account: its request was authenticated by a non-revoked certificate bound to a root-scope account, or by a Strong session of a root-scope account. A certificate carrying the root-scope marker but bound to a tenant account does not count, and a Basic session never does, however many permissions it holds |
+
+A refused marker is `403 MARKER_NOT_GRANTABLE`. When the request is bound to an existing
+account (`account_id`), the approver must also hold that account's whole breadth, the
+ceiling account create and reset apply, or the call is refused with
+`403 PERMISSION_ESCALATION`.
 
 An approver can therefore never mint a credential stronger than their own — which is also
 what makes **self-approval safe**: approving one's own request (the selected or created
@@ -1047,25 +1051,24 @@ and remove any admin bundle that user can read before the agent runs; see
 [Admin and agent on the same host](agent-onboarding.md#admin-and-agent-on-the-same-host).
 
 The endpoint is gated by the `account:create` permission at `AssuranceStrong` plus a
-fresh proof of presence for each request. Only a root-scope identity can give that
-proof: a root-scope operator with a passkey, or the
-[root agent account](../security/SECURITY_CONFIGURATION.md#root-agent-accounts). The
-presence routes need `webauthn:assert-presence`, which no tenant-scoped account can
-hold, so a tenant-scoped account is refused at the presence step even when it holds
-`account:create`: the controller answers `403 INSUFFICIENT_PERMISSIONS`, and the error
-details name `webauthn:assert-presence` as the missing permission (`permission_id`).
-[Presence-protected actions](#presence-protected-actions) describes the presence
-steps and this refusal for a session opened with `--authenticator`.
+fresh proof of presence for each request. Any account with a passkey that the
+software-authenticator policy permits gives that proof, tenant-scoped accounts
+included: a root-scope operator with a passkey, the
+[root agent account](../security/SECURITY_CONFIGURATION.md#root-agent-accounts), or a
+tenant-scoped account that holds `account:create`. The tap adds no permission. A
+tenant-scoped account creates accounts only in its own tenant and grants only
+permissions it holds itself. Without `account:create` the controller answers
+`403 INSUFFICIENT_PERMISSIONS`. [Presence-protected actions](#presence-protected-actions)
+describes the presence steps for a session opened with `--authenticator`.
 
-Both identities are root-scope, so creating an account in a client tenant
-(`--tenant-id`) also needs an active
-[tenant crossing](tenant-management.md#tenant-crossings) into that tenant. A
+A root-scope caller creating an account in a client tenant (`--tenant-id`) also needs an
+active [tenant crossing](tenant-management.md#tenant-crossings) into that tenant. A
 root-scope operator starts one with `cfg tenant break-glass`; that crossing admits
 only the operator who started it. The root agent account cannot start a crossing: it
 creates an account in a client tenant only while a grant given by the tenant's MSP
 administrator (`cfg tenant grant`) is active. See
-[Account creation and module approval need a root-scope identity](agent-onboarding.md#account-creation-and-module-approval-need-a-root-scope-identity)
-for both identities and an example.
+[Account creation and module approval need a presence tap](agent-onboarding.md#account-creation-and-module-approval-need-a-presence-tap)
+for the identities and an example.
 
 ### cfg account list
 
@@ -1985,22 +1988,26 @@ Some actions require a fresh proof of presence for each request (the controller
 answers `401` with a `CFGMS-StepUp` challenge that names the permission and sets
 `presence="required"`). In a session opened with `--authenticator`, `cfg` answers
 that challenge itself, with no browser and no person involved, when the account can
-give presence. That is the root agent account only:
+give presence. Any account with a registered passkey that the software-authenticator
+policy permits can, whether it is root-scope or tenant-scoped:
 
-- **Root agent account.** The two presence routes below need
-  `webauthn:assert-presence`, which the
+- **Tenant-scoped agent account.** It gives presence for the actions whose permission it
+  holds, in its own tenant or a tenant below it. A tap adds no permission: the permission of the guarded
+  route is checked first, and a request without it ends with
+  `403 INSUFFICIENT_PERMISSIONS`. Its software credential is usable, also for a tap,
+  only while its tenant is listed in `controller.cfg` and the account's flag is set; the
+  audit record marks each use. `cfg account create` is an example; module approval is
+  not, because only a root-scope identity can approve a module.
+- **Root agent account.** The
   [root agent account](../security/SECURITY_CONFIGURATION.md#root-agent-accounts)
-  holds. Its session completes the steps below for the presence-protected actions on
-  its permission list, such as `account:create` and `module:approve`.
-- **Tenant-scoped agent account.** No tenant-scoped account can hold
-  `webauthn:assert-presence`, whatever permissions it was given. The controller
-  refuses step 1 with `403 INSUFFICIENT_PERMISSIONS`, and the error details name
-  `webauthn:assert-presence` as the missing permission (`permission_id`). No token is
-  issued, the guarded request is not repeated and the command fails with that error.
-  `cfg account create` and `cfg module approve` end this way for a tenant-scoped
-  agent; see
-  [Account creation and module approval need a root-scope identity](agent-onboarding.md#account-creation-and-module-approval-need-a-root-scope-identity)
-  for who can make those requests.
+  completes the steps below for the presence-protected actions on its fixed permission
+  list, such as `account:create` and `module:approve`.
+
+The presence routes need `webauthn:assert-presence`, which the controller holds for
+every account that signs in with a passkey. It is not a permission you grant, and API
+keys, automation grants and stewards never hold it. See
+[Account creation and module approval need a presence tap](agent-onboarding.md#account-creation-and-module-approval-need-a-presence-tap)
+for who can make those requests.
 
 The steps:
 

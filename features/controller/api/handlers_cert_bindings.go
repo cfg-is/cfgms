@@ -28,6 +28,9 @@
 //     prevents path-traversal into the cert-store filesystem (go/path-injection).
 //   - All three handlers enforce tenant-subtree scope via isWithinTenantScope to prevent
 //     IDOR across tenant boundaries.
+//   - Bind and rotate attach a certificate that signs in as the account, so they apply
+//     the account create/reset permission ceiling (refuseCredentialEscalation): a caller
+//     may bind only to an account whose breadth it holds itself.
 //   - The revoke path follows fail-closed ordering: certManager.Revoke fires before the
 //     binding is removed from the durable store. A revocation failure returns 500 with
 //     the binding intact.
@@ -169,6 +172,22 @@ func (s *Server) accountInCertScope(w http.ResponseWriter, r *http.Request, user
 	return acct, true
 }
 
+// accountForCertBinding is accountInCertScope for the routes that bind a certificate to
+// the account (bind and rotate). A bound admin certificate signs in as the account, so
+// binding one provisions a credential: the caller must also hold the account's whole
+// breadth, or the bind is refused 403 PERMISSION_ESCALATION (refuseCredentialEscalation,
+// the account create/reset ceiling; Epic #6576).
+// The caller is the request's authenticated principal, which both routes have already
+// required (requireActingPrincipal).
+func (s *Server) accountForCertBinding(w http.ResponseWriter, r *http.Request, username, op, route string) (*account, bool) {
+	acct, ok := s.accountInCertScope(w, r, username, op, route)
+	principal, _ := r.Context().Value(principalContextKey).(*Principal)
+	if !ok || s.refuseCredentialEscalation(w, principal, acct) {
+		return nil, false
+	}
+	return acct, true
+}
+
 // handleBindCert handles POST /api/v1/accounts/{username}/certs/bind.
 //
 // Binds a certificate serial to the named account. Rejects with 409 CONFLICT if
@@ -245,7 +264,7 @@ func (s *Server) handleBindCert(w http.ResponseWriter, r *http.Request) {
 	// Load the target account before acquiring s.mu.Lock — loadAccountFromStore (called
 	// transitively by getAccount) calls cacheAccount, which acquires s.mu.Lock internally.
 	// Calling getAccount under an already-held s.mu.Lock would deadlock.
-	acct, ok := s.accountInCertScope(w, r, username, "cert bind", "POST /api/v1/accounts/{username}/certs/bind")
+	acct, ok := s.accountForCertBinding(w, r, username, "cert bind", "POST /api/v1/accounts/{username}/certs/bind")
 	if !ok {
 		return
 	}
@@ -690,7 +709,7 @@ func (s *Server) handleRotateCert(w http.ResponseWriter, r *http.Request) {
 	actingPrincipalID := principal.ID
 
 	// Load account outside lock — getAccount calls cacheAccount, which acquires s.mu.Lock internally.
-	acct, ok := s.accountInCertScope(w, r, username, "cert rotation", "POST /api/v1/accounts/{username}/certs/rotate/{old_serial}")
+	acct, ok := s.accountForCertBinding(w, r, username, "cert rotation", "POST /api/v1/accounts/{username}/certs/rotate/{old_serial}")
 	if !ok {
 		return
 	}

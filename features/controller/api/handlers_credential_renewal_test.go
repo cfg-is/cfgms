@@ -170,11 +170,12 @@ func certBindingBySerial(t *testing.T, server *Server, acctUsername, serial stri
 }
 
 // certifiedRootScopeApprover returns a principal that satisfies
-// principalHasCertifiedRootScope, for tests that grant the root-scope marker.
+// principalHasCertifiedRootScope, for tests that grant the root-scope marker: a
+// root-scope-marker certificate bound to a root-scope account.
 func certifiedRootScopeApprover(id string) *Principal {
 	return &Principal{
 		ID: id, Assurance: session.AssuranceStrong,
-		GlobalScope: true, RootScoped: true, CertSerial: "real-cert-serial-" + id, ImplicitAdmin: true,
+		GlobalScope: true, RootScoped: true, CertSerial: "real-cert-serial-" + id, ImplicitAdmin: true, AccountBound: true,
 	}
 }
 

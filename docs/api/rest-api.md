@@ -1767,9 +1767,10 @@ request
 
 **Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
 `permission="rbac:create-role"` in the challenge. The root agent account does not hold
-`rbac:create-role`, so only a root-scope account with a passkey completes this request.
-A tenant-scoped account, a person or an agent, is refused on the presence routes with
-`403 INSUFFICIENT_PERMISSIONS`, and an API key on this route.
+`rbac:create-role`. Any other account with a passkey that holds it completes this request,
+tenant-scoped accounts included, for a target in its own tenant or a tenant below it. The tap adds no
+permission: an account without `rbac:create-role` is refused with `403 INSUFFICIENT_PERMISSIONS`,
+and so is an API key on this route.
 
 **Tenant scope:** derived from the authenticated session. `tenant_id` may be omitted;
 when present it must equal the session tenant, otherwise the request is rejected with
@@ -1866,9 +1867,10 @@ request
 
 **Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
 `permission="api-key:create"` in the challenge. The root agent account does not hold
-`api-key:create`, so only a root-scope account with a passkey completes this request.
-A tenant-scoped account, a person or an agent, is refused on the presence routes with
-`403 INSUFFICIENT_PERMISSIONS`, and an API key on this route.
+`api-key:create`. Any other account with a passkey that holds it completes this request,
+tenant-scoped accounts included, for a target in its own tenant or a tenant below it. The tap adds no
+permission: an account without `api-key:create` is refused with `403 INSUFFICIENT_PERMISSIONS`,
+and so is an API key on this route.
 
 **Tenant scope:** the created key's `tenant_id` (explicit, or the caller's own
 tenant when omitted) must equal or descend from the caller's own tenant subtree —
@@ -1924,7 +1926,7 @@ callers may delete any key.
 | `cfg api-key create --name <name> --permission <permission>... [--expires <duration \| RFC 3339>] [--tenant <id>] [--store-credential <target>]` | `POST /api/v1/api-keys` | `api-key:create` |
 | `cfg api-key revoke <id>` | `DELETE /api/v1/api-keys/{id}` | `api-key:delete` |
 
-**Credentials.** `create` and `revoke` need a Strong credential: the admin mTLS bundle or a `--authenticator` passkey session. `create` also needs a presence check: with the admin bundle `cfg` prints a code and a confirmation URL and retries once you touch your key in the browser; with `--authenticator` no agent account completes it: a tenant-scoped agent account cannot give presence (see [Presence-protected actions](../administration/operator-credentials.md#presence-protected-actions)), and the root agent account does not hold `api-key:create`. A `cfg login` or `cfg connect` browser session is Basic: it can `list` and `get`, and the controller refuses `create` and `revoke` from it with a step-up challenge that `cfg` reports as an error.
+**Credentials.** `create` and `revoke` need a Strong credential: the admin mTLS bundle or a `--authenticator` passkey session. `create` also needs a presence check: with the admin bundle `cfg` prints a code and a confirmation URL and retries once you touch your key in the browser; with `--authenticator` the agent's own passkey answers it, so a tenant-scoped agent account that holds `api-key:create` completes it for a key in its own tenant (see [Presence-protected actions](../administration/operator-credentials.md#presence-protected-actions)); the root agent account does not hold `api-key:create`. A `cfg login` or `cfg connect` browser session is Basic: it can `list` and `get`, and the controller refuses `create` and `revoke` from it with a step-up challenge that `cfg` reports as an error.
 
 **Where the key goes.** `create` writes the key to stdout, alone on one line, and the id, name, tenant and expiry to stderr. With `--output json` stdout carries the create response, including `key`. The key is shown once.
 
@@ -4507,7 +4509,7 @@ Approval routes act on the caller's own tenant's library. An approval is bound t
 | `GET /api/v1/rollout-settings/unattended` | `rollout-automation:read` | none beyond the permission |
 | `PUT /api/v1/rollout-settings/unattended` | `rollout-automation:set` | strong, presence tap, no API key |
 
-One setting for the whole cell, off by default. `GET` returns `{ "enabled": false, "changed_by": "", "changed_at": null }` until a value is stored. `PUT` takes `{ "enabled": true }` (`400` `INVALID_REQUEST` for a missing or non-boolean value) and returns the stored setting. Setting the value the cell already has goes through the same permission, tap and audit. Audit event `unattended_rollouts_changed` (high; principal, previous and new value), recorded before the change; `503` `AUDIT_UNAVAILABLE` leaves the setting unchanged.
+One setting for the whole cell, off by default. `GET` returns `{ "enabled": false, "changed_by": "", "changed_at": null }` until a value is stored. `PUT` takes `{ "enabled": true }` (`400` `INVALID_REQUEST` for a missing or non-boolean value) and returns the stored setting. Setting the value the cell already has goes through the same permission, tap and audit. The setting is one value for every tenant, so `PUT` is open only to a caller with no tenant confinement (root scope); a tenant-scoped caller, even one holding `rollout-automation:set`, is refused with `403 FORBIDDEN`. `GET` is unchanged. Audit event `unattended_rollouts_changed` (high; principal, previous and new value), recorded before the change; `503` `AUDIT_UNAVAILABLE` leaves the setting unchanged.
 
 While the setting is off, a rollout credential is refused on `POST /api/v1/rollout`, `POST /api/v1/stewards/upgrade`, `POST /api/v1/installer/steward-binaries/{version}/{platform}/{arch}`, `POST /api/v1/installer/launchers/{version}/{platform}/{arch}` and `POST /api/v1/launcher-rollout` (see [Start a rollout](#start-a-rollout) for the refusals). The setting is read on every gated request, with no cache, so a change takes effect on the next request. `POST /api/v1/rollout/{rollout_id}/halt`, `POST /api/v1/stewards/upgrade/{upgrade_id}/rollback`, `POST /api/v1/launcher-rollout/halt` and `POST /api/v1/launcher-rollout/rollback` are not gated: the credential can halt and roll back with the setting off. Every other principal is not affected by the setting. For the rollout credential and the deploy-agent flow, see [Test cell deploy agent](../operations/test-cell-deploy-agent.md).
 
@@ -5575,21 +5577,24 @@ unused.
 **Presence:** without a presence token the controller answers `401` with a
 `CFGMS-StepUp` challenge (`presence="required"`, `permission="account:create"`). The
 token comes from `POST /api/v1/webauthn/presence/begin` and `.../finish`, which need
-`webauthn:assert-presence`. No account can be granted that permission. Two kinds of
-account hold it, and only they complete this request:
+`webauthn:assert-presence`. No account can be granted that permission; the controller
+holds it for every account with a passkey, except an account that is not root-scope but
+belongs to the root tenant itself, which is refused on the presence routes with
+`403 INSUFFICIENT_PERMISSIONS`. Three kinds of account complete this request:
 
 - a root-scope account with a passkey;
+- a tenant-scoped account with a passkey that holds `account:create`, for an account in
+  its own tenant or a tenant below it;
 - the [root agent account](../security/SECURITY_CONFIGURATION.md#root-agent-accounts),
   which may only create a new tenant-scoped account. A reset, an existing username or
   `root_scope: true` is refused with `403 ROOT_AGENT_LIMITED`.
 
-A tenant-scoped account, a person or an agent, is refused on the presence routes with
-`403 INSUFFICIENT_PERMISSIONS`; `error.details.permission_id` is
-`webauthn:assert-presence`. It gets no token, so it does not complete this request,
-whatever permissions it holds. An API key is below Strong assurance and is refused on
-this route with `403 INSUFFICIENT_PERMISSIONS`.
+The tap adds no permission. An account without `account:create` is refused with
+`403 INSUFFICIENT_PERMISSIONS` before the presence step, and so is an API key, which is
+below Strong assurance. An account that holds no registered passkey it may use gets
+`409 NO_CREDENTIALS` on the presence routes.
 
-**Tenant scope:** checked after the presence step, so it applies to the two callers
+**Tenant scope:** checked after the presence step, so it applies to all three callers
 above. Both the account being replaced (on reset) and the requested destination scope
 must be within the caller's tenant subtree, otherwise `403 FORBIDDEN`. A root-scope
 caller's subtree is every tenant, subject to the tenant-crossing boundary: an account
@@ -5618,6 +5623,15 @@ The same check guards a credential-provisioning
 [`PUT /api/v1/accounts/{username}`](#put-apiv1accountsusername). It runs after the
 tenant check, so a caller outside the account's subtree gets `403 FORBIDDEN` and never
 a message naming one of the account's permissions.
+
+The same ceiling applies to the routes that attach another credential to an existing
+account, each refused with `403 PERMISSION_ESCALATION`: passkey registration on the admin
+path (`POST /api/v1/accounts/{username}/webauthn/register/begin` and `/finish`, where the
+caller names an account other than its own; a web session registering a passkey on its own
+account is not subject to it), [`POST /api/v1/accounts/{username}/certs/bind`](#post-apiv1accountsusernamecertsbind),
+`POST /api/v1/accounts/{username}/certs/rotate/{old_serial}`, and
+`POST /api/v1/credential-requests/{id}/approve` when the request is bound to an existing
+account.
 
 **Request body:**
 
@@ -6026,9 +6040,10 @@ request
 
 **Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
 `permission="account:update"` in the challenge. The root agent account does not hold
-`account:update`, so only a root-scope account with a passkey completes this request.
-A tenant-scoped account, a person or an agent, is refused on the presence routes with
-`403 INSUFFICIENT_PERMISSIONS`, and an API key on this route.
+`account:update`. Any other account with a passkey that holds it completes this request,
+tenant-scoped accounts included, for a target in its own tenant or a tenant below it. The tap adds no
+permission: an account without `account:update` is refused with `403 INSUFFICIENT_PERMISSIONS`,
+and so is an API key on this route.
 
 **Tenant scope:** checked after the presence step. An account owned by another tenant
 returns `404 ACCOUNT_NOT_FOUND`
@@ -6141,15 +6156,21 @@ request
 
 **Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
 `permission="cert-binding:bind"` in the challenge. The root agent account does not hold
-`cert-binding:bind`, so only a root-scope account with a passkey completes this request.
-A tenant-scoped account, a person or an agent, is refused on the presence routes with
-`403 INSUFFICIENT_PERMISSIONS`, and an API key on this route.
+`cert-binding:bind`. Any other account with a passkey that holds it completes this request,
+tenant-scoped accounts included, for a target in its own tenant or a tenant below it. The tap adds no
+permission: an account without `cert-binding:bind` is refused with `403 INSUFFICIENT_PERMISSIONS`,
+and so is an API key on this route.
 
 **Tenant scope:** the target account must be within the caller's own tenant
 subtree, checked after confirming the account exists — an unknown username
 returns `404 ACCOUNT_NOT_FOUND` first, an existing but out-of-subtree account
 returns `403 FORBIDDEN`. Root/unscoped callers may bind a certificate to any
 account.
+
+**Permission ceiling:** a bound admin certificate signs in as the account, so the
+account create/reset ceiling applies: the caller must hold everything the account
+signs in with (see Permission ceiling on [`POST /api/v1/accounts`](#post-apiv1accounts)),
+or the request is refused with `403 PERMISSION_ESCALATION`.
 
 **Parameters:**
 
@@ -6273,13 +6294,17 @@ request
 
 **Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
 `permission="cert-binding:rotate"` in the challenge. The root agent account does not hold
-`cert-binding:rotate`, so only a root-scope account with a passkey completes this request.
-A tenant-scoped account, a person or an agent, is refused on the presence routes with
-`403 INSUFFICIENT_PERMISSIONS`, and an API key on this route.
+`cert-binding:rotate`. Any other account with a passkey that holds it completes this request,
+tenant-scoped accounts included, for a target in its own tenant or a tenant below it. The tap adds no
+permission: an account without `cert-binding:rotate` is refused with `403 INSUFFICIENT_PERMISSIONS`,
+and so is an API key on this route.
 
 **Tenant scope:** same rule as bind above — an unknown username returns
 `404 ACCOUNT_NOT_FOUND`; an existing but out-of-subtree account returns
 `403 FORBIDDEN`. Root/unscoped callers may rotate a binding on any account.
+
+**Permission ceiling:** as for bind: the caller must hold the account's whole
+breadth, or the request is refused with `403 PERMISSION_ESCALATION`.
 
 **Parameters:**
 

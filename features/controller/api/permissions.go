@@ -377,12 +377,16 @@ var routePermissions = []string{
 	"steward:tag:write",
 }
 
-// ungrantablePermissions are the permission IDs a route checks through requirePermission
-// that are intentionally absent from knownPermissions. They live in permissionAssurance and
-// are held through the WebAuthn ceremony rather than granted to an account or API key (see
-// root_agent_permissions.go). TestEveryRoutePermissionIsGrantableOrExempt is the only
-// consumer; add an ID here only with the same justification.
-var ungrantablePermissions = map[string]bool{
+// passkeyCeremonyPermissions are the permission IDs of the two passkey ceremonies: the
+// presence tap (webauthn:assert-presence) and the step-up (webauthn:elevate). They are
+// intentionally absent from knownPermissions, so no account, API key, automation grant or
+// relay permission list can be given them. hasPermission holds them for every principal of
+// a passkey account (passkeyAccountPrincipal) and for no other principal, whatever its
+// Permissions slice lists: a tap proves that the account holder approved one action and
+// adds no permission (ADR-021 §8: no machine principal reaches presence).
+// TestEveryRoutePermissionIsGrantableOrExempt names them as the only route permissions
+// outside knownPermissions.
+var passkeyCeremonyPermissions = map[string]bool{
 	"webauthn:assert-presence": true,
 	"webauthn:elevate":         true,
 }
