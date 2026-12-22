@@ -293,6 +293,20 @@ var workflowCodeSentences = map[string]string{
 	"INVALID_FANOUT_TARGETS":            "the fan-out needs between 1 and 200 target tenants: name them with --tenants, or use --all-clients in a tenant that has client tenants",
 }
 
+// workflowCodeSentence is the sentence of e's code. A grant refusal that names why (the
+// missing automation opt-in) is not one an approval resolves, so it reads as "not
+// approved" followed by the reason.
+func workflowCodeSentence(e workflowAPIError) (string, bool) {
+	sentence, ok := workflowCodeSentences[e.code]
+	if e.code != "APPROVAL_PENDING" && e.code != "CONTENT_NOT_APPROVED" {
+		return sentence, ok
+	}
+	if _, reason, named := strings.Cut(e.message, ": "); named && reason != "" {
+		return workflowCodeSentences["CONTENT_NOT_APPROVED"] + ": " + escapeControl(reason), true
+	}
+	return sentence, ok
+}
+
 // workflowFailure turns a refused request into the error cfg prints. action is the verb's
 // description ("run workflow", "share workflow"); every controller-supplied string passes
 // through escapeControl.
@@ -305,7 +319,7 @@ func workflowFailure(action string, e workflowAPIError, name string) error {
 	case len(e.fields) > 0:
 		return fmt.Errorf("%s: invalid workflow inputs: %s", action, workflowFieldText(e.fields))
 	}
-	if sentence, ok := workflowCodeSentences[e.code]; ok {
+	if sentence, ok := workflowCodeSentence(e); ok {
 		return fmt.Errorf("%s: %s (%s)", action, sentence, e.code)
 	}
 	detail := escapeControl(e.message)

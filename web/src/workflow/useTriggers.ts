@@ -108,7 +108,7 @@ export function triggerReasonSentence(code: string): string {
     case 'grant_unavailable':
       return 'This grant cannot be used here. It may be revoked or expired, out of reach, or you may not be allowed to bind triggers to it.'
     case 'version_not_approved':
-      return 'Under an automation grant the pinned version must be approved for automation. Approve it first, or run as the owner.'
+      return 'Under an automation grant the pinned version must be approved for automation. Get it approved for automation first, or run as the owner.'
     // Fire-time: runs across tenants and grant runs
     case 'tenant_unavailable':
       return 'The tenant is not available to the trigger any more, so it was left out.'

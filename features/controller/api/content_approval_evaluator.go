@@ -325,7 +325,7 @@ func (e *ContentApprovalEvaluator) EvaluateWorkflow(ctx context.Context, runTena
 		}
 	}
 	if !vw.PreapprovedForAutomation {
-		d.State, d.Reason = ContentDecisionPending, "workflow does not request pre-approval for automation"
+		d.State, d.Reason = ContentDecisionPending, workflow.ApprovalReasonNotOptedIn
 		return d, nil
 	}
 	if published {
