@@ -143,8 +143,7 @@ func (r relayResult) code(t *testing.T) string {
 // call sends one relay_request through handleRelayEvent and returns the response it sent.
 func (e *relayScopeEnv) call(t *testing.T, device, exec, method, path, bodyB64 string) relayResult {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+	ctx := testContext(t)
 	before := len(e.cp.SentCommands())
 	require.NoError(t, e.handler.handleRelayEvent(ctx, &cpTypes.Event{
 		Type: cpTypes.EventRelayRequest, StewardID: device, Timestamp: time.Now(),

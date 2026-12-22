@@ -282,12 +282,12 @@ func (f *runWorkflowFixture) finishedIn(t *testing.T, tenantID string, rec *http
 	}
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &started))
 	var exec *workflow.WorkflowExecution
-	require.Eventually(t, func() bool {
+	await(t, 10*time.Millisecond, func() bool {
 		var err error
 		exec, err = f.engine.GetExecution(context.Background(), tenantID, started.ExecutionID)
 		// A terminal status: an execution can be read before its status is first set.
 		return err == nil && exec.GetStatus().IsTerminal()
-	}, 10*time.Second, 10*time.Millisecond)
+	}, "the started execution is terminal")
 	return exec
 }
 
