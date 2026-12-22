@@ -225,7 +225,7 @@ The `payload` field is verb-specific:
 | `status` | Full steward status record |
 | `dna` | DNA snapshot record |
 | `modules` | Module list: the modules that own at least one resource on the steward, derived from DNA fragment authorities |
-| `exec` | `exit_code`, `output`, `status` |
+| `exec` | `exit_code`, `output`, `status`; for a job the controller ended itself (`deduplicated`, `refused` or `rejected`) also `result_code` and `result_detail` |
 | `move` | `steward_id`, `tenant_id`, `previous_tenant`, `status` |
 | `decommission` | `status: "decommissioned"` |
 | `upgrade`, `run-command` | `upgrade_id` or `run_id` (dispatch ID shared across all targets) |

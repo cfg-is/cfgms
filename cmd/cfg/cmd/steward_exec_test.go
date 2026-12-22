@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -483,4 +484,67 @@ func TestWaitForRun_Timeout_ReportsRunStillInProgress(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), runID)
 	assert.Contains(t, err.Error(), "still in progress")
+}
+
+// TestExec_DeduplicatedJobSaysWhy verifies that a host whose inline command the
+// controller ended itself (here de-duplicated) prints the controller's sentence,
+// as run-result does, in place of an exit code it never had, and that --json
+// carries its result_code and result_detail. A host that ran keeps its exit code.
+func TestExec_DeduplicatedJobSaysWhy(t *testing.T) {
+	const detail = "not run: the same script run was already queued for this device"
+	matches := []StewardInfo{
+		{ID: "s1", DNA: &StewardInfoDNA{Hostname: "host-one"}},
+		{ID: "s2", DNA: &StewardInfoDNA{Hostname: "host-two"}},
+		{ID: "s3", DNA: &StewardInfoDNA{Hostname: "host-three"}},
+	}
+	jobs := []map[string]interface{}{
+		{"job_id": "j1", "device_id": "s1", "status": "completed", "output": "ran\n", "exit_code": 0},
+		{"job_id": "j2", "device_id": "s2", "status": "cancelled", "result_code": "deduplicated", "result_detail": detail + "\x1b[2J"},
+		{"job_id": "j3", "device_id": "s3", "status": "failed", "result_code": "refused", "exit_code": 1},
+	}
+
+	run := func(t *testing.T, jsonOut bool) string {
+		bundleFile := generateTestBundleWithRSA(t, t.TempDir())
+		srv := newExecTestServer(t, "dedup-run-id", matches, jobs, nil)
+		t.Cleanup(srv.Close)
+		saveExecGlobals(t)
+		stewardURL = srv.URL
+		stewardTLSInsecure = true
+		bundlePath = bundleFile
+		stewardExecCommand = "hostname"
+		stewardExecShell = "bash"
+		stewardExecTimeout = 30 * time.Second
+		runWaitPollInterval = time.Millisecond
+		stewardExecJSONOutput = jsonOut
+		stewardYes = true
+		return captureStdout(t, func() {
+			require.NoError(t, runRunCommandSingle(stewardExecCmd, []string{"glob:host-*"}))
+		})
+	}
+
+	t.Run("human", func(t *testing.T) {
+		output := run(t, false)
+		blocks := strings.SplitN(output, "=== host-two#s2 ===", 2)
+		require.Len(t, blocks, 2, "host-two must have its own block")
+		assert.Contains(t, blocks[0], "Exit code: 0", "a host that ran keeps its exit code")
+		assert.Contains(t, blocks[1], "Result: "+detail)
+		assert.NotContains(t, blocks[1], "Exit code", "a job that never ran has no exit code")
+		assert.Contains(t, blocks[1], "=== host-three#s3 ===\nResult: refused: locked down\n",
+			"a code without a detail is worded as run-result words it")
+		assert.NotContains(t, output, "\x1b", "the controller's text reaches the terminal sanitized")
+	})
+
+	t.Run("json", func(t *testing.T) {
+		var entries []KeyedOutputEntry
+		require.NoError(t, json.Unmarshal([]byte(run(t, true)), &entries))
+		payloads := map[string]map[string]interface{}{}
+		for _, e := range entries {
+			var p map[string]interface{}
+			require.NoError(t, json.Unmarshal(e.Payload, &p))
+			payloads[e.Key] = p
+		}
+		assert.Equal(t, "deduplicated", payloads["host-two#s2"]["result_code"])
+		assert.Contains(t, payloads["host-two#s2"]["result_detail"], detail)
+		assert.NotContains(t, payloads["host-one#s1"], "result_code", "a job that ran carries no result code")
+	})
 }
