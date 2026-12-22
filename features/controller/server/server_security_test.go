@@ -80,6 +80,7 @@ func raceDetectorEnabled() bool {
 }
 
 func TestServer_New_SecurityValidation(t *testing.T) {
+	t.Parallel()
 	logger := logging.NewNoopLogger()
 
 	// Create temporary directory for test certificates
@@ -373,6 +374,7 @@ func TestServer_StorageProviderValidation(t *testing.T) {
 }
 
 func TestServer_SecurityConfiguration(t *testing.T) {
+	t.Parallel()
 	logger := logging.NewNoopLogger()
 
 	// Create temporary directory for test certificates
@@ -473,6 +475,7 @@ func TestServer_SecurityConfiguration(t *testing.T) {
 }
 
 func TestServer_SecurityEdgeCases_And_AttackVectors(t *testing.T) {
+	t.Parallel()
 	logger := logging.NewNoopLogger()
 
 	// Create temporary directory for test certificates
@@ -769,6 +772,7 @@ func TestServer_ConcurrentSecurity_And_RaceConditions(t *testing.T) {
 }
 
 func TestServer_RBAC_SecurityIntegration(t *testing.T) {
+	t.Parallel()
 	logger := logging.NewNoopLogger()
 
 	// Create temporary directory for storage
@@ -804,6 +808,7 @@ func TestServer_RBAC_SecurityIntegration(t *testing.T) {
 
 // Test that validates the server handles network security properly
 func TestServer_NetworkSecurity_And_Binding(t *testing.T) {
+	t.Parallel()
 	logger := logging.NewNoopLogger()
 
 	tests := []struct {
@@ -874,6 +879,7 @@ func TestServer_NetworkSecurity_And_Binding(t *testing.T) {
 }
 
 func TestServer_CertificateSecurityValidation(t *testing.T) {
+	t.Parallel()
 	logger := logging.NewNoopLogger()
 
 	// Create temporary directory for test certificates
@@ -979,6 +985,7 @@ func TestServer_CertificateSecurityValidation(t *testing.T) {
 }
 
 func TestServer_EnvironmentSecurityIsolation(t *testing.T) {
+	t.Parallel()
 	logger := logging.NewNoopLogger()
 
 	// Create separate temporary directories for each server
@@ -1056,6 +1063,7 @@ func TestServer_EnvironmentSecurityIsolation(t *testing.T) {
 
 // Test data directory security
 func TestServer_DataDirectorySecurity(t *testing.T) {
+	t.Parallel()
 	logger := logging.NewNoopLogger()
 
 	tempDir, err := os.MkdirTemp("", "server_data_test")
@@ -1088,6 +1096,7 @@ func TestServer_DataDirectorySecurity(t *testing.T) {
 // TestServer_New_RefusesWithoutInit verifies that the server refuses to start
 // when certificate management is enabled but initialization has not been performed.
 func TestServer_New_RefusesWithoutInit(t *testing.T) {
+	t.Parallel()
 	logger := logging.NewNoopLogger()
 
 	tempDir, err := os.MkdirTemp("", "server_init_guard_test")
@@ -1173,6 +1182,7 @@ func TestServer_New_LegacyCompatibility(t *testing.T) {
 // TestServer_New_MarkerButNoCA verifies that if the marker exists but CA files
 // are missing, the server fails with a clear error about loading the CA.
 func TestServer_New_MarkerButNoCA(t *testing.T) {
+	t.Parallel()
 	logger := logging.NewNoopLogger()
 
 	tempDir, err := os.MkdirTemp("", "server_marker_no_ca_test")
@@ -1213,6 +1223,7 @@ func TestServer_New_MarkerButNoCA(t *testing.T) {
 // solely so integration test infrastructure could find certs at well-known paths.
 // Certs must be used in-memory only — no filesystem side-effects.
 func TestBuildGRPCControlPlaneTLSConfig_DoesNotWriteCertFilesToDisk(t *testing.T) {
+	t.Parallel()
 	tempDir := t.TempDir()
 
 	certManager, err := cert.NewManager(&cert.ManagerConfig{
@@ -1261,6 +1272,7 @@ func TestBuildGRPCControlPlaneTLSConfig_DoesNotWriteCertFilesToDisk(t *testing.T
 // certificate, and that a client hello naming a host the certificate does not
 // cover is logged at Warn while covered and empty names are not.
 func TestBuildGRPCControlPlaneTLSConfig_ServesReissuedCertAndLogsUncoveredServerName(t *testing.T) {
+	t.Parallel()
 	tempDir := t.TempDir()
 
 	certManager, err := cert.NewManager(&cert.ManagerConfig{

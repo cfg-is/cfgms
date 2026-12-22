@@ -163,6 +163,7 @@ func issueRequest(resource string) *transportpb.IssueInitialCredentialRequest {
 // credential must not be able to collect that password again, even though the
 // credential service would return the same pending password to its identity.
 func TestUnaryRevocation_RevokedSerialCannotObtainCredential(t *testing.T) {
+	t.Parallel()
 	env := startCredentialRevocationServer(t, nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -179,6 +180,7 @@ func TestUnaryRevocation_RevokedSerialCannotObtainCredential(t *testing.T) {
 }
 
 func TestUnaryRevocation_LookupErrorFailsClosed(t *testing.T) {
+	t.Parallel()
 	env := startCredentialRevocationServer(t, errChecker{})
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

@@ -80,6 +80,7 @@ func newRateCounterWiringTestConfig(t *testing.T) *config.Config {
 // that exact store to the real *api.Server built by New. The API server applies its
 // own deployment-shape gate afterwards, which is asserted separately below.
 func TestWireClusterRateCounterStore_HandsStoreToAPIServer(t *testing.T) {
+	t.Parallel()
 	srv, err := New(newRateCounterWiringTestConfig(t), logging.NewNoopLogger())
 	require.NoError(t, err)
 	require.NotNil(t, srv)
@@ -112,6 +113,7 @@ func TestWireClusterRateCounterStore_HandsStoreToAPIServer(t *testing.T) {
 // no RateCounterStoreCreator (the OSS tier). Both must wire nothing, leaving the API
 // server's limiters and sign throttle on their in-memory counters.
 func TestWireClusterRateCounterStore_NoStoreAvailableIsNoop(t *testing.T) {
+	t.Parallel()
 	srv, err := New(newRateCounterWiringTestConfig(t), logging.NewNoopLogger())
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, srv.Stop()) })
@@ -136,6 +138,7 @@ func TestWireClusterRateCounterStore_NoStoreAvailableIsNoop(t *testing.T) {
 // must therefore report none — even after being offered one, because
 // SetRateCounterStore declines outside ha.ClusterMode.
 func TestServer_New_SingleNodeKeepsInMemoryCounters(t *testing.T) {
+	t.Parallel()
 	srv, err := New(newRateCounterWiringTestConfig(t), logging.NewNoopLogger())
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, srv.Stop()) })

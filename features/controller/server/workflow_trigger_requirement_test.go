@@ -121,6 +121,7 @@ func TestServer_New_FailsWhenProviderDeclinesTriggerStore(t *testing.T) {
 // OSS deployment. The default composition supplies TriggerStore, so New() passes
 // the gate and the started controller holds a non-nil trigger store.
 func TestServer_New_SucceedsWhenTriggerStoreAvailable(t *testing.T) {
+	t.Parallel()
 	tempDir := t.TempDir()
 	cfg := &config.Config{
 		ListenAddr:  "127.0.0.1:0",

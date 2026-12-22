@@ -476,6 +476,7 @@ func TestServer_ProductionStartup_EnvVarNotSet(t *testing.T) {
 // ha.DefaultConfig() without requiring a controller config or LoadFromEnvironment call.
 // This confirms no regression from removing LoadFromEnvironment from the call site.
 func TestInitializeHAManager_UsesDefaultConfig(t *testing.T) {
+	t.Parallel()
 	tempDir := t.TempDir()
 	cfg := &config.Config{
 		ListenAddr: "127.0.0.1:0",
@@ -718,6 +719,7 @@ func TestInitializeHAManager_BlueGreenModeHasNoLeaseAuthority(t *testing.T) {
 // TestInitializeHAManager_InvalidMode verifies that an unrecognised ha.mode string
 // surfaces an error instead of silently falling back to single-server mode.
 func TestInitializeHAManager_InvalidMode(t *testing.T) {
+	t.Parallel()
 	tempDir := t.TempDir()
 	sm, err := interfaces.CreateOSSStorageManager(
 		tempDir+"/flatfile",
@@ -903,6 +905,7 @@ func TestLoadExistingCertificateManager_ClusterMode_UsesVaultNotLocalDisk(t *tes
 // because ip-trust approval is handled by the IPTrustApprovalHook directly in code
 // rather than through the workflow engine (Issue #1695).
 func TestBuiltinWorkflowSeedingIPTrust(t *testing.T) {
+	t.Parallel()
 	tempDir := t.TempDir()
 	cfg := &config.Config{
 		ListenAddr: "127.0.0.1:0",
@@ -931,6 +934,7 @@ func TestBuiltinWorkflowSeedingIPTrust(t *testing.T) {
 // TestBuiltinWorkflowSeedingAutoApprove verifies that a controller explicitly configured
 // with registration.workflow=auto-approve seeds the auto-approve built-in workflow (Issue #1527).
 func TestBuiltinWorkflowSeedingAutoApprove(t *testing.T) {
+	t.Parallel()
 	tempDir := t.TempDir()
 	cfg := &config.Config{
 		ListenAddr: "127.0.0.1:0",
@@ -967,6 +971,7 @@ func TestBuiltinWorkflowSeedingAutoApprove(t *testing.T) {
 // TestBuiltinWorkflowSeedingManualReview verifies that a controller started with
 // registration.workflow: manual-review seeds the manual-review built-in workflow (Issue #1527).
 func TestBuiltinWorkflowSeedingManualReview(t *testing.T) {
+	t.Parallel()
 	tempDir := t.TempDir()
 	cfg := &config.Config{
 		ListenAddr: "127.0.0.1:0",
@@ -1352,6 +1357,7 @@ func TestInitializeTagStore_HappyPath_ReturnsUsableStore(t *testing.T) {
 // two "?mode=memory" cases fail without the fix. The "mode=memory" directory and
 // the "file:" URI cases were durable before it too and guard that they stay so.
 func TestInitializeRunAndTagStores_ConfiguredPathIsDurable(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		path func(dir string) string
@@ -1419,6 +1425,7 @@ func TestInitializeRunAndTagStores_ConfiguredPathIsDurable(t *testing.T) {
 // in-memory type, so the test does not need to import the concrete provider package
 // (pkg/storage/providers/sqlite is off the architecture import allowlist for this file).
 func TestInitializeSessionStore_SQLitePath(t *testing.T) {
+	t.Parallel()
 	tempDir := t.TempDir()
 	cfg := &config.Config{
 		Storage: &config.StorageConfig{
@@ -1535,6 +1542,7 @@ func TestInitializeSessionStore_BadPath(t *testing.T) {
 // TestInitializeSessionStore_ClusterMode_NoDSN verifies that cluster mode with no Postgres
 // DSN configured falls through to the single-node SQLite path unchanged.
 func TestInitializeSessionStore_ClusterMode_NoDSN(t *testing.T) {
+	t.Parallel()
 	tempDir := t.TempDir()
 	cfg := &config.Config{
 		HA: &config.HAConfig{Mode: "cluster"},

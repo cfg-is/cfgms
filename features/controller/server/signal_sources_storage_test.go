@@ -120,6 +120,7 @@ func TestStorageProbeFailureThenRecovery(t *testing.T) {
 // the guard released after the result was published, the next sample could
 // win the race against the previous goroutine's release and count a failure.
 func TestStorageProbeBackToBackSamplesNeverCountInFlight(t *testing.T) {
+	t.Parallel()
 	srv := newSignalSourceTestServer(t)
 	probe := newTestProbe(t, srv, func(context.Context) error { return nil }, storageProbeTimeout)
 

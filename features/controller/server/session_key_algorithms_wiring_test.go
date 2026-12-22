@@ -30,6 +30,7 @@ func proofChallenge(t *testing.T, srv *Server) string {
 }
 
 func TestNew_SessionKeyAlgorithmsDefaultAndConfigured(t *testing.T) {
+	t.Parallel()
 	def := servernewCharNewServer(t, servernewCharConfig(t), logging.NewNoopLogger())
 	assert.Equal(t, `DPoP algs="ES384 ES256"`, proofChallenge(t, def))
 
@@ -40,6 +41,7 @@ func TestNew_SessionKeyAlgorithmsDefaultAndConfigured(t *testing.T) {
 }
 
 func TestNew_UnknownSessionKeyAlgorithmFailsStartup(t *testing.T) {
+	t.Parallel()
 	cfg := servernewCharConfig(t)
 	cfg.SessionKeyAlgorithms = []string{"none"}
 	srv, err := New(cfg, logging.NewNoopLogger())

@@ -338,6 +338,15 @@ type AllowSoftwareAuthenticatorsConfig struct {
 	// Like Tenants it has no API writer: change it by editing controller.cfg and
 	// restarting.
 	RootAgentTPMRoots []string `yaml:"root_agent_tpm_roots,omitempty"`
+
+	// RootAgentX509OperatorProof allows an X.509 operator proof (an operator payload
+	// signed with a certificate) whose certificate is bound to a root agent account: a
+	// root-scope account carrying the software-authenticator flag (Issue #7215). Default
+	// false; absent means off, and the controller refuses such a proof because the
+	// certificate's key is not TPM-attested (ADR-021 Amendment 12). Meant for a test
+	// cluster that an agent session runs. Like Tenants it has no API writer: change it
+	// by editing controller.cfg and restarting.
+	RootAgentX509OperatorProof bool `yaml:"root_agent_x509_operator_proof,omitempty"`
 }
 
 // SoftwareAuthenticatorRootAgentTPMRoots returns the configured TPM root PEM file
@@ -358,6 +367,16 @@ func (c *Config) SoftwareAuthenticatorRootAgentAccounts() bool {
 		return false
 	}
 	return c.WebAuthn.AllowSoftwareAuthenticators.RootAgentAccounts
+}
+
+// SoftwareAuthenticatorRootAgentX509OperatorProof reports
+// webauthn.allow_software_authenticators.root_agent_x509_operator_proof; false when the
+// block is absent.
+func (c *Config) SoftwareAuthenticatorRootAgentX509OperatorProof() bool {
+	if c == nil || c.WebAuthn == nil || c.WebAuthn.AllowSoftwareAuthenticators == nil {
+		return false
+	}
+	return c.WebAuthn.AllowSoftwareAuthenticators.RootAgentX509OperatorProof
 }
 
 // SoftwareAuthenticatorTenants returns the configured software-authenticator tenant

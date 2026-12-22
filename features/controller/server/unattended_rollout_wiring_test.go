@@ -16,6 +16,7 @@ import (
 // setting through the store New() wired into the API server: it is off, and a
 // change made through that store is read back.
 func TestUnattendedRolloutStoreWiredAtStartup(t *testing.T) {
+	t.Parallel()
 	tempDir := t.TempDir()
 	caDir := tempDir + "/ca"
 	PreInitControllerForTest(t, tempDir, caDir)

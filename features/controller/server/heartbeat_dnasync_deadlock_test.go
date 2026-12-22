@@ -296,6 +296,7 @@ func TestStaleMonitor_StatusChangeMayCallControllerService(t *testing.T) {
 // stale monitor whose status-change callback reaches into ControllerService.
 // Each call is bounded by deadlockBound. Run under -race.
 func TestHeartbeatAndDNASync_ConcurrentStress(t *testing.T) {
+	t.Parallel()
 	const (
 		stewards   = 4
 		iterations = 100

@@ -16,6 +16,7 @@ import (
 // script library (Issue #5422): New must give the execution queue and the API
 // server the tenant script library, and the API server its privilege store.
 func TestServer_New_WiresScriptLibrary(t *testing.T) {
+	t.Parallel()
 	logger := logging.NewNoopLogger()
 
 	tempDir := t.TempDir()

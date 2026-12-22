@@ -47,6 +47,7 @@ func newPublisherKey(t *testing.T) ed25519.PublicKey {
 // passes a non-nil approver and trust store to SetModuleResolution, and the
 // trust store holds the publishers declared in controller.cfg.
 func TestNew_WiresModuleApproverAndTrustStore(t *testing.T) {
+	t.Parallel()
 	cfg := moduleWiringConfig(t)
 	pub := newPublisherKey(t)
 	cfg.ModuleTrust = &config.ModuleTrustConfig{Publishers: []config.ModuleTrustPublisher{
@@ -99,6 +100,7 @@ func TestNewModuleTrustStore_DeclaredPublishersAdded(t *testing.T) {
 
 // Invalid module_trust or module_sources configuration fails startup, never skipped.
 func TestNew_InvalidModuleConfigFailsStartup(t *testing.T) {
+	t.Parallel()
 	cases := map[string]func(*config.Config){
 		"bad base64": func(c *config.Config) {
 			c.ModuleTrust = &config.ModuleTrustConfig{Publishers: []config.ModuleTrustPublisher{{Name: "acme-corp", PublicKey: "%%%"}}}
