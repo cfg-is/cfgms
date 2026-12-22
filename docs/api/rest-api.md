@@ -2622,6 +2622,8 @@ Carve-out categories (a closed list): failed web logins and credential assertion
 
 Entries from all sources are ordered newest first and `limit`, `offset` and `has_more` apply to the merged list. For a root-scoped caller `offset` is capped at 5000; a larger value returns `400`.
 
+**Time range.** `since` and `until` are optional RFC 3339 timestamps with a time and an offset (for example `2026-01-01T00:00:00Z`, or `2026-01-01T09:00:00+02:00` sent as `2026-01-01T09:00:00%2B02:00`); only entries at or after `since` and at or before `until` are returned. An absent or empty value sets no bound. Any other value, including a date without a time such as `2026-12-22`, returns `400 VALIDATION_ERROR` with a message that names the parameter, and no entries. So does a `since` or `until` given more than once, and a query string that cannot be parsed (a bad percent escape or an unescaped `;`). This applies to every caller.
+
 
 #### GET /api/v1/tenant-crossings/active
 

@@ -586,7 +586,10 @@ func RepairRequestFromProto(pb *transportpb.RepairRequest) types.RepairRequest {
 // controller. Both sets are derived from the build, not listed: the command types
 // are the wire numbers protoToCommandType maps to a Command this build handles,
 // and the signing payload versions are the ones CommandSigningBytesVersion
-// accepts, so a declaration cannot drift from what the code does.
+// accepts, so a declaration cannot drift from what the code does. Features are
+// the named behaviours of this build: FeatureLockedLibraryRun, because the
+// steward command handler of this build runs a person-signed library run while
+// locked (Epic #6900).
 func LocalCapabilities(stewardID string) types.StewardCapabilities {
 	nums := make([]int32, 0, len(protoToCommandType))
 	for pb := range protoToCommandType {
@@ -597,6 +600,7 @@ func LocalCapabilities(stewardID string) types.StewardCapabilities {
 		StewardID:              stewardID,
 		CommandTypes:           nums,
 		SigningPayloadVersions: types.SupportedSigningPayloadVersions(),
+		Features:               []string{types.FeatureLockedLibraryRun},
 	}
 }
 
@@ -620,12 +624,14 @@ func capabilitiesToProto(c *types.StewardCapabilities) *transportpb.StewardCapab
 		CommandTypes:           append([]int32(nil), c.CommandTypes...),
 		SigningPayloadVersions: append([]uint32(nil), c.SigningPayloadVersions...),
 		StewardId:              c.StewardID,
+		Features:               append([]string(nil), c.Features...),
 	}
 }
 
 // capabilitiesFromProto maps the wire declaration to its value form, unchanged:
 // it is untrusted steward input, and the receiver validates the steward ID and
-// normalises the lists (types.NormalizeCapabilityLists).
+// normalises the lists (types.NormalizeCapabilityLists,
+// types.NormalizeDeclaredFeatures).
 func capabilitiesFromProto(pb *transportpb.StewardCapabilities) *types.StewardCapabilities {
 	if pb == nil {
 		return nil
@@ -634,5 +640,6 @@ func capabilitiesFromProto(pb *transportpb.StewardCapabilities) *types.StewardCa
 		StewardID:              pb.GetStewardId(),
 		CommandTypes:           append([]int32(nil), pb.GetCommandTypes()...),
 		SigningPayloadVersions: append([]uint32(nil), pb.GetSigningPayloadVersions()...),
+		Features:               append([]string(nil), pb.GetFeatures()...),
 	}
 }

@@ -264,6 +264,11 @@ type StewardCapabilityRecord struct {
 	// SigningPayloadVersions is the declared set of signing payload versions.
 	SigningPayloadVersions []uint32 `json:"signing_payload_versions,omitempty"`
 
+	// Features is the declared set of feature names. It is additive: a record
+	// written before the field existed reads as declaring none, and an older
+	// reader ignores it.
+	Features []string `json:"features,omitempty"`
+
 	// UpdatedAt is when the record was last written.
 	UpdatedAt time.Time `json:"updated_at"`
 }
@@ -286,6 +291,7 @@ func (c *StewardCapabilityRecord) Clone() *StewardCapabilityRecord {
 	out := *c
 	out.CommandTypes = append([]int32(nil), c.CommandTypes...)
 	out.SigningPayloadVersions = append([]uint32(nil), c.SigningPayloadVersions...)
+	out.Features = append([]string(nil), c.Features...)
 	return &out
 }
 

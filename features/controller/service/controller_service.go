@@ -2565,6 +2565,7 @@ func (s *ControllerService) DeclareCapabilities(ctx context.Context, conn *regis
 		State:                  profile.State,
 		CommandTypes:           profile.CommandTypes,
 		SigningPayloadVersions: profile.SigningPayloadVersions,
+		Features:               profile.Features,
 	})
 }
 
@@ -2606,6 +2607,7 @@ func profileFromSnapshot(snap registry.CapabilitySnapshot) types.CapabilityProfi
 		State:                  types.CapabilityDeclared,
 		CommandTypes:           snap.CommandTypes,
 		SigningPayloadVersions: snap.SigningPayloadVersions,
+		Features:               snap.Features,
 	}
 }
 
@@ -2623,6 +2625,7 @@ func profileFromRecord(rec *business.StewardCapabilityRecord) types.CapabilityPr
 			State:                  types.CapabilityDeclared,
 			CommandTypes:           append([]int32(nil), rec.CommandTypes...),
 			SigningPayloadVersions: append([]uint32(nil), rec.SigningPayloadVersions...),
+			Features:               append([]string(nil), rec.Features...),
 		}
 	}
 	return pendingProfile()
