@@ -324,9 +324,10 @@ signature also approves under `Signing this publication also approves:` (on stan
 error with `--json`), and it prints them again as `Calls:` lines with the publication;
 `--json` returns them as `workflow_bindings`. Publishing refuses, with nothing started,
 a call it cannot bind (`WORKFLOW_REFERENCE_UNRESOLVED`; the message names the called
-workflow): a called workflow with no version that is not deprecated and whose
-publication verifies in your tenant, a call by `workflow_path`, and a version that calls
-more than 64 distinct workflows. Publish the called workflow first, then the calling
+workflow where there is one to name: one with no version that verifies, or a
+`script-run-*` name): a called workflow with no version that is not deprecated and whose
+publication verifies in your tenant, a call by `workflow_path`, a call that names no
+workflow, a `script-run-*` name, and a version that calls more than 64 distinct workflows. Publish the called workflow first, then the calling
 one. A newer version of a called workflow published between begin and finish is refused
 (`VERSION_CHANGED`); publish again.
 

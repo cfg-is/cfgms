@@ -77,10 +77,12 @@ var errDefinitionTooDeep = errors.New("workflow definition is nested too deeply 
 
 var stepGoType = reflect.TypeOf(Step{})
 
-// workflowCalls returns every call of another workflow in w, at exactly the places the
-// engine reads a called workflow: the workflow-level error_workflows, and in every step
-// the workflow_call of a workflow step, the error_workflow of an error_workflow step
-// and each component of a composite step (stepCalls). Steps are found by a walk of the
+// workflowCalls returns every call of another workflow in w, at exactly the four places
+// a definition names one: in every step the workflow_call of a workflow step, the
+// error_workflow of an error_workflow step and each component of a composite step
+// (stepCalls), which the engine runs, and the workflow-level error_workflows, which the
+// engine stores but never runs: they still count as calls, so they are bound at publish
+// and refused where a calling version is. Steps are found by a walk of the
 // definition's typed Go value (walkSteps), which reaches a Step through every typed
 // field, slice, map and pointer, so a step container added later cannot hide a call; it
 // never looks inside interface-typed values (a step's config, variables, parameters,

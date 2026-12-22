@@ -160,8 +160,11 @@ describe('PublishButton', () => {
     const { onPublished } = view()
     fireEvent.click(screen.getByTestId('builder-publish'))
     const error = await screen.findByTestId('publish-error')
-    expect(error).toHaveTextContent(/calls a workflow that has no published version/i)
+    expect(error).toHaveTextContent(/calls a workflow it cannot bind: one that has no published version/i)
     expect(error).toHaveTextContent(/publish each workflow it calls first/i)
+    // The same code also refuses a call by no name and more than 64 called workflows.
+    expect(error).toHaveTextContent(/by path or by no name/i)
+    expect(error).toHaveTextContent(/more than 64 different workflows/i)
     expect(credentialsGet).not.toHaveBeenCalled()
     expect(onPublished).not.toHaveBeenCalled()
   })

@@ -1287,8 +1287,10 @@ request queues nothing. A queued action that is not delivered within 2 minutes e
 /api/v1/runs/{run_id}/jobs` returns each job's `status` and, for an action, `result_code`:
 `ok`, `self_protect`, `process_changed`, `unsupported`, `not_found`, `permission_denied`,
 `failed`, `expired` or `no_result`. A script job carries a `result_code` only when the
-controller ended it: `rejected`, `not_delivered`, `refused` or `deduplicated`. `result_detail`
-carries the controller's text for an outcome it assigned itself: `expired, not run`, `sent, no
+controller ended it: `rejected`, `not_delivered`, `refused`, `deduplicated`, `expired` or
+`no_result`. `result_detail`
+carries the controller's text for an outcome it assigned itself: `expired, not run` (a steward
+action), `expired in the queue, no record that it was sent` (a script job), `sent, no
 result reported`, `refused: locked down`, `steward too old: it does not support this action`,
 `not run: the same script run was already queued for this device`, or
 `rejected by steward: <reason>`, which names the steward's refusal code. The steward's raw error
@@ -1319,6 +1321,14 @@ shell is a separate command and runs), ends `cancelled` as soon as its run start
 earlier run's entry, and the job does not follow that entry's result. A run whose jobs are all
 `cancelled` ends `cancelled`, with 0 completed and 0 failed jobs; any other finished run ends `failed`
 when a job failed, expired or reported no result, and `completed` otherwise.
+
+A script job (inline command or library script) whose queue entry expired (24 hours after it was
+queued, by default) ends `no_result` with `result_detail` `sent, no result reported` when the
+controller recorded sending its command (the command may have run), and otherwise `expired` with
+`result_detail` `expired in the queue, no record that it was sent`. Both carry a completion time and
+count as failed when the run's status is computed. A job that already ended is never changed. While a
+script job is open, `dispatched_at` is the time its command was first handed to the steward; it is
+absent until then.
 
 A job whose run's origin was revoked while its command waited in the queue (the person or API key
 that started the run is disabled, deleted or no longer holds `steward:execute-scripts` in the run
@@ -2670,6 +2680,8 @@ Every break-glass that becomes active is announced on three channels, for all fo
 Carve-out categories (a closed list): failed web logins and credential assertions on MSP administrator accounts (`web.passkey.login.failure`; the controller audits no separate lockout action); crossing meta-log actions (`tenant.crossing_*`); platform events (`event_type=system_event`). The controller audits no rate-limit or resource-exhaustion signals today, so there is no category for them. Carve-out rows carry only `actor`, `action`, `result`, `time` and `source_address` in `details`; resource, path, error and change fields are omitted.
 
 Entries from all sources are ordered newest first and `limit`, `offset` and `has_more` apply to the merged list. For a root-scoped caller `offset` is capped at 5000; a larger value returns `400`.
+
+**Time range.** `since` and `until` are optional RFC 3339 timestamps with a time and an offset (for example `2026-01-01T00:00:00Z`, or `2026-01-01T09:00:00+02:00` sent as `2026-01-01T09:00:00%2B02:00`); only entries at or after `since` and at or before `until` are returned. An absent or empty value sets no bound. Any other value, including a date without a time such as `2026-12-22`, returns `400 VALIDATION_ERROR` with a message that names the parameter, and no entries. So does a `since` or `until` given more than once, and a query string that cannot be parsed (a bad percent escape or an unescaped `;`). This applies to every caller.
 
 
 #### GET /api/v1/tenant-crossings/active
@@ -4659,7 +4671,7 @@ Loads the exact stored version, resolves every library script its script steps r
 
 `workflow_bindings` holds one entry per workflow the version calls anywhere in its definition (a `workflow` step, an `error_workflow` step, a composite component or a workflow-level error workflow, nested steps included), sorted by name: the highest version the workflow's tenant holds of that workflow that is not deprecated and whose own publication verifies now (the check a run start makes, a revocation of what its signer set up included), with that version's canonical content hash. A newer version that is deprecated, not published, or whose publication no longer verifies, is not bound. Only those four places are calls: a `workflow_name` key inside data a step carries (an `http` body, a `webhook` payload, a `notify` message, a transform, step config or variables) is not. It is `[]` for a version that calls no workflow. The bindings are part of what the passkey assertion signs, and the publisher sees them in this answer before the passkey prompt: the web console lists them under "This also approves:", and `cfg workflow publish` prints them before it signs. A version that calls more than 64 distinct workflows is refused before any called workflow is read.
 
-Errors: `400` `INVALID_VERSION` or `SESSION_REQUIRED`; `400` `OUTBOUND_DESTINATION_NOT_LITERAL` when an `http`, `webhook` or `notify` step does not write the scheme, host and port of its `url` literally; `400` `SCRIPT_REFERENCE_UNRESOLVED` when a script step names no `script_id` or no `script_version`, or names a version the workflow tenant's library does not hold under exactly that version string (an alias such as `latest` is refused), and no ceremony is started; `409` `WORKFLOW_REFERENCE_UNRESOLVED` when a workflow the version calls has no version in the workflow's tenant that is not deprecated and whose publication verifies, is called by `workflow_path` or names no workflow, or is a `script-run-*` name, or when the version calls more than 64 distinct workflows; the message names the called workflow, and no ceremony is started (publish the called workflow first); `403` `FORBIDDEN`, `404` `NOT_FOUND`, `409` `NO_CREDENTIALS`, `503` `WEBAUTHN_NOT_CONFIGURED`.
+Errors: `400` `INVALID_VERSION` or `SESSION_REQUIRED`; `400` `OUTBOUND_DESTINATION_NOT_LITERAL` when an `http`, `webhook` or `notify` step does not write the scheme, host and port of its `url` literally; `400` `SCRIPT_REFERENCE_UNRESOLVED` when a script step names no `script_id` or no `script_version`, or names a version the workflow tenant's library does not hold under exactly that version string (an alias such as `latest` is refused), and no ceremony is started; `409` `WORKFLOW_REFERENCE_UNRESOLVED` when a workflow the version calls has no version in the workflow's tenant that is not deprecated and whose publication verifies, is called by `workflow_path` or names no workflow, or is a `script-run-*` name, or when the version calls more than 64 distinct workflows; the message names the called workflow where there is one to name (a called workflow with no version that verifies, or a `script-run-*` name) and gives the counts for more than 64, and no ceremony is started (publish the called workflow first); `403` `FORBIDDEN`, `404` `NOT_FOUND`, `409` `NO_CREDENTIALS`, `503` `WEBAUTHN_NOT_CONFIGURED`.
 
 ##### POST /api/v1/workflows/{id}/versions/{version}/publish/finish
 

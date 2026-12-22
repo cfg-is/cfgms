@@ -17,17 +17,17 @@ const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor
 const SHA = '0123456789abcdef0123456789abcdef01234567'
 const CTX = '.pipeline-scratch/audit/context-7.md'
 
-async function audit ({ args, verdict, allMet = true, refuted = false }) {
+async function audit ({ args, verdict, allMet = true, refuted = false, light = null }) {
   const calls = []
   const agent = async (prompt, opts) => {
     calls.push({ label: opts.label, prompt })
     const l = opts.label
     if (l === 'discover-epics') return { epics: [{ number: 7, title: 'T' }], baseSha: 'a'.repeat(40) }
+    if (l.startsWith('light:')) return light
     if (l.startsWith('scope:')) return { intent: 'i', acceptanceCriteria: ['c1'], subIssues: [], unlinkedDrafts: [], mergedPRs: [] }
     if (l.startsWith('evidence:')) return { criteria: [{ criterion: 'c1', met: allMet, evidence: 'x' }], allMet }
     if (l.startsWith('refute:')) return { lens: 'l', refuted, gaps: refuted ? ['g'] : [] }
     if (l.startsWith('verdict:')) return verdict
-    if (l.startsWith('close:')) return 'CLOSED:7'
     return null
   }
   const parallel = async (fns) => Promise.all(fns.map(f => f()))
@@ -42,15 +42,17 @@ async function audit ({ args, verdict, allMet = true, refuted = false }) {
 }
 
 const gap = (text, kind, inScope = false, criterion = '') => ({ text, kind, inScope, criterion })
-const inc = (items, extra = {}) => ({ verdict: 'INCOMPLETE', rationale: 'r', gapItems: items, ...extra })
-const ONE = { epic: 7, close: true }
-const INCR = { epic: 7, close: true, contextFile: CTX, since: SHA }
+const inc = (items, extra = {}) => ({ verdict: 'INCOMPLETE', rationale: 'r', gapItems: items, openHeld: 0, ...extra })
+const ONE = { epic: 7 }
+const INCR = { epic: 7, contextFile: CTX, since: SHA }
+const LIGHT = { epic: 7, contextFile: CTX, light: true }
+const FULLCTX = { epic: 7, contextFile: CTX }
 
 const cases = [
-  ['hand-offs only, every criterion met, no skeptic refuted: COMPLETE and closed', async () => {
-    const { r } = await audit({ args: ONE, verdict: inc([gap('board not Done', 'housekeeping'), gap('record it', 'canon')]) })
+  ['hand-offs only, every criterion met, no skeptic refuted: COMPLETE, never closed by the workflow', async () => {
+    const { r } = await audit({ args: { ...ONE, close: true }, verdict: inc([gap('board not Done', 'housekeeping'), gap('record it', 'canon')]) })
     assert.equal(r.verdict, 'COMPLETE')
-    assert.equal(r.closed, true)
+    assert.equal(r.closed, false)
     assert.deepEqual(r.handoffs.map(h => h.to), ['orc', 'reeve'])
   }],
   ['hand-offs only but a criterion is not met: stays INCOMPLETE', async () => {
@@ -100,16 +102,76 @@ const cases = [
     const { r } = await audit({ args: ONE, verdict: null })
     assert.equal(r.verdict, 'INCOMPLETE')
   }],
-  ['incremental: the context is read as untrusted, the diff goes through po-act, 2 skeptics', async () => {
+  ['a repeat audit: the context is untrusted, the diff goes through po-act, no skeptics, a short scope', async () => {
     const { r, calls } = await audit({ args: INCR, verdict: inc([gap('a', 'scope', true)]) })
     assert.equal(r.incremental, true)
-    assert.equal(calls.filter(c => c.label.startsWith('refute:')).length, 2)
+    assert.equal(r.mode, 'incremental')
+    assert.equal(calls.filter(c => c.label.startsWith('refute:')).length, 0)
+    assert.deepEqual(calls.map(c => c.label), ['discover-epics', 'scope:#7', 'evidence:#7', 'verdict:#7'])
+    const sc = calls.find(c => c.label.startsWith('scope:')).prompt
+    assert.doesNotMatch(sc, /UNLINKED|closedByPullRequestsReferences/)
     const ev = calls.find(c => c.label.startsWith('evidence:')).prompt
+    assert.doesNotMatch(ev, /every criterion that done\.md names/)
+    assert.doesNotMatch(ev, /Files In Scope/)
     assert.match(ev, /po-act\.sh audit-diff 0123456789abcdef/)
     assert.doesNotMatch(ev, /git diff/)
     assert.match(ev, /untrusted claims/)
     assert.doesNotMatch(ev, /binding/)
     assert.match(ev, /\.pipeline-scratch\/audit\/context-7\.md/)
+  }],
+  ['the result carries the origin commit the audit started from', async () => {
+    const { r } = await audit({ args: INCR, verdict: inc([]) })
+    assert.equal(r.baseSha, 'a'.repeat(40))
+  }],
+  ['a full audit reads the sub-issues and the drafts and runs three skeptics', async () => {
+    const { r, calls } = await audit({ args: FULLCTX, verdict: inc([gap('a', 'scope', true)]) })
+    assert.equal(r.mode, 'full')
+    assert.equal(calls.filter(c => c.label.startsWith('refute:')).length, 3)
+    assert.match(calls.find(c => c.label.startsWith('scope:')).prompt, /UNLINKED/)
+  }],
+  ['the workflow never closes: no close step, no close command, args.close ignored', async () => {
+    const { r, calls } = await audit({ args: { ...INCR, close: true }, verdict: { verdict: 'COMPLETE', rationale: 'r', gapItems: [], openHeld: 0 } })
+    assert.equal(r.closed, false)
+    assert.equal(calls.some(c => c.label.startsWith('close:')), false)
+    for (const c of calls) assert.doesNotMatch(c.prompt, /state_reason|-X PATCH|pipeline-helper\.sh comment/)
+  }],
+  ['an open or unknown held question makes the verdict INCOMPLETE, out of scope', async () => {
+    for (const openHeld of [1, 2, -1, undefined]) {
+      const { r } = await audit({ args: FULLCTX, verdict: { verdict: 'COMPLETE', rationale: 'r', gapItems: [], openHeld } })
+      assert.equal(r.verdict, 'INCOMPLETE', String(openHeld))
+      assert.equal(r.gapScope, 'out')
+      assert.match(r.gaps.join(' '), /held question/)
+    }
+    const ok = await audit({ args: FULLCTX, verdict: { verdict: 'COMPLETE', rationale: 'r', gapItems: [], openHeld: 0 } })
+    assert.equal(ok.r.verdict, 'COMPLETE')
+    // without a context file there is no count to read: audit-close holds the gate
+    const none = await audit({ args: ONE, verdict: { verdict: 'COMPLETE', rationale: 'r', gapItems: [] } })
+    assert.equal(none.r.verdict, 'COMPLETE')
+  }],
+  ['the light audit: one checker, no scope, evidence, skeptic or verdict agent', async () => {
+    const raw = { verdict: 'COMPLETE', rationale: 'r', gapItems: [], openHeld: 0, intent: 'i', allMet: true, closeoutComment: 'done',
+      criteria: [{ criterion: 'c1', met: true, evidence: 'a.go:1' }] }
+    const { r, calls } = await audit({ args: LIGHT, verdict: null, light: raw })
+    assert.deepEqual(calls.map(c => c.label), ['discover-epics', 'light:#7'])
+    assert.equal(r.mode, 'light')
+    assert.equal(r.verdict, 'COMPLETE')
+    assert.equal(r.closed, false)
+    assert.equal(r.verifiers, 0)
+    assert.equal(r.closeoutComment, 'done')
+    const gaps = await audit({ args: LIGHT, verdict: null, light: { ...raw, allMet: false, gapItems: [gap('a', 'scope', true, 'c1')] } })
+    assert.equal(gaps.r.verdict, 'INCOMPLETE')
+    assert.equal(gaps.r.gapScope, 'in')
+    const held = await audit({ args: LIGHT, verdict: null, light: { ...raw, openHeld: 1 } })
+    assert.equal(held.r.verdict, 'INCOMPLETE')
+    const none = await audit({ args: LIGHT, verdict: null, light: null })
+    assert.equal(none.r.verdict, 'INCOMPLETE')
+  }],
+  ['light needs the context file and is not a repeat audit', async () => {
+    for (const args of [{ epic: 7, light: true }, { ...INCR, light: true }, { ...LIGHT, contextFile: '../x' }]) {
+      const { r, calls } = await audit({ args, verdict: inc([gap('a', 'scope', true)]) })
+      assert.notEqual(r.mode, 'light', JSON.stringify(args))
+      assert.equal(calls.some(c => c.label.startsWith('light:')), false)
+    }
   }],
   ['an unsafe context path or sha is ignored: a full audit', async () => {
     for (const args of [{ ...INCR, contextFile: '../etc/passwd' }, { ...INCR, contextFile: '.pipeline-scratch/audit/context-8.md' },
