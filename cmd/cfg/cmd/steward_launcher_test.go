@@ -123,7 +123,9 @@ func TestStewardLauncherHaltAndRollback_NeedNoTap(t *testing.T) {
 	})
 	assert.Equal(t, "/api/v1/launcher-rollout/halt", lc.lastPath)
 	assert.Equal(t, map[string]any{"tenant_id": "acme-corp"}, lc.lastBody)
-	assert.Contains(t, out, "stewards keep the launcher they run")
+	assert.Contains(t, out, "Stewards under this level no longer place the removed version, now or when they reconnect.")
+	assert.Contains(t, out, "A change a steward already placed finishes or rolls back as usual, and stewards keep the launcher they run")
+	assert.Contains(t, out, "a declaration at another level (a parent tenant or the steward's own) still applies.")
 	assert.Contains(t, out, "(no declaration at this level)")
 
 	assert.Empty(t, *permission, "neither halt nor rollback ran the presence relay")
