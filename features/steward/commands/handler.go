@@ -543,6 +543,7 @@ func (h *Handler) HandleCommand(ctx context.Context, signed *cpTypes.SignedComma
 		return err
 	}
 	restoreOperatorProofParams(signed)
+	restorePersonRunScriptID(signed)
 
 	if err := h.admitCommand(cmd); err != nil {
 		return err

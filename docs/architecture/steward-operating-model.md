@@ -131,7 +131,9 @@ command type numbers and signing payload versions this build handles, the named
 features of the build (`features`, field 4) and its own steward ID. A feature names a
 behaviour that no command type or payload version shows; this build declares
 `locked_library_run_v1` ([library-script runs](#operator-tools-on-a-locked-steward)
-while locked). It is a message of its own rather than a heartbeat field because
+while locked) and `person_run_verified_v1` (an unlocked steward
+[verifies a person's run signature](#a-persons-run-of-a-library-script-epic-6900) on a
+library script). It is a message of its own rather than a heartbeat field because
 heartbeats go through the controller's admission queues and can be dropped, and a
 declaration must not be.
 
@@ -1110,6 +1112,72 @@ command:
   relaxation: the public key has no other source, so it fails closed rather than silently
   skipping verification.
 
+#### A Person's Run of a Library Script (Epic #6900)
+
+A person who runs a library script now signs that exact run. The signed content
+(`operatorpayload.LibraryRunContent`) holds the script id, the SHA-256 of the exact
+script bytes, the interpreter (`shell`), the parameter values the person gave and,
+when there are any, the names of the parameters whose values the controller fills at
+dispatch (DNA-bound parameters), as a sorted `controller_parameters` list. A name is
+either a signed value or a controller-filled name, never both. A run with no
+controller-filled names encodes byte for byte as it did before the list existed, so a
+steward that predates it verifies the same bytes. The envelope around the content
+binds the signed target stewards, a single-use nonce, an expiry and the execution
+context, and its shell is the reserved value `library-script-run`. The proof travels
+under `run_signature_algorithm`, `run_signature_value` and `run_signature_public_key`
+(X.509) or the `webauthn_*` params, never under the publisher signature params.
+
+The signature covers the script id, the exact script bytes, the interpreter, the
+parameter values, the controller-filled parameter names, the target stewards, the
+nonce, the expiry and the execution context. It does not cover the run timeout or an
+API scope (`required_api_scope`); the controller sets both outside the signed run.
+
+A steward of this build verifies a person's signature over the run, before the script
+starts, whenever a command carries one: a locked steward
+[requires one](#operator-tools-on-a-locked-steward), and an unlocked steward verifies
+one when the command carries it (`verifyLibraryScript`,
+`features/steward/commands/execute_script.go`):
+
+- The publisher signature over the script bytes must still verify against the
+  trusted keys, as for every library script; a person's run does not replace it.
+- When any `run_signature_*` or `webauthn_*` param is present, the proof must verify
+  in full: through the same routine and the same trust as an inline script on an
+  unlocked steward (the controller CA roots, the signer roster and the revocation
+  manifest), with the envelope shell `library-script-run` over the content the steward
+  rebuilds from the script bytes, interpreter, `script_id` and parameters it is about
+  to run. The steward must be a signed target, the envelope must not be expired or
+  valid for more than five minutes, and its nonce must be unused. A proof that is
+  present but incomplete or fails any check refuses the command.
+- Without a proof (a schedule, an event or a grant run) the publisher signature alone
+  decides, as before.
+
+**Controller-filled parameters.** The command's `parameters` param holds every value
+the script is given: the person's signed values plus one value for each
+controller-filled name. The `controller_parameters` param lists those names (a list
+of strings). The steward takes the listed values out of the delivered set, rebuilds
+the content from the rest and the listed names, and verifies it, so the signature
+binds the names: a value under any name that is neither signed nor listed, a listed
+name the person did not sign, a signed value relabelled as controller-filled, or a
+dropped list all fail verification. A listed name with no delivered value is refused:
+the person signed that the controller fills it. The script receives every delivered
+value. A locked steward refuses any run that lists controller-filled names
+(`library_run_controller_param`): while locked it runs only values the person signed.
+
+An unlocked steward of this build declares `person_run_verified_v1` in its
+[capability declaration](#capability-declaration-issue-6310). An unlocked steward
+without it checks only the publisher signature and ignores a person's proof. The
+controller sends a person's run proof with a person's run now; at this revision it
+forwards the proof only to a locked steward and does not yet read this feature.
+
+**What this does not protect.** On an unlocked steward the controller decides whether
+a proof is attached: a library command without one is checked against the publisher
+signature only, so a compromised controller can send a publisher-signed library
+script with parameters, targets and an API scope of its choosing and no person's
+proof, and the unlocked steward runs it. A person's signature therefore does not
+protect an unlocked steward against a compromised controller; it binds only a run
+that carries it. A locked steward refuses any library script without a person's
+signature and any library run with an API scope.
+
 Residual-risk profile (Issue #3695's own note, restated here for the verifying side): a
 WebAuthn private key is hardware-bound and never exists server-side at all, so the
 "controller durably retains an extractable private key indefinitely" problem the
@@ -1704,9 +1772,10 @@ handler has no verifier or fallback of its own.
 
 **Library-script runs.** A locked steward runs a library script only when the
 command carries a person's signature over that exact run. The signed content
-(`operatorpayload.LibraryRunContent`) holds the script id, the SHA-256 of the exact
-script bytes, the interpreter (`shell`) and the parameter values (at most 64, each a
-string). The envelope around it binds the signed target stewards, a single-use
+(`operatorpayload.LibraryRunContent`, described under
+[A Person's Run of a Library Script](#a-persons-run-of-a-library-script-epic-6900))
+holds the script id, the SHA-256 of the exact script bytes, the interpreter (`shell`)
+and the parameter values (at most 64, each a string). The envelope around it binds the signed target stewards, a single-use
 nonce, an expiry of at most five minutes and the execution context, and its shell
 is the reserved value `library-script-run`. The proof is an X.509 signature under
 `run_signature_algorithm`, `run_signature_value` and `run_signature_public_key`, or a
@@ -1722,8 +1791,9 @@ The publisher signature a library command carries (`signature_algorithm`,
 allowed and never read while locked, and a valid person signature sent under those
 keys is refused. The `environment` param is never read. A library run is refused
 when it asks for an API scope (a non-empty `required_api_scope`; a locked steward
-starts no API relay), carries a param outside its allowlist, has a non-string
-`script_id`, names a reserved envelope shell (`library-script-run`, `steward-action`,
+starts no API relay), carries a param outside its allowlist, lists parameters the
+controller fills (a non-empty or malformed `controller_parameters`; a locked steward
+runs only values the person signed), has a non-string `script_id`, names a reserved envelope shell (`library-script-run`, `steward-action`,
 `terminal-open`, `workflow-version`) as its interpreter, or carries no person
 signature. A schedule, an event or a grant run carries none, so it is refused. An
 inline script whose shell is `library-script-run` is refused too, so a person's
@@ -1813,8 +1883,11 @@ keys:
 | `library_script` | A library run with no person signature (no proof, or only the publisher signature), one whose signature does not verify for this exact run (changed script, interpreter, parameters, targets or execution context; replayed nonce; expired; signer not trusted, not in the roster or revoked), more than 64 parameters, a non-string `script_id`, or a reserved envelope shell other than `library-script-run` as its interpreter; also a `script_id` or non-empty `required_api_scope` on a command that is not a library run |
 | `library_run_api_scope` | A library run with a non-empty `required_api_scope` |
 | `library_run_param` | A library run carrying a param outside its allowlist |
+| `library_run_controller_param` | A library run whose `controller_parameters` lists any name, or is not a list of strings |
 | `library_run_shell` | An `execute_script` whose `shell` is `library-script-run` |
-| `envelope_ttl` | An inline script or library run whose expiry is more than five minutes ahead | The controller side of these tools is in the
+| `envelope_ttl` | An inline script or library run whose expiry is more than five minutes ahead |
+
+The controller side of these tools is in the
 [controller operating model](controller-operating-model.md#tampered-state-epic-5621).
 
 ### Repair
