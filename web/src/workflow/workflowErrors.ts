@@ -92,7 +92,7 @@ export function knownErrorSentence(
     case 'WORKFLOW_VERSION_NOT_PUBLISHED':
       return 'Only a published version can be shared. Publish this version first.'
     case 'WORKFLOW_PUBLICATION_NOT_VERIFIED':
-      return 'The publication of this version no longer verifies (what its signer set up was revoked, its signing passkey was removed or is no longer permitted, its signer was deleted with no record kept, or the content changed). Publish it again before sharing.'
+      return 'The publication of this version no longer verifies (what its signer set up was revoked, its signing passkey was removed or is no longer permitted, its signer was deleted with no record kept, or the content changed). Publish it again before sharing or running it.'
     case 'WORKFLOW_VERSION_NOT_FOUND':
       return 'This version is not stored in your tenant.'
     case 'INVALID_FANOUT_TARGETS':
