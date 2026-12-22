@@ -39,7 +39,7 @@ aborted, pruned).
 Examples:
   cfg controller upgrade history
   cfg controller upgrade history --limit 5
-  cfg controller upgrade history --json | jq '.[] | select(.event_type=="upgrade.rolled_back")'`,
+  cfg controller upgrade history --json | jq '.[]? | select(.event_type=="upgrade.rolled_back")'`,
 	RunE: runControllerUpgradeHistory,
 }
 
