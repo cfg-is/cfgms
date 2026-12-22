@@ -359,7 +359,8 @@ Section 2's follow-on epic.
 
 Defined in [`src/fleet/columns.ts`](src/fleet/columns.ts). Default columns:
 Name, Company, Last user, IP, Health, Last check-in; opt-in: OS, Agent,
-Ring, Model, Serial, MAC. Missing values render an em-dash placeholder.
+Launcher, Launcher change, Launcher target, Ring, Model, Serial, MAC. Missing
+values render an em-dash placeholder.
 
 | Column        | Source (payload field / `dna.attributes` key)                                           |
 |---------------|-----------------------------------------------------------------------------------------|
@@ -371,6 +372,9 @@ Ring, Model, Serial, MAC. Missing values render an em-dash placeholder.
 | Last check-in | `last_seen`, relative (`12s ago` … `3d ago`; `—` = never)                               |
 | OS            | `dna.os`, fallback `os_pretty_name`                                                     |
 | Agent         | `version`, fallback `steward.version`                                                   |
+| Launcher      | `launcher_version` / `launcher_sha256`, fallback `steward.launcher.version` / `steward.launcher.sha256` |
+| Launcher change | `launcher_change_state` + `launcher_change_version`, else `steward.launcher.change_state` + `steward.launcher.change_version` |
+| Launcher target | `launcher_declared_version` + `launcher_placement_state` + `launcher_placement_error`, else the `steward.launcher.declared_version` / `placement_state` / `placement_error` attributes; a failed placement shows its reason |
 | Ring          | `deployment_ring`                                                                       |
 | Model         | `system_model`, fallback `hardware_model`                                               |
 | Serial        | `system_serial_number`, fallback `motherboard_serial`                                   |

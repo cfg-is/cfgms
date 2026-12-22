@@ -980,7 +980,10 @@ var stewardStatusCmd = &cobra.Command{
 Prints labelled fields including id, status, last_seen, version, launcher
 (the supervising launcher version, or its hash when the launcher is too old to
 report a version), launcher change (pending, committed or rolled back, with the
-target version, when the steward reported one), hostname, OS,
+target version, when the steward reported one), launcher target (the launcher
+version declared to the steward, when it reported one) and launcher error (why
+placing the declared launcher failed, when the steward reported a failure),
+hostname, OS,
 connection state, health reasons (component, code and message of each), and
 other available metadata. With --json, emits a
 keyed-by-steward JSON array (one entry per matched steward).
@@ -1218,14 +1221,21 @@ type stewardStatusInfo struct {
 	LauncherSHA256  string `json:"launcher_sha256,omitempty"`
 	// LauncherChangeState and LauncherChangeVersion are the state and target
 	// version of the steward's most recent launcher change.
-	LauncherChangeState   string            `json:"launcher_change_state,omitempty"`
-	LauncherChangeVersion string            `json:"launcher_change_version,omitempty"`
-	ConnectionState       string            `json:"connection_state"`
-	ActiveSessions        int               `json:"active_sessions"`
-	TenantID              string            `json:"tenant_id,omitempty"`
-	Group                 string            `json:"group,omitempty"`
-	Metrics               map[string]string `json:"metrics,omitempty"`
-	ClockOffsetMs         *int64            `json:"clock_offset_ms,omitempty"`
+	LauncherChangeState   string `json:"launcher_change_state,omitempty"`
+	LauncherChangeVersion string `json:"launcher_change_version,omitempty"`
+	// LauncherDeclaredVersion is the launcher version declared in the last
+	// config the steward applied; LauncherPlacementState ("none", "ok" or
+	// "failed") and LauncherPlacementError report whether placing it failed and
+	// why.
+	LauncherDeclaredVersion string            `json:"launcher_declared_version,omitempty"`
+	LauncherPlacementState  string            `json:"launcher_placement_state,omitempty"`
+	LauncherPlacementError  string            `json:"launcher_placement_error,omitempty"`
+	ConnectionState         string            `json:"connection_state"`
+	ActiveSessions          int               `json:"active_sessions"`
+	TenantID                string            `json:"tenant_id,omitempty"`
+	Group                   string            `json:"group,omitempty"`
+	Metrics                 map[string]string `json:"metrics,omitempty"`
+	ClockOffsetMs           *int64            `json:"clock_offset_ms,omitempty"`
 	// KeyProtectionLevel and KeyAlgorithm describe the steward's device key
 	// (ADR-034 §7). Empty protection level means the record predates the field.
 	KeyProtectionLevel string `json:"key_protection_level,omitempty"`
@@ -1308,6 +1318,23 @@ func launcherChangeDisplay(state, changeVersion string) string {
 	return out
 }
 
+// launcherPlacementErrorDisplay renders why placing the declared launcher
+// failed for `cfg steward status` ("placement of v1.4.0 failed: <reason>"), or
+// "" unless the placement state is "failed".
+func launcherPlacementErrorDisplay(state, declared, reason string) string {
+	if state != "failed" {
+		return ""
+	}
+	out := "placement failed"
+	if declared != "" {
+		out = "placement of " + sanitizeTerminal(declared) + " failed"
+	}
+	if reason != "" {
+		out += ": " + sanitizeTerminal(reason)
+	}
+	return out
+}
+
 // printStewardStatus prints the labelled status fields of one steward.
 func printStewardStatus(s stewardStatusInfo) {
 	fmt.Printf("ID:               %s\n", s.ID)
@@ -1322,6 +1349,12 @@ func printStewardStatus(s stewardStatusInfo) {
 	fmt.Printf("Launcher:         %s\n", launcherDisplay(s.LauncherVersion, s.LauncherSHA256))
 	if change := launcherChangeDisplay(s.LauncherChangeState, s.LauncherChangeVersion); change != "" {
 		fmt.Printf("Launcher change:  %s\n", change)
+	}
+	if s.LauncherDeclaredVersion != "" {
+		fmt.Printf("Launcher target:  %s\n", sanitizeTerminal(s.LauncherDeclaredVersion))
+	}
+	if placement := launcherPlacementErrorDisplay(s.LauncherPlacementState, s.LauncherDeclaredVersion, s.LauncherPlacementError); placement != "" {
+		fmt.Printf("Launcher error:   %s\n", placement)
 	}
 	if s.ClockOffsetMs != nil {
 		fmt.Printf("Clock Offset:     %s\n", formatClockOffset(*s.ClockOffsetMs))
