@@ -313,14 +313,16 @@ func (s *Server) requireGrantStart(w http.ResponseWriter, r *http.Request, run *
 	if refusal == nil {
 		return plan.approval, true
 	}
-	switch {
-	case refusal.Reason == trigger.FireReasonVersionNotApproved && plan.approval.State == ContentDecisionPending:
-		s.refuseWorkflowRun(w, r, run, ev, http.StatusConflict,
-			"This workflow version awaits approval", "APPROVAL_PENDING", "approval_pending")
-	case refusal.Reason == trigger.FireReasonVersionNotApproved:
-		s.refuseWorkflowRun(w, r, run, ev, http.StatusForbidden,
-			"This workflow version is not approved for automation", "CONTENT_NOT_APPROVED", "content_not_approved")
-	case refusal.Reason == trigger.FireReasonAuthorizationUnavailable:
+	switch refusal.Reason {
+	case trigger.FireReasonVersionNotApproved:
+		pending := plan.approval.State == ContentDecisionPending
+		status, message, code := automationApprovalRefusal(pending)
+		reason := "content_not_approved"
+		if pending {
+			reason = "approval_pending"
+		}
+		s.refuseWorkflowRun(w, r, run, ev, status, message, code, reason)
+	case trigger.FireReasonAuthorizationUnavailable:
 		s.refuseWorkflowRun(w, r, run, ev, http.StatusServiceUnavailable,
 			"Authorization data is temporarily unavailable", "SERVICE_UNAVAILABLE", "start_check_unavailable")
 	default:
@@ -330,6 +332,17 @@ func (s *Server) requireGrantStart(w http.ResponseWriter, r *http.Request, run *
 			"The automation run does not permit this request", "AUTOMATION_RUN_DENIED", refusal.Reason)
 	}
 	return Decision{}, false
+}
+
+// automationApprovalRefusal is the answer to a start under an automation grant of a
+// version not approved for automation, on the grant workflow route and on a manual start
+// a script of a grant's run asks through the relay: 409 APPROVAL_PENDING when the
+// version awaits an approval, else 403 CONTENT_NOT_APPROVED.
+func automationApprovalRefusal(pending bool) (status int, message, code string) {
+	if pending {
+		return http.StatusConflict, "This workflow version awaits approval", "APPROVAL_PENDING"
+	}
+	return http.StatusForbidden, "This workflow version is not approved for automation", "CONTENT_NOT_APPROVED"
 }
 
 // grantWorkflowInputs validates the inputs of a start against the workflow's declared

@@ -3350,7 +3350,7 @@ input and the rule it broke; the supplied value is never echoed.
 }
 ```
 
-**Response:** before the engine sees it, the start passes the one start check ([Automation Grants](../security/automation-grants.md#one-start-check)): `403 Forbidden` `START_NOT_PERMITTED` when the caller does not hold `workflow:execute`, `409` `SHARED_VERSION_NOT_VERIFIED` for a shared version (above), `503` `START_CHECK_UNAVAILABLE` when the check could not be made. Each is audited as a denied `workflow.run` and nothing ran.
+**Response:** before the engine sees it, the start passes the one start check ([Automation Grants](../security/automation-grants.md#one-start-check)): `403 Forbidden` `START_NOT_PERMITTED` when the caller does not hold `workflow:execute` in the run tenant, `409` `SHARED_VERSION_NOT_VERIFIED` for a shared version (above), `503` `START_CHECK_UNAVAILABLE` only when the check could not be made. A start that a script asks through the relay for a run under an automation grant (or a trigger bound to one) is held to the grant: `409` `APPROVAL_PENDING` or `403` `CONTENT_NOT_APPROVED` for a version not approved for automation, `403` `OUTSIDE_GRANT_REACH` for a run tenant that is unavailable or outside the grant's reach. A run that such a run started by running a trigger now stays under the same grant. A start a script asks for a run whose trigger or grant was revoked, expired, removed, disabled or set up again since the run started is `403` `RUN_ORIGIN_ENDED`, with the refusal `reason`. Any other definite refusal is `403` `START_REFUSED` with its `reason`. Each is audited as a denied `workflow.run` and nothing ran.
 
 **Response:** `403 Forbidden` `START_REFUSED` when the engine refuses a start whose version owner and run-record owner differ; nothing ran.
 
