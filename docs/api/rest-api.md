@@ -781,11 +781,11 @@ Returns the latest version of one script from the library of the tenant the call
 
 **Required permission:** `script:admin` at strong assurance, no presence tap; a caller with `workflow:execute` and not `script:admin` gets the run-pick view ([the library reads](#get-apiv1scripts-and-get-apiv1scriptsid)).
 
-An id that is not 1 to 64 letters, digits, `-` or `_` is refused with `400` `VALIDATION_ERROR` before the handler runs. A script the library does not hold answers `404`, and so does an id that cannot name a stored script (a reserved device name such as `CON`), which is refused before the library is read. A library that could not be read (the store failed, or the stored record of the script does not parse or fails its integrity check) answers `503` with a generic message; the response carries nothing of the cause.
+An id that holds a character other than a letter, a digit, `-` or `_`, or is longer than 4096 characters, is refused with `400` `VALIDATION_ERROR` before the handler runs. A script the library does not hold answers `404`, and so does an id that cannot name a stored script (a reserved device name such as `CON`, or an id of 244 to 4096 characters), which is refused before the library is read. A library that could not be read (the store failed, or the stored record of the script does not parse or fails its integrity check) answers `503` with a generic message; the response carries nothing of the cause.
 
 | Status | Code | Meaning |
 |---|---|---|
-| 400 | `VALIDATION_ERROR` | The id is not 1 to 64 letters, digits, `-` or `_` |
+| 400 | `VALIDATION_ERROR` | The id holds a character other than a letter, a digit, `-` or `_`, or is longer than 4096 characters |
 | 400 | `TENANT_REQUIRED` | The caller acts in no tenant |
 | 401 | | Not authenticated |
 | 403 | `INSUFFICIENT_PERMISSIONS` | Neither `script:admin` nor `workflow:execute` |
@@ -3367,7 +3367,7 @@ input and the rule it broke; the supplied value is never echoed.
 }
 ```
 
-**Response:** before the engine sees it, the start passes the one start check ([Automation Grants](../security/automation-grants.md#one-start-check)): `403 Forbidden` `START_NOT_PERMITTED` when the caller does not hold `workflow:execute`, `409` `SHARED_VERSION_NOT_VERIFIED` for a shared version (above), `503` `START_CHECK_UNAVAILABLE` when the check could not be made. Each is audited as a denied `workflow.run` and nothing ran.
+**Response:** before the engine sees it, the start passes the one start check ([Automation Grants](../security/automation-grants.md#one-start-check)): `403 Forbidden` `START_NOT_PERMITTED` when the caller does not hold `workflow:execute` in the run tenant, `409` `SHARED_VERSION_NOT_VERIFIED` for a shared version (above), `503` `START_CHECK_UNAVAILABLE` only when the check could not be made. A start that a script asks through the relay for a run under an automation grant (or a trigger bound to one) is held to the grant: `409` `APPROVAL_PENDING` or `403` `CONTENT_NOT_APPROVED` for a version not approved for automation, `403` `OUTSIDE_GRANT_REACH` for a run tenant that is unavailable or outside the grant's reach. A run that such a run started by running a trigger now stays under the same grant. A start a script asks for a run whose trigger or grant was revoked, expired, removed, disabled or set up again since the run started is `403` `RUN_ORIGIN_ENDED`, with the refusal `reason`. Any other definite refusal is `403` `START_REFUSED` with its `reason`. Each is audited as a denied `workflow.run` and nothing ran.
 
 **Response:** `403 Forbidden` `START_REFUSED` when the engine refuses a start whose version owner and run-record owner differ; nothing ran.
 
