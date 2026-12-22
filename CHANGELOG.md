@@ -190,6 +190,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A run that an automation grant's run starts by running a trigger of a person's authority now
   stays under that grant: a script of it starts through the relay only content approved for
   automation, and nothing once the grant is revoked.
+- A start made by a run passes every grant that applies: a start that a script asks through the
+  relay, for a run of a trigger bound to one automation grant that a run under another grant ran
+  now, needs both grants usable and the run tenant in the reach of both. A trigger such a script runs
+  now must run only in tenants both grants reach; a refusal that comes from the asking run's own
+  trigger or grants is the caller's: it is audited, never stored on the trigger run now, and never
+  stops it.
 - **Breaking:** one way in: a library script is put on the execution queue only for a step of a
   workflow run (Epic #6900). `POST /api/v1/runs/script`, `POST /api/v1/automation/runs/{run_id}/scripts`
   and `POST /api/v1/stewards/{id}/scripts/executions/{execution_id}/retry` are removed: run a library
