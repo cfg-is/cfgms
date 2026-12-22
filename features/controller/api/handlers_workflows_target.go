@@ -506,10 +506,13 @@ func (h *WorkflowHandler) SetRunStartCheck(check func(ctx context.Context, start
 }
 
 // runStartRefusedError is a manual start the one start check refused; reason is its
-// refusal reason and shared says the run was of a version an ancestor shares.
+// refusal reason, shared says the run was of a version an ancestor shares, and
+// approvalPending tells a version_not_approved refusal whose version awaits an approval
+// apart from one that is denied.
 type runStartRefusedError struct {
-	reason string
-	shared bool
+	reason          string
+	shared          bool
+	approvalPending bool
 }
 
 func (e *runStartRefusedError) Error() string { return "workflow start refused: " + e.reason }
@@ -529,9 +532,13 @@ func (h *WorkflowHandler) checkManualStart(ctx context.Context, principal *Princ
 	if run.share != nil {
 		content.pinnedHash = run.share.ContentHash
 	}
-	_, refusal := h.runStartFn(ctx, runStart{origin: runOriginPerson, person: principal, tenant: run.scope.tenant, content: content})
+	plan, refusal := h.runStartFn(ctx, runStart{origin: runOriginPerson, person: principal, tenant: run.scope.tenant, content: content})
 	if refusal != nil {
-		return &runStartRefusedError{reason: refusal.Reason, shared: run.share != nil}
+		refused := &runStartRefusedError{reason: refusal.Reason, shared: run.share != nil}
+		if plan != nil && refusal.Reason == trigger.FireReasonVersionNotApproved {
+			refused.approvalPending = plan.approval.State == ContentDecisionPending
+		}
+		return refused
 	}
 	return nil
 }
@@ -614,24 +621,47 @@ func (h *WorkflowHandler) refuseManualRunStart(w http.ResponseWriter, name strin
 	h.sendError(w, http.StatusInternalServerError, "failed to start workflow execution")
 }
 
-// manualStartRefusal is the answer to a manual start the start check refused: 403
-// START_NOT_PERMITTED for a person who may not trigger the workflow in the run tenant, 409
-// SHARED_VERSION_NOT_VERIFIED for a shared version whose content no longer verifies (or
-// is not the content shared), 409 WORKFLOW_PUBLICATION_NOT_VERIFIED for a version of the
-// caller's chain whose publication no longer verifies, 503 for a check that could not be
-// made.
+// manualStartRefusal is the answer to a manual start the start check refused. Every
+// definite refusal has its own status and code; 503 START_CHECK_UNAVAILABLE is only for a
+// check that could not be made (authorization_unavailable):
+//   - 403 START_NOT_PERMITTED: the caller may not trigger the workflow in the run tenant;
+//   - 403 OUTSIDE_GRANT_REACH: a start a script of a grant's run asks through the relay
+//     in a run tenant that is unavailable or outside the grant's reach;
+//   - 409 SHARED_VERSION_NOT_VERIFIED: a shared version whose content no longer verifies
+//     (or is not the content shared);
+//   - 409 WORKFLOW_PUBLICATION_NOT_VERIFIED: a version of the caller's own library chain
+//     that carries a publication which no longer verifies;
+//   - 409 APPROVAL_PENDING or 403 CONTENT_NOT_APPROVED: a start under an automation
+//     grant of a version not approved for automation (automationApprovalRefusal);
+//   - 403 RUN_ORIGIN_ENDED: a start a script asks through the relay for a run whose
+//     trigger or automation grant was revoked, expired, removed, disabled or set up
+//     again since the run started;
+//   - 403 START_REFUSED, with the reason: any other definite refusal.
 func manualStartRefusal(refused *runStartRefusedError) (int, map[string]interface{}) {
-	switch {
-	case refused.reason == runStartReasonNotPermitted:
+	switch refused.reason {
+	case trigger.FireReasonAuthorizationUnavailable:
+		return http.StatusServiceUnavailable, map[string]interface{}{"error": "the workflow start could not be checked", "code": "START_CHECK_UNAVAILABLE"}
+	case runStartReasonNotPermitted:
 		return http.StatusForbidden, map[string]interface{}{"error": "you may not start this workflow in this tenant", "code": "START_NOT_PERMITTED"}
-	case refused.reason == trigger.FireReasonVersionNotVerified && refused.shared:
+	case trigger.FireReasonTenantUnavailable, trigger.FireReasonOutsideGrantReach:
+		return http.StatusForbidden, map[string]interface{}{"error": "the run tenant is unavailable or outside the automation grant's reach",
+			"code": "OUTSIDE_GRANT_REACH"}
+	case trigger.FireReasonVersionNotVerified:
+		if !refused.shared {
+			return http.StatusConflict, map[string]interface{}{"error": "the version's publication no longer verifies; a person who may publish must publish it again",
+				"code": errCodePublicationNotVerified}
+		}
 		return http.StatusConflict, map[string]interface{}{"error": "the shared workflow version is no longer published by its owner tenant",
 			"code": errCodeSharedVersionNotVerified}
-	case refused.reason == trigger.FireReasonVersionNotVerified:
-		return http.StatusConflict, map[string]interface{}{"error": "the version's publication no longer verifies; a person who may publish must publish it again",
-			"code": errCodePublicationNotVerified}
+	case trigger.FireReasonVersionNotApproved:
+		status, message, code := automationApprovalRefusal(refused.approvalPending)
+		return status, map[string]interface{}{"error": message, "code": code}
+	case trigger.FireReasonGrantRevoked, trigger.FireReasonGrantExpired, trigger.FireReasonGrantUnavailable,
+		trigger.FireReasonTriggerNotActive, runReasonTriggerDeleted, runReasonTriggerReclaimed, runReasonTriggerSetUpAgain:
+		return http.StatusForbidden, map[string]interface{}{"error": "the run that asks acts under a trigger or automation grant that no longer allows it",
+			"code": "RUN_ORIGIN_ENDED", "reason": refused.reason}
 	}
-	return http.StatusServiceUnavailable, map[string]interface{}{"error": "the workflow start could not be checked", "code": "START_CHECK_UNAVAILABLE"}
+	return http.StatusForbidden, map[string]interface{}{"error": "workflow start refused", "code": "START_REFUSED", "reason": refused.reason}
 }
 
 // stepPermissionRefusal is the answer to a start the version's permission list

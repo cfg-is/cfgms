@@ -282,6 +282,12 @@ var workflowCodeSentences = map[string]string{
 	"WORKFLOW_PUBLICATION_NOT_VERIFIED": "the version's publication no longer verifies, so it was not shared or started; publish it again with 'cfg workflow publish <name> <version>'",
 	"WORKFLOW_VERSION_NOT_FOUND":        "your tenant stores no such version of the workflow",
 	"START_REFUSED":                     "the controller refused to start the workflow; nothing ran",
+	"START_NOT_PERMITTED":               "you may not start this workflow in this tenant (it needs workflow:execute there); nothing ran",
+	"START_CHECK_UNAVAILABLE":           "the controller could not check whether the workflow may start; nothing ran; try again shortly",
+	"APPROVAL_PENDING":                  "a run under an automation grant may start only a version approved for automation, and this version awaits an approval; nothing ran",
+	"CONTENT_NOT_APPROVED":              "a run under an automation grant may start only a version approved for automation, and this version is not; nothing ran",
+	"OUTSIDE_GRANT_REACH":               "the run that asked acts under an automation grant, and the run tenant is unavailable or outside that grant's reach; nothing ran",
+	"RUN_ORIGIN_ENDED":                  "the run that asked acts under a trigger or automation grant that was revoked, ended or set up again; nothing ran",
 	"FANOUT_UNAVAILABLE":                "a caller of the root tenant cannot fan out; run the workflow in one tenant at a time with 'cfg workflow execute --tenant'",
 	"INVALID_FANOUT_TARGETS":            "the fan-out needs between 1 and 200 target tenants: name them with --tenants, or use --all-clients in a tenant that has client tenants",
 }

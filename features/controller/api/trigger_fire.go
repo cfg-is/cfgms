@@ -1333,12 +1333,22 @@ func (s *Server) relayStart(ctx context.Context, start runStart) (runStart, *tri
 
 // relayGrantAuthority is the grant the run of origin acts under, and whether it acts
 // under one at all: a grant origin names it; a trigger origin names the grant its
-// stored trigger is bound to. Anything else acts under no grant.
+// stored trigger is bound to, or else, for a run now by another run (origin.By), the
+// grant that run acts under, so a run a grant's run started through a trigger of a
+// person's authority stays under that grant. Anything else acts under no grant.
 func (s *Server) relayGrantAuthority(ctx context.Context, origin business.RunOrigin) (relayGrantRef, bool, *trigger.FireRefusal) {
 	switch origin.Kind {
 	case business.RunOriginGrant:
 		return relayGrantRef{tenant: origin.Tenant, id: origin.ID}, true, nil
 	case business.RunOriginTrigger:
+		if origin.By != nil {
+			// runNowByOrigin records one level of By: the run that ran the trigger now.
+			by := *origin.By
+			by.By = nil
+			if ref, under, refusal := s.relayGrantAuthority(ctx, by); refusal != nil || under {
+				return ref, under, refusal
+			}
+		}
 		trig, refusal := s.runningTrigger(ctx, origin)
 		if refusal != nil {
 			return relayGrantRef{}, false, refusal
