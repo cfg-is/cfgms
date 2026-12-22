@@ -656,8 +656,8 @@ func (s *Server) unboundMayTriggerIn(ctx context.Context, p *Principal, tenantID
 // route evaluates it, with the content's owner tenant as the owner of the version.
 func (s *Server) runStartContent(ctx context.Context, start runStart, plan *runStartPlan) *trigger.FireRefusal {
 	vw, owner := start.content.vw, start.content.owner
-	switch {
-	case start.origin == runOriginTrigger:
+	switch start.origin {
+	case runOriginTrigger:
 		var refusal *trigger.FireRefusal
 		if vw, owner, refusal = s.triggerContent(ctx, start.trig); refusal != nil {
 			return refusal
