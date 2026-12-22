@@ -64,17 +64,6 @@ listener. [Service-Level Signals and Markers](operations/service-level-signals.m
 lists every metric name, type, label and limit, and the marker request rules.
 Signal values are per controller node; the collector sums them for a cluster.
 
-Under the shipped service unit, which sets `ProcSubset=pid`, the controller
-cannot read host memory statistics and reports host memory as unavailable.
-`/api/v1/health/metrics` and each entry of `/api/v1/health/metrics/history`
-carry `memory_unavailable: true` in the system section; `memory_percent` and
-`memory_used_bytes` there are then 0 and are not measurements. The system component
-details of `/api/v1/health/detailed` carry `memory_unavailable: true` and no
-`memory_percent`. The memory series are omitted from the Prometheus exposition,
-`used_bytes` is omitted from `/api/v1/monitoring/metrics`, and no
-`memory_percent` alert threshold is evaluated. `cfg controller status` and
-`cfg controller metrics` show memory as unavailable.
-
 ## Logging and tracing
 
 Use [logging integration](development/logging-architecture-guide.md),

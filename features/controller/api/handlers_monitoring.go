@@ -121,10 +121,7 @@ func (s *Server) handleBasicSystemMetrics(w http.ResponseWriter, r *http.Request
 		if cm, err := s.healthCollector.GetCurrentMetrics(); err == nil {
 			if cm.System != nil {
 				metrics.CPU["usage_percent"] = cm.System.CPUPercent
-				// Host memory that could not be read is reported by omission.
-				if !cm.System.MemoryUnavailable {
-					metrics.Memory["used_bytes"] = cm.System.MemoryUsedBytes
-				}
+				metrics.Memory["used_bytes"] = cm.System.MemoryUsedBytes
 				metrics.Memory["heap_bytes"] = cm.System.HeapBytes
 				metrics.Memory["rss_bytes"] = cm.System.RSSBytes
 			}

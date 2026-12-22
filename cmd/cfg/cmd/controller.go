@@ -382,13 +382,21 @@ func runControllerMetrics(cmd *cobra.Command, args []string) error {
 			ConfigQueueDepth    int64     `json:"config_queue_depth"`
 			CollectedAt         time.Time `json:"collected_at"`
 		} `json:"application"`
-		System *controllerSystemMetrics `json:"system"`
+		System *struct {
+			CPUPercent          float64   `json:"cpu_percent"`
+			MemoryUsedBytes     int64     `json:"memory_used_bytes"`
+			MemoryPercent       float64   `json:"memory_percent"`
+			HeapBytes           int64     `json:"heap_bytes"`
+			RSSBytes            int64     `json:"rss_bytes"`
+			GoroutineCount      int64     `json:"goroutine_count"`
+			OpenFileDescriptors int64     `json:"open_file_descriptors"`
+			CollectedAt         time.Time `json:"collected_at"`
+		} `json:"system"`
 	}
 
 	if err := json.NewDecoder(resp.Body).Decode(&metrics); err != nil {
 		return fmt.Errorf("failed to parse response: %w", err)
 	}
-	metrics.System.dropUnavailableMemory()
 
 	// Display results
 	if healthFormat == "json" {
@@ -440,65 +448,19 @@ func runControllerMetrics(cmd *cobra.Command, args []string) error {
 	}
 
 	// System metrics
-	printControllerSystemMetrics(metrics.System)
+	if metrics.System != nil {
+		fmt.Println("=== System Resources ===")
+		fmt.Printf("CPU Usage:              %.1f%%\n", metrics.System.CPUPercent)
+		fmt.Printf("Memory Usage:           %.1f%% (%s)\n",
+			metrics.System.MemoryPercent, formatBytes(metrics.System.MemoryUsedBytes))
+		fmt.Printf("Heap Memory:            %s\n", formatBytes(metrics.System.HeapBytes))
+		fmt.Printf("RSS Memory:             %s\n", formatBytes(metrics.System.RSSBytes))
+		fmt.Printf("Goroutines:             %d\n", metrics.System.GoroutineCount)
+		fmt.Printf("Open File Descriptors:  %d\n", metrics.System.OpenFileDescriptors)
+		fmt.Println()
+	}
 
 	return nil
-}
-
-// controllerSystemMetrics is the system section of GET /api/v1/health/metrics.
-// The memory measurements are pointers so they can be left out of --format json
-// output when the controller reports host memory as unavailable.
-type controllerSystemMetrics struct {
-	CPUPercent          float64   `json:"cpu_percent"`
-	MemoryUsedBytes     *int64    `json:"memory_used_bytes,omitempty"`
-	MemoryPercent       *float64  `json:"memory_percent,omitempty"`
-	MemoryUnavailable   bool      `json:"memory_unavailable,omitempty"`
-	HeapBytes           int64     `json:"heap_bytes"`
-	RSSBytes            int64     `json:"rss_bytes"`
-	GoroutineCount      int64     `json:"goroutine_count"`
-	OpenFileDescriptors int64     `json:"open_file_descriptors"`
-	CollectedAt         time.Time `json:"collected_at"`
-}
-
-// dropUnavailableMemory clears the memory measurements when the controller
-// could not read host memory statistics: the values it sends are 0
-// placeholders, not measurements. A nil section is left alone.
-func (s *controllerSystemMetrics) dropUnavailableMemory() {
-	if s == nil || !s.MemoryUnavailable {
-		return
-	}
-	s.MemoryUsedBytes = nil
-	s.MemoryPercent = nil
-}
-
-// printControllerSystemMetrics writes the text form of the system section; a
-// nil section prints nothing.
-func printControllerSystemMetrics(s *controllerSystemMetrics) {
-	if s == nil {
-		return
-	}
-	fmt.Println("=== System Resources ===")
-	fmt.Printf("CPU Usage:              %.1f%%\n", s.CPUPercent)
-	if s.MemoryUnavailable {
-		fmt.Println("Memory Usage:           unavailable (host memory statistics could not be read)")
-	} else {
-		fmt.Printf("Memory Usage:           %.1f%% (%s)\n",
-			valueOrZero(s.MemoryPercent), formatBytes(valueOrZero(s.MemoryUsedBytes)))
-	}
-	fmt.Printf("Heap Memory:            %s\n", formatBytes(s.HeapBytes))
-	fmt.Printf("RSS Memory:             %s\n", formatBytes(s.RSSBytes))
-	fmt.Printf("Goroutines:             %d\n", s.GoroutineCount)
-	fmt.Printf("Open File Descriptors:  %d\n", s.OpenFileDescriptors)
-	fmt.Println()
-}
-
-// valueOrZero dereferences p, or returns the zero value when p is nil.
-func valueOrZero[T any](p *T) T {
-	var zero T
-	if p == nil {
-		return zero
-	}
-	return *p
 }
 
 // signingCertRotateRequest is the JSON body for POST /api/v1/certificates/signing/rotate.

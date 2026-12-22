@@ -4,18 +4,16 @@ package health
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
+	"net/smtp"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
 
-	"github.com/cfgis/cfgms/pkg/logging"
-	notifif "github.com/cfgis/cfgms/pkg/notification/interfaces"
+	"github.com/cfgis/cfgms/pkg/cert"
 )
-
-// alertEmailTimeout bounds one alert email delivery, dial plus conversation.
-const alertEmailTimeout = 30 * time.Second
 
 // AlertManager manages threshold-based alerting and notifications
 type AlertManager interface {
@@ -170,9 +168,8 @@ func (m *DefaultAlertManager) EvaluateMetrics(metrics *ControllerMetrics) error 
 
 					// Send notification
 					if err := m.sendEmailNotification(metricName, metricType, threshold, value); err != nil {
-						// Log error but don't fail; the text can carry SMTP server replies
-						logging.ForModule("controller.health").Warn("Failed to send alert email",
-							"error", logging.SanitizeLogValue(err.Error()))
+						// Log error but don't fail
+						fmt.Printf("Failed to send email notification: %v\n", err)
 					}
 
 					// Update last notification time
@@ -241,28 +238,16 @@ func (m *DefaultAlertManager) extractMetricValue(metrics *ControllerMetrics, met
 
 	// System metrics
 	if metrics.System != nil {
-		return systemMetricValue(metrics.System, metricName)
-	}
-
-	return 0, "", fmt.Errorf("metric not found: %s", metricName)
-}
-
-// systemMetricValue extracts a system-section metric. Host memory statistics
-// that could not be read are not a measurement, so memory_percent then returns
-// an error and no threshold is evaluated against its 0 placeholder.
-func systemMetricValue(s *SystemMetrics, metricName string) (float64, MetricType, error) {
-	switch metricName {
-	case "cpu_percent":
-		return s.CPUPercent, MetricTypeSystem, nil
-	case "memory_percent":
-		if s.MemoryUnavailable {
-			return 0, "", fmt.Errorf("metric unavailable: %s", metricName)
+		switch metricName {
+		case "cpu_percent":
+			return metrics.System.CPUPercent, MetricTypeSystem, nil
+		case "memory_percent":
+			return metrics.System.MemoryPercent, MetricTypeSystem, nil
+		case "goroutine_count":
+			return float64(metrics.System.GoroutineCount), MetricTypeSystem, nil
+		case "heap_bytes":
+			return float64(metrics.System.HeapBytes), MetricTypeSystem, nil
 		}
-		return s.MemoryPercent, MetricTypeSystem, nil
-	case "goroutine_count":
-		return float64(s.GoroutineCount), MetricTypeSystem, nil
-	case "heap_bytes":
-		return float64(s.HeapBytes), MetricTypeSystem, nil
 	}
 
 	return 0, "", fmt.Errorf("metric not found: %s", metricName)
@@ -369,55 +354,80 @@ Please investigate the controller health and take appropriate action.
 This is an automated alert from CFGMS Controller Health Monitoring.
 `, metricType, metricName, currentValue, threshold.Operator, threshold.Value, time.Now().Format(time.RFC3339))
 
-	notifier, err := notifif.CreateNotifierFromConfig("smtp", m.alertEmailProviderConfig())
-	if err != nil {
-		return fmt.Errorf("failed to create alert email notifier: %w", err)
-	}
+	// Build email message with headers
+	message := fmt.Sprintf("From: %s\r\n", m.smtpConfig.From)
+	message += fmt.Sprintf("To: %s\r\n", m.smtpConfig.To[0])
+	message += fmt.Sprintf("Subject: %s\r\n", subject)
+	message += "Content-Type: text/plain; charset=UTF-8\r\n"
+	message += "\r\n"
+	message += body
 
-	base := m.ctx
-	if base == nil {
-		base = context.Background()
-	}
-	ctx, cancel := context.WithTimeout(base, alertEmailTimeout)
-	defer cancel()
+	// Send email
+	auth := smtp.PlainAuth("", m.smtpConfig.Username, m.smtpConfig.Password, m.smtpConfig.Host)
+	addr := fmt.Sprintf("%s:%d", m.smtpConfig.Host, m.smtpConfig.Port)
 
-	result, err := notifier.Send(ctx, notifif.Message{
-		To:      m.smtpConfig.To,
-		Subject: subject,
-		Body:    body,
-	})
-	if err != nil {
-		return fmt.Errorf("failed to send alert email: %w", err)
-	}
-	if failed := result.Failed(); len(failed) > 0 {
-		return fmt.Errorf("alert email not accepted for %d of %d recipients", len(failed), len(result.Recipients))
-	}
-	return nil
-}
-
-// alertEmailProviderConfig maps SMTPConfig onto the smtp notification
-// provider's configuration keys. TLS is mandatory in the provider: UseTLS
-// selects implicit TLS, otherwise the connection is upgraded with STARTTLS.
-func (m *DefaultAlertManager) alertEmailProviderConfig() map[string]interface{} {
-	security := "starttls"
 	if m.smtpConfig.UseTLS {
-		security = "implicit_tls"
+		// Use TLS connection with basic TLS config from pkg/cert
+		tlsConfig, err := cert.CreateBasicTLSConfig(nil, nil, tls.VersionTLS12)
+		if err != nil {
+			return fmt.Errorf("failed to create TLS config: %w", err)
+		}
+		tlsConfig.ServerName = m.smtpConfig.Host
+
+		conn, err := tls.Dial("tcp", addr, tlsConfig)
+		if err != nil {
+			return fmt.Errorf("failed to connect to SMTP server: %w", err)
+		}
+		defer func() {
+			if err := conn.Close(); err != nil {
+				fmt.Printf("Failed to close SMTP connection: %v\n", err)
+			}
+		}()
+
+		client, err := smtp.NewClient(conn, m.smtpConfig.Host)
+		if err != nil {
+			return fmt.Errorf("failed to create SMTP client: %w", err)
+		}
+		defer func() {
+			if err := client.Close(); err != nil {
+				fmt.Printf("Failed to close SMTP client: %v\n", err)
+			}
+		}()
+
+		if err := client.Auth(auth); err != nil {
+			return fmt.Errorf("SMTP authentication failed: %w", err)
+		}
+
+		if err := client.Mail(m.smtpConfig.From); err != nil {
+			return fmt.Errorf("failed to set sender: %w", err)
+		}
+
+		for _, to := range m.smtpConfig.To {
+			if err := client.Rcpt(to); err != nil {
+				return fmt.Errorf("failed to set recipient: %w", err)
+			}
+		}
+
+		w, err := client.Data()
+		if err != nil {
+			return fmt.Errorf("failed to get data writer: %w", err)
+		}
+
+		_, err = w.Write([]byte(message))
+		if err != nil {
+			return fmt.Errorf("failed to write message: %w", err)
+		}
+
+		err = w.Close()
+		if err != nil {
+			return fmt.Errorf("failed to close writer: %w", err)
+		}
+
+		return client.Quit()
 	}
-	cfg := map[string]interface{}{
-		"host":     m.smtpConfig.Host,
-		"security": security,
-		"from":     m.smtpConfig.From,
-	}
-	if m.smtpConfig.Port != 0 {
-		cfg["port"] = m.smtpConfig.Port
-	}
-	if m.smtpConfig.Username != "" {
-		cfg["username"] = m.smtpConfig.Username
-	}
-	if m.smtpConfig.Password != "" {
-		cfg["password"] = m.smtpConfig.Password
-	}
-	return cfg
+
+	// Use plain SMTP
+	return smtp.SendMail(addr, auth, m.smtpConfig.From, m.smtpConfig.To, []byte(message))
 }
 
 // GetActiveAlerts returns all active alerts

@@ -131,11 +131,6 @@ type SystemMetrics struct {
 	// Memory usage percentage (0-100)
 	MemoryPercent float64 `json:"memory_percent"`
 
-	// MemoryUnavailable is true when host memory statistics could not be read
-	// (for example when the service unit hides /proc/meminfo). MemoryPercent and
-	// MemoryUsedBytes are then 0 and are not measurements.
-	MemoryUnavailable bool `json:"memory_unavailable,omitempty"`
-
 	// Heap memory in bytes
 	HeapBytes int64 `json:"heap_bytes"`
 
