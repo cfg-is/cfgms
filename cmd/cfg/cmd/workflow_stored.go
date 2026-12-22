@@ -89,7 +89,8 @@ descendant then sees and runs exactly that version in its own tenant; it cannot 
 versions or the share. Sharing again moves the pin to another version.
 
 The version must be stored in your tenant, published ('cfg workflow publish') and still verify there. A
-workflow that calls other workflows cannot be shared, and the root tenant cannot share. The controller asks
+version that calls other workflows must bind them in its publication (a run calls each workflow at the
+version its publication binds, from your tenant), and the root tenant cannot share. The controller asks
 for a presence tap for this action, and cfg answers the challenge through its normal step-up path. An API
 key cannot share.
 
@@ -276,17 +277,17 @@ func truncateRunes(s string, max int) string {
 // workflowCodeSentences gives each refusal a controller code can carry one clear sentence.
 var workflowCodeSentences = map[string]string{
 	"SHARED_VERSION_NOT_VERIFIED":       "the shared version is no longer published by its owner tenant, so nothing started; ask the owner to publish it again and share it again",
-	"WORKFLOW_NOT_SHAREABLE":            "a shared workflow must not call other workflows (a workflow, error_workflow or composite step, at any depth), so this version cannot be shared or run through a share",
+	"WORKFLOW_NOT_SHAREABLE":            "this version calls other workflows its publication does not bind, so it cannot be shared or run through a share; publish it again with 'cfg workflow publish <name> <version>' to bind the workflows it calls",
 	"WORKFLOW_SHARE_UNAVAILABLE":        "the root tenant cannot share workflows: it is not a sharing ancestor, so nothing it shares would reach any tenant",
 	"WORKFLOW_VERSION_NOT_PUBLISHED":    "only a published version can be shared; publish it first with 'cfg workflow publish <name> <version>'",
-	"WORKFLOW_PUBLICATION_NOT_VERIFIED": "the version's publication no longer verifies, so it was not shared or started; publish it again with 'cfg workflow publish <name> <version>'",
+	"WORKFLOW_PUBLICATION_NOT_VERIFIED": "the version's publication no longer verifies, or a workflow it calls is no longer published at the version its publication binds, so it was not shared or started; publish it again with 'cfg workflow publish <name> <version>'",
 	"WORKFLOW_VERSION_NOT_FOUND":        "your tenant stores no such version of the workflow",
 	"START_REFUSED":                     "the controller refused to start the workflow; nothing ran",
 	"START_NOT_PERMITTED":               "you may not start this workflow in this tenant (it needs workflow:execute there); nothing ran",
 	"START_CHECK_UNAVAILABLE":           "the controller could not check whether the workflow may start; nothing ran; try again shortly",
 	"APPROVAL_PENDING":                  "a run under an automation grant may start only a version approved for automation, and this version awaits an approval; nothing ran",
 	"CONTENT_NOT_APPROVED":              "a run under an automation grant may start only a version approved for automation, and this version is not; nothing ran",
-	"WORKFLOW_CALLS_OTHER_WORKFLOWS":    "a run of a trigger or an automation grant may start only a version that calls no other workflow, and this version calls one; nothing ran",
+	"WORKFLOW_CALLS_OTHER_WORKFLOWS":    "a run calls each workflow at the version its publication binds, and this version calls other workflows its publication does not bind; nothing ran; publish it again with 'cfg workflow publish <name> <version>' to bind the workflows it calls",
 	"OUTSIDE_GRANT_REACH":               "the run that asked acts under an automation grant, and the run tenant is unavailable or outside that grant's reach; nothing ran",
 	"RUN_ORIGIN_ENDED":                  "the run that asked acts under a trigger or automation grant that was revoked, ended or set up again; nothing ran",
 	"FANOUT_UNAVAILABLE":                "a caller of the root tenant cannot fan out; run the workflow in one tenant at a time with 'cfg workflow execute --tenant'",

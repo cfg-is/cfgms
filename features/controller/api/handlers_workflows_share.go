@@ -55,15 +55,20 @@ const (
 	errCodePublicationNotVerified = "WORKFLOW_PUBLICATION_NOT_VERIFIED"
 
 	// errCodeWorkflowNotShareable refuses to share, or to run through a share, a version
-	// that calls other workflows: the called workflow would resolve at the owner's latest
-	// version, not at a pinned one.
+	// that calls other workflows its Publication does not bind (callsUnbound): a run
+	// calls each workflow at the version its publication binds, and this one binds none.
 	errCodeWorkflowNotShareable = "WORKFLOW_NOT_SHAREABLE"
-	msgWorkflowNotShareable     = "a shared workflow must not call other workflows"
+	msgWorkflowNotShareable     = "this workflow version calls other workflows its publication does not bind; publish it again to bind the workflows it calls"
 
 	// errCodeCallsOtherWorkflows refuses a start that runs only the one version it names
-	// (under an automation grant) of a version that calls other workflows.
+	// (under an automation grant) of a version that calls other workflows its
+	// Publication does not bind.
 	errCodeCallsOtherWorkflows = "WORKFLOW_CALLS_OTHER_WORKFLOWS"
-	msgCallsOtherWorkflows     = "this workflow version calls other workflows; a trigger or an automation grant runs only a version that calls none"
+	msgCallsOtherWorkflows     = "this workflow version calls other workflows its publication does not bind; publish it again to bind the workflows it calls"
+
+	// msgCalledVersionNotVerified refuses to share a version a workflow it calls no
+	// longer holds for at the version its Publication binds.
+	msgCalledVersionNotVerified = "a workflow this version calls is no longer published at the version its publication binds; publish it again"
 
 	// sharedRunNotVerifiedDetail is the one detail a denied run records, under the run
 	// tenant, for every way the owner's version failed to verify.
@@ -79,6 +84,20 @@ const (
 func callsOtherWorkflows(vw *workflow.VersionedWorkflow) bool {
 	found, err := workflow.ContainsWorkflowReference(vw.Workflow)
 	return err != nil || found
+}
+
+// bindsCalls reports whether vw's Publication binds the workflows vw calls
+// (Publication.WorkflowBindings). That the bindings name exactly what vw calls is
+// VerifyPublication's; that each bound version holds is workflow.VerifyBoundWorkflows'.
+func bindsCalls(vw *workflow.VersionedWorkflow) bool {
+	return vw.Publication != nil && len(vw.Publication.WorkflowBindings) > 0
+}
+
+// callsUnbound reports whether vw calls other workflows (callsOtherWorkflows) without a
+// Publication that binds them (bindsCalls): an unpublished version, or one published
+// before a publication bound the workflows it calls. Publishing it again binds them.
+func callsUnbound(vw *workflow.VersionedWorkflow) bool {
+	return callsOtherWorkflows(vw) && !bindsCalls(vw)
 }
 
 // registerShareRoutes registers PUT and DELETE /{id}/share on the workflow subrouter,
@@ -181,13 +200,15 @@ func (h *WorkflowHandler) ownShareOf(ctx context.Context, rs workflowRunScope, f
 }
 
 // admitSharedRun checks a run of a version held through its owner's share before it
-// starts: a shared version that calls other workflows is refused 409
-// WORKFLOW_NOT_SHAREABLE, audited as a denied workflow.run under the run tenant. That the
-// version is the content shared and its Publication verifies in the owner tenant now is
-// the one start check's (launchManualRun, a 409 SHARED_VERSION_NOT_VERIFIED). A run of a
-// version not held through a share passes.
+// starts: a shared version that calls other workflows its Publication does not bind
+// (callsUnbound) is refused 409 WORKFLOW_NOT_SHAREABLE, audited as a denied workflow.run
+// under the run tenant. That the version is the content shared, its Publication verifies
+// in the owner tenant now and every version it binds holds there is the one start
+// check's (launchManualRun, a 409 SHARED_VERSION_NOT_VERIFIED); the run then calls each
+// workflow at its bound version in the owner tenant. A run of a version not held through
+// a share passes.
 func (h *WorkflowHandler) admitSharedRun(w http.ResponseWriter, r *http.Request, principal *Principal, run manualRun) bool {
-	if run.share == nil || !callsOtherWorkflows(run.vw) {
+	if run.share == nil || !callsUnbound(run.vw) {
 		return true
 	}
 	h.refuseSharedRun(w, r, principal, run, errCodeWorkflowNotShareable, msgWorkflowNotShareable, sharedRunCallsWorkflowsDetail)
@@ -353,8 +374,10 @@ func (h *WorkflowHandler) shareAvailableIn(w http.ResponseWriter, r *http.Reques
 }
 
 // publishedVersionToShare loads version sv of the target workflow from the caller's own
-// tenant and checks that its Publication verifies there now. It writes the refusal and
-// returns false otherwise.
+// tenant and checks that it binds every workflow it calls (callsUnbound: 409
+// WORKFLOW_NOT_SHAREABLE), that its Publication verifies there now, and that every
+// version it binds holds there (workflow.VerifyBoundWorkflows). It writes the refusal
+// and returns false otherwise.
 func (h *WorkflowHandler) publishedVersionToShare(ctx context.Context, w http.ResponseWriter, target *shareTarget, sv workflow.SemanticVersion) (*workflow.VersionedWorkflow, bool) {
 	vw, err := workflow.NewWorkflowStore(h.configStore, target.tenantID).GetWorkflow(ctx, target.name, sv)
 	if err != nil || vw == nil {
@@ -371,21 +394,37 @@ func (h *WorkflowHandler) publishedVersionToShare(ctx context.Context, w http.Re
 		})
 		return nil, false
 	}
-	if err := h.verifyPublicationFn(ctx, target.tenantID, vw); err != nil {
-		h.logger.Warn("Workflow share refused: the publication does not verify",
-			"name", logging.SanitizeLogValue(target.name),
-			"error", logging.SanitizeLogValue(err.Error()))
-		h.sendJSON(w, http.StatusConflict, map[string]interface{}{
-			"error": "the version's publication no longer verifies; publish it again",
-			"code":  errCodePublicationNotVerified,
-		})
-		return nil, false
-	}
-	if callsOtherWorkflows(vw) {
+	if callsUnbound(vw) {
 		h.sendJSON(w, http.StatusConflict, map[string]interface{}{"error": msgWorkflowNotShareable, "code": errCodeWorkflowNotShareable})
 		return nil, false
 	}
+	message := "the version's publication no longer verifies; publish it again"
+	err = h.verifyPublicationFn(ctx, target.tenantID, vw)
+	if err == nil {
+		message = msgCalledVersionNotVerified
+		err = workflow.VerifyBoundWorkflows(ctx, target.tenantID, vw, workflow.WorkflowBindingLookup{
+			ConfigStore: h.configStore, Verify: h.verifyPublicationFn})
+	}
+	if err != nil {
+		h.logger.Warn("Workflow share refused: the publication does not verify",
+			"name", logging.SanitizeLogValue(target.name),
+			"error", logging.SanitizeLogValue(err.Error()))
+		h.refuseUnverifiedShare(w, err, message)
+		return nil, false
+	}
 	return vw, true
+}
+
+// refuseUnverifiedShare answers a share whose version, or a version it binds, does not
+// verify: 409 WORKFLOW_PUBLICATION_NOT_VERIFIED with message, or 503 when the versions it
+// binds could not be read (workflow.ErrBoundWorkflowsUnavailable), which finds nothing
+// wrong with the version.
+func (h *WorkflowHandler) refuseUnverifiedShare(w http.ResponseWriter, err error, message string) {
+	if errors.Is(err, workflow.ErrBoundWorkflowsUnavailable) {
+		h.sendError(w, http.StatusServiceUnavailable, "workflow sharing not available")
+		return
+	}
+	h.sendJSON(w, http.StatusConflict, map[string]interface{}{"error": message, "code": errCodePublicationNotVerified})
 }
 
 // handleUnshareWorkflow handles DELETE /api/v1/workflows/{id}/share: it removes the share

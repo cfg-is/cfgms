@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 
 	"github.com/cfgis/cfgms/pkg/operatorpayload"
@@ -142,4 +143,96 @@ func workflowBindingsMatchCalls(vw *VersionedWorkflow, bindings []WorkflowBindin
 		}
 	}
 	return len(bound) == len(names)
+}
+
+// ErrBoundWorkflowNotVerified is returned, wrapped, when a workflow a published version
+// calls is not the version its Publication binds or no longer verifies
+// (VerifyBoundWorkflows).
+var ErrBoundWorkflowNotVerified = errors.New("a workflow the version calls is not a published version that verifies at the version its publication binds")
+
+// ErrBoundWorkflowsUnavailable is returned, wrapped, when VerifyBoundWorkflows cannot
+// make its check: no workflow store or verifier, or a store read that failed for a reason
+// other than an absent version. The check could not be made; nothing was found wrong.
+var ErrBoundWorkflowsUnavailable = errors.New("the workflows the version calls could not be read")
+
+// VerifyBoundWorkflows checks every workflow vw's Publication binds, at every depth, in
+// tenantID, the tenant that holds vw and in which its calls resolve: the exact bound
+// version is stored in tenantID's workflow store (lookup.ConfigStore), its canonical
+// content hash is the bound hash (matchesBinding), its own Publication verifies now
+// through lookup.Verify (set-up revocation included; VerifyPublication also requires its
+// bindings to name exactly the workflows it calls), and its own bindings pass the same
+// way. It walks at most maxWorkflowNestingDepth workflows deep counting vw, as the
+// engine runs them, and at most maxComposedWorkflowsPerExecution bound versions in all;
+// a name that is already on the path (a cycle) fails. Every failure wraps
+// ErrBoundWorkflowNotVerified, except a check that could not be made (no store or
+// verifier, a store read that failed other than for an absent version), which wraps
+// ErrBoundWorkflowsUnavailable. A version with no Publication, or whose Publication binds
+// nothing, passes: it is not asked to bind anything here. The caller verifies vw's own
+// Publication.
+func VerifyBoundWorkflows(ctx context.Context, tenantID string, vw *VersionedWorkflow, lookup WorkflowBindingLookup) error {
+	if vw == nil || vw.Publication == nil || len(vw.Publication.WorkflowBindings) == 0 {
+		return nil
+	}
+	if lookup.ConfigStore == nil || lookup.Verify == nil || tenantID == "" {
+		return fmt.Errorf("%w: no workflow store is available", ErrBoundWorkflowsUnavailable)
+	}
+	walk := &boundWalk{store: NewWorkflowStore(lookup.ConfigStore, tenantID), verify: lookup.Verify}
+	return walk.check(ctx, vw, []string{vw.Name})
+}
+
+// boundWalk is one VerifyBoundWorkflows walk: the store the bound versions are read
+// from, the verifier, and the count of bound versions checked so far.
+type boundWalk struct {
+	store   *WorkflowStore
+	verify  CalledVersionVerifier
+	visited int
+}
+
+// check checks each binding of vw's Publication; chain is the path of names from the
+// outermost version to vw.
+func (w *boundWalk) check(ctx context.Context, vw *VersionedWorkflow, chain []string) error {
+	for _, b := range vw.Publication.WorkflowBindings {
+		switch {
+		case slices.Contains(chain, b.Name):
+			return fmt.Errorf("%w: workflow %q calls itself through %v", ErrBoundWorkflowNotVerified, b.Name, chain)
+		case len(chain) >= maxWorkflowNestingDepth:
+			return fmt.Errorf("%w: workflow %q would nest deeper than %d workflows", ErrBoundWorkflowNotVerified, b.Name, maxWorkflowNestingDepth)
+		}
+		w.visited++
+		if w.visited > maxComposedWorkflowsPerExecution {
+			return fmt.Errorf("%w: more than %d bound workflows", ErrBoundWorkflowNotVerified, maxComposedWorkflowsPerExecution)
+		}
+		callee, err := w.load(ctx, b)
+		if err != nil {
+			return err
+		}
+		if err := w.check(ctx, callee, append(slices.Clone(chain), b.Name)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// load reads exactly the version b binds and requires it to be the bound content with a
+// Publication that verifies now.
+func (w *boundWalk) load(ctx context.Context, b WorkflowBinding) (*VersionedWorkflow, error) {
+	sv, err := ParseSemanticVersion(b.Version)
+	if err != nil {
+		return nil, fmt.Errorf("%w: workflow %q has no version %q", ErrBoundWorkflowNotVerified, b.Name, b.Version)
+	}
+	callee, err := w.store.GetWorkflow(ctx, b.Name, *sv)
+	if err != nil && !errors.Is(err, cfgconfig.ErrConfigNotFound) {
+		return nil, fmt.Errorf("%w: workflow %q version %s: %v", ErrBoundWorkflowsUnavailable, b.Name, b.Version, err)
+	}
+	if err != nil || callee == nil {
+		return nil, fmt.Errorf("%w: workflow %q version %s is not stored", ErrBoundWorkflowNotVerified, b.Name, b.Version)
+	}
+	if err := matchesBinding(callee, b); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrBoundWorkflowNotVerified, err)
+	}
+	if callee.Publication == nil || w.verify(ctx, w.store.TenantID(), callee) != nil {
+		return nil, fmt.Errorf("%w: workflow %q version %s is not published or its publication does not verify",
+			ErrBoundWorkflowNotVerified, b.Name, b.Version)
+	}
+	return callee, nil
 }

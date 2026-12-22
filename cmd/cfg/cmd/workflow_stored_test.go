@@ -276,7 +276,7 @@ func TestWorkflowExecute_RefusalMessages(t *testing.T) {
 		{"not verified", 409, legacy("SHARED_VERSION_NOT_VERIFIED", "x"),
 			[]string{"no longer published by its owner tenant", "nothing started", "SHARED_VERSION_NOT_VERIFIED"}},
 		{"not shareable", 409, legacy("WORKFLOW_NOT_SHAREABLE", "x"),
-			[]string{"must not call other workflows", "WORKFLOW_NOT_SHAREABLE"}},
+			[]string{"does not bind", "publish it again", "to bind the workflows it calls", "WORKFLOW_NOT_SHAREABLE"}},
 		{"start refused", 403, legacy("START_REFUSED", "workflow start refused"),
 			[]string{"refused to start the workflow", "nothing ran", "START_REFUSED"}},
 		{"not permitted", 403, legacy("START_NOT_PERMITTED", "x"),
@@ -292,7 +292,7 @@ func TestWorkflowExecute_RefusalMessages(t *testing.T) {
 		{"not approved without the opt-in", 403, legacy("CONTENT_NOT_APPROVED", "This workflow version is not approved for automation: "+notOptedInReason),
 			[]string{"is not; nothing ran: " + notOptedInReason, "CONTENT_NOT_APPROVED"}},
 		{"calls other workflows", 409, legacy("WORKFLOW_CALLS_OTHER_WORKFLOWS", "x"),
-			[]string{"calls no other workflow", "nothing ran", "WORKFLOW_CALLS_OTHER_WORKFLOWS"}},
+			[]string{"at the version its publication binds", "nothing ran", "to bind the workflows it calls", "WORKFLOW_CALLS_OTHER_WORKFLOWS"}},
 		{"outside grant reach", 403, legacy("OUTSIDE_GRANT_REACH", "x"),
 			[]string{"outside that grant's reach", "nothing ran", "OUTSIDE_GRANT_REACH"}},
 		{"origin ended", 403, map[string]any{"error": "x", "code": "RUN_ORIGIN_ENDED", "reason": "grant_revoked"},
@@ -506,8 +506,8 @@ func TestWorkflowShare_EachRefusalCodeHasOneSentence(t *testing.T) {
 	}{
 		{404, "WORKFLOW_VERSION_NOT_FOUND", "your tenant stores no such version of the workflow"},
 		{409, "WORKFLOW_VERSION_NOT_PUBLISHED", "only a published version can be shared; publish it first"},
-		{409, "WORKFLOW_PUBLICATION_NOT_VERIFIED", "publication no longer verifies, so it was not shared or started"},
-		{409, "WORKFLOW_NOT_SHAREABLE", "must not call other workflows"},
+		{409, "WORKFLOW_PUBLICATION_NOT_VERIFIED", "or a workflow it calls is no longer published at the version its publication binds, so it was not shared or started"},
+		{409, "WORKFLOW_NOT_SHAREABLE", "publish it again with 'cfg workflow publish <name> <version>' to bind the workflows it calls"},
 		{409, "WORKFLOW_SHARE_UNAVAILABLE", "the root tenant cannot share workflows"},
 	}
 	for _, tc := range cases {

@@ -26,6 +26,22 @@ func NewStoreWorkflowResolver(configStore cfgconfig.ConfigStore) WorkflowResolve
 	}
 }
 
+// NewStoreWorkflowVersionResolver returns the WorkflowVersionResolver the controller
+// wires into the engine: exactly version of name in tenantID's workflow store, the
+// store NewStoreWorkflowResolver reads.
+func NewStoreWorkflowVersionResolver(configStore cfgconfig.ConfigStore) WorkflowVersionResolver {
+	return func(ctx context.Context, tenantID, name, version string) (*VersionedWorkflow, error) {
+		if tenantID == "" {
+			return nil, fmt.Errorf("workflow '%s' cannot be resolved without a tenant", name)
+		}
+		sv, err := ParseSemanticVersion(version)
+		if err != nil {
+			return nil, fmt.Errorf("workflow '%s': %w", name, err)
+		}
+		return NewWorkflowStore(configStore, tenantID).GetWorkflow(ctx, name, *sv)
+	}
+}
+
 // freeFormKeys are definition fields whose values are author data the engine
 // never interprets as a workflow reference (module config, variables, call
 // parameters); a key named workflow_path inside them is not a reference.
@@ -67,8 +83,11 @@ type workflowCall struct {
 }
 
 // maxDefinitionWalkDepth bounds the typed walk of a definition (workflowCalls), in
-// levels of Go values. Each nesting of a step inside another takes a few levels, so
-// this is well past any definition maxScriptWalkDepth admits; deeper fails closed.
+// levels of Go values. Each nesting of a step inside another takes a few levels of Go
+// values, so this reaches steps nested far deeper than any realistic definition. No
+// other bound limits how deeply a stored definition nests (maxScriptWalkDepth only
+// makes the script-step walk treat a deeper tree as holding a script step); a definition
+// nested past this bound fails closed (errDefinitionTooDeep).
 const maxDefinitionWalkDepth = 1024
 
 // errDefinitionTooDeep is returned when a definition is nested past
@@ -77,10 +96,12 @@ var errDefinitionTooDeep = errors.New("workflow definition is nested too deeply 
 
 var stepGoType = reflect.TypeOf(Step{})
 
-// workflowCalls returns every call of another workflow in w, at exactly the places the
-// engine reads a called workflow: the workflow-level error_workflows, and in every step
-// the workflow_call of a workflow step, the error_workflow of an error_workflow step
-// and each component of a composite step (stepCalls). Steps are found by a walk of the
+// workflowCalls returns every call of another workflow in w, at exactly the four places
+// a definition names one: in every step the workflow_call of a workflow step, the
+// error_workflow of an error_workflow step and each component of a composite step
+// (stepCalls), which the engine runs, and the workflow-level error_workflows, which the
+// engine stores but never runs: they still count as calls, so they are bound at publish
+// and refused where a calling version is. Steps are found by a walk of the
 // definition's typed Go value (walkSteps), which reaches a Step through every typed
 // field, slice, map and pointer, so a step container added later cannot hide a call; it
 // never looks inside interface-typed values (a step's config, variables, parameters,

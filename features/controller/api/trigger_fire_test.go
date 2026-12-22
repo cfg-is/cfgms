@@ -51,7 +51,8 @@ func newTriggerFireFixture(t *testing.T) *triggerFireFixture {
 	engine := workflow.NewEngine(workflow.NewWorkflowModuleFactory(nil, nil), logger, nil, nil, nil, nil, nil,
 		workflow.WithExecutionStore(pkgtesting.SetupTestStorage(t).GetWorkflowExecutionStore()),
 		workflow.WithRunFinishedHook(RunFinishedAuditHook(f.server.auditManager, logger)),
-		workflow.WithContentPermissionLookup(workflowStepPermissionsIn(f.server.workflowHandler.configStore)))
+		workflow.WithContentPermissionLookup(workflowStepPermissionsIn(f.server.workflowHandler.configStore)),
+		workflow.WithPublicationVerifier(engineVerifierOf(f.server)))
 	t.Cleanup(engine.Shutdown)
 	// One engine, as in the composition root: the trigger's default start and a grant
 	// run start through the handler's engine.
