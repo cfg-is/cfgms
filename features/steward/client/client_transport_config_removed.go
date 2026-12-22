@@ -128,6 +128,10 @@ func (c *TransportClient) handleConfigRetrievalError(commandID string, seq uint6
 			"error", logging.SanitizeLogValue(err.Error()))
 		return fmt.Errorf("config retrieval failed: %w", err)
 	}
+	// The removal is accepted: no launcher declaration is in force for a
+	// placement's re-check from now on, before the wait for configApplyMu
+	// (ordered by fetch, a newer fetch's declaration wins).
+	c.launcherConverge.observeFetched(seq, "")
 	if !c.lockConfigApply() {
 		return nil
 	}
@@ -149,10 +153,11 @@ func (c *TransportClient) handleConfigRetrievalError(commandID string, seq uint6
 //   - the last applied config is cleared, so no convergence tick applies it
 //     again and its desired steward version is no longer converged; a tick
 //     pulls the configuration again instead (configRemoved);
-//   - the launcher declaration is observed as empty through the config-apply
-//     path, so a placement waiting for the steward to settle, or one whose
-//     download is in progress, does not act and the heartbeat reports the
-//     placement state "none";
+//   - no launcher declaration is in force (handleConfigRetrievalError observed
+//     the empty declaration when it accepted the removal), so a placement
+//     waiting for the steward to settle, or one whose download is in
+//     progress, does not act and the heartbeat reports the placement state
+//     "none";
 //   - the convergence interval and the steward binary downgrade authorization
 //     return to the values the steward started with (the default interval and
 //     the steward.cfg allow_downgrade);
@@ -171,7 +176,6 @@ func (c *TransportClient) dropAppliedConfiguration() bool {
 	c.lastConfigMu.Unlock()
 	c.configRemoved = c.configRemoved || hadConfig
 	c.configGen.Add(1)
-	c.startLauncherConvergence("", false)
 
 	c.setConvergeInterval(defaultConvergeInterval)
 	c.mu.Lock()

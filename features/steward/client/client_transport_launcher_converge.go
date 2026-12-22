@@ -68,12 +68,18 @@ type launcherConvergeState struct {
 	// async tracks the convergence runs the config-apply path started.
 	async sync.WaitGroup
 
-	// applySeq numbers the declarations the config-apply path observed. A
-	// convergence run that waited for the steward to settle acts only if its
-	// declaration is still the latest one; a later apply runs its own.
+	// applySeq numbers the declarations of accepted config fetches (a
+	// verified config or a removal), advancing when the fetch is accepted,
+	// before its apply. A config-apply convergence run that waited for the
+	// steward to settle acts only if its declaration is still the latest one;
+	// a later fetch runs its own.
 	applySeq atomic.Uint64
 
 	mu sync.Mutex
+	// observedSeq is the config fetch sequence number of the newest
+	// declaration observed through observeFetched; an observation of an
+	// older fetch is ignored.
+	observedSeq uint64
 	// warned holds, per warning kind, the value last warned about, so a
 	// condition that holds on every tick is logged at warn level once.
 	warned map[string]string
@@ -152,6 +158,36 @@ type launcherPlacementFailure struct {
 func (s *launcherConvergeState) observeDeclaration(desired string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.observeLocked(desired)
+}
+
+// observeFetched records the launcher declaration (empty for a removal) of
+// config fetch fetchSeq, ordered by fetch: an observation of a fetch older
+// than the newest one observed is ignored. The config-apply path observes a
+// fetch as soon as it accepts it (a verified config, or the controller's "no
+// configuration"), before its apply and before it waits for the config-apply
+// lock, so a placement re-checking its declaration sees it at once. The first
+// observation of a newer fetch advances applySeq and returns its value, the
+// token of the config-apply convergence run for that declaration; an ignored
+// observation, or a repeated one of the newest fetch (a convergence tick of its
+// stored config), returns 0.
+func (s *launcherConvergeState) observeFetched(fetchSeq uint64, desired string) (token uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if fetchSeq < s.observedSeq {
+		return 0
+	}
+	newer := fetchSeq > s.observedSeq
+	s.observedSeq = fetchSeq
+	s.observeLocked(desired)
+	if !newer {
+		return 0
+	}
+	return s.applySeq.Add(1)
+}
+
+// observeLocked is observeDeclaration with s.mu held.
+func (s *launcherConvergeState) observeLocked(desired string) {
 	if s.declaredSeen && desired != s.declared {
 		s.failure, s.verdict = nil, false
 	}
@@ -301,8 +337,9 @@ func (c *TransportClient) triggerLauncherConvergence(ctx context.Context, desire
 	c.convergeLauncher(ctx, desiredLauncherVersion, allowLauncherDowngrade)
 }
 
-// startLauncherConvergence is triggerLauncherConvergence for the config-apply
-// path: the declaration is observed now and the convergence runs in a
+// startLauncherConvergence starts the convergence run of the config-apply
+// path for a declaration observeFetched observed when the fetch was accepted
+// (token is what it returned; 0 starts nothing). The convergence runs in a
 // goroutine, so a sync_config does not wait for a launcher download. The
 // goroutine's context is the steward's run context when wired and is
 // cancelled when the client disconnects. The running flag keeps it from
@@ -311,11 +348,9 @@ func (c *TransportClient) triggerLauncherConvergence(ctx context.Context, desire
 // On a steward that has not yet run LauncherPlacementSettle, the goroutine
 // first waits until it has, so a steward that has just started places the
 // launcher soon after the startup window instead of on a later tick. After the
-// wait it acts only if no later config apply observed another declaration.
-func (c *TransportClient) startLauncherConvergence(desiredLauncherVersion string, allowLauncherDowngrade bool) {
-	seq := c.launcherConverge.applySeq.Add(1)
-	c.launcherConverge.observeDeclaration(desiredLauncherVersion)
-	if desiredLauncherVersion == "" {
+// wait it acts only if no later config fetch was accepted meanwhile.
+func (c *TransportClient) startLauncherConvergence(token uint64, desiredLauncherVersion string, allowLauncherDowngrade bool) {
+	if desiredLauncherVersion == "" || token == 0 {
 		return
 	}
 	ctx, cancel := c.launcherConvergenceContext()
@@ -323,7 +358,7 @@ func (c *TransportClient) startLauncherConvergence(desiredLauncherVersion string
 	go func() {
 		defer c.launcherConverge.async.Done()
 		defer cancel()
-		if !c.launcherConverge.waitSettled(ctx) || c.launcherConverge.applySeq.Load() != seq {
+		if !c.launcherConverge.waitSettled(ctx) || c.launcherConverge.applySeq.Load() != token {
 			c.logger.Debug("Launcher convergence from the config apply ended before placement (client stopped or a later config arrived)",
 				"desired_launcher_version", logging.SanitizeLogValue(desiredLauncherVersion))
 			return

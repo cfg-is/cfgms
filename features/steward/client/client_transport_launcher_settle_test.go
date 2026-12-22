@@ -44,6 +44,14 @@ func (f launcherFixture) holdSettleWait(t *testing.T) (waits <-chan time.Duratio
 	}
 }
 
+// startAcceptedLauncherConvergence is what the config-apply path does for a
+// newly accepted config fetch declaring launcher desired: it observes the
+// declaration and starts the convergence run for it.
+func (f launcherFixture) startAcceptedLauncherConvergence(desired string) {
+	token := f.c.launcherConverge.observeFetched(f.c.configFetchSeq.Add(1), desired)
+	f.c.startLauncherConvergence(token, desired, false)
+}
+
 // awaitSettleWait returns the duration of the next settle wait the
 // config-apply path starts, bounded.
 func awaitSettleWait(t *testing.T, waits <-chan time.Duration) time.Duration {
@@ -149,10 +157,10 @@ func TestStartLauncherConvergence_SupersededDeclarationAfterTheSettleWait(t *tes
 	t.Run("halted during the wait", func(t *testing.T) {
 		f := validLauncherFixture(t)
 		waits, fire := f.holdSettleWait(t)
-		f.c.startLauncherConvergence(placeVersion, false)
+		f.startAcceptedLauncherConvergence(placeVersion)
 		awaitSettleWait(t, waits)
 
-		f.c.startLauncherConvergence("", false) // the rollout is halted
+		f.startAcceptedLauncherConvergence("") // the rollout is halted
 
 		fire()
 		f.waitLauncherConvergence(t)
@@ -162,9 +170,9 @@ func TestStartLauncherConvergence_SupersededDeclarationAfterTheSettleWait(t *tes
 	t.Run("declared again during the wait", func(t *testing.T) {
 		f := validLauncherFixture(t)
 		waits, fire := f.holdSettleWait(t)
-		f.c.startLauncherConvergence(placeVersion, false)
+		f.startAcceptedLauncherConvergence(placeVersion)
 		awaitSettleWait(t, waits)
-		f.c.startLauncherConvergence(placeVersion, false)
+		f.startAcceptedLauncherConvergence(placeVersion)
 		awaitSettleWait(t, waits)
 
 		fire()
@@ -180,7 +188,7 @@ func TestStartLauncherConvergence_SupersededDeclarationAfterTheSettleWait(t *tes
 func TestStartLauncherConvergence_StewardBinaryUpgradeRecheckedAfterTheSettleWait(t *testing.T) {
 	f := validLauncherFixture(t)
 	waits, fire := f.holdSettleWait(t)
-	f.c.startLauncherConvergence(placeVersion, false)
+	f.startAcceptedLauncherConvergence(placeVersion)
 	awaitSettleWait(t, waits)
 
 	upgradeDone := f.c.stewardBinaryUpgradeStarted()

@@ -307,6 +307,10 @@ type TransportClient struct {
 	lastConfigYAML    []byte
 	lastConfigMu      sync.RWMutex
 	lastConfigVersion string
+	// lastConfigSeq is the config fetch sequence number of lastConfigYAML; a
+	// convergence tick observes the config's launcher declaration with it, so
+	// the declaration of a newer accepted fetch wins.
+	lastConfigSeq uint64
 
 	// configApplyMu serializes config application: a config sync's store,
 	// apply, monitor start, launcher start and DNA publish, the drop of a
@@ -2159,11 +2163,15 @@ func (c *TransportClient) syncConfigNow(ctx context.Context, commandID string, m
 	if err != nil {
 		return err
 	}
+	// The verified config is accepted: its launcher declaration is in force for
+	// a placement's re-check from now on, before the apply and before the wait
+	// for configApplyMu (ordered by fetch, a newer fetch's declaration wins).
+	token := c.launcherConverge.observeFetched(seq, goConfig.Steward.Upgrade.DesiredLauncherVersion)
 
 	// The fetch and the signature check above keep the caller's ctx and run
 	// beside other config applications; the application holds configApplyMu,
 	// which is waited for without that ctx.
-	gen, applied, err := c.applyFetchedConfigLocked(seq, commandID, version, configHash, goConfig)
+	gen, applied, err := c.applyFetchedConfigLocked(fetchedConfig{seq: seq, token: token}, commandID, version, configHash, goConfig)
 	if !applied {
 		return err
 	}
@@ -2184,19 +2192,25 @@ func (c *TransportClient) syncConfigNow(ctx context.Context, commandID string, m
 	return nil
 }
 
-// applyFetchedConfigLocked applies the result of config fetch seq holding
+// fetchedConfig identifies an accepted config fetch: its sequence number and
+// the launcher convergence token observeFetched returned for it.
+type fetchedConfig struct {
+	seq, token uint64
+}
+
+// applyFetchedConfigLocked applies the result of config fetch fetch holding
 // configApplyMu, unless the client is stopping or the result is stale. It
 // reports the generation of the config it put in force and whether it was
 // applied without error.
-func (c *TransportClient) applyFetchedConfigLocked(seq uint64, commandID, version, configHash string, goConfig *stewardconfig.StewardConfig) (gen uint64, applied bool, err error) {
+func (c *TransportClient) applyFetchedConfigLocked(fetch fetchedConfig, commandID, version, configHash string, goConfig *stewardconfig.StewardConfig) (gen uint64, applied bool, err error) {
 	if !c.lockConfigApply() {
 		return 0, false, nil
 	}
 	defer c.configApplyMu.Unlock()
-	if c.staleConfigFetch(seq, commandID, version) {
+	if c.staleConfigFetch(fetch.seq, commandID, version) {
 		return 0, false, nil
 	}
-	if err := c.applyFetchedConfig(commandID, version, configHash, goConfig); err != nil {
+	if err := c.applyFetchedConfig(fetch, commandID, version, configHash, goConfig); err != nil {
 		return 0, false, err
 	}
 	return c.configGen.Load(), true, nil
@@ -2206,7 +2220,7 @@ func (c *TransportClient) applyFetchedConfigLocked(seq uint64, commandID, versio
 // settings, the store for re-convergence, the executor apply, the module
 // monitors, the status and DNA publish, and the start of the launcher
 // convergence. The caller holds configApplyMu.
-func (c *TransportClient) applyFetchedConfig(commandID, version, configHash string, goConfig *stewardconfig.StewardConfig) error {
+func (c *TransportClient) applyFetchedConfig(fetch fetchedConfig, commandID, version, configHash string, goConfig *stewardconfig.StewardConfig) error {
 	// Apply configuration using executor.
 	c.mu.RLock()
 	executor := c.configExecutor
@@ -2235,6 +2249,7 @@ func (c *TransportClient) applyFetchedConfig(commandID, version, configHash stri
 	c.lastConfigMu.Lock()
 	c.lastConfigYAML = configYAML
 	c.lastConfigVersion = version
+	c.lastConfigSeq = fetch.seq
 	c.lastConfigMu.Unlock()
 	c.configRemoved = false
 	c.configGen.Add(1)
@@ -2289,7 +2304,7 @@ func (c *TransportClient) applyFetchedConfig(commandID, version, configHash stri
 	// Launcher convergence on config delivery (ADR-013 Amendment 1): the
 	// steward places the declared launcher itself, in the background, so the
 	// apply neither waits for nor fails because of the launcher.
-	c.startLauncherConvergence(goConfig.Steward.Upgrade.DesiredLauncherVersion, goConfig.Steward.Upgrade.AllowLauncherDowngrade)
+	c.startLauncherConvergence(fetch.token, goConfig.Steward.Upgrade.DesiredLauncherVersion, goConfig.Steward.Upgrade.AllowLauncherDowngrade)
 
 	return nil
 }
@@ -2824,6 +2839,7 @@ func (c *TransportClient) convergeLastConfig(ctx context.Context) (convergenceRu
 	c.lastConfigMu.RLock()
 	lastCfg := c.lastConfigYAML
 	lastVersion := c.lastConfigVersion
+	lastSeq := c.lastConfigSeq
 	c.lastConfigMu.RUnlock()
 
 	if len(lastCfg) == 0 {
@@ -2856,7 +2872,9 @@ func (c *TransportClient) convergeLastConfig(ctx context.Context) (convergenceRu
 		return convergenceRun{}, nil
 	}
 	upgrade := parsedCfg.Steward.Upgrade
-	c.launcherConverge.observeDeclaration(upgrade.DesiredLauncherVersion)
+	// Observed with the stored config's fetch: ignored when a newer fetch (a
+	// halt waiting for this tick, say) was already accepted.
+	c.launcherConverge.observeFetched(lastSeq, upgrade.DesiredLauncherVersion)
 	return convergenceRun{applied: true, gen: c.configGen.Load(), upgrade: upgrade}, nil
 }
 

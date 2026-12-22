@@ -178,11 +178,17 @@ func (m *gatedMonitorModule) counts() (gets, sets, monitors int) {
 // gatedResources declares two resources of the gated module.
 func gatedResources(t *testing.T) []*controllerpb.ResourceConfig {
 	t.Helper()
+	return gatedResourcesOf(t, "gated")
+}
+
+// gatedResourcesOf declares two resources of the named gated module.
+func gatedResourcesOf(t *testing.T, module string) []*controllerpb.ResourceConfig {
+	t.Helper()
 	desired, err := structpb.NewStruct(map[string]interface{}{"state": "present"})
 	require.NoError(t, err)
 	return []*controllerpb.ResourceConfig{
-		{Name: "res-a", Module: "gated", Config: desired},
-		{Name: "res-b", Module: "gated", Config: desired},
+		{Name: "res-a", Module: module, Config: desired},
+		{Name: "res-b", Module: module, Config: desired},
 	}
 }
 
@@ -198,7 +204,12 @@ type serializationFixture struct {
 
 func newSerializationFixture(t *testing.T) serializationFixture {
 	t.Helper()
-	f := validLauncherFixture(t)
+	return newSerializationFixtureOn(t, validLauncherFixture(t))
+}
+
+// newSerializationFixtureOn is newSerializationFixture on launcher fixture f.
+func newSerializationFixtureOn(t *testing.T, f launcherFixture) serializationFixture {
+	t.Helper()
 	_, signer, certPEM := newSigningCA(t)
 	mod := newGatedMonitorModule()
 	t.Cleanup(mod.open)
