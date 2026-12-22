@@ -25,7 +25,7 @@ const res = (status: number, body: unknown) =>
 // Requests and stand-in responses come from the launcher API contract the
 // controller test replays through the real router.
 const S1 = { steward_id: 's1', version: 'v1.2.3' }
-const TENANT = { tenant_id: 'root/a', version: 'v1.2.3' }
+const TENANT = { tenant_id: 'acme-corp', version: 'v1.2.3' }
 const declared = (vars: Record<string, string>) => contractResponse('rollout.get.steward.declared', vars)
 
 function lastCall() {
@@ -48,14 +48,23 @@ describe('useLauncherRollout', () => {
     expect(result.current.declaration).toMatchObject({ version: 'v1.2.3', declared: true, allowDowngrade: false })
   })
 
-  it('load encodes a tenant path', async () => {
+  it('load sends a tenant ID', async () => {
     fetchMock.mockResolvedValue(contractResponse('rollout.get.tenant.undeclared', TENANT))
     const { result } = renderHook(() => useLauncherRollout())
-    await act(() => result.current.load({ kind: 'tenant', value: 'root/a' }))
+    await act(() => result.current.load({ kind: 'tenant', value: 'acme-corp' }))
     const want = contractCall('rollout.get.tenant.undeclared', TENANT)
-    expect(want.url).toBe('/api/v1/launcher-rollout?tenant_id=root%2Fa')
+    expect(want.url).toBe('/api/v1/launcher-rollout?tenant_id=acme-corp')
     expect(lastCall()).toMatchObject({ url: want.url, method: want.method })
     expect(result.current.declaration?.declared).toBe(false)
+  })
+
+  it('load URL-encodes the target in the query (request only)', async () => {
+    // A slash is not a valid tenant ID: the controller answers 404 TENANT_NOT_FOUND.
+    fetchMock.mockResolvedValue(res(404, { error: { code: 'TENANT_NOT_FOUND', message: 'Tenant not found' } }))
+    const { result } = renderHook(() => useLauncherRollout())
+    await act(() => result.current.load({ kind: 'tenant', value: 'a/b&c' }))
+    expect(lastCall()).toMatchObject({ url: '/api/v1/launcher-rollout?tenant_id=a%2Fb%26c', method: 'GET' })
+    expect(result.current.declaration).toBeNull()
   })
 
   it('rollOut posts one target field and the version', async () => {
@@ -69,20 +78,20 @@ describe('useLauncherRollout', () => {
     expect(steward.url).toBe('/api/v1/launcher-rollout')
     expect(result.current.declaration).toMatchObject({ stewardId: 's1', version: 'v1.2.3', declared: true })
     fetchMock.mockResolvedValueOnce(contractResponse('rollout.start.tenant', TENANT))
-    await act(() => result.current.rollOut({ kind: 'tenant', value: 'root/a' }, 'v1.2.3'))
+    await act(() => result.current.rollOut({ kind: 'tenant', value: 'acme-corp' }, 'v1.2.3'))
     const tenant = contractCall('rollout.start.tenant', TENANT)
-    expect(tenant.body).toEqual({ tenant_id: 'root/a', version: 'v1.2.3' })
+    expect(tenant.body).toEqual({ tenant_id: 'acme-corp', version: 'v1.2.3' })
     expect(lastCall()).toEqual({ url: tenant.url, method: tenant.method, body: tenant.body })
     expect(lastContentType()).toBe(tenant.contentType)
-    expect(result.current.declaration).toMatchObject({ tenantId: 'root/a', version: 'v1.2.3', declared: true })
+    expect(result.current.declaration).toMatchObject({ tenantId: 'acme-corp', version: 'v1.2.3', declared: true })
   })
 
   it('halt posts only the target', async () => {
     fetchMock.mockResolvedValue(contractResponse('rollout.halt.tenant', TENANT))
     const { result } = renderHook(() => useLauncherRollout())
-    await act(() => result.current.halt({ kind: 'tenant', value: 'root/a' }))
+    await act(() => result.current.halt({ kind: 'tenant', value: 'acme-corp' }))
     const want = contractCall('rollout.halt.tenant', TENANT)
-    expect(want).toMatchObject({ url: '/api/v1/launcher-rollout/halt', method: 'POST', body: { tenant_id: 'root/a' } })
+    expect(want).toMatchObject({ url: '/api/v1/launcher-rollout/halt', method: 'POST', body: { tenant_id: 'acme-corp' } })
     expect(lastCall()).toEqual({ url: want.url, method: want.method, body: want.body })
     expect(lastContentType()).toBe(want.contentType)
     expect(result.current.declaration?.declared).toBe(false)

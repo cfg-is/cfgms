@@ -3,9 +3,9 @@
 
 /*
  * useLauncherRollout (Epic #6896) — the launcher version declared for one
- * steward or one tenant path, for the Installer page.
+ * steward or one tenant (named by its tenant ID), for the Installer page.
  *
- *   GET  /api/v1/launcher-rollout?steward_id=<id>|tenant_id=<path>
+ *   GET  /api/v1/launcher-rollout?steward_id=<id>|tenant_id=<id>
  *   POST /api/v1/launcher-rollout            {steward_id|tenant_id, version}  passkey tap
  *   POST /api/v1/launcher-rollout/halt       {steward_id|tenant_id}           tap-exempt
  *   POST /api/v1/launcher-rollout/rollback   {steward_id|tenant_id, version}  tap-exempt
