@@ -123,6 +123,30 @@ func (a sqliteScriptRunStore) ExpireJobIfStatus(_ context.Context, jobID, fromSt
 	return a.s.ExpireJobIfStatus(jobID, JobStatus(fromStatus), resultCode, at)
 }
 
+func (a sqliteScriptRunStore) StampJobSent(_ context.Context, jobID string, at time.Time) (bool, error) {
+	return a.s.StampJobSent(jobID, at)
+}
+
+func (a sqliteScriptRunStore) ClearJobSent(_ context.Context, jobID string, at time.Time) (bool, error) {
+	return a.s.ClearJobSent(jobID, at)
+}
+
+func (a sqliteScriptRunStore) ExpireUnsentJob(_ context.Context, jobID string, at time.Time) (bool, error) {
+	return a.s.ExpireUnsentJob(jobID, at)
+}
+
+func (a sqliteScriptRunStore) ListOpenInlineCommandJobs(_ context.Context, createdBefore time.Time) ([]*business.ScriptRunJob, error) {
+	js, err := a.s.ListOpenInlineCommandJobs(createdBefore)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*business.ScriptRunJob, 0, len(js))
+	for _, j := range js {
+		out = append(out, toBusinessJob(j))
+	}
+	return out, nil
+}
+
 func (a sqliteScriptRunStore) UpdateRunStatus(_ context.Context, runID, status string) error {
 	return a.s.UpdateRunStatus(runID, RunStatus(status))
 }

@@ -255,7 +255,7 @@ func (s *DatabaseScriptRunStore) UpdateJobResultCode(ctx context.Context, jobID,
 // MarkJobDispatched implements business.ScriptRunStore.
 func (s *DatabaseScriptRunStore) MarkJobDispatched(ctx context.Context, jobID string, at time.Time) (bool, error) {
 	res, err := s.db.ExecContext(ctx, `UPDATE cfgms_script_run_jobs SET status = 'dispatched', dispatched_at = $1
-		WHERE job_id = $2 AND status = 'pending'`, at.UTC(), jobID)
+		WHERE job_id = $2 AND status = 'pending' AND dispatched_at IS NULL`, at.UTC(), jobID)
 	if err != nil {
 		return false, fmt.Errorf("database: mark script run job dispatched: %w", err)
 	}
@@ -273,6 +273,52 @@ func (s *DatabaseScriptRunStore) ListStaleActionJobs(ctx context.Context, pendin
 		business.ScriptRunKindStewardAction, pendingBefore.UTC(), dispatchedBefore.UTC())
 	if err != nil {
 		return nil, fmt.Errorf("database: list stale action jobs: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	return collectScriptRunJobs(rows)
+}
+
+// StampJobSent implements business.ScriptRunStore.
+func (s *DatabaseScriptRunStore) StampJobSent(ctx context.Context, jobID string, at time.Time) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE cfgms_script_run_jobs SET dispatched_at = $1
+		WHERE job_id = $2 AND status = 'pending'`, at.UTC(), jobID)
+	if err != nil {
+		return false, fmt.Errorf("database: stamp script run job sent: %w", err)
+	}
+	return rowsChanged(res)
+}
+
+// ClearJobSent implements business.ScriptRunStore.
+func (s *DatabaseScriptRunStore) ClearJobSent(ctx context.Context, jobID string, at time.Time) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE cfgms_script_run_jobs SET dispatched_at = NULL
+		WHERE job_id = $1 AND status = 'pending' AND dispatched_at = $2`, jobID, at.UTC())
+	if err != nil {
+		return false, fmt.Errorf("database: clear script run job sent: %w", err)
+	}
+	return rowsChanged(res)
+}
+
+// ExpireUnsentJob implements business.ScriptRunStore.
+func (s *DatabaseScriptRunStore) ExpireUnsentJob(ctx context.Context, jobID string, at time.Time) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE cfgms_script_run_jobs
+		SET status = 'expired', result_code = 'expired', completed_at = $1
+		WHERE job_id = $2 AND status = 'pending' AND dispatched_at IS NULL`, at.UTC(), jobID)
+	if err != nil {
+		return false, fmt.Errorf("database: expire unsent script run job: %w", err)
+	}
+	return rowsChanged(res)
+}
+
+// ListOpenInlineCommandJobs implements business.ScriptRunStore.
+func (s *DatabaseScriptRunStore) ListOpenInlineCommandJobs(ctx context.Context, createdBefore time.Time) ([]*business.ScriptRunJob, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+jobColumnsQualified+`
+		FROM cfgms_script_run_jobs j JOIN cfgms_script_runs r ON r.run_id = j.run_id
+		WHERE r.kind IN ('', $1) AND r.inline_content <> '' AND j.status = 'pending' AND j.completed_at IS NULL
+		  AND j.execution_id <> '' AND j.created_at < $2
+		ORDER BY j.created_at ASC`,
+		business.ScriptRunKindScript, createdBefore.UTC())
+	if err != nil {
+		return nil, fmt.Errorf("database: list open script jobs: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
 	return collectScriptRunJobs(rows)

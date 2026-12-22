@@ -392,6 +392,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or rejected; a de-duplicated host showed `Exit code: 0`), and its `--json` payload carries
   `result_code` and `result_detail` for such a job.
 
+- An inline command queued after the upgrade whose queue entry expires (24 hours after it was
+  queued, by default) no longer leaves its job `pending` and its run `running` (Epic #7178). The job ends `expired` ("expired, not
+  run") when the command was never sent, or `no_result` ("sent, no result reported") when it was
+  sent and never reported, and the run is recomputed. An inline command job now shows
+  `dispatched_at`, the time its command was first handed to the steward.
+
 - A library script run started for a device whose queue already holds the same execution, not
   yet sent, no longer stays `running` (Epic #7176). The new run's job for that device ends at
   once as `cancelled` with result code `deduplicated` ("not run: the same script run was already
