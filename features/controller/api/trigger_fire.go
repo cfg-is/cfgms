@@ -207,7 +207,7 @@ type runContent struct {
 	owner string
 	// pinnedHash is the content hash the start pins (a share record pins the version its
 	// owner shares); "" pins none: a person's run of a version of their own library runs
-	// that version as stored, whose Publication the engine verifies for script steps.
+	// that version as stored, and a Publication it carries must verify at the start.
 	pinnedHash string
 }
 
@@ -242,7 +242,8 @@ type runStartPlan struct {
 // the grant's reach) and a tenant where it may not
 // is dropped, with none left the start is refused; a trigger fired for an event is
 // narrowed to the event's tenant; the content (a trigger's pinned version exists, its Publication verifies
-// now and its content hash is the pinned one; a person's pinned version likewise; under a
+// now and its content hash is the pinned one; a person's pinned version likewise, and a
+// person's unpinned version that carries a Publication verifies now; under a
 // grant the version is approved for automation in every target). On a refusal the plan
 // is nil before the targets are resolved and carries the targets and dropped tenants
 // after.
@@ -649,24 +650,21 @@ func (s *Server) unboundMayTriggerIn(ctx context.Context, p *Principal, tenantID
 }
 
 // runStartContent checks the content and records it on plan: a trigger's pinned version
-// (triggerContent); a person's version, which when pinned must verify and match the
-// pinned hash; under a grant (a grant start, or a trigger under grant authority) the
-// version must be approved for automation in every target, the way the grant workflow
+// (triggerContent); the version a person or grant start names (namedContentRefusal);
+// under a grant (a grant start, or a trigger under grant authority) the version must be
+// approved for automation in every target, the way the grant workflow
 // route evaluates it, with the content's owner tenant as the owner of the version.
 func (s *Server) runStartContent(ctx context.Context, start runStart, plan *runStartPlan) *trigger.FireRefusal {
 	vw, owner := start.content.vw, start.content.owner
-	switch {
-	case start.origin == runOriginTrigger:
+	switch start.origin {
+	case runOriginTrigger:
 		var refusal *trigger.FireRefusal
 		if vw, owner, refusal = s.triggerContent(ctx, start.trig); refusal != nil {
 			return refusal
 		}
-	case start.content.pinnedHash != "":
-		if vw.Publication == nil || vw.Publication.ContentHash != start.content.pinnedHash {
-			return fireRefused(trigger.FireReasonVersionNotVerified)
-		}
-		if hash, err := s.publishedContentHash(ctx, owner, vw); err != nil || hash != start.content.pinnedHash {
-			return fireRefused(trigger.FireReasonVersionNotVerified)
+	default:
+		if refusal := s.namedContentRefusal(ctx, start.origin, start.content); refusal != nil {
+			return refusal
 		}
 	}
 	if start.actsUnderGrant(plan) {
@@ -675,6 +673,45 @@ func (s *Server) runStartContent(ctx context.Context, start runStart, plan *runS
 		}
 	}
 	plan.version, plan.versionOwner = vw, owner
+	return nil
+}
+
+// namedContentRefusal checks the content a person or grant start names: a pinned version
+// (a share record's) must carry a Publication of the pinned hash that verifies now, and a
+// person's unpinned version must pass personPublicationRefusal.
+func (s *Server) namedContentRefusal(ctx context.Context, origin runOrigin, content runContent) *trigger.FireRefusal {
+	vw, owner := content.vw, content.owner
+	switch {
+	case content.pinnedHash != "":
+		if vw.Publication == nil || vw.Publication.ContentHash != content.pinnedHash {
+			return fireRefused(trigger.FireReasonVersionNotVerified)
+		}
+		if hash, err := s.publishedContentHash(ctx, owner, vw); err != nil || hash != content.pinnedHash {
+			return fireRefused(trigger.FireReasonVersionNotVerified)
+		}
+	case origin == runOriginPerson:
+		return s.personPublicationRefusal(ctx, vw, owner)
+	}
+	return nil
+}
+
+// personPublicationRefusal refuses a person's start of vw, held by owner, when vw carries
+// a Publication that does not verify now (Server.VerifyWorkflowPublication): verified
+// means one thing for a person's, a trigger's and a grant's start, so a version whose publication an administrator's
+// revocation of what its signer set up reached, whose signing passkey was removed or is no
+// longer permitted, or whose content changed is refused also when it has no script step.
+// A version with no Publication (an unpublished version a person runs with their own
+// tap) is not refused here; the engine refuses its script steps.
+func (s *Server) personPublicationRefusal(ctx context.Context, vw *workflow.VersionedWorkflow, owner string) *trigger.FireRefusal {
+	if vw == nil || vw.Publication == nil {
+		return nil
+	}
+	if err := s.VerifyWorkflowPublication(ctx, owner, vw); err != nil {
+		s.logger.Warn("Run start: the version's publication does not verify",
+			"workflow", logging.SanitizeLogValue(vw.Name), "owner_tenant", logging.SanitizeLogValue(owner),
+			"error", logging.SanitizeLogValue(err.Error()))
+		return fireRefused(trigger.FireReasonVersionNotVerified)
+	}
 	return nil
 }
 
