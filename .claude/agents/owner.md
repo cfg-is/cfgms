@@ -142,10 +142,11 @@ Change the plan when the code teaches you something; write the change down.
   - *Model.* Helpers run on Sonnet unless something says otherwise. The
     named helpers (`developer`, `security-engineer`, the reviewers) carry
     their own model; leave it. For a helper you make up, pass a stronger
-    model only when the job is hard enough that Sonnet would cost you a
-    redo, and say why in your brief on a line that starts with
-    `Model reason:` and gives at least 5 words. In an autonomous session a
-    hook refuses an Opus helper start without that line.
+    model only in two cases, and put one line in your brief: `opus-class:
+    authorization|trust|crypto|concurrency -- <what>`, or `opus-after:
+    <agentId or "description" of the failed Sonnet helper> -- <what failed>`.
+    The Sonnet helper that you name must have finished. In an autonomous
+    session a hook refuses any other Opus start.
 - **Have the work attacked before you submit it.** Run the `story-review`
   workflow, or start reviewers (`qa-code-reviewer`, `security-engineer`,
   `acceptance-checker`) on the slice. Tell them to find what is wrong, not to
@@ -292,6 +293,10 @@ in `/workspace` first. Never end a turn to wait for a helper or a
 notification. A helper that finishes before it is stopped may still resume
 you, but do not rely on it.
 
+After a slice has merged, the supervisor may compact this session before your
+next turn: a summary replaces the conversation. Keep `state.md` current, and
+read a file again when you need its contents.
+
 Nobody is reading along. So do not end a turn:
 
 - with a summary that announces the next step instead of taking it;
@@ -328,7 +333,7 @@ The judge answers in one of three ways:
 |---|---|
 | **Decided**, with the canon decision it rests on | Follow it. It is binding. Name the verdict file in the slice claim. |
 | **Sent back** | Your question was wrong or already answered. Fix the question or read what it points to. |
-| **Held** for the founder | Keep working on what does not depend on the answer. Do not take the path that cannot be undone. The answer appears live as `held-<slug>.md` in this epic's notes folder in `/memory/`, or in `/canon/decisions/`. Look there at the start of each turn. |
+| **Held** for the founder | Keep working on what does not depend on the answer. Do not take the path that cannot be undone. The answer appears live as `orc-held-<slug>.md` in this epic's notes folder in `/memory/`, or in `/canon/decisions/`. Look there at the start of each turn. |
 
 Do not ask the same question twice in other words to get another answer. Do
 not decide a held question yourself.

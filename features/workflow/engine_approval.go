@@ -116,7 +116,8 @@ type approvalCheckpoint struct {
 	// continues the same budget (steps, loop iterations and wall time used).
 	Bounds *RestrictedBudget `json:"bounds,omitempty"`
 	// NoScripts is true for a run whose script steps are refused although it is
-	// grant-bound (a child run resolved by name): restored on resume.
+	// grant-bound (a nested run that inherits the binding, which only an engine
+	// without the controller's ComposedWorkflowCheck starts): restored on resume.
 	NoScripts bool `json:"no_scripts,omitempty"`
 }
 

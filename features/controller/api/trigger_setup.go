@@ -280,14 +280,24 @@ func (a *triggerSetupAuthorizer) findGrant(ctx context.Context, t *trigger.Trigg
 	return nil
 }
 
+// errSetupCallsOtherWorkflows refuses a set-up that pins a version calling other
+// workflows: a trigger runs only the version it pins, and a called workflow would run
+// at the latest version of its name.
+var errSetupCallsOtherWorkflows = trigger.NewSetupError(trigger.ErrSetupInvalid, trigger.FireReasonCallsOtherWorkflows,
+	"the pinned workflow version calls other workflows; a trigger runs only a version that calls none")
+
 // checkVersion requires a pinned version of the trigger's workflow, stored in the
-// trigger's tenant, whose publication verifies now, and whose run inputs the trigger's
-// variables hold (checkTriggerRunInputs); for a grant authority it must also be approved
-// for automation.
+// trigger's tenant, whose publication verifies now, that calls no other workflow
+// (callsOtherWorkflows), and whose run inputs the trigger's variables hold
+// (checkTriggerRunInputs); for a grant authority it must also be approved for
+// automation.
 func (a *triggerSetupAuthorizer) checkVersion(ctx context.Context, t *trigger.Trigger) error {
 	vw, owner, err := a.loadPinnedVersion(ctx, t)
 	if err != nil {
 		return err
+	}
+	if callsOtherWorkflows(vw) {
+		return errSetupCallsOtherWorkflows
 	}
 	if err := checkTriggerRunInputs(t, vw); err != nil {
 		return err

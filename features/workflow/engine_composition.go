@@ -288,9 +288,11 @@ func enterComposedWorkflow(ctx context.Context, execution *WorkflowExecution, na
 // it resolves only in the tenant that owns the execution's definition: the owner
 // tenant its run record names when the version is held by an ancestor, otherwise
 // the execution's authenticated tenant. A run tenant therefore never substitutes a
-// workflow of its own for a step of a definition it does not own. Without a
-// resolver it reads the in-memory registry populated by RegisterWorkflow. On error
-// ctx is returned unchanged.
+// workflow of its own for a step of a definition it does not own. The resolved version
+// then passes the ComposedWorkflowCheck, when one is set. Every way a run calls another
+// workflow loads it here: a workflow step, an error_workflow step and a composite
+// component, each also when it runs asynchronously. Without a resolver it reads the
+// in-memory registry populated by RegisterWorkflow. On error ctx is returned unchanged.
 func (e *Engine) loadWorkflowByName(ctx context.Context, execution *WorkflowExecution, name string) (Workflow, context.Context, error) {
 	if strings.HasPrefix(name, ScriptRunWorkflowPrefix) {
 		// A script-run workflow is derived from the script library for a run of its own;
@@ -303,27 +305,44 @@ func (e *Engine) loadWorkflowByName(ctx context.Context, execution *WorkflowExec
 	}
 
 	e.mutex.RLock()
-	resolver := e.workflowResolver
+	resolver, check := e.workflowResolver, e.composedWorkflowCheck
 	w, ok := e.workflows[name]
 	e.mutex.RUnlock()
 	if resolver != nil {
-		if execution == nil || execution.TenantID == "" {
-			return Workflow{}, ctx, fmt.Errorf("workflow '%s' cannot be resolved: execution has no authenticated tenant", name)
-		}
-		resolved, err := resolver(ctx, execution.DefinitionTenant(), name)
-		if err == nil && resolved == nil {
-			err = fmt.Errorf("workflow '%s' not found", name)
-		}
+		resolved, owner, err := resolveComposedWorkflow(ctx, execution, resolver, check, name)
 		if err != nil {
 			return Workflow{}, ctx, err
 		}
 		// The composed workflow runs under its own version's permission list.
-		return resolved.Workflow, WithPermissionListOf(nestedCtx, resolved, execution.DefinitionTenant()), nil
+		return resolved.Workflow, WithPermissionListOf(nestedCtx, resolved, owner), nil
 	}
 	if !ok {
 		return Workflow{}, ctx, fmt.Errorf("workflow '%s' not found in registry", name)
 	}
 	return w, nestedCtx, nil
+}
+
+// resolveComposedWorkflow resolves name through resolver in the tenant that owns
+// execution's definition, which it returns, and passes the resolved version through
+// check (when set) before anything of it runs: the called version passes the same
+// checks as the version that calls it.
+func resolveComposedWorkflow(ctx context.Context, execution *WorkflowExecution, resolver WorkflowResolver,
+	check ComposedWorkflowCheck, name string) (*VersionedWorkflow, string, error) {
+	if execution == nil || execution.TenantID == "" {
+		return nil, "", fmt.Errorf("workflow '%s' cannot be resolved: execution has no authenticated tenant", name)
+	}
+	owner := execution.DefinitionTenant()
+	resolved, err := resolver(ctx, owner, name)
+	if err == nil && resolved == nil {
+		err = fmt.Errorf("workflow '%s' not found", name)
+	}
+	if err == nil && check != nil {
+		err = check(ctx, execution, owner, resolved)
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	return resolved, owner, nil
 }
 
 // applyParameterMappings copies each variable of execution that mappings names into params,

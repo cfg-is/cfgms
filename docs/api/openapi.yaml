@@ -953,9 +953,17 @@ paths:
       description: >-
         Requires script:admin or workflow:execute at strong assurance; no tap. The
         script is read from the library of the tenant the caller acts in only. A
-        caller with script:admin gets the script with its content, hash and
-        signature. A caller that holds workflow:execute and not script:admin gets
-        the run-pick view (ScriptRunPick) and never the script content.
+        caller with script:admin gets the latest version of the script with its
+        content, hash and signature. A caller that holds workflow:execute and not
+        script:admin gets the run-pick view (ScriptRunPick) and never the script
+        content. An id outside the id character set, or longer than 4096
+        characters, is 400 VALIDATION_ERROR before the handler runs. A script the
+        library does not hold, and an id that cannot name a stored script (a
+        reserved device name such as CON, or an id of 244 to 4096 characters), are
+        404;
+        a library that could not be read (the store failed, or the stored record
+        does not parse or fails its integrity check) is 503 with a generic message
+        and nothing of the cause.
       operationId: getScript
       tags:
         - Scripts
@@ -972,6 +980,17 @@ paths:
                       - type: object
                         description: The script with its content (script:admin)
                       - $ref: '#/components/schemas/ScriptRunPick'
+        '400':
+          description: >-
+            VALIDATION_ERROR (the id holds a character other than a letter, a
+            digit, a dash or an underscore, or is longer than 4096 characters) or
+            TENANT_REQUIRED (the caller acts in no tenant)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
         '403':
           description: INSUFFICIENT_PERMISSIONS (neither script:admin nor workflow:execute)
           content:
@@ -979,7 +998,21 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '404':
-          $ref: '#/components/responses/NotFound'
+          description: >-
+            NOT_FOUND: the script is not in the caller tenant's library, or the id
+            cannot name a stored script
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: >-
+            SERVICE_UNAVAILABLE: no script library is configured, or the library
+            could not be read
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   /scripts/{id}/versions:
     post:
@@ -1401,7 +1434,9 @@ paths:
         device, and stderr carries the reason as text for people to read. The
         retry of an idempotent run that cannot be delivered ends failed without
         that code, because an earlier attempt ran. A library script job whose
-        device already has the same execution queued and not yet sent ends
+        device already has the same execution queued and not yet sent, or an
+        inline command job whose device already has the same text, shell and
+        parameters queued and not yet sent, ends
         cancelled with result_code deduplicated, which only the controller
         assigns, and result_detail "not run: the same script run was already
         queued for this device"; nothing is queued for it and the queue keeps
@@ -1821,21 +1856,30 @@ paths:
         '403':
           description: >-
             START_NOT_PERMITTED ({"error", "code"}; the one start check refused a caller
-            without workflow:execute, nothing ran), START_REFUSED ({"error", "code"}; the
-            version owner and run-record owner differ, nothing ran), STEP_NOT_PERMITTED ({"error", "code", "step",
+            without workflow:execute in the run tenant, nothing ran), OUTSIDE_GRANT_REACH
+            ({"error", "code"}; for a start a script asks through the relay for a run
+            under an automation grant, a run tenant that is unavailable or outside the grant's
+            reach; nothing ran), CONTENT_NOT_APPROVED ({"error", "code"}; a
+            start under an automation grant of a version not approved for automation, nothing
+            ran), RUN_ORIGIN_ENDED ({"error", "code", "reason"}; a start a script asks through the
+            relay for a run whose trigger or automation grant was revoked, expired, removed,
+            disabled or set up again; nothing ran), START_REFUSED ({"error", "code"}; the
+            version owner and run-record owner differ, or {"error", "code", "reason"} for any
+            other definite refusal of the start check; nothing ran), STEP_NOT_PERMITTED ({"error", "code", "step",
             "step_type", "permission"}; the version's permission list does not allow a
             step, checked for every step before any runs, nothing ran), or the
             permission or assurance is not met
         '404':
           description: Unknown workflow, TENANT_NOT_FOUND for a tenant the caller may not act in, or VERSION_NOT_FOUND for a named version the owner does not hold
         '409':
-          description: WORKFLOW_NAME_AMBIGUOUS (with holders), CONTENT_HASH_MISMATCH, SHARED_VERSION_NOT_VERIFIED, WORKFLOW_NOT_SHAREABLE (a shared version that calls other workflows), VERSION_NOT_LATEST or VERSION_NOT_PUBLISHED (a named version that is not the latest, or carries no Publication). The body is {"error", "code"}; nothing started.
+          description: WORKFLOW_NAME_AMBIGUOUS (with holders), CONTENT_HASH_MISMATCH, SHARED_VERSION_NOT_VERIFIED, WORKFLOW_PUBLICATION_NOT_VERIFIED (the version that runs carries a Publication that no longer verifies, with or without a script step), APPROVAL_PENDING (a start under an automation grant of a version that awaits an approval for automation), WORKFLOW_NOT_SHAREABLE (a shared version that calls other workflows), VERSION_NOT_LATEST or VERSION_NOT_PUBLISHED (a named version that is not the latest, or carries no Publication). The body is {"error", "code"}; nothing started.
         '500':
           description: The engine could not start the run
         '503':
           description: >-
             Workflow engine or tenant resolution not available,
-            START_CHECK_UNAVAILABLE (the one start check could not be made; nothing ran),
+            START_CHECK_UNAVAILABLE (the one start check could not be made, and only then;
+            every definite refusal has its own 403 or 409 code; nothing ran),
             or STEP_PERMISSIONS_UNAVAILABLE (the version's permission list could not be
             read; nothing ran)
 
@@ -3723,7 +3767,7 @@ paths:
         '404':
           description: WORKFLOW_NOT_FOUND
         '409':
-          description: 'APPROVAL_PENDING: the version awaits approval or does not opt in with preapproved_for_automation'
+          description: 'APPROVAL_PENDING: the version awaits approval or does not opt in with preapproved_for_automation (the message then says to set it on the version and save it again)'
         '503':
           description: A dependency is not wired or authorization data is unavailable
 
@@ -3943,8 +3987,10 @@ paths:
         Approves one exact version by its approval hash. Requires
         content-approval:approve at strong assurance with a presence tap. Only a
         human channel may approve; a grant, API key or relay principal is refused.
-        The approval never carries to another version or hash. The audit event is
-        written before the approval is stored. Audit action content_approval.approve.
+        The approval never carries to another version or hash. A version that does
+        not opt in with preapproved_for_automation is refused and nothing is
+        recorded. The audit event is written before the approval is stored. Audit
+        action content_approval.approve.
       operationId: approveAutomationWorkflow
       tags:
         - Automation
@@ -3988,7 +4034,7 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
-          description: 'HASH_MISMATCH: the body no longer names what the controller holds'
+          description: 'HASH_MISMATCH: the body no longer names what the controller holds, or WORKFLOW_NOT_OPTED_IN: the version does not set preapproved_for_automation'
         '422':
           description: NOT_APPROVABLE
         '500':
@@ -5517,12 +5563,12 @@ components:
         effective:
           type: array
           items: {type: string}
-        set_by: {type: string, description: Only for state edited, not for a version held through a share}
-        set_at: {type: string, format: date-time, description: Only for state edited, not for a version held through a share}
+        set_by: {type: string, description: "Only for state edited, not for a version held through a share"}
+        set_at: {type: string, format: date-time, description: "Only for state edited, not for a version held through a share"}
         revision: {type: integer}
         approval_hash: {type: string}
         content_hash: {type: string, description: Canonical content hash of the version the list is bound to}
-        editable: {type: boolean, description: True when the caller may set this list (its own tenant's version and workflow:write held)}
+        editable: {type: boolean, description: "True when the caller may set this list (its own tenant's version and workflow:write held)"}
     WorkflowVersionPermissionsEnvelope:
       type: object
       properties:
@@ -5554,10 +5600,6 @@ components:
           description: End date of the grant; absent for a grant with no expiry
         revoked_at: {type: string, format: date-time}
         revoked_by: {type: string}
-          description: https only, a host, no user information, no template
-        tenant_id:
-          type: string
-          description: Defaults to the caller's tenant; required for a root-scoped caller
     AutomationGrantCreateRequest:
       type: object
       required: [name]

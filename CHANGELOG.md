@@ -107,14 +107,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   live one.
 - Every workflow trigger has an owner and one pinned, published workflow version, and every fire
   (schedule, webhook, SIEM event, run now) passes one fire-time check before a run starts: the
-  trigger is active, owned and pinned, the owner's account exists and is enabled, the owner still
-  holds `workflow:execute` in the trigger's tenant, and the pinned version exists and its
-  publication verifies. The check reads the trigger and the owner's account fresh from the store,
+  trigger is active, owned and pinned, the owner's account exists (or the owner was deleted without
+  having been root-bound), and the pinned version exists and its publication verifies. A change to
+  the owner's access (disabled, a permission or role removed) does not stop the trigger; a
+  revocation of what the owner set up does. The check reads the trigger and the owner's account fresh from the store,
   and an owner account in the root tenant needs a tenant crossing for any other tenant. The pin is
   the content (`workflow_hash`): a pinned version overwritten in place and published again does not
   run until it is pinned again. The run executes the pinned version on the owner's authority. A
-  disabled owner stops the trigger at once, a deleted owner after five minutes of being missing
-  (each fire in between is refused); each fire is shown as `last_fire` (`started`,
+  deleted owner who cannot be shown not to have been root-bound stops a trigger outside the root
+  tenant after five minutes of being missing (each fire in between is refused); each fire is shown as `last_fire` (`started`,
   `refused` or `failed`), a stop as `stopped`, and audited as `trigger.fire`.
   `POST /api/v1/triggers/{id}/claim` takes a trigger over (it requires `workflow_version` and makes a
   trigger the check stopped active again), and
@@ -179,6 +180,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A refused manual workflow start (`POST /api/v1/workflows/{id}/execute`, including a script's run
+  now and a start a script asks through the relay) answers each definite reason of the one start
+  check with its own status and code: `403 START_NOT_PERMITTED`, `409 SHARED_VERSION_NOT_VERIFIED`,
+  `409 APPROVAL_PENDING` or `403 CONTENT_NOT_APPROVED` (a run under an automation grant starting a
+  version not approved for automation), `403 OUTSIDE_GRANT_REACH` (its run tenant is unavailable or
+  outside the grant's reach), `403 RUN_ORIGIN_ENDED` (the asking run's trigger or grant
+  no longer allows it) and `403 START_REFUSED` for any other. `503 START_CHECK_UNAVAILABLE` is now
+  only for a check that could not be made. `cfg` and the web UI say each in a sentence.
+- A run that an automation grant's run starts by running a trigger of a person's authority now
+  stays under that grant: a script of it starts through the relay only content approved for
+  automation, and nothing once the grant is revoked.
+- A start made by a run passes every grant that applies: a start that a script asks through the
+  relay, for a run of a trigger bound to one automation grant that a run under another grant ran
+  now, needs both grants usable and the run tenant in the reach of both. A trigger such a script runs
+  now must run only in tenants both grants reach; a refusal that comes from the asking run's own
+  trigger or grants is the caller's: it is audited, never stored on the trigger run now, and never
+  stops it.
 - **Breaking:** one way in: a library script is put on the execution queue only for a step of a
   workflow run (Epic #6900). `POST /api/v1/runs/script`, `POST /api/v1/automation/runs/{run_id}/scripts`
   and `POST /api/v1/stewards/{id}/scripts/executions/{execution_id}/retry` are removed: run a library
@@ -361,6 +379,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of a trigger the check refuses answers `409` with the reason as `code` (Issue #6490).
 
 ### Fixed
+
+- A steward stops enforcing a configuration the controller no longer assigns to it (Epic #6896).
+  When its last config document is deleted, or a launcher halt removes a declaration that was its
+  only configuration, the controller answers its config pull "no configuration"; the steward now
+  drops the configuration it had instead of applying it again on every convergence tick: it stops
+  that configuration's monitors, places no launcher it declared (a halted launcher version is no
+  longer placed after it is approved again), no longer converges its `desired_version`, and
+  reports the launcher placement state `none`. Nothing applied on the host is reverted. The
+  removal of a configuration that was in force is logged at warning level. While no configuration
+  is in force after such a removal, each convergence tick pulls the configuration again, so a
+  removal caused by a transient controller fault ends within one convergence interval; a steward
+  that never had a configuration keeps waiting for a `sync_config`. Every other failed pull keeps
+  the configuration in force. A config sync or removal that arrives while a configuration is being
+  applied (by a sync or a convergence tick) waits for that apply, and the result of a pull that
+  started before a pull whose result was already applied is discarded. Once the steward accepted a
+  launcher halt or a removal, it places no launcher of the earlier declaration, also when a
+  download or a settle wait is in progress or the halt's own apply is still running. `DELETE /api/v1/stewards/{id}/config`
+  now sends the steward a `sync_config`, as a config update does. The controller shows a stored
+  launcher placement error for version V as `ok` once the steward's launcher change committed V
+  and the steward reports V as its running launcher, so `cfg steward status` no longer shows a
+  stale "Launcher error" next to "Launcher change: committed"; after a reinstall with an older
+  launcher the error stays. When the controller evicts a git config source's clone, a read already
+  in progress through that source finishes before the clone is removed and any later read through
+  it fails, and a document read that finds the clone gone fails, instead of reporting the
+  documents absent. A launcher placement interrupted by the steward stopping is logged at info
+  level, not as a placement failure. The `cfg steward launcher halt` and web halt texts say what
+  the stewards do after a halt.
+
+- A steward's config pull fails, instead of answering "no configuration", when the controller
+  cannot read what the answer depends on: the flat-file config store root directory is gone (an
+  existing but empty root, such as the mount point of a volume that is not mounted, still reads as
+  no configuration), the DNA store its cluster membership is read from fails, or the tag store a
+  role selector needs cannot be read. The steward keeps its configuration in force and pulls again
+  (Epic #6896). After a controller restart, a steward whose stored DNA cannot be read gets a failed
+  pull until that DNA can be read again or the steward syncs its DNA.
+
+- A second, different inline command run (`POST /api/v1/runs/command`, `cfg steward exec` and
+  `cfg steward run-command`) for a device whose queue still holds an earlier inline command is no
+  longer dropped (Epic #7178). The queue now counts an inline command as a duplicate only when its device, text, shell and
+  parameters are all the same, so both commands run. The job of an identical command ends at once
+  as `cancelled` with result code `deduplicated`, as a de-duplicated library script job does,
+  instead of staying `pending`. An inline command queued before the upgrade keeps its old key, so
+  one identical command queued after the upgrade is not folded into it. `cfg steward exec` now
+  prints `Result:` and the controller's reason, as `cfg steward run-result` does, in place of the
+  exit code for a host whose job the controller ended without running it (de-duplicated, refused
+  or rejected; a de-duplicated host showed `Exit code: 0`), and its `--json` payload carries
+  `result_code` and `result_detail` for such a job.
 
 - A library script run started for a device whose queue already holds the same execution, not
   yet sent, no longer stays `running` (Epic #7176). The new run's job for that device ends at

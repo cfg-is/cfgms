@@ -375,9 +375,9 @@ func (d *Dispatcher) SetRunOriginChecker(c RunOriginChecker) {
 
 // admitScript applies, before an execute_script is prepared, the origin check
 // (admitOrigin) and then the lockdown gate (applyScriptLockdown).
-func (d *Dispatcher) admitScript(ctx context.Context, deviceID string, exec *script.QueuedExecution) (*script.QueuedExecution, bool) {
+func (d *Dispatcher) admitScript(ctx context.Context, deviceID string, exec *script.QueuedExecution) (admitted *script.QueuedExecution, locked, ok bool) {
 	if !d.admitOrigin(ctx, deviceID, exec) {
-		return nil, false
+		return nil, false, false
 	}
 	return d.applyScriptLockdown(ctx, deviceID, exec)
 }
@@ -880,26 +880,26 @@ func (d *Dispatcher) refusesLockedDown(ctx context.Context, deviceID string, cmd
 // applyScriptLockdown applies the lockdown gate to an execute_script dispatch
 // before its payload is prepared. For an unlocked steward exec is returned
 // unchanged. For a locked steward an operator-origin execution is returned as a
-// copy that carries no controller-resolved environment;
-// anything else is refused and ok is false. When the lockdown status cannot be
+// copy that carries no controller-resolved environment, and locked is true so the
+// send gives it no API access (withholdAPIScope); anything else is refused and ok is false. When the lockdown status cannot be
 // established nothing is prepared or sent, the device slot is freed, ok is false
 // and the dispatched entry is left for background maintenance to re-queue.
-func (d *Dispatcher) applyScriptLockdown(ctx context.Context, deviceID string, exec *script.QueuedExecution) (*script.QueuedExecution, bool) {
+func (d *Dispatcher) applyScriptLockdown(ctx context.Context, deviceID string, exec *script.QueuedExecution) (admitted *script.QueuedExecution, locked, ok bool) {
 	locked, err := d.isLockedDown(ctx, deviceID)
 	if err != nil {
 		d.skipScriptStatusUnavailable(deviceID, exec, err)
-		return nil, false
+		return nil, false, false
 	}
 	if !locked {
-		return exec, true
+		return exec, false, true
 	}
 	if !d.mayReachLockedSteward(ctx, controlplaneTypes.CommandExecuteScript) {
 		d.refuseLockedDown(ctx, deviceID, exec)
-		return nil, false
+		return nil, false, false
 	}
 	stripped := *exec
 	stripped.Environment = nil
-	return &stripped, true
+	return &stripped, true, true
 }
 
 // skipScriptStatusUnavailable frees the device slot of an execute_script that was
@@ -1145,7 +1145,7 @@ func (d *Dispatcher) dispatchForDevice(ctx context.Context, deviceID string) {
 	// locked-down steward gets nothing automatic, and nothing the controller
 	// resolves for it: refuse before the payload is prepared, and for an
 	// operator-origin run prepare it without a controller-resolved environment.
-	exec, ok := d.admitScript(ctx, deviceID, exec)
+	exec, locked, ok := d.admitScript(ctx, deviceID, exec)
 	if !ok {
 		return
 	}
@@ -1160,7 +1160,7 @@ func (d *Dispatcher) dispatchForDevice(ctx context.Context, deviceID string) {
 		return
 	}
 
-	if err := d.sendCommand(ctx, deviceID, exec, prepared); err != nil {
+	if err := d.sendCommand(ctx, deviceID, exec, withholdAPIScope(prepared, locked)); err != nil {
 		d.abortScriptSend(ctx, deviceID, exec, err)
 		return
 	}
@@ -1317,6 +1317,19 @@ func runAPIScope(_ *script.QueuedExecution, prepared *script.PreparedExecution) 
 		return prepared.APIScope
 	}
 	return nil
+}
+
+// withholdAPIScope returns prepared unchanged for an unlocked target. For a locked
+// one it returns a copy whose API scope is decided and empty (Epic #6900): the
+// command names no required_api_scope, no relay grant is created, and a grant an
+// earlier send of the execution left live is ended.
+func withholdAPIScope(prepared *script.PreparedExecution, locked bool) *script.PreparedExecution {
+	if !locked || prepared == nil {
+		return prepared
+	}
+	withheld := *prepared
+	withheld.APIScope, withheld.APIScopeDecided = nil, true
+	return &withheld
 }
 
 // sendCommand builds and transmits a CommandExecuteScript via the control plane.
