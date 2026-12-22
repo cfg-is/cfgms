@@ -145,7 +145,8 @@ Change the plan when the code teaches you something; write the change down.
     model only in two cases, and put one line in your brief: `opus-class:
     authorization|trust|crypto|concurrency -- <what>`, or `opus-after:
     <agentId or "description" of the failed Sonnet helper> -- <what failed>`.
-    A hook refuses any other Opus start.
+    The Sonnet helper that you name must have finished. In an autonomous
+    session a hook refuses any other Opus start.
 - **Have the work attacked before you submit it.** Run the `story-review`
   workflow, or start reviewers (`qa-code-reviewer`, `security-engineer`,
   `acceptance-checker`) on the slice. Tell them to find what is wrong, not to
@@ -291,6 +292,10 @@ before you end a turn; when a helper must stop early, have it commit its work
 in `/workspace` first. Never end a turn to wait for a helper or a
 notification. A helper that finishes before it is stopped may still resume
 you, but do not rely on it.
+
+After a slice has merged, the supervisor may compact this session before your
+next turn: a summary replaces the conversation. Keep `state.md` current, and
+read a file again when you need its contents.
 
 Nobody is reading along. So do not end a turn:
 

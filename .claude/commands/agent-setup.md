@@ -59,7 +59,7 @@ The container runtime is rootless podman. The tooling refuses docker.
    on a `.claude/tooling/devcontainer/` content change, which a new npm release does not
    produce. A rebuild (this step, run manually or via `/agent-setup rebuild`)
    is what picks up a newer release; the `WARN:image_age` (image >= 7 days
-   old) and `WARN:claude_version` (host `claude` newer than the container's)
+   old) and `WARN:claude_version` (host `claude` version differs from the container's)
    health-check signals below are what prompt one.
 
    **Reclaiming old images and cache:** each rebuild leaves the previous image and

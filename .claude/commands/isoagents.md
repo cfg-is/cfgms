@@ -11,7 +11,7 @@ parameters:
 
 Show the status of all agent containers and FSM supervisor runs, and offer lifecycle actions (cleanup, review, logs).
 
-Headless dev, fix-pr, resolve-conflict and branch work runs under an FSM supervisor run (`.claude/tooling/scripts/fsm/`). One run starts several containers in turn (agent sessions `cfg-agent-<N>`, `cfg-agent-pr-fix-<N>`, `cfg-agent-resolve-conflict-<N>`, `cfg-agent-branch-<…>`, and validators `cfg-validate-<N>`), and has no container at all while it prepares, snapshots, syncs or publishes. Its workspace lives in the run dir under `~/.cache/cfgms-fsm-runs/`, not under `../worktrees/`. Read run state from the run list, not from containers.
+Headless dev, fix-pr, resolve-conflict and branch work runs under an FSM supervisor run (`.claude/tooling/scripts/fsm/`). One run starts several containers (agent sessions `cfg-agent-<N>`, `cfg-agent-pr-fix-<N>`, `cfg-agent-resolve-conflict-<N>`, `cfg-agent-branch-<…>`, and validators `cfg-validate-<N>`); an epic run also has its owner `cfg-owner-<epic>` and up to `CFGMS_FSM_VALIDATORS_PER_RUN` (default 2) validators at once. A run without an owner has no container at all while it prepares, snapshots, syncs or publishes. Its workspace lives in the run dir under `~/.cache/cfgms-fsm-runs/`, not under `../worktrees/`. Read run state from the run list, not from containers.
 
 **All operations are instant** — reads container state, no blocking.
 
