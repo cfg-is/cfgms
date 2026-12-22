@@ -475,9 +475,8 @@ cfg steward launcher show --tenant acme-corp
 The command calls `POST /api/v1/launcher-rollout` with
 `{"steward_id": "<id>", "version": "<version>"}` or `{"tenant_id": "<tenant>", "version": "<version>"}`
 (exactly one of the two; `400` `INVALID_TARGET` otherwise). `GET /api/v1/launcher-rollout?steward_id=<id>`
-or `?tenant_id=<tenant>` reads the declaration stored at that level. The tenant is named by its tenant
-ID (for example `acme-corp`), not by a slash-separated path. Every route answers with
-`{"data": {"steward_id" or "tenant_id", "version", "allow_downgrade", "declared"}, "timestamp": ...}`.
+or `?tenant_id=<tenant>` reads the declaration stored at that level. Every route answers with
+`{"steward_id" or "tenant_id", "version", "allow_downgrade", "declared"}`.
 
 - The version must be a semantic version of the form the publish route accepts (`400`
   `INVALID_VERSION`). Every platform and arch among the stewards the declaration reaches needs

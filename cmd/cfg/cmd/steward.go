@@ -1750,14 +1750,17 @@ type runJobRecord struct {
 // ---------------------------------------------------------------------------
 
 // runScriptInputs validates the flags that must hold before any request is made:
-// the exact script version and the targets are required, --skip-offline is refused,
-// then the --param values are parsed.
+// the script and its exact version are required and must pass checkScriptRef, the
+// targets are required, --skip-offline is refused, then the --param values are parsed.
 func runScriptInputs() (map[string]string, error) {
 	if strings.TrimSpace(stewardRunVersion) == "" {
 		return nil, fmt.Errorf("--version is required: name the exact script version to run")
 	}
 	if strings.TrimSpace(stewardRunScript) == "" {
 		return nil, fmt.Errorf("--script is required: name the library script to run")
+	}
+	if err := checkScriptRef("--script", stewardRunScript, "--version", stewardRunVersion); err != nil {
+		return nil, err
 	}
 	if stewardRunSkipOffline {
 		return nil, fmt.Errorf("--skip-offline is not available for a library script: the run queues a job for every matched steward, offline ones included; narrow --target instead")
