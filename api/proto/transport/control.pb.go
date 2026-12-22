@@ -517,7 +517,11 @@ type StewardCapabilities struct {
 	SigningPayloadVersions []uint32               `protobuf:"varint,2,rep,packed,name=signing_payload_versions,json=signingPayloadVersions,proto3" json:"signing_payload_versions,omitempty"`
 	// steward_id is checked against the mTLS-authenticated identity; empty is
 	// stamped with it, a different value rejects the declaration.
-	StewardId     string `protobuf:"bytes,3,opt,name=steward_id,json=stewardId,proto3" json:"steward_id,omitempty"`
+	StewardId string `protobuf:"bytes,3,opt,name=steward_id,json=stewardId,proto3" json:"steward_id,omitempty"`
+	// features names behaviours this build has that no command type or signing
+	// payload version shows (for example locked_library_run_v1). Steward input is
+	// untrusted: the receiver keeps a capped number of short [a-z0-9_] names.
+	Features      []string `protobuf:"bytes,4,rep,name=features,proto3" json:"features,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -571,6 +575,13 @@ func (x *StewardCapabilities) GetStewardId() string {
 		return x.StewardId
 	}
 	return ""
+}
+
+func (x *StewardCapabilities) GetFeatures() []string {
+	if x != nil {
+		return x.Features
+	}
+	return nil
 }
 
 // TamperState tells a steward whether the controller considers its host locked
@@ -1292,12 +1303,13 @@ const file_transport_control_proto_rawDesc = "" +
 	"\ftamper_state\x18\x05 \x01(\v2\x1c.cfgms.transport.TamperStateH\x00R\vtamperState\x12G\n" +
 	"\x0erepair_request\x18\x06 \x01(\v2\x1e.cfgms.transport.RepairRequestH\x00R\rrepairRequest\x12J\n" +
 	"\fcapabilities\x18\a \x01(\v2$.cfgms.transport.StewardCapabilitiesH\x00R\fcapabilitiesB\t\n" +
-	"\apayload\"\x93\x01\n" +
+	"\apayload\"\xaf\x01\n" +
 	"\x13StewardCapabilities\x12#\n" +
 	"\rcommand_types\x18\x01 \x03(\x05R\fcommandTypes\x128\n" +
 	"\x18signing_payload_versions\x18\x02 \x03(\rR\x16signingPayloadVersions\x12\x1d\n" +
 	"\n" +
-	"steward_id\x18\x03 \x01(\tR\tstewardId\"%\n" +
+	"steward_id\x18\x03 \x01(\tR\tstewardId\x12\x1a\n" +
+	"\bfeatures\x18\x04 \x03(\tR\bfeatures\"%\n" +
 	"\vTamperState\x12\x16\n" +
 	"\x06locked\x18\x01 \x01(\bR\x06locked\"\xed\x01\n" +
 	"\rRepairRequest\x12\x1b\n" +

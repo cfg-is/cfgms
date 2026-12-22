@@ -127,8 +127,11 @@ The steward runs three concurrent activities:
 
 The first message a steward sends on every control-channel stream is a
 `StewardCapabilities` control message (`ControlMessage.capabilities`, field 7): the
-command type numbers and signing payload versions this build handles, plus its own
-steward ID. It is a message of its own rather than a heartbeat field because
+command type numbers and signing payload versions this build handles, the named
+features of the build (`features`, field 4) and its own steward ID. A feature names a
+behaviour that no command type or payload version shows; this build declares
+`locked_library_run_v1` ([library-script runs](#operator-tools-on-a-locked-steward)
+while locked). It is a message of its own rather than a heartbeat field because
 heartbeats go through the controller's admission queues and can be dropped, and a
 declaration must not be.
 
@@ -1647,7 +1650,7 @@ replacement does not strand a locked host.
 | DNA inventory, **host facts only** (no module DNA, no osquery source, nothing from the module cache) | Every pull: config, module bundles, bulk transfer and the initial credential |
 | Log and event emitter, so local log output leaves the host; its queue is memory-only and nothing is written to disk | Command subscription, on-connect sync, data plane session, offline-queue drain |
 | Revocation-manifest refresh for operator tools | Every inbound payload other than `TamperState`, `RepairRequest` and `Command` (dropped and counted) |
-| Operator commands, scripts and the remote shell, verified [only against the baked root](#operator-tools-on-a-locked-steward) | Library scripts |
+| Operator commands, inline scripts, library-script runs a person signed for that exact run, and the remote shell, verified [only against the baked root](#operator-tools-on-a-locked-steward) | Library scripts without a person's signature over the run (a schedule, an event or a grant run) |
 
 Module DNA, config and anything read from the module cache never leave a locked
 host. An unresolved fault that stops the link from opening (no identity, no valid
@@ -1684,18 +1687,52 @@ the only trust a locked steward uses for operator tools and the repair signature
 
 ### Operator Tools on a Locked Steward
 
-A locked steward still runs three kinds of operator-signed action, verified
-**only** against the baked root. Nothing from the data folder (the persisted CA,
-cached signing certificates) is consulted, and the locked handler has no verifier
-or fallback of its own.
+A locked steward still runs four kinds of operator-signed action, verified
+**only** against the baked root: an inline script, a library script a person signed
+for that exact run, a steward action and a remote shell. Nothing from the data
+folder (the persisted CA, cached signing certificates) is consulted, and the locked
+handler has no verifier or fallback of its own.
 
 | Command type | Locked steward |
 |--------------|----------------|
 | `execute_script` (inline, operator-signed) | Accepted |
+| `execute_script` with `script_id` set (library script) | Accepted only with a person's signature over that exact run (below) |
 | `steward_action` (operator-signed envelope) | Accepted |
 | `open_terminal` (remote shell) | Accepted unless the local config disables the remote terminal; config can only restrict, and a config that cannot be read counts as disabling it |
 | Every other type (`sync_config`, `push_signing_cert`, `push_steward_binary`, `observe_modules`, `sync_dna`, `reconnect`, `relay_response` and any unknown type) | Refused (`type_not_allowed:<type>`) |
-| Library scripts (`script_id` or `required_api_scope` set) | Refused, not dropped and run |
+| `steward_action` or `open_terminal` with `script_id` set, or any command other than a library run with a non-empty `required_api_scope` | Refused, not dropped and run |
+
+**Library-script runs.** A locked steward runs a library script only when the
+command carries a person's signature over that exact run. The signed content
+(`operatorpayload.LibraryRunContent`) holds the script id, the SHA-256 of the exact
+script bytes, the interpreter (`shell`) and the parameter values (at most 64, each a
+string). The envelope around it binds the signed target stewards, a single-use
+nonce, an expiry of at most five minutes and the execution context, and its shell
+is the reserved value `library-script-run`. The proof is an X.509 signature under
+`run_signature_algorithm`, `run_signature_value` and `run_signature_public_key`, or a
+WebAuthn assertion under the `webauthn_*` params. It is verified exactly like an
+inline script's operator envelope: only against the baked controller root, with the
+signer roster and the revocation manifest verified under that root. The steward
+rebuilds the signed content from the script, interpreter and parameters it is about
+to run, so any change to them, to the targets or to the execution context breaks the
+signature.
+
+The publisher signature a library command carries (`signature_algorithm`,
+`signature_value`, `signature_public_key`) is not what authorizes the run: it is
+allowed and never read while locked, and a valid person signature sent under those
+keys is refused. The `environment` param is never read. A library run is refused
+when it asks for an API scope (a non-empty `required_api_scope`; a locked steward
+starts no API relay), carries a param outside its allowlist, has a non-string
+`script_id`, names a reserved envelope shell (`library-script-run`, `steward-action`,
+`terminal-open`, `workflow-version`) as its interpreter, or carries no person
+signature. A schedule, an event or a grant run carries none, so it is refused. An
+inline script whose shell is `library-script-run` is refused too, so a person's
+library-run signature never authorizes an inline script.
+
+These runs need a controller that sends a person-signed run. A steward whose build
+runs them declares the `locked_library_run_v1` feature in its
+[capability declaration](#capability-declaration-issue-6310); a steward without it
+refuses every library script while locked.
 
 Each command passes these steps in order; the first failure refuses it:
 
@@ -1709,9 +1746,10 @@ Each command passes these steps in order; the first failure refuses it:
 5. the controller's outer signature verifies through the chain leaf (code-signing
    usage);
 6. steward ID, timestamp window, replay and size rules, then an allowlist of
-   parameters and an operator envelope (X.509 or WebAuthn proof) are required;
-7. an inline script's envelope validity does not exceed the five-minute action
-   ceiling;
+   parameters and an operator envelope (X.509 or WebAuthn proof; for a library
+   run, the X.509 proof under `run_signature_*`) are required;
+7. an inline script's or a library run's envelope validity does not exceed the
+   five-minute action ceiling;
 8. a **fresh revocation manifest** verified against that root exists, then the
    operator envelope is verified under the same root.
 
@@ -1740,7 +1778,16 @@ Reason codes a locked steward reports under component `locked_tools`:
 | `locked_tools.revocation_stale` | No fresh verified revocation manifest | A command was refused |
 
 The reason clears when a later action is accepted. Every other refusal is counted
-and logged without a reason code. The controller side of these tools is in the
+and logged without a reason code. The library-run refusals are counted under these
+keys:
+
+| Key | Refused command |
+|-----|-----------------|
+| `library_script` | A library run with no person signature (no proof, or only the publisher signature), one whose signature does not verify for this exact run (changed script, interpreter, parameters, targets or execution context; replayed nonce; expired; signer not trusted, not in the roster or revoked), more than 64 parameters, a non-string `script_id`, or a reserved envelope shell other than `library-script-run` as its interpreter; also a `script_id` or non-empty `required_api_scope` on a command that is not a library run |
+| `library_run_api_scope` | A library run with a non-empty `required_api_scope` |
+| `library_run_param` | A library run carrying a param outside its allowlist |
+| `library_run_shell` | An `execute_script` whose `shell` is `library-script-run` |
+| `envelope_ttl` | An inline script or library run whose expiry is more than five minutes ahead | The controller side of these tools is in the
 [controller operating model](controller-operating-model.md#tampered-state-epic-5621).
 
 ### Repair

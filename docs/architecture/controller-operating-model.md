@@ -905,7 +905,8 @@ refused version 2 commands until it reconnects to an upgraded node (a one-time
 window at the first rollout).
 
 A steward declares which command types and signing payload versions its build
-handles in the first message of each control-channel stream (see the
+handles, and the named features of its build, in the first message of each
+control-channel stream (see the
 [steward operating model](steward-operating-model.md#capability-declaration-issue-6310)).
 The controller keeps one record per connection, in two places:
 
@@ -944,6 +945,10 @@ the compare-and-set.
 identity; a mismatch is rejected and counted like any other identity mismatch.
 Lists are untrusted: unknown command type numbers are dropped, duplicates removed,
 and the lists capped (`MaxDeclaredCommandTypes`, `MaxDeclaredSigningPayloadVersions`).
+Feature names are kept sorted and deduplicated, capped at `MaxDeclaredFeatures` (32);
+a name that is empty, longer than 64 characters or holds a character outside
+`[a-z0-9_]` is dropped, and a name this build does not know is kept but never asked
+about. The kept features are part of the connection profile and the durable record.
 A declaration left with no usable command type or version is ignored.
 
 **Reading it.** `ControllerService.CapabilityProfile` returns the current profile
