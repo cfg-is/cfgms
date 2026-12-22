@@ -29,6 +29,8 @@ export interface WorkflowBindingInfo {
   name: string
   version: string
   content_hash: string
+  /** Hash of the called version's own workflow bindings; absent when it calls none. */
+  bindings_hash?: string
 }
 
 /** What the UI shows once a version carries a publication. */
@@ -94,13 +96,17 @@ export function workflowBindingsFrom(value: unknown): WorkflowBindingInfo[] {
     const r = v as Record<string, unknown>
     const name = str(r.name)
     const version = str(r.version)
-    if (name !== '' && version !== '') out.push({ name, version, content_hash: str(r.content_hash) })
+    if (name === '' || version === '') continue
+    const binding: WorkflowBindingInfo = { name, version, content_hash: str(r.content_hash) }
+    const bindingsHash = str(r.bindings_hash)
+    if (bindingsHash !== '') binding.bindings_hash = bindingsHash
+    out.push(binding)
   }
   return out
 }
 
 function bindingKey(b: WorkflowBindingInfo): string {
-  return JSON.stringify([b.name, b.version, b.content_hash])
+  return JSON.stringify([b.name, b.version, b.content_hash, b.bindings_hash ?? ''])
 }
 
 function sameBindings(a: WorkflowBindingInfo[], b: WorkflowBindingInfo[]): boolean {

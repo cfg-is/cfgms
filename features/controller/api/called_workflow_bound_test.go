@@ -483,3 +483,123 @@ func TestCalledWorkflow_CallerStoppingToVerifyAfterTheStartCheckIsRefused(t *tes
 		}
 	})
 }
+
+// childRebinds are the ways child@1.0.0 of tenantID, with the same content, comes to hold
+// a publication that binds a newer grandchild than when its caller was published: the
+// callee publisher publishes it again, or it is removed, stored again and published.
+func childRebinds() map[string]func(t *testing.T, srv *Server, cs cfgconfig.ConfigStore, callee *sharePublisher, tenantID string) {
+	return map[string]func(t *testing.T, srv *Server, cs cfgconfig.ConfigStore, callee *sharePublisher, tenantID string){
+		"published again": func(t *testing.T, srv *Server, _ cfgconfig.ConfigStore, callee *sharePublisher, tenantID string) {
+			ceremonyPublish(t, srv, callee, tenantID, "child", "1.0.0")
+		},
+		"removed, stored again and published": func(t *testing.T, srv *Server, cs cfgconfig.ConfigStore, callee *sharePublisher, tenantID string) {
+			ws := workflow.NewWorkflowStore(cs, tenantID)
+			require.NoError(t, ws.DeleteWorkflow(context.Background(), "child", workflow.SemanticVersion{Major: 1}))
+			require.NoError(t, ws.StoreWorkflow(context.Background(), callingChild()))
+			ceremonyPublish(t, srv, callee, tenantID, "child", "1.0.0")
+		},
+	}
+}
+
+// callingChild is child@1.0.0: a delay step, then a call of grandchild.
+func callingChild() *workflow.VersionedWorkflow {
+	return namedVersion("child", delayStep("child-step", time.Millisecond), callStep("call-grandchild", "grandchild"))
+}
+
+// grandchildAt is grandchild at major.0.0 with one delay step named step.
+func grandchildAt(major int, step string) *workflow.VersionedWorkflow {
+	return &workflow.VersionedWorkflow{Workflow: workflow.Workflow{Name: "grandchild", Version: fmt.Sprintf("%d.0.0", major),
+		Steps: []workflow.Step{delayStep(step, time.Millisecond)}}, SemanticVersion: workflow.SemanticVersion{Major: major}}
+}
+
+// publishCallingChain stores and publishes, as callee in tenantID, grandchild@1.0.0 and
+// child@1.0.0 calling it (child gets a list that lets it call).
+func publishCallingChain(t *testing.T, srv *Server, cs cfgconfig.ConfigStore, callee *sharePublisher, tenantID string) {
+	t.Helper()
+	ws := workflow.NewWorkflowStore(cs, tenantID)
+	require.NoError(t, ws.StoreWorkflow(context.Background(), grandchildAt(1, "bound-grandchild-step")))
+	ceremonyPublish(t, srv, callee, tenantID, "grandchild", "1.0.0")
+	require.NoError(t, ws.StoreWorkflow(context.Background(), callingChild()))
+	ceremonyPublish(t, srv, callee, tenantID, "child", "1.0.0")
+	setWorkflowPerms(t, cs, tenantID, storedWorkflow(t, cs, tenantID, "child", "1.0.0"), permWfExecute)
+}
+
+// publishNewerGrandchild stores grandchild@2.0.0 in tenantID and publishes it as callee.
+func publishNewerGrandchild(t *testing.T, srv *Server, cs cfgconfig.ConfigStore, callee *sharePublisher, tenantID string) {
+	t.Helper()
+	require.NoError(t, workflow.NewWorkflowStore(cs, tenantID).StoreWorkflow(context.Background(), grandchildAt(2, "newer-grandchild-step")))
+	ceremonyPublish(t, srv, callee, tenantID, "grandchild", "2.0.0")
+}
+
+// TestCalledWorkflow_TriggerFireAfterTheChildBindsANewerGrandchild: a trigger pinned to
+// a caller whose publication bound child@1.0.0 (which bound grandchild@1.0.0) is refused
+// version_not_verified once child@1.0.0 holds a publication binding grandchild@2.0.0:
+// nothing of the caller, the child or either grandchild runs. Once the caller is
+// published again, a trigger of it runs the child and grandchild@2.0.0.
+func TestCalledWorkflow_TriggerFireAfterTheChildBindsANewerGrandchild(t *testing.T) {
+	for name, rebind := range childRebinds() {
+		t.Run(name, func(t *testing.T) {
+			f := newTriggerFireFixture(t)
+			composeAsTheController(f.engine, f.server, f.server.workflowHandler)
+			cs := f.server.workflowHandler.configStore
+			callee := newSharePublisher(t, f.server, tsMSPA, calleePublisher)
+			publishCallingChain(t, f.server, cs, callee, tsMSPA)
+			f.publishVersion(t, callingFixtureVersion("1.0.0", false))
+			setWorkflowPerms(t, cs, tsMSPA, storedWorkflow(t, cs, tsMSPA, tsWF, "1.0.0"), permWfExecute)
+			bound := storedWorkflow(t, cs, tsMSPA, tsWF, "1.0.0").Publication.WorkflowBindings
+			require.Len(t, bound, 1)
+			require.NotEmpty(t, bound[0].BindingsHash, "the caller fixes what the child calls")
+			alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
+			require.NoError(t, f.mgr.CreateTrigger(ctxFor(alice, tsMSPA), setupTrigger("bound", "1.0.0", nil)))
+
+			publishNewerGrandchild(t, f.server, cs, callee, tsMSPA)
+			rebind(t, f.server, cs, callee, tsMSPA)
+			reason, _ := f.scheduledFire(t, "bound")
+			assert.Equal(t, trigger.FireReasonVersionNotVerified, reason)
+			reason, _ = f.fire(t, alice, "bound", nil)
+			assert.Equal(t, trigger.FireReasonVersionNotVerified, reason)
+			assert.Empty(t, runsIn(t, f.engine, tsMSPA, tsWF), "the caller does not run")
+			assert.Empty(t, runsIn(t, f.engine, tsMSPA, "child"), "the child does not run")
+			assert.Empty(t, runsIn(t, f.engine, tsMSPA, "grandchild"), "no grandchild runs")
+
+			f.publishVersion(t, callingFixtureVersion("1.0.0", false))
+			require.NoError(t, f.mgr.CreateTrigger(ctxFor(alice, tsMSPA), setupTrigger("published-again", "1.0.0", nil)))
+			reason, exec := f.fire(t, alice, "published-again", nil)
+			require.Empty(t, reason)
+			assert.Equal(t, workflow.StatusCompleted, waitDone(t, f.engine, exec.ID).GetStatus())
+			assertBoundChildRuns(t, awaitChildren(t, f.engine, tsMSPA, "grandchild", 1), "newer-grandchild-step", "2.0.0")
+		})
+	}
+}
+
+// TestCalledWorkflow_PersonsRunAfterTheChildBindsANewerGrandchild: a person's run of a
+// published caller is refused 409 WORKFLOW_PUBLICATION_NOT_VERIFIED once the child it
+// binds holds a publication that binds a newer grandchild; nothing starts. Once the
+// caller is published again, the run calls the child and grandchild@2.0.0.
+func TestCalledWorkflow_PersonsRunAfterTheChildBindsANewerGrandchild(t *testing.T) {
+	for name, rebind := range childRebinds() {
+		for runName, rc := range manualRunCases() {
+			t.Run(name+"/"+runName, func(t *testing.T) {
+				f := newShareFixture(t)
+				callee := newSharePublisher(t, f.srv, mrMSP, "callee-publisher-msp")
+				publishCallingChain(t, f.srv, f.cs, callee, mrMSP)
+				f.store(t, mrMSP, "report", "1.0.0", delayStep("report-step", time.Millisecond), callStep("call-child", "child"))
+				f.publish(t, mrMSP, "report", "1.0.0")
+				setWorkflowPerms(t, f.cs, mrMSP, storedWorkflow(t, f.cs, mrMSP, "report", "1.0.0"), permWfExecute)
+
+				publishNewerGrandchild(t, f.srv, f.cs, callee, mrMSP)
+				rebind(t, f.srv, f.cs, callee, mrMSP)
+				started := f.executionsIn(t, rc.runTenant)
+				rec := f.do(t, http.MethodPost, rc.path, rc.caller, []byte("{}"))
+				require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+				assert.Equal(t, errCodePublicationNotVerified, decodeMap(t, rec)["code"])
+				assert.Equal(t, started, f.executionsIn(t, rc.runTenant), "nothing starts")
+
+				f.publish(t, mrMSP, "report", "1.0.0")
+				ex := f.waitTerminal(t, f.engine, rc.runTenant, f.executeOK(t, rc.path, rc.caller))
+				require.Equal(t, workflow.StatusCompleted, ex.GetStatus(), ex.GetError())
+				assertBoundChildRuns(t, awaitChildren(t, f.engine, rc.runTenant, "grandchild", 1), "newer-grandchild-step", "2.0.0")
+			})
+		}
+	}
+}

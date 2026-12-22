@@ -594,20 +594,21 @@ func (e *Engine) logPublicationRefused(ctx context.Context, name string, err err
 }
 
 // needsVerification reports whether a start of workflow as the named version sv must
-// verify sv's Publication: an unrestricted start of a workflow with a script step (its
-// script steps run only from a verified Publication), and a start of a published
-// version that is a bound call or that calls other workflows (its calls run at the
-// versions its verified Publication binds).
+// verify sv's Publication: every bound call (a called version runs only while its own
+// Publication verifies, whether or not a ComposedWorkflowCheck is wired), an
+// unrestricted start of a workflow with a script step (its script steps run only from a
+// verified Publication), and a start of a published version that calls other workflows
+// (its calls run at the versions its verified Publication binds).
 func needsVerification(workflow Workflow, sv startVersion, restricted *RestrictedRun, scripts bool) bool {
 	switch {
 	case sv.vw == nil:
 		return false
-	case restricted == nil && scripts:
+	case sv.boundCall, restricted == nil && scripts:
 		return true
 	case sv.vw.Publication == nil:
 		return false
 	}
-	return sv.boundCall || callsWorkflows(workflow)
+	return callsWorkflows(workflow)
 }
 
 // callsWorkflows reports whether workflow calls another workflow

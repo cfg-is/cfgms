@@ -226,6 +226,9 @@ func newScriptExecution(spec scriptExecutionSpec) *scriptmodule.QueuedExecution 
 		"tenant_id":             spec.tenantID,
 		"workflow_execution_id": spec.workflow.ExecutionID,
 		"workflow_name":         spec.workflow.Name,
+		// The job records when the script is sent and is closed when the queue
+		// entry expires.
+		scriptmodule.MetaJobSendTracked: true,
 	}
 	if spec.idempotent {
 		meta["idempotent"] = true

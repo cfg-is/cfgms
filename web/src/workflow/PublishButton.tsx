@@ -47,7 +47,7 @@ function errorMessage(e: unknown): string {
       return 'Not published: a script step names a script version that is not in this tenant\'s script library, or names no version. Add that version to the library or change the step, then publish again.'
     }
     if (e.code === 'WORKFLOW_REFERENCE_UNRESOLVED') {
-      return 'Not published: this workflow calls a workflow that has no published version in this tenant, or calls one by path. Publish each workflow it calls first, then publish this one.'
+      return 'Not published: this workflow calls a workflow it cannot bind: one that has no published version in this tenant, one called by path or by no name, or more than 64 different workflows. Call each workflow by name, at most 64 of them, publish each workflow it calls first, then publish this one.'
     }
     if (e.code === 'VERSION_CHANGED') {
       return 'Not published: the workflow, a library script it uses or a workflow it calls changed while you were publishing. Publish again to sign the current content.'

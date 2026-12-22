@@ -324,9 +324,10 @@ signature also approves under `Signing this publication also approves:` (on stan
 error with `--json`), and it prints them again as `Calls:` lines with the publication;
 `--json` returns them as `workflow_bindings`. Publishing refuses, with nothing started,
 a call it cannot bind (`WORKFLOW_REFERENCE_UNRESOLVED`; the message names the called
-workflow): a called workflow with no version that is not deprecated and whose
-publication verifies in your tenant, a call by `workflow_path`, and a version that calls
-more than 64 distinct workflows. Publish the called workflow first, then the calling
+workflow where there is one to name: one with no version that verifies, or a
+`script-run-*` name): a called workflow with no version that is not deprecated and whose
+publication verifies in your tenant, a call by `workflow_path`, a call that names no
+workflow, a `script-run-*` name, and a version that calls more than 64 distinct workflows. Publish the called workflow first, then the calling
 one. A newer version of a called workflow published between begin and finish is refused
 (`VERSION_CHANGED`); publish again.
 
@@ -334,14 +335,24 @@ A run calls each workflow at the version its publication binds, from your tenant
 later one; the bound version runs as a published version, and its own calls follow its own
 bindings. Every start of the calling version, by a person, a trigger, an automation grant
 or through a share, first checks each bound version, at every depth: it must still be
-stored at that version, have the bound content and its publication must still verify
-(revoking what its publisher set up stops it). Otherwise the start is refused
+stored at that version, have the bound content, still bind the versions it bound when
+the calling version was published, and its publication must still verify (revoking what
+its publisher set up stops it). Otherwise the start is refused
 (`version_not_verified`, or `WORKFLOW_PUBLICATION_NOT_VERIFIED`) and nothing runs. If the
 calling version's own publication stops verifying between that check and the run's
 start, the run is refused too; it never calls a workflow at its latest version instead. A
 called version needs no approval for automation of its own: the approval of the version
-that calls it covers it. To move a calling version to a newer published version of a
-called workflow, publish the calling version again. An unpublished calling version
+that calls it covers it. The tap fixes every workflow the composition runs, at every
+depth: each binding of a version that calls workflows also signs the hash of that version's
+own workflow bindings (`bindings_hash`). Publishing a called version again with other
+bindings (for example after a newer version of a workflow it calls was published, or after
+it was deleted, saved again and published) stops every caller that binds it until that
+caller is published again; a later change to a called workflow never changes what a caller
+runs. A binding of a calling version with no `bindings_hash` never matches, so a caller
+published with one is refused until it is published again; a binding of a version that
+calls nothing needs none. To move a calling version to a newer published version of a
+called workflow, publish the calling version again (and, for a workflow further down,
+each version between, from the bottom up). An unpublished calling version
 runs its calls at their latest version only in a person's own run; a trigger, an
 automation grant and a share refuse a calling version whose publication does not bind
 them (`calls_other_workflows`, `WORKFLOW_CALLS_OTHER_WORKFLOWS`, `WORKFLOW_NOT_SHAREABLE`)

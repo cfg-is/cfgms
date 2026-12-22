@@ -63,46 +63,66 @@ func ActionContent(a Action) ([]byte, error) {
 		if f.value == "" {
 			return nil, fmt.Errorf("%w: action %s is empty", ErrInvalidEnvelope, f.name)
 		}
-		if err := rejectControlChars(f.name, f.value); err != nil {
+		if err := rejectControlChars("action "+f.name, f.value); err != nil {
 			return nil, err
 		}
 	}
-	params := make(map[string]string, len(a.Parameters))
-	for k, v := range a.Parameters {
-		if k == "" {
-			return nil, fmt.Errorf("%w: action parameter key is empty", ErrInvalidEnvelope)
-		}
-		if err := rejectControlChars("parameter key", k); err != nil {
-			return nil, err
-		}
-		if err := rejectControlChars("parameter value", v); err != nil {
-			return nil, err
-		}
-		params[k] = v
+	params, err := canonicalParameters("action", a.Parameters)
+	if err != nil {
+		return nil, err
 	}
 
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(actionContent{
+	return encodeCanonicalJSON("action", actionContent{
 		V:          actionContentVersion,
 		Verb:       a.Verb,
 		TargetKind: a.TargetKind,
 		TargetName: a.TargetName,
 		Parameters: params,
-	}); err != nil {
-		return nil, fmt.Errorf("%w: encode action: %v", ErrInvalidEnvelope, err)
+	})
+}
+
+// canonicalParameters copies parameters for canonical encoding. It rejects an empty
+// key and a key or value that is not valid UTF-8 or holds a control character. kind
+// names the content in the error ("action", "library run").
+func canonicalParameters(kind string, parameters map[string]string) (map[string]string, error) {
+	params := make(map[string]string, len(parameters))
+	for k, v := range parameters {
+		if k == "" {
+			return nil, fmt.Errorf("%w: %s parameter key is empty", ErrInvalidEnvelope, kind)
+		}
+		if err := rejectControlChars(kind+" parameter key", k); err != nil {
+			return nil, err
+		}
+		if err := rejectControlChars(kind+" parameter value", v); err != nil {
+			return nil, err
+		}
+		params[k] = v
+	}
+	return params, nil
+}
+
+// encodeCanonicalJSON encodes v (a struct whose field order fixes the key order) as
+// JSON without HTML escaping and without the encoder's trailing newline. Map keys
+// are sorted by encoding/json.
+func encodeCanonicalJSON(kind string, v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, fmt.Errorf("%w: encode %s: %v", ErrInvalidEnvelope, kind, err)
 	}
 	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
 }
 
+// rejectControlChars refuses a value that is not valid UTF-8 or holds a control
+// character. name describes the field in the error.
 func rejectControlChars(name, value string) error {
 	if !utf8.ValidString(value) {
-		return fmt.Errorf("%w: action %s is not valid UTF-8", ErrInvalidEnvelope, name)
+		return fmt.Errorf("%w: %s is not valid UTF-8", ErrInvalidEnvelope, name)
 	}
 	for _, r := range value {
 		if unicode.IsControl(r) {
-			return fmt.Errorf("%w: action %s contains a control character", ErrInvalidEnvelope, name)
+			return fmt.Errorf("%w: %s contains a control character", ErrInvalidEnvelope, name)
 		}
 	}
 	return nil

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/cfgis/cfgms/pkg/operatorpayload"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
@@ -152,8 +153,14 @@ func (we *WorkflowExecution) boundCall(name string) (WorkflowBinding, bool) {
 }
 
 // matchesBinding requires vw to be exactly the version binding names: the same name and
-// semantic version, and the canonical content hash the binding signed. Anything else
-// wraps ErrCalledWorkflowNotVerified.
+// semantic version, the canonical content hash the binding signed, and own workflow
+// bindings (its Publication's) whose WorkflowBindingsHash is the bindings hash the
+// binding signed, "" when vw binds no workflow. A caller's publication so fixes the
+// version of every workflow at every depth: a called version whose publication binds
+// other versions than when the caller was published does not match until the caller is
+// published again. The start check (VerifyBoundWorkflows) and the engine's bound call
+// (resolveBoundCall, boundCallMayRun) both match here. Anything else wraps
+// ErrCalledWorkflowNotVerified.
 func matchesBinding(vw *VersionedWorkflow, binding WorkflowBinding) error {
 	if vw == nil || vw.Name != binding.Name || vw.SemanticVersion.String() != binding.Version {
 		return fmt.Errorf("workflow '%s' is not the version %s its caller's publication binds: %w",
@@ -164,7 +171,30 @@ func matchesBinding(vw *VersionedWorkflow, binding WorkflowBinding) error {
 		return fmt.Errorf("workflow '%s' version %s is not the content its caller's publication binds: %w",
 			binding.Name, binding.Version, ErrCalledWorkflowNotVerified)
 	}
+	if own, err := ownBindingsHash(vw); err != nil || own != binding.BindingsHash {
+		return fmt.Errorf("workflow '%s' version %s does not call the versions its caller's publication binds: %w",
+			binding.Name, binding.Version, ErrCalledWorkflowNotVerified)
+	}
 	return nil
+}
+
+// errUnpublishedCallingVersion is returned when the own bindings of a version with no
+// Publication whose definition calls other workflows are asked for: it binds nothing, so
+// no binding of it matches, an empty bindings hash included.
+var errUnpublishedCallingVersion = errors.New("an unpublished version that calls other workflows binds none of them")
+
+// ownBindingsHash is the WorkflowBindingsHash of vw's own workflow bindings (its
+// Publication's): what a binding of vw signs as its bindings hash. A version with no
+// Publication has "" only when its definition calls no workflow; one that calls any (or
+// cannot be inspected) fails with errUnpublishedCallingVersion, never "".
+func ownBindingsHash(vw *VersionedWorkflow) (string, error) {
+	if vw.Publication != nil {
+		return operatorpayload.WorkflowBindingsHash(vw.Publication.WorkflowBindings)
+	}
+	if callsWorkflows(vw.Workflow) {
+		return "", errUnpublishedCallingVersion
+	}
+	return "", nil
 }
 
 // callingRunMayCompose is nil when execution's authority lets it call another workflow

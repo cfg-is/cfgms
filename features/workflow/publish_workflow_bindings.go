@@ -43,7 +43,8 @@ type WorkflowBindingLookup struct {
 // steps, composite components and workflow-level error workflows), in tenantID. Each
 // called name is bound once, to the highest semantic version tenantID's workflow store
 // holds of it whose Publication verifies now through lookup.Verify, with that version's
-// CanonicalWorkflowHash. A deprecated version is never bound. The result is sorted by
+// CanonicalWorkflowHash and the WorkflowBindingsHash of that version's own workflow
+// bindings (empty when it calls no workflow). A deprecated version is never bound. The result is sorted by
 // name. A version that calls no workflow returns nil and reads nothing. A call that
 // cannot be bound (calledWorkflowNames), more than MaxBoundWorkflowCalls distinct called
 // names (refused before any store read) or a name with no version that verifies fails
@@ -90,7 +91,11 @@ func resolveWorkflowBinding(ctx context.Context, store *WorkflowStore, name stri
 		if err != nil {
 			return WorkflowBinding{}, fmt.Errorf("hash called workflow %q: %w", name, err)
 		}
-		return WorkflowBinding{Name: name, Version: v.SemanticVersion.String(), ContentHash: hash}, nil
+		own, err := ownBindingsHash(v)
+		if err != nil {
+			return WorkflowBinding{}, fmt.Errorf("hash the workflow bindings of called workflow %q: %w", name, err)
+		}
+		return WorkflowBinding{Name: name, Version: v.SemanticVersion.String(), ContentHash: hash, BindingsHash: own}, nil
 	}
 	return WorkflowBinding{}, fmt.Errorf("%w: workflow %q has no published version that verifies",
 		ErrWorkflowReferenceUnresolved, name)
@@ -158,7 +163,8 @@ var ErrBoundWorkflowsUnavailable = errors.New("the workflows the version calls c
 // VerifyBoundWorkflows checks every workflow vw's Publication binds, at every depth, in
 // tenantID, the tenant that holds vw and in which its calls resolve: the exact bound
 // version is stored in tenantID's workflow store (lookup.ConfigStore), its canonical
-// content hash is the bound hash (matchesBinding), its own Publication verifies now
+// content hash is the bound hash and the hash of its own workflow bindings is the bound
+// bindings hash (matchesBinding), its own Publication verifies now
 // through lookup.Verify (set-up revocation included; VerifyPublication also requires its
 // bindings to name exactly the workflows it calls), and its own bindings pass the same
 // way. It walks at most maxWorkflowNestingDepth workflows deep counting vw, as the
