@@ -1821,21 +1821,30 @@ paths:
         '403':
           description: >-
             START_NOT_PERMITTED ({"error", "code"}; the one start check refused a caller
-            without workflow:execute, nothing ran), START_REFUSED ({"error", "code"}; the
-            version owner and run-record owner differ, nothing ran), STEP_NOT_PERMITTED ({"error", "code", "step",
+            without workflow:execute in the run tenant, nothing ran), OUTSIDE_GRANT_REACH
+            ({"error", "code"}; for a start a script asks through the relay for a run
+            under an automation grant, a run tenant that is unavailable or outside the grant's
+            reach; nothing ran), CONTENT_NOT_APPROVED ({"error", "code"}; a
+            start under an automation grant of a version not approved for automation, nothing
+            ran), RUN_ORIGIN_ENDED ({"error", "code", "reason"}; a start a script asks through the
+            relay for a run whose trigger or automation grant was revoked, expired, removed,
+            disabled or set up again; nothing ran), START_REFUSED ({"error", "code"}; the
+            version owner and run-record owner differ, or {"error", "code", "reason"} for any
+            other definite refusal of the start check; nothing ran), STEP_NOT_PERMITTED ({"error", "code", "step",
             "step_type", "permission"}; the version's permission list does not allow a
             step, checked for every step before any runs, nothing ran), or the
             permission or assurance is not met
         '404':
           description: Unknown workflow, TENANT_NOT_FOUND for a tenant the caller may not act in, or VERSION_NOT_FOUND for a named version the owner does not hold
         '409':
-          description: WORKFLOW_NAME_AMBIGUOUS (with holders), CONTENT_HASH_MISMATCH, SHARED_VERSION_NOT_VERIFIED, WORKFLOW_NOT_SHAREABLE (a shared version that calls other workflows), VERSION_NOT_LATEST or VERSION_NOT_PUBLISHED (a named version that is not the latest, or carries no Publication). The body is {"error", "code"}; nothing started.
+          description: WORKFLOW_NAME_AMBIGUOUS (with holders), CONTENT_HASH_MISMATCH, SHARED_VERSION_NOT_VERIFIED, APPROVAL_PENDING (a start under an automation grant of a version that awaits an approval for automation), WORKFLOW_NOT_SHAREABLE (a shared version that calls other workflows), VERSION_NOT_LATEST or VERSION_NOT_PUBLISHED (a named version that is not the latest, or carries no Publication). The body is {"error", "code"}; nothing started.
         '500':
           description: The engine could not start the run
         '503':
           description: >-
             Workflow engine or tenant resolution not available,
-            START_CHECK_UNAVAILABLE (the one start check could not be made; nothing ran),
+            START_CHECK_UNAVAILABLE (the one start check could not be made, and only then;
+            every definite refusal has its own 403 or 409 code; nothing ran),
             or STEP_PERMISSIONS_UNAVAILABLE (the version's permission list could not be
             read; nothing ran)
 
@@ -5517,12 +5526,12 @@ components:
         effective:
           type: array
           items: {type: string}
-        set_by: {type: string, description: Only for state edited, not for a version held through a share}
-        set_at: {type: string, format: date-time, description: Only for state edited, not for a version held through a share}
+        set_by: {type: string, description: "Only for state edited, not for a version held through a share"}
+        set_at: {type: string, format: date-time, description: "Only for state edited, not for a version held through a share"}
         revision: {type: integer}
         approval_hash: {type: string}
         content_hash: {type: string, description: Canonical content hash of the version the list is bound to}
-        editable: {type: boolean, description: True when the caller may set this list (its own tenant's version and workflow:write held)}
+        editable: {type: boolean, description: "True when the caller may set this list (its own tenant's version and workflow:write held)"}
     WorkflowVersionPermissionsEnvelope:
       type: object
       properties:
@@ -5554,10 +5563,6 @@ components:
           description: End date of the grant; absent for a grant with no expiry
         revoked_at: {type: string, format: date-time}
         revoked_by: {type: string}
-          description: https only, a host, no user information, no template
-        tenant_id:
-          type: string
-          description: Defaults to the caller's tenant; required for a root-scoped caller
     AutomationGrantCreateRequest:
       type: object
       required: [name]
