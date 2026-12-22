@@ -190,20 +190,12 @@ func (s *Server) handleGetScriptLibraryItem(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	sanitizedID := logging.SanitizeLogValue(id)
-
-	vs, err := s.getScriptForCaller(r, id)
-	if err != nil {
-		if errors.Is(err, script.ErrTenantRequired) {
-			s.writeErrorResponse(w, http.StatusBadRequest, "Tenant is required", "TENANT_REQUIRED")
-			return
-		}
-		s.logger.Warn("Script not found", "id", sanitizedID, "error", logging.SanitizeLogValue(err.Error()))
-		s.writeErrorResponse(w, http.StatusNotFound, "Script not found", "NOT_FOUND")
+	vs, ok := s.readScriptLibraryItem(w, r, id)
+	if !ok {
 		return
 	}
 
-	s.logger.Info("Retrieved script", "id", sanitizedID)
+	s.logger.Info("Retrieved script", "id", logging.SanitizeLogValue(id))
 	if runPickCaller(r) {
 		if vs.Metadata == nil {
 			s.writeErrorResponse(w, http.StatusNotFound, "Script not found", "NOT_FOUND")
@@ -213,6 +205,33 @@ func (s *Server) handleGetScriptLibraryItem(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	s.writeSuccessResponse(w, vs)
+}
+
+// readScriptLibraryItem reads the latest version of a script from the caller tenant's
+// library for GET /api/v1/scripts/{id}. It writes the refusal and returns ok=false when
+// the read fails: an id no store can name, or a script the library does not hold, is a
+// 404; a caller with no tenant is a 400; any other failed read (the store fails, the
+// stored record does not parse or fails its integrity check) is the library's 503, whose
+// body carries none of the cause.
+func (s *Server) readScriptLibraryItem(w http.ResponseWriter, r *http.Request, id string) (*script.VersionedScript, bool) {
+	if !scriptRefCanExist(id, "") {
+		s.writeErrorResponse(w, http.StatusNotFound, "Script not found", "NOT_FOUND")
+		return nil, false
+	}
+	vs, err := s.getScriptForCaller(r, id)
+	switch {
+	case err == nil:
+		return vs, true
+	case errors.Is(err, script.ErrTenantRequired):
+		s.writeErrorResponse(w, http.StatusBadRequest, "Tenant is required", "TENANT_REQUIRED")
+	case errors.Is(err, script.ErrScriptNotFound):
+		s.logger.Warn("Script not found", "id", logging.SanitizeLogValue(id), "error", logging.SanitizeLogValue(err.Error()))
+		s.writeErrorResponse(w, http.StatusNotFound, "Script not found", "NOT_FOUND")
+	default:
+		s.logger.Error("Script library read failed", "id", logging.SanitizeLogValue(id), "error", logging.SanitizeLogValue(err.Error()))
+		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Script library not available", "SERVICE_UNAVAILABLE")
+	}
+	return nil, false
 }
 
 // handlePutScriptPrivilege handles PUT /api/v1/scripts/{id}/privilege.
