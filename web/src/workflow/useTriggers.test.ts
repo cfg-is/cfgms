@@ -47,6 +47,7 @@ describe('triggerReasonSentence', () => {
     'owner_access_revoked',
     'version_not_found',
     'version_not_verified',
+    'calls_other_workflows',
     'authorization_unavailable',
     'start_failed',
     'not_a_person',
@@ -77,6 +78,9 @@ describe('triggerReasonSentence', () => {
       'The pinned version was changed after it was pinned, or is no longer published. Pin a published version again.',
     )
     expect(triggerReasonSentence('start_failed')).toBe('The run could not be started.')
+    expect(triggerReasonSentence('calls_other_workflows')).toBe(
+      'The pinned version calls other workflows. A trigger or an automation grant runs only a version that calls none.',
+    )
   })
 
   it('says what the owner must do for not_owner', () => {

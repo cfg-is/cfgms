@@ -3333,6 +3333,26 @@ func engineScriptRunVerifier(verify func(ctx context.Context, tenantID string, v
 // secrets is the controller's central secret store (Issue #2374); it is threaded through
 // NewEngine → NewProviderRegistry → GitHubAppProvider so the github provider can mint
 // App-JWTs on a live controller without failing with "secrets store not configured".
+// loggedCalledVersionVerifier is verify, logging with logger why a called version's
+// Publication does not verify: the run's step error names only that it does not, and the
+// cause (which may name the signer or the revocation) stays in the controller's log.
+// Nil verify stays nil, so the check refuses every called version that carries a
+// Publication.
+func loggedCalledVersionVerifier(verify workflow.CalledVersionVerifier, logger logging.Logger) workflow.CalledVersionVerifier {
+	if verify == nil {
+		return nil
+	}
+	return func(ctx context.Context, tenantID string, vw *workflow.VersionedWorkflow) error {
+		err := verify(ctx, tenantID, vw)
+		if err != nil {
+			logger.Warn("Called workflow version refused: its publication does not verify",
+				"workflow", logging.SanitizeLogValue(vw.Name), "tenant_id", logging.SanitizeLogValue(tenantID),
+				"error", logging.SanitizeLogValue(err.Error()))
+		}
+		return err
+	}
+}
+
 func initializeWorkflowHandler(
 	storageManager *interfaces.StorageManager,
 	moduleCache *modulecache.ModuleCache,
@@ -3406,6 +3426,13 @@ func initializeWorkflowHandler(
 	// Composed workflows (nested steps, error workflows, components) resolve by
 	// name from the executing tenant's workflow store (Issue #4638).
 	workflowEngine.SetWorkflowResolver(workflow.NewStoreWorkflowResolver(configStore))
+	// A called workflow passes the same version checks as the workflow that calls it: a
+	// run started by a trigger, an automation grant or a share, and a run whose authority
+	// is not known, calls none; in a person's own run a called version that carries a
+	// Publication must verify now in the tenant that owns it (without a verifier, such a
+	// version never runs). The step error run readers see stays generic; the cause is
+	// logged here.
+	workflowEngine.SetComposedWorkflowCheck(workflow.NewComposedWorkflowCheck(loggedCalledVersionVerifier(scriptDeps.VerifyPublication, logger)))
 
 	// workflowEngineAdapter bridges workflow.Engine to trigger.WorkflowTrigger. Every
 	// fire passes the fire-time check and runs the trigger's pinned, published version.
