@@ -92,8 +92,14 @@ func (c *ClusterAwareSender) SendCommand(ctx context.Context, cmd *types.SignedC
 	if !errors.Is(err, controlplaneInterfaces.ErrStewardNotConnected) {
 		return err
 	}
-	if fwdErr := c.forwardToPeer(ctx, cmd); fwdErr == nil {
+	fwdErr := c.forwardToPeer(ctx, cmd)
+	if fwdErr == nil {
 		return nil
+	}
+	if errors.Is(fwdErr, controlplaneInterfaces.ErrDeliveryOutcomeUnknown) {
+		// The peer may have delivered it: the caller must not treat the
+		// command as never sent.
+		return fmt.Errorf("%w: %w", err, controlplaneInterfaces.ErrDeliveryOutcomeUnknown)
 	}
 	// Forwarding did not succeed (no routing entry, peer unreachable, peer
 	// also doesn't have the steward, etc.) — return the ORIGINAL local error
@@ -158,7 +164,8 @@ func (c *ClusterAwareSender) forwardToPeer(ctx context.Context, cmd *types.Signe
 	client := deliverypb.NewDeliveryServiceClient(conn)
 	resp, err := client.DeliverCommand(ctx, newDeliverCommandRequest(ctx, stewardID, cmd))
 	if err != nil {
-		return fmt.Errorf("internaldelivery: delivery RPC to node %s failed: %w", nodeID, err)
+		return fmt.Errorf("internaldelivery: delivery RPC to node %s failed: %w: %w",
+			nodeID, controlplaneInterfaces.ErrDeliveryOutcomeUnknown, err)
 	}
 	if !resp.GetDelivered() {
 		return fmt.Errorf("internaldelivery: node %s could not deliver to steward %s: %s", nodeID, stewardID, resp.GetMessage())
