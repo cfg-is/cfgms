@@ -80,5 +80,8 @@ type ExecutionQueueStore interface {
 	CleanupExpired(ctx context.Context, now time.Time) (int, error)
 	// List returns queued and dispatched entries; an empty deviceID lists all.
 	List(ctx context.Context, deviceID string) ([]*ExecutionQueueEntry, error)
+	// Get returns the entry of executionID in any state, terminal ones included,
+	// or ErrExecutionQueueEntryNotFound.
+	Get(ctx context.Context, executionID string) (*ExecutionQueueEntry, error)
 	GetStats(ctx context.Context) (ExecutionQueueStats, error)
 }

@@ -278,6 +278,9 @@ func SynthesizeCommandRunForDevices(
 			"workflow_run_id":       runID,
 			"job_id":                jobID,
 			"inline_script_content": inlineContent,
+			// The job records when the command is sent and is closed when the
+			// queue entry expires.
+			scriptmodule.MetaJobSendTracked: true,
 		}
 		stampOperatorPrincipal(metadata, createdBy)
 		if commandSignature != nil {
