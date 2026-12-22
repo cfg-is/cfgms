@@ -3988,7 +3988,8 @@ tenant, and a trigger of the root tenant can only use scope `own` (`400`
 the grant to exist in the trigger's tenant or an ancestor, be neither revoked nor expired,
 cover every tenant of the scope, and the caller to hold `automation-grant:create` in the
 grant's tenant; any of these failing is one identical `404` `grant_unavailable`. A pinned
-version not approved for automation is `400` `version_not_approved`.
+version not approved for automation is `400` `version_not_approved`; for a version without
+`preapproved_for_automation` the message says to set it on the version and save it again.
 
 **Grant authority at fire:** the owner's account must still exist, or the owner must have
 been deleted without having been root-bound (step 4; its disabled state is not a reason,
@@ -4507,7 +4508,7 @@ Starts one pinned workflow version as a grant-bound execution under the run tena
 | 400 | `INPUT_REFUSED`, `INVALID_INPUTS` | An input is undeclared, too large, too many, or fails the declared type, options or required rule (the message names the field, never the value) |
 | 403 | `CONTENT_NOT_APPROVED` | The evaluator denied this version (publication does not verify, or the library mode refuses it) |
 | 404 | `WORKFLOW_NOT_FOUND` | No such version in the library chain |
-| 409 | `APPROVAL_PENDING` | The version awaits approval, or does not opt in with `preapproved_for_automation` (set it in the `POST` or `PUT /api/v1/workflows` body, the workflow file, or the builder; saving a changed value needs a new publication or approval) |
+| 409 | `APPROVAL_PENDING` | The version awaits approval, or does not opt in with `preapproved_for_automation` (set it in the `POST` or `PUT /api/v1/workflows` body, the workflow file, or the builder; saving a changed value needs a new publication or approval). For a missing opt-in the message ends with ``workflow does not request pre-approval for automation: set `preapproved_for_automation: true` on the version and save it again`` |
 | 409 | `WORKFLOW_CALLS_OTHER_WORKFLOWS` | The version calls other workflows (a `workflow`, `error_workflow` or `composite` step, or a workflow-level error workflow, at any depth); a grant starts only a version that calls none, approved or not. Audited with reason `calls_other_workflows`; nothing ran |
 | 403 | `STEP_NOT_PERMITTED` | The version's [permission list](#workflow-version-permissions) does not allow one of its steps; nothing ran |
 | 503 | `SERVICE_UNAVAILABLE` | The version's permission list cannot be read; nothing ran |
@@ -4531,6 +4532,7 @@ Approval routes act on the caller's own tenant's library. An approval is bound t
 
 - **List** returns `{ "mode": "...", "scripts": [...] }` (or `"workflows"`): every version in the caller's library with `content_hash`, `approval_hash`, `state` (`approved` or `pending`) and the `approval` record (`approved_by`, `approved_at`, `method`). Workflow entries also carry `reason`.
 - **Approve** takes `script_id` (or `workflow_id`), `version`, `approval_hash` (required) and `content_hash` (optional; must equal the stored one). `201 Created` with the entry. The approval of a script version whose header does not request pre-approval (no `cfgms-preapproved: automation` line in the leading comment block, or an invalid one) is still recorded, and counts as a person's publication for run now, but the entry carries a `note`: for a missing line it names the line to add in the script's comment syntax (for example `# cfgms-preapproved: automation`, or `REM cfgms-preapproved: automation` for `cmd`); for an invalid header it says the header is not valid, without quoting it. An automation grant does not run the version until the header carries the line. `cfg automation approve script` and the web approval panel show the note. `400` `MISSING_FIELDS`, `404` `NOT_FOUND`, `409` `HASH_MISMATCH` (the body no longer names what the controller holds), `422` `NOT_APPROVABLE`. Audit event `content_approval.approve`.
+- **Approve** of a workflow version that does not opt in with `preapproved_for_automation` is `409` `WORKFLOW_NOT_OPTED_IN` with the message ``workflow does not request pre-approval for automation: set `preapproved_for_automation: true` on the version and save it again``; nothing is recorded. The list shows such a version as `pending` with that sentence as its `reason`.
 - **Withdraw** finds the approval by its stored key, so an approval of a version that has since changed can still be withdrawn. `204 No Content`, or `404` `NOT_FOUND`. Audit event `content_approval.revoke`.
 - **Pending** lists approved scripts whose new version awaits approval: `{ "changes": [...] }` with `script_id`, `version`, `content_hash`, `approval_hash`, `previous_version`, `previous_approval_hash`, `first_seen` and a unified `diff` against the previously approved content. The diff is shown only to an administrator of the owner tenant. The `cfg` command lists a workflow's pending versions from the workflow approvals list.
 

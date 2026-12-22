@@ -3767,7 +3767,7 @@ paths:
         '404':
           description: WORKFLOW_NOT_FOUND
         '409':
-          description: 'APPROVAL_PENDING: the version awaits approval or does not opt in with preapproved_for_automation'
+          description: 'APPROVAL_PENDING: the version awaits approval or does not opt in with preapproved_for_automation (the message then says to set it on the version and save it again)'
         '503':
           description: A dependency is not wired or authorization data is unavailable
 
@@ -3987,8 +3987,10 @@ paths:
         Approves one exact version by its approval hash. Requires
         content-approval:approve at strong assurance with a presence tap. Only a
         human channel may approve; a grant, API key or relay principal is refused.
-        The approval never carries to another version or hash. The audit event is
-        written before the approval is stored. Audit action content_approval.approve.
+        The approval never carries to another version or hash. A version that does
+        not opt in with preapproved_for_automation is refused and nothing is
+        recorded. The audit event is written before the approval is stored. Audit
+        action content_approval.approve.
       operationId: approveAutomationWorkflow
       tags:
         - Automation
@@ -4032,7 +4034,7 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
-          description: 'HASH_MISMATCH: the body no longer names what the controller holds'
+          description: 'HASH_MISMATCH: the body no longer names what the controller holds, or WORKFLOW_NOT_OPTED_IN: the version does not set preapproved_for_automation'
         '422':
           description: NOT_APPROVABLE
         '500':

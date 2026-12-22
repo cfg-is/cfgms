@@ -61,7 +61,8 @@ func (f *workflowApprovalFixture) seed(t *testing.T, tenantID, name, version str
 			Name: name, Version: version,
 			Steps: []workflow.Step{{Name: "step1", Type: workflow.StepTypeTask}},
 		},
-		SemanticVersion: *sv,
+		SemanticVersion:          *sv,
+		PreapprovedForAutomation: true,
 	}
 	require.NoError(t, workflow.NewWorkflowStore(f.cs, tenantID).StoreWorkflow(context.Background(), vw))
 	return vw
@@ -419,4 +420,47 @@ func TestListWorkflowApprovals_OtherTenantsWorkflowsNotListed(t *testing.T) {
 	}
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
 	assert.Empty(t, resp.Data.Workflows)
+}
+
+// A version that does not opt in cannot be approved: the refusal names what to add,
+// nothing is stored or audited, and the list never shows it approved, even with an
+// approval record already stored for it.
+func TestApproveWorkflow_VersionWithoutOptInRefused(t *testing.T) {
+	f := newWorkflowApprovalFixture(t)
+	f.vw.PreapprovedForAutomation = false
+	require.NoError(t, workflow.NewWorkflowStore(f.cs, f.owner).StoreWorkflow(context.Background(), f.vw))
+
+	body := f.body(f.approvalHash())
+	rec := f.tappedApprove(t, body, body)
+	require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+	assert.Equal(t, "WORKFLOW_NOT_OPTED_IN", codeOf(t, rec))
+	var refused ErrorResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &refused))
+	assert.Equal(t, workflow.ApprovalReasonNotOptedIn, refused.Error.Message)
+	assert.Empty(t, f.records(t))
+	assert.Zero(t, f.auditCount(t, auditActionContentApprovalApprove))
+
+	listed := func() WorkflowApprovalEntry {
+		rec := f.serve(f.adminRequest(t, http.MethodGet, workflowApprovalsPath, ""))
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var resp struct {
+			Data WorkflowApprovalListResponse `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		require.Len(t, resp.Data.Workflows, 1)
+		return resp.Data.Workflows[0]
+	}
+	check := func() {
+		e := listed()
+		assert.Equal(t, WorkflowApprovalPending, e.State)
+		assert.Equal(t, workflow.ApprovalReasonNotOptedIn, e.Reason)
+		assert.Nil(t, e.Approval)
+	}
+	check()
+
+	require.NoError(t, f.store.PutApproval(context.Background(), ContentApproval{
+		TenantID: f.owner, Kind: LibraryKindWorkflow, ContentID: "cleanup", Version: "1.0.0",
+		ContentHash: f.approvalHash(), ApprovedBy: "admin", Method: ApprovalMethodApproveTap,
+	}))
+	check()
 }

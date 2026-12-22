@@ -14,6 +14,8 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/cfgis/cfgms/features/workflow"
 )
 
 // triggerSetupCodes and triggerFireCodes are every refusal code of the trigger REST contract.
@@ -689,4 +691,18 @@ func TestTriggerRefusal_VersionNotApprovedNamesTheReason(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "the version is not approved: script header does not request pre-approval")
 	assert.Contains(t, err.Error(), "# cfgms-preapproved: automation")
+}
+
+const notOptedInReason = workflow.ApprovalReasonNotOptedIn
+
+// A claim under a grant of a version that does not opt in prints what to add.
+func TestWorkflowTriggerClaim_GrantRefusalNamesTheOptIn(t *testing.T) {
+	ciReportOnFailure(t)
+	ts := newTriggerServer(t, respondTriggerJSON(t, http.StatusBadRequest, map[string]any{"success": false, "error": map[string]any{
+		"code": "version_not_approved", "message": "the pinned workflow version is not approved for automation: " + notOptedInReason}}))
+
+	_, err := runTriggerCmd(t, "workflow", "trigger", "claim", "trg-1", "--version", "1.2.0", "--grant", "grant-7", "--url", ts.URL)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "the version is not approved: "+notOptedInReason)
 }
