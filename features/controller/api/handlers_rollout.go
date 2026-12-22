@@ -303,11 +303,14 @@ func (s *Server) approvalFleetStewards(ctx context.Context, filter fleet.Filter)
 
 // binaryTargetsOf returns the distinct (blob tenant, platform, arch) targets of
 // stewards in a stable order, skipping a steward that has not reported its
-// platform and arch.
+// platform and arch, and one that a declaration can no longer reach.
 func binaryTargetsOf(stewards []fleet.StewardResult) []rolloutBinaryTarget {
 	seen := make(map[rolloutBinaryTarget]bool)
 	var targets []rolloutBinaryTarget
 	for _, st := range stewards {
+		if !stewardReachable(st.Status) {
+			continue
+		}
 		platform, arch := stewardBinaryPlatform(st)
 		t := rolloutBinaryTarget{tenant: installerBlobTenant(st.TenantID), platform: platform, arch: arch}
 		if platform == "" || arch == "" || seen[t] {
@@ -427,6 +430,23 @@ func (s *Server) refuseUnapprovedRolloutTarget(w http.ResponseWriter, r *http.Re
 		return true
 	}
 	return false
+}
+
+// stewardReachable reports whether a steward with this status can still apply a
+// declaration, and so counts toward the platforms an artifact must be approved
+// for. The fleet keeps the records of a revoked steward (permanently denied
+// re-entry) and of a deregistered one (it comes back only as a new
+// registration, never as this record) for audit; neither is reached. Every
+// other status is counted, because the steward can return and then applies the
+// declaration: lost (re-registers), archived and dormant (registration refresh)
+// and tampered (an operator restore ends it).
+func stewardReachable(status string) bool {
+	switch business.StewardStatus(status) {
+	case business.StewardStatusDeregistered, business.StewardStatusRevoked:
+		return false
+	default:
+		return true
+	}
 }
 
 // stewardBinaryPlatform returns the platform and arch of the binary a steward runs:
