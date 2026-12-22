@@ -28,6 +28,10 @@ func clusterMemberService(t *testing.T) (*ControllerService, *fleetStorage.Manag
 	t.Helper()
 	ctx := ctxkeys.WithSystem(context.Background())
 	storage := openFleetStorageAt(t, t.TempDir())
+	// Closed before t.TempDir's removal runs (cleanups run last-registered
+	// first): on Windows an open SQLite file cannot be removed. A test that
+	// closes the store itself to cause a read fault closes it twice.
+	t.Cleanup(func() { _ = storage.Close() })
 	svc := NewControllerServiceWithStorage(logging.NewNoopLogger(), storage)
 	require.NoError(t, svc.RegisterSteward("cluster-member", "tenant-cm", "addr-1", "active"))
 	clusterFrag, err := sdna.NewFragment("cluster:cm-cluster", "hyperv", sdna.MapState{
