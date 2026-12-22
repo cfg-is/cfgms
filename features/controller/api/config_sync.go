@@ -85,7 +85,7 @@ func (s *Server) syncStewardsMatchingRoleSelectors(ctx context.Context, tenantID
 			}
 			matched, err := s.controllerService.StewardMatchesSelector(ctx, st.ID, expr)
 			if err != nil {
-				s.logger.Warn("Skipping unparseable role selector during effective-config sync",
+				s.logger.Warn("Skipping role selector that could not be evaluated during effective-config sync",
 					"error", logging.SanitizeLogValue(err.Error()))
 				continue
 			}

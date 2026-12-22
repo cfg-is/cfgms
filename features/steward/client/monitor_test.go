@@ -79,6 +79,13 @@ func (m *clientMonitorTestModule) CloseCallCount() int {
 // newExecutorWithModule creates an Executor with the given module pre-registered.
 func newExecutorWithModule(t *testing.T, name string, mod modules.Module) *execution.Executor {
 	t.Helper()
+	return newExecutorWithModules(t, map[string]modules.Module{name: mod})
+}
+
+// newExecutorWithModules creates an Executor with the given modules, by name,
+// pre-registered.
+func newExecutorWithModules(t *testing.T, mods map[string]modules.Module) *execution.Executor {
+	t.Helper()
 	logger := logging.NewLogger("debug")
 	errCfg := stewardconfig.ErrorHandlingConfig{
 		ModuleLoadFailure:  stewardconfig.ActionContinue,
@@ -86,7 +93,9 @@ func newExecutorWithModule(t *testing.T, name string, mod modules.Module) *execu
 		ConfigurationError: stewardconfig.ActionFail,
 	}
 	f := factory.New(discovery.ModuleRegistry{}, errCfg, logger)
-	f.RegisterModule(name, mod)
+	for name, mod := range mods {
+		f.RegisterModule(name, mod)
+	}
 	e, err := execution.NewExecutor(&execution.ExecutorConfig{
 		Logger:        logger,
 		Factory:       f,

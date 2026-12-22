@@ -164,7 +164,10 @@ export default function LauncherRolloutSection() {
               <span className="mut">
                 {pending === 'halt' ? (
                   <>
-                    Halt the launcher rollout for this {noun}? Stewards stay on their current launcher.{' '}
+                    Halt the launcher rollout for this {noun}? Stewards under it no longer place the declared
+                    version, now or when they reconnect. A change a steward already placed finishes or rolls back
+                    as usual, and stewards keep the launcher they run; a declaration at another level still
+                    applies.{' '}
                   </>
                 ) : (
                   <>
