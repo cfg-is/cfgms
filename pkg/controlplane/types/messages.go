@@ -399,7 +399,36 @@ type Heartbeat struct {
 	// LauncherChangeState is empty. Steward-controlled, so untrusted at the
 	// controller.
 	LauncherChangeVersion string `json:"launcher_change_version,omitempty"`
+
+	// LauncherDeclaredVersion is the steward.upgrade.desired_launcher_version
+	// in the last config this steward applied, sent with an "ok" or "failed"
+	// LauncherPlacementState; empty otherwise and from older stewards.
+	// Steward-controlled, so untrusted at the controller.
+	LauncherDeclaredVersion string `json:"launcher_declared_version,omitempty"`
+
+	// LauncherPlacementState reports whether placing the declared launcher
+	// failed: "" when not reported (older stewards, no config applied yet by
+	// this process, or no launcher convergence run in this process has judged
+	// the declared version yet, as after a restart or a change of
+	// declaration; the controller keeps what it stored), "none" when no
+	// launcher version is declared, "ok" when a run found the declared
+	// launcher running, a change pending or placed it, and "failed" when
+	// placing it failed or cannot run here. Steward-controlled, so untrusted
+	// at the controller.
+	LauncherPlacementState string `json:"launcher_placement_state,omitempty"`
+
+	// LauncherPlacementError is why the placement failed, only with "failed":
+	// a fixed phrase, valid UTF-8, at most MaxLauncherPlacementErrorLen bytes.
+	// Steward-controlled, so untrusted at the controller.
+	LauncherPlacementError string `json:"launcher_placement_error,omitempty"`
 }
+
+// Launcher placement states a steward reports in a heartbeat.
+const (
+	LauncherPlacementNone   = "none"
+	LauncherPlacementOK     = "ok"
+	LauncherPlacementFailed = "failed"
+)
 
 // Limits on HealthReason content. Reasons are untrusted input at the controller.
 const (
@@ -408,6 +437,19 @@ const (
 	MaxHealthReasonCode       = 64
 	MaxHealthReasonMessageLen = 256
 )
+
+// MaxLauncherPlacementErrorLen bounds Heartbeat.LauncherPlacementError. The
+// reason is untrusted input at the controller.
+const MaxLauncherPlacementErrorLen = 256
+
+// TruncateLauncherPlacementError makes a launcher placement error valid UTF-8
+// (invalid bytes, as raw command output in a non-UTF-8 code page can carry,
+// are dropped) and cuts it to MaxLauncherPlacementErrorLen bytes without
+// splitting a rune. A heartbeat string field that is not valid UTF-8 fails
+// protobuf marshalling, so the whole heartbeat would be lost.
+func TruncateLauncherPlacementError(s string) string {
+	return truncateUTF8(strings.ToValidUTF8(s, ""), MaxLauncherPlacementErrorLen)
+}
 
 // HealthReason explains one reason a steward reports a non-healthy status.
 // Message must be a fixed or sanitized string: never secrets, file contents or tokens.

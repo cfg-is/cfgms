@@ -206,6 +206,21 @@ message Heartbeat {
   // Steward-controlled and untrusted: the receiver bounds and validates both.
   string launcher_change_state = 14;
   string launcher_change_version = 15;
+  // The steward.upgrade.desired_launcher_version in the last config this
+  // steward applied, sent with "ok" or "failed"; empty otherwise and for older
+  // stewards.
+  string launcher_declared_version = 16;
+  // Whether placing the declared launcher failed: "" when not reported (older
+  // stewards, no config applied yet by this process, or no launcher
+  // convergence run in this process has judged the declared version yet, as
+  // after a restart or a change of declaration; the receiver keeps what it
+  // stored), "none" when no launcher version is declared, "ok" when a run
+  // found the declared launcher running, a change pending or placed it,
+  // "failed" when placing it failed or cannot run here.
+  string launcher_placement_state = 17;
+  // Only with "failed": why, a fixed phrase of at most 256 bytes.
+  // Steward-controlled and untrusted: the receiver bounds and validates all three.
+  string launcher_placement_error = 18;
 }
 
 // HealthReason explains one reason a steward reports a non-healthy status.

@@ -1182,8 +1182,8 @@ func executeAccountCommandSplit(t *testing.T, args ...string) (stdout, stderr st
 
 // useRealControllerStrongSession points the account commands at the controller's real
 // router through a stored, root-scoped session raised to Strong, and restores the
-// account flags after the test.
-func useRealControllerStrongSession(t *testing.T, principal string) {
+// account flags after the test. It returns the controller, for tests that seed it.
+func useRealControllerStrongSession(t *testing.T, principal string) *realController {
 	t.Helper()
 	restore := saveAccountFlags(t)
 	t.Cleanup(restore)
@@ -1214,6 +1214,7 @@ func useRealControllerStrongSession(t *testing.T, principal string) {
 		ConnectionName: "test",
 		AbsoluteExpiry: strong.AbsoluteExpiresAt,
 	}, key))
+	return c
 }
 
 // TestAccountRevokeEnrollmentLink_RealControllerRoute runs the command through the
