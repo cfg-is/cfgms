@@ -236,6 +236,13 @@ const maxWorkflowNestingDepth = 8
 // executions without repeating a name or exceeding the depth limit.
 const maxComposedWorkflowsPerExecution = 64
 
+// MaxBoundWorkflowCalls bounds how many distinct workflows one published version may
+// call (ResolveWorkflowBindings): publishing a version that calls more is refused before
+// any store read, so one publish reads and verifies at most this many called workflows.
+// It equals maxComposedWorkflowsPerExecution, the most composed workflows one execution
+// may start.
+const MaxBoundWorkflowCalls = maxComposedWorkflowsPerExecution
+
 // composedWorkflowBudgetKey carries the count of composed workflows started
 // under one top-level execution. The outermost ExecuteWorkflow creates it and
 // every nested execution inherits it through its context.

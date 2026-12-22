@@ -424,7 +424,7 @@ func TestRelayStart_TriggerRunStartsOnlyAPublishedVersionCallingNone(t *testing.
 	triggerRun := *trigger.RunOrigin(f.stored(t, alice, "plain"), nil, time.Now())
 
 	require.NoError(t, f.pub.store.StoreWorkflow(context.Background(), namedVersion("unpublished-wf", delayStep("unpublished-step", time.Millisecond))))
-	f.storeTriggerChild(t, "1.0.0", "child-step")
+	f.publishTriggerChild(t, "1.0.0", "child-step")
 	f.publishVersion(t, namedVersion("calling-wf", delayStep("calling-step", time.Millisecond), callStep("call-child", "child")))
 	cs := f.server.workflowHandler.configStore
 	setWorkflowPerms(t, cs, tsMSPA, storedWorkflow(t, cs, tsMSPA, "calling-wf", "1.0.0"), permWfExecute)

@@ -4400,8 +4400,11 @@ paths:
       description: >-
         Loads the exact stored version, resolves every library script its script
         steps reference (nested steps included) in the workflow tenant's library,
-        and returns a WebAuthn challenge over its envelope (tenant, name, version,
-        canonical content hash, script bindings, nonce and expiry). Requires workflow:publish at strong assurance, a
+        binds every workflow it calls (at any depth) to the highest version the
+        workflow tenant holds of it that is not deprecated and whose publication
+        verifies now, and returns a
+        WebAuthn challenge over its envelope (tenant, name, version, canonical
+        content hash, script bindings, workflow bindings, nonce and expiry). Requires workflow:publish at strong assurance, a
         cookie-authenticated web session and a registered passkey. The signer must
         hold workflow:publish in the workflow's tenant.
         A workflow named script-run-<id> is refused with 409 SCRIPT_RUN_WORKFLOW_RESERVED.
@@ -4444,6 +4447,8 @@ paths:
                               script_id: {type: string}
                               script_version: {type: string}
                               approval_hash: {type: string}
+                        workflow_bindings:
+                          $ref: '#/components/schemas/WorkflowBindings'
                     timestamp:
                       type: string
                       format: date-time
@@ -4460,7 +4465,13 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
-          description: 'NO_CREDENTIALS: enroll a passkey first'
+          description: >-
+            NO_CREDENTIALS (enroll a passkey first) or WORKFLOW_REFERENCE_UNRESOLVED
+            (a workflow the version calls has no stored version that is not
+            deprecated and whose publication verifies in the workflow's tenant, or
+            is called by workflow_path or by no name, or the version calls more
+            than 64 distinct workflows; the message names the called workflow; no
+            ceremony is started)
         '503':
           description: WEBAUTHN_NOT_CONFIGURED or the workflow engine is not available
 
@@ -4469,17 +4480,23 @@ paths:
       summary: Finish publishing a workflow version
       description: >-
         Takes the WebAuthn assertion produced for the begin challenge. The
-        controller reloads the version and resolves its script references again,
-        rebuilds the envelope from the current canonical hash and script bindings
-        and refuses with 409 VERSION_CHANGED if it no longer equals the issued one
-        (the version or a referenced library version changed since begin; a
-        reference that no longer resolves is 400 SCRIPT_REFERENCE_UNRESOLVED),
-        verifies the assertion under the account's registered credential and
-        stores it, with the script bindings, as the version's publication. The
+        controller reloads the version and resolves its script references and
+        its called workflows again, rebuilds the envelope from the current
+        canonical hash, script bindings and workflow bindings and refuses with 409
+        VERSION_CHANGED if it no longer equals the issued one (the version, a
+        referenced library version or the bound version of a called workflow
+        changed since begin; a script reference that no longer resolves is 400
+        SCRIPT_REFERENCE_UNRESOLVED, a called workflow with no version that
+        verifies any more is 409 WORKFLOW_REFERENCE_UNRESOLVED), verifies the
+        assertion under the account's registered credential and stores it, with
+        the script and workflow bindings, as the version's publication. The
         controller holds no workflow-signing key. A publication is re-verified at
         every evaluation and start, applies no maximum age, and stops verifying
-        when the version changes or moves tenant, when its stored script bindings
-        differ from the signed ones, when the signing passkey is no longer
+        when the version changes or moves tenant, when its stored script or
+        workflow bindings differ from the signed ones, when its workflow bindings
+        do not name exactly the workflows the version calls (a calling version
+        published before workflow bindings were signed names none: publish it
+        again), when the signing passkey is no longer
         registered to the signer, when the controller holds no record of the
         signer account, or when an administrator revoked what the signer set up
         (a publication whose ceremony began before the revocation, or within
@@ -4517,6 +4534,8 @@ paths:
                         content_hash: {type: string}
                         signer_account_id: {type: string}
                         signed_at: {type: string, format: date-time}
+                        workflow_bindings:
+                          $ref: '#/components/schemas/WorkflowBindings'
                     timestamp:
                       type: string
                       format: date-time
@@ -4529,7 +4548,7 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
-          description: VERSION_CHANGED or INVALID_ENVELOPE
+          description: VERSION_CHANGED, INVALID_ENVELOPE or WORKFLOW_REFERENCE_UNRESOLVED
         '429':
           description: THROTTLED
   /workflows/{id}/share:
@@ -5110,12 +5129,39 @@ components:
           items: {type: object}
         publication:
           type: object
-          description: The stored publication of this version; absent for a version a descendant reads through a share
+          description: >-
+            The stored publication of this version; absent for a version a
+            descendant reads through a share. Its workflow_bindings (absent when
+            the version calls no workflow) are the called workflow versions it
+            binds.
           additionalProperties: true
+          properties:
+            workflow_bindings:
+              $ref: '#/components/schemas/WorkflowBindings'
         preapproved_for_automation: {type: boolean}
         signature:
           type: object
           additionalProperties: true
+    WorkflowBindings:
+      type: array
+      description: >-
+        One entry per workflow the version calls, at any depth of its definition
+        (workflow steps, error_workflow steps, composite components and
+        workflow-level error workflows; a workflow_name key inside step data such
+        as an http body is not a call), sorted by name: the highest version the
+        workflow's tenant held of it that was not deprecated and whose own
+        publication verified when the publisher tapped, with that version's
+        canonical content hash. Signed by the passkey assertion; the begin answer
+        carries them so the publisher sees them before the passkey prompt. At most
+        64 entries: a version calling more distinct workflows is refused with 409
+        WORKFLOW_REFERENCE_UNRESOLVED. Never null in the publish answers; an empty
+        array when the version calls no workflow.
+      items:
+        type: object
+        properties:
+          name: {type: string}
+          version: {type: string}
+          content_hash: {type: string, description: Lowercase hex SHA-256 canonical content hash}
     WorkflowOrigin:
       type: object
       description: Who holds the workflow, present only when it is not the caller's own entry in its own tenant
