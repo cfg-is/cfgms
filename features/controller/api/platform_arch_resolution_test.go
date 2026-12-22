@@ -206,6 +206,29 @@ func TestPlatformArch_LauncherRolloutCoverage(t *testing.T) {
 		}
 	})
 
+	// With no reached steward of known platform, the launcher must be approved in
+	// the namespace of every tenant holding a reached steward: an unreachable
+	// steward adds no namespace.
+	t.Run("a steward the declaration cannot reach adds no namespace", func(t *testing.T) {
+		for status, reached := range paReachByStatus {
+			t.Run(status, func(t *testing.T) {
+				f := newLauncherRolloutFixture(t)
+				f.withTenantTree()
+				svc := f.srv.controllerService
+				registerOSArchSteward(t, svc, "pa-sub-win", pcChildTenant, "windows", "amd64")
+				require.NoError(t, svc.UpdateStewardStatus("pa-sub-win", status))
+				f.approveLauncherFor(approveTestTenant, lrVersion, "linux", "amd64")
+
+				rec := f.start(tenantBody(approveTestTenant, lrVersion))
+				if reached {
+					f.requireRefusedNotApproved(rec, "windows/amd64")
+					return
+				}
+				require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			})
+		}
+	})
+
 	t.Run("a steward without cpu_arch is skipped", func(t *testing.T) {
 		f := newLauncherRolloutFixture(t)
 		svc := f.srv.controllerService
