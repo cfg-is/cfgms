@@ -884,6 +884,14 @@ func (l *openedStoreList) add(closeFn func() error) {
 	*l = append(*l, closeFn)
 }
 
+// releaseUnless releases every store unless construction completed. New defers
+// it; constructed is read when New returns.
+func (l *openedStoreList) releaseUnless(constructed *bool, logger logging.Logger) {
+	if !*constructed {
+		l.releaseAll(logger)
+	}
+}
+
 // releaseAll closes every store in reverse order, so a store closes before
 // anything it was layered onto. A failure is logged and the rest still close.
 func (l openedStoreList) releaseAll(logger logging.Logger) {
@@ -1510,11 +1518,7 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 	// any other code runs — so every post-construction failure path is covered.
 	constructed := false
 	var openedStores openedStoreList
-	defer func() {
-		if !constructed {
-			openedStores.releaseAll(logger)
-		}
-	}()
+	defer openedStores.releaseUnless(&constructed, logger)
 
 	storageManager, storageErr := openStorageManager(cfg, logger, &openedStores)
 	if storageErr != nil {
@@ -1733,7 +1737,7 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 		commandTerms := ha.CommandTermSource{Manager: haManager}
 		// Initialize execution queue and job dispatcher (Issue #1672).
 		logger.Info("Initializing execution queue and job dispatcher...")
-		scriptStage, scriptStageErr := newScriptDispatchStage(cfg, storageManager, connRegistry, logger, &dispatcher.Config{
+		scriptStage, scriptStageErr := newScriptDispatchStage(cfg, storageManager, connRegistry, routerSecretStore, logger, &dispatcher.Config{
 			ControlPlane:       dispatchControlPlane,
 			Signer:             commandSigner,
 			SignerChains:       signerChains,
@@ -3182,8 +3186,9 @@ func reportShareScope(tenantPath func(ctx context.Context, tenantID string) ([]s
 // check the dispatcher uses. In cluster mode with a shared queue store it is that
 // store, so the node holding a steward's session dispatches its work whichever
 // node queued it (Issue #4528); otherwise both are nil and the queue keeps its
-// in-memory store.
-func clusterQueueStore(cfg *config.Config, storageManager *interfaces.StorageManager, connRegistry registry.Registry, logger logging.Logger) (scriptmodule.QueueStore, func(string) bool) {
+// in-memory store. secrets holds the key the shared store's entries are
+// encrypted with.
+func clusterQueueStore(cfg *config.Config, storageManager *interfaces.StorageManager, connRegistry registry.Registry, secrets secretsif.SecretStore, logger logging.Logger) (scriptmodule.QueueStore, func(string) bool) {
 	if !cfg.HA.IsClusterMode() {
 		return nil, nil
 	}
@@ -3197,7 +3202,16 @@ func clusterQueueStore(cfg *config.Config, storageManager *interfaces.StorageMan
 		_, ok := connRegistry.Get(stewardID)
 		return ok
 	}
-	return controllerrun.NewSharedQueueStore(shared), isLocallyConnected
+	return newSealedQueueStore(shared, secrets, logger), isLocallyConnected
+}
+
+// newSealedQueueStore builds the encrypting adapter over the shared queue. It is
+// built without a secret store too, and then refuses to queue anything.
+func newSealedQueueStore(shared business.ExecutionQueueStore, secrets secretsif.SecretStore, logger logging.Logger) scriptmodule.QueueStore {
+	if secrets == nil {
+		logger.Error("Execution queue: no secret store for the sealing key; nothing can be queued")
+	}
+	return controllerrun.NewSharedQueueStore(shared, secrets, logger)
 }
 
 // scriptDispatchStage is the script library, execution monitor, execution queue
@@ -3216,7 +3230,7 @@ type scriptDispatchStage struct {
 // within one heartbeat cycle even before the next polling tick. dc carries every
 // dispatcher setting except Queue and IsLocallyConnected, which come from the
 // queue built here.
-func newScriptDispatchStage(cfg *config.Config, storageManager *interfaces.StorageManager, connRegistry registry.Registry, logger logging.Logger, dc *dispatcher.Config) (*scriptDispatchStage, error) {
+func newScriptDispatchStage(cfg *config.Config, storageManager *interfaces.StorageManager, connRegistry registry.Registry, secrets secretsif.SecretStore, logger logging.Logger, dc *dispatcher.Config) (*scriptDispatchStage, error) {
 	st := &scriptDispatchStage{monitor: scriptmodule.NewExecutionMonitor()}
 	var err error
 	// The script library is stored per tenant; the queue resolves a library run
@@ -3227,7 +3241,7 @@ func newScriptDispatchStage(cfg *config.Config, storageManager *interfaces.Stora
 	// Issue #4528: in cluster mode the queue is the shared database store, so
 	// the node holding a steward's session dispatches its work whichever node
 	// queued it. Single-node keeps the in-memory store (nil).
-	queueStore, isLocallyConnected := clusterQueueStore(cfg, storageManager, connRegistry, logger)
+	queueStore, isLocallyConnected := clusterQueueStore(cfg, storageManager, connRegistry, secrets, logger)
 	st.queue = scriptmodule.NewExecutionQueue(
 		st.monitor,
 		0,                              // maxAge — defaults to 24 h

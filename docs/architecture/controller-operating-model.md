@@ -1514,6 +1514,55 @@ An inline command is a duplicate only when its device, text, shell and parameter
 - **Identity and signature travel with the run.** When the dispatcher prepares a library run (`ScriptRef` set), the queue reads the pinned version's content and stored signature from the library of the tenant the pin names, and `dispatcher.BuildScriptCommandParams` adds `script_id`, `signature_algorithm`, `signature_value` and `signature_public_key` to the `execute_script` command. The steward verifies the signature over the script content and shell against its `TrustedKeys` and refuses the run on a missing, untrusted or mismatched signature. An inline run carries none of these four params.
 - **No tenant, no run.** A library run resolves its tenant from the dispatch argument, else from `Metadata["tenant_id"]` (set by run synthesis and by the workflow script step from its authenticated tenant). With neither, the run fails with an error. A REST call whose principal has no tenant is refused with `400 TENANT_REQUIRED`. Neither path falls back to a global or root library.
 
+#### Execution Queue Entries at Rest
+
+In cluster mode the execution queue is the shared database store (Issue #4528).
+Every entry the controller writes to a durable queue store passes through one
+adapter, `run.NewSharedQueueStore` (`features/controller/run`), which encrypts the
+entry before the store and opens it after; the store keeps the result as opaque
+bytes and never sees an entry in plain form.
+
+- **What is encrypted.** The whole entry: its parameters, environment and
+  metadata (operator envelopes, the text of an inline command, run linkage) and,
+  for a steward action, the action spec. The adapter seals the entry's JSON with
+  AES-256-GCM under a fresh random nonce and binds it to the entry's execution ID
+  and device ID, so a payload copied onto another row does not open. The stored
+  payload is a JSON envelope (`cfgms_sealed_queue_entry`: version, nonce,
+  ciphertext).
+- **The de-duplication value is keyed.** The store keeps an HMAC-SHA256 of the
+  queue's de-duplication key (`QueuedExecution.dedupKey`), not the key itself, so
+  the stored value cannot be computed from guessed parameters without the
+  controller secret. Identical executions still meet the same value and are
+  refused as duplicates, from any node.
+- **One key for the cluster.** The key material is one 32-byte controller secret
+  in the controller's secrets provider (tenant `system/execution-queue`, name
+  `sealing-key`). The first node that needs it creates it with a create-if-absent
+  compare-and-swap; every node then reads the stored value, so all nodes use the
+  same secret. The encryption key and the de-duplication key are derived from it
+  with HKDF-SHA256.
+- **Nothing is stored unencrypted.** When the secret cannot be read or created,
+  or the stored value is malformed, `Enqueue` returns an error that names only the
+  execution ID and stores nothing; the caller sees the queueing fail. A node loads
+  the key before it reads or claims entries, so a node that cannot open entries
+  claims none. No column, index, log line, error text or audit entry of an entry
+  this version stores holds a parameter value; entries a previous version stored
+  are converted as described below.
+- **Rolling upgrade.** New entries are stored in `cfgms_execution_queue_v2`.
+  Nodes of the previous version keep their own statements on
+  `cfgms_execution_queue` and never see a new entry, so they neither send nor
+  misread one. Nodes of this version read, claim, acknowledge, cancel, expire and
+  re-queue entries in both tables, and refuse a new entry as a duplicate of a run
+  a previous-version node already queued (the plain value is compared in that
+  statement, never stored). On every queue maintenance cycle (every 5 minutes) a
+  node of this version encrypts the entries the previous version wrote, finished
+  ones included, and moves each into `cfgms_execution_queue_v2` with a keyed
+  de-duplication value; an entry that is being sent is moved once it is
+  acknowledged or re-queued. Once every node runs this version, no node writes
+  the older format any more, and the following maintenance cycles leave
+  `cfgms_execution_queue` empty. While both versions run, an entry stored by this version
+  is sent only by a node of this version: it waits in the queue until its steward
+  is connected to such a node.
+
 #### Steward Actions in the Execution Queue
 
 A steward action (verb, target kind, target name, parameters) travels the same
@@ -2878,12 +2927,11 @@ since no other node can acquire it before then regardless.
 independently claimable work items) in the `SELECT ... FOR UPDATE SKIP LOCKED`
 sense. The one candidate that resembles queue-shaped work —
 `features/controller/dispatcher.Dispatcher`, which dispatches queued script
-executions per device — is excluded: its `ExecutionQueue` is an in-memory,
-node-local structure (`features/modules/stdlib/script/execution_queue.go`), not
-shared cluster state, so each node correctly dispatches only what was queued to
-it directly. Converting it to database work-claiming would require making that
-queue durable and shared first, which is a storage-layer change this story does
-not make.
+executions per device — is excluded: in cluster mode its `ExecutionQueue` is the
+shared database store, claimed row by row with `FOR UPDATE SKIP LOCKED`, and each
+node dispatches only to the stewards whose sessions it holds (see
+[Execution Queue Entries at Rest](#execution-queue-entries-at-rest)), so it needs
+no lease.
 
 Several other loops matching a `time.NewTicker` search were found unwired to any
 production binary (RBAC JIT access-manager cleanup, the SIEM engine's four
