@@ -8,7 +8,7 @@
  * GET/PUT/DELETE /api/v1/triggers/{id}, and POST /api/v1/triggers/{id}/enable|disable.
  *
  * Owner and pinned version (Issue #6490): every trigger runs one pinned published
- * workflow version, started with its owner's access. The list shows both, marks a
+ * workflow version, started on its owner's authority. The list shows both, marks a
  * trigger that does not run (no owner, no pinned version, stopped) and its last
  * fire; Claim (POST /api/v1/triggers/{id}/claim) makes the caller the owner and
  * pins a version; Run now (POST /api/v1/triggers/{id}/execute) answers a refused
@@ -66,7 +66,7 @@ const VERSION_HELP =
   'A trigger always runs this published version. Publishing a newer version does not change it.'
 const CLAIM_REACTIVATES = 'A trigger the controller had stopped becomes active again.'
 const CLAIM_SENTENCE =
-  'You become the owner. Your access lets the trigger start runs, and it stops if your account is disabled.'
+  'You become the owner. A later change to your access does not stop the trigger; only a revocation of what you set up does.'
 
 /* Why a version cannot be pinned, or null when it can. */
 function versionProblem(version: string): string | null {

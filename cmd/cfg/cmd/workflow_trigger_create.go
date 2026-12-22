@@ -38,8 +38,9 @@ var workflowTriggerCreateCmd = &cobra.Command{
 	Use:   "create <name> (--workflow <name> | --script <id>) --version <MAJOR.MINOR.PATCH> (--cron <expr> | --webhook-path <path>)",
 	Short: "Set up a schedule or an event trigger of a published workflow version",
 	Long: `Set up a trigger: a schedule (--cron, with --timezone) or an event (--webhook-path) that starts one
-exact, published workflow version. You become its owner; your access to run the workflow in each tenant (or a named
-automation grant's reach) is what lets the trigger start there.
+exact, published workflow version. You become its owner. You need the right to run the workflow in each tenant you
+name (or the right to bind a named automation grant, whose reach then decides where it starts); a later change to your
+access does not stop the trigger, only a revocation of what you set up does.
 
 --workflow names the workflow; --input name=value (repeatable) stores a value the run gets.
 
