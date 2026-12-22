@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -474,6 +475,8 @@ type controllerSystemMetrics struct {
 	GoroutineCount      int64     `json:"goroutine_count"`
 	OpenFileDescriptors int64     `json:"open_file_descriptors"`
 	CollectedAt         time.Time `json:"collected_at"`
+
+	OpenFileDescriptorsUnavailable bool `json:"open_file_descriptors_unavailable,omitempty"`
 }
 
 // dropUnavailableMemory clears the memory measurements when the controller
@@ -504,7 +507,7 @@ func printControllerSystemMetrics(s *controllerSystemMetrics) {
 	fmt.Printf("Heap Memory:            %s\n", formatBytes(s.HeapBytes))
 	fmt.Printf("RSS Memory:             %s\n", formatBytes(s.RSSBytes))
 	fmt.Printf("Goroutines:             %d\n", s.GoroutineCount)
-	fmt.Printf("Open File Descriptors:  %d\n", s.OpenFileDescriptors)
+	fmt.Printf("Open File Descriptors:  %s\n", formatOpenFileDescriptors(s.OpenFileDescriptors, s.OpenFileDescriptorsUnavailable))
 	fmt.Println()
 }
 
@@ -515,6 +518,16 @@ func valueOrZero[T any](p *T) T {
 		return zero
 	}
 	return *p
+}
+
+// formatOpenFileDescriptors renders the controller's open descriptor count, or
+// says it is unavailable when the controller could not read it (the 0 it then
+// sends is not a measurement).
+func formatOpenFileDescriptors(count int64, unavailable bool) string {
+	if unavailable {
+		return "unavailable (the controller could not read its descriptor count)"
+	}
+	return strconv.FormatInt(count, 10)
 }
 
 // signingCertRotateRequest is the JSON body for POST /api/v1/certificates/signing/rotate.
