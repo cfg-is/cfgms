@@ -349,8 +349,9 @@ func TestStewardStoreContract_HealthReasons(t *testing.T) {
 // SetLauncherIdentity is read back by GetSteward and by every list path, it
 // replaces the pair (an empty member clears that member), it leaves the
 // heartbeat timestamps, the version and other records alone, RegisterSteward
-// persists a pair given at registration, and an unknown steward reports
-// ErrStewardNotFound.
+// persists a pair given at registration, the change status and the declared
+// version with its placement state and error travel with it, and an unknown
+// steward reports ErrStewardNotFound.
 func assertLauncherIdentityRoundTrip(t *testing.T, store business.StewardStore) {
 	t.Helper()
 	ctx := context.Background()
@@ -372,7 +373,7 @@ func assertLauncherIdentityRoundTrip(t *testing.T, store business.StewardStore) 
 	assert.Empty(t, got.LauncherSHA256)
 	before := got.LastHeartbeatAt
 
-	require.NoError(t, store.SetLauncherIdentity(ctx, id, "v1.4.0", sum, "", ""))
+	require.NoError(t, store.SetLauncherIdentity(ctx, id, launcherReport("v1.4.0", sum, "", "")))
 
 	find := func(list []*business.StewardRecord) *business.StewardRecord {
 		for _, r := range list {
@@ -428,7 +429,7 @@ func assertLauncherIdentityRoundTrip(t *testing.T, store business.StewardStore) 
 
 	// The pair is replaced as a unit: a launcher too old to report a version.
 	other64 := strings.Repeat("cd", 32)
-	require.NoError(t, store.SetLauncherIdentity(ctx, id, "", other64, "", ""))
+	require.NoError(t, store.SetLauncherIdentity(ctx, id, launcherReport("", other64, "", "")))
 	got, err = store.GetSteward(ctx, id)
 	require.NoError(t, err)
 	check(got, "", other64)
@@ -444,7 +445,7 @@ func assertLauncherIdentityRoundTrip(t *testing.T, store business.StewardStore) 
 	// The launcher change status travels with the pair, reads back through every
 	// read path, and is replaced as part of the set. A record that never had one
 	// reads back empty (checked above for the other steward).
-	require.NoError(t, store.SetLauncherIdentity(ctx, id, "v1.4.0", sum, "pending", "v1.5.0"))
+	require.NoError(t, store.SetLauncherIdentity(ctx, id, launcherReport("v1.4.0", sum, "pending", "v1.5.0")))
 	checkChange := func(r *business.StewardRecord, wantState, wantVersion string) {
 		t.Helper()
 		require.NotNil(t, r)
@@ -465,13 +466,13 @@ func assertLauncherIdentityRoundTrip(t *testing.T, store business.StewardStore) 
 	require.NoError(t, err)
 	checkChange(o, "", "")
 
-	require.NoError(t, store.SetLauncherIdentity(ctx, id, "v1.5.0", sum, "rolled_back", "v1.5.0"))
+	require.NoError(t, store.SetLauncherIdentity(ctx, id, launcherReport("v1.5.0", sum, "rolled_back", "v1.5.0")))
 	got, err = store.GetSteward(ctx, id)
 	require.NoError(t, err)
 	check(got, "v1.5.0", sum)
 	checkChange(got, "rolled_back", "v1.5.0")
 
-	require.NoError(t, store.SetLauncherIdentity(ctx, id, "v1.5.0", sum, "", ""))
+	require.NoError(t, store.SetLauncherIdentity(ctx, id, launcherReport("v1.5.0", sum, "", "")))
 	got, err = store.GetSteward(ctx, id)
 	require.NoError(t, err)
 	checkChange(got, "", "")
@@ -484,7 +485,79 @@ func assertLauncherIdentityRoundTrip(t *testing.T, store business.StewardStore) 
 	require.NoError(t, err)
 	checkChange(got, "committed", "v1.6.0")
 
-	assert.ErrorIs(t, store.SetLauncherIdentity(ctx, "ghost-"+suffix, "v1", sum, "", ""), business.ErrStewardNotFound)
+	// The declared launcher version and its placement state and error travel
+	// with the rest of the report, read back through every read path and are
+	// replaced as part of the set; the change status and identity are kept by
+	// the caller passing them again.
+	failed := business.LauncherReport{
+		LauncherVersion: "v1.5.0", LauncherSHA256: sum,
+		LauncherChangeState: "rolled_back", LauncherChangeVersion: "v1.6.0",
+		LauncherDeclaredVersion: "v1.6.0", LauncherPlacementState: "failed",
+		LauncherPlacementError: "no launcher guard can run: no systemd unit directory",
+	}
+	require.NoError(t, store.SetLauncherIdentity(ctx, id, failed))
+	checkPlacement := func(r *business.StewardRecord, want business.LauncherReport) {
+		t.Helper()
+		require.NotNil(t, r)
+		assert.Equal(t, want, business.LauncherReportOf(r))
+	}
+	got, err = store.GetSteward(ctx, id)
+	require.NoError(t, err)
+	checkPlacement(got, failed)
+	all, err = store.ListStewards(ctx)
+	require.NoError(t, err)
+	checkPlacement(find(all), failed)
+	reg, err = store.ListStewardsByStatus(ctx, business.StewardStatusRegistered)
+	require.NoError(t, err)
+	checkPlacement(find(reg), failed)
+	seen, err = store.GetStewardsSeen(ctx, time.Now().Add(-time.Hour))
+	require.NoError(t, err)
+	checkPlacement(find(seen), failed)
+	byDev, err = store.GetStewardByDeviceIDForTenant(ctx, "dev-li-"+suffix, tenant)
+	require.NoError(t, err)
+	checkPlacement(byDev, failed)
+	byDevAny, err = store.GetStewardByDeviceID(ctx, "dev-li-"+suffix)
+	require.NoError(t, err)
+	checkPlacement(byDevAny, failed)
+	o, err = store.GetSteward(ctx, other)
+	require.NoError(t, err)
+	assert.Empty(t, o.LauncherDeclaredVersion)
+	assert.Empty(t, o.LauncherPlacementState)
+	assert.Empty(t, o.LauncherPlacementError)
+
+	// A heartbeat keeps the placement report.
+	require.NoError(t, store.UpdateHeartbeat(ctx, id, "v2.0.2"))
+	got, err = store.GetSteward(ctx, id)
+	require.NoError(t, err)
+	checkPlacement(got, failed)
+
+	none := failed
+	none.LauncherDeclaredVersion, none.LauncherPlacementState, none.LauncherPlacementError = "", "none", ""
+	require.NoError(t, store.SetLauncherIdentity(ctx, id, none))
+	got, err = store.GetSteward(ctx, id)
+	require.NoError(t, err)
+	checkPlacement(got, none)
+
+	// A placement report given at registration is persisted.
+	withPlacement := contractStewardRec("steward-li-plc-"+suffix, tenant, "dev-li5-"+suffix)
+	withPlacement.LauncherDeclaredVersion, withPlacement.LauncherPlacementState = "v1.7.0", "ok"
+	require.NoError(t, store.RegisterSteward(ctx, withPlacement))
+	got, err = store.GetSteward(ctx, withPlacement.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "v1.7.0", got.LauncherDeclaredVersion)
+	assert.Equal(t, "ok", got.LauncherPlacementState)
+	assert.Empty(t, got.LauncherPlacementError)
+
+	assert.ErrorIs(t, store.SetLauncherIdentity(ctx, "ghost-"+suffix, launcherReport("v1", sum, "", "")), business.ErrStewardNotFound)
+}
+
+// launcherReport is a launcher report with no declared version or placement
+// state.
+func launcherReport(launcherVersion, launcherSHA256, changeState, changeVersion string) business.LauncherReport {
+	return business.LauncherReport{
+		LauncherVersion: launcherVersion, LauncherSHA256: launcherSHA256,
+		LauncherChangeState: changeState, LauncherChangeVersion: changeVersion,
+	}
 }
 
 func TestStewardStoreContract_LauncherIdentity(t *testing.T) {

@@ -25,6 +25,7 @@ import (
 
 	"github.com/cfgis/cfgms/features/tenant"
 	"github.com/cfgis/cfgms/pkg/session"
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
 // webLauncherContractFile is the launcher API contract the web app's launcher hook
@@ -289,7 +290,7 @@ func TestWebLauncherContract(t *testing.T) {
 	launcherSHA := strings.Repeat("ab", 32)
 	// The steward reports its launcher in its heartbeat, as the heartbeat bridge applies it.
 	require.True(t, f.srv.controllerService.RecordHeartbeat(lrSteward, "v2.0.1", time.Now()))
-	f.srv.controllerService.RecordLauncherIdentity(lrSteward, lrOlderVersion, launcherSHA, "rolled_back", changeVersion)
+	f.srv.controllerService.RecordLauncherIdentity(lrSteward, business.LauncherReport{LauncherVersion: lrOlderVersion, LauncherSHA256: launcherSHA, LauncherChangeState: "rolled_back", LauncherChangeVersion: changeVersion})
 
 	p := contractPrincipal()
 	vars := map[string]string{
