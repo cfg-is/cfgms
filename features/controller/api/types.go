@@ -45,11 +45,23 @@ type StewardInfo struct {
 	// LauncherChangeState is the state of the steward's most recent launcher
 	// change ("pending", "committed" or "rolled_back") and LauncherChangeVersion
 	// its target version. Both are omitted when no change was reported.
-	LauncherChangeState   string            `json:"launcher_change_state,omitempty"`
-	LauncherChangeVersion string            `json:"launcher_change_version,omitempty"`
-	ConnectedAt           time.Time         `json:"connected_at"`
-	Metrics               map[string]string `json:"metrics,omitempty"`
-	DNA                   *DNAInfo          `json:"dna,omitempty"`
+	LauncherChangeState   string `json:"launcher_change_state,omitempty"`
+	LauncherChangeVersion string `json:"launcher_change_version,omitempty"`
+	// LauncherDeclaredVersion is the steward.upgrade.desired_launcher_version
+	// in the last config the steward applied, and LauncherPlacementState
+	// whether placing it failed: "none" (no launcher version declared), "ok"
+	// (a launcher convergence run found the declared launcher running, a
+	// change pending or placed it) or "failed", with LauncherPlacementError
+	// the reason for "failed", as the steward last reported them. A steward
+	// reports none of them until a run has judged the declared version, so
+	// the previous report stays until then. All three are omitted when the
+	// steward never reported them (older stewards).
+	LauncherDeclaredVersion string            `json:"launcher_declared_version,omitempty"`
+	LauncherPlacementState  string            `json:"launcher_placement_state,omitempty"`
+	LauncherPlacementError  string            `json:"launcher_placement_error,omitempty"`
+	ConnectedAt             time.Time         `json:"connected_at"`
+	Metrics                 map[string]string `json:"metrics,omitempty"`
+	DNA                     *DNAInfo          `json:"dna,omitempty"`
 	// Hidden is the operator-controlled fleet-view visibility flag (Issue #2918).
 	Hidden bool `json:"hidden,omitempty"`
 	// Tags are the steward's operator-assigned tags (Issue #4595). Omitted when empty.

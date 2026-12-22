@@ -36,6 +36,9 @@ export interface Steward {
   launcher_sha256?: string
   launcher_change_state?: string
   launcher_change_version?: string
+  launcher_declared_version?: string
+  launcher_placement_state?: string
+  launcher_placement_error?: string
   dna?: StewardDNA | null
   hidden?: boolean
   tags?: string[]
@@ -58,6 +61,7 @@ export type ColumnKey =
   | 'agent'
   | 'launcher'
   | 'launcher_change'
+  | 'launcher_target'
   | 'serial'
   | 'model'
   | 'mac'
@@ -122,6 +126,39 @@ function launcherChangeValue(s: Steward): string {
   return launcherChangeDisplay(
     attr(s, 'steward.launcher.change_state'),
     attr(s, 'steward.launcher.change_version'),
+  )
+}
+
+/**
+ * Display text for the launcher declared to a steward: the declared version,
+ * with the placement failure and its reason when placing it failed, or ''
+ * when there is nothing to report. The reason is steward-supplied (untrusted)
+ * and must be rendered as plain text. Shared by the fleet column and the DNA
+ * drawer.
+ */
+export function launcherTargetDisplay(declared: string, state: string, error: string): string {
+  if (state !== 'failed') return declared
+  if (declared) {
+    return error ? `${declared} (placement failed: ${error})` : `${declared} (placement failed)`
+  }
+  return error ? `placement failed: ${error}` : 'placement failed'
+}
+
+/* Launcher target column value. Version, state and error come from one source,
+ * never mixed per field: the API fields when the API reports a placement state,
+ * otherwise the DNA attributes. */
+function launcherTargetValue(s: Steward): string {
+  if (s.launcher_placement_state) {
+    return launcherTargetDisplay(
+      s.launcher_declared_version ?? '',
+      s.launcher_placement_state,
+      s.launcher_placement_error ?? '',
+    )
+  }
+  return launcherTargetDisplay(
+    attr(s, 'steward.launcher.declared_version'),
+    attr(s, 'steward.launcher.placement_state'),
+    attr(s, 'steward.launcher.placement_error'),
   )
 }
 
@@ -206,6 +243,14 @@ export const COLUMNS: readonly ColumnDef[] = [
     defaultVisible: false,
     kind: 'mono',
     value: launcherChangeValue,
+  },
+  {
+    key: 'launcher_target',
+    label: 'Launcher target',
+    pickerLabel: 'Launcher target',
+    defaultVisible: false,
+    kind: 'mono',
+    value: launcherTargetValue,
   },
   {
     key: 'serial',

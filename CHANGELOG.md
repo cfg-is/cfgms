@@ -179,6 +179,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A refused manual workflow start (`POST /api/v1/workflows/{id}/execute`, including a script's run
+  now and a start a script asks through the relay) answers each definite reason of the one start
+  check with its own status and code: `403 START_NOT_PERMITTED`, `409 SHARED_VERSION_NOT_VERIFIED`,
+  `409 APPROVAL_PENDING` or `403 CONTENT_NOT_APPROVED` (a run under an automation grant starting a
+  version not approved for automation), `403 OUTSIDE_GRANT_REACH` (its run tenant is unavailable or
+  outside the grant's reach), `403 RUN_ORIGIN_ENDED` (the asking run's trigger or grant
+  no longer allows it) and `403 START_REFUSED` for any other. `503 START_CHECK_UNAVAILABLE` is now
+  only for a check that could not be made. `cfg` and the web UI say each in a sentence.
+- A run that an automation grant's run starts by running a trigger of a person's authority now
+  stays under that grant: a script of it starts through the relay only content approved for
+  automation, and nothing once the grant is revoked.
+- A start made by a run passes every grant that applies: a start that a script asks through the
+  relay, for a run of a trigger bound to one automation grant that a run under another grant ran
+  now, needs both grants usable and the run tenant in the reach of both. A trigger such a script runs
+  now must run only in tenants both grants reach; a refusal that comes from the asking run's own
+  trigger or grants is the caller's: it is audited, never stored on the trigger run now, and never
+  stops it.
 - **Breaking:** one way in: a library script is put on the execution queue only for a step of a
   workflow run (Epic #6900). `POST /api/v1/runs/script`, `POST /api/v1/automation/runs/{run_id}/scripts`
   and `POST /api/v1/stewards/{id}/scripts/executions/{execution_id}/retry` are removed: run a library
@@ -361,6 +378,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of a trigger the check refuses answers `409` with the reason as `code` (Issue #6490).
 
 ### Fixed
+
+- A second, different inline command run (`POST /api/v1/runs/command`, `cfg steward exec` and
+  `cfg steward run-command`) for a device whose queue still holds an earlier inline command is no
+  longer dropped (Epic #7178). The queue now counts an inline command as a duplicate only when its device, text, shell and
+  parameters are all the same, so both commands run. The job of an identical command ends at once
+  as `cancelled` with result code `deduplicated`, as a de-duplicated library script job does,
+  instead of staying `pending`. An inline command queued before the upgrade keeps its old key, so
+  one identical command queued after the upgrade is not folded into it. `cfg steward exec` now
+  prints `Result:` and the controller's reason, as `cfg steward run-result` does, in place of the
+  exit code for a host whose job the controller ended without running it (de-duplicated, refused
+  or rejected; a de-duplicated host showed `Exit code: 0`), and its `--json` payload carries
+  `result_code` and `result_detail` for such a job.
 
 - A library script run started for a device whose queue already holds the same execution, not
   yet sent, no longer stays `running` (Epic #7176). The new run's job for that device ends at

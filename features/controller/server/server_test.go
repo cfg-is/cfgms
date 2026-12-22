@@ -1433,7 +1433,7 @@ func TestInitializeSessionStore_SQLitePath(t *testing.T) {
 		},
 	}
 
-	store := initializeSessionStore(context.Background(), cfg, logging.NewNoopLogger())
+	store, _ := initializeSessionStore(context.Background(), cfg, nil, logging.NewNoopLogger())
 	require.NotNil(t, store)
 
 	// A configured SQLite path must NOT yield the in-memory fallback.
@@ -1463,7 +1463,7 @@ func TestInitializeSessionStore_SQLitePath(t *testing.T) {
 	require.NoError(t, closer.Close(), "durable store must own and release its handle")
 
 	// Reopen on the same path and confirm the session persisted to disk.
-	reopened := initializeSessionStore(context.Background(), cfg, logging.NewNoopLogger())
+	reopened, _ := initializeSessionStore(context.Background(), cfg, nil, logging.NewNoopLogger())
 	require.NotNil(t, reopened)
 	t.Cleanup(func() {
 		if c, isCloser := reopened.(io.Closer); isCloser {
@@ -1488,7 +1488,7 @@ func TestInitializeSessionStore_EmptyPath(t *testing.T) {
 		},
 	}
 
-	store := initializeSessionStore(context.Background(), cfg, logging.NewNoopLogger())
+	store, _ := initializeSessionStore(context.Background(), cfg, nil, logging.NewNoopLogger())
 	require.NotNil(t, store)
 
 	_, ok := store.(*session.MemStore)
@@ -1506,7 +1506,7 @@ func TestInitializeSessionStore_NilStorage(t *testing.T) {
 		Storage: nil,
 	}
 
-	store := initializeSessionStore(context.Background(), cfg, logging.NewNoopLogger())
+	store, _ := initializeSessionStore(context.Background(), cfg, nil, logging.NewNoopLogger())
 	require.NotNil(t, store)
 
 	_, ok := store.(*session.MemStore)
@@ -1528,7 +1528,7 @@ func TestInitializeSessionStore_BadPath(t *testing.T) {
 		},
 	}
 
-	store := initializeSessionStore(context.Background(), cfg, logging.NewNoopLogger())
+	store, _ := initializeSessionStore(context.Background(), cfg, nil, logging.NewNoopLogger())
 	require.NotNil(t, store, "fallback must not be nil even on SQLite open failure")
 
 	_, ok := store.(*session.MemStore)
@@ -1552,7 +1552,7 @@ func TestInitializeSessionStore_ClusterMode_NoDSN(t *testing.T) {
 		},
 	}
 
-	store := initializeSessionStore(context.Background(), cfg, logging.NewNoopLogger())
+	store, _ := initializeSessionStore(context.Background(), cfg, nil, logging.NewNoopLogger())
 	require.NotNil(t, store)
 
 	// Without a cluster DSN the function falls through to the single-node SQLite path.
@@ -1579,7 +1579,7 @@ func TestInitializeSessionStore_ClusterMode_BadDSN(t *testing.T) {
 		},
 	}
 
-	store := initializeSessionStore(context.Background(), cfg, logging.NewNoopLogger())
+	store, _ := initializeSessionStore(context.Background(), cfg, nil, logging.NewNoopLogger())
 	require.NotNil(t, store, "cluster-mode Postgres failure must not block startup")
 	if c, ok := store.(io.Closer); ok {
 		t.Cleanup(func() { _ = c.Close() })
