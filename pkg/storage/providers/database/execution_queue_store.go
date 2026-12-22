@@ -73,20 +73,73 @@ func collectExecutionQueueEntries(rows *sql.Rows) ([]*business.ExecutionQueueEnt
 	return entries, rows.Err()
 }
 
-// Enqueue implements business.ExecutionQueueStore.
+// Enqueue implements business.ExecutionQueueStore. Inserts for one device run one
+// at a time, under an advisory lock taken before the statement that looks for a
+// duplicate, so that statement sees every entry an earlier insert committed. The
+// unique index alone cannot refuse a duplicate stored with AlternateParamHash.
 func (s *DatabaseExecutionQueueStore) Enqueue(ctx context.Context, e *business.ExecutionQueueEntry) error {
-	_, err := s.db.ExecContext(ctx, `INSERT INTO cfgms_execution_queue (`+executionQueueColumns+`)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-		e.ExecutionID, e.DeviceID, e.ParamHash, e.State, e.QueuedAt.UTC(), e.ExpiresAt.UTC(),
-		nullTime(e.DispatchedAt), nullTime(e.CompletedAt), string(e.Payload))
+	// READ COMMITTED gives the insert a snapshot taken after the lock.
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
-		var pqErr *pq.Error
-		if errors.As(err, &pqErr) && pqErr.Code == "23505" && pqErr.Constraint == "idx_execution_queue_queued_dedup" {
-			return business.ErrDuplicateQueuedExecution
-		}
-		return fmt.Errorf("database: enqueue execution: %w", err)
+		return fmt.Errorf("database: enqueue begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := lockDeviceEnqueue(ctx, tx, e.DeviceID); err != nil {
+		return err
+	}
+	if err := insertQueueEntry(ctx, tx, e); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("database: enqueue commit: %w", err)
 	}
 	return nil
+}
+
+// lockDeviceEnqueue holds the device's enqueue lock until tx ends.
+func lockDeviceEnqueue(ctx context.Context, tx *sql.Tx, deviceID string) error {
+	if _, err := tx.ExecContext(ctx, `SET LOCAL lock_timeout = '10s'`); err != nil {
+		return fmt.Errorf("database: enqueue lock timeout: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`,
+		"cfgms_execution_queue/"+deviceID); err != nil {
+		return fmt.Errorf("database: enqueue lock: %w", err)
+	}
+	return nil
+}
+
+// insertQueueEntry inserts e unless a queued entry of the device has its
+// AlternateParamHash; the unique index refuses one that has its ParamHash.
+func insertQueueEntry(ctx context.Context, tx *sql.Tx, e *business.ExecutionQueueEntry) error {
+	res, err := tx.ExecContext(ctx, `INSERT INTO cfgms_execution_queue (`+executionQueueColumns+`)
+		SELECT $1::text, $2::text, $3::text, $4::text, $5::timestamptz, $6::timestamptz,
+			$7::timestamptz, $8::timestamptz, $9::jsonb
+		WHERE NOT EXISTS (SELECT 1 FROM cfgms_execution_queue
+			WHERE device_id = $2::text AND state = 'queued' AND param_hash = NULLIF($10::text, ''))`,
+		e.ExecutionID, e.DeviceID, e.ParamHash, e.State, e.QueuedAt.UTC(), e.ExpiresAt.UTC(),
+		nullTime(e.DispatchedAt), nullTime(e.CompletedAt), string(e.Payload), e.AlternateParamHash)
+	if isDuplicateQueued(err) {
+		return business.ErrDuplicateQueuedExecution
+	}
+	if err != nil {
+		return fmt.Errorf("database: enqueue execution: %w", err)
+	}
+	stored, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("database: rows affected: %w", err)
+	}
+	if stored == 0 {
+		return business.ErrDuplicateQueuedExecution
+	}
+	return nil
+}
+
+// isDuplicateQueued reports whether err is the refusal of a second queued entry
+// with the same device and parameter hash.
+func isDuplicateQueued(err error) bool {
+	var pqErr *pq.Error
+	return errors.As(err, &pqErr) && pqErr.Code == "23505" && pqErr.Constraint == "idx_execution_queue_queued_dedup"
 }
 
 // Dequeue implements business.ExecutionQueueStore. One transaction expires

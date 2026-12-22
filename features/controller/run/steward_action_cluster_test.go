@@ -136,11 +136,11 @@ func newClusterStorage(t *testing.T) *interfaces.StorageManager {
 
 // newClusterNode builds a node. holdsSession decides which node dispatches to
 // which steward, as the session registry does in cluster mode.
-func newClusterNode(t *testing.T, holdsSession func(string) bool) *clusterNode {
+func newClusterNode(t *testing.T, secrets run.TestSecretBackend, holdsSession func(string) bool) *clusterNode {
 	t.Helper()
 	sm := newClusterStorage(t)
 	queue := script.NewExecutionQueue(script.NewExecutionMonitor(), 0,
-		run.NewSharedQueueStore(sm.GetExecutionQueueStore()), nil, 0)
+		run.NewSharedQueueStore(sm.GetExecutionQueueStore(), secrets.Store(t), logging.NewNoopLogger()), nil, 0)
 	t.Cleanup(queue.Stop)
 	manager := run.NewManager(run.NewSharedRunStore(sm.GetScriptRunStore()), queue)
 
@@ -178,8 +178,9 @@ func enqueueClusterAction(t *testing.T, n *clusterNode, device string, proof *ru
 func TestStewardAction_AcceptedOnOneNodeDeliveredAndCompletedOnAnother(t *testing.T) {
 	ctx := context.Background()
 	device := fmt.Sprintf("steward-xnode-act-%d", time.Now().UnixNano())
-	nodeA := newClusterNode(t, func(string) bool { return false })
-	nodeB := newClusterNode(t, func(id string) bool { return id == device })
+	secrets := run.NewTestSecretBackend(t)
+	nodeA := newClusterNode(t, secrets, func(string) bool { return false })
+	nodeB := newClusterNode(t, secrets, func(id string) bool { return id == device })
 
 	proof := &run.CommandSignature{WebAuthnAuthenticatorData: "YWQ", WebAuthnClientDataJSON: "Y2Q", WebAuthnSignature: "c2ln",
 		WebAuthnCredentialID: "aWQ", WebAuthnManifest: `{"manifest":{"r":"é \"q\""}}`}
@@ -226,8 +227,9 @@ func TestStewardAction_AcceptedOnOneNodeDeliveredAndCompletedOnAnother(t *testin
 func TestStewardAction_ConcurrentSweepsAcrossNodesAuditOnce(t *testing.T) {
 	ctx := context.Background()
 	device := fmt.Sprintf("steward-sweep-act-%d", time.Now().UnixNano())
-	nodeA := newClusterNode(t, func(string) bool { return false })
-	nodeB := newClusterNode(t, func(string) bool { return false })
+	secrets := run.NewTestSecretBackend(t)
+	nodeA := newClusterNode(t, secrets, func(string) bool { return false })
+	nodeB := newClusterNode(t, secrets, func(string) bool { return false })
 	runID, _ := enqueueClusterAction(t, nodeA, device,
 		&run.CommandSignature{Algorithm: "ecdsa-sha256", Value: "v", PublicKey: "k"})
 
