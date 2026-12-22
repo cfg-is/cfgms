@@ -5,6 +5,7 @@ package health
 import (
 	"context"
 	"fmt"
+	"math"
 	"runtime"
 	"slices"
 	"sync"
@@ -353,9 +354,10 @@ type DefaultSystemCollector struct {
 
 	// readCPU is the CPU sample source; a seam so tests can return an empty sample.
 	readCPU func(ctx context.Context) ([]float64, error)
-	// logger reports the one-time CPU-unavailable warning.
+	// logger reports the one-time CPU- and memory-unavailable warnings.
 	logger      logging.Logger
 	cpuWarnOnce sync.Once
+	memWarnOnce sync.Once
 }
 
 // NewDefaultSystemCollector creates a new system metrics collector
@@ -401,6 +403,15 @@ func (c *DefaultSystemCollector) CollectMetrics(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed to get memory metrics: %w", err)
 	}
+	// An unreadable /proc/meminfo (as under the shipped service unit's
+	// ProcSubset=pid) yields a zero total and a NaN percent with a nil error.
+	// Report memory as unavailable rather than storing a non-measurement.
+	memUsedBytes, memPercent, memOK := hostMemory(vmem)
+	if !memOK {
+		c.memWarnOnce.Do(func() {
+			c.logger.Warn("Host memory metrics unavailable: host memory statistics could not be read; reporting memory as unavailable")
+		})
+	}
 
 	// Go runtime metrics
 	var memStats runtime.MemStats
@@ -418,8 +429,9 @@ func (c *DefaultSystemCollector) CollectMetrics(ctx context.Context) error {
 	// Build metrics
 	metrics := &SystemMetrics{
 		CPUPercent:          cpuPercentValue,
-		MemoryUsedBytes:     int64(vmem.Used), // #nosec G115 -- Memory size cannot exceed int64 max (8 exabytes)
-		MemoryPercent:       vmem.UsedPercent,
+		MemoryUsedBytes:     memUsedBytes,
+		MemoryPercent:       memPercent,
+		MemoryUnavailable:   !memOK,
 		HeapBytes:           int64(memStats.HeapAlloc), // #nosec G115 -- Heap size cannot exceed int64 max (8 exabytes)
 		RSSBytes:            int64(memStats.Sys),       // #nosec G115 -- RSS size cannot exceed int64 max (8 exabytes)
 		GoroutineCount:      int64(runtime.NumGoroutine()),
@@ -432,6 +444,17 @@ func (c *DefaultSystemCollector) CollectMetrics(ctx context.Context) error {
 	c.mu.Unlock()
 
 	return nil
+}
+
+// hostMemory returns the host's used memory and usage percentage, and whether
+// they are measurements. A zero total means the statistics could not be read; a
+// NaN or infinite percentage is not a measurement either. Either case returns
+// zero values and ok=false so no non-finite value reaches a JSON response.
+func hostMemory(vmem *mem.VirtualMemoryStat) (usedBytes int64, percent float64, ok bool) {
+	if vmem == nil || vmem.Total == 0 || math.IsNaN(vmem.UsedPercent) || math.IsInf(vmem.UsedPercent, 0) {
+		return 0, 0, false
+	}
+	return int64(vmem.Used), vmem.UsedPercent, true // #nosec G115 -- Memory size cannot exceed int64 max (8 exabytes)
 }
 
 func firstCPUPercent(samples []float64) (float64, error) {
