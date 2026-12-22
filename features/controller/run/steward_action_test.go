@@ -131,12 +131,16 @@ func (a sqliteScriptRunStore) ClearJobSent(_ context.Context, jobID string, at t
 	return a.s.ClearJobSent(jobID, at)
 }
 
-func (a sqliteScriptRunStore) ExpireUnsentJob(_ context.Context, jobID string, at time.Time) (bool, error) {
-	return a.s.ExpireUnsentJob(jobID, at)
+func (a sqliteScriptRunStore) ExpireUnsentJob(_ context.Context, jobID, detail string, at time.Time) (bool, error) {
+	return a.s.ExpireUnsentJob(jobID, detail, at)
 }
 
-func (a sqliteScriptRunStore) ListOpenInlineCommandJobs(_ context.Context, createdBefore time.Time) ([]*business.ScriptRunJob, error) {
-	js, err := a.s.ListOpenInlineCommandJobs(createdBefore)
+func (a sqliteScriptRunStore) SetJobExecution(_ context.Context, jobID, executionID string) (bool, error) {
+	return a.s.SetJobExecution(jobID, executionID)
+}
+
+func (a sqliteScriptRunStore) ListOpenScriptJobs(_ context.Context, createdBefore time.Time) ([]*business.ScriptRunJob, error) {
+	js, err := a.s.ListOpenScriptJobs(createdBefore)
 	if err != nil {
 		return nil, err
 	}

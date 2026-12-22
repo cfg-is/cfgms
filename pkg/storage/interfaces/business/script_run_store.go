@@ -250,14 +250,18 @@ type ScriptRunStore interface {
 	// must carry no more than microsecond precision.
 	ClearJobSent(ctx context.Context, jobID string, at time.Time) (changed bool, err error)
 	// ExpireUnsentJob is a compare-and-set that closes a "pending" job with no
-	// dispatched_at as "expired" (status and result code), completed at at, and
-	// reports whether the row changed.
-	ExpireUnsentJob(ctx context.Context, jobID string, at time.Time) (changed bool, err error)
-	// ListOpenInlineCommandJobs returns, across all tenants, the "pending" jobs of
-	// inline command runs (script runs with non-empty inline content) that have no
+	// dispatched_at as "expired" (status and result code), stores detail as its
+	// stderr, completed at at, and reports whether the row changed.
+	ExpireUnsentJob(ctx context.Context, jobID, detail string, at time.Time) (changed bool, err error)
+	// SetJobExecution is a compare-and-set that records executionID as the
+	// execution of a "pending" job, for a retry queued under a new execution id,
+	// and reports whether the row changed.
+	SetJobExecution(ctx context.Context, jobID, executionID string) (changed bool, err error)
+	// ListOpenScriptJobs returns, across all tenants, the "pending" jobs of script
+	// runs (inline command and library script, not steward actions) that have no
 	// completed_at, have an execution id and were created before createdBefore,
 	// oldest first.
-	ListOpenInlineCommandJobs(ctx context.Context, createdBefore time.Time) ([]*ScriptRunJob, error)
+	ListOpenScriptJobs(ctx context.Context, createdBefore time.Time) ([]*ScriptRunJob, error)
 	UpdateRunStatus(ctx context.Context, runID, status string) error
 	UpdateRunCounts(ctx context.Context, runID string, completedJobs, failedJobs int) error
 	// CreateExecutionGrant records the grant of one execution. A grant lives for

@@ -105,12 +105,14 @@ func TestExpireScriptJobs_ExpiredQueuedCommandClosesJobAndRun(t *testing.T) {
 	assert.Equal(t, "dev-expired", closed[0].DeviceID)
 	assert.Equal(t, "t", closed[0].TenantID)
 	assert.Equal(t, ResultCodeExpired, closed[0].ResultCode)
-	assert.Equal(t, "expired, not run", closed[0].Detail)
+	assert.Equal(t, ScriptExpiredDetail, closed[0].Detail)
 
 	got := onlyJob(t, f.manager, runID)
 	assert.Equal(t, JobStatusExpired, got.Status)
 	assert.Equal(t, ResultCodeExpired, got.ResultCode)
 	assert.NotNil(t, got.CompletedAt)
+	assert.Equal(t, ScriptExpiredDetail, got.Stderr)
+	assert.Equal(t, ScriptExpiredDetail, JobResultDetail(got))
 
 	r, err := f.manager.GetRun(context.Background(), runID)
 	require.NoError(t, err)
@@ -198,19 +200,93 @@ func TestExpireScriptJobs_MissingEntryLeftPending(t *testing.T) {
 	assertJobPending(t, f.manager, "run-gone")
 }
 
-func TestExpireScriptJobs_LibraryScriptJobLeftPending(t *testing.T) {
-	f := newExpiryFixture(t)
-	runID, err := StartScriptStep(context.Background(), f.manager, f.queue, oneDeviceStep("dev-lib"))
-	require.NoError(t, err)
-	job := onlyJob(t, f.manager, runID)
-	f.expireEntries(t)
+// Every script job whose queue entry expired is closed by one sweep, inline
+// command or library script: a stamped one ends "no_result", one with no stamp
+// ends "expired" with a detail that never says it was not run. A job that
+// already finished stays as it is.
+func TestExpireScriptJobs_ClosesInlineAndLibraryJobs(t *testing.T) {
+	kinds := map[string]func(*testing.T, *expiryFixture, string) (string, *JobRecord){
+		"inline": func(t *testing.T, f *expiryFixture, device string) (string, *JobRecord) {
+			return f.command(t, device)
+		},
+		"library": func(t *testing.T, f *expiryFixture, device string) (string, *JobRecord) {
+			t.Helper()
+			runID, err := StartScriptStep(context.Background(), f.manager, f.queue, oneDeviceStep(device))
+			require.NoError(t, err)
+			return runID, onlyJob(t, f.manager, runID)
+		},
+	}
+	outcomes := map[string]struct {
+		stamped, finished bool
+		status            JobStatus
+		code, detail      string
+		runStatus         RunStatus
+	}{
+		"not stamped": {status: JobStatusExpired, code: ResultCodeExpired, detail: ScriptExpiredDetail, runStatus: RunStatusFailed},
+		"stamped": {stamped: true, status: JobStatusNoResult, code: ResultCodeNoResult,
+			detail: "sent, no result reported", runStatus: RunStatusFailed},
+		"finished": {stamped: true, finished: true, status: JobStatusCompleted, runStatus: RunStatusCompleted},
+	}
+	for kind, start := range kinds {
+		for name, want := range outcomes {
+			t.Run(kind+" "+name, func(t *testing.T) {
+				ctx := context.Background()
+				f := newExpiryFixture(t)
+				runID, job := start(t, f, "dev-"+kind)
+				entry, err := f.queue.LookupEntry(job.ExecutionID)
+				require.NoError(t, err)
+				require.True(t, scriptmodule.JobSendTracked(entry.Metadata))
+				if want.stamped {
+					stamped, serr := f.manager.MarkScriptJobSent(ctx, runID, job.JobID, time.Now())
+					require.NoError(t, serr)
+					require.True(t, stamped)
+				}
+				if want.finished {
+					require.NoError(t, f.manager.RecordJobResult(ctx, runID, job.JobID, job.ExecutionID, false, "out", "", 0))
+				}
+				f.expireEntries(t)
 
-	entry, err := f.queue.LookupEntry(job.ExecutionID)
-	require.NoError(t, err)
-	require.Equal(t, scriptmodule.QueueStateExpired, entry.State)
-	assert.False(t, scriptmodule.JobSendTracked(entry.Metadata))
-	assert.Empty(t, f.sweep(t))
-	assertJobPending(t, f.manager, runID)
+				closed := f.sweep(t)
+				if want.finished {
+					assert.Empty(t, closed)
+				} else {
+					require.Len(t, closed, 1)
+					assert.Equal(t, want.code, closed[0].ResultCode)
+					assert.Equal(t, want.detail, closed[0].Detail)
+				}
+
+				got := onlyJob(t, f.manager, runID)
+				assert.Equal(t, want.status, got.Status)
+				assert.Equal(t, want.code, got.ResultCode)
+				assert.Equal(t, want.detail, JobResultDetail(got))
+				assert.NotNil(t, got.CompletedAt)
+				assert.NotContains(t, got.Stderr+JobResultDetail(got), "not run")
+
+				r, err := f.manager.GetRun(ctx, runID)
+				require.NoError(t, err)
+				assert.Equal(t, want.runStatus, r.Status)
+			})
+		}
+	}
+}
+
+func TestJobResultDetail_ExpiredStewardActionKeepsNotRun(t *testing.T) {
+	assert.Equal(t, "expired, not run", JobResultDetail(&JobRecord{ResultCode: ResultCodeExpired}))
+}
+
+func TestManager_RecordJobRetry(t *testing.T) {
+	f := newExpiryFixture(t)
+	ctx := context.Background()
+	runID, job := f.command(t, "dev-retry")
+
+	require.NoError(t, f.manager.RecordJobRetry(ctx, runID, job.JobID, "exec-retry"))
+	got := onlyJob(t, f.manager, runID)
+	assert.Equal(t, "exec-retry", got.ExecutionID)
+	assert.Equal(t, JobStatusPending, got.Status)
+
+	require.NoError(t, f.manager.RecordJobResult(ctx, runID, job.JobID, "exec-retry", false, "out", "", 0))
+	require.NoError(t, f.manager.RecordJobRetry(ctx, runID, job.JobID, "exec-late"))
+	assert.Equal(t, "exec-retry", onlyJob(t, f.manager, runID).ExecutionID, "a finished job is left as it is")
 }
 
 func TestExpireScriptJobs_NoQueueDoesNothing(t *testing.T) {

@@ -105,7 +105,8 @@ const MetaOperatorPrincipal = "operator_principal"
 // MetaJobSendTracked is the QueuedExecution.Metadata key that selects the
 // executions whose run job records when the command was last handed to its
 // steward, and is closed by the controller when the queue entry expires
-// (run.Manager.ExpireScriptJobs). Inline command runs set it to true. It is never
+// (run.Manager.ExpireScriptJobs). Inline command runs and library script steps
+// set it to true. It is never
 // forwarded to the steward and is not part of the de-duplication key.
 const MetaJobSendTracked = "job_send_tracked"
 
