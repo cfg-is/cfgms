@@ -1310,7 +1310,9 @@ the device. `stderr` carries the reason as text for people to read. The retry of
 that cannot be delivered ends `failed` without that code, because an earlier attempt ran.
 
 A library script job whose device already has the same execution queued and not yet sent (same
-script, device, parameters and pinned version) ends `cancelled` as soon as its run starts, with
+script, device, parameters and pinned version), or an inline command job whose device already has
+the same command queued and not yet sent (same text, shell and parameters; a different text or
+shell is a separate command and runs), ends `cancelled` as soon as its run starts, with
 `result_code` `deduplicated` and `result_detail`
 `not run: the same script run was already queued for this device`. Only the controller assigns
 `deduplicated`; a steward cannot report it. Nothing is queued for that job: the queue keeps the

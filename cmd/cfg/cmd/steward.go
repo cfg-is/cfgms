@@ -2137,11 +2137,7 @@ func fetchAndDisplayExecOutput(client *APIClient, runID string, matches []Stewar
 				}
 				continue
 			}
-			payload, merr := json.Marshal(map[string]interface{}{
-				"exit_code": job.ExitCode,
-				"output":    job.Output,
-				"status":    job.Status,
-			})
+			payload, merr := json.Marshal(execJobPayload(job))
 			if merr != nil {
 				return fmt.Errorf("failed to marshal job output: %w", merr)
 			}
@@ -2164,18 +2160,48 @@ func fetchAndDisplayExecOutput(client *APIClient, runID string, matches []Stewar
 			fmt.Fprintf(os.Stderr, "warning: no job record returned for %s\n", key)
 			continue
 		}
-		output := job.Output
-		if len(output) > execCLIOutputCap {
-			fmt.Fprintf(os.Stderr, "warning: output for %s truncated at 64 KB\n", key)
-			output = output[:execCLIOutputCap]
-		}
-		fmt.Printf("=== %s ===\n", key)
-		fmt.Printf("Exit code: %d\n", job.ExitCode)
-		if output != "" {
-			fmt.Print(output)
-		}
+		printExecJob(key, job)
 	}
 	return nil
+}
+
+// execJobPayload is one steward's --json result of exec. A job the controller
+// ended itself (for example de-duplicated, refused or rejected) also carries its
+// result_code and, when the controller wrote one, its result_detail.
+func execJobPayload(job runJobRecord) map[string]interface{} {
+	payload := map[string]interface{}{
+		"exit_code": job.ExitCode,
+		"output":    job.Output,
+		"status":    job.Status,
+	}
+	if job.ResultCode != "" {
+		payload["result_code"] = job.ResultCode
+	}
+	if job.ResultDetail != "" {
+		payload["result_detail"] = job.ResultDetail
+	}
+	return payload
+}
+
+// printExecJob prints one steward's host-prefixed block of exec. A job the
+// controller ended itself prints its result as run-result does (jobResultCell)
+// in place of an exit code it never had; any other job prints its exit code.
+// Output is capped at execCLIOutputCap.
+func printExecJob(key string, job runJobRecord) {
+	output := job.Output
+	if len(output) > execCLIOutputCap {
+		fmt.Fprintf(os.Stderr, "warning: output for %s truncated at 64 KB\n", key)
+		output = output[:execCLIOutputCap]
+	}
+	fmt.Printf("=== %s ===\n", key)
+	if job.ResultCode != "" || job.ResultDetail != "" {
+		fmt.Printf("Result: %s\n", jobResultCell(job))
+	} else {
+		fmt.Printf("Exit code: %d\n", job.ExitCode)
+	}
+	if output != "" {
+		fmt.Print(output)
+	}
 }
 
 // ---------------------------------------------------------------------------
