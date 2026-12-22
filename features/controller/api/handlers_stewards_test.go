@@ -36,6 +36,7 @@ import (
 	_ "github.com/cfgis/cfgms/pkg/logging/providers/file"
 	"github.com/cfgis/cfgms/pkg/session"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
+	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 	"github.com/cfgis/cfgms/pkg/transport/registry"
 )
 
@@ -1293,6 +1294,43 @@ func TestServer_ConfigStatusRouteDeregistered(t *testing.T) {
 	assert.NotEqual(t, http.StatusOK, rec.Code, "config/status route must not return 200 after deregistration")
 	assert.True(t, rec.Code == http.StatusNotFound || rec.Code == http.StatusMethodNotAllowed,
 		"expected 404 or 405, got %d", rec.Code)
+}
+
+// TestHandleDeleteStewardConfig_DeliversConfigSync verifies a deleted steward
+// config reaches the steward: like a config update, the delete records a durable
+// sync_config delivery for the steward and attempts it, so the steward pulls
+// its config again and stops enforcing the deleted document.
+func TestHandleDeleteStewardConfig_DeliversConfigSync(t *testing.T) {
+	server := setupTestServer(t)
+	commandStore := pkgtesting.SetupTestStorage(t).GetCommandStore()
+	require.NotNil(t, commandStore)
+	server.SetCommandStore(commandStore)
+	storeTestConfig(t, server, "test-tenant", "steward-deleted-cfg")
+
+	req := httptest.NewRequest(http.MethodDelete, "/api/v1/stewards/steward-deleted-cfg/config", nil)
+	req = withPrincipal(req, &Principal{ID: "admin", Assurance: session.AssuranceStrong, TenantID: "test-tenant", Permissions: []string{"steward:delete-config"}})
+	req = withVars(req, map[string]string{"id": "steward-deleted-cfg"})
+	rec := httptest.NewRecorder()
+	server.handleDeleteStewardConfig(rec, req)
+	require.Equal(t, http.StatusNoContent, rec.Code, rec.Body.String())
+
+	recs, err := commandStore.ListCommandRecords(context.Background(), &business.CommandFilter{StewardID: "steward-deleted-cfg"})
+	require.NoError(t, err)
+	require.Len(t, recs, 1, "the delete records one config delivery")
+	assert.Equal(t, string(controlplaneTypes.CommandSyncConfig), recs[0].Type)
+	assert.Equal(t, "admin", recs[0].IssuedBy)
+	assert.Equal(t, "test-tenant", recs[0].TenantID)
+
+	// A delete that finds nothing to delete delivers nothing.
+	req = httptest.NewRequest(http.MethodDelete, "/api/v1/stewards/steward-deleted-cfg/config", nil)
+	req = withPrincipal(req, &Principal{ID: "admin", Assurance: session.AssuranceStrong, TenantID: "test-tenant", Permissions: []string{"steward:delete-config"}})
+	req = withVars(req, map[string]string{"id": "steward-deleted-cfg"})
+	rec = httptest.NewRecorder()
+	server.handleDeleteStewardConfig(rec, req)
+	require.Equal(t, http.StatusNotFound, rec.Code)
+	recs, err = commandStore.ListCommandRecords(context.Background(), &business.CommandFilter{StewardID: "steward-deleted-cfg"})
+	require.NoError(t, err)
+	assert.Len(t, recs, 1)
 }
 
 func TestHandleDeleteStewardConfig(t *testing.T) {
@@ -5595,6 +5633,49 @@ func TestStewards_LauncherPlacementFromHeartbeat(t *testing.T) {
 	_, state, _, found := launcherPlacementOf(listStewardsAsRoot(t, server, ""), older)
 	require.True(t, found)
 	assert.Empty(t, state)
+}
+
+// TestStewards_StoredPlacementFailureShownSettled: a durable record that
+// holds a placement failure for declared version V beside a committed change
+// to V is shown by a node that never saw the steward (get and list read the
+// record) as "ok" without the error when the reported running launcher is V,
+// and as the failure when it is an older launcher (a reinstall with an older
+// launcher after the commit).
+func TestStewards_StoredPlacementFailureShownSettled(t *testing.T) {
+	_, _, st := versionTestServer(t)
+	ctx := ctxkeys.WithSystem(context.Background())
+	sum := strings.Repeat("ab", 32)
+	const reason = "the launcher guard could not be started"
+	for id, running := range map[string]string{"s-runs-v": "v1.4.0", "s-reinstalled": "v1.3.0"} {
+		require.NoError(t, st.RegisterSteward(ctx, &business.StewardRecord{
+			ID: id, TenantID: "test-tenant", Status: business.StewardStatusActive, RegisteredAt: time.Now().UTC(),
+		}))
+		require.NoError(t, st.SetLauncherIdentity(ctx, id, business.LauncherReport{
+			LauncherVersion: running, LauncherSHA256: sum,
+			LauncherChangeState: "committed", LauncherChangeVersion: "v1.4.0",
+			LauncherDeclaredVersion: "v1.4.0", LauncherPlacementState: "failed", LauncherPlacementError: reason,
+		}))
+	}
+
+	peer := setupTestServer(t)
+	peerSvc := service.NewControllerService(logging.NewNoopLogger())
+	peerSvc.SetStewardStore(st)
+	peer.controllerService = peerSvc
+	peer.SetStewardStore(st)
+	peer.fleetQuery = fleet.NewMemoryQuery(&controllerServiceAdapter{svc: peerSvc})
+
+	list := listStewardsAsRoot(t, peer, "")
+	for id, want := range map[string][2]string{"s-runs-v": {"ok", ""}, "s-reinstalled": {"failed", reason}} {
+		got := getStewardAsRoot(t, peer, id)
+		assert.Equal(t, want[0], got.LauncherPlacementState, id+" get")
+		assert.Equal(t, want[1], got.LauncherPlacementError, id+" get")
+		assert.Equal(t, "v1.4.0", got.LauncherDeclaredVersion, id+" get")
+		declared, state, text, found := launcherPlacementOf(list, id)
+		require.True(t, found, id+" list")
+		assert.Equal(t, "v1.4.0", declared, id+" list")
+		assert.Equal(t, want[0], state, id+" list")
+		assert.Equal(t, want[1], text, id+" list")
+	}
 }
 
 // TestApplyLauncherPlacement_OneSourcePerGroup verifies the placement group is

@@ -493,6 +493,22 @@ documents in the controller's config store, which the launcher rollout routes
 write; values in git-sourced documents, cluster-policies documents and role
 fragments are ignored.
 
+#### DELETE /api/v1/stewards/{id}/config
+
+Delete the steward's own configuration document.
+
+**Authentication:** Required  
+**Required permission:** `steward:delete-config`
+
+Answers `204` and, as a configuration update does, records a `sync_config`
+delivery for the steward and sends it; a steward that is not connected receives
+it when it reconnects. The steward then pulls its configuration again: it applies
+what its tenants still declare, and when no configuration is left at any level it
+stops enforcing the deleted document (it no longer applies it on convergence,
+stops its monitors and places no launcher it declared). Nothing already applied
+on the host is reverted. A steward with no document answers `404
+CONFIG_NOT_FOUND`; a document that declares a launcher is refused (see above).
+
 #### GET /api/v1/stewards/{id}/config/effective
 
 Get the effective (merged/inherited) configuration for a specific steward, resolving tenant hierarchy inheritance.
@@ -4608,7 +4624,7 @@ The POST bodies name exactly one level, `{"steward_id": "<id>"}` or `{"tenant_id
 
 `tenant_id` replaces `steward_id` for a tenant. With no declaration at that level, `version` is `""` and `allow_downgrade` and `declared` are `false`.
 
-- **Start** stores the version with `allow_launcher_downgrade: false`. **Rollback** stores the version with `allow_launcher_downgrade: true`; it requires a declaration at that level and a version strictly older (semantic version precedence) than the declared one, so it can never move a level forward without the start route's tap and gate. Neither changes `allow_downgrade`, `desired_version` or any other field at that level. **Halt** removes the version and the downgrade authorization; stewards keep the launcher they run. Halting a level with no declaration writes nothing.
+- **Start** stores the version with `allow_launcher_downgrade: false`. **Rollback** stores the version with `allow_launcher_downgrade: true`; it requires a declaration at that level and a version strictly older (semantic version precedence) than the declared one, so it can never move a level forward without the start route's tap and gate. Neither changes `allow_downgrade`, `desired_version` or any other field at that level. **Halt** removes the version and the downgrade authorization; the stewards under that level no longer place the removed version, now or when they reconnect, a change a steward already placed finishes or rolls back as usual, and stewards keep the launcher they run. Halting a level with no declaration writes nothing.
 - Start and rollback require a launcher of the version that is published and approved (the approval covering the SHA-256 recomputed from the stored bytes) for at least one supported platform and arch, where every steward the write reaches can fetch it: for a steward, in its tenant's blob namespace or in `default`; for a tenant, in `default`, or else in the blob namespace of the tenant and of every descendant tenant with a registered steward. The `403` `NOT_APPROVED` refusal names no tenant or namespace.
 - A write that changes the stored declaration is audited first, then delivered. A write on a steward records a `sync_config` delivery and triggers it before the response, as `PUT /api/v1/stewards/{id}/config` does. A write on a tenant does the same in the background, after the response, for every registered steward in that tenant or a descendant tenant, skipping stewards that are lost, deregistered, quarantined or tampered; an offline steward receives its config when it connects. A failed delivery never fails the write.
 - A write that changes nothing stored (declaring the version and downgrade setting a level already holds, or a halt with nothing declared) is a no-op: `200` with the current declaration, and no store, audit or delivery.
