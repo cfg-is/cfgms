@@ -50,6 +50,10 @@ const (
 	// content that was shared.
 	errCodeSharedVersionNotVerified = "SHARED_VERSION_NOT_VERIFIED"
 
+	// errCodePublicationNotVerified refuses to share a version, or to start a run of a
+	// version of the caller's own chain, whose Publication no longer verifies now.
+	errCodePublicationNotVerified = "WORKFLOW_PUBLICATION_NOT_VERIFIED"
+
 	// errCodeWorkflowNotShareable refuses to share, or to run through a share, a version
 	// that calls other workflows: the called workflow would resolve at the owner's latest
 	// version, not at a pinned one.
@@ -368,7 +372,7 @@ func (h *WorkflowHandler) publishedVersionToShare(ctx context.Context, w http.Re
 			"error", logging.SanitizeLogValue(err.Error()))
 		h.sendJSON(w, http.StatusConflict, map[string]interface{}{
 			"error": "the version's publication no longer verifies; publish it again",
-			"code":  "WORKFLOW_PUBLICATION_NOT_VERIFIED",
+			"code":  errCodePublicationNotVerified,
 		})
 		return nil, false
 	}

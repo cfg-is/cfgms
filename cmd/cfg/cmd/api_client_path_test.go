@@ -28,6 +28,7 @@ func TestCheckRequestPath(t *testing.T) {
 		{"/api/v1/x/v1.2.3", false},
 		{"/api/v1/x/a.b", false},
 		{"/api/v1/x/10.0.0.0%2F8", false},
+		{"/api/v1/x/y?v=..", false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.path, func(t *testing.T) {
