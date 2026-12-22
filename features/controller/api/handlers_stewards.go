@@ -911,9 +911,9 @@ func (s *Server) authorizeStewardReadTenant(w http.ResponseWriter, r *http.Reque
 
 // authorizeStewardScopeLenient resolves stewardID's owning tenant the same way
 // handleUpdateStewardConfig does — falling back to the caller's own tenant (never
-// denying outright) when the steward is not known anywhere, since config and
-// script-history endpoints keyed by steward ID can legitimately be queried before a
-// steward first connects — and authorizes it against the caller's ctxkeys.TenantScope
+// denying outright) when the steward is not known anywhere, since config endpoints
+// keyed by steward ID can legitimately be queried before a steward first
+// connects — and authorizes it against the caller's ctxkeys.TenantScope
 // (Issue #4335). Unlike authorizeStewardScope, this never 404s solely because the
 // steward is unknown: an unknown steward resolves to the caller's own tenant, which
 // is always self-authorized, leaving the downstream lookup to decide not-found on

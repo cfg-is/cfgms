@@ -190,10 +190,6 @@ var rootReadClassification = map[string]rootReadEntry{
 	"/api/v1/stewards/{id}/modules":                                  {rootReadCrossing, ""},
 	"/api/v1/stewards/{id}/pending-deliveries":                       {rootReadCrossing, ""},
 	"/api/v1/stewards/{id}/reboot-window":                            {rootReadCrossing, ""},
-	"/api/v1/stewards/{id}/scripts/executions":                       {rootReadCrossing, ""},
-	"/api/v1/stewards/{id}/scripts/executions/{execution_id}":        {rootReadCrossing, ""},
-	"/api/v1/stewards/{id}/scripts/metrics":                          {rootReadCrossing, ""},
-	"/api/v1/stewards/{id}/scripts/status":                           {rootReadCrossing, ""},
 	"/api/v1/stewards/{id}/tags":                                     {rootReadCrossing, ""},
 	"/api/v1/stewards/{id}/tamper/repair":                            {rootReadCrossing, ""}, // Issue #5726
 	"/api/v1/telemetry/ws/{id}":                                      {rootReadCrossing, ""},

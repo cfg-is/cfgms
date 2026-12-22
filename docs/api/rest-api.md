@@ -213,7 +213,7 @@ List registered stewards. The returned set depends on the session's tenant scope
 
 Use the `?q=` selector parameter to narrow further (e.g. `?q=root/msp-a/all` or `?q=hostname:web-01`). The selector grammar is defined in `features/controller/fleet/selector`.
 
-**Steward reads by ID need a crossing.** For a root session subject to the boundary, every `GET` under `/api/v1/stewards/{id}` — the steward, `/dna`, `/logs`, `/modules`, `/config`, `/config/effective`, `/connection`, `/scripts/executions`, `/scripts/executions/{execution_id}`, `/scripts/metrics`, `/scripts/status`, `/tags`, `/compliance`, `/compliance/report`, `/reboot-window` and `/pending-deliveries` — on a steward owned by a tenant below root returns the `401` tenant-crossing challenge (see [Tenant Scope](#tenant-scope)) instead of data, whether the steward is attached to this node or served from the durable record. With an active crossing on the owning MSP or on that client, the request succeeds as for any other caller. A steward unknown to the controller is `404` for every caller, and a tenant-scoped caller still receives `404` for a steward outside its subtree. The same rule applies to `GET /api/v1/compliance/summary`, `GET /api/v1/stewards/refresh/pending`, `POST /api/v1/fleet/resolve` and the live telemetry stream `GET /api/v1/telemetry/ws/{id}`: client-tenant rows are omitted from the lists, and the stream is refused with the challenge, until a crossing is active.
+**Steward reads by ID need a crossing.** For a root session subject to the boundary, every `GET` under `/api/v1/stewards/{id}` — the steward, `/dna`, `/logs`, `/modules`, `/config`, `/config/effective`, `/connection`, `/tags`, `/compliance`, `/compliance/report`, `/reboot-window` and `/pending-deliveries` — on a steward owned by a tenant below root returns the `401` tenant-crossing challenge (see [Tenant Scope](#tenant-scope)) instead of data, whether the steward is attached to this node or served from the durable record. With an active crossing on the owning MSP or on that client, the request succeeds as for any other caller. A steward unknown to the controller is `404` for every caller, and a tenant-scoped caller still receives `404` for a steward outside its subtree. The same rule applies to `GET /api/v1/compliance/summary`, `GET /api/v1/stewards/refresh/pending`, `POST /api/v1/fleet/resolve` and the live telemetry stream `GET /api/v1/telemetry/ws/{id}`: client-tenant rows are omitted from the lists, and the stream is refused with the challenge, until a crossing is active.
 
 By default, **operator-hidden** and **quarantined** stewards are excluded from the response. Use the visibility query parameters to re-include them.
 
@@ -626,55 +626,6 @@ What was run against a client tenant's endpoints, and with what output, is that 
 - A run that fanned out across tenants lists, in `GET /api/v1/runs/{run_id}/jobs`, only the per-target rows whose steward is in a tenant the caller can read. A row whose steward's tenant cannot be resolved is omitted.
 
 With an active crossing the same requests succeed as before. Tenant-scoped callers and unrestricted certificate administrators are unchanged.
-
-### Script Management
-
-Script execution endpoints let operators inspect and retry steward-side script runs.
-
-#### GET /api/v1/stewards/{id}/scripts/executions
-
-List script executions for a steward.
-
-**Authentication:** Required  
-**Required permission:** `steward:read-scripts`
-
-**Parameters:**
-
-- `id` (path): Steward ID
-
-#### GET /api/v1/stewards/{id}/scripts/executions/{execution_id}
-
-Get details of a specific script execution.
-
-**Authentication:** Required  
-**Required permission:** `steward:read-scripts`
-
-**Parameters:**
-
-- `id` (path): Steward ID
-- `execution_id` (path): Execution ID
-
-#### GET /api/v1/stewards/{id}/scripts/metrics
-
-Get script execution metrics for a steward (aggregated counts, success/failure rates).
-
-**Authentication:** Required  
-**Required permission:** `steward:read-scripts`
-
-**Parameters:**
-
-- `id` (path): Steward ID
-
-#### GET /api/v1/stewards/{id}/scripts/status
-
-Get the current script execution status for a steward.
-
-**Authentication:** Required  
-**Required permission:** `steward:read-scripts`
-
-**Parameters:**
-
-- `id` (path): Steward ID
 
 ### Script Publication
 
