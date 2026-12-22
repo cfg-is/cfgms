@@ -286,6 +286,7 @@ var workflowCodeSentences = map[string]string{
 	"START_CHECK_UNAVAILABLE":           "the controller could not check whether the workflow may start; nothing ran; try again shortly",
 	"APPROVAL_PENDING":                  "a run under an automation grant may start only a version approved for automation, and this version awaits an approval; nothing ran",
 	"CONTENT_NOT_APPROVED":              "a run under an automation grant may start only a version approved for automation, and this version is not; nothing ran",
+	"WORKFLOW_CALLS_OTHER_WORKFLOWS":    "a run of a trigger or an automation grant may start only a version that calls no other workflow, and this version calls one; nothing ran",
 	"OUTSIDE_GRANT_REACH":               "the run that asked acts under an automation grant, and the run tenant is unavailable or outside that grant's reach; nothing ran",
 	"RUN_ORIGIN_ENDED":                  "the run that asked acts under a trigger or automation grant that was revoked, ended or set up again; nothing ran",
 	"FANOUT_UNAVAILABLE":                "a caller of the root tenant cannot fan out; run the workflow in one tenant at a time with 'cfg workflow execute --tenant'",

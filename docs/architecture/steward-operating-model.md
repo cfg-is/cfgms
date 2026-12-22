@@ -1787,7 +1787,9 @@ keys:
 | `library_run_api_scope` | A library run with a non-empty `required_api_scope` |
 | `library_run_param` | A library run carrying a param outside its allowlist |
 | `library_run_shell` | An `execute_script` whose `shell` is `library-script-run` |
-| `envelope_ttl` | An inline script or library run whose expiry is more than five minutes ahead | The controller side of these tools is in the
+| `envelope_ttl` | An inline script or library run whose expiry is more than five minutes ahead |
+
+The controller side of these tools is in the
 [controller operating model](controller-operating-model.md#tampered-state-epic-5621).
 
 ### Repair
