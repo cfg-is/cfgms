@@ -41,15 +41,23 @@ Provides operational visibility into controller status including:
 - Active alerts and threshold breaches
 - Request traces for debugging
 
+The commands that call the controller use the same connection as the other cfg
+commands: the authenticator, the stored session or the admin bundle. --url (env:
+CFGMS_API_URL) is an optional override that names the controller. A named URL is
+used with the admin bundle, or with an authenticator bound to that same
+controller; the stored session is not used then. cfg controller metrics reads
+CFGMS_METRICS_URL before CFGMS_API_URL. The upgrade subcommands run on the
+controller host and do not use --url.
+
 Examples:
   # Check controller health status
-  cfg controller status --url=https://controller.example.com
+  cfg controller status
 
-  # View detailed metrics
-  cfg controller metrics --url=https://controller.example.com
+  # View detailed metrics from the private metrics listener
+  CFGMS_METRICS_URL=https://10.0.0.5:9443 cfg controller metrics
 
-  # Export metrics in JSON format
-  cfg controller metrics --url=https://controller.example.com --format=json`,
+  # Optional override: name the controller (authenticates with the admin bundle)
+  cfg controller status --url=https://controller.example.com`,
 }
 
 // controllerStatusCmd represents the controller status command
@@ -64,10 +72,13 @@ var controllerStatusCmd = &cobra.Command{
 
 Examples:
   # Check controller status
-  cfg controller status --url=https://controller.example.com
+  cfg controller status
 
   # With an admin mTLS bundle
-  cfg controller status --url=https://controller.example.com --bundle=/path/to/admin.bundle.yaml`,
+  cfg controller status --bundle=/path/to/admin.bundle.yaml
+
+  # Optional override: name the controller (authenticates with the admin bundle)
+  cfg controller status --url=https://controller.example.com`,
 	RunE: runControllerStatus,
 }
 
@@ -84,7 +95,11 @@ var controllerMetricsCmd = &cobra.Command{
 Metrics are served only on the controller's private metrics listener
 (metrics_listen_addr in the controller config), never on the public API
 listener. Point --url, or CFGMS_METRICS_URL, at that listener's address. It
-is reachable only from the controller host or its private network.
+is reachable only from the controller host or its private network, and is
+reached with the admin bundle: the stored session is not used with a named URL,
+and an authenticator is bound to the public controller URL. With neither set,
+the command uses the normal connection (CFGMS_API_URL, the authenticator, the
+stored session or the bundle).
 
 Output formats: text (default), json
 
@@ -160,7 +175,7 @@ then transitions to the 'draining' state. Run decommission after
 drain completes to remove the node from the cluster.
 
 Examples:
-  cfg controller cluster drain node-1 --url=https://controller.example.com`,
+  cfg controller cluster drain node-1`,
 	Args: cobra.ExactArgs(1),
 	RunE: runClusterDrain,
 }
@@ -175,19 +190,20 @@ The node must be in 'draining' state before it can be decommissioned.
 Returns an error (HTTP 409) if the node is not in 'draining' state.
 
 Examples:
-  cfg controller cluster decommission node-1 --url=https://controller.example.com`,
+  cfg controller cluster decommission node-1`,
 	Args: cobra.ExactArgs(1),
 	RunE: runClusterDecommission,
 }
 
 func init() {
 	// Controller command flags
-	controllerCmd.PersistentFlags().StringVar(&healthURL, "url", "", "Controller API URL (required)")
+	// --url is an optional override: with no value, getControllerClient resolves the
+	// controller like the other cfg commands (CFGMS_API_URL, authenticator, stored
+	// session, bundle), and metrics reads CFGMS_METRICS_URL first.
+	controllerCmd.PersistentFlags().StringVar(&healthURL, "url", "", "Controller API URL (env: CFGMS_API_URL)")
 	controllerCmd.PersistentFlags().StringVar(&healthFormat, "format", "text", "Output format (text, json)")
 	controllerCmd.PersistentFlags().BoolVar(&controllerTLSInsecure, "tls-insecure", false, "Skip TLS verification (development only, env: CFGMS_TLS_INSECURE)")
 	controllerCmd.PersistentFlags().StringVar(&controllerServerName, "server-name", "", "Override TLS server name for certificate verification")
-
-	_ = controllerCmd.MarkPersistentFlagRequired("url")
 
 	// signing-cert rotate flags
 	signingCertRotateCmd.Flags().IntVar(&signingCertOverlapDays, "overlap-days", 30,
