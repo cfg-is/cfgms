@@ -141,10 +141,12 @@ func NewExecutionQueue(
 
 // QueueExecution queues a script execution for a device.
 // Dedup: same ScriptRef + deviceID + parameters (+ kind and action) → returns
-// ErrDuplicateExecution so callers can handle cleanup (e.g. cancelling orphaned
-// monitor entries). A pinned execution's key also covers the pin's owner tenant,
-// version and approval hash, so runs pinned to different versions or content are
-// separate executions.
+// ErrDuplicateExecution and queues nothing. An inline command's key also covers
+// its shell and text, so only an identical command is a duplicate; a pinned
+// execution's key also covers the pin's owner tenant, version and approval hash
+// (dedupKey). The caller ends the duplicate's job: an inline command run and a
+// library script step record it cancelled with result code "deduplicated"; a
+// steward action run leaves it as it is.
 //
 // A library script (one naming a ScriptRef or ScriptID) is refused with
 // ErrLibraryScriptNeedsStep unless it is the retry copy of an entry the queue

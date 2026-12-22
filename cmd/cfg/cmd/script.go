@@ -101,7 +101,7 @@ script content and no administrator fields.
 
 Examples:
   cfg script show backup-all --url=https://controller.example.com --bundle=/path/to/admin.bundle.yaml`,
-	Args: cobra.ExactArgs(1),
+	Args: scriptIDArgs,
 	RunE: runScriptShow,
 }
 
@@ -119,7 +119,7 @@ do through the API is its permission list: see "cfg script permissions".
 Examples:
   cfg script set-privilege backup-all --param-binding os_version=OS.Version \
     --url=https://controller.example.com --bundle=/path/to/admin.bundle.yaml`,
-	Args: cobra.ExactArgs(1),
+	Args: scriptIDArgs,
 	RunE: runScriptSetPrivilege,
 }
 

@@ -27,6 +27,66 @@ const launcherAuthenticatedRoute = "/api/v1/public/launchers-authenticated"
 // restart would start a new one.
 var ErrNotLauncherManaged = errors.New("launcher placement: steward is not launcher-managed")
 
+// errLauncherDeclarationChanged is returned by PlaceLauncher when the launcher
+// declaration it places was replaced or removed (a halt, a removed
+// configuration) during the download: nothing is placed and it is not a
+// placement failure.
+var errLauncherDeclarationChanged = errors.New("launcher placement: the launcher declaration changed during the download; nothing placed")
+
+// launcherReportedError is a launcher placement error whose text can carry
+// detail the steward must not report to the controller in its heartbeat: a
+// download error can carry the request URL or a response header value (a
+// Location the HTTP client could not follow), a signature error the
+// X-CFGMS-Publisher value, a download-setup error the configured controller
+// base URL. Error returns the full text for the steward's own log; reason is
+// the fixed phrase the heartbeat reports instead (launcherPlacementReason).
+type launcherReportedError struct {
+	reason string
+	err    error
+}
+
+func (e *launcherReportedError) Error() string { return e.err.Error() }
+
+func (e *launcherReportedError) Unwrap() error { return e.err }
+
+// Fixed reasons reported for launcher download and signature failures.
+const (
+	launcherReasonFetchNotConfigured = "the controller download address is not configured on this steward"
+	launcherReasonFetchSetup         = "the launcher download cannot be prepared on this steward"
+	launcherReasonDownloadFailed     = "the launcher download from the controller failed"
+	launcherReasonSignature          = "the publisher signature of the downloaded launcher did not verify"
+	launcherReasonNoExecutable       = "the steward executable cannot be located"
+)
+
+// launcherPlaceStepError marks an error launcherupdate.Place returned, so the
+// reported reason can tell a placement step that failed from an error before
+// it (launcherPlacementReason).
+type launcherPlaceStepError struct{ err error }
+
+func (e *launcherPlaceStepError) Error() string { return e.err.Error() }
+
+func (e *launcherPlaceStepError) Unwrap() error { return e.err }
+
+// launcherPrepareError wraps a prepareSelfFetch error with its reported reason.
+func launcherPrepareError(err error) error {
+	reason := launcherReasonFetchSetup
+	if errors.Is(err, errSelfFetchNotConfigured) {
+		reason = launcherReasonFetchNotConfigured
+	}
+	return &launcherReportedError{reason: reason, err: err}
+}
+
+// launcherDownloadError wraps a download error with its reported reason: the
+// HTTP status the controller answered, or a fixed phrase.
+func launcherDownloadError(err error) error {
+	reason := launcherReasonDownloadFailed
+	var statusErr *upgradeHTTPStatusError
+	if errors.As(err, &statusErr) {
+		reason = fmt.Sprintf("the controller answered HTTP %d to the launcher download", statusErr.code)
+	}
+	return &launcherReportedError{reason: reason, err: err}
+}
+
 // PlaceLauncher downloads launcherVersion for this steward's own platform and
 // arch from the steward-authenticated route, verifies the publisher signature
 // with the publisher key built into the steward over the digest it computed and
@@ -45,7 +105,7 @@ func (c *TransportClient) PlaceLauncher(ctx context.Context, launcherVersion str
 	}
 	exe, err := stewardExecutable()
 	if err != nil {
-		return fmt.Errorf("launcher placement: %w", err)
+		return fmt.Errorf("launcher placement: %w", &launcherReportedError{reason: launcherReasonNoExecutable, err: err})
 	}
 
 	c.launcherPlaceMu.Lock()
@@ -61,7 +121,7 @@ func (c *TransportClient) PlaceLauncher(ctx context.Context, launcherVersion str
 	// systemd).
 	paths, spawner := c.launcherUpdateMechanism()
 	if err := spawner.Preflight(exe); err != nil {
-		return fmt.Errorf("launcher placement: no launcher guard can run: %w", err)
+		return fmt.Errorf("launcher placement: %w: %w", launcherupdate.ErrNoGuardCanRun, err)
 	}
 
 	src, sha, err := c.fetchVerifiedLauncher(ctx, launcherVersion)
@@ -82,10 +142,15 @@ func (c *TransportClient) PlaceLauncher(ctx context.Context, launcherVersion str
 
 // placeVerifiedLauncher hands a downloaded and verified launcher to
 // launcherupdate.Place. It checks again, right before Place, that no
-// steward-binary upgrade started during the download.
+// steward-binary upgrade started during the download and that req.Version is
+// still the declared launcher version (errLauncherDeclarationChanged). The
+// caller holds launcherPlaceMu.
 func (c *TransportClient) placeVerifiedLauncher(ctx context.Context, paths launcherupdate.Paths, spawner launcherupdate.GuardSpawner, req launcherupdate.PlaceRequest) error {
 	if c.stewardBinaryUpgradeBusy() {
 		return errStewardBinaryUpgradeInProgress
+	}
+	if !c.launcherConverge.stillDeclared(req.Version) {
+		return errLauncherDeclarationChanged
 	}
 	err := launcherupdate.Place(ctx, paths, req, spawner, time.Now)
 	if errors.Is(err, launcherupdate.ErrAlreadyCurrent) {
@@ -94,7 +159,7 @@ func (c *TransportClient) placeVerifiedLauncher(ctx context.Context, paths launc
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("launcher placement: %w", err)
+		return fmt.Errorf("launcher placement: %w", &launcherPlaceStepError{err: err})
 	}
 	c.logLauncherPlaced(req)
 	return nil
@@ -107,20 +172,23 @@ func (c *TransportClient) placeVerifiedLauncher(ctx context.Context, paths launc
 func (c *TransportClient) fetchVerifiedLauncher(ctx context.Context, launcherVersion string) (path, sha string, err error) {
 	target, err := c.prepareSelfFetch()
 	if err != nil {
-		return "", "", err
+		return "", "", launcherPrepareError(err)
 	}
 	res, found, err := c.fetchSelfBinaryFromRoute(ctx, launcherAuthenticatedRoute, target.base, target.tenants,
 		launcherVersion, target.platform, target.arch, target.tmpPath)
 	if err != nil {
-		return "", "", err
+		return "", "", launcherDownloadError(err)
 	}
 	if !found {
 		_ = os.Remove(target.tmpPath)
-		return "", "", fmt.Errorf("launcher %s not found for %s/%s under any tenant", launcherVersion, target.platform, target.arch)
+		// Every part is a validated version or the steward's own platform and
+		// arch, so the text is also the reported reason.
+		notFound := fmt.Sprintf("launcher %s not found for %s/%s under any tenant", launcherVersion, target.platform, target.arch)
+		return "", "", &launcherReportedError{reason: notFound, err: errors.New(notFound)}
 	}
 	if err := c.verifyLauncherSignature(res, launcherVersion, target.platform, target.arch); err != nil {
 		_ = os.Remove(target.tmpPath)
-		return "", "", fmt.Errorf("launcher signature: %w", err)
+		return "", "", &launcherReportedError{reason: launcherReasonSignature, err: fmt.Errorf("launcher signature: %w", err)}
 	}
 	return target.tmpPath, res.sha, nil
 }

@@ -358,19 +358,16 @@ func appendPeerStewards(stewardList []StewardInfo, durable map[string]*business.
 		if visibility.excludes(string(rec.Status), string(rec.Status), rec.Hidden) {
 			continue
 		}
-		stewardList = append(stewardList, StewardInfo{
-			ID:              rec.ID,
-			TenantID:        rec.TenantID,
-			Version:         rec.Version,
-			Status:          string(rec.Status),
-			LastSeen:        rec.LastSeen,
-			Hidden:          rec.Hidden,
-			LauncherVersion: rec.LauncherVersion,
-			LauncherSHA256:  rec.LauncherSHA256,
-
-			LauncherChangeState:   rec.LauncherChangeState,
-			LauncherChangeVersion: rec.LauncherChangeVersion,
-		})
+		info := StewardInfo{
+			ID:       rec.ID,
+			TenantID: rec.TenantID,
+			Version:  rec.Version,
+			Status:   string(rec.Status),
+			LastSeen: rec.LastSeen,
+			Hidden:   rec.Hidden,
+		}
+		setLauncherView(&info, business.LauncherReportOf(rec))
+		stewardList = append(stewardList, info)
 	}
 	return stewardList
 }
@@ -429,6 +426,10 @@ func localStewardInfo(steward *service.StewardInfo, status string) StewardInfo {
 
 		LauncherChangeState:   steward.LauncherChangeState,
 		LauncherChangeVersion: steward.LauncherChangeVersion,
+
+		LauncherDeclaredVersion: steward.LauncherDeclaredVersion,
+		LauncherPlacementState:  steward.LauncherPlacementState,
+		LauncherPlacementError:  steward.LauncherPlacementError,
 	}
 	if steward.ClockOffsetKnown {
 		ms := steward.ClockOffset.Milliseconds()
@@ -437,8 +438,10 @@ func localStewardInfo(steward *service.StewardInfo, status string) StewardInfo {
 	if steward.DNA == nil {
 		return info
 	}
-	attrs := filteredDNAAttrs(service.FlattenDNAFragments(steward.DNA.Fragments))
-	applyLauncherIdentity(&info, attrs)
+	// The steward.launcher.* attributes come from the validated registry
+	// values, never from a fragment the steward published.
+	attrs := service.SetLauncherAttributes(filteredDNAAttrs(service.FlattenDNAFragments(steward.DNA.Fragments)),
+		service.LauncherReportOfInfo(steward))
 	if steward.TenantID != "" {
 		merged := make(map[string]string, len(attrs)+1)
 		for k, v := range attrs {
@@ -456,10 +459,13 @@ func localStewardInfo(steward *service.StewardInfo, status string) StewardInfo {
 	return info
 }
 
-// applyLauncherIdentity copies the launcher identity and change status attributes onto the API
-// view. The fleet index carries them (service.FleetDNAAttributes, fed by the
-// heartbeat); a value an attribute map does not carry leaves the view's
-// value, taken from the registry entry or the durable record, in place.
+// applyLauncherIdentity copies the launcher identity, change status and
+// placement status attributes onto the API view. The fleet index carries them
+// (service.FleetDNAAttributes, fed by the heartbeat); a value an attribute map
+// does not carry leaves the view's value, taken from the registry entry or the
+// durable record, in place. The change pair and the placement group are each
+// taken as a whole from the attributes when they carry its state, never mixed
+// per field with another source.
 func applyLauncherIdentity(info *StewardInfo, attrs map[string]string) {
 	if v := attrs[service.FleetLauncherVersionAttr]; v != "" {
 		info.LauncherVersion = v
@@ -471,12 +477,52 @@ func applyLauncherIdentity(info *StewardInfo, attrs map[string]string) {
 		info.LauncherChangeState = st
 		info.LauncherChangeVersion = attrs[service.FleetLauncherChangeVersionAttr]
 	}
+	if st := attrs[service.FleetLauncherPlacementStateAttr]; st != "" {
+		info.LauncherPlacementState = st
+		info.LauncherDeclaredVersion = attrs[service.FleetLauncherDeclaredVersionAttr]
+		info.LauncherPlacementError = attrs[service.FleetLauncherPlacementErrorAttr]
+	}
+}
+
+// launcherReportOfView returns the launcher values on an API view.
+func launcherReportOfView(info *StewardInfo) business.LauncherReport {
+	return business.LauncherReport{
+		LauncherVersion: info.LauncherVersion, LauncherSHA256: info.LauncherSHA256,
+		LauncherChangeState: info.LauncherChangeState, LauncherChangeVersion: info.LauncherChangeVersion,
+		LauncherDeclaredVersion: info.LauncherDeclaredVersion,
+		LauncherPlacementState:  info.LauncherPlacementState, LauncherPlacementError: info.LauncherPlacementError,
+	}
+}
+
+// setLauncherView sets the launcher values of the API view from r, a stored
+// launcher report, as they are shown (service.SettledLauncherReport).
+func setLauncherView(info *StewardInfo, r business.LauncherReport) {
+	r = service.SettledLauncherReport(r)
+	info.LauncherVersion, info.LauncherSHA256 = r.LauncherVersion, r.LauncherSHA256
+	info.LauncherChangeState, info.LauncherChangeVersion = r.LauncherChangeState, r.LauncherChangeVersion
+	info.LauncherDeclaredVersion = r.LauncherDeclaredVersion
+	info.LauncherPlacementState, info.LauncherPlacementError = r.LauncherPlacementState, r.LauncherPlacementError
+}
+
+// validatedLauncherReport returns the launcher values the controller validated
+// from stewardID's heartbeats: the registry entry's, with each group it has
+// none of taken from the durable record (applyDurableRecord), or the durable
+// record's alone when this node has no registry entry.
+func (s *Server) validatedLauncherReport(ctx context.Context, stewardID string) business.LauncherReport {
+	var view StewardInfo
+	if info, ok := s.controllerService.GetStewardInfo(stewardID); ok {
+		setLauncherView(&view, service.LauncherReportOfInfo(info))
+	}
+	applyDurableRecord(&view, s.durableStewardRecord(ctx, stewardID))
+	return launcherReportOfView(&view)
 }
 
 // applyDurableRecord copies the facts only the durable record carries (key
 // protection and health reasons) onto the API view, and its launcher identity
-// when the view has none and its launcher change status when the view has no
-// change state (a registry entry that has had no heartbeat with one on this node). A nil record leaves it unchanged.
+// when the view has none, its launcher change status when the view has no
+// change state and its placement status when the view has no placement state
+// (a registry entry that has had no heartbeat with one on this node). A nil
+// record leaves it unchanged.
 func applyDurableRecord(info *StewardInfo, rec *business.StewardRecord) {
 	if rec == nil {
 		return
@@ -493,6 +539,14 @@ func applyDurableRecord(info *StewardInfo, rec *business.StewardRecord) {
 	if info.LauncherChangeState == "" {
 		info.LauncherChangeState, info.LauncherChangeVersion = rec.LauncherChangeState, rec.LauncherChangeVersion
 	}
+	// So is the placement status: the group comes from one source, keyed on
+	// its state.
+	if info.LauncherPlacementState == "" {
+		info.LauncherDeclaredVersion = rec.LauncherDeclaredVersion
+		info.LauncherPlacementState, info.LauncherPlacementError = rec.LauncherPlacementState, rec.LauncherPlacementError
+	}
+	// The merged groups can come from both sources; they are shown settled.
+	setLauncherView(info, launcherReportOfView(info))
 }
 
 // attachStewardTags populates Tags (and, from the durable store, health
@@ -629,6 +683,10 @@ func (s *Server) handleGetSteward(w http.ResponseWriter, r *http.Request) {
 
 		LauncherChangeState:   stewardInfo.LauncherChangeState,
 		LauncherChangeVersion: stewardInfo.LauncherChangeVersion,
+
+		LauncherDeclaredVersion: stewardInfo.LauncherDeclaredVersion,
+		LauncherPlacementState:  stewardInfo.LauncherPlacementState,
+		LauncherPlacementError:  stewardInfo.LauncherPlacementError,
 	}
 	if stewardInfo.ClockOffsetKnown {
 		ms := stewardInfo.ClockOffset.Milliseconds()
@@ -646,8 +704,11 @@ func (s *Server) handleGetSteward(w http.ResponseWriter, r *http.Request) {
 	if stewardInfo.DNA != nil {
 		apiStewardInfo.DNA = DNAFromProto(stewardInfo.DNA)
 		if apiStewardInfo.DNA != nil {
-			attrs := filteredDNAAttrs(apiStewardInfo.DNA.Attributes)
-			applyLauncherIdentity(&apiStewardInfo, attrs)
+			// The steward.launcher.* attributes are the validated values the
+			// view already carries (registry entry, else durable record), never
+			// a fragment the steward published.
+			attrs := service.SetLauncherAttributes(filteredDNAAttrs(apiStewardInfo.DNA.Attributes),
+				launcherReportOfView(&apiStewardInfo))
 			if stewardInfo.TenantID != "" {
 				attrs["tenant"] = stewardInfo.TenantID
 			}
@@ -747,6 +808,10 @@ func (s *Server) handleGetStewardDNA(w http.ResponseWriter, r *http.Request) {
 		s.writeErrorResponse(w, http.StatusNotFound, "DNA not found for steward", "DNA_NOT_FOUND")
 		return
 	}
+	// The fragments carry no validated launcher values; the controller's own
+	// (from the heartbeat) are authoritative for every steward.launcher.*
+	// attribute, also for the ?attribute= lookup below.
+	dnaInfo.Attributes = service.SetLauncherAttributes(dnaInfo.Attributes, s.validatedLauncherReport(r.Context(), stewardID))
 
 	// Handle optional ?attribute=<key> filter.
 	attrKey := r.URL.Query().Get("attribute")
@@ -1349,7 +1414,8 @@ func (s *Server) handleStewardAuthRefresh(w http.ResponseWriter, r *http.Request
 	s.respondJSON(w, http.StatusOK, map[string]string{"steward_id": id, "status": "refresh_requested"})
 }
 
-// handleDeleteStewardConfig handles DELETE /api/v1/stewards/{id}/config
+// handleDeleteStewardConfig handles DELETE /api/v1/stewards/{id}/config. After the
+// delete it records and attempts a sync_config delivery, as a config update does.
 func (s *Server) handleDeleteStewardConfig(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	stewardID := vars["id"]
@@ -1358,6 +1424,13 @@ func (s *Server) handleDeleteStewardConfig(w http.ResponseWriter, r *http.Reques
 
 	if !identifierRegex.MatchString(stewardID) {
 		s.writeErrorResponse(w, http.StatusBadRequest, "Invalid steward ID format", "INVALID_STEWARD_ID")
+		return
+	}
+
+	// The delivery record names the caller as its issuer, so a request with no
+	// acting principal is refused before anything is deleted.
+	principal, ok := s.requireActingPrincipal(w, r)
+	if !ok {
 		return
 	}
 
@@ -1384,6 +1457,10 @@ func (s *Server) handleDeleteStewardConfig(w http.ResponseWriter, r *http.Reques
 	}
 
 	s.logger.Info("Configuration deleted", "steward_id", stewardIDForLog)
+	// The steward pulls its config again, as after a config update: with its last
+	// document gone the controller answers "no configuration" and the steward stops
+	// enforcing the deleted one.
+	s.recordConfigUpdateDelivery(r, principal, stewardID, tenantID, stewardIDForLog, map[string]any{})
 	w.WriteHeader(http.StatusNoContent)
 }
 

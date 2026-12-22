@@ -12,7 +12,7 @@ import type { ReactNode } from 'react'
 import { TenantScopeProvider } from '../shell/TenantScopeContext.tsx'
 import { contractCall, contractResponse } from '../installer/launcherApiContract.ts'
 import { COLUMNS } from './columns.ts'
-import { useStewards } from './useStewards.ts'
+import { parseStewardPage, useStewards } from './useStewards.ts'
 
 const fetchMock = vi.fn<typeof fetch>()
 
@@ -57,5 +57,30 @@ describe('useStewards launcher fields', () => {
     if (steward === undefined) return
     expect(COLUMNS.find((c) => c.key === 'launcher')?.value(steward)).toBe('v1.4.0')
     expect(COLUMNS.find((c) => c.key === 'launcher_change')?.value(steward)).toBe('rolled back (v1.6.0)')
+  })
+})
+
+describe('parseStewardPage launcher placement fields', () => {
+  const parse = (fields: Record<string, unknown>) =>
+    parseStewardPage({ stewards: [{ id: 'stw-1', ...fields }], total: 1, limit: 50, offset: 0 })
+      .stewards[0]
+
+  it('parses the declared version, placement state and error', () => {
+    const fields = {
+      launcher_declared_version: 'v1.4.0',
+      launcher_placement_state: 'failed',
+      launcher_placement_error: 'disk full',
+    }
+    expect(parse(fields)).toEqual({ id: 'stw-1', ...fields })
+  })
+
+  it('ignores non-string values', () => {
+    expect(
+      parse({
+        launcher_declared_version: 14,
+        launcher_placement_state: true,
+        launcher_placement_error: { reason: 'x' },
+      }),
+    ).toEqual({ id: 'stw-1' })
   })
 })

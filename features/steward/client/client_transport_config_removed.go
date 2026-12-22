@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 CFGMS Contributors
+// A config sync that finds no configuration assigned to the steward, and the
+// serialization of config applications.
+package client
+
+import (
+	"fmt"
+	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/cfgis/cfgms/pkg/logging"
+)
+
+// defaultConvergeInterval is the interval of the scheduled convergence loop of
+// a steward that has no controller-delivered converge_interval.
+const defaultConvergeInterval = 30 * time.Minute
+
+// Log messages of a config sync answered with codes.NotFound: Info for a
+// steward that had no configuration in force, Warn for the removal of the one
+// that was in force.
+const (
+	logNoConfigurationAssigned = "No configuration assigned to this steward yet"
+	logConfigurationRemoved    = "Configuration removed by the controller; the last applied configuration is no longer enforced"
+)
+
+// logRefetchRemovedConfig is the Info message of a convergence tick that pulls
+// the configuration again after the controller removed the one in force.
+const logRefetchRemovedConfig = "No configuration in force since the controller removed it; pulling the configuration again"
+
+// logStaleConfigFetch is the Debug message of a config fetch whose result is
+// discarded because the result of a later fetch was applied first.
+const logStaleConfigFetch = "Config sync result discarded: the result of a later config sync was applied first"
+
+// lockConfigApply takes configApplyMu. It does not take a context: a config
+// application waits for the one in progress however long it runs, as the
+// apply itself runs without the command's deadline.
+func (c *TransportClient) lockConfigApply() {
+	if c.configApplyMu.TryLock() {
+		return
+	}
+	if hook := c.configApplyWaitHook; hook != nil {
+		hook()
+	}
+	c.configApplyMu.Lock()
+}
+
+// staleConfigFetch reports whether the result of fetch seq is stale: a fetch
+// that started after it had its result applied first. A stale result is
+// logged at Debug level; otherwise seq becomes the last applied fetch. The
+// caller holds configApplyMu.
+func (c *TransportClient) staleConfigFetch(seq uint64, commandID, version string) bool {
+	if seq < c.configAppliedSeq {
+		c.logger.Debug(logStaleConfigFetch,
+			"command_id", logging.SanitizeLogValue(commandID),
+			"version", logging.SanitizeLogValue(version))
+		return true
+	}
+	c.configAppliedSeq = seq
+	return false
+}
+
+// handleConfigRetrievalError handles a failed GetConfiguration of config
+// fetch seq.
+//
+// The controller answers codes.NotFound only for a known steward that has no
+// configuration at any level (features/controller/transport configStatusCode):
+// none was assigned yet, or the last document was deleted or the last
+// declaration halted. That is a normal state, not a fault: the steward drops
+// the configuration it had in force (dropAppliedConfiguration) and the sync
+// succeeds. Every other failure (an unknown steward, a cross-tenant refusal, a
+// controller fault, a transport error, a missing session, a signature failure)
+// keeps the configuration in force and fails the sync.
+func (c *TransportClient) handleConfigRetrievalError(commandID string, seq uint64, err error) error {
+	if status.Code(err) != codes.NotFound {
+		c.logger.Error("Failed to retrieve configuration",
+			"command_id", logging.SanitizeLogValue(commandID),
+			"error", logging.SanitizeLogValue(err.Error()))
+		return fmt.Errorf("config retrieval failed: %w", err)
+	}
+	c.lockConfigApply()
+	defer c.configApplyMu.Unlock()
+	if c.staleConfigFetch(seq, commandID, "") {
+		return nil
+	}
+	if c.dropAppliedConfiguration() {
+		c.logger.Warn(logConfigurationRemoved, "command_id", logging.SanitizeLogValue(commandID))
+		return nil
+	}
+	c.logger.Info(logNoConfigurationAssigned, "command_id", logging.SanitizeLogValue(commandID))
+	return nil
+}
+
+// dropAppliedConfiguration puts the steward in the in-force state of one that
+// never received a controller config and reports whether a config was in force:
+//
+//   - the last applied config is cleared, so no convergence tick applies it
+//     again and its desired steward version is no longer converged; a tick
+//     pulls the configuration again instead (configRemoved);
+//   - the launcher declaration is observed as empty through the config-apply
+//     path, so a placement waiting for the steward to settle, or one whose
+//     download is in progress, does not act and the heartbeat reports the
+//     placement state "none";
+//   - the convergence interval and the steward binary downgrade authorization
+//     return to the values the steward started with (the default interval and
+//     the steward.cfg allow_downgrade);
+//   - the executor stops the monitors the config started and drops the module
+//     DNA of its resources, its drift modes and its module installer
+//     (execution.Executor.ForgetConfiguration).
+//
+// Nothing already applied on the host is reverted. The caller holds
+// configApplyMu, so no config apply or convergence tick runs meanwhile.
+func (c *TransportClient) dropAppliedConfiguration() bool {
+	c.lastConfigMu.Lock()
+	hadConfig := len(c.lastConfigYAML) != 0
+	c.lastConfigYAML, c.lastConfigVersion = nil, ""
+	c.lastConfigMu.Unlock()
+	c.configRemoved = c.configRemoved || hadConfig
+	c.startLauncherConvergence("", false)
+
+	c.setConvergeInterval(defaultConvergeInterval)
+	c.mu.Lock()
+	c.upgradeAllowDowngrade = c.localUpgradeAllowDowngrade
+	executor := c.configExecutor
+	c.mu.Unlock()
+	if executor != nil {
+		executor.ForgetConfiguration()
+	}
+	return hadConfig
+}

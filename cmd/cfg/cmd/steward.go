@@ -214,7 +214,11 @@ run started and that following it needs workflow:read.
 the array has one entry whose key is the --target selector as given.
 'cfg script list' lists the library for picking with workflow:execute or script:admin.
 
-Exits immediately (async) by default. Use --wait to block until completion.
+Exits immediately (async) by default. Use --wait to block until completion;
+with --wait (and without --json, which prints the run ID and returns at once) the
+exit status is 0 only when the run ends completed with every job completed, and
+non-zero otherwise (a failed or cancelled run, or a job that did not complete),
+after the status lines are printed.
 
 Examples:
   # Exact hostname target (bare token, no quotes needed)
@@ -252,6 +256,12 @@ signing key at any point.
 Requires an active session or admin bundle for the API connection (--bundle or
 CFGMS_ADMIN_BUNDLE), and a payload-signing credential for the signature — run
 'cfg credential request-signing-cert' first if none exists.
+
+Prints the run ID and exits by default. With --wait (unless --json is given with
+--target, which prints the run ID and returns at once) it blocks until the run
+ends; the exit status is then 0 only when the run ends completed with every
+job completed, and non-zero otherwise (a failed or cancelled run, or a job that
+did not complete), after the status lines are printed.
 
 Examples:
   # Inline command to a single host by bare hostname
@@ -296,8 +306,19 @@ credential: the controller issues the envelope to sign, and the software
 authenticator named by --authenticator signs it. The command runs under the
 steward's default execution context. See docs/administration/steward-management.md.
 
-Output is capped at 64 KB per steward in the CLI display. If the output for a
-steward exceeds the cap a truncation warning is printed to stderr.
+Each steward's block shows its exit code and output. A job that did not run
+shows "Result:" with the same text as 'cfg steward run-result' in place of an exit
+code. A job's stderr is printed to cfg's stderr under "=== <steward> stderr ===",
+with control characters other than newline, carriage return and tab replaced by
+'?'. Output and stderr are each capped at 64 KB per steward in the CLI display;
+past the cap a truncation warning is printed to stderr. --json carries exit_code,
+output, stderr, status, result_code and result_detail per steward, unaltered.
+
+Exit status: 0 only when every matched steward's job completed and the run ended
+completed. Otherwise, after every block (or the whole JSON) is printed, cfg exits
+non-zero: a job that failed, was cancelled or refused, a steward with no job
+record, or a run that did not end completed. The command's own exit code on the
+steward is shown, not passed through.
 
 Examples:
   # Exact hostname (bare token) — single-host, no confirmation prompt
@@ -980,7 +1001,10 @@ var stewardStatusCmd = &cobra.Command{
 Prints labelled fields including id, status, last_seen, version, launcher
 (the supervising launcher version, or its hash when the launcher is too old to
 report a version), launcher change (pending, committed or rolled back, with the
-target version, when the steward reported one), hostname, OS,
+target version, when the steward reported one), launcher target (the launcher
+version declared to the steward, when it reported one) and launcher error (why
+placing the declared launcher failed, when the steward reported a failure),
+hostname, OS,
 connection state, health reasons (component, code and message of each), and
 other available metadata. With --json, emits a
 keyed-by-steward JSON array (one entry per matched steward).
@@ -1218,14 +1242,21 @@ type stewardStatusInfo struct {
 	LauncherSHA256  string `json:"launcher_sha256,omitempty"`
 	// LauncherChangeState and LauncherChangeVersion are the state and target
 	// version of the steward's most recent launcher change.
-	LauncherChangeState   string            `json:"launcher_change_state,omitempty"`
-	LauncherChangeVersion string            `json:"launcher_change_version,omitempty"`
-	ConnectionState       string            `json:"connection_state"`
-	ActiveSessions        int               `json:"active_sessions"`
-	TenantID              string            `json:"tenant_id,omitempty"`
-	Group                 string            `json:"group,omitempty"`
-	Metrics               map[string]string `json:"metrics,omitempty"`
-	ClockOffsetMs         *int64            `json:"clock_offset_ms,omitempty"`
+	LauncherChangeState   string `json:"launcher_change_state,omitempty"`
+	LauncherChangeVersion string `json:"launcher_change_version,omitempty"`
+	// LauncherDeclaredVersion is the launcher version declared in the last
+	// config the steward applied; LauncherPlacementState ("none", "ok" or
+	// "failed") and LauncherPlacementError report whether placing it failed and
+	// why.
+	LauncherDeclaredVersion string            `json:"launcher_declared_version,omitempty"`
+	LauncherPlacementState  string            `json:"launcher_placement_state,omitempty"`
+	LauncherPlacementError  string            `json:"launcher_placement_error,omitempty"`
+	ConnectionState         string            `json:"connection_state"`
+	ActiveSessions          int               `json:"active_sessions"`
+	TenantID                string            `json:"tenant_id,omitempty"`
+	Group                   string            `json:"group,omitempty"`
+	Metrics                 map[string]string `json:"metrics,omitempty"`
+	ClockOffsetMs           *int64            `json:"clock_offset_ms,omitempty"`
 	// KeyProtectionLevel and KeyAlgorithm describe the steward's device key
 	// (ADR-034 §7). Empty protection level means the record predates the field.
 	KeyProtectionLevel string `json:"key_protection_level,omitempty"`
@@ -1308,6 +1339,23 @@ func launcherChangeDisplay(state, changeVersion string) string {
 	return out
 }
 
+// launcherPlacementErrorDisplay renders why placing the declared launcher
+// failed for `cfg steward status` ("placement of v1.4.0 failed: <reason>"), or
+// "" unless the placement state is "failed".
+func launcherPlacementErrorDisplay(state, declared, reason string) string {
+	if state != "failed" {
+		return ""
+	}
+	out := "placement failed"
+	if declared != "" {
+		out = "placement of " + sanitizeTerminal(declared) + " failed"
+	}
+	if reason != "" {
+		out += ": " + sanitizeTerminal(reason)
+	}
+	return out
+}
+
 // printStewardStatus prints the labelled status fields of one steward.
 func printStewardStatus(s stewardStatusInfo) {
 	fmt.Printf("ID:               %s\n", s.ID)
@@ -1322,6 +1370,12 @@ func printStewardStatus(s stewardStatusInfo) {
 	fmt.Printf("Launcher:         %s\n", launcherDisplay(s.LauncherVersion, s.LauncherSHA256))
 	if change := launcherChangeDisplay(s.LauncherChangeState, s.LauncherChangeVersion); change != "" {
 		fmt.Printf("Launcher change:  %s\n", change)
+	}
+	if s.LauncherDeclaredVersion != "" {
+		fmt.Printf("Launcher target:  %s\n", sanitizeTerminal(s.LauncherDeclaredVersion))
+	}
+	if placement := launcherPlacementErrorDisplay(s.LauncherPlacementState, s.LauncherDeclaredVersion, s.LauncherPlacementError); placement != "" {
+		fmt.Printf("Launcher error:   %s\n", placement)
 	}
 	if s.ClockOffsetMs != nil {
 		fmt.Printf("Clock Offset:     %s\n", formatClockOffset(*s.ClockOffsetMs))
@@ -1740,6 +1794,8 @@ type runJobRecord struct {
 	// (for example "expired, not run"). It is shown in place of the CLI's words
 	// for ResultCode.
 	ResultDetail string `json:"result_detail,omitempty"`
+	// Stderr is the job's standard error, as the steward reported it.
+	Stderr string `json:"stderr,omitempty"`
 
 	ScriptVersion string `json:"script_version"`
 	ScriptHash    string `json:"script_hash"`
@@ -1750,14 +1806,17 @@ type runJobRecord struct {
 // ---------------------------------------------------------------------------
 
 // runScriptInputs validates the flags that must hold before any request is made:
-// the exact script version and the targets are required, --skip-offline is refused,
-// then the --param values are parsed.
+// the script and its exact version are required and must pass checkScriptRef, the
+// targets are required, --skip-offline is refused, then the --param values are parsed.
 func runScriptInputs() (map[string]string, error) {
 	if strings.TrimSpace(stewardRunVersion) == "" {
 		return nil, fmt.Errorf("--version is required: name the exact script version to run")
 	}
 	if strings.TrimSpace(stewardRunScript) == "" {
 		return nil, fmt.Errorf("--script is required: name the library script to run")
+	}
+	if err := checkScriptRef("--script", stewardRunScript, "--version", stewardRunVersion); err != nil {
+		return nil, err
 	}
 	if stewardRunSkipOffline {
 		return nil, fmt.Errorf("--skip-offline is not available for a library script: the run queues a job for every matched steward, offline ones included; narrow --target instead")
@@ -1824,7 +1883,7 @@ func reportRunScript(ctx context.Context, client *APIClient, matches []StewardIn
 	if stewardRunWait {
 		fmt.Printf("Run ID: %s\n", runID)
 		fmt.Printf("Execution ID: %s\n", execID)
-		return waitForRun(ctx, client, runID, stewardRunWaitTimeout, os.Stdout)
+		return waitForRunOutcome(ctx, client, runID, stewardRunWaitTimeout, os.Stdout)
 	}
 
 	fmt.Println(runID)
@@ -1915,15 +1974,37 @@ func runRunCommand(_ *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to encode request: %w", err)
 	}
 
+	runID, err := submitRunCommand(client, bodyJSON, "run")
+	if err != nil {
+		return err
+	}
+
+	if stewardRunCommandJSONOutput && len(matches) > 0 {
+		return emitKeyedDispatchOutput(matches, map[string]interface{}{"run_id": runID})
+	}
+
+	if stewardRunWait {
+		fmt.Printf("Run ID: %s\n", runID)
+		return waitForRunOutcome(context.Background(), client, runID, stewardRunWaitTimeout, os.Stdout)
+	}
+
+	fmt.Println(runID)
+	return nil
+}
+
+// submitRunCommand POSTs a signed inline-command body to /api/v1/runs/command and
+// returns the run ID the controller assigned. what names the submission in the
+// transport error ("run" for run-command, "command" for exec).
+func submitRunCommand(client *APIClient, bodyJSON []byte, what string) (string, error) {
 	resp, err := client.doRequest(context.Background(), http.MethodPost, "/api/v1/runs/command", bytes.NewReader(bodyJSON))
 	if err != nil {
-		return fmt.Errorf("failed to submit run: %w", err)
+		return "", fmt.Errorf("failed to submit %s: %w", what, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
 		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("API request failed: %s - %s", resp.Status, string(body))
+		return "", fmt.Errorf("API request failed: %s - %s", resp.Status, string(body))
 	}
 
 	var apiResp struct {
@@ -1932,22 +2013,9 @@ func runRunCommand(_ *cobra.Command, args []string) error {
 		} `json:"data"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&apiResp); err != nil {
-		return fmt.Errorf("failed to parse response: %w", err)
+		return "", fmt.Errorf("failed to parse response: %w", err)
 	}
-
-	runID := apiResp.Data.RunID
-
-	if stewardRunCommandJSONOutput && len(matches) > 0 {
-		return emitKeyedDispatchOutput(matches, map[string]interface{}{"run_id": runID})
-	}
-
-	if stewardRunWait {
-		fmt.Printf("Run ID: %s\n", runID)
-		return waitForRun(context.Background(), client, runID, stewardRunWaitTimeout, os.Stdout)
-	}
-
-	fmt.Println(runID)
-	return nil
+	return apiResp.Data.RunID, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -2058,27 +2126,10 @@ func runRunCommandSingle(_ *cobra.Command, args []string) error {
 		return err
 	}
 
-	resp, err := client.doRequest(context.Background(), http.MethodPost, "/api/v1/runs/command", bytes.NewReader(bodyJSON))
+	runID, err := submitRunCommand(client, bodyJSON, "command")
 	if err != nil {
-		return fmt.Errorf("failed to submit command: %w", err)
+		return err
 	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
-		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("API request failed: %s - %s", resp.Status, string(body))
-	}
-
-	var apiResp struct {
-		Data struct {
-			RunID string `json:"run_id"`
-		} `json:"data"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&apiResp); err != nil {
-		return fmt.Errorf("failed to parse response: %w", err)
-	}
-
-	runID := apiResp.Data.RunID
 	// In --json mode, route progress text to stderr so stdout carries only
 	// the keyed JSON payload.
 	progressW := io.Writer(os.Stdout)
@@ -2089,17 +2140,25 @@ func runRunCommandSingle(_ *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to write progress: %w", err)
 	}
 
-	if err := waitForRun(context.Background(), client, runID, waitTimeout, progressW); err != nil {
+	run, err := waitForRunRecord(context.Background(), client, runID, waitTimeout, progressW)
+	if err != nil {
 		return err
 	}
-
-	return fetchAndDisplayExecOutput(client, runID, matches)
+	if err := fetchAndDisplayExecOutput(client, runID, matches); err != nil {
+		return err
+	}
+	if run.Status != "completed" {
+		return runEndedError(runID, run)
+	}
+	return nil
 }
 
 // fetchAndDisplayExecOutput retrieves job records for runID and prints output
 // for every steward in matches. Each steward gets a host-prefixed block in
 // human mode; --json produces a keyed-by-steward array (story 4 schema).
-// Applies the 64 KB CLI display cap per steward in human mode.
+// Applies the 64 KB CLI display cap per steward in human mode. Everything is
+// printed first; then it returns execJobsError when any matched steward has no
+// job record or a job that did not complete.
 func fetchAndDisplayExecOutput(client *APIClient, runID string, matches []StewardInfo) error {
 	resp, err := client.Get(context.Background(), "/api/v1/runs/"+runID+"/jobs")
 	if err != nil {
@@ -2126,37 +2185,45 @@ func fetchAndDisplayExecOutput(client *APIClient, runID string, matches []Stewar
 	}
 
 	if stewardExecJSONOutput {
-		// Build keyed-by-steward output using story 4's keyedOutput helper.
-		perStewardResult := make(map[string]fanOutResult, len(matches))
-		for _, m := range matches {
-			key := stewardKey(m)
-			job, ok := jobByDevice[m.ID]
-			if !ok {
-				perStewardResult[key] = fanOutResult{
-					Err: fmt.Errorf("no job record returned for steward %s", m.ID),
-				}
-				continue
-			}
-			payload, merr := json.Marshal(map[string]interface{}{
-				"exit_code": job.ExitCode,
-				"output":    job.Output,
-				"status":    job.Status,
-			})
-			if merr != nil {
-				return fmt.Errorf("failed to marshal job output: %w", merr)
-			}
-			perStewardResult[key] = fanOutResult{
-				Success: job.Status == "completed",
-				Payload: payload,
-			}
+		if err := printExecJSON(matches, jobByDevice); err != nil {
+			return err
 		}
-		entries := keyedOutput(matches, perStewardResult)
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		return enc.Encode(entries)
+	} else {
+		printExecBlocks(matches, jobByDevice)
 	}
+	return execJobsError(matches, jobByDevice)
+}
 
-	// Human output: one host-prefixed block per matched steward, in match order.
+// printExecJSON writes exec's --json output: one keyed entry per matched steward.
+func printExecJSON(matches []StewardInfo, jobByDevice map[string]runJobRecord) error {
+	perStewardResult := make(map[string]fanOutResult, len(matches))
+	for _, m := range matches {
+		key := stewardKey(m)
+		job, ok := jobByDevice[m.ID]
+		if !ok {
+			perStewardResult[key] = fanOutResult{
+				Err: fmt.Errorf("no job record returned for steward %s", m.ID),
+			}
+			continue
+		}
+		payload, merr := json.Marshal(execJobPayload(job))
+		if merr != nil {
+			return fmt.Errorf("failed to marshal job output: %w", merr)
+		}
+		perStewardResult[key] = fanOutResult{
+			Success: job.Status == "completed",
+			Payload: payload,
+		}
+	}
+	entries := keyedOutput(matches, perStewardResult)
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(entries)
+}
+
+// printExecBlocks prints one host-prefixed block per matched steward, in match
+// order; a steward with no job record gets a warning on stderr.
+func printExecBlocks(matches []StewardInfo, jobByDevice map[string]runJobRecord) {
 	for _, m := range matches {
 		key := stewardKey(m)
 		job, ok := jobByDevice[m.ID]
@@ -2164,18 +2231,105 @@ func fetchAndDisplayExecOutput(client *APIClient, runID string, matches []Stewar
 			fmt.Fprintf(os.Stderr, "warning: no job record returned for %s\n", key)
 			continue
 		}
-		output := job.Output
-		if len(output) > execCLIOutputCap {
-			fmt.Fprintf(os.Stderr, "warning: output for %s truncated at 64 KB\n", key)
-			output = output[:execCLIOutputCap]
-		}
-		fmt.Printf("=== %s ===\n", key)
-		fmt.Printf("Exit code: %d\n", job.ExitCode)
-		if output != "" {
-			fmt.Print(output)
+		printExecJob(key, job)
+	}
+}
+
+// execJobsError names the matched stewards whose job did not complete (no job
+// record, or a job status other than completed); nil when every one completed.
+func execJobsError(matches []StewardInfo, jobByDevice map[string]runJobRecord) error {
+	var notCompleted []string
+	for _, m := range matches {
+		if job, ok := jobByDevice[m.ID]; !ok || job.Status != "completed" {
+			notCompleted = append(notCompleted, escapeControl(stewardKey(m)))
 		}
 	}
-	return nil
+	if len(notCompleted) == 0 {
+		return nil
+	}
+	return fmt.Errorf("the command did not complete on %d of %d stewards: %s",
+		len(notCompleted), len(matches), strings.Join(notCompleted, ", "))
+}
+
+// execJobPayload is one steward's --json result of exec. Every payload carries
+// the job's stderr, result_code and result_detail (empty when the job has none);
+// a job that did not run (for example de-duplicated, refused or rejected) has a
+// result_code, and the controller's result_detail when it words that code.
+// Strings are passed as the controller sent them, neither altered nor truncated.
+func execJobPayload(job runJobRecord) map[string]interface{} {
+	return map[string]interface{}{
+		"exit_code":     job.ExitCode,
+		"output":        job.Output,
+		"stderr":        job.Stderr,
+		"status":        job.Status,
+		"result_code":   job.ResultCode,
+		"result_detail": job.ResultDetail,
+	}
+}
+
+// printExecJob prints one steward's host-prefixed block of exec on stdout and
+// its stderr, under its own header, on cfg's stderr. Output and stderr are each
+// capped at execCLIOutputCap.
+func printExecJob(key string, job runJobRecord) {
+	output := capExecText(key, "output", job.Output)
+	fmt.Printf("=== %s ===\n", key)
+	fmt.Println(execJobResultLine(job))
+	if output != "" {
+		fmt.Print(output)
+	}
+	printExecStderr(key, job)
+}
+
+// execJobResultLine is the line under a steward's header. A job the controller
+// ended itself prints its result as run-result does (jobResultCell) in place of
+// an exit code it never had, and a job cancelled without a result code says
+// so; any other job prints its exit code.
+func execJobResultLine(job runJobRecord) string {
+	switch {
+	case job.ResultCode != "" || job.ResultDetail != "":
+		return "Result: " + jobResultCell(job)
+	case job.Status == "cancelled":
+		return "Result: cancelled"
+	default:
+		return fmt.Sprintf("Exit code: %d", job.ExitCode)
+	}
+}
+
+// printExecStderr writes a job's stderr to cfg's stderr under a
+// "=== <key> stderr ===" header, capped and with control characters other than
+// newline, carriage return and tab replaced by '?'. A stderr that is the
+// result_detail already shown on the Result line is not printed again.
+func printExecStderr(key string, job runJobRecord) {
+	if job.Stderr == "" || job.Stderr == job.ResultDetail {
+		return
+	}
+	stderr := capExecText(key, "stderr", job.Stderr)
+	fmt.Fprintf(os.Stderr, "=== %s stderr ===\n%s", escapeControl(key), sanitizeExecStderr(stderr))
+	if !strings.HasSuffix(stderr, "\n") {
+		fmt.Fprintln(os.Stderr)
+	}
+}
+
+// capExecText cuts text to execCLIOutputCap, with a warning on stderr that
+// names the steward and the stream when it does.
+func capExecText(key, stream, text string) string {
+	if len(text) <= execCLIOutputCap {
+		return text
+	}
+	fmt.Fprintf(os.Stderr, "warning: %s for %s truncated at 64 KB\n", stream, escapeControl(key))
+	return text[:execCLIOutputCap]
+}
+
+// sanitizeExecStderr replaces every control character except newline, carriage
+// return and tab with '?': the steward supplies the text, and it must not drive
+// the terminal.
+func sanitizeExecStderr(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r != '\n' && r != '\r' && r != '\t' && unicode.IsControl(r) {
+			return '?'
+		}
+		return r
+	}, s)
 }
 
 // ---------------------------------------------------------------------------
@@ -2573,39 +2727,73 @@ var stewardExecDispatchMargin = 2 * time.Minute
 // to progressW so callers can route it to stdout or stderr without mutating
 // global state.
 func waitForRun(ctx context.Context, client *APIClient, runID string, timeout time.Duration, progressW io.Writer) error {
+	_, err := waitForRunRecord(ctx, client, runID, timeout, progressW)
+	return err
+}
+
+// waitForRunRecord is waitForRun that also returns the terminal run record, so a
+// caller can decide from it whether the run succeeded (see runOutcomeError).
+func waitForRunRecord(ctx context.Context, client *APIClient, runID string, timeout time.Duration, progressW io.Writer) (*runRecord, error) {
 	deadline := time.Now().Add(timeout)
 
 	for {
 		run, err := fetchRunRecord(ctx, client, runID)
 		if err != nil {
-			return err
+			return nil, err
 		}
 
 		if isRunTerminal(run.Status) {
 			if _, err := fmt.Fprintf(progressW, "Status: %s\n", run.Status); err != nil {
-				return fmt.Errorf("failed to write progress: %w", err)
+				return nil, fmt.Errorf("failed to write progress: %w", err)
 			}
 			if _, err := fmt.Fprintf(progressW, "Jobs: %d total, %d completed, %d failed\n", run.JobCount, run.CompletedJobs, run.FailedJobs); err != nil {
-				return fmt.Errorf("failed to write progress: %w", err)
+				return nil, fmt.Errorf("failed to write progress: %w", err)
 			}
-			return nil
+			return run, nil
 		}
 
 		if time.Now().After(deadline) {
-			return fmt.Errorf("timed out after %s waiting for run %s: run is still in progress on the controller and will continue to execute (status: %s, %d/%d jobs completed)",
+			return nil, fmt.Errorf("timed out after %s waiting for run %s: run is still in progress on the controller and will continue to execute (status: %s, %d/%d jobs completed)",
 				timeout, runID, run.Status, run.CompletedJobs, run.JobCount)
 		}
 
 		if _, err := fmt.Fprintf(progressW, "Waiting... status: %s (%d/%d completed)\n", run.Status, run.CompletedJobs, run.JobCount); err != nil {
-			return fmt.Errorf("failed to write progress: %w", err)
+			return nil, fmt.Errorf("failed to write progress: %w", err)
 		}
 
 		select {
 		case <-time.After(runWaitPollInterval):
 		case <-ctx.Done():
-			return ctx.Err()
+			return nil, ctx.Err()
 		}
 	}
+}
+
+// waitForRunOutcome waits for the run like waitForRun and then returns
+// runOutcomeError: an error when the run did not end with every job completed.
+// It is the --wait of run-command and run-script.
+func waitForRunOutcome(ctx context.Context, client *APIClient, runID string, timeout time.Duration, progressW io.Writer) error {
+	run, err := waitForRunRecord(ctx, client, runID, timeout, progressW)
+	if err != nil {
+		return err
+	}
+	return runOutcomeError(runID, run)
+}
+
+// runOutcomeError is nil only for a run that ended completed with every job
+// completed; otherwise it names the run's status and how many jobs completed.
+func runOutcomeError(runID string, run *runRecord) error {
+	if run.Status == "completed" && run.CompletedJobs >= run.JobCount {
+		return nil
+	}
+	return runEndedError(runID, run)
+}
+
+// runEndedError says how a run that did not succeed ended: its status and how
+// many of its jobs completed.
+func runEndedError(runID string, run *runRecord) error {
+	return fmt.Errorf("run %s ended %s: %d of %d jobs completed (cfg steward run-result %s shows each job)",
+		escapeControl(runID), escapeControl(run.Status), run.CompletedJobs, run.JobCount, escapeControl(runID))
 }
 
 func isRunTerminal(status string) bool {

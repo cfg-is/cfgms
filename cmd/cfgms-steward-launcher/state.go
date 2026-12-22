@@ -154,7 +154,9 @@ func computeBinaryHash(path string) (string, error) {
 // missing legacy files is reported as zero-value (Current=="", no error)
 // so callers can distinguish "fresh install" from "read error."
 func (l Layout) loadState() (pointerState, error) {
-	if raw, err := os.ReadFile(l.StatePath()); err == nil { //#nosec G304 -- launcher owns its install root
+	// atomicfile.ReadFile, not os.ReadFile: on Windows an open without
+	// FILE_SHARE_DELETE makes a concurrent saveState fail.
+	if raw, err := atomicfile.ReadFile(l.StatePath()); err == nil {
 		var ps pointerState
 		if jerr := json.Unmarshal(raw, &ps); jerr != nil {
 			return pointerState{}, fmt.Errorf("launcher: parse state.json: %w", jerr)
@@ -213,11 +215,21 @@ func (l Layout) saveState(ps pointerState) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpPath, statePath); err != nil {
+	if err := replaceFile(tmpPath, statePath); err != nil {
 		return err
 	}
 	success = true
 	return nil
+}
+
+// replaceFile renames src over dst while other processes may be reading dst.
+// On Windows os.Rename fails with Access is denied whenever dst is open;
+// atomicfile.AtomicReplace does not, and the retry rides out a reader that
+// opened dst without FILE_SHARE_DELETE.
+func replaceFile(src, dst string) error {
+	return atomicfile.RetryOnSharingViolation(func() error {
+		return atomicfile.AtomicReplace(src, dst)
+	})
 }
 
 // stateLockTimeout bounds how long a state.json update waits for another holder.

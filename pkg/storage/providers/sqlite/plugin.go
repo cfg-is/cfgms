@@ -602,14 +602,33 @@ func (p *SQLiteProvider) CreateAlertStore(_ map[string]interface{}) (business.Al
 
 // OpenBusinessStores implements interfaces.BusinessStoreOpener.
 // It opens the SQLite database at path exactly once, runs schema initialisation,
-// and returns all seven business stores sharing the same *sql.DB connection pool.
-// This prevents WAL read-lock slot exhaustion on Windows CI where opening seven
-// separate *sql.DB connections to the same file causes lock contention.
+// and returns every business store, plus the durable session-token store
+// (Issue #6672) and the upgrade and batch job stores (whose own Initialize runs
+// on the shared handle), all sharing that one *sql.DB connection pool. Sharing
+// the handle avoids the WAL read-lock contention that separate connections to
+// the same file cause on Windows. The session-token store is a view over that
+// handle: the StorageManager owns it and closes it with the other stores.
 // database/sql.DB.Close is idempotent, so StorageManager.Close safely calls it
 // on every store without error even though they share the underlying handle.
 func (p *SQLiteProvider) OpenBusinessStores(path string) (*interfaces.BusinessStoreBundle, error) {
 	db, err := openAndInit(path)
 	if err != nil {
+		return nil, err
+	}
+	// The upgrade and batch job stores keep their own schema; each runs its
+	// Initialize unchanged on the shared handle, after the business schema, in
+	// the order the per-store creators ran (upgrade, then batch job). A failure
+	// closes the handle and fails the open, as a failing creator failed manager
+	// construction.
+	ctx := context.Background()
+	upgrade := &SQLiteUpgradeStore{db: db}
+	if err := upgrade.Initialize(ctx); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	batchJob := &SQLiteBatchJobStore{db: db}
+	if err := batchJob.Initialize(ctx); err != nil {
+		_ = db.Close()
 		return nil, err
 	}
 	return &interfaces.BusinessStoreBundle{
@@ -631,6 +650,9 @@ func (p *SQLiteProvider) OpenBusinessStores(path string) (*interfaces.BusinessSt
 		Approval:            &SQLiteApprovalStore{db: db},
 		ReportTemplate:      &SQLiteReportTemplateStore{db: db},
 		WorkflowExecution:   &SQLiteWorkflowExecutionStore{db: db},
+		SessionToken:        NewSessionTokenStore(db),
+		Upgrade:             upgrade,
+		BatchJob:            batchJob,
 	}, nil
 }
 

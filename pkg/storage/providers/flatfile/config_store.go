@@ -117,9 +117,43 @@ func (s *FlatFileConfigStore) configPath(key *cfgconfig.ConfigKey, format cfgcon
 	return safeJoin(s.root, key.TenantID, "configs", key.Namespace, configFileName(key, format))
 }
 
+// errConfigRootUnavailable is returned in place of ErrConfigNotFound when the
+// store root itself is missing or not a directory (an unmounted volume, a
+// removed directory): a store fault, never "no configuration". It names no
+// path.
+var errConfigRootUnavailable = errors.New("config store root is unavailable")
+
+// notFound returns ErrConfigNotFound for a config file that does not exist,
+// or errConfigRootUnavailable when the store root is gone, so a store that
+// lost its root does not report every config as absent.
+func (s *FlatFileConfigStore) notFound() error {
+	if err := s.checkRoot(); err != nil {
+		return err
+	}
+	return cfgconfig.ErrConfigNotFound
+}
+
+// checkRoot reports errConfigRootUnavailable unless the store root is a
+// directory.
+func (s *FlatFileConfigStore) checkRoot() error {
+	info, err := os.Stat(s.root)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			slog.Error("config store: store root unreadable",
+				"error", logging.SanitizeLogValue(err.Error()))
+		}
+		return errConfigRootUnavailable
+	}
+	if !info.IsDir() {
+		return errConfigRootUnavailable
+	}
+	return nil
+}
+
 // findConfigFile locates the file for a config key, trying .yaml then .json.
-// Returns ErrConfigNotFound only if neither file exists. Path validation and
-// other Stat errors are returned wrapped so they are not hidden as missing-config errors.
+// Returns ErrConfigNotFound only if neither file exists and the store root
+// does (notFound). Path validation and other Stat errors are returned wrapped
+// so they are not hidden as missing-config errors.
 func (s *FlatFileConfigStore) findConfigFile(key *cfgconfig.ConfigKey) (string, error) {
 	for _, format := range []cfgconfig.ConfigFormat{cfgconfig.ConfigFormatYAML, cfgconfig.ConfigFormatJSON} {
 		path, err := safeJoin(s.root, key.TenantID, "configs", key.Namespace, configFileName(key, format))
@@ -134,7 +168,7 @@ func (s *FlatFileConfigStore) findConfigFile(key *cfgconfig.ConfigKey) (string, 
 			return "", fmt.Errorf("failed to stat config file: %w", statErr)
 		}
 	}
-	return "", cfgconfig.ErrConfigNotFound
+	return "", s.notFound()
 }
 
 // writeAtomic writes data to path atomically via a temp file in the same directory.
@@ -203,7 +237,7 @@ func (s *FlatFileConfigStore) readConfigFile(key *cfgconfig.ConfigKey) (*cfgconf
 	raw, err := atomicfile.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, cfgconfig.ErrConfigNotFound
+			return nil, s.notFound()
 		}
 		return nil, fmt.Errorf("failed to read config file: %w", err)
 	}
@@ -309,7 +343,7 @@ func (s *FlatFileConfigStore) DeleteConfig(ctx context.Context, key *cfgconfig.C
 
 	if err := os.Remove(path); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return cfgconfig.ErrConfigNotFound
+			return s.notFound()
 		}
 		return fmt.Errorf("failed to delete config: %w", err)
 	}
@@ -345,6 +379,11 @@ func (s *FlatFileConfigStore) ListConfigs(ctx context.Context, filter *cfgconfig
 	if err != nil {
 		return nil, err
 	}
+	// A missing tenant or namespace directory lists nothing; a missing store
+	// root is a fault, not an empty store.
+	if err := s.checkRoot(); err != nil {
+		return nil, err
+	}
 
 	var results []*cfgconfig.ConfigEntry
 
@@ -355,40 +394,12 @@ func (s *FlatFileConfigStore) ListConfigs(ctx context.Context, filter *cfgconfig
 			}
 			return ferr
 		}
-		if d.IsDir() {
-			return nil
+		entry, err := s.readListedConfig(path, d)
+		if err != nil || entry == nil {
+			return err
 		}
-		ext := filepath.Ext(path)
-		if ext != ".yaml" && ext != ".json" {
-			return nil
-		}
-
-		// path originates from WalkDir rooted at s.root; atomicfile.ReadFile retries
-		// transient Windows sharing violations from concurrent writers.
-		// Only files under a <tenant>/configs/ path are configs; other
-		// flatfile stores may share the root.
-		if !inConfigsLayout(s.root, path) {
-			return nil
-		}
-		raw, err := atomicfile.ReadFile(path)
-		if err != nil {
-			if os.IsNotExist(err) {
-				return nil // removed after the walk saw it: a concurrent delete
-			}
-			slog.Error("config store: unreadable config file",
-				"path", logging.SanitizeLogValue(path),
-				"error", logging.SanitizeLogValue(err.Error()))
-			return errors.New("failed to read config file")
-		}
-		var entry cfgconfig.ConfigEntry
-		if err := json.Unmarshal(raw, &entry); err != nil {
-			slog.Error("config store: malformed config file",
-				"path", logging.SanitizeLogValue(path),
-				"error", logging.SanitizeLogValue(err.Error()))
-			return errors.New("failed to parse config file")
-		}
-		if applyConfigFilter(&entry, filter) {
-			results = append(results, &entry)
+		if applyConfigFilter(entry, filter) {
+			results = append(results, entry)
 		}
 		return nil
 	})
@@ -399,6 +410,45 @@ func (s *FlatFileConfigStore) ListConfigs(ctx context.Context, filter *cfgconfig
 	sortConfigs(results, filter)
 	results = paginateConfigs(results, filter)
 	return results, nil
+}
+
+// readListedConfig reads the config entry at path, a file ListConfigs walked
+// to. It returns nil without an error for anything that is not a config file
+// under a <tenant>/configs/ path, and for one removed after the walk saw it.
+func (s *FlatFileConfigStore) readListedConfig(path string, d os.DirEntry) (*cfgconfig.ConfigEntry, error) {
+	if d.IsDir() {
+		return nil, nil
+	}
+	ext := filepath.Ext(path)
+	if ext != ".yaml" && ext != ".json" {
+		return nil, nil
+	}
+
+	// path originates from WalkDir rooted at s.root; atomicfile.ReadFile retries
+	// transient Windows sharing violations from concurrent writers.
+	// Only files under a <tenant>/configs/ path are configs; other
+	// flatfile stores may share the root.
+	if !inConfigsLayout(s.root, path) {
+		return nil, nil
+	}
+	raw, err := atomicfile.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil // removed after the walk saw it: a concurrent delete
+		}
+		slog.Error("config store: unreadable config file",
+			"path", logging.SanitizeLogValue(path),
+			"error", logging.SanitizeLogValue(err.Error()))
+		return nil, errors.New("failed to read config file")
+	}
+	var entry cfgconfig.ConfigEntry
+	if err := json.Unmarshal(raw, &entry); err != nil {
+		slog.Error("config store: malformed config file",
+			"path", logging.SanitizeLogValue(path),
+			"error", logging.SanitizeLogValue(err.Error()))
+		return nil, errors.New("failed to parse config file")
+	}
+	return &entry, nil
 }
 
 // validateConfigFilter rejects filter fields that are unsafe to use as path

@@ -493,6 +493,22 @@ documents in the controller's config store, which the launcher rollout routes
 write; values in git-sourced documents, cluster-policies documents and role
 fragments are ignored.
 
+#### DELETE /api/v1/stewards/{id}/config
+
+Delete the steward's own configuration document.
+
+**Authentication:** Required  
+**Required permission:** `steward:delete-config`
+
+Answers `204` and, as a configuration update does, records a `sync_config`
+delivery for the steward and sends it; a steward that is not connected receives
+it when it reconnects. The steward then pulls its configuration again: it applies
+what its tenants still declare, and when no configuration is left at any level it
+stops enforcing the deleted document (it no longer applies it on convergence,
+stops its monitors and places no launcher it declared). Nothing already applied
+on the host is reverted. A steward with no document answers `404
+CONFIG_NOT_FOUND`; a document that declares a launcher is refused (see above).
+
 #### GET /api/v1/stewards/{id}/config/effective
 
 Get the effective (merged/inherited) configuration for a specific steward, resolving tenant hierarchy inheritance.
@@ -774,6 +790,23 @@ Read the caller's tenant script library: the list, and one script. Both resolve 
 - A caller that holds `workflow:execute` and not `script:admin` gets the **run-pick view**, only what a person needs to pick a script and fill in a run now: `run_pick` (always `true`), `id`, `name`, `description`, `shell`, `version` (the current version) and `parameters`, each with `name`, `type`, `required`, `description` and `allowed_values`. It carries no script content, no hash or signature, no author, tags, platform or timestamps, no parameter default or DNA binding, no privilege setting and no permission list of a version. Whether a version runs now is the answer of [`GET .../run-workflow`](#get-apiv1scriptsidversionsversionrun-workflow), which a version that no person published with a tap answers `unpublished`.
 
 Every write under `/api/v1/scripts` stays `script:admin` (or `script:publish` to publish).
+
+#### GET /api/v1/scripts/{id}
+
+Returns the latest version of one script from the library of the tenant the caller acts in. Inherited scripts are not read here.
+
+**Required permission:** `script:admin` at strong assurance, no presence tap; a caller with `workflow:execute` and not `script:admin` gets the run-pick view ([the library reads](#get-apiv1scripts-and-get-apiv1scriptsid)).
+
+An id that holds a character other than a letter, a digit, `-` or `_`, or is longer than 4096 characters, is refused with `400` `VALIDATION_ERROR` before the handler runs. A script the library does not hold answers `404`, and so does an id that cannot name a stored script (a reserved device name such as `CON`, or an id of 244 to 4096 characters), which is refused before the library is read. A library that could not be read (the store failed, or the stored record of the script does not parse or fails its integrity check) answers `503` with a generic message; the response carries nothing of the cause.
+
+| Status | Code | Meaning |
+|---|---|---|
+| 400 | `VALIDATION_ERROR` | The id holds a character other than a letter, a digit, `-` or `_`, or is longer than 4096 characters |
+| 400 | `TENANT_REQUIRED` | The caller acts in no tenant |
+| 401 | | Not authenticated |
+| 403 | `INSUFFICIENT_PERMISSIONS` | Neither `script:admin` nor `workflow:execute` |
+| 404 | `NOT_FOUND` | The script is not in the caller tenant's library, or the id cannot name a stored script |
+| 503 | `SERVICE_UNAVAILABLE` | No script library is configured, or the library could not be read |
 
 #### GET /api/v1/scripts/{id}/versions/{version}/permissions
 
@@ -1293,7 +1326,9 @@ the device. `stderr` carries the reason as text for people to read. The retry of
 that cannot be delivered ends `failed` without that code, because an earlier attempt ran.
 
 A library script job whose device already has the same execution queued and not yet sent (same
-script, device, parameters and pinned version) ends `cancelled` as soon as its run starts, with
+script, device, parameters and pinned version), or an inline command job whose device already has
+the same command queued and not yet sent (same text, shell and parameters; a different text or
+shell is a separate command and runs), ends `cancelled` as soon as its run starts, with
 `result_code` `deduplicated` and `result_detail`
 `not run: the same script run was already queued for this device`. Only the controller assigns
 `deduplicated`; a steward cannot report it. Nothing is queued for that job: the queue keeps the
@@ -3350,7 +3385,7 @@ input and the rule it broke; the supplied value is never echoed.
 }
 ```
 
-**Response:** before the engine sees it, the start passes the one start check ([Automation Grants](../security/automation-grants.md#one-start-check)): `403 Forbidden` `START_NOT_PERMITTED` when the caller does not hold `workflow:execute`, `409` `SHARED_VERSION_NOT_VERIFIED` for a shared version (above), `503` `START_CHECK_UNAVAILABLE` when the check could not be made. Each is audited as a denied `workflow.run` and nothing ran.
+**Response:** before the engine sees it, the start passes the one start check ([Automation Grants](../security/automation-grants.md#one-start-check)): `403 Forbidden` `START_NOT_PERMITTED` when the caller does not hold `workflow:execute` in the run tenant, `409` `SHARED_VERSION_NOT_VERIFIED` for a shared version (above), `409` `WORKFLOW_PUBLICATION_NOT_VERIFIED` when the version that runs carries a [Publication](#workflow-publication) that no longer verifies (also when the workflow has no script step; an unpublished version is not refused for this), `503` `START_CHECK_UNAVAILABLE` only when the check could not be made. A start that a script asks through the relay for a run under an automation grant (or a trigger bound to one) is held to the grant: `409` `APPROVAL_PENDING` or `403` `CONTENT_NOT_APPROVED` for a version not approved for automation, `403` `OUTSIDE_GRANT_REACH` for a run tenant that is unavailable or outside the grant's reach. A run that such a run started by running a trigger now stays under the same grant. A start made by a run passes every grant that applies: when that trigger is itself bound to a grant, the run tenant must lie in the reach of both grants, and both must be usable. A start a script asks for a run whose trigger or grant was revoked, expired, removed, disabled or set up again since the run started is `403` `RUN_ORIGIN_ENDED`, with the refusal `reason`. Any other definite refusal is `403` `START_REFUSED` with its `reason`. Each is audited as a denied `workflow.run` and nothing ran.
 
 **Response:** `403 Forbidden` `START_REFUSED` when the engine refuses a start whose version owner and run-record owner differ; nothing ran.
 
@@ -3403,9 +3438,9 @@ Every refusal after the body was read (`400` `INVALID_FANOUT_TARGETS`, the `404`
 
 **Not idempotent, synchronous:** the runs start inside the request, and the `202` is written once every target was attempted. The route moves its own response write deadline to 5 minutes, past the server-wide 15 seconds. A fan-out is not idempotent: a client that retries after losing the response starts every run again; read `GET /api/v1/workflows/fanouts` first to see whether the first request was taken.
 
-**Starting:** the fan-out record is stored first, with every target `pending`. The runs then start one after another, in the order of the response, each through the same start path as a targeted manual run (the owner tenant's Publication is verified, the run record names `authority: caller`, the acting principal and `owner_tenant` = the caller's tenant when it is not the run tenant, plus `fanout_id`). Right before its start each target is decided again with the same decision: a target the caller can no longer act in (for example a tenant removed after the request was checked) is marked `refused` with reason `target_unavailable`, gets no run and no `workflow.run` event, and the other targets still start. A target whose start the engine refuses is marked `refused` with reason `start_refused` and, when the engine recorded the failed execution, its `execution_id`; the other targets still start. The record is stored again after each attempt and once more when every target was attempted (`state` `complete`).
+**Starting:** the fan-out record is stored first, with every target `pending`. The runs then start one after another, in the order of the response, each through the same start path as a targeted manual run (the owner tenant's Publication is verified, the run record names `authority: caller`, the acting principal and `owner_tenant` = the caller's tenant when it is not the run tenant, plus `fanout_id`). Right before its start each target is decided again with the same decision: a target the caller can no longer act in (for example a tenant removed after the request was checked) is marked `refused` with reason `target_unavailable`, gets no run and no `workflow.run` event, and the other targets still start. A target whose start the one start check or the engine refuses (for example a version whose publication no longer verifies) is marked `refused` with reason `start_refused` and, when the engine recorded the failed execution, its `execution_id`; the other targets still start. The record is stored again after each attempt and once more when every target was attempted (`state` `complete`).
 
-**Audit:** each started run is a `workflow.run` event under its own tenant, as on execute, with `fanout_id` in the details; each target whose start the engine refused a failed `workflow.run` under its tenant. A target refused as `target_unavailable` gets no `workflow.run`. One `workflow.fanout` event under the caller's tenant names the actor, the workflow, the version, and each target tenant with its start outcome (and execution ID or reason); it is a success when every target started. Each run's final outcome is recorded by its own `workflow.run.finished` under its tenant (see [execute](#post-apiv1workflowsidexecute)) and shown live by the follow route.
+**Audit:** each started run is a `workflow.run` event under its own tenant, as on execute, with `fanout_id` in the details; each target whose start the one start check refused a denied `workflow.run` under its tenant with the check's reason (for example `version_not_verified`), and each target whose start the engine refused a failed `workflow.run`. A target refused as `target_unavailable` gets no `workflow.run`. One `workflow.fanout` event under the caller's tenant names the actor, the workflow, the version, and each target tenant with its start outcome (and execution ID or reason); it is a success when every target started. Each run's final outcome is recorded by its own `workflow.run.finished` under its tenant (see [execute](#post-apiv1workflowsidexecute)) and shown live by the follow route.
 
 **Response:** `202 Accepted`, targets in the order of the request (for `all_clients`, by tenant ID):
 
@@ -4574,7 +4609,7 @@ The POST bodies name exactly one level, `{"steward_id": "<id>"}` or `{"tenant_id
 
 `tenant_id` replaces `steward_id` for a tenant. With no declaration at that level, `version` is `""` and `allow_downgrade` and `declared` are `false`.
 
-- **Start** stores the version with `allow_launcher_downgrade: false`. **Rollback** stores the version with `allow_launcher_downgrade: true`; it requires a declaration at that level and a version strictly older (semantic version precedence) than the declared one, so it can never move a level forward without the start route's tap and gate. Neither changes `allow_downgrade`, `desired_version` or any other field at that level. **Halt** removes the version and the downgrade authorization; stewards keep the launcher they run. Halting a level with no declaration writes nothing.
+- **Start** stores the version with `allow_launcher_downgrade: false`. **Rollback** stores the version with `allow_launcher_downgrade: true`; it requires a declaration at that level and a version strictly older (semantic version precedence) than the declared one, so it can never move a level forward without the start route's tap and gate. Neither changes `allow_downgrade`, `desired_version` or any other field at that level. **Halt** removes the version and the downgrade authorization; the stewards under that level no longer place the removed version, now or when they reconnect, a change a steward already placed finishes or rolls back as usual, and stewards keep the launcher they run. Halting a level with no declaration writes nothing.
 - Start and rollback require a launcher of the version that is published and approved (the approval covering the SHA-256 recomputed from the stored bytes) for at least one supported platform and arch, where every steward the write reaches can fetch it: for a steward, in its tenant's blob namespace or in `default`; for a tenant, in `default`, or else in the blob namespace of the tenant and of every descendant tenant with a registered steward. The `403` `NOT_APPROVED` refusal names no tenant or namespace.
 - A write that changes the stored declaration is audited first, then delivered. A write on a steward records a `sync_config` delivery and triggers it before the response, as `PUT /api/v1/stewards/{id}/config` does. A write on a tenant does the same in the background, after the response, for every registered steward in that tenant or a descendant tenant, skipping stewards that are lost, deregistered, quarantined or tampered; an offline steward receives its config when it connects. A failed delivery never fails the write.
 - A write that changes nothing stored (declaring the version and downgrade setting a level already holds, or a halt with nothing declared) is a no-op: `200` with the current declaration, and no store, audit or delivery.
@@ -6477,7 +6512,8 @@ reads it fresh when it verifies a workflow publication (a manual run, a trigger 
 an automation grant run): a publication the account signed whose publish ceremony began
 before that time no longer verifies, in every tenant, so the start is refused
 (`version_not_verified` for a trigger, `SHARED_VERSION_NOT_VERIFIED` for a shared
-version, a refused start otherwise), whoever starts it or owns the trigger. A record that
+version, `WORKFLOW_PUBLICATION_NOT_VERIFIED` for a manual run of a version of the
+caller's own library chain, with or without a script step, a refused start otherwise), whoever starts it or owns the trigger. A record that
 cannot be read refuses the start. Publishing the version again with a fresh ceremony makes
 it run again. A run already in progress is not stopped by it.
 

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	transportpb "github.com/cfgis/cfgms/api/proto/transport"
@@ -342,6 +343,13 @@ func heartbeatToProto(hb *types.Heartbeat) *transportpb.Heartbeat {
 
 		LauncherChangeState:   hb.LauncherChangeState,
 		LauncherChangeVersion: hb.LauncherChangeVersion,
+
+		// The placement strings are made valid UTF-8: proto.Marshal rejects a
+		// string field that is not, which would lose the whole heartbeat. The
+		// reason can be built from raw command output.
+		LauncherDeclaredVersion: strings.ToValidUTF8(hb.LauncherDeclaredVersion, ""),
+		LauncherPlacementState:  strings.ToValidUTF8(hb.LauncherPlacementState, ""),
+		LauncherPlacementError:  types.TruncateLauncherPlacementError(hb.LauncherPlacementError),
 	}
 	for _, r := range types.TruncateHealthReasons(hb.Reasons) {
 		pb.Reasons = append(pb.Reasons, &transportpb.HealthReason{
@@ -395,6 +403,11 @@ func heartbeatFromProto(pb *transportpb.Heartbeat) *types.Heartbeat {
 
 		LauncherChangeState:   pb.GetLauncherChangeState(),
 		LauncherChangeVersion: pb.GetLauncherChangeVersion(),
+
+		LauncherDeclaredVersion: pb.GetLauncherDeclaredVersion(),
+		LauncherPlacementState:  pb.GetLauncherPlacementState(),
+		// Re-truncate: the steward is untrusted.
+		LauncherPlacementError: types.TruncateLauncherPlacementError(pb.GetLauncherPlacementError()),
 	}
 	if raw := pb.GetReasons(); len(raw) > 0 {
 		// Re-truncate: the steward is untrusted. Bound the slice before copying.
