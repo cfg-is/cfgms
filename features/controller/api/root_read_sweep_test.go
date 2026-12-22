@@ -278,7 +278,6 @@ var rootReadSweepRoutes = map[string]rootReadSweepRoute{
 	"/api/v1/triggers/{id}/executions":                          {Vars: map[string]string{"id": "trigger-unseeded"}, Query: "tenant=" + sweepClient},
 	"/api/v1/hyperv/profiles/{name}":                            {Vars: map[string]string{"name": "profile-unseeded"}, Query: "tenant_id=" + sweepClient},
 	"/api/v1/roles/{name}":                                      {Vars: map[string]string{"name": "role-unseeded"}},
-	"/api/v1/stewards/{id}/scripts/executions/{execution_id}":   {Vars: map[string]string{"execution_id": "exec-" + sweepMarker}},
 }
 
 var routeVarPattern = regexp.MustCompile(`\{(\w+)(?::[^}]*)?\}`)
