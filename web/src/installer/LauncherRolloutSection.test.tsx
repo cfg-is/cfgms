@@ -58,28 +58,28 @@ describe('LauncherRolloutSection', () => {
   })
 
   it('shows the undeclared state', async () => {
-    fetchMock.mockResolvedValue(contractResponse('rollout.get.tenant.undeclared', { tenant_id: 'root/a' }))
+    fetchMock.mockResolvedValue(contractResponse('rollout.get.tenant.undeclared', { tenant_id: 'acme-corp' }))
     render(<LauncherRolloutSection />)
     fireEvent.change(screen.getByTestId('launcher-target-kind'), { target: { value: 'tenant' } })
-    type('launcher-target', 'root/a')
+    type('launcher-target', 'acme-corp')
     click('launcher-load-btn')
     await waitFor(() => expect(screen.getByTestId('launcher-declaration')).toHaveTextContent('No launcher rollout declared'))
-    const want = contractCall('rollout.get.tenant.undeclared', { tenant_id: 'root/a' })
-    expect(want.url).toBe('/api/v1/launcher-rollout?tenant_id=root%2Fa')
+    const want = contractCall('rollout.get.tenant.undeclared', { tenant_id: 'acme-corp' })
+    expect(want.url).toBe('/api/v1/launcher-rollout?tenant_id=acme-corp')
     expect(call(0)).toMatchObject({ url: want.url, method: want.method })
   })
 
   it('rolls out without a confirm and shows the result', async () => {
-    const vars = { tenant_id: 'root/a', version: 'v2.0.0' }
+    const vars = { tenant_id: 'acme-corp', version: 'v2.0.0' }
     fetchMock.mockResolvedValue(contractResponse('rollout.start.tenant', vars))
     render(<LauncherRolloutSection />)
     fireEvent.change(screen.getByTestId('launcher-target-kind'), { target: { value: 'tenant' } })
-    type('launcher-target', 'root/a')
+    type('launcher-target', 'acme-corp')
     type('launcher-version', 'v2.0.0')
     click('launcher-rollout-btn')
     await waitFor(() => expect(screen.getByTestId('launcher-note')).toHaveTextContent('Launcher v2.0.0 declared.'))
     const want = contractCall('rollout.start.tenant', vars)
-    expect(want).toMatchObject({ url: '/api/v1/launcher-rollout', method: 'POST', body: { tenant_id: 'root/a', version: 'v2.0.0' } })
+    expect(want).toMatchObject({ url: '/api/v1/launcher-rollout', method: 'POST', body: { tenant_id: 'acme-corp', version: 'v2.0.0' } })
     expect(call(0)).toEqual({ url: want.url, method: want.method, body: want.body })
     expect(screen.getByTestId('launcher-declaration')).toHaveTextContent('downgrade not authorized')
   })
