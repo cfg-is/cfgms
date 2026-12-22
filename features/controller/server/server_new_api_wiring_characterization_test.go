@@ -108,6 +108,7 @@ func servernewapiwiringCharStatusRequest(t *testing.T, cfg *config.Config) (*Ser
 }
 
 func TestServernewapiwiringChar_DataPlane(t *testing.T) {
+	t.Parallel()
 	t.Run("without a transport no data plane or config handler is built", func(t *testing.T) {
 		logger := &recordingLogger{}
 		srv := servernewCharNewServer(t, servernewCharConfig(t), logger)
@@ -137,6 +138,7 @@ func TestServernewapiwiringChar_DataPlane(t *testing.T) {
 }
 
 func TestServernewapiwiringChar_HealthCollectors(t *testing.T) {
+	t.Parallel()
 	t.Run("collectors are built and handed to the Server", func(t *testing.T) {
 		logger := &recordingLogger{}
 		srv := servernewCharNewServer(t, servernewCharConfig(t), logger)
@@ -225,6 +227,7 @@ func TestServernewapiwiringChar_InstallerBlobStore(t *testing.T) {
 }
 
 func TestServernewapiwiringChar_PlatformMonitor(t *testing.T) {
+	t.Parallel()
 	srv := servernewCharNewServer(t, servernewCharConfig(t), &recordingLogger{})
 
 	assert.NotNil(t, srv.systemMonitor)
@@ -338,6 +341,7 @@ func TestServernewapiwiringChar_APIServer(t *testing.T) {
 }
 
 func TestServernewapiwiringChar_RegistrationApprovalHook(t *testing.T) {
+	t.Parallel()
 	t.Run("ip-trust is the default and wires no manual-review hook", func(t *testing.T) {
 		logger := &recordingLogger{}
 		srv := servernewCharNewServer(t, servernewCharConfig(t), logger)
@@ -380,6 +384,7 @@ func TestServernewapiwiringChar_RegistrationApprovalHook(t *testing.T) {
 }
 
 func TestServernewapiwiringChar_ModuleCacheAndGitSync(t *testing.T) {
+	t.Parallel()
 	t.Run("a module cache is wired by default", func(t *testing.T) {
 		logger := &recordingLogger{}
 		srv := servernewCharNewServer(t, servernewCharConfig(t), logger)

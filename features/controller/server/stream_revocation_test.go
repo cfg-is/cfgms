@@ -134,6 +134,7 @@ func (e *revocationTestEnv) openStream(t *testing.T, ctx context.Context, revoke
 }
 
 func TestStreamRevocation_RevokedCertRefusedAtAdmission(t *testing.T) {
+	t.Parallel()
 	env := startRevocationServer(t, nil, time.Hour)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -178,6 +179,7 @@ func TestStreamRevocation_ValidCertCancelledAfterRevocation(t *testing.T) {
 }
 
 func TestStreamRevocation_LookupErrorRefusedAtAdmission(t *testing.T) {
+	t.Parallel()
 	env := startRevocationServer(t, errChecker{}, time.Hour)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

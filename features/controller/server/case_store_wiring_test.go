@@ -19,6 +19,7 @@ import (
 // Without this test, the same gap that caused /registration/ip-trust to 503
 // indefinitely (Issue #3096) can silently occur for /api/v1/cases.
 func TestServer_New_WiresCasesStoreIntoAPIServer(t *testing.T) {
+	t.Parallel()
 	logger := logging.NewNoopLogger()
 
 	tempDir := t.TempDir()

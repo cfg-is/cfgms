@@ -21,6 +21,7 @@ import (
 // root<->MSP crossing boundary (ADR-025 Amendment 3), so the seed must leave an active
 // access grant on each seeded child tenant — and nowhere else.
 func TestSeedFleetCascadeTestData_GrantsCrossingIntoChildTenants(t *testing.T) {
+	t.Parallel()
 	sm, err := interfaces.CreateOSSStorageManager(t.TempDir(), filepath.Join(t.TempDir(), "fleet-seed.db"))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sm.Close() })

@@ -206,6 +206,7 @@ func newRegistrationWorkflowTestConfig(t *testing.T, workflow string) *config.Co
 // sweeps its records are both wired. Any provider gap on this path now returns an
 // error from New instead of silently substituting a different admission policy.
 func TestServer_New_ManualReviewStartupValidatesPendingStore(t *testing.T) {
+	t.Parallel()
 	cfg := newRegistrationWorkflowTestConfig(t, "manual-review")
 
 	srv, err := New(cfg, logging.NewNoopLogger())
@@ -230,6 +231,7 @@ func TestServer_New_ManualReviewStartupValidatesPendingStore(t *testing.T) {
 // the default workflow declares nothing, so startup is unaffected by the
 // registration requirements and no manual-review hook is installed.
 func TestServer_New_IPTrustStartupRequiresNoPendingStore(t *testing.T) {
+	t.Parallel()
 	cfg := newRegistrationWorkflowTestConfig(t, "ip-trust")
 
 	srv, err := New(cfg, logging.NewNoopLogger())

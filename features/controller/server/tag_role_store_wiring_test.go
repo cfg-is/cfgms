@@ -22,6 +22,7 @@ import (
 // directly) passed. This asserts New() wires BOTH stores into the API server the
 // REST handlers actually read from.
 func TestServer_New_WiresTagAndRoleConfigStoresIntoAPIServer(t *testing.T) {
+	t.Parallel()
 	logger := logging.NewNoopLogger()
 
 	tempDir := t.TempDir()

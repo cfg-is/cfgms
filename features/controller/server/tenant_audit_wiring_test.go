@@ -24,6 +24,7 @@ import (
 // This test exercises the full production construction path via New(), not an
 // isolated manager with a hand-injected audit manager.
 func TestServer_TenantManager_AuditWiring_RecordsConfigSourceEvent(t *testing.T) {
+	t.Parallel()
 	tempDir := t.TempDir()
 	cfg := &config.Config{
 		ListenAddr: "127.0.0.1:0",

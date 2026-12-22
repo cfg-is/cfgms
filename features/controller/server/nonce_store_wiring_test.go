@@ -26,6 +26,7 @@ import (
 // while their handler tests passed. This test closes it for the nonce store, in
 // the same shape as TestServer_New_WiresCasesStoreIntoAPIServer (Issue #3605).
 func TestServer_New_WiresNonceStoreIntoAPIServer(t *testing.T) {
+	t.Parallel()
 	logger := logging.NewNoopLogger()
 
 	tempDir := t.TempDir()
