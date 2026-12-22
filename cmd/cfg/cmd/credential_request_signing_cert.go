@@ -71,6 +71,13 @@ pick it automatically while that connection is active. Without a session the
 legacy name signing-key is used. --signing-credential <name> stores (and later
 selects) the credential under an explicit name instead.
 
+A connection whose name begins with authenticator. (in any letter case) keeps its
+credential apart from the authenticators' credentials: the key is named
+signing-key._connection.<connection> and the certificate
+signing-cert._connection.<connection>.pem. The same holds for a connection name that
+begins with _connection. itself. A credential such a connection stored earlier under
+signing-key.<connection> is not chosen; run this command again to create its own.
+
 Under --authenticator <name> (or CFGMS_AUTHENTICATOR) the credential belongs to
 that authenticator's identity, not to the active connection: the key is named
 signing-key.authenticator.<name>, the certificate is written to
@@ -103,9 +110,11 @@ func init() {
 	credentialRequestSigningCertCmd.Flags().BoolVar(&credentialRequestSigningCertExportPlain, "export-plaintext-key", false, "also export the private key as a cleartext PEM file (development only; the key is always stored encrypted regardless)")
 	credentialRequestSigningCertCmd.Flags().StringVar(&credentialRequestSigningCertCertOut, "cert-out", "", "also write a copy of the issued certificate PEM to this path; the certificate is always written to its default path, "+
 		"which signing commands read: <user config dir>/cfgms/signing-cert.authenticator.<name>.pem under --authenticator <name>, "+
-		"else signing-cert.<connection>.pem; signing-cert.pem for the legacy signing-key")
+		"else signing-cert.<connection>.pem (signing-cert._connection.<connection>.pem when the connection name begins with authenticator. or _connection.); "+
+		"signing-cert.pem for the legacy signing-key")
 	credentialRequestSigningCertCmd.Flags().StringVar(&signingCredentialSelector, "signing-credential", "", "name the encrypted signing key is stored under; select it with the same flag when signing "+
 		"(default: signing-key.authenticator.<name> under --authenticator <name>, else signing-key.<active connection>, "+
+		"or signing-key._connection.<active connection> when the connection name begins with authenticator. or _connection., "+
 		"or the legacy signing-key when no session is active)")
 
 	credentialCmd.AddCommand(credentialRequestSigningCertCmd)
