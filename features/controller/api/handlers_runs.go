@@ -213,6 +213,11 @@ type operatorCertBindingError struct{ reason string }
 
 func (e *operatorCertBindingError) Error() string { return e.reason }
 
+// reasonRootAgentX509OperatorProof is the binding refusal of an X.509 operator proof whose
+// certificate is bound to a root agent account while
+// webauthn.allow_software_authenticators.root_agent_x509_operator_proof is off (Issue #7215).
+const reasonRootAgentX509OperatorProof = "signing certificate owner is a root agent account"
+
 // operatorCertBindingReason returns the audit reason when err is a binding or grant refusal,
 // and "" for any other failure.
 func operatorCertBindingReason(err error) string {
@@ -303,6 +308,11 @@ func (s *Server) verifyOperatorSigningCertificate(ctx context.Context, publicKey
 // account is loaded fresh on each call, so disabling it or removing its grant takes effect on
 // the next request instead of at certificate expiry. A failure to load the account is not a
 // binding refusal: it is reported as an ordinary error and fails closed.
+//
+// A certificate bound to a root agent account (rootAgentSession) is refused unless the
+// controller.cfg setting root_agent_x509_operator_proof is on (Issue #7215): such an
+// account's operator proof needs a TPM-attested key (ADR-021 Amendment 12) and the
+// controller cannot tell where a certificate's key is held.
 func (s *Server) verifyOperatorCertificateBinding(ctx context.Context, operatorCert *x509.Certificate) error {
 	principal, _ := ctx.Value(principalContextKey).(*Principal)
 	if principal == nil || !principal.AccountBound || principal.ID == "" {
@@ -321,6 +331,9 @@ func (s *Server) verifyOperatorCertificateBinding(ctx context.Context, operatorC
 	}
 	if !accountHoldsOperatorPayloadSigning(acct) {
 		return &operatorCertBindingError{reason: "signing certificate owner does not hold " + OperatorPayloadSignGrant}
+	}
+	if rootAgentSession(acct) && !s.SoftwareAuthenticatorRootAgentX509OperatorProof() {
+		return &operatorCertBindingError{reason: reasonRootAgentX509OperatorProof}
 	}
 	return nil
 }

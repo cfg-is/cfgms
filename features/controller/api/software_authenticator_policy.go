@@ -117,6 +117,25 @@ func (s *Server) SoftwareAuthenticatorRootAgentAccounts() bool {
 	return s.softwareAuthenticatorRootAgents
 }
 
+// SetSoftwareAuthenticatorRootAgentX509OperatorProof installs the controller.cfg setting
+// webauthn.allow_software_authenticators.root_agent_x509_operator_proof (Issue #7215).
+// Call after New() and before Start(). False, the default, refuses an X.509 operator
+// proof whose certificate is bound to a root agent account (rootAgentSession), because
+// that certificate's key is not TPM-attested (ADR-021 Amendment 12).
+func (s *Server) SetSoftwareAuthenticatorRootAgentX509OperatorProof(enabled bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.rootAgentX509OperatorProof = enabled
+}
+
+// SoftwareAuthenticatorRootAgentX509OperatorProof reports the setting installed by
+// SetSoftwareAuthenticatorRootAgentX509OperatorProof.
+func (s *Server) SoftwareAuthenticatorRootAgentX509OperatorProof() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.rootAgentX509OperatorProof
+}
+
 // rootAgentRefusalReason names the first root-agent condition acct fails, or "" when
 // acct is eligible. The root-agent setting is not part of it (the caller owns that
 // test). The conditions: the flag is set, the account is not cfgms-admin, it holds no
