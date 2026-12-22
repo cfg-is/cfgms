@@ -775,23 +775,6 @@ Read the caller's tenant script library: the list, and one script. Both resolve 
 
 Every write under `/api/v1/scripts` stays `script:admin` (or `script:publish` to publish).
 
-#### GET /api/v1/scripts/{id}
-
-Returns the latest version of one script from the library of the tenant the caller acts in. Inherited scripts are not read here.
-
-**Required permission:** `script:admin` at strong assurance, no presence tap; a caller with `workflow:execute` and not `script:admin` gets the run-pick view ([the library reads](#get-apiv1scripts-and-get-apiv1scriptsid)).
-
-An id that holds a character other than a letter, a digit, `-` or `_`, or is longer than 4096 characters, is refused with `400` `VALIDATION_ERROR` before the handler runs. A script the library does not hold answers `404`, and so does an id that cannot name a stored script (a reserved device name such as `CON`, or an id of 244 to 4096 characters), which is refused before the library is read. A library that could not be read (the store failed, or the stored record of the script does not parse or fails its integrity check) answers `503` with a generic message; the response carries nothing of the cause.
-
-| Status | Code | Meaning |
-|---|---|---|
-| 400 | `VALIDATION_ERROR` | The id holds a character other than a letter, a digit, `-` or `_`, or is longer than 4096 characters |
-| 400 | `TENANT_REQUIRED` | The caller acts in no tenant |
-| 401 | | Not authenticated |
-| 403 | `INSUFFICIENT_PERMISSIONS` | Neither `script:admin` nor `workflow:execute` |
-| 404 | `NOT_FOUND` | The script is not in the caller tenant's library, or the id cannot name a stored script |
-| 503 | `SERVICE_UNAVAILABLE` | No script library is configured, or the library could not be read |
-
 #### GET /api/v1/scripts/{id}/versions/{version}/permissions
 
 Reads the list of one version. No presence tap. The version is resolved from the caller's tenant library, then its ancestors; the nearest library holding the script id wins.
