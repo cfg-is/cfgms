@@ -506,8 +506,11 @@ func (h *WorkflowHandler) SetRunStartCheck(check func(ctx context.Context, start
 }
 
 // runStartRefusedError is a manual start the one start check refused; reason is its
-// refusal reason.
-type runStartRefusedError struct{ reason string }
+// refusal reason and shared says the run was of a version an ancestor shares.
+type runStartRefusedError struct {
+	reason string
+	shared bool
+}
 
 func (e *runStartRefusedError) Error() string { return "workflow start refused: " + e.reason }
 
@@ -528,7 +531,7 @@ func (h *WorkflowHandler) checkManualStart(ctx context.Context, principal *Princ
 	}
 	_, refusal := h.runStartFn(ctx, runStart{origin: runOriginPerson, person: principal, tenant: run.scope.tenant, content: content})
 	if refusal != nil {
-		return &runStartRefusedError{reason: refusal.Reason}
+		return &runStartRefusedError{reason: refusal.Reason, shared: run.share != nil}
 	}
 	return nil
 }
@@ -574,7 +577,7 @@ func (h *WorkflowHandler) refuseManualRunStart(w http.ResponseWriter, name strin
 	if errors.As(err, &refused) {
 		h.logger.Warn("Workflow start refused by the start check", "name", logging.SanitizeLogValue(name),
 			"reason", logging.SanitizeLogValue(refused.reason))
-		status, body := manualStartRefusal(refused.reason)
+		status, body := manualStartRefusal(refused)
 		h.sendJSON(w, status, body)
 		return
 	}
@@ -614,14 +617,19 @@ func (h *WorkflowHandler) refuseManualRunStart(w http.ResponseWriter, name strin
 // manualStartRefusal is the answer to a manual start the start check refused: 403
 // START_NOT_PERMITTED for a person who may not trigger the workflow in the run tenant, 409
 // SHARED_VERSION_NOT_VERIFIED for a shared version whose content no longer verifies (or
-// is not the content shared), 503 for a check that could not be made.
-func manualStartRefusal(reason string) (int, map[string]interface{}) {
-	switch reason {
-	case runStartReasonNotPermitted:
+// is not the content shared), 409 WORKFLOW_PUBLICATION_NOT_VERIFIED for a version of the
+// caller's chain whose publication no longer verifies, 503 for a check that could not be
+// made.
+func manualStartRefusal(refused *runStartRefusedError) (int, map[string]interface{}) {
+	switch {
+	case refused.reason == runStartReasonNotPermitted:
 		return http.StatusForbidden, map[string]interface{}{"error": "you may not start this workflow in this tenant", "code": "START_NOT_PERMITTED"}
-	case trigger.FireReasonVersionNotVerified:
+	case refused.reason == trigger.FireReasonVersionNotVerified && refused.shared:
 		return http.StatusConflict, map[string]interface{}{"error": "the shared workflow version is no longer published by its owner tenant",
 			"code": errCodeSharedVersionNotVerified}
+	case refused.reason == trigger.FireReasonVersionNotVerified:
+		return http.StatusConflict, map[string]interface{}{"error": "the version's publication no longer verifies; a person who may publish must publish it again",
+			"code": errCodePublicationNotVerified}
 	}
 	return http.StatusServiceUnavailable, map[string]interface{}{"error": "the workflow start could not be checked", "code": "START_CHECK_UNAVAILABLE"}
 }

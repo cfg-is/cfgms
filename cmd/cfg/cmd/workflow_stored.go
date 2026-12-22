@@ -279,7 +279,7 @@ var workflowCodeSentences = map[string]string{
 	"WORKFLOW_NOT_SHAREABLE":            "a shared workflow must not call other workflows (a workflow, error_workflow or composite step, at any depth), so this version cannot be shared or run through a share",
 	"WORKFLOW_SHARE_UNAVAILABLE":        "the root tenant cannot share workflows: it is not a sharing ancestor, so nothing it shares would reach any tenant",
 	"WORKFLOW_VERSION_NOT_PUBLISHED":    "only a published version can be shared; publish it first with 'cfg workflow publish <name> <version>'",
-	"WORKFLOW_PUBLICATION_NOT_VERIFIED": "the version's publication no longer verifies in your tenant; publish it again with 'cfg workflow publish <name> <version>'",
+	"WORKFLOW_PUBLICATION_NOT_VERIFIED": "the version's publication no longer verifies, so it was not shared or started; publish it again with 'cfg workflow publish <name> <version>'",
 	"WORKFLOW_VERSION_NOT_FOUND":        "your tenant stores no such version of the workflow",
 	"START_REFUSED":                     "the controller refused to start the workflow; nothing ran",
 	"FANOUT_UNAVAILABLE":                "a caller of the root tenant cannot fan out; run the workflow in one tenant at a time with 'cfg workflow execute --tenant'",

@@ -20,7 +20,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"runtime/debug"
 	"strconv"
 	"strings"
 	"testing"
@@ -174,11 +173,6 @@ func buildStewardForStatus(dir, ldflags string) (string, error) {
 	}
 	bin := filepath.Join(dir, name)
 	args := []string{"build", "-o", bin}
-	if testBinaryRace() {
-		// Same instrumentation as the test binary, so go build reuses its compiled
-		// dependencies from the build cache instead of compiling them all again.
-		args = append(args, "-race")
-	}
 	if ldflags != "" {
 		args = append(args, "-ldflags", ldflags)
 	}
@@ -189,19 +183,6 @@ func buildStewardForStatus(dir, ldflags string) (string, error) {
 		return "", fmt.Errorf("go build: %w: %s", err, out)
 	}
 	return bin, nil
-}
-
-func testBinaryRace() bool {
-	bi, ok := debug.ReadBuildInfo()
-	if !ok {
-		return false
-	}
-	for _, s := range bi.Settings {
-		if s.Key == "-race" {
-			return s.Value == "true"
-		}
-	}
-	return false
 }
 
 func statusRootLine(t *testing.T, bin string) string {

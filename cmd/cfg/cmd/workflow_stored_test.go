@@ -488,7 +488,7 @@ func TestWorkflowShare_EachRefusalCodeHasOneSentence(t *testing.T) {
 	}{
 		{404, "WORKFLOW_VERSION_NOT_FOUND", "your tenant stores no such version of the workflow"},
 		{409, "WORKFLOW_VERSION_NOT_PUBLISHED", "only a published version can be shared; publish it first"},
-		{409, "WORKFLOW_PUBLICATION_NOT_VERIFIED", "publication no longer verifies in your tenant"},
+		{409, "WORKFLOW_PUBLICATION_NOT_VERIFIED", "publication no longer verifies, so it was not shared or started"},
 		{409, "WORKFLOW_NOT_SHAREABLE", "must not call other workflows"},
 		{409, "WORKFLOW_SHARE_UNAVAILABLE", "the root tenant cannot share workflows"},
 	}
