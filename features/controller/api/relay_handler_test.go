@@ -189,6 +189,7 @@ func TestRelayHandler_NoGrant_Returns403(t *testing.T) {
 	cp := &recordingControlPlane{}
 	manager := newRelayRunManager(t)
 	handler := NewRelayHandler(cp, manager, newRelayTestHandler(), nil, logging.NewNoopLogger())
+	handler.SetLockdownChecker(newRelayStewardState(t, "device-1").lockdown)
 	handler.SetRunPermissionFilter(relayRuleServer())
 
 	ctx := context.Background()
@@ -226,6 +227,7 @@ func TestRelayHandler_ConsumedGrant_Returns403(t *testing.T) {
 	require.NoError(t, manager.EndGrant("device-1", "exec-consumed"))
 
 	handler := NewRelayHandler(cp, manager, newRelayTestHandler(), nil, logging.NewNoopLogger())
+	handler.SetLockdownChecker(newRelayStewardState(t, "device-1").lockdown)
 	handler.SetRunPermissionFilter(relayRuleServer())
 	handler.SetRunOriginChecker(live)
 
@@ -263,6 +265,7 @@ func TestRelayHandler_WrongDevice_Returns403(t *testing.T) {
 	require.NoError(t, manager.CreateGrant("device-B", "tenant-1", "exec-B", []string{"runs:read"}, time.Hour, origin))
 
 	handler := NewRelayHandler(cp, manager, newRelayTestHandler(), nil, logging.NewNoopLogger())
+	handler.SetLockdownChecker(newRelayStewardState(t, "device-A", "device-B").lockdown)
 	handler.SetRunPermissionFilter(relayRuleServer())
 	handler.SetRunOriginChecker(live)
 	ctx := context.Background()
@@ -302,6 +305,7 @@ func TestRelayHandler_ScopeEnforcement_Returns403(t *testing.T) {
 	// Use a handler that enforces "runs:write" permission.
 	apiHandler := newRelayForbiddenHandler("runs:write")
 	handler := NewRelayHandler(cp, manager, apiHandler, nil, logging.NewNoopLogger())
+	handler.SetLockdownChecker(newRelayStewardState(t, "device-1").lockdown)
 	handler.SetRunPermissionFilter(relayRuleServer())
 	handler.SetRunOriginChecker(live)
 	ctx := context.Background()
@@ -339,6 +343,7 @@ func TestRelayHandler_ValidGrant_RoutesRequest(t *testing.T) {
 
 	// Use the test handler that returns the principal's permissions.
 	handler := NewRelayHandler(cp, manager, newRelayTestHandler(), nil, logging.NewNoopLogger())
+	handler.SetLockdownChecker(newRelayStewardState(t, "device-1").lockdown)
 	handler.SetRunPermissionFilter(relayRuleServer())
 	handler.SetRunOriginChecker(live)
 	ctx := context.Background()
@@ -387,6 +392,7 @@ func TestRelayHandler_AdminPrincipal_NeverConstructed(t *testing.T) {
 	})
 
 	handler := NewRelayHandler(cp, manager, captureHandler, nil, logging.NewNoopLogger())
+	handler.SetLockdownChecker(newRelayStewardState(t, "device-1").lockdown)
 	handler.SetRunPermissionFilter(relayRuleServer())
 	handler.SetRunOriginChecker(live)
 	ctx := context.Background()
@@ -422,6 +428,7 @@ func TestRelayHandler_ExpiredGrant_Returns403(t *testing.T) {
 	time.Sleep(10 * time.Millisecond) // ensure TTL has elapsed
 
 	handler := NewRelayHandler(cp, manager, newRelayTestHandler(), nil, logging.NewNoopLogger())
+	handler.SetLockdownChecker(newRelayStewardState(t, "device-1").lockdown)
 	handler.SetRunPermissionFilter(relayRuleServer())
 	handler.SetRunOriginChecker(live)
 	ctx := context.Background()
@@ -468,6 +475,7 @@ func TestRelayHandler_AuthMiddlewareBypass(t *testing.T) {
 	require.NoError(t, manager.CreateGrant("device-1", "tenant-1", "exec-bypass", []string{"runs:read"}, time.Hour, origin))
 
 	handler := NewRelayHandler(cp, manager, wrapped, nil, logging.NewNoopLogger())
+	handler.SetLockdownChecker(newRelayStewardState(t, "device-1").lockdown)
 	handler.SetRunPermissionFilter(relayRuleServer())
 	handler.SetRunOriginChecker(live)
 	ctx := context.Background()
@@ -499,6 +507,7 @@ func TestRelayHandler_IgnoresNonRelayEvents(t *testing.T) {
 	cp := &recordingControlPlane{}
 	manager := newRelayRunManager(t)
 	handler := NewRelayHandler(cp, manager, newRelayTestHandler(), nil, logging.NewNoopLogger())
+	handler.SetLockdownChecker(newRelayStewardState(t, "device-1").lockdown)
 	handler.SetRunPermissionFilter(relayRuleServer())
 	ctx := context.Background()
 	require.NoError(t, handler.Start(ctx))
@@ -609,6 +618,7 @@ func TestRelayHandler_ResponseSignedOverV2(t *testing.T) {
 
 	cp := &recordingControlPlane{}
 	handler := NewRelayHandler(cp, newRelayRunManager(t), newRelayTestHandler(), signer, logging.NewNoopLogger())
+	handler.SetLockdownChecker(newRelayStewardState(t, "device-a", "device-b").lockdown)
 	handler.SetRunPermissionFilter(relayRuleServer())
 	ctx := context.Background()
 	require.NoError(t, handler.Start(ctx))
@@ -652,6 +662,7 @@ func TestRelayHandler_ResponseCarriesTheSignerChain(t *testing.T) {
 
 	cp := &recordingControlPlane{}
 	handler := NewRelayHandler(cp, newRelayRunManager(t), newRelayTestHandler(), signer, logging.NewNoopLogger())
+	handler.SetLockdownChecker(newRelayStewardState(t, "device-a").lockdown)
 	handler.SetRunPermissionFilter(relayRuleServer())
 	handler.SetSignerChains(chains)
 	ctx := context.Background()
@@ -715,6 +726,7 @@ func TestRelayHandler_ResponseVersionFollowsTheStewardConnection(t *testing.T) {
 
 	cp := &recordingControlPlane{}
 	handler := NewRelayHandler(cp, newRelayRunManager(t), newRelayTestHandler(), signer, logging.NewNoopLogger())
+	handler.SetLockdownChecker(newRelayStewardState(t, "device-floor", "device-current").lockdown)
 	handler.SetRunPermissionFilter(relayRuleServer())
 	handler.SetSigningVersionSource(commands.NewCapabilityResolver(reg, nil, logging.NewNoopLogger()))
 	ctx := context.Background()
@@ -785,6 +797,7 @@ func newRelaySignalsEnv(t *testing.T, stewardID string) *relaySignalsEnv {
 	live, origin := relayLiveOrigin(t, "tenant-1")
 	require.NoError(t, manager.CreateGrant(stewardID, "tenant-1", "exec-relay-signals", []string{"runs:read"}, time.Hour, origin))
 	handler := NewRelayHandler(tracker.Track(server), manager, newRelayTestHandler(), nil, logging.NewNoopLogger())
+	handler.SetLockdownChecker(newRelayStewardState(t, stewardID).lockdown)
 	handler.SetRunPermissionFilter(relayRuleServer())
 	handler.SetRunOriginChecker(live)
 	require.NoError(t, handler.Start(ctx))
@@ -865,6 +878,7 @@ func TestRelayHandler_RequestHasDeadline(t *testing.T) {
 		w.WriteHeader(http.StatusGatewayTimeout)
 	})
 	handler := NewRelayHandler(cp, manager, slow, nil, logging.NewNoopLogger())
+	handler.SetLockdownChecker(newRelayStewardState(t, "device-1").lockdown)
 	handler.SetRunPermissionFilter(relayRuleServer())
 	handler.SetRunOriginChecker(live)
 	handler.requestTimeout = 50 * time.Millisecond
@@ -908,6 +922,7 @@ func TestRelayHandler_SecondConcurrentRequestForSameExecutionRefused(t *testing.
 		w.WriteHeader(http.StatusOK)
 	})
 	handler := NewRelayHandler(cp, manager, blocking, nil, logging.NewNoopLogger())
+	handler.SetLockdownChecker(newRelayStewardState(t, "device-1").lockdown)
 	handler.SetRunPermissionFilter(relayRuleServer())
 	handler.SetRunOriginChecker(live)
 

@@ -99,8 +99,9 @@ func (s *DatabaseStewardStore) RegisterSteward(ctx context.Context, record *busi
 			(id, tenant_id, hostname, platform, arch, version, ip_address, status,
 			 registered_at, last_seen, last_heartbeat_at,
 			 device_id, identity_key_pub, key_protection_level, key_algorithm, last_provenance_json, hidden, health_reasons, capabilities,
-			 launcher_version, launcher_sha256, launcher_change_state, launcher_change_version)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NULL,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)`,
+			 launcher_version, launcher_sha256, launcher_change_state, launcher_change_version,
+			 launcher_declared_version, launcher_placement_state, launcher_placement_error)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NULL,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25)`,
 		record.ID,
 		record.TenantID,
 		record.Hostname,
@@ -123,6 +124,9 @@ func (s *DatabaseStewardStore) RegisterSteward(ctx context.Context, record *busi
 		record.LauncherSHA256,
 		record.LauncherChangeState,
 		record.LauncherChangeVersion,
+		record.LauncherDeclaredVersion,
+		record.LauncherPlacementState,
+		record.LauncherPlacementError,
 	)
 	if err != nil {
 		return s.classifyRegisterError(ctx, record.ID, err)
@@ -208,7 +212,8 @@ func (s *DatabaseStewardStore) GetSteward(ctx context.Context, stewardID string)
 		SELECT id, tenant_id, hostname, platform, arch, version, ip_address, status,
 		       registered_at, last_seen, last_heartbeat_at,
 		       device_id, identity_key_pub, key_protection_level, key_algorithm, last_provenance_json, hidden, health_reasons, capabilities,
-		       launcher_version, launcher_sha256, launcher_change_state, launcher_change_version
+		       launcher_version, launcher_sha256, launcher_change_state, launcher_change_version,
+		       launcher_declared_version, launcher_placement_state, launcher_placement_error
 		FROM steward_records WHERE id = $1`, stewardID)
 	return scanStewardDBRow(row)
 }
@@ -231,7 +236,8 @@ func (s *DatabaseStewardStore) GetStewardByDeviceID(ctx context.Context, deviceI
 		SELECT id, tenant_id, hostname, platform, arch, version, ip_address, status,
 		       registered_at, last_seen, last_heartbeat_at,
 		       device_id, identity_key_pub, key_protection_level, key_algorithm, last_provenance_json, hidden, health_reasons, capabilities,
-		       launcher_version, launcher_sha256, launcher_change_state, launcher_change_version
+		       launcher_version, launcher_sha256, launcher_change_state, launcher_change_version,
+		       launcher_declared_version, launcher_placement_state, launcher_placement_error
 		FROM steward_records WHERE device_id = $1 ORDER BY (status = 'deregistered') ASC, id ASC LIMIT 1`, deviceID)
 	return scanStewardDBRow(row)
 }
@@ -248,7 +254,8 @@ func (s *DatabaseStewardStore) GetStewardByDeviceIDForTenant(ctx context.Context
 		SELECT id, tenant_id, hostname, platform, arch, version, ip_address, status,
 		       registered_at, last_seen, last_heartbeat_at,
 		       device_id, identity_key_pub, key_protection_level, key_algorithm, last_provenance_json, hidden, health_reasons, capabilities,
-		       launcher_version, launcher_sha256, launcher_change_state, launcher_change_version
+		       launcher_version, launcher_sha256, launcher_change_state, launcher_change_version,
+		       launcher_declared_version, launcher_placement_state, launcher_placement_error
 		FROM steward_records WHERE device_id = $1 AND tenant_id = $2 ORDER BY (status = 'deregistered') ASC, id ASC LIMIT 1`,
 		deviceID, tenantID)
 	return scanStewardDBRow(row)
@@ -260,7 +267,8 @@ func (s *DatabaseStewardStore) ListStewards(ctx context.Context) ([]*business.St
 		SELECT id, tenant_id, hostname, platform, arch, version, ip_address, status,
 		       registered_at, last_seen, last_heartbeat_at,
 		       device_id, identity_key_pub, key_protection_level, key_algorithm, last_provenance_json, hidden, health_reasons, capabilities,
-		       launcher_version, launcher_sha256, launcher_change_state, launcher_change_version
+		       launcher_version, launcher_sha256, launcher_change_state, launcher_change_version,
+		       launcher_declared_version, launcher_placement_state, launcher_placement_error
 		FROM steward_records ORDER BY registered_at ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("database: failed to list stewards: %w", err)
@@ -275,7 +283,8 @@ func (s *DatabaseStewardStore) ListStewardsByStatus(ctx context.Context, status 
 		SELECT id, tenant_id, hostname, platform, arch, version, ip_address, status,
 		       registered_at, last_seen, last_heartbeat_at,
 		       device_id, identity_key_pub, key_protection_level, key_algorithm, last_provenance_json, hidden, health_reasons, capabilities,
-		       launcher_version, launcher_sha256, launcher_change_state, launcher_change_version
+		       launcher_version, launcher_sha256, launcher_change_state, launcher_change_version,
+		       launcher_declared_version, launcher_placement_state, launcher_placement_error
 		FROM steward_records WHERE status = $1 ORDER BY registered_at ASC`,
 		string(status))
 	if err != nil {
@@ -410,8 +419,9 @@ func (s *DatabaseStewardStore) SetHealthReasons(ctx context.Context, stewardID s
 	return tx.Commit()
 }
 
-// SetLauncherIdentity replaces the launcher version, hash and change status on the record.
-func (s *DatabaseStewardStore) SetLauncherIdentity(ctx context.Context, stewardID, launcherVersion, launcherSHA256, changeState, changeVersion string) error {
+// SetLauncherIdentity replaces the launcher report (version, hash, change
+// status, declared version and placement status) on the record.
+func (s *DatabaseStewardStore) SetLauncherIdentity(ctx context.Context, stewardID string, r business.LauncherReport) error {
 	tenantID, err := s.fetchStewardTenant(ctx, stewardID)
 	if err != nil {
 		return err
@@ -429,8 +439,11 @@ func (s *DatabaseStewardStore) SetLauncherIdentity(ctx context.Context, stewardI
 
 	res, err := tx.ExecContext(ctx, `
 		UPDATE steward_records SET launcher_version = $2, launcher_sha256 = $3,
-			launcher_change_state = $4, launcher_change_version = $5 WHERE id = $1`,
-		stewardID, launcherVersion, launcherSHA256, changeState, changeVersion)
+			launcher_change_state = $4, launcher_change_version = $5,
+			launcher_declared_version = $6, launcher_placement_state = $7, launcher_placement_error = $8
+		WHERE id = $1`,
+		stewardID, r.LauncherVersion, r.LauncherSHA256, r.LauncherChangeState, r.LauncherChangeVersion,
+		r.LauncherDeclaredVersion, r.LauncherPlacementState, r.LauncherPlacementError)
 	if err != nil {
 		return fmt.Errorf("database: failed to set launcher identity for steward %s: %w", stewardID, err)
 	}
@@ -724,7 +737,8 @@ func (s *DatabaseStewardStore) GetStewardsSeen(ctx context.Context, since time.T
 		SELECT id, tenant_id, hostname, platform, arch, version, ip_address, status,
 		       registered_at, last_seen, last_heartbeat_at,
 		       device_id, identity_key_pub, key_protection_level, key_algorithm, last_provenance_json, hidden, health_reasons, capabilities,
-		       launcher_version, launcher_sha256, launcher_change_state, launcher_change_version
+		       launcher_version, launcher_sha256, launcher_change_state, launcher_change_version,
+		       launcher_declared_version, launcher_placement_state, launcher_placement_error
 		FROM steward_records WHERE last_seen > $1 ORDER BY last_seen DESC`,
 		since)
 	if err != nil {
@@ -754,6 +768,7 @@ func scanStewardDBRow(row *sql.Row) (*business.StewardRecord, error) {
 		&statusStr, &registeredAt, &lastSeen, &lastHeartbeat,
 		&r.DeviceID, &keyPub, &r.KeyProtectionLevel, &r.KeyAlgorithm, &r.LastProvenanceJSON, &r.Hidden, &reasonsJSON, &capabilitiesJSON,
 		&r.LauncherVersion, &r.LauncherSHA256, &r.LauncherChangeState, &r.LauncherChangeVersion,
+		&r.LauncherDeclaredVersion, &r.LauncherPlacementState, &r.LauncherPlacementError,
 	)
 	if err == sql.ErrNoRows {
 		return nil, business.ErrStewardNotFound
@@ -788,6 +803,7 @@ func scanStewardDBRows(rows *sql.Rows) ([]*business.StewardRecord, error) {
 			&statusStr, &registeredAt, &lastSeen, &lastHeartbeat,
 			&r.DeviceID, &keyPub, &r.KeyProtectionLevel, &r.KeyAlgorithm, &r.LastProvenanceJSON, &r.Hidden, &reasonsJSON, &capabilitiesJSON,
 			&r.LauncherVersion, &r.LauncherSHA256, &r.LauncherChangeState, &r.LauncherChangeVersion,
+			&r.LauncherDeclaredVersion, &r.LauncherPlacementState, &r.LauncherPlacementError,
 		); err != nil {
 			return nil, fmt.Errorf("database: failed to scan steward row: %w", err)
 		}

@@ -953,9 +953,17 @@ paths:
       description: >-
         Requires script:admin or workflow:execute at strong assurance; no tap. The
         script is read from the library of the tenant the caller acts in only. A
-        caller with script:admin gets the script with its content, hash and
-        signature. A caller that holds workflow:execute and not script:admin gets
-        the run-pick view (ScriptRunPick) and never the script content.
+        caller with script:admin gets the latest version of the script with its
+        content, hash and signature. A caller that holds workflow:execute and not
+        script:admin gets the run-pick view (ScriptRunPick) and never the script
+        content. An id outside the id character set, or longer than 4096
+        characters, is 400 VALIDATION_ERROR before the handler runs. A script the
+        library does not hold, and an id that cannot name a stored script (a
+        reserved device name such as CON, or an id of 244 to 4096 characters), are
+        404;
+        a library that could not be read (the store failed, or the stored record
+        does not parse or fails its integrity check) is 503 with a generic message
+        and nothing of the cause.
       operationId: getScript
       tags:
         - Scripts
@@ -972,6 +980,17 @@ paths:
                       - type: object
                         description: The script with its content (script:admin)
                       - $ref: '#/components/schemas/ScriptRunPick'
+        '400':
+          description: >-
+            VALIDATION_ERROR (the id holds a character other than a letter, a
+            digit, a dash or an underscore, or is longer than 4096 characters) or
+            TENANT_REQUIRED (the caller acts in no tenant)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
         '403':
           description: INSUFFICIENT_PERMISSIONS (neither script:admin nor workflow:execute)
           content:
@@ -979,7 +998,21 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '404':
-          $ref: '#/components/responses/NotFound'
+          description: >-
+            NOT_FOUND: the script is not in the caller tenant's library, or the id
+            cannot name a stored script
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: >-
+            SERVICE_UNAVAILABLE: no script library is configured, or the library
+            could not be read
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   /scripts/{id}/versions:
     post:
@@ -1408,7 +1441,13 @@ paths:
         assigns, and result_detail "not run: the same script run was already
         queued for this device"; nothing is queued for it and the queue keeps
         the earlier run's entry. A run whose jobs are all cancelled ends
-        cancelled. Each job of
+        cancelled. An inline command job whose queue entry expired (24 hours
+        after it was queued, by default) ends expired with result_code expired
+        and result_detail "expired, not run" when the command was never sent,
+        or no_result with "sent, no result reported" when it was sent and never
+        reported; both carry a completion time and count as failed. While an
+        inline command job is open, dispatched_at is when its command was first
+        handed to the steward. Each job of
         a library script run carries
         script_version and script_hash, the pinned version and its content hash;
         for a job that ran they are what its steward received. Requires
@@ -1839,7 +1878,7 @@ paths:
         '404':
           description: Unknown workflow, TENANT_NOT_FOUND for a tenant the caller may not act in, or VERSION_NOT_FOUND for a named version the owner does not hold
         '409':
-          description: WORKFLOW_NAME_AMBIGUOUS (with holders), CONTENT_HASH_MISMATCH, SHARED_VERSION_NOT_VERIFIED, APPROVAL_PENDING (a start under an automation grant of a version that awaits an approval for automation), WORKFLOW_NOT_SHAREABLE (a shared version that calls other workflows), VERSION_NOT_LATEST or VERSION_NOT_PUBLISHED (a named version that is not the latest, or carries no Publication). The body is {"error", "code"}; nothing started.
+          description: WORKFLOW_NAME_AMBIGUOUS (with holders), CONTENT_HASH_MISMATCH, SHARED_VERSION_NOT_VERIFIED, WORKFLOW_PUBLICATION_NOT_VERIFIED (the version that runs carries a Publication that no longer verifies, with or without a script step), APPROVAL_PENDING (a start under an automation grant of a version that awaits an approval for automation), WORKFLOW_NOT_SHAREABLE (a shared version that calls other workflows), VERSION_NOT_LATEST or VERSION_NOT_PUBLISHED (a named version that is not the latest, or carries no Publication). The body is {"error", "code"}; nothing started.
         '500':
           description: The engine could not start the run
         '503':

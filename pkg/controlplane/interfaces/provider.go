@@ -27,6 +27,12 @@ import (
 // try a peer" from a genuine transport failure worth surfacing as-is.
 var ErrStewardNotConnected = errors.New("steward not connected")
 
+// ErrDeliveryOutcomeUnknown is wrapped into a SendCommand error, beside
+// ErrStewardNotConnected, when the command was forwarded to a peer node and the
+// forward failed in a way that does not show whether the peer delivered it. An
+// ErrStewardNotConnected without it means the command never left.
+var ErrDeliveryOutcomeUnknown = errors.New("command delivery outcome unknown")
+
 // ErrIdentityRejected reports that the controller definitively refused the
 // steward's identity: the control channel was refused as unauthenticated or not
 // approved (unknown, deregistered or revoked steward). It is never returned for an

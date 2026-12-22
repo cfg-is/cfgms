@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	common "github.com/cfgis/cfgms/api/proto/common"
 	controller "github.com/cfgis/cfgms/api/proto/controller"
@@ -83,12 +85,55 @@ var launcherIdentityRewriteJitter = func(stewardID string) time.Duration {
 }
 
 // launcherIdentity is a steward's reported launcher version and binary hash,
-// and the state and target version of its most recent launcher change.
+// the state and target version of its most recent launcher change, and the
+// launcher version declared to it with its placement state and error.
 type launcherIdentity struct {
 	version       string
 	sha256        string
 	changeState   string
 	changeVersion string
+
+	declaredVersion string
+	placementState  string
+	placementError  string
+}
+
+// launcherIdentityOf returns the launcher identity a launcher report carries.
+func launcherIdentityOf(r business.LauncherReport) launcherIdentity {
+	return launcherIdentity{
+		version: r.LauncherVersion, sha256: r.LauncherSHA256,
+		changeState: r.LauncherChangeState, changeVersion: r.LauncherChangeVersion,
+		declaredVersion: r.LauncherDeclaredVersion,
+		placementState:  r.LauncherPlacementState, placementError: r.LauncherPlacementError,
+	}
+}
+
+// report returns id as a launcher report.
+func (id launcherIdentity) report() business.LauncherReport {
+	return business.LauncherReport{
+		LauncherVersion: id.version, LauncherSHA256: id.sha256,
+		LauncherChangeState: id.changeState, LauncherChangeVersion: id.changeVersion,
+		LauncherDeclaredVersion: id.declaredVersion,
+		LauncherPlacementState:  id.placementState, LauncherPlacementError: id.placementError,
+	}
+}
+
+// infoLauncherIdentity returns the launcher identity on a registry entry.
+func infoLauncherIdentity(info *StewardInfo) launcherIdentity {
+	return launcherIdentity{
+		version: info.LauncherVersion, sha256: info.LauncherSHA256,
+		changeState: info.LauncherChangeState, changeVersion: info.LauncherChangeVersion,
+		declaredVersion: info.LauncherDeclaredVersion,
+		placementState:  info.LauncherPlacementState, placementError: info.LauncherPlacementError,
+	}
+}
+
+// setInfoLauncherIdentity copies id onto a registry entry.
+func setInfoLauncherIdentity(info *StewardInfo, id launcherIdentity) {
+	info.LauncherVersion, info.LauncherSHA256 = id.version, id.sha256
+	info.LauncherChangeState, info.LauncherChangeVersion = id.changeState, id.changeVersion
+	info.LauncherDeclaredVersion = id.declaredVersion
+	info.LauncherPlacementState, info.LauncherPlacementError = id.placementState, id.placementError
 }
 
 // launcherIdentityState is this node's last persistence attempt for one
@@ -255,6 +300,15 @@ type StewardInfo struct {
 	// when none was reported.
 	LauncherChangeState   string
 	LauncherChangeVersion string
+
+	// LauncherDeclaredVersion, LauncherPlacementState and LauncherPlacementError
+	// are the launcher version declared in the last config the steward applied
+	// and whether placing it failed ("none", "ok" or "failed", with the reason
+	// only for "failed"), as the steward last reported them, set alongside the launcher identity.
+	// Empty when none was reported.
+	LauncherDeclaredVersion string
+	LauncherPlacementState  string
+	LauncherPlacementError  string
 
 	// Tags holds the controller-assigned tags for this steward (Issue #3494).
 	// Populated only by ListFleetStewards; never by GetStewardInfo, so
@@ -1209,8 +1263,12 @@ func healthReasonsEqual(a, b []business.HealthReasonRecord) bool {
 // when it is at most maxVersionLen bytes of printable ASCII, the hash when it is
 // 64 hex digits (stored lowercase).
 //
-// The identity (version and hash) and the launcher change status (state and
-// target version) are independent. The identity follows an all-or-nothing rule:
+// The identity (version and hash), the launcher change status (state and
+// target version) and the placement status (declared version, placement state
+// and error) are independent. The placement status follows the change status
+// rule: it is replaced only by a heartbeat carrying a valid non-empty
+// placement state (see validLauncherPlacement), an empty state keeps the
+// stored status and an unknown state drops only the placement fields. The identity follows an all-or-nothing rule:
 // a heartbeat with a non-empty but invalid identity value leaves the stored
 // identity alone, one that carries neither value also leaves it, and one that
 // carries either replaces both. The change status is replaced only by a
@@ -1222,17 +1280,15 @@ func healthReasonsEqual(a, b []business.HealthReasonRecord) bool {
 // what this node last wrote, or when that write is older than
 // launcherIdentityRewriteInterval (jittered per steward). A failed write, or one
 // that found no durable record, is retried after launcherIdentityRetryBackoff.
-func (s *ControllerService) RecordLauncherIdentity(stewardID, launcherVersion, launcherSHA256, changeState, changeVersion string) {
-	parts := s.validHeartbeatIdentity(stewardID, launcherVersion, launcherSHA256, changeState, changeVersion)
+func (s *ControllerService) RecordLauncherIdentity(stewardID string, r business.LauncherReport) {
+	parts := s.validHeartbeatIdentity(stewardID, r)
 	if parts == (launcherIdentity{}) {
 		return
 	}
 
 	s.mu.Lock()
 	if info, ok := s.stewards[stewardID]; ok {
-		cur := launcherIdentity{info.LauncherVersion, info.LauncherSHA256, info.LauncherChangeState, info.LauncherChangeVersion}.overlay(parts)
-		info.LauncherVersion, info.LauncherSHA256 = cur.version, cur.sha256
-		info.LauncherChangeState, info.LauncherChangeVersion = cur.changeState, cur.changeVersion
+		setInfoLauncherIdentity(info, infoLauncherIdentity(info).overlay(parts))
 	}
 	s.mu.Unlock()
 
@@ -1240,7 +1296,8 @@ func (s *ControllerService) RecordLauncherIdentity(stewardID, launcherVersion, l
 }
 
 // overlay returns id with the parts present in p replacing it: the identity pair
-// when p carries a version or a hash, the change pair when p carries a state.
+// when p carries a version or a hash, the change pair when p carries a state,
+// the placement group when p carries a placement state.
 func (id launcherIdentity) overlay(p launcherIdentity) launcherIdentity {
 	if p.version != "" || p.sha256 != "" {
 		id.version, id.sha256 = p.version, p.sha256
@@ -1248,15 +1305,20 @@ func (id launcherIdentity) overlay(p launcherIdentity) launcherIdentity {
 	if p.changeState != "" {
 		id.changeState, id.changeVersion = p.changeState, p.changeVersion
 	}
+	if p.placementState != "" {
+		id.declaredVersion, id.placementState, id.placementError = p.declaredVersion, p.placementState, p.placementError
+	}
 	return id
 }
 
 // validHeartbeatIdentity returns the valid parts of a heartbeat's launcher
 // values: the identity pair when both are valid, the change pair when it is
-// valid. A part that is absent or invalid is left empty. Invalid parts are
-// logged with sanitized values.
-func (s *ControllerService) validHeartbeatIdentity(stewardID, launcherVersion, launcherSHA256, changeState, changeVersion string) launcherIdentity {
+// valid, the placement group when its state is valid. A part that is absent or
+// invalid is left empty. Invalid parts are logged with sanitized values.
+func (s *ControllerService) validHeartbeatIdentity(stewardID string, r business.LauncherReport) launcherIdentity {
 	var parts launcherIdentity
+	launcherVersion, launcherSHA256 := r.LauncherVersion, r.LauncherSHA256
+	changeState, changeVersion := r.LauncherChangeState, r.LauncherChangeVersion
 	v, h := validLauncherVersion(launcherVersion), validLauncherSHA256(launcherSHA256)
 	if (launcherVersion != "" && v == "") || (launcherSHA256 != "" && h == "") {
 		s.logger.Debug("Dropping heartbeat launcher identity with an invalid value",
@@ -1272,7 +1334,63 @@ func (s *ControllerService) validHeartbeatIdentity(stewardID, launcherVersion, l
 			"state", logging.SanitizeLogValue(changeState),
 			"version", logging.SanitizeLogValue(changeVersion))
 	}
+	if state, declared, reason, ok := validLauncherPlacement(r.LauncherPlacementState, r.LauncherDeclaredVersion, r.LauncherPlacementError); ok {
+		parts.placementState, parts.declaredVersion, parts.placementError = state, declared, reason
+	} else {
+		s.logger.Debug("Dropping heartbeat launcher placement with an unknown state",
+			"steward_id", logging.SanitizeLogValue(stewardID),
+			"state", logging.SanitizeLogValue(r.LauncherPlacementState))
+	}
 	return parts
+}
+
+// Launcher placement states a steward reports (pkg/controlplane/types).
+const (
+	launcherPlacementNone   = types.LauncherPlacementNone
+	launcherPlacementOK     = types.LauncherPlacementOK
+	launcherPlacementFailed = types.LauncherPlacementFailed
+)
+
+// validLauncherPlacement validates a reported launcher placement group. An
+// empty state means "not reported" (an older steward, or one that has not yet
+// observed any config) and returns an empty group with ok true, so the stored
+// group is kept. An unknown state is invalid. "none" carries no declared
+// version and no error. With "ok" or "failed" the declared version is kept
+// when it is empty or a semantic version within maxVersionLen and otherwise
+// replaced by "" (the state is kept); the error is kept only with "failed",
+// with control and other non-printable characters removed and cut to
+// types.MaxLauncherPlacementErrorLen bytes.
+func validLauncherPlacement(state, declared, reason string) (st, decl, errText string, ok bool) {
+	switch state {
+	case "":
+		return "", "", "", true
+	case launcherPlacementNone:
+		return state, "", "", true
+	case launcherPlacementOK, launcherPlacementFailed:
+	default:
+		return "", "", "", false
+	}
+	if declared != "" && (len(declared) > maxVersionLen || !cfgversion.IsSemantic(declared)) {
+		declared = ""
+	}
+	if state != launcherPlacementFailed {
+		return state, declared, "", true
+	}
+	return state, declared, printableLauncherError(reason), true
+}
+
+// printableLauncherError removes control characters, other non-printable
+// characters and invalid UTF-8 from a steward-reported placement error and cuts
+// it to types.MaxLauncherPlacementErrorLen bytes on a rune boundary.
+func printableLauncherError(reason string) string {
+	var b strings.Builder
+	for _, r := range reason {
+		if r == utf8.RuneError || !unicode.IsPrint(r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return types.TruncateLauncherPlacementError(b.String())
 }
 
 // validLauncherChange validates a reported launcher change. An empty state with
@@ -1349,8 +1467,8 @@ func (s *ControllerService) writeLauncherIdentity(stewardID string, parts launch
 	if err != nil {
 		return parts, err
 	}
-	id := launcherIdentity{rec.LauncherVersion, rec.LauncherSHA256, rec.LauncherChangeState, rec.LauncherChangeVersion}.overlay(parts)
-	err = s.stewardStore.SetLauncherIdentity(ctx, stewardID, id.version, id.sha256, id.changeState, id.changeVersion)
+	id := launcherIdentityOf(business.LauncherReportOf(rec)).overlay(parts)
+	err = s.stewardStore.SetLauncherIdentity(ctx, stewardID, id.report())
 	return id, err
 }
 
@@ -2235,19 +2353,17 @@ func (f registryFacts) stewardInfo(deviceID string, dna *common.DNA) *StewardInf
 	if dna == nil {
 		dna = &common.DNA{Id: deviceID}
 	}
-	return &StewardInfo{
-		ID:                    deviceID,
-		TenantID:              f.tenantID,
-		Version:               f.version,
-		DNA:                   dna,
-		LastHeartbeat:         f.storedAt,
-		Status:                f.status,
-		Metrics:               make(map[string]string),
-		LauncherVersion:       f.launcher.version,
-		LauncherSHA256:        f.launcher.sha256,
-		LauncherChangeState:   f.launcher.changeState,
-		LauncherChangeVersion: f.launcher.changeVersion,
+	info := &StewardInfo{
+		ID:            deviceID,
+		TenantID:      f.tenantID,
+		Version:       f.version,
+		DNA:           dna,
+		LastHeartbeat: f.storedAt,
+		Status:        f.status,
+		Metrics:       make(map[string]string),
 	}
+	setInfoLauncherIdentity(info, f.launcher)
+	return info
 }
 
 // fleetTenantFallback returns the tenant recorded on the DNA history record
@@ -2277,10 +2393,7 @@ func mergeStewardRecord(f registryFacts, sr *business.StewardRecord) registryFac
 		f.storedAt = sr.RegisteredAt
 	}
 	f.version = sr.Version
-	f.launcher = launcherIdentity{
-		version: sr.LauncherVersion, sha256: sr.LauncherSHA256,
-		changeState: sr.LauncherChangeState, changeVersion: sr.LauncherChangeVersion,
-	}
+	f.launcher = launcherIdentityOf(business.LauncherReportOf(sr))
 	return f
 }
 
@@ -2297,35 +2410,86 @@ const (
 	// The state and target version of the most recent launcher change.
 	FleetLauncherChangeStateAttr   = "steward.launcher.change_state"
 	FleetLauncherChangeVersionAttr = "steward.launcher.change_version"
+	// The launcher version declared to the steward and whether placing it
+	// failed ("none", "ok" or "failed"), with the reason for "failed".
+	FleetLauncherDeclaredVersionAttr = "steward.launcher.declared_version"
+	FleetLauncherPlacementStateAttr  = "steward.launcher.placement_state"
+	FleetLauncherPlacementErrorAttr  = "steward.launcher.placement_error"
 )
 
 // FleetDNAAttributes builds the attribute map the fleet index serves for a
-// steward: the flattened DNA fragments, ctrlTags merged into "tags", and
-// "steward.version", "steward.launcher.version", "steward.launcher.sha256",
-// "steward.launcher.change_state" and "steward.launcher.change_version" set
-// from info.Version and the info.Launcher* fields, each
-// when it is non-empty and no fragment already supplied the key. The steward
-// adds these keys to its local DNA attribute map, which feeds its DNA hash and
-// observe-sweep baseline, but no DNA fragment it publishes carries them; the
-// controller stores only fragments. The heartbeat (or the durable record it was
-// persisted to) is therefore their source. The returned map is fresh on every
-// call (nil only when there is nothing to report).
+// steward: the flattened DNA fragments with "platform" and "arch" derived from
+// the reported "os" and "cpu_arch" (sdna.WithPlatformArch), ctrlTags merged into "tags",
+// "steward.version" set from info.Version when it is non-empty and no fragment
+// already supplied the key, and the steward.launcher.* attributes set by
+// SetLauncherAttributes from the info.Launcher* fields. The steward adds the
+// version and launcher identity keys to its local DNA attribute map, which
+// feeds its DNA hash and observe-sweep baseline, but no DNA fragment it
+// publishes carries them; the controller stores only fragments. The heartbeat
+// (or the durable record it was persisted to) is therefore their source. The
+// returned map is fresh on every call (nil only when there is nothing to
+// report).
 func FleetDNAAttributes(info *StewardInfo, ctrlTags []string) map[string]string {
 	if info == nil {
 		return nil
 	}
 	var attrs map[string]string
 	if info.DNA != nil {
-		attrs = FlattenDNAFragments(info.DNA.Fragments)
+		attrs = sdna.WithPlatformArch(FlattenDNAFragments(info.DNA.Fragments))
 	}
 	if len(ctrlTags) > 0 {
 		attrs = MergeControllerTags(attrs, ctrlTags)
 	}
 	attrs = setAttrUnlessPresent(attrs, FleetVersionAttr, info.Version)
-	attrs = setAttrUnlessPresent(attrs, FleetLauncherVersionAttr, info.LauncherVersion)
-	attrs = setAttrUnlessPresent(attrs, FleetLauncherSHA256Attr, info.LauncherSHA256)
-	attrs = setAttrUnlessPresent(attrs, FleetLauncherChangeStateAttr, info.LauncherChangeState)
-	return setAttrUnlessPresent(attrs, FleetLauncherChangeVersionAttr, info.LauncherChangeVersion)
+	return SetLauncherAttributes(attrs, infoLauncherIdentity(info).report())
+}
+
+// FleetLauncherAttrPrefix starts every fleet attribute that carries the
+// launcher identity, change status or placement status of a steward.
+const FleetLauncherAttrPrefix = "steward.launcher."
+
+// SetLauncherAttributes makes the controller's validated launcher values
+// authoritative for every steward.launcher.* attribute: it removes every key
+// with FleetLauncherAttrPrefix from attrs, whatever its source (a DNA
+// fragment is published by the steward and never passes the heartbeat
+// validation: the placement state set, the printable filter or the length
+// cap), and then sets "steward.launcher.version", "steward.launcher.sha256",
+// "steward.launcher.change_state", "steward.launcher.change_version",
+// "steward.launcher.declared_version", "steward.launcher.placement_state" and
+// "steward.launcher.placement_error" from r, each when it is non-empty. r is
+// what RecordLauncherIdentity validated and stored (the registry entry or the
+// durable record). attrs is changed in place and returned, allocated only when
+// a value is set.
+func SetLauncherAttributes(attrs map[string]string, r business.LauncherReport) map[string]string {
+	for k := range attrs {
+		if strings.HasPrefix(k, FleetLauncherAttrPrefix) {
+			delete(attrs, k)
+		}
+	}
+	for _, kv := range [...][2]string{
+		{FleetLauncherVersionAttr, r.LauncherVersion},
+		{FleetLauncherSHA256Attr, r.LauncherSHA256},
+		{FleetLauncherChangeStateAttr, r.LauncherChangeState},
+		{FleetLauncherChangeVersionAttr, r.LauncherChangeVersion},
+		{FleetLauncherDeclaredVersionAttr, r.LauncherDeclaredVersion},
+		{FleetLauncherPlacementStateAttr, r.LauncherPlacementState},
+		{FleetLauncherPlacementErrorAttr, r.LauncherPlacementError},
+	} {
+		if kv[1] == "" {
+			continue
+		}
+		if attrs == nil {
+			attrs = make(map[string]string, 8)
+		}
+		attrs[kv[0]] = kv[1]
+	}
+	return attrs
+}
+
+// LauncherReportOfInfo returns the validated launcher values on a registry
+// entry.
+func LauncherReportOfInfo(info *StewardInfo) business.LauncherReport {
+	return infoLauncherIdentity(info).report()
 }
 
 // setAttrUnlessPresent sets attrs[key] to value when value is non-empty and
@@ -2338,7 +2502,7 @@ func setAttrUnlessPresent(attrs map[string]string, key, value string) map[string
 		return attrs
 	}
 	if attrs == nil {
-		attrs = make(map[string]string, 5)
+		attrs = make(map[string]string, 8)
 	}
 	attrs[key] = value
 	return attrs

@@ -115,6 +115,7 @@ type Engine struct {
 	executions                    map[string]*WorkflowExecution
 	workflows                     map[string]Workflow
 	workflowResolver              WorkflowResolver
+	composedWorkflowCheck         ComposedWorkflowCheck
 	mutex                         sync.RWMutex
 	httpClient                    *HTTPClient
 	providerRegistry              *ProviderRegistry
@@ -1522,6 +1523,16 @@ func (e *Engine) SetWorkflowResolver(resolver WorkflowResolver) {
 	e.mutex.Lock()
 	defer e.mutex.Unlock()
 	e.workflowResolver = resolver
+}
+
+// SetComposedWorkflowCheck wires the check every version a run calls passes when it
+// loads (loadWorkflowByName), right after the WorkflowResolver returns it and before
+// anything of it runs. The controller installs NewComposedWorkflowCheck where it installs
+// the resolver.
+func (e *Engine) SetComposedWorkflowCheck(check ComposedWorkflowCheck) {
+	e.mutex.Lock()
+	defer e.mutex.Unlock()
+	e.composedWorkflowCheck = check
 }
 
 // RegisterWorkflow adds a workflow to the engine's in-memory registry so it can

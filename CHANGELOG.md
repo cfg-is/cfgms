@@ -107,14 +107,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   live one.
 - Every workflow trigger has an owner and one pinned, published workflow version, and every fire
   (schedule, webhook, SIEM event, run now) passes one fire-time check before a run starts: the
-  trigger is active, owned and pinned, the owner's account exists and is enabled, the owner still
-  holds `workflow:execute` in the trigger's tenant, and the pinned version exists and its
-  publication verifies. The check reads the trigger and the owner's account fresh from the store,
+  trigger is active, owned and pinned, the owner's account exists (or the owner was deleted without
+  having been root-bound), and the pinned version exists and its publication verifies. A change to
+  the owner's access (disabled, a permission or role removed) does not stop the trigger; a
+  revocation of what the owner set up does. The check reads the trigger and the owner's account fresh from the store,
   and an owner account in the root tenant needs a tenant crossing for any other tenant. The pin is
   the content (`workflow_hash`): a pinned version overwritten in place and published again does not
   run until it is pinned again. The run executes the pinned version on the owner's authority. A
-  disabled owner stops the trigger at once, a deleted owner after five minutes of being missing
-  (each fire in between is refused); each fire is shown as `last_fire` (`started`,
+  deleted owner who cannot be shown not to have been root-bound stops a trigger outside the root
+  tenant after five minutes of being missing (each fire in between is refused); each fire is shown as `last_fire` (`started`,
   `refused` or `failed`), a stop as `stopped`, and audited as `trigger.fire`.
   `POST /api/v1/triggers/{id}/claim` takes a trigger over (it requires `workflow_version` and makes a
   trigger the check stopped active again), and
@@ -190,6 +191,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A run that an automation grant's run starts by running a trigger of a person's authority now
   stays under that grant: a script of it starts through the relay only content approved for
   automation, and nothing once the grant is revoked.
+- A start made by a run passes every grant that applies: a start that a script asks through the
+  relay, for a run of a trigger bound to one automation grant that a run under another grant ran
+  now, needs both grants usable and the run tenant in the reach of both. A trigger such a script runs
+  now must run only in tenants both grants reach; a refusal that comes from the asking run's own
+  trigger or grants is the caller's: it is audited, never stored on the trigger run now, and never
+  stops it.
 - **Breaking:** one way in: a library script is put on the execution queue only for a step of a
   workflow run (Epic #6900). `POST /api/v1/runs/script`, `POST /api/v1/automation/runs/{run_id}/scripts`
   and `POST /api/v1/stewards/{id}/scripts/executions/{execution_id}/retry` are removed: run a library
@@ -384,6 +391,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exit code for a host whose job the controller ended without running it (de-duplicated, refused
   or rejected; a de-duplicated host showed `Exit code: 0`), and its `--json` payload carries
   `result_code` and `result_detail` for such a job.
+
+- An inline command queued after the upgrade whose queue entry expires (24 hours after it was
+  queued, by default) no longer leaves its job `pending` and its run `running` (Epic #7178). The job ends `expired` ("expired, not
+  run") when the command was never sent, or `no_result` ("sent, no result reported") when it was
+  sent and never reported, and the run is recomputed. An inline command job now shows
+  `dispatched_at`, the time its command was first handed to the steward.
 
 - A library script run started for a device whose queue already holds the same execution, not
   yet sent, no longer stays `running` (Epic #7176). The new run's job for that device ends at

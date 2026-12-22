@@ -133,7 +133,9 @@ type Dispatcher struct {
 }
 
 // RunCompletionSink is notified when a dispatched execution reaches a terminal
-// state so the run/job tracking model can advance run status (Issue #1673).
+// state so the run/job tracking model can advance run status (Issue #1673). It
+// also records when a tracked command job is sent and closes the jobs that will
+// never report.
 // It is implemented by *run.Manager. The dispatcher depends on this narrow
 // interface rather than importing the run package directly.
 type RunCompletionSink interface {
@@ -175,6 +177,20 @@ type RunCompletionSink interface {
 	// compare-and-set in the shared store, so across nodes each job is returned to
 	// exactly one caller (Issue #4625).
 	ExpireActionJobs(ctx context.Context, now time.Time) ([]ExpiredActionJob, error)
+	// MarkScriptJobSent records that the command of a pending job is being handed
+	// to its steward for the first time; the job stays pending. It is called
+	// before every send of an execution that carries script.MetaJobSendTracked,
+	// an error stops the send, and stamped reports whether this call set the
+	// record.
+	MarkScriptJobSent(ctx context.Context, runID, jobID string, at time.Time) (stamped bool, err error)
+	// ClearScriptJobSent removes the record the MarkScriptJobSent call with the
+	// same at set. It is called only when the send proved the command never left
+	// the controller.
+	ClearScriptJobSent(ctx context.Context, runID, jobID string, at time.Time) error
+	// ExpireScriptJobs closes the tracked command jobs whose queue entry expired
+	// ("expired" when never sent, "no_result" when sent) and returns the jobs
+	// this caller closed, each to exactly one caller.
+	ExpireScriptJobs(ctx context.Context, now time.Time) ([]ExpiredActionJob, error)
 }
 
 // ExpiredActionJob describes a steward action closed without a steward result.
@@ -375,9 +391,9 @@ func (d *Dispatcher) SetRunOriginChecker(c RunOriginChecker) {
 
 // admitScript applies, before an execute_script is prepared, the origin check
 // (admitOrigin) and then the lockdown gate (applyScriptLockdown).
-func (d *Dispatcher) admitScript(ctx context.Context, deviceID string, exec *script.QueuedExecution) (*script.QueuedExecution, bool) {
+func (d *Dispatcher) admitScript(ctx context.Context, deviceID string, exec *script.QueuedExecution) (admitted *script.QueuedExecution, locked, ok bool) {
 	if !d.admitOrigin(ctx, deviceID, exec) {
-		return nil, false
+		return nil, false, false
 	}
 	return d.applyScriptLockdown(ctx, deviceID, exec)
 }
@@ -880,26 +896,26 @@ func (d *Dispatcher) refusesLockedDown(ctx context.Context, deviceID string, cmd
 // applyScriptLockdown applies the lockdown gate to an execute_script dispatch
 // before its payload is prepared. For an unlocked steward exec is returned
 // unchanged. For a locked steward an operator-origin execution is returned as a
-// copy that carries no controller-resolved environment;
-// anything else is refused and ok is false. When the lockdown status cannot be
+// copy that carries no controller-resolved environment, and locked is true so the
+// send gives it no API access (withholdAPIScope); anything else is refused and ok is false. When the lockdown status cannot be
 // established nothing is prepared or sent, the device slot is freed, ok is false
 // and the dispatched entry is left for background maintenance to re-queue.
-func (d *Dispatcher) applyScriptLockdown(ctx context.Context, deviceID string, exec *script.QueuedExecution) (*script.QueuedExecution, bool) {
+func (d *Dispatcher) applyScriptLockdown(ctx context.Context, deviceID string, exec *script.QueuedExecution) (admitted *script.QueuedExecution, locked, ok bool) {
 	locked, err := d.isLockedDown(ctx, deviceID)
 	if err != nil {
 		d.skipScriptStatusUnavailable(deviceID, exec, err)
-		return nil, false
+		return nil, false, false
 	}
 	if !locked {
-		return exec, true
+		return exec, false, true
 	}
 	if !d.mayReachLockedSteward(ctx, controlplaneTypes.CommandExecuteScript) {
 		d.refuseLockedDown(ctx, deviceID, exec)
-		return nil, false
+		return nil, false, false
 	}
 	stripped := *exec
 	stripped.Environment = nil
-	return &stripped, true
+	return &stripped, true, true
 }
 
 // skipScriptStatusUnavailable frees the device slot of an execute_script that was
@@ -1145,7 +1161,7 @@ func (d *Dispatcher) dispatchForDevice(ctx context.Context, deviceID string) {
 	// locked-down steward gets nothing automatic, and nothing the controller
 	// resolves for it: refuse before the payload is prepared, and for an
 	// operator-origin run prepare it without a controller-resolved environment.
-	exec, ok := d.admitScript(ctx, deviceID, exec)
+	exec, locked, ok := d.admitScript(ctx, deviceID, exec)
 	if !ok {
 		return
 	}
@@ -1160,7 +1176,7 @@ func (d *Dispatcher) dispatchForDevice(ctx context.Context, deviceID string) {
 		return
 	}
 
-	if err := d.sendCommand(ctx, deviceID, exec, prepared); err != nil {
+	if err := d.sendCommand(ctx, deviceID, exec, withholdAPIScope(prepared, locked)); err != nil {
 		d.abortScriptSend(ctx, deviceID, exec, err)
 		return
 	}
@@ -1319,6 +1335,19 @@ func runAPIScope(_ *script.QueuedExecution, prepared *script.PreparedExecution) 
 	return nil
 }
 
+// withholdAPIScope returns prepared unchanged for an unlocked target. For a locked
+// one it returns a copy whose API scope is decided and empty (Epic #6900): the
+// command names no required_api_scope, no relay grant is created, and a grant an
+// earlier send of the execution left live is ended.
+func withholdAPIScope(prepared *script.PreparedExecution, locked bool) *script.PreparedExecution {
+	if !locked || prepared == nil {
+		return prepared
+	}
+	withheld := *prepared
+	withheld.APIScope, withheld.APIScopeDecided = nil, true
+	return &withheld
+}
+
 // sendCommand builds and transmits a CommandExecuteScript via the control plane.
 func (d *Dispatcher) sendCommand(ctx context.Context, deviceID string, exec *script.QueuedExecution, prepared *script.PreparedExecution) error {
 	content := prepared.ScriptContent
@@ -1364,12 +1393,14 @@ func (d *Dispatcher) sendCommand(ctx context.Context, deviceID string, exec *scr
 	if err != nil {
 		return notSent(err)
 	}
-	if err := d.checkAdhocSigned(signed); err != nil {
+	stamp, err := d.beforeSend(ctx, exec, signed)
+	if err != nil {
 		return notSent(err)
 	}
 
 	d.setLockCommand(deviceID, exec.ExecutionID, cmd.ID)
 	if err := d.controlPlane.SendCommand(ctx, signed); err != nil {
+		d.clearUnsentStamp(ctx, stamp, err)
 		return notSent(fmt.Errorf("send command: %w", err))
 	}
 
@@ -1379,6 +1410,72 @@ func (d *Dispatcher) sendCommand(ctx context.Context, deviceID string, exec *scr
 		"shell", logging.SanitizeLogValue(string(exec.Shell)))
 
 	return nil
+}
+
+// sendStamp identifies the send record one send attempt set. It is zero when the
+// attempt set none.
+type sendStamp struct {
+	runID, jobID string
+	at           time.Time
+}
+
+// beforeSend is the last step before a signed execute_script is sent: the signed
+// ad-hoc check, then the send stamp. The job is stamped before the send, so a
+// command that may have reached the steward is never reported as not run. An
+// error means the command must not be sent.
+func (d *Dispatcher) beforeSend(ctx context.Context, exec *script.QueuedExecution, signed *controlplaneTypes.SignedCommand) (sendStamp, error) {
+	if err := d.checkAdhocSigned(signed); err != nil {
+		return sendStamp{}, err
+	}
+	return d.stampJobSent(ctx, exec)
+}
+
+// stampJobSent records on the run job of a tracked execution that its command is
+// about to be sent for the first time. An untracked execution, or one without run
+// metadata, is left alone.
+func (d *Dispatcher) stampJobSent(ctx context.Context, exec *script.QueuedExecution) (sendStamp, error) {
+	if d.runSink == nil || !script.JobSendTracked(exec.Metadata) {
+		return sendStamp{}, nil
+	}
+	runID, _ := exec.Metadata["workflow_run_id"].(string)
+	jobID, _ := exec.Metadata["job_id"].(string)
+	if runID == "" || jobID == "" {
+		return sendStamp{}, nil
+	}
+	// Microseconds, the coarsest precision a run store keeps, so that the stamp
+	// can be matched again when it is cleared.
+	at := time.Now().UTC().Truncate(time.Microsecond)
+	stamped, err := d.runSink.MarkScriptJobSent(ctx, runID, jobID, at)
+	if err != nil || !stamped {
+		return sendStamp{}, err
+	}
+	return sendStamp{runID: runID, jobID: jobID, at: at}, nil
+}
+
+// clearUnsentStamp removes the stamp this attempt set when sendErr proves the
+// command never left the controller. A failure to clear is logged and leaves the
+// stamp, so the job is reported as sent rather than as not run.
+func (d *Dispatcher) clearUnsentStamp(ctx context.Context, stamp sendStamp, sendErr error) {
+	if stamp.jobID == "" || !provesNotSent(sendErr) {
+		return
+	}
+	if err := d.runSink.ClearScriptJobSent(ctx, stamp.runID, stamp.jobID, stamp.at); err != nil {
+		d.logger.Warn("Failed to clear the send record of a command that was not sent",
+			"run_id", logging.SanitizeLogValue(stamp.runID),
+			"job_id", logging.SanitizeLogValue(stamp.jobID),
+			"error", logging.SanitizeLogValue(err.Error()))
+	}
+}
+
+// provesNotSent reports whether a SendCommand error shows that the command never
+// left the controller. Any other error may follow a delivery.
+func provesNotSent(err error) bool {
+	if errors.Is(err, controlplaneInterfaces.ErrDeliveryOutcomeUnknown) {
+		return false
+	}
+	return errors.Is(err, controlplaneInterfaces.ErrStewardNotConnected) ||
+		errors.Is(err, controlplaneInterfaces.ErrStewardLockedDown) ||
+		errors.Is(err, controlplaneInterfaces.ErrStewardStatusUnavailable)
 }
 
 // checkAdhocCredential refuses an ad-hoc execution, when signed ad-hoc is
@@ -2156,9 +2253,10 @@ func stewardActionResultCode(event *controlplaneTypes.Event, commandFailed bool)
 	return "failed"
 }
 
-// sweepActionJobs closes steward-action jobs that will never report and audits
-// each one. Every node runs this on its poll loop; the run store's compare-and-set
-// returns a closed job to exactly one caller, so each is audited exactly once.
+// sweepActionJobs closes the jobs that will never report: steward-action jobs,
+// which it also audits, and tracked command jobs. Every node runs this on its
+// poll loop; the run store's compare-and-set returns a closed job to exactly one
+// caller, so each is logged and audited exactly once.
 func (d *Dispatcher) sweepActionJobs(ctx context.Context) {
 	d.sweepActionJobsAt(ctx, time.Now().UTC())
 }
@@ -2168,6 +2266,12 @@ func (d *Dispatcher) sweepActionJobsAt(ctx context.Context, now time.Time) {
 	if d.runSink == nil {
 		return
 	}
+	d.expireStewardActionJobs(ctx, now)
+	d.expireScriptJobs(ctx, now)
+}
+
+// expireStewardActionJobs is the steward-action part of the sweep.
+func (d *Dispatcher) expireStewardActionJobs(ctx context.Context, now time.Time) {
 	closed, err := d.runSink.ExpireActionJobs(ctx, now)
 	if err != nil {
 		d.logger.Error("Steward action expiry sweep failed",
@@ -2184,5 +2288,24 @@ func (d *Dispatcher) sweepActionJobsAt(ctx context.Context, now time.Time) {
 		if d.actionAudit != nil {
 			d.actionAudit.RecordActionExpired(ctx, job)
 		}
+	}
+}
+
+// expireScriptJobs is the command job part of the sweep. The log carries
+// identifiers only, never command text or output.
+func (d *Dispatcher) expireScriptJobs(ctx context.Context, now time.Time) {
+	closed, err := d.runSink.ExpireScriptJobs(ctx, now)
+	if err != nil {
+		d.logger.Error("Script job expiry sweep failed",
+			"error", logging.SanitizeLogValue(err.Error()))
+	}
+	for _, job := range closed {
+		d.logger.Warn("Script job closed without a result",
+			"event", "script_job_"+job.ResultCode,
+			"device_id", logging.SanitizeLogValue(job.DeviceID),
+			"execution_id", logging.SanitizeLogValue(job.ExecutionID),
+			"run_id", logging.SanitizeLogValue(job.RunID),
+			"job_id", logging.SanitizeLogValue(job.JobID),
+			"detail", job.Detail)
 	}
 }

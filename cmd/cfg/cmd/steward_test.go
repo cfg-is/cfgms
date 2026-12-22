@@ -373,6 +373,108 @@ func TestStewardStatusCommand(t *testing.T) {
 		assert.Contains(t, output, `"launcher_change_version": "v1.4.0"`)
 	})
 
+	t.Run("prints launcher target and error line forms", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			want   []string
+			absent []string
+			data   map[string]interface{}
+		}{
+			{"failed with declared and reason",
+				[]string{"Launcher target:  v1.4.0\n", "Launcher error:   placement of v1.4.0 failed: steward is not launcher-managed\n"}, nil,
+				map[string]interface{}{"id": "steward-abc123", "launcher_declared_version": "v1.4.0", "launcher_placement_state": "failed", "launcher_placement_error": "steward is not launcher-managed"}},
+			{"failed without declared",
+				[]string{"Launcher error:   placement failed: no launcher guard can run\n"}, []string{"Launcher target:"},
+				map[string]interface{}{"id": "steward-abc123", "launcher_placement_state": "failed", "launcher_placement_error": "no launcher guard can run"}},
+			{"failed without reason",
+				[]string{"Launcher target:  v1.4.0\n", "Launcher error:   placement of v1.4.0 failed\n"}, nil,
+				map[string]interface{}{"id": "steward-abc123", "launcher_declared_version": "v1.4.0", "launcher_placement_state": "failed"}},
+			{"ok",
+				[]string{"Launcher target:  v1.4.0\n"}, []string{"Launcher error:"},
+				map[string]interface{}{"id": "steward-abc123", "launcher_declared_version": "v1.4.0", "launcher_placement_state": "ok"}},
+			{"none",
+				nil, []string{"Launcher target:", "Launcher error:"},
+				map[string]interface{}{"id": "steward-abc123", "launcher_placement_state": "none"}},
+			{"older steward",
+				nil, []string{"Launcher target:", "Launcher error:"},
+				map[string]interface{}{"id": "steward-abc123", "launcher_version": "v1.4.0"}},
+		} {
+			data := tc.data
+			innerHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{"data": data})
+			})
+			server := httptest.NewServer(wrapWithResolve(t, "steward-abc123", innerHandler))
+			origURL, origInsecure := stewardURL, stewardTLSInsecure
+			t.Cleanup(func() {
+				server.Close()
+				stewardURL, stewardTLSInsecure = origURL, origInsecure
+			})
+			stewardURL = server.URL
+			stewardTLSInsecure = true
+			output := captureStdout(t, func() {
+				require.NoError(t, runStewardStatus(stewardStatusCmd, []string{"steward-abc123"}))
+			})
+			for _, w := range tc.want {
+				assert.Contains(t, output, w, tc.name)
+			}
+			for _, a := range tc.absent {
+				assert.NotContains(t, output, a, tc.name)
+			}
+			if len(tc.want) == 2 {
+				assert.Less(t, strings.Index(output, "Launcher target:"), strings.Index(output, "Launcher error:"), tc.name)
+				assert.Less(t, strings.Index(output, "Launcher:"), strings.Index(output, "Launcher target:"), tc.name)
+			}
+		}
+	})
+
+	t.Run("sanitizes a hostile launcher placement reason", func(t *testing.T) {
+		innerHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"data": map[string]interface{}{
+				"id": "steward-abc123", "launcher_declared_version": "v1.4.0\x1b[2J",
+				"launcher_placement_state": "failed", "launcher_placement_error": "boom\x1b]0;owned\x07\r\nID: forged"}})
+		})
+		server := httptest.NewServer(wrapWithResolve(t, "steward-abc123", innerHandler))
+		origURL, origInsecure := stewardURL, stewardTLSInsecure
+		t.Cleanup(func() {
+			server.Close()
+			stewardURL, stewardTLSInsecure = origURL, origInsecure
+		})
+		stewardURL, stewardTLSInsecure = server.URL, true
+		output := captureStdout(t, func() {
+			require.NoError(t, runStewardStatus(stewardStatusCmd, []string{"steward-abc123"}))
+		})
+		assert.NotContains(t, output, "\x1b")
+		assert.NotContains(t, output, "\x07")
+		assert.NotContains(t, output, "\nID: forged")
+		assert.Contains(t, output, "Launcher target:  v1.4.0?[2J\n")
+		assert.Contains(t, output, "Launcher error:   placement of v1.4.0?[2J failed: boom?]0;owned???ID: forged\n")
+	})
+
+	t.Run("json includes launcher placement fields", func(t *testing.T) {
+		innerHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"data": map[string]interface{}{
+				"id": "steward-abc123", "launcher_declared_version": "v1.4.0",
+				"launcher_placement_state": "failed", "launcher_placement_error": "downgrade not authorized"}})
+		})
+		server := httptest.NewServer(wrapWithResolve(t, "steward-abc123", innerHandler))
+		defer server.Close()
+		origURL, origInsecure, origJSON := stewardURL, stewardTLSInsecure, stewardStatusJSONOutput
+		t.Cleanup(func() {
+			stewardURL, stewardTLSInsecure, stewardStatusJSONOutput = origURL, origInsecure, origJSON
+		})
+		stewardURL, stewardTLSInsecure, stewardStatusJSONOutput = server.URL, true, true
+
+		output := captureStdout(t, func() {
+			require.NoError(t, runStewardStatus(stewardStatusCmd, []string{"steward-abc123"}))
+		})
+		assert.Contains(t, output, `"launcher_declared_version": "v1.4.0"`)
+		assert.Contains(t, output, `"launcher_placement_state": "failed"`)
+		assert.Contains(t, output, `"launcher_placement_error": "downgrade not authorized"`)
+	})
+
 	t.Run("json includes key protection fields", func(t *testing.T) {
 		innerHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")

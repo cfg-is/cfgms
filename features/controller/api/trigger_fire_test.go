@@ -184,13 +184,13 @@ func (f *triggerFireFixture) stored(t *testing.T, caller *Principal, id string) 
 func waitDone(t *testing.T, engine *workflow.Engine, id string) *workflow.WorkflowExecution {
 	t.Helper()
 	var exec *workflow.WorkflowExecution
-	require.Eventually(t, func() bool {
+	await(t, 10*time.Millisecond, func() bool {
 		var err error
 		exec, err = engine.GetExecution(context.Background(), tsMSPA, id)
 		require.NoError(t, err)
 		s := exec.GetStatus()
 		return s == workflow.StatusCompleted || s == workflow.StatusFailed || s == workflow.StatusCancelled
-	}, 10*time.Second, 10*time.Millisecond)
+	}, "the execution is terminal")
 	return exec
 }
 

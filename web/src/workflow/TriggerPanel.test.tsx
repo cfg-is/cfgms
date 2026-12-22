@@ -1047,8 +1047,8 @@ describe('TriggerPanel — presence tap', () => {
 
 // ── Owner and pinned version (Issue #6490) ───────────────────────────────────
 // Every trigger has an owner and a pinned published workflow version. A trigger
-// without them does not fire until a person claims it; the controller stops a
-// trigger whose owner was disabled or deleted.
+// without them does not fire until a person claims it. A change to the owner's
+// access does not stop a trigger; a revocation of what the owner set up does.
 
 interface Sent {
   method: string
@@ -1355,7 +1355,7 @@ describe('TriggerPanel — claim', () => {
 
     const dialog = screen.getByRole('dialog')
     expect(dialog).toHaveTextContent(
-      'You become the owner. Your access lets the trigger start runs, and it stops if your account is disabled.',
+      'You become the owner. A later change to your access does not stop the trigger; only a revocation of what you set up does.',
     )
     expect(within(dialog).getByTestId('claim-reactivates')).toHaveTextContent(
       'A trigger the controller had stopped becomes active again.',
