@@ -174,12 +174,16 @@ func (s *sharedRunStore) ClearJobSent(jobID string, at time.Time) (bool, error) 
 	return s.store.ClearJobSent(context.Background(), jobID, at)
 }
 
-func (s *sharedRunStore) ExpireUnsentJob(jobID string, at time.Time) (bool, error) {
-	return s.store.ExpireUnsentJob(context.Background(), jobID, at)
+func (s *sharedRunStore) ExpireUnsentJob(jobID, detail string, at time.Time) (bool, error) {
+	return s.store.ExpireUnsentJob(context.Background(), jobID, detail, at)
 }
 
-func (s *sharedRunStore) ListOpenInlineCommandJobs(createdBefore time.Time) ([]*JobRecord, error) {
-	bs, err := s.store.ListOpenInlineCommandJobs(context.Background(), createdBefore)
+func (s *sharedRunStore) SetJobExecution(jobID, executionID string) (bool, error) {
+	return s.store.SetJobExecution(context.Background(), jobID, executionID)
+}
+
+func (s *sharedRunStore) ListOpenScriptJobs(createdBefore time.Time) ([]*JobRecord, error) {
+	bs, err := s.store.ListOpenScriptJobs(context.Background(), createdBefore)
 	if err != nil {
 		return nil, err
 	}

@@ -235,3 +235,63 @@ func TestDispatcher_SweepClosesExpiredCommandJob(t *testing.T) {
 	assert.Equal(t, run.JobStatusExpired, job.Status)
 	assert.Equal(t, run.ResultCodeExpired, job.ResultCode)
 }
+
+// failFirstAttempt starts an idempotent library run, lets its first attempt be
+// sent and stamped, and returns the run and that attempt's job.
+func failFirstAttempt(t *testing.T, e *pinPrepareEnv) (string, *run.JobRecord) {
+	t.Helper()
+	pin := e.publish(t, "echo v1\n")
+	runID := e.stepRun(t, "device-1", pin, &script.ScriptMetadata{ID: "pinned-idem", Idempotent: true})
+	first := e.onlyJob(t, runID)
+	require.Nil(t, first.DispatchedAt)
+	e.d.OnHeartbeat("device-1")
+	require.Eventually(t, func() bool { return e.cp.sentCount() == 1 }, 5*time.Second, 10*time.Millisecond)
+	sent := e.onlyJob(t, runID)
+	require.NotNil(t, sent.DispatchedAt, "the send of a library job stamps it")
+	require.Equal(t, run.JobStatusPending, sent.Status)
+	return runID, sent
+}
+
+func TestDispatcher_IdempotentRetryIsRecordedOnJobAndSwept(t *testing.T) {
+	const maxAge = 2 * time.Second
+	e := newPinPrepareEnvWithMaxAge(t, maxAge)
+	runID, first := failFirstAttempt(t, e)
+
+	require.NoError(t, e.cp.injectCompletion(context.Background(), "device-1", first.ExecutionID, 1))
+	require.Eventually(t, func() bool { return e.cp.sentCount() == 2 }, 5*time.Second, 10*time.Millisecond)
+
+	retried := e.onlyJob(t, runID)
+	entries := e.q.PeekForDevice("device-1")
+	require.Len(t, entries, 1)
+	assert.NotEqual(t, first.ExecutionID, retried.ExecutionID)
+	assert.Equal(t, entries[0].ExecutionID, retried.ExecutionID, "the job names the retry's execution")
+	require.NotNil(t, retried.DispatchedAt)
+	assert.True(t, first.DispatchedAt.Equal(*retried.DispatchedAt), "the first send is the one recorded")
+
+	time.Sleep(maxAge + 100*time.Millisecond)
+	_, err := e.qstore.RequeueStale(0)
+	require.NoError(t, err)
+	_, err = e.qstore.CleanupExpired()
+	require.NoError(t, err)
+	e.d.sweepActionJobsAt(context.Background(), time.Now().UTC().Add(time.Second))
+
+	job := e.onlyJob(t, runID)
+	assert.Equal(t, run.JobStatusNoResult, job.Status)
+	assert.Equal(t, run.ResultCodeNoResult, job.ResultCode)
+	r, err := e.manager.GetRun(context.Background(), runID)
+	require.NoError(t, err)
+	assert.Equal(t, run.RunStatusFailed, r.Status)
+}
+
+func TestDispatcher_IdempotentRetryStandsWhenItCannotBeRecorded(t *testing.T) {
+	e := newPinPrepareEnv(t)
+	_, first := failFirstAttempt(t, e)
+	require.NoError(t, e.runs.Close())
+
+	require.NoError(t, e.cp.injectCompletion(context.Background(), "device-1", first.ExecutionID, 1))
+
+	require.Eventually(t, func() bool {
+		entries := e.q.PeekForDevice("device-1")
+		return len(entries) == 1 && entries[0].ExecutionID != first.ExecutionID
+	}, 5*time.Second, 10*time.Millisecond, "the retry stays queued")
+}

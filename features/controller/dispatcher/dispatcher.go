@@ -134,8 +134,8 @@ type Dispatcher struct {
 
 // RunCompletionSink is notified when a dispatched execution reaches a terminal
 // state so the run/job tracking model can advance run status (Issue #1673). It
-// also records when a tracked command job is sent and closes the jobs that will
-// never report.
+// also records when a tracked script job is sent and under which execution it is
+// retried, and closes the jobs that will never report.
 // It is implemented by *run.Manager. The dispatcher depends on this narrow
 // interface rather than importing the run package directly.
 type RunCompletionSink interface {
@@ -187,9 +187,12 @@ type RunCompletionSink interface {
 	// same at set. It is called only when the send proved the command never left
 	// the controller.
 	ClearScriptJobSent(ctx context.Context, runID, jobID string, at time.Time) error
-	// ExpireScriptJobs closes the tracked command jobs whose queue entry expired
-	// ("expired" when never sent, "no_result" when sent) and returns the jobs
-	// this caller closed, each to exactly one caller.
+	// RecordJobRetry records on a pending job the execution id its retry was
+	// queued under.
+	RecordJobRetry(ctx context.Context, runID, jobID, executionID string) error
+	// ExpireScriptJobs closes the tracked script jobs whose queue entry expired
+	// ("expired" when there is no record of a send, "no_result" when sent) and
+	// returns the jobs this caller closed, each to exactly one caller.
 	ExpireScriptJobs(ctx context.Context, now time.Time) ([]ExpiredActionJob, error)
 }
 
@@ -1656,7 +1659,7 @@ func (d *Dispatcher) handleCompletionEvent(ctx context.Context, event *controlpl
 	shouldRetry = d.retryAfterAck(deviceID, executionID, ackErr, shouldRetry)
 
 	if shouldRetry && meta.origQE != nil {
-		d.requeueIdempotent(deviceID, meta)
+		d.requeueIdempotent(ctx, deviceID, meta)
 	}
 
 	// Advance run/job tracking only when not retrying. On retry, the job remains
@@ -1856,8 +1859,9 @@ func (d *Dispatcher) captureCompletionMeta(deviceID, executionID string) complet
 
 // requeueIdempotent re-queues the idempotent execution with an incremented retry
 // count. The run/job tracking record is NOT advanced yet — it will be updated
-// when the retry completes (success or second failure).
-func (d *Dispatcher) requeueIdempotent(deviceID string, m completionMeta) {
+// when the retry completes (success or second failure). The job does record the
+// retry's execution id, so that the expiry sweep finds the retry's queue entry.
+func (d *Dispatcher) requeueIdempotent(ctx context.Context, deviceID string, m completionMeta) {
 	retryQE := m.origQE.RetryCopy(uuid.New().String())
 	retryQE.Metadata["retry_count"] = m.retryCount + 1
 	if err := d.queue.QueueExecution(deviceID, retryQE); err != nil {
@@ -1865,10 +1869,26 @@ func (d *Dispatcher) requeueIdempotent(deviceID string, m completionMeta) {
 			"device_id", logging.SanitizeLogValue(deviceID),
 			"execution_id", logging.SanitizeLogValue(retryQE.ExecutionID),
 			"error", logging.SanitizeLogValue(err.Error()))
-	} else {
-		d.logger.Info("Re-queued idempotent execution after failure",
-			"device_id", logging.SanitizeLogValue(deviceID),
-			"execution_id", logging.SanitizeLogValue(retryQE.ExecutionID))
+		return
+	}
+	d.logger.Info("Re-queued idempotent execution after failure",
+		"device_id", logging.SanitizeLogValue(deviceID),
+		"execution_id", logging.SanitizeLogValue(retryQE.ExecutionID))
+	d.recordRetry(ctx, retryQE.ExecutionID, m)
+}
+
+// recordRetry records the retry's execution id on its run job. A failure is
+// logged and leaves the retry queued.
+func (d *Dispatcher) recordRetry(ctx context.Context, executionID string, m completionMeta) {
+	if d.runSink == nil || m.runID == "" || m.jobID == "" {
+		return
+	}
+	if err := d.runSink.RecordJobRetry(ctx, m.runID, m.jobID, executionID); err != nil {
+		d.logger.Warn("Failed to record the retry execution on its job",
+			"run_id", logging.SanitizeLogValue(m.runID),
+			"job_id", logging.SanitizeLogValue(m.jobID),
+			"execution_id", logging.SanitizeLogValue(executionID),
+			"error", logging.SanitizeLogValue(err.Error()))
 	}
 }
 
@@ -2254,7 +2274,7 @@ func stewardActionResultCode(event *controlplaneTypes.Event, commandFailed bool)
 }
 
 // sweepActionJobs closes the jobs that will never report: steward-action jobs,
-// which it also audits, and tracked command jobs. Every node runs this on its
+// which it also audits, and tracked script jobs. Every node runs this on its
 // poll loop; the run store's compare-and-set returns a closed job to exactly one
 // caller, so each is logged and audited exactly once.
 func (d *Dispatcher) sweepActionJobs(ctx context.Context) {
@@ -2291,7 +2311,7 @@ func (d *Dispatcher) expireStewardActionJobs(ctx context.Context, now time.Time)
 	}
 }
 
-// expireScriptJobs is the command job part of the sweep. The log carries
+// expireScriptJobs is the script job part of the sweep. The log carries
 // identifiers only, never command text or output.
 func (d *Dispatcher) expireScriptJobs(ctx context.Context, now time.Time) {
 	closed, err := d.runSink.ExpireScriptJobs(ctx, now)

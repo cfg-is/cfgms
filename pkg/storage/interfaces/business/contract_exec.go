@@ -125,7 +125,7 @@ func ScriptRunStoreContract(t *testing.T, store ScriptRunStore) {
 	assert.ErrorIs(t, err, ErrExecutionGrantConsumed, "a failed-send end after an EndGrant end does not make it revivable")
 
 	t.Run("grant re-create", func(t *testing.T) { grantRecreateContract(t, store, tenant) })
-	t.Run("open inline command jobs", func(t *testing.T) { openInlineCommandJobsContract(t, store, tenant) })
+	t.Run("open script jobs", func(t *testing.T) { openScriptJobsContract(t, store, tenant) })
 	t.Run("grant origin", func(t *testing.T) { grantOriginContract(t, store, tenant, suffix) })
 
 	expiredID := "grant-expired-" + suffix
@@ -199,9 +199,11 @@ func ScriptRunStoreContract(t *testing.T, store ScriptRunStore) {
 	t.Run("terminal job is not rewritten", func(t *testing.T) { terminalJobContract(t, store) })
 }
 
-// openInlineCommandJobsContract proves the send stamp and unsent close
-// compare-and-sets (see sendStampContract) and that ListOpenInlineCommandJobs returns only the open jobs of inline command runs.
-func openInlineCommandJobsContract(t *testing.T, store ScriptRunStore, tenant string) {
+// openScriptJobsContract proves the send stamp, unsent close (see
+// sendStampContract) and retry execution compare-and-sets, and that
+// ListOpenScriptJobs returns only the open jobs of script runs, inline command
+// and library script alike.
+func openScriptJobsContract(t *testing.T, store ScriptRunStore, tenant string) {
 	t.Helper()
 	ctx := context.Background()
 	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
@@ -236,16 +238,38 @@ func openInlineCommandJobsContract(t *testing.T, store ScriptRunStore, tenant st
 
 	sendStampContract(t, store, scriptRun, open, unsent, terminal)
 
-	listed, err := store.ListOpenInlineCommandJobs(ctx, now.Add(-time.Minute))
+	retryExecutionContract(t, store, scriptRun, open, terminal, suffix)
+
+	listed, err := store.ListOpenScriptJobs(ctx, now.Add(-time.Minute))
 	require.NoError(t, err)
 	ids := map[string]bool{}
 	for _, j := range listed {
 		ids[j.JobID] = true
 	}
 	assert.True(t, ids[open], "a stamped pending job is still open")
-	for _, excluded := range []string{terminal, young, noExecution, action, library} {
+	assert.True(t, ids[library], "a library script job is listed")
+	for _, excluded := range []string{terminal, young, noExecution, action, unsent} {
 		assert.False(t, ids[excluded], "job %s is not listed", excluded)
 	}
+}
+
+// retryExecutionContract proves SetJobExecution rewrites the execution id of a
+// pending job only.
+func retryExecutionContract(t *testing.T, store ScriptRunStore, runID, open, terminal, suffix string) {
+	t.Helper()
+	ctx := context.Background()
+	retry := "exec-retry-" + suffix
+	changed, err := store.SetJobExecution(ctx, open, retry)
+	require.NoError(t, err)
+	assert.True(t, changed)
+	assert.Equal(t, retry, findRunJob(t, store, runID, open).ExecutionID)
+	assert.Equal(t, "pending", findRunJob(t, store, runID, open).Status)
+
+	before := findRunJob(t, store, runID, terminal).ExecutionID
+	changed, err = store.SetJobExecution(ctx, terminal, retry)
+	require.NoError(t, err)
+	assert.False(t, changed, "a terminal job is not rewritten")
+	assert.Equal(t, before, findRunJob(t, store, runID, terminal).ExecutionID)
 }
 
 // sendStampContract proves only the first send stamps a pending job, that a
@@ -297,20 +321,25 @@ func firstSendStampContract(t *testing.T, store ScriptRunStore, runID, open stri
 
 func unsentCloseContract(t *testing.T, store ScriptRunStore, runID, open, unsent, terminal string, at time.Time) {
 	t.Helper()
-	assertJobCAS(t, false, "a stamped job is not closed as unsent", store.ExpireUnsentJob, open, at)
+	const detail = "closed unsent"
+	expire := func(ctx context.Context, jobID string, at time.Time) (bool, error) {
+		return store.ExpireUnsentJob(ctx, jobID, detail, at)
+	}
+	assertJobCAS(t, false, "a stamped job is not closed as unsent", expire, open, at)
 	assertJobCAS(t, false, "a terminal job is not stamped", store.StampJobSent, terminal, at)
-	assertJobCAS(t, false, "a terminal job is not closed", store.ExpireUnsentJob, terminal, at)
+	assertJobCAS(t, false, "a terminal job is not closed", expire, terminal, at)
 	done := findRunJob(t, store, runID, terminal)
 	assert.Nil(t, done.DispatchedAt)
 	assert.Equal(t, "completed", done.Status)
 
-	assertJobCAS(t, true, "an unsent pending job is closed", store.ExpireUnsentJob, unsent, at)
+	assertJobCAS(t, true, "an unsent pending job is closed", expire, unsent, at)
 	closed := findRunJob(t, store, runID, unsent)
 	assert.Equal(t, "expired", closed.Status)
 	assert.Equal(t, "expired", closed.ResultCode)
+	assert.Equal(t, detail, closed.Stderr)
 	require.NotNil(t, closed.CompletedAt)
 	assert.True(t, at.Equal(*closed.CompletedAt))
-	assertJobCAS(t, false, "a closed job is not closed again", store.ExpireUnsentJob, unsent, at.Add(time.Second))
+	assertJobCAS(t, false, "a closed job is not closed again", expire, unsent, at.Add(time.Second))
 }
 
 // grantRecreateContract proves a grant lives for one run: a re-create of a valid
