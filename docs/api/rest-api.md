@@ -1309,9 +1309,11 @@ request queues nothing. A queued action that is not delivered within 2 minutes e
 `ok`, `self_protect`, `process_changed`, `unsupported`, `not_found`, `permission_denied`,
 `failed`, `expired` or `no_result`. A script job carries a `result_code` only when the
 controller ended it: `rejected`, `not_delivered`, `refused`, `locked_run_unsupported`,
-`locked_run_unsigned`, `locked_run_dna_parameter`, `run_unsupported`, `expired` (a person's run
-signature that expired before it was sent) or `deduplicated`. `result_detail`
-carries the controller's text for an outcome it assigned itself: `expired, not run`, `sent, no
+`locked_run_unsigned`, `locked_run_dna_parameter`, `run_unsupported`, `deduplicated`, `expired` (a
+script job whose queue entry expired, or a person's run signature that expired before it was sent) or
+`no_result`. `result_detail`
+carries the controller's text for an outcome it assigned itself: `expired, not run` (a steward
+action), `expired in the queue, no record that it was sent` (a script job), `sent, no
 result reported`, `refused: locked down`, `steward too old: it does not support this action`,
 `not run: the same script run was already queued for this device`, `this steward's version cannot
 run a library script while it is locked down; update the steward`, `a locked steward runs a library
@@ -1380,6 +1382,14 @@ shell is a separate command and runs), ends `cancelled` as soon as its run start
 earlier run's entry, and the job does not follow that entry's result. A run whose jobs are all
 `cancelled` ends `cancelled`, with 0 completed and 0 failed jobs; any other finished run ends `failed`
 when a job failed, expired or reported no result, and `completed` otherwise.
+
+A script job (inline command or library script) whose queue entry expired (24 hours after it was
+queued, by default) ends `no_result` with `result_detail` `sent, no result reported` when the
+controller recorded sending its command (the command may have run), and otherwise `expired` with
+`result_detail` `expired in the queue, no record that it was sent`. Both carry a completion time and
+count as failed when the run's status is computed. A job that already ended is never changed. While a
+script job is open, `dispatched_at` is the time its command was first handed to the steward; it is
+absent until then.
 
 A job whose run's origin was revoked while its command waited in the queue (the person or API key
 that started the run is disabled, deleted or no longer holds `workflow:execute` in the run

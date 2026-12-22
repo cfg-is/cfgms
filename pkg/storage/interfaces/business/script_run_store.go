@@ -284,6 +284,27 @@ type ScriptRunStore interface {
 	// the job's current status equals fromStatus, and reports whether the row
 	// changed. Exactly one of several concurrent callers sees changed == true.
 	ExpireJobIfStatus(ctx context.Context, jobID, fromStatus, resultCode string, at time.Time) (changed bool, err error)
+	// StampJobSent records at as the dispatched_at of a "pending" job that has
+	// none, which stays pending: the time its command was first handed to the
+	// steward. It is a compare-and-set and reports whether this call set it.
+	StampJobSent(ctx context.Context, jobID string, at time.Time) (changed bool, err error)
+	// ClearJobSent is a compare-and-set that removes the dispatched_at of a
+	// "pending" job when it equals at, and reports whether the row changed. at
+	// must carry no more than microsecond precision.
+	ClearJobSent(ctx context.Context, jobID string, at time.Time) (changed bool, err error)
+	// ExpireUnsentJob is a compare-and-set that closes a "pending" job with no
+	// dispatched_at as "expired" (status and result code), stores detail as its
+	// stderr, completed at at, and reports whether the row changed.
+	ExpireUnsentJob(ctx context.Context, jobID, detail string, at time.Time) (changed bool, err error)
+	// SetJobExecution is a compare-and-set that records executionID as the
+	// execution of a "pending" job, for a retry queued under a new execution id,
+	// and reports whether the row changed.
+	SetJobExecution(ctx context.Context, jobID, executionID string) (changed bool, err error)
+	// ListOpenScriptJobs returns, across all tenants, the "pending" jobs of script
+	// runs (inline command and library script, not steward actions) that have no
+	// completed_at, have an execution id and were created before createdBefore,
+	// oldest first.
+	ListOpenScriptJobs(ctx context.Context, createdBefore time.Time) ([]*ScriptRunJob, error)
 	UpdateRunStatus(ctx context.Context, runID, status string) error
 	UpdateRunCounts(ctx context.Context, runID string, completedJobs, failedJobs int) error
 	// CreateExecutionGrant records the grant of one execution. A grant lives for

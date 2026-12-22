@@ -222,6 +222,19 @@ func (s *DatabaseExecutionQueueStore) List(ctx context.Context, deviceID string)
 	return entries, nil
 }
 
+// Get implements business.ExecutionQueueStore.
+func (s *DatabaseExecutionQueueStore) Get(ctx context.Context, executionID string) (*business.ExecutionQueueEntry, error) {
+	e, err := scanExecutionQueueEntry(s.db.QueryRowContext(ctx,
+		`SELECT `+executionQueueColumns+` FROM cfgms_execution_queue WHERE execution_id = $1`, executionID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("execution %s: %w", executionID, business.ErrExecutionQueueEntryNotFound)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("database: get execution: %w", err)
+	}
+	return e, nil
+}
+
 // GetStats implements business.ExecutionQueueStore.
 func (s *DatabaseExecutionQueueStore) GetStats(ctx context.Context) (business.ExecutionQueueStats, error) {
 	stats := business.ExecutionQueueStats{
