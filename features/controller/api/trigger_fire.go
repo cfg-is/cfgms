@@ -708,8 +708,7 @@ func (s *Server) personPublicationRefusal(ctx context.Context, vw *workflow.Vers
 	}
 	if err := s.VerifyWorkflowPublication(ctx, owner, vw); err != nil {
 		s.logger.Warn("Run start: the version's publication does not verify",
-			"workflow", logging.SanitizeLogValue(vw.Name), "owner_tenant", logging.SanitizeLogValue(owner),
-			"error", logging.SanitizeLogValue(err.Error()))
+			"workflow", logging.SanitizeLogValue(vw.Name), "error", logging.SanitizeLogValue(err.Error()))
 		return fireRefused(trigger.FireReasonVersionNotVerified)
 	}
 	return nil
