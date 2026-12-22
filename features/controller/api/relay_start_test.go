@@ -152,3 +152,119 @@ func TestRelayStart_RunNowByAGrantRunNeedsApprovedContent(t *testing.T) {
 	_, err := f.mgr.ExecuteTrigger(ctxFor(byPerson, tsMSPA), "plain", nil)
 	assert.NotEqual(t, trigger.FireReasonVersionNotApproved, trigger.FireRefusalReason(err), "the person rule alone applies to a person's run")
 }
+
+// A definite refusal of a start a script of a grant's run asks through the relay has its
+// own status and code; 503 is only for a check that could not be made (Epic #6900).
+func TestRelayStart_GrantRunRefusalsAnswerTheirReason(t *testing.T) {
+	f := newWorkflowRunFixture(t)
+	require.NoError(t, f.approvals.SetMode(context.Background(), runClient1, LibraryKindWorkflow, ApprovalModeApprove, "admin"))
+	f.putWorkflow(t, runClient1, versionedWorkflow(t, "pending-wf", "1.0.0", nil, delayStep("only", time.Millisecond)))
+	// A publication that does not verify: the version is denied, never pending.
+	forged := versionedWorkflow(t, "forged-wf", "1.0.0", nil, delayStep("only", time.Millisecond))
+	forged.Publication = &workflow.Publication{ContentHash: "not-the-content", Nonce: "n"}
+	f.putWorkflow(t, runClient1, forged)
+	approved := versionedWorkflow(t, "approved-wf", "1.0.0", nil, delayStep("only", time.Millisecond))
+	f.approveWorkflow(t, runClient1, f.putWorkflow(t, runClient1, approved))
+
+	origin := business.RunOrigin{Kind: business.RunOriginGrant, ID: f.grant.ID, Tenant: runMSP, StartedAt: time.Now().Add(-time.Minute).UTC()}
+	relay := relayAs(runClient1, origin)
+
+	// Not approved for automation in the run tenant yet: it awaits an approval.
+	rec := f.relayStartRun(t, "pending-wf", relay)
+	assert.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+	assert.Equal(t, "APPROVAL_PENDING", decodeMap(t, rec)["code"])
+
+	rec = f.relayStartRun(t, "forged-wf", relay)
+	assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+	assert.Equal(t, "CONTENT_NOT_APPROVED", decodeMap(t, rec)["code"])
+
+	_, err := f.store.Revoke(context.Background(), runMSP, f.grant.ID, "admin")
+	require.NoError(t, err)
+	rec = f.relayStartRun(t, "approved-wf", relay)
+	assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+	body := decodeMap(t, rec)
+	assert.Equal(t, "RUN_ORIGIN_ENDED", body["code"])
+	assert.Equal(t, trigger.FireReasonGrantRevoked, body["reason"])
+
+	assert.Empty(t, f.executionsOfRunTenant(t), "nothing started")
+}
+
+// Every reason the start check can give a manual start answers a definite status and
+// code, and only a check that could not be made answers 503.
+func TestManualStartRefusal_OnlyAnUnmadeCheckIs503(t *testing.T) {
+	cases := []struct {
+		refused *runStartRefusedError
+		status  int
+		code    string
+	}{
+		{&runStartRefusedError{reason: trigger.FireReasonAuthorizationUnavailable}, http.StatusServiceUnavailable, "START_CHECK_UNAVAILABLE"},
+		{&runStartRefusedError{reason: runStartReasonNotPermitted}, http.StatusForbidden, "START_NOT_PERMITTED"},
+		{&runStartRefusedError{reason: trigger.FireReasonTenantUnavailable}, http.StatusForbidden, "OUTSIDE_GRANT_REACH"},
+		{&runStartRefusedError{reason: trigger.FireReasonOutsideGrantReach}, http.StatusForbidden, "OUTSIDE_GRANT_REACH"},
+		{&runStartRefusedError{reason: trigger.FireReasonVersionNotVerified}, http.StatusConflict, errCodeSharedVersionNotVerified},
+		{&runStartRefusedError{reason: trigger.FireReasonVersionNotApproved, approvalPending: true}, http.StatusConflict, "APPROVAL_PENDING"},
+		{&runStartRefusedError{reason: trigger.FireReasonVersionNotApproved}, http.StatusForbidden, "CONTENT_NOT_APPROVED"},
+		{&runStartRefusedError{reason: trigger.FireReasonGrantRevoked}, http.StatusForbidden, "RUN_ORIGIN_ENDED"},
+		{&runStartRefusedError{reason: trigger.FireReasonGrantExpired}, http.StatusForbidden, "RUN_ORIGIN_ENDED"},
+		{&runStartRefusedError{reason: trigger.FireReasonGrantUnavailable}, http.StatusForbidden, "RUN_ORIGIN_ENDED"},
+		{&runStartRefusedError{reason: trigger.FireReasonTriggerNotActive}, http.StatusForbidden, "RUN_ORIGIN_ENDED"},
+		{&runStartRefusedError{reason: runReasonTriggerDeleted}, http.StatusForbidden, "RUN_ORIGIN_ENDED"},
+		{&runStartRefusedError{reason: runReasonTriggerReclaimed}, http.StatusForbidden, "RUN_ORIGIN_ENDED"},
+		{&runStartRefusedError{reason: runReasonTriggerSetUpAgain}, http.StatusForbidden, "RUN_ORIGIN_ENDED"},
+		{&runStartRefusedError{reason: trigger.FireReasonOwnerLostAccess}, http.StatusForbidden, "START_REFUSED"},
+	}
+	for _, c := range cases {
+		status, body := manualStartRefusal(c.refused)
+		assert.Equal(t, c.status, status, c.refused.reason)
+		assert.Equal(t, c.code, body["code"], c.refused.reason)
+		assert.NotEmpty(t, body["error"], c.refused.reason)
+	}
+}
+
+// A grant's run that runs a trigger of a person's authority now starts a run whose
+// origin is the trigger, run now by the grant's run (origin.By). A script of that run
+// stays under the grant: it starts only content approved for automation, and nothing
+// once the grant is revoked.
+func TestRelayStart_RunNowByAGrantRunKeepsTheGrantRule(t *testing.T) {
+	f := newTriggerFireFixture(t)
+	f.publishVersion(t, approvedVersion("1.0.0"))
+	alice := f.person(t, "ts-alice", tsMSPA, false, grantPerms...)
+	grantID := f.newGrant(t, tsMSPA, nil)
+	require.NoError(t, f.mgr.CreateTrigger(ctxFor(alice, tsMSPA), setupTrigger("plain", "1.0.0", nil)))
+	plain := f.stored(t, alice, "plain")
+
+	grantRun := &business.RunOrigin{Kind: business.RunOriginGrant, ID: grantID, Tenant: tsMSPA, StartedAt: time.Now().UTC()}
+	child := *trigger.RunOrigin(plain, grantRun, time.Now())
+	start := func(vw *workflow.VersionedWorkflow) *trigger.FireRefusal {
+		_, refusal := f.server.authorizeRunStart(context.Background(), runStart{
+			origin: runOriginPerson, person: relayAs(tsClient1, child), tenant: tsClient1, content: runContent{vw: vw, owner: tsMSPA}})
+		return refusal
+	}
+
+	unapproved := delayVersion("9.0.0", "u-step")
+	unapproved.Name = "other-wf"
+	unapproved.PreapprovedForAutomation = false
+	refusal := start(unapproved)
+	require.NotNil(t, refusal, "a run a grant's run started stays under the grant")
+	assert.Equal(t, trigger.FireReasonVersionNotApproved, refusal.Reason)
+
+	personRun := *trigger.RunOrigin(plain, &business.RunOrigin{Kind: business.RunOriginPerson, ID: "someone", StartedAt: time.Now().UTC()}, time.Now())
+	_, refusal = f.server.authorizeRunStart(context.Background(), runStart{
+		origin: runOriginPerson, person: relayAs(tsClient1, personRun), tenant: tsClient1, content: runContent{vw: unapproved, owner: tsMSPA}})
+	assert.Nil(t, refusal, "a run now by a person's run keeps the person rule alone")
+
+	// The run that ran the trigger now is itself a run of a trigger bound to the grant.
+	require.NoError(t, f.mgr.CreateTrigger(ctxFor(alice, tsMSPA), grantTrigger("bound", "1.0.0", grantID, tenantsScope(scClient1))))
+	boundRun := trigger.RunOrigin(f.stored(t, alice, "bound"), nil, time.Now())
+	viaBound := *trigger.RunOrigin(plain, boundRun, time.Now())
+	_, refusal = f.server.authorizeRunStart(context.Background(), runStart{
+		origin: runOriginPerson, person: relayAs(tsClient1, viaBound), tenant: tsClient1, content: runContent{vw: unapproved, owner: tsMSPA}})
+	require.NotNil(t, refusal, "a run now by a run of a grant-bound trigger stays under that grant")
+	assert.Equal(t, trigger.FireReasonVersionNotApproved, refusal.Reason)
+
+	_, err := f.grants.Revoke(context.Background(), tsMSPA, grantID, "admin")
+	require.NoError(t, err)
+	refusal = start(approvedVersion("1.0.0"))
+	require.NotNil(t, refusal, "the grant of the run that ran the trigger now is revoked")
+	assert.Equal(t, trigger.FireReasonGrantRevoked, refusal.Reason)
+}

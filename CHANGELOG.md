@@ -179,6 +179,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A refused manual workflow start (`POST /api/v1/workflows/{id}/execute`, including a script's run
+  now and a start a script asks through the relay) answers each definite reason of the one start
+  check with its own status and code: `403 START_NOT_PERMITTED`, `409 SHARED_VERSION_NOT_VERIFIED`,
+  `409 APPROVAL_PENDING` or `403 CONTENT_NOT_APPROVED` (a run under an automation grant starting a
+  version not approved for automation), `403 OUTSIDE_GRANT_REACH` (its run tenant is unavailable or
+  outside the grant's reach), `403 RUN_ORIGIN_ENDED` (the asking run's trigger or grant
+  no longer allows it) and `403 START_REFUSED` for any other. `503 START_CHECK_UNAVAILABLE` is now
+  only for a check that could not be made. `cfg` and the web UI say each in a sentence.
+- A run that an automation grant's run starts by running a trigger of a person's authority now
+  stays under that grant: a script of it starts through the relay only content approved for
+  automation, and nothing once the grant is revoked.
 - **Breaking:** one way in: a library script is put on the execution queue only for a step of a
   workflow run (Epic #6900). `POST /api/v1/runs/script`, `POST /api/v1/automation/runs/{run_id}/scripts`
   and `POST /api/v1/stewards/{id}/scripts/executions/{execution_id}/retry` are removed: run a library
