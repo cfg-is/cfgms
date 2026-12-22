@@ -65,6 +65,8 @@ export function triggerReasonSentence(code: string): string {
       return 'That workflow version is not stored in this tenant.'
     case 'version_not_verified':
       return 'The pinned version was changed after it was pinned, or is no longer published. Pin a published version again.'
+    case 'calls_other_workflows':
+      return 'The pinned version calls other workflows. A trigger or an automation grant runs only a version that calls none.'
     case 'start_failed':
       return 'The run could not be started.'
     case 'run_now_not_permitted':

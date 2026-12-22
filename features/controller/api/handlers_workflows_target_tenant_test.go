@@ -106,7 +106,9 @@ func newManualRunFixtureWithSecrets(t *testing.T, secrets secretsif.SecretStore)
 }
 
 // newEngine builds an engine over the fixture's durable execution store and config
-// store, as the controller does: nested references resolve through the store.
+// store, as the controller does: nested references resolve through the store, and each
+// called version passes the controller's check (workflow.NewComposedWorkflowCheck over
+// Server.VerifyWorkflowPublication).
 func (f *manualRunFixture) newEngine(t *testing.T) *workflow.Engine {
 	t.Helper()
 	e := workflow.NewEngine(workflow.NewWorkflowModuleFactory(nil, nil), logging.NewNoopLogger(), f.secrets, nil, nil, nil, nil,
@@ -114,6 +116,7 @@ func (f *manualRunFixture) newEngine(t *testing.T) *workflow.Engine {
 		workflow.WithRunFinishedHook(RunFinishedAuditHook(f.srv.auditManager, logging.NewNoopLogger())),
 		workflow.WithContentPermissionLookup(f.srv.WorkflowStepPermissions))
 	e.SetWorkflowResolver(workflow.NewStoreWorkflowResolver(f.cs))
+	e.SetComposedWorkflowCheck(workflow.NewComposedWorkflowCheck(f.srv.VerifyWorkflowPublication))
 	t.Cleanup(e.Shutdown)
 	return e
 }

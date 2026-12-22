@@ -104,3 +104,74 @@ func TestInitializeWorkflowHandler_AuditsRunFinished(t *testing.T) {
 	assert.Equal(t, "completed", finished[0].Details["status"])
 	assert.Equal(t, "key-1", finished[0].UserID)
 }
+
+// TestInitializeWorkflowHandler_ChecksEachCalledVersion: the engine the composition root
+// builds holds each workflow a run calls to the controller's check
+// (workflow.NewComposedWorkflowCheck over scriptDeps.VerifyPublication). In a person's own
+// run the called version's Publication is verified in the tenant that owns the calling
+// definition, and a refusal fails the call; a run of a trigger's owner calls nothing and
+// the verifier is not asked. The verifier here records the tenant it is asked about and
+// refuses.
+func TestInitializeWorkflowHandler_ChecksEachCalledVersion(t *testing.T) {
+	var asked []string
+	logger := &eventCapturingLogger{}
+	sm := pkgtesting.SetupTestStorage(t)
+	_, triggers, engine, _ := initializeWorkflowHandler(sm, nil, nil, logger, nil, nil, workflowScriptDeps{
+		VerifyPublication: func(_ context.Context, tenantID string, _ *workflow.VersionedWorkflow) error {
+			asked = append(asked, tenantID)
+			return errors.New("signer set-up revoked\nin this test")
+		},
+		ContentPermissions: func(context.Context, string, string, string, string) (bool, []string, error) {
+			return true, workflow.StepPermissionIDs(), nil
+		},
+	})
+	require.NotNil(t, engine)
+	t.Cleanup(engine.Shutdown)
+	if triggers != nil {
+		t.Cleanup(func() { _ = triggers.Stop(context.Background()) })
+	}
+	require.NoError(t, workflow.NewWorkflowStore(sm.GetConfigStore(), "msp-a").StoreWorkflow(context.Background(), &workflow.VersionedWorkflow{
+		Workflow: workflow.Workflow{Name: "child", Version: "1.0.0", Steps: []workflow.Step{{Name: "child-step", Type: workflow.StepTypeDelay,
+			Delay: &workflow.DelayConfig{Duration: time.Millisecond}}}},
+		SemanticVersion: workflow.SemanticVersion{Major: 1},
+		Publication:     &workflow.Publication{ContentHash: "recorded"},
+	}))
+	outer := &workflow.VersionedWorkflow{
+		Workflow: workflow.Workflow{Name: "outer", Version: "1.0.0", Steps: []workflow.Step{{Name: "call", Type: workflow.StepTypeWorkflow,
+			WorkflowCall: &workflow.WorkflowCallConfig{WorkflowName: "child"}}}},
+		SemanticVersion: workflow.SemanticVersion{Major: 1},
+	}
+	clientCtx := workflow.WithPermissionListOf(context.WithValue(context.Background(), ctxkeys.TenantID, "client-1"), outer, "msp-a")
+	run := func(authority workflow.RunAuthority) *workflow.WorkflowExecution {
+		t.Helper()
+		exec, err := engine.ExecuteWorkflow(workflow.WithRunRecord(clientCtx, workflow.RunRecord{
+			StartedBy: workflow.RunInitiator{Kind: workflow.RunInitiatorUser, ID: "msp-operator"},
+			Authority: authority, Version: "1.0.0", OwnerTenant: "msp-a"}), outer.Workflow, nil)
+		require.NoError(t, err)
+		<-exec.Done
+		return exec
+	}
+
+	own := run(workflow.RunAuthorityCaller)
+	assert.Equal(t, workflow.StatusFailed, own.GetStatus())
+	assert.Contains(t, own.GetError(), workflow.ErrCalledWorkflowNotVerified.Error())
+	assert.Equal(t, []string{"msp-a"}, asked, "verified in the tenant that owns the calling definition")
+	assert.NotContains(t, own.GetError(), "signer set-up revoked", "the step error run readers see names no cause")
+	logged := logger.rendered("Called workflow version refused")
+	require.Len(t, logged, 1, "the controller logs why the called version does not verify")
+	assert.Contains(t, logged[0], "workflow=child")
+	assert.Contains(t, logged[0], "tenant_id=msp-a")
+	assert.Contains(t, logged[0], "signer set-up revoked")
+	assert.NotContains(t, logged[0], "\n", "the logged cause is sanitized")
+
+	owner := run(workflow.RunAuthorityOwner)
+	assert.Equal(t, workflow.StatusFailed, owner.GetStatus())
+	assert.Contains(t, owner.GetError(), workflow.ErrCalledWorkflowNotPinned.Error())
+	assert.Equal(t, []string{"msp-a"}, asked, "a trigger's run calls nothing; the verifier is not asked")
+
+	all, err := engine.ListExecutions(context.Background(), "client-1")
+	require.NoError(t, err)
+	for _, ex := range all {
+		assert.NotEqual(t, "child", ex.WorkflowName, "nothing of the called workflow runs")
+	}
+}

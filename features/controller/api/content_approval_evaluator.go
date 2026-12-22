@@ -295,8 +295,10 @@ func verifyUnderKeys(vs *script.VersionedScript, keys []script.TrustedKeyEntry) 
 // must verify (a bad one is denied, never a fallback); the version must opt in
 // with preapproved_for_automation in every mode; a verified Publication then
 // approves in every mode, and an unpublished version follows the owner's library
-// mode (signed, approve or comment). Sub-workflow steps do not exist in
-// restricted runs, so only the one version is evaluated.
+// mode (signed, approve or comment). A version that calls other workflows is never
+// started under a grant (the one start check refuses it, calls_other_workflows, and the
+// engine refuses any call a grant-bound run reaches), so only the one version is
+// evaluated.
 //
 // Every infrastructure failure returns a denied Decision together with the
 // error; a caller must treat either as "do not run".
