@@ -84,6 +84,7 @@ func stewardEventTestConfig(dir string) *config.Config {
 // REST API share one non-nil manager, that an entry streamed through the
 // handler is queryable via that manager, and that Stop persists it.
 func TestNew_WiresSharedStewardEventManager(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	srv, err := New(stewardEventTestConfig(dir), logging.NewNoopLogger())
 	require.NoError(t, err)
@@ -134,6 +135,7 @@ func containsBytes(b []byte, s string) bool { return bytes.Contains(b, []byte(s)
 // TestNew_FailsWhenStewardEventManagerCannotBeBuilt verifies startup fails
 // loudly instead of leaving the manager nil.
 func TestNew_FailsWhenStewardEventManagerCannotBeBuilt(t *testing.T) {
+	t.Parallel()
 	cfg := stewardEventTestConfig(t.TempDir())
 	cfg.Logging = &config.LoggingConfig{
 		Provider: "no-such-provider",

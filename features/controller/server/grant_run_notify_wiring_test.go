@@ -23,6 +23,7 @@ import (
 // literal destination (it gets past start and is then stopped by the engine's own
 // refusal of a loopback destination), as a scheduled run does.
 func TestServer_New_GrantRunNotifyFollowsTheVersionList(t *testing.T) {
+	t.Parallel()
 	f := newApproverWiringFixture(t)
 
 	const dest = "https://127.0.0.1:1/hook"

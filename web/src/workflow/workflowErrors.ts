@@ -92,7 +92,7 @@ export function knownErrorSentence(
     case 'WORKFLOW_VERSION_NOT_PUBLISHED':
       return 'Only a published version can be shared. Publish this version first.'
     case 'WORKFLOW_PUBLICATION_NOT_VERIFIED':
-      return 'The publication of this version no longer verifies (what its signer set up was revoked, its signing passkey was removed or is no longer permitted, its signer was deleted with no record kept, or the content changed). Publish it again before sharing.'
+      return 'The publication of this version no longer verifies (what its signer set up was revoked, its signing passkey was removed or is no longer permitted, its signer was deleted with no record kept, or the content changed). Publish it again before sharing or running it.'
     case 'WORKFLOW_VERSION_NOT_FOUND':
       return 'This version is not stored in your tenant.'
     case 'INVALID_FANOUT_TARGETS':
@@ -105,6 +105,18 @@ export function knownErrorSentence(
       return 'Someone else must decide this approval.'
     case 'START_REFUSED':
       return 'The controller refused to start this run. Nothing was started.'
+    case 'START_NOT_PERMITTED':
+      return 'You may not start this workflow in this tenant: it needs workflow:execute there. Nothing was started.'
+    case 'START_CHECK_UNAVAILABLE':
+      return 'The controller could not check whether this run may start. Nothing was started. Try again shortly.'
+    case 'APPROVAL_PENDING':
+      return 'A run under an automation grant may start only a version approved for automation, and this version awaits an approval. Nothing was started.'
+    case 'CONTENT_NOT_APPROVED':
+      return 'A run under an automation grant may start only a version approved for automation, and this version is not. Nothing was started.'
+    case 'OUTSIDE_GRANT_REACH':
+      return 'The run that asked acts under an automation grant, and this tenant is unavailable or outside that grant’s reach. Nothing was started.'
+    case 'RUN_ORIGIN_ENDED':
+      return 'The run that asked acts under a trigger or automation grant that was revoked, ended or set up again. Nothing was started.'
     default:
       break
   }

@@ -218,6 +218,7 @@ func randomHex(t *testing.T) string {
 // whose exact version is approved for the run tenant, through the approver controller
 // startup installed (the test never calls SetApprover).
 func TestServer_New_InstallsScriptApprover_ApprovedScriptReachesQueue(t *testing.T) {
+	t.Parallel()
 	f := newApproverWiringFixture(t)
 	vs := f.publishScript(t, approverWiringScript, 0, approverWiringBody)
 	f.approveScript(t, vs)
@@ -249,6 +250,7 @@ func TestServer_New_InstallsScriptApprover_ApprovedScriptReachesQueue(t *testing
 // version that changed after the earlier one was approved: nothing is queued and the
 // run records the refusal reason.
 func TestServer_New_InstallsScriptApprover_UnapprovedOrChangedScriptIsRefused(t *testing.T) {
+	t.Parallel()
 	f := newApproverWiringFixture(t)
 	approved := f.publishScript(t, approverWiringScript, 0, approverWiringBody)
 	f.approveScript(t, approved)
@@ -294,6 +296,7 @@ func TestServer_New_InstallsScriptApprover_UnapprovedOrChangedScriptIsRefused(t 
 // through New(...), so the acceptance criterion's tap-published success case needs a human
 // decision.
 func TestServer_New_InstallsScriptApprover_UnrestrictedRunUnchanged(t *testing.T) {
+	t.Parallel()
 	f := newApproverWiringFixture(t)
 	vs := f.publishScript(t, approverWiringScript, 0, approverWiringBody)
 	f.approveScript(t, vs)

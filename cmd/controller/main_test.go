@@ -759,6 +759,32 @@ func TestConfigureWebAuthn_SoftwareAuthenticatorTenantsReachAPIServer(t *testing
 	})
 }
 
+// Issue #7215: webauthn.allow_software_authenticators.root_agent_x509_operator_proof
+// reaches the API server, and absent means off.
+func TestConfigureWebAuthn_RootAgentX509OperatorProof(t *testing.T) {
+	for name, tc := range map[string]struct {
+		allow *config.AllowSoftwareAuthenticatorsConfig
+		want  bool
+	}{
+		"absent is off":    {nil, false},
+		"set on":           {&config.AllowSoftwareAuthenticatorsConfig{RootAgentX509OperatorProof: true}, true},
+		"root agents only": {&config.AllowSoftwareAuthenticatorsConfig{RootAgentAccounts: true}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := newTestControllerServerConfig(t, &config.WebAuthnConfig{
+				RPID:                        "cfgms.example.com",
+				RPOrigins:                   []string{"https://cfgms.example.com"},
+				AllowSoftwareAuthenticators: tc.allow,
+			})
+			srv, err := server.New(cfg, logging.NewNoopLogger())
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = srv.Stop() })
+			require.NoError(t, configureWebAuthn(srv.GetAPIServer(), cfg))
+			assert.Equal(t, tc.want, srv.GetAPIServer().SoftwareAuthenticatorRootAgentX509OperatorProof())
+		})
+	}
+}
+
 // writeTPMRootPEM writes a CA certificate generated now to a PEM file and returns its path.
 func writeTPMRootPEM(t *testing.T, dir, name string) string {
 	t.Helper()

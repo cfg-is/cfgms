@@ -283,3 +283,26 @@ func TestTruncateHealthReasons_UTF8Boundary(t *testing.T) {
 	assert.True(t, utf8.ValidString(got[0].Component))
 	assert.Nil(t, TruncateHealthReasons(nil))
 }
+
+func TestTruncateLauncherPlacementError_UTF8Boundary(t *testing.T) {
+	short := "no launcher guard can run"
+	assert.Equal(t, short, TruncateLauncherPlacementError(short))
+	// 3-byte rune repeated: 256 is not a multiple of 3, so the cut backs off.
+	got := TruncateLauncherPlacementError(strings.Repeat("€", 100))
+	assert.Len(t, got, 255)
+	assert.True(t, utf8.ValidString(got))
+	assert.Len(t, TruncateLauncherPlacementError(strings.Repeat("a", 300)), MaxLauncherPlacementErrorLen)
+}
+
+// TestTruncateLauncherPlacementError_InvalidUTF8 verifies bytes that are not
+// valid UTF-8 (raw command output in a non-UTF-8 code page) are dropped, also
+// at the cut.
+func TestTruncateLauncherPlacementError_InvalidUTF8(t *testing.T) {
+	got := TruncateLauncherPlacementError("schtasks \x81\x82 failed\xff")
+	assert.Equal(t, "schtasks  failed", got)
+	assert.True(t, utf8.ValidString(got))
+
+	long := TruncateLauncherPlacementError(strings.Repeat("\x81", 100) + strings.Repeat("a", 300))
+	assert.True(t, utf8.ValidString(long))
+	assert.Equal(t, strings.Repeat("a", MaxLauncherPlacementErrorLen), long)
+}

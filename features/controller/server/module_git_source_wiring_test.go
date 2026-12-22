@@ -28,6 +28,7 @@ import (
 // SetModuleResolution alone would not catch a regression that leaves the
 // resolver argument nil, as it was before this story.
 func TestNew_WiresGitModuleSourceResolverWhenSourcesConfigured(t *testing.T) {
+	t.Parallel()
 	tempDir := t.TempDir()
 	cfg := &config.Config{
 		ListenAddr: "127.0.0.1:0",
@@ -60,6 +61,7 @@ func TestNew_WiresGitModuleSourceResolverWhenSourcesConfigured(t *testing.T) {
 // for it to resolve, and a non-nil-but-useless resolver would misrepresent
 // which controllers actually have git-backed module resolution available.
 func TestNew_NoGitModuleSourceResolverWhenSourcesAbsent(t *testing.T) {
+	t.Parallel()
 	tempDir := t.TempDir()
 	cfg := &config.Config{
 		ListenAddr: "127.0.0.1:0",

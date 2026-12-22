@@ -95,6 +95,7 @@ func auditedEntries(t *testing.T, store business.AuditStore, mgr *audit.Manager)
 }
 
 func TestAuditApplyOutcome_UsesDeclaredResourceID(t *testing.T) {
+	t.Parallel()
 	s, store, mgr := newOutcomeAuditServer(t)
 	details := outcomeDetails(t, controlplaneTypes.ApplyOutcomeRecord{
 		ResourceID: "alice-user", ModuleName: "activedirectory.user", Status: "applied",

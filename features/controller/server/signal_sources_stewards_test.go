@@ -170,6 +170,7 @@ func TestStewardSignalsTrackReceiptTime(t *testing.T) {
 // the provider counted since the previous one, tolerates an unchanged value,
 // and treats a lower value as a provider restart rather than a decrease.
 func TestStewardTransportCountersAreCumulative(t *testing.T) {
+	t.Parallel()
 	srv, cp := newStewardSignalsTestServer(t, time.Minute)
 	require.NoError(t, registerStewardSignals(srv))
 	cp.setStats(controlplaneTypes.ControlPlaneStats{HeartbeatsDropped: 4})

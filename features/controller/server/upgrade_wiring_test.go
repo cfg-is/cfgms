@@ -49,7 +49,15 @@ type upgradeNoCreatorSQLite struct {
 }
 
 func (p upgradeNoCreatorSQLite) OpenBusinessStores(path string) (*interfaces.BusinessStoreBundle, error) {
-	return p.opener.OpenBusinessStores(path)
+	bundle, err := p.opener.OpenBusinessStores(path)
+	if err != nil {
+		return nil, err
+	}
+	// The real bundle carries the upgrade and batch job stores on its shared
+	// handle; a provider without them supplies neither (Issues #5977, #6568).
+	bundle.Upgrade = nil
+	bundle.BatchJob = nil
+	return bundle, nil
 }
 
 // installSQLiteWithoutOptionalStoreCreators swaps the registered sqlite provider
@@ -167,6 +175,7 @@ func TestWireUpgradeStore_SQLiteProviderStoreIsWiredAndDurable(t *testing.T) {
 }
 
 func TestWireUpgradeStore_NilArgumentsAreNoops(t *testing.T) {
+	t.Parallel()
 	sm, err := interfaces.CreateOSSStorageManager(t.TempDir(), filepath.Join(t.TempDir(), "upgrade-wiring-nil.db"))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sm.Close() })
@@ -416,6 +425,7 @@ func TestLogLegacyUpgradeRecords(t *testing.T) {
 // notice through the manager's provider name: the SQLite-backed (composite)
 // manager never does, and a manager without a store logs nothing.
 func TestWireUpgradeStore_LegacyNoticeOnlyWithStore(t *testing.T) {
+	t.Parallel()
 	existing := filepath.Join(t.TempDir(), "legacy.db")
 	require.NoError(t, os.WriteFile(existing, []byte("legacy"), 0o600))
 	cfg := &config.Config{Storage: &config.StorageConfig{SQLitePath: existing}}

@@ -23,6 +23,7 @@ import (
 // bound applies, so an operator reading startup logs is never left to assume a
 // stronger guarantee than the code provides.
 func TestServer_New_DefaultAuditSinkLogsADRBound(t *testing.T) {
+	t.Parallel()
 	tempDir := t.TempDir()
 	cfg := &config.Config{
 		ListenAddr:  "127.0.0.1:0",
@@ -113,6 +114,7 @@ const wormMarkerProbeTenantID = "_audit_worm_tenant_registry"
 // on Unix). Mirrors TestNewWORMAuditStore_MarkerStoreUnwritableFailsStartup in
 // pkg/storage/providers/auditsink/worm_store_test.go.
 func TestServer_New_WormSinkMarkerStoreUnwritableFailsStartup(t *testing.T) {
+	t.Parallel()
 	tempDir := t.TempDir()
 	markerRoot := filepath.Join(tempDir, "marker-root")
 	require.NoError(t, os.MkdirAll(markerRoot, 0o700))

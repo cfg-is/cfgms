@@ -24,6 +24,7 @@ import (
 // reported connection_state "disconnected", which broke the fleet E2E
 // VanillaState scenario.
 func TestServer_New_WiresSharedConnectionRegistry(t *testing.T) {
+	t.Parallel()
 	logger := logging.NewNoopLogger()
 
 	tempDir := t.TempDir()

@@ -1570,6 +1570,42 @@ func TestWebAuthnConfig_RootAgentAccounts_NilSafe(t *testing.T) {
 	assert.False(t, (&Config{WebAuthn: &WebAuthnConfig{}}).SoftwareAuthenticatorRootAgentAccounts(), "no allow block")
 }
 
+// --- Issue #7215: webauthn.allow_software_authenticators.root_agent_x509_operator_proof ---
+
+// [REQUIRED TEST] the setting is off by default and the YAML key sets it; it is independent
+// of root_agent_accounts.
+func TestWebAuthnConfig_RootAgentX509OperatorProof(t *testing.T) {
+	const head = "webauthn:\n  rp_id: cfgms.example.com\n  rp_origins: [\"https://cfgms.example.com\"]\n"
+	tests := []struct {
+		name string
+		yaml string
+		want bool
+	}{
+		{"on", head + "  allow_software_authenticators:\n    root_agent_x509_operator_proof: true\n", true},
+		{"explicit off", head + "  allow_software_authenticators:\n    root_agent_x509_operator_proof: false\n", false},
+		{"block with only root_agent_accounts", head + "  allow_software_authenticators:\n    root_agent_accounts: true\n", false},
+		{"block absent", head, false},
+		{"no webauthn block", "", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var cfg Config
+			require.NoError(t, yaml.Unmarshal([]byte(tt.yaml), &cfg))
+			assert.Equal(t, tt.want, cfg.SoftwareAuthenticatorRootAgentX509OperatorProof())
+			assert.NoError(t, cfg.ValidateWebAuthn())
+		})
+	}
+
+	var both Config
+	require.NoError(t, yaml.Unmarshal([]byte(head+"  allow_software_authenticators:\n    root_agent_accounts: true\n    root_agent_x509_operator_proof: true\n"), &both))
+	assert.True(t, both.SoftwareAuthenticatorRootAgentAccounts(), "root_agent_accounts is parsed next to the setting")
+	assert.True(t, both.SoftwareAuthenticatorRootAgentX509OperatorProof())
+
+	assert.False(t, (*Config)(nil).SoftwareAuthenticatorRootAgentX509OperatorProof(), "nil config")
+	assert.False(t, (&Config{}).SoftwareAuthenticatorRootAgentX509OperatorProof(), "no webauthn block")
+	assert.False(t, (&Config{WebAuthn: &WebAuthnConfig{}}).SoftwareAuthenticatorRootAgentX509OperatorProof(), "no allow block")
+}
+
 func TestWebAuthnConfig_RootAgentAccounts_ValidatesWithoutRPID(t *testing.T) {
 	// allow_software_authenticators validation runs even with no rp_id.
 	var cfg Config

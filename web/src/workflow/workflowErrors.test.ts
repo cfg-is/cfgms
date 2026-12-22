@@ -40,6 +40,12 @@ describe('knownErrorSentence', () => {
     'WORKFLOW_PUBLICATION_NOT_VERIFIED',
     'WORKFLOW_VERSION_NOT_FOUND',
     'START_REFUSED',
+    'START_NOT_PERMITTED',
+    'START_CHECK_UNAVAILABLE',
+    'APPROVAL_PENDING',
+    'CONTENT_NOT_APPROVED',
+    'RUN_ORIGIN_ENDED',
+    'OUTSIDE_GRANT_REACH',
   ]
 
   it('gives every code its own sentence', () => {
@@ -71,6 +77,11 @@ describe('knownErrorSentence', () => {
   it('names holders through the labeler', () => {
     const info = parseApiError(409, { error: 'x', code: 'WORKFLOW_NAME_AMBIGUOUS', holders: ['a'] })
     expect(knownErrorSentence(info, 'target', (id) => `Name (${id})`)).toContain('held by Name (a)')
+  })
+
+  it('names a start check that could not be made apart from a refused start', () => {
+    expect(knownErrorSentence(parseApiError(503, { error: 'x', code: 'START_CHECK_UNAVAILABLE' }), 'target')).toMatch(/could not check/)
+    expect(knownErrorSentence(parseApiError(403, { error: 'x', code: 'START_NOT_PERMITTED' }), 'target')).toMatch(/may not start/)
   })
 
   it('knows nothing of other failures', () => {

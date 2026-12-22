@@ -48,8 +48,14 @@ payload-signing certificate. The private key never leaves this machine.
 
 The private key is persisted encrypted at rest through the same machine-bound
 credential store 'cfg connect' uses for the admin bundle — no cleartext key is
-written to disk. The issued certificate, which carries no secret, is written to
---cert-out.
+written to disk. The issued certificate, which carries no secret, is always
+written to the credential's default path (below), which is the file signing
+commands read; --cert-out <path> writes an extra copy to <path>. When
+CFGMS_SIGNING_CERT names another file, signing commands read that file instead
+and use the new certificate only once it is unset or that file is updated.
+
+Stewards accept a new certificate after their next signer roster refresh, up to
+5 minutes after it is issued; until then they refuse commands signed with it.
 
 This is a new, separate credential from the mTLS admin bundle used to
 authenticate cfg itself (see 'cfg connect'): it exists specifically to sign
@@ -84,7 +90,7 @@ has confirmed with its passkey.
 Examples:
   cfg credential request-signing-cert --bundle /etc/cfgms/admin.bundle.yaml
   cfg --authenticator ops-agent credential request-signing-cert
-  cfg credential request-signing-cert --cert-out ~/.config/cfgms/signing-cert.pem
+  cfg credential request-signing-cert --bundle /etc/cfgms/admin.bundle.yaml --cert-out ./signing-cert.pem
   cfg credential request-signing-cert --export-plaintext-key --key-out ./dev-signing-key.pem`,
 	RunE: runCredentialRequestSigningCert,
 }
@@ -95,8 +101,9 @@ func init() {
 	credentialRequestSigningCertCmd.Flags().StringVar(&credentialRequestSigningCertServerName, "server-name", "", "Override TLS server name for certificate verification")
 	credentialRequestSigningCertCmd.Flags().StringVar(&credentialRequestSigningCertKeyOut, "key-out", "", "path for the cleartext private key PEM export; requires --export-plaintext-key (default: <user config dir>/cfgms/<signing credential name>.pem)")
 	credentialRequestSigningCertCmd.Flags().BoolVar(&credentialRequestSigningCertExportPlain, "export-plaintext-key", false, "also export the private key as a cleartext PEM file (development only; the key is always stored encrypted regardless)")
-	credentialRequestSigningCertCmd.Flags().StringVar(&credentialRequestSigningCertCertOut, "cert-out", "", "path to write the issued certificate PEM (default: <user config dir>/cfgms/signing-cert.authenticator.<name>.pem under --authenticator <name>, "+
-		"else signing-cert.<connection>.pem; signing-cert.pem for the legacy signing-key)")
+	credentialRequestSigningCertCmd.Flags().StringVar(&credentialRequestSigningCertCertOut, "cert-out", "", "also write a copy of the issued certificate PEM to this path; the certificate is always written to its default path, "+
+		"which signing commands read: <user config dir>/cfgms/signing-cert.authenticator.<name>.pem under --authenticator <name>, "+
+		"else signing-cert.<connection>.pem; signing-cert.pem for the legacy signing-key")
 	credentialRequestSigningCertCmd.Flags().StringVar(&signingCredentialSelector, "signing-credential", "", "name the encrypted signing key is stored under; select it with the same flag when signing "+
 		"(default: signing-key.authenticator.<name> under --authenticator <name>, else signing-key.<active connection>, "+
 		"or the legacy signing-key when no session is active)")
@@ -191,8 +198,7 @@ func runCredentialRequestSigningCert(cmd *cobra.Command, _ []string) error {
 	if err != nil {
 		return err
 	}
-	credName := ref.KeyName
-	keyOutPath, certOutPath, err := resolveSigningCredentialOutputPaths(ref)
+	keyOutPath, certCopyPath, err := resolveSigningCredentialOutputPaths(ref)
 	if err != nil {
 		return err
 	}
@@ -208,16 +214,10 @@ func runCredentialRequestSigningCert(cmd *cobra.Command, _ []string) error {
 
 	// The keypair is generated locally; only the public half is ever marshaled
 	// for the request below.
-	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	priv, pubPEM, err := generateSigningKeypair()
 	if err != nil {
-		return fmt.Errorf("failed to generate signing keypair: %w", err)
+		return err
 	}
-
-	pubDER, err := x509.MarshalPKIXPublicKey(&priv.PublicKey)
-	if err != nil {
-		return fmt.Errorf("failed to marshal public key: %w", err)
-	}
-	pubPEM := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pubDER})
 
 	client, err := getCredentialAPIClient()
 	if err != nil {
@@ -229,45 +229,110 @@ func runCredentialRequestSigningCert(cmd *cobra.Command, _ []string) error {
 		return err
 	}
 
-	// Persist the private key before the certificate: the key was generated
-	// locally and never transmitted, so if anything below fails the operator must
-	// still hold it — the controller has no copy to reissue from. It is stored
-	// encrypted at rest (machine-bound), never as a cleartext file.
-	keyDER, err := x509.MarshalPKCS8PrivateKey(priv)
+	keyPEM, err := persistSigningCredential(credStore, ref, priv, issued)
 	if err != nil {
-		return fmt.Errorf("failed to marshal private key: %w", err)
-	}
-	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
-
-	if err := credStore.Store(context.Background(), credName, keyPEM); err != nil {
-		return fmt.Errorf("failed to store private key: %w", err)
-	}
-	if err := writeCredentialFile(certOutPath, []byte(issued.CertificatePEM)); err != nil {
-		return fmt.Errorf("failed to write certificate: %w", err)
+		return err
 	}
 
-	printSigningCredentialIssued(cmd.OutOrStdout(), ref, certOutPath, issued)
+	// The credential is usable from here on: a failed --cert-out copy is reported after
+	// the success output, so the operator still learns the serial, the selector and when
+	// stewards accept it, and does not request (and tap for) a second certificate.
+	copyErr := writeSigningCertCopyAndReport(cmd.OutOrStdout(), ref, certCopyPath, issued)
 
 	// Cleartext export is opt-in only, and happens last so a failed export never
 	// costs the operator the encrypted copy.
 	if keyOutPath != "" {
 		if err := writeCredentialFile(keyOutPath, keyPEM); err != nil {
-			return fmt.Errorf("failed to export cleartext private key: %w", err)
+			return errors.Join(copyErr, fmt.Errorf("failed to export cleartext private key: %w", err))
 		}
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(),
 			"WARNING: cleartext private key exported to %s — it is unencrypted at rest; delete it once consumed\n", keyOutPath)
 	}
-	return nil
+	return copyErr
 }
 
-// printSigningCredentialIssued reports where the credential landed and the selector
-// that signing commands use to pick it.
-func printSigningCredentialIssued(w io.Writer, ref signingCredentialRef, certOutPath string, issued signingCredentialResponseBody) {
+// generateSigningKeypair returns a fresh ECDSA P-256 key and the PEM of its public half.
+func generateSigningKeypair() (*ecdsa.PrivateKey, []byte, error) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to generate signing keypair: %w", err)
+	}
+	pubDER, err := x509.MarshalPKIXPublicKey(&priv.PublicKey)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to marshal public key: %w", err)
+	}
+	return priv, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pubDER}), nil
+}
+
+// persistSigningCredential stores the private key encrypted under ref.KeyName and writes
+// the issued certificate to ref.CertPath, the path signing commands read. It returns the
+// private key PEM.
+//
+// The key is persisted before the certificate: it was generated locally and never
+// transmitted, so if anything below fails the operator must still hold it — the
+// controller has no copy to reissue from. It is stored encrypted at rest
+// (machine-bound), never as a cleartext file.
+func persistSigningCredential(credStore *CredentialStore, ref signingCredentialRef, priv *ecdsa.PrivateKey, issued signingCredentialResponseBody) ([]byte, error) {
+	keyDER, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal private key: %w", err)
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+
+	if err := credStore.Store(context.Background(), ref.KeyName, keyPEM); err != nil {
+		return nil, fmt.Errorf("failed to store private key: %w", err)
+	}
+	if err := writeCredentialFile(ref.CertPath, []byte(issued.CertificatePEM)); err != nil {
+		return nil, fmt.Errorf("failed to write certificate: %w", err)
+	}
+	return keyPEM, nil
+}
+
+// writeSigningCertCopyAndReport writes the --cert-out copy of the issued certificate when
+// certCopyPath is set, prints the success output, and returns the copy's write error.
+// The output names the copy only when it was written.
+func writeSigningCertCopyAndReport(w io.Writer, ref signingCredentialRef, certCopyPath string, issued signingCredentialResponseBody) error {
+	var copyErr error
+	if certCopyPath != "" {
+		if err := writeCredentialFile(certCopyPath, []byte(issued.CertificatePEM)); err != nil {
+			copyErr = fmt.Errorf("the credential was issued and its certificate written to %s, but the --cert-out copy failed: %w",
+				ref.CertPath, err)
+			certCopyPath = ""
+		}
+	}
+	printSigningCredentialIssued(w, ref, certCopyPath, issued)
+	return copyErr
+}
+
+// signerRosterDelayNotice says when stewards start accepting a newly issued certificate:
+// a steward accepts an operator signature only once its signer roster lists the
+// certificate, and it refreshes that roster every 5 minutes.
+const signerRosterDelayNotice = "Stewards accept this certificate after their next signer roster refresh, " +
+	"up to 5 minutes from now; until then they refuse commands signed with it."
+
+// printSigningCredentialIssued reports where the credential landed, the selector that
+// signing commands use to pick it, and when stewards accept it.
+func printSigningCredentialIssued(w io.Writer, ref signingCredentialRef, certCopyPath string, issued signingCredentialResponseBody) {
 	_, _ = fmt.Fprintf(w, "Signing credential issued (serial: %s, expires: %s)\n",
 		issued.SerialNumber, issued.ExpiresAt.Format(time.RFC3339))
 	_, _ = fmt.Fprintf(w, "Private key: stored encrypted as credential %q\n", ref.KeyName)
-	_, _ = fmt.Fprintf(w, "Certificate: %s\n", certOutPath)
+	_, _ = fmt.Fprintf(w, "Certificate: %s\n", ref.CertPath)
+	if certCopyPath != "" {
+		_, _ = fmt.Fprintf(w, "Certificate copy (--cert-out): %s\n", certCopyPath)
+	}
 	_, _ = fmt.Fprintf(w, "Select this credential with: --signing-credential %s\n", ref.KeyName)
+	if readPath := ref.certPathOverride(); !sameFilePath(readPath, ref.CertPath) && (certCopyPath == "" || !sameFilePath(readPath, certCopyPath)) {
+		_, _ = fmt.Fprintf(w, "CFGMS_SIGNING_CERT is set: signing commands read the certificate from %s "+
+			"and will not use this certificate until CFGMS_SIGNING_CERT is unset or that file is updated.\n", readPath)
+	} else {
+		printSigningCredentialAutoSelection(w, ref)
+	}
+	_, _ = fmt.Fprintln(w, signerRosterDelayNotice)
+}
+
+// printSigningCredentialAutoSelection says when signing commands pick the credential
+// without --signing-credential.
+func printSigningCredentialAutoSelection(w io.Writer, ref signingCredentialRef) {
 	switch {
 	case ref.Authenticator != "":
 		_, _ = fmt.Fprintf(w, "It is chosen automatically while --authenticator %s (or %s=%s) is in effect.\n",
@@ -289,22 +354,23 @@ func writeCredentialFile(path string, data []byte) error {
 	return nil
 }
 
-// resolveSigningCredentialOutputPaths returns the cleartext key export path and
-// the certificate output path.
+// resolveSigningCredentialOutputPaths returns the cleartext key export path and the
+// path of the extra certificate copy. The certificate is always written to
+// ref.CertPath, the path signing commands read; certCopyPath is the --cert-out path
+// when it names another file, else empty.
 //
 // keyPath is empty unless --export-plaintext-key was passed: the private key is
 // stored encrypted by default, and a cleartext copy is written only on explicit
 // opt-in. Passing --key-out without that opt-in is an error rather than a silent
 // downgrade to a cleartext key on disk.
-func resolveSigningCredentialOutputPaths(ref signingCredentialRef) (keyPath, certPath string, err error) {
+func resolveSigningCredentialOutputPaths(ref signingCredentialRef) (keyPath, certCopyPath string, err error) {
 	if credentialRequestSigningCertKeyOut != "" && !credentialRequestSigningCertExportPlain {
 		return "", "", fmt.Errorf(
 			"--key-out writes an unencrypted private key: pass --export-plaintext-key to confirm, " +
 				"or omit --key-out to keep the key encrypted in the credential store")
 	}
-	certPath = credentialRequestSigningCertCertOut
-	if certPath == "" {
-		certPath = ref.CertPath
+	if credentialRequestSigningCertCertOut != "" && !sameFilePath(credentialRequestSigningCertCertOut, ref.CertPath) {
+		certCopyPath = credentialRequestSigningCertCertOut
 	}
 	if credentialRequestSigningCertExportPlain {
 		keyPath = credentialRequestSigningCertKeyOut
@@ -312,5 +378,22 @@ func resolveSigningCredentialOutputPaths(ref signingCredentialRef) (keyPath, cer
 			keyPath = filepath.Join(filepath.Dir(ref.CertPath), ref.KeyName+".pem")
 		}
 	}
-	return keyPath, certPath, nil
+	return keyPath, certCopyPath, nil
+}
+
+// sameFilePath reports whether a and b are the same file: os.SameFile when both exist
+// (so links and case-insensitive names match), else the same name once made absolute
+// and cleaned.
+func sameFilePath(a, b string) bool {
+	infoA, errA := os.Stat(a)
+	infoB, errB := os.Stat(b)
+	if errA == nil && errB == nil {
+		return os.SameFile(infoA, infoB)
+	}
+	absA, errA := filepath.Abs(a)
+	absB, errB := filepath.Abs(b)
+	if errA != nil || errB != nil {
+		return filepath.Clean(a) == filepath.Clean(b)
+	}
+	return absA == absB
 }

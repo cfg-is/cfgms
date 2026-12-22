@@ -8,7 +8,7 @@ what is built. Agents plan, build, check and merge it.
 | Role | Who | Responsibility |
 |------|-----|----------------|
 | **Founder** | Human | Decides what is built and answers the questions canon does not answer |
-| **Reeve** | Agent session (`.claude/agents/reeve.md`) | The founder's interface: turns intent into epics, records the founder's decisions in canon, brings held questions to the founder, sets a feature to `Ready` on the founder's word |
+| **Reeve** | Agent session (`.claude/agents/reeve.md`) | The founder's interface: turns intent into epics, keeps the founder's principles in canon, answers held questions from canon and asks the founder only for a missing principle, sets a feature to `Ready` when the founder approved its Goal or canon covers the case |
 | **techlead** | Sub agent (`.claude/agents/techlead.md`) | The gate before `Ready`: checks every draft body against `origin/main`, fixes or rejects it, and creates the issue. Sets a defect fix to `Ready` |
 | **Orchestrator** | Host session running `/orc` (`.claude/commands/orc.md`) | Starts an owner on each `Ready` issue, reviews and merges PRs, resumes crashed runs, audits and closes finished epics, saves the shared notes |
 | **Owner** | Agent in a container (`.claude/agents/owner.md`) | Owns one epic or one fix issue from plan to merged code. Plans it, builds it in slices with helper sub agents, submits each slice |
@@ -28,7 +28,7 @@ flowchart TD
     S[Any session finds a defect]:::agent --> TL
     R --> TL[techlead checks the body against origin/main]:::agent
     TL -->|REJECT| R
-    TL -->|feature: issue at Draft| W[Founder says it may be built]:::human
+    TL -->|feature: issue at Draft| W[Founder approves the Goal]:::human
     W --> RD[Reeve sets Ready]:::agent
     TL -->|fix: issue at Ready| ORC
     RD --> ORC[/orc starts an owner/]:::agent
@@ -54,8 +54,9 @@ flowchart TD
 
 The founder tells Reeve what is wanted. Reeve checks for overlap, writes the
 Goal with the founder first, then Why, Success Criteria, Non-Goals,
-Constraints, Protected Paths, Area and the founder's words. Every decision
-the founder makes on the way becomes a canon entry.
+Constraints, Protected Paths, Area and the founder's words. A new principle
+the founder sets on the way becomes a canon entry; a one-off answer goes into
+the issue's Founder Notes.
 
 ### 2. The techlead check
 
@@ -83,8 +84,10 @@ is not a repo deliverable stays a project item.
 ### 3. Ready
 
 `Ready` is the start signal. A fix issue is at `Ready` when `techlead`
-passes it. A feature waits at `Draft` until the founder says it may be
-built; Reeve then sets it to `Ready`.
+passes it. A feature waits at `Draft` until the founder approves its Goal;
+Reeve then sets it to `Ready`. Reeve also sets `Ready` without the founder for
+a restart or retry, a flake fix, and an epic whose audit gaps are all in its
+scope.
 
 ### 4. Owner run
 
@@ -131,7 +134,7 @@ were dispatched one container per story. There is no story repair cycle:
 ## Design principles
 
 **The founder decides what; agents decide how.** Canon records the founder's
-decisions and their reasons, so a question reaches the founder once.
+principles and their reasons, so a class of question reaches the founder once.
 
 **Ground before Ready.** A body is checked against the code it will change
 before anyone builds it. A wrong symbol in a body becomes a wrong change.

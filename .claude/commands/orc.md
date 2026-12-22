@@ -763,9 +763,10 @@ holds an owner start; it is information only. Show it under `Owners held`
 or `Owners started` as "may edit the same files as #<N>".
 
 **`Ready` is the start signal.** An issue gets an owner by itself only when
-its project item is at `Ready`. For an epic the founder decides that: the
-founder, or Reeve on the founder's word, sets it with
-`./.claude/tooling/scripts/project-queue.sh update-field <ITEM_ID> status Ready`.
+its project item is at `Ready`. For an epic, the founder or Reeve sets it with
+`./.claude/tooling/scripts/project-queue.sh update-field <ITEM_ID> status Ready`:
+a new Goal only on the founder's yes; a restart or retry, a flake fix, or an
+epic whose audit gaps are all in its scope from canon.
 For a fix issue, `techlead` sets it after its check passes.
 The run sets the item to `In Progress` as its last gate, before the owner
 starts. If that write fails, no owner starts. So an epic is started one time
@@ -1070,6 +1071,14 @@ reason with `no owner run is active` is not a red PR: it goes under
 
      No live run for the epic: write the note only. The owner reads it when
      its run starts or resumes.
+
+     **Held questions use the same route.** When a new file appears in
+     `<memory>/held/` or `<memory>/areas/shared/handoffs/reeve/`, send Reeve
+     its name with `SendMessage`. When Reeve sends back a
+     `Settled held question: …` line, check that the epic's body holds the
+     same line, write it to `<memory>/areas/<area>/epics/<N>/held-<slug>.md`,
+     run `notes-sync`, and wake the owner as above when one of its slices
+     waits. If none waits, the owner finds the note at its next turn.
    - **(b) The same job is red on the latest completed merge-queue run.**
      The base is broken. File nothing and do not rerun. Put "merge-queue
      <workflow> run <queue_run_id> fails <job>; red slice PR #<PR> at

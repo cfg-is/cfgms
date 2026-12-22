@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -371,6 +372,162 @@ func TestRunControllerMetrics_APIError(t *testing.T) {
 	err := runControllerMetrics(controllerMetricsCmd, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "API request failed")
+}
+
+// newSystemMemoryServer serves /api/v1/health/metrics and
+// /api/v1/health/detailed with a system section in the wire shape the
+// controller's health handler produces. memoryUnavailable selects the shape the
+// controller sends when it cannot read host memory statistics: memory values
+// are 0 placeholders flagged by memory_unavailable, and the system component
+// details carry memory_unavailable instead of memory_percent.
+func newSystemMemoryServer(t *testing.T, memoryUnavailable bool) *httptest.Server {
+	t.Helper()
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	system := map[string]interface{}{
+		"cpu_percent":           12.5,
+		"memory_used_bytes":     int64(3 << 30),
+		"memory_percent":        37.5,
+		"heap_bytes":            int64(1 << 20),
+		"rss_bytes":             int64(2 << 20),
+		"goroutine_count":       int64(42),
+		"open_file_descriptors": int64(10),
+		"collected_at":          now,
+	}
+	details := map[string]interface{}{
+		"cpu_percent":    12.5,
+		"memory_percent": 37.5,
+		"goroutines":     int64(42),
+		"heap_bytes":     int64(1 << 20),
+	}
+	message := "System resources healthy"
+	if memoryUnavailable {
+		system["memory_used_bytes"] = int64(0)
+		system["memory_percent"] = 0.0
+		system["memory_unavailable"] = true
+		delete(details, "memory_percent")
+		details["memory_unavailable"] = true
+		message = "System resources healthy (host memory unavailable)"
+	}
+
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/health/metrics":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"timestamp": now, "system": system})
+		case "/api/v1/health/detailed":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"status":         "healthy",
+				"timestamp":      now,
+				"uptime_seconds": int64(60),
+				"components": map[string]interface{}{
+					"system": map[string]interface{}{
+						"name":       "System Resources",
+						"status":     "healthy",
+						"message":    message,
+						"last_check": now,
+						"details":    details,
+					},
+				},
+				"alerts": []interface{}{},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+}
+
+// useControllerServer points the controller commands at server with the given
+// output format and restores the previous settings when the test ends.
+func useControllerServer(t *testing.T, server *httptest.Server, format string) {
+	t.Helper()
+	origURL := healthURL
+	origFormat := healthFormat
+	origInsecure := controllerTLSInsecure
+	t.Cleanup(func() {
+		healthURL = origURL
+		healthFormat = origFormat
+		controllerTLSInsecure = origInsecure
+	})
+	healthURL = server.URL
+	healthFormat = format
+	controllerTLSInsecure = true
+}
+
+func TestRunControllerMetrics_MemoryUnavailableText(t *testing.T) {
+	server := newSystemMemoryServer(t, true)
+	defer server.Close()
+	useControllerServer(t, server, "text")
+
+	output := captureStdout(t, func() {
+		require.NoError(t, runControllerMetrics(controllerMetricsCmd, nil))
+	})
+
+	assert.Contains(t, output, "Memory Usage:           unavailable (host memory statistics could not be read)")
+	assert.NotContains(t, output, "Memory Usage:           0.0%")
+	assert.Contains(t, output, "CPU Usage:              12.5%")
+}
+
+func TestRunControllerMetrics_MemoryUnavailableJSON(t *testing.T) {
+	server := newSystemMemoryServer(t, true)
+	defer server.Close()
+	useControllerServer(t, server, "json")
+
+	output := captureStdout(t, func() {
+		require.NoError(t, runControllerMetrics(controllerMetricsCmd, nil))
+	})
+
+	var decoded struct {
+		System map[string]interface{} `json:"system"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(output), &decoded), "output must be valid JSON: %s", output)
+	require.NotNil(t, decoded.System)
+	assert.Equal(t, true, decoded.System["memory_unavailable"])
+	assert.NotContains(t, decoded.System, "memory_percent")
+	assert.NotContains(t, decoded.System, "memory_used_bytes")
+	assert.Equal(t, 12.5, decoded.System["cpu_percent"])
+}
+
+func TestRunControllerMetrics_MemoryAvailable(t *testing.T) {
+	server := newSystemMemoryServer(t, false)
+	defer server.Close()
+
+	t.Run("text", func(t *testing.T) {
+		useControllerServer(t, server, "text")
+		output := captureStdout(t, func() {
+			require.NoError(t, runControllerMetrics(controllerMetricsCmd, nil))
+		})
+		assert.Contains(t, output, "Memory Usage:           37.5% (3.0 GB)")
+		assert.NotContains(t, output, "unavailable")
+	})
+
+	t.Run("json", func(t *testing.T) {
+		useControllerServer(t, server, "json")
+		output := captureStdout(t, func() {
+			require.NoError(t, runControllerMetrics(controllerMetricsCmd, nil))
+		})
+		var decoded struct {
+			System map[string]interface{} `json:"system"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(output), &decoded), "output must be valid JSON: %s", output)
+		assert.Equal(t, 37.5, decoded.System["memory_percent"])
+		assert.Equal(t, float64(3<<30), decoded.System["memory_used_bytes"])
+		assert.NotContains(t, decoded.System, "memory_unavailable")
+	})
+}
+
+func TestRunControllerStatus_MemoryUnavailableText(t *testing.T) {
+	server := newSystemMemoryServer(t, true)
+	defer server.Close()
+	useControllerServer(t, server, "text")
+
+	output := captureStdout(t, func() {
+		require.NoError(t, runControllerStatus(controllerStatusCmd, nil))
+	})
+
+	assert.Contains(t, output, "Memory Unavailable: true")
+	assert.NotContains(t, output, "Memory Percent")
+	assert.False(t, strings.Contains(output, "0.0%"), "status must not print a 0.0%% memory measurement:\n%s", output)
 }
 
 func newSigningCertRotateServer(t *testing.T) *httptest.Server {

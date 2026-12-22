@@ -21,8 +21,9 @@ was removed (Issue #3688), the only — CLI path to a signing credential: there 
 ```bash
 cfg credential request-signing-cert --bundle /etc/cfgms/admin.bundle.yaml
 
-cfg credential request-signing-cert \
-  --cert-out ~/.config/cfgms/signing-cert.pem
+# also write a copy of the issued certificate to ./signing-cert.pem
+cfg credential request-signing-cert --bundle /etc/cfgms/admin.bundle.yaml \
+  --cert-out ./signing-cert.pem
 
 # store under an explicit name instead of the active connection's default
 cfg credential request-signing-cert --signing-credential ops-laptop
@@ -53,9 +54,12 @@ account or from a web session of that same account), and that the account is ena
 and still holds `operator-payload:sign`; disabling the account or removing the grant takes
 effect on the next request, not at certificate expiry. The steward independently accepts
 the signature only when the controller's signed signer roster lists the certificate under
-an account that holds the grant and whose tenant covers the steward. A payload-signing
-certificate issued before the binding existed is refused everywhere; request a new
-credential with `cfg credential request-signing-cert`.
+an account that holds the grant and whose tenant covers the steward. A steward refreshes
+that roster every 5 minutes, so it accepts a newly issued certificate after its next
+roster refresh, up to 5 minutes after `cfg credential request-signing-cert` returns; until
+then it refuses a command signed with that certificate. The command's output says so.
+A payload-signing certificate issued before the binding existed is refused everywhere;
+request a new credential with `cfg credential request-signing-cert`.
 
 **Per-connection credentials:** a signing credential (key plus certificate) belongs to
 one controller connection, so an operator who works with more than one connection or
@@ -70,9 +74,15 @@ connect` registered) and the certificate is written to
 `<user config dir>/cfgms/signing-cert.<connection>.pem`. `--signing-credential
 <name>` stores the key as `<name>` instead, with the certificate at
 `signing-cert.<name>.pem` (a `<name>` of the form `signing-key.<x>` uses
-`signing-cert.<x>.pem`, matching the derived form). `--cert-out` and
-`CFGMS_SIGNING_CERT` override only the certificate path. The command prints the
-selector to use. With a session stored and no `--signing-credential`, a request made
+`signing-cert.<x>.pem`, matching the derived form). The certificate is always written
+to that default path, which is the file signing commands read; `--cert-out <path>`
+writes an extra copy to `<path>` and does not change what signing commands read.
+`CFGMS_SIGNING_CERT`, when set, is the certificate file signing commands read instead
+of the default path. When it names a file the command did not write, the command says
+that signing commands read that file and will not use the new certificate until
+`CFGMS_SIGNING_CERT` is unset or that file is updated. The command prints the
+certificate paths it wrote and the selector to use.
+With a session stored and no `--signing-credential`, a request made
 with `--bundle` still stores the key as `signing-key.<connection>` of that session.
 The credential signs only for the bundle's account, not for the session's when the
 two differ, so use a bundle bound to the session's account.
@@ -142,7 +152,9 @@ the same store `cfg connect` uses for the admin bundle's private key — not as 
 cleartext PEM file. Mode 0600 alone is access control, not encryption at rest: it
 does not protect the key from another process running as the operator, from a
 backup, or from a cloud-synced config directory. Only the certificate, which
-carries no secret, is written to `--cert-out`.
+carries no secret, is written as a file: always at the credential's default path
+(see the `--cert-out` row below), and with `--cert-out <path>` also as a copy at
+`<path>`.
 
 A cleartext export is available for development interop, but only on explicit
 opt-in: `--key-out` without `--export-plaintext-key` is refused with an error
@@ -154,7 +166,7 @@ naming the exported path.
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--cert-out` | `<user config dir>/cfgms/signing-cert.authenticator.<name>.pem` under `--authenticator <name>`; else `<user config dir>/cfgms/signing-cert.<connection>.pem` (`signing-cert.pem` for the legacy `signing-key`) | Path to write the issued certificate PEM (mode 0600) |
+| `--cert-out` | none; the default path is `<user config dir>/cfgms/signing-cert.authenticator.<name>.pem` under `--authenticator <name>`; else `<user config dir>/cfgms/signing-cert.<connection>.pem` (`signing-cert.pem` for the legacy `signing-key`) | The certificate PEM is always written to the default path, which signing commands read; `--cert-out <path>` also writes a copy to `<path>`; a file the command creates gets mode 0600 |
 | `--signing-credential` | `signing-key.authenticator.<name>` under `--authenticator <name>`; else `signing-key.<active connection>`; `signing-key` with no session | Name the encrypted signing key is stored under; pass the same flag to the signing commands to select it. Replaces the removed `--credential-name` |
 | `--export-plaintext-key` | false | Also export the private key as a cleartext PEM (development only); required to use `--key-out` |
 | `--key-out` | `<user config dir>/cfgms/<signing credential name>.pem` | Path for the cleartext key export; ignored unless `--export-plaintext-key` is passed, and an error if passed without it |
