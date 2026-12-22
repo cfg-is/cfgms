@@ -113,6 +113,8 @@ export function knownErrorSentence(
       return 'A run under an automation grant may start only a version approved for automation, and this version awaits an approval. Nothing was started.'
     case 'CONTENT_NOT_APPROVED':
       return 'A run under an automation grant may start only a version approved for automation, and this version is not. Nothing was started.'
+    case 'WORKFLOW_CALLS_OTHER_WORKFLOWS':
+      return 'A run of a trigger or an automation grant may start only a version that calls no other workflow, and this version calls one. Nothing was started.'
     case 'OUTSIDE_GRANT_REACH':
       return 'The run that asked acts under an automation grant, and this tenant is unavailable or outside that grant’s reach. Nothing was started.'
     case 'RUN_ORIGIN_ENDED':

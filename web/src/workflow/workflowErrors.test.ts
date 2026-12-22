@@ -44,6 +44,7 @@ describe('knownErrorSentence', () => {
     'START_CHECK_UNAVAILABLE',
     'APPROVAL_PENDING',
     'CONTENT_NOT_APPROVED',
+    'WORKFLOW_CALLS_OTHER_WORKFLOWS',
     'RUN_ORIGIN_ENDED',
     'OUTSIDE_GRANT_REACH',
   ]

@@ -4,6 +4,7 @@ package api
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -93,7 +94,8 @@ func TestRelayStart_PersonOriginStartsUnapprovedContentAsBefore(t *testing.T) {
 }
 
 // A trigger bound to a grant: its runs act under the grant, so a script of such a run
-// starts only content approved for automation; a trigger of a person's authority does not.
+// starts only content approved for automation. A script of a run of a trigger of a
+// person's authority starts only a published version, approved for automation or not.
 func TestRelayStart_TriggerUnderGrantStartsOnlyApprovedContent(t *testing.T) {
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, approvedVersion("1.0.0"))
@@ -117,7 +119,12 @@ func TestRelayStart_TriggerUnderGrantStartsOnlyApprovedContent(t *testing.T) {
 	refusal := check(bound)
 	require.NotNil(t, refusal, "a trigger under a grant: content not approved for automation is refused")
 	assert.Equal(t, trigger.FireReasonVersionNotApproved, refusal.Reason)
-	assert.Nil(t, check(plain), "a trigger of a person's authority: the person rule alone")
+	refusal = check(plain)
+	require.NotNil(t, refusal, "a trigger of a person's authority: an unpublished version is refused")
+	assert.Equal(t, trigger.FireReasonVersionNotVerified, refusal.Reason)
+	f.publish(t, "2.0.0", false)
+	content = runContent{vw: f.loadVersion(t, "2.0.0"), owner: tsMSPA}
+	assert.Nil(t, check(plain), "a trigger of a person's authority: a published version starts, approved for automation or not")
 
 	_, err := f.grants.Revoke(context.Background(), tsMSPA, grantID, "admin")
 	require.NoError(t, err)
@@ -252,7 +259,12 @@ func TestRelayStart_RunNowByAGrantRunKeepsTheGrantRule(t *testing.T) {
 	personRun := *trigger.RunOrigin(plain, &business.RunOrigin{Kind: business.RunOriginPerson, ID: "someone", StartedAt: time.Now().UTC()}, time.Now())
 	_, refusal = f.server.authorizeRunStart(context.Background(), runStart{
 		origin: runOriginPerson, person: relayAs(tsClient1, personRun), tenant: tsClient1, content: runContent{vw: unapproved, owner: tsMSPA}})
-	assert.Nil(t, refusal, "a run now by a person's run keeps the person rule alone")
+	require.NotNil(t, refusal, "a run now by a person's run is a trigger's run: an unpublished version is refused")
+	assert.Equal(t, trigger.FireReasonVersionNotVerified, refusal.Reason)
+	f.publish(t, "2.0.0", false)
+	_, refusal = f.server.authorizeRunStart(context.Background(), runStart{
+		origin: runOriginPerson, person: relayAs(tsClient1, personRun), tenant: tsClient1, content: runContent{vw: f.loadVersion(t, "2.0.0"), owner: tsMSPA}})
+	assert.Nil(t, refusal, "a run now by a person's run is under no grant: a published version starts, approved for automation or not")
 
 	// The run that ran the trigger now is itself a run of a trigger bound to the grant.
 	require.NoError(t, f.mgr.CreateTrigger(ctxFor(alice, tsMSPA), grantTrigger("bound", "1.0.0", grantID, tenantsScope(scClient1))))
@@ -374,4 +386,87 @@ func TestRelayStart_RunNowPassesEveryGrantThatApplies(t *testing.T) {
 	after := f.stored(t, alice, "inside")
 	assert.Equal(t, before.Status, after.Status, "the trigger run now is not stopped")
 	assert.Equal(t, before.LastFire, after.LastFire, "no refusal is stored on the trigger run now")
+}
+
+// relayStartIn posts the start of the named workflow in ts-msp-a through the real
+// handler, as a script of a run with origin asks it through the relay.
+func (f *triggerFireFixture) relayStartIn(t *testing.T, name string, origin business.RunOrigin) *httptest.ResponseRecorder {
+	t.Helper()
+	h := f.server.workflowHandler
+	h.SetRequirePermFn(allowAllPermFn)
+	h.SetRunStartCheck(f.server.authorizeRunStart)
+	h.SetAuditManager(f.server.auditManager)
+	rec := httptest.NewRecorder()
+	newWorkflowRouter(h).ServeHTTP(rec, requestAsPrincipal(t, http.MethodPost, "/workflows/"+name+"/execute", "", relayAs(tsMSPA, origin), []byte("{}")))
+	return rec
+}
+
+// namedVersion is name@1.0.0 in the trigger fixture's tenant: steps, unpublished.
+func namedVersion(name string, steps ...workflow.Step) *workflow.VersionedWorkflow {
+	return &workflow.VersionedWorkflow{Workflow: workflow.Workflow{Name: name, Version: "1.0.0", Steps: steps},
+		SemanticVersion: workflow.SemanticVersion{Major: 1}}
+}
+
+// TestRelayStart_TriggerRunStartsOnlyAPublishedVersionCallingNone: a script of a run of a
+// trigger under no grant starts through the relay as the trigger's run would: a version
+// with no Publication is refused 409 WORKFLOW_PUBLICATION_NOT_VERIFIED, a published
+// version that calls another workflow is refused 409 WORKFLOW_CALLS_OTHER_WORKFLOWS (each
+// audited as refused, nothing runs), and a published version that calls none starts and
+// runs as a run started through the relay with the trigger's origin. A script of a
+// person's run starts the unpublished version as before.
+func TestRelayStart_TriggerRunStartsOnlyAPublishedVersionCallingNone(t *testing.T) {
+	f := newTriggerFireFixture(t)
+	composeAsTheController(f.engine, f.server, f.server.workflowHandler)
+	f.publish(t, "1.0.0", false)
+	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
+	require.NoError(t, f.mgr.CreateTrigger(ctxFor(alice, tsMSPA), setupTrigger("plain", "1.0.0", nil)))
+	triggerRun := *trigger.RunOrigin(f.stored(t, alice, "plain"), nil, time.Now())
+
+	require.NoError(t, f.pub.store.StoreWorkflow(context.Background(), namedVersion("unpublished-wf", delayStep("unpublished-step", time.Millisecond))))
+	f.storeTriggerChild(t, "1.0.0", "child-step")
+	f.publishVersion(t, namedVersion("calling-wf", delayStep("calling-step", time.Millisecond), callStep("call-child", "child")))
+	cs := f.server.workflowHandler.configStore
+	setWorkflowPerms(t, cs, tsMSPA, storedWorkflow(t, cs, tsMSPA, "calling-wf", "1.0.0"), permWfExecute)
+	f.publishVersion(t, namedVersion("plain-wf", delayStep("plain-step", time.Millisecond)))
+
+	for name, code := range map[string]string{
+		"unpublished-wf": errCodePublicationNotVerified,
+		"calling-wf":     errCodeCallsOtherWorkflows,
+	} {
+		rec := f.relayStartIn(t, name, triggerRun)
+		require.Equal(t, http.StatusConflict, rec.Code, "%s: %s", name, rec.Body.String())
+		assert.Equal(t, code, decodeMap(t, rec)["code"], name)
+	}
+	all, err := f.engine.ListExecutions(context.Background(), tsMSPA)
+	require.NoError(t, err)
+	assert.Empty(t, all, "nothing runs")
+	denied := map[string]interface{}{}
+	for _, e := range f.auditsOf(t, tsMSPA, workflowRunAuditAction) {
+		if e.Result == business.AuditResultDenied {
+			denied[fmt.Sprint(e.Details["workflow_name"])] = e.Details["reason"]
+		}
+	}
+	assert.Equal(t, map[string]interface{}{
+		"unpublished-wf": trigger.FireReasonVersionNotVerified,
+		"calling-wf":     trigger.FireReasonCallsOtherWorkflows,
+	}, denied, "each refused start is audited as refused with its reason")
+
+	rec := f.relayStartIn(t, "plain-wf", triggerRun)
+	require.Equal(t, http.StatusAccepted, rec.Code, rec.Body.String())
+	id, _ := decodeMap(t, rec)["execution_id"].(string)
+	var ex *workflow.WorkflowExecution
+	require.Eventually(t, func() bool {
+		ex, err = f.engine.GetExecution(context.Background(), tsMSPA, id)
+		return err == nil && finished(ex.Status)
+	}, 10*time.Second, 10*time.Millisecond)
+	assert.Equal(t, workflow.StatusCompleted, ex.Status, ex.Error)
+	assert.Equal(t, []string{"plain-step"}, ranSteps(ex))
+	require.NotNil(t, ex.Record)
+	require.NotNil(t, ex.Record.Origin)
+	assert.Equal(t, business.RunOriginTrigger, ex.Record.Origin.Kind, "the run carries the trigger's origin")
+	assert.Equal(t, workflow.RunInitiatorRelay, ex.Record.StartedBy.Kind)
+
+	personRun := business.RunOrigin{Kind: business.RunOriginPerson, ID: alice.ID, StartedAt: time.Now().UTC()}
+	rec = f.relayStartIn(t, "unpublished-wf", personRun)
+	assert.Equal(t, http.StatusAccepted, rec.Code, "a person's run keeps the person rule: %s", rec.Body.String())
 }

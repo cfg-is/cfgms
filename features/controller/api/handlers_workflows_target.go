@@ -633,6 +633,9 @@ func (h *WorkflowHandler) refuseManualRunStart(w http.ResponseWriter, name strin
 //     that carries a publication which no longer verifies;
 //   - 409 APPROVAL_PENDING or 403 CONTENT_NOT_APPROVED: a start under an automation
 //     grant of a version not approved for automation (automationApprovalRefusal);
+//   - 409 WORKFLOW_CALLS_OTHER_WORKFLOWS: a start under an automation grant (a start a
+//     script of a grant's run asks through the relay) of a version that calls other
+//     workflows; 409 WORKFLOW_NOT_SHAREABLE for a shared version that calls them;
 //   - 403 RUN_ORIGIN_ENDED: a start a script asks through the relay for a run whose
 //     trigger or automation grant was revoked, expired, removed, disabled or set up
 //     again since the run started;
@@ -656,6 +659,11 @@ func manualStartRefusal(refused *runStartRefusedError) (int, map[string]interfac
 	case trigger.FireReasonVersionNotApproved:
 		status, message, code := automationApprovalRefusal(refused.approvalPending)
 		return status, map[string]interface{}{"error": message, "code": code}
+	case trigger.FireReasonCallsOtherWorkflows:
+		if refused.shared {
+			return http.StatusConflict, map[string]interface{}{"error": msgWorkflowNotShareable, "code": errCodeWorkflowNotShareable}
+		}
+		return http.StatusConflict, map[string]interface{}{"error": msgCallsOtherWorkflows, "code": errCodeCallsOtherWorkflows}
 	case trigger.FireReasonGrantRevoked, trigger.FireReasonGrantExpired, trigger.FireReasonGrantUnavailable,
 		trigger.FireReasonTriggerNotActive, runReasonTriggerDeleted, runReasonTriggerReclaimed, runReasonTriggerSetUpAgain:
 		return http.StatusForbidden, map[string]interface{}{"error": "the run that asks acts under a trigger or automation grant that no longer allows it",

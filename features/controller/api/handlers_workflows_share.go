@@ -60,6 +60,11 @@ const (
 	errCodeWorkflowNotShareable = "WORKFLOW_NOT_SHAREABLE"
 	msgWorkflowNotShareable     = "a shared workflow must not call other workflows"
 
+	// errCodeCallsOtherWorkflows refuses a start that runs only the one version it names
+	// (under an automation grant) of a version that calls other workflows.
+	errCodeCallsOtherWorkflows = "WORKFLOW_CALLS_OTHER_WORKFLOWS"
+	msgCallsOtherWorkflows     = "this workflow version calls other workflows; a trigger or an automation grant runs only a version that calls none"
+
 	// sharedRunNotVerifiedDetail is the one detail a denied run records, under the run
 	// tenant, for every way the owner's version failed to verify.
 	sharedRunNotVerifiedDetail = "shared_version_not_verified"

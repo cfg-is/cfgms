@@ -94,6 +94,8 @@ var triggerCodeSentences = map[string]string{
 	"grant_unavailable":        "that automation grant is not available to you",
 	"audit_failed":             "the controller could not record the change, so nothing changed; try again",
 	"inputs_invalid":           "the pinned version does not take the trigger's stored inputs",
+	// Set-up and fire-time.
+	"calls_other_workflows": "the pinned version calls other workflows; a trigger or an automation grant runs only a version that calls none",
 	// Fire-time codes.
 	"trigger_not_active":         "the trigger is not active",
 	"owner_unknown":              "the trigger has no known owner; claim it with 'cfg workflow trigger claim <id> --version <version>'",
