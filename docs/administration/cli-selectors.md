@@ -29,8 +29,8 @@ common form; additional terms narrow the match set.
 | `id:steward-abc123` | Steward with exactly this steward ID |
 | `id:abc,def,ghi` | Stewards whose ID is any of the comma-separated values (OR within `id:`) |
 | `os:linux` | Stewards reporting OS `linux` (exact, case-sensitive) |
-| `platform:linux` | Stewards reporting platform `linux` (exact, case-sensitive) |
-| `arch:amd64` | Stewards reporting architecture `amd64` (exact, case-sensitive) |
+| `platform:linux` | Stewards whose DNA reports the Go operating system name `linux` (`linux`, `windows`, `darwin`; the DNA `os` value; exact, case-sensitive) |
+| `arch:amd64` | Stewards whose DNA reports the Go architecture name `amd64` (`amd64`, `arm64`; the DNA `cpu_arch` value; exact, case-sensitive). A steward that has not reported it matches no `arch:` term |
 | `tag:canary` | Stewards that carry the tag `canary` |
 | `dna.<key>:value` | Stewards where DNA attribute `<key>` equals `value` exactly |
 | `all` | Every steward in the caller's authorized tenant subtree |
