@@ -32,6 +32,7 @@ import (
 	"github.com/cfgis/cfgms/pkg/audit"
 	controlplaneTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
+	sdna "github.com/cfgis/cfgms/pkg/dna"
 	"github.com/cfgis/cfgms/pkg/logging"
 	loggingInterfaces "github.com/cfgis/cfgms/pkg/logging/interfaces"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
@@ -447,7 +448,7 @@ func localStewardInfo(steward *service.StewardInfo, status string) StewardInfo {
 	}
 	// The steward.launcher.* attributes come from the validated registry
 	// values, never from a fragment the steward published.
-	attrs := service.SetLauncherAttributes(filteredDNAAttrs(service.FlattenDNAFragments(steward.DNA.Fragments)),
+	attrs := service.SetLauncherAttributes(filteredDNAAttrs(sdna.WithPlatformArch(service.FlattenDNAFragments(steward.DNA.Fragments))),
 		service.LauncherReportOfInfo(steward))
 	if steward.TenantID != "" {
 		merged := make(map[string]string, len(attrs)+1)

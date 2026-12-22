@@ -41,5 +41,7 @@ func (s *Server) newRelayHandler(runManager *controllerrun.Manager) *api.RelayHa
 	h.SetTermSource(s.relaySources.terms)
 	h.SetRunPermissionFilter(s.httpServer)
 	h.SetRunOriginChecker(s.httpServer)
+	// The predicate the dispatcher is given; nil (refuse all) when none was built.
+	h.SetLockdownChecker(s.lockdown)
 	return h
 }

@@ -474,25 +474,32 @@ func (c *journeyController) accountDetail(t *testing.T, username string) map[str
 }
 
 // runWithAuthenticator runs `cfg --authenticator <name> <args...>` through the root
-// command with no bundle and an empty CFGMS_API_URL. It saves every global it changes
-// (bundlePath, noBundle, authenticatorSelection, workflowURL and the workflow verbs'
-// flags) and restores them when the run returns, so a later bundle run in the same test
-// does not carry --authenticator; the one t.Cleanup restores them should the run never
-// return (a fatal assertion inside it).
+// command with no bundle and an empty CFGMS_API_URL (hostAuthenticatorGlobals).
 func runWithAuthenticator(t *testing.T, name string, args ...string) (captured, error) {
 	t.Helper()
+	defer hostAuthenticatorGlobals(t)()
+	return runRoot(t, append([]string{"--authenticator", name}, args...)...)
+}
+
+// hostAuthenticatorGlobals sets cfg's globals to those of the agent host: no bundle, no
+// selection, no URL, an empty CFGMS_API_URL, flag variables reset. It saves every global
+// it changes (bundlePath, noBundle, authenticatorSelection, workflowURL and the workflow
+// verbs' flags) and returns the function that restores them, so a later bundle run in the
+// same test does not carry the authenticator; the one t.Cleanup restores them should the
+// caller never get there (a fatal assertion).
+func hostAuthenticatorGlobals(t *testing.T) (restore func()) {
+	t.Helper()
 	origBundle, origNoBundle, origSelection, origURL := bundlePath, noBundle, authenticatorSelection, workflowURL
-	restore := func() {
+	restore = func() {
 		resetWorkflowStoredFlags()
 		bundlePath, noBundle, authenticatorSelection, workflowURL = origBundle, origNoBundle, origSelection, origURL
 	}
 	t.Cleanup(restore)
-	defer restore()
 	t.Setenv("CFGMS_API_URL", "")
 	resetWorkflowStoredFlags()
 	resetJourneyAccountFlags()
 	bundlePath, noBundle, authenticatorSelection, workflowURL = "", false, "", ""
-	return runRoot(t, append([]string{"--authenticator", name}, args...)...)
+	return restore
 }
 
 // agentWorkflowList runs `cfg --authenticator <name> workflow list` on the agent host:

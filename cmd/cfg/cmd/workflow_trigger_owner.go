@@ -100,7 +100,7 @@ var triggerCodeSentences = map[string]string{
 	"no_pinned_version":          "the trigger has no pinned workflow version; claim it or set one with 'cfg workflow trigger set <id> --version <version>'",
 	"owner_deleted":              "the owner's account was deleted",
 	"owner_disabled":             "the owner's account is disabled",
-	"owner_lost_access":          "the owner no longer has access to run this workflow",
+	"owner_lost_access":          "the owner, an account of the root tenant, may not run in the tenant now (it needs an active access crossing there)",
 	"version_not_verified":       "the pinned version no longer verifies",
 	"authorization_unavailable":  "the controller could not check the authorization, so nothing ran",
 	"tenant_unavailable":         "a tenant the trigger runs in is not available",
@@ -340,7 +340,7 @@ var workflowTriggerClaimCmd = &cobra.Command{
 pinned version does not fire; claiming it makes it fire again, and a trigger the controller had stopped
 becomes active again.
 
-Without --scope, --tenants or --grant the trigger runs in your own tenant, your access authorizing each start. --scope
+Without --scope, --tenants or --grant the trigger runs in your own tenant, on your authority as its owner. --scope
 clients runs it in your client tenants; --tenants a,b runs it in exactly those tenants (at most 200);
 --grant has a named automation grant authorize the start instead of your own access.
 

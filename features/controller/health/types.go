@@ -145,8 +145,13 @@ type SystemMetrics struct {
 	// Number of goroutines
 	GoroutineCount int64 `json:"goroutine_count"`
 
-	// Number of open file descriptors
+	// Number of open file descriptors of the controller process
 	OpenFileDescriptors int64 `json:"open_file_descriptors"`
+
+	// OpenFileDescriptorsUnavailable is true when the controller could not read
+	// its own descriptor count (always on Windows, where it is not implemented).
+	// OpenFileDescriptors is then 0 and is not a measurement.
+	OpenFileDescriptorsUnavailable bool `json:"open_file_descriptors_unavailable,omitempty"`
 
 	// Last collection time
 	CollectedAt time.Time `json:"collected_at"`

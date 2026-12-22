@@ -30,6 +30,7 @@ import (
 	configroutingiface "github.com/cfgis/cfgms/pkg/configrouting/interfaces"
 	controllerrouter "github.com/cfgis/cfgms/pkg/configrouting/providers/controller"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
+	sdna "github.com/cfgis/cfgms/pkg/dna"
 	"github.com/cfgis/cfgms/pkg/logging"
 	secretsiface "github.com/cfgis/cfgms/pkg/secrets/interfaces"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces"
@@ -210,14 +211,16 @@ func (a *roleConfigAdapter) MatchingRoleFragments(ctx context.Context, stewardID
 }
 
 // stewardSelectorQuery builds the single-steward fleet query a role selector is
-// evaluated against: attrs come from the steward's DNA fragments with the
-// controller-stored tags merged in so tag: selector terms work. It is the one
-// place a steward's selector-visible attributes are assembled, shared by
-// roleConfigAdapter and StewardMatchesSelector so the two cannot disagree.
+// evaluated against: attrs come from the steward's DNA fragments, with
+// "platform" and "arch" derived from the reported "os" and "cpu_arch" so
+// platform: and arch: terms work, and the controller-stored tags merged in so
+// tag: selector terms work. It is the one place a steward's selector-visible
+// attributes are assembled, shared by roleConfigAdapter and
+// StewardMatchesSelector so the two cannot disagree.
 func (s *ControllerService) stewardSelectorQuery(info *StewardInfo) *fleet.MemoryQuery {
 	var attrs map[string]string
 	if info.DNA != nil {
-		attrs = FlattenDNAFragments(info.DNA.GetFragments())
+		attrs = sdna.WithPlatformArch(FlattenDNAFragments(info.DNA.GetFragments()))
 	} else {
 		attrs = make(map[string]string)
 	}

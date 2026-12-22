@@ -12,6 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cfgis/cfgms/features/controller/health"
+	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -145,9 +148,14 @@ func TestGetControllerClient_NoBundleFlag_FailsWithNoCredential(t *testing.T) {
 
 func newControllerHealthServer(t *testing.T) *httptest.Server {
 	t.Helper()
+	return httptest.NewServer(controllerHealthHandler())
+}
 
+// controllerHealthHandler answers the controller health routes cfg controller status
+// and metrics read, and 404 to any other path.
+func controllerHealthHandler() http.HandlerFunc {
 	now := time.Now().UTC()
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/api/v1/health/detailed":
@@ -175,7 +183,7 @@ func newControllerHealthServer(t *testing.T) *httptest.Server {
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
-	}))
+	}
 }
 
 func TestRunControllerStatus_TextOutput(t *testing.T) {
@@ -871,4 +879,417 @@ func TestClusterCmd_SubcommandsRegistered(t *testing.T) {
 		}
 	}
 	assert.True(t, clusterFound, "controllerCmd must have a cluster subcommand")
+}
+
+// ---- --url is an optional override (cobra flag validation included) ----------
+
+// runControllerViaRoot runs `cfg controller <args>` through the real root command;
+// see runCfgControllerTree.
+func runControllerViaRoot(t *testing.T, args ...string) (string, error) {
+	t.Helper()
+	return runCfgControllerTree(t, append([]string{"controller"}, args...)...)
+}
+
+// runCfgControllerTree runs `cfg <args>` through the real root command, so cobra's
+// required-flag check runs, and returns what the command printed (to stdout, where
+// most controller verbs print, then to the command's output writer, where the
+// cluster verbs print) and the error Execute returned. Every flag
+// of the cfg controller tree is back at its default with Changed cleared before and
+// after the run, and healthURL is restored: the commands are package singletons.
+func runCfgControllerTree(t *testing.T, args ...string) (string, error) {
+	t.Helper()
+	origURL := healthURL
+	resetControllerTreeFlags()
+	t.Cleanup(func() {
+		resetControllerTreeFlags()
+		healthURL = origURL
+	})
+	var cmdOut string
+	var err error
+	stdout := captureStdout(t, func() {
+		cmdOut, err = runWorkflowStored(t, args...)
+	})
+	return stdout + cmdOut, err
+}
+
+// resetControllerTreeFlags puts every flag defined in the cfg controller command tree
+// back to its default value with Changed cleared.
+func resetControllerTreeFlags() {
+	var walk func(c *cobra.Command)
+	walk = func(c *cobra.Command) {
+		c.LocalNonPersistentFlags().VisitAll(resetFlagToDefault)
+		c.PersistentFlags().VisitAll(resetFlagToDefault)
+		for _, sub := range c.Commands() {
+			walk(sub)
+		}
+	}
+	walk(controllerCmd)
+}
+
+func resetFlagToDefault(f *pflag.Flag) {
+	_ = f.Value.Set(f.DefValue)
+	f.Changed = false
+}
+
+// controllerVerbsHandler answers every route the controller verbs that call the
+// controller send: the health routes, the audit list, the signing-cert rotation and
+// the cluster drain and decommission of node-1.
+func controllerVerbsHandler(t *testing.T) http.HandlerFunc {
+	health := controllerHealthHandler()
+	return func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/audit/entries":
+			writeAuditPage(w, nil, false)
+		case "/api/v1/certificates/signing/rotate":
+			writeTriggerJSON(t, w, http.StatusOK, map[string]any{"data": map[string]any{
+				"old_serial": "01", "new_serial": "02", "overlap_days": 30, "stewards_notified": 0}})
+		case "/api/v1/cluster/nodes/node-1/drain":
+			writeTriggerJSON(t, w, http.StatusOK, map[string]string{"state": "draining"})
+		case "/api/v1/cluster/nodes/node-1/decommission":
+			writeTriggerJSON(t, w, http.StatusOK, map[string]string{"state": "decommissioned"})
+		default:
+			health(w, r)
+		}
+	}
+}
+
+// controllerVerbCases are the cfg controller verbs that call the controller through
+// the normal connection, with the one request each sends.
+var controllerVerbCases = []struct {
+	name string
+	args []string
+	want []triggerRequest
+}{
+	{"status", []string{"status"}, []triggerRequest{
+		{method: http.MethodGet, path: "/api/v1/health/detailed"}}},
+	{"audit list", []string{"audit", "list"}, []triggerRequest{
+		{method: http.MethodGet, path: "/api/v1/audit/entries", query: "limit=50&offset=0"}}},
+	{"signing-cert rotate", []string{"signing-cert", "rotate"}, []triggerRequest{
+		{method: http.MethodPost, path: "/api/v1/certificates/signing/rotate"}}},
+	{"cluster drain", []string{"cluster", "drain", "node-1"}, []triggerRequest{
+		{method: http.MethodPost, path: "/api/v1/cluster/nodes/node-1/drain"}}},
+	{"cluster decommission", []string{"cluster", "decommission", "node-1"}, []triggerRequest{
+		{method: http.MethodPost, path: "/api/v1/cluster/nodes/node-1/decommission"}}},
+}
+
+// TestControllerCmd_URLFlagOptionalOnEveryVerb walks the whole cfg controller tree,
+// the local upgrade verbs included: --url is inherited by every verb, is never
+// required, and its usage names CFGMS_API_URL and does not say "required".
+func TestControllerCmd_URLFlagOptionalOnEveryVerb(t *testing.T) {
+	var walk func(c *cobra.Command)
+	walk = func(c *cobra.Command) {
+		t.Run(c.CommandPath(), func(t *testing.T) {
+			_ = c.InheritedFlags() // merges the persistent flags of c and its parents into c.Flags()
+			f := c.Flags().Lookup("url")
+			require.NotNil(t, f, "--url must reach %s", c.CommandPath())
+			assert.NotContains(t, f.Annotations, cobra.BashCompOneRequiredFlag, "--url must not be required")
+			assert.Equal(t, "Controller API URL (env: CFGMS_API_URL)", f.Usage)
+		})
+		for _, sub := range c.Commands() {
+			walk(sub)
+		}
+	}
+	walk(controllerCmd)
+}
+
+// TestControllerUpgradeStatus_RunsWithoutURL runs a local upgrade verb through the
+// root command with no --url: it reads its state file and never asks for a URL.
+func TestControllerUpgradeStatus_RunsWithoutURL(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "cutover-state.json")
+
+	out, err := runControllerViaRoot(t, "upgrade", "status", "--state", statePath)
+	require.NoError(t, err)
+	assert.Contains(t, out, "No upgrade state recorded")
+}
+
+// TestControllerStatus_NoURLFlag_UsesBundleController is the bundle case: with no
+// --url and no CFGMS_API_URL, the request goes to the bundle's controller URL.
+func TestControllerStatus_NoURLFlag_UsesBundleController(t *testing.T) {
+	srv := newTriggerServer(t, controllerHealthHandler())
+	useDefaultBundleController(t, srv.URL)
+
+	out, err := runControllerViaRoot(t, "status")
+	require.NoError(t, err)
+
+	assert.Equal(t, []triggerRequest{{method: http.MethodGet, path: "/api/v1/health/detailed"}}, srv.requests())
+	assert.Contains(t, out, "HEALTHY")
+}
+
+// TestControllerStatus_APIURLEnv_WinsOverBundleController: CFGMS_API_URL names the
+// controller ahead of the bundle's own URL.
+func TestControllerStatus_APIURLEnv_WinsOverBundleController(t *testing.T) {
+	bundleSrv := newTriggerServer(t, controllerHealthHandler())
+	envSrv := newTriggerServer(t, controllerHealthHandler())
+	useDefaultBundleController(t, bundleSrv.URL)
+	t.Setenv("CFGMS_API_URL", envSrv.URL)
+
+	out, err := runControllerViaRoot(t, "status")
+	require.NoError(t, err)
+
+	assert.Equal(t, []triggerRequest{{method: http.MethodGet, path: "/api/v1/health/detailed"}}, envSrv.requests())
+	assert.Empty(t, bundleSrv.requests(), "the bundle's controller must not be called when CFGMS_API_URL is set")
+	assert.Contains(t, out, "HEALTHY")
+}
+
+// TestControllerStatus_URLFlag_WinsOverEnvAndBundle: an explicit --url wins over
+// CFGMS_API_URL and over the bundle's URL.
+func TestControllerStatus_URLFlag_WinsOverEnvAndBundle(t *testing.T) {
+	bundleSrv := newTriggerServer(t, controllerHealthHandler())
+	envSrv := newTriggerServer(t, controllerHealthHandler())
+	flagSrv := newTriggerServer(t, controllerHealthHandler())
+	useDefaultBundleController(t, bundleSrv.URL)
+	t.Setenv("CFGMS_API_URL", envSrv.URL)
+
+	out, err := runControllerViaRoot(t, "status", "--url", flagSrv.URL)
+	require.NoError(t, err)
+
+	assert.Equal(t, []triggerRequest{{method: http.MethodGet, path: "/api/v1/health/detailed"}}, flagSrv.requests())
+	assert.Empty(t, envSrv.requests(), "CFGMS_API_URL must not be used when --url is given")
+	assert.Empty(t, bundleSrv.requests(), "the bundle's controller must not be called when --url is given")
+	assert.Contains(t, out, "HEALTHY")
+}
+
+// TestControllerVerbs_NoURLFlag_UseStoredSession runs every verb that calls the
+// controller with no --url, no CFGMS_API_URL and no bundle: each request goes to the
+// stored session's controller with the session's token and proof.
+func TestControllerVerbs_NoURLFlag_UseStoredSession(t *testing.T) {
+	for _, tc := range controllerVerbCases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, accepted := useStoredSessionController(t, controllerVerbsHandler(t))
+
+			_, err := runControllerViaRoot(t, tc.args...)
+			require.NoError(t, err)
+
+			assert.Equal(t, tc.want, srv.requests())
+			assert.Equal(t, tc.want, accepted(), "every request must carry the stored session's token and proof")
+		})
+	}
+}
+
+// TestControllerStatus_NoURLFlag_UsesAuthenticator runs `cfg --authenticator agent-1
+// controller status` with no --url, no CFGMS_API_URL and no bundle: the controller and
+// the credential come from the authenticator's record.
+func TestControllerStatus_NoURLFlag_UsesAuthenticator(t *testing.T) {
+	f := useAuthenticatorController(t, "/api/v1/health/detailed", map[string]any{
+		"status": "healthy", "timestamp": time.Now().UTC().Format(time.RFC3339),
+		"uptime_seconds": 60, "components": map[string]any{}, "alerts": []any{},
+	})
+
+	out, err := runCfgControllerTree(t, "--authenticator", f.name, "controller", "status")
+	require.NoError(t, err)
+
+	assertServedByAuthenticator(t, f, "/api/v1/health/detailed")
+	assert.Contains(t, out, "HEALTHY")
+}
+
+// TestControllerVerbs_NoConnection_SharedNoCredentialError: with no connection, no
+// bundle and no URL anywhere, every verb that calls the controller, metrics included,
+// fails with the shared no-credential error, not with a required-flag error.
+func TestControllerVerbs_NoConnection_SharedNoCredentialError(t *testing.T) {
+	cases := append([]struct {
+		name string
+		args []string
+		want []triggerRequest
+	}{{name: "metrics", args: []string{"metrics"}}}, controllerVerbCases...)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			useNoControllerSource(t)
+			t.Setenv("CFGMS_METRICS_URL", "")
+
+			_, err := runControllerViaRoot(t, tc.args...)
+			require.Error(t, err)
+			assert.ErrorIs(t, err, errNoCredential)
+			assert.NotContains(t, err.Error(), "required flag")
+		})
+	}
+}
+
+// TestControllerMetrics_MetricsURLEnv_WinsOverNormalConnection: with no --url,
+// CFGMS_METRICS_URL is used ahead of CFGMS_API_URL and the bundle's URL.
+func TestControllerMetrics_MetricsURLEnv_WinsOverNormalConnection(t *testing.T) {
+	bundleSrv := newTriggerServer(t, controllerHealthHandler())
+	apiSrv := newTriggerServer(t, controllerHealthHandler())
+	metricsSrv := newTriggerServer(t, controllerHealthHandler())
+	useDefaultBundleController(t, bundleSrv.URL)
+	t.Setenv("CFGMS_API_URL", apiSrv.URL)
+	t.Setenv("CFGMS_METRICS_URL", metricsSrv.URL)
+
+	out, err := runControllerViaRoot(t, "metrics")
+	require.NoError(t, err)
+
+	assert.Equal(t, []triggerRequest{{method: http.MethodGet, path: "/api/v1/health/metrics"}}, metricsSrv.requests())
+	assert.Empty(t, apiSrv.requests(), "CFGMS_API_URL must not be used when CFGMS_METRICS_URL is set")
+	assert.Empty(t, bundleSrv.requests(), "the bundle's controller must not be called when CFGMS_METRICS_URL is set")
+	assert.Contains(t, out, "Controller Metrics")
+}
+
+// TestControllerMetrics_URLFlag_WinsOverMetricsURLEnv: an explicit --url wins over
+// CFGMS_METRICS_URL.
+func TestControllerMetrics_URLFlag_WinsOverMetricsURLEnv(t *testing.T) {
+	envSrv := newTriggerServer(t, controllerHealthHandler())
+	flagSrv := newTriggerServer(t, controllerHealthHandler())
+	useDefaultBundleController(t, envSrv.URL)
+	t.Setenv("CFGMS_METRICS_URL", envSrv.URL)
+
+	_, err := runControllerViaRoot(t, "metrics", "--url", flagSrv.URL)
+	require.NoError(t, err)
+
+	assert.Equal(t, []triggerRequest{{method: http.MethodGet, path: "/api/v1/health/metrics"}}, flagSrv.requests())
+	assert.Empty(t, envSrv.requests(), "CFGMS_METRICS_URL must not be used when --url is given")
+}
+
+// TestControllerMetrics_NoURL_UsesNormalConnection404NamesBoth: with no --url and no
+// CFGMS_METRICS_URL, metrics goes to the normal connection (here the bundle's
+// controller); when that is the public listener, its 404 gives the message that
+// names --url and CFGMS_METRICS_URL.
+func TestControllerMetrics_NoURL_UsesNormalConnection404NamesBoth(t *testing.T) {
+	publicSrv := newTriggerServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	})
+	useDefaultBundleController(t, publicSrv.URL)
+	t.Setenv("CFGMS_METRICS_URL", "")
+
+	_, err := runControllerViaRoot(t, "metrics")
+	require.Error(t, err)
+
+	assert.Equal(t, []triggerRequest{{method: http.MethodGet, path: "/api/v1/health/metrics"}}, publicSrv.requests())
+	assert.Contains(t, err.Error(), "--url")
+	assert.Contains(t, err.Error(), "CFGMS_METRICS_URL")
+	assert.Contains(t, err.Error(), "metrics_listen_addr")
+}
+
+// TestControllerMetrics_NoMetricsURL_UsesAPIURLEnv: with no --url and no
+// CFGMS_METRICS_URL, metrics uses the normal connection, where CFGMS_API_URL names the
+// controller ahead of the bundle's URL.
+func TestControllerMetrics_NoMetricsURL_UsesAPIURLEnv(t *testing.T) {
+	bundleSrv := newTriggerServer(t, controllerHealthHandler())
+	apiSrv := newTriggerServer(t, controllerHealthHandler())
+	useDefaultBundleController(t, bundleSrv.URL)
+	t.Setenv("CFGMS_API_URL", apiSrv.URL)
+	t.Setenv("CFGMS_METRICS_URL", "")
+
+	out, err := runControllerViaRoot(t, "metrics")
+	require.NoError(t, err)
+
+	assert.Equal(t, []triggerRequest{{method: http.MethodGet, path: "/api/v1/health/metrics"}}, apiSrv.requests())
+	assert.Empty(t, bundleSrv.requests(), "the bundle's controller must not be called when CFGMS_API_URL is set")
+	assert.Contains(t, out, "Controller Metrics")
+}
+
+// TestControllerStatus_URLFlagWithStoredSessionOnly_NeedsBundle pins what the group
+// help says: a named URL is used with the admin bundle, not with the stored session.
+// With a stored session and no bundle, --url ends in the shared no-credential error
+// and neither the session's controller nor the named one is called.
+func TestControllerStatus_URLFlagWithStoredSessionOnly_NeedsBundle(t *testing.T) {
+	sessionSrv, _ := useStoredSessionController(t, controllerHealthHandler())
+	flagSrv := newTriggerServer(t, controllerHealthHandler())
+
+	_, err := runControllerViaRoot(t, "status", "--url", flagSrv.URL)
+	require.Error(t, err)
+
+	assert.ErrorIs(t, err, errNoCredential)
+	assert.Empty(t, sessionSrv.requests(), "the stored session must not be used with a named URL")
+	assert.Empty(t, flagSrv.requests(), "no credential, so nothing is sent to the named URL")
+}
+
+// TestClusterDrain_NoURLFlag_PrintsNewState checks the cluster verbs' own output
+// through the root command with the controller from the bundle.
+func TestClusterDrain_NoURLFlag_PrintsNewState(t *testing.T) {
+	srv := newTriggerServer(t, controllerVerbsHandler(t))
+	useDefaultBundleController(t, srv.URL)
+
+	out, err := runControllerViaRoot(t, "cluster", "drain", "node-1")
+	require.NoError(t, err)
+
+	assert.Equal(t, []triggerRequest{{method: http.MethodPost, path: "/api/v1/cluster/nodes/node-1/drain"}}, srv.requests())
+	assert.Contains(t, out, "Node node-1 is now draining.")
+}
+
+// newSystemFDServer serves GET /api/v1/health/metrics with a system section
+// encoded from the controller's own health.SystemMetrics type, so the wire
+// shape the command decodes is the one the controller sends.
+func newSystemFDServer(t *testing.T, system health.SystemMetrics) *httptest.Server {
+	t.Helper()
+	now := time.Now().UTC()
+	system.CollectedAt = now
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/health/metrics" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(health.ControllerMetrics{Timestamp: now, System: &system})
+	}))
+}
+
+// runControllerMetricsAgainst runs `cfg controller metrics` against server in
+// the given output format and returns what it printed.
+func runControllerMetricsAgainst(t *testing.T, server *httptest.Server, format string) string {
+	t.Helper()
+	origURL := healthURL
+	origFormat := healthFormat
+	origInsecure := controllerTLSInsecure
+	t.Cleanup(func() {
+		healthURL = origURL
+		healthFormat = origFormat
+		controllerTLSInsecure = origInsecure
+	})
+	healthURL = server.URL
+	healthFormat = format
+	controllerTLSInsecure = true
+
+	return captureStdout(t, func() {
+		require.NoError(t, runControllerMetrics(controllerMetricsCmd, nil))
+	})
+}
+
+func TestRunControllerMetrics_FileDescriptorsUnavailableText(t *testing.T) {
+	server := newSystemFDServer(t, health.SystemMetrics{GoroutineCount: 42, OpenFileDescriptorsUnavailable: true})
+	defer server.Close()
+
+	output := runControllerMetricsAgainst(t, server, "text")
+
+	assert.Contains(t, output, "Open File Descriptors:  unavailable")
+	assert.NotContains(t, output, "Open File Descriptors:  0")
+	assert.Contains(t, output, "Goroutines:             42")
+}
+
+func TestRunControllerMetrics_FileDescriptorsAvailableText(t *testing.T) {
+	server := newSystemFDServer(t, health.SystemMetrics{OpenFileDescriptors: 37})
+	defer server.Close()
+
+	output := runControllerMetricsAgainst(t, server, "text")
+
+	assert.Contains(t, output, "Open File Descriptors:  37\n")
+	assert.NotContains(t, output, "unavailable")
+}
+
+func TestRunControllerMetrics_FileDescriptorsUnavailableJSON(t *testing.T) {
+	server := newSystemFDServer(t, health.SystemMetrics{OpenFileDescriptorsUnavailable: true})
+	defer server.Close()
+
+	output := runControllerMetricsAgainst(t, server, "json")
+
+	var decoded struct {
+		System map[string]json.RawMessage `json:"system"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(output), &decoded))
+	require.NotNil(t, decoded.System)
+	assert.JSONEq(t, "true", string(decoded.System["open_file_descriptors_unavailable"]))
+}
+
+func TestRunControllerMetrics_FileDescriptorsAvailableJSONOmitsFlag(t *testing.T) {
+	server := newSystemFDServer(t, health.SystemMetrics{OpenFileDescriptors: 37})
+	defer server.Close()
+
+	output := runControllerMetricsAgainst(t, server, "json")
+
+	var decoded struct {
+		System map[string]json.RawMessage `json:"system"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(output), &decoded))
+	require.NotNil(t, decoded.System)
+	assert.JSONEq(t, "37", string(decoded.System["open_file_descriptors"]))
+	_, present := decoded.System["open_file_descriptors_unavailable"]
+	assert.False(t, present, "an available count carries no unavailable flag")
 }

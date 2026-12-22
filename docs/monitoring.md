@@ -54,6 +54,14 @@ that command. A development credential or a root principal does not bypass the
 registered permission/assurance checks. Never expose the metrics listener by
 copying a wildcard bind from an old example.
 
+`open_file_descriptors` in the system section of `/api/v1/health/metrics` and
+`/api/v1/health/metrics/history` is the controller process's own descriptor
+count. When the controller cannot read that count, the system section carries
+`open_file_descriptors_unavailable: true` and `open_file_descriptors` is 0, which
+is not a measurement. A Windows controller always reports the count as
+unavailable. `cfg controller metrics` then prints the count as unavailable, and
+its `--format json` output keeps `open_file_descriptors_unavailable`.
+
 ## Service-level signals and markers
 
 `GET /api/v1/health/metrics/prometheus` returns the collector snapshot and the

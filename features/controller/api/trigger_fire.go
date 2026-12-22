@@ -971,12 +971,13 @@ func missingLongEnough(last *trigger.FireRecord, reason string, now time.Time) b
 		!last.Since.IsZero() && now.Sub(last.Since) >= ownerMissingStopAfter
 }
 
-// noTargetReason is the refusal of a start that kept no target. A person or grant start
-// has one run tenant: its drop reason. A trigger refuses with owner_lost_access when
-// every tenant was dropped for it, else no_target.
+// noTargetReason is the refusal of a start that kept no target. A start with no
+// candidate tenant at all (a clients scope whose tenant has no active client) refuses
+// with no_target. A person or grant start has one run tenant: its drop reason. A trigger
+// refuses with owner_lost_access when every tenant was dropped for it, else no_target.
 func noTargetReason(origin runOrigin, dropped []trigger.FireDroppedTenant) string {
 	if len(dropped) == 0 {
-		return trigger.FireReasonOwnerLostAccess
+		return trigger.FireReasonNoTarget
 	}
 	if origin != runOriginTrigger {
 		return dropped[0].Reason
