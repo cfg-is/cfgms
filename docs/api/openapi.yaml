@@ -1441,7 +1441,13 @@ paths:
         assigns, and result_detail "not run: the same script run was already
         queued for this device"; nothing is queued for it and the queue keeps
         the earlier run's entry. A run whose jobs are all cancelled ends
-        cancelled. Each job of
+        cancelled. A script job (inline command or library script) whose queue
+        entry expired (24 hours after it was queued, by default) ends no_result
+        with "sent, no result reported" when the controller recorded sending
+        its command, and otherwise expired with result_detail "expired in the
+        queue, no record that it was sent"; both carry a completion time and
+        count as failed. While a script job is open, dispatched_at is when its
+        command was first handed to the steward. Each job of
         a library script run carries
         script_version and script_hash, the pinned version and its content hash;
         for a job that ran they are what its steward received. Requires
