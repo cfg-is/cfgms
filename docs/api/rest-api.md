@@ -3347,7 +3347,7 @@ the run starts only if the version the name resolution picks has that hash, else
 **Run record:** every execution started by this route, and every execution an automation grant starts, carries `run_record`:
 
 - `started_by.kind` — `user` (a person's session), `api_key`, `relay` (a script run's call through the steward relay; it acts with the script run's content permissions, never as a person), `automation_grant`, or `trigger` (a schedule or run-now fire of a trigger). `started_by.id` is the account, API key, relay principal (`relay:<steward>:<execution>`), grant or trigger ID.
-- `authority` — `caller` for a manual run whose start the caller's own permissions authorized, `grant` for an automation grant run whose start the grant authorized, `owner` for a trigger run whose start the owner's `workflow:execute` authorized, checked at each fire (see [Workflow Triggers](#workflow-triggers)). For all three the run's permissions come from the permission list of the version it runs.
+- `authority` — `caller` for a manual run whose start the caller's own permissions authorized, `grant` for an automation grant run whose start the grant authorized, `owner` for a trigger run whose start its owner authorized (`workflow:execute` at set-up, the owner's reach at each fire; see [Workflow Triggers](#workflow-triggers)). For all three the run's permissions come from the permission list of the version it runs.
 - `version` — the semantic version that ran.
 - `owner_tenant` — the tenant that owns that version, present only when it is not the run tenant.
 - `shared` — `true` when the version ran through its owner's share; absent otherwise.
@@ -3774,7 +3774,7 @@ trigger runs, and a pinned version overwritten in place and published again does
 (`version_not_verified`) until its owner pins it again with an update or a claim. Only the
 owner can change a trigger with `PUT`; anyone else gets `409` (`not_owner`) and claims it
 first. Set-up refuses an owner the fire-time check would refuse at once (`403`
-`permission_missing`). The owner's `workflow:execute` in each run tenant is what lets a fire start there.
+`permission_missing`). The owner's `workflow:execute` in each run tenant is checked when the trigger is set up or claimed; at each fire only the owner's reach is checked (an owner of the root tenant reaches a tenant below it only while an active ADR-025 crossing allows it), never the owner's account state or permissions.
 
 **What a trigger decides:** a trigger decides who may start which workflow version, and
 where. What a run may do comes from the permission list of the version it runs
@@ -3803,7 +3803,7 @@ check every run passes.
 
   Under `tenants` and `clients` each fire is one run per tenant, a fan-out (below).
 - `authority` — who authorizes the start, not what the run may do. `{"kind": "owner"}`
-  (the default): the owner's `workflow:execute` in each run tenant;
+  (the default): the owner's `workflow:execute` in each run tenant at set-up, and the owner's reach at each fire;
   or `{"kind": "grant", "grant_id": "..."}`: the grant's reach, and each run is a grant-bound run of that
   automation grant (see [Automation Grants](../security/automation-grants.md)). The
   server adds `grant_tenant`, the tenant the grant belongs to; a value in a request body
@@ -3882,7 +3882,8 @@ the caller (`run_now_by`), and the run's origin stays the trigger.
    resolved the fire is refused with `authorization_unavailable`. The owner's permissions
    are not checked at fire. Under `clients` the candidates after the first 200 by tenant
    ID are dropped (`over_limit`). With no target left the fire is refused with
-   `owner_lost_access` when every drop had that reason, else `no_target`. A drop never
+   `owner_lost_access` when every drop had that reason, else `no_target` (also when the
+   scope names no tenant at all, such as `clients` with no active client). A drop never
    stops the trigger.
 6. `version_not_found` — the pinned version does not exist; `version_not_verified` — it
    has no publication, its publication no longer verifies (for example its passkey was
@@ -4267,9 +4268,10 @@ Disable an active trigger without deleting it.
 #### POST /api/v1/triggers/{id}/execute
 
 Manually fire a trigger immediately, bypassing its schedule or conditions. The fire passes
-the fire-time check above and runs the pinned version, authorized by the owner's access and not the
-caller's: the run record names the trigger (`started_by.kind` `trigger`) and authority
-`owner`.
+the fire-time check above and runs the pinned version on the trigger's authority (its owner, or its
+bound grant): the run record names the trigger (`started_by.kind` `trigger`) and authority
+`owner` (or `grant`). A caller who is not the owner must also be allowed to run the workflow
+(`workflow:execute`) in every tenant the trigger's scope names, else `403 run_now_not_permitted`.
 
 **Authentication:** Required  
 **Required permission:** `trigger:manage` and `workflow:execute`  
