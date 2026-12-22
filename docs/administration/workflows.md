@@ -17,7 +17,7 @@ Submits a workflow definition file to the controller and starts an execution, pr
 cfg workflow run features/workflow/examples/simple-file-deployment.yaml
 ```
 
-The file is decoded into the workflow engine's own definition type, in either of two forms: flat (`name`, `steps`, … at the top level) or nested under a top-level `workflow:` key. Durations are duration strings (`2s`, `5m`, `1h30m`). `version`, when present, must be a semantic version (`MAJOR.MINOR.PATCH`); the controller defaults it to `1.0.0`. Unknown fields are rejected rather than dropped. A file may set `preapproved_for_automation: true` to request that [automation grants](../security/automation-grants.md#how-a-workflow-opts-in) may run the saved version; the flag is sent to the controller with the definition and stored on the version. The files in `features/workflow/examples/` are valid inputs.
+The file is decoded into the workflow engine's own definition type, in either of two forms: flat (`name`, `steps`, … at the top level) or nested under a top-level `workflow:` key. Durations are duration strings (`2s`, `5m`, `1h30m`). `version`, when present, must be a semantic version (`MAJOR.MINOR.PATCH`); the controller defaults it to `1.0.0`. Unknown fields are rejected rather than dropped. A file may set `preapproved_for_automation: true` to request that [automation grants](../security/automation-grants.md#how-a-workflow-opts-in) may run the saved version; the flag is sent to the controller with the definition and stored on the version. Without it a grant cannot run or be bound to the version, and approving the version is refused; the refusal says to set the flag and save the version again. The files in `features/workflow/examples/` are valid inputs.
 
 The saved version runs only the steps its [permission list](#workflow-version-permissions) allows. A version nobody set a list on runs script steps and control flow only, so a file with `task`, `http` or other steps is refused at the execute step (`STEP_NOT_PERMITTED`, naming the step). Set the list once with `cfg workflow permissions set` and run the file again: saving the same content keeps the list.
 
@@ -312,6 +312,30 @@ changed, between begin and finish is refused by the controller (`VERSION_CHANGED
 reference that no longer resolves at finish is `SCRIPT_REFERENCE_UNRESOLVED`) and
 nothing is published.
 
+**The publication signs each workflow the version calls.** For each workflow the
+version calls (a `workflow` step, an `error_workflow` step, a composite component or a
+workflow-level error workflow, nested steps included), the controller picks the highest
+version your tenant holds of that workflow that is not deprecated and whose own
+publication verifies now, and the signature covers that name, version and content hash.
+A field that only carries data, such as an `http` body, a `webhook` payload, a `notify`
+message, a transform or step variables, is never read as a call, even when it holds a
+`workflow_name` key. Before it signs, the command prints each called version the
+signature also approves under `Signing this publication also approves:` (on standard
+error with `--json`), and it prints them again as `Calls:` lines with the publication;
+`--json` returns them as `workflow_bindings`. Publishing refuses, with nothing started,
+a call it cannot bind (`WORKFLOW_REFERENCE_UNRESOLVED`; the message names the called
+workflow): a called workflow with no version that is not deprecated and whose
+publication verifies in your tenant, a call by `workflow_path`, and a version that calls
+more than 64 distinct workflows. Publish the called workflow first, then the calling
+one. A newer version of a called workflow published between begin and finish is refused
+(`VERSION_CHANGED`); publish again.
+
+A calling version published before workflow bindings were signed carries none, so its
+publication no longer verifies and a person's run of it is refused until a person
+publishes it again; nothing binds it automatically. Triggers, automation grants and
+shares refuse a version that calls other workflows, with or without bindings. A version
+that calls no workflow is not affected.
+
 On success:
 
 ```
@@ -321,7 +345,14 @@ Workflow published
   Content hash: 3f5a…
   Signer:       account-1
   Signed at:    2026-11-12T09:40:00Z
+  Calls:        collect-logs 1.4.0
 ```
+
+There is one `Calls:` line per called workflow, and none for a version that calls no
+workflow. In the web console's workflow builder, Publish on a calling version first lists
+the called versions under "This also approves:" and opens the passkey prompt only after
+you continue; once published, the chip next to Publish lists the same versions ("Calls
+collect-logs 1.4.0").
 
 A refusal from the controller exits non-zero and names the step, the HTTP status and the
 server's error code, for example `publish refused at begin (status 403): FORBIDDEN: Insufficient permissions`
@@ -334,7 +365,7 @@ or `publish refused at finish (status 409): VERSION_CHANGED: …`.
 | `--authenticator` | — | Software authenticator to log in with (required; env: CFGMS_AUTHENTICATOR) |
 | `--url` | the authenticator's controller | Must be omitted or equal the controller the authenticator is bound to |
 | `--server-name` | — | Override TLS server name for certificate verification |
-| `--json` | false | Print the publication as JSON (`name`, `version`, `content_hash`, `signer_account_id`, `signed_at`) |
+| `--json` | false | Print the publication as JSON (`name`, `version`, `content_hash`, `signer_account_id`, `signed_at`, `workflow_bindings`) |
 
 `--bundle`, `--no-bundle` and `--tls-insecure` cannot be combined with `--authenticator`.
 

@@ -110,9 +110,16 @@ export function knownErrorSentence(
     case 'START_CHECK_UNAVAILABLE':
       return 'The controller could not check whether this run may start. Nothing was started. Try again shortly.'
     case 'APPROVAL_PENDING':
-      return 'A run under an automation grant may start only a version approved for automation, and this version awaits an approval. Nothing was started.'
-    case 'CONTENT_NOT_APPROVED':
-      return 'A run under an automation grant may start only a version approved for automation, and this version is not. Nothing was started.'
+    case 'CONTENT_NOT_APPROVED': {
+      // The controller adds why after ': ' when an approval would not resolve it.
+      const at = info.message.indexOf(': ')
+      const reason = at >= 0 ? info.message.slice(at + 2).trim() : ''
+      if (info.code === 'APPROVAL_PENDING' && reason === '') {
+        return 'A run under an automation grant may start only a version approved for automation, and this version awaits an approval. Nothing was started.'
+      }
+      const sentence = 'A run under an automation grant may start only a version approved for automation, and this version is not. Nothing was started.'
+      return reason === '' ? sentence : `${sentence} ${reason}`
+    }
     case 'WORKFLOW_CALLS_OTHER_WORKFLOWS':
       return 'A run of a trigger or an automation grant may start only a version that calls no other workflow, and this version calls one. Nothing was started.'
     case 'OUTSIDE_GRANT_REACH':

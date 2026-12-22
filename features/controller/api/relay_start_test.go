@@ -56,6 +56,7 @@ func TestRelayStart_GrantOriginStartsOnlyContentApprovedForAutomation(t *testing
 
 	rec := f.relayStartRun(t, "unapproved-wf", relay)
 	assert.NotEqual(t, http.StatusAccepted, rec.Code, "a grant's run may not start content that is not approved for automation: %s", rec.Body.String())
+	assert.Contains(t, rec.Body.String(), "preapproved_for_automation: true")
 	assert.Empty(t, f.executionsOfRunTenant(t), "nothing started")
 	denied := 0
 	for _, e := range f.auditEntries(t, runClient1, workflowRunAuditAction) {
@@ -423,7 +424,7 @@ func TestRelayStart_TriggerRunStartsOnlyAPublishedVersionCallingNone(t *testing.
 	triggerRun := *trigger.RunOrigin(f.stored(t, alice, "plain"), nil, time.Now())
 
 	require.NoError(t, f.pub.store.StoreWorkflow(context.Background(), namedVersion("unpublished-wf", delayStep("unpublished-step", time.Millisecond))))
-	f.storeTriggerChild(t, "1.0.0", "child-step")
+	f.publishTriggerChild(t, "1.0.0", "child-step")
 	f.publishVersion(t, namedVersion("calling-wf", delayStep("calling-step", time.Millisecond), callStep("call-child", "child")))
 	cs := f.server.workflowHandler.configStore
 	setWorkflowPerms(t, cs, tsMSPA, storedWorkflow(t, cs, tsMSPA, "calling-wf", "1.0.0"), permWfExecute)

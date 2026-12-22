@@ -508,11 +508,12 @@ func (h *WorkflowHandler) SetRunStartCheck(check func(ctx context.Context, start
 // runStartRefusedError is a manual start the one start check refused; reason is its
 // refusal reason, shared says the run was of a version an ancestor shares, and
 // approvalPending tells a version_not_approved refusal whose version awaits an approval
-// apart from one that is denied.
+// apart from one that is denied, and approvalReason is that decision's reason.
 type runStartRefusedError struct {
 	reason          string
 	shared          bool
 	approvalPending bool
+	approvalReason  string
 }
 
 func (e *runStartRefusedError) Error() string { return "workflow start refused: " + e.reason }
@@ -537,6 +538,7 @@ func (h *WorkflowHandler) checkManualStart(ctx context.Context, principal *Princ
 		refused := &runStartRefusedError{reason: refusal.Reason, shared: run.share != nil}
 		if plan != nil && refusal.Reason == trigger.FireReasonVersionNotApproved {
 			refused.approvalPending = plan.approval.State == ContentDecisionPending
+			refused.approvalReason = plan.approval.Reason
 		}
 		return refused
 	}
@@ -657,7 +659,7 @@ func manualStartRefusal(refused *runStartRefusedError) (int, map[string]interfac
 		return http.StatusConflict, map[string]interface{}{"error": "the shared workflow version is no longer published by its owner tenant",
 			"code": errCodeSharedVersionNotVerified}
 	case trigger.FireReasonVersionNotApproved:
-		status, message, code := automationApprovalRefusal(refused.approvalPending)
+		status, message, code := automationApprovalRefusal(refused.approvalPending, refused.approvalReason)
 		return status, map[string]interface{}{"error": message, "code": code}
 	case trigger.FireReasonCallsOtherWorkflows:
 		if refused.shared {

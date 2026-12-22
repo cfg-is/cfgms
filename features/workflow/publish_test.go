@@ -35,22 +35,22 @@ func notRevoked(context.Context, string) (time.Time, bool, error) { return time.
 func TestPublicationEnvelope_BindsTenantVersionAndContent(t *testing.T) {
 	exp := time.Unix(1_800_000_000, 0).UTC()
 	vw := publishSample()
-	base, hash, err := PublicationEnvelope("tenant-a", vw, nil, "n", exp)
+	base, hash, err := PublicationEnvelope("tenant-a", vw, nil, nil, "n", exp)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"tenant-a"}, base.Targets)
 
-	again, hash2, err := PublicationEnvelope("tenant-a", vw, nil, "n", exp)
+	again, hash2, err := PublicationEnvelope("tenant-a", vw, nil, nil, "n", exp)
 	require.NoError(t, err)
 	assert.Equal(t, base, again)
 	assert.Equal(t, hash, hash2)
 
-	other, _, err := PublicationEnvelope("tenant-b", vw, nil, "n", exp)
+	other, _, err := PublicationEnvelope("tenant-b", vw, nil, nil, "n", exp)
 	require.NoError(t, err)
 	assert.NotEqual(t, base.Targets, other.Targets)
 	assert.NotEqual(t, base.Content, other.Content)
 
 	vw.Steps[0].Name = "edited"
-	edited, hash3, err := PublicationEnvelope("tenant-a", vw, nil, "n", exp)
+	edited, hash3, err := PublicationEnvelope("tenant-a", vw, nil, nil, "n", exp)
 	require.NoError(t, err)
 	assert.NotEqual(t, hash, hash3)
 	assert.NotEqual(t, base.Content, edited.Content)
@@ -64,7 +64,7 @@ func TestVerifyPublication_Refusals(t *testing.T) {
 	assert.ErrorIs(t, err, ErrPublicationInvalid, "an unpublished version is refused")
 
 	exp := time.Unix(1_800_000_000, 0).UTC()
-	_, hash, err := PublicationEnvelope("tenant-a", vw, nil, "n", exp)
+	_, hash, err := PublicationEnvelope("tenant-a", vw, nil, nil, "n", exp)
 	require.NoError(t, err)
 	vw.Publication = &Publication{ContentHash: hash, Nonce: "n", ExpiresAt: exp, SignerAccountID: "acct"}
 
@@ -113,7 +113,7 @@ func TestVerifyPublication_BindingsAreSigned(t *testing.T) {
 	vw := versionOf(Workflow{Name: "bound", Steps: []Step{scriptStep("a"), scriptStep("b")}}, 1)
 
 	expires := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
-	env, hash, err := PublicationEnvelope(approvalTestTenant, vw, signed, "nonce-1", expires)
+	env, hash, err := PublicationEnvelope(approvalTestTenant, vw, signed, nil, "nonce-1", expires)
 	require.NoError(t, err)
 	challenge, err := operatorpayload.ChallengeHash(env)
 	require.NoError(t, err)

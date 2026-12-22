@@ -93,6 +93,11 @@ func newRunWorkflowFixture(t *testing.T) *runWorkflowFixture {
 		stewards = append(stewards, fleet.StewardData{ID: id, TenantID: publishTenant, Status: "online", LastHeartbeat: time.Now(),
 			DNAAttributes: map[string]string{"network.site_code": site}})
 	}
+	// Every steward of the fleet has an active record in the store the relay's
+	// lockdown predicate reads.
+	for _, s := range stewards {
+		c.relay.state.register(t, s.ID)
+	}
 	c.steps.SetFleetQuery(fleet.NewMemoryQuery(&fleetTestStewardProvider{stewards: stewards}))
 	c.steps.SetRunManager(c.runs)
 	c.steps.SetParamBindingLookup(srv.ScriptParamBindings)
@@ -282,12 +287,12 @@ func (f *runWorkflowFixture) finishedIn(t *testing.T, tenantID string, rec *http
 	}
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &started))
 	var exec *workflow.WorkflowExecution
-	require.Eventually(t, func() bool {
+	await(t, 10*time.Millisecond, func() bool {
 		var err error
 		exec, err = f.engine.GetExecution(context.Background(), tenantID, started.ExecutionID)
 		// A terminal status: an execution can be read before its status is first set.
 		return err == nil && exec.GetStatus().IsTerminal()
-	}, 10*time.Second, 10*time.Millisecond)
+	}, "the started execution is terminal")
 	return exec
 }
 

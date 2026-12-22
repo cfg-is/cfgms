@@ -287,8 +287,10 @@ func (s *Server) rolloutBinaryTargets(ctx context.Context, tenantID string) ([]r
 }
 
 // approvalFleetStewards runs the fleet query an approval check reads its stewards
-// from. An unconfigured or failing query returns a fixed, caller-safe error: the
-// check fails closed.
+// from and returns the stewards a declaration reaches (stewardReachable): every
+// part of an approval check, the per-platform targets and the namespaces a
+// launcher must be approved in, counts only those. An unconfigured or failing
+// query returns a fixed, caller-safe error: the check fails closed.
 func (s *Server) approvalFleetStewards(ctx context.Context, filter fleet.Filter) ([]fleet.StewardResult, error) {
 	if s.fleetQuery == nil {
 		return nil, errRolloutFleetQueryNotConfigured
@@ -298,7 +300,13 @@ func (s *Server) approvalFleetStewards(ctx context.Context, filter fleet.Filter)
 		s.logger.Error("Fleet query failed during binary approval check", "error", logging.SanitizeLogValue(err.Error()))
 		return nil, errRolloutFleetQueryFailed
 	}
-	return stewards, nil
+	reached := make([]fleet.StewardResult, 0, len(stewards))
+	for _, st := range stewards {
+		if stewardReachable(st.Status) {
+			reached = append(reached, st)
+		}
+	}
+	return reached, nil
 }
 
 // binaryTargetsOf returns the distinct (blob tenant, platform, arch) targets of
@@ -427,6 +435,23 @@ func (s *Server) refuseUnapprovedRolloutTarget(w http.ResponseWriter, r *http.Re
 		return true
 	}
 	return false
+}
+
+// stewardReachable reports whether a steward with this status can still apply a
+// declaration, and so counts toward the platforms an artifact must be approved
+// for. The fleet keeps the records of a revoked steward (permanently denied
+// re-entry) and of a deregistered one (it comes back only as a new
+// registration, never as this record) for audit; neither is reached. Every
+// other status is counted, because the steward can return and then applies the
+// declaration: lost (re-registers), archived and dormant (registration refresh)
+// and tampered (an operator restore ends it).
+func stewardReachable(status string) bool {
+	switch business.StewardStatus(status) {
+	case business.StewardStatusDeregistered, business.StewardStatusRevoked:
+		return false
+	default:
+		return true
+	}
 }
 
 // stewardBinaryPlatform returns the platform and arch of the binary a steward runs:
