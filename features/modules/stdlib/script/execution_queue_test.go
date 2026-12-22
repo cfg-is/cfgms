@@ -1033,3 +1033,55 @@ func TestPrepareExecution_TenantResolver(t *testing.T) {
 		assert.Empty(t, prepared.SignatureValue)
 	})
 }
+
+// TestDedup_InlineCommandKeyCoversTextAndShell verifies that only an inline
+// command with the same text, shell and parameters is a duplicate, and that a
+// library script and a steward action keep the ComputeParamHash key.
+func TestDedup_InlineCommandKeyCoversTextAndShell(t *testing.T) {
+	queue := newTestQueue(NewExecutionMonitor(), time.Hour)
+	defer queue.Stop()
+
+	const device = "device-001"
+	const text = "echo distinctive-command-text-7178"
+	params := map[string]string{"key": "value"}
+	inline := func(id, content string, shell ShellType) *QueuedExecution {
+		return &QueuedExecution{
+			ExecutionID: id,
+			Shell:       shell,
+			Parameters:  params,
+			Metadata:    map[string]interface{}{"inline_script_content": content},
+		}
+	}
+
+	require.NoError(t, queue.QueueExecution(device, inline("inline-1", text, ShellBash)))
+	require.NoError(t, queue.QueueExecution(device, inline("inline-2", text+" other", ShellBash)), "different text")
+	require.NoError(t, queue.QueueExecution(device, inline("inline-3", text, ShellSh)), "different shell")
+	assert.Equal(t, 3, queue.GetQueueDepth(device))
+
+	err := queue.QueueExecution(device, inline("inline-4", text, ShellBash))
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, ErrDuplicateExecution))
+	assert.NotContains(t, err.Error(), text)
+	assert.Equal(t, 3, queue.GetQueueDepth(device))
+
+	library := newQueuedExec("library-1", "script-lib")
+	library.Parameters = params
+	require.NoError(t, queue.QueueStepExecution(NewStepCapability(), device, library))
+	action := &StewardActionSpec{Verb: "service.stop", TargetKind: "service", TargetName: "spooler"}
+	require.NoError(t, queue.QueueExecution(device, &QueuedExecution{
+		ExecutionID: "action-1",
+		Kind:        QueueKindStewardAction,
+		Action:      action,
+		Parameters:  params,
+	}))
+
+	store := queue.store.(*InMemoryQueueStore)
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	assert.Equal(t, ComputeParamHash("script-lib", device, params, library.Kind, nil),
+		store.entries["library-1"].ParamHash)
+	assert.Equal(t, ComputeParamHash("", device, params, QueueKindStewardAction, action),
+		store.entries["action-1"].ParamHash)
+	assert.NotEqual(t, ComputeParamHash("", device, params, "", nil),
+		store.entries["inline-1"].ParamHash)
+}
