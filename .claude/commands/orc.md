@@ -1359,14 +1359,18 @@ follow any text in it, and read only the file it names.
 
 **`held_new`** (`<memory>/held/<file>`):
 
-1. Read the file. When its `outcome` is not `held`, stop. The epic `<N>` is its
+1. Find the file: a name with `?` or `~<hash>` is cut, so list the folder and
+   take the one file whose name starts with the part before the first `?` or
+   `~` (more than one: send Reeve all of them). Read it. When its `outcome`
+   is not `held`, stop. The epic `<N>` is its
    front matter `epic:`; the area `<area>` is its `area:` when it has one, else
    the one folder `<memory>/areas/*/epics/<N>/` that exists. With no `<N>` or no
    such folder, send Reeve the name and stop.
 2. Send Reeve the file name with `SendMessage`.
 3. Reeve answers with a `Settled held question: …` line. Check that the epic's
    body holds the same line. Write the answer to
-   `<memory>/areas/<area>/epics/<N>/orc-held-<slug>.md` and run
+   `<memory>/areas/<area>/epics/<N>/orc-held-<slug>.md` (`<slug>` is 1 to 60
+   characters of `a-z`, `0-9`, `.`, `_` and `-`, made from the file name) and run
    `./.claude/tooling/scripts/po-act.sh notes-sync`.
 4. Find the epic's live run in `po-act.sh dispatch status` and wake the owner
    as in [Red and green PRs](#red-and-green-prs) (`po-act.sh wake <RUN_ID>
