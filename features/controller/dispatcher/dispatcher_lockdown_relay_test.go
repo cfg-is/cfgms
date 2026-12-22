@@ -41,6 +41,7 @@ func (h *lockdownHarness) startLibraryRun(t *testing.T, device string) string {
 // grant and names its scope.
 func TestDispatcher_Lockdown_UnlockedLibraryRunGetsGrantAndScope(t *testing.T) {
 	h := newLockdownHarness(t, true)
+	h.connectDeclared(t, "dev-open", controlplaneTypes.FeaturePersonRunVerified)
 	execID := h.startLibraryRun(t, "dev-open")
 
 	h.d.dispatchForDevice(context.Background(), "dev-open")

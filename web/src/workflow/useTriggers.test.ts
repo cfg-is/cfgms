@@ -105,6 +105,12 @@ describe('triggerErrorMessage', () => {
     )
   })
 
+  it('names the automation opt-in a version lacks', () => {
+    const reason = 'workflow does not request pre-approval for automation: set `preapproved_for_automation: true` on the version and save it again'
+    const message = `the pinned workflow version is not approved for automation: ${reason}`
+    expect(triggerErrorMessage({ status: 400, code: 'version_not_approved', message, holders: [] }, 'fb')).toContain(reason)
+  })
+
   it('uses the sentence of a known code', () => {
     expect(triggerErrorMessage({ status: 403, code: 'permission_missing', message: 'x', holders: [] }, 'fb')).toBe(
       triggerReasonSentence('permission_missing'),

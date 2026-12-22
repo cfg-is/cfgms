@@ -275,6 +275,12 @@ func truncateRunes(s string, max int) string {
 
 // workflowCodeSentences gives each refusal a controller code can carry one clear sentence.
 var workflowCodeSentences = map[string]string{
+	"RUN_SIGNATURE_REQUIRED":            "a person's run now of a library script must be signed and this request carried no signature, so nothing started; run it with 'cfg steward run-script', which signs it",
+	"RUN_SIGNATURE_NOT_ALLOWED":         "only a person's own run now of a library script may be signed (not an API key or other machine credential), so nothing started",
+	"INVALID_RUN_SIGNATURE":             "the controller could not read the run signature, so nothing started; check that cfg and the controller are the same version",
+	"RUN_SIGNATURE_EXPIRED":             "the run signature expired or is valid for too long, so nothing started; check this computer's clock and run the command again",
+	"RUN_SIGNATURE_NOT_VERIFIED":        "the signature is not yours over this run (the credential is not your account's, or the script, parameters or targets changed), so nothing started",
+	"RUN_SIGNATURE_NONCE_USED":          "the run signature was already used, so nothing started; run the command again to sign a new one",
 	"SHARED_VERSION_NOT_VERIFIED":       "the shared version is no longer published by its owner tenant, so nothing started; ask the owner to publish it again and share it again",
 	"WORKFLOW_NOT_SHAREABLE":            "a shared workflow must not call other workflows (a workflow, error_workflow or composite step, at any depth), so this version cannot be shared or run through a share",
 	"WORKFLOW_SHARE_UNAVAILABLE":        "the root tenant cannot share workflows: it is not a sharing ancestor, so nothing it shares would reach any tenant",
@@ -293,6 +299,20 @@ var workflowCodeSentences = map[string]string{
 	"INVALID_FANOUT_TARGETS":            "the fan-out needs between 1 and 200 target tenants: name them with --tenants, or use --all-clients in a tenant that has client tenants",
 }
 
+// workflowCodeSentence is the sentence of e's code. A grant refusal that names why (the
+// missing automation opt-in) is not one an approval resolves, so it reads as "not
+// approved" followed by the reason.
+func workflowCodeSentence(e workflowAPIError) (string, bool) {
+	sentence, ok := workflowCodeSentences[e.code]
+	if e.code != "APPROVAL_PENDING" && e.code != "CONTENT_NOT_APPROVED" {
+		return sentence, ok
+	}
+	if _, reason, named := strings.Cut(e.message, ": "); named && reason != "" {
+		return workflowCodeSentences["CONTENT_NOT_APPROVED"] + ": " + escapeControl(reason), true
+	}
+	return sentence, ok
+}
+
 // workflowFailure turns a refused request into the error cfg prints. action is the verb's
 // description ("run workflow", "share workflow"); every controller-supplied string passes
 // through escapeControl.
@@ -305,7 +325,7 @@ func workflowFailure(action string, e workflowAPIError, name string) error {
 	case len(e.fields) > 0:
 		return fmt.Errorf("%s: invalid workflow inputs: %s", action, workflowFieldText(e.fields))
 	}
-	if sentence, ok := workflowCodeSentences[e.code]; ok {
+	if sentence, ok := workflowCodeSentence(e); ok {
 		return fmt.Errorf("%s: %s (%s)", action, sentence, e.code)
 	}
 	detail := escapeControl(e.message)

@@ -360,6 +360,7 @@ var goldenRouteTable = []string{
 	"POST /api/v1/modules/approvals/{address}/approve",
 	"POST /api/v1/modules/approvals/{address}/reject",
 	"POST /api/v1/notifications/email/test",
+	"POST /api/v1/operator-payload/library-run/envelope",
 	"POST /api/v1/operator-payload/sign/begin",
 	"POST /api/v1/operator-payload/sign/finish",
 	"POST /api/v1/osquery/query",

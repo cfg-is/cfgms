@@ -448,3 +448,15 @@ describe('RunDetail — steward too old for a locked library run', () => {
     expect(within(current).queryByTestId('run-job-result-detail')).not.toBeInTheDocument()
   })
 })
+
+describe('RunDetail — steward too old to verify a signed library run', () => {
+  it("shows the controller's run_unsupported sentence on the device's row", async () => {
+    const sentence = "this steward's version cannot verify a person's run of a library script; update the steward"
+    stubApi({
+      status: 'failed',
+      jobs: [makeJob({ status: 'failed', output: '', result_code: 'run_unsupported', result_detail: sentence })],
+    })
+    renderDetail()
+    expect(await screen.findByTestId('run-job-result-detail')).toHaveTextContent(sentence)
+  })
+})

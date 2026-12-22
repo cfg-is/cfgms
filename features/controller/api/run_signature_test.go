@@ -11,11 +11,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 
+	"github.com/gorilla/mux"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -25,6 +27,7 @@ import (
 	"github.com/cfgis/cfgms/pkg/cert"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/operatorpayload"
+	"github.com/cfgis/cfgms/pkg/session"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
 )
@@ -218,16 +221,154 @@ func TestRunSignature_WebAuthnRunNowCarriesTheSignatureAndManifest(t *testing.T)
 	assert.Empty(t, sig.Value)
 }
 
-// A run now without a run signature is unchanged: it starts and records none.
-func TestRunSignature_RunNowWithoutOneIsUnchanged(t *testing.T) {
+// executeWithTap posts req to the execute route of workflow name as p, through the
+// real workflow:execute gate, with a presence token when tap is true, and with req's
+// run signature only (nothing is added).
+func (f *runSigFixture) executeWithTap(t *testing.T, p *Principal, name string, req ExecuteWorkflowRequest, tap bool) *httptest.ResponseRecorder {
+	t.Helper()
+	body, err := json.Marshal(req)
+	require.NoError(t, err)
+	perm := ""
+	if tap {
+		perm = "workflow:execute"
+	}
+	return f.serve(t, p, http.MethodPost, rwExecRoute, "/api/v1/workflows/"+name+"/execute", string(body), perm,
+		f.srv.requirePermission("workflow", "execute"), f.srv.workflowHandler.handleExecuteWorkflow)
+}
+
+// runNowRequest is the run now of version 1.0.0 with zone eu, carrying sig.
+func (f *runSigFixture) runNowRequest(sig *RunSignatureRequest) ExecuteWorkflowRequest {
+	return ExecuteWorkflowRequest{Version: "1.0.0", Inputs: map[string]interface{}{"targets": f.selector, "param_zone": "eu"},
+		RunSignature: sig}
+}
+
+// A person's run now of a library script requires the person's run signature: without
+// one it is refused 400 RUN_SIGNATURE_REQUIRED and nothing starts, whether or not the
+// request carries a presence tap (a tap never stands in for the signature).
+func TestRunSignature_PersonRunNowRequiresOne(t *testing.T) {
+	for name, tap := range map[string]bool{"without a presence tap": false, "with a presence tap": true} {
+		t.Run(name, func(t *testing.T) {
+			f := newRunSigFixture(t)
+			rec := f.executeWithTap(t, f.tech, f.name, f.runNowRequest(nil), tap)
+			require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+			assert.Equal(t, errCodeRunSignatureRequired, rwCode(t, rec))
+			f.assertNothingStarted(t)
+		})
+	}
+}
+
+// The person's run signature is the run's one tap: a run now that carries a valid
+// one and no presence token starts, and the signature reaches the queue.
+func TestRunSignature_IsTheOneTap(t *testing.T) {
 	f := newRunSigFixture(t)
-	exec := f.finished(t, f.runNow(t, f.tech, "1.0.0", "eu", nil))
+	req := f.x509Request(t, f.envelope(f.signedContent(t, "1.0.0", "eu")))
+	exec := f.finished(t, f.executeWithTap(t, f.tech, f.name, f.runNowRequest(req), false))
 	require.Equal(t, workflow.StatusCompleted, exec.GetStatus(), exec.GetError())
-	queued := f.queue.PeekForDevice(f.device)
-	require.Len(t, queued, 1)
-	_, ok := queued[0].PersonRunSignature()
-	assert.False(t, ok)
-	assert.NotContains(t, queued[0].Metadata, script.MetaPersonRunSignature)
+	assert.Equal(t, req.Nonce, f.queuedSignature(t).Nonce)
+}
+
+// The presence tap is lifted only for a person's run now of a library script. Any
+// other workflow's execute still demands it from a person, and carries no signature.
+func TestRunSignature_OrdinaryWorkflowExecuteStillDemandsPresence(t *testing.T) {
+	f := newRunSigFixture(t)
+	f.f.seed(t, "1.0.0")
+	rec := f.executeWithTap(t, f.tech, "publish-wf", ExecuteWorkflowRequest{}, false)
+	require.Equal(t, http.StatusUnauthorized, rec.Code, rec.Body.String())
+	assert.Contains(t, rec.Header().Get("WWW-Authenticate"), `presence="required"`)
+	assert.Contains(t, rec.Body.String(), "presence_required")
+
+	rec = f.executeWithTap(t, f.tech, "publish-wf", ExecuteWorkflowRequest{}, true)
+	assert.NotEqual(t, http.StatusUnauthorized, rec.Code, rec.Body.String())
+	assert.NotContains(t, rec.Body.String(), errCodeRunSignatureRequired)
+}
+
+// A principal that is not a person keeps what it had: an API key runs a library
+// script now with no tap and no signature, and records none; an account-bound
+// principal on a channel that is not a person's (no signature can be required of
+// it) still needs the tap.
+func TestRunSignature_MachineAndOtherChannelsUnchanged(t *testing.T) {
+	t.Run("an API key", func(t *testing.T) {
+		f := newRunSigFixture(t)
+		key, err := f.srv.generateEphemeralKey("rsig-key", []string{"workflow:execute"}, time.Hour, publishTenant)
+		require.NoError(t, err)
+		apiKey := &Principal{ID: key.ID, Name: "rsig-key", Channel: AuthChannelAPIKey, Assurance: session.AssuranceMachine,
+			TenantID: publishTenant, Permissions: []string{"workflow:execute"}}
+		exec := f.finished(t, f.executeWithTap(t, apiKey, f.name, f.runNowRequest(nil), false))
+		require.Equal(t, workflow.StatusCompleted, exec.GetStatus(), exec.GetError())
+		queued := f.queue.PeekForDevice(f.device)
+		require.Len(t, queued, 1)
+		_, signed := queued[0].PersonRunSignature()
+		assert.False(t, signed)
+	})
+	t.Run("an account-bound principal on an automation grant channel", func(t *testing.T) {
+		f := newRunSigFixture(t)
+		p := *f.tech
+		p.Channel = AuthChannelAutomationGrant
+		rec := f.executeWithTap(t, &p, f.name, f.runNowRequest(nil), false)
+		require.Equal(t, http.StatusUnauthorized, rec.Code, rec.Body.String())
+		assert.Contains(t, rec.Header().Get("WWW-Authenticate"), `presence="required"`)
+		f.assertNothingStarted(t)
+	})
+}
+
+// The lifted tap is bound to the route and the policy: a route the requirement does
+// not list, a workflow that is not a script-run workflow and a principal that is not
+// a person keep the tap, and a tenant override that requires presence withdraws it
+// (the run then needs both the tap and the signature).
+func TestSignedRunExemptForRequest(t *testing.T) {
+	req := permissionAssurance["workflow:execute"]
+	person := &Principal{ID: "acct-1", AccountBound: true, Channel: AuthChannelCfgBearer}
+	exempt := func(template, path string, p *Principal, r Requirement) bool {
+		var got bool
+		router := mux.NewRouter()
+		router.HandleFunc(template, func(_ http.ResponseWriter, hr *http.Request) {
+			got = signedRunExemptForRequest(hr, p, r)
+		}).Methods(http.MethodPost)
+		router.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, path, nil))
+		return got
+	}
+	assert.True(t, exempt("/api/v1/workflows/{id}/execute", "/api/v1/workflows/script-run-greet/execute", person, req))
+	assert.False(t, exempt("/api/v1/workflows/{id}/execute", "/api/v1/workflows/patch/execute", person, req), "another workflow")
+	assert.False(t, exempt("/api/v1/workflows/{id}/run", "/api/v1/workflows/script-run-greet/run", person, req), "another route")
+	for name, p := range map[string]*Principal{
+		"an API key":          {ID: "k", Channel: AuthChannelAPIKey},
+		"a relay principal":   {ID: "r", AccountBound: true, Channel: AuthChannelRelay},
+		"no principal at all": nil,
+	} {
+		assert.False(t, exempt("/api/v1/workflows/{id}/execute", "/api/v1/workflows/script-run-greet/execute", p, req), name)
+	}
+	// A principal on a person channel with no account must sign as well (the one
+	// predicate personMustSignRun); it cannot, so the handler refuses its run now
+	// whatever the presence check decided.
+	for name, p := range map[string]*Principal{
+		"an unbound admin certificate":      {ID: "a", Channel: AuthChannelMTLS},
+		"a cfg session with no account":     {ID: "s", Channel: AuthChannelCfgBearer, ImplicitAdmin: true},
+		"a web session with no account set": {ID: "w", Channel: AuthChannelWebCookie},
+	} {
+		assert.True(t, exempt("/api/v1/workflows/{id}/execute", "/api/v1/workflows/script-run-greet/execute", p, req), name)
+		assert.True(t, personMustSignRun(p, "script-run-greet"), name)
+		assert.False(t, isPerson(p), name+" cannot sign")
+	}
+	raised, _ := applyAssuranceOverrides(req, true, []business.AssurancePolicyOverride{
+		{PermissionID: "workflow:execute", RequireUserPresence: true}}, "workflow:execute")
+	assert.False(t, exempt("/api/v1/workflows/{id}/execute", "/api/v1/workflows/script-run-greet/execute", person, raised),
+		"an override that requires presence withdraws it")
+}
+
+// Every signed-run route names a registered route once the workflow routes exist,
+// and a stale one is reported.
+func TestValidateSignedRunRoutes(t *testing.T) {
+	srv := setupTestServer(t)
+	assert.Error(t, srv.validateSignedRunRoutes(), "the workflow routes are not registered yet")
+	srv.SetWorkflowHandler(NewWorkflowHandler(nil, nil, nil, logging.NewNoopLogger()))
+	require.NoError(t, srv.validateSignedRunRoutes())
+
+	saved := permissionAssurance["workflow:execute"]
+	stale := saved
+	stale.SignedRunRoutes = []string{"POST /api/v1/workflows/{id}/run-now"}
+	permissionAssurance["workflow:execute"] = stale
+	t.Cleanup(func() { permissionAssurance["workflow:execute"] = saved })
+	assert.ErrorContains(t, srv.validateSignedRunRoutes(), "POST /api/v1/workflows/{id}/run-now")
 }
 
 // Every refusal is answered before anything starts.
@@ -586,4 +727,390 @@ func TestSetWorkflowHandler_WiresTheRunSignatureVerifier(t *testing.T) {
 	server.SetWorkflowHandler(h)
 	require.NotNil(t, h.runSignatures, "a run now carrying a run signature would be answered 503")
 	assert.Same(t, server, h.runSignatures.(*Server))
+}
+
+// envelopeAs posts body to the library-run envelope route as p, who is given
+// operator-payload:sign, through its real gate.
+func (f *runSigFixture) envelopeAs(t *testing.T, p *Principal, body OperatorPayloadSignBeginRequest) *httptest.ResponseRecorder {
+	t.Helper()
+	b, err := json.Marshal(body)
+	require.NoError(t, err)
+	return f.serve(t, p, http.MethodPost, rwEnvelopeRoute, rwEnvelopeRoute, string(b), "",
+		f.srv.requirePermission("operator-payload", "sign"), f.srv.handleLibraryRunEnvelope)
+}
+
+// signer is the fixture's tech holding operator-payload:sign.
+func (f *runSigFixture) signerPrincipal() *Principal {
+	p := *f.tech
+	p.Permissions = append(append([]string(nil), f.tech.Permissions...), OperatorPayloadSignGrant)
+	return &p
+}
+
+func envelopeOf(t *testing.T, rec *httptest.ResponseRecorder) operatorpayload.Envelope {
+	t.Helper()
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var resp struct {
+		Data OperatorPayloadLibraryRunEnvelopeResponse `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	e := resp.Data.Envelope
+	return operatorpayload.Envelope{Content: e.Content, Shell: e.Shell, Targets: e.Targets, Nonce: e.Nonce,
+		ExpiresAt: e.ExpiresAt, ExecutionContext: e.ExecutionContext}
+}
+
+// The library-run envelope is what a client signs locally with the person's
+// operator certificate, with no WebAuthn ceremony: the content the execute route
+// rebuilds, the targets the selector resolves, a fresh server nonce and an expiry.
+// Signed, it starts the run with no presence tap, once.
+func TestRunSignature_EnvelopeIsSignedLocallyAndRunsOnce(t *testing.T) {
+	f := newRunSigFixture(t)
+	body := OperatorPayloadSignBeginRequest{Selector: f.selector,
+		LibraryRun: &OperatorPayloadSignLibraryRun{ScriptID: rsigScriptID, Version: "1.0.0", Parameters: map[string]string{"zone": "eu"}}}
+	env := envelopeOf(t, f.envelopeAs(t, f.signerPrincipal(), body))
+	assert.Equal(t, operatorpayload.LibraryRunShell, env.Shell)
+	assert.Equal(t, f.signedContent(t, "1.0.0", "eu"), env.Content)
+	assert.Equal(t, f.targets, env.Targets)
+	assert.Len(t, env.Nonce, 2*operatorPayloadSignNonceBytes)
+	assert.True(t, env.ExpiresAt.After(time.Now()))
+	assert.False(t, env.ExpiresAt.After(time.Now().Add(operatorpayload.ActionEnvelopeMaxTTL)))
+	assert.Empty(t, env.ExecutionContext)
+	assert.NotEqual(t, env.Nonce, envelopeOf(t, f.envelopeAs(t, f.signerPrincipal(), body)).Nonce, "every envelope has its own nonce")
+
+	req := f.x509Request(t, env)
+	exec := f.finished(t, f.executeWithTap(t, f.tech, f.name, f.runNowRequest(req), false))
+	require.Equal(t, workflow.StatusCompleted, exec.GetStatus(), exec.GetError())
+	assert.Equal(t, env.Nonce, f.queuedSignature(t).Nonce)
+
+	again := f.executeWithTap(t, f.tech, f.name, f.runNowRequest(req), false)
+	require.Equal(t, http.StatusConflict, again.Code, again.Body.String())
+	assert.Equal(t, errCodeRunSignatureNonceUsed, rwCode(t, again))
+}
+
+func TestRunSignature_EnvelopeRefusals(t *testing.T) {
+	lr := &OperatorPayloadSignLibraryRun{ScriptID: rsigScriptID, Version: "1.0.0", Parameters: map[string]string{"zone": "eu"}}
+	cases := map[string]struct {
+		req    OperatorPayloadSignBeginRequest
+		status int
+		code   string
+	}{
+		"no library run":          {OperatorPayloadSignBeginRequest{Content: []byte("x"), Shell: "bash"}, http.StatusBadRequest, "INVALID_LIBRARY_RUN"},
+		"an empty body":           {OperatorPayloadSignBeginRequest{}, http.StatusBadRequest, "INVALID_LIBRARY_RUN"},
+		"content beside one":      {OperatorPayloadSignBeginRequest{Content: []byte("x"), LibraryRun: lr}, http.StatusBadRequest, "INVALID_LIBRARY_RUN"},
+		"an execution context":    {OperatorPayloadSignBeginRequest{ExecutionContext: "system", LibraryRun: lr}, http.StatusBadRequest, "INVALID_EXECUTION_CONTEXT"},
+		"an undeclared parameter": {OperatorPayloadSignBeginRequest{LibraryRun: &OperatorPayloadSignLibraryRun{ScriptID: rsigScriptID, Version: "1.0.0", Parameters: map[string]string{"other": "x"}}}, http.StatusBadRequest, "INVALID_LIBRARY_RUN"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := newRunSigFixture(t)
+			tc.req.Selector = f.selector
+			rec := f.envelopeAs(t, f.signerPrincipal(), tc.req)
+			require.Equal(t, tc.status, rec.Code, rec.Body.String())
+			assert.Equal(t, tc.code, errCode(t, rec.Body.Bytes()))
+		})
+	}
+	t.Run("a selector that matches nothing", func(t *testing.T) {
+		f := newRunSigFixture(t)
+		rec := f.envelopeAs(t, f.signerPrincipal(), OperatorPayloadSignBeginRequest{Selector: "id:no-such-device", LibraryRun: lr})
+		require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+		assert.Equal(t, "NO_TARGETS_MATCHED", errCode(t, rec.Body.Bytes()))
+	})
+	t.Run("a caller without workflow:execute", func(t *testing.T) {
+		f := newRunSigFixture(t)
+		p := f.signerPrincipal()
+		p.Permissions = []string{OperatorPayloadSignGrant}
+		rec := f.envelopeAs(t, p, OperatorPayloadSignBeginRequest{Selector: f.selector, LibraryRun: lr})
+		require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+		assert.Equal(t, "INSUFFICIENT_PERMISSIONS", errCode(t, rec.Body.Bytes()))
+	})
+	t.Run("a caller without operator-payload:sign", func(t *testing.T) {
+		f := newRunSigFixture(t)
+		rec := f.envelopeAs(t, f.tech, OperatorPayloadSignBeginRequest{Selector: f.selector, LibraryRun: lr})
+		require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+	})
+}
+
+// A parameter the controller fills at dispatch (an admin binding here; a dna_path
+// is the same) is signed by name, not value: the envelope's content lists it and
+// leaves its default out of the signed values, the run records the names with the
+// signature, and the device's entry carries the value the controller resolved. A
+// binding set after the person signed changes the run: the signature no longer
+// verifies and nothing starts.
+func TestRunSignature_ControllerFilledParametersAreSignedByName(t *testing.T) {
+	bind := func(t *testing.T, f *runSigFixture) {
+		require.NoError(t, f.srv.storePrivilegeMetadata(context.Background(), publishTenant, rsigScriptID,
+			&ScriptPrivilegeMetadata{ParamPlatformBindings: map[string]string{"level": "hardware.tier"}}))
+	}
+	controllerContent := func(t *testing.T, f *runSigFixture) []byte {
+		vs, err := f.f.library.GetForTenant(publishTenant, rsigScriptID, "1.0.0")
+		require.NoError(t, err)
+		sum := sha256.Sum256([]byte(vs.Content))
+		content, err := operatorpayload.LibraryRunContent(operatorpayload.LibraryRun{
+			ScriptID: rsigScriptID, ScriptSHA256: hex.EncodeToString(sum[:]), Shell: "bash",
+			Parameters: map[string]string{"zone": "eu"}, ControllerParameters: []string{"level"},
+		})
+		require.NoError(t, err)
+		return content
+	}
+	t.Run("signed by name", func(t *testing.T) {
+		f := newRunSigFixture(t)
+		bind(t, f)
+		env := envelopeOf(t, f.envelopeAs(t, f.signerPrincipal(), OperatorPayloadSignBeginRequest{Selector: f.selector,
+			LibraryRun: &OperatorPayloadSignLibraryRun{ScriptID: rsigScriptID, Version: "1.0.0", Parameters: map[string]string{"zone": "eu"}}}))
+		assert.Equal(t, controllerContent(t, f), env.Content)
+
+		exec := f.finished(t, f.runNow(t, f.tech, "1.0.0", "eu", f.x509Request(t, env)))
+		require.Equal(t, workflow.StatusCompleted, exec.GetStatus(), exec.GetError())
+		sig := f.queuedSignature(t)
+		assert.Equal(t, map[string]string{"zone": "eu"}, sig.Parameters)
+		assert.Equal(t, []string{"level"}, sig.ControllerParameters)
+		assert.True(t, sig.DNABound)
+		queued := f.queue.PeekForDevice(f.device)
+		assert.Equal(t, map[string]string{"zone": "eu", "level": "low"}, queued[0].Parameters,
+			"the device has no hardware.tier: the controller fills the default")
+	})
+	t.Run("a binding set after signing", func(t *testing.T) {
+		f := newRunSigFixture(t)
+		req := f.x509Request(t, f.envelope(f.signedContent(t, "1.0.0", "eu")))
+		bind(t, f)
+		rec := f.runNow(t, f.tech, "1.0.0", "eu", req)
+		require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+		assert.Equal(t, errCodeRunSignatureNotVerified, rwCode(t, rec))
+		f.assertNothingStarted(t)
+	})
+}
+
+// topLevelCode is the code field of a workflow handler answer ({"error", "code"}),
+// "" when there is none.
+func topLevelCode(t *testing.T, rec *httptest.ResponseRecorder) string {
+	t.Helper()
+	var body map[string]interface{}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body), rec.Body.String())
+	code, _ := body["code"].(string)
+	return code
+}
+
+// Every principal on a person channel must sign its run now of a library script,
+// whether or not it is bound to an account. One with no account (a cfg Bearer
+// session's no-account fallback; an mTLS admin certificate bound to no account) has
+// no credential to sign with, so its run now is always refused and nothing starts:
+// without a signature 400 RUN_SIGNATURE_REQUIRED (a tap does not stand in for it),
+// with one 403 RUN_SIGNATURE_NOT_ALLOWED. An unbound admin certificate is refused by
+// the permission gate itself (it holds nothing).
+func TestRunSignature_EveryPersonChannelMustSign(t *testing.T) {
+	bearerNoAccount := func(f *runSigFixture) *Principal {
+		sess := &session.Session{PrincipalID: "cli-no-account", TenantID: publishTenant, Assurance: session.AssuranceStrong}
+		p := bearerSessionPrincipal(sess, nil, f.srv.bearerSessionScope(context.Background(), sess, nil, testRootTenantID))
+		require.False(t, p.AccountBound)
+		require.True(t, f.srv.hasPermission(p, "workflow:execute"), "the no-account fallback is an implicit admin")
+		return p
+	}
+	mtlsBound := func(f *runSigFixture) *Principal {
+		p := *f.tech
+		p.Channel = AuthChannelMTLS
+		return &p
+	}
+	t.Run("a cfg Bearer session with no account, no signature, with a tap", func(t *testing.T) {
+		f := newRunSigFixture(t)
+		rec := f.executeWithTap(t, bearerNoAccount(f), f.name, f.runNowRequest(nil), true)
+		require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+		assert.Equal(t, errCodeRunSignatureRequired, rwCode(t, rec))
+		f.assertNothingStarted(t)
+	})
+	t.Run("a cfg Bearer session with no account, no signature, no tap", func(t *testing.T) {
+		f := newRunSigFixture(t)
+		rec := f.executeWithTap(t, bearerNoAccount(f), f.name, f.runNowRequest(nil), false)
+		require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+		assert.Equal(t, errCodeRunSignatureRequired, rwCode(t, rec))
+		f.assertNothingStarted(t)
+	})
+	t.Run("a cfg Bearer session with no account, with a signature", func(t *testing.T) {
+		f := newRunSigFixture(t)
+		req := f.x509Request(t, f.envelope(f.signedContent(t, "1.0.0", "eu")))
+		rec := f.executeWithTap(t, bearerNoAccount(f), f.name, f.runNowRequest(req), false)
+		require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+		assert.Equal(t, errCodeRunSignatureNotAllowed, rwCode(t, rec))
+		f.assertNothingStarted(t)
+	})
+	t.Run("an mTLS admin certificate bound to no account", func(t *testing.T) {
+		f := newRunSigFixture(t)
+		unbound := &Principal{Channel: AuthChannelMTLS, ID: "unbound-admin", Name: "mtls-admin:unbound-admin",
+			Assurance: session.AssuranceStrong, Permissions: []string{}}
+		rec := f.executeWithTap(t, unbound, f.name, f.runNowRequest(nil), true)
+		require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+		assert.Equal(t, "ADMIN_CERT_UNBOUND", errCode(t, rec.Body.Bytes()))
+		f.assertNothingStarted(t)
+	})
+	t.Run("an mTLS admin certificate bound to an account, no signature", func(t *testing.T) {
+		f := newRunSigFixture(t)
+		rec := f.executeWithTap(t, mtlsBound(f), f.name, f.runNowRequest(nil), true)
+		require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+		assert.Equal(t, errCodeRunSignatureRequired, rwCode(t, rec))
+		f.assertNothingStarted(t)
+	})
+	t.Run("an mTLS admin certificate bound to an account, signed", func(t *testing.T) {
+		f := newRunSigFixture(t)
+		req := f.x509Request(t, f.envelope(f.signedContent(t, "1.0.0", "eu")))
+		exec := f.finished(t, f.executeWithTap(t, mtlsBound(f), f.name, f.runNowRequest(req), false))
+		require.Equal(t, workflow.StatusCompleted, exec.GetStatus(), exec.GetError())
+	})
+}
+
+// A run signature whose signed targets name a device that is not a device of the run
+// tenant (a device of another tenant, or one that does not exist) is refused at the
+// execute with 400 INVALID_RUN_SIGNATURE, even though the proof verifies and every
+// device the run targets is signed; nothing starts and the nonce is not claimed.
+func TestRunSignature_SignedTargetsOutsideTheRunTenantAreRefused(t *testing.T) {
+	for name, extra := range map[string]string{"a device of another tenant": rwOtherDev, "an unknown device": "no-such-device"} {
+		t.Run(name, func(t *testing.T) {
+			f := newRunSigFixture(t)
+			f.targets = []string{f.device, extra}
+			req := f.x509Request(t, f.envelope(f.signedContent(t, "1.0.0", "eu")))
+			rec := f.runNow(t, f.tech, "1.0.0", "eu", req)
+			require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+			assert.Equal(t, errCodeInvalidRunSignature, rwCode(t, rec))
+			f.assertNothingStarted(t)
+			_, err := f.cs.GetConfig(context.Background(), runSignatureNonceKey(req.Nonce))
+			assert.ErrorIs(t, err, cfgconfig.ErrConfigNotFound, "the refused signature's nonce is not claimed")
+		})
+	}
+}
+
+// envelopeAsIn is envelopeAs with query ("?...") on the path.
+func (f *runSigFixture) envelopeAsIn(t *testing.T, p *Principal, query string, body OperatorPayloadSignBeginRequest) *httptest.ResponseRecorder {
+	t.Helper()
+	b, err := json.Marshal(body)
+	require.NoError(t, err)
+	return f.serve(t, p, http.MethodPost, rwEnvelopeRoute, rwEnvelopeRoute+query, string(b), "",
+		f.srv.requirePermission("operator-payload", "sign"), f.srv.handleLibraryRunEnvelope)
+}
+
+// The envelope's targets are the run tenant's devices only, the devices the run's
+// step selects: a person of the parent tenant who runs in a child tenant
+// (?tenant=) with the selector all signs only the child's devices, on the envelope
+// route and on sign begin.
+func TestRunSignature_EnvelopeTargetsAreTheRunTenantsDevices(t *testing.T) {
+	lr := &OperatorPayloadSignLibraryRun{ScriptID: rsigScriptID, Version: "1.0.0", Parameters: map[string]string{"zone": "eu"}}
+	t.Run("envelope route", func(t *testing.T) {
+		f := newRunSigFixture(t)
+		env := envelopeOf(t, f.envelopeAsIn(t, f.signerPrincipal(), "?tenant="+rwChildTenant,
+			OperatorPayloadSignBeginRequest{Selector: "all", LibraryRun: lr}))
+		assert.Equal(t, []string{rwChildDev}, env.Targets)
+	})
+	t.Run("sign begin", func(t *testing.T) {
+		f := newRunSigFixture(t)
+		b, err := json.Marshal(OperatorPayloadSignBeginRequest{Selector: "all", LibraryRun: lr})
+		require.NoError(t, err)
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/operator-payload/sign/begin?tenant="+rwChildTenant, bytes.NewReader(b))
+		req = withPrincipal(req, f.tech)
+		req = req.WithContext(context.WithValue(req.Context(), webSessionIDContextKey, "sess-run-sig-child"))
+		rec := httptest.NewRecorder()
+		f.srv.handleOperatorPayloadSignBegin(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var resp struct {
+			Data OperatorPayloadSignBeginResponse `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		assert.Equal(t, []string{rwChildDev}, resp.Data.Envelope.Targets)
+	})
+}
+
+// The library-run envelope route's remaining refusals: a body that is not JSON, a
+// selector over the run tenant's bound, a selector naming a device of another
+// tenant or naming another tenant, and admin DNA bindings that cannot be read (503
+// BINDINGS_UNAVAILABLE).
+func TestRunSignature_EnvelopeRefusalsMore(t *testing.T) {
+	lr := &OperatorPayloadSignLibraryRun{ScriptID: rsigScriptID, Version: "1.0.0", Parameters: map[string]string{"zone": "eu"}}
+	t.Run("a body that is not JSON", func(t *testing.T) {
+		f := newRunSigFixture(t)
+		rec := f.serve(t, f.signerPrincipal(), http.MethodPost, rwEnvelopeRoute, rwEnvelopeRoute, "{not json", "",
+			f.srv.requirePermission("operator-payload", "sign"), f.srv.handleLibraryRunEnvelope)
+		require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+		assert.Equal(t, "INVALID_JSON", errCode(t, rec.Body.Bytes()))
+	})
+	t.Run("more targets than the run tenant allows", func(t *testing.T) {
+		f := newRunSigFixture(t)
+		blast := newTestBlastRadiusPolicyStore()
+		require.NoError(t, blast.SetPolicy(context.Background(), &business.BlastRadiusPolicy{TenantID: publishTenant, MaxTargets: ptrInt(1)}))
+		f.srv.SetBlastRadiusPolicyStore(blast)
+		rec := f.envelopeAs(t, f.signerPrincipal(), OperatorPayloadSignBeginRequest{Selector: "all", LibraryRun: lr})
+		require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+		assert.Equal(t, "BLAST_RADIUS_EXCEEDED", errCode(t, rec.Body.Bytes()))
+	})
+	for name, tc := range map[string]struct{ selector, code string }{
+		"a device of another tenant": {"id:" + rwOtherDev, "NO_TARGETS_MATCHED"},
+		"another tenant":             {"tenant-b/all", "INVALID_SELECTOR"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newRunSigFixture(t)
+			rec := f.envelopeAs(t, f.signerPrincipal(), OperatorPayloadSignBeginRequest{Selector: tc.selector, LibraryRun: lr})
+			require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+			assert.Equal(t, tc.code, errCode(t, rec.Body.Bytes()))
+		})
+	}
+	t.Run("bindings that cannot be read", func(t *testing.T) {
+		f := newRunSigFixture(t)
+		damageBindings(t, f)
+		rec := f.envelopeAs(t, f.signerPrincipal(), OperatorPayloadSignBeginRequest{Selector: f.selector, LibraryRun: lr})
+		require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+		assert.Equal(t, errCodeBindingsUnavailable, errCode(t, rec.Body.Bytes()))
+	})
+}
+
+// damageBindings stores, for the fixture's script in the run tenant, admin parameter
+// bindings that cannot be decoded.
+func damageBindings(t *testing.T, f *runSigFixture) {
+	t.Helper()
+	data := []byte("{not json")
+	require.NoError(t, f.srv.privilegeStore.StoreConfig(context.Background(), &cfgconfig.ConfigEntry{
+		Key:  &cfgconfig.ConfigKey{TenantID: publishTenant, Namespace: privilegeNamespace, Name: rsigScriptID},
+		Data: data, Format: cfgconfig.ConfigFormatJSON, Checksum: fmt.Sprintf("%x", sha256.Sum256(data)),
+		UpdatedAt: time.Now().UTC(), UpdatedBy: "test", Source: "test",
+	}))
+	_, err := f.srv.ScriptParamBindings(context.Background(), publishTenant, rsigScriptID)
+	require.Error(t, err, "the bindings cannot be read")
+}
+
+// Every 503 of the execute route's run signature admission carries a code: the
+// bindings that cannot be read (BINDINGS_UNAVAILABLE), no verifier and a nonce claim
+// that cannot be decided (SERVICE_UNAVAILABLE). Nothing starts.
+func TestRunSignature_UnavailableAnswersCarryACode(t *testing.T) {
+	t.Run("bindings that cannot be read", func(t *testing.T) {
+		f := newRunSigFixture(t)
+		req := f.x509Request(t, f.envelope(f.signedContent(t, "1.0.0", "eu")))
+		damageBindings(t, f)
+		rec := f.runNow(t, f.tech, "1.0.0", "eu", req)
+		require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+		assert.Equal(t, errCodeBindingsUnavailable, topLevelCode(t, rec))
+		f.assertNothingStarted(t)
+	})
+	t.Run("no verifier", func(t *testing.T) {
+		f := newRunSigFixture(t)
+		f.srv.workflowHandler.runSignatures = nil
+		rec := f.runNow(t, f.tech, "1.0.0", "eu", f.x509Request(t, f.envelope(f.signedContent(t, "1.0.0", "eu"))))
+		require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+		assert.Equal(t, errCodeServiceUnavailable, topLevelCode(t, rec))
+	})
+	t.Run("a nonce claim that cannot be decided", func(t *testing.T) {
+		f := newRunSigFixture(t)
+		f.srv.workflowHandler.configStore = noAtomicConfigStore{f.cs}
+		rec := f.runNow(t, f.tech, "1.0.0", "eu", f.x509Request(t, f.envelope(f.signedContent(t, "1.0.0", "eu"))))
+		require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+		assert.Equal(t, errCodeServiceUnavailable, topLevelCode(t, rec))
+	})
+}
+
+// A library_run is held to the checks the execute route's gate applies for
+// workflow:execute, not only to holding the permission: a caller below the
+// permission's assurance floor is challenged to step up, as the execute would
+// challenge it, and gets no envelope.
+func TestRunSignature_LibraryRunNeedsTheExecuteAssurance(t *testing.T) {
+	f := newRunSigFixture(t)
+	weak := *f.tech
+	weak.Assurance = session.AssuranceBasic
+	b, err := json.Marshal(OperatorPayloadSignBeginRequest{Selector: f.selector,
+		LibraryRun: &OperatorPayloadSignLibraryRun{ScriptID: rsigScriptID, Version: "1.0.0", Parameters: map[string]string{"zone": "eu"}}})
+	require.NoError(t, err)
+	rec := doSignBegin(t, f.srv, &weak, "sess-run-sig-weak", bytes.NewReader(b))
+	require.Equal(t, http.StatusUnauthorized, rec.Code, rec.Body.String())
+	assert.Contains(t, rec.Body.String(), "step_up_required")
 }

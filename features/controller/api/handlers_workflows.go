@@ -1024,10 +1024,13 @@ type ExecuteWorkflowRequest struct {
 	// (409 CONTENT_HASH_MISMATCH) unless the version the request resolves has exactly that
 	// content, so a client never runs content other than what it showed.
 	ContentHash string `json:"content_hash,omitempty"`
-	// RunSignature, optional, is the caller's signature over this run now of a
-	// library script (script-run-<id> only, Epic #6900): what a locked steward needs
-	// to run it. The run is refused, with nothing started, unless it verifies as the
-	// caller's signature over exactly the run this request starts (admitRunSignature).
+	// RunSignature is the caller's signature over this run now of a library script
+	// (script-run-<id> only, Epic #6900), which every steward the run reaches
+	// verifies before the script starts. A person's run now of a library script
+	// requires it (requireRunSignature: it is that run's per-action proof, in place
+	// of a presence tap); an API key's carries none. The run is refused, with
+	// nothing started, unless it verifies as the caller's signature over exactly the
+	// run this request starts (admitRunSignature).
 	RunSignature *RunSignatureRequest `json:"run_signature,omitempty"`
 }
 
@@ -1080,7 +1083,7 @@ func (h *WorkflowHandler) handleExecuteWorkflow(w http.ResponseWriter, r *http.R
 	if !ok {
 		return
 	}
-	if req.RunSignature != nil && !h.admitRunSignature(w, r, principal, &run, &req) {
+	if !h.admitPersonRunSignature(w, r, principal, name, &run, &req) {
 		return
 	}
 	h.startManualRun(w, r, principal, run, req.suppliedValues())
@@ -1627,9 +1630,16 @@ func (h *WorkflowHandler) sendJSON(w http.ResponseWriter, status int, data inter
 	}
 }
 
-// sendError writes a JSON error response.
+// sendError writes a JSON error response. A 503 (the request cannot be decided now)
+// carries the code SERVICE_UNAVAILABLE, as the permission gate's own 503 does.
 func (h *WorkflowHandler) sendError(w http.ResponseWriter, status int, message string) {
-	h.sendJSON(w, status, map[string]interface{}{
-		"error": message,
-	})
+	body := map[string]interface{}{"error": message}
+	if status == http.StatusServiceUnavailable {
+		body["code"] = errCodeServiceUnavailable
+	}
+	h.sendJSON(w, status, body)
 }
+
+// errCodeServiceUnavailable is the code of a 503 answer: the request cannot be
+// decided now (a store, the tenant tree or a verifier could not be read).
+const errCodeServiceUnavailable = "SERVICE_UNAVAILABLE"

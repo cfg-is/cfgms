@@ -1924,6 +1924,9 @@ func (s *Server) SetWorkflowHandler(h *WorkflowHandler) {
 	}); err != nil {
 		panic(fmt.Sprintf("SetWorkflowHandler: %v", err))
 	}
+	if err := s.validateSignedRunRoutes(); err != nil {
+		panic(fmt.Sprintf("SetWorkflowHandler: %v", err))
+	}
 	s.logger.Info("Workflow and trigger API routes registered")
 }
 
