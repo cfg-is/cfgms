@@ -1428,6 +1428,13 @@ paths:
         steward's refusal code (unauthenticated, wrong_steward, stale_timestamp,
         params_too_large or invalid_command); only the controller assigns
         rejected, nothing ran and the execution is not sent again. A library
+        script job for a locked-down steward whose version cannot run a library
+        script while locked ends failed with result_code locked_run_unsupported,
+        which only the controller assigns, and result_detail "this steward's
+        version cannot run a library script while it is locked down; update the
+        steward"; nothing was sent and the execution is not sent again. The
+        retry of an idempotent run that the steward cannot run while locked ends
+        failed without that code, because an earlier attempt ran. A library
         script job whose pinned version
         the controller can never deliver ends failed with result_code
         not_delivered, which only the controller assigns; nothing was sent to the

@@ -1287,10 +1287,12 @@ request queues nothing. A queued action that is not delivered within 2 minutes e
 /api/v1/runs/{run_id}/jobs` returns each job's `status` and, for an action, `result_code`:
 `ok`, `self_protect`, `process_changed`, `unsupported`, `not_found`, `permission_denied`,
 `failed`, `expired` or `no_result`. A script job carries a `result_code` only when the
-controller ended it: `rejected`, `not_delivered`, `refused` or `deduplicated`. `result_detail`
+controller ended it: `rejected`, `not_delivered`, `refused`, `locked_run_unsupported` or
+`deduplicated`. `result_detail`
 carries the controller's text for an outcome it assigned itself: `expired, not run`, `sent, no
 result reported`, `refused: locked down`, `steward too old: it does not support this action`,
-`not run: the same script run was already queued for this device`, or
+`not run: the same script run was already queued for this device`, `this steward's version cannot
+run a library script while it is locked down; update the steward`, or
 `rejected by steward: <reason>`, which names the steward's refusal code. The steward's raw error
 text is never returned. A `self_protect` refusal is visible only as the job `result_code`;
 there is no synchronous 409.
@@ -1302,6 +1304,13 @@ A script job whose `execute_script` the steward refused on receipt (for example 
 (`unauthenticated`, `wrong_steward`, `stale_timestamp`, `params_too_large` or
 `invalid_command`). Only the controller assigns `rejected`; nothing ran on the device, and the
 execution is not sent again. Run the command again once the cause is fixed.
+
+A library script job for a locked-down steward whose version cannot run a library script while
+locked ends `failed` with `result_code` `locked_run_unsupported`, exit code 1, and that text as
+`result_detail` and `stderr`. Only the controller assigns `locked_run_unsupported`; a steward cannot
+report it. Nothing was sent to the device and the execution is not sent again: update the steward,
+then run the script again. The retry of an idempotent run that the steward cannot run while locked
+ends `failed` without that code, because an earlier attempt ran.
 
 A library script job whose pinned version the controller can never deliver (it is missing, changed or
 damaged, or a permission list its relay scope is read from is damaged) ends `failed` with `result_code`
