@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cfgis/cfgms/features/controller/health"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
@@ -1202,4 +1203,93 @@ func TestClusterDrain_NoURLFlag_PrintsNewState(t *testing.T) {
 
 	assert.Equal(t, []triggerRequest{{method: http.MethodPost, path: "/api/v1/cluster/nodes/node-1/drain"}}, srv.requests())
 	assert.Contains(t, out, "Node node-1 is now draining.")
+}
+
+// newSystemFDServer serves GET /api/v1/health/metrics with a system section
+// encoded from the controller's own health.SystemMetrics type, so the wire
+// shape the command decodes is the one the controller sends.
+func newSystemFDServer(t *testing.T, system health.SystemMetrics) *httptest.Server {
+	t.Helper()
+	now := time.Now().UTC()
+	system.CollectedAt = now
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/health/metrics" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(health.ControllerMetrics{Timestamp: now, System: &system})
+	}))
+}
+
+// runControllerMetricsAgainst runs `cfg controller metrics` against server in
+// the given output format and returns what it printed.
+func runControllerMetricsAgainst(t *testing.T, server *httptest.Server, format string) string {
+	t.Helper()
+	origURL := healthURL
+	origFormat := healthFormat
+	origInsecure := controllerTLSInsecure
+	t.Cleanup(func() {
+		healthURL = origURL
+		healthFormat = origFormat
+		controllerTLSInsecure = origInsecure
+	})
+	healthURL = server.URL
+	healthFormat = format
+	controllerTLSInsecure = true
+
+	return captureStdout(t, func() {
+		require.NoError(t, runControllerMetrics(controllerMetricsCmd, nil))
+	})
+}
+
+func TestRunControllerMetrics_FileDescriptorsUnavailableText(t *testing.T) {
+	server := newSystemFDServer(t, health.SystemMetrics{GoroutineCount: 42, OpenFileDescriptorsUnavailable: true})
+	defer server.Close()
+
+	output := runControllerMetricsAgainst(t, server, "text")
+
+	assert.Contains(t, output, "Open File Descriptors:  unavailable")
+	assert.NotContains(t, output, "Open File Descriptors:  0")
+	assert.Contains(t, output, "Goroutines:             42")
+}
+
+func TestRunControllerMetrics_FileDescriptorsAvailableText(t *testing.T) {
+	server := newSystemFDServer(t, health.SystemMetrics{OpenFileDescriptors: 37})
+	defer server.Close()
+
+	output := runControllerMetricsAgainst(t, server, "text")
+
+	assert.Contains(t, output, "Open File Descriptors:  37\n")
+	assert.NotContains(t, output, "unavailable")
+}
+
+func TestRunControllerMetrics_FileDescriptorsUnavailableJSON(t *testing.T) {
+	server := newSystemFDServer(t, health.SystemMetrics{OpenFileDescriptorsUnavailable: true})
+	defer server.Close()
+
+	output := runControllerMetricsAgainst(t, server, "json")
+
+	var decoded struct {
+		System map[string]json.RawMessage `json:"system"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(output), &decoded))
+	require.NotNil(t, decoded.System)
+	assert.JSONEq(t, "true", string(decoded.System["open_file_descriptors_unavailable"]))
+}
+
+func TestRunControllerMetrics_FileDescriptorsAvailableJSONOmitsFlag(t *testing.T) {
+	server := newSystemFDServer(t, health.SystemMetrics{OpenFileDescriptors: 37})
+	defer server.Close()
+
+	output := runControllerMetricsAgainst(t, server, "json")
+
+	var decoded struct {
+		System map[string]json.RawMessage `json:"system"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(output), &decoded))
+	require.NotNil(t, decoded.System)
+	assert.JSONEq(t, "37", string(decoded.System["open_file_descriptors"]))
+	_, present := decoded.System["open_file_descriptors_unavailable"]
+	assert.False(t, present, "an available count carries no unavailable flag")
 }

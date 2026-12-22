@@ -377,7 +377,7 @@ func TestDispatcherPublicBetaContractPreservesBothSignatureLayers(t *testing.T) 
 		},
 	}
 	prepared := &script.PreparedExecution{ScriptContent: "hostname"}
-	require.NoError(t, dispatcher.sendCommand(context.Background(), "steward-1", execution, prepared))
+	require.NoError(t, dispatcher.sendScriptCommand(context.Background(), "steward-1", execution, prepared, false))
 
 	require.Len(t, controlPlane.sent, 1)
 	sent := controlPlane.sent[0]
@@ -407,7 +407,7 @@ func TestDispatcherSignedAdhocForwardsWebAuthnSet(t *testing.T) {
 		"expires_at":                  "2026-10-21T10:00:00Z",
 	}
 	execution := &script.QueuedExecution{ExecutionID: "exec-webauthn", Shell: script.ShellBash, Metadata: full}
-	require.NoError(t, dispatcher.sendCommand(context.Background(), "steward-1", execution, &script.PreparedExecution{ScriptContent: "hostname"}))
+	require.NoError(t, dispatcher.sendScriptCommand(context.Background(), "steward-1", execution, &script.PreparedExecution{ScriptContent: "hostname"}, false))
 	require.Len(t, controlPlane.sent, 1)
 	for key, want := range full {
 		assert.Equal(t, want, controlPlane.sent[0].Command.Params[key], key)
@@ -421,7 +421,7 @@ func TestDispatcherSignedAdhocForwardsWebAuthnSet(t *testing.T) {
 			}
 		}
 		exec := &script.QueuedExecution{ExecutionID: "exec-partial", Shell: script.ShellBash, Metadata: partial}
-		err := dispatcher.sendCommand(context.Background(), "steward-1", exec, &script.PreparedExecution{ScriptContent: "hostname"})
+		err := dispatcher.sendScriptCommand(context.Background(), "steward-1", exec, &script.PreparedExecution{ScriptContent: "hostname"}, false)
 		require.Error(t, err, "set missing %s must be refused", missing)
 	}
 	assert.Len(t, controlPlane.sent, 1, "partial sets must not be sent")
@@ -1633,7 +1633,7 @@ func (g *testGrantManager) createdGrants() []grantRecord {
 }
 
 // minimalPrepared returns a PreparedExecution with empty content suitable for
-// sendCommand unit tests. Size and shell are valid; script content is a one-byte
+// sendScriptCommand unit tests. Size and shell are valid; script content is a one-byte
 // no-op so the content-size guard does not fire.
 func minimalPrepared() *script.PreparedExecution {
 	return &script.PreparedExecution{
@@ -1652,7 +1652,7 @@ func scopedPrepared(scope ...string) *script.PreparedExecution {
 }
 
 // newHardenDispatcher creates a Dispatcher wired to a real (non-nil) grant manager
-// so the tenant_id validation path in sendCommand is exercised.
+// so the tenant_id validation path in sendScriptCommand is exercised.
 func newHardenDispatcher(t *testing.T, gm GrantManager) *Dispatcher {
 	t.Helper()
 	cp := &testControlPlane{}
@@ -1670,7 +1670,7 @@ func newHardenDispatcher(t *testing.T, gm GrantManager) *Dispatcher {
 
 // TestDispatcher_Harden_MissingTenantID_FailsClosed verifies Issue #2781's
 // dispatcher hardening: when a script's Metadata has required_api_scope set but
-// tenant_id is absent, sendCommand must return an explicit error rather than
+// tenant_id is absent, sendScriptCommand must return an explicit error rather than
 // silently calling CreateGrant with tenantID="".
 func TestDispatcher_Harden_MissingTenantID_FailsClosed(t *testing.T) {
 	gm := &testGrantManager{}
@@ -1688,8 +1688,8 @@ func TestDispatcher_Harden_MissingTenantID_FailsClosed(t *testing.T) {
 		},
 	}
 
-	err := d.sendCommand(context.Background(), "device-1", exec, scopedPrepared("steward:read-scripts"))
-	require.Error(t, err, "sendCommand must fail when tenant_id is missing from script metadata")
+	err := d.sendScriptCommand(context.Background(), "device-1", exec, scopedPrepared("steward:read-scripts"), false)
+	require.Error(t, err, "sendScriptCommand must fail when tenant_id is missing from script metadata")
 	assert.Contains(t, err.Error(), "missing or invalid tenant_id")
 	assert.Empty(t, gm.createdGrants(), "CreateGrant must not be called when tenant_id is missing")
 }
@@ -1713,15 +1713,15 @@ func TestDispatcher_Harden_WrongTypeTenantID_FailsClosed(t *testing.T) {
 		},
 	}
 
-	err := d.sendCommand(context.Background(), "device-1", exec, scopedPrepared("steward:read-scripts"))
-	require.Error(t, err, "sendCommand must fail when tenant_id has wrong type")
+	err := d.sendScriptCommand(context.Background(), "device-1", exec, scopedPrepared("steward:read-scripts"), false)
+	require.Error(t, err, "sendScriptCommand must fail when tenant_id has wrong type")
 	assert.Contains(t, err.Error(), "missing or invalid tenant_id")
 	assert.Empty(t, gm.createdGrants(), "CreateGrant must not be called for wrong-typed tenant_id")
 }
 
 // TestDispatcher_Harden_ValidTenantID_CreatesGrant verifies the positive path:
 // when tenant_id is a valid non-empty string, CreateGrant is called with exactly
-// that tenantID, and sendCommand succeeds.
+// that tenantID, and sendScriptCommand succeeds.
 func TestDispatcher_Harden_ValidTenantID_CreatesGrant(t *testing.T) {
 	gm := &testGrantManager{}
 	d := newHardenDispatcher(t, gm)
@@ -1738,13 +1738,13 @@ func TestDispatcher_Harden_ValidTenantID_CreatesGrant(t *testing.T) {
 		},
 	}
 
-	// sendCommand sends only the device's dispatched entry.
+	// sendScriptCommand sends only the device's dispatched entry.
 	require.NoError(t, d.queue.QueueStepExecution(script.NewStepCapability(), "device-1", exec))
 	_, err := d.queue.DequeueForDevice("device-1")
 	require.NoError(t, err)
 
-	err = d.sendCommand(context.Background(), "device-1", exec, scopedPrepared("steward:read-scripts"))
-	require.NoError(t, err, "sendCommand must succeed with a valid tenant_id")
+	err = d.sendScriptCommand(context.Background(), "device-1", exec, scopedPrepared("steward:read-scripts"), false)
+	require.NoError(t, err, "sendScriptCommand must succeed with a valid tenant_id")
 	grants := gm.createdGrants()
 	require.Len(t, grants, 1)
 	assert.Equal(t, "root/tenant-a", grants[0].tenantID)
@@ -1843,7 +1843,7 @@ func TestDispatcherStampsFencingTerm(t *testing.T) {
 
 	execution := &script.QueuedExecution{ExecutionID: "exec-term", Shell: script.ShellBash}
 	prepared := &script.PreparedExecution{ScriptContent: "hostname"}
-	require.NoError(t, dispatcher.sendCommand(context.Background(), "steward-1", execution, prepared))
+	require.NoError(t, dispatcher.sendScriptCommand(context.Background(), "steward-1", execution, prepared, false))
 
 	require.Len(t, controlPlane.sent, 1)
 	assert.Equal(t, term, controlPlane.sent[0].Command.Term, "execute_script must carry the fencing term")
@@ -1857,7 +1857,7 @@ func TestDispatcherWithoutTermSourceSendsZero(t *testing.T) {
 
 	execution := &script.QueuedExecution{ExecutionID: "exec-noterm", Shell: script.ShellBash}
 	prepared := &script.PreparedExecution{ScriptContent: "hostname"}
-	require.NoError(t, dispatcher.sendCommand(context.Background(), "steward-1", execution, prepared))
+	require.NoError(t, dispatcher.sendScriptCommand(context.Background(), "steward-1", execution, prepared, false))
 
 	require.Len(t, controlPlane.sent, 1)
 	assert.Zero(t, controlPlane.sent[0].Command.Term)
@@ -2483,7 +2483,7 @@ func TestDispatcher_SignsEveryCommandOverV2(t *testing.T) {
 	prepared := &script.PreparedExecution{ScriptContent: "hostname"}
 	for _, steward := range []string{"steward-a", "steward-b"} {
 		exec := &script.QueuedExecution{ExecutionID: "exec-" + steward, Shell: script.ShellBash}
-		require.NoError(t, d.sendCommand(context.Background(), steward, exec, prepared))
+		require.NoError(t, d.sendScriptCommand(context.Background(), steward, exec, prepared, false))
 	}
 
 	require.Len(t, controlPlane.sent, 2)
@@ -2605,7 +2605,7 @@ func TestDispatcherLibraryRunForwardsIdentityAndSignature(t *testing.T) {
 		SignatureValue:     "stored-signature",
 		SignaturePublicKey: "stored-public-key",
 	}
-	require.NoError(t, dispatcher.sendCommand(context.Background(), "steward-1", execution, prepared))
+	require.NoError(t, dispatcher.sendScriptCommand(context.Background(), "steward-1", execution, prepared, false))
 
 	require.Len(t, controlPlane.sent, 1)
 	params := controlPlane.sent[0].Command.Params
@@ -2695,7 +2695,7 @@ func TestDispatcher_SignsPerStewardConnectionVersion(t *testing.T) {
 	prepared := &script.PreparedExecution{ScriptContent: "hostname"}
 	for _, steward := range []string{"steward-floor", "steward-current"} {
 		exec := &script.QueuedExecution{ExecutionID: "exec-" + steward, Shell: script.ShellBash}
-		require.NoError(t, d.sendCommand(context.Background(), steward, exec, prepared))
+		require.NoError(t, d.sendScriptCommand(context.Background(), steward, exec, prepared, false))
 	}
 
 	require.Len(t, controlPlane.sent, 2)

@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"os"
 	"runtime"
 	"slices"
 	"sync"
@@ -362,9 +363,10 @@ type DefaultSystemCollector struct {
 
 // NewDefaultSystemCollector creates a new system metrics collector
 func NewDefaultSystemCollector() (*DefaultSystemCollector, error) {
-	proc, err := process.NewProcess(int32(runtime.GOMAXPROCS(0))) // #nosec G115 -- CPU count will never exceed int32 max (2 billion)
+	// The handle is the controller's own process. Without one the descriptor
+	// count is reported as unavailable on every collection.
+	proc, err := process.NewProcess(int32(os.Getpid())) // #nosec G115 -- process IDs fit in int32 on every supported platform
 	if err != nil {
-		// Fall back to self process
 		proc = nil
 	}
 
@@ -417,14 +419,10 @@ func (c *DefaultSystemCollector) CollectMetrics(ctx context.Context) error {
 	var memStats runtime.MemStats
 	runtime.ReadMemStats(&memStats)
 
-	// File descriptor count (Unix-like systems)
-	var openFDs int64
-	if c.process != nil {
-		fds, err := c.process.NumFDs()
-		if err == nil {
-			openFDs = int64(fds)
-		}
-	}
+	// File descriptor count of the controller process. gopsutil does not
+	// implement it on Windows; an unreadable count is marked unavailable
+	// rather than reported as 0.
+	openFDs, openFDsUnavailable := c.openFileDescriptors()
 
 	// Build metrics
 	metrics := &SystemMetrics{
@@ -437,6 +435,8 @@ func (c *DefaultSystemCollector) CollectMetrics(ctx context.Context) error {
 		GoroutineCount:      int64(runtime.NumGoroutine()),
 		OpenFileDescriptors: openFDs,
 		CollectedAt:         timestamp,
+
+		OpenFileDescriptorsUnavailable: openFDsUnavailable,
 	}
 
 	c.mu.Lock()
@@ -455,6 +455,19 @@ func hostMemory(vmem *mem.VirtualMemoryStat) (usedBytes int64, percent float64, 
 		return 0, 0, false
 	}
 	return int64(vmem.Used), vmem.UsedPercent, true // #nosec G115 -- Memory size cannot exceed int64 max (8 exabytes)
+}
+
+// openFileDescriptors returns the controller process's open descriptor count,
+// or 0 and true when there is no process handle or the count cannot be read.
+func (c *DefaultSystemCollector) openFileDescriptors() (int64, bool) {
+	if c.process == nil {
+		return 0, true
+	}
+	fds, err := c.process.NumFDs()
+	if err != nil {
+		return 0, true
+	}
+	return int64(fds), false
 }
 
 func firstCPUPercent(samples []float64) (float64, error) {

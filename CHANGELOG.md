@@ -107,14 +107,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   live one.
 - Every workflow trigger has an owner and one pinned, published workflow version, and every fire
   (schedule, webhook, SIEM event, run now) passes one fire-time check before a run starts: the
-  trigger is active, owned and pinned, the owner's account exists and is enabled, the owner still
-  holds `workflow:execute` in the trigger's tenant, and the pinned version exists and its
-  publication verifies. The check reads the trigger and the owner's account fresh from the store,
+  trigger is active, owned and pinned, the owner's account exists (or the owner was deleted without
+  having been root-bound), and the pinned version exists and its publication verifies. A change to
+  the owner's access (disabled, a permission or role removed) does not stop the trigger; a
+  revocation of what the owner set up does. The check reads the trigger and the owner's account fresh from the store,
   and an owner account in the root tenant needs a tenant crossing for any other tenant. The pin is
   the content (`workflow_hash`): a pinned version overwritten in place and published again does not
   run until it is pinned again. The run executes the pinned version on the owner's authority. A
-  disabled owner stops the trigger at once, a deleted owner after five minutes of being missing
-  (each fire in between is refused); each fire is shown as `last_fire` (`started`,
+  deleted owner who cannot be shown not to have been root-bound stops a trigger outside the root
+  tenant after five minutes of being missing (each fire in between is refused); each fire is shown as `last_fire` (`started`,
   `refused` or `failed`), a stop as `stopped`, and audited as `trigger.fire`.
   `POST /api/v1/triggers/{id}/claim` takes a trigger over (it requires `workflow_version` and makes a
   trigger the check stopped active again), and

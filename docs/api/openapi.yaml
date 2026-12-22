@@ -537,6 +537,78 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
 
+  /operator-payload/sign/begin:
+    post:
+      summary: Begin a passkey signature over an operator envelope
+      description: >-
+        Resolves the selector into the envelope's frozen targets, sets a single-use
+        nonce and an expiry 5 minutes ahead, and returns the WebAuthn assertion options
+        whose challenge is operatorpayload.ChallengeHash of the envelope; POST
+        /operator-payload/sign/finish returns the assertion. Requires
+        operator-payload:sign, a web session and a registered passkey. For an inline
+        payload send content and shell (the shell library-script-run is reserved: 400
+        RESERVED_SHELL). For a person's run now of a library script send library_run
+        instead, with no content or shell: the script version resolves exactly as POST
+        /workflows/script-run-<id>/execute resolves it (same tenant and origin query
+        parameters, same refusals), the server builds the content
+        (operatorpayload.LibraryRunContent) and the shell library-script-run, and the
+        caller needs workflow:execute. Send the result as the execute's run_signature.
+      operationId: beginOperatorPayloadSign
+      tags:
+        - Steward Actions
+      parameters:
+        - $ref: '#/components/parameters/workflowTargetTenant'
+        - $ref: '#/components/parameters/workflowOrigin'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [selector]
+              properties:
+                selector:
+                  type: string
+                content:
+                  type: string
+                  format: byte
+                shell:
+                  type: string
+                execution_context:
+                  type: string
+                  description: system, logged_in_user or empty; must be empty with library_run
+                library_run:
+                  type: object
+                  required: [script_id]
+                  properties:
+                    script_id: {type: string}
+                    version: {type: string, description: The exact script version}
+                    parameters:
+                      type: object
+                      description: Values of parameters the version declares, literal strings only
+                      additionalProperties: {type: string}
+      responses:
+        '200':
+          description: The assertion options, the envelope and its hex challenge hash (envelope_hash)
+        '400':
+          description: >-
+            INVALID_JSON, MISSING_CONTENT, MISSING_SHELL, RESERVED_SHELL,
+            INVALID_EXECUTION_CONTEXT, INVALID_LIBRARY_RUN (content or shell beside
+            library_run, no script_id, or a parameter the version does not declare or
+            whose value is not literal), SESSION_REQUIRED, NO_TARGETS_MATCHED,
+            BLAST_RADIUS_EXCEEDED, or a refusal of the script version as the execute
+            gives it
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: INSUFFICIENT_PERMISSIONS (a library_run without workflow:execute), or a target outside the caller's tenants
+        '404':
+          description: ACCOUNT_NOT_FOUND, or the script version as the execute refuses it
+        '409':
+          description: NO_CREDENTIALS, or WORKFLOW_NAME_AMBIGUOUS for a library_run
+        '503':
+          description: WEBAUTHN_NOT_CONFIGURED or WORKFLOW_UNAVAILABLE
+
   /terminal/prepare/{steward_id}:
     post:
       summary: Prepare a terminal-open request for signing
@@ -1428,6 +1500,24 @@ paths:
         steward's refusal code (unauthenticated, wrong_steward, stale_timestamp,
         params_too_large or invalid_command); only the controller assigns
         rejected, nothing ran and the execution is not sent again. A library
+        script job for a locked-down steward whose version cannot run a library
+        script while locked ends failed with result_code locked_run_unsupported,
+        which only the controller assigns, and result_detail "this steward's
+        version cannot run a library script while it is locked down; update the
+        steward"; nothing was sent and the execution is not sent again. The
+        retry of an idempotent run that the steward cannot run while locked ends
+        failed without that code, because an earlier attempt ran. A library
+        script job for a locked-down steward that can run one while locked ends
+        failed with result_code locked_run_unsigned and result_detail "a locked
+        steward runs a library script only when the person who runs it signs
+        that run" when its run carries no person's run signature naming that
+        steward, with result_code locked_run_unsigned and result_detail "the
+        person's signature for this run expired before it reached the locked
+        steward; start the run again" when the signature expired before it could
+        be sent, and with result_code locked_run_dna_parameter and result_detail
+        "a DNA-bound parameter cannot be signed for a locked steward" when the
+        signed script declares a DNA-bound parameter; only the controller assigns
+        either, nothing was sent and the execution is not sent again. A library
         script job whose pinned version
         the controller can never deliver ends failed with result_code
         not_delivered, which only the controller assigns; nothing was sent to the
@@ -1833,6 +1923,8 @@ paths:
                     The canonical content hash the client read. When set the run starts only
                     if the version the name resolves to has that hash (CONTENT_HASH_MISMATCH
                     409; nothing starts).
+                run_signature:
+                  $ref: '#/components/schemas/RunSignature'
       responses:
         '202':
           description: Run started
@@ -1850,11 +1942,22 @@ paths:
                   run_record:
                     $ref: '#/components/schemas/WorkflowRunRecord'
         '400':
-          description: 'The inputs violate the declared inputs. The body is {"error": "invalid workflow inputs", "fields": [{"field", "message"}]}; nothing started.'
+          description: >-
+            The inputs violate the declared inputs. The body is {"error": "invalid workflow
+            inputs", "fields": [{"field", "message"}]}; nothing started. For a run_signature
+            ({"error", "code"}; nothing started): INVALID_RUN_SIGNATURE (expires_at not
+            RFC3339, no targets or nonce, a non-empty execution_context, not exactly one
+            proof), RUN_SIGNATURE_EXPIRED (expired, or valid for more than 5 minutes from
+            now), RUN_SIGNATURE_NOT_VERIFIED (not the caller's signature over this run) or
+            BLAST_RADIUS_EXCEEDED (more signed targets than the run tenant's target bound).
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
           description: >-
+            RUN_SIGNATURE_NOT_ALLOWED ({"error", "code"}; a run_signature from a caller or on
+            a run that may not carry one: only a person's own run now of a script-run-<id>
+            workflow, by an account-bound caller on a web session cookie, cfg CLI Bearer
+            session or mTLS admin certificate, not through a share, may; nothing ran),
             START_NOT_PERMITTED ({"error", "code"}; the one start check refused a caller
             without workflow:execute in the run tenant, nothing ran), OUTSIDE_GRANT_REACH
             ({"error", "code"}; for a start a script asks through the relay for a run
@@ -1872,7 +1975,7 @@ paths:
         '404':
           description: Unknown workflow, TENANT_NOT_FOUND for a tenant the caller may not act in, or VERSION_NOT_FOUND for a named version the owner does not hold
         '409':
-          description: WORKFLOW_NAME_AMBIGUOUS (with holders), CONTENT_HASH_MISMATCH, SHARED_VERSION_NOT_VERIFIED, WORKFLOW_PUBLICATION_NOT_VERIFIED (the version that runs carries a Publication that no longer verifies, with or without a script step), APPROVAL_PENDING (a start under an automation grant of a version that awaits an approval for automation), WORKFLOW_NOT_SHAREABLE (a shared version that calls other workflows), VERSION_NOT_LATEST or VERSION_NOT_PUBLISHED (a named version that is not the latest, or carries no Publication). The body is {"error", "code"}; nothing started.
+          description: WORKFLOW_NAME_AMBIGUOUS (with holders), CONTENT_HASH_MISMATCH, SHARED_VERSION_NOT_VERIFIED, WORKFLOW_PUBLICATION_NOT_VERIFIED (the version that runs carries a Publication that no longer verifies, with or without a script step), APPROVAL_PENDING (a start under an automation grant of a version that awaits an approval for automation), WORKFLOW_NOT_SHAREABLE (a shared version that calls other workflows), VERSION_NOT_LATEST or VERSION_NOT_PUBLISHED (a named version that is not the latest, or carries no Publication), RUN_SIGNATURE_NONCE_USED (the run_signature nonce was already used). The body is {"error", "code"}; nothing started.
         '500':
           description: The engine could not start the run
         '503':
@@ -1880,8 +1983,9 @@ paths:
             Workflow engine or tenant resolution not available,
             START_CHECK_UNAVAILABLE (the one start check could not be made, and only then;
             every definite refusal has its own 403 or 409 code; nothing ran),
-            or STEP_PERMISSIONS_UNAVAILABLE (the version's permission list could not be
-            read; nothing ran)
+            STEP_PERMISSIONS_UNAVAILABLE (the version's permission list could not be
+            read; nothing ran), or a run_signature whose verification or nonce claim could
+            not be made (nothing ran)
 
   /workflows/{id}/executions:
     get:
@@ -5522,6 +5626,55 @@ components:
               allowed_values:
                 type: array
                 items: {type: string}
+    RunSignature:
+      type: object
+      description: >-
+        A person's signature over one run now of a library script (optional; a run
+        without one is unchanged). The signed envelope has shell library-script-run and
+        content operatorpayload.LibraryRunContent (script id, SHA-256 of the script
+        version's exact bytes, its interpreter, the parameter inputs plus the static
+        defaults of declared parameters with no input; never a DNA or admin-bound
+        value); POST /operator-payload/sign/begin with library_run builds it. The
+        controller rebuilds the envelope from the run it starts, verifies the proof as
+        the caller's (an X.509 certificate bound to the caller's account, chain,
+        payload-signing marker and revocation checked, or a passkey registered to the
+        caller's account; the account holds operator-payload:sign) and claims the nonce
+        once in its durable store. The signature goes to a locked steward that declares
+        it can run a library script while locked; a locked steward not in targets is
+        sent nothing (job result_code locked_run_unsigned). The API accepts it; no client
+        sends it yet.
+      required: [targets, nonce, expires_at]
+      properties:
+        targets:
+          type: array
+          minItems: 1
+          items: {type: string}
+          description: The steward ids the person signed for
+        nonce:
+          type: string
+          description: Single use
+        expires_at:
+          type: string
+          format: date-time
+          description: RFC3339; in the future and at most 5 minutes from now
+        execution_context:
+          type: string
+          description: Must be empty; a run now of a library script delivers none
+        x509:
+          type: object
+          description: Exactly one of x509 or webauthn
+          properties:
+            algorithm: {type: string}
+            value: {type: string}
+            public_key: {type: string, description: The operator certificate PEM}
+        webauthn:
+          type: object
+          description: The raw assertion sign/finish returns
+          properties:
+            authenticator_data: {type: string, format: byte}
+            client_data_json: {type: string, format: byte}
+            signature: {type: string, format: byte}
+            credential_id: {type: string, format: byte}
     ScriptRunWorkflowEnvelope:
       type: object
       properties:

@@ -262,6 +262,8 @@ type Server struct {
 	shutdownCancel                  context.CancelFunc                       // Issue #6326: cancels shutdownCtx; nil on *Server literals built without New()
 	certBindingLastUsedWG           sync.WaitGroup                           // Issue #3715: tracks in-flight recordCertBindingUse goroutines so Close() can wait for them before secretStore.Close()
 	grantRunEndWG                   sync.WaitGroup                           // tracks grant trigger run-end goroutines (grantFireStarter.StartRun) so Close() can wait for them
+	grantRunEndMu                   sync.Mutex                               // guards grantRunEndClosed and orders every grantRunEndWG.Add before Close's Wait
+	grantRunEndClosed               bool                                     // set when Close begins, before it waits on grantRunEndWG; no run-end goroutine is counted after it
 	configDeliveryWG                sync.WaitGroup                           // tracks background config-delivery fan-outs (tenant-level launcher declarations) so Close() can wait for them
 	onCertBindingLastUsedPersisted  func(username, serial string, err error) // Issue #3715: test-only lifecycle hook; nil in production. Fired after each async last-used persist attempt (success or failure).
 	cliLoginLodgeLimiter            *sourceRateLimiter                       // Issue #3721: per-source rate limit on cli-login lodge
@@ -1525,6 +1527,10 @@ func (s *Server) teardown(ctx context.Context, errs *closeErrors) {
 	if s.shutdownCancel != nil {
 		s.shutdownCancel()
 	}
+	// No grant trigger run-end goroutine is counted from here on, also on a Server
+	// built without New() (see trackGrantRunEnd); the "grant run bindings" stage
+	// below waits for the ones already counted.
+	s.closeGrantRunEnd()
 
 	s.stopExpirySweeps(ctx, errs)
 
@@ -1547,8 +1553,10 @@ func (s *Server) teardown(ctx context.Context, errs *closeErrors) {
 		// Issue #4574: detached API-key index scans read the same store.
 		s.apiKeyIndexWG.Wait()
 	}))
-	// Grant trigger run-end goroutines stop on the shutdown context cancelled above;
-	// this waits only for a run-binding write already under way.
+	// Grant trigger run-end goroutines stop on the shutdown context cancelled above
+	// and check it again before they write; this waits only for a run-binding write
+	// that passed that check before shutdown began. The gate closed above orders
+	// every grantRunEndWG.Add before this Wait.
 	errs.enter("grant run bindings")
 	errs.record(waitGroupOrTimeout(ctx, "grant run bindings", s.grantRunEndWG.Wait))
 	// Background config-delivery fan-outs stop on the shutdown context cancelled
@@ -1892,6 +1900,8 @@ func (s *Server) SetWorkflowHandler(h *WorkflowHandler) {
 	}
 	// Epic #6900: script-run-<id> is derived from the script library whenever it runs.
 	h.scriptRuns = s
+	// Epic #6900: a run now of a library script may carry the person's run signature.
+	h.runSignatures = s
 	// ADR-036 Amendment 3: the trigger manager checks and audits every set-up.
 	s.installTriggerSetup(h)
 	workflowRouter := s.apiRouter.PathPrefix("/workflows").Subrouter()

@@ -13,6 +13,7 @@ import (
 
 	"github.com/gorilla/mux"
 
+	"github.com/cfgis/cfgms/features/modules/stdlib/script"
 	"github.com/cfgis/cfgms/features/tenant"
 	"github.com/cfgis/cfgms/features/workflow"
 	"github.com/cfgis/cfgms/features/workflow/trigger"
@@ -388,6 +389,12 @@ type manualRun struct {
 	share *workflow.WorkflowShare
 	// fanoutID names the fan-out that starts this run, one of its runs per tenant.
 	fanoutID string
+	// vs is the library script version of a run of a script-run workflow (nil for
+	// any other run): what a run signature is rebuilt from.
+	vs *script.VersionedScript
+	// runSignature is the person's verified signature over this run of vs
+	// (admitRunSignature); the run's origin records it.
+	runSignature *business.RunSignature
 }
 
 // foreignOwner is the owner tenant when it is not the run tenant, else "".
@@ -408,8 +415,18 @@ func (m manualRun) record(principal *Principal, checkedAt time.Time) workflow.Ru
 		OwnerTenant: m.foreignOwner(),
 		Shared:      m.share != nil,
 		FanoutID:    m.fanoutID,
-		Origin:      manualRunOrigin(principal, m.scope.tenant, checkedAt),
+		Origin:      m.origin(principal, checkedAt),
 	}
+}
+
+// origin is the run's origin (manualRunOrigin); a person's origin also records the
+// verified run signature.
+func (m manualRun) origin(principal *Principal, checkedAt time.Time) *business.RunOrigin {
+	o := manualRunOrigin(principal, m.scope.tenant, checkedAt)
+	if o != nil && o.Kind == business.RunOriginPerson && m.runSignature != nil {
+		o.RunSignature = m.runSignature
+	}
+	return o
 }
 
 // manualRunOrigin is the origin of a person's manual run (Epic #6900): the account of
@@ -633,6 +650,9 @@ func (h *WorkflowHandler) refuseManualRunStart(w http.ResponseWriter, name strin
 //     that carries a publication which no longer verifies;
 //   - 409 APPROVAL_PENDING or 403 CONTENT_NOT_APPROVED: a start under an automation
 //     grant of a version not approved for automation (automationApprovalRefusal);
+//   - 409 WORKFLOW_CALLS_OTHER_WORKFLOWS: a start under an automation grant (a start a
+//     script of a grant's run asks through the relay) of a version that calls other
+//     workflows; 409 WORKFLOW_NOT_SHAREABLE for a shared version that calls them;
 //   - 403 RUN_ORIGIN_ENDED: a start a script asks through the relay for a run whose
 //     trigger or automation grant was revoked, expired, removed, disabled or set up
 //     again since the run started;
@@ -656,6 +676,11 @@ func manualStartRefusal(refused *runStartRefusedError) (int, map[string]interfac
 	case trigger.FireReasonVersionNotApproved:
 		status, message, code := automationApprovalRefusal(refused.approvalPending)
 		return status, map[string]interface{}{"error": message, "code": code}
+	case trigger.FireReasonCallsOtherWorkflows:
+		if refused.shared {
+			return http.StatusConflict, map[string]interface{}{"error": msgWorkflowNotShareable, "code": errCodeWorkflowNotShareable}
+		}
+		return http.StatusConflict, map[string]interface{}{"error": msgCallsOtherWorkflows, "code": errCodeCallsOtherWorkflows}
 	case trigger.FireReasonGrantRevoked, trigger.FireReasonGrantExpired, trigger.FireReasonGrantUnavailable,
 		trigger.FireReasonTriggerNotActive, runReasonTriggerDeleted, runReasonTriggerReclaimed, runReasonTriggerSetUpAgain:
 		return http.StatusForbidden, map[string]interface{}{"error": "the run that asks acts under a trigger or automation grant that no longer allows it",

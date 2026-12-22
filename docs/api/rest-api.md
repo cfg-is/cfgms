@@ -968,6 +968,15 @@ A run now, and a trigger fire under its owner's authority, creates one run recor
 
 **Refusals.** A `param_<name>` input the script version does not declare, and a `targets` or parameter value that is not a literal string (it holds `{{` or `${`), refuse the start with `400` and `fields`; nothing starts. A `targets` selector that names a tenant (`<tenant>/...`), does not parse, matches no device of the run tenant, or names with `id:` a device the run tenant's matches do not hold (a device of another tenant, or an unknown one) fails the execution before anything is created or queued; a device of another tenant is never targeted.
 
+**A person's run signature (locked stewards).** A locked-down steward runs a library script only when the person who runs it signs that exact run. The execute body of `script-run-<id>` takes an optional `run_signature` for this: `{"targets": [...], "nonce": "...", "expires_at": "<RFC3339>", "x509": {"algorithm", "value", "public_key"}}` or the same with `"webauthn": {"authenticator_data", "client_data_json", "signature", "credential_id"}` (the [Signed Action Envelope](#signed-action-envelope) proof blocks, exactly one). The API accepts it; `cfg` and the web console do not send one yet. A run without one is unchanged.
+
+- **What is signed.** The person signs an `operatorpayload.Envelope` whose `shell` is the reserved `library-script-run` and whose `content` is `operatorpayload.LibraryRunContent`: the script id, the SHA-256 of the script version's exact bytes (the bytes the steward receives), its interpreter, and the parameter values the run is given (each `param_<name>` input plus the static default of a declared parameter with no input; never a DNA or admin-bound value). `POST /api/v1/operator-payload/sign/begin` builds it: send `{"selector": "...", "library_run": {"script_id": "<id>", "version": "<script version>", "parameters": {"<name>": "<value>"}}}` with no `content` or `shell`, on the same path query (`?tenant=`, `?origin=`) as the execute. The script version resolves exactly as the execute resolves it, with the same refusals; `parameters` names only parameters the version declares, with literal values (`400` `INVALID_LIBRARY_RUN` otherwise, also for a `library_run` sent with `content` or `shell`); `execution_context` must be empty (`400` `INVALID_EXECUTION_CONTEXT`: a run now delivers none); a `library_run` needs `workflow:execute` (`403` `INSUFFICIENT_PERMISSIONS`). The selector resolves into the signed `targets` and the nonce and expiry are set as for any `sign/begin`; `sign/finish` is unchanged. A `sign/begin` that sends `shell` `library-script-run` itself is refused with `400` `RESERVED_SHELL`.
+- **What the execute checks.** Before anything starts, the controller rebuilds the envelope from the run it is about to start (the resolved script version and the request's parameter inputs, with the request's `targets`, `nonce` and `expires_at`) and verifies the proof as the caller's: an X.509 certificate bound to the caller's account with the chain, payload-signing marker and revocation checks of the Signed Action Envelope, or a passkey registered to the caller's account; either way the account holds `operator-payload:sign`. The signed `targets` are held to the run tenant's maximum target count, the bound `POST /api/v1/runs` applies to its signed targets, for either proof (`400` `BLAST_RADIUS_EXCEEDED`, audited as a denied `operator_payload.dispatch`). The nonce is single-use, claimed in the controller's durable configuration store. The signed `targets` are recorded as given: the run resolves its own targets from its `targets` input, and a locked steward that is not one of the signed targets is not sent the script (`locked_run_unsigned`); an unlocked steward ignores the signature.
+- **Who may send one.** Only a person's own run now of a `script-run-<id>` workflow: an account-bound caller authenticated by a web session cookie, a `cfg` CLI Bearer session or an mTLS admin certificate, not through a share and not as part of a fan-out. Every other caller (an API key, a script's call through the relay, an automation grant, a principal with no authentication channel) and every other workflow is refused with `403` `RUN_SIGNATURE_NOT_ALLOWED`. A trigger's run never carries one: `POST /api/v1/triggers/{id}/execute` with a `run_signature` field is refused with `403` `RUN_SIGNATURE_NOT_ALLOWED`, and the fan-out route refuses the field as unknown.
+- **Refusals.** `400` `INVALID_RUN_SIGNATURE` (malformed: `expires_at` not RFC3339, no `targets` or `nonce`, a non-empty `execution_context`, not exactly one proof); `400` `RUN_SIGNATURE_EXPIRED` (expired, or valid for more than 5 minutes from now); `400` `RUN_SIGNATURE_NOT_VERIFIED` (the proof is not the caller's signature over this run: another person's credential, or a changed script version, parameter value, target list, nonce or expiry); `400` `BLAST_RADIUS_EXCEEDED` (more signed targets than the run tenant allows); `409` `RUN_SIGNATURE_NONCE_USED` (the nonce was already used); `503` when the nonce claim or the verification cannot be made. Every answer is `{"error", "code"}`, and nothing starts on a refusal.
+
+The run's stored origin records the verified signature (the execution reads do not return it), and the run step copies it onto each queued command of the run when the run step's script version, interpreter and parameter values are the signed ones; a queued command's own origin and a relay grant never carry it. A locked steward that declares it can run a library script while locked receives the person's proof with exactly the signed parameter values, and verifies it itself; an unlocked steward's command is unchanged. A locked target that cannot be sent the run ends its job with `locked_run_unsigned` or `locked_run_dna_parameter` ([Run fields for actions](#run-fields-for-actions)); a signature that expired before the run reached a locked steward is not sent either. The retry of an idempotent run never carries the signature (the person signed one attempt), so a locked target's retry is not sent.
+
 **Mixed versions.** During a rolling upgrade, a controller node that predates this step does not know `target_input`: it runs the step with no devices or device filter and fails it with nothing queued and no run created. Start such runs once every node runs the new version.
 
 #### GET /api/v1/scripts/{id}/versions/{version}/run-workflow
@@ -1287,10 +1296,15 @@ request queues nothing. A queued action that is not delivered within 2 minutes e
 /api/v1/runs/{run_id}/jobs` returns each job's `status` and, for an action, `result_code`:
 `ok`, `self_protect`, `process_changed`, `unsupported`, `not_found`, `permission_denied`,
 `failed`, `expired` or `no_result`. A script job carries a `result_code` only when the
-controller ended it: `rejected`, `not_delivered`, `refused` or `deduplicated`. `result_detail`
+controller ended it: `rejected`, `not_delivered`, `refused`, `locked_run_unsupported`,
+`locked_run_unsigned`, `locked_run_dna_parameter` or `deduplicated`. `result_detail`
 carries the controller's text for an outcome it assigned itself: `expired, not run`, `sent, no
 result reported`, `refused: locked down`, `steward too old: it does not support this action`,
-`not run: the same script run was already queued for this device`, or
+`not run: the same script run was already queued for this device`, `this steward's version cannot
+run a library script while it is locked down; update the steward`, `a locked steward runs a library
+script only when the person who runs it signs that run`, `the person's signature for this run expired
+before it reached the locked steward; start the run again`, `a DNA-bound parameter cannot be signed for
+a locked steward`, or
 `rejected by steward: <reason>`, which names the steward's refusal code. The steward's raw error
 text is never returned. A `self_protect` refusal is visible only as the job `result_code`;
 there is no synchronous 409.
@@ -1302,6 +1316,30 @@ A script job whose `execute_script` the steward refused on receipt (for example 
 (`unauthenticated`, `wrong_steward`, `stale_timestamp`, `params_too_large` or
 `invalid_command`). Only the controller assigns `rejected`; nothing ran on the device, and the
 execution is not sent again. Run the command again once the cause is fixed.
+
+A library script job for a locked-down steward whose version cannot run a library script while
+locked ends `failed` with `result_code` `locked_run_unsupported`, exit code 1, and that text as
+`result_detail` and `stderr`. Only the controller assigns `locked_run_unsupported`; a steward cannot
+report it. Nothing was sent to the device and the execution is not sent again: update the steward,
+then run the script again. The retry of an idempotent run that the steward cannot run while locked
+ends `failed` without that code, because an earlier attempt ran.
+
+A library script job for a locked-down steward that can run a library script while locked, but whose
+run carries no person's run signature naming that steward (any run that is not a person's signed
+run now: a schedule, event or grant run, or a run now without a `run_signature` or signed for other
+targets), ends `failed` with `result_code` `locked_run_unsigned` and `result_detail` `a locked
+steward runs a library script only when the person who runs it signs that run`. A signed run whose
+signature expired (its `expires_at`, at most 5 minutes after signing, passed) before the controller
+could send it to the locked steward ends `failed` with `result_code` `locked_run_unsigned` and
+`result_detail` `the person's signature for this run expired before it reached the locked steward;
+start the run again`: sign and start the run again. A signed run of a
+script that declares a DNA-bound parameter (a `dna_path`, or an admin DNA binding) ends `failed` with
+`result_code` `locked_run_dna_parameter` and `result_detail` `a DNA-bound parameter cannot be signed
+for a locked steward`: the person cannot sign a value the controller resolves per device. Only the
+controller assigns either code; a steward cannot report it. Nothing was sent to the device and the
+execution is not sent again. The retry of an idempotent run ends `failed` without the code, because
+an earlier attempt ran; it never carries the person's run signature, so a retry to a locked steward
+is always ended this way.
 
 A library script job whose pinned version the controller can never deliver (it is missing, changed or
 damaged, or a permission list its relay scope is read from is damaged) ends `failed` with `result_code`
@@ -3085,7 +3123,7 @@ Workflow endpoints are registered only when a `WorkflowHandler` is wired in via 
 - Execution routes show a run only when the tenant that owns its definition (the run record's `owner_tenant`, else the run tenant) is a holder of the name for the request: the holder `origin` names, or every holder of the name on the chain. A holder that holds the name only through a share shows only the runs started through that share (run record `shared: true`), never a run its own operators started in the tenant. Creating a workflow of the same name therefore never reveals or cancels another tenant's run. In a targeted request a name the request cannot resolve answers the `404` an unknown workflow gets on the execution list, whether or not runs of that name exist.
 - A run started through a share stays readable, and cancellable while it runs, after its owner withdraws the share: in the caller's own tenant, when the request names that owner with `origin`, or names no origin and no tenant holds the name. A targeted request does not see it once the share is gone.
 
-**Composed workflows:** a nested `workflow` step, a step's `error_workflow` and a composite component reference another workflow by `workflow_name`, which resolves to the latest version stored in the tenant that owns the running definition: the executing tenant for its own workflow, and the owner tenant for a workflow inherited from an ancestor. A run tenant therefore cannot substitute a workflow of its own for a step of a definition it does not own, and a name never resolves to an unrelated tenant's workflow. A definition that references a workflow by `workflow_path` is refused with `400`; the controller never loads workflow definitions from its filesystem.
+**Composed workflows:** a nested `workflow` step, a step's `error_workflow` and a composite component reference another workflow by `workflow_name`, which resolves to the latest version stored in the tenant that owns the running definition: the executing tenant for its own workflow, and the owner tenant for a workflow inherited from an ancestor. A run tenant therefore cannot substitute a workflow of its own for a step of a definition it does not own, and a name never resolves to an unrelated tenant's workflow. A definition that references a workflow by `workflow_path` is refused with `400`; the controller never loads workflow definitions from its filesystem. A called workflow passes the same version checks as the workflow that calls it: a start that runs only the one version it names (a trigger's fire or run now, a start under an automation grant, a run of a shared version) is refused when that version calls other workflows (`calls_other_workflows`; see [execute](#post-apiv1workflowsidexecute) and [triggers](#workflow-triggers)), and the engine refuses any call a run of a trigger, a grant or a share reaches, any call of a run a script of a trigger's or a grant's run started through the relay, any call of a relay-started run whose record names no known origin, and any call of a run with no run record. In a person's own run, each called version is checked when it loads, as a direct start of it is: one that carries a publication must verify now in the tenant that owns it (a publication whose publisher's set-up was revoked, whose signing passkey was removed, or whose content changed does not), else the calling step fails, the run fails as it does for any failed step, and nothing of the called workflow runs; a called version with no publication runs, as a person's own start of an unpublished version does.
 
 #### GET /api/v1/workflows
 
@@ -3347,7 +3385,7 @@ the run starts only if the version the name resolution picks has that hash, else
 **Run record:** every execution started by this route, and every execution an automation grant starts, carries `run_record`:
 
 - `started_by.kind` — `user` (a person's session), `api_key`, `relay` (a script run's call through the steward relay; it acts with the script run's content permissions, never as a person), `automation_grant`, or `trigger` (a schedule or run-now fire of a trigger). `started_by.id` is the account, API key, relay principal (`relay:<steward>:<execution>`), grant or trigger ID.
-- `authority` — `caller` for a manual run whose start the caller's own permissions authorized, `grant` for an automation grant run whose start the grant authorized, `owner` for a trigger run whose start the owner's `workflow:execute` authorized, checked at each fire (see [Workflow Triggers](#workflow-triggers)). For all three the run's permissions come from the permission list of the version it runs.
+- `authority` — `caller` for a manual run whose start the caller's own permissions authorized, `grant` for an automation grant run whose start the grant authorized, `owner` for a trigger run whose start its owner authorized (`workflow:execute` at set-up, the owner's reach at each fire; see [Workflow Triggers](#workflow-triggers)). For all three the run's permissions come from the permission list of the version it runs.
 - `version` — the semantic version that ran.
 - `owner_tenant` — the tenant that owns that version, present only when it is not the run tenant.
 - `shared` — `true` when the version ran through its owner's share; absent otherwise.
@@ -3369,7 +3407,7 @@ input and the rule it broke; the supplied value is never echoed.
 }
 ```
 
-**Response:** before the engine sees it, the start passes the one start check ([Automation Grants](../security/automation-grants.md#one-start-check)): `403 Forbidden` `START_NOT_PERMITTED` when the caller does not hold `workflow:execute` in the run tenant, `409` `SHARED_VERSION_NOT_VERIFIED` for a shared version (above), `409` `WORKFLOW_PUBLICATION_NOT_VERIFIED` when the version that runs carries a [Publication](#workflow-publication) that no longer verifies (also when the workflow has no script step; an unpublished version is not refused for this), `503` `START_CHECK_UNAVAILABLE` only when the check could not be made. A start that a script asks through the relay for a run under an automation grant (or a trigger bound to one) is held to the grant: `409` `APPROVAL_PENDING` or `403` `CONTENT_NOT_APPROVED` for a version not approved for automation, `403` `OUTSIDE_GRANT_REACH` for a run tenant that is unavailable or outside the grant's reach. A run that such a run started by running a trigger now stays under the same grant. A start made by a run passes every grant that applies: when that trigger is itself bound to a grant, the run tenant must lie in the reach of both grants, and both must be usable. A start a script asks for a run whose trigger or grant was revoked, expired, removed, disabled or set up again since the run started is `403` `RUN_ORIGIN_ENDED`, with the refusal `reason`. Any other definite refusal is `403` `START_REFUSED` with its `reason`. Each is audited as a denied `workflow.run` and nothing ran.
+**Response:** before the engine sees it, the start passes the one start check ([Automation Grants](../security/automation-grants.md#one-start-check)): `403 Forbidden` `START_NOT_PERMITTED` when the caller does not hold `workflow:execute` in the run tenant, `409` `SHARED_VERSION_NOT_VERIFIED` for a shared version (above), `409` `WORKFLOW_PUBLICATION_NOT_VERIFIED` when the version that runs carries a [Publication](#workflow-publication) that no longer verifies (also when the workflow has no script step; an unpublished version is not refused for this, except in a start a script of a trigger's run asks through the relay, below), `503` `START_CHECK_UNAVAILABLE` only when the check could not be made. A person's own run of a version that calls other workflows starts; each version it calls is checked when it loads, as a direct start of it is (see **Composed workflows** under [Workflow Engine](#workflow-engine)): a called version whose publication no longer verifies fails the calling step and the run, and nothing of it runs. A start that a script asks through the relay for a run under an automation grant (or a trigger bound to one) is held to the grant: `409` `APPROVAL_PENDING` or `403` `CONTENT_NOT_APPROVED` for a version not approved for automation, `409` `WORKFLOW_CALLS_OTHER_WORKFLOWS` for a version that calls other workflows (a grant starts only a version that calls none), `403` `OUTSIDE_GRANT_REACH` for a run tenant that is unavailable or outside the grant's reach. A run that such a run started by running a trigger now stays under the same grant. A start made by a run passes every grant that applies: when that trigger is itself bound to a grant, the run tenant must lie in the reach of both grants, and both must be usable. A start that a script asks through the relay for a run of a trigger under no grant is held to the rule of the trigger's run: the version must carry a [Publication](#workflow-publication) that verifies now (`409` `WORKFLOW_PUBLICATION_NOT_VERIFIED`, also for a version with no publication; a script's one-step workflow `script-run-<id>` instead needs a person's tapped publish of that script version that still stands, `409` `VERSION_NOT_PUBLISHED` when there is none) and call no other workflow (`409` `WORKFLOW_CALLS_OTHER_WORKFLOWS`); it need not be approved for automation, and the run it starts calls no other workflow. A start a script asks for a run whose trigger or grant was revoked, expired, removed, disabled or set up again since the run started is `403` `RUN_ORIGIN_ENDED`, with the refusal `reason`. Any other definite refusal is `403` `START_REFUSED` with its `reason`. Each is audited as a denied `workflow.run` and nothing ran.
 
 **Response:** `403 Forbidden` `START_REFUSED` when the engine refuses a start whose version owner and run-record owner differ; nothing ran.
 
@@ -3774,7 +3812,7 @@ trigger runs, and a pinned version overwritten in place and published again does
 (`version_not_verified`) until its owner pins it again with an update or a claim. Only the
 owner can change a trigger with `PUT`; anyone else gets `409` (`not_owner`) and claims it
 first. Set-up refuses an owner the fire-time check would refuse at once (`403`
-`permission_missing`). The owner's `workflow:execute` in each run tenant is what lets a fire start there.
+`permission_missing`). The owner's `workflow:execute` in each run tenant is checked when the trigger is set up or claimed; at each fire only the owner's reach is checked (an owner of the root tenant reaches a tenant below it only while an active ADR-025 crossing allows it), never the owner's account state or permissions.
 
 **What a trigger decides:** a trigger decides who may start which workflow version, and
 where. What a run may do comes from the permission list of the version it runs
@@ -3803,7 +3841,7 @@ check every run passes.
 
   Under `tenants` and `clients` each fire is one run per tenant, a fan-out (below).
 - `authority` — who authorizes the start, not what the run may do. `{"kind": "owner"}`
-  (the default): the owner's `workflow:execute` in each run tenant;
+  (the default): the owner's `workflow:execute` in each run tenant at set-up, and the owner's reach at each fire;
   or `{"kind": "grant", "grant_id": "..."}`: the grant's reach, and each run is a grant-bound run of that
   automation grant (see [Automation Grants](../security/automation-grants.md)). The
   server adds `grant_tenant`, the tenant the grant belongs to; a value in a request body
@@ -3882,13 +3920,18 @@ the caller (`run_now_by`), and the run's origin stays the trigger.
    resolved the fire is refused with `authorization_unavailable`. The owner's permissions
    are not checked at fire. Under `clients` the candidates after the first 200 by tenant
    ID are dropped (`over_limit`). With no target left the fire is refused with
-   `owner_lost_access` when every drop had that reason, else `no_target`. A drop never
+   `owner_lost_access` when every drop had that reason, else `no_target` (also when the
+   scope names no tenant at all, such as `clients` with no active client). A drop never
    stops the trigger.
 6. `version_not_found` — the pinned version does not exist; `version_not_verified` — it
    has no publication, its publication no longer verifies (for example its passkey was
    removed from its publisher, or an administrator revoked what its publisher set up; its
    publisher being disabled or losing `workflow:publish` does not stop it), or its content
-   is not the content pinned in `workflow_hash`. The trigger is not stopped.
+   is not the content pinned in `workflow_hash`; `calls_other_workflows` — the pinned
+   version calls other workflows (a `workflow`, `error_workflow` or `composite` step, or a
+   workflow-level error workflow, at any depth): a called workflow would run at the latest
+   version of its name, which the pin does not cover. A trigger stored by an earlier
+   release on such a version meets it at every fire. The trigger is not stopped.
 
 A trigger with grant authority reads its grant right after the owner's account (see
 **Grant authority at fire** below), before the targets are resolved; approval for automation is
@@ -3915,10 +3958,12 @@ data. When the pinned version's script steps read run inputs (a script's one-ste
 workflow), only the trigger's stored `variables` set them: an event datum (a payload
 or header, even through `payload_mapping`, a schedule's or event's field, the
 body of a run now) named like a run input the steps read, or `param_<name>`, is dropped
-before the run starts. Other event data still reaches the run as variables. A calling
-workflow (a workflow step, an error workflow or a component) never maps a variable onto a
-run input of the called workflow's script steps: the step fails with the input named before
-the called workflow starts.
+before the run starts. Other event data still reaches the run as variables. A trigger
+never runs a version that calls another workflow (`calls_other_workflows`, step 6 above), so
+no fire passes run inputs on to a called workflow. In a person's own run, a calling workflow
+(a workflow step, an error workflow or a component) never maps a variable onto a run input
+of the called workflow's script steps: the step fails with the input named before the
+called workflow starts.
 
 **Audit:** every fire is recorded in `last_fire` and audited as `trigger.fire` under the
 trigger's tenant: a started fire as a success naming `trigger_id`, `owner`, `runs_as` (`owner` or `grant`),
@@ -3963,7 +4008,9 @@ or the owner would be refused at fire time) and `not_a_person` (`403`),
 workflow, and the trigger's `variables` are not inputs the engine admits at start: a
 required input such as `targets` missing, a `param_<name>` the script version does not
 declare, a value that is not a literal string, or a `targets` selector that names a tenant
-or does not parse; the message names each input) and
+or does not parse; the message names each input), `calls_other_workflows` (`400`: the
+pinned version calls other workflows; a trigger runs only a version that calls none, under
+its owner's authority and under a grant alike, and nothing is stored) and
 `audit_failed` (`503`). A scope is checked at set-up: the caller
 must hold `workflow:execute` (`403` `permission_missing`) and, for every tenant the scope
 names (for `clients`: every current active direct child; none is allowed), the tenant must
@@ -4267,9 +4314,10 @@ Disable an active trigger without deleting it.
 #### POST /api/v1/triggers/{id}/execute
 
 Manually fire a trigger immediately, bypassing its schedule or conditions. The fire passes
-the fire-time check above and runs the pinned version, authorized by the owner's access and not the
-caller's: the run record names the trigger (`started_by.kind` `trigger`) and authority
-`owner`.
+the fire-time check above and runs the pinned version on the trigger's authority (its owner, or its
+bound grant): the run record names the trigger (`started_by.kind` `trigger`) and authority
+`owner` (or `grant`). A caller who is not the owner must also be allowed to run the workflow
+(`workflow:execute`) in every tenant the trigger's scope names, else `403 run_now_not_permitted`.
 
 **Authentication:** Required  
 **Required permission:** `trigger:manage` and `workflow:execute`  
@@ -4498,11 +4546,12 @@ Starts one pinned workflow version as a grant-bound execution under the run tena
 | 403 | `CONTENT_NOT_APPROVED` | The evaluator denied this version (publication does not verify, or the library mode refuses it) |
 | 404 | `WORKFLOW_NOT_FOUND` | No such version in the library chain |
 | 409 | `APPROVAL_PENDING` | The version awaits approval, or does not opt in with `preapproved_for_automation` (set it in the `POST` or `PUT /api/v1/workflows` body, the workflow file, or the builder; saving a changed value needs a new publication or approval) |
+| 409 | `WORKFLOW_CALLS_OTHER_WORKFLOWS` | The version calls other workflows (a `workflow`, `error_workflow` or `composite` step, or a workflow-level error workflow, at any depth); a grant starts only a version that calls none, approved or not. Audited with reason `calls_other_workflows`; nothing ran |
 | 403 | `STEP_NOT_PERMITTED` | The version's [permission list](#workflow-version-permissions) does not allow one of its steps; nothing ran |
 | 503 | `SERVICE_UNAVAILABLE` | The version's permission list cannot be read; nothing ran |
 | 503 | `SERVICE_UNAVAILABLE` | The workflow engine is not wired or authorization data is unavailable |
 
-A grant-started run acts with the permission list of the version it runs plus the script basic set, as a scheduled run or a run now of the same version does: a step the list does not allow is refused with `403` `STEP_NOT_PERMITTED` and nothing runs, and a step it allows (including a sub-workflow, whose child stays bound to the same grant) starts. The grant decides only which approved version it may start and in which tenant. A grant-bound run is bounded to 500 steps, 250 loop iterations, 10 parallel branches at once and 15 minutes, and the run guard is checked before every step. Audit event `automation.workflow.run`.
+A grant-started run acts with the permission list of the version it runs plus the script basic set, as a scheduled run or a run now of the same version does: a step the list does not allow is refused with `403` `STEP_NOT_PERMITTED` and nothing runs, and a step it allows starts. A grant never starts a version that calls other workflows (`409` `WORKFLOW_CALLS_OTHER_WORKFLOWS` above), and the engine refuses any call a grant-bound run reaches, so a grant-bound run runs only the one approved version. The grant decides only which approved version it may start and in which tenant. A grant-bound run is bounded to 500 steps, 250 loop iterations, 10 parallel branches at once and 15 minutes, and the run guard is checked before every step. Audit event `automation.workflow.run`.
 
 #### Content approvals
 
@@ -4651,7 +4700,7 @@ The controller holds no workflow-signing key. A publication is re-verified at ev
 
 #### Script step
 
-A workflow step of `type: script` runs a library script on devices of the execution's tenant. It runs only in one of two places: the workflow a grant started, or an execution of a workflow version published with a tap. Anywhere else (a nested workflow, including a child of a grant-started run, a fan-out worker, an unpublished version) the engine refuses the run with nothing queued. The tail of a grant-started run resumed after an approval gate still runs its script steps, bound to the same grant.
+A workflow step of `type: script` runs a library script on devices of the execution's tenant. It runs only in one of two places: the workflow a grant started, or an execution of a workflow version published with a tap. Anywhere else (a nested workflow, a fan-out worker, an unpublished version) the engine refuses the run with nothing queued. A grant-started run calls no other workflow. The tail of a grant-started run resumed after an approval gate still runs its script steps, bound to the same grant.
 
 Step `config` keys in both places: `script_id` (required), `script_version` (required; the step never runs the latest), `parameters`, `devices` or `device_filter` (resolved through the fleet query inside the execution's tenant; a device or filter reaching another tenant refuses the whole step), `timeout`, `shell`, `execution_context` and `capture_output`. An inline script, a script path, a command and secret bindings are refused. A step whose `config` sets `generate_api_key` or `api_key_ttl`, with any value, is refused before anything is queued, with the message create and update give: a script run is never given an API key. In a restricted run parameters must be literal values for parameters the approved version declares, and the step is judged by the script evaluator under the script's owner tenant's mode; the step waits for the queued results and publishes them to later steps as the variable `<step name>_result`. In a published run the publisher's tap covers the step through the publication's script binding, so there is no evaluator check and no wait for results: before anything is queued, the step's `script_id` and `script_version` must have a binding in the publication and the library version read now must have the bound approval hash. A step with no binding (a version published before bindings existed: publish it again) or whose library version changed since publication (rewritten, or its shell, timeout or parameter schema changed) is refused with nothing queued. A published run reads, pins and dispatches the script version from the library of the tenant that owns the workflow version: the run tenant for its own workflow, the owner tenant for an ancestor's version run in a descendant. A same-id script in the run tenant's library is never used for an ancestor's version, and a script only the run tenant holds is not found for it.
 

@@ -2418,7 +2418,8 @@ const (
 )
 
 // FleetDNAAttributes builds the attribute map the fleet index serves for a
-// steward: the flattened DNA fragments, ctrlTags merged into "tags",
+// steward: the flattened DNA fragments with "platform" and "arch" derived from
+// the reported "os" and "cpu_arch" (sdna.WithPlatformArch), ctrlTags merged into "tags",
 // "steward.version" set from info.Version when it is non-empty and no fragment
 // already supplied the key, and the steward.launcher.* attributes set by
 // SetLauncherAttributes from the info.Launcher* fields. The steward adds the
@@ -2434,7 +2435,7 @@ func FleetDNAAttributes(info *StewardInfo, ctrlTags []string) map[string]string 
 	}
 	var attrs map[string]string
 	if info.DNA != nil {
-		attrs = FlattenDNAFragments(info.DNA.Fragments)
+		attrs = sdna.WithPlatformArch(FlattenDNAFragments(info.DNA.Fragments))
 	}
 	if len(ctrlTags) > 0 {
 		attrs = MergeControllerTags(attrs, ctrlTags)
@@ -2564,6 +2565,7 @@ func (s *ControllerService) DeclareCapabilities(ctx context.Context, conn *regis
 		State:                  profile.State,
 		CommandTypes:           profile.CommandTypes,
 		SigningPayloadVersions: profile.SigningPayloadVersions,
+		Features:               profile.Features,
 	})
 }
 
@@ -2605,6 +2607,7 @@ func profileFromSnapshot(snap registry.CapabilitySnapshot) types.CapabilityProfi
 		State:                  types.CapabilityDeclared,
 		CommandTypes:           snap.CommandTypes,
 		SigningPayloadVersions: snap.SigningPayloadVersions,
+		Features:               snap.Features,
 	}
 }
 
@@ -2622,6 +2625,7 @@ func profileFromRecord(rec *business.StewardCapabilityRecord) types.CapabilityPr
 			State:                  types.CapabilityDeclared,
 			CommandTypes:           append([]int32(nil), rec.CommandTypes...),
 			SigningPayloadVersions: append([]uint32(nil), rec.SigningPayloadVersions...),
+			Features:               append([]string(nil), rec.Features...),
 		}
 	}
 	return pendingProfile()

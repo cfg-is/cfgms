@@ -73,7 +73,11 @@ type WorkflowHandler struct {
 	// (script-run-<id>, Epic #6900) from the script library; it is never read from the
 	// workflow store (Server, wired in SetWorkflowHandler). While unset, a run of such a
 	// name is refused.
-	scriptRuns      scriptRunDeriver
+	scriptRuns scriptRunDeriver
+	// runSignatures verifies a person's run signature on a run now of a library
+	// script (Server, wired in SetWorkflowHandler). While unset a request that
+	// carries one is refused.
+	runSignatures   runSignatureVerifier
 	fanoutTargetsFn func(w http.ResponseWriter, r *http.Request, req fanoutTargetRequest) (fanoutTargetSet, fanoutTargetOutcome)
 	fanoutRecheckFn func(r *http.Request, own, target string) bool
 	// fanoutsStarting holds the caller tenants with a fan-out being started in this
@@ -1020,6 +1024,11 @@ type ExecuteWorkflowRequest struct {
 	// (409 CONTENT_HASH_MISMATCH) unless the version the request resolves has exactly that
 	// content, so a client never runs content other than what it showed.
 	ContentHash string `json:"content_hash,omitempty"`
+	// RunSignature, optional, is the caller's signature over this run now of a
+	// library script (script-run-<id> only, Epic #6900): what a locked steward needs
+	// to run it. The run is refused, with nothing started, unless it verifies as the
+	// caller's signature over exactly the run this request starts (admitRunSignature).
+	RunSignature *RunSignatureRequest `json:"run_signature,omitempty"`
 }
 
 // suppliedValues merges the request's variables and inputs into one map; an input
@@ -1069,6 +1078,9 @@ func (h *WorkflowHandler) handleExecuteWorkflow(w http.ResponseWriter, r *http.R
 	}
 	run, ok := h.resolveManualRun(w, r, principal, rs, name, &req)
 	if !ok {
+		return
+	}
+	if req.RunSignature != nil && !h.admitRunSignature(w, r, principal, &run, &req) {
 		return
 	}
 	h.startManualRun(w, r, principal, run, req.suppliedValues())

@@ -977,6 +977,10 @@ func TestLocalCapabilitiesDerivedFromBuild(t *testing.T) {
 	assert.Equal(t, "steward-1", caps.StewardID)
 	assert.Equal(t, types.SupportedSigningPayloadVersions(), caps.SigningPayloadVersions)
 	assert.Contains(t, caps.SigningPayloadVersions, types.SigningPayloadV2)
+	assert.Equal(t, []string{types.FeatureLockedLibraryRun}, caps.Features,
+		"this build runs a person-signed library run while locked")
+	assert.Equal(t, caps.Features, types.NormalizeDeclaredFeatures(caps.Features),
+		"the declared names survive the receiver's normalisation")
 
 	require.Len(t, caps.CommandTypes, len(protoToCommandType))
 	for i, n := range caps.CommandTypes {
@@ -993,6 +997,7 @@ func TestCapabilitiesRoundTrip(t *testing.T) {
 		StewardID:              "steward-1",
 		CommandTypes:           []int32{1, 2, 13},
 		SigningPayloadVersions: []uint32{1, 2},
+		Features:               []string{types.FeatureLockedLibraryRun, "other_feature"},
 	}
 
 	pb := capabilitiesToProto(in)
@@ -1000,13 +1005,35 @@ func TestCapabilitiesRoundTrip(t *testing.T) {
 	assert.Equal(t, in.CommandTypes, pb.GetCommandTypes())
 	assert.Equal(t, in.SigningPayloadVersions, pb.GetSigningPayloadVersions())
 	assert.Equal(t, "steward-1", pb.GetStewardId())
+	assert.Equal(t, in.Features, pb.GetFeatures())
 
-	out := capabilitiesFromProto(pb)
+	// Through the encoded bytes, as on the wire.
+	raw, err := proto.Marshal(pb)
+	require.NoError(t, err)
+	decoded := &transportpb.StewardCapabilities{}
+	require.NoError(t, proto.Unmarshal(raw, decoded))
+
+	out := capabilitiesFromProto(decoded)
 	assert.Equal(t, in, out)
 
 	// The copy is independent of the wire message.
 	pb.CommandTypes[0] = 99
+	pb.Features[0] = "changed"
 	assert.Equal(t, int32(1), in.CommandTypes[0])
+	assert.Equal(t, types.FeatureLockedLibraryRun, in.Features[0])
+}
+
+// A declaration from a steward built before features existed carries none; it
+// decodes with no features and its other lists unchanged.
+func TestCapabilitiesWithoutFeaturesDecodeAsNone(t *testing.T) {
+	pb := &transportpb.StewardCapabilities{CommandTypes: []int32{1}, SigningPayloadVersions: []uint32{1}, StewardId: "s"}
+	raw, err := proto.Marshal(pb)
+	require.NoError(t, err)
+	decoded := &transportpb.StewardCapabilities{}
+	require.NoError(t, proto.Unmarshal(raw, decoded))
+	out := capabilitiesFromProto(decoded)
+	assert.Empty(t, out.Features)
+	assert.Equal(t, []int32{1}, out.CommandTypes)
 }
 
 func TestCapabilitiesNil(t *testing.T) {

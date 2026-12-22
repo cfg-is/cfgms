@@ -187,6 +187,11 @@ type runStart struct {
 	// A start made by a run passes every grant that applies: each must reach every
 	// target, and the content must be approved for automation.
 	alsoUnder []*AutomationGrant
+	// automatic is set by relayStart for a start a trigger's run asks through the relay
+	// when no grant applies to it: the start stays a person start, and the version it
+	// names is held to the rule of a trigger's run, published with a Publication that
+	// verifies now and calling no other workflow.
+	automatic bool
 }
 
 // actsUnderGrant reports whether the start runs under a grant: a grant start or a
@@ -269,7 +274,8 @@ type runStartPlan struct {
 // is dropped, with none left the start is refused; a trigger fired for an event is
 // narrowed to the event's tenant; the content (a trigger's pinned version exists, its Publication verifies
 // now and its content hash is the pinned one; a person's pinned version likewise, and a
-// person's unpinned version that carries a Publication verifies now; under a
+// person's unpinned version that carries a Publication verifies now; a trigger's, a
+// grant's and a pinned version calls no other workflow; under a
 // grant the version is approved for automation in every target). On a refusal the plan
 // is nil before the targets are resolved and carries the targets and dropped tenants
 // after.
@@ -682,10 +688,12 @@ func (s *Server) unboundMayTriggerIn(ctx context.Context, p *Principal, tenantID
 }
 
 // runStartContent checks the content and records it on plan: a trigger's pinned version
-// (triggerContent); the version a person or grant start names (namedContentRefusal);
-// under a grant (a grant start, or a trigger under grant authority) the version must be
-// approved for automation in every target, the way the grant workflow
-// route evaluates it, with the content's owner tenant as the owner of the version.
+// (triggerContent); the version a person or grant start names (namedContentRefusal); a
+// start that runs only the one version it names, and a start a trigger's run asks
+// through the relay, calls no other workflow (callsOtherWorkflowsRefusal); under a grant (a grant start, or a trigger under grant
+// authority) the version must be approved for automation in every target, the way the
+// grant workflow route evaluates it, with the content's owner tenant as the owner of the
+// version.
 func (s *Server) runStartContent(ctx context.Context, start runStart, plan *runStartPlan) *trigger.FireRefusal {
 	vw, owner := start.content.vw, start.content.owner
 	switch start.origin {
@@ -695,9 +703,12 @@ func (s *Server) runStartContent(ctx context.Context, start runStart, plan *runS
 			return refusal
 		}
 	default:
-		if refusal := s.namedContentRefusal(ctx, start.origin, start.content); refusal != nil {
+		if refusal := s.namedContentRefusal(ctx, start); refusal != nil {
 			return refusal
 		}
+	}
+	if refusal := callsOtherWorkflowsRefusal(start, plan, vw); refusal != nil {
+		return refusal
 	}
 	if start.actsUnderGrant(plan) {
 		if refusal := s.approvedForAutomation(ctx, start.env, plan, vw, owner); refusal != nil {
@@ -708,10 +719,38 @@ func (s *Server) runStartContent(ctx context.Context, start runStart, plan *runS
 	return nil
 }
 
+// callsOtherWorkflowsRefusal refuses, with calls_other_workflows, a start of a version
+// that calls other workflows (callsOtherWorkflows: a definition that cannot be inspected
+// counts as calling) when the start runs only the one version it names: a trigger's fire
+// or run now (pinned at set-up), a start under an automation grant (approved for
+// automation), a run of a version pinned by its owner's share, and a start a trigger's
+// run asks through the relay (automatic), which is held to the rule of the trigger's run
+// that asks. A called workflow
+// resolves at the latest version of its name, which no pin or approval covers. A
+// person's own run (an unpinned version of the person's own or an inherited library, and
+// each target of a fan-out of it) is not refused here: the engine checks each version it
+// calls when it loads (workflow.NewComposedWorkflowCheck).
+func callsOtherWorkflowsRefusal(start runStart, plan *runStartPlan, vw *workflow.VersionedWorkflow) *trigger.FireRefusal {
+	pinned := start.origin == runOriginTrigger || start.origin == runOriginGrant ||
+		start.actsUnderGrant(plan) || start.content.pinnedHash != "" || start.automatic
+	switch {
+	case !pinned:
+		return nil
+	case vw == nil:
+		return fireRefused(trigger.FireReasonAuthorizationUnavailable)
+	case callsOtherWorkflows(vw):
+		return fireRefused(trigger.FireReasonCallsOtherWorkflows)
+	}
+	return nil
+}
+
 // namedContentRefusal checks the content a person or grant start names: a pinned version
-// (a share record's) must carry a Publication of the pinned hash that verifies now, and a
-// person's unpinned version must pass personPublicationRefusal.
-func (s *Server) namedContentRefusal(ctx context.Context, origin runOrigin, content runContent) *trigger.FireRefusal {
+// (a share record's) must carry a Publication of the pinned hash that verifies now; a
+// version a trigger's run names through the relay (automatic) must be published now
+// (automaticPublicationRefusal); and a person's unpinned version must pass
+// personPublicationRefusal.
+func (s *Server) namedContentRefusal(ctx context.Context, start runStart) *trigger.FireRefusal {
+	content := start.content
 	vw, owner := content.vw, content.owner
 	switch {
 	case content.pinnedHash != "":
@@ -721,10 +760,45 @@ func (s *Server) namedContentRefusal(ctx context.Context, origin runOrigin, cont
 		if hash, err := s.publishedContentHash(ctx, owner, vw); err != nil || hash != content.pinnedHash {
 			return fireRefused(trigger.FireReasonVersionNotVerified)
 		}
-	case origin == runOriginPerson:
+	case start.automatic:
+		return s.automaticPublicationRefusal(ctx, vw, owner)
+	case start.origin == runOriginPerson:
 		return s.personPublicationRefusal(ctx, vw, owner)
 	}
 	return nil
+}
+
+// automaticPublicationRefusal refuses, with version_not_verified, a start a trigger's run
+// asks through the relay (automatic) of a version that is not published now, as the
+// trigger's own pinned version would be refused (loadPublishedVersion): a script's
+// one-step workflow must be exactly what its script version builds in owner, with a
+// person's tapped publish of that script version standing (verifiedScriptRunVersion); any
+// other version must carry a Publication that verifies now in owner. A publication state
+// that cannot be decided is authorization_unavailable.
+func (s *Server) automaticPublicationRefusal(ctx context.Context, vw *workflow.VersionedWorkflow, owner string) *trigger.FireRefusal {
+	switch {
+	case vw == nil:
+		return fireRefused(trigger.FireReasonVersionNotVerified)
+	case workflow.IsScriptRunName(vw.Name):
+		_, _, err := s.verifiedScriptRunVersion(ctx, owner, vw)
+		return scriptRunPublicationRefusal(err)
+	case vw.Publication == nil:
+		return fireRefused(trigger.FireReasonVersionNotVerified)
+	}
+	return s.personPublicationRefusal(ctx, vw, owner)
+}
+
+// scriptRunPublicationRefusal is the refusal of verifiedScriptRunVersion's err: none for
+// nil, authorization_unavailable when the publication could not be read, else
+// version_not_verified.
+func scriptRunPublicationRefusal(err error) *trigger.FireRefusal {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, errScriptRunUnavailable):
+		return fireRefused(trigger.FireReasonAuthorizationUnavailable)
+	}
+	return fireRefused(trigger.FireReasonVersionNotVerified)
 }
 
 // personPublicationRefusal refuses a person's start of vw, held by owner, when vw carries
@@ -971,12 +1045,13 @@ func missingLongEnough(last *trigger.FireRecord, reason string, now time.Time) b
 		!last.Since.IsZero() && now.Sub(last.Since) >= ownerMissingStopAfter
 }
 
-// noTargetReason is the refusal of a start that kept no target. A person or grant start
-// has one run tenant: its drop reason. A trigger refuses with owner_lost_access when
-// every tenant was dropped for it, else no_target.
+// noTargetReason is the refusal of a start that kept no target. A start with no
+// candidate tenant at all (a clients scope whose tenant has no active client) refuses
+// with no_target. A person or grant start has one run tenant: its drop reason. A trigger
+// refuses with owner_lost_access when every tenant was dropped for it, else no_target.
 func noTargetReason(origin runOrigin, dropped []trigger.FireDroppedTenant) string {
 	if len(dropped) == 0 {
-		return trigger.FireReasonOwnerLostAccess
+		return trigger.FireReasonNoTarget
 	}
 	if origin != runOriginTrigger {
 		return dropped[0].Reason
@@ -1340,9 +1415,11 @@ type relayGrantRef struct{ tenant, id string }
 // tenants in its reach, and the content approved for automation there. A person's start
 // becomes a grant start of the first grant, held to the others too; a trigger's run now
 // keeps the trigger's own checks and is held to every grant of the run that asks. A
-// start by any other relay principal (a person's, a key's or an unbound trigger's run)
-// is the start it was. The trigger and the grants are read fresh; when that cannot be
-// decided the start is refused.
+// person's start asked by a trigger's run under no grant stays a person start held to
+// the rule of the trigger's run (automatic): the version it names is published, its
+// Publication verifies now, and it calls no other workflow. A start by a person's or a
+// key's run is the start it was. The trigger and the grants are read fresh; when that
+// cannot be decided the start is refused.
 func (s *Server) relayStart(ctx context.Context, start runStart) (runStart, *trigger.FireRefusal) {
 	p := start.person
 	if p == nil || p.Channel != AuthChannelRelay || p.RunOrigin == nil || start.origin == runOriginGrant {
@@ -1350,6 +1427,7 @@ func (s *Server) relayStart(ctx context.Context, start runStart) (runStart, *tri
 	}
 	ranNow := start.origin == runOriginTrigger
 	start, refusal := s.relayGrants(ctx, start, *p.RunOrigin)
+	start.automatic = start.origin == runOriginPerson && p.RunOrigin.Kind == business.RunOriginTrigger
 	if refusal != nil && ranNow {
 		// A refusal about the run that asks is the run-now caller's: never stored on the
 		// trigger it runs now, never a stop.

@@ -364,6 +364,16 @@ func newEventID() string {
 	return fmt.Sprintf("evt_%d", time.Now().UnixNano())
 }
 
+// reservedEnvelopeShells maps each envelope Shell value that is not a script shell
+// to the purpose it is reserved for: a steward action (ActionShell), a terminal
+// session (TerminalShell) and a person's library-script run (LibraryRunShell,
+// which binds a library script's identity, hash and inputs, never inline content).
+var reservedEnvelopeShells = map[string]string{
+	operatorpayload.ActionShell:     "steward actions",
+	operatorpayload.TerminalShell:   "terminal sessions",
+	operatorpayload.LibraryRunShell: "library-script runs",
+}
+
 // preflightScriptSignature verifies the script signature of a CommandExecuteScript
 // command before goroutine dispatch. Returns ErrUnauthenticatedCommand on rejection.
 //
@@ -389,16 +399,11 @@ func (h *Handler) preflightScriptSignature(cmd *cpTypes.Command) error {
 	shellStr, _ := cmd.Params["shell"].(string)
 	scriptContentB64, _ := cmd.Params["script_content"].(string)
 
-	// A steward action envelope is signed with Shell = ActionShell. That value is not
-	// a script shell: refuse it here, before any verification or execution, so a
-	// captured action envelope re-sent as EXECUTE_SCRIPT is never run as a script.
-	if shellStr == operatorpayload.ActionShell {
-		return fmt.Errorf("%w: shell %q is reserved for steward actions", ErrUnauthenticatedCommand, shellStr)
-	}
-
-	// Likewise a terminal-open envelope (Shell = TerminalShell) is never a script.
-	if shellStr == operatorpayload.TerminalShell {
-		return fmt.Errorf("%w: shell %q is reserved for terminal sessions", ErrUnauthenticatedCommand, shellStr)
+	// An envelope signed for another purpose carries a Shell that is not a script
+	// shell: refuse it here, before any verification or execution, so a captured
+	// envelope re-sent as EXECUTE_SCRIPT is never run as a script.
+	if purpose, reserved := reservedEnvelopeShells[shellStr]; reserved {
+		return fmt.Errorf("%w: shell %q is reserved for %s", ErrUnauthenticatedCommand, shellStr, purpose)
 	}
 
 	isLibraryScript := scriptID != ""

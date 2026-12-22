@@ -19,6 +19,7 @@ import (
 	"github.com/cfgis/cfgms/features/workflow"
 	"github.com/cfgis/cfgms/features/workflow/trigger"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
@@ -298,4 +299,72 @@ func TestRunWorkflowTrigger_FireRefusedWhenTheDerivedContentIsNotThePin(t *testi
 		f.receive(t, testRootTenantID, "1.0.0", "#!/bin/bash\necho root copy\n")
 		assert.Equal(t, trigger.FireReasonVersionNotFound, f.fireRefusedFor(t, tr))
 	})
+}
+
+// relayExecute posts a run of the fixture script's one-step workflow at version with the
+// stored run inputs to the real execute handler, as a script of a run with origin asks
+// it through the relay.
+func (f *rwTriggers) relayExecute(t *testing.T, origin business.RunOrigin, version string) *httptest.ResponseRecorder {
+	t.Helper()
+	body, err := json.Marshal(ExecuteWorkflowRequest{Version: version, Inputs: storedInputs()})
+	require.NoError(t, err)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/workflows/"+f.name+"/execute", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req = withPrincipal(req, relayAs(publishTenant, origin))
+	req = mux.SetURLVars(req, map[string]string{"id": f.name})
+	rec := httptest.NewRecorder()
+	f.srv.workflowHandler.handleExecuteWorkflow(rec, req)
+	return rec
+}
+
+// TestRunWorkflowTrigger_RunOfATriggerStartsAPublishedScriptRunThroughTheRelay: a script of
+// a run of a trigger under no grant starts a published script version's one-step
+// workflow through the relay, and it runs; a script version no person published is
+// refused 409 VERSION_NOT_PUBLISHED and nothing more is queued. The start check holds the
+// relay start to the published script version itself: the one-step workflow of the
+// unpublished version is refused version_not_verified, and once what the publisher set
+// up is revoked, the published version is refused too.
+func TestRunWorkflowTrigger_RunOfATriggerStartsAPublishedScriptRunThroughTheRelay(t *testing.T) {
+	f := newRWTriggers(t)
+	tr := f.created(t, map[string]interface{}{
+		"name": "nightly-probe", "type": "schedule", "variables": storedInputs(),
+		"schedule": map[string]interface{}{"cron_expression": "0 2 * * *", "timezone": "UTC", "enabled": true},
+	})
+	stored, err := f.mgr.GetTrigger(context.WithValue(context.Background(), ctxkeys.TenantID, publishTenant), tr.ID)
+	require.NoError(t, err)
+	triggerRun := *trigger.RunOrigin(stored, nil, time.Now())
+
+	rec := f.relayExecute(t, triggerRun, "1.0.0")
+	require.Equal(t, http.StatusAccepted, rec.Code, rec.Body.String())
+	id, _ := decodeMap(t, rec)["execution_id"].(string)
+	done := f.finishedExec(t, id)
+	require.Equal(t, workflow.StatusCompleted, done.GetStatus(), done.GetError())
+	require.NotNil(t, done.Record)
+	assert.Equal(t, workflow.RunInitiatorRelay, done.Record.StartedBy.Kind)
+	f.assertQueuedStored(t)
+
+	f.receive(t, publishTenant, "2.0.0", "#!/bin/bash\necho unpublished\n")
+	depth := f.queue.GetTotalQueueDepth()
+	rec = f.relayExecute(t, triggerRun, "2.0.0")
+	require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+	assert.Equal(t, "VERSION_NOT_PUBLISHED", decodeMap(t, rec)["code"])
+	assert.Equal(t, depth, f.queue.GetTotalQueueDepth(), "nothing more is queued")
+
+	check := func(version string) *trigger.FireRefusal {
+		c, err := buildScriptRunContent(f.libraryVersion(t, publishTenant, version), publishTenant)
+		require.NoError(t, err)
+		_, refusal := f.srv.authorizeRunStart(context.Background(), runStart{origin: runOriginPerson,
+			person: relayAs(publishTenant, triggerRun), tenant: publishTenant, content: runContent{vw: c.vw, owner: publishTenant}})
+		return refusal
+	}
+	assert.Nil(t, check("1.0.0"), "the published script version's one-step workflow starts")
+	refusal := check("2.0.0")
+	require.NotNil(t, refusal, "the unpublished script version's one-step workflow is refused")
+	assert.Equal(t, trigger.FireReasonVersionNotVerified, refusal.Reason)
+
+	_, err = f.srv.recordSetUpRevocation(context.Background(), f.person.ID, "admin", time.Now())
+	require.NoError(t, err)
+	refusal = check("1.0.0")
+	require.NotNil(t, refusal, "a publish that no longer stands is refused")
+	assert.Equal(t, trigger.FireReasonVersionNotVerified, refusal.Reason)
 }
