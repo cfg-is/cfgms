@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -34,6 +35,8 @@ import (
 // run store, the real execution queue, dispatcher, relay handler and workflow engine.
 // The origin check is the server's RunOriginLive, the liveness part of the one start
 // check, wired into the dispatcher, the relay and the engine as production wires it.
+// No wait here has a window of its own (see await): every commit of the file-backed
+// stores is an fsync, whose cost on a loaded runner is unbounded in practice.
 
 // accessFixture is the trigger fire fixture plus the run's dispatch and relay chain.
 type accessFixture struct {
@@ -55,9 +58,9 @@ type accessFixture struct {
 	library *script.TenantScriptRepository
 	vs      *script.VersionedScript
 	wf      *script.ContentScopeWorkflow
-	// stepChecks counts the engine's origin checks: a test waits on it to know a
-	// step's check was made, never on a step's status.
-	stepChecks atomic.Int64
+	// hold, when armed, stops the engine right after its next origin check: the step
+	// is admitted and has not finished until the test lets it go.
+	hold atomic.Pointer[stepHold]
 }
 
 func newAccessFixture(t *testing.T) *accessFixture {
@@ -86,10 +89,14 @@ func newAccessFixture(t *testing.T) *accessFixture {
 	hash, err := workflow.CanonicalWorkflowHash(vw)
 	require.NoError(t, err)
 	a.wf = &script.ContentScopeWorkflow{OwnerTenant: tsMSPA, ID: "access-wf", Version: "1.0.0", ContentHash: hash}
-	// The real check, counted.
+	// The real check; an armed hold keeps its answer back until the test releases it.
 	f.engine.SetRunOriginCheck(func(ctx context.Context, origin business.RunOrigin, tenantID string) (string, error) {
-		defer a.stepChecks.Add(1)
-		return f.server.RunOriginLive(ctx, origin, tenantID)
+		reason, err := f.server.RunOriginLive(ctx, origin, tenantID)
+		if h := a.hold.Swap(nil); h != nil {
+			close(h.admitted)
+			<-h.release
+		}
+		return reason, err
 	})
 	a.start(t)
 	return a
@@ -186,12 +193,11 @@ func (a *accessFixture) queueRun(t *testing.T, device string, origin business.Ru
 func (a *accessFixture) dispatchRunning(t *testing.T, r accessRun) {
 	t.Helper()
 	a.d.OnHeartbeat(r.device)
-	require.Eventually(t, func() bool {
+	await(t, 10*time.Millisecond, func() bool {
 		_, err := a.runs.LookupGrant(r.device, r.execID)
 		return err == nil
-	}, 5*time.Second, 10*time.Millisecond, "the dispatcher created the run's grant")
-	require.Eventually(t, func() bool { return len(a.sentTo(r.device)) > 0 }, 5*time.Second, 10*time.Millisecond,
-		"the dispatcher sent the run")
+	}, "the dispatcher created the run's grant")
+	await(t, 10*time.Millisecond, func() bool { return len(a.sentTo(r.device)) > 0 }, "the dispatcher sent the run")
 }
 
 func (a *accessFixture) relayCall(t *testing.T, r accessRun) int {
@@ -313,15 +319,43 @@ func TestRunAccessEnds_WhenItsTimeoutPasses(t *testing.T) {
 	ciReportOnFailure(t)
 	a := newAccessFixture(t)
 	origin := a.origins(t)["person disabled"].origin
-	r := a.queueRun(t, a.device(t), origin, time.Second)
-	a.dispatchRunning(t, r)
-	require.Equal(t, http.StatusOK, a.relayCall(t, r))
+	r, grant := a.servedWithinTimeout(t, origin)
 
-	require.Eventually(t, func() bool {
+	await(t, 50*time.Millisecond, func() bool {
 		_, err := a.runs.LookupGrant(r.device, r.execID)
 		return errors.Is(err, controllerrun.ErrGrantNotFound)
-	}, 5*time.Second, 50*time.Millisecond, "the grant expires with the execution's timeout")
+	}, "the grant expires with the execution's timeout")
+	assert.False(t, time.Now().Before(grant.ExpiresAt), "the grant was gone only once its timeout had passed")
 	assert.Equal(t, http.StatusForbidden, a.relayCall(t, r), "a relay call after the timeout is refused")
+}
+
+// servedWithinTimeout dispatches a run with a short timeout and returns it once a
+// relay call was served while its grant lived. The expiry is real wall-clock time,
+// so a slow runner can use up the whole timeout before the call is answered; that
+// attempt proves nothing either way, and it is repeated with twice the timeout. A
+// refusal before the grant's expiry fails the test.
+func (a *accessFixture) servedWithinTimeout(t *testing.T, origin business.RunOrigin) (accessRun, *controllerrun.ExecutionGrant) {
+	t.Helper()
+	for timeout := time.Second; timeout <= 5*time.Minute; timeout *= 2 {
+		r := a.queueRun(t, a.device(t), origin, timeout)
+		a.d.OnHeartbeat(r.device)
+		// The send follows the grant's creation, and stays visible after it expired.
+		await(t, 10*time.Millisecond, func() bool { return len(a.sentTo(r.device)) > 0 }, "the dispatcher sent the run")
+		grant, err := a.runs.LookupGrant(r.device, r.execID)
+		if errors.Is(err, controllerrun.ErrGrantNotFound) {
+			continue
+		}
+		require.NoError(t, err)
+		require.Equal(t, timeout, grant.ExpiresAt.Sub(grant.CreatedAt), "the grant lives exactly the execution's timeout")
+		status := a.relayCall(t, r)
+		if status != http.StatusOK && !time.Now().Before(grant.ExpiresAt) {
+			continue
+		}
+		require.Equal(t, http.StatusOK, status, "served while the grant lives")
+		return r, grant
+	}
+	require.FailNow(t, "no relay call was answered within the run's timeout")
+	return accessRun{}, nil
 }
 
 // TestRunAccessEnds_WhenTheSendFails: a command that could not be sent leaves no usable
@@ -333,10 +367,10 @@ func TestRunAccessEnds_WhenTheSendFails(t *testing.T) {
 	r := a.queueRun(t, a.device(t), origin, 5*time.Minute)
 	a.cp.fail.Store(true)
 	a.d.OnHeartbeat(r.device)
-	require.Eventually(t, func() bool {
+	await(t, 10*time.Millisecond, func() bool {
 		_, err := a.runs.LookupGrant(r.device, r.execID)
 		return errors.Is(err, controllerrun.ErrGrantConsumed)
-	}, 5*time.Second, 10*time.Millisecond, "the failed send ended the grant")
+	}, "the failed send ended the grant")
 	assert.Equal(t, http.StatusForbidden, a.relayCall(t, r), "a relay call after a failed send is refused")
 	assert.Empty(t, a.sentTo(r.device))
 }
@@ -353,17 +387,16 @@ func TestRunAccessEnds_RevokedWhileQueued(t *testing.T) {
 			r := a.queueRun(t, a.device(t), c.origin, 5*time.Minute)
 			c.revoke(t)
 			a.d.OnHeartbeat(r.device)
-			require.Eventually(t, func() bool {
+			await(t, 10*time.Millisecond, func() bool {
 				state, err := a.queue.ActiveEntryState(r.device, r.execID)
 				return err == nil && state == ""
-			}, 5*time.Second, 10*time.Millisecond, "the queued entry is cancelled")
+			}, "the queued entry is cancelled")
 			assert.Empty(t, a.sentTo(r.device), "nothing is sent to the steward")
 			_, err := a.runs.LookupGrant(r.device, r.execID)
 			assert.ErrorIs(t, err, controllerrun.ErrGrantNotFound, "no grant is created")
 			assert.Equal(t, http.StatusForbidden, a.relayCall(t, r))
 			// The entry is removed first, then its job is ended: wait for the job.
-			require.Eventually(t, func() bool { return a.job(t, r).Status == controllerrun.JobStatusFailed },
-				5*time.Second, 10*time.Millisecond, "the job records that it was not delivered")
+			await(t, 10*time.Millisecond, func() bool { return a.job(t, r).Status == controllerrun.JobStatusFailed }, "the job records that it was not delivered")
 			job := a.job(t, r)
 			assert.Equal(t, controllerrun.ResultCodeNotDelivered, job.ResultCode)
 			assert.Equal(t, script.ReasonOriginRevoked, job.Stderr, "a reader sees the generic reason")
@@ -377,8 +410,7 @@ func TestRunAccessEnds_RevokedWhileQueued(t *testing.T) {
 		p := a.person(t, "acc-live", tsMSPA, false, setupPerms...)
 		r := a.queueRun(t, a.device(t), business.RunOrigin{Kind: business.RunOriginPerson, ID: p.ID}, 5*time.Minute)
 		a.dispatchRunning(t, r)
-		require.Eventually(t, func() bool { return len(a.sentTo(r.device)) == 1 }, 5*time.Second, 10*time.Millisecond,
-			"the command is sent")
+		await(t, 10*time.Millisecond, func() bool { return len(a.sentTo(r.device)) == 1 }, "the command is sent")
 	})
 }
 
@@ -447,10 +479,10 @@ func TestRunAccessEnds_ControllerRestartDuringARun(t *testing.T) {
 	a.dispatchRunning(t, queuedLive)
 	assert.Equal(t, http.StatusOK, a.relayCall(t, queuedLive))
 	a.d.OnHeartbeat(queuedRevoked.device)
-	require.Eventually(t, func() bool {
+	await(t, 10*time.Millisecond, func() bool {
 		state, err := a.queue.ActiveEntryState(queuedRevoked.device, queuedRevoked.execID)
 		return err == nil && state == ""
-	}, 5*time.Second, 10*time.Millisecond, "the revoked run's queued entry is cancelled after the restart")
+	}, "the revoked run's queued entry is cancelled after the restart")
 	assert.Empty(t, a.sentTo(queuedRevoked.device))
 }
 
@@ -483,24 +515,38 @@ func TestRunAccessEnds_RelayFailsClosed(t *testing.T) {
 	assert.Equal(t, http.StatusServiceUnavailable, a.relayCall(t, r), "no origin check wired, nothing served")
 }
 
-// twoStepVersion is a version of the fixture workflow whose first step runs for a
-// while and whose second step marks that it ran.
+// twoStepVersion is a version of the fixture workflow with two steps, each of which
+// marks that it ran.
 func twoStepVersion(version string) *workflow.VersionedWorkflow {
 	vw := publishTestWorkflow(version)
 	vw.Steps = []workflow.Step{
-		{Name: "first", Type: workflow.StepTypeDelay, Delay: &workflow.DelayConfig{Duration: 400 * time.Millisecond, Message: "first"}},
+		{Name: "first", Type: workflow.StepTypeDelay, Delay: &workflow.DelayConfig{Duration: time.Millisecond, Message: "first"}},
 		{Name: "second", Type: workflow.StepTypeDelay, Delay: &workflow.DelayConfig{Duration: time.Millisecond, Message: "second"}},
 	}
 	return vw
 }
 
-// waitStepChecked waits until the engine made an origin check after before (a count
-// read before the run started): the run's first step was admitted, and its next check
-// is the one a revocation made now reaches.
-func (a *accessFixture) waitStepChecked(t *testing.T, before int64) {
+// stepHold is one armed stop of the engine at a step's origin check.
+type stepHold struct{ admitted, release chan struct{} }
+
+// holdNextStep arms the hold before a run starts. wait returns once the run's first
+// step is admitted; release lets it run, so whatever the test does in between
+// happens before the next step's check, however long it takes.
+func (a *accessFixture) holdNextStep(t *testing.T) (wait, release func()) {
 	t.Helper()
-	require.Eventually(t, func() bool { return a.stepChecks.Load() > before }, 5*time.Second, time.Millisecond,
-		"the first step's origin check was made")
+	h := &stepHold{admitted: make(chan struct{}), release: make(chan struct{})}
+	a.hold.Store(h)
+	release = sync.OnceFunc(func() { close(h.release) })
+	// Runs before the engine's shutdown, which waits for the held run.
+	t.Cleanup(release)
+	return func() {
+		t.Helper()
+		select {
+		case <-h.admitted:
+		case <-testContext(t).Done():
+			require.FailNow(t, "the first step's origin check was never made")
+		}
+	}, release
 }
 
 // TestRunAccessEnds_RevokedRunStopsBeforeItsNextStep: a workflow run whose origin is
@@ -537,7 +583,7 @@ func TestRunAccessEnds_RevokedRunStopsBeforeItsNextStep(t *testing.T) {
 	t.Run("trigger", func(t *testing.T) {
 		owner := a.person(t, "acc-step-owner", tsMSPA, false, setupPerms...)
 		require.NoError(t, a.mgr.CreateTrigger(ctxFor(owner, tsMSPA), setupTrigger("acc-step", "2.0.0", nil)))
-		before := a.stepChecks.Load()
+		wait, release := a.holdNextStep(t)
 		reason, exec := a.fire(t, owner, "acc-step", nil)
 		require.Empty(t, reason)
 		origin, named := exec.Record.RunOrigin()
@@ -547,25 +593,28 @@ func TestRunAccessEnds_RevokedRunStopsBeforeItsNextStep(t *testing.T) {
 			AuthorizedAt: stored.AuthorizedAt.UTC(), StartedAt: origin.StartedAt}, origin)
 		assert.False(t, origin.StartedAt.IsZero())
 		assert.False(t, origin.StartedAt.After(exec.StartTime), "the run starts when its fire-time check began, before the engine start")
-		a.waitStepChecked(t, before)
+		wait()
 		require.NoError(t, a.mgr.DisableTrigger(ctxFor(owner, tsMSPA), "acc-step"))
+		release()
 		check(t, exec, trigger.FireReasonTriggerNotActive)
 	})
 	t.Run("person", func(t *testing.T) {
 		p := a.person(t, "acc-step-person", tsMSPA, false, setupPerms...)
-		before := a.stepChecks.Load()
+		wait, release := a.holdNextStep(t)
 		exec := start(t, business.RunOrigin{Kind: business.RunOriginPerson, ID: p.ID, StartedAt: time.Now().UTC()})
-		a.waitStepChecked(t, before)
+		wait()
 		a.mutatePerson(t, "acc-step-person", func(acct *account) { acct.Disabled = true })
+		release()
 		check(t, exec, runReasonPersonDisabled)
 	})
 	t.Run("grant", func(t *testing.T) {
 		id := a.newGrant(t, tsMSPA, nil)
-		before := a.stepChecks.Load()
+		wait, release := a.holdNextStep(t)
 		exec := start(t, business.RunOrigin{Kind: business.RunOriginGrant, ID: id, Tenant: tsMSPA})
-		a.waitStepChecked(t, before)
+		wait()
 		_, err := a.grants.Revoke(context.Background(), tsMSPA, id, "admin")
 		require.NoError(t, err)
+		release()
 		check(t, exec, trigger.FireReasonGrantRevoked)
 	})
 	t.Run("live origin runs every step", func(t *testing.T) {
@@ -628,11 +677,13 @@ func TestRunAccessEnds_RunNowOfAScriptRevoked(t *testing.T) {
 	running, waiting := "rw-dev-a", "rw-dev-b"
 	f.d.OnHeartbeat(running)
 	var g *controllerrun.ExecutionGrant
-	require.Eventually(t, func() bool {
+	// The grant is created before the send: wait for both, so the send of the running
+	// command is never counted against the revoked one below.
+	await(t, 10*time.Millisecond, func() bool {
 		var err error
 		g, err = f.runs.LookupGrant(running, entries[running])
-		return err == nil
-	}, 5*time.Second, 10*time.Millisecond, "the dispatcher sent the command and created its grant")
+		return err == nil && len(f.cp.SentCommands()) == 1
+	}, "the dispatcher sent the command and created its grant")
 	assert.Equal(t, want, g.Origin, "the relay grant carries the origin")
 	require.Equal(t, http.StatusOK, f.relay.call(t, running, entries[running], http.MethodGet, "/api/v1/stewards", "").status)
 
@@ -649,10 +700,10 @@ func TestRunAccessEnds_RunNowOfAScriptRevoked(t *testing.T) {
 
 	sentBefore := len(f.cp.SentCommands())
 	f.d.OnHeartbeat(waiting)
-	require.Eventually(t, func() bool {
+	await(t, 10*time.Millisecond, func() bool {
 		state, err := f.queue.ActiveEntryState(waiting, entries[waiting])
 		return err == nil && state == ""
-	}, 5*time.Second, 10*time.Millisecond, "the queued command is cancelled")
+	}, "the queued command is cancelled")
 	assert.Len(t, f.cp.SentCommands(), sentBefore, "nothing is sent for the revoked run")
 	_, err = f.runs.LookupGrant(waiting, entries[waiting])
 	assert.ErrorIs(t, err, controllerrun.ErrGrantNotFound)
@@ -738,10 +789,10 @@ func TestRunAccessEnds_RevocationIsPermanent(t *testing.T) {
 			assert.Equal(t, c.reason, reason, "undoing the revocation does not revive the run")
 			assert.Equal(t, http.StatusForbidden, a.relayCall(t, running), "the running command stays refused")
 			a.d.OnHeartbeat(queued.device)
-			require.Eventually(t, func() bool {
+			await(t, 10*time.Millisecond, func() bool {
 				state, err := a.queue.ActiveEntryState(queued.device, queued.execID)
 				return err == nil && state == ""
-			}, 5*time.Second, 10*time.Millisecond, "the queued command is cancelled")
+			}, "the queued command is cancelled")
 			assert.Empty(t, a.sentTo(queued.device), "nothing is sent")
 		})
 	}
@@ -856,9 +907,9 @@ func TestRunAccessEnds_ReEnableIsStampedAndAnUnrecordedRunNowCallerFailsClosed(t
 func tickAfter(t *testing.T, ts time.Time) time.Time {
 	t.Helper()
 	var now time.Time
-	require.Eventually(t, func() bool {
+	await(t, time.Millisecond, func() bool {
 		now = time.Now().UTC()
 		return now.After(ts)
-	}, 5*time.Second, time.Millisecond)
+	}, "the clock advances")
 	return now
 }
