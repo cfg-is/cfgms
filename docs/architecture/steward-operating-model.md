@@ -1749,7 +1749,20 @@ library-run signature never authorizes an inline script.
 These runs need a controller that sends a person-signed run. A steward whose build
 runs them declares the `locked_library_run_v1` feature in its
 [capability declaration](#capability-declaration-issue-6310); a steward without it
-refuses every library script while locked.
+refuses every library script while locked. The controller does not send it one.
+It decides only from a settled connection: one that declared, or one the end of
+its grace period settled at the floor profile. A connection still pending is
+waited on until its start plus 7 s, a little past the 5 s grace period. A person's
+library run for a locked steward whose settled connection does not declare the
+feature (the floor profile included) ends `failed` with result code
+`locked_run_unsupported`, and any relay grant an earlier send of it left live is
+ended. The retry of an idempotent run ends `failed` without that code, because an
+earlier attempt ran. When the capabilities cannot be read (this node holds no
+connection for the steward, or the connection is still pending after the wait)
+nothing is sent, the job is not ended and the queue entry stays dispatched. The
+queue's maintenance sweep, every 5 minutes, re-queues a dispatched entry that has
+had no completion for the dispatch timeout (1 hour by default), so the run is
+tried again after about an hour.
 
 Each command passes these steps in order; the first failure refuses it:
 
