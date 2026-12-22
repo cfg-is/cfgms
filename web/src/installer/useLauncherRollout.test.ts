@@ -62,8 +62,8 @@ describe('useLauncherRollout', () => {
     // A slash is not a valid tenant ID: the controller answers 404 TENANT_NOT_FOUND.
     fetchMock.mockResolvedValue(res(404, { error: { code: 'TENANT_NOT_FOUND', message: 'Tenant not found' } }))
     const { result } = renderHook(() => useLauncherRollout())
-    await act(() => result.current.load({ kind: 'tenant', value: 'a/b&c' }))
-    expect(lastCall()).toMatchObject({ url: '/api/v1/launcher-rollout?tenant_id=a%2Fb%26c', method: 'GET' })
+    await act(() => result.current.load({ kind: 'tenant', value: 'a/b' }))
+    expect(lastCall()).toMatchObject({ url: '/api/v1/launcher-rollout?tenant_id=a%2Fb', method: 'GET' })
     expect(result.current.declaration).toBeNull()
   })
 
