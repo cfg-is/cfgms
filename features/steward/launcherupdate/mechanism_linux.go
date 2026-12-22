@@ -214,6 +214,11 @@ const (
 	stopGuardTimeout = 30 * time.Second
 )
 
+// GuardFacility names the OS facility the guard runs through on this OS.
+// Preflight returns ErrUnsupported when it is not available on the host
+// (systemctl not at its fixed path, or no systemd unit directory).
+const GuardFacility = "systemd"
+
 // NewGuardSpawner returns the spawner that starts the guard as the systemd
 // unit cfgms-launcher-guard.service.
 func NewGuardSpawner() GuardSpawner { return newSystemdSpawner(DefaultPaths().Root) }

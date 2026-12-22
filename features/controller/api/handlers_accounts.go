@@ -638,7 +638,7 @@ func (s *Server) loadAccountFromStore(ctx context.Context, username, tenantHint 
 		Username:    m.Metadata["username"],
 		TenantID:    m.TenantID,
 		Permissions: parsePermissions(m.Metadata["permissions"]),
-		CreatedAt:   m.CreatedAt,
+		CreatedAt:   accountCreatedAt(m.Metadata, m.CreatedAt),
 	}
 	// Issue #2919: restore root-scoped accounts. They are stored under the
 	// "system" sentinel tenant; the metadata flag is the authoritative marker.
@@ -790,6 +790,17 @@ func decodeMetadataJSON[T any](metadata map[string]string, key string, dst *T) {
 	if err := json.Unmarshal([]byte(raw), &v); err == nil {
 		*dst = v
 	}
+}
+
+// accountCreatedAt is the creation date of an account record: the created_at
+// metadata it was stored with, set once when the account was created. recordTime,
+// the store's time of the latest write of the record, is used only when that value
+// is missing or does not parse; it moves on every write, so it is never preferred.
+func accountCreatedAt(metadata map[string]string, recordTime time.Time) time.Time {
+	if createdAt := metaTime(metadata, "created_at"); !createdAt.IsZero() {
+		return createdAt
+	}
+	return recordTime
 }
 
 // retainOnReset keeps, on a reset (upsert) of existing, its identity (ID, creation
@@ -1679,12 +1690,6 @@ func (s *Server) handleListAccounts(w http.ResponseWriter, r *http.Request) {
 		if !listed {
 			continue
 		}
-		createdAt := meta.CreatedAt
-		if ts, ok := meta.Metadata["created_at"]; ok {
-			if t, parseErr := time.Parse(time.RFC3339, ts); parseErr == nil {
-				createdAt = t
-			}
-		}
 		hasOutstandingLink := outstandingLinkInMetadata(meta.Metadata)
 
 		info := AccountInfo{
@@ -1694,7 +1699,7 @@ func (s *Server) handleListAccounts(w http.ResponseWriter, r *http.Request) {
 			RootScope:                    rootScope,
 			Permissions:                  parsePermissions(meta.Metadata["permissions"]),
 			Disabled:                     meta.Metadata["disabled"] == "true", // Issue #3126
-			CreatedAt:                    createdAt,
+			CreatedAt:                    accountCreatedAt(meta.Metadata, meta.CreatedAt),
 			HasOutstandingEnrollmentLink: hasOutstandingLink,
 			EnrollmentKey:                enrollmentKeyFromMetadata(meta.Metadata).info(),
 		}

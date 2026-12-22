@@ -3,6 +3,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -471,6 +472,106 @@ func TestHandleGetScriptLibraryItem_NotFound(t *testing.T) {
 	rec := getScriptLibraryItem(server, principal, "does-not-exist")
 
 	assert.Equal(t, http.StatusNotFound, rec.Code)
+}
+
+// assertScriptLibraryUnavailable checks that rec is the library's generic 503 and that
+// its body carries none of the leaked strings.
+func assertScriptLibraryUnavailable(t *testing.T, rec *httptest.ResponseRecorder, leaked ...string) {
+	t.Helper()
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+	var resp ErrorResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.NotNil(t, resp.Error)
+	assert.Equal(t, "SERVICE_UNAVAILABLE", resp.Error.Code)
+	assert.Equal(t, "Script library not available", resp.Error.Message)
+	for _, s := range leaked {
+		assert.NotContains(t, rec.Body.String(), s)
+	}
+}
+
+// failingTenantScriptLibraryServer wires a tenant script library over a real store
+// whose "scripts" namespace reads all fail.
+func failingTenantScriptLibraryServer(t *testing.T) *Server {
+	t.Helper()
+	server := setupTestServer(t)
+	library, err := script.NewTenantScriptRepository(namespaceFailStore{
+		ConfigStore: pkgtesting.SetupTestStorage(t).GetConfigStore(),
+		namespace:   "scripts",
+	})
+	require.NoError(t, err)
+	server.SetScriptRepository(library)
+	return server
+}
+
+// TestHandleGetScriptLibraryItem_LibraryReadFails_ServiceUnavailable: a library whose
+// store read fails is not a missing script. The route answers the library's generic
+// 503 and the body carries nothing of the store's error.
+func TestHandleGetScriptLibraryItem_LibraryReadFails_ServiceUnavailable(t *testing.T) {
+	server := failingTenantScriptLibraryServer(t)
+	principal := runPrincipal("admin-caller", []string{"script:admin"}, "tenant-a")
+
+	rec := getScriptLibraryItem(server, principal, "deploy")
+	assertScriptLibraryUnavailable(t, rec, "backend unavailable", "tenant-a", "scripts/")
+}
+
+// TestHandleGetScriptLibraryItem_DamagedRecordIs503_MissingIs404: over a real store, a
+// latest record that does not parse and one that fails its integrity check are the
+// library's 503 with no stored content or error text in the body; a script the same
+// library does not hold is a 404.
+func TestHandleGetScriptLibraryItem_DamagedRecordIs503_MissingIs404(t *testing.T) {
+	server, repo, store := setupTenantScriptLibraryServer(t)
+	principal := runPrincipal("admin-caller", []string{"script:admin"}, "tenant-a")
+	seedTenantLibraryScript(t, repo, "tenant-a", "deploy", "Deploy")
+	seedTenantLibraryScript(t, repo, "tenant-a", "parse-broken", "SECRET-PARSE-BODY")
+	seedTenantLibraryScript(t, repo, "tenant-a", "hash-broken", "SECRET-HASH-BODY")
+	damageStoredRunScript(t, store, "tenant-a", "parse-broken", "latest", func([]byte) []byte {
+		return []byte("DAMAGED-PARSE-MARKER: [unterminated\n  - {")
+	})
+	damageStoredRunScript(t, store, "tenant-a", "hash-broken", "latest", func(b []byte) []byte {
+		return bytes.ReplaceAll(b, []byte("SECRET-HASH-BODY"), []byte("DAMAGED-HASH-MARKER"))
+	})
+
+	for _, id := range []string{"parse-broken", "hash-broken"} {
+		t.Run("503 "+id, func(t *testing.T) {
+			rec := getScriptLibraryItem(server, principal, id)
+			assertScriptLibraryUnavailable(t, rec, "DAMAGED", "SECRET", "tenant-a", "integrity", "hash mismatch",
+				"parse", "yaml", "scripts/", "unterminated")
+		})
+	}
+
+	t.Run("404 unknown script", func(t *testing.T) {
+		rec := getScriptLibraryItem(server, principal, "nope")
+		assert.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+		assert.Equal(t, "NOT_FOUND", codeOf(t, rec))
+	})
+
+	t.Run("200 intact script", func(t *testing.T) {
+		rec := getScriptLibraryItem(server, principal, "deploy")
+		assert.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	})
+}
+
+// TestHandleGetScriptLibraryItem_IDStoreCannotNameIsNotFound: an id the config store
+// cannot name is a missing script, never a library failure. Over a library whose
+// every read fails, each answers 404 NOT_FOUND, so the store was never asked. This
+// tests the handler's own check: on the full router, request validation already
+// refuses an id holding ':' or '?' with 400, while a device name such as CON reaches
+// the handler.
+func TestHandleGetScriptLibraryItem_IDStoreCannotNameIsNotFound(t *testing.T) {
+	server := failingTenantScriptLibraryServer(t)
+	principal := runPrincipal("admin-caller", []string{"script:admin"}, "tenant-a")
+
+	for name, path := range map[string]string{
+		"device name": "CON",
+		"colon":       "a%3Ab",
+		"question":    "a%3Fb",
+	} {
+		t.Run(name, func(t *testing.T) {
+			rec := getScriptLibraryItem(server, principal, path)
+			assert.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+			assert.Equal(t, "NOT_FOUND", codeOf(t, rec))
+		})
+	}
 }
 
 // The per-script API scope is gone (Issue #6900): what a version may do is its

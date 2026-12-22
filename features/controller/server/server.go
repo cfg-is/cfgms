@@ -253,6 +253,7 @@ type Server struct {
 	runManager              *controllerrun.Manager                   // Issue #1673: run/job tracking (must be closed on Stop to release SQLite handle)
 	tagStore                *tagstore.Store                          // Issue #2542: durable tag store (must be closed on Stop to release SQLite handle)
 	sessionStore            session.Store                            // Issue #2774: durable session token store (must be closed on Stop to release SQLite handle)
+	sessionStoreShared      bool                                     // Issue #6672: sessionStore is a view over the storage manager's handle; the manager closes it, Server must not
 	ipTrustExpiryJob        *controllerRegistration.IPTrustExpiryJob // Issue #1697: 30-day dark-window expiry
 	pendingExpiryJob        *controllerRegistration.PendingExpiryJob // Issue #1697: 5-day pending-registration expiry
 	stewardEventManager     *logging.LoggingManager                  // Issue #2139: dedicated sink for ingested steward events
@@ -2397,8 +2398,10 @@ func (w *apiWiring) wireDurableStores() {
 	// CLI session manager (ADR-014 defaults) and the web session manager (60m/12h/30s)
 	// from a single shared store, so POST /api/v1/sessions and POST /api/v1/auth/login
 	// are operational on every startup path and never return 503 SESSION_UNAVAILABLE.
-	// The store is held in srv.sessionStore so Stop() can close the SQLite handle.
-	s.sessionStore = initializeSessionStore(context.Background(), s.cfg, logger)
+	// The store is held in srv.sessionStore so Stop() can close the SQLite handle,
+	// unless it shares the storage manager's handle (Issue #6672), in which case
+	// the storage manager closes it.
+	s.sessionStore, s.sessionStoreShared = initializeSessionStore(context.Background(), s.cfg, storageManager, logger)
 	httpServer.SetDurableSessionStore(s.sessionStore)
 
 	// Issue #6568: wire the batch job store the storage provider created (shared
@@ -4348,8 +4351,11 @@ func (s *Server) closeEntityGraphAndSessionStore() {
 // no error return while SQLiteSessionTokenStore and DatabaseSessionTokenStore do
 // — use a type switch since the concrete Close signatures do not unify into a
 // shared interface.
+//
+// A store shared with the storage manager (Issue #6672) is not closed here: the
+// storage manager owns that handle and closes it exactly once in Stop.
 func (s *Server) closeSessionStore() {
-	if s.sessionStore != nil {
+	if s.sessionStore != nil && !s.sessionStoreShared {
 		switch st := s.sessionStore.(type) {
 		case *session.MemStore:
 			st.Close()
@@ -5542,7 +5548,12 @@ func newHeartbeatRegistryBridgeHandler(logger logging.Logger, controllerService 
 			return nil
 		}
 		recorded := controllerService.RecordHeartbeat(hb.StewardID, hb.Version, hb.Timestamp)
-		controllerService.RecordLauncherIdentity(hb.StewardID, hb.LauncherVersion, hb.LauncherSHA256, hb.LauncherChangeState, hb.LauncherChangeVersion)
+		controllerService.RecordLauncherIdentity(hb.StewardID, business.LauncherReport{
+			LauncherVersion: hb.LauncherVersion, LauncherSHA256: hb.LauncherSHA256,
+			LauncherChangeState: hb.LauncherChangeState, LauncherChangeVersion: hb.LauncherChangeVersion,
+			LauncherDeclaredVersion: hb.LauncherDeclaredVersion,
+			LauncherPlacementState:  hb.LauncherPlacementState, LauncherPlacementError: hb.LauncherPlacementError,
+		})
 
 		now := time.Now()
 		if prev, ok := heartbeatGapTracker.Load(hb.StewardID); ok {
@@ -6731,46 +6742,75 @@ func entityGraphConfigInt(config map[string]interface{}, key string, defaultValu
 // full cluster. Single-node deployments are unaffected.
 //
 // Single-node fallback: opens a SQLite-backed store at cfg.Storage.SQLitePath so
-// sessions survive controller restarts. Falls back to an in-memory store (with a
+// sessions survive controller restarts. When the storage manager already opened the
+// business-store SQLite database (the OSS composite path, opened on
+// cfg.Storage.SQLitePath by openOSSStorageManager) and supplies a session-token
+// store on that handle, that store is used: no second open and schema
+// initialization of the same file (Issue #6672). The storage manager owns the
+// handle, so the caller must not close a store taken this way. Otherwise a store
+// is opened on SQLitePath. Falls back to an in-memory store (with a
 // warning) when SQLitePath is empty or the SQLite open fails — startup is never blocked
-// on session store availability.
+// on session store availability. storageManager may be nil. shared is true only
+// when the returned store is the storage manager's, which the caller must not close.
 func initializeSessionStore(
 	ctx context.Context,
 	cfg *config.Config,
+	storageManager *interfaces.StorageManager,
 	logger logging.Logger,
-) session.Store {
+) (session.Store, bool) {
 	_ = ctx // reserved for future use (consistent with initializeRunManager)
 
-	// Cluster mode: use the shared Postgres backend for cross-node session validation.
-	if cfg.HA.IsClusterMode() {
-		pgDSN := ""
-		if cfg.Storage != nil && cfg.Storage.Cluster != nil {
-			pgDSN = cfg.Storage.Cluster.PostgresDSN
-		}
-		if pgDSN != "" {
-			store, err := (&dbprovider.DatabaseProvider{}).CreateSessionTokenStore(map[string]interface{}{"dsn": pgDSN})
-			if err != nil {
-				logger.Warn("Session store: failed to open Postgres cluster store, falling back to SQLite/mem", "error", err)
-			} else {
-				logger.Info("Session store initialized with Postgres backend for cluster mode (Issue #2775)")
-				return store
-			}
-		}
+	if store := clusterSessionStore(cfg, logger); store != nil {
+		return store, false
 	}
 
 	if cfg.Storage == nil || cfg.Storage.SQLitePath == "" {
 		logger.Warn("Session store: SQLite path not configured, using in-memory store (sessions will not survive restart)")
-		return session.NewMemStore(session.DefaultConfig(), time.Now)
+		return session.NewMemStore(session.DefaultConfig(), time.Now), false
+	}
+
+	// Only the OSS composite manager built by openOSSStorageManager carries a
+	// session-token store, and it is opened on cfg.Storage.SQLitePath. Cluster and
+	// database managers never set one, so they fall through to the open below.
+	if managed := managerSessionStore(storageManager); managed != nil {
+		logger.Info("Session store shares the business SQLite database (Issue #6672)", "sqlite_path", cfg.Storage.SQLitePath)
+		return managed, true
 	}
 
 	store, err := (&sqliteprovider.SQLiteProvider{}).CreateSessionTokenStore(map[string]interface{}{"path": cfg.Storage.SQLitePath})
 	if err != nil {
 		logger.Warn("Session store: failed to open SQLite, falling back to in-memory store", "error", err)
-		return session.NewMemStore(session.DefaultConfig(), time.Now)
+		return session.NewMemStore(session.DefaultConfig(), time.Now), false
 	}
 
 	logger.Info("Session store initialized with SQLite backend (Issue #2774)", "sqlite_path", cfg.Storage.SQLitePath)
+	return store, false
+}
+
+// clusterSessionStore returns the shared Postgres session store in cluster
+// mode, for cross-node session validation (Issue #2775). It returns nil when
+// the controller is not in cluster mode, no Postgres DSN is configured, or the
+// open fails (logged), so the caller falls back to SQLite or memory.
+func clusterSessionStore(cfg *config.Config, logger logging.Logger) session.Store {
+	if !cfg.HA.IsClusterMode() || cfg.Storage == nil || cfg.Storage.Cluster == nil || cfg.Storage.Cluster.PostgresDSN == "" {
+		return nil
+	}
+	store, err := (&dbprovider.DatabaseProvider{}).CreateSessionTokenStore(map[string]interface{}{"dsn": cfg.Storage.Cluster.PostgresDSN})
+	if err != nil {
+		logger.Warn("Session store: failed to open Postgres cluster store, falling back to SQLite/mem", "error", err)
+		return nil
+	}
+	logger.Info("Session store initialized with Postgres backend for cluster mode (Issue #2775)")
 	return store
+}
+
+// managerSessionStore returns the storage manager's session-token store, or nil
+// when there is no manager or it carries none.
+func managerSessionStore(storageManager *interfaces.StorageManager) session.Store {
+	if storageManager == nil {
+		return nil
+	}
+	return storageManager.GetSessionTokenStore()
 }
 
 // seedFleetCascadeTestData seeds the tenant hierarchy and MSP-level parent policy

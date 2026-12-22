@@ -46,7 +46,10 @@ type accessFixture struct {
 	cp     *sendSwitch
 	d      *dispatcher.Dispatcher
 	relay  *relayScopeEnv
-	seq    int
+	// state is the steward store behind the relay's real lockdown predicate; it
+	// outlives a restart, as the durable steward store does.
+	state *relayStewardState
+	seq   int
 	// library, vs and wf are the library script the runs' entries pin and the
 	// workflow version whose list, with the script's, gives them steward:list.
 	library *script.TenantScriptRepository
@@ -61,7 +64,8 @@ func newAccessFixture(t *testing.T) *accessFixture {
 	t.Helper()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, approvedVersion("1.0.0"))
-	a := &accessFixture{triggerFireFixture: f, dbPath: filepath.Join(t.TempDir(), "runs.db"), qstore: script.NewInMemoryQueueStore()}
+	a := &accessFixture{triggerFireFixture: f, dbPath: filepath.Join(t.TempDir(), "runs.db"), qstore: script.NewInMemoryQueueStore(),
+		state: newRelayStewardState(t)}
 	cs := f.server.PrivilegeStore()
 	var err error
 	a.library, err = script.NewTenantScriptRepository(cs)
@@ -121,9 +125,10 @@ func (a *accessFixture) start(t *testing.T) {
 
 	relayCP := &recordingControlPlane{}
 	h := NewRelayHandler(relayCP, a.runs, a.server.GetRouter(), nil, logging.NewNoopLogger())
+	h.SetLockdownChecker(a.state.lockdown)
 	h.SetRunPermissionFilter(a.server)
 	h.SetRunOriginChecker(a.server)
-	a.relay = &relayScopeEnv{srv: a.server, cp: relayCP, runs: a.runs, handler: h}
+	a.relay = &relayScopeEnv{srv: a.server, cp: relayCP, runs: a.runs, handler: h, state: a.state}
 }
 
 // restart stops the dispatcher and starts the chain again over the same stores.
@@ -139,8 +144,10 @@ func (a *accessFixture) restart(t *testing.T) {
 func (a *accessFixture) device(t *testing.T) string {
 	t.Helper()
 	a.seq++
-	return registerStewardInTenant(t, a.server.controllerService, tsMSPA,
+	id := registerStewardInTenant(t, a.server.controllerService, tsMSPA,
 		map[string]string{"hostname": fmt.Sprintf("access-%d", a.seq), "os": "linux"})
+	a.state.register(t, id)
+	return id
 }
 
 // accessRun is one queued execution of a run in tsMSPA, tracked as a run's job.

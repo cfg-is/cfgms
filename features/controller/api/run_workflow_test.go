@@ -93,6 +93,11 @@ func newRunWorkflowFixture(t *testing.T) *runWorkflowFixture {
 		stewards = append(stewards, fleet.StewardData{ID: id, TenantID: publishTenant, Status: "online", LastHeartbeat: time.Now(),
 			DNAAttributes: map[string]string{"network.site_code": site}})
 	}
+	// Every steward of the fleet has an active record in the store the relay's
+	// lockdown predicate reads.
+	for _, s := range stewards {
+		c.relay.state.register(t, s.ID)
+	}
 	c.steps.SetFleetQuery(fleet.NewMemoryQuery(&fleetTestStewardProvider{stewards: stewards}))
 	c.steps.SetRunManager(c.runs)
 	c.steps.SetParamBindingLookup(srv.ScriptParamBindings)

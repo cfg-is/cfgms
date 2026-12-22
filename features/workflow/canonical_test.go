@@ -225,10 +225,17 @@ func mutateValue(v reflect.Value) bool {
 }
 
 type fieldVisit struct {
-	covered  map[string]bool // "Type.Field" mutated and changed the hash
-	excluded map[string]bool // "Type.Field" mutated and left the hash unchanged
+	base      string                  // hash of the unmutated root; every mutation is undone before the next
+	types     map[string]reflect.Type // the one struct type behind each "Type.Field" name
+	instances int
+	mutations int
+	covered   map[string]bool // "Type.Field" mutated and changed the hash
+	excluded  map[string]bool // "Type.Field" mutated and left the hash unchanged
 }
 
+// walkMutations visits every field instance reachable from v. A field instance is
+// mutated and the whole root hashed until one instance of its "Type.Field" changes
+// the hash: coverage is per name, so a later instance cannot change the verdict.
 func walkMutations(t *testing.T, root *VersionedWorkflow, v reflect.Value, visit *fieldVisit) {
 	switch v.Kind() {
 	case reflect.Pointer:
@@ -244,14 +251,19 @@ func walkMutations(t *testing.T, root *VersionedWorkflow, v reflect.Value, visit
 		for i := 0; i < v.NumField(); i++ {
 			f := v.Field(i)
 			name := st.Name() + "." + st.Field(i).Name
-			if f.Kind() != reflect.Struct {
-				before := mustHash(t, root)
+			if owner, ok := visit.types[name]; ok && owner != st {
+				require.Failf(t, "ambiguous field name", "%s and %s share the field name %s, so its per-name verdict would merge them", owner.PkgPath(), st.PkgPath(), name)
+			}
+			visit.types[name] = st
+			visit.instances++
+			if f.Kind() != reflect.Struct && !visit.covered[name] {
 				orig := reflect.New(f.Type()).Elem()
 				orig.Set(f)
 				require.True(t, mutateValue(f), "cannot mutate %s (%s); teach the test about this kind", name, f.Kind())
 				after := mustHash(t, root)
+				visit.mutations++
 				f.Set(orig)
-				if before == after {
+				if after == visit.base {
 					visit.excluded[name] = true
 				} else {
 					visit.covered[name] = true
@@ -283,8 +295,10 @@ func TestCanonicalWorkflowHash_EveryFieldCovered(t *testing.T) {
 	fillValue(reflect.ValueOf(vw).Elem(), map[reflect.Type]int{})
 	require.NotEmpty(t, vw.Steps)
 
-	visit := &fieldVisit{covered: map[string]bool{}, excluded: map[string]bool{}}
+	visit := &fieldVisit{base: mustHash(t, vw), types: map[string]reflect.Type{}, covered: map[string]bool{}, excluded: map[string]bool{}}
 	walkMutations(t, vw, reflect.ValueOf(vw).Elem(), visit)
+	require.Equal(t, visit.base, mustHash(t, vw), "a mutation was not undone, so later verdicts compared against a changed root")
+	t.Logf("walked %d field instances of %d fields; %d mutations hashed", visit.instances, len(visit.types), visit.mutations)
 
 	for name := range visit.excluded {
 		if visit.covered[name] {

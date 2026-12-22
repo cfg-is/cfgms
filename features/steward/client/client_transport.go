@@ -2426,6 +2426,7 @@ func (c *TransportClient) SendHeartbeat(ctx context.Context, status string, metr
 
 	launcherVersion, launcherSHA256 := c.launcherIdentity()
 	launcherChangeState, launcherChangeVersion := c.launcherChange()
+	launcherDeclared, launcherPlacementState, launcherPlacementError := c.launcherPlacement()
 
 	heartbeat := &cpTypes.Heartbeat{
 		StewardID:        stewardID,
@@ -2445,6 +2446,10 @@ func (c *TransportClient) SendHeartbeat(ctx context.Context, status string, metr
 
 		LauncherChangeState:   launcherChangeState,
 		LauncherChangeVersion: launcherChangeVersion,
+
+		LauncherDeclaredVersion: launcherDeclared,
+		LauncherPlacementState:  launcherPlacementState,
+		LauncherPlacementError:  launcherPlacementError,
 	}
 
 	if err := cp.SendHeartbeat(ctx, heartbeat); err != nil {
@@ -2742,7 +2747,10 @@ func (c *TransportClient) TriggerConvergence(ctx context.Context) error {
 		c.triggerVersionConvergence(ctx, parsedCfg.Steward.Upgrade.DesiredVersion, parsedCfg.Steward.Upgrade.AllowDowngrade)
 		// Launcher convergence on each tick, so a steward that was offline
 		// when the launcher version was declared converges when it is back.
-		c.triggerLauncherConvergence(ctx, parsedCfg.Steward.Upgrade.DesiredLauncherVersion, parsedCfg.Steward.Upgrade.AllowLauncherDowngrade)
+		// The apply above can take minutes; a config stored meanwhile (a
+		// newer declaration or a halt) is the one its own apply path acts on.
+		c.triggerLauncherConvergenceForConfig(ctx, lastCfg, lastVersion,
+			parsedCfg.Steward.Upgrade.DesiredLauncherVersion, parsedCfg.Steward.Upgrade.AllowLauncherDowngrade)
 	}
 
 	return nil
