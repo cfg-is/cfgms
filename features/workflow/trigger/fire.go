@@ -55,6 +55,12 @@ const (
 	FireReasonVersionNotApproved      = "version_not_approved"
 	FireReasonEventTenantOutsideScope = "event_tenant_outside_scope"
 	FireReasonGrantRunRefused         = "grant_run_refused"
+	// FireReasonCallsOtherWorkflows refuses a start of a version that calls other
+	// workflows (a workflow, error_workflow or composite step, at any depth) where only
+	// the one version started may run: a trigger's fire or run now, a start under an
+	// automation grant and a run of a shared version. It refuses that start only; it
+	// never stops the trigger.
+	FireReasonCallsOtherWorkflows = "calls_other_workflows"
 	// FireReasonRunNowNotPermitted refuses a run now whose caller is not the trigger's
 	// owner and may not trigger the run (workflow:execute) in a tenant it runs in. It is
 	// the caller's refusal, not the trigger's: it is audited but not stored as the

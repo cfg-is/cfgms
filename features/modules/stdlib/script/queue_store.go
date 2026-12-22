@@ -61,7 +61,7 @@ type QueueEntry struct {
 	DispatchedAt     *time.Time             `json:"dispatched_at,omitempty"`
 	CompletedAt      *time.Time             `json:"completed_at,omitempty"`
 	State            QueueState             `json:"state"`
-	ParamHash        string                 `json:"param_hash"`                  // Dedup key: ComputeParamHash(scriptRef, deviceID, parameters)
+	ParamHash        string                 `json:"param_hash"`                  // Dedup key (QueuedExecution.dedupKey): ComputeParamHash, plus shell and text for an inline command, plus the pin for a pinned execution
 	ExecutionContext ExecutionContext       `json:"execution_context,omitempty"` // run-as context (system or logged_in_user)
 	Metadata         map[string]interface{} `json:"metadata,omitempty"`
 	// Kind is QueueKindStewardAction for a structured steward action; empty or
@@ -129,7 +129,9 @@ type QueueStore interface {
 //
 // For a steward action the kind and the action (verb, target, parameters) are
 // folded in as well, so two different verbs on one target do not dedupe. A
-// script entry's hash is unchanged by the kind and action arguments.
+// script entry's hash is unchanged by the kind and action arguments. It does
+// not cover an inline command's shell or text: QueuedExecution.dedupKey folds
+// those into the key of an inline command on top of this hash.
 func ComputeParamHash(scriptRef, deviceID string, parameters map[string]string, kind string, action *StewardActionSpec) string {
 	if parameters == nil {
 		parameters = map[string]string{} // a nil map must hash like an empty one

@@ -241,10 +241,14 @@ func (e *QueuedExecution) WithPinStepScope(ownerTenant, version, approvalHash st
 func (e *QueuedExecution) Pinned() bool { return e.pin != nil }
 
 // dedupKey is the de-duplication key QueueExecution stores as the entry's
-// ParamHash. An unpinned execution keeps ComputeParamHash, so entries already
-// stored still match. A pinned one also covers the pin's owner tenant, version and
-// approval hash, so two runs pinned to different versions or content are separate
-// executions.
+// ParamHash. An unpinned library script or steward action keeps ComputeParamHash,
+// so entries already stored still match. An inline command (inlineCommandText)
+// also covers its shell and text: only the same text in the same shell with the
+// same parameters for the device is a duplicate. An inline command queued by an
+// older controller keeps its old key, so one identical command after an upgrade
+// is not folded into it. A pinned execution also covers the pin's owner tenant,
+// version and approval hash, so two runs pinned to different versions or content
+// are separate executions.
 //
 // An execution that records an origin also covers the origin's identity (kind, ID,
 // tenant, owner, permission, set-up time and, for a trigger run now, who ran it),
@@ -272,10 +276,15 @@ func originDedupFields(o *business.RunOrigin) []string {
 }
 
 // contentDedupKey is the part of the key that covers the script, device,
-// parameters and pin.
+// parameters and pin, and for an inline command its shell and text.
 func (e *QueuedExecution) contentDedupKey(scriptRef, deviceID string) string {
 	base := ComputeParamHash(scriptRef, deviceID, e.Parameters, e.Kind, e.Action)
 	if e.pin == nil {
+		if text, inline := e.inlineCommandText(); inline {
+			// Two different inline commands for one device are separate
+			// executions; only the digest of the text is stored.
+			return ApprovalDigest("cfgms/queue-dedup/inline/v1", base, string(e.Shell), text)
+		}
 		return base
 	}
 	if e.pin.scope.fromContent() {
@@ -289,6 +298,17 @@ func (e *QueuedExecution) contentDedupKey(scriptRef, deviceID string) string {
 			e.pin.approvalHash, e.pin.scopeValue(), wf.OwnerTenant, wf.ID, wf.Version, wf.ContentHash)
 	}
 	return ApprovalDigest("cfgms/queue-dedup/pinned/v1", base, e.pin.ownerTenant, e.pin.version, e.pin.approvalHash)
+}
+
+// inlineCommandText returns the text of an inline command: an unpinned
+// execution that is neither a steward action nor a library script and whose
+// Metadata holds a string inline_script_content.
+func (e *QueuedExecution) inlineCommandText() (string, bool) {
+	if e.pin != nil || IsStewardAction(e.Kind) || e.isLibraryScript() {
+		return "", false
+	}
+	text, ok := e.Metadata["inline_script_content"].(string)
+	return text, ok
 }
 
 // WithPinNoAPIAccess is WithPin without API access: prepare refuses a script that

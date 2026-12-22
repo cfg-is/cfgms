@@ -365,8 +365,9 @@ func (s *FlatFileStewardStore) SetHealthReasons(_ context.Context, stewardID str
 	return s.writeSteward(record)
 }
 
-// SetLauncherIdentity replaces the launcher version, hash and change status on the record.
-func (s *FlatFileStewardStore) SetLauncherIdentity(_ context.Context, stewardID, launcherVersion, launcherSHA256, changeState, changeVersion string) error {
+// SetLauncherIdentity replaces the launcher report (version, hash, change
+// status, declared version and placement status) on the record.
+func (s *FlatFileStewardStore) SetLauncherIdentity(_ context.Context, stewardID string, r business.LauncherReport) error {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
@@ -374,10 +375,13 @@ func (s *FlatFileStewardStore) SetLauncherIdentity(_ context.Context, stewardID,
 	if err != nil {
 		return err
 	}
-	record.LauncherVersion = launcherVersion
-	record.LauncherSHA256 = launcherSHA256
-	record.LauncherChangeState = changeState
-	record.LauncherChangeVersion = changeVersion
+	record.LauncherVersion = r.LauncherVersion
+	record.LauncherSHA256 = r.LauncherSHA256
+	record.LauncherChangeState = r.LauncherChangeState
+	record.LauncherChangeVersion = r.LauncherChangeVersion
+	record.LauncherDeclaredVersion = r.LauncherDeclaredVersion
+	record.LauncherPlacementState = r.LauncherPlacementState
+	record.LauncherPlacementError = r.LauncherPlacementError
 	return s.writeSteward(record)
 }
 

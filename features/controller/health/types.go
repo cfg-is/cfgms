@@ -131,6 +131,11 @@ type SystemMetrics struct {
 	// Memory usage percentage (0-100)
 	MemoryPercent float64 `json:"memory_percent"`
 
+	// MemoryUnavailable is true when host memory statistics could not be read
+	// (for example when the service unit hides /proc/meminfo). MemoryPercent and
+	// MemoryUsedBytes are then 0 and are not measurements.
+	MemoryUnavailable bool `json:"memory_unavailable,omitempty"`
+
 	// Heap memory in bytes
 	HeapBytes int64 `json:"heap_bytes"`
 
@@ -140,8 +145,13 @@ type SystemMetrics struct {
 	// Number of goroutines
 	GoroutineCount int64 `json:"goroutine_count"`
 
-	// Number of open file descriptors
+	// Number of open file descriptors of the controller process
 	OpenFileDescriptors int64 `json:"open_file_descriptors"`
+
+	// OpenFileDescriptorsUnavailable is true when the controller could not read
+	// its own descriptor count (always on Windows, where it is not implemented).
+	// OpenFileDescriptors is then 0 and is not a measurement.
+	OpenFileDescriptorsUnavailable bool `json:"open_file_descriptors_unavailable,omitempty"`
 
 	// Last collection time
 	CollectedAt time.Time `json:"collected_at"`

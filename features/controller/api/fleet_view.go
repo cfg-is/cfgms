@@ -132,6 +132,10 @@ func (s *Server) writeStewardFromDurableRecord(w http.ResponseWriter, r *http.Re
 
 		LauncherChangeState:   rec.LauncherChangeState,
 		LauncherChangeVersion: rec.LauncherChangeVersion,
+
+		LauncherDeclaredVersion: rec.LauncherDeclaredVersion,
+		LauncherPlacementState:  rec.LauncherPlacementState,
+		LauncherPlacementError:  rec.LauncherPlacementError,
 	}
 	s.attachTamperCodesTo(r.Context(), &info)
 	s.writeSuccessResponse(w, info)

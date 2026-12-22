@@ -184,11 +184,49 @@ type StewardRecord struct {
 	LauncherChangeState   string `json:"launcher_change_state,omitempty"`
 	LauncherChangeVersion string `json:"launcher_change_version,omitempty"`
 
+	// LauncherDeclaredVersion, LauncherPlacementState and LauncherPlacementError
+	// are the launcher version declared in the last config the steward applied
+	// and whether placing it failed ("none", "ok" or "failed", with the reason
+	// only for "failed"), as the steward last reported them. Written only by SetLauncherIdentity. All
+	// three are empty when none was reported and for records written before the
+	// fields existed.
+	LauncherDeclaredVersion string `json:"launcher_declared_version,omitempty"`
+	LauncherPlacementState  string `json:"launcher_placement_state,omitempty"`
+	LauncherPlacementError  string `json:"launcher_placement_error,omitempty"`
+
 	// Capabilities is the steward's durable capability record, keyed to the
 	// connection that wrote it. It is nil (absent) for records written before the
 	// field existed and for stewards that have never connected since. Written only
 	// by ResetCapabilities and DeclareCapabilities.
 	Capabilities *StewardCapabilityRecord `json:"capabilities,omitempty"`
+}
+
+// LauncherReport is the launcher report SetLauncherIdentity writes onto a
+// steward record. Each field is stored in the StewardRecord field of the same
+// name.
+type LauncherReport struct {
+	LauncherVersion string
+	LauncherSHA256  string
+
+	LauncherChangeState   string
+	LauncherChangeVersion string
+
+	LauncherDeclaredVersion string
+	LauncherPlacementState  string
+	LauncherPlacementError  string
+}
+
+// LauncherReportOf returns the launcher report stored on rec.
+func LauncherReportOf(rec *StewardRecord) LauncherReport {
+	return LauncherReport{
+		LauncherVersion:         rec.LauncherVersion,
+		LauncherSHA256:          rec.LauncherSHA256,
+		LauncherChangeState:     rec.LauncherChangeState,
+		LauncherChangeVersion:   rec.LauncherChangeVersion,
+		LauncherDeclaredVersion: rec.LauncherDeclaredVersion,
+		LauncherPlacementState:  rec.LauncherPlacementState,
+		LauncherPlacementError:  rec.LauncherPlacementError,
+	}
 }
 
 // Capability record states.
@@ -437,12 +475,13 @@ type StewardStore interface {
 	// rewrites the whole record. Returns ErrStewardNotFound if no record exists.
 	SetHealthReasons(ctx context.Context, stewardID string, reasons []HealthReasonRecord) error
 
-	// SetLauncherIdentity replaces the launcher identity on the steward's record
-	// with the given values (any may be empty): the launcher version and hash,
-	// and the state and target version of its most recent launcher change. It
-	// touches only those fields and not the heartbeat timestamps. Returns
-	// ErrStewardNotFound if no record exists.
-	SetLauncherIdentity(ctx context.Context, stewardID, launcherVersion, launcherSHA256, changeState, changeVersion string) error
+	// SetLauncherIdentity replaces the launcher report on the steward's record
+	// with r (any value may be empty): the launcher version and hash, the state
+	// and target version of its most recent launcher change, and the declared
+	// launcher version with its placement state and error. It touches only
+	// those fields and not the heartbeat timestamps. Returns ErrStewardNotFound
+	// if no record exists.
+	SetLauncherIdentity(ctx context.Context, stewardID string, r LauncherReport) error
 
 	// ResetCapabilities starts a new connection's capability record: state
 	// pending, the given connection ID, connect time now, no declared sets. It

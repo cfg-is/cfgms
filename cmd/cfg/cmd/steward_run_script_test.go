@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -666,4 +667,76 @@ func TestStewardRunScript_UnfollowedRunEscapesTheExecutionID(t *testing.T) {
 	refused := (&executionReadRefusedError{executionID: raw}).Error()
 	assert.Contains(t, refused, escaped)
 	assert.NotContains(t, refused, "\x1b")
+}
+
+// --script and --version are checked as a script id and an exact version before any
+// request is made: a dot segment or a separator would otherwise reach the request path.
+func TestStewardRunScript_BadScriptOrVersionRefusedBeforeAnyRequest(t *testing.T) {
+	ciReportOnFailure(t)
+	cases := []struct {
+		name, script, version, what, rule, value string
+	}{
+		{"script escapes", "../x", rwVersion, "--script", "must be a script id", "../x"},
+		{"script has a separator", "a/b", rwVersion, "--script", "must be a script id", "a/b"},
+		{"script is a device name", "aux.ps1", rwVersion, "--script", "must be a script id", "aux.ps1"},
+		{"version is a dot segment", rwScript, "..", "--version", "must be an exact script version", ".."},
+		{"version has a leading v", rwScript, "v1.2.0", "--version", "must be an exact script version", "v1.2.0"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ciReportOnFailure(t)
+			c := newRunWorkflowController(t)
+			useRunWorkflowController(t, c)
+			stewardRunScript, stewardRunVersion = tc.script, tc.version
+
+			assertRefusedNothingSent(t, runRunScript(stewardRunScriptCmd, nil), tc.what, tc.rule, tc.value)
+			reqs, _, _ := c.snapshot()
+			assert.Empty(t, reqs, "no request is made")
+		})
+	}
+}
+
+// A script id and version that pass the check are the run-workflow request path.
+func TestStewardRunScript_CheckedScriptAndVersionAreThePath(t *testing.T) {
+	ciReportOnFailure(t)
+	c := newRunWorkflowController(t)
+	useRunWorkflowController(t, c)
+	stewardRunScript, stewardRunVersion = "ok-id", "1.0.0"
+
+	// The fake serves the execute only for rwScript; the run's outcome is not under
+	// test here, only the first request it makes.
+	var runErr error
+	_ = captureStdout(t, func() { runErr = runRunScript(stewardRunScriptCmd, nil) })
+	reqs, _, _ := c.snapshot()
+	require.NotEmpty(t, reqs, "run-script reads the run-workflow state (run error: %v)", runErr)
+	assert.Equal(t, "GET /api/v1/scripts/ok-id/versions/1.0.0/run-workflow", reqs[0])
+}
+
+// The checks run before the API client is made: with a named bundle that does not exist,
+// client creation would fail, yet a bad --script or <id> is still refused by its rule.
+func TestScriptRefChecks_RunBeforeTheClientIsMade(t *testing.T) {
+	ciReportOnFailure(t)
+	origBundle := bundlePath
+	t.Cleanup(func() { bundlePath = origBundle })
+	missing := filepath.Join(t.TempDir(), "missing.bundle.yaml")
+
+	c := newRunWorkflowController(t)
+	useRunWorkflowController(t, c)
+	bundlePath = missing
+	stewardRunScript = "../x"
+	assertRefusedNothingSent(t, runRunScript(stewardRunScriptCmd, nil), "--script", "must be a script id", "../x")
+
+	p := &permsServer{current: receivedPerms()}
+	usePermsServer(t, p)
+	bundlePath = missing
+	assertRefusedNothingSent(t, runScriptPermissionsShow(scriptPermissionsShowCmd, []string{"../x"}),
+		"<id>", "must be a script id", "../x")
+
+	stewardRunScript = rwScript
+	err := runRunScript(stewardRunScriptCmd, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to create API client", "a valid value reaches the client, which fails here")
+	reqs, _, _ := c.snapshot()
+	assert.Empty(t, reqs)
+	assert.Empty(t, p.requests)
 }

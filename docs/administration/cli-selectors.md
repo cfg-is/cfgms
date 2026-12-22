@@ -225,11 +225,33 @@ The `payload` field is verb-specific:
 | `status` | Full steward status record |
 | `dna` | DNA snapshot record |
 | `modules` | Module list: the modules that own at least one resource on the steward, derived from DNA fragment authorities |
-| `exec` | `exit_code`, `output`, `status` |
+| `exec` | `exit_code`, `output`, `stderr`, `status`, `result_code`, `result_detail` — all six on every entry with a job record. `result_code` and `result_detail` are empty for a job that ran; a non-empty `result_code` (for example `deduplicated`, `refused` or `rejected`) marks a job that did not run, and `result_detail` is the controller's text for that code when it has one (otherwise the reason, if any, is in `stderr`). Strings are as the controller returned them, not truncated |
 | `move` | `steward_id`, `tenant_id`, `previous_tenant`, `status` |
 | `decommission` | `status: "decommissioned"` |
 | `upgrade`, `run-command` | `upgrade_id` or `run_id` (dispatch ID shared across all targets) |
 | `run-script` | `run_id` (shared across all targets) and `execution_id` (the workflow execution that started the run) |
+
+### Exit status of `exec` and `--wait`
+
+`cfg steward exec` exits 0 only when every matched steward's job ended
+`completed` and the run ended `completed`. When any job failed, was cancelled or
+did not run, a matched steward has no job record, or the run ended `failed` or
+`cancelled`, it exits non-zero — after it has printed every steward's block, or
+the whole `--json` array, so the output of the stewards that did complete is
+never lost. The command's own exit code on the endpoint is shown in the block
+and the payload; it does not become cfg's exit code.
+
+In text mode each block shows `Exit code:` for a job that ran, or `Result:` with
+the same text as `cfg steward run-result` for a job that did not. A job's stderr
+goes to cfg's stderr stream under `=== <key> stderr ===`, capped at 64 KB with a
+truncation warning, with every control character other than newline, carriage
+return and tab replaced by `?`.
+
+`cfg steward run-command --wait` and `cfg steward run-script --wait` exit
+non-zero when the run does not end `completed` with every job completed; the
+`Status:` and `Jobs:` lines are printed first. `run-script --json`, and
+`run-command --json` with `--target`, print the run ID and return at once without
+waiting, so their exit status does not reflect the run.
 
 ---
 

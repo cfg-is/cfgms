@@ -20,7 +20,7 @@
 import { useEffect, useState } from 'react'
 import { useParams } from 'react-router'
 import { apiFetch } from '../api/client.ts'
-import { launcherChangeDisplay, launcherDisplay } from './columns.ts'
+import { launcherChangeDisplay, launcherDisplay, launcherTargetDisplay } from './columns.ts'
 
 export interface StewardDNAInfo {
   hostname: string
@@ -92,6 +92,13 @@ const launcherChange = (dna: StewardDNAInfo): string =>
     attr('steward.launcher.change_version')(dna),
   )
 
+const launcherTarget = (dna: StewardDNAInfo): string =>
+  launcherTargetDisplay(
+    attr('steward.launcher.declared_version')(dna),
+    attr('steward.launcher.placement_state')(dna),
+    attr('steward.launcher.placement_error')(dna),
+  )
+
 /*
  * The fixed grouping allowlist (mockup drawer groups). Attribute keys named
  * here render under their designed group; everything else overflows into
@@ -141,6 +148,7 @@ const DNA_GROUPS: readonly GroupSpec[] = [
       { label: 'Agent version', value: attr('steward.version') },
       { label: 'Launcher version', value: launcherVersion },
       { label: 'Launcher change', value: launcherChange },
+      { label: 'Launcher target', value: launcherTarget },
       { label: 'Config hash', value: (dna) => dna.configHash },
       { label: 'Collected', value: (dna) => dna.collectedAt },
     ],
@@ -193,6 +201,9 @@ const GROUPED_ATTR_KEYS = new Set<string>([
   'steward.launcher.sha256',
   'steward.launcher.change_state',
   'steward.launcher.change_version',
+  'steward.launcher.declared_version',
+  'steward.launcher.placement_state',
+  'steward.launcher.placement_error',
 ])
 
 interface FetchOutcome {

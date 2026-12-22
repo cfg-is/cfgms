@@ -287,6 +287,8 @@ func TestWorkflowExecute_RefusalMessages(t *testing.T) {
 			[]string{"awaits an approval", "nothing ran", "APPROVAL_PENDING"}},
 		{"not approved", 403, legacy("CONTENT_NOT_APPROVED", "x"),
 			[]string{"approved for automation", "nothing ran", "CONTENT_NOT_APPROVED"}},
+		{"calls other workflows", 409, legacy("WORKFLOW_CALLS_OTHER_WORKFLOWS", "x"),
+			[]string{"calls no other workflow", "nothing ran", "WORKFLOW_CALLS_OTHER_WORKFLOWS"}},
 		{"outside grant reach", 403, legacy("OUTSIDE_GRANT_REACH", "x"),
 			[]string{"outside that grant's reach", "nothing ran", "OUTSIDE_GRANT_REACH"}},
 		{"origin ended", 403, map[string]any{"error": "x", "code": "RUN_ORIGIN_ENDED", "reason": "grant_revoked"},

@@ -965,8 +965,23 @@ type Heartbeat struct {
 	// Steward-controlled and untrusted: the receiver bounds and validates both.
 	LauncherChangeState   string `protobuf:"bytes,14,opt,name=launcher_change_state,json=launcherChangeState,proto3" json:"launcher_change_state,omitempty"`
 	LauncherChangeVersion string `protobuf:"bytes,15,opt,name=launcher_change_version,json=launcherChangeVersion,proto3" json:"launcher_change_version,omitempty"`
-	unknownFields         protoimpl.UnknownFields
-	sizeCache             protoimpl.SizeCache
+	// The steward.upgrade.desired_launcher_version in the last config this
+	// steward applied, sent with "ok" or "failed"; empty otherwise and for older
+	// stewards.
+	LauncherDeclaredVersion string `protobuf:"bytes,16,opt,name=launcher_declared_version,json=launcherDeclaredVersion,proto3" json:"launcher_declared_version,omitempty"`
+	// Whether placing the declared launcher failed: "" when not reported (older
+	// stewards, no config applied yet by this process, or no launcher
+	// convergence run in this process has judged the declared version yet, as
+	// after a restart or a change of declaration; the receiver keeps what it
+	// stored), "none" when no launcher version is declared, "ok" when a run
+	// found the declared launcher running, a change pending or placed it,
+	// "failed" when placing it failed or cannot run here.
+	LauncherPlacementState string `protobuf:"bytes,17,opt,name=launcher_placement_state,json=launcherPlacementState,proto3" json:"launcher_placement_state,omitempty"`
+	// Only with "failed": why, a fixed phrase of at most 256 bytes.
+	// Steward-controlled and untrusted: the receiver bounds and validates all three.
+	LauncherPlacementError string `protobuf:"bytes,18,opt,name=launcher_placement_error,json=launcherPlacementError,proto3" json:"launcher_placement_error,omitempty"`
+	unknownFields          protoimpl.UnknownFields
+	sizeCache              protoimpl.SizeCache
 }
 
 func (x *Heartbeat) Reset() {
@@ -1093,6 +1108,27 @@ func (x *Heartbeat) GetLauncherChangeState() string {
 func (x *Heartbeat) GetLauncherChangeVersion() string {
 	if x != nil {
 		return x.LauncherChangeVersion
+	}
+	return ""
+}
+
+func (x *Heartbeat) GetLauncherDeclaredVersion() string {
+	if x != nil {
+		return x.LauncherDeclaredVersion
+	}
+	return ""
+}
+
+func (x *Heartbeat) GetLauncherPlacementState() string {
+	if x != nil {
+		return x.LauncherPlacementState
+	}
+	return ""
+}
+
+func (x *Heartbeat) GetLauncherPlacementError() string {
+	if x != nil {
+		return x.LauncherPlacementError
 	}
 	return ""
 }
@@ -1301,7 +1337,7 @@ const file_transport_control_proto_rawDesc = "" +
 	"\bseverity\x18\b \x01(\x0e2\x19.cfgms.transport.SeverityR\bseverity\x1a:\n" +
 	"\fDetailsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xda\x05\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x8a\a\n" +
 	"\tHeartbeat\x12\x1d\n" +
 	"\n" +
 	"steward_id\x18\x01 \x01(\tR\tstewardId\x12\x1b\n" +
@@ -1317,7 +1353,10 @@ const file_transport_control_proto_rawDesc = "" +
 	"\x10launcher_version\x18\f \x01(\tR\x0flauncherVersion\x12'\n" +
 	"\x0flauncher_sha256\x18\r \x01(\tR\x0elauncherSha256\x122\n" +
 	"\x15launcher_change_state\x18\x0e \x01(\tR\x13launcherChangeState\x126\n" +
-	"\x17launcher_change_version\x18\x0f \x01(\tR\x15launcherChangeVersion\x1a:\n" +
+	"\x17launcher_change_version\x18\x0f \x01(\tR\x15launcherChangeVersion\x12:\n" +
+	"\x19launcher_declared_version\x18\x10 \x01(\tR\x17launcherDeclaredVersion\x128\n" +
+	"\x18launcher_placement_state\x18\x11 \x01(\tR\x16launcherPlacementState\x128\n" +
+	"\x18launcher_placement_error\x18\x12 \x01(\tR\x16launcherPlacementError\x1a:\n" +
 	"\fMetricsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01J\x04\b\n" +
