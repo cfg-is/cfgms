@@ -1434,9 +1434,7 @@ paths:
         device, and stderr carries the reason as text for people to read. The
         retry of an idempotent run that cannot be delivered ends failed without
         that code, because an earlier attempt ran. A library script job whose
-        device already has the same execution queued and not yet sent, or an
-        inline command job whose device already has the same text, shell and
-        parameters queued and not yet sent, ends
+        device already has the same execution queued and not yet sent ends
         cancelled with result_code deduplicated, which only the controller
         assigns, and result_detail "not run: the same script run was already
         queued for this device"; nothing is queued for it and the queue keeps

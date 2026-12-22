@@ -115,14 +115,24 @@ func StartScriptStep(ctx context.Context, manager *Manager, executionQueue *scri
 	}
 
 	progress := &synthesisProgress{}
+	deduplicated := false
 	for _, device := range step.Devices {
-		if err := step.queueDevice(manager, executionQueue, progress, runID, now, device, resolvedByDevice[device.ID]); err != nil {
+		duplicate, err := step.queueDevice(manager, executionQueue, progress, runID, now, device, resolvedByDevice[device.ID])
+		if err != nil {
 			return "", rollbackSynthesis(manager, executionQueue, runID, progress, err)
 		}
+		deduplicated = deduplicated || duplicate
 	}
 
-	if err := progress.start(manager, runID); err != nil {
-		return "", rollbackSynthesis(manager, executionQueue, runID, progress, fmt.Errorf("synthesize script run: %w", err))
+	if err := manager.store.UpdateRunStatus(runID, RunStatusRunning); err != nil {
+		return "", rollbackSynthesis(manager, executionQueue, runID, progress, fmt.Errorf("synthesize script run: update run status: %w", err))
+	}
+	// A de-duplicated job is already terminal, so the run may be finished: a run
+	// whose every job was de-duplicated ends cancelled here.
+	if deduplicated {
+		if err := manager.refreshRun(runID); err != nil {
+			return "", rollbackSynthesis(manager, executionQueue, runID, progress, fmt.Errorf("synthesize script run: %w", err))
+		}
 	}
 	return runID, nil
 }
@@ -150,9 +160,9 @@ func (s *ScriptStep) runRecord(runID string, now time.Time) *RunRecord {
 
 // queueDevice creates the job of one device and queues its execution. When the
 // device's queue already holds the same execution not yet sent, nothing is queued
-// and the job ends cancelled with result code "deduplicated" (enqueueJob).
+// and the job ends cancelled with result code "deduplicated"; duplicate reports it.
 func (s *ScriptStep) queueDevice(manager *Manager, executionQueue *scriptmodule.ExecutionQueue, progress *synthesisProgress,
-	runID string, now time.Time, device fleet.StewardResult, params map[string]string) error {
+	runID string, now time.Time, device fleet.StewardResult, params map[string]string) (duplicate bool, err error) {
 	jobID := uuid.New().String()
 	executionID := uuid.New().String()
 	job := &JobRecord{
@@ -167,7 +177,7 @@ func (s *ScriptStep) queueDevice(manager *Manager, executionQueue *scriptmodule.
 	}
 	progress.jobIDs = append(progress.jobIDs, jobID)
 	if err := manager.store.CreateJob(job); err != nil {
-		return fmt.Errorf("synthesize script run: create job for device %s: %w", device.ID, err)
+		return false, fmt.Errorf("synthesize script run: create job for device %s: %w", device.ID, err)
 	}
 	spec := scriptExecutionSpec{
 		executionID: executionID, runID: runID, jobID: jobID, tenantID: s.TenantID,
@@ -178,12 +188,18 @@ func (s *ScriptStep) queueDevice(manager *Manager, executionQueue *scriptmodule.
 		spec.timeout = s.ScriptMeta.Timeout
 	}
 	qe := newScriptExecution(spec)
-	if err := progress.enqueueJob(manager, device.ID, jobID, qe.ExecutionID, func() error {
+	duplicate, err = progress.enqueue(device.ID, qe.ExecutionID, func() error {
 		return executionQueue.QueueStepExecution(s.Step, device.ID, qe)
-	}); err != nil {
-		return fmt.Errorf("synthesize script run: enqueue for device %s: %w", device.ID, err)
+	})
+	if err != nil {
+		return false, fmt.Errorf("synthesize script run: enqueue for device %s: %w", device.ID, err)
 	}
-	return nil
+	if duplicate {
+		if err := manager.markJobDeduplicated(jobID); err != nil {
+			return true, fmt.Errorf("synthesize script run: device %s: %w", device.ID, err)
+		}
+	}
+	return duplicate, nil
 }
 
 // resolveDeviceParams resolves the parameters of every device, failing on the first

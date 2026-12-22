@@ -84,7 +84,7 @@ const (
 // Result codes recorded on JobRecord.ResultCode. The steward-action codes from
 // "ok" to "failed" are reported by the steward; the others are recorded by the
 // controller. "refused", "not_delivered" and "rejected" can also end a script
-// job; "deduplicated" ends only a library script or inline command job.
+// job; "deduplicated" ends only a library script job.
 const (
 	ResultCodeOK             = "ok"
 	ResultCodeSelfProtect    = "self_protect"
@@ -108,9 +108,8 @@ const (
 	// "refused" it is never accepted from a steward as a result.
 	ResultCodeRejected = "rejected"
 	// ResultCodeDeduplicated is recorded by the controller when a library script
-	// or inline command run found the same execution already queued and not yet
-	// sent for the device: nothing was queued for the job, which ends cancelled,
-	// not failed.
+	// run found the same execution already queued and not yet sent for the
+	// device: nothing was queued for the job, which ends cancelled, not failed.
 	// Like "refused" it is never accepted from a steward as a result.
 	ResultCodeDeduplicated = "deduplicated"
 )
@@ -175,8 +174,8 @@ type JobRecord struct {
 	// ResultCode is the steward-action outcome (Issue #4625). A script job carries
 	// one only when the controller ended it: "rejected" when the steward refused
 	// the command, "refused" or "not_delivered", or "deduplicated" on a cancelled
-	// library script or inline command job whose execution was already queued;
-	// otherwise it is empty for scripts.
+	// library script job whose execution was already queued; otherwise it is
+	// empty for scripts.
 	// DispatchedAt is when an action job was handed to its steward.
 	ResultCode   string     `json:"result_code,omitempty"`
 	DispatchedAt *time.Time `json:"dispatched_at,omitempty"`
@@ -1332,11 +1331,10 @@ func (m *Manager) recordControllerFailure(ctx context.Context, runID, jobID, exe
 	return m.RecordJobResult(ctx, runID, jobID, executionID, true, "", text, 1)
 }
 
-// markJobDeduplicated ends the pending job of a library script or inline command
-// run whose execution the device's queue already held: result code
-// "deduplicated" first (UpdateJobResultCode changes only a non-terminal job),
-// then status cancelled. It does not advance the run; synthesisProgress.start
-// does once every device is queued.
+// markJobDeduplicated ends the pending job of a library script run whose
+// execution the device's queue already held: result code "deduplicated" first
+// (UpdateJobResultCode changes only a non-terminal job), then status cancelled.
+// It does not advance the run; StartScriptStep does once every device is queued.
 // The code is assigned here only: NormalizeResultCode maps a steward-reported
 // "deduplicated" to failed.
 func (m *Manager) markJobDeduplicated(jobID string) error {
