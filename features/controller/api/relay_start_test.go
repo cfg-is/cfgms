@@ -268,3 +268,109 @@ func TestRelayStart_RunNowByAGrantRunKeepsTheGrantRule(t *testing.T) {
 	require.NotNil(t, refusal, "the grant of the run that ran the trigger now is revoked")
 	assert.Equal(t, trigger.FireReasonGrantRevoked, refusal.Reason)
 }
+
+// A start made by a run passes every grant that applies (Epic #6900): a run of a trigger
+// bound to one grant, run now by a run under another grant, starts through the relay
+// only where both grants reach, only while both are usable, and only content approved
+// for automation.
+func TestRelayStart_StartPassesEveryGrantThatApplies(t *testing.T) {
+	f := newTriggerFireFixture(t)
+	f.publishVersion(t, approvedVersion("1.0.0"))
+	alice := f.person(t, "ts-alice", tsMSPA, false, grantPerms...)
+	mspGrant := f.newGrant(t, tsMSPA, nil)
+	require.NoError(t, f.mgr.CreateTrigger(ctxFor(alice, tsMSPA), grantTrigger("bound", "1.0.0", mspGrant, tenantsScope(scClient1))))
+	bound := f.stored(t, alice, "bound")
+	published := f.loadVersion(t, "1.0.0")
+
+	grantRun := func(tenantID, grantID string) *business.RunOrigin {
+		return &business.RunOrigin{Kind: business.RunOriginGrant, ID: grantID, Tenant: tenantID, StartedAt: time.Now().UTC()}
+	}
+	start := func(origin business.RunOrigin, tenantID string) *trigger.FireRefusal {
+		_, refusal := f.server.authorizeRunStart(context.Background(), runStart{
+			origin: runOriginPerson, person: relayAs(tenantID, origin), tenant: tenantID,
+			content: runContent{vw: published, owner: tsMSPA}})
+		return refusal
+	}
+
+	// The run that ran the trigger now acts under a grant that reaches wider than the
+	// trigger's own grant.
+	rootGrant := f.newGrant(t, testRootTenantID, nil)
+	wideBy := *trigger.RunOrigin(bound, grantRun(testRootTenantID, rootGrant), time.Now())
+	refusal := start(wideBy, tsClient2)
+	require.NotNil(t, refusal, "a tenant the trigger's own grant does not reach is refused")
+	assert.Equal(t, trigger.FireReasonOutsideGrantReach, refusal.Reason)
+	assert.Nil(t, start(wideBy, tsClient1), "a tenant both grants reach starts")
+
+	// The run that ran the trigger now acts under a grant that reaches narrower than the
+	// trigger's own grant.
+	clientGrant := f.newGrant(t, tsClient1, nil)
+	narrowBy := *trigger.RunOrigin(bound, grantRun(tsClient1, clientGrant), time.Now())
+	refusal = start(narrowBy, "ts-client-1b")
+	require.NotNil(t, refusal, "a tenant the grant of the run that ran the trigger now does not reach is refused")
+	assert.Equal(t, trigger.FireReasonOutsideGrantReach, refusal.Reason)
+	assert.Nil(t, start(narrowBy, tsSite1), "a tenant both grants reach starts")
+
+	// Each grant must stay usable: revoking the trigger's own grant stops the start even
+	// though the grant of the run that ran it now is usable.
+	_, err := f.grants.Revoke(context.Background(), tsMSPA, mspGrant, "admin")
+	require.NoError(t, err)
+	refusal = start(wideBy, tsClient1)
+	require.NotNil(t, refusal, "the trigger's own grant is revoked")
+	assert.Equal(t, trigger.FireReasonGrantRevoked, refusal.Reason)
+}
+
+// A trigger's run now asked by a script of a run that acts under two grants (its
+// trigger's own and the grant of the run that ran that trigger now) is held to both as a
+// check of its caller: every tenant the trigger runs in must lie in the reach of each,
+// and a refusal is the caller's, never stored on the trigger it runs now.
+func TestRelayStart_RunNowPassesEveryGrantThatApplies(t *testing.T) {
+	f := newTriggerFireFixture(t)
+	f.publishVersion(t, approvedVersion("1.0.0"))
+	alice := f.person(t, "ts-alice", tsMSPA, false, grantPerms...)
+	mspGrant := f.newGrant(t, tsMSPA, nil)
+	clientGrant := f.newGrant(t, tsClient1, nil)
+	ctx := ctxFor(alice, tsMSPA)
+	require.NoError(t, f.mgr.CreateTrigger(ctx, grantTrigger("bound-msp", "1.0.0", mspGrant, tenantsScope(scClient1))))
+	require.NoError(t, f.mgr.CreateTrigger(ctx, setupTrigger("sibling", "1.0.0", tenantsScope("ts-client-1b"))))
+	require.NoError(t, f.mgr.CreateTrigger(ctx, setupTrigger("inside", "1.0.0", tenantsScope(scClient1))))
+
+	grantRun := func(tenantID, grantID string) *business.RunOrigin {
+		return &business.RunOrigin{Kind: business.RunOriginGrant, ID: grantID, Tenant: tenantID, StartedAt: time.Now().UTC()}
+	}
+	relayOf := func(origin business.RunOrigin) *Principal {
+		p := relayAs(tsMSPA, origin)
+		p.Permissions = setupPerms
+		return p
+	}
+	runNow := func(p *Principal, id string) (*trigger.TriggerExecution, error) {
+		return f.mgr.ExecuteTrigger(ctxFor(p, tsMSPA), id, nil)
+	}
+	refusedAsCaller := func(te *trigger.TriggerExecution, err error, msg string) {
+		t.Helper()
+		assert.Nil(t, te, msg)
+		require.ErrorIs(t, err, trigger.ErrSetupForbidden, msg)
+	}
+
+	// The grant of the run that ran the trigger now reaches narrower than the trigger's
+	// own grant.
+	narrowBy := relayOf(*trigger.RunOrigin(f.stored(t, alice, "bound-msp"), grantRun(tsClient1, clientGrant), time.Now()))
+	te, err := runNow(narrowBy, "sibling")
+	refusedAsCaller(te, err, "a tenant the grant of the run that ran the trigger now does not reach")
+	assert.Equal(t, trigger.FireReasonRunNowNotPermitted, setupReasonOf(t, err))
+	te, err = runNow(narrowBy, "inside")
+	require.NoError(t, err, "a tenant both grants reach starts")
+	require.NotNil(t, te)
+
+	// The asking run's trigger's own grant must stay usable too, though the grant of the
+	// run that ran that trigger now is: revoking it refuses the caller and leaves the
+	// trigger run now active, with no refusal stored on it.
+	_, err = f.grants.Revoke(context.Background(), tsMSPA, mspGrant, "admin")
+	require.NoError(t, err)
+	before := f.stored(t, alice, "inside")
+	te, err = runNow(narrowBy, "inside")
+	refusedAsCaller(te, err, "the asking run's trigger's own grant is revoked")
+	assert.Equal(t, trigger.FireReasonGrantRevoked, setupReasonOf(t, err))
+	after := f.stored(t, alice, "inside")
+	assert.Equal(t, before.Status, after.Status, "the trigger run now is not stopped")
+	assert.Equal(t, before.LastFire, after.LastFire, "no refusal is stored on the trigger run now")
+}

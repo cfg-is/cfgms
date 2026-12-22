@@ -5,6 +5,7 @@ package api
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -181,15 +182,38 @@ type runStart struct {
 	// workflow:execute. Only a running direct script run names another
 	// (steward:execute-scripts), from its stored origin.
 	permission string
-	// underGrant is set by relayStart for a trigger's run now by a run that acts under a
-	// grant: the content must be approved for automation, as under a grant start.
-	underGrant bool
+	// alsoUnder is set by relayStart for a start a run asks through the relay: the
+	// grants that run acts under, read now, beyond the grant the start itself acts under.
+	// A start made by a run passes every grant that applies: each must reach every
+	// target, and the content must be approved for automation.
+	alsoUnder []*AutomationGrant
 }
 
 // actsUnderGrant reports whether the start runs under a grant: a grant start or a
 // trigger under grant authority (plan.grant), or a relay start held to the grant rule.
 func (st runStart) actsUnderGrant(plan *runStartPlan) bool {
-	return plan.grant != nil || st.underGrant
+	return plan.grant != nil || len(st.alsoUnder) > 0
+}
+
+// targetDecision decides one run tenant of a start: mayTriggerIn, then the reach of
+// every further grant a relay start must pass (alsoUnderReach).
+func (s *Server) targetDecision(ctx context.Context, start runStart, plan *runStartPlan, tenantID string) (string, error) {
+	if reason, err := s.mayTriggerIn(ctx, start, plan, tenantID); err != nil || reason != "" {
+		return reason, err
+	}
+	return s.alsoUnderReach(ctx, start, tenantID)
+}
+
+// alsoUnderReach decides tenantID for the further grants a relay start must pass
+// (alsoUnder): "" when each reaches it, else the drop reason. An error is a failed
+// ancestry read.
+func (s *Server) alsoUnderReach(ctx context.Context, start runStart, tenantID string) (string, error) {
+	for _, grant := range start.alsoUnder {
+		if reason, err := s.grantReachDecision(ctx, grant, tenantID); err != nil || reason != "" {
+			return reason, err
+		}
+	}
+	return "", nil
 }
 
 // personPermission is the permission a person's start needs in the run tenant.
@@ -227,9 +251,11 @@ type runStartPlan struct {
 }
 
 // authorizeRunStart is the one start check (see the top of this file). The checks run in
-// this order and the first that fails refuses the start: a trigger's run-now caller who is
-// not its owner may trigger in every tenant of the scope (runNowCallerRefusal, before
-// anything else is read); the origin is live (for a
+// this order and the first that fails refuses the start: a start a script asks through
+// the relay is held to every grant its run acts under (relayStart, which reads only that
+// run's own trigger and grants); a trigger's run-now caller who is not its owner may
+// trigger in every tenant of the scope, and a relay caller's grants reach each of them
+// (runNowCallerRefusal, before anything else about the trigger is read); the origin is live (for a
 // trigger: active, owned, pinned, its owner's account read fresh exists or the owner was
 // deleted without having been root-bound (deletedFireOwner: an owner who cannot be shown
 // not root-bound runs only a root-tenant trigger, and stops any other after
@@ -266,7 +292,7 @@ func (s *Server) authorizeRunStart(ctx context.Context, start runStart) (*runSta
 	}
 	plan.dropped = dropped
 	for _, c := range candidates {
-		reason, err := s.mayTriggerIn(ctx, start, plan, c)
+		reason, err := s.targetDecision(ctx, start, plan, c)
 		if err != nil {
 			return nil, fireRefused(trigger.FireReasonAuthorizationUnavailable)
 		}
@@ -396,8 +422,10 @@ func narrowTargets(ctx context.Context, start runStart, plan *runStartPlan) *tri
 // runNowCallerRefusal checks the caller of a trigger's run now, before anything about the
 // trigger is read: the trigger's owner (start.person.ID) is the trigger's own origin and
 // needs nothing more; anyone else must pass personMayTriggerIn in every tenant the
-// trigger's scope names, read now (cut like the targets, scopeCandidates). A refusal is
-// the caller's (FireRefusal.Caller): never stored on the trigger, never a stop.
+// trigger's scope names, read now (cut like the targets, scopeCandidates), and a script
+// of a run under grants (start.alsoUnder, set by relayStart) must also have every such
+// tenant in the reach of each of them. A refusal is the caller's (FireRefusal.Caller):
+// never stored on the trigger, never a stop.
 func (s *Server) runNowCallerRefusal(ctx context.Context, start runStart) *trigger.FireRefusal {
 	if start.origin != runOriginTrigger || !trigger.IsRunNow(ctx) || start.trig == nil {
 		return nil
@@ -412,7 +440,7 @@ func (s *Server) runNowCallerRefusal(ctx context.Context, start runStart) *trigg
 	if !s.hasPermission(start.person, triggerSetupPermission) {
 		return refused
 	}
-	ok, err := s.personMayTriggerInScope(ctx, start.person, start.trig)
+	ok, err := s.callerMayTriggerInScope(ctx, start)
 	if err != nil {
 		s.logger.Warn("Trigger run now: caller check failed",
 			"trigger_id", logging.RedactedID(start.trig.ID), "error", logging.SanitizeLogValue(err.Error()))
@@ -424,10 +452,11 @@ func (s *Server) runNowCallerRefusal(ctx context.Context, start runStart) *trigg
 	return nil
 }
 
-// personMayTriggerInScope reports whether p passes personMayTriggerIn in every tenant
-// trig's scope names, read now and cut like the targets. An error is a failed read.
-func (s *Server) personMayTriggerInScope(ctx context.Context, p *Principal, trig *trigger.Trigger) (bool, error) {
-	tenants, _, err := s.scopeCandidates(ctx, trig)
+// callerMayTriggerInScope reports whether the run-now caller start.person passes
+// personMayTriggerIn, and every grant of start.alsoUnder reaches, each tenant
+// start.trig's scope names, read now and cut like the targets. An error is a failed read.
+func (s *Server) callerMayTriggerInScope(ctx context.Context, start runStart) (bool, error) {
+	tenants, _, err := s.scopeCandidates(ctx, start.trig)
 	if err != nil {
 		return false, err
 	}
@@ -435,7 +464,10 @@ func (s *Server) personMayTriggerInScope(ctx context.Context, p *Principal, trig
 		tenants = tenants[:workflow.MaxRunFanoutTargets]
 	}
 	for _, tenantID := range tenants {
-		if ok, err := s.personMayTriggerIn(ctx, p, tenantID, ""); err != nil || !ok {
+		if ok, err := s.personMayTriggerIn(ctx, start.person, tenantID, ""); err != nil || !ok {
+			return false, err
+		}
+		if reason, err := s.alsoUnderReach(ctx, start, tenantID); err != nil || reason != "" {
 			return false, err
 		}
 	}
@@ -1266,60 +1298,81 @@ func joinDropped(dropped []trigger.FireDroppedTenant) string {
 type relayGrantRef struct{ tenant, id string }
 
 // relayStart applies the grant rule to a start made through the steward relay (Epic
-// #6900): a run that acts under an automation grant (its origin is the grant, or a
-// trigger bound to a grant) may start only what a grant start may, so the start passes
-// the grant's checks: the grant usable and the run tenant in its reach, and the content
-// approved for automation there. A start by any other relay principal (a person's, a
-// key's or an unbound trigger's run) is the person start it was. The trigger is read
-// fresh; when that cannot be decided the start is refused.
+// #6900): a run that acts under automation grants (its origin is a grant, or a trigger
+// bound to a grant, or a trigger run now by a run under a grant) may start only what a
+// grant start may, and passes every grant that applies: each grant usable and the run
+// tenants in its reach, and the content approved for automation there. A person's start
+// becomes a grant start of the first grant, held to the others too; a trigger's run now
+// keeps the trigger's own checks and is held to every grant of the run that asks. A
+// start by any other relay principal (a person's, a key's or an unbound trigger's run)
+// is the start it was. The trigger and the grants are read fresh; when that cannot be
+// decided the start is refused.
 func (s *Server) relayStart(ctx context.Context, start runStart) (runStart, *trigger.FireRefusal) {
 	p := start.person
 	if p == nil || p.Channel != AuthChannelRelay || p.RunOrigin == nil || start.origin == runOriginGrant {
 		return start, nil
 	}
-	ref, under, refusal := s.relayGrantAuthority(ctx, *p.RunOrigin)
-	if refusal != nil || !under {
+	ranNow := start.origin == runOriginTrigger
+	start, refusal := s.relayGrants(ctx, start, *p.RunOrigin)
+	if refusal != nil && ranNow {
+		// A refusal about the run that asks is the run-now caller's: never stored on the
+		// trigger it runs now, never a stop.
+		return start, &trigger.FireRefusal{Reason: refusal.Reason, Caller: true}
+	}
+	return start, refusal
+}
+
+// relayGrants is relayStart for a relay principal whose run has origin.
+func (s *Server) relayGrants(ctx context.Context, start runStart, origin business.RunOrigin) (runStart, *trigger.FireRefusal) {
+	refs, refusal := s.relayGrantAuthority(ctx, origin)
+	if refusal != nil || len(refs) == 0 {
 		return start, refusal
 	}
 	if start.origin == runOriginPerson {
-		start.origin, start.grantTenant, start.grantID, start.person = runOriginGrant, ref.tenant, ref.id, nil
-		return start, nil
+		start.origin, start.grantTenant, start.grantID, start.person = runOriginGrant, refs[0].tenant, refs[0].id, nil
+		refs = refs[1:]
 	}
-	// A trigger's run now: the trigger's own checks stay, and the grant of the run that
-	// asks must be usable and the content approved for automation.
-	if _, refusal := s.readGrant(ctx, ref.tenant, ref.id, nil); refusal != nil {
-		return start, refusal
+	for _, ref := range refs {
+		grant, refusal := s.readGrant(ctx, ref.tenant, ref.id, nil)
+		if refusal != nil {
+			return start, refusal
+		}
+		start.alsoUnder = append(start.alsoUnder, grant)
 	}
-	start.underGrant = true
 	return start, nil
 }
 
-// relayGrantAuthority is the grant the run of origin acts under, and whether it acts
-// under one at all: a grant origin names it; a trigger origin names the grant its
-// stored trigger is bound to, or else, for a run now by another run (origin.By), the
-// grant that run acts under, so a run a grant's run started through a trigger of a
-// person's authority stays under that grant. Anything else acts under no grant.
-func (s *Server) relayGrantAuthority(ctx context.Context, origin business.RunOrigin) (relayGrantRef, bool, *trigger.FireRefusal) {
+// relayGrantAuthority is every grant the run of origin acts under, none for a run
+// under no grant: a grant origin names it; a trigger origin names, for a run now by
+// another run (origin.By), the grants that run acts under, so a run a grant's run
+// started through a trigger stays under that grant, and then the grant its stored
+// trigger is bound to.
+func (s *Server) relayGrantAuthority(ctx context.Context, origin business.RunOrigin) ([]relayGrantRef, *trigger.FireRefusal) {
 	switch origin.Kind {
 	case business.RunOriginGrant:
-		return relayGrantRef{tenant: origin.Tenant, id: origin.ID}, true, nil
+		return []relayGrantRef{{tenant: origin.Tenant, id: origin.ID}}, nil
 	case business.RunOriginTrigger:
+		var refs []relayGrantRef
 		if origin.By != nil {
 			// runNowByOrigin records one level of By: the run that ran the trigger now.
 			by := *origin.By
 			by.By = nil
-			if ref, under, refusal := s.relayGrantAuthority(ctx, by); refusal != nil || under {
-				return ref, under, refusal
+			var refusal *trigger.FireRefusal
+			if refs, refusal = s.relayGrantAuthority(ctx, by); refusal != nil {
+				return nil, refusal
 			}
 		}
 		trig, refusal := s.runningTrigger(ctx, origin)
 		if refusal != nil {
-			return relayGrantRef{}, false, refusal
+			return nil, refusal
 		}
-		if trig.EffectiveAuthorityKind() != trigger.AuthorityGrant {
-			return relayGrantRef{}, false, nil
+		if trig.EffectiveAuthorityKind() == trigger.AuthorityGrant {
+			ref := relayGrantRef{tenant: trig.Authority.GrantTenant, id: trig.Authority.GrantID}
+			if !slices.Contains(refs, ref) {
+				refs = append(refs, ref)
+			}
 		}
-		return relayGrantRef{tenant: trig.Authority.GrantTenant, id: trig.Authority.GrantID}, true, nil
+		return refs, nil
 	}
-	return relayGrantRef{}, false, nil
+	return nil, nil
 }
