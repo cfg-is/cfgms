@@ -118,9 +118,11 @@ func (s *FlatFileConfigStore) configPath(key *cfgconfig.ConfigKey, format cfgcon
 }
 
 // errConfigRootUnavailable is returned in place of ErrConfigNotFound when the
-// store root itself is missing or not a directory (an unmounted volume, a
-// removed directory): a store fault, never "no configuration". It names no
-// path.
+// store root itself is gone (the directory does not exist or cannot be
+// stat'ed) or is not a directory: a store fault, never "no configuration". It
+// names no path. A root that exists but is empty, such as the empty mount
+// point of a volume that is not mounted, is not detected: it reads as a store
+// with no configs.
 var errConfigRootUnavailable = errors.New("config store root is unavailable")
 
 // notFound returns ErrConfigNotFound for a config file that does not exist,

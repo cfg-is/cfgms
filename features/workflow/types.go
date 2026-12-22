@@ -412,9 +412,12 @@ type WorkflowExecution struct {
 	Restricted *RestrictedRun `json:"-"`
 
 	// noScripts is true for an execution whose script steps are refused even though
-	// it is grant-bound: a child run resolved by name and a fan-out worker. Neither
-	// has a Publication of its own, so in a plain run both are refused; a grant-bound
-	// run follows the same rule. Set by the engine only.
+	// it is grant-bound: a fan-out worker, and a nested run resolved by name that
+	// inherits the binding. Neither has a Publication of its own, so in a plain run
+	// both are refused; a grant-bound run follows the same rule. With the controller's
+	// ComposedWorkflowCheck a grant-bound run calls no other workflow (the call is
+	// refused when it loads), so only an engine without that check starts such a
+	// nested run. Set by the engine only.
 	noScripts bool
 
 	// PublicationVerified is true only for an execution outside an automation

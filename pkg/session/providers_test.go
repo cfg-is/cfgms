@@ -632,9 +632,10 @@ func TestFreshSessionAfterRevokeIsAccepted(t *testing.T) {
 
 // sessionPrecisionClock returns a clock whose readings carry a sub-microsecond
 // component, as time.Now does on Linux. A store that keeps microseconds must still
-// validate a session issued at such an instant.
+// validate a session issued at such an instant. The reading is taken from the wall
+// clock: a durable store purges rows whose absolute expiry is behind its own clock.
 func sessionPrecisionClock() func() time.Time {
-	base := time.Date(2026, 11, 14, 12, 59, 3, 105573719, time.UTC)
+	base := time.Now().UTC().Truncate(time.Second).Add(105573719 * time.Nanosecond)
 	return func() time.Time { return base }
 }
 

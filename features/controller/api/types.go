@@ -8,6 +8,7 @@ import (
 	"github.com/cfgis/cfgms/api/proto/common"
 	controller "github.com/cfgis/cfgms/api/proto/controller"
 	"github.com/cfgis/cfgms/features/controller/service"
+	sdna "github.com/cfgis/cfgms/pkg/dna"
 )
 
 // APIResponse represents a standard API response wrapper
@@ -339,7 +340,7 @@ func DNAFromProto(dna *common.DNA) *DNAInfo {
 		return nil
 	}
 
-	attrs := service.FlattenDNAFragments(dna.Fragments)
+	attrs := sdna.WithPlatformArch(service.FlattenDNAFragments(dna.Fragments))
 
 	// A missing LastUpdated is reported as absent, never as the Unix epoch.
 	var collectedAt *time.Time
@@ -352,7 +353,7 @@ func DNAFromProto(dna *common.DNA) *DNAInfo {
 	return &DNAInfo{
 		Hostname:     attrs["hostname"],
 		OS:           attrs["os"],
-		Architecture: attrs["architecture"],
+		Architecture: attrs[sdna.ArchAttr],
 		ConfigHash:   dna.ConfigHash,
 		Attributes:   attrs,
 		CollectedAt:  collectedAt,

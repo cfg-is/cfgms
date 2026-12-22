@@ -107,14 +107,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   live one.
 - Every workflow trigger has an owner and one pinned, published workflow version, and every fire
   (schedule, webhook, SIEM event, run now) passes one fire-time check before a run starts: the
-  trigger is active, owned and pinned, the owner's account exists and is enabled, the owner still
-  holds `workflow:execute` in the trigger's tenant, and the pinned version exists and its
-  publication verifies. The check reads the trigger and the owner's account fresh from the store,
+  trigger is active, owned and pinned, the owner's account exists (or the owner was deleted without
+  having been root-bound), and the pinned version exists and its publication verifies. A change to
+  the owner's access (disabled, a permission or role removed) does not stop the trigger; a
+  revocation of what the owner set up does. The check reads the trigger and the owner's account fresh from the store,
   and an owner account in the root tenant needs a tenant crossing for any other tenant. The pin is
   the content (`workflow_hash`): a pinned version overwritten in place and published again does not
   run until it is pinned again. The run executes the pinned version on the owner's authority. A
-  disabled owner stops the trigger at once, a deleted owner after five minutes of being missing
-  (each fire in between is refused); each fire is shown as `last_fire` (`started`,
+  deleted owner who cannot be shown not to have been root-bound stops a trigger outside the root
+  tenant after five minutes of being missing (each fire in between is refused); each fire is shown as `last_fire` (`started`,
   `refused` or `failed`), a stop as `stopped`, and audited as `trigger.fire`.
   `POST /api/v1/triggers/{id}/claim` takes a trigger over (it requires `workflow_version` and makes a
   trigger the check stopped active again), and
@@ -406,11 +407,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the stewards do after a halt.
 
 - A steward's config pull fails, instead of answering "no configuration", when the controller
-  cannot read what the answer depends on: the flat-file config store root is missing (an
-  unmounted volume), the DNA store its cluster membership is read from fails, or the tag store a
+  cannot read what the answer depends on: the flat-file config store root directory is gone (an
+  existing but empty root, such as the mount point of a volume that is not mounted, still reads as
+  no configuration), the DNA store its cluster membership is read from fails, or the tag store a
   role selector needs cannot be read. The steward keeps its configuration in force and pulls again
   (Epic #6896). After a controller restart, a steward whose stored DNA cannot be read gets a failed
-  pull until it next syncs its DNA.
+  pull until that DNA can be read again or the steward syncs its DNA.
 
 - A second, different inline command run (`POST /api/v1/runs/command`, `cfg steward exec` and
   `cfg steward run-command`) for a device whose queue still holds an earlier inline command is no

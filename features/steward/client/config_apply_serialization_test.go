@@ -480,3 +480,33 @@ func TestTriggerConvergence_NeverAssignedDoesNotPull(t *testing.T) {
 	_, refetched := f.log.FindInfo(logRefetchRemovedConfig)
 	assert.False(t, refetched)
 }
+
+// TestSyncConfigNow_QueuedApplicationAfterStopIsSkipped: a config sync waiting
+// for the application in progress when the client stops (Disconnect closes
+// convergenceStop and stops the monitors) is not applied once it gets its
+// turn: its config is not stored and none of its resources is written.
+func TestSyncConfigNow_QueuedApplicationAfterStopIsSkipped(t *testing.T) {
+	f := newSerializationFixture(t)
+	f.script(
+		f.configPull(t, "v-first", &controllerpb.StewardSettings{Id: f.c.stewardID}, gatedResources(t)),
+		f.configPull(t, "v-queued", &controllerpb.StewardSettings{Id: f.c.stewardID}, gatedResources(t)),
+	)
+	queued := f.c.awaitConfigApplyWait()
+
+	first := f.syncAsync("sync-first")
+	awaitClosed(t, f.mod.enteredCh(), "the first apply reaching its first resource")
+	second := f.syncAsync("sync-queued")
+	awaitClosed(t, queued, "the second sync waiting for the first apply")
+
+	close(f.c.convergenceStop) // what Disconnect closes before it stops the monitors
+	f.mod.open()
+	require.NoError(t, awaitResult(t, first, "the first apply"))
+	require.NoError(t, awaitResult(t, second, "the queued sync"))
+
+	_, version := f.storedConfig()
+	assert.Equal(t, "v-first", version, "the queued config is not stored")
+	_, sets, _ := f.mod.counts()
+	assert.Equal(t, 2, sets, "only the first apply wrote the resources")
+	_, skipped := f.log.FindDebug(logConfigApplyStopping)
+	assert.True(t, skipped, "the skipped application is logged at debug level")
+}

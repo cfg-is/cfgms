@@ -1299,3 +1299,339 @@ func TestDatabaseSessionTokenStore_RowWithoutKeyColumnsStaysUnkeyed(t *testing.T
 	assert.Equal(t, "", got.KeyThumbprint, "stays empty after an Update")
 	assert.Equal(t, "", got.KeyAlgorithm)
 }
+
+// sessionRowsByID is the number of rows a seeded three-row session holds.
+const sessionRowsByID = 3
+
+// purgeTestTenants are the tenants the purge tests seed; the empty one is a tenant too.
+var purgeTestTenants = []string{"purge-tenant-a", "purge-tenant-b", ""}
+
+// holdSessionPurge keeps store's writes from purging until a test shortens
+// sessionPurgeInterval, including the first write of a fresh store, which otherwise purges.
+func holdSessionPurge(store *DatabaseSessionTokenStore) *DatabaseSessionTokenStore {
+	store.sessionPurgeInterval = time.Hour
+	store.lastSessionPurge.Store(time.Now().Unix())
+	return store
+}
+
+// newPurgeSeeder returns a superuser store on a freshly reset schema whose session
+// purge is held off.
+func newPurgeSeeder(t *testing.T) *DatabaseSessionTokenStore {
+	t.Helper()
+	return holdSessionPurge(newTestSessionTokenStore(t))
+}
+
+// newProbeSessionStore returns a store whose pool logs in as a new role that row-level
+// security applies to, with DELETE on the table only when canDelete is set. Its purge is
+// held off like newPurgeSeeder's.
+func newProbeSessionStore(t *testing.T, admin *sql.DB, role string, canDelete bool) *DatabaseSessionTokenStore {
+	t.Helper()
+	secret := make([]byte, 16)
+	_, err := rand.Read(secret)
+	require.NoError(t, err)
+	probe := provisionTableProbe(t, admin, role, hex.EncodeToString(secret), "session_token_store")
+	if canDelete {
+		_, err = admin.ExecContext(context.Background(),
+			"GRANT DELETE ON session_token_store TO "+pq.QuoteIdentifier(role))
+		require.NoError(t, err)
+	}
+	var super, bypass bool
+	require.NoError(t, probe.QueryRowContext(context.Background(),
+		`SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user`).Scan(&super, &bypass))
+	require.False(t, super, "the probe role must not be a superuser")
+	require.False(t, bypass, "the probe role must not bypass row-level security")
+	return holdSessionPurge(&DatabaseSessionTokenStore{db: probe})
+}
+
+// newPurgeSession returns a session of tenantID whose absolute expiry is expiresIn from now.
+func newPurgeSession(t *testing.T, tenantID string, expiresIn time.Duration) *session.Session {
+	t.Helper()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	return &session.Session{
+		ID:                mustGenerateToken(t),
+		PrincipalID:       "purge-principal",
+		TenantID:          tenantID,
+		IssuedAt:          now.Add(-9 * time.Hour),
+		LastActivity:      now,
+		AbsoluteExpiresAt: now.Add(expiresIn),
+	}
+}
+
+// seedSession stores one session with one row and returns it and its hash.
+func seedSession(t *testing.T, store *DatabaseSessionTokenStore, tenantID string, expiresIn time.Duration) (*session.Session, string) {
+	t.Helper()
+	sess := newPurgeSession(t, tenantID, expiresIn)
+	hash := session.HashToken(mustGenerateToken(t))
+	require.NoError(t, store.Set(context.Background(), hash, sess))
+	return sess, hash
+}
+
+// seedRotatedSession stores a session with three rows: hashes[0] rotated away and past
+// its grace, hashes[1] rotated away and in grace, hashes[2] current.
+func seedRotatedSession(t *testing.T, store *DatabaseSessionTokenStore, tenantID string, expiresIn time.Duration) (*session.Session, []string) {
+	t.Helper()
+	ctx := context.Background()
+	sess, first := seedSession(t, store, tenantID, expiresIn)
+	hashes := []string{first, session.HashToken(mustGenerateToken(t)), session.HashToken(mustGenerateToken(t))}
+	require.NoError(t, store.Rotate(ctx, hashes[0], hashes[1], sess, time.Now().Add(-time.Minute)))
+	require.NoError(t, store.Rotate(ctx, hashes[1], hashes[2], sess, time.Now().Add(time.Hour)))
+	return sess, hashes
+}
+
+// countSessionRows counts the rows matching where, as the superuser.
+func countSessionRows(t *testing.T, admin *sql.DB, where string, args ...any) int {
+	t.Helper()
+	var n int
+	require.NoError(t, admin.QueryRowContext(context.Background(),
+		"SELECT count(*) FROM session_token_store WHERE "+where, args...).Scan(&n))
+	return n
+}
+
+// countExpiredRows counts the rows past their absolute expiry, as the superuser.
+func countExpiredRows(t *testing.T, admin *sql.DB) int {
+	t.Helper()
+	return countSessionRows(t, admin, "absolute_expires_at < NOW()")
+}
+
+// countListedExpired counts the sessions ListAll returns that are past their absolute expiry.
+func countListedExpired(t *testing.T, store *DatabaseSessionTokenStore) int {
+	t.Helper()
+	listed, err := store.ListAll(context.Background())
+	require.NoError(t, err)
+	n := 0
+	for _, sess := range listed {
+		if sess.AbsoluteExpiresAt.Before(time.Now()) {
+			n++
+		}
+	}
+	return n
+}
+
+// TestDatabaseSessionTokenStore_PurgesExpiredRowsUnderRLS proves that a purge run by Set
+// or Rotate removes the expired rows of every tenant under row-level security, and no
+// row of a live session.
+func TestDatabaseSessionTokenStore_PurgesExpiredRowsUnderRLS(t *testing.T) {
+	ctx := context.Background()
+	triggers := map[string]func(t *testing.T, store *DatabaseSessionTokenStore, live *session.Session, current string){
+		"set": func(t *testing.T, store *DatabaseSessionTokenStore, _ *session.Session, _ string) {
+			seedSession(t, store, purgeTestTenants[0], time.Hour)
+		},
+		"rotate": func(t *testing.T, store *DatabaseSessionTokenStore, live *session.Session, current string) {
+			next := session.HashToken(mustGenerateToken(t))
+			require.NoError(t, store.Rotate(ctx, current, next, live, time.Now().Add(time.Hour)))
+		},
+	}
+	for name, trigger := range triggers {
+		t.Run(name, func(t *testing.T) {
+			admin := newPurgeSeeder(t).db
+			store := newProbeSessionStore(t, admin, "cfgms_session_purge_rls_probe", true)
+			live, hashes := seedRotatedSession(t, store, purgeTestTenants[0], 8*time.Hour)
+			for _, tenantID := range purgeTestTenants {
+				seedRotatedSession(t, store, tenantID, -time.Hour)
+				require.Equal(t, sessionRowsByID,
+					countSessionRows(t, admin, "tenant_id = $1 AND absolute_expires_at < NOW()", tenantID))
+			}
+			require.Equal(t, len(purgeTestTenants), countListedExpired(t, store))
+
+			store.sessionPurgeInterval = time.Nanosecond
+			trigger(t, store, live, hashes[2])
+
+			for _, tenantID := range purgeTestTenants {
+				assert.Zero(t, countSessionRows(t, admin, "tenant_id = $1 AND absolute_expires_at < NOW()", tenantID),
+					"tenant %q", tenantID)
+			}
+			assert.GreaterOrEqual(t, countSessionRows(t, admin, "session_id = $1", live.ID), sessionRowsByID)
+			for _, hash := range hashes {
+				assert.Equal(t, 1, countSessionRows(t, admin, "token_hash = $1", hash))
+			}
+			assert.Zero(t, countListedExpired(t, store))
+			got, err := store.Get(ctx, hashes[1])
+			require.NoError(t, err)
+			assert.Equal(t, live.ID, got.ID)
+		})
+	}
+}
+
+// TestDatabaseSessionTokenStore_PurgeRemovesAtMostOneBatch proves that one purge removes
+// no more than its batch and that later purges remove the rest.
+func TestDatabaseSessionTokenStore_PurgeRemovesAtMostOneBatch(t *testing.T) {
+	store := newPurgeSeeder(t)
+	live, _ := seedRotatedSession(t, store, purgeTestTenants[0], 8*time.Hour)
+	for i := range 7 {
+		seedSession(t, store, purgeTestTenants[i%len(purgeTestTenants)], -time.Hour)
+	}
+	require.Equal(t, 7, countExpiredRows(t, store.db))
+
+	store.sessionPurgeInterval = time.Nanosecond
+	store.sessionPurgeBatch = 3
+	for _, remaining := range []int{4, 1, 0} {
+		seedSession(t, store, purgeTestTenants[0], time.Hour)
+		assert.Equal(t, remaining, countExpiredRows(t, store.db))
+	}
+	assert.Equal(t, sessionRowsByID, countSessionRows(t, store.db, "session_id = $1", live.ID))
+	assert.Equal(t, sessionRowsByID+3, countSessionRows(t, store.db, "TRUE"))
+}
+
+// TestDatabaseSessionTokenStore_PurgeFailureDoesNotFailWrites proves that a purge the
+// database refuses leaves Set and Rotate successful and the expired rows in place.
+func TestDatabaseSessionTokenStore_PurgeFailureDoesNotFailWrites(t *testing.T) {
+	ctx := context.Background()
+	admin := newPurgeSeeder(t).db
+	store := newProbeSessionStore(t, admin, "cfgms_session_purge_nodelete_probe", false)
+	live, current := seedSession(t, store, purgeTestTenants[0], 8*time.Hour)
+	for _, tenantID := range purgeTestTenants {
+		seedSession(t, store, tenantID, -time.Hour)
+	}
+	store.sessionPurgeInterval = time.Nanosecond
+
+	removed, err := store.purgeExpiredSessions(ctx, defaultSessionPurgeBatch)
+	var pqErr *pq.Error
+	require.ErrorAs(t, err, &pqErr)
+	require.EqualValues(t, pgInsufficientPrivilege, pqErr.Code)
+	require.Zero(t, removed)
+
+	store.lastSessionPurge.Store(0)
+	added, addedHash := seedSession(t, store, purgeTestTenants[1], time.Hour)
+	next := session.HashToken(mustGenerateToken(t))
+	require.NoError(t, store.Rotate(ctx, current, next, live, time.Now().Add(time.Hour)))
+
+	assert.NotZero(t, store.lastSessionPurge.Load(), "the writes must have attempted a purge")
+	assert.Equal(t, 1, countSessionRows(t, admin, "token_hash = $1 AND session_id = $2", addedHash, added.ID))
+	assert.Equal(t, 1, countSessionRows(t, admin, "token_hash = $1 AND session_id = $2", next, live.ID))
+	assert.Equal(t, len(purgeTestTenants), countExpiredRows(t, admin))
+}
+
+// purgeConcurrently runs one purge on each store, released at the same moment, and
+// returns how many rows they removed in total.
+func purgeConcurrently(t *testing.T, stores ...*DatabaseSessionTokenStore) int64 {
+	t.Helper()
+	var wg sync.WaitGroup
+	var total atomic.Int64
+	start := make(chan struct{})
+	errs := make([]error, len(stores))
+	for i, store := range stores {
+		wg.Go(func() {
+			<-start
+			n, err := store.purgeExpiredSessions(context.Background(), defaultSessionPurgeBatch)
+			total.Add(n)
+			errs[i] = err
+		})
+	}
+	close(start)
+	wg.Wait()
+	for i, err := range errs {
+		assert.NoError(t, err, "store %d", i)
+	}
+	return total.Load()
+}
+
+// TestDatabaseSessionTokenStore_PurgeTwoInstancesConcurrently proves that two nodes
+// purging the same rows at once neither fail nor deadlock, remove each expired row
+// once and keep every live row.
+func TestDatabaseSessionTokenStore_PurgeTwoInstancesConcurrently(t *testing.T) {
+	const rounds, expiredSessions = 10, 60
+	seeder := newPurgeSeeder(t)
+	nodeA := newProbeSessionStore(t, seeder.db, "cfgms_session_purge_node_a_probe", true)
+	nodeB := newProbeSessionStore(t, seeder.db, "cfgms_session_purge_node_b_probe", true)
+	for _, tenantID := range purgeTestTenants {
+		seedRotatedSession(t, seeder, tenantID, 8*time.Hour)
+	}
+	liveRows := len(purgeTestTenants) * sessionRowsByID
+
+	for round := range rounds {
+		for i := range expiredSessions {
+			seedRotatedSession(t, seeder, purgeTestTenants[i%len(purgeTestTenants)], -time.Hour)
+		}
+		require.Equal(t, expiredSessions*sessionRowsByID, countExpiredRows(t, seeder.db), "round %d", round)
+
+		removed := purgeConcurrently(t, nodeA, nodeB)
+
+		require.EqualValues(t, expiredSessions*sessionRowsByID, removed, "round %d", round)
+		require.Zero(t, countExpiredRows(t, seeder.db), "round %d", round)
+		require.Equal(t, liveRows, countSessionRows(t, seeder.db, "TRUE"), "round %d", round)
+	}
+}
+
+// TestDatabaseSessionTokenStore_RevokedAndPurgedTokensRefused proves that a node with no
+// cached state refuses both a revoked token and one whose expired row was purged.
+func TestDatabaseSessionTokenStore_RevokedAndPurgedTokensRefused(t *testing.T) {
+	ctx := context.Background()
+	admin := newPurgeSeeder(t).db
+	store := newProbeSessionStore(t, admin, "cfgms_session_purge_manager_probe", true)
+	newManager := func(offset time.Duration) session.Manager {
+		return session.NewManager(session.DefaultConfig(), store, func() time.Time { return time.Now().Add(offset) })
+	}
+	current, past := newManager(0), newManager(-9*time.Hour)
+
+	revoked, revokedToken, err := current.Issue(ctx, "alice", "ctrl", purgeTestTenants[0])
+	require.NoError(t, err)
+	_, expiredToken, err := past.Issue(ctx, "bob", "ctrl", purgeTestTenants[1])
+	require.NoError(t, err)
+	_, err = past.Validate(ctx, expiredToken)
+	require.NoError(t, err, "the token is accepted by the issuer's clock before the purge")
+	require.NoError(t, current.Revoke(ctx, revoked.ID))
+	expiredHash := session.HashToken(expiredToken)
+	require.Equal(t, 1, countSessionRows(t, admin, "token_hash = $1", expiredHash))
+
+	store.sessionPurgeInterval = time.Nanosecond
+	_, liveToken, err := current.Issue(ctx, "carol", "ctrl", purgeTestTenants[0])
+	require.NoError(t, err)
+
+	assert.Zero(t, countSessionRows(t, admin, "token_hash = $1", expiredHash))
+	_, err = store.Get(ctx, expiredHash)
+	assert.ErrorIs(t, err, session.ErrSessionNotFound)
+
+	fresh := newManager(0)
+	for name, token := range map[string]string{"revoked": revokedToken, "purged": expiredToken} {
+		_, err = fresh.Validate(ctx, token)
+		assert.Error(t, err, "%s token on a fresh node", name)
+	}
+	_, err = past.Validate(ctx, expiredToken)
+	assert.Error(t, err, "the issuing node must refuse its purged token")
+	_, err = fresh.Validate(ctx, liveToken)
+	assert.NoError(t, err, "a live token is still accepted")
+}
+
+// TestDatabaseSessionTokenStore_PurgeSkipsLockedRows proves that the purge never waits:
+// a row another transaction holds (another node's purge) or a session whose advisory
+// lock is held (an Update, Rotate or Delete of it is running) is left for a later purge,
+// the other expired rows are removed, and the purge returns at once.
+func TestDatabaseSessionTokenStore_PurgeSkipsLockedRows(t *testing.T) {
+	holds := map[string]func(tx *sql.Tx, sessionID, tokenHash string) error{
+		"row lock": func(tx *sql.Tx, _, tokenHash string) error {
+			_, err := tx.Exec(`SELECT token_hash FROM session_token_store WHERE token_hash = $1 FOR UPDATE`, tokenHash)
+			return err
+		},
+		"session lock": func(tx *sql.Tx, sessionID, _ string) error {
+			return lockSession(context.Background(), tx, sessionID)
+		},
+	}
+	for name, hold := range holds {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			admin := newPurgeSeeder(t).db
+			store := newProbeSessionStore(t, admin, "cfgms_session_purge_lock_probe", true)
+			held, heldHash := seedSession(t, store, purgeTestTenants[0], -time.Hour)
+			for _, tenantID := range purgeTestTenants {
+				seedSession(t, store, tenantID, -time.Hour)
+			}
+
+			tx, err := admin.BeginTx(ctx, nil)
+			require.NoError(t, err)
+			defer func() { _ = tx.Rollback() }()
+			require.NoError(t, hold(tx, held.ID, heldHash))
+
+			purgeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			removed, err := store.purgeExpiredSessions(purgeCtx, defaultSessionPurgeBatch)
+			require.NoError(t, err, "the purge must not wait for the held session")
+			assert.EqualValues(t, len(purgeTestTenants), removed)
+			require.NoError(t, tx.Rollback())
+
+			assert.Equal(t, 1, countSessionRows(t, admin, "session_id = $1", held.ID), "the held session is left")
+			removed, err = store.purgeExpiredSessions(ctx, defaultSessionPurgeBatch)
+			require.NoError(t, err)
+			assert.EqualValues(t, 1, removed, "a later purge removes it")
+		})
+	}
+}

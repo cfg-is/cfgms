@@ -99,7 +99,7 @@ Until a binary is approved, every path that hands it to a steward refuses it:
 | Path | Unapproved result |
 |------|-------------------|
 | `POST /api/v1/stewards/upgrade` and its rollback | 403 `NOT_APPROVED` |
-| `POST /api/v1/rollout` (rollout start) | 403 `NOT_APPROVED`, and no rollout is created. Every platform and arch among the stewards in the rollout's tenant needs an approved binary for the target version. |
+| `POST /api/v1/rollout` (rollout start) | 403 `NOT_APPROVED`, and no rollout is created. Every platform and arch among the stewards in the rollout's tenant needs an approved binary for the target version; a deregistered or revoked steward is not counted. |
 | steward binary download, pushed or self-fetched (`GET /api/v1/public/steward-binaries-authenticated/...`, and the anonymous `GET /api/v1/public/steward-binaries/...` a self-fetch falls back to) | 404 |
 
 If the approval store is not configured or cannot be read, these paths refuse with 503
@@ -533,7 +533,8 @@ ID (for example `acme-corp`), not by a slash-separated path. Every route answers
   own tenant's namespace and then `default`, so each platform and arch is covered when either
   holds an approved launcher. A declaration on one steward reaches that steward. A declaration
   on a tenant reaches every steward in the tenant and in the tenants under it. A steward that
-  has not reported its platform and arch is skipped. When the declaration reaches no steward
+  has not reported its platform and arch is skipped, and so is a deregistered or revoked
+  steward, which no declaration reaches. When the declaration reaches no steward
   with a known platform and arch, the version must be approved for at least one platform and
   arch in `default`, or else in the namespace of the tenant and of every tenant with a
   reached steward. An approved steward binary of the same version does not count. If the fleet

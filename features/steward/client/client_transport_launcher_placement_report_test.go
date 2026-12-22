@@ -593,56 +593,72 @@ func TestPlacementReport_HaltReportsNoneAtOnce(t *testing.T) {
 	f.assertPlacementFailed(t, placeVersion, "not authorized")
 }
 
-// TestTriggerConvergence_ConfigSyncDuringTheRunIsAppliedAfterIt: a config
-// halting the launcher that the controller delivers while a convergence tick
-// runs long (here its steward-binary self-fetch is held by the controller)
-// waits for the tick and is applied after it, so the halt is the declaration
-// in force and the heartbeat reports the placement state "none".
-func TestTriggerConvergence_ConfigSyncDuringTheRunIsAppliedAfterIt(t *testing.T) {
-	s := newLauncherSigner(t)
-	content := []byte("candidate launcher v1.1.0")
-	sig := s.signLauncher(t, computeSHA256(content), placeVersion, runtime.GOOS, runtime.GOARCH)
-	hold := make(chan struct{})
-	release := func() {
-		select {
-		case <-hold:
-		default:
-			close(hold)
-		}
-	}
-	f := newLauncherFixture(t, selfFetchServerConfig{
-		content: content, signature: sig,
-		routeHold: map[string]chan struct{}{stewardBinaryAuthenticatedRoute: hold},
-		routeStatus: map[string]int{
-			stewardBinaryAuthenticatedRoute: http.StatusNotFound,
-			stewardBinaryPublicRoute:        http.StatusNotFound,
-		},
-	}, s.store)
-	t.Cleanup(release)
-	// The newer config the controller delivers halts the launcher.
-	f.deliverLauncherConfig(t, "", false)
+// tickFixture serves a launcher signed for placeVersion, answers the
+// steward-binary routes 404 and holds every request on heldRoute until the
+// returned release func is called. The last stored config declares
+// desiredVersion and launcher placeVersion, as a convergence tick finds it.
+func tickFixture(t *testing.T, heldRoute, desiredVersion string) (launcherFixture, func()) {
+	t.Helper()
+	f, release := heldLauncherFixtureWith(t, heldRoute, map[string]int{
+		stewardBinaryAuthenticatedRoute: http.StatusNotFound,
+		stewardBinaryPublicRoute:        http.StatusNotFound,
+	})
 	f.c.lastConfigMu.Lock()
-	f.c.lastConfigYAML = launcherCfgYAML(t, "v99.0.0", placeVersion)
+	f.c.lastConfigYAML = launcherCfgYAML(t, desiredVersion, placeVersion)
 	f.c.lastConfigVersion = "v-tick"
 	f.c.lastConfigMu.Unlock()
-	queued := f.c.awaitConfigApplyWait()
+	return f, release
+}
 
+// haltDuringTheTick runs a convergence tick, waits until the controller holds
+// its request on heldRoute and applies a config halting the launcher, which
+// must not wait for the tick. It then releases the request, waits for the
+// tick and checks that the halt is in force.
+func haltDuringTheTick(t *testing.T, f launcherFixture, heldRoute string, release func()) {
+	t.Helper()
+	// The controller's next config halts the launcher.
+	f.deliverLauncherConfig(t, "", false)
 	ticked := make(chan error, 1)
 	go func() { ticked <- f.c.TriggerConvergence(context.Background()) }()
-	waitForRequest(t, f, stewardBinaryAuthenticatedRoute)
+	waitForRequest(t, f, heldRoute)
+
 	synced := make(chan error, 1)
-	go func() { synced <- f.c.syncConfigNow(context.Background(), "sync_config", nil) }()
-	awaitClosed(t, queued, "the config sync waiting for the convergence tick")
+	go func() { synced <- f.c.syncConfigNow(context.Background(), "sync_config_halt", nil) }()
+	require.NoError(t, awaitResult(t, synced, "the halt applied during the tick"))
 
 	release()
 	require.NoError(t, awaitResult(t, ticked, "the convergence tick"))
-	require.NoError(t, awaitResult(t, synced, "the config sync"))
 	f.waitLauncherConvergence(t)
 	f.c.lastConfigMu.RLock()
 	version := f.c.lastConfigVersion
 	f.c.lastConfigMu.RUnlock()
-	assert.Equal(t, "v-delivered-1", version, "the delivered config is in force")
+	assert.Equal(t, "v-delivered-1", version, "the halt is the config in force")
 	assert.Equal(t, placementReport{"", "none", ""}, f.report(), "the halt is the declaration in force")
+}
+
+// TestTriggerConvergence_HaltDuringTheStewardBinaryStepPlacesNothing: a
+// config halting the launcher that the controller delivers while a
+// convergence tick is in its steward-binary step (the self-fetch is held by
+// the controller) is applied at once, and the tick then skips its launcher
+// step: no launcher is downloaded or placed.
+func TestTriggerConvergence_HaltDuringTheStewardBinaryStepPlacesNothing(t *testing.T) {
+	f, release := tickFixture(t, stewardBinaryAuthenticatedRoute, "v99.0.0")
+
+	haltDuringTheTick(t, f, stewardBinaryAuthenticatedRoute, release)
+
+	f.assertLauncherUntouched(t)
+}
+
+// TestTriggerConvergence_HaltDuringTheLauncherDownloadPlacesNothing: a config
+// halting the launcher that the controller delivers while a convergence tick
+// downloads the declared launcher is applied at once, and the placement ends
+// once the download completes: nothing is placed and no guard starts.
+func TestTriggerConvergence_HaltDuringTheLauncherDownloadPlacesNothing(t *testing.T) {
+	f, release := tickFixture(t, launcherAuthenticatedRoute, "")
+
+	haltDuringTheTick(t, f, launcherAuthenticatedRoute, release)
+
+	f.assertNoLauncherChange(t)
 }
 
 // TestSendHeartbeat_InvalidUTF8PlacementReasonReachesTheController: a recorded

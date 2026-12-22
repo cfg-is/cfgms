@@ -30,6 +30,7 @@ import (
 	configroutingiface "github.com/cfgis/cfgms/pkg/configrouting/interfaces"
 	controllerrouter "github.com/cfgis/cfgms/pkg/configrouting/providers/controller"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
+	sdna "github.com/cfgis/cfgms/pkg/dna"
 	"github.com/cfgis/cfgms/pkg/logging"
 	secretsiface "github.com/cfgis/cfgms/pkg/secrets/interfaces"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces"
@@ -231,21 +232,27 @@ func (a *roleConfigAdapter) MatchingRoleFragments(ctx context.Context, stewardID
 }
 
 // stewardSelectorQuery builds the single-steward fleet query a role selector is
-// evaluated against: attrs come from the steward's DNA fragments with the
-// controller-stored tags merged in so tag: selector terms work. It is the one
-// place a steward's selector-visible attributes are assembled, shared by
-// roleConfigAdapter and StewardMatchesSelector so the two cannot disagree. A
-// tag store that cannot be read, or a steward whose stored DNA could not be
-// read at warm load and has not synced since, is an error, never "no tags" or
-// "no attributes": a selector evaluated without them would leave a role out
-// of the steward's config.
+// evaluated against: attrs come from the steward's DNA fragments, with
+// "platform" and "arch" derived from the reported "os" and "cpu_arch" so
+// platform: and arch: terms work, and the controller-stored tags merged in so
+// tag: selector terms work. It is the one place a steward's selector-visible
+// attributes are assembled, shared by roleConfigAdapter and
+// StewardMatchesSelector so the two cannot disagree. A tag store that cannot
+// be read, or a steward whose stored DNA could not be read when its registry
+// entry was built and still cannot be (rereadUnreadDNA), is an error, never
+// "no tags" or "no attributes": a selector evaluated without them would leave
+// a role out of the steward's config.
 func (s *ControllerService) stewardSelectorQuery(ctx context.Context, info *StewardInfo) (*fleet.MemoryQuery, error) {
+	dna := info.DNA
 	if info.dnaUnread {
-		return nil, fmt.Errorf("steward DNA unread since warm load: %w", errFleetSourcesUnreadable)
+		var err error
+		if dna, err = s.rereadUnreadDNA(ctx, info.ID); err != nil {
+			return nil, err
+		}
 	}
 	var attrs map[string]string
-	if info.DNA != nil {
-		attrs = FlattenDNAFragments(info.DNA.GetFragments())
+	if dna != nil {
+		attrs = sdna.WithPlatformArch(FlattenDNAFragments(dna.GetFragments()))
 	} else {
 		attrs = make(map[string]string)
 	}

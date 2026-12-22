@@ -310,10 +310,15 @@ type TransportClient struct {
 
 	// configApplyMu serializes config application: a config sync's store,
 	// apply, monitor start, launcher start and DNA publish, the drop of a
-	// removed configuration, and a convergence tick's apply with its version
-	// and launcher steps. Taken through lockConfigApply, never with a command's
-	// context, after the config fetch and its signature check.
+	// removed configuration, and a convergence tick's apply and status
+	// publish. The steward version and launcher steps that follow run after it
+	// is released, and act only while configGen is unchanged. Taken through
+	// lockConfigApply, never with a command's context, after the config fetch
+	// and its signature check.
 	configApplyMu sync.Mutex
+	// configGen counts changes of the config in force (a config applied, a
+	// config removed). Written under configApplyMu.
+	configGen atomic.Uint64
 	// configFetchSeq numbers config fetches in the order they start; a fetch
 	// takes its number before GetConfiguration.
 	configFetchSeq atomic.Uint64
@@ -2156,19 +2161,50 @@ func (c *TransportClient) syncConfigNow(ctx context.Context, commandID string, m
 	}
 
 	// The fetch and the signature check above keep the caller's ctx and run
-	// beside other config applications; from here on the application holds
-	// configApplyMu, which is waited for without that ctx.
-	c.lockConfigApply()
+	// beside other config applications; the application holds configApplyMu,
+	// which is waited for without that ctx.
+	gen, applied, err := c.applyFetchedConfigLocked(seq, commandID, version, configHash, goConfig)
+	if !applied {
+		return err
+	}
+
+	// Version auto-convergence on config delivery. syncConfigNow is the config-change
+	// entry point (on-connect pull + the sync_config command); the scheduled loop's
+	// TriggerConvergence is the only other caller of triggerVersionConvergence. Without
+	// this call, a freshly delivered desired_version would not be acted on until the
+	// next scheduled convergence tick — up to converge_interval later. Running it here
+	// makes "declare desired_version -> steward self-fetches and swaps" converge as soon
+	// as the new config lands. Idempotent: a no-op when desired_version is absent, equals
+	// the running version, or is already staged. (Issue #2833) It runs after
+	// configApplyMu is released, so a config sync or removal arriving during the
+	// self-fetch is applied at once, and only while this config is still in force.
+	if c.configStillCurrent(gen) {
+		c.triggerVersionConvergence(context.Background(), goConfig.Steward.Upgrade.DesiredVersion, goConfig.Steward.Upgrade.AllowDowngrade)
+	}
+	return nil
+}
+
+// applyFetchedConfigLocked applies the result of config fetch seq holding
+// configApplyMu, unless the client is stopping or the result is stale. It
+// reports the generation of the config it put in force and whether it was
+// applied without error.
+func (c *TransportClient) applyFetchedConfigLocked(seq uint64, commandID, version, configHash string, goConfig *stewardconfig.StewardConfig) (gen uint64, applied bool, err error) {
+	if !c.lockConfigApply() {
+		return 0, false, nil
+	}
 	defer c.configApplyMu.Unlock()
 	if c.staleConfigFetch(seq, commandID, version) {
-		return nil
+		return 0, false, nil
 	}
-	return c.applyFetchedConfig(commandID, version, configHash, goConfig)
+	if err := c.applyFetchedConfig(commandID, version, configHash, goConfig); err != nil {
+		return 0, false, err
+	}
+	return c.configGen.Load(), true, nil
 }
 
 // applyFetchedConfig applies a fetched and verified config: its steward
 // settings, the store for re-convergence, the executor apply, the module
-// monitors, the status and DNA publish, and the steward version and launcher
+// monitors, the status and DNA publish, and the start of the launcher
 // convergence. The caller holds configApplyMu.
 func (c *TransportClient) applyFetchedConfig(commandID, version, configHash string, goConfig *stewardconfig.StewardConfig) error {
 	// Apply configuration using executor.
@@ -2201,6 +2237,7 @@ func (c *TransportClient) applyFetchedConfig(commandID, version, configHash stri
 	c.lastConfigVersion = version
 	c.lastConfigMu.Unlock()
 	c.configRemoved = false
+	c.configGen.Add(1)
 
 	// From here on, ApplyConfiguration/StartMonitors and everything that depends on
 	// their result run under an independent background context rather than the
@@ -2249,15 +2286,6 @@ func (c *TransportClient) applyFetchedConfig(commandID, version, configHash stri
 
 	c.publishDNAAfterApply(applyCtx, configHash)
 
-	// Version auto-convergence on config delivery. syncConfigNow is the config-change
-	// entry point (on-connect pull + the sync_config command); the scheduled loop's
-	// TriggerConvergence is the only other caller of triggerVersionConvergence. Without
-	// this call, a freshly delivered desired_version would not be acted on until the
-	// next scheduled convergence tick — up to converge_interval later. Running it here
-	// makes "declare desired_version -> steward self-fetches and swaps" converge as soon
-	// as the new config lands. Idempotent: a no-op when desired_version is absent, equals
-	// the running version, or is already staged. (Issue #2833)
-	c.triggerVersionConvergence(applyCtx, goConfig.Steward.Upgrade.DesiredVersion, goConfig.Steward.Upgrade.AllowDowngrade)
 	// Launcher convergence on config delivery (ADR-013 Amendment 1): the
 	// steward places the declared launcher itself, in the background, so the
 	// apply neither waits for nor fails because of the launcher.
@@ -2760,21 +2788,37 @@ func (c *TransportClient) TriggerConvergence(ctx context.Context) error {
 	if c.reportOnly.Load() {
 		return nil
 	}
-	refetch, err := c.convergeLastConfig(ctx)
-	if !refetch {
+	run, err := c.convergeLastConfig(ctx)
+	if run.refetch {
+		c.logger.Info(logRefetchRemovedConfig)
+		return c.syncConfigNow(ctx, "convergence-refetch", nil)
+	}
+	if err != nil || !run.applied {
 		return err
 	}
-	c.logger.Info(logRefetchRemovedConfig)
-	return c.syncConfigNow(ctx, "convergence-refetch", nil)
+	c.convergeVersionsOfConfig(ctx, run.gen, run.upgrade)
+	return nil
 }
 
-// convergeLastConfig is one convergence run against the last stored config:
-// the apply, its status publish and the steward version and launcher
-// convergence of its declarations, all holding configApplyMu so no config sync
-// or removal is applied meanwhile. With no config stored it reports whether
-// the controller removed the one that was in force (refetch).
-func (c *TransportClient) convergeLastConfig(ctx context.Context) (refetch bool, err error) {
-	c.lockConfigApply()
+// convergenceRun is what the locked part of a convergence tick leaves to the
+// rest of the tick: whether to pull the configuration again, or the
+// generation and the upgrade declarations of the config it applied.
+type convergenceRun struct {
+	refetch bool
+	applied bool
+	gen     uint64
+	upgrade stewardconfig.UpgradeConfig
+}
+
+// convergeLastConfig is the locked part of a convergence run against the last
+// stored config: the apply, its status publish and the observation of its
+// launcher declaration, holding configApplyMu so no config sync or removal is
+// applied meanwhile. With no config stored it reports whether the controller
+// removed the one that was in force (refetch).
+func (c *TransportClient) convergeLastConfig(ctx context.Context) (convergenceRun, error) {
+	if !c.lockConfigApply() {
+		return convergenceRun{}, nil
+	}
 	defer c.configApplyMu.Unlock()
 
 	c.lastConfigMu.RLock()
@@ -2784,10 +2828,10 @@ func (c *TransportClient) convergeLastConfig(ctx context.Context) (refetch bool,
 
 	if len(lastCfg) == 0 {
 		if c.configRemoved {
-			return true, nil
+			return convergenceRun{refetch: true}, nil
 		}
 		c.logger.Info("No configuration available yet, skipping convergence run")
-		return false, nil
+		return convergenceRun{}, nil
 	}
 
 	c.mu.RLock()
@@ -2796,46 +2840,60 @@ func (c *TransportClient) convergeLastConfig(ctx context.Context) (refetch bool,
 	c.mu.RUnlock()
 
 	if executor == nil {
-		return false, fmt.Errorf("configuration executor not available")
+		return convergenceRun{}, fmt.Errorf("configuration executor not available")
 	}
 
 	c.logger.Info("Running convergence against last-received cfg", "version", logging.SanitizeLogValue(lastVersion))
 
 	report, err := executor.ApplyConfiguration(ctx, lastCfg, lastVersion)
 	if err != nil {
-		return false, fmt.Errorf("convergence failed: %w", err)
+		return convergenceRun{}, fmt.Errorf("convergence failed: %w", err)
 	}
+	c.publishConvergenceStatus(report, sid, lastVersion)
 
-	if report != nil {
-		report.StewardID = sid
-		if pubErr := c.publishConfigStatus(report); pubErr != nil {
-			c.logger.Warn("Failed to publish convergence status", "error", logging.SanitizeLogValue(pubErr.Error()))
-		}
-		c.logger.Info("Convergence run completed", "version", logging.SanitizeLogValue(lastVersion), "status", report.Status)
-	} else {
+	var parsedCfg stewardconfig.StewardConfig
+	if err := yaml.Unmarshal(lastCfg, &parsedCfg); err != nil {
+		return convergenceRun{}, nil
+	}
+	upgrade := parsedCfg.Steward.Upgrade
+	c.launcherConverge.observeDeclaration(upgrade.DesiredLauncherVersion)
+	return convergenceRun{applied: true, gen: c.configGen.Load(), upgrade: upgrade}, nil
+}
+
+// publishConvergenceStatus publishes the report of a convergence run's apply
+// (nil when the executor returned none) and logs the end of the run.
+func (c *TransportClient) publishConvergenceStatus(report *cpTypes.ConfigStatusReport, sid, lastVersion string) {
+	if report == nil {
 		c.logger.Info("Convergence run completed", "version", logging.SanitizeLogValue(lastVersion))
+		return
 	}
-
-	c.convergeVersionsOfConfig(ctx, lastCfg)
-	return false, nil
+	report.StewardID = sid
+	if pubErr := c.publishConfigStatus(report); pubErr != nil {
+		c.logger.Warn("Failed to publish convergence status", "error", logging.SanitizeLogValue(pubErr.Error()))
+	}
+	c.logger.Info("Convergence run completed", "version", logging.SanitizeLogValue(lastVersion), "status", report.Status)
 }
 
 // convergeVersionsOfConfig runs the steward version and launcher convergence
-// of a convergence tick for the config the tick applied. The caller holds
-// configApplyMu, so the config is still the one in force.
-func (c *TransportClient) convergeVersionsOfConfig(ctx context.Context, cfgYAML []byte) {
-	var parsedCfg stewardconfig.StewardConfig
-	if err := yaml.Unmarshal(cfgYAML, &parsedCfg); err != nil {
+// of a convergence tick for the config of generation gen the tick applied. It
+// runs without configApplyMu, so a config sync or removal arriving meanwhile
+// is applied at once: each step acts only while that config is still in force,
+// and a launcher placement re-checks its declaration before it places.
+func (c *TransportClient) convergeVersionsOfConfig(ctx context.Context, gen uint64, upgrade stewardconfig.UpgradeConfig) {
+	if !c.configStillCurrent(gen) {
 		return
 	}
-	upgrade := parsedCfg.Steward.Upgrade
 	// Version auto-convergence: when desired_version is set and differs from
 	// the running binary, retry the launcher swap for the already-staged binary.
 	// Errors are non-fatal — the next convergence tick will retry. (Issue #2260)
 	c.triggerVersionConvergence(ctx, upgrade.DesiredVersion, upgrade.AllowDowngrade)
+	if !c.configStillCurrent(gen) {
+		return
+	}
 	// Launcher convergence on each tick, so a steward that was offline when the
-	// launcher version was declared converges when it is back.
-	c.triggerLauncherConvergence(ctx, upgrade.DesiredLauncherVersion, upgrade.AllowLauncherDowngrade)
+	// launcher version was declared converges when it is back. The tick
+	// observed the declaration under configApplyMu.
+	c.convergeLauncher(ctx, upgrade.DesiredLauncherVersion, upgrade.AllowLauncherDowngrade)
 }
 
 // logSelfFetchFailure logs why version convergence could not self-fetch the

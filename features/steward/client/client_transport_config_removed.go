@@ -34,17 +34,65 @@ const logRefetchRemovedConfig = "No configuration in force since the controller 
 // discarded because the result of a later fetch was applied first.
 const logStaleConfigFetch = "Config sync result discarded: the result of a later config sync was applied first"
 
-// lockConfigApply takes configApplyMu. It does not take a context: a config
-// application waits for the one in progress however long it runs, as the
-// apply itself runs without the command's deadline.
-func (c *TransportClient) lockConfigApply() {
-	if c.configApplyMu.TryLock() {
-		return
+// logConfigApplyStopping is the Debug message of a config application
+// skipped because the client stops.
+const logConfigApplyStopping = "Config application skipped: the client is stopping"
+
+// logConfigChangedDuringRun is the Debug message of a steward version or
+// launcher step skipped because the config it belongs to is no longer in force.
+const logConfigChangedDuringRun = "The config in force changed; the remaining convergence steps of the previous one are skipped"
+
+// lockConfigApply takes configApplyMu and reports whether the application may
+// run. It does not take a context: a config application waits for the one in
+// progress however long it runs, as the apply itself runs without the
+// command's deadline. An application that gets the lock after the client
+// started stopping (Disconnect closed convergenceStop, or the steward's run
+// context ended) is skipped: lockConfigApply then releases the lock and
+// returns false.
+func (c *TransportClient) lockConfigApply() bool {
+	if !c.configApplyMu.TryLock() {
+		if hook := c.configApplyWaitHook; hook != nil {
+			hook()
+		}
+		c.configApplyMu.Lock()
 	}
-	if hook := c.configApplyWaitHook; hook != nil {
-		hook()
+	if c.clientStopping() {
+		c.configApplyMu.Unlock()
+		c.logger.Debug(logConfigApplyStopping)
+		return false
 	}
-	c.configApplyMu.Lock()
+	return true
+}
+
+// clientStopping reports whether Disconnect closed convergenceStop or the
+// steward's run context ended.
+func (c *TransportClient) clientStopping() bool {
+	c.mu.RLock()
+	stop, runCtx := c.convergenceStop, c.shutdownCtx
+	c.mu.RUnlock()
+	if runCtx != nil && runCtx.Err() != nil {
+		return true
+	}
+	if stop == nil {
+		return false
+	}
+	select {
+	case <-stop:
+		return true
+	default:
+		return false
+	}
+}
+
+// configStillCurrent reports whether gen is still the generation of the
+// config in force: no config was applied or removed since. A step that is
+// skipped because it is not is logged at Debug level.
+func (c *TransportClient) configStillCurrent(gen uint64) bool {
+	if c.configGen.Load() == gen {
+		return true
+	}
+	c.logger.Debug(logConfigChangedDuringRun)
+	return false
 }
 
 // staleConfigFetch reports whether the result of fetch seq is stale: a fetch
@@ -80,7 +128,9 @@ func (c *TransportClient) handleConfigRetrievalError(commandID string, seq uint6
 			"error", logging.SanitizeLogValue(err.Error()))
 		return fmt.Errorf("config retrieval failed: %w", err)
 	}
-	c.lockConfigApply()
+	if !c.lockConfigApply() {
+		return nil
+	}
 	defer c.configApplyMu.Unlock()
 	if c.staleConfigFetch(seq, commandID, "") {
 		return nil
@@ -111,13 +161,16 @@ func (c *TransportClient) handleConfigRetrievalError(commandID string, seq uint6
 //     (execution.Executor.ForgetConfiguration).
 //
 // Nothing already applied on the host is reverted. The caller holds
-// configApplyMu, so no config apply or convergence tick runs meanwhile.
+// configApplyMu, so no config apply or convergence tick's apply runs
+// meanwhile; a tick's steward version or launcher step that runs after its
+// apply is skipped (configGen).
 func (c *TransportClient) dropAppliedConfiguration() bool {
 	c.lastConfigMu.Lock()
 	hadConfig := len(c.lastConfigYAML) != 0
 	c.lastConfigYAML, c.lastConfigVersion = nil, ""
 	c.lastConfigMu.Unlock()
 	c.configRemoved = c.configRemoved || hadConfig
+	c.configGen.Add(1)
 	c.startLauncherConvergence("", false)
 
 	c.setConvergeInterval(defaultConvergeInterval)

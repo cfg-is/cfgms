@@ -390,6 +390,13 @@ func (f launcherFixture) waitLauncherConvergence(t *testing.T) {
 // request on heldRoute until the returned release func is called.
 func heldLauncherFixture(t *testing.T, heldRoute string) (launcherFixture, func()) {
 	t.Helper()
+	return heldLauncherFixtureWith(t, heldRoute, nil)
+}
+
+// heldLauncherFixtureWith is heldLauncherFixture whose controller answers the
+// routes of routeStatus with their status.
+func heldLauncherFixtureWith(t *testing.T, heldRoute string, routeStatus map[string]int) (launcherFixture, func()) {
+	t.Helper()
 	s := newLauncherSigner(t)
 	content := []byte("candidate launcher v1.1.0")
 	sig := s.signLauncher(t, computeSHA256(content), placeVersion, runtime.GOOS, runtime.GOARCH)
@@ -398,7 +405,8 @@ func heldLauncherFixture(t *testing.T, heldRoute string) (launcherFixture, func(
 	release := func() { once.Do(func() { close(hold) }) }
 	f := newLauncherFixture(t, selfFetchServerConfig{
 		content: content, signature: sig,
-		routeHold: map[string]chan struct{}{heldRoute: hold},
+		routeHold:   map[string]chan struct{}{heldRoute: hold},
+		routeStatus: routeStatus,
 	}, s.store)
 	// Runs before the server closes (cleanups run last-in first-out).
 	t.Cleanup(release)

@@ -24,17 +24,29 @@ import (
 )
 
 // corruptStoredDNA breaks every stored DNA record of deviceID in the fleet
-// store at dataDir so reading it fails (its JSON no longer parses).
-func corruptStoredDNA(t *testing.T, dataDir, deviceID string) {
+// store at dataDir so reading it fails (its JSON no longer parses). The
+// returned func puts the original records back.
+func corruptStoredDNA(t *testing.T, dataDir, deviceID string) (restore func()) {
 	t.Helper()
 	db, err := sql.Open("sqlite", "file:"+filepath.Join(dataDir, "dna.db"))
 	require.NoError(t, err)
 	defer func() { require.NoError(t, db.Close()) }()
+	var original string
+	require.NoError(t, db.QueryRow(
+		"SELECT dna_json FROM dna_history WHERE device_id = ? ORDER BY version DESC LIMIT 1", deviceID).Scan(&original))
 	res, err := db.Exec("UPDATE dna_history SET dna_json = 'not json' WHERE device_id = ?", deviceID)
 	require.NoError(t, err)
 	n, err := res.RowsAffected()
 	require.NoError(t, err)
 	require.NotZero(t, n, "a stored DNA record was corrupted")
+	return func() {
+		t.Helper()
+		db, err := sql.Open("sqlite", "file:"+filepath.Join(dataDir, "dna.db"))
+		require.NoError(t, err)
+		defer func() { require.NoError(t, db.Close()) }()
+		_, err = db.Exec("UPDATE dna_history SET dna_json = ? WHERE device_id = ?", original, deviceID)
+		require.NoError(t, err)
+	}
 }
 
 // clusterMemberDNA is the DNA of a steward that belongs to cluster cm-cluster.
