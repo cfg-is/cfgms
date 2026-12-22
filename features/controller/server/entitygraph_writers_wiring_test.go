@@ -175,6 +175,7 @@ func reportWiringEntity(t *testing.T, p eginterfaces.EntityGraphProvider, subjec
 // egProvider it wires into the API server, so they are no longer
 // standalone-invokable-only.
 func TestServer_New_ConstructsTenantSyncAndCorrelatorWriters(t *testing.T) {
+	t.Parallel()
 	srv := newWiredEntityGraphTestServer(t, logging.NewNoopLogger())
 
 	require.NotNil(t, srv.egTenantSyncWriter, "tenantsync writer must be constructed at startup (Issue #4413)")
@@ -192,6 +193,7 @@ func TestServer_New_ConstructsTenantSyncAndCorrelatorWriters(t *testing.T) {
 // Issue #4335's containment work has been closing elsewhere, now proven
 // reachable through the controller's own construction path.
 func TestWiredTenantSync_RejectsReservedDelimiterTenantID(t *testing.T) {
+	t.Parallel()
 	capture := logging.NewCapturingLogger()
 	srv := newWiredEntityGraphTestServer(t, capture)
 
@@ -240,6 +242,7 @@ func TestWiredTenantSync_RejectsReservedDelimiterTenantID(t *testing.T) {
 // same-as edge whose from/to round-trip would be non-injective, while an
 // unaffected pair sharing the same MAC in the same sweep still correlates.
 func TestWiredCorrelator_SkipsReservedDelimiterEID(t *testing.T) {
+	t.Parallel()
 	srv := newWiredEntityGraphTestServer(t, logging.NewNoopLogger())
 	ctx := context.Background()
 
@@ -275,6 +278,7 @@ func TestWiredCorrelator_SkipsReservedDelimiterEID(t *testing.T) {
 // cross-tenant structural relationship) but must never set owning_tenant on
 // the tenant entities it creates, on the wired path.
 func TestWiredTenantSync_TenantEntitiesCarryNoOwningTenant(t *testing.T) {
+	t.Parallel()
 	srv := newWiredEntityGraphTestServer(t, logging.NewNoopLogger())
 	ctx := context.Background()
 
@@ -301,6 +305,7 @@ func TestWiredTenantSync_TenantEntitiesCarryNoOwningTenant(t *testing.T) {
 // asserts between two entities in different tenants carries no attribute that
 // could be read as an access-control signal.
 func TestWiredCorrelator_SameAsEdgeCarriesNoOwningTenantAttribute(t *testing.T) {
+	t.Parallel()
 	srv := newWiredEntityGraphTestServer(t, logging.NewNoopLogger())
 	ctx := context.Background()
 
@@ -376,6 +381,7 @@ func TestEntityGraphPeriodicSweeper_StopExitsGoroutine(t *testing.T) {
 // sweep would run one fleet-sized scan per node per tick against the same
 // database.
 func TestServer_New_BuildsClusterSingletonLeasesForBothSweeps(t *testing.T) {
+	t.Parallel()
 	srv := newWiredEntityGraphTestServer(t, logging.NewNoopLogger())
 
 	assert.Equal(t, "entitygraph-tenantsync", srv.egTenantSyncLeaseJob.Name,

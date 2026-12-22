@@ -246,6 +246,11 @@ func gitSourceMetadata(url string) map[string]string {
 // REQUIRED containment test, exercised in the same single tick window so only one
 // test pays the 1-minute floor).
 func TestWiredSyncService_PullsAndCascadesWithinRootOnly(t *testing.T) {
+	// Waits about a minute on the production poll floor; overlap that wait with the
+	// other parallel tests. testutil.InstallLocalGitHTTPS swaps a process-global map, so
+	// this is safe only while no other parallel test in this package installs it or
+	// clones or fetches over https.
+	t.Parallel()
 	inRootDir, inRootRepo := newSeededRepo(t, "app.yaml", []byte("version: 1\n"))
 	outOfRootDir, outOfRootRepo := newSeededRepo(t, "app.yaml", []byte("other: 1\n"))
 

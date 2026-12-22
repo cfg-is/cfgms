@@ -290,6 +290,7 @@ func wideTimeRange() eginterfaces.TimeRange {
 // skipped silently) and to pass once buildDNAEntityGraphWriter/wireDNAEntityGraph
 // are wired into New()/Start().
 func TestWireDNAEntityGraph_DeltaCommitReachesEntityGraph(t *testing.T) {
+	t.Parallel()
 	ca := newWiringTestCA(t)
 	p := wiringEGProvider(t)
 	const peerID = "steward-wiring-delta"
@@ -345,6 +346,7 @@ func TestWireDNAEntityGraph_DeltaCommitReachesEntityGraph(t *testing.T) {
 // comment. This pins that the verifier is not just passed, but actually consulted
 // and actually changes where the observation lands.
 func TestWireDNAEntityGraph_ClusteredVMRecordedUnderClusterAuthority(t *testing.T) {
+	t.Parallel()
 	ca := newWiringTestCA(t)
 	p := wiringEGProvider(t)
 	const peerID = "steward-wiring-cluster"
@@ -406,6 +408,7 @@ func TestWireDNAEntityGraph_ClusteredVMRecordedUnderClusterAuthority(t *testing.
 // the visibility this story's AC requires, since the original defect produced no
 // signal at all.
 func TestWireDNAEntityGraph_NilWriter_LogsWarningAndSkipsSilently(t *testing.T) {
+	t.Parallel()
 	logger := logging.NewCapturingLogger()
 	svc := &Server{logger: logger}
 

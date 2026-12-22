@@ -88,6 +88,7 @@ func TestWireRolloutStore_StorePresentWiresServerAndEndpoint(t *testing.T) {
 }
 
 func TestWireRolloutStore_NilArgumentsAreNoops(t *testing.T) {
+	t.Parallel()
 	sm, err := interfaces.CreateOSSStorageManager(t.TempDir(), t.TempDir()+"/rollout-wiring-nil.db")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sm.Close() })
@@ -105,6 +106,7 @@ func TestWireRolloutStore_NilArgumentsAreNoops(t *testing.T) {
 // completed rollout owned by this node are unchanged. The bare API server has no HA
 // manager, so this node's owner ID is empty.
 func TestWireRolloutStore_SweepsOrphanedRollouts(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	store := newMemoryRolloutStore()
 	seed := func(id, owner string, status business.RolloutStatus) {
@@ -154,6 +156,7 @@ func (rolloutListFailStore) ListInProgressRollouts(context.Context) ([]*business
 // TestWireRolloutStore_FailedSweepDoesNotBlockWiring proves a sweep failure is a
 // warning: the store is still wired and wireRolloutStore returns.
 func TestWireRolloutStore_FailedSweepDoesNotBlockWiring(t *testing.T) {
+	t.Parallel()
 	sm, err := interfaces.CreateOSSStorageManager(t.TempDir(), t.TempDir()+"/rollout-sweep-fail.db")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sm.Close() })

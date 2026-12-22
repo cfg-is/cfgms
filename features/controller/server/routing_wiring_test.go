@@ -31,6 +31,7 @@ func newTestHAManager(t *testing.T, nodeID, externalAddr string) *ha.Manager {
 }
 
 func TestHAClusterNodeResolver_ResolvesKnownNodeUsingLocalPort(t *testing.T) {
+	t.Parallel()
 	manager := newTestHAManager(t, "node-a-0001", "10.0.0.5:7000")
 
 	resolver, err := newHAClusterNodeResolver(manager, "0.0.0.0:9443", logging.NewNoopLogger())
@@ -44,6 +45,7 @@ func TestHAClusterNodeResolver_ResolvesKnownNodeUsingLocalPort(t *testing.T) {
 }
 
 func TestHAClusterNodeResolver_UnknownNodeNotFound(t *testing.T) {
+	t.Parallel()
 	manager := newTestHAManager(t, "node-a-0001", "10.0.0.5:7000")
 
 	resolver, err := newHAClusterNodeResolver(manager, "0.0.0.0:9443", logging.NewNoopLogger())
@@ -54,6 +56,7 @@ func TestHAClusterNodeResolver_UnknownNodeNotFound(t *testing.T) {
 }
 
 func TestNewHAClusterNodeResolver_RejectsListenAddrWithoutPort(t *testing.T) {
+	t.Parallel()
 	manager := newTestHAManager(t, "node-a-0001", "10.0.0.5:7000")
 
 	_, err := newHAClusterNodeResolver(manager, "not-a-host-port", logging.NewNoopLogger())
@@ -82,6 +85,7 @@ func TestRoutingTableConnectHook_RecordsConnectionOnConnect(t *testing.T) {
 // present, because a routing-table entry that still points at ourselves
 // produces a legitimate loopback forward.
 func TestClusterPeerNodeIDs_IncludesLocalNode(t *testing.T) {
+	t.Parallel()
 	manager := newTestHAManager(t, "node-a-0001", "10.0.0.5:7000")
 
 	ids := clusterPeerNodeIDs(manager)()
@@ -92,6 +96,7 @@ func TestClusterPeerNodeIDs_IncludesLocalNode(t *testing.T) {
 // TestHAClusterNodeResolver_ListsLocalNodeAsPeer proves the production resolver
 // is the PeerLister the event relay needs and lists the local node.
 func TestHAClusterNodeResolver_ListsLocalNodeAsPeer(t *testing.T) {
+	t.Parallel()
 	manager := newTestHAManager(t, "node-a-0001", "10.0.0.5:7000")
 	resolver, err := newHAClusterNodeResolver(manager, "0.0.0.0:9443", logging.NewNoopLogger())
 	require.NoError(t, err)

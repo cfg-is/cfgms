@@ -31,6 +31,7 @@ func engineHas(t *testing.T, e *workflow.Engine, name string) bool {
 // cannot suspend here because the flatfile secret backend this fixture runs on does not
 // accept the tenant-prefixed checkpoint key the engine stores.
 func TestServer_New_EngineHasTheGrantResumeCollaborators(t *testing.T) {
+	t.Parallel()
 	f := newApproverWiringFixture(t)
 	assert.True(t, engineHas(t, f.srv.workflowEngine, "resumeGuardFn"), "the resume guard must be wired")
 	assert.True(t, engineHas(t, f.srv.workflowEngine, "endRunBinding"), "the run binding end must be wired")
@@ -40,6 +41,7 @@ func TestServer_New_EngineHasTheGrantResumeCollaborators(t *testing.T) {
 // guard refuses once the grant is revoked, and ending the run frees one of the grant's
 // open-run slots.
 func TestServer_New_ResumeCollaboratorsFollowTheGrantAndFreeTheSlot(t *testing.T) {
+	t.Parallel()
 	f := newApproverWiringFixture(t)
 	run := workflow.RestrictedRun{RunID: f.runID, GrantID: f.grantID, Ceiling: approverWiringTenant}
 

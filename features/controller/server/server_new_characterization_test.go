@@ -29,13 +29,11 @@ import (
 // package without name clashes.
 
 // servernewCharConfig returns a single-node OSS-composite config whose data
-// lives under t.TempDir(), with a secrets repository of the test's own
-// (testSecretsRepo) and a SQLite file that already holds the schema
+// lives under t.TempDir(), with a SQLite file that already holds the schema
 // (seedSQLiteSchemaForTest).
 func servernewCharConfig(t *testing.T) *config.Config {
 	t.Helper()
 	dir := t.TempDir()
-	testSecretsRepo(t)
 	seedSQLiteSchemaForTest(t, filepath.Join(dir, "cfgms.db"))
 	return &config.Config{
 		ListenAddr:  "127.0.0.1:0",
@@ -122,6 +120,7 @@ func servernewCharInstallCountingFlatfile(t *testing.T) *servernewCharCloseCount
 }
 
 func TestServernewChar_PreconditionErrors(t *testing.T) {
+	t.Parallel()
 	t.Run("nil config", func(t *testing.T) {
 		srv, err := New(nil, logging.NewNoopLogger())
 		assert.Nil(t, srv)
@@ -141,6 +140,7 @@ func TestServernewChar_PreconditionErrors(t *testing.T) {
 // TestServernewChar_StorageSelection pins which backend each configuration
 // shape selects, and the error each unusable shape returns.
 func TestServernewChar_StorageSelection(t *testing.T) {
+	t.Parallel()
 	t.Run("single node flatfile root selects the OSS composite backend", func(t *testing.T) {
 		cfg := servernewCharConfig(t)
 		logger := &recordingLogger{}
@@ -209,6 +209,7 @@ func TestServernewChar_StorageSelection(t *testing.T) {
 
 // TestServernewChar_AuditSink pins the audit sink resolution order and errors.
 func TestServernewChar_AuditSink(t *testing.T) {
+	t.Parallel()
 	t.Run("default sink is local and installs no WORM store", func(t *testing.T) {
 		cfg := servernewCharConfig(t)
 		logger := &recordingLogger{}
@@ -251,6 +252,7 @@ func TestServernewChar_AuditSink(t *testing.T) {
 // TestServernewChar_TenantAndServiceValidation pins the validation checks of
 // the region and the values they wire into the returned Server.
 func TestServernewChar_TenantAndServiceValidation(t *testing.T) {
+	t.Parallel()
 	t.Run("a valid realm id reaches the tenant manager", func(t *testing.T) {
 		cfg := servernewCharConfig(t)
 		cfg.RealmID = "cell-one"

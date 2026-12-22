@@ -206,6 +206,7 @@ func TestWireBatchJobStore_NoPublisherRefusesPostWith503(t *testing.T) {
 }
 
 func TestWireBatchJobStore_NilArgumentsAreNoops(t *testing.T) {
+	t.Parallel()
 	sm, err := interfaces.CreateOSSStorageManager(t.TempDir(), filepath.Join(t.TempDir(), "batch-job-wiring-nil.db"))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sm.Close() })

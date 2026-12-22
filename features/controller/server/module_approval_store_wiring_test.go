@@ -37,6 +37,7 @@ func moduleApprovalWiringTestConfig(mode string) *config.Config {
 // approval decisions with no restart, proving they share the store rather than
 // each falling back to its own node-local file.
 func TestWireClusterModuleApprovalStore_ClusterModeSharesAcrossInstances(t *testing.T) {
+	t.Parallel()
 	sm, err := interfaces.CreateOSSStorageManager(t.TempDir(), t.TempDir()+"/module-approval-wiring.db")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sm.Close() })
@@ -74,6 +75,7 @@ func TestWireClusterModuleApprovalStore_ClusterModeSharesAcrossInstances(t *test
 // not selected even when the StorageManager happens to carry one. Dropping the
 // IsClusterMode() check would pass the cluster test above and fail this one.
 func TestWireClusterModuleApprovalStore_SingleNodeKeepsNodeLocalFile(t *testing.T) {
+	t.Parallel()
 	sm, err := interfaces.CreateOSSStorageManager(t.TempDir(), t.TempDir()+"/module-approval-wiring-single.db")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sm.Close() })
@@ -112,6 +114,7 @@ func TestWireClusterModuleApprovalStore_SingleNodeKeepsNodeLocalFile(t *testing.
 // node decide against its own node-local approval.yaml (Issue #3886). A silent
 // fallback that still reported cluster-visible status would be the fail-open.
 func TestWireClusterModuleApprovalStore_NoStoreAvailableIsNoop(t *testing.T) {
+	t.Parallel()
 	unwired, err := interfaces.CreateOSSStorageManager(t.TempDir(), t.TempDir()+"/module-approval-unwired.db")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = unwired.Close() })

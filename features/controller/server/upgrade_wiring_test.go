@@ -167,6 +167,7 @@ func TestWireUpgradeStore_SQLiteProviderStoreIsWiredAndDurable(t *testing.T) {
 }
 
 func TestWireUpgradeStore_NilArgumentsAreNoops(t *testing.T) {
+	t.Parallel()
 	sm, err := interfaces.CreateOSSStorageManager(t.TempDir(), filepath.Join(t.TempDir(), "upgrade-wiring-nil.db"))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sm.Close() })
@@ -416,6 +417,7 @@ func TestLogLegacyUpgradeRecords(t *testing.T) {
 // notice through the manager's provider name: the SQLite-backed (composite)
 // manager never does, and a manager without a store logs nothing.
 func TestWireUpgradeStore_LegacyNoticeOnlyWithStore(t *testing.T) {
+	t.Parallel()
 	existing := filepath.Join(t.TempDir(), "legacy.db")
 	require.NoError(t, os.WriteFile(existing, []byte("legacy"), 0o600))
 	cfg := &config.Config{Storage: &config.StorageConfig{SQLitePath: existing}}

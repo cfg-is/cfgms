@@ -199,6 +199,7 @@ type Server struct {
 	tagStore                        *tagstore.Store                          // Issue #2545: steward tag store for tag: selector support
 	softwareAuthenticatorTenants    map[string]struct{}                      // Issue #6140: controller.cfg tenant list (exact match); empty → off
 	softwareAuthenticatorRootAgents bool                                     // Issue #6225: controller.cfg root_agent_accounts; false → off
+	rootAgentX509OperatorProof      bool                                     // Issue #7215: controller.cfg root_agent_x509_operator_proof; false → a root agent's X.509 operator proof is refused
 	rootAgentTPMRoots               *x509.CertPool                           // Issue #6227: controller.cfg root_agent_tpm_roots; nil → every root agent registration refused
 	webAuthn                        *webauthn.WebAuthn                       // Issue #2782: WebAuthn RP instance; nil → endpoints return 503
 	webAuthnSessions                sync.Map                                 // Issue #2782: pending registration sessions (non-ClusterMode only; ClusterMode uses NonceStore, Issue #4527); key=username, value=*webAuthnPendingSession

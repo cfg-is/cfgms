@@ -88,6 +88,7 @@ func TestIngestAdmissionQueues_NilReceiverYieldsUsableQueues(t *testing.T) {
 // the server-verified-key queue, which is a different instance from the one
 // Start() gives the DNA and bulk handlers.
 func TestServer_New_ConnectAdmissionGateIsNotTheWireKeyedQueue(t *testing.T) {
+	t.Parallel()
 	logger := logging.NewNoopLogger()
 
 	tempDir := t.TempDir()

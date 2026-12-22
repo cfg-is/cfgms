@@ -168,6 +168,24 @@ its own certificates. While an admin certificate is bound, the account's softwar
 authenticator is not usable (`root_agent_cert_bound`), and the flag cannot be set on an
 account that already holds one.
 
+By default the controller refuses an X.509 operator proof whose signing certificate is
+bound to a root agent account, such as the account's admin certificate when it was
+issued with the payload-signing marker: the run command, steward action or terminal
+ticket request that carries it fails with
+`invalid operator signature`, and the refusal is audited with the account and the reason
+`signing certificate owner is a root agent account`. The controller cannot tell where a
+certificate's key is held, and the account's signing key must be TPM-attested. The
+controller.cfg setting `webauthn.allow_software_authenticators.root_agent_x509_operator_proof`
+(default `false`, no API writer, restart to change) allows such a proof; the controller
+logs a line at startup while it is on. Turn it on only for a test cluster that an agent
+session runs. It adds no permission: the account still holds only the 16 permissions above.
+
+```yaml
+webauthn:
+  allow_software_authenticators:
+    root_agent_x509_operator_proof: true   # test clusters only; default false
+```
+
 Tenant crossing is unchanged: the account acts below root only through a crossing
 grant or break-glass, and it cannot create one.
 
