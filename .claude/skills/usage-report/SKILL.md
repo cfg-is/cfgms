@@ -133,7 +133,7 @@ be read, not just decorate them:
 - **Dispatched dev/fix-agent containers only produce telemetry if the
   `cfg-agent:latest` image was rebuilt after dev-agent session persistence
   (story #3051) landed.** If a window's dispatched-agent numbers look
-  suspiciously low or absent, check `docker images cfg-agent --format
+  suspiciously low or absent, check `podman images cfg-agent --format
   '{{.CreatedAt}}'` against when #3051 merged and flag the gap rather than
   reporting silence as "no cost."
 - Cost composition, if you ran it: call out the cache-read/cache-write share

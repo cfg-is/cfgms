@@ -116,6 +116,10 @@ message StewardCapabilities {
   // steward_id is checked against the mTLS-authenticated identity; empty is
   // stamped with it, a different value rejects the declaration.
   string steward_id = 3;
+  // features names behaviours this build has that no command type or signing
+  // payload version shows (for example locked_library_run_v1). Steward input is
+  // untrusted: the receiver keeps a capped number of short [a-z0-9_] names.
+  repeated string features = 4;
 }
 
 // TamperState tells a steward whether the controller considers its host locked

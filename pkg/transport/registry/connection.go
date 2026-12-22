@@ -88,6 +88,7 @@ type StewardConnection struct {
 	capState        string
 	capCommandTypes []int32
 	capVersions     []uint32
+	capFeatures     []string
 	capSettled      chan struct{}
 	capDurableLost  bool
 }
@@ -108,6 +109,8 @@ type CapabilitySnapshot struct {
 	// CommandTypes and SigningPayloadVersions are set for declared and floor.
 	CommandTypes           []int32
 	SigningPayloadVersions []uint32
+	// Features are the declared feature names; floor and pending have none.
+	Features []string
 }
 
 // settledLocked returns the settled channel, creating it on first use.
@@ -141,6 +144,7 @@ func (c *StewardConnection) CapabilitySnapshot() CapabilitySnapshot {
 		State:                  state,
 		CommandTypes:           append([]int32(nil), c.capCommandTypes...),
 		SigningPayloadVersions: append([]uint32(nil), c.capVersions...),
+		Features:               append([]string(nil), c.capFeatures...),
 	}
 }
 
@@ -151,6 +155,16 @@ func (c *StewardConnection) CapabilitySnapshot() CapabilitySnapshot {
 // declaration is final. changed reports whether the state moved, and late
 // whether it moved from floor.
 func (c *StewardConnection) SettleCapabilities(state string, commandTypes []int32, versions []uint32) (changed, late bool) {
+	return c.settleCapabilities(state, commandTypes, versions, nil)
+}
+
+// SettleDeclaredCapabilities is SettleCapabilities to CapabilityDeclared with the
+// declared feature names as well.
+func (c *StewardConnection) SettleDeclaredCapabilities(commandTypes []int32, versions []uint32, features []string) (changed, late bool) {
+	return c.settleCapabilities(CapabilityDeclared, commandTypes, versions, features)
+}
+
+func (c *StewardConnection) settleCapabilities(state string, commandTypes []int32, versions []uint32, features []string) (changed, late bool) {
 	c.capMu.Lock()
 	defer c.capMu.Unlock()
 
@@ -168,6 +182,7 @@ func (c *StewardConnection) SettleCapabilities(state string, commandTypes []int3
 	c.capState = state
 	c.capCommandTypes = append([]int32(nil), commandTypes...)
 	c.capVersions = append([]uint32(nil), versions...)
+	c.capFeatures = append([]string(nil), features...)
 	if cur == CapabilityPending {
 		close(c.settledLocked())
 	}

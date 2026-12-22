@@ -395,3 +395,26 @@ func TestControllerAuditList_RealHandlerHasMore(t *testing.T) {
 	assert.Contains(t, output, "No audit entries found")
 	assert.Contains(t, output, "More audit entries exist")
 }
+
+// TestControllerAuditList_RealHandlerRefusesDateWithoutTime runs the command with a
+// --since that is a date without a time: the controller refuses it, so the command
+// fails naming the parameter and the format and prints no entries, instead of
+// listing entries from outside the period asked for.
+func TestControllerAuditList_RealHandlerRefusesDateWithoutTime(t *testing.T) {
+	useRealAuditController(t, "audit.cli.recorded")
+	auditSince = "2026-12-22"
+
+	var err error
+	stderr := captureStderr(t, func() {
+		output := captureStdout(t, func() {
+			err = runControllerAuditList(controllerAuditListCmd, []string{})
+		})
+		assert.Empty(t, output, "no entries are printed")
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "400")
+	assert.Contains(t, err.Error(), "VALIDATION_ERROR")
+	assert.Contains(t, err.Error(), "since must be a single RFC 3339 timestamp")
+	assert.NotContains(t, err.Error(), "audit.cli.recorded")
+	assert.NotContains(t, stderr, "audit.cli.recorded")
+}

@@ -423,8 +423,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `GET /api/v1/stewards/{id}/scripts/metrics` and `GET /api/v1/stewards/{id}/scripts/status`.
   No running controller wired the components they read, so every call answered `503` "Script
   module not available"; they now answer `404`. Library script runs are read through the run
-  routes (`GET /api/v1/runs`, `/runs/{run_id}` and `/runs/{run_id}/jobs`), which still require
-  `steward:read-scripts`.
+  routes: `GET /api/v1/runs` requires `steward:read-scripts`; `/runs/{run_id}` and
+  `/runs/{run_id}/jobs` require `steward:read-scripts`, or `workflow:read` for a run a workflow
+  execution started.
 
 - The tenant notify channel registry is removed (Epic #6900): `POST`, `GET` and `DELETE
   /api/v1/automation/notify-channels`, the permissions `notify-channel:create`, `notify-channel:delete`
