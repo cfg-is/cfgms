@@ -5548,7 +5548,12 @@ func newHeartbeatRegistryBridgeHandler(logger logging.Logger, controllerService 
 			return nil
 		}
 		recorded := controllerService.RecordHeartbeat(hb.StewardID, hb.Version, hb.Timestamp)
-		controllerService.RecordLauncherIdentity(hb.StewardID, hb.LauncherVersion, hb.LauncherSHA256, hb.LauncherChangeState, hb.LauncherChangeVersion)
+		controllerService.RecordLauncherIdentity(hb.StewardID, business.LauncherReport{
+			LauncherVersion: hb.LauncherVersion, LauncherSHA256: hb.LauncherSHA256,
+			LauncherChangeState: hb.LauncherChangeState, LauncherChangeVersion: hb.LauncherChangeVersion,
+			LauncherDeclaredVersion: hb.LauncherDeclaredVersion,
+			LauncherPlacementState:  hb.LauncherPlacementState, LauncherPlacementError: hb.LauncherPlacementError,
+		})
 
 		now := time.Now()
 		if prev, ok := heartbeatGapTracker.Load(hb.StewardID); ok {

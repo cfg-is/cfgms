@@ -1081,3 +1081,72 @@ func TestHeartbeatLauncherChangeWire(t *testing.T) {
 	assert.Empty(t, oldHB.LauncherChangeState)
 	assert.Empty(t, oldHB.LauncherChangeVersion)
 }
+
+// TestHeartbeatLauncherPlacementWire verifies the declared launcher version and
+// the placement state and error travel in their own Heartbeat fields (16, 17,
+// 18), that the error is bounded on decode, and that a heartbeat from an older
+// steward decodes with all three empty.
+func TestHeartbeatLauncherPlacementWire(t *testing.T) {
+	pb := heartbeatToProto(&types.Heartbeat{
+		StewardID: "s1", Status: types.StatusHealthy, Timestamp: time.Now(),
+		LauncherDeclaredVersion: "v1.4.0", LauncherPlacementState: "failed",
+		LauncherPlacementError: "no launcher guard can run",
+	})
+	assert.Empty(t, pb.GetMetrics(), "launcher placement must not use the metrics side channel")
+
+	raw, err := proto.Marshal(pb)
+	require.NoError(t, err)
+	var decoded transportpb.Heartbeat
+	require.NoError(t, proto.Unmarshal(raw, &decoded))
+	got := heartbeatFromProto(&decoded)
+	assert.Equal(t, "v1.4.0", got.LauncherDeclaredVersion)
+	assert.Equal(t, "failed", got.LauncherPlacementState)
+	assert.Equal(t, "no launcher guard can run", got.LauncherPlacementError)
+
+	desc := decoded.ProtoReflect().Descriptor().Fields()
+	assert.Equal(t, "launcher_declared_version", string(desc.ByNumber(16).Name()))
+	assert.Equal(t, "launcher_placement_state", string(desc.ByNumber(17).Name()))
+	assert.Equal(t, "launcher_placement_error", string(desc.ByNumber(18).Name()))
+
+	// An over-long error from an untrusted steward is cut on decode, on a rune
+	// boundary.
+	long := &transportpb.Heartbeat{StewardId: "s1", LauncherPlacementState: "failed",
+		LauncherPlacementError: strings.Repeat("a", types.MaxLauncherPlacementErrorLen-1) + "\u00e9xyz"}
+	raw, err = proto.Marshal(long)
+	require.NoError(t, err)
+	var longDecoded transportpb.Heartbeat
+	require.NoError(t, proto.Unmarshal(raw, &longDecoded))
+	cut := heartbeatFromProto(&longDecoded).LauncherPlacementError
+	assert.Equal(t, strings.Repeat("a", types.MaxLauncherPlacementErrorLen-1), cut)
+
+	old, err := proto.Marshal(&transportpb.Heartbeat{StewardId: "s1", Version: "1.0.0"})
+	require.NoError(t, err)
+	var oldDecoded transportpb.Heartbeat
+	require.NoError(t, proto.Unmarshal(old, &oldDecoded))
+	oldHB := heartbeatFromProto(&oldDecoded)
+	assert.Empty(t, oldHB.LauncherDeclaredVersion)
+	assert.Empty(t, oldHB.LauncherPlacementState)
+	assert.Empty(t, oldHB.LauncherPlacementError)
+}
+
+// TestHeartbeatLauncherPlacementWire_InvalidUTF8 verifies a heartbeat whose
+// launcher placement strings hold bytes that are not valid UTF-8 (a reason
+// built from raw command output in a non-UTF-8 code page) still marshals:
+// protobuf rejects such a string field, which would lose the whole heartbeat
+// on every interval.
+func TestHeartbeatLauncherPlacementWire_InvalidUTF8(t *testing.T) {
+	pb := heartbeatToProto(&types.Heartbeat{
+		StewardID: "s1", Status: types.StatusHealthy, Timestamp: time.Now(),
+		LauncherDeclaredVersion: "v1.4.0\x81", LauncherPlacementState: "failed\x81",
+		LauncherPlacementError: "schtasks /Run: \x81\x82 access denied",
+	})
+	raw, err := proto.Marshal(pb)
+	require.NoError(t, err, "a heartbeat with invalid UTF-8 in the placement strings must still marshal")
+
+	var decoded transportpb.Heartbeat
+	require.NoError(t, proto.Unmarshal(raw, &decoded))
+	got := heartbeatFromProto(&decoded)
+	assert.Equal(t, "v1.4.0", got.LauncherDeclaredVersion)
+	assert.Equal(t, "failed", got.LauncherPlacementState)
+	assert.Equal(t, "schtasks /Run:  access denied", got.LauncherPlacementError)
+}

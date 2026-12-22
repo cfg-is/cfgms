@@ -178,6 +178,18 @@ func sendHeartbeatOverMemoryBus(t *testing.T, managed bool, launcherFile string)
 // install root the change markers are read from.
 func sendHeartbeatWithLauncherRoot(t *testing.T, managed bool, launcherFile, root string) *cpTypes.Heartbeat {
 	t.Helper()
+	return sendHeartbeatFromClient(t, func(c *TransportClient) {
+		c.launcherManaged = managed
+		c.launcherPathOverride = launcherFile
+		c.launcherRootOverride = root
+	})
+}
+
+// sendHeartbeatFromClient sends one heartbeat from a minimal client that
+// configure prepares, through a real in-memory control plane, and returns what
+// the server side received.
+func sendHeartbeatFromClient(t *testing.T, configure func(c *TransportClient)) *cpTypes.Heartbeat {
+	t.Helper()
 	ctx := context.Background()
 	bus := memory.NewBus()
 
@@ -198,9 +210,7 @@ func sendHeartbeatWithLauncherRoot(t *testing.T, managed bool, launcherFile, roo
 	t.Cleanup(func() { _ = cp.Stop(context.Background()) })
 
 	c := newMinimalClientWithCP(t, nil, nil, cp, "steward-l", "tenant-1")
-	c.launcherManaged = managed
-	c.launcherPathOverride = launcherFile
-	c.launcherRootOverride = root
+	configure(c)
 	require.NoError(t, c.SendHeartbeat(ctx, c.heartbeatStatus(), nil))
 
 	select {

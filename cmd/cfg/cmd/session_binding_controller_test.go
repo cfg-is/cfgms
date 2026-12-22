@@ -40,6 +40,9 @@ type realController struct {
 	// srv is the controller API server behind ts, for tests that serve its router
 	// another way (TLS) or configure it further.
 	srv *controllerapi.Server
+	// audit is the controller's audit manager, for tests that record entries the
+	// controller then serves.
+	audit *audit.Manager
 }
 
 func newRealController(t *testing.T, externalURL string) *realController {
@@ -89,7 +92,7 @@ func newRealController(t *testing.T, externalURL string) *realController {
 	srv.SetSessionManager(mgr)
 	ts := httptest.NewServer(srv.GetRouter())
 	t.Cleanup(ts.Close)
-	return &realController{ts: ts, mgr: mgr, srv: srv}
+	return &realController{ts: ts, mgr: mgr, srv: srv, audit: auditMgr}
 }
 
 // issue opens a root-scoped session bound to key and returns its token.
