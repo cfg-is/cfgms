@@ -105,6 +105,17 @@ func TestWorkflowPublish_CallingVersionBindsEachCalledWorkflow(t *testing.T) {
 	assert.Equal(t, want, published.Publication.WorkflowBindings)
 	require.NoError(t, f.verify(t, published))
 
+	assert.Equal(t, want, f.auditedWorkflowBindings(t), "the audit event carries the signed workflow bindings")
+
+	tampered := f.stored(t, "1.0.0")
+	tampered.Publication.WorkflowBindings[0].Version = "2.0.0"
+	assert.ErrorIs(t, f.verify(t, tampered), workflow.ErrPublicationInvalid, "a changed binding no longer verifies")
+}
+
+// auditedWorkflowBindings is the workflow_bindings of the last workflow.publish audit
+// event of publish-wf.
+func (f *publishFixture) auditedWorkflowBindings(t *testing.T) []workflow.WorkflowBinding {
+	t.Helper()
 	require.NoError(t, f.server.auditManager.Flush(context.Background()))
 	entries, err := f.server.auditManager.QueryEntries(context.Background(), &business.AuditFilter{})
 	require.NoError(t, err)
@@ -116,11 +127,84 @@ func TestWorkflowPublish_CallingVersionBindsEachCalledWorkflow(t *testing.T) {
 			require.NoError(t, json.Unmarshal(raw, &audited))
 		}
 	}
-	assert.Equal(t, want, audited, "the audit event carries the signed workflow bindings")
+	return audited
+}
 
-	tampered := f.stored(t, "1.0.0")
-	tampered.Publication.WorkflowBindings[0].Version = "2.0.0"
-	assert.ErrorIs(t, f.verify(t, tampered), workflow.ErrPublicationInvalid, "a changed binding no longer verifies")
+// publishedMiddle stores and publishes grandchild@1.0.0 (one task step) and
+// middle@1.0.0, which calls grandchild, and returns both as stored.
+func (f *publishFixture) publishedMiddle(t *testing.T) (grandchild, middle *workflow.VersionedWorkflow) {
+	t.Helper()
+	f.storeNamed(t, "grandchild", "1.0.0")
+	rec := f.publishNamed(t, "grandchild", "1.0.0")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	vw := publishTestWorkflow("1.0.0")
+	vw.Name = "middle"
+	vw.Steps = []workflow.Step{publishCallStep("grandchild")}
+	require.NoError(t, f.store.StoreWorkflow(context.Background(), vw))
+	rec = f.publishNamed(t, "middle", "1.0.0")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	return f.storedNamed(t, "grandchild", "1.0.0"), f.storedNamed(t, "middle", "1.0.0")
+}
+
+// TestWorkflowPublish_BindingOfACallingVersionFixesItsBindings: publishing a version
+// that calls middle (which calls grandchild) and grandchild binds middle with the hash of
+// middle's own workflow bindings and grandchild, which calls nothing, with none. Begin,
+// finish, the stored publication and the audit event carry the same bindings, and the
+// publication verifies.
+func TestWorkflowPublish_BindingOfACallingVersionFixesItsBindings(t *testing.T) {
+	f := newPublishFixture(t)
+	grandchild, middle := f.publishedMiddle(t)
+	leaf := expectedWorkflowBinding(t, grandchild)
+	require.Equal(t, []workflow.WorkflowBinding{leaf}, middle.Publication.WorkflowBindings)
+	ownHash, err := operatorpayload.WorkflowBindingsHash(middle.Publication.WorkflowBindings)
+	require.NoError(t, err)
+	middleBinding := expectedWorkflowBinding(t, middle)
+	middleBinding.BindingsHash = ownHash
+	want := []workflow.WorkflowBinding{leaf, middleBinding}
+	f.seedSteps(t, "1.0.0", publishCallStep("middle"), publishCallStep("grandchild"))
+
+	rec := f.call(t, "begin", "1.0.0", "fixes-sess", publishTenant, nil)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var begin struct {
+		Data WorkflowPublishBeginResponse `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &begin))
+	assert.Equal(t, want, begin.Data.WorkflowBindings)
+	assert.Equal(t, 1, bytes.Count(rec.Body.Bytes(), []byte(`"bindings_hash":"`+ownHash+`"`)),
+		"only the binding of the calling version carries a bindings hash")
+
+	fin := f.call(t, "finish", "1.0.0", "fixes-sess", publishTenant,
+		f.assertion(t, begin.Data.Assertion.Response.Challenge.String(), 0x05))
+	require.Equal(t, http.StatusOK, fin.Code, fin.Body.String())
+	var finish struct {
+		Data WorkflowPublishFinishResponse `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(fin.Body.Bytes(), &finish))
+	assert.Equal(t, want, finish.Data.WorkflowBindings)
+	published := f.stored(t, "1.0.0")
+	assert.Equal(t, want, published.Publication.WorkflowBindings)
+	require.NoError(t, f.verify(t, published))
+	assert.Equal(t, want, f.auditedWorkflowBindings(t))
+}
+
+// TestWorkflowPublish_CalledVersionsBindingsChangedBetweenBeginAndFinishRefused: when
+// the version being published calls middle and middle@1.0.0 is published again between
+// begin and finish binding a newer grandchild, finish is refused 409 VERSION_CHANGED and
+// nothing is stored.
+func TestWorkflowPublish_CalledVersionsBindingsChangedBetweenBeginAndFinishRefused(t *testing.T) {
+	f := newPublishFixture(t)
+	f.publishedMiddle(t)
+	f.seedSteps(t, "1.0.0", publishCallStep("middle"))
+	challenge := f.begin(t, "1.0.0", "middle-change-sess")
+
+	f.storeNamed(t, "grandchild", "1.1.0")
+	require.Equal(t, http.StatusOK, f.publishNamed(t, "grandchild", "1.1.0").Code)
+	require.Equal(t, http.StatusOK, f.publishNamed(t, "middle", "1.0.0").Code)
+
+	fin := f.call(t, "finish", "1.0.0", "middle-change-sess", publishTenant, f.assertion(t, challenge, 0x05))
+	require.Equal(t, http.StatusConflict, fin.Code, fin.Body.String())
+	assert.Equal(t, "VERSION_CHANGED", publishErrorCode(t, fin))
+	assert.Nil(t, f.stored(t, "1.0.0").Publication, "nothing is stored")
 }
 
 func TestWorkflowPublish_NonCallingVersionReturnsEmptyWorkflowBindings(t *testing.T) {

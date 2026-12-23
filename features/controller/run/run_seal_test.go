@@ -54,13 +54,18 @@ func commandRun(runID, text string, status RunStatus) *RunRecord {
 	}
 }
 
-// inFiles reports whether a file of the database at path holds value.
+// inFiles reports whether the database file at path or its write-ahead log holds
+// value. The -shm file is left out: it holds the index of the log and lock bytes,
+// no content, and Windows does not let another handle read the locked bytes.
 func inFiles(t *testing.T, path, value string) bool {
 	t.Helper()
 	files, err := filepath.Glob(path + "*")
 	require.NoError(t, err)
 	require.NotEmpty(t, files)
 	for _, file := range files {
+		if strings.HasSuffix(file, "-shm") {
+			continue
+		}
 		content, err := os.ReadFile(file)
 		require.NoError(t, err)
 		if bytes.Contains(content, []byte(value)) {

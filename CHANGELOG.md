@@ -380,6 +380,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A role config applies only where its selector says, within its own tenant (Issue #7302). Before, a
+  selector with a tenant path was accepted and the path was ignored, so the role reached every
+  steward of its own tenant that the rest of the selector matched. `POST /api/v1/roles` and
+  `cfg role create` now refuse a selector that carries a tenant path with `400`
+  `INVALID_SELECTOR`. Upgrading: a stored role whose path names a tenant other than its own is
+  applied to no steward. Its resources leave the resolved configuration and are no longer
+  enforced; what is already on a host is not removed. `GET /api/v1/roles` and
+  `GET /api/v1/roles/{name}` report such a role with `not_applied`, and `cfg role ls` and
+  `cfg role show` print a warning. Create the role again with a selector without a tenant path.
+
 - A selector with a tenant path (`msp-a/client-1/all`) selects the stewards of the named tenant and
   of every tenant below it, on every controller route that takes a target selector (Epic #7297).
   Before, a path of several segments matched nothing, a single tenant ID left out its child
