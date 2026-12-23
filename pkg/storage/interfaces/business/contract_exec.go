@@ -876,6 +876,13 @@ func ExecutionQueueStoreContract(t *testing.T, store ExecutionQueueStore) {
 		}
 	}
 
+	t.Run("alternate hash", func(t *testing.T) {
+		executionQueueAlternateHashContract(t, store, "dev-alt-"+suffix, now)
+	})
+	t.Run("concurrent enqueue in both forms", func(t *testing.T) {
+		executionQueueBothFormsContract(t, store, "dev-forms-"+suffix, now)
+	})
+
 	t.Run("lifecycle", func(t *testing.T) {
 		dev := "dev-life-" + suffix
 		require.NoError(t, store.Enqueue(ctx, entry(dev, "e1-"+suffix, "h1", now.Add(time.Hour))))
@@ -1055,4 +1062,74 @@ func grantOriginContract(t *testing.T, store ScriptRunStore, tenant, suffix stri
 	g, err = store.LookupGrant(ctx, "steward-0", noneID)
 	require.NoError(t, err)
 	assert.False(t, g.Origin.Known())
+}
+
+// queuedContractEntry is a queued entry whose execution ID is unique within dev.
+func queuedContractEntry(dev, exec, hash, alternate string, now time.Time) *ExecutionQueueEntry {
+	return &ExecutionQueueEntry{
+		ExecutionID: dev + "-" + exec, DeviceID: dev, ParamHash: hash, AlternateParamHash: alternate,
+		State: ExecutionQueueStateQueued, QueuedAt: now, ExpiresAt: now.Add(time.Hour), Payload: []byte(`{}`),
+	}
+}
+
+func executionQueueAlternateHashContract(t *testing.T, store ExecutionQueueStore, dev string, now time.Time) {
+	t.Helper()
+	ctx := context.Background()
+	require.NoError(t, store.Enqueue(ctx, queuedContractEntry(dev, "first", "plain", "", now)))
+
+	err := store.Enqueue(ctx, queuedContractEntry(dev, "second", "keyed", "plain", now))
+	require.ErrorIs(t, err, ErrDuplicateQueuedExecution)
+	active, err := store.List(ctx, dev)
+	require.NoError(t, err)
+	require.Len(t, active, 1, "a refused entry is not stored")
+	assert.Equal(t, dev+"-first", active[0].ExecutionID)
+
+	other := dev + "-other"
+	require.NoError(t, store.Enqueue(ctx, queuedContractEntry(other, "second", "keyed", "plain", now)),
+		"another device's entry does not refuse")
+
+	_, err = store.Dequeue(ctx, dev, now)
+	require.NoError(t, err)
+	require.NoError(t, store.Enqueue(ctx, queuedContractEntry(dev, "third", "keyed", "plain", now)),
+		"an entry that is no longer queued does not refuse")
+}
+
+func executionQueueBothFormsContract(t *testing.T, store ExecutionQueueStore, devPrefix string, now time.Time) {
+	t.Helper()
+	ctx := context.Background()
+	const rounds, callers = 25, 8
+	for round := 0; round < rounds; round++ {
+		dev := fmt.Sprintf("%s-%d", devPrefix, round)
+		start := make(chan struct{})
+		errs := make([]error, callers)
+		var wg sync.WaitGroup
+		for c := 0; c < callers; c++ {
+			hash, alternate := "plain", "keyed"
+			if c%2 == 1 {
+				hash, alternate = alternate, hash
+			}
+			e := queuedContractEntry(dev, fmt.Sprintf("c%d", c), hash, alternate, now)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				errs[c] = store.Enqueue(ctx, e)
+			}()
+		}
+		close(start)
+		wg.Wait()
+
+		winners := 0
+		for _, err := range errs {
+			if err == nil {
+				winners++
+				continue
+			}
+			require.ErrorIs(t, err, ErrDuplicateQueuedExecution, "round %d", round)
+		}
+		require.Equal(t, 1, winners, "round %d", round)
+		active, err := store.List(ctx, dev)
+		require.NoError(t, err)
+		require.Len(t, active, 1, "round %d", round)
+	}
 }

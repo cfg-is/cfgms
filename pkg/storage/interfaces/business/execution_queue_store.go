@@ -41,6 +41,11 @@ type ExecutionQueueEntry struct {
 	DispatchedAt *time.Time
 	CompletedAt  *time.Time
 	Payload      []byte
+	// AlternateParamHash is the ParamHash the same execution has when a node of
+	// an adjacent build stores it. Enqueue also refuses the entry when a queued
+	// entry of the device carries it. It is only compared, never stored or
+	// returned; empty compares nothing.
+	AlternateParamHash string
 }
 
 // ExecutionQueueStats aggregates queue entries by state.
@@ -57,7 +62,8 @@ type ExecutionQueueStats struct {
 // concurrently from several nodes.
 type ExecutionQueueStore interface {
 	// Enqueue adds a queued entry. Returns ErrDuplicateQueuedExecution when a
-	// queued entry with the same ParamHash exists for the same device.
+	// queued entry of the same device has this ParamHash or this
+	// AlternateParamHash, also when several nodes enqueue at the same time.
 	Enqueue(ctx context.Context, entry *ExecutionQueueEntry) error
 	// Dequeue atomically claims the device's entries: queued entries past
 	// their expiry become expired; the remaining queued entries move to

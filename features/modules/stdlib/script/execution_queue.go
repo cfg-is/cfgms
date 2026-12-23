@@ -285,6 +285,23 @@ func (q *ExecutionQueue) ActiveEntryState(deviceID, executionID string) (QueueSt
 	return "", nil
 }
 
+// ActiveExecution returns deviceID's active (queued or dispatched) execution
+// executionID, or nil when it is not active for that device. It reads that one
+// entry, so another entry of the device that the store cannot read does not matter.
+func (q *ExecutionQueue) ActiveExecution(deviceID, executionID string) (*QueuedExecution, error) {
+	entry, err := q.LookupEntry(executionID)
+	if errors.Is(err, ErrQueueEntryNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if entry.DeviceID != deviceID || (entry.State != QueueStateQueued && entry.State != QueueStateDispatched) {
+		return nil, nil
+	}
+	return entryToQueued(entry), nil
+}
+
 // LookupEntry returns the stored entry of executionID in any state, or an error
 // wrapping ErrQueueEntryNotFound when the queue holds none.
 func (q *ExecutionQueue) LookupEntry(executionID string) (*QueueEntry, error) {

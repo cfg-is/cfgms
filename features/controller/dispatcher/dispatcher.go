@@ -1919,22 +1919,27 @@ func completionOutput(details map[string]interface{}, commandFailed bool) (stdou
 }
 
 // captureCompletionMeta reads the run-tracking metadata of the active queue entry
-// for executionID on deviceID.
+// for executionID on deviceID. Without it the outcome cannot be recorded on the run.
 func (d *Dispatcher) captureCompletionMeta(deviceID, executionID string) completionMeta {
 	var m completionMeta
-	for _, qe := range d.queue.PeekForDevice(deviceID) {
-		if qe.ExecutionID == executionID && qe.Metadata != nil {
-			m.runID, _ = qe.Metadata["workflow_run_id"].(string)
-			m.jobID, _ = qe.Metadata["job_id"].(string)
-			m.isIdempotent, _ = qe.Metadata["idempotent"].(bool)
-			m.retryCount = metaInt(qe.Metadata["retry_count"])
-			m.isAction = script.IsStewardAction(qe.Kind)
-			m.actionTenantID, _ = qe.Metadata["tenant_id"].(string)
-			m.actionCreatedBy, _ = qe.Metadata["created_by"].(string)
-			m.origQE = qe
-			break
-		}
+	qe, err := d.queue.ActiveExecution(deviceID, executionID)
+	if err != nil {
+		d.logger.Error("Failed to read the queue entry of a finished execution; its run is not updated",
+			"device_id", logging.SanitizeLogValue(deviceID),
+			"execution_id", logging.SanitizeLogValue(executionID),
+			"error", logging.SanitizeLogValue(err.Error()))
 	}
+	if qe == nil || qe.Metadata == nil {
+		return m
+	}
+	m.runID, _ = qe.Metadata["workflow_run_id"].(string)
+	m.jobID, _ = qe.Metadata["job_id"].(string)
+	m.isIdempotent, _ = qe.Metadata["idempotent"].(bool)
+	m.retryCount = metaInt(qe.Metadata["retry_count"])
+	m.isAction = script.IsStewardAction(qe.Kind)
+	m.actionTenantID, _ = qe.Metadata["tenant_id"].(string)
+	m.actionCreatedBy, _ = qe.Metadata["created_by"].(string)
+	m.origQE = qe
 	return m
 }
 

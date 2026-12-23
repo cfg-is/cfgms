@@ -301,7 +301,7 @@ func TestExpireScriptJobs_TwoSweepsCloseOnce(t *testing.T) {
 	node := func() (*Manager, *scriptmodule.ExecutionQueue) {
 		queue := scriptmodule.NewExecutionQueue(scriptmodule.NewExecutionMonitor(), expiryMaxAge, queueStore, nil, 0)
 		t.Cleanup(queue.Stop)
-		return NewManager(NewSharedRunStore(sqliteScriptRunStore{s: store}), queue), queue
+		return NewManager(NewSharedRunStore(sqliteScriptRunStore{s: store}, nil, nil), queue), queue
 	}
 	managerA, queueA := node()
 	managerB, _ := node()
