@@ -13,6 +13,9 @@ import (
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
+// errNoPushDeliveryGate leaves config push rows pending while no gate is wired.
+var errNoPushDeliveryGate = errors.New("no push delivery gate configured")
+
 // PendingDeliveryDrainHook drains a reconnecting steward's durable outbox
 // backlog (Issue #3757) immediately on connect, rather than waiting for some
 // unrelated future dispatch to notice the pending row.
@@ -37,6 +40,17 @@ type PendingDeliveryDrainHook struct {
 	mu        sync.RWMutex
 	publisher *commands.Publisher
 	resolver  SigningResolutionSource
+	pushGate  PushDeliveryGate
+}
+
+// PushDeliveryGate decides whether a config push may still be delivered to a
+// steward after the request that made it (ADR-025). stewardTenant is the steward's
+// current tenant. An empty detail means the push may be sent, a delivery detail
+// code (business.DeliveryDetailPush...) means it is refused for good, and an error
+// means the question could not be decided: the caller sends nothing and keeps the
+// delivery pending. *api.Server satisfies it.
+type PushDeliveryGate interface {
+	PushDeliveryRefusal(ctx context.Context, pushID, stewardTenant string) (detail string, err error)
 }
 
 // SigningResolutionSource reports how a steward's connection resolves for
@@ -91,6 +105,20 @@ func (h *PendingDeliveryDrainHook) SetPublisher(p *commands.Publisher) {
 	h.publisher = p
 }
 
+// SetPushDeliveryGate injects the gate a config push row must pass before it is
+// sent. Without one no config push row is sent; it stays pending.
+func (h *PendingDeliveryDrainHook) SetPushDeliveryGate(g PushDeliveryGate) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.pushGate = g
+}
+
+func (h *PendingDeliveryDrainHook) currentPushGate() PushDeliveryGate {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.pushGate
+}
+
 func (h *PendingDeliveryDrainHook) currentPublisher() *commands.Publisher {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
@@ -128,11 +156,73 @@ func (h *PendingDeliveryDrainHook) OnConnect(ctx context.Context, stewardID stri
 
 	resolver := h.currentResolver()
 	for _, rec := range pending {
-		if rec != nil {
-			h.redeliver(ctx, publisher, resolver, stewardID, rec)
-		}
+		h.drainRow(ctx, publisher, resolver, stewardID, record.TenantID, rec)
 	}
 	return nil
+}
+
+// drainRow sends one pending row to the steward, whose current tenant is
+// stewardTenant, unless it is a config push row that may not be sent.
+func (h *PendingDeliveryDrainHook) drainRow(ctx context.Context, publisher *commands.Publisher, resolver SigningResolutionSource, stewardID, stewardTenant string, rec *business.CommandRecord) {
+	if rec != nil && h.admitPush(ctx, stewardID, stewardTenant, rec) {
+		h.redeliver(ctx, publisher, resolver, stewardID, rec)
+	}
+}
+
+// PushDeliveryID returns the ID of the push rec delivers, or "" when rec is not a
+// config push delivery row: a sync_config command whose payload names the push it
+// belongs to.
+func PushDeliveryID(rec *business.CommandRecord) string {
+	if rec.Type != string(controlplaneTypes.CommandSyncConfig) {
+		return ""
+	}
+	pushID, _ := rec.Payload["push_id"].(string)
+	return pushID
+}
+
+// admitPush reports whether rec may be sent to the steward, whose current tenant is
+// stewardTenant. Only a config push row is asked about. A refused row is ended
+// terminally with the gate's detail code; a row the gate could not decide, or for
+// which no gate is wired, stays pending for the next drain.
+func (h *PendingDeliveryDrainHook) admitPush(ctx context.Context, stewardID, stewardTenant string, rec *business.CommandRecord) bool {
+	pushID := PushDeliveryID(rec)
+	if pushID == "" {
+		return true
+	}
+	detail, err := "", errNoPushDeliveryGate
+	if gate := h.currentPushGate(); gate != nil {
+		detail, err = gate.PushDeliveryRefusal(ctx, pushID, stewardTenant)
+	}
+	if err != nil {
+		if h.logger != nil {
+			h.logger.Warn("pending-delivery drain: could not decide whether a config push may be sent, leaving pending",
+				"steward_id", logging.SanitizeLogValue(stewardID),
+				"command_id", logging.SanitizeLogValue(rec.ID),
+				"error", logging.SanitizeLogValue(err.Error()))
+		}
+		return false
+	}
+	if detail == "" {
+		return true
+	}
+	h.rejectPush(ctx, stewardID, rec, detail)
+	return false
+}
+
+// rejectPush ends a pending config push row the gate refused; it was never sent.
+func (h *PendingDeliveryDrainHook) rejectPush(ctx context.Context, stewardID string, rec *business.CommandRecord, detail string) {
+	if h.logger != nil {
+		h.logger.Info("pending-delivery drain: config push not sent, refused after the request",
+			"steward_id", logging.SanitizeLogValue(stewardID),
+			"command_id", logging.SanitizeLogValue(rec.ID),
+			"delivery_detail", logging.SanitizeLogValue(detail))
+	}
+	if err := h.commandStore.UpdateDeliveryStatus(ctx, rec.ID, business.DeliveryStatusRejected, detail); err != nil && h.logger != nil {
+		h.logger.Warn("pending-delivery drain: failed to record refused config push",
+			"steward_id", logging.SanitizeLogValue(stewardID),
+			"command_id", logging.SanitizeLogValue(rec.ID),
+			"error", logging.SanitizeLogValue(err.Error()))
+	}
 }
 
 // redeliver publishes one pending row and records it delivered. A failed publish

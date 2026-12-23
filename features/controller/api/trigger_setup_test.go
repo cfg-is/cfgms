@@ -266,6 +266,33 @@ func TestTriggerSetup_VersionRules(t *testing.T) {
 	assert.Equal(t, "version_not_published", se.Reason)
 }
 
+// TestTriggerSetup_RepeatedTargetTermRefused: a trigger of a script's one-step workflow
+// whose stored targets repeat a single-value term is refused at set-up and not stored;
+// the same trigger with the term given once is set up.
+func TestTriggerSetup_RepeatedTargetTermRefused(t *testing.T) {
+	f := newRWTriggers(t)
+	ctx := ctxFor(f.person, publishTenant)
+	withTargets := func(targets string) *trigger.Trigger {
+		tr := setupTrigger("repeat", "1.0.0", nil)
+		tr.WorkflowName = f.name
+		tr.Variables = map[string]interface{}{"targets": targets, "param_zone": "eu"}
+		return tr
+	}
+
+	for _, targets := range []string{"os:linux os:windows", "web-01 name:web-02", "dna.role:a dna.role:a"} {
+		err := f.mgr.CreateTrigger(ctx, withTargets(targets))
+		require.ErrorIs(t, err, trigger.ErrSetupInvalid, targets)
+		var se *trigger.SetupError
+		require.ErrorAs(t, err, &se, targets)
+		assert.Equal(t, "inputs_invalid", se.Reason, targets)
+	}
+	list, err := f.mgr.ListTriggers(context.WithValue(context.Background(), ctxkeys.TenantID, publishTenant), nil)
+	require.NoError(t, err)
+	assert.Empty(t, list, "no refused trigger was stored")
+
+	require.NoError(t, f.mgr.CreateTrigger(ctx, withTargets("os:linux")))
+}
+
 func TestTriggerSetup_UpdateClaimAndRestart(t *testing.T) {
 	f := newTriggerSetupFixture(t)
 	f.publish(t, "1.0.0", false)

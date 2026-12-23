@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -784,6 +785,61 @@ func TestGetConfiguration_CascadeFaultOnTenantRecord_FailsClosed(t *testing.T) {
 	require.NotNil(t, resp)
 	assert.Equal(t, commonpb.Status_NOT_FOUND, resp.Status.Code)
 	assert.Equal(t, NoConfigurationMessage, resp.Status.Message)
+}
+
+// TestStoredRoleSelector_RepeatedTerm: a stored role config whose selector repeats a
+// single-value term applies to no steward, not even one that matches every value of it,
+// and is logged; the other stored roles of the tenant still apply.
+func TestStoredRoleSelector_RepeatedTerm(t *testing.T) {
+	ctx := ctxkeys.WithSystem(context.Background())
+	logger := logging.NewNoopLogger()
+	sm := pkgtesting.SetupTestStorage(t)
+	require.NoError(t, sm.GetTenantStore().CreateTenant(ctx,
+		&business.TenantData{ID: "msp-a", Name: "MSP A", Status: business.TenantStatusActive}))
+	controllerSvc := NewControllerService(logger)
+	reg, err := controllerSvc.AcceptRegistration(context.WithValue(ctx, ctxkeys.TenantID, "msp-a"), &controllerpb.RegisterRequest{
+		InitialDna: makeTestDNA("web-01", map[string]string{"os": "linux", "hostname": "web-01"}),
+	})
+	require.NoError(t, err)
+
+	rec := &errorRecordingLogger{Logger: logger}
+	svc := NewConfigurationServiceV2(rec, sm, controllerSvc)
+	require.NoError(t, svc.SetConfiguration(ctx, "msp-a", reg.StewardId, &stewardtypes.StewardConfig{
+		Steward: stewardtypes.StewardSettings{ID: reg.StewardId},
+		Modules: map[string]string{"file": "file"},
+	}))
+	roles := []struct {
+		role, selector string
+		applies        bool
+	}{
+		{"a-single-os", "os:linux", true},
+		{"b-last-value", "os:windows os:linux", false},
+		{"c-equal-values", "name:web-01 name:web-01", false},
+		{"d-spaced-path", "msp-a / name:web-01", false},
+		{"e-single-name", "name:web-01", true},
+	}
+	for _, r := range roles {
+		storeRoleConfig(t, sm.GetConfigStore(), "msp-a", r.role, r.selector, stewardtypes.StewardConfig{
+			Resources: []stewardtypes.ResourceConfig{{Name: r.role + "-file", Module: "file"}},
+		})
+	}
+
+	eff, err := svc.GetEffectiveConfiguration(ctx, "msp-a", reg.StewardId)
+	require.NoError(t, err, "a role whose selector does not parse must not fail resolution")
+	resolved := make(map[string]bool)
+	for _, r := range eff.Config.Resources {
+		resolved[r.Name] = true
+	}
+	for _, r := range roles {
+		assert.Equal(t, r.applies, resolved[r.role+"-file"], "resolved configuration, selector %q", r.selector)
+		warned := slices.ContainsFunc(rec.lines, func(line string) bool {
+			return strings.Contains(line, "skipping role config with unparseable selector") && strings.Contains(line, r.role)
+		})
+		assert.Equal(t, !r.applies, warned, "skip warning for %q", r.role)
+		matches, err := controllerSvc.StewardMatchesSelector(ctx, reg.StewardId, r.selector)
+		assert.Equal(t, r.applies, matches, "StewardMatchesSelector, selector %q", r.selector)
+		assert.Equal(t, r.applies, err == nil, "StewardMatchesSelector error, selector %q: %v", r.selector, err)
+	}
 }
 
 // TestStoredRoleSelector_TenantPath: a stored role config whose selector names a tenant

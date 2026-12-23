@@ -29,7 +29,7 @@ type FleetFilter struct {
 	OS string
 	// Architecture restricts results by CPU architecture (maps to idx_dna_architecture).
 	Architecture string
-	// Status restricts results by steward status, e.g. "online" (maps to idx_dna_status).
+	// Status restricts results by steward status, e.g. "active" (maps to idx_dna_status).
 	Status string
 	// DeviceIDs restricts results to specific device IDs.
 	DeviceIDs []string

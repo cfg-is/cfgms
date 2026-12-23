@@ -180,6 +180,23 @@ func ParseRoleSelector(expr, roleTenantID string) (fleet.Filter, error) {
 	return filter, err
 }
 
+// ErrRoleSelectorTenantPath reports a new role selector that carries a tenant path.
+var ErrRoleSelectorTenantPath = errors.New("a role config selector takes no tenant path: a role applies to stewards of its own tenant only")
+
+// ParseNewRoleSelector parses the selector of a role config that is about to be written.
+// A tenant path, the role's own tenant included, is ErrRoleSelectorTenantPath, whether or
+// not the rest of the selector parses. ParseRoleSelector judges a selector that is stored.
+func ParseNewRoleSelector(expr string) (fleet.Filter, error) {
+	filter, tenantPath, err := selector.Parse(expr)
+	if tenantPath != "" {
+		return fleet.Filter{}, ErrRoleSelectorTenantPath
+	}
+	return filter, err
+}
+
+// roleConfigNamespace is the config store namespace of role configs.
+const roleConfigNamespace = "role-policies"
+
 // roleConfigAdapter adapts the controller's config store and steward state to the
 // roleConfigProvider interface expected by pkg/config.InheritanceResolver.
 // It lists all role-policies for the steward's tenant, parses each selector, and
@@ -204,7 +221,7 @@ func (a *roleConfigAdapter) MatchingRoleFragments(ctx context.Context, stewardID
 
 	entries, err := a.configStore.ListConfigs(ctx, &cfgconfig.ConfigFilter{
 		TenantID:  info.TenantID,
-		Namespace: "role-policies",
+		Namespace: roleConfigNamespace,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("role adapter: list role-policies for tenant %s: %w",

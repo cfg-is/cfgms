@@ -59,6 +59,36 @@ type ScriptRun struct {
 	WorkflowName        string
 }
 
+// SealedScriptRunTextPrefix starts every ScriptRun.InlineContent that is
+// encrypted. A text in the older form does not start with it.
+const SealedScriptRunTextPrefix = `{"cfgms_sealed_run_text":`
+
+// ScriptRunText is the InlineContent of one run as it is stored.
+type ScriptRunText struct {
+	RunID, TenantID, Text string
+}
+
+// ScriptRunTextUpgradeStore is implemented by a ScriptRunStore that nodes of an
+// earlier build, which store the older form, may share. A store that does not
+// implement it holds encrypted texts only.
+type ScriptRunTextUpgradeStore interface {
+	// SealedTextAllowed reports whether every node that can use the store reads
+	// encrypted texts. Until it does, the caller stores the older form. Once true
+	// it stays true: an earlier node that starts later is refused by the store.
+	SealedTextAllowed(ctx context.Context) (bool, error)
+	// AllowSealedText makes SealedTextAllowed true when no node that cannot read
+	// encrypted texts uses the store any more, and returns the new answer. It may
+	// wait for a lock, so callers use it in background work.
+	AllowSealedText(ctx context.Context) (bool, error)
+	// ListUnsealedText returns up to limit runs, in any state, whose text is not
+	// empty and not encrypted and whose RunID sorts after afterRunID (empty lists
+	// from the start), ordered by RunID.
+	ListUnsealedText(ctx context.Context, afterRunID string, limit int) ([]ScriptRunText, error)
+	// ReplaceText overwrites the text of the run with sealed when it still is old,
+	// and otherwise changes nothing.
+	ReplaceText(ctx context.Context, runID, old, sealed string) error
+}
+
 // ScriptRunJob tracks one steward's share of a ScriptRun.
 type ScriptRunJob struct {
 	JobID       string

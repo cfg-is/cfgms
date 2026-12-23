@@ -56,6 +56,7 @@ func newRunStepFixture(t *testing.T, wireRuns bool) *runStepFixture {
 
 	stewards := []fleet.StewardData{{ID: otherTenantDevice, TenantID: "other-client", Status: "online", LastHeartbeat: time.Now()}}
 	for id, attrs := range twoSiteDevices() {
+		attrs["os"] = "linux"
 		stewards = append(stewards, fleet.StewardData{ID: id, TenantID: rsRunTenant, Status: "online", LastHeartbeat: time.Now(), DNAAttributes: attrs})
 	}
 	e := NewScriptStepExecutor(f.repo, f.monitor)
@@ -207,6 +208,29 @@ func TestRunStep_TargetsSelectInsideTheRunTenantOnly(t *testing.T) {
 			f.assertNothingStarted(t)
 		})
 	}
+}
+
+// TestRunStep_RepeatedTargetTermRefused: a targets input that repeats a single-value term
+// fails the step with nothing queued, although devices match its last value; that value
+// alone starts the run.
+func TestRunStep_RepeatedTargetTermRefused(t *testing.T) {
+	f := newRunStepFixture(t, true)
+	vw := f.publishedRunWorkflow(t)
+	run := func(targets string) *workflow.WorkflowExecution {
+		exec, err := f.start(vw, map[string]interface{}{"targets": targets, "param_zone": "eu"})
+		require.NoError(t, err)
+		waitExecution(t, exec)
+		return exec
+	}
+
+	exec := run("os:windows os:linux")
+	assert.Equal(t, workflow.StatusFailed, exec.GetStatus())
+	assert.Contains(t, exec.GetError(), `selector term "os" takes one value`)
+	f.assertNothingStarted(t)
+
+	exec = run("os:linux")
+	require.Equal(t, workflow.StatusCompleted, exec.GetStatus(), exec.GetError())
+	assert.NotZero(t, f.queued())
 }
 
 func TestRunStep_RefusedWithoutARunManager(t *testing.T) {

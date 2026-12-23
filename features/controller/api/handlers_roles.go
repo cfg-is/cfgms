@@ -15,7 +15,6 @@ import (
 	"github.com/gorilla/mux"
 
 	stewardtypes "github.com/cfgis/cfgms/features/config/stewardtypes"
-	"github.com/cfgis/cfgms/features/controller/fleet/selector"
 	"github.com/cfgis/cfgms/features/controller/service"
 	pkgconfig "github.com/cfgis/cfgms/pkg/config"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
@@ -46,13 +45,29 @@ type roleConfigView struct {
 const roleOtherTenantReason = "the selector names a tenant other than the role's tenant; " +
 	"create the role again with a selector without a tenant path"
 
+// roleSelectorUnparseableReason is the fixed not_applied reason for a stored role config
+// whose selector does not parse. It holds no part of the stored selector.
+const roleSelectorUnparseableReason = "the selector does not parse; the usual cause is a term that takes one value " +
+	"(name, os, platform, arch or the same dna.<key>) given more than once; " +
+	"create the role again with a corrected selector"
+
 // newRoleConfigView returns the read view of rc, a role config stored in tenantID.
 func newRoleConfigView(rc *RoleConfig, tenantID string) roleConfigView {
-	view := roleConfigView{RoleConfig: rc}
-	if _, err := service.ParseRoleSelector(rc.Selector, tenantID); errors.Is(err, service.ErrRoleSelectorOtherTenant) {
-		view.NotApplied = roleOtherTenantReason
+	return roleConfigView{RoleConfig: rc, NotApplied: roleNotAppliedReason(rc.Selector, tenantID)}
+}
+
+// roleNotAppliedReason returns the fixed reason why a role config stored in tenantID with
+// selector expr applies to no steward, or "" when it applies.
+func roleNotAppliedReason(expr, tenantID string) string {
+	_, err := service.ParseRoleSelector(expr, tenantID)
+	switch {
+	case errors.Is(err, service.ErrRoleSelectorOtherTenant):
+		return roleOtherTenantReason
+	case err != nil:
+		return roleSelectorUnparseableReason
+	default:
+		return ""
 	}
-	return view
 }
 
 // createRoleConfigRequest is the body for POST /api/v1/roles.
@@ -146,10 +161,9 @@ func (s *Server) refuseRoleFragment(w http.ResponseWriter, fragment *stewardtype
 // first and its refusal is one fixed message, so the answer says nothing about whether
 // the named tenant exists.
 func (s *Server) refuseRoleSelector(w http.ResponseWriter, expr string) bool {
-	_, tenantPath, err := selector.Parse(expr)
-	if tenantPath != "" {
-		s.writeErrorResponse(w, http.StatusBadRequest,
-			"a role config selector takes no tenant path: a role applies to stewards of its own tenant only", "INVALID_SELECTOR")
+	_, err := service.ParseNewRoleSelector(expr)
+	if errors.Is(err, service.ErrRoleSelectorTenantPath) {
+		s.writeErrorResponse(w, http.StatusBadRequest, err.Error(), "INVALID_SELECTOR")
 		return true
 	}
 	if err != nil {
