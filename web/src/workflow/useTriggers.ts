@@ -69,6 +69,10 @@ export function triggerReasonSentence(code: string): string {
       return 'The pinned version calls other workflows its publication does not bind. A run calls each workflow at the version its publication binds: publish it again to bind the workflows it calls.'
     case 'start_failed':
       return 'The run could not be started.'
+    case 'step_not_permitted':
+      return 'The pinned version’s permission list does not allow one of its steps.'
+    case 'step_permissions_unavailable':
+      return 'The pinned version’s permission list could not be read, so nothing ran.'
     case 'run_now_not_permitted':
       return 'You are not this trigger’s owner and may not run its workflow (workflow:execute) in a tenant it runs in.'
     case 'authorization_unavailable':

@@ -534,19 +534,19 @@ type triggerSetupInstaller interface {
 	SetSetupAuditor(trigger.SetupAuditor)
 }
 
-// installTriggerSetup wires the trigger list's pinned publication state and what a
-// refused run now answers of it on h's trigger API, and installs the set-up authorizer and auditor on h's trigger
+// installTriggerSetup wires the trigger answers' pinned publication state and who sees
+// called workflow names in them on h's trigger API, and installs the set-up authorizer and auditor on h's trigger
 // manager, if it accepts them.
 func (s *Server) installTriggerSetup(h *WorkflowHandler) {
 	if h == nil || h.triggerManager == nil {
 		return
 	}
 	if h.triggerAPI != nil {
-		// Each enabled trigger in the list shows its pinned version's publication state,
-		// other than a script's one-step workflow or a pinned version that cannot be read,
-		// and a refused run now names called workflows only to a caller that may read them.
+		// Each enabled trigger in the list and get shows its pinned version's publication
+		// state, other than a script's one-step workflow or a pinned version that cannot be
+		// read, and called workflows are named only to a caller that may read them.
 		h.triggerAPI.SetPinnedPublication(s.pinnedPublicationFor)
-		h.triggerAPI.SetRefusalPublication(s.runNowPublication)
+		h.triggerAPI.SetNamesWorkflows(s.triggerNamesWorkflows)
 	}
 	if inst, ok := h.triggerManager.(triggerSetupInstaller); ok {
 		inst.SetSetupAuthorizer(newTriggerSetupAuthorizer(s, h))

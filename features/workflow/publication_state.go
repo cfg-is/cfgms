@@ -188,10 +188,23 @@ func (s *PublicationState) whatToPublish(named bool) string {
 			names = append(names, c.Name+" (bound at "+c.Version+")")
 		}
 	}
-	if s.Reason == PublicationReasonNotPublished || s.Reason == PublicationReasonCallsNotBound {
-		return "Publish " + strings.Join(names, ", ") + " first (each has no published version that verifies now), then " + last
+	unordered := s.Reason == PublicationReasonNotPublished || s.Reason == PublicationReasonCallsNotBound
+	return publishFirstSentence(names, unordered) + " then " + last
+}
+
+// publishFirstSentence names what to publish first, up to and including the ";" or ","
+// before what follows. unordered names each have no published version that verifies
+// now; otherwise names are in the order to publish them.
+func publishFirstSentence(names []string, unordered bool) string {
+	switch {
+	case unordered && len(names) == 1:
+		return "Publish " + names[0] + " first (it has no published version that verifies now),"
+	case unordered:
+		return "Publish " + strings.Join(names, ", ") + " first (each has no published version that verifies now),"
+	case len(names) == 1:
+		return "Publish " + names[0] + " first;"
 	}
-	return "Publish " + strings.Join(names, ", then ") + " first, in that order; then " + last
+	return "Publish " + strings.Join(names, ", then ") + " first, in that order;"
 }
 
 // PublicationStateOf is the state of vw's Publication now, in tenantID, the tenant that
