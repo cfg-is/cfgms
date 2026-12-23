@@ -321,19 +321,23 @@ copy of the record (a steward only ever writes its own execution status).
   `push` (nil when no `PushStore` is configured) and the per-steward delivery
   `records` (empty when no steward matched) to this single call instead of two
   independently-committing writes.
-- `ListPendingDeliveries(ctx, stewardID, stewardTenant)` returns every record
-  targeting a steward whose `DeliveryStatus` is still `pending` — the set a
-  steward drains on reconnect. Delivery to an offline endpoint is deferred,
-  never lost. `stewardTenant` is mandatory and implementations must apply it in
-  the query: results are limited to records stamped with the steward's current
-  tenant or one of its ancestors (`business.TenantPathChain`), the only tenants
-  a subtree push targeting that steward can have been issued under. `steward_id`
+- `ListPendingDeliveries(ctx, stewardID, tenantChain)` returns every record
+  targeting a steward whose `DeliveryStatus` is still `pending` — the set the
+  drain on reconnect chooses from. Delivery to an offline endpoint is deferred,
+  never lost. `tenantChain` is the steward's current tenant followed by its
+  ancestors, leaf first. The caller builds it from the tenant hierarchy
+  (`tenant.AncestorChain`, over `TenantStore.GetTenantPath`), because a tenant ID
+  says nothing about its parents; when the hierarchy cannot be read the caller
+  fails and lists nothing. The chain is mandatory and implementations must apply
+  it in the query, as bound values compared for equality: results are limited to
+  records labelled with a tenant of the chain, the only tenants a subtree push
+  targeting that steward can have been issued under. `steward_id`
   alone is not a tenant boundary — the binding is mutable (steward move), so
   rows written under a previous tenant stay attached to the same `steward_id`,
   and neither backend compensates (the Postgres read path does not set
   `app.current_tenant`, whose absence makes the `command_records` SELECT policy
-  permissive; SQLite has no RLS). An empty `stewardTenant` is refused with
-  `ErrCommandTenantIDRequired` rather than widening the query.
+  permissive; SQLite has no RLS). An empty chain, or one that holds an empty ID,
+  is refused with `ErrCommandTenantIDRequired` rather than widening the query.
 - **Startup sweep — inverted under ADR-031 Decision 2.** Previously, restarting
   `features/steward/commands.Handler` with a configured `CommandStore` flipped
   *every* `executing` record to `failed` with error `"controller_restart"`,
@@ -427,6 +431,16 @@ so from the background conversion, `ListUnsealedText` pages through the other te
 SQLite has one controller and always allows them; the database store answers from the
 contract floor, as for the queue.
 
+## Trigger Store Configuration
+
+A store must not interpret `business.TriggerRecord.ConfigPayload`. One that starts with
+`business.SealedTriggerConfigPrefix` is encrypted; a wrapper in `features/controller/run`
+opens it with a key derived from the execution queue's controller secret (see
+[Trigger Configuration at Rest](controller-operating-model.md#trigger-configuration-at-rest)).
+This version reads the encrypted form and does not write it: the wrapper passes writes
+through, so every configuration it stores, one written over an encrypted configuration
+included, is in the older format, not in the encrypted form.
+
 ## Cluster Mode Provider Compatibility
 
 Controllers in cluster mode require a storage backend that supports shared state across multiple concurrent controller nodes. Each storage provider and secrets provider declares this via `ClusterCapable() bool` on its respective interface (`StorageProvider`, `SecretProvider`).
@@ -476,7 +490,8 @@ matching numbers in the single-row table `cfgms_schema_version`:
 `SchemaVersion` also rises, without a table change, when a build becomes able to read
 or write a new stored format, so that a build can tell when every node reads it.
 Version 2 reads encrypted execution queue entries and encrypted command texts in the
-script run store, and version 3 writes both (Issue #7273).
+script run store, and version 3 writes both. Version 4 reads encrypted trigger
+configurations (Issue #7273).
 
 Each node also reports its own `SchemaVersion` and `MinToleratedSchemaVersion` in the
 shared node registry (`cfgms_node_registry.schema_required` and

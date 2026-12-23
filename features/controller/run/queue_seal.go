@@ -25,9 +25,9 @@ import (
 
 // The controller's execution-queue sealing key is one secret shared by every
 // node. The keys derived from it encrypt queue entries, key the stored
-// de-duplication value, and encrypt the command text of a run record. Its
-// directory is part of the tenant because the database and flat-file secret
-// backends both reject "/" in a secret name.
+// de-duplication value, encrypt the command text of a run record, and open the
+// configuration of a trigger. Its directory is part of the tenant because the
+// database and flat-file secret backends both reject "/" in a secret name.
 const (
 	queueKeyTenant    = "system/execution-queue"
 	queueKeyName      = "sealing-key"
@@ -38,6 +38,7 @@ const (
 	queueDedupKeyInfo   = "cfgms/execution-queue/dedup/v1"
 	queueKeyIDInfo      = "cfgms/execution-queue/key-id/v1"
 	runTextKeyInfo      = "cfgms/run-store/command-text/v1"
+	triggerKeyInfo      = "cfgms/trigger-store/config/v1"
 	queueKeyIDSize      = 8
 	queueSealAAD        = "cfgms/execution-queue/v1"
 	queueSealVersion    = 1
@@ -65,6 +66,7 @@ type queueKeys struct {
 	id       string // names the sealing secret; reveals nothing about it
 	aead     cipher.AEAD
 	runText  cipher.AEAD // the command text of a run record (run_seal.go)
+	trigger  cipher.AEAD // the configuration of a trigger (trigger_seal.go)
 	dedupKey []byte
 }
 
@@ -309,6 +311,10 @@ func deriveQueueKeys(secret []byte) (*queueKeys, error) {
 	if err != nil {
 		return nil, err
 	}
+	trigger, err := deriveAEAD(secret, triggerKeyInfo)
+	if err != nil {
+		return nil, err
+	}
 	dedupKey, err := hkdf.Key(sha256.New, secret, nil, queueDedupKeyInfo, queueKeySize)
 	if err != nil {
 		return nil, fmt.Errorf("derive de-duplication key: %w", err)
@@ -317,7 +323,7 @@ func deriveQueueKeys(secret []byte) (*queueKeys, error) {
 	if err != nil {
 		return nil, fmt.Errorf("derive key identifier: %w", err)
 	}
-	return &queueKeys{id: hex.EncodeToString(keyID), aead: aead, runText: runText, dedupKey: dedupKey}, nil
+	return &queueKeys{id: hex.EncodeToString(keyID), aead: aead, runText: runText, trigger: trigger, dedupKey: dedupKey}, nil
 }
 
 // deriveAEAD derives the AES-256-GCM key named by info.

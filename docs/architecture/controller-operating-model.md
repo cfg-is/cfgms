@@ -777,6 +777,8 @@ The fleet registry is backed by a `StewardStore` (see `pkg/storage/interfaces/bu
 
 **Heartbeat time**: the last heartbeat that is shown with the status (`last_seen`, the `healthy` and `degraded` counts, cluster owner liveness) is the one this node received, until the steward has been silent here for 60 seconds and the durable record holds a later heartbeat that this node did not write. Then it is the record's `last_heartbeat_at` (`StewardInfo.UseRecordedHeartbeat`), as it is for a steward with no entry on this node, and for one loaded at startup until it connects or heartbeats here. The two times are compared across controller clocks. The record's `last_seen` is not used, because a change of status sets it.
 
+**Tenant**: a move to another tenant writes the shared durable stores and the registry entry of the node that handled the request only. `ListFleetStewards`, and with it the fleet query behind target selectors, therefore takes the tenant from the steward record (from the device-tenant mapping when there is no record), not from the entry. When the records cannot be read, the list falls back to the tenant in the mapping or the entry. A decision that must not rest on it reads `ListFleetStewardsWithRecordedTenant`, which fails instead: a config push is then refused with `500`, and an interrupted push that needs a crossing decision is not sent and stays in progress until a controller next resumes it at startup.
+
 **Skew window**: when a steward moves to this node, the node it left writes `lost` about one offline threshold later, after this node's latest contact, so the steward shows `lost` here, and on a node that only registered it, until this node next writes a heartbeat to the record, which makes the record `active`. A node writes at most one heartbeat per steward every 30 seconds, so the window is at most 30 seconds plus one heartbeat interval. The time of loss is the writing node's clock and the last contact is this node's clock, so clock skew between the nodes can lengthen or shorten the part of the window in which the steward shows `lost`; keep controller clocks synchronized.
 
 **Enrollment at claim, not at check-in (Issue #3403)**: A steward's durable `StewardRecord` is written at cert-issuance time (the "claim" step), not lazily at the first gRPC check-in. Both registration paths write the record at the same point:
@@ -1605,7 +1607,8 @@ stored. No operator action or setting is involved:
    rather than cut it off from the database: one that runs on without reaching the
    registry for 90 seconds is no longer seen.
 3. From then on each maintenance cycle encrypts the older-format entries that are
-   left, finished ones included, in place, for at most a minute per cycle. A cycle
+   left, finished ones included, in place, for at most a minute per cycle. The first
+   cycle of a node runs 5 minutes after its start. A cycle
    that leaves none is followed by an hour without a search, so an entry a version 2
    node wrote last is encrypted by the first cycle after that hour. A queued entry whose
    execution is also queued in encrypted form is encrypted once it is no longer
@@ -1653,6 +1656,33 @@ after (Issue #7273). `GET /runs/{id}` and the run list return the text as before
   minutes in the background, and then converts the texts in the older form, those of
   finished runs included; after that it looks every hour. No operator action or restart
   is involved.
+
+#### Trigger Configuration at Rest
+
+`run.NewSealedTriggerStore` (`features/controller/run`) wraps the trigger store of the
+trigger manager. It opens an encrypted trigger configuration when the trigger is read
+(Issue #7273); the API returns the trigger as any other.
+
+**This version reads the encrypted form and does not write it.** Every configuration this
+version stores is in the older format, not in the encrypted form. That includes a write
+over an encrypted configuration: a fire record, an update, an enable, a disable, a claim
+or a revocation puts the older format in its place.
+
+- **Encrypted form.** The whole configuration, AES-256-GCM with its own key, derived from the same
+  controller secret as the queue's keys. The stored form is a JSON envelope
+  (`cfgms_sealed_trigger_config`), bound to the trigger ID, so a configuration copied to
+  another trigger does not open. Nor does one whose record was moved to another tenant.
+  The columns of the record (name, type, status, workflow name, webhook path, credential
+  references) are not part of the envelope and not bound to it.
+- **Failure.** A trigger whose configuration does not open, or whose key the secrets
+  provider cannot supply, does not fire on that node and is not written by it: the node
+  treats it as a record it cannot decode. A configuration that does not open is logged
+  once until it opens again; a missing key is logged for the node, when it starts and
+  when it ends. The other triggers go on firing. A revocation of an owner's triggers
+  reports such a trigger as `unreadable` and is incomplete: repeat it once the trigger
+  can be read.
+- **Upgrade.** A PostgreSQL node reads the encrypted form from schema version 4 on. No
+  schema version up to 4 writes it.
 
 #### Steward Actions in the Execution Queue
 
@@ -1763,6 +1793,15 @@ node — `features/controller/service.PendingDeliveryDrainHook`, wired as an
 on-connect hook, calls `CommandStore.ListPendingDeliveries` keyed by the
 mTLS-authenticated connecting steward's own identity (never a caller-supplied
 ID) and republishes each pending row through the normal publish path.
+
+The hook lists only the rows labelled with the steward's current tenant or one of
+its ancestors. The ancestors come from the tenant hierarchy
+(`TenantStore.GetTenantPath`), so a push an MSP labelled with its own tenant reaches
+the steward of a client tenant. When the hierarchy cannot be read, nothing is listed
+or sent and every row stays `pending` for the next connect. Only a config push
+targets the stewards below its label. Any other row that carries an ancestor's label
+was written before the steward was in its current tenant; it is not sent and stays
+`pending`.
 
 A pending config push row (a `sync_config` command whose payload carries a
 `push_id`) is sent only after the API server decides that its push may still reach

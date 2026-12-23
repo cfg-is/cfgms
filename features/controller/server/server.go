@@ -35,7 +35,6 @@ import (
 	"github.com/cfgis/cfgms/features/config/signature"
 	"github.com/cfgis/cfgms/features/controller/api"
 	"github.com/cfgis/cfgms/features/controller/batchjob"
-	"github.com/cfgis/cfgms/features/controller/clusterregistry"
 	"github.com/cfgis/cfgms/features/controller/commands"
 	"github.com/cfgis/cfgms/features/controller/config"
 	"github.com/cfgis/cfgms/features/controller/credentials"
@@ -3486,7 +3485,7 @@ func initializeWorkflowHandler(
 	// manager was built from implements no trigger store, which left triggers in
 	// memory only: every trigger was lost on restart.
 	triggerMgr := workflowtrigger.NewControllerTriggerManager(nil, adapter)
-	triggerMgr.SetPersistence(storageManager.GetTriggerStore(), secrets)
+	triggerMgr.SetPersistence(controllerrun.NewSealedTriggerStore(storageManager.GetTriggerStore(), secrets, logger), secrets)
 	// The outcome of each fire is stored on the trigger; set before anything fires.
 	adapter.recorder = triggerMgr
 
@@ -4613,33 +4612,47 @@ func (s *Server) resumePendingPushes(ctx context.Context) {
 			}
 			continue
 		}
-		stewards, withheld := s.resumeTargets(ctx, record)
-		result := push.Fanout(ctx, &cfg, stewards, s.commandPublisher, s.logger)
-		s.logger.Info("Resumed push fan-out complete",
-			"push_id", record.ID,
-			"succeeded", len(result.Succeeded),
-			"failed", len(result.Failed),
-			"withheld", withheld)
-		finalStatus := business.PushStatusCompleted
-		if len(result.Failed)+withheld > 0 && len(result.Succeeded) == 0 {
-			finalStatus = business.PushStatusFailed
-		}
-		if updateErr := pushStore.UpdatePushStatus(ctx, record.ID, finalStatus); updateErr != nil {
-			s.logger.Warn("Failed to update push record status after resume",
-				"push_id", record.ID, "error", updateErr)
-		}
+		s.resumePush(ctx, pushStore, record, &cfg)
+	}
+}
+
+// resumePush fans record's push out to the target stewards it may still be delivered to
+// and records the outcome. When the stewards' tenants cannot be read nothing is sent and
+// the record stays in progress for the next resume.
+func (s *Server) resumePush(ctx context.Context, pushStore business.PushStore, record *business.PushRecord, cfg *push.StewardConfiguration) {
+	stewards, withheld, err := s.resumeTargets(ctx, record)
+	if err != nil {
+		s.logger.Error("Resumed push not sent, left in progress: the tenants of its target stewards could not be read",
+			"push_id", logging.SanitizeLogValue(record.ID),
+			"error", logging.SanitizeLogValue(err.Error()))
+		return
+	}
+	result := push.Fanout(ctx, cfg, stewards, s.commandPublisher, s.logger)
+	s.logger.Info("Resumed push fan-out complete",
+		"push_id", logging.SanitizeLogValue(record.ID),
+		"succeeded", len(result.Succeeded),
+		"failed", len(result.Failed),
+		"withheld", withheld)
+	finalStatus := business.PushStatusCompleted
+	if len(result.Failed)+withheld > 0 && len(result.Succeeded) == 0 {
+		finalStatus = business.PushStatusFailed
+	}
+	if updateErr := pushStore.UpdatePushStatus(ctx, record.ID, finalStatus); updateErr != nil {
+		s.logger.Warn("Failed to update push record status after resume",
+			"push_id", logging.SanitizeLogValue(record.ID), "error", logging.SanitizeLogValue(updateErr.Error()))
 	}
 }
 
 // resumeTargets returns the stewards of record's stored target set that the push may
 // still be delivered to, and how many it withheld: those for which the API server
 // refused the delivery or could not decide it (ADR-025). It changes no delivery row;
-// the outbox drain takes the same decision before it sends a withheld steward's row.
-func (s *Server) resumeTargets(ctx context.Context, record *business.PushRecord) (stewards []*service.StewardInfo, withheld int) {
+// the outbox drain takes the same decision before it sends a withheld steward's row. It
+// returns an error when the decision needs the stewards' tenants and they could not be read.
+func (s *Server) resumeTargets(ctx context.Context, record *business.PushRecord) (stewards []*service.StewardInfo, withheld int, err error) {
 	if s.httpServer == nil {
 		s.logger.Warn("Resumed push not sent: no API server to decide its delivery",
 			"push_id", logging.SanitizeLogValue(record.ID))
-		return nil, len(record.TargetStewardIDs)
+		return nil, len(record.TargetStewardIDs), nil
 	}
 	allowed := make(map[string]struct{}, len(record.TargetStewardIDs))
 	for _, id := range record.TargetStewardIDs {
@@ -4647,7 +4660,11 @@ func (s *Server) resumeTargets(ctx context.Context, record *business.PushRecord)
 	}
 	// Fleet-wide read (a resumed push has no caller of its own, Issue #4665),
 	// narrowed to the set the original caller was authorized for.
-	for _, st := range s.controllerService.ListFleetStewards(ctxkeys.WithSystem(ctx)) {
+	fleetStewards, err := s.resumeFleet(ctx, record)
+	if err != nil {
+		return nil, 0, err
+	}
+	for _, st := range fleetStewards {
 		if _, ok := allowed[st.ID]; !ok {
 			continue
 		}
@@ -4657,7 +4674,18 @@ func (s *Server) resumeTargets(ctx context.Context, record *business.PushRecord)
 			withheld++
 		}
 	}
-	return stewards, withheld
+	return stewards, withheld, nil
+}
+
+// resumeFleet lists the fleet for the replay of record's push. Only the push of a caller
+// exempt from the ADR-025 boundary is not decided on the stewards' tenants, so only that
+// one goes on when they cannot be read.
+func (s *Server) resumeFleet(ctx context.Context, record *business.PushRecord) ([]*service.StewardInfo, error) {
+	ctx = ctxkeys.WithSystem(ctx)
+	if record.CrossingBoundary == business.PushCrossingBoundaryExempt {
+		return s.controllerService.ListFleetStewards(ctx), nil
+	}
+	return s.controllerService.ListFleetStewardsWithRecordedTenant(ctx)
 }
 
 // resumeAdmits asks the API server whether record's push may still be delivered to st
@@ -5343,7 +5371,7 @@ func newConnectHooks(in *controlPlaneInputs, connRegistry registry.Registry, ste
 	// immediately rather than waiting for the next dispatch attempt. publisher
 	// is nil here (commands.Publisher does not exist yet — same init-cycle
 	// break as signingRotationSvc) and wired in via SetPublisher once it does.
-	drainHook := service.NewPendingDeliveryDrainHook(in.storageManager.GetCommandStore(), stewardStore, nil, logger)
+	drainHook := service.NewPendingDeliveryDrainHook(in.storageManager.GetCommandStore(), stewardStore, in.storageManager.GetTenantStore(), nil, logger)
 	hooks := &connectHooks{routingStore: routingStore, routingHook: routingHook, drainHook: drainHook}
 	if in.certManager == nil {
 		hooks.slotted = []service.SlottedConnectHook{
@@ -6426,30 +6454,12 @@ func (r *applyOutcomeEIDResolver) verifiedClusterName() string {
 	if controllerSvc == nil {
 		return ""
 	}
-	info, exists := controllerSvc.GetStewardInfo(r.peerHostAuthority)
-	if !exists || info == nil {
+	if _, exists := controllerSvc.GetStewardInfo(r.peerHostAuthority); !exists {
 		return ""
 	}
-	tenantID := info.TenantID
 
-	allStewards := controllerSvc.ListFleetStewards(ctxkeys.WithSystem(context.Background()))
-	fleetData := make([]controllerFleet.StewardData, 0, len(allStewards))
-	for _, si := range allStewards {
-		if si == nil || si.TenantID != tenantID {
-			continue
-		}
-		var frags []*common.Fragment
-		if si.DNA != nil {
-			frags = si.DNA.Fragments
-		}
-		fleetData = append(fleetData, controllerFleet.StewardData{
-			ID:           si.ID,
-			TenantID:     si.TenantID,
-			DNAFragments: frags,
-		})
-	}
-
-	candidates := clusterregistry.BuildRegistry(fleetData).MemberClusters(r.peerHostAuthority)
+	candidates := service.MemberClustersAmong(r.peerHostAuthority,
+		controllerSvc.ListFleetStewards(ctxkeys.WithSystem(context.Background())))
 	for _, name := range candidates {
 		if r.membership.IsClusterMember(r.peerHostAuthority, name) {
 			r.clusterName = name
