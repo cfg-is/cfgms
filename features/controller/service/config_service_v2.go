@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -30,6 +31,7 @@ import (
 	configroutingiface "github.com/cfgis/cfgms/pkg/configrouting/interfaces"
 	controllerrouter "github.com/cfgis/cfgms/pkg/configrouting/providers/controller"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
+	sdna "github.com/cfgis/cfgms/pkg/dna"
 	"github.com/cfgis/cfgms/pkg/logging"
 	secretsiface "github.com/cfgis/cfgms/pkg/secrets/interfaces"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces"
@@ -84,32 +86,38 @@ func (a *clusterRegistryAdapter) MemberClusters(stewardID string) []string {
 	// would be a wider change than intended for MemberClusters). ListFleetStewards
 	// reads durable storage directly on every call (ADR-031 Decision 3, Issue
 	// #3764), so there is no populate-lag window to degrade around.
-	stewards := a.controllerSvc.ListFleetStewards(ctxkeys.WithSystem(context.Background()))
+	return MemberClustersAmong(stewardID, a.controllerSvc.ListFleetStewards(ctxkeys.WithSystem(context.Background())))
+}
 
-	// Resolve the queried steward's own tenant, which scopes the member list.
-	// The node-local registry is checked first: it is the freshest view for a
-	// steward attached to this node. A steward attached to a peer node is
-	// absent there, so fall back to the fleet-wide result — without this the
-	// fleet-wide read above could never be reached for exactly the stewards it
-	// exists to serve, and their membership stayed invisible (Issue #3495).
-	tenantID, known := "", false
-	if info, exists := a.controllerSvc.GetStewardInfo(stewardID); exists {
-		tenantID, known = info.TenantID, true
-	} else {
-		for _, s := range stewards {
-			if s.ID == stewardID {
-				tenantID, known = s.TenantID, true
-				break
-			}
-		}
+// MemberClustersChecked is MemberClusters for config resolution
+// (pkg/config.InheritanceResolver prefers it): when a durable fleet source, or
+// stewardID's own DNA, cannot be read (ListFleetStewardsCheckedFor) it returns
+// an error instead of a membership built from what could be read, so the
+// resolution fails instead of dropping the cluster layer (which could leave
+// the steward with "no configuration").
+func (a *clusterRegistryAdapter) MemberClustersChecked(ctx context.Context, stewardID string) ([]string, error) {
+	stewards, err := a.controllerSvc.ListFleetStewardsCheckedFor(ctxkeys.WithSystem(ctx), stewardID)
+	if err != nil {
+		return nil, fmt.Errorf("cluster membership: %w", err)
 	}
-	if !known {
+	return MemberClustersAmong(stewardID, stewards), nil
+}
+
+// MemberClustersAmong returns the sorted cluster names stewardID belongs to among
+// stewards, a fleet list, scoped to stewardID's own tenant (exact match). That tenant is
+// read from stewardID's entry in the same list: the registry entry of this node can hold
+// another one after a move made through a peer node, which would leave the steward out of
+// its own member list.
+func MemberClustersAmong(stewardID string, stewards []*StewardInfo) []string {
+	own := slices.IndexFunc(stewards, func(s *StewardInfo) bool { return s.ID == stewardID })
+	if own < 0 {
 		return nil
 	}
+	tenantID := stewards[own].TenantID
 	fleetData := make([]fleet.StewardData, 0, len(stewards))
 	for _, s := range stewards {
 		if s.TenantID != tenantID {
-			continue // scope to this steward's tenant only (exact match, same as before)
+			continue
 		}
 		var frags []*common.Fragment
 		if s.DNA != nil {
@@ -142,6 +150,42 @@ func (p *singleStewardProvider) GetAllStewards() []fleet.StewardData {
 	return []fleet.StewardData{p.s}
 }
 
+// ErrRoleSelectorOtherTenant reports a role selector whose tenant path names a tenant
+// other than the role's own.
+var ErrRoleSelectorOtherTenant = errors.New("role selector names a tenant other than the role's tenant")
+
+// ParseRoleSelector parses the selector of a role config stored in roleTenantID. A role
+// reaches stewards of its own tenant only, so a selector with a tenant path applies only
+// when the last path segment is that tenant; any other path returns
+// ErrRoleSelectorOtherTenant, whether or not the rest of the selector parses.
+func ParseRoleSelector(expr, roleTenantID string) (fleet.Filter, error) {
+	filter, tenantPath, err := selector.Parse(expr)
+	if tenantPath != "" {
+		named := tenantPath[strings.LastIndex(tenantPath, "/")+1:]
+		if named == "" || named != roleTenantID {
+			return fleet.Filter{}, ErrRoleSelectorOtherTenant
+		}
+	}
+	return filter, err
+}
+
+// ErrRoleSelectorTenantPath reports a new role selector that carries a tenant path.
+var ErrRoleSelectorTenantPath = errors.New("a role config selector takes no tenant path: a role applies to stewards of its own tenant only")
+
+// ParseNewRoleSelector parses the selector of a role config that is about to be written.
+// A tenant path, the role's own tenant included, is ErrRoleSelectorTenantPath, whether or
+// not the rest of the selector parses. ParseRoleSelector judges a selector that is stored.
+func ParseNewRoleSelector(expr string) (fleet.Filter, error) {
+	filter, tenantPath, err := selector.Parse(expr)
+	if tenantPath != "" {
+		return fleet.Filter{}, ErrRoleSelectorTenantPath
+	}
+	return filter, err
+}
+
+// roleConfigNamespace is the config store namespace of role configs.
+const roleConfigNamespace = "role-policies"
+
 // roleConfigAdapter adapts the controller's config store and steward state to the
 // roleConfigProvider interface expected by pkg/config.InheritanceResolver.
 // It lists all role-policies for the steward's tenant, parses each selector, and
@@ -166,14 +210,17 @@ func (a *roleConfigAdapter) MatchingRoleFragments(ctx context.Context, stewardID
 
 	entries, err := a.configStore.ListConfigs(ctx, &cfgconfig.ConfigFilter{
 		TenantID:  info.TenantID,
-		Namespace: "role-policies",
+		Namespace: roleConfigNamespace,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("role adapter: list role-policies for tenant %s: %w",
 			logging.SanitizeLogValue(info.TenantID), err)
 	}
 
-	q := a.controllerSvc.stewardSelectorQuery(info)
+	q, err := a.controllerSvc.stewardSelectorQuery(ctx, info)
+	if err != nil {
+		return nil, fmt.Errorf("role adapter: %w", err)
+	}
 
 	var matched []config.RoleFragment
 	for _, entry := range entries {
@@ -181,14 +228,19 @@ func (a *roleConfigAdapter) MatchingRoleFragments(ctx context.Context, stewardID
 		if err := json.Unmarshal(entry.Data, &rc); err != nil {
 			a.logger.Warn("role adapter: skipping malformed role config entry",
 				"name", logging.SanitizeLogValue(entry.Key.Name),
-				"error", err)
+				"error", logging.SanitizeLogValue(err.Error()))
 			continue
 		}
-		filter, _, err := selector.Parse(rc.Selector)
+		filter, err := ParseRoleSelector(rc.Selector, info.TenantID)
+		if errors.Is(err, ErrRoleSelectorOtherTenant) {
+			a.logger.Warn("role adapter: skipping role config whose selector names another tenant",
+				"name", logging.SanitizeLogValue(entry.Key.Name))
+			continue
+		}
 		if err != nil {
 			a.logger.Warn("role adapter: skipping role config with unparseable selector",
 				"name", logging.SanitizeLogValue(rc.Name),
-				"error", err)
+				"error", logging.SanitizeLogValue(err.Error()))
 			continue
 		}
 		count, _ := q.Count(ctx, filter)
@@ -210,41 +262,66 @@ func (a *roleConfigAdapter) MatchingRoleFragments(ctx context.Context, stewardID
 }
 
 // stewardSelectorQuery builds the single-steward fleet query a role selector is
-// evaluated against: attrs come from the steward's DNA fragments with the
-// controller-stored tags merged in so tag: selector terms work. It is the one
-// place a steward's selector-visible attributes are assembled, shared by
-// roleConfigAdapter and StewardMatchesSelector so the two cannot disagree.
-func (s *ControllerService) stewardSelectorQuery(info *StewardInfo) *fleet.MemoryQuery {
+// evaluated against: attrs come from the steward's DNA fragments, with
+// "platform" and "arch" derived from the reported "os" and "cpu_arch" so
+// platform: and arch: terms work, and the controller-stored tags merged in so
+// tag: selector terms work. It is the one place a steward's selector-visible
+// attributes are assembled, shared by roleConfigAdapter and
+// StewardMatchesSelector so the two cannot disagree. A tag store that cannot
+// be read, or a steward whose stored DNA could not be read when its registry
+// entry was built and still cannot be (rereadUnreadDNA), is an error, never
+// "no tags" or "no attributes": a selector evaluated without them would leave
+// a role out of the steward's config.
+func (s *ControllerService) stewardSelectorQuery(ctx context.Context, info *StewardInfo) (*fleet.MemoryQuery, error) {
+	dna := info.DNA
+	if info.dnaUnread {
+		var err error
+		if dna, err = s.rereadUnreadDNA(ctx, info.ID); err != nil {
+			return nil, err
+		}
+	}
 	var attrs map[string]string
-	if info.DNA != nil {
-		attrs = FlattenDNAFragments(info.DNA.GetFragments())
+	if dna != nil {
+		attrs = sdna.WithPlatformArch(FlattenDNAFragments(dna.GetFragments()))
 	} else {
 		attrs = make(map[string]string)
 	}
 	if ts := s.TagStore(); ts != nil {
-		attrs = MergeControllerTags(attrs, ts.TagsFor(info.ID))
+		tags, err := ts.Get(ctx, info.ID)
+		if err != nil {
+			return nil, fmt.Errorf("read controller tags: %w", err)
+		}
+		attrs = MergeControllerTags(attrs, tags)
 	}
 	return fleet.NewMemoryQuery(&singleStewardProvider{s: fleet.StewardData{
 		ID:            info.ID,
 		TenantID:      info.TenantID,
 		DNAAttributes: attrs,
-	}})
+	}}), nil
 }
 
 // StewardMatchesSelector reports whether stewardID's current DNA + controller-stored
 // tags satisfy the role selector expression. It uses the same evaluation as
-// roleConfigAdapter.MatchingRoleFragments. An unknown steward does not match; an
-// unparseable selector is an error.
+// roleConfigAdapter.MatchingRoleFragments, with the steward's tenant as the role's
+// tenant. An unknown steward does not match, and a selector that names another tenant
+// matches no steward; an unparseable selector, or tags that cannot be read, is an error.
 func (s *ControllerService) StewardMatchesSelector(ctx context.Context, stewardID, selectorExpr string) (bool, error) {
-	filter, _, err := selector.Parse(selectorExpr)
-	if err != nil {
-		return false, fmt.Errorf("parse selector: %w", err)
-	}
 	info, exists := s.GetStewardInfo(stewardID)
 	if !exists {
 		return false, nil
 	}
-	count, _ := s.stewardSelectorQuery(info).Count(ctx, filter)
+	filter, err := ParseRoleSelector(selectorExpr, info.TenantID)
+	if errors.Is(err, ErrRoleSelectorOtherTenant) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("parse selector: %w", err)
+	}
+	q, err := s.stewardSelectorQuery(ctx, info)
+	if err != nil {
+		return false, err
+	}
+	count, _ := q.Count(ctx, filter)
 	return count > 0, nil
 }
 

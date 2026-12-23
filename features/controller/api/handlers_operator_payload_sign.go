@@ -57,6 +57,7 @@ import (
 	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/go-webauthn/webauthn/webauthn"
 
+	"github.com/cfgis/cfgms/features/controller/fleet"
 	scriptmodule "github.com/cfgis/cfgms/features/modules/stdlib/script"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
@@ -109,6 +110,20 @@ type OperatorPayloadSignBeginRequest struct {
 	// empty. It is bound into the signed Envelope so the steward can compare it with the
 	// delivered command.
 	ExecutionContext string `json:"execution_context,omitempty"`
+	// LibraryRun, when set, asks for a person's signature over one run now of a
+	// library script (Epic #6900) instead of an inline payload: Content and Shell
+	// must then be empty, and the server builds them (signLibraryRunPayload).
+	LibraryRun *OperatorPayloadSignLibraryRun `json:"library_run,omitempty"`
+}
+
+// OperatorPayloadSignLibraryRun names a run now of a library script to sign: the
+// script, the exact version and the parameter values given as run inputs. The
+// version resolves as POST /api/v1/workflows/script-run-<id>/execute resolves it,
+// with the same ?tenant= and ?origin= addressing.
+type OperatorPayloadSignLibraryRun struct {
+	ScriptID   string            `json:"script_id"`
+	Version    string            `json:"version"`
+	Parameters map[string]string `json:"parameters,omitempty"`
 }
 
 // OperatorPayloadSignedEnvelope is the JSON view of an operatorpayload.Envelope returned to
@@ -152,6 +167,44 @@ type OperatorPayloadSignFinishResponse struct {
 	CredentialID      []byte `json:"credential_id"`
 }
 
+// signBeginTargets resolves the selector of a sign ceremony to the steward IDs its
+// envelope freezes, each authorized for the caller. A deregistered or revoked steward is
+// never one of them (fleet.Reachable). It writes the response and returns false on
+// refusal and when no steward matches.
+func (s *Server) signBeginTargets(w http.ResponseWriter, r *http.Request, selectorExpr string) ([]string, bool) {
+	const route = "POST /api/v1/operator-payload/sign/begin"
+	filter, rerr := s.resolveSelectorFilter(r, selectorExpr, route)
+	if rerr != nil {
+		s.writeSelectorResolveError(w, rerr)
+		return nil, false
+	}
+
+	results, err := s.fleetQuery.Search(r.Context(), filter)
+	if err != nil {
+		s.logger.Error("Operator-payload sign begin: fleet query failed",
+			"error", logging.SanitizeLogValue(err.Error()))
+		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to resolve targets", "INTERNAL_ERROR")
+		return nil, false
+	}
+	results = fleet.OnlyReachable(results)
+	if len(results) == 0 {
+		s.writeErrorResponse(w, http.StatusBadRequest,
+			"selector matched no stewards", "NO_TARGETS_MATCHED")
+		return nil, false
+	}
+	// The signed envelope authorizes a payload on every matched steward: each
+	// one's tenant must pass the caller's tenant decision, crossing included,
+	// before the target list is frozen into it (Issue #4665).
+	if !s.authorizeFleetTargets(w, r, results, route) {
+		return nil, false
+	}
+	targets := make([]string, 0, len(results))
+	for _, res := range results {
+		targets = append(targets, res.ID)
+	}
+	return targets, true
+}
+
 // handleOperatorPayloadSignBegin handles POST /api/v1/operator-payload/sign/begin.
 //
 // Resolves req.Selector to a frozen Targets list via the same tenant-scoped resolution as
@@ -188,33 +241,9 @@ func (s *Server) handleOperatorPayloadSignBegin(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	filter, rerr := s.resolveSelectorFilter(r.Context(), req.Selector)
-	if rerr != nil {
-		s.writeErrorResponse(w, rerr.status, rerr.message, rerr.code)
+	targets, ok := s.signBeginTargets(w, r, req.Selector)
+	if !ok {
 		return
-	}
-
-	results, err := s.fleetQuery.Search(r.Context(), filter)
-	if err != nil {
-		s.logger.Error("Operator-payload sign begin: fleet query failed",
-			"error", logging.SanitizeLogValue(err.Error()))
-		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to resolve targets", "INTERNAL_ERROR")
-		return
-	}
-	if len(results) == 0 {
-		s.writeErrorResponse(w, http.StatusBadRequest,
-			"selector matched no stewards", "NO_TARGETS_MATCHED")
-		return
-	}
-	// The signed envelope authorizes a payload on every matched steward: each
-	// one's tenant must pass the caller's tenant decision, crossing included,
-	// before the target list is frozen into it (Issue #4665).
-	if !s.authorizeFleetTargets(w, r, results, "POST /api/v1/operator-payload/sign/begin") {
-		return
-	}
-	targets := make([]string, 0, len(results))
-	for _, res := range results {
-		targets = append(targets, res.ID)
 	}
 
 	// Blast-radius bound (Issue #3698): a hard reject at admission for the WebAuthn
@@ -493,11 +522,22 @@ func (s *Server) loadCeremonyAccount(w http.ResponseWriter, r *http.Request, op,
 	return principal, sessID, acct, true
 }
 
-// decodeSignBeginRequest decodes and validates the sign begin request body. On any
+// decodeSignBeginRequest decodes and validates the sign begin request body; for a
+// library_run it also builds the content and shell (libraryRunSignRequest). On any
 // failure it writes the response and returns ok=false.
 func (s *Server) decodeSignBeginRequest(w http.ResponseWriter, r *http.Request) (req OperatorPayloadSignBeginRequest, ok bool) {
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		s.writeErrorResponse(w, http.StatusBadRequest, "Invalid JSON body", "INVALID_JSON")
+		return req, false
+	}
+	if req.LibraryRun != nil {
+		return s.libraryRunSignRequest(w, r, req)
+	}
+	if req.Shell == operatorpayload.LibraryRunShell {
+		// The library-run content is built by the server from the script library
+		// (library_run), never taken from a client.
+		s.writeErrorResponse(w, http.StatusBadRequest,
+			"shell "+operatorpayload.LibraryRunShell+" is reserved for a library_run request", "RESERVED_SHELL")
 		return req, false
 	}
 	if len(req.Content) == 0 {

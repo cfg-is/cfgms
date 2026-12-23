@@ -71,7 +71,7 @@ func TestDatabaseCommandStore_ListPendingDeliveries(t *testing.T) {
 	require.NoError(t, store.CreateCommandRecord(ctx, r2))
 	require.NoError(t, store.UpdateDeliveryStatus(ctx, "pd-db-1", business.DeliveryStatusDelivered, ""))
 
-	pending, err := store.ListPendingDeliveries(ctx, "sw-pd-db", "tenant-pd-db")
+	pending, err := store.ListPendingDeliveries(ctx, "sw-pd-db", []string{"tenant-pd-db"})
 	require.NoError(t, err)
 	require.Len(t, pending, 1)
 	assert.Equal(t, "pd-db-2", pending[0].ID)
@@ -80,46 +80,68 @@ func TestDatabaseCommandStore_ListPendingDeliveries(t *testing.T) {
 func TestDatabaseCommandStore_ListPendingDeliveries_EmptyStewardID(t *testing.T) {
 	store := newTestCommandStore(t)
 	ctx := context.Background()
-	_, err := store.ListPendingDeliveries(ctx, "", "tenant-pd-db")
+	_, err := store.ListPendingDeliveries(ctx, "", []string{"tenant-pd-db"})
 	require.Error(t, err)
 }
 
-// TestDatabaseCommandStore_ListPendingDeliveries_EmptyTenantFailsClosed proves
-// the tenant argument is mandatory rather than an optional narrowing.
-func TestDatabaseCommandStore_ListPendingDeliveries_EmptyTenantFailsClosed(t *testing.T) {
+// TestDatabaseCommandStore_ListPendingDeliveries_TenantChain proves the
+// result is exactly the rows labelled with a tenant of the chain. Tenant IDs are flat:
+// msp-a is the parent of client-1 and client-2, client-1 the parent of site-1, and
+// msp-b another root. The IDs say nothing about that; only the chain does.
+func TestDatabaseCommandStore_ListPendingDeliveries_TenantChain(t *testing.T) {
 	store := newTestCommandStore(t)
 	ctx := context.Background()
-	_, err := store.ListPendingDeliveries(ctx, "sw-pd-db", "")
-	require.ErrorIs(t, err, business.ErrCommandTenantIDRequired)
-}
-
-// TestDatabaseCommandStore_ListPendingDeliveries_TenantScoped proves the query
-// filters on tenant_id as well as steward_id. RLS does not cover this read — it
-// runs without setTenantLocal and the SELECT policy is permissive when
-// app.current_tenant is unset — so a row left behind by a previous tenant
-// binding (Issue #2341) would otherwise be returned to the steward's new tenant.
-// Records stamped with an ancestor of the steward's tenant (subtree pushes) must
-// still drain.
-func TestDatabaseCommandStore_ListPendingDeliveries_TenantScoped(t *testing.T) {
-	store := newTestCommandStore(t)
-	ctx := context.Background()
-
-	own := makeSampleCommand("pd-scope-own", "sw-pd-scope", "root/msp-a/client-1")
-	ancestor := makeSampleCommand("pd-scope-ancestor", "sw-pd-scope", "root/msp-a")
-	foreign := makeSampleCommand("pd-scope-foreign", "sw-pd-scope", "root/msp-b/client-9")
-	for _, rec := range []*business.CommandRecord{own, ancestor, foreign} {
+	for _, tenantID := range []string{"client-1", "msp-a", "client-2", "msp-b", "site-1"} {
+		rec := makeSampleCommand("pd-scope-"+tenantID, "sw-pd-scope", tenantID)
 		require.NoError(t, store.CreateCommandRecord(ctx, rec))
 	}
 
-	pending, err := store.ListPendingDeliveries(ctx, "sw-pd-scope", "root/msp-a/client-1")
+	pending, err := store.ListPendingDeliveries(ctx, "sw-pd-scope", []string{"client-1", "msp-a"})
 	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"client-1", "msp-a"}, recordTenants(pending),
+		"own and ancestor tenants drain; a sibling, another MSP and a descendant never do")
+}
 
-	ids := make([]string, 0, len(pending))
-	for _, rec := range pending {
-		ids = append(ids, rec.ID)
+// TestDatabaseCommandStore_ListPendingDeliveries_EmptyChainFailsClosed proves
+// the chain is mandatory: an empty one, or one that holds an empty ID, is refused
+// rather than widening the query.
+func TestDatabaseCommandStore_ListPendingDeliveries_EmptyChainFailsClosed(t *testing.T) {
+	store := newTestCommandStore(t)
+	for _, chain := range [][]string{nil, {}, {""}, {"client-1", ""}} {
+		_, err := store.ListPendingDeliveries(context.Background(), "sw-pd-scope", chain)
+		require.ErrorIs(t, err, business.ErrCommandTenantIDRequired)
 	}
-	assert.ElementsMatch(t, []string{"pd-scope-own", "pd-scope-ancestor"}, ids,
-		"a record stamped with another tenant is never returned for this steward")
+}
+
+// TestDatabaseCommandStore_ListPendingDeliveries_ChainIsComparedLiterally
+// proves a tenant ID is bound as a value: wildcard and quote characters match only
+// themselves.
+func TestDatabaseCommandStore_ListPendingDeliveries_ChainIsComparedLiterally(t *testing.T) {
+	store := newTestCommandStore(t)
+	ctx := context.Background()
+	special := []string{"client%", "client_1", "o'brien", "x' OR '1'='1"}
+	for _, tenantID := range append([]string{"client-1"}, special...) {
+		rec := makeSampleCommand("pd-scope-"+tenantID, "sw-pd-scope", tenantID)
+		require.NoError(t, store.CreateCommandRecord(ctx, rec))
+	}
+
+	for _, tenantID := range append([]string{"%", "_", "'"}, special...) {
+		pending, err := store.ListPendingDeliveries(ctx, "sw-pd-scope", []string{tenantID})
+		require.NoError(t, err, tenantID)
+		want := []string{tenantID}
+		if len(tenantID) == 1 {
+			want = []string{}
+		}
+		assert.Equal(t, want, recordTenants(pending), tenantID)
+	}
+}
+
+func recordTenants(records []*business.CommandRecord) []string {
+	tenants := make([]string, 0, len(records))
+	for _, rec := range records {
+		tenants = append(tenants, rec.TenantID)
+	}
+	return tenants
 }
 
 // TestDatabaseCommandStore_CreateCommandRecords_Atomic proves the batch create
@@ -305,4 +327,39 @@ func TestDatabaseCommandStore_DeliveryStatusRejected(t *testing.T) {
 	got, err = store.GetCommandRecord(ctx, "delivery-rejected")
 	require.NoError(t, err)
 	assert.Equal(t, business.DeliveryStatusRejected, got.DeliveryStatus)
+}
+
+// A batch for stewards of several tenants commits as one under the row-level security a
+// cluster runs with, which admits a row only under its own tenant. Only a non-superuser
+// role proves it: a superuser bypasses the policies.
+func TestDatabaseCommandStore_CreateCommandRecords_SeveralTenantsUnderRLS(t *testing.T) {
+	db := newTestCommandStore(t).db
+	const role = "cfgms_command_batch_probe"
+	ctx := context.Background()
+	store := &DatabaseCommandStore{db: provisionTableProbe(t, db, role, newProbePassword(t), tableCommandRecords, "command_transitions")}
+	_, err := db.ExecContext(ctx, "GRANT USAGE ON SEQUENCE command_transitions_id_seq TO "+role)
+	require.NoError(t, err)
+
+	batch := []*business.CommandRecord{
+		makeSampleCommand("tenants-1", "sw-a", "tenant-msp/client-a"),
+		makeSampleCommand("tenants-2", "sw-b", "tenant-msp/client-b"),
+		makeSampleCommand("tenants-3", "sw-m", "tenant-msp"),
+		makeSampleCommand("tenants-4", "sw-a", "tenant-msp/client-a"),
+	}
+	require.NoError(t, store.CreateCommandRecords(ctx, batch))
+	for _, want := range batch {
+		got, err := store.GetCommandRecord(ctx, want.ID)
+		require.NoError(t, err)
+		assert.Equal(t, want.TenantID, got.TenantID)
+		assert.Equal(t, business.DeliveryStatusPending, got.DeliveryStatus)
+	}
+
+	// All or nothing across tenants too.
+	err = store.CreateCommandRecords(ctx, []*business.CommandRecord{
+		makeSampleCommand("tenants-5", "sw-a", "tenant-msp/client-a"),
+		makeSampleCommand("tenants-3", "sw-m", "tenant-msp"), // duplicate
+	})
+	require.Error(t, err)
+	_, err = store.GetCommandRecord(ctx, "tenants-5")
+	assert.ErrorIs(t, err, business.ErrCommandNotFound)
 }

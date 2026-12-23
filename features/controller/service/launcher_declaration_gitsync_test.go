@@ -32,7 +32,7 @@ import (
 var _ gitsync.DocumentGuard = LauncherDeclarationGuard{}
 
 // gitSyncFixture is a real git origin, a real config store and a real syncer
-// that carries the real launcher declaration guard.
+// that carries the real document guard.
 type gitSyncFixture struct {
 	t        *testing.T
 	store    cfgconfig.ConfigStore
@@ -50,7 +50,7 @@ func gitRun(t *testing.T, dir string, args ...string) {
 }
 
 // newGitSyncFixture creates an origin holding files and a syncer bound to
-// tenant/namespace with the launcher declaration guard.
+// tenant/namespace with the document guard the controller wires.
 func newGitSyncFixture(t *testing.T, tenant, namespace string, files map[string]string) *gitSyncFixture {
 	t.Helper()
 	return newGitSyncFixtureOn(t, pkgtesting.SetupTestStorage(t).GetConfigStore(), tenant, namespace, files)
@@ -78,7 +78,7 @@ func newGitSyncFixtureOn(t *testing.T, store cfgconfig.ConfigStore, tenant, name
 	bindings, err := gitsync.NewBindingStore(filepath.Join(root, "data"))
 	require.NoError(t, err)
 	syncer, err := gitsync.NewSyncer(store, bindings, filepath.Join(root, "repos"), logging.ForComponent("gitsync-guard-test"),
-		append([]gitsync.Option{gitsync.WithAuditManager(auditManager), gitsync.WithDocumentGuard(LauncherDeclarationGuard{})}, opts...)...)
+		append([]gitsync.Option{gitsync.WithAuditManager(auditManager), gitsync.WithDocumentGuard(GitSyncGuard{})}, opts...)...)
 	require.NoError(t, err)
 	binding := gitsync.ScopeBinding{TenantPath: tenant, Namespace: namespace, OriginURL: bare, Branch: "main"}
 	require.NoError(t, bindings.Add(binding))
@@ -127,6 +127,12 @@ func (f *gitSyncFixture) entry(name string) *cfgconfig.ConfigEntry {
 	e, err := f.store.GetConfig(context.Background(), f.key(name))
 	require.NoError(f.t, err, "config %s", name)
 	return e
+}
+
+func (f *gitSyncFixture) requireNotStored(name string) {
+	f.t.Helper()
+	_, err := f.store.GetConfig(context.Background(), f.key(name))
+	require.ErrorIs(f.t, err, cfgconfig.ErrConfigNotFound, "config %s", name)
 }
 
 func (f *gitSyncFixture) parsed(name string) *stewardtypes.StewardConfig {

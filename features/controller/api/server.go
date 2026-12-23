@@ -129,9 +129,6 @@ type Server struct {
 	fleetQuery                      fleet.FleetQuery                         // ADR-031 Decision 3, Issue #3764: one cluster-safe-by-construction fleet source (retires the Issue #603/#3495 node-local vs. cluster-wide split)
 	gitSyncWebhookHandler           http.Handler                             // Issue #666: git-sync webhook endpoint (optional)
 	auditManager                    *audit.Manager                           // Issue #775: registration audit events
-	scriptTracker                   script.ExecutionTracker                  // Issue #708: durable execution audit records
-	scriptAuditLogger               *script.AuditLogger                      // Issue #708: in-memory execution metrics
-	scriptMonitor                   *script.ExecutionMonitor                 // Issue #708: active execution tracking
 	scriptRepo                      script.ScriptRepository                  // Issue #1670: git-backed script library
 	privilegeStore                  cfgconfig.ConfigStore                    // Issue #1670: controller-side script privilege metadata
 	commandPublisher                *commands.Publisher                      // Issue #1319: fan-out config push to active stewards
@@ -262,6 +259,8 @@ type Server struct {
 	shutdownCancel                  context.CancelFunc                       // Issue #6326: cancels shutdownCtx; nil on *Server literals built without New()
 	certBindingLastUsedWG           sync.WaitGroup                           // Issue #3715: tracks in-flight recordCertBindingUse goroutines so Close() can wait for them before secretStore.Close()
 	grantRunEndWG                   sync.WaitGroup                           // tracks grant trigger run-end goroutines (grantFireStarter.StartRun) so Close() can wait for them
+	grantRunEndMu                   sync.Mutex                               // guards grantRunEndClosed and orders every grantRunEndWG.Add before Close's Wait
+	grantRunEndClosed               bool                                     // set when Close begins, before it waits on grantRunEndWG; no run-end goroutine is counted after it
 	configDeliveryWG                sync.WaitGroup                           // tracks background config-delivery fan-outs (tenant-level launcher declarations) so Close() can wait for them
 	onCertBindingLastUsedPersisted  func(username, serial string, err error) // Issue #3715: test-only lifecycle hook; nil in production. Fired after each async last-used persist attempt (success or failure).
 	cliLoginLodgeLimiter            *sourceRateLimiter                       // Issue #3721: per-source rate limit on cli-login lodge
@@ -1525,6 +1524,10 @@ func (s *Server) teardown(ctx context.Context, errs *closeErrors) {
 	if s.shutdownCancel != nil {
 		s.shutdownCancel()
 	}
+	// No grant trigger run-end goroutine is counted from here on, also on a Server
+	// built without New() (see trackGrantRunEnd); the "grant run bindings" stage
+	// below waits for the ones already counted.
+	s.closeGrantRunEnd()
 
 	s.stopExpirySweeps(ctx, errs)
 
@@ -1547,8 +1550,10 @@ func (s *Server) teardown(ctx context.Context, errs *closeErrors) {
 		// Issue #4574: detached API-key index scans read the same store.
 		s.apiKeyIndexWG.Wait()
 	}))
-	// Grant trigger run-end goroutines stop on the shutdown context cancelled above;
-	// this waits only for a run-binding write already under way.
+	// Grant trigger run-end goroutines stop on the shutdown context cancelled above
+	// and check it again before they write; this waits only for a run-binding write
+	// that passed that check before shutdown began. The gate closed above orders
+	// every grantRunEndWG.Add before this Wait.
 	errs.enter("grant run bindings")
 	errs.record(waitGroupOrTimeout(ctx, "grant run bindings", s.grantRunEndWG.Wait))
 	// Background config-delivery fan-outs stop on the shutdown context cancelled
@@ -1887,11 +1892,14 @@ func (s *Server) SetWorkflowHandler(h *WorkflowHandler) {
 	// Epic #6900: every manual run start passes the one start check, and every step of
 	// a running run checks that its origin is still live (the check's liveness part).
 	h.SetRunStartCheck(s.authorizeRunStart)
+	h.SetWorkflowListCheck(s.originMayListWorkflowsIn)
 	if h.engine != nil {
 		h.engine.SetRunOriginCheck(s.RunOriginLive)
 	}
 	// Epic #6900: script-run-<id> is derived from the script library whenever it runs.
 	h.scriptRuns = s
+	// Epic #6900: a run now of a library script may carry the person's run signature.
+	h.runSignatures = s
 	// ADR-036 Amendment 3: the trigger manager checks and audits every set-up.
 	s.installTriggerSetup(h)
 	workflowRouter := s.apiRouter.PathPrefix("/workflows").Subrouter()
@@ -1917,18 +1925,6 @@ func (s *Server) SetWorkflowHandler(h *WorkflowHandler) {
 	s.logger.Info("Workflow and trigger API routes registered")
 }
 
-// GetRouter returns the HTTP router for testing purposes.
-func (s *Server) GetRouter() http.Handler {
-	return s.router
-}
-
-// GetSecretStore returns the central secrets provider so callers outside the api
-// package (e.g. server.initializeWorkflowHandler) can thread it into subsystems
-// that require secret access (Issue #2374).
-func (s *Server) GetSecretStore() secretsif.SecretStore {
-	return s.secretStore
-}
-
 // SetApprovalHook replaces the registration approval hook (Issue #422).
 // Called during server startup when a workflow engine is available.
 func (s *Server) SetApprovalHook(hook RegistrationApprovalHook) {
@@ -1939,15 +1935,16 @@ func (s *Server) SetApprovalHook(hook RegistrationApprovalHook) {
 	}
 }
 
-// SetScriptModule wires the script module components so the script API handlers
-// return real execution data (Issue #708). Call this after New() returns but
-// before Start() is called.
-func (s *Server) SetScriptModule(tracker script.ExecutionTracker, auditLogger *script.AuditLogger, monitor *script.ExecutionMonitor) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.scriptTracker = tracker
-	s.scriptAuditLogger = auditLogger
-	s.scriptMonitor = monitor
+// GetRouter returns the HTTP router for testing purposes.
+func (s *Server) GetRouter() http.Handler {
+	return s.router
+}
+
+// GetSecretStore returns the central secrets provider so callers outside the api
+// package (e.g. server.initializeWorkflowHandler) can thread it into subsystems
+// that require secret access (Issue #2374).
+func (s *Server) GetSecretStore() secretsif.SecretStore {
+	return s.secretStore
 }
 
 // SetScriptRepository wires the git-backed script library so that

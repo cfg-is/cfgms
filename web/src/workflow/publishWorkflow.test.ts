@@ -74,7 +74,92 @@ describe('publishWorkflow', () => {
       type: 'public-key',
       response: { authenticatorData: 'AQID', clientDataJSON: 'AQID', signature: 'AQID', userHandle: 'CQ' },
     })
-    expect(pub).toEqual({ signer_account_id: 'acct-7', signed_at: '2030-01-02T03:04:05Z', content_hash: 'h1' })
+    expect(pub).toEqual({ signer_account_id: 'acct-7', signed_at: '2030-01-02T03:04:05Z', content_hash: 'h1', workflow_bindings: [] })
+  })
+
+  it('returns the called workflow versions the publication binds when finish reports the ones begin named', async () => {
+    const bound = [{ name: 'child', version: '1.4.0', content_hash: 'c1' }, { name: 'other', version: '2.0.0', content_hash: 'c2' }]
+    beginResponse = () => jsonResp(200, { data: { ...BEGIN_OK.data, workflow_bindings: bound } })
+    finishResponse = () => jsonResp(200, { data: { ...FINISH_OK.data, workflow_bindings: bound } })
+    const shown: unknown[] = []
+    const pub = await publishWorkflow('deploy wf', '1.2.0', undefined, async (c) => {
+      shown.push(c)
+      return true
+    })
+    expect(shown).toEqual([bound])
+    expect(pub.workflow_bindings).toEqual(bound)
+  })
+
+  it('shows the called workflow versions before the passkey prompt opens', async () => {
+    const bound = [{ name: 'child', version: '1.4.0', content_hash: 'c1' }]
+    beginResponse = () => jsonResp(200, { data: { ...BEGIN_OK.data, workflow_bindings: bound } })
+    finishResponse = () => jsonResp(200, { data: { ...FINISH_OK.data, workflow_bindings: bound } })
+    const order: string[] = []
+    credentialsGet.mockImplementation(async () => {
+      order.push('prompt')
+      return fakeCredential()
+    })
+    await publishWorkflow('deploy wf', '1.2.0', undefined, async () => {
+      order.push('confirm')
+      return true
+    })
+    expect(order).toEqual(['confirm', 'prompt'])
+  })
+
+  it('never prompts or finishes when the publisher stops at the called workflow versions', async () => {
+    beginResponse = () => jsonResp(200, {
+      data: { ...BEGIN_OK.data, workflow_bindings: [{ name: 'child', version: '1.4.0', content_hash: 'c1' }] },
+    })
+    await expect(publishWorkflow('deploy wf', '1.2.0', undefined, async () => false)).rejects.toBeInstanceOf(SignCancelledError)
+    expect(credentialsGet).not.toHaveBeenCalled()
+    expect(calls.map((c) => c.path)).toEqual([BEGIN_PATH])
+  })
+
+  it('never prompts for a calling version when nothing can show its called workflow versions', async () => {
+    beginResponse = () => jsonResp(200, {
+      data: { ...BEGIN_OK.data, workflow_bindings: [{ name: 'child', version: '1.4.0', content_hash: 'c1' }] },
+    })
+    await expect(publishWorkflow('deploy wf', '1.2.0')).rejects.toBeInstanceOf(SignCancelledError)
+    expect(credentialsGet).not.toHaveBeenCalled()
+    expect(calls.map((c) => c.path)).toEqual([BEGIN_PATH])
+  })
+
+  it('asks no confirmation for a version that calls no workflow', async () => {
+    const confirm = vi.fn(async () => true)
+    await publishWorkflow('deploy wf', '1.2.0', undefined, confirm)
+    expect(confirm).not.toHaveBeenCalled()
+    expect(credentialsGet).toHaveBeenCalledTimes(1)
+  })
+
+  it('rejects a finish that reports other called workflow versions than begin named', async () => {
+    beginResponse = () => jsonResp(200, {
+      data: { ...BEGIN_OK.data, workflow_bindings: [{ name: 'child', version: '1.4.0', content_hash: 'c1' }] },
+    })
+    finishResponse = () => jsonResp(200, {
+      data: { ...FINISH_OK.data, workflow_bindings: [{ name: 'child', version: '2.0.0', content_hash: 'c9' }] },
+    })
+    await expect(publishWorkflow('deploy wf', '1.2.0', undefined, async () => true)).rejects.toBeInstanceOf(ContentMismatchError)
+  })
+
+  it.each([
+    ['another bindings_hash than begin named', { bindings_hash: 'b9' }],
+    ['no bindings_hash where begin named one', {}],
+  ])('rejects a finish whose binding carries %s', async (_label, finishHash) => {
+    beginResponse = () => jsonResp(200, {
+      data: { ...BEGIN_OK.data, workflow_bindings: [{ name: 'child', version: '1.4.0', content_hash: 'c1', bindings_hash: 'b1' }] },
+    })
+    finishResponse = () => jsonResp(200, {
+      data: { ...FINISH_OK.data, workflow_bindings: [{ name: 'child', version: '1.4.0', content_hash: 'c1', ...finishHash }] },
+    })
+    await expect(publishWorkflow('deploy wf', '1.2.0', undefined, async () => true)).rejects.toBeInstanceOf(ContentMismatchError)
+  })
+
+  it('keeps the bindings_hash begin and finish both name', async () => {
+    const bound = [{ name: 'child', version: '1.4.0', content_hash: 'c1', bindings_hash: 'b1' }, { name: 'leaf', version: '1.0.0', content_hash: 'c2' }]
+    beginResponse = () => jsonResp(200, { data: { ...BEGIN_OK.data, workflow_bindings: bound } })
+    finishResponse = () => jsonResp(200, { data: { ...FINISH_OK.data, workflow_bindings: bound } })
+    const pub = await publishWorkflow('deploy wf', '1.2.0', undefined, async () => true)
+    expect(pub.workflow_bindings).toEqual(bound)
   })
 
   it('sends no finish request when the passkey prompt is cancelled', async () => {
@@ -136,7 +221,21 @@ describe('publicationFrom', () => {
         content_hash: 'h', signer_account_id: 'a', signed_at: '2030-01-01T00:00:00Z',
         signature: 'secret', nonce: 'n',
       }),
-    ).toEqual({ content_hash: 'h', signer_account_id: 'a', signed_at: '2030-01-01T00:00:00Z' })
+    ).toEqual({ content_hash: 'h', signer_account_id: 'a', signed_at: '2030-01-01T00:00:00Z', workflow_bindings: [] })
+  })
+
+  it('reads the called workflow versions and drops entries that name no workflow or version', () => {
+    expect(
+      publicationFrom({
+        content_hash: 'h', signer_account_id: 'a', signed_at: '2030-01-01T00:00:00Z',
+        workflow_bindings: [
+          { name: 'child', version: '1.0.0', content_hash: 'c' },
+          { name: 'no-version' },
+          'junk',
+          null,
+        ],
+      })?.workflow_bindings,
+    ).toEqual([{ name: 'child', version: '1.0.0', content_hash: 'c' }])
   })
 
   it.each([undefined, null, 'x', 7, {}, { signer_account_id: 'a' }, { signed_at: 't' }])(

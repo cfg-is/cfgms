@@ -99,6 +99,13 @@ leaf is stored.
   persisted before it is applied in memory.
 - **`retire_old`** is unchanged: it replaces the whole set with the pushed
   certificate.
+- **Commands during a push**: a command whose signature check fails while a push is
+  being applied waits for the push to end and is then checked once more against the
+  updated set. One command waits at most 10 seconds, and at most 8 commands wait at
+  the same time; a command over either limit is refused (at the time limit, only if
+  no push has changed the set since its first check). A push counts only after it
+  has authenticated, and with no push in progress a badly signed command is refused
+  at once.
 
 ### Rotation State Machine
 
@@ -165,7 +172,7 @@ USAGE:
 FLAGS:
   --overlap-days int   Days the old signing certificate remains valid after rotation
                        (default: 30)
-  --url string         Controller API URL (required, or set CFGMS_API_URL)
+  --url string         Controller API URL (env: CFGMS_API_URL)
   --bundle string      Path to admin bundle file for mTLS auth (env: CFGMS_ADMIN_BUNDLE)
   --tls-insecure       Skip TLS verification (dev only)
 ```
@@ -191,16 +198,19 @@ Stewards notified: 12
 
 ```bash
 # Rotate with default 30-day overlap (recommended for most fleets)
-cfg controller signing-cert rotate --url https://controller.example.com
+cfg controller signing-cert rotate
 
 # Rotate with a 14-day overlap window
-cfg controller signing-cert rotate --url https://controller.example.com --overlap-days 14
+cfg controller signing-cert rotate --overlap-days 14
 
 # Expire the old certificate immediately (test environments only — breaks offline stewards)
-cfg controller signing-cert rotate --url https://controller.example.com --overlap-days 0
+cfg controller signing-cert rotate --overlap-days 0
 
 # With explicit admin bundle (mTLS auth)
 cfg controller signing-cert rotate --bundle /etc/cfgms/admin.bundle.yaml
+
+# Optional override: name the controller (authenticates with the admin bundle)
+cfg controller signing-cert rotate --url https://controller.example.com
 ```
 
 ## Operator Runbook
@@ -213,16 +223,14 @@ cfg controller signing-cert rotate --bundle /etc/cfgms/admin.bundle.yaml
 
 1. Determine the longest expected offline duration for any steward in the fleet.
 2. Set `--overlap-days` to at least that value (see [Choosing overlap-days](#choosing---overlap-days)).
-3. Verify all stewards are currently connected (`cfg controller steward list`).
+3. Verify all stewards are currently connected (`cfg steward list`).
 4. Confirm no other rotation is in progress (second rotate call returns HTTP 409).
 
 **Procedure:**
 
 ```bash
 # 1. Trigger rotation
-cfg controller signing-cert rotate \
-  --url https://controller.example.com \
-  --overlap-days 30
+cfg controller signing-cert rotate --overlap-days 30
 
 # 2. Verify output shows distinct old/new serials and the expected steward count
 #    Old serial:        <old>
@@ -231,7 +239,7 @@ cfg controller signing-cert rotate \
 #    Stewards notified: <N>
 
 # 3. Monitor steward connectivity — all online stewards should remain connected
-cfg controller status --url https://controller.example.com
+cfg controller status
 
 # 4. After overlap_days have passed, the old cert serial is automatically
 #    deactivated by the controller. No manual step required.

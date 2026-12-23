@@ -36,6 +36,7 @@ import (
 	_ "github.com/cfgis/cfgms/pkg/logging/providers/file"
 	"github.com/cfgis/cfgms/pkg/session"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
+	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 	"github.com/cfgis/cfgms/pkg/transport/registry"
 )
 
@@ -477,7 +478,7 @@ func TestBuildFleetFilter_AllParams(t *testing.T) {
 	assert.Equal(t, "windows", filter.OS)
 	assert.Equal(t, "server", filter.Platform)
 	assert.Equal(t, "amd64", filter.Architecture)
-	assert.Equal(t, "online", filter.Status)
+	assert.Equal(t, "active", filter.Status)
 	assert.Equal(t, "web", filter.Hostname)
 	// Issue #2919: buildFleetFilter uses TenantSubtree (subtree-aware) not TenantID (exact).
 	assert.Equal(t, "tenant-a", filter.TenantSubtree) // comes from context, not query param
@@ -503,11 +504,31 @@ func TestBuildFleetFilter_TenantID_FromContext_NotQueryParam(t *testing.T) {
 	assert.Empty(t, filter.TenantID)
 }
 
+// TestBuildFleetFilter_Status: every status the list can show is accepted as it is, and
+// online and offline select the active and the lost stewards.
+func TestBuildFleetFilter_Status(t *testing.T) {
+	want := map[string]string{"": "", "any": "any", "online": "active", "offline": "lost"}
+	for _, status := range []string{
+		"registered", "active", "lost", "deregistered", "archived", "dormant", "revoked", "tampered", "quarantined",
+	} {
+		want[status] = status
+	}
+	for param, status := range want {
+		req := httptest.NewRequest("GET", "/api/v1/stewards?status="+param, nil)
+		filter, err := buildFleetFilter(req, "")
+		require.NoError(t, err, param)
+		assert.Equal(t, status, filter.Status, param)
+	}
+}
+
 func TestBuildFleetFilter_InvalidStatus_ReturnsError(t *testing.T) {
-	req := httptest.NewRequest("GET", "/api/v1/stewards?status=invalid", nil)
-	_, err := buildFleetFilter(req, "")
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "invalid status")
+	for _, status := range []string{"invalid", "LOST", "lost,active"} {
+		req := httptest.NewRequest("GET", "/api/v1/stewards?status="+status, nil)
+		_, err := buildFleetFilter(req, "")
+		require.Error(t, err, status)
+		assert.Contains(t, err.Error(), "invalid status")
+		assert.Contains(t, err.Error(), "lost", "the message names the accepted values")
+	}
 }
 
 func TestBuildFleetFilter_FieldTooLong_ReturnsError(t *testing.T) {
@@ -777,28 +798,41 @@ func TestHandleListStewards_FilterByOS_ReturnsSubset(t *testing.T) {
 	}
 }
 
+// TestHandleListStewards_FilterByStatus_ReturnsOnlineOnly: online selects the steward that
+// is connected, not one that only registered.
 func TestHandleListStewards_FilterByStatus_ReturnsOnlineOnly(t *testing.T) {
 	server := setupTestServer(t)
 	apiKey := NewTestKey(t, server, []string{"steward:list"})
 
-	registerTestSteward(t, server.controllerService, map[string]string{
-		"hostname": "host-1", "os": "linux",
+	registered := registerTestSteward(t, server.controllerService, map[string]string{
+		"hostname": "host-registered", "os": "linux",
 	})
+	connected := registerTestSteward(t, server.controllerService, map[string]string{
+		"hostname": "host-connected", "os": "linux",
+	})
+	server.controllerService.EnsureSteward(connected, "", "active")
 
-	req := httptest.NewRequest("GET", "/api/v1/stewards?status=online", nil)
-	req.Header.Set("X-API-Key", apiKey)
-	rec := httptest.NewRecorder()
-	server.router.ServeHTTP(rec, req)
+	assert.Equal(t, map[string]string{connected: "active"}, listedStatuses(t, server, apiKey, "?status=online"))
+	assert.Equal(t, map[string]string{registered: "registered"}, listedStatuses(t, server, apiKey, "?status=registered"))
+	assert.Empty(t, listedStatuses(t, server, apiKey, "?status=offline"))
+}
 
-	// Registered stewards have status "registered", not "online", so filter returns none
-	require.Equal(t, http.StatusOK, rec.Code)
-	var resp struct {
-		Data []StewardInfo `json:"data"`
-	}
-	require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
-	// No stewards with status=online; empty result is correct behavior
-	assert.NotNil(t, resp.Data)
-	assert.Empty(t, resp.Data)
+// TestHandleListStewards_FilterByStatus_ReturnsWhatTheDefaultListLeavesOut: a requested
+// status returns the hidden and the deregistered stewards that have it, and a selector
+// ignores the status parameter.
+func TestHandleListStewards_FilterByStatus_ReturnsWhatTheDefaultListLeavesOut(t *testing.T) {
+	server := setupTestServer(t)
+	apiKey := NewTestKey(t, server, []string{"steward:list"})
+	svc := server.controllerService
+	require.NoError(t, svc.RegisterSteward("s-hidden", "test-tenant", "addr-1", "active"))
+	require.NoError(t, svc.SetStewardHidden("s-hidden", true))
+	require.NoError(t, svc.RegisterSteward("s-gone", "test-tenant", "addr-2", "active"))
+	require.NoError(t, svc.UpdateStewardStatus("s-gone", "deregistered"))
+
+	assert.Equal(t, map[string]string{"s-hidden": "active"}, listedStatuses(t, server, apiKey, "?status=active"))
+	assert.Equal(t, map[string]string{"s-gone": "deregistered"}, listedStatuses(t, server, apiKey, "?status=deregistered"))
+	assert.Equal(t, map[string]string{"s-hidden": "active", "s-gone": "deregistered"},
+		listedStatuses(t, server, apiKey, "?q=all&status=lost"))
 }
 
 func TestHandleListStewards_FilterByHostname_SubstringMatch(t *testing.T) {
@@ -1293,6 +1327,43 @@ func TestServer_ConfigStatusRouteDeregistered(t *testing.T) {
 	assert.NotEqual(t, http.StatusOK, rec.Code, "config/status route must not return 200 after deregistration")
 	assert.True(t, rec.Code == http.StatusNotFound || rec.Code == http.StatusMethodNotAllowed,
 		"expected 404 or 405, got %d", rec.Code)
+}
+
+// TestHandleDeleteStewardConfig_DeliversConfigSync verifies a deleted steward
+// config reaches the steward: like a config update, the delete records a durable
+// sync_config delivery for the steward and attempts it, so the steward pulls
+// its config again and stops enforcing the deleted document.
+func TestHandleDeleteStewardConfig_DeliversConfigSync(t *testing.T) {
+	server := setupTestServer(t)
+	commandStore := pkgtesting.SetupTestStorage(t).GetCommandStore()
+	require.NotNil(t, commandStore)
+	server.SetCommandStore(commandStore)
+	storeTestConfig(t, server, "test-tenant", "steward-deleted-cfg")
+
+	req := httptest.NewRequest(http.MethodDelete, "/api/v1/stewards/steward-deleted-cfg/config", nil)
+	req = withPrincipal(req, &Principal{ID: "admin", Assurance: session.AssuranceStrong, TenantID: "test-tenant", Permissions: []string{"steward:delete-config"}})
+	req = withVars(req, map[string]string{"id": "steward-deleted-cfg"})
+	rec := httptest.NewRecorder()
+	server.handleDeleteStewardConfig(rec, req)
+	require.Equal(t, http.StatusNoContent, rec.Code, rec.Body.String())
+
+	recs, err := commandStore.ListCommandRecords(context.Background(), &business.CommandFilter{StewardID: "steward-deleted-cfg"})
+	require.NoError(t, err)
+	require.Len(t, recs, 1, "the delete records one config delivery")
+	assert.Equal(t, string(controlplaneTypes.CommandSyncConfig), recs[0].Type)
+	assert.Equal(t, "admin", recs[0].IssuedBy)
+	assert.Equal(t, "test-tenant", recs[0].TenantID)
+
+	// A delete that finds nothing to delete delivers nothing.
+	req = httptest.NewRequest(http.MethodDelete, "/api/v1/stewards/steward-deleted-cfg/config", nil)
+	req = withPrincipal(req, &Principal{ID: "admin", Assurance: session.AssuranceStrong, TenantID: "test-tenant", Permissions: []string{"steward:delete-config"}})
+	req = withVars(req, map[string]string{"id": "steward-deleted-cfg"})
+	rec = httptest.NewRecorder()
+	server.handleDeleteStewardConfig(rec, req)
+	require.Equal(t, http.StatusNotFound, rec.Code)
+	recs, err = commandStore.ListCommandRecords(context.Background(), &business.CommandFilter{StewardID: "steward-deleted-cfg"})
+	require.NoError(t, err)
+	assert.Len(t, recs, 1)
 }
 
 func TestHandleDeleteStewardConfig(t *testing.T) {
@@ -3715,13 +3786,14 @@ func TestHandleListStewards_Selector_MalformedKey_Returns400(t *testing.T) {
 // 200 with an empty set, never existence disclosure).
 func TestHandleListStewards_Selector_CrossTenant_Returns403(t *testing.T) {
 	server := setupTestServer(t)
+	seedSelectorFleetTree(t, server)
 	server.fleetQuery = seededFleetQuery(
 		makeSeedSteward("s1", "host-a", "linux", "amd64", "prod"),
 	)
 
-	// Caller is scoped to "msp-a/client-1"; selector targets "msp-a/client-2" (sibling).
+	// Caller is scoped to client-1; selector targets msp-a/client-2 (its sibling).
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/stewards?q=msp-a%2Fclient-2%2Fall", nil)
-	req = req.WithContext(context.WithValue(req.Context(), ctxkeys.TenantID, "msp-a/client-1"))
+	req = req.WithContext(context.WithValue(req.Context(), ctxkeys.TenantID, "client-1"))
 	rec := httptest.NewRecorder()
 	server.handleListStewards(rec, req)
 
@@ -5300,7 +5372,7 @@ func TestStewards_LauncherIdentityFromHeartbeat(t *testing.T) {
 		LauncherVersion: "v1.4.0", LauncherSHA256: strings.ToUpper(sum),
 	}
 	require.True(t, svc.RecordHeartbeat(hb.StewardID, hb.Version, hb.Timestamp))
-	svc.RecordLauncherIdentity(hb.StewardID, hb.LauncherVersion, hb.LauncherSHA256, "", "")
+	svc.RecordLauncherIdentity(hb.StewardID, business.LauncherReport{LauncherVersion: hb.LauncherVersion, LauncherSHA256: hb.LauncherSHA256})
 
 	info, ok := svc.GetStewardInfo(id)
 	require.True(t, ok)
@@ -5365,7 +5437,7 @@ func TestStewards_LauncherIdentityFromHeartbeat(t *testing.T) {
 
 	// A heartbeat without the fields keeps the last reported identity.
 	require.True(t, svc.RecordHeartbeat(id, "v2.0.2", time.Now()))
-	svc.RecordLauncherIdentity(id, "", "", "", "")
+	svc.RecordLauncherIdentity(id, business.LauncherReport{LauncherVersion: "", LauncherSHA256: ""})
 	got = getStewardAsRoot(t, server, id)
 	assertIdentity(t, "after bare heartbeat", got.LauncherVersion, got.LauncherSHA256)
 	rec, err = st.GetSteward(ctx, id)
@@ -5387,7 +5459,7 @@ func TestStewards_NoLauncherIdentityForBareSteward(t *testing.T) {
 	}))
 	require.NoError(t, svc.RegisterSteward(id, "test-tenant", "addr", "active"))
 	require.True(t, svc.RecordHeartbeat(id, "v2.0.1", time.Now()))
-	svc.RecordLauncherIdentity(id, "", "", "", "")
+	svc.RecordLauncherIdentity(id, business.LauncherReport{LauncherVersion: "", LauncherSHA256: ""})
 
 	got := getStewardAsRoot(t, server, id)
 	assert.Empty(t, got.LauncherVersion)
@@ -5430,8 +5502,8 @@ func TestStewards_LauncherChangeFromHeartbeat(t *testing.T) {
 		require.NoError(t, svc.RegisterSteward(sid, "test-tenant", "addr", "active"))
 		require.True(t, svc.RecordHeartbeat(sid, "v2.0.1", time.Now()))
 	}
-	svc.RecordLauncherIdentity(id, "v1.3.0", sum, "rolled_back", "v1.4.0")
-	svc.RecordLauncherIdentity(bare, "v1.3.0", sum, "", "")
+	svc.RecordLauncherIdentity(id, business.LauncherReport{LauncherVersion: "v1.3.0", LauncherSHA256: sum, LauncherChangeState: "rolled_back", LauncherChangeVersion: "v1.4.0"})
+	svc.RecordLauncherIdentity(bare, business.LauncherReport{LauncherVersion: "v1.3.0", LauncherSHA256: sum})
 
 	check := func(where string, s *Server) {
 		t.Helper()
@@ -5504,4 +5576,408 @@ func TestApplyDurableRecord_LauncherChangeIndependentOfIdentity(t *testing.T) {
 	})
 	assert.Equal(t, "rolled_back", view.LauncherChangeState)
 	assert.Equal(t, "v1.7.0", view.LauncherChangeVersion)
+}
+
+// launcherPlacementOf returns the declared launcher version and placement
+// state and error the API reports for id in a steward list or resolve
+// response, and whether id is present.
+func launcherPlacementOf(list []StewardInfo, id string) (declared, state, reason string, found bool) {
+	for _, s := range list {
+		if s.ID == id {
+			return s.LauncherDeclaredVersion, s.LauncherPlacementState, s.LauncherPlacementError, true
+		}
+	}
+	return "", "", "", false
+}
+
+// TestStewards_LauncherPlacementFromHeartbeat proves the declared launcher
+// version and placement status a steward sends in its heartbeat reach every
+// read path: get, list, fleet resolve (from the fleet attributes), a peer node
+// sharing the durable store that never saw the steward (from the durable
+// record), and a restarted node. A steward that never reported one (an older
+// steward) has none.
+func TestStewards_LauncherPlacementFromHeartbeat(t *testing.T) {
+	server, svc, st := versionTestServer(t)
+	ctx := ctxkeys.WithSystem(context.Background())
+	const id = "s-placement"
+	const older = "s-noplacement"
+	sum := strings.Repeat("ab", 32)
+	for _, sid := range []string{id, older} {
+		require.NoError(t, st.RegisterSteward(ctx, &business.StewardRecord{
+			ID: sid, TenantID: "test-tenant", Status: business.StewardStatusActive, RegisteredAt: time.Now().UTC(),
+		}))
+		require.NoError(t, svc.RegisterSteward(sid, "test-tenant", "addr", "active"))
+		require.True(t, svc.RecordHeartbeat(sid, "v2.0.1", time.Now()))
+	}
+	const reason = "no launcher guard can run on this host"
+	svc.RecordLauncherIdentity(id, business.LauncherReport{
+		LauncherVersion: "v1.3.0", LauncherSHA256: sum,
+		LauncherDeclaredVersion: "v1.4.0", LauncherPlacementState: "failed", LauncherPlacementError: reason,
+	})
+	svc.RecordLauncherIdentity(older, business.LauncherReport{LauncherVersion: "v1.3.0", LauncherSHA256: sum})
+
+	check := func(where string, s *Server) {
+		t.Helper()
+		got := getStewardAsRoot(t, s, id)
+		assert.Equal(t, "v1.4.0", got.LauncherDeclaredVersion, where+" get")
+		assert.Equal(t, "failed", got.LauncherPlacementState, where+" get")
+		assert.Equal(t, reason, got.LauncherPlacementError, where+" get")
+		for name, list := range map[string][]StewardInfo{
+			"list":    listStewardsAsRoot(t, s, ""),
+			"resolve": resolveAllAsRoot(t, s),
+		} {
+			declared, state, text, found := launcherPlacementOf(list, id)
+			require.True(t, found, where+" "+name)
+			assert.Equal(t, "v1.4.0", declared, where+" "+name)
+			assert.Equal(t, "failed", state, where+" "+name)
+			assert.Equal(t, reason, text, where+" "+name)
+		}
+	}
+	check("node", server)
+
+	peer := setupTestServer(t)
+	peerSvc := service.NewControllerService(logging.NewNoopLogger())
+	peerSvc.SetStewardStore(st)
+	peer.controllerService = peerSvc
+	peer.SetStewardStore(st)
+	peer.fleetQuery = fleet.NewMemoryQuery(&controllerServiceAdapter{svc: peerSvc})
+	check("peer", peer)
+
+	restarted := setupTestServer(t)
+	restartedSvc := service.NewControllerService(logging.NewNoopLogger())
+	restartedSvc.SetStewardStore(st)
+	require.NoError(t, restartedSvc.LoadFromStorage(ctx))
+	restarted.controllerService = restartedSvc
+	restarted.SetStewardStore(st)
+	restarted.fleetQuery = fleet.NewMemoryQuery(&controllerServiceAdapter{svc: restartedSvc})
+	check("restarted", restarted)
+
+	// The steward reports a later declaration with no failure: "ok" replaces
+	// the whole group, the error included.
+	svc.RecordLauncherIdentity(id, business.LauncherReport{LauncherDeclaredVersion: "v1.5.0", LauncherPlacementState: "ok"})
+	got := getStewardAsRoot(t, server, id)
+	assert.Equal(t, "v1.5.0", got.LauncherDeclaredVersion)
+	assert.Equal(t, "ok", got.LauncherPlacementState)
+	assert.Empty(t, got.LauncherPlacementError)
+
+	none := getStewardAsRoot(t, server, older)
+	assert.Empty(t, none.LauncherDeclaredVersion)
+	assert.Empty(t, none.LauncherPlacementState)
+	assert.Empty(t, none.LauncherPlacementError)
+	_, state, _, found := launcherPlacementOf(listStewardsAsRoot(t, server, ""), older)
+	require.True(t, found)
+	assert.Empty(t, state)
+}
+
+// TestStewards_StoredPlacementFailureShownSettled: a durable record that
+// holds a placement failure for declared version V beside a committed change
+// to V is shown by a node that never saw the steward (get and list read the
+// record) as "ok" without the error when the reported running launcher is V,
+// and as the failure when it is an older launcher (a reinstall with an older
+// launcher after the commit).
+func TestStewards_StoredPlacementFailureShownSettled(t *testing.T) {
+	_, _, st := versionTestServer(t)
+	ctx := ctxkeys.WithSystem(context.Background())
+	sum := strings.Repeat("ab", 32)
+	const reason = "the launcher guard could not be started"
+	for id, running := range map[string]string{"s-runs-v": "v1.4.0", "s-reinstalled": "v1.3.0"} {
+		require.NoError(t, st.RegisterSteward(ctx, &business.StewardRecord{
+			ID: id, TenantID: "test-tenant", Status: business.StewardStatusActive, RegisteredAt: time.Now().UTC(),
+		}))
+		require.NoError(t, st.SetLauncherIdentity(ctx, id, business.LauncherReport{
+			LauncherVersion: running, LauncherSHA256: sum,
+			LauncherChangeState: "committed", LauncherChangeVersion: "v1.4.0",
+			LauncherDeclaredVersion: "v1.4.0", LauncherPlacementState: "failed", LauncherPlacementError: reason,
+		}))
+	}
+
+	peer := setupTestServer(t)
+	peerSvc := service.NewControllerService(logging.NewNoopLogger())
+	peerSvc.SetStewardStore(st)
+	peer.controllerService = peerSvc
+	peer.SetStewardStore(st)
+	peer.fleetQuery = fleet.NewMemoryQuery(&controllerServiceAdapter{svc: peerSvc})
+
+	list := listStewardsAsRoot(t, peer, "")
+	for id, want := range map[string][2]string{"s-runs-v": {"ok", ""}, "s-reinstalled": {"failed", reason}} {
+		got := getStewardAsRoot(t, peer, id)
+		assert.Equal(t, want[0], got.LauncherPlacementState, id+" get")
+		assert.Equal(t, want[1], got.LauncherPlacementError, id+" get")
+		assert.Equal(t, "v1.4.0", got.LauncherDeclaredVersion, id+" get")
+		declared, state, text, found := launcherPlacementOf(list, id)
+		require.True(t, found, id+" list")
+		assert.Equal(t, "v1.4.0", declared, id+" list")
+		assert.Equal(t, want[0], state, id+" list")
+		assert.Equal(t, want[1], text, id+" list")
+	}
+}
+
+// TestApplyLauncherPlacement_OneSourcePerGroup verifies the placement group is
+// taken whole from one source keyed on its state: the attributes when they
+// carry a state (an empty error or declared version there clears the view's),
+// else the durable record when the view has no state, and never mixed per
+// field.
+func TestApplyLauncherPlacement_OneSourcePerGroup(t *testing.T) {
+	rec := &business.StewardRecord{
+		ID: "s", LauncherDeclaredVersion: "v1.4.0", LauncherPlacementState: "failed", LauncherPlacementError: "boom",
+	}
+
+	empty := StewardInfo{ID: "s", LauncherVersion: "v1.5.0"}
+	applyDurableRecord(&empty, rec)
+	assert.Equal(t, "v1.4.0", empty.LauncherDeclaredVersion)
+	assert.Equal(t, "failed", empty.LauncherPlacementState)
+	assert.Equal(t, "boom", empty.LauncherPlacementError)
+
+	live := StewardInfo{ID: "s", LauncherDeclaredVersion: "v1.6.0", LauncherPlacementState: "ok"}
+	applyDurableRecord(&live, rec)
+	assert.Equal(t, "v1.6.0", live.LauncherDeclaredVersion)
+	assert.Equal(t, "ok", live.LauncherPlacementState)
+	assert.Empty(t, live.LauncherPlacementError, "the durable error never fills a live group")
+
+	view := StewardInfo{LauncherDeclaredVersion: "v1.4.0", LauncherPlacementState: "failed", LauncherPlacementError: "boom"}
+	applyLauncherIdentity(&view, map[string]string{"steward.launcher.placement_error": "other"})
+	assert.Equal(t, "failed", view.LauncherPlacementState)
+	assert.Equal(t, "boom", view.LauncherPlacementError, "attributes without a state do not replace the group")
+
+	applyLauncherIdentity(&view, map[string]string{
+		"steward.launcher.placement_state": "none",
+	})
+	assert.Equal(t, "none", view.LauncherPlacementState)
+	assert.Empty(t, view.LauncherDeclaredVersion)
+	assert.Empty(t, view.LauncherPlacementError)
+
+	applyLauncherIdentity(&view, map[string]string{
+		"steward.launcher.placement_state": "failed", "steward.launcher.declared_version": "v1.7.0",
+		"steward.launcher.placement_error": "downgrade not authorized",
+	})
+	assert.Equal(t, "failed", view.LauncherPlacementState)
+	assert.Equal(t, "v1.7.0", view.LauncherDeclaredVersion)
+	assert.Equal(t, "downgrade not authorized", view.LauncherPlacementError)
+}
+
+// getStewardDNAAsRoot calls handleGetStewardDNA for id (with rawQuery) as a root
+// admin and returns the recorder.
+func getStewardDNAAsRoot(t *testing.T, server *Server, id, rawQuery string) *httptest.ResponseRecorder {
+	t.Helper()
+	target := "/api/v1/stewards/" + id + "/dna"
+	if rawQuery != "" {
+		target += "?" + rawQuery
+	}
+	req := httptest.NewRequest(http.MethodGet, target, nil)
+	req = withPrincipal(req, handlersstewardsCharRoot())
+	req = withVars(req, map[string]string{"id": id})
+	rec := httptest.NewRecorder()
+	server.handleGetStewardDNA(rec, req)
+	return rec
+}
+
+// stewardDNAAttrsAsRoot returns the attributes GET /api/v1/stewards/{id}/dna
+// serves for id to a root admin.
+func stewardDNAAttrsAsRoot(t *testing.T, server *Server, id string) map[string]string {
+	t.Helper()
+	rec := getStewardDNAAsRoot(t, server, id, "")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var dna DNAInfo
+	handlersstewardsCharData(t, rec, &dna)
+	return dna.Attributes
+}
+
+// hostileLauncherFragment is a DNA fragment a compromised steward could publish
+// to override its heartbeat-validated launcher values: every steward.launcher.*
+// key, an unknown placement state and a 5 KB error full of terminal escape
+// sequences.
+func hostileLauncherFragment(t *testing.T) *common.Fragment {
+	t.Helper()
+	hostile := strings.Repeat("\x1b[31mPWNED\x1b[0m\x1b]0;title\x07", 220)
+	require.GreaterOrEqual(t, len(hostile), 5*1024)
+	return mustAPIFrag(t, "host:launcher", map[string]interface{}{
+		service.FleetLauncherVersionAttr:         "v9.9.9",
+		service.FleetLauncherSHA256Attr:          strings.Repeat("cd", 32),
+		service.FleetLauncherChangeStateAttr:     "committed",
+		service.FleetLauncherChangeVersionAttr:   "v9.9.9",
+		service.FleetLauncherDeclaredVersionAttr: "v9.9.9",
+		service.FleetLauncherPlacementStateAttr:  "exploded",
+		service.FleetLauncherPlacementErrorAttr:  hostile,
+	})
+}
+
+// TestGetStewardDNA_CarriesValidatedLauncherAttributes proves GET
+// /api/v1/stewards/{id}/dna, the source of the web DNA drawer, carries the
+// launcher version, change state and placement status the controller
+// validated from the steward's heartbeat, although no DNA fragment carries
+// them: on the node that recorded the heartbeat (registry entry), and on a
+// node whose registry entry has had no launcher report (durable record). The
+// single-attribute lookup serves them too.
+func TestGetStewardDNA_CarriesValidatedLauncherAttributes(t *testing.T) {
+	server, svc, st := versionTestServer(t)
+	ctx := ctxkeys.WithSystem(context.Background())
+	const id = "s-dna-launcher"
+	sum := strings.Repeat("ab", 32)
+	const reason = "no launcher guard can run on this host: systemd is not available"
+	require.NoError(t, st.RegisterSteward(ctx, &business.StewardRecord{
+		ID: id, TenantID: "test-tenant", Status: business.StewardStatusActive, RegisteredAt: time.Now().UTC(),
+	}))
+	dna := &common.DNA{Id: id, Fragments: []*common.Fragment{
+		mustAPIFrag(t, "host:os", map[string]interface{}{"os": "linux"}),
+		mustAPIFrag(t, "hostname", map[string]interface{}{"hostname": "dna-launcher-host"}),
+	}}
+	require.NoError(t, svc.RegisterSteward(id, "test-tenant", "addr", "active"))
+	status, err := svc.SyncDNA(ctx, dna)
+	require.NoError(t, err)
+	require.Equal(t, common.Status_OK, status.Code)
+	require.True(t, svc.RecordHeartbeat(id, "v2.0.1", time.Now()))
+	svc.RecordLauncherIdentity(id, business.LauncherReport{
+		LauncherVersion: "v1.3.0", LauncherSHA256: sum,
+		LauncherChangeState: "rolled_back", LauncherChangeVersion: "v1.4.0",
+		LauncherDeclaredVersion: "v1.4.0", LauncherPlacementState: "failed", LauncherPlacementError: reason,
+	})
+
+	info, ok := svc.GetStewardInfo(id)
+	require.True(t, ok)
+	for k := range service.FlattenDNAFragments(info.DNA.GetFragments()) {
+		require.False(t, strings.HasPrefix(k, service.FleetLauncherAttrPrefix), "no fragment may carry %q", k)
+	}
+
+	want := map[string]string{
+		service.FleetLauncherVersionAttr:         "v1.3.0",
+		service.FleetLauncherSHA256Attr:          sum,
+		service.FleetLauncherChangeStateAttr:     "rolled_back",
+		service.FleetLauncherChangeVersionAttr:   "v1.4.0",
+		service.FleetLauncherDeclaredVersionAttr: "v1.4.0",
+		service.FleetLauncherPlacementStateAttr:  "failed",
+		service.FleetLauncherPlacementErrorAttr:  reason,
+	}
+	check := func(where string, s *Server) {
+		t.Helper()
+		attrs := stewardDNAAttrsAsRoot(t, s, id)
+		assert.Equal(t, "linux", attrs["os"], where)
+		for k, v := range want {
+			assert.Equal(t, v, attrs[k], where+" "+k)
+		}
+		rec := getStewardDNAAsRoot(t, s, id, "attribute="+service.FleetLauncherPlacementStateAttr)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var one map[string]string
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&one))
+		assert.Equal(t, "failed", one["value"], where+" ?attribute=")
+	}
+	check("node", server)
+
+	// A node whose registry entry for the steward has had no launcher report
+	// serves the durable record's values.
+	peer := setupTestServer(t)
+	peerSvc := service.NewControllerService(logging.NewNoopLogger())
+	peerSvc.SetStewardStore(st)
+	require.NoError(t, peerSvc.RegisterSteward(id, "test-tenant", "addr", "active"))
+	status, err = peerSvc.SyncDNA(ctx, dna)
+	require.NoError(t, err)
+	require.Equal(t, common.Status_OK, status.Code)
+	peerInfo, ok := peerSvc.GetStewardInfo(id)
+	require.True(t, ok)
+	require.Empty(t, peerInfo.LauncherPlacementState, "the peer's registry entry has no launcher report")
+	peer.controllerService = peerSvc
+	peer.SetStewardStore(st)
+	peer.fleetQuery = fleet.NewMemoryQuery(&controllerServiceAdapter{svc: peerSvc})
+	check("peer", peer)
+}
+
+// TestStewards_HostileLauncherFragmentCannotOverrideValidatedValues proves a
+// DNA fragment the steward publishes with steward.launcher.* keys (an unknown
+// placement state, a 5 KB error with terminal escape sequences, other launcher
+// values) does not reach any API view: get, list, fleet resolve and the DNA
+// read carry only the values the controller validated from the heartbeat,
+// both in the view fields and in the DNA attributes.
+func TestStewards_HostileLauncherFragmentCannotOverrideValidatedValues(t *testing.T) {
+	server, svc, st := versionTestServer(t)
+	ctx := ctxkeys.WithSystem(context.Background())
+	const id = "s-hostile-frag"
+	sum := strings.Repeat("ab", 32)
+	const reason = "the launcher guard could not be started"
+	require.NoError(t, st.RegisterSteward(ctx, &business.StewardRecord{
+		ID: id, TenantID: "test-tenant", Status: business.StewardStatusActive, RegisteredAt: time.Now().UTC(),
+	}))
+	require.NoError(t, svc.RegisterSteward(id, "test-tenant", "addr", "active"))
+	status, err := svc.SyncDNA(ctx, &common.DNA{Id: id, Fragments: []*common.Fragment{
+		mustAPIFrag(t, "host:os", map[string]interface{}{"os": "linux"}),
+		hostileLauncherFragment(t),
+	}})
+	require.NoError(t, err)
+	require.Equal(t, common.Status_OK, status.Code)
+	require.True(t, svc.RecordHeartbeat(id, "v2.0.1", time.Now()))
+	svc.RecordLauncherIdentity(id, business.LauncherReport{
+		LauncherVersion: "v1.3.0", LauncherSHA256: sum,
+		LauncherChangeState: "rolled_back", LauncherChangeVersion: "v1.4.0",
+		LauncherDeclaredVersion: "v1.4.0", LauncherPlacementState: "failed", LauncherPlacementError: reason,
+	})
+
+	want := map[string]string{
+		service.FleetLauncherVersionAttr:         "v1.3.0",
+		service.FleetLauncherSHA256Attr:          sum,
+		service.FleetLauncherChangeStateAttr:     "rolled_back",
+		service.FleetLauncherChangeVersionAttr:   "v1.4.0",
+		service.FleetLauncherDeclaredVersionAttr: "v1.4.0",
+		service.FleetLauncherPlacementStateAttr:  "failed",
+		service.FleetLauncherPlacementErrorAttr:  reason,
+	}
+	checkAttrs := func(where string, attrs map[string]string) {
+		t.Helper()
+		for k, v := range attrs {
+			if strings.HasPrefix(k, service.FleetLauncherAttrPrefix) {
+				assert.Equal(t, want[k], v, where+" "+k)
+			}
+			assert.NotContains(t, v, "\x1b", where+" "+k)
+		}
+		for k, v := range want {
+			assert.Equal(t, v, attrs[k], where+" "+k)
+		}
+	}
+	checkView := func(where string, v StewardInfo) {
+		t.Helper()
+		assert.Equal(t, "v1.3.0", v.LauncherVersion, where)
+		assert.Equal(t, sum, v.LauncherSHA256, where)
+		assert.Equal(t, "rolled_back", v.LauncherChangeState, where)
+		assert.Equal(t, "v1.4.0", v.LauncherChangeVersion, where)
+		assert.Equal(t, "v1.4.0", v.LauncherDeclaredVersion, where)
+		assert.Equal(t, "failed", v.LauncherPlacementState, where)
+		assert.Equal(t, reason, v.LauncherPlacementError, where)
+		require.NotNil(t, v.DNA, where)
+		checkAttrs(where+" attributes", v.DNA.Attributes)
+	}
+
+	checkView("get", getStewardAsRoot(t, server, id))
+	for name, list := range map[string][]StewardInfo{
+		"list":          listStewardsAsRoot(t, server, ""),
+		"filtered list": listStewardsAsRoot(t, server, "os=linux"),
+		"resolve":       resolveAllAsRoot(t, server),
+	} {
+		var found bool
+		for _, v := range list {
+			if v.ID == id {
+				found = true
+				checkView(name, v)
+			}
+		}
+		require.True(t, found, name)
+	}
+	checkAttrs("dna", stewardDNAAttrsAsRoot(t, server, id))
+
+	// A fragment key the controller has no validated value for is dropped.
+	bare := "s-hostile-bare"
+	require.NoError(t, st.RegisterSteward(ctx, &business.StewardRecord{
+		ID: bare, TenantID: "test-tenant", Status: business.StewardStatusActive, RegisteredAt: time.Now().UTC(),
+	}))
+	require.NoError(t, svc.RegisterSteward(bare, "test-tenant", "addr", "active"))
+	status, err = svc.SyncDNA(ctx, &common.DNA{Id: bare, Fragments: []*common.Fragment{
+		mustAPIFrag(t, "host:os", map[string]interface{}{"os": "linux"}), hostileLauncherFragment(t),
+	}})
+	require.NoError(t, err)
+	require.Equal(t, common.Status_OK, status.Code)
+	got := getStewardAsRoot(t, server, bare)
+	assert.Empty(t, got.LauncherPlacementState)
+	assert.Empty(t, got.LauncherPlacementError)
+	assert.Empty(t, got.LauncherVersion)
+	for _, attrs := range []map[string]string{got.DNA.Attributes, stewardDNAAttrsAsRoot(t, server, bare)} {
+		for k := range attrs {
+			assert.False(t, strings.HasPrefix(k, service.FleetLauncherAttrPrefix), "fragment key %q survived", k)
+		}
+	}
 }

@@ -41,8 +41,10 @@
 //	  - name: example-directory
 //	    module: directory
 //	    config:
+//	      type: directory
+//	      allowed_base_path: /opt
 //	      path: /opt/example
-//	      permissions: 755
+//	      permissions: 0755
 //
 // #nosec G304 - Steward configuration system requires file access for loading config files
 package config

@@ -1047,8 +1047,8 @@ describe('TriggerPanel — presence tap', () => {
 
 // ── Owner and pinned version (Issue #6490) ───────────────────────────────────
 // Every trigger has an owner and a pinned published workflow version. A trigger
-// without them does not fire until a person claims it; the controller stops a
-// trigger whose owner was disabled or deleted.
+// without them does not fire until a person claims it. A change to the owner's
+// access does not stop a trigger; a revocation of what the owner set up does.
 
 interface Sent {
   method: string
@@ -1281,6 +1281,52 @@ describe('TriggerPanel — owner, version, attention and last fire in the list',
     )
   })
 
+  it('says what to publish for a pinned version that does not verify, and why its last fire was refused', async () => {
+    const message = 'This version calls child 1.0.0, which is not published. Publish child first.'
+    routeFetch(() => [
+      makeTrigger({
+        id: 'p',
+        name: 'pinned-stale',
+        owner: 'acct-7',
+        workflow_version: '1.2.0',
+        pinned_publication: {
+          verifies: false,
+          reason: 'called_not_verified',
+          called: { name: 'child', version: '1.0.0' },
+          publish_first: [{ name: 'child', version: '1.0.0' }, { name: 'parent' }],
+          message,
+        },
+        last_fire: {
+          at: '2026-12-04T09:00:00Z',
+          outcome: 'refused',
+          reason: 'version_not_verified',
+          publication: { verifies: false, reason: 'called_not_verified', message },
+        },
+      }),
+      makeTrigger({
+        id: 'ok',
+        name: 'pinned-fine',
+        owner: 'acct-7',
+        workflow_version: '1.2.0',
+        pinned_publication: { verifies: true },
+        last_fire: { at: '2026-12-04T09:00:00Z', outcome: 'started' },
+      }),
+    ])
+    renderTriggerPanel()
+    const [stale, fine] = (await screen.findAllByTestId('trigger-row')) as [HTMLElement, HTMLElement]
+    expect(within(stale).getByTestId('trigger-pinned-publication')).toHaveTextContent(
+      'Publish again after: child 1.0.0, then parent',
+    )
+    expect(within(stale).getByTestId('trigger-pinned-publication-message')).toHaveTextContent(message)
+    expect(within(stale).getByTestId('trigger-last-fire')).toHaveTextContent(
+      `refused: ${triggerReasonSentence('version_not_verified')}`,
+    )
+    expect(within(stale).getByTestId('trigger-last-fire-publication')).toHaveTextContent(message)
+    expect(within(fine).queryByTestId('trigger-pinned-publication')).toBeNull()
+    expect(within(fine).queryByTestId('trigger-pinned-publication-message')).toBeNull()
+    expect(within(fine).queryByTestId('trigger-last-fire-publication')).toBeNull()
+  })
+
   it('renders an old controller\'s triggers as before: no marker, no owner, no version, no crash', async () => {
     routeFetch(() => [makeTrigger(), makeTrigger({ id: 'trig-2', name: 'Weekly report', type: 'manual' })])
     renderTriggerPanel()
@@ -1355,7 +1401,7 @@ describe('TriggerPanel — claim', () => {
 
     const dialog = screen.getByRole('dialog')
     expect(dialog).toHaveTextContent(
-      'You become the owner. Your access lets the trigger start runs, and it stops if your account is disabled.',
+      'You become the owner. A later change to your access does not stop the trigger; only a revocation of what you set up does.',
     )
     expect(within(dialog).getByTestId('claim-reactivates')).toHaveTextContent(
       'A trigger the controller had stopped becomes active again.',
@@ -1887,6 +1933,28 @@ describe('TriggerPanel — last fire across tenants', () => {
     )
   })
 
+  it('says why a run did not start, with the controller\'s detail and the refused execution', async () => {
+    const detail = 'step "tell" (type "notify") needs permission "workflow:notify"'
+    routeFetch(() => [
+      makeTrigger({
+        last_fire: {
+          at: '2026-12-06T09:00:00Z',
+          outcome: 'failed',
+          reason: 'step_not_permitted',
+          runs: [
+            { tenant: 'client-1', execution_id: 'exec-9', error_reason: 'step_not_permitted', error_detail: detail },
+          ],
+        },
+      }),
+    ])
+    renderTriggerPanel()
+    await screen.findAllByTestId('trigger-row')
+    const run = screen.getByTestId('trigger-last-fire-run')
+    expect(run).toHaveTextContent(
+      `client-1: ${triggerReasonSentence('step_not_permitted')} ${detail} (execution exec-9)`,
+    )
+  })
+
   it('opens the shared fan-out panel for the fire\'s fanout_id', async () => {
     const sent = routeFetch(() => [fanned()], (method, url) =>
       method === 'GET' && url === '/api/v1/workflows/fanouts/fo-7'
@@ -2072,6 +2140,25 @@ describe('TriggerPanel — set-up refusals for scope and grant', () => {
     fireEvent.click(screen.getByTestId('trigger-create-submit-btn'))
     const alert = await screen.findByRole('alert')
     expect(alert).toHaveTextContent(triggerReasonSentence(code))
+  })
+})
+
+describe('TriggerPanel — a version that does not opt in to automation', () => {
+  it('shows what to add in the form', async () => {
+    const reason = 'workflow does not request pre-approval for automation: set `preapproved_for_automation: true` on the version and save it again'
+    routeFetch(() => [], (method, url) =>
+      method === 'POST' && url === '/api/v1/triggers'
+        ? json(400, { error: `the pinned workflow version is not approved for automation: ${reason}`, code: 'version_not_approved' })
+        : undefined,
+    )
+    render(panelWith({}))
+    await waitFor(() => expect(screen.getByTestId('trigger-empty')).toBeInTheDocument())
+    fireEvent.click(screen.getByTestId('toggle-trigger-create-btn'))
+    fireEvent.change(screen.getByTestId('trigger-name-input'), { target: { value: 'n' } })
+    fireEvent.change(screen.getByTestId('trigger-workflow-input'), { target: { value: 'wf-1' } })
+    fireEvent.change(screen.getByTestId('trigger-version-input'), { target: { value: '1.0.0' } })
+    fireEvent.click(screen.getByTestId('trigger-create-submit-btn'))
+    expect(await screen.findByRole('alert')).toHaveTextContent(reason)
   })
 })
 

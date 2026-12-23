@@ -8,12 +8,14 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
+	"time"
 
 	"github.com/gorilla/mux"
 
 	stewardtypes "github.com/cfgis/cfgms/features/config/stewardtypes"
 	"github.com/cfgis/cfgms/features/controller/fleet"
 	"github.com/cfgis/cfgms/features/controller/push"
+	"github.com/cfgis/cfgms/features/controller/service"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
@@ -569,8 +571,8 @@ func launcherNotApprovedMessage(version string, missing rolloutBinaryTarget) str
 // audit runs first, on a request whose context the client cannot cancel, so a stored
 // change is always audited; then the new config is delivered the way a per-steward
 // config update is (a durable sync_config delivery record and an immediate sync
-// trigger): at once to a targeted steward, or in the background to every reachable
-// registered steward in the targeted tenant's subtree. A delivery that fails is logged
+// trigger): at once to a targeted steward, or in the background to the registered
+// stewards in the targeted tenant's subtree (deliverConfigToTenantSubtree). A delivery that fails is logged
 // and its record stays pending (it drains when the steward reconnects); it never fails
 // the write, which is already stored.
 func (s *Server) writeLauncherDeclaration(w http.ResponseWriter, r *http.Request, store cfgconfig.ConfigStore, principal *Principal, target launcherRolloutTarget, change func(*stewardtypes.UpgradeConfig) (bool, error), audit func(*http.Request)) (*stewardtypes.StewardConfig, bool) {
@@ -593,43 +595,124 @@ func (s *Server) writeLauncherDeclaration(w http.ResponseWriter, r *http.Request
 	return cfg, true
 }
 
-// deliverConfigToTenantSubtree delivers a tenant-level config change to every registered
-// steward whose tenant is tenantID or one of its descendants, skipping stewards in a
-// terminal status as a config push does. The stewards are chosen now; the deliveries
-// run in one background goroutine, one steward after another, so the response does not
-// wait on them. The goroutine is bound to the server's lifecycle: it stops at shutdown
-// and Close waits for it. A steward not reached keeps a pending record, or none when
-// shutdown came first, and receives its config when it connects.
+// tenantDeliveryRecordTimeout bounds the time a tenant-level write waits for the
+// delivery records of its stewards, well inside the server's write timeout.
+const tenantDeliveryRecordTimeout = 5 * time.Second
+
+// deliverConfigToTenantSubtree delivers a tenant-level config change to every steward
+// tenantConfigRecipients returns. The delivery records are committed together before it
+// returns, so a steward that is lost or offline, or not reached before a shutdown, gets
+// its config sync when it reconnects: a steward does not pull its config on a reconnect
+// by itself. When they cannot be, each record is written with its delivery instead. The
+// deliveries run in one background goroutine, one steward after another, so the response
+// does not wait on them. The goroutine is bound to the server's lifecycle: it stops at
+// shutdown and Close waits for it.
 func (s *Server) deliverConfigToTenantSubtree(ctx context.Context, issuedBy, tenantID string) {
-	if s.controllerService == nil {
+	if s.controllerService == nil || s.commandStore == nil {
 		return
 	}
 	// The recipients are chosen even if the client has gone: the declaration is stored.
 	ctx = context.WithoutCancel(ctx)
-	subtree := s.tenantSubtreeIDs(ctx, tenantID)
-	type recipient struct{ id, tenantID string }
-	var recipients []recipient
-	// System-internal fleet read: the subtree filter below is the authoritative scope,
-	// and the caller was authorized for tenantID before the write.
-	for _, st := range s.controllerService.ListFleetStewards(ctxkeys.WithSystem(ctx)) {
-		if st != nil && subtree.Contains(st.TenantID) && push.Reachable(st.Status) {
-			recipients = append(recipients, recipient{id: st.ID, tenantID: st.TenantID})
-		}
+	reachable, lost := s.tenantConfigRecipients(ctx, tenantID)
+	records := make([]*business.CommandRecord, 0, len(reachable)+len(lost))
+	for _, st := range append(reachable, lost...) {
+		records = append(records, newConfigUpdateRecord(issuedBy, st.ID, st.TenantID))
 	}
-	if len(recipients) == 0 {
+	if len(records) == 0 {
 		return
 	}
+	recordCtx, cancel := context.WithTimeout(ctx, tenantDeliveryRecordTimeout)
+	err := s.commandStore.CreateCommandRecords(recordCtx, records)
+	cancel()
+	if err != nil {
+		s.logger.Error("Failed to record the config deliveries of a tenant write together; recording them one by one",
+			"tenant_id", logging.SanitizeLogValue(tenantID), "error", logging.SanitizeLogValue(err.Error()))
+	}
+	recorded := err == nil
 	lifecycle := s.shutdownContext()
 	s.configDeliveryWG.Add(1)
 	go func() {
 		defer s.configDeliveryWG.Done()
-		for _, rc := range recipients {
+		for i, rec := range records {
 			if lifecycle.Err() != nil {
 				return
 			}
-			s.recordAndDeliverConfigUpdate(lifecycle, issuedBy, rc.id, rc.tenantID, logging.SanitizeLogValue(rc.id))
+			s.deliverTenantConfigUpdate(lifecycle, rec, recorded, i >= len(reachable))
 		}
 	}()
+}
+
+// deliverTenantConfigUpdate sends rec's config sync, recording rec first when recorded is
+// false. The record of a lost steward stays pending whatever the send answers: its
+// connection may be dead without the controller having closed it yet, and a send on it
+// succeeds locally. The steward then gets the sync again when it connects, which is
+// harmless.
+func (s *Server) deliverTenantConfigUpdate(ctx context.Context, rec *business.CommandRecord, recorded, lost bool) {
+	stewardIDForLog := logging.SanitizeLogValue(rec.StewardID)
+	if !recorded {
+		if err := s.commandStore.CreateCommandRecord(ctx, rec); err != nil {
+			// Send it all the same: the row exists when the store reported a failure for
+			// a batch that it committed.
+			s.logger.Warn("Failed to durably record config update delivery",
+				"steward_id", stewardIDForLog, "error", logging.SanitizeLogValue(err.Error()))
+		}
+	}
+	if !lost {
+		s.deliverConfigUpdate(ctx, rec, rec.StewardID, stewardIDForLog)
+		return
+	}
+	if s.commandPublisher == nil {
+		return
+	}
+	if err := s.commandPublisher.TriggerConfigSyncWithID(ctx, rec.ID, rec.StewardID); err != nil {
+		s.logger.Debug("Config sync of a lost steward waits for its reconnect",
+			"steward_id", stewardIDForLog, "error", logging.SanitizeLogValue(err.Error()))
+	}
+}
+
+// tenantConfigRecipients are the registered stewards of tenantID's subtree that a
+// tenant-level config change is delivered to: the reachable ones, and the lost ones,
+// which may connect again. A steward that went silent while this node ran is lost in its
+// durable record only; when those records cannot be read every steward counts as lost,
+// which costs a second sync and loses none. Deregistered, revoked, quarantined and
+// tampered stewards are left out.
+func (s *Server) tenantConfigRecipients(ctx context.Context, tenantID string) (reachable, lost []*service.StewardInfo) {
+	subtree := s.tenantSubtreeIDs(ctx, tenantID)
+	recordedLost, readOK := s.stewardIDsRecordedLost(ctx)
+	// System-internal fleet read: the subtree filter below is the authoritative scope,
+	// and the caller was authorized for tenantID before the write.
+	for _, st := range s.controllerService.ListFleetStewards(ctxkeys.WithSystem(ctx)) {
+		switch {
+		case st == nil || !subtree.Contains(st.TenantID):
+		case st.Status == string(business.StewardStatusLost):
+			lost = append(lost, st)
+		case !push.Reachable(st.Status) || !fleet.Reachable(st.Status):
+		case !readOK || recordedLost[st.ID]:
+			lost = append(lost, st)
+		default:
+			reachable = append(reachable, st)
+		}
+	}
+	return reachable, lost
+}
+
+// stewardIDsRecordedLost returns the IDs of the stewards whose durable record is lost, and
+// whether the records could be read.
+func (s *Server) stewardIDsRecordedLost(ctx context.Context) (map[string]bool, bool) {
+	if s.stewardStore == nil {
+		return nil, true
+	}
+	recs, err := s.stewardStore.ListStewardsByStatus(ctx, business.StewardStatusLost)
+	if err != nil {
+		s.logger.Warn("Failed to list the lost stewards for a tenant config delivery",
+			"error", logging.SanitizeLogValue(err.Error()))
+		return nil, false
+	}
+	ids := make(map[string]bool, len(recs))
+	for _, rec := range recs {
+		ids[rec.ID] = true
+	}
+	return ids, true
 }
 
 // emitLauncherRolloutAudit audits a launcher rollout write under the target's tenant and

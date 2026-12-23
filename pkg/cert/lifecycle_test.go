@@ -3,9 +3,12 @@
 package cert
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -98,6 +101,134 @@ func TestLoadSigningCursor_CorruptFile(t *testing.T) {
 	require.Error(t, err)
 	assert.Nil(t, cursor)
 	assert.Contains(t, err.Error(), "failed to parse signing cursor")
+}
+
+// TestSaveSigningCursor_RemovesStagingFileWhenReplaceFails verifies that a
+// failed replace returns an error, leaves no staging file behind and does not
+// touch what is at the cursor path. A non-empty directory at the cursor path
+// makes the replace fail on every platform.
+func TestSaveSigningCursor_RemovesStagingFileWhenReplaceFails(t *testing.T) {
+	dir := t.TempDir()
+	cursorPath := filepath.Join(dir, signingCursorFileName)
+	require.NoError(t, os.Mkdir(cursorPath, 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(cursorPath, "keep"), []byte("x"), 0600))
+
+	err := saveSigningCursor(dir, &SigningCertCursor{CurrentSerial: "serial-1", OverlapWindowDays: 1})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to finalize signing cursor")
+
+	_, statErr := os.Stat(cursorPath + ".tmp")
+	assert.True(t, errors.Is(statErr, os.ErrNotExist), "staging file must be removed, stat err: %v", statErr)
+	info, statErr := os.Stat(cursorPath)
+	require.NoError(t, statErr)
+	assert.True(t, info.IsDir(), "the existing entry at the cursor path must be left as it was")
+}
+
+// TestSigningCursor_ReadWhileReplaced runs readers of the cursor against a
+// writer that keeps replacing it, in one directory. Every read must succeed
+// and return a whole cursor that the writer wrote. This is the
+// read-without-lock / replace pair that LoadCursor and the store's write paths
+// form; on Windows a plain read and rename of the same file fail with a
+// sharing violation.
+//
+// The first cursor is written before the readers start, so no read can be
+// spent on a missing file, and the writer keeps replacing until every reader
+// has made all of its reads: every read overlaps the replace loop.
+func TestSigningCursor_ReadWhileReplaced(t *testing.T) {
+	const (
+		readers    = 4
+		iterations = 500
+	)
+	dir := t.TempDir()
+	rotatedAt := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+
+	// cursorFor builds write i. Every field is derived from i, so a reader
+	// can check that all fields of what it read belong to one write.
+	cursorFor := func(i int64) *SigningCertCursor {
+		return &SigningCertCursor{
+			CurrentSerial:     fmt.Sprintf("serial-%d", i),
+			RotatingSerial:    fmt.Sprintf("rotating-%d", i),
+			OverlapWindowDays: int(i) + 1,
+			RotatedAt:         rotatedAt.Add(time.Duration(i) * time.Second),
+		}
+	}
+
+	require.NoError(t, saveSigningCursor(dir, cursorFor(0)))
+
+	// lastStarted is the highest write index the writer has begun; a reader
+	// may only see indexes up to it.
+	var lastStarted atomic.Int64
+	var readersLeft atomic.Int32
+	readersLeft.Store(readers)
+	start := make(chan struct{})
+	writerErr := make(chan error, 1)
+	readerErrs := make(chan error, readers)
+	var wg sync.WaitGroup
+	var writes int64
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := int64(1); i <= iterations || readersLeft.Load() > 0; i++ {
+			lastStarted.Store(i)
+			if err := saveSigningCursor(dir, cursorFor(i)); err != nil {
+				writerErr <- fmt.Errorf("write %d: %w", i, err)
+				return
+			}
+			writes = i
+		}
+	}()
+
+	for r := 0; r < readers; r++ {
+		wg.Add(1)
+		go func(r int) {
+			defer wg.Done()
+			defer readersLeft.Add(-1)
+			<-start
+			for n := 0; n < iterations; n++ {
+				got, err := loadSigningCursor(dir)
+				if err != nil {
+					readerErrs <- fmt.Errorf("reader %d read %d: %w", r, n, err)
+					return
+				}
+				if got == nil {
+					readerErrs <- fmt.Errorf("reader %d read %d: nil cursor after the first write", r, n)
+					return
+				}
+				var i int64
+				if _, err := fmt.Sscanf(got.CurrentSerial, "serial-%d", &i); err != nil || i < 0 || i > lastStarted.Load() {
+					readerErrs <- fmt.Errorf("reader %d read %d: CurrentSerial %q was never written", r, n, got.CurrentSerial)
+					return
+				}
+				want := cursorFor(i)
+				if got.RotatingSerial != want.RotatingSerial || got.OverlapWindowDays != want.OverlapWindowDays ||
+					!got.RotatedAt.Equal(want.RotatedAt) || got.RetiredAt != nil {
+					readerErrs <- fmt.Errorf("reader %d read %d: cursor mixes writes: %+v", r, n, *got)
+					return
+				}
+			}
+		}(r)
+	}
+
+	close(start)
+	wg.Wait()
+	close(writerErr)
+	close(readerErrs)
+
+	for err := range writerErr {
+		t.Error(err)
+	}
+	for err := range readerErrs {
+		t.Error(err)
+	}
+	require.False(t, t.Failed())
+	require.GreaterOrEqual(t, writes, int64(iterations), "the writer must replace the cursor at least %d times", iterations)
+
+	final, err := loadSigningCursor(dir)
+	require.NoError(t, err)
+	require.NotNil(t, final)
+	assert.Equal(t, cursorFor(writes).CurrentSerial, final.CurrentSerial)
 }
 
 // TestTransitionSigningCursor_FirstTransition verifies that the first transition (no existing

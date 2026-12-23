@@ -367,15 +367,14 @@ func (s *Server) authRunAccess(w http.ResponseWriter, r *http.Request) (principa
 	return principal, tenantID, true
 }
 
-// resolveAuthorizedRunTargets resolves an ad-hoc command run's targets within
-// the caller's tenant subtree (scopeRunTargetFilter), authorizes them
+// resolveAuthorizedRunTargets resolves an ad-hoc command run's targets with the
+// filter runCommandTargetFilter scoped, authorizes them
 // (searchAuthorizedRunTargets) and refuses a selector that matched no steward
 // (requireMatchedRunTargets), so the list authorized here is the list
 // synthesized, with no second fleet search in between (Issue #4554), and a run
 // is never created without a job. It writes the response and returns ok=false
 // on refusal.
-func (s *Server) resolveAuthorizedRunTargets(w http.ResponseWriter, r *http.Request, principal *Principal, tenantID string, filter fleet.Filter) ([]fleet.StewardResult, bool) {
-	s.scopeRunTargetFilter(r.Context(), &filter, tenantID)
+func (s *Server) resolveAuthorizedRunTargets(w http.ResponseWriter, r *http.Request, principal *Principal, filter fleet.Filter) ([]fleet.StewardResult, bool) {
 	devices, ok := s.searchAuthorizedRunTargets(w, r, principal, filter)
 	if !ok || !s.requireMatchedRunTargets(w, devices) {
 		return nil, false
@@ -383,20 +382,33 @@ func (s *Server) resolveAuthorizedRunTargets(w http.ResponseWriter, r *http.Requ
 	return devices, true
 }
 
-// scopeRunTargetFilter scopes an operator run's target search to tenantID and
-// the tenants beneath it (scopeFilterToTenantSubtree): the same set
-// POST /api/v1/fleet/resolve and POST /api/v1/operator-payload/sign/begin
-// resolve for a tenant-scoped caller. The noTenantScope sentinel resolves to no
-// descendants and matches no steward. A root caller (tenantID "") stays
-// unscoped; its matches pass the crossing check in searchAuthorizedRunTargets.
-func (s *Server) scopeRunTargetFilter(ctx context.Context, filter *fleet.Filter, tenantID string) {
-	if tenantID != "" { //architecture:allow-root-scope -- builds the query filter only; a root caller's targets pass authorizeRunTargetTenants
-		s.scopeFilterToTenantSubtree(ctx, filter, tenantID)
+// runCommandTargetFilter parses an ad-hoc command's target selector and refuses one the
+// caller may not name. search is scoped to the tenant the selector names, or to tenantID
+// and the tenants beneath it when it names none (scopeSelector): the same set
+// POST /api/v1/fleet/resolve and POST /api/v1/operator-payload/sign/begin resolve. The
+// noTenantScope sentinel resolves to no descendants and matches no steward. A root caller
+// (tenantID "") that names no tenant stays unscoped; its matches pass the crossing check
+// in searchAuthorizedRunTargets. parsed is what the run records: the selector's terms and
+// the tenant it names. It writes the response and returns ok=false on refusal.
+func (s *Server) runCommandTargetFilter(w http.ResponseWriter, r *http.Request, target, tenantID string) (parsed, search fleet.Filter, ok bool) {
+	parsed, tenantPath, ok := s.parseRunTargetAndRequireFleet(w, target)
+	if !ok {
+		return parsed, search, false
 	}
+	search = parsed
+	if rerr := s.scopeSelector(r, &search, tenantPath, selectorScope{bound: tenantID, actionRoute: "POST /api/v1/runs/command"}); rerr != nil {
+		s.writeSelectorResolveError(w, rerr)
+		return parsed, search, false
+	}
+	if tenantPath != "" {
+		parsed.TenantSubtree = search.TenantSubtree
+	}
+	return parsed, search, s.enforceCallerRunIDTargetScope(w, r, parsed)
 }
 
 // searchAuthorizedRunTargets searches the stewards the filter matches, as the
-// caller scoped it, and authorizes them against ADR-025's tenant-crossing
+// caller scoped it, leaves out those that can never receive the run
+// (fleet.Reachable) and authorizes the rest against ADR-025's tenant-crossing
 // boundary (authorizeRunTargetTenants). It writes the response and returns
 // ok=false on refusal; an empty result is not refused here.
 func (s *Server) searchAuthorizedRunTargets(w http.ResponseWriter, r *http.Request, principal *Principal, filter fleet.Filter) ([]fleet.StewardResult, bool) {
@@ -409,6 +421,7 @@ func (s *Server) searchAuthorizedRunTargets(w http.ResponseWriter, r *http.Reque
 		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Fleet query not available", "SERVICE_UNAVAILABLE")
 		return nil, false
 	}
+	devices = fleet.OnlyReachable(devices)
 	if !s.authorizeRunTargetTenants(w, r, principal, devices) {
 		return nil, false
 	}
@@ -541,17 +554,17 @@ func (s *Server) writeUnsupportedRunShell(w http.ResponseWriter, shell string) {
 
 // parseRunTargetAndRequireFleet parses the target selector and requires a fleet
 // query to be wired. It writes the response and returns ok=false on refusal.
-func (s *Server) parseRunTargetAndRequireFleet(w http.ResponseWriter, target string) (fleet.Filter, bool) {
-	filter, err := parseRunTarget(target)
+func (s *Server) parseRunTargetAndRequireFleet(w http.ResponseWriter, target string) (fleet.Filter, string, bool) {
+	filter, tenantPath, err := parseRunTarget(target)
 	if err != nil {
 		s.writeErrorResponse(w, http.StatusBadRequest, "Invalid target selector: "+err.Error(), "INVALID_TARGET")
-		return filter, false
+		return filter, "", false
 	}
 	if s.fleetQuery == nil {
 		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Fleet query not available", "SERVICE_UNAVAILABLE")
-		return filter, false
+		return filter, "", false
 	}
-	return filter, true
+	return filter, tenantPath, true
 }
 
 // denyExecScopeDecision writes the response for a non-allowed tenant-scope
@@ -810,17 +823,31 @@ func (s *Server) auditRunProofFailure(ctx context.Context, principalID, tenantID
 // UI-trust gap, not a defense against forgery. It writes the response and returns
 // ok=false on refusal.
 func (s *Server) enforceRunBlastRadius(w http.ResponseWriter, ctx context.Context, principal *Principal, tenantID string, req *postRunCommandRequest, inlineContent []byte, credentialID string) bool {
-	maxTargets := s.resolveMaxTargetsForTenant(ctx, tenantID)
-	if len(req.Targets) <= maxTargets {
-		return true
+	refusal, ok := s.checkTargetBound(ctx, principal, tenantID, req.Targets, inlineContent, credentialID)
+	if !ok {
+		s.writeErrorResponse(w, http.StatusBadRequest, refusal, errCodeBlastRadiusExceeded)
 	}
-	s.emitOperatorPayloadDispatchAudit(ctx, tenantID, principal.ID, string(inlineContent),
-		credentialID, req.Targets, "", business.AuditResultDenied,
-		fmt.Sprintf("resolved target count %d exceeds tenant bound of %d", len(req.Targets), maxTargets))
-	s.writeErrorResponse(w, http.StatusBadRequest,
-		fmt.Sprintf("resolved target count %d exceeds the maximum of %d targets allowed for this tenant", len(req.Targets), maxTargets),
-		"BLAST_RADIUS_EXCEEDED")
-	return false
+	return ok
+}
+
+// errCodeBlastRadiusExceeded is the error code of a signed payload whose targets
+// exceed the tenant's target bound.
+const errCodeBlastRadiusExceeded = "BLAST_RADIUS_EXCEEDED"
+
+// checkTargetBound applies the per-tenant target bound (Issue #3698,
+// resolveMaxTargetsForTenant) to the signed targets of content: within it, it returns
+// true. Over it, it records the denied operator_payload.dispatch audit event and
+// returns the refusal text and false. The inline run route (enforceRunBlastRadius)
+// and the run signature of a run now (admitRunSignature) share it.
+func (s *Server) checkTargetBound(ctx context.Context, principal *Principal, tenantID string, targets []string, content []byte, credentialID string) (string, bool) {
+	maxTargets := s.resolveMaxTargetsForTenant(ctx, tenantID)
+	if len(targets) <= maxTargets {
+		return "", true
+	}
+	s.emitOperatorPayloadDispatchAudit(ctx, tenantID, principal.ID, string(content),
+		credentialID, targets, "", business.AuditResultDenied,
+		fmt.Sprintf("resolved target count %d exceeds tenant bound of %d", len(targets), maxTargets))
+	return fmt.Sprintf("resolved target count %d exceeds the maximum of %d targets allowed for this tenant", len(targets), maxTargets), false
 }
 
 // rejectBannedRunPattern is the controller-side banned-pattern enforcement
@@ -937,18 +964,14 @@ func (s *Server) handlePostRunCommand(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	filter, ok := s.parseRunTargetAndRequireFleet(w, req.Target)
+	filter, search, ok := s.runCommandTargetFilter(w, r, req.Target, tenantID)
 	if !ok {
-		return
-	}
-
-	if !s.enforceCallerRunIDTargetScope(w, r, filter) {
 		return
 	}
 
 	// Resolve the run's targets once and authorize them against ADR-025's
 	// tenant-crossing boundary; exactly this list is dispatched (Issue #4554).
-	devices, ok := s.resolveAuthorizedRunTargets(w, r, principal, tenantID, filter)
+	devices, ok := s.resolveAuthorizedRunTargets(w, r, principal, search)
 	if !ok {
 		return
 	}
@@ -1278,18 +1301,17 @@ func (s *Server) handleDeleteRun(w http.ResponseWriter, r *http.Request) {
 	s.writeSuccessResponse(w, map[string]bool{"cancelled": true})
 }
 
-// parseRunTarget converts an optional fleet selector string to a fleet.Filter.
-// An empty target matches all stewards in the caller's tenant subtree: the caller's
-// tenant and its descendant tenants (scopeRunTargetFilter scopes the search).
-// The tenant path extracted by selector.Parse is discarded here. An explicit id: target
-// outside the subtree is refused by enforceExecTenantScope; an unknown one passes that
-// check, matches no steward and the run is refused with NO_TARGETS_MATCHED.
-func parseRunTarget(target string) (fleet.Filter, error) {
+// parseRunTarget converts an optional fleet selector string to a fleet.Filter and the
+// tenant path it names, if any. An empty target matches all stewards in the caller's
+// tenant subtree: the caller's tenant and its descendant tenants (runCommandTargetFilter
+// scopes the search). An explicit id: target outside the subtree is refused by
+// enforceExecTenantScope; an unknown one passes that check, matches no steward and the run
+// is refused with NO_TARGETS_MATCHED.
+func parseRunTarget(target string) (fleet.Filter, string, error) {
 	if target == "" || target == "all" {
-		return fleet.Filter{}, nil
+		return fleet.Filter{}, "", nil
 	}
-	f, _, err := selector.Parse(target)
-	return f, err
+	return selector.Parse(target)
 }
 
 // execTenantScopeDecision is the three-outcome result of enforceExecTenantScope.

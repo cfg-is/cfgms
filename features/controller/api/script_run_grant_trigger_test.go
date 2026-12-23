@@ -465,9 +465,8 @@ func TestApproveScript_NoteForAnInvalidHeaderEchoesNothing(t *testing.T) {
 	assert.NotContains(t, note, "sometimes-secret")
 }
 
-// A stored workflow's own reason ("does not request pre-approval for automation") is not
-// one a caller is shown: the set-up refusal is the generic one.
-func TestTriggerGrant_StoredWorkflowRefusalReasonIsGeneric(t *testing.T) {
+// A stored workflow without the automation opt-in is refused naming what to add.
+func TestTriggerGrant_StoredWorkflowRefusalNamesTheOptIn(t *testing.T) {
 	f := newTriggerSetupFixture(t)
 	f.publish(t, "1.0.0", false)
 	alice := f.person(t, "ts-alice", tsMSPA, false, grantPerms...)
@@ -478,5 +477,10 @@ func TestTriggerGrant_StoredWorkflowRefusalReasonIsGeneric(t *testing.T) {
 	assert.Equal(t, "version_not_approved", setupReasonOf(t, err))
 	var se *trigger.SetupError
 	require.ErrorAs(t, err, &se)
-	assert.Equal(t, "the pinned workflow version is not approved for automation", se.Message)
+	assert.Equal(t, "the pinned workflow version is not approved for automation: "+workflow.ApprovalReasonNotOptedIn, se.Message)
+
+	rec := f.doTrigger(t, alice, http.MethodPost, "/api/v1/triggers", grantTrigger("rest", "1.0.0", grantID, nil))
+	assert.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	assert.Contains(t, rec.Body.String(), `"code":"version_not_approved"`)
+	assert.Contains(t, rec.Body.String(), "preapproved_for_automation: true")
 }

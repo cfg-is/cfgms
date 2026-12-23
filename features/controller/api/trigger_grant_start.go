@@ -54,9 +54,12 @@ func (g *grantFireStarter) StartRun(ctx context.Context, target string, vars map
 	if g.versionOwner != target {
 		owner = g.versionOwner
 	}
-	// The run is held to the permission list of the version's owner (Epic #6900): for a
-	// script-run workflow whose script an ancestor's library holds, that ancestor.
-	listCtx := workflow.WithPermissionListOf(ctx, g.version, owner)
+	// The run is the stored version of the version's owner: it is held to that version's
+	// permission list (Epic #6900) — for a script-run workflow whose script an ancestor's
+	// library holds, that ancestor's — and the engine verifies its Publication at start
+	// when the version calls other workflows, so they run at the versions that
+	// Publication binds.
+	listCtx := workflow.WithExecutingVersionOwnedBy(ctx, g.version, owner)
 	exec, err := g.s.startGrantRun(listCtx, g.engine, store, run, trigger.RunWorkflow(g.trig, g.version), workflow.RunRecord{
 		StartedBy:   workflow.RunInitiator{Kind: workflow.RunInitiatorTrigger, ID: g.trig.ID},
 		Authority:   workflow.RunAuthorityGrant,
@@ -83,24 +86,55 @@ func (g *grantFireStarter) StartRun(ctx context.Context, target string, vars map
 // MaxAutomationRunLifetime, as when the process stops. Once shutdown has begun, no
 // goroutine starts.
 func (g *grantFireStarter) endRunWhenDone(ctx context.Context, store *AutomationRunStore, run *RunBinding, exec *workflow.WorkflowExecution) {
-	shutdown := g.s.shutdownContext()
-	if shutdown.Err() != nil {
+	if !g.s.trackGrantRunEnd() {
 		return
 	}
-	g.s.grantRunEndWG.Add(1)
+	shutdown := g.s.shutdownContext()
 	go func() {
 		defer g.s.grantRunEndWG.Done()
-		select {
-		case <-exec.Done:
-			// A run suspended at an approval gate has not ended: its tail resumes under
-			// the same run binding, which expires after MaxAutomationRunLifetime.
-			if exec.GetStatus() == workflow.StatusAwaitingApproval {
-				return
-			}
-			g.endRun(ctx, store, run)
-		case <-shutdown.Done():
-		}
+		g.awaitRunEnd(ctx, shutdown, store, run, exec)
 	}()
+}
+
+// awaitRunEnd waits for exec to finish and then ends run on store, unless shutdown
+// comes first. When both are ready at once select may pick either, so shutdown is
+// checked again before the write: a run that ends as Close begins is not ended. A
+// write that passed the check before shutdown began is waited for by Close, up to
+// Close's deadline.
+func (g *grantFireStarter) awaitRunEnd(ctx, shutdown context.Context, store *AutomationRunStore, run *RunBinding, exec *workflow.WorkflowExecution) {
+	select {
+	case <-exec.Done:
+	case <-shutdown.Done():
+		return
+	}
+	// A run suspended at an approval gate has not ended: its tail resumes under the
+	// same run binding, which expires after MaxAutomationRunLifetime.
+	if shutdown.Err() != nil || exec.GetStatus() == workflow.StatusAwaitingApproval {
+		return
+	}
+	g.endRun(ctx, store, run)
+}
+
+// trackGrantRunEnd counts one run-end goroutine in grantRunEndWG and reports true, or
+// reports false once shutdown has begun. The check and the Add run as one step under
+// grantRunEndMu, which Close takes (closeGrantRunEnd) right after it cancels the
+// shutdown context and before it waits, so no Add can race that Wait.
+func (s *Server) trackGrantRunEnd() bool {
+	s.grantRunEndMu.Lock()
+	defer s.grantRunEndMu.Unlock()
+	if s.grantRunEndClosed || s.shutdownContext().Err() != nil {
+		return false
+	}
+	s.grantRunEndWG.Add(1)
+	return true
+}
+
+// closeGrantRunEnd stops new run-end goroutines from being counted. Close calls it
+// when it begins, before it waits on grantRunEndWG.
+func (s *Server) closeGrantRunEnd() {
+	s.grantRunEndMu.Lock()
+	defer s.grantRunEndMu.Unlock()
+	s.grantRunEndClosed = true
 }
 
 // endRun ends the run binding on store, the run store that opened it with Begin: the

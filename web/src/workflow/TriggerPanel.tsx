@@ -8,7 +8,7 @@
  * GET/PUT/DELETE /api/v1/triggers/{id}, and POST /api/v1/triggers/{id}/enable|disable.
  *
  * Owner and pinned version (Issue #6490): every trigger runs one pinned published
- * workflow version, started with its owner's access. The list shows both, marks a
+ * workflow version, started on its owner's authority. The list shows both, marks a
  * trigger that does not run (no owner, no pinned version, stopped) and its last
  * fire; Claim (POST /api/v1/triggers/{id}/claim) makes the caller the owner and
  * pins a version; Run now (POST /api/v1/triggers/{id}/execute) answers a refused
@@ -32,7 +32,14 @@ import TriggerScopeFields, {
   type ScopeAuthority,
 } from './TriggerScopeFields.tsx'
 import type { RunTenantOption } from './runTenants.ts'
-import { parseTriggerItem, useTriggerList, type TriggerAuthority, type TriggerItem, type TriggerScope } from './useWorkflows.ts'
+import {
+  parseTriggerItem,
+  useTriggerList,
+  type TriggerAuthority,
+  type TriggerFireRun,
+  type TriggerItem,
+  type TriggerScope,
+} from './useWorkflows.ts'
 import {
   TriggerRequestError,
   addScopeAndAuthority,
@@ -44,7 +51,7 @@ import {
   triggerReasonSentence,
   stoppedSentence,
 } from './useTriggers.ts'
-import { parseApiError } from './workflowErrors.ts'
+import { parseApiError, publicationNote } from './workflowErrors.ts'
 
 const TRIGGER_TYPES = ['schedule', 'webhook', 'siem', 'manual'] as const
 
@@ -66,7 +73,7 @@ const VERSION_HELP =
   'A trigger always runs this published version. Publishing a newer version does not change it.'
 const CLAIM_REACTIVATES = 'A trigger the controller had stopped becomes active again.'
 const CLAIM_SENTENCE =
-  'You become the owner. Your access lets the trigger start runs, and it stops if your account is disabled.'
+  'You become the owner. A later change to your access does not stop the trigger; only a revocation of what you set up does.'
 
 /* Why a version cannot be pinned, or null when it can. */
 function versionProblem(version: string): string | null {
@@ -1117,6 +1124,19 @@ function RunsIn({ scope }: { scope: TriggerScope | undefined }) {
   )
 }
 
+/* The run's execution, or why it did not start, with the refused execution if recorded. */
+function FireRunResult({ run }: { run: TriggerFireRun }) {
+  const id = run.execution_id !== undefined ? <span className="mono2">{run.execution_id}</span> : null
+  if (run.error_reason === undefined) return id
+  return (
+    <>
+      {triggerReasonSentence(run.error_reason)}
+      {run.error_detail !== undefined && ` ${run.error_detail}`}
+      {id !== null && <> (execution {id})</>}
+    </>
+  )
+}
+
 /* "started", or "<outcome>: <reason sentence>", with the time and any dropped tenants. */
 function LastFire({ trigger, onOpenRuns }: { trigger: TriggerItem; onOpenRuns: (fanoutId: string) => void }) {
   const fire = trigger.last_fire
@@ -1129,12 +1149,19 @@ function LastFire({ trigger, onOpenRuns }: { trigger: TriggerItem; onOpenRuns: (
       : `${fire.outcome}: ${triggerReasonSentence(fire.reason)}`
   const tone = fire.outcome === 'started' ? 'ok' : fire.outcome === 'refused' || fire.outcome === 'failed' ? 'crit' : 'neutral'
   const dropped = fire.dropped ?? []
+  // Why the pinned version did not verify and what to publish first (Issue #6490).
+  const why = fire.publication !== undefined && !fire.publication.verifies ? (fire.publication.message ?? '') : ''
   return (
     <div data-testid="trigger-last-fire">
       <span className="mono2">{timeLabel(fire.at)}</span>{' '}
       <span className={`pill ${tone}`}>
         {outcome}
       </span>
+      {why !== '' && (
+        <div className="mut" data-testid="trigger-last-fire-publication">
+          {why}
+        </div>
+      )}
       {dropped.length > 0 && (
         <div className="mut" data-testid="trigger-last-fire-dropped">
           Not run in:{' '}
@@ -1151,11 +1178,7 @@ function LastFire({ trigger, onOpenRuns }: { trigger: TriggerItem; onOpenRuns: (
           {(fire.runs ?? []).map((r) => (
             <li key={r.tenant} data-testid="trigger-last-fire-run">
               <span className="mono2">{r.tenant}</span>:{' '}
-              {r.execution_id !== undefined ? (
-                <span className="mono2">{r.execution_id}</span>
-              ) : (
-                triggerReasonSentence(r.error_reason ?? '')
-              )}
+              <FireRunResult run={r} />
             </li>
           ))}
         </ul>
@@ -1245,7 +1268,23 @@ function TriggerRow({
               {m.text}
             </span>
           ))}
+          {publicationNote(trigger.pinned_publication) !== '' && (
+            // An enabled trigger whose pinned version does not verify fails with nobody
+            // watching: say what to publish before it fires.
+            <span
+              className="pill warn"
+              title={trigger.pinned_publication?.message ?? ''}
+              data-testid="trigger-pinned-publication"
+            >
+              {publicationNote(trigger.pinned_publication)}
+            </span>
+          )}
         </div>
+        {trigger.pinned_publication?.message && !trigger.pinned_publication.verifies && (
+          <div className="mut" data-testid="trigger-pinned-publication-message">
+            {trigger.pinned_publication.message}
+          </div>
+        )}
       </td>
       <td className="wf-trigger-fire">
         <LastFire trigger={trigger} onOpenRuns={onOpenRuns} />

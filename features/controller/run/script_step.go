@@ -45,6 +45,14 @@ type ScriptStep struct {
 	// operator-origin marker. Only the workflow script step sets it, from the run's
 	// recorded origin; empty for every other run.
 	OperatorPrincipal string
+	// PersonRun is the person's verified signature over this run (Epic #6900); the
+	// queue entries record it (scriptmodule.MetaPersonRunSignature) so a locked
+	// target can be sent the proof. Only the workflow run step sets it, under the
+	// same condition as OperatorPrincipal; nil for every other run.
+	PersonRun *scriptmodule.PersonRunSignature
+	// PersonRunManifests are the signed WebAuthn roster manifests of a WebAuthn
+	// PersonRun, by device ID: each device's entry records its own.
+	PersonRunManifests map[string]string
 }
 
 // ScriptRunPin binds a script step's run to the library object it delivers.
@@ -115,24 +123,14 @@ func StartScriptStep(ctx context.Context, manager *Manager, executionQueue *scri
 	}
 
 	progress := &synthesisProgress{}
-	deduplicated := false
 	for _, device := range step.Devices {
-		duplicate, err := step.queueDevice(manager, executionQueue, progress, runID, now, device, resolvedByDevice[device.ID])
-		if err != nil {
+		if err := step.queueDevice(manager, executionQueue, progress, runID, now, device, resolvedByDevice[device.ID]); err != nil {
 			return "", rollbackSynthesis(manager, executionQueue, runID, progress, err)
 		}
-		deduplicated = deduplicated || duplicate
 	}
 
-	if err := manager.store.UpdateRunStatus(runID, RunStatusRunning); err != nil {
-		return "", rollbackSynthesis(manager, executionQueue, runID, progress, fmt.Errorf("synthesize script run: update run status: %w", err))
-	}
-	// A de-duplicated job is already terminal, so the run may be finished: a run
-	// whose every job was de-duplicated ends cancelled here.
-	if deduplicated {
-		if err := manager.refreshRun(runID); err != nil {
-			return "", rollbackSynthesis(manager, executionQueue, runID, progress, fmt.Errorf("synthesize script run: %w", err))
-		}
+	if err := progress.start(manager, runID); err != nil {
+		return "", rollbackSynthesis(manager, executionQueue, runID, progress, fmt.Errorf("synthesize script run: %w", err))
 	}
 	return runID, nil
 }
@@ -160,9 +158,9 @@ func (s *ScriptStep) runRecord(runID string, now time.Time) *RunRecord {
 
 // queueDevice creates the job of one device and queues its execution. When the
 // device's queue already holds the same execution not yet sent, nothing is queued
-// and the job ends cancelled with result code "deduplicated"; duplicate reports it.
+// and the job ends cancelled with result code "deduplicated" (enqueueJob).
 func (s *ScriptStep) queueDevice(manager *Manager, executionQueue *scriptmodule.ExecutionQueue, progress *synthesisProgress,
-	runID string, now time.Time, device fleet.StewardResult, params map[string]string) (duplicate bool, err error) {
+	runID string, now time.Time, device fleet.StewardResult, params map[string]string) error {
 	jobID := uuid.New().String()
 	executionID := uuid.New().String()
 	job := &JobRecord{
@@ -177,29 +175,35 @@ func (s *ScriptStep) queueDevice(manager *Manager, executionQueue *scriptmodule.
 	}
 	progress.jobIDs = append(progress.jobIDs, jobID)
 	if err := manager.store.CreateJob(job); err != nil {
-		return false, fmt.Errorf("synthesize script run: create job for device %s: %w", device.ID, err)
+		return fmt.Errorf("synthesize script run: create job for device %s: %w", device.ID, err)
 	}
 	spec := scriptExecutionSpec{
 		executionID: executionID, runID: runID, jobID: jobID, tenantID: s.TenantID,
 		scriptRef: s.ScriptRef, shell: s.Shell, params: params, pin: s.Pin, workflow: s.Workflow, operatorPrincipal: s.OperatorPrincipal,
+		personRun: s.personRunFor(device.ID),
 	}
 	if s.ScriptMeta != nil {
 		spec.idempotent = s.ScriptMeta.Idempotent
 		spec.timeout = s.ScriptMeta.Timeout
 	}
 	qe := newScriptExecution(spec)
-	duplicate, err = progress.enqueue(device.ID, qe.ExecutionID, func() error {
+	if err := progress.enqueueJob(manager, device.ID, jobID, qe.ExecutionID, func() error {
 		return executionQueue.QueueStepExecution(s.Step, device.ID, qe)
-	})
-	if err != nil {
-		return false, fmt.Errorf("synthesize script run: enqueue for device %s: %w", device.ID, err)
+	}); err != nil {
+		return fmt.Errorf("synthesize script run: enqueue for device %s: %w", device.ID, err)
 	}
-	if duplicate {
-		if err := manager.markJobDeduplicated(jobID); err != nil {
-			return true, fmt.Errorf("synthesize script run: device %s: %w", device.ID, err)
-		}
+	return nil
+}
+
+// personRunFor is the person run signature device's entry records: PersonRun with
+// the device's own WebAuthn manifest. nil when the run carries none.
+func (s *ScriptStep) personRunFor(deviceID string) *scriptmodule.PersonRunSignature {
+	if s.PersonRun == nil || s.OperatorPrincipal == "" {
+		return nil
 	}
-	return duplicate, nil
+	sig := *s.PersonRun
+	sig.WebAuthnManifest = s.PersonRunManifests[deviceID]
+	return &sig
 }
 
 // resolveDeviceParams resolves the parameters of every device, failing on the first
@@ -227,6 +231,7 @@ type scriptExecutionSpec struct {
 	pin                                 ScriptRunPin
 	workflow                            *WorkflowOrigin
 	operatorPrincipal                   string
+	personRun                           *scriptmodule.PersonRunSignature
 	timeout                             time.Duration // the script's declared timeout; zero means the default
 }
 
@@ -242,11 +247,15 @@ func newScriptExecution(spec scriptExecutionSpec) *scriptmodule.QueuedExecution 
 		"tenant_id":             spec.tenantID,
 		"workflow_execution_id": spec.workflow.ExecutionID,
 		"workflow_name":         spec.workflow.Name,
+		// The job records when the script is sent and is closed when the queue
+		// entry expires.
+		scriptmodule.MetaJobSendTracked: true,
 	}
 	if spec.idempotent {
 		meta["idempotent"] = true
 	}
 	stampOperatorPrincipal(meta, spec.operatorPrincipal)
+	scriptmodule.StampPersonRunSignature(meta, spec.personRun)
 	// Every entry records the run's origin (Epic #6900): the dispatcher sends it only
 	// while that origin is live, and its relay grant carries it.
 	qe := (&scriptmodule.QueuedExecution{

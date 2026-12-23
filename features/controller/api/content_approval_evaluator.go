@@ -295,8 +295,12 @@ func verifyUnderKeys(vs *script.VersionedScript, keys []script.TrustedKeyEntry) 
 // must verify (a bad one is denied, never a fallback); the version must opt in
 // with preapproved_for_automation in every mode; a verified Publication then
 // approves in every mode, and an unpublished version follows the owner's library
-// mode (signed, approve or comment). Sub-workflow steps do not exist in
-// restricted runs, so only the one version is evaluated.
+// mode (signed, approve or comment). Only the one version is evaluated: a version that
+// calls other workflows starts under a grant only when its Publication binds them, and
+// then each bound version needs only to verify, not an approval of its own (the one
+// start check, boundCallsRefusal, checks them; the engine runs each call at its bound
+// version and refuses any other call a grant-bound run reaches). The approval of the
+// calling version covers the composition its Publication signed.
 //
 // Every infrastructure failure returns a denied Decision together with the
 // error; a caller must treat either as "do not run".
@@ -323,7 +327,7 @@ func (e *ContentApprovalEvaluator) EvaluateWorkflow(ctx context.Context, runTena
 		}
 	}
 	if !vw.PreapprovedForAutomation {
-		d.State, d.Reason = ContentDecisionPending, "workflow does not request pre-approval for automation"
+		d.State, d.Reason = ContentDecisionPending, workflow.ApprovalReasonNotOptedIn
 		return d, nil
 	}
 	if published {

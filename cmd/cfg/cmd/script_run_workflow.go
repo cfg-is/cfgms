@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -305,7 +306,7 @@ func runStartedUnfollowable(err error) (execID string, ok bool) {
 // 403: with --yes the run goes ahead without the local preview and the matches are nil; without
 // --yes nothing runs, because there is no count to confirm.
 func resolveRunScriptTargets(client *APIClient) ([]StewardInfo, error) {
-	matches, err := resolveOrFailFast(context.Background(), client, runScriptResolveSelector(stewardRunTarget, stewardRunTenant))
+	matches, err := resolveActionTargets(context.Background(), client, runScriptResolveSelector(stewardRunTarget, stewardRunTenant))
 	var refused *apiStatusError
 	if errors.As(err, &refused) && refused.Status == http.StatusForbidden {
 		if !stewardYes {
@@ -318,8 +319,26 @@ func resolveRunScriptTargets(client *APIClient) ([]StewardInfo, error) {
 	if err != nil {
 		return nil, err
 	}
+	if matches, err = runTenantMatches(matches, stewardRunTarget, stewardRunTenant); err != nil {
+		return nil, err
+	}
 	if err := confirmMultiHost(matches, stewardYes); err != nil {
 		return nil, err
+	}
+	return matches, nil
+}
+
+// runTenantMatches keeps the matches the run reaches when --tenant names its tenant. The
+// resolved selector <tenant>/<target> matches the tenants below it too; the run selects
+// devices of the run tenant only. No match left is the error of a selector that matched
+// none.
+func runTenantMatches(matches []StewardInfo, target, tenant string) ([]StewardInfo, error) {
+	if tenant == "" {
+		return matches, nil
+	}
+	matches = slices.DeleteFunc(matches, func(m StewardInfo) bool { return m.TenantID != tenant })
+	if len(matches) == 0 {
+		return nil, noStewardsMatchedError(runScriptResolveSelector(target, tenant))
 	}
 	return matches, nil
 }

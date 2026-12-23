@@ -111,6 +111,61 @@ func TestParse_DNAKey_Repeatable(t *testing.T) {
 	assert.Equal(t, map[string]string{"zone": "us-east", "tier": "premium"}, f.DNAAttributes)
 }
 
+// TestParse_RepeatedSingleValueTerm_IsError: a term that takes one value is refused when
+// it is given more than once, also with equal values, and the error names the term.
+func TestParse_RepeatedSingleValueTerm_IsError(t *testing.T) {
+	for expr, term := range map[string]string{
+		"name:a name:b":                 "name",
+		"name:a name:a":                 "name",
+		"web-01 name:web-02":            "name",
+		"web-01 web-02":                 "name",
+		`name:"a"name:b`:                "name",
+		"os:linux os:windows":           "os",
+		"platform:linux platform:linux": "platform",
+		"arch:amd64 arch:arm64":         "arch",
+		"dna.role:a dna.role:b":         "dna.role",
+		"dna.role:a tag:x dna.role:a":   "dna.role",
+		"client-1 / name:web-01":        "name",
+		"client-1 /web-01":              "name",
+		`client-1 \ os:linux`:           "name",
+		"msp-a/os:linux os:windows":     "os",
+	} {
+		t.Run(expr, func(t *testing.T) {
+			f, _, err := Parse(expr)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), `selector term "`+term+`" takes one value`)
+			assert.Equal(t, fleet.Filter{}, f, "a refused selector yields no filter")
+		})
+	}
+}
+
+// TestParse_RepeatableTerms: id, tag and different dna.<key> terms repeat, and one of
+// each single-value term parses.
+func TestParse_RepeatableTerms(t *testing.T) {
+	for expr, want := range map[string]fleet.Filter{
+		"id:a id:b":             {IDs: []string{"a", "b"}},
+		"tag:a tag:b":           {Tags: []string{"a", "b"}},
+		"dna.role:a dna.zone:b": {DNAAttributes: map[string]string{"role": "a", "zone": "b"}},
+		"web-01 os:linux platform:linux arch:amd64 dna.os:linux": {Name: "web-01", OS: "linux", Platform: "linux",
+			Architecture: "amd64", DNAAttributes: map[string]string{"os": "linux"}},
+	} {
+		t.Run(expr, func(t *testing.T) {
+			f, _, err := Parse(expr)
+			require.NoError(t, err)
+			assert.Equal(t, want, f)
+		})
+	}
+}
+
+// TestParse_SpaceAfterTenantSeparator: a space after the separator leaves the path whole,
+// so the selector keeps its tenant and its one name.
+func TestParse_SpaceAfterTenantSeparator(t *testing.T) {
+	f, tenantPath, err := Parse("client-1/ name:web-01")
+	require.NoError(t, err)
+	assert.Equal(t, "client-1", tenantPath)
+	assert.Equal(t, fleet.Filter{Name: "web-01"}, f)
+}
+
 func TestParse_DNAKey_Quoted(t *testing.T) {
 	f, _, err := Parse(`dna.label:"web server"`)
 	require.NoError(t, err)

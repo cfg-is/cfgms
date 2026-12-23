@@ -5,7 +5,6 @@ package business
 
 import (
 	"context"
-	"strings"
 	"time"
 )
 
@@ -63,6 +62,25 @@ const DeliveryDetailSigningFormRefusedReissue = "signing_form_refused_reissue"
 // written by the controller itself, never taken from a steward's report, so it is
 // not one of the steward rejection reason codes.
 const DeliveryDetailCommandTypeUnsupportedByPeer = "command_type_unsupported_by_peer"
+
+// DeliveryDetailPushCrossingNotActive is the DeliveryDetail of a rejected config
+// push record whose push came from a root caller subject to the ADR-025 crossing
+// boundary, when no crossing that admits that caller was active for the steward's
+// tenant at the time of a later delivery: the controller did not send it, and it
+// ends here instead of staying pending for every reconnect. Operator text: "no
+// active tenant crossing; push again". It is written by the controller itself,
+// never taken from a steward's report, so it is not one of the steward rejection
+// reason codes.
+const DeliveryDetailPushCrossingNotActive = "push_crossing_not_active"
+
+// DeliveryDetailPushOriginUnknown is the DeliveryDetail of a rejected config push
+// record for a steward of a tenant below root, when the push record is missing or
+// does not show whether its caller was subject to the ADR-025 crossing boundary:
+// the controller did not send it, and it ends here because the answer can never
+// become known. Operator text: "origin of the push unknown; push again". It is
+// written by the controller itself, never taken from a steward's report, so it is
+// not one of the steward rejection reason codes.
+const DeliveryDetailPushOriginUnknown = "push_origin_unknown_push_again"
 
 // CommandRecord persists the full lifecycle of a command dispatched to a steward.
 // It is the durable state backing the steward command handler so that dispatch
@@ -123,8 +141,9 @@ type CommandStore interface {
 	// single database transaction: every record commits, or none do (Issue #3757,
 	// ADR-031 Decision 2). This is the seam a caller like handleConfigPush uses so
 	// that the durable delivery row(s) for a fan-out commit together as one fact
-	// rather than leaving a partial set of stewards silently un-queued. Each
-	// record follows the same defaulting rules as CreateCommandRecord.
+	// rather than leaving a partial set of stewards silently un-queued. The records
+	// may belong to different tenants (a write on a tenant's subtree). Each record
+	// follows the same defaulting rules as CreateCommandRecord.
 	CreateCommandRecords(ctx context.Context, records []*CommandRecord) error
 
 	// CreatePushAndCommandRecords atomically creates a PushRecord (the "config
@@ -166,23 +185,24 @@ type CommandStore interface {
 	// unreachable — the row survived any controller restart in the interim, so
 	// nothing queued for it is ever silently lost.
 	//
-	// stewardTenant is the steward's CURRENT tenant path and is mandatory:
-	// implementations must restrict the result to records whose TenantID is that
-	// tenant or one of its ancestors (TenantPathChain) — the only tenants that can
+	// tenantChain is the steward's CURRENT tenant and its ancestors, leaf first,
+	// built by the caller from the tenant hierarchy (TenantStore.GetTenantPath). It
+	// is mandatory: implementations must restrict the result to records whose
+	// TenantID is in it, compared for equality — the only tenants that can
 	// legitimately have targeted a steward living there, since a push fans out over
 	// a tenant subtree. steward_id alone is not a tenant boundary: the binding is
 	// mutable (POST /api/v1/stewards/{id}/move, Issue #2341), so rows written under
 	// a previous tenant keep that tenant_id while staying attached to the same
-	// steward_id, and an unfiltered read hands the previous tenant's path and the
+	// steward_id, and an unfiltered read hands the previous tenant's ID and the
 	// issuing operator's principal ID to a caller in the new tenant.
 	//
 	// The filter belongs in the query itself — neither SQL backend has a
 	// compensating control (the Postgres read path does not set app.current_tenant,
 	// and its command_records SELECT policy is permissive when that setting is
 	// unset; SQLite has no row-level security at all). Returns
-	// ErrCommandTenantIDRequired when stewardTenant is empty: an unscoped read of
-	// this set is never correct.
-	ListPendingDeliveries(ctx context.Context, stewardID, stewardTenant string) ([]*CommandRecord, error)
+	// ErrCommandTenantIDRequired when tenantChain is empty or holds an empty ID: an
+	// unscoped read of this set is never correct.
+	ListPendingDeliveries(ctx context.Context, stewardID string, tenantChain []string) ([]*CommandRecord, error)
 
 	// GetCommandRecord retrieves the current state of a command by ID.
 	GetCommandRecord(ctx context.Context, id string) (*CommandRecord, error)
@@ -247,34 +267,6 @@ var (
 		Code:    "COMMAND_TENANT_ID_REQUIRED",
 	}
 )
-
-// TenantPathChain returns tenantID followed by each of its ancestor tenant paths,
-// leaf first: "root/msp-a/client-1" yields
-// ["root/msp-a/client-1", "root/msp-a", "root"].
-//
-// It is the exact set of tenants a command record may carry while legitimately
-// targeting a steward that lives in tenantID. Pushes fan out over a tenant
-// subtree (handleConfigPush scopes to the config's tenant and all descendants)
-// and stamp the record with the issuing config's tenant, so a record aimed at
-// this steward is stamped with the steward's own tenant or one of its ancestors —
-// never a sibling tenant, and never a tenant the steward has since been moved out
-// of. An empty tenantID yields an empty chain, so a caller that passes one
-// matches nothing rather than everything.
-func TenantPathChain(tenantID string) []string {
-	if tenantID == "" {
-		return nil
-	}
-	chain := []string{tenantID}
-	for parent := tenantID; ; {
-		idx := strings.LastIndex(parent, "/")
-		if idx <= 0 {
-			break
-		}
-		parent = parent[:idx]
-		chain = append(chain, parent)
-	}
-	return chain
-}
 
 // CommandValidationError represents a validation failure for CommandStore operations.
 type CommandValidationError struct {

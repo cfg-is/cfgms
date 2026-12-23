@@ -96,7 +96,15 @@ type Provider struct {
 	grpcConn      *grpc.ClientConn
 	grpcClient    transportpb.StewardTransportClient
 	controlStream grpc.BidiStreamingClient[transportpb.ControlMessage, transportpb.ControlMessage]
-	sendMu        sync.Mutex // serializes writes to controlStream
+	// controlSendSlot is a one-place send slot: its holder is the only sender inside
+	// controlStream.Send. Each stream has its own, so a send stuck on an old stream
+	// cannot hold back the new one.
+	controlSendSlot chan struct{}
+	// sendMu guards the fields of the current connection (grpcConn, grpcClient,
+	// controlStream, controlSendSlot, the stream* facts) and addr while the client
+	// reconnects. It does not serialize sends. Never hold it while waiting for the
+	// slot or inside Send: closing the connection takes it and ends a stuck Send.
+	sendMu        sync.Mutex
 	reconnectMu   sync.Mutex // ensures only one reconnectLoop runs at a time
 	connState     atomic.Int32
 	onStateChange func(ConnectionState)
@@ -830,12 +838,7 @@ func (p *Provider) dialAndOpenStream() error {
 		return fmt.Errorf("failed to open ControlChannel: %w", err)
 	}
 
-	var chain []*x509.Certificate
-	if pr, ok := peer.FromContext(stream.Context()); ok {
-		if ti, ok := pr.AuthInfo.(credentials.TLSInfo); ok {
-			chain = ti.State.PeerCertificates
-		}
-	}
+	chain := peerCertChain(stream.Context())
 	anchorOK := p.anchorCheck(chain)
 
 	// The declaration is the stream's first message, sent before the stream is
@@ -846,12 +849,27 @@ func (p *Provider) dialAndOpenStream() error {
 	p.grpcConn = conn
 	p.grpcClient = transportpb.NewStewardTransportClient(conn)
 	p.controlStream = stream
+	p.controlSendSlot = make(chan struct{}, 1)
 	p.streamGen = gen
 	p.streamChain = chain
 	p.streamAnchorOK = anchorOK
 	p.sendMu.Unlock()
 
 	return nil
+}
+
+// peerCertChain returns the certificate chain the stream's peer presented, or nil
+// when ctx carries no TLS peer.
+func peerCertChain(ctx context.Context) []*x509.Certificate {
+	pr, ok := peer.FromContext(ctx)
+	if !ok {
+		return nil
+	}
+	ti, ok := pr.AuthInfo.(credentials.TLSInfo)
+	if !ok {
+		return nil
+	}
+	return ti.State.PeerCertificates
 }
 
 // clientReceiveLoop reads messages from the ControlChannel and dispatches them.
@@ -1281,17 +1299,33 @@ func (p *Provider) getState() ConnectionState {
 	return ConnectionState(p.connState.Load())
 }
 
-// sendControlMessage sends a ControlMessage on the client stream under sendMu.
-// It handles the TOCTOU race where closeClientConn may nil the stream between
-// the checkClientConnected call and the actual send.
-func (p *Provider) sendControlMessage(msg *transportpb.ControlMessage) error {
+// sendControlMessage sends msg on the client stream that is current when it is called.
+// sendMu covers only reading the stream and its slot; the slot keeps at most one
+// Send running on that stream. A free slot is taken even when ctx has ended. ctx
+// bounds the wait for a taken slot, not a Send in progress, which ends when it
+// completes or its stream ends. msg never moves to a later stream: once its stream
+// has ended, Send returns an error and the caller handles it.
+func (p *Provider) sendControlMessage(ctx context.Context, msg *transportpb.ControlMessage) error {
 	p.sendMu.Lock()
-	stream := p.controlStream
+	stream, slot := p.controlStream, p.controlSendSlot
 	p.sendMu.Unlock()
 
+	// closeClientConn may have cleared the stream after the caller's
+	// checkClientConnected.
 	if stream == nil {
 		return fmt.Errorf("provider is %s", p.getState())
 	}
+
+	select {
+	case slot <- struct{}{}:
+	default:
+		select {
+		case slot <- struct{}{}:
+		case <-ctx.Done():
+			return fmt.Errorf("waiting for the control stream: %w", ctx.Err())
+		}
+	}
+	defer func() { <-slot }()
 	return stream.Send(msg)
 }
 
@@ -1584,7 +1618,7 @@ func (p *Provider) PublishEvent(ctx context.Context, event *types.Event) error {
 		Payload: &transportpb.ControlMessage_Event{Event: eventToProto(event)},
 	}
 
-	if err := p.sendControlMessage(msg); err != nil {
+	if err := p.sendControlMessage(ctx, msg); err != nil {
 		p.deliveryFailures.Add(1)
 		return fmt.Errorf("failed to publish event: %w", err)
 	}
@@ -1626,7 +1660,7 @@ func (p *Provider) SendHeartbeat(ctx context.Context, heartbeat *types.Heartbeat
 		Payload: &transportpb.ControlMessage_Heartbeat{Heartbeat: heartbeatToProto(heartbeat)},
 	}
 
-	if err := p.sendControlMessage(msg); err != nil {
+	if err := p.sendControlMessage(ctx, msg); err != nil {
 		p.deliveryFailures.Add(1)
 		return fmt.Errorf("failed to send heartbeat: %w", err)
 	}
@@ -1649,6 +1683,7 @@ func (p *Provider) SendCapabilities(ctx context.Context, caps *types.StewardCapa
 	cp := *caps
 	cp.CommandTypes = append([]int32(nil), caps.CommandTypes...)
 	cp.SigningPayloadVersions = append([]uint32(nil), caps.SigningPayloadVersions...)
+	cp.Features = append([]string(nil), caps.Features...)
 	p.declaredCapsMu.Lock()
 	p.declaredCaps = &cp
 	p.declaredCapsMu.Unlock()
@@ -1660,7 +1695,7 @@ func (p *Provider) SendCapabilities(ctx context.Context, caps *types.StewardCapa
 	msg := &transportpb.ControlMessage{
 		Payload: &transportpb.ControlMessage_Capabilities{Capabilities: capabilitiesToProto(&cp)},
 	}
-	if err := p.sendControlMessage(msg); err != nil {
+	if err := p.sendControlMessage(ctx, msg); err != nil {
 		p.deliveryFailures.Add(1)
 		return fmt.Errorf("failed to send capabilities: %w", err)
 	}
@@ -1736,7 +1771,7 @@ func (p *Provider) SendResponse(ctx context.Context, response *types.Response) e
 		Payload: &transportpb.ControlMessage_Response{Response: responseToProto(response)},
 	}
 
-	if err := p.sendControlMessage(msg); err != nil {
+	if err := p.sendControlMessage(ctx, msg); err != nil {
 		p.deliveryFailures.Add(1)
 		return fmt.Errorf("failed to send response: %w", err)
 	}
