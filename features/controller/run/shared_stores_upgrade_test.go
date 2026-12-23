@@ -77,34 +77,44 @@ func (p previousBuildNode) insert(e *previousQueueEntry, payload string) error {
 	return err
 }
 
-func (p previousBuildNode) collect(rows *sql.Rows) ([]*previousQueueEntry, error) {
+// previousBuildCollect is the previous store's scan: it does not read the payload.
+func previousBuildCollect(rows *sql.Rows) ([]*business.ExecutionQueueEntry, error) {
 	defer func() { _ = rows.Close() }()
-	entries := make([]*previousQueueEntry, 0)
+	var entries []*business.ExecutionQueueEntry
 	for rows.Next() {
 		b := &business.ExecutionQueueEntry{}
 		var dispatchedAt, completedAt sql.NullTime
-		var payload []byte
 		if err := rows.Scan(&b.ExecutionID, &b.DeviceID, &b.ParamHash, &b.State, &b.QueuedAt, &b.ExpiresAt,
-			&dispatchedAt, &completedAt, &payload); err != nil {
+			&dispatchedAt, &completedAt, &b.Payload); err != nil {
 			return nil, err
 		}
+		if dispatchedAt.Valid {
+			b.DispatchedAt = &dispatchedAt.Time
+		}
+		if completedAt.Valid {
+			b.CompletedAt = &completedAt.Time
+		}
+		entries = append(entries, b)
+	}
+	return entries, rows.Err()
+}
+
+// previousBuildDecode is the previous adapter's decode, which runs after the
+// store returned: one entry it cannot decode fails the call.
+func previousBuildDecode(stored []*business.ExecutionQueueEntry) ([]*previousQueueEntry, error) {
+	entries := make([]*previousQueueEntry, 0, len(stored))
+	for _, b := range stored {
 		e := &previousQueueEntry{}
-		if err := json.Unmarshal(payload, e); err != nil {
+		if err := json.Unmarshal(b.Payload, e); err != nil {
 			return nil, fmt.Errorf("execution queue: decode entry %s: %w", b.ExecutionID, err)
 		}
 		e.ExecutionID = b.ExecutionID
 		e.DeviceID = b.DeviceID
 		e.State = b.State
-		e.DispatchedAt, e.CompletedAt = nil, nil
-		if dispatchedAt.Valid {
-			e.DispatchedAt = &dispatchedAt.Time
-		}
-		if completedAt.Valid {
-			e.CompletedAt = &completedAt.Time
-		}
+		e.DispatchedAt, e.CompletedAt = b.DispatchedAt, b.CompletedAt
 		entries = append(entries, e)
 	}
-	return entries, rows.Err()
+	return entries, nil
 }
 
 func (p previousBuildNode) dequeue(deviceID string) ([]*previousQueueEntry, error) {
@@ -128,7 +138,7 @@ func (p previousBuildNode) dequeue(deviceID string) ([]*previousQueueEntry, erro
 	if err != nil {
 		return nil, err
 	}
-	entries, err := p.collect(rows)
+	entries, err := previousBuildCollect(rows)
 	if err != nil {
 		return nil, err
 	}
@@ -149,7 +159,10 @@ func (p previousBuildNode) dequeue(deviceID string) ([]*previousQueueEntry, erro
 			return nil, err
 		}
 	}
-	return entries, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return previousBuildDecode(entries)
 }
 
 func (p previousBuildNode) list(deviceID string) ([]*previousQueueEntry, error) {
@@ -168,7 +181,11 @@ func (p previousBuildNode) list(deviceID string) ([]*previousQueueEntry, error) 
 	if err != nil {
 		return nil, err
 	}
-	return p.collect(rows)
+	entries, err := previousBuildCollect(rows)
+	if err != nil {
+		return nil, err
+	}
+	return previousBuildDecode(entries)
 }
 
 func previousBuildRequireOneRow(res sql.Result) error {
@@ -373,14 +390,32 @@ func TestSealedFormat_EntryIsListedSentAndAcknowledged(t *testing.T) {
 
 // A build that predates the sealed format must fail on a sealed entry, not take it
 // for an entry with nothing in it.
-func TestSealedFormat_PreviousVersionNodeRefusesToReadIt(t *testing.T) {
+// A node of the previous build sends nothing for a sealed entry. It leaves the
+// entry claimed, and a node of this build sends it once.
+func TestSealedFormat_PreviousVersionNodeSendsNothingAndTheEntryIsSentOnce(t *testing.T) {
 	c := newUpgradeCluster(t)
-	insertSealedRow(t, c.db, c.secrets, "exec-sealed", "device-sealed", business.ExecutionQueueStateQueued, randomValue(t))
+	value := randomValue(t)
+	insertSealedRow(t, c.db, c.secrets, "exec-sealed", "device-sealed", business.ExecutionQueueStateQueued, value)
 
-	_, err := c.previous.list("")
+	listed, err := c.previous.list("")
 	require.ErrorContains(t, err, "decode entry exec-sealed")
-	_, err = c.previous.dequeue("device-sealed")
+	assert.Empty(t, listed)
+	sent, err := c.previous.dequeue("device-sealed")
 	require.ErrorContains(t, err, "decode entry exec-sealed")
+	assert.Empty(t, sent)
+	assert.Equal(t, business.ExecutionQueueStateDispatched, c.rowState(t, "exec-sealed"))
+
+	n, err := c.newNode.store.RequeueStale(0)
+	require.NoError(t, err)
+	assert.Equal(t, 1, n)
+	claimed, err := c.newNode.queue.DequeueForDevice("device-sealed")
+	require.NoError(t, err)
+	require.Len(t, claimed, 1)
+	assert.Equal(t, value, claimed[0].Parameters["password"])
+	require.NoError(t, c.newNode.queue.AcknowledgeCompletion("exec-sealed", "device-sealed", scriptmodule.QueueStateCompleted, nil))
+	n, err = c.newNode.store.RequeueStale(0)
+	require.NoError(t, err)
+	assert.Zero(t, n, "nothing is left to send")
 }
 
 func TestSealedFormat_EntryIsCancelled(t *testing.T) {

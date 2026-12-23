@@ -2613,8 +2613,9 @@ func (w *apiWiring) wireDNAGraphRunAndRollback() error {
 
 	// Issue #1673: Wire run/job/execution model into API server.
 	// The run store opens a dedicated connection to the same SQLite database.
-	if runManager := initializeRunManager(context.Background(), s.cfg, s.storageManager, s.executionQueue, logger); runManager != nil {
+	if runManager := initializeRunManager(context.Background(), s.cfg, s.storageManager, s.executionQueue, s.routerSecretStore, logger); runManager != nil {
 		s.runManager = runManager
+		w.openedStores.add(runManager.Close)
 		httpServer.SetRunManager(runManager, s.executionQueue)
 		// Wire the run manager as the dispatcher's completion sink so steward
 		// completion events advance run/job status to terminal (Issue #1673).
@@ -6566,12 +6567,14 @@ func (s *Server) GetTransportListenAddr() string {
 
 // initializeRunManager opens a dedicated SQLite connection for the run store,
 // initializes the schema, and returns a run.Manager. Returns nil on failure so
-// the controller starts without run support rather than failing.
+// the controller starts without run support rather than failing. secrets holds the
+// key that opens the encrypted command text of a run.
 func initializeRunManager(
 	ctx context.Context,
 	cfg *config.Config,
 	storageManager *interfaces.StorageManager,
 	executionQueue *scriptmodule.ExecutionQueue,
+	secrets secretsif.SecretStore,
 	logger logging.Logger,
 ) *controllerrun.Manager {
 	// Issue #4528: in cluster mode runs live in the shared database so a run
@@ -6579,7 +6582,7 @@ func initializeRunManager(
 	if cfg.HA.IsClusterMode() && storageManager != nil {
 		if shared := storageManager.GetScriptRunStore(); shared != nil {
 			logger.Info("Run manager initialized with the cluster-shared run store")
-			return controllerrun.NewManager(controllerrun.NewSharedRunStore(shared), executionQueue)
+			return controllerrun.NewManager(controllerrun.NewSharedRunStore(shared, secrets, logger), executionQueue)
 		}
 		logger.Warn("Run manager: cluster mode without a shared run store; runs are visible only on the node that accepted them")
 	}
@@ -6604,7 +6607,7 @@ func initializeRunManager(
 	}
 
 	logger.Info("Run manager initialized", "sqlite_path", cfg.Storage.SQLitePath)
-	return controllerrun.NewManager(store, executionQueue)
+	return controllerrun.NewManager(controllerrun.NewSealedRunStoreSQL(store, secrets, logger), executionQueue)
 }
 
 // initializeTagStore opens a SQLite-backed tag store at cfg.Storage.SQLitePath,

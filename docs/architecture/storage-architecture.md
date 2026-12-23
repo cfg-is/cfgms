@@ -438,7 +438,8 @@ matching numbers in the single-row table `cfgms_schema_version`:
 
 `SchemaVersion` also rises, without a table change, when a build becomes able to read
 a new stored format, so that a later build can tell when every node reads it. Version
-2 marks the builds that read sealed execution queue entries (Issue #7273).
+2 marks the builds that read sealed execution queue entries and encrypted command texts
+in the script run store (Issue #7273).
 
 Each node also reports its own `SchemaVersion` and `MinToleratedSchemaVersion` in the
 shared node registry (`cfgms_node_registry.schema_required` and

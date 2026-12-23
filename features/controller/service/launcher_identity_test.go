@@ -724,3 +724,99 @@ func TestRecordLauncherIdentity_PlacementStatus(t *testing.T) {
 	assert.Equal(t, "v1.4.0", rec.LauncherDeclaredVersion)
 	assert.Equal(t, "no launcher guard can run:[2J no systemd unit directory", rec.LauncherPlacementError)
 }
+
+// TestRecordLauncherIdentity_CommittedVersionSettlesItsPlacementFailure: a
+// placement failure stored for declared version V is stale once the merged
+// change state is committed for V and V runs. It is shown and stored as "ok"
+// without the error, on the registry entry, the durable record and the fleet
+// attributes, whichever heartbeat brings the commit, once the reported
+// running launcher is V. A failure for another version, a change of V that is
+// pending or rolled back, or a committed V that no longer runs (a reinstall
+// with an older launcher) keeps the failure.
+func TestRecordLauncherIdentity_CommittedVersionSettlesItsPlacementFailure(t *testing.T) {
+	ctx := context.Background()
+	sum := strings.Repeat("cd", 32)
+	failedV := business.LauncherReport{
+		LauncherVersion: "v1.3.0", LauncherSHA256: sum,
+		LauncherDeclaredVersion: "v1.4.0", LauncherPlacementState: "failed",
+		LauncherPlacementError: "the launcher guard could not be started",
+	}
+	assertSettled := func(t *testing.T, svc *ControllerService, st *launcherCountingStewardStore, id string) {
+		t.Helper()
+		rec, err := st.GetSteward(ctx, id)
+		require.NoError(t, err)
+		assert.Equal(t, "ok", rec.LauncherPlacementState, "the durable record")
+		assert.Empty(t, rec.LauncherPlacementError)
+		assert.Equal(t, "v1.4.0", rec.LauncherDeclaredVersion)
+		assert.Equal(t, "committed", rec.LauncherChangeState)
+		info, ok := svc.GetStewardInfo(id)
+		require.True(t, ok)
+		assert.Equal(t, "ok", info.LauncherPlacementState, "the registry entry")
+		assert.Empty(t, info.LauncherPlacementError)
+		attrs := FleetDNAAttributes(info, nil)
+		assert.Equal(t, "ok", attrs[FleetLauncherPlacementStateAttr], "the fleet attributes")
+		_, hasErr := attrs[FleetLauncherPlacementErrorAttr]
+		assert.False(t, hasErr)
+	}
+
+	t.Run("commit after the failure", func(t *testing.T) {
+		svc, st := newLauncherIdentityService(t, "dev-s1")
+		svc.RecordLauncherIdentity("dev-s1", failedV)
+		// A restarted steward with no config reports the committed change and
+		// no placement state.
+		svc.RecordLauncherIdentity("dev-s1", business.LauncherReport{
+			LauncherVersion: "v1.4.0", LauncherSHA256: sum,
+			LauncherChangeState: "committed", LauncherChangeVersion: "v1.4.0",
+		})
+		assertSettled(t, svc, st, "dev-s1")
+	})
+	t.Run("failure reported with the commit", func(t *testing.T) {
+		svc, st := newLauncherIdentityService(t, "dev-s2")
+		r := failedV
+		r.LauncherVersion = "v1.4.0"
+		r.LauncherChangeState, r.LauncherChangeVersion = "committed", "v1.4.0"
+		svc.RecordLauncherIdentity("dev-s2", r)
+		assertSettled(t, svc, st, "dev-s2")
+	})
+	t.Run("stale record read by a node with no cache", func(t *testing.T) {
+		svc, st := newLauncherIdentityService(t, "dev-s3")
+		r := failedV
+		r.LauncherChangeState, r.LauncherChangeVersion = "pending", "v1.4.0"
+		svc.RecordLauncherIdentity("dev-s3", r)
+		peer := NewControllerService(logging.NewNoopLogger())
+		peer.SetStewardStore(st)
+		require.NoError(t, peer.LoadFromStorage(ctx))
+		peer.RecordLauncherIdentity("dev-s3", business.LauncherReport{
+			LauncherVersion: "v1.4.0", LauncherSHA256: sum,
+			LauncherChangeState: "committed", LauncherChangeVersion: "v1.4.0",
+		})
+		assertSettled(t, peer, st, "dev-s3")
+	})
+	// Each case reports the running launcher, the change state and the
+	// change version.
+	for name, change := range map[string][3]string{
+		"commit of another version":                {"v1.4.0", "committed", "v1.3.5"},
+		"change pending":                           {"v1.4.0", "pending", "v1.4.0"},
+		"change rolled back":                       {"v1.4.0", "rolled_back", "v1.4.0"},
+		"reinstall with an older launcher":         {"v1.3.0", "committed", "v1.4.0"},
+		"committed version with no launcher known": {"", "committed", "v1.4.0"},
+	} {
+		t.Run(name+" keeps the failure", func(t *testing.T) {
+			svc, st := newLauncherIdentityService(t, "dev-k")
+			r := failedV
+			r.LauncherVersion = change[0]
+			if change[0] == "" {
+				r.LauncherSHA256 = ""
+			}
+			r.LauncherChangeState, r.LauncherChangeVersion = change[1], change[2]
+			svc.RecordLauncherIdentity("dev-k", r)
+			rec, err := st.GetSteward(ctx, "dev-k")
+			require.NoError(t, err)
+			assert.Equal(t, "failed", rec.LauncherPlacementState)
+			assert.Equal(t, failedV.LauncherPlacementError, rec.LauncherPlacementError)
+			info, _ := svc.GetStewardInfo("dev-k")
+			assert.Equal(t, "failed", info.LauncherPlacementState)
+			assert.Equal(t, "failed", FleetDNAAttributes(info, nil)[FleetLauncherPlacementStateAttr])
+		})
+	}
+}

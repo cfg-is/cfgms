@@ -404,6 +404,14 @@ func (b *SQLiteBackend) GetLatestByDeviceID(ctx context.Context, deviceID string
 		LIMIT 1
 	`, deviceID)
 
+	return scanLatestDNARecord(row, deviceID, "")
+}
+
+// scanLatestDNARecord reads the row of a latest-DNA query shared by the SQLite
+// and PostgreSQL backends; errPrefix names the backend in returned errors. A
+// missing row is reported as ErrDNARecordNotFound, any other failure as a read
+// fault.
+func scanLatestDNARecord(row *sql.Row, deviceID, errPrefix string) (*DNARecord, error) {
 	var rec DNARecord
 	var storedAt time.Time
 	var dnaJSON string
@@ -424,15 +432,15 @@ func (b *SQLiteBackend) GetLatestByDeviceID(ctx context.Context, deviceID string
 		&rec.ShardID,
 	); err != nil {
 		if err == sql.ErrNoRows {
-			return nil, fmt.Errorf("no DNA record found for device %s", deviceID)
+			return nil, fmt.Errorf("%s%w for device %s", errPrefix, ErrDNARecordNotFound, deviceID)
 		}
-		return nil, fmt.Errorf("failed to retrieve latest DNA for device %s: %w", deviceID, err)
+		return nil, fmt.Errorf("%sfailed to retrieve latest DNA for device %s: %w", errPrefix, deviceID, err)
 	}
 	rec.StoredAt = storedAt
 
 	var dna commonpb.DNA
 	if err := json.Unmarshal([]byte(dnaJSON), &dna); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal DNA JSON for device %s: %w", deviceID, err)
+		return nil, fmt.Errorf("%sfailed to unmarshal DNA JSON for device %s: %w", errPrefix, deviceID, err)
 	}
 	rec.DNA = &dna
 

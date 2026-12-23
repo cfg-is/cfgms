@@ -1534,8 +1534,7 @@ Every entry passes through one adapter, `run.NewSharedQueueStore`
   write. The payload is a JSON envelope (`cfgms_sealed_queue_entry`: version, key
   identifier, nonce, ciphertext) that holds the whole entry encrypted with
   AES-256-GCM and bound to its execution ID and device ID. `param_hash` is an
-  HMAC-SHA256 of the de-duplication key, which cannot be computed without the
-  controller secret.
+  HMAC-SHA256 of the de-duplication key under the controller secret.
 
 Listing, sending, acknowledging, cancelling, expiring and re-queueing work the
 same for both, and a new entry is refused as a duplicate of an identical queued
@@ -1543,19 +1542,36 @@ entry in either format. This is the first of two steps: a version that writes th
 sealed format can then run beside this one during a rolling upgrade. A node of
 this version reports schema version 2 (see
 [Schema evolution](storage-architecture.md#schema-evolution-n--n-1)), so a later
-version can tell that it reads sealed entries.
+version can tell that it reads sealed entries and encrypted command texts.
 
 The encryption and de-duplication keys are derived with HKDF-SHA256 from one
 32-byte controller secret in the controller's secrets provider (tenant
-`system/execution-queue`, name `sealing-key`). The first node that needs it creates
-it with a create-if-absent compare-and-swap, and every node uses the stored value.
+`system/execution-queue`, name `sealing-key`). The first node that queues an entry
+creates it with a create-if-absent compare-and-swap, and every node uses the stored
+value. Reading never creates one.
 While the secrets provider cannot supply it, a node returns an error for a new
 entry and stores nothing, and it does not claim the entries of a device that has a
-sealed one; entries in the other format are still read and sent. A node keeps the
-key it loaded and reads the provider again when it meets an entry sealed under
-another key. There is no key rotation: entries sealed under a secret that was
-deleted cannot be opened again. An entry that cannot be opened is skipped and
-logged once by execution ID; it does not hold back the others.
+sealed one; entries in the other format are still read and sent. The listing over all
+devices, from which each dispatch cycle starts, then leaves the sealed entries out,
+and the node logs when that starts and ends. The result of an execution is recorded
+from its own queue entry, so another entry of the device does not matter; when that
+entry itself is sealed and the node has no key, the node logs an error and the run is
+not updated. A node keeps the key it loaded and reads the provider again when it meets
+an entry sealed under another key. There is no key rotation: entries sealed under a
+secret that was deleted cannot be opened again. An entry that cannot be opened is
+skipped and logged once by execution ID; it does not hold back the others.
+
+#### Command Text in the Run Store
+
+The run record of an inline command keeps the command text (`inline_content`).
+`run.sealedRunStore` (`features/controller/run`) wraps the SQLite run store of a single
+node and the shared run store of a cluster. It opens a text that is stored encrypted: a
+JSON envelope (`cfgms_sealed_run_text`) with AES-256-GCM under its own key, derived from
+the same controller secret as the queue's keys, and bound to the run ID and the tenant,
+so a text copied to another run does not open. As for the queue, this version reads the
+form and does not write it. `GET /runs/{id}` and the run list return the opened text. A
+text that does not open is shown as it is stored and logged once by run ID (once per
+call when the key is missing); the run, its jobs and its results stay readable.
 
 #### Steward Actions in the Execution Queue
 

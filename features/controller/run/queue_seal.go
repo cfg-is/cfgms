@@ -23,9 +23,10 @@ import (
 )
 
 // The controller's execution-queue sealing key is one secret shared by every
-// node. Two keys are derived from it: one encrypts queue entries, one keys the
-// stored de-duplication value. Its directory is part of the tenant because the
-// database and flat-file secret backends both reject "/" in a secret name.
+// node. The keys derived from it encrypt queue entries, key the stored
+// de-duplication value, and encrypt the command text of a run record. Its
+// directory is part of the tenant because the database and flat-file secret
+// backends both reject "/" in a secret name.
 const (
 	queueKeyTenant    = "system/execution-queue"
 	queueKeyName      = "sealing-key"
@@ -35,6 +36,7 @@ const (
 	queuePayloadKeyInfo = "cfgms/execution-queue/payload/v1"
 	queueDedupKeyInfo   = "cfgms/execution-queue/dedup/v1"
 	queueKeyIDInfo      = "cfgms/execution-queue/key-id/v1"
+	runTextKeyInfo      = "cfgms/run-store/command-text/v1"
 	queueKeyIDSize      = 8
 	queueSealAAD        = "cfgms/execution-queue/v1"
 	queueSealVersion    = 1
@@ -61,6 +63,7 @@ var errSealedUnderAnotherKey = errors.New("sealed under another key")
 type queueKeys struct {
 	id       string // names the sealing secret; reveals nothing about it
 	aead     cipher.AEAD
+	runText  cipher.AEAD // the command text of a run record (run_seal.go)
 	dedupKey []byte
 }
 
@@ -93,37 +96,44 @@ func queueSealAdditionalData(executionID, deviceID, keyID string) []byte {
 }
 
 func (k *queueKeys) seal(executionID, deviceID string, plaintext []byte) ([]byte, error) {
-	nonce := make([]byte, k.aead.NonceSize())
+	sealed, err := k.sealWith(k.aead, plaintext, queueSealAdditionalData(executionID, deviceID, k.id))
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(&writtenSealedPayload{sealedPayload: sealedPayload{Sealed: sealed}, NotAnEntry: "sealed"})
+}
+
+func (k *queueKeys) sealWith(aead cipher.AEAD, plaintext, additionalData []byte) (*sealedEntry, error) {
+	nonce := make([]byte, aead.NonceSize())
 	if _, err := rand.Read(nonce); err != nil {
 		return nil, fmt.Errorf("generate nonce: %w", err)
 	}
-	return json.Marshal(&writtenSealedPayload{
-		sealedPayload: sealedPayload{Sealed: &sealedEntry{
-			Version:    queueSealVersion,
-			KeyID:      k.id,
-			Nonce:      nonce,
-			Ciphertext: k.aead.Seal(nil, nonce, plaintext, queueSealAdditionalData(executionID, deviceID, k.id)),
-		}},
-		NotAnEntry: "sealed",
-	})
+	return &sealedEntry{
+		Version: queueSealVersion, KeyID: k.id, Nonce: nonce,
+		Ciphertext: aead.Seal(nil, nonce, plaintext, additionalData),
+	}, nil
 }
 
 func (k *queueKeys) open(executionID, deviceID string, sealed *sealedEntry) ([]byte, error) {
-	if sealed.Version != queueSealVersion || len(sealed.Nonce) != k.aead.NonceSize() {
+	return k.openWith(k.aead, sealed, queueSealAdditionalData(executionID, deviceID, k.id))
+}
+
+func (k *queueKeys) openWith(aead cipher.AEAD, sealed *sealedEntry, additionalData []byte) ([]byte, error) {
+	if sealed.Version != queueSealVersion || len(sealed.Nonce) != aead.NonceSize() {
 		return nil, errors.New("unsupported sealed entry")
 	}
 	if sealed.KeyID != k.id {
 		return nil, errSealedUnderAnotherKey
 	}
-	plaintext, err := k.aead.Open(nil, sealed.Nonce, sealed.Ciphertext, queueSealAdditionalData(executionID, deviceID, k.id))
+	plaintext, err := aead.Open(nil, sealed.Nonce, sealed.Ciphertext, additionalData)
 	if err != nil {
 		return nil, errors.New("sealed entry failed authentication")
 	}
 	return plaintext, nil
 }
 
-// dedupValue is the keyed form of a plain de-duplication hash: without the
-// sealing secret it cannot be recomputed from guessed parameters.
+// dedupValue is the de-duplication value of a sealed entry: a hash keyed with the
+// sealing secret.
 func (k *queueKeys) dedupValue(plainHash string) string {
 	mac := hmac.New(sha256.New, k.dedupKey)
 	mac.Write([]byte(plainHash))
@@ -145,13 +155,26 @@ type queueSealer struct {
 	failedAt time.Time
 }
 
+// keys returns the keys to seal with and creates the sealing secret when there is
+// none.
 func (s *queueSealer) keys(ctx context.Context) (*queueKeys, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.loaded != nil {
 		return s.loaded, nil
 	}
-	return s.reload(ctx)
+	return s.reload(ctx, true)
+}
+
+// existingKeys returns the keys without creating a secret: reading an entry must
+// not replace a secret that was lost.
+func (s *queueSealer) existingKeys(ctx context.Context) (*queueKeys, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.loaded != nil {
+		return s.loaded, nil
+	}
+	return s.reload(ctx, false)
 }
 
 // keysNamed returns the keys for an entry sealed under keyID. When this node holds
@@ -161,11 +184,11 @@ func (s *queueSealer) keysNamed(ctx context.Context, keyID string) (*queueKeys, 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.loaded == nil {
-		return s.reload(ctx)
+		return s.reload(ctx, false)
 	}
 	if s.loaded.id != keyID && time.Since(s.loadedAt) >= queueKeyRecheckAfter {
 		s.loadedAt = time.Now()
-		if _, err := s.reload(ctx); err != nil {
+		if _, err := s.reload(ctx, false); err != nil {
 			s.logger.Warn("Execution queue: reading the sealing key again failed; the loaded one stays in use",
 				"error", logging.SanitizeLogValue(err.Error()))
 		}
@@ -173,23 +196,26 @@ func (s *queueSealer) keysNamed(ctx context.Context, keyID string) (*queueKeys, 
 	return s.loaded, nil
 }
 
-// reload reads the store and keeps the result. The caller holds mu.
-func (s *queueSealer) reload(ctx context.Context) (*queueKeys, error) {
+// reload reads the store and keeps the result. The caller holds mu. A missing
+// secret is not remembered as a failure, so that the next enqueue creates it.
+func (s *queueSealer) reload(ctx context.Context, create bool) (*queueKeys, error) {
 	if s.failure != nil && time.Since(s.failedAt) < queueKeyRetryAfter {
 		return nil, s.failure
 	}
-	keys, err := s.load(ctx)
+	keys, err := s.load(ctx, create)
 	if err != nil {
-		s.failure, s.failedAt = err, time.Now()
+		if !errors.Is(err, secretsif.ErrSecretNotFound) {
+			s.failure, s.failedAt = err, time.Now()
+		}
 		return nil, err
 	}
 	s.loaded, s.loadedAt, s.failure = keys, time.Now(), nil
 	return keys, nil
 }
 
-// load reads or creates the sealing secret, within the load timeout, and derives
-// its keys.
-func (s *queueSealer) load(ctx context.Context) (*queueKeys, error) {
+// load reads the sealing secret, or creates it when create is set, within the load
+// timeout, and derives its keys.
+func (s *queueSealer) load(ctx context.Context, create bool) (*queueKeys, error) {
 	if s.secrets == nil {
 		return nil, fmt.Errorf("%w: no secret store", errQueueKeyUnavailable)
 	}
@@ -199,7 +225,7 @@ func (s *queueSealer) load(ctx context.Context) (*queueKeys, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	secret, created, err := loadOrCreateQueueSecret(ctx, s.secrets)
+	secret, created, err := loadQueueSecret(ctx, s.secrets, create)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errQueueKeyUnavailable, err)
 	}
@@ -218,12 +244,12 @@ func readQueueSecret(ctx context.Context, store secretsif.SecretStore) (*secrets
 	return store.GetSecret(ctx, queueKeyTenant+"/"+queueKeyName)
 }
 
-// loadOrCreateQueueSecret returns the stored sealing secret, creating it when it
-// is absent. It always returns what the store holds, so nodes that create at the
+// loadQueueSecret returns the stored sealing secret. When it is absent and create is
+// set, it creates it. It always returns what the store holds, so nodes that create at the
 // same time all use the one that won. An existing secret is never overwritten.
-func loadOrCreateQueueSecret(ctx context.Context, store secretsif.SecretStore) (key []byte, created bool, err error) {
+func loadQueueSecret(ctx context.Context, store secretsif.SecretStore, create bool) (key []byte, created bool, err error) {
 	secret, err := readQueueSecret(ctx, store)
-	if errors.Is(err, secretsif.ErrSecretNotFound) {
+	if create && errors.Is(err, secretsif.ErrSecretNotFound) {
 		if created, err = createQueueSecret(ctx, store); err != nil {
 			return nil, false, err
 		}
@@ -261,9 +287,13 @@ func createQueueSecret(ctx context.Context, store secretsif.SecretStore) (create
 }
 
 func deriveQueueKeys(secret []byte) (*queueKeys, error) {
-	payloadKey, err := hkdf.Key(sha256.New, secret, nil, queuePayloadKeyInfo, queueKeySize)
+	aead, err := deriveAEAD(secret, queuePayloadKeyInfo)
 	if err != nil {
-		return nil, fmt.Errorf("derive payload key: %w", err)
+		return nil, err
+	}
+	runText, err := deriveAEAD(secret, runTextKeyInfo)
+	if err != nil {
+		return nil, err
 	}
 	dedupKey, err := hkdf.Key(sha256.New, secret, nil, queueDedupKeyInfo, queueKeySize)
 	if err != nil {
@@ -273,13 +303,22 @@ func deriveQueueKeys(secret []byte) (*queueKeys, error) {
 	if err != nil {
 		return nil, fmt.Errorf("derive key identifier: %w", err)
 	}
-	block, err := aes.NewCipher(payloadKey)
+	return &queueKeys{id: hex.EncodeToString(keyID), aead: aead, runText: runText, dedupKey: dedupKey}, nil
+}
+
+// deriveAEAD derives the AES-256-GCM key named by info.
+func deriveAEAD(secret []byte, info string) (cipher.AEAD, error) {
+	key, err := hkdf.Key(sha256.New, secret, nil, info, queueKeySize)
 	if err != nil {
-		return nil, fmt.Errorf("payload cipher: %w", err)
+		return nil, fmt.Errorf("derive encryption key: %w", err)
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, fmt.Errorf("cipher: %w", err)
 	}
 	aead, err := cipher.NewGCM(block)
 	if err != nil {
-		return nil, fmt.Errorf("payload cipher mode: %w", err)
+		return nil, fmt.Errorf("cipher mode: %w", err)
 	}
-	return &queueKeys{id: hex.EncodeToString(keyID), aead: aead, dedupKey: dedupKey}, nil
+	return aead, nil
 }

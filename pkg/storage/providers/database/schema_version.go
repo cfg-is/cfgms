@@ -36,7 +36,8 @@ const (
 	// rises, without a table change, when a build becomes able to read a new stored
 	// format, so that a later build can tell when every node reads it:
 	//
-	//   - 2: the execution queue reads sealed entries (features/controller/run)
+	//   - 2: the execution queue reads sealed entries, and the script run store
+	//     encrypted command texts (features/controller/run)
 	SchemaVersion = 2
 
 	// MinToleratedSchemaVersion is the oldest recorded schema version this build

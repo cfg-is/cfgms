@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	scriptmodule "github.com/cfgis/cfgms/features/modules/stdlib/script"
@@ -24,9 +25,10 @@ type sharedRunStore struct {
 }
 
 // NewSharedRunStore returns a RunStore backed by the storage provider's
-// ScriptRunStore.
-func NewSharedRunStore(store business.ScriptRunStore) RunStore {
-	return &sharedRunStore{store: store}
+// ScriptRunStore. It opens encrypted command texts with the key derived from the
+// controller secret in secrets.
+func NewSharedRunStore(store business.ScriptRunStore, secrets secretsif.SecretStore, logger logging.Logger) RunStore {
+	return newSealedRunStore(&sharedRunStore{store: store}, secrets, logger)
 }
 
 func toBusinessRun(r *RunRecord) (*business.ScriptRun, error) {
@@ -250,6 +252,9 @@ type sharedQueueStore struct {
 	// reported holds the execution IDs of entries already logged as unopenable.
 	// It is per process: a restart reports them again.
 	reported sync.Map
+	// outOfReach is set while the listing over all devices leaves out sealed
+	// entries for want of the key.
+	outOfReach atomic.Bool
 }
 
 // NewSharedQueueStore returns a scriptmodule.QueueStore backed by the storage
@@ -318,20 +323,27 @@ func (s *sharedQueueStore) unsealPayload(b *business.ExecutionQueueEntry, sealed
 }
 
 // decodeAll decodes the entries it can. One that cannot be opened is logged and
-// left out, so that it does not stop the others of its device being delivered. A
-// node without the sealing key gets an error instead: the entry itself is sound.
+// left out, so that it does not stop the others of its device being delivered. On a
+// node without the sealing key the sealed entries are sound but out of reach: it
+// returns the entries that need no key, and an error that counts the others.
 func (s *sharedQueueStore) decodeAll(bs []*business.ExecutionQueueEntry) ([]*scriptmodule.QueueEntry, error) {
 	out := make([]*scriptmodule.QueueEntry, 0, len(bs))
+	outOfReach := 0
+	var keyErr error
 	for _, b := range bs {
 		e, err := s.decode(b)
-		if errors.Is(err, errQueueKeyUnavailable) {
-			return nil, err
-		}
-		if err != nil {
+		switch {
+		case err == nil:
+			out = append(out, e)
+		case errors.Is(err, errQueueKeyUnavailable):
+			outOfReach++
+			keyErr = err
+		default:
 			s.reportUnopenable(b.ExecutionID, err)
-			continue
 		}
-		out = append(out, e)
+	}
+	if keyErr != nil {
+		return out, fmt.Errorf("sealed entries that need the key: %d: %w", outOfReach, keyErr)
 	}
 	return out, nil
 }
@@ -381,7 +393,7 @@ func (s *sharedQueueStore) Enqueue(entry *scriptmodule.QueueEntry) error {
 // device has a sealed entry; entries that need no key are delivered without it.
 func (s *sharedQueueStore) Dequeue(deviceID string) ([]*scriptmodule.QueueEntry, error) {
 	ctx := context.Background()
-	if _, err := s.sealer.keys(ctx); err != nil {
+	if _, err := s.sealer.existingKeys(ctx); err != nil {
 		if _, err := s.List(deviceID); err != nil {
 			return nil, err
 		}
@@ -409,12 +421,38 @@ func (s *sharedQueueStore) CleanupExpired() (int, error) {
 	return s.store.CleanupExpired(context.Background(), time.Now())
 }
 
+// List with a device returns an error while this node cannot load the sealing key
+// and the device has a sealed entry. Without a device it returns the entries it can
+// read, so that one sealed entry does not hide the work of every other device.
 func (s *sharedQueueStore) List(deviceID string) ([]*scriptmodule.QueueEntry, error) {
 	bs, err := s.store.List(context.Background(), deviceID)
 	if err != nil {
 		return nil, err
 	}
-	return s.decodeAll(bs)
+	entries, err := s.decodeAll(bs)
+	if deviceID == "" {
+		s.reportOutOfReach(err)
+		return entries, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return entries, nil
+}
+
+// reportOutOfReach logs when a listing over all devices starts to leave out sealed
+// entries, and when it no longer does. err is that of decodeAll.
+func (s *sharedQueueStore) reportOutOfReach(err error) {
+	if err == nil {
+		if s.outOfReach.CompareAndSwap(true, false) {
+			s.logger.Info("Execution queue: every sealed entry can be read again")
+		}
+		return
+	}
+	if s.outOfReach.CompareAndSwap(false, true) {
+		s.logger.Warn("Execution queue: this node cannot load the sealing key; sealed entries wait for it or for another node",
+			"error", logging.SanitizeLogValue(err.Error()))
+	}
 }
 
 func (s *sharedQueueStore) Get(executionID string) (*scriptmodule.QueueEntry, error) {

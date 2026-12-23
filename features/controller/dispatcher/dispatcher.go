@@ -157,6 +157,10 @@ type RunCompletionSink interface {
 	// with result code "refused" and the text "refused: locked down", not as a
 	// steward failure (Issue #5665).
 	RecordJobRefused(ctx context.Context, runID, jobID, executionID string) error
+	// RecordJobLockedRunUnsupported records that the locked target's steward
+	// version cannot run a library script while locked: the job ends with result
+	// code "locked_run_unsupported" and nothing was sent.
+	RecordJobLockedRunUnsupported(ctx context.Context, runID, jobID, executionID string) error
 	// RecordJobNotDelivered records that a pinned library script was never sent
 	// because it can never be prepared: the job ends failed with result code
 	// "not_delivered" and reason as its stderr. It is for a first attempt only; a
@@ -790,7 +794,8 @@ func (d *Dispatcher) refuseUnsupported(ctx context.Context, deviceID string, exe
 }
 
 // endRefused closes an execution the controller refused to send: record writes
-// the job's outcome (when the entry is tracked by a run), the queue entry is
+// the job's outcome (when the entry is tracked by a run), any relay grant an
+// earlier send of the execution left live is ended for good, the queue entry is
 // removed, and the device slot is freed. outcome names the refusal in the logs.
 func (d *Dispatcher) endRefused(ctx context.Context, deviceID string, exec *script.QueuedExecution, outcome string,
 	record func(sink RunCompletionSink, ctx context.Context, runID, jobID, executionID string) error) {
@@ -803,6 +808,7 @@ func (d *Dispatcher) endRefused(ctx context.Context, deviceID string, exec *scri
 				"error", logging.SanitizeLogValue(err.Error()))
 		}
 	}
+	d.endGrant(deviceID, exec.ExecutionID, grantEndFinal)
 	if err := d.queue.CancelExecution(deviceID, exec.ExecutionID); err != nil {
 		d.logger.Warn("Failed to remove "+outcome+" execution from the queue",
 			"execution_id", logging.SanitizeLogValue(exec.ExecutionID),
@@ -900,7 +906,9 @@ func (d *Dispatcher) refusesLockedDown(ctx context.Context, deviceID string, cmd
 // before its payload is prepared. For an unlocked steward exec is returned
 // unchanged. For a locked steward an operator-origin execution is returned as a
 // copy that carries no controller-resolved environment, and locked is true so the
-// send gives it no API access (withholdAPIScope); anything else is refused and ok is false. When the lockdown status cannot be
+// send gives it no API access (withholdAPIScope); a library script additionally
+// needs a steward that can run one while locked (admitLockedLibraryRun); anything
+// else is refused and ok is false. When the lockdown status cannot be
 // established nothing is prepared or sent, the device slot is freed, ok is false
 // and the dispatched entry is left for background maintenance to re-queue.
 func (d *Dispatcher) applyScriptLockdown(ctx context.Context, deviceID string, exec *script.QueuedExecution) (admitted *script.QueuedExecution, locked, ok bool) {
@@ -916,9 +924,78 @@ func (d *Dispatcher) applyScriptLockdown(ctx context.Context, deviceID string, e
 		d.refuseLockedDown(ctx, deviceID, exec)
 		return nil, false, false
 	}
+	if !d.admitLockedLibraryRun(ctx, deviceID, exec) {
+		return nil, false, false
+	}
 	stripped := *exec
 	stripped.Environment = nil
 	return &stripped, true, true
+}
+
+// lockedLibraryRunSource answers whether a steward's connection declares a named
+// feature. The signing version source the controller wires
+// (commands.CapabilityResolver) implements it.
+type lockedLibraryRunSource interface {
+	SupportsFeature(ctx context.Context, stewardID, feature string) (bool, error)
+}
+
+// errNoCapabilitySource reports that no capability source is wired.
+var errNoCapabilitySource = errors.New("steward capability source is not wired")
+
+// admitLockedLibraryRun decides whether a library script admitted for a locked
+// steward may be sent: a steward version that does not declare
+// FeatureLockedLibraryRun refuses it on receipt, so its job is ended here instead
+// and named as too old (endLockedRunUnsupported). The decision is made only from
+// a settled connection (declared, or floor once its grace period ended). When the
+// capabilities cannot be read, including a connection still pending when the
+// source's settle wait ends, nothing is sent, the device slot is freed and the
+// entry is left dispatched for background maintenance to re-queue. An inline
+// command is always admitted.
+func (d *Dispatcher) admitLockedLibraryRun(ctx context.Context, deviceID string, exec *script.QueuedExecution) bool {
+	if exec.ScriptRef == "" {
+		return true
+	}
+	supported, err := false, errNoCapabilitySource
+	if source, ok := d.signingVersions.(lockedLibraryRunSource); ok {
+		supported, err = source.SupportsFeature(ctx, deviceID, controlplaneTypes.FeatureLockedLibraryRun)
+	}
+	if err != nil {
+		d.logger.Warn("Execution not sent: steward capabilities unavailable",
+			"device_id", logging.SanitizeLogValue(deviceID),
+			"execution_id", logging.SanitizeLogValue(exec.ExecutionID),
+			"error", logging.SanitizeLogValue(err.Error()))
+		d.releaseDevice(deviceID)
+		return false
+	}
+	if !supported {
+		d.endLockedRunUnsupported(ctx, deviceID, exec)
+	}
+	return supported
+}
+
+// retryLockedRunUnsupportedText is the job text for the retry of an idempotent
+// run whose locked steward cannot run a library script while locked: the first
+// attempt ran on the device, so the text must not say that nothing was sent. It
+// is worded as script.RetryNotDeliveredText.
+const retryLockedRunUnsupportedText = "retry not sent: an earlier attempt ran on the device and failed; " +
+	"this steward's version cannot run a library script while it is locked down; update the steward"
+
+// endLockedRunUnsupported ends a library script the locked steward's version
+// cannot run while locked. A first attempt records result code
+// "locked_run_unsupported". The retry of an idempotent run (retry_count > 0)
+// follows an attempt that did run on the device, so, as recordNotDelivered does,
+// it records a plain failure whose text says so.
+func (d *Dispatcher) endLockedRunUnsupported(ctx context.Context, deviceID string, exec *script.QueuedExecution) {
+	d.logger.Warn("Execution refused: steward version cannot run a library script while locked down",
+		"device_id", logging.SanitizeLogValue(deviceID),
+		"execution_id", logging.SanitizeLogValue(exec.ExecutionID))
+	record := RunCompletionSink.RecordJobLockedRunUnsupported
+	if metaInt(exec.Metadata["retry_count"]) > 0 {
+		record = func(sink RunCompletionSink, ctx context.Context, runID, jobID, executionID string) error {
+			return sink.RecordJobResult(ctx, runID, jobID, executionID, true, "", retryLockedRunUnsupportedText, 1)
+		}
+	}
+	d.endRefused(ctx, deviceID, exec, "locked_run_unsupported", record)
 }
 
 // skipScriptStatusUnavailable frees the device slot of an execute_script that was
@@ -1838,22 +1915,27 @@ func completionOutput(details map[string]interface{}, commandFailed bool) (stdou
 }
 
 // captureCompletionMeta reads the run-tracking metadata of the active queue entry
-// for executionID on deviceID.
+// for executionID on deviceID. Without it the outcome cannot be recorded on the run.
 func (d *Dispatcher) captureCompletionMeta(deviceID, executionID string) completionMeta {
 	var m completionMeta
-	for _, qe := range d.queue.PeekForDevice(deviceID) {
-		if qe.ExecutionID == executionID && qe.Metadata != nil {
-			m.runID, _ = qe.Metadata["workflow_run_id"].(string)
-			m.jobID, _ = qe.Metadata["job_id"].(string)
-			m.isIdempotent, _ = qe.Metadata["idempotent"].(bool)
-			m.retryCount = metaInt(qe.Metadata["retry_count"])
-			m.isAction = script.IsStewardAction(qe.Kind)
-			m.actionTenantID, _ = qe.Metadata["tenant_id"].(string)
-			m.actionCreatedBy, _ = qe.Metadata["created_by"].(string)
-			m.origQE = qe
-			break
-		}
+	qe, err := d.queue.ActiveExecution(deviceID, executionID)
+	if err != nil {
+		d.logger.Error("Failed to read the queue entry of a finished execution; its run is not updated",
+			"device_id", logging.SanitizeLogValue(deviceID),
+			"execution_id", logging.SanitizeLogValue(executionID),
+			"error", logging.SanitizeLogValue(err.Error()))
 	}
+	if qe == nil || qe.Metadata == nil {
+		return m
+	}
+	m.runID, _ = qe.Metadata["workflow_run_id"].(string)
+	m.jobID, _ = qe.Metadata["job_id"].(string)
+	m.isIdempotent, _ = qe.Metadata["idempotent"].(bool)
+	m.retryCount = metaInt(qe.Metadata["retry_count"])
+	m.isAction = script.IsStewardAction(qe.Kind)
+	m.actionTenantID, _ = qe.Metadata["tenant_id"].(string)
+	m.actionCreatedBy, _ = qe.Metadata["created_by"].(string)
+	m.origQE = qe
 	return m
 }
 

@@ -39,10 +39,13 @@ type controllerNode struct {
 func newControllerNode(t *testing.T, secrets TestSecretBackend) controllerNode {
 	t.Helper()
 	sm := newTestClusterStorage(t)
+	secretStore, logger := secrets.Store(t), logging.NewNoopLogger()
 	queue := scriptmodule.NewExecutionQueue(scriptmodule.NewExecutionMonitor(),
-		0, NewSharedQueueStore(sm.GetExecutionQueueStore(), secrets.Store(t), logging.NewNoopLogger()), nil, 0)
+		0, NewSharedQueueStore(sm.GetExecutionQueueStore(), secretStore, logger), nil, 0)
 	t.Cleanup(queue.Stop)
-	return controllerNode{queue: queue, manager: NewManager(NewSharedRunStore(sm.GetScriptRunStore()), queue)}
+	manager := NewManager(NewSharedRunStore(sm.GetScriptRunStore(), secretStore, logger), queue)
+	t.Cleanup(func() { _ = manager.Close() })
+	return controllerNode{queue: queue, manager: manager}
 }
 
 // TestSharedStores_RunAcceptedOnOneNodeCompletesOnAnother reproduces Issue
@@ -369,6 +372,31 @@ func TestSharedQueueStore_WithoutTheKeyNothingIsStoredAndNoSealedEntryIsClaimed(
 	assert.Equal(t, badValue, kept.Value, "an existing secret is never overwritten")
 }
 
+// On a node without the sealing key one sealed entry does not hide the work of the
+// other devices from the listing that every dispatch cycle starts from.
+func TestSharedQueueStore_WithoutTheKeyTheOtherDevicesAreStillListed(t *testing.T) {
+	dsn := newIsolatedDatabaseDSN(t)
+	healthy := NewTestSecretBackend(t).Store(t)
+	db := openTestDB(t, dsn)
+	node := newQueueNode(t, dsn, nil)
+	logger, logged := captureLogger(t)
+	adapterOf(t, node).logger = logger
+	insertSealedRow(t, db, healthy, "exec-sealed", "device-sealed", business.ExecutionQueueStateQueued, randomValue(t))
+	writer := newQueueNode(t, dsn, healthy)
+	require.NoError(t, writer.queue.QueueExecution("device-other", paramExecution("exec-other", randomValue(t))))
+
+	byDevice := node.queue.ListQueuedExecutions()
+	require.Len(t, byDevice, 1)
+	require.Len(t, byDevice["device-other"], 1)
+	assert.Equal(t, "exec-other", byDevice["device-other"][0].ExecutionID)
+	assert.Equal(t, 1, node.queue.GetTotalQueueDepth())
+	assert.Equal(t, 1, strings.Count(logged(), "this node cannot load the sealing key"), "logged when it starts, not per listing")
+	assert.Contains(t, logged(), "sealed entries that need the key: 1")
+
+	_, err := node.store.List("device-sealed")
+	require.ErrorIs(t, err, errQueueKeyUnavailable, "for one device the sealed entry is not reported as absent")
+}
+
 func databaseSecretBackend(t *testing.T, dsn string) TestSecretBackend {
 	t.Helper()
 	return TestSecretBackend{provider: "database", config: map[string]interface{}{"dsn": dsn}, keyFile: newTestKeyFile(t)}
@@ -531,7 +559,9 @@ func TestSharedQueueStore_UnopenableEntryDoesNotHoldBackTheOthers(t *testing.T) 
 func TestSharedQueueStore_EntrySealedUnderAnotherKeyIsReportedAsSuch(t *testing.T) {
 	dsn := testDatabaseDSN(t)
 	// A node whose secret was replaced: a different sealing key.
-	reader := newQueueNode(t, dsn, NewTestSecretBackend(t).Store(t))
+	replaced := NewTestSecretBackend(t).Store(t)
+	queueKeysOf(t, replaced)
+	reader := newQueueNode(t, dsn, replaced)
 	logger := logging.NewCapturingLogger()
 	adapter := adapterOf(t, reader)
 	adapter.logger = logger
@@ -591,14 +621,7 @@ func TestSharedQueueStore_HungSecretStoreDoesNotBlockTheQueue(t *testing.T) {
 // were written once and must stay readable. A change that breaks this test needs a
 // new envelope version.
 func TestSealedFormat_StoredFormIsFixed(t *testing.T) {
-	secret := []byte("0123456789abcdef0123456789abcdef")
-	secrets := NewTestSecretBackend(t).Store(t)
-	_, ok, err := secrets.CompareAndSwapSecret(context.Background(), testSealingKeyRef, 0, &secretsif.SecretRequest{
-		TenantID: "system/execution-queue", Key: "sealing-key", CreatedBy: "test",
-		Value: base64.StdEncoding.EncodeToString(secret),
-	})
-	require.NoError(t, err)
-	require.True(t, ok)
+	secrets := goldenSecretStore(t)
 	store, ok := NewSharedQueueStore(nil, secrets, nil).(*sharedQueueStore)
 	require.True(t, ok)
 
@@ -646,11 +669,9 @@ func TestSharedQueueStore_ReplacedKeyIsReadAgain(t *testing.T) {
 	assert.Equal(t, value, entry.Parameters["password"])
 }
 
-// A real logger writes everything the queue logs, on success and on every
-// failure path, to a file; no parameter value, de-duplication value or key may
-// appear in it.
-func TestSharedQueueStore_LogsHoldNoParameterValueOrKey(t *testing.T) {
-	dsn := newIsolatedDatabaseDSN(t)
+// captureLogger returns a debug logger and a function that returns what it wrote.
+func captureLogger(t *testing.T) (logging.Logger, func() string) {
+	t.Helper()
 	logFile, err := os.Create(filepath.Join(t.TempDir(), "queue.log"))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = logFile.Close() })
@@ -658,7 +679,19 @@ func TestSharedQueueStore_LogsHoldNoParameterValueOrKey(t *testing.T) {
 	os.Stdout = logFile
 	logger := logging.NewLogger("debug") // keeps the stdout it is built with
 	os.Stdout = stdout
+	return logger, func() string {
+		output, err := os.ReadFile(logFile.Name())
+		require.NoError(t, err)
+		return string(output)
+	}
+}
 
+// A real logger writes everything the queue logs, on success and on every
+// failure path, to a file; no parameter value, de-duplication value or key may
+// appear in it.
+func TestSharedQueueStore_LogsHoldNoParameterValueOrKey(t *testing.T) {
+	dsn := newIsolatedDatabaseDSN(t)
+	logger, logged := captureLogger(t)
 	secrets := NewTestSecretBackend(t)
 	store := secrets.Store(t)
 	node := newQueueNode(t, dsn, store)
@@ -685,9 +718,7 @@ func TestSharedQueueStore_LogsHoldNoParameterValueOrKey(t *testing.T) {
 	require.Error(t, failure)
 	logger.Error("dequeue failed", "error", logging.SanitizeLogValue(failure.Error()))
 
-	written, err := os.ReadFile(logFile.Name())
-	require.NoError(t, err)
-	output := string(written)
+	output := logged()
 	require.Contains(t, output, "exec-bad", "the log is the one the queue wrote to")
 
 	key := storedSealingKey(t, secrets.Store(t))
@@ -699,4 +730,25 @@ func TestSharedQueueStore_LogsHoldNoParameterValueOrKey(t *testing.T) {
 	for i, secret := range forbidden {
 		assert.False(t, strings.Contains(output, secret), "the log holds forbidden value %d", i)
 	}
+}
+
+// Reading and claiming create no key: a lost one is not replaced by a read.
+func TestSharedQueueStore_OnlyQueueingCreatesTheKey(t *testing.T) {
+	dsn := newIsolatedDatabaseDSN(t)
+	backend := NewTestSecretBackend(t)
+	node := newQueueNode(t, dsn, backend.Store(t))
+	insertSealedRow(t, openTestDB(t, dsn), NewTestSecretBackend(t).Store(t), "exec-lost", "device-lost",
+		business.ExecutionQueueStateQueued, randomValue(t))
+
+	_, err := node.store.Dequeue("device-lost")
+	require.ErrorIs(t, err, errQueueKeyUnavailable)
+	claimed, err := node.store.Dequeue("device-empty")
+	require.NoError(t, err)
+	assert.Empty(t, claimed)
+	_, err = backend.Store(t).GetSecret(context.Background(), testSealingKeyRef)
+	require.ErrorIs(t, err, secretsif.ErrSecretNotFound)
+
+	require.NoError(t, node.queue.QueueExecution("device-new", paramExecution("exec-new", randomValue(t))))
+	_, err = backend.Store(t).GetSecret(context.Background(), testSealingKeyRef)
+	require.NoError(t, err)
 }
