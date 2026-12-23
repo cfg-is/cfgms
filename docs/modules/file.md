@@ -27,12 +27,29 @@ The file module manages files, directories, and symlinks on managed endpoints. T
 | `state` | string | all | No | `"present"` (default) or `"absent"` |
 | `allowed_base_path` | string | all | **Yes** | Absolute path constraining all filesystem operations |
 | `content` | string | file | No | File content (when `state: present`) |
-| `permissions` | int | file, directory | No | Unix permission bits (e.g. `0644`). **Not supported on Windows** — mutually exclusive with `windows_acl`. |
+| `permissions` | int | file, directory | No | Unix permission bits (e.g. `0644`); see [Permission values](#permission-values). **Not supported on Windows** — mutually exclusive with `windows_acl`. |
+| `mode` | string or int | file, directory | No | Alias of `permissions` that also accepts an octal string (e.g. `"0644"` or `"644"`). |
 | `owner` | string | file, directory | No | Owner username |
 | `group` | string | file, directory | No | Group name |
 | `windows_acl` | object | file, directory | No | Windows NTFS ACL. **Windows only** — mutually exclusive with `permissions`. |
 | `path` | string | directory | No | Path to create when `type: directory` |
 | `recursive` | bool | directory | No | Create missing parent directories (default: false) |
+
+### Permission values
+
+`permissions` and `mode` declare the same thing. These forms are accepted:
+
+| Form | Example | Meaning |
+|------|---------|---------|
+| `permissions` or `mode` as a number with a leading zero | `permissions: 0640` | octal |
+| `mode` as a string of octal digits, with or without a leading zero | `mode: "0640"`, `mode: "640"` | octal |
+| `permissions` or `mode` as a number without a leading zero | `416` | **decimal**: 416 is `0640` |
+
+The largest value is `0777`; the setuid, setgid and sticky bits are not accepted. A value of `0` does not enforce a mode.
+
+Always write the leading zero on a number. Without it, `750` is decimal 750, which is above `0777` (decimal 511), so it is refused. `400` is decimal 400, which is in range, so it is accepted and sets mode `0620`, not `0400`. A number is judged after the config is parsed, so the module does not see how it was written. A `mode` string is judged as written, which makes `mode: "0640"` the safest form: a digit in it that is not octal, for example `"0648"`, is always refused.
+
+Every other value is refused, for example `mode: "rwxr-x"`, `mode: "0999"`, `mode: "0o640"`, `mode: ""` or `permissions: "0640"` (a string). Declaring both `permissions` and `mode` is refused when their values differ. The resource then fails with an error that names the field, in apply and in monitor mode, and nothing on the host is written.
 
 ## `type: file` (default)
 
@@ -61,6 +78,8 @@ modules:
       owner: myapp
       group: myapp
 ```
+
+When `state: absent`, the module manages only that the file does not exist: a declared `content`, `permissions`, `mode`, `owner` or `group` has no effect on the result. A `permissions` or `mode` value the module cannot use is still refused, and the file is then not removed.
 
 ### Example: remove a legacy file
 
@@ -168,7 +187,7 @@ resources:
       type: directory
       allowed_base_path: /var/myapp
       path: /var/myapp/data
-      permissions: 750
+      permissions: 0750
 ```
 
 ## Migration from standalone `directory` module
