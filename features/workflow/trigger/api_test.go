@@ -743,6 +743,33 @@ func TestAPIHandler_HandleExecuteTrigger(t *testing.T) {
 		assert.Equal(t, "test-1", execution.TriggerID)
 	})
 
+	t.Run("a run signature is refused and nothing runs", func(t *testing.T) {
+		// Epic #6900: a person's run signature belongs only to that person's own run
+		// now of a library script; a trigger's run never carries one.
+		mgr := newRealTriggerManager()
+		seedTrigger(t, mgr, &Trigger{
+			ID: "test-1", Name: "Test Trigger", Type: TriggerTypeManual, Status: TriggerStatusActive, WorkflowName: "test-workflow",
+		})
+		router := newTestTriggerRouter(NewAPIHandler(mgr))
+
+		body := mustJSON(t, map[string]interface{}{"run_signature": map[string]interface{}{"nonce": "n-1"}})
+		req, err := http.NewRequest("POST", "/triggers/test-1/execute", bytes.NewReader(body))
+		require.NoError(t, err)
+		req = withTestTenant(req)
+		req.Header.Set("Content-Type", "application/json")
+
+		rr := httptest.NewRecorder()
+		router.ServeHTTP(rr, req)
+
+		require.Equal(t, http.StatusForbidden, rr.Code)
+		var errorResponse map[string]interface{}
+		require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &errorResponse))
+		assert.Equal(t, "RUN_SIGNATURE_NOT_ALLOWED", errorResponse["code"])
+		executions, err := mgr.GetTriggerExecutions(withTestTenant(req).Context(), "test-1", 10)
+		require.NoError(t, err)
+		assert.Empty(t, executions, "nothing ran")
+	})
+
 	t.Run("execute non-existent trigger", func(t *testing.T) {
 		handler := NewAPIHandler(newRealTriggerManager())
 		router := newTestTriggerRouter(handler)

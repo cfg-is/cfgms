@@ -1812,6 +1812,20 @@ queue's maintenance sweep, every 5 minutes, re-queues a dispatched entry that ha
 had no completion for the dispatch timeout (1 hour by default), so the run is
 tried again after about an hour.
 
+The controller sends a person-signed run only for a person's run now whose execute
+request carried a verified `run_signature` naming the steward
+([Run Now of a Library Script](controller-operating-model.md#run-now-of-a-library-script));
+it forwards the proof intact with exactly the signed parameter values. Any other
+library run for a locked steward that declares the feature (a schedule, event or grant
+run, or a run now without a signature for that steward) ends `failed` with result code
+`locked_run_unsigned`, a signed run whose signature expired before the controller
+could send it also ends `locked_run_unsigned`, with the text that the person's
+signature for this run expired and the run must be started again, and a signed run
+of a script with a DNA-bound parameter ends `locked_run_dna_parameter`; in each case
+nothing is sent. The retry of an idempotent run never carries the person's
+signature, so a locked steward is never sent a retry (it ends `failed`, with the
+text that an earlier attempt ran).
+
 Each command passes these steps in order; the first failure refuses it:
 
 1. the baked list is usable;
