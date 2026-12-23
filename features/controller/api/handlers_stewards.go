@@ -323,7 +323,7 @@ func (s *Server) unfilteredStewardList(r *http.Request, tenantID string, readSco
 			continue
 		}
 		seen[steward.ID] = true
-		status := service.FleetStatus(steward.Status, durable[steward.ID])
+		status := service.FleetStatus(steward.Status, steward.LastContact, durable[steward.ID])
 		if visibility.excludes(steward.Status, status, steward.Hidden) {
 			continue
 		}
@@ -677,7 +677,7 @@ func (s *Server) handleGetSteward(w http.ResponseWriter, r *http.Request) {
 	// attachment does not carry. Read after the tenant check above.
 	durableRec := s.durableStewardRecord(r.Context(), stewardID)
 	applyDurableRecord(&apiStewardInfo, durableRec)
-	apiStewardInfo.Status = service.FleetStatus(apiStewardInfo.Status, durableRec)
+	apiStewardInfo.Status = service.FleetStatus(apiStewardInfo.Status, stewardInfo.LastContact, durableRec)
 	s.attachTamperCodesTo(r.Context(), &apiStewardInfo)
 
 	// Include DNA information if available

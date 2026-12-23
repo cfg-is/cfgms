@@ -215,6 +215,8 @@ Use the `?q=` selector parameter to narrow further (e.g. `?q=root/msp-a/all` or 
 
 **Steward reads by ID need a crossing.** For a root session subject to the boundary, every `GET` under `/api/v1/stewards/{id}` — the steward, `/dna`, `/logs`, `/modules`, `/config`, `/config/effective`, `/connection`, `/tags`, `/compliance`, `/compliance/report`, `/reboot-window` and `/pending-deliveries` — on a steward owned by a tenant below root returns the `401` tenant-crossing challenge (see [Tenant Scope](#tenant-scope)) instead of data, whether the steward is attached to this node or served from the durable record. With an active crossing on the owning MSP or on that client, the request succeeds as for any other caller. A steward unknown to the controller is `404` for every caller, and a tenant-scoped caller still receives `404` for a steward outside its subtree. The same rule applies to `GET /api/v1/compliance/summary`, `GET /api/v1/stewards/refresh/pending`, `POST /api/v1/fleet/resolve` and the live telemetry stream `GET /api/v1/telemetry/ws/{id}`: client-tenant rows are omitted from the lists, and the stream is refused with the challenge, until a crossing is active.
 
+<a id="steward-status"></a>**`status` and `lost`.** A steward that is `lost` in its durable record and has had no contact with the answering controller node since is `lost` in every list, detail, count and selector: this list with and without `?q=`, `GET /api/v1/stewards/{id}`, the `unreachable` count of `GET /api/v1/fleet/health` and every other route that shows a steward's fleet status. This includes the node the steward was last connected to. Two times decide it, both controller times: the time the record became `lost`, and the time this node last received a registration, connection or heartbeat from the steward. `last_seen` is not one of them; for a steward this node served it can be the send time on the steward's clock. A steward whose record another node marked `lost` does not show `lost` here while its last contact with this node is later than that and no older than 60 seconds. Just after a steward moved to this node it can show `lost` until this node next writes a heartbeat to the record: at most 30 seconds plus one heartbeat interval, and dependent on the clock skew between the controller nodes; see [Fleet Status](../architecture/controller-operating-model.md#fleet-status).
+
 By default, **operator-hidden** and **quarantined** stewards are excluded from the response. Use the visibility query parameters to re-include them.
 
 **Authentication:** Required  
@@ -236,7 +238,7 @@ Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior 
 
 #### GET /api/v1/stewards/{id}
 
-Get information about a specific steward, including connection state and active sessions from the connection registry.
+Get information about a specific steward, including connection state and active sessions from the connection registry. `status` follows the same rule as the list, so a silent steward is `lost` in both (see [`status` and `lost`](#steward-status)).
 
 **Authentication:** Required  
 **Required permission:** `steward:read`
@@ -393,7 +395,7 @@ Return tenant-scoped counts of stewards by health classification.
 |--------|-----------|
 | `healthy` | `status == "active"` and heartbeat within 5 minutes |
 | `degraded` | `status == "active"` and heartbeat older than 5 minutes |
-| `unreachable` | `status == "lost"` |
+| `unreachable` | `status == "lost"`: lost in the durable record with no contact on this node since (see [`status` and `lost`](#steward-status)) |
 | `hidden` | `hidden == true` (excluded from healthy/degraded/unreachable buckets) |
 
 Lifecycle terminal states (registered, deregistered, archived, dormant, revoked) are not counted in any bucket. Scoping includes the caller's full tenant subtree (caller plus all descendants).
