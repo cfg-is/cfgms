@@ -199,6 +199,25 @@ func TestHandleCreateJob_InvalidSelector_Returns400(t *testing.T) {
 	assert.Equal(t, "INVALID_SELECTOR", resp.Error.Code)
 }
 
+// TestHandleCreateJob_RepeatedTermRefused: a selector that repeats name: is refused with
+// 400 INVALID_SELECTOR and stores no job.
+func TestHandleCreateJob_RepeatedTermRefused(t *testing.T) {
+	server := setupTestServer(t)
+	store := newTestBatchJobStoreForAPI()
+	server.batchJobStore = store
+	setRealJobExecutor(server, store)
+
+	rec := postCreateJob(server, `{"selector":"name:web-01 name:web-02","batch_size":3}`)
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	var resp ErrorResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	assert.Equal(t, "INVALID_SELECTOR", resp.Error.Code)
+	assert.Contains(t, resp.Error.Message, `"name" takes one value`)
+	jobs, err := store.ListBatchJobs(context.Background(), "", 100, 0)
+	require.NoError(t, err)
+	assert.Empty(t, jobs, "no job is stored")
+}
+
 // ── handleCreateJob: required acceptance-criteria test ───────────────────────
 
 // TestHandleCreateJob_AllSelector_Returns202AndPersists is the REQUIRED test from

@@ -724,19 +724,57 @@ func TestHandleCreateRoleConfig_TenantPathRefused(t *testing.T) {
 	}
 }
 
+// TestHandleCreateRoleConfig_RepeatedTermRefused: a selector that repeats a single-value
+// term is refused with 400 INVALID_SELECTOR naming the term, and nothing is stored.
+func TestHandleCreateRoleConfig_RepeatedTermRefused(t *testing.T) {
+	server := setupRoleConfigServer(t)
+	apiKey := newStrongBearerHeader(t, server, []string{"role:write", "role:read"}, "test-tenant")
+
+	for sel, term := range map[string]string{
+		"name:web-01 name:web-02": "name",
+		"client-1 / name:web-01":  "name",
+		"os:linux os:linux":       "os",
+		"dna.role:a dna.role:b":   "dna.role",
+	} {
+		rec := roleRequest(t, server, apiKey, http.MethodPost, "/api/v1/roles", validRolePayload("probe", sel))
+		require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+		var resp ErrorResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		assert.Equal(t, "INVALID_SELECTOR", resp.Error.Code, sel)
+		assert.Contains(t, resp.Error.Message, `"`+term+`" takes one value`, sel)
+	}
+	_, err := server.roleConfigStore.GetConfig(context.Background(),
+		&cfgconfig.ConfigKey{TenantID: "test-tenant", Namespace: "role-policies", Name: "probe"})
+	assert.ErrorIs(t, err, cfgconfig.ErrConfigNotFound)
+}
+
 // TestHandleRoleConfig_NotApplied: get and list report not_applied for a stored role
-// whose selector names another tenant, and only for such a role. A not_applied value in
-// the stored document is never echoed.
+// whose selector names another tenant or does not parse, and only for such a role. The
+// reason is fixed text: neither the stored selector nor a not_applied value in the stored
+// document is echoed in it.
 func TestHandleRoleConfig_NotApplied(t *testing.T) {
 	server := setupRoleConfigServer(t)
 	apiKey := newStrongBearerHeader(t, server, []string{"role:read"}, "test-tenant")
 
-	want := map[string]bool{"child-slash": true, "child-backslash": true, "no-path": false, "own-tenant": false}
+	want := map[string]string{
+		"child-slash": roleOtherTenantReason, "child-backslash": roleOtherTenantReason, "child-repeated": roleOtherTenantReason,
+		"repeated-name": roleSelectorUnparseableReason, "repeated-dna": roleSelectorUnparseableReason,
+		"spaced-path": roleSelectorUnparseableReason, "own-tenant-repeated": roleSelectorUnparseableReason,
+		"unknown-key": roleSelectorUnparseableReason, "no-selector": roleSelectorUnparseableReason,
+		"no-path": "", "own-tenant": "",
+	}
 	for name, sel := range map[string]string{
-		"child-slash":     "test-tenant/test-client/os:linux",
-		"child-backslash": `test-tenant\test-client\os:linux`,
-		"no-path":         "os:linux",
-		"own-tenant":      "test-tenant/os:linux",
+		"child-slash":         "test-tenant/test-client/os:linux",
+		"child-backslash":     `test-tenant\test-client\os:linux`,
+		"child-repeated":      "test-tenant/test-client/os:linux os:linux",
+		"repeated-name":       "name:web-01 name:zz-secret",
+		"repeated-dna":        "dna.zz-secret:a dna.zz-secret:b",
+		"spaced-path":         "zz-secret / name:web-01",
+		"own-tenant-repeated": "test-tenant/os:linux os:zz-secret",
+		"unknown-key":         "zz-secret:x",
+		"no-selector":         "",
+		"no-path":             "os:linux",
+		"own-tenant":          "test-tenant/os:linux",
 	} {
 		data, err := json.Marshal(map[string]interface{}{
 			"name": name, "tenant_id": "test-tenant", "selector": sel, "fragment": minimalFragment(), "not_applied": "stored text",
@@ -759,9 +797,10 @@ func TestHandleRoleConfig_NotApplied(t *testing.T) {
 		t.Helper()
 		name, _ := role["name"].(string)
 		got, present := role["not_applied"]
-		assert.Equal(t, want[name], present, "role %q", name)
+		assert.Equal(t, want[name] != "", present, "role %q", name)
 		if present {
-			assert.Equal(t, roleOtherTenantReason, got, "role %q", name)
+			assert.Equal(t, want[name], got, "role %q", name)
+			assert.NotContains(t, got, "zz-secret", "role %q", name)
 		}
 	}
 

@@ -229,12 +229,14 @@ By default, **operator-hidden** and **quarantined** stewards are excluded from t
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | `q` | (none) | Selector string — see `features/controller/fleet/selector` |
+| `status` | (none) | Return only the stewards with this status. See below |
 | `limit` | 50 | Page size |
 | `offset` | 0 | Page offset |
 | `include_hidden` | `false` | Set `true` to include operator-hidden stewards |
 | `include_quarantined` | `false` | Set `true` to include quarantined stewards |
 | `include_deregistered` | `false` | Set `true` to include deregistered stewards |
 
+`status` compares with the `status` that the list shows, so a silent steward is returned for `lost` and not for `active` (see [`status` and `lost`](#steward-status)). It accepts `registered`, `active`, `lost`, `deregistered`, `archived`, `dormant`, `revoked`, `tampered` and `quarantined`. `online` is another name for `active` and `offline` another name for `lost`; a steward in any other status is in neither. `any` matches every status. Another value is refused with `400 INVALID_FILTER`. A hidden, quarantined or deregistered steward that has the requested status is returned without its `include_*` parameter. With `q`, `status` is ignored and not checked.
 
 Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior and authorization constraints above.
 
@@ -582,7 +584,7 @@ The later delivery of a push that is recorded as made by a tenant-scoped caller 
 }
 ```
 
-`selector` supports the full fleet selector grammar (same as `POST /api/v1/fleet/resolve` and `POST /api/v1/jobs`): `id:`, `name:`, `os:`, `platform:`, `arch:`, `tag:`, `dna.<key>:`. Empty selector → 400. Unknown selector key → 400. A leading tenant path must name `tenant_id` or a tenant below it; the forms a tenant path may take and how it is refused are in [Tenant-path scoping](../administration/cli-selectors.md#tenant-path-scoping).
+`selector` supports the full fleet selector grammar (same as `POST /api/v1/fleet/resolve` and `POST /api/v1/jobs`): `id:`, `name:`, `os:`, `platform:`, `arch:`, `tag:`, `dna.<key>:`. Empty selector → 400. Unknown selector key → 400. [A term that takes one value](../administration/cli-selectors.md#grammar) given more than once → 400. A leading tenant path must name `tenant_id` or a tenant below it; the forms a tenant path may take and how it is refused are in [Tenant-path scoping](../administration/cli-selectors.md#tenant-path-scoping).
 
 **Error responses:**
 
@@ -1065,7 +1067,7 @@ The job runs after the response is sent; read its progress with `GET /api/v1/job
 | 403 | `INSUFFICIENT_PERMISSIONS` | The caller does not hold `jobs:write` |
 | 400 | `INVALID_JSON` | The body is not valid JSON |
 | 400 | `MISSING_SELECTOR` | `selector` is empty |
-| 400 | `INVALID_SELECTOR` | The selector does not parse |
+| 400 | `INVALID_SELECTOR` | The selector does not parse, for example because it gives [a term that takes one value](../administration/cli-selectors.md#grammar) more than once |
 | 403 | `CROSS_TENANT` | The selector's tenant path names a tenant outside the caller's subtree, or does not resolve |
 | 404 | `STEWARD_NOT_FOUND` | A matched steward has no tenant or its tenant is outside the caller's scope |
 | 500 | `INTERNAL_ERROR` | The request could not be served |
@@ -1203,7 +1205,7 @@ Result fields (one entry per matched steward):
 | 400 | `INVALID_CATALOG_ID` | `catalog_id` is not in the catalog |
 | 400 | `INVALID_PARAMS` | `params` do not match the catalog entry's schema |
 | 400 | `MISSING_SELECTOR` | `selector` is empty |
-| 400 | `INVALID_SELECTOR` | `selector` does not parse |
+| 400 | `INVALID_SELECTOR` | `selector` does not parse, for example because it gives [a term that takes one value](../administration/cli-selectors.md#grammar) more than once |
 | 401 | `AUTHENTICATION_REQUIRED` | No authenticated acting principal |
 | 401 | | Below strong assurance or missing presence token (step-up challenge), or tenant-crossing challenge |
 | 403 | `CROSS_TENANT` | The selector's tenant path names a tenant outside the caller's subtree, or does not resolve |
@@ -2356,8 +2358,8 @@ Compliance status is derived from real drift/convergence signal (DNA delta
 detection), not from agent liveness. A rendered "94% compliant" means "94% of
 fleet DNA matches desired state," not "94% of agents are currently connected."
 Liveness/connectivity is exposed as a separate `connection_status` field on
-per-steward responses so operators can distinguish "drifted but online" from
-"offline."
+per-steward responses so operators can distinguish "drifted but connected"
+from "lost."
 
 Compliance buckets map from `DeviceStats.RiskLevel` (computed by the reports
 engine): `low` → compliant, `medium` → warning, `high`/`critical` → critical.
@@ -2380,7 +2382,7 @@ Compliance status for a specific steward.
 **Response fields:**
 
 - `status`: compliance status derived from drift signal — `"compliant"`, `"warning"`, or `"critical"`.
-- `connection_status`: liveness/connectivity state — `"online"`, `"offline"`, etc. Never used to compute `status`.
+- `connection_status`: liveness/connectivity state. The steward's fleet status, for example `"active"` or `"lost"`, decided by the same rule as in the steward list (see [`status` and `lost`](#steward-status)). Never used to compute `status`.
 - `alert_level`: mirrors severity of `status` — `"info"`, `"warning"`, or `"critical"`.
 - `last_checked`: ISO 8601 timestamp of the most recent DNA snapshot, or the last heartbeat if no snapshot exists.
 - `days_until_breach`: reserved for future patch-deadline integration; currently always `0`.
@@ -2405,7 +2407,7 @@ Full compliance report for a specific steward.
 **Response fields:**
 
 - `status`: compliance status derived from drift signal — same semantics as the `/compliance` endpoint.
-- `connection_status`: liveness/connectivity state — separate from `status`, never used to compute it.
+- `connection_status`: liveness/connectivity state, with the same values and rule as in the compliance status above (see [`status` and `lost`](#steward-status)). Separate from `status`, never used to compute it.
 - `missing_patches`, `days_until_breach`: reserved for future patch module integration; currently empty/zero.
 
 **Error responses:**
@@ -2904,7 +2906,7 @@ List the role configs of the target tenant (`tenant` query parameter).
 
 **Response:** `data` is the array of valid role configs. A role config that cannot be read or parsed is not omitted: it is reported in a top-level `errors` array, a sibling of `data`, with one `{name, reason}` item per broken role. `reason` is a fixed string (`malformed role config`), never the raw parse error. `errors` is absent when every role is readable.
 
-A role config that is applied to no steward because its selector names a tenant other than the role's own stays in `data` and carries `not_applied`, a string with a fixed reason. The field is computed on read, reports this case only, and is absent from every other role. `GET /api/v1/roles/{name}` returns the same field. To repair such a role, create it again under the same name with a selector without a tenant path. When git sync wrote the role, correct its file at the git origin instead.
+A role config that is applied to no steward because its selector names a tenant other than the role's own, or because its selector does not parse, stays in `data` and carries `not_applied`, a string with a fixed reason for each of the two cases. The usual cause of a stored selector that does not parse is [a term that takes one value](../administration/cli-selectors.md#grammar) given more than once; the reason names that cause and holds no part of the stored selector. The field is computed on read, reports these two cases only, and is absent from every other role. `GET /api/v1/roles/{name}` returns the same field. To repair such a role, create it again under the same name with a corrected selector, without a tenant path. When git sync wrote the role, correct its file at the git origin instead.
 
 ```json
 {
@@ -2928,7 +2930,7 @@ in the challenge.
 
 **Request Body:** `name`, `selector` and `fragment` (a partial steward configuration).
 
-`selector` uses the [selector syntax](../administration/cli-selectors.md) without a tenant path: a role applies to stewards of its own tenant only. A selector that carries a tenant path, the role's own tenant included, is refused with `400` and code `INVALID_SELECTOR`. The message is the same whichever tenant the path names, and nothing is stored. A selector that does not parse is refused with the same code.
+`selector` uses the [selector syntax](../administration/cli-selectors.md) without a tenant path: a role applies to stewards of its own tenant only. A selector that carries a tenant path, the role's own tenant included, is refused with `400` and code `INVALID_SELECTOR`. The message is the same whichever tenant the path names, and nothing is stored. A selector that does not parse, for example because it gives [a term that takes one value](../administration/cli-selectors.md#grammar) more than once, is refused with the same code and the parse error, and nothing is stored.
 
 ### Rollback Management
 
