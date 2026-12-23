@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -1639,24 +1640,24 @@ func RejectedDetail(reason string) string {
 	return rejectedDetailPrefix + ": " + reason
 }
 
+// storedJobDetails are, per result code, the texts the controller stores with a
+// job that JobResultDetail returns as they are.
+var storedJobDetails = map[string][]string{
+	ResultCodeExpired:  {ScriptExpiredDetail, RunSignatureExpiredDetail},
+	ResultCodeNoResult: {ScriptOutcomeLostDetail, ScriptStartInterruptedDetail},
+}
+
 // JobResultDetail is the operator-facing text for the outcome of job that the
 // controller assigned itself. For a "rejected" job it names the steward's reason
 // code, read back from the text RecordJobRejected stored, and only when that
-// text names a code of the closed set; an "expired" job whose stored text is
-// RunSignatureExpiredDetail reads that text; every other code reads
+// text names a code of the closed set; a job whose stored text is one of its
+// code's storedJobDetails reads that text; every other code reads
 // ResultCodeDetail.
 func JobResultDetail(job *JobRecord) string {
 	if job == nil {
 		return ""
 	}
-	if job.ResultCode == ResultCodeExpired && job.Stderr == RunSignatureExpiredDetail {
-		return RunSignatureExpiredDetail
-	}
-	if job.ResultCode == ResultCodeExpired && job.Stderr == ScriptExpiredDetail {
-		return ScriptExpiredDetail
-	}
-	if job.ResultCode == ResultCodeNoResult &&
-		(job.Stderr == ScriptOutcomeLostDetail || job.Stderr == ScriptStartInterruptedDetail) {
+	if slices.Contains(storedJobDetails[job.ResultCode], job.Stderr) {
 		return job.Stderr
 	}
 	if job.ResultCode == ResultCodeRejected {
