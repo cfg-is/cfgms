@@ -1600,7 +1600,7 @@ file content or token.
 | Fault | Steward behavior | Controller-visible reason code | Operator action |
 |-------|------------------|--------------------------------|-----------------|
 | The Windows data directory is not secure (owned by a non-admin principal, holds a link or a foreign write grant), or the tamper latch file is unreadable, corrupt or of an unknown version | Latches. Reads no config, module cache or token from the directory and drops the registration token. Opens the [report-only link](#locked-mode-the-report-only-link) on the stored identity; if no identity loads, the reason goes to the local system log only and the link is retried every 30 s. The fault is re-checked at start, hourly, before each retry of the link, after a repair request and before a release; once it has cleared **and** the controller has acknowledged the lock, the steward reports `tamper.locked` until restored. Until the acknowledgement it keeps reporting the fault code, also when the fault is already gone | `tamper.data_dir` | Inspect and remove the foreign entry; `cfg steward tamper restore` succeeds once the fault has cleared; or `cfg steward tamper repair` (resets rights on the declared paths) when the controller still shows the fault; or `cfg steward tamper ban`. For a steward that holds the latch while the controller shows it `active`, see [Latched but Shown Active on an Older Build](#latched-but-shown-active-on-an-older-build) |
-| The configured trust source is weaker than the one the steward enrolled with (`trust downgrade rejected`) | Latches; same alarm behavior as above | `tamper.trust_downgrade` | Reinstall with the trust source the steward enrolled with (or wipe the identity to change the anchor deliberately), then restore; repair is refused with `repair.anchor_untrusted` on a host with no usable baked root (see [Repair](#repair)); or ban |
+| The configured trust source is weaker than the one the steward enrolled with (`trust downgrade rejected`) | Latches; same alarm behavior as above | `tamper.trust_downgrade` | Reinstall with the trust source the steward enrolled with, which restarts it; wait until it reports `tamper.locked`; then restore. To change the anchor deliberately, wipe the identity instead, then restore. The code stays when the steward [cannot prove its trust source](#clearing-a-trust-downgrade); a restore is then accepted only after more than 5 minutes without a heartbeat. Repair is refused with `repair.anchor_untrusted` on a host with no usable baked root (see [Repair](#repair)); or ban |
 | The pinned controller CA is unreadable, or does not re-derive to its pin (including a same-level re-enroll against a different CA) | Latches. With a registration token and a compile-baked or install-pinned trust source, and when this is the only latched code, it re-keys and registers as a new device naming the old one ([Broken Trust](#broken-trust-new-identity)). Otherwise stays latched with the reason kept locally | `tamper.ca_mismatch`; then `identity.broken_trust` after the re-key | Restore the installer CA file and restore; or link or ban the locked new identity |
 | The security profile is invalid, or the environment profile downgrades a compiled `public-beta` profile | Latches; the alarm path runs with the strictest (`public-beta`) settings | `tamper.security_profile` | Correct the profile, then restore; or ban |
 | The controller reports the host locked (`TamperState{locked: true}`) or refuses a pull with the typed `controller.locked_down` error | Enters report-only on the same connection. A `TamperState` lock is also persisted in the latch, so a restart stays locked and the steward holds until the controller restores it; a pull refusal alone ends the process's pulls, and the controller sends `TamperState` again on every connect | `tamper.locked` (under component `report_only`; `controller.locked_down` when a pull refusal caused it) | Investigate with [locked-mode tools](#operator-tools-on-a-locked-steward); then restore, repair and restore, or ban |
@@ -1663,14 +1663,13 @@ re-check.
 
 A fault that reappears is reported under its own code again at the next
 re-check; when that re-check is the one before a release, the restored steward
-returns to `tampered`. The exception is `tamper.trust_downgrade`: it can also be
-raised by a connect attempt, which a re-check cannot see, so while the latch holds it
-the heartbeat keeps reporting the code. Nothing is enforced either way until the
-controller restores the host.
+returns to `tampered`. For `tamper.trust_downgrade` a re-check that finds no fault is
+not enough; see [Clearing a Trust Downgrade](#clearing-a-trust-downgrade). Nothing is
+enforced either way until the controller restores the host.
 
 The latch releases only when **both** hold:
 
-1. the local fault has cleared (re-checked at a one-hour interval and again just
+1. a re-check finds no local fault (at a one-hour interval and again just
    before release; a fault still present is latched again under its own code), and
 2. the controller has sent `TamperState{locked: false}` **after** it had
    acknowledged the lock with `TamperState{locked: true}` for this latch.
@@ -1686,13 +1685,42 @@ pulled again on that connect.
 `TamperState{locked: false}` and `RepairRequest` are honored only on a session
 whose server certificate verified against the steward's recorded trust anchor.
 
+#### Clearing a Trust Downgrade
+
+`tamper.trust_downgrade` can also be raised by a connect attempt, whose reason a
+re-check cannot see. A latch that holds it therefore counts as cleared only when the
+steward has **started again** since the code was raised and its re-check proves the
+trust source. The proof needs all of these:
+
+- the re-check finds no local fault of any kind;
+- the stored identity loads and records `install-pinned` or `compile-baked`;
+- a controller URL is compiled in or installed, so the current trust source does not
+  come from the stored identity itself;
+- the current trust source is at least as strict as the recorded one;
+- when both are `install-pinned`, the identity records a CA pin and the installed CA
+  matches it.
+
+With the proof the steward reports `tamper.locked` once the controller has
+acknowledged the lock, as for any other cleared fault, and one restore releases it.
+The proof changes only what is reported: the start never releases the latch. Without
+it, and in the process that raised the code, the heartbeat keeps
+`tamper.trust_downgrade`. The controller then accepts a restore only when the
+steward's last heartbeat is more than 5 minutes old. After the release, a connect
+attempt that refuses with a trust downgrade latches again.
+
+An older steward build reports `tamper.trust_downgrade` for as long as the latch holds
+it, also after it was reinstalled with the enrolled trust source. A latched steward
+refuses pushed upgrades: install a build that clears the code on the host itself, and
+keep the steward's data directory.
+
 #### Latched but Shown Active on an Older Build
 
-An older steward build reports `tamper.locked` as soon as the fault has cleared,
-acknowledged or not. If the controller never received the fault code, it shows the
-steward `active` with the reason `tamper.locked`, `cfg steward tamper restore`
-answers `409` "Steward is active, not tampered", and the steward refuses pushed
-commands, so the controller cannot upgrade it. The way out is on the host:
+Some older steward builds report `tamper.locked` as soon as a fault other than
+`tamper.trust_downgrade` has cleared, acknowledged or not. If the controller never
+received the fault code, it shows the steward `active` with the reason
+`tamper.locked`, `cfg steward tamper restore` answers `409` "Steward is active, not
+tampered", and the steward refuses pushed commands, so the controller cannot upgrade
+it. The way out is on the host:
 
 1. Install a steward build that reports the fault code until the acknowledgement on
    the host itself, and keep the steward's data directory: it holds the identity

@@ -17,6 +17,7 @@ import (
 	transportpb "github.com/cfgis/cfgms/api/proto/transport"
 	"github.com/cfgis/cfgms/features/steward/client"
 	"github.com/cfgis/cfgms/features/steward/modules/install"
+	"github.com/cfgis/cfgms/pkg/atomicfile"
 	cpTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/logging/subscribers/systemlog"
@@ -47,6 +48,10 @@ import (
 // code, also when the fault has already cleared: tamper.locked raises no alarm on
 // the controller, so reporting it earlier would leave the host latched and shown
 // active, with nothing an operator could restore.
+//
+// tamper.trust_downgrade can also be raised by a connect attempt, whose reason a
+// re-check cannot see. A latch holding it counts as cleared only in a process that
+// did not raise it, and only with proof of the trust source (trustSourceProven).
 
 const (
 	// tamperReasonComponent is the heartbeat reason component of the alarm.
@@ -120,6 +125,9 @@ type tamperLatch struct {
 	// removeFailed is set when the last release could not remove the latch file. A
 	// code raised since, the controller's lock too, clears it.
 	removeFailed bool
+	// downgradeRaised is set once this process has raised tamper.trust_downgrade. It
+	// is never persisted and never reset: only a new start may clear that code.
+	downgradeRaised bool
 	// wake is signalled when the controller's TamperState changes the latch.
 	wake chan struct{}
 }
@@ -141,7 +149,7 @@ func openTamperLatch(dir string, logger logging.Logger) *tamperLatch {
 	var raw []byte
 	if err == nil {
 		// #nosec G304 -- path is the latch file inside the steward cert store.
-		raw, err = os.ReadFile(l.path)
+		raw, err = atomicfile.ReadFile(l.path)
 	}
 	if err != nil {
 		l.codes = []string{cpTypes.ReasonCodeTamperDataDir}
@@ -171,11 +179,13 @@ func validLatchCodes(codes []string) bool {
 	return true
 }
 
-// holds reports whether the latch holds code.
-func (l *tamperLatch) holds(code string) bool {
+// downgradeUnproven reports whether the latch holds tamper.trust_downgrade and the
+// code must stay on the heartbeat: this process raised it, or sourceProven is false.
+func (l *tamperLatch) downgradeUnproven(sourceProven bool) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.latched && containsCode(l.codes, code)
+	return l.latched && containsCode(l.codes, cpTypes.ReasonCodeTamperTrustDowngrade) &&
+		(l.downgradeRaised || !sourceProven)
 }
 
 // lockAcknowledged reports whether the controller has acknowledged the lock with
@@ -261,6 +271,7 @@ func (l *tamperLatch) raiseLocked(code string) {
 		l.codes = append(l.codes, code)
 	}
 	l.latched, l.removeFailed = true, false
+	l.downgradeRaised = l.downgradeRaised || code == cpTypes.ReasonCodeTamperTrustDowngrade
 	l.persistLocked()
 }
 
@@ -322,7 +333,7 @@ func writeFileAtomic(path string, data []byte) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), path)
+	return atomicfile.AtomicReplace(tmp.Name(), path)
 }
 
 // startupFacts are the values the connected path needs, found by scanning.
@@ -381,6 +392,30 @@ func scanStartupTamper(storedID *StewardIdentity, controllerURL string, logger l
 	return facts, nil, nil
 }
 
+// trustSourceProven reports whether the current trust source is proven to be at least
+// as strict as the one id enrolled with. facts must come from a scan of the same id
+// that found no fault and no error, so a weaker source and an installed CA that does
+// not match a recorded pin are already refused. Three things a clean scan accepts are
+// not proof:
+//   - an identity whose recorded mode is missing, unknown or tofu: no source is weaker
+//     than tofu, so such a record does not explain a downgrade;
+//   - no compiled or installed controller URL: the scan then takes the source from the
+//     identity itself, and a record compared with itself proves nothing;
+//   - an install-pinned source for an install-pinned identity with no recorded pin.
+func trustSourceProven(id *StewardIdentity, compiledURL, installURL string, facts startupFacts) bool {
+	if id == nil || (compiledURL == "" && installURL == "") {
+		return false
+	}
+	switch trustSourceFromMode(id.TrustMode) {
+	case trustSourceCompileBaked:
+		return true
+	case trustSourceInstallPinned:
+		return facts.trustSrc > trustSourceInstallPinned || id.CAPinFingerprint != ""
+	default:
+		return false
+	}
+}
+
 // reconstructPinnedCA returns a CA that verifies against the identity's pin,
 // rebuilt from the install source (the installer CA file) when the CA the link
 // would normally use does not verify. It returns "" when there is none. An
@@ -412,8 +447,14 @@ type tamperAlarm struct {
 	// controllerURL is the install controller URL; empty means the compiled one.
 	controllerURL string
 	latch         *tamperLatch
-	// rescan re-runs the local checks and returns the fault still present, or nil.
+	// rescan re-runs the local checks and returns the fault still present, or nil. It
+	// also sets sourceProven.
 	rescan func() *tamperFault
+	// sourceProven is set when the last rescan proved the trust source
+	// (trustSourceProven), from the same identity and scan as its result. An alarm
+	// whose rescan never sets it is not proven. It is read and written on the run
+	// goroutine only.
+	sourceProven bool
 	// resetDerived rebuilds derived local state on release.
 	resetDerived func()
 	// brokenTrust, when set, runs when the stored identity cannot carry the alarm
@@ -426,7 +467,7 @@ type tamperAlarm struct {
 	// repair performs a signed RepairRequest while the latch holds.
 	repair *repairer
 	// faultCleared is set when the last re-check found no local fault and the
-	// latch holds nothing a re-check cannot see. Once the controller has also
+	// latch holds no trust downgrade that is still unproven. Once the controller has also
 	// acknowledged the lock, the heartbeat reports tamper.locked instead of the
 	// fault code, so the controller accepts a restore. It is read and written on
 	// the run goroutine only.
@@ -469,8 +510,10 @@ func (a *tamperAlarm) run(ctx context.Context) (bool, error) {
 	defer retry.Stop()
 
 	defer a.repair.clearAll()
-	a.recheckFault()
 	tc = a.repair.start(ctx, tc)
+	// Checked after a resumed repair, whose own check can raise a fault: the reason is
+	// first published below.
+	a.recheckFault()
 
 	for {
 		// Repair reasons are on the link before the heartbeat publishReason sends.
@@ -641,8 +684,9 @@ func (a *tamperAlarm) localFaultCleared() bool {
 
 // recheckFault re-runs the local checks and updates faultCleared. It returns
 // true when no fault is present. A fault still present is latched again under
-// its own code. A latch holding tamper.trust_downgrade is never marked cleared:
-// that fault can also come from a connect attempt, which a rescan cannot see.
+// its own code. A latch holding tamper.trust_downgrade is marked cleared only when
+// it was loaded from disk with that code, this process has not raised it, and the
+// rescan proved the trust source.
 func (a *tamperAlarm) recheckFault() bool {
 	f := a.rescan()
 	if f != nil {
@@ -650,7 +694,7 @@ func (a *tamperAlarm) recheckFault() bool {
 		a.faultCleared = false
 		return false
 	}
-	a.faultCleared = !a.latch.holds(cpTypes.ReasonCodeTamperTrustDowngrade)
+	a.faultCleared = !a.latch.downgradeUnproven(a.sourceProven)
 	return true
 }
 
@@ -915,16 +959,19 @@ func newTamperAlarm(latch *tamperLatch, logger logging.Logger, controllerURL str
 	alarm := &tamperAlarm{
 		latch:         latch,
 		controllerURL: controllerURL,
-		rescan: func() *tamperFault {
-			if err := dataDirCheck(logger); err != nil {
-				return &tamperFault{code: cpTypes.ReasonCodeTamperDataDir}
-			}
-			storedID, _ := loadIdentity(certStoreDirResolver())
-			_, fault, _ := scanStartupTamper(storedID, controllerURL, logger)
-			return fault
-		},
-		sinkFn: newSystemLogSink,
-		logger: logger,
+		sinkFn:        newSystemLogSink,
+		logger:        logger,
+	}
+	alarm.rescan = func() *tamperFault {
+		alarm.sourceProven = false
+		if err := dataDirCheck(logger); err != nil {
+			return &tamperFault{code: cpTypes.ReasonCodeTamperDataDir}
+		}
+		storedID, _ := loadIdentity(certStoreDirResolver())
+		facts, fault, scanErr := scanStartupTamper(storedID, controllerURL, logger)
+		alarm.sourceProven = fault == nil && scanErr == nil &&
+			trustSourceProven(storedID, ControllerURL, controllerURL, facts)
+		return fault
 	}
 	alarm.reporter = newReasonReporter(logger)
 	alarm.repair = newRepairer(latch, alarm.rescan, controllerURL, logger)
