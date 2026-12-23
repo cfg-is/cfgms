@@ -243,7 +243,8 @@ func (n *ScriptNode) resolveDeviceIDs(ctx context.Context) ([]string, error) {
 }
 
 // searchDevices runs the fleet query for the configured targets, scoped to
-// n.tenantID, and returns the matching devices.
+// n.tenantID, and returns the matching devices a script can still reach: a
+// deregistered or revoked one is never a target (fleet.Reachable).
 func (n *ScriptNode) searchDevices(ctx context.Context) ([]fleet.StewardResult, error) {
 	switch {
 	case len(n.config.Devices) > 0:
@@ -254,7 +255,7 @@ func (n *ScriptNode) searchDevices(ctx context.Context) ([]fleet.StewardResult, 
 		if err != nil {
 			return nil, fmt.Errorf("fleet query failed: %w", err)
 		}
-		return results, nil
+		return fleet.OnlyReachable(results), nil
 
 	case n.config.DeviceFilter != nil:
 		if err := n.requireTenantAndFleet(); err != nil {
@@ -273,7 +274,7 @@ func (n *ScriptNode) searchDevices(ctx context.Context) ([]fleet.StewardResult, 
 		if err != nil {
 			return nil, fmt.Errorf("fleet query failed: %w", err)
 		}
-		return results, nil
+		return fleet.OnlyReachable(results), nil
 
 	default:
 		return nil, fmt.Errorf("no devices or device_filter configured; refusing to execute with no resolvable target")
@@ -941,8 +942,9 @@ func deviceInRunTenant(runTenant, deviceTenantID string) bool {
 
 // resolveRestrictedDevices resolves the step's targets through the fleet query
 // and verifies every returned device against the run tenant. A device outside it,
-// a filter that names a tenant subtree, or an explicit device the fleet does not
-// return for the run tenant refuses the whole step; nothing is silently dropped.
+// a filter that names a tenant subtree, or an explicit device that is not one of the
+// run tenant's reachable devices (searchDevices) refuses the whole step; no named
+// device is silently dropped.
 func (n *ScriptNode) resolveRestrictedDevices(ctx context.Context) ([]fleet.StewardResult, error) {
 	if f := n.config.DeviceFilter; f != nil && (f.TenantSubtree != "" || len(f.TenantSubtreeIDs) > 0) {
 		return nil, fmt.Errorf("device_filter selects a tenant subtree; a restricted script step runs only in the run tenant")
@@ -964,7 +966,7 @@ func (n *ScriptNode) resolveRestrictedDevices(ctx context.Context) ([]fleet.Stew
 	}
 	for _, requested := range n.config.Devices {
 		if !found[requested] {
-			return nil, fmt.Errorf("device %q is not in the run tenant; refusing the whole step", requested)
+			return nil, fmt.Errorf("device %q is not a device of the run tenant, or is deregistered or revoked; refusing the whole step", requested)
 		}
 	}
 	return devices, nil

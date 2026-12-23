@@ -108,16 +108,6 @@ func (t *HealthTracker) UpdateHeartbeat(ctx context.Context, stewardID string) e
 	return nil
 }
 
-// MarkLost marks a steward as lost (last_seen exceeded the configured TTL).
-func (t *HealthTracker) MarkLost(ctx context.Context, stewardID string) error {
-	t.logger.Warn("Marking steward as lost", "steward_id", logging.SanitizeLogValue(stewardID))
-	// Only registered/active stewards become lost; an operator-set status such
-	// as revoked is never overwritten (Issue #4851).
-	_, err := t.store.TransitionStewardStatus(ctx, stewardID, business.StewardStatusLost,
-		business.StewardStatusRegistered, business.StewardStatusActive)
-	return err
-}
-
 // DeregisterSteward marks a steward as deregistered. Records are retained for audit.
 func (t *HealthTracker) DeregisterSteward(ctx context.Context, stewardID string) error {
 	t.logger.Info("Deregistering steward", "steward_id", logging.SanitizeLogValue(stewardID))

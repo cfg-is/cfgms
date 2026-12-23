@@ -213,8 +213,9 @@ type roleConfigAdapter struct {
 
 // MatchingRoleFragments returns the role config fragments whose selectors match
 // stewardID's current DNA + controller-stored tags, sorted alphabetically by role name.
-// The roles are those of the steward's recorded tenant; when it cannot be read, or changed
-// while the configuration was resolved, the result is an error and no role (roleSteward).
+// The roles are those of the steward's recorded tenant; when it cannot be read, or is no
+// longer the one the configuration is resolved for, the result is an error and no role
+// (roleSteward).
 // DNA currency: os/arch/runtime_os are eventually-consistent (steward-reported, refreshed
 // on DNARefreshLoop; default 30 min); tags are always-current (controller store, updated
 // on each tag admin call). Dynamic-attribute correctness is tracked by epic #2520 — do

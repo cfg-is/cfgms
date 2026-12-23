@@ -908,3 +908,28 @@ func TestOperatorPayloadSignFinish_AuditCarriesExecutionContext(t *testing.T) {
 		})
 	}
 }
+
+// TestOperatorPayloadSignBegin_LeavesOutRetiredStewards: the envelope never freezes a
+// deregistered or revoked steward, and naming one matches nothing.
+func TestOperatorPayloadSignBegin_LeavesOutRetiredStewards(t *testing.T) {
+	server, username := setupWebAuthnServer(t, tvRPID, []string{tvOrigin})
+	active, lost, deregistered, revoked := seedOneStewardPerReach(t, server, "msp-a")
+	injectSignCredential(t, server, username, []byte("reach-cred"), []byte("pubkey"), 0)
+	principal := &Principal{ID: testAccountID(t, server, username), TenantID: "msp-a"}
+
+	rec := doSignBegin(t, server, principal, "sess", validBeginBody())
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var resp struct {
+		Data OperatorPayloadSignBeginResponse `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	assert.ElementsMatch(t, []string{active, lost}, resp.Data.Envelope.Targets)
+
+	for _, id := range []string{deregistered, revoked} {
+		body, err := json.Marshal(OperatorPayloadSignBeginRequest{Selector: "id:" + id, Content: []byte("echo hi"), Shell: "bash"})
+		require.NoError(t, err)
+		rec := doSignBegin(t, server, principal, "sess", bytes.NewReader(body))
+		assert.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+		assert.Equal(t, "NO_TARGETS_MATCHED", errCode(t, rec.Body.Bytes()))
+	}
+}
