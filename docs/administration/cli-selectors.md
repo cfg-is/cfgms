@@ -78,15 +78,23 @@ cfg steward status name:steward-abc123
 ## Tenant-path scoping
 
 Prefix any selector with a tenant path followed by `/` or `\` to restrict
-matching to that tenant's subtree. Both separators are accepted and treated
-identically:
+matching to that tenant's subtree: the named tenant and every tenant below it.
+Both separators are accepted and treated identically:
 
 ```
 <tenant-path>/<selector>
 <tenant-path>\<selector>
 ```
 
-The path may have multiple segments separated by `/` or `\`:
+The path is a chain of tenant IDs in which each segment is the parent of the
+next. The last segment is the tenant the selector names. The chain may start at
+any tenant, so these all name `client-1`, a child of `msp-a`:
+
+| Path | Form |
+|------|------|
+| `client-1` | The tenant ID alone |
+| `msp-a/client-1` | From a tenant above it |
+| `root/msp-a/client-1` | The full path from the root, as `cfg tenant list` prints it |
 
 ```sh
 # Exact hostname in a child tenant (forward slash, no quotes needed)
@@ -109,7 +117,43 @@ cfg steward list 'acme-corp/os:linux arch:amd64'
 ```
 
 The caller must have authorization at or above the named tenant node.
-A path outside the caller's own subtree is rejected with 403.
+
+**When a path is refused.** A tenant-scoped caller gets the same answer, `403`
+with the code `CROSS_TENANT`, for:
+
+- a tenant outside the caller's own subtree
+- a tenant that does not exist
+- a chain in which a segment is not the parent of the next (`msp-a/site-1` when
+  `site-1` is a child of `client-1`)
+- a path with an empty segment (`msp-a//all`)
+
+`POST /api/v1/config/push` measures the path against the tenant of the
+configuration and answers `403` with a message and no code.
+
+If the controller cannot read the tenant hierarchy to resolve the path, the
+answer is `503`. No steward is matched and nothing runs.
+
+**Root-scoped callers.** `cfg steward list` and selector resolution leave out
+stewards the caller may not read, and a path that does not resolve matches no
+steward. A command that resolves its selector first therefore reports that it
+matched no stewards. An API request that acts on stewards (a batch job, an
+upgrade, an osquery query, an ad-hoc command, a config push, an operator-payload
+signature) needs an active crossing into the MSP the path names, or into a
+tenant below it that is the named tenant or above it. Without one, a root caller
+subject to the tenant-crossing boundary gets the crossing challenge for that
+MSP, whether or not the tenant below it exists. A path that starts below the MSP (`client-1/all`,
+`client-1/site-1/all`) is judged on the tenant it names, the last one in the
+path: the challenge when that tenant exists, `403` when it does not. A path whose
+first tenant does not exist gets `403`.
+
+A config push is first judged on the tenant of the configuration, which can give
+the challenge for that tenant. After that, a path that names a tenant outside its
+subtree gets `403`, whatever crossing the caller holds on the MSP the path names.
+
+Role config selectors (`cfg role create --selector`) take no tenant path. A role
+config applies to stewards of its own tenant only, so a selector that names a
+tenant, the role's own included, is refused with 400. A global admin names the
+role's tenant with `--tenant`.
 
 ---
 
@@ -225,7 +269,7 @@ The `payload` field is verb-specific:
 | `status` | Full steward status record |
 | `dna` | DNA snapshot record |
 | `modules` | Module list: the modules that own at least one resource on the steward, derived from DNA fragment authorities |
-| `exec` | `exit_code`, `output`, `stderr`, `status`, `result_code`, `result_detail` — all six on every entry with a job record. `result_code` and `result_detail` are empty for a job that ran; a non-empty `result_code` (for example `deduplicated`, `refused` or `rejected`) marks a job that did not run, and `result_detail` is the controller's text for that code when it has one (otherwise the reason, if any, is in `stderr`). Strings are as the controller returned them, not truncated |
+| `exec` | `exit_code`, `output`, `stderr`, `status`, `result_code`, `result_detail` — all six on every entry with a job record. `result_code` and `result_detail` are empty for a job whose steward reported a result; a non-empty `result_code` marks an outcome the controller assigned itself. With `deduplicated` nothing was queued for the job. With `refused`, `rejected` or `not_delivered` the delivery was refused and did not start the command. With `no_result` it may have run and the controller holds no result; with `expired` it waited in the queue until it expired and the controller has no record that it was sent. `result_detail` is the controller's text for the code when it has one (otherwise the reason, if any, is in `stderr`). Strings are as the controller returned them, not truncated |
 | `move` | `steward_id`, `tenant_id`, `previous_tenant`, `status` |
 | `decommission` | `status: "decommissioned"` |
 | `upgrade`, `run-command` | `upgrade_id` or `run_id` (dispatch ID shared across all targets) |
@@ -234,15 +278,16 @@ The `payload` field is verb-specific:
 ### Exit status of `exec` and `--wait`
 
 `cfg steward exec` exits 0 only when every matched steward's job ended
-`completed` and the run ended `completed`. When any job failed, was cancelled or
-did not run, a matched steward has no job record, or the run ended `failed` or
+`completed` and the run ended `completed`. When any job ended in another way,
+a matched steward has no job record, or the run ended `failed` or
 `cancelled`, it exits non-zero — after it has printed every steward's block, or
 the whole `--json` array, so the output of the stewards that did complete is
 never lost. The command's own exit code on the endpoint is shown in the block
 and the payload; it does not become cfg's exit code.
 
-In text mode each block shows `Exit code:` for a job that ran, or `Result:` with
-the same text as `cfg steward run-result` for a job that did not. A job's stderr
+In text mode each block shows `Exit code:` for a job whose steward reported a
+result, or `Result:` with the same text as `cfg steward run-result` for a job the
+controller ended or that was cancelled. A job's stderr
 goes to cfg's stderr stream under `=== <key> stderr ===`, capped at 64 KB with a
 truncation warning, with every control character other than newline, carriage
 return and tab replaced by `?`.

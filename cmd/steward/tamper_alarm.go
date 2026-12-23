@@ -43,7 +43,10 @@ import (
 // A restore only counts once the controller has acknowledged the lock with
 // TamperState{locked: true} for this latch. A controller that sends its current
 // state on connect would otherwise release a host it has not yet been told is
-// tampered.
+// tampered. Until that acknowledgement the heartbeat keeps carrying the fault
+// code, also when the fault has already cleared: tamper.locked raises no alarm on
+// the controller, so reporting it earlier would leave the host latched and shown
+// active, with nothing an operator could restore.
 
 const (
 	// tamperReasonComponent is the heartbeat reason component of the alarm.
@@ -80,9 +83,18 @@ var tamperMessages = map[string]string{
 	client.ReasonTamperLocked:               "the controller reports this host locked; nothing is enforced",
 }
 
-// tamperClearedMessage accompanies tamper.locked once the local fault has
-// cleared and the latch only waits for an operator restore.
-const tamperClearedMessage = "the local fault has cleared; awaiting operator restore"
+const (
+	// tamperClearedMessage accompanies tamper.locked once the local fault has
+	// cleared and the latch only waits for an operator restore.
+	tamperClearedMessage = "the local fault has cleared; awaiting operator restore"
+	// tamperUnacknowledgedMessage accompanies the fault code once the local fault
+	// has cleared but the controller has not acknowledged the lock.
+	tamperUnacknowledgedMessage = "the local fault has cleared; waiting for the controller to record the lock"
+	// tamperReleaseFailedMessage accompanies tamper.locked once the controller has
+	// restored the host but the latch file cannot be removed, so the operator is not
+	// told to restore again. The removal is retried at every re-check.
+	tamperReleaseFailedMessage = "the controller restored this host, but its tamper latch could not be removed; nothing is enforced"
+)
 
 // tamperFault is one tamper condition found by a scan.
 type tamperFault struct {
@@ -105,6 +117,9 @@ type tamperLatch struct {
 	codes            []string
 	controllerLocked bool
 	restore          bool
+	// removeFailed is set when the last release could not remove the latch file. A
+	// code raised since, the controller's lock too, clears it.
+	removeFailed bool
 	// wake is signalled when the controller's TamperState changes the latch.
 	wake chan struct{}
 }
@@ -163,17 +178,20 @@ func (l *tamperLatch) holds(code string) bool {
 	return l.latched && containsCode(l.codes, code)
 }
 
-// holdsFault reports whether the latch holds any code other than the
-// controller-lock marker, that is, a fault found on this host.
-func (l *tamperLatch) holdsFault() bool {
+// lockAcknowledged reports whether the controller has acknowledged the lock with
+// TamperState{locked: true} for this latch.
+func (l *tamperLatch) lockAcknowledged() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	for _, c := range l.codes {
-		if c != client.ReasonTamperLocked {
-			return true
-		}
-	}
-	return false
+	return l.controllerLocked
+}
+
+// restoredButHeld reports whether the controller has restored the latch and the
+// latch file could not be removed.
+func (l *tamperLatch) restoredButHeld() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.restore && l.removeFailed
 }
 
 func containsCode(codes []string, code string) bool {
@@ -205,14 +223,19 @@ func (l *tamperLatch) codesSnapshot() []string {
 	return append([]string(nil), l.codes...)
 }
 
-// primaryCode is the code the heartbeat reports: the first one raised.
+// primaryCode is the first local fault raised, or tamper.locked when the latch
+// only records a controller lock. A fault found after the controller locked the
+// host is reported too: hidden behind the lock, it would let an operator restore
+// a host that then stays latched while the controller shows it active.
 func (l *tamperLatch) primaryCode() string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if len(l.codes) == 0 {
-		return client.ReasonTamperLocked
+	for _, c := range l.codes {
+		if c != client.ReasonTamperLocked {
+			return c
+		}
 	}
-	return l.codes[0]
+	return client.ReasonTamperLocked
 }
 
 // restoreReady reports whether the controller has restored a latch it had locked.
@@ -237,7 +260,7 @@ func (l *tamperLatch) raiseLocked(code string) {
 	if !known {
 		l.codes = append(l.codes, code)
 	}
-	l.latched = true
+	l.latched, l.removeFailed = true, false
 	l.persistLocked()
 }
 
@@ -274,7 +297,9 @@ func (l *tamperLatch) persistLocked() {
 func (l *tamperLatch) release() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if err := os.Remove(l.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+	err := os.Remove(l.path)
+	l.removeFailed = err != nil && !errors.Is(err, os.ErrNotExist)
+	if l.removeFailed {
 		return fmt.Errorf("remove tamper latch: %w", err)
 	}
 	l.latched, l.codes, l.controllerLocked, l.restore = false, nil, false, false
@@ -401,9 +426,10 @@ type tamperAlarm struct {
 	// repair performs a signed RepairRequest while the latch holds.
 	repair *repairer
 	// faultCleared is set when the last re-check found no local fault and the
-	// latch holds nothing a re-check cannot see. The heartbeat then reports
-	// tamper.locked instead of the fault code, so the controller accepts a
-	// restore. It is read and written on the run goroutine only.
+	// latch holds nothing a re-check cannot see. Once the controller has also
+	// acknowledged the lock, the heartbeat reports tamper.locked instead of the
+	// fault code, so the controller accepts a restore. It is read and written on
+	// the run goroutine only.
 	faultCleared bool
 	// published is the code and message last sent on publishedOn, and publishedOn
 	// the link that carried it. A reason is recorded only once a link is open, so
@@ -437,7 +463,9 @@ func (a *tamperAlarm) run(ctx context.Context) (bool, error) {
 
 	recheck := time.NewTicker(tamperRecheckInterval)
 	defer recheck.Stop()
-	retry := time.NewTimer(0)
+	// retry is armed by connectLink when a dial fails.
+	retry := time.NewTimer(tamperConnectRetry)
+	retry.Stop()
 	defer retry.Stop()
 
 	defer a.repair.clearAll()
@@ -466,17 +494,28 @@ func (a *tamperAlarm) run(ctx context.Context) (bool, error) {
 		if a.tryRelease(tc) {
 			return true, nil
 		}
+		// The attempt may have found a fault the last re-check did not see, or
+		// failed to remove the latch. The controller already shows a restored host
+		// active, so that is sent now and not at the next wake.
+		a.publishReason(tc)
 
 		select {
 		case <-ctx.Done():
 			return false, nil
 		case <-a.repair.wakeChan():
 			tc = a.repair.service(ctx, tc)
+			// A repair can clear the fault; a stale fault code beside its outcome
+			// would keep the controller from trusting the host again.
+			a.recheckFault()
 		case <-a.latch.wake:
 		case <-recheck.C:
 			a.recheckFault()
 			a.repair.refresh(tc)
 		case <-retry.C:
+			// A link announces the reason as it opens. A fault fixed while the
+			// controller could not be reached must not be announced: the host may
+			// have been restored meanwhile, and its fault code would undo that.
+			a.recheckFault()
 		}
 	}
 }
@@ -675,8 +714,8 @@ func (r *reasonReporter) report(tc *client.TransportClient, status cpTypes.Heart
 func (r *reasonReporter) send(ctx context.Context, tc *client.TransportClient, status cpTypes.HeartbeatStatus) {
 	sctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	// The provider's SendHeartbeat does not honour sctx, so a send that hangs holds
-	// this goroutine until the link closes.
+	// sctx bounds the wait for the stream behind another send, but not a send already
+	// in progress: one that hangs holds this goroutine until the link closes.
 	if err := tc.SendHeartbeat(sctx, string(status), nil); err != nil && ctx.Err() == nil {
 		r.logger.Warn("Reason heartbeat failed; a repeat or the periodic heartbeat will carry it",
 			"operation", "reason_heartbeat", "error", logging.SanitizeLogValue(err.Error()))
@@ -699,29 +738,41 @@ func (r *reasonReporter) close() {
 // reasonKey identifies the reason the alarm reports.
 type reasonKey struct{ code, msg string }
 
-// publishReason sets the reason the heartbeat carries. Once the local fault has
-// cleared it is tamper.locked with the cleared message, so the heartbeat no
-// longer carries a tamper code; a latch that only records a controller lock keeps
-// that lock's own message. A reason that changed, or any reason on a link that
-// has not carried it yet, is sent at once: a restore waits on the controller
-// seeing tamper.locked, and a fault that returns must not stay unreported until
-// the next periodic heartbeat (20 s plus up to 10 s of jitter, and none at all if
-// that one fails to send). While the link is down nothing is recorded as
-// published, so the change is sent as soon as a link opens.
-func (a *tamperAlarm) publishReason(tc *client.TransportClient) {
+// currentReason returns the reason the heartbeat carries. It is the latched fault
+// code until the local fault has cleared and the controller has acknowledged the
+// lock; then it is tamper.locked with the cleared message, or with the failed
+// removal once the host is restored but its latch file cannot be removed, so the
+// heartbeat no longer carries a tamper code. A latch that only records a controller
+// lock keeps that lock's own message.
+func (a *tamperAlarm) currentReason() reasonKey {
 	code := a.latch.primaryCode()
-	msg := tamperMessages[code]
-	if a.faultCleared && a.latch.holdsFault() {
-		code, msg = client.ReasonTamperLocked, tamperClearedMessage
+	switch {
+	case !a.faultCleared || code == client.ReasonTamperLocked:
+		return reasonKey{code: code, msg: tamperMessages[code]}
+	case !a.latch.lockAcknowledged():
+		return reasonKey{code: code, msg: tamperUnacknowledgedMessage}
+	case a.latch.restoredButHeld():
+		return reasonKey{code: client.ReasonTamperLocked, msg: tamperReleaseFailedMessage}
+	default:
+		return reasonKey{code: client.ReasonTamperLocked, msg: tamperClearedMessage}
 	}
-	startupReasons.Set(tamperReasonComponent, code, msg)
-	key := reasonKey{code: code, msg: msg}
+}
+
+// publishReason sets the reason the heartbeat carries. A reason that changed, or
+// any reason on a link that has not carried it yet, is sent at once: a restore
+// waits on the controller seeing tamper.locked, and a fault that returns must not
+// stay unreported until the next periodic heartbeat (20 s plus up to 10 s of
+// jitter, and none at all if that one fails to send). While the link is down
+// nothing is recorded as published, so the change is sent as soon as a link opens.
+func (a *tamperAlarm) publishReason(tc *client.TransportClient) {
+	key := a.currentReason()
+	startupReasons.Set(tamperReasonComponent, key.code, key.msg)
 	if tc == nil {
 		return
 	}
 	changed := key != a.published || tc != a.publishedOn
 	a.published, a.publishedOn = key, tc
-	tc.SetHealthReason(tamperReasonComponent, code, msg)
+	tc.SetHealthReason(tamperReasonComponent, key.code, key.msg)
 	if changed {
 		// A report-only link never reports healthy.
 		a.reporter.report(tc, cpTypes.StatusError)

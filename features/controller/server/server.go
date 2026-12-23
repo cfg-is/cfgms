@@ -267,6 +267,7 @@ type Server struct {
 	configSyncService       *configrouting.SyncService               // Issue #4408: periodic git-sourced tenant config polling
 	configSyncCancel        context.CancelFunc                       // Issue #4408: cancels configSyncService's Run context on Stop
 	directoryManager        *directoryif.DirectoryProviderManager    // Issue #5431: Entra ID registered unconnected, closed on Stop
+	drainHook               *service.PendingDeliveryDrainHook        // nil without a transport; given its push delivery gate once httpServer exists
 	routerSecretStore       secretsif.SecretStore                    // Issue #4408: dedicated secret store for the git-capable config router (separate instance from httpServer's own, closed on Stop)
 	egTenantSyncWriter      *tenantsync.Writer                       // Issue #4413: tenant-hierarchy mirror writer (ADR-022 §7); periodic sweep started in Start()
 	egCorrelatorWriter      *correlator.Writer                       // Issue #4413: MAC-identity correlator writer (ADR-022 §3); periodic sweep started in Start()
@@ -1648,6 +1649,9 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 	// and the HTTP API rotate endpoint (Issue #1816).
 	var signingRotationSvc *service.SigningRotationService
 	var stewardMigrationSvc *service.StewardSigningMigrationService
+	// drainHook is hoisted so that bindAPIServerHooks can give it the API server as
+	// its push delivery gate.
+	var drainHook *service.PendingDeliveryDrainHook
 	if cfg.Transport != nil && certManager != nil {
 		cpStage, err := newControlPlaneStage(&controlPlaneInputs{
 			cfg:               cfg,
@@ -1672,7 +1676,8 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 		routingStore = cpStage.routingStore
 		lockdown = cpStage.lockdown
 		signingRotationSvc, stewardMigrationSvc = cpStage.signingRotationSvc, cpStage.stewardMigrationSvc
-		routingHook, drainHook, transportAddrHook := cpStage.routingHook, cpStage.drainHook, cpStage.transportAddrHook
+		drainHook = cpStage.drainHook
+		routingHook, transportAddrHook := cpStage.routingHook, cpStage.transportAddrHook
 
 		// Story #919: Hoist signer construction so the command publisher, config
 		// handler, and job dispatcher all share the same signer instance.
@@ -1885,6 +1890,7 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 		executionQueue:          executionQueue,   // Issue #1672
 		jobDispatcher:           jobDispatcher,    // Issue #1672
 		relaySources:            relaySrc,
+		drainHook:               drainHook,
 		egProvider:              egProvider,        // Issue #3253: closed in Stop() to release DB handle
 		configSyncService:       configSyncService, // Issue #4408: Run() started in Start(), Stop()ped in Stop()
 		routerSecretStore:       routerSecretStore, // Issue #4408: closed in Stop()
@@ -1918,10 +1924,7 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 	// Hand the cluster rate counter store to the API server. It stays a direct
 	// call in New: TestServer_New_CallsRateCounterStoreWiring parses New for it.
 	wireClusterRateCounterStore(srv.httpServer, storageManager)
-	if err := w.wireHTTPAPIServer(); err != nil {
-		return nil, err
-	}
-	if err := w.wireServerComponents(); err != nil {
+	if err := w.wireAPIServerAndComponents(); err != nil {
 		return nil, err
 	}
 
@@ -2139,6 +2142,15 @@ func newFilesystemInstallerBlobStore(cfg *config.Config, logger logging.Logger) 
 	return store, nil
 }
 
+// wireAPIServerAndComponents wires the HTTP API server, then the components that
+// depend on the wired server.
+func (w *apiWiring) wireAPIServerAndComponents() error {
+	if err := w.wireHTTPAPIServer(); err != nil {
+		return err
+	}
+	return w.wireServerComponents()
+}
+
 // wireHTTPAPIServer wires the stores, services and optional capabilities into
 // the HTTP API server, in the order the REST surface depends on them.
 func (w *apiWiring) wireHTTPAPIServer() error {
@@ -2174,6 +2186,11 @@ func (w *apiWiring) bindAPIServerHooks() error {
 	// which owns the transition, audit event and admin notification.
 	w.tamperRelay.Set(httpServer)
 	s.repairGuard.Set(httpServer)
+	// Issue #7316: a config push row is drained only after the API server decided
+	// that its caller may still reach the steward's tenant.
+	if s.drainHook != nil {
+		s.drainHook.SetPushDeliveryGate(httpServer)
+	}
 	// Issue #5726: repair requests are signed with the command signer and sent
 	// over the control plane; a reconnecting steward is sent its pending one.
 	bindRepairDelivery(httpServer, w.repairConnect, s.controlPlane, w.lockdown, w.repairSigner, w.repairChains)
@@ -2613,8 +2630,9 @@ func (w *apiWiring) wireDNAGraphRunAndRollback() error {
 
 	// Issue #1673: Wire run/job/execution model into API server.
 	// The run store opens a dedicated connection to the same SQLite database.
-	if runManager := initializeRunManager(context.Background(), s.cfg, s.storageManager, s.executionQueue, logger); runManager != nil {
+	if runManager := initializeRunManager(context.Background(), s.cfg, s.storageManager, s.executionQueue, s.routerSecretStore, logger); runManager != nil {
 		s.runManager = runManager
+		w.openedStores.add(runManager.Close)
 		httpServer.SetRunManager(runManager, s.executionQueue)
 		// Wire the run manager as the dispatcher's completion sink so steward
 		// completion events advance run/job status to terminal (Issue #1673).
@@ -2900,13 +2918,14 @@ func initializeGitSync(
 	leaseJobFactory := func(name string) (lease.SingletonJob, error) {
 		return haManager.NewBackgroundLoopLease(name, logger)
 	}
-	// The launcher declaration guard keeps the general config write rule for every
+	// The document guard keeps the general config write rule for every
 	// document a sync stores or prunes: a repository document never sets, changes or
-	// drops a launcher declaration (ADR-013 Amendment 1, point 4).
+	// drops a launcher declaration (ADR-013 Amendment 1, point 4). It also refuses a
+	// role config whose selector carries a tenant path, as POST /api/v1/roles does.
 	syncer, err := gitsync.NewSyncer(configStore, bindingStore, workDir, logger,
 		gitsync.WithLeaseJobFactory(leaseJobFactory),
 		gitsync.WithAuditManager(auditManager),
-		gitsync.WithDocumentGuard(service.LauncherDeclarationGuard{}))
+		gitsync.WithDocumentGuard(service.GitSyncGuard{}))
 	if err != nil {
 		logger.Warn("git-sync: failed to create syncer, git-sync disabled", "error", err)
 		return nil, nil
@@ -3186,8 +3205,8 @@ func reportShareScope(tenantPath func(ctx context.Context, tenantID string) ([]s
 // check the dispatcher uses. In cluster mode with a shared queue store it is that
 // store, so the node holding a steward's session dispatches its work whichever
 // node queued it (Issue #4528); otherwise both are nil and the queue keeps its
-// in-memory store. secrets holds the key the shared store's entries are
-// encrypted with.
+// in-memory store. secrets holds the key that the shared store's entries
+// are encrypted with.
 func clusterQueueStore(cfg *config.Config, storageManager *interfaces.StorageManager, connRegistry registry.Registry, secrets secretsif.SecretStore, logger logging.Logger) (scriptmodule.QueueStore, func(string) bool) {
 	if !cfg.HA.IsClusterMode() {
 		return nil, nil
@@ -3202,16 +3221,7 @@ func clusterQueueStore(cfg *config.Config, storageManager *interfaces.StorageMan
 		_, ok := connRegistry.Get(stewardID)
 		return ok
 	}
-	return newSealedQueueStore(shared, secrets, logger), isLocallyConnected
-}
-
-// newSealedQueueStore builds the encrypting adapter over the shared queue. It is
-// built without a secret store too, and then refuses to queue anything.
-func newSealedQueueStore(shared business.ExecutionQueueStore, secrets secretsif.SecretStore, logger logging.Logger) scriptmodule.QueueStore {
-	if secrets == nil {
-		logger.Error("Execution queue: no secret store for the sealing key; nothing can be queued")
-	}
-	return controllerrun.NewSharedQueueStore(shared, secrets, logger)
+	return controllerrun.NewSharedQueueStore(shared, secrets, logger), isLocallyConnected
 }
 
 // scriptDispatchStage is the script library, execution monitor, execution queue
@@ -3440,9 +3450,14 @@ func initializeWorkflowHandler(
 	// Composed workflows (nested steps, error workflows, components) resolve by
 	// name from the executing tenant's workflow store (Issue #4638).
 	workflowEngine.SetWorkflowResolver(workflow.NewStoreWorkflowResolver(configStore))
+	// A run calls each workflow at the version its publication binds: a run whose
+	// verified Publication binds the workflows it calls resolves each at exactly the
+	// bound version, from the same store.
+	workflowEngine.SetWorkflowVersionResolver(workflow.NewStoreWorkflowVersionResolver(configStore))
 	// A called workflow passes the same version checks as the workflow that calls it: a
-	// run started by a trigger, an automation grant or a share, and a run whose authority
-	// is not known, calls none; in a person's own run a called version that carries a
+	// bound call's version must be the bound content and verify now; otherwise a run
+	// started by a trigger, an automation grant or a share, and a run whose authority is
+	// not known, calls none, and in a person's own run a called version that carries a
 	// Publication must verify now in the tenant that owns it (without a verifier, such a
 	// version never runs). The step error run readers see stays generic; the cause is
 	// logged here.
@@ -3465,7 +3480,7 @@ func initializeWorkflowHandler(
 	// manager was built from implements no trigger store, which left triggers in
 	// memory only: every trigger was lost on restart.
 	triggerMgr := workflowtrigger.NewControllerTriggerManager(nil, adapter)
-	triggerMgr.SetPersistence(storageManager.GetTriggerStore(), secrets)
+	triggerMgr.SetPersistence(controllerrun.NewSealedTriggerStore(storageManager.GetTriggerStore(), secrets, logger), secrets)
 	// The outcome of each fire is stored on the trigger; set before anything fires.
 	adapter.recorder = triggerMgr
 
@@ -4552,6 +4567,7 @@ var pushStoreRequirements = []interfaces.StoreRequirement{
 // operations that were recorded as in_progress before the previous leader
 // stopped. It unmarshals the stored StewardConfiguration blob and calls
 // push.Fanout for each pending record, updating the final status on completion.
+// A target steward the push may no longer be delivered to is left out.
 func (s *Server) resumePendingPushes(ctx context.Context) {
 	if s.storageManager == nil || s.commandPublisher == nil {
 		return
@@ -4591,25 +4607,15 @@ func (s *Server) resumePendingPushes(ctx context.Context) {
 			}
 			continue
 		}
-		allowed := make(map[string]struct{}, len(record.TargetStewardIDs))
-		for _, id := range record.TargetStewardIDs {
-			allowed[id] = struct{}{}
-		}
-		// Fleet-wide read (a resumed push has no caller of its own, Issue #4665),
-		// narrowed to the set the original caller was authorized for.
-		var stewards []*service.StewardInfo
-		for _, st := range s.controllerService.ListFleetStewards(ctxkeys.WithSystem(ctx)) {
-			if _, ok := allowed[st.ID]; ok {
-				stewards = append(stewards, st)
-			}
-		}
+		stewards, withheld := s.resumeTargets(ctx, record)
 		result := push.Fanout(ctx, &cfg, stewards, s.commandPublisher, s.logger)
 		s.logger.Info("Resumed push fan-out complete",
 			"push_id", record.ID,
 			"succeeded", len(result.Succeeded),
-			"failed", len(result.Failed))
+			"failed", len(result.Failed),
+			"withheld", withheld)
 		finalStatus := business.PushStatusCompleted
-		if len(result.Failed) > 0 && len(result.Succeeded) == 0 {
+		if len(result.Failed)+withheld > 0 && len(result.Succeeded) == 0 {
 			finalStatus = business.PushStatusFailed
 		}
 		if updateErr := pushStore.UpdatePushStatus(ctx, record.ID, finalStatus); updateErr != nil {
@@ -4617,6 +4623,56 @@ func (s *Server) resumePendingPushes(ctx context.Context) {
 				"push_id", record.ID, "error", updateErr)
 		}
 	}
+}
+
+// resumeTargets returns the stewards of record's stored target set that the push may
+// still be delivered to, and how many it withheld: those for which the API server
+// refused the delivery or could not decide it (ADR-025). It changes no delivery row;
+// the outbox drain takes the same decision before it sends a withheld steward's row.
+func (s *Server) resumeTargets(ctx context.Context, record *business.PushRecord) (stewards []*service.StewardInfo, withheld int) {
+	if s.httpServer == nil {
+		s.logger.Warn("Resumed push not sent: no API server to decide its delivery",
+			"push_id", logging.SanitizeLogValue(record.ID))
+		return nil, len(record.TargetStewardIDs)
+	}
+	allowed := make(map[string]struct{}, len(record.TargetStewardIDs))
+	for _, id := range record.TargetStewardIDs {
+		allowed[id] = struct{}{}
+	}
+	// Fleet-wide read (a resumed push has no caller of its own, Issue #4665),
+	// narrowed to the set the original caller was authorized for.
+	for _, st := range s.controllerService.ListFleetStewards(ctxkeys.WithSystem(ctx)) {
+		if _, ok := allowed[st.ID]; !ok {
+			continue
+		}
+		if s.resumeAdmits(ctx, record, st) {
+			stewards = append(stewards, st)
+		} else {
+			withheld++
+		}
+	}
+	return stewards, withheld
+}
+
+// resumeAdmits asks the API server whether record's push may still be delivered to st
+// in its current tenant, and logs why when it may not or the answer is unknown.
+func (s *Server) resumeAdmits(ctx context.Context, record *business.PushRecord, st *service.StewardInfo) bool {
+	detail, err := s.httpServer.PushRecordDeliveryRefusal(ctx, record, st.TenantID)
+	if err != nil {
+		s.logger.Warn("Resumed push not sent to steward: could not decide its delivery",
+			"push_id", logging.SanitizeLogValue(record.ID),
+			"steward_id", logging.SanitizeLogValue(st.ID),
+			"error", logging.SanitizeLogValue(err.Error()))
+		return false
+	}
+	if detail != "" {
+		s.logger.Info("Resumed push not sent to steward: refused after the request",
+			"push_id", logging.SanitizeLogValue(record.ID),
+			"steward_id", logging.SanitizeLogValue(st.ID),
+			"delivery_detail", logging.SanitizeLogValue(detail))
+		return false
+	}
+	return true
 }
 
 // GetConfigurationService returns the configuration service instance
@@ -6575,12 +6631,14 @@ func (s *Server) GetTransportListenAddr() string {
 
 // initializeRunManager opens a dedicated SQLite connection for the run store,
 // initializes the schema, and returns a run.Manager. Returns nil on failure so
-// the controller starts without run support rather than failing.
+// the controller starts without run support rather than failing. secrets holds the
+// key the command text of a run is encrypted with.
 func initializeRunManager(
 	ctx context.Context,
 	cfg *config.Config,
 	storageManager *interfaces.StorageManager,
 	executionQueue *scriptmodule.ExecutionQueue,
+	secrets secretsif.SecretStore,
 	logger logging.Logger,
 ) *controllerrun.Manager {
 	// Issue #4528: in cluster mode runs live in the shared database so a run
@@ -6588,7 +6646,7 @@ func initializeRunManager(
 	if cfg.HA.IsClusterMode() && storageManager != nil {
 		if shared := storageManager.GetScriptRunStore(); shared != nil {
 			logger.Info("Run manager initialized with the cluster-shared run store")
-			return controllerrun.NewManager(controllerrun.NewSharedRunStore(shared), executionQueue)
+			return controllerrun.NewManager(controllerrun.NewSharedRunStore(shared, secrets, logger), executionQueue)
 		}
 		logger.Warn("Run manager: cluster mode without a shared run store; runs are visible only on the node that accepted them")
 	}
@@ -6613,7 +6671,7 @@ func initializeRunManager(
 	}
 
 	logger.Info("Run manager initialized", "sqlite_path", cfg.Storage.SQLitePath)
-	return controllerrun.NewManager(store, executionQueue)
+	return controllerrun.NewManager(controllerrun.NewSealedRunStoreSQL(store, secrets, logger), executionQueue)
 }
 
 // initializeTagStore opens a SQLite-backed tag store at cfg.Storage.SQLitePath,

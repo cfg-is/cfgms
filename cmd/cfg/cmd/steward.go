@@ -306,9 +306,10 @@ credential: the controller issues the envelope to sign, and the software
 authenticator named by --authenticator signs it. The command runs under the
 steward's default execution context. See docs/administration/steward-management.md.
 
-Each steward's block shows its exit code and output. A job that did not run
-shows "Result:" with the same text as 'cfg steward run-result' in place of an exit
-code. A job's stderr is printed to cfg's stderr under "=== <steward> stderr ===",
+Each steward's block shows its exit code and output. A job the controller ended
+without a result from the steward, or that was cancelled, shows "Result:" with the
+same text as 'cfg steward run-result' in place of an exit code. A job's stderr
+is printed to cfg's stderr under "=== <steward> stderr ===",
 with control characters other than newline, carriage return and tab replaced by
 '?'. Output and stderr are each capped at 64 KB per steward in the CLI display;
 past the cap a truncation warning is printed to stderr. --json carries exit_code,
@@ -2252,9 +2253,11 @@ func execJobsError(matches []StewardInfo, jobByDevice map[string]runJobRecord) e
 }
 
 // execJobPayload is one steward's --json result of exec. Every payload carries
-// the job's stderr, result_code and result_detail (empty when the job has none);
-// a job that did not run (for example de-duplicated, refused or rejected) has a
-// result_code, and the controller's result_detail when it words that code.
+// the job's stderr, result_code and result_detail (empty when the job has none).
+// A result_code marks an outcome the controller assigned itself, with its
+// result_detail when it words that code. It does not mean that the command did not
+// run: a "no_result" job may have run, and for an "expired" one the controller only
+// has no record of a send.
 // Strings are passed as the controller sent them, neither altered nor truncated.
 func execJobPayload(job runJobRecord) map[string]interface{} {
 	return map[string]interface{}{

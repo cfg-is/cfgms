@@ -86,13 +86,13 @@ export function knownErrorSentence(
     case 'SHARED_VERSION_NOT_VERIFIED':
       return 'The shared version could not be verified against its owner’s publication, so it was not started.'
     case 'WORKFLOW_NOT_SHAREABLE':
-      return 'This version calls other workflows, so it cannot be shared.'
+      return 'This version calls other workflows its publication does not bind, so it cannot be shared. Publish it again to bind the workflows it calls.'
     case 'WORKFLOW_SHARE_UNAVAILABLE':
       return 'The root tenant cannot share workflows. Sharing starts at an MSP tenant.'
     case 'WORKFLOW_VERSION_NOT_PUBLISHED':
       return 'Only a published version can be shared. Publish this version first.'
     case 'WORKFLOW_PUBLICATION_NOT_VERIFIED':
-      return 'The publication of this version no longer verifies (what its signer set up was revoked, its signing passkey was removed or is no longer permitted, its signer was deleted with no record kept, or the content changed). Publish it again before sharing or running it.'
+      return 'The publication of this version no longer verifies (what its signer set up was revoked, its signing passkey was removed or is no longer permitted, its signer was deleted with no record kept, the content changed, or a workflow it calls is no longer published at the version its publication binds), or the workflows it calls nest deeper than 8, call each other in a cycle or bind more than 64 versions in all. Publish it again before sharing or running it.'
     case 'WORKFLOW_VERSION_NOT_FOUND':
       return 'This version is not stored in your tenant.'
     case 'INVALID_FANOUT_TARGETS':
@@ -110,11 +110,18 @@ export function knownErrorSentence(
     case 'START_CHECK_UNAVAILABLE':
       return 'The controller could not check whether this run may start. Nothing was started. Try again shortly.'
     case 'APPROVAL_PENDING':
-      return 'A run under an automation grant may start only a version approved for automation, and this version awaits an approval. Nothing was started.'
-    case 'CONTENT_NOT_APPROVED':
-      return 'A run under an automation grant may start only a version approved for automation, and this version is not. Nothing was started.'
+    case 'CONTENT_NOT_APPROVED': {
+      // The controller adds why after ': ' when an approval would not resolve it.
+      const at = info.message.indexOf(': ')
+      const reason = at >= 0 ? info.message.slice(at + 2).trim() : ''
+      if (info.code === 'APPROVAL_PENDING' && reason === '') {
+        return 'A run under an automation grant may start only a version approved for automation, and this version awaits an approval. Nothing was started.'
+      }
+      const sentence = 'A run under an automation grant may start only a version approved for automation, and this version is not. Nothing was started.'
+      return reason === '' ? sentence : `${sentence} ${reason}`
+    }
     case 'WORKFLOW_CALLS_OTHER_WORKFLOWS':
-      return 'A run of a trigger or an automation grant may start only a version that calls no other workflow, and this version calls one. Nothing was started.'
+      return 'A run calls each workflow at the version its publication binds, and this version calls other workflows its publication does not bind. Publish it again to bind the workflows it calls. Nothing was started.'
     case 'OUTSIDE_GRANT_REACH':
       return 'The run that asked acts under an automation grant, and this tenant is unavailable or outside that grant’s reach. Nothing was started.'
     case 'RUN_ORIGIN_ENDED':

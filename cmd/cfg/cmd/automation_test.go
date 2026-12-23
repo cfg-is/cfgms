@@ -11,11 +11,14 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -555,9 +558,9 @@ func TestAutomationApprove_HashMismatchAndNonInteractive(t *testing.T) {
 }
 
 func TestAutomationApprovalRevoke(t *testing.T) {
-	for _, tc := range []struct{ kind, path string }{
-		{automationKindScript, "/api/v1/automation/approvals/scripts/s%2F1/1.2.0/hash-a"},
-		{automationKindWorkflow, "/api/v1/automation/approvals/workflows/s%2F1/1.2.0/hash-a"},
+	for _, tc := range []struct{ kind, id, path string }{
+		{automationKindScript, "s-1", "/api/v1/automation/approvals/scripts/s-1/1.2.0/hash-a"},
+		{automationKindWorkflow, "s/1", "/api/v1/automation/approvals/workflows/s%2F1/1.2.0/hash-a"},
 	} {
 		t.Run(tc.kind, func(t *testing.T) {
 			var gotPath string
@@ -570,12 +573,74 @@ func TestAutomationApprovalRevoke(t *testing.T) {
 			h := newAutomationHarness(t, srv.URL)
 			automationVersion, automationApprovalHash = "1.2.0", "hash-a"
 
-			require.NoError(t, runAutomationApprovalRevoke(h.cmd, tc.kind, "s/1"))
+			require.NoError(t, runAutomationApprovalRevoke(h.cmd, tc.kind, tc.id))
 
 			assert.Equal(t, tc.path, gotPath, "the id is escaped as one path segment")
 			assert.Contains(t, h.out.String(), "Withdrew approval of "+tc.kind)
 		})
 	}
+}
+
+// revokeScriptApprovalServer records every request it gets and answers it as a withdrawn approval.
+func revokeScriptApprovalServer(t *testing.T) (srvURL string, requests func() []string) {
+	t.Helper()
+	var mu sync.Mutex
+	var got []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		got = append(got, r.Method+" "+r.URL.EscapedPath())
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(got)
+	}
+}
+
+// revokeScriptApproval runs cfg automation approval revoke script through the root command.
+func revokeScriptApproval(t *testing.T, id, version string) error {
+	t.Helper()
+	t.Cleanup(func() {
+		automationApprovalRevokeScriptCmd.Flags().VisitAll(func(f *pflag.Flag) { f.Changed = false })
+	})
+	_, err := runRoot(t, "automation", "approval", "revoke", "script", id, "--version", version, "--approval-hash", "hash-a")
+	return err
+}
+
+// revoke script checks <script-id> and --version before the API client is created, so
+// the refusal is the same when the named bundle does not exist, and nothing is sent.
+func TestAutomationApprovalRevokeScript_BadIDOrVersionRefusedBeforeAnyRequest(t *testing.T) {
+	for _, tc := range []struct{ name, id, version, what, rule, value string }{
+		{"id escapes", "../x", "1.0.0", "<script-id>", "must be a script id", "../x"},
+		{"id has a separator", "s/1", "1.0.0", "<script-id>", "must be a script id", "s/1"},
+		{"version is a dot segment", "ok-id", "..", "--version", "must be an exact script version", ".."},
+		{"version is not exact", "ok-id", "1.0", "--version", "must be an exact script version", "1.0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srvURL, requests := revokeScriptApprovalServer(t)
+			h := newAutomationHarness(t, srvURL)
+
+			assertRefusedNothingSent(t, revokeScriptApproval(t, tc.id, tc.version), tc.what, tc.rule, tc.value)
+
+			bundlePath = filepath.Join(h.dir, "no-such-bundle.yaml")
+			assertRefusedNothingSent(t, revokeScriptApproval(t, tc.id, tc.version), tc.what, tc.rule, tc.value)
+			assert.Empty(t, requests(), "nothing is sent")
+		})
+	}
+}
+
+// Only an id and version that pass the check are sent, and they are the request path, unaltered.
+func TestAutomationApprovalRevokeScript_CheckedIDAndVersionAreThePath(t *testing.T) {
+	srvURL, requests := revokeScriptApprovalServer(t)
+	newAutomationHarness(t, srvURL)
+
+	require.Error(t, revokeScriptApproval(t, "s/1", "1.0.0"))
+	require.Error(t, revokeScriptApproval(t, "ok-id", "1.0"))
+	require.NoError(t, revokeScriptApproval(t, "ok-id", "1.0.0"))
+	assert.Equal(t, []string{"DELETE /api/v1/automation/approvals/scripts/ok-id/1.0.0/hash-a"}, requests())
 }
 
 func TestAutomationApprovalRevoke_NotFound(t *testing.T) {
@@ -776,4 +841,25 @@ func TestAutomationApprove_PrintsTheHeaderNote(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A version that does not opt in is refused on approve, and cfg prints the
+// controller's words and code.
+func TestAutomationApprove_NotOptedInPrintsWhatToAdd(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{
+			"code": "WORKFLOW_NOT_OPTED_IN", "message": notOptedInReason}})
+	}))
+	defer srv.Close()
+	h := newAutomationHarness(t, srv.URL)
+	automationVersion, automationApprovalHash = "1.0.0", "hash-a"
+
+	err := runAutomationApprove(h.cmd, automationKindWorkflow, "w-1")
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), notOptedInReason)
+	assert.Contains(t, err.Error(), "WORKFLOW_NOT_OPTED_IN")
+	assert.Empty(t, h.out.String(), "nothing is reported approved")
 }

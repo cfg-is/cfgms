@@ -64,9 +64,9 @@ export function triggerReasonSentence(code: string): string {
     case 'version_not_found':
       return 'That workflow version is not stored in this tenant.'
     case 'version_not_verified':
-      return 'The pinned version was changed after it was pinned, or is no longer published. Pin a published version again.'
+      return 'The pinned version, or a workflow it calls at the version its publication binds, was changed or is no longer published, or the workflows it calls nest deeper than 8, call each other in a cycle or bind more than 64 versions in all. Publish it again and pin a published version.'
     case 'calls_other_workflows':
-      return 'The pinned version calls other workflows. A trigger or an automation grant runs only a version that calls none.'
+      return 'The pinned version calls other workflows its publication does not bind. A run calls each workflow at the version its publication binds: publish it again to bind the workflows it calls.'
     case 'start_failed':
       return 'The run could not be started.'
     case 'run_now_not_permitted':
@@ -108,7 +108,7 @@ export function triggerReasonSentence(code: string): string {
     case 'grant_unavailable':
       return 'This grant cannot be used here. It may be revoked or expired, out of reach, or you may not be allowed to bind triggers to it.'
     case 'version_not_approved':
-      return 'Under an automation grant the pinned version must be approved for automation. Approve it first, or run as the owner.'
+      return 'Under an automation grant the pinned version must be approved for automation. Get it approved for automation first, or run as the owner.'
     // Fire-time: runs across tenants and grant runs
     case 'tenant_unavailable':
       return 'The tenant is not available to the trigger any more, so it was left out.'

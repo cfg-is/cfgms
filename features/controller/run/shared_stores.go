@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	scriptmodule "github.com/cfgis/cfgms/features/modules/stdlib/script"
@@ -24,10 +25,46 @@ type sharedRunStore struct {
 }
 
 // NewSharedRunStore returns a RunStore backed by the storage provider's
-// ScriptRunStore.
-func NewSharedRunStore(store business.ScriptRunStore) RunStore {
-	return &sharedRunStore{store: store}
+// ScriptRunStore, with the command text of its runs encrypted. secrets holds the
+// controller secret the key is derived from; without it an inline command run is
+// not stored.
+func NewSharedRunStore(store business.ScriptRunStore, secrets secretsif.SecretStore, logger logging.Logger) RunStore {
+	return newSealedRunStore(&sharedRunStore{store: store}, secrets, logger, defaultRunTextPace)
 }
+
+// SealedTextAllowed implements business.ScriptRunTextUpgradeStore, as the
+// methods below: a store without it holds encrypted texts only.
+func (s *sharedRunStore) SealedTextAllowed(ctx context.Context) (bool, error) {
+	if upgrade, ok := s.store.(business.ScriptRunTextUpgradeStore); ok {
+		return upgrade.SealedTextAllowed(ctx)
+	}
+	return true, nil
+}
+
+func (s *sharedRunStore) AllowSealedText(ctx context.Context) (bool, error) {
+	if upgrade, ok := s.store.(business.ScriptRunTextUpgradeStore); ok {
+		return upgrade.AllowSealedText(ctx)
+	}
+	return true, nil
+}
+
+func (s *sharedRunStore) ListUnsealedText(ctx context.Context, afterRunID string, limit int) ([]business.ScriptRunText, error) {
+	if upgrade, ok := s.store.(business.ScriptRunTextUpgradeStore); ok {
+		return upgrade.ListUnsealedText(ctx, afterRunID, limit)
+	}
+	return nil, nil
+}
+
+func (s *sharedRunStore) ReplaceText(ctx context.Context, runID, old, sealed string) error {
+	if upgrade, ok := s.store.(business.ScriptRunTextUpgradeStore); ok {
+		return upgrade.ReplaceText(ctx, runID, old, sealed)
+	}
+	return nil
+}
+
+// eraseReplaced implements runTextStore. PostgreSQL reuses the space of replaced
+// rows itself; there is no file of this controller to compact.
+func (s *sharedRunStore) eraseReplaced(context.Context) error { return nil }
 
 func toBusinessRun(r *RunRecord) (*business.ScriptRun, error) {
 	filter, err := json.Marshal(r.Filter)
@@ -165,8 +202,44 @@ func (s *sharedRunStore) ListStaleActionJobs(pendingBefore, dispatchedBefore tim
 	return jobs, nil
 }
 
-func (s *sharedRunStore) ExpireJobIfStatus(jobID string, fromStatus JobStatus, resultCode string, at time.Time) (bool, error) {
-	return s.store.ExpireJobIfStatus(context.Background(), jobID, string(fromStatus), resultCode, at)
+func (s *sharedRunStore) ExpireJobIfStatus(jobID string, fromStatus JobStatus, resultCode, detail string, at time.Time) (bool, error) {
+	return s.store.ExpireJobIfStatus(context.Background(), jobID, string(fromStatus), resultCode, detail, at)
+}
+
+func (s *sharedRunStore) StampJobSent(jobID string, at time.Time) (bool, error) {
+	return s.store.StampJobSent(context.Background(), jobID, at)
+}
+
+func (s *sharedRunStore) ClearJobSent(jobID string, at time.Time) (bool, error) {
+	return s.store.ClearJobSent(context.Background(), jobID, at)
+}
+
+func (s *sharedRunStore) ExpireUnsentJob(jobID, detail string, at time.Time) (bool, error) {
+	return s.store.ExpireUnsentJob(context.Background(), jobID, detail, at)
+}
+
+func (s *sharedRunStore) SetJobExecution(jobID, executionID string) (bool, error) {
+	return s.store.SetJobExecution(context.Background(), jobID, executionID)
+}
+
+func (s *sharedRunStore) ListOpenScriptJobs(createdBefore time.Time) ([]*JobRecord, error) {
+	bs, err := s.store.ListOpenScriptJobs(context.Background(), createdBefore)
+	if err != nil {
+		return nil, err
+	}
+	jobs := make([]*JobRecord, 0, len(bs))
+	for _, b := range bs {
+		jobs = append(jobs, fromBusinessJob(b))
+	}
+	return jobs, nil
+}
+
+func (s *sharedRunStore) ListUnfinishedRuns(pendingBefore time.Time) ([]string, error) {
+	return s.store.ListUnfinishedRuns(context.Background(), pendingBefore)
+}
+
+func (s *sharedRunStore) FinishRun(runID string, status RunStatus) error {
+	return s.store.FinishRun(context.Background(), runID, string(status))
 }
 
 func (s *sharedRunStore) UpdateRunStatus(runID string, status RunStatus) error {
@@ -211,11 +284,12 @@ func (s *sharedRunStore) EndGrantAfterFailedSend(deviceID, executionID string) e
 
 // sharedQueueStore adapts a business.ExecutionQueueStore — the cluster-shared
 // execution queue (Issue #4528) — to the script module's QueueStore. The full
-// QueueEntry travels as the row payload, encrypted, and the stored
-// de-duplication value is keyed (queue_seal.go); the store never sees either in
-// plain form. The store's State/DispatchedAt/CompletedAt columns are
-// authoritative on read. A payload a previous build wrote in plain form is still
-// read, and CleanupExpired encrypts such rows.
+// QueueEntry travels as the row payload; the store's State/DispatchedAt/
+// CompletedAt columns are authoritative on read. Every method accepts entries in
+// both stored formats: the sealed one (queue_seal.go), which carries a keyed
+// de-duplication value, and the older one. New entries are sealed as soon as every
+// node reads sealed entries (business.ExecutionQueueUpgradeStore); CleanupExpired
+// seals the older ones.
 type sharedQueueStore struct {
 	store  business.ExecutionQueueStore
 	sealer queueSealer
@@ -223,13 +297,22 @@ type sharedQueueStore struct {
 	// reported holds the execution IDs of entries already logged as unopenable.
 	// It is per process: a restart reports them again.
 	reported sync.Map
+	// olderFormatRest is when convertOlderFormat looks for older entries again
+	// after a pass that left none. Only CleanupExpired uses it.
+	olderFormatMu   sync.Mutex
+	olderFormatRest time.Time
+
+	// outOfReach is set while the listing over all devices leaves out sealed
+	// entries for want of the key.
+	outOfReach atomic.Bool
 }
 
 // NewSharedQueueStore returns a scriptmodule.QueueStore backed by the storage
 // provider's ExecutionQueueStore. secrets holds the sealing key shared by every
-// node; without it Enqueue refuses and nothing is stored.
+// node; without it no entry is queued and no sealed entry is read or claimed.
 func NewSharedQueueStore(store business.ExecutionQueueStore, secrets secretsif.SecretStore, logger logging.Logger) scriptmodule.QueueStore {
-	return &sharedQueueStore{store: store, sealer: queueSealer{secrets: secrets}, logger: loggerOrNoop(logger)}
+	logger = loggerOrNoop(logger)
+	return &sharedQueueStore{store: store, sealer: queueSealer{secrets: secrets, logger: logger}, logger: logger}
 }
 
 func loggerOrNoop(logger logging.Logger) logging.Logger {
@@ -252,109 +335,149 @@ func (s *sharedQueueStore) decode(b *business.ExecutionQueueEntry) (*scriptmodul
 	return e, nil
 }
 
-// unmarshalPayload opens a sealed payload, or takes a previous build's plain one
-// as it is, and decodes it into e. Its errors carry no payload content.
+// unmarshalPayload decodes a payload of either stored format into e. Its errors
+// carry no payload content.
 func (s *sharedQueueStore) unmarshalPayload(b *business.ExecutionQueueEntry, e *scriptmodule.QueueEntry) error {
 	var probe sealedPayload
 	if err := json.Unmarshal(b.Payload, &probe); err != nil {
 		return errors.New("payload is not a queue entry")
 	}
-	plaintext := b.Payload
 	if probe.Sealed != nil {
-		keys, err := s.sealer.keys(context.Background())
-		if err != nil {
-			return err
-		}
-		if plaintext, err = keys.open(b.ExecutionID, b.DeviceID, probe.Sealed); err != nil {
-			return err
-		}
+		return s.unsealPayload(b, probe.Sealed, e)
 	}
-	if err := json.Unmarshal(plaintext, e); err != nil {
+	if err := json.Unmarshal(b.Payload, e); err != nil {
 		return errors.New("payload is not a queue entry")
 	}
 	return nil
 }
 
-// decodeAll decodes the entries it can. One that cannot be opened is logged and
-// left out, so that it does not stop the others of its device being delivered.
-func (s *sharedQueueStore) decodeAll(bs []*business.ExecutionQueueEntry) []*scriptmodule.QueueEntry {
-	out := make([]*scriptmodule.QueueEntry, 0, len(bs))
-	for _, b := range bs {
-		e, err := s.decode(b)
-		if err != nil {
-			s.reportUnopenable(b.ExecutionID, err)
-			continue
-		}
-		out = append(out, e)
+// unsealPayload opens a sealed payload into e. The row's expiry must be the sealed
+// one: the store decides on the column, which is outside the encrypted payload.
+func (s *sharedQueueStore) unsealPayload(b *business.ExecutionQueueEntry, sealed *sealedEntry, e *scriptmodule.QueueEntry) error {
+	keys, err := s.sealer.keysNamed(context.Background(), sealed.KeyID)
+	if err != nil {
+		return err
 	}
-	return out
+	plaintext, err := keys.open(b.ExecutionID, b.DeviceID, sealed)
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(plaintext, e); err != nil {
+		return errors.New("payload is not a queue entry")
+	}
+	// A database column may keep less precision than the payload.
+	if e.ExpiresAt.Sub(b.ExpiresAt).Abs() > time.Millisecond {
+		return errors.New("expiry does not match the sealed entry")
+	}
+	return nil
 }
 
-// reportUnopenable logs an entry once, naming only its execution ID.
+// decodeAll decodes the entries it can. One that cannot be opened is logged and
+// left out, so that it does not stop the others of its device being delivered. On a
+// node without the sealing key the sealed entries are sound but out of reach: it
+// returns the entries that need no key, and an error that counts the others.
+func (s *sharedQueueStore) decodeAll(bs []*business.ExecutionQueueEntry) ([]*scriptmodule.QueueEntry, error) {
+	out := make([]*scriptmodule.QueueEntry, 0, len(bs))
+	outOfReach := 0
+	var keyErr error
+	for _, b := range bs {
+		e, err := s.decode(b)
+		switch {
+		case err == nil:
+			out = append(out, e)
+		case errors.Is(err, errQueueKeyUnavailable):
+			outOfReach++
+			keyErr = err
+		default:
+			s.reportUnopenable(b.ExecutionID, err)
+		}
+	}
+	if keyErr != nil {
+		return out, fmt.Errorf("sealed entries that need the key: %d: %w", outOfReach, keyErr)
+	}
+	return out, nil
+}
+
+// reportUnopenable logs an entry once, by execution ID and cause.
 func (s *sharedQueueStore) reportUnopenable(executionID string, err error) {
 	if _, seen := s.reported.LoadOrStore(executionID, struct{}{}); seen {
 		return
 	}
-	message := "Execution queue: skipping an entry that cannot be opened"
-	if errors.Is(err, errSealedUnderAnotherKey) {
-		message = "Execution queue: skipping an entry sealed under another key"
-	}
-	s.logger.Warn(message, "execution_id", logging.SanitizeLogValue(executionID))
+	s.logger.Warn("Execution queue: skipping an entry that cannot be opened",
+		"execution_id", logging.SanitizeLogValue(executionID),
+		"error", logging.SanitizeLogValue(err.Error()))
 }
 
-// readEntries loads the keys before fetch runs, so that a node that cannot open
-// sealed entries never claims rows.
-func (s *sharedQueueStore) readEntries(fetch func(context.Context) ([]*business.ExecutionQueueEntry, error)) ([]*scriptmodule.QueueEntry, error) {
-	ctx := context.Background()
-	if _, err := s.sealer.keys(ctx); err != nil {
-		return nil, fmt.Errorf("execution queue: entries cannot be opened: %w", err)
-	}
-	bs, err := fetch(ctx)
+// storedRow builds the row to store for entry: sealed when every node reads
+// sealed entries, else in the older format. AlternateParamHash is the value the
+// same execution carries in the other format.
+func (s *sharedQueueStore) storedRow(ctx context.Context, entry *scriptmodule.QueueEntry) (*business.ExecutionQueueEntry, error) {
+	keys, err := s.sealer.keys(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return s.decodeAll(bs), nil
-}
-
-// sealedRow builds the row to store for entry. The plain ParamHash is only
-// compared by the store against rows a previous build wrote.
-func (s *sharedQueueStore) sealedRow(entry *scriptmodule.QueueEntry) (*business.ExecutionQueueEntry, error) {
-	keys, err := s.sealer.keys(context.Background())
-	if err != nil {
-		return nil, err
-	}
-	plaintext, err := json.Marshal(entry)
+	payload, err := json.Marshal(entry)
 	if err != nil {
 		return nil, fmt.Errorf("encode entry: %w", err)
 	}
-	payload, err := keys.seal(entry.ExecutionID, entry.DeviceID, plaintext)
+	row := &business.ExecutionQueueEntry{
+		ExecutionID: entry.ExecutionID, DeviceID: entry.DeviceID, ParamHash: entry.ParamHash,
+		State: string(entry.State), QueuedAt: entry.QueuedAt, ExpiresAt: entry.ExpiresAt,
+		DispatchedAt: entry.DispatchedAt, CompletedAt: entry.CompletedAt, Payload: payload,
+		AlternateParamHash: keys.dedupValue(entry.ParamHash),
+	}
+	sealed, err := s.sealedEntriesAllowed(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return &business.ExecutionQueueEntry{
-		ExecutionID: entry.ExecutionID, DeviceID: entry.DeviceID, ParamHash: keys.dedupValue(entry.ParamHash),
-		State: string(entry.State), QueuedAt: entry.QueuedAt, ExpiresAt: entry.ExpiresAt,
-		DispatchedAt: entry.DispatchedAt, CompletedAt: entry.CompletedAt, Payload: payload,
-		OlderFormatParamHash: entry.ParamHash,
-	}, nil
+	if !sealed {
+		return row, nil
+	}
+	row, err = keys.sealRow(row)
+	if err != nil {
+		return nil, err
+	}
+	row.AlternateParamHash = entry.ParamHash
+	return row, nil
+}
+
+// sealedEntriesAllowed reports whether a sealed entry may be stored. A store
+// without an earlier format holds sealed entries only.
+func (s *sharedQueueStore) sealedEntriesAllowed(ctx context.Context) (bool, error) {
+	upgrade, ok := s.store.(business.ExecutionQueueUpgradeStore)
+	if !ok {
+		return true, nil
+	}
+	return upgrade.SealedEntriesAllowed(ctx)
 }
 
 func (s *sharedQueueStore) Enqueue(entry *scriptmodule.QueueEntry) error {
-	row, err := s.sealedRow(entry)
+	ctx := context.Background()
+	row, err := s.storedRow(ctx, entry)
 	if err != nil {
-		return fmt.Errorf("execution queue: entry %s was not stored because it could not be encrypted: %w", entry.ExecutionID, err)
+		return fmt.Errorf("execution queue: entry %s was not stored: %w", entry.ExecutionID, err)
 	}
-	err = s.store.Enqueue(context.Background(), row)
+	err = s.store.Enqueue(ctx, row)
 	if errors.Is(err, business.ErrDuplicateQueuedExecution) {
 		return scriptmodule.ErrDuplicateExecution
 	}
 	return err
 }
 
+// Dequeue claims nothing while this node cannot load the sealing key and the
+// device has a sealed entry; entries that need no key are delivered without it.
 func (s *sharedQueueStore) Dequeue(deviceID string) ([]*scriptmodule.QueueEntry, error) {
-	return s.readEntries(func(ctx context.Context) ([]*business.ExecutionQueueEntry, error) {
-		return s.store.Dequeue(ctx, deviceID, time.Now())
-	})
+	ctx := context.Background()
+	if _, err := s.sealer.existingKeys(ctx); err != nil {
+		if _, err := s.List(deviceID); err != nil {
+			return nil, err
+		}
+	}
+	bs, err := s.store.Dequeue(ctx, deviceID, time.Now())
+	if err != nil {
+		return nil, err
+	}
+	return s.decodeAll(bs)
 }
 
 func (s *sharedQueueStore) AcknowledgeCompletion(executionID, deviceID string, state scriptmodule.QueueState, _ *scriptmodule.ExecutionResult) error {
@@ -366,102 +489,182 @@ func (s *sharedQueueStore) Cancel(deviceID, executionID string) error {
 }
 
 func (s *sharedQueueStore) RequeueStale(dispatchTimeout time.Duration) (int, error) {
-	return s.store.RequeueStale(context.Background(), time.Now().Add(-dispatchTimeout))
+	now := time.Now()
+	return s.store.RequeueStale(context.Background(), now.Add(-dispatchTimeout), now)
 }
 
+// CleanupExpired expires overdue entries and then seals older-format ones, also
+// when expiring failed. The returned count and error are those of expiring.
 func (s *sharedQueueStore) CleanupExpired() (int, error) {
-	return s.expireAndConvert(context.Background())
-}
-
-func (s *sharedQueueStore) List(deviceID string) ([]*scriptmodule.QueueEntry, error) {
-	return s.readEntries(func(ctx context.Context) ([]*business.ExecutionQueueEntry, error) {
-		return s.store.List(ctx, deviceID)
-	})
-}
-
-// expireAndConvert expires overdue entries and then encrypts rows a previous
-// build wrote, also when expiring failed. The returned count and error are those
-// of expiring.
-func (s *sharedQueueStore) expireAndConvert(ctx context.Context) (int, error) {
+	ctx := context.Background()
 	expired, err := s.store.CleanupExpired(ctx, time.Now())
-	if older, ok := s.store.(business.ExecutionQueueOlderFormatStore); ok {
-		s.convertOlderFormat(ctx, older)
+	if upgrade, ok := s.store.(business.ExecutionQueueUpgradeStore); ok {
+		s.convertOlderFormat(ctx, upgrade)
 	}
 	return expired, err
 }
 
+// List with a device returns an error while this node cannot load the sealing key
+// and the device has a sealed entry. Without a device it returns the entries it can
+// read, so that one sealed entry does not hide the work of every other device.
+func (s *sharedQueueStore) List(deviceID string) ([]*scriptmodule.QueueEntry, error) {
+	bs, err := s.store.List(context.Background(), deviceID)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := s.decodeAll(bs)
+	if deviceID == "" {
+		s.reportOutOfReach(err)
+		return entries, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return entries, nil
+}
+
+// reportOutOfReach logs when a listing over all devices starts to leave out sealed
+// entries, and when it no longer does. err is that of decodeAll.
+func (s *sharedQueueStore) reportOutOfReach(err error) {
+	if err == nil {
+		if s.outOfReach.CompareAndSwap(true, false) {
+			s.logger.Info("Execution queue: every sealed entry can be read again")
+		}
+		return
+	}
+	if s.outOfReach.CompareAndSwap(false, true) {
+		s.logger.Warn("Execution queue: this node cannot load the sealing key; sealed entries wait for it or for another node",
+			"error", logging.SanitizeLogValue(err.Error()))
+	}
+}
+
+func (s *sharedQueueStore) Get(executionID string) (*scriptmodule.QueueEntry, error) {
+	b, err := s.store.Get(context.Background(), executionID)
+	if errors.Is(err, business.ErrExecutionQueueEntryNotFound) {
+		return nil, fmt.Errorf("execution %s: %w", executionID, scriptmodule.ErrQueueEntryNotFound)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return s.decode(b)
+}
+
 // Bounds of one conversion pass; what is left is taken by the next one, which
-// starts from the beginning again.
+// starts from the beginning again. The time limit keeps the maintenance that
+// follows the pass from waiting for it. Looking for older entries reads the whole
+// queue table, so a pass that leaves none is followed by a rest; a node of the
+// previous build can still write such entries, so the search never ends for good.
 const (
 	olderFormatPageSize = 100
-	olderFormatMaxPages = 10
+	olderFormatMaxTime  = time.Minute
+	olderFormatRest     = time.Hour
 )
 
-// convertOlderFormat encrypts older-format rows, visiting each listed row once.
-// A row that cannot be converted now does not hold back the pages behind it.
-func (s *sharedQueueStore) convertOlderFormat(ctx context.Context, older business.ExecutionQueueOlderFormatStore) {
-	keys, err := s.sealer.keys(ctx)
+// convertOlderFormat seals older-format entries in every state, finished ones
+// included, visiting each listed entry once. An entry that cannot be sealed now
+// does not hold back the pages behind it.
+func (s *sharedQueueStore) convertOlderFormat(ctx context.Context, store business.ExecutionQueueUpgradeStore) {
+	s.olderFormatMu.Lock()
+	defer s.olderFormatMu.Unlock()
+	if time.Now().Before(s.olderFormatRest) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, olderFormatMaxTime)
+	defer cancel()
+	pass, err := s.newConversion(ctx, store)
 	if err != nil {
-		s.logger.Warn("Execution queue: entries written by a previous build cannot be encrypted now",
+		s.logger.Warn("Execution queue: older-format entries cannot be encrypted now",
 			"error", logging.SanitizeLogValue(err.Error()))
 		return
 	}
-	total, after := 0, ""
-	for page := 0; page < olderFormatMaxPages; page++ {
-		next, converted := s.convertOlderPage(ctx, older, keys, after)
-		total += converted
-		if next == "" {
-			break
-		}
-		after = next
+	if pass == nil {
+		s.logger.Info("Execution queue: a controller that cannot read encrypted entries is still running; entries keep the older format until it is gone")
+		return
 	}
-	if total > 0 {
-		s.logger.Info("Execution queue: encrypted entries written by a previous build", "converted", total)
+	for !pass.done {
+		pass.nextPage(ctx)
+	}
+	if pass.converted > 0 {
+		s.logger.Info("Execution queue: encrypted older-format entries", "converted", pass.converted)
+	}
+	if pass.failure != nil {
+		s.logger.Warn("Execution queue: older-format entries are left; the next maintenance cycle tries again",
+			"left", pass.left, "first_error", logging.SanitizeLogValue(pass.failure.Error()))
+	}
+	if pass.done && pass.left == 0 {
+		s.olderFormatRest = time.Now().Add(olderFormatRest)
 	}
 }
 
-// convertOlderPage converts the page of rows after the given execution ID. next
-// is the cursor of the following page, empty when this one was the last.
-func (s *sharedQueueStore) convertOlderPage(ctx context.Context, older business.ExecutionQueueOlderFormatStore, keys *queueKeys, after string) (next string, converted int) {
-	rows, err := older.ListOlderFormat(ctx, after, olderFormatPageSize)
+// queueConversion is one pass over the older-format entries.
+type queueConversion struct {
+	store           business.ExecutionQueueUpgradeStore
+	sealer          *queueSealer
+	keys            *queueKeys // loaded for the first entry: without one, no key is created
+	after           string     // the last execution ID visited
+	done            bool       // no entry is left to visit, or the pass was cut short
+	converted, left int
+	failure         error // the first one of the pass
+}
+
+// newConversion returns nil when sealed entries may not be stored yet.
+func (s *sharedQueueStore) newConversion(ctx context.Context, store business.ExecutionQueueUpgradeStore) (*queueConversion, error) {
+	allowed, err := store.AllowSealedEntries(ctx)
+	if err != nil || !allowed {
+		return nil, err
+	}
+	return &queueConversion{store: store, sealer: &s.sealer}, nil
+}
+
+func (c *queueConversion) nextPage(ctx context.Context) {
+	rows, err := c.store.ListOlderFormat(ctx, c.after, olderFormatPageSize)
 	if err != nil {
-		s.logger.Warn("Execution queue: listing entries to encrypt failed",
-			"error", logging.SanitizeLogValue(err.Error()))
-		return "", 0
+		c.done = true
+		c.fail(fmt.Errorf("list entries: %w", err))
+		return
+	}
+	if len(rows) > 0 && c.keys == nil {
+		if c.keys, err = c.sealer.keys(ctx); err != nil {
+			c.done = true
+			c.fail(err)
+			return
+		}
 	}
 	for _, row := range rows {
-		if s.convertOlderEntry(ctx, older, keys, row) {
-			converted++
+		if ctx.Err() != nil {
+			c.done = true
+			c.fail(ctx.Err())
+			return
 		}
+		c.after = row.ExecutionID
+		c.convert(ctx, row)
 	}
-	if len(rows) < olderFormatPageSize {
-		return "", converted
-	}
-	return rows[len(rows)-1].ExecutionID, converted
+	c.done = len(rows) < olderFormatPageSize
 }
 
-// convertOlderEntry seals one row's stored payload as it is and hands it back.
-// A row that changed meanwhile, or whose execution is already queued in the
-// current format, is left for a later pass.
-func (s *sharedQueueStore) convertOlderEntry(ctx context.Context, older business.ExecutionQueueOlderFormatStore, keys *queueKeys, row *business.ExecutionQueueEntry) bool {
-	replaced, err := replaceOlderEntry(ctx, older, keys, row)
-	if err != nil && !errors.Is(err, business.ErrDuplicateQueuedExecution) {
-		s.logger.Warn("Execution queue: encrypting an entry failed",
-			"execution_id", logging.SanitizeLogValue(row.ExecutionID),
-			"error", logging.SanitizeLogValue(err.Error()))
+func (c *queueConversion) fail(err error) {
+	c.left++
+	if c.failure == nil {
+		c.failure = err
 	}
-	return replaced && err == nil
 }
 
-func replaceOlderEntry(ctx context.Context, older business.ExecutionQueueOlderFormatStore, keys *queueKeys, row *business.ExecutionQueueEntry) (bool, error) {
-	payload, err := keys.seal(row.ExecutionID, row.DeviceID, row.Payload)
-	if err != nil {
-		return false, err
+// convert seals one entry's stored payload as it is. A queued entry whose
+// execution is also queued in sealed form is left until it is no longer queued.
+func (c *queueConversion) convert(ctx context.Context, row *business.ExecutionQueueEntry) {
+	sealed, err := c.keys.sealRow(row)
+	replaced := false
+	if err == nil {
+		replaced, err = c.store.ReplaceOlderFormat(ctx, sealed)
 	}
-	sealed := *row
-	sealed.ParamHash = keys.dedupValue(row.ParamHash)
-	sealed.Payload = payload
-	return older.ReplaceOlderFormat(ctx, &sealed)
+	switch {
+	case errors.Is(err, business.ErrDuplicateQueuedExecution):
+		c.left++
+	case err != nil:
+		c.fail(fmt.Errorf("entry %s: %w", row.ExecutionID, err))
+	case replaced:
+		c.converted++
+	}
 }
 
 func (s *sharedQueueStore) GetStats() (scriptmodule.QueueStoreStats, error) {

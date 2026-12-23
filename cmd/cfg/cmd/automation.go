@@ -536,6 +536,11 @@ func runAutomationApprove(cmd *cobra.Command, kind, id string) error {
 }
 
 func runAutomationApprovalRevoke(cmd *cobra.Command, kind, id string) error {
+	if kind == automationKindScript {
+		if err := checkScriptRef("<script-id>", id, "--version", automationVersion); err != nil {
+			return err
+		}
+	}
 	client, err := getAutomationClient()
 	if err != nil {
 		return err

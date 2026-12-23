@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	pkgconfig "github.com/cfgis/cfgms/pkg/config"
+	gitprovider "github.com/cfgis/cfgms/pkg/configrouting/providers/git"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
 	secretsiface "github.com/cfgis/cfgms/pkg/secrets/interfaces"
@@ -817,4 +818,33 @@ func TestSyncTenantWithRemote_SyncGrowthCountsAgainstByteBudget(t *testing.T) {
 	assert.Greater(t, after, before+int64(len(payload))/2, "a sync must refresh the clone's recorded bytes")
 	assert.NoDirExists(t, cloneDir(workDir, "t1", urls["t1"]), "the grown clone must push the LRU clone out of the budget")
 	assert.DirExists(t, cloneDir(workDir, "t2", urls["t2"]))
+}
+
+// TestStoreForSource_EvictedStoreFailsClosed: a git store a read obtained just
+// before its cache entry was evicted (and its clone removed) answers an error,
+// never "not found", for a document the clone held.
+func TestStoreForSource_EvictedStoreFailsClosed(t *testing.T) {
+	tenants := []string{"t1", "t2"}
+	router, workDir := newGitTestRouter(t, tenants...)
+	router.gitStoreCache.Close()
+	router.gitStoreCache = router.newGitStoreCache(1)
+	t.Cleanup(router.gitStoreCache.Close)
+
+	ctx := ctxkeys.WithSystem(context.Background())
+	url1 := createBareRepoForRouterTest(t, map[string][]byte{"configs/ns/cfg.yaml": []byte("t1\n")})
+	held, err := router.storeForSource(ctx, "t1", gitInfo(url1))
+	require.NoError(t, err)
+	key := &cfgconfig.ConfigKey{TenantID: "t1", Namespace: "ns", Name: "cfg"}
+	_, err = held.GetConfig(ctx, key)
+	require.NoError(t, err)
+
+	url2 := createBareRepoForRouterTest(t, map[string][]byte{"configs/ns/cfg.yaml": []byte("t2\n")})
+	_, err = router.storeForSource(ctx, "t2", gitInfo(url2))
+	require.NoError(t, err)
+	require.NoDirExists(t, cloneDir(workDir, "t1", url1), "t1's entry was evicted and its clone removed")
+
+	_, err = held.GetConfig(ctx, key)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, gitprovider.ErrCloneUnavailable, "the evicted store was retired before its clone was removed")
+	assert.NotErrorIs(t, err, cfgconfig.ErrConfigNotFound, "an evicted store never reads as an absent document")
 }

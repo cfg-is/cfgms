@@ -380,6 +380,78 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A role config applies only where its selector says, within its own tenant (Issue #7302). Before, a
+  selector with a tenant path was accepted and the path was ignored, so the role reached every
+  steward of its own tenant that the rest of the selector matched. `POST /api/v1/roles` and `cfg
+  role create` now refuse a selector that carries a tenant path with `400` `INVALID_SELECTOR`, and
+  git sync refuses such a role file: it is not stored, the role already stored under that name is
+  kept, and the refusal is logged and audited as `git_sync_config_refused`. Remove the path from the
+  selector of a synced role file, also one that names the role's own tenant, before you change or
+  rename the file: until then a change is not imported, and a renamed file loses the role.
+  Upgrading: a stored role whose path names a tenant other than its own is applied to no steward.
+  Its resources leave the resolved configuration and are no longer enforced; what is already on a
+  host is not removed. `GET /api/v1/roles` and `GET /api/v1/roles/{name}` report such a role with
+  `not_applied`, and `cfg role ls` and `cfg role show` print a warning. Create the role again with a
+  selector without a tenant path, or correct the file at the git origin when git sync wrote the
+  role.
+
+- A selector with a tenant path (`msp-a/client-1/all`) selects the stewards of the named tenant and
+  of every tenant below it, on every controller route that takes a target selector (Epic #7297).
+  Before, a path of several segments matched nothing, a single tenant ID left out its child
+  tenants, and an ad-hoc command ignored the path and reached the caller's whole subtree. A
+  tenant-scoped caller gets one `403` for a path outside its subtree and for one that does not
+  resolve. `docs/administration/cli-selectors.md` has the path forms and the answers a root
+  caller gets.
+
+- A tenant-level launcher rollout, halt or rollback reaches a steward that was `lost` when it was
+  written (Epic #6896). Before, the write left such a steward out and it heard nothing when it
+  connected again. The controller now records a config delivery for every steward of the tenant's
+  subtree together, also for a lost one, and sends it when the steward reconnects; the
+  steward does not need a restart. The deliveries are recorded before they are sent, so
+  a controller shutdown in between no longer drops them. Deregistered, revoked, quarantined and tampered stewards are still
+  left out.
+
+- A steward that connects or heartbeats again is no longer shown as `lost` (Epic #6896). A
+  controller that restarted while a steward was lost kept that status after the steward was back,
+  and in a cluster a node the steward had left could record it lost after it connected to another
+  node. A status set by an operator, and `tampered`, do not change, and one set through another
+  node of the cluster now shows on every node.
+
+- A steward stops enforcing a configuration the controller no longer assigns to it (Epic #6896).
+  When its last config document is deleted, or a launcher halt removes a declaration that was its
+  only configuration, the controller answers its config pull "no configuration"; the steward now
+  drops the configuration it had instead of applying it again on every convergence tick: it stops
+  that configuration's monitors, places no launcher it declared (a halted launcher version is no
+  longer placed after it is approved again), no longer converges its `desired_version`, and
+  reports the launcher placement state `none`. Nothing applied on the host is reverted. The
+  removal of a configuration that was in force is logged at warning level. While no configuration
+  is in force after such a removal, each convergence tick pulls the configuration again, so a
+  removal caused by a transient controller fault ends within one convergence interval; a steward
+  that never had a configuration keeps waiting for a `sync_config`. Every other failed pull keeps
+  the configuration in force. A config sync or removal that arrives while a configuration is being
+  applied (by a sync or a convergence tick) waits for that apply, and the result of a pull that
+  started before a pull whose result was already applied is discarded. Once the steward accepted a
+  launcher halt or a removal, it places no launcher of the earlier declaration, also when a
+  download or a settle wait is in progress or the halt's own apply is still running. `DELETE /api/v1/stewards/{id}/config`
+  now sends the steward a `sync_config`, as a config update does. The controller shows a stored
+  launcher placement error for version V as `ok` once the steward's launcher change committed V
+  and the steward reports V as its running launcher, so `cfg steward status` no longer shows a
+  stale "Launcher error" next to "Launcher change: committed"; after a reinstall with an older
+  launcher the error stays. When the controller evicts a git config source's clone, a read already
+  in progress through that source finishes before the clone is removed and any later read through
+  it fails, and a document read that finds the clone gone fails, instead of reporting the
+  documents absent. A launcher placement interrupted by the steward stopping is logged at info
+  level, not as a placement failure. The `cfg steward launcher halt` and web halt texts say what
+  the stewards do after a halt.
+
+- A steward's config pull fails, instead of answering "no configuration", when the controller
+  cannot read what the answer depends on: the flat-file config store root directory is gone (an
+  existing but empty root, such as the mount point of a volume that is not mounted, still reads as
+  no configuration), the DNA store its cluster membership is read from fails, or the tag store a
+  role selector needs cannot be read. The steward keeps its configuration in force and pulls again
+  (Epic #6896). After a controller restart, a steward whose stored DNA cannot be read gets a failed
+  pull until that DNA can be read again or the steward syncs its DNA.
+
 - A second, different inline command run (`POST /api/v1/runs/command`, `cfg steward exec` and
   `cfg steward run-command`) for a device whose queue still holds an earlier inline command is no
   longer dropped (Epic #7178). The queue now counts an inline command as a duplicate only when its device, text, shell and
@@ -391,6 +463,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exit code for a host whose job the controller ended without running it (de-duplicated, refused
   or rejected; a de-duplicated host showed `Exit code: 0`), and its `--json` payload carries
   `result_code` and `result_detail` for such a job.
+
+- An inline command or library script run queued after the upgrade whose queue entry expires (24
+  hours after it was queued, by default) no longer leaves its job `pending` and its run `running`
+  (Epic #7178). The job ends `no_result` ("sent, no result reported") when the controller recorded
+  sending the command, and otherwise `expired` ("expired in the queue, no record that it was
+  sent"), and the run is recomputed. A script job now shows `dispatched_at`, the time its command
+  was first handed to the steward. The retry of an idempotent run is now recorded on its job, so
+  cancelling the run also cancels a queued retry.
+
+- A database failure while the outcome of a script job is recorded, or in a cluster a stop of the
+  node that records it, no longer leaves the job `pending` or its run `running` for good (Epic
+  #7178). In a cluster, one timed-out execution with an identical one already queued no longer keeps
+  the timed-out executions of every device from being sent again or expiring, and a failure of the
+  queue maintenance is logged. A run whose jobs have all ended is finished by the next sweep. A
+  script job queued after the upgrade whose outcome could not be stored is closed after the queue
+  limit (24 hours by default), with the result code already stored for it or else as `no_result`
+  ("its queue entry ended, the controller holds no result"). A script job whose run was still being
+  started when the controller stopped, and that has no queue entry, is closed the same way
+  ("starting its run did not finish, the controller holds no result"). Cancelling a run no longer
+  overwrites the outcome of a job that ended in the meantime. A failed idempotent script whose retry
+  cannot be queued ends `failed` instead of staying `pending`.
 
 - A library script run started for a device whose queue already holds the same execution, not
   yet sent, no longer stays `running` (Epic #7176). The new run's job for that device ends at
@@ -416,6 +509,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   expression or path; before, it sent only the expression or path and lost the rest.
 
 ### Removed
+
+- **Breaking:** the four per-steward script read routes are removed (Epic #7265):
+  `GET /api/v1/stewards/{id}/scripts/executions`,
+  `GET /api/v1/stewards/{id}/scripts/executions/{execution_id}`,
+  `GET /api/v1/stewards/{id}/scripts/metrics` and `GET /api/v1/stewards/{id}/scripts/status`.
+  No running controller wired the components they read, so every call answered `503` "Script
+  module not available"; they now answer `404`. Library script runs are read through the run
+  routes: `GET /api/v1/runs` requires `steward:read-scripts`; `/runs/{run_id}` and
+  `/runs/{run_id}/jobs` require `steward:read-scripts`, or `workflow:read` for a run a workflow
+  execution started.
 
 - The tenant notify channel registry is removed (Epic #6900): `POST`, `GET` and `DELETE
   /api/v1/automation/notify-channels`, the permissions `notify-channel:create`, `notify-channel:delete`

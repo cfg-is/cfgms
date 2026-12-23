@@ -119,8 +119,44 @@ func (a sqliteScriptRunStore) ListStaleActionJobs(_ context.Context, pendingBefo
 	return out, nil
 }
 
-func (a sqliteScriptRunStore) ExpireJobIfStatus(_ context.Context, jobID, fromStatus, resultCode string, at time.Time) (bool, error) {
-	return a.s.ExpireJobIfStatus(jobID, JobStatus(fromStatus), resultCode, at)
+func (a sqliteScriptRunStore) ExpireJobIfStatus(_ context.Context, jobID, fromStatus, resultCode, detail string, at time.Time) (bool, error) {
+	return a.s.ExpireJobIfStatus(jobID, JobStatus(fromStatus), resultCode, detail, at)
+}
+
+func (a sqliteScriptRunStore) StampJobSent(_ context.Context, jobID string, at time.Time) (bool, error) {
+	return a.s.StampJobSent(jobID, at)
+}
+
+func (a sqliteScriptRunStore) ClearJobSent(_ context.Context, jobID string, at time.Time) (bool, error) {
+	return a.s.ClearJobSent(jobID, at)
+}
+
+func (a sqliteScriptRunStore) ExpireUnsentJob(_ context.Context, jobID, detail string, at time.Time) (bool, error) {
+	return a.s.ExpireUnsentJob(jobID, detail, at)
+}
+
+func (a sqliteScriptRunStore) SetJobExecution(_ context.Context, jobID, executionID string) (bool, error) {
+	return a.s.SetJobExecution(jobID, executionID)
+}
+
+func (a sqliteScriptRunStore) ListOpenScriptJobs(_ context.Context, createdBefore time.Time) ([]*business.ScriptRunJob, error) {
+	js, err := a.s.ListOpenScriptJobs(createdBefore)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*business.ScriptRunJob, 0, len(js))
+	for _, j := range js {
+		out = append(out, toBusinessJob(j))
+	}
+	return out, nil
+}
+
+func (a sqliteScriptRunStore) ListUnfinishedRuns(_ context.Context, pendingBefore time.Time) ([]string, error) {
+	return a.s.ListUnfinishedRuns(pendingBefore)
+}
+
+func (a sqliteScriptRunStore) FinishRun(_ context.Context, runID, status string) error {
+	return a.s.FinishRun(runID, RunStatus(status))
 }
 
 func (a sqliteScriptRunStore) UpdateRunStatus(_ context.Context, runID, status string) error {
@@ -363,7 +399,7 @@ func TestNormalizeResultCode(t *testing.T) {
 	for _, code := range []string{"ok", "self_protect", "process_changed", "unsupported", "failed", "not_found", "permission_denied"} {
 		assert.Equal(t, code, NormalizeResultCode(code))
 	}
-	for _, code := range []string{"", "expired", "no_result", "refused", "not_delivered", "deduplicated", "anything else", "<b>x</b>"} {
+	for _, code := range []string{"", "expired", "no_result", "refused", "not_delivered", "locked_run_unsupported", "deduplicated", "anything else", "<b>x</b>"} {
 		assert.Equal(t, ResultCodeFailed, NormalizeResultCode(code), "%q is not a steward-reportable code", code)
 	}
 }
@@ -456,4 +492,30 @@ func TestManager_RecordJobNotDelivered(t *testing.T) {
 
 	assert.Error(t, manager.RecordJobNotDelivered(context.Background(), runID, "no-such-job", "exec", reason))
 	assert.Empty(t, ResultCodeDetail(ResultCodeNotDelivered), "the specific reason is the job's stderr; no generic detail")
+}
+
+// A job ended because the steward is too old for a locked library run records the
+// controller's code and text, and reads back with that text as its detail.
+func TestManager_RecordJobLockedRunUnsupported(t *testing.T) {
+	manager, queue, _ := actionTestManager(t)
+	proof := &CommandSignature{Algorithm: "a", Value: "v", PublicKey: "k"}
+	runID, err := SynthesizeActionRunForDevices(context.Background(), manager, queue,
+		[]fleet.StewardResult{{ID: "dev-a"}}, "t", "admin", fleet.Filter{},
+		scriptmodule.StewardActionSpec{Verb: "service.stop", TargetKind: "service", TargetName: "x"},
+		proof, []string{"dev-a"}, "n", time.Now().Add(time.Minute))
+	require.NoError(t, err)
+	jobs, err := manager.ListRunJobs(context.Background(), runID)
+	require.NoError(t, err)
+	require.Len(t, jobs, 1)
+
+	require.NoError(t, manager.RecordJobLockedRunUnsupported(context.Background(), runID, jobs[0].JobID, jobs[0].ExecutionID))
+
+	jobs, err = manager.ListRunJobs(context.Background(), runID)
+	require.NoError(t, err)
+	const text = "this steward's version cannot run a library script while it is locked down; update the steward"
+	assert.Equal(t, JobStatusFailed, jobs[0].Status)
+	assert.Equal(t, ResultCodeLockedRunUnsupported, jobs[0].ResultCode)
+	assert.Equal(t, text, jobs[0].Stderr)
+	assert.Equal(t, text, JobResultDetail(jobs[0]))
+	assert.Equal(t, 1, jobs[0].ExitCode)
 }

@@ -18,12 +18,12 @@ import (
 // ComplianceStatusResponse represents the compliance status of a steward.
 // Status derives from real drift/convergence signal (DNA delta detection), not
 // agent liveness. ConnectionStatus carries the liveness/connectivity state
-// separately so operators can distinguish "drifted but online" from "offline."
+// separately so operators can distinguish "drifted but connected" from "lost."
 type ComplianceStatusResponse struct {
 	DeviceID         string `json:"device_id"`
 	DeviceName       string `json:"device_name"`
 	Status           string `json:"status"`            // "compliant", "warning", "critical" — from drift signal
-	ConnectionStatus string `json:"connection_status"` // "online", "offline", etc. — liveness only
+	ConnectionStatus string `json:"connection_status"` // fleet status, e.g. "active" or "lost" (service.FleetStatus) — liveness only
 	DaysUntilBreach  int    `json:"days_until_breach"`
 	LastChecked      string `json:"last_checked"` // ISO 8601 timestamp
 	AlertLevel       string `json:"alert_level"`  // "info", "warning", "critical"
@@ -36,7 +36,7 @@ type ComplianceReportResponse struct {
 	DeviceID          string                     `json:"device_id"`
 	DeviceName        string                     `json:"device_name"`
 	Status            string                     `json:"status"`            // from drift signal
-	ConnectionStatus  string                     `json:"connection_status"` // liveness only
+	ConnectionStatus  string                     `json:"connection_status"` // fleet status, as in ComplianceStatusResponse — liveness only
 	DaysUntilBreach   int                        `json:"days_until_breach"`
 	MissingPatches    []MissingPatchResponse     `json:"missing_patches"`
 	OSVersion         string                     `json:"os_version"`
@@ -170,7 +170,7 @@ func (s *Server) handleGetStewardCompliance(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	stewardInfo, found := s.controllerService.GetStewardInfo(stewardID)
+	stewardInfo, found := s.fleetStewardInfo(r, stewardID)
 	if !found {
 		http.Error(w, "steward not found", http.StatusNotFound)
 		return
@@ -260,7 +260,7 @@ func (s *Server) handleGetStewardComplianceReport(w http.ResponseWriter, r *http
 		return
 	}
 
-	stewardInfo, found := s.controllerService.GetStewardInfo(stewardID)
+	stewardInfo, found := s.fleetStewardInfo(r, stewardID)
 	if !found {
 		http.Error(w, "steward not found", http.StatusNotFound)
 		return

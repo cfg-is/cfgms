@@ -997,17 +997,11 @@ func (s DatabaseSchemas) CreateScriptRunTables(ctx context.Context, db schemaExe
 	return nil
 }
 
-// CreateExecutionQueueTable creates the tables backing
+// CreateExecutionQueueTable creates the cfgms_execution_queue table backing
 // business.ExecutionQueueStore (Issue #4528). payload holds the feature's full
 // queue entry; the remaining columns are what the store selects and
-// transitions on.
-//
-// cfgms_execution_queue_v2 takes every new entry; its payload is opaque bytes.
-// cfgms_execution_queue holds entries in the older format and stays exactly as
-// it is, because a previous build's nodes run their SQL against it during a
-// rolling upgrade. Each table enforces "one queued entry per device and
-// parameter hash" across every node. Every index of the v2 table is declared in
-// its CREATE TABLE, so creating it needs no separate index statement.
+// transitions on. The partial unique index enforces "one queued entry per
+// device and parameter hash" across every node.
 func (s DatabaseSchemas) CreateExecutionQueueTable(ctx context.Context, db schemaExecutor) error {
 	db = lockSafe(db)
 	stmts := []string{
@@ -1025,24 +1019,10 @@ func (s DatabaseSchemas) CreateExecutionQueueTable(ctx context.Context, db schem
 		"CREATE INDEX IF NOT EXISTS idx_execution_queue_device_state ON cfgms_execution_queue(device_id, state);",
 		"CREATE INDEX IF NOT EXISTS idx_execution_queue_state ON cfgms_execution_queue(state);",
 		"CREATE UNIQUE INDEX IF NOT EXISTS idx_execution_queue_queued_dedup ON cfgms_execution_queue(device_id, param_hash) WHERE state = 'queued';",
-		`CREATE TABLE IF NOT EXISTS cfgms_execution_queue_v2 (
-			execution_id  TEXT PRIMARY KEY,
-			device_id     TEXT NOT NULL,
-			param_hash    TEXT NOT NULL,
-			state         TEXT NOT NULL,
-			queued_at     TIMESTAMP WITH TIME ZONE NOT NULL,
-			expires_at    TIMESTAMP WITH TIME ZONE NOT NULL,
-			dispatched_at TIMESTAMP WITH TIME ZONE,
-			completed_at  TIMESTAMP WITH TIME ZONE,
-			payload       BYTEA NOT NULL,
-			CONSTRAINT cfgms_execution_queue_v2_device_state UNIQUE (device_id, state, execution_id),
-			CONSTRAINT cfgms_execution_queue_v2_state UNIQUE (state, execution_id),
-			CONSTRAINT cfgms_execution_queue_v2_queued_dedup EXCLUDE USING btree (device_id WITH =, param_hash WITH =) WHERE (state = 'queued')
-		);`,
 	}
 	for _, stmt := range stmts {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
-			return fmt.Errorf("failed to create execution queue tables: %w", err)
+			return fmt.Errorf("failed to create cfgms_execution_queue table: %w", err)
 		}
 	}
 	return nil
@@ -2043,7 +2023,6 @@ func (s DatabaseSchemas) DropAllTables(ctx context.Context, db schemaExecutor) e
 		"DROP TABLE IF EXISTS cfgms_leases;",
 		"DROP TABLE IF EXISTS cfgms_routing;",
 		"DROP TABLE IF EXISTS cfgms_execution_queue;",
-		"DROP TABLE IF EXISTS cfgms_execution_queue_v2;",
 		"DROP TABLE IF EXISTS cfgms_execution_grants;",
 		"DROP TABLE IF EXISTS cfgms_rollout_records;",
 		"DROP TABLE IF EXISTS cfgms_upgrade_records;",
@@ -2159,6 +2138,7 @@ func (s DatabaseSchemas) CreatePushRecordsTable(ctx context.Context, db schemaEx
 			initiated_by TEXT NOT NULL DEFAULT '',
 			data         BYTEA,
 			target_steward_ids TEXT NOT NULL DEFAULT '',
+			crossing_boundary  TEXT NOT NULL DEFAULT '',
 			created_at   TIMESTAMPTZ NOT NULL,
 			updated_at   TIMESTAMPTZ NOT NULL
 		);`
@@ -2166,10 +2146,13 @@ func (s DatabaseSchemas) CreatePushRecordsTable(ctx context.Context, db schemaEx
 		return fmt.Errorf("failed to create cfgms_push_records table: %w", err)
 	}
 	// CREATE TABLE IF NOT EXISTS leaves an existing table untouched; add the
-	// authorized-target column to upgraded databases. Existing rows read as empty.
+	// authorized-target and crossing-boundary columns to upgraded databases.
+	// Existing rows read as empty: no targets, and an unknown crossing boundary.
 	if _, err := db.ExecContext(ctx, `ALTER TABLE cfgms_push_records ADD COLUMN IF NOT EXISTS target_steward_ids TEXT NOT NULL DEFAULT ''`); err != nil {
 		return fmt.Errorf("failed to add cfgms_push_records.target_steward_ids: %w", err)
-		//duplication:justified pkg/storage/providers/database/schemas.go -- repeated schema-creation scaffold; the lock-safe wrapper line (Issue #6101) lifted this run over the clone threshold and the DDL text is unchanged
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE cfgms_push_records ADD COLUMN IF NOT EXISTS crossing_boundary TEXT NOT NULL DEFAULT ''`); err != nil {
+		return fmt.Errorf("failed to add cfgms_push_records.crossing_boundary: %w", err)
 	}
 	indexes := []string{
 		"CREATE INDEX IF NOT EXISTS idx_cfgms_push_records_tenant_id  ON cfgms_push_records(tenant_id);",

@@ -632,7 +632,7 @@ func TestManager_RecordActionResult_ExpiredJobKeepsResultCode(t *testing.T) {
 	job := sampleJob("job-late-2", "run-late-2", "dev-a")
 	job.Status = JobStatusPending
 	require.NoError(t, store.CreateJob(job))
-	changed, err := store.ExpireJobIfStatus("job-late-2", JobStatusPending, ResultCodeExpired, time.Now().UTC())
+	changed, err := store.ExpireJobIfStatus("job-late-2", JobStatusPending, ResultCodeExpired, "", time.Now().UTC())
 	require.NoError(t, err)
 	require.True(t, changed)
 

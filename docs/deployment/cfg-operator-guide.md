@@ -124,7 +124,9 @@ What this does:
 1. Reads and validates the bundle file (mTLS cert + key + CA).
 2. Registers a named connection in the local connection registry — by default
    the name is derived from the URL hostname (`controller.acme-corp.example`).
-   Override with `--name <name>` if you prefer a shorter alias.
+   Override with `--name <name>` if you prefer a shorter alias. A few names are
+   [reserved](../administration/operator-credentials.md#reserved-connection-names);
+   a controller whose host name begins with `authenticator.` needs `--name`.
 3. Encrypts the bundle credential and stores it in the OS-native secret store
    (Windows Credential Manager, macOS Keychain, Linux Secret Service or
    kernel keyring). The bundle is never written to a plain file after this step.

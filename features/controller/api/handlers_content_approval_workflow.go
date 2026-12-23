@@ -85,13 +85,21 @@ func workflowApprovalHashOf(owner string, vw *workflow.VersionedWorkflow) (conte
 	return contentHash, WorkflowApprovalHash(owner, vw.Name, vw.SemanticVersion.String(), contentHash)
 }
 
+// errCodeWorkflowNotOptedIn refuses the approval of a version that does not opt in
+// to automation; the message is workflow.ApprovalReasonNotOptedIn.
+const errCodeWorkflowNotOptedIn = "WORKFLOW_NOT_OPTED_IN"
+
 // evaluateWorkflowApproval is the evaluator state of a workflow version: approved
-// only while a record bound to its current approval hash exists. It reads the store
+// only while the version opts in and a record bound to its current approval hash exists. It reads the store
 // on every call, so a withdrawn approval reads as pending at once.
 func (st *ContentApprovalStore) evaluateWorkflowApproval(ctx context.Context, owner string, vw *workflow.VersionedWorkflow) (WorkflowApprovalState, *ContentApproval, string, string, error) {
 	_, hash := workflowApprovalHashOf(owner, vw)
 	if hash == "" {
 		return WorkflowApprovalPending, nil, "", "the workflow version cannot be hashed and so cannot be approved", nil
+	}
+	if !vw.PreapprovedForAutomation {
+		// The evaluator refuses such a version whatever is recorded for it.
+		return WorkflowApprovalPending, nil, hash, workflow.ApprovalReasonNotOptedIn, nil
 	}
 	a, err := st.GetApproval(ctx, owner, LibraryKindWorkflow, vw.Name, vw.SemanticVersion.String(), hash)
 	if err != nil {
@@ -236,6 +244,10 @@ func (s *Server) handleApproveWorkflow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	vw, owner, contentHash, approvalHash := target.vw, target.owner, target.contentHash, target.approvalHash
+	if !vw.PreapprovedForAutomation {
+		s.writeErrorResponse(w, http.StatusConflict, workflow.ApprovalReasonNotOptedIn, errCodeWorkflowNotOptedIn)
+		return
+	}
 	version := vw.SemanticVersion.String()
 	if err := s.recordWorkflowApprovalAudit(r.Context(), auditActionContentApprovalApprove, owner, p, vw.Name, version, contentHash, approvalHash); err != nil {
 		s.writeAuditFailure(w, auditActionContentApprovalApprove, err)

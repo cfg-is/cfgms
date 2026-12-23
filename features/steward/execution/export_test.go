@@ -32,3 +32,19 @@ const MaxModuleFragmentCanonicalBytes = maxModuleFragmentCanonicalBytes
 // execution_test can assert its classification directly, independently of
 // driving each ResourceStatus through a full targeted-reconcile dispatch.
 var IsReconcileFailureForTest = isReconcileFailure
+
+// ExecutorModuleDriftModes exposes the moduleDriftModes field of Executor for
+// package execution_test inspection.
+var ExecutorModuleDriftModes = func(e *Executor) map[string]config.DriftMode {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.moduleDriftModes
+}
+
+// ExecutorModuleInstaller exposes the moduleInstaller field of Executor for
+// package execution_test inspection.
+var ExecutorModuleInstaller = func(e *Executor) ModuleInstaller {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.moduleInstaller
+}

@@ -175,6 +175,7 @@ func TestClusterAwareSender_SendCommand_FallsBackToOriginalErrorWhenNoRoute(t *t
 
 	err := sender.SendCommand(ctx, cmd)
 	require.Error(t, err)
+	assert.NotErrorIs(t, err, controlplaneInterfaces.ErrDeliveryOutcomeUnknown, "no forward was attempted")
 	assert.ErrorIs(t, err, controlplaneInterfaces.ErrStewardNotConnected,
 		"with no routing entry, the caller must see the same error it would see without cluster mode, so its existing outbox fallback still fires")
 }
@@ -239,4 +240,32 @@ func TestClusterAwareSender_FanOutCommand_ForwardsOnlyFailedStewards(t *testing.
 	case <-time.After(2 * time.Second):
 		t.Fatal("remote steward never received the forwarded command")
 	}
+}
+
+func TestClusterAwareSender_SendCommand_FailedForwardRPCIsOutcomeUnknown(t *testing.T) {
+	ctx := context.Background()
+	_, clientTLS := testTLSPair(t)
+	localCP, _ := newConnectedMemoryPair(t, "some-other-steward")
+
+	routingStore := newFlatFileRoutingStore(t)
+	require.NoError(t, routingStore.RecordConnection(ctx, "steward-remote", "node-b"))
+
+	// A peer address nothing listens on: the delivery RPC is issued and fails.
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := lis.Addr().String()
+	require.NoError(t, lis.Close())
+
+	sender := NewClusterAwareSender(localCP, "node-a", routingStore,
+		&fakeNodeResolver{addrs: map[string]string{"node-b": addr}}, clientTLS, logging.NewNoopLogger())
+	t.Cleanup(func() { _ = sender.Close() })
+
+	err = sender.SendCommand(ctx, &controlplaneTypes.SignedCommand{
+		Command: controlplaneTypes.Command{
+			ID: "cmd-unknown", Type: controlplaneTypes.CommandSyncConfig,
+			StewardID: "steward-remote", Timestamp: time.Now(),
+		},
+	})
+	assert.ErrorIs(t, err, controlplaneInterfaces.ErrStewardNotConnected, "existing fallback still fires")
+	assert.ErrorIs(t, err, controlplaneInterfaces.ErrDeliveryOutcomeUnknown)
 }

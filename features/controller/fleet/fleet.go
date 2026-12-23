@@ -19,6 +19,10 @@ type StewardData struct {
 	DNAAttributes map[string]string    // Flattened DNA attributes (hostname, os, arch, platform, tags, ...)
 	DNAFragments  []*commonpb.Fragment // ADR-017 fragments (cluster:* and host:* fragment-shaped state)
 	Hidden        bool                 // Operator-controlled fleet-view visibility flag (Issue #2944)
+
+	// Live reports that the steward counts as online (service.StewardInfo.Live). Only
+	// cluster reconciliation sets and reads it.
+	Live bool
 }
 
 // StewardProvider is the source of steward data for fleet queries.
@@ -41,7 +45,7 @@ type Filter struct {
 	Architecture     string            // Match DNA["arch"] (exact)
 	Tags             []string          // All tags must be present (DNA["tags"] is comma-separated)
 	DNAAttributes    map[string]string // All key-value pairs must match exactly
-	Status           string            // "online", "offline", or "any"/empty (any status)
+	Status           string            // Match the fleet status (exact, e.g. "active" or "lost"); "any"/empty matches every status
 	Hostname         string            // Substring/prefix-glob match on DNA["hostname"]; query-param path only — do not set from a selector-string parser
 	Name             string            // Glob match on DNA["hostname"] via path.Match (use name: selector key)
 	DeviceID         string            // Match by exact device ID (id: selector)
