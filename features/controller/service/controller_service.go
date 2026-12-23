@@ -310,6 +310,18 @@ type StewardInfo struct {
 	LauncherPlacementState  string
 	LauncherPlacementError  string
 
+	// dnaUnread is set on an entry built from durable storage (warm load, a
+	// reconnection, an authenticated connect, the heartbeat backstop or a
+	// registration of a steward that has a stored record) when the
+	// steward's stored DNA could not be read: DNA is then an empty stub (or nil),
+	// not the steward's DNA. A re-registration with a degenerate snapshot keeps it.
+	// Config resolution that depends on the DNA (cluster membership, role
+	// selectors) reads the stored DNA again while it is set and fails when that
+	// read fails; the stub is never stored over the unreadable record. Cleared
+	// when the steward's DNA is next synced to this node or a read of the
+	// stored DNA succeeds (rereadUnreadDNA).
+	dnaUnread bool
+
 	// Tags holds the controller-assigned tags for this steward (Issue #3494).
 	// Populated only by ListFleetStewards; never by GetStewardInfo, so
 	// existing callers of the latter see nil.
@@ -437,65 +449,121 @@ func (s *ControllerService) LoadFromStorage(ctx context.Context) error {
 		if _, exists := s.stewards[deviceID]; exists {
 			continue
 		}
-
-		// Tenant from the dedicated mapping is the authoritative source (Issue #3324).
-		var tenantID string
-		if tenantMap != nil {
-			tenantID = tenantMap[deviceID]
+		if entry := s.warmLoadEntry(ctx, deviceID, tenantMap, stewardStoreByID[deviceID]); entry != nil {
+			s.stewards[deviceID] = entry
 		}
-
-		// DNA data is loaded from the flat store. GetLatestByDeviceID is used here
-		// for DNA only, not for tenant resolution (Issue #3324).
-		dna, storedAt, status, tenantID := s.warmLoadDNA(ctx, deviceID, tenantID)
-
-		// Merge StewardStore data for this device. StewardStore is the authoritative
-		// source for lifecycle status (Issue #3403): decommission only writes to
-		// StewardStore, not to DNA, so a DNA-derived status such as "active" can be
-		// stale after a deregister or revoke. Always prefer the StewardStore status
-		// when it is set. For enrolled-but-never-connected stewards it is the only
-		// source. The record also carries the last reported version and launcher
-		// identity, so an offline steward shows them after a restart.
-		facts := mergeStewardRecord(registryFacts{tenantID: tenantID, status: status, storedAt: storedAt}, stewardStoreByID[deviceID])
-		tenantID, status, storedAt = facts.tenantID, facts.status, facts.storedAt
-
-		// Skip devices with no resolvable tenant: inserting a fabricated entry with
-		// empty tenantID violates the no-fabrication contract (Issue #2008).
-		if tenantID == "" {
-			s.logger.Warn("Skipping device with unresolvable tenant during warm-load",
-				"device_id", logging.SanitizeLogValue(deviceID))
-			continue
-		}
-
-		facts.tenantID, facts.status, facts.storedAt = tenantID, status, storedAt
-		s.stewards[deviceID] = facts.stewardInfo(deviceID, dna)
 	}
 
 	s.logger.Info("Steward registry warm-load complete", "loaded", len(allDevices))
 	return nil
 }
 
+// warmLoadEntry builds the registry entry warm load creates for deviceID from
+// the device_tenant mapping (tenantMap, nil when unavailable), its stored DNA
+// and its steward store record (nil when none). It returns nil for a device
+// whose tenant cannot be resolved. An entry whose stored DNA could not be read
+// is marked dnaUnread.
+func (s *ControllerService) warmLoadEntry(ctx context.Context, deviceID string, tenantMap map[string]string, rec *business.StewardRecord) *StewardInfo {
+	// Tenant from the dedicated mapping is the authoritative source (Issue #3324).
+	var tenantID string
+	if tenantMap != nil {
+		tenantID = tenantMap[deviceID]
+	}
+
+	// DNA data is loaded from the flat store. GetLatestByDeviceID is used here
+	// for DNA only, not for tenant resolution (Issue #3324).
+	dna, storedAt, status, tenantID, readOK := s.warmLoadDNA(ctx, deviceID, tenantID)
+
+	// Merge StewardStore data for this device. StewardStore is the authoritative
+	// source for lifecycle status (Issue #3403): decommission only writes to
+	// StewardStore, not to DNA, so a DNA-derived status such as "active" can be
+	// stale after a deregister or revoke. Always prefer the StewardStore status
+	// when it is set. For enrolled-but-never-connected stewards it is the only
+	// source. The record also carries the last reported version and launcher
+	// identity, so an offline steward shows them after a restart.
+	facts := mergeStewardRecord(registryFacts{tenantID: tenantID, status: status, storedAt: storedAt}, rec)
+
+	// Skip devices with no resolvable tenant: inserting a fabricated entry with
+	// empty tenantID violates the no-fabrication contract (Issue #2008).
+	if facts.tenantID == "" {
+		s.logger.Warn("Skipping device with unresolvable tenant during warm-load",
+			"device_id", logging.SanitizeLogValue(deviceID))
+		return nil
+	}
+	entry := facts.stewardInfo(deviceID, dna)
+	entry.dnaUnread = !readOK
+	return entry
+}
+
 // warmLoadDNA reads the latest stored DNA for a device during warm-load. The
 // tenant resolved from the device_tenant mapping is returned unchanged unless it
 // is empty and the DNA record names one (devices registered before the
 // device_tenant migration, until the SQL migration seeds it on first startup).
-func (s *ControllerService) warmLoadDNA(ctx context.Context, deviceID, tenantID string) (dna *common.DNA, storedAt time.Time, status, tenant string) {
+// readOK is false when a stored record exists but could not be read; a device
+// with no record is not a read failure.
+func (s *ControllerService) warmLoadDNA(ctx context.Context, deviceID, tenantID string) (dna *common.DNA, storedAt time.Time, status, tenant string, readOK bool) {
 	tenant = tenantID
-	if s.dnaStorage == nil {
-		return nil, storedAt, "", tenant
-	}
-	record, err := s.dnaStorage.GetLatestByDeviceID(ctx, deviceID)
-	if err != nil {
-		s.logger.Warn("Failed to load DNA for device from storage",
-			"device_id", logging.SanitizeLogValue(deviceID),
-			"error", logging.SanitizeLogValue(err.Error()))
-	}
+	record, readOK := s.readLatestDNA(ctx, deviceID)
 	if record == nil {
-		return nil, storedAt, "", tenant
+		return nil, storedAt, "", tenant, readOK
 	}
 	if tenant == "" {
 		tenant = record.TenantID
 	}
-	return record.DNA, record.StoredAt, record.Status, tenant
+	return record.DNA, record.StoredAt, record.Status, tenant, true
+}
+
+// newDurableEntry builds the registry entry of a steward rebuilt from durable
+// storage, seeded with its stored DNA (an empty stub when there is none or it
+// cannot be read). dnaUnread marks an entry whose stored DNA could not be read.
+func newDurableEntry(stewardID, tenantID, status string, dna *common.DNA, dnaUnread bool, now time.Time) *StewardInfo {
+	if dna == nil {
+		dna = &common.DNA{Id: stewardID}
+	}
+	return &StewardInfo{
+		ID:            stewardID,
+		TenantID:      tenantID,
+		DNA:           dna,
+		LastHeartbeat: now,
+		Status:        status,
+		Metrics:       make(map[string]string),
+		dnaUnread:     dnaUnread,
+	}
+}
+
+// carryForwardDNALocked gives entry, built by a registration whose DNA
+// snapshot was degenerate, the DNA of the steward's prior registry entry when
+// that entry has the same tenant, with its dnaUnread mark: DNA that could not
+// be read stays unread until the steward syncs DNA. The caller holds s.mu.
+func (s *ControllerService) carryForwardDNALocked(entry *StewardInfo) {
+	prior, ok := s.stewards[entry.ID]
+	if !ok || prior.TenantID != entry.TenantID {
+		return
+	}
+	entry.DNA = prior.DNA
+	entry.dnaUnread = prior.dnaUnread
+}
+
+// readLatestDNA reads the latest stored DNA record of deviceID. The record is
+// nil when there is none or it cannot be read; readOK is false only in the
+// second case, which is logged. Callers treat unread DNA as unknown, never as
+// a device without DNA: config resolution of the device fails until its DNA
+// is stored again (see StewardInfo.dnaUnread).
+func (s *ControllerService) readLatestDNA(ctx context.Context, deviceID string) (record *fleetStorage.DNARecord, readOK bool) {
+	if s.dnaStorage == nil {
+		return nil, true
+	}
+	record, err := s.dnaStorage.GetLatestByDeviceID(ctx, deviceID)
+	if errors.Is(err, fleetStorage.ErrDNARecordNotFound) {
+		return nil, true
+	}
+	if err != nil {
+		s.logger.Warn("Failed to read stored DNA for device; treated as unread, not as absent",
+			"device_id", logging.SanitizeLogValue(deviceID),
+			"error", logging.SanitizeLogValue(err.Error()))
+		return nil, false
+	}
+	return record, true
 }
 
 // StorageReady is the controller's real-state readiness check: a bounded
@@ -637,22 +705,13 @@ func (s *ControllerService) AcceptRegistration(ctx context.Context, req *control
 				// entry claiming zero fragments while a complete durable record
 				// exists makes the registry disagree with GET /api/v1/stewards
 				// and weakens the SyncDNA integrity guard. Storage I/O runs
-				// outside s.mu so the registry does not serialize behind it.
-				durableDNA := s.lookupDurableDNA(stewardID)
+				// outside s.mu so the registry does not serialize behind it. A
+				// stored DNA that cannot be read marks the entry dnaUnread.
+				durableDNA, dnaUnread := s.lookupDurableDNA(stewardID)
+				entry := newDurableEntry(stewardID, resolved.TenantID, string(resolved.Status), durableDNA, dnaUnread, now)
 				s.mu.Lock()
 				if _, ok := s.stewards[stewardID]; !ok {
-					dna := durableDNA
-					if dna == nil {
-						dna = &common.DNA{Id: stewardID}
-					}
-					s.stewards[stewardID] = &StewardInfo{
-						ID:            stewardID,
-						TenantID:      resolved.TenantID,
-						DNA:           dna,
-						LastHeartbeat: now,
-						Status:        string(resolved.Status),
-						Metrics:       make(map[string]string),
-					}
+					s.stewards[stewardID] = entry
 				}
 				s.mu.Unlock()
 				syncStatus = &common.SyncStatus{
@@ -725,13 +784,7 @@ func (s *ControllerService) AcceptRegistration(ctx context.Context, req *control
 	// durable branch above carries its own tenant gate. A genuinely new
 	// registration has no prior entry, so its DNA stays nil when the snapshot is
 	// degenerate.
-	s.mu.Lock()
-	if registrationDNA == nil {
-		if prior, priorExists := s.stewards[stewardID]; priorExists && prior.TenantID == tenantID {
-			registrationDNA = prior.DNA
-		}
-	}
-	s.stewards[stewardID] = &StewardInfo{
+	entry := &StewardInfo{
 		ID:            stewardID,
 		TenantID:      tenantID,
 		Version:       req.Version,
@@ -741,6 +794,11 @@ func (s *ControllerService) AcceptRegistration(ctx context.Context, req *control
 		Metrics:       make(map[string]string),
 		Token:         token,
 	}
+	s.mu.Lock()
+	if registrationDNA == nil {
+		s.carryForwardDNALocked(entry)
+	}
+	s.stewards[stewardID] = entry
 	s.mu.Unlock()
 
 	// Persist the authoritative tenant mapping at registration time (Issue #3324).
@@ -800,7 +858,9 @@ func (s *ControllerService) ProcessHeartbeat(ctx context.Context, req *controlle
 	// Persist updated status to durable storage if DNA is known for this steward.
 	// Full DNA snapshots are written by SyncDNA; here we only update status on
 	// existing records when the steward's DNA is already stored.
-	if steward.DNA != nil {
+	// An entry whose stored DNA could not be read holds a stub; storing it would
+	// replace the steward's DNA record with an empty one.
+	if steward.DNA != nil && !steward.dnaUnread {
 		s.storeDNA(ctx, req.StewardId, steward.TenantID, steward.DNA, req.Status)
 	}
 
@@ -882,7 +942,7 @@ func (s *ControllerService) syncDNALocked(ctx context.Context, dna *common.DNA) 
 		// field such as os, which fleet/config targeting relies on.
 		hasPriorGoodDNA := len(FlattenDNAFragments(steward.DNA.GetFragments())) > 0
 		if !hasPriorGoodDNA {
-			hasPriorGoodDNA = len(FlattenDNAFragments(s.lookupDurableDNA(dna.Id).GetFragments())) > 0
+			hasPriorGoodDNA = s.durableDNAProtected(dna.Id)
 		}
 		if hasPriorGoodDNA || !dnaCheck.anyRequiredFieldPresent {
 			s.logger.Warn("dna_integrity_rejected",
@@ -900,6 +960,7 @@ func (s *ControllerService) syncDNALocked(ctx context.Context, dna *common.DNA) 
 
 	// Update in-memory DNA
 	steward.DNA = dna
+	steward.dnaUnread = false
 
 	// Persist full DNA snapshot to durable storage
 	s.storeDNA(ctx, dna.Id, steward.TenantID, dna, steward.Status)
@@ -925,6 +986,14 @@ func (s *ControllerService) GetStewardDNA(ctx context.Context, req *controller.S
 
 	s.logger.Debug("DNA retrieved successfully", "steward_id", logging.SanitizeLogValue(req.StewardId))
 	return steward.DNA, nil
+}
+
+// durableDNAProtected reports whether the stored DNA of stewardID must be
+// protected from a degenerate snapshot: it has fragments, or it cannot be read
+// (a read fault is never taken for a steward without DNA).
+func (s *ControllerService) durableDNAProtected(stewardID string) bool {
+	dna, unread := s.lookupDurableDNA(stewardID)
+	return unread || len(FlattenDNAFragments(dna.GetFragments())) > 0
 }
 
 // storeDNA writes a DNA snapshot to durable storage. It is safe to call
@@ -1096,8 +1165,9 @@ func (s *ControllerService) RecordHeartbeat(stewardID, version string, ts time.T
 		return false
 	}
 
-	// Fetch DNA separately so it has its own storage source (Issue #3324).
-	dna := s.lookupDurableDNA(stewardID)
+	// Fetch DNA separately so it has its own storage source (Issue #3324). A
+	// stored DNA that cannot be read marks the entry dnaUnread.
+	dna, dnaUnread := s.lookupDurableDNA(stewardID)
 
 	// A tampered record keeps its durable status in the rebuilt entry.
 	createdStatus := "active"
@@ -1126,6 +1196,7 @@ func (s *ControllerService) RecordHeartbeat(stewardID, version string, ts time.T
 		LastHeartbeat: ts,
 		Status:        createdStatus,
 		Metrics:       make(map[string]string),
+		dnaUnread:     dnaUnread,
 	}
 	s.stewards[stewardID] = created
 	warn := s.recordClockOffset(created, offset, offsetKnown, receivedAt)
@@ -1297,7 +1368,8 @@ func (s *ControllerService) RecordLauncherIdentity(stewardID string, r business.
 
 // overlay returns id with the parts present in p replacing it: the identity pair
 // when p carries a version or a hash, the change pair when p carries a state,
-// the placement group when p carries a placement state.
+// the placement group when p carries a placement state. The result is settled
+// (settledPlacement).
 func (id launcherIdentity) overlay(p launcherIdentity) launcherIdentity {
 	if p.version != "" || p.sha256 != "" {
 		id.version, id.sha256 = p.version, p.sha256
@@ -1308,7 +1380,31 @@ func (id launcherIdentity) overlay(p launcherIdentity) launcherIdentity {
 	if p.placementState != "" {
 		id.declaredVersion, id.placementState, id.placementError = p.declaredVersion, p.placementState, p.placementError
 	}
+	return id.settledPlacement()
+}
+
+// settledPlacement returns id with a placement failure for the declared
+// version V replaced by "ok" without an error when the change state is
+// committed for V and the reported running launcher is V: V runs, so a
+// failure to place V is stale (a failure reported before the change
+// committed, or kept from before a steward restart that reports no placement
+// state). A committed V that no longer runs (a reinstall with an older
+// launcher) keeps the failure.
+func (id launcherIdentity) settledPlacement() launcherIdentity {
+	if id.placementState == launcherPlacementFailed && id.declaredVersion != "" &&
+		id.changeState == launcherChangeCommitted && id.changeVersion == id.declaredVersion &&
+		id.version == id.declaredVersion {
+		id.placementState, id.placementError = launcherPlacementOK, ""
+	}
 	return id
+}
+
+// SettledLauncherReport returns r, a steward's stored launcher report, as it
+// is shown: a stale placement failure for a declared version that runs
+// committed is "ok" without an error (settledPlacement). Every read of a
+// stored record for display goes through it.
+func SettledLauncherReport(r business.LauncherReport) business.LauncherReport {
+	return launcherIdentityOf(r).settledPlacement().report()
 }
 
 // validHeartbeatIdentity returns the valid parts of a heartbeat's launcher
@@ -1350,6 +1446,10 @@ const (
 	launcherPlacementOK     = types.LauncherPlacementOK
 	launcherPlacementFailed = types.LauncherPlacementFailed
 )
+
+// launcherChangeCommitted is the change state of a launcher change whose new
+// launcher committed.
+const launcherChangeCommitted = "committed"
 
 // validLauncherPlacement validates a reported launcher placement group. An
 // empty state means "not reported" (an older steward, or one that has not yet
@@ -1414,7 +1514,7 @@ func validLauncherChange(state, changeVersion string) (string, string, bool) {
 // steward reports, otherwise "".
 func validLauncherChangeState(s string) string {
 	switch s {
-	case "pending", "committed", "rolled_back":
+	case "pending", launcherChangeCommitted, "rolled_back":
 		return s
 	}
 	return ""
@@ -1598,11 +1698,13 @@ func (s *ControllerService) EnsureSteward(stewardID, tenantID, status string) {
 	// value — the connect hook only knows the mTLS CN, never a tenant.
 	durableTenant, haveDurable := s.lookupDurableTenant(stewardID)
 	// Fetch DNA separately — it has its own storage source (Issue #3324). Runs
-	// outside s.mu so storage I/O does not serialize the whole registry.
+	// outside s.mu so storage I/O does not serialize the whole registry. A
+	// stored DNA that cannot be read marks the entry dnaUnread.
 	var durableDNA *common.DNA
+	var dnaUnread bool
 	if haveDurable {
 		tenantID = durableTenant
-		durableDNA = s.lookupDurableDNA(stewardID)
+		durableDNA, dnaUnread = s.lookupDurableDNA(stewardID)
 	}
 
 	// A tampered record keeps its status across a reconnect: the node-local entry
@@ -1614,14 +1716,7 @@ func (s *ControllerService) EnsureSteward(stewardID, tenantID, status string) {
 
 	s.mu.Lock()
 	if existing, ok := s.stewards[stewardID]; ok {
-		existing.LastHeartbeat = now
-		if tampered {
-			existing.Status = status
-		}
-		promoted := existing.Status == "" || existing.Status == "registered"
-		if promoted {
-			existing.Status = "active"
-		}
+		promoted := refreshEnsuredLocked(existing, now, tampered)
 		s.mu.Unlock()
 
 		// Persist the status promotion and last-seen to the durable fleet store so
@@ -1643,26 +1738,19 @@ func (s *ControllerService) EnsureSteward(stewardID, tenantID, status string) {
 		return
 	}
 
-	dna := durableDNA
-	if dna == nil {
-		dna = &common.DNA{Id: stewardID}
-	}
-	s.stewards[stewardID] = &StewardInfo{
-		ID:            stewardID,
-		TenantID:      tenantID,
-		DNA:           dna,
-		LastHeartbeat: now,
-		Status:        status,
-		Metrics:       make(map[string]string),
-	}
+	entry := newDurableEntry(stewardID, tenantID, status, durableDNA, dnaUnread, now)
+	s.stewards[stewardID] = entry
 	s.mu.Unlock()
 
 	// Persist the tenant mapping so lookupDurableTenant resolves correctly
 	// after a controller restart (Issue #3324). Mirrors RegisterSteward's
 	// durable write; self-heals any device_tenant gap for backward-compat
-	// devices that connected before their device_tenant row was written.
+	// devices that connected before their device_tenant row was written. The
+	// stub DNA of an unread entry is not stored over the unreadable record.
 	s.setDeviceTenant(context.Background(), stewardID, tenantID)
-	s.storeDNA(context.Background(), stewardID, tenantID, dna, status)
+	if !dnaUnread {
+		s.storeDNA(context.Background(), stewardID, tenantID, entry.DNA, status)
+	}
 
 	// Update the persistent fleet store status when this is a reconnect of a
 	// known enrolled steward (Issue #3403). Only promote from non-terminal states
@@ -1680,6 +1768,22 @@ func (s *ControllerService) EnsureSteward(stewardID, tenantID, status string) {
 		"steward_id", logging.SanitizeLogValue(stewardID),
 		"tenant_id", logging.SanitizeLogValue(tenantID),
 		"status", logging.SanitizeLogValue(status))
+}
+
+// refreshEnsuredLocked applies an authenticated connect to the steward's
+// existing registry entry: last heartbeat, the tampered status when the durable
+// record is tampered, and registered -> active promotion. It reports whether the
+// entry was promoted. The caller holds s.mu.
+func refreshEnsuredLocked(existing *StewardInfo, now time.Time, tampered bool) (promoted bool) {
+	existing.LastHeartbeat = now
+	if tampered {
+		existing.Status = string(business.StewardStatusTampered)
+	}
+	promoted = existing.Status == "" || existing.Status == "registered"
+	if promoted {
+		existing.Status = "active"
+	}
+	return promoted
 }
 
 // transitionOnConnect moves the durable fleet record to status `to`, only from
@@ -1787,18 +1891,17 @@ func (s *ControllerService) lookupDurableTenant(stewardID string) (tenantID stri
 }
 
 // lookupDurableDNA retrieves the last-known DNA snapshot from the flat store.
-// Used by EnsureSteward and RecordHeartbeat to seed a new registry entry's DNA
-// field; separate from lookupDurableTenant so DNA and tenant have independent
-// sources (Issue #3324).
-func (s *ControllerService) lookupDurableDNA(stewardID string) *common.DNA {
-	if s.dnaStorage == nil {
-		return nil
+// Used by AcceptRegistration, EnsureSteward and RecordHeartbeat to seed a new
+// registry entry's DNA field; separate from lookupDurableTenant so DNA and
+// tenant have independent sources (Issue #3324). unread is true when a stored
+// record exists but cannot be read: the DNA is then nil and the entry it seeds
+// must be marked dnaUnread, never treated as a steward without DNA.
+func (s *ControllerService) lookupDurableDNA(stewardID string) (dna *common.DNA, unread bool) {
+	record, readOK := s.readLatestDNA(context.Background(), stewardID)
+	if record == nil {
+		return nil, !readOK
 	}
-	record, err := s.dnaStorage.GetLatestByDeviceID(context.Background(), stewardID)
-	if err != nil || record == nil {
-		return nil
-	}
-	return record.DNA
+	return record.DNA, false
 }
 
 // persistDeviceTenant writes the durable (stewardID → tenantID) mapping that
@@ -1862,6 +1965,11 @@ func (s *ControllerService) RegisterStewardWithAttributes(stewardID, tenantID, t
 		}
 	}
 
+	// A steward registering again may have a stored DNA record. When it cannot
+	// be read, the entry is marked dnaUnread and the registration DNA is not
+	// stored over the record (storage I/O runs outside s.mu).
+	_, dnaUnread := s.lookupDurableDNA(stewardID)
+
 	s.mu.Lock()
 	s.stewards[stewardID] = &StewardInfo{
 		ID:            stewardID,
@@ -1870,10 +1978,13 @@ func (s *ControllerService) RegisterStewardWithAttributes(stewardID, tenantID, t
 		LastHeartbeat: time.Now(),
 		Status:        status,
 		Metrics:       make(map[string]string),
+		dnaUnread:     dnaUnread,
 	}
 	s.mu.Unlock()
 
-	s.storeDNA(context.Background(), stewardID, tenantID, dna, status)
+	if !dnaUnread {
+		s.storeDNA(context.Background(), stewardID, tenantID, dna, status)
+	}
 	s.setDeviceTenant(context.Background(), stewardID, tenantID)
 	return nil
 }
@@ -1918,9 +2029,11 @@ func (s *ControllerService) UpdateStewardStatusDurable(stewardID, tenantID, stat
 	s.mu.Lock()
 	steward, exists := s.stewards[stewardID]
 	var dna *common.DNA
+	unread := false
 	if exists {
 		steward.Status = status
 		dna = cloneDNA(steward.DNA)
+		unread = steward.dnaUnread
 	}
 	s.mu.Unlock()
 
@@ -1928,6 +2041,13 @@ func (s *ControllerService) UpdateStewardStatusDurable(stewardID, tenantID, stat
 		s.logger.Warn("UpdateStewardStatusDurable: steward not in registry, skipping DNA update",
 			"steward_id", logging.SanitizeLogValue(stewardID))
 		return fmt.Errorf("steward %s not found in registry", stewardID)
+	}
+	if unread {
+		// The in-memory DNA is a stub standing in for a stored record that could
+		// not be read; storing it would replace that record with an empty one.
+		s.logger.Warn("UpdateStewardStatusDurable: stored DNA unread since warm load; DNA record not rewritten",
+			"steward_id", logging.SanitizeLogValue(stewardID))
+		return nil
 	}
 	if dna == nil {
 		// The in-memory DNA is nil when the steward registered via the direct-approval
@@ -2164,128 +2284,239 @@ func clusterTenantInScope(ctx context.Context, ancestry TenantAncestryFunc, logg
 // stewards within that tenant's subtree. An unscoped (admin) context returns
 // the full fleet.
 func (s *ControllerService) ListFleetStewards(ctx context.Context) []*StewardInfo {
+	// Every read fault was logged where it happened; the list is built from
+	// what could be read (see Degradation above).
+	stewards, _ := s.listFleetStewards(ctx)
+	return stewards
+}
+
+// errFleetSourcesUnreadable is returned by ListFleetStewardsCheckedFor when a
+// durable fleet source, or the steward's own DNA, could not be read.
+var errFleetSourcesUnreadable = errors.New("durable fleet sources could not be read")
+
+// fleetReadFaults are the durable reads a fleet list could not make: whole
+// sources (ListDeviceTenants, ListAllDeviceIDs, ListStewards), which can leave
+// any device out or incomplete, and the devices whose DNA could not be read (a
+// failed per-device read, or a registry entry whose warm-load DNA read failed
+// and that has not synced DNA since).
+type fleetReadFaults struct {
+	sources int
+	devices map[string]struct{}
+}
+
+// unreadDevice records deviceID as a device whose DNA could not be read.
+func (f *fleetReadFaults) unreadDevice(deviceID string) {
+	if f.devices == nil {
+		f.devices = make(map[string]struct{})
+	}
+	f.devices[deviceID] = struct{}{}
+}
+
+// affect reports whether the faults can make the entry of deviceID missing
+// or incomplete.
+func (f fleetReadFaults) affect(deviceID string) bool {
+	_, unread := f.devices[deviceID]
+	return f.sources > 0 || unread
+}
+
+// ListFleetStewardsCheckedFor is ListFleetStewards for a caller that must not
+// take a steward or a DNA record it could not read for one that does not
+// exist (the cluster membership of stewardID during config resolution): when a
+// durable source could not be read, or stewardID's own DNA could not be (a
+// failed read now, or a registry entry whose DNA has been unread since warm
+// load), it returns an error and no list. A DNA read failure of another device
+// does not: stewardID's membership comes from its own DNA alone.
+func (s *ControllerService) ListFleetStewardsCheckedFor(ctx context.Context, stewardID string) ([]*StewardInfo, error) {
+	if s.stewardDNAUnread(stewardID) {
+		if _, err := s.rereadUnreadDNA(ctx, stewardID); err != nil {
+			return nil, err
+		}
+	}
+	stewards, faults := s.listFleetStewards(ctx)
+	if faults.affect(stewardID) {
+		return nil, fmt.Errorf("%w (%d sources, %d devices)", errFleetSourcesUnreadable, faults.sources, len(faults.devices))
+	}
+	return stewards, nil
+}
+
+// stewardDNAUnread reports whether stewardID's registry entry is marked
+// dnaUnread.
+func (s *ControllerService) stewardDNAUnread(stewardID string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	entry, ok := s.stewards[stewardID]
+	return ok && entry.dnaUnread
+}
+
+// rereadUnreadDNA reads again the stored DNA of stewardID, whose registry
+// entry is marked dnaUnread. When the read succeeds the entry takes the stored
+// DNA (when a record exists), the mark is cleared and the entry's DNA is
+// returned; the record may have become readable again, or the steward synced
+// its DNA through another controller node. When it fails the mark stays and
+// the read fault is returned. A DNA sync that cleared the mark meanwhile wins.
+func (s *ControllerService) rereadUnreadDNA(ctx context.Context, stewardID string) (*common.DNA, error) {
+	record, readOK := s.readLatestDNA(ctx, stewardID)
+	if !readOK {
+		return nil, fmt.Errorf("stored DNA of the steward cannot be read: %w", errFleetSourcesUnreadable)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.stewards[stewardID]
+	if !ok {
+		return nil, nil
+	}
+	if entry.dnaUnread {
+		if record != nil {
+			entry.DNA = record.DNA
+		}
+		entry.dnaUnread = false
+	}
+	return cloneDNA(entry.DNA), nil
+}
+
+// listFleetStewards builds the ListFleetStewards result and the durable reads
+// it could not make.
+func (s *ControllerService) listFleetStewards(ctx context.Context) ([]*StewardInfo, fleetReadFaults) {
 	// The caller's reach comes from ctxkeys.TenantRestriction: a root-scoped or
 	// system-internal context sees the whole fleet, a tenant caller its tenant,
 	// and a context with no usable scope nothing (Issue #4665).
 	callerTenant, unrestricted, ok := ctxkeys.TenantRestriction(ctx)
 	if !ok {
-		return nil
+		return nil, fleetReadFaults{}
 	}
 	if unrestricted {
 		callerTenant = ""
 	}
 
 	liveSnap := s.liveStewardsSnapshot()
-
-	// tenantMapReadable records whether the authoritative device_tenant mapping
-	// was actually read. It gates the dna_history tenant fallback below: that
-	// fallback is only sound as a "device predates the device_tenant migration"
-	// patch, which requires a readable mapping to establish. When the mapping
-	// cannot be read at all, a dna_history tenant is not evidence of anything —
-	// dna_history is never rewritten on a tenant move, so it names the device's
-	// old tenant forever (Issue #3494 security review).
-	tenantMap, tenantMapReadable, deviceIDs, stewardStoreRecords := s.loadFleetSources(ctx)
-
-	// Build the union of all known device IDs across every source.
-	allDevices := make(map[string]struct{})
-	for id := range tenantMap {
-		allDevices[id] = struct{}{}
-	}
-	for _, id := range deviceIDs {
-		allDevices[id] = struct{}{}
-	}
-	stewardByID := make(map[string]*business.StewardRecord, len(stewardStoreRecords))
-	for _, rec := range stewardStoreRecords {
-		allDevices[rec.ID] = struct{}{}
-		stewardByID[rec.ID] = rec
-	}
-	// Always include every live steward; they belong in the fleet even when no
-	// durable record exists yet (e.g. newly registered).
-	for id := range liveSnap {
-		allDevices[id] = struct{}{}
-	}
+	src := s.loadFleetSources(ctx)
+	allDevices := src.deviceUnion(liveSnap)
+	faults := fleetReadFaults{sources: src.faults}
 
 	result := make([]*StewardInfo, 0, len(allDevices))
-
 	for deviceID := range allDevices {
 		// Live entry wins unconditionally — augment with tags and move on.
 		if live, ok := liveSnap[deviceID]; ok {
-			if !clusterTenantInScope(ctx, s.tenantAncestry, s.logger, callerTenant, live.TenantID) {
-				continue
+			if live.dnaUnread {
+				faults.unreadDevice(deviceID)
 			}
-			entry := *live
-			entry.Tags = s.fleetTagsCopy(deviceID, entry.Tags)
-			result = append(result, &entry)
+			if clusterTenantInScope(ctx, s.tenantAncestry, s.logger, callerTenant, live.TenantID) {
+				entry := *live
+				entry.Tags = s.fleetTagsCopy(deviceID, entry.Tags)
+				result = append(result, &entry)
+			}
 			continue
 		}
-
-		// Not live: resolve from durable sources. Tenant from the dedicated
-		// device_tenant mapping is authoritative (Issue #3324).
-		var tenantID string
-		if tenantMapReadable {
-			tenantID = tenantMap[deviceID]
+		entry, readOK := s.durableFleetEntry(ctx, src, deviceID, callerTenant)
+		if !readOK {
+			faults.unreadDevice(deviceID)
 		}
-
-		dna, storedAt, status, dnaRecordTenant := s.latestDNAForFleet(ctx, deviceID)
-
-		// Merge StewardStore data: lifecycle status and tenant are authoritative
-		// sources for enrolled stewards (Issue #3403). The fleet registry is
-		// rewritten on a tenant move (StewardStore.UpdateStewardTenant), so it
-		// ranks ahead of dna_history for tenant resolution. The durable record
-		// carries the version persistHeartbeat and the launcher identity
-		// RecordLauncherIdentity wrote; a steward attached to a peer node has no
-		// live entry on this node.
-		facts := mergeStewardRecord(registryFacts{tenantID: tenantID, status: status, storedAt: storedAt}, stewardByID[deviceID])
-		tenantID, status, storedAt = facts.tenantID, facts.status, facts.storedAt
-
-		// Last resort: the tenant recorded on the DNA history record. This covers
-		// devices that predate the device_tenant migration and have no fleet
-		// registry record — but only when the device_tenant mapping was readable
-		// and simply had no entry for this device. dna_history is never rewritten
-		// on a tenant move, so treating it as a tenant source while the
-		// authoritative mapping is unavailable would publish every moved steward
-		// under the tenant it left (Issue #3494 security review).
-		tenantID = fleetTenantFallback(tenantID, dnaRecordTenant, tenantMapReadable)
-
-		if tenantID == "" {
-			s.logger.Warn("ListFleetStewards: skipping device with unresolvable tenant",
-				"device_id", logging.SanitizeLogValue(deviceID))
-			continue
+		if entry != nil {
+			result = append(result, entry)
 		}
-		if !clusterTenantInScope(ctx, s.tenantAncestry, s.logger, callerTenant, tenantID) {
-			continue
-		}
-
-		facts.tenantID, facts.status, facts.storedAt = tenantID, status, storedAt
-		entry := facts.stewardInfo(deviceID, dna)
-		entry.Tags = s.fleetTagsCopy(deviceID, entry.Tags)
-		result = append(result, entry)
 	}
-
-	return result
+	return result, faults
 }
 
-// loadFleetSources reads the durable sources ListFleetStewards unions: the
-// device_tenant mapping, the DNA history device IDs and the steward store. A
-// source that fails to read is logged and contributes nothing; tenantMapReadable
-// reports whether the device_tenant mapping was actually read.
-func (s *ControllerService) loadFleetSources(ctx context.Context) (tenantMap map[string]string, tenantMapReadable bool, deviceIDs []string, records []*business.StewardRecord) {
+// durableFleetEntry builds the fleet entry of deviceID, which has no live
+// entry on this node, from the durable sources. It returns nil for a device
+// whose tenant cannot be resolved or is outside the caller's scope, and
+// reports whether its DNA read succeeded.
+func (s *ControllerService) durableFleetEntry(ctx context.Context, src fleetSources, deviceID, callerTenant string) (*StewardInfo, bool) {
+	// Tenant from the dedicated device_tenant mapping is authoritative (Issue #3324).
+	var tenantID string
+	if src.tenantMapReadable {
+		tenantID = src.tenantMap[deviceID]
+	}
+
+	dna, storedAt, status, dnaRecordTenant, readOK := s.latestDNAForFleet(ctx, deviceID)
+
+	// Merge StewardStore data: lifecycle status and tenant are authoritative
+	// sources for enrolled stewards (Issue #3403). The fleet registry is
+	// rewritten on a tenant move (StewardStore.UpdateStewardTenant), so it
+	// ranks ahead of dna_history for tenant resolution. The durable record
+	// carries the version persistHeartbeat and the launcher identity
+	// RecordLauncherIdentity wrote; a steward attached to a peer node has no
+	// live entry on this node.
+	facts := mergeStewardRecord(registryFacts{tenantID: tenantID, status: status, storedAt: storedAt}, src.stewardByID[deviceID])
+
+	// Last resort: the tenant recorded on the DNA history record. This covers
+	// devices that predate the device_tenant migration and have no fleet
+	// registry record — but only when the device_tenant mapping was readable
+	// and simply had no entry for this device. dna_history is never rewritten
+	// on a tenant move, so treating it as a tenant source while the
+	// authoritative mapping is unavailable would publish every moved steward
+	// under the tenant it left (Issue #3494 security review).
+	facts.tenantID = fleetTenantFallback(facts.tenantID, dnaRecordTenant, src.tenantMapReadable)
+
+	if facts.tenantID == "" {
+		s.logger.Warn("ListFleetStewards: skipping device with unresolvable tenant",
+			"device_id", logging.SanitizeLogValue(deviceID))
+		return nil, readOK
+	}
+	if !clusterTenantInScope(ctx, s.tenantAncestry, s.logger, callerTenant, facts.tenantID) {
+		return nil, readOK
+	}
+
+	entry := facts.stewardInfo(deviceID, dna)
+	entry.Tags = s.fleetTagsCopy(deviceID, entry.Tags)
+	return entry, readOK
+}
+
+// fleetSources are the durable sources ListFleetStewards unions: the
+// device_tenant mapping (tenantMapReadable reports whether it was read), the
+// DNA history device IDs and the steward store records by ID, with the number
+// of source reads that failed.
+type fleetSources struct {
+	tenantMap         map[string]string
+	tenantMapReadable bool
+	deviceIDs         []string
+	stewardByID       map[string]*business.StewardRecord
+	faults            int
+}
+
+// deviceUnion returns the union of all known device IDs across every source
+// and every live steward; a live steward belongs in the fleet even when no
+// durable record exists yet (e.g. newly registered).
+func (src fleetSources) deviceUnion(liveSnap map[string]*StewardInfo) map[string]struct{} {
+	allDevices := make(map[string]struct{})
+	for id := range src.tenantMap {
+		allDevices[id] = struct{}{}
+	}
+	for _, id := range src.deviceIDs {
+		allDevices[id] = struct{}{}
+	}
+	for id := range src.stewardByID {
+		allDevices[id] = struct{}{}
+	}
+	for id := range liveSnap {
+		allDevices[id] = struct{}{}
+	}
+	return allDevices
+}
+
+// loadFleetSources reads the durable sources ListFleetStewards unions. A
+// source that fails to read is logged, counted and contributes nothing.
+func (s *ControllerService) loadFleetSources(ctx context.Context) fleetSources {
+	var src fleetSources
 	if s.dnaStorage != nil {
 		tm, tenantErr := s.dnaStorage.ListDeviceTenants(ctx)
 		if tenantErr != nil {
 			s.logger.Warn("ListFleetStewards: failed to list device tenants; durable tenant resolution limited to the fleet registry",
 				"error", logging.SanitizeLogValue(tenantErr.Error()))
+			src.faults++
 		} else {
-			tenantMap = tm
-			tenantMapReadable = true
+			src.tenantMap = tm
+			src.tenantMapReadable = true
 		}
 
 		ids, idsErr := s.dnaStorage.ListAllDeviceIDs(ctx)
 		if idsErr != nil {
 			s.logger.Warn("ListFleetStewards: failed to list device IDs",
 				"error", logging.SanitizeLogValue(idsErr.Error()))
+			src.faults++
 		} else {
-			deviceIDs = ids
+			src.deviceIDs = ids
 		}
 	}
 
@@ -2295,31 +2526,26 @@ func (s *ControllerService) loadFleetSources(ctx context.Context) (tenantMap map
 		if listErr != nil {
 			s.logger.Warn("ListFleetStewards: failed to list stewards from durable store",
 				"error", logging.SanitizeLogValue(listErr.Error()))
-		} else {
-			records = recs
+			src.faults++
+		}
+		src.stewardByID = make(map[string]*business.StewardRecord, len(recs))
+		for _, rec := range recs {
+			src.stewardByID[rec.ID] = rec
 		}
 	}
-	return tenantMap, tenantMapReadable, deviceIDs, records
+	return src
 }
 
-// latestDNAForFleet loads the newest stored DNA record for deviceID. A read
-// failure is logged and yields nil DNA so the caller reports an empty stub for
+// latestDNAForFleet loads the newest stored DNA record for deviceID. A device
+// with no record yields nil DNA with readOK true. A read failure is logged and
+// yields nil DNA with readOK false, so the caller reports an empty stub for
 // this call rather than a stale cached copy.
-func (s *ControllerService) latestDNAForFleet(ctx context.Context, deviceID string) (dna *common.DNA, storedAt time.Time, status, recordTenant string) {
-	if s.dnaStorage == nil {
-		return nil, time.Time{}, "", ""
-	}
-	record, err := s.dnaStorage.GetLatestByDeviceID(ctx, deviceID)
-	if err != nil {
-		s.logger.Warn("ListFleetStewards: failed to load DNA for device; reporting an empty DNA stub for this call",
-			"device_id", logging.SanitizeLogValue(deviceID),
-			"error", logging.SanitizeLogValue(err.Error()))
-		return nil, time.Time{}, "", ""
-	}
+func (s *ControllerService) latestDNAForFleet(ctx context.Context, deviceID string) (dna *common.DNA, storedAt time.Time, status, recordTenant string, readOK bool) {
+	record, readOK := s.readLatestDNA(ctx, deviceID)
 	if record == nil {
-		return nil, time.Time{}, "", ""
+		return nil, time.Time{}, "", "", readOK
 	}
-	return record.DNA, record.StoredAt, record.Status, record.TenantID
+	return record.DNA, record.StoredAt, record.Status, record.TenantID, true
 }
 
 // fleetTagsCopy returns a copy of the controller-side tags for deviceID, or
@@ -2362,7 +2588,7 @@ func (f registryFacts) stewardInfo(deviceID string, dna *common.DNA) *StewardInf
 		Status:        f.status,
 		Metrics:       make(map[string]string),
 	}
-	setInfoLauncherIdentity(info, f.launcher)
+	setInfoLauncherIdentity(info, f.launcher.settledPlacement())
 	return info
 }
 
@@ -2565,6 +2791,7 @@ func (s *ControllerService) DeclareCapabilities(ctx context.Context, conn *regis
 		State:                  profile.State,
 		CommandTypes:           profile.CommandTypes,
 		SigningPayloadVersions: profile.SigningPayloadVersions,
+		Features:               profile.Features,
 	})
 }
 
@@ -2606,6 +2833,7 @@ func profileFromSnapshot(snap registry.CapabilitySnapshot) types.CapabilityProfi
 		State:                  types.CapabilityDeclared,
 		CommandTypes:           snap.CommandTypes,
 		SigningPayloadVersions: snap.SigningPayloadVersions,
+		Features:               snap.Features,
 	}
 }
 
@@ -2623,6 +2851,7 @@ func profileFromRecord(rec *business.StewardCapabilityRecord) types.CapabilityPr
 			State:                  types.CapabilityDeclared,
 			CommandTypes:           append([]int32(nil), rec.CommandTypes...),
 			SigningPayloadVersions: append([]uint32(nil), rec.SigningPayloadVersions...),
+			Features:               append([]string(nil), rec.Features...),
 		}
 	}
 	return pendingProfile()

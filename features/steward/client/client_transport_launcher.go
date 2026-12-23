@@ -27,6 +27,12 @@ const launcherAuthenticatedRoute = "/api/v1/public/launchers-authenticated"
 // restart would start a new one.
 var ErrNotLauncherManaged = errors.New("launcher placement: steward is not launcher-managed")
 
+// errLauncherDeclarationChanged is returned by PlaceLauncher when the launcher
+// declaration it places was replaced or removed (a halt, a removed
+// configuration) during the download: nothing is placed and it is not a
+// placement failure.
+var errLauncherDeclarationChanged = errors.New("launcher placement: the launcher declaration changed during the download; nothing placed")
+
 // launcherReportedError is a launcher placement error whose text can carry
 // detail the steward must not report to the controller in its heartbeat: a
 // download error can carry the request URL or a response header value (a
@@ -136,12 +142,20 @@ func (c *TransportClient) PlaceLauncher(ctx context.Context, launcherVersion str
 
 // placeVerifiedLauncher hands a downloaded and verified launcher to
 // launcherupdate.Place. It checks again, right before Place, that no
-// steward-binary upgrade started during the download.
+// steward-binary upgrade started during the download and that req.Version is
+// still the declared launcher version (errLauncherDeclarationChanged); no
+// config fetch is accepted between that check and the end of Place
+// (placeIfDeclared). The caller holds launcherPlaceMu.
 func (c *TransportClient) placeVerifiedLauncher(ctx context.Context, paths launcherupdate.Paths, spawner launcherupdate.GuardSpawner, req launcherupdate.PlaceRequest) error {
 	if c.stewardBinaryUpgradeBusy() {
 		return errStewardBinaryUpgradeInProgress
 	}
-	err := launcherupdate.Place(ctx, paths, req, spawner, time.Now)
+	err := c.launcherConverge.placeIfDeclared(req.Version, downgradeReliedOn(req.Version, req.RunningVersion, req.DowngradeAuthorized), func() error {
+		return launcherupdate.Place(ctx, paths, req, spawner, time.Now)
+	})
+	if errors.Is(err, errLauncherDeclarationChanged) {
+		return err
+	}
 	if errors.Is(err, launcherupdate.ErrAlreadyCurrent) {
 		c.logger.Info("Launcher already current; nothing placed",
 			"version", logging.SanitizeLogValue(req.Version))

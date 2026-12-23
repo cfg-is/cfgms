@@ -32,7 +32,7 @@ agent session sets `CFGMS_AGENT_MODE=true`, plus `CFGMS_API_KEY_FILE`,
 | Variable | Example | Description |
 |---|---|---|
 | `CFGMS_TIER1_URL` | `https://ctrl.cfgms.lab:9080` | Base URL of the Tier 1 controller REST API. All `cfg` CLI calls use this as the server endpoint. |
-| `CFGMS_API_KEY_FILE` | `/run/cfgms/agent-cred/api.key` | Path to the scoped API key file inside the container. The key value is **never** in an env var; `docker inspect` shows only the file path. |
+| `CFGMS_API_KEY_FILE` | `/run/cfgms/agent-cred/api.key` | Path to the scoped API key file inside the container. The key value is **never** in an env var; `podman inspect` shows only the file path. |
 | `CFGMS_TENANT` | `agent-test/42` | The agent's own sub-tenant. The key is minted with the `agent.dev` role ID, a recorded label for a fixed read-only permission set, and is scoped to this tenant only. |
 | `CFGMS_AGENT_MODE` | `true` | Tells Claude Code to follow the Agent Implementation Workflow (Phase 1–4) rather than entering interactive mode. |
 | `CFGMS_ADMIN_BUNDLE` | _(empty)_ | Explicitly cleared so the container cannot use the host admin mTLS bundle even if the volume were somehow accessible. |
@@ -59,7 +59,7 @@ smoke test and the revoke in every cleanup path remain:
 
 ```
 agent-dispatch.sh smoke-test <N>   # optional, on-demand verification
-  │     docker run --rm cfg-agent:latest cfg config list \
+  │     podman run --rm cfg-agent:latest cfg config list \
   │           --tenant=agent-test/<N> --no-bundle
   │     emit  SMOKE_OK:<N>          (exit 0)
   │        or SMOKE_FAILED:<N>:<error> (exit 1)
@@ -72,7 +72,7 @@ agent-dispatch.sh cleanup-issue <N>
   │     emit   CRED_REVOKED:apikey:<key-id>
   │     emit   CRED_REVOKED:tenant:agent-test/<N>
   │
-  ├─ docker rm -f cfg-agent-<N>
+  ├─ podman rm -f cfg-agent-<N>
   │     emit  CLEANED:container:cfg-agent-<N>
   │
   └─ rm -rf <WORKTREE_BASE>/story-<N>
@@ -150,7 +150,7 @@ sets:
 | `CFGMS_ADMIN_BUNDLE` | _(empty — turns off admin-bundle auto-discovery)_ |
 | `CFGMS_TENANT` | `<path>` (only with `--tenant`) |
 
-The key value is never in a container env var; `docker inspect` shows only the
+The key value is never in a container env var; `podman inspect` shows only the
 file path. The supervisor reads `<dir>/api.key` and adds its value to the
 secret scan, so a candidate or PR text carrying it is never published.
 `po-act.sh` does not pass `--agent-cred-dir`, so FSM runs started by the
@@ -180,7 +180,7 @@ The revoke sequence:
 
 ### Security properties
 
-- Key value never appears in `docker inspect` env output.
+- Key value never appears in `podman inspect` env output.
 - Key value never enters the bind-mounted Claude credentials file.
 - Key value never appears in the image.
 - Credentials under `/run/cfgms/agent-cred/` live in RAM only (Linux `/run`

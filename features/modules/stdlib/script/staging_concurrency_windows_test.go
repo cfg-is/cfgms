@@ -31,12 +31,13 @@ func setTestDACL(t *testing.T, path, sddl string) {
 		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil))
 }
 
-// otherRunUnlistable creates another run's helper directory in base whose
-// CfgmsApi subdirectory the test process cannot list: it stays owned by
-// Administrators and its protected DACL grants SYSTEM only. Listing it answers
-// "Access is denied", as a directory another run is removing answered on CI;
-// unlike that directory it stays so, so the test does not depend on timing.
-func otherRunUnlistable(t *testing.T, base string) {
+// otherRunRestricted creates another run's helper directory in base whose
+// CfgmsApi subdirectory stays owned by Administrators with a protected DACL that
+// grants SYSTEM only. A test process without SYSTEM's access cannot list it, as
+// a directory another run is removing answered on CI; an elevated runner may
+// still list it, so the test does not depend on that answer, only on every stage
+// succeeding beside it.
+func otherRunRestricted(t *testing.T, base string) {
 	t.Helper()
 	sub := filepath.Join(base, "cfgms-api-other-run", "CfgmsApi")
 	require.NoError(t, os.MkdirAll(sub, 0o700))
@@ -46,8 +47,6 @@ func otherRunUnlistable(t *testing.T, base string) {
 		windows.OWNER_SECURITY_INFORMATION, admins, nil, nil, nil))
 	setTestDACL(t, sub, "D:P(A;OICI;FA;;;SY)")
 	t.Cleanup(func() { setTestDACL(t, sub, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)") })
-	_, err = os.ReadDir(sub)
-	require.ErrorIs(t, err, windows.ERROR_ACCESS_DENIED, "precondition: the other run's directory cannot be listed")
 }
 
 // otherRunDeletePending creates another run's directory in base with an empty
@@ -109,7 +108,7 @@ func TestWindowsStaging_OtherRunsDoNotFailStage(t *testing.T) {
 	require.NoError(t, err)
 	cleanup()
 
-	otherRunUnlistable(t, base)
+	otherRunRestricted(t, base)
 	pending := otherRunDeletePending(t, base)
 	defer func() { _ = windows.CloseHandle(pending) }()
 	held := otherRunHeldFile(t, base)

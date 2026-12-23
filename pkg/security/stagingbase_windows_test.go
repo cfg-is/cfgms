@@ -24,22 +24,18 @@ func newStagingBase(t *testing.T) string {
 	return base
 }
 
-// unlistableRunDir creates another run's directory in base with a
-// subdirectory, CfgmsApi, that the test process may not list: owned by
-// Administrators (so it can still read its owner) with a protected DACL
-// granting SYSTEM only. Listing it answers "Access is denied" as a directory
-// whose delete is pending does, but it stays that way, so the answer does not
-// depend on timing. The DACL is reset before the temporary directory is
-// removed.
-func unlistableRunDir(t *testing.T, base string) string {
+// foreignRunEntry creates another run's directory in base whose CfgmsApi
+// subdirectory is owned by BUILTIN\Users. The full walk of EnsureAdminOnlyDir
+// refuses such an entry every time, as it refused another run's directory that
+// answered "Access is denied" while it was being removed on CI; unlike that
+// directory the refusal does not depend on timing or on the privileges of the
+// runner's token (an ACL that hides a directory from the test process is not
+// reliable on an elevated runner).
+func foreignRunEntry(t *testing.T, base string) string {
 	t.Helper()
 	sub := filepath.Join(base, "cfgms-api-other-run", "CfgmsApi")
 	require.NoError(t, os.MkdirAll(sub, 0o700))
-	setOwnerAdministrators(t, sub)
-	setProtectedDACL(t, sub, "D:P(A;OICI;FA;;;SY)")
-	t.Cleanup(func() { setProtectedDACL(t, sub, adminOnlyDACLSDDL) })
-	_, err := os.ReadDir(sub)
-	require.ErrorIs(t, err, windows.ERROR_ACCESS_DENIED, "precondition: the other run's directory cannot be listed")
+	setOwnerWithRestorePrivilege(t, sub, sidUsers)
 	return sub
 }
 
@@ -61,10 +57,10 @@ func TestEnsureAdminOnlyStagingBase_CreatesAdminOnlyBase(t *testing.T) {
 func TestEnsureAdminOnlyStagingBase_DoesNotOpenOtherRunsEntries(t *testing.T) {
 	ciReportOnFailure(t)
 	base := newStagingBase(t)
-	unlistableRunDir(t, base)
+	foreignRunEntry(t, base)
 
 	err := EnsureAdminOnlyDir(base)
-	require.ErrorIs(t, err, windows.ERROR_ACCESS_DENIED, "precondition: the full walk refuses the base")
+	require.ErrorIs(t, err, ErrUntrustedDirOwner, "precondition: the full walk refuses the base")
 
 	before := securitySnapshot(t, base)
 	require.NoError(t, EnsureAdminOnlyStagingBase(base))
