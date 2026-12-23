@@ -217,6 +217,8 @@ Use the `?q=` selector parameter to narrow further (e.g. `?q=root/msp-a/all` or 
 
 <a id="steward-status"></a>**`status` and `lost`.** A steward that is `lost` in its durable record and has had no contact with the answering controller node since is `lost` in every list, detail, count and selector: this list with and without `?q=`, `GET /api/v1/stewards/{id}`, the `unreachable` count of `GET /api/v1/fleet/health` and every other route that shows a steward's fleet status. This includes the node the steward was last connected to. Two times decide it, both controller times: the time the record became `lost`, and the time this node last received a registration, connection or heartbeat from the steward. `last_seen` is not one of them; for a steward this node served it can be the send time on the steward's clock. A steward whose record another node marked `lost` does not show `lost` here while its last contact with this node is later than that and no older than 60 seconds. Just after a steward moved to this node it can show `lost` until this node next writes a heartbeat to the record: at most 30 seconds plus one heartbeat interval, and dependent on the clock skew between the controller nodes; see [Fleet Status](../architecture/controller-operating-model.md#fleet-status).
 
+**`last_seen`** is the steward's last heartbeat, in the list, in the detail and in every other route that returns it from the fleet. A controller node that has not heard from the steward for 60 seconds shows the last heartbeat in the durable record when that is later than its own; the record can be 30 seconds plus one heartbeat interval old while the steward keeps heartbeating. A change of status, such as becoming `lost`, does not move it. A steward that has never sent a heartbeat shows the time it registered, connected or stored its DNA.
+
 By default, **operator-hidden** and **quarantined** stewards are excluded from the response. Use the visibility query parameters to re-include them.
 
 **Authentication:** Required  
@@ -393,8 +395,8 @@ Return tenant-scoped counts of stewards by health classification.
 
 | Bucket | Condition |
 |--------|-----------|
-| `healthy` | `status == "active"` and heartbeat within 5 minutes |
-| `degraded` | `status == "active"` and heartbeat older than 5 minutes |
+| `healthy` | `status == "active"` and last heartbeat, on any controller node, within 5 minutes |
+| `degraded` | `status == "active"` and last heartbeat, on any controller node, older than 5 minutes |
 | `unreachable` | `status == "lost"`: lost in the durable record with no contact on this node since (see [`status` and `lost`](#steward-status)) |
 | `hidden` | `hidden == true` (excluded from healthy/degraded/unreachable buckets) |
 
@@ -556,6 +558,15 @@ Trigger an immediate fan-out of a configuration version to the stewards matched 
 A `selector` field is **required** — there is no implicit "all" default. Use the literal string `"all"` to target every steward in `tenant_id`'s fleet. The fan-out is always scoped to `tenant_id` and the tenants below it: an admin pushing a tenant-A-labelled config with `"all"` reaches only stewards in tenant A's subtree, never other tenants'.
 
 A root caller subject to the tenant-crossing boundary also needs an active crossing for the tenant of each matched steward, whatever `tenant_id` the configuration carries (see [Tenant Scope](#tenant-scope)). When one matched steward needs a crossing the caller does not have, the whole push is refused with the tenant-crossing challenge: nothing is recorded and nothing is sent to any steward.
+
+A delivery that was not made during the request can be made later: when the steward connects, or when a controller starts and resumes an interrupted push. For the push of a root caller subject to the boundary, a later delivery to a tenant below root needs a crossing that admits the caller and is active for the steward's tenant at that time. When a steward connects and its pending delivery may not be sent, `GET /api/v1/commands/{id}` shows `delivery_status` `rejected` with one of these values in `delivery_detail`, and the delivery is not sent at a later connect. Push the configuration again.
+
+| `delivery_detail` | Meaning |
+|---|---|
+| `push_crossing_not_active` | No crossing that admits the caller was active for the steward's tenant |
+| `push_origin_unknown_push_again` | The controller has no record of whether the caller was subject to the boundary. This does not depend on a crossing, and it can also end a delivery of a tenant-scoped caller's push |
+
+The later delivery of a push that is recorded as made by a tenant-scoped caller needs no crossing.
 
 **Authentication:** Required  
 **Required permission:** `config:push`
@@ -4958,7 +4969,7 @@ Returns 404 under the same conditions as `GET /api/v1/clusters/{name}`.
 |--------|---------|
 | `present-with-live-owner` | Declared resource exists in the registry with a heartbeat-live owner. |
 | `declared-but-missing` | Declared in `cluster-policies` but no registry entry (create-coverage gap). Non-owner stewards' compliant-by-delegation abstain is **not safe** here. |
-| `orphan-dead-owner` | Registry entry exists but owner's last heartbeat exceeds 60 s. |
+| `orphan-dead-owner` | Registry entry exists but the owner is `lost`, or its last heartbeat is older than 60 s (90 s when it was taken from the durable record, which is written at most every 30 s). |
 | `split-brain` | Multiple cluster members report different owner values for the same role; all claims listed in `all_owner_claims`. |
 
 **Alert severity:**

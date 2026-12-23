@@ -31,7 +31,12 @@ import (
 func setupComplianceTestServer(t *testing.T) (*Server, *egsqlite.SQLiteEntityGraphProvider) {
 	t.Helper()
 	server := setupTestServer(t)
+	return server, attachComplianceProvider(t, server)
+}
 
+// attachComplianceProvider gives server the DataProvider of setupComplianceTestServer.
+func attachComplianceProvider(t *testing.T, server *Server) *egsqlite.SQLiteEntityGraphProvider {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "eg.db")
 	egProvider, err := egsqlite.NewSQLiteEntityGraphProvider(path)
 	require.NoError(t, err, "failed to create test entity graph provider")
@@ -43,7 +48,7 @@ func setupComplianceTestServer(t *testing.T) (*Server, *egsqlite.SQLiteEntityGra
 
 	dp := reportsprovider.New(egProvider, logging.NewNoopLogger())
 	server.SetDataProvider(dp)
-	return server, egProvider
+	return egProvider
 }
 
 // storeDNAPair records one drift-diff observation for deviceID's fragment
@@ -252,6 +257,22 @@ func TestHandleGetStewardCompliance(t *testing.T) {
 		var resp ComplianceStatusResponse
 		require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
 		assert.NotEmpty(t, resp.LastChecked)
+	})
+
+	t.Run("last_checked of a steward a peer serves is its recorded heartbeat", func(t *testing.T) {
+		p := newPeerServedSteward(t, true)
+		attachComplianceProvider(t, p.server)
+		beat := p.recordHeartbeatAge(t, 6*time.Minute)
+
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/stewards/"+p.id+"/compliance", nil)
+		req.Header.Set("X-API-Key", NewEphemeralTestKey(t, p.server, []string{"steward:read-compliance"}, "msp-a", 5*time.Minute))
+		rec := httptest.NewRecorder()
+		p.server.router.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var resp ComplianceStatusResponse
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
+		assert.Equal(t, beat.UTC().Format(time.RFC3339), resp.LastChecked)
 	})
 }
 

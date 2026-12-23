@@ -602,14 +602,54 @@ func exportTriggers(ctx context.Context, mgr *interfaces.StorageManager) ([]migr
 		func(t *business.TriggerRecord) string { return t.ID })
 }
 
-// exportPushes exports pending and in-progress push records.
-// The PushStore interface does not expose a list-all method; only
-// GetPendingPushes (pending + in_progress) is available for enumeration.
+// exportPushes exports the pending and in-progress push records, and the finished
+// ones that a pending delivery row still names: that row is sent later only when its
+// push record shows who made the push. The PushStore interface does not expose a
+// list-all method, so other finished pushes are not migrated.
 func exportPushes(ctx context.Context, mgr *interfaces.StorageManager) ([]migrate.Record, error) {
 	store := mgr.GetPushStore()
 	return exportStore(ctx, store, kindPush, "", "get pending pushes",
-		func() ([]*business.PushRecord, error) { return store.GetPendingPushes(ctx) },
+		func() ([]*business.PushRecord, error) {
+			pushes, err := store.GetPendingPushes(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return appendPushesOwedDelivery(ctx, mgr.GetCommandStore(), store, pushes)
+		},
 		func(p *business.PushRecord) string { return p.ID })
+}
+
+// appendPushesOwedDelivery adds to pushes the record of every push that a pending
+// delivery row names and pushes does not hold. A row whose push record is gone adds
+// nothing.
+func appendPushesOwedDelivery(ctx context.Context, commands business.CommandStore, store business.PushStore, pushes []*business.PushRecord) ([]*business.PushRecord, error) {
+	if commands == nil {
+		return pushes, nil
+	}
+	rows, err := commands.ListCommandRecords(ctx, &business.CommandFilter{})
+	if err != nil {
+		return nil, fmt.Errorf("list commands: %w", err)
+	}
+	seen := make(map[string]bool, len(pushes))
+	for _, p := range pushes {
+		seen[p.ID] = true
+	}
+	for _, row := range rows {
+		id, _ := row.Payload["push_id"].(string)
+		if id == "" || seen[id] || row.DeliveryStatus != business.DeliveryStatusPending {
+			continue
+		}
+		seen[id] = true
+		p, err := store.GetPush(ctx, id)
+		if errors.Is(err, business.ErrPushNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("get push %s: %w", id, err)
+		}
+		pushes = append(pushes, p)
+	}
+	return pushes, nil
 }
 
 // exportIPTrust exports IP-trust entries for each of the given tenant IDs.

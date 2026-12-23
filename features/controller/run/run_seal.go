@@ -100,22 +100,23 @@ func (s *sealedRunStore) Close() error {
 	return nil
 }
 
-// CreateRun stores nothing when the command text cannot be encrypted.
+// CreateRun stores nothing when the command text cannot be encrypted, also while an
+// older node still keeps the older form in use: the queue refuses the execution then.
 func (s *sealedRunStore) CreateRun(r *RunRecord) error {
 	if r.InlineContent == "" {
 		return s.runTextStore.CreateRun(r)
 	}
 	ctx := context.Background()
+	keys, err := s.sealer.keys(ctx)
+	if err != nil {
+		return fmt.Errorf("run %s was not stored: %w", r.RunID, err)
+	}
 	allowed, err := s.SealedTextAllowed(ctx)
 	if err != nil {
 		return fmt.Errorf("run %s was not stored: %w", r.RunID, err)
 	}
 	if !allowed {
 		return s.runTextStore.CreateRun(r)
-	}
-	keys, err := s.sealer.keys(ctx)
-	if err != nil {
-		return fmt.Errorf("run %s was not stored: %w", r.RunID, err)
 	}
 	stored := *r
 	if stored.InlineContent, err = keys.sealRunText(r.RunID, r.TenantID, r.InlineContent); err != nil {

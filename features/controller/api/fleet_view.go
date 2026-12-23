@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"time"
 
 	"github.com/cfgis/cfgms/features/controller/service"
 	controlplaneTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
@@ -74,12 +75,14 @@ func (s *Server) fleetRecords(ctx context.Context, callerTenant string) (map[str
 	return out, true
 }
 
-// fleetStewardInfo is GetStewardInfo with the steward's status as the fleet knows it
-// (service.FleetStatus).
+// fleetStewardInfo is GetStewardInfo with the steward's status and last heartbeat as the
+// fleet knows them (service.FleetStatus, StewardInfo.UseRecordedHeartbeat).
 func (s *Server) fleetStewardInfo(r *http.Request, stewardID string) (*service.StewardInfo, bool) {
 	info, ok := s.controllerService.GetStewardInfo(stewardID)
 	if ok {
-		info.Status = service.FleetStatus(info.Status, info.LastContact, s.durableStewardRecord(r.Context(), stewardID))
+		rec := s.durableStewardRecord(r.Context(), stewardID)
+		info.Status = service.FleetStatus(info.Status, info.LastContact, rec)
+		info.UseRecordedHeartbeat(rec)
 	}
 	return info, ok
 }
@@ -106,6 +109,16 @@ func (s *Server) durableStewardRecord(ctx context.Context, stewardID string) *bu
 	return rec
 }
 
+// recordLastSeen is the last_seen of a steward known from its durable record alone: its
+// last heartbeat, or its registration when it has sent none. The record's LastSeen is not
+// used: a change of status sets it, so it would show the loss of a lost steward.
+func recordLastSeen(rec *business.StewardRecord) time.Time {
+	if rec.LastHeartbeatAt.IsZero() {
+		return rec.RegisteredAt
+	}
+	return rec.LastHeartbeatAt
+}
+
 // writeStewardFromDurableRecord answers GET /stewards/{id} for a steward that
 // exists in the shared backend but is not attached to this node.
 //
@@ -130,7 +143,7 @@ func (s *Server) writeStewardFromDurableRecord(w http.ResponseWriter, r *http.Re
 		TenantID:        rec.TenantID,
 		Version:         rec.Version,
 		Status:          string(rec.Status),
-		LastSeen:        rec.LastSeen,
+		LastSeen:        recordLastSeen(rec),
 		Hidden:          rec.Hidden,
 		ConnectionState: "disconnected",
 		ActiveSessions:  0,
