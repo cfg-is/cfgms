@@ -559,6 +559,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
+- **Breaking:** the external public API certificate source is removed (Issue #7294). Stewards and
+  `cfg` trust only the controller CA, so they could not use a listener with a certificate from
+  another CA. The controller now refuses to start when `certificate.public_api.source` or
+  `CFGMS_CERT_PUBLIC_API_SOURCE` is anything but `internal`; a mistyped value used to mean
+  `internal` without a word. `certificate.public_api.cert_path` and `key_path`,
+  `CFGMS_CERT_PUBLIC_API_CERT_PATH` and `CFGMS_CERT_PUBLIC_API_KEY_PATH` are gone, and so are
+  `certificate.public_api.common_name` and `dns_names`, which nothing read. Upgrading: set
+  `source: internal` or remove it, and set the names of the API certificate under
+  `certificate.server`.
+
 - **Breaking:** the four per-steward script read routes are removed (Epic #7265):
   `GET /api/v1/stewards/{id}/scripts/executions`,
   `GET /api/v1/stewards/{id}/scripts/executions/{execution_id}`,
