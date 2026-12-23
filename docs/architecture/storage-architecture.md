@@ -378,17 +378,54 @@ queue that every controller node of a cluster dispatches from: pending script
 runs, inline commands and steward actions, one entry per device. The store
 selects and transitions entries on their columns (`execution_id`, `device_id`,
 `param_hash`, `state`, `queued_at`, `expires_at`, `dispatched_at`,
-`completed_at`) and must not interpret `payload`, which one adapter,
-`run.NewSharedQueueStore`, encodes and decodes (see
-[Execution Queue Stored Formats](controller-operating-model.md#execution-queue-stored-formats)).
+`completed_at`).
+
+**What the store holds.** One adapter, `run.NewSharedQueueStore`
+(`features/controller/run`), encrypts `payload` with a key held in the secrets
+provider and replaces the de-duplication value by a keyed hash before the store
+sees either (see
+[Execution Queue Entries at Rest](controller-operating-model.md#execution-queue-entries-at-rest)).
+No column or index of an encrypted entry holds a parameter value. A store must not
+interpret `payload`; it may only test for the field
+`business.SealedExecutionQueueField`, which marks an encrypted one.
 
 **Implementation**: `pkg/storage/providers/database`, table
 `cfgms_execution_queue`. A queued entry is unique per device and `param_hash`
 (a partial unique index). One execution has a different `param_hash` in each
 stored format, so `Enqueue` also compares `AlternateParamHash`, the value of the
-other format, which it never stores. Inserts for one device run one at a time under
-a transaction-scoped advisory lock, so when two nodes that write different formats
-enqueue the same execution, one of them is refused.
+other format, which it never stores. Inserts for one device, and the
+conversion of its older entries, run one at a time under a transaction-scoped
+advisory lock, so when two nodes that write different formats enqueue the same
+execution, one of them is refused.
+
+**Upgrade from the older format.** A store that a node of an earlier version may share
+also implements `business.ExecutionQueueUpgradeStore`:
+
+- `SealedEntriesAllowed` tells the adapter whether it may write encrypted entries. The
+  database store answers from the contract floor (`min_node_version` at 2 or above).
+- `AllowSealedEntries` tries the pending contract step again. The adapter calls it from
+  the maintenance cycle, so the change-over needs no restart.
+- `ListOlderFormat` pages through the entries that are not encrypted, in any state,
+  and `ReplaceOlderFormat` overwrites the payload and `param_hash` of one of them in
+  a single statement that leaves its state and times alone.
+
+A store that never held the older format does not implement the interface and is
+given encrypted entries only.
+
+## Run Store Command Text
+
+The run store keeps the command text of an inline command run in `inline_content`
+(`script_runs` in SQLite, `cfgms_script_runs` in PostgreSQL). A wrapper in
+`features/controller/run` encrypts and opens it, with a key derived from the
+execution queue's controller secret; the store sees only the column value. The
+stored texts are converted in the background after an upgrade (see
+[Command Text in the Run Store](controller-operating-model.md#command-text-in-the-run-store)).
+
+Both stores implement `business.ScriptRunTextUpgradeStore`: `SealedTextAllowed` tells
+the wrapper whether it may write encrypted texts, `AllowSealedText` tries to make that
+so from the background conversion, `ListUnsealedText` pages through the other texts, and `ReplaceText` overwrites one that has not changed since it was read.
+SQLite has one controller and always allows them; the database store answers from the
+contract floor, as for the queue.
 
 ## Cluster Mode Provider Compatibility
 
@@ -437,9 +474,9 @@ matching numbers in the single-row table `cfgms_schema_version`:
 | `min_node_version` | `cfgms_schema_version` | The floor: the lowest node `SchemaVersion` that may still use the database. Only a contract step raises it. |
 
 `SchemaVersion` also rises, without a table change, when a build becomes able to read
-a new stored format, so that a later build can tell when every node reads it. Version
-2 marks the builds that read sealed execution queue entries and encrypted command texts
-in the script run store (Issue #7273).
+or write a new stored format, so that a build can tell when every node reads it.
+Version 2 reads encrypted execution queue entries and encrypted command texts in the
+script run store, and version 3 writes both (Issue #7273).
 
 Each node also reports its own `SchemaVersion` and `MinToleratedSchemaVersion` in the
 shared node registry (`cfgms_node_registry.schema_required` and
@@ -555,8 +592,11 @@ that a build under a lock with a blocked waiter runs into the time limit.
 A `ContractStep` carries `Version`, `UnusedSince` (the contract marker), a description
 and the statements. It is valid only when `1 <= UnusedSince < Version <= SchemaVersion`.
 `ApplyContractSteps` runs after the gate, in ascending `Version` order, each step in its
-own transaction under a 5 second `lock_timeout`. The production list `contractSteps` is
-empty today.
+own transaction under a 5 second `lock_timeout`. A step without statements only raises
+the floor: it guards a stored format rather than a table shape. The production list
+`contractSteps` holds one such step, version 3 with `UnusedSince` 2, which must apply
+before any node writes encrypted execution queue entries or, in the shared run store,
+encrypted command texts.
 
 The floor is the marker. A step is applied only when no live node has a schema version
 below `UnusedSince`. A node exactly at `UnusedSince` does not block, so N-1 beside N
@@ -575,7 +615,8 @@ A blocked step changes nothing, logs a warning and lets the node start. Nothing 
 it on a timer. It is retried on a later node start, once the older nodes' registry rows
 have gone stale; the restarting node's own pre-restart row also blocks it for up to the
 staleness window. A contract therefore ships a release after the expansion it follows.
-Any other step failure (a statement error, a lock timeout) rolls the step back and
+The execution queue store and the script run store are the exception: while one waits
+for its floor it tries the steps again itself (`allowSealedFormats`). Any other step failure (a statement error, a lock timeout) rolls the step back and
 refuses the pool.
 
 ### Markers

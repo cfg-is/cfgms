@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/hex"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -15,12 +16,50 @@ import (
 
 	"github.com/cfgis/cfgms/features/controller/api"
 	"github.com/cfgis/cfgms/features/controller/config"
+	"github.com/cfgis/cfgms/features/controller/fleet"
 	controllerrun "github.com/cfgis/cfgms/features/controller/run"
+	scriptmodule "github.com/cfgis/cfgms/features/modules/stdlib/script"
 	"github.com/cfgis/cfgms/pkg/logging"
 	secretsif "github.com/cfgis/cfgms/pkg/secrets/interfaces"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
+
+// The run manager of a single-node controller encrypts the command text of a run
+// with a key from the secret store the server passes it, and reads it back.
+func TestInitializeRunManager_SingleNodeEncryptsTheCommandText(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "business.db")
+	cfg := &config.Config{Storage: &config.StorageConfig{
+		Provider: "flatfile", SQLitePath: path, FlatfileRoot: filepath.Join(dir, "flatfile"),
+	}}
+	// How New builds the secret store it hands to the run manager.
+	secrets, err := api.NewSecretStore(cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = secrets.Close() })
+	manager := initializeRunManager(ctx, cfg, nil, nil, secrets, logging.NewNoopLogger())
+	require.NotNil(t, manager)
+	t.Cleanup(func() { _ = manager.Close() })
+	queue := scriptmodule.NewExecutionQueue(scriptmodule.NewExecutionMonitor(), 0, scriptmodule.NewInMemoryQueueStore(), nil, 0)
+	t.Cleanup(queue.Stop)
+
+	const text = "echo run-store-wiring-value"
+	runID, err := controllerrun.SynthesizeCommandRunForDevices(ctx, manager, queue,
+		[]fleet.StewardResult{{ID: "device-a", TenantID: "tenant-x"}}, "tenant-x", "admin", fleet.Filter{},
+		text, scriptmodule.ShellBash, nil, nil, nil, nil, "", time.Time{}, 0)
+	require.NoError(t, err)
+
+	got, err := manager.GetRun(ctx, runID)
+	require.NoError(t, err)
+	assert.Equal(t, text, got.InlineContent)
+	stored, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Contains(t, string(stored), runID)
+	assert.NotContains(t, string(stored), "run-store-wiring-value")
+	_, err = secrets.GetSecret(ctx, "system/execution-queue/sealing-key")
+	require.NoError(t, err)
+}
 
 // goldenRunText is the stored form of "echo golden" that
 // TestSealedRunStore_StoredFormIsFixed in features/controller/run opens.
