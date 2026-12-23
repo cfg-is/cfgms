@@ -15,6 +15,7 @@ import (
 	"time"
 
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
+	"github.com/cfgis/cfgms/pkg/storage/sqlitefile"
 )
 
 // SQLiteAuditStore implements business.AuditStore using SQLite.
@@ -206,57 +207,28 @@ func (s *SQLiteAuditStore) AppendChainedEntry(ctx context.Context, tenantID stri
 
 // appendChainedEntryOnce performs one BEGIN IMMEDIATE attempt of AppendChainedEntry.
 func (s *SQLiteAuditStore) appendChainedEntryOnce(ctx context.Context, tenantID string, entry *business.AuditEntry, chainChecksum func(entry *business.AuditEntry) string) error {
-	conn, err := s.db.Conn(ctx)
-	if err != nil {
-		return fmt.Errorf("failed to acquire connection: %w", err)
-	}
-	defer func() { _ = conn.Close() }()
-
-	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
-		return fmt.Errorf("failed to begin immediate transaction: %w", err)
-	}
-	committed := false
-	defer func() {
-		if committed {
-			return
-		}
-		// Roll back on a context detached from the caller's: if ctx is already
-		// cancelled the ROLLBACK would be refused, and the connection would go
-		// back to the pool still holding an open write transaction.
-		rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		_, _ = conn.ExecContext(rollbackCtx, `ROLLBACK`)
-	}()
-
-	var headSeq uint64
-	var headChecksum string
-	row := conn.QueryRowContext(ctx, `
+	return sqlitefile.InImmediateTx(ctx, s.db, func(conn *sql.Conn) error {
+		var headSeq uint64
+		var headChecksum string
+		row := conn.QueryRowContext(ctx, `
 		SELECT sequence_number, checksum FROM audit_entries
 		WHERE tenant_id = ?
 		ORDER BY sequence_number DESC
 		LIMIT 1`, tenantID)
-	switch err := row.Scan(&headSeq, &headChecksum); err {
-	case nil:
-		// head found
-	case sql.ErrNoRows:
-		headSeq, headChecksum = 0, ""
-	default:
-		return fmt.Errorf("failed to read chain head: %w", err)
-	}
+		switch err := row.Scan(&headSeq, &headChecksum); err {
+		case nil:
+			// head found
+		case sql.ErrNoRows:
+			headSeq, headChecksum = 0, ""
+		default:
+			return fmt.Errorf("failed to read chain head: %w", err)
+		}
 
-	entry.SequenceNumber = headSeq + 1
-	entry.PreviousChecksum = headChecksum
-	entry.Checksum = chainChecksum(entry)
-
-	if err := s.storeAuditEntryExec(ctx, conn, entry); err != nil {
-		return err
-	}
-
-	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
-		return fmt.Errorf("failed to commit chained audit entry: %w", err)
-	}
-	committed = true
-	return nil
+		entry.SequenceNumber = headSeq + 1
+		entry.PreviousChecksum = headChecksum
+		entry.Checksum = chainChecksum(entry)
+		return s.storeAuditEntryExec(ctx, conn, entry)
+	})
 }
 
 // ListAuditEntries returns audit entries matching the filter.

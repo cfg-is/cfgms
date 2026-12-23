@@ -174,6 +174,10 @@ type FireDroppedTenant struct {
 type FireRefusal struct {
 	Reason string
 	Stop   bool // Stop: the trigger must be stopped, not only this run
+	// Publication says why the version the start runs does not verify, and which called
+	// workflows to publish first, for a version_not_verified or calls_other_workflows
+	// refusal; nil when the reason is about something else or the check could not say.
+	Publication *workflow.PublicationState
 	// Caller marks a refusal of the run-now caller, not of the trigger
 	// (FireReasonRunNowNotPermitted): it is audited, not stored on the trigger, never
 	// stops it, and Fire returns it as a forbidden SetupError.
@@ -208,6 +212,10 @@ type FireRecord struct {
 	// RunsOmitted is how many runs of a wide fan-out a history entry (Trigger.RecentFires)
 	// does not list; always 0 on LastFire.
 	RunsOmitted int `json:"runs_omitted,omitempty"`
+	// Publication is the refusal's FireRefusal.Publication: why the pinned version does
+	// not verify and which called workflows to publish first. The pinned version is held
+	// by the trigger's tenant, whose callers read the record.
+	Publication *workflow.PublicationState `json:"publication,omitempty"`
 }
 
 // MaxRunsPerHistoryEntry caps the runs one history entry keeps.
@@ -277,9 +285,12 @@ type RunEngine interface {
 	ExecuteWorkflow(ctx context.Context, wf workflow.Workflow, variables map[string]interface{}) (*workflow.WorkflowExecution, error)
 }
 
-// FireRefusedError is the error of a refused fire. Its text names only the reason code.
+// FireRefusedError is the error of a refused fire. Its text names only the reason code;
+// Publication is the refusal's FireRefusal.Publication and Tenant the trigger's tenant.
 type FireRefusedError struct {
-	Reason string
+	Reason      string
+	Publication *workflow.PublicationState
+	Tenant      string
 }
 
 func (e *FireRefusedError) Error() string { return "trigger fire refused: " + e.Reason }
@@ -344,7 +355,7 @@ func (f *Firer) Fire(ctx context.Context, trig *Trigger, data map[string]interfa
 		refusal = &FireRefusal{Reason: FireReasonRecordUnavailable}
 	}
 	f.recordRefusal(ctx, cur, plan, refusal)
-	return nil, &FireRefusedError{Reason: refusal.Reason}
+	return nil, &FireRefusedError{Reason: refusal.Reason, Publication: refusal.Publication, Tenant: cur.TenantID}
 }
 
 // load returns a private copy of the trigger as stored now.
@@ -614,7 +625,7 @@ func (f *Firer) refuseCaller(ctx context.Context, trig *Trigger, refusal *FireRe
 // trigger.
 func (f *Firer) recordRefusal(ctx context.Context, trig *Trigger, plan *FirePlan, refusal *FireRefusal) {
 	now := time.Now().UTC()
-	rec := FireRecord{At: now, Outcome: FireOutcomeRefused, Reason: refusal.Reason}
+	rec := FireRecord{At: now, Outcome: FireOutcomeRefused, Reason: refusal.Reason, Publication: refusal.Publication}
 	if plan != nil {
 		rec.Dropped = plan.Dropped
 	}

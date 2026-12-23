@@ -140,7 +140,8 @@ record of the highest applied version (`version`) is never lowered, and N-1 tole
 
 The contract covers rollback by one schema version only. After an upgrade that skipped
 schema version 2, the database floor rises to 2 soon after the last older node is gone,
-and a binary at schema version 1 is refused from then on. If a rolled-back node is refused with
+and a binary at schema version 1 is refused from then on. After one that skipped schema
+version 4, the floor rises to 4 in the same way, and a binary below it is refused. If a rolled-back node is refused with
 the second error above, the database floor is above that binary's schema version; restore
 the backup taken before the upgrade together with the matching binary.
 
@@ -155,7 +156,7 @@ no live node still needs the old shape. It is blocked while either of these is t
 
 A blocked step is not a failure. The node logs `database contract step not applied yet;
 it applies on a later node start once older nodes are gone`, names the blocking nodes,
-and starts normally. Apart from the step at schema version 3 (below), nothing retries a
+and starts normally. Apart from the steps at schema versions 3 and 5 (below), nothing retries a
 step on a timer: it is applied on a later node start, after the older nodes' registry rows have gone stale. The restarting node's own
 row from before the restart also blocks the step for up to the 90 second staleness
 window. A contract step therefore takes effect one rollout after the expansion it
@@ -169,6 +170,14 @@ window. The stores try it again every 5 minutes. Until it applies, the log has
 `Execution queue: a controller that cannot read encrypted entries is still running` and
 `Run store: a controller that cannot read encrypted command texts is still running` (see
 [Execution Queue Entries at Rest](../architecture/controller-operating-model.md#execution-queue-entries-at-rest)).
+
+The step at schema version 5 needs no restart either. It guards the encrypted format of
+trigger configurations. It is blocked when the rollout skipped schema version 4, until
+the older nodes are gone for longer than the staleness window. The trigger store tries it
+again every 5 minutes. Until it applies, the log has once per start
+`Trigger store: a controller that cannot read encrypted trigger configurations is still running`
+(see
+[Trigger Configuration at Rest](../architecture/controller-operating-model.md#trigger-configuration-at-rest)).
 
 ### Trigger revocations during the rollout
 
@@ -197,6 +206,21 @@ checkpoint holds no workflow bindings) resumes with its calls not bound: its cal
 the gate resolve at the latest version of each called workflow, checked as in a person's
 run of an unpublished version, and a called version that carries a publication runs as
 that published version. See [Publishing a workflow version](../administration/workflows.md#cfg-workflow-publish).
+
+To find every calling version to publish again before a run or a trigger fails, run
+`cfg workflow list` (or open the web workflow list) in each tenant: the NOTE column shows,
+for each listed version whose publication does not verify now, what to publish and the
+reason code (for example `publish again after: report-a (calls_not_bound)`).
+`cfg workflow trigger list` and the web trigger panel show the same in ATTENTION for each
+enabled trigger whose pinned version is affected. The workflow list shows only the latest
+version of each name, and the trigger list only the pins of enabled triggers: an older
+version, or the pin of an inactive trigger, is not shown there, and no cfg command lists a
+workflow's versions; such a version is found when a run or an enabled trigger of it is
+refused, which says the same. Publish bottom up: first each called
+workflow the note names (a called workflow that itself calls workflows and was published
+before the upgrade has a note of its own), then the calling version. Publishing a version
+again does not change its content hash, so a trigger pinned to it keeps its pin. A refused
+run says the same: see [Why a published version is refused](../administration/workflows.md#why-a-published-version-is-refused).
 
 ### Which controls are automatic
 

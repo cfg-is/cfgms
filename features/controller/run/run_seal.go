@@ -10,7 +10,6 @@ import (
 	"io"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/cfgis/cfgms/pkg/logging"
 	secretsif "github.com/cfgis/cfgms/pkg/secrets/interfaces"
@@ -41,9 +40,15 @@ func (k *queueKeys) sealRunText(runID, tenantID, text string) (string, error) {
 
 // NewSealedRunStoreSQL returns store with the command text of its runs encrypted.
 // secrets holds the controller secret the key is derived from; without it an
-// inline command run is not stored. Closing it closes store.
-func NewSealedRunStoreSQL(store *RunStoreSQL, secrets secretsif.SecretStore, logger logging.Logger) RunStore {
-	return newSealedRunStore(store, secrets, logger, defaultRunTextPace)
+// inline command run is not stored. The store also compacts its database file when that is
+// due; onCompaction, which may be nil, gets the start and the end of each compaction, on
+// the goroutine that compacts. Closing the store closes the one it wraps.
+func NewSealedRunStoreSQL(store *RunStoreSQL, secrets secretsif.SecretStore, logger logging.Logger, onCompaction func(CompactionEvent)) RunStore {
+	store.compactor.logger = loggerOrNoop(logger)
+	if onCompaction != nil {
+		store.compactor.observe = onCompaction
+	}
+	return newSealedRunStore(store, secrets, logger, defaultConversionPace)
 }
 
 // runTextStore is a RunStore that lets sealedRunStore encrypt the command texts
@@ -64,36 +69,22 @@ type sealedRunStore struct {
 	sealer   queueSealer
 	logger   logging.Logger
 	reported sync.Map // run IDs already logged as unopenable
-	pace     runTextPace
-	cancel   context.CancelFunc
-	done     chan struct{}
+	// conversion encrypts the texts already stored, in the background until Close.
+	conversion *conversionLoop
 }
-
-// runTextPace is how long the background conversion waits after a pass that left
-// nothing to encrypt, and after one that did not finish.
-type runTextPace struct {
-	rest, retry time.Duration
-}
-
-var defaultRunTextPace = runTextPace{rest: time.Hour, retry: 5 * time.Minute}
 
 // newSealedRunStore wraps store and starts encrypting the texts already in it in
 // the background until Close.
-func newSealedRunStore(store runTextStore, secrets secretsif.SecretStore, logger logging.Logger, pace runTextPace) *sealedRunStore {
+func newSealedRunStore(store runTextStore, secrets secretsif.SecretStore, logger logging.Logger, pace conversionPace) *sealedRunStore {
 	logger = loggerOrNoop(logger)
-	ctx, cancel := context.WithCancel(context.Background())
-	s := &sealedRunStore{
-		runTextStore: store, sealer: queueSealer{secrets: secrets, logger: logger}, logger: logger,
-		pace: pace, cancel: cancel, done: make(chan struct{}),
-	}
-	go s.convertUntil(ctx)
+	s := &sealedRunStore{runTextStore: store, sealer: queueSealer{secrets: secrets, logger: logger}, logger: logger}
+	s.conversion = startConversion(pace, s.convertTexts, s.erase, s.reportPass)
 	return s
 }
 
 // Close stops the conversion and closes the wrapped store.
 func (s *sealedRunStore) Close() error {
-	s.cancel()
-	<-s.done
+	s.conversion.stop()
 	if closer, ok := s.runTextStore.(io.Closer); ok {
 		return closer.Close()
 	}
@@ -190,45 +181,27 @@ func (s *sealedRunStore) unsealText(r *RunRecord) (string, error) {
 	return string(text), err
 }
 
-func (s *sealedRunStore) convertUntil(ctx context.Context) {
-	defer close(s.done)
-	for {
-		wait := s.pace.rest
-		err := s.convertTexts(ctx)
-		if err != nil {
-			wait = s.pace.retry
-		}
-		switch {
-		case err == nil || ctx.Err() != nil:
-		case errors.Is(err, errSealedTextNotAllowed):
-			s.logger.Info("Run store: a controller that cannot read encrypted command texts is still running; " +
-				"command texts are stored in the older form until it is gone")
-		case errors.As(err, new(*eraseError)):
-			s.logger.Warn("Run store: the stored command texts are encrypted, but the database file is not compacted yet",
-				"error", logging.SanitizeLogValue(err.Error()))
-		default:
-			s.logger.Warn("Run store: stored command texts are not all encrypted yet",
-				"error", logging.SanitizeLogValue(err.Error()))
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(wait):
-		}
+// reportPass logs the result of a pass of the background conversion.
+func (s *sealedRunStore) reportPass(err error) {
+	switch {
+	case err == nil:
+	case errors.Is(err, errSealedFormNotAllowed):
+		s.logger.Info("Run store: a controller that cannot read encrypted command texts is still running; " +
+			"command texts are stored in the older form until it is gone")
+	case errors.As(err, new(*eraseError)):
+		s.logger.Warn("Run store: the database file is not compacted yet",
+			"error", logging.SanitizeLogValue(err.Error()))
+	default:
+		s.logger.Warn("Run store: stored command texts are not all encrypted yet",
+			"error", logging.SanitizeLogValue(err.Error()))
 	}
 }
 
-// errSealedTextNotAllowed means the store may not hold encrypted texts yet.
-var errSealedTextNotAllowed = errors.New("encrypted command texts are not allowed yet")
-
-// eraseError means that every stored text is encrypted and only the removal of the
-// replaced bytes from the database file is left.
+// eraseError means that the removal of the replaced bytes from the database file is left.
 type eraseError struct{ cause error }
 
 func (e *eraseError) Error() string { return e.cause.Error() }
 func (e *eraseError) Unwrap() error { return e.cause }
-
-const runTextPageSize = 100
 
 // convertTexts encrypts every stored command text that is not encrypted yet. A
 // text that cannot be encrypted now does not hold back the ones behind it; the
@@ -239,40 +212,43 @@ func (s *sealedRunStore) convertTexts(ctx context.Context) error {
 		return err
 	}
 	if !allowed {
-		return errSealedTextNotAllowed
+		return errSealedFormNotAllowed
 	}
-	var failure error
-	for after, more := "", true; more; {
-		page, err := s.ListUnsealedText(ctx, after, runTextPageSize)
-		if err != nil {
-			return err
-		}
-		for _, text := range page {
-			after = text.RunID
-			if err := s.convertText(ctx, text); err != nil && failure == nil {
-				failure = fmt.Errorf("run %s: %w", text.RunID, err)
-			}
-		}
-		more = len(page) == runTextPageSize
+	failure, err := convertPages(
+		func(after string, limit int) ([]business.ScriptRunText, error) {
+			return s.ListUnsealedText(ctx, after, limit)
+		},
+		func(text business.ScriptRunText) string { return text.RunID },
+		func(text business.ScriptRunText) error { return s.convertText(ctx, text) })
+	if err != nil {
+		return err
 	}
-	switch err := s.eraseReplaced(ctx); {
-	case err == nil:
-		return failure
-	case failure != nil:
-		return errors.Join(failure, err)
-	default:
+	if failure != nil {
+		return errors.Join(failure, s.eraseReplaced(ctx))
+	}
+	return s.erase(ctx)
+}
+
+// erase removes what replaced texts left behind when that is due. Between the passes it
+// is called on its own, because a replaced trigger configuration makes it due as well.
+func (s *sealedRunStore) erase(ctx context.Context) error {
+	if err := s.eraseReplaced(ctx); err != nil {
 		return &eraseError{cause: err}
 	}
+	return nil
 }
 
 func (s *sealedRunStore) convertText(ctx context.Context, text business.ScriptRunText) error {
 	keys, err := s.sealer.keys(ctx)
 	if err != nil {
-		return err
+		return fmt.Errorf("run %s: %w", text.RunID, err)
 	}
 	sealed, err := keys.sealRunText(text.RunID, text.TenantID, text.Text)
 	if err != nil {
-		return err
+		return fmt.Errorf("run %s: %w", text.RunID, err)
 	}
-	return s.ReplaceText(ctx, text.RunID, text.Text, sealed)
+	if err := s.ReplaceText(ctx, text.RunID, text.Text, sealed); err != nil {
+		return fmt.Errorf("run %s: %w", text.RunID, err)
+	}
+	return nil
 }

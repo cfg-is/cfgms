@@ -9,12 +9,14 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
+	"github.com/cfgis/cfgms/pkg/storage/sqlitefile"
 )
 
-const currentSchemaVersion = 2
+// currentSchemaVersion is the version recordSchemaVersion writes. Version 3 records that
+// a database that an earlier version wrote was marked for compaction once.
+const currentSchemaVersion = 3
 
 // tableExists reports whether the named table is present in the SQLite catalog.
 func tableExists(ctx context.Context, db *sql.DB, name string) (bool, error) {
@@ -182,40 +184,10 @@ func backfillTenantCrossings(ctx context.Context, db *sql.DB) error {
 // connection, so the write lock is taken up front (modernc.org/sqlite does not always
 // honour busy_timeout for a lock upgrade inside a deferred transaction).
 func execImmediate(ctx context.Context, db *sql.DB, query string, args ...any) error {
-	return inImmediateTx(ctx, db, func(conn *sql.Conn) error {
+	return sqlitefile.InImmediateTx(ctx, db, func(conn *sql.Conn) error {
 		_, err := conn.ExecContext(ctx, query, args...)
 		return err
 	})
-}
-
-// inImmediateTx runs fn inside a BEGIN IMMEDIATE transaction on a dedicated connection
-// and commits when fn returns nil; otherwise it rolls back. The write lock is taken
-// before fn reads, so no other writer can commit between fn's read and its write.
-func inImmediateTx(ctx context.Context, db *sql.DB, fn func(conn *sql.Conn) error) error {
-	conn, err := db.Conn(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = conn.Close() }()
-	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
-		return err
-	}
-	committed := false
-	defer func() {
-		if !committed {
-			rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			defer cancel()
-			_, _ = conn.ExecContext(rollbackCtx, `ROLLBACK`)
-		}
-	}()
-	if err := fn(conn); err != nil {
-		return err
-	}
-	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
-		return err
-	}
-	committed = true
-	return nil
 }
 
 // backfillStewardColumns adds the four registration-refresh identity columns and
@@ -726,7 +698,7 @@ func runSchemaBackfills(ctx context.Context, db *sql.DB) error {
 
 // initializeSchema creates all tables and tracks schema version.
 // It is safe to call multiple times (all statements use IF NOT EXISTS).
-// All DDL statements are executed inside a single transaction to reduce WAL
+// All DDL statements and the version record run in a single transaction to reduce WAL
 // write cycles — particularly important on Windows where each individual
 // transaction requires a full file-lock round-trip via the WAL SHM mechanism.
 func initializeSchema(ctx context.Context, db *sql.DB) error {
@@ -1363,49 +1335,82 @@ func initializeSchema(ctx context.Context, db *sql.DB) error {
 		`CREATE INDEX IF NOT EXISTS idx_case_content_case_id ON case_content(case_id)`,
 	}
 
+	statements = append(statements, sessionProofIDsDDL, sqlitefile.EraseTableDDL)
+	statements = append(statements, sqlitefile.EraseTriggersDDL("triggers", "id", "payload", business.SealedTriggerConfigPrefix)...)
+	create := func(conn sqlConn) error { return createSchema(ctx, conn, statements) }
+
+	// A database that has the schema is only read, so it opens while another connection
+	// holds the write lock. A deferred transaction that has read cannot wait for that
+	// lock when it has something to write after all, so it starts over with the lock.
+	err := inDeferredTx(ctx, db, create)
+	if isBusyErr(err) {
+		err = retryOnBusy(ctx, func() error {
+			return sqlitefile.InImmediateTx(ctx, db, func(conn *sql.Conn) error { return create(conn) })
+		})
+	}
+	return err
+}
+
+// sqlConn is what createSchema uses of a transaction and of a connection in one.
+type sqlConn interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func inDeferredTx(ctx context.Context, db *sql.DB, fn func(conn sqlConn) error) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("schema: failed to begin initialization transaction: %w", err)
 	}
-	committed := false
-	defer func() {
-		if !committed {
-			_ = tx.Rollback()
-		}
-	}()
-
-	statements = append(statements, sessionProofIDsDDL)
-
-	for _, stmt := range statements {
-		if _, err := tx.ExecContext(ctx, stmt); err != nil {
-			return fmt.Errorf("schema statement failed: %w\nSQL: %s", err, stmt)
-		}
+	defer func() { _ = tx.Rollback() }()
+	if err := fn(tx); err != nil {
+		return err
 	}
-
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("schema: failed to commit initialization: %w", err)
 	}
-	committed = true
-
-	// Record or verify schema version (runs after DDL is committed).
-	if err := recordSchemaVersion(ctx, db); err != nil {
-		return fmt.Errorf("failed to record schema version: %w", err)
-	}
-
 	return nil
 }
 
-func recordSchemaVersion(ctx context.Context, db *sql.DB) error {
-	var count int
-	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM schema_version").Scan(&count); err != nil {
-		return fmt.Errorf("failed to count schema versions: %w", err)
+// createSchema runs the statements and records the schema version in the transaction
+// of conn, so that another opener finds either an empty database or a complete one.
+func createSchema(ctx context.Context, conn sqlConn, statements []string) error {
+	var tables int
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'`).Scan(&tables); err != nil {
+		return fmt.Errorf("schema: failed to count tables: %w", err)
 	}
-	if count > 0 {
+	for _, stmt := range statements {
+		if _, err := conn.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("schema statement failed: %w\nSQL: %s", err, stmt)
+		}
+	}
+	if err := recordSchemaVersion(ctx, conn, tables > 0); err != nil {
+		return fmt.Errorf("failed to record schema version: %w", err)
+	}
+	return nil
+}
+
+// recordSchemaVersion records currentSchemaVersion. existed says that the database had
+// tables before this build opened it. Such a database is marked for compaction, once,
+// whatever is converted in it later: values that were changed or deleted before leave
+// older bytes in the file too. The run store of the same file compacts it
+// (RunStoreSQL.eraseReplaced in features/controller/run).
+func recordSchemaVersion(ctx context.Context, conn sqlConn, existed bool) error {
+	var version int
+	err := conn.QueryRowContext(ctx, `SELECT version FROM schema_version WHERE id = 1`).Scan(&version)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("failed to read the schema version: %w", err)
+	}
+	if version >= currentSchemaVersion {
 		return nil // already recorded
 	}
-	_, err := db.ExecContext(ctx,
-		`INSERT INTO schema_version (id, version, applied_at) VALUES (1, ?, ?)`,
-		currentSchemaVersion, formatTime(nowUTC()),
-	)
+	if existed {
+		if _, err := conn.ExecContext(ctx, sqlitefile.MarkForCompaction); err != nil {
+			return fmt.Errorf("failed to mark the database for compaction: %w", err)
+		}
+	}
+	_, err = conn.ExecContext(ctx, `INSERT INTO schema_version (id, version, applied_at) VALUES (1, ?, ?)
+		ON CONFLICT (id) DO UPDATE SET version = excluded.version, applied_at = excluded.applied_at`,
+		currentSchemaVersion, formatTime(nowUTC()))
 	return err
 }

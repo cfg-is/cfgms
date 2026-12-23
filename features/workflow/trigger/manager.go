@@ -750,7 +750,7 @@ func (tm *TriggerManagerImpl) DeleteTrigger(ctx context.Context, triggerID strin
 	// Check if trigger exists
 	trigger, exists := tm.triggers[triggerID]
 	if !exists {
-		return ErrTriggerNotFound
+		return tm.absentTrigger(ctx, triggerID, tenantID)
 	}
 
 	// Ensure tenant ID matches (security check)
@@ -787,6 +787,27 @@ func (tm *TriggerManagerImpl) DeleteTrigger(ctx context.Context, triggerID strin
 		"trigger_id", logging.SanitizeLogValue(triggerID))
 
 	return nil
+}
+
+// errTriggerUnreadable means that the trigger is stored and this node cannot decode it, so
+// it is not loaded here. Another node may still fire it.
+var errTriggerUnreadable = errors.New("the stored trigger cannot be read by this node; nothing was changed")
+
+// absentTrigger returns the error for a trigger of tenantID that is not loaded:
+// errTriggerUnreadable when its record is stored and does not decode, else
+// ErrTriggerNotFound, also for a trigger of another tenant.
+func (tm *TriggerManagerImpl) absentTrigger(ctx context.Context, triggerID, tenantID string) error {
+	if tm.triggerStore == nil {
+		return ErrTriggerNotFound
+	}
+	record, err := tm.triggerStore.GetTrigger(ctx, triggerID)
+	if err != nil || record.TenantID != tenantID {
+		return ErrTriggerNotFound
+	}
+	if _, err := triggerFromRecord(record); err != nil {
+		return errTriggerUnreadable
+	}
+	return ErrTriggerNotFound
 }
 
 // GetTrigger retrieves a trigger by ID

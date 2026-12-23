@@ -10,16 +10,15 @@ import (
 	"encoding/base32"
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
+	"github.com/cfgis/cfgms/pkg/storage/sqlitefile"
 )
 
 // SQLiteRegistrationTokenStore implements business.RegistrationTokenStore using SQLite.
 type SQLiteRegistrationTokenStore struct {
-	db       *sql.DB
-	rotateMu sync.Mutex // serializes concurrent RotateToken calls per-instance
+	db *sql.DB
 }
 
 // Initialize is a no-op; schema is applied in openAndInit.
@@ -283,31 +282,38 @@ func (s *SQLiteRegistrationTokenStore) ListTokens(ctx context.Context, filter *b
 }
 
 // RotateToken atomically revokes all prior tokens for tenant+group and creates a new one in
-// a single SQLite transaction, ensuring no overlap window between old and new tokens.
-// rotateMu serializes concurrent callers to prevent SQLite snapshot-isolation conflicts.
+// a single SQLite transaction, ensuring no overlap window between old and new tokens. The
+// transaction takes the write lock before it reads, so concurrent callers run one after
+// the other.
 func (s *SQLiteRegistrationTokenStore) RotateToken(ctx context.Context, tenantID, group string) (*business.RegistrationTokenData, error) {
-	s.rotateMu.Lock()
-	defer s.rotateMu.Unlock()
-
 	newTokenStr, err := generateTokenString()
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate token: %w", err)
 	}
-
-	tx, err := s.db.BeginTx(ctx, nil)
+	newID, err := generateTokenID()
 	if err != nil {
-		return nil, fmt.Errorf("failed to begin rotation transaction: %w", err)
+		return nil, fmt.Errorf("failed to generate token ID: %w", err)
 	}
-	committed := false
-	defer func() {
-		if !committed {
-			_ = tx.Rollback()
-		}
-	}()
+	var rotated *business.RegistrationTokenData
+	err = retryOnBusy(ctx, func() error {
+		return sqlitefile.InImmediateTx(ctx, s.db, func(conn *sql.Conn) error {
+			var err error
+			rotated, err = rotateTokenOnConn(ctx, conn, tenantID, group, newTokenStr, newID)
+			return err
+		})
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to rotate the registration token: %w", err)
+	}
+	return rotated, nil
+}
 
+// rotateTokenOnConn stores the new token and revokes the others inside the caller's
+// transaction.
+func rotateTokenOnConn(ctx context.Context, conn *sql.Conn, tenantID, group, newTokenStr, newID string) (*business.RegistrationTokenData, error) {
 	// Find an existing active token to inherit controller_url.
 	var controllerURL string
-	err = tx.QueryRowContext(ctx, `
+	err := conn.QueryRowContext(ctx, `
 		SELECT controller_url FROM registration_tokens
 		WHERE tenant_id = ? AND group_name = ? AND revoked = 0
 		ORDER BY created_at DESC LIMIT 1`,
@@ -325,13 +331,8 @@ func (s *SQLiteRegistrationTokenStore) RotateToken(ctx context.Context, tenantID
 	expiresAt := now.Add(15 * time.Minute)
 	newLookupKey := business.RegistrationTokenLookupKey(newTokenStr)
 
-	newID, err := generateTokenID()
-	if err != nil {
-		return nil, fmt.Errorf("failed to generate token ID: %w", err)
-	}
-
 	// Insert the new token.
-	_, err = tx.ExecContext(ctx, `
+	_, err = conn.ExecContext(ctx, `
 		INSERT INTO registration_tokens
 			(token, id, tenant_id, controller_url, group_name, created_at, expires_at, revoked)
 		VALUES (?, ?, ?, ?, ?, ?, ?, 0)`,
@@ -342,7 +343,7 @@ func (s *SQLiteRegistrationTokenStore) RotateToken(ctx context.Context, tenantID
 	}
 
 	// Revoke all prior tokens for this tenant+group atomically.
-	_, err = tx.ExecContext(ctx, `
+	_, err = conn.ExecContext(ctx, `
 		UPDATE registration_tokens
 		SET revoked = 1, revoked_at = ?
 		WHERE tenant_id = ? AND group_name = ? AND revoked = 0 AND token != ?`,
@@ -351,11 +352,6 @@ func (s *SQLiteRegistrationTokenStore) RotateToken(ctx context.Context, tenantID
 	if err != nil {
 		return nil, fmt.Errorf("failed to revoke old tokens: %w", err)
 	}
-
-	if err := tx.Commit(); err != nil {
-		return nil, fmt.Errorf("failed to commit rotation: %w", err)
-	}
-	committed = true
 
 	return &business.RegistrationTokenData{
 		ID:            newID,

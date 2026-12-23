@@ -319,15 +319,14 @@ type RunStore interface {
 // RunStoreSQL is the SQLite-backed implementation of RunStore.
 // Call Init before any other method — it creates tables and indexes idempotently.
 type RunStoreSQL struct {
-	db                *sql.DB
-	compactMaxBytes   int64
-	tooLargeToCompact bool // eraseReplaced only
+	db        *sql.DB
+	compactor compactor // eraseReplaced only
 }
 
 // NewRunStoreSQL creates a RunStoreSQL that uses db for persistence.
 // The caller must call Init before any other method.
 func NewRunStoreSQL(db *sql.DB) *RunStoreSQL {
-	return &RunStoreSQL{db: db, compactMaxBytes: defaultCompactMaxBytes}
+	return &RunStoreSQL{db: db, compactor: newCompactor()}
 }
 
 // NewRunStoreSQLFromDSN opens a SQLite database at dsn through sqlitefile.Open and
@@ -400,14 +399,9 @@ CREATE TABLE IF NOT EXISTS execution_grants (
 );`
 	const createGrantsIndex = `
 CREATE INDEX IF NOT EXISTS idx_eg_device ON execution_grants(device_id, execution_id);`
-	// One row while the database file still has to be compacted (eraseReplaced).
-	const createTextErase = `
-CREATE TABLE IF NOT EXISTS script_run_text_erase (
-    id        INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
-    compacted INTEGER NOT NULL
-);`
-
-	for _, stmt := range []string{createRuns, createJobs, createJobsIndex, createGrants, createGrantsIndex, createTextErase} {
+	statements := append([]string{createRuns, createJobs, createJobsIndex, createGrants, createGrantsIndex, sqlitefile.EraseTableDDL},
+		sqlitefile.EraseTriggersDDL("script_runs", "run_id", "inline_content", business.SealedScriptRunTextPrefix)...)
+	for _, stmt := range statements {
 		if _, err := s.db.Exec(stmt); err != nil {
 			return fmt.Errorf("run store init: %w", err)
 		}
@@ -1941,6 +1935,15 @@ func (m *Manager) EndGrant(deviceID, executionID string) error {
 // the dispatcher could not send its command; the re-send may revive it.
 func (m *Manager) EndGrantAfterFailedSend(deviceID, executionID string) error {
 	return m.store.EndGrantAfterFailedSend(deviceID, executionID)
+}
+
+// StopConversion ends the background work of the store and waits for it: a running
+// compaction of the database file holds up every other write to it. The store stays
+// usable. It may be called more than once.
+func (m *Manager) StopConversion() {
+	if s, ok := m.store.(*sealedRunStore); ok {
+		s.conversion.stop()
+	}
 }
 
 // Close releases resources held by the Manager's store. If the store does not

@@ -9,6 +9,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, renderHook, waitFor } from '@testing-library/react'
 import { parseTriggerItem, useTriggerList } from './useWorkflows.ts'
+import { parseApiError } from './workflowErrors.ts'
 import {
   TriggerRequestError,
   addScopeAndAuthority,
@@ -115,6 +116,18 @@ describe('triggerErrorMessage', () => {
     expect(triggerErrorMessage({ status: 403, code: 'permission_missing', message: 'x', holders: [] }, 'fb')).toBe(
       triggerReasonSentence('permission_missing'),
     )
+  })
+
+  it('adds why a pinned version does not verify and what to publish first', () => {
+    const message = 'This version calls child 1.0.0, which is not published. Publish child first.'
+    const info = parseApiError(409, {
+      error: 'x',
+      code: 'version_not_verified',
+      publication: { verifies: false, reason: 'not_published', message },
+    })
+    expect(triggerErrorMessage(info, 'fb')).toBe(`${triggerReasonSentence('version_not_verified')} ${message}`)
+    const plain = parseApiError(409, { error: 'x', code: 'version_not_verified' })
+    expect(triggerErrorMessage(plain, 'fb')).toBe(triggerReasonSentence('version_not_verified'))
   })
 
   it('uses the controller text for an unknown code, then the fallback', () => {

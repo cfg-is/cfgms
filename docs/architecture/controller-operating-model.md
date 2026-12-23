@@ -427,7 +427,7 @@ ConfigKey{TenantID: "<tenant>", Namespace: "role-policies", Name: "<roleName>"}
 
 **Resolution:** `InheritanceResolver.ResolveConfiguration()` applies matching role fragments between cluster-policies and device-level config (Issue #2546). The `roleConfigAdapter` in `config_service_v2.go` lists all `role-policies` entries for the tenant, parses each selector via `features/controller/fleet/selector.Parse`, and returns the matching fragments sorted alphabetically by name. Multiple matching roles merge in that order; later names override earlier ones for the same resource. A role entry that is malformed, or whose stored selector does not parse, is skipped with a WARN. A role-provider error (the role configs, the steward's DNA or its tags cannot be read) fails the resolution: a failed read never yields a configuration without the role layer.
 
-A role applies to stewards of its own tenant only, so its selector takes no tenant path and `POST /api/v1/roles` refuses one. Git sync into `role-policies` refuses such a role file too: nothing is stored, a role already stored under that name is kept, and the refusal is logged with a WARN and audited as `git_sync_config_refused`. A stored role config whose selector carries a path applies only when the last path segment is the role's own tenant. With any other path it matches no steward: resolution skips it with a WARN and continues, and the read routes and `cfg role ls` / `cfg role show` report it as not applied, with the reason. The rule for a new selector is `service.ParseNewRoleSelector`, the rule for a stored one `service.ParseRoleSelector`. A resource that leaves the resolved configuration this way is no longer enforced; what is already on the host is not removed.
+A role applies to stewards of its own tenant only, so its selector takes no tenant path and `POST /api/v1/roles` refuses one. Git sync into `role-policies` refuses such a role file too: nothing is stored, a role already stored under that name is kept, and the refusal is logged with a WARN and audited as `git_sync_config_refused`. A stored role config whose selector carries a path applies only when the last path segment is the role's own tenant. With any other path it matches no steward: resolution skips it with a WARN and continues, and the read routes and `cfg role ls` / `cfg role show` report it as not applied, with the reason. A stored role config whose selector does not parse is treated the same way: it matches no steward, resolution skips it with a WARN, and the read routes and both commands report it as not applied, with a fixed reason that holds no part of the selector. The usual cause is a term that takes one value (`name`, `os`, `platform`, `arch` or the same `dna.<key>`) given more than once: `selector.Parse` refuses that for every caller, and no value replaces an earlier one. The rule for a new selector is `service.ParseNewRoleSelector`, the rule for a stored one `service.ParseRoleSelector`. A resource that leaves the resolved configuration this way is no longer enforced; what is already on the host is not removed.
 
 ### Directory Authority, Domain Registry and Owner Immutability (Issue #5551)
 
@@ -1634,19 +1634,44 @@ after (Issue #7273). `GET /runs/{id}` and the run list return the text as before
   its jobs and its results stay readable.
 - **Single node.** The SQLite run store writes encrypted texts. After an upgrade the
   controller converts the texts in the older form in the background, those of finished
-  runs included, and then compacts the database file (`VACUUM`) and empties the
-  write-ahead log, so the files keep no copy of a replaced text either. It looks again
-  every hour, or after 5 minutes when a pass failed. A row in `script_run_text_erase`
-  records that the compaction is due, so a restarted controller finishes it. Other
-  writes to the file wait while it is compacted, so only a file of at most 64 MiB is. A
-  transaction that reads before it writes, such as the rotation of a registration
-  token, fails in that time instead of waiting, changes nothing and can be repeated.
-  For a larger file the controller logs a warning once per start: its texts are
-  encrypted, and its free space may hold older bytes until SQLite reuses it. To compact
-  such a file, stop the controller and run
-  `sqlite3 -bail <file> "VACUUM; DELETE FROM script_run_text_erase;"`. A controller
-  of an older version that is started on the database again shows the stored envelope
-  instead of the text.
+  runs included, and looks again every hour, or after 5 minutes when a pass failed. A
+  controller of an older version that is started on the database again shows the stored
+  envelope instead of the text.
+- **Compaction (single node).** SQLite keeps replaced bytes in unused parts of the file,
+  so after a replacement the controller compacts the database file (`VACUUM`) and empties
+  the write-ahead log. No operator step is involved.
+  - *When.* A row in `script_run_text_erase` records that a compaction is due. It is
+    removed once the file is compacted and the log is empty, so a restarted controller
+    finishes the work. The run store looks at the row every 5 minutes. An existing
+    database also gets the row once, when this version first opens it. A file of at most
+    64 MiB is compacted at once. A larger one is not compacted in the first 10 minutes
+    after the controller started, and then at most once in 24 hours.
+  - *Other writes.* Reads go on. Writes to the file wait, for up to 10 minutes, and are
+    then stored. An operation with a deadline of its own ends with an error at that
+    deadline instead of waiting on. Changes of workflow triggers, and requests that read
+    the trigger list, wait behind a trigger change that waits. An API client may stop
+    waiting before that; its change can still be stored afterwards. The workflow engine
+    tries to store the last state of a run again for 15 minutes.
+  - *Time limit.* A compaction that is still copying after 4 minutes, or when the
+    controller stops, ends and changes nothing. The last step, writing the copy back,
+    cannot be interrupted: the controller stops after it. A file that cannot be copied
+    in 4 minutes is not compacted.
+  - *Disk space.* The copy is made in SQLite's directory for temporary files (on Linux
+    and macOS `SQLITE_TMPDIR`, `TMPDIR`, `/var/tmp`, `/usr/tmp` or `/tmp`, the first one
+    that is writable) and written back through the write-ahead log beside the database.
+    Each place needs the size of the database plus 10 percent, twice that when both are
+    on one volume. With less, the compaction is not started.
+  - *After a failure.* A file of at most 64 MiB is tried again after 5 minutes, a larger
+    one after 24 hours, or 10 minutes after a restart. If only the log could not be
+    emptied, that alone is repeated after 5 minutes.
+  - *Log and audit trail.* The log has the start and the end with the duration and the
+    sizes before and after, and a warning with the cause for a failure; for too little
+    space it names the free and the needed MiB. The audit trail has
+    `database_compaction_started`, `database_compaction_finished` and
+    `database_compaction_failed` in the system tenant, with `size_before_bytes`,
+    `size_after_bytes`, `duration_ms` and `reason` (`disk_space`, `time_limit`,
+    `controller_stopped` or `error`). The entry of the start is stored when the
+    compaction is over, because it waits as well.
 - **Cluster.** The shared run store follows the same rule as the queue: schema version
   2 reads encrypted texts and version 3 writes them, only while the database floor
   (`min_node_version`) is 2 or higher. Beside an older node, which would show the
@@ -1657,9 +1682,11 @@ after (Issue #7273). `GET /runs/{id}` and the run list return the text as before
 
 #### Trigger Configuration at Rest
 
-`run.NewSealedTriggerStore` (`features/controller/run`) wraps the trigger store of the
-trigger manager. It opens an encrypted trigger configuration when the trigger is read
-(Issue #7273); the API returns the trigger as any other.
+The configuration of a trigger (`config_payload`) includes the values the trigger
+passes to its runs. `run.NewSealedTriggerStore` (`features/controller/run`) wraps the
+trigger store of the trigger manager: it encrypts the configuration on every write and
+opens it when the trigger is read (Issue #7273). The API returns the trigger as any
+other.
 
 - **Form.** The whole configuration, AES-256-GCM with its own key, derived from the same
   controller secret as the queue's keys. The stored form is a JSON envelope
@@ -1667,14 +1694,34 @@ trigger manager. It opens an encrypted trigger configuration when the trigger is
   another trigger does not open. Nor does one whose record was moved to another tenant.
   The columns of the record (name, type, status, workflow name, webhook path, credential
   references) are not part of the envelope and not bound to it.
-- **Failure.** A trigger whose configuration does not open, or whose key the secrets
-  provider cannot supply, does not fire on that node and is not written by it: the node
-  treats it as a record it cannot decode. A configuration that does not open is logged
-  once until it opens again; a missing key is logged for the node, when it starts and
-  when it ends. The other triggers go on firing. A revocation of an owner's triggers
-  reports such a trigger as `unreadable` and is incomplete: repeat it once the trigger
-  can be read.
-- **Upgrade.** A PostgreSQL node reads the encrypted form from schema version 4 on.
+- **Failure.** A trigger whose encrypted configuration does not open, or whose key the
+  secrets provider cannot supply, does not fire on that node and is not written by it: the
+  node treats it as a record it cannot decode. A configuration that does not open is
+  logged once until it opens again; a missing key is logged for the node, when it starts
+  and when it ends. Deleting such a trigger is refused with an error, and a revocation of
+  an owner's triggers reports it as `unreadable` and is incomplete.
+  While the secrets provider cannot supply the key, no write of a trigger is stored, also
+  beside an older node and for a trigger still in the older form: creating, changing,
+  disabling and claiming return an error, and a revocation reports `failed`. A trigger in
+  the older form still fires then. Repeat the change once the key is available.
+- **Upgrade.** After an upgrade the controller converts the configurations in the older
+  form in the background, those of inactive and stopped triggers included. It replaces a
+  configuration only while it is still the one it read, and changes nothing else of the
+  record, `updated_at` included. It looks again every hour, or after 5 minutes when a
+  pass failed or is not allowed yet. A configuration that names another tenant than its
+  record would not open once it is encrypted: it stays as it is, and the log names the
+  trigger. The others are converted, also a damaged one, whose trigger does not fire.
+  The conversion ends before the storage manager closes.
+- **Single node.** The SQLite store writes the encrypted form at once. Replacing or
+  deleting a configuration in the older form, by the conversion or by any other write,
+  sets the row in `script_run_text_erase`, and the controller compacts the database file
+  as described for the [command text](#command-text-in-the-run-store). It sees the row
+  within 5 minutes. A replacement during the compaction makes it due again.
+- **Cluster.** Schema version 4 reads the encrypted form and version 5 writes it, only
+  while the database floor (`min_node_version`) is 4 or higher. Beside an older node a
+  version 5 node writes the older form and converts nothing; it tries the floor again
+  every 5 minutes, without an operator action or a restart. A version 4 node writes the
+  older form; a later pass encrypts what it wrote.
 
 #### Steward Actions in the Execution Queue
 

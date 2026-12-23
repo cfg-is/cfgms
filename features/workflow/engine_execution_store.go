@@ -22,6 +22,16 @@ const DefaultExecutionRetention = 1000
 // stalls a run for long.
 const executionStoreTimeout = 10 * time.Second
 
+const (
+	// terminalSaveWindow is how long the engine goes on trying to store the last snapshot
+	// of an execution, which no later one replaces. It is longer than a write can wait for
+	// the lock of a single-node controller's database (sqlitefile.LockWait).
+	terminalSaveWindow = 15 * time.Minute
+
+	// terminalSavePause is the pause between two of these tries.
+	terminalSavePause = 2 * time.Second
+)
+
 // ErrExecutionNotFound is returned when no execution with the id exists for the tenant,
 // on this node or in the durable store.
 var ErrExecutionNotFound = errors.New("execution not found")
@@ -182,9 +192,9 @@ func executionFromRecord(rec *business.WorkflowExecutionRecord) (*WorkflowExecut
 
 // persistExecution writes execution's current state through to the durable store, and
 // prunes the tenant's history when the execution is terminal. A store failure is
-// logged and otherwise ignored: persistence never fails or blocks the run. Snapshot
-// and write are serialized per execution so an older snapshot cannot land after a
-// newer one.
+// logged and never fails or blocks the run; a terminal snapshot is tried again in the
+// background (retryTerminalSave). Snapshot and write are serialized per execution so an
+// older snapshot cannot land after a newer one.
 func (e *Engine) persistExecution(execution *WorkflowExecution) {
 	if e.saveExecution(execution) {
 		e.pruneExecutions(execution)
@@ -195,35 +205,72 @@ func (e *Engine) persistExecution(execution *WorkflowExecution) {
 // reports whether it stored a terminal snapshot, so the caller can prune. It is the
 // only part of a terminal write a Done waiter depends on. Every terminal snapshot of an
 // execution passes here (a finished or failed run, a cancelled one, a run resumed after
-// an approval, a refused start), so the run-finished hook is called here, once.
+// an approval, a refused start), so the run-finished hook is called here, once, or by
+// retryTerminalSave.
 func (e *Engine) saveExecution(execution *WorkflowExecution) bool {
-	terminal := e.writeExecution(execution)
-	if terminal {
-		e.reportRunFinished(execution)
+	terminal, err := e.writeExecution(execution)
+	if err != nil && execution != nil {
+		e.logExecutionStoreFailure("save", execution.ID, err)
 	}
-	return terminal
+	switch {
+	case !terminal:
+		return false
+	case err != nil:
+		e.retryTerminalSave(execution)
+		return false
+	}
+	e.reportRunFinished(execution)
+	return true
 }
 
-// writeExecution stores the snapshot and reports whether it was a terminal one.
-func (e *Engine) writeExecution(execution *WorkflowExecution) bool {
+// retryTerminalSave stores the terminal snapshot of an execution in the background, after
+// a first try failed. Shutdown waits for it: it then tries once more and gives up. After
+// Shutdown nothing is started.
+func (e *Engine) retryTerminalSave(execution *WorkflowExecution) {
+	if !execution.terminalRetry.CompareAndSwap(false, true) {
+		return
+	}
+	if !e.startBackground() {
+		execution.terminalRetry.Store(false)
+		return
+	}
+	go func() {
+		defer e.background.Done()
+		defer execution.terminalRetry.Store(false)
+		err := errors.New("no time left")
+		end := time.Now().Add(e.terminalSaveWindow)
+		for last := false; !last && time.Now().Before(end); {
+			select {
+			case <-e.baseCtx.Done():
+				last = true
+			case <-time.After(e.terminalSavePause):
+			}
+			if _, err = e.writeExecution(execution); err == nil {
+				e.reportRunFinished(execution)
+				e.pruneExecutions(execution)
+				return
+			}
+		}
+		e.logger.Error("Workflow execution store: the last state of an execution was not stored",
+			"execution_id", logging.SanitizeLogValue(execution.ID), "error", logging.SanitizeLogValue(err.Error()))
+	}()
+}
+
+// writeExecution stores the snapshot and reports whether it is a terminal one.
+func (e *Engine) writeExecution(execution *WorkflowExecution) (terminal bool, err error) {
 	if e.executionStore == nil || execution == nil {
-		return false
+		return false, nil
 	}
 	execution.persistMu.Lock()
 	defer execution.persistMu.Unlock()
 
 	rec, err := buildExecutionRecord(execution)
 	if err != nil {
-		e.logExecutionStoreFailure("snapshot", execution.ID, err)
-		return false
+		return false, err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), executionStoreTimeout)
 	defer cancel()
-	if err := e.executionStore.Save(ctx, rec); err != nil {
-		e.logExecutionStoreFailure("save", execution.ID, err)
-		return false
-	}
-	return business.IsTerminalWorkflowExecutionStatus(rec.Status)
+	return business.IsTerminalWorkflowExecutionStatus(rec.Status), e.executionStore.Save(ctx, rec)
 }
 
 // pruneExecutions trims the tenant's retained terminal executions. Retention is

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
+	"github.com/cfgis/cfgms/pkg/storage/sqlitefile"
 )
 
 // SQLiteCommandStore implements business.CommandStore using a SQLite database.
@@ -465,16 +466,25 @@ func (s *SQLiteCommandStore) GetCommandAuditTrail(ctx context.Context, commandID
 // older than olderThan. Executing and pending records are never purged.
 // Returns the count of command records deleted.
 func (s *SQLiteCommandStore) PurgeExpiredRecords(ctx context.Context, olderThan time.Time) (int64, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	var purged int64
+	err := retryOnBusy(ctx, func() error {
+		return sqlitefile.InImmediateTx(ctx, s.db, func(conn *sql.Conn) error {
+			var err error
+			purged, err = purgeCommandsOnConn(ctx, conn, formatTime(olderThan))
+			return err
+		})
+	})
 	if err != nil {
-		return 0, fmt.Errorf("sqlite: failed to begin purge transaction: %w", err)
+		return 0, fmt.Errorf("sqlite: failed to purge commands: %w", err)
 	}
-	defer func() { _ = tx.Rollback() }()
+	return purged, nil
+}
 
-	cutoff := formatTime(olderThan)
-
+// purgeCommandsOnConn deletes the finished commands issued before cutoff, and their
+// transitions, inside the caller's transaction, which holds the write lock.
+func purgeCommandsOnConn(ctx context.Context, conn *sql.Conn, cutoff string) (int64, error) {
 	// First collect IDs to purge so we can also remove their transitions.
-	rows, err := tx.QueryContext(ctx, `
+	rows, err := conn.QueryContext(ctx, `
 		SELECT id FROM commands
 		WHERE status IN ('completed', 'failed', 'cancelled')
 		  AND issued_at < ?`, cutoff)
@@ -496,18 +506,18 @@ func (s *SQLiteCommandStore) PurgeExpiredRecords(ctx context.Context, olderThan 
 	}
 
 	if len(ids) == 0 {
-		return 0, tx.Commit()
+		return 0, nil
 	}
 
 	// Delete transitions first (no FK constraint, but keep data consistent).
 	for _, id := range ids {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM command_transitions WHERE command_id = ?`, id); err != nil {
+		if _, err := conn.ExecContext(ctx, `DELETE FROM command_transitions WHERE command_id = ?`, id); err != nil {
 			return 0, fmt.Errorf("sqlite: failed to delete transitions for %v: %w", id, err)
 		}
 	}
 
 	// Delete the command records.
-	res, err := tx.ExecContext(ctx, `
+	res, err := conn.ExecContext(ctx, `
 		DELETE FROM commands
 		WHERE status IN ('completed', 'failed', 'cancelled')
 		  AND issued_at < ?`, cutoff)
@@ -515,8 +525,7 @@ func (s *SQLiteCommandStore) PurgeExpiredRecords(ctx context.Context, olderThan 
 		return 0, fmt.Errorf("sqlite: failed to purge expired commands: %w", err)
 	}
 
-	n, _ := res.RowsAffected()
-	return n, tx.Commit()
+	return res.RowsAffected()
 }
 
 // HealthCheck verifies the store is operational.

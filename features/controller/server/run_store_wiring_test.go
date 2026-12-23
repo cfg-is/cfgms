@@ -6,8 +6,11 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/hex"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,6 +22,8 @@ import (
 	"github.com/cfgis/cfgms/features/controller/fleet"
 	controllerrun "github.com/cfgis/cfgms/features/controller/run"
 	scriptmodule "github.com/cfgis/cfgms/features/modules/stdlib/script"
+	workflowtrigger "github.com/cfgis/cfgms/features/workflow/trigger"
+	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
 	secretsif "github.com/cfgis/cfgms/pkg/secrets/interfaces"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces"
@@ -38,7 +43,7 @@ func TestInitializeRunManager_SingleNodeEncryptsTheCommandText(t *testing.T) {
 	secrets, err := api.NewSecretStore(cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = secrets.Close() })
-	manager := initializeRunManager(ctx, cfg, nil, nil, secrets, logging.NewNoopLogger())
+	manager := initializeRunManager(ctx, cfg, nil, nil, secrets, nil, logging.NewNoopLogger())
 	require.NotNil(t, manager)
 	t.Cleanup(func() { _ = manager.Close() })
 	queue := scriptmodule.NewExecutionQueue(scriptmodule.NewExecutionMonitor(), 0, scriptmodule.NewInMemoryQueueStore(), nil, 0)
@@ -126,6 +131,104 @@ func TestServer_TriggerManagerOpensAnEncryptedConfiguration(t *testing.T) {
 	assert.Equal(t, map[string]interface{}{"param_token": "golden"}, got.Variables)
 }
 
+// conversionLoops counts the running background conversions of the run and trigger
+// stores of this process.
+func conversionLoops() int {
+	stacks := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(stacks, true)
+		if n < len(stacks) {
+			return strings.Count(string(stacks[:n]), "created by github.com/cfgis/cfgms/features/controller/run.startConversion")
+		}
+		stacks = make([]byte, 2*len(stacks))
+	}
+}
+
+// A started controller stores a trigger configuration encrypted, whether its trigger
+// manager writes it or it was stored before, and stopping the controller ends the
+// background conversion.
+func TestServer_TriggerConfigurationIsStoredEncrypted(t *testing.T) {
+	const value = "trigger-store-wiring-value"
+	t.Setenv("CFGMS_SECRETS_REPO_PATH", filepath.Join(t.TempDir(), "secrets"))
+	loops := conversionLoops()
+	cfg := relayWiringConfig(t)
+	record := func(id string) *business.TriggerRecord {
+		return &business.TriggerRecord{
+			ID: id, TenantID: "tenant-x", Name: id, Type: "schedule", Status: "active", WorkflowName: "wf",
+			ConfigPayload: fmt.Appendf(nil, `{"v":2,"trigger":{"id":%q,"tenant_id":"tenant-x","name":%q,"type":"schedule",`+
+				`"status":"active","workflow_name":"wf","variables":{"param_token":%q},`+
+				`"schedule":{"cron_expression":"0 2 * * *","enabled":true}}}`, id, id, value),
+		}
+	}
+	before, err := interfaces.CreateOSSStorageManager(cfg.Storage.FlatfileRoot, cfg.Storage.SQLitePath)
+	require.NoError(t, err)
+	require.NoError(t, before.GetTriggerStore().StoreTrigger(context.Background(), record("stored-before")))
+	require.NoError(t, before.Close())
+	srv, stop := relayWiringStart(t, cfg)
+	require.Greater(t, conversionLoops(), loops)
+	ctx := context.WithValue(context.Background(), ctxkeys.TenantID, "tenant-x")
+	raw := srv.storageManager.GetTriggerStore()
+	encrypted := func(id string) bool {
+		stored, err := raw.GetTrigger(ctx, id)
+		return err == nil && strings.HasPrefix(string(stored.ConfigPayload), business.SealedTriggerConfigPrefix)
+	}
+
+	require.Eventually(t, func() bool { return encrypted("stored-before") }, 30*time.Second, 20*time.Millisecond)
+	// The first pass is over, so what follows is the write of the trigger manager.
+	require.NoError(t, raw.StoreTrigger(ctx, record("written")))
+	require.False(t, encrypted("written"))
+	require.NoError(t, srv.triggerManager.RecordTriggerFire(ctx, "written",
+		workflowtrigger.FireRecord{At: time.Now().UTC(), Outcome: workflowtrigger.FireOutcomeRefused, Reason: "test"}, nil))
+	for _, id := range []string{"stored-before", "written"} {
+		require.True(t, encrypted(id), id)
+		stored, err := raw.GetTrigger(ctx, id)
+		require.NoError(t, err)
+		assert.NotContains(t, string(stored.ConfigPayload), value, id)
+		got, err := srv.triggerManager.LoadTriggerForFire(ctx, id)
+		require.NoError(t, err)
+		assert.Equal(t, value, got.Variables["param_token"], id)
+	}
+
+	stop()
+	assert.Equal(t, loops, conversionLoops(), "no conversion outlives the controller")
+	_, err = raw.GetTrigger(ctx, "written")
+	require.Error(t, err, "the database is closed")
+}
+
+// The background conversion ends before the storage manager closes, also for a
+// controller that was never started and for one whose construction fails.
+func TestServer_TriggerConversionEndsWithoutAStart(t *testing.T) {
+	t.Setenv("CFGMS_SECRETS_REPO_PATH", filepath.Join(t.TempDir(), "secrets"))
+	loops := conversionLoops()
+	srv, err := New(relayWiringConfig(t), logging.NewNoopLogger())
+	require.NoError(t, err)
+	stopped := false
+	t.Cleanup(func() {
+		if !stopped {
+			_ = srv.Stop()
+		}
+	})
+
+	// What New registers for a later failure, here with the wiring run once more.
+	controllerrun.StopTriggerConversion(srv.triggerStore)
+	running := conversionLoops()
+	var opened openedStoreList
+	w := &apiWiring{srv: srv, apiWiringInputs: apiWiringInputs{openedStores: &opened}}
+	require.NoError(t, w.wireWorkflow())
+	require.Equal(t, running+1, conversionLoops())
+	opened.releaseAll(logging.NewNoopLogger())
+	require.Equal(t, running, conversionLoops())
+	_, err = srv.storageManager.GetTriggerStore().ListTriggers(context.Background(), business.TriggerStoreFilter{})
+	require.NoError(t, err, "the storage manager owns the trigger store")
+
+	// Stop, without a Start.
+	require.NoError(t, w.wireWorkflow())
+	require.Equal(t, running+1, conversionLoops())
+	stopped = true
+	require.NoError(t, srv.Stop())
+	assert.Equal(t, loops, conversionLoops())
+}
+
 // initializeRunManager builds a run manager that opens an encrypted command text
 // with the key from the secret store it is given, in both deployment modes.
 func TestInitializeRunManager_OpensAnEncryptedCommandText(t *testing.T) {
@@ -155,7 +258,7 @@ func TestInitializeRunManager_OpensAnEncryptedCommandText(t *testing.T) {
 	t.Run("single node", func(t *testing.T) {
 		cfg, secrets := newConfig(t)
 		createGoldenRun(t, cfg.Storage.SQLitePath)
-		requireOpens(t, initializeRunManager(ctx, cfg, nil, nil, secrets, logging.NewNoopLogger()))
+		requireOpens(t, initializeRunManager(ctx, cfg, nil, nil, secrets, nil, logging.NewNoopLogger()))
 	})
 	t.Run("cluster", func(t *testing.T) {
 		dsn := isolatedQueueDatabaseDSN(t)
@@ -167,6 +270,6 @@ func TestInitializeRunManager_OpensAnEncryptedCommandText(t *testing.T) {
 		require.NoError(t, storageManager.GetScriptRunStore().CreateRun(ctx, &business.ScriptRun{
 			RunID: "run-golden", TenantID: "tenant-x", CreatedAt: time.Now(), Status: "completed", InlineContent: goldenRunText,
 		}))
-		requireOpens(t, initializeRunManager(ctx, cfg, storageManager, nil, secrets, logging.NewNoopLogger()))
+		requireOpens(t, initializeRunManager(ctx, cfg, storageManager, nil, secrets, nil, logging.NewNoopLogger()))
 	})
 }
