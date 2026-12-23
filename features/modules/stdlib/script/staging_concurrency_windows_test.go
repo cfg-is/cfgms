@@ -31,22 +31,37 @@ func setTestDACL(t *testing.T, path, sddl string) {
 		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil))
 }
 
-// otherRunRestricted creates another run's helper directory in base whose
-// CfgmsApi subdirectory stays owned by Administrators with a protected DACL that
-// grants SYSTEM only. A test process without SYSTEM's access cannot list it, as
-// a directory another run is removing answered on CI; an elevated runner may
-// still list it, so the test does not depend on that answer, only on every stage
-// succeeding beside it.
-func otherRunRestricted(t *testing.T, base string) {
+// otherRunForeignOwned creates another run's helper directory in base whose
+// CfgmsApi subdirectory is owned by BUILTIN\Users. The full walk of
+// security.EnsureAdminOnlyDir refuses such an entry every time (as it refused
+// another run's directory that answered "Access is denied" while it was being
+// removed on CI), independent of timing and of the runner token's privileges.
+// Assigning an owner other than oneself needs SeRestorePrivilege, which an
+// elevated administrator holds but has disabled; it is enabled only for the call.
+//
+//duplication:justified pkg/security/securedir_windows_test.go -- setOwnerWithRestorePrivilege lives in another package's test files, which this package cannot import
+func otherRunForeignOwned(t *testing.T, base string) {
 	t.Helper()
-	sub := filepath.Join(base, "cfgms-api-other-run", "CfgmsApi")
+	sub := filepath.Join(base, "cfgms-api-foreign-run", "CfgmsApi")
 	require.NoError(t, os.MkdirAll(sub, 0o700))
-	admins, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	var luid windows.LUID
+	require.NoError(t, windows.LookupPrivilegeValue(nil, windows.StringToUTF16Ptr("SeRestorePrivilege"), &luid))
+	var token windows.Token
+	require.NoError(t, windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_ADJUST_PRIVILEGES|windows.TOKEN_QUERY, &token))
+	defer func() { _ = token.Close() }()
+	tp := windows.Tokenprivileges{PrivilegeCount: 1}
+	tp.Privileges[0] = windows.LUIDAndAttributes{Luid: luid, Attributes: windows.SE_PRIVILEGE_ENABLED}
+	require.NoError(t, windows.AdjustTokenPrivileges(token, false, &tp, 0, nil, nil))
+	defer func() {
+		tp.Privileges[0].Attributes = 0
+		_ = windows.AdjustTokenPrivileges(token, false, &tp, 0, nil, nil)
+	}()
+	users, err := windows.CreateWellKnownSid(windows.WinBuiltinUsersSid)
 	require.NoError(t, err)
 	require.NoError(t, windows.SetNamedSecurityInfo(sub, windows.SE_FILE_OBJECT,
-		windows.OWNER_SECURITY_INFORMATION, admins, nil, nil, nil))
-	setTestDACL(t, sub, "D:P(A;OICI;FA;;;SY)")
-	t.Cleanup(func() { setTestDACL(t, sub, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)") })
+		windows.OWNER_SECURITY_INFORMATION, users, nil, nil, nil))
+	require.ErrorIs(t, security.EnsureAdminOnlyDir(base), security.ErrUntrustedDirOwner,
+		"precondition: the full walk of the base refuses the other run's entry")
 }
 
 // otherRunDeletePending creates another run's directory in base with an empty
@@ -86,8 +101,8 @@ func otherRunHeldFile(t *testing.T, base string) windows.Handle {
 
 // TestWindowsStaging_OtherRunsDoNotFailStage proves that a script start in the
 // admin-only staging base never fails because of another run's directory in
-// the same base: one that cannot be listed (as a directory being removed
-// answers), one whose delete is pending, one whose file is held open while it
+// the same base: one the full walk of the base refuses (owned by
+// BUILTIN\Users), one whose delete is pending, one whose file is held open while it
 // is deleted, and directories created and removed concurrently without the
 // staging lock, as another process (the steward and the script module binary,
 // or another test binary) does. Every stage, of a script and of a staging
@@ -108,7 +123,7 @@ func TestWindowsStaging_OtherRunsDoNotFailStage(t *testing.T) {
 	require.NoError(t, err)
 	cleanup()
 
-	otherRunRestricted(t, base)
+	otherRunForeignOwned(t, base)
 	pending := otherRunDeletePending(t, base)
 	defer func() { _ = windows.CloseHandle(pending) }()
 	held := otherRunHeldFile(t, base)
