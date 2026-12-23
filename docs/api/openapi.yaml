@@ -1530,8 +1530,11 @@ paths:
         cancelled with result_code deduplicated, which only the controller
         assigns, and result_detail "not run: the same script run was already
         queued for this device"; nothing is queued for it and the queue keeps
-        the earlier run's entry. A run whose jobs are all cancelled ends
-        cancelled. A script job (inline command or library script) whose queue
+        the earlier run's entry. A library script job that carries a
+        person's run signature is its own queue entry and never ends
+        deduplicated: it is queued beside an identical queued run, signed or
+        unsigned, and each such entry that is delivered runs. A run whose jobs
+        are all cancelled ends cancelled. A script job (inline command or library script) whose queue
         entry expired (24 hours after it was queued, by default) ends no_result
         with "sent, no result reported" when the controller recorded sending
         its command, and otherwise expired with result_detail "expired in the

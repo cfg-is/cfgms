@@ -35,6 +35,18 @@ common form; additional terms narrow the match set.
 | `dna.<key>:value` | Stewards where DNA attribute `<key>` equals `value` exactly |
 | `all` | Every steward in the caller's authorized tenant subtree |
 
+**Terms that take one value.** `name:` (a bare token included), `os:`, `platform:`,
+`arch:` and each `dna.<key>:` take one value. A selector that gives one of them more
+than once does not parse, also when the values are equal: `name:a name:b`,
+`web-01 web-02` and `dna.role:db dna.role:web` are refused, and nothing runs. Use a
+glob, `id:a,b` or a tag to reach several stewards. `id:`, `tag:` and `dna.` terms with
+different keys can repeat.
+
+Every route and command that takes a selector refuses one that does not parse. The
+message names the repeated term, except where the route answers with a fixed text: the
+steward list with `?q=` (the web search box), an osquery query, and the set-up of a
+workflow trigger.
+
 ---
 
 ## Bare hostname vs. glob
@@ -116,6 +128,10 @@ cfg steward list acme-corp/all
 cfg steward list 'acme-corp/os:linux arch:amd64'
 ```
 
+Write no space before the separator. A path that contains a space is not a tenant path:
+its words read as bare hostnames, so `client-1 / name:web-01` gives `name` more than
+once and is refused.
+
 The caller must have authorization at or above the named tenant node.
 
 **When a path is refused.** A tenant-scoped caller gets the same answer, `403`
@@ -153,7 +169,8 @@ subtree gets `403`, whatever crossing the caller holds on the MSP the path names
 Role config selectors (`cfg role create --selector`) take no tenant path. A role
 config applies to stewards of its own tenant only, so a selector that names a
 tenant, the role's own included, is refused with 400. A global admin names the
-role's tenant with `--tenant`.
+role's tenant with `--tenant`. A stored role config whose selector does not parse
+applies to no steward; `cfg role ls` and `cfg role show` warn about it.
 
 ---
 
