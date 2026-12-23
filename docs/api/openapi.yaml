@@ -5185,7 +5185,9 @@ components:
         as an http body is not a call), sorted by name: the highest version the
         workflow's tenant held of it that was not deprecated and whose own
         publication verified when the publisher tapped, with that version's
-        canonical content hash. Signed by the passkey assertion; the begin answer
+        canonical content hash and, when that version calls workflows, the hash of
+        its own workflow bindings (bindings_hash), so the publication fixes the
+        version of every workflow at every depth. Signed by the passkey assertion; the begin answer
         carries them so the publisher sees them before the passkey prompt. At most
         64 entries: a version calling more distinct workflows is refused with 409
         WORKFLOW_REFERENCE_UNRESOLVED. Never null in the publish answers; an empty
@@ -5196,6 +5198,15 @@ components:
           name: {type: string}
           version: {type: string}
           content_hash: {type: string, description: Lowercase hex SHA-256 canonical content hash}
+          bindings_hash:
+            type: string
+            description: >-
+              Lowercase hex SHA-256 of the canonical JSON of the bound version's own
+              workflow_bindings (sorted by name). Absent when the bound version calls
+              no workflow. A start of the calling version, and a call its run reaches,
+              is refused while the hash of the bound version's own workflow_bindings
+              is not this one; a binding without it of a version that calls workflows
+              is refused too: publish the calling version again.
     WorkflowOrigin:
       type: object
       description: Who holds the workflow, present only when it is not the caller's own entry in its own tenant

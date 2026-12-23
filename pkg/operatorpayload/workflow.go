@@ -6,6 +6,7 @@ package operatorpayload
 import (
 	"bytes"
 	"cmp"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -68,13 +69,48 @@ type WorkflowScriptBinding struct {
 }
 
 // WorkflowCallBinding binds one workflow a published workflow version calls, by name,
-// to the exact version it resolved to and that version's canonical content hash.
-// ContentHash is a lowercase hex SHA-256; this package takes it as input and does not
-// compute it.
+// to the exact version it resolved to, that version's canonical content hash and the
+// hash of that version's own workflow bindings. ContentHash is a lowercase hex SHA-256;
+// this package takes it as input and does not compute it. BindingsHash is
+// WorkflowBindingsHash of the workflow bindings the called version's publication held
+// when the publisher tapped. A publish ceremony leaves it empty exactly when the called
+// version calls no workflow: a binding then signs the bytes it signed before the field
+// existed. A binding signed before the field existed has none whatever the called version
+// calls, and the features/workflow check refuses it when that version calls workflows.
+// Because each binding fixes the workflow bindings of the version it binds, a publication
+// fixes the version of every workflow it calls, at every depth.
+//
+// BindingsHash need not cover the called version's script bindings: a script step names
+// an exact script_version in the definition's content (covered by ContentHash), and the
+// controller's script library neither changes nor deletes a stored version. If either ever
+// changes, the bindings hash must cover the called version's script bindings too.
 type WorkflowCallBinding struct {
-	Name        string `yaml:"name" json:"name"`
-	Version     string `yaml:"version" json:"version"`
-	ContentHash string `yaml:"content_hash" json:"content_hash"`
+	Name         string `yaml:"name" json:"name"`
+	Version      string `yaml:"version" json:"version"`
+	ContentHash  string `yaml:"content_hash" json:"content_hash"`
+	BindingsHash string `yaml:"bindings_hash,omitempty" json:"bindings_hash,omitempty"`
+}
+
+// WorkflowBindingsHash returns the lowercase hex SHA-256 of the canonical JSON of
+// bindings: the list sorted by name, each binding in its fixed key order (bindings_hash
+// omitted when empty), no insignificant whitespace. An empty list hashes to "". A list
+// a publication could not sign (validateWorkflowBindings) has no hash and fails with
+// ErrInvalidEnvelope.
+func WorkflowBindingsHash(bindings []WorkflowCallBinding) (string, error) {
+	if len(bindings) == 0 {
+		return "", nil
+	}
+	if err := validateWorkflowBindings(bindings); err != nil {
+		return "", err
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(sortedWorkflowBindings(bindings)); err != nil {
+		return "", fmt.Errorf("%w: encode workflow bindings: %v", ErrInvalidEnvelope, err)
+	}
+	sum := sha256.Sum256(bytes.TrimSuffix(buf.Bytes(), []byte("\n")))
+	return hex.EncodeToString(sum[:]), nil
 }
 
 // workflowContent fixes the key order of the canonical JSON. script_bindings and
@@ -164,7 +200,7 @@ func validateScriptBindings(bindings []WorkflowScriptBinding) error {
 }
 
 // validateWorkflowBindings rejects a binding with an empty or control-character field,
-// a malformed content hash or a name in the script-run namespace, and two bindings for
+// a malformed content hash, a malformed non-empty bindings hash or a name in the script-run namespace, and two bindings for
 // the same name.
 func validateWorkflowBindings(bindings []WorkflowCallBinding) error {
 	seen := make(map[string]bool, len(bindings))
@@ -180,6 +216,9 @@ func validateWorkflowBindings(bindings []WorkflowCallBinding) error {
 		}
 		if !isLowerHexSHA256(b.ContentHash) {
 			return fmt.Errorf("%w: workflow binding hash is not a lowercase hex SHA-256", ErrInvalidEnvelope)
+		}
+		if b.BindingsHash != "" && !isLowerHexSHA256(b.BindingsHash) {
+			return fmt.Errorf("%w: workflow binding bindings hash is not a lowercase hex SHA-256", ErrInvalidEnvelope)
 		}
 		if seen[b.Name] {
 			return fmt.Errorf("%w: workflow binding is duplicated", ErrInvalidEnvelope)

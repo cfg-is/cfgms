@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/cfgis/cfgms/pkg/operatorpayload"
 	secretsif "github.com/cfgis/cfgms/pkg/secrets/interfaces"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
@@ -731,4 +732,270 @@ func TestBoundCalls_ErrorContextIsNeverARunInput(t *testing.T) {
 			assert.Empty(t, h.runsOf(t, "child"))
 		})
 	}
+}
+
+// childCallingGrandchild publishes child@1 as the callee signer: a delay step, then a
+// call of grandchild, bound the way the publish route binds it.
+func (h *boundHarness) childCallingGrandchild(t *testing.T) *VersionedWorkflow {
+	t.Helper()
+	return h.publish(t, h.callee, Workflow{Name: "child", Steps: afterDelay(callStepTo("call-grandchild", "grandchild"))}, 1)
+}
+
+// grandchild publishes grandchild@major as the callee signer, one delay step named step.
+func (h *boundHarness) grandchild(t *testing.T, major int, step string) *VersionedWorkflow {
+	t.Helper()
+	return h.publish(t, h.callee, Workflow{Name: "grandchild", Steps: []Step{delayStep(step, time.Millisecond)}}, major)
+}
+
+// calledVersionRebinds are the ways child@1, with the same content, comes to hold a
+// publication that binds other versions than the one its caller's publication fixed:
+// published again, or removed, stored again and published.
+func calledVersionRebinds() map[string]func(t *testing.T, h *boundHarness) {
+	return map[string]func(t *testing.T, h *boundHarness){
+		"published again": func(t *testing.T, h *boundHarness) { h.childCallingGrandchild(t) },
+		"removed and published again": func(t *testing.T, h *boundHarness) {
+			require.NoError(t, NewWorkflowStore(h.cs, approvalTestTenant).DeleteWorkflow(context.Background(), "child", SemanticVersion{Major: 1}))
+			h.childCallingGrandchild(t)
+		},
+	}
+}
+
+// TestBoundCalls_CallerFixesTheVersionsItsCalledVersionsCall: a published caller binds
+// child@1, whose publication binds grandchild@1. Once grandchild@2 is published and
+// child@1 holds a publication that binds it, the caller's start check refuses and the
+// engine refuses the call of the child: nothing of the child or either grandchild runs.
+// Published again, the caller runs the child and then grandchild@2.
+func TestBoundCalls_CallerFixesTheVersionsItsCalledVersionsCall(t *testing.T) {
+	for name, rebind := range calledVersionRebinds() {
+		for recName, rec := range map[string]RunRecord{"trigger": triggersRunRecord, "person": personsRunRecord} {
+			t.Run(name+"/"+recName, func(t *testing.T) {
+				h := newBoundHarness(t)
+				lookup := WorkflowBindingLookup{ConfigStore: h.cs, Verify: h.verify}
+				h.grandchild(t, 1, "bound-grandchild-step")
+				h.childCallingGrandchild(t)
+				parent := h.callingParent(t, callingSteps()["workflow"])
+				require.Len(t, parent.Publication.WorkflowBindings, 1)
+				require.NotEmpty(t, parent.Publication.WorkflowBindings[0].BindingsHash)
+				require.NoError(t, VerifyBoundWorkflows(context.Background(), approvalTestTenant, parent, lookup))
+
+				h.grandchild(t, 2, "newer-grandchild-step")
+				rebind(t, h)
+				assert.ErrorIs(t, VerifyBoundWorkflows(context.Background(), approvalTestTenant, parent, lookup), ErrBoundWorkflowNotVerified)
+
+				got := finishedRun(t, h.start(t, parent, rec))
+				assert.Equal(t, StatusFailed, got.GetStatus())
+				assertCalledVersionRefused(t, got.GetError())
+				assert.Empty(t, h.runsOf(t, "child"), "nothing of the child runs")
+				assert.Empty(t, h.runsOf(t, "grandchild"), "no grandchild runs")
+
+				parent = h.callingParent(t, callingSteps()["workflow"])
+				require.NoError(t, VerifyBoundWorkflows(context.Background(), approvalTestTenant, parent, lookup))
+				got = finishedRun(t, h.start(t, parent, rec))
+				require.Equal(t, StatusCompleted, got.GetStatus(), got.GetError())
+				require.Eventually(t, func() bool {
+					runs := h.runsOf(t, "grandchild")
+					return len(runs) == 1 && runs[0].GetStatus() == StatusCompleted
+				}, 10*time.Second, 10*time.Millisecond, "the child ran its call")
+				assert.Equal(t, []string{"newer-grandchild-step"}, ranSteps(h.runsOf(t, "grandchild")[0]))
+			})
+		}
+	}
+}
+
+// TestBoundCalls_CallingChildBindingWithoutBindingsHash: a publication whose binding of a
+// child that calls workflows carries no bindings hash is refused at start and at the
+// call until it is published again; a binding of a child that calls nothing needs none.
+func TestBoundCalls_CallingChildBindingWithoutBindingsHash(t *testing.T) {
+	h := newBoundHarness(t)
+	lookup := WorkflowBindingLookup{ConfigStore: h.cs, Verify: h.verify}
+	h.grandchild(t, 1, "grandchild-step")
+	h.childCallingGrandchild(t)
+	parent := versionOf(Workflow{Name: "parent", Steps: afterDelay(callingSteps()["workflow"])}, 1)
+	parent.Version = parent.SemanticVersion.String()
+	bindings, err := ResolveWorkflowBindings(context.Background(), approvalTestTenant, parent, lookup)
+	require.NoError(t, err)
+	require.Len(t, bindings, 1)
+	bindings[0].BindingsHash = ""
+	h.caller.publishCalling(t, parent, nil, bindings)
+	h.store(t, parent)
+
+	assert.ErrorIs(t, VerifyBoundWorkflows(context.Background(), approvalTestTenant, parent, lookup), ErrBoundWorkflowNotVerified)
+	got := finishedRun(t, h.start(t, parent, triggersRunRecord))
+	assert.Equal(t, StatusFailed, got.GetStatus())
+	assertCalledVersionRefused(t, got.GetError())
+	assert.Empty(t, h.runsOf(t, "child"))
+	assert.Empty(t, h.runsOf(t, "grandchild"))
+
+	parent = h.callingParent(t, callingSteps()["workflow"])
+	require.NoError(t, VerifyBoundWorkflows(context.Background(), approvalTestTenant, parent, lookup))
+	got = finishedRun(t, h.start(t, parent, triggersRunRecord))
+	require.Equal(t, StatusCompleted, got.GetStatus(), got.GetError())
+}
+
+// TestBoundCalls_ResolveBoundCallRequiresTheBoundBindings: the engine's bound-call load
+// and the composed check refuse a called version whose own workflow bindings are not the
+// ones the binding's bindings hash names, and accept the one whose are.
+func TestBoundCalls_ResolveBoundCallRequiresTheBoundBindings(t *testing.T) {
+	h := newBoundHarness(t)
+	h.grandchild(t, 1, "grandchild-step")
+	child := h.childCallingGrandchild(t)
+	hash, err := CanonicalWorkflowHash(child)
+	require.NoError(t, err)
+	own, err := operatorpayload.WorkflowBindingsHash(child.Publication.WorkflowBindings)
+	require.NoError(t, err)
+	exact := NewStoreWorkflowVersionResolver(h.cs)
+	check := NewComposedWorkflowCheck(h.verify)
+	execWith := func(bindingsHash string) *WorkflowExecution {
+		return &WorkflowExecution{ID: "e1", TenantID: approvalTestTenant, callsBound: true,
+			boundCalls: []WorkflowBinding{{Name: "child", Version: "1.0.0", ContentHash: hash, BindingsHash: bindingsHash}}}
+	}
+
+	got, _, err := resolveBoundCall(context.Background(), execWith(own), exact, check, "child")
+	require.NoError(t, err)
+	assert.Equal(t, "1.0.0", got.SemanticVersion.String())
+	require.NoError(t, check(context.Background(), execWith(own), approvalTestTenant, child))
+
+	for name, bh := range map[string]string{"none": "", "other": fmt.Sprintf("%064x", 7)} {
+		t.Run(name, func(t *testing.T) {
+			_, _, err := resolveBoundCall(context.Background(), execWith(bh), exact, nil, "child")
+			assert.ErrorIs(t, err, ErrCalledWorkflowNotVerified)
+			assert.ErrorIs(t, check(context.Background(), execWith(bh), approvalTestTenant, child), ErrCalledWorkflowNotVerified)
+		})
+	}
+}
+
+// TestBoundCalls_ApprovalResumeRefusesACalledVersionThatRebinds: a bound run suspended
+// at an approval gate whose called version comes to bind other versions before the run
+// resumes refuses that call after the gate: nothing of the child or the grandchild runs.
+func TestBoundCalls_ApprovalResumeRefusesACalledVersionThatRebinds(t *testing.T) {
+	for name, rebind := range calledVersionRebinds() {
+		t.Run(name, func(t *testing.T) {
+			h := newBoundHarness(t)
+			h.grandchild(t, 1, "bound-grandchild-step")
+			h.childCallingGrandchild(t)
+			parent := h.publish(t, h.caller, Workflow{Name: "parent",
+				Steps: []Step{gateStep("gate", time.Hour), callStepTo("call", "child")}}, 1)
+
+			exec := finishedRun(t, h.start(t, parent, triggersRunRecord))
+			require.Equal(t, StatusAwaitingApproval, exec.GetStatus(), exec.GetError())
+			pending, err := h.approvals.store.ListPending(context.Background(), approvalTestTenant)
+			require.NoError(t, err)
+			require.Len(t, pending, 1)
+			h.grandchild(t, 2, "newer-grandchild-step")
+			rebind(t, h)
+			h.approvals.decide(pending[0], business.ApprovalStatusApproved)
+
+			resumed, err := h.engine.ResumeFromApproval(context.Background(), approvalTestTenant, pending[0].ApprovalID)
+			require.NoError(t, err)
+			waitForWorkflowCompletion(t, resumed, 10*time.Second)
+			assert.Equal(t, StatusFailed, resumed.GetStatus())
+			assertCalledVersionRefused(t, resumed.GetError())
+			assert.Empty(t, h.runsOf(t, "child"), "nothing of the child runs")
+			assert.Empty(t, h.runsOf(t, "grandchild"), "no grandchild runs")
+		})
+	}
+}
+
+// TestBoundCalls_UnpublishedCallingVersionMatchesNoBinding: a binding with no bindings
+// hash does not match a version that carries no publication and whose definition calls
+// other workflows: it binds none of them. A version with no publication that calls
+// nothing matches it.
+func TestBoundCalls_UnpublishedCallingVersionMatchesNoBinding(t *testing.T) {
+	h := newBoundHarness(t)
+	calling := h.store(t, versionOf(Workflow{Name: "child", Steps: afterDelay(callStepTo("call-grandchild", "grandchild"))}, 1))
+	leaf := h.store(t, versionOf(Workflow{Name: "leaf", Steps: []Step{delayStep("leaf-step", time.Millisecond)}}, 1))
+	exact := NewStoreWorkflowVersionResolver(h.cs)
+	for _, vw := range []*VersionedWorkflow{calling, leaf} {
+		hash, err := CanonicalWorkflowHash(vw)
+		require.NoError(t, err)
+		binding := WorkflowBinding{Name: vw.Name, Version: "1.0.0", ContentHash: hash}
+		exec := &WorkflowExecution{ID: "e-" + vw.Name, TenantID: approvalTestTenant, callsBound: true, boundCalls: []WorkflowBinding{binding}}
+		_, _, err = resolveBoundCall(context.Background(), exec, exact, nil, vw.Name)
+		if vw == calling {
+			assert.ErrorIs(t, err, ErrCalledWorkflowNotVerified, "an unpublished calling version")
+			assert.ErrorIs(t, matchesBinding(vw, binding), ErrCalledWorkflowNotVerified)
+			continue
+		}
+		assert.NoError(t, err, "an unpublished version that calls nothing matches; its publication is checked apart")
+	}
+}
+
+// TestBoundCalls_BoundCallIsVerifiedWithoutAComposedCheck: on an engine with no
+// ComposedWorkflowCheck wired, a bound child is still verified when it starts: a bound
+// child stored again with the same content and no publication, or whose signer's set-up
+// was revoked, is refused, and nothing of it runs.
+func TestBoundCalls_BoundCallIsVerifiedWithoutAComposedCheck(t *testing.T) {
+	breaks := map[string]func(t *testing.T, h *boundHarness, child *VersionedWorkflow){
+		"publication withdrawn": func(t *testing.T, h *boundHarness, child *VersionedWorkflow) {
+			h.store(t, versionOf(child.Workflow, 1))
+		},
+		"signer's set-up revoked": func(_ *testing.T, h *boundHarness, _ *VersionedWorkflow) { h.revoke(h.callee) },
+	}
+	for name, breakIt := range breaks {
+		for recName, rec := range map[string]RunRecord{"trigger": triggersRunRecord, "person": personsRunRecord} {
+			t.Run(name+"/"+recName, func(t *testing.T) {
+				h := newBoundHarness(t)
+				h.engine.SetComposedWorkflowCheck(nil)
+				child := h.child(t, 1, "child-step")
+				parent := h.callingParent(t, callingSteps()["workflow"])
+				breakIt(t, h, child)
+
+				got := finishedRun(t, h.start(t, parent, rec))
+				assert.Equal(t, StatusFailed, got.GetStatus())
+				for _, c := range h.runsOf(t, "child") {
+					assert.Empty(t, ranSteps(c), "no step of the child runs")
+				}
+			})
+		}
+	}
+}
+
+// TestBoundCalls_CallerFixesEveryDepth: P calls x, x calls y, y calls z. Once z@2 is
+// published and y@1 is published again binding it, P's start check refuses and a run of
+// P runs neither y nor z. Publishing P again alone does not move it: x still fixes the
+// y it bound. Once x and then P are published again, P runs x, y and z@2.
+func TestBoundCalls_CallerFixesEveryDepth(t *testing.T) {
+	h := newBoundHarness(t)
+	lookup := WorkflowBindingLookup{ConfigStore: h.cs, Verify: h.verify}
+	publishZ := func(major int, step string) {
+		h.publish(t, h.callee, Workflow{Name: "z", Steps: []Step{delayStep(step, time.Millisecond)}}, major)
+	}
+	publishY := func() { h.publish(t, h.callee, Workflow{Name: "y", Steps: afterDelay(callStepTo("call-z", "z"))}, 1) }
+	publishX := func() { h.publish(t, h.callee, Workflow{Name: "x", Steps: afterDelay(callStepTo("call-y", "y"))}, 1) }
+	publishP := func() *VersionedWorkflow {
+		return h.publish(t, h.caller, Workflow{Name: "parent", Steps: afterDelay(callStepTo("call-x", "x"))}, 1)
+	}
+	publishZ(1, "bound-z-step")
+	publishY()
+	publishX()
+	parent := publishP()
+	require.NoError(t, VerifyBoundWorkflows(context.Background(), approvalTestTenant, parent, lookup))
+
+	publishZ(2, "newer-z-step")
+	publishY()
+	assert.ErrorIs(t, VerifyBoundWorkflows(context.Background(), approvalTestTenant, parent, lookup), ErrBoundWorkflowNotVerified)
+	got := finishedRun(t, h.start(t, parent, triggersRunRecord))
+	assert.Equal(t, StatusFailed, got.GetStatus())
+	require.Eventually(t, func() bool {
+		runs := h.runsOf(t, "x")
+		return len(runs) == 1 && runs[0].GetStatus() == StatusFailed
+	}, 10*time.Second, 10*time.Millisecond)
+	assertCalledVersionRefused(t, h.runsOf(t, "x")[0].GetError())
+	assert.Empty(t, h.runsOf(t, "y"), "nothing of y runs")
+	assert.Empty(t, h.runsOf(t, "z"), "no z runs")
+
+	parent = publishP()
+	assert.ErrorIs(t, VerifyBoundWorkflows(context.Background(), approvalTestTenant, parent, lookup), ErrBoundWorkflowNotVerified,
+		"x still fixes the y it bound")
+
+	publishX()
+	parent = publishP()
+	require.NoError(t, VerifyBoundWorkflows(context.Background(), approvalTestTenant, parent, lookup))
+	got = finishedRun(t, h.start(t, parent, triggersRunRecord))
+	require.Equal(t, StatusCompleted, got.GetStatus(), got.GetError())
+	require.Eventually(t, func() bool {
+		runs := h.runsOf(t, "z")
+		return len(runs) == 1 && runs[0].GetStatus() == StatusCompleted
+	}, 10*time.Second, 10*time.Millisecond)
+	assert.Equal(t, []string{"newer-z-step"}, ranSteps(h.runsOf(t, "z")[0]))
 }
