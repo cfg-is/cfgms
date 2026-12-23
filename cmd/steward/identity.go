@@ -221,7 +221,6 @@ func updateStoredIdentity(dir, what string, mutate func(cur *StewardIdentity) bo
 func persistSigningTrust(dir string, pems []string, at *time.Time) error {
 	return updateStoredIdentity(dir, "signing cert", func(cur *StewardIdentity) bool {
 		cur.SigningCertPEMs = pems
-		cur.SigningCertPEM = "" // the older single-certificate field; the set supersedes it
 		cur.OverlapExpiresAt = at
 		return true
 	})

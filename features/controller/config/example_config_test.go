@@ -35,3 +35,23 @@ func TestLoadWithPath_ParsesCanonicalExample(t *testing.T) {
 	assert.Equal(t, "/var/lib/cfgms/storage", cfg.Storage.FlatfileRoot, "storage.flatfile_root must match controller.cfg")
 	assert.Equal(t, "/var/lib/cfgms/cfgms.db", cfg.Storage.SQLitePath, "storage.sqlite_path must match controller.cfg")
 }
+
+// TestLoadWithPath_ParsesCertificateExample verifies that the certificate
+// example loads and names the public API certificate under certificate.server.
+func TestLoadWithPath_ParsesCertificateExample(t *testing.T) {
+	for _, k := range configloadCharEnvVars {
+		t.Setenv(k, "")
+	}
+	_, thisFile, _, ok := runtime.Caller(0)
+	require.True(t, ok, "runtime.Caller must succeed")
+
+	repoRoot := filepath.Join(filepath.Dir(thisFile), "..", "..", "..")
+	cfg, err := LoadWithPath(filepath.Join(repoRoot, "docs", "examples", "controller-certificates-separated.cfg"))
+	require.NoError(t, err)
+	require.NotNil(t, cfg.Certificate)
+	require.NotNil(t, cfg.Certificate.PublicAPI)
+	assert.Equal(t, "internal", cfg.Certificate.PublicAPI.Source)
+	require.NotNil(t, cfg.Certificate.Server)
+	assert.Equal(t, "api.example.com", cfg.Certificate.Server.CommonName)
+	assert.Contains(t, cfg.Certificate.Server.DNSNames, "api.example.com")
+}

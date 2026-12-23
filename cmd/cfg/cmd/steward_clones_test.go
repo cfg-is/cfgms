@@ -113,7 +113,7 @@ func TestStewardClonesList_EmptyAndBadFormat(t *testing.T) {
 func TestStewardRotateCredentials_SendsPostWithYes(t *testing.T) {
 	srv, seen := newCloneVerbServer(t, http.StatusOK, map[string]interface{}{
 		"id": "steward-1", "status": "archived", "revoked_serials": []string{"1001", "1002"},
-		"next_step": "complete with cfg steward refresh approve",
+		"next_step": "complete with cfg refresh approve",
 	})
 	setCloneVerbFlags(t, srv.URL, true)
 
@@ -126,7 +126,7 @@ func TestStewardRotateCredentials_SendsPostWithYes(t *testing.T) {
 	assert.Equal(t, "/api/v1/stewards/steward-1/credentials/rotate", reqs[0].Path)
 	assert.Contains(t, out, "1001")
 	assert.Contains(t, out, "1002")
-	assert.Contains(t, out, "cfg steward refresh approve")
+	assert.Contains(t, out, "cfg refresh approve")
 }
 
 func TestStewardRotateCredentials_WithoutYesNonInteractiveSendsNothing(t *testing.T) {

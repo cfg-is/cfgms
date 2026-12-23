@@ -5,14 +5,6 @@ complete a **registration-refresh** challenge to regain fleet membership. Depend
 the tenant's configured refresh policy, these requests may be queued for manual
 operator review.
 
-The same queue serves a second purpose. After `cfg steward rotate-credentials <steward-id>`
-a running steward asks for a refresh too, and that request always waits for an approval,
-whatever the policy says. Approving it gives the steward a new client certificate and
-replaces its signing certificates with the controller's current one, without a restart.
-This is how a steward that missed two or more signing certificate rotations is brought
-back; the steps, and the case in which they are needed twice, are in
-[Offline Steward Recovery](../security/certificate-rotation.md#offline-steward-recovery).
-
 This guide covers the `cfg steward refresh` commands for managing the refresh approval
 queue and the per-tenant refresh policy.
 
