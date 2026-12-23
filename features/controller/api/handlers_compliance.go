@@ -170,7 +170,7 @@ func (s *Server) handleGetStewardCompliance(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	stewardInfo, found := s.controllerService.GetStewardInfo(stewardID)
+	stewardInfo, found := s.fleetStewardInfo(r, stewardID)
 	if !found {
 		http.Error(w, "steward not found", http.StatusNotFound)
 		return
@@ -260,7 +260,7 @@ func (s *Server) handleGetStewardComplianceReport(w http.ResponseWriter, r *http
 		return
 	}
 
-	stewardInfo, found := s.controllerService.GetStewardInfo(stewardID)
+	stewardInfo, found := s.fleetStewardInfo(r, stewardID)
 	if !found {
 		http.Error(w, "steward not found", http.StatusNotFound)
 		return

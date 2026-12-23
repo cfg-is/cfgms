@@ -64,8 +64,15 @@ func (p *enginePublisher) publish(t *testing.T, vw *VersionedWorkflow) {
 // publishBound signs vw's envelope with bindings and stores them in the Publication.
 func (p *enginePublisher) publishBound(t *testing.T, vw *VersionedWorkflow, bindings []ScriptBinding) {
 	t.Helper()
+	p.publishCalling(t, vw, bindings, nil)
+}
+
+// publishCalling signs vw's envelope with script and workflow bindings and stores both
+// in the Publication.
+func (p *enginePublisher) publishCalling(t *testing.T, vw *VersionedWorkflow, bindings []ScriptBinding, workflows []WorkflowBinding) {
+	t.Helper()
 	expires := time.Now().Add(time.Hour).UTC()
-	env, hash, err := PublicationEnvelope(approvalTestTenant, vw, bindings, "nonce-1", expires)
+	env, hash, err := PublicationEnvelope(approvalTestTenant, vw, bindings, workflows, "nonce-1", expires)
 	require.NoError(t, err)
 	challenge, err := operatorpayload.ChallengeHash(env)
 	require.NoError(t, err)
@@ -74,7 +81,7 @@ func (p *enginePublisher) publishBound(t *testing.T, vw *VersionedWorkflow, bind
 	vw.Publication = &Publication{
 		ContentHash: hash, Nonce: "nonce-1", ExpiresAt: expires,
 		Signature: base64.RawURLEncoding.EncodeToString(sig), SignerAccountID: p.accountID, SignedAt: time.Now().UTC(),
-		ScriptBindings: bindings,
+		ScriptBindings: bindings, WorkflowBindings: workflows,
 	}
 }
 
@@ -328,11 +335,15 @@ func TestPublication_NestedRunDoesNotInheritPublication(t *testing.T) {
 	for name, call := range calls {
 		t.Run(name, func(t *testing.T) {
 			h := newPublicationHarness(t)
-			h.engine.RegisterWorkflow(Workflow{Name: "child", Steps: []Step{scriptStep("nested-script")}})
-			// The parent holds a script step of its own, so it is itself published and
-			// verified: the nested run still does not get to use that.
+			child := versionOf(Workflow{Name: "child", Steps: []Step{scriptStep("nested-script")}}, 1)
+			h.engine.RegisterWorkflow(child.Workflow)
+			// The parent holds a script step of its own, so it is itself published, with
+			// its call of child bound, and verified: the nested run still does not get
+			// to use that.
 			parent := versionOf(Workflow{Name: "parent", Steps: afterDelay(scriptStep("own"), call)}, 1)
-			h.publisher.publish(t, parent)
+			childHash, err := CanonicalWorkflowHash(child)
+			require.NoError(t, err)
+			h.publisher.publishCalling(t, parent, nil, []WorkflowBinding{{Name: "child", Version: "1.0.0", ContentHash: childHash}})
 
 			exec := h.run(t, parent)
 

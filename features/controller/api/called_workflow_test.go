@@ -51,6 +51,17 @@ func (f *triggerSetupFixture) storeTriggerChild(t *testing.T, version, step stri
 			Steps: []workflow.Step{delayStep(step, time.Millisecond)}}, SemanticVersion: *sv}))
 }
 
+// publishTriggerChild stores child@version, one delay step named step, in the trigger
+// fixture's tenant and publishes it, so a calling version can be published: a
+// publication binds the version of each workflow it calls.
+func (f *triggerSetupFixture) publishTriggerChild(t *testing.T, version, step string) {
+	t.Helper()
+	sv, err := workflow.ParseSemanticVersion(version)
+	require.NoError(t, err)
+	f.publishVersion(t, &workflow.VersionedWorkflow{Workflow: workflow.Workflow{Name: "child", Version: version,
+		Steps: []workflow.Step{delayStep(step, time.Millisecond)}}, SemanticVersion: *sv})
+}
+
 // composeAsTheController makes engine resolve called workflows from store as the
 // controller does, with the controller's check of each called version.
 func composeAsTheController(engine *workflow.Engine, s *Server, h *WorkflowHandler) {
@@ -73,6 +84,7 @@ func (f *triggerSetupFixture) storedTrigger(t *testing.T, caller *Principal, id 
 func TestCalledWorkflow_TriggerSetupRefusesACallingVersion(t *testing.T) {
 	f := newTriggerSetupFixture(t)
 	f.publish(t, "1.0.0", true)
+	f.publishTriggerChild(t, "1.0.0", "child-step")
 	f.publishVersion(t, callingFixtureVersion("2.0.0", true))
 	alice := f.person(t, "ts-alice", tsMSPA, false, grantPerms...)
 	ctx := ctxFor(alice, tsMSPA)
@@ -144,7 +156,7 @@ func (f *triggerSetupFixture) auditsOf(t *testing.T, tenantID, action string) []
 func TestCalledWorkflow_TriggerPinnedToACallingVersionRefusesEachFire(t *testing.T) {
 	f := newTriggerFireFixture(t)
 	composeAsTheController(f.engine, f.server, f.server.workflowHandler)
-	f.storeTriggerChild(t, "1.0.0", "child-step")
+	f.publishTriggerChild(t, "1.0.0", "child-step")
 	f.publishVersion(t, callingFixtureVersion("1.0.0", false))
 	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
 	f.storeRaw(t, "old", fmt.Sprintf(`,"owner":%q,"workflow_version":"1.0.0","workflow_hash":%q`, alice.ID, f.pinnedHash(t, "1.0.0")))
@@ -188,7 +200,7 @@ func TestCalledWorkflow_TriggerPinnedToACallingVersionRefusesEachFire(t *testing
 func TestCalledWorkflow_TriggerUnderGrantRefusesACallingVersion(t *testing.T) {
 	f := newTriggerFireFixture(t)
 	composeAsTheController(f.engine, f.server, f.server.workflowHandler)
-	f.storeTriggerChild(t, "1.0.0", "child-step")
+	f.publishTriggerChild(t, "1.0.0", "child-step")
 	f.publishVersion(t, callingFixtureVersion("1.0.0", true))
 	alice := f.person(t, "ts-alice", tsMSPA, false, grantPerms...)
 	grantID := f.newGrant(t, tsMSPA, nil)
@@ -291,6 +303,7 @@ func TestCalledWorkflow_RelayStartUnderGrantRefusesACallingVersion(t *testing.T)
 func TestCalledWorkflow_SharedRunRefusesACallingVersion(t *testing.T) {
 	f := newShareFixture(t)
 	f.store(t, mrMSP, "child", "1.0.0", delayStep("child-step", time.Millisecond))
+	f.publish(t, mrMSP, "child", "1.0.0")
 	f.store(t, mrMSP, "outer", "1.0.0", delayStep("parent-step", time.Millisecond), callStep("call-child", "child"))
 	f.publish(t, mrMSP, "outer", "1.0.0")
 	vw := storedWorkflow(t, f.cs, mrMSP, "outer", "1.0.0")

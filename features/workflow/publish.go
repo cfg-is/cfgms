@@ -72,20 +72,21 @@ func SetUpRevocationReaches(madeAt, revokedAt time.Time) bool {
 }
 
 // PublicationEnvelope builds the envelope an admin signs to publish vw in tenantID: the
-// tenant, name, version, the CURRENT canonical hash of the version and the script
-// bindings (ResolveScriptBindings), with the given nonce and ceremony expiry. It returns
-// the hash alongside.
-func PublicationEnvelope(tenantID string, vw *VersionedWorkflow, bindings []ScriptBinding, nonce string, expiresAt time.Time) (operatorpayload.Envelope, string, error) {
+// tenant, name, version, the CURRENT canonical hash of the version, the script bindings
+// (ResolveScriptBindings) and the workflow bindings (ResolveWorkflowBindings), with the
+// given nonce and ceremony expiry. It returns the hash alongside.
+func PublicationEnvelope(tenantID string, vw *VersionedWorkflow, bindings []ScriptBinding, workflows []WorkflowBinding, nonce string, expiresAt time.Time) (operatorpayload.Envelope, string, error) {
 	hash, err := CanonicalWorkflowHash(vw)
 	if err != nil {
 		return operatorpayload.Envelope{}, "", fmt.Errorf("canonical workflow hash: %w", err)
 	}
 	env, err := operatorpayload.WorkflowEnvelope(operatorpayload.WorkflowVersion{
-		TenantID:       tenantID,
-		Name:           vw.Name,
-		Version:        vw.SemanticVersion.String(),
-		ContentHash:    hash,
-		ScriptBindings: bindings,
+		TenantID:         tenantID,
+		Name:             vw.Name,
+		Version:          vw.SemanticVersion.String(),
+		ContentHash:      hash,
+		ScriptBindings:   bindings,
+		WorkflowBindings: workflows,
 	}, nonce, expiresAt)
 	if err != nil {
 		return operatorpayload.Envelope{}, "", err
@@ -98,7 +99,10 @@ func PublicationEnvelope(tenantID string, vw *VersionedWorkflow, bindings []Scri
 // verifies the assertion under the signer account's registered credential. It runs at
 // every evaluation, caches nothing, and applies no maximum age. It fails when the version
 // has no Publication, was edited or moved to another tenant since it was signed, its
-// stored script bindings differ from the ones signed, the controller holds no record of
+// stored script or workflow bindings differ from the ones signed, its stored workflow
+// bindings do not name exactly the workflows the version calls (calledWorkflowNames: a
+// calling version published before workflow bindings existed names none, so it does not
+// verify until it is published again), the controller holds no record of
 // the signer account, the signer's credential is no longer registered to it (or its type
 // is no longer permitted), or an administrator revoked what the signer set up
 // (PublicationRevoked). The signer's account being disabled or losing workflow:publish
@@ -110,6 +114,9 @@ func VerifyPublication(ctx context.Context, tenantID string, vw *VersionedWorkfl
 	if accountLookup == nil || revocationLookup == nil {
 		return fmt.Errorf("%w: verifier is not wired", ErrPublicationInvalid)
 	}
+	if !workflowBindingsMatchCalls(vw, vw.Publication.WorkflowBindings) {
+		return fmt.Errorf("%w: a called workflow is not bound", ErrPublicationInvalid)
+	}
 	env, err := publishedEnvelope(tenantID, vw)
 	if err != nil {
 		return err
@@ -118,12 +125,13 @@ func VerifyPublication(ctx context.Context, tenantID string, vw *VersionedWorkfl
 }
 
 // publishedEnvelope rebuilds the envelope vw's Publication signed, from the stored nonce,
-// expiry and script bindings and the CURRENT canonical hash of vw in tenantID. It fails,
+// expiry, script bindings and workflow bindings and the CURRENT canonical hash of vw in
+// tenantID. It fails,
 // wrapping ErrPublicationInvalid, when the version changed since it was published; a
 // changed binding fails later, when the assertion does not verify over the envelope.
 func publishedEnvelope(tenantID string, vw *VersionedWorkflow) (operatorpayload.Envelope, error) {
 	p := vw.Publication
-	env, hash, err := PublicationEnvelope(tenantID, vw, p.ScriptBindings, p.Nonce, p.ExpiresAt)
+	env, hash, err := PublicationEnvelope(tenantID, vw, p.ScriptBindings, p.WorkflowBindings, p.Nonce, p.ExpiresAt)
 	if err != nil {
 		return operatorpayload.Envelope{}, fmt.Errorf("%w: %v", ErrPublicationInvalid, err)
 	}

@@ -253,6 +253,41 @@ func TestStewardStoreContract_DeregisteredReleasesDeviceID(t *testing.T) {
 	})
 }
 
+// assertHeartbeatEndsOnlyLost: a heartbeat moves a lost record to active and keeps
+// every other status, whoever set it.
+func assertHeartbeatEndsOnlyLost(t *testing.T, store business.StewardStore) {
+	t.Helper()
+	ctx := context.Background()
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	for status, want := range map[business.StewardStatus]business.StewardStatus{
+		business.StewardStatusLost:         business.StewardStatusActive,
+		business.StewardStatusRegistered:   business.StewardStatusRegistered,
+		business.StewardStatusActive:       business.StewardStatusActive,
+		business.StewardStatusTampered:     business.StewardStatusTampered,
+		business.StewardStatusDeregistered: business.StewardStatusDeregistered,
+		business.StewardStatusRevoked:      business.StewardStatusRevoked,
+		business.StewardStatusArchived:     business.StewardStatusArchived,
+		business.StewardStatusDormant:      business.StewardStatusDormant,
+	} {
+		id := "steward-hb-" + string(status) + "-" + suffix
+		require.NoError(t, store.RegisterSteward(ctx, contractStewardRec(id, "tenant-hb-"+suffix, "dev-hb-"+string(status)+"-"+suffix)))
+		require.NoError(t, store.UpdateStewardStatus(ctx, id, status))
+		require.NoError(t, store.UpdateHeartbeat(ctx, id, "v3.0.0"))
+		got, err := store.GetSteward(ctx, id)
+		require.NoError(t, err)
+		assert.Equal(t, want, got.Status, "status after a heartbeat of a %s steward", status)
+		assert.Equal(t, "v3.0.0", got.Version)
+	}
+}
+
+// TestStewardStoreContract_HeartbeatEndsOnlyLost runs the contract across all three
+// StewardStore providers.
+func TestStewardStoreContract_HeartbeatEndsOnlyLost(t *testing.T) {
+	t.Run("flatfile", func(t *testing.T) { assertHeartbeatEndsOnlyLost(t, newContractFlatFileStewardStore(t)) })
+	t.Run("sqlite", func(t *testing.T) { assertHeartbeatEndsOnlyLost(t, newContractSQLiteStewardStore(t)) })
+	t.Run("database", func(t *testing.T) { assertHeartbeatEndsOnlyLost(t, newContractDatabaseStewardStoreOrSkip(t)) })
+}
+
 // assertHealthReasonsRoundTrip is the Issue #5651 contract: SetHealthReasons is
 // read back by GetSteward and by every list path, an empty set clears it, a
 // fresh record has none, and an unknown steward reports ErrStewardNotFound.

@@ -498,6 +498,186 @@ func TestLauncherRolloutFlow_DeclarationReachesPlacement(t *testing.T) {
 	distrusting.assertNothingPlaced(t)
 }
 
+// flowOlderLauncher is older than the running launcher.
+const flowOlderLauncher = "v0.9.0"
+
+// lostFlowSteward is a connected steward behind a relay that the test makes lost and
+// brings back without a restart of its process.
+type lostFlowSteward struct {
+	*flowSteward
+	relay  *flowRelay
+	driver *controllerapi.LauncherRolloutDriver
+}
+
+func connectLostFlowSteward(t *testing.T) (*flowController, *lostFlowSteward) {
+	t.Helper()
+	ctrl := startFlowController(t)
+	ctrl.createTenant(t, controllerapi.LauncherFlowTenant)
+	driver := controllerapi.NewLauncherRolloutDriver(t, ctrl.ctrl.GetAPIServer())
+	reg := ctrl.registerFlowSteward(t, controllerapi.LauncherFlowTenant)
+	relay := startFlowRelay(t, reg.TransportAddress)
+	steward := connectFlowStewardVia(t, ctrl.base, relay.addr(), reg, driver.PublisherTrustStore())
+	return ctrl, &lostFlowSteward{flowSteward: steward, relay: relay, driver: driver}
+}
+
+// lose ends the steward's stream, keeps it from opening a new one and marks it lost.
+func (s *lostFlowSteward) lose(t *testing.T) {
+	t.Helper()
+	s.relay.refuseNewConnections(true)
+	require.True(t, s.driver.DropStewardConnection(s.id), "the steward was connected")
+	s.waitFor(t, "the controller seeing the steward disconnected", func() bool { return !s.driver.StewardConnected(s.id) })
+	s.driver.MarkStewardLost(s.id)
+}
+
+// comeBack lets the steward's own reconnect loop open a new stream, and proves the
+// steward is no longer lost from the connect alone: this steward sends no heartbeat.
+func (s *lostFlowSteward) comeBack(t *testing.T) {
+	t.Helper()
+	s.relay.refuseNewConnections(false)
+	s.waitForWithin(t, flowReconnectDeadline, "the steward connected again and active", func() bool {
+		live, durable := s.driver.StewardStatuses(s.id)
+		return s.driver.StewardConnected(s.id) && live == "active" && durable == "active"
+	})
+}
+
+// publishApproved publishes and approves a launcher of version for the steward's own
+// platform and returns its SHA-256.
+func (s *lostFlowSteward) publishApproved(t *testing.T, version string) string {
+	t.Helper()
+	content := []byte("cfgms launcher " + version)
+	rec := s.driver.PublishLauncher(version, runtime.GOOS, runtime.GOARCH, content)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	rec = s.driver.ApproveLauncher(version, runtime.GOOS, runtime.GOARCH, content)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	return sha256Hex(content)
+}
+
+// assertPlaces waits until the steward placed version, for the config sync of delivery id.
+func (s *lostFlowSteward) assertPlaces(t *testing.T, id, version, sha string) {
+	t.Helper()
+	s.waitPlacement(t, "the placement of launcher "+version, func() bool { return len(s.spawner.spawned()) > 0 })
+	assert.Equal(t, sha, fileSHA256(t, s.paths.LauncherPath), "the fixed path holds launcher %s", version)
+	pending, err := launcherupdate.ReadPending(s.paths)
+	require.NoError(t, err)
+	require.NotNil(t, pending)
+	assert.Equal(t, version, pending.Version)
+	// The controller records a delivery after its send.
+	s.waitFor(t, "the tenant write's own config sync recorded delivered", func() bool {
+		for _, d := range s.driver.ConfigUpdateDeliveries(s.id) {
+			if d.ID == id {
+				return d.DeliveryStatus != business.DeliveryStatusPending
+			}
+		}
+		return false
+	})
+}
+
+// A tenant-level launcher write made while a steward is lost reaches the steward when its
+// stream reconnects in the same process, and the steward is then no longer lost.
+func TestLauncherRolloutFlow_TenantRolloutReachesLostSteward(t *testing.T) {
+	_, steward := connectLostFlowSteward(t)
+	sha := steward.publishApproved(t, flowDeclaredLauncher)
+
+	steward.lose(t)
+	rec := steward.driver.StartTenantLauncherRollout(controllerapi.LauncherFlowTenant, flowDeclaredLauncher)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	delivery := pendingDelivery(t, steward.driver, steward.id)
+	steward.assertNothingPlaced(t)
+
+	steward.comeBack(t)
+	steward.assertPlaces(t, delivery.ID, flowDeclaredLauncher, sha)
+}
+
+// The connection of a lost steward can be dead without the controller having closed it: a
+// send on it succeeds and arrives nowhere. The delivery then stays pending and is sent
+// when the steward reconnects.
+func TestLauncherRolloutFlow_TenantRolloutIntoDeadConnectionReachesLostSteward(t *testing.T) {
+	_, steward := connectLostFlowSteward(t)
+	sha := steward.publishApproved(t, flowDeclaredLauncher)
+
+	steward.relay.dropAll(true)
+	require.True(t, steward.driver.StewardConnected(steward.id), "the controller has not noticed yet")
+	steward.driver.MarkStewardLost(steward.id)
+	rec := steward.driver.StartTenantLauncherRollout(controllerapi.LauncherFlowTenant, flowDeclaredLauncher)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	steward.driver.WaitConfigDeliveries()
+	delivery := pendingDelivery(t, steward.driver, steward.id)
+
+	steward.relay.dropAll(false)
+	require.True(t, steward.driver.DropStewardConnection(steward.id))
+	steward.comeBack(t)
+	steward.assertPlaces(t, delivery.ID, flowDeclaredLauncher, sha)
+}
+
+func TestLauncherRolloutFlow_TenantRollbackReachesLostSteward(t *testing.T) {
+	_, steward := connectLostFlowSteward(t)
+	declareUnplaceableForTenant(t, steward)
+	sha := steward.publishApproved(t, flowOlderLauncher)
+
+	steward.lose(t)
+	rec := steward.driver.RollbackTenantLauncher(controllerapi.LauncherFlowTenant, flowOlderLauncher)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	delivery := pendingDelivery(t, steward.driver, steward.id)
+	steward.assertNothingPlaced(t)
+
+	steward.comeBack(t)
+	steward.assertPlaces(t, delivery.ID, flowOlderLauncher, sha)
+}
+
+func TestLauncherRolloutFlow_TenantHaltReachesLostSteward(t *testing.T) {
+	ctrl, steward := connectLostFlowSteward(t)
+	declareUnplaceableForTenant(t, steward)
+
+	steward.lose(t)
+	rec := steward.driver.HaltTenantLauncherRollout(controllerapi.LauncherFlowTenant)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	delivery := pendingDelivery(t, steward.driver, steward.id)
+
+	steward.comeBack(t)
+	removedBy := steward.waitConfigRemoved(t, steward.driver, flowReconnectDeadline)
+	assert.Equal(t, delivery.ID, removedBy, "the tenant halt's own config sync removed the declaration")
+	assertHaltHolds(t, ctrl, steward.driver, steward.flowSteward)
+}
+
+// When the delivery records of a tenant write cannot be committed together, each steward
+// still gets its config sync, whether the failed batch was written or not.
+func TestLauncherRolloutFlow_TenantWriteWithFailedBatchIsStillDelivered(t *testing.T) {
+	_, steward := connectLostFlowSteward(t)
+
+	steward.driver.FailBatchRecords(false)
+	declareUnplaceableForTenant(t, steward)
+
+	steward.driver.WaitConfigDeliveries()
+	steward.driver.FailBatchRecords(true)
+	rec := steward.driver.HaltTenantLauncherRollout(controllerapi.LauncherFlowTenant)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	steward.waitConfigRemoved(t, steward.driver, 30*time.Second)
+	assert.Len(t, steward.driver.ConfigUpdateDeliveries(steward.id), 2, "one delivery per write")
+}
+
+// declareUnplaceableForTenant declares flowUnplaceableLauncher, approved only for another
+// platform, for the steward's tenant and waits until the steward's placement failed.
+func declareUnplaceableForTenant(t *testing.T, s *lostFlowSteward) {
+	t.Helper()
+	content := []byte("cfgms launcher " + flowUnplaceableLauncher + " for another platform")
+	rec := s.driver.PublishLauncher(flowUnplaceableLauncher, otherPlatform(), "amd64", content)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	rec = s.driver.ApproveLauncher(flowUnplaceableLauncher, otherPlatform(), "amd64", content)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	rec = s.driver.StartTenantLauncherRollout(controllerapi.LauncherFlowTenant, flowUnplaceableLauncher)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	s.waitPlacement(t, "the failed placement of the unplaceable launcher", func() bool {
+		entry, ok := s.log.FindWarn(flowPlacementFailed)
+		return ok && entry["desired_launcher_version"] == flowUnplaceableLauncher
+	})
+	// The controller records a delivery after its send.
+	s.waitFor(t, "the tenant declaration recorded delivered", func() bool {
+		ds := s.driver.ConfigUpdateDeliveries(s.id)
+		return len(ds) == 1 && ds[0].DeliveryStatus != business.DeliveryStatusPending
+	})
+	s.assertNothingPlaced(t)
+}
+
 // otherPublisher is a trust store holding a fresh key under the CFGMS publisher
 // name: not the key the driver signs launchers with.
 func otherPublisher(t *testing.T) trust.TrustStore {
