@@ -884,6 +884,14 @@ func (l *openedStoreList) add(closeFn func() error) {
 	*l = append(*l, closeFn)
 }
 
+// releaseUnless releases every store unless construction completed. New defers
+// it; constructed is read when New returns.
+func (l *openedStoreList) releaseUnless(constructed *bool, logger logging.Logger) {
+	if !*constructed {
+		l.releaseAll(logger)
+	}
+}
+
 // releaseAll closes every store in reverse order, so a store closes before
 // anything it was layered onto. A failure is logged and the rest still close.
 func (l openedStoreList) releaseAll(logger logging.Logger) {
@@ -1510,11 +1518,7 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 	// any other code runs — so every post-construction failure path is covered.
 	constructed := false
 	var openedStores openedStoreList
-	defer func() {
-		if !constructed {
-			openedStores.releaseAll(logger)
-		}
-	}()
+	defer openedStores.releaseUnless(&constructed, logger)
 
 	storageManager, storageErr := openStorageManager(cfg, logger, &openedStores)
 	if storageErr != nil {
@@ -1733,7 +1737,7 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 		commandTerms := ha.CommandTermSource{Manager: haManager}
 		// Initialize execution queue and job dispatcher (Issue #1672).
 		logger.Info("Initializing execution queue and job dispatcher...")
-		scriptStage, scriptStageErr := newScriptDispatchStage(cfg, storageManager, connRegistry, logger, &dispatcher.Config{
+		scriptStage, scriptStageErr := newScriptDispatchStage(cfg, storageManager, connRegistry, routerSecretStore, logger, &dispatcher.Config{
 			ControlPlane:       dispatchControlPlane,
 			Signer:             commandSigner,
 			SignerChains:       signerChains,
@@ -2609,8 +2613,9 @@ func (w *apiWiring) wireDNAGraphRunAndRollback() error {
 
 	// Issue #1673: Wire run/job/execution model into API server.
 	// The run store opens a dedicated connection to the same SQLite database.
-	if runManager := initializeRunManager(context.Background(), s.cfg, s.storageManager, s.executionQueue, logger); runManager != nil {
+	if runManager := initializeRunManager(context.Background(), s.cfg, s.storageManager, s.executionQueue, s.routerSecretStore, logger); runManager != nil {
 		s.runManager = runManager
+		w.openedStores.add(runManager.Close)
 		httpServer.SetRunManager(runManager, s.executionQueue)
 		// Wire the run manager as the dispatcher's completion sink so steward
 		// completion events advance run/job status to terminal (Issue #1673).
@@ -3182,8 +3187,9 @@ func reportShareScope(tenantPath func(ctx context.Context, tenantID string) ([]s
 // check the dispatcher uses. In cluster mode with a shared queue store it is that
 // store, so the node holding a steward's session dispatches its work whichever
 // node queued it (Issue #4528); otherwise both are nil and the queue keeps its
-// in-memory store.
-func clusterQueueStore(cfg *config.Config, storageManager *interfaces.StorageManager, connRegistry registry.Registry, logger logging.Logger) (scriptmodule.QueueStore, func(string) bool) {
+// in-memory store. secrets holds the key that opens the shared store's sealed
+// entries.
+func clusterQueueStore(cfg *config.Config, storageManager *interfaces.StorageManager, connRegistry registry.Registry, secrets secretsif.SecretStore, logger logging.Logger) (scriptmodule.QueueStore, func(string) bool) {
 	if !cfg.HA.IsClusterMode() {
 		return nil, nil
 	}
@@ -3197,7 +3203,7 @@ func clusterQueueStore(cfg *config.Config, storageManager *interfaces.StorageMan
 		_, ok := connRegistry.Get(stewardID)
 		return ok
 	}
-	return controllerrun.NewSharedQueueStore(shared), isLocallyConnected
+	return controllerrun.NewSharedQueueStore(shared, secrets, logger), isLocallyConnected
 }
 
 // scriptDispatchStage is the script library, execution monitor, execution queue
@@ -3216,7 +3222,7 @@ type scriptDispatchStage struct {
 // within one heartbeat cycle even before the next polling tick. dc carries every
 // dispatcher setting except Queue and IsLocallyConnected, which come from the
 // queue built here.
-func newScriptDispatchStage(cfg *config.Config, storageManager *interfaces.StorageManager, connRegistry registry.Registry, logger logging.Logger, dc *dispatcher.Config) (*scriptDispatchStage, error) {
+func newScriptDispatchStage(cfg *config.Config, storageManager *interfaces.StorageManager, connRegistry registry.Registry, secrets secretsif.SecretStore, logger logging.Logger, dc *dispatcher.Config) (*scriptDispatchStage, error) {
 	st := &scriptDispatchStage{monitor: scriptmodule.NewExecutionMonitor()}
 	var err error
 	// The script library is stored per tenant; the queue resolves a library run
@@ -3227,7 +3233,7 @@ func newScriptDispatchStage(cfg *config.Config, storageManager *interfaces.Stora
 	// Issue #4528: in cluster mode the queue is the shared database store, so
 	// the node holding a steward's session dispatches its work whichever node
 	// queued it. Single-node keeps the in-memory store (nil).
-	queueStore, isLocallyConnected := clusterQueueStore(cfg, storageManager, connRegistry, logger)
+	queueStore, isLocallyConnected := clusterQueueStore(cfg, storageManager, connRegistry, secrets, logger)
 	st.queue = scriptmodule.NewExecutionQueue(
 		st.monitor,
 		0,                              // maxAge — defaults to 24 h
@@ -6566,12 +6572,14 @@ func (s *Server) GetTransportListenAddr() string {
 
 // initializeRunManager opens a dedicated SQLite connection for the run store,
 // initializes the schema, and returns a run.Manager. Returns nil on failure so
-// the controller starts without run support rather than failing.
+// the controller starts without run support rather than failing. secrets holds the
+// key that opens the encrypted command text of a run.
 func initializeRunManager(
 	ctx context.Context,
 	cfg *config.Config,
 	storageManager *interfaces.StorageManager,
 	executionQueue *scriptmodule.ExecutionQueue,
+	secrets secretsif.SecretStore,
 	logger logging.Logger,
 ) *controllerrun.Manager {
 	// Issue #4528: in cluster mode runs live in the shared database so a run
@@ -6579,7 +6587,7 @@ func initializeRunManager(
 	if cfg.HA.IsClusterMode() && storageManager != nil {
 		if shared := storageManager.GetScriptRunStore(); shared != nil {
 			logger.Info("Run manager initialized with the cluster-shared run store")
-			return controllerrun.NewManager(controllerrun.NewSharedRunStore(shared), executionQueue)
+			return controllerrun.NewManager(controllerrun.NewSharedRunStore(shared, secrets, logger), executionQueue)
 		}
 		logger.Warn("Run manager: cluster mode without a shared run store; runs are visible only on the node that accepted them")
 	}
@@ -6604,7 +6612,7 @@ func initializeRunManager(
 	}
 
 	logger.Info("Run manager initialized", "sqlite_path", cfg.Storage.SQLitePath)
-	return controllerrun.NewManager(store, executionQueue)
+	return controllerrun.NewManager(controllerrun.NewSealedRunStoreSQL(store, secrets, logger), executionQueue)
 }
 
 // initializeTagStore opens a SQLite-backed tag store at cfg.Storage.SQLitePath,

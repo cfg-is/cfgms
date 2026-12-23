@@ -252,7 +252,7 @@ Per ADR-003, the providers and interfaces above are **not all implemented today*
 
 `StewardStore` is the durable fleet registry. The controller persists per-steward data (ID, hostname, platform, arch, version, IP address, status, `registered_at`, `last_seen`, `last_heartbeat_at`) so the fleet view survives controller restarts without waiting for all stewards to re-register.
 
-**Status values**: `registered` → `active` → `lost` / `deregistered`. Records are never deleted; `lost` and `deregistered` stewards are retained for audit history.
+**Status values**: `registered` → `active` → `lost` / `deregistered`. Records are never deleted; `lost` and `deregistered` stewards are retained for audit history. `UpdateHeartbeat` moves a `lost` record to `active` in the same write and keeps every other status.
 
 **Capability record**: `StewardRecord.Capabilities` (`StewardCapabilityRecord`: `State` of `pending`, `declared` or `floor`, `ConnectionID`, `ConnectedAt`, `CommandTypes`, `SigningPayloadVersions`, `UpdatedAt`) is shared durable state, so any controller node reads the same record. `ResetCapabilities(stewardID, connectionID)` starts a connection's record as `pending`. `DeclareCapabilities(stewardID, connectionID, record)` is a compare-and-set on the stored connection ID: it applies only while that ID equals the argument and otherwise returns `applied=false` and leaves the record unchanged, so a late write from an old stream cannot overwrite a newer connection. Records written before the field existed read back with `Capabilities == nil`. The store holds the record only; it defines no capability semantics.
 
@@ -371,6 +371,25 @@ copy of the record (a steward only ever writes its own execution status).
   dispatch/delivery state is business data, not config data, and flatfile is
   git-backed config storage only (`pkg/README.md` decision tree).
 
+### ExecutionQueueStore (Issue #4528)
+
+`pkg/storage/interfaces/business.ExecutionQueueStore` is the durable execution
+queue that every controller node of a cluster dispatches from: pending script
+runs, inline commands and steward actions, one entry per device. The store
+selects and transitions entries on their columns (`execution_id`, `device_id`,
+`param_hash`, `state`, `queued_at`, `expires_at`, `dispatched_at`,
+`completed_at`) and must not interpret `payload`, which one adapter,
+`run.NewSharedQueueStore`, encodes and decodes (see
+[Execution Queue Stored Formats](controller-operating-model.md#execution-queue-stored-formats)).
+
+**Implementation**: `pkg/storage/providers/database`, table
+`cfgms_execution_queue`. A queued entry is unique per device and `param_hash`
+(a partial unique index). One execution has a different `param_hash` in each
+stored format, so `Enqueue` also compares `AlternateParamHash`, the value of the
+other format, which it never stores. Inserts for one device run one at a time under
+a transaction-scoped advisory lock, so when two nodes that write different formats
+enqueue the same execution, one of them is refused.
+
 ## Cluster Mode Provider Compatibility
 
 Controllers in cluster mode require a storage backend that supports shared state across multiple concurrent controller nodes. Each storage provider and secrets provider declares this via `ClusterCapable() bool` on its respective interface (`StorageProvider`, `SecretProvider`).
@@ -416,6 +435,11 @@ matching numbers in the single-row table `cfgms_schema_version`:
 | `MinToleratedSchemaVersion` | build constant | The oldest recorded schema version this build still starts against. |
 | `version` | `cfgms_schema_version` | The highest `SchemaVersion` any node has applied. It only rises. |
 | `min_node_version` | `cfgms_schema_version` | The floor: the lowest node `SchemaVersion` that may still use the database. Only a contract step raises it. |
+
+`SchemaVersion` also rises, without a table change, when a build becomes able to read
+a new stored format, so that a later build can tell when every node reads it. Version
+2 marks the builds that read sealed execution queue entries and encrypted command texts
+in the script run store (Issue #7273).
 
 Each node also reports its own `SchemaVersion` and `MinToleratedSchemaVersion` in the
 shared node registry (`cfgms_node_registry.schema_required` and

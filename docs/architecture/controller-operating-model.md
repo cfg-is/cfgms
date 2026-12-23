@@ -763,7 +763,7 @@ The controller maintains awareness of all registered stewards and their state.
 
 The fleet registry is backed by a `StewardStore` (see `pkg/storage/interfaces/business/steward_store.go`). Registrations, heartbeats, and status transitions are persisted to durable storage so the fleet view survives controller restarts without waiting for all stewards to re-register.
 
-**Steward lifecycle states**: `registered` → `active` → `lost` / `deregistered`. A steward that raises a tamper alarm, or is admitted locked, is `tampered` until an operator restores, repairs or bans it (`revoked`); see [Tampered State](#tampered-state-epic-5621). Records are retained indefinitely for audit; a `lost` steward can re-register and will have its record updated in place.
+**Steward lifecycle states**: `registered` → `active` → `lost` / `deregistered`. A steward that raises a tamper alarm, or is admitted locked, is `tampered` until an operator restores, repairs or bans it (`revoked`); see [Tampered State](#tampered-state-epic-5621). Records are retained indefinitely for audit; a `lost` steward can re-register and will have its record updated in place, and one that connects or heartbeats again is `active`. A status set by an operator, and `tampered`, do not change on contact.
 
 **Enrollment at claim, not at check-in (Issue #3403)**: A steward's durable `StewardRecord` is written at cert-issuance time (the "claim" step), not lazily at the first gRPC check-in. Both registration paths write the record at the same point:
 - **Direct approval** (`handleRegister` with `AlwaysApproveHook`): `handleRegister` itself calls `StewardStore.RegisterSteward` with `StewardStatusRegistered` inline, before returning the cert bundle (pre-existing write, Issue #2095, unchanged by this story).
@@ -1531,6 +1531,57 @@ A job that has ended keeps its outcome: a cancel of the run (`UpdateJobStatus`) 
 - **Permission list; no API key.** A script run is never issued an API key, and the prepared execution's environment carries no `CFGMS_API_KEY`. A workflow definition with a script step whose `config` sets `generate_api_key` or `api_key_ttl`, with any value, is refused when it is saved (create and update answer `400`), and such a step is refused when it runs, before anything is queued. Both use one rule, `ErrScriptAPIKeyRemoved` in `features/workflow`, and its message names the steward relay (`CFGMS_API_SOCKET`). A run reaches the API only through the steward relay, and its relay scope is decided from the permission lists of the exact versions it pins by one function, `api.Server.ContentAPIScope` (see Script version permissions below). The queue asks it at every dispatch (`script.APIScopeLookup`, registered by `SetRunManager` and by the server wiring), and the dispatcher creates the relay grant with that scope and names it in the command (`required_api_scope`), so the steward starts its relay only for a non-empty scope. A list narrowed after a run was queued reaches the run at its next dispatch; an entry stored by an earlier controller that is not a workflow step holds at most the script basic set (`WithPin`: the stored `required_api_scope`, narrowed at dispatch to the basic set), and an unpinned one gets no scope: a `required_api_scope` in its Metadata is never a grant scope. A list that cannot be read leaves the entry queued; a damaged list record ends it as `not_delivered`. A version with an empty scope gets no relay grant, and a list that cannot be read refuses a person's library run with `503` before anything is created. An entry pinned without API access (`WithPinNoAPIAccess`, and every entry an earlier controller version queued for a published workflow step or a grant run) runs with no relay, and is refused with `ErrAPIScopeNotGrantable` when the pinned version's effective list holds a permission beyond the basic set. The reverse holds during a mixed-version window (a cluster upgrade or a rollback): a previous-version node reads an entry pinned with `WithPinScriptScope` or `WithPinStepScope` as one without API access, so when it dispatches a grant run or a workflow script step whose script version's list holds a permission beyond the basic set, it ends the job `not_delivered`; one whose list holds none runs without a relay.
 - **Identity and signature travel with the run.** When the dispatcher prepares a library run (`ScriptRef` set), the queue reads the pinned version's content and stored signature from the library of the tenant the pin names, and `dispatcher.BuildScriptCommandParams` adds `script_id`, `signature_algorithm`, `signature_value` and `signature_public_key` to the `execute_script` command. The steward verifies the signature over the script content and shell against its `TrustedKeys` and refuses the run on a missing, untrusted or mismatched signature. An inline run carries none of these four params.
 - **No tenant, no run.** A library run resolves its tenant from the dispatch argument, else from `Metadata["tenant_id"]` (set by run synthesis and by the workflow script step from its authenticated tenant). With neither, the run fails with an error. A REST call whose principal has no tenant is refused with `400 TENANT_REQUIRED`. Neither path falls back to a global or root library.
+
+#### Execution Queue Stored Formats
+
+In cluster mode the execution queue is the shared database store (Issue #4528).
+Every entry passes through one adapter, `run.NewSharedQueueStore`
+(`features/controller/run`), which reads two stored formats:
+
+- **The format this version writes**: the entry's JSON as the payload, with the
+  queue's de-duplication key (`QueuedExecution.dedupKey`) in `param_hash`.
+- **The sealed format** (Issue #7273), which this version reads but does not
+  write. The payload is a JSON envelope (`cfgms_sealed_queue_entry`: version, key
+  identifier, nonce, ciphertext) that holds the whole entry encrypted with
+  AES-256-GCM and bound to its execution ID and device ID. `param_hash` is an
+  HMAC-SHA256 of the de-duplication key under the controller secret.
+
+Listing, sending, acknowledging, cancelling, expiring and re-queueing work the
+same for both, and a new entry is refused as a duplicate of an identical queued
+entry in either format. This is the first of two steps: a version that writes the
+sealed format can then run beside this one during a rolling upgrade. A node of
+this version reports schema version 2 (see
+[Schema evolution](storage-architecture.md#schema-evolution-n--n-1)), so a later
+version can tell that it reads sealed entries and encrypted command texts.
+
+The encryption and de-duplication keys are derived with HKDF-SHA256 from one
+32-byte controller secret in the controller's secrets provider (tenant
+`system/execution-queue`, name `sealing-key`). The first node that queues an entry
+creates it with a create-if-absent compare-and-swap, and every node uses the stored
+value. Reading never creates one.
+While the secrets provider cannot supply it, a node returns an error for a new
+entry and stores nothing, and it does not claim the entries of a device that has a
+sealed one; entries in the other format are still read and sent. The listing over all
+devices, from which each dispatch cycle starts, then leaves the sealed entries out,
+and the node logs when that starts and ends. The result of an execution is recorded
+from its own queue entry, so another entry of the device does not matter; when that
+entry itself is sealed and the node has no key, the node logs an error and the run is
+not updated. A node keeps the key it loaded and reads the provider again when it meets
+an entry sealed under another key. There is no key rotation: entries sealed under a
+secret that was deleted cannot be opened again. An entry that cannot be opened is
+skipped and logged once by execution ID; it does not hold back the others.
+
+#### Command Text in the Run Store
+
+The run record of an inline command keeps the command text (`inline_content`).
+`run.sealedRunStore` (`features/controller/run`) wraps the SQLite run store of a single
+node and the shared run store of a cluster. It opens a text that is stored encrypted: a
+JSON envelope (`cfgms_sealed_run_text`) with AES-256-GCM under its own key, derived from
+the same controller secret as the queue's keys, and bound to the run ID and the tenant,
+so a text copied to another run does not open. As for the queue, this version reads the
+form and does not write it. `GET /runs/{id}` and the run list return the opened text. A
+text that does not open is shown as it is stored and logged once by run ID (once per
+call when the key is missing); the run, its jobs and its results stay readable.
 
 #### Steward Actions in the Execution Queue
 
@@ -2901,12 +2952,11 @@ since no other node can acquire it before then regardless.
 independently claimable work items) in the `SELECT ... FOR UPDATE SKIP LOCKED`
 sense. The one candidate that resembles queue-shaped work —
 `features/controller/dispatcher.Dispatcher`, which dispatches queued script
-executions per device — is excluded: its `ExecutionQueue` is an in-memory,
-node-local structure (`features/modules/stdlib/script/execution_queue.go`), not
-shared cluster state, so each node correctly dispatches only what was queued to
-it directly. Converting it to database work-claiming would require making that
-queue durable and shared first, which is a storage-layer change this story does
-not make.
+executions per device — is excluded: in cluster mode its `ExecutionQueue` is the
+shared database store, claimed row by row with `FOR UPDATE SKIP LOCKED`, and each
+node dispatches only to the stewards whose sessions it holds (see
+[Execution Queue Stored Formats](#execution-queue-stored-formats)), so it needs
+no lease.
 
 Several other loops matching a `time.NewTicker` search were found unwired to any
 production binary (RBAC JIT access-manager cleanup, the SIEM engine's four

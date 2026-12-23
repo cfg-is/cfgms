@@ -17,7 +17,7 @@ import (
 )
 
 // The contract-step tests run against a real Postgres. The production step list is
-// empty and SchemaVersion is 1, so no step is valid against the production constants:
+// empty, and no step above SchemaVersion is valid against the production constants:
 // the tests inject a schemaRange with a higher ceiling and their own step lists. Every
 // step drops a column of a scratch table the test creates, never a production table.
 
@@ -170,9 +170,10 @@ func TestApplyContractSteps_InvalidStepRejected(t *testing.T) {
 		})
 	}
 
-	t.Run("production constants admit no step", func(t *testing.T) {
-		err := ApplyContractSteps(context.Background(), nil, currentSchemaRange(), []ContractStep{{Version: 2, UnusedSince: 1}})
-		assert.ErrorIs(t, err, ErrInvalidContractStep, "SchemaVersion is %d, so version 2 is above it", SchemaVersion)
+	t.Run("production constants admit no step above the schema version", func(t *testing.T) {
+		err := ApplyContractSteps(context.Background(), nil, currentSchemaRange(),
+			[]ContractStep{{Version: SchemaVersion + 1, UnusedSince: SchemaVersion}})
+		assert.ErrorIs(t, err, ErrInvalidContractStep, "SchemaVersion is %d", SchemaVersion)
 	})
 }
 
