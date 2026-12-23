@@ -532,7 +532,7 @@ Status: running
 # Unambiguous single-tenant host with one cluster:
 cfg workflow promote-hv-role MyVM hv01
 
-# Multi-tenant environment — use tenant path to pin the correct steward:
+# Multi-tenant environment — use a tenant path to search one tenant and those below it:
 cfg workflow promote-hv-role MyVM acme-corp/hv01
 
 # Host in multiple clusters — specify which cluster:

@@ -1198,20 +1198,21 @@ func TestHandleConfigPush_FanoutTenantIsolation(t *testing.T) {
 
 // TestHandleConfigPush_ExplicitTenantPrefix_OutsideSubtreeRejected verifies that
 // a selector carrying an explicit tenant-path prefix outside the config's tenant
-// subtree is rejected with 403 (handlers_push.go:103-110). An admin caller passes
+// subtree is rejected with 403. An admin caller passes
 // the earlier caller-vs-cfg.TenantID auth check, so execution reaches the selector
 // prefix check — which the existing TestHandleConfigPush_TenantCallerCrosstenantRejected
 // never does (it is rejected at the earlier auth gate).
 func TestHandleConfigPush_ExplicitTenantPrefix_OutsideSubtreeRejected(t *testing.T) {
 	cp := &syncedControlPlane{}
 	server, pushStore := makePushServerWithStore(t, cp)
+	seedTenantTree(t, server)
 
 	body := configPushRequest{
-		Selector: "tenant-other/all",
+		Selector: "msp-b/all",
 		StewardConfiguration: push.StewardConfiguration{
 			ConfigID: "cfg-001",
 			Version:  "1.0.0",
-			TenantID: "tenant-abc",
+			TenantID: "msp-a",
 		},
 	}
 	// Admin caller passes the caller-vs-cfg auth check, reaching the prefix branch.
@@ -1233,23 +1234,26 @@ func TestHandleConfigPush_ExplicitTenantPrefix_OutsideSubtreeRejected(t *testing
 }
 
 // TestHandleConfigPush_ExplicitTenantPrefix_ScopesToSubtree verifies that a valid
-// in-subtree tenant-path prefix drives filter.TenantSubtree = parsedTenantPath
-// (handlers_push.go:111): fan-out is scoped to the prefixed sub-tenant, reaching
-// only its steward and excluding a sibling sub-tenant under the same config tenant.
+// in-subtree tenant-path prefix narrows fan-out to the named tenant's subtree,
+// reaching its steward and excluding a sibling sub-tenant under the same config
+// tenant.
 func TestHandleConfigPush_ExplicitTenantPrefix_ScopesToSubtree(t *testing.T) {
 	cp := &syncedControlPlane{}
 	server, _ := makePushServerWithStore(t, cp)
+	seedTenantTree(t, server)
+	_, err := server.tenantManager.CreateTenant(context.Background(), &tenant.TenantRequest{ID: "client-2", ParentID: "msp-a"})
+	require.NoError(t, err)
 
-	// Two active stewards under sibling sub-tenants of tenant-abc.
-	inScope := registerActiveSteward(t, server.controllerService, "push-prefix-c1", "tenant-abc/client-1")
-	registerActiveSteward(t, server.controllerService, "push-prefix-c2", "tenant-abc/client-2")
+	// Two active stewards under sibling sub-tenants of msp-a.
+	inScope := registerActiveSteward(t, server.controllerService, "push-prefix-c1", "client-1")
+	registerActiveSteward(t, server.controllerService, "push-prefix-c2", "client-2")
 
 	body := configPushRequest{
-		Selector: "tenant-abc/client-1/all",
+		Selector: "msp-a/client-1/all",
 		StewardConfiguration: push.StewardConfiguration{
 			ConfigID: "cfg-001",
 			Version:  "1.0.0",
-			TenantID: "tenant-abc",
+			TenantID: "msp-a",
 		},
 	}
 
@@ -1264,7 +1268,7 @@ func TestHandleConfigPush_ExplicitTenantPrefix_ScopesToSubtree(t *testing.T) {
 
 	cp.wg.Wait()
 	assert.ElementsMatch(t, []string{inScope}, cp.ReceivedIDs(),
-		"explicit prefix must scope fan-out to tenant-abc/client-1, excluding sibling client-2")
+		"explicit prefix must scope fan-out to msp-a/client-1, excluding sibling client-2")
 }
 
 // --- GET /api/v1/config/push/{id} tests ---

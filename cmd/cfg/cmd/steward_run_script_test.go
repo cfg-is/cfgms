@@ -209,6 +209,7 @@ func TestStewardRunScript_TenantNamedOnEveryWorkflowRequest(t *testing.T) {
 	c := newRunWorkflowController(t)
 	useRunWorkflowController(t, c)
 	stewardRunTenant = "msp a&x=1"
+	c.matches = []map[string]any{{"id": "s1", "tenant_id": stewardRunTenant}}
 
 	_ = captureStdout(t, func() { require.NoError(t, runRunScript(stewardRunScriptCmd, nil)) })
 
@@ -283,7 +284,7 @@ func TestStewardRunScript_TargetTenantErrorNamesTheFlag(t *testing.T) {
 func TestStewardRunScript_ConfirmGateResolvesInsideTheRunTenant(t *testing.T) {
 	ciReportOnFailure(t)
 	c := newRunWorkflowController(t)
-	c.matches = []map[string]any{{"id": "s1"}, {"id": "s2"}}
+	c.matches = []map[string]any{{"id": "s1", "tenant_id": "acme-corp"}, {"id": "s2", "tenant_id": "acme-corp"}}
 	useRunWorkflowController(t, c)
 	stewardYes = false
 
@@ -307,6 +308,60 @@ func TestStewardRunScript_ConfirmGateResolvesInsideTheRunTenant(t *testing.T) {
 	stewardRunTenant, stewardYes = "acme-corp", true
 	_ = captureStdout(t, func() { require.NoError(t, runRunScript(stewardRunScriptCmd, nil)) })
 	assert.Equal(t, "acme-corp/os:linux", resolved, "the confirm count is of the run tenant's devices")
+}
+
+// With --tenant the resolved selector also matches the tenants below the run tenant,
+// which the run does not reach: only the run tenant's matches are counted for the
+// confirmation. Without --tenant nothing is filtered.
+func TestStewardRunScript_ConfirmCountsOnlyTheRunTenant(t *testing.T) {
+	ciReportOnFailure(t)
+	match := func(id, tenantID string) map[string]any { return map[string]any{"id": id, "tenant_id": tenantID} }
+	cases := map[string]struct {
+		tenant  string
+		matches []map[string]any
+		wantErr string // empty: the run is executed without --yes
+	}{
+		"one in the run tenant and one in a child needs no confirmation": {
+			tenant:  "acme-corp",
+			matches: []map[string]any{match("s1", "acme-corp"), match("s2", "acme-child")},
+		},
+		"two in the run tenant and one in a child counts two": {
+			tenant:  "acme-corp",
+			matches: []map[string]any{match("s1", "acme-corp"), match("s2", "acme-corp"), match("s3", "acme-child")},
+			wantErr: "operation targets 2 stewards",
+		},
+		"matches only in a child match no steward": {
+			tenant:  "acme-corp",
+			matches: []map[string]any{match("s1", "acme-child"), match("s2", "acme-child")},
+			wantErr: `selector "acme-corp/os:linux" matched no stewards`,
+		},
+		"without --tenant every match is counted": {
+			matches: []map[string]any{match("s1", "acme-corp"), match("s2", "acme-child")},
+			wantErr: "operation targets 2 stewards",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			c := newRunWorkflowController(t)
+			c.matches = tc.matches
+			useRunWorkflowController(t, c)
+			stewardRunTenant, stewardYes = tc.tenant, false
+
+			var err error
+			_ = captureStderr(t, func() {
+				_ = captureStdout(t, func() { err = runRunScript(stewardRunScriptCmd, nil) })
+			})
+
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				assert.True(t, c.executed(), "the run is started")
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantErr)
+			assert.False(t, c.executed(), "nothing is executed")
+		})
+	}
 }
 
 func TestStewardRunScript_ExecuteRefusalIsReturned(t *testing.T) {
@@ -491,6 +546,7 @@ func TestStewardRunScript_OriginSentOnReadAndExecute(t *testing.T) {
 	ciReportOnFailure(t)
 	c := newRunWorkflowController(t)
 	c.holders = []string{"acme-corp", "msp-a"}
+	c.matches = []map[string]any{{"id": "s1", "tenant_id": "acme-corp"}}
 	useRunWorkflowController(t, c)
 	stewardRunOrigin, stewardRunTenant = "msp-a", "acme-corp"
 	t.Cleanup(func() { stewardRunOrigin = "" })
