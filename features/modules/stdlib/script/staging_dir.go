@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+
+	"github.com/cfgis/cfgms/pkg/security"
 )
 
 // NewStagingDir creates a new directory in a script staging base, named from
@@ -15,9 +17,12 @@ import (
 // For the system context (runAs nil) the base is the one scripts are staged in
 // (platformScriptStagingBase). On Unix the directory has mode 0700 and belongs
 // to the steward process user. On Windows the base is first secured with
-// security.EnsureAdminOnlyDir, as for a staged script, so the directory and
-// everything populate writes inherit the admin-only DACL; if the base cannot be
-// secured nothing is created.
+// security.EnsureAdminOnlyStagingBase, as for a staged script, so the directory
+// and everything populate writes inherit the admin-only DACL; if the base
+// cannot be secured nothing is created. The new directory and everything in it
+// are then checked (security.CheckAdminOnlyTree) and removed if they fail.
+// Other runs' directories in the base are never opened, so a run that ends, in
+// this process or another, cannot fail this one.
 //
 // With runAs set (a logged_in_user script) the directory is shared with runAs
 // once populate has written it (ShareWithUser): the account can read and
@@ -32,8 +37,10 @@ import (
 // user-readable rule (security.AdoptStewardDataDir).
 //
 // Securing the base, creating and populating hold the staging lock
-// (windowsStagingMu), so EnsureAdminOnlyDir's walk of the admin-only base never
-// races them. remove deletes the directory and its contents; it is safe to call
+// (windowsStagingMu), which orders this process's own staging calls and
+// removals; it does not cover other processes and does not need to, since no
+// stage opens another run's directory (see windowsStagingMu). remove deletes
+// the directory and its contents; it is safe to call
 // more than once. On error nothing is left behind and remove is a no-op. On
 // Windows remove of a shared directory does not take the lock and waits a
 // bounded time (sharedDirRemover): the session user can hold a file in it open.
@@ -69,6 +76,10 @@ func newStagingDir(base, pattern string, runAs *ExecutionUser, populate func(dir
 		return "", noop, err
 	}
 	if runAs == nil {
+		if err := security.CheckAdminOnlyTree(dir); err != nil {
+			_ = os.RemoveAll(dir)
+			return "", noop, fmt.Errorf("secure script staging directory: %w", err)
+		}
 		return dir, lockedRemover(dir), nil
 	}
 	if err := ShareWithUser(dir, runAs); err != nil {

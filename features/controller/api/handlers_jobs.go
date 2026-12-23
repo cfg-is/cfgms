@@ -174,20 +174,9 @@ func (s *Server) resolveJobTargets(w http.ResponseWriter, r *http.Request, rawSe
 		return nil, false
 	}
 
-	// Scope to the caller's subtree. An explicit selector prefix must be within
-	// the caller's subtree; absent prefix defaults to tenantID and all descendants.
-	// Global-scope callers (empty tenantID) are unrestricted.
-	if parsedTenantPath != "" {
-		if access := s.tenantAccessForScope(r.Context(), callerTenantScope(r), parsedTenantPath, "POST /api/v1/jobs"); access != tenantAuthAllowed {
-			if !s.writeTenantCrossingIfNeeded(w, access, parsedTenantPath) {
-				s.writeErrorResponse(w, http.StatusForbidden,
-					"Target tenant is outside the caller's authorized subtree", "CROSS_TENANT")
-			}
-			return nil, false
-		}
-		filter.TenantSubtree = parsedTenantPath
-	} else if tenantID != "" { //architecture:allow-root-scope -- selector narrowing for tenant callers; the matched stewards then pass authorizeFleetTargets
-		s.scopeFilterToTenantSubtree(r.Context(), &filter, tenantID)
+	if rerr := s.scopeSelector(r, &filter, parsedTenantPath, selectorScope{bound: tenantID, actionRoute: "POST /api/v1/jobs"}); rerr != nil {
+		s.writeSelectorResolveError(w, rerr)
+		return nil, false
 	}
 
 	results, err := s.fleetQuery.Search(r.Context(), filter)

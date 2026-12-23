@@ -161,21 +161,26 @@ func (s *Server) scopeConfigPushSelector(w http.ResponseWriter, r *http.Request,
 		s.respondError(w, http.StatusBadRequest, err.Error())
 		return filter, safeSelector, false
 	}
-	// Scope to cfg.TenantID subtree. An explicit selector prefix must be within
-	// that subtree; absent prefix defaults to cfg.TenantID and all descendants.
-	if parsedTenantPath != "" {
-		if !selectorPathWithinCaller(cfgTenantID, parsedTenantPath) {
-			s.logger.Info("Selector tenant outside config tenant subtree",
-				"parsed_tenant", logging.SanitizeLogValue(parsedTenantPath),
-				"config_tenant", logging.SanitizeLogValue(cfgTenantID))
-			s.respondError(w, http.StatusForbidden, "selector tenant outside config tenant subtree")
-			return filter, safeSelector, false
-		}
-		filter.TenantSubtree = parsedTenantPath
-	} else {
-		s.scopeFilterToTenantSubtree(r.Context(), &filter, cfgTenantID)
+	// The bound is the config's tenant, not the caller's: a named tenant must be within
+	// its subtree, and a selector that names none reaches all of it.
+	if rerr := s.scopeSelector(r, &filter, parsedTenantPath, selectorScope{bound: cfgTenantID, actionRoute: "POST /api/v1/config/push"}); rerr != nil {
+		s.respondConfigPushSelectorError(w, rerr)
+		return filter, safeSelector, false
 	}
 	return filter, safeSelector, true
+}
+
+// respondConfigPushSelectorError writes a refused selector in config push's response
+// shape, which carries a message and no code.
+func (s *Server) respondConfigPushSelectorError(w http.ResponseWriter, rerr *selectorResolveError) {
+	switch {
+	case rerr.crossingTenant != "":
+		s.writeTenantCrossingChallenge(w, rerr.crossingTenant)
+	case rerr.status == http.StatusForbidden:
+		s.respondError(w, http.StatusForbidden, "selector tenant outside config tenant subtree")
+	default:
+		s.respondError(w, rerr.status, rerr.message)
+	}
 }
 
 // resolveConfigPushTargets runs the fleet search for filter and returns the
@@ -196,8 +201,8 @@ func (s *Server) resolveConfigPushTargets(w http.ResponseWriter, r *http.Request
 		matchedIDs[res.ID] = struct{}{}
 	}
 	// Unscoped read: matchedIDs above is already the authoritative, correctly
-	// scoped set (filter.TenantSubtree = cfg.TenantID, never the caller's own
-	// tenant — see handleConfigPush's doc comment). Passing r.Context() here
+	// scoped set (within cfg.TenantID's subtree, never the caller's own tenant —
+	// see handleConfigPush's doc comment). Passing r.Context() here
 	// would additionally scope by the caller's tenant and could silently drop
 	// a legitimately matched steward for a caller whose own tenant sits above
 	// cfg.TenantID in the hierarchy. The read is marked system-internal

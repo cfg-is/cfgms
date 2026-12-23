@@ -14,6 +14,7 @@ import (
 
 	commonpb "github.com/cfgis/cfgms/api/proto/common"
 	"github.com/cfgis/cfgms/features/controller/fleet"
+	"github.com/cfgis/cfgms/features/tenant"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/session"
 	"github.com/stretchr/testify/assert"
@@ -589,17 +590,33 @@ func postResolveSelectorWithPrincipal(server *Server, body, tenantID string, isA
 }
 
 // multiTenantFleet returns a fleet with stewards in several tenant positions for
-// subtree boundary tests.
+// subtree boundary tests. seedSelectorFleetTree creates the hierarchy its tenant
+// IDs belong to.
 func multiTenantFleet() []fleet.StewardData {
 	return []fleet.StewardData{
-		{ID: "s-msp-a-client-1", TenantID: "msp-a/client-1", Status: "online",
+		{ID: "s-msp-a-client-1", TenantID: "client-1", Status: "online",
 			LastHeartbeat: time.Now(), DNAAttributes: map[string]string{"hostname": "host-1"}},
-		{ID: "s-msp-a-client-1-web", TenantID: "msp-a/client-1/servers/web", Status: "online",
+		{ID: "s-msp-a-client-1-web", TenantID: "servers", Status: "online",
 			LastHeartbeat: time.Now(), DNAAttributes: map[string]string{"hostname": "web-1"}},
-		{ID: "s-msp-a-client-2", TenantID: "msp-a/client-2", Status: "online",
+		{ID: "s-msp-a-client-2", TenantID: "client-2", Status: "online",
 			LastHeartbeat: time.Now(), DNAAttributes: map[string]string{"hostname": "host-2"}},
-		{ID: "s-msp-b-client-1", TenantID: "msp-b/client-1", Status: "online",
+		{ID: "s-msp-b-client-1", TenantID: "client-b", Status: "online",
 			LastHeartbeat: time.Now(), DNAAttributes: map[string]string{"hostname": "host-3"}},
+	}
+}
+
+// seedSelectorFleetTree extends seedTenantTree with the rest of multiTenantFleet's
+// tenants: msp-a > {client-1 > servers, client-2} and msp-b > client-b.
+func seedSelectorFleetTree(t *testing.T, server *Server) {
+	t.Helper()
+	seedTenantTree(t, server)
+	for _, req := range []*tenant.TenantRequest{
+		{ID: "client-2", ParentID: "msp-a"},
+		{ID: "servers", ParentID: "client-1"},
+		{ID: "client-b", ParentID: "msp-b"},
+	} {
+		_, err := server.tenantManager.CreateTenant(context.Background(), req)
+		require.NoError(t, err)
 	}
 }
 
@@ -643,10 +660,11 @@ func TestHandleResolveSelector_SubtreeBoundary_DefaultSubtree(t *testing.T) {
 // that an operator may explicitly target a descendant tenant in their selector.
 func TestHandleResolveSelector_SubtreeBoundary_ExplicitDescendantAllowed(t *testing.T) {
 	server := setupTestServer(t)
+	seedSelectorFleetTree(t, server)
 	server.fleetQuery = fleet.NewMemoryQuery(&fleetTestStewardProvider{stewards: multiTenantFleet()})
 
-	// Operator at msp-a targets descendant msp-a/client-1/servers/web explicitly.
-	rec := postResolveSelectorWithTenant(server, `{"selector":"msp-a/client-1/servers/web/all"}`, "msp-a")
+	// Operator at msp-a targets descendant msp-a/client-1/servers explicitly.
+	rec := postResolveSelectorWithTenant(server, `{"selector":"msp-a/client-1/servers/all"}`, "msp-a")
 	require.Equal(t, http.StatusOK, rec.Code)
 
 	ids := resolveIDs(t, rec)
@@ -659,10 +677,11 @@ func TestHandleResolveSelector_SubtreeBoundary_ExplicitDescendantAllowed(t *test
 // operator cannot target a sibling tenant — the request returns 403.
 func TestHandleResolveSelector_SubtreeBoundary_SiblingRejected(t *testing.T) {
 	server := setupTestServer(t)
+	seedSelectorFleetTree(t, server)
 	server.fleetQuery = fleet.NewMemoryQuery(&fleetTestStewardProvider{stewards: multiTenantFleet()})
 
-	// Operator at msp-a/client-1 attempts to target msp-a/client-2 — must be 403.
-	rec := postResolveSelectorWithTenant(server, `{"selector":"msp-a/client-2/all"}`, "msp-a/client-1")
+	// Operator at client-1 attempts to target its sibling msp-a/client-2 — must be 403.
+	rec := postResolveSelectorWithTenant(server, `{"selector":"msp-a/client-2/all"}`, "client-1")
 	require.Equal(t, http.StatusForbidden, rec.Code)
 
 	var resp ErrorResponse
@@ -674,10 +693,11 @@ func TestHandleResolveSelector_SubtreeBoundary_SiblingRejected(t *testing.T) {
 // that targeting a completely unrelated tenant returns 403.
 func TestHandleResolveSelector_SubtreeBoundary_UnrelatedTenantRejected(t *testing.T) {
 	server := setupTestServer(t)
+	seedSelectorFleetTree(t, server)
 	server.fleetQuery = fleet.NewMemoryQuery(&fleetTestStewardProvider{stewards: multiTenantFleet()})
 
-	// Operator at msp-a/client-1 attempts to target msp-b/client-1 — must be 403.
-	rec := postResolveSelectorWithTenant(server, `{"selector":"msp-b/client-1/all"}`, "msp-a/client-1")
+	// Operator at client-1 attempts to target msp-b/client-b — must be 403.
+	rec := postResolveSelectorWithTenant(server, `{"selector":"msp-b/client-b/all"}`, "client-1")
 	require.Equal(t, http.StatusForbidden, rec.Code)
 
 	var resp ErrorResponse
@@ -689,18 +709,17 @@ func TestHandleResolveSelector_SubtreeBoundary_UnrelatedTenantRejected(t *testin
 // that a parent operator can explicitly target a child or grandchild tenant.
 func TestHandleResolveSelector_SubtreeBoundary_ParentTargetsDescendant(t *testing.T) {
 	server := setupTestServer(t)
+	seedSelectorFleetTree(t, server)
 	server.fleetQuery = fleet.NewMemoryQuery(&fleetTestStewardProvider{stewards: multiTenantFleet()})
 
 	// Operator at msp-a (parent) targets msp-a/client-1 (child).
 	rec := postResolveSelectorWithTenant(server, `{"selector":"msp-a/client-1/all"}`, "msp-a")
 	require.Equal(t, http.StatusOK, rec.Code)
 
-	// A selector path matches the named tenant exactly; it is not a string-prefix
-	// test over tenant IDs (ADR-025 A1.1), so the grandchild is not reached by it.
+	// A selector path reaches the named tenant's subtree, resolved through ParentID
+	// ancestry, so the grandchild is matched and the sibling is not.
 	ids := resolveIDs(t, rec)
-	assert.Contains(t, ids, "s-msp-a-client-1")
-	assert.NotContains(t, ids, "s-msp-a-client-1-web")
-	assert.NotContains(t, ids, "s-msp-a-client-2")
+	assert.ElementsMatch(t, []string{"s-msp-a-client-1", "s-msp-a-client-1-web"}, ids)
 }
 
 // TestHandleResolveSelector_SubtreeBoundary_AdminUnrestricted verifies that an
@@ -721,15 +740,16 @@ func TestHandleResolveSelector_SubtreeBoundary_AdminUnrestricted(t *testing.T) {
 // that a caller may explicitly name their own tenant as the selector prefix.
 func TestHandleResolveSelector_SubtreeBoundary_ExplicitOwnTenantAllowed(t *testing.T) {
 	server := setupTestServer(t)
+	seedSelectorFleetTree(t, server)
 	server.fleetQuery = fleet.NewMemoryQuery(&fleetTestStewardProvider{stewards: multiTenantFleet()})
 
-	// Operator at msp-a/client-1 explicitly targets msp-a/client-1 (themselves).
-	rec := postResolveSelectorWithTenant(server, `{"selector":"msp-a/client-1/all"}`, "msp-a/client-1")
+	// Operator at client-1 explicitly targets msp-a/client-1 (themselves).
+	rec := postResolveSelectorWithTenant(server, `{"selector":"msp-a/client-1/all"}`, "client-1")
 	require.Equal(t, http.StatusOK, rec.Code)
 
 	ids := resolveIDs(t, rec)
-	assert.Contains(t, ids, "s-msp-a-client-1")
-	assert.NotContains(t, ids, "s-msp-a-client-1-web", "selector path matches the named tenant exactly, never by prefix")
+	assert.ElementsMatch(t, []string{"s-msp-a-client-1", "s-msp-a-client-1-web"}, ids,
+		"the caller's own tenant path covers its subtree and nothing beside it")
 }
 
 // TestHandleResolveSelector_TenantIsolation verifies that a caller authenticated

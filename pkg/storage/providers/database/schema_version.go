@@ -32,8 +32,13 @@ import (
 // below its MinToleratedSchemaVersion, or when min_node_version is above its own
 // SchemaVersion. A database with no recorded row counts as version 0.
 const (
-	// SchemaVersion is the schema version this build creates and expects.
-	SchemaVersion = 1
+	// SchemaVersion is the schema version this build creates and expects. It also
+	// rises, without a table change, when a build becomes able to read a new stored
+	// format, so that a later build can tell when every node reads it:
+	//
+	//   - 2: the execution queue reads sealed entries, and the script run store
+	//     encrypted command texts (features/controller/run)
+	SchemaVersion = 2
 
 	// MinToleratedSchemaVersion is the oldest recorded schema version this build
 	// still starts against. Version 0 is a database created before versions were
