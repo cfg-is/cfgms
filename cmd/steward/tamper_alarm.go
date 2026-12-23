@@ -714,8 +714,8 @@ func (r *reasonReporter) report(tc *client.TransportClient, status cpTypes.Heart
 func (r *reasonReporter) send(ctx context.Context, tc *client.TransportClient, status cpTypes.HeartbeatStatus) {
 	sctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	// The provider's SendHeartbeat does not honour sctx, so a send that hangs holds
-	// this goroutine until the link closes.
+	// sctx bounds the wait for the stream behind another send, but not a send already
+	// in progress: one that hangs holds this goroutine until the link closes.
 	if err := tc.SendHeartbeat(sctx, string(status), nil); err != nil && ctx.Err() == nil {
 		r.logger.Warn("Reason heartbeat failed; a repeat or the periodic heartbeat will carry it",
 			"operation", "reason_heartbeat", "error", logging.SanitizeLogValue(err.Error()))
