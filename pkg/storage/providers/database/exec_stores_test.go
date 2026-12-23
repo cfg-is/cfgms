@@ -4,6 +4,9 @@ package database
 
 import (
 	"context"
+	"database/sql"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -88,4 +91,371 @@ func TestScriptRunStore_GrantOriginMixedVersions(t *testing.T) {
 	g, err = store.LookupGrant(ctx, "dev-1", "exec-n")
 	require.NoError(t, err)
 	assert.Equal(t, origin, g.Origin)
+}
+
+const sealedPayloadForTest = `{"cfgms_sealed_queue_entry":{}}`
+
+// upgradeQueueStore is an execution queue store over a reset database.
+func upgradeQueueStore(t *testing.T) (*DatabaseExecutionQueueStore, *sql.DB) {
+	t.Helper()
+	db := contractEnv(t, SchemaVersion, true)
+	store, err := NewDatabaseExecutionQueueStore(db, getTestConfig())
+	require.NoError(t, err)
+	_, err = db.Exec(`DELETE FROM cfgms_execution_queue`)
+	require.NoError(t, err)
+	return store, db
+}
+
+// olderQueueEntry is a row in the older format; hash and value are unique to id.
+func olderQueueEntry(id, deviceID, state string) *business.ExecutionQueueEntry {
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	e := &business.ExecutionQueueEntry{
+		ExecutionID: id, DeviceID: deviceID, ParamHash: "plain-" + id, State: state,
+		QueuedAt: now, ExpiresAt: now.Add(time.Hour), Payload: []byte(`{"note":"value-` + id + `"}`),
+	}
+	if state != business.ExecutionQueueStateQueued {
+		e.DispatchedAt = &now
+	}
+	if state == business.ExecutionQueueStateCompleted || state == business.ExecutionQueueStateFailed {
+		e.CompletedAt = &now
+	}
+	return e
+}
+
+func sealedReplacement(e *business.ExecutionQueueEntry, hash string) *business.ExecutionQueueEntry {
+	sealed := *e
+	sealed.ParamHash = hash
+	sealed.Payload = []byte(sealedPayloadForTest)
+	return &sealed
+}
+
+func queueRowText(t *testing.T, db *sql.DB, executionID string) string {
+	t.Helper()
+	var row string
+	require.NoError(t, db.QueryRow(`SELECT q::text FROM cfgms_execution_queue q WHERE execution_id = $1`, executionID).Scan(&row))
+	return row
+}
+
+// Once sealed entries are allowed, paging through the older-format entries
+// replaces all of them, finished ones included.
+func TestExecutionQueueStore_OlderEntriesOfEveryStateAreReplaced(t *testing.T) {
+	store, db := upgradeQueueStore(t)
+	ctx := context.Background()
+	allowed, err := store.AllowSealedEntries(ctx)
+	require.NoError(t, err)
+	require.True(t, allowed)
+
+	before := map[string]*business.ExecutionQueueEntry{}
+	for _, state := range []string{
+		business.ExecutionQueueStateQueued, business.ExecutionQueueStateDispatched,
+		business.ExecutionQueueStateCompleted, business.ExecutionQueueStateFailed,
+		business.ExecutionQueueStateExpired, business.ExecutionQueueStateCancelled,
+	} {
+		e := olderQueueEntry("exec-"+state, "device-"+state, state)
+		require.NoError(t, store.Enqueue(ctx, e))
+		before[e.ExecutionID], err = store.Get(ctx, e.ExecutionID)
+		require.NoError(t, err)
+	}
+	sealed := olderQueueEntry("exec-already", "device-already", business.ExecutionQueueStateQueued)
+	require.NoError(t, store.Enqueue(ctx, sealedReplacement(sealed, "keyed-already")))
+
+	seen := []string{}
+	after := ""
+	for {
+		page, err := store.ListOlderFormat(ctx, after, 4)
+		require.NoError(t, err)
+		if len(page) == 0 {
+			break
+		}
+		assert.LessOrEqual(t, len(page), 4)
+		for _, e := range page {
+			assert.Greater(t, e.ExecutionID, after, "pages are ordered by execution ID")
+			after = e.ExecutionID
+			seen = append(seen, e.ExecutionID)
+			replaced, err := store.ReplaceOlderFormat(ctx, sealedReplacement(e, "keyed-"+e.ExecutionID))
+			require.NoError(t, err)
+			assert.True(t, replaced)
+		}
+	}
+	assert.Len(t, seen, len(before))
+
+	var older int
+	require.NoError(t, db.QueryRow(`SELECT count(*) FROM cfgms_execution_queue
+		WHERE NOT (payload ? 'cfgms_sealed_queue_entry')`).Scan(&older))
+	assert.Zero(t, older)
+	for id, want := range before {
+		got, err := store.Get(ctx, id)
+		require.NoError(t, err)
+		assert.Equal(t, want.State, got.State)
+		assert.Equal(t, want.DeviceID, got.DeviceID)
+		assert.Equal(t, want.QueuedAt, got.QueuedAt)
+		assert.Equal(t, want.ExpiresAt, got.ExpiresAt)
+		assert.Equal(t, want.DispatchedAt, got.DispatchedAt)
+		assert.Equal(t, want.CompletedAt, got.CompletedAt)
+		assert.Equal(t, "keyed-"+id, got.ParamHash)
+		row := queueRowText(t, db, id)
+		assert.NotContains(t, row, "value-"+id)
+		assert.NotContains(t, row, "plain-"+id)
+	}
+}
+
+func TestExecutionQueueStore_ReplaceOlderFormatLeavesSealedAndCollidingEntries(t *testing.T) {
+	store, db := upgradeQueueStore(t)
+	ctx := context.Background()
+
+	older := olderQueueEntry("exec-older", "device-1", business.ExecutionQueueStateQueued)
+	require.NoError(t, store.Enqueue(ctx, older))
+	require.NoError(t, store.Enqueue(ctx, sealedReplacement(
+		olderQueueEntry("exec-sealed", "device-1", business.ExecutionQueueStateQueued), "keyed-same")))
+
+	before := queueRowText(t, db, "exec-older")
+	replaced, err := store.ReplaceOlderFormat(ctx, sealedReplacement(older, "keyed-same"))
+	assert.ErrorIs(t, err, business.ErrDuplicateQueuedExecution)
+	assert.False(t, replaced)
+	assert.Equal(t, before, queueRowText(t, db, "exec-older"))
+
+	before = queueRowText(t, db, "exec-sealed")
+	replaced, err = store.ReplaceOlderFormat(ctx, sealedReplacement(
+		olderQueueEntry("exec-sealed", "device-1", business.ExecutionQueueStateQueued), "keyed-other"))
+	require.NoError(t, err)
+	assert.False(t, replaced)
+	assert.Equal(t, before, queueRowText(t, db, "exec-sealed"))
+}
+
+// race starts both calls together.
+func race(a, b func()) {
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for _, f := range []func(){a, b} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			f()
+		}()
+	}
+	close(start)
+	wg.Wait()
+}
+
+const raceRounds = 100
+
+func TestExecutionQueueStore_ReplaceOlderFormatKeepsARacingCancel(t *testing.T) {
+	store, _ := upgradeQueueStore(t)
+	ctx := context.Background()
+	for i := 0; i < raceRounds; i++ {
+		e := olderQueueEntry(fmt.Sprintf("exec-%d", i), fmt.Sprintf("device-%d", i), business.ExecutionQueueStateQueued)
+		require.NoError(t, store.Enqueue(ctx, e))
+		var replaceErr, cancelErr error
+		race(func() { _, replaceErr = store.ReplaceOlderFormat(ctx, sealedReplacement(e, "keyed-"+e.ExecutionID)) },
+			func() { cancelErr = store.Cancel(ctx, e.DeviceID, e.ExecutionID) })
+		require.NoError(t, replaceErr)
+		require.NoError(t, cancelErr)
+		got, err := store.Get(ctx, e.ExecutionID)
+		require.NoError(t, err)
+		require.Equal(t, business.ExecutionQueueStateCancelled, got.State, "round %d", i)
+		require.Equal(t, "keyed-"+e.ExecutionID, got.ParamHash, "round %d", i)
+	}
+}
+
+// The same execution queued while its older entry is replaced: by a node that
+// stores it sealed, and by one that still stores the older format. Each names the
+// other format's value in AlternateParamHash.
+func TestExecutionQueueStore_ReplaceOlderFormatRacingEnqueueQueuesOnce(t *testing.T) {
+	for _, format := range []string{"sealed", "older"} {
+		t.Run(format, func(t *testing.T) {
+			store, db := upgradeQueueStore(t)
+			ctx := context.Background()
+			twice := 0
+			for i := 0; i < raceRounds; i++ {
+				device := fmt.Sprintf("device-%d", i)
+				e := olderQueueEntry(fmt.Sprintf("exec-%d", i), device, business.ExecutionQueueStateQueued)
+				require.NoError(t, store.Enqueue(ctx, e))
+				plain, keyed := e.ParamHash, "keyed-"+e.ExecutionID
+				again := olderQueueEntry(fmt.Sprintf("exec-again-%d", i), device, business.ExecutionQueueStateQueued)
+				again.ParamHash, again.AlternateParamHash = plain, keyed
+				if format == "sealed" {
+					again = sealedReplacement(again, keyed)
+					again.AlternateParamHash = plain
+				}
+				var replaceErr, enqueueErr error
+				race(func() { _, replaceErr = store.ReplaceOlderFormat(ctx, sealedReplacement(e, keyed)) },
+					func() { enqueueErr = store.Enqueue(ctx, again) })
+				require.NoError(t, replaceErr)
+				if enqueueErr != nil {
+					require.ErrorIs(t, enqueueErr, business.ErrDuplicateQueuedExecution)
+				}
+				var queued int
+				require.NoError(t, db.QueryRow(`SELECT count(*) FROM cfgms_execution_queue
+					WHERE device_id = $1 AND state = 'queued'`, device).Scan(&queued))
+				if queued != 1 {
+					twice++
+				}
+			}
+			assert.Zero(t, twice, "rounds that queued the execution twice")
+		})
+	}
+}
+
+// The replace waits for the device's enqueue lock.
+func TestExecutionQueueStore_ReplaceOlderFormatHoldsTheEnqueueLock(t *testing.T) {
+	store, db := upgradeQueueStore(t)
+	ctx := context.Background()
+	e := olderQueueEntry("exec-locked", "device-locked", business.ExecutionQueueStateQueued)
+	require.NoError(t, store.Enqueue(ctx, e))
+	enqueue, err := db.Begin()
+	require.NoError(t, err)
+	defer func() { _ = enqueue.Rollback() }()
+	require.NoError(t, lockDeviceEnqueue(ctx, enqueue, e.DeviceID))
+
+	short, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+	_, err = store.ReplaceOlderFormat(short, sealedReplacement(e, "keyed-locked"))
+	require.Error(t, err)
+	assert.Contains(t, queueRowText(t, db, e.ExecutionID), "plain-exec-locked")
+
+	require.NoError(t, enqueue.Rollback())
+	replaced, err := store.ReplaceOlderFormat(ctx, sealedReplacement(e, "keyed-locked"))
+	require.NoError(t, err)
+	assert.True(t, replaced)
+}
+
+// Asking whether sealed entries are allowed does not wait for a node that holds
+// the schema version row, as one that starts does.
+func TestExecutionQueueStore_SealedEntriesAllowedTakesNoLock(t *testing.T) {
+	store, db := upgradeQueueStore(t)
+	insertNode(t, db, "node-old", 1, 0)
+	gate, err := db.Begin()
+	require.NoError(t, err)
+	defer func() { _ = gate.Rollback() }()
+	_, err = gate.Exec(`SELECT 1 FROM cfgms_schema_version WHERE id = 1 FOR UPDATE`)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	allowed, err := store.SealedEntriesAllowed(ctx)
+	require.NoError(t, err)
+	assert.False(t, allowed)
+}
+
+func TestExecutionQueueStore_SealedEntriesAllowed(t *testing.T) {
+	ctx := context.Background()
+	staleBy := (business.NodeRegistryStaleAfter + time.Minute).Seconds()
+	cases := map[string]struct {
+		block   func(t *testing.T, db *sql.DB)
+		release string
+	}{
+		"live node at version 1": {
+			block:   func(t *testing.T, db *sql.DB) { insertNode(t, db, "node-old", 1, 0) },
+			release: `UPDATE cfgms_node_registry SET updated_at = now() - ($1::double precision * interval '1 second')`,
+		},
+		"live node at version 0": {
+			block: func(t *testing.T, db *sql.DB) {
+				_, err := db.Exec(`INSERT INTO cfgms_node_registry (node_id, address) VALUES ('node-legacy', 'addr')`)
+				require.NoError(t, err)
+			},
+			release: `UPDATE cfgms_node_registry SET updated_at = now() - ($1::double precision * interval '1 second')`,
+		},
+		"recent gate pass at version 1": {
+			block: func(t *testing.T, db *sql.DB) {
+				require.NoError(t, checkSchemaVersion(context.Background(), db, schemaRange{SchemaVersion: 1}))
+			},
+			release: `UPDATE cfgms_schema_version SET recent_gate_at = now() - ($1::double precision * interval '1 second')`,
+		},
+	}
+	t.Run("no older node", func(t *testing.T) {
+		db := contractEnv(t, SchemaVersion, true)
+		store, err := NewDatabaseExecutionQueueStore(db, getTestConfig())
+		require.NoError(t, err)
+		allowed, err := store.AllowSealedEntries(ctx)
+		require.NoError(t, err)
+		assert.True(t, allowed)
+		requireUnchanged(t, db, 2, 3)
+	})
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			db := contractEnv(t, SchemaVersion, true)
+			store, err := NewDatabaseExecutionQueueStore(db, getTestConfig())
+			require.NoError(t, err)
+			tc.block(t, db)
+
+			allowed, err := store.AllowSealedEntries(ctx)
+			require.NoError(t, err)
+			assert.False(t, allowed)
+			requireUnchanged(t, db, 0, 0)
+
+			_, err = db.Exec(tc.release, staleBy)
+			require.NoError(t, err)
+			allowed, err = store.SealedEntriesAllowed(ctx)
+			require.NoError(t, err)
+			assert.False(t, allowed, "asking changes nothing")
+			allowed, err = store.AllowSealedEntries(ctx)
+			require.NoError(t, err)
+			assert.True(t, allowed, "the same store goes on once the older node is gone")
+
+			insertNode(t, db, "node-after", 1, 0)
+			allowed, err = store.SealedEntriesAllowed(ctx)
+			require.NoError(t, err)
+			assert.True(t, allowed, "stays allowed")
+		})
+	}
+}
+
+func TestScriptRunStore_ListsAndReplacesTextsInTheOlderForm(t *testing.T) {
+	db := contractEnv(t, SchemaVersion, true)
+	store, err := NewDatabaseScriptRunStore(db, getTestConfig())
+	require.NoError(t, err)
+	_, err = db.Exec(`DELETE FROM cfgms_script_runs`)
+	require.NoError(t, err)
+	ctx := context.Background()
+	sealed := business.SealedScriptRunTextPrefix + `{}}`
+	for id, text := range map[string]string{"run-a": "echo a", "run-b": "", "run-c": sealed, "run-d": "echo d", "run-e": "echo e"} {
+		require.NoError(t, store.CreateRun(ctx, &business.ScriptRun{
+			RunID: id, TenantID: "tenant-" + id, CreatedAt: time.Now(), Status: "completed", InlineContent: text,
+		}))
+	}
+
+	page, err := store.ListUnsealedText(ctx, "", 2)
+	require.NoError(t, err)
+	assert.Equal(t, []business.ScriptRunText{
+		{RunID: "run-a", TenantID: "tenant-run-a", Text: "echo a"}, {RunID: "run-d", TenantID: "tenant-run-d", Text: "echo d"},
+	}, page)
+	page, err = store.ListUnsealedText(ctx, "run-d", 2)
+	require.NoError(t, err)
+	assert.Equal(t, []business.ScriptRunText{{RunID: "run-e", TenantID: "tenant-run-e", Text: "echo e"}}, page)
+
+	require.NoError(t, store.ReplaceText(ctx, "run-a", "echo a", sealed))
+	require.NoError(t, store.ReplaceText(ctx, "run-d", "echo before", sealed))
+	got, err := store.GetRun(ctx, "run-a")
+	require.NoError(t, err)
+	assert.Equal(t, sealed, got.InlineContent)
+	got, err = store.GetRun(ctx, "run-d")
+	require.NoError(t, err)
+	assert.Equal(t, "echo d", got.InlineContent, "a text that changed since is left alone")
+}
+
+// A node at version 2 reads both sealed formats and lets them through; a node at
+// version 1 holds both back.
+func TestStoredFormats_BothWaitForTheirReaders(t *testing.T) {
+	for version, want := range map[int]bool{1: false, 2: true} {
+		t.Run(fmt.Sprintf("node at version %d", version), func(t *testing.T) {
+			db := contractEnv(t, SchemaVersion, true)
+			ctx := context.Background()
+			queue, err := NewDatabaseExecutionQueueStore(db, getTestConfig())
+			require.NoError(t, err)
+			runs, err := NewDatabaseScriptRunStore(db, getTestConfig())
+			require.NoError(t, err)
+			insertNode(t, db, "node-other", version, 0)
+
+			allowed, err := runs.AllowSealedText(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, want, allowed)
+			allowed, err = runs.SealedTextAllowed(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, want, allowed)
+			allowed, err = queue.AllowSealedEntries(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, want, allowed)
+		})
+	}
 }

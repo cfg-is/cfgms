@@ -15,7 +15,6 @@ import (
 	"github.com/gorilla/mux"
 
 	stewardtypes "github.com/cfgis/cfgms/features/config/stewardtypes"
-	"github.com/cfgis/cfgms/features/controller/fleet/selector"
 	"github.com/cfgis/cfgms/features/controller/service"
 	pkgconfig "github.com/cfgis/cfgms/pkg/config"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
@@ -146,10 +145,9 @@ func (s *Server) refuseRoleFragment(w http.ResponseWriter, fragment *stewardtype
 // first and its refusal is one fixed message, so the answer says nothing about whether
 // the named tenant exists.
 func (s *Server) refuseRoleSelector(w http.ResponseWriter, expr string) bool {
-	_, tenantPath, err := selector.Parse(expr)
-	if tenantPath != "" {
-		s.writeErrorResponse(w, http.StatusBadRequest,
-			"a role config selector takes no tenant path: a role applies to stewards of its own tenant only", "INVALID_SELECTOR")
+	_, err := service.ParseNewRoleSelector(expr)
+	if errors.Is(err, service.ErrRoleSelectorTenantPath) {
+		s.writeErrorResponse(w, http.StatusBadRequest, err.Error(), "INVALID_SELECTOR")
 		return true
 	}
 	if err != nil {

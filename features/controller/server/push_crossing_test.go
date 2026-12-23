@@ -32,6 +32,15 @@ func (brokenCrossingStore) HasActiveTenantCrossing(context.Context, string, stri
 	return false, errors.New("forced crossing lookup failure")
 }
 
+// unreadableStewardStore is a real steward store whose record list cannot be read.
+type unreadableStewardStore struct {
+	business.StewardStore
+}
+
+func (unreadableStewardStore) ListStewards(context.Context) ([]*business.StewardRecord, error) {
+	return nil, errors.New("forced steward list failure")
+}
+
 // seedPushCrossingTenants creates root > msp-a > client-1.
 func seedPushCrossingTenants(t *testing.T, srv *Server) {
 	t.Helper()
@@ -180,4 +189,53 @@ func TestServer_New_WiresPushDeliveryGateIntoDrainHook(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, business.DeliveryStatusRejected, row.DeliveryStatus)
 	assert.Equal(t, business.DeliveryDetailPushCrossingNotActive, row.DeliveryDetail)
+}
+
+// TestLeaderResumePendingPushes_StewardMovedThroughPeerNode: this node's registry entry
+// still names the root tenant, but the steward record names the client tenant a peer node
+// moved the steward to. The replay is judged on the record. When the record cannot be
+// read, a push that needs the decision is not sent and stays in progress.
+func TestLeaderResumePendingPushes_StewardMovedThroughPeerNode(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		boundary   business.PushCrossingBoundary
+		crossing   bool
+		unreadable bool
+		sent       bool
+		status     business.PushStatus
+	}{
+		{"no crossing", business.PushCrossingBoundarySubject, false, false, false, business.PushStatusFailed},
+		{"active crossing", business.PushCrossingBoundarySubject, true, false, true, business.PushStatusCompleted},
+		{"records unreadable", business.PushCrossingBoundarySubject, true, true, false, business.PushStatusInProgress},
+		{"records unreadable, unknown origin", business.PushCrossingBoundaryUnknown, true, true, false, business.PushStatusInProgress},
+		{"records unreadable, exempt caller", business.PushCrossingBoundaryExempt, false, true, true, business.PushStatusCompleted},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			srv, rcp := newResumeTestServer(t)
+			seedPushCrossingTenants(t, srv)
+			ctx := context.Background()
+			moved := registerResumeStewardInTenant(t, srv, "crossing-peer-moved", pushCrossingRoot)
+			store := srv.storageManager.GetStewardStore()
+			require.NoError(t, store.RegisterSteward(ctx, &business.StewardRecord{
+				ID: moved, TenantID: pushCrossingClient, Status: business.StewardStatusActive,
+			}))
+			seedInterruptedPush(t, srv, tt.boundary, moved)
+			if tt.crossing {
+				grantPushCrossing(t, srv)
+			}
+			if tt.unreadable {
+				srv.controllerService.SetStewardStore(unreadableStewardStore{store})
+			}
+
+			rcp.wg.Add(1) // a send that must not happen fails an assertion, not Done
+			srv.resumePendingPushes(ctx)
+
+			requirePushStatus(t, srv, tt.status)
+			if tt.sent {
+				assert.Equal(t, []string{moved}, rcp.ReceivedIDs())
+				return
+			}
+			assert.Empty(t, rcp.ReceivedIDs())
+		})
+	}
 }

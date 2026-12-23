@@ -281,9 +281,16 @@ type StewardInfo struct {
 	// alone: this node has had no contact. FleetStatus compares it with the time a
 	// record became lost, which no steward clock may decide.
 	LastContact time.Time
-	Status      string
-	Metrics     map[string]string
-	Token       string
+	// heartbeatWritten is when this node last finished writing a heartbeat of the
+	// steward to the durable record. A recorded heartbeat after it and after LastContact
+	// is one another node received (UseRecordedHeartbeat).
+	heartbeatWritten time.Time
+	// heartbeatRecorded is set by UseRecordedHeartbeat when LastHeartbeat was taken from
+	// the durable record. Never set on a registry entry.
+	heartbeatRecorded bool
+	Status            string
+	Metrics           map[string]string
+	Token             string
 
 	// ClockOffset is the steward's clock minus the controller's clock at the
 	// last heartbeat (negative when the steward is behind). Only meaningful
@@ -1643,34 +1650,10 @@ func (s *ControllerService) persistHeartbeat(stewardID, version string) {
 	if s.stewardStore == nil {
 		return
 	}
-	now := time.Now()
-
-	s.heartbeatPersistMu.Lock()
-	last, seen := s.heartbeatPersist[stewardID]
-	versionChanged := version != "" && version != last.version
-	if seen && !versionChanged && now.Sub(last.at) < heartbeatPersistInterval {
-		s.heartbeatPersistMu.Unlock()
+	version, writeVersion, due := s.claimHeartbeatWrite(stewardID, version)
+	if !due {
 		return
 	}
-	if s.heartbeatPersist == nil {
-		s.heartbeatPersist = make(map[string]heartbeatPersistState)
-	}
-	if version == "" {
-		version = last.version
-		versionChanged = false
-	}
-	// Record the attempt time now (rate limit, no duplicate concurrent writes) but
-	// keep the previously persisted version until the write succeeds, so a failed
-	// version write is retried on the next heartbeat.
-	s.heartbeatPersist[stewardID] = heartbeatPersistState{at: now, version: last.version}
-	s.heartbeatPersistMu.Unlock()
-
-	writeVersion := ""
-	if versionChanged {
-		writeVersion = version
-	}
-	// Persist the version only when it changed; an empty version leaves the
-	// stored value untouched.
 	if err := s.stewardStore.UpdateHeartbeat(context.Background(), stewardID, writeVersion); err != nil {
 		if errors.Is(err, business.ErrStewardNotFound) {
 			return
@@ -1680,11 +1663,51 @@ func (s *ControllerService) persistHeartbeat(stewardID, version string) {
 			"error", logging.SanitizeLogValue(err.Error()))
 		return
 	}
+	s.noteHeartbeatWritten(stewardID, version)
+}
+
+// claimHeartbeatWrite reports whether a heartbeat of the steward that carried version is
+// due to be written, and records the attempt when it is. It returns the version the record
+// holds after the write, and the version to write: empty, which leaves the stored value
+// untouched, unless it changed.
+func (s *ControllerService) claimHeartbeatWrite(stewardID, version string) (recordVersion, writeVersion string, due bool) {
+	now := time.Now()
+
 	s.heartbeatPersistMu.Lock()
+	defer s.heartbeatPersistMu.Unlock()
+	last, seen := s.heartbeatPersist[stewardID]
+	versionChanged := version != "" && version != last.version
+	if seen && !versionChanged && now.Sub(last.at) < heartbeatPersistInterval {
+		return "", "", false
+	}
+	if s.heartbeatPersist == nil {
+		s.heartbeatPersist = make(map[string]heartbeatPersistState)
+	}
+	// Record the attempt time now (rate limit, no duplicate concurrent writes) but
+	// keep the previously persisted version until the write succeeds, so a failed
+	// version write is retried on the next heartbeat.
+	s.heartbeatPersist[stewardID] = heartbeatPersistState{at: now, version: last.version}
+	if !versionChanged {
+		return last.version, "", true
+	}
+	return version, version, true
+}
+
+// noteHeartbeatWritten records that this node has just written a heartbeat of the steward
+// to its durable record, which now holds version.
+func (s *ControllerService) noteHeartbeatWritten(stewardID, version string) {
+	written := time.Now()
+	s.mu.Lock()
+	if info, ok := s.stewards[stewardID]; ok {
+		info.heartbeatWritten = written
+	}
+	s.mu.Unlock()
+
+	s.heartbeatPersistMu.Lock()
+	defer s.heartbeatPersistMu.Unlock()
 	st := s.heartbeatPersist[stewardID]
 	st.version = version
 	s.heartbeatPersist[stewardID] = st
-	s.heartbeatPersistMu.Unlock()
 }
 
 // EnsureSteward upserts a steward into the in-memory admin registry on an
@@ -2326,7 +2349,9 @@ func clusterTenantInScope(ctx context.Context, ancestry TenantAncestryFunc, logg
 //
 // Live-takes-precedence rule: a steward actively connected to this node is
 // never overwritten by a possibly stale durable read for the same ID, except its
-// status where FleetStatus says the durable record knows better.
+// status where FleetStatus says the durable record knows better, and its tenant
+// where one is recorded (fleetSources.recordedTenant): a move made through a peer
+// node changes the durable stores, not this node's entry.
 //
 // Degradation: a list-level failure (ListDeviceTenants, ListAllDeviceIDs,
 // ListStewards) degrades the entire class of devices that source would
@@ -2344,18 +2369,33 @@ func (s *ControllerService) ListFleetStewards(ctx context.Context) []*StewardInf
 	return stewards
 }
 
-// errFleetSourcesUnreadable is returned by ListFleetStewardsCheckedFor when a
-// durable fleet source, or the steward's own DNA, could not be read.
+// ListFleetStewardsWithRecordedTenant is ListFleetStewards for a caller that decides
+// on the tenant of each steward before it sends to it (ADR-025). When the steward
+// records could not be read it returns an error and no list: the tenant this node
+// remembers may be one the steward has left. A steward with no record keeps its
+// remembered tenant: a move needs a record.
+func (s *ControllerService) ListFleetStewardsWithRecordedTenant(ctx context.Context) ([]*StewardInfo, error) {
+	stewards, faults := s.listFleetStewards(ctx)
+	if faults.recordsUnread {
+		return nil, fmt.Errorf("steward records: %w", errFleetSourcesUnreadable)
+	}
+	return stewards, nil
+}
+
+// errFleetSourcesUnreadable is returned when a durable fleet source, or for
+// ListFleetStewardsCheckedFor the steward's own DNA, could not be read.
 var errFleetSourcesUnreadable = errors.New("durable fleet sources could not be read")
 
 // fleetReadFaults are the durable reads a fleet list could not make: whole
 // sources (ListDeviceTenants, ListAllDeviceIDs, ListStewards), which can leave
 // any device out or incomplete, and the devices whose DNA could not be read (a
 // failed per-device read, or a registry entry whose warm-load DNA read failed
-// and that has not synced DNA since).
+// and that has not synced DNA since). recordsUnread is set when ListStewards is one of
+// the failed sources.
 type fleetReadFaults struct {
-	sources int
-	devices map[string]struct{}
+	sources       int
+	recordsUnread bool
+	devices       map[string]struct{}
 }
 
 // unreadDevice records deviceID as a device whose DNA could not be read.
@@ -2445,24 +2485,17 @@ func (s *ControllerService) listFleetStewards(ctx context.Context) ([]*StewardIn
 	liveSnap := s.liveStewardsSnapshot()
 	src := s.loadFleetSources(ctx)
 	allDevices := src.deviceUnion(liveSnap)
-	faults := fleetReadFaults{sources: src.faults}
+	faults := fleetReadFaults{sources: src.faults, recordsUnread: src.recordsUnread}
 
 	result := make([]*StewardInfo, 0, len(allDevices))
 	for deviceID := range allDevices {
-		// Live entry wins unconditionally — augment with tags and move on.
+		var entry *StewardInfo
+		var readOK bool
 		if live, ok := liveSnap[deviceID]; ok {
-			if live.dnaUnread {
-				faults.unreadDevice(deviceID)
-			}
-			if clusterTenantInScope(ctx, s.tenantAncestry, s.logger, callerTenant, live.TenantID) {
-				entry := *live
-				entry.Tags = s.fleetTagsCopy(deviceID, entry.Tags)
-				entry.Status = FleetStatus(live.Status, live.LastContact, src.stewardByID[deviceID])
-				result = append(result, &entry)
-			}
-			continue
+			entry, readOK = s.liveFleetEntry(ctx, src, live, callerTenant), !live.dnaUnread
+		} else {
+			entry, readOK = s.durableFleetEntry(ctx, src, deviceID, callerTenant)
 		}
-		entry, readOK := s.durableFleetEntry(ctx, src, deviceID, callerTenant)
 		if !readOK {
 			faults.unreadDevice(deviceID)
 		}
@@ -2473,27 +2506,36 @@ func (s *ControllerService) listFleetStewards(ctx context.Context) ([]*StewardIn
 	return result, faults
 }
 
+// liveFleetEntry builds the fleet entry of a steward from live, its entry on this
+// node, with the tenant, status and heartbeat the durable sources know better and the
+// controller tags. It returns nil when the tenant is outside the caller's scope.
+func (s *ControllerService) liveFleetEntry(ctx context.Context, src fleetSources, live *StewardInfo, callerTenant string) *StewardInfo {
+	entry := *live
+	if recorded := src.recordedTenant(live.ID); recorded != "" {
+		entry.TenantID = recorded
+	}
+	if !clusterTenantInScope(ctx, s.tenantAncestry, s.logger, callerTenant, entry.TenantID) {
+		return nil
+	}
+	rec := src.stewardByID[live.ID]
+	entry.Tags = s.fleetTagsCopy(live.ID, entry.Tags)
+	entry.Status = FleetStatus(live.Status, live.LastContact, rec)
+	entry.UseRecordedHeartbeat(rec)
+	return &entry
+}
+
 // durableFleetEntry builds the fleet entry of deviceID, which has no live
 // entry on this node, from the durable sources. It returns nil for a device
 // whose tenant cannot be resolved or is outside the caller's scope, and
 // reports whether its DNA read succeeded.
 func (s *ControllerService) durableFleetEntry(ctx context.Context, src fleetSources, deviceID, callerTenant string) (*StewardInfo, bool) {
-	// Tenant from the dedicated device_tenant mapping is authoritative (Issue #3324).
-	var tenantID string
-	if src.tenantMapReadable {
-		tenantID = src.tenantMap[deviceID]
-	}
-
 	dna, storedAt, status, dnaRecordTenant, readOK := s.latestDNAForFleet(ctx, deviceID)
 
-	// Merge StewardStore data: lifecycle status and tenant are authoritative
-	// sources for enrolled stewards (Issue #3403). The fleet registry is
-	// rewritten on a tenant move (StewardStore.UpdateStewardTenant), so it
-	// ranks ahead of dna_history for tenant resolution. The durable record
-	// carries the version persistHeartbeat and the launcher identity
-	// RecordLauncherIdentity wrote; a steward attached to a peer node has no
-	// live entry on this node.
-	facts := mergeStewardRecord(registryFacts{tenantID: tenantID, status: status, storedAt: storedAt}, src.stewardByID[deviceID])
+	// Merge StewardStore data: its lifecycle status is authoritative for enrolled
+	// stewards (Issue #3403). The durable record carries the version
+	// persistHeartbeat and the launcher identity RecordLauncherIdentity wrote; a
+	// steward attached to a peer node has no live entry on this node.
+	facts := mergeStewardRecord(registryFacts{tenantID: src.recordedTenant(deviceID), status: status, storedAt: storedAt}, src.stewardByID[deviceID])
 
 	// Last resort: the tenant recorded on the DNA history record. This covers
 	// devices that predate the device_tenant migration and have no fleet
@@ -2514,6 +2556,7 @@ func (s *ControllerService) durableFleetEntry(ctx context.Context, src fleetSour
 	}
 
 	entry := facts.stewardInfo(deviceID, dna)
+	entry.UseRecordedHeartbeat(src.stewardByID[deviceID])
 	entry.Tags = s.fleetTagsCopy(deviceID, entry.Tags)
 	return entry, readOK
 }
@@ -2521,13 +2564,24 @@ func (s *ControllerService) durableFleetEntry(ctx context.Context, src fleetSour
 // fleetSources are the durable sources ListFleetStewards unions: the
 // device_tenant mapping (tenantMapReadable reports whether it was read), the
 // DNA history device IDs and the steward store records by ID, with the number
-// of source reads that failed.
+// of source reads that failed and whether the steward records are among them.
 type fleetSources struct {
 	tenantMap         map[string]string
 	tenantMapReadable bool
 	deviceIDs         []string
 	stewardByID       map[string]*business.StewardRecord
 	faults            int
+	recordsUnread     bool
+}
+
+// recordedTenant returns the tenant durable storage holds for deviceID, or "" when it
+// holds none. A move writes the steward record first and the device_tenant mapping after
+// it (handleMoveSteward), so the record decides; the mapping covers a device without one.
+func (src fleetSources) recordedTenant(deviceID string) string {
+	if rec := src.stewardByID[deviceID]; rec != nil && rec.TenantID != "" {
+		return rec.TenantID
+	}
+	return src.tenantMap[deviceID]
 }
 
 // deviceUnion returns the union of all known device IDs across every source
@@ -2582,6 +2636,7 @@ func (s *ControllerService) loadFleetSources(ctx context.Context) fleetSources {
 			s.logger.Warn("ListFleetStewards: failed to list stewards from durable store",
 				"error", logging.SanitizeLogValue(listErr.Error()))
 			src.faults++
+			src.recordsUnread = true
 		}
 		src.stewardByID = make(map[string]*business.StewardRecord, len(recs))
 		for _, rec := range recs {
@@ -2701,6 +2756,39 @@ func recordedLostSince(lastContact time.Time, rec *business.StewardRecord) bool 
 		return false
 	}
 	return !rec.LastSeen.Before(lastContact) || time.Since(lastContact) > stewardOfflineAfter
+}
+
+// UseRecordedHeartbeat gives i, a copy of a registry entry or an entry built from
+// storage, the last heartbeat in the durable record rec (nil when there is none) when
+// this node did not receive it since it started: this node has had no contact with the steward for
+// stewardOfflineAfter, and the record has a heartbeat later than that contact and than
+// this node's own last write to it. A node that serves the steward, or served it last,
+// keeps the time it received, until it restarts: an entry loaded from storage has no time of
+// its own to keep. The record's LastSeen is not used, because a change of
+// status sets it too. A record with no heartbeat leaves i unchanged.
+func (i *StewardInfo) UseRecordedHeartbeat(rec *business.StewardRecord) {
+	if rec == nil || time.Since(i.LastContact) <= stewardOfflineAfter ||
+		!rec.LastHeartbeatAt.After(i.LastContact) || !rec.LastHeartbeatAt.After(i.heartbeatWritten) {
+		return
+	}
+	i.LastHeartbeat = rec.LastHeartbeatAt
+	i.heartbeatRecorded = true
+}
+
+// Live reports whether the steward i, an entry of the fleet list, counts as online: it is
+// not lost and its last heartbeat is no older than stewardOfflineAfter. A heartbeat taken
+// from the durable record can be heartbeatPersistInterval behind the last one received,
+// because a node skips the write of a heartbeat that soon after the last write, so it may
+// be that much older.
+func (i *StewardInfo) Live() bool {
+	if i.Status == string(business.StewardStatusLost) {
+		return false
+	}
+	limit := stewardOfflineAfter
+	if i.heartbeatRecorded {
+		limit += heartbeatPersistInterval
+	}
+	return time.Since(i.LastHeartbeat) <= limit
 }
 
 // mergeStewardRecord applies a durable steward record to facts gathered from

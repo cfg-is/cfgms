@@ -217,6 +217,8 @@ Use the `?q=` selector parameter to narrow further (e.g. `?q=root/msp-a/all` or 
 
 <a id="steward-status"></a>**`status` and `lost`.** A steward that is `lost` in its durable record and has had no contact with the answering controller node since is `lost` in every list, detail, count and selector: this list with and without `?q=`, `GET /api/v1/stewards/{id}`, the `unreachable` count of `GET /api/v1/fleet/health` and every other route that shows a steward's fleet status. This includes the node the steward was last connected to. Two times decide it, both controller times: the time the record became `lost`, and the time this node last received a registration, connection or heartbeat from the steward. `last_seen` is not one of them; for a steward this node served it can be the send time on the steward's clock. A steward whose record another node marked `lost` does not show `lost` here while its last contact with this node is later than that and no older than 60 seconds. Just after a steward moved to this node it can show `lost` until this node next writes a heartbeat to the record: at most 30 seconds plus one heartbeat interval, and dependent on the clock skew between the controller nodes; see [Fleet Status](../architecture/controller-operating-model.md#fleet-status).
 
+**`last_seen`** is the steward's last heartbeat, in the list, in the detail and in every other route that returns it from the fleet. A controller node that has not heard from the steward for 60 seconds shows the last heartbeat in the durable record when that is later than its own; the record can be 30 seconds plus one heartbeat interval old while the steward keeps heartbeating. A change of status, such as becoming `lost`, does not move it. A steward that has never sent a heartbeat shows the time it registered, connected or stored its DNA.
+
 By default, **operator-hidden** and **quarantined** stewards are excluded from the response. Use the visibility query parameters to re-include them.
 
 **Authentication:** Required  
@@ -393,8 +395,8 @@ Return tenant-scoped counts of stewards by health classification.
 
 | Bucket | Condition |
 |--------|-----------|
-| `healthy` | `status == "active"` and heartbeat within 5 minutes |
-| `degraded` | `status == "active"` and heartbeat older than 5 minutes |
+| `healthy` | `status == "active"` and last heartbeat, on any controller node, within 5 minutes |
+| `degraded` | `status == "active"` and last heartbeat, on any controller node, older than 5 minutes |
 | `unreachable` | `status == "lost"`: lost in the durable record with no contact on this node since (see [`status` and `lost`](#steward-status)) |
 | `hidden` | `hidden == true` (excluded from healthy/degraded/unreachable buckets) |
 
@@ -591,6 +593,7 @@ The later delivery of a push that is recorded as made by a tenant-scoped caller 
 | `401` | Tenant-crossing challenge (see [Tenant Scope](#tenant-scope)): a root caller without a crossing for `tenant_id`, for the tenant a selector's path is judged on (see [Tenant-path scoping](../administration/cli-selectors.md#tenant-path-scoping)), or for the tenant of a matched steward. A caller admitted to `tenant_id` gets `403` for a path outside its subtree |
 | `403` | Tenant-scoped caller submitted a `tenant_id` different from their own, or the selector's tenant path does not name `tenant_id` or a tenant below it (whatever crossing a root caller holds on the tenant it names) |
 | `404` | `STEWARD_NOT_FOUND`: the controller could not confirm that the tenant of a matched steward is one the caller may reach |
+| `500` | The fleet could not be searched, or the records that hold the stewards' tenants could not be read; nothing is recorded or sent |
 | `503` | The tenant hierarchy could not be read for the selector's tenant path |
 
 **Response (202 Accepted):**
@@ -2901,7 +2904,7 @@ List the role configs of the target tenant (`tenant` query parameter).
 
 **Response:** `data` is the array of valid role configs. A role config that cannot be read or parsed is not omitted: it is reported in a top-level `errors` array, a sibling of `data`, with one `{name, reason}` item per broken role. `reason` is a fixed string (`malformed role config`), never the raw parse error. `errors` is absent when every role is readable.
 
-A role config that is applied to no steward because its selector names a tenant other than the role's own stays in `data` and carries `not_applied`, a string with a fixed reason. The field is computed on read, reports this case only, and is absent from every other role. `GET /api/v1/roles/{name}` returns the same field. To repair such a role, create it again under the same name with a selector without a tenant path.
+A role config that is applied to no steward because its selector names a tenant other than the role's own stays in `data` and carries `not_applied`, a string with a fixed reason. The field is computed on read, reports this case only, and is absent from every other role. `GET /api/v1/roles/{name}` returns the same field. To repair such a role, create it again under the same name with a selector without a tenant path. When git sync wrote the role, correct its file at the git origin instead.
 
 ```json
 {
@@ -4890,7 +4893,7 @@ Returns 404 under the same conditions as `GET /api/v1/clusters/{name}`.
 |--------|---------|
 | `present-with-live-owner` | Declared resource exists in the registry with a heartbeat-live owner. |
 | `declared-but-missing` | Declared in `cluster-policies` but no registry entry (create-coverage gap). Non-owner stewards' compliant-by-delegation abstain is **not safe** here. |
-| `orphan-dead-owner` | Registry entry exists but owner's last heartbeat exceeds 60 s. |
+| `orphan-dead-owner` | Registry entry exists but the owner is `lost`, or its last heartbeat is older than 60 s (90 s when it was taken from the durable record, which is written at most every 30 s). |
 | `split-brain` | Multiple cluster members report different owner values for the same role; all claims listed in `all_owner_claims`. |
 
 **Alert severity:**

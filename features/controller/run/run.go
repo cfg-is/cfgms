@@ -319,13 +319,15 @@ type RunStore interface {
 // RunStoreSQL is the SQLite-backed implementation of RunStore.
 // Call Init before any other method — it creates tables and indexes idempotently.
 type RunStoreSQL struct {
-	db *sql.DB
+	db                *sql.DB
+	compactMaxBytes   int64
+	tooLargeToCompact bool // eraseReplaced only
 }
 
 // NewRunStoreSQL creates a RunStoreSQL that uses db for persistence.
 // The caller must call Init before any other method.
 func NewRunStoreSQL(db *sql.DB) *RunStoreSQL {
-	return &RunStoreSQL{db: db}
+	return &RunStoreSQL{db: db, compactMaxBytes: defaultCompactMaxBytes}
 }
 
 // NewRunStoreSQLFromDSN opens a SQLite database at dsn through sqlitefile.Open and
@@ -337,11 +339,11 @@ func NewRunStoreSQLFromDSN(dsn string) (*RunStoreSQL, error) {
 	if err != nil {
 		return nil, fmt.Errorf("run store: open sqlite %s: %w", dsn, err)
 	}
-	return &RunStoreSQL{db: db}, nil
+	return NewRunStoreSQL(db), nil
 }
 
-// Init creates the script_runs, script_run_jobs, and execution_grants tables and
-// their indexes if they do not already exist. Safe to call multiple times (idempotent).
+// Init creates the script_runs, script_run_jobs, execution_grants and
+// script_run_text_erase tables and their indexes if they do not already exist. Safe to call multiple times (idempotent).
 func (s *RunStoreSQL) Init(_ context.Context) error {
 	const createRuns = `
 CREATE TABLE IF NOT EXISTS script_runs (
@@ -398,8 +400,14 @@ CREATE TABLE IF NOT EXISTS execution_grants (
 );`
 	const createGrantsIndex = `
 CREATE INDEX IF NOT EXISTS idx_eg_device ON execution_grants(device_id, execution_id);`
+	// One row while the database file still has to be compacted (eraseReplaced).
+	const createTextErase = `
+CREATE TABLE IF NOT EXISTS script_run_text_erase (
+    id        INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
+    compacted INTEGER NOT NULL
+);`
 
-	for _, stmt := range []string{createRuns, createJobs, createJobsIndex, createGrants, createGrantsIndex} {
+	for _, stmt := range []string{createRuns, createJobs, createJobsIndex, createGrants, createGrantsIndex, createTextErase} {
 		if _, err := s.db.Exec(stmt); err != nil {
 			return fmt.Errorf("run store init: %w", err)
 		}
