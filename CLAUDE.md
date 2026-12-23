@@ -220,7 +220,7 @@ all validation. Do not promise an instant or fixed-duration merge path.
 **Merging:** Use `.claude/tooling/scripts/po-act.sh enqueue <PR>` after the applicable
 review and validation. It checks author trust and binds the action to a head SHA.
 The merge queue validates the combined revision; do not treat a merge itself as
-proof that every real scan ran. Acceptance review with findings cannot auto-merge.
+proof that every real scan ran. Acceptance review with a FAIL cannot auto-merge. A PASS lists findings that cannot hurt under `### Findings to repair`; the owner repairs them and the epic does not close before that.
 
 **Local coverage:** `make test-complete` includes local comprehensive checks,
 Docker integration and E2E targets. `make test-agent-complete` does not run the
