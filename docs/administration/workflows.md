@@ -279,7 +279,7 @@ Prints `Workflow patch-linux-fleet is no longer shared (was version 1.2.0). Runs
 Publish one stored workflow version by driving the controller's publish ceremony
 (`POST /api/v1/workflows/{id}/versions/{version}/publish/begin` and `/finish`) with a
 software authenticator, then print the resulting publication: name, version, content
-hash and signer.
+hash, signer and the workflows it calls.
 
 ```bash
 cfg workflow publish <id> <version> --authenticator <name>
@@ -352,7 +352,7 @@ Workflow published
 There is one `Calls:` line per called workflow, and none for a version that calls no
 workflow. In the web console's workflow builder, Publish on a calling version first lists
 the called versions under "This also approves:" and opens the passkey prompt only after
-you continue; once published, the chip next to Publish lists the same versions ("Calls
+you continue; once published, the text next to the publication chip lists the same versions ("Calls
 collect-logs 1.4.0").
 
 A refusal from the controller exits non-zero and names the step, the HTTP status and the

@@ -127,16 +127,8 @@ func (s *Server) writeStewardFromDurableRecord(w http.ResponseWriter, r *http.Re
 		KeyProtectionLevel: rec.KeyProtectionLevel,
 		KeyAlgorithm:       effectiveKeyAlgorithm(rec.KeyAlgorithm),
 		HealthReasons:      healthReasonsFromRecord(rec),
-		LauncherVersion:    rec.LauncherVersion,
-		LauncherSHA256:     rec.LauncherSHA256,
-
-		LauncherChangeState:   rec.LauncherChangeState,
-		LauncherChangeVersion: rec.LauncherChangeVersion,
-
-		LauncherDeclaredVersion: rec.LauncherDeclaredVersion,
-		LauncherPlacementState:  rec.LauncherPlacementState,
-		LauncherPlacementError:  rec.LauncherPlacementError,
 	}
+	setLauncherView(&info, business.LauncherReportOf(rec))
 	s.attachTamperCodesTo(r.Context(), &info)
 	s.writeSuccessResponse(w, info)
 }

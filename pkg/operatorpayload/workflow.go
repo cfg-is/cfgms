@@ -78,8 +78,8 @@ type WorkflowCallBinding struct {
 }
 
 // workflowContent fixes the key order of the canonical JSON. script_bindings and
-// workflow_bindings are omitted when there are none, so a version without script steps
-// or workflow calls signs the same bytes it always did.
+// workflow_bindings are omitted when there are none, so a version with neither script
+// steps nor workflow calls signs the same bytes it always did.
 type workflowContent struct {
 	V                int                     `json:"v"`
 	TenantID         string                  `json:"tenant_id"`

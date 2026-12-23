@@ -73,6 +73,9 @@ const (
 	flowUnapprovedLauncher = "v1.6.0"
 )
 
+// flowPlacementFailed is the steward's warning for a launcher placement that failed.
+const flowPlacementFailed = "Launcher convergence: placement failed; retrying on the next convergence tick"
+
 // flowController is a running controller and its addresses.
 type flowController struct {
 	ctrl *server.Server
@@ -282,6 +285,14 @@ type flowSteward struct {
 // and connects it.
 func connectFlowSteward(t *testing.T, base string, reg *stewardregistration.RegistrationResponse, publisher trust.TrustStore) *flowSteward {
 	t.Helper()
+	return connectFlowStewardVia(t, base, reg.TransportAddress, reg, publisher)
+}
+
+// connectFlowStewardVia is connectFlowSteward with the steward dialling the
+// controller's transport at transportAddr instead of the address its registration
+// returned.
+func connectFlowStewardVia(t *testing.T, base, transportAddr string, reg *stewardregistration.RegistrationResponse, publisher trust.TrustStore) *flowSteward {
+	t.Helper()
 	t.Setenv(version.EnvStewardLauncherManaged, "1")
 	t.Setenv(version.EnvLauncherVersion, flowRunningLauncher)
 
@@ -313,7 +324,7 @@ func connectFlowSteward(t *testing.T, base string, reg *stewardregistration.Regi
 
 	dataPlane := dpgrpc.New()
 	c, err := client.NewTransportClient(&client.TransportConfig{
-		ControllerURL:              reg.TransportAddress,
+		ControllerURL:              transportAddr,
 		ControllerHTTPSBaseURL:     base,
 		TLSCertPath:                tlsDir,
 		CACertPEM:                  reg.CACert,
@@ -475,13 +486,12 @@ func TestLauncherRolloutFlow_DeclarationReachesPlacement(t *testing.T) {
 	// its signature and places nothing.
 	rec = driver.StartLauncherRollout(distrusting.id, flowDeclaredLauncher)
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-	const placementFailed = "Launcher convergence: placement failed; retrying on the next convergence tick"
 	distrusting.waitPlacement(t, "the refused placement", func() bool {
-		_, ok := distrusting.log.FindWarn(placementFailed)
+		_, ok := distrusting.log.FindWarn(flowPlacementFailed)
 		return ok
 	})
 	distrusting.assertDeliveredBySyncConfig(t, driver)
-	refusal, _ := distrusting.log.FindWarn(placementFailed)
+	refusal, _ := distrusting.log.FindWarn(flowPlacementFailed)
 	t.Logf("refused placement: %v", refusal["error"])
 	assert.Contains(t, refusal["error"], "launcher signature", "the placement is refused for its signature")
 	assert.Equal(t, flowDeclaredLauncher, refusal["desired_launcher_version"])

@@ -238,7 +238,7 @@ const maxComposedWorkflowsPerExecution = 64
 
 // MaxBoundWorkflowCalls bounds how many distinct workflows one published version may
 // call (ResolveWorkflowBindings): publishing a version that calls more is refused before
-// any store read, so one publish reads and verifies at most this many called workflows.
+// any called workflow is read, so one publish reads and verifies at most this many called workflows.
 // It equals maxComposedWorkflowsPerExecution, the most composed workflows one execution
 // may start.
 const MaxBoundWorkflowCalls = maxComposedWorkflowsPerExecution

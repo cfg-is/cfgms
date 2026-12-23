@@ -83,9 +83,10 @@ const (
 
 // Result codes recorded on JobRecord.ResultCode. The steward-action codes from
 // "ok" to "failed" are reported by the steward; the others are recorded by the
-// controller. "refused", "not_delivered" and "rejected" can also end a script
-// job; "deduplicated" ends only a library script or inline command job;
-// "expired" and "no_result" can also end a script job.
+// controller. "refused", "not_delivered", "rejected" and
+// "locked_run_unsupported" can also end a script job; "deduplicated" ends only a
+// library script or inline command job; "expired" and "no_result" can also end a
+// script job.
 const (
 	ResultCodeOK             = "ok"
 	ResultCodeSelfProtect    = "self_protect"
@@ -108,6 +109,11 @@ const (
 	// a dispatched execute_script on its receive path: nothing ran. Like
 	// "refused" it is never accepted from a steward as a result.
 	ResultCodeRejected = "rejected"
+	// ResultCodeLockedRunUnsupported is recorded by the controller when a locked
+	// steward's version does not declare the locked library run feature, so the
+	// library script was not sent to it: nothing ran. Like "refused" it is never
+	// accepted from a steward as a result.
+	ResultCodeLockedRunUnsupported = "locked_run_unsupported"
 	// ResultCodeDeduplicated is recorded by the controller when a library script
 	// or inline command run found the same execution already queued and not yet
 	// sent for the device: nothing was queued for the job, which ends cancelled,
@@ -181,9 +187,10 @@ type JobRecord struct {
 
 	// ResultCode is the steward-action outcome (Issue #4625). A script job carries
 	// one only when the controller ended it: "rejected" when the steward refused
-	// the command, "refused" or "not_delivered", "deduplicated" on a cancelled
-	// library script or inline command job whose execution was already queued, or
-	// "expired" or "no_result" on a script job whose queue entry expired;
+	// the command, "refused", "not_delivered" or "locked_run_unsupported",
+	// "deduplicated" on a cancelled library script or inline command job whose
+	// execution was already queued, or "expired" or "no_result" on a script job
+	// whose queue entry expired;
 	// otherwise it is empty for scripts.
 	// DispatchedAt is when an action job was handed to its steward, or when a
 	// script job's command was first handed to its steward.
@@ -1478,6 +1485,17 @@ func (m *Manager) RecordJobUnsupported(ctx context.Context, runID, jobID, execut
 	return m.recordControllerFailure(ctx, runID, jobID, executionID, ResultCodeUnsupported, ResultCodeDetail(ResultCodeUnsupported))
 }
 
+// RecordJobLockedRunUnsupported ends a library script job whose target is locked
+// down and runs a steward version that cannot run a library script while locked.
+// The job records result code "locked_run_unsupported" with the
+// controller-assigned detail text and the run advances as for a failed job; the
+// command was never sent. The code is assigned here only: NormalizeResultCode
+// maps a steward-reported "locked_run_unsupported" to failed.
+func (m *Manager) RecordJobLockedRunUnsupported(ctx context.Context, runID, jobID, executionID string) error {
+	return m.recordControllerFailure(ctx, runID, jobID, executionID, ResultCodeLockedRunUnsupported,
+		ResultCodeDetail(ResultCodeLockedRunUnsupported))
+}
+
 // RecordJobRejected ends a job whose execute_script the steward refused on its
 // receive path, so nothing ran. The job records result code "rejected", exit
 // code 1 and RejectedDetail(reason) as its stderr, and the run advances as for a
@@ -1541,6 +1559,8 @@ func ResultCodeDetail(code string) string {
 		return "steward too old: it does not support this action"
 	case ResultCodeRejected:
 		return rejectedDetailPrefix
+	case ResultCodeLockedRunUnsupported:
+		return "this steward's version cannot run a library script while it is locked down; update the steward"
 	case ResultCodeDeduplicated:
 		return "not run: the same script run was already queued for this device"
 	}

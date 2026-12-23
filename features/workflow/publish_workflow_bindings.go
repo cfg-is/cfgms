@@ -21,8 +21,9 @@ type WorkflowBinding = operatorpayload.WorkflowCallBinding
 
 // ErrWorkflowReferenceUnresolved is returned, wrapped, when a version being published
 // calls a workflow that cannot be bound: a call by workflow_path, a call that names no
-// workflow, a name in the script-run namespace, or a name of which the workflow's tenant
-// holds no version whose Publication verifies now.
+// workflow, a name in the script-run namespace, a name of which the workflow's tenant
+// holds no version that is not deprecated and whose Publication verifies now, more than
+// MaxBoundWorkflowCalls distinct calls, or a definition nested too deeply to inspect.
 var ErrWorkflowReferenceUnresolved = errors.New("workflow reference does not resolve")
 
 // WorkflowBindingLookup is what ResolveWorkflowBindings reads a called workflow's

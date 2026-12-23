@@ -200,9 +200,11 @@ var stewardActionResultTexts = map[string]string{
 	"not_delivered":   "not delivered",
 	"rejected":        "rejected by steward",
 	"deduplicated":    "not run: already queued",
-	"failed":          "failed",
-	"expired":         "expired, not run",
-	"no_result":       "sent, no result reported: the action may have run",
+	"locked_run_unsupported": "this steward's version cannot run a library script while it is locked down; " +
+		"update the steward",
+	"failed":    "failed",
+	"expired":   "expired, not run",
+	"no_result": "sent, no result reported: the action may have run",
 }
 
 // stewardActionResultText is the plain-words text for a controller result code.
