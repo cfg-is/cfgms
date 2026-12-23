@@ -17,14 +17,18 @@ import (
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
-// A called workflow passes the same version checks as the workflow that calls it. A start
-// that runs only the one version it names (a trigger's fire or run now, a start under an
-// automation grant, a run of a shared version) is refused calls_other_workflows when that
-// version calls other workflows, and a trigger is never set up on one. In a person's own
-// run, each called version is checked when it loads, as a direct start of it would be.
-// These tests use the real server, accounts, tenant tree, workflow, trigger, grant,
-// approval and execution stores, the real engine with the controller's check, and versions
-// published through the real publish ceremony.
+// A called workflow passes the same version checks as the workflow that calls it, and a
+// run calls each workflow at the version its publication binds. A start that runs only
+// the one version it names (a trigger's fire or run now, a start under an automation
+// grant, a run of a shared version) is refused calls_other_workflows when that version
+// calls other workflows its Publication does not bind (a draft, or a version published
+// before publications bound the workflows they call), and a trigger is never set up on
+// one. In a person's own run of an unpublished version, each called version is checked
+// when it loads, as a direct start of it would be. The bound cases are in
+// called_workflow_bound_test.go. These tests use the real server, accounts, tenant tree,
+// workflow, trigger, grant, approval and execution stores, the real engine with the
+// controller's check, and versions published through the real publish ceremony (or, for
+// a publication made before bindings existed, signed by a real passkey without them).
 
 // callStep is a workflow step that calls child.
 func callStep(name, child string) workflow.Step {
@@ -66,7 +70,25 @@ func (f *triggerSetupFixture) publishTriggerChild(t *testing.T, version, step st
 // controller does, with the controller's check of each called version.
 func composeAsTheController(engine *workflow.Engine, s *Server, h *WorkflowHandler) {
 	engine.SetWorkflowResolver(workflow.NewStoreWorkflowResolver(h.configStore))
+	engine.SetWorkflowVersionResolver(workflow.NewStoreWorkflowVersionResolver(h.configStore))
 	engine.SetComposedWorkflowCheck(workflow.NewComposedWorkflowCheck(s.VerifyWorkflowPublication))
+}
+
+// engineVerifierOf is the engine's publication verifier as the composition root wires
+// it: srv.VerifyWorkflowPublication in the tenant the engine names.
+func engineVerifierOf(srv *Server) workflow.PublicationVerifier {
+	return func(ctx context.Context, vw *workflow.VersionedWorkflow) error {
+		return srv.VerifyWorkflowPublication(ctx, workflow.PublicationTenant(ctx), vw)
+	}
+}
+
+// legacyPublishVersion stores vw in ts-msp-a and gives it a Publication made as the
+// controller made one before workflow bindings existed (legacyPublishIn), signed by a
+// publisher of its own.
+func (f *triggerSetupFixture) legacyPublishVersion(t *testing.T, vw *workflow.VersionedWorkflow) {
+	t.Helper()
+	require.NoError(t, f.pub.store.StoreWorkflow(context.Background(), vw))
+	legacyPublishIn(t, f.pub.store, newSharePublisher(t, f.server, tsMSPA, "ts-legacy-publisher"), tsMSPA, vw.Name, vw.SemanticVersion.String())
 }
 
 // storedTrigger reads trigger id as stored, as caller.
@@ -77,15 +99,18 @@ func (f *triggerSetupFixture) storedTrigger(t *testing.T, caller *Principal, id 
 	return got
 }
 
-// TestCalledWorkflow_TriggerSetupRefusesACallingVersion: a create, an update that pins a
-// calling version, a claim of a trigger pinned to one and a create under grant authority
-// are refused calls_other_workflows (ErrSetupInvalid, a 400 naming the code); nothing is
-// stored or changed. A claim that pins a version calling none is allowed.
-func TestCalledWorkflow_TriggerSetupRefusesACallingVersion(t *testing.T) {
+// TestCalledWorkflow_TriggerSetupRefusesAnUnboundCallingVersion: a create, an update
+// that pins a calling version published before publications bound the workflows they
+// call, a claim of a trigger pinned to one and a create under grant authority are refused
+// calls_other_workflows (ErrSetupInvalid, a 400 naming the code); nothing is stored or
+// changed. A draft calling version is refused the same way. A claim that pins a version
+// calling none is allowed.
+func TestCalledWorkflow_TriggerSetupRefusesAnUnboundCallingVersion(t *testing.T) {
 	f := newTriggerSetupFixture(t)
 	f.publish(t, "1.0.0", true)
 	f.publishTriggerChild(t, "1.0.0", "child-step")
-	f.publishVersion(t, callingFixtureVersion("2.0.0", true))
+	f.legacyPublishVersion(t, callingFixtureVersion("2.0.0", true))
+	require.NoError(t, f.pub.store.StoreWorkflow(context.Background(), callingFixtureVersion("3.0.0", true)))
 	alice := f.person(t, "ts-alice", tsMSPA, false, grantPerms...)
 	ctx := ctxFor(alice, tsMSPA)
 
@@ -94,6 +119,8 @@ func TestCalledWorkflow_TriggerSetupRefusesACallingVersion(t *testing.T) {
 	assert.ErrorIs(t, err, trigger.ErrSetupInvalid)
 	_, err = f.mgr.GetTrigger(ctx, "calls")
 	assert.Error(t, err, "nothing is stored")
+	err = f.mgr.CreateTrigger(ctx, setupTrigger("draft", "3.0.0", nil))
+	assert.Equal(t, trigger.FireReasonCallsOtherWorkflows, setupReasonOf(t, err), "a draft calling version")
 
 	rec := f.doTrigger(t, alice, http.MethodPost, "/api/v1/triggers", setupTrigger("calls-http", "2.0.0", nil))
 	assert.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
@@ -148,16 +175,17 @@ func (f *triggerSetupFixture) auditsOf(t *testing.T, tenantID, action string) []
 	return out
 }
 
-// TestCalledWorkflow_TriggerPinnedToACallingVersionRefusesEachFire: a trigger stored
-// pinned to a calling version (as an earlier release stored it) is refused
-// calls_other_workflows at each scheduled fire and run now: the refusal is its last fire
-// and is audited, the trigger is not stopped and nothing of either workflow runs. An
-// unpublished edit of the called workflow changes nothing.
-func TestCalledWorkflow_TriggerPinnedToACallingVersionRefusesEachFire(t *testing.T) {
+// TestCalledWorkflow_TriggerPinnedToAnUnboundCallingVersionRefusesEachFire: a trigger
+// stored pinned to a calling version published before publications bound the workflows
+// they call (as an earlier release stored it) is refused calls_other_workflows at each
+// scheduled fire and run now: the refusal is its last fire and is audited, the trigger is
+// not stopped and nothing of either workflow runs. An unpublished edit of the called
+// workflow changes nothing.
+func TestCalledWorkflow_TriggerPinnedToAnUnboundCallingVersionRefusesEachFire(t *testing.T) {
 	f := newTriggerFireFixture(t)
 	composeAsTheController(f.engine, f.server, f.server.workflowHandler)
 	f.publishTriggerChild(t, "1.0.0", "child-step")
-	f.publishVersion(t, callingFixtureVersion("1.0.0", false))
+	f.legacyPublishVersion(t, callingFixtureVersion("1.0.0", false))
 	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
 	f.storeRaw(t, "old", fmt.Sprintf(`,"owner":%q,"workflow_version":"1.0.0","workflow_hash":%q`, alice.ID, f.pinnedHash(t, "1.0.0")))
 
@@ -193,15 +221,15 @@ func TestCalledWorkflow_TriggerPinnedToACallingVersionRefusesEachFire(t *testing
 	}
 }
 
-// TestCalledWorkflow_TriggerUnderGrantRefusesACallingVersion: a trigger under grant
-// authority pinned to a calling version approved for automation is refused
-// calls_other_workflows: the refusal is its last fire and is audited, no grant run opens
-// and nothing runs in the target.
-func TestCalledWorkflow_TriggerUnderGrantRefusesACallingVersion(t *testing.T) {
+// TestCalledWorkflow_TriggerUnderGrantRefusesAnUnboundCallingVersion: a trigger under
+// grant authority pinned to a calling version approved for automation whose Publication
+// binds none of its calls is refused calls_other_workflows: the refusal is its last fire
+// and is audited, no grant run opens and nothing runs in the target.
+func TestCalledWorkflow_TriggerUnderGrantRefusesAnUnboundCallingVersion(t *testing.T) {
 	f := newTriggerFireFixture(t)
 	composeAsTheController(f.engine, f.server, f.server.workflowHandler)
 	f.publishTriggerChild(t, "1.0.0", "child-step")
-	f.publishVersion(t, callingFixtureVersion("1.0.0", true))
+	f.legacyPublishVersion(t, callingFixtureVersion("1.0.0", true))
 	alice := f.person(t, "ts-alice", tsMSPA, false, grantPerms...)
 	grantID := f.newGrant(t, tsMSPA, nil)
 	f.storeRaw(t, "bound", fmt.Sprintf(`,"owner":%q,"workflow_version":"1.0.0","workflow_hash":%q,"scope":{"mode":"tenants","tenants":[%q]},"authority":{"kind":"grant","grant_id":%q,"grant_tenant":%q}`,
@@ -241,8 +269,9 @@ func grantCallingFixture(t *testing.T) *workflowRunFixture {
 }
 
 // TestCalledWorkflow_GrantRouteRefusesACallingVersion: the grant workflow route refuses
-// an approved calling version 409 WORKFLOW_CALLS_OTHER_WORKFLOWS, audited denied with the
-// reason; nothing of either workflow runs.
+// an approved calling version that is not published (its calls are bound by no
+// Publication) 409 WORKFLOW_CALLS_OTHER_WORKFLOWS, audited denied with the reason;
+// nothing of either workflow runs.
 func TestCalledWorkflow_GrantRouteRefusesACallingVersion(t *testing.T) {
 	f := grantCallingFixture(t)
 	runID := f.beginOK(t, f.cred, runClient1, "ticket-1")
@@ -261,8 +290,8 @@ func TestCalledWorkflow_GrantRouteRefusesACallingVersion(t *testing.T) {
 
 // TestCalledWorkflow_RelayStartUnderGrantRefusesACallingVersion: a start a script of a
 // grant's run asks through the relay is held to the grant: an approved calling version
-// is refused 409 WORKFLOW_CALLS_OTHER_WORKFLOWS, audited as refused with the reason, and
-// nothing runs. A person's run asking
+// whose calls no Publication binds is refused 409 WORKFLOW_CALLS_OTHER_WORKFLOWS, audited
+// as refused with the reason, and nothing runs. A person's run asking
 // the same start keeps the person rule.
 func TestCalledWorkflow_RelayStartUnderGrantRefusesACallingVersion(t *testing.T) {
 	f := newWorkflowRunFixture(t)
@@ -296,16 +325,17 @@ func TestCalledWorkflow_RelayStartUnderGrantRefusesACallingVersion(t *testing.T)
 	assert.NotNil(t, plan)
 }
 
-// TestCalledWorkflow_SharedRunRefusesACallingVersion: a share record of a calling version
-// (written as an earlier release stored it) is refused by the one start check
-// (calls_other_workflows) as well as by the run route (409 WORKFLOW_NOT_SHAREABLE); a
-// fan-out runs only the caller's own library, so it never reaches the shared version.
-func TestCalledWorkflow_SharedRunRefusesACallingVersion(t *testing.T) {
+// TestCalledWorkflow_SharedRunRefusesAnUnboundCallingVersion: a share record (written as
+// an earlier release stored it) of a calling version published before publications bound
+// the workflows they call is refused by the one start check (calls_other_workflows) as
+// well as by the run route (409 WORKFLOW_NOT_SHAREABLE); a fan-out runs only the caller's
+// own library, so it never reaches the shared version.
+func TestCalledWorkflow_SharedRunRefusesAnUnboundCallingVersion(t *testing.T) {
 	f := newShareFixture(t)
 	f.store(t, mrMSP, "child", "1.0.0", delayStep("child-step", time.Millisecond))
 	f.publish(t, mrMSP, "child", "1.0.0")
 	f.store(t, mrMSP, "outer", "1.0.0", delayStep("parent-step", time.Millisecond), callStep("call-child", "child"))
-	f.publish(t, mrMSP, "outer", "1.0.0")
+	f.legacyPublish(t, mrMSP, "outer", "1.0.0")
 	vw := storedWorkflow(t, f.cs, mrMSP, "outer", "1.0.0")
 	require.NoError(t, workflow.NewWorkflowShareStore(f.cs, nil).Put(context.Background(), &workflow.WorkflowShare{
 		OwnerTenant: mrMSP, Name: "outer", Version: "1.0.0", ContentHash: vw.Publication.ContentHash,
@@ -373,8 +403,9 @@ func calledChildBreaks() map[string]func(t *testing.T, f *shareFixture) {
 	}
 }
 
-// TestCalledWorkflow_PersonsOwnRunChecksEachCalledVersion: in a person's own run (in the
-// owner tenant, and targeted at a client tenant), a called version whose publication
+// TestCalledWorkflow_PersonsOwnRunChecksEachCalledVersion: in a person's own run of an
+// unpublished calling version (in the owner tenant, and targeted at a client tenant),
+// which calls the latest version of each name, a called version whose publication
 // verifies runs; once it stops verifying (its publisher's set-up revoked, its content
 // changed after publishing) the call is refused when it loads: none of the child's steps
 // run and the run fails. A later unpublished version of the child runs, as a direct start
@@ -413,63 +444,10 @@ func TestCalledWorkflow_PersonsOwnRunChecksEachCalledVersion(t *testing.T) {
 	}
 }
 
-// runsOf is every execution of name in tenantID.
-func (f *shareFixture) runsOf(t *testing.T, tenantID, name string) []*workflow.WorkflowExecution {
-	t.Helper()
-	all, err := f.engine.ListExecutions(context.Background(), tenantID)
-	require.NoError(t, err)
-	var out []*workflow.WorkflowExecution
-	for _, ex := range all {
-		if ex.WorkflowName == name {
-			out = append(out, ex)
-		}
-	}
-	return out
-}
-
-// TestCalledWorkflow_PersonsOwnRunChecksEachLevel: in a person's own run (in the owner
-// tenant, and targeted at a client tenant) of report, which calls child, which calls
-// grandchild, all published: while every version verifies the run completes and each
-// level runs. Once grandchild's content changes after publishing, its call is refused
-// when it loads: none of its steps run, and the run fails.
-func TestCalledWorkflow_PersonsOwnRunChecksEachLevel(t *testing.T) {
-	for runName, rc := range manualRunCases() {
-		t.Run(runName, func(t *testing.T) {
-			f := newShareFixture(t)
-			f.store(t, mrMSP, "grandchild", "1.0.0", delayStep("grandchild-step", time.Millisecond))
-			f.publish(t, mrMSP, "grandchild", "1.0.0")
-			f.store(t, mrMSP, "child", "1.0.0", delayStep("child-step", time.Millisecond), callStep("call-grandchild", "grandchild"))
-			f.publish(t, mrMSP, "child", "1.0.0")
-			setWorkflowPerms(t, f.cs, mrMSP, storedWorkflow(t, f.cs, mrMSP, "child", "1.0.0"), permWfExecute)
-			f.store(t, mrMSP, "report", "1.0.0", delayStep("report-step", time.Millisecond), callStep("call-child", "child"))
-			f.publish(t, mrMSP, "report", "1.0.0")
-			setWorkflowPerms(t, f.cs, mrMSP, storedWorkflow(t, f.cs, mrMSP, "report", "1.0.0"), permWfExecute)
-
-			ex := f.waitTerminal(t, f.engine, rc.runTenant, f.executeOK(t, rc.path, rc.caller))
-			require.Equal(t, workflow.StatusCompleted, ex.GetStatus(), "every level verifies: %s", ex.GetError())
-			require.Len(t, f.runsOf(t, rc.runTenant, "child"), 1)
-			grandchildren := f.runsOf(t, rc.runTenant, "grandchild")
-			require.Len(t, grandchildren, 1)
-			assert.Equal(t, []string{"grandchild-step"}, ranSteps(grandchildren[0]))
-
-			ws := workflow.NewWorkflowStore(f.cs, mrMSP)
-			gc := storedWorkflow(t, f.cs, mrMSP, "grandchild", "1.0.0")
-			require.NotNil(t, gc.Publication)
-			gc.Steps = []workflow.Step{delayStep("swapped-step", time.Millisecond)}
-			require.NoError(t, ws.StoreWorkflow(context.Background(), gc))
-
-			ex = f.waitTerminal(t, f.engine, rc.runTenant, f.executeOK(t, rc.path, rc.caller))
-			assert.Equal(t, workflow.StatusFailed, ex.GetStatus(), "the run fails as a failed step does")
-			assert.Contains(t, ex.GetError(), workflow.ErrCalledWorkflowNotVerified.Error())
-			assert.Len(t, f.runsOf(t, rc.runTenant, "child"), 2, "the verifying child loads")
-			assert.Len(t, f.runsOf(t, rc.runTenant, "grandchild"), 1, "none of the changed grandchild's steps run")
-		})
-	}
-}
-
 // TestCalledWorkflow_PersonsOwnFanoutChecksEachCalledVersion: each target of a person's
-// own fan-out starts, and in each the call of a child whose publisher's set-up was
-// revoked is refused when it loads: no child runs and each target's run fails.
+// own fan-out of an unpublished calling version starts, and in each the call of a child
+// whose publisher's set-up was revoked is refused when it loads: no child runs and each
+// target's run fails.
 func TestCalledWorkflow_PersonsOwnFanoutChecksEachCalledVersion(t *testing.T) {
 	f := newShareFixture(t)
 	f.callingReport(t)

@@ -92,6 +92,17 @@ describe('knownErrorSentence', () => {
     expect(knownErrorSentence(parseApiError(403, { error: 'x', code: 'START_NOT_PERMITTED' }), 'target')).toMatch(/may not start/)
   })
 
+  it('tells the publisher to publish again to bind the workflows a version calls', () => {
+    for (const code of ['WORKFLOW_CALLS_OTHER_WORKFLOWS', 'WORKFLOW_NOT_SHAREABLE']) {
+      expect(knownErrorSentence(parseApiError(409, { error: 'x', code }))).toMatch(
+        /does not bind.*Publish it again to bind the workflows it calls/,
+      )
+    }
+    expect(knownErrorSentence(parseApiError(409, { error: 'x', code: 'WORKFLOW_CALLS_OTHER_WORKFLOWS' }))).toMatch(
+      /A run calls each workflow at the version its publication binds/,
+    )
+  })
+
   it('knows nothing of other failures', () => {
     expect(knownErrorSentence(parseApiError(500, { error: 'boom' }))).toBeNull()
   })
