@@ -126,6 +126,7 @@ func ScriptRunStoreContract(t *testing.T, store ScriptRunStore) {
 
 	t.Run("grant re-create", func(t *testing.T) { grantRecreateContract(t, store, tenant) })
 	t.Run("open script jobs", func(t *testing.T) { openScriptJobsContract(t, store, tenant) })
+	t.Run("unfinished runs", func(t *testing.T) { unfinishedRunsContract(t, store, tenant, suffix) })
 	t.Run("grant origin", func(t *testing.T) { grantOriginContract(t, store, tenant, suffix) })
 
 	expiredID := "grant-expired-" + suffix
@@ -197,6 +198,73 @@ func ScriptRunStoreContract(t *testing.T, store ScriptRunStore) {
 
 	t.Run("steward action kind", func(t *testing.T) { stewardActionContract(t, store) })
 	t.Run("terminal job is not rewritten", func(t *testing.T) { terminalJobContract(t, store) })
+}
+
+// unfinishedRunsContract proves ListUnfinishedRuns lists a running run of any kind
+// only when it has jobs and every one is closed, and a pending one only when it is
+// old and has no open job.
+func unfinishedRunsContract(t *testing.T, store ScriptRunStore, tenant, suffix string) {
+	t.Helper()
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	created := now
+	run := func(name, status, kind string, jobStatuses ...string) string {
+		runID := "unfinished-" + name + "-" + suffix
+		require.NoError(t, store.CreateRun(ctx, &ScriptRun{RunID: runID, TenantID: tenant, CreatedAt: created, Status: status, Kind: kind}))
+		for i, jobStatus := range jobStatuses {
+			require.NoError(t, store.CreateJob(ctx, &ScriptRunJob{
+				JobID: fmt.Sprintf("%s-job-%d", runID, i), RunID: runID, DeviceID: "steward-0", Status: jobStatus, CreatedAt: now,
+			}))
+		}
+		return runID
+	}
+	unfinished := []string{
+		run("script", "running", ScriptRunKindScript, "completed", "failed", "cancelled", "expired", "no_result"),
+		run("action", "running", ScriptRunKindStewardAction, "expired"),
+	}
+	others := []string{
+		run("open", "running", ScriptRunKindScript, "completed", "pending"),
+		run("dispatched", "running", ScriptRunKindStewardAction, "dispatched"),
+		run("nojobs", "running", ScriptRunKindScript),
+		run("queueing", "pending", ScriptRunKindScript, "cancelled"),
+		run("finished", "completed", ScriptRunKindScript, "completed"),
+	}
+	created = now.Add(-time.Hour)
+	unfinished = append(unfinished, run("stopped", "pending", ScriptRunKindScript, "cancelled"),
+		run("stopped-early", "pending", ScriptRunKindScript))
+	others = append(others, run("stopped-open", "pending", ScriptRunKindScript, "pending"))
+	listed, err := store.ListUnfinishedRuns(ctx, now.Add(-time.Minute))
+	require.NoError(t, err)
+	assert.Subset(t, listed, unfinished)
+	for _, runID := range others {
+		assert.NotContains(t, listed, runID)
+	}
+
+	finishRunContract(t, store, unfinished[0])
+	closedJobContract(t, store, unfinished[1])
+}
+
+// finishRunContract proves FinishRun ends an open run once.
+func finishRunContract(t *testing.T, store ScriptRunStore, runID string) {
+	t.Helper()
+	ctx := context.Background()
+	require.NoError(t, store.FinishRun(ctx, runID, "cancelled"))
+	require.NoError(t, store.FinishRun(ctx, runID, "completed"))
+	got, err := store.GetRun(ctx, runID)
+	require.NoError(t, err)
+	assert.Equal(t, "cancelled", got.Status, "a finished run keeps its status")
+}
+
+// closedJobContract proves UpdateJobStatus leaves the closed job of runID as it is.
+func closedJobContract(t *testing.T, store ScriptRunStore, runID string) {
+	t.Helper()
+	ctx, now := context.Background(), time.Now().UTC()
+	ended := runID + "-job-0"
+	require.NoError(t, store.UpdateJobStatus(ctx, ended, "cancelled", "exec-late", &now))
+	job := findRunJob(t, store, runID, ended)
+	assert.Equal(t, "expired", job.Status, "a closed job keeps its status")
+	assert.Empty(t, job.ExecutionID)
+	assert.Nil(t, job.CompletedAt)
 }
 
 // openScriptJobsContract proves the send stamp, unsent close (see
@@ -621,54 +689,175 @@ func stewardActionContract(t *testing.T, store ScriptRunStore) {
 		"stale = pending past its TTL and dispatched past its bound; not fresh, completed or script jobs")
 
 	t.Run("concurrent expiry has exactly one winner", func(t *testing.T) {
-		const callers = 8
-		var wins atomic.Int32
-		var wg sync.WaitGroup
-		errs := make(chan error, callers)
-		for i := 0; i < callers; i++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				ok, err := store.ExpireJobIfStatus(ctx, "pending-old-"+suffix, "pending", "expired", time.Now().UTC())
-				if err != nil {
-					errs <- err
-					return
-				}
-				if ok {
-					wins.Add(1)
-				}
-			}()
-		}
-		wg.Wait()
-		close(errs)
-		for err := range errs {
-			require.NoError(t, err)
-		}
-		assert.Equal(t, int32(1), wins.Load(), "exactly one caller changes the row")
-
-		jobs, err := store.ListRunJobs(ctx, "arun-"+suffix)
-		require.NoError(t, err)
-		for _, j := range jobs {
-			if j.JobID == "pending-old-"+suffix {
-				assert.Equal(t, "expired", j.Status)
-				assert.Equal(t, "expired", j.ResultCode)
-				assert.NotNil(t, j.CompletedAt)
-			}
-		}
-
-		ok, err := store.ExpireJobIfStatus(ctx, "dispatched-old-"+suffix, "pending", "expired", time.Now().UTC())
-		require.NoError(t, err)
-		assert.False(t, ok, "a status mismatch changes nothing")
-		ok, err = store.ExpireJobIfStatus(ctx, "dispatched-old-"+suffix, "dispatched", "no_result", time.Now().UTC())
-		require.NoError(t, err)
-		assert.True(t, ok)
-
-		stale, err := store.ListStaleActionJobs(ctx, now.Add(-time.Minute), now.Add(-time.Minute))
-		require.NoError(t, err)
-		for _, j := range stale {
-			assert.NotEqual(t, "arun-"+suffix, j.RunID, "expired jobs are no longer stale")
-		}
+		concurrentExpiryContract(t, store, "arun-"+suffix, "pending-old-"+suffix)
 	})
+	t.Run("expiry from a named status", func(t *testing.T) {
+		expiryFromStatusContract(t, store, "arun-"+suffix, "dispatched-old-"+suffix, now)
+	})
+}
+
+// concurrentExpiryContract expires one pending job from several callers at once:
+// exactly one of them changes the row.
+func concurrentExpiryContract(t *testing.T, store ScriptRunStore, runID, jobID string) {
+	t.Helper()
+	ctx := context.Background()
+	const callers = 8
+	var wins atomic.Int32
+	var wg sync.WaitGroup
+	errs := make(chan error, callers)
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ok, err := store.ExpireJobIfStatus(ctx, jobID, "pending", "expired", "", time.Now().UTC())
+			if err != nil {
+				errs <- err
+				return
+			}
+			if ok {
+				wins.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+	assert.Equal(t, int32(1), wins.Load(), "exactly one caller changes the row")
+
+	job := findRunJob(t, store, runID, jobID)
+	assert.Equal(t, "expired", job.Status)
+	assert.Equal(t, "expired", job.ResultCode)
+	assert.NotNil(t, job.CompletedAt)
+}
+
+// expiryFromStatusContract closes a dispatched job, after which no job of its run
+// is stale: a status mismatch changes nothing, and the detail is stored.
+func expiryFromStatusContract(t *testing.T, store ScriptRunStore, runID, jobID string, now time.Time) {
+	t.Helper()
+	ctx := context.Background()
+	ok, err := store.ExpireJobIfStatus(ctx, jobID, "pending", "expired", "", time.Now().UTC())
+	require.NoError(t, err)
+	assert.False(t, ok, "a status mismatch changes nothing")
+	ok, err = store.ExpireJobIfStatus(ctx, jobID, "dispatched", "no_result", "why", time.Now().UTC())
+	require.NoError(t, err)
+	assert.True(t, ok)
+	assert.Equal(t, "why", findRunJob(t, store, runID, jobID).Stderr, "the detail is stored as stderr")
+
+	stale, err := store.ListStaleActionJobs(ctx, now.Add(-time.Minute), now.Add(-time.Minute))
+	require.NoError(t, err)
+	for _, j := range stale {
+		assert.NotEqual(t, runID, j.RunID, "expired jobs are no longer stale")
+	}
+}
+
+// requeueContract drives RequeueStale over entries that share one de-duplication
+// hash. An entry is dispatched before the next one of its device is enqueued, so a
+// device can hold several identical ones.
+type requeueContract struct {
+	store  ExecutionQueueStore
+	suffix string
+	now    time.Time
+}
+
+// staleAt is a dispatch time the pass calls stale; the cutoff is 5 minutes ago.
+func (c requeueContract) staleAt() time.Time { return c.now.Add(-10 * time.Minute) }
+
+func (c requeueContract) enqueue(t *testing.T, device, exec string, expires time.Time) {
+	t.Helper()
+	require.NoError(t, c.store.Enqueue(context.Background(), &ExecutionQueueEntry{
+		ExecutionID: exec + "-" + c.suffix, DeviceID: device + "-" + c.suffix, ParamHash: "same",
+		State: ExecutionQueueStateQueued, QueuedAt: c.staleAt(), ExpiresAt: expires, Payload: []byte(`{}`),
+	}))
+}
+
+func (c requeueContract) dispatch(t *testing.T, device, exec string, expires, at time.Time) {
+	t.Helper()
+	c.enqueue(t, device, exec, expires)
+	_, err := c.store.Dequeue(context.Background(), device+"-"+c.suffix, at)
+	require.NoError(t, err)
+}
+
+func (c requeueContract) pass() (int, error) {
+	return c.store.RequeueStale(context.Background(), c.now.Add(-5*time.Minute), c.now)
+}
+
+func (c requeueContract) assertState(t *testing.T, exec, want, msg string) {
+	t.Helper()
+	assert.Equal(t, want, c.state(t, exec), "%s: %s", exec, msg)
+}
+
+func (c requeueContract) state(t *testing.T, exec string) string {
+	t.Helper()
+	e, err := c.store.Get(context.Background(), exec+"-"+c.suffix)
+	require.NoError(t, err)
+	return e.State
+}
+
+// collision proves that a stale entry whose device already has an identical queued
+// entry stays dispatched and holds back no other entry.
+func (c requeueContract) collision(t *testing.T) {
+	later := c.now.Add(time.Hour)
+	c.dispatch(t, "dev-collide", "sent", later, c.staleAt())
+	c.enqueue(t, "dev-collide", "waiting", later)
+	c.dispatch(t, "dev-twins", "twin-1", later, c.staleAt())
+	c.dispatch(t, "dev-twins", "twin-2", later, c.staleAt())
+	c.dispatch(t, "dev-alone", "alone", later, c.staleAt())
+
+	n, err := c.pass()
+	require.NoError(t, err, "an identical queued entry is not a failure")
+	assert.GreaterOrEqual(t, n, 2)
+	c.assertState(t, "sent", ExecutionQueueStateDispatched, "an identical entry is queued")
+	c.assertState(t, "waiting", ExecutionQueueStateQueued, "untouched")
+	c.assertState(t, "alone", ExecutionQueueStateQueued, "another device's stale entry is re-queued")
+	assert.ElementsMatch(t, []string{ExecutionQueueStateQueued, ExecutionQueueStateDispatched},
+		[]string{c.state(t, "twin-1"), c.state(t, "twin-2")}, "one of two identical stale entries is re-queued")
+
+	require.NoError(t, c.store.Cancel(context.Background(), "dev-collide-"+c.suffix, "waiting-"+c.suffix))
+	_, err = c.pass()
+	require.NoError(t, err)
+	c.assertState(t, "sent", ExecutionQueueStateQueued, "re-queued once the key is free")
+}
+
+// overdue proves that a stale entry past its expiry expires, also when an identical
+// one is queued, and that an entry that is not stale is left to report.
+func (c requeueContract) overdue(t *testing.T) {
+	c.dispatch(t, "dev-overdue", "overdue", c.now.Add(-time.Minute), c.staleAt())
+	c.enqueue(t, "dev-overdue", "overdue-waiting", c.now.Add(time.Hour))
+	c.dispatch(t, "dev-running", "running", c.now.Add(-30*time.Second), c.now.Add(-time.Minute))
+
+	_, err := c.pass()
+	require.NoError(t, err)
+	c.assertState(t, "overdue", ExecutionQueueStateExpired, "past its expiry")
+	c.assertState(t, "overdue-waiting", ExecutionQueueStateQueued, "untouched")
+	c.assertState(t, "running", ExecutionQueueStateDispatched, "it may still report")
+}
+
+// concurrent runs the pass on several nodes at once over pairs of identical stale
+// entries: every call succeeds and one entry of each pair is queued.
+func (c requeueContract) concurrent(t *testing.T) {
+	const devices, callers = 10, 6
+	for i := 0; i < devices; i++ {
+		device := fmt.Sprintf("dev-requeue-%d", i)
+		c.dispatch(t, device, device+"-a", c.now.Add(time.Hour), c.staleAt())
+		c.dispatch(t, device, device+"-b", c.now.Add(time.Hour), c.staleAt())
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := c.pass()
+			assert.NoError(t, err)
+		}()
+	}
+	wg.Wait()
+	for i := 0; i < devices; i++ {
+		device := fmt.Sprintf("dev-requeue-%d", i)
+		assert.ElementsMatch(t, []string{ExecutionQueueStateQueued, ExecutionQueueStateDispatched},
+			[]string{c.state(t, device+"-a"), c.state(t, device+"-b")}, device)
+	}
 }
 
 // ExecutionQueueStoreContract verifies an ExecutionQueueStore's state machine
@@ -764,7 +953,7 @@ func ExecutionQueueStoreContract(t *testing.T, store ExecutionQueueStore) {
 		_, err := store.Dequeue(ctx, dev, now.Add(-10*time.Minute))
 		require.NoError(t, err)
 
-		n, err := store.RequeueStale(ctx, now.Add(-5*time.Minute))
+		n, err := store.RequeueStale(ctx, now.Add(-5*time.Minute), now)
 		require.NoError(t, err)
 		assert.GreaterOrEqual(t, n, 1, "a dispatch older than the cutoff is re-queued")
 		active, err := store.List(ctx, dev)
@@ -787,6 +976,11 @@ func ExecutionQueueStoreContract(t *testing.T, store ExecutionQueueStore) {
 		assert.GreaterOrEqual(t, stats.DeviceQueueDepths[dev], 1)
 		assert.GreaterOrEqual(t, stats.CountsByState[ExecutionQueueStateExpired], 1)
 	})
+
+	requeue := requeueContract{store: store, suffix: suffix, now: now}
+	t.Run("stale requeue with an identical queued entry", requeue.collision)
+	t.Run("stale requeue past the expiry", requeue.overdue)
+	t.Run("concurrent stale requeue", requeue.concurrent)
 
 	t.Run("concurrent dequeue claims each entry once", func(t *testing.T) {
 		dev := "dev-race-" + suffix

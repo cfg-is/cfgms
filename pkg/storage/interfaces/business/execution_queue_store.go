@@ -79,8 +79,12 @@ type ExecutionQueueStore interface {
 	// ErrExecutionQueueEntryNotFound otherwise.
 	Cancel(ctx context.Context, deviceID, executionID string) error
 	// RequeueStale returns dispatched entries older than dispatchedBefore to
-	// queued, clearing DispatchedAt. Returns the number re-queued.
-	RequeueStale(ctx context.Context, dispatchedBefore time.Time) (int, error)
+	// queued, clearing DispatchedAt, and returns the number re-queued. Such an
+	// entry already past its expiry at now becomes expired instead. One whose
+	// device already has a queued entry with the same ParamHash stays dispatched
+	// (of several identical stale entries one is re-queued); it holds back no
+	// other entry, and a later call re-queues or expires it.
+	RequeueStale(ctx context.Context, dispatchedBefore, now time.Time) (int, error)
 	// CleanupExpired marks queued entries past their expiry as expired.
 	// Returns the number expired.
 	CleanupExpired(ctx context.Context, now time.Time) (int, error)

@@ -227,13 +227,24 @@ type RunStore interface {
 	// all runs across tenants (for use by global-scope admin callers).
 	ListRuns(tenantID string, limit, offset int) ([]*RunRecord, error)
 	ListRunJobs(runID string) ([]*JobRecord, error)
+	// UpdateJobStatus sets the status and, when non-empty, the executionID of a
+	// job. A job already terminal keeps its outcome, which is not an error: a
+	// cancel never overwrites a result, or a job a sweep closed meanwhile.
 	UpdateJobStatus(jobID string, status JobStatus, executionID string) error
 	// UpdateJobResult sets the terminal status, executionID, and captured execution
 	// result (stdout/stderr/exit code) for a job (Issue #1995, root cause D).
 	// It is a compare-and-set on a non-terminal job and reports whether the row
 	// changed; a job already terminal (cancelled, expired, ...) is left untouched.
 	UpdateJobResult(jobID string, status JobStatus, executionID, output, stderr string, exitCode int) (changed bool, err error)
+	// ListUnfinishedRuns returns the ids of the runs, of every kind and tenant, with
+	// no open job that are still running and have jobs, or are still pending and
+	// were created before pendingBefore, with or without jobs.
+	ListUnfinishedRuns(pendingBefore time.Time) ([]string, error)
 	UpdateRunStatus(runID string, status RunStatus) error
+	// FinishRun is a compare-and-set that moves a run that is not terminal to
+	// status. A terminal run (e.g. cancelled) is left untouched, which is not an
+	// error.
+	FinishRun(runID string, status RunStatus) error
 	UpdateRunCounts(runID string, completedJobs, failedJobs int) error
 
 	// Steward-action jobs (Issue #4625).
@@ -250,8 +261,9 @@ type RunStore interface {
 	ListStaleActionJobs(pendingBefore, dispatchedBefore time.Time) ([]*JobRecord, error)
 	// ExpireJobIfStatus is a compare-and-set: it moves the job to the terminal
 	// status resultCode (recording resultCode as its result code) only when its
-	// current status equals fromStatus, and reports whether the job changed.
-	ExpireJobIfStatus(jobID string, fromStatus JobStatus, resultCode string, at time.Time) (changed bool, err error)
+	// current status equals fromStatus, and reports whether the job changed. A
+	// detail that is not empty is stored as the job's stderr.
+	ExpireJobIfStatus(jobID string, fromStatus JobStatus, resultCode, detail string, at time.Time) (changed bool, err error)
 
 	// Script jobs (inline command and library script).
 
@@ -888,10 +900,10 @@ ORDER BY j.created_at ASC`, RunKindScript, string(JobStatusPending))
 // ExpireJobIfStatus is a compare-and-set from fromStatus to the terminal status
 // resultCode. The single conditional UPDATE is atomic: of several concurrent
 // callers exactly one matches the status predicate and reports changed.
-func (s *RunStoreSQL) ExpireJobIfStatus(jobID string, fromStatus JobStatus, resultCode string, at time.Time) (bool, error) {
+func (s *RunStoreSQL) ExpireJobIfStatus(jobID string, fromStatus JobStatus, resultCode, detail string, at time.Time) (bool, error) {
 	res, err := s.db.Exec(`UPDATE script_run_jobs
-SET status = ?, result_code = ?, completed_at = ?
-WHERE job_id = ? AND status = ?`, resultCode, resultCode, at.UTC(), jobID, string(fromStatus))
+SET status = ?, result_code = ?, completed_at = ?, stderr = COALESCE(?, stderr)
+WHERE job_id = ? AND status = ?`, resultCode, resultCode, at.UTC(), nullableStr(detail), jobID, string(fromStatus))
 	if err != nil {
 		return false, err
 	}
@@ -907,7 +919,8 @@ func rowsChanged(res sql.Result) (bool, error) {
 }
 
 // UpdateJobStatus sets the status and optionally the executionID for a job.
-// When status is terminal, completed_at is set to the current UTC time.
+// When status is terminal, completed_at is set to the current UTC time. A job
+// already terminal is left as it is.
 func (s *RunStoreSQL) UpdateJobStatus(jobID string, status JobStatus, executionID string) error {
 	var completedAt interface{}
 	if status.IsTerminal() {
@@ -919,7 +932,7 @@ UPDATE script_run_jobs
 SET status       = ?,
     execution_id = CASE WHEN ? != '' THEN ? ELSE execution_id END,
     completed_at = COALESCE(?, completed_at)
-WHERE job_id = ?`
+WHERE job_id = ? AND status NOT IN ` + terminalJobStatusesSQL
 	_, err := s.db.Exec(q, string(status), executionID, executionID, completedAt, jobID)
 	return err
 }
@@ -949,10 +962,49 @@ WHERE job_id = ? AND status NOT IN ` + terminalJobStatusesSQL
 	return rowsChanged(res)
 }
 
+// ListUnfinishedRuns returns the unfinished runs that have no open job. The time
+// comparison runs in Go: sqlite stores times as text.
+func (s *RunStoreSQL) ListUnfinishedRuns(pendingBefore time.Time) ([]string, error) {
+	rows, err := s.db.Query(`SELECT r.run_id, r.status, r.created_at FROM script_runs r
+WHERE (r.status = ? OR (r.status = ? AND EXISTS (SELECT 1 FROM script_run_jobs j WHERE j.run_id = r.run_id)))
+  AND NOT EXISTS (SELECT 1 FROM script_run_jobs j
+    WHERE j.run_id = r.run_id AND j.status NOT IN `+terminalJobStatusesSQL+`)
+ORDER BY r.created_at ASC`, string(RunStatusPending), string(RunStatusRunning))
+	if err != nil {
+		return nil, fmt.Errorf("run store list unfinished runs: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var runIDs []string
+	for rows.Next() {
+		var (
+			runID, status string
+			createdAt     time.Time
+		)
+		if err := rows.Scan(&runID, &status, &createdAt); err != nil {
+			return nil, fmt.Errorf("run store scan unfinished run: %w", err)
+		}
+		if RunStatus(status) == RunStatusRunning || createdAt.Before(pendingBefore) {
+			runIDs = append(runIDs, runID)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("run store list unfinished runs rows: %w", err)
+	}
+	return runIDs, nil
+}
+
 // UpdateRunStatus updates the top-level status for a run.
 func (s *RunStoreSQL) UpdateRunStatus(runID string, status RunStatus) error {
 	const q = `UPDATE script_runs SET status = ? WHERE run_id = ?`
 	_, err := s.db.Exec(q, string(status), runID)
+	return err
+}
+
+// FinishRun moves a run that is not terminal to status.
+func (s *RunStoreSQL) FinishRun(runID string, status RunStatus) error {
+	_, err := s.db.Exec(`UPDATE script_runs SET status = ? WHERE run_id = ? AND status NOT IN (?, ?, ?)`,
+		string(status), runID, string(RunStatusCompleted), string(RunStatusFailed), string(RunStatusCancelled))
 	return err
 }
 
@@ -1150,6 +1202,7 @@ type Manager struct {
 	store          RunStore
 	executionQueue *scriptmodule.ExecutionQueue
 	lockReleaser   DeviceLockReleaser
+	endedEntries   endedEntries
 }
 
 // NewManager creates a Manager backed by store and executionQueue.
@@ -1314,8 +1367,16 @@ func (m *Manager) alreadyTerminal(runID, jobID string) error {
 // terminal, moves the run to completed (or failed when any job failed, expired
 // or produced no result). A run whose jobs are all cancelled (for instance every
 // one de-duplicated) moves to cancelled. A run that is already terminal (e.g.
-// cancelled) is left untouched so a late callback cannot resurrect it.
+// cancelled) is left untouched so a late callback cannot resurrect it. A run that
+// has fewer jobs than devices is still being started and stays open.
 func (m *Manager) refreshRun(runID string) error {
+	return m.recomputeRun(runID, false)
+}
+
+// recomputeRun is refreshRun; startOver says that no more jobs will be created. A
+// run with fewer jobs than devices then ends failed: its start stopped midway and
+// left devices without a job.
+func (m *Manager) recomputeRun(runID string, startOver bool) error {
 	jobs, err := m.store.ListRunJobs(runID)
 	if err != nil {
 		return fmt.Errorf("record job completion: list jobs for run %s: %w", runID, err)
@@ -1334,11 +1395,15 @@ func (m *Manager) refreshRun(runID string) error {
 	if err != nil {
 		return fmt.Errorf("record job completion: get run %s: %w", runID, err)
 	}
-	if run.Status.IsTerminal() {
-		return nil
+	status := finalRunStatus(completed, failedCount, len(jobs))
+	if len(jobs) < run.JobCount {
+		if !startOver {
+			return nil
+		}
+		status = RunStatusFailed
 	}
 
-	if err := m.store.UpdateRunStatus(runID, finalRunStatus(completed, failedCount, len(jobs))); err != nil {
+	if err := m.store.FinishRun(runID, status); err != nil {
 		return fmt.Errorf("record job completion: update run status for run %s: %w", runID, err)
 	}
 	return nil
@@ -1527,6 +1592,10 @@ func JobResultDetail(job *JobRecord) string {
 	if job.ResultCode == ResultCodeExpired && job.Stderr == ScriptExpiredDetail {
 		return ScriptExpiredDetail
 	}
+	if job.ResultCode == ResultCodeNoResult &&
+		(job.Stderr == ScriptOutcomeLostDetail || job.Stderr == ScriptStartInterruptedDetail) {
+		return job.Stderr
+	}
 	if job.ResultCode == ResultCodeRejected {
 		reason, ok := strings.CutPrefix(job.Stderr, rejectedDetailPrefix+": ")
 		if ok && controlplaneTypes.IsRejectionReason(reason) {
@@ -1565,6 +1634,34 @@ func ResultCodeDetail(code string) string {
 		return "not run: the same script run was already queued for this device"
 	}
 	return ""
+}
+
+// unfinishedPendingAge is how old a pending run is before FinishRuns takes it as
+// left by a start that stopped midway: a start creates and queues its jobs while
+// the run is pending, and ends the duplicates at once.
+const unfinishedPendingAge = time.Hour
+
+// FinishRuns recomputes every unfinished run that has no open job. A run whose start
+// stopped before it created a job for every device ends failed. Ending a job and
+// advancing its run are two writes, so a store failure or a controller stop between
+// them leaves such a run, and no later job event would advance it.
+// Every node may call it: the recompute gives the same result each time.
+func (m *Manager) FinishRuns(ctx context.Context, now time.Time) error {
+	runIDs, err := m.store.ListUnfinishedRuns(now.Add(-unfinishedPendingAge))
+	if err != nil {
+		return fmt.Errorf("finish runs: %w", err)
+	}
+	var errs []error
+	for _, runID := range runIDs {
+		if ctx.Err() != nil {
+			errs = append(errs, ctx.Err())
+			break
+		}
+		if err := m.recomputeRun(runID, true); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // ExpireActionJobs closes steward-action jobs that will never report. A job
@@ -1616,7 +1713,7 @@ func (m *Manager) expireActionJob(job *JobRecord, now time.Time) (*scriptmodule.
 // expireFromStatus is the compare-and-set that moves job from the status it was
 // listed in to code. It returns code, or "" when the row did not change.
 func (m *Manager) expireFromStatus(job *JobRecord, code string, now time.Time) (string, error) {
-	changed, err := m.store.ExpireJobIfStatus(job.JobID, job.Status, code, now)
+	changed, err := m.store.ExpireJobIfStatus(job.JobID, job.Status, code, "", now)
 	if err != nil || !changed {
 		return "", err
 	}
@@ -1626,7 +1723,8 @@ func (m *Manager) expireFromStatus(job *JobRecord, code string, now time.Time) (
 // closeExpiredJob closes job with cas, which returns the result code it applied
 // or "" when it changed nothing. It returns the closed job's record, or nil when
 // this caller did not change the row, and the errors met on the way. Only the
-// caller that changed the row releases the execution and advances the run.
+// caller that changed the row releases the execution and advances the run; when
+// advancing it fails, FinishRuns does it later.
 func (m *Manager) closeExpiredJob(job *JobRecord, now time.Time, cas func() (string, error)) (*scriptmodule.ExpiredActionJob, []error) {
 	code, err := cas()
 	if err != nil {
@@ -1703,10 +1801,18 @@ func (m *Manager) ClearScriptJobSent(_ context.Context, runID, jobID string, at 
 // queue entry expired, so no result will come. A job stamped as sent ends
 // "no_result" ("sent, no result reported"). One with no stamp ends "expired"
 // with ScriptExpiredDetail: the controller has no record that it was sent, which
-// does not prove it was not. Only a job whose own queue entry (same device and
-// job id) is expired and carries script.MetaJobSendTracked is closed: any other,
-// and one whose entry is missing or unreadable, stays as it is. Without an
-// execution queue it does nothing.
+// does not prove it was not.
+//
+// It also closes a job whose queue entry ended in another way while the job's
+// outcome was never recorded, for instance because the run store failed at that
+// moment ("no_result" with ScriptOutcomeLostDetail). A job that already carries a
+// result code ends with that code, however its entry ended (closeLostOutcome).
+//
+// Only a job whose own queue entry (same device and job id) has ended and carries
+// script.MetaJobSendTracked is closed, and one that has no queue entry while its
+// run is still pending: the start of that run stopped midway (closeInterruptedStart).
+// Any other job stays as it is, also when its entry or its run cannot be read.
+// Without an execution queue it does nothing.
 //
 // Like ExpireActionJobs it runs on every node, each transition is a
 // compare-and-set, and only the jobs this call closed are returned.
@@ -1723,12 +1829,14 @@ func (m *Manager) ExpireScriptJobs(ctx context.Context, now time.Time) ([]script
 		closed []scriptmodule.ExpiredActionJob
 		errs   []error
 	)
+	pass := m.endedEntries.begin()
+	defer pass.finish()
 	for _, job := range open {
 		if ctx.Err() != nil {
 			errs = append(errs, ctx.Err())
 			break
 		}
-		expired, jobErrs := m.expireScriptJob(job, now)
+		expired, jobErrs := m.expireScriptJob(job, now, pass)
 		errs = append(errs, jobErrs...)
 		if expired != nil {
 			closed = append(closed, *expired)
@@ -1738,17 +1846,20 @@ func (m *Manager) ExpireScriptJobs(ctx context.Context, now time.Time) ([]script
 }
 
 // expireScriptJob closes one open script job for ExpireScriptJobs when its queue
-// entry is a tracked one that expired.
-func (m *Manager) expireScriptJob(job *JobRecord, now time.Time) (*scriptmodule.ExpiredActionJob, []error) {
+// entry is a tracked one that ended, or when the start of its run stopped midway.
+func (m *Manager) expireScriptJob(job *JobRecord, now time.Time, pass *endedPass) (*scriptmodule.ExpiredActionJob, []error) {
 	entry, err := m.executionQueue.LookupEntry(job.ExecutionID)
 	if errors.Is(err, scriptmodule.ErrQueueEntryNotFound) {
-		return nil, nil
+		return m.closeInterruptedStart(job, now)
 	}
 	if err != nil {
 		return nil, []error{fmt.Errorf("expire script job %s: %w", job.JobID, err)}
 	}
-	if !expiredTrackedEntryOf(entry, job) {
+	if !endedTrackedEntryOf(entry, job) {
 		return nil, nil
+	}
+	if entry.State != scriptmodule.QueueStateExpired || job.ResultCode != "" {
+		return m.closeLostOutcome(job, now, pass)
 	}
 	expired, errs := m.closeExpiredJob(job, now, func() (string, error) {
 		return m.expireTrackedJob(job, now)
@@ -1759,11 +1870,11 @@ func (m *Manager) expireScriptJob(job *JobRecord, now time.Time) (*scriptmodule.
 	return expired, errs
 }
 
-// expiredTrackedEntryOf reports whether entry is job's own queue entry, is a
-// send-tracked one and has expired.
-func expiredTrackedEntryOf(entry *scriptmodule.QueueEntry, job *JobRecord) bool {
+// endedTrackedEntryOf reports whether entry is job's own queue entry, is a
+// send-tracked one and has ended.
+func endedTrackedEntryOf(entry *scriptmodule.QueueEntry, job *JobRecord) bool {
 	jobID, _ := entry.Metadata["job_id"].(string)
-	return entry.State == scriptmodule.QueueStateExpired &&
+	return entry.State.IsTerminal() &&
 		scriptmodule.JobSendTracked(entry.Metadata) &&
 		entry.DeviceID == job.DeviceID && jobID == job.JobID
 }
