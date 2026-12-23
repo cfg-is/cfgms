@@ -183,7 +183,7 @@ The operator decides which machine is the original; each action leaves the stewa
 | Removal | `cfg registration deny <pending-id>` (plus `cfg steward rotate-credentials` if the original's credentials may be stolen) | Original unchanged; after rotate it is `archived` and every certificate for the ID is revoked. |
 | Move | `cfg steward move-identity <steward-id> --to <pending-id>` | Same ID, `DeviceID`/`IdentityKeyPub`/`KeyProtectionLevel` of the queued machine, provenance baseline cleared; old certificates revoked. |
 
-After a rotate the approved machine finds its stored certificate refused, runs the re-admission handshake with its device key (ADR-011 Amendment 1) and waits for `cfg refresh approve`. With a file-backed device key a copy holding the key can also file a request, so approve only after checking the machine; hardware-backed keys remove that case.
+After a rotate the approved machine finds its stored certificate refused, runs the re-admission handshake with its device key (ADR-011 Amendment 1) and waits for `cfg steward refresh approve`. The approval also replaces the steward's signing certificates with the controller's current one (not when a scheduled renewal of an expired certificate collects it), so the same steps recover a steward that missed two or more signing certificate rotations ([Offline Steward Recovery](../security/certificate-rotation.md#offline-steward-recovery)). With a file-backed device key a copy holding the key can also file a request, so approve only after checking the machine; hardware-backed keys remove that case.
 
 ### Planned Clones (ADR-034 §6)
 
@@ -1595,7 +1595,7 @@ On every subsequent startup the steward first reconnects with its stored identit
 
    The address dialed is the stored `transport_address`. The controller advertises its configured transport address with an `advertise_transport_address` command on every connect; the steward validates it as `host:port` (syntax only — it is not resolved or dialed) and, when it differs from the stored one, rewrites the identity record atomically with the new `transport_address` and the replaced one as `previous_transport_address`. The learned address takes effect the next time the steward reconnects with its stored identity; the running connection keeps the address it was built with. The stored address is refreshed on every controller connect, so a connect through the previous address does not revert the pair. If the connect to the stored address fails as unreachable, the steward tries `previous_transport_address` once, with its own 5-minute budget, before going to step 2 — a wrong advertised address (for example a name the controller's transport certificate does not cover) therefore never strands the steward. A refusal (`ErrIdentityRejected`) is not retried on the previous address. Worst case with a previous address on record: both addresses unreachable for a full budget each, about 10 minutes (plus the same up-to-20 s overrun per address) before step 2. Identities written by registration or re-admission start with no previous address.
 2. **Re-admission with the device key.** If the stored identity was refused, is locally unusable (e.g. an expired client certificate), or stayed unreachable for the whole budget, the steward asks to be re-admitted through the registration-refresh handshake (ADR-011), proving its identity with the device key. It ties back to the same steward record, so it never creates a duplicate. Tenant policy decides:
-   - **Issued:** a new certificate; the steward reconnects with it.
+   - **Issued:** a new certificate; the steward reconnects with it. The response also carries the controller's current signing certificate; the steward stores it as its only one after the check a pushed certificate gets (unexpired, CodeSigning usage, chain to the pinned controller CA). A certificate that fails the check is not stored, and a certificate-only response (a tampered steward's) changes nothing: the stored signing certificates stay.
    - **Queued for approval:** the steward keeps the pending ID and the private key of the CSR it submitted (`steward-refresh-pending.json`, 0600), and each later cycle collects the outcome through `POST /api/v1/stewards/{device_id}/refresh/claim` instead of filing a new request. Approval delivers the certificate signed from that CSR.
    - **Refused** (revoked, tenant policy `reject`, or an operator rejected it): the refusal holds, but the steward keeps running and asks again every hour, so a later approval needs no one at the device.
    - **Lost delivery:** an approved certificate is delivered once; if that response is lost, the claim answers "not available" and the steward files a new request — one more approval under `require_approval`.
@@ -1668,7 +1668,7 @@ file content or token.
 | Fault | Steward behavior | Controller-visible reason code | Operator action |
 |-------|------------------|--------------------------------|-----------------|
 | The Windows data directory is not secure (owned by a non-admin principal, holds a link or a foreign write grant), or the tamper latch file is unreadable, corrupt or of an unknown version | Latches. Reads no config, module cache or token from the directory and drops the registration token. Opens the [report-only link](#locked-mode-the-report-only-link) on the stored identity; if no identity loads, the reason goes to the local system log only and the link is retried every 30 s. The fault is re-checked at start, hourly, before each retry of the link, after a repair request and before a release; once it has cleared **and** the controller has acknowledged the lock, the steward reports `tamper.locked` until restored. Until the acknowledgement it keeps reporting the fault code, also when the fault is already gone | `tamper.data_dir` | Inspect and remove the foreign entry; `cfg steward tamper restore` succeeds once the fault has cleared; or `cfg steward tamper repair` (resets rights on the declared paths) when the controller still shows the fault; or `cfg steward tamper ban`. For a steward that holds the latch while the controller shows it `active`, see [Latched but Shown Active on an Older Build](#latched-but-shown-active-on-an-older-build) |
-| The configured trust source is weaker than the one the steward enrolled with (`trust downgrade rejected`) | Latches; same alarm behavior as above | `tamper.trust_downgrade` | Reinstall with the trust source the steward enrolled with (or wipe the identity to change the anchor deliberately), then restore; repair is refused with `repair.anchor_untrusted` on a host with no usable baked root (see [Repair](#repair)); or ban |
+| The configured trust source is weaker than the one the steward enrolled with (`trust downgrade rejected`) | Latches; same alarm behavior as above | `tamper.trust_downgrade` | Reinstall with the trust source the steward enrolled with, which restarts it; wait until it reports `tamper.locked`; then restore. To change the anchor deliberately, wipe the identity instead, then restore. The code stays when the steward [cannot prove its trust source](#clearing-a-trust-downgrade); a restore is then accepted only after more than 5 minutes without a heartbeat. Repair is refused with `repair.anchor_untrusted` on a host with no usable baked root (see [Repair](#repair)); or ban |
 | The pinned controller CA is unreadable, or does not re-derive to its pin (including a same-level re-enroll against a different CA) | Latches. With a registration token and a compile-baked or install-pinned trust source, and when this is the only latched code, it re-keys and registers as a new device naming the old one ([Broken Trust](#broken-trust-new-identity)). Otherwise stays latched with the reason kept locally | `tamper.ca_mismatch`; then `identity.broken_trust` after the re-key | Restore the installer CA file and restore; or link or ban the locked new identity |
 | The security profile is invalid, or the environment profile downgrades a compiled `public-beta` profile | Latches; the alarm path runs with the strictest (`public-beta`) settings | `tamper.security_profile` | Correct the profile, then restore; or ban |
 | The controller reports the host locked (`TamperState{locked: true}`) or refuses a pull with the typed `controller.locked_down` error | Enters report-only on the same connection. A `TamperState` lock is also persisted in the latch, so a restart stays locked and the steward holds until the controller restores it; a pull refusal alone ends the process's pulls, and the controller sends `TamperState` again on every connect | `tamper.locked` (under component `report_only`; `controller.locked_down` when a pull refusal caused it) | Investigate with [locked-mode tools](#operator-tools-on-a-locked-steward); then restore, repair and restore, or ban |
@@ -1678,7 +1678,7 @@ file content or token.
 | No stored identity, no usable identity and no registration token | Keeps running without connecting. Retries with a backoff of 5 s doubling to a 5 min cap (up to 10% jitter), writes the reason to the local system log, rewrites an unchanged reason once an hour, and enrolls through the normal path as soon as a valid token file appears. It never creates an identity itself | None (not connected). Local system log keys: `no_registration_token`, `identity_unreadable`, `token_file.<kind>` | Supply a valid registration token file |
 | The stored identity or clone marker cannot be read, or the device key becomes unusable | With a registration token and a compile-baked or install-pinned trust source, re-keys and registers as a new device naming the old one. Without a token, it logs, retries and keeps the stored identity | `identity.broken_trust` after the re-key; `client_cert.device_key_unusable` for an unusable key | Link or ban the locked new identity; or supply a token |
 | The client certificate renewal fails | Renews when less than the greater of 25% of its lifetime or 7 days remains, or when no valid client certificate is left; the check runs every 10 min plus up to 1 min jitter, and after a wake from sleep. Failure retries with a backoff of 1 min doubling to a 10 min cap, never from a weaker credential, and re-dials on the same connection after success | `client_cert.renewal_failed` | Check controller reachability and the tenant refresh policy |
-| The controller refuses the identity mid-session | Re-admits in process with the device key. A refusal is retried every hour and a request queued for an operator is polled every 15 s; an approved credential is stored and the same connection re-dials with it | `identity.refused` | Approve the queued refresh (`cfg refresh approve`) or leave the refusal in place |
+| The controller refuses the identity mid-session | Re-admits in process with the device key. A refusal is retried every hour and a request queued for an operator is polled every 15 s; an approved credential is stored, the steward's signing certificates are replaced with the one in the response when it carries one (same check as a pushed certificate), and the same client re-dials its control and data connections with the new certificate and fetches its configuration once (a report-only steward re-dials the control connection only). A failed replacement is logged, keeps the previous signing certificates and does not stop the reconnect. The stored CA, server certificate, transport address and identity stay as they are | `identity.refused` | Approve the queued refresh (`cfg steward refresh approve`) or leave the refusal in place |
 | A long-running component panics | The panic is contained and logged with a sanitized value and stack; the loop continues. The next clean iteration clears the reason | `panic` under the component name (`heartbeat`, `convergence`, `dna_refresh`, `config_refetch`, `on_connect_sync`, `command_handler`, `event_emitter`, `telemetry_stream`) with the message `<component> recovered from a panic` | Report the recurring component; the panic value never leaves the host |
 | The steward runs under a non-default account that lacks rights the default account has | Runs, reports the missing rights and never claims compliance it cannot establish | `account.insufficient_rights` (component `run_account`; status `degraded`) | Run the steward as SYSTEM or root, or grant the listed rights |
 | The Windows service exits with a failure | The service manager restarts it; see [Windows Service Recovery](#windows-service-recovery-and-launcher-backoff) | None; the controller sees a heartbeat gap | None |
@@ -1731,14 +1731,13 @@ re-check.
 
 A fault that reappears is reported under its own code again at the next
 re-check; when that re-check is the one before a release, the restored steward
-returns to `tampered`. The exception is `tamper.trust_downgrade`: it can also be
-raised by a connect attempt, which a re-check cannot see, so while the latch holds it
-the heartbeat keeps reporting the code. Nothing is enforced either way until the
-controller restores the host.
+returns to `tampered`. For `tamper.trust_downgrade` a re-check that finds no fault is
+not enough; see [Clearing a Trust Downgrade](#clearing-a-trust-downgrade). Nothing is
+enforced either way until the controller restores the host.
 
 The latch releases only when **both** hold:
 
-1. the local fault has cleared (re-checked at a one-hour interval and again just
+1. a re-check finds no local fault (at a one-hour interval and again just
    before release; a fault still present is latched again under its own code), and
 2. the controller has sent `TamperState{locked: false}` **after** it had
    acknowledged the lock with `TamperState{locked: true}` for this latch.
@@ -1754,13 +1753,42 @@ pulled again on that connect.
 `TamperState{locked: false}` and `RepairRequest` are honored only on a session
 whose server certificate verified against the steward's recorded trust anchor.
 
+#### Clearing a Trust Downgrade
+
+`tamper.trust_downgrade` can also be raised by a connect attempt, whose reason a
+re-check cannot see. A latch that holds it therefore counts as cleared only when the
+steward has **started again** since the code was raised and its re-check proves the
+trust source. The proof needs all of these:
+
+- the re-check finds no local fault of any kind;
+- the stored identity loads and records `install-pinned` or `compile-baked`;
+- a controller URL is compiled in or installed, so the current trust source does not
+  come from the stored identity itself;
+- the current trust source is at least as strict as the recorded one;
+- when both are `install-pinned`, the identity records a CA pin and the installed CA
+  matches it.
+
+With the proof the steward reports `tamper.locked` once the controller has
+acknowledged the lock, as for any other cleared fault, and one restore releases it.
+The proof changes only what is reported: the start never releases the latch. Without
+it, and in the process that raised the code, the heartbeat keeps
+`tamper.trust_downgrade`. The controller then accepts a restore only when the
+steward's last heartbeat is more than 5 minutes old. After the release, a connect
+attempt that refuses with a trust downgrade latches again.
+
+An older steward build reports `tamper.trust_downgrade` for as long as the latch holds
+it, also after it was reinstalled with the enrolled trust source. A latched steward
+refuses pushed upgrades: install a build that clears the code on the host itself, and
+keep the steward's data directory.
+
 #### Latched but Shown Active on an Older Build
 
-An older steward build reports `tamper.locked` as soon as the fault has cleared,
-acknowledged or not. If the controller never received the fault code, it shows the
-steward `active` with the reason `tamper.locked`, `cfg steward tamper restore`
-answers `409` "Steward is active, not tampered", and the steward refuses pushed
-commands, so the controller cannot upgrade it. The way out is on the host:
+Some older steward builds report `tamper.locked` as soon as a fault other than
+`tamper.trust_downgrade` has cleared, acknowledged or not. If the controller never
+received the fault code, it shows the steward `active` with the reason
+`tamper.locked`, `cfg steward tamper restore` answers `409` "Steward is active, not
+tampered", and the steward refuses pushed commands, so the controller cannot upgrade
+it. The way out is on the host:
 
 1. Install a steward build that reports the fault code until the acknowledgement on
    the host itself, and keep the steward's data directory: it holds the identity

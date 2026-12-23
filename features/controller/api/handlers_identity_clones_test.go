@@ -222,7 +222,7 @@ func TestRotateCredentials_RevokesSerialsAndArchives(t *testing.T) {
 	var resp rotateCredentialsResponse
 	decodeCloneData(t, rec, &resp)
 	assert.ElementsMatch(t, serials, resp.RevokedSerials)
-	assert.Contains(t, resp.NextStep, "cfg refresh approve")
+	assert.Contains(t, resp.NextStep, "cfg steward refresh approve")
 
 	for _, s := range serials {
 		revoked, err := env.certMgr.IsRevoked(s)
