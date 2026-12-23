@@ -69,32 +69,42 @@ func (s *fleetScenarioSuite) rotateSigningCert(t *testing.T, overlapDays int) si
 	return apiResp.Data
 }
 
-// tryRotateSigningCert calls the rotation endpoint WITHOUT force and returns any
-// error without failing the test. Used by CrashMidRotation to verify the
-// in-progress guard fires on the second call.
-func (s *fleetScenarioSuite) tryRotateSigningCert(t *testing.T, overlapDays int) error {
+// tryRotateSigningCert calls the rotation endpoint WITHOUT force and returns the
+// result, or any error without failing the test. Used by CrashMidRotation to verify
+// the in-progress guard fires on the second call.
+func (s *fleetScenarioSuite) tryRotateSigningCert(t *testing.T, overlapDays int) (signingCertRotationResult, error) {
 	t.Helper()
 
+	var none signingCertRotationResult
 	reqBody := fmt.Sprintf(`{"overlap_days":%d}`, overlapDays)
 	url := fmt.Sprintf("%s/api/v1/certificates/signing/rotate", s.ControllerURL)
 
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, url, strings.NewReader(reqBody))
 	if err != nil {
-		return fmt.Errorf("build rotation request: %w", err)
+		return none, fmt.Errorf("build rotation request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := s.HTTPClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("POST signing/rotate: %w", err)
+		return none, fmt.Errorf("POST signing/rotate: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("rotation API error %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return none, fmt.Errorf("read rotation response body: %w", err)
 	}
-	return nil
+	if resp.StatusCode != http.StatusOK {
+		return none, fmt.Errorf("rotation API error %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var apiResp struct {
+		Data signingCertRotationResult `json:"data"`
+	}
+	if err := json.Unmarshal(body, &apiResp); err != nil {
+		return none, fmt.Errorf("parse rotation response: %w (body: %s)", err, string(body))
+	}
+	return apiResp.Data, nil
 }
 
 // signingCertRevokeResult holds the response fields from POST /api/v1/certificates/signing/revoke.
@@ -276,7 +286,11 @@ func TestFleetRotation(t *testing.T) {
 	t.Run("OfflineDuringOverlapReconnect", func(t *testing.T) { s.testOfflineDuringOverlapReconnect(t) })
 	t.Run("OfflinePastWindow", func(t *testing.T) { s.testOfflinePastWindow(t) })
 	t.Run("CrashMidRotation", func(t *testing.T) { s.testCrashMidRotation(t) })
-	t.Run("RefreshOnConnectNewSteward", func(t *testing.T) { s.testRefreshOnConnectNewSteward(t) })
+	// The later subtests need stewards that trust the current certificate. A steward
+	// that missed this push refuses every command, so their failures would only hide it.
+	if !t.Run("RefreshOnConnectNewSteward", func(t *testing.T) { s.testRefreshOnConnectNewSteward(t) }) {
+		return
+	}
 	t.Run("RetirementAtOverlapEnd", func(t *testing.T) { s.testRetirementAtOverlapEnd(t) })
 	t.Run("EmergencyRevoke", func(t *testing.T) { s.testEmergencyRevoke(t) })
 }
@@ -482,17 +496,25 @@ func (s *fleetScenarioSuite) testOfflinePastWindow(t *testing.T) {
 // testCrashMidRotation verifies that when the rotation state machine has
 // RotatingSerial set (a rotation is in progress), a second rotate call returns
 // a "rotation in progress" error rather than starting a second concurrent rotation.
+// It returns only after both stewards applied the push of the accepted rotation, so
+// the next subtest does not rotate again while that push is still being applied.
 func (s *fleetScenarioSuite) testCrashMidRotation(t *testing.T) {
 	t.Helper()
 
 	// Start a rotation with a long overlap so the cursor stays in RotatingSerial state.
-	if err := s.tryRotateSigningCert(t, 30); err != nil {
+	containers := []string{"fleet-steward-1", "fleet-steward-2"}
+	appliedBefore := make(map[string]int, len(containers))
+	for _, container := range containers {
+		appliedBefore[container] = s.StewardLogCount(t, container, signingPushAppliedMarker)
+	}
+	result, err := s.tryRotateSigningCert(t, 30)
+	if err != nil {
 		t.Fatalf("first rotation must succeed: %v", err)
 	}
-	t.Log("CrashMidRotation: first rotation started")
+	t.Logf("CrashMidRotation: first rotation started; new=%s", result.NewSerial)
 
 	// A second rotation attempt while the first is in progress must be rejected.
-	err := s.tryRotateSigningCert(t, 30)
+	_, err = s.tryRotateSigningCert(t, 30)
 	if err == nil {
 		t.Error("second rotation while first is in progress must return an error")
 	} else {
@@ -503,6 +525,15 @@ func (s *fleetScenarioSuite) testCrashMidRotation(t *testing.T) {
 			t.Errorf("second rotation error must indicate in-progress state, got: %s", errMsg)
 		}
 		t.Logf("CrashMidRotation: second rotation correctly rejected: %s", errMsg)
+	}
+
+	// A retirement push of an earlier rotation can also raise the count, so the
+	// serial of this rotation must be in the log as well.
+	for _, container := range containers {
+		s.requireSigningPushApplied(t, container, appliedBefore[container], 60*time.Second, "push of the accepted rotation")
+		if !s.waitForStewardLogEntry(t, container, result.NewSerial, 60*time.Second) {
+			t.Fatalf("%s: push of the accepted rotation carrying %s never applied", container, result.NewSerial)
+		}
 	}
 }
 

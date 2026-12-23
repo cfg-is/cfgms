@@ -63,6 +63,21 @@ func newTestSQLiteStewardStoreAt(t *testing.T, path string) business.StewardStor
 	return st
 }
 
+// newTestSQLiteJobAndUpgradeStores returns the SQLite batch job and upgrade stores, each
+// over its own database file.
+func newTestSQLiteJobAndUpgradeStores(t *testing.T) (business.BatchJobStore, business.UpgradeStore) {
+	t.Helper()
+	dir := t.TempDir()
+	p := sqliteprovider.NewSQLiteProvider("")
+	jobs, err := p.CreateBatchJobStore(map[string]interface{}{"path": filepath.Join(dir, "jobs.db")})
+	require.NoError(t, err, "creating sqlite batch job store")
+	t.Cleanup(func() { _ = jobs.Close() })
+	upgrades, err := p.CreateUpgradeStore(map[string]interface{}{"path": filepath.Join(dir, "upgrades.db")})
+	require.NoError(t, err, "creating sqlite upgrade store")
+	t.Cleanup(func() { _ = upgrades.Close() })
+	return jobs, upgrades
+}
+
 // controlCharAuditStore wraps a real flat-file AuditStore, overriding only
 // ListAuditEntries to force a deterministic failure carrying a caller-supplied
 // error — used to prove a control-character payload surfaced from the store

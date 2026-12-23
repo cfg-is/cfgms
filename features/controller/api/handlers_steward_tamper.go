@@ -134,7 +134,7 @@ func liveTamperCodes(record *business.StewardRecord, now time.Time) []string {
 }
 
 // handleRestoreTamperedSteward handles POST /api/v1/stewards/{id}/tamper/restore.
-// The steward returns to trusted (active, or registered if it never heartbeated)
+// The steward returns to trusted (active, or registered if it never heartbeated or connected)
 // and normal traffic resumes. A steward that still reports a tamper code is
 // refused: nothing overrides that check.
 func (s *Server) handleRestoreTamperedSteward(w http.ResponseWriter, r *http.Request) {

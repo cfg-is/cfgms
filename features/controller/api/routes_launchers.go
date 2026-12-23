@@ -686,7 +686,7 @@ func (s *Server) tenantConfigRecipients(ctx context.Context, tenantID string) (r
 		case st == nil || !subtree.Contains(st.TenantID):
 		case st.Status == string(business.StewardStatusLost):
 			lost = append(lost, st)
-		case !push.Reachable(st.Status) || !stewardReachable(st.Status):
+		case !push.Reachable(st.Status) || !fleet.Reachable(st.Status):
 		case !readOK || recordedLost[st.ID]:
 			lost = append(lost, st)
 		default:

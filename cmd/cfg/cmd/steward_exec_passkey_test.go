@@ -54,6 +54,9 @@ type passkeyExecController struct {
 	auth  *softauthn.Authenticator
 
 	targets []StewardInfo
+	// resolved, when set, is what fleet/resolve answers in place of targets; the sign
+	// ceremony still binds targets, as the controller does when it leaves stewards out.
+	resolved []StewardInfo
 
 	// beginMutate edits the begin response before it is sent (nil: honest).
 	beginMutate func(resp *passkeyBeginView)
@@ -107,6 +110,10 @@ func (c *passkeyExecController) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	switch {
 	case r.Method == http.MethodPost && r.URL.Path == "/api/v1/fleet/resolve":
+		if c.resolved != nil {
+			writeRunAPIResponse(w, c.resolved)
+			return
+		}
 		writeRunAPIResponse(w, c.targets)
 	case r.Method == http.MethodPost && r.URL.Path == operatorPayloadSignBeginPath:
 		c.begin(w, r, session)

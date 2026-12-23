@@ -59,10 +59,15 @@ type TriggerRecord struct {
 	BasicUsernameRef   string `json:"basic_username_ref"`
 	BasicCredentialRef string `json:"basic_password_ref"`
 
-	// ConfigPayload holds the non-sensitive serialized trigger config.
+	// ConfigPayload holds the serialized trigger config.
 	// Authentication fields must be zeroed before marshaling into this field.
+	// A store must not interpret it: it can be encrypted (SealedTriggerConfigPrefix).
 	ConfigPayload []byte `json:"config_payload,omitempty"`
 }
+
+// SealedTriggerConfigPrefix starts every TriggerRecord.ConfigPayload that is
+// encrypted. No other payload starts with it.
+const SealedTriggerConfigPrefix = `{"cfgms_sealed_trigger_config":`
 
 // TriggerStoreFilter constrains ListTriggers queries.
 type TriggerStoreFilter struct {

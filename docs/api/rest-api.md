@@ -215,9 +215,9 @@ Use the `?q=` selector parameter to narrow further (e.g. `?q=root/msp-a/all` or 
 
 **Steward reads by ID need a crossing.** For a root session subject to the boundary, every `GET` under `/api/v1/stewards/{id}` — the steward, `/dna`, `/logs`, `/modules`, `/config`, `/config/effective`, `/connection`, `/tags`, `/compliance`, `/compliance/report`, `/reboot-window` and `/pending-deliveries` — on a steward owned by a tenant below root returns the `401` tenant-crossing challenge (see [Tenant Scope](#tenant-scope)) instead of data, whether the steward is attached to this node or served from the durable record. With an active crossing on the owning MSP or on that client, the request succeeds as for any other caller. A steward unknown to the controller is `404` for every caller, and a tenant-scoped caller still receives `404` for a steward outside its subtree. `/pending-deliveries` lists only the records whose owning tenant the caller can read, so a tenant-scoped caller is not shown a pending push made by a tenant above its own. The same rule applies to `GET /api/v1/compliance/summary`, `GET /api/v1/stewards/refresh/pending`, `POST /api/v1/fleet/resolve` and the live telemetry stream `GET /api/v1/telemetry/ws/{id}`: client-tenant rows are omitted from the lists, and the stream is refused with the challenge, until a crossing is active.
 
-<a id="steward-status"></a>**`status` and `lost`.** A steward that is `lost` in its durable record and has had no contact with the answering controller node since is `lost` in every list, detail, count and selector: this list with and without `?q=`, `GET /api/v1/stewards/{id}`, the `unreachable` count of `GET /api/v1/fleet/health` and every other route that shows a steward's fleet status. This includes the node the steward was last connected to. Two times decide it, both controller times: the time the record became `lost`, and the time this node last received a registration, connection or heartbeat from the steward. `last_seen` is not one of them; for a steward this node served it can be the send time on the steward's clock. A steward whose record another node marked `lost` does not show `lost` here while its last contact with this node is later than that and no older than 60 seconds. Just after a steward moved to this node it can show `lost` until this node next writes a heartbeat to the record: at most 30 seconds plus one heartbeat interval, and dependent on the clock skew between the controller nodes; see [Fleet Status](../architecture/controller-operating-model.md#fleet-status).
+<a id="steward-status"></a>**`status` and `lost`.** A steward that is `lost` in its durable record and has had no contact with the answering controller node since is `lost` in every list, detail, count and selector: this list with and without `?q=`, `GET /api/v1/stewards/{id}`, the `unreachable` count of `GET /api/v1/fleet/health` and every other route that shows a steward's fleet status. This includes the node the steward was last connected to. Two times decide it, both controller times: the time the record became `lost`, and the time this node last received a registration, connection or heartbeat from the steward. `last_seen` is not one of them; for a steward this node served it can be the send time on the steward's clock. A steward whose record another node marked `lost` does not show `lost` here while its last contact with this node is later than that and no older than 60 seconds. A record becomes `lost` when its last heartbeat or connection, received by any controller node, is more than 60 seconds old. The node that last served the steward checks this when it stops hearing from it, and one node of the controller checks all active stewards every 30 seconds, starting 6 minutes after that node started. So a steward that goes silent while its controller node is down becomes `lost` too, and one that moves to another node within 60 seconds stays `active`. See [who writes `lost`](../architecture/controller-operating-model.md#who-writes-lost).
 
-**`last_seen`** is the steward's last heartbeat, in the list, in the detail and in every other route that returns it from the fleet. A controller node that has not heard from the steward for 60 seconds shows the last heartbeat in the durable record when that is later than its own; the record can be 30 seconds plus one heartbeat interval old while the steward keeps heartbeating. A change of status, such as becoming `lost`, does not move it. A steward that has never sent a heartbeat shows the time it registered, connected or stored its DNA.
+**`last_seen`** is the steward's last heartbeat or authenticated connection, in the list, in the detail and in every other route that returns it from the fleet. A controller node that has not heard from the steward for 60 seconds shows the last heartbeat in the durable record when that is later than its own; the record can be 30 seconds plus one heartbeat interval old while the steward keeps heartbeating. A change of status, such as becoming `lost`, does not move it. A steward that has never sent a heartbeat shows the time it registered, connected or stored its DNA.
 
 By default, **operator-hidden** and **quarantined** stewards are excluded from the response. Use the visibility query parameters to re-include them.
 
@@ -398,8 +398,8 @@ Return tenant-scoped counts of stewards by health classification.
 | Bucket | Condition |
 |--------|-----------|
 | `healthy` | `status == "active"` and last heartbeat, on any controller node, within 5 minutes |
-| `degraded` | `status == "active"` and last heartbeat, on any controller node, older than 5 minutes |
-| `unreachable` | `status == "lost"`: lost in the durable record with no contact on this node since (see [`status` and `lost`](#steward-status)) |
+| `degraded` | `status == "active"` and last heartbeat, on any controller node, older than 5 minutes: a silent steward whose record is not `lost` yet, for example just after a controller restart, because a controller node checks all stewards only when it has run for 6 minutes |
+| `unreachable` | `status == "lost"`: lost in the durable record, which was silent for more than 60 seconds, with no contact on this node since (see [`status` and `lost`](#steward-status)) |
 | `hidden` | `hidden == true` (excluded from healthy/degraded/unreachable buckets) |
 
 Lifecycle terminal states (registered, deregistered, archived, dormant, revoked) are not counted in any bucket. Scoping includes the caller's full tenant subtree (caller plus all descendants).
@@ -557,7 +557,7 @@ Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior 
 
 Trigger an immediate fan-out of a configuration version to the stewards matched by `selector` within the configuration's tenant. Returns `202 Accepted` once the controller has tried to notify the matched stewards; it means that the push was accepted, not that every steward received it. Any controller node accepts the request.
 
-A `selector` field is **required** — there is no implicit "all" default. Use the literal string `"all"` to target every steward in `tenant_id`'s fleet. The fan-out is always scoped to `tenant_id` and the tenants below it: an admin pushing a tenant-A-labelled config with `"all"` reaches only stewards in tenant A's subtree, never other tenants'.
+A `selector` field is **required** — there is no implicit "all" default. Use the literal string `"all"` to target every steward in `tenant_id`'s fleet; a deregistered or revoked steward is never a target and gets no delivery record (see [Targets of an action](#action-targets)). The fan-out is always scoped to `tenant_id` and the tenants below it: an admin pushing a tenant-A-labelled config with `"all"` reaches only stewards in tenant A's subtree, never other tenants'.
 
 A root caller subject to the tenant-crossing boundary also needs an active crossing for the tenant of each matched steward, whatever `tenant_id` the configuration carries (see [Tenant Scope](#tenant-scope)). When one matched steward needs a crossing the caller does not have, the whole push is refused with the tenant-crossing challenge: nothing is recorded and nothing is sent to any steward.
 
@@ -917,7 +917,7 @@ Permission `steward:move-identity`, **AssuranceStrong**. Request body `{"pending
 
 ### Script Runs
 
-A library script runs only as a step of a workflow run: run it now or on a schedule or event as a trigger of its one-step workflow ([Run now of a library script](#run-now-of-a-library-script)). No other route puts a library script on the execution queue; the controller refuses to queue one from any other path. The run, its jobs and its cancel are read and acted on under `/api/v1/runs/{run_id}`. An inline command (`POST /api/v1/runs/command`) and a steward action are not library scripts and keep their own routes. A selector of `POST /api/v1/runs/command` that matches no steward is refused with `400` `NO_TARGETS_MATCHED`, and no run is created.
+A library script runs only as a step of a workflow run: run it now or on a schedule or event as a trigger of its one-step workflow ([Run now of a library script](#run-now-of-a-library-script)). No other route puts a library script on the execution queue; the controller refuses to queue one from any other path. The run, its jobs and its cancel are read and acted on under `/api/v1/runs/{run_id}`. An inline command (`POST /api/v1/runs/command`) and a steward action are not library scripts and keep their own routes. A selector of `POST /api/v1/runs/command` that matches no steward is refused with `400` `NO_TARGETS_MATCHED`, and no run is created; a deregistered or revoked steward is never a match (see [Targets of an action](#action-targets)).
 
 #### GET /api/v1/runs/{run_id} and GET /api/v1/runs/{run_id}/jobs
 
@@ -953,7 +953,16 @@ The name prefix `script-run-` is reserved: `POST` and `PUT /api/v1/workflows` an
 
 A run now, and a trigger fire under its owner's authority, creates one run record and one job per targeted device; a grant-bound fire creates neither (see above). Every queued command is pinned to the script version and to the one-step workflow version; the relay scope is the script version list ∪ the script basic set (no workflow list is involved), decided at each dispatch. A person's run now of a script's `script-run-<id>` workflow is operator-origin (a locked-down steward accepts its command, without a controller-resolved environment and with no API answers); a schedule, event, grant, API key or any other workflow run is not. Parameters with no input value are filled per device: the admin DNA binding, then the parameter's `dna_path`, then its default. A supplied value wins over all three, an empty string included: send no `param_<name>` to let a DNA binding fill it.
 
-**Refusals.** A `param_<name>` input the script version does not declare, and a `targets` or parameter value that is not a literal string (it holds `{{` or `${`), refuse the start with `400` and `fields`; nothing starts. A `targets` selector that names a tenant (`<tenant>/...`), does not parse, matches no device of the run tenant, or names with `id:` a device the run tenant's matches do not hold (a device of another tenant, or an unknown one) fails the execution before anything is created or queued; a device of another tenant is never targeted.
+**Refusals.** A `param_<name>` input the script version does not declare, and a `targets` or parameter value that is not a literal string (it holds `{{` or `${`), refuse the start with `400` and `fields`; nothing starts. A `targets` selector that names a tenant (`<tenant>/...`), does not parse, matches no device of the run tenant, or names with `id:` a device the run tenant's matches do not hold (a device of another tenant, an unknown one, or a [deregistered or revoked one](#action-targets)) fails the execution before anything is created or queued; a device of another tenant is never targeted.
+
+**A person's run signature (locked stewards).** A locked-down steward runs a library script only when the person who runs it signs that exact run. The execute body of `script-run-<id>` takes an optional `run_signature` for this: `{"targets": [...], "nonce": "...", "expires_at": "<RFC3339>", "x509": {"algorithm", "value", "public_key"}}` or the same with `"webauthn": {"authenticator_data", "client_data_json", "signature", "credential_id"}` (the [Signed Action Envelope](#signed-action-envelope) proof blocks, exactly one). The API accepts it; `cfg` and the web console do not send one yet. A run without one is unchanged.
+
+- **What is signed.** The person signs an `operatorpayload.Envelope` whose `shell` is the reserved `library-script-run` and whose `content` is `operatorpayload.LibraryRunContent`: the script id, the SHA-256 of the script version's exact bytes (the bytes the steward receives), its interpreter, and the parameter values the run is given (each `param_<name>` input plus the static default of a declared parameter with no input; never a DNA or admin-bound value). `POST /api/v1/operator-payload/sign/begin` builds it: send `{"selector": "...", "library_run": {"script_id": "<id>", "version": "<script version>", "parameters": {"<name>": "<value>"}}}` with no `content` or `shell`, on the same path query (`?tenant=`, `?origin=`) as the execute. The script version resolves exactly as the execute resolves it, with the same refusals; `parameters` names only parameters the version declares, with literal values (`400` `INVALID_LIBRARY_RUN` otherwise, also for a `library_run` sent with `content` or `shell`); `execution_context` must be empty (`400` `INVALID_EXECUTION_CONTEXT`: a run now delivers none); a `library_run` needs `workflow:execute` (`403` `INSUFFICIENT_PERMISSIONS`). The selector resolves into the signed `targets` and the nonce and expiry are set as for any `sign/begin`; `sign/finish` is unchanged. A `sign/begin` that sends `shell` `library-script-run` itself is refused with `400` `RESERVED_SHELL`.
+- **What the execute checks.** Before anything starts, the controller rebuilds the envelope from the run it is about to start (the resolved script version and the request's parameter inputs, with the request's `targets`, `nonce` and `expires_at`) and verifies the proof as the caller's: an X.509 certificate bound to the caller's account with the chain, payload-signing marker and revocation checks of the Signed Action Envelope, or a passkey registered to the caller's account; either way the account holds `operator-payload:sign`. The signed `targets` are held to the run tenant's maximum target count, the bound `POST /api/v1/runs` applies to its signed targets, for either proof (`400` `BLAST_RADIUS_EXCEEDED`, audited as a denied `operator_payload.dispatch`). The nonce is single-use, claimed in the controller's durable configuration store. The signed `targets` are recorded as given: the run resolves its own targets from its `targets` input, and a locked steward that is not one of the signed targets is not sent the script (`locked_run_unsigned`); an unlocked steward ignores the signature.
+- **Who may send one.** Only a person's own run now of a `script-run-<id>` workflow: an account-bound caller authenticated by a web session cookie, a `cfg` CLI Bearer session or an mTLS admin certificate, not through a share and not as part of a fan-out. Every other caller (an API key, a script's call through the relay, an automation grant, a principal with no authentication channel) and every other workflow is refused with `403` `RUN_SIGNATURE_NOT_ALLOWED`. A trigger's run never carries one: `POST /api/v1/triggers/{id}/execute` with a `run_signature` field is refused with `403` `RUN_SIGNATURE_NOT_ALLOWED`, and the fan-out route refuses the field as unknown.
+- **Refusals.** `400` `INVALID_RUN_SIGNATURE` (malformed: `expires_at` not RFC3339, no `targets` or `nonce`, a non-empty `execution_context`, not exactly one proof); `400` `RUN_SIGNATURE_EXPIRED` (expired, or valid for more than 5 minutes from now); `400` `RUN_SIGNATURE_NOT_VERIFIED` (the proof is not the caller's signature over this run: another person's credential, or a changed script version, parameter value, target list, nonce or expiry); `400` `BLAST_RADIUS_EXCEEDED` (more signed targets than the run tenant allows); `409` `RUN_SIGNATURE_NONCE_USED` (the nonce was already used); `503` when the nonce claim or the verification cannot be made. Every answer is `{"error", "code"}`, and nothing starts on a refusal.
+
+The run's stored origin records the verified signature (the execution reads do not return it), and the run step copies it onto each queued command of the run when the run step's script version, interpreter and parameter values are the signed ones; a queued command's own origin and a relay grant never carry it. A locked steward that declares it can run a library script while locked receives the person's proof with exactly the signed parameter values, and verifies it itself; an unlocked steward's command is unchanged. A locked target that cannot be sent the run ends its job with `locked_run_unsigned` or `locked_run_dna_parameter` ([Run fields for actions](#run-fields-for-actions)); a signature that expired before the run reached a locked steward is not sent either. The retry of an idempotent run never carries the signature (the person signed one attempt), so a locked target's retry is not sent.
 
 **Mixed versions.** During a rolling upgrade, a controller node that predates this step does not know `target_input`: it runs the step with no devices or device filter and fails it with nothing queued and no run created. Start such runs once every node runs the new version.
 
@@ -1059,7 +1068,7 @@ The response is `202` with the ID the job is polled under:
 }
 ```
 
-The job runs after the response is sent; read its progress with `GET /api/v1/jobs/{id}`. Every matched steward must be in a tenant the caller may write to; a request that matches a steward outside that scope is refused whole.
+The job runs after the response is sent; read its progress with `GET /api/v1/jobs/{id}`. A deregistered or revoked steward is never a target and is not in `target_count` (see [Targets of an action](#action-targets)). Every other matched steward must be in a tenant the caller may write to; a request that matches a steward outside that scope is refused whole.
 
 | Status | Code | Meaning |
 |--------|------|---------|
@@ -1125,6 +1134,10 @@ What an action does:
 
 ### Fleet Query
 
+<a id="action-targets"></a>**Targets of an action.** A fleet selector matches stewards of every status. A route that acts on the matched stewards leaves out the `deregistered` and the `revoked` ones, because neither can ever receive the action: they are not authorized, counted, signed, recorded or sent to. This applies to `POST /api/v1/operator-payload/sign/begin`, `POST /api/v1/runs/command`, `POST /api/v1/jobs`, `POST /api/v1/osquery/query`, `POST /api/v1/config/push`, `POST /api/v1/stewards/upgrade` and to a script step of a workflow. A steward in any other status, `lost` included, stays a target. A selector that matches only deregistered or revoked stewards, also `id:<steward id>`, gets the answer the route gives for a selector that matches no steward. A script step that names a deregistered or revoked device by ID in its run input `targets`, or in the `devices` of a published or restricted step, is refused whole and queues nothing.
+
+`POST /api/v1/fleet/resolve` is a read: it returns the deregistered and revoked stewards too, each with its `status`. A client that uses it to preview an action leaves them out itself.
+
 #### GET /api/v1/osquery/catalog
 
 Lists the catalog queries a fleet query may run, sorted by `id`, each with its parameter
@@ -1144,8 +1157,9 @@ A parameter's `type` is `enum` or `charset`; `allowed_values` is present for `en
 
 #### POST /api/v1/osquery/query
 
-Runs one catalog query on every steward the `selector` matches and waits for all of them
-before responding. The query is dispatched from the controller node that serves the request.
+Runs one catalog query on every steward the `selector` matches, except a deregistered or
+revoked one (see [Targets of an action](#action-targets)), and waits for all of them before
+responding. The query is dispatched from the controller node that serves the request.
 After dispatch the controller records an audit event with the catalog id and the targeted stewards.
 
 **Required permission:** `osquery:execute` (strong assurance with a presence tap: an
@@ -1171,7 +1185,7 @@ subtree is used).
 
 | Field | Meaning |
 |-------|---------|
-| `matched` | Number of stewards the selector matched; equals the number of entries in `results` |
+| `matched` | Number of stewards the selector matched, without the deregistered and revoked ones; equals the number of entries in `results` |
 | `answered` | Number of results with outcome `answered` |
 | `not_connected` | Number of results with outcome `not_connected` |
 | `failed` | Number of results with outcome `failed` |
@@ -1275,14 +1289,17 @@ request queues nothing. A queued action that is not delivered within 2 minutes e
 `ok`, `self_protect`, `process_changed`, `unsupported`, `not_found`, `permission_denied`,
 `failed`, `expired` or `no_result`. A script job carries a `result_code` only when the
 controller ended it: `rejected`, `not_delivered`, `refused`, `locked_run_unsupported`,
-`deduplicated`, `expired` or `no_result`. `result_detail`
+`locked_run_unsigned`, `locked_run_dna_parameter`, `deduplicated`, `expired` or `no_result`. `result_detail`
 carries the controller's text for an outcome it assigned itself: `expired, not run` (a steward
 action), `expired in the queue, no record that it was sent` (a script job), `sent, no
 result reported`, `its queue entry ended, the controller holds no result` (a script job),
 `starting its run did not finish, the controller holds no result` (a script job), `refused: locked
 down`, `steward too old: it does not support this action`,
 `not run: the same script run was already queued for this device`, `this steward's version cannot
-run a library script while it is locked down; update the steward`, or
+run a library script while it is locked down; update the steward`, `a locked steward runs a library
+script only when the person who runs it signs that run`, `the person's signature for this run expired
+before it reached the locked steward; start the run again`, `a DNA-bound parameter cannot be signed for
+a locked steward`, or
 `rejected by steward: <reason>`, which names the steward's refusal code. The steward's raw error
 text is never returned. A `self_protect` refusal is visible only as the job `result_code`;
 there is no synchronous 409.
@@ -1302,6 +1319,23 @@ report it. Nothing was sent to the device and the execution is not sent again: u
 then run the script again. The retry of an idempotent run that the steward cannot run while locked
 ends `failed` without that code, because an earlier attempt ran.
 
+A library script job for a locked-down steward that can run a library script while locked, but whose
+run carries no person's run signature naming that steward (any run that is not a person's signed
+run now: a schedule, event or grant run, or a run now without a `run_signature` or signed for other
+targets), ends `failed` with `result_code` `locked_run_unsigned` and `result_detail` `a locked
+steward runs a library script only when the person who runs it signs that run`. A signed run whose
+signature expired (its `expires_at`, at most 5 minutes after signing, passed) before the controller
+could send it to the locked steward ends `failed` with `result_code` `locked_run_unsigned` and
+`result_detail` `the person's signature for this run expired before it reached the locked steward;
+start the run again`: sign and start the run again. A signed run of a
+script that declares a DNA-bound parameter (a `dna_path`, or an admin DNA binding) ends `failed` with
+`result_code` `locked_run_dna_parameter` and `result_detail` `a DNA-bound parameter cannot be signed
+for a locked steward`: the person cannot sign a value the controller resolves per device. Only the
+controller assigns either code; a steward cannot report it. Nothing was sent to the device and the
+execution is not sent again. The retry of an idempotent run ends `failed` without the code, because
+an earlier attempt ran; it never carries the person's run signature, so a retry to a locked steward
+is always ended this way.
+
 A library script job whose pinned version the controller can never deliver (it is missing, changed or
 damaged, or a permission list its relay scope is read from is damaged) ends `failed` with `result_code`
 `not_delivered`, which only the controller assigns and a steward cannot report; nothing was sent to
@@ -1317,7 +1351,11 @@ shell is a separate command and runs), ends `cancelled` as soon as its run start
 `deduplicated`; a steward cannot report it. Nothing is queued for that job: the queue keeps the
 earlier run's entry, and the job does not follow that entry's result. A run whose jobs are all
 `cancelled` ends `cancelled`, with 0 completed and 0 failed jobs; any other finished run ends `failed`
-when a job failed, expired or reported no result, and `completed` otherwise.
+when a job failed, expired or reported no result, and `completed` otherwise. A library script job
+that carries a person's run signature (`run_signature`) is its own queue entry and never ends
+`deduplicated`: the signature's nonce is part of the queue's duplicate check, so it is queued beside
+an identical queued run, signed or unsigned, and each such entry that is delivered runs, on a locked
+or an unlocked steward. Runs without a signature are de-duplicated as described above.
 
 A script job (inline command or library script) whose queue entry expired (24 hours after it was
 queued, by default) ends `no_result` with `result_detail` `sent, no result reported` when the

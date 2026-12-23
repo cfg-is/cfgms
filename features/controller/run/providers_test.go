@@ -3,8 +3,8 @@
 // Package run test-only provider registration. The blank import registers the
 // PostgreSQL storage provider so the cluster-shared store tests can build their
 // stores the way the controller does in cluster mode, through
-// interfaces.CreateClusterStorageManager, and the SOPS secrets provider the queue
-// store's sealing key is held in. Confined to this allowlisted
+// interfaces.CreateClusterStorageManager, the SQLite one holds the triggers of a
+// single node, and the SOPS secrets provider the queue store's sealing key. Confined to this allowlisted
 // */providers_test.go path (see scripts/check-providers.sh).
 package run
 
@@ -25,6 +25,7 @@ import (
 	"github.com/cfgis/cfgms/pkg/storage/interfaces"
 	_ "github.com/cfgis/cfgms/pkg/storage/providers/database" // registers the "database" provider
 	_ "github.com/cfgis/cfgms/pkg/storage/providers/flatfile" // registers the "flatfile" provider
+	_ "github.com/cfgis/cfgms/pkg/storage/providers/sqlite"   // registers the "sqlite" provider
 	"github.com/cfgis/cfgms/pkg/testutil"
 )
 

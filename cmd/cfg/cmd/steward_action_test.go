@@ -214,15 +214,22 @@ func verifyActionSignature(t *testing.T, c actionCall, action operatorpayload.Ac
 	t.Helper()
 	content, err := operatorpayload.ActionContent(action)
 	require.NoError(t, err)
-	expires, err := time.Parse(time.RFC3339, c.Body["expires_at"].(string))
+	verifyOperatorSignature(t, c.Body, content, operatorpayload.ActionShell, []string{id})
+}
+
+// verifyOperatorSignature checks a submitted body's signature over the envelope made of
+// content, shell, targets and the body's nonce and expiry.
+func verifyOperatorSignature(t *testing.T, body map[string]interface{}, content []byte, shell string, targets []string) {
+	t.Helper()
+	expires, err := time.Parse(time.RFC3339, body["expires_at"].(string))
 	require.NoError(t, err)
 	canon, err := operatorpayload.CanonicalBytes(operatorpayload.Envelope{
-		Content: content, Shell: operatorpayload.ActionShell, Targets: []string{id},
-		Nonce: c.Body["nonce"].(string), ExpiresAt: expires,
+		Content: content, Shell: shell, Targets: targets,
+		Nonce: body["nonce"].(string), ExpiresAt: expires,
 	})
 	require.NoError(t, err)
 
-	sigMap := c.Body["signature"].(map[string]interface{})
+	sigMap := body["signature"].(map[string]interface{})
 	require.Equal(t, "ecdsa-sha256", sigMap["algorithm"])
 	sig, err := base64.StdEncoding.DecodeString(sigMap["value"].(string))
 	require.NoError(t, err)

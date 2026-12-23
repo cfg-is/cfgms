@@ -407,13 +407,18 @@ func TestSealedRunStore_LookalikeCommandIsShown(t *testing.T) {
 func goldenSecretStore(t *testing.T) secretsif.SecretStore {
 	t.Helper()
 	secrets := NewTestSecretBackend(t).Store(t)
+	storeGoldenSecret(t, secrets)
+	return secrets
+}
+
+func storeGoldenSecret(t *testing.T, secrets secretsif.SecretStore) {
+	t.Helper()
 	_, created, err := secrets.CompareAndSwapSecret(context.Background(), testSealingKeyRef, 0, &secretsif.SecretRequest{
 		TenantID: "system/execution-queue", Key: "sealing-key", CreatedBy: "test",
 		Value: base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef")),
 	})
 	require.NoError(t, err)
 	require.True(t, created)
-	return secrets
 }
 
 const goldenSealedRunText = `{"cfgms_sealed_run_text":{"v":1,"kid":"3287bd6148cd1ef0","nonce":"+70fjMQIvBJb3+6c","ciphertext":"AvCYdD4YY4kaOOcSn08b6mpi796BcdLpyVPy"}}`

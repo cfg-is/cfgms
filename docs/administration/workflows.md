@@ -528,8 +528,9 @@ out as workflows, a stored version under such a name is never read (it is not fo
 workflow step that calls one fails), and the input `run_id` is reserved. A `param_<name>` the script version
 does not declare, or a value holding `{{` or `${`, is refused before the run starts. A
 `targets` selector that names a tenant, matches no device of the run tenant, or names a
-device the run tenant does not hold, fails the run with nothing queued. During a rolling
-upgrade a controller node that predates this step fails the run with nothing queued. See [Run now of a library script](../api/rest-api.md#run-now-of-a-library-script).
+device the run tenant does not hold or one that is deregistered or revoked, fails the
+run with nothing queued. The selector `all` leaves deregistered and revoked devices out.
+During a rolling upgrade a controller node that predates this step fails the run with nothing queued. See [Run now of a library script](../api/rest-api.md#run-now-of-a-library-script).
 
 #### From cfg
 
