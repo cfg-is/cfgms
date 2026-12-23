@@ -40,7 +40,8 @@ const (
 	//     encrypted command texts (features/controller/run)
 	//   - 3: both are written, once the contract step of this version has raised the
 	//     floor to 2
-	SchemaVersion = 3
+	//   - 4: reads encrypted trigger configurations
+	SchemaVersion = 4
 
 	// MinToleratedSchemaVersion is the oldest recorded schema version this build
 	// still starts against. Version 0 is a database created before versions were

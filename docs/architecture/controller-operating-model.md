@@ -1605,7 +1605,8 @@ stored. No operator action or setting is involved:
    rather than cut it off from the database: one that runs on without reaching the
    registry for 90 seconds is no longer seen.
 3. From then on each maintenance cycle encrypts the older-format entries that are
-   left, finished ones included, in place, for at most a minute per cycle. A cycle
+   left, finished ones included, in place, for at most a minute per cycle. The first
+   cycle of a node runs 5 minutes after its start. A cycle
    that leaves none is followed by an hour without a search, so an entry a version 2
    node wrote last is encrypted by the first cycle after that hour. A queued entry whose
    execution is also queued in encrypted form is encrypted once it is no longer
@@ -1653,6 +1654,27 @@ after (Issue #7273). `GET /runs/{id}` and the run list return the text as before
   minutes in the background, and then converts the texts in the older form, those of
   finished runs included; after that it looks every hour. No operator action or restart
   is involved.
+
+#### Trigger Configuration at Rest
+
+`run.NewSealedTriggerStore` (`features/controller/run`) wraps the trigger store of the
+trigger manager. It opens an encrypted trigger configuration when the trigger is read
+(Issue #7273); the API returns the trigger as any other.
+
+- **Form.** The whole configuration, AES-256-GCM with its own key, derived from the same
+  controller secret as the queue's keys. The stored form is a JSON envelope
+  (`cfgms_sealed_trigger_config`), bound to the trigger ID, so a configuration copied to
+  another trigger does not open. Nor does one whose record was moved to another tenant.
+  The columns of the record (name, type, status, workflow name, webhook path, credential
+  references) are not part of the envelope and not bound to it.
+- **Failure.** A trigger whose configuration does not open, or whose key the secrets
+  provider cannot supply, does not fire on that node and is not written by it: the node
+  treats it as a record it cannot decode. A configuration that does not open is logged
+  once until it opens again; a missing key is logged for the node, when it starts and
+  when it ends. The other triggers go on firing. A revocation of an owner's triggers
+  reports such a trigger as `unreadable` and is incomplete: repeat it once the trigger
+  can be read.
+- **Upgrade.** A PostgreSQL node reads the encrypted form from schema version 4 on.
 
 #### Steward Actions in the Execution Queue
 
