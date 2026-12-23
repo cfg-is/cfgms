@@ -79,6 +79,9 @@ describe('triggerReasonSentence', () => {
       'The pinned version, or a workflow it calls at the version its publication binds, was changed or is no longer published, or the workflows it calls nest deeper than 8, call each other in a cycle or bind more than 64 versions in all. Publish it again and pin a published version.',
     )
     expect(triggerReasonSentence('start_failed')).toBe('The run could not be started.')
+    for (const code of ['step_not_permitted', 'step_permissions_unavailable']) {
+      expect(triggerReasonSentence(code)).not.toBe(code)
+    }
     expect(triggerReasonSentence('calls_other_workflows')).toBe(
       'The pinned version calls other workflows its publication does not bind. A run calls each workflow at the version its publication binds: publish it again to bind the workflows it calls.',
     )
@@ -396,5 +399,19 @@ describe('stoppedSentence', () => {
       'Revoked with its owner’s access. A person must claim it to resume it.',
     )
     expect(stoppedSentence({ reason: 'owner_deleted', at: 't' })).toBe(triggerReasonSentence('owner_deleted'))
+  })
+})
+
+describe('parseTriggerItem — a run that did not start', () => {
+  it('keeps the error detail and the refused execution', () => {
+    const run = { tenant: 'c1', execution_id: 'e1', error_reason: 'inputs_invalid', error_detail: 'region: is required' }
+    const t = parseTriggerItem({
+      id: 't1',
+      name: 'n',
+      type: 'manual',
+      status: 'active',
+      last_fire: { at: '2026-12-06T09:00:00Z', outcome: 'failed', runs: [run] },
+    })!
+    expect(t.last_fire?.runs).toEqual([run])
   })
 })

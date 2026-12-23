@@ -408,6 +408,7 @@ func (m *fileModule) setDirectory(ctx context.Context, resourceID, cleanPath str
 		return ErrPermissionsNotSupportedOnPlatform
 	}
 
+	exactMode := fileConfig.Permissions != 0
 	if fileConfig.Permissions == 0 && fileConfig.WindowsACL == nil {
 		fileConfig.Permissions = int(defaultDirectoryMode())
 	}
@@ -422,37 +423,9 @@ func (m *fileModule) setDirectory(ctx context.Context, resourceID, cleanPath str
 	}
 	// #nosec G115 -- FileConfig.Validate bounds permissions to the portable
 	// 0000..0777 mode range before converting to os.FileMode.
-	fileMode := os.FileMode(fileConfig.Permissions)
-
-	info, err := os.Stat(cleanPath)
+	mode, err := ensureDirectory(cleanPath, os.FileMode(fileConfig.Permissions), exactMode, fileConfig.Recursive)
 	if err != nil {
-		if !os.IsNotExist(err) {
-			return fmt.Errorf("failed to stat path: %w", err)
-		}
-		if fileConfig.Recursive {
-			if err := os.MkdirAll(cleanPath, fileMode); err != nil {
-				return fmt.Errorf("failed to create directory: %w", err)
-			}
-		} else {
-			parent := filepath.Dir(cleanPath)
-			if _, err := os.Stat(parent); err != nil {
-				if os.IsNotExist(err) {
-					return ErrRecursiveRequired
-				}
-				return fmt.Errorf("failed to stat parent directory: %w", err)
-			}
-			if err := os.Mkdir(cleanPath, fileMode); err != nil {
-				return fmt.Errorf("failed to create directory: %w", err)
-			}
-		}
-	} else if !info.IsDir() {
-		return ErrNotADirectory
-	}
-
-	if platformSupportsPermissions() {
-		if err := chmodNoFollow(cleanPath, fileMode, true); err != nil {
-			return fmt.Errorf("failed to set permissions: %w", err)
-		}
+		return err
 	}
 
 	if err := setOwnership(ctx, cleanPath, fileConfig.Owner, fileConfig.Group, logger, resourceID); err != nil {
@@ -476,9 +449,62 @@ func (m *fileModule) setDirectory(ctx context.Context, resourceID, cleanPath str
 		"tenant_id", tenantID,
 		"resource_type", "directory",
 		"path", logging.SanitizeLogValue(cleanPath),
-		"permissions", fmt.Sprintf("0%o", fileConfig.Permissions),
+		"permissions", fmt.Sprintf("0%o", uint32(mode)),
 		"status", "completed")
 
+	return nil
+}
+
+// ensureDirectory creates the directory at cleanPath when it is missing. A new
+// directory gets exactly mode, whatever the umask; an existing one gets it only when
+// exactMode, and otherwise keeps its own. It returns the mode the directory then has.
+func ensureDirectory(cleanPath string, mode os.FileMode, exactMode, recursive bool) (os.FileMode, error) {
+	info, err := os.Stat(cleanPath)
+	switch {
+	case os.IsNotExist(err):
+		if err := createDirectory(cleanPath, mode, recursive); err != nil {
+			return 0, err
+		}
+	case err != nil:
+		return 0, fmt.Errorf("failed to stat path: %w", err)
+	case !info.IsDir():
+		return 0, ErrNotADirectory
+	case !exactMode && platformSupportsPermissions():
+		// The no-follow open refuses a path that is no longer a directory, as the
+		// chmod below does, before the caller changes the ownership.
+		kept, err := modeNoFollow(cleanPath, true)
+		if err != nil {
+			return 0, fmt.Errorf("failed to read directory mode: %w", err)
+		}
+		return kept, nil
+	}
+
+	if platformSupportsPermissions() {
+		if err := chmodNoFollow(cleanPath, mode, true); err != nil {
+			return 0, fmt.Errorf("failed to set permissions: %w", err)
+		}
+	}
+	return mode, nil
+}
+
+// createDirectory creates the directory at cleanPath and, when recursive, its missing
+// parents. It fails when cleanPath exists by then: os.MkdirAll would accept a
+// directory that somebody else just made, and the caller would change its mode.
+func createDirectory(cleanPath string, mode os.FileMode, recursive bool) error {
+	parent := filepath.Dir(cleanPath)
+	if recursive {
+		if err := os.MkdirAll(parent, mode); err != nil {
+			return fmt.Errorf("failed to create parent directory: %w", err)
+		}
+	} else if _, err := os.Stat(parent); err != nil {
+		if os.IsNotExist(err) {
+			return ErrRecursiveRequired
+		}
+		return fmt.Errorf("failed to stat parent directory: %w", err)
+	}
+	if err := os.Mkdir(cleanPath, mode); err != nil {
+		return fmt.Errorf("failed to create directory: %w", err)
+	}
 	return nil
 }
 
