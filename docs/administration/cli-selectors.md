@@ -111,6 +111,11 @@ cfg steward list 'acme-corp/os:linux arch:amd64'
 The caller must have authorization at or above the named tenant node.
 A path outside the caller's own subtree is rejected with 403.
 
+Role config selectors (`cfg role create --selector`) take no tenant path. A role
+config applies to stewards of its own tenant only, so a selector that names a
+tenant, the role's own included, is refused with 400. A global admin names the
+role's tenant with `--tenant`.
+
 ---
 
 ## Per-shell quoting
