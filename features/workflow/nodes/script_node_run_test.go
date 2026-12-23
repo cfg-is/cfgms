@@ -42,7 +42,7 @@ type runStepFixture struct {
 	published atomic.Bool
 }
 
-func newRunStepFixture(t *testing.T, wireRuns bool) *runStepFixture {
+func newRunStepFixture(t *testing.T, wireRuns bool, extra ...fleet.StewardData) *runStepFixture {
 	t.Helper()
 	f := &runStepFixture{restrictedFixture: newRestrictedFixture(t), publisher: newTestPublisher(t)}
 	f.publisher.library = f.repo
@@ -54,7 +54,7 @@ func newRunStepFixture(t *testing.T, wireRuns bool) *runStepFixture {
 	require.NoError(t, store.Init(context.Background()))
 	f.runs = controllerrun.NewManager(store, f.queue)
 
-	stewards := []fleet.StewardData{{ID: otherTenantDevice, TenantID: "other-client", Status: "online", LastHeartbeat: time.Now()}}
+	stewards := append([]fleet.StewardData{{ID: otherTenantDevice, TenantID: "other-client", Status: "online", LastHeartbeat: time.Now()}}, extra...)
 	for id, attrs := range twoSiteDevices() {
 		attrs["os"] = "linux"
 		stewards = append(stewards, fleet.StewardData{ID: id, TenantID: rsRunTenant, Status: "online", LastHeartbeat: time.Now(), DNAAttributes: attrs})
@@ -206,6 +206,85 @@ func TestRunStep_TargetsSelectInsideTheRunTenantOnly(t *testing.T) {
 			waitExecution(t, exec)
 			assert.Equal(t, workflow.StatusFailed, exec.GetStatus())
 			f.assertNothingStarted(t)
+		})
+	}
+}
+
+// retiredDevices are a deregistered and a revoked device of the run tenant.
+func retiredDevices() []fleet.StewardData {
+	return []fleet.StewardData{
+		{ID: "dev-deregistered", TenantID: rsRunTenant, Status: "deregistered"},
+		{ID: "dev-revoked", TenantID: rsRunTenant, Status: "revoked"},
+	}
+}
+
+// TestRunStep_RetiredDeviceIsNeverATarget: the targets "all" leave out a deregistered and a
+// revoked device of the run tenant, and targets that name one, alone or beside a reachable
+// device, refuse the step with nothing queued.
+func TestRunStep_RetiredDeviceIsNeverATarget(t *testing.T) {
+	run := func(t *testing.T, targets string) (*runStepFixture, *workflow.WorkflowExecution) {
+		f := newRunStepFixture(t, true, retiredDevices()...)
+		exec, err := f.start(f.publishedRunWorkflow(t), map[string]interface{}{"targets": targets, "param_zone": "eu"})
+		require.NoError(t, err)
+		waitExecution(t, exec)
+		return f, exec
+	}
+
+	t.Run("all", func(t *testing.T) {
+		f, exec := run(t, "all")
+		require.Equal(t, workflow.StatusCompleted, exec.GetStatus(), exec.GetError())
+		runID, _ := publishedStepOutput(t, exec, "s0")["run_id"].(string)
+		jobs, err := f.runs.ListRunJobs(context.Background(), runID)
+		require.NoError(t, err)
+		var devices []string
+		for _, j := range jobs {
+			devices = append(devices, j.DeviceID)
+		}
+		assert.ElementsMatch(t, []string{paramDeviceA, paramDeviceB}, devices)
+		assert.Equal(t, 2, f.queued(), "nothing is queued for a retired device")
+	})
+	const noneReached = "the targets matched no device in the run tenant that a script can be sent to"
+	for targets, wantErr := range map[string]string{
+		"id:dev-deregistered":                      noneReached,
+		"id:dev-revoked":                           noneReached,
+		"id:" + paramDeviceA + ",dev-deregistered": `device "dev-deregistered", which is not a matched device of the run tenant, or is deregistered or revoked`,
+	} {
+		t.Run(targets, func(t *testing.T) {
+			f, exec := run(t, targets)
+			assert.Equal(t, workflow.StatusFailed, exec.GetStatus())
+			assert.Contains(t, exec.GetError(), wantErr)
+			f.assertNothingStarted(t)
+		})
+	}
+}
+
+// TestScriptStep_RetiredDeviceIsNeverATarget: the same rule for the devices and the
+// device_filter a step carries. A restricted step refuses a named retired device; an
+// unpublished step drops it, as any named device it cannot target.
+func TestScriptStep_RetiredDeviceIsNeverATarget(t *testing.T) {
+	devices := append(retiredDevices(), fleet.StewardData{ID: "dev-ok", TenantID: rsRunTenant, Status: "active"})
+	fq := fleet.NewMemoryQuery(&testStewardProvider{stewards: devices})
+	named := func() *ScriptStepConfig {
+		return &ScriptStepConfig{ScriptID: "inventory", ScriptVersion: "1.0.0", Devices: []string{"dev-ok", "dev-deregistered"}}
+	}
+
+	t.Run("a named device refuses the whole restricted step", func(t *testing.T) {
+		f := newRestrictedFixture(t)
+		f.put(t, rsOwnerTenant, "inventory", "echo ok\n")
+		_, err := f.node(named(), fq).Execute(context.Background(), workflow.NodeInput{})
+		require.ErrorContains(t, err, `device "dev-deregistered" is not a device of the run tenant, or is deregistered or revoked`)
+		assert.Zero(t, f.queued())
+	})
+	for name, cfg := range map[string]*ScriptStepConfig{
+		"devices": named(), "device_filter": {DeviceFilter: &fleet.Filter{}},
+	} {
+		t.Run("an unpublished step targets the reachable device only: "+name, func(t *testing.T) {
+			n := NewScriptNode("s", "s", cfg, nil, nil)
+			n.SetFleetQuery(fq)
+			n.SetTenantID(rsRunTenant)
+			ids, err := n.resolveDeviceIDs(context.Background())
+			require.NoError(t, err)
+			assert.Equal(t, []string{"dev-ok"}, ids)
 		})
 	}
 }

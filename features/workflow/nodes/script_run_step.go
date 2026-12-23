@@ -175,14 +175,14 @@ func (n *ScriptNode) runStepTargets(ctx context.Context, vars map[string]interfa
 		return nil, filter, fmt.Errorf("failed to resolve device IDs: %w", err)
 	}
 	if len(devices) == 0 {
-		return nil, filter, errors.New("the targets matched no device in the run tenant; nothing was queued")
+		return nil, filter, errors.New("the targets matched no device in the run tenant that a script can be sent to; nothing was queued")
 	}
 	return devices, filter, requireNamedDevices(filter.IDs, devices)
 }
 
 // requireNamedDevices refuses a selector that names a device id the run tenant's
-// matches do not hold: a device of another tenant, or one that does not exist, is
-// refused, never silently dropped.
+// matches do not hold: a device of another tenant, one that does not exist, or a
+// deregistered or revoked one is refused, never silently dropped.
 func requireNamedDevices(ids []string, devices []fleet.StewardResult) error {
 	found := make(map[string]bool, len(devices))
 	for _, d := range devices {
@@ -190,7 +190,7 @@ func requireNamedDevices(ids []string, devices []fleet.StewardResult) error {
 	}
 	for _, id := range ids {
 		if !found[id] {
-			return fmt.Errorf("the targets name device %q, which is not a matched device of the run tenant; nothing was queued", id)
+			return fmt.Errorf("the targets name device %q, which is not a matched device of the run tenant, or is deregistered or revoked; nothing was queued", id)
 		}
 	}
 	return nil

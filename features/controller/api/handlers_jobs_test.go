@@ -1945,3 +1945,40 @@ func TestJobControl_ResumeWithoutFleetQuery_Returns503(t *testing.T) {
 	assert.Equal(t, "Fleet query not available", msg)
 	assert.Empty(t, env.stored(t, "job-nofleet").ControlActions)
 }
+
+// TestHandleCreateJob_LeavesOutRetiredStewards: a job neither counts nor stores a
+// deregistered or revoked steward; a job naming one has no target.
+func TestHandleCreateJob_LeavesOutRetiredStewards(t *testing.T) {
+	server := setupTestServer(t)
+	active, lost, deregistered, revoked := seedOneStewardPerReach(t, server, "msp-a")
+	store, _ := newTestSQLiteJobAndUpgradeStores(t)
+	server.batchJobStore = store
+	setRealJobExecutor(server, store)
+
+	create := func(t *testing.T, sel string) (int, []string) {
+		t.Helper()
+		rec := postCreateJobWithTenant(server, `{"selector":"`+sel+`","batch_size":5}`, "msp-a")
+		require.Equal(t, http.StatusAccepted, rec.Code, rec.Body.String())
+		var resp struct {
+			Data createJobResponse `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		var job *business.BatchJob
+		require.Eventually(t, func() bool {
+			var err error
+			job, err = store.GetBatchJob(context.Background(), resp.Data.JobID)
+			return err == nil && job.Status == business.BatchJobStatusCompleted
+		}, 10*time.Second, 10*time.Millisecond, "the job runs to its end")
+		return resp.Data.TargetCount, job.Targets
+	}
+
+	count, targets := create(t, "all")
+	assert.Equal(t, 2, count)
+	assert.ElementsMatch(t, []string{active, lost}, targets)
+
+	for _, id := range []string{deregistered, revoked} {
+		count, targets := create(t, "id:"+id)
+		assert.Zero(t, count)
+		assert.Empty(t, targets)
+	}
+}

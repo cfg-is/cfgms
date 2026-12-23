@@ -57,6 +57,7 @@ import (
 	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/go-webauthn/webauthn/webauthn"
 
+	"github.com/cfgis/cfgms/features/controller/fleet"
 	scriptmodule "github.com/cfgis/cfgms/features/modules/stdlib/script"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
@@ -153,8 +154,9 @@ type OperatorPayloadSignFinishResponse struct {
 }
 
 // signBeginTargets resolves the selector of a sign ceremony to the steward IDs its
-// envelope freezes, each authorized for the caller. It writes the response and returns
-// false on refusal and when no steward matches.
+// envelope freezes, each authorized for the caller. A deregistered or revoked steward is
+// never one of them (fleet.Reachable). It writes the response and returns false on
+// refusal and when no steward matches.
 func (s *Server) signBeginTargets(w http.ResponseWriter, r *http.Request, selectorExpr string) ([]string, bool) {
 	const route = "POST /api/v1/operator-payload/sign/begin"
 	filter, rerr := s.resolveSelectorFilter(r, selectorExpr, route)
@@ -170,6 +172,7 @@ func (s *Server) signBeginTargets(w http.ResponseWriter, r *http.Request, select
 		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to resolve targets", "INTERNAL_ERROR")
 		return nil, false
 	}
+	results = fleet.OnlyReachable(results)
 	if len(results) == 0 {
 		s.writeErrorResponse(w, http.StatusBadRequest,
 			"selector matched no stewards", "NO_TARGETS_MATCHED")
