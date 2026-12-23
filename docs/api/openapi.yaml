@@ -1634,6 +1634,8 @@ paths:
                         enabled_trigger_count:
                           type: integer
                           description: Those triggers whose status is active
+                        publication_state:
+                          $ref: '#/components/schemas/PublicationState'
                         last_execution:
                           type: object
                           nullable: true
@@ -1896,7 +1898,7 @@ paths:
         '404':
           description: Unknown workflow, TENANT_NOT_FOUND for a tenant the caller may not act in, or VERSION_NOT_FOUND for a named version the owner does not hold
         '409':
-          description: WORKFLOW_NAME_AMBIGUOUS (with holders), CONTENT_HASH_MISMATCH, SHARED_VERSION_NOT_VERIFIED, WORKFLOW_PUBLICATION_NOT_VERIFIED (the version that runs carries a Publication that no longer verifies, with or without a script step, or a workflow it calls no longer holds at the version its Publication binds), APPROVAL_PENDING (a start under an automation grant of a version that awaits an approval for automation), WORKFLOW_CALLS_OTHER_WORKFLOWS or WORKFLOW_NOT_SHAREABLE (a version that calls other workflows its Publication does not bind, started under an automation grant, through the relay by a trigger's run under no grant, or through a share; a run calls each workflow at the version its publication binds, so publish it again to bind them), VERSION_NOT_LATEST or VERSION_NOT_PUBLISHED (a named version that is not the latest, or carries no Publication). The body is {"error", "code"}; nothing started.
+          description: WORKFLOW_NAME_AMBIGUOUS (with holders), CONTENT_HASH_MISMATCH, SHARED_VERSION_NOT_VERIFIED, WORKFLOW_PUBLICATION_NOT_VERIFIED (the version that runs carries a Publication that no longer verifies, with or without a script step, or a workflow it calls no longer holds at the version its Publication binds), APPROVAL_PENDING (a start under an automation grant of a version that awaits an approval for automation), WORKFLOW_CALLS_OTHER_WORKFLOWS or WORKFLOW_NOT_SHAREABLE (a version that calls other workflows its Publication does not bind, started under an automation grant, through the relay by a trigger's run under no grant, or through a share; a run calls each workflow at the version its publication binds, so publish it again to bind them), VERSION_NOT_LATEST or VERSION_NOT_PUBLISHED (a named version that is not the latest, or carries no Publication). The body is {"error", "code"}; nothing started. A WORKFLOW_PUBLICATION_NOT_VERIFIED or WORKFLOW_CALLS_OTHER_WORKFLOWS answer of the start check also carries "publication" (PublicationState), and its "error" is that state's message, except a WORKFLOW_PUBLICATION_NOT_VERIFIED for a version with no publication, or a script's one-step workflow, that a trigger's run asks through the relay; SHARED_VERSION_NOT_VERIFIED never does.
         '500':
           description: The engine could not start the run
         '503':
@@ -3791,7 +3793,7 @@ paths:
         '404':
           description: WORKFLOW_NOT_FOUND
         '409':
-          description: 'APPROVAL_PENDING: the version awaits approval or does not opt in with preapproved_for_automation (the message then says to set it on the version and save it again)'
+          description: 'APPROVAL_PENDING: the version awaits approval or does not opt in with preapproved_for_automation (the message then says to set it on the version and save it again). WORKFLOW_CALLS_OTHER_WORKFLOWS or WORKFLOW_PUBLICATION_NOT_VERIFIED from the start check: error.details.publication is a PublicationState and error.message its message; it names the called workflows only when the run tenant holds the version and the account that created the grant holds workflow:list there now'
         '503':
           description: A dependency is not wired or authorization data is unavailable
 
@@ -3801,7 +3803,10 @@ paths:
       description: >-
         Lists every script version in the caller's own tenant's library with its
         content hash, approval hash and evaluator state (approved or pending), and
-        the library's approval mode. Requires automation-approval:read.
+        the library's approval mode. An entry with an approval carries
+        counts_for_run_now: whether the stored approval still counts as a person's
+        tap for run now, with run_now_reason when it does not. Requires
+        automation-approval:read.
       operationId: listAutomationScriptApprovals
       tags:
         - Automation
@@ -3838,7 +3843,12 @@ paths:
         content-approval:approve at strong assurance with a presence tap. Only a
         human channel may approve; a grant, API key or relay principal is refused.
         The approval never carries to another version or hash. The audit event is
-        written before the approval is stored. Audit action content_approval.approve.
+        written before the approval is stored, and the approval is stored only if the
+        record has not changed since the approve decided; when it is not stored the
+        controller tries to record a content_approval.approve_not_stored event (best
+        effort: if that fails too, or the controller stops between the two writes,
+        the approve event stands alone, so check it against the stored approval) and
+        the answer comes from what is stored. Audit action content_approval.approve.
       operationId: approveAutomationScript
       tags:
         - Automation
@@ -3862,7 +3872,22 @@ paths:
                   description: Optional; must equal the stored content hash
       responses:
         '201':
-          description: Approval recorded
+          description: Approval stored (outcome approved or renewed)
+          content:
+            application/json:
+                schema:
+                  type: object
+                  properties:
+                    data:
+                      $ref: '#/components/schemas/AutomationApprovalEntry'
+                    timestamp:
+                      type: string
+                      format: date-time
+        '200':
+          description: >-
+            outcome already_approved: a stored approval that still counts was kept,
+            or another approval was stored first; approval names the stored one and
+            this one was not stored
           content:
             application/json:
                 schema:
@@ -3882,11 +3907,13 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
-          description: 'HASH_MISMATCH: the body no longer names what the controller holds'
+          description: 'HASH_MISMATCH: the body no longer names what the controller holds; APPROVAL_WOULD_NOT_COUNT: the caller''s approval would not count as a person''s tap; APPROVAL_SAME_APPROVER: the stored approval no longer counts and the caller made it, so another person must renew it; APPROVAL_CHANGED: the record changed after the approve decided and no approval that counts is stored. Nothing was stored'
         '422':
           description: NOT_APPROVABLE
         '500':
           description: 'AUDIT_UNAVAILABLE: nothing was changed'
+        '503':
+          description: 'APPROVAL_STORE_UNAVAILABLE: the approval could not be stored after its audit event, and the controller tries to record a content_approval.approve_not_stored event; or it could not be confirmed as stored (the record could not be read back), and no approve_not_stored event is written: read the approvals before approving again'
 
   /automation/approvals/scripts/{id}/{version}/{approval_hash}:
     delete:
@@ -4013,8 +4040,13 @@ paths:
         human channel may approve; a grant, API key or relay principal is refused.
         The approval never carries to another version or hash. A version that does
         not opt in with preapproved_for_automation is refused and nothing is
-        recorded. The audit event is written before the approval is stored. Audit
-        action content_approval.approve.
+        recorded. The audit event is written before the approval is stored, and the
+        approval is stored only if the record has not changed since the approve
+        decided; when it is not stored the controller tries to record a
+        content_approval.approve_not_stored event (best effort: if that fails too, or
+        the controller stops between the two writes, the approve event stands alone,
+        so check it against the stored approval) and the answer comes from what is
+        stored. Audit action content_approval.approve.
       operationId: approveAutomationWorkflow
       tags:
         - Automation
@@ -4038,7 +4070,22 @@ paths:
                   description: Optional; must equal the stored content hash
       responses:
         '201':
-          description: Approval recorded
+          description: Approval stored (outcome approved or renewed)
+          content:
+            application/json:
+                schema:
+                  type: object
+                  properties:
+                    data:
+                      $ref: '#/components/schemas/AutomationApprovalEntry'
+                    timestamp:
+                      type: string
+                      format: date-time
+        '200':
+          description: >-
+            outcome already_approved: a stored approval that still counts was kept,
+            or another approval was stored first; approval names the stored one and
+            this one was not stored
           content:
             application/json:
                 schema:
@@ -4058,11 +4105,13 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
-          description: 'HASH_MISMATCH: the body no longer names what the controller holds, or WORKFLOW_NOT_OPTED_IN: the version does not set preapproved_for_automation'
+          description: 'HASH_MISMATCH: the body no longer names what the controller holds; WORKFLOW_NOT_OPTED_IN: the version does not set preapproved_for_automation; APPROVAL_CHANGED: the record changed after the approve decided and no approval is stored. Nothing was stored'
         '422':
           description: NOT_APPROVABLE
         '500':
           description: 'AUDIT_UNAVAILABLE: nothing was changed'
+        '503':
+          description: 'APPROVAL_STORE_UNAVAILABLE: the approval could not be stored after its audit event, and the controller tries to record a content_approval.approve_not_stored event; or it could not be confirmed as stored (the record could not be read back), and no approve_not_stored event is written: read the approvals before approving again'
 
   /automation/approvals/workflows/{id}/{version}/{approval_hash}:
     delete:
@@ -5207,6 +5256,55 @@ components:
               is refused while the hash of the bound version's own workflow_bindings
               is not this one; a binding without it of a version that calls workflows
               is refused too: publish the calling version again.
+    PublicationState:
+      type: object
+      description: >-
+        Whether a published version's publication verifies now, its bound versions
+        at every depth included, and when it does not, why and what to publish. On a
+        workflow list entry (absent for a version with no publication and for an entry
+        an ancestor shares), on a trigger list entry (pinned_publication, for an
+        enabled trigger with a pinned version, other than a script's one-step workflow
+        or a pinned version that cannot be read), on a trigger's last_fire (when the
+        fire has one), and on a
+        start refusal (publication, or error.details.publication on the automation
+        grant route). called and publish_first are present only for a caller that
+        acts in the tenant that holds the version and, on the automation grant route
+        and for a start or trigger run now through the relay, only when the run's authority (the grant's
+        creator, the trigger's owner, or the person or API key) holds workflow:list
+        there now; a client of a share is never given a state. Without them, revoked
+        reads not_verified. A computed state is kept for 30 seconds for the lists and
+        a trigger's refusals; a start never decides on it.
+      required: [verifies]
+      properties:
+        verifies: {type: boolean}
+        reason:
+          type: string
+          enum: [not_published, calls_not_bound, called_not_verified, called_bindings_hash_missing,
+            called_bindings_changed, calls_over_limit, revoked, not_verified, unavailable, pinned_content_changed]
+          description: Why it does not verify; absent when it does
+        called:
+          type: object
+          description: The called workflow the reason is about and the version bound
+          properties:
+            name: {type: string}
+            version: {type: string}
+        publish_first:
+          type: array
+          description: >-
+            The workflows to publish before this version is published again: in
+            this order, bottom up, for the reasons about a bound version; for
+            calls_not_bound and not_published, in no particular order, the called
+            workflows with no published version that verifies now, with no version
+            (only the newest 16 versions of each are checked, and one with more
+            versions, none of those verifying, is not listed)
+          items:
+            type: object
+            properties:
+              name: {type: string}
+              version: {type: string}
+        message:
+          type: string
+          description: The same in one sentence; it names no workflow when called and publish_first are absent
     WorkflowOrigin:
       type: object
       description: Who holds the workflow, present only when it is not the caller's own entry in its own tenant
@@ -5791,13 +5889,7 @@ components:
           type: string
           description: Present on workflow entries
         approval:
-          type: object
-          properties:
-            approved_by: {type: string}
-            approved_at: {type: string}
-            method:
-              type: string
-              enum: [approve-tap, signature, workflow-publish]
+          $ref: '#/components/schemas/AutomationApprovalInfo'
         note:
           type: string
           description: >-
@@ -5807,6 +5899,45 @@ components:
             example "# cfgms-preapproved: automation", or "REM cfgms-preapproved: automation"
             for cmd) before an automation grant runs the version, or, for an invalid
             header, says the header is not valid without quoting it.
+        outcome:
+          type: string
+          enum: [approved, renewed, already_approved]
+          description: >-
+            Present only on an approve answer. approved: no approval was stored and
+            the caller's is stored now. renewed: the stored script approval no longer
+            counted as a person's tap and the caller's replaced it (replaced names it).
+            already_approved: the stored approval still counts and was kept (approval
+            names it); the caller's was not written. When it was already stored when
+            the approve decided, no audit event was recorded; when it was stored
+            during the approve, the caller's approve event is already recorded and an
+            approve_not_stored event was attempted. A workflow
+            approval counts while it is stored, so a workflow answer is never renewed.
+        replaced:
+          $ref: '#/components/schemas/AutomationApprovalInfo'
+        counts_for_run_now:
+          type: boolean
+          description: >-
+            Present on a script list entry that has an approval: whether the stored
+            approval still counts as a person's tap, which run now and the version's
+            one-step workflow under a trigger or grant need. It is not the evaluator
+            state: in approve mode, and in signed mode when the owner tenant trusts no
+            keys or the version carries no signature, a workflow's script step counts a
+            stored approval by its presence. Another person approving the version again renews an
+            approval that does not count.
+        run_now_reason:
+          type: string
+          description: >-
+            Why the approval does not count, when counts_for_run_now is false: "its
+            approver's tap no longer counts", or "whether its approver's tap counts
+            could not be decided".
+    AutomationApprovalInfo:
+      type: object
+      properties:
+        approved_by: {type: string}
+        approved_at: {type: string}
+        method:
+          type: string
+          enum: [approve-tap, signature, workflow-publish]
     AutomationLibraryMode:
       type: object
       properties:

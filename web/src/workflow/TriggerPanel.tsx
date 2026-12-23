@@ -44,7 +44,7 @@ import {
   triggerReasonSentence,
   stoppedSentence,
 } from './useTriggers.ts'
-import { parseApiError } from './workflowErrors.ts'
+import { parseApiError, publicationNote } from './workflowErrors.ts'
 
 const TRIGGER_TYPES = ['schedule', 'webhook', 'siem', 'manual'] as const
 
@@ -1129,12 +1129,19 @@ function LastFire({ trigger, onOpenRuns }: { trigger: TriggerItem; onOpenRuns: (
       : `${fire.outcome}: ${triggerReasonSentence(fire.reason)}`
   const tone = fire.outcome === 'started' ? 'ok' : fire.outcome === 'refused' || fire.outcome === 'failed' ? 'crit' : 'neutral'
   const dropped = fire.dropped ?? []
+  // Why the pinned version did not verify and what to publish first (Issue #6490).
+  const why = fire.publication !== undefined && !fire.publication.verifies ? (fire.publication.message ?? '') : ''
   return (
     <div data-testid="trigger-last-fire">
       <span className="mono2">{timeLabel(fire.at)}</span>{' '}
       <span className={`pill ${tone}`}>
         {outcome}
       </span>
+      {why !== '' && (
+        <div className="mut" data-testid="trigger-last-fire-publication">
+          {why}
+        </div>
+      )}
       {dropped.length > 0 && (
         <div className="mut" data-testid="trigger-last-fire-dropped">
           Not run in:{' '}
@@ -1245,7 +1252,23 @@ function TriggerRow({
               {m.text}
             </span>
           ))}
+          {publicationNote(trigger.pinned_publication) !== '' && (
+            // An enabled trigger whose pinned version does not verify fails with nobody
+            // watching: say what to publish before it fires.
+            <span
+              className="pill warn"
+              title={trigger.pinned_publication?.message ?? ''}
+              data-testid="trigger-pinned-publication"
+            >
+              {publicationNote(trigger.pinned_publication)}
+            </span>
+          )}
         </div>
+        {trigger.pinned_publication?.message && !trigger.pinned_publication.verifies && (
+          <div className="mut" data-testid="trigger-pinned-publication-message">
+            {trigger.pinned_publication.message}
+          </div>
+        )}
       </td>
       <td className="wf-trigger-fire">
         <LastFire trigger={trigger} onOpenRuns={onOpenRuns} />

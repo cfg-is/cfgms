@@ -150,6 +150,7 @@ func TestAutomationCommandTree(t *testing.T) {
 		{"automation", "approve", "workflow", "w-1"},
 		{"automation", "approval", "revoke", "script", "s-1"},
 		{"automation", "approval", "revoke", "workflow", "w-1"},
+		{"automation", "approval", "list"},
 		{"automation", "pending"},
 		{"automation", "mode", "get"},
 		{"automation", "mode", "set", "approve"},
@@ -699,6 +700,43 @@ func TestAutomationPending_ScriptsEmpty(t *testing.T) {
 	assert.Contains(t, h.out.String(), "No pending changes.")
 }
 
+// The approvals list shows, per script version, whether the stored approval still
+// counts as the controller says, with the reason when it does not.
+func TestAutomationApprovalList_ShowsWhetherEachScriptApprovalCounts(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, "/api/v1/automation/approvals/scripts", r.URL.Path)
+		writeAutomationData(w, http.StatusOK, map[string]any{"mode": "approve", "scripts": []map[string]any{
+			{"script_id": "s-wait", "version": "1.0.0", "approval_hash": "h1", "state": "pending"},
+			{"script_id": "s-ok", "version": "1.0.0", "approval_hash": "h2", "state": "approved", "counts_for_run_now": true,
+				"approval": map[string]any{"approved_by": "acct-b", "approved_at": "2026-12-02T10:00:00Z"}},
+			{"script_id": "s-lapsed", "version": "2.0.0", "approval_hash": "h3", "state": "approved", "counts_for_run_now": false,
+				"run_now_reason": "its approver's tap no longer counts",
+				"approval":       map[string]any{"approved_by": "acct-a", "approved_at": "2026-12-01T10:00:00Z"}},
+		}})
+	}))
+	defer srv.Close()
+	h := newAutomationHarness(t, srv.URL)
+	automationKind = automationKindScript
+
+	require.NoError(t, runAutomationApprovalList(h.cmd, nil))
+	lines := strings.Split(h.out.String(), "\n")
+	row := func(id string) string {
+		for _, l := range lines {
+			if strings.HasPrefix(l, id+" ") {
+				return l
+			}
+		}
+		t.Fatalf("no row for %s in %q", id, h.out.String())
+		return ""
+	}
+	assert.Contains(t, lines[0], "RUN NOW")
+	assert.Contains(t, row("s-lapsed"), "no: its approver's tap no longer counts")
+	assert.Contains(t, row("s-lapsed"), "acct-a")
+	assert.Contains(t, row("s-ok"), "yes")
+	assert.NotContains(t, row("s-wait"), "yes")
+	assert.NotContains(t, row("s-wait"), "no:")
+}
+
 func TestAutomationPending_WorkflowsFiltersToPending(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		require.Equal(t, "/api/v1/automation/approvals/workflows", r.URL.Path)
@@ -839,6 +877,42 @@ func TestAutomationApprove_PrintsTheHeaderNote(t *testing.T) {
 			} else {
 				assert.NotContains(t, h.out.String(), "Note:")
 			}
+		})
+	}
+}
+
+// An approve answer that kept a stored approval names its approver and does not report
+// the caller's approval as stored; one that renewed an approval names the one replaced.
+func TestAutomationApprove_NamesTheStoredOrReplacedApproval(t *testing.T) {
+	for _, tc := range []struct {
+		name, want, notWant string
+		body                map[string]any
+	}{
+		{"already approved", "The script s-1 version 1.2.0 is already approved by acct-a at 2026-12-01T10:00:00Z; that approval is kept and yours was not stored.",
+			"Approved script", map[string]any{"state": "approved", "outcome": "already_approved",
+				"approval": map[string]any{"approved_by": "acct-a", "approved_at": "2026-12-01T10:00:00Z"}}},
+		{"renewed", "Approved script s-1 version 1.2.0; it replaces the approval by acct-a at 2026-12-01T10:00:00Z, which no longer counted.",
+			"already approved", map[string]any{"state": "approved", "outcome": "renewed",
+				"approval": map[string]any{"approved_by": "acct-b", "approved_at": "2026-12-02T10:00:00Z"},
+				"replaced": map[string]any{"approved_by": "acct-a", "approved_at": "2026-12-01T10:00:00Z"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("X-Presence-Token") != automationTestPresenceToken {
+					challengePresence(w, "content-approval:approve")
+					return
+				}
+				writeAutomationData(w, http.StatusOK, tc.body)
+			}))
+			defer srv.Close()
+			h := newAutomationHarness(t, srv.URL)
+			answerPresenceWith(t, automationTestPresenceToken)
+			automationVersion, automationApprovalHash, automationContentHash = "1.2.0", "hash-a", ""
+
+			require.NoError(t, runAutomationApprove(h.cmd, automationKindScript, "s-1"))
+
+			assert.Contains(t, h.out.String(), tc.want)
+			assert.NotContains(t, h.out.String(), tc.notWant)
 		})
 	}
 }
