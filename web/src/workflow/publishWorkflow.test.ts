@@ -141,6 +141,27 @@ describe('publishWorkflow', () => {
     await expect(publishWorkflow('deploy wf', '1.2.0', undefined, async () => true)).rejects.toBeInstanceOf(ContentMismatchError)
   })
 
+  it.each([
+    ['another bindings_hash than begin named', { bindings_hash: 'b9' }],
+    ['no bindings_hash where begin named one', {}],
+  ])('rejects a finish whose binding carries %s', async (_label, finishHash) => {
+    beginResponse = () => jsonResp(200, {
+      data: { ...BEGIN_OK.data, workflow_bindings: [{ name: 'child', version: '1.4.0', content_hash: 'c1', bindings_hash: 'b1' }] },
+    })
+    finishResponse = () => jsonResp(200, {
+      data: { ...FINISH_OK.data, workflow_bindings: [{ name: 'child', version: '1.4.0', content_hash: 'c1', ...finishHash }] },
+    })
+    await expect(publishWorkflow('deploy wf', '1.2.0', undefined, async () => true)).rejects.toBeInstanceOf(ContentMismatchError)
+  })
+
+  it('keeps the bindings_hash begin and finish both name', async () => {
+    const bound = [{ name: 'child', version: '1.4.0', content_hash: 'c1', bindings_hash: 'b1' }, { name: 'leaf', version: '1.0.0', content_hash: 'c2' }]
+    beginResponse = () => jsonResp(200, { data: { ...BEGIN_OK.data, workflow_bindings: bound } })
+    finishResponse = () => jsonResp(200, { data: { ...FINISH_OK.data, workflow_bindings: bound } })
+    const pub = await publishWorkflow('deploy wf', '1.2.0', undefined, async () => true)
+    expect(pub.workflow_bindings).toEqual(bound)
+  })
+
   it('sends no finish request when the passkey prompt is cancelled', async () => {
     credentialsGet.mockRejectedValue(new DOMException('cancelled', 'NotAllowedError'))
     await expect(publishWorkflow('deploy wf', '1.2.0')).rejects.toBeInstanceOf(SignCancelledError)
