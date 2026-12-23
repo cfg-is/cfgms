@@ -586,6 +586,9 @@ done
 echo 'CFGMS_FIXTURE_ENV=from-env-test' >"$FXR/.env.test"
 echo 'floor: v9.9.9' >"$FXR/test/compat/steward-support.yaml"
 cat >"$FXR/docker-compose.test.yml" <<'YML'
+x-ha-hosts: &ha-hosts
+  - "controller-east:172.20.0.11"
+  - "timescaledb-test:172.20.1.21"
 services:
   postgres-test:
     container_name: cfgms-postgres-test
@@ -807,15 +810,16 @@ echo "suite body: ha"
 
 HA_SCRIPT_FLAT="$(in_script runner_ha_test_script)"; HA_SCRIPT_FLAT="${HA_SCRIPT_FLAT//$'\n'/ }"
 HA_SETUP="make --no-print-directory test-integration-setup"
+HA_HOSTS="--add-host controller-east:172.20.0.11 --add-host timescaledb-test:172.20.1.21"
 run_fx ha
 want="$(expected_prepull docker)"$'\n'"$HA_SETUP"$'\n'"docker build -t cfgms-test-runner -f Dockerfile.test-runner ."$'\n'"stat -c %g /var/run/docker.sock"
-want="$want"$'\n'"docker run --rm --network cfgms-test --group-add 998 -v $FXR:$FXR -v /var/run/docker.sock:/var/run/docker.sock -w $FXR -e CFGMS_TEST_INTEGRATION=1 -e GITHUB_ACTIONS=true cfgms-test-runner sh -c $HA_SCRIPT_FLAT"
+want="$want"$'\n'"docker run --rm --network cfgms-test --group-add 998 -v $FXR:$FXR -v /var/run/docker.sock:/var/run/docker.sock -w $FXR -e CFGMS_TEST_INTEGRATION=1 -e GITHUB_ACTIONS=true $HA_HOSTS cfgms-test-runner sh -c $HA_SCRIPT_FLAT"
 [[ $RC -eq 0 && "$(calls)" == "$want" ]]; expect "ha docker: pull, integration setup only, runner build, gid lookup, run of the ha script" $?
 [[ -e "$FXR/test/integration/data/stale" && ! -s "$CALLS.gen" ]]; expect "ha docker: no certificate generation and no removal of test data" $?
 [[ "$(envs 'docker run')" == *"CFGMS_FIXTURE_ENV=from-env-test "* ]]; expect "ha docker: the run sees .env.test" $?
 run_fx ha "${CIP[@]}" XDG_RUNTIME_DIR="$XDG_OK"
 run="$(calls | tail -n 1)"
-[[ $RC -eq 0 && "$run" == "podman run --rm --userns=keep-id:uid=1001,gid=1001 --security-opt label=disable --network cfgms-test -v $FXR:$FXR -v $SOCK_OK:/var/run/docker.sock -w $FXR -e CFGMS_TEST_INTEGRATION=1 -e GITHUB_ACTIONS=true -e CFGMS_TEST_CONTAINER_ENGINE=podman -e DOCKER_BUILDKIT=0 -e COMPOSE_BAKE=false cfgms-test-runner sh -c $HA_SCRIPT_FLAT" ]]
+[[ $RC -eq 0 && "$run" == "podman run --rm --userns=keep-id:uid=1001,gid=1001 --security-opt label=disable --network cfgms-test -v $FXR:$FXR -v $SOCK_OK:/var/run/docker.sock -w $FXR -e CFGMS_TEST_INTEGRATION=1 -e GITHUB_ACTIONS=true -e CFGMS_TEST_CONTAINER_ENGINE=podman -e DOCKER_BUILDKIT=0 -e COMPOSE_BAKE=false $HA_HOSTS cfgms-test-runner sh -c $HA_SCRIPT_FLAT" ]]
 expect "ha podman: the podman run line, ending in the ha script" $?
 [[ "$(calls | grep -c '^podman build -t cfgms-test-runner ')" == 1 ]] && ! grep -qE '^(docker|stat) ' <<<"$(calls)"
 expect "ha podman: podman build, no docker and no stat call" $?
@@ -825,6 +829,13 @@ for f in "docker pull" test-integration-setup "docker build"; do
 done
 run_fx ha FAKE_FAIL="run --rm"
 [[ $RC -ne 0 ]]; expect "ha: a failing test run fails the suite" $?
+cp "$FXR/docker-compose.test.yml" "$TMP_ROOT/compose.hosts"
+sed '/^x-ha-hosts:/,/^services:/{/^services:/!d}' "$TMP_ROOT/compose.hosts" >"$FXR/docker-compose.test.yml"
+run_fx ha
+[[ $RC -ne 0 && "$OUT" == *"no x-ha-hosts entries"* && -z "$(calls)" ]]; expect "ha: a compose file without host entries fails before any call" $?
+cp "$TMP_ROOT/compose.hosts" "$FXR/docker-compose.test.yml"
+OUT="$(cd "$REPO_ROOT" && bash -c "source '$SCRIPT'; ha_host_args && printf '%s\n' \"\${RUNNER_HOST_ARGS[@]}\"")"
+[[ "$(grep -c '^--add-host$' <<<"$OUT")" == 6 && "$(grep -cE '^[a-z0-9-]+:172\.20\.[0-9]+\.[0-9]+$' <<<"$OUT")" == 6 ]]; expect "ha: six host entries read from the real compose file" $?
 
 # hermetic_path <dir> <fake>... fills <dir> with symlinks to basic tools and to
 # the fake tool under each given name, and prints the dir.

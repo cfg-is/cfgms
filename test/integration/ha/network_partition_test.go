@@ -182,8 +182,8 @@ func TestPartitionRecovery(t *testing.T) {
 			// Verify cluster still has leadership
 			seen := observeCluster(ctx, t, 15*time.Second, controllers)
 
-			assert.GreaterOrEqual(t, seen.Healthy, 2, "Not enough healthy controllers after restart")
-			assert.Equal(t, 1, len(seen.Leaders), "Should have exactly one leader after restart")
+			assert.GreaterOrEqual(t, seen.Healthy, 2, "Not enough healthy controllers after restart: %v", seen.Problems)
+			assert.Equal(t, 1, len(seen.Leaders), "Should have exactly one leader after restart: %v", seen.Problems)
 		}
 
 		// Final verification that all controllers are back

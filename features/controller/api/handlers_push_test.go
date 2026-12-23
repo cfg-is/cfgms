@@ -2051,3 +2051,49 @@ func TestDetachedAuditContext_KeepsValuesDropsCancellation(t *testing.T) {
 	require.True(t, ok)
 	assert.WithinDuration(t, time.Now().Add(auditWriteTimeout), dl, time.Second)
 }
+
+// TestHandleConfigPush_LeavesOutRetiredStewards: a push records no delivery for a
+// deregistered or revoked steward, while the lost one keeps its delivery record.
+func TestHandleConfigPush_LeavesOutRetiredStewards(t *testing.T) {
+	ctx := context.Background()
+	cp := &syncedControlPlane{}
+	server, commandStore := makePushServerWithCommandStore(t, cp)
+	active, lost, deregistered, revoked := seedOneStewardPerReach(t, server, "msp-a")
+	cp.wg.Add(4) // at most one send per seeded steward; never waited on
+
+	pushTo := func(t *testing.T, sel string) ConfigPushResponse {
+		t.Helper()
+		payload := validPushPayload()
+		payload.Selector, payload.TenantID = sel, "msp-a"
+		rec := httptest.NewRecorder()
+		server.handleConfigPush(rec, withScopedPrincipal(newPushRequest(t, payload), "msp-a"))
+		require.Equal(t, http.StatusAccepted, rec.Code, rec.Body.String())
+		var resp ConfigPushResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		return resp
+	}
+	assertNoCommands := func(t *testing.T) {
+		t.Helper()
+		for _, id := range []string{deregistered, revoked} {
+			records, err := commandStore.ListCommandsByDevice(ctx, id)
+			require.NoError(t, err)
+			assert.Empty(t, records)
+		}
+	}
+
+	resp := pushTo(t, "all")
+	delivered := make([]string, 0, len(resp.Deliveries))
+	for _, d := range resp.Deliveries {
+		delivered = append(delivered, d.StewardID)
+	}
+	assert.ElementsMatch(t, []string{active, lost}, delivered)
+	record, err := server.pushStore.GetPush(ctx, resp.PushID)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{active, lost}, record.TargetStewardIDs)
+	assertNoCommands(t)
+
+	for _, id := range []string{deregistered, revoked} {
+		assert.Empty(t, pushTo(t, "id:"+id).Deliveries)
+	}
+	assertNoCommands(t)
+}

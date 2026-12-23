@@ -53,6 +53,7 @@ func TestSynthesizeCommandRun_TwoDevices_CreatesTwoJobs(t *testing.T) {
 		results: []fleet.StewardResult{
 			{ID: "device-cmd-1", TenantID: "tenant-abc"},
 			{ID: "device-cmd-2", TenantID: "tenant-abc"},
+			{ID: "device-gone", TenantID: "tenant-abc", Status: "deregistered"}, // gets no job
 		},
 	}
 

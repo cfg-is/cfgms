@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -221,6 +222,12 @@ type TransportClient struct {
 	// config (Issue #4678). Both are protected by mu.
 	signingTrustGen            uint64
 	refetchConfigOnTrustChange bool
+
+	// signingPushWaiters holds the commands that wait for a signing certificate push
+	// to end. signingPushWait overrides defaultSigningPushWait in tests; zero selects
+	// the default.
+	signingPushWaiters signingPushQueue
+	signingPushWait    time.Duration
 
 	// signingTrustMu serializes the push_signing_cert read-compute-persist-apply
 	// sequence so concurrent pushes each start from the previous result and
@@ -1370,13 +1377,30 @@ func (c *TransportClient) receiveCommand(
 	sc *cpTypes.SignedCommand,
 	dispatch func(context.Context, *cpTypes.SignedCommand) error,
 ) error {
-	if err := c.checkTermFence(sc); err != nil {
+	attempt := func() error { return c.attemptCommand(ctx, sc, dispatch) }
+	err := attempt()
+	var refused *commands.SignatureCheckError
+	if errors.As(err, &refused) {
+		err = c.retryAfterSigningPush(ctx, sc, refused, attempt)
+	}
+	if err != nil {
 		c.reportRejection(ctx, sc, err)
+	}
+	return err
+}
+
+// attemptCommand runs the fence check and the dispatch for one command, once. It
+// holds no term reservation when it returns.
+func (c *TransportClient) attemptCommand(
+	ctx context.Context,
+	sc *cpTypes.SignedCommand,
+	dispatch func(context.Context, *cpTypes.SignedCommand) error,
+) error {
+	if err := c.checkTermFence(sc); err != nil {
 		return err
 	}
 	if err := dispatch(ctx, sc); err != nil {
 		c.releaseTermFence(sc)
-		c.reportRejection(ctx, sc, err)
 		return err
 	}
 	// dispatch returned nil, so the command passed signature, steward ID,
@@ -1389,6 +1413,118 @@ func (c *TransportClient) receiveCommand(
 		c.releaseTermFence(sc)
 	}
 	return nil
+}
+
+const (
+	// defaultSigningPushWait bounds the time one command waits for signing
+	// certificate pushes to end. A push saves one small file and takes well under a
+	// second; the limit covers a slow disk and still reports the refusal soon.
+	defaultSigningPushWait = 10 * time.Second
+
+	// maxSigningPushWaiters bounds the commands that wait at the same time, so a
+	// flood of badly signed commands cannot hold goroutines. A controller sends a
+	// steward only a few commands within the time of one push.
+	maxSigningPushWaiters = 8
+)
+
+// retryAfterSigningPush gives a command that failed the signature check one more
+// attempt when a signing certificate push can have changed the result. A command
+// signed with a certificate that is still being applied arrives as badly signed, and
+// the controller does not send a refused command again.
+//
+// Waiting commands get their attempt one at a time, in the order their first check
+// failed, and only while no push is in progress. A second push that waits here is
+// therefore applied before a command that waits behind it, signed with the
+// certificate that push carries, is checked.
+func (c *TransportClient) retryAfterSigningPush(
+	ctx context.Context,
+	sc *cpTypes.SignedCommand,
+	refused *commands.SignatureCheckError,
+	attempt func() error,
+) error {
+	lastAttempt := func() error {
+		// The control plane drops commands from the moment the client is
+		// report-only, but only on receipt; this one was received before.
+		if c.reportOnly.Load() {
+			return refused
+		}
+		return attempt()
+	}
+	inProgress, verifierChanged := refused.SigningPush()
+	if verifierChanged {
+		return lastAttempt()
+	}
+	if inProgress == nil {
+		return refused
+	}
+	turn, leave, ok := c.signingPushWaiters.join()
+	if !ok {
+		return refused
+	}
+	defer leave()
+	c.logger.Info("Command signature check failed while a signing certificate push is being applied; checking it again after the push",
+		"command_id", logging.SanitizeLogValue(sc.Command.ID))
+	if !c.awaitSigningPush(ctx, turn, refused) {
+		// One of several pushes can have been applied while another is still open.
+		_, verifierChanged = refused.SigningPush()
+		if ctx.Err() != nil || !verifierChanged {
+			return refused
+		}
+	}
+	return lastAttempt()
+}
+
+// awaitSigningPush blocks until it is the command's turn and no signing certificate
+// push is in progress. It reports false when the time limit or ctx ended the wait.
+func (c *TransportClient) awaitSigningPush(ctx context.Context, turn <-chan struct{}, refused *commands.SignatureCheckError) bool {
+	limit := c.signingPushWait
+	if limit == 0 {
+		limit = defaultSigningPushWait
+	}
+	ctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+
+	for next := turn; next != nil; next, _ = refused.SigningPush() {
+		select {
+		case <-next:
+		case <-ctx.Done():
+			return false
+		}
+	}
+	return ctx.Err() == nil
+}
+
+// signingPushQueue holds the waiting commands in the order they joined. The turn of the
+// first one has come.
+type signingPushQueue struct {
+	mu    sync.Mutex
+	turns []chan struct{}
+}
+
+// join adds a command to the queue. turn is closed when its turn has come, and leave
+// removes it. It reports false when maxSigningPushWaiters commands already wait.
+func (q *signingPushQueue) join() (turn <-chan struct{}, leave func(), ok bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.turns) >= maxSigningPushWaiters {
+		return nil, nil, false
+	}
+	mine := make(chan struct{})
+	q.turns = append(q.turns, mine)
+	if len(q.turns) == 1 {
+		close(mine)
+	}
+	return mine, func() { q.remove(mine) }, true
+}
+
+func (q *signingPushQueue) remove(mine chan struct{}) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	i := slices.Index(q.turns, mine)
+	q.turns = slices.Delete(q.turns, i, i+1)
+	if i == 0 && len(q.turns) > 0 {
+		close(q.turns[0])
+	}
 }
 
 // Rejection reason codes carried in the rejection Response (Issue #4569). The

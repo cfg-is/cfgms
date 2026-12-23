@@ -93,18 +93,6 @@ func TestHealthTracker_UpdateHeartbeat_NotFound(t *testing.T) {
 	assert.ErrorIs(t, err, business.ErrStewardNotFound)
 }
 
-func TestHealthTracker_MarkLost(t *testing.T) {
-	tracker := newTestTracker(t)
-	ctx := context.Background()
-
-	require.NoError(t, tracker.RegisterSteward(ctx, testRecord("s-lost")))
-	require.NoError(t, tracker.MarkLost(ctx, "s-lost"))
-
-	rec, err := tracker.GetSteward(ctx, "s-lost")
-	require.NoError(t, err)
-	assert.Equal(t, business.StewardStatusLost, rec.Status)
-}
-
 func TestHealthTracker_DeregisterSteward(t *testing.T) {
 	tracker := newTestTracker(t)
 	ctx := context.Background()

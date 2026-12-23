@@ -31,7 +31,7 @@ func (h *lockdownHarness) startPersonLibraryRun(t *testing.T, device string) str
 		Step: script.NewStepCapability(), Devices: []fleet.StewardResult{{ID: device, TenantID: "tenant-a"}},
 		TenantID: "tenant-a", CreatedBy: "alice", ScriptRef: "lib-script", Shell: script.ShellBash, Pin: pin,
 		Workflow:          &run.WorkflowOrigin{ExecutionID: "wf-exec-1", Name: "script-run-lib-script"},
-		OperatorPrincipal: "alice",
+		OperatorPrincipal: "alice", PersonRun: signedRun(device),
 	})
 	require.NoError(t, err)
 	return runID

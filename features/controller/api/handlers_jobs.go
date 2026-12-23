@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/gorilla/mux"
 
+	"github.com/cfgis/cfgms/features/controller/fleet"
 	"github.com/cfgis/cfgms/features/controller/fleet/selector"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
@@ -158,7 +159,8 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 }
 
 // resolveJobTargets parses the job selector, scopes it to the caller's subtree,
-// resolves it against the fleet and authorizes every matched steward. It writes
+// resolves it against the fleet, leaves out the stewards that can never receive the
+// job (fleet.Reachable) and authorizes every other matched steward. It writes
 // the error response and returns ok=false on any failure. safeSelector is the
 // log-safe form of rawSelector.
 func (s *Server) resolveJobTargets(w http.ResponseWriter, r *http.Request, rawSelector, safeSelector, tenantID string) ([]string, bool) {
@@ -185,6 +187,7 @@ func (s *Server) resolveJobTargets(w http.ResponseWriter, r *http.Request, rawSe
 		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to query fleet", "INTERNAL_ERROR")
 		return nil, false
 	}
+	results = fleet.OnlyReachable(results)
 	// A batch job writes to every matched steward: each one's tenant must pass the
 	// caller's tenant decision, crossing included (Issue #4665).
 	if !s.authorizeFleetTargets(w, r, results, "POST /api/v1/jobs") {
