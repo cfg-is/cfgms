@@ -724,9 +724,10 @@ whose body has `<!-- owner-flow -->`. Its `number` is null; use its
   - `develop_broken_fix_unclear` — `main` is broken and the fix issue is
     not clear (`develop_fix_detail`). `Needs a person`.
   - `private_security_draft` — the draft has
-    `<!-- private-security-draft -->`. The owner flow never publishes it.
-    `Needs a person`: the founder releases it (techlead) or builds it in an
-    interactive session.
+    `<!-- private-security-draft -->` (with or without the owner-flow
+    marker). Nothing publishes it, and no owner or story dispatch starts it:
+    the tooling cannot build a private item yet. `Needs a person`: the
+    founder releases it (`techlead --release-private`).
   - `draft_has_parent_epic` — the draft has the owner-flow marker and names
     a parent epic. `Needs a person`: remove one of the two.
   - `adr_publish_issue` — the body has an `<!-- adr-publish` block. An ADR
@@ -1734,15 +1735,15 @@ be public, and keeps every other item private.
   is not `Blocked`: the owner start gate (step 6) holds a `Ready` issue;
 - any other item with no issue, at `Draft` or at `Ready`. Before the owner
   model, a private draft (`--defer`) meant "this body may not be public",
-  and it still does (ADR-015): the security-review session, or an
-  interactive session on the founder's direction, files one; `techlead`
-  never does. One kind is not listed here: a draft at `Ready` whose body has
-  `<!-- owner-flow -->` goes to an owner in step 6 (`dispatch --draft`),
-  which makes it a public issue at the start. The marker goes in when the
-  draft is filed (`create-story --defer`), by a session that files it on the
-  founder's direction; `techlead` never adds it, and no helper adds it to an
-  existing draft. The owner flow never publishes a draft with
-  `<!-- private-security-draft -->`.
+  and it still does (ADR-015). A security fix with private detail is filed
+  by `techlead` with `file-private-fix` (a draft whose first line is
+  `<!-- private-security-draft -->`, at `Draft`): a session hands the NEW
+  body to `techlead`, never an existing private item. One kind is not listed
+  here: a draft at `Ready` whose body has `<!-- owner-flow -->` goes to an
+  owner in step 6 (`dispatch --draft`), which makes it a public issue at the
+  start. `techlead` never adds that marker. A draft with
+  `<!-- private-security-draft -->` is never started and never set to
+  `Ready` by `/orc` until the tooling can build a private item.
   List each one under `Needs a person` as "legacy private draft <ITEM_ID>:
   Reeve or the founder decides (to publish: Reeve runs techlead with
   `--release-private` after the founder's yes)", one time (see the record
