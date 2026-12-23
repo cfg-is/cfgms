@@ -225,7 +225,7 @@ The `payload` field is verb-specific:
 | `status` | Full steward status record |
 | `dna` | DNA snapshot record |
 | `modules` | Module list: the modules that own at least one resource on the steward, derived from DNA fragment authorities |
-| `exec` | `exit_code`, `output`, `stderr`, `status`, `result_code`, `result_detail` — all six on every entry with a job record. `result_code` and `result_detail` are empty for a job that ran; a non-empty `result_code` (for example `deduplicated`, `refused` or `rejected`) marks a job that did not run, and `result_detail` is the controller's text for that code when it has one (otherwise the reason, if any, is in `stderr`). Strings are as the controller returned them, not truncated |
+| `exec` | `exit_code`, `output`, `stderr`, `status`, `result_code`, `result_detail` — all six on every entry with a job record. `result_code` and `result_detail` are empty for a job whose steward reported a result; a non-empty `result_code` marks an outcome the controller assigned itself. With `deduplicated` nothing was queued for the job. With `refused`, `rejected` or `not_delivered` the delivery was refused and did not start the command. With `no_result` it may have run and the controller holds no result; with `expired` it waited in the queue until it expired and the controller has no record that it was sent. `result_detail` is the controller's text for the code when it has one (otherwise the reason, if any, is in `stderr`). Strings are as the controller returned them, not truncated |
 | `move` | `steward_id`, `tenant_id`, `previous_tenant`, `status` |
 | `decommission` | `status: "decommissioned"` |
 | `upgrade`, `run-command` | `upgrade_id` or `run_id` (dispatch ID shared across all targets) |
@@ -234,15 +234,16 @@ The `payload` field is verb-specific:
 ### Exit status of `exec` and `--wait`
 
 `cfg steward exec` exits 0 only when every matched steward's job ended
-`completed` and the run ended `completed`. When any job failed, was cancelled or
-did not run, a matched steward has no job record, or the run ended `failed` or
+`completed` and the run ended `completed`. When any job ended in another way,
+a matched steward has no job record, or the run ended `failed` or
 `cancelled`, it exits non-zero — after it has printed every steward's block, or
 the whole `--json` array, so the output of the stewards that did complete is
 never lost. The command's own exit code on the endpoint is shown in the block
 and the payload; it does not become cfg's exit code.
 
-In text mode each block shows `Exit code:` for a job that ran, or `Result:` with
-the same text as `cfg steward run-result` for a job that did not. A job's stderr
+In text mode each block shows `Exit code:` for a job whose steward reported a
+result, or `Result:` with the same text as `cfg steward run-result` for a job the
+controller ended or that was cancelled. A job's stderr
 goes to cfg's stderr stream under `=== <key> stderr ===`, capped at 64 KB with a
 truncation warning, with every control character other than newline, carriage
 return and tab replaced by `?`.

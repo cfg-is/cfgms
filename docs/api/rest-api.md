@@ -1258,7 +1258,9 @@ controller ended it: `rejected`, `not_delivered`, `refused`, `locked_run_unsuppo
 `deduplicated`, `expired` or `no_result`. `result_detail`
 carries the controller's text for an outcome it assigned itself: `expired, not run` (a steward
 action), `expired in the queue, no record that it was sent` (a script job), `sent, no
-result reported`, `refused: locked down`, `steward too old: it does not support this action`,
+result reported`, `its queue entry ended, the controller holds no result` (a script job),
+`starting its run did not finish, the controller holds no result` (a script job), `refused: locked
+down`, `steward too old: it does not support this action`,
 `not run: the same script run was already queued for this device`, `this steward's version cannot
 run a library script while it is locked down; update the steward`, or
 `rejected by steward: <reason>`, which names the steward's refusal code. The steward's raw error
@@ -1300,8 +1302,18 @@ when a job failed, expired or reported no result, and `completed` otherwise.
 A script job (inline command or library script) whose queue entry expired (24 hours after it was
 queued, by default) ends `no_result` with `result_detail` `sent, no result reported` when the
 controller recorded sending its command (the command may have run), and otherwise `expired` with
-`result_detail` `expired in the queue, no record that it was sent`. Both carry a completion time and
-count as failed when the run's status is computed. A job that already ended is never changed. While a
+`result_detail` `expired in the queue, no record that it was sent`. When the queue holds an entry of
+the job that ended in another way, but the controller could not store the job's outcome at that
+moment (for example during a database outage), the job is closed later, once it is older than that
+queue limit, as `no_result` with `result_detail` `its queue entry ended, the controller holds no
+result`. A job for which the controller had already stored `refused`, `rejected`, `not_delivered` or
+`locked_run_unsupported` ends `failed` with that `result_code` instead, however its queue entry
+ended. A script job that has no queue entry while its run is still `pending` past that limit belongs
+to a start that stopped midway, for example because the controller stopped: it ends `no_result` with
+`result_detail` `starting its run did not finish, the controller holds no result`, or `cancelled`
+when the controller had already stored `deduplicated` for it. All of these carry a completion time
+and, except a `cancelled` one, count as failed when the run's status is computed. A job that already
+ended is never changed, also not by a cancel of its run. While a
 script job is open, `dispatched_at` is the time its command was first handed to the steward; it is
 absent until then.
 
@@ -4625,7 +4637,7 @@ Publishing a workflow version takes a passkey tap and makes the version eligible
 
 ##### POST /api/v1/workflows/{id}/versions/{version}/publish/begin
 
-Loads the exact stored version, resolves every library script its script steps reference (nested steps included) in the workflow tenant's library, and returns a WebAuthn challenge over its envelope (tenant, name, version, canonical content hash, script bindings, nonce and expiry):
+Loads the exact stored version, resolves every library script its script steps reference (nested steps included) in the workflow tenant's library, binds every workflow it calls, and returns a WebAuthn challenge over its envelope (tenant, name, version, canonical content hash, script bindings, workflow bindings, nonce and expiry):
 
 ```json
 {
@@ -4635,19 +4647,24 @@ Loads the exact stored version, resolves every library script its script steps r
   "content_hash": "...",
   "script_bindings": [
     {"script_id": "inventory", "script_version": "1.0.0", "approval_hash": "<hex SHA-256>"}
+  ],
+  "workflow_bindings": [
+    {"name": "collect-logs", "version": "1.4.0", "content_hash": "<hex SHA-256>"}
   ]
 }
 ```
 
 `script_bindings` holds one entry per distinct `script_id` and `script_version` the steps name, with the approval hash of that exact library version (the hash a script approval is bound to: content, shell, timeout and parameter schema under the workflow's tenant). It is `[]` for a version without script steps. The bindings are part of what the passkey assertion signs.
 
-Errors: `400` `INVALID_VERSION` or `SESSION_REQUIRED`; `400` `OUTBOUND_DESTINATION_NOT_LITERAL` when an `http`, `webhook` or `notify` step does not write the scheme, host and port of its `url` literally; `400` `SCRIPT_REFERENCE_UNRESOLVED` when a script step names no `script_id` or no `script_version`, or names a version the workflow tenant's library does not hold under exactly that version string (an alias such as `latest` is refused), and no ceremony is started; `403` `FORBIDDEN`, `404` `NOT_FOUND`, `409` `NO_CREDENTIALS`, `503` `WEBAUTHN_NOT_CONFIGURED`.
+`workflow_bindings` holds one entry per workflow the version calls anywhere in its definition (a `workflow` step, an `error_workflow` step, a composite component or a workflow-level error workflow, nested steps included), sorted by name: the highest version the workflow's tenant holds of that workflow that is not deprecated and whose own publication verifies now (the check a run start makes, a revocation of what its signer set up included), with that version's canonical content hash. A newer version that is deprecated, not published, or whose publication no longer verifies, is not bound. Only those four places are calls: a `workflow_name` key inside data a step carries (an `http` body, a `webhook` payload, a `notify` message, a transform, step config or variables) is not. It is `[]` for a version that calls no workflow. The bindings are part of what the passkey assertion signs, and the publisher sees them in this answer before the passkey prompt: the web console lists them under "This also approves:", and `cfg workflow publish` prints them before it signs. A version that calls more than 64 distinct workflows is refused before any called workflow is read.
+
+Errors: `400` `INVALID_VERSION` or `SESSION_REQUIRED`; `400` `OUTBOUND_DESTINATION_NOT_LITERAL` when an `http`, `webhook` or `notify` step does not write the scheme, host and port of its `url` literally; `400` `SCRIPT_REFERENCE_UNRESOLVED` when a script step names no `script_id` or no `script_version`, or names a version the workflow tenant's library does not hold under exactly that version string (an alias such as `latest` is refused), and no ceremony is started; `409` `WORKFLOW_REFERENCE_UNRESOLVED` when a workflow the version calls has no version in the workflow's tenant that is not deprecated and whose publication verifies, is called by `workflow_path` or names no workflow, or is a `script-run-*` name, or when the version calls more than 64 distinct workflows; the message names the called workflow where there is one to name (a called workflow with no version that verifies, or a `script-run-*` name) and gives the counts for more than 64, and no ceremony is started (publish the called workflow first); `403` `FORBIDDEN`, `404` `NOT_FOUND`, `409` `NO_CREDENTIALS`, `503` `WEBAUTHN_NOT_CONFIGURED`.
 
 ##### POST /api/v1/workflows/{id}/versions/{version}/publish/finish
 
-Body: the WebAuthn assertion produced for the `begin` challenge. The controller reloads the version and resolves its script references again, rebuilds the envelope from the current canonical hash and script bindings and refuses with `409` `VERSION_CHANGED` if it no longer equals the one issued (the version or a referenced library version changed since `begin`; a reference that no longer resolves is `400` `SCRIPT_REFERENCE_UNRESOLVED`), verifies the assertion under the account's registered credential and stores it, with the script bindings, as the version's publication. `200` with `name`, `version`, `content_hash`, `signer_account_id` and `signed_at`. A ceremony is single use: `400` `NO_ACTIVE_PUBLISH_SESSION`, `SESSION_EXPIRED` or `WEBAUTHN_VERIFY_ERROR`, `429` `THROTTLED`. Audit event `workflow.publish`.
+Body: the WebAuthn assertion produced for the `begin` challenge. The controller reloads the version and resolves its script references and its called workflows again, rebuilds the envelope from the current canonical hash, script bindings and workflow bindings and refuses with `409` `VERSION_CHANGED` if it no longer equals the one issued (the version, a referenced library version or the version a called workflow binds to changed since `begin`, for example a newer version of it was published; a script reference that no longer resolves is `400` `SCRIPT_REFERENCE_UNRESOLVED`, a called workflow with no version that verifies any more is `409` `WORKFLOW_REFERENCE_UNRESOLVED`), verifies the assertion under the account's registered credential and stores it, with the script and workflow bindings, as the version's publication. `200` with `name`, `version`, `content_hash`, `signer_account_id`, `signed_at` and `workflow_bindings` (never null). A read of the version returns the stored bindings in its `publication` (`workflow_bindings` is absent when the version calls no workflow). A ceremony is single use: `400` `NO_ACTIVE_PUBLISH_SESSION`, `SESSION_EXPIRED` or `WEBAUTHN_VERIFY_ERROR`, `429` `THROTTLED`. Audit event `workflow.publish`.
 
-The controller holds no workflow-signing key. A publication is re-verified at every evaluation and start, applies no maximum age, and stops verifying when the version changes or moves tenant, when its stored script bindings differ from the signed ones, when the signing passkey is no longer registered to the signer, when the controller holds no record of the signer account, or when an administrator revoked what the signer set up (a publication whose ceremony began before the revocation, or within about a minute after it). The signer being disabled, losing `workflow:publish` or being deleted does not stop it: a deleted signer is verified against the passkey public keys its deleted-account record keeps. An account deleted by an earlier release has no such record, and its publications stop verifying.
+The controller holds no workflow-signing key. A publication is re-verified at every evaluation and start, applies no maximum age, and stops verifying when the version changes or moves tenant, when its stored script or workflow bindings differ from the signed ones, when its workflow bindings do not name exactly the workflows the version calls (a calling version published before workflow bindings were signed names none, and a person's run of it is refused until it is published again; nothing binds it automatically; triggers, automation grants and shares refuse a version that calls other workflows with or without bindings), when the signing passkey is no longer registered to the signer, when the controller holds no record of the signer account, or when an administrator revoked what the signer set up (a publication whose ceremony began before the revocation, or within about a minute after it). The signer being disabled, losing `workflow:publish` or being deleted does not stop it: a deleted signer is verified against the passkey public keys its deleted-account record keeps. An account deleted by an earlier release has no such record, and its publications stop verifying.
 
 #### Script step
 

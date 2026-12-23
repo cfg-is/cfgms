@@ -172,6 +172,17 @@ record that revokes a person's workflow publications: a run it starts still veri
 revoked person's publications, and a revoke made through it revokes their triggers only.
 It still refuses a publication whose signer is disabled or lacks `workflow:publish`. See [Workflows: when the owner's access changes](../administration/workflows.md#when-the-owners-access-changes).
 
+### Workflow publications that bind called workflows
+
+A publication made on an upgraded node signs the version and content hash of every
+workflow the published version calls (`workflow_bindings`). A node of the previous
+revision rebuilds the signed envelope without those bindings, so such a publication does
+not verify on it, and a run it starts for that version is refused. A calling version
+published through a node of the previous revision carries no bindings, and the upgraded
+nodes refuse a run of it until it is published again. Versions that call no
+workflow are not affected. Finish the rollout, then publish again any calling version
+published during it. See [Publishing a workflow version](../administration/workflows.md#cfg-workflow-publish).
+
 ### Which controls are automatic
 
 The version gate and the contract guard run on every node start. The static checks of

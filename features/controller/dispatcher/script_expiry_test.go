@@ -295,3 +295,147 @@ func TestDispatcher_IdempotentRetryStandsWhenItCannotBeRecorded(t *testing.T) {
 		return len(entries) == 1 && entries[0].ExecutionID != first.ExecutionID
 	}, 5*time.Second, 10*time.Millisecond, "the retry stays queued")
 }
+
+// resultLossSink is the real run manager whose RecordJobResult fails, as when the
+// run store is down at the moment a steward reports.
+type resultLossSink struct{ *run.Manager }
+
+func (resultLossSink) RecordJobResult(context.Context, string, string, string, bool, string, string, int) error {
+	return errors.New("store unavailable")
+}
+
+func TestDispatcher_SweepClosesJobWhoseResultCouldNotBeRecorded(t *testing.T) {
+	f := newSendStampFixture(t, time.Hour)
+	runID := f.command(t, "steward-lost")
+	f.d.dispatchForDevice(context.Background(), "steward-lost")
+	require.Equal(t, 1, f.cp.sentCount())
+	f.d.SetRunCompletionSink(resultLossSink{f.manager})
+	require.NoError(t, f.cp.injectCompletion(context.Background(), "steward-lost", f.job(t, runID).ExecutionID, 0))
+	require.Equal(t, run.JobStatusPending, f.job(t, runID).Status)
+	f.d.SetRunCompletionSink(f.manager)
+
+	at := time.Now().UTC().Add(2 * time.Hour)
+	f.d.sweepActionJobsAt(context.Background(), at)
+	require.Equal(t, run.JobStatusPending, f.job(t, runID).Status, "the first sweep only notes the ended entry")
+	f.d.sweepActionJobsAt(context.Background(), at.Add(time.Hour))
+
+	job := f.job(t, runID)
+	assert.Equal(t, run.JobStatusNoResult, job.Status)
+	assert.Equal(t, run.ScriptOutcomeLostDetail, run.JobResultDetail(job))
+}
+
+func TestDispatcher_SweepFinishesARunWhoseJobsHaveEnded(t *testing.T) {
+	f := newSendStampFixture(t, time.Hour)
+	runID := f.command(t, "steward-unfinished")
+	changed, err := f.store.UpdateJobResult(f.job(t, runID).JobID, run.JobStatusCompleted, "", "", "", 0)
+	require.NoError(t, err)
+	require.True(t, changed)
+
+	f.d.sweepActionJobsAt(context.Background(), time.Now().UTC())
+
+	r, err := f.manager.GetRun(context.Background(), runID)
+	require.NoError(t, err)
+	assert.Equal(t, run.RunStatusCompleted, r.Status)
+}
+
+// When the retry of an idempotent run cannot be queued, because another run's
+// identical execution already waits, the first attempt's failure is the outcome.
+func TestDispatcher_IdempotentRetryThatCannotBeQueuedEndsTheJob(t *testing.T) {
+	e := newPinPrepareEnv(t)
+	pin := e.publish(t, "echo v1\n")
+	meta := &script.ScriptMetadata{ID: "pinned-idem", Idempotent: true}
+	firstRun := e.stepRun(t, "device-1", pin, meta)
+	e.d.OnHeartbeat("device-1")
+	require.Eventually(t, func() bool { return e.cp.sentCount() == 1 }, 5*time.Second, 10*time.Millisecond)
+	first := e.onlyJob(t, firstRun)
+	secondRun := e.stepRun(t, "device-1", pin, meta)
+	require.Equal(t, run.JobStatusPending, e.onlyJob(t, secondRun).Status, "the second run is queued behind the first")
+
+	require.NoError(t, e.cp.injectCompletion(context.Background(), "device-1", first.ExecutionID, 1))
+
+	job := e.onlyJob(t, firstRun)
+	assert.Equal(t, run.JobStatusFailed, job.Status)
+	assert.Equal(t, 1, job.ExitCode)
+	assert.Equal(t, first.ExecutionID, job.ExecutionID)
+	assert.Equal(t, run.JobStatusPending, e.onlyJob(t, secondRun).Status, "the other run still runs")
+}
+
+// queueOutageStore is the real queue store that goes down when the retry is queued.
+type queueOutageStore struct {
+	script.QueueStore
+	armed, down bool
+}
+
+func (s *queueOutageStore) Enqueue(entry *script.QueueEntry) error {
+	if s.armed {
+		s.down = true
+		return errors.New("queue store unavailable")
+	}
+	return s.QueueStore.Enqueue(entry)
+}
+
+func (s *queueOutageStore) List(deviceID string) ([]*script.QueueEntry, error) {
+	if s.down {
+		return nil, errors.New("queue store unavailable")
+	}
+	return s.QueueStore.List(deviceID)
+}
+
+func TestDispatcher_IdempotentFailureIsRecordedWhenTheQueueIsDown(t *testing.T) {
+	const device, runID, execID = "steward-outage", "run-outage", "exec-outage"
+	qstore := &queueOutageStore{QueueStore: script.NewInMemoryQueueStore()}
+	q := script.NewExecutionQueue(script.NewExecutionMonitor(), time.Hour, qstore, nil, time.Hour)
+	t.Cleanup(q.Stop)
+	env := newRejectionEnvOnQueue(t, q)
+	env.addRunJob(t, runID, device, execID)
+	exec := idempotentTrackedExec(execID, "script-abc", runID, "job-"+execID)
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), device, exec))
+	_, err := q.DequeueForDevice(device)
+	require.NoError(t, err)
+	qstore.armed = true
+
+	require.NoError(t, env.d.handleCompletionEvent(context.Background(), &controlplaneTypes.Event{
+		ID: "evt-outage", Type: controlplaneTypes.EventCommandFailed, StewardID: device, Timestamp: time.Now(),
+		Details: map[string]interface{}{"execution_id": execID, "error": "executor failed"},
+	}))
+
+	job := env.job(t, runID, execID)
+	assert.Equal(t, run.JobStatusFailed, job.Status)
+	assert.Equal(t, "executor failed", job.Stderr)
+}
+
+// ackRefusedStore is the real queue store whose acknowledgement fails and which has
+// put the entry back to queued, as maintenance can just before a result arrives.
+type ackRefusedStore struct{ script.QueueStore }
+
+func (s ackRefusedStore) AcknowledgeCompletion(string, string, script.QueueState, *script.ExecutionResult) error {
+	if _, err := s.RequeueStale(-time.Hour); err != nil {
+		return err
+	}
+	return errors.New("acknowledgement refused")
+}
+
+// The failed execution's own entry is queued again and holds the retry's key: the
+// job waits for it.
+func TestDispatcher_IdempotentFailureWaitsForItsOwnActiveEntry(t *testing.T) {
+	const device, runID, execID = "steward-own", "run-own-entry", "exec-own-entry"
+	q := script.NewExecutionQueue(script.NewExecutionMonitor(), time.Hour,
+		ackRefusedStore{script.NewInMemoryQueueStore()}, nil, time.Hour)
+	t.Cleanup(q.Stop)
+	env := newRejectionEnvOnQueue(t, q)
+	env.addRunJob(t, runID, device, execID)
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), device,
+		idempotentTrackedExec(execID, "script-abc", runID, "job-"+execID)))
+	_, err := q.DequeueForDevice(device)
+	require.NoError(t, err)
+
+	require.NoError(t, env.d.handleCompletionEvent(context.Background(), &controlplaneTypes.Event{
+		ID: "evt-own", Type: controlplaneTypes.EventCommandFailed, StewardID: device, Timestamp: time.Now(),
+		Details: map[string]interface{}{"execution_id": execID, "error": "executor failed"},
+	}))
+
+	assert.Equal(t, run.JobStatusPending, env.job(t, runID, execID).Status)
+	state, err := q.ActiveEntryState(device, execID)
+	require.NoError(t, err)
+	assert.NotEmpty(t, state)
+}
