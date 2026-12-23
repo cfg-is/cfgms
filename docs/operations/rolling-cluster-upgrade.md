@@ -198,6 +198,21 @@ the gate resolve at the latest version of each called workflow, checked as in a 
 run of an unpublished version, and a called version that carries a publication runs as
 that published version. See [Publishing a workflow version](../administration/workflows.md#cfg-workflow-publish).
 
+To find every calling version to publish again before a run or a trigger fails, run
+`cfg workflow list` (or open the web workflow list) in each tenant: the NOTE column shows,
+for each listed version whose publication does not verify now, what to publish and the
+reason code (for example `publish again after: report-a (calls_not_bound)`).
+`cfg workflow trigger list` and the web trigger panel show the same in ATTENTION for each
+enabled trigger whose pinned version is affected. The workflow list shows only the latest
+version of each name, and the trigger list only the pins of enabled triggers: an older
+version, or the pin of an inactive trigger, is not shown there, and no cfg command lists a
+workflow's versions; such a version is found when a run or an enabled trigger of it is
+refused, which says the same. Publish bottom up: first each called
+workflow the note names (a called workflow that itself calls workflows and was published
+before the upgrade has a note of its own), then the calling version. Publishing a version
+again does not change its content hash, so a trigger pinned to it keeps its pin. A refused
+run says the same: see [Why a published version is refused](../administration/workflows.md#why-a-published-version-is-refused).
+
 ### Which controls are automatic
 
 The version gate and the contract guard run on every node start. The static checks of

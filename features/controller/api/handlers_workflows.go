@@ -19,6 +19,7 @@ import (
 	"github.com/cfgis/cfgms/features/workflow"
 	"github.com/cfgis/cfgms/features/workflow/trigger"
 	"github.com/cfgis/cfgms/pkg/audit"
+	"github.com/cfgis/cfgms/pkg/cache"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
@@ -33,7 +34,13 @@ type WorkflowHandler struct {
 	triggerManager trigger.TriggerManager
 	triggerAPI     *trigger.APIHandler
 	logger         logging.Logger
-	fleetQuery     fleet.FleetQuery // Issue #609: fleet query for script dispatch targeting
+	// publicationStates keeps the publication states the workflow and trigger lists
+	// show, and the detail a refusal adds, for a short time. It never decides a start.
+	publicationStates *cache.Cache
+	// mayListWorkflowsFn reports whether a run's authority may list workflows in a
+	// tenant (SetWorkflowListCheck).
+	mayListWorkflowsFn func(ctx context.Context, origin business.RunOrigin, tenantID string) bool
+	fleetQuery         fleet.FleetQuery // Issue #609: fleet query for script dispatch targeting
 	// requirePermFn gates workflow routes by permission. When nil, routes are ungated (test use only).
 	// Wired from Server.requirePermission via SetRequirePermFn in SetWorkflowHandler (Issue #2725).
 	requirePermFn func(resourceType, action string) func(http.Handler) http.Handler
@@ -97,6 +104,8 @@ func NewWorkflowHandler(
 		configStore:    configStore,
 		triggerManager: triggerManager,
 		logger:         logger,
+
+		publicationStates: workflow.NewPublicationStateStore(),
 	}
 	if triggerManager != nil {
 		h.triggerAPI = trigger.NewAPIHandler(triggerManager)
@@ -530,6 +539,10 @@ type workflowListItem struct {
 	TriggerCount        int                    `json:"trigger_count"`
 	EnabledTriggerCount int                    `json:"enabled_trigger_count"`
 	LastExecution       *workflowLastExecution `json:"last_execution"`
+	// PublicationState says whether the entry's publication verifies now, its bound
+	// versions included, and if not why (listPublicationState). It is absent for a version
+	// with no publication and for an entry an ancestor shares.
+	PublicationState *workflow.PublicationState `json:"publication_state,omitempty"`
 }
 
 // handleListWorkflows handles GET /api/v1/workflows
@@ -560,12 +573,14 @@ func (h *WorkflowHandler) handleListWorkflows(w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	lookup := h.listPublicationLookup()
 	items := workflowListItems(rs, workflows, ownShares, func(entry workflow.InheritedWorkflow) workflowListItem {
 		name := entry.Workflow.Name
 		return workflowListItem{
 			TriggerCount:        triggerCounts[name],
 			EnabledTriggerCount: enabledCounts[name],
 			LastExecution:       lastRuns.of(entry),
+			PublicationState:    listPublicationState(r.Context(), rs, entry, lookup, h.publicationStates),
 		}
 	})
 
@@ -573,6 +588,69 @@ func (h *WorkflowHandler) handleListWorkflows(w http.ResponseWriter, r *http.Req
 		"workflows": items,
 		"count":     len(items),
 	})
+}
+
+// listPublicationLookup is the lookup one list answer checks publications with: the
+// handler's config store and its publication verifier remembered for that answer
+// (memoVerifier), so a version several entries bind is verified once. Its Verify is nil
+// while no verifier is wired.
+func (h *WorkflowHandler) listPublicationLookup() workflow.WorkflowBindingLookup {
+	lookup := workflow.WorkflowBindingLookup{ConfigStore: h.configStore}
+	if h.verifyPublicationFn != nil {
+		lookup.Verify = memoVerifier(h.verifyPublicationFn)
+	}
+	return lookup
+}
+
+// listPublicationState is the publication state of a list entry
+// (workflow.PublicationStateOf in the tenant that holds it): none for a version with no
+// publication or an entry an ancestor shares; with the called workflows' names for an
+// entry of the tenant the request acts in, without them for an entry an ancestor holds
+// (workflow.PublicationState.WithoutNames), as a refused start answers.
+func listPublicationState(ctx context.Context, rs workflowRunScope, entry workflow.InheritedWorkflow, lookup workflow.WorkflowBindingLookup, states *cache.Cache) *workflow.PublicationState {
+	if entry.Share != nil || entry.Workflow == nil || entry.Workflow.Publication == nil {
+		return nil
+	}
+	owner := entry.OwnerTenant
+	if owner == "" {
+		owner = rs.tenant
+	}
+	state := workflow.KeptPublicationState(states, publicationStateOfKind, owner, entry.Workflow, func() *workflow.PublicationState {
+		return workflow.PublicationStateOf(ctx, owner, entry.Workflow, lookup)
+	})
+	return publicationAnswer(state, false, owner == rs.tenant)
+}
+
+// Kinds of state the handler's publicationStates keep (workflow.KeptPublicationState): workflow.PublicationStateOf of a list
+// entry, and a trigger's pinned version as a fire finds it (pinnedVersionState).
+const (
+	publicationStateOfKind = "publication"
+	pinnedVersionStateKind = "pinned"
+)
+
+// memoVerifier is verify remembered for one answer: a version, named by its tenant, name,
+// version, current canonical content hash and Publication, is verified once. It is used
+// by one goroutine.
+func memoVerifier(verify workflow.CalledVersionVerifier) workflow.CalledVersionVerifier {
+	type key struct{ tenant, name, version, contentHash, nonce, signature string }
+	seen := map[key]error{}
+	return func(ctx context.Context, tenantID string, vw *workflow.VersionedWorkflow) error {
+		if vw == nil || vw.Publication == nil {
+			return verify(ctx, tenantID, vw)
+		}
+		hash, err := workflow.CanonicalWorkflowHash(vw)
+		if err != nil {
+			return verify(ctx, tenantID, vw)
+		}
+		p := vw.Publication
+		k := key{tenantID, vw.Name, vw.SemanticVersion.String(), hash, p.Nonce, p.Signature}
+		if err, ok := seen[k]; ok {
+			return err
+		}
+		err = verify(ctx, tenantID, vw)
+		seen[k] = err
+		return err
+	}
 }
 
 // workflowListItems builds the list rows: each entry's definition as the caller may see
@@ -589,12 +667,14 @@ func workflowListItems(rs workflowRunScope, workflows []workflow.InheritedWorkfl
 	items := make([]workflowListItem, 0, len(workflows))
 	for _, entry := range workflows {
 		wf := entry.Workflow
+		// summarize reads the definition as stored (its publication state hashes it), so
+		// it runs before the step IDs are assigned for the answer.
+		item := summarize(entry)
 		workflow.AssignStepIDs(wf.Steps)
 		origin := originOf(rs, entry, ownShares)
 		if entry.Share == nil && origin.OriginTenant == "" && sharedNames[wf.Name] {
 			origin.OriginTenant = entry.OwnerTenant
 		}
-		item := summarize(entry)
 		item.VersionedWorkflow = sharedDefinitionView(entry)
 		item.workflowOrigin = origin
 		items = append(items, item)

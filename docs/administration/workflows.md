@@ -74,6 +74,7 @@ Prints a plain-text table with columns: NAME, VERSION, STEPS, ORIGIN, NOTE.
 
 - ORIGIN is the tenant that holds the entry; `-` is the listed tenant's own entry in its own list. When the tenant also holds a workflow of the same name that a parent shares, its own entry shows its own tenant as ORIGIN, so the two can be told apart.
 - NOTE says how the entry is held. `inherited` is an entry held by an ancestor of the listed tenant. The version a parent tenant shares prints as `inherited, shared <version>, read-only`: the tenant runs exactly that version and cannot change it from here. `shared: <version>` is an entry of the listed tenant's own that it shares with its descendants. `-` is none of these.
+- NOTE also says what to publish when the entry's version carries a publication that does not verify now, its bound versions included (see [Why a published version is refused](#why-a-published-version-is-refused)): `publish again after: <workflow> [<bound version>], then … (<reason>)` names, bottom up and in order, the called workflows to publish before this version is published again; for `calls_not_bound` they come in no particular order and are joined with `, ` (`publish again after: <workflow>, <workflow> (calls_not_bound)`); `publish again (<reason>)` when no workflow to publish first is named (only this version needs it, or the names are withheld); `change the calls (calls_over_limit)` when the calls nest too deep, form a cycle or bind too many versions; `publication could not be checked now` when the check could not be made. The names appear only for an entry the listed tenant holds itself; an entry an ancestor holds shows the reason alone, and an entry an ancestor shares shows nothing.
 
 Example output:
 
@@ -84,7 +85,7 @@ sync-entra         2.0.0    7      -       -
 patch-linux-fleet  1.2.0    3      msp-a   inherited, shared 1.2.0, read-only
 ```
 
-`--tenant <id>` lists a client tenant below yours; the list then holds every holder's entry for that tenant, each naming its origin. `--output json` prints the controller's response unchanged, including `origin_tenant`, `inherited`, `shared_version`, `read_only` and `shared`.
+`--tenant <id>` lists a client tenant below yours; the list then holds every holder's entry for that tenant, each naming its origin. `--output json` prints the controller's response unchanged, including `origin_tenant`, `inherited`, `shared_version`, `read_only`, `shared` and `publication_state`.
 
 When no workflows are registered, exits 0 and prints:
 
@@ -368,6 +369,65 @@ publication no longer verifies and a person's run of it is refused until a perso
 publishes it again; nothing binds it automatically. A version that calls no workflow is
 not affected.
 
+A version that is already published can be published again, through `cfg workflow
+publish` or Publish in the web builder; the new publication replaces the stored one. In
+the web builder, a version whose publication no longer verifies shows "Publication no
+longer counts" with the reason, and Publish is enabled so a person can publish it again.
+
+#### Why a published version is refused
+
+When a start or a trigger fire is refused because the version's publication, or a
+version it binds, does not verify now, the answer says why and which called workflow to
+publish first. A trigger set-up or claim of a version whose own publication does not
+verify still answers `version_not_published`, and a refusal the engine makes when it
+admits the run carries no state. The refusal code stays the same (`version_not_verified`, `WORKFLOW_PUBLICATION_NOT_VERIFIED`,
+or `calls_other_workflows`, `WORKFLOW_CALLS_OTHER_WORKFLOWS` for a version that calls
+workflows its publication does not bind), and so does the audit record. The answer
+carries a publication state: the reason, the called workflow it is about with its bound
+version, and the workflows to publish first, then this version: bottom up, in order, for
+the reasons about a bound version, and in no particular order for `calls_not_bound` and
+`not_published`. `cfg workflow
+execute` prints its sentence; the web console shows it. The reasons:
+
+| Reason | What it means | What to publish |
+|--------|---------------|-----------------|
+| `calls_not_bound` | The publication does not bind the workflows the version calls, for example because it was published before publications signed the workflows they call | Each called workflow named (it holds at most 16 versions and none of them verifies now), then this version |
+| `called_not_verified` | A version this version binds, at some depth, is no longer stored, is not the content bound, or its own publication does not verify | That called workflow, then each workflow between, bottom up, then this version |
+| `called_bindings_hash_missing` | A called version that itself calls workflows is bound without the hash of its own bindings (bound before that hash was signed) | Each workflow between, bottom up, then this version |
+| `called_bindings_changed` | A called version was published again since, binding the workflows it calls differently | Each workflow between, bottom up, then this version |
+| `calls_over_limit` | The bound workflows nest deeper than 8, call each other in a cycle or bind more than 64 versions | Change the calls, then publish bottom up |
+| `revoked` | An administrator revoked what the version's signer set up | This version |
+| `not_verified` | The publication does not verify for another reason (its signing passkey removed or no longer permitted, its signer deleted with no record kept) | This version |
+| `not_published` | The version carries no publication (a start that runs only a published version) | The called workflows named, then this version |
+| `unavailable` | Whether it verifies could not be checked now | Nothing; try again |
+| `pinned_content_changed` | A trigger's pinned version verifies but is not the content the trigger pinned | Set the trigger's version again |
+
+The called workflows are named only to a caller that acts in the tenant that holds the
+version: a person's run in that tenant, a trigger's fire, run now and set-up (a trigger's
+pinned version is held by its own tenant), and the lists of that tenant. A grant start, a
+start a script asks through the relay and a trigger run now a script asks through the
+relay are named only when the run tenant (for a run now, the trigger's tenant) is that
+tenant and the run's authority may list workflows there now (`workflow:list`): the account that
+created the grant, the trigger's owner, or the person or API key whose run it is; the run
+token is held by a script on a managed host. A run an operator targets at another tenant
+gets the reason without names, and an answer without names reads `revoked` as
+`not_verified`. A client running a version through its owner's share gets
+`SHARED_VERSION_NOT_VERIFIED` with no publication state, and the run records the engine
+stores stay as before. A trigger's last fire keeps the state with names whoever ran the
+trigger; it is read through the trigger routes by people in the trigger's tenant, which
+holds the pinned version.
+
+The same state shows before anything fails: `cfg workflow list` (NOTE) and the web
+workflow list show it for every listed published version, other than one an ancestor
+shares, and `cfg workflow trigger list`
+(ATTENTION) and the web trigger panel show it for every enabled trigger whose pinned
+version is affected, other than a script's one-step workflow or a pinned version that
+cannot be read. A refused fire stores it on the trigger's last fire, when one is available, which `cfg
+workflow trigger show` prints as `publication:`. The controller keeps a computed state for
+30 seconds, so a list can lag a change by up to that long; a start always checks again.
+In the web builder, a publication whose check could not be made (`unavailable`) shows
+that it could not be checked, and Publish is not offered again.
+
 On success:
 
 ```
@@ -420,7 +480,13 @@ approvals of the web console), and that person's account exists or, after it was
 publication, that person being disabled or no longer holding the permission does not stop
 the version; a revocation of what the person set up does, for a publish or approval made
 before it or within about a minute after it. The same person publishing the version
-again after that makes it runnable again. A script version that reached the library
+again after that makes it runnable again, as does an approval of it with a tap by another
+person whose own approval counts (`cfg automation approve script`, or Approve in the web
+script approval panel), which replaces the approval that no longer counts; an approval that
+still counts is kept, and the answer names its approver. The approval lists show an approval
+that no longer counts for run now, with the reason: the web panel marks it "Not counted for
+run now" and offers Approve, and `cfg automation approval list` shows it in the `RUN NOW`
+column. A script version that reached the library
 any other way, such as by git sync, does not run now until a person publishes or approves
 it with a tap, and a version whose content changed under the same id and version does not
 run. A script of an ancestor tenant's library runs now in a child tenant on the
@@ -673,7 +739,7 @@ cfg workflow trigger delete <id> [--force] [--tenant <id>]
 
 `<id>` is the trigger id, as printed in the ID column of `list`. An empty id, the id `.`, and an id that contains `/`, `\` or `..` are refused before a request is sent; `claim`, `set`, `run` and `delete` also refuse an id that contains control or invisible formatting characters.
 
-**`list`** prints a plain-text table sorted by name with columns ID, NAME, TYPE, STATUS, WORKFLOW, NEXT RUN, VERSION, OWNER, RUNS IN, RUNS AS and ATTENTION. STATUS is the trigger's status as the controller reports it (`active`, `inactive`, `paused` or `error`). NEXT RUN prints the trigger's `schedule.next_execution` in UTC, and `-` when the trigger is not `active`, because a trigger that is not active does not fire at that time, or when the controller reports none (it does so only after the schedule has fired once). VERSION is the pinned workflow version and OWNER the account that owns the trigger. RUNS IN is `own`, `clients` or `N tenants`; RUNS AS is `owner` or `grant <grant-id>`. ATTENTION is a comma list of `owner_unknown`, `not_pinned` and `stopped`. `-` stands for a value the controller does not report, so a controller without trigger ownership prints `-` in each of the last five columns.
+**`list`** prints a plain-text table sorted by name with columns ID, NAME, TYPE, STATUS, WORKFLOW, NEXT RUN, VERSION, OWNER, RUNS IN, RUNS AS and ATTENTION. STATUS is the trigger's status as the controller reports it (`active`, `inactive`, `paused` or `error`). NEXT RUN prints the trigger's `schedule.next_execution` in UTC, and `-` when the trigger is not `active`, because a trigger that is not active does not fire at that time, or when the controller reports none (it does so only after the schedule has fired once). VERSION is the pinned workflow version and OWNER the account that owns the trigger. RUNS IN is `own`, `clients` or `N tenants`; RUNS AS is `owner` or `grant <grant-id>`. ATTENTION is a comma list of `owner_unknown`, `not_pinned` and `stopped`, followed, for an enabled trigger whose pinned version's publication does not verify now, by a comma and what to do (only what to do when none of those three applies), as the workflow list's NOTE prints it (for example `publish again after: <workflow> <bound version>, then <workflow> <bound version> (<reason>)`, or `publish again after: <workflow>, <workflow> (calls_not_bound)`; `not published` or `publish after: <workflow>, … (not_published)` for a pinned version with no publication; `set the version again (pinned_content_changed)` for a pinned version changed and published again since it was pinned; see [Why a published version is refused](#why-a-published-version-is-refused)). `-` stands for a value the controller does not report, so a controller without trigger ownership prints `-` in each of the last five columns.
 
 **`create <name>`** sets up a schedule (`--cron`, read in `--timezone`, default UTC) or an event (`--webhook-path`, which must start with `/`; no inbound route delivers events to the trigger yet) trigger that pins `--version` of a published workflow; you become its owner. `--workflow` names the workflow and each `--input name=value` is a stored variable. `--script <id>` names the script version's one-step workflow `script-run-<id>` instead, stores `--target` as `targets` (required; a selector that names a tenant is refused, use `--tenant`; the same check applies to `--input targets=` of a `--workflow script-run-<id>`) and each `--param name=value` as `param_<name>` (see [On a schedule or on an event](#on-a-schedule-or-on-an-event)). `--scope`, `--tenants` and `--grant` are those of `claim`. Every value is checked before a request is sent. The controller asks for a presence tap. The output names the trigger `id`, its `type`, the `workflow`, the pinned `version` and `content_hash` (the controller's `workflow_hash`), the cron expression and time zone or the webhook path, one `input` line per stored input, the `owner`, `runs_in`, `runs_as` and `status`; `--output json` prints the controller's answer. A refused set-up prints the reason sentence and code; for `inputs_invalid` it also prints the inputs the controller named.
 
