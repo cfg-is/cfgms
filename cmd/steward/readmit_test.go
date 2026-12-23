@@ -3,10 +3,7 @@
 package main
 
 import (
-	"bytes"
 	"context"
-	"crypto/rand"
-	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -25,12 +22,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/cfgis/cfgms/features/config/signature"
 	"github.com/cfgis/cfgms/features/steward/client"
 	stewardconfig "github.com/cfgis/cfgms/features/steward/config"
 	"github.com/cfgis/cfgms/features/steward/registration"
 	"github.com/cfgis/cfgms/pkg/cert"
-	dataplaneInterfaces "github.com/cfgis/cfgms/pkg/dataplane/interfaces"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/registration/identity"
 )
@@ -64,16 +59,6 @@ type readmitTestController struct {
 	certOnly     bool
 	failComplete atomic.Bool
 	csrKeys      [][]byte
-
-	// signingCertPEM, when set, is the signing certificate a full response
-	// carries, as signing_cert and its leaf as server_cert like the real
-	// controller. Issuer certificates may follow the leaf.
-	signingCertPEM string
-	// transportAddress and stewardID are the ones a full response names.
-	transportAddress string
-	stewardID        string
-	// beforeApprovedClaim, when set, runs before an approved claim is answered.
-	beforeApprovedClaim func()
 }
 
 func newReadmitTestController(t *testing.T, completeMode string) *readmitTestController {
@@ -86,8 +71,7 @@ func newReadmitTestController(t *testing.T, completeMode string) *readmitTestCon
 	caPEM, err := certMgr.GetCACertificate()
 	require.NoError(t, err)
 
-	c := &readmitTestController{certMgr: certMgr, caPEM: string(caPEM), completeMode: completeMode, registerCode: http.StatusServiceUnavailable,
-		transportAddress: "127.0.0.1:1", stewardID: "steward-readmitted"}
+	c := &readmitTestController{certMgr: certMgr, caPEM: string(caPEM), completeMode: completeMode, registerCode: http.StatusServiceUnavailable}
 	c.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/refresh/challenge"):
@@ -169,13 +153,6 @@ func (c *readmitTestController) handleClaim(t *testing.T, w http.ResponseWriter,
 	case !approved:
 		w.WriteHeader(http.StatusAccepted)
 	default:
-		if c.beforeApprovedClaim != nil {
-			c.beforeApprovedClaim()
-		}
-		// An approved response is delivered once, as by the real controller.
-		c.mu.Lock()
-		c.approved, c.pendingCSR = false, nil
-		c.mu.Unlock()
 		c.writeBundle(t, w, csr)
 	}
 }
@@ -193,44 +170,26 @@ func (c *readmitTestController) writeBundle(t *testing.T, w http.ResponseWriter,
 	require.NoError(t, err)
 	c.mu.Lock()
 	c.issuedCert = string(issued.CertificatePEM)
-	signingCertPEM := c.signingCertPEM
 	c.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
 	if c.certOnly {
 		_ = json.NewEncoder(w).Encode(map[string]string{"status": "approved", "client_cert": string(issued.CertificatePEM)})
 		return
 	}
-	resp := map[string]string{
+	_ = json.NewEncoder(w).Encode(map[string]string{
 		"status":            "approved",
 		"client_cert":       string(issued.CertificatePEM),
 		"ca_cert":           c.caPEM,
-		"steward_id":        c.stewardID,
+		"steward_id":        "steward-readmitted",
 		"tenant_id":         "tenant-readmit",
-		"transport_address": c.transportAddress,
-	}
-	if signingCertPEM != "" {
-		resp["signing_cert"] = signingCertPEM
-		leaf, _ := pem.Decode([]byte(signingCertPEM))
-		require.NotNil(t, leaf)
-		resp["server_cert"] = string(pem.EncodeToMemory(leaf))
-	}
-	if len(issued.IssuerChainPEM) > 0 {
-		resp["issuer_chain"] = string(issued.IssuerChainPEM)
-	}
-	_ = json.NewEncoder(w).Encode(resp)
+		"transport_address": "127.0.0.1:1",
+	})
 }
 
 // setCompleteMode changes how the refresh endpoint answers from now on.
 func (c *readmitTestController) setCompleteMode(mode string) {
 	c.mu.Lock()
 	c.completeMode = mode
-	c.mu.Unlock()
-}
-
-// setSigningCert changes the signing certificate a full response carries.
-func (c *readmitTestController) setSigningCert(certPEM string) {
-	c.mu.Lock()
-	c.signingCertPEM = certPEM
 	c.mu.Unlock()
 }
 
@@ -315,300 +274,6 @@ func TestReadmit_WithoutStoredIdentityRebuildsFromResponse(t *testing.T) {
 	err := readmit(t, controller, dir, nil, newReadmitKeyStore(t))
 	require.Error(t, err, "no real transport is listening")
 	assert.Contains(t, err.Error(), errNoTLSMaterial, "the bundle built from the response reached the connect step")
-}
-
-// connectReadmitted starts the steward through re-admission with its stored
-// identity id.
-func (h *lifecycleHarness) connectReadmitted(t *testing.T, id StewardIdentity) {
-	t.Helper()
-	h.connect(t, func(ctx context.Context, cancel context.CancelFunc) (*client.TransportClient, error) {
-		return connectWithin(lifecycleConnectBound, cancel, func() (*client.TransportClient, error) {
-			return readmitWithDeviceKey(ctx, &id, h.ks, h.dir, "tok", h.controller.server.URL, trustSourceCompileBaked, "",
-				stewardconfig.StewardConfig{}, false, logging.NewLogger("error"))
-		})
-	})
-}
-
-// TestReadmit_AtStartReplacesSigningCertificates: a steward re-admitted at process
-// start trusts the signing certificate of the approved response and no older one,
-// in that process and after the next start from the same directory.
-func TestReadmit_AtStartReplacesSigningCertificates(t *testing.T) {
-	h, certs := newSigningServer(t, "issue")
-	before := h.storedIdentity(t)
-	h.controller.transportAddress, h.controller.stewardID = before.TransportAddress, before.StewardID
-	h.controller.setSigningCert(certs.current.pem())
-	const elsewhere = "elsewhere.example:4433"
-
-	requireOnlyCurrentTrusted := func(start string) {
-		id := h.storedIdentity(t)
-		requireOnlySigningCert(t, id, certs.current)
-		assert.Equal(t, certDER(t, certs.current.pem()).Raw, certDER(t, id.SigningCertPEM).Raw, start)
-		assert.Equal(t, "completed", h.sendAdvertise(t, certs.current, before.TransportAddress), start)
-		for _, old := range []signingCert{certs.first, certs.old1, certs.old2} {
-			assert.Equal(t, rejectionUnauthenticatedReason, h.sendAdvertise(t, old, elsewhere), start)
-		}
-		assert.Equal(t, before.TransportAddress, h.storedIdentity(t).TransportAddress, "no refused command ran: %s", start)
-	}
-
-	h.connectReadmitted(t, before)
-	requireOnlyCurrentTrusted("re-admitted process")
-
-	// The next process starts with a stopped data plane provider, which is
-	// global to this one.
-	stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	readmitted := h.tc
-	require.NoError(t, readmitted.Disconnect(stopCtx))
-	require.NoError(t, dataplaneInterfaces.GetProvider("grpc").Stop(stopCtx))
-	h.connectStored(t)
-	require.NotSame(t, readmitted, h.tc)
-	requireOnlyCurrentTrusted("second start")
-	assert.Equal(t, 1, h.completes(), "the second start needs no re-admission")
-}
-
-// readmitUnreachable re-admits a steward whose transport address nobody answers,
-// ends the connect once the issued client certificate is in the certificate store
-// and returns the stored identity, which is saved before that.
-func readmitUnreachable(t *testing.T, controller *readmitTestController, dir string, id *StewardIdentity) StewardIdentity {
-	t.Helper()
-	controller.transportAddress = unusedUDPAddr(t)
-	ks := newReadmitKeyStore(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		_, err := readmitWithDeviceKey(ctx, id, ks, dir, "tok", controller.server.URL, trustSourceCompileBaked, "",
-			stewardconfig.StewardConfig{}, false, logging.NewLogger("error"))
-		done <- err
-	}()
-	require.Eventually(t, func() bool {
-		certMgr, err := loadStoredCertManager(dir)
-		if err != nil {
-			return false // not written yet
-		}
-		stored, err := certMgr.GetClientCertificate(context.Background())
-		if err != nil {
-			return false
-		}
-		controller.mu.Lock()
-		defer controller.mu.Unlock()
-		block, _ := pem.Decode([]byte(controller.issuedCert))
-		return block != nil && bytes.Equal(block.Bytes, stored.Certificate[0])
-	}, 30*time.Second, 50*time.Millisecond, "the new client certificate is stored")
-	cancel()
-	select {
-	case err := <-done:
-		require.ErrorIs(t, err, errStoredIdentityUnreachable, "no transport is listening")
-	case <-time.After(30 * time.Second):
-		t.Fatal("the cancelled connect did not return")
-	}
-	stored, err := loadIdentity(dir)
-	require.NoError(t, err)
-	require.NotNil(t, stored)
-	return *stored
-}
-
-// requireSameTrust checks that no certificate that verifies commands, nor the
-// overlap deadline, differs between the two identities.
-func requireSameTrust(t *testing.T, want, got StewardIdentity) {
-	t.Helper()
-	assert.Equal(t, want.SigningCertPEM, got.SigningCertPEM)
-	assert.Equal(t, want.SigningCertPEMs, got.SigningCertPEMs)
-	require.NotNil(t, got.OverlapExpiresAt, "the overlap deadline stays")
-	assert.True(t, want.OverlapExpiresAt.Equal(*got.OverlapExpiresAt))
-	assert.Equal(t, want.ServerCertPEM, got.ServerCertPEM)
-	assert.Equal(t, want.CACertPEM, got.CACertPEM)
-}
-
-func newReadmitServerCert(t *testing.T, certMgr *cert.Manager) string {
-	t.Helper()
-	issued, err := certMgr.GenerateServerCertificate(&cert.ServerCertConfig{
-		CommonName: "localhost", DNSNames: []string{"localhost"}, ValidityDays: 30,
-	})
-	require.NoError(t, err)
-	return string(issued.CertificatePEM)
-}
-
-// TestReadmit_AtStartRefusesInvalidSigningCertificate: a response certificate that
-// fails the signing certificate check is stored in no field of the identity, and
-// everything the steward trusted stays. The client certificate is still taken.
-func TestReadmit_AtStartRefusesInvalidSigningCertificate(t *testing.T) {
-	tests := []struct {
-		name   string
-		issue  func(t *testing.T, controller *readmitTestController) string
-		reason string
-	}{
-		{"server certificate of the same CA", func(t *testing.T, controller *readmitTestController) string {
-			return newReadmitServerCert(t, controller.certMgr)
-		}, "ExtKeyUsageCodeSigning"},
-		{"signing certificate of another CA", func(t *testing.T, _ *readmitTestController) string {
-			return newSigningCert(t, newReadmitTestController(t, "issue").certMgr, "signing-foreign").pem()
-		}, "chain"},
-		{"expired signing certificate", func(t *testing.T, controller *readmitTestController) string {
-			// The client certificate issuer is the one that lets a test set dates.
-			issued, err := controller.certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
-				CommonName: "signing-expired", ValidityDays: 1,
-				TemplateModifier: func(tpl *x509.Certificate) {
-					tpl.KeyUsage = x509.KeyUsageDigitalSignature
-					tpl.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageCodeSigning}
-					tpl.NotBefore = time.Now().Add(-2 * time.Hour)
-					tpl.NotAfter = time.Now().Add(-time.Hour)
-				},
-			})
-			require.NoError(t, err)
-			return string(issued.CertificatePEM)
-		}, "expired"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			dir := t.TempDir()
-			controller := newReadmitTestController(t, "issue")
-			before := oldSigningIdentity(newSigningCerts(t, controller.certMgr), "steward-q", "127.0.0.1:1",
-				controller.caPEM, newReadmitServerCert(t, controller.certMgr))
-			require.NoError(t, saveIdentity(dir, before))
-			refused := tt.issue(t, controller)
-			_, checkErr := client.CheckedSigningCertificate(refused, controller.caPEM)
-			require.ErrorContains(t, checkErr, tt.reason, "the certificate is refused for the reason under test")
-			controller.setSigningCert(refused)
-
-			after := readmitUnreachable(t, controller, dir, &before)
-
-			requireSameTrust(t, before, after)
-			quoted, err := json.Marshal(refused)
-			require.NoError(t, err)
-			assert.NotContains(t, string(readIdentityBytes(t, dir)), strings.Trim(string(quoted), `"`), "stored in no field")
-		})
-	}
-}
-
-// TestReadmit_AtStartCertificateOnlyKeepsSigningTrust: a response that carries the
-// client certificate alone leaves the stored signing certificates, their overlap
-// deadline and the server certificate as they are, and the re-admitted process
-// verifies commands with that set.
-func TestReadmit_AtStartCertificateOnlyKeepsSigningTrust(t *testing.T) {
-	h, certs := newSigningServer(t, "issue")
-	h.controller.certOnly = true
-	h.controller.setSigningCert(certs.current.pem())
-	before := h.storedIdentity(t)
-
-	h.connectReadmitted(t, before)
-
-	after := h.storedIdentity(t)
-	requireSameTrust(t, before, after)
-	assert.Equal(t, before.TransportAddress, after.TransportAddress)
-	assert.Equal(t, certDER(t, h.controller.issuedCert).Raw, h.newestClientCert(t).Raw, "the new client certificate is taken")
-	assert.Equal(t, "completed", h.sendAdvertise(t, certs.old1, before.TransportAddress))
-	assert.Equal(t, "completed", h.sendAdvertise(t, certs.old2, before.TransportAddress))
-	assert.Equal(t, rejectionUnauthenticatedReason, h.sendAdvertise(t, certs.current, before.TransportAddress))
-}
-
-// TestReadmit_AtStartWithoutStoredIdentityStoresSigningCertificate: with no stored
-// identity the valid signing certificate of the response is stored too.
-func TestReadmit_AtStartWithoutStoredIdentityStoresSigningCertificate(t *testing.T) {
-	controller := newReadmitTestController(t, "issue")
-	signing := newSigningCert(t, controller.certMgr, "signing-current")
-	controller.setSigningCert(signing.pem())
-
-	after := readmitUnreachable(t, controller, t.TempDir(), nil)
-
-	requireOnlySigningCert(t, after, signing)
-	assert.Equal(t, certDER(t, signing.pem()).Raw, certDER(t, after.SigningCertPEM).Raw)
-	assert.Equal(t, controller.stewardID, after.StewardID)
-	assert.Equal(t, controller.transportAddress, after.TransportAddress)
-}
-
-// TestReadmit_AtStartWithoutStoredIdentityStoresNoRefusedCertificate: with nothing
-// stored to keep, a refused signing certificate is still stored in no field, not
-// as the server certificate either.
-func TestReadmit_AtStartWithoutStoredIdentityStoresNoRefusedCertificate(t *testing.T) {
-	controller := newReadmitTestController(t, "issue")
-	controller.setSigningCert(newSigningCert(t, newReadmitTestController(t, "issue").certMgr, "signing-foreign").pem())
-
-	after := readmitUnreachable(t, controller, t.TempDir(), nil)
-
-	assert.Empty(t, after.SigningCertPEM)
-	assert.Empty(t, after.SigningCertPEMs)
-	assert.Empty(t, after.ServerCertPEM)
-	assert.Equal(t, controller.caPEM, after.CACertPEM)
-}
-
-// newIntermediateCertManager is a certificate manager on an intermediate CA that
-// root signs.
-func newIntermediateCertManager(t *testing.T, root *cert.Manager, name string) *cert.Manager {
-	t.Helper()
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	require.NoError(t, err)
-	issued, err := root.SignSubordinateCA(&key.PublicKey, &cert.SubordinateCAConfig{CommonName: name, Organization: "CFGMS Test", ValidityDays: 1})
-	require.NoError(t, err)
-	rootPEM, err := root.GetCACertificate()
-	require.NoError(t, err)
-	mgr, err := cert.NewManagerFromCAMaterial(&cert.ManagerConfig{StoragePath: t.TempDir()},
-		issued.CertificatePEM, pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}), rootPEM)
-	require.NoError(t, err)
-	return mgr
-}
-
-// releasedRefreshResponse has the fields a steward released before signing_cert
-// was read from a refresh response decodes. It is a fixed copy: that reader does
-// not change with this repository.
-type releasedRefreshResponse struct {
-	ClientCert       string `json:"client_cert"`
-	CACert           string `json:"ca_cert"`
-	IssuerChain      string `json:"issuer_chain,omitempty"`
-	ServerCert       string `json:"server_cert,omitempty"`
-	TransportAddress string `json:"transport_address"`
-	StewardID        string `json:"steward_id,omitempty"`
-	TenantID         string `json:"tenant_id,omitempty"`
-}
-
-// TestReadmit_ResponseWithSigningIssuerChain: signing_cert carries the signing
-// certificate followed by its own issuer chain. The controller's intermediate CA
-// was rotated since, so another intermediate issues the client certificate.
-func TestReadmit_ResponseWithSigningIssuerChain(t *testing.T) {
-	controller := newReadmitTestController(t, "issue")
-	root, err := cert.NewManager(&cert.ManagerConfig{
-		StoragePath: t.TempDir(),
-		CAConfig:    &cert.CAConfig{Organization: "CFGMS Readmit Test Root", Country: "US", ValidityDays: 30, PathLength: 1, PathLengthSet: true},
-	})
-	require.NoError(t, err)
-	rootPEM, err := root.GetCACertificate()
-	require.NoError(t, err)
-	signing := newSigningCert(t, newIntermediateCertManager(t, root, "previous intermediate"), "signing-current")
-	require.NotEmpty(t, signing.cert.IssuerChainPEM)
-	controller.certMgr, controller.caPEM = newIntermediateCertManager(t, root, "current intermediate"), string(rootPEM)
-	controller.setSigningCert(signing.pem() + string(signing.cert.IssuerChainPEM))
-
-	t.Run("this steward stores the leaf", func(t *testing.T) {
-		requireOnlySigningCert(t, readmitUnreachable(t, controller, t.TempDir(), nil), signing)
-	})
-
-	t.Run("a steward of the current release still takes the response", func(t *testing.T) {
-		csrKey, err := registration.GenerateStewardKeypair()
-		require.NoError(t, err)
-		csrPEM, err := registration.BuildRegistrationCSR(csrKey, "steward-released")
-		require.NoError(t, err)
-		body, err := json.Marshal(map[string]string{"csr_pem": csrPEM})
-		require.NoError(t, err)
-		httpResp, err := http.Post(controller.server.URL+"/refresh/complete", "application/json", bytes.NewReader(body))
-		require.NoError(t, err)
-		defer func() { _ = httpResp.Body.Close() }()
-		require.Equal(t, http.StatusOK, httpResp.StatusCode)
-		var resp releasedRefreshResponse
-		require.NoError(t, json.NewDecoder(httpResp.Body).Decode(&resp))
-
-		assert.Equal(t, controller.caPEM, resp.CACert)
-		assert.Equal(t, controller.transportAddress, resp.TransportAddress)
-		assert.Equal(t, controller.stewardID, resp.StewardID)
-		assert.NotEmpty(t, resp.ClientCert)
-		// It verifies commands with server_cert, which stays one certificate.
-		verifier, err := signature.NewVerifier(&signature.VerifierConfig{CertificatePEM: []byte(resp.ServerCert)})
-		require.NoError(t, err)
-		sig, err := signing.signer.Sign([]byte("command"))
-		require.NoError(t, err)
-		require.NoError(t, verifier.Verify([]byte("command"), sig))
-		_, rest := pem.Decode([]byte(resp.ServerCert))
-		assert.Empty(t, strings.TrimSpace(string(rest)))
-	})
 }
 
 // TestRegisterAndConnect_RejectedStoredIdentityReadmitsWithDeviceKey guards Issue

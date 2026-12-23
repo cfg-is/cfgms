@@ -42,7 +42,7 @@ be. Check the machine itself where you can. Then choose:
 certificate stored on the approved machine is refused at once, including on streams
 that are already open. It sets the record to `archived`, so the next refresh is queued
 for approval whatever the refresh policy says. The approved machine runs the normal
-re-admission handshake with its device key; finish with `cfg steward refresh approve <pending-id>`
+re-admission handshake with its device key; finish with `cfg refresh approve <pending-id>`
 after you have checked that machine. A copy that does not hold the device key cannot
 complete the handshake.
 

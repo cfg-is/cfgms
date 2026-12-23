@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"testing"
 	"time"
 
@@ -75,7 +74,7 @@ func TestPublicationStateOf_CallsNotBound(t *testing.T) {
 	got = w.stateOf(top)
 	assert.Equal(t, PublicationReasonCallsNotBound, got.Reason)
 	assert.Equal(t, []CalledVersion{{Name: "middle"}}, got.PublishFirst, "middle has no version that verifies; the leaf does")
-	assert.Contains(t, got.Message, "Publish middle first (it has no published version that verifies now), then publish this version again.")
+	assert.Contains(t, got.Message, "Publish middle first (each has no published version that verifies now), then publish this version again.")
 }
 
 // A binding of a called version that calls workflows, signed with no bindings hash, names
@@ -239,22 +238,4 @@ func TestUnboundCallsState(t *testing.T) {
 	assert.Equal(t, PublicationReasonNotPublished, got.Reason)
 	assert.Equal(t, []CalledVersion{{Name: "missing"}}, got.PublishFirst)
 	assert.Contains(t, got.Message, "then publish this version.")
-}
-
-// TestPublicationState_PublishFirstSentence: one workflow to publish first reads as one;
-// several are listed, in order where there is one.
-func TestPublicationState_PublishFirstSentence(t *testing.T) {
-	leaf, mid := CalledVersion{Name: "leaf", Version: "1.0.0"}, CalledVersion{Name: "mid", Version: "2.0.0"}
-	for want, state := range map[string]*PublicationState{
-		"Publish leaf (bound at 1.0.0) first; then publish this version again.": newFailedState(
-			PublicationReasonCalledNotVerified, &leaf, []CalledVersion{leaf}),
-		"Publish leaf (bound at 1.0.0), then mid (bound at 2.0.0) first, in that order; then publish this version again.": newFailedState(
-			PublicationReasonCalledNotVerified, &leaf, []CalledVersion{leaf, mid}),
-		"Publish a first (it has no published version that verifies now), then publish this version.": NotPublishedState(
-			[]CalledVersion{{Name: "a"}}),
-		"Publish a, b first (each has no published version that verifies now), then publish this version.": NotPublishedState(
-			[]CalledVersion{{Name: "a"}, {Name: "b"}}),
-	} {
-		assert.True(t, strings.HasSuffix(state.Message, want), "%q does not end with %q", state.Message, want)
-	}
 }

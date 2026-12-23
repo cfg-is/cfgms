@@ -24,43 +24,54 @@ type APIHandler struct {
 	logger         *logging.ModuleLogger
 	triggerManager TriggerManager
 	// pinnedPublication returns the publication state of the pinned version of each
-	// enabled trigger the list and get answer (SetPinnedPublication); nil answers none.
+	// enabled trigger the list answers (SetPinnedPublication); nil lists none.
 	pinnedPublication PinnedPublicationFunc
-	// namesWorkflows is the rule for the called workflow names in every trigger
-	// answer (SetNamesWorkflows).
-	namesWorkflows NamesWorkflowsFunc
+	// refusalPublication filters the publication state a refused run now answers
+	// (SetRefusalPublication); the fire's record keeps the state as it is.
+	refusalPublication RefusalPublicationFunc
 }
 
-// PinnedPublicationFunc returns a function, for one answer, that gives the publication
-// state of a trigger's pinned version: why it does not verify and which called workflows
-// to publish first, or nil when there is nothing to say.
+// PinnedPublicationFunc returns a function, for one list answer, that gives the
+// publication state of a trigger's pinned version: why it does not verify and which
+// called workflows to publish first, or nil when there is nothing to say.
 type PinnedPublicationFunc func(ctx context.Context) func(*Trigger) *workflow.PublicationState
 
-// SetPinnedPublication wires the publication state the trigger list and get show for
-// each enabled trigger (listedTrigger.PinnedPublication).
+// RefusalPublicationFunc returns the publication state a refused run now may answer
+// the caller of r: state itself, or state without the called workflows' names
+// (workflow.PublicationState.WithoutNames) when the caller may not read them. tenantID
+// is the trigger's tenant, which holds the pinned version.
+type RefusalPublicationFunc func(r *http.Request, tenantID string, state *workflow.PublicationState) *workflow.PublicationState
+
+// SetRefusalPublication wires what a refused run now answers of its publication state;
+// unset, it answers the state as the fire recorded it.
+func (api *APIHandler) SetRefusalPublication(fn RefusalPublicationFunc) {
+	api.refusalPublication = fn
+}
+
+// SetPinnedPublication wires the publication state the trigger list shows for each
+// enabled trigger (listedTrigger.PinnedPublication).
 func (api *APIHandler) SetPinnedPublication(fn PinnedPublicationFunc) { api.pinnedPublication = fn }
 
-// listedTrigger is one trigger of the list or get answer: the trigger and, for an
-// enabled trigger with a pinned version, that version's publication state.
+// listedTrigger is one trigger of the list answer: the trigger and, for an enabled
+// trigger with a pinned version, that version's publication state.
 type listedTrigger struct {
 	*Trigger
 	PinnedPublication *workflow.PublicationState `json:"pinned_publication,omitempty"`
 }
 
-// listedTriggers is triggers as the list and get answer r (answeredTrigger): each
-// enabled (active) trigger carries the publication state of its pinned version when
-// api.pinnedPublication says one, because such a trigger fails with nobody watching.
-func (api *APIHandler) listedTriggers(r *http.Request, triggers []*Trigger) []listedTrigger {
+// listedTriggers is triggers as the list answers them: each enabled (active) trigger
+// carries the publication state of its pinned version when api.pinnedPublication says
+// one, because such a trigger fails with nobody watching.
+func (api *APIHandler) listedTriggers(ctx context.Context, triggers []*Trigger) []listedTrigger {
 	var stateOf func(*Trigger) *workflow.PublicationState
 	if api.pinnedPublication != nil {
-		stateOf = api.pinnedPublication(r.Context())
+		stateOf = api.pinnedPublication(ctx)
 	}
-	named := api.namesFor(r)
 	out := make([]listedTrigger, 0, len(triggers))
 	for _, t := range triggers {
-		item := listedTrigger{Trigger: answeredTrigger(t, named)}
+		item := listedTrigger{Trigger: t}
 		if stateOf != nil && t.Status == TriggerStatusActive && t.WorkflowVersion != "" {
-			item.PinnedPublication = visibleState(named, t.TenantID, stateOf(t))
+			item.PinnedPublication = stateOf(t)
 		}
 		out = append(out, item)
 	}
@@ -143,7 +154,7 @@ func (api *APIHandler) handleCreateTrigger(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	api.sendJSONResponse(w, http.StatusCreated, answeredTrigger(&trigger, api.namesFor(r)))
+	api.sendJSONResponse(w, http.StatusCreated, withoutHistory(&trigger))
 	logger.InfoCtx(ctx, "Trigger created successfully via API",
 		"trigger_id", logging.SanitizeLogValue(trigger.ID))
 }
@@ -169,7 +180,7 @@ func (api *APIHandler) handleListTriggers(w http.ResponseWriter, r *http.Request
 	}
 
 	response := map[string]interface{}{
-		"triggers": api.listedTriggers(r, triggers),
+		"triggers": api.listedTriggers(ctx, triggers),
 		"count":    len(triggers),
 	}
 
@@ -205,7 +216,7 @@ func (api *APIHandler) handleGetTrigger(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	api.sendJSONResponse(w, http.StatusOK, api.listedTriggers(r, []*Trigger{trigger})[0])
+	api.sendJSONResponse(w, http.StatusOK, withoutHistory(trigger))
 }
 
 // handleUpdateTrigger updates an existing trigger
@@ -244,7 +255,7 @@ func (api *APIHandler) handleUpdateTrigger(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	api.sendJSONResponse(w, http.StatusOK, answeredTrigger(&trigger, api.namesFor(r)))
+	api.sendJSONResponse(w, http.StatusOK, withoutHistory(&trigger))
 	logger.InfoCtx(ctx, "Trigger updated successfully via API",
 		"trigger_id", logging.SanitizeLogValue(triggerID))
 }
@@ -285,7 +296,7 @@ func (api *APIHandler) handleClaimTrigger(w http.ResponseWriter, r *http.Request
 		api.sendErrorResponse(w, http.StatusInternalServerError, "Failed to claim trigger", nil)
 		return
 	}
-	api.sendJSONResponse(w, http.StatusOK, answeredTrigger(claimed, api.namesFor(r)))
+	api.sendJSONResponse(w, http.StatusOK, withoutHistory(claimed))
 }
 
 // removedTriggerFields are request fields a release removed, with the message a body
@@ -494,7 +505,10 @@ func (api *APIHandler) sendExecuteTriggerError(w http.ResponseWriter, r *http.Re
 	var refused *FireRefusedError
 	if errors.As(err, &refused) && refused.Reason != "" {
 		logger.WarnCtx(ctx, "Trigger run-now refused", "reason", logging.SanitizeLogValue(refused.Reason))
-		publication := visibleState(api.namesFor(r), refused.Tenant, refused.Publication)
+		publication := refused.Publication
+		if publication != nil && api.refusalPublication != nil {
+			publication = api.refusalPublication(r, refused.Tenant, publication)
+		}
 		api.sendRefusal(w, http.StatusConflict, "The trigger may not start a run now", refused.Reason, publication)
 		return
 	}
@@ -693,4 +707,13 @@ func parseRFC3339Param(v string) *time.Time {
 		return nil
 	}
 	return &ts
+}
+
+// withoutHistory is t as answered to a caller: the fire history is listed only by the
+// executions route, so no trigger response carries recent_fires. The stored trigger is
+// not changed.
+func withoutHistory(t *Trigger) *Trigger {
+	c := *t
+	c.RecentFires = nil
+	return &c
 }

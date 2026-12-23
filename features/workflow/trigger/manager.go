@@ -71,10 +71,7 @@ type TriggerManagerImpl struct {
 	siemIntegration SIEMIntegration
 	workflowTrigger WorkflowTrigger
 	triggers        map[string]*Trigger
-	// fireSeen is what the reconcile last read of each trigger's stored fire record
-	// (refreshFireFieldsLocked); guarded by mutex.
-	fireSeen map[string]fireSeen
-	mutex    sync.RWMutex
+	mutex           sync.RWMutex
 	// syncStop ends the periodic reconcile loop started by Start; syncInterval
 	// is how often it runs (triggerSyncInterval unless a test shortens it).
 	syncStop     chan struct{}
@@ -990,8 +987,8 @@ func (tm *TriggerManagerImpl) ExecuteTrigger(ctx context.Context, triggerID stri
 
 // GetTriggerExecutions lists the trigger's recent fires, newest first, one entry per run
 // of each fire, at most limit (limit <= 0 lists the whole history, MaxRecentFires fires).
-// It reads the trigger fresh from the durable store, not this node's copy, and so needs
-// no reconcile of every trigger. A
+// It reads the trigger fresh from the durable store, not this node's copy: a fire record
+// does not change updated_at, so another node's fires would not reach the copy. A
 // manager whose store cannot update conditionally, or has none, reads its own copy. A trigger outside the caller's tenant is
 // not found.
 func (tm *TriggerManagerImpl) GetTriggerExecutions(ctx context.Context, triggerID string, limit int) ([]*TriggerExecution, error) {
@@ -1034,7 +1031,7 @@ func (tm *TriggerManagerImpl) loadForHistory(ctx context.Context, triggerID stri
 
 // executionsOfFires turns the trigger's fire history into trigger executions: a started
 // run is success with its workflow execution id and tenant, a target whose start failed
-// is failed with its error reason (and the refused run's id when the engine recorded one), a refused fire is skipped with its reason code. IDs
+// is failed with its error reason, a refused fire is skipped with its reason code. IDs
 // derive from the fire time and the run, so they are the same on every read.
 func executionsOfFires(trigger *Trigger, limit int) []*TriggerExecution {
 	out := make([]*TriggerExecution, 0)
@@ -1074,8 +1071,12 @@ func executionsOfFire(triggerID string, fire FireRecord) []*TriggerExecution {
 			id = fmt.Sprintf("fire-%s-%d", stamp, i)
 		}
 		e := base(id)
-		e.TenantID, e.WorkflowExecutionID = run.Tenant, run.ExecutionID
-		e.Status, e.Error = runStatus(run), run.ErrorReason
+		e.TenantID = run.Tenant
+		if run.ExecutionID != "" {
+			e.Status, e.WorkflowExecutionID = TriggerExecutionStatusSuccess, run.ExecutionID
+		} else {
+			e.Status, e.Error = TriggerExecutionStatusFailed, run.ErrorReason
+		}
 		out = append(out, e)
 	}
 	if len(out) == 0 { // a record without Runs (written before they existed)
@@ -1090,15 +1091,6 @@ func executionsOfFire(triggerID string, fire FireRecord) []*TriggerExecution {
 		out = append(out, e)
 	}
 	return out
-}
-
-// runStatus is the status of one run of a fire. A start the engine refused has an
-// execution (the refused run) and a reason.
-func runStatus(run FireRun) TriggerExecutionStatus {
-	if run.ErrorReason != "" || run.ExecutionID == "" {
-		return TriggerExecutionStatusFailed
-	}
-	return TriggerExecutionStatusSuccess
 }
 
 // Helper methods
@@ -1491,8 +1483,7 @@ func (tm *TriggerManagerImpl) reconcileFromStore(ctx context.Context) {
 // was created on never fired when another node held the scheduler lease, and a
 // webhook was reachable only through its creating node. Triggers new or changed
 // in the store are (re)registered, and triggers gone from it are unregistered
-// and dropped. A trigger whose updated_at is unchanged only takes the stored fire
-// record (refreshFireFieldsLocked). Caller holds tm.mutex for writing.
+// and dropped. Caller holds tm.mutex for writing.
 func (tm *TriggerManagerImpl) reconcileFromStoreLocked(ctx context.Context) {
 	if tm.triggerStore == nil {
 		return
@@ -1512,7 +1503,6 @@ func (tm *TriggerManagerImpl) reconcileFromStoreLocked(ctx context.Context) {
 		// so "newer" would skip every edit made through a node whose clock is
 		// behind this one's.
 		if known && record.UpdatedAt.Equal(existing.UpdatedAt) {
-			tm.refreshFireFieldsLocked(ctx, existing, record)
 			continue
 		}
 		restored, restoreErr := tm.restoreTriggerFromRecord(ctx, record)
@@ -1541,12 +1531,7 @@ func (tm *TriggerManagerImpl) reconcileFromStoreLocked(ctx context.Context) {
 		}
 		tm.triggers[record.ID] = restored
 	}
-	tm.dropDeletedLocked(ctx, inStore)
-}
 
-// dropDeletedLocked unregisters and forgets the triggers that are not in the store.
-// Caller holds tm.mutex for writing.
-func (tm *TriggerManagerImpl) dropDeletedLocked(ctx context.Context, inStore map[string]bool) {
 	for id, trigger := range tm.triggers {
 		if inStore[id] {
 			continue
@@ -1554,7 +1539,6 @@ func (tm *TriggerManagerImpl) dropDeletedLocked(ctx context.Context, inStore map
 		tm.unregisterActiveLocked(ctx, trigger, "failed to unregister deleted trigger")
 		delete(tm.triggers, id)
 	}
-	tm.pruneFireSeenLocked(inStore)
 }
 
 // unregisterActiveLocked unregisters t from its handler when it is active and the
@@ -1706,7 +1690,7 @@ func (tm *TriggerManagerImpl) storeTriggerCredential(ctx context.Context, trigge
 
 // payloadWithStoredFires returns the copy of trigger whose config payload is written.
 // A fire is recorded by another node without changing updated_at, so this node's
-// copy of the fire fields can be stale until its next reconcile. Every write of an existing trigger keeps the
+// copy of the fire fields can be stale. Every write of an existing trigger keeps the
 // fire fields (LastFire, RecentFires) as the store holds them now. This is a read
 // just before the write, not an atomic update: a fire recorded between the two is
 // lost (the store's conditional update writes only status and payload, not the

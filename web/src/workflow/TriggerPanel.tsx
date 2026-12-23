@@ -32,14 +32,7 @@ import TriggerScopeFields, {
   type ScopeAuthority,
 } from './TriggerScopeFields.tsx'
 import type { RunTenantOption } from './runTenants.ts'
-import {
-  parseTriggerItem,
-  useTriggerList,
-  type TriggerAuthority,
-  type TriggerFireRun,
-  type TriggerItem,
-  type TriggerScope,
-} from './useWorkflows.ts'
+import { parseTriggerItem, useTriggerList, type TriggerAuthority, type TriggerItem, type TriggerScope } from './useWorkflows.ts'
 import {
   TriggerRequestError,
   addScopeAndAuthority,
@@ -1124,19 +1117,6 @@ function RunsIn({ scope }: { scope: TriggerScope | undefined }) {
   )
 }
 
-/* The run's execution, or why it did not start, with the refused execution if recorded. */
-function FireRunResult({ run }: { run: TriggerFireRun }) {
-  const id = run.execution_id !== undefined ? <span className="mono2">{run.execution_id}</span> : null
-  if (run.error_reason === undefined) return id
-  return (
-    <>
-      {triggerReasonSentence(run.error_reason)}
-      {run.error_detail !== undefined && ` ${run.error_detail}`}
-      {id !== null && <> (execution {id})</>}
-    </>
-  )
-}
-
 /* "started", or "<outcome>: <reason sentence>", with the time and any dropped tenants. */
 function LastFire({ trigger, onOpenRuns }: { trigger: TriggerItem; onOpenRuns: (fanoutId: string) => void }) {
   const fire = trigger.last_fire
@@ -1178,7 +1158,11 @@ function LastFire({ trigger, onOpenRuns }: { trigger: TriggerItem; onOpenRuns: (
           {(fire.runs ?? []).map((r) => (
             <li key={r.tenant} data-testid="trigger-last-fire-run">
               <span className="mono2">{r.tenant}</span>:{' '}
-              <FireRunResult run={r} />
+              {r.execution_id !== undefined ? (
+                <span className="mono2">{r.execution_id}</span>
+              ) : (
+                triggerReasonSentence(r.error_reason ?? '')
+              )}
             </li>
           ))}
         </ul>

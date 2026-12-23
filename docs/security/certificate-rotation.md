@@ -64,14 +64,13 @@ recovery path for offline stewards:
 
 - **During overlap**: the steward reconnects, receives the new cert, and can verify
   configs signed by either cert (overlap acceptance).
-- **After overlap expiry**: a steward that missed one rotation reconnects, receives
-  the new cert via refresh-on-connect, updates its trust anchor, and can then verify
-  configs signed by the new cert.
+- **After overlap expiry**: the steward reconnects, receives the new cert via
+  refresh-on-connect, updates its trust anchor, and can then verify configs signed
+  by the new cert.
 
 Refresh-on-connect makes the overlap window a **defense-in-depth parameter** rather
-than a hard deadline. A steward that was offline for longer than `overlap_days` but
-missed only one rotation recovers on its next connection. A steward that missed two or
-more needs an operator; see [Offline Steward Recovery](#offline-steward-recovery).
+than a hard deadline. Even if a steward is offline for longer than `overlap_days`,
+it will recover on its next connection.
 
 ### Steward Trust-Set Rules
 
@@ -100,13 +99,19 @@ leaf is stored.
   persisted before it is applied in memory.
 - **`retire_old`** is unchanged: it replaces the whole set with the pushed
   certificate.
-- **Commands during a push**: a command whose signature check fails while a push is
-  being applied waits for the push to end and is then checked once more against the
-  updated set. One command waits at most 10 seconds, and at most 8 commands wait at
-  the same time; a command over either limit is refused (at the time limit, only if
-  no push has changed the set since its first check). A push counts only after it
-  has authenticated, and with no push in progress a badly signed command is refused
-  at once.
+- **Order of pushes**: pushes are checked and applied one after another, in the order in
+  which the control stream delivers them, also when they arrive at the same moment. A
+  push signed with the certificate of the push before it is therefore accepted. A push
+  that fails or is refused gives its place free at once.
+- **Commands during a push**: a command whose signature check fails waits until the
+  pushes that came before it on the stream have ended, and is then checked once more if
+  one of them changed the set. A command that verifies never waits. With no earlier push
+  open, a badly signed command is refused at once.
+- **Limits**: one command waits at most 10 seconds, and at most 8 commands, pushes
+  included, wait at the same time. A push at either limit is checked once at that moment
+  and the result is final; another command at either limit is checked again only if a
+  push has changed the set since its first check. The order is guaranteed within these
+  limits only.
 
 ### Rotation State Machine
 
@@ -264,8 +269,7 @@ If the signing key is suspected compromised:
    verify configs until they reconnect and receive the new cert via refresh-on-connect.**
 
 2. Bring offline stewards online as soon as possible so refresh-on-connect can deliver
-   the new cert. A steward that had missed an earlier rotation too needs the
-   [operator steps](#offline-steward-recovery).
+   the new cert.
 
 ### Emergency Revoke of a Superseded Signing Certificate
 
@@ -301,70 +305,22 @@ its next connect, in the same single push that refreshes its signing certificate
 
 ### Offline Steward Recovery
 
-What a steward needs depends on how many signing certificate rotations it missed.
+If a steward was offline during rotation and reconnects after the overlap window:
 
-**One rotation missed:** the steward reconnects, receives the new signing certificate
-through refresh-on-connect and resumes normal operation. No manual intervention is
-needed.
+**With refresh-on-connect (story B2d):** The steward reconnects, receives the new
+signing cert automatically, and resumes normal operation. No manual intervention needed.
 
-**Two or more rotations missed:** the refresh-on-connect push is signed by a certificate
-the steward does not hold, so the steward refuses it, and with it every command and every
-new configuration. An operator brings it back from the controller. Nobody touches the
-host, the steward process does not restart, and the steward keeps its ID, tenant and
-history:
-
-1. `cfg steward rotate-credentials <steward-id>` — revokes the steward's client
-   certificates, so the steward asks to be admitted again with its device key.
-2. `cfg steward refresh list` — find the request. Check that it comes from the expected
-   machine before you approve it.
-3. `cfg steward refresh approve <pending-id>`
-
-When the steward collects the approval it takes a new client certificate and replaces
-all its signing certificates with the controller's current one. The replacement must
-pass the same check as a pushed certificate: unexpired, CodeSigning usage, and a chain
-to the controller CA the steward pins. The controller sends the certificate with its own
-issuer chain, so this also works after its intermediate CA was rotated. The steward then
-opens its connections again and fetches its configuration once. If the replacement
-fails, the steward still reconnects with its new client certificate and keeps the
-previous signing certificates. The steward may refuse the one push it gets on that
-connect, because the push is signed by a superseded certificate. This is harmless: the
-steward already holds the current one.
-
-A steward process that starts while the request is open collects the approval at its
-start and stores the signing certificate after the same check. The steps are the same.
-
-**When the steward is connected again and still refuses commands,** repeat the three steps.
-This happens when the replacement failed for a passing reason, and when the steward's
-client certificate had already expired: the scheduled renewal then collects the first
-approval, and a renewal replaces the client certificate only. That renewal looks for the
-approval after 1 minute at first and then at growing intervals of up to 10 minutes.
-The steward log says why a replacement failed.
-
-Step 1 refuses a tampered steward. Restore it first (`cfg steward tamper restore`), then run
-the steps.
-
-**Between step 1 and the approval** the controller refuses the steward's control
-connection. The steward receives no command and no new configuration, and sends no
-heartbeat. It keeps enforcing the last configuration it accepted, and it asks for the
-outcome about every 15 seconds. An open connection is closed within 30 seconds of step 1.
-
-**What does not lead back:**
-
-- `cfg steward decommission` is permanent. `rotate-credentials` refuses a decommissioned
-  steward, and a refresh does not make it active again.
-- `cfg steward tamper ban` is only for a tampered steward, and it also ends the steward's
-  identity.
-
-Registering the steward again is the fallback when these steps are not possible, not the
-first step: it needs a registration token on the host.
+**Without refresh-on-connect (pre-B2d controllers):** The steward's pinned cert no
+longer matches the controller's active signing cert. The steward will reject all
+config pushes. Recovery options:
+1. Re-register the steward (issues a fresh client cert and delivers the current signing cert).
+2. Upgrade the controller to a version with refresh-on-connect.
 
 ### Choosing `--overlap-days`
 
 The overlap window is a defense-in-depth buffer between rotation and old-cert expiry.
-With refresh-on-connect, one missed rotation is recoverable even with overlap_days=0, but a
-positive overlap window gives stewards more time to receive the update passively. An
-endpoint that stays offline across two rotations needs the
-[operator steps](#offline-steward-recovery).
+With refresh-on-connect enabled, even overlap_days=0 is recoverable — but a positive
+overlap window gives stewards more time to receive the update passively.
 
 **Guideline:** Set `--overlap-days` to exceed your fleet's maximum expected offline duration.
 Align with your heartbeat SLO if you have one.
@@ -383,8 +339,8 @@ Align with your heartbeat SLO if you have one.
 | Second rotate call during active rotation | HTTP 409 "rotation in progress" | Wait for first rotation to complete or contact support |
 | Rotate while another cluster node is rotating | HTTP 409 `ROTATION_IN_PROGRESS` | Retry after the other rotation finishes (claim TTL: 2 minutes) |
 | Rotate before the cluster has a shared signing identity | HTTP 409 `SIGNING_MIGRATION_PENDING` | Complete the signing identity migration first |
-| Steward missed one rotation | Normal reconnect, refresh-on-connect delivers cert | No action needed — automatic |
-| Steward missed two or more rotations | The steward is connected but refuses every command and every new configuration | `cfg steward rotate-credentials`, then approve its refresh; see [Offline Steward Recovery](#offline-steward-recovery) |
+| Steward offline past overlap, pre-B2d controller | Config push rejected after reconnect | Re-register steward, or upgrade controller |
+| Steward offline past overlap, B2d controller | Normal reconnect, refresh-on-connect delivers cert | No action needed — automatic |
 | Network partition during rotation | Some stewards not notified | Stewards receive cert on reconnect via refresh-on-connect |
 | Old cert used after overlap expiry | Steward rejects payload with signature verification error | Ensure refresh-on-connect has run; check steward logs |
 

@@ -405,8 +405,8 @@ execute` prints its sentence; the web console shows it. The reasons:
 The called workflows are named only to a caller that acts in the tenant that holds the
 version: a person's run in that tenant, a trigger's fire, run now and set-up (a trigger's
 pinned version is held by its own tenant), and the lists of that tenant. A grant start, a
-start a script asks through the relay, and a trigger run now, list or read a script asks
-through the relay are named only when the run tenant (for a trigger, its tenant) is that
+start a script asks through the relay and a trigger run now a script asks through the
+relay are named only when the run tenant (for a run now, the trigger's tenant) is that
 tenant and the run's authority may list workflows there now (`workflow:list`): the account that
 created the grant, the trigger's owner, or the person or API key whose run it is; the run
 token is held by a script on a managed host. A run an operator targets at another tenant
@@ -414,13 +414,14 @@ gets the reason without names, and an answer without names reads `revoked` as
 `not_verified`. A client running a version through its owner's share gets
 `SHARED_VERSION_NOT_VERIFIED` with no publication state, and the run records the engine
 stores stay as before. A trigger's last fire keeps the state with names whoever ran the
-trigger; each answer that returns the trigger shows them under the rule above.
+trigger; it is read through the trigger routes by people in the trigger's tenant, which
+holds the pinned version.
 
 The same state shows before anything fails: `cfg workflow list` (NOTE) and the web
 workflow list show it for every listed published version, other than one an ancestor
 shares, and `cfg workflow trigger list`
-(ATTENTION), `cfg workflow trigger show` and the web trigger panel show it for every enabled
-trigger whose pinned version is affected, other than a script's one-step workflow or a pinned version that
+(ATTENTION) and the web trigger panel show it for every enabled trigger whose pinned
+version is affected, other than a script's one-step workflow or a pinned version that
 cannot be read. A refused fire stores it on the trigger's last fire, when one is available, which `cfg
 workflow trigger show` prints as `publication:`. The controller keeps a computed state for
 30 seconds, so a list can lag a change by up to that long; a start always checks again.
@@ -720,7 +721,7 @@ When the controller returns no triggers, exits 0 and prints:
 No triggers.
 ```
 
-**`show <id>`** prints one field per line: `id`, `name`, `type`, `status` and `workflow`; `ownerless: true` for a trigger the controller reports as ownerless; for a trigger with a schedule `cron`, `schedule_enabled`, `last_run` and `next_run` (the trigger's `schedule.cron_expression`, `schedule.enabled`, `schedule.last_execution` and `schedule.next_execution`; `next_run` is `-` when the trigger is not `active`, and until the schedule has fired once: the controller reports a next execution only from then on); then `owner`, `version` (the pinned version), `runs_in` (with the tenant list), `runs_as` (with the grant's tenant), `authorized_by`, `authorized_at`, `attention` (marked as in the list for an active trigger whose pinned version's publication does not verify, followed then by a `pinned_publication` row with the reason and what to publish), `stopped` (the reason sentence and the time the controller stopped the trigger; for a trigger revoked with its owner's access, "revoked with its owner's access by `<administrator>` on `<time>`; a person must claim it to resume it") and `last_fire` (time, outcome and reason sentence), followed when the controller reports them by `since`, one `run` line per tenant with its execution id or, for a run that did not start, the failure sentence, the controller's detail (the refused step or inputs) and the refused execution id when one was recorded, one `dropped` line per tenant left out with the reason sentence, and the `fanout` id with the command that follows it. `-` stands for a value the trigger does not have.
+**`show <id>`** prints one field per line: `id`, `name`, `type`, `status` and `workflow`; `ownerless: true` for a trigger the controller reports as ownerless; for a trigger with a schedule `cron`, `schedule_enabled`, `last_run` and `next_run` (the trigger's `schedule.cron_expression`, `schedule.enabled`, `schedule.last_execution` and `schedule.next_execution`; `next_run` is `-` when the trigger is not `active`, and until the schedule has fired once: the controller reports a next execution only from then on); then `owner`, `version` (the pinned version), `runs_in` (with the tenant list), `runs_as` (with the grant's tenant), `authorized_by`, `authorized_at`, `attention`, `stopped` (the reason sentence and the time the controller stopped the trigger; for a trigger revoked with its owner's access, "revoked with its owner's access by `<administrator>` on `<time>`; a person must claim it to resume it") and `last_fire` (time, outcome and reason sentence), followed when the controller reports them by `since`, one `run` line per tenant with its execution id or failure sentence, one `dropped` line per tenant left out with the reason sentence, and the `fanout` id with the command that follows it. `-` stands for a value the trigger does not have.
 
 ```bash
 cfg workflow trigger show trigger_3f0c9a52-6f0e-4a59-9d0b-7f8f4f1f2a10
@@ -750,7 +751,7 @@ last_fire:         2026-12-01T02:00:00Z started
   fanout:          fan_5d1c (cfg workflow fanout-status fan_5d1c)
 ```
 
-**`executions <id>`** prints the trigger's recent fires that `GET /api/v1/triggers/{id}/executions` returns, newest first, from the controller's durable record: every schedule firing and run now, one row per run it started, per target whose start failed and per refused fire, with columns ID, STATUS, TENANT, STARTED, ENDED, WORKFLOW EXECUTION, ERROR. A started run is `success` with its workflow execution id, a start that failed is `failed` with its reason code in ERROR (and the refused run's execution id when one was recorded), and a refused fire is `skipped` with its reason code in ERROR. Times are UTC; `-` stands for a value the row does not have. The controller keeps the 50 most recent fires of a trigger. `--limit` is sent to the controller as the `limit` query parameter and counts rows (runs), not fires: a fire that started runs in many tenants can fill the default 50. The history keeps the first 20 runs of a fire of more than 20 tenants; every tenant's workflow execution stays readable through the workflow execution routes.
+**`executions <id>`** prints the trigger's recent fires that `GET /api/v1/triggers/{id}/executions` returns, newest first, from the controller's durable record: every schedule firing and run now, one row per run it started, per target whose start failed and per refused fire, with columns ID, STATUS, TENANT, STARTED, ENDED, WORKFLOW EXECUTION, ERROR. A started run is `success` with its workflow execution id, a start that failed is `failed`, and a refused fire is `skipped` with its reason code in ERROR. Times are UTC; `-` stands for a value the row does not have. The controller keeps the 50 most recent fires of a trigger. `--limit` is sent to the controller as the `limit` query parameter and counts rows (runs), not fires: a fire that started runs in many tenants can fill the default 50. The history keeps the first 20 runs of a fire of more than 20 tenants; every tenant's workflow execution stays readable through the workflow execution routes.
 
 ```bash
 cfg workflow trigger executions trigger_3f0c9a52-6f0e-4a59-9d0b-7f8f4f1f2a10 --limit 10
@@ -1154,11 +1155,11 @@ With `cfg`, the choice is `--revoke-set-up` on `cfg account update`, `cfg accoun
 - **The owner's set-up was revoked** (`owner_access_revoked`): stopped as described above; only a claim resumes it. In the web console the trigger list shows "Revoked with its owner's access by <administrator> on <time>. A person must claim it to resume it.", offers Claim and no Enable for it, and shows the same sentence if an enable is refused with `TRIGGER_REVOKED`.
 - **A root-tenant owner's crossing ended in every target tenant** (`owner_lost_access`), **the pinned version was deleted** (`version_not_found`), **its publication no longer verifies** (`version_not_verified`, for example what its publisher set up was revoked, also when a workflow it calls is no longer published at the version its publication binds) or **it calls other workflows its publication does not bind** (`calls_other_workflows`, a trigger an earlier release set up on such a version): that run is refused and the trigger is not stopped. It tries again at its next fire; for `calls_other_workflows`, publish the version again to bind the workflows it calls and pin the new publication with an update or a claim.
 
-The outcome of the last fire is shown on the trigger as `last_fire`: when, `started` or `refused` (or `failed` when the check allowed the fire but no run could be started, with the runs' reason when all failed for the same one, else `start_failed`), the reason, the tenants it ran in, the tenants it left out with the reason, and the execution IDs. Each run that did not start says why (`step_not_permitted`, `step_permissions_unavailable`, `inputs_invalid`, `version_not_verified`, `grant_run_refused` or `start_failed`), names the refused execution when one was recorded and, for a refused step or refused inputs, carries the controller's sentence (`error_detail`). Every controller node shows the stored `last_fire`. Every fire is audited as `trigger.fire`. Runs missed while a trigger did not fire are never replayed.
+The outcome of the last fire is shown on the trigger as `last_fire`: when, `started` or `refused` (or `failed`, reason `start_failed`, when the check allowed the fire but no run could be started), the reason, the tenants it ran in, the tenants it left out with the reason, and the execution IDs. Another controller node shows a new `last_fire` after it next reloads the trigger. Every fire is audited as `trigger.fire`. Runs missed while a trigger did not fire are never replayed.
 
 ### Where these are set
 
-In the web console the trigger form and the claim dialog ask for the workflow version to pin, where the trigger runs ("Runs in": this tenant, all client tenants, or chosen tenants) and who authorizes the start ("Runs as": the owner, or an automation grant the user may bind). The trigger list shows the owner, the pinned version, where and as whom each trigger runs, why a trigger does not run, and the last fire with one line per tenant: its execution, or why it did not start. `cfg workflow trigger list` and `show` print the same; `claim` and `set` change the pinned version (`--version`), the scope (`--scope own|clients`, `--tenants`) and the authority (`--grant`, `--owner-authority`). See [cfg workflow trigger](#cfg-workflow-trigger).
+In the web console the trigger form and the claim dialog ask for the workflow version to pin, where the trigger runs ("Runs in": this tenant, all client tenants, or chosen tenants) and who authorizes the start ("Runs as": the owner, or an automation grant the user may bind). The trigger list shows the owner, the pinned version, where and as whom each trigger runs, why a trigger does not run, and the last fire with one line per tenant. `cfg workflow trigger list` and `show` print the same; `claim` and `set` change the pinned version (`--version`), the scope (`--scope own|clients`, `--tenants`) and the authority (`--grant`, `--owner-authority`). See [cfg workflow trigger](#cfg-workflow-trigger).
 
 ### Claiming a trigger
 

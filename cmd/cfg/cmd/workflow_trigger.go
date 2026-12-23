@@ -62,8 +62,8 @@ type triggerRecord struct {
 	Attention       []string              `json:"attention"`
 	Stopped         *triggerStoppedView   `json:"stopped"`
 	LastFire        *triggerLastFireView  `json:"last_fire"`
-	// PinnedPublication is the list's and the read's publication state of an enabled
-	// trigger's pinned version.
+	// PinnedPublication is the list's publication state of an enabled trigger's pinned
+	// version.
 	PinnedPublication *publicationStateView `json:"pinned_publication"`
 }
 
@@ -133,11 +133,9 @@ var workflowTriggerShowCmd = &cobra.Command{
 shows its cron expression, whether the schedule is enabled, and the last and next execution
 times the controller reports ("-" when it reports none). Then its owner, pinned version, scope
 (with the tenant list), authority (with the grant's tenant), who authorized it and when, what needs
-attention (with, for an active trigger whose pinned version's publication does not verify,
-what to publish and why), why the controller stopped it (for a trigger revoked with its
-owner's access, who revoked it and when), and the last time it fired: the outcome and
-reason, the run in each tenant (for a run that did not start, why, and its execution id
-when one was recorded), the tenants dropped and the fan-out id.
+attention, why the controller stopped it (for a trigger revoked with its owner's access, who revoked it
+and when), and the last time it fired: the outcome and reason, the
+run in each tenant, the tenants dropped and the fan-out id.
 
 Examples:
   cfg workflow trigger show nightly-backup --url=https://controller.example.com
@@ -153,8 +151,7 @@ var workflowTriggerExecutionsCmd = &cobra.Command{
 	Long: `Print a table of the trigger's recent fires, newest first, from the controller's durable
 record: every schedule firing and run now, one row per run it started (or
 failed to start, or refused). Columns: id, status, tenant the run started in, start and end
-time, workflow execution id and error (the reason code of a skipped fire or of a failed
-start; a start the engine refused keeps the execution id of the refused run).
+time, workflow execution id and error (the refusal reason for a skipped fire).
 --limit caps the rows, one per run (a fire that started runs in many tenants can fill the
 default limit); the controller keeps the 50 most recent fires, and a fire of more than 20
 tenants keeps its first 20 runs.

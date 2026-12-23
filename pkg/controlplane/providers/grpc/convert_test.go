@@ -971,6 +971,21 @@ func TestSignedCommandFromProto_MarksUnmappedWireType(t *testing.T) {
 	}
 }
 
+func TestSignedCommandToProto_PositionIsNotOnTheWire(t *testing.T) {
+	sc := &types.SignedCommand{Command: types.Command{
+		ID: "push", Type: types.CommandPushSigningCert, StewardID: "steward-1",
+		Timestamp: time.Now(), Params: map[string]interface{}{"key": "val"},
+	}}
+	without := signedCommandToProto(sc)
+	sc.Position = types.NewStreamPosition(make(chan struct{}), func() {})
+	with := signedCommandToProto(sc)
+
+	assert.True(t, proto.Equal(without, with), "a position must not change the wire form")
+	decoded := signedCommandFromProto(with)
+	require.NotNil(t, decoded)
+	assert.Nil(t, decoded.Position)
+}
+
 func TestLocalCapabilitiesDerivedFromBuild(t *testing.T) {
 	caps := LocalCapabilities("steward-1")
 

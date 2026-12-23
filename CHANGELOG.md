@@ -9,17 +9,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- A trigger says why its last fire was refused or failed, on every controller node
-  (Epic #6490). A node answers the stored `last_fire` on its next list or read, whichever node
-  fired. A start the engine refuses is recorded with its reason (`step_not_permitted`,
-  `step_permissions_unavailable`, `inputs_invalid`, `version_not_verified`,
-  `grant_run_refused` or `start_failed`), the refused execution's id and, for a refused step or
-  refused inputs, one sentence (`error_detail`); the executions route lists it as `failed`.
-  `GET /api/v1/triggers/{id}` answers `pinned_publication` as the list does, every trigger
-  answer follows one rule for who sees the names of called workflows, and `cfg workflow trigger
-  show` and the web console show these. The publication message reads right for one workflow to
-  publish first.
-
 - The scheme, host and port of an outbound step's URL are written literally in the workflow
   (Epic #6900). For every `http`, `webhook` and `notify` step of every run, whether run now,
   schedule, event or automation grant, no input, variable, trigger payload or earlier step output

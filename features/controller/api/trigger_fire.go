@@ -1337,10 +1337,10 @@ func (s *Server) triggerContent(ctx context.Context, trig *trigger.Trigger) (*wo
 	return nil, "", refusal
 }
 
-// pinnedPublicationFor is the trigger.PinnedPublicationFunc: for one list or get answer,
-// pinnedPublicationState with a verifier remembered for that answer (memoVerifier). The
-// state names the called workflows; the answer's triggerNamesWorkflows decides
-// whether the caller sees them.
+// pinnedPublicationFor is the trigger list's trigger.PinnedPublicationFunc: for one list
+// answer, pinnedPublicationState with a verifier remembered for that answer
+// (memoVerifier). The list holds only triggers of the tenant the request acts in, the
+// tenant that holds each pinned version, so the state names the called workflows.
 func (s *Server) pinnedPublicationFor(ctx context.Context) func(*trigger.Trigger) *workflow.PublicationState {
 	lookup := s.publicationLookup()
 	lookup.Verify = memoVerifier(lookup.Verify)
