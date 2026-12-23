@@ -264,6 +264,9 @@ func TestCapabilityWiring_SilentStewardFloorAndLateDeclaration(t *testing.T) {
 	srv := capWiringStart(t)
 	id := capWiringRegister(t, srv)
 	ctx := context.Background()
+	// The drain hook reads the ancestors of the steward's tenant from its record.
+	require.NoError(t, srv.storageManager.GetTenantStore().CreateTenant(ctx,
+		&business.TenantData{ID: capWiringTenant, Name: capWiringTenant, Status: business.TenantStatusActive}))
 
 	// A pending drain row, created before the steward connects.
 	rowID := uuid.NewString()
