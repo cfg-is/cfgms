@@ -3432,9 +3432,14 @@ func initializeWorkflowHandler(
 	// Composed workflows (nested steps, error workflows, components) resolve by
 	// name from the executing tenant's workflow store (Issue #4638).
 	workflowEngine.SetWorkflowResolver(workflow.NewStoreWorkflowResolver(configStore))
+	// A run calls each workflow at the version its publication binds: a run whose
+	// verified Publication binds the workflows it calls resolves each at exactly the
+	// bound version, from the same store.
+	workflowEngine.SetWorkflowVersionResolver(workflow.NewStoreWorkflowVersionResolver(configStore))
 	// A called workflow passes the same version checks as the workflow that calls it: a
-	// run started by a trigger, an automation grant or a share, and a run whose authority
-	// is not known, calls none; in a person's own run a called version that carries a
+	// bound call's version must be the bound content and verify now; otherwise a run
+	// started by a trigger, an automation grant or a share, and a run whose authority is
+	// not known, calls none, and in a person's own run a called version that carries a
 	// Publication must verify now in the tenant that owns it (without a verifier, such a
 	// version never runs). The step error run readers see stays generic; the cause is
 	// logged here.

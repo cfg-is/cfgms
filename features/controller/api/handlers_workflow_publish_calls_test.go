@@ -234,8 +234,12 @@ func TestWorkflowPublish_CalledWorkflowChangedBetweenBeginAndFinishRefused(t *te
 // with no workflow_bindings, so none are stored.
 func (f *shareFixture) legacyPublish(t *testing.T, tenantID, name, version string) {
 	t.Helper()
-	p := f.publisher(t, tenantID)
-	ws := workflow.NewWorkflowStore(f.cs, tenantID)
+	legacyPublishIn(t, workflow.NewWorkflowStore(f.cs, tenantID), f.publisher(t, tenantID), tenantID, name, version)
+}
+
+// legacyPublishIn is legacyPublish of name@version held by ws (in tenantID), signed by p.
+func legacyPublishIn(t *testing.T, ws *workflow.WorkflowStore, p *sharePublisher, tenantID, name, version string) {
+	t.Helper()
 	sv, err := workflow.ParseSemanticVersion(version)
 	require.NoError(t, err)
 	vw, err := ws.GetWorkflow(context.Background(), name, *sv)

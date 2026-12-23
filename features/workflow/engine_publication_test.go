@@ -320,7 +320,9 @@ func TestPublication_ScriptCaseRefusesUnlessRestrictedOrVerified(t *testing.T) {
 
 // [REQUIRED TEST] A published workflow whose step calls an unpublished workflow (by
 // name) that contains a script step is refused, in both the workflow and error_workflow
-// forms: a nested run never inherits the parent's Publication.
+// forms: a nested run never inherits the parent's Publication. The call resolves at the
+// version the parent binds, and that version must verify on its own: one without a
+// Publication of its own is refused before any of its steps runs.
 func TestPublication_NestedRunDoesNotInheritPublication(t *testing.T) {
 	calls := map[string]Step{
 		"workflow": {Name: "call", Type: StepTypeWorkflow, WorkflowCall: &WorkflowCallConfig{WorkflowName: "child"}},
@@ -336,7 +338,12 @@ func TestPublication_NestedRunDoesNotInheritPublication(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			h := newPublicationHarness(t)
 			child := versionOf(Workflow{Name: "child", Steps: []Step{scriptStep("nested-script")}}, 1)
-			h.engine.RegisterWorkflow(child.Workflow)
+			h.engine.SetWorkflowVersionResolver(func(_ context.Context, _, name, version string) (*VersionedWorkflow, error) {
+				if name != child.Name || version != child.SemanticVersion.String() {
+					return nil, errors.New("not stored")
+				}
+				return child, nil
+			})
 			// The parent holds a script step of its own, so it is itself published, with
 			// its call of child bound, and verified: the nested run still does not get
 			// to use that.
@@ -349,7 +356,7 @@ func TestPublication_NestedRunDoesNotInheritPublication(t *testing.T) {
 
 			assert.True(t, exec.PublicationVerified, "the parent run itself is verified")
 			assert.Equal(t, StatusFailed, exec.GetStatus(), "the nested run was refused")
-			assert.Contains(t, exec.GetError(), ErrScriptStepNotRestricted.Error())
+			assertCalledVersionRefused(t, exec.GetError())
 			assert.Equal(t, int32(1), h.scripts.runs.Load(), "only the parent's own script step ran")
 		})
 	}

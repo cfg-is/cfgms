@@ -549,7 +549,9 @@ func (h *WorkflowHandler) checkManualStart(ctx context.Context, principal *Princ
 // version in the run tenant with the caller's record, and audits the start under the run
 // tenant. ctx is the request context. It returns the execution, which for a start the
 // engine refused is the failed execution it recorded (or nil), and the error: a
-// *runStartRefusedError for a start the check refused, which never reaches the engine.
+// *runStartRefusedError for a start the start check refused, which never reaches the
+// engine, and for one the engine refuses at admission (admissionRefusal), answered the
+// same way.
 func (h *WorkflowHandler) launchManualRun(ctx context.Context, principal *Principal, run manualRun, values map[string]interface{}) (*workflow.WorkflowExecution, error) {
 	// The run starts when its start check begins (Epic #6900): a disable that lands
 	// between the check and the engine start then still ends the run.
@@ -573,14 +575,29 @@ func (h *WorkflowHandler) launchManualRun(ctx context.Context, principal *Princi
 	execCtx = workflow.WithRunRecord(execCtx, run.record(principal, checkedAt))
 
 	execution, err := h.engine.ExecuteWorkflow(execCtx, run.vw.Workflow, values)
+	err = admissionRefusal(run, err)
 	h.auditManualRun(ctx, principal, run, execution, err)
 	return execution, err
+}
+
+// admissionRefusal turns the engine's refusal of a calling version whose publication no
+// longer verifies at admission (workflow.ErrCallingVersionNotVerified) into the start
+// check's version_not_verified refusal, so it is audited and answered as the check
+// answers it: 409 SHARED_VERSION_NOT_VERIFIED for a run through a share, else 409
+// WORKFLOW_PUBLICATION_NOT_VERIFIED. Any other error is returned as it is.
+func admissionRefusal(run manualRun, err error) error {
+	if errors.Is(err, workflow.ErrCallingVersionNotVerified) {
+		return &runStartRefusedError{reason: trigger.FireReasonVersionNotVerified, shared: run.share != nil}
+	}
+	return err
 }
 
 // refuseManualRunStart answers a refused start: one the start check refused
 // (manualStartRefusal), invalid inputs as a 400 naming the fields, a version permission
 // list refusal, a script-run workflow whose script version the engine found
-// unpublished at start as a 409 VERSION_NOT_PUBLISHED, anything else a 500.
+// unpublished at start as a 409 VERSION_NOT_PUBLISHED, anything else a 500. A calling
+// version whose publication the engine found no longer verifying at admission arrives
+// as the start check's refusal (admissionRefusal).
 func (h *WorkflowHandler) refuseManualRunStart(w http.ResponseWriter, name string, err error) {
 	var refused *runStartRefusedError
 	if errors.As(err, &refused) {
@@ -637,7 +654,8 @@ func (h *WorkflowHandler) refuseManualRunStart(w http.ResponseWriter, name strin
 //     grant of a version not approved for automation (automationApprovalRefusal);
 //   - 409 WORKFLOW_CALLS_OTHER_WORKFLOWS: a start under an automation grant (a start a
 //     script of a grant's run asks through the relay) of a version that calls other
-//     workflows; 409 WORKFLOW_NOT_SHAREABLE for a shared version that calls them;
+//     workflows its publication does not bind; 409 WORKFLOW_NOT_SHAREABLE for such a
+//     shared version (a run calls each workflow at the version its publication binds);
 //   - 403 RUN_ORIGIN_ENDED: a start a script asks through the relay for a run whose
 //     trigger or automation grant was revoked, expired, removed, disabled or set up
 //     again since the run started;
@@ -653,8 +671,7 @@ func manualStartRefusal(refused *runStartRefusedError) (int, map[string]interfac
 			"code": "OUTSIDE_GRANT_REACH"}
 	case trigger.FireReasonVersionNotVerified:
 		if !refused.shared {
-			return http.StatusConflict, map[string]interface{}{"error": "the version's publication no longer verifies; a person who may publish must publish it again",
-				"code": errCodePublicationNotVerified}
+			return http.StatusConflict, map[string]interface{}{"error": msgPublicationNotVerified, "code": errCodePublicationNotVerified}
 		}
 		return http.StatusConflict, map[string]interface{}{"error": "the shared workflow version is no longer published by its owner tenant",
 			"code": errCodeSharedVersionNotVerified}
