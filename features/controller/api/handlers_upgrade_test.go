@@ -1404,3 +1404,41 @@ func TestHandleDispatchUpgrade_NoActor_Returns401(t *testing.T) {
 	require.Len(t, events, 1)
 	assert.Equal(t, scope.ID, events[0].UserID)
 }
+
+// TestDispatch_LeavesOutRetiredStewards: an upgrade is neither counted nor recorded
+// for a deregistered or revoked steward, and naming one matches nothing.
+func TestDispatch_LeavesOutRetiredStewards(t *testing.T) {
+	server, _ := setupTestServerWithBlobStore(t)
+	wireTestStewardBinaryApprovalStore(t, server)
+	_, store := newTestSQLiteJobAndUpgradeStores(t)
+	server.upgradeStore = store
+	active, lost, deregistered, revoked := seedOneStewardPerReach(t, server, "msp-a")
+	publishApprovedBinary(t, server, "msp-a", "v0.5.12", "linux", "amd64")
+
+	recorded := func(t *testing.T) []string {
+		t.Helper()
+		records, err := store.ListUpgradesByTenant(context.Background(), "msp-a")
+		require.NoError(t, err)
+		ids := make([]string, 0, len(records))
+		for _, r := range records {
+			ids = append(ids, r.StewardID)
+		}
+		return ids
+	}
+
+	for _, id := range []string{deregistered, revoked} {
+		rec := doDispatchUpgrade(server, "msp-a", "id:"+id, "v0.5.12", "linux", "amd64")
+		assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+		assert.Contains(t, rec.Body.String(), "CROSS_TENANT")
+		assert.Empty(t, recorded(t))
+	}
+
+	rec := doDispatchUpgrade(server, "msp-a", "all", "v0.5.12", "linux", "amd64")
+	require.Equal(t, http.StatusAccepted, rec.Code, rec.Body.String())
+	var resp struct {
+		Data dispatchUpgradeResponse `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	assert.Equal(t, 2, resp.Data.StewardCount)
+	assert.ElementsMatch(t, []string{active, lost}, recorded(t))
+}

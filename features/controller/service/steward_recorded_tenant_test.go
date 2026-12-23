@@ -379,9 +379,9 @@ func TestSingleStewardReads_MoveBackDuringARead(t *testing.T) {
 	assertTenant(t, p.peer, formerTenant)
 }
 
-// TestConfigurationResolution_MoveDuringResolution: a move that completes after the
-// configuration's tenant was read and before the roles are resolved fails the resolution.
-// A mix of the two tenants is never served.
+// TestConfigurationResolution_MoveDuringResolution: a move recorded after the
+// configuration's tenant was read and before the role layer reads it again fails the
+// resolution. A mix of the two tenants is never served.
 func TestConfigurationResolution_MoveDuringResolution(t *testing.T) {
 	ctx := ctxkeys.WithSystem(context.Background())
 	for name, resolve := range map[string]func(*ConfigurationServiceV2) (any, error){
@@ -412,6 +412,43 @@ func TestConfigurationResolution_MoveDuringResolution(t *testing.T) {
 			require.NoError(t, err, "the next resolution succeeds")
 		})
 	}
+}
+
+// TestConfigurationResolution_MoveAfterTheRoleLayerRead: a move recorded after the role
+// layer read the tenant is not detected. That resolution gives the former tenant's
+// configuration and roles, with nothing of the new tenant, and the next gives the new one's.
+func TestConfigurationResolution_MoveAfterTheRoleLayerRead(t *testing.T) {
+	ctx := ctxkeys.WithSystem(context.Background())
+	type result struct {
+		names []string
+		err   error
+	}
+	p := newMovePair(t, true, true)
+	_, peerConfig := p.seedTenantConfigs(t)
+	resolve := func() result {
+		eff, err := peerConfig.GetEffectiveConfiguration(ctx, formerTenant, movedSteward)
+		if err != nil {
+			return result{err: err}
+		}
+		return result{names: resourceNames(eff.Config.Resources)}
+	}
+
+	reached, releaseFirst := p.records.holdNextRead(t)
+	ended := make(chan result, 1)
+	go func() { ended <- resolve() }()
+	requireHeld(t, reached, ended)
+	reached, releaseRole := p.records.holdNextRead(t) // the role layer's read
+	releaseFirst()
+	requireHeld(t, reached, ended)
+	p.move(t)
+	releaseRole()
+
+	during := <-ended
+	require.NoError(t, during.err)
+	assert.ElementsMatch(t, tenantConfigNames(formerTenant), during.names)
+	next := resolve()
+	require.NoError(t, next.err)
+	assert.ElementsMatch(t, tenantConfigNames(newTenant), next.names)
 }
 
 // TestStewardEffectiveDeclaredDomains_TenantTheStewardLeft: the domains a steward declares
