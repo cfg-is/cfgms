@@ -6,12 +6,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
@@ -649,6 +653,65 @@ func TestDispatchedRequeuedOnTimeout(t *testing.T) {
 	require.Len(t, peeked, 1)
 	assert.Equal(t, QueueStateQueued, peeked[0].State,
 		"entry must be in queued state after timeout revert")
+}
+
+// TestRequeueStale_OverdueEntryExpires verifies that a timed-out dispatched entry
+// past its ExpiresAt expires instead of going back to queued.
+func TestRequeueStale_OverdueEntryExpires(t *testing.T) {
+	store := NewInMemoryQueueStore()
+	long := time.Now().Add(-2 * time.Hour)
+	require.NoError(t, store.Enqueue(&QueueEntry{ExecutionID: "overdue", DeviceID: "device-001",
+		State: QueueStateDispatched, DispatchedAt: &long, ExpiresAt: time.Now().Add(-time.Minute)}))
+
+	n, err := store.RequeueStale(time.Hour)
+	require.NoError(t, err)
+	assert.Zero(t, n)
+	entry, err := store.Get("overdue")
+	require.NoError(t, err)
+	assert.Equal(t, QueueStateExpired, entry.State)
+}
+
+// failingMaintenanceStore is the real store whose CleanupExpired fails.
+type failingMaintenanceStore struct{ QueueStore }
+
+func (failingMaintenanceStore) CleanupExpired() (int, error) {
+	return 0, errors.New("cleanup refused by the store")
+}
+
+// TestPerformMaintenance_FailedStepIsLoggedAndDoesNotStopTheOther verifies that a
+// failed step leaves a log line and the other step still runs.
+func TestPerformMaintenance_FailedStepIsLoggedAndDoesNotStopTheOther(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, logging.InitializeGlobalLogging(&logging.LoggingConfig{
+		Provider: "file", Level: "DEBUG", ServiceName: "test", Component: "queue_test", BatchSize: 1,
+		Config: map[string]interface{}{"directory": dir, "max_file_size": 10 * 1024 * 1024, "max_files": 5},
+	}))
+	logging.InitializeGlobalLoggerFactory("test", "queue_test")
+	manager := logging.GetGlobalLoggingManager()
+	t.Cleanup(func() { _ = manager.Close() })
+
+	store := failingMaintenanceStore{NewInMemoryQueueStore()}
+	queue := NewExecutionQueue(NewExecutionMonitor(), time.Hour, store, nil, time.Hour)
+	defer queue.Stop()
+	long := time.Now().Add(-2 * time.Hour)
+	require.NoError(t, store.Enqueue(&QueueEntry{ExecutionID: "stale", DeviceID: "device-001",
+		State: QueueStateDispatched, DispatchedAt: &long, ExpiresAt: time.Now().Add(time.Hour)}))
+
+	queue.performMaintenance()
+
+	entry, err := store.Get("stale")
+	require.NoError(t, err)
+	assert.Equal(t, QueueStateQueued, entry.State)
+	require.NoError(t, manager.Flush(context.Background()))
+	files, err := filepath.Glob(filepath.Join(dir, "*"))
+	require.NoError(t, err)
+	var logged strings.Builder
+	for _, file := range files {
+		content, err := os.ReadFile(file) //nolint:gosec // a file of the test's own directory
+		require.NoError(t, err)
+		logged.Write(content)
+	}
+	assert.Contains(t, logged.String(), "cleanup refused by the store")
 }
 
 // TestRedispatchOnStewardReconnect verifies that when a steward reconnects

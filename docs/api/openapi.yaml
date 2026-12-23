@@ -1452,8 +1452,19 @@ paths:
         entry expired (24 hours after it was queued, by default) ends no_result
         with "sent, no result reported" when the controller recorded sending
         its command, and otherwise expired with result_detail "expired in the
-        queue, no record that it was sent"; both carry a completion time and
-        count as failed. While a script job is open, dispatched_at is when its
+        queue, no record that it was sent". When the queue holds an entry of the
+        job that ended in another way, but the controller could not store the
+        job's outcome, the job is closed once it is older than that limit, as
+        no_result with "its queue entry ended, the controller holds no result".
+        A job for which the controller had already stored refused, rejected,
+        not_delivered or locked_run_unsupported ends failed with that
+        result_code instead, however its entry ended. A script job that has no
+        queue entry while its run is still pending past that limit belongs to a
+        start that stopped midway: it ends no_result with "starting its run did
+        not finish, the controller holds no result", or cancelled when
+        deduplicated was already stored for it. All of these carry a completion
+        time and, except a cancelled one, count as failed. While a script job is
+        open, dispatched_at is when its
         command was first handed to the steward. Each job of
         a library script run carries
         script_version and script_hash, the pinned version and its content hash;
