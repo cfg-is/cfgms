@@ -499,6 +499,11 @@ func TestSharedRunStore_OlderNodeKeepsTheOlderFormUntilItIsGone(t *testing.T) {
 		assert.Equal(t, want[runID], got.InlineContent, "the older node reads it")
 	}
 	require.ErrorIs(t, store.convertTexts(ctx), errSealedTextNotAllowed)
+	keyless := openClusterRunStore(t, dsn, nil)
+	require.ErrorIs(t, keyless.CreateRun(commandRun("run-keyless", "echo "+value, RunStatusRunning)), errQueueKeyUnavailable)
+	runs, err := previous.ListRuns("tenant-x", 10, 0)
+	require.NoError(t, err)
+	assert.Len(t, runs, len(want), "a node without the key stores no run")
 
 	_, err = db.Exec(`UPDATE cfgms_node_registry SET updated_at = now() - interval '10 minutes'`)
 	require.NoError(t, err)
