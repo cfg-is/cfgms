@@ -5,11 +5,14 @@ package ha
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -63,18 +66,18 @@ const (
 	vaultContainer = "cfgms-openbao-test"
 )
 
-// caInitService bootstraps the certificate authority the three controllers
-// share. Raft peer traffic is mutual TLS and each node authenticates its peers
-// against CFGMS_HA_CA_CERT_PATH, so every node must present a certificate
-// chaining to one common root. Running --init per node would mint three
-// unrelated CAs and every peer connection would fail verification.
+// caInitService puts the certificate material the three controllers share into
+// their common volume: the cluster CA, held in OpenBao, and the server
+// certificate. Running --init per node instead would leave the nodes and
+// stewards without one common root.
 //
 // The service is a one-shot: it exits 0 once the CA exists and is a no-op on
 // reruns, so StartCluster can invoke it unconditionally.
 const caInitService = "ha-ca-init"
 
 // haServiceContainers maps the Compose services this suite starts to their
-// container names, for log capture when a service fails to come up.
+// container names, for log capture when a service fails to come up and for
+// StartService.
 var haServiceContainers = map[string]string{
 	"controller-east":    "controller-east",
 	"controller-central": "controller-central",
@@ -82,10 +85,9 @@ var haServiceContainers = map[string]string{
 	caInitService:        "cfgms-ha-ca-init",
 }
 
-// prepareTimeout bounds the one-time credential generation and image build.
-// The suite runs under a 10-minute binary timeout in CI, so an unresponsive
-// Docker daemon must surface as a named error with a diagnosable message
-// rather than consuming the whole budget inside exec.Cmd.Wait.
+// prepareTimeout bounds the one-time credential generation and image build, so
+// that an unresponsive Docker daemon surfaces as a named error instead of
+// consuming the time budget of the whole suite.
 const prepareTimeout = 8 * time.Minute
 
 // controllerReadyTimeout bounds `up --wait` for the three HA controllers and
@@ -128,24 +130,13 @@ func (h *DockerComposeHelper) prepare() error {
 	}
 
 	fmt.Println("HA test setup: building Compose images (once per test binary)...")
-	// #nosec G204 -- integration-only Docker Compose invocation; executable is
-	// fixed and all variable arguments are owned by the local HA test harness.
-	buildCmd := exec.CommandContext(ctx, "docker", "compose",
-		"-f", h.ComposeFile,
-		"--env-file", h.envFile(),
-		"-p", h.ProjectName,
-		"--profile", "ha",
-		"--profile", "timescale",
-		"build")
-	buildCmd.Env = composeEnv()
-
-	buildOutput, err := buildCmd.CombinedOutput()
+	buildOutput, err := h.compose(ctx, "--profile", "ha", "--profile", "timescale", "build")
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return fmt.Errorf("image build did not finish within %v (%w)\nOutput: %s",
-				prepareTimeout, ctxErr, string(buildOutput))
+				prepareTimeout, ctxErr, buildOutput)
 		}
-		return fmt.Errorf("failed to build images: %w\nOutput: %s", err, string(buildOutput))
+		return fmt.Errorf("failed to build images: %w\nOutput: %s", err, buildOutput)
 	}
 
 	fmt.Println("HA test setup: Compose images ready")
@@ -197,20 +188,9 @@ func NewDockerComposeHelper() *DockerComposeHelper {
 // started controllers and stewards.
 //
 // Scope: only `ha`-profile services are created, recreated or removed, and every
-// `up` runs with --no-deps. The shared TimescaleDB container is reused when it
-// is already running (see ensureDatabase). Recreating the whole Compose project
-// broke two things at once, both measured in merge-queue run 31202075054, job
-// 92944227941 (2026-08-07):
-//
-//   - `up` aborted with "Conflict. The container name /cfgms-timescaledb-test is
-//     already in use" because the CI job starts that container under a different
-//     Compose project before the test binary runs, and a project-scoped `down`
-//     cannot remove another project's container. Every StartCluster call in that
-//     run failed this way.
-//   - `down -v` on the shared project also removed the database, Gitea and
-//     standalone-controller containers that test/integration/{controller,
-//     standalone,transport} use concurrently in the same `go test ./...`
-//     invocation.
+// `up` of them runs with --no-deps. The shared TimescaleDB container is reused
+// when it is already running (see ensureDatabase): it may belong to another
+// Compose project, and other suites use it at the same time.
 func (h *DockerComposeHelper) StartCluster(ctx context.Context) error {
 	// Step 1: one-time credential generation and image build.
 	fmt.Println("Step 1/4: Ensuring credentials and images are prepared...")
@@ -259,21 +239,9 @@ func (h *DockerComposeHelper) StartCluster(ctx context.Context) error {
 	// the secrets already present, so this costs one container start, once.
 	fmt.Println("Step 3/4: Recreating HA controllers (bootstrap node first)...")
 
-	// All three controllers come down before the bootstrap node goes back up.
-	//
-	// pkg/ha.RaftConsensus builds its log with raft.NewMemoryStorage() and has no
-	// WAL, so a restarted node rejoins with an empty log. Recreating the
-	// bootstrap node while its peers were still running left those peers holding
-	// a commit index the fresh node could not have, and etcd/raft aborts the
-	// process rather than accept it:
-	//
-	//	panic: tocommit(7) is out of range [lastIndex(3)].
-	//	Was the raft log corrupted, truncated, or lost?
-	//
-	// StopCluster covers the normal sequential-test path, but StartCluster must
-	// not depend on whatever ran before it — a killed test, an interrupted run or
-	// a manually started cluster all leave peers behind, and this failure mode is
-	// a process abort rather than a retryable error.
+	// All three controllers come down before the bootstrap node goes back up, so
+	// that no node of an earlier run (a killed test, a manually started cluster)
+	// is still serving or holding the leadership lease.
 	stopArgs := append([]string{
 		"--profile", "ha",
 		"--profile", "timescale",
@@ -283,31 +251,14 @@ func (h *DockerComposeHelper) StartCluster(ctx context.Context) error {
 		return fmt.Errorf("failed to stop the HA controllers before recreating them: %w\nOutput: %s", err, output)
 	}
 
-	bootstrapArgs := []string{
-		"--profile", "ha",
-		"--profile", "timescale",
-		"up", "-d", "--force-recreate", "--no-deps",
-		"--wait", "--wait-timeout", strconv.Itoa(int(controllerReadyTimeout.Seconds())),
-		haControllerServices[0],
-	}
-	if output, err := h.compose(ctx, bootstrapArgs...); err != nil {
+	if output, err := h.upControllers(ctx, haControllerServices[:1]); err != nil {
 		return fmt.Errorf("failed to start the bootstrap HA controller %s: %w\nOutput: %s%s",
 			haControllerServices[0], err, output, h.failedServiceLogs(ctx, haControllerServices[0]))
 	}
 
-	args := append([]string{
-		// Both profiles are enabled so the Compose model resolves: the
-		// controllers declare depends_on the `timescale`-profile database.
-		// --no-deps then keeps this invocation from creating that database,
-		// which ensureDatabase has already accounted for.
-		"--profile", "ha",
-		"--profile", "timescale",
-		// The bootstrap node is already running and must not be recreated here:
-		// doing so would restart it out from under the peers that are joining.
-		"up", "-d", "--force-recreate", "--no-deps",
-		"--wait", "--wait-timeout", strconv.Itoa(int(controllerReadyTimeout.Seconds())),
-	}, haControllerServices[1:]...)
-	if output, err := h.compose(ctx, args...); err != nil {
+	// The bootstrap node is not part of this step: recreating it would restart
+	// it out from under the peers that are joining.
+	if output, err := h.upControllers(ctx, haControllerServices[1:]); err != nil {
 		return fmt.Errorf("failed to start the remaining HA controllers: %w\nOutput: %s%s",
 			err, output, h.failedServiceLogs(ctx, haControllerServices[1:]...))
 	}
@@ -315,7 +266,7 @@ func (h *DockerComposeHelper) StartCluster(ctx context.Context) error {
 	// Step 4: recreate the stewards and the HA git server against the
 	// controllers that step 3 confirmed healthy.
 	fmt.Println("Step 4/4: Recreating stewards and HA git server...")
-	args = append([]string{
+	args := append([]string{
 		"--profile", "ha",
 		"--profile", "timescale",
 		"up", "-d", "--force-recreate", "--no-deps",
@@ -423,19 +374,65 @@ func (h *DockerComposeHelper) ensureSharedCA(ctx context.Context) error {
 	return nil
 }
 
-// failedServiceLogs returns the container logs of every named service that is
-// not currently running, formatted for inclusion in an error message.
-//
-// Compose reports a container that dies during `up --wait` as "container X
-// exited (1)" and says nothing about why. That is all CI recorded for the HA
-// suite: fifteen tests failing with an exit status and no cause, which cost a
-// full local reproduction to diagnose. Attaching the container's own output to
-// the error makes the next failure self-describing.
-//
-// Diagnostics must never mask the original failure, so every error here is
-// swallowed in favour of a note in the returned text.
-func (h *DockerComposeHelper) failedServiceLogs(ctx context.Context, services ...string) string {
-	var b strings.Builder
+// maxStartRepeats bounds how often one controller start step is repeated.
+const maxStartRepeats = 2
+
+// databaseLookupFailure is in the log of a controller that exited because the
+// DNS service of the container network did not answer for the database. In
+// production the service unit starts such a controller again. The host entries
+// of the controllers (x-ha-hosts in the compose file) should prevent it.
+const databaseLookupFailure = "lookup " + sharedDatabaseService
+
+// retryStart reports whether a failed start step may run again: at least one
+// controller exited, and the log of every exited one holds a failed lookup of
+// the database.
+func retryStart(exitedLogs map[string]string) bool {
+	for _, logs := range exitedLogs {
+		if !strings.Contains(logs, databaseLookupFailure) {
+			return false
+		}
+	}
+	return len(exitedLogs) > 0
+}
+
+// upControllers starts fresh containers of services and waits until they are
+// healthy. It repeats the start only as retryStart allows.
+func (h *DockerComposeHelper) upControllers(ctx context.Context, services []string) (string, error) {
+	// Both profiles are enabled so the Compose model resolves: the controllers
+	// declare depends_on the `timescale`-profile database. --no-deps then keeps
+	// `up` from creating that database, which ensureDatabase has accounted for.
+	profiles := []string{"--profile", "ha", "--profile", "timescale"}
+	up := func(flags ...string) (string, error) {
+		args := append(slices.Clone(profiles), "up", "-d", "--no-deps",
+			"--wait", "--wait-timeout", strconv.Itoa(int(controllerReadyTimeout.Seconds())))
+		args = append(args, flags...)
+		return h.compose(ctx, append(args, services...)...)
+	}
+
+	output, err := up("--force-recreate")
+	for repeat := 1; err != nil && repeat <= maxStartRepeats; repeat++ {
+		exited := h.exitedServiceLogs(ctx, services...)
+		if !retryStart(exited) {
+			break
+		}
+		names := slices.Sorted(maps.Keys(exited))
+		fmt.Printf("HA test setup: %v could not look up %s, starting again (repeat %d of %d)\n",
+			names, sharedDatabaseService, repeat, maxStartRepeats)
+		// Removed so that the next log holds no line of this attempt.
+		rm := append(append(slices.Clone(profiles), "rm", "-f", "-s", "-v"), names...)
+		if rmOutput, rmErr := h.compose(ctx, rm...); rmErr != nil {
+			return output + rmOutput, errors.Join(err, rmErr)
+		}
+		output, err = up()
+	}
+	return output, err
+}
+
+// exitedServiceLogs returns the logs of every named service whose container is
+// not running. Diagnostics must never mask the original failure, so a log that
+// cannot be read is replaced by a note.
+func (h *DockerComposeHelper) exitedServiceLogs(ctx context.Context, services ...string) map[string]string {
+	exited := make(map[string]string)
 	for _, service := range services {
 		container, ok := haServiceContainers[service]
 		if !ok || containerRunning(ctx, container) {
@@ -444,10 +441,22 @@ func (h *DockerComposeHelper) failedServiceLogs(ctx context.Context, services ..
 
 		logs, err := h.GetContainerLogs(ctx, service)
 		if err != nil {
-			fmt.Fprintf(&b, "\n--- %s logs unavailable: %v ---", container, err)
-			continue
+			logs = fmt.Sprintf("logs unavailable: %v", err)
 		}
-		fmt.Fprintf(&b, "\n--- %s logs ---\n%s", container, tailLines(logs, containerLogTailLines))
+		exited[service] = logs
+	}
+	return exited
+}
+
+// failedServiceLogs formats the logs of the exited services for an error
+// message. Compose alone reports only "container X exited (1)".
+func (h *DockerComposeHelper) failedServiceLogs(ctx context.Context, services ...string) string {
+	exited := h.exitedServiceLogs(ctx, services...)
+	var b strings.Builder
+	for _, service := range services {
+		if logs, ok := exited[service]; ok {
+			fmt.Fprintf(&b, "\n--- %s logs ---\n%s", haServiceContainers[service], tailLines(logs, containerLogTailLines))
+		}
 	}
 	return b.String()
 }
@@ -536,36 +545,18 @@ func composeEnv() []string {
 	return filtered
 }
 
-// GetContainerLogs retrieves logs from a specific container
+// GetContainerLogs retrieves logs from a specific container, both streams.
 func (h *DockerComposeHelper) GetContainerLogs(ctx context.Context, service string) (string, error) {
-	// #nosec G204 -- integration-only Docker Compose logs invocation; service
-	// names are local harness inputs and no shell interprets them.
-	cmd := exec.CommandContext(ctx, "docker", "compose",
-		"-f", h.ComposeFile,
-		"--env-file", h.envFile(),
-		"-p", h.ProjectName,
-		"logs", service)
-	cmd.Env = composeEnv()
-
-	output, err := cmd.Output()
+	output, err := h.compose(ctx, "logs", "--no-color", service)
 	if err != nil {
-		return "", fmt.Errorf("failed to get logs for %s: %w", service, err)
+		return "", fmt.Errorf("failed to get logs for %s: %w\nOutput: %s", service, err, output)
 	}
-
-	return string(output), nil
+	return output, nil
 }
 
-// GetStewardLogs retrieves logs from a steward container with filtering
-// GetStewardLogs returns the steward's structured log records.
-//
-// The HA stewards run with the file logging provider, so their container stdout
-// carries a one-line startup banner and nothing else. `docker compose logs`
-// therefore never contained a connection record, and CheckStewardConnection —
-// which scans this output for "Connected to controller" — could only ever
-// report every steward as disconnected. The records live in CFGMS_LOG_DIR
-// inside the container, so read them there.
-//
-// The lines argument bounds the tail, as before.
+// GetStewardLogs returns the last lines of the steward's structured log. The HA
+// stewards use the file logging provider, so their container stdout holds only
+// a startup banner; the records are in CFGMS_LOG_DIR inside the container.
 func (h *DockerComposeHelper) GetStewardLogs(ctx context.Context, stewardName string, lines int) (string, error) {
 	// #nosec G204 -- integration-only Docker Compose exec; the service name is
 	// a harness constant and the shell command is fixed apart from the numeric
@@ -620,126 +611,81 @@ func (h *DockerComposeHelper) StewardID(ctx context.Context, stewardName string)
 	return match[1], nil
 }
 
-// controlPlaneAddrPattern captures the control-plane address the steward dialed,
-// as recorded in the structured "Starting gRPC control plane connection" entry.
+// Messages of the steward's gRPC control plane provider
+// (pkg/controlplane/providers/grpc) about its connection.
+const (
+	firstConnectMessage   = "gRPC control plane client connected"
+	reconnectMessage      = "reconnected to controller"
+	connectionLostMessage = "ControlChannel receive error"
+)
+
+// controlPlaneAddrPattern captures the host of the controller address in a
+// connect record.
 var controlPlaneAddrPattern = regexp.MustCompile(`"addr":"([^":]+):[0-9]+"`)
 
-// CheckStewardConnection reports whether stewardName has an established control
-// plane connection, and the host name of the controller it is connected to.
-//
-// The second return value is compared against Compose service names by the
-// failover tests. It used to be produced by splitting the human-readable message
-// "Connected to controller successfully via gRPC transport" on whitespace and
-// taking the word after "controller" — which is the literal string
-// "successfully". Every such comparison was therefore false, and the failover
-// test silently measured an empty set of affected stewards while reporting
-// success. The steward emits its peer address as a structured field, which is
-// the value this actually wants.
+// parseConnectionHistory reads a whole steward log. connected is true when the
+// last connection event is a connect or reconnect, controller is then the host
+// it names, and connections counts all connects and reconnects.
+func parseConnectionHistory(logs string) (connected bool, controller string, connections int) {
+	for _, line := range strings.Split(logs, "\n") {
+		switch {
+		case strings.Contains(line, firstConnectMessage), strings.Contains(line, reconnectMessage):
+			connected, controller = true, "unknown"
+			if match := controlPlaneAddrPattern.FindStringSubmatch(line); match != nil {
+				controller = match[1]
+			}
+			connections++
+		case strings.Contains(line, connectionLostMessage):
+			connected, controller = false, ""
+		}
+	}
+	return connected, controller, connections
+}
+
+// CheckStewardConnection reports whether stewardName holds a control plane
+// connection now, and the host name of the controller it is connected to. The
+// failover tests compare that name with Compose service names.
 func (h *DockerComposeHelper) CheckStewardConnection(ctx context.Context, stewardName string) (bool, string, error) {
 	logs, err := h.GetStewardLogs(ctx, stewardName, allLogLines)
 	if err != nil {
 		return false, "", err
 	}
-
-	if !strings.Contains(logs, "Connected to controller") &&
-		!strings.Contains(logs, "gRPC connection established") &&
-		!strings.Contains(logs, "Heartbeat successful") {
-		return false, "", nil
-	}
-
-	// The last recorded dial is the current one: a reconnect logs a new entry,
-	// so scanning from the end reflects the connection the steward holds now.
-	matches := controlPlaneAddrPattern.FindAllStringSubmatch(logs, -1)
-	if len(matches) == 0 {
-		return true, "unknown", nil
-	}
-	return true, matches[len(matches)-1][1], nil
-}
-
-// WaitForStewardConnections waits for all stewards to connect to controllers
-func (h *DockerComposeHelper) WaitForStewardConnections(ctx context.Context, timeout time.Duration, stewards ...string) error {
-	deadline := time.Now().Add(timeout)
-
-	for time.Now().Before(deadline) {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-		}
-
-		allConnected := true
-		for _, steward := range stewards {
-			connected, _, err := h.CheckStewardConnection(ctx, steward)
-			if err != nil || !connected {
-				allConnected = false
-				break
-			}
-		}
-
-		if allConnected {
-			return nil
-		}
-
-		time.Sleep(2 * time.Second)
-	}
-
-	return fmt.Errorf("stewards did not connect within %v", timeout)
+	connected, controller, _ := parseConnectionHistory(logs)
+	return connected, controller, nil
 }
 
 // StopService stops a specific service in the cluster
 func (h *DockerComposeHelper) StopService(ctx context.Context, service string) error {
-	// #nosec G204 -- integration-only Docker Compose invocation; service is a
-	// harness-selected Compose service and no shell interprets it.
-	cmd := exec.CommandContext(ctx, "docker", "compose",
-		"-f", h.ComposeFile,
-		"--env-file", h.envFile(),
-		"-p", h.ProjectName,
-		"stop", service)
-	cmd.Env = composeEnv()
+	return h.serviceCommand(ctx, "stop", service)
+}
 
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("failed to stop %s: %w\nOutput: %s", service, err, string(output))
+// StartService starts a stopped controller again. It starts the container and
+// not the Compose service: `docker compose start` looks for the depends_on
+// services in its own project, and the shared database can belong to another
+// one (see sharedDatabaseContainer).
+func (h *DockerComposeHelper) StartService(ctx context.Context, service string) error {
+	container, ok := haServiceContainers[service]
+	if !ok {
+		return fmt.Errorf("failed to start %s: not a service with a known container", service)
 	}
-
+	// #nosec G204 -- fixed argv; container is a value of a package-level map.
+	if output, err := exec.CommandContext(ctx, "docker", "start", container).CombinedOutput(); err != nil {
+		return fmt.Errorf("failed to start %s: %w\nOutput: %s", container, err, output)
+	}
 	return nil
 }
 
 // RestartService restarts a specific service in the cluster
 func (h *DockerComposeHelper) RestartService(ctx context.Context, service string) error {
-	// #nosec G204 -- integration-only Docker Compose invocation; service is a
-	// harness-selected Compose service and no shell interprets it.
-	cmd := exec.CommandContext(ctx, "docker", "compose",
-		"-f", h.ComposeFile,
-		"--env-file", h.envFile(),
-		"-p", h.ProjectName,
-		"restart", service)
-	cmd.Env = composeEnv()
-
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("failed to restart %s: %w\nOutput: %s", service, err, string(output))
-	}
-
-	return nil
+	return h.serviceCommand(ctx, "restart", service)
 }
 
-// ScaleService scales a service to the specified number of replicas
-func (h *DockerComposeHelper) ScaleService(ctx context.Context, service string, replicas int) error {
-	// #nosec G204 -- integration-only Docker Compose invocation; scale inputs
-	// are local test values passed without a shell.
-	cmd := exec.CommandContext(ctx, "docker", "compose",
-		"-f", h.ComposeFile,
-		"--env-file", h.envFile(),
-		"-p", h.ProjectName,
-		"up", "-d", "--scale", fmt.Sprintf("%s=%d", service, replicas))
-	cmd.Env = composeEnv()
-
-	output, err := cmd.CombinedOutput()
+// serviceCommand runs one Compose lifecycle command on a service.
+func (h *DockerComposeHelper) serviceCommand(ctx context.Context, command, service string) error {
+	output, err := h.compose(ctx, "--profile", "ha", "--profile", "timescale", command, service)
 	if err != nil {
-		return fmt.Errorf("failed to scale %s to %d: %w\nOutput: %s", service, replicas, err, string(output))
+		return fmt.Errorf("failed to %s %s: %w\nOutput: %s", command, service, err, output)
 	}
-
 	return nil
 }
 
@@ -779,6 +725,8 @@ func (h *DockerComposeHelper) GetServiceStatus(ctx context.Context, services ...
 func (h *DockerComposeHelper) WaitForServices(ctx context.Context, timeout time.Duration, services ...string) error {
 	deadline := time.Now().Add(timeout)
 
+	var missing []string
+	var statusErr error
 	for time.Now().Before(deadline) {
 		select {
 		case <-ctx.Done():
@@ -786,54 +734,27 @@ func (h *DockerComposeHelper) WaitForServices(ctx context.Context, timeout time.
 		default:
 		}
 
-		status, err := h.GetServiceStatus(ctx, services...)
-		if err != nil {
+		var status map[string]bool
+		if status, statusErr = h.GetServiceStatus(ctx, services...); statusErr != nil {
 			time.Sleep(2 * time.Second)
 			continue
 		}
 
-		allRunning := true
-		for _, service := range services {
-			if !status[service] {
-				allRunning = false
-				break
-			}
-		}
-
-		if allRunning {
+		missing = slices.DeleteFunc(slices.Clone(services), func(service string) bool { return status[service] })
+		if len(missing) == 0 {
 			return nil
 		}
 
 		time.Sleep(2 * time.Second)
 	}
 
-	return fmt.Errorf("services did not start within %v", timeout)
-}
-
-// SimulateNetworkPartition creates a network partition between regions
-func (h *DockerComposeHelper) SimulateNetworkPartition(ctx context.Context, isolatedService string) error {
-	// Use the chaos-network container to create network partitions
-	cmd := exec.CommandContext(ctx, "docker", "exec", "cfgms-chaos-network",
-		"iptables", "-A", "INPUT", "-s", "172.21.1.20,172.21.1.21,172.21.1.22", "-j", "DROP")
-
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("failed to create network partition: %w\nOutput: %s", err, string(output))
+	var logs strings.Builder
+	for _, service := range missing {
+		output, err := h.GetContainerLogs(ctx, service)
+		if err != nil {
+			output = err.Error()
+		}
+		fmt.Fprintf(&logs, "\n--- %s logs ---\n%s", service, tailLines(output, containerLogTailLines))
 	}
-
-	return nil
-}
-
-// RestoreNetwork removes network partitions
-func (h *DockerComposeHelper) RestoreNetwork(ctx context.Context) error {
-	// Clear all iptables rules to restore network
-	cmd := exec.CommandContext(ctx, "docker", "exec", "cfgms-chaos-network",
-		"iptables", "-F")
-
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("failed to restore network: %w\nOutput: %s", err, string(output))
-	}
-
-	return nil
+	return errors.Join(fmt.Errorf("services did not start within %v, not running: %v%s", timeout, missing, logs.String()), statusErr)
 }
