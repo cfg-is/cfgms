@@ -1168,9 +1168,10 @@ steward reports its fault code until the controller has acknowledged the lock wi
 `TamperState{locked: true}`, also when the fault is already gone, so a fault that
 clears early still raises the alarm. Once the lock is acknowledged and the local
 fault has cleared it reports `tamper.locked`, which is not a tamper code, so it is
-restorable. A steward whose latch holds `tamper.trust_downgrade` is the exception: it
-reports a tamper code for as long as it is latched
-([steward operating model](steward-operating-model.md#tamper-alarm-and-the-latch)).
+restorable. A `tamper.trust_downgrade` counts as cleared only after the steward has
+started again and has proven that its trust source is at least as strict as the one it
+enrolled with; until then every heartbeat carries that code
+([steward operating model](steward-operating-model.md#clearing-a-trust-downgrade)).
 A locked copy that names an old identity cannot be restored as a new one
 (`409 LINK_REQUIRED`): it is linked or banned. A restored steward that reports a tamper code again
 returns to `tampered` on its next heartbeat.
