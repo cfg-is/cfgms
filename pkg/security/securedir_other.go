@@ -49,15 +49,3 @@ func GrantUserReadExecute(dir, userSID string) error {
 func AdoptStewardDataDir(path string) (adopted []string, err error) {
 	return nil, nil
 }
-
-// EnsureAdminOnlyStagingBase is a no-op outside Windows, like
-// EnsureAdminOnlyDir.
-func EnsureAdminOnlyStagingBase(path string) error {
-	return nil
-}
-
-// CheckAdminOnlyTree is a no-op outside Windows, like EnsureAdminOnlyDir: Unix
-// mode bits already restrict what a staging call creates.
-func CheckAdminOnlyTree(path string) error {
-	return nil
-}

@@ -106,7 +106,7 @@ type journeyTap struct {
 // service do, issues the administrator's admin bundle and seeds its passkey.
 //
 //duplication:justified test/integration/controller/health_routes_test.go -- the integration controller start lives in _test.go files of another package, which cannot be imported
-func startJourneyController(t *testing.T) *journeyController {
+func startJourneyController(t *testing.T, configure ...func(*controllerConfig.Config)) *journeyController {
 	t.Helper()
 	testutil.SetupSecretsEnvForTest(t)
 	root := t.TempDir()
@@ -141,6 +141,10 @@ func startJourneyController(t *testing.T) *journeyController {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = metrics.Close() })
 	cfg.MetricsListenAddr = metrics.Addr().String()
+
+	for _, change := range configure {
+		change(cfg)
+	}
 
 	logger := logging.NewNoopLogger()
 	_, err = initialization.Run(cfg, logger)

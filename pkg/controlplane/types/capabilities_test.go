@@ -156,6 +156,22 @@ func TestSupportsFeature(t *testing.T) {
 	assert.Equal(t, "locked_library_run_v1", FeatureLockedLibraryRun)
 }
 
+// The unlocked person-run feature is its own wire name, distinct from the locked
+// one, and survives the receiver's normalisation, so a controller can tell an
+// unlocked steward that verifies a run signature from one that ignores it.
+func TestFeaturePersonRunVerified(t *testing.T) {
+	assert.Equal(t, "person_run_verified_v1", FeaturePersonRunVerified)
+	assert.NotEqual(t, FeatureLockedLibraryRun, FeaturePersonRunVerified)
+	assert.Equal(t, []string{FeatureLockedLibraryRun, FeaturePersonRunVerified},
+		NormalizeDeclaredFeatures([]string{FeaturePersonRunVerified, FeatureLockedLibraryRun}))
+
+	only := CapabilityProfile{State: CapabilityDeclared, Features: []string{FeatureLockedLibraryRun}}
+	assert.False(t, only.SupportsFeature(FeaturePersonRunVerified), "a steward declaring only the locked feature ignores the proof while unlocked")
+	both := CapabilityProfile{State: CapabilityDeclared, Features: []string{FeatureLockedLibraryRun, FeaturePersonRunVerified}}
+	assert.True(t, both.SupportsFeature(FeaturePersonRunVerified))
+	assert.False(t, FloorProfile().SupportsFeature(FeaturePersonRunVerified))
+}
+
 func TestNormalizeDeclaredFeatures(t *testing.T) {
 	t.Run("sorts, deduplicates and keeps unknown well-formed names", func(t *testing.T) {
 		got := NormalizeDeclaredFeatures([]string{"zeta_1", FeatureLockedLibraryRun, "zeta_1", "alpha"})

@@ -158,14 +158,15 @@ func workflowTenantQuery(tenant string) string {
 }
 
 // startScriptRunWorkflow executes the published one-step workflow st names at its exact
-// version with the run inputs, and returns the execution ID. It sends the content hash st
-// read, so the controller refuses (CONTENT_HASH_MISMATCH) content other than that.
-func startScriptRunWorkflow(ctx context.Context, client *APIClient, st *scriptRunWorkflowState, tenant, origin, targets string, params map[string]string) (string, error) {
+// version with the run inputs and the person's signature over the run, and returns the
+// execution ID. It sends the content hash st read, so the controller refuses
+// (CONTENT_HASH_MISMATCH) content other than that.
+func startScriptRunWorkflow(ctx context.Context, client *APIClient, st *scriptRunWorkflowState, tenant, origin, targets string, params map[string]string, signature *runSignature) (string, error) {
 	if err := validateWorkflowName(st.WorkflowID); err != nil {
 		return "", err
 	}
 	body, err := json.Marshal(map[string]any{"version": st.WorkflowVersion, "content_hash": st.ContentHash,
-		"inputs": runWorkflowInputs(targets, params)})
+		"inputs": runWorkflowInputs(targets, params), "run_signature": signature})
 	if err != nil {
 		return "", fmt.Errorf("failed to encode request: %w", err)
 	}

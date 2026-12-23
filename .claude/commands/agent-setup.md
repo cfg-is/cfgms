@@ -68,9 +68,13 @@ The container runtime is rootless podman. The tooling refuses docker.
    once disk usage reaches `CFGMS_AGENT_DOCKER_PRUNE_AT` (default `0.80`),
    keeping unused images newer than `CFGMS_AGENT_DOCKER_PRUNE_IMAGE_AGE`
    (default `168h`). It never touches an image used by any container,
-   `cfg-agent:latest`, the newest backup tag or any volume, and skips
+   `cfg-agent:latest` or the newest backup tag, removes no volume, and skips
    (`PODMAN_PRUNED:skipped=build_in_progress`) while a rebuild holds the rebuild
    lock. Result line: `PODMAN_PRUNED:images=<count>:cache=<count>`.
+   `cleanup-stale` also deletes old files inside the agents' Go build cache
+   volume: over its size limit (`CFGMS_AGENT_GO_CACHE_MAX_GB`, default 60), or
+   by age (`CFGMS_AGENT_GO_CACHE_MAX_AGE`, default `24h`) once disk
+   usage reaches `CFGMS_AGENT_DOCKER_PRUNE_AT`.
 
    While waiting, proceed with steps 6-8 (they're independent).
 

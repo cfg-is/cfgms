@@ -253,3 +253,138 @@ func TestWorkflowEnvelope_ScriptBindingsRefused(t *testing.T) {
 		})
 	}
 }
+
+func testCallBindings() []WorkflowCallBinding {
+	return []WorkflowCallBinding{
+		{Name: "b-child", Version: "1.0.0", ContentHash: strings.Repeat("33", 32)},
+		{Name: "a-child", Version: "2.1.0", ContentHash: strings.Repeat("44", 32)},
+	}
+}
+
+func TestWorkflowEnvelope_WorkflowBindingsExactForm(t *testing.T) {
+	w := WorkflowVersion{TenantID: "t", Name: "n", Version: "1", ContentHash: testWorkflowHash,
+		WorkflowBindings: testCallBindings()}
+	got, err := WorkflowContent(w)
+	require.NoError(t, err)
+	assert.Equal(t, `{"v":1,"tenant_id":"t","name":"n","version":"1","content_hash":"`+testWorkflowHash+`",`+
+		`"workflow_bindings":[{"name":"a-child","version":"2.1.0","content_hash":"`+strings.Repeat("44", 32)+`"},`+
+		`{"name":"b-child","version":"1.0.0","content_hash":"`+strings.Repeat("33", 32)+`"}]}`, string(got))
+
+	w.ScriptBindings = []WorkflowScriptBinding{{ScriptID: "s", ScriptVersion: "1", ApprovalHash: strings.Repeat("11", 32)}}
+	got, err = WorkflowContent(w)
+	require.NoError(t, err)
+	assert.Equal(t, `{"v":1,"tenant_id":"t","name":"n","version":"1","content_hash":"`+testWorkflowHash+`",`+
+		`"script_bindings":[{"script_id":"s","script_version":"1","approval_hash":"`+strings.Repeat("11", 32)+`"}],`+
+		`"workflow_bindings":[{"name":"a-child","version":"2.1.0","content_hash":"`+strings.Repeat("44", 32)+`"},`+
+		`{"name":"b-child","version":"1.0.0","content_hash":"`+strings.Repeat("33", 32)+`"}]}`, string(got))
+}
+
+func TestWorkflowEnvelope_WorkflowBindingsChangeContent(t *testing.T) {
+	baseEnv, baseHash := workflowChallenge(t, testWorkflow())
+
+	bound := testWorkflow()
+	bound.WorkflowBindings = testCallBindings()
+	env, hash := workflowChallenge(t, bound)
+	assert.NotEqual(t, baseHash, hash)
+	assert.NotEqual(t, string(baseEnv.Content), string(env.Content))
+	assert.Contains(t, string(env.Content), `"workflow_bindings"`)
+
+	mutations := map[string]func([]WorkflowCallBinding) []WorkflowCallBinding{
+		"hash": func(b []WorkflowCallBinding) []WorkflowCallBinding {
+			b[0].ContentHash = strings.Repeat("55", 32)
+			return b
+		},
+		"version": func(b []WorkflowCallBinding) []WorkflowCallBinding { b[0].Version = "1.0.1"; return b },
+		"name":    func(b []WorkflowCallBinding) []WorkflowCallBinding { b[0].Name = "c-child"; return b },
+		"removed": func(b []WorkflowCallBinding) []WorkflowCallBinding { return b[:1] },
+		"added": func(b []WorkflowCallBinding) []WorkflowCallBinding {
+			return append(b, WorkflowCallBinding{Name: "z", Version: "1.0.0", ContentHash: strings.Repeat("66", 32)})
+		},
+	}
+	for name, mutate := range mutations {
+		t.Run(name, func(t *testing.T) {
+			w := testWorkflow()
+			w.WorkflowBindings = mutate(testCallBindings())
+			_, h := workflowChallenge(t, w)
+			assert.NotEqual(t, hash, h)
+		})
+	}
+}
+
+func TestWorkflowEnvelope_WorkflowBindingOrderDoesNotChangeBytes(t *testing.T) {
+	a := testWorkflow()
+	a.WorkflowBindings = testCallBindings()
+	b := testWorkflow()
+	b.WorkflowBindings = testCallBindings()
+	b.WorkflowBindings[0], b.WorkflowBindings[1] = b.WorkflowBindings[1], b.WorkflowBindings[0]
+
+	ea, ha := workflowChallenge(t, a)
+	eb, hb := workflowChallenge(t, b)
+	assert.Equal(t, string(ea.Content), string(eb.Content))
+	assert.Equal(t, ha, hb)
+	assert.Equal(t, "b-child", a.WorkflowBindings[0].Name, "the caller's slice is not reordered")
+}
+
+// An envelope published before workflow bindings existed (none, or script bindings
+// only) signs exactly the bytes it always did, so its stored assertion still verifies.
+func TestWorkflowEnvelope_NoWorkflowBindingsIsByteIdenticalToBefore(t *testing.T) {
+	want, err := os.ReadFile("testdata/workflow_content.golden")
+	require.NoError(t, err)
+	wantCanonical, err := os.ReadFile("testdata/workflow_canonical.golden")
+	require.NoError(t, err)
+	for name, bindings := range map[string][]WorkflowCallBinding{"nil": nil, "empty": {}} {
+		t.Run(name, func(t *testing.T) {
+			w := testWorkflow()
+			w.WorkflowBindings = bindings
+			e, err := WorkflowEnvelope(w, "nonce-1", testWorkflowExpiry)
+			require.NoError(t, err)
+			assert.Equal(t, string(want), string(e.Content))
+			canonical, err := CanonicalBytes(e)
+			require.NoError(t, err)
+			assert.Equal(t, string(wantCanonical), string(canonical))
+			assert.NotContains(t, string(e.Content), "workflow_bindings")
+
+			w.ScriptBindings = []WorkflowScriptBinding{{ScriptID: "s", ScriptVersion: "1", ApprovalHash: strings.Repeat("11", 32)}}
+			got, err := WorkflowContent(w)
+			require.NoError(t, err)
+			assert.Equal(t, `{"v":1,"tenant_id":"root/msp-a/client-1","name":"onboard<user>&co","version":"3","content_hash":"`+
+				testWorkflowHash+`","script_bindings":[{"script_id":"s","script_version":"1","approval_hash":"`+
+				strings.Repeat("11", 32)+`"}]}`, string(got), "a script-bound envelope is unchanged")
+		})
+	}
+}
+
+func TestWorkflowEnvelope_WorkflowBindingsRefused(t *testing.T) {
+	good := WorkflowCallBinding{Name: "child", Version: "1.0.0", ContentHash: strings.Repeat("11", 32)}
+	with := func(mut func(*WorkflowCallBinding)) []WorkflowCallBinding {
+		b := good
+		mut(&b)
+		return []WorkflowCallBinding{b}
+	}
+	other := good
+	other.Version = "2.0.0"
+	cases := map[string][]WorkflowCallBinding{
+		"duplicate":          {good, good},
+		"duplicate name":     {good, other},
+		"empty name":         with(func(b *WorkflowCallBinding) { b.Name = "" }),
+		"empty version":      with(func(b *WorkflowCallBinding) { b.Version = "" }),
+		"empty hash":         with(func(b *WorkflowCallBinding) { b.ContentHash = "" }),
+		"short hash":         with(func(b *WorkflowCallBinding) { b.ContentHash = "abcd" }),
+		"uppercase hash":     with(func(b *WorkflowCallBinding) { b.ContentHash = strings.Repeat("AB", 32) }),
+		"non-hex hash":       with(func(b *WorkflowCallBinding) { b.ContentHash = strings.Repeat("zz", 32) }),
+		"control char":       with(func(b *WorkflowCallBinding) { b.Name = "a\nb" }),
+		"control in version": with(func(b *WorkflowCallBinding) { b.Version = "1\x00" }),
+		"invalid utf8":       with(func(b *WorkflowCallBinding) { b.Name = "n\xff" }),
+		"script-run name":    with(func(b *WorkflowCallBinding) { b.Name = ScriptRunWorkflowPrefix + "inventory" }),
+	}
+	for name, bindings := range cases {
+		t.Run(name, func(t *testing.T) {
+			w := testWorkflow()
+			w.WorkflowBindings = bindings
+			_, err := WorkflowEnvelope(w, "n", testWorkflowExpiry)
+			assert.True(t, errors.Is(err, ErrInvalidEnvelope), "got %v", err)
+			_, err = WorkflowContent(w)
+			assert.True(t, errors.Is(err, ErrInvalidEnvelope), "got %v", err)
+		})
+	}
+}

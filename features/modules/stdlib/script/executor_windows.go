@@ -258,8 +258,8 @@ func buildCmdExeCommand(ctx context.Context, tmpPath string) *exec.Cmd {
 
 // platformScriptStagingBase returns %ProgramData%\cfgms\script-staging,
 // falling back to C:\ProgramData when the ProgramData environment variable is
-// unset. stageWindowsScript secures it with security.EnsureAdminOnlyStagingBase
-// before every stage, so only SYSTEM and Administrators can write it, unlike the
+// unset. stageWindowsScript secures it with security.EnsureAdminOnlyDir before
+// every stage, so only SYSTEM and Administrators can write it, unlike the
 // system temporary directory. It is a sibling of cert_trust's staging
 // directory, not inside it, so the two packages' tree walks never share a tree.
 func platformScriptStagingBase() string {

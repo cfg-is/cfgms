@@ -417,6 +417,14 @@ func (api *APIHandler) handleExecuteTrigger(w http.ResponseWriter, r *http.Reque
 			logger.WarnCtx(ctx, "Failed to decode execution data", "error", logging.SanitizeLogValue(err.Error()))
 		}
 	}
+	// A person's run signature belongs only to that person's own run now of a
+	// library script (POST /workflows/script-run-<id>/execute); a trigger's run is
+	// never one, so a run now that sends one is refused, not run without it.
+	if _, signed := executionData["run_signature"]; signed {
+		api.sendCodedErrorResponse(w, http.StatusForbidden,
+			"a trigger's run never carries a run signature", "RUN_SIGNATURE_NOT_ALLOWED")
+		return
+	}
 
 	execution, err := api.triggerManager.ExecuteTrigger(ctx, triggerID, executionData)
 	if err != nil {

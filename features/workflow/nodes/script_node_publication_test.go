@@ -77,7 +77,7 @@ func (p *testPublisher) publishBound(t *testing.T, tenantID string, vw *workflow
 	t.Helper()
 	// The ceremony expiry the controller sets: the publish ceremony's TTL from now.
 	expires := time.Now().Add(operatorpayload.WorkflowEnvelopeMaxTTL).UTC()
-	env, hash, err := workflow.PublicationEnvelope(tenantID, vw, bindings, "nonce-1", expires)
+	env, hash, err := workflow.PublicationEnvelope(tenantID, vw, bindings, nil, "nonce-1", expires)
 	require.NoError(t, err)
 	challenge, err := operatorpayload.ChallengeHash(env)
 	require.NoError(t, err)

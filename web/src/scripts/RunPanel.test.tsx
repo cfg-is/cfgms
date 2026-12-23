@@ -12,6 +12,9 @@
  * 3. Run now executes the exact workflow version with the targets and parameters as
  *    run inputs, waits for the run the execution names, and shows it in RunDetail.
  * 4. POST /api/v1/runs/script is never used.
+ * 5. Run now is signed with one passkey tap (sign/begin with library_run, confirm,
+ *    tap, sign/finish) and the proof is the execute's run_signature; a declined,
+ *    cancelled or mismatching signature sends no execute.
  */
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
@@ -243,7 +246,19 @@ interface ScriptRoutes {
   workflowPerms?: Record<string, unknown>
   /** Libraries holding the script: a run-workflow read without ?origin= naming one is a 409. */
   holders?: string[]
+  /** Changes what sign/begin says is being signed (and its shell). */
+  content?: (content: Record<string, unknown>) => Record<string, unknown>
+  shell?: string
+  /** The sign/begin answer in place of the envelope. */
+  begin?: () => Response
 }
+
+function utf8Base64(text: string): string {
+  return btoa(String.fromCharCode(...new TextEncoder().encode(text)))
+}
+
+/** The stubbed passkey prompt of the current test. */
+let getCredential: ReturnType<typeof vi.fn>
 
 function plainJson(body: unknown, status = 200, headers: Record<string, string> = {}) {
   return new Response(JSON.stringify(body), {
@@ -257,6 +272,8 @@ function installScriptRoutes(r: ScriptRoutes = {}) {
   const executions = r.executions ?? [{ id: EXEC_ID, status: 'completed', variables: { run_id: 'run-wf' } }]
   let stateReads = 0
   let execReads = 0
+  getCredential = vi.fn().mockResolvedValue(makeAssertion())
+  vi.stubGlobal('navigator', { credentials: { get: getCredential } })
   fetchMock.mockImplementation((input, init) => {
     const url = String(input)
     const method = init?.method ?? 'GET'
@@ -268,6 +285,24 @@ function installScriptRoutes(r: ScriptRoutes = {}) {
       }
       return Promise.resolve(jsonResponse(states[Math.min(stateReads++, states.length - 1)]))
     }
+    if (url.includes('/operator-payload/sign/begin')) {
+      if (r.begin) return Promise.resolve(r.begin())
+      const run = (JSON.parse(String(init?.body)) as { library_run: { script_id: string; parameters: Record<string, string> } })
+        .library_run
+      const content = { v: 1, script_id: run.script_id, script_sha256: 'ab', shell: 'bash', parameters: run.parameters }
+      return Promise.resolve(
+        jsonResponse({
+          assertion: BEGIN.assertion,
+          envelope: {
+            ...BEGIN.envelope,
+            targets: Array.from({ length: r.fleetTotal ?? 2 }, (_, i) => `steward-${i + 1}`),
+            shell: r.shell ?? 'library-script-run',
+            content: utf8Base64(JSON.stringify(r.content ? r.content(content) : content)),
+          },
+        }),
+      )
+    }
+    if (url.includes('/operator-payload/sign/finish')) return Promise.resolve(jsonResponse(FINISH))
     if (url.startsWith('/api/v1/stewards')) return Promise.resolve(makeFleetResponse(r.fleetTotal ?? 2))
     if (/\/execute(\?|$)/.test(url)) {
       if (r.execute) return Promise.resolve(r.execute(init))
@@ -314,6 +349,7 @@ async function resolveAndConfirm(selector = 'tag:prod') {
   await waitFor(() => expect(screen.getByTestId('run-target-count')).toBeInTheDocument())
   await waitFor(() => expect(screen.getByTestId('run-btn')).toBeEnabled())
   fireEvent.click(screen.getByTestId('run-btn'))
+  await screen.findByRole('dialog')
 }
 
 function executeCalls() {
@@ -360,13 +396,14 @@ describe('RunPanel — the run workflow state', () => {
 })
 
 describe('RunPanel — Run now [REQUIRED]', () => {
-  it('shows the resolved count and the workflow in the confirm step before anything runs', async () => {
+  it('shows the signed count and the workflow in the confirm step before any tap', async () => {
     installScriptRoutes({ fleetTotal: 5 })
     renderRunPanel()
     await resolveAndConfirm()
     expect(screen.getByRole('dialog')).toBeInTheDocument()
     expect(screen.getByTestId('run-confirm-count')).toHaveTextContent('5 stewards')
     expect(screen.getByTestId('run-confirm-workflow')).toHaveTextContent(`${WF_ID} version 1.0.0`)
+    expect(getCredential).not.toHaveBeenCalled()
     expect(executeCalls()).toHaveLength(0)
   })
 
@@ -376,7 +413,11 @@ describe('RunPanel — Run now [REQUIRED]', () => {
     await resolveAndConfirm()
     fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: /cancel/i }))
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    await waitFor(() => expect(screen.getByTestId('run-btn')).toBeEnabled())
+    expect(getCredential).not.toHaveBeenCalled()
+    expect(callsTo('/sign/finish')).toHaveLength(0)
     expect(executeCalls()).toHaveLength(0)
+    expect(screen.queryByTestId('run-error')).not.toBeInTheDocument()
   })
 
   it('executes the exact version with the targets and parameters as run inputs, then shows the run', async () => {
@@ -411,7 +452,24 @@ describe('RunPanel — Run now [REQUIRED]', () => {
       version: '1.0.0',
       content_hash: 'hash-1',
       inputs: { targets: 'id:steward-1', param_timeout: '30', param_env: 'production' },
+      run_signature: {
+        targets: ['steward-1', 'steward-2'],
+        nonce: BEGIN.envelope.nonce,
+        expires_at: BEGIN.envelope.expires_at,
+        webauthn: FINISH,
+      },
     })
+    expect(bodyOf('/sign/begin')).toEqual({
+      selector: 'id:steward-1',
+      library_run: { script_id: 'script-1', version: '1.0.0', parameters: { timeout: '30', env: 'production' } },
+    })
+    expect(callsTo('/sign/begin')).toHaveLength(1)
+    expect(callsTo('/sign/finish')).toHaveLength(1)
+    expect(getCredential).toHaveBeenCalledTimes(1)
+    const order = fetchMock.mock.calls.map((c) => String(c[0]))
+    const at = (part: string) => order.findIndex((u) => u.includes(part))
+    expect(at('/sign/finish')).toBeGreaterThan(at('/sign/begin'))
+    expect(at('/execute')).toBeGreaterThan(at('/sign/finish'))
     expect(callsTo('/api/v1/runs/script')).toHaveLength(0)
   })
 
@@ -543,7 +601,7 @@ describe('RunPanel — a person with workflow:execute only', () => {
     expect(screen.queryByTestId('run-resolve-error')).not.toBeInTheDocument()
     await waitFor(() => expect(screen.getByTestId('run-btn')).toBeEnabled())
     fireEvent.click(screen.getByTestId('run-btn'))
-    expect(screen.getByTestId('run-confirm-count')).toHaveTextContent('The stewards that match will execute this script')
+    expect(await screen.findByTestId('run-confirm-count')).toHaveTextContent('2 stewards will execute this script')
     expect(executeCalls()).toHaveLength(0)
   })
 
@@ -581,14 +639,93 @@ describe('RunPanel — a script held by two libraries', () => {
     await resolveAndConfirm('tag:prod')
     fireEvent.click(screen.getByTestId('run-confirm-btn'))
     await screen.findByTestId('run-detail')
+    expect(callsTo('/sign/begin')[0]![0]).toBe('/api/v1/operator-payload/sign/begin?origin=msp-a')
     expect(executeCalls()).toHaveLength(1)
     expect(executeCalls()[0]![0]).toBe(`/api/v1/workflows/${WF_ID}/execute?origin=msp-a`)
   })
 })
 
+// ── The person's run signature (Epic #6900) ───────────────────────────────────
+
+describe('RunPanel — run now signature [REQUIRED]', () => {
+  const env = [{ name: 'env', description: 'Environment', type: 'string', required: false }]
+
+  async function confirmRun(routes: ScriptRoutes, value = 'prod') {
+    installScriptRoutes(routes)
+    renderRunPanel(makeScript({ parameters: [...env, { name: 'region', description: '', type: 'string', required: false }] }))
+    fireEvent.change(screen.getByRole('textbox', { name: /^env$/i }), { target: { value } })
+    fireEvent.change(screen.getByRole('textbox', { name: /target selector/i }), { target: { value: 'tag:prod' } })
+    fireEvent.click(screen.getByTestId('resolve-btn'))
+    await waitFor(() => expect(screen.getByTestId('run-btn')).toBeEnabled())
+    fireEvent.click(screen.getByTestId('run-btn'))
+  }
+
+  async function expectNothingRun(sentence: string | RegExp) {
+    await waitFor(() => expect(screen.getByTestId('run-error')).toHaveTextContent(sentence))
+    expect(executeCalls()).toHaveLength(0)
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  }
+
+  it('shows the signed values, defaults and controller-filled names before the tap', async () => {
+    await confirmRun(
+      { content: (c) => ({ ...c, parameters: { env: 'prod é' }, controller_parameters: ['region'] }) },
+      'prod é',
+    )
+    expect(await screen.findByTestId('run-confirm-params')).toHaveTextContent('env = prod é')
+    expect(screen.getByTestId('run-confirm-controller-params')).toHaveTextContent('region')
+  })
+
+  it.each<[string, ScriptRoutes]>([
+    ['another script', { content: (c) => ({ ...c, script_id: 'script-2' }) }],
+    ['a changed value', { content: (c) => ({ ...c, parameters: { env: 'dev' } }) }],
+    ['a dropped value', { content: (c) => ({ ...c, parameters: {} }) }],
+    ['an undeclared value', { content: (c) => ({ ...c, parameters: { env: 'prod', extra: 'x' } }) }],
+    ['an entered value left to the controller', { content: (c) => ({ ...c, controller_parameters: ['env'] }) }],
+    ['another shell', { shell: 'bash' }],
+  ])('refuses content that names %s, with no tap and nothing sent', async (_name, routes) => {
+    await confirmRun(routes)
+    await expectNothingRun('is not the run you entered')
+    expect(getCredential).not.toHaveBeenCalled()
+    expect(callsTo('/sign/finish')).toHaveLength(0)
+  })
+
+  it('a cancelled passkey prompt runs nothing and says so', async () => {
+    await confirmRun({})
+    getCredential.mockRejectedValue(new DOMException('cancelled', 'NotAllowedError'))
+    fireEvent.click(await screen.findByTestId('run-confirm-btn'))
+    await expectNothingRun('Passkey prompt cancelled — nothing was run')
+    expect(callsTo('/sign/finish')).toHaveLength(0)
+  })
+
+  it('an account with no passkey is told one is needed', async () => {
+    await confirmRun({ begin: () => plainJson({ error: { code: 'NO_CREDENTIALS', message: 'none' } }, 409) })
+    await expectNothingRun('A passkey is needed to run a script')
+    expect(getCredential).not.toHaveBeenCalled()
+  })
+
+  it("shows the controller's sentence when it refuses to build the run", async () => {
+    await confirmRun({ begin: () => plainJson({ error: 'selector matched no stewards', code: 'NO_TARGETS_MATCHED' }, 400) })
+    await expectNothingRun('Signing failed — selector matched no stewards')
+  })
+
+  it.each([
+    ['RUN_SIGNATURE_REQUIRED', 400, 'this run needs your passkey signature'],
+    ['INVALID_RUN_SIGNATURE', 400, 'the run signature was malformed'],
+    ['RUN_SIGNATURE_EXPIRED', 400, 'your signature for this run expired'],
+    ['RUN_SIGNATURE_NOT_VERIFIED', 400, 'your signature does not match this run'],
+    ['RUN_SIGNATURE_NONCE_USED', 409, 'this signature was already used'],
+    ['RUN_SIGNATURE_NOT_ALLOWED', 403, 'this sign-in may not sign this run'],
+  ])('%s shows its sentence', async (code, status, sentence) => {
+    await confirmRun({ execute: () => plainJson({ error: 'server text', code }, status) })
+    fireEvent.click(await screen.findByTestId('run-confirm-btn'))
+    await waitFor(() => expect(screen.getByTestId('run-error')).toHaveTextContent(`Nothing was run: ${sentence}`))
+    expect(executeCalls()).toHaveLength(1)
+  })
+})
+
+// A tenant assurance policy may still require presence for workflow:execute.
 describe('RunPanel — presence step-up on the execute [REQUIRED]', () => {
   it('opens the step-up modal on a presence="required" challenge and retries with the minted token', async () => {
-    vi.stubGlobal('navigator', { credentials: { get: vi.fn().mockResolvedValue(makeAssertion()) } })
     let posts = 0
     installScriptRoutes({
       execute: (init) => {

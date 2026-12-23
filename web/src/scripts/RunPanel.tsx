@@ -8,9 +8,12 @@
  * Running a library script version now is one act (Epic #6900): the panel reads
  * whether the script version is published (GET .../run-workflow) and shows it. A
  * version a person published or approved with a tap can be run; for any other the
- * panel says so and runs nothing. Run now executes the one-step workflow the
+ * panel says so and runs nothing. Run now signs that exact run with one passkey tap
+ * (signLibraryRun: the server builds the content and resolves the targets, the
+ * confirm step shows both, then the tap) and executes the one-step workflow the
  * controller derives from the script version, at its exact version, with the
- * selector and the parameter values as run inputs (one tap), waits for the
+ * selector and the parameter values as run inputs and the signature as
+ * run_signature (no separate presence tap), waits for the
  * execution to name its run, and RunDetail then renders the run's status and
  * per-device jobs from GET /api/v1/runs/{run_id} and GET /api/v1/runs/{run_id}/jobs,
  * with cancel. Nothing is saved or published at run time. Schedule and On event
@@ -22,10 +25,10 @@
  * dangerouslySetInnerHTML.
  *
  * Destructive-action confirm gate (AC): the Run button only fires after the
- * user sees the resolved steward count and explicitly clicks "Confirm run" —
- * matching the PushPanel pattern (cfg-overlay/cfg-modal). The confirm step also
- * shows the script, version and workflow captured when the operator pressed "Run
- * script", and the run names exactly that workflow version, so it executes only the
+ * user sees the number of stewards the signed envelope names and explicitly clicks
+ * "Confirm run" — matching the PushPanel pattern (cfg-overlay/cfg-modal). The
+ * confirm step also shows the signed parameter values, and the script, version and
+ * workflow captured when the operator pressed "Run script", and the run names exactly that workflow version, so it executes only the
  * version the operator was shown. A script with no version cannot be run.
  *
  * "Run command" mode runs an inline ad-hoc command. The admin's passkey signs the
@@ -38,12 +41,16 @@ import { useState } from 'react'
 import { apiFetch } from '../api/client.ts'
 import SelectorInput from '../shell/SelectorInput.tsx'
 import {
+  ContentMismatchError,
   ControlHttpError,
   NoPasskeyError,
   SignCancelledError,
   signContent,
+  signLibraryRun,
+  type LibraryRunEnvelope,
 } from '../fleet/signAction.ts'
 import { RunError } from '../workflow/runInputs.ts'
+import { workflowQuery } from '../workflow/useWorkflows.ts'
 import RunDetail from './RunDetail.tsx'
 import ScriptTriggerPanel from './ScriptTriggerPanel.tsx'
 import {
@@ -63,16 +70,13 @@ interface RunPanelProps {
 }
 
 interface ConfirmState {
-  /** The stewards the selector matches; null when the caller may not list stewards. */
-  targetCount: number | null
+  /** What is about to be signed, as the server built it. */
+  envelope: LibraryRunEnvelope
   selector: string
-  params: Record<string, string>
-  scriptId: string
   scriptName: string
   version: string
   runWorkflow: ScriptRunWorkflow
-  /** The library picked when more than one holds the script; '' when none was needed. */
-  origin: string
+  decide: (ok: boolean) => void
 }
 
 interface CommandConfirmState {
@@ -88,6 +92,32 @@ const RUN_WORKFLOW_TEXT: Record<RunWorkflowState, string> = {
   published: 'published — ready to run',
   unpublished:
     'this script version has not been published or approved by a person with a tap — a person with script:publish publishes it before it can be run',
+}
+
+/** The controller's refusals of a run signature; nothing runs on any of them. */
+const RUN_SIGNATURE_TEXT: Record<string, string> = {
+  RUN_SIGNATURE_REQUIRED: 'Nothing was run: this run needs your passkey signature. Run it again.',
+  INVALID_RUN_SIGNATURE: 'Nothing was run: the run signature was malformed. Reload the page and run it again.',
+  RUN_SIGNATURE_EXPIRED: 'Nothing was run: your signature for this run expired. Run it again.',
+  RUN_SIGNATURE_NOT_VERIFIED:
+    'Nothing was run: your signature does not match this run; the script, its parameters or the targets may have changed. Run it again.',
+  RUN_SIGNATURE_NONCE_USED: 'Nothing was run: this signature was already used. Run it again to sign a new one.',
+  RUN_SIGNATURE_NOT_ALLOWED: 'Nothing was run: this sign-in may not sign this run.',
+}
+
+function scriptRunErrorMessage(cause: unknown): string {
+  if (cause instanceof SignCancelledError) return 'Passkey prompt cancelled — nothing was run'
+  if (cause instanceof NoPasskeyError) {
+    return 'A passkey is needed to run a script — register one for this account. Nothing was run.'
+  }
+  if (cause instanceof ContentMismatchError) {
+    return 'Nothing was run: what the controller asked you to sign is not the run you entered'
+  }
+  if (cause instanceof ControlHttpError) return `Signing failed — ${cause.detail || cause.status}`
+  if (cause instanceof RunError && cause.code !== undefined && Object.hasOwn(RUN_SIGNATURE_TEXT, cause.code)) {
+    return RUN_SIGNATURE_TEXT[cause.code]!
+  }
+  return runErrorMessage(cause)
 }
 
 function runErrorMessage(cause: unknown): string {
@@ -198,12 +228,9 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
       setRunError('This script version has not been published — a person with script:publish publishes it before it can be run')
       return
     }
-    setRunError(null)
-    setConfirm({
-      targetCount: resolvedCount,
+    void runScript({
       selector: selector.trim(),
       params: activeParams,
-      scriptId: script.id,
       scriptName: script.name,
       version,
       runWorkflow,
@@ -211,27 +238,63 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
     })
   }
 
-  async function handleConfirmRun() {
-    if (!confirm) return
-    const { runWorkflow: wf, selector: targets, params: runParams, origin: runOrigin } = confirm
+  /** Signs the run (confirm, then one passkey tap), starts it and follows its run. */
+  async function runScript(request: {
+    selector: string
+    params: Record<string, string>
+    scriptName: string
+    version: string
+    runWorkflow: ScriptRunWorkflow
+    /** The library picked when more than one holds the script; '' when none was needed. */
+    origin: string
+  }) {
+    const { runWorkflow: wf, selector: targets, params: runParams, scriptName, version } = request
+    const runOrigin = request.origin || undefined
     setRunning(true)
     setRunError(null)
     setActiveRunId(null)
     setStartedExecId(null)
     setUnfollowedExecId(null)
-    setConfirm(null)
+    let declined = false
     try {
-      const execId = await startScriptRun(wf, targets, runParams, runOrigin || undefined)
+      const proof = await signLibraryRun(
+        targets,
+        {
+          scriptId: script.id,
+          version,
+          parameters: runParams,
+          declaredParameters: script.parameters.map((p) => p.name),
+        },
+        workflowQuery({ origin: runOrigin }),
+        (envelope) =>
+          new Promise<boolean>((decide) =>
+            setConfirm({
+              envelope,
+              selector: targets,
+              scriptName,
+              version,
+              runWorkflow: wf,
+              decide: (ok) => {
+                declined = !ok
+                setConfirm(null)
+                decide(ok)
+              },
+            }),
+          ),
+      )
+      const execId = await startScriptRun(wf, targets, runParams, proof, runOrigin)
       setStartedExecId(execId)
       setActiveRunId(await awaitScriptRunId(wf.workflow_id, execId))
     } catch (cause: unknown) {
       if (cause instanceof ExecutionReadRefusedError) {
         // The run started; only following it is refused. Not a failure.
         setUnfollowedExecId(cause.executionId)
-      } else {
-        setRunError(runErrorMessage(cause))
+      } else if (!declined) {
+        // Declining the confirm step is the person's own choice, not an error.
+        setRunError(scriptRunErrorMessage(cause))
       }
     } finally {
+      setConfirm(null)
       setRunning(false)
     }
   }
@@ -605,23 +668,37 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
               <code>{confirm.runWorkflow.workflow_version}</code>.
             </p>
             <div className="cfg-modal-count" data-testid="run-confirm-count">
-              {confirm.targetCount === null
-                ? 'The stewards that match will execute this script'
-                : `${confirm.targetCount} steward${confirm.targetCount !== 1 ? 's' : ''} will execute this script`}
+              {confirm.envelope.targets.length} steward{confirm.envelope.targets.length !== 1 ? 's' : ''} will
+              execute this script
             </div>
-            <p>This action will run against active endpoints. You may be asked to confirm with your passkey. Proceed?</p>
+            {Object.keys(confirm.envelope.parameters).length > 0 && (
+              <ul className="mono2" data-testid="run-confirm-params">
+                {Object.entries(confirm.envelope.parameters).map(([name, value]) => (
+                  <li key={name}>
+                    {name} = {value}
+                  </li>
+                ))}
+              </ul>
+            )}
+            {confirm.envelope.controllerParameters.length > 0 && (
+              <p data-testid="run-confirm-controller-params">
+                Filled by the controller for each device (the value is not signed):{' '}
+                <code>{confirm.envelope.controllerParameters.join(', ')}</code>
+              </p>
+            )}
+            <p>This action will run against active endpoints. You will be asked to sign it with your passkey. Proceed?</p>
             <div className="cfg-modal-actions">
               <button
                 type="button"
                 className="cfg-btn-secondary"
-                onClick={() => setConfirm(null)}
+                onClick={() => confirm.decide(false)}
               >
                 Cancel
               </button>
               <button
                 type="button"
                 className="cfg-btn-danger"
-                onClick={handleConfirmRun}
+                onClick={() => confirm.decide(true)}
                 data-testid="run-confirm-btn"
               >
                 Confirm run

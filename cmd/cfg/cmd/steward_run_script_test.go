@@ -3,6 +3,7 @@
 package cmd
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -19,10 +20,11 @@ import (
 	"github.com/stretchr/testify/require"
 
 	wfpkg "github.com/cfgis/cfgms/features/workflow"
+	"github.com/cfgis/cfgms/pkg/operatorpayload"
 )
 
 // runWorkflowController answers the routes `cfg steward run-script` uses with the
-// controller's shapes: the run-workflow state (envelope), the fleet resolve, the
+// controller's shapes: the run-workflow state (envelope), the library-run envelope, the fleet resolve, the
 // workflow execute (202, bare JSON), the execution read (bare JSON, variables.run_id
 // set by the run step) and the run read. POST /api/v1/runs/script is never served:
 // a request to it fails the test.
@@ -47,12 +49,16 @@ type runWorkflowController struct {
 	// steward listing (steward:list), the execution read (workflow:read) and the run read
 	// answer 403; the run-workflow read and the execute are served.
 	executeOnly bool
+	// envelopeMutate edits the library-run envelope before it is sent (nil: honest).
+	envelopeMutate func(env *passkeySignedEnvelope)
 	// runStatuses are the statuses GET /api/v1/runs/{id} answers, in order; the last repeats.
 	runStatuses []string
 
 	requests     []string // "METHOD path?query"
 	executeQuery string
 	gotExecute   map[string]any
+	gotEnvelope  map[string]any
+	envelope     passkeySignedEnvelope
 	runReads     int
 }
 
@@ -101,6 +107,8 @@ func (c *runWorkflowController) serve(w http.ResponseWriter, r *http.Request) {
 			"workflow_version": version, "content_hash": "hash-1"})
 	case r.Method == http.MethodPost && path == "/api/v1/fleet/resolve":
 		writeRunAPIResponse(w, c.matches)
+	case r.Method == http.MethodPost && path == libraryRunEnvelopePath:
+		c.serveEnvelope(w, r)
 	case r.Method == http.MethodPost && path == "/api/v1/workflows/"+wfID+"/execute":
 		raw, _ := io.ReadAll(r.Body)
 		c.executeQuery = r.URL.RawQuery
@@ -133,6 +141,38 @@ func (c *runWorkflowController) serve(w http.ResponseWriter, r *http.Request) {
 	default:
 		w.WriteHeader(http.StatusNotFound)
 	}
+}
+
+// serveEnvelope builds the library-run envelope as the controller does: the canonical
+// library run of the named script and values under the reserved shell, targeting the
+// matched stewards.
+func (c *runWorkflowController) serveEnvelope(w http.ResponseWriter, r *http.Request) {
+	raw := readAll(c.t, r)
+	var req librarySignRequest
+	require.NoError(c.t, json.Unmarshal(raw, &req))
+	c.gotEnvelope = map[string]any{}
+	require.NoError(c.t, json.Unmarshal(raw, &c.gotEnvelope))
+	targets := make([]string, 0, len(c.matches))
+	for _, m := range c.matches {
+		targets = append(targets, m["id"].(string))
+	}
+	c.envelope = libraryRunTestEnvelope(c.t, req.LibraryRun, targets)
+	env := c.envelope
+	if c.envelopeMutate != nil {
+		c.envelopeMutate(&env)
+	}
+	writeRunAPIResponse(w, map[string]any{"envelope": env})
+}
+
+// libraryRunTestEnvelope is an honest envelope of run for targets.
+func libraryRunTestEnvelope(t *testing.T, run libraryRunName, targets []string) passkeySignedEnvelope {
+	t.Helper()
+	content, err := operatorpayload.LibraryRunContent(operatorpayload.LibraryRun{
+		ScriptID: run.ScriptID, ScriptSHA256: strings.Repeat("a", 64), Shell: "bash", Parameters: run.Parameters,
+	})
+	require.NoError(t, err)
+	return passkeySignedEnvelope{Content: content, Shell: operatorpayload.LibraryRunShell, Targets: targets,
+		Nonce: "0123456789abcdef0123456789abcdef", ExpiresAt: time.Now().Add(5 * time.Minute).UTC()}
 }
 
 // ambiguous answers 409 WORKFLOW_NAME_AMBIGUOUS when the script has several holders and
@@ -191,17 +231,21 @@ func TestStewardRunScript_RunsThePublishedWorkflowAndPrintsTheRunID(t *testing.T
 	assert.Equal(t, []string{
 		"GET /api/v1/scripts/" + rwScript + "/versions/" + rwVersion + "/run-workflow",
 		"POST /api/v1/fleet/resolve",
+		"POST " + libraryRunEnvelopePath,
 		"POST /api/v1/workflows/" + wfID + "/execute",
 		"GET /api/v1/workflows/" + wfID + "/executions/" + rwExecID,
 		"GET /api/v1/workflows/" + wfID + "/executions/" + rwExecID,
 		"GET /api/v1/workflows/" + wfID + "/executions/" + rwExecID,
 	}, reqs)
 	assert.Empty(t, query)
+	assertX509RunSignature(t, c, body)
 	assert.Equal(t, map[string]any{
 		"version":      rwVersion,
 		"content_hash": "hash-1",
 		"inputs":       map[string]any{"targets": "os:linux", "param_env": "prod", "param_region": "us-east-1"},
 	}, body, "the exact version, the content hash read, the targets and each parameter as a run input")
+	assert.Equal(t, map[string]any{"selector": "os:linux", "library_run": map[string]any{"script_id": rwScript,
+		"version": rwVersion, "parameters": map[string]any{"env": "prod", "region": "us-east-1"}}}, c.gotEnvelope)
 }
 
 func TestStewardRunScript_TenantNamedOnEveryWorkflowRequest(t *testing.T) {
@@ -215,10 +259,12 @@ func TestStewardRunScript_TenantNamedOnEveryWorkflowRequest(t *testing.T) {
 	reqs, query, _ := c.snapshot()
 	assert.Equal(t, "tenant=msp+a%26x%3D1", query)
 	for _, r := range reqs {
-		if strings.Contains(r, "/run-workflow") || strings.Contains(r, "/workflows/") {
+		if strings.Contains(r, "/run-workflow") || strings.Contains(r, "/workflows/") || strings.Contains(r, "/library-run/") {
 			assert.True(t, strings.HasSuffix(r, "?tenant=msp+a%26x%3D1"), "tenant query on %s", r)
 		}
 	}
+	assert.Contains(t, reqs, "POST "+libraryRunEnvelopePath+"?tenant=msp+a%26x%3D1")
+	assert.Equal(t, "os:linux", c.gotEnvelope["selector"], "the execute's targets input, in the tenant the query names")
 }
 
 func TestStewardRunScript_UnpublishedSaysWhatToDoAndRunsNothing(t *testing.T) {
@@ -442,9 +488,14 @@ func TestStewardRunScript_ExecuteAnswersPresenceChallenge(t *testing.T) {
 	g := guardPresenceRoute(t, pc, path, "workflow:execute", http.StatusAccepted,
 		map[string]any{"execution_id": rwExecID, "workflow_name": wfID, "status": "running"})
 	guarded := pc.f.srv.Config.Handler
+	var sent []byte // the execute body as it arrived
 	pc.f.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.EscapedPath()
-		if p != path && (strings.HasPrefix(p, "/api/v1/scripts/") || strings.HasPrefix(p, "/api/v1/workflows/") ||
+		if p == path {
+			sent = readAll(t, r)
+			r.Body = io.NopCloser(bytes.NewReader(sent))
+		}
+		if p != path && (p == libraryRunEnvelopePath || strings.HasPrefix(p, "/api/v1/scripts/") || strings.HasPrefix(p, "/api/v1/workflows/") ||
 			strings.HasPrefix(p, "/api/v1/fleet/") || strings.HasPrefix(p, "/api/v1/runs/")) {
 			c.serve(w, r)
 			return
@@ -454,6 +505,7 @@ func TestStewardRunScript_ExecuteAnswersPresenceChallenge(t *testing.T) {
 	origPoll := runIDPollInterval
 	t.Cleanup(func() { runIDPollInterval = origPoll })
 	runIDPollInterval = time.Millisecond
+	storeTestSigningCredential(t, authenticatorSigningKeyPrefix+"agent-1")
 
 	var out string
 	var err error
@@ -464,10 +516,11 @@ func TestStewardRunScript_ExecuteAnswersPresenceChallenge(t *testing.T) {
 	require.NoError(t, err, out)
 	assert.Equal(t, rwRunID+"\n", stdout)
 
-	body, mErr := json.Marshal(map[string]any{"version": rwVersion, "content_hash": "hash-1",
-		"inputs": map[string]string{"targets": "os:linux", "param_env": "prod"}})
-	require.NoError(t, mErr)
-	g.assertAnswered(t, pc, "workflow:execute", path, body)
+	// The presence challenge is bound to the exact request, its run signature included.
+	var body map[string]any
+	require.NoError(t, json.Unmarshal(sent, &body))
+	assert.Contains(t, body, "run_signature")
+	g.assertAnswered(t, pc, "workflow:execute", path, sent)
 }
 
 // A script held by two libraries is refused with the holders and the --origin hint, and
@@ -500,6 +553,7 @@ func TestStewardRunScript_OriginSentOnReadAndExecute(t *testing.T) {
 	reqs, query, _ := c.snapshot()
 	assert.Equal(t, "origin=msp-a&tenant=acme-corp", query)
 	assert.Equal(t, "GET /api/v1/scripts/"+rwScript+"/versions/"+rwVersion+"/run-workflow?origin=msp-a&tenant=acme-corp", reqs[0])
+	assert.Contains(t, reqs, "POST "+libraryRunEnvelopePath+"?origin=msp-a&tenant=acme-corp")
 }
 
 // A refusal of the execute that names holders (the library set changed after the read)

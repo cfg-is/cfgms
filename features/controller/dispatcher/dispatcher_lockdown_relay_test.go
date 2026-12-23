@@ -31,7 +31,7 @@ func (h *lockdownHarness) startLibraryRun(t *testing.T, device string) string {
 		TenantID: "tenant-a", CreatedBy: "alice", ScriptRef: "lib-script", Shell: script.ShellBash,
 		Pin:               h.libraryPin(t, "tenant-a", "lib-script"),
 		Workflow:          &run.WorkflowOrigin{ExecutionID: "wf-exec-1", Name: "script-run-lib-script"},
-		OperatorPrincipal: "alice",
+		OperatorPrincipal: "alice", PersonRun: signedRun(device),
 	})
 	require.NoError(t, err)
 	return h.onlyJob(t, runID).ExecutionID
@@ -41,6 +41,7 @@ func (h *lockdownHarness) startLibraryRun(t *testing.T, device string) string {
 // grant and names its scope.
 func TestDispatcher_Lockdown_UnlockedLibraryRunGetsGrantAndScope(t *testing.T) {
 	h := newLockdownHarness(t, true)
+	h.connectDeclared(t, "dev-open", controlplaneTypes.FeaturePersonRunVerified)
 	execID := h.startLibraryRun(t, "dev-open")
 
 	h.d.dispatchForDevice(context.Background(), "dev-open")

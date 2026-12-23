@@ -185,26 +185,33 @@ matches, and print the run ID.
 
 The run goes through the one-step workflow the controller derives from the script
 version (script-run-<script id>, numbered as the script version): cfg reads its state,
-executes it at that exact version with --target and each --param as run inputs
-(a presence check), and waits, at most a minute, for the execution to name the
-run it started. Read the run with 'cfg steward run-status', 'run-result' and
+signs the run, executes it at that exact version with --target and each --param as run
+inputs, and waits, at most a minute, for the execution to name the run it started. Read the run with 'cfg steward run-status', 'run-result' and
 'run-cancel' as any other run.
 
 A script version runs now only when a person published it or approved it with a
 tap. When it has not been, nothing is run and cfg says so: a person with
 script:publish publishes the version (web script library) or approves it (script
-approvals), then runs it. Running is one act with one tap; nothing is saved or
-published at run time.
+approvals), then runs it. Running is one act; nothing is saved or published at run
+time.
+
+Every run is signed by you over the exact run: the script, its parameters and the
+stewards --target matched. The signature is made with your operator signing
+credential ('cfg credential request-signing-cert'; --signing-credential picks one),
+with no browser tap. With --passkey it is made by a passkey from the software
+authenticator --authenticator names instead. cfg checks the envelope the
+controller built before signing it, and prints any script default it also covers.
 
 --target selects stewards inside the run tenant: your own, or the one --tenant
 names. It never names a tenant itself. A --param value is used as given; a
 parameter you do not give is filled per device from its DNA binding, then its
 dna_path, then its default.
 
-Permissions: workflow:execute in the run tenant is the only permission the run
-itself needs. With only that, the matched stewards cannot be listed for the
-confirm (steward:list): pass --yes to run without the preview, or cfg refuses
-before anything runs. Reading the run's execution for its run ID needs
+Permissions: workflow:execute and operator-payload:sign in the run tenant are all
+the run itself needs; steward:list is for the preview. Without steward:list the
+matched stewards cannot be listed for the confirm: pass --yes to run without the
+preview, or cfg refuses before anything runs. cfg then signs for the devices the
+controller resolved and prints how many. Reading the run's execution for its run ID needs
 workflow:read; without it cfg prints the execution ID and says the run started
 (exit 0; --json gives an empty run_id), and --wait returns an error that says the
 run started and that following it needs workflow:read.
@@ -223,6 +230,9 @@ after the status lines are printed.
 Examples:
   # Exact hostname target (bare token, no quotes needed)
   cfg steward run-script --target web-01 --script my-script --version 1.2.0
+
+  # Sign with a passkey from a software authenticator
+  cfg steward run-script --target web-01 --script my-script --version 1.2.0 --passkey --authenticator agent-1
 
   # Hostname glob — all hosts starting with 'web-' (must quote)
   cfg steward run-script --target 'web-*' --script my-script --version 1.2.0 --yes
@@ -1839,6 +1849,9 @@ func runRunScript(_ *cobra.Command, _ []string) error {
 	if err != nil {
 		return err
 	}
+	if err := checkPasskeyFlags(stewardRunPasskey); err != nil {
+		return err
+	}
 
 	client, err := getStewardClient()
 	if err != nil {
@@ -1859,7 +1872,18 @@ func runRunScript(_ *cobra.Command, _ []string) error {
 	}
 
 	ctx := context.Background()
-	execID, err := startScriptRunWorkflow(ctx, client, st, stewardRunTenant, stewardRunOrigin, stewardRunTarget, params)
+	var targetIDs []string // nil when the stewards could not be listed (steward:list)
+	for _, m := range matches {
+		targetIDs = append(targetIDs, m.ID)
+	}
+	signature, err := signLibraryRun(ctx, client, librarySignRequest{
+		Selector:   stewardRunTarget, // the targets input of the execute; ?tenant= names the run tenant
+		LibraryRun: libraryRunName{ScriptID: stewardRunScript, Version: stewardRunVersion, Parameters: params},
+	}, runScriptQuery(stewardRunTenant, stewardRunOrigin), targetIDs, stewardRunPasskey)
+	if err != nil {
+		return err
+	}
+	execID, err := startScriptRunWorkflow(ctx, client, st, stewardRunTenant, stewardRunOrigin, stewardRunTarget, params, signature)
 	if err != nil {
 		return err
 	}
@@ -2653,15 +2677,20 @@ func buildAndSignEnvelope(content []byte, shell string, targets []string) (*comm
 		Nonce:     nonce,
 		ExpiresAt: time.Now().Add(operatorEnvelopeExpiry).UTC(),
 	}
-	canonicalBytes, err := operatorpayload.CanonicalBytes(envelope)
-	if err != nil {
-		return nil, operatorpayload.Envelope{}, fmt.Errorf("build operator envelope: %w", err)
-	}
-	sig, err := signCommandContent(canonicalBytes)
+	sig, err := signEnvelope(envelope)
 	if err != nil {
 		return nil, operatorpayload.Envelope{}, err
 	}
 	return sig, envelope, nil
+}
+
+// signEnvelope signs the canonical bytes of envelope with the payload-signing credential.
+func signEnvelope(envelope operatorpayload.Envelope) (*commandSignature, error) {
+	canonicalBytes, err := operatorpayload.CanonicalBytes(envelope)
+	if err != nil {
+		return nil, fmt.Errorf("build operator envelope: %w", err)
+	}
+	return signCommandContent(canonicalBytes)
 }
 
 // parsePrivKeyFromPEM decodes a PEM block and parses a private key in any of

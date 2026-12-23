@@ -977,8 +977,8 @@ func TestLocalCapabilitiesDerivedFromBuild(t *testing.T) {
 	assert.Equal(t, "steward-1", caps.StewardID)
 	assert.Equal(t, types.SupportedSigningPayloadVersions(), caps.SigningPayloadVersions)
 	assert.Contains(t, caps.SigningPayloadVersions, types.SigningPayloadV2)
-	assert.Equal(t, []string{types.FeatureLockedLibraryRun}, caps.Features,
-		"this build runs a person-signed library run while locked")
+	assert.Equal(t, []string{types.FeatureLockedLibraryRun, types.FeaturePersonRunVerified}, caps.Features,
+		"this build runs a person-signed library run while locked and verifies one while unlocked")
 	assert.Equal(t, caps.Features, types.NormalizeDeclaredFeatures(caps.Features),
 		"the declared names survive the receiver's normalisation")
 

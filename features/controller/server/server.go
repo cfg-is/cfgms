@@ -2728,6 +2728,7 @@ func (w *apiWiring) wireWorkflow() error {
 		FireAuthorizer:    s.httpServer,
 		FireAuditor:       s.httpServer,
 		ParamBindings:     s.httpServer.ScriptParamBindings,
+		OperatorManifests: s.httpServer.BuildWebAuthnManifestForSteward,
 
 		ContentPermissions: s.httpServer.WorkflowStepPermissions,
 		ResumeGuard:        s.httpServer.ResumeRunGuard,
@@ -3277,6 +3278,10 @@ type workflowScriptDeps struct {
 	// (api.Server.ScriptParamBindings). When nil
 	// a script step resolves parameters with no admin bindings.
 	ParamBindings func(ctx context.Context, tenantID, scriptID string) (map[string]string, error)
+	// OperatorManifests builds the signed WebAuthn roster manifest a steward verifies
+	// a person's WebAuthn run signature against (api.Server.BuildWebAuthnManifestForSteward).
+	// When nil a WebAuthn run signature is not recorded and a locked target gets nothing.
+	OperatorManifests func(ctx context.Context, stewardID string) (string, error)
 	// ContentPermissions reads the permission list a person set on a workflow version
 	// (api.Server.WorkflowStepPermissions). The engine resolves it at each start and
 	// resume and runs a step only when its permission is on the list. When nil every
@@ -3305,6 +3310,7 @@ func newWorkflowScriptExecutor(deps workflowScriptDeps) *workflownodes.ScriptSte
 		executor.SetApprover(deps.ScriptApprover)
 	}
 	executor.SetParamBindingLookup(deps.ParamBindings)
+	executor.SetOperatorManifestLookup(deps.OperatorManifests)
 	executor.SetRunManager(deps.Runs)
 	return executor
 }
