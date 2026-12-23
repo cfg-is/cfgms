@@ -175,7 +175,8 @@ It still refuses a publication whose signer is disabled or lacks `workflow:publi
 ### Workflow publications that bind called workflows
 
 A publication made on an upgraded node signs the version and content hash of every
-workflow the published version calls (`workflow_bindings`). A node of the previous
+workflow the published version calls (`workflow_bindings`; for a called version that
+calls workflows, also the hash of its own workflow bindings, `bindings_hash`). A node of the previous
 revision rebuilds the signed envelope without those bindings, so such a publication does
 not verify on it, and a run it starts for that version is refused. A calling version
 published through a node of the previous revision carries no bindings, and the upgraded

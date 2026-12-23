@@ -10,7 +10,8 @@
  * stored. A dismissed passkey prompt sends nothing and shows no error.
  *
  * The publication signs the version and content hash of each workflow the version
- * calls. Before the passkey prompt, a confirmation lists those called workflow
+ * calls, and for a called version that calls workflows the hash of its own workflow
+ * bindings. Before the passkey prompt, a confirmation lists those called workflow
  * versions ("This also approves"); the prompt opens only when the publisher continues.
  * Once published, the text next to the chip lists the called versions the publication signed.
  *
