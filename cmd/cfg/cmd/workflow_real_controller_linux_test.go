@@ -18,35 +18,33 @@ package cmd
 //     tenant crossing into msp-a and none into msp-b;
 //   - msp-admin: an agent account in msp-a signed in with a software authenticator
 //     (cfg --authenticator), holding the workflow permissions including share and publish;
-//   - client-user: an agent account in client-1 that may list, read and run workflows.
+//   - client-user: an agent account in client-1 that may list, read, write and run
+//     workflows (write, so that a refusal to change msp-a's workflow is one of scope).
+// Both tenant accounts give their own presence taps with their software authenticators;
+// the operator's browser approves nothing for them.
 //
 // Driven through cfg:
 //   - as the root operator: run (a file, in the root tenant, and two refused files),
 //     execute --tenant (text and --output json, and a tenant with no crossing), and
 //     fanout (refused for a root caller);
-//   - as msp-admin: publish, unshare (text, --output json, and a workflow not shared) and
-//     fanout-status (a real fan-out, --output json, and an unknown id);
-//   - as client-user: list (text and --output json) of a workflow msp-a shares.
+//   - as msp-admin: publish, share, unshare (text, --output json, and a workflow not
+//     shared), fanout (its two clients, and refused when a sibling MSP's tenant is named)
+//     and fanout-status (--output json and an unknown id);
+//   - as client-user: list (text and --output json) and execute of a workflow msp-a
+//     shares, and a refused run of it outside client-1.
 //
-// Seeded outside cfg, because a tenant account cannot give a presence tap (it cannot hold
-// webauthn:assert-presence; docs/security/architecture.md, "Who can give a tap"), so cfg
-// share, cfg fanout and cfg execute fail at the tap for msp-admin and client-user:
-//   - the share: PUT /api/v1/workflows/{id}/share?tenant=msp-a by the root operator inside
-//     its crossing (cfg workflow share names no tenant, and the root tenant cannot share);
-//   - the fan-out: POST /api/v1/workflows/{id}/fanout with an msp-a API key, which takes no
-//     tap (cfg has no API-key credential);
-//   - the tenant tree, through the controller's tenant manager, and the workflows the
-//     subtests act on, through its workflow store (seedWorkflow says why).
+// Seeded outside cfg: the tenant tree, through the controller's tenant manager, and the
+// workflows the subtests act on, through its workflow store (seedWorkflow says why).
+// client-user's attempt to update the shared workflow in msp-a is sent over REST on cfg's
+// own API client, because no cfg verb updates a stored workflow.
 //
 // Each subtest uses workflows of its own name, so it runs alone as it runs with the others.
 // Every run a subtest starts is waited for until it reaches a terminal status. Linux
 // only, for the reason the journey is.
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -59,7 +57,6 @@ import (
 
 	"github.com/cfgis/cfgms/features/tenant"
 	"github.com/cfgis/cfgms/features/workflow"
-	certbundle "github.com/cfgis/cfgms/pkg/cert/bundle"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
@@ -76,12 +73,12 @@ const (
 )
 
 // wfRealAdminPermissions are the MSP administrator's: write, run, publish and share. Write,
-// run and share take a tap the account cannot give; publish and unshare take none.
+// run and share take a tap; publish and unshare take none.
 var wfRealAdminPermissions = []string{"workflow:list", "workflow:read", "workflow:write", "workflow:execute",
 	"workflow:cancel", "workflow:share", workflow.PublishPermission}
 
-// wfRealClientPermissions are the client user's: read and run, no write and no share.
-var wfRealClientPermissions = []string{"workflow:list", "workflow:read", "workflow:execute"}
+// wfRealClientPermissions are the client user's: read, write and run, no share.
+var wfRealClientPermissions = []string{"workflow:list", "workflow:read", "workflow:write", "workflow:execute"}
 
 // startWorkflowRealController starts the journey controller with the tenant tree and the
 // two enrolled people.
@@ -184,6 +181,51 @@ func tenantQuery(tenantID string) string {
 	return "?tenant=" + tenantID
 }
 
+// publishAndShare publishes version wfRealVersion of msp-a's workflow name and shares it,
+// both through cfg as msp-admin, and returns the content hash cfg printed at publication
+// and what the share run printed. The share's tap is msp-admin's own.
+func (c *journeyController) publishAndShare(t *testing.T, name string) (hash string, shared captured) {
+	t.Helper()
+	ran, err := c.runWorkflowAs(t, wfRealAdmin, "publish", name, wfRealVersion)
+	require.NoError(t, err, ran.all())
+	assert.Contains(t, ran.stdout, "Workflow published")
+	hash = printedField(t, ran.stdout, "Content hash")
+	published, err := c.storedWorkflow(t, journeyTenant, name, wfRealVersion)
+	require.NoError(t, err)
+	require.NotNil(t, published.Publication, "the version carries the publication cfg made")
+	shared, err = c.runWorkflowAs(t, wfRealAdmin, "share", name, "--version", wfRealVersion)
+	require.NoError(t, err, shared.all())
+	return hash, shared
+}
+
+// tappedItself asserts that name's software credential has more audited presence successes
+// than before, and that the operator's browser approved nothing since browserTaps.
+func (c *journeyController) tappedItself(t *testing.T, name string, before, browserTaps int) {
+	t.Helper()
+	assert.Greater(t, c.presenceSuccesses(t, name), before, "%s gave the tap with its own authenticator", name)
+	assert.Len(t, c.tapped(), browserTaps, "the operator's browser approved nothing")
+}
+
+// presenceSuccesses counts the audited presence successes of name's software credential.
+func (c *journeyController) presenceSuccesses(t *testing.T, name string) int {
+	t.Helper()
+	store, err := newCredentialStore()
+	require.NoError(t, err)
+	rec, err := loadAuthenticatorRecord(context.Background(), store, name)
+	require.NoError(t, err)
+	return len(c.credentialAudit(t, "web.presence.success", rec.CredentialID))
+}
+
+// authenticatorClient returns the API client cfg builds for name's authenticator.
+func (c *journeyController) authenticatorClient(t *testing.T, name string) *APIClient {
+	t.Helper()
+	defer hostAuthenticatorGlobals(t)()
+	authenticatorSelection = name
+	client, err := getWorkflowClient()
+	require.NoError(t, err)
+	return client
+}
+
 // seedWorkflow stores the delay workflow name in tenantID's workflow store, built by
 // workflow.SavedVersion exactly as POST /api/v1/workflows builds it. Saving it over REST
 // would take the root operator's tap, and the controller lodges at most 20 presence
@@ -220,7 +262,14 @@ func (c *journeyController) waitRunFinished(t *testing.T, tenantID, name, execID
 	t.Helper()
 	client, err := newClientFromBundle(c.bundlePath, c.base, false, "")
 	require.NoError(t, err)
-	path := "/api/v1/workflows/" + name + "/executions/" + execID + tenantQuery(tenantID)
+	return waitExecution(t, client, name, execID, tenantQuery(tenantID))
+}
+
+// waitExecution waits until the controller's execution route, read through client with
+// query, reports the run execID of name in a terminal status.
+func waitExecution(t *testing.T, client *APIClient, name, execID, query string) workflow.ExecutionStatus {
+	t.Helper()
+	path := workflowsPath + "/" + name + "/executions/" + execID + query
 	return waitTerminal(t, "run "+execID, func() (workflow.ExecutionStatus, bool) {
 		res, err := workflowClientRequest(context.Background(), client, http.MethodGet, path, nil)
 		if err != nil || res.status != http.StatusOK {
@@ -230,77 +279,6 @@ func (c *journeyController) waitRunFinished(t *testing.T, tenantID, name, execID
 			Status workflow.ExecutionStatus `json:"status"`
 		}
 		return ex.Status, json.Unmarshal(res.body, &ex) == nil
-	})
-}
-
-// apiKeyCaller sends requests with an API key of one tenant, minted by the root operator:
-// an API key is the one caller the controller lets start a fan-out without a tap. It
-// uses the transport of cfg's own API client, built with the controller CA from the
-// operator's bundle and no credential of its own; the key goes in X-API-Key.
-type apiKeyCaller struct {
-	client *APIClient
-	base   string
-	key    string
-}
-
-func (c *journeyController) newAPIKeyCaller(t *testing.T, tenantID, keyName string) *apiKeyCaller {
-	t.Helper()
-	raw := c.adminCall(http.MethodPost, "/api/v1/api-keys", map[string]any{
-		"name": keyName, "tenant_id": tenantID, "permissions": []string{"workflow:read", "workflow:execute"},
-	}, http.StatusCreated)
-	var created struct {
-		Data struct {
-			Key string `json:"key"`
-		} `json:"data"`
-	}
-	require.NoError(t, json.Unmarshal(raw, &created), string(raw))
-	require.NotEmpty(t, created.Data.Key, string(raw))
-	b, err := certbundle.Read(c.bundlePath)
-	require.NoError(t, err)
-	client, err := NewAPIClient(&APIClientConfig{BaseURL: c.base, CACertPEM: []byte(b.CAPEM)})
-	require.NoError(t, err)
-	return &apiKeyCaller{client: client, base: c.base, key: created.Data.Key}
-}
-
-// do sends one request and reads the whole answer.
-func (k *apiKeyCaller) do(method, path string, body []byte) (*workflowResult, error) {
-	req, err := http.NewRequest(method, k.base+path, bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-API-Key", k.key)
-	resp, err := k.client.httpClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	out, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
-	}
-	return &workflowResult{status: resp.StatusCode, body: out}, nil
-}
-
-// waitFanoutTarget waits, through the controller's fan-out route, until the run of the
-// fan-out id in tenantID reaches a terminal status.
-func (k *apiKeyCaller) waitFanoutTarget(t *testing.T, id, tenantID string) workflow.ExecutionStatus {
-	t.Helper()
-	return waitTerminal(t, "the run of "+id+" in "+tenantID, func() (workflow.ExecutionStatus, bool) {
-		res, err := k.do(http.MethodGet, "/api/v1/workflows/fanouts/"+id, nil)
-		if err != nil || res.status != http.StatusOK {
-			return "", false
-		}
-		var rec workflowFanoutRecord
-		if json.Unmarshal(res.body, &rec) != nil {
-			return "", false
-		}
-		for _, target := range rec.Targets {
-			if target.TenantID == tenantID && target.Execution != nil {
-				return workflow.ExecutionStatus(target.Execution.Status), true
-			}
-		}
-		return "", false
 	})
 }
 
@@ -400,25 +378,21 @@ func TestWorkflowVerbs_AgainstRealController(t *testing.T) {
 		}
 	})
 
-	t.Run("a version shared by msp-a is listed for its client and unshare withdraws it", func(t *testing.T) {
+	t.Run("msp-admin shares through cfg, its client lists it and unshare withdraws it", func(t *testing.T) {
 		const name = "share-check"
 		c.seedWorkflow(t, journeyTenant, name)
-		ran, err := c.runWorkflowAs(t, wfRealAdmin, "publish", name, wfRealVersion)
-		require.NoError(t, err, ran.all())
-		assert.Contains(t, ran.stdout, "Workflow published")
-		hash := printedField(t, ran.stdout, "Content hash")
-		published, err := c.storedWorkflow(t, journeyTenant, name, wfRealVersion)
-		require.NoError(t, err)
-		require.NotNil(t, published.Publication, "the version carries the publication cfg made")
-
-		// The share is made over REST by the root operator inside its crossing: msp-admin
-		// cannot give the share's tap, and cfg workflow share names no tenant.
-		c.adminCall(http.MethodPut, "/api/v1/workflows/"+name+"/share"+tenantQuery(journeyTenant),
-			map[string]string{"version": wfRealVersion}, http.StatusOK)
+		tapsBefore, presenceBefore := len(c.tapped()), c.presenceSuccesses(t, wfRealAdmin)
+		hash, ran := c.publishAndShare(t, name)
+		assert.Contains(t, ran.stdout, name)
+		assert.Contains(t, ran.stdout, wfRealVersion)
+		c.tappedItself(t, wfRealAdmin, presenceBefore, tapsBefore)
 		got, err := shares.Get(ctx, journeyTenant, name)
-		require.NoError(t, err)
+		require.NoError(t, err, "the controller stored the share")
 		assert.Equal(t, wfRealVersion, got.Version)
 		assert.Equal(t, hash, got.ContentHash, "the share pins the content cfg published")
+		assert.Len(t, c.auditEntries(t, "workflow.share", func(en *business.AuditEntry) bool {
+			return en.TenantID == journeyTenant && en.ResourceID == name && en.Result == business.AuditResultSuccess
+		}), 1, "the share is audited under msp-a")
 
 		ran, err = c.runWorkflowAs(t, wfRealClientUser, "list")
 		require.NoError(t, err, ran.all())
@@ -471,27 +445,103 @@ func TestWorkflowVerbs_AgainstRealController(t *testing.T) {
 		assert.Equal(t, `unshare workflow: controller returned status 404: workflow "`+name+`" is not shared`, err.Error())
 	})
 
-	t.Run("fanout-status shows each target of a real fan-out", func(t *testing.T) {
+	t.Run("client-user runs the shared version in its tenant and can neither change msp-a's nor run it elsewhere", func(t *testing.T) {
+		const name, newer = "shared-run-check", "2.0.0"
+		c.seedWorkflow(t, journeyTenant, name)
+		hash, _ := c.publishAndShare(t, name)
+		// A newer, unshared version in msp-a: the client must still run the pinned one.
+		next, err := workflow.SavedVersion(workflow.Workflow{Name: name, Version: newer, Steps: []workflow.Step{
+			{Name: "pause", Type: workflow.StepTypeDelay, Delay: &workflow.DelayConfig{Duration: 10 * time.Millisecond}},
+		}}, false)
+		require.NoError(t, err)
+		require.NoError(t, workflow.NewWorkflowStore(c.ctrl.GetConfigStore(), journeyTenant).StoreWorkflow(ctx, next))
+
+		tapsBefore, presenceBefore := len(c.tapped()), c.presenceSuccesses(t, wfRealClientUser)
+		ran, err := c.runWorkflowAs(t, wfRealClientUser, "execute", name)
+		require.NoError(t, err, ran.all())
+		assert.Contains(t, ran.stdout, "Workflow execution started")
+		execID := printedField(t, ran.stdout, "Execution ID")
+		assert.Equal(t, wfRealClient1, printedField(t, ran.stdout, "Tenant"))
+		assert.Equal(t, wfRealVersion, printedField(t, ran.stdout, "Version"), "the shared version, not the newer one")
+		assert.Regexp(t, `(?m)^\s*Owner tenant:\s+msp-a$`, ran.stdout)
+		assert.Regexp(t, `(?m)^\s*Shared:\s+yes`, ran.stdout)
+		c.tappedItself(t, wfRealClientUser, presenceBefore, tapsBefore)
+		assert.True(t, c.ranExecution(t, wfRealClient1, name, execID), "the run was recorded in client-1")
+		// The client reads its own run; the root operator cannot read a run through a share.
+		client := c.authenticatorClient(t, wfRealClientUser)
+		assert.Equal(t, workflow.StatusCompleted, waitExecution(t, client, name, execID, ""))
+
+		// It cannot change msp-a's workflow, though it holds workflow:write: the write
+		// routes ignore ?tenant= for a tenant-scoped caller and act in its own tenant, so
+		// an update naming msp-a lands in client-1 as the client's own workflow.
+		before, err := c.storedWorkflow(t, journeyTenant, name, wfRealVersion)
+		require.NoError(t, err)
+		body, err := json.Marshal(workflow.Workflow{Name: name, Version: "3.0.0", Steps: next.Steps})
+		require.NoError(t, err)
+		res, err := workflowClientRequest(ctx, client, http.MethodPut, workflowsPath+"/"+name+tenantQuery(journeyTenant), body)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, res.status, string(res.body))
+		_, err = c.storedWorkflow(t, wfRealClient1, name, "3.0.0")
+		assert.NoError(t, err, "the write stayed in the client's own tenant")
+		_, err = c.storedWorkflow(t, journeyTenant, name, "3.0.0")
+		assert.Error(t, err, "msp-a stored no version of the client's")
+		after, err := c.storedWorkflow(t, journeyTenant, name, wfRealVersion)
+		require.NoError(t, err)
+		assert.Equal(t, before, after, "the shared version is unchanged")
+		share, err := shares.Get(ctx, journeyTenant, name)
+		require.NoError(t, err)
+		assert.Equal(t, hash, share.ContentHash, "the share is unchanged")
+
+		// Running it in its parent or a sibling client is refused and nothing runs.
+		for _, outside := range []string{journeyTenant, wfRealClient2} {
+			ran, err = c.runWorkflowAs(t, wfRealClientUser, "execute", name, "--tenant", outside)
+			require.Error(t, err, ran.all())
+			assert.Equal(t, "run workflow: tenant not found: it does not exist or is not inside your tenant subtree", err.Error())
+			assert.Empty(t, c.runAuditRows(t, outside, name), "nothing ran in %s", outside)
+		}
+	})
+
+	t.Run("msp-admin fans out to its clients through cfg and a sibling MSP's tenant refuses it all", func(t *testing.T) {
 		const name = "fanout-check"
 		c.seedWorkflow(t, journeyTenant, name)
-		key := c.newAPIKeyCaller(t, journeyTenant, "fanout-"+name)
-		res, err := key.do(http.MethodPost, "/api/v1/workflows/"+name+"/fanout",
-			[]byte(`{"tenants":["`+wfRealClient1+`","`+wfRealClient2+`"]}`))
+
+		// A sibling MSP, or its client, among the targets: nothing starts anywhere.
+		for _, sibling := range []string{wfRealSiblingMSP, wfRealSiblingClient} {
+			ran, err := c.runWorkflowAs(t, wfRealAdmin, "fanout", name, "--tenants", wfRealClient1+","+sibling)
+			require.Error(t, err, ran.all())
+			assert.Equal(t, "fan out workflow: at least one named tenant is not available to you (unknown or outside your "+
+				"tenant subtree); nothing was started", err.Error())
+			for _, tn := range []string{sibling, wfRealClient1, wfRealClient2, journeyTenant} {
+				assert.Empty(t, c.runAuditRows(t, tn, name), "nothing ran in %s", tn)
+			}
+		}
+		records, err := fanouts.List(ctx, journeyTenant, 100)
 		require.NoError(t, err)
-		require.Equal(t, http.StatusAccepted, res.status, string(res.body))
-		var started workflowFanoutRecord
-		require.NoError(t, json.Unmarshal(res.body, &started))
-		stored, err := fanouts.Get(ctx, journeyTenant, started.FanoutID)
-		require.NoError(t, err, "the controller stored the fan-out record")
-		require.Len(t, stored.Targets, 2)
-		for _, target := range stored.Targets {
-			require.Equal(t, workflow.RunFanoutTargetStatus("started"), target.Status, "target %s", target.TenantID)
-			assert.Equal(t, workflow.StatusCompleted, key.waitFanoutTarget(t, started.FanoutID, target.TenantID))
+		for _, r := range records {
+			assert.NotEqual(t, name, r.WorkflowName, "a refused fan-out stores no record")
 		}
 
-		ran, err := c.runWorkflowAs(t, wfRealAdmin, "fanout-status", started.FanoutID)
+		tapsBefore, presenceBefore := len(c.tapped()), c.presenceSuccesses(t, wfRealAdmin)
+		ran, err := c.runWorkflowAs(t, wfRealAdmin, "fanout", name, "--tenants", wfRealClient1+","+wfRealClient2)
 		require.NoError(t, err, ran.all())
-		assert.Equal(t, started.FanoutID, printedField(t, ran.stdout, "Fan-out ID"))
+		c.tappedItself(t, wfRealAdmin, presenceBefore, tapsBefore)
+		assert.Contains(t, ran.stdout, "2 started, 0 refused")
+		id := printedField(t, ran.stdout, "Fan-out ID")
+		stored, err := fanouts.Get(ctx, journeyTenant, id)
+		require.NoError(t, err, "the controller stored the fan-out record")
+		require.Len(t, stored.Targets, 2)
+		admin := c.authenticatorClient(t, wfRealAdmin)
+		var targeted []string
+		for _, target := range stored.Targets {
+			targeted = append(targeted, target.TenantID)
+			require.Equal(t, workflow.RunFanoutTargetStatus("started"), target.Status, "target %s", target.TenantID)
+			assert.Equal(t, workflow.StatusCompleted, waitExecution(t, admin, name, target.ExecutionID, tenantQuery(target.TenantID)))
+		}
+		assert.ElementsMatch(t, []string{wfRealClient1, wfRealClient2}, targeted)
+
+		ran, err = c.runWorkflowAs(t, wfRealAdmin, "fanout-status", id)
+		require.NoError(t, err, ran.all())
+		assert.Equal(t, id, printedField(t, ran.stdout, "Fan-out ID"))
 		assert.Equal(t, name, printedField(t, ran.stdout, "Workflow"))
 		assert.Equal(t, wfRealVersion, printedField(t, ran.stdout, "Version"))
 		for _, target := range stored.Targets {
@@ -500,14 +550,14 @@ func TestWorkflowVerbs_AgainstRealController(t *testing.T) {
 			rows := c.runAuditRows(t, target.TenantID, name)
 			require.Len(t, rows, 1, "one run in %s", target.TenantID)
 			assert.Equal(t, target.ExecutionID, rows[0].Details["execution_id"])
-			assert.Equal(t, started.FanoutID, rows[0].Details["fanout_id"])
+			assert.Equal(t, id, rows[0].Details["fanout_id"])
 		}
 
-		ran, err = c.runWorkflowAs(t, wfRealAdmin, "fanout-status", started.FanoutID, "--output", "json")
+		ran, err = c.runWorkflowAs(t, wfRealAdmin, "fanout-status", id, "--output", "json")
 		require.NoError(t, err, ran.all())
 		var shown map[string]any
 		require.NoError(t, json.Unmarshal([]byte(ran.stdout), &shown), ran.stdout)
-		assert.Equal(t, started.FanoutID, shown["fanout_id"])
+		assert.Equal(t, id, shown["fanout_id"])
 		assert.Equal(t, journeyTenant, shown["origin_tenant"])
 
 		const unknown = "fo_0123456789abcdef0123456789abcdef"

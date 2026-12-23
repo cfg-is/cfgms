@@ -162,8 +162,44 @@ func (s *sharedRunStore) ListStaleActionJobs(pendingBefore, dispatchedBefore tim
 	return jobs, nil
 }
 
-func (s *sharedRunStore) ExpireJobIfStatus(jobID string, fromStatus JobStatus, resultCode string, at time.Time) (bool, error) {
-	return s.store.ExpireJobIfStatus(context.Background(), jobID, string(fromStatus), resultCode, at)
+func (s *sharedRunStore) ExpireJobIfStatus(jobID string, fromStatus JobStatus, resultCode, detail string, at time.Time) (bool, error) {
+	return s.store.ExpireJobIfStatus(context.Background(), jobID, string(fromStatus), resultCode, detail, at)
+}
+
+func (s *sharedRunStore) StampJobSent(jobID string, at time.Time) (bool, error) {
+	return s.store.StampJobSent(context.Background(), jobID, at)
+}
+
+func (s *sharedRunStore) ClearJobSent(jobID string, at time.Time) (bool, error) {
+	return s.store.ClearJobSent(context.Background(), jobID, at)
+}
+
+func (s *sharedRunStore) ExpireUnsentJob(jobID, detail string, at time.Time) (bool, error) {
+	return s.store.ExpireUnsentJob(context.Background(), jobID, detail, at)
+}
+
+func (s *sharedRunStore) SetJobExecution(jobID, executionID string) (bool, error) {
+	return s.store.SetJobExecution(context.Background(), jobID, executionID)
+}
+
+func (s *sharedRunStore) ListOpenScriptJobs(createdBefore time.Time) ([]*JobRecord, error) {
+	bs, err := s.store.ListOpenScriptJobs(context.Background(), createdBefore)
+	if err != nil {
+		return nil, err
+	}
+	jobs := make([]*JobRecord, 0, len(bs))
+	for _, b := range bs {
+		jobs = append(jobs, fromBusinessJob(b))
+	}
+	return jobs, nil
+}
+
+func (s *sharedRunStore) ListUnfinishedRuns(pendingBefore time.Time) ([]string, error) {
+	return s.store.ListUnfinishedRuns(context.Background(), pendingBefore)
+}
+
+func (s *sharedRunStore) FinishRun(runID string, status RunStatus) error {
+	return s.store.FinishRun(context.Background(), runID, string(status))
 }
 
 func (s *sharedRunStore) UpdateRunStatus(runID string, status RunStatus) error {
@@ -278,7 +314,8 @@ func (s *sharedQueueStore) Cancel(deviceID, executionID string) error {
 }
 
 func (s *sharedQueueStore) RequeueStale(dispatchTimeout time.Duration) (int, error) {
-	return s.store.RequeueStale(context.Background(), time.Now().Add(-dispatchTimeout))
+	now := time.Now()
+	return s.store.RequeueStale(context.Background(), now.Add(-dispatchTimeout), now)
 }
 
 func (s *sharedQueueStore) CleanupExpired() (int, error) {
@@ -291,6 +328,17 @@ func (s *sharedQueueStore) List(deviceID string) ([]*scriptmodule.QueueEntry, er
 		return nil, err
 	}
 	return s.decodeAll(bs)
+}
+
+func (s *sharedQueueStore) Get(executionID string) (*scriptmodule.QueueEntry, error) {
+	b, err := s.store.Get(context.Background(), executionID)
+	if errors.Is(err, business.ErrExecutionQueueEntryNotFound) {
+		return nil, fmt.Errorf("execution %s: %w", executionID, scriptmodule.ErrQueueEntryNotFound)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return s.decode(b)
 }
 
 func (s *sharedQueueStore) GetStats() (scriptmodule.QueueStoreStats, error) {

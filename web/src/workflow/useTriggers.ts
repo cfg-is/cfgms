@@ -5,9 +5,12 @@
  * Trigger ownership requests and wording (Issue #6490).
  *
  * Every trigger has an owner (the person who set it up) and a pinned published
- * workflow version. The controller checks both each time the trigger fires and
- * stops a trigger whose owner was disabled or deleted. A trigger created before
- * that change has neither and does not fire until a person claims it.
+ * workflow version. The controller checks both each time the trigger fires. A
+ * change to the owner's access (disabled, a permission or role removed) does not
+ * stop the trigger; a revocation of what the owner set up does, and so does the
+ * deletion of an owner who cannot be shown not to have been root-bound. A trigger
+ * created before owners were recorded has neither and does not fire until a person
+ * claims it.
  *
  *   POST /api/v1/triggers                 create (workflow_version required)  → saveTrigger(null, ...)
  *   PUT  /api/v1/triggers/{id}            update (owner only; else 409)        → saveTrigger(id, ...)
@@ -57,11 +60,13 @@ export function triggerReasonSentence(code: string): string {
     case 'TRIGGER_REVOKED':
       return 'This trigger was revoked with its owner’s access. A person must claim it to resume it; it cannot be enabled.'
     case 'owner_lost_access':
-      return 'The owner no longer has the permission to run this workflow.'
+      return 'The owner is an account of the root tenant and may not run in the tenant now: it needs an active access crossing there.'
     case 'version_not_found':
       return 'That workflow version is not stored in this tenant.'
     case 'version_not_verified':
       return 'The pinned version was changed after it was pinned, or is no longer published. Pin a published version again.'
+    case 'calls_other_workflows':
+      return 'The pinned version calls other workflows. A trigger or an automation grant runs only a version that calls none.'
     case 'start_failed':
       return 'The run could not be started.'
     case 'run_now_not_permitted':
@@ -103,7 +108,7 @@ export function triggerReasonSentence(code: string): string {
     case 'grant_unavailable':
       return 'This grant cannot be used here. It may be revoked or expired, out of reach, or you may not be allowed to bind triggers to it.'
     case 'version_not_approved':
-      return 'Under an automation grant the pinned version must be approved for automation. Approve it first, or run as the owner.'
+      return 'Under an automation grant the pinned version must be approved for automation. Get it approved for automation first, or run as the owner.'
     // Fire-time: runs across tenants and grant runs
     case 'tenant_unavailable':
       return 'The tenant is not available to the trigger any more, so it was left out.'

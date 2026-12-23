@@ -14,6 +14,8 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/cfgis/cfgms/features/workflow"
 )
 
 // triggerSetupCodes and triggerFireCodes are every refusal code of the trigger REST contract.
@@ -21,12 +23,12 @@ var (
 	triggerSetupCodes = []string{"not_a_person", "not_owner", "permission_missing", "not_pinned", "version_not_found",
 		"version_not_published", "version_not_approved", "scope_mode_invalid", "scope_tenants_empty", "scope_tenants_too_many",
 		"scope_tenant_duplicate", "scope_tenants_unexpected", "scope_root_unsupported", "scope_tenant_unavailable",
-		"grant_unavailable", "audit_failed", "inputs_invalid"}
+		"grant_unavailable", "audit_failed", "inputs_invalid", "calls_other_workflows"}
 	triggerFireCodes = []string{"trigger_not_active", "owner_unknown", "no_pinned_version", "owner_deleted", "owner_disabled",
 		"owner_lost_access", "version_not_found", "version_not_verified", "authorization_unavailable", "tenant_unavailable",
 		"over_limit", "no_target", "record_unavailable", "grant_revoked", "grant_expired", "grant_unavailable",
 		"outside_grant_reach", "version_not_approved", "event_tenant_outside_scope", "grant_run_refused", "start_failed",
-		"run_now_not_permitted"}
+		"run_now_not_permitted", "calls_other_workflows"}
 )
 
 // ownedTrigger is a trigger with every ownership field the controller can report.
@@ -689,4 +691,18 @@ func TestTriggerRefusal_VersionNotApprovedNamesTheReason(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "the version is not approved: script header does not request pre-approval")
 	assert.Contains(t, err.Error(), "# cfgms-preapproved: automation")
+}
+
+const notOptedInReason = workflow.ApprovalReasonNotOptedIn
+
+// A claim under a grant of a version that does not opt in prints what to add.
+func TestWorkflowTriggerClaim_GrantRefusalNamesTheOptIn(t *testing.T) {
+	ciReportOnFailure(t)
+	ts := newTriggerServer(t, respondTriggerJSON(t, http.StatusBadRequest, map[string]any{"success": false, "error": map[string]any{
+		"code": "version_not_approved", "message": "the pinned workflow version is not approved for automation: " + notOptedInReason}}))
+
+	_, err := runTriggerCmd(t, "workflow", "trigger", "claim", "trg-1", "--version", "1.2.0", "--grant", "grant-7", "--url", ts.URL)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "the version is not approved: "+notOptedInReason)
 }

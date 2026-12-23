@@ -127,8 +127,11 @@ The steward runs three concurrent activities:
 
 The first message a steward sends on every control-channel stream is a
 `StewardCapabilities` control message (`ControlMessage.capabilities`, field 7): the
-command type numbers and signing payload versions this build handles, plus its own
-steward ID. It is a message of its own rather than a heartbeat field because
+command type numbers and signing payload versions this build handles, the named
+features of the build (`features`, field 4) and its own steward ID. A feature names a
+behaviour that no command type or payload version shows; this build declares
+`locked_library_run_v1` ([library-script runs](#operator-tools-on-a-locked-steward)
+while locked). It is a message of its own rather than a heartbeat field because
 heartbeats go through the controller's admission queues and can be dropped, and a
 declaration must not be.
 
@@ -205,6 +208,23 @@ This is the steward's core activity. It runs on startup, on schedule, and in res
 | **Cfg change** | New cfg received from controller, or local cfg file modified |
 | **Event hook** | Module-defined monitor detects a relevant change (e.g., file modified, service stopped) |
 | **Controller command** | Controller sends `sync_config` — immediate convergence trigger, an optimization not a dependency |
+
+### No Configuration Assigned
+
+The controller answers a config pull with "no configuration" (gRPC `NotFound`) only for a known steward that has no configuration at any level: none was assigned yet, its last config document was deleted (`DELETE /api/v1/stewards/{id}/config`, which also sends the steward a `sync_config`), or a halt removed a launcher declaration that was its only configuration. The steward then stops enforcing the configuration it had and is in the state of a steward that never received one:
+
+- convergence ticks no longer apply the last configuration, and its `desired_version` is no longer converged;
+- the monitors that configuration started stop, and the module DNA of its resources is dropped;
+- no launcher declaration is in force: a placement waiting for the steward to settle does not run, and the heartbeat reports the placement state `none`;
+- `converge_interval` returns to 30 minutes, the drift modes and the required-module installer are cleared, and `allow_downgrade` returns to its `steward.cfg` value.
+
+Nothing already applied on the host is reverted. The removal of a configuration that was in force is logged at warning level; a steward that never had one logs "no configuration assigned" at info level.
+
+After such a removal, and until a configuration is applied again, each convergence tick pulls the configuration (the same pull as a `sync_config`) instead of finding nothing to apply, so a removal caused by a transient controller fault ends within one convergence interval (30 minutes). A steward that never had a configuration does not pull on its ticks; it waits for a `sync_config` or its next connection.
+
+Config applications are serialized: a sync, a removal and a convergence tick's apply never run at the same time, and a later one waits for the one in progress; one that gets its turn after the steward started stopping is skipped. The steward version and launcher steps of a sync or a tick run after its application, so a sync or a removal that arrives during a steward binary or launcher download is applied at once, and each step acts only while the configuration it belongs to is still in force. The result of a pull (a configuration or "no configuration") is discarded when a pull that started after it already had its result applied. A fetched configuration's launcher declaration (none for "no configuration") is in force from the moment the steward accepts the fetch (its signature verified, or the "no configuration" answer received), before its apply and before it waits for an application in progress; of two fetches, the later one's declaration wins. A launcher placement checks, right before it places the downloaded launcher, that its version is still the declared one (for a version older than the running launcher, still with its downgrade authorization), and no fetch is accepted between that check and the end of the placement. Once the steward accepted a halt or a removal, it therefore places no launcher of the earlier declaration, also while a download or a settle wait is in progress or the halt's own apply is still running; a placement that ended before the acceptance is a change already placed, which finishes or rolls back.
+
+Every other failed pull (an unknown steward, a cross-tenant refusal, a controller or storage fault, a transport error, a missing session or a signature failure) keeps the last configuration in force; the next pull tries again. The controller answers "no configuration" only from reads that succeeded: a config store, cluster membership or controller tag read that fails is a controller fault, not an absent configuration. A flat-file config store whose root directory is gone is such a fault; an existing but empty root (such as the mount point of a volume that is not mounted) reads as a store without configurations. A steward whose stored DNA the controller could not read gets failed pulls until that DNA can be read again or the steward syncs its DNA.
 
 ### Tiered Convergence (ADR-024 Amendment 1)
 
@@ -1647,7 +1667,7 @@ replacement does not strand a locked host.
 | DNA inventory, **host facts only** (no module DNA, no osquery source, nothing from the module cache) | Every pull: config, module bundles, bulk transfer and the initial credential |
 | Log and event emitter, so local log output leaves the host; its queue is memory-only and nothing is written to disk | Command subscription, on-connect sync, data plane session, offline-queue drain |
 | Revocation-manifest refresh for operator tools | Every inbound payload other than `TamperState`, `RepairRequest` and `Command` (dropped and counted) |
-| Operator commands, scripts and the remote shell, verified [only against the baked root](#operator-tools-on-a-locked-steward) | Library scripts |
+| Operator commands, inline scripts, library-script runs a person signed for that exact run, and the remote shell, verified [only against the baked root](#operator-tools-on-a-locked-steward) | Library scripts without a person's signature over the run (a schedule, an event or a grant run) |
 
 Module DNA, config and anything read from the module cache never leave a locked
 host. An unresolved fault that stops the link from opening (no identity, no valid
@@ -1684,18 +1704,65 @@ the only trust a locked steward uses for operator tools and the repair signature
 
 ### Operator Tools on a Locked Steward
 
-A locked steward still runs three kinds of operator-signed action, verified
-**only** against the baked root. Nothing from the data folder (the persisted CA,
-cached signing certificates) is consulted, and the locked handler has no verifier
-or fallback of its own.
+A locked steward still runs four kinds of operator-signed action, verified
+**only** against the baked root: an inline script, a library script a person signed
+for that exact run, a steward action and a remote shell. Nothing from the data
+folder (the persisted CA, cached signing certificates) is consulted, and the locked
+handler has no verifier or fallback of its own.
 
 | Command type | Locked steward |
 |--------------|----------------|
 | `execute_script` (inline, operator-signed) | Accepted |
+| `execute_script` with `script_id` set (library script) | Accepted only with a person's signature over that exact run (below) |
 | `steward_action` (operator-signed envelope) | Accepted |
 | `open_terminal` (remote shell) | Accepted unless the local config disables the remote terminal; config can only restrict, and a config that cannot be read counts as disabling it |
 | Every other type (`sync_config`, `push_signing_cert`, `push_steward_binary`, `observe_modules`, `sync_dna`, `reconnect`, `relay_response` and any unknown type) | Refused (`type_not_allowed:<type>`) |
-| Library scripts (`script_id` or `required_api_scope` set) | Refused, not dropped and run |
+| `steward_action` or `open_terminal` with `script_id` set, or any command other than a library run with a non-empty `required_api_scope` | Refused, not dropped and run |
+
+**Library-script runs.** A locked steward runs a library script only when the
+command carries a person's signature over that exact run. The signed content
+(`operatorpayload.LibraryRunContent`) holds the script id, the SHA-256 of the exact
+script bytes, the interpreter (`shell`) and the parameter values (at most 64, each a
+string). The envelope around it binds the signed target stewards, a single-use
+nonce, an expiry of at most five minutes and the execution context, and its shell
+is the reserved value `library-script-run`. The proof is an X.509 signature under
+`run_signature_algorithm`, `run_signature_value` and `run_signature_public_key`, or a
+WebAuthn assertion under the `webauthn_*` params. It is verified exactly like an
+inline script's operator envelope: only against the baked controller root, with the
+signer roster and the revocation manifest verified under that root. The steward
+rebuilds the signed content from the script, interpreter and parameters it is about
+to run, so any change to them, to the targets or to the execution context breaks the
+signature.
+
+The publisher signature a library command carries (`signature_algorithm`,
+`signature_value`, `signature_public_key`) is not what authorizes the run: it is
+allowed and never read while locked, and a valid person signature sent under those
+keys is refused. The `environment` param is never read. A library run is refused
+when it asks for an API scope (a non-empty `required_api_scope`; a locked steward
+starts no API relay), carries a param outside its allowlist, has a non-string
+`script_id`, names a reserved envelope shell (`library-script-run`, `steward-action`,
+`terminal-open`, `workflow-version`) as its interpreter, or carries no person
+signature. A schedule, an event or a grant run carries none, so it is refused. An
+inline script whose shell is `library-script-run` is refused too, so a person's
+library-run signature never authorizes an inline script.
+
+These runs need a controller that sends a person-signed run. A steward whose build
+runs them declares the `locked_library_run_v1` feature in its
+[capability declaration](#capability-declaration-issue-6310); a steward without it
+refuses every library script while locked. The controller does not send it one.
+It decides only from a settled connection: one that declared, or one the end of
+its grace period settled at the floor profile. A connection still pending is
+waited on until its start plus 7 s, a little past the 5 s grace period. A person's
+library run for a locked steward whose settled connection does not declare the
+feature (the floor profile included) ends `failed` with result code
+`locked_run_unsupported`, and any relay grant an earlier send of it left live is
+ended. The retry of an idempotent run ends `failed` without that code, because an
+earlier attempt ran. When the capabilities cannot be read (this node holds no
+connection for the steward, or the connection is still pending after the wait)
+nothing is sent, the job is not ended and the queue entry stays dispatched. The
+queue's maintenance sweep, every 5 minutes, re-queues a dispatched entry that has
+had no completion for the dispatch timeout (1 hour by default), so the run is
+tried again after about an hour.
 
 Each command passes these steps in order; the first failure refuses it:
 
@@ -1709,9 +1776,10 @@ Each command passes these steps in order; the first failure refuses it:
 5. the controller's outer signature verifies through the chain leaf (code-signing
    usage);
 6. steward ID, timestamp window, replay and size rules, then an allowlist of
-   parameters and an operator envelope (X.509 or WebAuthn proof) are required;
-7. an inline script's envelope validity does not exceed the five-minute action
-   ceiling;
+   parameters and an operator envelope (X.509 or WebAuthn proof; for a library
+   run, the X.509 proof under `run_signature_*`) are required;
+7. an inline script's or a library run's envelope validity does not exceed the
+   five-minute action ceiling;
 8. a **fresh revocation manifest** verified against that root exists, then the
    operator envelope is verified under the same root.
 
@@ -1740,7 +1808,18 @@ Reason codes a locked steward reports under component `locked_tools`:
 | `locked_tools.revocation_stale` | No fresh verified revocation manifest | A command was refused |
 
 The reason clears when a later action is accepted. Every other refusal is counted
-and logged without a reason code. The controller side of these tools is in the
+and logged without a reason code. The library-run refusals are counted under these
+keys:
+
+| Key | Refused command |
+|-----|-----------------|
+| `library_script` | A library run with no person signature (no proof, or only the publisher signature), one whose signature does not verify for this exact run (changed script, interpreter, parameters, targets or execution context; replayed nonce; expired; signer not trusted, not in the roster or revoked), more than 64 parameters, a non-string `script_id`, or a reserved envelope shell other than `library-script-run` as its interpreter; also a `script_id` or non-empty `required_api_scope` on a command that is not a library run |
+| `library_run_api_scope` | A library run with a non-empty `required_api_scope` |
+| `library_run_param` | A library run carrying a param outside its allowlist |
+| `library_run_shell` | An `execute_script` whose `shell` is `library-script-run` |
+| `envelope_ttl` | An inline script or library run whose expiry is more than five minutes ahead |
+
+The controller side of these tools is in the
 [controller operating model](controller-operating-model.md#tampered-state-epic-5621).
 
 ### Repair

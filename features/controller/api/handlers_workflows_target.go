@@ -506,11 +506,14 @@ func (h *WorkflowHandler) SetRunStartCheck(check func(ctx context.Context, start
 }
 
 // runStartRefusedError is a manual start the one start check refused; reason is its
-// refusal reason, and approvalPending tells a version_not_approved refusal whose version
-// awaits an approval apart from one that is denied.
+// refusal reason, shared says the run was of a version an ancestor shares, and
+// approvalPending tells a version_not_approved refusal whose version awaits an approval
+// apart from one that is denied, and approvalReason is that decision's reason.
 type runStartRefusedError struct {
 	reason          string
+	shared          bool
 	approvalPending bool
+	approvalReason  string
 }
 
 func (e *runStartRefusedError) Error() string { return "workflow start refused: " + e.reason }
@@ -532,9 +535,10 @@ func (h *WorkflowHandler) checkManualStart(ctx context.Context, principal *Princ
 	}
 	plan, refusal := h.runStartFn(ctx, runStart{origin: runOriginPerson, person: principal, tenant: run.scope.tenant, content: content})
 	if refusal != nil {
-		refused := &runStartRefusedError{reason: refusal.Reason}
+		refused := &runStartRefusedError{reason: refusal.Reason, shared: run.share != nil}
 		if plan != nil && refusal.Reason == trigger.FireReasonVersionNotApproved {
 			refused.approvalPending = plan.approval.State == ContentDecisionPending
+			refused.approvalReason = plan.approval.Reason
 		}
 		return refused
 	}
@@ -627,8 +631,13 @@ func (h *WorkflowHandler) refuseManualRunStart(w http.ResponseWriter, name strin
 //     in a run tenant that is unavailable or outside the grant's reach;
 //   - 409 SHARED_VERSION_NOT_VERIFIED: a shared version whose content no longer verifies
 //     (or is not the content shared);
+//   - 409 WORKFLOW_PUBLICATION_NOT_VERIFIED: a version of the caller's own library chain
+//     that carries a publication which no longer verifies;
 //   - 409 APPROVAL_PENDING or 403 CONTENT_NOT_APPROVED: a start under an automation
 //     grant of a version not approved for automation (automationApprovalRefusal);
+//   - 409 WORKFLOW_CALLS_OTHER_WORKFLOWS: a start under an automation grant (a start a
+//     script of a grant's run asks through the relay) of a version that calls other
+//     workflows; 409 WORKFLOW_NOT_SHAREABLE for a shared version that calls them;
 //   - 403 RUN_ORIGIN_ENDED: a start a script asks through the relay for a run whose
 //     trigger or automation grant was revoked, expired, removed, disabled or set up
 //     again since the run started;
@@ -643,11 +652,20 @@ func manualStartRefusal(refused *runStartRefusedError) (int, map[string]interfac
 		return http.StatusForbidden, map[string]interface{}{"error": "the run tenant is unavailable or outside the automation grant's reach",
 			"code": "OUTSIDE_GRANT_REACH"}
 	case trigger.FireReasonVersionNotVerified:
+		if !refused.shared {
+			return http.StatusConflict, map[string]interface{}{"error": "the version's publication no longer verifies; a person who may publish must publish it again",
+				"code": errCodePublicationNotVerified}
+		}
 		return http.StatusConflict, map[string]interface{}{"error": "the shared workflow version is no longer published by its owner tenant",
 			"code": errCodeSharedVersionNotVerified}
 	case trigger.FireReasonVersionNotApproved:
-		status, message, code := automationApprovalRefusal(refused.approvalPending)
+		status, message, code := automationApprovalRefusal(refused.approvalPending, refused.approvalReason)
 		return status, map[string]interface{}{"error": message, "code": code}
+	case trigger.FireReasonCallsOtherWorkflows:
+		if refused.shared {
+			return http.StatusConflict, map[string]interface{}{"error": msgWorkflowNotShareable, "code": errCodeWorkflowNotShareable}
+		}
+		return http.StatusConflict, map[string]interface{}{"error": msgCallsOtherWorkflows, "code": errCodeCallsOtherWorkflows}
 	case trigger.FireReasonGrantRevoked, trigger.FireReasonGrantExpired, trigger.FireReasonGrantUnavailable,
 		trigger.FireReasonTriggerNotActive, runReasonTriggerDeleted, runReasonTriggerReclaimed, runReasonTriggerSetUpAgain:
 		return http.StatusForbidden, map[string]interface{}{"error": "the run that asks acts under a trigger or automation grant that no longer allows it",

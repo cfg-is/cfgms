@@ -217,7 +217,8 @@ type ScriptRunStore interface {
 	// ListRunJobs returns a run's jobs oldest first.
 	ListRunJobs(ctx context.Context, runID string) ([]*ScriptRunJob, error)
 	// UpdateJobStatus sets status, sets executionID when non-empty, and sets
-	// completed_at when completedAt is non-nil.
+	// completed_at when completedAt is non-nil. A job already closed (see
+	// UpdateJobResult) is left untouched, which is not an error.
 	UpdateJobStatus(ctx context.Context, jobID, status, executionID string, completedAt *time.Time) error
 	// UpdateJobResult is UpdateJobStatus plus the captured execution result. It
 	// is a compare-and-set on a non-terminal job (anything but completed, failed,
@@ -239,9 +240,39 @@ type ScriptRunStore interface {
 	// ExpireJobIfStatus is a compare-and-set: it moves the job to the terminal
 	// status resultCode (with that result code and completed_at = at) only when
 	// the job's current status equals fromStatus, and reports whether the row
-	// changed. Exactly one of several concurrent callers sees changed == true.
-	ExpireJobIfStatus(ctx context.Context, jobID, fromStatus, resultCode string, at time.Time) (changed bool, err error)
+	// changed. A detail that is not empty is stored as the job's stderr. Exactly
+	// one of several concurrent callers sees changed == true.
+	ExpireJobIfStatus(ctx context.Context, jobID, fromStatus, resultCode, detail string, at time.Time) (changed bool, err error)
+	// StampJobSent records at as the dispatched_at of a "pending" job that has
+	// none, which stays pending: the time its command was first handed to the
+	// steward. It is a compare-and-set and reports whether this call set it.
+	StampJobSent(ctx context.Context, jobID string, at time.Time) (changed bool, err error)
+	// ClearJobSent is a compare-and-set that removes the dispatched_at of a
+	// "pending" job when it equals at, and reports whether the row changed. at
+	// must carry no more than microsecond precision.
+	ClearJobSent(ctx context.Context, jobID string, at time.Time) (changed bool, err error)
+	// ExpireUnsentJob is a compare-and-set that closes a "pending" job with no
+	// dispatched_at as "expired" (status and result code), stores detail as its
+	// stderr, completed at at, and reports whether the row changed.
+	ExpireUnsentJob(ctx context.Context, jobID, detail string, at time.Time) (changed bool, err error)
+	// SetJobExecution is a compare-and-set that records executionID as the
+	// execution of a "pending" job, for a retry queued under a new execution id,
+	// and reports whether the row changed.
+	SetJobExecution(ctx context.Context, jobID, executionID string) (changed bool, err error)
+	// ListOpenScriptJobs returns, across all tenants, the "pending" jobs of script
+	// runs (inline command and library script, not steward actions) that have no
+	// completed_at, have an execution id and were created before createdBefore,
+	// oldest first.
+	ListOpenScriptJobs(ctx context.Context, createdBefore time.Time) ([]*ScriptRunJob, error)
+	// ListUnfinishedRuns returns the ids of the runs, of every kind and tenant, whose
+	// status was not brought up to date, oldest first: with no open job (see
+	// UpdateJobResult), and still "running" with at least one job, or still
+	// "pending" and created before pendingBefore, with or without jobs.
+	ListUnfinishedRuns(ctx context.Context, pendingBefore time.Time) ([]string, error)
 	UpdateRunStatus(ctx context.Context, runID, status string) error
+	// FinishRun sets the status of a run that is not yet completed, failed or
+	// cancelled. Any other run is left untouched, which is not an error.
+	FinishRun(ctx context.Context, runID, status string) error
 	UpdateRunCounts(ctx context.Context, runID string, completedJobs, failedJobs int) error
 	// CreateExecutionGrant records the grant of one execution. A grant lives for
 	// one run and is never stretched: when a grant for the execution id already

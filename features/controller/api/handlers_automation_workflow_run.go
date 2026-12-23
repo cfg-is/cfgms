@@ -302,8 +302,9 @@ func (s *Server) resolveGrantWorkflow(w http.ResponseWriter, r *http.Request, ru
 // run tenant exists, is active and lies in its reach, and the exact resolved version is approved for
 // automation, evaluated for the run tenant under the owner tenant's mode and records. A
 // pending outcome asks for approval and never falls back to an older approved version; a
-// denied outcome and every failure refuse the start. It returns the approving decision
-// and whether the start may go on.
+// denied outcome and every failure refuse the start; a version that calls other
+// workflows is refused 409 WORKFLOW_CALLS_OTHER_WORKFLOWS. It returns the approving
+// decision and whether the start may go on.
 func (s *Server) requireGrantStart(w http.ResponseWriter, r *http.Request, run *RunBinding, env *automationWorkflowEnv, res *workflowResolved, ev *workflowRunEvidence) (Decision, bool) {
 	plan, refusal := s.authorizeRunStart(r.Context(), runStart{origin: runOriginGrant, grantTenant: run.GrantTenantID,
 		grantID: run.GrantID, tenant: run.TenantID, content: runContent{vw: res.vw, owner: res.owner}, env: env})
@@ -316,7 +317,7 @@ func (s *Server) requireGrantStart(w http.ResponseWriter, r *http.Request, run *
 	switch refusal.Reason {
 	case trigger.FireReasonVersionNotApproved:
 		pending := plan.approval.State == ContentDecisionPending
-		status, message, code := automationApprovalRefusal(pending)
+		status, message, code := automationApprovalRefusal(pending, plan.approval.Reason)
 		reason := "content_not_approved"
 		if pending {
 			reason = "approval_pending"
@@ -325,6 +326,10 @@ func (s *Server) requireGrantStart(w http.ResponseWriter, r *http.Request, run *
 	case trigger.FireReasonAuthorizationUnavailable:
 		s.refuseWorkflowRun(w, r, run, ev, http.StatusServiceUnavailable,
 			"Authorization data is temporarily unavailable", "SERVICE_UNAVAILABLE", "start_check_unavailable")
+	case trigger.FireReasonCallsOtherWorkflows:
+		// A grant runs only the one version it names: a called workflow would run at the
+		// latest version of its name, which no approval covers.
+		s.refuseWorkflowRun(w, r, run, ev, http.StatusConflict, msgCallsOtherWorkflows, errCodeCallsOtherWorkflows, refusal.Reason)
 	default:
 		// The grant is revoked, expired or gone, or the run tenant is unavailable or
 		// outside its reach.
@@ -337,12 +342,18 @@ func (s *Server) requireGrantStart(w http.ResponseWriter, r *http.Request, run *
 // automationApprovalRefusal is the answer to a start under an automation grant of a
 // version not approved for automation, on the grant workflow route and on a manual start
 // a script of a grant's run asks through the relay: 409 APPROVAL_PENDING when the
-// version awaits an approval, else 403 CONTENT_NOT_APPROVED.
-func automationApprovalRefusal(pending bool) (status int, message, code string) {
+// version awaits an approval, else 403 CONTENT_NOT_APPROVED. reason is the
+// decision's; only the missing opt-in is added to the message, because no approval
+// resolves it and the caller has to be told what does.
+func automationApprovalRefusal(pending bool, reason string) (status int, message, code string) {
+	status, message, code = http.StatusForbidden, "This workflow version is not approved for automation", "CONTENT_NOT_APPROVED"
 	if pending {
-		return http.StatusConflict, "This workflow version awaits approval", "APPROVAL_PENDING"
+		status, message, code = http.StatusConflict, "This workflow version awaits approval", "APPROVAL_PENDING"
 	}
-	return http.StatusForbidden, "This workflow version is not approved for automation", "CONTENT_NOT_APPROVED"
+	if workflow.IsAutomationOptInMissingReason(reason) {
+		message = "This workflow version is not approved for automation: " + reason
+	}
+	return status, message, code
 }
 
 // grantWorkflowInputs validates the inputs of a start against the workflow's declared

@@ -47,6 +47,7 @@ describe('triggerReasonSentence', () => {
     'owner_access_revoked',
     'version_not_found',
     'version_not_verified',
+    'calls_other_workflows',
     'authorization_unavailable',
     'start_failed',
     'not_a_person',
@@ -77,6 +78,9 @@ describe('triggerReasonSentence', () => {
       'The pinned version was changed after it was pinned, or is no longer published. Pin a published version again.',
     )
     expect(triggerReasonSentence('start_failed')).toBe('The run could not be started.')
+    expect(triggerReasonSentence('calls_other_workflows')).toBe(
+      'The pinned version calls other workflows. A trigger or an automation grant runs only a version that calls none.',
+    )
   })
 
   it('says what the owner must do for not_owner', () => {
@@ -99,6 +103,12 @@ describe('triggerErrorMessage', () => {
     expect(triggerErrorMessage({ status: 400, code: 'version_not_approved', message: 'plain', holders: [] }, 'fb')).toBe(
       triggerReasonSentence('version_not_approved'),
     )
+  })
+
+  it('names the automation opt-in a version lacks', () => {
+    const reason = 'workflow does not request pre-approval for automation: set `preapproved_for_automation: true` on the version and save it again'
+    const message = `the pinned workflow version is not approved for automation: ${reason}`
+    expect(triggerErrorMessage({ status: 400, code: 'version_not_approved', message, holders: [] }, 'fb')).toContain(reason)
   })
 
   it('uses the sentence of a known code', () => {

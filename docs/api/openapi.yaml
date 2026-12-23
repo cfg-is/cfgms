@@ -953,9 +953,17 @@ paths:
       description: >-
         Requires script:admin or workflow:execute at strong assurance; no tap. The
         script is read from the library of the tenant the caller acts in only. A
-        caller with script:admin gets the script with its content, hash and
-        signature. A caller that holds workflow:execute and not script:admin gets
-        the run-pick view (ScriptRunPick) and never the script content.
+        caller with script:admin gets the latest version of the script with its
+        content, hash and signature. A caller that holds workflow:execute and not
+        script:admin gets the run-pick view (ScriptRunPick) and never the script
+        content. An id outside the id character set, or longer than 4096
+        characters, is 400 VALIDATION_ERROR before the handler runs. A script the
+        library does not hold, and an id that cannot name a stored script (a
+        reserved device name such as CON, or an id of 244 to 4096 characters), are
+        404;
+        a library that could not be read (the store failed, or the stored record
+        does not parse or fails its integrity check) is 503 with a generic message
+        and nothing of the cause.
       operationId: getScript
       tags:
         - Scripts
@@ -972,6 +980,17 @@ paths:
                       - type: object
                         description: The script with its content (script:admin)
                       - $ref: '#/components/schemas/ScriptRunPick'
+        '400':
+          description: >-
+            VALIDATION_ERROR (the id holds a character other than a letter, a
+            digit, a dash or an underscore, or is longer than 4096 characters) or
+            TENANT_REQUIRED (the caller acts in no tenant)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
         '403':
           description: INSUFFICIENT_PERMISSIONS (neither script:admin nor workflow:execute)
           content:
@@ -979,7 +998,21 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '404':
-          $ref: '#/components/responses/NotFound'
+          description: >-
+            NOT_FOUND: the script is not in the caller tenant's library, or the id
+            cannot name a stored script
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: >-
+            SERVICE_UNAVAILABLE: no script library is configured, or the library
+            could not be read
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   /scripts/{id}/versions:
     post:
@@ -1395,6 +1428,13 @@ paths:
         steward's refusal code (unauthenticated, wrong_steward, stale_timestamp,
         params_too_large or invalid_command); only the controller assigns
         rejected, nothing ran and the execution is not sent again. A library
+        script job for a locked-down steward whose version cannot run a library
+        script while locked ends failed with result_code locked_run_unsupported,
+        which only the controller assigns, and result_detail "this steward's
+        version cannot run a library script while it is locked down; update the
+        steward"; nothing was sent and the execution is not sent again. The
+        retry of an idempotent run that the steward cannot run while locked ends
+        failed without that code, because an earlier attempt ran. A library
         script job whose pinned version
         the controller can never deliver ends failed with result_code
         not_delivered, which only the controller assigns; nothing was sent to the
@@ -1408,7 +1448,24 @@ paths:
         assigns, and result_detail "not run: the same script run was already
         queued for this device"; nothing is queued for it and the queue keeps
         the earlier run's entry. A run whose jobs are all cancelled ends
-        cancelled. Each job of
+        cancelled. A script job (inline command or library script) whose queue
+        entry expired (24 hours after it was queued, by default) ends no_result
+        with "sent, no result reported" when the controller recorded sending
+        its command, and otherwise expired with result_detail "expired in the
+        queue, no record that it was sent". When the queue holds an entry of the
+        job that ended in another way, but the controller could not store the
+        job's outcome, the job is closed once it is older than that limit, as
+        no_result with "its queue entry ended, the controller holds no result".
+        A job for which the controller had already stored refused, rejected,
+        not_delivered or locked_run_unsupported ends failed with that
+        result_code instead, however its entry ended. A script job that has no
+        queue entry while its run is still pending past that limit belongs to a
+        start that stopped midway: it ends no_result with "starting its run did
+        not finish, the controller holds no result", or cancelled when
+        deduplicated was already stored for it. All of these carry a completion
+        time and, except a cancelled one, count as failed. While a script job is
+        open, dispatched_at is when its
+        command was first handed to the steward. Each job of
         a library script run carries
         script_version and script_hash, the pinned version and its content hash;
         for a job that ran they are what its steward received. Requires
@@ -1839,7 +1896,7 @@ paths:
         '404':
           description: Unknown workflow, TENANT_NOT_FOUND for a tenant the caller may not act in, or VERSION_NOT_FOUND for a named version the owner does not hold
         '409':
-          description: WORKFLOW_NAME_AMBIGUOUS (with holders), CONTENT_HASH_MISMATCH, SHARED_VERSION_NOT_VERIFIED, APPROVAL_PENDING (a start under an automation grant of a version that awaits an approval for automation), WORKFLOW_NOT_SHAREABLE (a shared version that calls other workflows), VERSION_NOT_LATEST or VERSION_NOT_PUBLISHED (a named version that is not the latest, or carries no Publication). The body is {"error", "code"}; nothing started.
+          description: WORKFLOW_NAME_AMBIGUOUS (with holders), CONTENT_HASH_MISMATCH, SHARED_VERSION_NOT_VERIFIED, WORKFLOW_PUBLICATION_NOT_VERIFIED (the version that runs carries a Publication that no longer verifies, with or without a script step), APPROVAL_PENDING (a start under an automation grant of a version that awaits an approval for automation), WORKFLOW_NOT_SHAREABLE (a shared version that calls other workflows), VERSION_NOT_LATEST or VERSION_NOT_PUBLISHED (a named version that is not the latest, or carries no Publication). The body is {"error", "code"}; nothing started.
         '500':
           description: The engine could not start the run
         '503':
@@ -3734,7 +3791,7 @@ paths:
         '404':
           description: WORKFLOW_NOT_FOUND
         '409':
-          description: 'APPROVAL_PENDING: the version awaits approval or does not opt in with preapproved_for_automation'
+          description: 'APPROVAL_PENDING: the version awaits approval or does not opt in with preapproved_for_automation (the message then says to set it on the version and save it again)'
         '503':
           description: A dependency is not wired or authorization data is unavailable
 
@@ -3954,8 +4011,10 @@ paths:
         Approves one exact version by its approval hash. Requires
         content-approval:approve at strong assurance with a presence tap. Only a
         human channel may approve; a grant, API key or relay principal is refused.
-        The approval never carries to another version or hash. The audit event is
-        written before the approval is stored. Audit action content_approval.approve.
+        The approval never carries to another version or hash. A version that does
+        not opt in with preapproved_for_automation is refused and nothing is
+        recorded. The audit event is written before the approval is stored. Audit
+        action content_approval.approve.
       operationId: approveAutomationWorkflow
       tags:
         - Automation
@@ -3999,7 +4058,7 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
-          description: 'HASH_MISMATCH: the body no longer names what the controller holds'
+          description: 'HASH_MISMATCH: the body no longer names what the controller holds, or WORKFLOW_NOT_OPTED_IN: the version does not set preapproved_for_automation'
         '422':
           description: NOT_APPROVABLE
         '500':

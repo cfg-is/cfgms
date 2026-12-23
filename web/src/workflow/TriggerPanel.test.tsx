@@ -1047,8 +1047,8 @@ describe('TriggerPanel — presence tap', () => {
 
 // ── Owner and pinned version (Issue #6490) ───────────────────────────────────
 // Every trigger has an owner and a pinned published workflow version. A trigger
-// without them does not fire until a person claims it; the controller stops a
-// trigger whose owner was disabled or deleted.
+// without them does not fire until a person claims it. A change to the owner's
+// access does not stop a trigger; a revocation of what the owner set up does.
 
 interface Sent {
   method: string
@@ -1355,7 +1355,7 @@ describe('TriggerPanel — claim', () => {
 
     const dialog = screen.getByRole('dialog')
     expect(dialog).toHaveTextContent(
-      'You become the owner. Your access lets the trigger start runs, and it stops if your account is disabled.',
+      'You become the owner. A later change to your access does not stop the trigger; only a revocation of what you set up does.',
     )
     expect(within(dialog).getByTestId('claim-reactivates')).toHaveTextContent(
       'A trigger the controller had stopped becomes active again.',
@@ -2072,6 +2072,25 @@ describe('TriggerPanel — set-up refusals for scope and grant', () => {
     fireEvent.click(screen.getByTestId('trigger-create-submit-btn'))
     const alert = await screen.findByRole('alert')
     expect(alert).toHaveTextContent(triggerReasonSentence(code))
+  })
+})
+
+describe('TriggerPanel — a version that does not opt in to automation', () => {
+  it('shows what to add in the form', async () => {
+    const reason = 'workflow does not request pre-approval for automation: set `preapproved_for_automation: true` on the version and save it again'
+    routeFetch(() => [], (method, url) =>
+      method === 'POST' && url === '/api/v1/triggers'
+        ? json(400, { error: `the pinned workflow version is not approved for automation: ${reason}`, code: 'version_not_approved' })
+        : undefined,
+    )
+    render(panelWith({}))
+    await waitFor(() => expect(screen.getByTestId('trigger-empty')).toBeInTheDocument())
+    fireEvent.click(screen.getByTestId('toggle-trigger-create-btn'))
+    fireEvent.change(screen.getByTestId('trigger-name-input'), { target: { value: 'n' } })
+    fireEvent.change(screen.getByTestId('trigger-workflow-input'), { target: { value: 'wf-1' } })
+    fireEvent.change(screen.getByTestId('trigger-version-input'), { target: { value: '1.0.0' } })
+    fireEvent.click(screen.getByTestId('trigger-create-submit-btn'))
+    expect(await screen.findByRole('alert')).toHaveTextContent(reason)
   })
 })
 

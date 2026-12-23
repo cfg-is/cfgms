@@ -124,21 +124,21 @@ func (f *triggerSetupFixture) publish(t *testing.T, version string, preapproved 
 	f.publishVersion(t, vw)
 }
 
-// publishVersion stores vw (a version of the fixture workflow) in ts-msp-a and
-// tap-publishes it.
+// publishVersion stores vw (a version of the fixture workflow, or of the workflow vw
+// names) in ts-msp-a and tap-publishes it.
 func (f *triggerSetupFixture) publishVersion(t *testing.T, vw *workflow.VersionedWorkflow) {
 	t.Helper()
 	version := vw.SemanticVersion.String()
 	require.NoError(t, f.pub.store.StoreWorkflow(context.Background(), vw))
 	f.pub.nextSess++
 	sess := fmt.Sprintf("ts-sess-%d", f.pub.nextSess)
-	rec := f.pub.call(t, "begin", version, sess, tsMSPA, nil)
+	rec := f.pub.callNamed(t, vw.Name, "begin", version, sess, tsMSPA, nil)
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	var resp struct {
 		Data WorkflowPublishBeginResponse `json:"data"`
 	}
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
-	rec = f.pub.call(t, "finish", version, sess, tsMSPA, f.pub.assertion(t, resp.Data.Assertion.Response.Challenge.String(), 0x05))
+	rec = f.pub.callNamed(t, vw.Name, "finish", version, sess, tsMSPA, f.pub.assertion(t, resp.Data.Assertion.Response.Challenge.String(), 0x05))
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 }
 

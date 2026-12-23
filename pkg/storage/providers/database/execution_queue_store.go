@@ -79,11 +79,10 @@ func (s *DatabaseExecutionQueueStore) Enqueue(ctx context.Context, e *business.E
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
 		e.ExecutionID, e.DeviceID, e.ParamHash, e.State, e.QueuedAt.UTC(), e.ExpiresAt.UTC(),
 		nullTime(e.DispatchedAt), nullTime(e.CompletedAt), string(e.Payload))
+	if isQueuedDuplicate(err) {
+		return business.ErrDuplicateQueuedExecution
+	}
 	if err != nil {
-		var pqErr *pq.Error
-		if errors.As(err, &pqErr) && pqErr.Code == "23505" && pqErr.Constraint == "idx_execution_queue_queued_dedup" {
-			return business.ErrDuplicateQueuedExecution
-		}
 		return fmt.Errorf("database: enqueue execution: %w", err)
 	}
 	return nil
@@ -177,15 +176,80 @@ func requireOneRow(res sql.Result, executionID, deviceID string) error {
 	return nil
 }
 
-// RequeueStale implements business.ExecutionQueueStore.
-func (s *DatabaseExecutionQueueStore) RequeueStale(ctx context.Context, dispatchedBefore time.Time) (int, error) {
-	res, err := s.db.ExecContext(ctx, `UPDATE cfgms_execution_queue SET state = 'queued', dispatched_at = NULL
-		WHERE state = 'dispatched' AND dispatched_at < $1`, dispatchedBefore.UTC())
-	if err != nil {
-		return 0, fmt.Errorf("database: requeue stale executions: %w", err)
+// RequeueStale implements business.ExecutionQueueStore. Each entry goes back in
+// its own statement: idx_execution_queue_queued_dedup refuses a second queued
+// entry with one key, and in a fleet-wide statement one refusal would hold back
+// the stale entries of every device.
+func (s *DatabaseExecutionQueueStore) RequeueStale(ctx context.Context, dispatchedBefore, now time.Time) (int, error) {
+	dispatchedBefore = dispatchedBefore.UTC()
+	if _, err := s.db.ExecContext(ctx, `UPDATE cfgms_execution_queue SET state = 'expired'
+		WHERE state = 'dispatched' AND dispatched_at < $1 AND expires_at < $2`, dispatchedBefore, now.UTC()); err != nil {
+		return 0, fmt.Errorf("database: expire stale executions: %w", err)
 	}
-	n, err := res.RowsAffected()
-	return int(n), err
+
+	stale, err := s.staleExecutionIDs(ctx, dispatchedBefore)
+	if err != nil {
+		return 0, err
+	}
+	requeued := 0
+	for _, executionID := range stale {
+		ok, err := s.requeueStaleEntry(ctx, executionID, dispatchedBefore)
+		if err != nil {
+			return requeued, err
+		}
+		if ok {
+			requeued++
+		}
+	}
+	return requeued, nil
+}
+
+// staleExecutionIDs lists the entries dispatched before dispatchedBefore, oldest
+// queued first.
+func (s *DatabaseExecutionQueueStore) staleExecutionIDs(ctx context.Context, dispatchedBefore time.Time) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT execution_id FROM cfgms_execution_queue
+		WHERE state = 'dispatched' AND dispatched_at < $1 ORDER BY queued_at`, dispatchedBefore)
+	if err != nil {
+		return nil, fmt.Errorf("database: list stale executions: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("database: scan stale execution: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("database: list stale executions: %w", err)
+	}
+	return ids, nil
+}
+
+// requeueStaleEntry puts one stale entry back to queued and reports whether it
+// did. It leaves the entry dispatched when an identical one is queued for the
+// device; the index refuses one that another node queues at the same moment.
+func (s *DatabaseExecutionQueueStore) requeueStaleEntry(ctx context.Context, executionID string, dispatchedBefore time.Time) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE cfgms_execution_queue AS e SET state = 'queued', dispatched_at = NULL
+		WHERE e.execution_id = $1 AND e.state = 'dispatched' AND e.dispatched_at < $2
+		  AND NOT EXISTS (SELECT 1 FROM cfgms_execution_queue AS q
+			WHERE q.device_id = e.device_id AND q.param_hash = e.param_hash AND q.state = 'queued')`,
+		executionID, dispatchedBefore)
+	if isQueuedDuplicate(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("database: requeue stale execution: %w", err)
+	}
+	return rowsChanged(res)
+}
+
+// isQueuedDuplicate reports whether err is the refusal of a second queued entry
+// with one de-duplication key for a device.
+func isQueuedDuplicate(err error) bool {
+	var pqErr *pq.Error
+	return errors.As(err, &pqErr) && pqErr.Code == "23505" && pqErr.Constraint == "idx_execution_queue_queued_dedup"
 }
 
 // CleanupExpired implements business.ExecutionQueueStore.
@@ -220,6 +284,19 @@ func (s *DatabaseExecutionQueueStore) List(ctx context.Context, deviceID string)
 		return nil, fmt.Errorf("database: list executions scan: %w", err)
 	}
 	return entries, nil
+}
+
+// Get implements business.ExecutionQueueStore.
+func (s *DatabaseExecutionQueueStore) Get(ctx context.Context, executionID string) (*business.ExecutionQueueEntry, error) {
+	e, err := scanExecutionQueueEntry(s.db.QueryRowContext(ctx,
+		`SELECT `+executionQueueColumns+` FROM cfgms_execution_queue WHERE execution_id = $1`, executionID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("execution %s: %w", executionID, business.ErrExecutionQueueEntryNotFound)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("database: get execution: %w", err)
+	}
+	return e, nil
 }
 
 // GetStats implements business.ExecutionQueueStore.
