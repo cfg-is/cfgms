@@ -1831,6 +1831,44 @@ func TestHandleConfigPush_SelectorParseError(t *testing.T) {
 	assert.Contains(t, resp["error"], "badkey")
 }
 
+// TestHandleConfigPush_RepeatedTermRefused: a selector that repeats name: is refused with
+// 400 before anything is recorded or sent, although a steward matches its last value.
+func TestHandleConfigPush_RepeatedTermRefused(t *testing.T) {
+	cp := &syncedControlPlane{}
+	cp.wg.Add(2) // each push may send once; a send of the refused one fails below, not in wg
+	server, commandStore := makePushServerWithCommandStore(t, cp)
+	payload := validPushPayload()
+	stewardID := registerActiveSteward(t, server.controllerService, "repeated-term-dna", payload.TenantID)
+	server.fleetQuery = fleet.NewMemoryQuery(&fleetTestStewardProvider{stewards: []fleet.StewardData{
+		{ID: stewardID, TenantID: payload.TenantID, Status: "online", DNAAttributes: map[string]string{"hostname": "web-02"}},
+	}})
+
+	push := func(sel string) *httptest.ResponseRecorder {
+		payload.Selector = sel
+		rec := httptest.NewRecorder()
+		server.handleConfigPush(rec, withScopedPrincipal(newPushRequest(t, payload), payload.TenantID))
+		return rec
+	}
+
+	rec := push("name:web-01 name:web-02")
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	var resp map[string]string
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	assert.Contains(t, resp["error"], `"name" takes one value`)
+	pushes, err := server.pushStore.GetPendingPushes(context.Background())
+	require.NoError(t, err)
+	assert.Empty(t, pushes, "no push is recorded")
+	records, err := commandStore.ListCommandRecords(context.Background(), nil)
+	require.NoError(t, err)
+	assert.Empty(t, records, "no delivery is recorded")
+	assert.Empty(t, cp.ReceivedIDs(), "nothing is sent")
+
+	// The last value alone reaches the steward: the refusal is what kept it out.
+	rec = push("name:web-02")
+	require.Equal(t, http.StatusAccepted, rec.Code, rec.Body.String())
+	assert.Equal(t, []string{stewardID}, cp.ReceivedIDs())
+}
+
 // TestHandleConfigPush_FleetQueryError_Returns500 verifies that when the fleet
 // query fails during selector resolution, the handler returns 500 with
 // "fleet query failed" and produces no push record or fan-out. Uses the shared

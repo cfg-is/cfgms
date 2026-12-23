@@ -557,22 +557,51 @@ func (s *Server) attachStewardTags(ctx context.Context, list []StewardInfo) {
 	}
 }
 
+// listedStewardStatuses are the values the steward list can show as a status.
+var listedStewardStatuses = []string{
+	string(business.StewardStatusRegistered),
+	string(business.StewardStatusActive),
+	string(business.StewardStatusLost),
+	string(business.StewardStatusDeregistered),
+	string(business.StewardStatusArchived),
+	string(business.StewardStatusDormant),
+	string(business.StewardStatusRevoked),
+	string(business.StewardStatusTampered),
+	"quarantined",
+}
+
+// stewardStatusFilter maps the status query parameter to the fleet status it selects.
+// online and offline are other names for active and lost, as in the online and offline
+// counts of FleetAnonymizedMetrics and the billing rollup.
+func stewardStatusFilter(param string) (string, error) {
+	switch {
+	case param == "online":
+		return string(business.StewardStatusActive), nil
+	case param == "offline":
+		return string(business.StewardStatusLost), nil
+	case param == "", param == "any", slices.Contains(listedStewardStatuses, param):
+		return param, nil
+	default:
+		return "", fmt.Errorf("invalid status %q: must be any, online, offline, %s",
+			param, strings.Join(listedStewardStatuses, ", "))
+	}
+}
+
 // buildFleetFilter constructs a fleet.Filter from HTTP query parameters.
 // tenantID comes from the authenticated context, not from query params, to prevent
 // cross-tenant enumeration. Recognized params: os, platform, arch, status, hostname,
 // tag (repeatable).
 //
 // Validation rules:
-//   - status must be "online", "offline", "any", or empty
+//   - status must be a value stewardStatusFilter accepts
 //   - string fields are capped at 253 characters (max DNS hostname length)
 func buildFleetFilter(r *http.Request, tenantID string) (fleet.Filter, error) {
 	const maxFieldLen = 253
 	q := r.URL.Query()
 
-	status := q.Get("status")
-	if status != "" && status != "online" && status != "offline" && status != "any" &&
-		status != string(business.StewardStatusTampered) {
-		return fleet.Filter{}, fmt.Errorf("invalid status %q: must be online, offline, tampered, or any", status)
+	status, err := stewardStatusFilter(q.Get("status"))
+	if err != nil {
+		return fleet.Filter{}, err
 	}
 
 	os := q.Get("os")

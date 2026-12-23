@@ -235,7 +235,7 @@ func NewManager(config *Config, logger logging.Logger) (*Manager, error) {
 type StoreOptions struct {
 	// TenantID identifies which tenant this steward belongs to.
 	TenantID string
-	// Status is the current steward status (e.g. "online", "offline", "registered").
+	// Status is the current steward status (e.g. "active", "lost", "registered").
 	Status string
 }
 
