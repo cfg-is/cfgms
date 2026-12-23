@@ -1668,30 +1668,47 @@ after (Issue #7273). `GET /runs/{id}` and the run list return the text as before
 
 #### Trigger Configuration at Rest
 
-`run.NewSealedTriggerStore` (`features/controller/run`) wraps the trigger store of the
-trigger manager. It opens an encrypted trigger configuration when the trigger is read
-(Issue #7273); the API returns the trigger as any other.
+The configuration of a trigger (`config_payload`) includes the values the trigger
+passes to its runs. `run.NewSealedTriggerStore` (`features/controller/run`) wraps the
+trigger store of the trigger manager: it encrypts the configuration on every write and
+opens it when the trigger is read (Issue #7273). The API returns the trigger as any
+other.
 
-**This version reads the encrypted form and does not write it.** Every configuration this
-version stores is in the older format, not in the encrypted form. That includes a write
-over an encrypted configuration: a fire record, an update, an enable, a disable, a claim
-or a revocation puts the older format in its place.
-
-- **Encrypted form.** The whole configuration, AES-256-GCM with its own key, derived from the same
+- **Form.** The whole configuration, AES-256-GCM with its own key, derived from the same
   controller secret as the queue's keys. The stored form is a JSON envelope
   (`cfgms_sealed_trigger_config`), bound to the trigger ID, so a configuration copied to
   another trigger does not open. Nor does one whose record was moved to another tenant.
   The columns of the record (name, type, status, workflow name, webhook path, credential
   references) are not part of the envelope and not bound to it.
-- **Failure.** A trigger whose configuration does not open, or whose key the secrets
-  provider cannot supply, does not fire on that node and is not written by it: the node
-  treats it as a record it cannot decode. A configuration that does not open is logged
-  once until it opens again; a missing key is logged for the node, when it starts and
-  when it ends. The other triggers go on firing. A revocation of an owner's triggers
-  reports such a trigger as `unreadable` and is incomplete: repeat it once the trigger
-  can be read.
-- **Upgrade.** A PostgreSQL node reads the encrypted form from schema version 4 on. No
-  schema version up to 4 writes it.
+- **Failure.** A trigger whose encrypted configuration does not open, or whose key the
+  secrets provider cannot supply, does not fire on that node and is not written by it: the
+  node treats it as a record it cannot decode. A configuration that does not open is
+  logged once until it opens again; a missing key is logged for the node, when it starts
+  and when it ends. Deleting such a trigger is refused with an error, and a revocation of
+  an owner's triggers reports it as `unreadable` and is incomplete.
+  While the secrets provider cannot supply the key, no write of a trigger is stored, also
+  beside an older node and for a trigger still in the older form: creating, changing,
+  disabling and claiming return an error, and a revocation reports `failed`. A trigger in
+  the older form still fires then. Repeat the change once the key is available.
+- **Upgrade.** After an upgrade the controller converts the configurations in the older
+  form in the background, those of inactive and stopped triggers included. It replaces a
+  configuration only while it is still the one it read, and changes nothing else of the
+  record, `updated_at` included. It looks again every hour, or after 5 minutes when a
+  pass failed or is not allowed yet. A configuration that names another tenant than its
+  record would not open once it is encrypted: it stays as it is, and the log names the
+  trigger. The others are converted, also a damaged one, whose trigger does not fire.
+  The conversion ends before the storage manager closes.
+- **Single node.** The SQLite store writes the encrypted form at once. Replacing or
+  deleting a configuration in the older form, by the conversion or by any other write,
+  sets the row in `script_run_text_erase`, so the next pass of the run store compacts the
+  database file as described for the
+  [command text](#command-text-in-the-run-store), within an hour. A replacement during
+  the compaction makes it due again.
+- **Cluster.** Schema version 4 reads the encrypted form and version 5 writes it, only
+  while the database floor (`min_node_version`) is 4 or higher. Beside an older node a
+  version 5 node writes the older form and converts nothing; it tries the floor again
+  every 5 minutes, without an operator action or a restart. A version 4 node writes the
+  older form; a later pass encrypts what it wrote.
 
 #### Steward Actions in the Execution Queue
 
@@ -2132,7 +2149,8 @@ script text is never changed); no API key reaches the device. The steward sends 
     every relay grant (the `origin` column) carry it. The engine stores the record's
     origin beside it in the execution payload and the approval checkpoint, never in an
     execution read (it can name a trigger's owner and the tenant holding a trigger or
-    grant).
+    grant). The execution payload is written without the origin's run signature, which
+    names the parameter values of the run (Issue #7273).
   - *Revoked.* The trigger is disabled, deleted, revoked with its owner's set-up
     (`owner_access_revoked`, below) or set up again (claimed, by its owner or anyone
     else, or its set-up updated, or deleted and created again under the same id:

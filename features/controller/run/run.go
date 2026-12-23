@@ -411,7 +411,9 @@ CREATE TABLE IF NOT EXISTS execution_grants (
 );`
 	const createGrantsIndex = `
 CREATE INDEX IF NOT EXISTS idx_eg_device ON execution_grants(device_id, execution_id);`
-	// One row while the database file still has to be compacted (eraseReplaced).
+	// One row while the database file still has to be compacted (eraseReplaced). The
+	// SQLite provider's schema (pkg/storage/providers/sqlite) repeats this definition
+	// for its trigger store; the two must stay the same.
 	const createTextErase = `
 CREATE TABLE IF NOT EXISTS script_run_text_erase (
     id        INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
