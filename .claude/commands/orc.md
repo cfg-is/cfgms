@@ -119,8 +119,10 @@ Never write outside the project. Two exceptions, both in the cfgms-memory checko
    writes the item in two cases only, both after the epic audit, through
    `po-act.sh audit-close`: `Done` and `Blocked`. Never set `Fix` on an epic.
    After an audit whose gaps are all inside the epic's scope, orc starts the
-   fix run with `dispatch --epic <N> --audit-fix <run_id> --audit-base <sha>` (once per person's start), not
-   `--person-start` ([Epic audit](#epic-audit)).
+   fix run with `dispatch --epic <N> --audit-fix <run_id> --audit-base <sha>`, not
+   `--person-start`. The first fix run since a person's start needs no more;
+   each further one needs a new diagnosis and a new change
+   ([Epic audit](#epic-audit)).
 6. **Never decompose an epic.** There are no stories. Never run
    `pipeline-helper.sh create-story` for an epic.
 7. **Merge through `po-act.sh enqueue` only, for every PR.** Never
@@ -1163,8 +1165,8 @@ Its last line is
 - `incremental` (a repeat audit; `since` is the commit the previous audit
   verified): only the earlier gaps and what changed since. It never closes an
   epic.
-- `light`: a fix issue (labels `bug` and `story`, no sub-issues) with one
-  owner run and one merged slice, one checker.
+- `light`: a fix issue (labels `bug` and `story`, no sub-issues) whose owner
+  runs made one slice in all, and it merged; one checker.
 
 With `held=unknown`, the line `AUDIT_CONTEXT_NOTE:<N>:held_unknown:<why>`
 before it names the reason, for example the file that cannot be read.
@@ -1234,14 +1236,25 @@ INCOMPLETE, out of scope.
      start the fix run yourself, with no founder start:
      `./.claude/tooling/scripts/po-act.sh dispatch --epic <N> --item-id <ITEM_ID> --audit-fix <run_id> --audit-base <baseSha>`.
      It is refused unless the newest marker of the run, posted by
-     audit-close's identity, says `verdict=INCOMPLETE scope=in base=<baseSha>`,
-     and after one fix run since the last person's start; the fix run is
-     recorded before it starts, and when the record cannot be written it does
-     not start (`audit_fix_record_failed`)
-     (`DISPATCH_REFUSED:epic-<N>:audit_fix_<reason>`, for example
-     `audit_fix_audit_fix_used`): then list the epic under `Needs a person`
-     with the line; the founder decides. Without `baseSha` there is no fix
-     run: treat it as `out`. `DISPATCH_DEFERRED` (resources,
+     audit-close's identity, says `verdict=INCOMPLETE scope=in base=<baseSha>`.
+     The fix run is recorded before it starts; when the record cannot be
+     written it does not start (`audit_fix_record_failed`).
+     **A further fix run since the last person's start** needs a reason, not
+     a person: there is no fixed limit. Read why the last fix run left a gap,
+     write the diagnosis and what is different this time to two files with
+     the Write tool, and add `--diagnosis-file .pipeline-scratch/orc/audit-fix-<N>-<run_id>-diagnosis.md
+     --change-file .pipeline-scratch/orc/audit-fix-<N>-<run_id>-change.md`.
+     Both must be new and true: the change must be something you did (a note
+     with new instructions, a repaired tool or environment). Add both
+     texts to the gap detail of step 3, because the launch does not pass them
+     to the owner. Refusals (`DISPATCH_REFUSED:epic-<N>:audit_fix_<reason>`):
+     `needs_diagnosis` (write the two files), `repeated_diagnosis` and
+     `repeated_change` (the same text was used before: find a new reason, do
+     not reword the old one). List the epic under `Needs a person` only with
+     a stated reason: you cannot explain the gap, the repair is outside the
+     epic's scope, or it needs a design or security choice. For any other
+     refusal, list the line there. Without `baseSha` there is no fix run:
+     treat it as `out`. `DISPATCH_DEFERRED` (resources,
      lease): run the same command in the next cycle. Report the start to the
      founder in one line. Never add `--person-start` here.
   5. **`gapScope` is `out`**: leave the epic open and `Blocked`. Do not
