@@ -1677,6 +1677,94 @@ func TestListFleetStewards_StewardClockDoesNotDecideLost(t *testing.T) {
 	})
 }
 
+// TestUseRecordedHeartbeat: a node that has not heard from a steward for a while shows the
+// heartbeat time of its record when that is later; a node that serves it keeps its own.
+func TestUseRecordedHeartbeat(t *testing.T) {
+	now := time.Now()
+	own := now.Add(-7 * time.Hour) // the entry's own time, on the steward's clock
+	cases := map[string]struct {
+		lastContact time.Time
+		rec         *business.StewardRecord
+		recorded    bool
+	}{
+		"served here, the record is written just after": {now.Add(-10 * time.Second), &business.StewardRecord{LastHeartbeatAt: now.Add(-9 * time.Second)}, false},
+		"served by a peer since":                        {now.Add(-10 * time.Minute), &business.StewardRecord{LastHeartbeatAt: now.Add(-20 * time.Second)}, true},
+		"never contacted on this node":                  {time.Time{}, &business.StewardRecord{LastHeartbeatAt: now.Add(-20 * time.Second)}, true},
+		"silent here, last contact not in the record":   {now.Add(-10 * time.Minute), &business.StewardRecord{LastHeartbeatAt: now.Add(-11 * time.Minute)}, false},
+		"record without a heartbeat":                    {time.Time{}, &business.StewardRecord{LastSeen: now}, false},
+		"no record":                                     {time.Time{}, nil, false},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			info := &StewardInfo{LastHeartbeat: own, LastContact: c.lastContact}
+			info.UseRecordedHeartbeat(c.rec)
+			want := own
+			if c.recorded {
+				want = c.rec.LastHeartbeatAt
+			}
+			assert.True(t, info.LastHeartbeat.Equal(want), "got %v, want %v", info.LastHeartbeat, want)
+			assert.Equal(t, c.recorded, info.heartbeatRecorded)
+		})
+	}
+}
+
+// TestUseRecordedHeartbeat_OwnWriteIsNotAPeers: the node that served a steward wrote its
+// last heartbeat to the record just after it received it. When the steward goes silent
+// that record is no news from a peer, so the node keeps the time it received; a heartbeat
+// a peer records later is.
+func TestUseRecordedHeartbeat_OwnWriteIsNotAPeers(t *testing.T) {
+	ctx := context.Background()
+	svc, ss := newServedSteward(t, "dev-silent")
+	sent := time.Now().Add(-stewardOfflineAfter - time.Second).Round(0)
+	require.True(t, svc.RecordHeartbeat("dev-silent", "v1.0.0", sent))
+	// The last contact was over a minute ago; the write followed it within a second.
+	svc.mu.Lock()
+	entry := svc.stewards["dev-silent"]
+	entry.LastContact = entry.LastContact.Add(-stewardOfflineAfter - time.Second)
+	svc.mu.Unlock()
+
+	listed := func() *StewardInfo {
+		stewards := svc.ListFleetStewards(ctxkeys.WithSystem(ctx))
+		require.Len(t, stewards, 1)
+		return stewards[0]
+	}
+	rec, err := ss.GetSteward(ctx, "dev-silent")
+	require.NoError(t, err)
+	require.True(t, rec.LastHeartbeatAt.After(entry.LastContact), "precondition: the write is later than the contact")
+	assert.True(t, listed().LastHeartbeat.Equal(sent))
+	assert.False(t, listed().Live(), "its own last heartbeat is over the limit, and the record says nothing newer")
+
+	waitForClockAfter(t, entry.heartbeatWritten)
+	require.NoError(t, ss.UpdateHeartbeat(ctx, "dev-silent", ""))
+	rec, err = ss.GetSteward(ctx, "dev-silent")
+	require.NoError(t, err)
+	assert.True(t, listed().LastHeartbeat.Equal(rec.LastHeartbeatAt))
+	assert.True(t, listed().Live())
+}
+
+// TestStewardInfo_Live: a lost steward is not live; for any other the age of its last
+// heartbeat decides, with the write interval added for one taken from the record.
+func TestStewardInfo_Live(t *testing.T) {
+	cases := map[string]struct {
+		status   string
+		age      time.Duration
+		recorded bool
+		want     bool
+	}{
+		"received here":                        {"active", stewardOfflineAfter - 10*time.Second, false, true},
+		"received here, too old":               {"active", stewardOfflineAfter + 10*time.Second, false, false},
+		"from the record, inside the interval": {"active", stewardOfflineAfter + 10*time.Second, true, true},
+		"from the record, too old":             {"active", stewardOfflineAfter + heartbeatPersistInterval + 10*time.Second, true, false},
+		"lost, recent heartbeat":               {"lost", time.Second, true, false},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			info := &StewardInfo{Status: c.status, LastHeartbeat: time.Now().Add(-c.age), heartbeatRecorded: c.recorded}
+			assert.Equal(t, c.want, info.Live())
+		})
+	}
+}
+
 // TestLastContact_SetByEveryContact: every path on which this node hears from a steward
 // sets the entry's last contact to the receive time; an entry built from storage has none.
 func TestLastContact_SetByEveryContact(t *testing.T) {

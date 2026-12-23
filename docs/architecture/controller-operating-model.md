@@ -381,9 +381,9 @@ A device-level resource always wins. A role resource overrides cluster-policies 
 
 | Status | Meaning |
 |--------|---------|
-| `present-with-live-owner` | Resource exists in the registry and its owner steward has a heartbeat within the last 60 s. Healthy. |
+| `present-with-live-owner` | Resource exists in the registry and its owner steward is not `lost` and has a heartbeat within the last 60 s, or within the last 90 s when it is taken from the durable record. Healthy. |
 | `declared-but-missing` | Resource declared in `cluster-policies` but no steward has published a `resource_owner.<role>` DNA attribute for it (create-coverage gap). Non-owner stewards' compliant-by-delegation abstain is **not safe** for this resource. |
-| `orphan-dead-owner` | Registry entry exists but the owner steward's last heartbeat exceeds 60 s (`DeadOwnerStaleThreshold`, matching the 3-missed-heartbeat offline timeout from epic #1664). Resource is orphaned. |
+| `orphan-dead-owner` | Registry entry exists but the owner steward is `lost`, or its last heartbeat is older than 60 s (`DeadOwnerStaleThreshold`, matching the 3-missed-heartbeat offline timeout from epic #1664). For a heartbeat taken from the durable record (another node received it, or this node before it restarted) the limit is 90 s, because a node writes heartbeats to the record at most every 30 s. Resource is orphaned. |
 | `split-brain` | Two or more cluster members report different `resource_owner.<role>` values for the same role. All distinct claims are listed in `all_owner_claims`. |
 
 Non-healthy statuses surface as `health.Alert` entries (critical for missing/split-brain, warning for dead-owner) and `health.ComponentHealth` entries in the response. Detection is on-demand (no background poll): the endpoint scans the current DNA snapshot and config store on each call.
@@ -774,6 +774,8 @@ The fleet registry is backed by a `StewardStore` (see `pkg/storage/interfaces/bu
 - An entry that is `registered` with a record that is `active` shows `active`: the steward registered on this node and connected to a peer node.
 - An entry that is `registered` or `active` with a record that is `lost` is decided by two times. The *time of loss* is the record's `last_seen`, which a transition to `lost` sets. The *last contact* is when this node last received a registration, connect or heartbeat from the steward (`StewardInfo.LastContact`, this node's clock, never the send time in the heartbeat). With no contact since the time of loss, the steward is `lost`. With a later contact, another node wrote the `lost` late, and the steward keeps the entry's status for as long as that contact is no older than the 60-second offline threshold. After that it is `lost`: the contact may not have reached the record, and the monitor does not write a second `lost` for a steward that then goes silent. A record without a time of loss does not change the status.
 - Any other entry keeps its own status.
+
+**Heartbeat time**: the last heartbeat that is shown with the status (`last_seen`, the `healthy` and `degraded` counts, cluster owner liveness) is the one this node received, until the steward has been silent here for 60 seconds and the durable record holds a later heartbeat that this node did not write. Then it is the record's `last_heartbeat_at` (`StewardInfo.UseRecordedHeartbeat`), as it is for a steward with no entry on this node, and for one loaded at startup until it connects or heartbeats here. The two times are compared across controller clocks. The record's `last_seen` is not used, because a change of status sets it.
 
 **Skew window**: when a steward moves to this node, the node it left writes `lost` about one offline threshold later, after this node's latest contact, so the steward shows `lost` here, and on a node that only registered it, until this node next writes a heartbeat to the record, which makes the record `active`. A node writes at most one heartbeat per steward every 30 seconds, so the window is at most 30 seconds plus one heartbeat interval. The time of loss is the writing node's clock and the last contact is this node's clock, so clock skew between the nodes can lengthen or shorten the part of the window in which the steward shows `lost`; keep controller clocks synchronized.
 
@@ -2095,7 +2097,7 @@ steward:
 
 **Version tracking in DNA and heartbeats:**
 - `steward.version` is injected into every DNA delta before publish. The controller stores it as a DNA attribute and exposes it in the fleet list API (`GET /api/v1/stewards`).
-- Every heartbeat now carries a `Version` field, which `RecordHeartbeat` uses to keep the in-memory fleet registry current. `RecordHeartbeat` also persists last-seen and version to the shared steward store at a rate-limited interval (at most once per 30 seconds per steward, or immediately when the version changes), so every controller node reports the same values for every steward, not only the node holding the session. Connection state, active sessions and live metrics stay node-local.
+- Every heartbeat now carries a `Version` field, which `RecordHeartbeat` uses to keep the in-memory fleet registry current. `RecordHeartbeat` also persists last-seen and version to the shared steward store at a rate-limited interval (at most once per 30 seconds per steward, or immediately when the version changes), so every controller node reports the version and a last-seen for every steward, not only the node holding the session. The node holding the session shows the time in the last heartbeat; the others show the time of the last write (see [Fleet Status](#fleet-status)). Connection state, active sessions and live metrics stay node-local.
 
 **Fleet visibility:** the steward API list response includes `version` (from `steward.version` DNA attribute) alongside `id`, `status`, and `last_seen`. Operators can filter and audit version skew across the fleet without a separate inventory tool.
 

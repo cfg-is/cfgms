@@ -83,7 +83,8 @@ func (s *Server) stewardsInTenantCut(callerTenant string) ([]fleet.StewardData, 
 // authoritative identity, so a steward-published hostname can never shadow
 // another steward's ID), then against the published node hostnames in
 // hostnameOwners. Unknown owners and owners resolving to an untrusted steward
-// are reported dead.
+// are reported dead. For any other owner service.StewardInfo.Live decides: not lost, and a
+// heartbeat within DeadOwnerStaleThreshold (longer for one taken from the durable record).
 func ownerLivenessChecker(stewards []fleet.StewardData, hostnameOwners map[string]string) func(string) bool {
 	stewardIDIdx := make(map[string]fleet.StewardData, len(stewards))
 	for _, sd := range stewards {
@@ -102,7 +103,7 @@ func ownerLivenessChecker(stewards []fleet.StewardData, hostnameOwners map[strin
 		if stewardUntrusted(sd.Status) {
 			return false // an untrusted steward cannot vouch for an owner, even by ID
 		}
-		return time.Since(sd.LastHeartbeat) <= clusterregistry.DeadOwnerStaleThreshold
+		return sd.Live
 	}
 }
 
@@ -150,6 +151,7 @@ func indexStewards(infos []*service.StewardInfo) ([]fleet.StewardData, map[strin
 			Status:        info.Status,
 			LastHeartbeat: info.LastHeartbeat,
 			DNAFragments:  frags,
+			Live:          info.Live(),
 		})
 
 		// A tampered, quarantined or revoked steward is still listed with its own
@@ -358,7 +360,7 @@ func (s *Server) handleGetCluster(w http.ResponseWriter, r *http.Request) {
 //   - declared-but-missing: resource declared in config but absent from registry
 //     (create-coverage gap — a non-owner's compliant-by-delegation is unsafe).
 //   - orphan-dead-owner: resource has a registry entry, but the owner steward's
-//     heartbeat exceeds the DeadOwnerStaleThreshold (60 s).
+//     heartbeat is too old, or that is lost (service.StewardInfo.Live).
 //   - split-brain: multiple cluster members report different owner values for
 //     the same role (>1 claimed owner).
 //
