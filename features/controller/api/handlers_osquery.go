@@ -121,6 +121,8 @@ func (s *Server) handleOsqueryQuery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	stewards = fleet.OnlyReachable(stewards)
+
 	// A query runs on every matched steward: each one's tenant must pass the
 	// caller's tenant decision, crossing included (Issue #4665).
 	if !s.authorizeFleetTargets(w, r, stewards, "POST /api/v1/osquery/query") {

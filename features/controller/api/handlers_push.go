@@ -185,7 +185,8 @@ func (s *Server) respondConfigPushSelectorError(w http.ResponseWriter, rerr *sel
 }
 
 // resolveConfigPushTargets runs the fleet search for filter, authorizes the tenant
-// of every matched steward and returns them as the fan-out set. It writes the
+// of every matched steward and returns them as the fan-out set. A deregistered or
+// revoked steward is left out: no delivery is recorded for it. It writes the
 // failure and returns ok=false when the search fails or one steward is refused: the
 // push is refused as a whole, never narrowed to the stewards the caller may reach.
 func (s *Server) resolveConfigPushTargets(w http.ResponseWriter, r *http.Request, filter fleet.Filter, safeSelector string) ([]*service.StewardInfo, bool) {
@@ -199,7 +200,7 @@ func (s *Server) resolveConfigPushTargets(w http.ResponseWriter, r *http.Request
 	// This bridges fleet.StewardResult → *service.StewardInfo for Fanout
 	// without any new interface methods.
 	matchedIDs := make(map[string]struct{}, len(results))
-	for _, res := range results {
+	for _, res := range fleet.OnlyReachable(results) {
 		matchedIDs[res.ID] = struct{}{}
 	}
 	// Unscoped read: matchedIDs above is already the authoritative, correctly
