@@ -119,8 +119,8 @@ func (a sqliteScriptRunStore) ListStaleActionJobs(_ context.Context, pendingBefo
 	return out, nil
 }
 
-func (a sqliteScriptRunStore) ExpireJobIfStatus(_ context.Context, jobID, fromStatus, resultCode string, at time.Time) (bool, error) {
-	return a.s.ExpireJobIfStatus(jobID, JobStatus(fromStatus), resultCode, at)
+func (a sqliteScriptRunStore) ExpireJobIfStatus(_ context.Context, jobID, fromStatus, resultCode, detail string, at time.Time) (bool, error) {
+	return a.s.ExpireJobIfStatus(jobID, JobStatus(fromStatus), resultCode, detail, at)
 }
 
 func (a sqliteScriptRunStore) StampJobSent(_ context.Context, jobID string, at time.Time) (bool, error) {
@@ -149,6 +149,14 @@ func (a sqliteScriptRunStore) ListOpenScriptJobs(_ context.Context, createdBefor
 		out = append(out, toBusinessJob(j))
 	}
 	return out, nil
+}
+
+func (a sqliteScriptRunStore) ListUnfinishedRuns(_ context.Context, pendingBefore time.Time) ([]string, error) {
+	return a.s.ListUnfinishedRuns(pendingBefore)
+}
+
+func (a sqliteScriptRunStore) FinishRun(_ context.Context, runID, status string) error {
+	return a.s.FinishRun(runID, RunStatus(status))
 }
 
 func (a sqliteScriptRunStore) UpdateRunStatus(_ context.Context, runID, status string) error {

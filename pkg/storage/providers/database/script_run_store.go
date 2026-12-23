@@ -217,7 +217,7 @@ func (s *DatabaseScriptRunStore) UpdateJobStatus(ctx context.Context, jobID, sta
 		SET status = $1,
 		    execution_id = CASE WHEN $2::text <> '' THEN $2::text ELSE execution_id END,
 		    completed_at = COALESCE($3::timestamptz, completed_at)
-		WHERE job_id = $4`, status, executionID, nullTime(completedAt), jobID)
+		WHERE job_id = $4 AND status NOT IN `+terminalJobStatusesSQL, status, executionID, nullTime(completedAt), jobID)
 	if err != nil {
 		return fmt.Errorf("database: update script run job status: %w", err)
 	}
@@ -337,10 +337,11 @@ func (s *DatabaseScriptRunStore) ListOpenScriptJobs(ctx context.Context, created
 // ExpireJobIfStatus implements business.ScriptRunStore. The single conditional
 // UPDATE is atomic: of several concurrent callers exactly one matches the
 // status predicate and reports changed.
-func (s *DatabaseScriptRunStore) ExpireJobIfStatus(ctx context.Context, jobID, fromStatus, resultCode string, at time.Time) (bool, error) {
+func (s *DatabaseScriptRunStore) ExpireJobIfStatus(ctx context.Context, jobID, fromStatus, resultCode, detail string, at time.Time) (bool, error) {
 	res, err := s.db.ExecContext(ctx, `UPDATE cfgms_script_run_jobs
-		SET status = $1, result_code = $1, completed_at = $2
-		WHERE job_id = $3 AND status = $4`, resultCode, at.UTC(), jobID, fromStatus)
+		SET status = $1, result_code = $1, completed_at = $2,
+		    stderr = CASE WHEN $5::text <> '' THEN $5::text ELSE stderr END
+		WHERE job_id = $3 AND status = $4`, resultCode, at.UTC(), jobID, fromStatus, detail)
 	if err != nil {
 		return false, fmt.Errorf("database: expire script run job: %w", err)
 	}
@@ -355,10 +356,45 @@ func rowsChanged(res sql.Result) (bool, error) {
 	return n > 0, nil
 }
 
+// ListUnfinishedRuns implements business.ScriptRunStore.
+func (s *DatabaseScriptRunStore) ListUnfinishedRuns(ctx context.Context, pendingBefore time.Time) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT r.run_id FROM cfgms_script_runs r
+		WHERE ((r.status = 'pending' AND r.created_at < $1)
+		    OR (r.status = 'running' AND EXISTS (SELECT 1 FROM cfgms_script_run_jobs j WHERE j.run_id = r.run_id)))
+		  AND NOT EXISTS (SELECT 1 FROM cfgms_script_run_jobs j
+			WHERE j.run_id = r.run_id AND j.status NOT IN `+terminalJobStatusesSQL+`)
+		ORDER BY r.created_at ASC`, pendingBefore.UTC())
+	if err != nil {
+		return nil, fmt.Errorf("database: list unfinished script runs: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var runIDs []string
+	for rows.Next() {
+		var runID string
+		if err := rows.Scan(&runID); err != nil {
+			return nil, fmt.Errorf("database: scan unfinished script run: %w", err)
+		}
+		runIDs = append(runIDs, runID)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("database: list unfinished script runs: %w", err)
+	}
+	return runIDs, nil
+}
+
 // UpdateRunStatus implements business.ScriptRunStore.
 func (s *DatabaseScriptRunStore) UpdateRunStatus(ctx context.Context, runID, status string) error {
 	if _, err := s.db.ExecContext(ctx, `UPDATE cfgms_script_runs SET status = $1 WHERE run_id = $2`, status, runID); err != nil {
 		return fmt.Errorf("database: update script run status: %w", err)
+	}
+	return nil
+}
+
+// FinishRun implements business.ScriptRunStore.
+func (s *DatabaseScriptRunStore) FinishRun(ctx context.Context, runID, status string) error {
+	if _, err := s.db.ExecContext(ctx, `UPDATE cfgms_script_runs SET status = $1
+		WHERE run_id = $2 AND status NOT IN ('completed', 'failed', 'cancelled')`, status, runID); err != nil {
+		return fmt.Errorf("database: finish script run: %w", err)
 	}
 	return nil
 }
