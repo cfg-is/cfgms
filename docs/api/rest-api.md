@@ -2887,6 +2887,8 @@ List the role configs of the target tenant (`tenant` query parameter).
 
 **Response:** `data` is the array of valid role configs. A role config that cannot be read or parsed is not omitted: it is reported in a top-level `errors` array, a sibling of `data`, with one `{name, reason}` item per broken role. `reason` is a fixed string (`malformed role config`), never the raw parse error. `errors` is absent when every role is readable.
 
+A role config that is applied to no steward because its selector names a tenant other than the role's own stays in `data` and carries `not_applied`, a string with a fixed reason. The field is computed on read, reports this case only, and is absent from every other role. `GET /api/v1/roles/{name}` returns the same field. To repair such a role, create it again under the same name with a selector without a tenant path.
+
 ```json
 {
   "data": [{"name": "web-servers", "selector": "os:linux"}],
@@ -2895,7 +2897,21 @@ List the role configs of the target tenant (`tenant` query parameter).
 }
 ```
 
-`cfg role ls` prints each reported role to stderr as a warning and still lists the valid roles.
+`cfg role ls` prints each reported role to stderr as a warning and still lists the valid roles. `cfg role ls` and `cfg role show` also print a warning to stderr for a role with `not_applied`.
+
+#### POST /api/v1/roles
+
+Create a role config in the target tenant (`tenant` query parameter). A create over an existing name replaces that role config.
+
+**Authentication:** Required
+**Required permission:** `role:write`
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request, as for [`POST /api/v1/accounts`](#post-apiv1accounts), with `permission="role:write"`
+in the challenge.
+
+**Request Body:** `name`, `selector` and `fragment` (a partial steward configuration).
+
+`selector` uses the [selector syntax](../administration/cli-selectors.md) without a tenant path: a role applies to stewards of its own tenant only. A selector that carries a tenant path, the role's own tenant included, is refused with `400` and code `INVALID_SELECTOR`. The message is the same whichever tenant the path names, and nothing is stored. A selector that does not parse is refused with the same code.
 
 ### Rollback Management
 
