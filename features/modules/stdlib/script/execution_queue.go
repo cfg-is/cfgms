@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cfgis/cfgms/pkg/logging"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
@@ -309,6 +310,21 @@ func (q *ExecutionQueue) LookupEntry(executionID string) (*QueueEntry, error) {
 		return nil, fmt.Errorf("failed to look up execution %s: %w", executionID, err)
 	}
 	return entry, nil
+}
+
+// HasActiveJobEntry reports whether the queue holds an active (queued or
+// dispatched) entry of deviceID that belongs to the run job jobID.
+func (q *ExecutionQueue) HasActiveJobEntry(deviceID, jobID string) (bool, error) {
+	entries, err := q.store.List(deviceID)
+	if err != nil {
+		return false, fmt.Errorf("failed to list active executions: %w", err)
+	}
+	for _, entry := range entries {
+		if id, _ := entry.Metadata["job_id"].(string); id == jobID {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // MaxAge is how long a queued execution waits before it expires, unless it
@@ -627,18 +643,19 @@ func (q *ExecutionQueue) backgroundMaintenance() {
 	}
 }
 
-// performMaintenance expires stale queued entries and re-queues timed-out dispatched entries.
+// performMaintenance expires stale queued entries and re-queues timed-out
+// dispatched entries. A failed step is logged and tried again on the next cycle;
+// it does not stop the other step.
 func (q *ExecutionQueue) performMaintenance() {
-	// Expire queued entries past their TTL.
-	// CleanupExpired errors are intentionally ignored: the InMemoryQueueStore never
-	// errors here, and a future durable store failure leaves entries in a safe state
-	// (they remain queued and will be expired on the next maintenance cycle).
-	_, _ = q.store.CleanupExpired() //nolint:errcheck // best-effort background cleanup; entries stay safe on error
-
-	// Re-queue dispatched entries that never received a completion callback.
-	// RequeueStale errors are intentionally ignored for the same reason: a failure
-	// leaves dispatched entries in place and they will be retried next cycle.
-	_, _ = q.store.RequeueStale(q.dispatchTimeout) //nolint:errcheck // best-effort background maintenance; entries stay safe on error
+	logger := logging.ForModule("script").WithField("component", "execution_queue")
+	if _, err := q.store.CleanupExpired(); err != nil {
+		logger.Error("Execution queue maintenance failed to expire queued executions",
+			"error", logging.SanitizeLogValue(err.Error()))
+	}
+	if _, err := q.store.RequeueStale(q.dispatchTimeout); err != nil {
+		logger.Error("Execution queue maintenance failed to re-queue timed-out executions",
+			"error", logging.SanitizeLogValue(err.Error()))
+	}
 }
 
 // Stop halts the background maintenance goroutine. Safe to call more than once.

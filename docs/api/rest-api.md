@@ -1258,7 +1258,9 @@ controller ended it: `rejected`, `not_delivered`, `refused`, `locked_run_unsuppo
 `deduplicated`, `expired` or `no_result`. `result_detail`
 carries the controller's text for an outcome it assigned itself: `expired, not run` (a steward
 action), `expired in the queue, no record that it was sent` (a script job), `sent, no
-result reported`, `refused: locked down`, `steward too old: it does not support this action`,
+result reported`, `its queue entry ended, the controller holds no result` (a script job),
+`starting its run did not finish, the controller holds no result` (a script job), `refused: locked
+down`, `steward too old: it does not support this action`,
 `not run: the same script run was already queued for this device`, `this steward's version cannot
 run a library script while it is locked down; update the steward`, or
 `rejected by steward: <reason>`, which names the steward's refusal code. The steward's raw error
@@ -1300,8 +1302,18 @@ when a job failed, expired or reported no result, and `completed` otherwise.
 A script job (inline command or library script) whose queue entry expired (24 hours after it was
 queued, by default) ends `no_result` with `result_detail` `sent, no result reported` when the
 controller recorded sending its command (the command may have run), and otherwise `expired` with
-`result_detail` `expired in the queue, no record that it was sent`. Both carry a completion time and
-count as failed when the run's status is computed. A job that already ended is never changed. While a
+`result_detail` `expired in the queue, no record that it was sent`. When the queue holds an entry of
+the job that ended in another way, but the controller could not store the job's outcome at that
+moment (for example during a database outage), the job is closed later, once it is older than that
+queue limit, as `no_result` with `result_detail` `its queue entry ended, the controller holds no
+result`. A job for which the controller had already stored `refused`, `rejected`, `not_delivered` or
+`locked_run_unsupported` ends `failed` with that `result_code` instead, however its queue entry
+ended. A script job that has no queue entry while its run is still `pending` past that limit belongs
+to a start that stopped midway, for example because the controller stopped: it ends `no_result` with
+`result_detail` `starting its run did not finish, the controller holds no result`, or `cancelled`
+when the controller had already stored `deduplicated` for it. All of these carry a completion time
+and, except a `cancelled` one, count as failed when the run's status is computed. A job that already
+ended is never changed, also not by a cancel of its run. While a
 script job is open, `dispatched_at` is the time its command was first handed to the steward; it is
 absent until then.
 

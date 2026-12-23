@@ -167,8 +167,8 @@ func (s *sharedRunStore) ListStaleActionJobs(pendingBefore, dispatchedBefore tim
 	return jobs, nil
 }
 
-func (s *sharedRunStore) ExpireJobIfStatus(jobID string, fromStatus JobStatus, resultCode string, at time.Time) (bool, error) {
-	return s.store.ExpireJobIfStatus(context.Background(), jobID, string(fromStatus), resultCode, at)
+func (s *sharedRunStore) ExpireJobIfStatus(jobID string, fromStatus JobStatus, resultCode, detail string, at time.Time) (bool, error) {
+	return s.store.ExpireJobIfStatus(context.Background(), jobID, string(fromStatus), resultCode, detail, at)
 }
 
 func (s *sharedRunStore) StampJobSent(jobID string, at time.Time) (bool, error) {
@@ -197,6 +197,14 @@ func (s *sharedRunStore) ListOpenScriptJobs(createdBefore time.Time) ([]*JobReco
 		jobs = append(jobs, fromBusinessJob(b))
 	}
 	return jobs, nil
+}
+
+func (s *sharedRunStore) ListUnfinishedRuns(pendingBefore time.Time) ([]string, error) {
+	return s.store.ListUnfinishedRuns(context.Background(), pendingBefore)
+}
+
+func (s *sharedRunStore) FinishRun(runID string, status RunStatus) error {
+	return s.store.FinishRun(context.Background(), runID, string(status))
 }
 
 func (s *sharedRunStore) UpdateRunStatus(runID string, status RunStatus) error {
@@ -414,7 +422,8 @@ func (s *sharedQueueStore) Cancel(deviceID, executionID string) error {
 }
 
 func (s *sharedQueueStore) RequeueStale(dispatchTimeout time.Duration) (int, error) {
-	return s.store.RequeueStale(context.Background(), time.Now().Add(-dispatchTimeout))
+	now := time.Now()
+	return s.store.RequeueStale(context.Background(), now.Add(-dispatchTimeout), now)
 }
 
 func (s *sharedQueueStore) CleanupExpired() (int, error) {

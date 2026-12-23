@@ -195,9 +195,13 @@ type RunCompletionSink interface {
 	// queued under.
 	RecordJobRetry(ctx context.Context, runID, jobID, executionID string) error
 	// ExpireScriptJobs closes the tracked script jobs whose queue entry expired
-	// ("expired" when there is no record of a send, "no_result" when sent) and
+	// ("expired" when there is no record of a send, "no_result" when sent), and
+	// those whose entry ended without an outcome being recorded on the job. It
 	// returns the jobs this caller closed, each to exactly one caller.
 	ExpireScriptJobs(ctx context.Context, now time.Time) ([]ExpiredActionJob, error)
+	// FinishRuns advances every unfinished run whose jobs have all ended but whose
+	// status was not brought up to date when the last one did.
+	FinishRuns(ctx context.Context, now time.Time) error
 }
 
 // ExpiredActionJob describes a steward action closed without a steward result.
@@ -1735,8 +1739,8 @@ func (d *Dispatcher) handleCompletionEvent(ctx context.Context, event *controlpl
 	}
 	shouldRetry = d.retryAfterAck(deviceID, executionID, ackErr, shouldRetry)
 
-	if shouldRetry && meta.origQE != nil {
-		d.requeueIdempotent(ctx, deviceID, meta)
+	if shouldRetry {
+		shouldRetry = d.requeueIdempotent(ctx, deviceID, meta)
 	}
 
 	// Advance run/job tracking only when not retrying. On retry, the job remains
@@ -1943,7 +1947,12 @@ func (d *Dispatcher) captureCompletionMeta(deviceID, executionID string) complet
 // count. The run/job tracking record is NOT advanced yet — it will be updated
 // when the retry completes (success or second failure). The job does record the
 // retry's execution id, so that the expiry sweep finds the retry's queue entry.
-func (d *Dispatcher) requeueIdempotent(ctx context.Context, deviceID string, m completionMeta) {
+// It reports false when no retry will run, for instance because another run's
+// identical execution is queued: the reported failure is then the job's outcome.
+func (d *Dispatcher) requeueIdempotent(ctx context.Context, deviceID string, m completionMeta) bool {
+	if m.origQE == nil {
+		return false
+	}
 	retryQE := m.origQE.RetryCopy(uuid.New().String())
 	retryQE.Metadata["retry_count"] = m.retryCount + 1
 	if err := d.queue.QueueExecution(deviceID, retryQE); err != nil {
@@ -1951,12 +1960,16 @@ func (d *Dispatcher) requeueIdempotent(ctx context.Context, deviceID string, m c
 			"device_id", logging.SanitizeLogValue(deviceID),
 			"execution_id", logging.SanitizeLogValue(retryQE.ExecutionID),
 			"error", logging.SanitizeLogValue(err.Error()))
-		return
+		// The failed execution's own entry can still be active (its acknowledgement
+		// failed): it is sent again and reports the outcome.
+		active, stateErr := d.queue.ActiveEntryState(deviceID, m.origQE.ExecutionID)
+		return stateErr == nil && active != ""
 	}
 	d.logger.Info("Re-queued idempotent execution after failure",
 		"device_id", logging.SanitizeLogValue(deviceID),
 		"execution_id", logging.SanitizeLogValue(retryQE.ExecutionID))
 	d.recordRetry(ctx, retryQE.ExecutionID, m)
+	return true
 }
 
 // recordRetry records the retry's execution id on its run job. A failure is
@@ -2356,7 +2369,8 @@ func stewardActionResultCode(event *controlplaneTypes.Event, commandFailed bool)
 }
 
 // sweepActionJobs closes the jobs that will never report: steward-action jobs,
-// which it also audits, and tracked script jobs. Every node runs this on its
+// which it also audits, and tracked script jobs. It then finishes the runs whose
+// jobs have all ended. Every node runs this on its
 // poll loop; the run store's compare-and-set returns a closed job to exactly one
 // caller, so each is logged and audited exactly once.
 func (d *Dispatcher) sweepActionJobs(ctx context.Context) {
@@ -2370,6 +2384,10 @@ func (d *Dispatcher) sweepActionJobsAt(ctx context.Context, now time.Time) {
 	}
 	d.expireStewardActionJobs(ctx, now)
 	d.expireScriptJobs(ctx, now)
+	if err := d.runSink.FinishRuns(ctx, now); err != nil {
+		d.logger.Error("Failed to finish runs whose jobs have all ended",
+			"error", logging.SanitizeLogValue(err.Error()))
+	}
 }
 
 // expireStewardActionJobs is the steward-action part of the sweep.
