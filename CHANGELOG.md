@@ -380,6 +380,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A selector that gives a single-value term more than once is refused (Issue #7334). `name:` (a bare
+  hostname included), `os:`, `platform:`, `arch:` and each `dna.<key>:` take one value. Before, the
+  last value silently replaced the earlier ones, so the selector acted on other stewards than the one
+  who wrote it meant; a tenant path with a space before its separator (`client-1 / name:web-01`) was
+  read this way too. Every route and command that takes a selector now refuses it like any selector
+  that does not parse, and nothing runs. Upgrading: a stored role config with such a selector applies
+  to no steward. Its resources leave the resolved configuration and are no longer enforced; what is
+  already on a host is not removed. `GET /api/v1/roles`, `GET /api/v1/roles/{name}`, `cfg role ls` and
+  `cfg role show` report such a role, and any stored role whose selector does not parse, with
+  `not_applied`. Create the role again with a corrected selector, or correct the file at the git
+  origin when git sync wrote the role. A stored schedule or trigger whose `targets` input repeats a
+  term fails at each fire with nothing queued; correct its `targets` with
+  `PUT /api/v1/triggers/{id}`, or delete the trigger and create it again.
+
 - A role config applies only where its selector says, within its own tenant (Issue #7302). Before, a
   selector with a tenant path was accepted and the path was ignored, so the role reached every
   steward of its own tenant that the rest of the selector matched. `POST /api/v1/roles` and `cfg
