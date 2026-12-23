@@ -37,12 +37,14 @@ func TestNormalizeDesired_AcceptedModes(t *testing.T) {
 		{"mode string with more leading zeros", fields{"mode": "000640"}, fields{"mode": "0640"}},
 		{"mode string one digit", fields{"mode": "7"}, fields{"mode": "07"}},
 		{"mode string upper bound", fields{"mode": "777"}, fields{"mode": "0777"}},
-		{"mode string zero stays as declared", fields{"mode": "0000"}, fields{"mode": "0000"}},
+		{"mode string zero is left out", fields{"mode": "0000"}, fields{}},
+		{"mode number zero is left out", fields{"mode": 0}, fields{}},
 		{"mode number", fields{"mode": 0640}, fields{"mode": "0640"}},
 		{"permissions int", fields{"permissions": 0640}, fields{"permissions": 0640}},
 		{"permissions int64", fields{"permissions": int64(0640)}, fields{"permissions": 0640}},
 		{"permissions uint64", fields{"permissions": uint64(0640)}, fields{"permissions": 0640}},
-		{"permissions zero", fields{"permissions": 0}, fields{"permissions": 0}},
+		{"permissions zero is left out", fields{"permissions": 0}, fields{}},
+		{"both zero are left out", fields{"permissions": 0, "mode": "0"}, fields{}},
 		{"permissions upper bound", fields{"permissions": 511}, fields{"permissions": 0777}},
 		{"permissions decimal in range", fields{"permissions": 400}, fields{"permissions": 0620}},
 		{"both with the same value", fields{"permissions": 0640, "mode": "640"}, fields{"permissions": 0640, "mode": "0640"}},
@@ -123,11 +125,20 @@ func TestNormalizeDesired_RefusedModes(t *testing.T) {
 }
 
 func TestNormalizeDesired_ConflictingPermissionsAndMode(t *testing.T) {
-	declared := fields{"permissions": 0640, "mode": "0600"}
-	_, err := normalize(t, declared)
-	require.ErrorIs(t, err, ErrInvalidPermissions)
-	assert.ErrorContains(t, err, "permissions 0640 and mode 0600")
-	assert.Equal(t, fields{"permissions": 0640, "mode": "0600"}, declared)
+	for _, tt := range []struct {
+		declared fields
+		want     string
+	}{
+		{fields{"permissions": 0640, "mode": "0600"}, "permissions 0640 and mode 0600"},
+		{fields{"permissions": 0, "mode": "0640"}, "permissions 0 and mode 0640"},
+		{fields{"permissions": 0640, "mode": "0000"}, "permissions 0640 and mode 0"},
+	} {
+		before := maps.Clone(tt.declared)
+		_, err := normalize(t, tt.declared)
+		require.ErrorIs(t, err, ErrInvalidPermissions)
+		assert.ErrorContains(t, err, tt.want)
+		assert.Equal(t, before, tt.declared, "the input must not be changed")
+	}
 }
 
 // Get reports nothing about an absent resource but its state and type, so a declared
