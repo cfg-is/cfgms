@@ -1638,7 +1638,7 @@ after (Issue #7273). `GET /runs/{id}` and the run list return the text as before
   writes to the file wait while it is compacted, so only a file of at most 64 MiB is. A
   transaction that reads before it writes, such as the rotation of a registration
   token, fails in that time instead of waiting, changes nothing and can be repeated.
-  For a larger one the controller logs a warning once per start: its texts are
+  For a larger file the controller logs a warning once per start: its texts are
   encrypted, and its free space may hold older bytes until SQLite reuses it. To compact
   such a file, stop the controller and run
   `sqlite3 -bail <file> "VACUUM; DELETE FROM script_run_text_erase;"`. A controller
