@@ -4,8 +4,11 @@
 package quic
 
 import (
+	"context"
 	"crypto/tls"
+	"maps"
 	"net"
+	"slices"
 	"sync"
 	"time"
 
@@ -26,51 +29,65 @@ type Conn struct {
 	closeOnce  sync.Once
 	closeErr   error
 	onClose    func()
-	// grace, when set, defers the connection-level close after Close so data
-	// already written can be delivered. Nil closes the connection immediately.
-	grace *graceTracker
+	// deferClose delays the connection-level close after Close so data already
+	// written can be delivered. Only a listener sets it, because it tracks the
+	// connection and closes it when the listener closes first.
+	deferClose bool
 }
 
-// graceTracker tracks connections whose CONNECTION_CLOSE is deferred so the
-// owning listener can close them all when it shuts down.
-type graceTracker struct {
-	mu      sync.Mutex
-	closing bool
-	pending map[*quicgo.Conn]struct{}
+// closeParallelism bounds how many connections closeAll closes at a time.
+const closeParallelism = 64
+
+// connTracker holds the open connections of a listener so that the listener can
+// close them all before its transport, which would end them without telling the
+// peer.
+type connTracker struct {
+	mu   sync.Mutex
+	open map[*quicgo.Conn]struct{}
 }
 
-func newGraceTracker() *graceTracker {
-	return &graceTracker{pending: make(map[*quicgo.Conn]struct{})}
+func newConnTracker() *connTracker {
+	return &connTracker{open: make(map[*quicgo.Conn]struct{})}
 }
 
-// add registers qc for a deferred close; false means the tracker is already
-// shut down and the caller must close immediately.
-func (g *graceTracker) add(qc *quicgo.Conn) bool {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.closing {
-		return false
+// add tracks qc until it ends.
+func (t *connTracker) add(qc *quicgo.Conn) {
+	t.mu.Lock()
+	t.open[qc] = struct{}{}
+	t.mu.Unlock()
+	context.AfterFunc(qc.Context(), func() { t.remove(qc) })
+}
+
+func (t *connTracker) remove(qc *quicgo.Conn) {
+	t.mu.Lock()
+	delete(t.open, qc)
+	t.mu.Unlock()
+}
+
+func (t *connTracker) len() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.open)
+}
+
+// closeAll closes every tracked connection and returns when all of them have
+// ended. A connection stays tracked until then, so a concurrent second call
+// waits for it too.
+func (t *connTracker) closeAll() {
+	t.mu.Lock()
+	open := slices.Collect(maps.Keys(t.open))
+	t.mu.Unlock()
+
+	var wg sync.WaitGroup
+	limit := make(chan struct{}, closeParallelism)
+	for _, qc := range open {
+		limit <- struct{}{}
+		wg.Go(func() {
+			_ = qc.CloseWithError(0, "")
+			<-limit
+		})
 	}
-	g.pending[qc] = struct{}{}
-	return true
-}
-
-func (g *graceTracker) remove(qc *quicgo.Conn) {
-	g.mu.Lock()
-	delete(g.pending, qc)
-	g.mu.Unlock()
-}
-
-// closeAll closes every pending connection and refuses further deferrals.
-func (g *graceTracker) closeAll() {
-	g.mu.Lock()
-	g.closing = true
-	pending := g.pending
-	g.pending = make(map[*quicgo.Conn]struct{})
-	g.mu.Unlock()
-	for qc := range pending {
-		_ = qc.CloseWithError(0, "")
-	}
+	wg.Wait()
 }
 
 // Compile-time check that Conn implements net.Conn.
@@ -115,9 +132,9 @@ const closeGrace = time.Second
 // closeGrace elapses. CONNECTION_CLOSE discards stream data the peer has not
 // yet received, so closing it immediately lost gRPC's final status trailers
 // and a refused client saw a transport error instead of the status. Closing at
-// the connection level still gives the peer a prompt signal after the QUIC
-// listener is closed, which a stream-only close does not (the peer would wait
-// for the ~90s idle timeout).
+// the connection level gives the peer a prompt signal, which a stream-only
+// close does not (the peer would wait for the ~90s idle timeout). A listener
+// that closes first ends the connection itself, without the grace period.
 //
 // The returned error is the stream close error only; the result of the
 // deferred connection close is not reported. With a grace period the listener
@@ -125,7 +142,7 @@ const closeGrace = time.Second
 func (c *Conn) Close() error {
 	c.closeOnce.Do(func() {
 		c.closeErr = c.stream.Close()
-		if c.grace != nil && c.grace.add(c.quicConn) {
+		if c.deferClose && c.quicConn.Context().Err() == nil {
 			go func() {
 				t := time.NewTimer(closeGrace)
 				defer t.Stop()
@@ -133,7 +150,6 @@ func (c *Conn) Close() error {
 				case <-c.quicConn.Context().Done():
 				case <-t.C:
 				}
-				c.grace.remove(c.quicConn)
 				_ = c.quicConn.CloseWithError(0, "")
 				// The slot is held until the QUIC connection is actually closed so
 				// MaxConnections keeps bounding live connections.

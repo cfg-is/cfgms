@@ -410,6 +410,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Stewards reconnect at once after a controller stop (Issue #7364). A controller that stops now closes
+  the connection of every connected steward. Before, a steward noticed the stop only when its idle
+  timeout ended, 30 to 40 seconds later in measured runs, and a `sync_config` or `sync_dna` that
+  arrived in that time failed.
+
 - A selector that gives a single-value term more than once is refused (Issue #7334). `name:` (a bare
   hostname included), `os:`, `platform:`, `arch:` and each `dna.<key>:` take one value. Before, the
   last value silently replaced the earlier ones, so the selector acted on other stewards than the one
