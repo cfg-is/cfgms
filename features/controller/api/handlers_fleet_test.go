@@ -5,10 +5,12 @@ package api
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -282,7 +284,7 @@ func TestLateLostRecord_KeepsServedStewardActive(t *testing.T) {
 	require.True(t, moved)
 	rec, err := st.GetSteward(ctx, id)
 	require.NoError(t, err)
-	require.Eventually(t, func() bool { return time.Now().After(rec.LastSeen) }, 5*time.Second, time.Millisecond)
+	waitPast(t, rec.LastSeen)
 
 	// Within the store write interval: the record stays lost.
 	require.True(t, server.controllerService.RecordHeartbeat(id, "v1.0", time.Now()))
@@ -300,8 +302,138 @@ func TestLateLostRecord_KeepsServedStewardActive(t *testing.T) {
 	assert.Equal(t, "active", info.Status, "compliance")
 }
 
+// peerServedSteward is a steward that a peer node serves: this server has its record in the
+// shared store and, when loaded, the entry of a start before the peer's heartbeats.
+type peerServedSteward struct {
+	server *Server
+	store  business.StewardStore
+	id     string
+	key    string
+	dbPath string
+}
+
+// newPeerServedSteward registers the steward an hour ago and records a heartbeat, both
+// through a peer node, with this server not serving it.
+func newPeerServedSteward(t *testing.T, loaded bool) *peerServedSteward {
+	t.Helper()
+	p := &peerServedSteward{server: setupTestServer(t), id: "s-peer", dbPath: filepath.Join(t.TempDir(), "stewards.db")}
+	seedTenantTree(t, p.server)
+	st := newTestSQLiteStewardStoreAt(t, p.dbPath)
+	p.store = st
+	p.server.SetStewardStore(st)
+	p.server.controllerService.SetStewardStore(st)
+	p.key = NewEphemeralTestKey(t, p.server, []string{"steward:read", "steward:list"}, "msp-a", 5*time.Minute)
+
+	seedSteward(t, st, &business.StewardRecord{ID: p.id, TenantID: "msp-a", Status: business.StewardStatusActive})
+	p.setRecordTime(t, "registered_at", time.Hour)
+	if loaded {
+		require.NoError(t, p.server.controllerService.LoadFromStorage(context.Background()))
+	}
+	_, known := p.server.controllerService.GetStewardInfo(p.id)
+	require.Equal(t, loaded, known)
+	require.NoError(t, st.UpdateHeartbeat(context.Background(), p.id, "v1.0"))
+	return p
+}
+
+// setRecordTime moves a time column of the steward's record to age ago. The store stamps
+// these columns itself, so an old value can only be made in its database.
+func (p *peerServedSteward) setRecordTime(t *testing.T, column string, age time.Duration) {
+	t.Helper()
+	db, err := sql.Open("sqlite", p.dbPath)
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	res, err := db.Exec("UPDATE stewards SET "+column+" = ? WHERE id = ?", time.Now().Add(-age).UTC().Format(time.RFC3339Nano), p.id)
+	require.NoError(t, err)
+	n, err := res.RowsAffected()
+	require.NoError(t, err)
+	require.EqualValues(t, 1, n)
+}
+
+// recordHeartbeatAge makes the last heartbeat in the record age old and returns its time.
+func (p *peerServedSteward) recordHeartbeatAge(t *testing.T, age time.Duration) time.Time {
+	t.Helper()
+	p.setRecordTime(t, "last_heartbeat_at", age)
+	rec, err := p.store.GetSteward(context.Background(), p.id)
+	require.NoError(t, err)
+	return rec.LastHeartbeatAt
+}
+
+// TestPeerServedSteward_HeartbeatTimeFromRecord: a node that does not serve a steward,
+// with no entry for it or with an old one, reports the last heartbeat in its record: in
+// the fleet health buckets, the list, the detail and the fleet query that osquery results
+// and selectors read.
+func TestPeerServedSteward_HeartbeatTimeFromRecord(t *testing.T) {
+	for name, loaded := range map[string]bool{"no entry": false, "old entry": true} {
+		t.Run(name, func(t *testing.T) {
+			p := newPeerServedSteward(t, loaded)
+			assertTimes := func(want time.Time, health fleetHealthData) {
+				t.Helper()
+				assert.Equal(t, health, extractFleetHealth(t, getFleetHealthWithTenant(p.server, "msp-a")), "fleet health")
+				code, detail := getStewardJSON(t, p.server, p.key, p.id)
+				require.Equal(t, http.StatusOK, code)
+				assert.True(t, detail.LastSeen.Equal(want), "detail last_seen %v, want %v", detail.LastSeen, want)
+				for _, query := range []string{"", "?q=id:" + p.id} {
+					listed := listedStewards(t, p.server, p.key, query)
+					require.Len(t, listed, 1)
+					assert.True(t, listed[0].LastSeen.Equal(want), "list%s last_seen %v, want %v", query, listed[0].LastSeen, want)
+				}
+				results, err := p.server.fleetQuery.Search(context.Background(), fleet.Filter{DeviceID: p.id})
+				require.NoError(t, err)
+				require.Len(t, results, 1)
+				assert.True(t, results[0].LastHeartbeat.Equal(want), "fleet query")
+			}
+			assertTimes(p.recordHeartbeatAge(t, 20*time.Second), fleetHealthData{Healthy: 1})
+			beat := p.recordHeartbeatAge(t, 6*time.Minute)
+			assertTimes(beat, fleetHealthData{Degraded: 1})
+
+			// The time of loss is not shown as the last heartbeat.
+			moved, err := p.store.TransitionStewardStatus(context.Background(), p.id, business.StewardStatusLost, business.StewardStatusActive)
+			require.NoError(t, err)
+			require.True(t, moved)
+			assertTimes(beat, fleetHealthData{Unreachable: 1})
+		})
+	}
+}
+
+// TestStewardWithoutHeartbeat_ListAndDetailAgree: a steward that has sent no heartbeat
+// shows its registration in the list and in the detail, also after a change of status.
+func TestStewardWithoutHeartbeat_ListAndDetailAgree(t *testing.T) {
+	p := newPeerServedSteward(t, false)
+	const id = "s-never"
+	seedSteward(t, p.store, &business.StewardRecord{ID: id, TenantID: "msp-a", Status: business.StewardStatusRegistered})
+	rec, err := p.store.GetSteward(context.Background(), id)
+	require.NoError(t, err)
+	waitPast(t, rec.LastSeen)
+	_, err = p.store.TransitionStewardStatus(context.Background(), id, business.StewardStatusLost, business.StewardStatusRegistered)
+	require.NoError(t, err)
+
+	code, detail := getStewardJSON(t, p.server, p.key, id)
+	require.Equal(t, http.StatusOK, code)
+	listed := listedStewards(t, p.server, p.key, "?q=id:"+id)
+	require.Len(t, listed, 1)
+	assert.True(t, detail.LastSeen.Equal(rec.RegisteredAt), "detail %v, registered %v", detail.LastSeen, rec.RegisteredAt)
+	assert.True(t, listed[0].LastSeen.Equal(rec.RegisteredAt), "list %v, registered %v", listed[0].LastSeen, rec.RegisteredAt)
+}
+
+// waitPast returns once the clock is past at.
+func waitPast(t *testing.T, at time.Time) {
+	t.Helper()
+	require.Eventually(t, func() bool { return time.Now().After(at) }, 5*time.Second, time.Millisecond)
+}
+
 // listedStatuses returns the status of each steward GET /api/v1/stewards lists, by ID.
 func listedStatuses(t *testing.T, server *Server, key, query string) map[string]string {
+	t.Helper()
+	listed := listedStewards(t, server, key, query)
+	out := make(map[string]string, len(listed))
+	for _, s := range listed {
+		out[s.ID] = s.Status
+	}
+	return out
+}
+
+// listedStewards returns the rows of GET /api/v1/stewards.
+func listedStewards(t *testing.T, server *Server, key, query string) []StewardInfo {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/stewards"+query, nil)
 	req.Header.Set("X-API-Key", key)
@@ -312,11 +444,7 @@ func listedStatuses(t *testing.T, server *Server, key, query string) map[string]
 		Data []StewardInfo `json:"data"`
 	}
 	require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
-	out := make(map[string]string, len(resp.Data))
-	for _, s := range resp.Data {
-		out[s.ID] = s.Status
-	}
-	return out
+	return resp.Data
 }
 
 // fleetTestStewardProvider backs MemoryQuery with a fixed steward list for resolve tests.

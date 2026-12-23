@@ -88,9 +88,11 @@ func backfillAuditEntries(ctx context.Context, db *sql.DB) error {
 	return nil
 }
 
-// backfillPushRecords adds the authorized-target column to a pre-existing
-// push_records table. Existing rows read back with no targets, so a pending
-// push written before the column existed is failed on resume. Idempotent.
+// backfillPushRecords adds the authorized-target and crossing-boundary columns to a
+// pre-existing push_records table. A row written before the first column existed reads
+// back with no targets, so a pending push is failed on resume. A row written before the
+// second reads back with an unknown crossing boundary, so it is not delivered below root
+// after the request. Idempotent.
 func backfillPushRecords(ctx context.Context, db *sql.DB) error {
 	exists, err := tableExists(ctx, db, "push_records")
 	if err != nil {
@@ -99,16 +101,21 @@ func backfillPushRecords(ctx context.Context, db *sql.DB) error {
 	if !exists {
 		return nil
 	}
-	present, err := columnExists(ctx, db, "push_records", "target_steward_ids")
-	if err != nil {
-		return fmt.Errorf("sqlite: push record back-fill column probe failed: %w", err)
-	}
-	if present {
-		return nil
-	}
-	const ddl = `ALTER TABLE push_records ADD COLUMN target_steward_ids TEXT NOT NULL DEFAULT ''`
-	if _, err := db.ExecContext(ctx, ddl); err != nil {
-		return fmt.Errorf("sqlite: push_records back-fill failed: %w\nSQL: %s", err, ddl)
+	for _, c := range [][2]string{
+		{"target_steward_ids", `ALTER TABLE push_records ADD COLUMN target_steward_ids TEXT NOT NULL DEFAULT ''`},
+		{"crossing_boundary", `ALTER TABLE push_records ADD COLUMN crossing_boundary TEXT NOT NULL DEFAULT ''`},
+	} {
+		column, ddl := c[0], c[1]
+		present, err := columnExists(ctx, db, "push_records", column)
+		if err != nil {
+			return fmt.Errorf("sqlite: push record back-fill column probe failed (%s): %w", column, err)
+		}
+		if present {
+			continue
+		}
+		if _, err := db.ExecContext(ctx, ddl); err != nil {
+			return fmt.Errorf("sqlite: push_records back-fill failed: %w\nSQL: %s", err, ddl)
+		}
 	}
 	return nil
 }
@@ -1038,6 +1045,7 @@ func initializeSchema(ctx context.Context, db *sql.DB) error {
 			initiated_by TEXT NOT NULL,
 			data         BLOB NOT NULL,
 			target_steward_ids TEXT NOT NULL DEFAULT '',
+			crossing_boundary  TEXT NOT NULL DEFAULT '',
 			created_at   TEXT NOT NULL,
 			updated_at   TEXT NOT NULL
 		)`,

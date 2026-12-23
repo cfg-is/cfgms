@@ -467,11 +467,19 @@ func (s *Server) approvalNotStored(w http.ResponseWriter, r *http.Request, st *C
 	return ApprovalPlan{}, false
 }
 
-// approvalLogFields are the sanitized identifiers of a (tenant, kind, id, version) and
-// err, for a log line of a failed approve.
+// approvalLogFields are the identifiers of a (tenant, kind, id, version) and err, for a
+// log line of a failed approval read, write or withdrawal. A record being approved holds
+// the approver's principal ID, and CodeQL's go/clear-text-logging follows a struct's
+// fields together, so the identifiers go through logging.RedactedID, the barrier it
+// recognises (the operator's unredacted-values setting shows them in full; the audit
+// event names them in full). The kind is one of two fixed names.
 func approvalLogFields(a *ContentApproval, err error) []any {
-	return []any{"tenant", logging.SanitizeLogValue(a.TenantID), "kind", logging.SanitizeLogValue(string(a.Kind)),
-		"id", logging.SanitizeLogValue(a.ContentID), "version", logging.SanitizeLogValue(a.Version),
+	kind := "script"
+	if a.Kind == LibraryKindWorkflow {
+		kind = "workflow"
+	}
+	return []any{"tenant", logging.RedactedID(a.TenantID), "kind", kind,
+		"id", logging.RedactedID(a.ContentID), "version", logging.RedactedID(a.Version),
 		"error", logging.SanitizeLogValue(err.Error())}
 }
 

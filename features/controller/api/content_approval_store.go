@@ -386,9 +386,11 @@ func (a *ContentApproval) validate() error {
 	case a.TenantID == "", a.ContentID == "", a.Version == "", a.ContentHash == "", a.ApprovedBy == "":
 		return errors.New("content approval store: tenant, content id, version, hash and approver are required")
 	case !a.Kind.Valid():
-		return fmt.Errorf("content approval store: unknown library kind %q", string(a.Kind))
+		// The record holds the approver's principal ID; an error of it never quotes its
+		// fields, so it may be logged (approvalLogFields).
+		return errors.New("content approval store: unknown library kind")
 	case !a.Method.Valid():
-		return fmt.Errorf("content approval store: unknown approval method %q", string(a.Method))
+		return errors.New("content approval store: unknown approval method")
 	}
 	return nil
 }

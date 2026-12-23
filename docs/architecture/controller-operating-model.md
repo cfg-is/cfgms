@@ -381,9 +381,9 @@ A device-level resource always wins. A role resource overrides cluster-policies 
 
 | Status | Meaning |
 |--------|---------|
-| `present-with-live-owner` | Resource exists in the registry and its owner steward has a heartbeat within the last 60 s. Healthy. |
+| `present-with-live-owner` | Resource exists in the registry and its owner steward is not `lost` and has a heartbeat within the last 60 s, or within the last 90 s when it is taken from the durable record. Healthy. |
 | `declared-but-missing` | Resource declared in `cluster-policies` but no steward has published a `resource_owner.<role>` DNA attribute for it (create-coverage gap). Non-owner stewards' compliant-by-delegation abstain is **not safe** for this resource. |
-| `orphan-dead-owner` | Registry entry exists but the owner steward's last heartbeat exceeds 60 s (`DeadOwnerStaleThreshold`, matching the 3-missed-heartbeat offline timeout from epic #1664). Resource is orphaned. |
+| `orphan-dead-owner` | Registry entry exists but the owner steward is `lost`, or its last heartbeat is older than 60 s (`DeadOwnerStaleThreshold`, matching the 3-missed-heartbeat offline timeout from epic #1664). For a heartbeat taken from the durable record (another node received it, or this node before it restarted) the limit is 90 s, because a node writes heartbeats to the record at most every 30 s. Resource is orphaned. |
 | `split-brain` | Two or more cluster members report different `resource_owner.<role>` values for the same role. All distinct claims are listed in `all_owner_claims`. |
 
 Non-healthy statuses surface as `health.Alert` entries (critical for missing/split-brain, warning for dead-owner) and `health.ComponentHealth` entries in the response. Detection is on-demand (no background poll): the endpoint scans the current DNA snapshot and config store on each call.
@@ -774,6 +774,8 @@ The fleet registry is backed by a `StewardStore` (see `pkg/storage/interfaces/bu
 - An entry that is `registered` with a record that is `active` shows `active`: the steward registered on this node and connected to a peer node.
 - An entry that is `registered` or `active` with a record that is `lost` is decided by two times. The *time of loss* is the record's `last_seen`, which a transition to `lost` sets. The *last contact* is when this node last received a registration, connect or heartbeat from the steward (`StewardInfo.LastContact`, this node's clock, never the send time in the heartbeat). With no contact since the time of loss, the steward is `lost`. With a later contact, another node wrote the `lost` late, and the steward keeps the entry's status for as long as that contact is no older than the 60-second offline threshold. After that it is `lost`: the contact may not have reached the record, and the monitor does not write a second `lost` for a steward that then goes silent. A record without a time of loss does not change the status.
 - Any other entry keeps its own status.
+
+**Heartbeat time**: the last heartbeat that is shown with the status (`last_seen`, the `healthy` and `degraded` counts, cluster owner liveness) is the one this node received, until the steward has been silent here for 60 seconds and the durable record holds a later heartbeat that this node did not write. Then it is the record's `last_heartbeat_at` (`StewardInfo.UseRecordedHeartbeat`), as it is for a steward with no entry on this node, and for one loaded at startup until it connects or heartbeats here. The two times are compared across controller clocks. The record's `last_seen` is not used, because a change of status sets it.
 
 **Skew window**: when a steward moves to this node, the node it left writes `lost` about one offline threshold later, after this node's latest contact, so the steward shows `lost` here, and on a node that only registered it, until this node next writes a heartbeat to the record, which makes the record `active`. A node writes at most one heartbeat per steward every 30 seconds, so the window is at most 30 seconds plus one heartbeat interval. The time of loss is the writing node's clock and the last contact is this node's clock, so clock skew between the nodes can lengthen or shorten the part of the window in which the steward shows `lost`; keep controller clocks synchronized.
 
@@ -1638,7 +1640,7 @@ after (Issue #7273). `GET /runs/{id}` and the run list return the text as before
   writes to the file wait while it is compacted, so only a file of at most 64 MiB is. A
   transaction that reads before it writes, such as the rotation of a registration
   token, fails in that time instead of waiting, changes nothing and can be repeated.
-  For a larger one the controller logs a warning once per start: its texts are
+  For a larger file the controller logs a warning once per start: its texts are
   encrypted, and its free space may hold older bytes until SQLite reuses it. To compact
   such a file, stop the controller and run
   `sqlite3 -bail <file> "VACUUM; DELETE FROM script_run_text_erase;"`. A controller
@@ -1761,6 +1763,25 @@ node — `features/controller/service.PendingDeliveryDrainHook`, wired as an
 on-connect hook, calls `CommandStore.ListPendingDeliveries` keyed by the
 mTLS-authenticated connecting steward's own identity (never a caller-supplied
 ID) and republishes each pending row through the normal publish path.
+
+A pending config push row (a `sync_config` command whose payload carries a
+`push_id`) is sent only after the API server decides that its push may still reach
+the steward's current tenant (`PushDeliveryGate`, implemented by
+`api.Server.PushDeliveryRefusal`). The push record states whether its caller was a
+root caller subject to the crossing boundary (ADR-025) or exempt from it:
+
+- An exempt caller's push, and any push to a steward of the root tenant, is sent.
+- The push of a caller subject to the boundary is sent to a steward below root only
+  while a crossing that admits that caller is active for the steward's tenant.
+  Otherwise the row ends `rejected` with detail `push_crossing_not_active`.
+- When the push record is missing or does not state its origin, the row of a steward
+  below root ends `rejected` with detail `push_origin_unknown_push_again`.
+- When the push record, the tenant hierarchy or the crossing cannot be read, nothing
+  is sent and the row stays `pending` for the next connect.
+
+A row that ended with either code is not sent at a later connect, even when a
+crossing is given in the meantime: the configuration must be pushed again. Other command types, and `sync_config` rows with
+no `push_id`, are not subject to this check.
 
 A record-backed command is sent to the steward under its delivery record ID
 (`Publisher.PublishCommandWithID` / `TriggerConfigSyncWithID`): the `command_id`
@@ -2148,7 +2169,7 @@ steward:
 
 **Version tracking in DNA and heartbeats:**
 - `steward.version` is injected into every DNA delta before publish. The controller stores it as a DNA attribute and exposes it in the fleet list API (`GET /api/v1/stewards`).
-- Every heartbeat now carries a `Version` field, which `RecordHeartbeat` uses to keep the in-memory fleet registry current. `RecordHeartbeat` also persists last-seen and version to the shared steward store at a rate-limited interval (at most once per 30 seconds per steward, or immediately when the version changes), so every controller node reports the same values for every steward, not only the node holding the session. Connection state, active sessions and live metrics stay node-local.
+- Every heartbeat now carries a `Version` field, which `RecordHeartbeat` uses to keep the in-memory fleet registry current. `RecordHeartbeat` also persists last-seen and version to the shared steward store at a rate-limited interval (at most once per 30 seconds per steward, or immediately when the version changes), so every controller node reports the version and a last-seen for every steward, not only the node holding the session. The node holding the session shows the time in the last heartbeat; the others show the time of the last write (see [Fleet Status](#fleet-status)). Connection state, active sessions and live metrics stay node-local.
 
 **Fleet visibility:** the steward API list response includes `version` (from `steward.version` DNA attribute) alongside `id`, `status`, and `last_seen`. Operators can filter and audit version skew across the fleet without a separate inventory tool.
 
@@ -3153,6 +3174,8 @@ Removing the gate transferred the safety obligation it used to provide implicitl
 #### Config push and background loops
 
 `POST /api/v1/config/push` (`handleConfigPush`), the save=deploy fanout callback (`RegisterFanoutCallback` in `server.go`), and the startup replay of interrupted pushes (`resumePendingPushes`) are, likewise, no longer leadership-gated. Any node now accepts a push, resolves the selector, queries the fleet, writes desired state to the entity graph, and fans out to stewards via `commandPublisher` directly. Delivery durability — one outbox row per targeted steward, committed atomically with the push record so a controller crash mid-fan-out cannot silently drop a steward — is ADR-031 Decision 2, a separate concern from this admission change.
+
+The startup replay is a later act of the caller who made the push, so it takes the crossing decision again for each target steward, on the steward's current tenant, with the same check as the outbox drain (`api.Server.PushRecordDeliveryRefusal`). The push of a root caller subject to the crossing boundary (ADR-025) is replayed to a steward below root only while a crossing that admits that caller is active, and a push whose record does not state its origin is not replayed below root. A steward whose decision cannot be made because a lookup fails is not sent to either. The replay neither reads nor changes a delivery row: it decides on the push record alone, and the outbox drain decides on its own before it sends a row that is still `pending`. The push record ends `completed` when at least one send succeeded or nothing was withheld or failed, and `failed` otherwise.
 
 `HasLeadership()` remains the correct primitive for the one thing that is still a genuine cluster singleton: background sweep/expiry/scheduler loops, which claim a `pkg/lease.SingletonJob` lease per cycle rather than gating a request (see Background-Loop Singleton Scheduling above). It also remains available for status/diagnostic reporting. `IsLeader()`/`IsRaftLeader()` — the raw Raft replication-protocol primitives the architecture rule (Story #3391) used to police outside `pkg/ha` — were deleted along with Raft itself (Issue #3763); `TestNoRawLeaderPrimitiveOutsidePkgHA` (`pkg/ha/architecture_test.go`) remains in place as a name-based guard against either being reintroduced.
 
