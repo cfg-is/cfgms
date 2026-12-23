@@ -40,6 +40,12 @@ type afterApprovalReadStore struct {
 	hook func()
 }
 
+// AtomicLockRoot passes the store's lock directory through: an approval is written by
+// an atomic update (ContentApprovalStore.StoreApprovalIfUnchanged).
+func (s *afterApprovalReadStore) AtomicLockRoot() string {
+	return s.ConfigStore.(cfgconfig.AtomicLockDirProvider).AtomicLockRoot()
+}
+
 func (s *afterApprovalReadStore) arm(hook func()) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -133,7 +133,23 @@ var automationApproveWorkflowCmd = &cobra.Command{
 
 var automationApprovalCmd = &cobra.Command{
 	Use:   "approval",
-	Short: "Withdraw approvals",
+	Short: "List and withdraw approvals",
+}
+
+var automationApprovalListCmd = &cobra.Command{
+	Use:   "list",
+	Short: "List every version of the script (default) or workflow library with its approval",
+	Long: `List every version of the caller tenant's script (default) or workflow
+(--kind workflow) library with its approval state, approver and approval hash.
+For a script, RUN NOW says whether the stored approval still counts as a
+person's tap for run now (and for the version's one-step workflow under a
+trigger or grant), as the controller decides it. It is not the approval state:
+in approve mode, and in signed mode when the owner tenant trusts no keys or
+the version carries no signature, a workflow's script step counts a stored
+approval by its presence. An approval that does not count is renewed by another person
+approving the version again with 'cfg automation approve script'.`,
+	Args: cobra.NoArgs,
+	RunE: runAutomationApprovalList,
 }
 
 var automationApprovalRevokeCmd = &cobra.Command{
@@ -223,7 +239,7 @@ func init() {
 		c.Flags().StringVar(&automationContentHash, "content-hash", "", "Content hash the controller must still hold (optional)")
 	}
 
-	for _, c := range []*cobra.Command{automationPendingCmd, automationModeGetCmd, automationModeSetCmd} {
+	for _, c := range []*cobra.Command{automationPendingCmd, automationModeGetCmd, automationModeSetCmd, automationApprovalListCmd} {
 		c.Flags().StringVar(&automationKind, "kind", automationKindScript, "Library kind: script or workflow")
 	}
 	automationPendingCmd.Flags().BoolVar(&automationShowDiff, "show-diff", false, "Print the diff of each pending script change")
@@ -231,7 +247,7 @@ func init() {
 	automationGrantCmd.AddCommand(automationGrantCreateCmd, automationGrantListCmd, automationGrantRevokeCmd)
 	automationApproveCmd.AddCommand(automationApproveScriptCmd, automationApproveWorkflowCmd)
 	automationApprovalRevokeCmd.AddCommand(automationApprovalRevokeScriptCmd, automationApprovalRevokeWorkflowCmd)
-	automationApprovalCmd.AddCommand(automationApprovalRevokeCmd)
+	automationApprovalCmd.AddCommand(automationApprovalRevokeCmd, automationApprovalListCmd)
 	automationModeCmd.AddCommand(automationModeGetCmd, automationModeSetCmd)
 	automationCmd.AddCommand(automationGrantCmd, automationApproveCmd, automationApprovalCmd, automationPendingCmd, automationModeCmd)
 	rootCmd.AddCommand(automationCmd)
@@ -524,15 +540,43 @@ func runAutomationApprove(cmd *cobra.Command, kind, id string) error {
 	if automationJSON() {
 		return printAutomationJSON(cmd, data)
 	}
-	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Approved %s %s version %s.\n", kind, escapeControl(id), escapeControl(automationVersion))
+	var answer automationApproveAnswer
+	_ = json.Unmarshal(data, &answer)
+	_, _ = fmt.Fprintln(cmd.OutOrStdout(), answer.summary(kind, escapeControl(id), escapeControl(automationVersion)))
 	// The approval stands; the note says why an automation grant does not run it yet.
-	var answer struct {
-		Note string `json:"note"`
-	}
-	if json.Unmarshal(data, &answer) == nil && answer.Note != "" {
+	if answer.Note != "" {
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Note: %s\n", escapeControl(answer.Note))
 	}
 	return nil
+}
+
+// automationApproveAnswer is the part of an approve answer cfg prints. Outcome is
+// approved, renewed (Replaced names the approval it replaced, which no longer counted) or
+// already_approved (Approval names the stored approval, which still counts and was kept).
+type automationApproveAnswer struct {
+	Note     string                  `json:"note"`
+	Outcome  string                  `json:"outcome"`
+	Approval *automationApprovalInfo `json:"approval"`
+	Replaced *automationApprovalInfo `json:"replaced"`
+}
+
+type automationApprovalInfo struct {
+	ApprovedBy string `json:"approved_by"`
+	ApprovedAt string `json:"approved_at"`
+}
+
+// summary is the line cfg prints for the answer: it names a stored approver only as the
+// controller names it, never the caller when the caller's approval was not stored.
+func (a automationApproveAnswer) summary(kind, id, version string) string {
+	switch {
+	case a.Outcome == "already_approved" && a.Approval != nil:
+		return fmt.Sprintf("The %s %s version %s is already approved by %s at %s; that approval is kept and yours was not stored.",
+			kind, id, version, escapeControl(a.Approval.ApprovedBy), escapeControl(a.Approval.ApprovedAt))
+	case a.Outcome == "renewed" && a.Replaced != nil:
+		return fmt.Sprintf("Approved %s %s version %s; it replaces the approval by %s at %s, which no longer counted.",
+			kind, id, version, escapeControl(a.Replaced.ApprovedBy), escapeControl(a.Replaced.ApprovedAt))
+	}
+	return fmt.Sprintf("Approved %s %s version %s.", kind, id, version)
 }
 
 func runAutomationApprovalRevoke(cmd *cobra.Command, kind, id string) error {
@@ -574,6 +618,73 @@ func runAutomationPending(cmd *cobra.Command, _ []string) error {
 		return runAutomationPendingWorkflows(cmd, client)
 	}
 	return runAutomationPendingScripts(cmd, client)
+}
+
+// automationApprovalRow is one entry of a script or workflow approvals list.
+type automationApprovalRow struct {
+	ScriptID        string                  `json:"script_id"`
+	WorkflowID      string                  `json:"workflow_id"`
+	Version         string                  `json:"version"`
+	ApprovalHash    string                  `json:"approval_hash"`
+	State           string                  `json:"state"`
+	Approval        *automationApprovalInfo `json:"approval"`
+	CountsForRunNow *bool                   `json:"counts_for_run_now"`
+	RunNowReason    string                  `json:"run_now_reason"`
+}
+
+// runNow is the RUN NOW column: whether the stored script approval still counts as a
+// person's tap for run now, yes or "no: <reason>", or "" when the controller does not
+// say (no approval, or a workflow).
+func (r automationApprovalRow) runNow() string {
+	switch {
+	case r.CountsForRunNow == nil:
+		return ""
+	case *r.CountsForRunNow:
+		return "yes"
+	}
+	return "no: " + escapeControl(r.RunNowReason)
+}
+
+func runAutomationApprovalList(cmd *cobra.Command, _ []string) error {
+	if err := validateAutomationKind(automationKind); err != nil {
+		return err
+	}
+	client, err := getAutomationClient()
+	if err != nil {
+		return err
+	}
+	data, err := automationCall(client, http.MethodGet, automationApprovalsPath(automationKind), nil)
+	if err != nil {
+		return fmt.Errorf("failed to list approvals: %w", err)
+	}
+	if automationJSON() {
+		return printAutomationJSON(cmd, data)
+	}
+	var list struct {
+		Scripts   []automationApprovalRow `json:"scripts"`
+		Workflows []automationApprovalRow `json:"workflows"`
+	}
+	if err := json.Unmarshal(data, &list); err != nil {
+		return fmt.Errorf("failed to parse response: %w", err)
+	}
+	rows := make([]automationApprovalRow, 0, len(list.Scripts)+len(list.Workflows))
+	rows = append(rows, list.Scripts...)
+	rows = append(rows, list.Workflows...)
+	if len(rows) == 0 {
+		_, _ = fmt.Fprintln(cmd.OutOrStdout(), "No versions found.")
+		return nil
+	}
+	w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
+	_, _ = fmt.Fprintln(w, "ID\tVERSION\tSTATE\tAPPROVED BY\tRUN NOW\tAPPROVAL HASH")
+	for _, r := range rows {
+		approvedBy := ""
+		if r.Approval != nil {
+			approvedBy = r.Approval.ApprovedBy
+		}
+		_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", escapeControl(r.ScriptID+r.WorkflowID), escapeControl(r.Version),
+			escapeControl(r.State), escapeControl(approvedBy), r.runNow(), escapeControl(r.ApprovalHash))
+	}
+	return w.Flush()
 }
 
 // pendingScriptChange is one entry of the pending script change list.
