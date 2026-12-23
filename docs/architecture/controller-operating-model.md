@@ -414,7 +414,7 @@ The `role-policies` ConfigStore namespace stores **role configs**: named objects
 ```
 
 - `name` — unique within the tenant; alphanumerics, hyphens, underscores, and dots only.
-- `selector` — standard fleet selector expression parsed by `features/controller/fleet/selector.Parse`; stored verbatim. Validated at author time; an un-parseable selector is rejected with 400.
+- `selector` — standard fleet selector expression parsed by `features/controller/fleet/selector.Parse`; stored verbatim. Validated at author time; an un-parseable selector, or one that carries a tenant path, is rejected with 400.
 - `fragment` — a partial `StewardConfig`; no steward ID is required. Fields that are empty or zero-valued in the fragment are not merged (the field retains the value from the lower-priority layer).
 
 **ConfigKey:**
@@ -425,7 +425,9 @@ ConfigKey{TenantID: "<tenant>", Namespace: "role-policies", Name: "<roleName>"}
 
 **Authoring:** `POST /api/v1/roles` (requires `role:write`), `GET /api/v1/roles` / `GET /api/v1/roles/{name}` (requires `role:read`), `DELETE /api/v1/roles/{name}` (requires `role:write`). Cross-tenant authoring is rejected with 403. See `cfg role --help` for CLI usage.
 
-**Resolution:** `InheritanceResolver.ResolveConfiguration()` applies matching role fragments between cluster-policies and device-level config (Issue #2546). The `roleConfigAdapter` in `config_service_v2.go` lists all `role-policies` entries for the tenant, parses each selector via `features/controller/fleet/selector.Parse`, and returns the matching fragments sorted alphabetically by name. Multiple matching roles merge in that order; later names override earlier ones for the same resource. A role-provider error is non-fatal: resolution continues without role fragments and a WARN is emitted.
+**Resolution:** `InheritanceResolver.ResolveConfiguration()` applies matching role fragments between cluster-policies and device-level config (Issue #2546). The `roleConfigAdapter` in `config_service_v2.go` lists all `role-policies` entries for the tenant, parses each selector via `features/controller/fleet/selector.Parse`, and returns the matching fragments sorted alphabetically by name. Multiple matching roles merge in that order; later names override earlier ones for the same resource. A role entry that is malformed, or whose stored selector does not parse, is skipped with a WARN. A role-provider error (the role configs, the steward's DNA or its tags cannot be read) fails the resolution: a failed read never yields a configuration without the role layer.
+
+A role applies to stewards of its own tenant only, so its selector takes no tenant path and `POST /api/v1/roles` refuses one. A stored role config whose selector carries a path applies only when the last path segment is the role's own tenant. With any other path it matches no steward: resolution skips it with a WARN and continues, and the read routes and `cfg role ls` / `cfg role show` report it as not applied, with the reason. The rule is `service.ParseRoleSelector`. A resource that leaves the resolved configuration this way is no longer enforced; what is already on the host is not removed.
 
 ### Directory Authority, Domain Registry and Owner Immutability (Issue #5551)
 
