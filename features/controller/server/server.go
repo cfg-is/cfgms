@@ -35,6 +35,7 @@ import (
 	"github.com/cfgis/cfgms/features/config/signature"
 	"github.com/cfgis/cfgms/features/controller/api"
 	"github.com/cfgis/cfgms/features/controller/batchjob"
+	"github.com/cfgis/cfgms/features/controller/clusterregistry"
 	"github.com/cfgis/cfgms/features/controller/commands"
 	"github.com/cfgis/cfgms/features/controller/config"
 	"github.com/cfgis/cfgms/features/controller/credentials"
@@ -4606,47 +4607,33 @@ func (s *Server) resumePendingPushes(ctx context.Context) {
 			}
 			continue
 		}
-		s.resumePush(ctx, pushStore, record, &cfg)
-	}
-}
-
-// resumePush fans record's push out to the target stewards it may still be delivered to
-// and records the outcome. When the stewards' tenants cannot be read nothing is sent and
-// the record stays in progress for the next resume.
-func (s *Server) resumePush(ctx context.Context, pushStore business.PushStore, record *business.PushRecord, cfg *push.StewardConfiguration) {
-	stewards, withheld, err := s.resumeTargets(ctx, record)
-	if err != nil {
-		s.logger.Error("Resumed push not sent, left in progress: the tenants of its target stewards could not be read",
-			"push_id", logging.SanitizeLogValue(record.ID),
-			"error", logging.SanitizeLogValue(err.Error()))
-		return
-	}
-	result := push.Fanout(ctx, cfg, stewards, s.commandPublisher, s.logger)
-	s.logger.Info("Resumed push fan-out complete",
-		"push_id", logging.SanitizeLogValue(record.ID),
-		"succeeded", len(result.Succeeded),
-		"failed", len(result.Failed),
-		"withheld", withheld)
-	finalStatus := business.PushStatusCompleted
-	if len(result.Failed)+withheld > 0 && len(result.Succeeded) == 0 {
-		finalStatus = business.PushStatusFailed
-	}
-	if updateErr := pushStore.UpdatePushStatus(ctx, record.ID, finalStatus); updateErr != nil {
-		s.logger.Warn("Failed to update push record status after resume",
-			"push_id", logging.SanitizeLogValue(record.ID), "error", logging.SanitizeLogValue(updateErr.Error()))
+		stewards, withheld := s.resumeTargets(ctx, record)
+		result := push.Fanout(ctx, &cfg, stewards, s.commandPublisher, s.logger)
+		s.logger.Info("Resumed push fan-out complete",
+			"push_id", record.ID,
+			"succeeded", len(result.Succeeded),
+			"failed", len(result.Failed),
+			"withheld", withheld)
+		finalStatus := business.PushStatusCompleted
+		if len(result.Failed)+withheld > 0 && len(result.Succeeded) == 0 {
+			finalStatus = business.PushStatusFailed
+		}
+		if updateErr := pushStore.UpdatePushStatus(ctx, record.ID, finalStatus); updateErr != nil {
+			s.logger.Warn("Failed to update push record status after resume",
+				"push_id", record.ID, "error", updateErr)
+		}
 	}
 }
 
 // resumeTargets returns the stewards of record's stored target set that the push may
 // still be delivered to, and how many it withheld: those for which the API server
 // refused the delivery or could not decide it (ADR-025). It changes no delivery row;
-// the outbox drain takes the same decision before it sends a withheld steward's row. It
-// returns an error when the decision needs the stewards' tenants and they could not be read.
-func (s *Server) resumeTargets(ctx context.Context, record *business.PushRecord) (stewards []*service.StewardInfo, withheld int, err error) {
+// the outbox drain takes the same decision before it sends a withheld steward's row.
+func (s *Server) resumeTargets(ctx context.Context, record *business.PushRecord) (stewards []*service.StewardInfo, withheld int) {
 	if s.httpServer == nil {
 		s.logger.Warn("Resumed push not sent: no API server to decide its delivery",
 			"push_id", logging.SanitizeLogValue(record.ID))
-		return nil, len(record.TargetStewardIDs), nil
+		return nil, len(record.TargetStewardIDs)
 	}
 	allowed := make(map[string]struct{}, len(record.TargetStewardIDs))
 	for _, id := range record.TargetStewardIDs {
@@ -4654,11 +4641,7 @@ func (s *Server) resumeTargets(ctx context.Context, record *business.PushRecord)
 	}
 	// Fleet-wide read (a resumed push has no caller of its own, Issue #4665),
 	// narrowed to the set the original caller was authorized for.
-	fleetStewards, err := s.resumeFleet(ctx, record)
-	if err != nil {
-		return nil, 0, err
-	}
-	for _, st := range fleetStewards {
+	for _, st := range s.controllerService.ListFleetStewards(ctxkeys.WithSystem(ctx)) {
 		if _, ok := allowed[st.ID]; !ok {
 			continue
 		}
@@ -4668,18 +4651,7 @@ func (s *Server) resumeTargets(ctx context.Context, record *business.PushRecord)
 			withheld++
 		}
 	}
-	return stewards, withheld, nil
-}
-
-// resumeFleet lists the fleet for the replay of record's push. Only the push of a caller
-// exempt from the ADR-025 boundary is not decided on the stewards' tenants, so only that
-// one goes on when they cannot be read.
-func (s *Server) resumeFleet(ctx context.Context, record *business.PushRecord) ([]*service.StewardInfo, error) {
-	ctx = ctxkeys.WithSystem(ctx)
-	if record.CrossingBoundary == business.PushCrossingBoundaryExempt {
-		return s.controllerService.ListFleetStewards(ctx), nil
-	}
-	return s.controllerService.ListFleetStewardsWithRecordedTenant(ctx)
+	return stewards, withheld
 }
 
 // resumeAdmits asks the API server whether record's push may still be delivered to st
@@ -5123,6 +5095,7 @@ func newRegistrationTokenStore(logger logging.Logger, storageManager *interfaces
 		// Seed fleet cascade tenant hierarchy and MSP-level parent policy (Issue #1723).
 		// Creates fleet-root → fleet-child-a/fleet-child-b so the InheritanceResolver
 		// can walk the ancestor chain and cascade the parent policy to both child tenants.
+		// Also creates the tenant that the integration tokens above belong to.
 		seedFleetCascadeTestData(context.Background(), storageManager, logger)
 	}
 	return regTokenStore, regStore, nil
@@ -6448,12 +6421,30 @@ func (r *applyOutcomeEIDResolver) verifiedClusterName() string {
 	if controllerSvc == nil {
 		return ""
 	}
-	if _, exists := controllerSvc.GetStewardInfo(r.peerHostAuthority); !exists {
+	info, exists := controllerSvc.GetStewardInfo(r.peerHostAuthority)
+	if !exists || info == nil {
 		return ""
 	}
+	tenantID := info.TenantID
 
-	candidates := service.MemberClustersAmong(r.peerHostAuthority,
-		controllerSvc.ListFleetStewards(ctxkeys.WithSystem(context.Background())))
+	allStewards := controllerSvc.ListFleetStewards(ctxkeys.WithSystem(context.Background()))
+	fleetData := make([]controllerFleet.StewardData, 0, len(allStewards))
+	for _, si := range allStewards {
+		if si == nil || si.TenantID != tenantID {
+			continue
+		}
+		var frags []*common.Fragment
+		if si.DNA != nil {
+			frags = si.DNA.Fragments
+		}
+		fleetData = append(fleetData, controllerFleet.StewardData{
+			ID:           si.ID,
+			TenantID:     si.TenantID,
+			DNAFragments: frags,
+		})
+	}
+
+	candidates := clusterregistry.BuildRegistry(fleetData).MemberClusters(r.peerHostAuthority)
 	for _, name := range candidates {
 		if r.membership.IsClusterMember(r.peerHostAuthority, name) {
 			r.clusterName = name
@@ -6929,9 +6920,14 @@ func managerSessionStore(storageManager *interfaces.StorageManager) session.Stor
 //	fleet-root (parent)
 //	  fleet-root/fleet-child-a (steward-1 tenant)
 //	  fleet-root/fleet-child-b (steward-2 tenant)
+//	  test-tenant-integration (tenant of the integration tokens and region API keys)
+//
+// The permission gate resolves the tenant of the caller and refuses the request with
+// 503 when no record of it exists, so the integration tenant needs one. It has a
+// parent because a second tenant without one leaves the deployment with no root.
 //
 // Stores an MSP-level policy under fleet-root/msp-policies/global so the
-// InheritanceResolver delivers it to stewards in both child tenants via cascade.
+// InheritanceResolver delivers it to stewards in every child tenant via cascade.
 // Errors are logged as warnings (idempotent — tolerated on controller restart).
 func seedFleetCascadeTestData(ctx context.Context, sm *interfaces.StorageManager, logger logging.Logger) {
 	ts := sm.GetTenantStore()
@@ -6941,6 +6937,7 @@ func seedFleetCascadeTestData(ctx context.Context, sm *interfaces.StorageManager
 		{ID: "fleet-root", Name: "Fleet Root", Status: business.TenantStatusActive},
 		{ID: "fleet-root/fleet-child-a", Name: "Fleet Child A", ParentID: "fleet-root", Status: business.TenantStatusActive},
 		{ID: "fleet-root/fleet-child-b", Name: "Fleet Child B", ParentID: "fleet-root", Status: business.TenantStatusActive},
+		{ID: "test-tenant-integration", Name: "Integration Test Tenant", ParentID: "fleet-root", Status: business.TenantStatusActive},
 	}
 	for i := range tenants {
 		if err := ts.CreateTenant(ctx, &tenants[i]); err != nil {

@@ -52,6 +52,8 @@ func TestHAFixtureSelectsClusterCertPath(t *testing.T) {
 	assert.NotEmpty(t, cfg.Certificate.ClusterCA.VaultKeyPath)
 	require.NoError(t, initialization.RequireClusterCAConfig(cfg))
 	assert.True(t, initialization.UsesClusterCA(cfg))
+	assert.Equal(t, "172.20.0.11:9444", cfg.InternalDeliveryListenAddr,
+		"without this listener a node delivers commands only to its own stewards")
 }
 
 // TestOpenBaoTestHealthcheckTargetsBoundAddress parses the compose file and

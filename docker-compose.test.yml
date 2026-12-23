@@ -243,6 +243,8 @@ services:
       # assertClusterBackendsReady and the cluster storage manager fail closed
       # on each of these, so a cluster-mode node cannot start without them.
       CFGMS_STORAGE_CLUSTER_POSTGRES_DSN: "postgres://cfgms_test:${TIMESCALEDB_PASSWORD}@timescaledb-test:5432/cfgms_ha_test?sslmode=disable"
+      # Keeps the DNA of the stewards across a restart of the node.
+      CFGMS_DNA_DATABASE_URL: "postgres://cfgms_test:${TIMESCALEDB_PASSWORD}@timescaledb-test:5432/cfgms_ha_test?sslmode=disable"
       CFGMS_STORAGE_CLUSTER_SESSION_HMAC_KEY: "${HA_SESSION_HMAC_KEY}"
       CFGMS_S3_INSTALLER_BUCKET: "cfgms-installers-test"
       CFGMS_S3_INSTALLER_ENDPOINT_URL: "http://s3-test:9000"
@@ -363,6 +365,7 @@ services:
       CFGMS_HA_INTERNAL_IP: "172.20.0.12"
       CFGMS_HA_CA_CERT_PATH: "/app/certs/ca/ca.crt"
       CFGMS_STORAGE_CLUSTER_POSTGRES_DSN: "postgres://cfgms_test:${TIMESCALEDB_PASSWORD}@timescaledb-test:5432/cfgms_ha_test?sslmode=disable"
+      CFGMS_DNA_DATABASE_URL: "postgres://cfgms_test:${TIMESCALEDB_PASSWORD}@timescaledb-test:5432/cfgms_ha_test?sslmode=disable"
       CFGMS_STORAGE_CLUSTER_SESSION_HMAC_KEY: "${HA_SESSION_HMAC_KEY}"
       CFGMS_S3_INSTALLER_BUCKET: "cfgms-installers-test"
       CFGMS_S3_INSTALLER_ENDPOINT_URL: "http://s3-test:9000"
@@ -475,6 +478,7 @@ services:
       CFGMS_HA_INTERNAL_IP: "172.20.0.13"
       CFGMS_HA_CA_CERT_PATH: "/app/certs/ca/ca.crt"
       CFGMS_STORAGE_CLUSTER_POSTGRES_DSN: "postgres://cfgms_test:${TIMESCALEDB_PASSWORD}@timescaledb-test:5432/cfgms_ha_test?sslmode=disable"
+      CFGMS_DNA_DATABASE_URL: "postgres://cfgms_test:${TIMESCALEDB_PASSWORD}@timescaledb-test:5432/cfgms_ha_test?sslmode=disable"
       CFGMS_STORAGE_CLUSTER_SESSION_HMAC_KEY: "${HA_SESSION_HMAC_KEY}"
       CFGMS_S3_INSTALLER_BUCKET: "cfgms-installers-test"
       CFGMS_S3_INSTALLER_ENDPOINT_URL: "http://s3-test:9000"

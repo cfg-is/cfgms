@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -86,7 +85,7 @@ func (a *clusterRegistryAdapter) MemberClusters(stewardID string) []string {
 	// would be a wider change than intended for MemberClusters). ListFleetStewards
 	// reads durable storage directly on every call (ADR-031 Decision 3, Issue
 	// #3764), so there is no populate-lag window to degrade around.
-	return MemberClustersAmong(stewardID, a.controllerSvc.ListFleetStewards(ctxkeys.WithSystem(context.Background())))
+	return a.memberClustersOf(stewardID, a.controllerSvc.ListFleetStewards(ctxkeys.WithSystem(context.Background())))
 }
 
 // MemberClustersChecked is MemberClusters for config resolution
@@ -100,24 +99,36 @@ func (a *clusterRegistryAdapter) MemberClustersChecked(ctx context.Context, stew
 	if err != nil {
 		return nil, fmt.Errorf("cluster membership: %w", err)
 	}
-	return MemberClustersAmong(stewardID, stewards), nil
+	return a.memberClustersOf(stewardID, stewards), nil
 }
 
-// MemberClustersAmong returns the sorted cluster names stewardID belongs to among
-// stewards, a fleet list, scoped to stewardID's own tenant (exact match). That tenant is
-// read from stewardID's entry in the same list: the registry entry of this node can hold
-// another one after a move made through a peer node, which would leave the steward out of
-// its own member list.
-func MemberClustersAmong(stewardID string, stewards []*StewardInfo) []string {
-	own := slices.IndexFunc(stewards, func(s *StewardInfo) bool { return s.ID == stewardID })
-	if own < 0 {
+// memberClustersOf returns the sorted cluster names stewardID belongs to among
+// stewards, scoped to stewardID's own tenant.
+func (a *clusterRegistryAdapter) memberClustersOf(stewardID string, stewards []*StewardInfo) []string {
+	// Resolve the queried steward's own tenant, which scopes the member list.
+	// The node-local registry is checked first: it is the freshest view for a
+	// steward attached to this node. A steward attached to a peer node is
+	// absent there, so fall back to the fleet-wide result — without this the
+	// fleet-wide read above could never be reached for exactly the stewards it
+	// exists to serve, and their membership stayed invisible (Issue #3495).
+	tenantID, known := "", false
+	if info, exists := a.controllerSvc.GetStewardInfo(stewardID); exists {
+		tenantID, known = info.TenantID, true
+	} else {
+		for _, s := range stewards {
+			if s.ID == stewardID {
+				tenantID, known = s.TenantID, true
+				break
+			}
+		}
+	}
+	if !known {
 		return nil
 	}
-	tenantID := stewards[own].TenantID
 	fleetData := make([]fleet.StewardData, 0, len(stewards))
 	for _, s := range stewards {
 		if s.TenantID != tenantID {
-			continue
+			continue // scope to this steward's tenant only (exact match, same as before)
 		}
 		var frags []*common.Fragment
 		if s.DNA != nil {

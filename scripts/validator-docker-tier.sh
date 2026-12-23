@@ -4,16 +4,19 @@
 #
 # validator-docker-tier.sh — body of `make test-validator-docker`: runs the four
 # Docker test suites GitHub CI runs (controller integration, Postgres, fleet
-# E2E, steward compat E2E) in sequence, under Docker or rootless podman.
+# E2E, steward compat E2E) in sequence, under Docker or rootless podman. It can
+# also run the HA suite (./test/integration/ha), which is not one of the four
+# and runs only when named (make test-integration-ha).
 #
 # Usage:
-#   scripts/validator-docker-tier.sh                 run every suite, then print a summary
+#   scripts/validator-docker-tier.sh                 run the listed suites, then print a summary
 #   scripts/validator-docker-tier.sh suite <name>    run one suite body
 #
 # Environment:
 #   CFGMS_TEST_CONTAINER_ENGINE  "podman" or empty/unset (docker); anything else exits 2
 #   CFGMS_DOCKER_TIER_SUITES     whitespace separated suite names to run, in order
-#                                (default: all four)
+#                                (default: controller_integration postgres fleet
+#                                compat; "ha" is valid but only runs when named)
 #   DOCKER_HOST                  docker: left alone (never set or unset here).
 #                                podman: optional, must be unix://<absolute path
 #                                without ':'> naming the podman API socket; any
@@ -41,13 +44,13 @@
 # Host prerequisites (checked per suite before any slow step, all missing tools
 # reported at once): make, git, go, the docker CLI with the compose plugin (also
 # under podman, where it talks to the podman socket), podman under podman, stat
-# for controller_integration under docker, psql and jq for postgres
+# for controller_integration and ha under docker, psql and jq for postgres
 # (scripts/check-schema-compat.sh needs them). The preflight also fails when a
 # container that is not from this checkout (its compose working_dir label is not
 # the repository root) holds a fixed container_name of docker-compose.test.yml
 # that the suite starts, and, under podman, when the network backend is not
 # netavark (every suite) or when the cfgms-test subnet overlaps a host interface
-# address (controller_integration and postgres). An enabled SELinux only warns.
+# address (controller_integration, postgres and ha). An enabled SELinux only warns.
 # It names what it found and never removes anything of another checkout.
 #
 # Cleanup: after each suite both cleanup Make targets run, then everything this
@@ -58,14 +61,17 @@
 # another working dir still uses that project (then it warns and leaves them).
 # The same sweep runs once before the first suite. controller_integration also
 # deletes the gitignored test/integration/data and transport/certs of earlier
-# runs before it generates new certificates.
+# runs before it generates new certificates. ha generates no certificates here
+# (its compose service ha-ca-init makes the CA) and runs only the integration
+# setup; the suite starts its own cluster from inside the runner.
 #
 # Exit codes: 0 all passed, 1 a suite or a cleanup failed or the podman socket
 # is missing, 2 usage or configuration error.
 
 set -euo pipefail
 
-VALID_SUITES=(controller_integration postgres fleet compat)
+DEFAULT_SUITES=(controller_integration postgres fleet compat)
+VALID_SUITES=("${DEFAULT_SUITES[@]}" ha)
 ENGINE="docker"
 RUNNER_CMD=()
 PODMAN_SOCK=""
@@ -298,6 +304,17 @@ go test -v -race -timeout=10m $pkgs
 SCRIPT
 }
 
+# runner_ha_test_script prints the shell text run inside the runner container
+# for the ha suite. The runner has no Go build cache volume, so every run
+# executes the tests.
+runner_ha_test_script() {
+    cat <<'SCRIPT'
+set -e
+bash scripts/go-fetch-retry.sh mod download
+go test -v -race -timeout=60m ./test/integration/ha/...
+SCRIPT
+}
+
 # compose_services prints one line per service of docker-compose.test.yml:
 # "<service>|<container_name>|<profiles, space separated>". The container name
 # and profiles are empty when the service declares none. Quotes and trailing
@@ -323,11 +340,18 @@ compose_services() {
 # suite_services <suite> prints the compose services the suite starts, one per
 # line. controller_integration and postgres start a fixed set (their Make
 # targets name them); fleet and compat start every service of their profile.
+# ha is the set of test-integration-setup plus what
+# test/integration/ha/docker_helper.go starts; the other services of profile ha
+# are built by it but not started.
 suite_services() {
     case "$1" in
         controller_integration)
             printf '%s\n' postgres-test timescaledb-test controller-standalone steward-standalone steward-true-standalone ;;
         postgres) printf '%s\n' postgres-test timescaledb-test ;;
+        ha)
+            printf '%s\n' postgres-test timescaledb-test s3-test openbao-test ha-ca-init \
+                controller-east controller-central controller-west \
+                steward-east steward-central steward-west git-server-ha ;;
         fleet | compat) compose_services | awk -F'|' -v p="$1" '{ n = split($3, a, " "); for (i = 1; i <= n; i++) if (a[i] == p) print $1 }' ;;
     esac
 }
@@ -387,7 +411,7 @@ preflight_tools() {
     local suite="$1" t missing=() list="" hint=0
     local tools=(make git go docker)
     [[ "$ENGINE" == "podman" ]] && tools+=(podman)
-    [[ "$suite" == "controller_integration" && "$ENGINE" == "docker" ]] && tools+=(stat)
+    [[ ("$suite" == "controller_integration" || "$suite" == "ha") && "$ENGINE" == "docker" ]] && tools+=(stat)
     [[ "$suite" == "postgres" ]] && tools+=(psql jq)
     for t in "${tools[@]}"; do
         command -v "$t" >/dev/null 2>&1 || missing+=("$t")
@@ -513,7 +537,7 @@ preflight_suite() {
         preflight_podman_host || return 1
     fi
     preflight_foreign_containers "$suite" || rc=1
-    if [[ "$ENGINE" == "podman" && ( "$suite" == "controller_integration" || "$suite" == "postgres" ) ]]; then
+    if [[ "$ENGINE" == "podman" && ( "$suite" == "controller_integration" || "$suite" == "postgres" || "$suite" == "ha" ) ]]; then
         preflight_podman_subnet || rc=1
     fi
     return "$rc"
@@ -536,16 +560,13 @@ suite_controller_integration_infra() {
     make --no-print-directory test-transport-setup
 }
 
-suite_controller_integration() {
-    preflight_suite controller_integration || return 1
-    # Before the infrastructure: test-transport-setup builds images from these
-    # base images.
-    step "controller_integration: pre-pull base images ($ENGINE)"
-    prepull_base_images
-    suite_controller_integration_infra
-    step "controller_integration: build runner image"
+# run_in_runner <suite> <script> builds the runner image and runs the shell text
+# <script> in it, with .env.test loaded.
+run_in_runner() {
+    local suite="$1" script="$2"
+    step "$suite: build runner image"
     "$ENGINE" build -t cfgms-test-runner -f Dockerfile.test-runner .
-    step "controller_integration: run tests in runner"
+    step "$suite: run tests in runner"
     local repo gid=""
     repo="$(pwd)"
     if [[ "$ENGINE" == "docker" ]]; then
@@ -556,7 +577,28 @@ suite_controller_integration() {
     # shellcheck disable=SC1091
     . ./.env.test
     set +a
-    "${RUNNER_CMD[@]}" sh -c "$(runner_test_script)"
+    "${RUNNER_CMD[@]}" sh -c "$script"
+}
+
+suite_controller_integration() {
+    preflight_suite controller_integration || return 1
+    # Before the infrastructure: test-transport-setup builds images from these
+    # base images.
+    step "controller_integration: pre-pull base images ($ENGINE)"
+    prepull_base_images
+    suite_controller_integration_infra
+    run_in_runner controller_integration "$(runner_test_script)"
+}
+
+suite_ha() {
+    preflight_suite ha || return 1
+    step "ha: pre-pull base images ($ENGINE)"
+    prepull_base_images
+    step "ha: test infrastructure"
+    # Credentials, postgres and timescaledb, and with them the network
+    # cfgms-test that the runner joins.
+    make --no-print-directory test-integration-setup
+    run_in_runner ha "$(runner_ha_test_script)"
 }
 
 suite_postgres() {
@@ -631,6 +673,7 @@ run_suite() {
         postgres) suite_postgres ;;
         fleet) suite_fleet ;;
         compat) suite_compat ;;
+        ha) suite_ha ;;
         *) die_usage "unknown suite '$1' (valid: ${VALID_SUITES[*]})" ;;
     esac
 }
@@ -710,7 +753,7 @@ orchestrate() {
     local suites
     # -d '' reads the whole value, so names split on any whitespace (space,
     # tab, line break); read then returns 1 at end of input.
-    read -r -d '' -a suites <<<"${CFGMS_DOCKER_TIER_SUITES:-${VALID_SUITES[*]}}" || true
+    read -r -d '' -a suites <<<"${CFGMS_DOCKER_TIER_SUITES:-${DEFAULT_SUITES[*]}}" || true
     validate_suites "${suites[@]+"${suites[@]}"}"
     use_engine
 

@@ -195,7 +195,7 @@ func (s *Server) resolveConfigPushTargets(w http.ResponseWriter, r *http.Request
 		s.respondError(w, http.StatusInternalServerError, "fleet query failed")
 		return nil, false
 	}
-	// Build matched-ID set, then filter the fleet list to those IDs.
+	// Build matched-ID set, then filter ListFleetStewards() to those IDs.
 	// This bridges fleet.StewardResult → *service.StewardInfo for Fanout
 	// without any new interface methods.
 	matchedIDs := make(map[string]struct{}, len(results))
@@ -210,16 +210,9 @@ func (s *Server) resolveConfigPushTargets(w http.ResponseWriter, r *http.Request
 	// cfg.TenantID in the hierarchy. The read is marked system-internal
 	// explicitly: a bare context.Background() carries no caller and is refused
 	// (Issue #4665).
-	stewards, err := s.controllerService.ListFleetStewardsWithRecordedTenant(ctxkeys.WithSystem(r.Context()))
-	if err != nil {
-		s.logger.Error("Could not read the tenants of the matched stewards during config push",
-			"error", logging.SanitizeLogValue(err.Error()), "selector", safeSelector)
-		s.respondError(w, http.StatusInternalServerError, "fleet query failed")
-		return nil, false
-	}
 	targeted := make([]*service.StewardInfo, 0, len(matchedIDs))
 	targets := make([]fleet.StewardResult, 0, len(matchedIDs))
-	for _, st := range stewards {
+	for _, st := range s.controllerService.ListFleetStewards(ctxkeys.WithSystem(r.Context())) {
 		if _, hit := matchedIDs[st.ID]; hit {
 			targeted = append(targeted, st)
 			targets = append(targets, fleet.StewardResult{ID: st.ID, TenantID: st.TenantID})
@@ -227,8 +220,7 @@ func (s *Server) resolveConfigPushTargets(w http.ResponseWriter, r *http.Request
 	}
 	// The decision on the config's tenant label does not cover the stewards matched
 	// below it (ADR-025 A7.2). The judged tenants are those of the entries that are
-	// sent to, as the steward records hold them: a steward may have moved since the
-	// search, or through another controller node.
+	// sent to: a steward may have moved since the search.
 	if !s.authorizeFleetTargets(w, r, targets, "POST /api/v1/config/push") {
 		return nil, false
 	}

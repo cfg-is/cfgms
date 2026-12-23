@@ -684,10 +684,11 @@ func (s *Server) seedRegionAPIKeys() {
 				// steward:read-dna and config:push cover the other endpoints
 				// that suite calls: GET /stewards/{id}/dna for the config hash
 				// and POST /config/push for configuration continuity.
+				// workflow:write lets it create the workflows that it executes.
 				Permissions: []string{
 					"steward:read", "steward:read-dna", "steward:auth-refresh",
 					"config:push",
-					"workflow:execute", "workflow:read",
+					"workflow:execute", "workflow:read", "workflow:write",
 					"ha:read-status", "ha:read-cluster", "ha:read-leader", "ha:read-nodes",
 				},
 				// Steward lookups are tenant-scoped. These keys exist to observe
