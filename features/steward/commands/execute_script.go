@@ -378,7 +378,9 @@ var reservedEnvelopeShells = map[string]string{
 // command before goroutine dispatch. Returns ErrUnauthenticatedCommand on rejection.
 //
 // Library scripts (non-empty script_id): always verified against TrustedKeys; missing
-// or invalid signatures are always rejected regardless of require_signed_adhoc.
+// or invalid signatures are always rejected regardless of require_signed_adhoc. A
+// library command that also carries a person's run proof has it verified as well
+// (verifyLibraryScript, Epic #6900).
 //
 // Inline (ad-hoc) commands (Issue #3694): operator-signature verification is now
 // mandatory and unconditional — the prior "skip verification when require_signed_adhoc
@@ -393,9 +395,6 @@ var reservedEnvelopeShells = map[string]string{
 // own replay window — see envelopeNonceCache).
 func (h *Handler) preflightScriptSignature(cmd *cpTypes.Command) error {
 	scriptID, _ := cmd.Params["script_id"].(string)
-	sigAlgorithm, _ := cmd.Params["signature_algorithm"].(string)
-	sigValue, _ := cmd.Params["signature_value"].(string)
-	sigPublicKey, _ := cmd.Params["signature_public_key"].(string)
 	shellStr, _ := cmd.Params["shell"].(string)
 	scriptContentB64, _ := cmd.Params["script_content"].(string)
 
@@ -420,37 +419,65 @@ func (h *Handler) preflightScriptSignature(cmd *cpTypes.Command) error {
 		return nil
 	}
 
-	hasSig := sigAlgorithm != "" && sigValue != "" && sigPublicKey != ""
-
 	if isLibraryScript {
-		// Library scripts always require a valid CI signature via TrustedKeys mode.
-		// TrustModeAnyValid would accept any attacker key — explicitly use TrustedKeys.
-		if !hasSig {
-			return fmt.Errorf("%w: library script requires a script signature", ErrUnauthenticatedCommand)
-		}
-		// Thumbprint is computed from the actual public key material — never from params,
-		// which are attacker-controlled. Using sig.Thumbprint from params would let an
-		// attacker set thumbprint to a trusted value while signing with an untrusted key.
-		sig := &script.ScriptSignature{
-			Algorithm:  sigAlgorithm,
-			Signature:  sigValue,
-			PublicKey:  sigPublicKey,
-			Thumbprint: computeThumbprintFromPEM(sigPublicKey),
-		}
-		libraryCfg := script.ModuleSigningConfig{
-			TrustMode:   script.TrustModeTrustedKeys,
-			TrustedKeys: h.signingConfig.TrustedKeys,
-		}
-		if err := script.VerifyScriptSignature(contentBytes, sig, script.ShellType(shellStr), libraryCfg); err != nil {
-			return fmt.Errorf("%w: library script verification failed: %v", ErrUnauthenticatedCommand, err)
-		}
-		return nil
+		return h.verifyLibraryScript(cmd, contentBytes, shellStr)
 	}
 
 	// Inline ad-hoc command: operator-envelope verification is mandatory, over either
 	// credential type (Issue #3697 adds the WebAuthn branch alongside X.509). The
 	// shared routine owns the credential check, target binding, expiry and nonce.
 	return h.verifyOperatorEnvelope(cmd, contentBytes, shellStr)
+}
+
+// verifyLibraryScript verifies a library script on an unlocked steward. The
+// publisher signature over the script bytes must verify against TrustedKeys. When
+// the command also carries a person's run proof (any run_signature_* or webauthn_*
+// param), that proof must verify too, for this exact run (verifyPersonRun) and
+// within the action envelope ceiling, under the controller CA roots and
+// revocation verifier an inline script is verified with; a proof that is present
+// but fails for any reason refuses the command. Without a proof (a schedule, an
+// event, a grant) the publisher signature alone decides, as before.
+func (h *Handler) verifyLibraryScript(cmd *cpTypes.Command, contentBytes []byte, shellStr string) error {
+	if err := h.verifyPublisherSignature(cmd, contentBytes, shellStr); err != nil {
+		return err
+	}
+	if !hasPersonRunProof(cmd) {
+		return nil
+	}
+	if envelopeExceedsMaxTTL(cmd, operatorpayload.ActionEnvelopeMaxTTL) {
+		return fmt.Errorf("%w: person run envelope validity exceeds the maximum", ErrUnauthenticatedCommand)
+	}
+	return h.verifyPersonRun(cmd)
+}
+
+// verifyPublisherSignature verifies the publisher's (CI) signature of a library
+// script against TrustedKeys. A missing or invalid signature is refused.
+func (h *Handler) verifyPublisherSignature(cmd *cpTypes.Command, contentBytes []byte, shellStr string) error {
+	sigAlgorithm := stringParam(cmd, "signature_algorithm")
+	sigValue := stringParam(cmd, "signature_value")
+	sigPublicKey := stringParam(cmd, "signature_public_key")
+	// Library scripts always require a valid CI signature via TrustedKeys mode.
+	// TrustModeAnyValid would accept any attacker key — explicitly use TrustedKeys.
+	if sigAlgorithm == "" || sigValue == "" || sigPublicKey == "" {
+		return fmt.Errorf("%w: library script requires a script signature", ErrUnauthenticatedCommand)
+	}
+	// Thumbprint is computed from the actual public key material — never from params,
+	// which are attacker-controlled. Using sig.Thumbprint from params would let an
+	// attacker set thumbprint to a trusted value while signing with an untrusted key.
+	sig := &script.ScriptSignature{
+		Algorithm:  sigAlgorithm,
+		Signature:  sigValue,
+		PublicKey:  sigPublicKey,
+		Thumbprint: computeThumbprintFromPEM(sigPublicKey),
+	}
+	libraryCfg := script.ModuleSigningConfig{
+		TrustMode:   script.TrustModeTrustedKeys,
+		TrustedKeys: h.signingConfig.TrustedKeys,
+	}
+	if err := script.VerifyScriptSignature(contentBytes, sig, script.ShellType(shellStr), libraryCfg); err != nil {
+		return fmt.Errorf("%w: library script verification failed: %v", ErrUnauthenticatedCommand, err)
+	}
+	return nil
 }
 
 // verifyX509OperatorSignature performs the mTLS/CSR-credential inline verification
