@@ -559,6 +559,15 @@ A `selector` field is **required** — there is no implicit "all" default. Use t
 
 A root caller subject to the tenant-crossing boundary also needs an active crossing for the tenant of each matched steward, whatever `tenant_id` the configuration carries (see [Tenant Scope](#tenant-scope)). When one matched steward needs a crossing the caller does not have, the whole push is refused with the tenant-crossing challenge: nothing is recorded and nothing is sent to any steward.
 
+A delivery that was not made during the request can be made later: when the steward connects, or when a controller starts and resumes an interrupted push. For the push of a root caller subject to the boundary, a later delivery to a tenant below root needs a crossing that admits the caller and is active for the steward's tenant at that time. When a steward connects and its pending delivery may not be sent, `GET /api/v1/commands/{id}` shows `delivery_status` `rejected` with one of these values in `delivery_detail`, and the delivery is not sent at a later connect. Push the configuration again.
+
+| `delivery_detail` | Meaning |
+|---|---|
+| `push_crossing_not_active` | No crossing that admits the caller was active for the steward's tenant |
+| `push_origin_unknown_push_again` | The controller has no record of whether the caller was subject to the boundary. This does not depend on a crossing, and it can also end a delivery of a tenant-scoped caller's push |
+
+The later delivery of a push that is recorded as made by a tenant-scoped caller needs no crossing.
+
 **Authentication:** Required  
 **Required permission:** `config:push`
 

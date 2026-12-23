@@ -1764,6 +1764,25 @@ on-connect hook, calls `CommandStore.ListPendingDeliveries` keyed by the
 mTLS-authenticated connecting steward's own identity (never a caller-supplied
 ID) and republishes each pending row through the normal publish path.
 
+A pending config push row (a `sync_config` command whose payload carries a
+`push_id`) is sent only after the API server decides that its push may still reach
+the steward's current tenant (`PushDeliveryGate`, implemented by
+`api.Server.PushDeliveryRefusal`). The push record states whether its caller was a
+root caller subject to the crossing boundary (ADR-025) or exempt from it:
+
+- An exempt caller's push, and any push to a steward of the root tenant, is sent.
+- The push of a caller subject to the boundary is sent to a steward below root only
+  while a crossing that admits that caller is active for the steward's tenant.
+  Otherwise the row ends `rejected` with detail `push_crossing_not_active`.
+- When the push record is missing or does not state its origin, the row of a steward
+  below root ends `rejected` with detail `push_origin_unknown_push_again`.
+- When the push record, the tenant hierarchy or the crossing cannot be read, nothing
+  is sent and the row stays `pending` for the next connect.
+
+A row that ended with either code is not sent at a later connect, even when a
+crossing is given in the meantime: the configuration must be pushed again. Other command types, and `sync_config` rows with
+no `push_id`, are not subject to this check.
+
 A record-backed command is sent to the steward under its delivery record ID
 (`Publisher.PublishCommandWithID` / `TriggerConfigSyncWithID`): the `command_id`
 an operator sees in the API is the `Command.ID` the steward receives. A drained
@@ -3155,6 +3174,8 @@ Removing the gate transferred the safety obligation it used to provide implicitl
 #### Config push and background loops
 
 `POST /api/v1/config/push` (`handleConfigPush`), the save=deploy fanout callback (`RegisterFanoutCallback` in `server.go`), and the startup replay of interrupted pushes (`resumePendingPushes`) are, likewise, no longer leadership-gated. Any node now accepts a push, resolves the selector, queries the fleet, writes desired state to the entity graph, and fans out to stewards via `commandPublisher` directly. Delivery durability — one outbox row per targeted steward, committed atomically with the push record so a controller crash mid-fan-out cannot silently drop a steward — is ADR-031 Decision 2, a separate concern from this admission change.
+
+The startup replay is a later act of the caller who made the push, so it takes the crossing decision again for each target steward, on the steward's current tenant, with the same check as the outbox drain (`api.Server.PushRecordDeliveryRefusal`). The push of a root caller subject to the crossing boundary (ADR-025) is replayed to a steward below root only while a crossing that admits that caller is active, and a push whose record does not state its origin is not replayed below root. A steward whose decision cannot be made because a lookup fails is not sent to either. The replay neither reads nor changes a delivery row: it decides on the push record alone, and the outbox drain decides on its own before it sends a row that is still `pending`. The push record ends `completed` when at least one send succeeded or nothing was withheld or failed, and `failed` otherwise.
 
 `HasLeadership()` remains the correct primitive for the one thing that is still a genuine cluster singleton: background sweep/expiry/scheduler loops, which claim a `pkg/lease.SingletonJob` lease per cycle rather than gating a request (see Background-Loop Singleton Scheduling above). It also remains available for status/diagnostic reporting. `IsLeader()`/`IsRaftLeader()` — the raw Raft replication-protocol primitives the architecture rule (Story #3391) used to police outside `pkg/ha` — were deleted along with Raft itself (Issue #3763); `TestNoRawLeaderPrimitiveOutsidePkgHA` (`pkg/ha/architecture_test.go`) remains in place as a name-based guard against either being reintroduced.
 

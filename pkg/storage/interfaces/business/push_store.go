@@ -29,6 +29,30 @@ const (
 	PushStatusFailed PushStatus = "failed"
 )
 
+// PushCrossingBoundary records whether the caller of a push was a root caller
+// subject to the ADR-025 crossing boundary. A delivery made after the request (the
+// startup replay, the reconnect drain) reads it to decide whether a steward of a
+// tenant below root may still receive the push. Any value other than the constants
+// below acts as PushCrossingBoundaryUnknown.
+type PushCrossingBoundary string
+
+const (
+	// PushCrossingBoundaryUnknown is the zero value: the record does not show
+	// whether the caller was subject to the boundary (an older record, or one
+	// written by an older node during a rolling upgrade). After the request, such a
+	// push is never delivered to a steward of a tenant below root.
+	PushCrossingBoundaryUnknown PushCrossingBoundary = ""
+
+	// PushCrossingBoundarySubject means the caller was subject to the boundary:
+	// after the request, a steward of a tenant below root receives the push only
+	// while a crossing that admits the caller is active for its current tenant.
+	PushCrossingBoundarySubject PushCrossingBoundary = "subject"
+
+	// PushCrossingBoundaryExempt means the caller was not subject to the boundary
+	// (for example a tenant-scoped caller): a later delivery needs no crossing.
+	PushCrossingBoundaryExempt PushCrossingBoundary = "exempt"
+)
+
 // PushRecord holds the durable state for a single configuration push operation.
 // Data stores the full StewardConfiguration as a JSON blob so the push can be
 // replayed by a new leader without referencing the push package.
@@ -59,6 +83,11 @@ type PushRecord struct {
 	// with none stored (including records written before this field existed)
 	// is failed on resume rather than fanned out fleet-wide.
 	TargetStewardIDs []string
+
+	// CrossingBoundary states whether the push's caller was subject to the ADR-025
+	// crossing boundary. The zero value is unknown and is never delivered below
+	// root after the request.
+	CrossingBoundary PushCrossingBoundary
 
 	// CreatedAt is the time the push record was created.
 	CreatedAt time.Time
