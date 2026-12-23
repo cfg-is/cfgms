@@ -248,7 +248,21 @@ func TestSilentSteward_LostInEveryFleetView(t *testing.T) {
 				assert.Equal(t, want, detail.Status, "detail")
 				assert.Equal(t, map[string]string{id: want}, listedStatuses(t, server, key, ""), "list")
 				assert.Equal(t, map[string]string{id: want}, listedStatuses(t, server, key, "?q=name:h-silent"), "list with a selector")
+				for query, status := range map[string]string{
+					"?status=active": "active", "?status=online": "active",
+					"?status=lost": "lost", "?status=offline": "lost",
+					"?status=registered": "registered", "?status=any": want,
+				} {
+					rows := map[string]string{}
+					if status == want {
+						rows[id] = want
+					}
+					assert.Equal(t, rows, listedStatuses(t, server, key, query), query)
+				}
 				assert.Equal(t, health, extractFleetHealth(t, getFleetHealthWithTenant(server, "msp-a")), "fleet health")
+				info, ok := server.fleetStewardInfo(httptest.NewRequest(http.MethodGet, "/", nil), id)
+				require.True(t, ok)
+				assert.Equal(t, want, info.Status, "compliance connection_status")
 				matched, err := server.fleetQuery.Count(ctx, fleet.Filter{Status: want})
 				require.NoError(t, err)
 				assert.Equal(t, 1, matched, "fleet query for status %s", want)
