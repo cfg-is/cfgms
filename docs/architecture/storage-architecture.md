@@ -321,19 +321,23 @@ copy of the record (a steward only ever writes its own execution status).
   `push` (nil when no `PushStore` is configured) and the per-steward delivery
   `records` (empty when no steward matched) to this single call instead of two
   independently-committing writes.
-- `ListPendingDeliveries(ctx, stewardID, stewardTenant)` returns every record
-  targeting a steward whose `DeliveryStatus` is still `pending` — the set a
-  steward drains on reconnect. Delivery to an offline endpoint is deferred,
-  never lost. `stewardTenant` is mandatory and implementations must apply it in
-  the query: results are limited to records stamped with the steward's current
-  tenant or one of its ancestors (`business.TenantPathChain`), the only tenants
-  a subtree push targeting that steward can have been issued under. `steward_id`
+- `ListPendingDeliveries(ctx, stewardID, tenantChain)` returns every record
+  targeting a steward whose `DeliveryStatus` is still `pending` — the set the
+  drain on reconnect chooses from. Delivery to an offline endpoint is deferred,
+  never lost. `tenantChain` is the steward's current tenant followed by its
+  ancestors, leaf first. The caller builds it from the tenant hierarchy
+  (`tenant.AncestorChain`, over `TenantStore.GetTenantPath`), because a tenant ID
+  says nothing about its parents; when the hierarchy cannot be read the caller
+  fails and lists nothing. The chain is mandatory and implementations must apply
+  it in the query, as bound values compared for equality: results are limited to
+  records labelled with a tenant of the chain, the only tenants a subtree push
+  targeting that steward can have been issued under. `steward_id`
   alone is not a tenant boundary — the binding is mutable (steward move), so
   rows written under a previous tenant stay attached to the same `steward_id`,
   and neither backend compensates (the Postgres read path does not set
   `app.current_tenant`, whose absence makes the `command_records` SELECT policy
-  permissive; SQLite has no RLS). An empty `stewardTenant` is refused with
-  `ErrCommandTenantIDRequired` rather than widening the query.
+  permissive; SQLite has no RLS). An empty chain, or one that holds an empty ID,
+  is refused with `ErrCommandTenantIDRequired` rather than widening the query.
 - **Startup sweep — inverted under ADR-031 Decision 2.** Previously, restarting
   `features/steward/commands.Handler` with a configured `CommandStore` flipped
   *every* `executing` record to `failed` with error `"controller_restart"`,
