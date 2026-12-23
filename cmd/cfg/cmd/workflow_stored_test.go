@@ -761,3 +761,43 @@ func TestWorkflowOutput_ControlCharactersNeverReachTheTerminal(t *testing.T) {
 		assert.Contains(t, out, `\x1b`, "%s: escaped, not dropped", name)
 	}
 }
+
+// The workflow list notes, in NOTE, what to publish for an entry whose publication does
+// not verify, and nothing for one that verifies; a refused run prints the controller's
+// sentence of why, with the code.
+func TestWorkflowList_PublicationStateNote(t *testing.T) {
+	steps := []any{map[string]any{"name": "s1"}}
+	ts := newTriggerServer(t, respondTriggerJSON(t, http.StatusOK, map[string]any{"count": 5, "workflows": []any{
+		map[string]any{"name": "report", "version": "1.0.0", "steps": steps, "publication_state": map[string]any{
+			"verifies": false, "reason": "called_not_verified", "called": map[string]any{"name": "leaf", "version": "1.0.0"},
+			"publish_first": []any{map[string]any{"name": "leaf", "version": "1.0.0"}, map[string]any{"name": "middle", "version": "2.0.0"}}}},
+		map[string]any{"name": "fine", "version": "1.0.0", "steps": steps, "publication_state": map[string]any{"verifies": true}},
+		map[string]any{"name": "revoked", "version": "1.0.0", "steps": steps, "publication_state": map[string]any{"verifies": false, "reason": "revoked"}},
+		map[string]any{"name": "legacy", "version": "1.0.0", "steps": steps, "publication_state": map[string]any{"verifies": false, "reason": "calls_not_bound",
+			"publish_first": []any{map[string]any{"name": "a"}, map[string]any{"name": "b"}}}},
+		map[string]any{"name": "deep", "version": "1.0.0", "steps": steps, "publication_state": map[string]any{"verifies": false, "reason": "calls_over_limit"}},
+	}}))
+	out, err := runWorkflowStored(t, "workflow", "list", "--url", ts.URL)
+	require.NoError(t, err)
+	assert.Regexp(t, `report\s+1\.0\.0\s+1\s+-\s+publish again after: leaf 1\.0\.0, then middle 2\.0\.0 \(called_not_verified\)$`, rowWith(t, out, "report"))
+	assert.Regexp(t, `fine\s+1\.0\.0\s+1\s+-\s+-$`, rowWith(t, out, "fine"))
+	assert.Regexp(t, `revoked\s+1\.0\.0\s+1\s+-\s+publish again \(revoked\)$`, rowWith(t, out, "revoked"))
+	assert.Regexp(t, `legacy\s+1\.0\.0\s+1\s+-\s+publish again after: a, b \(calls_not_bound\)$`, rowWith(t, out, "legacy"),
+		"the workflows of calls_not_bound come in no order: not joined with then")
+	assert.Regexp(t, `deep\s+1\.0\.0\s+1\s+-\s+change the calls \(calls_over_limit\)$`, rowWith(t, out, "deep"))
+
+	refused := newBodyServer(t, respondTriggerJSON(t, http.StatusConflict, map[string]any{"code": "WORKFLOW_PUBLICATION_NOT_VERIFIED",
+		"error": "x", "publication": map[string]any{"verifies": false, "reason": "calls_not_bound", "message": "Publish middle\x1b[31m first."}}))
+	_, err = runWorkflowStored(t, "workflow", "execute", "wf", "--url", refused.URL)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "run workflow: nothing ran: Publish middle")
+	assert.Contains(t, err.Error(), "(WORKFLOW_PUBLICATION_NOT_VERIFIED)")
+	assert.NotContains(t, err.Error(), "\x1b", "controller text never reaches the terminal raw")
+
+	grant := newBodyServer(t, respondTriggerJSON(t, http.StatusConflict, map[string]any{"error": map[string]any{
+		"code": "WORKFLOW_CALLS_OTHER_WORKFLOWS", "message": "x",
+		"details": map[string]any{"publication": map[string]any{"verifies": false, "reason": "calls_not_bound", "message": "Publish this version again."}}}}))
+	_, err = runWorkflowStored(t, "workflow", "execute", "wf", "--url", grant.URL)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "nothing ran: Publish this version again. (WORKFLOW_CALLS_OTHER_WORKFLOWS)")
+}

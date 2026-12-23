@@ -433,6 +433,9 @@ A store must not interpret `business.TriggerRecord.ConfigPayload`. One that star
 `business.SealedTriggerConfigPrefix` is encrypted; a wrapper in `features/controller/run`
 opens it with a key derived from the execution queue's controller secret (see
 [Trigger Configuration at Rest](controller-operating-model.md#trigger-configuration-at-rest)).
+This version reads the encrypted form and does not write it: the wrapper passes writes
+through, so every configuration it stores, one written over an encrypted configuration
+included, is in the older format, not in the encrypted form.
 
 ## Cluster Mode Provider Compatibility
 

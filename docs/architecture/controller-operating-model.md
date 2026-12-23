@@ -1661,7 +1661,12 @@ after (Issue #7273). `GET /runs/{id}` and the run list return the text as before
 trigger manager. It opens an encrypted trigger configuration when the trigger is read
 (Issue #7273); the API returns the trigger as any other.
 
-- **Form.** The whole configuration, AES-256-GCM with its own key, derived from the same
+**This version reads the encrypted form and does not write it.** Every configuration this
+version stores is in the older format, not in the encrypted form. That includes a write
+over an encrypted configuration: a fire record, an update, an enable, a disable, a claim
+or a revocation puts the older format in its place.
+
+- **Encrypted form.** The whole configuration, AES-256-GCM with its own key, derived from the same
   controller secret as the queue's keys. The stored form is a JSON envelope
   (`cfgms_sealed_trigger_config`), bound to the trigger ID, so a configuration copied to
   another trigger does not open. Nor does one whose record was moved to another tenant.
@@ -1674,7 +1679,8 @@ trigger manager. It opens an encrypted trigger configuration when the trigger is
   when it ends. The other triggers go on firing. A revocation of an owner's triggers
   reports such a trigger as `unreadable` and is incomplete: repeat it once the trigger
   can be read.
-- **Upgrade.** A PostgreSQL node reads the encrypted form from schema version 4 on.
+- **Upgrade.** A PostgreSQL node reads the encrypted form from schema version 4 on. No
+  schema version up to 4 writes it.
 
 #### Steward Actions in the Execution Queue
 

@@ -706,3 +706,42 @@ func TestWorkflowTriggerClaim_GrantRefusalNamesTheOptIn(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "the version is not approved: "+notOptedInReason)
 }
+
+// publicationStateBody is a publication state as the controller answers it: middle has
+// no published version that verifies, then the version is published again.
+func publicationStateBody() map[string]any {
+	return map[string]any{"verifies": false, "reason": "calls_not_bound",
+		"publish_first": []any{map[string]any{"name": "middle"}},
+		"message":       "This version's publication does not bind the workflows it calls. Publish middle first, then publish this version again."}
+}
+
+// The trigger list notes, in ATTENTION, what to publish for an enabled trigger whose
+// pinned version's publication does not verify; show prints the last fire's publication
+// sentence; a refused run now prints the controller's sentence after the code's.
+func TestWorkflowTrigger_PinnedPublicationIsShown(t *testing.T) {
+	ciReportOnFailure(t)
+	affected := scheduleTrigger("trg-old", "old", nil)
+	affected["pinned_publication"] = publicationStateBody()
+	fine := scheduleTrigger("trg-ok", "ok", nil)
+	fine["pinned_publication"] = map[string]any{"verifies": true}
+	ts := newTriggerServer(t, respondTriggerJSON(t, http.StatusOK, map[string]any{"triggers": []any{affected, fine}, "count": 2}))
+	out, err := runTriggerCmd(t, "workflow", "trigger", "list", "--url", ts.URL)
+	require.NoError(t, err)
+	assert.Regexp(t, `publish again after: middle \(calls_not_bound\)$`, rowWith(t, out, "trg-old"))
+	assert.Regexp(t, `\s-$`, rowWith(t, out, "trg-ok"))
+
+	shown := scheduleTrigger("trg-old", "old", nil)
+	shown["last_fire"] = map[string]any{"at": "2030-01-02T03:04:05Z", "outcome": "refused", "reason": "calls_other_workflows",
+		"publication": publicationStateBody()}
+	ts = newTriggerServer(t, respondTriggerJSON(t, http.StatusOK, shown))
+	out, err = runTriggerCmd(t, "workflow", "trigger", "show", "trg-old", "--url", ts.URL)
+	require.NoError(t, err)
+	assert.Regexp(t, `(?m)^  publication:\s+This version's publication does not bind the workflows it calls\. Publish middle first, then publish this version again\.$`, out)
+
+	ts = newTriggerServer(t, respondTriggerJSON(t, http.StatusConflict, map[string]any{"error": "The trigger may not start a run now",
+		"code": "calls_other_workflows", "publication": publicationStateBody()}))
+	_, err = runTriggerCmd(t, "workflow", "trigger", "run", "trg-old", "--url", ts.URL)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "Publish middle first, then publish this version again.")
+	assert.Contains(t, err.Error(), "calls_other_workflows")
+}

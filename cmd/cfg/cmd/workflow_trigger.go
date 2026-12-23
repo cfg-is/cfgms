@@ -62,6 +62,9 @@ type triggerRecord struct {
 	Attention       []string              `json:"attention"`
 	Stopped         *triggerStoppedView   `json:"stopped"`
 	LastFire        *triggerLastFireView  `json:"last_fire"`
+	// PinnedPublication is the list's publication state of an enabled trigger's pinned
+	// version.
+	PinnedPublication *publicationStateView `json:"pinned_publication"`
 }
 
 // triggerWebhookView is the part of a trigger's webhook object the CLI prints.
@@ -458,7 +461,22 @@ func triggerListRow(t triggerRecord) []string {
 	return []string{triggerCell(t.ID), triggerCell(t.Name), triggerCell(t.Type),
 		triggerCell(t.Status), triggerCell(t.WorkflowName), triggerNextRun(t), triggerCell(t.WorkflowVersion), triggerCell(t.Owner),
 		triggerRunsIn(t.Scope), triggerRunsAs(t.Authority),
-		triggerAttentionText(t.Attention)}
+		triggerListAttention(t)}
+}
+
+// triggerListAttention is the ATTENTION cell of the list: the attention markers and, for
+// an enabled trigger whose pinned version's publication does not verify now, what to
+// publish (publicationNote).
+func triggerListAttention(t triggerRecord) string {
+	text := triggerAttentionText(t.Attention)
+	note := publicationNote(t.PinnedPublication)
+	switch {
+	case note == "":
+		return text
+	case text == "-":
+		return note
+	}
+	return text + "," + note
 }
 
 func runWorkflowTriggerShow(cmd *cobra.Command, args []string) error {
