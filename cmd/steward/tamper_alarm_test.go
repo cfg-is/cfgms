@@ -21,7 +21,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/grpclog"
+	"google.golang.org/grpc/status"
 
 	"github.com/cfgis/cfgms/features/steward/client"
 	"github.com/cfgis/cfgms/pkg/cert"
@@ -30,6 +32,7 @@ import (
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/logging/subscribers/systemlog"
 	"github.com/cfgis/cfgms/pkg/registration/identity"
+	"github.com/cfgis/cfgms/pkg/security"
 )
 
 // alarmSink is the local system log, observed.
@@ -125,17 +128,15 @@ func (e *alarmEnv) runSteward(t *testing.T, controllerURL string, cf connectFunc
 	return stop, ch
 }
 
-// tamperHeartbeat waits for a heartbeat carrying a tamper reason with code.
+// tamperHeartbeat waits for a heartbeat whose alarm reason carries code.
 func tamperHeartbeat(t *testing.T, srv *roServer, code string) *cpTypes.Heartbeat {
 	t.Helper()
 	deadline := time.After(30 * time.Second)
 	for {
 		select {
 		case hb := <-srv.heartbeats:
-			for _, r := range hb.Reasons {
-				if r.Code == code {
-					return hb
-				}
+			if reasonWithCode(hb, code) != nil {
+				return hb
 			}
 		case <-deadline:
 			t.Fatalf("no heartbeat carried tamper code %q", code)
@@ -819,14 +820,108 @@ func TestTamperAlarm_Release_RefetchesConfigFromController(t *testing.T) {
 		"the released steward refetches config from the controller")
 }
 
-// reasonWithCode returns the heartbeat reason carrying code, or nil.
+// reasonWithCode returns the alarm's heartbeat reason when it carries code, or
+// nil. A link that received TamperState{locked: true} also carries tamper.locked
+// under its own component (client.ReportOnlyReasonComponent); that one says
+// nothing about what the alarm reports.
 func reasonWithCode(hb *cpTypes.Heartbeat, code string) *cpTypes.HealthReason {
 	for i := range hb.Reasons {
-		if hb.Reasons[i].Code == code {
+		if hb.Reasons[i].Component == tamperReasonComponent && hb.Reasons[i].Code == code {
 			return &hb.Reasons[i]
 		}
 	}
 	return nil
+}
+
+// sendTamperState sends the controller's TamperState on the open link.
+func sendTamperState(t *testing.T, srv *roServer, locked bool) {
+	t.Helper()
+	waitConnected(t, srv)
+	require.NoError(t, srv.cp.SendTamperState(context.Background(), roStewardID, locked))
+}
+
+// firstHeartbeat returns the next heartbeat the controller receives, whatever it
+// carries: the helpers that wait for a code skip the reports before it.
+func firstHeartbeat(t *testing.T, srv *roServer) *cpTypes.Heartbeat {
+	t.Helper()
+	select {
+	case hb := <-srv.heartbeats:
+		return hb
+	case <-time.After(30 * time.Second):
+		t.Fatal("no heartbeat arrived")
+		return nil
+	}
+}
+
+// requireLatchReleased waits until the latch file is gone.
+func requireLatchReleased(t *testing.T, latchPath string) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(latchPath)
+		return os.IsNotExist(err)
+	}, 20*time.Second, 20*time.Millisecond, "the latch is released")
+}
+
+// assertNoTamperCodeReceived drains the heartbeats received so far and fails on
+// any reason that would raise the alarm on the controller.
+func assertNoTamperCodeReceived(t *testing.T, srv *roServer, why string) {
+	t.Helper()
+	for {
+		select {
+		case hb := <-srv.heartbeats:
+			for _, r := range hb.Reasons {
+				assert.False(t, cpTypes.IsTamperCode(r.Code), "%s, but a heartbeat carries tamper code %q", why, r.Code)
+			}
+		default:
+			return
+		}
+	}
+}
+
+// A steward whose fault is gone before the controller has recorded the lock
+// reports the fault code until the acknowledgement: tamper.locked raises no alarm,
+// so reporting it first would leave the steward latched and shown active.
+func TestTamperAlarm_FaultGoneBeforeAcknowledgement_ReportsFaultCodeUntilAcknowledged(t *testing.T) {
+	for name, content := range map[string]string{
+		"corrupt latch file":                "{not json",
+		"valid latch file not acknowledged": `{"version":1,"codes":["tamper.data_dir"],"controller_locked":false}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newAlarmEnv(t, trustSourceCompileBaked)
+			latchPath := filepath.Join(e.f.dir, tamperLatchFileName)
+			require.NoError(t, os.WriteFile(latchPath, []byte(content), 0o600))
+			stop, done := e.runSteward(t, "", e.cf())
+
+			// The very first heartbeat, then any sent over several re-check intervals. A
+			// changed reason is sent at once, so a re-check that changed it shows here.
+			hb := firstHeartbeat(t, e.f.srv)
+			settled := time.After(6 * tamperRecheckInterval)
+			for waiting := true; waiting; {
+				r := reasonWithCode(hb, cpTypes.ReasonCodeTamperDataDir)
+				require.NotNil(t, r, "every report before the acknowledgement carries the fault code: %+v", hb.Reasons)
+				assert.Equal(t, tamperUnacknowledgedMessage, r.Message)
+				assert.Nil(t, reasonWithCode(hb, client.ReasonTamperLocked))
+				select {
+				case hb = <-e.f.srv.heartbeats:
+				case <-settled:
+					waiting = false
+				}
+			}
+			code, _ := startupReasonFor(t, tamperReasonComponent)
+			assert.Equal(t, cpTypes.ReasonCodeTamperDataDir, code, "the re-checks do not turn the report into tamper.locked")
+
+			sendTamperState(t, e.f.srv, true)
+			hb = promptHeartbeat(t, e.f.srv, client.ReasonTamperLocked, 10*time.Second)
+			assert.Equal(t, tamperClearedMessage, reasonWithCode(hb, client.ReasonTamperLocked).Message)
+			assert.FileExists(t, latchPath, "the acknowledgement alone releases nothing")
+
+			sendTamperState(t, e.f.srv, false)
+			requireLatchReleased(t, latchPath)
+			assertNoTamperCodeReceived(t, e.f.srv, "the acknowledged latch was restored")
+			assertAlive(t, done)
+			require.NoError(t, stop())
+		})
+	}
 }
 
 // A latched steward whose local fault has cleared reports tamper.locked, not the
@@ -836,13 +931,13 @@ func TestTamperAlarm_FaultCleared_ReportsLockedAndFaultReappears(t *testing.T) {
 	e.dirBad.Store(true)
 	stop, done := e.runSteward(t, "", e.cf())
 	tamperHeartbeat(t, e.f.srv, cpTypes.ReasonCodeTamperDataDir)
+	sendTamperState(t, e.f.srv, true)
 
 	e.dirBad.Store(false)
 	hb := tamperHeartbeat(t, e.f.srv, client.ReasonTamperLocked)
 	r := reasonWithCode(hb, client.ReasonTamperLocked)
 	require.NotNil(t, r)
 	assert.Equal(t, tamperClearedMessage, r.Message)
-	assert.Equal(t, tamperReasonComponent, r.Component)
 
 	e.dirBad.Store(true)
 	tamperHeartbeat(t, e.f.srv, cpTypes.ReasonCodeTamperDataDir)
@@ -880,6 +975,7 @@ func TestTamperAlarm_ReasonChange_IsReportedWithoutWaitingForThePeriodicHeartbea
 	e.dirBad.Store(true)
 	stop, done := e.runSteward(t, "", e.cf())
 	tamperHeartbeat(t, e.f.srv, cpTypes.ReasonCodeTamperDataDir)
+	sendTamperState(t, e.f.srv, true)
 
 	e.dirBad.Store(false)
 	hb := promptHeartbeat(t, e.f.srv, client.ReasonTamperLocked, 10*time.Second)
@@ -905,6 +1001,7 @@ func TestTamperAlarm_ReasonChangedWhileLinkDown_IsReportedWhenLinkOpens(t *testi
 
 	latch := openTamperLatch(e.f.dir, logging.NewNoopLogger())
 	latch.raise(cpTypes.ReasonCodeTamperDataDir)
+	latch.onController(true)
 	var fault atomic.Pointer[tamperFault]
 	fault.Store(&tamperFault{code: cpTypes.ReasonCodeTamperDataDir})
 	alarm := &tamperAlarm{
@@ -953,53 +1050,48 @@ func TestTamperAlarm_ReasonChangedWhileLinkDown_IsReportedWhenLinkOpens(t *testi
 	assert.Equal(t, cpTypes.StatusError, hb.Status)
 }
 
-// A restart after the operator fixed the host reports tamper.locked from the
-// start-of-run check, never the persisted fault code.
+// A restart of an acknowledged latch after the operator fixed the host reports
+// tamper.locked from the start-of-run check, never the persisted fault code: the
+// controller may already have restored the host, and a tamper code would undo that.
 func TestTamperAlarm_FaultClearedBeforeStart_NeverReportsFaultCode(t *testing.T) {
 	e := newAlarmEnv(t, trustSourceCompileBaked)
-	latch := openTamperLatch(e.f.dir, logging.NewNoopLogger())
-	latch.raise(cpTypes.ReasonCodeTamperDataDir)
+	latchPath := filepath.Join(e.f.dir, tamperLatchFileName)
+	require.NoError(t, os.WriteFile(latchPath,
+		[]byte(`{"version":1,"codes":["tamper.data_dir","tamper.locked"],"controller_locked":true}`), 0o600))
 
 	stop, done := e.runSteward(t, "", e.cf())
-	hb := tamperHeartbeat(t, e.f.srv, client.ReasonTamperLocked)
-	assert.Equal(t, tamperClearedMessage, reasonWithCode(hb, client.ReasonTamperLocked).Message)
+	hb := firstHeartbeat(t, e.f.srv)
+	r := reasonWithCode(hb, client.ReasonTamperLocked)
+	require.NotNil(t, r, "the first heartbeat reports tamper.locked: %+v", hb.Reasons)
+	assert.Equal(t, tamperClearedMessage, r.Message)
+	time.Sleep(6 * tamperRecheckInterval)
+	assertNoTamperCodeReceived(t, e.f.srv, "the latch is acknowledged and no fault is left")
+
+	sendTamperState(t, e.f.srv, false)
+	requireLatchReleased(t, latchPath)
+	assertNoTamperCodeReceived(t, e.f.srv, "the acknowledged latch was restored")
 	assertAlive(t, done)
 	require.NoError(t, stop())
 }
 
-// Restore end to end: the cleared steward reports no tamper code from its first
-// tamper.locked heartbeat, so the controller can restore it, and it releases.
+// Restore end to end: the cleared and acknowledged steward reports no tamper code
+// from its first tamper.locked heartbeat, so the controller can restore it, and it
+// releases.
 func TestTamperAlarm_FaultCleared_RestoreReleasesWithoutTamperCodes(t *testing.T) {
 	e := newAlarmEnv(t, trustSourceCompileBaked)
 	e.dirBad.Store(true)
 	stop, done := e.runSteward(t, "", e.cf())
 	tamperHeartbeat(t, e.f.srv, cpTypes.ReasonCodeTamperDataDir)
-	waitConnected(t, e.f.srv)
 
+	sendTamperState(t, e.f.srv, true)
 	e.dirBad.Store(false)
 	tamperHeartbeat(t, e.f.srv, client.ReasonTamperLocked)
 
-	ctx := context.Background()
-	require.NoError(t, e.f.srv.cp.SendTamperState(ctx, roStewardID, true))
-	require.NoError(t, e.f.srv.cp.SendTamperState(ctx, roStewardID, false))
-	latchPath := filepath.Join(e.f.dir, tamperLatchFileName)
-	require.Eventually(t, func() bool {
-		_, err := os.Stat(latchPath)
-		return os.IsNotExist(err)
-	}, 20*time.Second, 20*time.Millisecond, "the latch is released")
-
-	for {
-		select {
-		case hb := <-e.f.srv.heartbeats:
-			for _, r := range hb.Reasons {
-				assert.False(t, cpTypes.IsTamperCode(r.Code), "no heartbeat after the fault cleared carries tamper code %q", r.Code)
-			}
-		default:
-			assertAlive(t, done)
-			require.NoError(t, stop())
-			return
-		}
-	}
+	sendTamperState(t, e.f.srv, false)
+	requireLatchReleased(t, filepath.Join(e.f.dir, tamperLatchFileName))
+	assertNoTamperCodeReceived(t, e.f.srv, "the fault cleared after the acknowledgement")
+	assertAlive(t, done)
+	require.NoError(t, stop())
 }
 
 // A latch holding tamper.trust_downgrade is never marked cleared: a rescan cannot
@@ -1035,9 +1127,15 @@ func TestTamperAlarm_RecheckFault_Transitions(t *testing.T) {
 	assert.True(t, alarm.recheckFault())
 	alarm.publishReason(nil)
 	code, msg := startupReasonFor(t, tamperReasonComponent)
+	assert.Equal(t, cpTypes.ReasonCodeTamperDataDir, code, "the controller has not acknowledged the lock")
+	assert.Equal(t, tamperUnacknowledgedMessage, msg)
+	assert.Equal(t, []string{cpTypes.ReasonCodeTamperDataDir}, latch.codesSnapshot(), "the latch codes are unchanged")
+
+	latch.onController(true)
+	alarm.publishReason(nil)
+	code, msg = startupReasonFor(t, tamperReasonComponent)
 	assert.Equal(t, client.ReasonTamperLocked, code)
 	assert.Equal(t, tamperClearedMessage, msg)
-	assert.Equal(t, []string{cpTypes.ReasonCodeTamperDataDir}, latch.codesSnapshot(), "the latch codes are unchanged")
 
 	fault.Store(&tamperFault{code: cpTypes.ReasonCodeTamperCAMismatch})
 	assert.False(t, alarm.recheckFault())
@@ -1059,6 +1157,259 @@ func TestTamperAlarm_ControllerLockOnly_KeepsLockedMessage(t *testing.T) {
 	code, msg := startupReasonFor(t, tamperReasonComponent)
 	assert.Equal(t, client.ReasonTamperLocked, code)
 	assert.Equal(t, tamperMessages[client.ReasonTamperLocked], msg)
+}
+
+// A local fault found after the controller locked the host is reported under its
+// own code while it is present, so the controller refuses a restore that could not
+// release the latch, and marks the host tampered again after one. The latch file
+// keeps the codes in the order they were raised.
+func TestTamperAlarm_FaultAfterControllerLock_ReportsFaultCode(t *testing.T) {
+	e := newAlarmEnv(t, trustSourceCompileBaked)
+	latch := openTamperLatch(e.f.dir, logging.NewNoopLogger())
+	latch.onController(true)
+	fault := &tamperFault{code: cpTypes.ReasonCodeTamperDataDir}
+	alarm := &tamperAlarm{latch: latch, rescan: func() *tamperFault { return fault }, logger: logging.NewNoopLogger()}
+
+	assert.False(t, alarm.recheckFault())
+	latch.onController(false)
+	assert.False(t, alarm.tryRelease(nil), "a restore does not release a latch with a live fault")
+	alarm.publishReason(nil)
+	code, msg := startupReasonFor(t, tamperReasonComponent)
+	assert.Equal(t, cpTypes.ReasonCodeTamperDataDir, code)
+	assert.Equal(t, tamperMessages[cpTypes.ReasonCodeTamperDataDir], msg)
+	assert.Equal(t, []string{client.ReasonTamperLocked, cpTypes.ReasonCodeTamperDataDir},
+		openTamperLatch(e.f.dir, logging.NewNoopLogger()).codesSnapshot())
+
+	fault = nil
+	assert.True(t, alarm.recheckFault())
+	alarm.publishReason(nil)
+	code, msg = startupReasonFor(t, tamperReasonComponent)
+	assert.Equal(t, client.ReasonTamperLocked, code)
+	assert.Equal(t, tamperClearedMessage, msg)
+	assert.True(t, alarm.tryRelease(nil), "the restore stands once the fault has cleared")
+}
+
+// A fault the last re-check did not see is found when a restore arrives. It is
+// reported at once: the controller already shows the host active, and the next
+// periodic re-check is an hour away.
+func TestTamperAlarm_RestoreMeetsLiveFault_FaultCodeIsReportedAtOnce(t *testing.T) {
+	e := newAlarmEnv(t, trustSourceCompileBaked)
+	tamperRecheckInterval = time.Hour
+	latch := openTamperLatch(e.f.dir, logging.NewNoopLogger())
+	latch.raise(cpTypes.ReasonCodeTamperDataDir)
+	latch.onController(true)
+	stop, done := e.runSteward(t, "", e.cf())
+	tamperHeartbeat(t, e.f.srv, client.ReasonTamperLocked)
+
+	// The data directory passed the start-of-run check and is refused from now on.
+	e.dirBad.Store(true)
+	sendTamperState(t, e.f.srv, false)
+	hb := promptHeartbeat(t, e.f.srv, cpTypes.ReasonCodeTamperDataDir, 10*time.Second)
+	assert.Equal(t, tamperMessages[cpTypes.ReasonCodeTamperDataDir], reasonWithCode(hb, cpTypes.ReasonCodeTamperDataDir).Message)
+	assert.FileExists(t, filepath.Join(e.f.dir, tamperLatchFileName))
+	assertAlive(t, done)
+	require.NoError(t, stop())
+}
+
+// withoutReasonResends makes the alarm send a changed reason once, so a test can
+// tell which heartbeat was sent when.
+func withoutReasonResends(t *testing.T) {
+	t.Helper()
+	prev := repairOutcomeResends
+	repairOutcomeResends = 0
+	t.Cleanup(func() { repairOutcomeResends = prev })
+}
+
+// A host that is fixed while its link cannot open, and restored meanwhile, comes
+// back without the old fault code: the link announces what the re-check before the
+// dial found, and one restore releases the latch.
+func TestTamperAlarm_FaultClearedWhileLinkCannotOpen_OneRestoreReleases(t *testing.T) {
+	e := newAlarmEnv(t, trustSourceCompileBaked)
+	tamperRecheckInterval = time.Hour
+	var storeDir atomic.Pointer[string]
+	absent := t.TempDir()
+	storeDir.Store(&absent)
+	certStoreDirResolver = func() string { return *storeDir.Load() }
+
+	latch := openTamperLatch(e.f.dir, logging.NewNoopLogger())
+	latch.raise(cpTypes.ReasonCodeTamperDataDir)
+	latch.onController(true)
+	var fault atomic.Pointer[tamperFault]
+	fault.Store(&tamperFault{code: cpTypes.ReasonCodeTamperDataDir})
+	alarm := &tamperAlarm{latch: latch, rescan: func() *tamperFault { return fault.Load() }, logger: logging.NewNoopLogger()}
+	ctx, cancel := context.WithCancel(context.Background())
+	released := make(chan bool, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ok, _ := alarm.run(ctx)
+		released <- ok
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+	reported := func() string {
+		for _, r := range startupReasons.List() {
+			if r.Component == tamperReasonComponent {
+				return r.Code
+			}
+		}
+		return ""
+	}
+	require.Eventually(t, func() bool { return reported() == cpTypes.ReasonCodeTamperDataDir }, 10*time.Second, 5*time.Millisecond)
+
+	fault.Store(nil)
+	require.Eventually(t, func() bool { return reported() == client.ReasonTamperLocked }, 10*time.Second, 5*time.Millisecond,
+		"the retry of the link re-checks the fault")
+	storeDir.Store(&e.f.dir)
+	hb := firstHeartbeat(t, e.f.srv)
+	require.NotNil(t, reasonWithCode(hb, client.ReasonTamperLocked), "the link opens with %+v", hb.Reasons)
+
+	// The controller sends its state on connect; the host is restored.
+	sendTamperState(t, e.f.srv, false)
+	select {
+	case ok := <-released:
+		assert.True(t, ok, "one restore releases the latch")
+	case <-time.After(20 * time.Second):
+		t.Fatal("the latch was not released")
+	}
+	assertNoTamperCodeReceived(t, e.f.srv, "the fault cleared before the link opened")
+}
+
+// The same for a link that was open and dropped: the state the controller sends when
+// the link is back makes the steward re-check before it reports anything.
+func TestTamperAlarm_FaultClearedWhileLinkDropped_OneRestoreReleases(t *testing.T) {
+	e := newAlarmEnv(t, trustSourceCompileBaked)
+	tamperRecheckInterval = time.Hour
+	withoutReasonResends(t)
+	latch := openTamperLatch(e.f.dir, logging.NewNoopLogger())
+	latch.raise(cpTypes.ReasonCodeTamperDataDir)
+	latch.onController(true)
+	e.dirBad.Store(true)
+	stop, done := e.runSteward(t, "", e.cf())
+	tamperHeartbeat(t, e.f.srv, cpTypes.ReasonCodeTamperDataDir)
+	waitConnected(t, e.f.srv)
+	before, ok := e.f.srv.reg.Get(roStewardID)
+	require.True(t, ok)
+	// The heartbeats of the open link carry the live fault; only later ones count.
+	time.Sleep(500 * time.Millisecond)
+	for len(e.f.srv.heartbeats) > 0 {
+		<-e.f.srv.heartbeats
+	}
+
+	before.Evict(status.Error(codes.Unavailable, "link dropped by the test"))
+	e.dirBad.Store(false)
+	require.Eventually(t, func() bool {
+		now, ok := e.f.srv.reg.Get(roStewardID)
+		return ok && now != before
+	}, 30*time.Second, 5*time.Millisecond, "the link comes back")
+	sendTamperState(t, e.f.srv, false)
+	requireLatchReleased(t, filepath.Join(e.f.dir, tamperLatchFileName))
+	assertNoTamperCodeReceived(t, e.f.srv, "the fault cleared while the link was down")
+	assertAlive(t, done)
+	require.NoError(t, stop())
+}
+
+// A restored host whose latch file cannot be removed stays latched and says so,
+// without a tamper code that would undo the restore. It releases by itself once the
+// file can be removed.
+func TestTamperAlarm_RestoredButLatchNotRemovable_SaysSoAndReleasesLater(t *testing.T) {
+	e := newAlarmEnv(t, trustSourceCompileBaked)
+	// A directory with an entry cannot be removed by os.Remove on any platform. It
+	// is also not a regular file, so the steward starts latched.
+	latchPath := filepath.Join(e.f.dir, tamperLatchFileName)
+	blocker := filepath.Join(latchPath, "entry")
+	require.NoError(t, os.Mkdir(latchPath, 0o700))
+	require.NoError(t, os.WriteFile(blocker, nil, 0o600))
+	stop, done := e.runSteward(t, "", e.cf())
+	tamperHeartbeat(t, e.f.srv, cpTypes.ReasonCodeTamperDataDir)
+	sendTamperState(t, e.f.srv, true)
+	hb := promptHeartbeat(t, e.f.srv, client.ReasonTamperLocked, 10*time.Second)
+	assert.Equal(t, tamperClearedMessage, reasonWithCode(hb, client.ReasonTamperLocked).Message)
+
+	sendTamperState(t, e.f.srv, false)
+	require.Eventually(t, func() bool {
+		_, msg := startupReasonFor(t, tamperReasonComponent)
+		return msg == tamperReleaseFailedMessage
+	}, 10*time.Second, 20*time.Millisecond, "the failed removal is reported")
+	// The change is sent as its own heartbeat; earlier reports may still be queued.
+	deadline := time.After(10 * time.Second)
+	for sent := false; !sent; {
+		select {
+		case hb := <-e.f.srv.heartbeats:
+			for _, r := range hb.Reasons {
+				assert.False(t, cpTypes.IsTamperCode(r.Code), "a restored host must not raise the alarm again, but reports %q", r.Code)
+			}
+			r := reasonWithCode(hb, client.ReasonTamperLocked)
+			sent = r != nil && r.Message == tamperReleaseFailedMessage
+		case <-deadline:
+			t.Fatal("no heartbeat carried the failed removal")
+		}
+	}
+	assert.Zero(t, e.connect.Load(), "the steward stays report-only")
+	assertAlive(t, done)
+
+	require.NoError(t, os.Remove(blocker))
+	requireLatchReleased(t, latchPath)
+	assertNoTamperCodeReceived(t, e.f.srv, "the acknowledged latch was restored")
+	require.NoError(t, stop())
+}
+
+// A new lock ends the restore the failed removal belonged to, so the next restore
+// is not announced with the old failure.
+func TestTamperLatch_NewLockForgetsTheFailedRemoval(t *testing.T) {
+	dir := t.TempDir()
+	latchPath := filepath.Join(dir, tamperLatchFileName)
+	require.NoError(t, os.Mkdir(latchPath, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(latchPath, "entry"), nil, 0o600))
+	l := openTamperLatch(dir, logging.NewNoopLogger())
+	l.onController(true)
+	l.onController(false)
+	require.Error(t, l.release())
+	assert.True(t, l.isLatched(), "the latch holds while its file is there")
+	assert.True(t, l.restoredButHeld())
+
+	l.onController(true)
+	l.onController(false)
+	assert.False(t, l.restoredButHeld())
+}
+
+// A repair that cleared the fault reports its outcome without the old fault code.
+// The controller trusts a repaired host again only on such a heartbeat, and the
+// next periodic re-check is an hour away.
+func TestTamperAlarm_RepairClearsFault_FaultCodeIsDroppedAtOnce(t *testing.T) {
+	f := newRepairFixture(t, repairFixtureOpts{})
+	tamperRecheckInterval = time.Hour
+	// The fault is live until the repair itself resets the rights.
+	f.env.dirBad.Store(true)
+	takeOver := repairTakeOver
+	repairTakeOver = func(roots []string) (security.TakeoverReport, error) {
+		f.env.dirBad.Store(false)
+		return takeOver(roots)
+	}
+	f.start()
+	tamperHeartbeat(t, f.env.f.srv, cpTypes.ReasonCodeTamperDataDir)
+	sendTamperState(t, f.env.f.srv, true)
+
+	f.ctrl.allow("repair-clears")
+	f.send(f.request("repair-clears", requestOpts{}))
+	deadline := time.After(30 * time.Second)
+	for {
+		select {
+		case hb := <-f.env.f.srv.heartbeats:
+			completed, tamperCode := false, false
+			for _, r := range hb.Reasons {
+				completed = completed || r.Code == cpTypes.ReasonCodeRepairCompleted
+				tamperCode = tamperCode || cpTypes.IsTamperCode(r.Code)
+			}
+			if completed && !tamperCode && reasonWithCode(hb, client.ReasonTamperLocked) != nil {
+				return
+			}
+		case <-deadline:
+			t.Fatal("no heartbeat carried repair.completed with tamper.locked and no tamper code")
+		}
+	}
 }
 
 // startupReasonFor returns the code and message the process-wide startup reasons
