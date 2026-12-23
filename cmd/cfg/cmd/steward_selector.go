@@ -72,9 +72,14 @@ func resolveOrFailFast(ctx context.Context, client *APIClient, selector string) 
 		return nil, err
 	}
 	if len(matches) == 0 {
-		return nil, fmt.Errorf("selector %q matched no stewards", selector)
+		return nil, noStewardsMatchedError(selector)
 	}
 	return matches, nil
+}
+
+// noStewardsMatchedError is the fail-fast error of a selector that matched no steward.
+func noStewardsMatchedError(selector string) error {
+	return fmt.Errorf("selector %q matched no stewards", selector)
 }
 
 // confirmMultiHost enforces the --yes gate for mutating multi-host verbs.

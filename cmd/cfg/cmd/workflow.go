@@ -157,7 +157,7 @@ see docs/administration/cli-selectors.md for the full reference.
 Selector forms:
   hv01                   bare hostname (exact match)
   name:es-hv0*           hostname glob
-  acme-corp/hv01         tenant-path/hostname (unambiguous cross-tenant)
+  acme-corp/hv01         hostname in the named tenant or a tenant below it
   id:<steward-id>        exact steward ID
 
 The selector MUST resolve to exactly one steward; a selector matching zero or

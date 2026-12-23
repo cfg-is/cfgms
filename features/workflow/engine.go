@@ -115,6 +115,7 @@ type Engine struct {
 	executions                    map[string]*WorkflowExecution
 	workflows                     map[string]Workflow
 	workflowResolver              WorkflowResolver
+	workflowVersionResolver       WorkflowVersionResolver
 	composedWorkflowCheck         ComposedWorkflowCheck
 	mutex                         sync.RWMutex
 	httpClient                    *HTTPClient
@@ -293,6 +294,12 @@ type executingVersionKey struct{}
 // says it is running, when that is not the execution's tenant.
 type executingVersionOwnerKey struct{}
 
+// boundCallKey marks the start of a called version that carries a publication
+// (withBoundCall): the version its caller's verified Publication binds, or a published
+// latest version a person's run of an unpublished version calls (loadWorkflowByName).
+// The started version must verify, or the start is refused.
+type boundCallKey struct{}
+
 // publicationTenantKey keys the tenant a PublicationVerifier verifies the
 // Publication in, set by the engine for the verifier call only.
 type publicationTenantKey struct{}
@@ -301,8 +308,11 @@ type publicationTenantKey struct{}
 // is about to run with ExecuteWorkflow. The engine verifies vw's Publication at
 // start and, only when it verifies, lets the run's script steps queue outside an
 // automation grant. A caller that runs a workflow it did not load as a stored
-// version (the registration approval hook, approval resume, nested runs) names
-// none, and its script steps are refused.
+// version (the registration approval hook, approval resume, an unpublished nested run
+// resolved at the latest version of its name) names none, and its script steps are
+// refused; a nested run of a published version (called at the version its caller's
+// verified Publication binds, or a published version a person's unpublished run calls
+// at its latest version) is named by the engine (withBoundCall).
 func WithExecutingVersion(ctx context.Context, vw *VersionedWorkflow) context.Context {
 	if vw == nil {
 		return ctx
@@ -336,18 +346,38 @@ func PublicationTenant(ctx context.Context) string {
 	return tenantID
 }
 
-// takeExecutingVersion returns the version ctx names and its owner tenant, and a
-// context that names neither. ExecuteWorkflow hands that context to the execution,
-// so a nested run (workflow, error_workflow, composite component) never inherits
-// the parent's Publication.
-func takeExecutingVersion(ctx context.Context) (*VersionedWorkflow, string, context.Context) {
-	vw, _ := ctx.Value(executingVersionKey{}).(*VersionedWorkflow)
-	owner, _ := ctx.Value(executingVersionOwnerKey{}).(string)
-	if vw == nil && owner == "" {
-		return nil, "", ctx
+// withBoundCall returns ctx naming vw, held by ownerTenant, as a published version a run
+// calls (at the version its verified Publication binds, or a published version a
+// person's unpublished run calls at its latest version, composedStart): the engine
+// starts it as that stored version (WithExecutingVersionOwnedBy), and refuses the start
+// unless its own Publication verifies.
+func withBoundCall(ctx context.Context, vw *VersionedWorkflow, ownerTenant string) context.Context {
+	return context.WithValue(WithExecutingVersionOwnedBy(ctx, vw, ownerTenant), boundCallKey{}, true)
+}
+
+// startVersion is the stored version a start names (WithExecutingVersionOwnedBy), the
+// tenant that owns it, and whether it is a bound call (withBoundCall).
+type startVersion struct {
+	vw        *VersionedWorkflow
+	owner     string
+	boundCall bool
+}
+
+// takeExecutingVersion returns the version ctx names, its owner tenant and whether it
+// is a bound call, and a context that names none of them. ExecuteWorkflow hands that
+// context to the execution, so a nested run (workflow, error_workflow, composite
+// component) never inherits the parent's Publication.
+func takeExecutingVersion(ctx context.Context) (startVersion, context.Context) {
+	sv := startVersion{}
+	sv.vw, _ = ctx.Value(executingVersionKey{}).(*VersionedWorkflow)
+	sv.owner, _ = ctx.Value(executingVersionOwnerKey{}).(string)
+	sv.boundCall, _ = ctx.Value(boundCallKey{}).(bool)
+	if sv.vw == nil && sv.owner == "" && !sv.boundCall {
+		return sv, ctx
 	}
 	ctx = context.WithValue(ctx, executingVersionKey{}, (*VersionedWorkflow)(nil))
-	return vw, owner, context.WithValue(ctx, executingVersionOwnerKey{}, "")
+	ctx = context.WithValue(ctx, boundCallKey{}, false)
+	return sv, context.WithValue(ctx, executingVersionOwnerKey{}, "")
 }
 
 // ErrScriptStepNotRestricted is returned when a script step would run in an
@@ -447,17 +477,20 @@ func nestedSteps(step Step) []Step {
 
 // verifiedContent is what a start's verification established: the script bindings of
 // the verified Publication (or of the script version a script-run workflow is built
-// from), and the canonical content hash and version of the version that runs.
+// from), its workflow bindings, and the canonical content hash and version of the
+// version that runs.
 type verifiedContent struct {
 	scripts     []ScriptBinding
+	workflows   []WorkflowBinding
 	contentHash string
 	version     string
 }
 
 // verifyExecutingVersion returns what verified when workflow is the run of a version
-// whose publication verifies right now, else nil. It is asked only for a workflow that
-// contains a script step: a workflow without one needs no Publication. Nothing is
-// cached: a passkey removed during a run does not stop that run, but the next start is
+// whose publication verifies right now, else nil. It is asked only when the start needs
+// it (needsVerification): an unrestricted start of a workflow that contains a script
+// step, and a start of a published version that calls other workflows or is itself a
+// bound call. Nothing is cached: a passkey removed during a run does not stop that run, but the next start is
 // refused. It is nil when the caller named no version, the workflow is not the named
 // version's definition, or the verifier refuses. owner is the tenant that holds the
 // version when it is not the execution's tenant; the verifier reads it through
@@ -486,6 +519,7 @@ func (e *Engine) verifyExecutingVersion(ctx context.Context, workflow Workflow, 
 	v := &verifiedContent{version: vw.SemanticVersion.String()}
 	if vw.Publication != nil {
 		v.scripts = slices.Clone(vw.Publication.ScriptBindings)
+		v.workflows = slices.Clone(vw.Publication.WorkflowBindings)
 	}
 	if h, err := CanonicalWorkflowHash(vw); err == nil {
 		v.contentHash = h
@@ -528,6 +562,14 @@ func (v *verifiedContent) publishedScripts() []ScriptBinding {
 	return v.scripts
 }
 
+// workflowBindings are the workflow bindings that verified; nil for no verification.
+func (v *verifiedContent) workflowBindings() []WorkflowBinding {
+	if v == nil {
+		return nil
+	}
+	return v.workflows
+}
+
 // publishedContentHash is the content hash that verified; "" for no verification.
 func (v *verifiedContent) publishedContentHash() string {
 	if v == nil {
@@ -546,56 +588,154 @@ func (v *verifiedContent) publishedVersion() string {
 
 // logPublicationRefused logs a start whose publication did not verify.
 func (e *Engine) logPublicationRefused(ctx context.Context, name string, err error) {
-	e.logger.WarnCtx(ctx, "Workflow publication did not verify; script steps will be refused",
+	e.logger.WarnCtx(ctx, "Workflow publication did not verify",
 		"operation", "workflow_publication_verify",
 		"workflow", logging.SanitizeLogValue(name),
 		"error", logging.SanitizeLogValue(err.Error()))
 }
 
+// needsVerification reports whether a start of workflow as the named version sv must
+// verify sv's Publication: an unrestricted start of a workflow with a script step (its
+// script steps run only from a verified Publication), and a start of a published
+// version that is a bound call or that calls other workflows (its calls run at the
+// versions its verified Publication binds).
+func needsVerification(workflow Workflow, sv startVersion, restricted *RestrictedRun, scripts bool) bool {
+	switch {
+	case sv.vw == nil:
+		return false
+	case restricted == nil && scripts:
+		return true
+	case sv.vw.Publication == nil:
+		return false
+	}
+	return sv.boundCall || callsWorkflows(workflow)
+}
+
+// callsWorkflows reports whether workflow calls another workflow
+// (ContainsWorkflowReference); a definition that cannot be inspected counts as calling.
+func callsWorkflows(workflow Workflow) bool {
+	found, err := ContainsWorkflowReference(workflow)
+	return err != nil || found
+}
+
 // admitWorkflow runs the checks a workflow must pass before an execution starts and
 // returns what verified (nil when no publication was verified) and its resolved
-// inputs. version and owner are the stored version the caller named and the tenant
-// that owns it.
-func (e *Engine) admitWorkflow(ctx context.Context, workflow Workflow, variables map[string]interface{}, restricted *RestrictedRun, inherited bool, version *VersionedWorkflow, owner string) (*verifiedContent, map[string]interface{}, error) {
-	// A script step runs only in a restricted execution or from a version a human
-	// published. Refuse before anything starts so nothing is queued;
-	// executeScriptStep checks again for steps reached through a path this walk
-	// cannot see.
-	var verified *verifiedContent
-	if containsScriptStep(workflow.Steps) {
-		switch {
-		case inherited:
-			// A child of a grant-bound run is resolved by name and has no Publication
-			// of its own: its script steps are refused, as in a plain run's child.
-			return nil, nil, ErrScriptStepNotRestricted
-		case restricted == nil:
-			verified = e.verifyExecutingVersion(ctx, workflow, version, owner)
-			if verified == nil {
-				return nil, nil, ErrScriptStepNotRestricted
-			}
-		}
+// inputs. sv is the stored version the caller named and the tenant that owns it.
+func (e *Engine) admitWorkflow(ctx context.Context, workflow Workflow, variables map[string]interface{}, restricted *RestrictedRun, inherited bool, sv startVersion) (*verifiedContent, map[string]interface{}, error) {
+	verified, err := e.admitContent(ctx, workflow, restricted, inherited, sv)
+	if err != nil {
+		return nil, nil, err
 	}
-
-	// Enforce the workflow's declared inputs. This is the single enforcement
-	// point: triggers and sub-workflow calls reach here without the HTTP
-	// handler. A violating run never starts; a failed execution carrying the
-	// error is recorded and returned alongside the *InputsError.
-	resolvedInputs, inputErr := workflow.ResolveInputs(variables)
-	if inputErr != nil {
-		return nil, nil, inputErr
-	}
-	// A script step that reads run inputs (a script's one-step workflow) takes
-	// literal values only, and only for the parameters its script version declares.
-	if inputErr = CheckRunInputs(workflow, resolvedInputs); inputErr != nil {
-		return nil, nil, inputErr
+	resolvedInputs, err := admitRunInputs(workflow, variables)
+	if err != nil {
+		return nil, nil, err
 	}
 	return verified, resolvedInputs, nil
+}
+
+// admitContent checks what the workflow may run as and returns what verified (nil when
+// no publication was verified). A script step runs only in a restricted execution or
+// from a version a human published: refuse before anything starts so nothing is queued;
+// executeScriptStep checks again for steps reached through a path this walk cannot see.
+// A bound call runs only while its own Publication verifies, and a published version
+// that calls other workflows runs only while its Publication verifies here, at
+// admission, whatever the controller's start check found before: otherwise its calls
+// would run at their latest versions (ErrCallingVersionNotVerified, fail closed).
+func (e *Engine) admitContent(ctx context.Context, workflow Workflow, restricted *RestrictedRun, inherited bool, sv startVersion) (*verifiedContent, error) {
+	scripts := containsScriptStep(workflow.Steps)
+	if scripts && inherited {
+		// A run a grant-bound run starts keeps the grant's script rules: its own
+		// Publication (a bound call's) never stands in for the grant's approver, so
+		// its script steps are refused, as a fan-out worker's are.
+		return nil, ErrScriptStepNotRestricted
+	}
+	if !needsVerification(workflow, sv, restricted, scripts) {
+		return nil, unverifiedRefusal(scripts, restricted)
+	}
+	if verified := e.verifyExecutingVersion(ctx, workflow, sv.vw, sv.owner); verified != nil {
+		return verified, nil
+	}
+	return nil, e.notVerifiedRefusal(ctx, workflow, sv, restricted, scripts)
+}
+
+// unverifiedRefusal refuses a start that verified nothing when it has a script step
+// outside a restricted run.
+func unverifiedRefusal(scripts bool, restricted *RestrictedRun) error {
+	if scripts && restricted == nil {
+		return ErrScriptStepNotRestricted
+	}
+	return nil
+}
+
+// notVerifiedRefusal refuses a start whose Publication had to verify and did not.
+func (e *Engine) notVerifiedRefusal(ctx context.Context, workflow Workflow, sv startVersion, restricted *RestrictedRun, scripts bool) error {
+	switch {
+	case sv.boundCall:
+		// A called workflow runs at the version its caller's Publication binds only
+		// while that version's own Publication verifies.
+		return e.refuseCalledVersion(ctx, workflow.Name,
+			fmt.Errorf("workflow '%s' version %s: %w", workflow.Name, sv.vw.SemanticVersion.String(), ErrCalledWorkflowNotVerified))
+	case sv.vw != nil && sv.vw.Publication != nil && callsWorkflows(workflow):
+		// A published version calls other workflows only at the versions its verified
+		// Publication binds: it never falls back to their latest versions, whatever
+		// made the verification fail (fail closed).
+		return ErrCallingVersionNotVerified
+	}
+	return unverifiedRefusal(scripts, restricted)
+}
+
+// refuseCalledVersion logs, sanitized, why a call of a workflow at the version its
+// caller's Publication binds is refused, and returns the refusal whose text names none
+// of it (msgCalledVersionRefused).
+func (e *Engine) refuseCalledVersion(ctx context.Context, name string, cause error) error {
+	e.logger.WarnCtx(ctx, "Called workflow refused: it did not pass its version check",
+		"operation", "workflow_bound_call",
+		"workflow", logging.SanitizeLogValue(name),
+		"error", logging.SanitizeLogValue(cause.Error()))
+	return &calledVersionRefusal{cause: cause}
+}
+
+// admitRunInputs enforces the workflow's declared inputs. This is the single
+// enforcement point: triggers and sub-workflow calls reach here without the HTTP
+// handler. A violating run never starts; a failed execution carrying the error is
+// recorded and returned alongside the *InputsError. A script step that reads run
+// inputs (a script's one-step workflow) takes literal values only, and only for the
+// parameters its script version declares.
+func admitRunInputs(workflow Workflow, variables map[string]interface{}) (map[string]interface{}, error) {
+	resolvedInputs, err := workflow.ResolveInputs(variables)
+	if err != nil {
+		return nil, err
+	}
+	if err = CheckRunInputs(workflow, resolvedInputs); err != nil {
+		return nil, err
+	}
+	return resolvedInputs, nil
+}
+
+// recordBoundVersion names, on the run record of a nested run of a called version that
+// carries a publication (withBoundCall) and names no version, that version: the version
+// its caller's Publication binds, or the published latest version a person's run of an
+// unpublished version calls.
+func recordBoundVersion(sv startVersion, record *RunRecord) {
+	if sv.boundCall && record != nil && record.Version == "" {
+		record.Version = sv.vw.SemanticVersion.String()
+	}
+}
+
+// publishedContent is what an execution takes its script bindings from: only an
+// unrestricted run takes them from its Publication; a grant-bound run keeps the
+// grant's script path and only its calls are bound.
+func publishedContent(verified *verifiedContent, restricted *RestrictedRun) *verifiedContent {
+	if restricted != nil {
+		return nil
+	}
+	return verified
 }
 
 func (e *Engine) startWorkflow(ctx context.Context, workflow Workflow, variables map[string]interface{}, restricted *RestrictedRun, opts RestrictedOptions) (*WorkflowExecution, error) {
 	// The version the caller named is for this execution only: take it out of the
 	// context the execution runs under, so a nested run never inherits it.
-	version, owner, ctx := takeExecutingVersion(ctx)
+	sv, ctx := takeExecutingVersion(ctx)
 	permsVersion, ctx := takePermissionVersion(ctx)
 
 	// A run a grant-bound run starts is bound to the same grant: it shares the
@@ -621,18 +761,20 @@ func (e *Engine) startWorkflow(ctx context.Context, workflow Workflow, variables
 
 	// The Publication is verified in the owner the caller named for the version, and
 	// the definition is read from the record's owner: one value, or no start.
-	err := checkVersionOwner(tenantID, version, owner, record)
+	err := checkVersionOwner(tenantID, sv.vw, sv.owner, record)
 	var verified *verifiedContent
 	var grant *stepGrant
 	if err == nil {
-		verified, variables, err = e.admitWorkflow(ctx, workflow, variables, restricted, inherited, version, owner)
+		verified, variables, err = e.admitWorkflow(ctx, workflow, variables, restricted, inherited, sv)
 	}
 	if err == nil {
-		grant, err = e.admitStepPermissions(ctx, workflow, version, owner, permsVersion, tenantID)
+		grant, err = e.admitStepPermissions(ctx, workflow, sv.vw, sv.owner, permsVersion, tenantID)
 	}
 	if err != nil {
 		return e.recordRejectedExecution(ctx, workflow, err, record), err
 	}
+	recordBoundVersion(sv, record)
+	published := publishedContent(verified, restricted)
 
 	// Clone steps before assigning IDs so each execution has its own private
 	// copy of the Step structs. Without this, concurrent calls share the same
@@ -674,10 +816,12 @@ func (e *Engine) startWorkflow(ctx context.Context, workflow Workflow, variables
 		TenantID:             tenantID,
 		Restricted:           restricted,
 		noScripts:            inherited,
-		PublicationVerified:  verified != nil,
-		PublishedScripts:     verified.publishedScripts(),
-		PublishedContentHash: verified.publishedContentHash(),
-		PublishedVersion:     verified.publishedVersion(),
+		PublicationVerified:  published != nil,
+		PublishedScripts:     published.publishedScripts(),
+		PublishedContentHash: published.publishedContentHash(),
+		PublishedVersion:     published.publishedVersion(),
+		callsBound:           verified != nil,
+		boundCalls:           verified.workflowBindings(),
 		RunInputs:            RunInputSnapshot(workflow, variables),
 		stepPerms:            grant,
 		Record:               record,
@@ -1523,6 +1667,21 @@ func (e *Engine) SetWorkflowResolver(resolver WorkflowResolver) {
 	e.mutex.Lock()
 	defer e.mutex.Unlock()
 	e.workflowResolver = resolver
+}
+
+// WorkflowVersionResolver resolves exactly version of name in tenantID's workflow store:
+// the version a run's verified Publication binds for a workflow it calls. Like
+// WorkflowResolver it resolves only within the tenant it is given, the tenant that owns
+// the calling definition. A version the store does not hold is an error or nil.
+type WorkflowVersionResolver func(ctx context.Context, tenantID, name, version string) (*VersionedWorkflow, error)
+
+// SetWorkflowVersionResolver wires how a run whose verified Publication binds the
+// workflows it calls resolves each of them at its bound version. Without one, every
+// call of such a run is refused.
+func (e *Engine) SetWorkflowVersionResolver(resolver WorkflowVersionResolver) {
+	e.mutex.Lock()
+	defer e.mutex.Unlock()
+	e.workflowVersionResolver = resolver
 }
 
 // SetComposedWorkflowCheck wires the check every version a run calls passes when it
