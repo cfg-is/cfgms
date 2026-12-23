@@ -316,12 +316,12 @@ The controller runs several concurrent activities:
 
 ### Shutdown
 
-1. Stop accepting new API requests
-2. Complete in-progress orchestrated operations (or safely pause them)
-3. Notify stewards of impending disconnect (stewards continue operating independently)
-4. Flush pending writes to storage
-5. Leave HA cluster cleanly (if clustered)
-6. Close transport server (gRPC-over-QUIC)
+1. Stop the health and alert services, the terminal sessions (live shells close and their recordings are completed), the workflow engine and the triggers
+2. Stop the HA manager
+3. Record the shutdown in the audit log and write out the queued audit entries
+4. Stop the control plane and data plane and close the transport server (gRPC-over-QUIC). This is how a steward learns of the stop: closing the transport server sends every connected steward a connection close, and a steward that receives it starts to reconnect at once. There is no separate notice before it. A steward that the close does not reach notices the stop at its QUIC idle timeout. Stewards continue operating independently until they are connected again
+5. Stop the command, heartbeat and job services, the background sweeps and syncs and the signing services, and close their stores
+6. Close the REST API server, then the main storage
 7. Exit
 
 ## Cfg Management
@@ -1168,9 +1168,10 @@ steward reports its fault code until the controller has acknowledged the lock wi
 `TamperState{locked: true}`, also when the fault is already gone, so a fault that
 clears early still raises the alarm. Once the lock is acknowledged and the local
 fault has cleared it reports `tamper.locked`, which is not a tamper code, so it is
-restorable. A steward whose latch holds `tamper.trust_downgrade` is the exception: it
-reports a tamper code for as long as it is latched
-([steward operating model](steward-operating-model.md#tamper-alarm-and-the-latch)).
+restorable. A `tamper.trust_downgrade` counts as cleared only after the steward has
+started again and has proven that its trust source is at least as strict as the one it
+enrolled with; until then every heartbeat carries that code
+([steward operating model](steward-operating-model.md#clearing-a-trust-downgrade)).
 A locked copy that names an old identity cannot be restored as a new one
 (`409 LINK_REQUIRED`): it is linked or banned. A restored steward that reports a tamper code again
 returns to `tampered` on its next heartbeat.
