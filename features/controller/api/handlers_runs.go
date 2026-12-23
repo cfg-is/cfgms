@@ -821,17 +821,31 @@ func (s *Server) auditRunProofFailure(ctx context.Context, principalID, tenantID
 // UI-trust gap, not a defense against forgery. It writes the response and returns
 // ok=false on refusal.
 func (s *Server) enforceRunBlastRadius(w http.ResponseWriter, ctx context.Context, principal *Principal, tenantID string, req *postRunCommandRequest, inlineContent []byte, credentialID string) bool {
-	maxTargets := s.resolveMaxTargetsForTenant(ctx, tenantID)
-	if len(req.Targets) <= maxTargets {
-		return true
+	refusal, ok := s.checkTargetBound(ctx, principal, tenantID, req.Targets, inlineContent, credentialID)
+	if !ok {
+		s.writeErrorResponse(w, http.StatusBadRequest, refusal, errCodeBlastRadiusExceeded)
 	}
-	s.emitOperatorPayloadDispatchAudit(ctx, tenantID, principal.ID, string(inlineContent),
-		credentialID, req.Targets, "", business.AuditResultDenied,
-		fmt.Sprintf("resolved target count %d exceeds tenant bound of %d", len(req.Targets), maxTargets))
-	s.writeErrorResponse(w, http.StatusBadRequest,
-		fmt.Sprintf("resolved target count %d exceeds the maximum of %d targets allowed for this tenant", len(req.Targets), maxTargets),
-		"BLAST_RADIUS_EXCEEDED")
-	return false
+	return ok
+}
+
+// errCodeBlastRadiusExceeded is the error code of a signed payload whose targets
+// exceed the tenant's target bound.
+const errCodeBlastRadiusExceeded = "BLAST_RADIUS_EXCEEDED"
+
+// checkTargetBound applies the per-tenant target bound (Issue #3698,
+// resolveMaxTargetsForTenant) to the signed targets of content: within it, it returns
+// true. Over it, it records the denied operator_payload.dispatch audit event and
+// returns the refusal text and false. The inline run route (enforceRunBlastRadius)
+// and the run signature of a run now (admitRunSignature) share it.
+func (s *Server) checkTargetBound(ctx context.Context, principal *Principal, tenantID string, targets []string, content []byte, credentialID string) (string, bool) {
+	maxTargets := s.resolveMaxTargetsForTenant(ctx, tenantID)
+	if len(targets) <= maxTargets {
+		return "", true
+	}
+	s.emitOperatorPayloadDispatchAudit(ctx, tenantID, principal.ID, string(content),
+		credentialID, targets, "", business.AuditResultDenied,
+		fmt.Sprintf("resolved target count %d exceeds tenant bound of %d", len(targets), maxTargets))
+	return fmt.Sprintf("resolved target count %d exceeds the maximum of %d targets allowed for this tenant", len(targets), maxTargets), false
 }
 
 // rejectBannedRunPattern is the controller-side banned-pattern enforcement
