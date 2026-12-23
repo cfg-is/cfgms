@@ -777,6 +777,8 @@ The fleet registry is backed by a `StewardStore` (see `pkg/storage/interfaces/bu
 
 **Heartbeat time**: the last heartbeat or authenticated connect that is shown with the status (`last_seen`, the `healthy` and `degraded` counts, cluster owner liveness) is the one this node received, until the steward has been silent here for 60 seconds and the durable record holds a later heartbeat that this node did not write. Then it is the record's `last_heartbeat_at` (`StewardInfo.UseRecordedHeartbeat`), as it is for a steward with no entry on this node, and for one loaded at startup until it connects or heartbeats here. The two times are compared across controller clocks. The record's `last_seen` is not used, because a change of status sets it.
 
+**Tenant**: a move to another tenant writes the shared durable stores and the registry entry of the node that handled the request only. `ListFleetStewards`, and with it the fleet query behind target selectors, therefore takes the tenant from the steward record (from the device-tenant mapping when there is no record), not from the entry. When the records cannot be read, the list falls back to the tenant in the mapping or the entry. A decision that must not rest on it reads `ListFleetStewardsWithRecordedTenant`, which fails instead: a config push is then refused with `500`, and an interrupted push that needs a crossing decision is not sent and stays in progress until a controller next resumes it at startup.
+
 <a id="who-writes-lost"></a>**Who writes `lost`, and when**: the durable record decides, on every node by one rule (`heartbeat.RecordSilent`). A record may become `lost` when it is `active` or `registered` and its last heartbeat (`last_heartbeat_at`, or `last_seen` when it has none) is more than 60 seconds old on the writing node's clock. Any other status stays as it is. Two writers apply the rule:
 
 - **The stale callback.** The heartbeat monitor of a node reports a steward that the node has served and has not heard from for 60 seconds. The callback then reads the record. A record with a newer heartbeat means that a peer node serves the steward, and nothing is written. When the record cannot be read, nothing is written either.
@@ -1772,6 +1774,15 @@ node — `features/controller/service.PendingDeliveryDrainHook`, wired as an
 on-connect hook, calls `CommandStore.ListPendingDeliveries` keyed by the
 mTLS-authenticated connecting steward's own identity (never a caller-supplied
 ID) and republishes each pending row through the normal publish path.
+
+The hook lists only the rows labelled with the steward's current tenant or one of
+its ancestors. The ancestors come from the tenant hierarchy
+(`TenantStore.GetTenantPath`), so a push an MSP labelled with its own tenant reaches
+the steward of a client tenant. When the hierarchy cannot be read, nothing is listed
+or sent and every row stays `pending` for the next connect. Only a config push
+targets the stewards below its label. Any other row that carries an ancestor's label
+was written before the steward was in its current tenant; it is not sent and stays
+`pending`.
 
 A pending config push row (a `sync_config` command whose payload carries a
 `push_id`) is sent only after the API server decides that its push may still reach

@@ -2364,7 +2364,9 @@ func clusterTenantInScope(ctx context.Context, ancestry TenantAncestryFunc, logg
 //
 // Live-takes-precedence rule: a steward actively connected to this node is
 // never overwritten by a possibly stale durable read for the same ID, except its
-// status where FleetStatus says the durable record knows better.
+// status where FleetStatus says the durable record knows better, and its tenant
+// where one is recorded (fleetSources.recordedTenant): a move made through a peer
+// node changes the durable stores, not this node's entry.
 //
 // Degradation: a list-level failure (ListDeviceTenants, ListAllDeviceIDs,
 // ListStewards) degrades the entire class of devices that source would
@@ -2382,18 +2384,33 @@ func (s *ControllerService) ListFleetStewards(ctx context.Context) []*StewardInf
 	return stewards
 }
 
-// errFleetSourcesUnreadable is returned by ListFleetStewardsCheckedFor when a
-// durable fleet source, or the steward's own DNA, could not be read.
+// ListFleetStewardsWithRecordedTenant is ListFleetStewards for a caller that decides
+// on the tenant of each steward before it sends to it (ADR-025). When the steward
+// records could not be read it returns an error and no list: the tenant this node
+// remembers may be one the steward has left. A steward with no record keeps its
+// remembered tenant: a move needs a record.
+func (s *ControllerService) ListFleetStewardsWithRecordedTenant(ctx context.Context) ([]*StewardInfo, error) {
+	stewards, faults := s.listFleetStewards(ctx)
+	if faults.recordsUnread {
+		return nil, fmt.Errorf("steward records: %w", errFleetSourcesUnreadable)
+	}
+	return stewards, nil
+}
+
+// errFleetSourcesUnreadable is returned when a durable fleet source, or for
+// ListFleetStewardsCheckedFor the steward's own DNA, could not be read.
 var errFleetSourcesUnreadable = errors.New("durable fleet sources could not be read")
 
 // fleetReadFaults are the durable reads a fleet list could not make: whole
 // sources (ListDeviceTenants, ListAllDeviceIDs, ListStewards), which can leave
 // any device out or incomplete, and the devices whose DNA could not be read (a
 // failed per-device read, or a registry entry whose warm-load DNA read failed
-// and that has not synced DNA since).
+// and that has not synced DNA since). recordsUnread is set when ListStewards is one of
+// the failed sources.
 type fleetReadFaults struct {
-	sources int
-	devices map[string]struct{}
+	sources       int
+	recordsUnread bool
+	devices       map[string]struct{}
 }
 
 // unreadDevice records deviceID as a device whose DNA could not be read.
@@ -2483,25 +2500,17 @@ func (s *ControllerService) listFleetStewards(ctx context.Context) ([]*StewardIn
 	liveSnap := s.liveStewardsSnapshot()
 	src := s.loadFleetSources(ctx)
 	allDevices := src.deviceUnion(liveSnap)
-	faults := fleetReadFaults{sources: src.faults}
+	faults := fleetReadFaults{sources: src.faults, recordsUnread: src.recordsUnread}
 
 	result := make([]*StewardInfo, 0, len(allDevices))
 	for deviceID := range allDevices {
-		// Live entry wins unconditionally — augment with tags and move on.
+		var entry *StewardInfo
+		var readOK bool
 		if live, ok := liveSnap[deviceID]; ok {
-			if live.dnaUnread {
-				faults.unreadDevice(deviceID)
-			}
-			if clusterTenantInScope(ctx, s.tenantAncestry, s.logger, callerTenant, live.TenantID) {
-				entry := *live
-				entry.Tags = s.fleetTagsCopy(deviceID, entry.Tags)
-				entry.Status = FleetStatus(live.Status, live.LastContact, src.stewardByID[deviceID])
-				entry.UseRecordedHeartbeat(src.stewardByID[deviceID])
-				result = append(result, &entry)
-			}
-			continue
+			entry, readOK = s.liveFleetEntry(ctx, src, live, callerTenant), !live.dnaUnread
+		} else {
+			entry, readOK = s.durableFleetEntry(ctx, src, deviceID, callerTenant)
 		}
-		entry, readOK := s.durableFleetEntry(ctx, src, deviceID, callerTenant)
 		if !readOK {
 			faults.unreadDevice(deviceID)
 		}
@@ -2512,27 +2521,36 @@ func (s *ControllerService) listFleetStewards(ctx context.Context) ([]*StewardIn
 	return result, faults
 }
 
+// liveFleetEntry builds the fleet entry of a steward from live, its entry on this
+// node, with the tenant, status and heartbeat the durable sources know better and the
+// controller tags. It returns nil when the tenant is outside the caller's scope.
+func (s *ControllerService) liveFleetEntry(ctx context.Context, src fleetSources, live *StewardInfo, callerTenant string) *StewardInfo {
+	entry := *live
+	if recorded := src.recordedTenant(live.ID); recorded != "" {
+		entry.TenantID = recorded
+	}
+	if !clusterTenantInScope(ctx, s.tenantAncestry, s.logger, callerTenant, entry.TenantID) {
+		return nil
+	}
+	rec := src.stewardByID[live.ID]
+	entry.Tags = s.fleetTagsCopy(live.ID, entry.Tags)
+	entry.Status = FleetStatus(live.Status, live.LastContact, rec)
+	entry.UseRecordedHeartbeat(rec)
+	return &entry
+}
+
 // durableFleetEntry builds the fleet entry of deviceID, which has no live
 // entry on this node, from the durable sources. It returns nil for a device
 // whose tenant cannot be resolved or is outside the caller's scope, and
 // reports whether its DNA read succeeded.
 func (s *ControllerService) durableFleetEntry(ctx context.Context, src fleetSources, deviceID, callerTenant string) (*StewardInfo, bool) {
-	// Tenant from the dedicated device_tenant mapping is authoritative (Issue #3324).
-	var tenantID string
-	if src.tenantMapReadable {
-		tenantID = src.tenantMap[deviceID]
-	}
-
 	dna, storedAt, status, dnaRecordTenant, readOK := s.latestDNAForFleet(ctx, deviceID)
 
-	// Merge StewardStore data: lifecycle status and tenant are authoritative
-	// sources for enrolled stewards (Issue #3403). The fleet registry is
-	// rewritten on a tenant move (StewardStore.UpdateStewardTenant), so it
-	// ranks ahead of dna_history for tenant resolution. The durable record
-	// carries the version persistHeartbeat and the launcher identity
-	// RecordLauncherIdentity wrote; a steward attached to a peer node has no
-	// live entry on this node.
-	facts := mergeStewardRecord(registryFacts{tenantID: tenantID, status: status, storedAt: storedAt}, src.stewardByID[deviceID])
+	// Merge StewardStore data: its lifecycle status is authoritative for enrolled
+	// stewards (Issue #3403). The durable record carries the version
+	// persistHeartbeat and the launcher identity RecordLauncherIdentity wrote; a
+	// steward attached to a peer node has no live entry on this node.
+	facts := mergeStewardRecord(registryFacts{tenantID: src.recordedTenant(deviceID), status: status, storedAt: storedAt}, src.stewardByID[deviceID])
 
 	// Last resort: the tenant recorded on the DNA history record. This covers
 	// devices that predate the device_tenant migration and have no fleet
@@ -2561,13 +2579,24 @@ func (s *ControllerService) durableFleetEntry(ctx context.Context, src fleetSour
 // fleetSources are the durable sources ListFleetStewards unions: the
 // device_tenant mapping (tenantMapReadable reports whether it was read), the
 // DNA history device IDs and the steward store records by ID, with the number
-// of source reads that failed.
+// of source reads that failed and whether the steward records are among them.
 type fleetSources struct {
 	tenantMap         map[string]string
 	tenantMapReadable bool
 	deviceIDs         []string
 	stewardByID       map[string]*business.StewardRecord
 	faults            int
+	recordsUnread     bool
+}
+
+// recordedTenant returns the tenant durable storage holds for deviceID, or "" when it
+// holds none. A move writes the steward record first and the device_tenant mapping after
+// it (handleMoveSteward), so the record decides; the mapping covers a device without one.
+func (src fleetSources) recordedTenant(deviceID string) string {
+	if rec := src.stewardByID[deviceID]; rec != nil && rec.TenantID != "" {
+		return rec.TenantID
+	}
+	return src.tenantMap[deviceID]
 }
 
 // deviceUnion returns the union of all known device IDs across every source
@@ -2622,6 +2651,7 @@ func (s *ControllerService) loadFleetSources(ctx context.Context) fleetSources {
 			s.logger.Warn("ListFleetStewards: failed to list stewards from durable store",
 				"error", logging.SanitizeLogValue(listErr.Error()))
 			src.faults++
+			src.recordsUnread = true
 		}
 		src.stewardByID = make(map[string]*business.StewardRecord, len(recs))
 		for _, rec := range recs {
