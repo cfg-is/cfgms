@@ -33,7 +33,8 @@ var stewardUpgradeCmd = &cobra.Command{
 	Short: "Upgrade steward binary on matching hosts",
 	Long: `Dispatch a steward binary upgrade to all stewards matching the selector.
 
-The selector identifies which stewards receive the upgrade command. The upgrade
+The selector identifies which stewards receive the upgrade command; a
+deregistered or revoked one never does. The upgrade
 is dispatched asynchronously by default; use --wait to block until completion.
 
 A selector that matches more than one steward requires --yes (or interactive
@@ -122,7 +123,7 @@ func runStewardUpgrade(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to create API client: %w", err)
 	}
 
-	matches, err := resolveOrFailFast(context.Background(), client, selector)
+	matches, err := resolveActionTargets(context.Background(), client, selector)
 	if err != nil {
 		return err
 	}

@@ -864,6 +864,8 @@ Either path lands the same outcome: the steward fetches the new cfg, verifies th
 
 The steward's signing trust set is de-duplicated by certificate fingerprint. A certificate pushed to it by `push_signing_cert` is applied only if the command is signed by an already-trusted key **and** the certificate chains to the controller CA the steward pins (CodeSigning usage, intermediates taken from the pushed bundle); the command can also name serials to remove with `retire_serials`, never the pushed certificate and never leaving the set empty. See [Certificate Rotation](../security/certificate-rotation.md#steward-trust-set-rules).
 
+The steward receives commands concurrently, so a command signed with a new certificate can arrive while the push that carries that certificate is still being applied. A command whose signature check fails during a push is not refused at once: it waits until the push has ended and is then checked one more time, including the term fence. The wait is at most 10 seconds for one command and at most 8 commands wait at the same time; a command over either limit is refused as `unauthenticated`, unless a push applied during the wait already changed the trust set, in which case it is checked again at the time limit. Waiting commands are checked one at a time, in the order in which their first check failed, so two pushes in short order are both applied. A steward that enters report-only mode refuses its waiting commands. Only a failed check of the command signature waits. With no push in progress such a command is refused at once, and a failed script or operator signature check never waits.
+
 In a controller cluster any node can sign what the steward verifies, because every node signs with the same shared certificate; a steward enrolled through one node keeps working when it reconnects through another. Three things reach the steward as `push_signing_cert` commands, each signed by a key the steward already trusts: a rotation (the new certificate, added to the trust set), the move of an existing cluster to the shared certificate (a legacy node key is replaced by the shared certificate once the steward confirms it, and the controller records the confirmation), and a retirement or emergency revoke (`retire_serials` names the serials to remove). A steward that was offline for any of these receives them in the single push it gets when it reconnects, so the order of connections never matters. While a cluster is moving to the shared certificate, a steward that has not yet confirmed and trusts only a legacy node key rejects commands signed by the shared key until its confirmation completes; see [Cluster Signing Identity Migration](../operations/cluster-signing-migration.md#transition-window).
 
 If the controller connection is later lost, the steward continues using the last-received cfg.
@@ -1811,6 +1813,20 @@ nothing is sent, the job is not ended and the queue entry stays dispatched. The
 queue's maintenance sweep, every 5 minutes, re-queues a dispatched entry that has
 had no completion for the dispatch timeout (1 hour by default), so the run is
 tried again after about an hour.
+
+The controller sends a person-signed run only for a person's run now whose execute
+request carried a verified `run_signature` naming the steward
+([Run Now of a Library Script](controller-operating-model.md#run-now-of-a-library-script));
+it forwards the proof intact with exactly the signed parameter values. Any other
+library run for a locked steward that declares the feature (a schedule, event or grant
+run, or a run now without a signature for that steward) ends `failed` with result code
+`locked_run_unsigned`, a signed run whose signature expired before the controller
+could send it also ends `locked_run_unsigned`, with the text that the person's
+signature for this run expired and the run must be started again, and a signed run
+of a script with a DNA-bound parameter ends `locked_run_dna_parameter`; in each case
+nothing is sent. The retry of an idempotent run never carries the person's
+signature, so a locked steward is never sent a retry (it ends `failed`, with the
+text that an earlier attempt ran).
 
 Each command passes these steps in order; the first failure refuses it:
 
