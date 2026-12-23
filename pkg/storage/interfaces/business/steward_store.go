@@ -132,7 +132,9 @@ type StewardRecord struct {
 	// LastSeen is the time of any steward activity (registration, heartbeat, or other RPC).
 	LastSeen time.Time `json:"last_seen"`
 
-	// LastHeartbeatAt is the time of the last explicit heartbeat RPC.
+	// LastHeartbeatAt is the time of the last heartbeat or authenticated connect that a
+	// controller node recorded (UpdateHeartbeat). A connect of a tampered steward is not
+	// recorded.
 	// Distinct from LastSeen: a steward may be visible (last_seen recent) without sending heartbeats.
 	LastHeartbeatAt time.Time `json:"last_heartbeat_at"`
 

@@ -263,7 +263,7 @@ func New(cfg *Config) (*Service, error) {
 
 	stewardOfflineTimeout := cfg.StewardOfflineTimeout
 	if stewardOfflineTimeout == 0 {
-		stewardOfflineTimeout = 60 * time.Second // epic #1664: 3 missed heartbeats at 20s interval
+		stewardOfflineTimeout = DefaultStewardOfflineTimeout // epic #1664: 3 missed heartbeats at 20s interval
 	}
 
 	checkInterval := cfg.CheckInterval

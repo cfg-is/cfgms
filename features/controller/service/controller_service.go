@@ -1725,6 +1725,7 @@ func (s *ControllerService) noteHeartbeatWritten(stewardID, version string) {
 //     never preferred over a storage-derived value. DNA is persisted (mirroring
 //     RegisterSteward) so the entry survives a later controller restart.
 //   - Present: refresh LastHeartbeat and promote registered or lost -> active.
+//   - Both: the connect is written to the durable record as a heartbeat (recordConnect).
 //
 // Idempotent: repeated calls do not duplicate the entry.
 //
@@ -1766,6 +1767,7 @@ func (s *ControllerService) EnsureSteward(stewardID, tenantID, status string) {
 			s.transitionOnConnect(stewardID, business.StewardStatusActive,
 				"EnsureSteward: failed to persist status promotion to fleet store")
 		}
+		s.recordConnect(stewardID, durable)
 		return
 	}
 
@@ -1804,6 +1806,7 @@ func (s *ControllerService) EnsureSteward(stewardID, tenantID, status string) {
 		s.transitionOnConnect(stewardID, business.StewardStatus(status),
 			"EnsureSteward: failed to update fleet store status on reconnect")
 	}
+	s.recordConnect(stewardID, durable)
 
 	s.logger.Info("Steward ensured in registry on authenticated connect",
 		"steward_id", logging.SanitizeLogValue(stewardID),
@@ -1871,6 +1874,18 @@ func (s *ControllerService) transitionOnConnect(stewardID string, to business.St
 		s.logger.Warn(failureMsg,
 			"steward_id", logging.SanitizeLogValue(stewardID),
 			"error", logging.SanitizeLogValue(err.Error()))
+	}
+}
+
+// recordConnect writes an authenticated connect to the steward's durable record as a
+// heartbeat, when the record's status durable is one that transitionOnConnect moves. A
+// steward that reconnects in a running process sends its first heartbeat only at the next
+// tick, and until then heartbeat.LostSweep would judge it by the time from before the
+// outage. A tampered record is left out: the restore check reads its last heartbeat.
+func (s *ControllerService) recordConnect(stewardID string, durable business.StewardStatus) {
+	switch durable {
+	case business.StewardStatusRegistered, business.StewardStatusLost, business.StewardStatusActive:
+		s.persistHeartbeat(stewardID, "")
 	}
 }
 
@@ -2687,8 +2702,8 @@ func fleetTenantFallback(tenantID, dnaRecordTenant string, mappingReadable bool)
 // record may have been written after this node's entry was last refreshed, so it decides
 // when it holds a status that contact does not end (tampered, or one an operator set),
 // when the entry is lost, which a connect to a peer node ends in the record only, and
-// when the entry is registered or active but the steward went silent, which the
-// heartbeat monitor of the node that served it writes to the record only
+// when the entry is registered or active but the steward went silent, which is written
+// to the record only, by the node that served it or by heartbeat.LostSweep
 // (recordedLostSince). It also decides when the entry is registered and the record is
 // active: the steward registered here and connected to a peer node.
 func FleetStatus(local string, lastContact time.Time, rec *business.StewardRecord) string {
