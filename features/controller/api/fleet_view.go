@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 
+	"github.com/cfgis/cfgms/features/controller/service"
 	controlplaneTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/logging"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
@@ -71,6 +72,16 @@ func (s *Server) fleetRecords(ctx context.Context, callerTenant string) (map[str
 		out[rec.ID] = rec
 	}
 	return out, true
+}
+
+// fleetStewardInfo is GetStewardInfo with the steward's status as the fleet knows it
+// (service.FleetStatus).
+func (s *Server) fleetStewardInfo(r *http.Request, stewardID string) (*service.StewardInfo, bool) {
+	info, ok := s.controllerService.GetStewardInfo(stewardID)
+	if ok {
+		info.Status = service.FleetStatus(info.Status, s.durableStewardRecord(r.Context(), stewardID))
+	}
+	return info, ok
 }
 
 // durableStewardRecord fetches one steward from the durable store, or nil when

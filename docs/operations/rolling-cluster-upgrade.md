@@ -181,7 +181,11 @@ not verify on it, and a run it starts for that version is refused. A calling ver
 published through a node of the previous revision carries no bindings, and the upgraded
 nodes refuse a run of it until it is published again. Versions that call no
 workflow are not affected. Finish the rollout, then publish again any calling version
-published during it. See [Publishing a workflow version](../administration/workflows.md#cfg-workflow-publish).
+published during it. A person's run suspended at an approval gate before the upgrade (its
+checkpoint holds no workflow bindings) resumes with its calls not bound: its calls after
+the gate resolve at the latest version of each called workflow, checked as in a person's
+run of an unpublished version, and a called version that carries a publication runs as
+that published version. See [Publishing a workflow version](../administration/workflows.md#cfg-workflow-publish).
 
 ### Which controls are automatic
 

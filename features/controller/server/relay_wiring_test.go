@@ -412,8 +412,8 @@ func relayWiringTakesSharedTermSource(t *testing.T, srv2 *Server) {
 func TestRelayWiring_ClusterGrantCreatedOnOneNodeIsServedOnTheNodeWithTheStream(t *testing.T) {
 	smA := clusterStorageManagerOrSkip(t)
 	smB := clusterStorageManagerOrSkip(t)
-	nodeA := controllerrun.NewManager(controllerrun.NewSharedRunStore(smA.GetScriptRunStore()), nil)
-	nodeB := controllerrun.NewManager(controllerrun.NewSharedRunStore(smB.GetScriptRunStore()), nil)
+	nodeA := controllerrun.NewManager(controllerrun.NewSharedRunStore(smA.GetScriptRunStore(), nil, nil), nil)
+	nodeB := controllerrun.NewManager(controllerrun.NewSharedRunStore(smB.GetScriptRunStore(), nil, nil), nil)
 
 	srv, _ := relayWiringStart(t, relayWiringConfig(t))
 	relayWiringTenant(t, srv)

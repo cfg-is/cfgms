@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -119,6 +120,13 @@ type approvalCheckpoint struct {
 	// grant-bound (a nested run that inherits the binding, which only an engine
 	// without the controller's ComposedWorkflowCheck starts): restored on resume.
 	NoScripts bool `json:"no_scripts,omitempty"`
+	// CallsBound is true for a run whose verified Publication bound the workflows it
+	// calls, and WorkflowBindings are those bindings. On resume they hold only when the
+	// run record's version, read again from the tenant that owns it, still verifies
+	// with the same bindings (restoreCallBindings); otherwise every call of the tail is
+	// refused. A checkpoint without them resumes a run whose calls are not bound.
+	CallsBound       bool              `json:"calls_bound,omitempty"`
+	WorkflowBindings []WorkflowBinding `json:"workflow_bindings,omitempty"`
 }
 
 func approvalID(executionID, stepID string) string {
@@ -206,6 +214,8 @@ func (e *Engine) persistApprovalGate(execution *WorkflowExecution, workflow Work
 		Restricted:       execution.Restricted,
 		Bounds:           budgetOf(execution),
 		NoScripts:        execution.noScripts,
+		CallsBound:       execution.callsBound,
+		WorkflowBindings: execution.boundCalls,
 	})
 	if err != nil {
 		return fmt.Errorf("checkpoint could not be encoded: %w", err)
@@ -324,6 +334,7 @@ func (e *Engine) ResumeFromApproval(ctx context.Context, tenantID, approvalID st
 
 	guard, guardErr := e.resumeGuard(ctx, cp, rec.TenantID)
 	execution := e.restoredExecution(rec, cp, guard)
+	e.restoreCallBindings(ctx, execution, cp)
 
 	workflow := cp.Workflow
 	AssignStepIDs(workflow.Steps)
@@ -406,6 +417,58 @@ func (e *Engine) restoredExecution(rec *business.WorkflowApproval, cp *approvalC
 	// The wall-time timer of a grant-bound run stops with the run.
 	context.AfterFunc(runCtx, releaseBounds)
 	return execution
+}
+
+// restoreCallBindings gives a resumed run whose checkpoint says its calls were bound
+// (CallsBound) the same bindings again, only when they still hold: the run record's
+// version, read again through the WorkflowVersionResolver from the tenant that owns
+// the run's definition, is a version of the run's workflow, its Publication verifies now through the
+// PublicationVerifier, and its workflow bindings are exactly the checkpoint's. Otherwise
+// the run stays bound with no binding, so every call of the tail is refused.
+func (e *Engine) restoreCallBindings(ctx context.Context, execution *WorkflowExecution, cp *approvalCheckpoint) {
+	if !cp.CallsBound {
+		return
+	}
+	execution.callsBound = true
+	bindings, err := e.reverifiedBindings(ctx, execution)
+	if err == nil && !slices.Equal(bindings, cp.WorkflowBindings) {
+		err = errors.New("the version's workflow bindings are not the ones the run started with")
+	}
+	if err != nil {
+		e.logger.Warn("Resumed run: its calls are refused, the bindings it started with no longer hold",
+			"execution_id", logging.SanitizeLogValue(execution.ID),
+			"error", logging.SanitizeLogValue(err.Error()))
+		return
+	}
+	execution.boundCalls = bindings
+}
+
+// reverifiedBindings reads the version execution's run record names from the tenant
+// that owns its definition and returns its workflow bindings when its Publication
+// verifies now.
+func (e *Engine) reverifiedBindings(ctx context.Context, execution *WorkflowExecution) ([]WorkflowBinding, error) {
+	e.mutex.RLock()
+	exact := e.workflowVersionResolver
+	e.mutex.RUnlock()
+	switch {
+	case exact == nil || e.publicationVerifier == nil:
+		return nil, errors.New("no version resolver or publication verifier")
+	case execution.Record == nil || execution.Record.Version == "":
+		return nil, errors.New("the run record names no version")
+	}
+	owner := execution.DefinitionTenant()
+	vw, err := exact(ctx, owner, execution.WorkflowName, execution.Record.Version)
+	switch {
+	case err != nil:
+		return nil, err
+	case vw == nil || vw.Name != execution.WorkflowName || vw.Publication == nil:
+		return nil, errors.New("the run's version is not stored with a publication")
+	}
+	verifyCtx := context.WithValue(context.WithValue(ctx, ctxkeys.TenantID, execution.TenantID), publicationTenantKey{}, owner)
+	if err := e.publicationVerifier(verifyCtx, vw); err != nil {
+		return nil, err
+	}
+	return vw.Publication.WorkflowBindings, nil
 }
 
 // decideGateResult records the approval decision on the gate step's result. It

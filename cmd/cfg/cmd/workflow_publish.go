@@ -65,8 +65,9 @@ workflow published between begin and finish is refused by the controller
 (VERSION_CHANGED; a reference that no longer resolves at finish is
 SCRIPT_REFERENCE_UNRESOLVED or WORKFLOW_REFERENCE_UNRESOLVED) and nothing is published.
 A calling version published before called workflow versions were signed must be
-published again before a person can run it. Triggers, automation grants and shares
-refuse a version that calls other workflows.
+published again before a person can run it. A run calls each workflow at the version its
+publication binds; triggers, automation grants and shares refuse a calling version until
+its publication binds the workflows it calls.
 
 Examples:
   cfg workflow publish my-workflow 1.2.0 --authenticator agent-1

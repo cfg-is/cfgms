@@ -412,20 +412,19 @@ type WorkflowExecution struct {
 	Restricted *RestrictedRun `json:"-"`
 
 	// noScripts is true for an execution whose script steps are refused even though
-	// it is grant-bound: a fan-out worker, and a nested run resolved by name that
-	// inherits the binding. Neither has a Publication of its own, so in a plain run
-	// both are refused; a grant-bound run follows the same rule. With the controller's
-	// ComposedWorkflowCheck a grant-bound run calls no other workflow (the call is
-	// refused when it loads), so only an engine without that check starts such a
-	// nested run. Set by the engine only.
+	// it is grant-bound: a fan-out worker, and a nested run that inherits the binding.
+	// The grant's approver covers only the run the grant started, so a nested run's
+	// script steps are refused even when it is a version the caller's Publication binds
+	// (its own Publication never stands in for the grant). Set by the engine only.
 	noScripts bool
 
 	// PublicationVerified is true only for an execution outside an automation
 	// grant whose caller named the stored version it runs (WithExecutingVersion)
 	// and whose Publication the engine verified at start. It is set by the engine
-	// and never from Variables or a step's Config. A nested run, a resumed approval
-	// tail and a run whose caller named no version leave it false. A script step
-	// runs outside a grant only when it is true.
+	// and never from Variables or a step's Config. A nested run (except a published
+	// called version in a run that is not grant-bound, which the engine starts as that
+	// stored version), a resumed approval tail and a run whose caller named no version
+	// leave it false. A script step runs outside a grant only when it is true.
 	PublicationVerified bool `json:"-"`
 
 	// PublishedScripts are the script bindings of the Publication the engine verified
@@ -439,6 +438,17 @@ type WorkflowExecution struct {
 	// and whose Publication it verified at start; empty unless PublicationVerified.
 	// Set by the engine from that version, never from Variables or a step's Config.
 	PublishedContentHash, PublishedVersion string `json:"-"`
+
+	// callsBound is true for a run of a named stored version whose Publication the
+	// engine verified at start (and for a fan-out worker of one): each workflow it calls
+	// runs at the exact version boundCalls names for it, never at the latest version of
+	// the name, and a name boundCalls does not hold is refused. Set by the engine only,
+	// from the verified Publication, and restored on approval resume only when the
+	// stored version still verifies with the same bindings (restoreCallBindings).
+	callsBound bool
+	// boundCalls are the workflow bindings of that Publication (Publication.
+	// WorkflowBindings); meaningful only when callsBound.
+	boundCalls []WorkflowBinding
 
 	// RunInputs are the admitted values of the run inputs the execution's script steps
 	// read (RunInputSnapshot), taken at start and restored on approval resume. A run

@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -60,6 +61,9 @@ type manualRunFixture struct {
 	// secrets is the engine's secret store; approval gates need one. Nil unless the
 	// fixture was built with newManualRunFixtureWithSecrets.
 	secrets secretsif.SecretStore
+	// beforeEngineVerify, when set, runs once before the engine's next Publication
+	// verification at admission: what changes after the controller's start check.
+	beforeEngineVerify atomic.Pointer[func()]
 }
 
 // newManualRunFixture builds a real server with a real tenant tree and audit manager, a
@@ -106,16 +110,24 @@ func newManualRunFixtureWithSecrets(t *testing.T, secrets secretsif.SecretStore)
 }
 
 // newEngine builds an engine over the fixture's durable execution store and config
-// store, as the controller does: nested references resolve through the store, and each
-// called version passes the controller's check (workflow.NewComposedWorkflowCheck over
+// store, as the controller does: nested references resolve through the store (at the
+// bound version for a run whose Publication binds its calls), and each called version
+// passes the controller's check (workflow.NewComposedWorkflowCheck over
 // Server.VerifyWorkflowPublication).
 func (f *manualRunFixture) newEngine(t *testing.T) *workflow.Engine {
 	t.Helper()
 	e := workflow.NewEngine(workflow.NewWorkflowModuleFactory(nil, nil), logging.NewNoopLogger(), f.secrets, nil, nil, nil, nil,
 		workflow.WithExecutionStore(f.execStore), workflow.WithApprovalStore(f.approvals),
 		workflow.WithRunFinishedHook(RunFinishedAuditHook(f.srv.auditManager, logging.NewNoopLogger())),
-		workflow.WithContentPermissionLookup(f.srv.WorkflowStepPermissions))
+		workflow.WithContentPermissionLookup(f.srv.WorkflowStepPermissions),
+		workflow.WithPublicationVerifier(func(ctx context.Context, vw *workflow.VersionedWorkflow) error {
+			if hook := f.beforeEngineVerify.Swap(nil); hook != nil {
+				(*hook)()
+			}
+			return engineVerifierOf(f.srv)(ctx, vw)
+		}))
 	e.SetWorkflowResolver(workflow.NewStoreWorkflowResolver(f.cs))
+	e.SetWorkflowVersionResolver(workflow.NewStoreWorkflowVersionResolver(f.cs))
 	e.SetComposedWorkflowCheck(workflow.NewComposedWorkflowCheck(f.srv.VerifyWorkflowPublication))
 	t.Cleanup(e.Shutdown)
 	return e

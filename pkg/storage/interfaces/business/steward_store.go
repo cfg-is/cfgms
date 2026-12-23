@@ -408,7 +408,8 @@ type StewardStore interface {
 
 	// UpdateHeartbeat records a heartbeat for the given steward, updating both
 	// last_heartbeat_at and last_seen to the current time. A non-empty version
-	// replaces the stored Version; an empty version leaves it unchanged.
+	// replaces the stored Version; an empty version leaves it unchanged. A record
+	// that is lost becomes active in the same write; every other status is kept.
 	// Returns ErrStewardNotFound if no record exists for the ID.
 	UpdateHeartbeat(ctx context.Context, stewardID, version string) error
 
