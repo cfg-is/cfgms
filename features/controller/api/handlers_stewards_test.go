@@ -3753,13 +3753,14 @@ func TestHandleListStewards_Selector_MalformedKey_Returns400(t *testing.T) {
 // 200 with an empty set, never existence disclosure).
 func TestHandleListStewards_Selector_CrossTenant_Returns403(t *testing.T) {
 	server := setupTestServer(t)
+	seedSelectorFleetTree(t, server)
 	server.fleetQuery = seededFleetQuery(
 		makeSeedSteward("s1", "host-a", "linux", "amd64", "prod"),
 	)
 
-	// Caller is scoped to "msp-a/client-1"; selector targets "msp-a/client-2" (sibling).
+	// Caller is scoped to client-1; selector targets msp-a/client-2 (its sibling).
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/stewards?q=msp-a%2Fclient-2%2Fall", nil)
-	req = req.WithContext(context.WithValue(req.Context(), ctxkeys.TenantID, "msp-a/client-1"))
+	req = req.WithContext(context.WithValue(req.Context(), ctxkeys.TenantID, "client-1"))
 	rec := httptest.NewRecorder()
 	server.handleListStewards(rec, req)
 

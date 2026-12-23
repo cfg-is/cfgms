@@ -160,8 +160,10 @@ func (m *fileModule) Set(ctx context.Context, resourceID string, config modules.
 		return modules.ErrInvalidInput
 	}
 
-	configMap := config.AsMap()
-	fileConfig := extractFileConfig(configMap)
+	fileConfig, err := extractFileConfig(config.AsMap())
+	if err != nil {
+		return err
+	}
 
 	if fileConfig.AllowedBasePath == "" || !filepath.IsAbs(fileConfig.AllowedBasePath) {
 		return ErrAllowedBasePathRequired
@@ -190,8 +192,13 @@ func (m *fileModule) Set(ctx context.Context, resourceID string, config modules.
 }
 
 // extractFileConfig builds a FileConfig from the config map produced by AsMap().
-func extractFileConfig(configMap map[string]interface{}) *FileConfig {
-	fc := &FileConfig{}
+// It refuses a declared mode the module cannot use.
+func extractFileConfig(configMap map[string]interface{}) (*FileConfig, error) {
+	mode, err := declaredMode(configMap)
+	if err != nil {
+		return nil, err
+	}
+	fc := &FileConfig{Permissions: mode}
 
 	if v, ok := configMap["type"].(string); ok {
 		fc.Type = v
@@ -201,16 +208,6 @@ func extractFileConfig(configMap map[string]interface{}) *FileConfig {
 	}
 	if v, ok := configMap["content"].(string); ok {
 		fc.Content = v
-	}
-	if v, ok := configMap["permissions"].(int); ok {
-		fc.Permissions = v
-	} else if v, ok := configMap["mode"].(string); ok {
-		var modeInt int
-		if _, err := fmt.Sscanf(v, "%o", &modeInt); err == nil {
-			fc.Permissions = modeInt
-		}
-	} else if v, ok := configMap["mode"].(int); ok {
-		fc.Permissions = v
 	}
 	if v, ok := configMap["owner"].(string); ok {
 		fc.Owner = v
@@ -231,7 +228,7 @@ func extractFileConfig(configMap map[string]interface{}) *FileConfig {
 		fc.Recursive = v
 	}
 
-	return fc
+	return fc, nil
 }
 
 // setFile writes or removes a regular file.
@@ -247,12 +244,6 @@ func (m *fileModule) setFile(ctx context.Context, resourceID, cleanPath string, 
 
 	if fileConfig.State == "absent" {
 		return m.removeFile(ctx, logger, resourceID, cleanPath)
-	}
-
-	// Reject out-of-range values before any platform-specific handling so that
-	// invalid inputs (e.g. 9999) are caught on all platforms.
-	if fileConfig.Permissions != 0 && (fileConfig.Permissions < 0 || fileConfig.Permissions > 0777) {
-		return ErrInvalidPermissions
 	}
 
 	// Unix permission bits are not enforced on NTFS. Reject them explicitly rather than
@@ -405,11 +396,6 @@ func (m *fileModule) setDirectory(ctx context.Context, resourceID, cleanPath str
 
 	if fileConfig.State == "absent" {
 		return ErrDirectoryDeletionNotSupported
-	}
-
-	// Reject out-of-range values before any platform-specific handling.
-	if fileConfig.Permissions != 0 && (fileConfig.Permissions < 0 || fileConfig.Permissions > 0777) {
-		return ErrInvalidPermissions
 	}
 
 	// Unix permission bits are not enforced on NTFS. Reject them explicitly rather than

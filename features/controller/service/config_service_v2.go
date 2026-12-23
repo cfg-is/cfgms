@@ -161,6 +161,42 @@ func (p *singleStewardProvider) GetAllStewards() []fleet.StewardData {
 	return []fleet.StewardData{p.s}
 }
 
+// ErrRoleSelectorOtherTenant reports a role selector whose tenant path names a tenant
+// other than the role's own.
+var ErrRoleSelectorOtherTenant = errors.New("role selector names a tenant other than the role's tenant")
+
+// ParseRoleSelector parses the selector of a role config stored in roleTenantID. A role
+// reaches stewards of its own tenant only, so a selector with a tenant path applies only
+// when the last path segment is that tenant; any other path returns
+// ErrRoleSelectorOtherTenant, whether or not the rest of the selector parses.
+func ParseRoleSelector(expr, roleTenantID string) (fleet.Filter, error) {
+	filter, tenantPath, err := selector.Parse(expr)
+	if tenantPath != "" {
+		named := tenantPath[strings.LastIndex(tenantPath, "/")+1:]
+		if named == "" || named != roleTenantID {
+			return fleet.Filter{}, ErrRoleSelectorOtherTenant
+		}
+	}
+	return filter, err
+}
+
+// ErrRoleSelectorTenantPath reports a new role selector that carries a tenant path.
+var ErrRoleSelectorTenantPath = errors.New("a role config selector takes no tenant path: a role applies to stewards of its own tenant only")
+
+// ParseNewRoleSelector parses the selector of a role config that is about to be written.
+// A tenant path, the role's own tenant included, is ErrRoleSelectorTenantPath, whether or
+// not the rest of the selector parses. ParseRoleSelector judges a selector that is stored.
+func ParseNewRoleSelector(expr string) (fleet.Filter, error) {
+	filter, tenantPath, err := selector.Parse(expr)
+	if tenantPath != "" {
+		return fleet.Filter{}, ErrRoleSelectorTenantPath
+	}
+	return filter, err
+}
+
+// roleConfigNamespace is the config store namespace of role configs.
+const roleConfigNamespace = "role-policies"
+
 // roleConfigAdapter adapts the controller's config store and steward state to the
 // roleConfigProvider interface expected by pkg/config.InheritanceResolver.
 // It lists all role-policies for the steward's tenant, parses each selector, and
@@ -185,7 +221,7 @@ func (a *roleConfigAdapter) MatchingRoleFragments(ctx context.Context, stewardID
 
 	entries, err := a.configStore.ListConfigs(ctx, &cfgconfig.ConfigFilter{
 		TenantID:  info.TenantID,
-		Namespace: "role-policies",
+		Namespace: roleConfigNamespace,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("role adapter: list role-policies for tenant %s: %w",
@@ -203,14 +239,19 @@ func (a *roleConfigAdapter) MatchingRoleFragments(ctx context.Context, stewardID
 		if err := json.Unmarshal(entry.Data, &rc); err != nil {
 			a.logger.Warn("role adapter: skipping malformed role config entry",
 				"name", logging.SanitizeLogValue(entry.Key.Name),
-				"error", err)
+				"error", logging.SanitizeLogValue(err.Error()))
 			continue
 		}
-		filter, _, err := selector.Parse(rc.Selector)
+		filter, err := ParseRoleSelector(rc.Selector, info.TenantID)
+		if errors.Is(err, ErrRoleSelectorOtherTenant) {
+			a.logger.Warn("role adapter: skipping role config whose selector names another tenant",
+				"name", logging.SanitizeLogValue(entry.Key.Name))
+			continue
+		}
 		if err != nil {
 			a.logger.Warn("role adapter: skipping role config with unparseable selector",
 				"name", logging.SanitizeLogValue(rc.Name),
-				"error", err)
+				"error", logging.SanitizeLogValue(err.Error()))
 			continue
 		}
 		count, _ := q.Count(ctx, filter)
@@ -272,16 +313,20 @@ func (s *ControllerService) stewardSelectorQuery(ctx context.Context, info *Stew
 
 // StewardMatchesSelector reports whether stewardID's current DNA + controller-stored
 // tags satisfy the role selector expression. It uses the same evaluation as
-// roleConfigAdapter.MatchingRoleFragments. An unknown steward does not match; an
-// unparseable selector, or tags that cannot be read, is an error.
+// roleConfigAdapter.MatchingRoleFragments, with the steward's tenant as the role's
+// tenant. An unknown steward does not match, and a selector that names another tenant
+// matches no steward; an unparseable selector, or tags that cannot be read, is an error.
 func (s *ControllerService) StewardMatchesSelector(ctx context.Context, stewardID, selectorExpr string) (bool, error) {
-	filter, _, err := selector.Parse(selectorExpr)
-	if err != nil {
-		return false, fmt.Errorf("parse selector: %w", err)
-	}
 	info, exists := s.GetStewardInfo(stewardID)
 	if !exists {
 		return false, nil
+	}
+	filter, err := ParseRoleSelector(selectorExpr, info.TenantID)
+	if errors.Is(err, ErrRoleSelectorOtherTenant) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("parse selector: %w", err)
 	}
 	q, err := s.stewardSelectorQuery(ctx, info)
 	if err != nil {

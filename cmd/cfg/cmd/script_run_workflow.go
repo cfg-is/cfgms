@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -318,8 +319,26 @@ func resolveRunScriptTargets(client *APIClient) ([]StewardInfo, error) {
 	if err != nil {
 		return nil, err
 	}
+	if matches, err = runTenantMatches(matches, stewardRunTarget, stewardRunTenant); err != nil {
+		return nil, err
+	}
 	if err := confirmMultiHost(matches, stewardYes); err != nil {
 		return nil, err
+	}
+	return matches, nil
+}
+
+// runTenantMatches keeps the matches the run reaches when --tenant names its tenant. The
+// resolved selector <tenant>/<target> matches the tenants below it too; the run selects
+// devices of the run tenant only. No match left is the error of a selector that matched
+// none.
+func runTenantMatches(matches []StewardInfo, target, tenant string) ([]StewardInfo, error) {
+	if tenant == "" {
+		return matches, nil
+	}
+	matches = slices.DeleteFunc(matches, func(m StewardInfo) bool { return m.TenantID != tenant })
+	if len(matches) == 0 {
+		return nil, noStewardsMatchedError(runScriptResolveSelector(target, tenant))
 	}
 	return matches, nil
 }

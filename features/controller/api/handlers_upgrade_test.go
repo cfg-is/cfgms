@@ -276,28 +276,28 @@ func TestDispatch_RejectsCrossTenantSelector(t *testing.T) {
 
 // TestDispatch_ExplicitTenantPrefix_OutsideSubtreeRejected verifies that a
 // non-admin caller whose selector carries an explicit tenant-path prefix outside
-// their authorized subtree is rejected with 403 CROSS_TENANT by the early-return
-// branch (handlers_upgrade.go:137-144), before the fleet query or approval gate.
+// their authorized subtree is rejected with 403 CROSS_TENANT, before the fleet
+// query or approval gate.
 // The existing TestDispatch_RejectsCrossTenantSelector uses a prefix-less selector
 // and hits the len(stewards)==0 path instead, leaving this branch uncovered.
 func TestDispatch_ExplicitTenantPrefix_OutsideSubtreeRejected(t *testing.T) {
 	stewards := []fleet.StewardData{
-		{ID: "steward-1", TenantID: "tenant-a", Status: "online"},
+		{ID: "steward-1", TenantID: "msp-a", Status: "online"},
 	}
-	server, _ := setupUpgradeServer(t, "tenant-a", stewards)
-	publishApprovedBinary(t, server, "tenant-a", "v0.5.12", "linux", "amd64")
+	server, _ := setupUpgradeServer(t, "msp-a", stewards)
+	seedTenantTree(t, server)
+	publishApprovedBinary(t, server, "msp-a", "v0.5.12", "linux", "amd64")
 
-	// Caller tenant-a, but the selector prefix targets tenant-b (outside subtree).
-	rec := doDispatchUpgrade(server, "tenant-a", "tenant-b/id:steward-1", "v0.5.12", "linux", "amd64")
+	// Caller msp-a, but the selector prefix targets its sibling msp-b.
+	rec := doDispatchUpgrade(server, "msp-a", "msp-b/id:steward-1", "v0.5.12", "linux", "amd64")
 
 	assert.Equal(t, http.StatusForbidden, rec.Code)
 	assert.Contains(t, rec.Body.String(), "CROSS_TENANT")
 }
 
 // TestDispatch_ExplicitTenantPrefix_ScopesToSubtree verifies that a valid
-// in-subtree tenant-path prefix drives filter.TenantSubtree = parsedTenantPath
-// (handlers_upgrade.go:145): dispatch resolves only stewards at or below the
-// prefixed sub-tenant, excluding sibling sub-tenants under the caller's tenant.
+// in-subtree tenant-path prefix narrows dispatch to stewards at or below the
+// named tenant, excluding sibling sub-tenants under the caller's tenant.
 func TestDispatch_ExplicitTenantPrefix_ScopesToSubtree(t *testing.T) {
 	stewards := []fleet.StewardData{
 		{ID: "steward-c1", TenantID: "client-1", Status: "online"},

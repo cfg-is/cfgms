@@ -377,8 +377,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   creator is not taken as the owner. `POST /api/v1/triggers` and the claim need `workflow_version`, an
   exact published version of the workflow, and a trigger runs that version instead of the latest. Run now
   of a trigger the check refuses answers `409` with the reason as `code` (Issue #6490).
+- A refused start or trigger fire of a published workflow version whose publication does not
+  verify now, or does not bind the workflows it calls, says why and what to publish (Issue #6490).
+  The refusal carries a `publication` state with a `reason` (`calls_not_bound`,
+  `called_not_verified`, `called_bindings_hash_missing`, `called_bindings_changed`,
+  `calls_over_limit`, `revoked`, `not_verified`, `not_published`, `unavailable`,
+  `pinned_content_changed`) and, where the caller acts in the tenant that holds the version, the
+  called workflow at fault with its bound version and the workflows to publish first (bottom up, in
+  order, for the reasons about a bound version; in no particular order for `calls_not_bound` and
+  `not_published`); on the automation grant route and for a start or trigger run now a script asks
+  through the relay, only when the run's authority also holds `workflow:list` there. A client
+  running a version through a share sees none of it, and an answer without names reads `revoked` as
+  `not_verified`. It is on the execute route (top-level `publication`), the automation grant route
+  (`error.details.publication`), trigger run now and setup refusals, and a trigger's
+  `last_fire.publication`. A trigger set-up or claim of a version whose own publication does not
+  verify still answers `version_not_published`, and a refusal the engine makes at admission
+  carries no state. `GET /api/v1/workflows` gives each listed published version, other than one
+  an ancestor shares, its `publication_state`, and `GET /api/v1/triggers` gives each active
+  trigger with a pinned version, other than a script's one-step workflow or a pinned version that
+  cannot be read, its `pinned_publication` (`pinned_content_changed` when the pinned version was
+  published again with other content). `cfg workflow list` shows it in NOTE, `cfg workflow trigger
+  list` in ATTENTION, `cfg workflow execute` and the `cfg workflow trigger` commands print the
+  message, and the web workflow list, trigger panel and builder show it; the builder offers to
+  publish again a version whose publication no longer counts (not one whose check could not be
+  made). The controller keeps a computed state for 30 seconds for the lists and a trigger's
+  refusals; a start always checks again. What is refused, the refusal codes, the audit records and
+  the run-record texts are unchanged. Upgrading: a version published before publications bound the
+  workflows it calls (`calls_not_bound`), or that binds a called version that itself calls
+  workflows without the hash of that version's bindings (`called_bindings_hash_missing`), stays
+  refused until it is published again; publish the called workflows first, from the bottom up, then
+  each caller.
 
 ### Fixed
+
+- A role config applies only where its selector says, within its own tenant (Issue #7302). Before, a
+  selector with a tenant path was accepted and the path was ignored, so the role reached every
+  steward of its own tenant that the rest of the selector matched. `POST /api/v1/roles` and `cfg
+  role create` now refuse a selector that carries a tenant path with `400` `INVALID_SELECTOR`, and
+  git sync refuses such a role file: it is not stored, the role already stored under that name is
+  kept, and the refusal is logged and audited as `git_sync_config_refused`. Remove the path from the
+  selector of a synced role file, also one that names the role's own tenant, before you change or
+  rename the file: until then a change is not imported, and a renamed file loses the role.
+  Upgrading: a stored role whose path names a tenant other than its own is applied to no steward.
+  Its resources leave the resolved configuration and are no longer enforced; what is already on a
+  host is not removed. `GET /api/v1/roles` and `GET /api/v1/roles/{name}` report such a role with
+  `not_applied`, and `cfg role ls` and `cfg role show` print a warning. Create the role again with a
+  selector without a tenant path, or correct the file at the git origin when git sync wrote the
+  role.
+
+- A selector with a tenant path (`msp-a/client-1/all`) selects the stewards of the named tenant and
+  of every tenant below it, on every controller route that takes a target selector (Epic #7297).
+  Before, a path of several segments matched nothing, a single tenant ID left out its child
+  tenants, and an ad-hoc command ignored the path and reached the caller's whole subtree. A
+  tenant-scoped caller gets one `403` for a path outside its subtree and for one that does not
+  resolve. `docs/administration/cli-selectors.md` has the path forms and the answers a root
+  caller gets.
 
 - A tenant-level launcher rollout, halt or rollback reaches a steward that was `lost` when it was
   written (Epic #6896). Before, the write left such a steward out and it heard nothing when it

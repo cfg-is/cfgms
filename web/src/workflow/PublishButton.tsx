@@ -15,12 +15,21 @@
  * versions ("This also approves"); the prompt opens only when the publisher continues.
  * Once published, the text next to the chip lists the called versions the publication signed.
  *
- * Security A9.1: the signer, time and called workflow names and versions come from
- * the controller and are rendered as JSX text only.
+ * A publication that no longer verifies (publicationState.verifies false: what its
+ * signer set up was revoked, a workflow it calls no longer holds at the version bound,
+ * it was published before publications signed the workflows they call, ...) no longer
+ * counts: the chip says so with the controller's reason, and Publish is enabled again
+ * ("Publish again") so a person can publish that version again (Issue #6490). When
+ * the check could not be made (reason unavailable), the chip stays and the button says
+ * nothing new: the publication may still be valid.
+ *
+ * Security A9.1: the signer, time, called workflow names and versions and the reason
+ * come from the controller and are rendered as JSX text only.
  */
 import { useRef, useState } from 'react'
 import { ControlHttpError, NoPasskeyError, SignCancelledError } from '../fleet/signAction.ts'
 import { publishWorkflow, type PublicationInfo, type WorkflowBindingInfo } from './publishWorkflow.ts'
+import { publicationNote, type PublicationState } from './workflowErrors.ts'
 
 interface Props {
   name: string
@@ -30,11 +39,32 @@ interface Props {
   /** The editor differs from (or is still saving toward) the stored version. */
   unsaved: boolean
   publication: PublicationInfo | null
+  /** Whether the stored publication verifies now, as the workflow list says; null when unknown. */
+  publicationState?: PublicationState | null
   onPublished: (publication: PublicationInfo) => void
 }
 
+/*
+ * The loaded publication no longer verifies, so it no longer counts. A check that
+ * could not be made (reason unavailable) says nothing either way: publishing again
+ * would rebind a publication that may still be valid, so it is not offered.
+ */
+function notCounting(p: Props): boolean {
+  return (
+    p.publication !== null &&
+    p.publicationState != null &&
+    !p.publicationState.verifies &&
+    p.publicationState.reason !== 'unavailable'
+  )
+}
+
+/* Whether the loaded publication counts could not be checked now. */
+function unchecked(p: Props): boolean {
+  return p.publication !== null && p.publicationState?.verifies === false && p.publicationState.reason === 'unavailable'
+}
+
 function disabledReason(p: Props): string | null {
-  if (p.publication !== null) return null
+  if (p.publication !== null && !notCounting(p)) return null
   if (p.isNew || p.version === '') return 'Save the workflow before publishing it.'
   if (p.unsaved) return 'Save your changes before publishing — Publish signs the stored version, not the editor.'
   return null
@@ -71,6 +101,9 @@ export default function PublishButton(props: Props) {
   const [confirming, setConfirming] = useState<WorkflowBindingInfo[] | null>(null)
   const answer = useRef<((proceed: boolean) => void) | null>(null)
   const reason = disabledReason(props)
+  const stale = notCounting(props)
+  // Publishing is blocked while a publication that still counts is held.
+  const held = publication !== null && !stale
 
   function confirmCalls(calls: WorkflowBindingInfo[]): Promise<boolean> {
     return new Promise((resolve) => {
@@ -87,7 +120,7 @@ export default function PublishButton(props: Props) {
   }
 
   async function handlePublish() {
-    if (publishing || reason !== null || publication !== null) return
+    if (publishing || reason !== null || held) return
     setPublishing(true)
     setError(null)
     try {
@@ -102,10 +135,26 @@ export default function PublishButton(props: Props) {
 
   return (
     <>
-      {publication !== null && (
+      {publication !== null && !stale && (
         <span className="pill ok" data-testid="publish-chip">
           <span className="dot" />
           Published by {publication.signer_account_id} · {signedAtLabel(publication.signed_at)}
+        </span>
+      )}
+      {unchecked(props) && (
+        <span className="mut" data-testid="publish-unchecked">
+          Whether this publication still counts could not be checked now.
+        </span>
+      )}
+      {publication !== null && stale && (
+        <span data-testid="publish-not-counting">
+          <span className="pill warn">
+            <span className="dot" />
+            Publication no longer counts (published by {publication.signer_account_id} · {signedAtLabel(publication.signed_at)})
+          </span>{' '}
+          <span className="mut">
+            {props.publicationState?.message || publicationNote(props.publicationState)}
+          </span>
         </span>
       )}
       {publication !== null && publication.workflow_bindings.length > 0 && (
@@ -137,11 +186,11 @@ export default function PublishButton(props: Props) {
         type="button"
         className="wf-btn-secondary"
         onClick={handlePublish}
-        disabled={publishing || reason !== null || publication !== null}
+        disabled={publishing || reason !== null || held}
         aria-describedby={reason !== null ? 'publish-disabled-reason' : undefined}
         data-testid="builder-publish"
       >
-        {confirming !== null ? 'Confirm the called workflows…' : publishing ? 'Waiting for passkey…' : 'Publish'}
+        {confirming !== null ? 'Confirm the called workflows…' : publishing ? 'Waiting for passkey…' : stale ? 'Publish again' : 'Publish'}
       </button>
     </>
   )

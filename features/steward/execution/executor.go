@@ -459,29 +459,10 @@ func (e *Executor) ExecuteResource(ctx context.Context, resource config.Resource
 		return result
 	}
 
-	desiredState, err := e.createConfigState(resource.Config)
-	if err != nil {
-		result.Error = fmt.Sprintf("failed to create config state: %v", err)
+	desiredState, ok := e.prepareDesiredState(&result, resource, module)
+	if !ok {
 		result.ExecutionTime = time.Since(startTime)
-		if rerr := e.handleResourceError(resource, err); rerr != nil {
-			result.Error = rerr.Error()
-			return result
-		}
 		return result
-	}
-
-	// If the module requires initialization before Get() (e.g., file module needs
-	// AllowedBasePath to validate paths before reading), configure it now.
-	if configurable, ok := module.(modules.Configurable); ok {
-		if err := configurable.Configure(desiredState); err != nil {
-			result.Error = fmt.Sprintf("failed to configure module: %v", err)
-			result.ExecutionTime = time.Since(startTime)
-			if rerr := e.handleResourceError(resource, err); rerr != nil {
-				result.Error = rerr.Error()
-				return result
-			}
-			return result
-		}
 	}
 
 	// Detection event: enqueued before module.Get so a module hang still leaves
@@ -701,9 +682,44 @@ func (e *Executor) ExecuteResource(ctx context.Context, resource config.Resource
 	return result
 }
 
-// createConfigState converts a map[string]interface{} to a ConfigState.
-func (e *Executor) createConfigState(configData map[string]interface{}) (modules.ConfigState, error) {
-	return &genericConfigState{data: configData}, nil
+// prepareDesiredState builds the desired state of a resource and configures the
+// module with it. When either step fails it records the error in result, handled by
+// the resource-failure policy, and returns false.
+func (e *Executor) prepareDesiredState(result *ResourceResult, resource config.ResourceConfig, module modules.Module) (modules.ConfigState, bool) {
+	fail := func(action string, err error) (modules.ConfigState, bool) {
+		result.Error = fmt.Sprintf("%s: %v", action, err)
+		if rerr := e.handleResourceError(resource, err); rerr != nil {
+			result.Error = rerr.Error()
+		}
+		return nil, false
+	}
+
+	desiredState, err := createConfigState(module, resource.Config)
+	if err != nil {
+		return fail("failed to create config state", err)
+	}
+
+	// If the module requires initialization before Get() (e.g., file module needs
+	// AllowedBasePath to validate paths before reading), configure it now.
+	if configurable, ok := module.(modules.Configurable); ok {
+		if err := configurable.Configure(desiredState); err != nil {
+			return fail("failed to configure module", err)
+		}
+	}
+	return desiredState, true
+}
+
+// createConfigState converts a resource config to the desired state, in the
+// module's canonical form when the module defines one.
+func createConfigState(module modules.Module, configData map[string]interface{}) (modules.ConfigState, error) {
+	if normalizer, ok := module.(modules.DesiredStateNormalizer); ok {
+		normalized, err := normalizer.NormalizeDesired(configData)
+		if err != nil {
+			return nil, err
+		}
+		configData = normalized
+	}
+	return NewConfigState(configData), nil
 }
 
 // GetResourceID returns the module-internal resource identifier for the given

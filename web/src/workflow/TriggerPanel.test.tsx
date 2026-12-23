@@ -1281,6 +1281,52 @@ describe('TriggerPanel — owner, version, attention and last fire in the list',
     )
   })
 
+  it('says what to publish for a pinned version that does not verify, and why its last fire was refused', async () => {
+    const message = 'This version calls child 1.0.0, which is not published. Publish child first.'
+    routeFetch(() => [
+      makeTrigger({
+        id: 'p',
+        name: 'pinned-stale',
+        owner: 'acct-7',
+        workflow_version: '1.2.0',
+        pinned_publication: {
+          verifies: false,
+          reason: 'called_not_verified',
+          called: { name: 'child', version: '1.0.0' },
+          publish_first: [{ name: 'child', version: '1.0.0' }, { name: 'parent' }],
+          message,
+        },
+        last_fire: {
+          at: '2026-12-04T09:00:00Z',
+          outcome: 'refused',
+          reason: 'version_not_verified',
+          publication: { verifies: false, reason: 'called_not_verified', message },
+        },
+      }),
+      makeTrigger({
+        id: 'ok',
+        name: 'pinned-fine',
+        owner: 'acct-7',
+        workflow_version: '1.2.0',
+        pinned_publication: { verifies: true },
+        last_fire: { at: '2026-12-04T09:00:00Z', outcome: 'started' },
+      }),
+    ])
+    renderTriggerPanel()
+    const [stale, fine] = (await screen.findAllByTestId('trigger-row')) as [HTMLElement, HTMLElement]
+    expect(within(stale).getByTestId('trigger-pinned-publication')).toHaveTextContent(
+      'Publish again after: child 1.0.0, then parent',
+    )
+    expect(within(stale).getByTestId('trigger-pinned-publication-message')).toHaveTextContent(message)
+    expect(within(stale).getByTestId('trigger-last-fire')).toHaveTextContent(
+      `refused: ${triggerReasonSentence('version_not_verified')}`,
+    )
+    expect(within(stale).getByTestId('trigger-last-fire-publication')).toHaveTextContent(message)
+    expect(within(fine).queryByTestId('trigger-pinned-publication')).toBeNull()
+    expect(within(fine).queryByTestId('trigger-pinned-publication-message')).toBeNull()
+    expect(within(fine).queryByTestId('trigger-last-fire-publication')).toBeNull()
+  })
+
   it('renders an old controller\'s triggers as before: no marker, no owner, no version, no crash', async () => {
     routeFetch(() => [makeTrigger(), makeTrigger({ id: 'trig-2', name: 'Weekly report', type: 'manual' })])
     renderTriggerPanel()

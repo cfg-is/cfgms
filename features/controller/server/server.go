@@ -2901,13 +2901,14 @@ func initializeGitSync(
 	leaseJobFactory := func(name string) (lease.SingletonJob, error) {
 		return haManager.NewBackgroundLoopLease(name, logger)
 	}
-	// The launcher declaration guard keeps the general config write rule for every
+	// The document guard keeps the general config write rule for every
 	// document a sync stores or prunes: a repository document never sets, changes or
-	// drops a launcher declaration (ADR-013 Amendment 1, point 4).
+	// drops a launcher declaration (ADR-013 Amendment 1, point 4). It also refuses a
+	// role config whose selector carries a tenant path, as POST /api/v1/roles does.
 	syncer, err := gitsync.NewSyncer(configStore, bindingStore, workDir, logger,
 		gitsync.WithLeaseJobFactory(leaseJobFactory),
 		gitsync.WithAuditManager(auditManager),
-		gitsync.WithDocumentGuard(service.LauncherDeclarationGuard{}))
+		gitsync.WithDocumentGuard(service.GitSyncGuard{}))
 	if err != nil {
 		logger.Warn("git-sync: failed to create syncer, git-sync disabled", "error", err)
 		return nil, nil
@@ -3187,8 +3188,8 @@ func reportShareScope(tenantPath func(ctx context.Context, tenantID string) ([]s
 // check the dispatcher uses. In cluster mode with a shared queue store it is that
 // store, so the node holding a steward's session dispatches its work whichever
 // node queued it (Issue #4528); otherwise both are nil and the queue keeps its
-// in-memory store. secrets holds the key that opens the shared store's sealed
-// entries.
+// in-memory store. secrets holds the key that the shared store's entries
+// are encrypted with.
 func clusterQueueStore(cfg *config.Config, storageManager *interfaces.StorageManager, connRegistry registry.Registry, secrets secretsif.SecretStore, logger logging.Logger) (scriptmodule.QueueStore, func(string) bool) {
 	if !cfg.HA.IsClusterMode() {
 		return nil, nil
@@ -6573,7 +6574,7 @@ func (s *Server) GetTransportListenAddr() string {
 // initializeRunManager opens a dedicated SQLite connection for the run store,
 // initializes the schema, and returns a run.Manager. Returns nil on failure so
 // the controller starts without run support rather than failing. secrets holds the
-// key that opens the encrypted command text of a run.
+// key the command text of a run is encrypted with.
 func initializeRunManager(
 	ctx context.Context,
 	cfg *config.Config,
