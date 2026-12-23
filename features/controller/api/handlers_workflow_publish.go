@@ -1019,7 +1019,7 @@ func (h *WorkflowHandler) resolveScriptRun(w http.ResponseWriter, r *http.Reques
 	case !c.published:
 		h.sendJSON(w, http.StatusConflict, scriptRunNotPublishedBody())
 	default:
-		return manualRun{scope: rs, vw: c.vw, owner: c.owner, vs: c.vs}, true
+		return manualRun{scope: rs, vw: c.vw, owner: c.owner}, true
 	}
 	return manualRun{}, false
 }

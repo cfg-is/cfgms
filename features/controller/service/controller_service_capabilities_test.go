@@ -209,8 +209,7 @@ func TestCapabilitiesDeclaredBeforeOnConnectCommands(t *testing.T) {
 	rec := f.requireRecordState(t, business.StewardCapabilityDeclared)
 	assert.Equal(t, conn.ConnectionID, rec.ConnectionID, "the record is this connection's, not the stored floor one")
 	assert.Contains(t, rec.SigningPayloadVersions, types.SigningPayloadV2)
-	assert.Equal(t, grpcCP.LocalCapabilities(stewardID).Features, rec.Features, "the durable record stores the declared features")
-	assert.Contains(t, rec.Features, types.FeaturePersonRunVerified)
+	assert.Equal(t, []string{types.FeatureLockedLibraryRun}, rec.Features, "the durable record stores the declared features")
 }
 
 func TestCapabilitiesSettledSignalRaceOutcomes(t *testing.T) {

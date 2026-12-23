@@ -11,13 +11,6 @@ import (
 	"github.com/cfgis/cfgms/pkg/cert"
 )
 
-// BuildWebAuthnManifestForSteward is buildWebAuthnManifestForSteward for the
-// workflow run step, which records it on the queue entry of a person's WebAuthn
-// run signature over a library script run (Epic #6900).
-func (s *Server) BuildWebAuthnManifestForSteward(ctx context.Context, stewardID string) (string, error) {
-	return s.buildWebAuthnManifestForSteward(ctx, stewardID)
-}
-
 // buildWebAuthnManifestForSteward returns the CA-signed WebAuthn roster manifest JSON
 // (a SignedRevocationManifest) a steward needs to independently re-verify a
 // WebAuthn-signed operator envelope, for attaching to the forwarded command as

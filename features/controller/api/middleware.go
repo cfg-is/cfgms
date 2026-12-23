@@ -16,7 +16,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -2405,8 +2404,7 @@ func (s *Server) writePresenceRejection(w http.ResponseWriter, levelName, permis
 // continuous session cannot fake a present human (ADR-021 Decision 4 threat model).
 func (s *Server) checkUserPresence(w http.ResponseWriter, r *http.Request, pr *permissionRequest) bool {
 	req := pr.assuranceReq
-	if !pr.assuranceFound || pr.floorsLifted() || !req.RequireUserPresence || presenceExemptForRequest(r, req) ||
-		signedRunExemptForRequest(r, pr.principal, req) {
+	if !pr.assuranceFound || pr.floorsLifted() || !req.RequireUserPresence || presenceExemptForRequest(r, req) {
 		return true
 	}
 	levelName := req.Min.String()
@@ -3076,7 +3074,6 @@ func applyAssuranceOverrides(result Requirement, found bool, overrides []busines
 		if ov.RequireUserPresence {
 			result.RequireUserPresence = true
 			result.PresenceExemptRoutes = nil
-			result.SignedRunRoutes = nil
 		}
 	}
 	return result, found
@@ -3135,29 +3132,13 @@ func (s *Server) adminCertRecheck(peerCert *x509.Certificate) authRecheck {
 	}
 }
 
-// signedRunExemptForRequest reports whether the presence check of req is replaced,
-// for this request, by the person's run signature its handler requires: the matched
-// route is listed in req.SignedRunRoutes and principal must sign the run of the
-// workflow the route's {id} names (personMustSignRun, the predicate the handler
-// applies). It fails closed as presenceExemptForRequest does.
-func signedRunExemptForRequest(r *http.Request, principal *Principal, req Requirement) bool {
-	if len(req.SignedRunRoutes) == 0 || !matchedRouteListed(r, req.SignedRunRoutes) {
-		return false
-	}
-	return personMustSignRun(principal, mux.Vars(r)["id"])
-}
-
 // presenceExemptForRequest reports whether the matched route is listed in
 // req.PresenceExemptRoutes. It fails closed: with no current route (a wrapper
 // called without a router) or an unreadable template, nothing is exempt.
 func presenceExemptForRequest(r *http.Request, req Requirement) bool {
-	return len(req.PresenceExemptRoutes) > 0 && matchedRouteListed(r, req.PresenceExemptRoutes)
-}
-
-// matchedRouteListed reports whether "<METHOD> <path template>" of the request's
-// matched route is in routes. With no current route or an unreadable template it
-// is false.
-func matchedRouteListed(r *http.Request, routes []string) bool {
+	if len(req.PresenceExemptRoutes) == 0 {
+		return false
+	}
 	route := mux.CurrentRoute(r)
 	if route == nil {
 		return false
@@ -3166,5 +3147,11 @@ func matchedRouteListed(r *http.Request, routes []string) bool {
 	if err != nil || tmpl == "" {
 		return false
 	}
-	return slices.Contains(routes, r.Method+" "+tmpl)
+	key := r.Method + " " + tmpl
+	for _, e := range req.PresenceExemptRoutes {
+		if e == key {
+			return true
+		}
+	}
+	return false
 }

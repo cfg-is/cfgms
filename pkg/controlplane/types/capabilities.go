@@ -43,13 +43,6 @@ const (
 	// carries a person's signature over that exact run (Epic #6900). A steward
 	// without it refuses every library script while locked.
 	FeatureLockedLibraryRun = "locked_library_run_v1"
-
-	// FeaturePersonRunVerified means an unlocked steward verifies a person's
-	// signature over a library-script run when the command carries one, in
-	// addition to the publisher signature, and refuses the run when it does not
-	// verify (Epic #6900). The signed run may name parameters the controller
-	// fills at dispatch. A steward without it ignores the proof while unlocked.
-	FeaturePersonRunVerified = "person_run_verified_v1"
 )
 
 // maxRawDeclaredEntries bounds how many entries of a declared list are examined
@@ -81,7 +74,7 @@ type StewardCapabilities struct {
 	SigningPayloadVersions []uint32
 
 	// Features are the named features the steward's build has
-	// (FeatureLockedLibraryRun, FeaturePersonRunVerified, ...).
+	// (FeatureLockedLibraryRun, ...).
 	Features []string
 }
 

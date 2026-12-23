@@ -31,17 +31,6 @@ type Requirement struct {
 	// fails construction when an entry matches no registered route.
 	PresenceExemptRoutes []string
 
-	// SignedRunRoutes lists routes under this permission ("<METHOD> <mux path
-	// template>", with an {id} workflow name) whose handler requires a person's
-	// signature over the exact run of a library script when {id} is a script-run
-	// workflow (requireRunSignature, Epic #6900). For exactly those requests (a
-	// person, personMustSignRun) the signature is the per-action proof and the
-	// presence check does not apply; every other request on the route (another
-	// workflow, a principal that is not a person) keeps it. An override that
-	// requires presence withdraws it, as it withdraws PresenceExemptRoutes.
-	// validateSignedRunRoutes fails startup when an entry matches no route.
-	SignedRunRoutes []string
-
 	// AllowMachine lets an AssuranceMachine (API-key) principal that holds the permission
 	// skip both the Min check and the presence check, for automation that cannot tap a
 	// passkey. Human principals keep the full floor. Set only in code: assurance-policy
@@ -332,16 +321,11 @@ var permissionAssurance = map[string]Requirement{
 	// DELETE /runs/{run_id} cancels the run a workflow execution started (Epic #6900):
 	// it stops work rather than starting it, as under steward:execute-scripts. The
 	// library reads that let a person pick a script and see whether a version runs now
-	// (GET /scripts, GET /scripts/{id}, GET .../run-workflow) change nothing. A
-	// person's run now of a library script (POST /workflows/script-run-<id>/execute)
-	// carries the person's signature over that exact run, which the handler requires:
-	// the signature is the one tap, as the operator signature is on POST
-	// /runs/command. Every other workflow's execute keeps the tap.
+	// (GET /scripts, GET /scripts/{id}, GET .../run-workflow) change nothing.
 	"workflow:execute": {Min: session.AssuranceStrong, RequireUserPresence: true, AllowMachine: true,
 		PresenceExemptRoutes: []string{"DELETE /api/v1/runs/{run_id}",
 			"GET /api/v1/scripts", "GET /api/v1/scripts/{id}",
-			"GET /api/v1/scripts/{id}/versions/{version}/run-workflow"},
-		SignedRunRoutes: []string{workflowExecuteRoute}},
+			"GET /api/v1/scripts/{id}/versions/{version}/run-workflow"}},
 
 	// A trigger is a persistent way to run a workflow later without the person present, so
 	// creating, re-targeting, re-scheduling, enabling or manually running one takes the same
@@ -498,48 +482,6 @@ func (s *Server) validateLatePresenceExemptRoutes() error {
 }
 
 func (s *Server) validatePresenceExemptRoutesFor(include func(perm string) bool) error {
-	registered := s.registeredRoutes()
-	var missing []string
-	for perm, req := range permissionAssurance {
-		if !include(perm) {
-			continue
-		}
-		for _, e := range req.PresenceExemptRoutes {
-			if !registered[e] {
-				missing = append(missing, fmt.Sprintf("%s: %q", perm, e))
-			}
-		}
-	}
-	if len(missing) > 0 {
-		sort.Strings(missing)
-		return fmt.Errorf("presence-exempt routes match no registered route: %s", strings.Join(missing, "; "))
-	}
-	return nil
-}
-
-// validateSignedRunRoutes returns an error naming every SignedRunRoutes entry that
-// matches no registered route. The workflow routes are registered by
-// SetWorkflowHandler, which calls it once they are.
-func (s *Server) validateSignedRunRoutes() error {
-	registered := s.registeredRoutes()
-	var missing []string
-	for perm, req := range permissionAssurance {
-		for _, e := range req.SignedRunRoutes {
-			if !registered[e] {
-				missing = append(missing, fmt.Sprintf("%s: %q", perm, e))
-			}
-		}
-	}
-	if len(missing) > 0 {
-		sort.Strings(missing)
-		return fmt.Errorf("signed-run routes match no registered route: %s", strings.Join(missing, "; "))
-	}
-	return nil
-}
-
-// registeredRoutes is the set of "<METHOD> <path template>" of every route on the
-// router.
-func (s *Server) registeredRoutes() map[string]bool {
 	registered := map[string]bool{}
 	if s.router != nil {
 		_ = s.router.Walk(func(route *mux.Route, _ *mux.Router, _ []*mux.Route) error {
@@ -557,5 +499,20 @@ func (s *Server) registeredRoutes() map[string]bool {
 			return nil
 		})
 	}
-	return registered
+	var missing []string
+	for perm, req := range permissionAssurance {
+		if !include(perm) {
+			continue
+		}
+		for _, e := range req.PresenceExemptRoutes {
+			if !registered[e] {
+				missing = append(missing, fmt.Sprintf("%s: %q", perm, e))
+			}
+		}
+	}
+	if len(missing) > 0 {
+		sort.Strings(missing)
+		return fmt.Errorf("presence-exempt routes match no registered route: %s", strings.Join(missing, "; "))
+	}
+	return nil
 }

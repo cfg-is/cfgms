@@ -13,7 +13,6 @@ import (
 
 	"github.com/gorilla/mux"
 
-	"github.com/cfgis/cfgms/features/modules/stdlib/script"
 	"github.com/cfgis/cfgms/features/tenant"
 	"github.com/cfgis/cfgms/features/workflow"
 	"github.com/cfgis/cfgms/features/workflow/trigger"
@@ -389,12 +388,6 @@ type manualRun struct {
 	share *workflow.WorkflowShare
 	// fanoutID names the fan-out that starts this run, one of its runs per tenant.
 	fanoutID string
-	// vs is the library script version of a run of a script-run workflow (nil for
-	// any other run): what a run signature is rebuilt from.
-	vs *script.VersionedScript
-	// runSignature is the person's verified signature over this run of vs
-	// (admitRunSignature); the run's origin records it.
-	runSignature *business.RunSignature
 }
 
 // foreignOwner is the owner tenant when it is not the run tenant, else "".
@@ -415,18 +408,8 @@ func (m manualRun) record(principal *Principal, checkedAt time.Time) workflow.Ru
 		OwnerTenant: m.foreignOwner(),
 		Shared:      m.share != nil,
 		FanoutID:    m.fanoutID,
-		Origin:      m.origin(principal, checkedAt),
+		Origin:      manualRunOrigin(principal, m.scope.tenant, checkedAt),
 	}
-}
-
-// origin is the run's origin (manualRunOrigin); a person's origin also records the
-// verified run signature.
-func (m manualRun) origin(principal *Principal, checkedAt time.Time) *business.RunOrigin {
-	o := manualRunOrigin(principal, m.scope.tenant, checkedAt)
-	if o != nil && o.Kind == business.RunOriginPerson && m.runSignature != nil {
-		o.RunSignature = m.runSignature
-	}
-	return o
 }
 
 // manualRunOrigin is the origin of a person's manual run (Epic #6900): the account of

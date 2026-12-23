@@ -3,10 +3,7 @@
 
 package operatorpayload
 
-import (
-	"fmt"
-	"slices"
-)
+import "fmt"
 
 // LibraryRunShell is the Envelope.Shell value for a person's signature over one run
 // of a library script. The shell is part of the signed bytes and this value is not a
@@ -23,10 +20,8 @@ const libraryRunContentVersion = 1
 
 // LibraryRun is what a person signs to run a library script once: the script's
 // identity, the SHA-256 of the exact script bytes the steward will run, the
-// interpreter, the parameter values the script is given, and the names of the
-// parameters whose values the controller fills at dispatch. Binding all of them
-// stops the controller altering the script, its interpreter or the person's inputs
-// in transit, or filling a parameter the person did not leave to it.
+// interpreter, and the parameter values the script is given. Binding all of them
+// stops the controller altering the script, its interpreter or its inputs in transit.
 type LibraryRun struct {
 	// ScriptID is the library script identifier (the command's script_id).
 	ScriptID string
@@ -36,37 +31,26 @@ type LibraryRun struct {
 	Shell string
 	// Parameters are the parameter values delivered to the script, by name.
 	Parameters map[string]string
-	// ControllerParameters are the names of declared parameters whose values the
-	// controller fills at dispatch (bound to the device's DNA). The person signs the
-	// names, never the values. A name may not also be a key of Parameters. Order
-	// and repetition do not matter: the content holds the sorted, de-duplicated set.
-	ControllerParameters []string
 }
 
 // libraryRunContent fixes the key order of the canonical JSON. Parameter keys are
-// sorted by encoding/json when it marshals a map. controller_parameters is omitted
-// when there are none, so such a run encodes byte for byte as it did before the
-// field existed and a steward that predates it verifies the same bytes.
+// sorted by encoding/json when it marshals a map.
 type libraryRunContent struct {
-	V                    int               `json:"v"`
-	ScriptID             string            `json:"script_id"`
-	ScriptSHA256         string            `json:"script_sha256"`
-	Shell                string            `json:"shell"`
-	Parameters           map[string]string `json:"parameters"`
-	ControllerParameters []string          `json:"controller_parameters,omitempty"`
+	V            int               `json:"v"`
+	ScriptID     string            `json:"script_id"`
+	ScriptSHA256 string            `json:"script_sha256"`
+	Shell        string            `json:"shell"`
+	Parameters   map[string]string `json:"parameters"`
 }
 
 // LibraryRunContent returns the deterministic canonical JSON a person signs as
 // Envelope.Content for r, with Envelope.Shell set to LibraryRunShell: a leading
 // "v":1 field, a fixed key order, sorted parameter keys and no insignificant
-// whitespace. A nil and an empty parameter set encode the same. The
-// controller-filled names follow as a sorted, de-duplicated "controller_parameters"
-// array, present only when there is at least one name.
+// whitespace. A nil and an empty parameter set encode the same.
 //
 // It rejects an empty script ID or shell, a script hash that is not 64 lower-case
-// hex characters, an empty parameter key or controller-parameter name, a name that
-// is both a parameter key and a controller-parameter name, and any field that is
-// not valid UTF-8 or holds a control character.
+// hex characters, an empty parameter key, and any field that is not valid UTF-8 or
+// holds a control character.
 func LibraryRunContent(r LibraryRun) ([]byte, error) {
 	for _, f := range []struct{ name, value string }{
 		{"script id", r.ScriptID},
@@ -86,40 +70,11 @@ func LibraryRunContent(r LibraryRun) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	controller, err := canonicalControllerParameters(r.ControllerParameters, params)
-	if err != nil {
-		return nil, err
-	}
 	return encodeCanonicalJSON("library run", libraryRunContent{
-		V:                    libraryRunContentVersion,
-		ScriptID:             r.ScriptID,
-		ScriptSHA256:         r.ScriptSHA256,
-		Shell:                r.Shell,
-		Parameters:           params,
-		ControllerParameters: controller,
+		V:            libraryRunContentVersion,
+		ScriptID:     r.ScriptID,
+		ScriptSHA256: r.ScriptSHA256,
+		Shell:        r.Shell,
+		Parameters:   params,
 	})
-}
-
-// canonicalControllerParameters checks each controller-filled name by the rules of
-// a parameter key, refuses a name that is also a key of params, and returns the
-// names sorted and de-duplicated in a new slice, or nil when there are none.
-func canonicalControllerParameters(names []string, params map[string]string) ([]string, error) {
-	if len(names) == 0 {
-		return nil, nil
-	}
-	out := make([]string, 0, len(names))
-	for _, name := range names {
-		if name == "" {
-			return nil, fmt.Errorf("%w: library run controller parameter name is empty", ErrInvalidEnvelope)
-		}
-		if err := rejectControlChars("library run controller parameter name", name); err != nil {
-			return nil, err
-		}
-		if _, signed := params[name]; signed {
-			return nil, fmt.Errorf("%w: library run parameter is both signed and controller-filled", ErrInvalidEnvelope)
-		}
-		out = append(out, name)
-	}
-	slices.Sort(out)
-	return slices.Compact(out), nil
 }

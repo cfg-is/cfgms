@@ -73,11 +73,7 @@ type WorkflowHandler struct {
 	// (script-run-<id>, Epic #6900) from the script library; it is never read from the
 	// workflow store (Server, wired in SetWorkflowHandler). While unset, a run of such a
 	// name is refused.
-	scriptRuns scriptRunDeriver
-	// runSignatures verifies a person's run signature on a run now of a library
-	// script (Server, wired in SetWorkflowHandler). While unset a request that
-	// carries one is refused.
-	runSignatures   runSignatureVerifier
+	scriptRuns      scriptRunDeriver
 	fanoutTargetsFn func(w http.ResponseWriter, r *http.Request, req fanoutTargetRequest) (fanoutTargetSet, fanoutTargetOutcome)
 	fanoutRecheckFn func(r *http.Request, own, target string) bool
 	// fanoutsStarting holds the caller tenants with a fan-out being started in this
@@ -1024,14 +1020,6 @@ type ExecuteWorkflowRequest struct {
 	// (409 CONTENT_HASH_MISMATCH) unless the version the request resolves has exactly that
 	// content, so a client never runs content other than what it showed.
 	ContentHash string `json:"content_hash,omitempty"`
-	// RunSignature is the caller's signature over this run now of a library script
-	// (script-run-<id> only, Epic #6900), which every steward the run reaches
-	// verifies before the script starts. A person's run now of a library script
-	// requires it (requireRunSignature: it is that run's per-action proof, in place
-	// of a presence tap); an API key's carries none. The run is refused, with
-	// nothing started, unless it verifies as the caller's signature over exactly the
-	// run this request starts (admitRunSignature).
-	RunSignature *RunSignatureRequest `json:"run_signature,omitempty"`
 }
 
 // suppliedValues merges the request's variables and inputs into one map; an input
@@ -1081,9 +1069,6 @@ func (h *WorkflowHandler) handleExecuteWorkflow(w http.ResponseWriter, r *http.R
 	}
 	run, ok := h.resolveManualRun(w, r, principal, rs, name, &req)
 	if !ok {
-		return
-	}
-	if !h.admitPersonRunSignature(w, r, principal, name, &run, &req) {
 		return
 	}
 	h.startManualRun(w, r, principal, run, req.suppliedValues())
@@ -1630,16 +1615,9 @@ func (h *WorkflowHandler) sendJSON(w http.ResponseWriter, status int, data inter
 	}
 }
 
-// sendError writes a JSON error response. A 503 (the request cannot be decided now)
-// carries the code SERVICE_UNAVAILABLE, as the permission gate's own 503 does.
+// sendError writes a JSON error response.
 func (h *WorkflowHandler) sendError(w http.ResponseWriter, status int, message string) {
-	body := map[string]interface{}{"error": message}
-	if status == http.StatusServiceUnavailable {
-		body["code"] = errCodeServiceUnavailable
-	}
-	h.sendJSON(w, status, body)
+	h.sendJSON(w, status, map[string]interface{}{
+		"error": message,
+	})
 }
-
-// errCodeServiceUnavailable is the code of a 503 answer: the request cannot be
-// decided now (a store, the tenant tree or a verifier could not be read).
-const errCodeServiceUnavailable = "SERVICE_UNAVAILABLE"

@@ -36,7 +36,6 @@ type runStepFixture struct {
 	publisher *testPublisher
 	runs      *controllerrun.Manager
 	engine    *workflow.Engine
-	executor  *ScriptStepExecutor
 	// published is whether a person published the script version with a tap: the
 	// controller's decision (api.Server.scriptVersionPublished, tested with real
 	// accounts in the api package) that the engine's script-run verifier reports.
@@ -69,7 +68,6 @@ func newRunStepFixture(t *testing.T, wireRuns bool) *runStepFixture {
 		workflow.WithScriptStepExecutor(e), workflow.WithPublicationVerifier(f.publisher.verifier()),
 		workflow.WithScriptRunVerifier(f.scriptRunVerifier))
 	t.Cleanup(f.engine.Shutdown)
-	f.executor = e
 	return f
 }
 

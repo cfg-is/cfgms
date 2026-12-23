@@ -1643,13 +1643,7 @@ describe('startScriptRun', () => {
     fetchMock.mockResolvedValueOnce(
       new Response(JSON.stringify({ execution_id: 'exec_9' }), { status: 202, headers: { 'Content-Type': 'application/json' } }),
     )
-    const proof = {
-      nonce: 'n1',
-      expires_at: '2026-10-21T10:03:00Z',
-      targets: ['steward-1'],
-      webauthn: { authenticator_data: 'a', client_data_json: 'c', signature: 's', credential_id: 'i' },
-    }
-    const id = await startScriptRun({ ...RW, state: 'published' } as never, 'tag:prod', { env: 'prod' }, proof)
+    const id = await startScriptRun({ ...RW, state: 'published' } as never, 'tag:prod', { env: 'prod' })
     expect(id).toBe('exec_9')
     const [path, init] = fetchMock.mock.calls[0]!
     expect(path).toBe('/api/v1/workflows/script-run-s%201/execute')
@@ -1658,7 +1652,6 @@ describe('startScriptRun', () => {
       version: '1.0.0',
       content_hash: 'h',
       inputs: { param_env: 'prod', targets: 'tag:prod' },
-      run_signature: proof,
     })
   })
 })

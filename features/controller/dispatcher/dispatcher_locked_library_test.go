@@ -31,7 +31,7 @@ func (h *lockdownHarness) startPersonLibraryRun(t *testing.T, device string) str
 		Step: script.NewStepCapability(), Devices: []fleet.StewardResult{{ID: device, TenantID: "tenant-a"}},
 		TenantID: "tenant-a", CreatedBy: "alice", ScriptRef: "lib-script", Shell: script.ShellBash, Pin: pin,
 		Workflow:          &run.WorkflowOrigin{ExecutionID: "wf-exec-1", Name: "script-run-lib-script"},
-		OperatorPrincipal: "alice", PersonRun: signedRun(device),
+		OperatorPrincipal: "alice",
 	})
 	require.NoError(t, err)
 	return runID
@@ -147,6 +147,18 @@ func TestDispatcher_LockedLibraryRun_RetryDoesNotClaimNothingWasSent(t *testing.
 	assert.NotContains(t, job.Stderr, "nothing")
 	assert.Empty(t, h.q.PeekForDevice("old-1"), "the entry is removed, not re-queued")
 	assert.False(t, h.lockHeld("old-1"))
+}
+
+// An unlocked steward without the feature is sent the library script as before.
+func TestDispatcher_LockedLibraryRun_UnlockedStewardWithoutFeatureIsSent(t *testing.T) {
+	h := newLockdownHarness(t, true)
+	h.connectDeclared(t, "normal-1")
+	h.startPersonLibraryRun(t, "normal-1")
+
+	h.d.dispatchForDevice(context.Background(), "normal-1")
+
+	require.Equal(t, 1, h.cp.sentCount())
+	assert.Equal(t, controlplaneTypes.CommandExecuteScript, h.cp.lastSent().Command.Type)
 }
 
 // When the capabilities of a locked steward cannot be read (this node holds no

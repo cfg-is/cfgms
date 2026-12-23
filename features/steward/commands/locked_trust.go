@@ -7,8 +7,10 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -61,13 +63,10 @@ import (
 // operatorpayload.LibraryRunShell over operatorpayload.LibraryRunContent of the
 // script_id, the SHA-256 of the exact script bytes, the shell and the delivered
 // parameters, proved by run_signature_* (X.509) or webauthn_* and verified by the
-// same routine and baked-root trust as an inline script (verifyPersonRun,
-// person_run.go). The steward rebuilds that content from what it will run, so any
-// change to the script, interpreter or parameters breaks the signature. A run
-// without such a proof (a schedule, an event, a grant, or a command with only the
-// publisher signature) is refused, and so is a run naming parameters the
-// controller fills (controller_parameters): while locked only values the person
-// signed run. The
+// same routine and baked-root trust as an inline script. The steward rebuilds that
+// content from what it will run, so any change to the script, interpreter or
+// parameters breaks the signature. A run without such a proof (a schedule, an
+// event, a grant, or a command with only the publisher signature) is refused. The
 // environment param is never read by the steward on any path, so the script never
 // sees it.
 //
@@ -137,12 +136,11 @@ var lockedExecuteScriptKeys = map[string]bool{
 // lockedLibraryRunKeys are the only params a locked library-script run may carry:
 // the script and its selector, its parameters, the unsigned bookkeeping above, the
 // publisher's script signature (allowed, never read), and the person's run proof.
-// required_api_scope and controller_parameters are allowed only empty
-// (lockedLibraryRunGuards). It is a separate list so the inline allowlist is not
-// widened.
+// required_api_scope is allowed only empty (lockedLibraryRunGuards). It is a
+// separate list so the inline allowlist is not widened.
 var lockedLibraryRunKeys = map[string]bool{
 	"script_id": true, "script_content": true, "shell": true, "parameters": true, "required_api_scope": true,
-	controllerParametersParam: true, "execution_id": true, "execution_context": true, "environment": true, "timeout_seconds": true,
+	"execution_id": true, "execution_context": true, "environment": true, "timeout_seconds": true,
 	"targets": true, "nonce": true, "expires_at": true,
 	"signature_algorithm": true, "signature_value": true, "signature_public_key": true,
 	"run_signature_algorithm": true, "run_signature_value": true, "run_signature_public_key": true,
@@ -265,10 +263,8 @@ func (t *LockedTrust) count(key string) {
 // person run: no run proof, only the publisher signature, or a run proof that
 // does not verify for this exact run), "library_run_api_scope" (a library run
 // asking for an API scope), "library_run_param" (a library run carrying a param
-// outside its allowlist), "library_run_controller_param" (a library run naming
-// parameters the controller fills: a locked steward runs only values the person
-// signed) and "library_run_shell" (an execute_script whose shell is
-// operatorpayload.LibraryRunShell).
+// outside its allowlist) and "library_run_shell" (an execute_script whose shell
+// is operatorpayload.LibraryRunShell).
 func (t *LockedTrust) RefusalCount(key string) int64 {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -648,7 +644,6 @@ var lockedParamRefusalKeys = []struct {
 	{errLibraryScript, "library_script"},
 	{errLibraryRunAPIScope, "library_run_api_scope"},
 	{errLibraryRunParam, "library_run_param"},
-	{errLibraryRunControllerParam, "library_run_controller_param"},
 	{errLibraryRunShell, "library_run_shell"},
 }
 
@@ -684,7 +679,7 @@ func (h *Handler) dispatchLocked(c *lockedCall) error {
 	if c.cmd.Type == cpTypes.CommandExecuteScript {
 		verify, key := h.preflightScriptSignature, "stale_or_invalid"
 		if isLibraryRun(c.cmd) {
-			verify, key = h.verifyPersonRun, "library_script"
+			verify, key = h.verifyLockedLibraryRun, "library_script"
 		}
 		if err := verify(c.cmd); err != nil {
 			h.lockedCmds.Delete(c.cmd)
@@ -702,8 +697,6 @@ var (
 	errLibraryRunAPIScope = errors.New("a library run may not request an API scope while locked")
 	errLibraryRunParam    = errors.New("a library run carries a param outside its allowlist")
 	errLibraryRunShell    = errors.New("the library-run shell is not a script shell")
-
-	errLibraryRunControllerParam = errors.New("a library run with controller-filled parameters is refused while locked")
 )
 
 // lockedParamGuards enforces the allowlisted param keys and requires an operator
@@ -736,9 +729,8 @@ func isLibraryRun(cmd *cpTypes.Command) bool {
 }
 
 // lockedLibraryRunGuards admits a library run to verification: no API scope, only
-// allowlisted params, no controller-filled parameter names, a string script_id,
-// and a person's run proof (run_signature_* or webauthn_*). The publisher
-// signature params never count as a proof.
+// allowlisted params, a string script_id, and a person's run proof (run_signature_*
+// or webauthn_*). The publisher signature params never count as a proof.
 func lockedLibraryRunGuards(cmd *cpTypes.Command) error {
 	if apiScopeRequested(cmd) {
 		return fmt.Errorf("%w: %w", ErrUnauthenticatedCommand, errLibraryRunAPIScope)
@@ -747,12 +739,6 @@ func lockedLibraryRunGuards(cmd *cpTypes.Command) error {
 		if !lockedLibraryRunKeys[k] {
 			return fmt.Errorf("%w: %w: %q", ErrUnauthenticatedCommand, errLibraryRunParam, logging.SanitizeLogValue(k))
 		}
-	}
-	// A locked steward runs only values the person signed: a run naming any
-	// parameter the controller fills is refused. An empty list names none and
-	// rebuilds the same content as no list.
-	if names, err := controllerParameterNames(cmd); err != nil || len(names) > 0 {
-		return fmt.Errorf("%w: %w", ErrUnauthenticatedCommand, errLibraryRunControllerParam)
 	}
 	if stringParam(cmd, "shell") == operatorpayload.LibraryRunShell {
 		return fmt.Errorf("%w: %w", ErrUnauthenticatedCommand, errLibraryRunShell)
@@ -780,6 +766,46 @@ func refuseLibrarySelectors(cmd *cpTypes.Command) error {
 func apiScopeRequested(cmd *cpTypes.Command) bool {
 	v, ok := cmd.Params["required_api_scope"]
 	return ok && (len(extractStringSlice(v)) > 0 || (fmt.Sprint(v) != "" && fmt.Sprint(v) != "[]"))
+}
+
+// verifyLockedLibraryRun verifies a person's run signature on a library script.
+// It rebuilds the signed content from what the steward will run: the script_id,
+// the SHA-256 of the decoded script_content, the shell and the delivered
+// parameters (as bindScriptParameters hands them to the script). It verifies the
+// envelope with Shell = operatorpayload.LibraryRunShell through the shared routine
+// (baked-root trust, roster, revocation, target binding, expiry, single-use nonce),
+// reading the X.509 proof from runProofKeys only. Every failure wraps
+// ErrUnauthenticatedCommand.
+func (h *Handler) verifyLockedLibraryRun(cmd *cpTypes.Command) error {
+	scriptID, _ := cmd.Params["script_id"].(string)
+	shell := stringParam(cmd, "shell")
+	switch shell {
+	case operatorpayload.ActionShell, operatorpayload.TerminalShell, operatorpayload.WorkflowShell, operatorpayload.LibraryRunShell:
+		return fmt.Errorf("%w: shell %q is not a script shell", ErrUnauthenticatedCommand, shell)
+	}
+	content, err := base64.StdEncoding.DecodeString(stringParam(cmd, "script_content"))
+	if err != nil {
+		return fmt.Errorf("%w: invalid script_content encoding", ErrUnauthenticatedCommand)
+	}
+	params := map[string]string{}
+	if raw, present := cmd.Params["parameters"]; present {
+		p, ok := scriptParameterStrings(raw)
+		if !ok || len(p) > maxScriptParameters {
+			return fmt.Errorf("%w: %w", ErrUnauthenticatedCommand, errInvalidScriptParameters)
+		}
+		params = p
+	}
+	sum := sha256.Sum256(content)
+	runContent, err := operatorpayload.LibraryRunContent(operatorpayload.LibraryRun{
+		ScriptID:     scriptID,
+		ScriptSHA256: hex.EncodeToString(sum[:]),
+		Shell:        shell,
+		Parameters:   params,
+	})
+	if err != nil {
+		return fmt.Errorf("%w: library run cannot be canonicalised: %w", ErrUnauthenticatedCommand, err)
+	}
+	return h.verifyOperatorEnvelopeWith(cmd, runContent, operatorpayload.LibraryRunShell, runProofKeys)
 }
 
 // refuseUnknownParams refuses any param outside the kind's allowlist; the empty

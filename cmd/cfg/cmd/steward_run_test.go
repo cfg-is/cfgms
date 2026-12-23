@@ -89,15 +89,6 @@ func generateTestSigningCredential(t *testing.T) {
 	dir := t.TempDir()
 	ownByCurrentUser(t, dir)
 	overrideCredentialsDir(t, dir)
-	storeTestSigningCredential(t, signingCredentialName)
-}
-
-// storeTestSigningCredential adds that credential under keyName to the current credential
-// store, leaving what the store already holds, and points CFGMS_SIGNING_CERT at its
-// certificate.
-func storeTestSigningCredential(t *testing.T, keyName string) {
-	t.Helper()
-	dir := t.TempDir()
 
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
@@ -117,7 +108,7 @@ func storeTestSigningCredential(t *testing.T, keyName string) {
 
 	credStore, err := newCredentialStore()
 	require.NoError(t, err)
-	require.NoError(t, credStore.Store(context.Background(), keyName, keyPEM))
+	require.NoError(t, credStore.Store(context.Background(), signingCredentialName, keyPEM))
 
 	certPath := filepath.Join(dir, "signing-cert.pem")
 	require.NoError(t, os.WriteFile(certPath, certPEM, 0600))

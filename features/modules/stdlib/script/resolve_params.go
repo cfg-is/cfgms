@@ -4,7 +4,6 @@ package script
 
 import (
 	"fmt"
-	"slices"
 )
 
 // ResolveParams resolves script parameters from three sources in priority order:
@@ -90,74 +89,4 @@ func resolveParam(
 		return fmt.Sprintf("%v", param.Default), true
 	}
 	return "", false
-}
-
-// LockedRunParameters returns the parameter values a person signs for a run of a
-// script version, which are exactly the values a locked steward is given: for each
-// declared parameter the run input when one is given, else its static default;
-// never a DNA value or an admin binding. Inputs for undeclared names are carried
-// through, as ResolveParams carries them. A required parameter with no value is
-// left out: the run itself refuses it when it starts.
-func LockedRunParameters(scriptMeta *ScriptMetadata, runtimeParams map[string]string) map[string]string {
-	out := make(map[string]string, len(runtimeParams))
-	if scriptMeta != nil {
-		for _, param := range scriptMeta.Parameters {
-			if value, ok := resolveParam(param, nil, runtimeParams, nil); ok {
-				out[param.Name] = value
-			}
-		}
-	}
-	for k, v := range runtimeParams {
-		if _, already := out[k]; !already {
-			out[k] = v
-		}
-	}
-	return out
-}
-
-// PersonRunParameters splits a person's run of a script version with the run
-// inputs runtimeParams into what the person signs and what the controller fills at
-// dispatch (Epic #6900). controller names, sorted, every declared parameter that is
-// DNA-bound (a dna_path, or an admin binding in paramPlatformBindings) and given no
-// run input: its value is per device, so the person signs that the controller fills
-// it, never the value. signed is LockedRunParameters without those names: the run
-// inputs, the static defaults of the other declared parameters and the undeclared
-// inputs. ResolveParams with the same inputs and bindings gives each device exactly
-// signed plus one value per controller-filled name the device resolves, so a steward
-// is given the values an unsigned run gets: a device that resolves no value for a
-// controller-filled name (an optional DNA-bound parameter it lacks) is given none,
-// and its steward runs the signed run without it. controller is nil when there are
-// none.
-func PersonRunParameters(scriptMeta *ScriptMetadata, paramPlatformBindings, runtimeParams map[string]string) (signed map[string]string, controller []string) {
-	signed = LockedRunParameters(scriptMeta, runtimeParams)
-	if scriptMeta == nil {
-		return signed, nil
-	}
-	for _, param := range scriptMeta.Parameters {
-		if _, given := runtimeParams[param.Name]; given {
-			continue
-		}
-		if param.DNAPath != "" || paramPlatformBindings[param.Name] != "" {
-			controller = append(controller, param.Name)
-			delete(signed, param.Name)
-		}
-	}
-	slices.Sort(controller)
-	return signed, slices.Compact(controller)
-}
-
-// DeclaresDNABoundParameter reports whether a declared parameter of scriptMeta can
-// take its value from the steward's DNA: it names a dna_path, or an admin binding
-// (paramPlatformBindings) binds it. Such a value is per device and is not known
-// when a person signs the run, so it cannot be signed for a locked steward.
-func DeclaresDNABoundParameter(scriptMeta *ScriptMetadata, paramPlatformBindings map[string]string) bool {
-	if scriptMeta == nil {
-		return false
-	}
-	for _, param := range scriptMeta.Parameters {
-		if param.DNAPath != "" || paramPlatformBindings[param.Name] != "" {
-			return true
-		}
-	}
-	return false
 }
