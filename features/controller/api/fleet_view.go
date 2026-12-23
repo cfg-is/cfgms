@@ -79,7 +79,7 @@ func (s *Server) fleetRecords(ctx context.Context, callerTenant string) (map[str
 func (s *Server) fleetStewardInfo(r *http.Request, stewardID string) (*service.StewardInfo, bool) {
 	info, ok := s.controllerService.GetStewardInfo(stewardID)
 	if ok {
-		info.Status = service.FleetStatus(info.Status, info.LastContact, s.durableStewardRecord(r.Context(), stewardID))
+		info.Status = service.FleetStatus(info.Status, s.durableStewardRecord(r.Context(), stewardID))
 	}
 	return info, ok
 }
