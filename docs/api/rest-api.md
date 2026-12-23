@@ -919,6 +919,14 @@ Permission `steward:move-identity`, **AssuranceStrong**. Request body `{"pending
 
 A library script runs only as a step of a workflow run: run it now or on a schedule or event as a trigger of its one-step workflow ([Run now of a library script](#run-now-of-a-library-script)). No other route puts a library script on the execution queue; the controller refuses to queue one from any other path. The run, its jobs and its cancel are read and acted on under `/api/v1/runs/{run_id}`. An inline command (`POST /api/v1/runs/command`) and a steward action are not library scripts and keep their own routes. A selector of `POST /api/v1/runs/command` that matches no steward is refused with `400` `NO_TARGETS_MATCHED`, and no run is created; a deregistered or revoked steward is never a match (see [Targets of an action](#action-targets)).
 
+**`skip_offline` on `POST /api/v1/runs/command`.** Without it (absent or `false`), every matched steward gets a job, an offline one included. With `"skip_offline": true`, nothing is queued for a matched steward that is offline.
+
+- A steward is offline when its fleet status (the `status` of a steward read) is `lost`, `dormant`, `archived`, `registered` (it has not connected since it registered), `deregistered` or `revoked`. The last two are never a target ([Targets of an action](#action-targets)), so they are neither matched nor named in `skipped_offline`. A steward in any other status gets a job. The status holds for the whole cluster: a steward connected to another controller node is not offline.
+- A steward that has just lost its connection may not show `lost` yet. It still gets a job, and the command runs if the steward comes back in time.
+- When at least one steward was left out, the answer names them beside `run_id`: `{"run_id": "...", "skipped_offline": ["<steward id>", ...]}`. Otherwise `skipped_offline` is absent.
+- When every matched steward is offline, the request is refused with `400` `NO_CONNECTED_TARGETS`; no run, job or queue entry is created.
+- `skip_offline` is not part of the signed envelope. `targets` still lists every steward the signature authorizes, the offline ones included, and the caller must be allowed to act on every matched steward, also one that is left out. The `operator_payload.dispatch` audit event names the signed targets and, when stewards were left out, how many in `skipped_offline_count`.
+
 #### GET /api/v1/runs/{run_id} and GET /api/v1/runs/{run_id}/jobs
 
 A run of a library script carries the version it was pinned to. The run record returns:
