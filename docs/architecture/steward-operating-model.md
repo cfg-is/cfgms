@@ -1635,7 +1635,7 @@ Operators can also write custom workflows that implement arbitrary policy (e.g.,
 
 ### Bootstrap TLS Trust
 
-The initial registration call is an HTTPS request to a controller whose TLS certificate is signed by a CA the steward has never seen. By default the steward validates against system root CAs. For MSPs that deploy controllers with a private CA (self-signed or internal PKI), set:
+The initial registration call is an HTTPS request to a controller whose TLS certificate is issued by the controller CA, which the steward has never seen. Without a CA file the steward validates against the system root CAs, which do not hold the controller CA. Set:
 
 ```
 CFGMS_HTTP_CA_CERT_PATH=/path/to/controller-ca.crt
