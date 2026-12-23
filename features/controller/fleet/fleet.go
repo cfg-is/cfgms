@@ -19,6 +19,10 @@ type StewardData struct {
 	DNAAttributes map[string]string    // Flattened DNA attributes (hostname, os, arch, platform, tags, ...)
 	DNAFragments  []*commonpb.Fragment // ADR-017 fragments (cluster:* and host:* fragment-shaped state)
 	Hidden        bool                 // Operator-controlled fleet-view visibility flag (Issue #2944)
+
+	// Live reports that the steward counts as online (service.StewardInfo.Live). Only
+	// cluster reconciliation sets and reads it.
+	Live bool
 }
 
 // StewardProvider is the source of steward data for fleet queries.

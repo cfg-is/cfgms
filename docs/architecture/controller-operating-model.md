@@ -381,9 +381,9 @@ A device-level resource always wins. A role resource overrides cluster-policies 
 
 | Status | Meaning |
 |--------|---------|
-| `present-with-live-owner` | Resource exists in the registry and its owner steward has a heartbeat within the last 60 s. Healthy. |
+| `present-with-live-owner` | Resource exists in the registry and its owner steward is not `lost` and has a heartbeat within the last 60 s, or within the last 90 s when it is taken from the durable record. Healthy. |
 | `declared-but-missing` | Resource declared in `cluster-policies` but no steward has published a `resource_owner.<role>` DNA attribute for it (create-coverage gap). Non-owner stewards' compliant-by-delegation abstain is **not safe** for this resource. |
-| `orphan-dead-owner` | Registry entry exists but the owner steward's last heartbeat exceeds 60 s (`DeadOwnerStaleThreshold`, matching the 3-missed-heartbeat offline timeout from epic #1664). Resource is orphaned. |
+| `orphan-dead-owner` | Registry entry exists but the owner steward is `lost`, or its last heartbeat is older than 60 s (`DeadOwnerStaleThreshold`, matching the 3-missed-heartbeat offline timeout from epic #1664). For a heartbeat taken from the durable record (another node received it, or this node before it restarted) the limit is 90 s, because a node writes heartbeats to the record at most every 30 s. Resource is orphaned. |
 | `split-brain` | Two or more cluster members report different `resource_owner.<role>` values for the same role. All distinct claims are listed in `all_owner_claims`. |
 
 Non-healthy statuses surface as `health.Alert` entries (critical for missing/split-brain, warning for dead-owner) and `health.ComponentHealth` entries in the response. Detection is on-demand (no background poll): the endpoint scans the current DNA snapshot and config store on each call.
@@ -414,7 +414,7 @@ The `role-policies` ConfigStore namespace stores **role configs**: named objects
 ```
 
 - `name` — unique within the tenant; alphanumerics, hyphens, underscores, and dots only.
-- `selector` — standard fleet selector expression parsed by `features/controller/fleet/selector.Parse`; stored verbatim. Validated at author time; an un-parseable selector, or one that carries a tenant path, is rejected with 400.
+- `selector` — standard fleet selector expression parsed by `features/controller/fleet/selector.Parse`; stored verbatim. Validated at author time; an un-parseable selector is rejected with 400.
 - `fragment` — a partial `StewardConfig`; no steward ID is required. Fields that are empty or zero-valued in the fragment are not merged (the field retains the value from the lower-priority layer).
 
 **ConfigKey:**
@@ -425,9 +425,7 @@ ConfigKey{TenantID: "<tenant>", Namespace: "role-policies", Name: "<roleName>"}
 
 **Authoring:** `POST /api/v1/roles` (requires `role:write`), `GET /api/v1/roles` / `GET /api/v1/roles/{name}` (requires `role:read`), `DELETE /api/v1/roles/{name}` (requires `role:write`). Cross-tenant authoring is rejected with 403. See `cfg role --help` for CLI usage.
 
-**Resolution:** `InheritanceResolver.ResolveConfiguration()` applies matching role fragments between cluster-policies and device-level config (Issue #2546). The `roleConfigAdapter` in `config_service_v2.go` lists all `role-policies` entries for the tenant, parses each selector via `features/controller/fleet/selector.Parse`, and returns the matching fragments sorted alphabetically by name. Multiple matching roles merge in that order; later names override earlier ones for the same resource. A role entry that is malformed, or whose stored selector does not parse, is skipped with a WARN. A role-provider error (the role configs, the steward's DNA or its tags cannot be read) fails the resolution: a failed read never yields a configuration without the role layer.
-
-A role applies to stewards of its own tenant only, so its selector takes no tenant path and `POST /api/v1/roles` refuses one. A stored role config whose selector carries a path applies only when the last path segment is the role's own tenant. With any other path it matches no steward: resolution skips it with a WARN and continues, and the read routes and `cfg role ls` / `cfg role show` report it as not applied, with the reason. The rule is `service.ParseRoleSelector`. A resource that leaves the resolved configuration this way is no longer enforced; what is already on the host is not removed.
+**Resolution:** `InheritanceResolver.ResolveConfiguration()` applies matching role fragments between cluster-policies and device-level config (Issue #2546). The `roleConfigAdapter` in `config_service_v2.go` lists all `role-policies` entries for the tenant, parses each selector via `features/controller/fleet/selector.Parse`, and returns the matching fragments sorted alphabetically by name. Multiple matching roles merge in that order; later names override earlier ones for the same resource. A role-provider error is non-fatal: resolution continues without role fragments and a WARN is emitted.
 
 ### Directory Authority, Domain Registry and Owner Immutability (Issue #5551)
 
@@ -766,6 +764,18 @@ The controller maintains awareness of all registered stewards and their state.
 The fleet registry is backed by a `StewardStore` (see `pkg/storage/interfaces/business/steward_store.go`). Registrations, heartbeats, and status transitions are persisted to durable storage so the fleet view survives controller restarts without waiting for all stewards to re-register.
 
 **Steward lifecycle states**: `registered` → `active` → `lost` / `deregistered`. A steward that raises a tamper alarm, or is admitted locked, is `tampered` until an operator restores, repairs or bans it (`revoked`); see [Tampered State](#tampered-state-epic-5621). Records are retained indefinitely for audit; a `lost` steward can re-register and will have its record updated in place, and one that connects or heartbeats again is `active`. A status set by an operator, and `tampered`, do not change on contact.
+
+<a id="fleet-status"></a>**Fleet Status**: a node holds a registry entry for each steward it has served or loaded at startup, and the durable record is shared by all nodes. The two can differ, because the heartbeat monitor writes `lost` to the record only. `service.FleetStatus` decides the one status that is shown, and every list, detail, count and selector reads it: `ListFleetStewards` (and with it the fleet query behind selectors, `GET /api/v1/fleet/health`, rollouts and config push), the steward list, the steward detail and the `connection_status` of a steward's compliance. A steward with no entry on the node has the record's status. For one with an entry:
+
+- A record that contact does not end (`tampered`, `revoked`, `archived`, `dormant`, `deregistered`, or another status an operator set) decides.
+- An entry that is `lost` shows the record's status: a peer node may have served the reconnect.
+- An entry that is `registered` with a record that is `active` shows `active`: the steward registered on this node and connected to a peer node.
+- An entry that is `registered` or `active` with a record that is `lost` is decided by two times. The *time of loss* is the record's `last_seen`, which a transition to `lost` sets. The *last contact* is when this node last received a registration, connect or heartbeat from the steward (`StewardInfo.LastContact`, this node's clock, never the send time in the heartbeat). With no contact since the time of loss, the steward is `lost`. With a later contact, another node wrote the `lost` late, and the steward keeps the entry's status for as long as that contact is no older than the 60-second offline threshold. After that it is `lost`: the contact may not have reached the record, and the monitor does not write a second `lost` for a steward that then goes silent. A record without a time of loss does not change the status.
+- Any other entry keeps its own status.
+
+**Heartbeat time**: the last heartbeat that is shown with the status (`last_seen`, the `healthy` and `degraded` counts, cluster owner liveness) is the one this node received, until the steward has been silent here for 60 seconds and the durable record holds a later heartbeat that this node did not write. Then it is the record's `last_heartbeat_at` (`StewardInfo.UseRecordedHeartbeat`), as it is for a steward with no entry on this node, and for one loaded at startup until it connects or heartbeats here. The two times are compared across controller clocks. The record's `last_seen` is not used, because a change of status sets it.
+
+**Skew window**: when a steward moves to this node, the node it left writes `lost` about one offline threshold later, after this node's latest contact, so the steward shows `lost` here, and on a node that only registered it, until this node next writes a heartbeat to the record, which makes the record `active`. A node writes at most one heartbeat per steward every 30 seconds, so the window is at most 30 seconds plus one heartbeat interval. The time of loss is the writing node's clock and the last contact is this node's clock, so clock skew between the nodes can lengthen or shorten the part of the window in which the steward shows `lost`; keep controller clocks synchronized.
 
 **Enrollment at claim, not at check-in (Issue #3403)**: A steward's durable `StewardRecord` is written at cert-issuance time (the "claim" step), not lazily at the first gRPC check-in. Both registration paths write the record at the same point:
 - **Direct approval** (`handleRegister` with `AlwaysApproveHook`): `handleRegister` itself calls `StewardStore.RegisterSteward` with `StewardStatusRegistered` inline, before returning the cert bundle (pre-existing write, Issue #2095, unchanged by this story).
@@ -2085,7 +2095,7 @@ steward:
 
 **Version tracking in DNA and heartbeats:**
 - `steward.version` is injected into every DNA delta before publish. The controller stores it as a DNA attribute and exposes it in the fleet list API (`GET /api/v1/stewards`).
-- Every heartbeat now carries a `Version` field, which `RecordHeartbeat` uses to keep the in-memory fleet registry current. `RecordHeartbeat` also persists last-seen and version to the shared steward store at a rate-limited interval (at most once per 30 seconds per steward, or immediately when the version changes), so every controller node reports the same values for every steward, not only the node holding the session. Connection state, active sessions and live metrics stay node-local.
+- Every heartbeat now carries a `Version` field, which `RecordHeartbeat` uses to keep the in-memory fleet registry current. `RecordHeartbeat` also persists last-seen and version to the shared steward store at a rate-limited interval (at most once per 30 seconds per steward, or immediately when the version changes), so every controller node reports the version and a last-seen for every steward, not only the node holding the session. The node holding the session shows the time in the last heartbeat; the others show the time of the last write (see [Fleet Status](#fleet-status)). Connection state, active sessions and live metrics stay node-local.
 
 **Fleet visibility:** the steward API list response includes `version` (from `steward.version` DNA attribute) alongside `id`, `status`, and `last_seen`. Operators can filter and audit version skew across the fleet without a separate inventory tool.
 

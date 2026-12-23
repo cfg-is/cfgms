@@ -3,7 +3,6 @@
 package api
 
 import (
-	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -32,27 +31,6 @@ type RoleConfig struct {
 	Fragment  stewardtypes.StewardConfig `json:"fragment"`
 	CreatedAt time.Time                  `json:"created_at,omitempty"`
 	CreatedBy string                     `json:"created_by,omitempty"`
-}
-
-// roleConfigView is a role config as the read routes return it. NotApplied is computed
-// on read and says why the role reaches no steward; it is absent when the role applies.
-type roleConfigView struct {
-	*RoleConfig
-	NotApplied string `json:"not_applied,omitempty"`
-}
-
-// roleOtherTenantReason is the fixed not_applied reason for a stored role config whose
-// selector names a tenant other than the role's own.
-const roleOtherTenantReason = "the selector names a tenant other than the role's tenant; " +
-	"create the role again with a selector without a tenant path"
-
-// newRoleConfigView returns the read view of rc, a role config stored in tenantID.
-func newRoleConfigView(rc *RoleConfig, tenantID string) roleConfigView {
-	view := roleConfigView{RoleConfig: rc}
-	if _, err := service.ParseRoleSelector(rc.Selector, tenantID); errors.Is(err, service.ErrRoleSelectorOtherTenant) {
-		view.NotApplied = roleOtherTenantReason
-	}
-	return view
 }
 
 // createRoleConfigRequest is the body for POST /api/v1/roles.
@@ -141,26 +119,6 @@ func (s *Server) refuseRoleFragment(w http.ResponseWriter, fragment *stewardtype
 	return false
 }
 
-// refuseRoleSelector writes the refusal and returns true when expr may not be a role
-// selector: it carries a tenant path, or it does not parse. The tenant path is judged
-// first and its refusal is one fixed message, so the answer says nothing about whether
-// the named tenant exists.
-func (s *Server) refuseRoleSelector(w http.ResponseWriter, expr string) bool {
-	_, tenantPath, err := selector.Parse(expr)
-	if tenantPath != "" {
-		s.writeErrorResponse(w, http.StatusBadRequest,
-			"a role config selector takes no tenant path: a role applies to stewards of its own tenant only", "INVALID_SELECTOR")
-		return true
-	}
-	if err != nil {
-		safeSelector := logging.SanitizeLogValue(strings.ReplaceAll(strings.ReplaceAll(expr, "\n", ""), "\r", ""))
-		s.logger.Info("Invalid role selector", "selector", safeSelector, "error", logging.SanitizeLogValue(err.Error()))
-		s.writeErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("invalid selector: %s", err.Error()), "INVALID_SELECTOR")
-		return true
-	}
-	return false
-}
-
 // handleCreateRoleConfig implements POST /api/v1/roles.
 func (s *Server) handleCreateRoleConfig(w http.ResponseWriter, r *http.Request) {
 	if s.roleConfigStore == nil {
@@ -188,7 +146,10 @@ func (s *Server) handleCreateRoleConfig(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	if s.refuseRoleSelector(w, req.Selector) {
+	safeSelector := logging.SanitizeLogValue(strings.ReplaceAll(strings.ReplaceAll(req.Selector, "\n", ""), "\r", ""))
+	if _, _, err := selector.Parse(req.Selector); err != nil {
+		s.logger.Info("Invalid role selector", "selector", safeSelector, "error", logging.SanitizeLogValue(err.Error()))
+		s.writeErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("invalid selector: %s", err.Error()), "INVALID_SELECTOR")
 		return
 	}
 
@@ -232,7 +193,12 @@ func (s *Server) handleCreateRoleConfig(w http.ResponseWriter, r *http.Request) 
 
 	// A create over an existing role is an update: stewards that matched the
 	// replaced selector also see their effective config change.
-	previousSelector := s.storedRoleSelector(r.Context(), entry.Key)
+	var previousSelector string
+	if old, getErr := s.roleConfigStore.GetConfig(r.Context(), entry.Key); getErr == nil {
+		if prev, decErr := unmarshalRoleConfig(old); decErr == nil {
+			previousSelector = prev.Selector
+		}
+	}
 
 	if err := s.roleConfigStore.StoreConfig(r.Context(), entry); err != nil {
 		s.logger.Error("Failed to store role config", "name", logging.SanitizeLogValue(req.Name), "error", logging.SanitizeLogValue(err.Error()))
@@ -290,7 +256,7 @@ func (s *Server) handleGetRoleConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.writeSuccessResponse(w, newRoleConfigView(rc, tenantID))
+	s.writeSuccessResponse(w, rc)
 }
 
 // handleListRoleConfigs implements GET /api/v1/roles.
@@ -320,7 +286,7 @@ func (s *Server) handleListRoleConfigs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	roles := make([]roleConfigView, 0, len(entries))
+	roles := make([]*RoleConfig, 0, len(entries))
 	var failures []roleListError
 	for _, entry := range entries {
 		rc, err := unmarshalRoleConfig(entry)
@@ -331,7 +297,7 @@ func (s *Server) handleListRoleConfigs(w http.ResponseWriter, r *http.Request) {
 			failures = append(failures, roleListError{Name: entry.Key.Name, Reason: roleMalformedReason})
 			continue
 		}
-		roles = append(roles, newRoleConfigView(rc, tenantID))
+		roles = append(roles, rc)
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -352,9 +318,9 @@ type roleListError struct {
 // roleListResponse is the GET /api/v1/roles body: APIResponse plus a sibling
 // errors array so unreadable roles are reported rather than silently omitted.
 type roleListResponse struct {
-	Data      []roleConfigView `json:"data"`
-	Errors    []roleListError  `json:"errors,omitempty"`
-	Timestamp time.Time        `json:"timestamp"`
+	Data      []*RoleConfig   `json:"data"`
+	Errors    []roleListError `json:"errors,omitempty"`
+	Timestamp time.Time       `json:"timestamp"`
 }
 
 // handleDeleteRoleConfig implements DELETE /api/v1/roles/{name}.
@@ -384,7 +350,12 @@ func (s *Server) handleDeleteRoleConfig(w http.ResponseWriter, r *http.Request) 
 		Namespace: "role-policies",
 		Name:      name,
 	}
-	deletedSelector := s.storedRoleSelector(r.Context(), roleKey)
+	var deletedSelector string
+	if old, getErr := s.roleConfigStore.GetConfig(r.Context(), roleKey); getErr == nil {
+		if prev, decErr := unmarshalRoleConfig(old); decErr == nil {
+			deletedSelector = prev.Selector
+		}
+	}
 
 	err := s.roleConfigStore.DeleteConfig(r.Context(), roleKey)
 	if err != nil {
@@ -400,20 +371,6 @@ func (s *Server) handleDeleteRoleConfig(w http.ResponseWriter, r *http.Request) 
 	s.logger.Info("Role config deleted", "name", logging.SanitizeLogValue(name), "tenant_id", logging.SanitizeLogValue(tenantID))
 	s.syncStewardsMatchingRoleSelectors(r.Context(), tenantID, principal.ID, deletedSelector)
 	s.writeSuccessResponse(w, map[string]string{"deleted": name})
-}
-
-// storedRoleSelector returns the selector of the role config stored under key, or ""
-// when there is none or it cannot be read.
-func (s *Server) storedRoleSelector(ctx context.Context, key *cfgconfig.ConfigKey) string {
-	entry, err := s.roleConfigStore.GetConfig(ctx, key)
-	if err != nil {
-		return ""
-	}
-	rc, err := unmarshalRoleConfig(entry)
-	if err != nil {
-		return ""
-	}
-	return rc.Selector
 }
 
 // unmarshalRoleConfig decodes a ConfigEntry into a RoleConfig.

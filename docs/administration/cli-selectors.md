@@ -150,11 +150,6 @@ A config push is first judged on the tenant of the configuration, which can give
 the challenge for that tenant. After that, a path that names a tenant outside its
 subtree gets `403`, whatever crossing the caller holds on the MSP the path names.
 
-Role config selectors (`cfg role create --selector`) take no tenant path. A role
-config applies to stewards of its own tenant only, so a selector that names a
-tenant, the role's own included, is refused with 400. A global admin names the
-role's tenant with `--tenant`.
-
 ---
 
 ## Per-shell quoting
