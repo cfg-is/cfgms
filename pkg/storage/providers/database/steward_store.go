@@ -156,7 +156,7 @@ func (s *DatabaseStewardStore) classifyRegisterError(ctx context.Context, stewar
 }
 
 // UpdateHeartbeat updates last_heartbeat_at and last_seen to now. An empty
-// version leaves the stored version unchanged.
+// version leaves the stored version unchanged. A lost record becomes active.
 func (s *DatabaseStewardStore) UpdateHeartbeat(ctx context.Context, stewardID, version string) error {
 	now := time.Now().UTC()
 
@@ -177,9 +177,10 @@ func (s *DatabaseStewardStore) UpdateHeartbeat(ctx context.Context, stewardID, v
 
 	res, err := tx.ExecContext(ctx, `
 		UPDATE steward_records SET last_heartbeat_at = $2, last_seen = $2,
-			version = CASE WHEN $3::text = '' THEN version ELSE $3::text END
+			version = CASE WHEN $3::text = '' THEN version ELSE $3::text END,
+			status = CASE WHEN status = $4::text THEN $5::text ELSE status END
 		WHERE id = $1`,
-		stewardID, now, version)
+		stewardID, now, version, string(business.StewardStatusLost), string(business.StewardStatusActive))
 	if err != nil {
 		return fmt.Errorf("database: failed to update heartbeat for %s: %w", stewardID, err)
 	}

@@ -123,8 +123,9 @@ type CommandStore interface {
 	// single database transaction: every record commits, or none do (Issue #3757,
 	// ADR-031 Decision 2). This is the seam a caller like handleConfigPush uses so
 	// that the durable delivery row(s) for a fan-out commit together as one fact
-	// rather than leaving a partial set of stewards silently un-queued. Each
-	// record follows the same defaulting rules as CreateCommandRecord.
+	// rather than leaving a partial set of stewards silently un-queued. The records
+	// may belong to different tenants (a write on a tenant's subtree). Each record
+	// follows the same defaulting rules as CreateCommandRecord.
 	CreateCommandRecords(ctx context.Context, records []*CommandRecord) error
 
 	// CreatePushAndCommandRecords atomically creates a PushRecord (the "config

@@ -562,11 +562,13 @@ ID (for example `acme-corp`), not by a slash-separated path. Every route answers
   only the declaration.
 - **When it arrives:** every write that changes the declaration is delivered the way a
   per-steward config update is: a `sync_config` delivery record and an immediate sync trigger.
-  A write on one steward goes to that steward before the response. A write on a tenant goes,
-  in the background after the response, to every registered steward in that tenant or any
-  tenant under it, except stewards that are lost, deregistered, quarantined or tampered. A
-  steward that is offline, or not reached before a controller shutdown, receives its config
-  when it connects. A failed delivery is logged and never undoes the stored declaration.
+  A write on one steward goes to that steward before the response. A write on a tenant
+  records a delivery for every registered steward in that tenant or any tenant under it,
+  except stewards that are deregistered, revoked, quarantined or tampered, and sends them in
+  the background. A steward that has no connection or is `lost`, or is not reached before
+  a controller shutdown, keeps its delivery pending and gets the config sync when it connects
+  again, without a restart. A failed delivery is logged and never undoes the stored
+  declaration.
 - **Repeating a write is a no-op:** declaring the version a level already declares (with the
   same downgrade setting), or halting a level with no declaration, stores, audits and
   delivers nothing, and still answers `200`.

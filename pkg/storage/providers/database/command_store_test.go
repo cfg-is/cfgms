@@ -306,3 +306,38 @@ func TestDatabaseCommandStore_DeliveryStatusRejected(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, business.DeliveryStatusRejected, got.DeliveryStatus)
 }
+
+// A batch for stewards of several tenants commits as one under the row-level security a
+// cluster runs with, which admits a row only under its own tenant. Only a non-superuser
+// role proves it: a superuser bypasses the policies.
+func TestDatabaseCommandStore_CreateCommandRecords_SeveralTenantsUnderRLS(t *testing.T) {
+	db := newTestCommandStore(t).db
+	const role = "cfgms_command_batch_probe"
+	ctx := context.Background()
+	store := &DatabaseCommandStore{db: provisionTableProbe(t, db, role, newProbePassword(t), tableCommandRecords, "command_transitions")}
+	_, err := db.ExecContext(ctx, "GRANT USAGE ON SEQUENCE command_transitions_id_seq TO "+role)
+	require.NoError(t, err)
+
+	batch := []*business.CommandRecord{
+		makeSampleCommand("tenants-1", "sw-a", "tenant-msp/client-a"),
+		makeSampleCommand("tenants-2", "sw-b", "tenant-msp/client-b"),
+		makeSampleCommand("tenants-3", "sw-m", "tenant-msp"),
+		makeSampleCommand("tenants-4", "sw-a", "tenant-msp/client-a"),
+	}
+	require.NoError(t, store.CreateCommandRecords(ctx, batch))
+	for _, want := range batch {
+		got, err := store.GetCommandRecord(ctx, want.ID)
+		require.NoError(t, err)
+		assert.Equal(t, want.TenantID, got.TenantID)
+		assert.Equal(t, business.DeliveryStatusPending, got.DeliveryStatus)
+	}
+
+	// All or nothing across tenants too.
+	err = store.CreateCommandRecords(ctx, []*business.CommandRecord{
+		makeSampleCommand("tenants-5", "sw-a", "tenant-msp/client-a"),
+		makeSampleCommand("tenants-3", "sw-m", "tenant-msp"), // duplicate
+	})
+	require.Error(t, err)
+	_, err = store.GetCommandRecord(ctx, "tenants-5")
+	assert.ErrorIs(t, err, business.ErrCommandNotFound)
+}
