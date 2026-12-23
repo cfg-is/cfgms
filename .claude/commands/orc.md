@@ -160,15 +160,7 @@ Never write outside the project. Two exceptions, both in the cfgms-memory checko
     `FLAKE_NOTE_REFUSED` with `file_*`) is a request that is not complete. Correct it and send it again in the same cycle.
     This exception is not for `flake_retry_used`, `change_repeated`,
     `escalated`, `no_failed_run`, `other_host_newer` or
-    `retry_flag_required`. A second exception: a call refused or deferred
-    for `resources` (`REVIEW_REFUSED:<PR>:resources`,
-    `DISPATCH_DEFERRED:epic-<N>:resources`,
-    `DISPATCH_DEFERRED:draft-<item>:resources`,
-    `VALIDATE_DEFERRED:resources`) goes under `Override candidates`. The
-    main session may send it again one time in Part 2, with the interim
-    override, when the host has room
-    ([Capacity, leases, hosts](#capacity-leases-hosts)). The cycle subagent
-    never runs the override.
+    `retry_flag_required`.
 15. **One cycle at a time.** Never start a second cycle subagent while one
     runs.
 
@@ -213,9 +205,7 @@ After the subagent returns:
    ([Failed runs](#failed-runs)).
 3. Handle each PR under `Red PRs` in the summary
    ([Red and green PRs](#red-and-green-prs)).
-4. Run the calls under `Override candidates` in the summary, after a room
-   check (the interim override, [Capacity, leases, hosts](#capacity-leases-hosts)).
-4a. Run the [protected-path judge](#protected-path-judge) for each issue
+4. Run the [protected-path judge](#protected-path-judge) for each issue
    under `Protected judge` in the summary.
 4b. On every cycle whose summary has `CVE sweep due`: run the
    [CVE sweep](#cve-sweep). Run it before steps 5 and 6, so that the
@@ -443,7 +433,7 @@ For a slice PR the preflight gives only the actions below.
 | `REVIEW_REFUSED:<PR>:head_already_reviewed (claude_dir: …)` | 3 | Class claude_dir: two clean reviews of this head and PR body are recorded. Start no third review. The preflight gives the enqueue. |
 | `REVIEW_REFUSED:<PR>:head_and_body_already_reviewed` (some add ` (…)`) | 3 | The newest review of this head FAILED, and the PR body has not changed since. A new review needs a new commit, or a body edit by the PR's author or owner when the FAIL was about the body only. orc never edits a PR body to get a review. Leave it; the owner or author acts on the FAIL. |
 | `REVIEW_REFUSED:<PR>:review_records_unknown` or `:review_records_unwritable` | 3 | Any slice or no-story review: the host's review record folder cannot be trusted or written. `Needs a person`, with the line. |
-| `REVIEW_REFUSED:<PR>:<reason>` (some add `: <hint>`) | 3 | Act on the hint, or leave it for the next cycle (`resources` = the host is full; also list the exact call under `Override candidates`, [Capacity, leases, hosts](#capacity-leases-hosts)). |
+| `REVIEW_REFUSED:<PR>:<reason>` (some add `: <hint>`) | 3 | Act on the hint, or leave it for the next cycle (`resources` = the host is full). |
 | `IMAGE_STALE:…` then a rebuild | — | `review-pr` rebuilds a stale agent image by itself. This can take longer than the Bash time limit. If the call ends at the limit: `Needs a person` (`/agent-setup rebuild`); do not call `review-pr` again in this cycle. |
 | `IMAGE_REBUILD_FAILED:<lock>` | 11 | `Needs a person`. |
 | `DISPATCH_DEFERRED:creds_missing:<status>` | 10 | `Needs a person`: `/agent-setup creds`. |
@@ -617,7 +607,7 @@ on. Read the recommendations after the PR actions above:
 |---|---|---|
 | `VALIDATE_DISPATCHED:…`, also with `(already_running)` | 0 | Nothing. The status arrives on the head. |
 | `VALIDATE_CACHED:…`, also with `(published_by_fsm)` | 0 | Nothing. |
-| `VALIDATE_DEFERRED:resources\|lease_held\|lease_error\|github_unreadable\|busy\|fetch_failed\|image_stale` | 0 | Nothing; the next cycle tries again. `image_stale` clears after the next agent launch rebuilds the image. For `resources`, also list the exact call under `Override candidates` ([Capacity, leases, hosts](#capacity-leases-hosts)). |
+| `VALIDATE_DEFERRED:resources\|lease_held\|lease_error\|github_unreadable\|busy\|fetch_failed\|image_stale` | 0 | Nothing; the next cycle tries again. `image_stale` clears after the next agent launch rebuilds the image. `resources`: the head keeps its age in the host's validator queue ([Capacity, leases, hosts](#capacity-leases-hosts)). |
 | `VALIDATE_REFUSED:head_moved` or `:draft` | 3 | Nothing. A new head brings a new recommendation. |
 | `VALIDATE_REFUSED:external_unreleased` | 3 | Nothing. A person must release that head first (rule 8). |
 | `VALIDATE_REFUSED:base_not_<base>`, `:pr_state_<S>` or `:bad_<…>` | 3 | `Needs a person`, with the line. |
@@ -692,16 +682,6 @@ whose body has `<!-- owner-flow -->`. Its `number` is null; use its
     An owner needs one place for itself and one for the test run of its
     slices, and the review reserve stays free
     (`CFGMS_AGENT_REVIEW_RESERVE`, default 1). The next cycle tries again.
-    List the first such entry only (at most one override start in a
-    cycle) under `Override candidates`, and only when all are true:
-    - the entry has no `status` field and no `failed_runs`, and no
-      `retry_history` (a failed run takes the [Failed runs](#failed-runs)
-      path, never the override);
-    - its `number` is not in `.epics_audit_due` (the exception above).
-
-    The call is `po-act.sh dispatch --epic <number> --item-id <item_id>`,
-    or `po-act.sh dispatch --draft <item_id>` for `kind: draft`
-    ([Capacity, leases, hosts](#capacity-leases-hosts)).
   - `owner_limit` — an optional brake: `CFGMS_OWNER_MAX_RUNS` is set, and
     the epics that owners hold now (unexpired epic leases of all hosts, and
     this host's epic runs that are not ended), plus the starts before this
@@ -779,7 +759,7 @@ stays `Ready`, and the next cycle tries again.
 |---|---|---|
 | `FSM_RUN:<run>` then `FSM_LAUNCHED:epic-<N>:<container>` then `DISPATCHED_EPIC:<N>` | 0 | The owner runs. |
 | `FSM_RUN:<run>` then `FSM_LAUNCH_PENDING:epic-<N>:<status>` then `DISPATCHED_EPIC:<N>` | 0 | The run prepares and has not started the owner in the wait time. It holds the lease and goes on by itself. |
-| `DISPATCH_DEFERRED:epic-<N>:resources (…)` | 0 | The host has too few free places. An owner needs one for itself, one for the test run of its slices, and the review reserve stays free (`CFGMS_AGENT_REVIEW_RESERVE`, default 1). The next cycle tries again. Also list the exact call under `Override candidates` ([Capacity, leases, hosts](#capacity-leases-hosts)). |
+| `DISPATCH_DEFERRED:epic-<N>:resources (…)` | 0 | The host has too few free places. An owner needs one for itself, one for the test run of its slices, and the review reserve stays free (`CFGMS_AGENT_REVIEW_RESERVE`, default 1). The next cycle tries again. |
 | `DISPATCH_DEFERRED:epic-<N>:claude_token_timeout` | 0 | The token read timed out. The next cycle tries again. |
 | `DISPATCH_DEFERRED:epic-<N>:<other>` (`lease_held`, `github_timeout`, `base_branch_fetch_failed`, `story_work_in_flight`, `label_write_failed`, `board_write_failed`, `capacity:<binding>`) | 0 | The next cycle tries again. |
 | `DISPATCH_DEFERRED:epic-<N>:creds` | 10 | No agent token. `Needs a person`: `/agent-setup creds`. |
@@ -813,7 +793,7 @@ stays `Ready`, and the next cycle tries again.
 |---|---|---|
 | `MATERIALIZED_AT_START:<item>:#<N>` then the lines of `dispatch --epic` for `<N>` | as `dispatch --epic` | The draft is now issue `#N`; read the rest as for `dispatch --epic`. |
 | `DRAFT_ALREADY_MATERIALIZED:<item>:#<N>` then the lines of `dispatch --epic` | as `dispatch --epic` | An earlier start converted the item; no second issue. |
-| `DISPATCH_DEFERRED:draft-<item>:resources (…)` | 0 | The host has too few free places. Nothing was converted. The next cycle tries again. Also list the exact call under `Override candidates` ([Capacity, leases, hosts](#capacity-leases-hosts)). |
+| `DISPATCH_DEFERRED:draft-<item>:resources (…)` | 0 | The host has too few free places. Nothing was converted. The next cycle tries again. |
 | `DISPATCH_SKIPPED:draft-<item>:…` (`lease_held`, `lease_error`, `run_in_flight`, `run_resumable`) | 0 | As for `dispatch --epic`. Nothing was converted. |
 | `DISPATCH_REFUSED:draft-<item>:dependency_open …`, `:dependency_unknown …`, `:dependency_cycle …` | 3 | The draft waits for a dependency. Nothing was converted. The next cycle tries again. |
 | `DISPATCH_REFUSED:draft-<item>:story_work_in_flight (…)` or `:draft_changed` | 3 | Nothing was converted. The next cycle tries again. |
@@ -938,7 +918,6 @@ Runs: <one line for each run that is not ended: run id, status, state>
 Runs resumed / abandoned: <run ids + result lines>
 Slice PRs: <PR: action taken + result line>
 Red PRs: <slice PR number, for each step 5 skip whose reason contains `: checks failed — the epic run's supervisor wakes the owner` or `checks still fail after a rerun — the epic run's supervisor wakes the owner`>
-Override candidates: <one line for each exact call refused or deferred for resources, from steps 5 and 6, at most one owner start>
 Epic audit due: <number run_id run_ended_at>
 CVE sweep due: <the cve_signal summary line, from step 1>
 Drain candidates: <the JSON of the drain read above, as printed; full cycle only>
@@ -1672,40 +1651,17 @@ The lines of `dispatch --epic … --retry …` are in the table of step 6.
   agent, and each owner needs a second place for the test run of its
   slices. `CFGMS_AGENT_REVIEW_RESERVE` slots (default 1) are kept free for
   reviews while an agent runs; an owner start always keeps them free. A
-  `…_DEFERRED:…:resources` line needs no action in the cycle subagent
-  except a line under `Override candidates`. The main session decides on
-  the override below.
-- **Interim capacity override.** Until cfgms-tooling #149 lands. The
-  founder approved it (2026-12-07). The cycle subagent never runs it: an
-  unattended subagent stops at an approval prompt. It lists each call that
-  was refused or deferred for `resources` in steps 5 and 6 under
-  `Override candidates`, as the exact call. That includes `dispatch --epic`,
-  `dispatch --draft`, `review-pr`, `validate-pr` and `validate-develop`, and
-  at most one owner start from a `hold` with reason `resources` (step 6).
-  The main session runs them in Part 2 step 4:
-  1. Check room again before each call. The host has room when both are
-     true (the thresholds that #149 proposes):
-     - `free -m`: `available` is at least 25% of `total` (the `Mem:` row);
-     - `uptime`: the 5-minute load average is below 65% of `nproc`.
-  2. With room, send that call again one time with this prefix (rule 14):
-     `CFGMS_AGENT_CAPACITY_GATE=off CFGMS_AGENT_REVIEW_RESERVE=0 CFGMS_AGENT_MEM_BURST_MB=1024`.
-     For example:
-     `CFGMS_AGENT_CAPACITY_GATE=off CFGMS_AGENT_REVIEW_RESERVE=0 CFGMS_AGENT_MEM_BURST_MB=1024 ./.claude/tooling/scripts/agent-dispatch.sh validate-pr <pr> --head <head>`.
-     Without room, run nothing.
-  3. At most one owner start (`dispatch --epic` or `dispatch --draft`) with
-     the override in a cycle. Only for an entry with no `status` field, no
-     `failed_runs` and no retry history, and not in `.epics_audit_due`; a
-     failed run takes the [Failed runs](#failed-runs) path.
-  4. After the calls, run `./.claude/tooling/scripts/po-act.sh cycle-end`
-     one time: a `po-act.sh` call within 30 minutes after a cycle ends
-     reopens that cycle's cost record.
-
-  It covers the validator runs (`validate_head`, `validate_develop`):
-  while the validator gate is live, a validator deferred for resources
-  blocks every enqueue. The prefixed command may ask a person for
-  approval. The FSM capacity probe may still defer the run (an item of
-  #149). `VALIDATE_DEFERRED:resources` for the same head in two cycles in
-  sequence while the host has room: `Needs a person`.
+  `…_DEFERRED:…:resources` line needs no action: the next cycle tries
+  again. Do not start anything with `CFGMS_AGENT_CAPACITY_GATE=off`.
+- **The CPU ceiling of this host** is one number in
+  `~/.config/cfgms/cpu-load-ceiling`: the 5-minute load under which a start
+  is admitted. With no file it is 65% of the cores. The gate reads the file
+  at each check. Do not set `CFGMS_AGENT_CPU_CEIL` in place of the file.
+- **Validators start in the order of their wait,** over all epic runs and
+  pull requests. `resources (CAPACITY_FULL:queue:…)` means that another one
+  waits longer; it needs no action. A deferred `validate-pr` keeps its age
+  for a day for the same head, but it starts only when it is sent again. It
+  holds a free place for 2 minutes after it was sent.
 - **Leases** are git refs under `refs/cfgms-lease/<key>`. `po-act.sh` and
   `review-pr` take them and the run releases them: `epic-<N>` for an owner
   run, `pr-<N>` for a review. Do not take or release these by hand.
