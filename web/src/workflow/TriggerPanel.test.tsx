@@ -1933,6 +1933,28 @@ describe('TriggerPanel — last fire across tenants', () => {
     )
   })
 
+  it('says why a run did not start, with the controller\'s detail and the refused execution', async () => {
+    const detail = 'step "tell" (type "notify") needs permission "workflow:notify"'
+    routeFetch(() => [
+      makeTrigger({
+        last_fire: {
+          at: '2026-12-06T09:00:00Z',
+          outcome: 'failed',
+          reason: 'step_not_permitted',
+          runs: [
+            { tenant: 'client-1', execution_id: 'exec-9', error_reason: 'step_not_permitted', error_detail: detail },
+          ],
+        },
+      }),
+    ])
+    renderTriggerPanel()
+    await screen.findAllByTestId('trigger-row')
+    const run = screen.getByTestId('trigger-last-fire-run')
+    expect(run).toHaveTextContent(
+      `client-1: ${triggerReasonSentence('step_not_permitted')} ${detail} (execution exec-9)`,
+    )
+  })
+
   it('opens the shared fan-out panel for the fire\'s fanout_id', async () => {
     const sent = routeFetch(() => [fanned()], (method, url) =>
       method === 'GET' && url === '/api/v1/workflows/fanouts/fo-7'

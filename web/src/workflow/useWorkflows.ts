@@ -253,6 +253,16 @@ export interface TriggerItem {
   pinned_publication?: PublicationState
 }
 
+/** One tenant of a fire: its execution, or why it did not start. */
+export interface TriggerFireRun {
+  tenant: string
+  /** The started run, or the refused one the controller recorded. */
+  execution_id?: string
+  error_reason?: string
+  /** The controller's sentence for a refused step or refused inputs. */
+  error_detail?: string
+}
+
 export interface TriggerLastFire {
   at: string
   outcome: string
@@ -263,8 +273,8 @@ export interface TriggerLastFire {
   /** Set when the fire started a run across tenants (GET /api/v1/workflows/fanouts/{id}). */
   fanout_id?: string
   since?: string
-  /** One entry per tenant of the fire: its execution, or why it was not started. */
-  runs?: { tenant: string; execution_id?: string; error_reason?: string }[]
+  /** One entry per tenant of the fire. */
+  runs?: TriggerFireRun[]
   /** Why the pinned version did not verify and what to publish first, on a refused fire. */
   publication?: PublicationState
 }
@@ -523,9 +533,10 @@ function parseLastFire(value: unknown): TriggerLastFire | null {
     fire.runs = r.runs.flatMap((x) => {
       const e = obj(x)
       if (e === null || str(e.tenant) === '') return []
-      const run: { tenant: string; execution_id?: string; error_reason?: string } = { tenant: str(e.tenant) }
+      const run: TriggerFireRun = { tenant: str(e.tenant) }
       if (str(e.execution_id) !== '') run.execution_id = str(e.execution_id)
       if (str(e.error_reason) !== '') run.error_reason = str(e.error_reason)
+      if (str(e.error_detail) !== '') run.error_detail = str(e.error_detail)
       return [run]
     })
   }
