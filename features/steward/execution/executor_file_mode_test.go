@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 
@@ -203,36 +202,96 @@ func TestExecutor_FileMode_RecursiveDirectoryWithDeclaredModeConverges(t *testin
 	}
 }
 
-// Without a declared mode, or with a zero one, a recursive directory is applied on
-// every pass, which resets it to the default mode.
-func TestExecutor_FileMode_RecursiveDirectoryWithoutModeIsAppliedEveryPass(t *testing.T) {
-	for _, line := range []string{
-		"recursive: true", "recursive: true\n  permissions: 0", "recursive: true\n  mode: \"0000\"",
-	} {
-		t.Run(line, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "target")
-			require.NoError(t, os.Mkdir(path, 0700))
-			result := newDriftExecutor(t, stewardconfig.DriftModeApply, nil).
-				ExecuteResource(context.Background(), modeResource(t, "directory", path, line))
-			assert.True(t, result.DriftDetected)
-			assert.True(t, result.ChangesApplied)
+// noModeLines are the ways to declare that no mode is enforced.
+var noModeLines = map[string]string{
+	"no mode":       "",
+	"permissions 0": "permissions: 0",
+	"mode 0000":     `mode: "0000"`,
+}
+
+func TestExecutor_FileMode_ExistingDirectoryWithoutModeIsLeftAlone(t *testing.T) {
+	for _, driftMode := range []stewardconfig.DriftMode{stewardconfig.DriftModeApply, stewardconfig.DriftModeMonitor} {
+		for _, recursive := range []string{"recursive: true", "recursive: false", ""} {
+			for name, modeLine := range noModeLines {
+				t.Run(fmt.Sprintf("%s %s %s", driftMode, recursive, name), func(t *testing.T) {
+					path := filepath.Join(t.TempDir(), "target")
+					require.NoError(t, os.Mkdir(path, 0700))
+					resource := modeResource(t, "directory", path, recursive+"\n  "+modeLine)
+					executor := newDriftExecutor(t, driftMode, nil)
+
+					for range 2 {
+						result := executor.ExecuteResource(context.Background(), resource)
+						require.Equal(t, execution.StatusNoChange, result.Status, result.Error)
+						assert.False(t, result.DriftDetected)
+						assert.False(t, result.ChangesApplied)
+						requirePerm(t, path, 0700)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestExecutor_FileMode_NewRecursiveDirectoryWithoutModeConverges(t *testing.T) {
+	for name, modeLine := range noModeLines {
+		t.Run(name, func(t *testing.T) {
+			base := t.TempDir()
+			path := filepath.Join(base, "parent", "target")
+			resource := modeResource(t, "directory", path, "recursive: true\n  "+modeLine)
+			resource.Config["allowed_base_path"] = base
+			executor := newDriftExecutor(t, stewardconfig.DriftModeApply, nil)
+
+			first := executor.ExecuteResource(context.Background(), resource)
+			require.Equal(t, execution.StatusSuccess, first.Status, first.Error)
+			requirePerm(t, path, 0755)
+
+			second := executor.ExecuteResource(context.Background(), resource)
+			require.Equal(t, execution.StatusNoChange, second.Status, second.Error)
+			assert.False(t, second.DriftDetected)
 			requirePerm(t, path, 0755)
 		})
 	}
 }
 
-func TestConfigState_RecursiveIsComparedUnlessAModeIsEnforced(t *testing.T) {
-	for _, tt := range []struct {
-		data     map[string]interface{}
-		compared bool
-	}{
-		{map[string]interface{}{"recursive": true}, true},
-		{map[string]interface{}{"recursive": true, "permissions": 0}, true},
-		{map[string]interface{}{"recursive": true, "mode": "0000"}, true},
-		{map[string]interface{}{"recursive": true, "permissions": 0750}, false},
-		{map[string]interface{}{"recursive": true, "mode": "0750"}, false},
+func TestExecutor_FileMode_FileWithZeroModeConverges(t *testing.T) {
+	for _, modeLine := range []string{"permissions: 0", `mode: "0000"`} {
+		for _, existing := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s existing=%t", modeLine, existing), func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "target")
+				if existing {
+					require.NoError(t, os.WriteFile(path, []byte("old\n"), 0600))
+				}
+				resource := modeResource(t, "file", path, modeLine)
+				executor := newDriftExecutor(t, stewardconfig.DriftModeApply, nil)
+
+				first := executor.ExecuteResource(context.Background(), resource)
+				require.Equal(t, execution.StatusSuccess, first.Status, first.Error)
+				content, err := os.ReadFile(path)
+				require.NoError(t, err)
+				assert.Equal(t, fileModeContent, string(content))
+				if existing {
+					requirePerm(t, path, 0600)
+				}
+
+				second := executor.ExecuteResource(context.Background(), resource)
+				require.Equal(t, execution.StatusNoChange, second.Status, second.Error)
+				assert.False(t, second.DriftDetected)
+			})
+		}
+	}
+}
+
+func TestConfigState_RecursiveIsNeverCompared(t *testing.T) {
+	for _, data := range []map[string]interface{}{
+		{"recursive": true},
+		{"recursive": false},
+		{"recursive": true, "permissions": 0},
+		{"recursive": true, "mode": "0000"},
+		{"recursive": true, "permissions": 0750},
+		{"recursive": true, "mode": "0750"},
 	} {
-		fields := execution.NewConfigState(tt.data).GetManagedFields()
-		assert.Equal(t, tt.compared, slices.Contains(fields, "recursive"), "%v", tt.data)
+		fields := execution.NewConfigState(data).GetManagedFields()
+		assert.NotContains(t, fields, "recursive", "%v", data)
+		assert.Len(t, fields, len(data)-1, "every other field stays compared: %v", data)
 	}
 }
