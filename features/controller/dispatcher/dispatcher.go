@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -161,6 +162,16 @@ type RunCompletionSink interface {
 	// version cannot run a library script while locked: the job ends with result
 	// code "locked_run_unsupported" and nothing was sent.
 	RecordJobLockedRunUnsupported(ctx context.Context, runID, jobID, executionID string) error
+	// RecordJobLockedRunRefused records that a library script for a locked
+	// target was not sent because it cannot reach a locked steward: code is
+	// "locked_run_unsigned" (no person's signature over that run for that
+	// steward) or "locked_run_dna_parameter" (a DNA-bound parameter).
+	RecordJobLockedRunRefused(ctx context.Context, runID, jobID, executionID, code string) error
+	// RecordJobLockedRunSignatureExpired records that a library script for a
+	// locked target was not sent because the person's signature over that run
+	// expired before it could be sent: the job ends "locked_run_unsigned" with
+	// the text that the signature expired and the run must be started again.
+	RecordJobLockedRunSignatureExpired(ctx context.Context, runID, jobID, executionID string) error
 	// RecordJobNotDelivered records that a pinned library script was never sent
 	// because it can never be prepared: the job ends failed with result code
 	// "not_delivered" and reason as its stderr. It is for a first attempt only; a
@@ -953,9 +964,67 @@ var errNoCapabilitySource = errors.New("steward capability source is not wired")
 // a settled connection (declared, or floor once its grace period ended). When the
 // capabilities cannot be read, including a connection still pending when the
 // source's settle wait ends, nothing is sent, the device slot is freed and the
-// entry is left dispatched for background maintenance to re-queue. An inline
-// command is always admitted.
+// entry is left dispatched for background maintenance to re-queue. A steward that
+// can run one is sent it only with a person's signature over that run
+// (admitPersonRunSignature). An inline command is always admitted.
 func (d *Dispatcher) admitLockedLibraryRun(ctx context.Context, deviceID string, exec *script.QueuedExecution) bool {
+	if !d.lockedLibraryRunSupported(ctx, deviceID, exec) {
+		return false
+	}
+	return exec.ScriptRef == "" || d.admitPersonRunSignature(ctx, deviceID, exec)
+}
+
+// Controller job codes and texts of a library script not sent to a locked
+// steward (run.ResultCodeLockedRunUnsigned, run.ResultCodeLockedRunDNAParameter).
+const (
+	lockedRunUnsignedCode     = "locked_run_unsigned"
+	lockedRunDNAParameterCode = "locked_run_dna_parameter"
+	lockedRunUnsignedText     = "a locked steward runs a library script only when the person who runs it signs that run"
+	lockedRunDNAParameterText = "a DNA-bound parameter cannot be signed for a locked steward"
+	// lockedRunExpiredText is run.LockedRunSignatureExpiredDetail.
+	lockedRunExpiredText = "the person's signature for this run expired before it reached the locked steward; start the run again"
+)
+
+// lockedRunRecord records how a library script that cannot reach its locked
+// steward ended, for a first attempt.
+type lockedRunRecord func(sink RunCompletionSink, ctx context.Context, runID, jobID, executionID string) error
+
+// lockedRunRefused records code through RecordJobLockedRunRefused.
+func lockedRunRefused(code string) lockedRunRecord {
+	return func(sink RunCompletionSink, ctx context.Context, runID, jobID, executionID string) error {
+		return sink.RecordJobLockedRunRefused(ctx, runID, jobID, executionID, code)
+	}
+}
+
+// admitPersonRunSignature decides whether a library script for a locked steward
+// that can run one carries what that steward needs to run it (Epic #6900): a
+// person's signature over that run (script.MetaPersonRunSignature) whose signed
+// targets name this steward, with the steward's roster manifest for a WebAuthn
+// proof, over a script version that declares no DNA-bound parameter, and not yet
+// expired. Otherwise nothing is sent and the job ends with the controller's code:
+// "locked_run_dna_parameter" for a DNA-bound parameter, "locked_run_unsigned" for
+// everything else, with a text that says so when the signature expired (the steward
+// would refuse it; the person starts the run again).
+func (d *Dispatcher) admitPersonRunSignature(ctx context.Context, deviceID string, exec *script.QueuedExecution) bool {
+	sig, ok := exec.PersonRunSignature()
+	switch {
+	case ok && sig.DNABound:
+		d.endLockedRun(ctx, deviceID, exec, lockedRunDNAParameterCode, lockedRunDNAParameterText, lockedRunRefused(lockedRunDNAParameterCode))
+		return false
+	case !ok || !slices.Contains(sig.Targets, deviceID) || (sig.IsWebAuthn() && sig.WebAuthnManifest == ""):
+		d.endLockedRun(ctx, deviceID, exec, lockedRunUnsignedCode, lockedRunUnsignedText, lockedRunRefused(lockedRunUnsignedCode))
+		return false
+	case !time.Now().Before(sig.ExpiresAt):
+		d.endLockedRun(ctx, deviceID, exec, lockedRunUnsignedCode, lockedRunExpiredText, RunCompletionSink.RecordJobLockedRunSignatureExpired)
+		return false
+	}
+	return true
+}
+
+// lockedLibraryRunSupported reports whether the locked steward can run exec while
+// locked: always for an inline command; for a library script only when its
+// settled connection declares FeatureLockedLibraryRun.
+func (d *Dispatcher) lockedLibraryRunSupported(ctx context.Context, deviceID string, exec *script.QueuedExecution) bool {
 	if exec.ScriptRef == "" {
 		return true
 	}
@@ -981,8 +1050,11 @@ func (d *Dispatcher) admitLockedLibraryRun(ctx context.Context, deviceID string,
 // run whose locked steward cannot run a library script while locked: the first
 // attempt ran on the device, so the text must not say that nothing was sent. It
 // is worded as script.RetryNotDeliveredText.
-const retryLockedRunUnsupportedText = "retry not sent: an earlier attempt ran on the device and failed; " +
+const retryLockedRunUnsupportedText = retryLockedRunPrefix +
 	"this steward's version cannot run a library script while it is locked down; update the steward"
+
+// retryLockedRunPrefix starts the job text of a retry not sent to a locked steward.
+const retryLockedRunPrefix = "retry not sent: an earlier attempt ran on the device and failed; "
 
 // endLockedRunUnsupported ends a library script the locked steward's version
 // cannot run while locked. A first attempt records result code
@@ -1000,6 +1072,25 @@ func (d *Dispatcher) endLockedRunUnsupported(ctx context.Context, deviceID strin
 		}
 	}
 	d.endRefused(ctx, deviceID, exec, "locked_run_unsupported", record)
+}
+
+// endLockedRun ends a library script that cannot reach its locked steward, with
+// code ("locked_run_unsigned" or "locked_run_dna_parameter") and text, its
+// controller text; a first attempt is recorded by first. As
+// endLockedRunUnsupported does, the retry of an idempotent run records a plain
+// failure whose text says an earlier attempt ran.
+func (d *Dispatcher) endLockedRun(ctx context.Context, deviceID string, exec *script.QueuedExecution, code, text string, first lockedRunRecord) {
+	d.logger.Warn("Execution refused: a library script for a locked steward cannot be sent",
+		"device_id", logging.SanitizeLogValue(deviceID),
+		"execution_id", logging.SanitizeLogValue(exec.ExecutionID),
+		"result_code", code)
+	record := first
+	if metaInt(exec.Metadata["retry_count"]) > 0 {
+		record = func(sink RunCompletionSink, ctx context.Context, runID, jobID, executionID string) error {
+			return sink.RecordJobResult(ctx, runID, jobID, executionID, true, "", retryLockedRunPrefix+text, 1)
+		}
+	}
+	d.endRefused(ctx, deviceID, exec, code, record)
 }
 
 // skipScriptStatusUnavailable frees the device slot of an execute_script that was
@@ -1260,7 +1351,7 @@ func (d *Dispatcher) dispatchForDevice(ctx context.Context, deviceID string) {
 		return
 	}
 
-	if err := d.sendCommand(ctx, deviceID, exec, withholdAPIScope(prepared, locked)); err != nil {
+	if err := d.sendScriptCommand(ctx, deviceID, exec, withholdAPIScope(prepared, locked), locked); err != nil {
 		d.abortScriptSend(ctx, deviceID, exec, err)
 		return
 	}
@@ -1392,7 +1483,7 @@ func BuildScriptCommandParams(exec *script.QueuedExecution, prepared *script.Pre
 	}
 
 	// One timeout per execution: the steward bounds the run by it and the relay
-	// grant lives exactly as long (sendCommand uses the same value).
+	// grant lives exactly as long (sendScriptCommand uses the same value).
 	params["timeout_seconds"] = int64(script.EffectiveScriptTimeout(exec.Timeout).Seconds())
 
 	if len(prepared.Environment) > 0 {
@@ -1405,6 +1496,73 @@ func BuildScriptCommandParams(exec *script.QueuedExecution, prepared *script.Pre
 		params["required_api_scope"] = scope
 	}
 	return params
+}
+
+// scriptCommandParams builds the execute_script params of exec after the content
+// size cap: BuildLockedLibraryRunParams for a library script to a locked target,
+// BuildScriptCommandParams for every other command. An inline command must carry
+// its operator credential (checkAdhocCredential).
+func (d *Dispatcher) scriptCommandParams(exec *script.QueuedExecution, prepared *script.PreparedExecution, locked bool) (map[string]interface{}, error) {
+	// Enforce decoded script content size cap before base64 encoding.
+	if content := prepared.ScriptContent; len(content) > maxScriptContentBytes {
+		return nil, fmt.Errorf("script exceeds maximum inline size of 1 MB (execution_id=%s, size=%d bytes)",
+			exec.ExecutionID, len(content))
+	}
+	params := BuildScriptCommandParams(exec, prepared)
+	if locked && exec.ScriptRef != "" {
+		var err error
+		if params, err = BuildLockedLibraryRunParams(exec, prepared); err != nil {
+			return nil, err
+		}
+	}
+	if err := d.checkAdhocCredential(exec, params); err != nil {
+		return nil, err
+	}
+	return params, nil
+}
+
+// errNoPersonRunSignature reports a library script for a locked target whose
+// entry records no readable person's run signature.
+var errNoPersonRunSignature = errors.New("library script for a locked steward carries no person's run signature")
+
+// BuildLockedLibraryRunParams builds the execute_script params of a library script
+// for a locked steward (Epic #6900): BuildScriptCommandParams, then the person's
+// run signature the entry records (script.MetaPersonRunSignature), forwarded
+// intact. The parameters are exactly the signed values (never a DNA or
+// controller-resolved value); targets, nonce, expires_at and execution_context are
+// the signed envelope coordinates; the proof goes under run_signature_* (X.509) or
+// webauthn_* with the steward's roster manifest, never under the publisher
+// signature params. An entry without a readable signature is an error: nothing is
+// sent.
+func BuildLockedLibraryRunParams(exec *script.QueuedExecution, prepared *script.PreparedExecution) (map[string]interface{}, error) {
+	sig, ok := exec.PersonRunSignature()
+	if !ok {
+		return nil, errNoPersonRunSignature
+	}
+	params := BuildScriptCommandParams(exec, prepared)
+	delete(params, "parameters")
+	if signed := copyDeclaredParameters(sig.Parameters); signed != nil {
+		params["parameters"] = signed
+	}
+	delete(params, "execution_context")
+	if sig.ExecutionContext != "" {
+		params["execution_context"] = sig.ExecutionContext
+	}
+	params["targets"] = append([]string(nil), sig.Targets...)
+	params["nonce"] = sig.Nonce
+	params["expires_at"] = sig.ExpiresAt.UTC().Format(time.RFC3339)
+	if sig.IsWebAuthn() {
+		params["webauthn_authenticator_data"] = sig.WebAuthnAuthenticatorData
+		params["webauthn_client_data_json"] = sig.WebAuthnClientDataJSON
+		params["webauthn_signature"] = sig.WebAuthnSignature
+		params["webauthn_credential_id"] = sig.WebAuthnCredentialID
+		params["webauthn_manifest"] = sig.WebAuthnManifest
+		return params, nil
+	}
+	params["run_signature_algorithm"] = sig.Algorithm
+	params["run_signature_value"] = sig.Value
+	params["run_signature_public_key"] = sig.PublicKey
+	return params, nil
 }
 
 // runAPIScope is the API scope of exec's relay grant at this dispatch: for a
@@ -1432,18 +1590,12 @@ func withholdAPIScope(prepared *script.PreparedExecution, locked bool) *script.P
 	return &withheld
 }
 
-// sendCommand builds and transmits a CommandExecuteScript via the control plane.
-func (d *Dispatcher) sendCommand(ctx context.Context, deviceID string, exec *script.QueuedExecution, prepared *script.PreparedExecution) error {
-	content := prepared.ScriptContent
-
-	// Enforce decoded script content size cap before base64 encoding.
-	if len(content) > maxScriptContentBytes {
-		return fmt.Errorf("script exceeds maximum inline size of 1 MB (execution_id=%s, size=%d bytes)",
-			exec.ExecutionID, len(content))
-	}
-
-	params := BuildScriptCommandParams(exec, prepared)
-	if err := d.checkAdhocCredential(exec, params); err != nil {
+// sendScriptCommand builds and transmits a CommandExecuteScript via the control
+// plane. A library script for a locked target carries the person's run proof
+// (BuildLockedLibraryRunParams); every other command is BuildScriptCommandParams.
+func (d *Dispatcher) sendScriptCommand(ctx context.Context, deviceID string, exec *script.QueuedExecution, prepared *script.PreparedExecution, locked bool) error {
+	params, err := d.scriptCommandParams(exec, prepared, locked)
+	if err != nil {
 		return err
 	}
 
@@ -2294,7 +2446,7 @@ func (d *Dispatcher) failStewardAction(ctx context.Context, deviceID string, exe
 }
 
 // sendStewardAction builds and transmits a CommandStewardAction. It is the
-// sibling of sendCommand for actions: the params are the action itself plus the
+// sibling of sendScriptCommand for actions: the params are the action itself plus the
 // operator envelope exactly as stored on the entry, the outer command is signed
 // by the same signer and fencing term as every controller command, and there is
 // no script, relay grant or signed-ad-hoc rule.

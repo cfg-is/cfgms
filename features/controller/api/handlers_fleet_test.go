@@ -1163,3 +1163,22 @@ func TestHandleFleetHealth_HiddenCountNonSuppressible(t *testing.T) {
 	require.NoError(t, json.Unmarshal(raw, &h))
 	assert.Equal(t, 1, h.Hidden, "hidden count must be in health response even without include_hidden")
 }
+
+// TestHandleResolveSelector_ShowsRetiredStewards: the read still returns the
+// deregistered and revoked stewards that action routes leave out.
+func TestHandleResolveSelector_ShowsRetiredStewards(t *testing.T) {
+	server := setupTestServer(t)
+	active, lost, deregistered, revoked := seedOneStewardPerReach(t, server, "msp-a")
+
+	rec := postResolveSelectorWithTenant(server, `{"selector":"all"}`, "msp-a")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var resp struct {
+		Data []StewardInfo `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	ids := make([]string, 0, len(resp.Data))
+	for _, st := range resp.Data {
+		ids = append(ids, st.ID)
+	}
+	assert.ElementsMatch(t, []string{active, lost, deregistered, revoked}, ids)
+}

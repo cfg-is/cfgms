@@ -125,7 +125,7 @@ func TestDispatcher_FailedStampDoesNotSend(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, f.store.Close())
 
-	err = f.d.sendCommand(context.Background(), "steward-nostamp", executions[0], prepared)
+	err = f.d.sendScriptCommand(context.Background(), "steward-nostamp", executions[0], prepared, false)
 
 	require.ErrorContains(t, err, "mark script job sent", "run %s", runID)
 	assert.Zero(t, f.cp.sentCount())
