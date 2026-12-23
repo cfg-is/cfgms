@@ -178,7 +178,7 @@ Submits the proof and a CSR over a fresh keypair generated on the steward.
 **Request Body:** `{"nonce": "...", "issued_at": <server_ts>, "signature": "<base64url>", "csr_pem": "-----BEGIN CERTIFICATE REQUEST-----..."}`
 
 **Response:**
-- `200` — issued now (tenant policy `auto_accept`): `client_cert`, `ca_cert`, `issuer_chain`, `signing_cert`/`server_cert`, `steward_id`, `tenant_id`, `transport_address`. No private key is ever returned.
+- `200` — issued now (tenant policy `auto_accept`): `client_cert`, `ca_cert`, `issuer_chain`, `signing_cert` (the current signing certificate followed by its own issuer chain), `server_cert` (the same certificate alone), `steward_id`, `tenant_id`, `transport_address`. No private key is ever returned.
 - `202` — queued for approval: `{"status": "queued", "pending_id": "..."}`. A new request from the same device supersedes its open one.
 - `401` bad or expired proof, `403` revoked or refused by policy, `404` unknown device.
 
