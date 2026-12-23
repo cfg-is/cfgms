@@ -32,7 +32,6 @@
 package execution
 
 import (
-	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -159,16 +158,8 @@ func (g *genericConfigState) GetManagedFields() []string {
 	// told how to talk to its backend (the hyperv module needs `transport`
 	// and `tenant_id`; future modules may add their own) plumbs them in
 	// through resource.config and consumes them at Configure-time only.
-	//
-	// "recursive" tells the file module's Set how to create missing parents and is
-	// never reported by its Get. It is excluded only when the resource declares a
-	// non-zero mode. Without one it stays in the comparison, so that Set still runs
-	// on every pass and resets the directory to the default mode.
-	permissions, _ := g.data["permissions"].(int)
-	mode, _ := g.data["mode"].(string)
-
 	excludedFields := map[string]bool{
-		"recursive":                permissions != 0 || strings.Trim(mode, "0") != "",
+		"recursive":                true, // tells the file module's Set to create missing parents; never reported by its Get
 		"path":                     true, // resourceID, not state
 		"name":                     true, // resource identifier
 		"transport":                true, // module operational: which client to use

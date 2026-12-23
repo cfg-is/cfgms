@@ -24,7 +24,7 @@ var _ modules.DesiredStateNormalizer = (*fileModule)(nil)
 // NormalizeDesired implements modules.DesiredStateNormalizer. It returns a copy of
 // config in which a declared "mode" is the string Get emits and a declared
 // "permissions" is an int, or an error when the module cannot use a declared value.
-// A zero value enforces no mode, so a zero "mode" stays as declared.
+// A zero value enforces no mode, so the copy leaves it out, as if it were not declared.
 // For state "absent" the copy leaves out the fields that describe a present resource.
 func (m *fileModule) NormalizeDesired(config map[string]interface{}) (map[string]interface{}, error) {
 	mode, err := declaredMode(config)
@@ -32,10 +32,14 @@ func (m *fileModule) NormalizeDesired(config map[string]interface{}) (map[string
 		return nil, err
 	}
 	normalized := maps.Clone(config)
-	if _, ok := config["permissions"]; ok {
+	if mode == 0 {
+		delete(normalized, "permissions")
+		delete(normalized, "mode")
+	}
+	if _, ok := normalized["permissions"]; ok {
 		normalized["permissions"] = mode
 	}
-	if mode != 0 && config["mode"] != nil {
+	if _, ok := normalized["mode"]; ok {
 		normalized["mode"] = modeString(mode)
 	}
 	if normalized["state"] == "absent" {
