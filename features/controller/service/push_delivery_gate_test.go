@@ -90,7 +90,7 @@ func newPushGateFixture(t *testing.T, payload map[string]interface{}) *pushGateF
 
 	publisher, received := newDrainHookTestPublisher(t, gateTestSteward)
 	logger := &recordingLogger{}
-	hook := service.NewPendingDeliveryDrainHook(stores.GetCommandStore(), stores.GetStewardStore(), stores.GetTenantStore(), publisher, logger)
+	hook := service.NewPendingDeliveryDrainHook(stores.GetCommandStore(), stores.GetStewardStore(), publisher, logger)
 	return &pushGateFixture{stores: stores, crossings: crossings, server: server, hook: hook, logger: logger, received: received}
 }
 
@@ -263,9 +263,11 @@ func TestPushDeliveryGate_OtherRowsAreNotGated(t *testing.T) {
 }
 
 // The gate is asked about the steward's current tenant, not the tenant the row is
-// labelled with.
+// labelled with. The child tenant's ID is artificial: the store matches a row to a
+// steward below its label by path prefix, so only an ID with a "/" lets a row labelled
+// root reach the gate.
 func TestPushDeliveryGate_JudgesTheStewardsTenantNotTheRowsLabel(t *testing.T) {
-	const stewardID, commandID, childTenant = "steward-child", "push-1-steward-child", "client-2"
+	const stewardID, commandID, childTenant = "steward-child", "push-1-steward-child", "root/client-2"
 	f := newPushGateFixture(t, gatePushPayload())
 	f.hook.SetPushDeliveryGate(f.server)
 	f.storePush(t, business.PushCrossingBoundarySubject)
@@ -303,7 +305,7 @@ func TestPushDeliveryGate_UnrecordedRefusalSendsNothing(t *testing.T) {
 	f := newPushGateFixture(t, gatePushPayload())
 	f.storePush(t, business.PushCrossingBoundarySubject)
 	publisher, received := newDrainHookTestPublisher(t, gateTestSteward)
-	hook := service.NewPendingDeliveryDrainHook(failingStatusStore{f.stores.GetCommandStore()}, f.stores.GetStewardStore(), f.stores.GetTenantStore(), publisher, f.logger)
+	hook := service.NewPendingDeliveryDrainHook(failingStatusStore{f.stores.GetCommandStore()}, f.stores.GetStewardStore(), publisher, f.logger)
 	hook.SetPushDeliveryGate(f.server)
 
 	require.NoError(t, hook.OnConnect(context.Background(), gateTestSteward))

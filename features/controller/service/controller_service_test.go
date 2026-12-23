@@ -5,7 +5,6 @@ package service
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -2331,102 +2330,6 @@ func TestListFleetStewards_TenantMapUnavailableUsesFleetRegistryTenant(t *testin
 	}
 	assert.True(t, foundInB,
 		"the fleet registry tenant is rewritten on a move, so it must still resolve the steward to tenant-b")
-}
-
-// fleetTenantOf returns the tenant the fleet list a caller scoped by ctx gets names for
-// stewardID, or "" when the list leaves the steward out.
-func fleetTenantOf(ctx context.Context, svc *ControllerService, stewardID string) string {
-	for _, s := range svc.ListFleetStewards(ctx) {
-		if s.ID == stewardID {
-			return s.TenantID
-		}
-	}
-	return ""
-}
-
-// TestListFleetStewards_TenantIsTheRecordedOne: a move made through a peer node changes
-// the durable stores only, so the list and its tenant scoping follow them, whether or not
-// this node has an entry for the steward. The steward record, which a move writes first,
-// decides over the device_tenant mapping.
-func TestListFleetStewards_TenantIsTheRecordedOne(t *testing.T) {
-	const id = "dev-moved"
-	for _, tt := range []struct {
-		name            string
-		entry           bool
-		record, mapping string
-		want            string
-	}{
-		{"entry, record and mapping moved", true, "tenant-b", "tenant-b", "tenant-b"},
-		{"entry, only the record moved yet", true, "tenant-b", "tenant-a", "tenant-b"},
-		{"entry, no record, mapping moved", true, "", "tenant-b", "tenant-b"},
-		{"entry, nothing recorded", true, "", "", "tenant-a"},
-		{"no entry, only the record moved yet", false, "tenant-b", "tenant-a", "tenant-b"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			ctx := context.Background()
-			mgr := openFleetStorageAt(t, t.TempDir())
-			t.Cleanup(func() { _ = mgr.Close() })
-			svc := NewControllerServiceWithStorage(logging.NewNoopLogger(), mgr)
-			stewardStore := pkgtesting.SetupTestStorage(t).GetStewardStore()
-			svc.SetStewardStore(stewardStore)
-			if tt.entry {
-				svc.stewards[id] = newDurableEntry(id, "tenant-a", "active", nil, false, time.Now())
-			}
-			if tt.record != "" {
-				require.NoError(t, stewardStore.RegisterSteward(ctx, &business.StewardRecord{
-					ID: id, TenantID: tt.record, Status: business.StewardStatusActive,
-				}))
-			}
-			if tt.mapping != "" {
-				require.NoError(t, mgr.SetDeviceTenant(ctx, id, tt.mapping))
-			}
-
-			assert.Equal(t, tt.want, fleetTenantOf(ctxkeys.WithSystem(ctx), svc, id))
-			for _, caller := range []string{"tenant-a", "tenant-b"} {
-				want := ""
-				if caller == tt.want {
-					want = tt.want
-				}
-				assert.Equal(t, want, fleetTenantOf(context.WithValue(ctx, ctxkeys.TenantID, caller), svc, id), "caller %s", caller)
-			}
-		})
-	}
-}
-
-// unlistableStewardStore is a real steward store whose record list cannot be read.
-type unlistableStewardStore struct {
-	business.StewardStore
-}
-
-func (unlistableStewardStore) ListStewards(context.Context) ([]*business.StewardRecord, error) {
-	return nil, errors.New("forced steward list failure")
-}
-
-// TestListFleetStewardsWithRecordedTenant: unreadable steward records are an error. An
-// unreadable device_tenant mapping is not, because the record names the tenant.
-func TestListFleetStewardsWithRecordedTenant(t *testing.T) {
-	ctx := context.Background()
-	dataDir := t.TempDir()
-	mgr := openFleetStorageAt(t, dataDir)
-	t.Cleanup(func() { _ = mgr.Close() })
-	svc := NewControllerServiceWithStorage(logging.NewNoopLogger(), mgr)
-	stewardStore := pkgtesting.SetupTestStorage(t).GetStewardStore()
-	svc.SetStewardStore(stewardStore)
-	svc.stewards["dev-1"] = newDurableEntry("dev-1", "tenant-a", "active", nil, false, time.Now())
-	require.NoError(t, stewardStore.RegisterSteward(ctx, &business.StewardRecord{
-		ID: "dev-1", TenantID: "tenant-b", Status: business.StewardStatusActive,
-	}))
-	dropDeviceTenantTable(t, dataDir)
-
-	stewards, err := svc.ListFleetStewardsWithRecordedTenant(ctxkeys.WithSystem(ctx))
-	require.NoError(t, err)
-	require.Len(t, stewards, 1)
-	assert.Equal(t, "tenant-b", stewards[0].TenantID)
-
-	svc.SetStewardStore(unlistableStewardStore{stewardStore})
-	stewards, err = svc.ListFleetStewardsWithRecordedTenant(ctxkeys.WithSystem(ctx))
-	require.ErrorIs(t, err, errFleetSourcesUnreadable)
-	assert.Empty(t, stewards)
 }
 
 // TestListFleetStewards_TenantMapUnavailableSkipsDNAOnlyDevice covers the

@@ -439,11 +439,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   selector without a tenant path, or correct the file at the git origin when git sync wrote the
   role.
 
-- On a controller with several nodes, a steward that was moved to another tenant is listed, and
-  matched by a target selector, under its new tenant on every node (Issue #7316). Before, a node
-  that did not handle the move could keep the former tenant until it restarted. A config push is
-  refused with `500` when the steward records, which hold the tenants, cannot be read.
-
 - A selector with a tenant path (`msp-a/client-1/all`) selects the stewards of the named tenant and
   of every tenant below it, on every controller route that takes a target selector (Epic #7297).
   Before, a path of several segments matched nothing, a single tenant ID left out its child

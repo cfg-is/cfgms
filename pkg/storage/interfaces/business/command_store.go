@@ -5,6 +5,7 @@ package business
 
 import (
 	"context"
+	"strings"
 	"time"
 )
 
@@ -185,24 +186,23 @@ type CommandStore interface {
 	// unreachable — the row survived any controller restart in the interim, so
 	// nothing queued for it is ever silently lost.
 	//
-	// tenantChain is the steward's CURRENT tenant and its ancestors, leaf first,
-	// built by the caller from the tenant hierarchy (TenantStore.GetTenantPath). It
-	// is mandatory: implementations must restrict the result to records whose
-	// TenantID is in it, compared for equality — the only tenants that can
+	// stewardTenant is the steward's CURRENT tenant path and is mandatory:
+	// implementations must restrict the result to records whose TenantID is that
+	// tenant or one of its ancestors (TenantPathChain) — the only tenants that can
 	// legitimately have targeted a steward living there, since a push fans out over
 	// a tenant subtree. steward_id alone is not a tenant boundary: the binding is
 	// mutable (POST /api/v1/stewards/{id}/move, Issue #2341), so rows written under
 	// a previous tenant keep that tenant_id while staying attached to the same
-	// steward_id, and an unfiltered read hands the previous tenant's ID and the
+	// steward_id, and an unfiltered read hands the previous tenant's path and the
 	// issuing operator's principal ID to a caller in the new tenant.
 	//
 	// The filter belongs in the query itself — neither SQL backend has a
 	// compensating control (the Postgres read path does not set app.current_tenant,
 	// and its command_records SELECT policy is permissive when that setting is
 	// unset; SQLite has no row-level security at all). Returns
-	// ErrCommandTenantIDRequired when tenantChain is empty or holds an empty ID: an
-	// unscoped read of this set is never correct.
-	ListPendingDeliveries(ctx context.Context, stewardID string, tenantChain []string) ([]*CommandRecord, error)
+	// ErrCommandTenantIDRequired when stewardTenant is empty: an unscoped read of
+	// this set is never correct.
+	ListPendingDeliveries(ctx context.Context, stewardID, stewardTenant string) ([]*CommandRecord, error)
 
 	// GetCommandRecord retrieves the current state of a command by ID.
 	GetCommandRecord(ctx context.Context, id string) (*CommandRecord, error)
@@ -267,6 +267,34 @@ var (
 		Code:    "COMMAND_TENANT_ID_REQUIRED",
 	}
 )
+
+// TenantPathChain returns tenantID followed by each of its ancestor tenant paths,
+// leaf first: "root/msp-a/client-1" yields
+// ["root/msp-a/client-1", "root/msp-a", "root"].
+//
+// It is the exact set of tenants a command record may carry while legitimately
+// targeting a steward that lives in tenantID. Pushes fan out over a tenant
+// subtree (handleConfigPush scopes to the config's tenant and all descendants)
+// and stamp the record with the issuing config's tenant, so a record aimed at
+// this steward is stamped with the steward's own tenant or one of its ancestors —
+// never a sibling tenant, and never a tenant the steward has since been moved out
+// of. An empty tenantID yields an empty chain, so a caller that passes one
+// matches nothing rather than everything.
+func TenantPathChain(tenantID string) []string {
+	if tenantID == "" {
+		return nil
+	}
+	chain := []string{tenantID}
+	for parent := tenantID; ; {
+		idx := strings.LastIndex(parent, "/")
+		if idx <= 0 {
+			break
+		}
+		parent = parent[:idx]
+		chain = append(chain, parent)
+	}
+	return chain
+}
 
 // CommandValidationError represents a validation failure for CommandStore operations.
 type CommandValidationError struct {

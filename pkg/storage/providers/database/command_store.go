@@ -380,35 +380,34 @@ func (s *DatabaseCommandStore) UpdateDeliveryStatus(
 // DeliveryStatus is still pending (Issue #3757) — the set a steward drains on
 // reconnect.
 //
-// The query is scoped to tenantChain, the steward's tenant and its ancestors, as
-// well as to steward_id. steward_id on its own is not a tenant boundary: a steward
-// can be moved between tenants (Issue #2341) while its older rows keep the tenant_id
+// The query is scoped to stewardTenant and its ancestor tenants as well as to
+// steward_id. steward_id on its own is not a tenant boundary: a steward can be
+// moved between tenants (Issue #2341) while its older rows keep the tenant_id
 // they were written under. RLS does not compensate here — this read path runs
 // without setTenantLocal, and the command_records SELECT policy is permissive
 // when app.current_tenant is unset.
-func (s *DatabaseCommandStore) ListPendingDeliveries(ctx context.Context, stewardID string, tenantChain []string) ([]*business.CommandRecord, error) {
+func (s *DatabaseCommandStore) ListPendingDeliveries(ctx context.Context, stewardID, stewardTenant string) ([]*business.CommandRecord, error) {
 	if stewardID == "" {
 		return nil, business.ErrCommandStewardIDRequired
 	}
-	if len(tenantChain) == 0 || slices.Contains(tenantChain, "") {
+	if stewardTenant == "" {
 		return nil, business.ErrCommandTenantIDRequired
 	}
 
-	args := []interface{}{stewardID, string(business.DeliveryStatusPending)}
-	placeholders := make([]string, 0, len(tenantChain))
-	for _, tenantID := range tenantChain {
-		args = append(args, tenantID)
-		placeholders = append(placeholders, fmt.Sprintf("$%d", len(args)))
-	}
-	// #nosec G202 -- placeholders is only "$n" markers; all values are bound parameters.
+	// The tenant predicate is a fixed statement with bound parameters — no
+	// generated fragment, so nothing about the tenant path reaches the SQL text.
+	// It matches business.TenantPathChain exactly: the record's own tenant, or an
+	// ancestor of it, tested by prefix equality against the separator rather than
+	// LIKE (a tenant path containing % or _ would otherwise widen the match).
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, type, steward_id, tenant_id, payload, status,
 		       issued_at, started_at, completed_at, result, error_message, issued_by,
 		       delivery_status, delivery_detail
 		FROM command_records
 		WHERE steward_id = $1 AND delivery_status = $2
-		  AND tenant_id IN (`+strings.Join(placeholders, ", ")+`)
-		ORDER BY issued_at ASC`, args...)
+		  AND (tenant_id = $3 OR substr($3::text, 1, length(tenant_id) + 1) = tenant_id || '/')
+		ORDER BY issued_at ASC`,
+		stewardID, string(business.DeliveryStatusPending), stewardTenant)
 	if err != nil {
 		return nil, fmt.Errorf("database: failed to list pending deliveries for %s: %w", stewardID, err)
 	}

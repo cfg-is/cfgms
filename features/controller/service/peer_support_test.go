@@ -148,7 +148,7 @@ func TestPendingDeliveryDrainHook_UnsupportedTypeEndsTerminal(t *testing.T) {
 	})
 	publisher, received := newPeerSupportPublisher(t, "steward-floor", registry.CapabilityFloor, controlplaneTypes.FloorProfile().CommandTypes)
 	logger := &recordingLogger{}
-	hook := service.NewPendingDeliveryDrainHook(commandStore, stewardStore, newDrainHookTestTenants(t), publisher, logger)
+	hook := service.NewPendingDeliveryDrainHook(commandStore, stewardStore, publisher, logger)
 
 	require.NoError(t, hook.OnConnect(ctx, "steward-floor"))
 
@@ -172,7 +172,7 @@ func TestPendingDeliveryDrainHook_UnsupportedTypeEndsTerminal(t *testing.T) {
 	assert.Equal(t, business.DeliveryStatusDelivered, shared.DeliveryStatus)
 
 	// Terminal: the next reconnect lists nothing for these rows and sends nothing.
-	pending, err := commandStore.ListPendingDeliveries(ctx, "steward-floor", []string{"tenant-a"})
+	pending, err := commandStore.ListPendingDeliveries(ctx, "steward-floor", "tenant-a")
 	require.NoError(t, err)
 	assert.Empty(t, pending, "no row stays pending to be retried on every reconnect")
 	require.NoError(t, hook.OnConnect(ctx, "steward-floor"))
@@ -188,7 +188,7 @@ func TestPendingDeliveryDrainHook_SupportedTypeIsDeliveredToACurrentSteward(t *t
 		"cmd-action": controlplaneTypes.CommandStewardAction,
 	})
 	publisher, received := newPeerSupportPublisher(t, "steward-cur", registry.CapabilityDeclared, allCommandTypeNumbers())
-	hook := service.NewPendingDeliveryDrainHook(commandStore, stewardStore, newDrainHookTestTenants(t), publisher, logging.NewNoopLogger())
+	hook := service.NewPendingDeliveryDrainHook(commandStore, stewardStore, publisher, logging.NewNoopLogger())
 
 	require.NoError(t, hook.OnConnect(ctx, "steward-cur"))
 
@@ -213,7 +213,7 @@ func TestPendingDeliveryDrainHook_UnknownTypeAndNoRecordAreNotGated(t *testing.T
 			"cmd-future": controlplaneTypes.CommandType("from_the_future"),
 		})
 		publisher, received := newPeerSupportPublisher(t, "steward-floor", registry.CapabilityFloor, controlplaneTypes.FloorProfile().CommandTypes)
-		hook := service.NewPendingDeliveryDrainHook(commandStore, stewardStore, newDrainHookTestTenants(t), publisher, logging.NewNoopLogger())
+		hook := service.NewPendingDeliveryDrainHook(commandStore, stewardStore, publisher, logging.NewNoopLogger())
 
 		require.NoError(t, hook.OnConnect(ctx, "steward-floor"))
 
@@ -230,7 +230,7 @@ func TestPendingDeliveryDrainHook_UnknownTypeAndNoRecordAreNotGated(t *testing.T
 			"cmd-action": controlplaneTypes.CommandStewardAction,
 		})
 		publisher, received := newPeerSupportPublisher(t, "steward-new", "", nil)
-		hook := service.NewPendingDeliveryDrainHook(commandStore, stewardStore, newDrainHookTestTenants(t), publisher, logging.NewNoopLogger())
+		hook := service.NewPendingDeliveryDrainHook(commandStore, stewardStore, publisher, logging.NewNoopLogger())
 
 		require.NoError(t, hook.OnConnect(ctx, "steward-new"))
 

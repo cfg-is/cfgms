@@ -247,7 +247,6 @@ func TestSilentSteward_LostInEveryFleetView(t *testing.T) {
 				require.Equal(t, http.StatusOK, code)
 				assert.Equal(t, want, detail.Status, "detail")
 				assert.Equal(t, map[string]string{id: want}, listedStatuses(t, server, key, ""), "list")
-				assert.Equal(t, map[string]string{id: want}, statusByID(rootListedStewards(t, server)), "list of a root caller")
 				assert.Equal(t, map[string]string{id: want}, listedStatuses(t, server, key, "?q=name:h-silent"), "list with a selector")
 				for query, status := range map[string]string{
 					"?status=active": "active", "?status=online": "active",
@@ -312,7 +311,6 @@ func TestLateLostRecord_KeepsServedStewardActive(t *testing.T) {
 	require.Equal(t, http.StatusOK, code)
 	assert.Equal(t, "active", detail.Status, "detail")
 	assert.Equal(t, map[string]string{id: "active"}, listedStatuses(t, server, key, ""), "list")
-	assert.Equal(t, map[string]string{id: "active"}, statusByID(rootListedStewards(t, server)), "list of a root caller")
 	info, ok := server.fleetStewardInfo(httptest.NewRequest(http.MethodGet, "/", nil), id)
 	require.True(t, ok)
 	assert.Equal(t, "active", info.Status, "compliance")
@@ -393,9 +391,6 @@ func TestPeerServedSteward_HeartbeatTimeFromRecord(t *testing.T) {
 					require.Len(t, listed, 1)
 					assert.True(t, listed[0].LastSeen.Equal(want), "list%s last_seen %v, want %v", query, listed[0].LastSeen, want)
 				}
-				listed := rootListedStewards(t, p.server)
-				require.Len(t, listed, 1)
-				assert.True(t, listed[0].LastSeen.Equal(want), "list of a root caller: last_seen %v, want %v", listed[0].LastSeen, want)
 				results, err := p.server.fleetQuery.Search(context.Background(), fleet.Filter{DeviceID: p.id})
 				require.NoError(t, err)
 				require.Len(t, results, 1)
@@ -443,11 +438,7 @@ func waitPast(t *testing.T, at time.Time) {
 // listedStatuses returns the status of each steward GET /api/v1/stewards lists, by ID.
 func listedStatuses(t *testing.T, server *Server, key, query string) map[string]string {
 	t.Helper()
-	return statusByID(listedStewards(t, server, key, query))
-}
-
-// statusByID returns the status of each listed steward, by ID.
-func statusByID(listed []StewardInfo) map[string]string {
+	listed := listedStewards(t, server, key, query)
 	out := make(map[string]string, len(listed))
 	for _, s := range listed {
 		out[s.ID] = s.Status
@@ -455,28 +446,13 @@ func statusByID(listed []StewardInfo) map[string]string {
 	return out
 }
 
-// listedStewards returns the rows of GET /api/v1/stewards for a tenant's API key, which
-// the fleet query answers.
+// listedStewards returns the rows of GET /api/v1/stewards.
 func listedStewards(t *testing.T, server *Server, key, query string) []StewardInfo {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/stewards"+query, nil)
 	req.Header.Set("X-API-Key", key)
-	return stewardRows(t, server.router, req)
-}
-
-// rootListedStewards returns the rows of GET /api/v1/stewards for a root caller with no
-// query parameter. unfilteredStewardList answers it, not the fleet query.
-func rootListedStewards(t *testing.T, server *Server) []StewardInfo {
-	t.Helper()
-	req := withTenant(httptest.NewRequest(http.MethodGet, "/api/v1/stewards", nil), "")
-	return stewardRows(t, http.HandlerFunc(server.handleListStewards), req)
-}
-
-// stewardRows returns the steward list that h answers req with.
-func stewardRows(t *testing.T, h http.Handler, req *http.Request) []StewardInfo {
-	t.Helper()
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	server.router.ServeHTTP(rec, req)
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	var resp struct {
 		Data []StewardInfo `json:"data"`
