@@ -14,6 +14,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -262,6 +263,11 @@ Prints the run ID and exits by default. With --wait (unless --json is given with
 ends; the exit status is then 0 only when the run ends completed with every
 job completed, and non-zero otherwise (a failed or cancelled run, or a job that
 did not complete), after the status lines are printed.
+
+With --skip-offline nothing is queued for a matched steward whose fleet status is
+offline (lost, dormant, archived, registered, deregistered or revoked). Each one
+is named on stderr. When every matched steward is offline no run is created and
+the command fails.
 
 Examples:
   # Inline command to a single host by bare hostname
@@ -1948,12 +1954,7 @@ func runRunCommand(_ *cobra.Command, args []string) error {
 			return err
 		}
 	}
-	targetIDs := make([]string, len(envelopeMatches))
-	for i, m := range envelopeMatches {
-		targetIDs[i] = m.ID
-	}
-
-	sig, envelope, err := buildAndSignEnvelope(content, stewardRunShell, targetIDs)
+	sig, envelope, err := buildAndSignEnvelope(content, stewardRunShell, stewardIDs(envelopeMatches))
 	if err != nil {
 		return err
 	}
@@ -1975,13 +1976,15 @@ func runRunCommand(_ *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to encode request: %w", err)
 	}
 
-	runID, err := submitRunCommand(client, bodyJSON, "run")
+	submitted, err := submitRunCommand(client, bodyJSON, "run")
 	if err != nil {
 		return err
 	}
+	runID := submitted.RunID
+	skipped := reportSkippedOffline(envelopeMatches, submitted.SkippedOffline)
 
 	if stewardRunCommandJSONOutput && len(matches) > 0 {
-		return emitKeyedDispatchOutput(matches, map[string]interface{}{"run_id": runID})
+		return emitKeyedDispatchOutputExcept(matches, map[string]interface{}{"run_id": runID}, skipped)
 	}
 
 	if stewardRunWait {
@@ -1993,30 +1996,69 @@ func runRunCommand(_ *cobra.Command, args []string) error {
 	return nil
 }
 
+// stewardIDs returns the ID of each steward, in order: the target list an operator
+// envelope is signed for.
+func stewardIDs(stewards []StewardInfo) []string {
+	ids := make([]string, len(stewards))
+	for i, m := range stewards {
+		ids[i] = m.ID
+	}
+	return ids
+}
+
+// errSkippedOffline is the --json error of a steward that --skip-offline left out.
+var errSkippedOffline = errors.New("skipped: the steward is offline; nothing was queued for it")
+
+// reportSkippedOffline prints one stderr line per steward the controller left out of the
+// run as offline, and returns those stewards by ID with the error their --json entry
+// carries. A skipped ID that is not in matches is printed as the ID alone.
+func reportSkippedOffline(matches []StewardInfo, skippedIDs []string) map[string]error {
+	keys := make(map[string]string, len(matches))
+	for _, m := range matches {
+		keys[m.ID] = stewardKey(m)
+	}
+	skipped := make(map[string]error, len(skippedIDs))
+	for _, id := range skippedIDs {
+		key, ok := keys[id]
+		if !ok {
+			key = id
+		}
+		fmt.Fprintf(os.Stderr, "skipped %s: offline, nothing was queued for it\n", escapeControl(key))
+		skipped[id] = errSkippedOffline
+	}
+	return skipped
+}
+
+// submittedRunCommand is the controller's answer to an accepted inline command.
+// SkippedOffline holds the matched stewards it left out because the request set
+// skip_offline.
+type submittedRunCommand struct {
+	RunID          string   `json:"run_id"`
+	SkippedOffline []string `json:"skipped_offline"`
+}
+
 // submitRunCommand POSTs a signed inline-command body to /api/v1/runs/command and
-// returns the run ID the controller assigned. what names the submission in the
-// transport error ("run" for run-command, "command" for exec).
-func submitRunCommand(client *APIClient, bodyJSON []byte, what string) (string, error) {
+// returns the controller's answer. what names the submission in the transport error
+// ("run" for run-command, "command" for exec).
+func submitRunCommand(client *APIClient, bodyJSON []byte, what string) (submittedRunCommand, error) {
 	resp, err := client.doRequest(context.Background(), http.MethodPost, "/api/v1/runs/command", bytes.NewReader(bodyJSON))
 	if err != nil {
-		return "", fmt.Errorf("failed to submit %s: %w", what, err)
+		return submittedRunCommand{}, fmt.Errorf("failed to submit %s: %w", what, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
 		body, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("API request failed: %s - %s", resp.Status, string(body))
+		return submittedRunCommand{}, fmt.Errorf("API request failed: %s - %s", resp.Status, string(body))
 	}
 
 	var apiResp struct {
-		Data struct {
-			RunID string `json:"run_id"`
-		} `json:"data"`
+		Data submittedRunCommand `json:"data"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&apiResp); err != nil {
-		return "", fmt.Errorf("failed to parse response: %w", err)
+		return submittedRunCommand{}, fmt.Errorf("failed to parse response: %w", err)
 	}
-	return apiResp.Data.RunID, nil
+	return apiResp.Data, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -2118,19 +2160,16 @@ func runRunCommandSingle(_ *cobra.Command, args []string) error {
 
 	// The operator signature binds the explicit, already-resolved target-ID list
 	// (Issue #3694) — reusing `matches` from the confirm-gate resolution above.
-	targetIDs := make([]string, len(matches))
-	for i, m := range matches {
-		targetIDs[i] = m.ID
-	}
-	bodyJSON, err := buildExecRequestJSON(context.Background(), client, selector, content, targetIDs, execTimeout)
+	bodyJSON, err := buildExecRequestJSON(context.Background(), client, selector, content, stewardIDs(matches), execTimeout)
 	if err != nil {
 		return err
 	}
 
-	runID, err := submitRunCommand(client, bodyJSON, "command")
+	submitted, err := submitRunCommand(client, bodyJSON, "command")
 	if err != nil {
 		return err
 	}
+	runID := submitted.RunID
 	// In --json mode, route progress text to stderr so stdout carries only
 	// the keyed JSON payload.
 	progressW := io.Writer(os.Stdout)
