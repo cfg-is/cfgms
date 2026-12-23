@@ -223,88 +223,6 @@ type workflowAPIError struct {
 	message string
 	holders []string
 	fields  []workflowFieldError
-	// publication is the refusal's publication state: the "publication" field, or
-	// error.details.publication of the central error shape.
-	publication *publicationStateView
-}
-
-// publicationStateView is a publication state the controller answers: whether the
-// version's publication verifies now, its bound versions included, and if not why, the
-// called workflow the reason is about and the workflows to publish first, bottom up.
-type publicationStateView struct {
-	Verifies     bool                `json:"verifies"`
-	Reason       string              `json:"reason"`
-	Called       *calledVersionView  `json:"called"`
-	PublishFirst []calledVersionView `json:"publish_first"`
-	Message      string              `json:"message"`
-}
-
-// calledVersionView is a called workflow and, when one is bound, its bound version.
-type calledVersionView struct {
-	Name    string `json:"name"`
-	Version string `json:"version"`
-}
-
-// fixedPublicationNotes are the notes of the reasons that name no workflow to publish.
-var fixedPublicationNotes = map[string]string{
-	"unavailable":            "publication could not be checked now",
-	"pinned_content_changed": "set the version again (pinned_content_changed)",
-	"calls_over_limit":       "change the calls (calls_over_limit)",
-}
-
-// publicationNote is the short note of a publication state that does not verify, for the
-// NOTE and ATTENTION columns; "" for no state or one that verifies. It says what to do:
-// for the reasons that name workflows, the workflows to publish first, joined with
-// ", then " in the order given (bottom up) and with ", " for calls_not_bound and
-// not_published, whose workflows come in no particular order, followed by the reason
-// code. unavailable and a plain not published carry no code. Every controller string
-// passes through escapeControl.
-func publicationNote(p *publicationStateView) string {
-	if p == nil || p.Verifies {
-		return ""
-	}
-	if note, ok := fixedPublicationNotes[p.Reason]; ok {
-		return note
-	}
-	first := publishFirstNames(p.PublishFirst)
-	reason := escapeControl(p.Reason)
-	sep, verb := ", then ", "publish again"
-	if p.Reason == "not_published" || p.Reason == "calls_not_bound" {
-		sep = ", "
-	}
-	if p.Reason == "not_published" {
-		verb = "publish"
-	}
-	switch {
-	case len(first) == 0 && p.Reason == "not_published":
-		return "not published"
-	case len(first) == 0:
-		return verb + " (" + reason + ")"
-	}
-	return verb + " after: " + strings.Join(first, sep) + " (" + reason + ")"
-}
-
-// publishFirstNames is each called workflow to publish first, "name version" when it
-// names a bound version, control characters escaped.
-func publishFirstNames(calls []calledVersionView) []string {
-	first := make([]string, 0, len(calls))
-	for _, c := range calls {
-		name := escapeControl(c.Name)
-		if c.Version != "" {
-			name += " " + escapeControl(c.Version)
-		}
-		first = append(first, name)
-	}
-	return first
-}
-
-// publicationMessage is the controller's sentence of a publication state that does not
-// verify, control characters escaped, or "".
-func publicationMessage(p *publicationStateView) string {
-	if p == nil || p.Verifies {
-		return ""
-	}
-	return escapeControl(truncateRunes(p.Message, maxWorkflowErrorText))
 }
 
 // workflowFieldError is one input the engine refused.
@@ -318,27 +236,22 @@ type workflowFieldError struct {
 func parseWorkflowAPIError(status int, body []byte) workflowAPIError {
 	e := workflowAPIError{status: status}
 	var raw struct {
-		Error       json.RawMessage       `json:"error"`
-		Code        string                `json:"code"`
-		Holders     []string              `json:"holders"`
-		Fields      []workflowFieldError  `json:"fields"`
-		Publication *publicationStateView `json:"publication"`
+		Error   json.RawMessage      `json:"error"`
+		Code    string               `json:"code"`
+		Holders []string             `json:"holders"`
+		Fields  []workflowFieldError `json:"fields"`
 	}
 	if err := json.Unmarshal(body, &raw); err != nil {
 		e.message = truncateRunes(strings.TrimSpace(string(body)), maxWorkflowErrorText)
 		return e
 	}
-	e.code, e.holders, e.fields, e.publication = truncateRunes(raw.Code, maxWorkflowErrorText), raw.Holders, raw.Fields, raw.Publication
+	e.code, e.holders, e.fields = truncateRunes(raw.Code, maxWorkflowErrorText), raw.Holders, raw.Fields
 	var nested struct {
 		Code    string `json:"code"`
 		Message string `json:"message"`
-		Details struct {
-			Publication *publicationStateView `json:"publication"`
-		} `json:"details"`
 	}
 	if json.Unmarshal(raw.Error, &nested) == nil && (nested.Code != "" || nested.Message != "") {
 		e.code, e.message = truncateRunes(nested.Code, maxWorkflowErrorText), truncateRunes(nested.Message, maxWorkflowErrorText)
-		e.publication = nested.Details.Publication
 		return e
 	}
 	_ = json.Unmarshal(raw.Error, &e.message)
@@ -407,10 +320,6 @@ func workflowFailure(action string, e workflowAPIError, name string) error {
 	case len(e.fields) > 0:
 		return fmt.Errorf("%s: invalid workflow inputs: %s", action, workflowFieldText(e.fields))
 	}
-	if why := publicationRefusal(e); why != "" {
-		// The controller said why the version does not verify and what to publish first.
-		return fmt.Errorf("%s: nothing ran: %s (%s)", action, why, e.code)
-	}
 	if sentence, ok := workflowCodeSentence(e); ok {
 		return fmt.Errorf("%s: %s (%s)", action, sentence, e.code)
 	}
@@ -422,15 +331,6 @@ func workflowFailure(action string, e workflowAPIError, name string) error {
 		return fmt.Errorf("%s: controller returned status %d", action, e.status)
 	}
 	return fmt.Errorf("%s: controller returned status %d: %s", action, e.status, detail)
-}
-
-// publicationRefusal is the controller's sentence of why a refused version does not verify
-// and what to publish first, for the two refusals that carry one, else "".
-func publicationRefusal(e workflowAPIError) string {
-	if e.code != "WORKFLOW_PUBLICATION_NOT_VERIFIED" && e.code != "WORKFLOW_CALLS_OTHER_WORKFLOWS" {
-		return ""
-	}
-	return publicationMessage(e.publication)
 }
 
 // workflowAmbiguousError names the holders and the exact flag that picks one.
@@ -630,12 +530,10 @@ type workflowListEntryView struct {
 	Shared        *struct {
 		Version string `json:"version"`
 	} `json:"shared"`
-	PublicationState *publicationStateView `json:"publication_state"`
 }
 
 // workflowListNote describes how a list entry is held: inherited from an ancestor, a version an
-// ancestor shares (read-only, pinned), or an entry of the tenant's own that it shares; and,
-// when its publication does not verify now, what to publish (publicationNote).
+// ancestor shares (read-only, pinned), or an entry of the tenant's own that it shares.
 func workflowListNote(e workflowListEntryView) string {
 	var notes []string
 	if e.Inherited {
@@ -649,9 +547,6 @@ func workflowListNote(e workflowListEntryView) string {
 	}
 	if e.Shared != nil {
 		notes = append(notes, "shared: "+escapeControl(e.Shared.Version))
-	}
-	if note := publicationNote(e.PublicationState); note != "" {
-		notes = append(notes, note)
 	}
 	if len(notes) == 0 {
 		return "-"

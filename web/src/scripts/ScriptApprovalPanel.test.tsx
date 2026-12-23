@@ -231,7 +231,7 @@ describe('ScriptApprovalPanel approve', () => {
   let posts: { token: string | null; body: unknown }[]
 
   /** The approve route demands a presence tap: 401 step-up until the token is sent. */
-  function serveApprove(routes: Routes, note = '', extra: Record<string, unknown> = {}) {
+  function serveApprove(routes: Routes, note = '') {
     posts = []
     serve(routes, (url, init) => {
       if (url.includes('presence/begin')) {
@@ -254,8 +254,7 @@ describe('ScriptApprovalPanel approve', () => {
       if (url === LIST && init?.method === 'POST') {
         const token = new Headers(init.headers).get('X-Presence-Token')
         posts.push({ token, body: bodyOf(init) })
-        if (['tap-token-1'].includes(token ?? ''))
-          return json(201, envelope({ state: 'approved', ...(note ? { note } : {}), ...extra }))
+        if (['tap-token-1'].includes(token ?? '')) return json(201, envelope(note ? { state: 'approved', note } : { state: 'approved' }))
         return json(
           401,
           { error: 'step_up_required', required_assurance: 'strong', presence_required: true },
@@ -308,96 +307,6 @@ describe('ScriptApprovalPanel approve', () => {
     await waitFor(() =>
       expect(screen.getByTestId('approval-notice')).toHaveTextContent('# cfgms-preapproved: automation'),
     )
-  })
-
-  it('names the stored approver, not the caller, when the stored approval was kept', async () => {
-    vi.stubGlobal('navigator', { credentials: { get: vi.fn().mockResolvedValue(credential) } })
-    serveApprove({ entries: [newEntry] }, '', {
-      outcome: 'already_approved',
-      approval: { approved_by: 'acct-a', approved_at: '2026-12-01T10:00:00Z', method: 'approve-tap' },
-    })
-    renderPanel()
-
-    fireEvent.click(await screen.findByTestId('approval-approve-btn'))
-    fireEvent.click(await screen.findByTestId('step-up-verify-btn'))
-
-    await waitFor(() =>
-      expect(screen.getByTestId('approval-notice')).toHaveTextContent(
-        'Already approved by acct-a at 2026-12-01T10:00:00Z; that approval is kept and yours was not stored.',
-      ),
-    )
-    expect(screen.getByTestId('approval-notice')).not.toHaveTextContent('Approval recorded')
-  })
-
-  it('names the approval a renewed approval replaced', async () => {
-    vi.stubGlobal('navigator', { credentials: { get: vi.fn().mockResolvedValue(credential) } })
-    serveApprove({ entries: [newEntry] }, '', {
-      outcome: 'renewed',
-      approval: { approved_by: 'acct-b', approved_at: '2026-12-02T10:00:00Z', method: 'approve-tap' },
-      replaced: { approved_by: 'acct-a', approved_at: '2026-12-01T10:00:00Z', method: 'approve-tap' },
-    })
-    renderPanel()
-
-    fireEvent.click(await screen.findByTestId('approval-approve-btn'))
-    fireEvent.click(await screen.findByTestId('step-up-verify-btn'))
-
-    await waitFor(() =>
-      expect(screen.getByTestId('approval-notice')).toHaveTextContent(
-        'Approval recorded; it replaces the approval by acct-a at 2026-12-01T10:00:00Z, which no longer counted.',
-      ),
-    )
-  })
-
-  it('shows an approval that no longer counts, offers Approve, and approving renews it', async () => {
-    vi.stubGlobal('navigator', { credentials: { get: vi.fn().mockResolvedValue(credential) } })
-    const lapsed = {
-      ...approvedEntry,
-      approval: { approved_by: 'acct-a', approved_at: '2026-12-01T10:00:00Z', method: 'approve-tap' },
-      counts_for_run_now: false,
-      run_now_reason: "its approver's tap no longer counts",
-    }
-    const routes: Routes = { entries: [lapsed] }
-    serveApprove(routes, '', {
-      outcome: 'renewed',
-      approval: { approved_by: 'acct-b', approved_at: '2026-12-02T10:00:00Z', method: 'approve-tap' },
-      replaced: lapsed.approval,
-    })
-    renderPanel()
-
-    expect(await screen.findByTestId('approval-not-counting')).toHaveTextContent(
-      "Not counted for run now: its approver's tap no longer counts.",
-    )
-    expect(screen.getByTestId('approval-revoke-btn')).toBeInTheDocument()
-    fireEvent.click(screen.getByTestId('approval-approve-btn'))
-    routes.entries = [
-      { ...lapsed, approval: { approved_by: 'acct-b', approved_at: '2026-12-02T10:00:00Z', method: 'approve-tap' }, counts_for_run_now: true, run_now_reason: '' },
-    ]
-    fireEvent.click(await screen.findByTestId('step-up-verify-btn'))
-
-    await waitFor(() => expect(posts).toHaveLength(2))
-    expect(posts[1]!.body).toEqual({
-      script_id: 'patch',
-      version: '1.0.0',
-      approval_hash: 'a-approved',
-      content_hash: 'c-approved',
-    })
-    await waitFor(() =>
-      expect(screen.getByTestId('approval-notice')).toHaveTextContent(
-        'Approval recorded; it replaces the approval by acct-a at 2026-12-01T10:00:00Z, which no longer counted.',
-      ),
-    )
-    await waitFor(() => expect(screen.getByTestId('approval-by')).toHaveTextContent('by acct-b'))
-    expect(screen.queryByTestId('approval-not-counting')).toBeNull()
-    expect(screen.queryByTestId('approval-approve-btn')).toBeNull()
-  })
-
-  it('offers no Approve for an approval that still counts', async () => {
-    serve({ entries: [{ ...approvedEntry, counts_for_run_now: true }] })
-    renderPanel()
-
-    expect(await screen.findByTestId('approval-revoke-btn')).toBeInTheDocument()
-    expect(screen.queryByTestId('approval-approve-btn')).toBeNull()
-    expect(screen.queryByTestId('approval-not-counting')).toBeNull()
   })
 
   it('approves a pending change with the hash of its pending record', async () => {

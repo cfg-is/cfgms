@@ -58,7 +58,6 @@ import RunInputsForm from './RunInputsForm.tsx'
 import SchedulePanel from './SchedulePanel.tsx'
 import YamlPane from './YamlPane.tsx'
 import { publicationFrom, type PublicationInfo } from './publishWorkflow.ts'
-import type { PublicationState } from './workflowErrors.ts'
 import {
   RunError,
   buildPayload,
@@ -411,9 +410,6 @@ function BuilderEditor({ workflow, isNew }: { workflow: VersionedWorkflow; isNew
   // A save replaces the stored version and drops its publication, so it starts from
   // the loaded workflow and is cleared by a successful save.
   const [publication, setPublication] = useState<PublicationInfo | null>(() => publicationFrom(workflow.raw?.publication))
-  // Whether the loaded publication verifies now (Issue #6490); a save or a new
-  // publication clears it: the new publication counts, and a saved version has none.
-  const [publicationState, setPublicationState] = useState<PublicationState | null>(() => workflow.publication_state ?? null)
   const [share, setShare] = useState<WorkflowShare | null>(() => workflow.shared ?? null)
   // A save over the shared version leaves the share pointing at content it no longer matches.
   const [shareStale, setShareStale] = useState(() => workflow.shared !== undefined && publicationFrom(workflow.raw?.publication) === null)
@@ -592,7 +588,6 @@ function BuilderEditor({ workflow, isNew }: { workflow: VersionedWorkflow; isNew
       setDirty(false)
       setSaved(true)
       setPublication(null)
-      setPublicationState(null)
       if (share !== null && share.version === workflow.version) setShareStale(true)
       if (isNew) navigate(`/workflows/${encodeURIComponent(name)}/builder`, { replace: true })
     } catch (cause: unknown) {
@@ -715,17 +710,13 @@ function BuilderEditor({ workflow, isNew }: { workflow: VersionedWorkflow; isNew
           isNew={isNew}
           unsaved={dirty || saving}
           publication={publication}
-          publicationState={publicationState}
-          onPublished={(next) => {
-            setPublication(next)
-            setPublicationState(null)
-          }}
+          onPublished={setPublication}
         />
         {!isNew && (
           <ShareControl
             name={workflow.name}
             version={workflow.version}
-            published={publication !== null && publicationState?.verifies !== false}
+            published={publication !== null}
             share={share}
             stale={shareStale}
             onChanged={(next) => {

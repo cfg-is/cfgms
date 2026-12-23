@@ -84,44 +84,6 @@ function view(over: Partial<React.ComponentProps<typeof PublishButton>> = {}) {
 }
 
 describe('PublishButton', () => {
-  it('enables Publish again for a publication that no longer verifies, and keeps it disabled for one that does', async () => {
-    const { onPublished, rerender } = view({
-      publication: PUBLISHED,
-      publicationState: { verifies: false, reason: 'calls_not_bound', message: 'Publish middle first, then publish this version again.' },
-    })
-    expect(screen.queryByTestId('publish-chip')).toBeNull()
-    expect(screen.getByTestId('publish-not-counting')).toHaveTextContent('Publish middle first, then publish this version again.')
-    const btn = screen.getByTestId('builder-publish')
-    expect(btn).toBeEnabled()
-    expect(btn).toHaveTextContent('Publish again')
-    fireEvent.click(btn)
-    await waitFor(() => expect(onPublished).toHaveBeenCalledWith(PUBLISHED))
-
-    rerender(
-      <PublishButton name="wf" version="1.0.0" isNew={false} unsaved={false} publication={PUBLISHED}
-        publicationState={{ verifies: true }} onPublished={onPublished} />,
-    )
-    expect(screen.getByTestId('publish-chip')).toHaveTextContent('acct-7')
-    expect(screen.getByTestId('builder-publish')).toBeDisabled()
-  })
-
-  it('says a publication that could not be checked is unknown, and does not offer to publish it again', () => {
-    const { onPublished } = view({
-      publication: PUBLISHED,
-      publicationState: { verifies: false, reason: 'unavailable', message: 'Whether this version’s publication verifies could not be checked now.' },
-    })
-    expect(screen.getByTestId('publish-chip')).toHaveTextContent('acct-7')
-    expect(screen.queryByTestId('publish-not-counting')).toBeNull()
-    expect(screen.getByTestId('publish-unchecked')).toHaveTextContent('could not be checked')
-    const btn = screen.getByTestId('builder-publish')
-    expect(btn).toBeDisabled()
-    expect(btn).toHaveTextContent('Publish')
-    expect(btn).not.toHaveTextContent('Publish again')
-    fireEvent.click(btn)
-    expect(onPublished).not.toHaveBeenCalled()
-    expect(paths).toEqual([])
-  })
-
   it('runs begin, WebAuthn and finish, then reports the publication', async () => {
     const { onPublished } = view()
     fireEvent.click(screen.getByTestId('builder-publish'))
@@ -430,32 +392,6 @@ describe('PublishButton in WorkflowBuilder', () => {
     expect(screen.queryByTestId('publish-chip')).toBeNull()
     expect(screen.queryByTestId('publish-calls')).toBeNull()
     expect(screen.getByTestId('builder-publish')).toBeEnabled()
-  })
-
-  it('shows a publication that no longer verifies as not counting, and publishes the version again', async () => {
-    mountBuilder({
-      publication: {
-        content_hash: 'h', signer_account_id: 'acct-3', signed_at: '2030-05-06T07:08:09Z', signature: 'x',
-        workflow_bindings: [],
-      },
-      publication_state: { verifies: false, reason: 'revoked', message: 'An administrator revoked what this version’s signer set up.' },
-    })
-    await screen.findByTestId('workflow-builder')
-    expect(screen.queryByTestId('publish-chip')).toBeNull()
-    expect(screen.getByTestId('publish-not-counting')).toHaveTextContent('Publication no longer counts')
-    expect(screen.getByTestId('publish-not-counting')).toHaveTextContent('An administrator revoked what this version’s signer set up.')
-    const btn = screen.getByTestId('builder-publish')
-    expect(btn).toBeEnabled()
-    expect(btn).toHaveTextContent('Publish again')
-
-    fireEvent.click(btn)
-    expect(await screen.findByTestId('publish-chip')).toHaveTextContent('acct-7')
-    expect(screen.queryByTestId('publish-not-counting')).toBeNull()
-    expect(paths).toEqual([
-      '/api/v1/workflows/wf/versions/1.0.0/publish/begin',
-      '/api/v1/workflows/wf/versions/1.0.0/publish/finish',
-    ])
-    expect(screen.getByTestId('builder-publish')).toBeDisabled()
   })
 
   it('disables Publish for a new, unsaved workflow', async () => {

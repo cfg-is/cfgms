@@ -223,9 +223,7 @@ func TestTriggerGrantFire_RunsRestrictedGrantRuns(t *testing.T) {
 // that opened it when the execution finishes, and does not panic on the cleared store.
 func TestTriggerGrantFire_RunEndsAfterGrantStoreCleared(t *testing.T) {
 	slow := approvedVersion("1.0.0")
-	// The run must still be in progress when the grant store is cleared: long enough for
-	// a fire on a loaded runner (500ms was not, on a Windows runner), inside waitDoneIn's bound.
-	slow.Steps[0].Delay.Duration = 5 * time.Second
+	slow.Steps[0].Delay.Duration = 500 * time.Millisecond
 	f, alice, grantID := newGrantFireFixture(t, slow)
 	saved := f.server.AutomationGrantStore()
 	t.Cleanup(func() { f.server.SetAutomationGrantStore(saved) })

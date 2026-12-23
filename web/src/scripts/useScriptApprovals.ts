@@ -50,17 +50,6 @@ export interface ScriptApprovalEntry {
   /** Why a version is denied; empty when the server gives none. */
   reason: string
   approval: ApprovalInfo | null
-  /**
-   * Whether the stored approval still counts as a person's tap for run now (and for the
-   * version's one-step workflow under a trigger or grant), as the controller decides it;
-   * null when there is no approval or the server does not say. It is not the approval
-   * state: in approve mode, and in signed mode when the owner tenant trusts no keys or
-   * the version carries no signature, a workflow's script step counts a stored approval
-   * by its presence. One that does not count (run_now_reason says why) is renewed by another
-   * person approving the version again.
-   */
-  counts_for_run_now: boolean | null
-  run_now_reason: string
 }
 
 export interface PendingScriptChange {
@@ -76,12 +65,8 @@ export interface PendingScriptChange {
   diff_unavailable: string
 }
 
-/**
- * note is set when the approval was recorded but the script will not yet run under an
- * automation grant. summary is set when an approve answer did not simply store the
- * caller's approval: it names the stored approval that was kept, or the one replaced.
- */
-export type ActionResult = { ok: true; note?: string; summary?: string } | { ok: false; error: string }
+/** note is set when the approval was recorded but the script will not yet run under an automation grant. */
+export type ActionResult = { ok: true; note?: string } | { ok: false; error: string }
 
 // ── Parse helpers ─────────────────────────────────────────────────────────────
 
@@ -128,8 +113,6 @@ export function parseApprovalEntry(value: unknown): ScriptApprovalEntry | null {
     state: parseState(r.state),
     reason: str(r.reason),
     approval: parseApprovalInfo(r.approval),
-    counts_for_run_now: typeof r.counts_for_run_now === 'boolean' ? r.counts_for_run_now : null,
-    run_now_reason: str(r.run_now_reason),
   }
 }
 
@@ -216,41 +199,15 @@ function thrownMessage(cause: unknown): string {
 
 // ── Mutations ─────────────────────────────────────────────────────────────────
 
-/**
- * The line an approve answer is shown with when it did not simply store the caller's
- * approval, from the answer's outcome: already_approved (a stored approval that still
- * counts was kept; approval names it) or renewed (the caller's approval replaced one that
- * no longer counted; replaced names it). Undefined otherwise. The caller is never named as
- * the approver of an approval that was not stored.
- */
-export function approvalOutcomeSummary(body: Record<string, unknown> | null): string | undefined {
-  if (body === null) return undefined
-  const outcome = str(body.outcome)
-  const kept = outcome === 'already_approved' ? parseApprovalInfo(body.approval) : null
-  if (kept !== null) {
-    return `Already approved by ${kept.approved_by} at ${kept.approved_at}; that approval is kept and yours was not stored.`
-  }
-  const replaced = outcome === 'renewed' ? parseApprovalInfo(body.replaced) : null
-  if (replaced !== null) {
-    return `Approval recorded; it replaces the approval by ${replaced.approved_by} at ${replaced.approved_at}, which no longer counted.`
-  }
-  return undefined
-}
-
-/** The body of an approve answer, or null when it is not readable. */
-export async function approveAnswerBody(response: Response): Promise<Record<string, unknown> | null> {
+/** The note of an approval answer, or undefined when it carries none or is not readable. */
+async function approvalNote(response: Response): Promise<string | undefined> {
   try {
-    return record(unwrapEnvelope<unknown>(await response.json()))
+    const body = record(unwrapEnvelope<unknown>(await response.json()))
+    const note = body === null ? '' : str(body.note)
+    return note === '' ? undefined : note
   } catch {
-    return null
+    return undefined
   }
-}
-
-/** The note and outcome summary of an approval answer; each undefined when absent. */
-async function approvalAnswer(response: Response): Promise<{ note?: string; summary?: string }> {
-  const body = await approveAnswerBody(response)
-  const note = body === null ? '' : str(body.note)
-  return { note: note === '' ? undefined : note, summary: approvalOutcomeSummary(body) }
 }
 
 /**
@@ -272,7 +229,7 @@ export async function approveScriptVersion(
         content_hash: entry.content_hash,
       }),
     })
-    if (response.ok) return { ok: true, ...(await approvalAnswer(response)) }
+    if (response.ok) return { ok: true, note: await approvalNote(response) }
     return { ok: false, error: await refusal(response, 'Approval failed', 'nothing was approved') }
   } catch (cause: unknown) {
     return { ok: false, error: thrownMessage(cause) }

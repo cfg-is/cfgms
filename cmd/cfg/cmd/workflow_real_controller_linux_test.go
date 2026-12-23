@@ -49,7 +49,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"strings"
 	"testing"
 	"time"
 
@@ -583,59 +582,4 @@ func TestWorkflowVerbs_AgainstRealController(t *testing.T) {
 			assert.Empty(t, c.runAuditRows(t, tn, name), "nothing ran in %s", tn)
 		}
 	})
-}
-
-// TestWorkflowPublicationReason_AgainstRealController: msp-admin publishes child and a
-// caller that calls it through cfg; once child's stored content changes under its
-// publication, `cfg workflow list` notes on the caller to publish child 1.0.0 first, and
-// `cfg workflow execute` of the caller says why it was refused and names child at the
-// version bound. Publishing child, then the caller, again through cfg (a version already
-// published is published again) clears the note.
-func TestWorkflowPublicationReason_AgainstRealController(t *testing.T) {
-	c := startWorkflowRealController(t)
-	const child, caller = "reason-child", "reason-caller"
-	c.seedWorkflow(t, journeyTenant, child)
-	vw, err := workflow.SavedVersion(workflow.Workflow{Name: caller, Version: wfRealVersion, Steps: []workflow.Step{
-		{Name: "call", Type: workflow.StepTypeWorkflow, WorkflowCall: &workflow.WorkflowCallConfig{WorkflowName: child}},
-	}}, false)
-	require.NoError(t, err)
-	store := workflow.NewWorkflowStore(c.ctrl.GetConfigStore(), journeyTenant)
-	require.NoError(t, store.StoreWorkflow(context.Background(), vw))
-	publish := func(name string) {
-		t.Helper()
-		ran, err := c.runWorkflowAs(t, wfRealAdmin, "publish", name, wfRealVersion)
-		require.NoError(t, err, ran.all())
-	}
-	noteOf := func() string {
-		t.Helper()
-		ran, err := c.runWorkflowAs(t, wfRealAdmin, "list")
-		require.NoError(t, err, ran.all())
-		for _, line := range strings.Split(ran.stdout, "\n") {
-			if strings.HasPrefix(line, caller+" ") {
-				return line
-			}
-		}
-		t.Fatalf("no %s row in: %s", caller, ran.stdout)
-		return ""
-	}
-	publish(child)
-	publish(caller)
-	// No list here: the controller keeps a listed state for workflow.PublicationStateTTL,
-	// so a list now would show the caller verifying until it expires.
-
-	stored, err := c.storedWorkflow(t, journeyTenant, child, wfRealVersion)
-	require.NoError(t, err)
-	stored.Steps = []workflow.Step{{Name: "changed", Type: workflow.StepTypeDelay, Delay: &workflow.DelayConfig{Duration: 10 * time.Millisecond}}}
-	require.NoError(t, store.StoreWorkflow(context.Background(), stored))
-
-	assert.Contains(t, noteOf(), "publish again after: "+child+" 1.0.0 (called_not_verified)")
-	ran, err := c.runWorkflowAs(t, wfRealAdmin, "execute", caller)
-	require.Error(t, err, ran.all())
-	assert.Contains(t, err.Error(), "("+child+" version 1.0.0)")
-	assert.Contains(t, err.Error(), "Publish "+child+" (bound at 1.0.0) first")
-	assert.Contains(t, err.Error(), "WORKFLOW_PUBLICATION_NOT_VERIFIED")
-
-	publish(child)
-	publish(caller)
-	assert.NotContains(t, noteOf(), "publish again", "published again bottom up, the caller verifies")
 }

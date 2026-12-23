@@ -85,12 +85,6 @@ func (c *countingConfigStore) DeleteConfig(ctx context.Context, k *cfgconfig.Con
 	return c.ConfigStore.DeleteConfig(ctx, k)
 }
 
-// AtomicLockRoot passes the store's lock directory through: an approval is written by
-// an atomic update (ContentApprovalStore.StoreApprovalIfUnchanged).
-func (c *countingConfigStore) AtomicLockRoot() string {
-	return c.ConfigStore.(cfgconfig.AtomicLockDirProvider).AtomicLockRoot()
-}
-
 // namespaceFailStore fails reads in one namespace only.
 type namespaceFailStore struct {
 	cfgconfig.ConfigStore
@@ -102,11 +96,6 @@ func (n namespaceFailStore) GetConfig(ctx context.Context, k *cfgconfig.ConfigKe
 		return nil, errors.New("backend unavailable")
 	}
 	return n.ConfigStore.GetConfig(ctx, k)
-}
-
-// AtomicLockRoot passes the store's lock directory through.
-func (n namespaceFailStore) AtomicLockRoot() string {
-	return n.ConfigStore.(cfgconfig.AtomicLockDirProvider).AtomicLockRoot()
 }
 
 type evalEnv struct {

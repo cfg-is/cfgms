@@ -20,25 +20,8 @@ import (
 const PublishPermission = "workflow:publish"
 
 // ErrPublicationInvalid is returned, wrapped, whenever a workflow version has no
-// Publication or its Publication does not verify. Callers must refuse every cause alike;
-// the causes below are also wrapped so that a refusal can say why
-// (DescribePublicationFailure).
+// Publication or its Publication does not verify. Callers must treat every cause alike.
 var ErrPublicationInvalid = errors.New("workflow publication is not valid")
-
-// ErrPublicationCallsNotBound is wrapped, beside ErrPublicationInvalid, when a stored
-// Publication's workflow bindings do not name exactly the workflows the version calls:
-// for example a calling version published before publications signed the workflows
-// they call.
-var ErrPublicationCallsNotBound = errors.New("a called workflow is not bound")
-
-// ErrPublicationRevoked is wrapped, beside ErrPublicationInvalid, when an administrator's
-// revocation of what the signer set up reaches the Publication (PublicationRevoked).
-var ErrPublicationRevoked = errors.New("what the signer set up was revoked")
-
-// ErrPublicationCheckUnavailable is wrapped, beside ErrPublicationInvalid, when the
-// revocation record or the signer account could not be read: the Publication does not
-// verify, and nothing was found wrong with it.
-var ErrPublicationCheckUnavailable = errors.New("the publication could not be checked")
 
 // PublicationSigner is the signer account as the controller holds it right now: the live
 // account, or the record the controller keeps of a deleted one. It verifies a stored
@@ -132,7 +115,7 @@ func VerifyPublication(ctx context.Context, tenantID string, vw *VersionedWorkfl
 		return fmt.Errorf("%w: verifier is not wired", ErrPublicationInvalid)
 	}
 	if !workflowBindingsMatchCalls(vw, vw.Publication.WorkflowBindings) {
-		return fmt.Errorf("%w: %w", ErrPublicationInvalid, ErrPublicationCallsNotBound)
+		return fmt.Errorf("%w: a called workflow is not bound", ErrPublicationInvalid)
 	}
 	env, err := publishedEnvelope(tenantID, vw)
 	if err != nil {
@@ -168,14 +151,14 @@ func verifyPublicationSigner(ctx context.Context, env operatorpayload.Envelope, 
 	}
 	revokedAt, found, err := revocationLookup(ctx, p.SignerAccountID)
 	if err != nil {
-		return fmt.Errorf("%w: signer revocation lookup failed: %w: %v", ErrPublicationInvalid, ErrPublicationCheckUnavailable, err)
+		return fmt.Errorf("%w: signer revocation lookup failed: %v", ErrPublicationInvalid, err)
 	}
 	if found && PublicationRevoked(p, revokedAt) {
-		return fmt.Errorf("%w: %w", ErrPublicationInvalid, ErrPublicationRevoked)
+		return fmt.Errorf("%w: what the signer set up was revoked", ErrPublicationInvalid)
 	}
 	signer, err := accountLookup(ctx, p.SignerAccountID)
 	if err != nil {
-		return fmt.Errorf("%w: signer lookup failed: %w: %v", ErrPublicationInvalid, ErrPublicationCheckUnavailable, err)
+		return fmt.Errorf("%w: signer lookup failed: %v", ErrPublicationInvalid, err)
 	}
 	if signer == nil {
 		return fmt.Errorf("%w: signer account is unavailable", ErrPublicationInvalid)

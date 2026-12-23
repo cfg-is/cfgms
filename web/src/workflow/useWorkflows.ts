@@ -25,13 +25,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { apiFetch } from '../api/client.ts'
-import {
-  knownErrorSentence,
-  parsePublicationState,
-  readApiError,
-  type PublicationState,
-  type TenantLabeler,
-} from './workflowErrors.ts'
+import { knownErrorSentence, readApiError, type TenantLabeler } from './workflowErrors.ts'
 
 // ── Primitive coercers ────────────────────────────────────────────────────────
 
@@ -188,12 +182,6 @@ export interface VersionedWorkflow {
   /* Set on the owner's own entry while it shares a version with the tenants below. */
   shared?: WorkflowShare
   /*
-   * Whether the entry's publication verifies now, its bound called versions
-   * included, and if not why (Issue #6490). Absent for an unpublished version and
-   * for an entry an ancestor shares.
-   */
-  publication_state?: PublicationState
-  /*
    * Verbatim workflow JSON as the controller sent it — same contract as
    * WorkflowStep.raw. Editors consult it to detect stored fields that
    * CreateWorkflowRequest cannot carry back (on_failure, error_workflows,
@@ -249,8 +237,6 @@ export interface TriggerItem {
   /** Set when the controller stopped the trigger; reason is a fire-time code. */
   stopped?: { reason: string; at: string; by?: string }
   last_fire?: TriggerLastFire
-  /** The publication state of an enabled trigger's pinned version (Issue #6490). */
-  pinned_publication?: PublicationState
 }
 
 export interface TriggerLastFire {
@@ -265,8 +251,6 @@ export interface TriggerLastFire {
   since?: string
   /** One entry per tenant of the fire: its execution, or why it was not started. */
   runs?: { tenant: string; execution_id?: string; error_reason?: string }[]
-  /** Why the pinned version did not verify and what to publish first, on a refused fire. */
-  publication?: PublicationState
 }
 
 export interface TriggerScope {
@@ -442,7 +426,6 @@ export function parseVersionedWorkflow(value: unknown): VersionedWorkflow | null
     shared_version: str(r.shared_version) !== '' ? str(r.shared_version) : undefined,
     read_only: r.read_only === true,
     shared: parseWorkflowShare(r.shared) ?? undefined,
-    publication_state: parsePublicationState(r.publication_state) ?? undefined,
     raw: { ...r },
   }
 }
@@ -529,8 +512,6 @@ function parseLastFire(value: unknown): TriggerLastFire | null {
       return [run]
     })
   }
-  const publication = parsePublicationState(r.publication)
-  if (publication !== null) fire.publication = publication
   return fire
 }
 
@@ -559,8 +540,6 @@ function addTriggerOwnership(t: TriggerItem, r: Record<string, unknown>): Trigge
   }
   const lastFire = parseLastFire(r.last_fire)
   if (lastFire !== null) t.last_fire = lastFire
-  const pinned = parsePublicationState(r.pinned_publication)
-  if (pinned !== null) t.pinned_publication = pinned
   return t
 }
 

@@ -110,44 +110,6 @@ describe('WorkflowListView — data states', () => {
     expect(screen.getByText('wf-2')).toBeInTheDocument()
   })
 
-  it('says what to publish for an entry whose publication no longer verifies, and nothing for one that does', async () => {
-    const message = 'This version calls child 1.0.0, whose publication was revoked. Publish child again, then this version.'
-    fetchMock.mockResolvedValue(
-      makeWorkflowListResponse([
-        makeWorkflow({
-          name: 'parent',
-          publication_state: {
-            verifies: false,
-            reason: 'called_not_verified',
-            called: { name: 'child', version: '1.0.0' },
-            publish_first: [{ name: 'child', version: '1.0.0' }, { name: 'parent' }],
-            message,
-          },
-        }),
-        makeWorkflow({ name: 'fine', publication_state: { verifies: true } }),
-      ]),
-    )
-    renderWorkflowListView()
-    await waitFor(() => expect(screen.getAllByTestId('workflow-row')).toHaveLength(2))
-    const notes = screen.getAllByTestId('wf-publication-note')
-    expect(notes).toHaveLength(1)
-    expect(notes[0]).toHaveTextContent('Publish again after: child 1.0.0, then parent')
-    expect(screen.getByTestId('wf-publication-message')).toHaveTextContent(message)
-  })
-
-  it('renders a publication message as text, not markup', async () => {
-    const xss = '<img src=x onerror="window.__xssPub=1">'
-    fetchMock.mockResolvedValue(
-      makeWorkflowListResponse([
-        makeWorkflow({ publication_state: { verifies: false, reason: 'revoked', message: xss } }),
-      ]),
-    )
-    renderWorkflowListView()
-    const msg = await screen.findByTestId('wf-publication-message')
-    expect(msg.textContent).toBe(xss)
-    expect(msg.querySelector('img')).toBeNull()
-  })
-
   it('shows the workflow count in the toolbar', async () => {
     fetchMock.mockResolvedValue(
       makeWorkflowListResponse([makeWorkflow(), makeWorkflow({ name: 'wf-2' })]),

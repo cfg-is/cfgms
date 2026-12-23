@@ -106,9 +106,6 @@ type SetupError struct {
 	Kind    error
 	Reason  string
 	Message string
-	// Publication says why the pinned version does not verify and which called workflows
-	// to publish first; nil for a refusal about something else.
-	Publication *workflow.PublicationState
 }
 
 func (e *SetupError) Error() string { return e.Message }

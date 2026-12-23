@@ -55,14 +55,13 @@ type triggerStoppedView struct {
 
 // triggerLastFireView is the outcome of the last time a trigger fired.
 type triggerLastFireView struct {
-	Publication  *publicationStateView `json:"publication"`
-	At           *time.Time            `json:"at"`
-	Outcome      string                `json:"outcome"`
-	Reason       string                `json:"reason"`
-	Since        *time.Time            `json:"since"`
-	Targets      []string              `json:"targets"`
-	ExecutionIDs []string              `json:"execution_ids"`
-	FanoutID     string                `json:"fanout_id"`
+	At           *time.Time `json:"at"`
+	Outcome      string     `json:"outcome"`
+	Reason       string     `json:"reason"`
+	Since        *time.Time `json:"since"`
+	Targets      []string   `json:"targets"`
+	ExecutionIDs []string   `json:"execution_ids"`
+	FanoutID     string     `json:"fanout_id"`
 	Dropped      []struct {
 		Tenant string `json:"tenant"`
 		Reason string `json:"reason"`
@@ -149,9 +148,6 @@ func triggerRefusal(action, id string, res *workflowResult) error {
 		return fmt.Errorf("%s: controller returned status %d", action, e.status)
 	}
 	text += triggerRefusalDetail(e.code, e.message)
-	if why := publicationMessage(e.publication); why != "" {
-		text += ": " + why
-	}
 	if _, known := triggerCodeSentences[e.code]; known {
 		return fmt.Errorf("%s: %s (%s)", action, text, e.code)
 	}
@@ -309,9 +305,6 @@ func triggerLastFireRows(f *triggerLastFireView) [][]string {
 		line += ": " + triggerCodeSentence(f.Reason, "")
 	}
 	rows := [][]string{{"last_fire:", line}}
-	if why := publicationMessage(f.Publication); why != "" {
-		rows = append(rows, []string{"  publication:", why})
-	}
 	if f.Since != nil {
 		rows = append(rows, []string{"  since:", triggerTime(f.Since)})
 	}

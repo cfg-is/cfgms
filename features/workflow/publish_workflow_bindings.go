@@ -170,13 +170,12 @@ var ErrBoundWorkflowsUnavailable = errors.New("the workflows the version calls c
 // bindings to name exactly the workflows it calls), and its own bindings pass the same
 // way. It walks at most maxWorkflowNestingDepth workflows deep counting vw, as the
 // engine runs them, and at most maxComposedWorkflowsPerExecution bound versions in all;
-// a name that is already on the path (a cycle) fails. Every failure is a
-// *BoundWorkflowError, which wraps ErrBoundWorkflowNotVerified and names the binding at
-// fault, the path to it and the reason (a PublicationReason*), except a check that could
-// not be made (no store or verifier, a store read that failed other than for an absent
-// version), which wraps ErrBoundWorkflowsUnavailable. A version with no Publication, or
-// whose Publication binds nothing, passes: it is not asked to bind anything here. The
-// caller verifies vw's own Publication.
+// a name that is already on the path (a cycle) fails. Every failure wraps
+// ErrBoundWorkflowNotVerified, except a check that could not be made (no store or
+// verifier, a store read that failed other than for an absent version), which wraps
+// ErrBoundWorkflowsUnavailable. A version with no Publication, or whose Publication binds
+// nothing, passes: it is not asked to bind anything here. The caller verifies vw's own
+// Publication.
 func VerifyBoundWorkflows(ctx context.Context, tenantID string, vw *VersionedWorkflow, lookup WorkflowBindingLookup) error {
 	if vw == nil || vw.Publication == nil || len(vw.Publication.WorkflowBindings) == 0 {
 		return nil
@@ -185,23 +184,8 @@ func VerifyBoundWorkflows(ctx context.Context, tenantID string, vw *VersionedWor
 		return fmt.Errorf("%w: no workflow store is available", ErrBoundWorkflowsUnavailable)
 	}
 	walk := &boundWalk{store: NewWorkflowStore(lookup.ConfigStore, tenantID), verify: lookup.Verify}
-	return walk.check(ctx, vw, []string{vw.Name}, nil)
+	return walk.check(ctx, vw, []string{vw.Name})
 }
-
-// BoundWorkflowError is a VerifyBoundWorkflows failure: Binding is the binding at fault,
-// held by the calling version itself when Path is empty, else by the version the last
-// binding of Path names; Path is the bindings from the calling version down to that
-// holder, outermost first. Reason is the PublicationReason* that says why. Its text is
-// the wrapped detail, which wraps ErrBoundWorkflowNotVerified.
-type BoundWorkflowError struct {
-	Reason  string
-	Binding WorkflowBinding
-	Path    []WorkflowBinding
-	err     error
-}
-
-func (e *BoundWorkflowError) Error() string { return e.err.Error() }
-func (e *BoundWorkflowError) Unwrap() error { return e.err }
 
 // boundWalk is one VerifyBoundWorkflows walk: the store the bound versions are read
 // from, the verifier, and the count of bound versions checked so far.
@@ -211,32 +195,25 @@ type boundWalk struct {
 	visited int
 }
 
-// fault is the *BoundWorkflowError of binding b, held at the end of path, for reason,
-// whose text is format and args wrapping ErrBoundWorkflowNotVerified.
-func fault(reason string, b WorkflowBinding, path []WorkflowBinding, format string, args ...any) error {
-	return &BoundWorkflowError{Reason: reason, Binding: b, Path: slices.Clone(path),
-		err: fmt.Errorf("%w: "+format, append([]any{ErrBoundWorkflowNotVerified}, args...)...)}
-}
-
 // check checks each binding of vw's Publication; chain is the path of names from the
-// outermost version to vw, and path the bindings that lead to vw.
-func (w *boundWalk) check(ctx context.Context, vw *VersionedWorkflow, chain []string, path []WorkflowBinding) error {
+// outermost version to vw.
+func (w *boundWalk) check(ctx context.Context, vw *VersionedWorkflow, chain []string) error {
 	for _, b := range vw.Publication.WorkflowBindings {
 		switch {
 		case slices.Contains(chain, b.Name):
-			return fault(PublicationReasonCallsOverLimit, b, path, "workflow %q calls itself through %v", b.Name, chain)
+			return fmt.Errorf("%w: workflow %q calls itself through %v", ErrBoundWorkflowNotVerified, b.Name, chain)
 		case len(chain) >= maxWorkflowNestingDepth:
-			return fault(PublicationReasonCallsOverLimit, b, path, "workflow %q would nest deeper than %d workflows", b.Name, maxWorkflowNestingDepth)
+			return fmt.Errorf("%w: workflow %q would nest deeper than %d workflows", ErrBoundWorkflowNotVerified, b.Name, maxWorkflowNestingDepth)
 		}
 		w.visited++
 		if w.visited > maxComposedWorkflowsPerExecution {
-			return fault(PublicationReasonCallsOverLimit, b, path, "more than %d bound workflows", maxComposedWorkflowsPerExecution)
+			return fmt.Errorf("%w: more than %d bound workflows", ErrBoundWorkflowNotVerified, maxComposedWorkflowsPerExecution)
 		}
-		callee, err := w.load(ctx, b, path)
+		callee, err := w.load(ctx, b)
 		if err != nil {
 			return err
 		}
-		if err := w.check(ctx, callee, append(slices.Clone(chain), b.Name), append(slices.Clone(path), b)); err != nil {
+		if err := w.check(ctx, callee, append(slices.Clone(chain), b.Name)); err != nil {
 			return err
 		}
 	}
@@ -244,79 +221,25 @@ func (w *boundWalk) check(ctx context.Context, vw *VersionedWorkflow, chain []st
 }
 
 // load reads exactly the version b binds and requires it to be the bound content with a
-// Publication that verifies now. A bound version that is the bound content but whose own
-// bindings differ from the ones bound is called_bindings_hash_missing when b carries no
-// bindings hash and called_bindings_changed otherwise, unless that version's own
-// Publication does not verify, which is called_not_verified: it must be published first.
-func (w *boundWalk) load(ctx context.Context, b WorkflowBinding, path []WorkflowBinding) (*VersionedWorkflow, error) {
+// Publication that verifies now.
+func (w *boundWalk) load(ctx context.Context, b WorkflowBinding) (*VersionedWorkflow, error) {
 	sv, err := ParseSemanticVersion(b.Version)
 	if err != nil {
-		return nil, fault(PublicationReasonCalledNotVerified, b, path, "workflow %q has no version %q", b.Name, b.Version)
+		return nil, fmt.Errorf("%w: workflow %q has no version %q", ErrBoundWorkflowNotVerified, b.Name, b.Version)
 	}
 	callee, err := w.store.GetWorkflow(ctx, b.Name, *sv)
 	if err != nil && !errors.Is(err, cfgconfig.ErrConfigNotFound) {
 		return nil, fmt.Errorf("%w: workflow %q version %s: %v", ErrBoundWorkflowsUnavailable, b.Name, b.Version, err)
 	}
 	if err != nil || callee == nil {
-		return nil, fault(PublicationReasonCalledNotVerified, b, path, "workflow %q version %s is not stored", b.Name, b.Version)
+		return nil, fmt.Errorf("%w: workflow %q version %s is not stored", ErrBoundWorkflowNotVerified, b.Name, b.Version)
 	}
-	check := publicationCheckOf(ctx, w, callee)
 	if err := matchesBinding(callee, b); err != nil {
-		return nil, fault(bindingMismatchReason(callee, b, check), b, path, "%v", err)
+		return nil, fmt.Errorf("%w: %v", ErrBoundWorkflowNotVerified, err)
 	}
-	if check != calleeVerified {
-		reason := PublicationReasonCalledNotVerified
-		if check == calleeUnchecked {
-			reason = PublicationReasonUnavailable
-		}
-		return nil, fault(reason, b, path,
-			"workflow %q version %s is not published or its publication does not verify", b.Name, b.Version)
+	if callee.Publication == nil || w.verify(ctx, w.store.TenantID(), callee) != nil {
+		return nil, fmt.Errorf("%w: workflow %q version %s is not published or its publication does not verify",
+			ErrBoundWorkflowNotVerified, b.Name, b.Version)
 	}
 	return callee, nil
-}
-
-// Outcomes of checking a bound version's own Publication.
-const (
-	calleeVerified = iota
-	calleeNotVerified
-	// calleeUnchecked: the check could not be made (ErrPublicationCheckUnavailable).
-	// The walk still fails, as for a Publication that does not verify; only the reason
-	// it gives is unavailable.
-	calleeUnchecked
-)
-
-// publicationCheckOf checks callee's own Publication through w.verify.
-func publicationCheckOf(ctx context.Context, w *boundWalk, callee *VersionedWorkflow) int {
-	if callee.Publication == nil {
-		return calleeNotVerified
-	}
-	err := w.verify(ctx, w.store.TenantID(), callee)
-	switch {
-	case err == nil:
-		return calleeVerified
-	case errors.Is(err, ErrPublicationCheckUnavailable):
-		return calleeUnchecked
-	}
-	return calleeNotVerified
-}
-
-// bindingMismatchReason is the reason a stored callee does not match b
-// (matchesBinding failed): called_not_verified when it is not the bound content;
-// unavailable when its own Publication could not be checked; called_not_verified when
-// that Publication does not verify; else its own bindings differ from the ones bound,
-// called_bindings_hash_missing when b carries no bindings hash and
-// called_bindings_changed when it does.
-func bindingMismatchReason(callee *VersionedWorkflow, b WorkflowBinding, check int) string {
-	hash, err := CanonicalWorkflowHash(callee)
-	switch {
-	case err != nil || hash != b.ContentHash:
-		return PublicationReasonCalledNotVerified
-	case check == calleeUnchecked:
-		return PublicationReasonUnavailable
-	case check != calleeVerified:
-		return PublicationReasonCalledNotVerified
-	case b.BindingsHash == "":
-		return PublicationReasonCalledBindingsHashMissing
-	}
-	return PublicationReasonCalledBindingsChanged
 }

@@ -350,9 +350,8 @@ func (s *Server) recordScriptPublication(ctx context.Context, tenant string, p *
 // scriptVersionPublished reports whether a person published vs, held in owner's
 // library, with a tap (Epic #6900): a publication record bound to its approval hash
 // now (recordScriptPublication), or an approval given with a tap (approve-tap, bound to
-// the same hash), that still stands (personRecordStands, through approvalStands for an
-// approval: the person's account still exists and what they set up was not revoked after
-// they made it). Whether that person
+// the same hash), that still stands (personRecordStands: the person's account still
+// exists and what they set up was not revoked after they made it). Whether that person
 // is enabled now, or holds script:publish or content-approval:approve now, is not read
 // (Epic #6490): the same rule as a workflow publication. It is the one decision that
 // lets the version run now as its one-step workflow; nothing is cached, every record is
@@ -374,7 +373,7 @@ func (s *Server) scriptVersionPublished(ctx context.Context, owner string, vs *s
 	if err != nil || approval == nil {
 		return false, err
 	}
-	return s.approvalStands(ctx, approval)
+	return s.personRecordStands(ctx, approval.ApprovedBy, approval.ApprovedAt)
 }
 
 // scriptVersionRef names one script version of owner's library bound to its approval

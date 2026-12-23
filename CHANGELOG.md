@@ -377,36 +377,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   creator is not taken as the owner. `POST /api/v1/triggers` and the claim need `workflow_version`, an
   exact published version of the workflow, and a trigger runs that version instead of the latest. Run now
   of a trigger the check refuses answers `409` with the reason as `code` (Issue #6490).
-- A refused start or trigger fire of a published workflow version whose publication does not
-  verify now, or does not bind the workflows it calls, says why and what to publish (Issue #6490).
-  The refusal carries a `publication` state with a `reason` (`calls_not_bound`,
-  `called_not_verified`, `called_bindings_hash_missing`, `called_bindings_changed`,
-  `calls_over_limit`, `revoked`, `not_verified`, `not_published`, `unavailable`,
-  `pinned_content_changed`) and, where the caller acts in the tenant that holds the version, the
-  called workflow at fault with its bound version and the workflows to publish first (bottom up, in
-  order, for the reasons about a bound version; in no particular order for `calls_not_bound` and
-  `not_published`); on the automation grant route and for a start or trigger run now a script asks
-  through the relay, only when the run's authority also holds `workflow:list` there. A client
-  running a version through a share sees none of it, and an answer without names reads `revoked` as
-  `not_verified`. It is on the execute route (top-level `publication`), the automation grant route
-  (`error.details.publication`), trigger run now and setup refusals, and a trigger's
-  `last_fire.publication`. A trigger set-up or claim of a version whose own publication does not
-  verify still answers `version_not_published`, and a refusal the engine makes at admission
-  carries no state. `GET /api/v1/workflows` gives each listed published version, other than one
-  an ancestor shares, its `publication_state`, and `GET /api/v1/triggers` gives each active
-  trigger with a pinned version, other than a script's one-step workflow or a pinned version that
-  cannot be read, its `pinned_publication` (`pinned_content_changed` when the pinned version was
-  published again with other content). `cfg workflow list` shows it in NOTE, `cfg workflow trigger
-  list` in ATTENTION, `cfg workflow execute` and the `cfg workflow trigger` commands print the
-  message, and the web workflow list, trigger panel and builder show it; the builder offers to
-  publish again a version whose publication no longer counts (not one whose check could not be
-  made). The controller keeps a computed state for 30 seconds for the lists and a trigger's
-  refusals; a start always checks again. What is refused, the refusal codes, the audit records and
-  the run-record texts are unchanged. Upgrading: a version published before publications bound the
-  workflows it calls (`calls_not_bound`), or that binds a called version that itself calls
-  workflows without the hash of that version's bindings (`called_bindings_hash_missing`), stays
-  refused until it is published again; publish the called workflows first, from the bottom up, then
-  each caller.
 
 ### Fixed
 

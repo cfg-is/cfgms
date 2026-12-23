@@ -113,41 +113,6 @@ describe('approveWorkflowVersion', () => {
     expect(await approveWorkflowVersion(entry)).toEqual({ ok: false, error: 'Hash does not match' })
   })
 
-  it('names the stored approver when the stored approval was kept', async () => {
-    fetchMock.mockResolvedValue(
-      json(
-        200,
-        envelope({
-          state: 'approved',
-          outcome: 'already_approved',
-          approval: { approved_by: 'acct-a', approved_at: '2026-12-01T10:00:00Z', method: 'approve-tap' },
-        }),
-      ),
-    )
-    expect(await approveWorkflowVersion(entry)).toEqual({
-      ok: true,
-      summary: 'Already approved by acct-a at 2026-12-01T10:00:00Z; that approval is kept and yours was not stored.',
-    })
-  })
-
-  it('names the approval a renewed approval replaced', async () => {
-    fetchMock.mockResolvedValue(
-      json(
-        201,
-        envelope({
-          state: 'approved',
-          outcome: 'renewed',
-          approval: { approved_by: 'acct-b', approved_at: '2026-12-02T10:00:00Z', method: 'approve-tap' },
-          replaced: { approved_by: 'acct-a', approved_at: '2026-12-01T10:00:00Z', method: 'approve-tap' },
-        }),
-      ),
-    )
-    expect(await approveWorkflowVersion(entry)).toEqual({
-      ok: true,
-      summary: 'Approval recorded; it replaces the approval by acct-a at 2026-12-01T10:00:00Z, which no longer counted.',
-    })
-  })
-
   it('falls back to the status when the refusal has no message', async () => {
     fetchMock.mockResolvedValue(new Response('nope', { status: 500 }))
     expect(await approveWorkflowVersion(entry)).toEqual({ ok: false, error: 'Approval failed — 500' })
