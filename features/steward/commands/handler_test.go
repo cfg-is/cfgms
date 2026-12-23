@@ -13,6 +13,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -20,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -149,25 +151,20 @@ func (m *memCommandStore) UpdateDeliveryStatus(_ context.Context, id string, sta
 }
 
 // ListPendingDeliveries mirrors the contract's tenant scoping: results are
-// limited to records stamped with stewardTenant or one of its ancestors, so a
-// record left behind by a previous tenant binding is not returned.
-func (m *memCommandStore) ListPendingDeliveries(_ context.Context, stewardID, stewardTenant string) ([]*business.CommandRecord, error) {
+// limited to records labelled with a tenant in tenantChain, so a record left
+// behind by a previous tenant binding is not returned.
+func (m *memCommandStore) ListPendingDeliveries(_ context.Context, stewardID string, tenantChain []string) ([]*business.CommandRecord, error) {
 	if stewardID == "" {
 		return nil, business.ErrCommandStewardIDRequired
 	}
-	if stewardTenant == "" {
+	if len(tenantChain) == 0 || slices.Contains(tenantChain, "") {
 		return nil, business.ErrCommandTenantIDRequired
 	}
-	allowed := make(map[string]struct{})
-	for _, tenant := range business.TenantPathChain(stewardTenant) {
-		allowed[tenant] = struct{}{}
-	}
-
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var out []*business.CommandRecord
 	for _, rec := range m.records {
-		if _, ok := allowed[rec.TenantID]; !ok {
+		if !slices.Contains(tenantChain, rec.TenantID) {
 			continue
 		}
 		if rec.StewardID == stewardID && rec.DeliveryStatus == business.DeliveryStatusPending {
@@ -2151,4 +2148,143 @@ func TestExecuteCommand_HandlerPanic_RecoveredAndNextCommandRuns(t *testing.T) {
 	}
 	require.NotNil(t, failed, "a panicking command must be reported failed")
 	assert.Equal(t, "command handler panicked", failed.Details["error"])
+}
+
+// ---------------------------------------------------------------------------
+// Signing certificate pushes in progress
+// ---------------------------------------------------------------------------
+
+func signingPushInProgress(h *Handler) bool {
+	done, _ := (&SignatureCheckError{handler: h}).SigningPush()
+	return done != nil
+}
+
+func TestSigningPush_InProgressUntilHandlerReturns(t *testing.T) {
+	for name, finish := range map[string]func() error{
+		"success": func() error { return nil },
+		"error":   func() error { return errors.New("identity not saved") },
+		"panic":   func() error { panic("push exploded") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			signer, verifier := newTestSignerVerifier(t)
+			reporting := make(chan struct{})
+			reported := make(chan struct{})
+			var h *Handler
+			h, err := New(&Config{
+				StewardID: "steward-test", Logger: newTestLogger(t), Verifier: verifier,
+				OnStatus: func(_ context.Context, e *cpTypes.Event) {
+					if e.Type == cpTypes.EventCommandReceived {
+						assert.True(t, signingPushInProgress(h), "a push counts before its handler starts")
+						return
+					}
+					close(reporting)
+					<-reported
+				},
+			})
+			require.NoError(t, err)
+			entered, release := make(chan struct{}), make(chan struct{})
+			h.RegisterHandler(cpTypes.CommandPushSigningCert, func(context.Context, *cpTypes.Command) error {
+				close(entered)
+				<-release
+				return finish()
+			})
+			require.False(t, signingPushInProgress(h))
+
+			require.NoError(t, h.HandleCommand(context.Background(), signTestCommand(t, signer, &cpTypes.Command{
+				ID: "push", Type: cpTypes.CommandPushSigningCert, StewardID: "steward-test", Timestamp: time.Now(),
+			})))
+			<-entered
+			require.True(t, signingPushInProgress(h))
+
+			close(release)
+			<-reporting
+			assert.False(t, signingPushInProgress(h), "a slow report must not prolong the push")
+			close(reported)
+			h.Wait()
+			assert.False(t, signingPushInProgress(h))
+		})
+	}
+}
+
+// Two pushes overlap: the wait signal comes when the last one has ended.
+func TestSigningPush_InProgressUntilLastPushEnds(t *testing.T) {
+	h := newTestHandler(t, nil)
+	release := map[string]chan struct{}{"push-1": make(chan struct{}), "push-2": make(chan struct{})}
+	h.RegisterHandler(cpTypes.CommandPushSigningCert, func(_ context.Context, cmd *cpTypes.Command) error {
+		<-release[cmd.ID]
+		return nil
+	})
+	for id := range release {
+		require.NoError(t, h.HandleCommand(context.Background(), testSignedCommand(id, cpTypes.CommandPushSigningCert)))
+	}
+	ended, _ := (&SignatureCheckError{handler: h}).SigningPush()
+	require.NotNil(t, ended)
+
+	close(release["push-1"])
+	require.Eventually(t, func() bool {
+		h.mu.RLock()
+		defer h.mu.RUnlock()
+		return h.signingPushes == 1
+	}, 10*time.Second, time.Millisecond)
+	select {
+	case <-ended:
+		t.Fatal("one push is still in progress")
+	default:
+	}
+	close(release["push-2"])
+	select {
+	case <-ended:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the last push ended without a signal")
+	}
+	h.Wait()
+}
+
+func TestSigningPush_UnauthenticatedPushAndOtherCommandsNeverCount(t *testing.T) {
+	signer, verifier := newTestSignerVerifier(t)
+	otherSigner, _ := newTestSignerVerifier(t)
+	var h *Handler
+	h, err := New(&Config{
+		StewardID: "steward-test", Logger: newTestLogger(t), Verifier: verifier,
+		OnStatus: func(context.Context, *cpTypes.Event) {
+			assert.False(t, signingPushInProgress(h))
+		},
+	})
+	require.NoError(t, err)
+	h.RegisterHandler(cpTypes.CommandSyncConfig, func(context.Context, *cpTypes.Command) error {
+		assert.False(t, signingPushInProgress(h))
+		return nil
+	})
+
+	push := &cpTypes.Command{ID: "bad-push", Type: cpTypes.CommandPushSigningCert, StewardID: "steward-test", Timestamp: time.Now()}
+	err = h.HandleCommand(context.Background(), signTestCommand(t, otherSigner, push))
+	var checkErr *SignatureCheckError
+	require.ErrorAs(t, err, &checkErr)
+	require.ErrorIs(t, err, ErrUnauthenticatedCommand)
+	inProgress, changed := checkErr.SigningPush()
+	assert.Nil(t, inProgress)
+	assert.False(t, changed)
+
+	require.NoError(t, h.HandleCommand(context.Background(), signTestCommand(t, signer, &cpTypes.Command{
+		ID: "sync", Type: cpTypes.CommandSyncConfig, StewardID: "steward-test", Timestamp: time.Now(),
+	})))
+	h.Wait()
+
+	h.UpdateVerifier(verifier)
+	_, changed = checkErr.SigningPush()
+	assert.True(t, changed, "a verifier replaced after the failed check must show")
+}
+
+// The provider recovers a panic raised while a push is dispatched and keeps running,
+// so the push must not stay in progress.
+func TestSigningPush_PanicBeforeHandlerStartsEndsThePush(t *testing.T) {
+	h, err := New(&Config{
+		StewardID: "steward-test", Logger: newTestLogger(t),
+		OnStatus: func(context.Context, *cpTypes.Event) { panic("status exploded") },
+	})
+	require.NoError(t, err)
+	assert.Panics(t, func() {
+		_ = h.HandleCommand(context.Background(), testSignedCommand("push", cpTypes.CommandPushSigningCert))
+	})
+	assert.False(t, signingPushInProgress(h))
 }

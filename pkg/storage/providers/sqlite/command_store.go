@@ -8,6 +8,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
@@ -308,32 +310,32 @@ func (s *SQLiteCommandStore) UpdateDeliveryStatus(
 // DeliveryStatus is still pending (Issue #3757) — the set a steward drains on
 // reconnect.
 //
-// The query is scoped to stewardTenant and its ancestor tenants as well as to
-// steward_id. steward_id on its own is not a tenant boundary: a steward can be
-// moved between tenants (Issue #2341) while its older rows keep the tenant_id
+// The query is scoped to tenantChain, the steward's tenant and its ancestors, as
+// well as to steward_id. steward_id on its own is not a tenant boundary: a steward
+// can be moved between tenants (Issue #2341) while its older rows keep the tenant_id
 // they were written under, and SQLite has no row-level security to compensate.
-func (s *SQLiteCommandStore) ListPendingDeliveries(ctx context.Context, stewardID, stewardTenant string) ([]*business.CommandRecord, error) {
+func (s *SQLiteCommandStore) ListPendingDeliveries(ctx context.Context, stewardID string, tenantChain []string) ([]*business.CommandRecord, error) {
 	if stewardID == "" {
 		return nil, business.ErrCommandStewardIDRequired
 	}
-	if stewardTenant == "" {
+	if len(tenantChain) == 0 || slices.Contains(tenantChain, "") {
 		return nil, business.ErrCommandTenantIDRequired
 	}
 
-	// The tenant predicate is a fixed statement with bound parameters — no
-	// generated fragment, so nothing about the tenant path reaches the SQL text.
-	// It matches business.TenantPathChain exactly: the record's own tenant, or an
-	// ancestor of it, tested by prefix equality against the separator rather than
-	// LIKE (a tenant path containing % or _ would otherwise widen the match).
+	args := []interface{}{stewardID, string(business.DeliveryStatusPending)}
+	for _, tenantID := range tenantChain {
+		args = append(args, tenantID)
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(tenantChain)), ",")
+	// #nosec G202 -- placeholders is only "?" markers; all values are bound parameters.
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, type, steward_id, tenant_id, payload, status,
 		       issued_at, started_at, completed_at, result, error_message, issued_by,
 		       delivery_status, delivery_detail
 		FROM commands
 		WHERE steward_id = ? AND delivery_status = ?
-		  AND (tenant_id = ? OR substr(?, 1, length(tenant_id) + 1) = tenant_id || '/')
-		ORDER BY issued_at ASC`,
-		stewardID, string(business.DeliveryStatusPending), stewardTenant, stewardTenant)
+		  AND tenant_id IN (`+placeholders+`)
+		ORDER BY issued_at ASC`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: failed to list pending deliveries for %s: %w", stewardID, err)
 	}

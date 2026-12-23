@@ -35,7 +35,6 @@ import (
 	"github.com/cfgis/cfgms/features/config/signature"
 	"github.com/cfgis/cfgms/features/controller/api"
 	"github.com/cfgis/cfgms/features/controller/batchjob"
-	"github.com/cfgis/cfgms/features/controller/clusterregistry"
 	"github.com/cfgis/cfgms/features/controller/commands"
 	"github.com/cfgis/cfgms/features/controller/config"
 	"github.com/cfgis/cfgms/features/controller/credentials"
@@ -224,6 +223,7 @@ type Server struct {
 	clusterAwareSender              *internaldelivery.ClusterAwareSender        // ADR-031 Decision 3, Issue #3764: dispatch-path cluster fallback; nil outside cluster mode
 	admissionQueues                 *ingestAdmissionQueues                      // Issue #3759: per-tenant ingest admission gates, split by bucket-key trust level
 	heartbeatService                *heartbeat.Service
+	lostSweep                       *heartbeat.LostSweep // marks silent steward records lost; built when the heartbeat service starts
 	commandPublisher                *commands.Publisher
 	registrationTokenStore          pkgRegistration.Store
 	dataPlaneProvider               dataplaneInterfaces.DataPlaneProvider
@@ -481,10 +481,6 @@ func resolveWORMMarkerRoot(cfg *config.Config) string {
 	return filepath.Join(cfg.DataDir, "audit-worm-pending")
 }
 
-// makeHeartbeatStatusChangeCallback builds the OnStatusChange closure wired into
-// the heartbeat.Service. When a steward's liveness state changes, the callback
-// persists the new status to the durable StewardStore so that cfg steward list
-// and GET /api/v1/stewards reflect the change without a restart (Issue #2463).
 // newHeartbeatReceivedHook builds the per-heartbeat hook: it drains the steward's
 // pending jobs, persists its health reasons (written only when the set changes,
 // Issue #5651) and, when a routing table is configured, refreshes the steward's
@@ -810,6 +806,13 @@ func recordRoutingHeartbeat(routingStore business.RoutingStore, localNodeID, ste
 	}
 }
 
+// makeHeartbeatStatusChangeCallback builds the OnStatusChange closure wired into
+// the heartbeat.Service. When a steward's liveness state changes, the callback
+// persists the new status to the durable StewardStore so that cfg steward list
+// and GET /api/v1/stewards reflect the change without a restart (Issue #2463).
+// A steward that went silent here becomes lost only when its record is silent too
+// (heartbeat.RecordSilent): a newer heartbeat in it means a peer node serves the
+// steward. A record that cannot be read is left to heartbeat.LostSweep.
 func makeHeartbeatStatusChangeCallback(store business.StewardStore, logger logging.Logger) heartbeat.StatusChangeCallback {
 	return func(sid string, healthy bool, status heartbeat.StewardStatus) {
 		if healthy {
@@ -828,6 +831,17 @@ func makeHeartbeatStatusChangeCallback(store business.StewardStore, logger loggi
 		} else {
 			logger.Warn("Steward heartbeat failed", "steward_id", logging.SanitizeLogValue(sid), "status", status.Status)
 			if store == nil {
+				return
+			}
+			rec, getErr := store.GetSteward(context.Background(), sid)
+			if getErr != nil {
+				logger.Warn("Heartbeat lost: failed to read the steward record",
+					"steward_id", logging.SanitizeLogValue(sid), "error", logging.SanitizeLogValue(getErr.Error()))
+				return
+			}
+			if !heartbeat.RecordSilent(rec, time.Now()) {
+				logger.Info("Steward not marked lost: its record is not silent past the offline threshold",
+					"steward_id", logging.SanitizeLogValue(sid), "record_status", string(rec.Status))
 				return
 			}
 			// Lost is only a valid successor of registered/active; a revoked,
@@ -2486,14 +2500,8 @@ func (w *apiWiring) wireSigningRotation() {
 		logger.Info("Signing rotation service wired to HTTP API server (Issue #1816)")
 
 		// Issue #4795: the retirement sweep and the emergency revoke share one
-		// service. In a cluster only the node holding lease-backed authority
-		// sweeps; HasLeadership(), never the raw Raft flag. A nil haManager is
-		// single-node mode, which is always authoritative.
-		var hasLeadership func() bool
-		if s.haManager != nil {
-			hasLeadership = s.haManager.HasLeadership
-		}
-		s.signingRetirementSvc = service.NewSigningRetirementService(w.signingRotationSvc, hasLeadership, logger)
+		// service.
+		s.signingRetirementSvc = service.NewSigningRetirementService(w.signingRotationSvc, s.leadershipGate(), logger)
 		s.signingRetirementSvc.SetAuditManager(s.auditManager)
 		httpServer.SetSigningRetirementService(s.signingRetirementSvc)
 	}
@@ -2761,6 +2769,7 @@ func (w *apiWiring) wireWorkflow() error {
 		FireAuthorizer:    s.httpServer,
 		FireAuditor:       s.httpServer,
 		ParamBindings:     s.httpServer.ScriptParamBindings,
+		OperatorManifests: s.httpServer.BuildWebAuthnManifestForSteward,
 
 		ContentPermissions: s.httpServer.WorkflowStepPermissions,
 		ResumeGuard:        s.httpServer.ResumeRunGuard,
@@ -3312,6 +3321,10 @@ type workflowScriptDeps struct {
 	// (api.Server.ScriptParamBindings). When nil
 	// a script step resolves parameters with no admin bindings.
 	ParamBindings func(ctx context.Context, tenantID, scriptID string) (map[string]string, error)
+	// OperatorManifests builds the signed WebAuthn roster manifest a steward verifies
+	// a person's WebAuthn run signature against (api.Server.BuildWebAuthnManifestForSteward).
+	// When nil a WebAuthn run signature is not recorded and a locked target gets nothing.
+	OperatorManifests func(ctx context.Context, stewardID string) (string, error)
 	// ContentPermissions reads the permission list a person set on a workflow version
 	// (api.Server.WorkflowStepPermissions). The engine resolves it at each start and
 	// resume and runs a step only when its permission is on the list. When nil every
@@ -3340,6 +3353,7 @@ func newWorkflowScriptExecutor(deps workflowScriptDeps) *workflownodes.ScriptSte
 		executor.SetApprover(deps.ScriptApprover)
 	}
 	executor.SetParamBindingLookup(deps.ParamBindings)
+	executor.SetOperatorManifestLookup(deps.OperatorManifests)
 	executor.SetRunManager(deps.Runs)
 	return executor
 }
@@ -3866,6 +3880,7 @@ func (s *Server) startTransportServices() error {
 			return fmt.Errorf("failed to start heartbeat service: %w", err)
 		}
 		s.logger.Info("Heartbeat monitoring service started")
+		s.startLostSweep()
 	}
 
 	// Start command publisher
@@ -3893,6 +3908,33 @@ func (s *Server) startTransportServices() error {
 		s.logger.Info("Script relay handler started")
 	}
 	return nil
+}
+
+// leadershipGate returns the check that lets only one node of a cluster run a
+// background loop: lease-backed authority (HasLeadership, never the raw Raft flag). It
+// is nil without an haManager: a single node is always authoritative.
+func (s *Server) leadershipGate() func() bool {
+	if s.haManager == nil {
+		return nil
+	}
+	return s.haManager.HasLeadership
+}
+
+// lostSweepConfig binds the lost sweep to the server's steward store and leadership.
+func (s *Server) lostSweepConfig() heartbeat.LostSweepConfig {
+	return heartbeat.LostSweepConfig{
+		Store: s.storageManager.GetStewardStore(), HasLeadership: s.leadershipGate(), Logger: s.logger,
+	}
+}
+
+// startLostSweep starts the sweep that marks silent steward records lost.
+func (s *Server) startLostSweep() {
+	cfg := s.lostSweepConfig()
+	if cfg.Store == nil {
+		return
+	}
+	s.lostSweep = heartbeat.NewLostSweep(cfg)
+	s.lostSweep.Start(ctxkeys.WithSystem(context.Background()))
 }
 
 // startExpiryJobs starts the background expiry jobs (Issue #1697).
@@ -4307,8 +4349,8 @@ func (s *Server) stopControlAndDataPlanes() {
 	}
 }
 
-// stopCommandAndHeartbeatServices stops the command publisher and the
-// heartbeat service.
+// stopCommandAndHeartbeatServices stops the command publisher, the lost sweep and
+// the heartbeat service.
 func (s *Server) stopCommandAndHeartbeatServices() {
 	// Stop command publisher
 	if s.commandPublisher != nil {
@@ -4316,6 +4358,14 @@ func (s *Server) stopCommandAndHeartbeatServices() {
 		defer cancel()
 		if err := s.commandPublisher.Stop(ctx); err != nil {
 			s.logger.Warn("Failed to stop command publisher", "error", err)
+		}
+	}
+
+	if s.lostSweep != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := s.lostSweep.Stop(ctx); err != nil {
+			s.logger.Warn("Failed to stop lost sweep", "error", logging.SanitizeLogValue(err.Error()))
 		}
 	}
 
@@ -4630,33 +4680,47 @@ func (s *Server) resumePendingPushes(ctx context.Context) {
 			}
 			continue
 		}
-		stewards, withheld := s.resumeTargets(ctx, record)
-		result := push.Fanout(ctx, &cfg, stewards, s.commandPublisher, s.logger)
-		s.logger.Info("Resumed push fan-out complete",
-			"push_id", record.ID,
-			"succeeded", len(result.Succeeded),
-			"failed", len(result.Failed),
-			"withheld", withheld)
-		finalStatus := business.PushStatusCompleted
-		if len(result.Failed)+withheld > 0 && len(result.Succeeded) == 0 {
-			finalStatus = business.PushStatusFailed
-		}
-		if updateErr := pushStore.UpdatePushStatus(ctx, record.ID, finalStatus); updateErr != nil {
-			s.logger.Warn("Failed to update push record status after resume",
-				"push_id", record.ID, "error", updateErr)
-		}
+		s.resumePush(ctx, pushStore, record, &cfg)
+	}
+}
+
+// resumePush fans record's push out to the target stewards it may still be delivered to
+// and records the outcome. When the stewards' tenants cannot be read nothing is sent and
+// the record stays in progress for the next resume.
+func (s *Server) resumePush(ctx context.Context, pushStore business.PushStore, record *business.PushRecord, cfg *push.StewardConfiguration) {
+	stewards, withheld, err := s.resumeTargets(ctx, record)
+	if err != nil {
+		s.logger.Error("Resumed push not sent, left in progress: the tenants of its target stewards could not be read",
+			"push_id", logging.SanitizeLogValue(record.ID),
+			"error", logging.SanitizeLogValue(err.Error()))
+		return
+	}
+	result := push.Fanout(ctx, cfg, stewards, s.commandPublisher, s.logger)
+	s.logger.Info("Resumed push fan-out complete",
+		"push_id", logging.SanitizeLogValue(record.ID),
+		"succeeded", len(result.Succeeded),
+		"failed", len(result.Failed),
+		"withheld", withheld)
+	finalStatus := business.PushStatusCompleted
+	if len(result.Failed)+withheld > 0 && len(result.Succeeded) == 0 {
+		finalStatus = business.PushStatusFailed
+	}
+	if updateErr := pushStore.UpdatePushStatus(ctx, record.ID, finalStatus); updateErr != nil {
+		s.logger.Warn("Failed to update push record status after resume",
+			"push_id", logging.SanitizeLogValue(record.ID), "error", logging.SanitizeLogValue(updateErr.Error()))
 	}
 }
 
 // resumeTargets returns the stewards of record's stored target set that the push may
 // still be delivered to, and how many it withheld: those for which the API server
 // refused the delivery or could not decide it (ADR-025). It changes no delivery row;
-// the outbox drain takes the same decision before it sends a withheld steward's row.
-func (s *Server) resumeTargets(ctx context.Context, record *business.PushRecord) (stewards []*service.StewardInfo, withheld int) {
+// the outbox drain takes the same decision before it sends a withheld steward's row. It
+// returns an error when the decision needs the stewards' tenants and they could not be read.
+func (s *Server) resumeTargets(ctx context.Context, record *business.PushRecord) (stewards []*service.StewardInfo, withheld int, err error) {
 	if s.httpServer == nil {
 		s.logger.Warn("Resumed push not sent: no API server to decide its delivery",
 			"push_id", logging.SanitizeLogValue(record.ID))
-		return nil, len(record.TargetStewardIDs)
+		return nil, len(record.TargetStewardIDs), nil
 	}
 	allowed := make(map[string]struct{}, len(record.TargetStewardIDs))
 	for _, id := range record.TargetStewardIDs {
@@ -4664,7 +4728,11 @@ func (s *Server) resumeTargets(ctx context.Context, record *business.PushRecord)
 	}
 	// Fleet-wide read (a resumed push has no caller of its own, Issue #4665),
 	// narrowed to the set the original caller was authorized for.
-	for _, st := range s.controllerService.ListFleetStewards(ctxkeys.WithSystem(ctx)) {
+	fleetStewards, err := s.resumeFleet(ctx, record)
+	if err != nil {
+		return nil, 0, err
+	}
+	for _, st := range fleetStewards {
 		if _, ok := allowed[st.ID]; !ok {
 			continue
 		}
@@ -4674,7 +4742,18 @@ func (s *Server) resumeTargets(ctx context.Context, record *business.PushRecord)
 			withheld++
 		}
 	}
-	return stewards, withheld
+	return stewards, withheld, nil
+}
+
+// resumeFleet lists the fleet for the replay of record's push. Only the push of a caller
+// exempt from the ADR-025 boundary is not decided on the stewards' tenants, so only that
+// one goes on when they cannot be read.
+func (s *Server) resumeFleet(ctx context.Context, record *business.PushRecord) ([]*service.StewardInfo, error) {
+	ctx = ctxkeys.WithSystem(ctx)
+	if record.CrossingBoundary == business.PushCrossingBoundaryExempt {
+		return s.controllerService.ListFleetStewards(ctx), nil
+	}
+	return s.controllerService.ListFleetStewardsWithRecordedTenant(ctx)
 }
 
 // resumeAdmits asks the API server whether record's push may still be delivered to st
@@ -5360,7 +5439,7 @@ func newConnectHooks(in *controlPlaneInputs, connRegistry registry.Registry, ste
 	// immediately rather than waiting for the next dispatch attempt. publisher
 	// is nil here (commands.Publisher does not exist yet — same init-cycle
 	// break as signingRotationSvc) and wired in via SetPublisher once it does.
-	drainHook := service.NewPendingDeliveryDrainHook(in.storageManager.GetCommandStore(), stewardStore, nil, logger)
+	drainHook := service.NewPendingDeliveryDrainHook(in.storageManager.GetCommandStore(), stewardStore, in.storageManager.GetTenantStore(), nil, logger)
 	hooks := &connectHooks{routingStore: routingStore, routingHook: routingHook, drainHook: drainHook}
 	if in.certManager == nil {
 		hooks.slotted = []service.SlottedConnectHook{
@@ -6443,30 +6522,12 @@ func (r *applyOutcomeEIDResolver) verifiedClusterName() string {
 	if controllerSvc == nil {
 		return ""
 	}
-	info, exists := controllerSvc.GetStewardInfo(r.peerHostAuthority)
-	if !exists || info == nil {
+	if _, exists := controllerSvc.GetStewardInfo(r.peerHostAuthority); !exists {
 		return ""
 	}
-	tenantID := info.TenantID
 
-	allStewards := controllerSvc.ListFleetStewards(ctxkeys.WithSystem(context.Background()))
-	fleetData := make([]controllerFleet.StewardData, 0, len(allStewards))
-	for _, si := range allStewards {
-		if si == nil || si.TenantID != tenantID {
-			continue
-		}
-		var frags []*common.Fragment
-		if si.DNA != nil {
-			frags = si.DNA.Fragments
-		}
-		fleetData = append(fleetData, controllerFleet.StewardData{
-			ID:           si.ID,
-			TenantID:     si.TenantID,
-			DNAFragments: frags,
-		})
-	}
-
-	candidates := clusterregistry.BuildRegistry(fleetData).MemberClusters(r.peerHostAuthority)
+	candidates := service.MemberClustersAmong(r.peerHostAuthority,
+		controllerSvc.ListFleetStewards(ctxkeys.WithSystem(context.Background())))
 	for _, name := range candidates {
 		if r.membership.IsClusterMember(r.peerHostAuthority, name) {
 			r.clusterName = name

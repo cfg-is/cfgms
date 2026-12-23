@@ -1344,27 +1344,122 @@ func TestHandleConfigPush_RootWithoutCrossingRefusedForMatchedClientSteward(t *t
 			server.handleConfigPush(rec, req)
 			assertCrossingChallenge(t, rec, "msp-a")
 
-			ctx := context.Background()
-			pushes, err := server.pushStore.ListPushesByConfigID(ctx, payload.ConfigID, payload.TenantID)
-			require.NoError(t, err)
-			assert.Empty(t, pushes, "a refused push must leave no push record")
-			for _, id := range []string{rootSteward, clientSteward} {
-				rows, err := commandStore.ListCommandsByDevice(ctx, id)
-				require.NoError(t, err)
-				assert.Empty(t, rows, "a refused push must leave no delivery row")
-				assert.False(t, hasDesiredState(t, graph, id), "a refused push must write no desired state")
-			}
-			assert.Empty(t, cp.ReceivedIDs(), "a refused push must send nothing")
-
-			require.NoError(t, server.auditManager.Flush(ctx))
-			events, err := server.auditManager.QueryEntries(ctx, &business.AuditFilter{
-				TenantID: payload.TenantID,
-				Actions:  []string{"config.push.initiated"},
-			})
-			require.NoError(t, err)
-			assert.Empty(t, events, "a refused push must not be audited as initiated")
+			assertNothingPushed(t, server, cp, commandStore, graph, payload, rootSteward, clientSteward)
 		})
 	}
+}
+
+// assertNothingPushed asserts that a refused push of payload left no push record,
+// delivery row, desired state or audit event, and that nothing was sent.
+func assertNothingPushed(t *testing.T, server *Server, cp *syncedControlPlane, commandStore business.CommandStore, graph *sqliteprovider.SQLiteEntityGraphProvider, payload configPushRequest, stewardIDs ...string) {
+	t.Helper()
+	ctx := context.Background()
+	pushes, err := server.pushStore.ListPushesByConfigID(ctx, payload.ConfigID, payload.TenantID)
+	require.NoError(t, err)
+	assert.Empty(t, pushes, "a refused push must leave no push record")
+	for _, id := range stewardIDs {
+		rows, err := commandStore.ListCommandsByDevice(ctx, id)
+		require.NoError(t, err)
+		assert.Empty(t, rows, "a refused push must leave no delivery row")
+		assert.False(t, hasDesiredState(t, graph, id), "a refused push must write no desired state")
+	}
+	assert.Empty(t, cp.ReceivedIDs(), "a refused push must send nothing")
+
+	require.NoError(t, server.auditManager.Flush(ctx))
+	events, err := server.auditManager.QueryEntries(ctx, &business.AuditFilter{
+		TenantID: payload.TenantID,
+		Actions:  []string{"config.push.initiated"},
+	})
+	require.NoError(t, err)
+	assert.Empty(t, events, "a refused push must not be audited as initiated")
+}
+
+// registerStewardMovedByPeer registers a steward of the root tenant on this node and
+// writes the steward record that a move to client-1 through a peer node leaves. This
+// node's registry entry keeps the root tenant.
+func registerStewardMovedByPeer(t *testing.T, server *Server, store business.StewardStore, dnaID string) string {
+	t.Helper()
+	server.SetStewardStore(store)
+	server.controllerService.SetStewardStore(store)
+	id := registerActiveSteward(t, server.controllerService, dnaID, testRootTenantID)
+	seedSteward(t, store, &business.StewardRecord{ID: id, TenantID: "client-1", Status: business.StewardStatusActive})
+	info, ok := server.controllerService.GetStewardInfo(id)
+	require.True(t, ok)
+	require.Equal(t, testRootTenantID, info.TenantID, "precondition: this node still holds the former tenant")
+	return id
+}
+
+// TestHandleConfigPush_StewardMovedThroughPeerNode: another controller node moved the
+// steward to a client tenant, so only its record names that tenant. The push is judged
+// on the record, and refused when the record cannot be read.
+func TestHandleConfigPush_StewardMovedThroughPeerNode(t *testing.T) {
+	tests := []struct {
+		name  string
+		setup func(*testing.T, *Server, business.StewardStore)
+		want  func(*testing.T, *httptest.ResponseRecorder)
+	}{
+		{"no crossing", nil, func(t *testing.T, rec *httptest.ResponseRecorder) {
+			assertCrossingChallenge(t, rec, "msp-a")
+		}},
+		{"steward records unreadable", func(t *testing.T, _ *Server, store business.StewardStore) {
+			require.NoError(t, store.Close())
+		}, func(t *testing.T, rec *httptest.ResponseRecorder) {
+			assert.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
+			assert.JSONEq(t, `{"error":"fleet query failed"}`, rec.Body.String())
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cp := &syncedControlPlane{}
+			server, commandStore, graph := newPushBoundaryServer(t, cp)
+			store := newTestSQLiteStewardStoreAt(t, filepath.Join(t.TempDir(), "stewards.db"))
+			moved := registerStewardMovedByPeer(t, server, store, "peer-moved")
+			if tt.setup != nil {
+				tt.setup(t, server, store)
+			}
+			cp.wg.Add(1) // a send must fail an assertion, not panic Done
+
+			payload := pushPayloadFor(testRootTenantID, "all")
+			req := asRootOperator(newPushRequest(t, payload), boundRootOperator("push-op"), nil)
+			rec := httptest.NewRecorder()
+			server.handleConfigPush(rec, req)
+
+			tt.want(t, rec)
+			assertNothingPushed(t, server, cp, commandStore, graph, payload, moved)
+		})
+	}
+
+	t.Run("active crossing", func(t *testing.T) {
+		cp := &syncedControlPlane{}
+		server, _, graph := newPushBoundaryServer(t, cp)
+		store := newTestSQLiteStewardStoreAt(t, filepath.Join(t.TempDir(), "stewards.db"))
+		moved := registerStewardMovedByPeer(t, server, store, "peer-moved")
+		operator := boundRootOperator("push-op")
+		grantCrossing(t, server, operator.ID, "client-1")
+
+		req := asRootOperator(newPushRequest(t, pushPayloadFor(testRootTenantID, "all")), operator, nil)
+		requirePushAccepted(t, server, cp, graph, req, moved)
+	})
+}
+
+// TestFleetQuery_StewardMovedThroughPeerNode: the search behind every fleet selector
+// gives the recorded tenant, so each route that passes its matches to
+// authorizeFleetTargets judges a steward that moved through a peer node on it.
+func TestFleetQuery_StewardMovedThroughPeerNode(t *testing.T) {
+	server := wireCrossingStore(t, setupTestServer(t))
+	seedTenantTree(t, server)
+	store := newTestSQLiteStewardStoreAt(t, filepath.Join(t.TempDir(), "stewards.db"))
+	moved := registerStewardMovedByPeer(t, server, store, "peer-moved-query")
+
+	results, err := server.fleetQuery.Search(context.Background(), fleet.Filter{DeviceID: moved})
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	assert.Equal(t, "client-1", results[0].TenantID)
+
+	rec := httptest.NewRecorder()
+	req := asRootOperator(httptest.NewRequest(http.MethodPost, "/api/v1/jobs", nil), boundRootOperator("push-op"), nil)
+	assert.False(t, server.authorizeFleetTargets(rec, req, results, "POST /api/v1/jobs"))
+	assertCrossingChallenge(t, rec, "msp-a")
 }
 
 // TestHandleConfigPush_StewardMovedSinceSearchIsJudgedOnItsCurrentTenant proves that the
@@ -1955,4 +2050,50 @@ func TestDetachedAuditContext_KeepsValuesDropsCancellation(t *testing.T) {
 	dl, ok := ctx.Deadline()
 	require.True(t, ok)
 	assert.WithinDuration(t, time.Now().Add(auditWriteTimeout), dl, time.Second)
+}
+
+// TestHandleConfigPush_LeavesOutRetiredStewards: a push records no delivery for a
+// deregistered or revoked steward, while the lost one keeps its delivery record.
+func TestHandleConfigPush_LeavesOutRetiredStewards(t *testing.T) {
+	ctx := context.Background()
+	cp := &syncedControlPlane{}
+	server, commandStore := makePushServerWithCommandStore(t, cp)
+	active, lost, deregistered, revoked := seedOneStewardPerReach(t, server, "msp-a")
+	cp.wg.Add(4) // at most one send per seeded steward; never waited on
+
+	pushTo := func(t *testing.T, sel string) ConfigPushResponse {
+		t.Helper()
+		payload := validPushPayload()
+		payload.Selector, payload.TenantID = sel, "msp-a"
+		rec := httptest.NewRecorder()
+		server.handleConfigPush(rec, withScopedPrincipal(newPushRequest(t, payload), "msp-a"))
+		require.Equal(t, http.StatusAccepted, rec.Code, rec.Body.String())
+		var resp ConfigPushResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		return resp
+	}
+	assertNoCommands := func(t *testing.T) {
+		t.Helper()
+		for _, id := range []string{deregistered, revoked} {
+			records, err := commandStore.ListCommandsByDevice(ctx, id)
+			require.NoError(t, err)
+			assert.Empty(t, records)
+		}
+	}
+
+	resp := pushTo(t, "all")
+	delivered := make([]string, 0, len(resp.Deliveries))
+	for _, d := range resp.Deliveries {
+		delivered = append(delivered, d.StewardID)
+	}
+	assert.ElementsMatch(t, []string{active, lost}, delivered)
+	record, err := server.pushStore.GetPush(ctx, resp.PushID)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{active, lost}, record.TargetStewardIDs)
+	assertNoCommands(t)
+
+	for _, id := range []string{deregistered, revoked} {
+		assert.Empty(t, pushTo(t, "id:"+id).Deliveries)
+	}
+	assertNoCommands(t)
 }

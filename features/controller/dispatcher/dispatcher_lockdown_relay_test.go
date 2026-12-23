@@ -31,7 +31,7 @@ func (h *lockdownHarness) startLibraryRun(t *testing.T, device string) string {
 		TenantID: "tenant-a", CreatedBy: "alice", ScriptRef: "lib-script", Shell: script.ShellBash,
 		Pin:               h.libraryPin(t, "tenant-a", "lib-script"),
 		Workflow:          &run.WorkflowOrigin{ExecutionID: "wf-exec-1", Name: "script-run-lib-script"},
-		OperatorPrincipal: "alice",
+		OperatorPrincipal: "alice", PersonRun: signedRun(device),
 	})
 	require.NoError(t, err)
 	return h.onlyJob(t, runID).ExecutionID

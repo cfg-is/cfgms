@@ -90,3 +90,42 @@ func resolveParam(
 	}
 	return "", false
 }
+
+// LockedRunParameters returns the parameter values a person signs for a run of a
+// script version, which are exactly the values a locked steward is given: for each
+// declared parameter the run input when one is given, else its static default;
+// never a DNA value or an admin binding. Inputs for undeclared names are carried
+// through, as ResolveParams carries them. A required parameter with no value is
+// left out: the run itself refuses it when it starts.
+func LockedRunParameters(scriptMeta *ScriptMetadata, runtimeParams map[string]string) map[string]string {
+	out := make(map[string]string, len(runtimeParams))
+	if scriptMeta != nil {
+		for _, param := range scriptMeta.Parameters {
+			if value, ok := resolveParam(param, nil, runtimeParams, nil); ok {
+				out[param.Name] = value
+			}
+		}
+	}
+	for k, v := range runtimeParams {
+		if _, already := out[k]; !already {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// DeclaresDNABoundParameter reports whether a declared parameter of scriptMeta can
+// take its value from the steward's DNA: it names a dna_path, or an admin binding
+// (paramPlatformBindings) binds it. Such a value is per device and is not known
+// when a person signs the run, so it cannot be signed for a locked steward.
+func DeclaresDNABoundParameter(scriptMeta *ScriptMetadata, paramPlatformBindings map[string]string) bool {
+	if scriptMeta == nil {
+		return false
+	}
+	for _, param := range scriptMeta.Parameters {
+		if param.DNAPath != "" || paramPlatformBindings[param.Name] != "" {
+			return true
+		}
+	}
+	return false
+}

@@ -656,3 +656,41 @@ func TestHandleOsqueryQuery_RefusedRequestWritesNoDispatchRecord(t *testing.T) {
 		})
 	}
 }
+
+// TestHandleOsqueryQuery_LeavesOutRetiredStewards: a query is neither counted for nor
+// sent to a deregistered or revoked steward.
+func TestHandleOsqueryQuery_LeavesOutRetiredStewards(t *testing.T) {
+	server := setupTestServer(t)
+	active, lost, deregistered, revoked := seedOneStewardPerReach(t, server, "msp-a")
+
+	query := func(t *testing.T, sel string) (osqueryQueryResponse, map[string]bool) {
+		t.Helper()
+		disp := &stubOsqueryDispatcher{}
+		server.SetOsqueryDispatcher(disp)
+		body := osqueryQueryRequest{CatalogID: "host_info", Selector: sel}
+		rec := httptest.NewRecorder()
+		server.handleOsqueryQuery(rec, makeOsqueryRequestForTenant(t, server, body, osqueryStrongPrincipal(), "msp-a"))
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var resp struct {
+			Data osqueryQueryResponse `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		return resp.Data, dispatchedStewardIDs(disp)
+	}
+
+	got, dispatched := query(t, "all")
+	assert.Equal(t, 2, got.Summary.Matched)
+	answered := make([]string, 0, len(got.Results))
+	for _, res := range got.Results {
+		answered = append(answered, res.StewardID)
+	}
+	assert.ElementsMatch(t, []string{active, lost}, answered)
+	assert.Equal(t, map[string]bool{active: true, lost: true}, dispatched)
+
+	for _, id := range []string{deregistered, revoked} {
+		got, dispatched := query(t, "id:"+id)
+		assert.Zero(t, got.Summary.Matched)
+		assert.Empty(t, got.Results)
+		assert.Empty(t, dispatched)
+	}
+}

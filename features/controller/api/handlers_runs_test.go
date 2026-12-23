@@ -2521,3 +2521,113 @@ func TestPostRun_NoMatchingSteward_RefusedAndNothingCreated(t *testing.T) {
 		assert.Zero(t, queue.GetTotalQueueDepth(), "%s: nothing is queued", name)
 	}
 }
+
+// useServerFleetQuery puts back the fleet query New gives a server, over its real
+// controller service, after a setup helper replaced it.
+func useServerFleetQuery(server *Server) {
+	server.fleetQuery = fleet.NewMemoryQuery(&controllerServiceAdapter{svc: server.controllerService})
+}
+
+// seedStewardInStatus registers a steward of tenantID with the real controller service
+// and moves its record in st from connected to status.
+func seedStewardInStatus(t *testing.T, server *Server, st business.StewardStore, tenantID string, status business.StewardStatus) string {
+	t.Helper()
+	id := registerTestStewardWithDNA(t, server, map[string]string{"hostname": "h-" + string(status), "os": "linux"}, tenantID)
+	seedSteward(t, st, &business.StewardRecord{ID: id, TenantID: tenantID, Status: business.StewardStatusRegistered})
+	server.controllerService.EnsureSteward(id, "", "active")
+	if status != business.StewardStatusActive {
+		moved, err := st.TransitionStewardStatus(context.Background(), id, status,
+			business.StewardStatusRegistered, business.StewardStatusActive)
+		require.NoError(t, err)
+		require.True(t, moved)
+	}
+	return id
+}
+
+// assertFleetReports is the precondition of the retired-steward tests: the server's
+// fleet query returns exactly these stewards with these statuses.
+func assertFleetReports(t *testing.T, server *Server, want map[string]business.StewardStatus) {
+	t.Helper()
+	results, err := server.fleetQuery.Search(context.Background(), fleet.Filter{})
+	require.NoError(t, err)
+	got := make(map[string]business.StewardStatus, len(results))
+	for _, res := range results {
+		got[res.ID] = business.StewardStatus(res.Status)
+	}
+	require.Equal(t, want, got, "seeded fleet statuses")
+}
+
+// seedOneStewardPerReach seeds tenantID with an active, a lost, a deregistered and a
+// revoked steward in one real steward store.
+func seedOneStewardPerReach(t *testing.T, server *Server, tenantID string) (active, lost, deregistered, revoked string) {
+	t.Helper()
+	seedTenantTree(t, server)
+	st := wireSharedStewardStore(t, server)
+	active = seedStewardInStatus(t, server, st, tenantID, business.StewardStatusActive)
+	lost = seedStewardInStatus(t, server, st, tenantID, business.StewardStatusLost)
+	deregistered = seedStewardInStatus(t, server, st, tenantID, business.StewardStatusDeregistered)
+	revoked = seedStewardInStatus(t, server, st, tenantID, business.StewardStatusRevoked)
+	assertFleetReports(t, server, map[string]business.StewardStatus{
+		active:       business.StewardStatusActive,
+		lost:         business.StewardStatusLost,
+		deregistered: business.StewardStatusDeregistered,
+		revoked:      business.StewardStatusRevoked,
+	})
+	return active, lost, deregistered, revoked
+}
+
+// TestPostRunCommand_All_LeavesOutRetiredStewards: a run to "all" has a job and a
+// queue entry for the active and the lost steward only.
+func TestPostRunCommand_All_LeavesOutRetiredStewards(t *testing.T) {
+	server, manager, queue := setupRunServer(t, nil)
+	useServerFleetQuery(server)
+	active, lost, deregistered, revoked := seedOneStewardPerReach(t, server, "msp-a")
+	caller := runPrincipal("msp-a-admin", []string{"steward:execute-scripts"}, "msp-a")
+
+	devices := runJobDevices(t, server, manager, caller, "all", []string{active, lost})
+
+	assert.ElementsMatch(t, []string{active, lost}, devices)
+	assert.Len(t, queue.PeekForDevice(active), 1)
+	assert.Len(t, queue.PeekForDevice(lost), 1)
+	assert.Empty(t, queue.PeekForDevice(deregistered))
+	assert.Empty(t, queue.PeekForDevice(revoked))
+	assert.Equal(t, 2, queue.GetTotalQueueDepth())
+}
+
+// TestPostRunCommand_RetiredSteward_RunCompletesAndIDRefused: a deregistered steward
+// gets no job that would keep a run to "all" open, and naming it matches nothing.
+func TestPostRunCommand_RetiredSteward_RunCompletesAndIDRefused(t *testing.T) {
+	ctx := context.Background()
+	server, manager, queue := setupRunServer(t, nil)
+	useServerFleetQuery(server)
+	seedTenantTree(t, server)
+	st := wireSharedStewardStore(t, server)
+	active := seedStewardInStatus(t, server, st, "msp-a", business.StewardStatusActive)
+	deregistered := seedStewardInStatus(t, server, st, "msp-a", business.StewardStatusDeregistered)
+	assertFleetReports(t, server, map[string]business.StewardStatus{
+		active:       business.StewardStatusActive,
+		deregistered: business.StewardStatusDeregistered,
+	})
+	caller := runPrincipal("msp-a-admin", []string{"steward:execute-scripts"}, "msp-a")
+
+	rec := postRunCommand(t, server, caller, signedCommandBody(t, server, caller.ID, "id:"+deregistered, []string{deregistered}))
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	assert.Equal(t, "NO_TARGETS_MATCHED", codeOf(t, rec))
+	assertNoRunCreated(t, manager)
+	assert.Zero(t, queue.GetTotalQueueDepth())
+
+	rec = postRunCommand(t, server, caller, signedCommandBody(t, server, caller.ID, "all", []string{active}))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	runs, err := manager.ListRuns(ctx, "", 100, 0)
+	require.NoError(t, err)
+	require.Len(t, runs, 1)
+	jobs, err := manager.ListRunJobs(ctx, runs[0].RunID)
+	require.NoError(t, err)
+	require.Len(t, jobs, 1)
+	assert.Equal(t, active, jobs[0].DeviceID)
+
+	require.NoError(t, manager.RecordJobCompletion(ctx, runs[0].RunID, jobs[0].JobID, jobs[0].ExecutionID, false))
+	run, err := manager.GetRun(ctx, runs[0].RunID)
+	require.NoError(t, err)
+	assert.Equal(t, controllerrun.RunStatusCompleted, run.Status)
+}

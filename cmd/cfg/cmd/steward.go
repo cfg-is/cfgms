@@ -105,6 +105,8 @@ and prints only those that match. A selector that matches no stewards is an
 error; use "all" to match every steward in the caller's authorized subtree.
 
 Use this command as the dry-run before any mutating verb — it is read-only.
+It also shows deregistered and revoked stewards, which exec, run-command,
+run-script, upgrade, service and process never target.
 
 Examples:
   # List all stewards
@@ -286,7 +288,8 @@ var stewardExecCmd = &cobra.Command{
 
 The argument is a selector identifying which stewards to target — a bare
 hostname, id:, glob, or attribute filter. The command is submitted as a signed
-inline script and dispatched to every steward the selector matches.
+inline script and dispatched to every steward the selector matches, except a
+deregistered or revoked one, which can never receive it.
 The CLI blocks until all jobs reach a terminal state. --timeout is the execution
 timeout on the steward (default 5m, allowed range 1s to 60m); the CLI waits that
 long plus a dispatch margin.
@@ -1929,7 +1932,7 @@ func runRunCommand(_ *cobra.Command, args []string) error {
 
 	var matches []StewardInfo
 	if stewardRunTarget != "" {
-		matches, err = resolveOrFailFast(context.Background(), client, stewardRunTarget)
+		matches, err = resolveActionTargets(context.Background(), client, stewardRunTarget)
 		if err != nil {
 			return err
 		}
@@ -1943,7 +1946,7 @@ func runRunCommand(_ *cobra.Command, args []string) error {
 	// otherwise reuse the resolution already done above for the confirm gate.
 	envelopeMatches := matches
 	if stewardRunTarget == "" {
-		envelopeMatches, err = resolveOrFailFast(context.Background(), client, "all")
+		envelopeMatches, err = resolveActionTargets(context.Background(), client, "all")
 		if err != nil {
 			return err
 		}
@@ -2108,7 +2111,7 @@ func runRunCommandSingle(_ *cobra.Command, args []string) error {
 	// Resolve selector to determine match count for the confirm gate.
 	// exec is a mutating verb (A4): confirmMultiHost blocks when N > 1 and
 	// --yes is absent.
-	matches, err := resolveOrFailFast(context.Background(), client, selector)
+	matches, err := resolveActionTargets(context.Background(), client, selector)
 	if err != nil {
 		return err
 	}
