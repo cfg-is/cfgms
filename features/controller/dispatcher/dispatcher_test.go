@@ -2169,7 +2169,7 @@ func TestDispatcher_StewardAction_ClosedJobIsNeverSent(t *testing.T) {
 
 	// The sweep closed the job but its queue entry was not cancelled (e.g. the
 	// closing node crashed in between): the dispatcher's claim must still refuse.
-	changed, err := h.store.ExpireJobIfStatus(job.JobID, run.JobStatusPending, run.ResultCodeExpired, time.Now())
+	changed, err := h.store.ExpireJobIfStatus(job.JobID, run.JobStatusPending, run.ResultCodeExpired, "", time.Now())
 	require.NoError(t, err)
 	require.True(t, changed)
 

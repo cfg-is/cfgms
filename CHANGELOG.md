@@ -435,6 +435,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   was first handed to the steward. The retry of an idempotent run is now recorded on its job, so
   cancelling the run also cancels a queued retry.
 
+- A database failure while the outcome of a script job is recorded, or in a cluster a stop of the
+  node that records it, no longer leaves the job `pending` or its run `running` for good (Epic
+  #7178). In a cluster, one timed-out execution with an identical one already queued no longer keeps
+  the timed-out executions of every device from being sent again or expiring, and a failure of the
+  queue maintenance is logged. A run whose jobs have all ended is finished by the next sweep. A
+  script job queued after the upgrade whose outcome could not be stored is closed after the queue
+  limit (24 hours by default), with the result code already stored for it or else as `no_result`
+  ("its queue entry ended, the controller holds no result"). A script job whose run was still being
+  started when the controller stopped, and that has no queue entry, is closed the same way
+  ("starting its run did not finish, the controller holds no result"). Cancelling a run no longer
+  overwrites the outcome of a job that ended in the meantime. A failed idempotent script whose retry
+  cannot be queued ends `failed` instead of staying `pending`.
+
 - A library script run started for a device whose queue already holds the same execution, not
   yet sent, no longer stays `running` (Epic #7176). The new run's job for that device ends at
   once as `cancelled` with result code `deduplicated` ("not run: the same script run was already
