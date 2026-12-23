@@ -431,6 +431,16 @@ so from the background conversion, `ListUnsealedText` pages through the other te
 SQLite has one controller and always allows them; the database store answers from the
 contract floor, as for the queue.
 
+## Trigger Store Configuration
+
+A store must not interpret `business.TriggerRecord.ConfigPayload`. One that starts with
+`business.SealedTriggerConfigPrefix` is encrypted; a wrapper in `features/controller/run`
+opens it with a key derived from the execution queue's controller secret (see
+[Trigger Configuration at Rest](controller-operating-model.md#trigger-configuration-at-rest)).
+This version reads the encrypted form and does not write it: the wrapper passes writes
+through, so every configuration it stores, one written over an encrypted configuration
+included, is in the older format, not in the encrypted form.
+
 ## Cluster Mode Provider Compatibility
 
 Controllers in cluster mode require a storage backend that supports shared state across multiple concurrent controller nodes. Each storage provider and secrets provider declares this via `ClusterCapable() bool` on its respective interface (`StorageProvider`, `SecretProvider`).
@@ -480,7 +490,8 @@ matching numbers in the single-row table `cfgms_schema_version`:
 `SchemaVersion` also rises, without a table change, when a build becomes able to read
 or write a new stored format, so that a build can tell when every node reads it.
 Version 2 reads encrypted execution queue entries and encrypted command texts in the
-script run store, and version 3 writes both (Issue #7273).
+script run store, and version 3 writes both. Version 4 reads encrypted trigger
+configurations (Issue #7273).
 
 Each node also reports its own `SchemaVersion` and `MinToleratedSchemaVersion` in the
 shared node registry (`cfgms_node_registry.schema_required` and

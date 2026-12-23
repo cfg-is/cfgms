@@ -3479,7 +3479,7 @@ func initializeWorkflowHandler(
 	// manager was built from implements no trigger store, which left triggers in
 	// memory only: every trigger was lost on restart.
 	triggerMgr := workflowtrigger.NewControllerTriggerManager(nil, adapter)
-	triggerMgr.SetPersistence(storageManager.GetTriggerStore(), secrets)
+	triggerMgr.SetPersistence(controllerrun.NewSealedTriggerStore(storageManager.GetTriggerStore(), secrets, logger), secrets)
 	// The outcome of each fire is stored on the trigger; set before anything fires.
 	adapter.recorder = triggerMgr
 
