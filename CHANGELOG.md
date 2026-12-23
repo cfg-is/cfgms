@@ -380,6 +380,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A tenant-level launcher rollout, halt or rollback reaches a steward that was `lost` when it was
+  written (Epic #6896). Before, the write left such a steward out and it heard nothing when it
+  connected again. The controller now records a config delivery for every steward of the tenant's
+  subtree together, also for a lost one, and sends it when the steward reconnects; the
+  steward does not need a restart. The deliveries are recorded before they are sent, so
+  a controller shutdown in between no longer drops them. Deregistered, revoked, quarantined and tampered stewards are still
+  left out.
+
+- A steward that connects or heartbeats again is no longer shown as `lost` (Epic #6896). A
+  controller that restarted while a steward was lost kept that status after the steward was back,
+  and in a cluster a node the steward had left could record it lost after it connected to another
+  node. A status set by an operator, and `tampered`, do not change, and one set through another
+  node of the cluster now shows on every node.
+
 - A steward stops enforcing a configuration the controller no longer assigns to it (Epic #6896).
   When its last config document is deleted, or a launcher halt removes a declaration that was its
   only configuration, the controller answers its config pull "no configuration"; the steward now
