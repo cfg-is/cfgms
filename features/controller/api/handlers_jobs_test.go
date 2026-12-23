@@ -306,14 +306,14 @@ func TestHandleCreateJob_TenantScoped(t *testing.T) {
 // TestHandleCreateJob_ExplicitTenantPrefix_CrossTenantRejected verifies that a
 // non-admin caller whose selector carries an explicit tenant-path prefix outside
 // their authorized subtree is rejected with 403 CROSS_TENANT before any fleet
-// query runs (handlers_jobs.go:85-92). The existing bare-selector tests never
-// exercise this branch because they carry no leading tenant prefix.
+// query runs. The existing bare-selector tests never exercise this branch because they carry no leading tenant prefix.
 func TestHandleCreateJob_ExplicitTenantPrefix_CrossTenantRejected(t *testing.T) {
 	server := setupTestServer(t)
+	seedTenantTree(t, server)
 	server.batchJobStore = newTestBatchJobStoreForAPI()
 
-	// Caller is scoped to tenant-a but the selector prefix targets tenant-b.
-	rec := postCreateJobWithTenant(server, `{"selector":"tenant-b/all","batch_size":3}`, "tenant-a")
+	// Caller is scoped to msp-a but the selector prefix targets its sibling msp-b.
+	rec := postCreateJobWithTenant(server, `{"selector":"msp-b/all","batch_size":3}`, "msp-a")
 	require.Equal(t, http.StatusForbidden, rec.Code)
 
 	var resp ErrorResponse
@@ -322,9 +322,8 @@ func TestHandleCreateJob_ExplicitTenantPrefix_CrossTenantRejected(t *testing.T) 
 }
 
 // TestHandleCreateJob_ExplicitTenantPrefix_ScopesToSubtree verifies that a valid
-// in-subtree tenant-path prefix drives filter.TenantSubtree = parsedTenantPath
-// (handlers_jobs.go:93): the resolved target set is scoped to the prefixed
-// sub-tenant, excluding sibling sub-tenants under the same caller tenant.
+// in-subtree tenant-path prefix narrows the resolved target set to the named
+// tenant's subtree, excluding sibling sub-tenants under the same caller tenant.
 func TestHandleCreateJob_ExplicitTenantPrefix_ScopesToSubtree(t *testing.T) {
 	server := setupTestServer(t)
 	store := newTestBatchJobStoreForAPI()

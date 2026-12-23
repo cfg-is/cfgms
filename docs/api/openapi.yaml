@@ -1632,7 +1632,13 @@ paths:
         script_version and script_hash, the pinned version and its content hash;
         for a job that ran they are what its steward received. Requires
         steward:read-scripts, or workflow:read for a run a workflow execution
-        started.
+        started. A locked-down steward gives a script no cfg API access: a job
+        whose device reported the result of a script it ran from a command sent
+        to it without the API access the script version declares has
+        api_access_withheld true and note "ran without cfg API access (steward
+        locked)". A result from a send with access, or of a command the steward
+        could not run, has neither. The script's author must handle a failed
+        API call, because on a locked steward every such call fails.
       operationId: getRunJobs
       tags:
         - Steward Actions
@@ -1645,6 +1651,30 @@ paths:
       responses:
         '200':
           description: The run's jobs
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        api_access_withheld:
+                          type: boolean
+                          description: >-
+                            Present and true when the device's result came
+                            from a script it ran from a command that left out
+                            the cfg API access the script version declares,
+                            because the steward was locked.
+                        note:
+                          type: string
+                          description: >-
+                            "ran without cfg API access (steward locked)" when
+                            api_access_withheld is true and the job ended
+                            completed or failed with no result_code; absent
+                            otherwise.
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
@@ -5372,7 +5402,9 @@ components:
         as an http body is not a call), sorted by name: the highest version the
         workflow's tenant held of it that was not deprecated and whose own
         publication verified when the publisher tapped, with that version's
-        canonical content hash. Signed by the passkey assertion; the begin answer
+        canonical content hash and, when that version calls workflows, the hash of
+        its own workflow bindings (bindings_hash), so the publication fixes the
+        version of every workflow at every depth. Signed by the passkey assertion; the begin answer
         carries them so the publisher sees them before the passkey prompt. At most
         64 entries: a version calling more distinct workflows is refused with 409
         WORKFLOW_REFERENCE_UNRESOLVED. Never null in the publish answers; an empty
@@ -5383,6 +5415,15 @@ components:
           name: {type: string}
           version: {type: string}
           content_hash: {type: string, description: Lowercase hex SHA-256 canonical content hash}
+          bindings_hash:
+            type: string
+            description: >-
+              Lowercase hex SHA-256 of the canonical JSON of the bound version's own
+              workflow_bindings (sorted by name). Absent when the bound version calls
+              no workflow. A start of the calling version, and a call its run reaches,
+              is refused while the hash of the bound version's own workflow_bindings
+              is not this one; a binding without it of a version that calls workflows
+              is refused too: publish the calling version again.
     WorkflowOrigin:
       type: object
       description: Who holds the workflow, present only when it is not the caller's own entry in its own tenant

@@ -381,9 +381,9 @@ A device-level resource always wins. A role resource overrides cluster-policies 
 
 | Status | Meaning |
 |--------|---------|
-| `present-with-live-owner` | Resource exists in the registry and its owner steward has a heartbeat within the last 60 s. Healthy. |
+| `present-with-live-owner` | Resource exists in the registry and its owner steward is not `lost` and has a heartbeat within the last 60 s, or within the last 90 s when it is taken from the durable record. Healthy. |
 | `declared-but-missing` | Resource declared in `cluster-policies` but no steward has published a `resource_owner.<role>` DNA attribute for it (create-coverage gap). Non-owner stewards' compliant-by-delegation abstain is **not safe** for this resource. |
-| `orphan-dead-owner` | Registry entry exists but the owner steward's last heartbeat exceeds 60 s (`DeadOwnerStaleThreshold`, matching the 3-missed-heartbeat offline timeout from epic #1664). Resource is orphaned. |
+| `orphan-dead-owner` | Registry entry exists but the owner steward is `lost`, or its last heartbeat is older than 60 s (`DeadOwnerStaleThreshold`, matching the 3-missed-heartbeat offline timeout from epic #1664). For a heartbeat taken from the durable record (another node received it, or this node before it restarted) the limit is 90 s, because a node writes heartbeats to the record at most every 30 s. Resource is orphaned. |
 | `split-brain` | Two or more cluster members report different `resource_owner.<role>` values for the same role. All distinct claims are listed in `all_owner_claims`. |
 
 Non-healthy statuses surface as `health.Alert` entries (critical for missing/split-brain, warning for dead-owner) and `health.ComponentHealth` entries in the response. Detection is on-demand (no background poll): the endpoint scans the current DNA snapshot and config store on each call.
@@ -414,7 +414,7 @@ The `role-policies` ConfigStore namespace stores **role configs**: named objects
 ```
 
 - `name` — unique within the tenant; alphanumerics, hyphens, underscores, and dots only.
-- `selector` — standard fleet selector expression parsed by `features/controller/fleet/selector.Parse`; stored verbatim. Validated at author time; an un-parseable selector is rejected with 400.
+- `selector` — standard fleet selector expression parsed by `features/controller/fleet/selector.Parse`; stored verbatim. Validated at author time; an un-parseable selector, or one that carries a tenant path, is rejected with 400.
 - `fragment` — a partial `StewardConfig`; no steward ID is required. Fields that are empty or zero-valued in the fragment are not merged (the field retains the value from the lower-priority layer).
 
 **ConfigKey:**
@@ -425,7 +425,9 @@ ConfigKey{TenantID: "<tenant>", Namespace: "role-policies", Name: "<roleName>"}
 
 **Authoring:** `POST /api/v1/roles` (requires `role:write`), `GET /api/v1/roles` / `GET /api/v1/roles/{name}` (requires `role:read`), `DELETE /api/v1/roles/{name}` (requires `role:write`). Cross-tenant authoring is rejected with 403. See `cfg role --help` for CLI usage.
 
-**Resolution:** `InheritanceResolver.ResolveConfiguration()` applies matching role fragments between cluster-policies and device-level config (Issue #2546). The `roleConfigAdapter` in `config_service_v2.go` lists all `role-policies` entries for the tenant, parses each selector via `features/controller/fleet/selector.Parse`, and returns the matching fragments sorted alphabetically by name. Multiple matching roles merge in that order; later names override earlier ones for the same resource. A role-provider error is non-fatal: resolution continues without role fragments and a WARN is emitted.
+**Resolution:** `InheritanceResolver.ResolveConfiguration()` applies matching role fragments between cluster-policies and device-level config (Issue #2546). The `roleConfigAdapter` in `config_service_v2.go` lists all `role-policies` entries for the tenant, parses each selector via `features/controller/fleet/selector.Parse`, and returns the matching fragments sorted alphabetically by name. Multiple matching roles merge in that order; later names override earlier ones for the same resource. A role entry that is malformed, or whose stored selector does not parse, is skipped with a WARN. A role-provider error (the role configs, the steward's DNA or its tags cannot be read) fails the resolution: a failed read never yields a configuration without the role layer.
+
+A role applies to stewards of its own tenant only, so its selector takes no tenant path and `POST /api/v1/roles` refuses one. Git sync into `role-policies` refuses such a role file too: nothing is stored, a role already stored under that name is kept, and the refusal is logged with a WARN and audited as `git_sync_config_refused`. A stored role config whose selector carries a path applies only when the last path segment is the role's own tenant. With any other path it matches no steward: resolution skips it with a WARN and continues, and the read routes and `cfg role ls` / `cfg role show` report it as not applied, with the reason. The rule for a new selector is `service.ParseNewRoleSelector`, the rule for a stored one `service.ParseRoleSelector`. A resource that leaves the resolved configuration this way is no longer enforced; what is already on the host is not removed.
 
 ### Directory Authority, Domain Registry and Owner Immutability (Issue #5551)
 
@@ -764,6 +766,18 @@ The controller maintains awareness of all registered stewards and their state.
 The fleet registry is backed by a `StewardStore` (see `pkg/storage/interfaces/business/steward_store.go`). Registrations, heartbeats, and status transitions are persisted to durable storage so the fleet view survives controller restarts without waiting for all stewards to re-register.
 
 **Steward lifecycle states**: `registered` → `active` → `lost` / `deregistered`. A steward that raises a tamper alarm, or is admitted locked, is `tampered` until an operator restores, repairs or bans it (`revoked`); see [Tampered State](#tampered-state-epic-5621). Records are retained indefinitely for audit; a `lost` steward can re-register and will have its record updated in place, and one that connects or heartbeats again is `active`. A status set by an operator, and `tampered`, do not change on contact.
+
+<a id="fleet-status"></a>**Fleet Status**: a node holds a registry entry for each steward it has served or loaded at startup, and the durable record is shared by all nodes. The two can differ, because the heartbeat monitor writes `lost` to the record only. `service.FleetStatus` decides the one status that is shown, and every list, detail, count and selector reads it: `ListFleetStewards` (and with it the fleet query behind selectors, `GET /api/v1/fleet/health`, rollouts and config push), the steward list, the steward detail and the `connection_status` of a steward's compliance. A steward with no entry on the node has the record's status. For one with an entry:
+
+- A record that contact does not end (`tampered`, `revoked`, `archived`, `dormant`, `deregistered`, or another status an operator set) decides.
+- An entry that is `lost` shows the record's status: a peer node may have served the reconnect.
+- An entry that is `registered` with a record that is `active` shows `active`: the steward registered on this node and connected to a peer node.
+- An entry that is `registered` or `active` with a record that is `lost` is decided by two times. The *time of loss* is the record's `last_seen`, which a transition to `lost` sets. The *last contact* is when this node last received a registration, connect or heartbeat from the steward (`StewardInfo.LastContact`, this node's clock, never the send time in the heartbeat). With no contact since the time of loss, the steward is `lost`. With a later contact, another node wrote the `lost` late, and the steward keeps the entry's status for as long as that contact is no older than the 60-second offline threshold. After that it is `lost`: the contact may not have reached the record, and the monitor does not write a second `lost` for a steward that then goes silent. A record without a time of loss does not change the status.
+- Any other entry keeps its own status.
+
+**Heartbeat time**: the last heartbeat that is shown with the status (`last_seen`, the `healthy` and `degraded` counts, cluster owner liveness) is the one this node received, until the steward has been silent here for 60 seconds and the durable record holds a later heartbeat that this node did not write. Then it is the record's `last_heartbeat_at` (`StewardInfo.UseRecordedHeartbeat`), as it is for a steward with no entry on this node, and for one loaded at startup until it connects or heartbeats here. The two times are compared across controller clocks. The record's `last_seen` is not used, because a change of status sets it.
+
+**Skew window**: when a steward moves to this node, the node it left writes `lost` about one offline threshold later, after this node's latest contact, so the steward shows `lost` here, and on a node that only registered it, until this node next writes a heartbeat to the record, which makes the record `active`. A node writes at most one heartbeat per steward every 30 seconds, so the window is at most 30 seconds plus one heartbeat interval. The time of loss is the writing node's clock and the last contact is this node's clock, so clock skew between the nodes can lengthen or shorten the part of the window in which the steward shows `lost`; keep controller clocks synchronized.
 
 **Enrollment at claim, not at check-in (Issue #3403)**: A steward's durable `StewardRecord` is written at cert-issuance time (the "claim" step), not lazily at the first gRPC check-in. Both registration paths write the record at the same point:
 - **Direct approval** (`handleRegister` with `AlwaysApproveHook`): `handleRegister` itself calls `StewardStore.RegisterSteward` with `StewardStatusRegistered` inline, before returning the cert bundle (pre-existing write, Issue #2095, unchanged by this story).
@@ -1139,9 +1153,14 @@ verbs wins.
 inside the previous 5 minutes still carries a tamper code, restore returns
 `409 fault_still_reported` with the codes and audits `steward_tamper_restore_refused`.
 No request field overrides it; such a steward is repaired or banned. A latched
-steward whose local fault has cleared reports `tamper.locked`, which is not a tamper
-code, so it is restorable. A locked
-copy that names an old identity cannot be restored as a new one
+steward reports its fault code until the controller has acknowledged the lock with
+`TamperState{locked: true}`, also when the fault is already gone, so a fault that
+clears early still raises the alarm. Once the lock is acknowledged and the local
+fault has cleared it reports `tamper.locked`, which is not a tamper code, so it is
+restorable. A steward whose latch holds `tamper.trust_downgrade` is the exception: it
+reports a tamper code for as long as it is latched
+([steward operating model](steward-operating-model.md#tamper-alarm-and-the-latch)).
+A locked copy that names an old identity cannot be restored as a new one
 (`409 LINK_REQUIRED`): it is linked or banned. A restored steward that reports a tamper code again
 returns to `tampered` on its next heartbeat.
 
@@ -1532,56 +1551,108 @@ A job that has ended keeps its outcome: a cancel of the run (`UpdateJobStatus`) 
 - **Identity and signature travel with the run.** When the dispatcher prepares a library run (`ScriptRef` set), the queue reads the pinned version's content and stored signature from the library of the tenant the pin names, and `dispatcher.BuildScriptCommandParams` adds `script_id`, `signature_algorithm`, `signature_value` and `signature_public_key` to the `execute_script` command. The steward verifies the signature over the script content and shell against its `TrustedKeys` and refuses the run on a missing, untrusted or mismatched signature. An inline run carries none of these four params.
 - **No tenant, no run.** A library run resolves its tenant from the dispatch argument, else from `Metadata["tenant_id"]` (set by run synthesis and by the workflow script step from its authenticated tenant). With neither, the run fails with an error. A REST call whose principal has no tenant is refused with `400 TENANT_REQUIRED`. Neither path falls back to a global or root library.
 
-#### Execution Queue Stored Formats
+#### Execution Queue Entries at Rest
 
 In cluster mode the execution queue is the shared database store (Issue #4528).
-Every entry passes through one adapter, `run.NewSharedQueueStore`
-(`features/controller/run`), which reads two stored formats:
+Every entry the controller writes to a durable queue store passes through one
+adapter, `run.NewSharedQueueStore` (`features/controller/run`), which encrypts it
+before the store and opens it after (Issue #7273). An upgrade has rules of its own
+(below).
 
-- **The format this version writes**: the entry's JSON as the payload, with the
-  queue's de-duplication key (`QueuedExecution.dedupKey`) in `param_hash`.
-- **The sealed format** (Issue #7273), which this version reads but does not
-  write. The payload is a JSON envelope (`cfgms_sealed_queue_entry`: version, key
-  identifier, nonce, ciphertext) that holds the whole entry encrypted with
-  AES-256-GCM and bound to its execution ID and device ID. `param_hash` is an
-  HMAC-SHA256 of the de-duplication key under the controller secret.
+- **What is encrypted.** The whole entry: parameters, environment, metadata
+  (operator envelopes, the text of an inline command, run linkage) and the action
+  spec of a steward action, with AES-256-GCM under a fresh random nonce. The
+  payload is a JSON envelope (`cfgms_sealed_queue_entry`: version, key identifier,
+  nonce, ciphertext). It is bound to the entry's execution ID and device ID and is
+  refused when the row's expiry differs from the encrypted one, so a payload copied
+  to another row does not open.
+- **The de-duplication value is keyed.** `param_hash` is an HMAC-SHA256 of the
+  queue's de-duplication key (`QueuedExecution.dedupKey`). Identical executions
+  have the same value on every node; without the controller secret it cannot be
+  computed.
+- **One key for the cluster.** Both keys are derived with HKDF-SHA256 from one
+  32-byte controller secret in the controller's secrets provider (tenant
+  `system/execution-queue`, name `sealing-key`). The first node that has
+  something to encrypt creates it with a create-if-absent compare-and-swap, and every
+  node uses the stored value. Reading never creates one. There is no key rotation: a
+  node keeps the key it loaded, reads the provider again when it meets an entry encrypted under another key, and entries
+  whose secret was deleted cannot be opened again.
+- **Failure.** While the secrets provider cannot supply the key, a node returns an
+  error for a new entry and stores nothing, and it does not claim the entries of a
+  device that has an encrypted one. An entry that cannot be opened is skipped and
+  logged once by execution ID and cause; it does not hold back the others. The
+  listing over all devices, from which each dispatch cycle starts, leaves out the
+  entries that need the missing key, and the node logs when that starts and ends. The
+  result of an execution is recorded from its own queue entry, so another entry of the
+  device does not matter; when that entry itself is encrypted and the node has no key,
+  the node logs an error and the run is not updated. No error or log line holds a
+  parameter value.
 
-Listing, sending, acknowledging, cancelling, expiring and re-queueing work the
-same for both, and a new entry is refused as a duplicate of an identical queued
-entry in either format. This is the first of two steps: a version that writes the
-sealed format can then run beside this one during a rolling upgrade. A node of
-this version reports schema version 2 (see
-[Schema evolution](storage-architecture.md#schema-evolution-n--n-1)), so a later
-version can tell that it reads sealed entries and encrypted command texts.
+**Upgrade.** Schema version 2 reads encrypted entries and still writes the older
+format; version 3 writes encrypted ones. Both use the same table, so while the two
+run side by side each can send, acknowledge, cancel and de-duplicate what the other
+stored. No operator action or setting is involved:
 
-The encryption and de-duplication keys are derived with HKDF-SHA256 from one
-32-byte controller secret in the controller's secrets provider (tenant
-`system/execution-queue`, name `sealing-key`). The first node that queues an entry
-creates it with a create-if-absent compare-and-swap, and every node uses the stored
-value. Reading never creates one.
-While the secrets provider cannot supply it, a node returns an error for a new
-entry and stores nothing, and it does not claim the entries of a device that has a
-sealed one; entries in the other format are still read and sent. The listing over all
-devices, from which each dispatch cycle starts, then leaves the sealed entries out,
-and the node logs when that starts and ends. The result of an execution is recorded
-from its own queue entry, so another entry of the device does not matter; when that
-entry itself is sealed and the node has no key, the node logs an error and the run is
-not updated. A node keeps the key it loaded and reads the provider again when it meets
-an entry sealed under another key. There is no key rotation: entries sealed under a
-secret that was deleted cannot be opened again. An entry that cannot be opened is
-skipped and logged once by execution ID; it does not hold back the others.
+1. A version 3 node stores encrypted entries only while the database floor
+   (`min_node_version`) is 2 or higher. The floor is raised when no older node is
+   seen in the node registry or passed the version gate in the last 90 seconds, and
+   from then on an older node that starts is refused. In an upgrade from version 2
+   the first version 3 node raises the floor when it starts.
+2. In an upgrade that skipped version 2, older nodes that cannot read encrypted
+   entries are still live. Until they are gone, version 3 nodes store the older
+   format, which every node reads. They try the floor again on every maintenance
+   cycle (every 5 minutes), and change over without a restart. Stop an older node
+   rather than cut it off from the database: one that runs on without reaching the
+   registry for 90 seconds is no longer seen.
+3. From then on each maintenance cycle encrypts the older-format entries that are
+   left, finished ones included, in place, for at most a minute per cycle. A cycle
+   that leaves none is followed by an hour without a search, so an entry a version 2
+   node wrote last is encrypted by the first cycle after that hour. A queued entry whose
+   execution is also queued in encrypted form is encrypted once it is no longer
+   queued.
+
+Entries in the older format are still accepted on read, because a node of the
+previous version may write them; the steward verifies operator signatures itself. The
+conversion changes the live table. Backups and write-ahead log archives keep the format
+they were taken in.
 
 #### Command Text in the Run Store
 
-The run record of an inline command keeps the command text (`inline_content`).
-`run.sealedRunStore` (`features/controller/run`) wraps the SQLite run store of a single
-node and the shared run store of a cluster. It opens a text that is stored encrypted: a
-JSON envelope (`cfgms_sealed_run_text`) with AES-256-GCM under its own key, derived from
-the same controller secret as the queue's keys, and bound to the run ID and the tenant,
-so a text copied to another run does not open. As for the queue, this version reads the
-form and does not write it. `GET /runs/{id}` and the run list return the opened text. A
-text that does not open is shown as it is stored and logged once by run ID (once per
-call when the key is missing); the run, its jobs and its results stay readable.
+The run record of an inline command keeps the command text (`inline_content`), which
+is part of the payload of the execution. `run.sealedRunStore`
+(`features/controller/run`) encrypts the text before the store it wraps and opens it
+after (Issue #7273). `GET /runs/{id}` and the run list return the text as before.
+
+- **Encryption.** AES-256-GCM with its own key, derived from the same controller
+  secret as the queue's keys. The stored form is a JSON envelope
+  (`cfgms_sealed_run_text`), bound to the run ID and the tenant, so a text copied to
+  another run does not open.
+- **Failure.** While the secrets provider cannot supply the key, an inline command is
+  refused with an error and no run is stored. A text that does not open is shown as it
+  is stored and logged once by run ID (once per call when the key is missing); the run,
+  its jobs and its results stay readable.
+- **Single node.** The SQLite run store writes encrypted texts. After an upgrade the
+  controller converts the texts in the older form in the background, those of finished
+  runs included, and then compacts the database file (`VACUUM`) and empties the
+  write-ahead log, so the files keep no copy of a replaced text either. It looks again
+  every hour, or after 5 minutes when a pass failed. A row in `script_run_text_erase`
+  records that the compaction is due, so a restarted controller finishes it. Other
+  writes to the file wait while it is compacted, so only a file of at most 64 MiB is. A
+  transaction that reads before it writes, such as the rotation of a registration
+  token, fails in that time instead of waiting, changes nothing and can be repeated.
+  For a larger file the controller logs a warning once per start: its texts are
+  encrypted, and its free space may hold older bytes until SQLite reuses it. To compact
+  such a file, stop the controller and run
+  `sqlite3 -bail <file> "VACUUM; DELETE FROM script_run_text_erase;"`. A controller
+  of an older version that is started on the database again shows the stored envelope
+  instead of the text.
+- **Cluster.** The shared run store follows the same rule as the queue: schema version
+  2 reads encrypted texts and version 3 writes them, only while the database floor
+  (`min_node_version`) is 2 or higher. Beside an older node, which would show the
+  envelope, a version 3 node writes the older form. It tries the floor again every 5
+  minutes in the background, and then converts the texts in the older form, those of
+  finished runs included; after that it looks every hour. No operator action or restart
+  is involved.
 
 #### Steward Actions in the Execution Queue
 
@@ -1589,7 +1660,8 @@ A steward action (verb, target kind, target name, parameters) travels the same
 shared queue as a script run (Issue #4528), as a run and queue entry of kind
 `steward_action` (Issue #4625):
 
-- **Record.** The run (`script_runs.kind`, `action_json`) and each device's job
+- **Record.** The run (`script_runs.kind`, and in `action_json` the verb and the
+  identity of its target, which is not encrypted) and each device's job
   (`script_run_jobs.result_code`, `dispatched_at`) are kept in the run store — the
   shared database in cluster mode, SQLite on a single node. The controller-local
   SQLite store uses those table names; the cluster-shared Postgres store uses
@@ -1691,6 +1763,25 @@ node — `features/controller/service.PendingDeliveryDrainHook`, wired as an
 on-connect hook, calls `CommandStore.ListPendingDeliveries` keyed by the
 mTLS-authenticated connecting steward's own identity (never a caller-supplied
 ID) and republishes each pending row through the normal publish path.
+
+A pending config push row (a `sync_config` command whose payload carries a
+`push_id`) is sent only after the API server decides that its push may still reach
+the steward's current tenant (`PushDeliveryGate`, implemented by
+`api.Server.PushDeliveryRefusal`). The push record states whether its caller was a
+root caller subject to the crossing boundary (ADR-025) or exempt from it:
+
+- An exempt caller's push, and any push to a steward of the root tenant, is sent.
+- The push of a caller subject to the boundary is sent to a steward below root only
+  while a crossing that admits that caller is active for the steward's tenant.
+  Otherwise the row ends `rejected` with detail `push_crossing_not_active`.
+- When the push record is missing or does not state its origin, the row of a steward
+  below root ends `rejected` with detail `push_origin_unknown_push_again`.
+- When the push record, the tenant hierarchy or the crossing cannot be read, nothing
+  is sent and the row stays `pending` for the next connect.
+
+A row that ended with either code is not sent at a later connect, even when a
+crossing is given in the meantime: the configuration must be pushed again. Other command types, and `sync_config` rows with
+no `push_id`, are not subject to this check.
 
 A record-backed command is sent to the steward under its delivery record ID
 (`Publisher.PublishCommandWithID` / `TriggerConfigSyncWithID`): the `command_id`
@@ -1950,7 +2041,17 @@ script text is never changed); no API key reaches the device. The steward sends 
   cannot be read, or an unwired check, is `503` and the grant is kept. The `relay_response`
   carrying either answer is not operator-origin, so the lockdown gate does not send it to
   a locked steward. The dispatcher gives a command to a locked steward no API scope
-  (`withholdAPIScope`), so it creates no grant for it.
+  (`withholdAPIScope`), so it creates no grant for it. When the script's version declares
+  API actions, the dispatcher records that command's ID on the run job before the send
+  (`run.Manager.RecordJobAPIAccess`; a failed record, or a job that is not pending, means
+  the command is not sent, and a command that is then not sent has its record undone).
+  The job keeps the IDs of its last two such sends; a send with access records nothing.
+  Before the device's result is recorded, the dispatcher matches the command that
+  reported it against them (`run.Manager.SettleJobAPIAccess`): only a `script_completed`
+  result from a recorded command says `ran without cfg API access (steward locked)`
+  (`run.JobNote`); a `command_failed` result, where the steward could not run the
+  command, never does. The script's author must handle a failed API call: on a locked
+  steward every such call fails.
 - **How long a grant lives.** The dispatcher creates the grant when it sends the
   run's `execute_script`, with one lifetime: the script's declared timeout, else the
   steward's default script timeout, never above 60 minutes
@@ -2085,7 +2186,7 @@ steward:
 
 **Version tracking in DNA and heartbeats:**
 - `steward.version` is injected into every DNA delta before publish. The controller stores it as a DNA attribute and exposes it in the fleet list API (`GET /api/v1/stewards`).
-- Every heartbeat now carries a `Version` field, which `RecordHeartbeat` uses to keep the in-memory fleet registry current. `RecordHeartbeat` also persists last-seen and version to the shared steward store at a rate-limited interval (at most once per 30 seconds per steward, or immediately when the version changes), so every controller node reports the same values for every steward, not only the node holding the session. Connection state, active sessions and live metrics stay node-local.
+- Every heartbeat now carries a `Version` field, which `RecordHeartbeat` uses to keep the in-memory fleet registry current. `RecordHeartbeat` also persists last-seen and version to the shared steward store at a rate-limited interval (at most once per 30 seconds per steward, or immediately when the version changes), so every controller node reports the version and a last-seen for every steward, not only the node holding the session. The node holding the session shows the time in the last heartbeat; the others show the time of the last write (see [Fleet Status](#fleet-status)). Connection state, active sessions and live metrics stay node-local.
 
 **Fleet visibility:** the steward API list response includes `version` (from `steward.version` DNA attribute) alongside `id`, `status`, and `last_seen`. Operators can filter and audit version skew across the fleet without a separate inventory tool.
 
@@ -2681,9 +2782,9 @@ When a script that was approved earlier has a new version evaluated under `appro
 
 A workflow started by a grant is a grant-bound run. What it may do is what any other run of the same version may do: the permission list of the workflow version it runs plus the script basic set. The engine checks every step, nested bodies included, against that list before the first step starts and again as each step is dispatched, exactly as for a scheduled run or a run now. A step the list does not allow refuses the run with nothing started (`403` `STEP_NOT_PERMITTED` on the grant route); a version no person set a list on is received and runs script steps and control flow only. The grant decides only what it may trigger (an approved workflow hash) and where (the run tenant), never what the run may do. The grant's own direct API actions are not widened.
 
-A run calls each workflow at the version its publication binds (`Publication.WorkflowBindings`, signed in the publish ceremony). The one start check (`runStartContent`) holds every start to it. A start that runs only the version it names (a trigger's fire or run now, a start under an automation grant, a run of a share's pinned version, and a start a trigger's run asks through the relay) of a version that calls other workflows (a `workflow`, `error_workflow` or `composite` step, or a workflow-level error workflow, at any depth) its Publication does not bind is refused `calls_other_workflows` (`409` `WORKFLOW_CALLS_OTHER_WORKFLOWS` on the grant route, `WORKFLOW_NOT_SHAREABLE` through a share): a draft, or a version published before publications bound their calls; publishing it again binds them. Every start of a version whose Publication binds the workflows it calls, a person's included, runs `boundCallsRefusal`: `workflow.VerifyBoundWorkflows` loads each bound version exactly (name and version) from the tenant that owns the calling version, requires its canonical content hash to equal the bound hash and its own Publication to verify now through `Server.VerifyWorkflowPublication` (set-up revocation included), and walks its own bindings the same way, at most 8 levels deep and 64 bindings followed in all, a cycle failing closed; any failure refuses the start `version_not_verified` (`409` `WORKFLOW_PUBLICATION_NOT_VERIFIED`, or `SHARED_VERSION_NOT_VERIFIED` through a share), audited, with nothing started. A check that could not be made (`workflow.ErrBoundWorkflowsUnavailable`: no store, or a bound version whose record cannot be read) refuses it `authorization_unavailable` instead (`503`; a trigger is not stopped); a publication that does not verify stays `version_not_verified`, since the verifier does not tell a failed read from a failed signature. Trigger set-up (create, update, claim) makes the same two checks on the pinned version. A bound version needs no approval for automation of its own: the approval of the version a grant starts covers the composition (`EvaluateWorkflow` evaluates that one version).
+A run calls each workflow at the version its publication binds (`Publication.WorkflowBindings`, signed in the publish ceremony). The one start check (`runStartContent`) holds every start to it. A start that runs only the version it names (a trigger's fire or run now, a start under an automation grant, a run of a share's pinned version, and a start a trigger's run asks through the relay) of a version that calls other workflows (a `workflow`, `error_workflow` or `composite` step, or a workflow-level error workflow, at any depth) its Publication does not bind is refused `calls_other_workflows` (`409` `WORKFLOW_CALLS_OTHER_WORKFLOWS` on the grant route, `WORKFLOW_NOT_SHAREABLE` through a share): a draft, or a version published before publications bound their calls; publishing it again binds them. Every start of a version whose Publication binds the workflows it calls, a person's included, runs `boundCallsRefusal`: `workflow.VerifyBoundWorkflows` loads each bound version exactly (name and version) from the tenant that owns the calling version, requires its canonical content hash to equal the bound hash, the hash of its own workflow bindings (`operatorpayload.WorkflowBindingsHash` of its Publication's bindings; empty for a version that calls no workflow, and none for an unpublished version that calls workflows, which so matches no binding) to equal the bound `bindings_hash` (`matchesBinding`) and its own Publication to verify now through `Server.VerifyWorkflowPublication` (set-up revocation included), and walks its own bindings the same way, at most 8 levels deep and 64 bindings followed in all, a cycle failing closed; any failure refuses the start `version_not_verified` (`409` `WORKFLOW_PUBLICATION_NOT_VERIFIED`, or `SHARED_VERSION_NOT_VERIFIED` through a share), audited, with nothing started. A check that could not be made (`workflow.ErrBoundWorkflowsUnavailable`: no store, or a bound version whose record cannot be read) refuses it `authorization_unavailable` instead (`503`; a trigger is not stopped); a publication that does not verify stays `version_not_verified`, since the verifier does not tell a failed read from a failed signature. Trigger set-up (create, update, claim) makes the same two checks on the pinned version. A bound version needs no approval for automation of its own: the approval of the version a grant starts covers the composition (`EvaluateWorkflow` evaluates that one version).
 
-The engine carries the rule into the run. A start that names its version (`WithExecutingVersion` or `WithExecutingVersionOwnedBy`; the grant route and a trigger under a grant now name it too) is verified again at admission when it is published and calls workflows, and when that verification does not pass (what its signer set up was revoked after the start check, the verifier failed or is not wired, or the definition is not the stored version) the start is refused (`workflow.ErrCallingVersionNotVerified`, `409` `WORKFLOW_PUBLICATION_NOT_VERIFIED` on the execute and grant routes, `SHARED_VERSION_NOT_VERIFIED` through a share) and never runs with its calls resolved at their latest versions. Otherwise the run records its Publication's bindings (`WorkflowExecution.callsBound`, `boundCalls`; fan-out workers copy them). In such a run `loadWorkflowByName` resolves each call exactly at the bound version from the owner tenant (`Engine.SetWorkflowVersionResolver`, `workflow.NewStoreWorkflowVersionResolver`, installed in `features/controller/server/server.go`), and `workflow.NewComposedWorkflowCheck` requires the version to match the binding (`matchesBinding`: name, version and canonical content hash) and its Publication to verify now; a name the Publication binds no version of is refused (`ErrCalledWorkflowNotBound`), as is a missing or changed version (`ErrCalledWorkflowNotVerified`), before anything of the called workflow runs. The run and the calling step store the one sentence "a called workflow did not pass its version check" (`calledVersionRefusal`; the cause stays reachable through `errors.Is`) behind the step's own prefix where it has one (for example `nested workflow execution failed: `); it names no bound version or reason. The called run's rejected record stores it too only when the refusal happens at that run's admission; a refusal when the call loads creates no child record. A run tenant reads them, a client in its run of a shared version included, so the bound version and the reason go to the controller's log only, sanitized (`Engine.refuseCalledVersion`). The called workflow's name is not hidden: a called run refused at its admission keeps it on its rejected run record, and the calling definition names it. The called version then starts as a published version: it is verified at admission, its own calls follow its own bindings, and the nested run's record names the bound version (`run_record.version`). In a person's or a trigger's run its script steps run under its own Publication; a grant-bound run keeps the restricted rule, so a script step of a called version is refused (`ErrScriptStepNotRestricted`), as in any workflow the grant's run did not start itself. An approval checkpoint stores whether the run was bound and its bindings; on resume of a bound run the controller reloads the calling version and re-verifies its Publication (`reverifiedBindings`), and when the bindings it yields are not the stored ones, or the version cannot be reloaded or verified, the run keeps `callsBound` with no bindings, so every call of the tail is refused. A checkpoint that records no bound run (a run that was not bound, or one suspended by an earlier release, whose checkpoint has no bindings) resumes with its calls not bound: its calls after the gate resolve at the latest version, a called version that carries a publication runs as that published version, and the engine still refuses any call of a trigger's, a grant's or a share's run.
+The engine carries the rule into the run. A start that names its version (`WithExecutingVersion` or `WithExecutingVersionOwnedBy`; the grant route and a trigger under a grant now name it too) is verified again at admission when it is published and calls workflows, and when that verification does not pass (what its signer set up was revoked after the start check, the verifier failed or is not wired, or the definition is not the stored version) the start is refused (`workflow.ErrCallingVersionNotVerified`, `409` `WORKFLOW_PUBLICATION_NOT_VERIFIED` on the execute and grant routes, `SHARED_VERSION_NOT_VERIFIED` through a share) and never runs with its calls resolved at their latest versions. Otherwise the run records its Publication's bindings (`WorkflowExecution.callsBound`, `boundCalls`; fan-out workers copy them). In such a run `loadWorkflowByName` resolves each call exactly at the bound version from the owner tenant (`Engine.SetWorkflowVersionResolver`, `workflow.NewStoreWorkflowVersionResolver`, installed in `features/controller/server/server.go`), and `workflow.NewComposedWorkflowCheck` requires the version to match the binding (`matchesBinding`, the comparison the start check also uses: name, version, canonical content hash and the hash of the version's own workflow bindings) and its Publication to verify now; a name the Publication binds no version of is refused (`ErrCalledWorkflowNotBound`), as is a missing or changed version or one whose own workflow bindings do not hash to the bound `bindings_hash` (`ErrCalledWorkflowNotVerified`), before anything of the called workflow runs. The run and the calling step store the one sentence "a called workflow did not pass its version check" (`calledVersionRefusal`; the cause stays reachable through `errors.Is`) behind the step's own prefix where it has one (for example `nested workflow execution failed: `); it names no bound version or reason. The called run's rejected record stores it too only when the refusal happens at that run's admission; a refusal when the call loads creates no child record. A run tenant reads them, a client in its run of a shared version included, so the bound version and the reason go to the controller's log only, sanitized (`Engine.refuseCalledVersion`). The called workflow's name is not hidden: a called run refused at its admission keeps it on its rejected run record, and the calling definition names it. The called version then starts as a published version: it is verified at admission, its own calls follow its own bindings, and the nested run's record names the bound version (`run_record.version`). In a person's or a trigger's run its script steps run under its own Publication; a grant-bound run keeps the restricted rule, so a script step of a called version is refused (`ErrScriptStepNotRestricted`), as in any workflow the grant's run did not start itself. An approval checkpoint stores whether the run was bound and its bindings; on resume of a bound run the controller reloads the calling version and re-verifies its Publication (`reverifiedBindings`), and when the bindings it yields are not the stored ones, or the version cannot be reloaded or verified, the run keeps `callsBound` with no bindings, so every call of the tail is refused. A checkpoint that records no bound run (a run that was not bound, or one suspended by an earlier release, whose checkpoint has no bindings) resumes with its calls not bound: its calls after the gate resolve at the latest version, a called version that carries a publication runs as that published version, and the engine still refuses any call of a trigger's, a grant's or a share's run.
 
 A run whose version has no verified Publication that binds its calls keeps the earlier rule. The engine's check refuses any call such a run reaches when it is a run whose record names `grant` or `owner` authority, a run of a shared version, a run started through the relay (record `started_by` `relay`) whose record's origin is a trigger or a grant (the origin is stored beside the record in the execution payload and the approval checkpoint and restored with it, so a run resumed after an approval gate keeps the rule; a relay-started record with no origin, or one that is not `Known`, is refused as an authority not known), a run that carries a grant binding, and a run with no run record or whose record names an authority it does not know (the one start that names no record, the registration approval hook, also runs without an authenticated tenant, in which no called workflow resolves). In a person's own run of an unpublished version (record authority `caller`), each called version resolves at the latest version of its name and is held to the check a direct start of it gets: a version that carries a Publication must verify now through `Server.VerifyWorkflowPublication` in the tenant that owns the calling definition (set-up revocation record included; the controller logs the cause of a refusal, sanitized, through `loggedCalledVersionVerifier`, and the step error names only that the publication does not verify), else the calling step fails, the run fails as a failed step does, and nothing of the called workflow runs; a called version with no Publication runs. A called version that carries a Publication starts as the published version it is (`composedStart` names it with `withBoundCall`): its Publication is verified again at admission, its script steps run under it, its run record names its version and its own calls run at the versions it binds. A called version with no Publication runs under its own permission list only: its script steps are refused and its own calls follow this same rule. In every run an error workflow whose script steps read a run input named like a parameter the engine sets on an error workflow (`original_execution_id`, `original_workflow`, `error_message`, `error_details`; `errorContextInputs`) is refused before it starts (`CheckMappedRunInputs`), so the failed run's identity and error text never become a run input. Every path that runs a called workflow loads it through `loadWorkflowByName`: a `workflow` step, an `error_workflow` step and a composite component, each also when asynchronous; a `workflow_path` reference is refused before any load, and a workflow-level `error_workflows` entry is not executed by the engine (it still counts as a call for the start check). Every fan-out worker stays bound to the same grant: the same guard, ceiling and shared bounds. A worker has no publication of its own, so its script steps are refused, as in any other run. Parallel branches and fan-out workers share one counter of concurrent branches, and a worker is bound by the parent's absolute wall-time deadline. A grant-bound run that suspends at an approval gate keeps its automation run open; on resume the controller rebuilds the run guard for that run and grant (the resume fails closed if it cannot), the checkpoint's grant binding must match its run record and origin, the tail continues the steps, loop iterations and wall time already used, and the grant is checked as the run's origin before every step.
 
@@ -2705,7 +2806,7 @@ The controller gives the engine `Server.WorkflowStepPermissions` (`workflow.With
 
 #### Workflow publication
 
-Publishing a workflow version takes a passkey tap: `POST /api/v1/workflows/{id}/versions/{version}/publish/begin` issues a WebAuthn challenge over the operator-payload envelope of the exact version (tenant, name, version, canonical content hash, script bindings, workflow bindings, nonce and expiry), and `.../finish` verifies the assertion under the account's registered credential and stores it as the version's publication. The script bindings (`workflow.ResolveScriptBindings`) name every `script_id` and `script_version` the version's script steps reference, nested steps included, each with `script.ScriptApprovalHash` of that exact version in the workflow tenant's library; `begin` refuses a reference that does not resolve (`SCRIPT_REFERENCE_UNRESOLVED`), and `finish` resolves again, so a library change between the two fails the ceremony. The workflow bindings (`workflow.ResolveWorkflowBindings`, `features/workflow/publish_workflow_bindings.go`; operator-payload type `WorkflowCallBinding`, content key `workflow_bindings`, omitted when empty and sorted by name, so a version that calls nothing signs the bytes it always did) name every workflow the version calls, found by the walk `workflow.ContainsWorkflowReference` also uses (`composition_refs.go`): it visits every `Step` value reachable through the workflow's typed step containers, at any depth, so a new container field is walked without a change, and reads a called name only in the four places a definition names one: the three the engine runs (the `workflow` step's `workflow_call`, the `error_workflow` step's config, composite components) and workflow-level `error_workflows`, which is stored and counted as a call (so it is bound and checked) but never run by the engine; free-form author data (step config, variables, parameters, `http` bodies, `webhook` payloads, transforms) is never read, so a `workflow_name` key there is not a call. Each called workflow is bound once to the highest semantic version the workflow tenant's store (`workflow.NewWorkflowStore`, the store the engine's resolver reads) holds of it that is not deprecated and whose own publication verifies now through `Server.VerifyWorkflowPublication` (set-up revocation included), with its `CanonicalWorkflowHash`. `begin` refuses, with nothing started, a called workflow with no such version, a call by `workflow_path`, a call that names no workflow, a `script-run-*` name and a version that calls more than `workflow.MaxBoundWorkflowCalls` (64, next to the composition budget in `engine_composition.go`) distinct workflows, checked before any called workflow is read (`409` `WORKFLOW_REFERENCE_UNRESOLVED`, naming the called workflow where there is one to name: one with no version that verifies, or a `script-run-*` name), and `finish` resolves again: a newer version of a called workflow published between the two changes the envelope (`VERSION_CHANGED`). The begin and finish answers and the `workflow.publish` audit event carry the bindings; the web console and `cfg workflow publish` show begin's bindings to the publisher before the passkey prompt. A publication therefore signs the workflow's own content, the content of every library script version it runs and, for every workflow it calls, the version and content hash that resolved when the publisher tapped. The controller holds no workflow-signing key. The publication is re-verified at every evaluation and every start and nothing is cached. It applies no maximum age. It stops verifying when the version changed or moved tenant, when the stored script or workflow bindings differ from the signed ones, when the stored workflow bindings do not name exactly the workflows the version calls (`workflow.VerifyPublication`: a calling version published before workflow bindings were signed names none, so a person's run of it is refused until a person publishes it again; nothing binds it automatically; a run calls each workflow at the version its publication binds, and triggers, automation grants and shares refuse a calling version until its publication binds the workflows it calls), when the signing credential is no longer registered to the signer account (or its type is no longer permitted, Issue #6143), when the controller holds no record of the signer account, or when an administrator revoked what the signer set up. The signer's current account state (enabled or disabled, its permissions, its tenant) is never read: a change to a person's access does not stop a publication on its own. A deleted signer counts like a disabled one: `api.Server.publicationSignerByID` reads the live account fresh and, when it is gone, the deleted-account record (`deletedAccountByID`), which keeps the passkey public keys and revoked credential IDs, both through `permittedAccountView`; so a deleted signer's publications keep verifying until what that person set up is revoked. An account deleted by an earlier release has no deleted-account record, and its publications stop verifying; a deleted-account record that cannot be read or is not valid fails the verification. Rolling upgrade: a controller node of the previous release rebuilds the envelope without `workflow_bindings`, so a publication that binds called workflows does not verify on it and a start through it is refused (fail closed); a calling version that node publishes carries no bindings and is refused on the upgraded nodes until it is published again on one of them.
+Publishing a workflow version takes a passkey tap: `POST /api/v1/workflows/{id}/versions/{version}/publish/begin` issues a WebAuthn challenge over the operator-payload envelope of the exact version (tenant, name, version, canonical content hash, script bindings, workflow bindings, nonce and expiry), and `.../finish` verifies the assertion under the account's registered credential and stores it as the version's publication. The script bindings (`workflow.ResolveScriptBindings`) name every `script_id` and `script_version` the version's script steps reference, nested steps included, each with `script.ScriptApprovalHash` of that exact version in the workflow tenant's library; `begin` refuses a reference that does not resolve (`SCRIPT_REFERENCE_UNRESOLVED`), and `finish` resolves again, so a library change between the two fails the ceremony. The workflow bindings (`workflow.ResolveWorkflowBindings`, `features/workflow/publish_workflow_bindings.go`; operator-payload type `WorkflowCallBinding`, content key `workflow_bindings`, omitted when empty and sorted by name, so a version that calls nothing signs the bytes it always did) name every workflow the version calls, found by the walk `workflow.ContainsWorkflowReference` also uses (`composition_refs.go`): it visits every `Step` value reachable through the workflow's typed step containers, at any depth, so a new container field is walked without a change, and reads a called name only in the four places a definition names one: the three the engine runs (the `workflow` step's `workflow_call`, the `error_workflow` step's config, composite components) and workflow-level `error_workflows`, which is stored and counted as a call (so it is bound and checked) but never run by the engine; free-form author data (step config, variables, parameters, `http` bodies, `webhook` payloads, transforms) is never read, so a `workflow_name` key there is not a call. Each called workflow is bound once to the highest semantic version the workflow tenant's store (`workflow.NewWorkflowStore`, the store the engine's resolver reads) holds of it that is not deprecated and whose own publication verifies now through `Server.VerifyWorkflowPublication` (set-up revocation included), with its `CanonicalWorkflowHash` and `bindings_hash`: `operatorpayload.WorkflowBindingsHash` of that version's own publication's workflow bindings (lowercase hex SHA-256 of their canonical JSON, sorted by name, each with its own `bindings_hash`), omitted when it calls no workflow, so a binding of a version that calls nothing signs the bytes it always did. The hash covers the called version's workflow bindings only, not its script bindings: a script step names an exact `script_version` in the content `CanonicalWorkflowHash` covers, and the controller's script library neither changes nor deletes a stored version (publishing an existing version with other content is refused `VERSION_EXISTS`; `TenantScriptRepository.Update` and `Delete` are refused). Each binding thus fixes the workflow bindings of the version it binds, and the caller's publication fixes the version of every workflow at every depth: when a called version holds a publication that binds other versions (it was published again after a newer version of a workflow it calls was published, or deleted, saved again with the same content and published), its hash no longer matches and every caller that binds it is refused at start and at the call until that caller is published again; publishing that caller again changes its own bindings hash in turn, so the versions above it are published again from the bottom up. A caller whose binding of a version that calls workflows carries no `bindings_hash` is refused (fail closed) until it is published again. `begin` refuses, with nothing started, a called workflow with no such version, a call by `workflow_path`, a call that names no workflow, a `script-run-*` name and a version that calls more than `workflow.MaxBoundWorkflowCalls` (64, next to the composition budget in `engine_composition.go`) distinct workflows, checked before any called workflow is read (`409` `WORKFLOW_REFERENCE_UNRESOLVED`, naming the called workflow where there is one to name: one with no version that verifies, or a `script-run-*` name), and `finish` resolves again: a newer version of a called workflow published between the two, or a called version published again with other workflow bindings, changes the envelope (`VERSION_CHANGED`). The begin and finish answers and the `workflow.publish` audit event carry the bindings; the web console and `cfg workflow publish` show begin's bindings to the publisher before the passkey prompt. A publication therefore signs the workflow's own content, the content of every library script version it runs and, for every workflow it calls, the version, content hash and own workflow bindings hash that resolved when the publisher tapped. The controller holds no workflow-signing key. The publication is re-verified at every evaluation and every start and nothing is cached. It applies no maximum age. It stops verifying when the version changed or moved tenant, when the stored script or workflow bindings differ from the signed ones, when the stored workflow bindings do not name exactly the workflows the version calls (`workflow.VerifyPublication`: a calling version published before workflow bindings were signed names none, so a person's run of it is refused until a person publishes it again; nothing binds it automatically; a run calls each workflow at the version its publication binds, and triggers, automation grants and shares refuse a calling version until its publication binds the workflows it calls), when the signing credential is no longer registered to the signer account (or its type is no longer permitted, Issue #6143), when the controller holds no record of the signer account, or when an administrator revoked what the signer set up. The signer's current account state (enabled or disabled, its permissions, its tenant) is never read: a change to a person's access does not stop a publication on its own. A deleted signer counts like a disabled one: `api.Server.publicationSignerByID` reads the live account fresh and, when it is gone, the deleted-account record (`deletedAccountByID`), which keeps the passkey public keys and revoked credential IDs, both through `permittedAccountView`; so a deleted signer's publications keep verifying until what that person set up is revoked. An account deleted by an earlier release has no deleted-account record, and its publications stop verifying; a deleted-account record that cannot be read or is not valid fails the verification. Rolling upgrade: a controller node of the previous release rebuilds the envelope without `workflow_bindings`, so a publication that binds called workflows does not verify on it and a start through it is refused (fail closed); a calling version that node publishes carries no bindings and is refused on the upgraded nodes until it is published again on one of them.
 
 **Set-up revocation record (Epic #6490).** Revoking what a person set up (the `revoke_set_up` choice on `PUT` and `DELETE /api/v1/accounts/{username}` and on a role revoke, `POST /api/v1/accounts/{username}/revoke-set-up` and, for a deleted person, `POST /api/v1/deleted-accounts/{id}/revoke-set-up`; `api.Server.revokeSetUpIf`) first stores one durable record per account in the secret store (`api.Server.recordSetUpRevocation`), then revokes the triggers the person owns. `DELETE` stores it right after the account is disabled, before the certificate and session revocations, the deleted-account record and the removal, so a later step that fails leaves the person's publications revoked; that error carries `publications_revoked` and `revoke_incomplete` in its details, and the account's triggers keep running until a retry completes the delete. When the record cannot be stored the delete stops (`500 SET_UP_REVOCATION_FAILED`, the account disabled and kept), so a delete that asked for the revocation never completes without it; a deleted person's set-up can still be revoked later through `POST /api/v1/deleted-accounts/{id}/revoke-set-up`. The record has its own secret type and key (`set-up-revocation-<account id>`, system tenant), so no account lookup or listing reads it; it is written by compare-and-swap, its time only moves forward (which holds across nodes because the store's compare-and-swap is atomic across the cluster), and it is kept after the account is deleted. It is separate from the account record because a controller of the previous release rewrites whole account records and would drop a field it does not know. It is the one per-person revocation record that any check of what a person set up must read. `api.Server.VerifyWorkflowPublication`, the one publication check behind a manual run, a trigger fire, an automation grant run, a shared run and a script step outside a grant, reads it fresh by its key (`api.Server.setUpRevokedAt`; only the store's not-found answer means there is no record, and any other read failure or a record that does not parse fails the verification) and passes it to `workflow.VerifyPublication`. A publication is revoked when its ceremony expiry, which is inside the signed envelope, is no later than the revocation time plus `operatorpayload.WorkflowEnvelopeMaxTTL` plus a fixed one-minute clock-skew allowance (`workflow.PublicationRevocationSkew`, `workflow.PublicationRevoked`): a publication whose ceremony began before the revocation, or within about a minute after it, is revoked; the same person publishing again after that verifies. A record that cannot be stored leaves the revocation incomplete (`publications_revoked: false`, `revoke_incomplete: true`) and the person's triggers are still revoked. The audit event of the route carries the time stored (`set_up_revoked_at`), which is a later revocation's time when one is already stored.
 
@@ -2962,7 +3063,7 @@ sense. The one candidate that resembles queue-shaped work —
 executions per device — is excluded: in cluster mode its `ExecutionQueue` is the
 shared database store, claimed row by row with `FOR UPDATE SKIP LOCKED`, and each
 node dispatches only to the stewards whose sessions it holds (see
-[Execution Queue Stored Formats](#execution-queue-stored-formats)), so it needs
+[Execution Queue Entries at Rest](#execution-queue-entries-at-rest)), so it needs
 no lease.
 
 Several other loops matching a `time.NewTicker` search were found unwired to any
@@ -3090,6 +3191,8 @@ Removing the gate transferred the safety obligation it used to provide implicitl
 #### Config push and background loops
 
 `POST /api/v1/config/push` (`handleConfigPush`), the save=deploy fanout callback (`RegisterFanoutCallback` in `server.go`), and the startup replay of interrupted pushes (`resumePendingPushes`) are, likewise, no longer leadership-gated. Any node now accepts a push, resolves the selector, queries the fleet, writes desired state to the entity graph, and fans out to stewards via `commandPublisher` directly. Delivery durability — one outbox row per targeted steward, committed atomically with the push record so a controller crash mid-fan-out cannot silently drop a steward — is ADR-031 Decision 2, a separate concern from this admission change.
+
+The startup replay is a later act of the caller who made the push, so it takes the crossing decision again for each target steward, on the steward's current tenant, with the same check as the outbox drain (`api.Server.PushRecordDeliveryRefusal`). The push of a root caller subject to the crossing boundary (ADR-025) is replayed to a steward below root only while a crossing that admits that caller is active, and a push whose record does not state its origin is not replayed below root. A steward whose decision cannot be made because a lookup fails is not sent to either. The replay neither reads nor changes a delivery row: it decides on the push record alone, and the outbox drain decides on its own before it sends a row that is still `pending`. The push record ends `completed` when at least one send succeeded or nothing was withheld or failed, and `failed` otherwise.
 
 `HasLeadership()` remains the correct primitive for the one thing that is still a genuine cluster singleton: background sweep/expiry/scheduler loops, which claim a `pkg/lease.SingletonJob` lease per cycle rather than gating a request (see Background-Loop Singleton Scheduling above). It also remains available for status/diagnostic reporting. `IsLeader()`/`IsRaftLeader()` — the raw Raft replication-protocol primitives the architecture rule (Story #3391) used to police outside `pkg/ha` — were deleted along with Raft itself (Issue #3763); `TestNoRawLeaderPrimitiveOutsidePkgHA` (`pkg/ha/architecture_test.go`) remains in place as a name-based guard against either being reintroduced.
 

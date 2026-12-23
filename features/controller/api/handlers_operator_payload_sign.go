@@ -271,7 +271,7 @@ func (s *Server) handleOperatorPayloadSignBegin(w http.ResponseWriter, r *http.R
 // the server sets. It writes the refusal and returns false.
 func (s *Server) buildSignEnvelope(w http.ResponseWriter, r *http.Request, principal *Principal, req OperatorPayloadSignBeginRequest,
 	route string) (operatorpayload.Envelope, bool) {
-	results, ok := s.signEnvelopeTargets(w, r, req)
+	results, ok := s.signEnvelopeTargets(w, r, req, route)
 	if !ok {
 		return operatorpayload.Envelope{}, false
 	}
@@ -666,13 +666,13 @@ func readAllAndClose(r *http.Request) ([]byte, error) {
 // (runTenantTargets), as the run step selects its devices; any other payload
 // resolves it in the caller's tenant subtree (resolveSelectorFilter). It writes the
 // refusal and returns false.
-func (s *Server) signEnvelopeTargets(w http.ResponseWriter, r *http.Request, req OperatorPayloadSignBeginRequest) ([]fleet.StewardResult, bool) {
+func (s *Server) signEnvelopeTargets(w http.ResponseWriter, r *http.Request, req OperatorPayloadSignBeginRequest, route string) ([]fleet.StewardResult, bool) {
 	if req.runTenant != "" {
 		return s.runTenantTargets(w, r, req.Selector, req.runTenant)
 	}
-	filter, rerr := s.resolveSelectorFilter(r.Context(), req.Selector)
+	filter, rerr := s.resolveSelectorFilter(r, req.Selector, route)
 	if rerr != nil {
-		s.writeErrorResponse(w, rerr.status, rerr.message, rerr.code)
+		s.writeSelectorResolveError(w, rerr)
 		return nil, false
 	}
 	results, err := s.fleetQuery.Search(r.Context(), filter)

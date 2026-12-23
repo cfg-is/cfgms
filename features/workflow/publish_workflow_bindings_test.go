@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/cfgis/cfgms/pkg/operatorpayload"
 	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
@@ -467,4 +469,34 @@ func TestWalkSteps_ReachesStepsThroughEveryTypedContainer(t *testing.T) {
 	}))
 	assert.Equal(t, []string{"via-map-a", "via-map-b", "via-array", "via-pointer", "via-pointer", "via-nested-map"}, names,
 		"every typed path is walked, map entries in key order; an interface value and an unexported field are not")
+}
+
+// TestResolveWorkflowBindings_BindsTheCalledVersionsOwnBindings: a binding of a version
+// that calls workflows carries the hash of that version's own workflow bindings; a binding
+// of a version that calls none carries no bindings hash.
+func TestResolveWorkflowBindings_BindsTheCalledVersionsOwnBindings(t *testing.T) {
+	w := newBindingWorld(t)
+	leaf := w.put(t, "leaf", "1.0.0", "publisher-1")
+	middle := versionOf(Workflow{Name: "middle", Steps: []Step{callWorkflow("call-leaf", "leaf")}}, 1)
+	middleBindings, err := ResolveWorkflowBindings(context.Background(), approvalTestTenant, middle, w.lookup())
+	require.NoError(t, err)
+	require.Equal(t, []WorkflowBinding{bindingOf(t, leaf)}, middleBindings)
+	assert.Empty(t, middleBindings[0].BindingsHash, "a version that calls nothing has no bindings hash")
+	w.publisher(t, "publisher-1").publishCalling(t, middle, nil, middleBindings)
+	require.NoError(t, w.store.StoreWorkflow(context.Background(), middle))
+
+	top := versionOf(Workflow{Name: "top", Steps: []Step{callWorkflow("call-middle", "middle"), callWorkflow("call-leaf", "leaf")}}, 1)
+	got, err := ResolveWorkflowBindings(context.Background(), approvalTestTenant, top, w.lookup())
+	require.NoError(t, err)
+	want, err := operatorpayload.WorkflowBindingsHash(middleBindings)
+	require.NoError(t, err)
+	require.Len(t, got, 2)
+	assert.Equal(t, bindingOf(t, leaf), got[0])
+	assert.Equal(t, "middle", got[1].Name)
+	assert.Equal(t, want, got[1].BindingsHash, "the binding fixes the called version's own bindings")
+	assert.NotEmpty(t, got[1].BindingsHash)
+	require.NoError(t, verifyCalling(t, top, got, got), "the bindings hash is signed with the rest")
+	altered := slices.Clone(got)
+	altered[1].BindingsHash = strings.Repeat("cd", 32)
+	assert.Error(t, verifyCalling(t, top, got, altered), "a stored bindings hash that is not the signed one does not verify")
 }

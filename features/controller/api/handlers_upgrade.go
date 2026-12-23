@@ -273,10 +273,8 @@ func (s *Server) validateDispatchRequest(w http.ResponseWriter, r *http.Request,
 	return !s.refuseUnattendedRollout(w, r, principal, callerTenantID, gateRouteDispatchUpgrade)
 }
 
-// scopeDispatchSelector parses the selector and applies the tenant subtree scope.
-// An explicit selector prefix must be within the caller's subtree; absent prefix
-// defaults to callerTenantID and all descendants. An empty callerTenantID (mTLS
-// admin) is unrestricted.
+// scopeDispatchSelector parses the selector and applies the tenant subtree scope
+// (scopeSelector) for a caller confined to callerTenantID.
 func (s *Server) scopeDispatchSelector(w http.ResponseWriter, r *http.Request, expr, callerTenantID string) (fleet.Filter, bool) {
 	filter, parsedTenantPath, err := selector.Parse(expr)
 	if err != nil {
@@ -285,17 +283,9 @@ func (s *Server) scopeDispatchSelector(w http.ResponseWriter, r *http.Request, e
 			"INVALID_SELECTOR")
 		return filter, false
 	}
-	if parsedTenantPath != "" {
-		if access := s.tenantAccessForScope(r.Context(), callerTenantScope(r), parsedTenantPath, "POST /api/v1/stewards/upgrade"); access != tenantAuthAllowed {
-			if !s.writeTenantCrossingIfNeeded(w, access, parsedTenantPath) {
-				s.writeErrorResponse(w, http.StatusForbidden,
-					"Target tenant is outside the caller's authorized subtree", "CROSS_TENANT")
-			}
-			return filter, false
-		}
-		filter.TenantSubtree = parsedTenantPath
-	} else if callerTenantID != "" { //architecture:allow-root-scope -- selector narrowing for tenant callers; the matched stewards then pass authorizeFleetTargets
-		s.scopeFilterToTenantSubtree(r.Context(), &filter, callerTenantID)
+	if rerr := s.scopeSelector(r, &filter, parsedTenantPath, selectorScope{bound: callerTenantID, actionRoute: "POST /api/v1/stewards/upgrade"}); rerr != nil {
+		s.writeSelectorResolveError(w, rerr)
+		return filter, false
 	}
 	return filter, true
 }

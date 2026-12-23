@@ -380,6 +380,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A role config applies only where its selector says, within its own tenant (Issue #7302). Before, a
+  selector with a tenant path was accepted and the path was ignored, so the role reached every
+  steward of its own tenant that the rest of the selector matched. `POST /api/v1/roles` and `cfg
+  role create` now refuse a selector that carries a tenant path with `400` `INVALID_SELECTOR`, and
+  git sync refuses such a role file: it is not stored, the role already stored under that name is
+  kept, and the refusal is logged and audited as `git_sync_config_refused`. Remove the path from the
+  selector of a synced role file, also one that names the role's own tenant, before you change or
+  rename the file: until then a change is not imported, and a renamed file loses the role.
+  Upgrading: a stored role whose path names a tenant other than its own is applied to no steward.
+  Its resources leave the resolved configuration and are no longer enforced; what is already on a
+  host is not removed. `GET /api/v1/roles` and `GET /api/v1/roles/{name}` report such a role with
+  `not_applied`, and `cfg role ls` and `cfg role show` print a warning. Create the role again with a
+  selector without a tenant path, or correct the file at the git origin when git sync wrote the
+  role.
+
+- A selector with a tenant path (`msp-a/client-1/all`) selects the stewards of the named tenant and
+  of every tenant below it, on every controller route that takes a target selector (Epic #7297).
+  Before, a path of several segments matched nothing, a single tenant ID left out its child
+  tenants, and an ad-hoc command ignored the path and reached the caller's whole subtree. A
+  tenant-scoped caller gets one `403` for a path outside its subtree and for one that does not
+  resolve. `docs/administration/cli-selectors.md` has the path forms and the answers a root
+  caller gets.
+
 - A tenant-level launcher rollout, halt or rollback reaches a steward that was `lost` when it was
   written (Epic #6896). Before, the write left such a steward out and it heard nothing when it
   connected again. The controller now records a config delivery for every steward of the tenant's

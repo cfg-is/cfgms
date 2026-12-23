@@ -210,9 +210,8 @@ func (s *Server) listStewardsBySelector(w http.ResponseWriter, r *http.Request, 
 }
 
 // selectorListFilter parses the ?q= selector and enforces the caller's tenant
-// subtree on it — identical to handleResolveSelector (same grammar, same
-// boundary, same 403 CROSS_TENANT response code). On failure it has written the
-// error response and ok is false.
+// subtree on it with scopeSelector, as handleResolveSelector does. On failure it has
+// written the error response and ok is false.
 func (s *Server) selectorListFilter(w http.ResponseWriter, r *http.Request, q, tenantID string) (fleet.Filter, bool) {
 	selectorFilter, parsedTenantPath, parseErr := selector.Parse(q)
 	if parseErr != nil {
@@ -221,21 +220,10 @@ func (s *Server) selectorListFilter(w http.ResponseWriter, r *http.Request, q, t
 		s.writeErrorResponse(w, http.StatusBadRequest, "invalid selector expression", "INVALID_SELECTOR")
 		return fleet.Filter{}, false
 	}
-	if parsedTenantPath == "" {
-		if tenantID != "" {
-			s.scopeFilterToTenantSubtree(r.Context(), &selectorFilter, tenantID)
-		}
-		return selectorFilter, true
-	}
-	if tenantID != "" && !selectorPathWithinCaller(tenantID, parsedTenantPath) {
-		s.logger.Info("Selector tenant outside caller subtree",
-			"parsed_tenant", logging.SanitizeLogValue(parsedTenantPath),
-			"caller_tenant", logging.SanitizeLogValue(tenantID))
-		s.writeErrorResponse(w, http.StatusForbidden,
-			"Target tenant is outside the caller's authorized subtree", "CROSS_TENANT")
+	if rerr := s.scopeSelector(r, &selectorFilter, parsedTenantPath, selectorScope{bound: tenantID}); rerr != nil {
+		s.writeSelectorResolveError(w, rerr)
 		return fleet.Filter{}, false
 	}
-	selectorFilter.TenantSubtree = parsedTenantPath
 	return selectorFilter, true
 }
 
@@ -335,7 +323,7 @@ func (s *Server) unfilteredStewardList(r *http.Request, tenantID string, readSco
 			continue
 		}
 		seen[steward.ID] = true
-		status := service.FleetStatus(steward.Status, durable[steward.ID])
+		status := service.FleetStatus(steward.Status, steward.LastContact, durable[steward.ID])
 		if visibility.excludes(steward.Status, status, steward.Hidden) {
 			continue
 		}
@@ -365,7 +353,7 @@ func appendPeerStewards(stewardList []StewardInfo, durable map[string]*business.
 			TenantID: rec.TenantID,
 			Version:  rec.Version,
 			Status:   string(rec.Status),
-			LastSeen: rec.LastSeen,
+			LastSeen: recordLastSeen(rec),
 			Hidden:   rec.Hidden,
 		}
 		setLauncherView(&info, business.LauncherReportOf(rec))
@@ -689,7 +677,9 @@ func (s *Server) handleGetSteward(w http.ResponseWriter, r *http.Request) {
 	// attachment does not carry. Read after the tenant check above.
 	durableRec := s.durableStewardRecord(r.Context(), stewardID)
 	applyDurableRecord(&apiStewardInfo, durableRec)
-	apiStewardInfo.Status = service.FleetStatus(apiStewardInfo.Status, durableRec)
+	apiStewardInfo.Status = service.FleetStatus(apiStewardInfo.Status, stewardInfo.LastContact, durableRec)
+	stewardInfo.UseRecordedHeartbeat(durableRec)
+	apiStewardInfo.LastSeen = stewardInfo.LastHeartbeat
 	s.attachTamperCodesTo(r.Context(), &apiStewardInfo)
 
 	// Include DNA information if available

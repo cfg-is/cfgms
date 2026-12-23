@@ -199,25 +199,10 @@ func (s *Server) osqueryTargetFilter(w http.ResponseWriter, r *http.Request, sel
 	// this — it returns the parsed tenant path and leaves the decision to the
 	// caller. fleet.Filter{TenantSubtree: ""} is unrestricted, so an unset
 	// TenantSubtree would fan a catalog query out across every tenant's stewards.
-	// An explicit selector prefix must lie at or below the caller's own node;
-	// an absent prefix defaults to the caller's entire subtree. Admin callers
-	// (empty tenant ID, e.g. mTLS cert admins) remain unrestricted, matching
-	// handleResolveSelector and handleDispatchUpgrade.
-	callerTenantID := callerTenantFilter(r.Context())
-	if parsedTenantPath != "" {
-		if access := s.tenantAccessForScope(r.Context(), callerTenantScope(r), parsedTenantPath, "POST /api/v1/osquery/query"); access != tenantAuthAllowed {
-			if !s.writeTenantCrossingIfNeeded(w, access, parsedTenantPath) {
-				s.logger.Info("Osquery selector tenant outside caller subtree",
-					"parsed_tenant", logging.SanitizeLogValue(parsedTenantPath),
-					"caller_tenant", logging.SanitizeLogValue(callerTenantID))
-				s.writeErrorResponse(w, http.StatusForbidden,
-					"Target tenant is outside the caller's authorized subtree", "CROSS_TENANT")
-			}
-			return fleet.Filter{}, false
-		}
-		filter.TenantSubtree = parsedTenantPath
-	} else if callerTenantID != "" { //architecture:allow-root-scope -- selector narrowing for tenant callers; the matched stewards then pass authorizeFleetTargets
-		s.scopeFilterToTenantSubtree(r.Context(), &filter, callerTenantID)
+	sc := selectorScope{bound: callerTenantFilter(r.Context()), actionRoute: "POST /api/v1/osquery/query"}
+	if rerr := s.scopeSelector(r, &filter, parsedTenantPath, sc); rerr != nil {
+		s.writeSelectorResolveError(w, rerr)
+		return fleet.Filter{}, false
 	}
 	return filter, true
 }

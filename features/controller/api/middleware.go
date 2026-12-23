@@ -866,22 +866,28 @@ func (s *Server) accountPrincipalTenant(ctx context.Context, acct *account) stri
 // string-prefix test). It fails closed: a nil tenant manager, an empty ID, an
 // unknown tenant, a dangling ParentID or any lookup error all deny.
 func (s *Server) tenantSubtreeContains(ctx context.Context, callerTenant, resourceTenant string) bool {
-	if callerTenant == "" || resourceTenant == "" {
-		return false
-	}
-	if resourceTenant == callerTenant {
-		return true
-	}
-	if s.tenantManager == nil {
-		return false
-	}
-	ok, err := s.tenantManager.IsTenantAncestor(ctx, callerTenant, resourceTenant)
+	ok, err := s.tenantSubtreeContainsErr(ctx, callerTenant, resourceTenant)
 	if err != nil {
 		s.logger.Warn("Tenant ancestry lookup failed; denying",
 			"error", logging.SanitizeLogValue(err.Error()))
 		return false
 	}
 	return ok
+}
+
+// tenantSubtreeContainsErr is tenantSubtreeContains for a caller that must tell a
+// failed lookup from a tenant outside the subtree.
+func (s *Server) tenantSubtreeContainsErr(ctx context.Context, callerTenant, resourceTenant string) (bool, error) {
+	if callerTenant == "" || resourceTenant == "" {
+		return false, nil
+	}
+	if resourceTenant == callerTenant {
+		return true, nil
+	}
+	if s.tenantManager == nil {
+		return false, nil
+	}
+	return s.tenantManager.IsTenantAncestor(ctx, callerTenant, resourceTenant)
 }
 
 // tenantSubtreeSet is the set of tenant IDs in a caller's subtree (the caller
@@ -955,18 +961,35 @@ func (s *Server) scopeFilterToTenantSubtree(ctx context.Context, f *fleet.Filter
 	f.TenantSubtreeIDs = s.tenantDescendantIDs(ctx, tenantID)
 }
 
-// tenantDescendantIDs returns the IDs of tenantID's ParentID descendants,
-// excluding tenantID itself, for layers that take the tenant and its resolved
-// descendants as separate inputs. It is empty when tenantID is empty, the tenant
-// manager is unavailable or the walk fails (fail closed).
-func (s *Server) tenantDescendantIDs(ctx context.Context, tenantID string) []string {
+// scopeFilterToTenantSubtreeErr is scopeFilterToTenantSubtree for a caller that must
+// refuse, rather than narrow, when the subtree cannot be resolved: f is unchanged on
+// error.
+func (s *Server) scopeFilterToTenantSubtreeErr(ctx context.Context, f *fleet.Filter, tenantID string) error {
+	set, err := s.tenantSubtreeIDsErr(ctx, tenantID)
+	if err != nil {
+		return err
+	}
+	f.TenantSubtree, f.TenantSubtreeIDs = tenantID, set.descendants(tenantID)
+	return nil
+}
+
+// descendants returns the IDs in the set other than tenantID itself.
+func (t tenantSubtreeSet) descendants(tenantID string) []string {
 	var ids []string
-	for id := range s.tenantSubtreeIDs(ctx, tenantID) {
+	for id := range t {
 		if id != tenantID {
 			ids = append(ids, id)
 		}
 	}
 	return ids
+}
+
+// tenantDescendantIDs returns the IDs of tenantID's ParentID descendants,
+// excluding tenantID itself, for layers that take the tenant and its resolved
+// descendants as separate inputs. It is empty when tenantID is empty, the tenant
+// manager is unavailable or the walk fails (fail closed).
+func (s *Server) tenantDescendantIDs(ctx context.Context, tenantID string) []string {
+	return s.tenantSubtreeIDs(ctx, tenantID).descendants(tenantID)
 }
 
 // isWithinTenantScope reports whether resourceTenant is within callerTenant's
@@ -978,13 +1001,6 @@ func (s *Server) isWithinTenantScope(ctx context.Context, callerTenant, resource
 		return true
 	}
 	return s.tenantSubtreeContains(ctx, callerTenant, resourceTenant)
-}
-
-// selectorPathWithinCaller reports whether selectorPath is callerPath or beneath
-// it. It compares slash-separated fleet selector paths (features/controller/fleet/selector Parse),
-// NOT tenant IDs; tenant containment goes through tenantSubtreeContains.
-func selectorPathWithinCaller(callerPath, selectorPath string) bool {
-	return selectorPath == callerPath || strings.HasPrefix(selectorPath, callerPath+"/") //architecture:allow-path-prefix -- selector path, not a tenant ID
 }
 
 // tenantAccessForScope answers "may this caller act on resourceTenant" for the

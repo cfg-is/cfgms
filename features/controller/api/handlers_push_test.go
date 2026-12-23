@@ -23,6 +23,7 @@ import (
 	ctrlproto "github.com/cfgis/cfgms/api/proto/controller"
 	"github.com/cfgis/cfgms/features/controller/commands"
 	"github.com/cfgis/cfgms/features/controller/config"
+	"github.com/cfgis/cfgms/features/controller/fleet"
 	"github.com/cfgis/cfgms/features/controller/push"
 	"github.com/cfgis/cfgms/features/controller/service"
 	"github.com/cfgis/cfgms/features/rbac"
@@ -1198,20 +1199,21 @@ func TestHandleConfigPush_FanoutTenantIsolation(t *testing.T) {
 
 // TestHandleConfigPush_ExplicitTenantPrefix_OutsideSubtreeRejected verifies that
 // a selector carrying an explicit tenant-path prefix outside the config's tenant
-// subtree is rejected with 403 (handlers_push.go:103-110). An admin caller passes
+// subtree is rejected with 403. An admin caller passes
 // the earlier caller-vs-cfg.TenantID auth check, so execution reaches the selector
 // prefix check — which the existing TestHandleConfigPush_TenantCallerCrosstenantRejected
 // never does (it is rejected at the earlier auth gate).
 func TestHandleConfigPush_ExplicitTenantPrefix_OutsideSubtreeRejected(t *testing.T) {
 	cp := &syncedControlPlane{}
 	server, pushStore := makePushServerWithStore(t, cp)
+	seedTenantTree(t, server)
 
 	body := configPushRequest{
-		Selector: "tenant-other/all",
+		Selector: "msp-b/all",
 		StewardConfiguration: push.StewardConfiguration{
 			ConfigID: "cfg-001",
 			Version:  "1.0.0",
-			TenantID: "tenant-abc",
+			TenantID: "msp-a",
 		},
 	}
 	// Admin caller passes the caller-vs-cfg auth check, reaching the prefix branch.
@@ -1233,23 +1235,26 @@ func TestHandleConfigPush_ExplicitTenantPrefix_OutsideSubtreeRejected(t *testing
 }
 
 // TestHandleConfigPush_ExplicitTenantPrefix_ScopesToSubtree verifies that a valid
-// in-subtree tenant-path prefix drives filter.TenantSubtree = parsedTenantPath
-// (handlers_push.go:111): fan-out is scoped to the prefixed sub-tenant, reaching
-// only its steward and excluding a sibling sub-tenant under the same config tenant.
+// in-subtree tenant-path prefix narrows fan-out to the named tenant's subtree,
+// reaching its steward and excluding a sibling sub-tenant under the same config
+// tenant.
 func TestHandleConfigPush_ExplicitTenantPrefix_ScopesToSubtree(t *testing.T) {
 	cp := &syncedControlPlane{}
 	server, _ := makePushServerWithStore(t, cp)
+	seedTenantTree(t, server)
+	_, err := server.tenantManager.CreateTenant(context.Background(), &tenant.TenantRequest{ID: "client-2", ParentID: "msp-a"})
+	require.NoError(t, err)
 
-	// Two active stewards under sibling sub-tenants of tenant-abc.
-	inScope := registerActiveSteward(t, server.controllerService, "push-prefix-c1", "tenant-abc/client-1")
-	registerActiveSteward(t, server.controllerService, "push-prefix-c2", "tenant-abc/client-2")
+	// Two active stewards under sibling sub-tenants of msp-a.
+	inScope := registerActiveSteward(t, server.controllerService, "push-prefix-c1", "client-1")
+	registerActiveSteward(t, server.controllerService, "push-prefix-c2", "client-2")
 
 	body := configPushRequest{
-		Selector: "tenant-abc/client-1/all",
+		Selector: "msp-a/client-1/all",
 		StewardConfiguration: push.StewardConfiguration{
 			ConfigID: "cfg-001",
 			Version:  "1.0.0",
-			TenantID: "tenant-abc",
+			TenantID: "msp-a",
 		},
 	}
 
@@ -1264,7 +1269,166 @@ func TestHandleConfigPush_ExplicitTenantPrefix_ScopesToSubtree(t *testing.T) {
 
 	cp.wg.Wait()
 	assert.ElementsMatch(t, []string{inScope}, cp.ReceivedIDs(),
-		"explicit prefix must scope fan-out to tenant-abc/client-1, excluding sibling client-2")
+		"explicit prefix must scope fan-out to msp-a/client-1, excluding sibling client-2")
+}
+
+// newPushBoundaryServer returns a server over the seedTenantTree hierarchy with every
+// store a config push writes to, and a crossing store.
+func newPushBoundaryServer(t *testing.T, cp *syncedControlPlane) (*Server, business.CommandStore, *sqliteprovider.SQLiteEntityGraphProvider) {
+	t.Helper()
+	server, commandStore := makePushServerWithCommandStore(t, cp)
+	wireCrossingStore(t, server)
+	seedTenantTree(t, server)
+	return server, commandStore, newConfigStoreWriterProvider(t, server)
+}
+
+// pushPayloadFor is validPushPayload labelled with tenantID.
+func pushPayloadFor(tenantID, selector string) configPushRequest {
+	payload := validPushPayload()
+	payload.TenantID = tenantID
+	payload.Selector = selector
+	return payload
+}
+
+// requirePushAccepted posts req and asserts a 202 whose deliveries, commands sent and
+// desired-state observations cover exactly the wanted stewards.
+func requirePushAccepted(t *testing.T, server *Server, cp *syncedControlPlane, graph *sqliteprovider.SQLiteEntityGraphProvider, req *http.Request, want ...string) {
+	t.Helper()
+	// One spare: a send to an unwanted steward must fail an assertion, not panic Done.
+	cp.wg.Add(len(want) + 1)
+	rec := httptest.NewRecorder()
+	server.handleConfigPush(rec, req)
+	require.Equal(t, http.StatusAccepted, rec.Code, rec.Body.String())
+
+	var resp ConfigPushResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	delivered := make([]string, 0, len(resp.Deliveries))
+	for _, d := range resp.Deliveries {
+		delivered = append(delivered, d.StewardID)
+	}
+	assert.ElementsMatch(t, want, delivered)
+	assert.ElementsMatch(t, want, cp.ReceivedIDs())
+	for _, id := range want {
+		assert.True(t, hasDesiredState(t, graph, id), "steward %s has no desired-state observation", id)
+	}
+}
+
+func hasDesiredState(t *testing.T, graph *sqliteprovider.SQLiteEntityGraphProvider, stewardID string) bool {
+	t.Helper()
+	eid, err := egtypes.NewEID("cfgms", "controller", stewardID)
+	require.NoError(t, err)
+	state, err := graph.GetDesiredState(context.Background(), eid)
+	require.NoError(t, err)
+	return state != nil
+}
+
+// TestHandleConfigPush_RootWithoutCrossingRefusedForMatchedClientSteward proves that the
+// tenant of each matched steward is decided, not only the config's label: the push is
+// refused as a whole, before anything is written or sent.
+func TestHandleConfigPush_RootWithoutCrossingRefusedForMatchedClientSteward(t *testing.T) {
+	for _, selector := range []string{"all", "root/all", "id:client"} {
+		t.Run(selector, func(t *testing.T) {
+			cp := &syncedControlPlane{}
+			server, commandStore, graph := newPushBoundaryServer(t, cp)
+			rootSteward := registerActiveSteward(t, server.controllerService, "boundary-root", testRootTenantID)
+			clientSteward := registerActiveSteward(t, server.controllerService, "boundary-client", "client-1")
+			// A send must fail the assertions below, not panic the wait group.
+			cp.wg.Add(2)
+			if selector == "id:client" {
+				selector = "id:" + clientSteward
+			}
+
+			payload := pushPayloadFor(testRootTenantID, selector)
+			req := asRootOperator(newPushRequest(t, payload), boundRootOperator("push-op"), nil)
+			rec := httptest.NewRecorder()
+			server.handleConfigPush(rec, req)
+			assertCrossingChallenge(t, rec, "msp-a")
+
+			ctx := context.Background()
+			pushes, err := server.pushStore.ListPushesByConfigID(ctx, payload.ConfigID, payload.TenantID)
+			require.NoError(t, err)
+			assert.Empty(t, pushes, "a refused push must leave no push record")
+			for _, id := range []string{rootSteward, clientSteward} {
+				rows, err := commandStore.ListCommandsByDevice(ctx, id)
+				require.NoError(t, err)
+				assert.Empty(t, rows, "a refused push must leave no delivery row")
+				assert.False(t, hasDesiredState(t, graph, id), "a refused push must write no desired state")
+			}
+			assert.Empty(t, cp.ReceivedIDs(), "a refused push must send nothing")
+
+			require.NoError(t, server.auditManager.Flush(ctx))
+			events, err := server.auditManager.QueryEntries(ctx, &business.AuditFilter{
+				TenantID: payload.TenantID,
+				Actions:  []string{"config.push.initiated"},
+			})
+			require.NoError(t, err)
+			assert.Empty(t, events, "a refused push must not be audited as initiated")
+		})
+	}
+}
+
+// TestHandleConfigPush_StewardMovedSinceSearchIsJudgedOnItsCurrentTenant proves that the
+// tenant that is judged is that of the steward the push would be sent to, not the one the
+// selector search saw.
+func TestHandleConfigPush_StewardMovedSinceSearchIsJudgedOnItsCurrentTenant(t *testing.T) {
+	cp := &syncedControlPlane{}
+	server, commandStore, _ := newPushBoundaryServer(t, cp)
+	moved := registerActiveSteward(t, server.controllerService, "moved-client", "client-1")
+	server.fleetQuery = fleet.NewMemoryQuery(&fleetTestStewardProvider{stewards: []fleet.StewardData{
+		{ID: moved, TenantID: testRootTenantID, Status: "online"},
+	}})
+	cp.wg.Add(1)
+
+	req := asRootOperator(newPushRequest(t, pushPayloadFor(testRootTenantID, "all")), boundRootOperator("push-op"), nil)
+	rec := httptest.NewRecorder()
+	server.handleConfigPush(rec, req)
+	assertCrossingChallenge(t, rec, "msp-a")
+
+	rows, err := commandStore.ListCommandsByDevice(context.Background(), moved)
+	require.NoError(t, err)
+	assert.Empty(t, rows)
+	assert.Empty(t, cp.ReceivedIDs())
+}
+
+// TestHandleConfigPush_RootWithCrossingReachesMatchedClientSteward proves that an active
+// crossing into the matched steward's tenant admits a config labelled with the root tenant.
+func TestHandleConfigPush_RootWithCrossingReachesMatchedClientSteward(t *testing.T) {
+	cp := &syncedControlPlane{}
+	server, _, graph := newPushBoundaryServer(t, cp)
+	rootSteward := registerActiveSteward(t, server.controllerService, "crossing-root", testRootTenantID)
+	clientSteward := registerActiveSteward(t, server.controllerService, "crossing-client", "client-1")
+	operator := boundRootOperator("push-op")
+	grantCrossing(t, server, operator.ID, "client-1")
+
+	req := asRootOperator(newPushRequest(t, pushPayloadFor(testRootTenantID, "all")), operator, nil)
+	requirePushAccepted(t, server, cp, graph, req, rootSteward, clientSteward)
+}
+
+// TestHandleConfigPush_RootReachesOwnStewardsWithoutCrossing proves that a push that
+// matches only the root tenant's stewards needs no crossing, while a client steward that
+// the selector does not match is present.
+func TestHandleConfigPush_RootReachesOwnStewardsWithoutCrossing(t *testing.T) {
+	cp := &syncedControlPlane{}
+	server, _, graph := newPushBoundaryServer(t, cp)
+	rootSteward := registerActiveSteward(t, server.controllerService, "own-root", testRootTenantID)
+	registerActiveSteward(t, server.controllerService, "own-client", "client-1")
+
+	payload := pushPayloadFor(testRootTenantID, "id:"+rootSteward)
+	req := asRootOperator(newPushRequest(t, payload), boundRootOperator("push-op"), nil)
+	requirePushAccepted(t, server, cp, graph, req, rootSteward)
+}
+
+// TestHandleConfigPush_TenantCallerReachesChildTenants proves that a tenant-scoped caller
+// still reaches its own subtree, child tenants included, and nothing beside it.
+func TestHandleConfigPush_TenantCallerReachesChildTenants(t *testing.T) {
+	cp := &syncedControlPlane{}
+	server, _, graph := newPushBoundaryServer(t, cp)
+	mspSteward := registerActiveSteward(t, server.controllerService, "subtree-msp", "msp-a")
+	clientSteward := registerActiveSteward(t, server.controllerService, "subtree-client", "client-1")
+	registerActiveSteward(t, server.controllerService, "subtree-other", "msp-b")
+
+	req := withScopedPrincipal(newPushRequest(t, pushPayloadFor("msp-a", "all")), "msp-a")
+	requirePushAccepted(t, server, cp, graph, req, mspSteward, clientSteward)
 }
 
 // --- GET /api/v1/config/push/{id} tests ---

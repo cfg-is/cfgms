@@ -316,7 +316,8 @@ nothing is published.
 version calls (a `workflow` step, an `error_workflow` step, a composite component or a
 workflow-level error workflow, nested steps included), the controller picks the highest
 version your tenant holds of that workflow that is not deprecated and whose own
-publication verifies now, and the signature covers that name, version and content hash.
+publication verifies now, and the signature covers that name, version and content hash
+and, when that version calls workflows itself, the hash of its own workflow bindings.
 A field that only carries data, such as an `http` body, a `webhook` payload, a `notify`
 message, a transform or step variables, is never read as a call, even when it holds a
 `workflow_name` key. Before it signs, the command prints each called version the
@@ -328,24 +329,35 @@ workflow where there is one to name: one with no version that verifies, or a
 `script-run-*` name): a called workflow with no version that is not deprecated and whose
 publication verifies in your tenant, a call by `workflow_path`, a call that names no
 workflow, a `script-run-*` name, and a version that calls more than 64 distinct workflows. Publish the called workflow first, then the calling
-one. A newer version of a called workflow published between begin and finish is refused
-(`VERSION_CHANGED`); publish again.
+one. Finish is refused (`VERSION_CHANGED`) when, between begin and finish, a newer version
+of a called workflow was published or a called version was published again with other
+workflow bindings; publish again.
 
 A run calls each workflow at the version its publication binds, from your tenant, never a
 later one; the bound version runs as a published version, and its own calls follow its own
 bindings. Every start of the calling version, by a person, a trigger, an automation grant
 or through a share, first checks each bound version, at every depth (at most 8 levels
 and 64 bindings followed in all; a cycle fails): it must still be stored at that version,
-have the bound content and its publication must still verify (revoking what its publisher
-set up stops it). Otherwise the start is refused (`version_not_verified`, or
+have the bound content, still bind the workflow versions it bound when the calling
+version was published, and its publication must still verify (revoking what its
+publisher set up stops it). Otherwise the start is refused (`version_not_verified`, or
 `WORKFLOW_PUBLICATION_NOT_VERIFIED`, `SHARED_VERSION_NOT_VERIFIED` through a share) and
 nothing runs; when a bound version cannot be read the start is refused
 `authorization_unavailable` (`503`) instead. If the
 calling version's own publication stops verifying between that check and the run's
 start, the run is refused too; it never calls a workflow at its latest version instead. A
 called version needs no approval for automation of its own: the approval of the version
-that calls it covers it. To move a calling version to a newer published version of a
-called workflow, publish the calling version again. An unpublished calling version
+that calls it covers it. The publication fixes every workflow the composition runs, at every
+depth: each binding of a version that calls workflows also signs the hash of that version's
+own workflow bindings (`bindings_hash`). Publishing a called version again with other
+workflow bindings (for example after a newer version of a workflow it calls was published, or after
+it was deleted, saved again and published) stops every caller that binds it until that
+caller is published again; a later change to a called workflow never changes what a caller
+runs. A caller whose binding of a version that calls workflows carries no `bindings_hash`
+(one published before bindings hashes were signed) is refused until it is published
+again; a binding of a version that calls nothing carries none and needs none. To move a calling version to a newer published version of a
+called workflow, publish the calling version again (and, for a workflow further down,
+each version between, from the bottom up). An unpublished calling version
 runs its calls at their latest version only in a person's own run; a trigger, an
 automation grant and a share refuse a calling version whose publication does not bind
 them (`calls_other_workflows`, `WORKFLOW_CALLS_OTHER_WORKFLOWS`, `WORKFLOW_NOT_SHAREABLE`)
@@ -467,7 +479,10 @@ attempt's result, and a copy of the run without the signature is never sent. A p
 the controller fills from DNA that a device has no value for is sent no value, and the
 steward runs the script without it, as a run no person signed would. Only a person's run now of
 a `script-run-<id>` workflow reaches a locked-down (tampered) steward: its script runs
-there, with no controller API answers, and only with the values the person signed. A
+there without cfg API access, so the result it reports once the script has run says `ran without
+cfg API access (steward locked)` when the script version declares API actions, and only with the
+values the person signed. The
+script's author must handle a failed API call, because on a locked steward every such call fails. A
 script that declares a DNA-bound parameter (a `dna_path` or an admin DNA binding) does not
 run there, with or without a value for it (`locked_run_dna_parameter`), and a steward whose
 version cannot run a library script while locked ends its job `locked_run_unsupported`
@@ -623,7 +638,7 @@ Status: running
 # Unambiguous single-tenant host with one cluster:
 cfg workflow promote-hv-role MyVM hv01
 
-# Multi-tenant environment — use tenant path to pin the correct steward:
+# Multi-tenant environment — use a tenant path to search one tenant and those below it:
 cfg workflow promote-hv-role MyVM acme-corp/hv01
 
 # Host in multiple clusters — specify which cluster:
