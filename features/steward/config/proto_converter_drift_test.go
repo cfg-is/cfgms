@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
+	"gopkg.in/yaml.v3"
 
 	controller "github.com/cfgis/cfgms/api/proto/controller"
 	"github.com/cfgis/cfgms/features/config/stewardtypes"
@@ -22,7 +23,8 @@ import (
 
 // TestDriftMode_FullWirePath carries a drift mode and a per-module override from
 // a StewardConfig through ToProto, serialised bytes and FromProto into a real
-// executor, using the real converters (not YAML), for both converter packages.
+// executor, using the real converters, for both converter packages. As in the
+// steward's apply path, the converted config reaches the executor as YAML.
 func TestDriftMode_FullWirePath(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Unix file permissions not applicable on Windows")
@@ -90,7 +92,12 @@ func TestDriftMode_FullWirePath(t *testing.T) {
 				executor.SetDriftMode(got.Steward.DriftMode)
 				executor.SetModuleDriftModes(got.Steward.ModuleDriftModes)
 
-				report := executor.ExecuteConfiguration(context.Background(), *got)
+				delivered, err := yaml.Marshal(got)
+				require.NoError(t, err)
+				var applied stewardconfig.StewardConfig
+				require.NoError(t, yaml.Unmarshal(delivered, &applied))
+
+				report := executor.ExecuteConfiguration(context.Background(), applied)
 				byName := map[string]execution.ResourceResult{}
 				for _, r := range report.ResourceResults {
 					byName[r.ResourceName] = r
@@ -98,7 +105,7 @@ func TestDriftMode_FullWirePath(t *testing.T) {
 				require.Contains(t, byName, "wire-file")
 				require.Contains(t, byName, "wire-dir")
 				assert.Equal(t, execution.StatusNonCompliant, byName["wire-file"].Status, "file override must reach the executor as monitor")
-				assert.NotEqual(t, execution.StatusNonCompliant, byName["wire-dir"].Status)
+				assert.Equal(t, execution.StatusSuccess, byName["wire-dir"].Status, byName["wire-dir"].Error)
 
 				content, err := os.ReadFile(filePath)
 				require.NoError(t, err)
