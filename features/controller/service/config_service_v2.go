@@ -183,6 +183,21 @@ func ParseNewRoleSelector(expr string) (fleet.Filter, error) {
 	return filter, err
 }
 
+// errStewardTenantChanged is returned when a steward's recorded tenant is no longer the
+// one its configuration is being resolved for.
+var errStewardTenantChanged = errors.New("the steward's tenant changed while its configuration was resolved")
+
+// cascadeTenantKey is the context key of the tenant resolveCascade resolves for.
+type cascadeTenantKey struct{}
+
+// resolveCascade resolves the tenant cascade of a steward. The role layer reads the
+// steward's tenant again, so tenantID goes along in the context: when a move completed in
+// between, the role layer fails the resolution instead of adding the roles of one tenant
+// to the configuration of another.
+func (s *ConfigurationServiceV2) resolveCascade(ctx context.Context, tenantID, stewardID string) (*config.EffectiveConfiguration, error) {
+	return s.inheritanceResolver.ResolveConfiguration(context.WithValue(ctx, cascadeTenantKey{}, tenantID), tenantID, stewardID)
+}
+
 // roleConfigNamespace is the config store namespace of role configs.
 const roleConfigNamespace = "role-policies"
 
@@ -198,14 +213,16 @@ type roleConfigAdapter struct {
 
 // MatchingRoleFragments returns the role config fragments whose selectors match
 // stewardID's current DNA + controller-stored tags, sorted alphabetically by role name.
+// The roles are those of the steward's recorded tenant; when it cannot be read, or changed
+// while the configuration was resolved, the result is an error and no role (roleSteward).
 // DNA currency: os/arch/runtime_os are eventually-consistent (steward-reported, refreshed
 // on DNARefreshLoop; default 30 min); tags are always-current (controller store, updated
 // on each tag admin call). Dynamic-attribute correctness is tracked by epic #2520 — do
 // not block on it.
 func (a *roleConfigAdapter) MatchingRoleFragments(ctx context.Context, stewardID string) ([]config.RoleFragment, error) {
-	info, exists := a.controllerSvc.GetStewardInfo(stewardID)
-	if !exists {
-		return nil, nil
+	info, err := a.roleSteward(ctx, stewardID)
+	if err != nil || info == nil {
+		return nil, err
 	}
 
 	entries, err := a.configStore.ListConfigs(ctx, &cfgconfig.ConfigFilter{
@@ -261,6 +278,23 @@ func (a *roleConfigAdapter) MatchingRoleFragments(ctx context.Context, stewardID
 	return matched, nil
 }
 
+// roleSteward returns the entry of stewardID with its recorded tenant, or nil when it has
+// none. It returns an error when that tenant cannot be read, or is not the one the
+// configuration is being resolved for (resolveCascade).
+func (a *roleConfigAdapter) roleSteward(ctx context.Context, stewardID string) (*StewardInfo, error) {
+	info, exists, err := a.controllerSvc.stewardInfoChecked(ctx, stewardID)
+	if err != nil {
+		return nil, fmt.Errorf("role adapter: %w", err)
+	}
+	if !exists {
+		return nil, nil
+	}
+	if resolved, ok := ctx.Value(cascadeTenantKey{}).(string); ok && resolved != info.TenantID {
+		return nil, fmt.Errorf("role adapter: %w", errStewardTenantChanged)
+	}
+	return info, nil
+}
+
 // stewardSelectorQuery builds the single-steward fleet query a role selector is
 // evaluated against: attrs come from the steward's DNA fragments, with
 // "platform" and "arch" derived from the reported "os" and "cpu_arch" so
@@ -304,9 +338,13 @@ func (s *ControllerService) stewardSelectorQuery(ctx context.Context, info *Stew
 // tags satisfy the role selector expression. It uses the same evaluation as
 // roleConfigAdapter.MatchingRoleFragments, with the steward's tenant as the role's
 // tenant. An unknown steward does not match, and a selector that names another tenant
-// matches no steward; an unparseable selector, or tags that cannot be read, is an error.
+// matches no steward; an unparseable selector, or a recorded tenant or tags that cannot
+// be read, is an error.
 func (s *ControllerService) StewardMatchesSelector(ctx context.Context, stewardID, selectorExpr string) (bool, error) {
-	info, exists := s.GetStewardInfo(stewardID)
+	info, exists, err := s.stewardInfoChecked(ctx, stewardID)
+	if err != nil {
+		return false, err
+	}
 	if !exists {
 		return false, nil
 	}
@@ -533,52 +571,12 @@ func (s *ConfigurationServiceV2) GetConfiguration(ctx context.Context, req *cont
 	}
 	s.logger.Debug("Configuration request received", "steward_id", logging.SanitizeLogValue(req.StewardId), "modules", sanitizedModules)
 
-	// Resolve the tenant the configuration is stored under. Per-steward config
-	// lives under the steward's own tenant, so look the steward up first and
-	// use its tenant for retrieval — not the ctx tenant, which the
-	// mTLS-authenticated data-plane sync path does not set. (Issue #1572)
-	tenantID, _ := extractTenantID(ctx)
-
-	if s.controllerSvc != nil {
-		stewardInfo, exists := s.controllerSvc.GetStewardInfo(req.StewardId)
-		if !exists {
-			s.logger.Warn("Configuration request from unknown steward", "steward_id", logging.SanitizeLogValue(req.StewardId))
-			return &controller.ConfigResponse{
-				Status: &common.Status{
-					Code:    common.Status_NOT_FOUND,
-					Message: "Steward not found",
-				},
-			}, nil
-		}
-
-		// Cross-tenant guard: a caller presenting an explicit, non-empty tenant
-		// context must match the steward's tenant. The data-plane sync path
-		// (steward authenticated by its mTLS CN) carries no tenant context and
-		// is trusted to resolve to the steward's own tenant. (Issue #1572)
-		if reqTenant, denied := tenantGuardDenies(ctx, stewardInfo.TenantID); denied {
-			s.logger.Warn("Configuration request cross-tenant access denied",
-				"steward_id", logging.SanitizeLogValue(req.StewardId),
-				"steward_tenant", logging.SanitizeLogValue(stewardInfo.TenantID),
-				"request_tenant", logging.SanitizeLogValue(reqTenant))
-			return &controller.ConfigResponse{
-				Status: &common.Status{
-					Code:    common.Status_UNAUTHORIZED,
-					Message: "Cross-tenant access denied",
-				},
-			}, nil
-		}
-		tenantID = stewardInfo.TenantID
+	tenantID, refusal, err := s.configurationTenant(ctx, req.StewardId)
+	if err != nil {
+		return nil, err
 	}
-
-	// No substituted tenant: with neither a known steward nor a context tenant
-	// there is nothing to resolve the configuration under.
-	if tenantID == "" {
-		return &controller.ConfigResponse{
-			Status: &common.Status{
-				Code:    common.Status_NOT_FOUND,
-				Message: "Steward not found",
-			},
-		}, nil
+	if refusal != nil {
+		return refusal, nil
 	}
 
 	effective, err := s.resolveEffective(ctx, tenantID, req.StewardId)
@@ -592,12 +590,7 @@ func (s *ConfigurationServiceV2) GetConfiguration(ctx context.Context, req *cont
 	}
 	if effective == nil {
 		s.logger.Debug(NoConfigurationMessage, "steward_id", logging.SanitizeLogValue(req.StewardId))
-		return &controller.ConfigResponse{
-			Status: &common.Status{
-				Code:    common.Status_NOT_FOUND,
-				Message: NoConfigurationMessage,
-			},
-		}, nil
+		return refusedConfig(common.Status_NOT_FOUND, NoConfigurationMessage), nil
 	}
 
 	// Filter configuration by requested modules if specified
@@ -637,6 +630,55 @@ func (s *ConfigurationServiceV2) GetConfiguration(ctx context.Context, req *cont
 	}, nil
 }
 
+// configurationTenant returns the tenant whose configuration GetConfiguration resolves
+// for stewardID, or the response that refuses the request. Per-steward config lives under
+// the steward's own tenant, so the steward's recorded tenant decides, not the ctx tenant,
+// which the mTLS-authenticated data-plane sync path does not set (Issue #1572). When the
+// recorded tenant cannot be read it returns an error, so that a steward is not given the
+// configuration of a tenant it may have left.
+func (s *ConfigurationServiceV2) configurationTenant(ctx context.Context, stewardID string) (tenantID string, refusal *controller.ConfigResponse, err error) {
+	if s.controllerSvc == nil {
+		// No substituted tenant: with neither a known steward nor a context tenant
+		// there is nothing to resolve the configuration under.
+		tenantID, _ = extractTenantID(ctx)
+		if tenantID == "" {
+			return "", refusedConfig(common.Status_NOT_FOUND, "Steward not found"), nil
+		}
+		return tenantID, nil, nil
+	}
+
+	stewardInfo, exists, err := s.controllerSvc.stewardInfoChecked(ctx, stewardID)
+	if err != nil {
+		return "", nil, err
+	}
+	if !exists {
+		s.logger.Warn("Configuration request from unknown steward", "steward_id", logging.SanitizeLogValue(stewardID))
+		return "", refusedConfig(common.Status_NOT_FOUND, "Steward not found"), nil
+	}
+
+	// Cross-tenant guard: a caller presenting an explicit, non-empty tenant
+	// context must match the steward's tenant. The data-plane sync path
+	// (steward authenticated by its mTLS CN) carries no tenant context and
+	// is trusted to resolve to the steward's own tenant. (Issue #1572)
+	if reqTenant, denied := tenantGuardDenies(ctx, stewardInfo.TenantID); denied {
+		s.logger.Warn("Configuration request cross-tenant access denied",
+			"steward_id", logging.SanitizeLogValue(stewardID),
+			"steward_tenant", logging.SanitizeLogValue(stewardInfo.TenantID),
+			"request_tenant", logging.SanitizeLogValue(reqTenant))
+		return "", refusedConfig(common.Status_UNAUTHORIZED, "Cross-tenant access denied"), nil
+	}
+	if stewardInfo.TenantID == "" {
+		return "", refusedConfig(common.Status_NOT_FOUND, "Steward not found"), nil
+	}
+	return stewardInfo.TenantID, nil, nil
+}
+
+// refusedConfig is the GetConfiguration response that carries a status and no
+// configuration.
+func refusedConfig(code common.Status_Code, message string) *controller.ConfigResponse {
+	return &controller.ConfigResponse{Status: &common.Status{Code: code, Message: message}}
+}
+
 // resolveEffective resolves the full tenant-cascade-merged effective config the
 // controller serves to a steward (MSP→Client→Group→cluster→role→Device, child
 // resources overriding parent resources of the same name — Issue #1722). It is the
@@ -645,7 +687,7 @@ func (s *ConfigurationServiceV2) GetConfiguration(ctx context.Context, req *cont
 // declares. (nil, nil) means no configuration exists at any level; any error is a
 // genuine fault and must fail the caller closed.
 func (s *ConfigurationServiceV2) resolveEffective(ctx context.Context, tenantID, stewardID string) (*config.EffectiveConfiguration, error) {
-	effective, err := s.inheritanceResolver.ResolveConfiguration(ctx, tenantID, stewardID)
+	effective, err := s.resolveCascade(ctx, tenantID, stewardID)
 	if err != nil {
 		// ResolveConfiguration walks the steward's tenant ancestor chain, which
 		// requires the tenant to exist as a full tenant-hierarchy record. A
@@ -672,8 +714,18 @@ func (s *ConfigurationServiceV2) resolveEffective(ctx context.Context, tenantID,
 // StewardEffectiveDeclaredDomains returns the directory domains declared in the
 // effective configuration delivered to stewardID, which is registered under
 // tenantID. It reads through resolveEffective, the same function that serves the
-// steward its configuration.
+// steward its configuration. When tenantID is not the steward's recorded tenant, or that
+// cannot be read, it returns an error: the caller may hold a tenant the steward has left.
 func (s *ConfigurationServiceV2) StewardEffectiveDeclaredDomains(ctx context.Context, tenantID, stewardID string) ([]string, error) {
+	if s.controllerSvc != nil {
+		info, known, err := s.controllerSvc.stewardInfoChecked(ctx, stewardID)
+		if err != nil {
+			return nil, err
+		}
+		if known && info.TenantID != tenantID {
+			return nil, errStewardTenantChanged
+		}
+	}
 	effective, err := s.resolveEffective(ctx, tenantID, stewardID)
 	if err != nil || effective == nil {
 		return nil, err
@@ -804,8 +856,9 @@ func (s *ConfigurationServiceV2) SetConfiguration(ctx context.Context, tenantID,
 // cascade, e.g. GET /api/v1/tenants/{id}/reboot-window, where there is no
 // steward resource to resolve an owner for) or when the steward is not known to
 // the live registry. When stewardID names a live steward, its tenant is
-// resolved authoritatively here — mirroring GetConfiguration's GetStewardInfo
-// guard (Issue #1572) — rather than trusting the tenantID a caller supplies.
+// resolved authoritatively here — mirroring GetConfiguration's guard (Issue #1572)
+// — rather than trusting the tenantID a caller supplies; when its recorded tenant
+// cannot be read, an error is returned.
 //
 // Before Issue #4346 this was a bare passthrough with no check at all: its
 // caller, handleGetEffectiveConfig, set tenantID from the caller's OWN session
@@ -813,7 +866,11 @@ func (s *ConfigurationServiceV2) SetConfiguration(ctx context.Context, tenantID,
 // tenant, without ever looking up which tenant stewardID actually belongs to.
 func (s *ConfigurationServiceV2) GetEffectiveConfiguration(ctx context.Context, tenantID, stewardID string) (*config.EffectiveConfiguration, error) {
 	if stewardID != "" && s.controllerSvc != nil {
-		if stewardInfo, exists := s.controllerSvc.GetStewardInfo(stewardID); exists {
+		stewardInfo, exists, err := s.controllerSvc.stewardInfoChecked(ctx, stewardID)
+		if err != nil {
+			return nil, err
+		}
+		if exists {
 			if reqTenant, denied := tenantGuardDenies(ctx, stewardInfo.TenantID); denied {
 				s.logger.Warn("Effective configuration request cross-tenant access denied",
 					"steward_id", logging.SanitizeLogValue(stewardID),
@@ -824,7 +881,7 @@ func (s *ConfigurationServiceV2) GetEffectiveConfiguration(ctx context.Context, 
 			tenantID = stewardInfo.TenantID
 		}
 	}
-	return s.inheritanceResolver.ResolveConfiguration(ctx, tenantID, stewardID)
+	return s.resolveCascade(ctx, tenantID, stewardID)
 }
 
 // GetConfigStore returns the underlying config store for direct namespace access

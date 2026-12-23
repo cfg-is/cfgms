@@ -444,6 +444,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that did not handle the move could keep the former tenant until it restarted. A config push is
   refused with `500` when the steward records, which hold the tenants, cannot be read.
 
+- On a controller with several nodes, a steward that was moved to another tenant gets the
+  configuration and the roles of its new tenant from every node, at its next sync, and the routes
+  for one steward show and use the new tenant on every node (Issue #7358). Before, a node that did
+  not handle the move used the former tenant for them until it restarted. When a node cannot read
+  the steward's tenant, or a move completes during a configuration sync, the sync fails and the
+  steward keeps the configuration it has.
+
 - A selector with a tenant path (`msp-a/client-1/all`) selects the stewards of the named tenant and
   of every tenant below it, on every controller route that takes a target selector (Epic #7297).
   Before, a path of several segments matched nothing, a single tenant ID left out its child
