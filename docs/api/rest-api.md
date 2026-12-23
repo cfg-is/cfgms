@@ -593,6 +593,7 @@ The later delivery of a push that is recorded as made by a tenant-scoped caller 
 | `401` | Tenant-crossing challenge (see [Tenant Scope](#tenant-scope)): a root caller without a crossing for `tenant_id`, for the tenant a selector's path is judged on (see [Tenant-path scoping](../administration/cli-selectors.md#tenant-path-scoping)), or for the tenant of a matched steward. A caller admitted to `tenant_id` gets `403` for a path outside its subtree |
 | `403` | Tenant-scoped caller submitted a `tenant_id` different from their own, or the selector's tenant path does not name `tenant_id` or a tenant below it (whatever crossing a root caller holds on the tenant it names) |
 | `404` | `STEWARD_NOT_FOUND`: the controller could not confirm that the tenant of a matched steward is one the caller may reach |
+| `500` | The fleet could not be searched, or the records that hold the stewards' tenants could not be read; nothing is recorded or sent |
 | `503` | The tenant hierarchy could not be read for the selector's tenant path |
 
 **Response (202 Accepted):**

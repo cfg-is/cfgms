@@ -380,6 +380,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- On a controller with several nodes, a steward that was moved to another tenant is listed, and
+  matched by a target selector, under its new tenant on every node (Issue #7316). Before, a node
+  that did not handle the move could keep the former tenant until it restarted. A config push is
+  refused with `500` when the steward records, which hold the tenants, cannot be read.
+
 - A role config applies only where its selector says, within its own tenant (Issue #7302). Before, a
   selector with a tenant path was accepted and the path was ignored, so the role reached every
   steward of its own tenant that the rest of the selector matched. `POST /api/v1/roles` and `cfg

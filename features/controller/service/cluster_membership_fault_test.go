@@ -73,12 +73,11 @@ func TestListFleetStewardsCheckedFor_ReadFaultIsAnError(t *testing.T) {
 	assert.Equal(t, "cluster-member", live[0].ID)
 }
 
-// TestGetConfiguration_ClusterMembershipReadFault_FailsClosed: a steward whose
-// only configuration is its cluster's is served that configuration; when the
-// DNA store its cluster membership is read from fails, the configuration
-// request fails instead of answering "no configuration" (which would make the
-// steward drop its configuration).
-func TestGetConfiguration_ClusterMembershipReadFault_FailsClosed(t *testing.T) {
+// clusterConfigService returns a configuration service in which the only configuration of
+// clusterMemberService's steward is its cluster's, with the services behind it. The
+// steward was served that configuration once.
+func clusterConfigService(t *testing.T) (*ConfigurationServiceV2, *ControllerService, *fleetStorage.Manager) {
+	t.Helper()
 	ctx := ctxkeys.WithSystem(context.Background())
 	sm := pkgtesting.SetupTestStorage(t)
 	require.NoError(t, sm.GetTenantStore().CreateTenant(ctx,
@@ -94,17 +93,46 @@ func TestGetConfiguration_ClusterMembershipReadFault_FailsClosed(t *testing.T) {
 	}))
 	controllerSvc, storage := clusterMemberService(t)
 	svc := NewConfigurationServiceV2(logging.NewNoopLogger(), sm, controllerSvc)
-	req := &controllerpb.ConfigRequest{StewardId: "cluster-member"}
+	requireClusterConfig(t, svc)
+	return svc, controllerSvc, storage
+}
 
-	resp, err := svc.GetConfiguration(ctx, req)
+func requireClusterConfig(t *testing.T, svc *ConfigurationServiceV2) {
+	t.Helper()
+	resp, err := svc.GetConfiguration(ctxkeys.WithSystem(context.Background()), &controllerpb.ConfigRequest{StewardId: "cluster-member"})
 	require.NoError(t, err)
 	require.Equal(t, commonpb.Status_OK, resp.Status.Code, resp.Status.Message)
 	require.Len(t, resp.Config.Config.Resources, 1)
 	assert.Equal(t, "cluster-resource", resp.Config.Config.Resources[0].Name)
+}
 
+// TestGetConfiguration_ClusterMemberMovedThroughPeerNode: a peer node moved the steward to
+// another tenant, so the fleet list and this node's registry entry name different tenants.
+// The steward keeps its cluster, and is not told that it has no configuration.
+func TestGetConfiguration_ClusterMemberMovedThroughPeerNode(t *testing.T) {
+	ctx := ctxkeys.WithSystem(context.Background())
+	svc, controllerSvc, _ := clusterConfigService(t)
+	stewardStore := pkgtesting.SetupTestStorage(t).GetStewardStore()
+	require.NoError(t, stewardStore.RegisterSteward(ctx, &business.StewardRecord{
+		ID: "cluster-member", TenantID: "tenant-new", Status: business.StewardStatusActive,
+	}))
+	controllerSvc.SetStewardStore(stewardStore)
+	require.Equal(t, "tenant-new", fleetTenantOf(ctx, controllerSvc, "cluster-member"))
+
+	requireClusterConfig(t, svc)
+	assert.Equal(t, []string{"cm-cluster"}, MemberClustersAmong("cluster-member", controllerSvc.ListFleetStewards(ctx)))
+}
+
+// TestGetConfiguration_ClusterMembershipReadFault_FailsClosed: a steward whose
+// only configuration is its cluster's is served that configuration; when the
+// DNA store its cluster membership is read from fails, the configuration
+// request fails instead of answering "no configuration" (which would make the
+// steward drop its configuration).
+func TestGetConfiguration_ClusterMembershipReadFault_FailsClosed(t *testing.T) {
+	svc, _, storage := clusterConfigService(t)
 	require.NoError(t, storage.Close())
 
-	resp, err = svc.GetConfiguration(ctx, req)
+	resp, err := svc.GetConfiguration(ctxkeys.WithSystem(context.Background()), &controllerpb.ConfigRequest{StewardId: "cluster-member"})
 	require.Error(t, err, "a cluster membership read fault fails the request")
 	assert.Nil(t, resp, "no \"no configuration\" answer on a read fault")
 }
