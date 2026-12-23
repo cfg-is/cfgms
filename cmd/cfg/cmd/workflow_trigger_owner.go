@@ -94,14 +94,16 @@ var triggerCodeSentences = map[string]string{
 	"grant_unavailable":        "that automation grant is not available to you",
 	"audit_failed":             "the controller could not record the change, so nothing changed; try again",
 	"inputs_invalid":           "the pinned version does not take the trigger's stored inputs",
+	// Set-up and fire-time.
+	"calls_other_workflows": "the pinned version calls other workflows its publication does not bind; a run calls each workflow at the version its publication binds, so publish it again to bind the workflows it calls",
 	// Fire-time codes.
 	"trigger_not_active":         "the trigger is not active",
 	"owner_unknown":              "the trigger has no known owner; claim it with 'cfg workflow trigger claim <id> --version <version>'",
 	"no_pinned_version":          "the trigger has no pinned workflow version; claim it or set one with 'cfg workflow trigger set <id> --version <version>'",
 	"owner_deleted":              "the owner's account was deleted",
 	"owner_disabled":             "the owner's account is disabled",
-	"owner_lost_access":          "the owner no longer has access to run this workflow",
-	"version_not_verified":       "the pinned version no longer verifies",
+	"owner_lost_access":          "the owner, an account of the root tenant, may not run in the tenant now (it needs an active access crossing there)",
+	"version_not_verified":       "the pinned version, or a workflow it calls at the version its publication binds, no longer verifies, or the workflows it calls nest deeper than 8, call each other in a cycle or bind more than 64 versions in all",
 	"authorization_unavailable":  "the controller could not check the authorization, so nothing ran",
 	"tenant_unavailable":         "a tenant the trigger runs in is not available",
 	"over_limit":                 "the trigger reaches more tenants than allowed",
@@ -340,7 +342,7 @@ var workflowTriggerClaimCmd = &cobra.Command{
 pinned version does not fire; claiming it makes it fire again, and a trigger the controller had stopped
 becomes active again.
 
-Without --scope, --tenants or --grant the trigger runs in your own tenant, your access authorizing each start. --scope
+Without --scope, --tenants or --grant the trigger runs in your own tenant, on your authority as its owner. --scope
 clients runs it in your client tenants; --tenants a,b runs it in exactly those tenants (at most 200);
 --grant has a named automation grant authorize the start instead of your own access.
 

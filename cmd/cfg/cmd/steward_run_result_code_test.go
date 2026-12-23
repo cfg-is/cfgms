@@ -89,3 +89,21 @@ func TestStewardRunResult_PrintsDeduplicatedJob(t *testing.T) {
 	assert.True(t, strings.HasSuffix(lines[2], "not run: already queued"), lines[2])
 	assert.NotContains(t, output, "unrecognised result")
 }
+
+// A steward too old to run a library script while locked is named per device, with
+// the controller's detail when it sends one and the same sentence without it.
+func TestStewardRunResult_NamesStewardTooOldForLockedLibraryRun(t *testing.T) {
+	const sentence = "this steward's version cannot run a library script while it is locked down; update the steward"
+	output := runResultOutput(t, []map[string]interface{}{
+		{"job_id": "job-001", "device_id": "device-alpha", "status": "failed", "result_code": "locked_run_unsupported", "result_detail": sentence},
+		{"job_id": "job-002", "device_id": "device-beta", "status": "failed", "result_code": "locked_run_unsupported"},
+	})
+
+	lines := strings.Split(strings.TrimSpace(output), "\n")
+	require.Len(t, lines, 4)
+	for i, device := range map[int]string{2: "device-alpha", 3: "device-beta"} {
+		assert.True(t, strings.HasPrefix(lines[i], device), lines[i])
+		assert.True(t, strings.HasSuffix(lines[i], sentence), lines[i])
+	}
+	assert.NotContains(t, output, "unrecognised")
+}

@@ -138,7 +138,9 @@ accepted because the contract floor is the marker of the latest contract step: a
 at or above the marker keeps running, and only a node below it is refused. The database
 record of the highest applied version (`version`) is never lowered, and N-1 tolerates it.
 
-The contract covers rollback by one version only. If a rolled-back node is refused with
+The contract covers rollback by one schema version only. After an upgrade that skipped
+schema version 2, the database floor rises to 2 soon after the last older node is gone,
+and a binary at schema version 1 is refused from then on. If a rolled-back node is refused with
 the second error above, the database floor is above that binary's schema version; restore
 the backup taken before the upgrade together with the matching binary.
 
@@ -153,12 +155,20 @@ no live node still needs the old shape. It is blocked while either of these is t
 
 A blocked step is not a failure. The node logs `database contract step not applied yet;
 it applies on a later node start once older nodes are gone`, names the blocking nodes,
-and starts normally. Nothing retries the step on a timer: it is applied on a later node
-start, after the older nodes' registry rows have gone stale. The restarting node's own
+and starts normally. Apart from the step at schema version 3 (below), nothing retries a
+step on a timer: it is applied on a later node start, after the older nodes' registry rows have gone stale. The restarting node's own
 row from before the restart also blocks the step for up to the 90 second staleness
 window. A contract step therefore takes effect one rollout after the expansion it
 follows. Finish the rollout so no N-1 node remains, wait out the staleness window, then
 restart one node to apply it.
+
+The step at schema version 3 needs no restart. It guards the encrypted format of the
+execution queue and of the command text in the run store. It is blocked when the rollout
+skipped schema version 2, until the older nodes are gone for longer than the staleness
+window. The stores try it again every 5 minutes. Until it applies, the log has
+`Execution queue: a controller that cannot read encrypted entries is still running` and
+`Run store: a controller that cannot read encrypted command texts is still running` (see
+[Execution Queue Entries at Rest](../architecture/controller-operating-model.md#execution-queue-entries-at-rest)).
 
 ### Trigger revocations during the rollout
 
@@ -171,6 +181,22 @@ account revoked during it. A node of the previous revision also neither stores n
 record that revokes a person's workflow publications: a run it starts still verifies a
 revoked person's publications, and a revoke made through it revokes their triggers only.
 It still refuses a publication whose signer is disabled or lacks `workflow:publish`. See [Workflows: when the owner's access changes](../administration/workflows.md#when-the-owners-access-changes).
+
+### Workflow publications that bind called workflows
+
+A publication made on an upgraded node signs the version and content hash of every
+workflow the published version calls (`workflow_bindings`; for a called version that
+calls workflows, also the hash of its own workflow bindings, `bindings_hash`). A node of the previous
+revision rebuilds the signed envelope without those bindings, so such a publication does
+not verify on it, and a run it starts for that version is refused. A calling version
+published through a node of the previous revision carries no bindings, and the upgraded
+nodes refuse a run of it until it is published again. Versions that call no
+workflow are not affected. Finish the rollout, then publish again any calling version
+published during it. A person's run suspended at an approval gate before the upgrade (its
+checkpoint holds no workflow bindings) resumes with its calls not bound: its calls after
+the gate resolve at the latest version of each called workflow, checked as in a person's
+run of an unpublished version, and a called version that carries a publication runs as
+that published version. See [Publishing a workflow version](../administration/workflows.md#cfg-workflow-publish).
 
 ### Which controls are automatic
 

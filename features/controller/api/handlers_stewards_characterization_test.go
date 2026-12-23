@@ -67,10 +67,11 @@ func handlersstewardsCharData(t *testing.T, rec *httptest.ResponseRecorder, out 
 
 func TestHandlersStewardsChar_List_SelectorOutsideSubtree_403CrossTenant(t *testing.T) {
 	server := setupTestServer(t)
+	seedSelectorFleetTree(t, server)
 	server.fleetQuery = fleet.NewMemoryQuery(&fleetTestStewardProvider{stewards: multiTenantFleet()})
 
-	q := url.Values{"q": {"msp-b/client-1/all"}}.Encode()
-	rec := handlersstewardsCharListAs(server, q, handlersstewardsCharScoped("msp-a/client-1"))
+	q := url.Values{"q": {"msp-b/client-b/all"}}.Encode()
+	rec := handlersstewardsCharListAs(server, q, handlersstewardsCharScoped("client-1"))
 
 	require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
 	assert.Equal(t, "CROSS_TENANT", handlersstewardsCharErrCode(t, rec))
@@ -97,8 +98,9 @@ func TestHandlersStewardsChar_List_SelectorBadPagination_400(t *testing.T) {
 // The selector tenant check runs before pagination validation.
 func TestHandlersStewardsChar_List_SelectorTenantCheckBeforePagination(t *testing.T) {
 	server := setupTestServer(t)
-	q := url.Values{"q": {"msp-b/client-1/all"}, "limit": {"0"}}.Encode()
-	rec := handlersstewardsCharListAs(server, q, handlersstewardsCharScoped("msp-a/client-1"))
+	seedSelectorFleetTree(t, server)
+	q := url.Values{"q": {"msp-b/client-b/all"}, "limit": {"0"}}.Encode()
+	rec := handlersstewardsCharListAs(server, q, handlersstewardsCharScoped("client-1"))
 
 	require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
 	assert.Equal(t, "CROSS_TENANT", handlersstewardsCharErrCode(t, rec))
@@ -115,9 +117,10 @@ func TestHandlersStewardsChar_List_SelectorSearchError_500(t *testing.T) {
 
 func TestHandlersStewardsChar_List_SelectorRootWithTenantPath_AndPagination(t *testing.T) {
 	server := setupTestServer(t)
+	seedSelectorFleetTree(t, server)
 	server.fleetQuery = fleet.NewMemoryQuery(&fleetTestStewardProvider{stewards: multiTenantFleet()})
 
-	rec := handlersstewardsCharListAs(server, url.Values{"q": {"msp-a/client-1/servers/web/all"}}.Encode(), handlersstewardsCharRoot())
+	rec := handlersstewardsCharListAs(server, url.Values{"q": {"msp-a/client-1/servers/all"}}.Encode(), handlersstewardsCharRoot())
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	var list []StewardInfo
 	handlersstewardsCharData(t, rec, &list)
@@ -125,7 +128,7 @@ func TestHandlersStewardsChar_List_SelectorRootWithTenantPath_AndPagination(t *t
 	assert.Equal(t, "s-msp-a-client-1-web", list[0].ID)
 	require.NotNil(t, list[0].DNA)
 	assert.Equal(t, "web-1", list[0].DNA.Hostname)
-	assert.Equal(t, "msp-a/client-1/servers/web", list[0].DNA.Attributes["tenant"])
+	assert.Equal(t, "servers", list[0].DNA.Attributes["tenant"])
 
 	rec = handlersstewardsCharListAs(server, url.Values{"q": {"all"}, "limit": {"2"}, "offset": {"1"}}.Encode(), handlersstewardsCharRoot())
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
@@ -140,15 +143,19 @@ func TestHandlersStewardsChar_List_SelectorRootWithTenantPath_AndPagination(t *t
 
 func TestHandlersStewardsChar_List_ScopedSelectorWithoutPath_ScopedToSubtree(t *testing.T) {
 	server := setupTestServer(t)
+	seedSelectorFleetTree(t, server)
 	server.fleetQuery = fleet.NewMemoryQuery(&fleetTestStewardProvider{stewards: multiTenantFleet()})
 
 	rec := handlersstewardsCharListAs(server, url.Values{"q": {"all"}}.Encode(), handlersstewardsCharScoped("msp-b"))
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	var list []StewardInfo
 	handlersstewardsCharData(t, rec, &list)
+	var ids []string
 	for _, s := range list {
-		assert.NotContains(t, s.TenantID, "msp-a", "scoped caller must not see other tenants")
+		ids = append(ids, s.ID)
 	}
+	assert.Equal(t, []string{"s-msp-b-client-1"}, ids,
+		"scoped caller sees its own subtree and no other tenant")
 }
 
 func TestHandlersStewardsChar_List_InvalidFilter_400(t *testing.T) {

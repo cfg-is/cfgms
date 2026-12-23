@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Jordan Ritz
+package server
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/hex"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/cfgis/cfgms/features/controller/api"
+	"github.com/cfgis/cfgms/features/controller/config"
+	"github.com/cfgis/cfgms/features/controller/fleet"
+	controllerrun "github.com/cfgis/cfgms/features/controller/run"
+	scriptmodule "github.com/cfgis/cfgms/features/modules/stdlib/script"
+	"github.com/cfgis/cfgms/pkg/logging"
+	secretsif "github.com/cfgis/cfgms/pkg/secrets/interfaces"
+	"github.com/cfgis/cfgms/pkg/storage/interfaces"
+	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
+)
+
+// The run manager of a single-node controller encrypts the command text of a run
+// with a key from the secret store the server passes it, and reads it back.
+func TestInitializeRunManager_SingleNodeEncryptsTheCommandText(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "business.db")
+	cfg := &config.Config{Storage: &config.StorageConfig{
+		Provider: "flatfile", SQLitePath: path, FlatfileRoot: filepath.Join(dir, "flatfile"),
+	}}
+	// How New builds the secret store it hands to the run manager.
+	secrets, err := api.NewSecretStore(cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = secrets.Close() })
+	manager := initializeRunManager(ctx, cfg, nil, nil, secrets, logging.NewNoopLogger())
+	require.NotNil(t, manager)
+	t.Cleanup(func() { _ = manager.Close() })
+	queue := scriptmodule.NewExecutionQueue(scriptmodule.NewExecutionMonitor(), 0, scriptmodule.NewInMemoryQueueStore(), nil, 0)
+	t.Cleanup(queue.Stop)
+
+	const text = "echo run-store-wiring-value"
+	runID, err := controllerrun.SynthesizeCommandRunForDevices(ctx, manager, queue,
+		[]fleet.StewardResult{{ID: "device-a", TenantID: "tenant-x"}}, "tenant-x", "admin", fleet.Filter{},
+		text, scriptmodule.ShellBash, nil, nil, nil, nil, "", time.Time{}, 0)
+	require.NoError(t, err)
+
+	got, err := manager.GetRun(ctx, runID)
+	require.NoError(t, err)
+	assert.Equal(t, text, got.InlineContent)
+	stored, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Contains(t, string(stored), runID)
+	assert.NotContains(t, string(stored), "run-store-wiring-value")
+	_, err = secrets.GetSecret(ctx, "system/execution-queue/sealing-key")
+	require.NoError(t, err)
+}
+
+// goldenRunText is the stored form of "echo golden" that
+// TestSealedRunStore_StoredFormIsFixed in features/controller/run opens.
+const goldenRunText = `{"cfgms_sealed_run_text":{"v":1,"kid":"3287bd6148cd1ef0","nonce":"+70fjMQIvBJb3+6c","ciphertext":"AvCYdD4YY4kaOOcSn08b6mpi796BcdLpyVPy"}}`
+
+// createGoldenKey stores the key goldenRunText is encrypted with.
+func createGoldenKey(t *testing.T, secrets secretsif.SecretStore) {
+	t.Helper()
+	_, created, err := secrets.CompareAndSwapSecret(context.Background(), "system/execution-queue/sealing-key", 0,
+		&secretsif.SecretRequest{
+			TenantID: "system/execution-queue", Key: "sealing-key", CreatedBy: "test",
+			Value: base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef")),
+		})
+	require.NoError(t, err)
+	require.True(t, created)
+}
+
+// createGoldenRun stores a run with goldenRunText in the SQLite database at dsn.
+func createGoldenRun(t *testing.T, dsn string) {
+	t.Helper()
+	raw, err := controllerrun.NewRunStoreSQLFromDSN(dsn)
+	require.NoError(t, err)
+	require.NoError(t, raw.Init(context.Background()))
+	require.NoError(t, raw.CreateRun(&controllerrun.RunRecord{
+		RunID: "run-golden", TenantID: "tenant-x", CreatedAt: time.Now(),
+		Status: controllerrun.RunStatusCompleted, InlineContent: goldenRunText,
+	}))
+	require.NoError(t, raw.Close())
+}
+
+// A started single-node controller opens an encrypted command text through the run
+// manager New builds.
+func TestServer_RunManagerOpensAnEncryptedCommandText(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv("CFGMS_SECRETS_REPO_PATH", filepath.Join(t.TempDir(), "secrets"))
+	cfg := relayWiringConfig(t)
+	srv, _ := relayWiringStart(t, cfg)
+	createGoldenKey(t, srv.routerSecretStore)
+	createGoldenRun(t, cfg.Storage.SQLitePath)
+
+	got, err := srv.runManager.GetRun(ctx, "run-golden")
+	require.NoError(t, err)
+	assert.Equal(t, "echo golden", got.InlineContent)
+}
+
+// initializeRunManager builds a run manager that opens an encrypted command text
+// with the key from the secret store it is given, in both deployment modes.
+func TestInitializeRunManager_OpensAnEncryptedCommandText(t *testing.T) {
+	ctx := context.Background()
+	newConfig := func(t *testing.T) (*config.Config, secretsif.SecretStore) {
+		dir := t.TempDir()
+		cfg := &config.Config{Storage: &config.StorageConfig{
+			Provider: "flatfile", SQLitePath: filepath.Join(dir, "business.db"), FlatfileRoot: filepath.Join(dir, "flatfile"),
+		}}
+		// A secret store of its own: this test fixes the sealing key.
+		t.Setenv("CFGMS_SECRETS_REPO_PATH", filepath.Join(dir, "secrets"))
+		// How New builds the secret store it hands to the run manager.
+		secrets, err := api.NewSecretStore(cfg)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = secrets.Close() })
+		createGoldenKey(t, secrets)
+		return cfg, secrets
+	}
+	requireOpens := func(t *testing.T, manager *controllerrun.Manager) {
+		require.NotNil(t, manager)
+		t.Cleanup(func() { _ = manager.Close() })
+		got, err := manager.GetRun(ctx, "run-golden")
+		require.NoError(t, err)
+		assert.Equal(t, "echo golden", got.InlineContent)
+	}
+
+	t.Run("single node", func(t *testing.T) {
+		cfg, secrets := newConfig(t)
+		createGoldenRun(t, cfg.Storage.SQLitePath)
+		requireOpens(t, initializeRunManager(ctx, cfg, nil, nil, secrets, logging.NewNoopLogger()))
+	})
+	t.Run("cluster", func(t *testing.T) {
+		dsn := isolatedQueueDatabaseDSN(t)
+		storageManager, err := interfaces.CreateClusterStorageManager(dsn, hex.EncodeToString(make([]byte, 32)), nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = storageManager.Close() })
+		cfg, secrets := newConfig(t)
+		cfg.HA = &config.HAConfig{Mode: "cluster"}
+		require.NoError(t, storageManager.GetScriptRunStore().CreateRun(ctx, &business.ScriptRun{
+			RunID: "run-golden", TenantID: "tenant-x", CreatedAt: time.Now(), Status: "completed", InlineContent: goldenRunText,
+		}))
+		requireOpens(t, initializeRunManager(ctx, cfg, storageManager, nil, secrets, logging.NewNoopLogger()))
+	})
+}

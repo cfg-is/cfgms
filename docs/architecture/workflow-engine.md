@@ -15,7 +15,7 @@ workflows REST API) and stored per tenant.
 | `steps` | The execution flow |
 | `timeout` | Maximum run time for the whole workflow |
 | `on_failure` | Workflow-level failure action |
-| `error_workflows` | Custom error-handling workflows |
+| `error_workflows` | Workflow-level error workflows. They are stored and count as calls of another workflow (a publication binds them and a run start checks them), but the engine does not run them; an `error_workflow` step runs an error workflow |
 
 ## Inputs
 

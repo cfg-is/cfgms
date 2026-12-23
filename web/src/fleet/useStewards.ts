@@ -63,6 +63,12 @@ function parseSteward(value: unknown): Steward | null {
     steward.launcher_change_state = record.launcher_change_state
   if (typeof record.launcher_change_version === 'string')
     steward.launcher_change_version = record.launcher_change_version
+  if (typeof record.launcher_declared_version === 'string')
+    steward.launcher_declared_version = record.launcher_declared_version
+  if (typeof record.launcher_placement_state === 'string')
+    steward.launcher_placement_state = record.launcher_placement_state
+  if (typeof record.launcher_placement_error === 'string')
+    steward.launcher_placement_error = record.launcher_placement_error
   if (typeof record.hidden === 'boolean') steward.hidden = record.hidden
   const healthReasons = parseHealthReasons(record.health_reasons)
   if (healthReasons.length > 0) steward.health_reasons = healthReasons

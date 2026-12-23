@@ -884,6 +884,14 @@ func (l *openedStoreList) add(closeFn func() error) {
 	*l = append(*l, closeFn)
 }
 
+// releaseUnless releases every store unless construction completed. New defers
+// it; constructed is read when New returns.
+func (l *openedStoreList) releaseUnless(constructed *bool, logger logging.Logger) {
+	if !*constructed {
+		l.releaseAll(logger)
+	}
+}
+
 // releaseAll closes every store in reverse order, so a store closes before
 // anything it was layered onto. A failure is logged and the rest still close.
 func (l openedStoreList) releaseAll(logger logging.Logger) {
@@ -1510,11 +1518,7 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 	// any other code runs — so every post-construction failure path is covered.
 	constructed := false
 	var openedStores openedStoreList
-	defer func() {
-		if !constructed {
-			openedStores.releaseAll(logger)
-		}
-	}()
+	defer openedStores.releaseUnless(&constructed, logger)
 
 	storageManager, storageErr := openStorageManager(cfg, logger, &openedStores)
 	if storageErr != nil {
@@ -1733,7 +1737,7 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 		commandTerms := ha.CommandTermSource{Manager: haManager}
 		// Initialize execution queue and job dispatcher (Issue #1672).
 		logger.Info("Initializing execution queue and job dispatcher...")
-		scriptStage, scriptStageErr := newScriptDispatchStage(cfg, storageManager, connRegistry, logger, &dispatcher.Config{
+		scriptStage, scriptStageErr := newScriptDispatchStage(cfg, storageManager, connRegistry, routerSecretStore, logger, &dispatcher.Config{
 			ControlPlane:       dispatchControlPlane,
 			Signer:             commandSigner,
 			SignerChains:       signerChains,
@@ -2609,8 +2613,9 @@ func (w *apiWiring) wireDNAGraphRunAndRollback() error {
 
 	// Issue #1673: Wire run/job/execution model into API server.
 	// The run store opens a dedicated connection to the same SQLite database.
-	if runManager := initializeRunManager(context.Background(), s.cfg, s.storageManager, s.executionQueue, logger); runManager != nil {
+	if runManager := initializeRunManager(context.Background(), s.cfg, s.storageManager, s.executionQueue, s.routerSecretStore, logger); runManager != nil {
 		s.runManager = runManager
+		w.openedStores.add(runManager.Close)
 		httpServer.SetRunManager(runManager, s.executionQueue)
 		// Wire the run manager as the dispatcher's completion sink so steward
 		// completion events advance run/job status to terminal (Issue #1673).
@@ -2896,13 +2901,14 @@ func initializeGitSync(
 	leaseJobFactory := func(name string) (lease.SingletonJob, error) {
 		return haManager.NewBackgroundLoopLease(name, logger)
 	}
-	// The launcher declaration guard keeps the general config write rule for every
+	// The document guard keeps the general config write rule for every
 	// document a sync stores or prunes: a repository document never sets, changes or
-	// drops a launcher declaration (ADR-013 Amendment 1, point 4).
+	// drops a launcher declaration (ADR-013 Amendment 1, point 4). It also refuses a
+	// role config whose selector carries a tenant path, as POST /api/v1/roles does.
 	syncer, err := gitsync.NewSyncer(configStore, bindingStore, workDir, logger,
 		gitsync.WithLeaseJobFactory(leaseJobFactory),
 		gitsync.WithAuditManager(auditManager),
-		gitsync.WithDocumentGuard(service.LauncherDeclarationGuard{}))
+		gitsync.WithDocumentGuard(service.GitSyncGuard{}))
 	if err != nil {
 		logger.Warn("git-sync: failed to create syncer, git-sync disabled", "error", err)
 		return nil, nil
@@ -3182,8 +3188,9 @@ func reportShareScope(tenantPath func(ctx context.Context, tenantID string) ([]s
 // check the dispatcher uses. In cluster mode with a shared queue store it is that
 // store, so the node holding a steward's session dispatches its work whichever
 // node queued it (Issue #4528); otherwise both are nil and the queue keeps its
-// in-memory store.
-func clusterQueueStore(cfg *config.Config, storageManager *interfaces.StorageManager, connRegistry registry.Registry, logger logging.Logger) (scriptmodule.QueueStore, func(string) bool) {
+// in-memory store. secrets holds the key that the shared store's entries
+// are encrypted with.
+func clusterQueueStore(cfg *config.Config, storageManager *interfaces.StorageManager, connRegistry registry.Registry, secrets secretsif.SecretStore, logger logging.Logger) (scriptmodule.QueueStore, func(string) bool) {
 	if !cfg.HA.IsClusterMode() {
 		return nil, nil
 	}
@@ -3197,7 +3204,7 @@ func clusterQueueStore(cfg *config.Config, storageManager *interfaces.StorageMan
 		_, ok := connRegistry.Get(stewardID)
 		return ok
 	}
-	return controllerrun.NewSharedQueueStore(shared), isLocallyConnected
+	return controllerrun.NewSharedQueueStore(shared, secrets, logger), isLocallyConnected
 }
 
 // scriptDispatchStage is the script library, execution monitor, execution queue
@@ -3216,7 +3223,7 @@ type scriptDispatchStage struct {
 // within one heartbeat cycle even before the next polling tick. dc carries every
 // dispatcher setting except Queue and IsLocallyConnected, which come from the
 // queue built here.
-func newScriptDispatchStage(cfg *config.Config, storageManager *interfaces.StorageManager, connRegistry registry.Registry, logger logging.Logger, dc *dispatcher.Config) (*scriptDispatchStage, error) {
+func newScriptDispatchStage(cfg *config.Config, storageManager *interfaces.StorageManager, connRegistry registry.Registry, secrets secretsif.SecretStore, logger logging.Logger, dc *dispatcher.Config) (*scriptDispatchStage, error) {
 	st := &scriptDispatchStage{monitor: scriptmodule.NewExecutionMonitor()}
 	var err error
 	// The script library is stored per tenant; the queue resolves a library run
@@ -3227,7 +3234,7 @@ func newScriptDispatchStage(cfg *config.Config, storageManager *interfaces.Stora
 	// Issue #4528: in cluster mode the queue is the shared database store, so
 	// the node holding a steward's session dispatches its work whichever node
 	// queued it. Single-node keeps the in-memory store (nil).
-	queueStore, isLocallyConnected := clusterQueueStore(cfg, storageManager, connRegistry, logger)
+	queueStore, isLocallyConnected := clusterQueueStore(cfg, storageManager, connRegistry, secrets, logger)
 	st.queue = scriptmodule.NewExecutionQueue(
 		st.monitor,
 		0,                              // maxAge — defaults to 24 h
@@ -3333,6 +3340,26 @@ func engineScriptRunVerifier(verify func(ctx context.Context, tenantID string, v
 // secrets is the controller's central secret store (Issue #2374); it is threaded through
 // NewEngine → NewProviderRegistry → GitHubAppProvider so the github provider can mint
 // App-JWTs on a live controller without failing with "secrets store not configured".
+// loggedCalledVersionVerifier is verify, logging with logger why a called version's
+// Publication does not verify: the run's step error names only that it does not, and the
+// cause (which may name the signer or the revocation) stays in the controller's log.
+// Nil verify stays nil, so the check refuses every called version that carries a
+// Publication.
+func loggedCalledVersionVerifier(verify workflow.CalledVersionVerifier, logger logging.Logger) workflow.CalledVersionVerifier {
+	if verify == nil {
+		return nil
+	}
+	return func(ctx context.Context, tenantID string, vw *workflow.VersionedWorkflow) error {
+		err := verify(ctx, tenantID, vw)
+		if err != nil {
+			logger.Warn("Called workflow version refused: its publication does not verify",
+				"workflow", logging.SanitizeLogValue(vw.Name), "tenant_id", logging.SanitizeLogValue(tenantID),
+				"error", logging.SanitizeLogValue(err.Error()))
+		}
+		return err
+	}
+}
+
 func initializeWorkflowHandler(
 	storageManager *interfaces.StorageManager,
 	moduleCache *modulecache.ModuleCache,
@@ -3406,6 +3433,18 @@ func initializeWorkflowHandler(
 	// Composed workflows (nested steps, error workflows, components) resolve by
 	// name from the executing tenant's workflow store (Issue #4638).
 	workflowEngine.SetWorkflowResolver(workflow.NewStoreWorkflowResolver(configStore))
+	// A run calls each workflow at the version its publication binds: a run whose
+	// verified Publication binds the workflows it calls resolves each at exactly the
+	// bound version, from the same store.
+	workflowEngine.SetWorkflowVersionResolver(workflow.NewStoreWorkflowVersionResolver(configStore))
+	// A called workflow passes the same version checks as the workflow that calls it: a
+	// bound call's version must be the bound content and verify now; otherwise a run
+	// started by a trigger, an automation grant or a share, and a run whose authority is
+	// not known, calls none, and in a person's own run a called version that carries a
+	// Publication must verify now in the tenant that owns it (without a verifier, such a
+	// version never runs). The step error run readers see stays generic; the cause is
+	// logged here.
+	workflowEngine.SetComposedWorkflowCheck(workflow.NewComposedWorkflowCheck(loggedCalledVersionVerifier(scriptDeps.VerifyPublication, logger)))
 
 	// workflowEngineAdapter bridges workflow.Engine to trigger.WorkflowTrigger. Every
 	// fire passes the fire-time check and runs the trigger's pinned, published version.
@@ -5548,7 +5587,12 @@ func newHeartbeatRegistryBridgeHandler(logger logging.Logger, controllerService 
 			return nil
 		}
 		recorded := controllerService.RecordHeartbeat(hb.StewardID, hb.Version, hb.Timestamp)
-		controllerService.RecordLauncherIdentity(hb.StewardID, hb.LauncherVersion, hb.LauncherSHA256, hb.LauncherChangeState, hb.LauncherChangeVersion)
+		controllerService.RecordLauncherIdentity(hb.StewardID, business.LauncherReport{
+			LauncherVersion: hb.LauncherVersion, LauncherSHA256: hb.LauncherSHA256,
+			LauncherChangeState: hb.LauncherChangeState, LauncherChangeVersion: hb.LauncherChangeVersion,
+			LauncherDeclaredVersion: hb.LauncherDeclaredVersion,
+			LauncherPlacementState:  hb.LauncherPlacementState, LauncherPlacementError: hb.LauncherPlacementError,
+		})
 
 		now := time.Now()
 		if prev, ok := heartbeatGapTracker.Load(hb.StewardID); ok {
@@ -6529,12 +6573,14 @@ func (s *Server) GetTransportListenAddr() string {
 
 // initializeRunManager opens a dedicated SQLite connection for the run store,
 // initializes the schema, and returns a run.Manager. Returns nil on failure so
-// the controller starts without run support rather than failing.
+// the controller starts without run support rather than failing. secrets holds the
+// key the command text of a run is encrypted with.
 func initializeRunManager(
 	ctx context.Context,
 	cfg *config.Config,
 	storageManager *interfaces.StorageManager,
 	executionQueue *scriptmodule.ExecutionQueue,
+	secrets secretsif.SecretStore,
 	logger logging.Logger,
 ) *controllerrun.Manager {
 	// Issue #4528: in cluster mode runs live in the shared database so a run
@@ -6542,7 +6588,7 @@ func initializeRunManager(
 	if cfg.HA.IsClusterMode() && storageManager != nil {
 		if shared := storageManager.GetScriptRunStore(); shared != nil {
 			logger.Info("Run manager initialized with the cluster-shared run store")
-			return controllerrun.NewManager(controllerrun.NewSharedRunStore(shared), executionQueue)
+			return controllerrun.NewManager(controllerrun.NewSharedRunStore(shared, secrets, logger), executionQueue)
 		}
 		logger.Warn("Run manager: cluster mode without a shared run store; runs are visible only on the node that accepted them")
 	}
@@ -6567,7 +6613,7 @@ func initializeRunManager(
 	}
 
 	logger.Info("Run manager initialized", "sqlite_path", cfg.Storage.SQLitePath)
-	return controllerrun.NewManager(store, executionQueue)
+	return controllerrun.NewManager(controllerrun.NewSealedRunStoreSQL(store, secrets, logger), executionQueue)
 }
 
 // initializeTagStore opens a SQLite-backed tag store at cfg.Storage.SQLitePath,

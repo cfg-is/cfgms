@@ -5,6 +5,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import LauncherRolloutSection from './LauncherRolloutSection.tsx'
+import { LAUNCHER_HALTED_NOTE } from './useLauncherRollout.ts'
 import { contractCall, contractResponse } from './launcherApiContract.ts'
 
 const fetchMock = vi.fn<typeof fetch>()
@@ -89,13 +90,21 @@ describe('LauncherRolloutSection', () => {
     render(<LauncherRolloutSection />)
     type('launcher-target', 's1')
     click('launcher-halt-btn')
-    expect(screen.getByTestId('launcher-confirm-row')).toHaveTextContent('stay on their current launcher')
+    const confirmRow = screen.getByTestId('launcher-confirm-row')
+    expect(confirmRow).toHaveTextContent(
+      'Stewards under it no longer place the declared version, now or when they reconnect.',
+    )
+    expect(confirmRow).toHaveTextContent(
+      'A change a steward already placed finishes or rolls back as usual, and stewards keep the launcher they run',
+    )
+    expect(confirmRow).toHaveTextContent('a declaration at another level still applies.')
     click('launcher-cancel-btn')
     expect(screen.queryByTestId('launcher-confirm-row')).toBeNull()
     expect(fetchMock).not.toHaveBeenCalled()
     click('launcher-halt-btn')
     click('launcher-confirm-btn')
     await waitFor(() => expect(screen.getByTestId('launcher-declaration')).toHaveTextContent('No launcher rollout declared'))
+    expect(screen.getByTestId('launcher-note')).toHaveTextContent(LAUNCHER_HALTED_NOTE)
     const want = contractCall('rollout.halt.steward', { steward_id: 's1' })
     expect(want).toMatchObject({ url: '/api/v1/launcher-rollout/halt', method: 'POST', body: { steward_id: 's1' } })
     expect(call(0)).toEqual({ url: want.url, method: want.method, body: want.body })

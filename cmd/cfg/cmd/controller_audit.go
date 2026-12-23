@@ -51,7 +51,12 @@ narrow the time range, and --module to filter by resource-type prefix (e.g.
 Output format defaults to tabular text with columns:
   TIMESTAMP  SEVERITY  ACTION  USER  RESULT
 
-Use --format=json to receive the raw JSON array.`,
+Use --format=json to receive the entries as a JSON array on stdout.
+
+When the controller has more entries than one page holds, the command says so
+after the table (text) or on stderr (json); use --offset and --limit to read the
+next page. With --module the controller filters after paging, so a page can be
+empty while more entries exist.`,
 	RunE: runControllerAuditList,
 }
 
@@ -137,29 +142,91 @@ func runControllerAuditList(_ *cobra.Command, _ []string) error {
 		return fmt.Errorf("API request failed: %s - %s", resp.Status, string(body))
 	}
 
+	data, err := decodeAuditList(resp.Body)
+	if err != nil {
+		return err
+	}
+	return printAuditEntries(os.Stdout, os.Stderr, data, healthFormat == "json")
+}
+
+// decodeAuditList reads the {"data": {"entries": [...], "has_more": bool}} answer. The
+// controller always sends an entries array, so an answer without one is an error and
+// never reads as an empty audit log.
+func decodeAuditList(body io.Reader) (auditListData, error) {
 	var apiResp struct {
-		Data []auditEntry `json:"data"`
+		Data struct {
+			Entries *[]auditEntry `json:"entries"`
+			HasMore bool          `json:"has_more"`
+		} `json:"data"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&apiResp); err != nil {
-		return fmt.Errorf("failed to parse response: %w", err)
+	if err := json.NewDecoder(body).Decode(&apiResp); err != nil {
+		return auditListData{}, fmt.Errorf("failed to parse response: %w", err)
 	}
+	if apiResp.Data.Entries == nil {
+		return auditListData{}, fmt.Errorf("failed to parse response: no data.entries array in the controller's answer")
+	}
+	return auditListData{Entries: *apiResp.Data.Entries, HasMore: apiResp.Data.HasMore}, nil
+}
 
-	if healthFormat == "json" {
-		encoder := json.NewEncoder(os.Stdout)
+// auditListData is the data payload of GET /api/v1/audit/entries
+// (auditListResponse in features/controller/api/handlers_audit.go).
+type auditListData struct {
+	Entries []auditEntry `json:"entries"`
+	HasMore bool         `json:"has_more"`
+}
+
+// auditMoreNotice tells the operator that the controller holds more entries than this
+// page shows and how to read the next one.
+// The controller reads a negative offset as 0 and clamps the page size to 1-500, so the
+// next offset uses the same rules.
+func auditMoreNotice(offset, limit int) string {
+	offset = max(0, offset)
+	limit = max(1, min(limit, 500))
+	return fmt.Sprintf("More audit entries exist: use --offset %d (and --limit) to read the next page.", offset+limit)
+}
+
+// printAuditEntries writes one page of audit entries. JSON output keeps stdout a JSON
+// array of entries and writes the more-entries notice to errOut; text output prints a
+// table, or "No audit entries found", followed by the notice.
+func printAuditEntries(out, errOut io.Writer, data auditListData, asJSON bool) error {
+	entries := data.Entries
+	if entries == nil {
+		entries = []auditEntry{}
+	}
+	if asJSON {
+		encoder := json.NewEncoder(out)
 		encoder.SetIndent("", "  ")
-		return encoder.Encode(apiResp.Data)
-	}
-
-	if len(apiResp.Data) == 0 {
-		fmt.Println("No audit entries found")
+		if err := encoder.Encode(entries); err != nil {
+			return err
+		}
+		if data.HasMore {
+			_, err := fmt.Fprintln(errOut, auditMoreNotice(auditOffset, auditLimit))
+			return err
+		}
 		return nil
 	}
 
-	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	if len(entries) == 0 {
+		if _, err := fmt.Fprintln(out, "No audit entries found"); err != nil {
+			return err
+		}
+	} else if err := writeAuditTable(out, entries); err != nil {
+		return err
+	}
+	if data.HasMore {
+		_, err := fmt.Fprintln(out, auditMoreNotice(auditOffset, auditLimit))
+		return err
+	}
+	return nil
+}
+
+// writeAuditTable prints entries as the TIMESTAMP SEVERITY ACTION USER RESULT table.
+func writeAuditTable(out io.Writer, entries []auditEntry) error {
+	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 	if _, err := fmt.Fprintln(w, "TIMESTAMP\tSEVERITY\tACTION\tUSER\tRESULT"); err != nil {
 		return err
 	}
-	for _, e := range apiResp.Data {
+	for _, e := range entries {
 		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n",
 			e.Timestamp.Format(time.RFC3339),
 			e.Severity,

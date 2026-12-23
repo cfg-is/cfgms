@@ -659,3 +659,133 @@ func TestRoleConfigChangeSyncWithoutPublisherIsNoOp(t *testing.T) {
 	server.router.ServeHTTP(rec, req)
 	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
 }
+
+// roleRequest sends one role request as the bearer of apiKey through the router.
+func roleRequest(t *testing.T, server *Server, apiKey, method, url string, body []byte) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(method, url, bytes.NewReader(body))
+	req.Header.Set("Authorization", apiKey)
+	if method == http.MethodPost {
+		withPresenceTap(t, server, req, "role:write")
+	}
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	server.router.ServeHTTP(rec, req)
+	return rec
+}
+
+// TestHandleCreateRoleConfig_TenantPathRefused: a selector with a tenant path is refused
+// with one body whichever tenant it names, nothing is stored, and an existing role of
+// that name is left as it was.
+func TestHandleCreateRoleConfig_TenantPathRefused(t *testing.T) {
+	server := setupRoleConfigServer(t)
+	_, err := server.tenantManager.CreateTenant(context.Background(),
+		&tenant.TenantRequest{ID: "test-client", ParentID: "test-tenant"})
+	require.NoError(t, err)
+	apiKey := newStrongBearerHeader(t, server, []string{"role:write", "role:read"}, "test-tenant")
+
+	rec := roleRequest(t, server, apiKey, http.MethodPost, "/api/v1/roles", validRolePayload("existing", "os:linux"))
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	existingKey := &cfgconfig.ConfigKey{TenantID: "test-tenant", Namespace: "role-policies", Name: "existing"}
+	before, err := server.roleConfigStore.GetConfig(context.Background(), existingKey)
+	require.NoError(t, err)
+
+	const want = `{"code":"INVALID_SELECTOR","message":"a role config selector takes no tenant path: a role applies to stewards of its own tenant only"}`
+	for name, sel := range map[string]string{
+		"child slash":           "test-tenant/test-client/os:linux",
+		"child backslash":       `test-tenant\test-client\os:linux`,
+		"other slash":           "other-tenant/os:linux",
+		"other backslash":       `other-tenant\os:linux`,
+		"nonexistent slash":     "no-such-tenant/os:linux",
+		"nonexistent backslash": `no-such-tenant\os:linux`,
+		"own slash":             "test-tenant/os:linux",
+		"own backslash":         `test-tenant\os:linux`,
+		"path and bad term":     "test-tenant/test-client/nokey:x",
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, role := range []string{"probe", "existing"} {
+				rec := roleRequest(t, server, apiKey, http.MethodPost, "/api/v1/roles", validRolePayload(role, sel))
+				require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+				var body map[string]json.RawMessage
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+				delete(body, "timestamp")
+				require.Len(t, body, 1, rec.Body.String())
+				assert.JSONEq(t, want, string(body["error"]))
+			}
+
+			_, err := server.roleConfigStore.GetConfig(context.Background(),
+				&cfgconfig.ConfigKey{TenantID: "test-tenant", Namespace: "role-policies", Name: "probe"})
+			assert.ErrorIs(t, err, cfgconfig.ErrConfigNotFound)
+			after, err := server.roleConfigStore.GetConfig(context.Background(), existingKey)
+			require.NoError(t, err)
+			assert.Equal(t, before.Data, after.Data)
+			assert.Equal(t, before.Version, after.Version)
+		})
+	}
+}
+
+// TestHandleRoleConfig_NotApplied: get and list report not_applied for a stored role
+// whose selector names another tenant, and only for such a role. A not_applied value in
+// the stored document is never echoed.
+func TestHandleRoleConfig_NotApplied(t *testing.T) {
+	server := setupRoleConfigServer(t)
+	apiKey := newStrongBearerHeader(t, server, []string{"role:read"}, "test-tenant")
+
+	want := map[string]bool{"child-slash": true, "child-backslash": true, "no-path": false, "own-tenant": false}
+	for name, sel := range map[string]string{
+		"child-slash":     "test-tenant/test-client/os:linux",
+		"child-backslash": `test-tenant\test-client\os:linux`,
+		"no-path":         "os:linux",
+		"own-tenant":      "test-tenant/os:linux",
+	} {
+		data, err := json.Marshal(map[string]interface{}{
+			"name": name, "tenant_id": "test-tenant", "selector": sel, "fragment": minimalFragment(), "not_applied": "stored text",
+		})
+		require.NoError(t, err)
+		now := time.Now().UTC()
+		require.NoError(t, server.roleConfigStore.StoreConfig(context.Background(), &cfgconfig.ConfigEntry{
+			Key:       &cfgconfig.ConfigKey{TenantID: "test-tenant", Namespace: "role-policies", Name: name},
+			Data:      data,
+			Format:    cfgconfig.ConfigFormatJSON,
+			Checksum:  fmt.Sprintf("%x", sha256.Sum256(data)),
+			CreatedAt: now,
+			UpdatedAt: now,
+			CreatedBy: "test",
+			UpdatedBy: "test",
+			Source:    "role-admin",
+		}))
+	}
+	check := func(role map[string]interface{}) {
+		t.Helper()
+		name, _ := role["name"].(string)
+		got, present := role["not_applied"]
+		assert.Equal(t, want[name], present, "role %q", name)
+		if present {
+			assert.Equal(t, roleOtherTenantReason, got, "role %q", name)
+		}
+	}
+
+	rec := roleRequest(t, server, apiKey, http.MethodGet, "/api/v1/roles", nil)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var list struct {
+		Data   []map[string]interface{} `json:"data"`
+		Errors []roleListError          `json:"errors"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &list))
+	assert.Empty(t, list.Errors)
+	require.Len(t, list.Data, len(want))
+	for _, role := range list.Data {
+		check(role)
+	}
+
+	for name := range want {
+		rec := roleRequest(t, server, apiKey, http.MethodGet, "/api/v1/roles/"+name, nil)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var got struct {
+			Data map[string]interface{} `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+		require.Equal(t, name, got.Data["name"])
+		check(got.Data)
+	}
+}

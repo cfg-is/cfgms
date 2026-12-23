@@ -417,3 +417,34 @@ describe('RunDetail — states', () => {
     expect(screen.queryByTestId('run-detail-close-btn')).not.toBeInTheDocument()
   })
 })
+
+describe('RunDetail — steward too old for a locked library run', () => {
+  it("names the device and shows the controller's sentence on its row only", async () => {
+    const sentence =
+      "this steward's version cannot run a library script while it is locked down; update the steward"
+    stubApi({
+      status: 'failed',
+      jobs: [
+        makeJob({
+          job_id: 'job-old',
+          device_id: 'steward-old',
+          status: 'failed',
+          output: '',
+          stderr: sentence,
+          exit_code: 1,
+          result_code: 'locked_run_unsupported',
+          result_detail: sentence,
+        }),
+        makeJob({ job_id: 'job-new', device_id: 'steward-new' }),
+      ],
+    })
+    renderDetail()
+
+    const rows = await screen.findAllByTestId('run-job-row')
+    const [old, current] = rows as [HTMLElement, HTMLElement]
+    expect(old).toHaveTextContent('steward-old')
+    expect(within(old).getByTestId('run-job-result-detail')).toHaveTextContent(sentence)
+    expect(current).toHaveTextContent('steward-new')
+    expect(within(current).queryByTestId('run-job-result-detail')).not.toBeInTheDocument()
+  })
+})

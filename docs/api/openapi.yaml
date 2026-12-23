@@ -1428,6 +1428,13 @@ paths:
         steward's refusal code (unauthenticated, wrong_steward, stale_timestamp,
         params_too_large or invalid_command); only the controller assigns
         rejected, nothing ran and the execution is not sent again. A library
+        script job for a locked-down steward whose version cannot run a library
+        script while locked ends failed with result_code locked_run_unsupported,
+        which only the controller assigns, and result_detail "this steward's
+        version cannot run a library script while it is locked down; update the
+        steward"; nothing was sent and the execution is not sent again. The
+        retry of an idempotent run that the steward cannot run while locked ends
+        failed without that code, because an earlier attempt ran. A library
         script job whose pinned version
         the controller can never deliver ends failed with result_code
         not_delivered, which only the controller assigns; nothing was sent to the
@@ -1441,7 +1448,24 @@ paths:
         assigns, and result_detail "not run: the same script run was already
         queued for this device"; nothing is queued for it and the queue keeps
         the earlier run's entry. A run whose jobs are all cancelled ends
-        cancelled. Each job of
+        cancelled. A script job (inline command or library script) whose queue
+        entry expired (24 hours after it was queued, by default) ends no_result
+        with "sent, no result reported" when the controller recorded sending
+        its command, and otherwise expired with result_detail "expired in the
+        queue, no record that it was sent". When the queue holds an entry of the
+        job that ended in another way, but the controller could not store the
+        job's outcome, the job is closed once it is older than that limit, as
+        no_result with "its queue entry ended, the controller holds no result".
+        A job for which the controller had already stored refused, rejected,
+        not_delivered or locked_run_unsupported ends failed with that
+        result_code instead, however its entry ended. A script job that has no
+        queue entry while its run is still pending past that limit belongs to a
+        start that stopped midway: it ends no_result with "starting its run did
+        not finish, the controller holds no result", or cancelled when
+        deduplicated was already stored for it. All of these carry a completion
+        time and, except a cancelled one, count as failed. While a script job is
+        open, dispatched_at is when its
+        command was first handed to the steward. Each job of
         a library script run carries
         script_version and script_hash, the pinned version and its content hash;
         for a job that ran they are what its steward received. Requires
@@ -1872,7 +1896,7 @@ paths:
         '404':
           description: Unknown workflow, TENANT_NOT_FOUND for a tenant the caller may not act in, or VERSION_NOT_FOUND for a named version the owner does not hold
         '409':
-          description: WORKFLOW_NAME_AMBIGUOUS (with holders), CONTENT_HASH_MISMATCH, SHARED_VERSION_NOT_VERIFIED, APPROVAL_PENDING (a start under an automation grant of a version that awaits an approval for automation), WORKFLOW_NOT_SHAREABLE (a shared version that calls other workflows), VERSION_NOT_LATEST or VERSION_NOT_PUBLISHED (a named version that is not the latest, or carries no Publication). The body is {"error", "code"}; nothing started.
+          description: WORKFLOW_NAME_AMBIGUOUS (with holders), CONTENT_HASH_MISMATCH, SHARED_VERSION_NOT_VERIFIED, WORKFLOW_PUBLICATION_NOT_VERIFIED (the version that runs carries a Publication that no longer verifies, with or without a script step, or a workflow it calls no longer holds at the version its Publication binds), APPROVAL_PENDING (a start under an automation grant of a version that awaits an approval for automation), WORKFLOW_CALLS_OTHER_WORKFLOWS or WORKFLOW_NOT_SHAREABLE (a version that calls other workflows its Publication does not bind, started under an automation grant, through the relay by a trigger's run under no grant, or through a share; a run calls each workflow at the version its publication binds, so publish it again to bind them), VERSION_NOT_LATEST or VERSION_NOT_PUBLISHED (a named version that is not the latest, or carries no Publication). The body is {"error", "code"}; nothing started.
         '500':
           description: The engine could not start the run
         '503':
@@ -3767,7 +3791,7 @@ paths:
         '404':
           description: WORKFLOW_NOT_FOUND
         '409':
-          description: 'APPROVAL_PENDING: the version awaits approval or does not opt in with preapproved_for_automation'
+          description: 'APPROVAL_PENDING: the version awaits approval or does not opt in with preapproved_for_automation (the message then says to set it on the version and save it again)'
         '503':
           description: A dependency is not wired or authorization data is unavailable
 
@@ -3987,8 +4011,10 @@ paths:
         Approves one exact version by its approval hash. Requires
         content-approval:approve at strong assurance with a presence tap. Only a
         human channel may approve; a grant, API key or relay principal is refused.
-        The approval never carries to another version or hash. The audit event is
-        written before the approval is stored. Audit action content_approval.approve.
+        The approval never carries to another version or hash. A version that does
+        not opt in with preapproved_for_automation is refused and nothing is
+        recorded. The audit event is written before the approval is stored. Audit
+        action content_approval.approve.
       operationId: approveAutomationWorkflow
       tags:
         - Automation
@@ -4032,7 +4058,7 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
-          description: 'HASH_MISMATCH: the body no longer names what the controller holds'
+          description: 'HASH_MISMATCH: the body no longer names what the controller holds, or WORKFLOW_NOT_OPTED_IN: the version does not set preapproved_for_automation'
         '422':
           description: NOT_APPROVABLE
         '500':
@@ -4398,8 +4424,11 @@ paths:
       description: >-
         Loads the exact stored version, resolves every library script its script
         steps reference (nested steps included) in the workflow tenant's library,
-        and returns a WebAuthn challenge over its envelope (tenant, name, version,
-        canonical content hash, script bindings, nonce and expiry). Requires workflow:publish at strong assurance, a
+        binds every workflow it calls (at any depth) to the highest version the
+        workflow tenant holds of it that is not deprecated and whose publication
+        verifies now, and returns a
+        WebAuthn challenge over its envelope (tenant, name, version, canonical
+        content hash, script bindings, workflow bindings, nonce and expiry). Requires workflow:publish at strong assurance, a
         cookie-authenticated web session and a registered passkey. The signer must
         hold workflow:publish in the workflow's tenant.
         A workflow named script-run-<id> is refused with 409 SCRIPT_RUN_WORKFLOW_RESERVED.
@@ -4442,6 +4471,8 @@ paths:
                               script_id: {type: string}
                               script_version: {type: string}
                               approval_hash: {type: string}
+                        workflow_bindings:
+                          $ref: '#/components/schemas/WorkflowBindings'
                     timestamp:
                       type: string
                       format: date-time
@@ -4458,7 +4489,14 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
-          description: 'NO_CREDENTIALS: enroll a passkey first'
+          description: >-
+            NO_CREDENTIALS (enroll a passkey first) or WORKFLOW_REFERENCE_UNRESOLVED
+            (a workflow the version calls has no stored version that is not
+            deprecated and whose publication verifies in the workflow's tenant, or
+            is called by workflow_path or by no name, or the version calls more
+            than 64 distinct workflows; the message names the called workflow
+            where there is one to name, a called workflow with no version that
+            verifies or a script-run-* name; no ceremony is started)
         '503':
           description: WEBAUTHN_NOT_CONFIGURED or the workflow engine is not available
 
@@ -4467,17 +4505,23 @@ paths:
       summary: Finish publishing a workflow version
       description: >-
         Takes the WebAuthn assertion produced for the begin challenge. The
-        controller reloads the version and resolves its script references again,
-        rebuilds the envelope from the current canonical hash and script bindings
-        and refuses with 409 VERSION_CHANGED if it no longer equals the issued one
-        (the version or a referenced library version changed since begin; a
-        reference that no longer resolves is 400 SCRIPT_REFERENCE_UNRESOLVED),
-        verifies the assertion under the account's registered credential and
-        stores it, with the script bindings, as the version's publication. The
+        controller reloads the version and resolves its script references and
+        its called workflows again, rebuilds the envelope from the current
+        canonical hash, script bindings and workflow bindings and refuses with 409
+        VERSION_CHANGED if it no longer equals the issued one (the version, a
+        referenced library version or the bound version of a called workflow
+        changed since begin; a script reference that no longer resolves is 400
+        SCRIPT_REFERENCE_UNRESOLVED, a called workflow with no version that
+        verifies any more is 409 WORKFLOW_REFERENCE_UNRESOLVED), verifies the
+        assertion under the account's registered credential and stores it, with
+        the script and workflow bindings, as the version's publication. The
         controller holds no workflow-signing key. A publication is re-verified at
         every evaluation and start, applies no maximum age, and stops verifying
-        when the version changes or moves tenant, when its stored script bindings
-        differ from the signed ones, when the signing passkey is no longer
+        when the version changes or moves tenant, when its stored script or
+        workflow bindings differ from the signed ones, when its workflow bindings
+        do not name exactly the workflows the version calls (a calling version
+        published before workflow bindings were signed names none: publish it
+        again), when the signing passkey is no longer
         registered to the signer, when the controller holds no record of the
         signer account, or when an administrator revoked what the signer set up
         (a publication whose ceremony began before the revocation, or within
@@ -4515,6 +4559,8 @@ paths:
                         content_hash: {type: string}
                         signer_account_id: {type: string}
                         signed_at: {type: string, format: date-time}
+                        workflow_bindings:
+                          $ref: '#/components/schemas/WorkflowBindings'
                     timestamp:
                       type: string
                       format: date-time
@@ -4527,7 +4573,7 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
-          description: VERSION_CHANGED or INVALID_ENVELOPE
+          description: VERSION_CHANGED, INVALID_ENVELOPE or WORKFLOW_REFERENCE_UNRESOLVED
         '429':
           description: THROTTLED
   /workflows/{id}/share:
@@ -4538,7 +4584,11 @@ paths:
         descendant of the caller's tenant, or moves the pin of an existing share.
         Acts in the caller's own resolved tenant. Requires workflow:share at strong
         assurance with a presence tap; an API key is refused. The version must be
-        stored in the caller's tenant and its publication must verify there now.
+        stored in the caller's tenant and its publication must verify there now. A
+        version that calls other workflows must bind them in its publication, and each
+        bound version must verify (409 WORKFLOW_NOT_SHAREABLE, 409
+        WORKFLOW_PUBLICATION_NOT_VERIFIED, or 503 when a bound version cannot be read): a
+        run calls each workflow at the version its publication binds, from the owner tenant.
         Audit action workflow.share under the owner tenant, recorded before the
         share record is written. A workflow named script-run-<id> is refused with 409
         SCRIPT_RUN_WORKFLOW_RESERVED.
@@ -4583,6 +4633,11 @@ paths:
           description: WORKFLOW_VERSION_NOT_PUBLISHED or WORKFLOW_PUBLICATION_NOT_VERIFIED
         '500':
           description: AUDIT_ERROR (nothing changed)
+        '503':
+          description: >-
+            Sharing is not available: publication verification is not wired, the root
+            tenant cannot be resolved, or a version the publication binds cannot be read
+            (nothing changed)
     delete:
       summary: Withdraw the share of a workflow
       description: >-
@@ -5108,12 +5163,50 @@ components:
           items: {type: object}
         publication:
           type: object
-          description: The stored publication of this version; absent for a version a descendant reads through a share
+          description: >-
+            The stored publication of this version; absent for a version a
+            descendant reads through a share. Its workflow_bindings (absent when
+            the version calls no workflow) are the called workflow versions it
+            binds.
           additionalProperties: true
+          properties:
+            workflow_bindings:
+              $ref: '#/components/schemas/WorkflowBindings'
         preapproved_for_automation: {type: boolean}
         signature:
           type: object
           additionalProperties: true
+    WorkflowBindings:
+      type: array
+      description: >-
+        One entry per workflow the version calls, at any depth of its definition
+        (workflow steps, error_workflow steps, composite components and
+        workflow-level error workflows; a workflow_name key inside step data such
+        as an http body is not a call), sorted by name: the highest version the
+        workflow's tenant held of it that was not deprecated and whose own
+        publication verified when the publisher tapped, with that version's
+        canonical content hash and, when that version calls workflows, the hash of
+        its own workflow bindings (bindings_hash), so the publication fixes the
+        version of every workflow at every depth. Signed by the passkey assertion; the begin answer
+        carries them so the publisher sees them before the passkey prompt. At most
+        64 entries: a version calling more distinct workflows is refused with 409
+        WORKFLOW_REFERENCE_UNRESOLVED. Never null in the publish answers; an empty
+        array when the version calls no workflow.
+      items:
+        type: object
+        properties:
+          name: {type: string}
+          version: {type: string}
+          content_hash: {type: string, description: Lowercase hex SHA-256 canonical content hash}
+          bindings_hash:
+            type: string
+            description: >-
+              Lowercase hex SHA-256 of the canonical JSON of the bound version's own
+              workflow_bindings (sorted by name). Absent when the bound version calls
+              no workflow. A start of the calling version, and a call its run reaches,
+              is refused while the hash of the bound version's own workflow_bindings
+              is not this one; a binding without it of a version that calls workflows
+              is refused too: publish the calling version again.
     WorkflowOrigin:
       type: object
       description: Who holds the workflow, present only when it is not the caller's own entry in its own tenant

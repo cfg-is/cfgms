@@ -285,6 +285,12 @@ func (r *controllerRouter) drainPendingRemovalsLocked() {
 		if r.tenantGitKey[p.tenantID] == p.key {
 			delete(r.tenantGitKey, p.tenantID)
 		}
+		// Retire the store before its clone goes: a read through it that started
+		// earlier finishes first, and any later read fails instead of finding
+		// every document gone.
+		if p.store != nil {
+			p.store.Retire()
+		}
 		if err := gitprovider.RemoveCloneDir(r.gitWorkDir, p.repoDir); err != nil {
 			logger.Warn("configrouting: failed to remove evicted git clone directory",
 				"tenant_id", logging.SanitizeLogValue(p.tenantID),

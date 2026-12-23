@@ -70,9 +70,48 @@ type ContractStep struct {
 	Statements []string
 }
 
-// contractSteps is the production step list. It is empty: the first contract step
-// ships with a later schema change.
-var contractSteps = []ContractStep{}
+// sealedReaderVersion is the first schema version whose nodes read sealed execution
+// queue entries and encrypted command texts of script runs.
+const sealedReaderVersion = 2
+
+// contractSteps is the production step list.
+var contractSteps = []ContractStep{
+	{
+		// A stored-format contract: no statement, only the floor.
+		// allowSealedFormats tries it again until it applies.
+		Version:     3,
+		UnusedSince: sealedReaderVersion,
+		Description: "queue entries and command texts are stored encrypted; every node must read them",
+	},
+}
+
+// sealedFormatsAllowed reports whether the contract floor is at least
+// sealedReaderVersion: then the contract step found no live node below it (see
+// ApplyContractSteps for how it looks), and the schema-version gate refuses one that
+// starts later.
+func sealedFormatsAllowed(ctx context.Context, db *sql.DB) (bool, error) {
+	var allowed bool
+	if err := db.QueryRowContext(ctx, `SELECT min_node_version >= $1 FROM cfgms_schema_version WHERE id = 1`,
+		sealedReaderVersion).Scan(&allowed); err != nil {
+		return false, fmt.Errorf("database: read schema floor: %w", err)
+	}
+	return allowed, nil
+}
+
+// allowSealedFormats tries the contract steps again while the floor is too low, so a
+// node that started beside older nodes goes on without a restart once they are gone,
+// and returns sealedFormatsAllowed.
+func allowSealedFormats(ctx context.Context, db *sql.DB) (bool, error) {
+	allowed, err := sealedFormatsAllowed(ctx, db)
+	if err != nil || allowed {
+		return allowed, err
+	}
+	err = ApplyContractSteps(ctx, db, currentSchemaRange(), contractSteps)
+	if err != nil && !errors.Is(err, ErrContractStepBlocked) {
+		return false, fmt.Errorf("database: raise schema floor: %w", err)
+	}
+	return sealedFormatsAllowed(ctx, db)
+}
 
 // validateContractSteps checks every step against r before any database access and
 // returns the steps in ascending Version order.
@@ -95,8 +134,8 @@ func validateContractSteps(r schemaRange, steps []ContractStep) ([]ContractStep,
 
 // ApplyContractSteps applies, in ascending Version order, every step of steps whose
 // Version is above the recorded contract_applied, and only while no live node needs
-// the old shape (see ContractStep). Production passes the package list (empty today)
-// and the package schemaRange; tests pass their own.
+// the old shape (see ContractStep). Production passes the package list and the
+// package schemaRange; tests pass their own.
 //
 // Each step runs in its own transaction that first locks the cfgms_schema_version row.
 // The schema-version gate locks the same row, so either the gate runs first and the
@@ -110,8 +149,9 @@ func validateContractSteps(r schemaRange, steps []ContractStep) ([]ContractStep,
 // returned error wraps ErrContractStepBlocked and names the blocking nodes. Later
 // steps are not attempted.
 //
-// A blocked step is not retried by this process, and there is no timer. It applies on
-// the next node start after the older nodes' registry rows go stale. The restarting
+// A blocked step is not retried here, and there is no timer. It applies on the next
+// node start after the older nodes' registry rows go stale, or when a store that
+// waits for the floor calls allowSealedFormats. The restarting
 // node's own pre-restart row, fresh for up to business.NodeRegistryStaleAfter, blocks
 // it too. A contract therefore ships a release later; this is accepted.
 //

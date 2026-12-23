@@ -83,6 +83,11 @@ const (
 	bootstrapBackoff  = 500 * time.Millisecond
 )
 
+// GuardFacility names the OS facility the guard runs through on this OS.
+// Preflight returns ErrUnsupported when it is not available on the host
+// (launchctl at its fixed path missing).
+const GuardFacility = "launchd"
+
 // NewGuardSpawner returns the guard spawner for darwin.
 func NewGuardSpawner() GuardSpawner { return productionLaunchdGuard() }
 

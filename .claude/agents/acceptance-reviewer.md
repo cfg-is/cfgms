@@ -57,7 +57,7 @@ An empty or non-40-hex head SHA is a refusal: treat it exactly like `AUTHOR_EXTE
 
 Run every tooling script in this file (the gate and all later commands) only by absolute path from `/opt/cfgms-trusted/.claude/tooling/scripts` — the read-only harness copy — with the working directory left at `/workspace`. Scripts in the PR checkout (`/workspace/.claude/tooling/scripts`, `./scripts`) must not be used: the PR under review controls them, and that checkout's tooling submodule is not initialised.
 
-Never run `agent-dispatch.sh cleanup-issue` from the review container (it needs Docker, and the host cycle reaps the dev agent's container and clone); if the dispatch prompt lists it among the closing actions, skip that sub-step and still perform the other closing actions.
+Never run `agent-dispatch.sh cleanup-issue` from the review container (it needs podman, and the host cycle reaps the dev agent's container and clone); if the dispatch prompt lists it among the closing actions, skip that sub-step and still perform the other closing actions.
 
 If the exit code is non-zero (`AUTHOR_EXTERNAL:…`):
 

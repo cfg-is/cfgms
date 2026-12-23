@@ -76,25 +76,38 @@ func (f *shareFixture) publisher(t *testing.T, tenantID string) *sharePublisher 
 	if p, ok := f.publishers[tenantID]; ok {
 		return p
 	}
-	p := &sharePublisher{username: "publisher-" + tenantID, credID: []byte("share-cred-" + tenantID)}
-	rec := postAccount(t, f.srv, testAdminPrincipal(), AccountRequest{
+	p := newSharePublisher(t, f.srv, tenantID, "publisher-"+tenantID)
+	f.publishers[tenantID] = p
+	return p
+}
+
+// newSharePublisher creates username in tenantID on srv, holding workflow:publish and a
+// synthetic passkey.
+func newSharePublisher(t *testing.T, srv *Server, tenantID, username string) *sharePublisher {
+	t.Helper()
+	p := &sharePublisher{username: username, credID: []byte("share-cred-" + username)}
+	rec := postAccount(t, srv, testAdminPrincipal(), AccountRequest{
 		Username: p.username, TenantID: tenantID, Permissions: []string{workflow.PublishPermission},
 	})
 	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
 	var pub []byte
 	p.priv, pub = generateSyntheticCredential(t)
-	injectSignCredential(t, f.srv, p.username, p.credID, pub, 0)
-	p.accountID = testAccountID(t, f.srv, p.username)
-	f.publishers[tenantID] = p
+	injectSignCredential(t, srv, p.username, p.credID, pub, 0)
+	p.accountID = testAccountID(t, srv, p.username)
 	return p
 }
 
 // publish runs the publish ceremony for version of name in tenantID.
 func (f *shareFixture) publish(t *testing.T, tenantID, name, version string) {
 	t.Helper()
-	p := f.publisher(t, tenantID)
+	ceremonyPublish(t, f.srv, f.publisher(t, tenantID), tenantID, name, version)
+}
+
+// ceremonyPublish runs the publish ceremony on srv as p for version of name in tenantID.
+func ceremonyPublish(t *testing.T, srv *Server, p *sharePublisher, tenantID, name, version string) {
+	t.Helper()
 	p.sessions++
-	sess := fmt.Sprintf("share-sess-%s-%d", tenantID, p.sessions)
+	sess := fmt.Sprintf("share-sess-%s-%d", p.username, p.sessions)
 	call := func(step string, body io.Reader) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/workflows/"+name+"/versions/"+version+"/publish/"+step, body)
 		req = withPrincipal(req, &Principal{ID: p.accountID, TenantID: tenantID})
@@ -102,9 +115,9 @@ func (f *shareFixture) publish(t *testing.T, tenantID, name, version string) {
 		req = req.WithContext(context.WithValue(req.Context(), webSessionIDContextKey, sess))
 		rec := httptest.NewRecorder()
 		if step == "begin" {
-			f.srv.handleWorkflowPublishBegin(rec, req)
+			srv.handleWorkflowPublishBegin(rec, req)
 		} else {
-			f.srv.handleWorkflowPublishFinish(rec, req)
+			srv.handleWorkflowPublishFinish(rec, req)
 		}
 		return rec
 	}
@@ -859,9 +872,10 @@ func TestWorkflowShare_AncestorsNearestFirst(t *testing.T) {
 }
 
 // A version that calls another workflow (a workflow step, an error_workflow step, a
-// composite component, a workflow-level error workflow) cannot be shared, and a share
-// record of one cannot be run: the called workflow would resolve at the owner's latest
-// version, not at a pinned one.
+// composite component, a workflow-level error workflow) whose Publication does not bind
+// it (published before publications bound the workflows they call) cannot be shared, and
+// a share record of one cannot be run: a run calls each workflow at the version its
+// publication binds, and this one binds none.
 func TestWorkflowShare_VersionCallingOtherWorkflowsIsRefused(t *testing.T) {
 	cases := map[string]workflow.Workflow{
 		"workflow step": {Steps: []workflow.Step{{Name: "call", Type: workflow.StepTypeWorkflow,
@@ -879,11 +893,12 @@ func TestWorkflowShare_VersionCallingOtherWorkflowsIsRefused(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f := newShareFixture(t)
 			f.store(t, mrMSP, "child", "1.0.0")
+			f.publish(t, mrMSP, "child", "1.0.0")
 			sv := workflow.SemanticVersion{Major: 1}
 			require.NoError(t, workflow.NewWorkflowStore(f.cs, mrMSP).StoreWorkflow(context.Background(), &workflow.VersionedWorkflow{
 				Workflow: workflow.Workflow{Name: "outer", Version: "1.0.0", Steps: def.Steps, ErrorWorkflows: def.ErrorWorkflows}, SemanticVersion: sv,
 			}))
-			f.publish(t, mrMSP, "outer", "1.0.0")
+			f.legacyPublish(t, mrMSP, "outer", "1.0.0")
 
 			rec := f.share(t, mrMSP, "outer", "1.0.0")
 			require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())

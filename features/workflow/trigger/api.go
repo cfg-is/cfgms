@@ -305,7 +305,7 @@ func (api *APIHandler) sendSetupError(w http.ResponseWriter, err error) bool {
 		status = http.StatusNotFound
 	case errors.Is(err, ErrNotTriggerOwner), errors.Is(err, ErrTriggerRevoked), errors.Is(err, ErrTriggerChanged):
 		status = http.StatusConflict
-	case errors.Is(err, ErrSetupAuditUnavailable):
+	case errors.Is(err, ErrSetupAuditUnavailable), errors.Is(err, ErrSetupCheckUnavailable):
 		status = http.StatusServiceUnavailable
 	default:
 		return false

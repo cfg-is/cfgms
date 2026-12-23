@@ -280,14 +280,40 @@ func (a *triggerSetupAuthorizer) findGrant(ctx context.Context, t *trigger.Trigg
 	return nil
 }
 
+// errSetupCallsOtherWorkflows refuses a set-up that pins a version calling other
+// workflows its Publication does not bind (callsUnbound): a run calls each workflow at
+// the version its publication binds, and without bindings a called workflow would run
+// at the latest version of its name.
+var errSetupCallsOtherWorkflows = trigger.NewSetupError(trigger.ErrSetupInvalid, trigger.FireReasonCallsOtherWorkflows,
+	"the pinned workflow version calls other workflows its publication does not bind; publish it again to bind the workflows it calls")
+
+// errSetupCalledVersionNotVerified refuses a set-up that pins a version a workflow it
+// calls no longer holds for: the bound version is gone, changed or no longer verifies.
+var errSetupCalledVersionNotVerified = setupForbidden(trigger.FireReasonVersionNotVerified,
+	"a workflow the pinned version calls is no longer published at the version its publication binds; publish it again")
+
+// errSetupCalledVersionsUnavailable refuses a set-up whose pinned version's bound
+// workflows could not be read: the check could not be made (503,
+// authorization_unavailable), as the other start routes answer it.
+var errSetupCalledVersionsUnavailable = trigger.NewSetupError(trigger.ErrSetupCheckUnavailable, trigger.FireReasonAuthorizationUnavailable,
+	"the workflows the pinned version calls could not be read; try again shortly")
+
 // checkVersion requires a pinned version of the trigger's workflow, stored in the
-// trigger's tenant, whose publication verifies now, and whose run inputs the trigger's
-// variables hold (checkTriggerRunInputs); for a grant authority it must also be approved
-// for automation.
+// trigger's tenant, whose publication verifies now, that binds every workflow it calls
+// (loadPinnedVersion), each bound version holding at every depth (boundCallsRefusal, the
+// fire-time check), and whose run inputs the trigger's variables hold
+// (checkTriggerRunInputs); for a grant authority it must also be approved for
+// automation (the versions it calls need only verify).
 func (a *triggerSetupAuthorizer) checkVersion(ctx context.Context, t *trigger.Trigger) error {
 	vw, owner, err := a.loadPinnedVersion(ctx, t)
 	if err != nil {
 		return err
+	}
+	if refusal := a.s.boundCallsRefusal(ctx, vw, owner); refusal != nil {
+		if refusal.Reason == trigger.FireReasonVersionNotVerified {
+			return errSetupCalledVersionNotVerified
+		}
+		return errSetupCalledVersionsUnavailable
 	}
 	if err := checkTriggerRunInputs(t, vw); err != nil {
 		return err
@@ -360,6 +386,8 @@ func (a *triggerSetupAuthorizer) loadPinnedVersion(ctx context.Context, t *trigg
 	}
 	vw, hash, owner, err := a.s.loadPublishedVersion(ctx, a.h.configStore, t.TenantID, t.WorkflowName, t.WorkflowVersion)
 	switch {
+	case errors.Is(err, errPinnedVersionCallsUnbound):
+		return nil, "", errSetupCallsOtherWorkflows
 	case errors.Is(err, errPinnedVersionNotVerified):
 		return nil, "", setupForbidden("version_not_published", "the pinned workflow version is not published")
 	case err != nil:

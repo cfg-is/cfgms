@@ -152,6 +152,42 @@ type OperatorPayloadSignFinishResponse struct {
 	CredentialID      []byte `json:"credential_id"`
 }
 
+// signBeginTargets resolves the selector of a sign ceremony to the steward IDs its
+// envelope freezes, each authorized for the caller. It writes the response and returns
+// false on refusal and when no steward matches.
+func (s *Server) signBeginTargets(w http.ResponseWriter, r *http.Request, selectorExpr string) ([]string, bool) {
+	const route = "POST /api/v1/operator-payload/sign/begin"
+	filter, rerr := s.resolveSelectorFilter(r, selectorExpr, route)
+	if rerr != nil {
+		s.writeSelectorResolveError(w, rerr)
+		return nil, false
+	}
+
+	results, err := s.fleetQuery.Search(r.Context(), filter)
+	if err != nil {
+		s.logger.Error("Operator-payload sign begin: fleet query failed",
+			"error", logging.SanitizeLogValue(err.Error()))
+		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to resolve targets", "INTERNAL_ERROR")
+		return nil, false
+	}
+	if len(results) == 0 {
+		s.writeErrorResponse(w, http.StatusBadRequest,
+			"selector matched no stewards", "NO_TARGETS_MATCHED")
+		return nil, false
+	}
+	// The signed envelope authorizes a payload on every matched steward: each
+	// one's tenant must pass the caller's tenant decision, crossing included,
+	// before the target list is frozen into it (Issue #4665).
+	if !s.authorizeFleetTargets(w, r, results, route) {
+		return nil, false
+	}
+	targets := make([]string, 0, len(results))
+	for _, res := range results {
+		targets = append(targets, res.ID)
+	}
+	return targets, true
+}
+
 // handleOperatorPayloadSignBegin handles POST /api/v1/operator-payload/sign/begin.
 //
 // Resolves req.Selector to a frozen Targets list via the same tenant-scoped resolution as
@@ -188,33 +224,9 @@ func (s *Server) handleOperatorPayloadSignBegin(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	filter, rerr := s.resolveSelectorFilter(r.Context(), req.Selector)
-	if rerr != nil {
-		s.writeErrorResponse(w, rerr.status, rerr.message, rerr.code)
+	targets, ok := s.signBeginTargets(w, r, req.Selector)
+	if !ok {
 		return
-	}
-
-	results, err := s.fleetQuery.Search(r.Context(), filter)
-	if err != nil {
-		s.logger.Error("Operator-payload sign begin: fleet query failed",
-			"error", logging.SanitizeLogValue(err.Error()))
-		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to resolve targets", "INTERNAL_ERROR")
-		return
-	}
-	if len(results) == 0 {
-		s.writeErrorResponse(w, http.StatusBadRequest,
-			"selector matched no stewards", "NO_TARGETS_MATCHED")
-		return
-	}
-	// The signed envelope authorizes a payload on every matched steward: each
-	// one's tenant must pass the caller's tenant decision, crossing included,
-	// before the target list is frozen into it (Issue #4665).
-	if !s.authorizeFleetTargets(w, r, results, "POST /api/v1/operator-payload/sign/begin") {
-		return
-	}
-	targets := make([]string, 0, len(results))
-	for _, res := range results {
-		targets = append(targets, res.ID)
 	}
 
 	// Blast-radius bound (Issue #3698): a hard reject at admission for the WebAuthn

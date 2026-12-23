@@ -47,8 +47,9 @@ type configPushRequest struct {
 // handleConfigPush implements POST /api/v1/config/push.
 //
 // Validates the request, resolves the target selector scoped to cfg.TenantID
-// (never the caller's tenant), records an audit event, triggers a fire-and-forget
-// fan-out to matched stewards via commandPublisher, and returns 202 Accepted.
+// (never the caller's tenant), authorizes the caller for the tenant of every matched
+// steward, records an audit event, fans out to the matched stewards via
+// commandPublisher, and returns 202 Accepted.
 func (s *Server) handleConfigPush(w http.ResponseWriter, r *http.Request) {
 	// Require an authenticated principal, routed through the same assurance and
 	// empty-tenant guard as handleGetJob/handleCreateJob/
@@ -161,25 +162,32 @@ func (s *Server) scopeConfigPushSelector(w http.ResponseWriter, r *http.Request,
 		s.respondError(w, http.StatusBadRequest, err.Error())
 		return filter, safeSelector, false
 	}
-	// Scope to cfg.TenantID subtree. An explicit selector prefix must be within
-	// that subtree; absent prefix defaults to cfg.TenantID and all descendants.
-	if parsedTenantPath != "" {
-		if !selectorPathWithinCaller(cfgTenantID, parsedTenantPath) {
-			s.logger.Info("Selector tenant outside config tenant subtree",
-				"parsed_tenant", logging.SanitizeLogValue(parsedTenantPath),
-				"config_tenant", logging.SanitizeLogValue(cfgTenantID))
-			s.respondError(w, http.StatusForbidden, "selector tenant outside config tenant subtree")
-			return filter, safeSelector, false
-		}
-		filter.TenantSubtree = parsedTenantPath
-	} else {
-		s.scopeFilterToTenantSubtree(r.Context(), &filter, cfgTenantID)
+	// The bound is the config's tenant, not the caller's: a named tenant must be within
+	// its subtree, and a selector that names none reaches all of it.
+	if rerr := s.scopeSelector(r, &filter, parsedTenantPath, selectorScope{bound: cfgTenantID, actionRoute: "POST /api/v1/config/push"}); rerr != nil {
+		s.respondConfigPushSelectorError(w, rerr)
+		return filter, safeSelector, false
 	}
 	return filter, safeSelector, true
 }
 
-// resolveConfigPushTargets runs the fleet search for filter and returns the
-// matched stewards as the fan-out set, or writes the failure and returns ok=false.
+// respondConfigPushSelectorError writes a refused selector in config push's response
+// shape, which carries a message and no code.
+func (s *Server) respondConfigPushSelectorError(w http.ResponseWriter, rerr *selectorResolveError) {
+	switch {
+	case rerr.crossingTenant != "":
+		s.writeTenantCrossingChallenge(w, rerr.crossingTenant)
+	case rerr.status == http.StatusForbidden:
+		s.respondError(w, http.StatusForbidden, "selector tenant outside config tenant subtree")
+	default:
+		s.respondError(w, rerr.status, rerr.message)
+	}
+}
+
+// resolveConfigPushTargets runs the fleet search for filter, authorizes the tenant
+// of every matched steward and returns them as the fan-out set. It writes the
+// failure and returns ok=false when the search fails or one steward is refused: the
+// push is refused as a whole, never narrowed to the stewards the caller may reach.
 func (s *Server) resolveConfigPushTargets(w http.ResponseWriter, r *http.Request, filter fleet.Filter, safeSelector string) ([]*service.StewardInfo, bool) {
 	results, err := s.fleetQuery.Search(r.Context(), filter)
 	if err != nil {
@@ -187,7 +195,6 @@ func (s *Server) resolveConfigPushTargets(w http.ResponseWriter, r *http.Request
 		s.respondError(w, http.StatusInternalServerError, "fleet query failed")
 		return nil, false
 	}
-
 	// Build matched-ID set, then filter ListFleetStewards() to those IDs.
 	// This bridges fleet.StewardResult → *service.StewardInfo for Fanout
 	// without any new interface methods.
@@ -196,18 +203,26 @@ func (s *Server) resolveConfigPushTargets(w http.ResponseWriter, r *http.Request
 		matchedIDs[res.ID] = struct{}{}
 	}
 	// Unscoped read: matchedIDs above is already the authoritative, correctly
-	// scoped set (filter.TenantSubtree = cfg.TenantID, never the caller's own
-	// tenant — see handleConfigPush's doc comment). Passing r.Context() here
+	// scoped set (within cfg.TenantID's subtree, never the caller's own tenant —
+	// see handleConfigPush's doc comment). Passing r.Context() here
 	// would additionally scope by the caller's tenant and could silently drop
 	// a legitimately matched steward for a caller whose own tenant sits above
 	// cfg.TenantID in the hierarchy. The read is marked system-internal
 	// explicitly: a bare context.Background() carries no caller and is refused
 	// (Issue #4665).
 	targeted := make([]*service.StewardInfo, 0, len(matchedIDs))
+	targets := make([]fleet.StewardResult, 0, len(matchedIDs))
 	for _, st := range s.controllerService.ListFleetStewards(ctxkeys.WithSystem(r.Context())) {
 		if _, hit := matchedIDs[st.ID]; hit {
 			targeted = append(targeted, st)
+			targets = append(targets, fleet.StewardResult{ID: st.ID, TenantID: st.TenantID})
 		}
+	}
+	// The decision on the config's tenant label does not cover the stewards matched
+	// below it (ADR-025 A7.2). The judged tenants are those of the entries that are
+	// sent to: a steward may have moved since the search.
+	if !s.authorizeFleetTargets(w, r, targets, "POST /api/v1/config/push") {
+		return nil, false
 	}
 	return targeted, true
 }
