@@ -1592,7 +1592,7 @@ file content or token.
 
 | Fault | Steward behavior | Controller-visible reason code | Operator action |
 |-------|------------------|--------------------------------|-----------------|
-| The Windows data directory is not secure (owned by a non-admin principal, holds a link or a foreign write grant), or the tamper latch file is unreadable, corrupt or of an unknown version | Latches. Reads no config, module cache or token from the directory and drops the registration token. Opens the [report-only link](#locked-mode-the-report-only-link) on the stored identity; if no identity loads, the reason goes to the local system log only and the link is retried every 30 s. The fault is re-checked at start and hourly; once it has cleared the steward reports `tamper.locked` until restored | `tamper.data_dir` | Inspect and remove the foreign entry; `cfg steward tamper restore` succeeds once the fault has cleared; or `cfg steward tamper repair` (resets rights on the declared paths) when the controller still shows the fault; or `cfg steward tamper ban` |
+| The Windows data directory is not secure (owned by a non-admin principal, holds a link or a foreign write grant), or the tamper latch file is unreadable, corrupt or of an unknown version | Latches. Reads no config, module cache or token from the directory and drops the registration token. Opens the [report-only link](#locked-mode-the-report-only-link) on the stored identity; if no identity loads, the reason goes to the local system log only and the link is retried every 30 s. The fault is re-checked at start and hourly; once it has cleared the steward keeps reporting the fault code until the controller has acknowledged the lock, then reports `tamper.locked` until restored | `tamper.data_dir` | Inspect and remove the foreign entry; `cfg steward tamper restore` succeeds once the fault has cleared and the steward is shown `tampered`; or `cfg steward tamper repair` (resets rights on the declared paths) when the controller still shows the fault; or `cfg steward tamper ban`. A steward already stuck on an older build: see [Tamper Alarm and the Latch](#tamper-alarm-and-the-latch) |
 | The configured trust source is weaker than the one the steward enrolled with (`trust downgrade rejected`) | Latches; same alarm behavior as above | `tamper.trust_downgrade` | Reinstall with the trust source the steward enrolled with (or wipe the identity to change the anchor deliberately), then restore; repair is refused with `repair.anchor_untrusted` on a host with no usable baked root (see [Repair](#repair)); or ban |
 | The pinned controller CA is unreadable, or does not re-derive to its pin (including a same-level re-enroll against a different CA) | Latches. With a registration token and a compile-baked or install-pinned trust source, and when this is the only latched code, it re-keys and registers as a new device naming the old one ([Broken Trust](#broken-trust-new-identity)). Otherwise stays latched with the reason kept locally | `tamper.ca_mismatch`; then `identity.broken_trust` after the re-key | Restore the installer CA file and restore; or link or ban the locked new identity |
 | The security profile is invalid, or the environment profile downgrades a compiled `public-beta` profile | Latches; the alarm path runs with the strictest (`public-beta`) settings | `tamper.security_profile` | Correct the profile, then restore; or ban |
@@ -1624,14 +1624,29 @@ corrupt or of an unknown version counts as latched under `tamper.data_dir`; a
 missing file is recovered when the controller sends `TamperState{locked: true}`
 on connect. While the fault is present the heartbeat reports the first code
 raised. The alarm re-checks the local fault at the start of each run and at the
-hourly interval; once a re-check finds nothing, the heartbeat reports
-`tamper.locked` (a code `IsTamperCode` does not accept) with the message "the
-local fault has cleared; awaiting operator restore", so the controller accepts a
-restore. A fault that reappears is reported under its own code again at the next
-re-check. The exception is `tamper.trust_downgrade`: it can also be raised by a
-connect attempt, which a re-check cannot see, so while the latch holds it the
-heartbeat keeps reporting the code. Nothing is enforced either way until the
-controller restores the host.
+hourly interval. Once a re-check finds nothing, the heartbeat keeps reporting the
+latched fault code with the message "the local fault has cleared; waiting for the
+controller to record the lock" until the controller has acknowledged the lock with
+`TamperState{locked: true}`. The controller moves a steward to `tampered` only on a
+tamper code, and restores it only from `tampered`, so a cleared fault must not hide
+the latch from it before it knows of the lock. Only after the acknowledgement does
+the heartbeat report `tamper.locked` (a code `IsTamperCode` does not accept) with
+the message "the local fault has cleared; awaiting operator restore", so the
+controller accepts a restore. A fault that reappears is reported under its own code
+again at the next re-check. A latch that holds only the controller lock reports
+`tamper.locked` with its own message. The exception is `tamper.trust_downgrade`: it
+can also be raised by a connect attempt, which a re-check cannot see, so while the
+latch holds it the heartbeat keeps reporting the code. Nothing is enforced either
+way until the controller restores the host.
+
+**Way out for a steward on an older build.** A steward that latched on an older
+build, before the fault code was kept until the lock is acknowledged, can show
+`active` with `tamper.locked` while its fault has cleared. The controller cannot
+restore it from there, and a steward that refuses pushed commands cannot be
+upgraded remotely. Install a steward build that includes this behaviour on the host
+itself, keeping the data directory, and restart the service. The steward then
+reports the fault code, the controller shows it `tampered`, and the restore
+succeeds once it is shown `tampered`. Do not edit or remove the latch file by hand.
 
 The latch releases only when **both** hold:
 

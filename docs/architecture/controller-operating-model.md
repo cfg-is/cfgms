@@ -1140,7 +1140,10 @@ inside the previous 5 minutes still carries a tamper code, restore returns
 `409 fault_still_reported` with the codes and audits `steward_tamper_restore_refused`.
 No request field overrides it; such a steward is repaired or banned. A latched
 steward whose local fault has cleared reports `tamper.locked`, which is not a tamper
-code, so it is restorable. A locked
+code, so it is restorable. A latched steward whose local fault has cleared keeps
+reporting the fault code until the controller has acknowledged the lock with
+`TamperState{locked: true}`; the alarm then moves it to `tampered`, and it becomes
+restorable once it reports `tamper.locked`. A locked
 copy that names an old identity cannot be restored as a new one
 (`409 LINK_REQUIRED`): it is linked or banned. A restored steward that reports a tamper code again
 returns to `tampered` on its next heartbeat.

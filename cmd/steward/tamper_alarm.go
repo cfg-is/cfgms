@@ -84,6 +84,12 @@ var tamperMessages = map[string]string{
 // cleared and the latch only waits for an operator restore.
 const tamperClearedMessage = "the local fault has cleared; awaiting operator restore"
 
+// tamperAwaitingLockMessage accompanies the latched fault code once the local
+// fault has cleared but the controller has not yet acknowledged the lock. The
+// controller shows the steward tampered only from a tamper code, so the code
+// stays until the lock is recorded; tamper.locked follows the acknowledgement.
+const tamperAwaitingLockMessage = "the local fault has cleared; waiting for the controller to record the lock"
+
 // tamperFault is one tamper condition found by a scan.
 type tamperFault struct {
 	code string
@@ -163,19 +169,6 @@ func (l *tamperLatch) holds(code string) bool {
 	return l.latched && containsCode(l.codes, code)
 }
 
-// holdsFault reports whether the latch holds any code other than the
-// controller-lock marker, that is, a fault found on this host.
-func (l *tamperLatch) holdsFault() bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	for _, c := range l.codes {
-		if c != client.ReasonTamperLocked {
-			return true
-		}
-	}
-	return false
-}
-
 func containsCode(codes []string, code string) bool {
 	for _, c := range codes {
 		if c == code {
@@ -213,6 +206,26 @@ func (l *tamperLatch) primaryCode() string {
 		return client.ReasonTamperLocked
 	}
 	return l.codes[0]
+}
+
+// primaryFault returns the first fault code the latch holds, skipping the
+// controller-lock marker. ok is false when the latch holds no local fault.
+func (l *tamperLatch) primaryFault() (code string, ok bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, c := range l.codes {
+		if c != client.ReasonTamperLocked {
+			return c, true
+		}
+	}
+	return "", false
+}
+
+// lockAcknowledged reports whether the controller has acknowledged the lock.
+func (l *tamperLatch) lockAcknowledged() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.controllerLocked
 }
 
 // restoreReady reports whether the controller has restored a latch it had locked.
@@ -700,19 +713,28 @@ func (r *reasonReporter) close() {
 type reasonKey struct{ code, msg string }
 
 // publishReason sets the reason the heartbeat carries. Once the local fault has
-// cleared it is tamper.locked with the cleared message, so the heartbeat no
-// longer carries a tamper code; a latch that only records a controller lock keeps
-// that lock's own message. A reason that changed, or any reason on a link that
-// has not carried it yet, is sent at once: a restore waits on the controller
-// seeing tamper.locked, and a fault that returns must not stay unreported until
-// the next periodic heartbeat (20 s plus up to 10 s of jitter, and none at all if
-// that one fails to send). While the link is down nothing is recorded as
-// published, so the change is sent as soon as a link opens.
+// cleared and the controller has acknowledged the lock it is tamper.locked with
+// the cleared message, so the heartbeat no longer carries a tamper code. Until
+// the acknowledgement the latched fault code stays on the heartbeat, with a
+// message saying the steward waits for the lock to be recorded: the controller
+// moves a steward to tampered, and restores it, only from a tamper code, so a
+// cleared fault must not hide the latch before the controller knows of it. A
+// latch that only records a controller lock keeps that lock's own message. A
+// reason that changed, or any reason on a link that has not carried it yet, is
+// sent at once: a restore waits on the controller seeing tamper.locked, and a
+// fault that returns must not stay unreported until the next periodic heartbeat
+// (20 s plus up to 10 s of jitter, and none at all if that one fails to send).
+// While the link is down nothing is recorded as published, so the change is sent
+// as soon as a link opens.
 func (a *tamperAlarm) publishReason(tc *client.TransportClient) {
 	code := a.latch.primaryCode()
 	msg := tamperMessages[code]
-	if a.faultCleared && a.latch.holdsFault() {
-		code, msg = client.ReasonTamperLocked, tamperClearedMessage
+	if fault, ok := a.latch.primaryFault(); ok && a.faultCleared {
+		if a.latch.lockAcknowledged() {
+			code, msg = client.ReasonTamperLocked, tamperClearedMessage
+		} else {
+			code, msg = fault, tamperAwaitingLockMessage
+		}
 	}
 	startupReasons.Set(tamperReasonComponent, code, msg)
 	key := reasonKey{code: code, msg: msg}
