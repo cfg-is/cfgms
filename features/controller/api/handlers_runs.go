@@ -107,6 +107,29 @@ type postRunCommandRequest struct {
 	// operator envelope; the steward clamps what a controller can request. Zero or
 	// absent selects defaultRunCommandTimeout.
 	TimeoutSeconds *int `json:"timeout_seconds"`
+	// SkipOffline leaves out every matched steward whose fleet status is offline
+	// (offlineRunTargetStatuses). It is not part of the signed operator envelope:
+	// Targets still names every steward the signature authorizes.
+	SkipOffline bool `json:"skip_offline"`
+}
+
+// runCommandResponse answers an accepted POST /api/v1/runs/command. SkippedOffline
+// holds the IDs of the matched stewards that skip_offline left out.
+type runCommandResponse struct {
+	RunID          string   `json:"run_id"`
+	SkippedOffline []string `json:"skipped_offline,omitempty"`
+}
+
+// offlineRunTargetStatuses are the fleet statuses skip_offline leaves out. The fleet
+// status holds for the whole cluster; this node's connection registry does not, because
+// a steward can be connected to another node.
+var offlineRunTargetStatuses = map[business.StewardStatus]bool{
+	business.StewardStatusRegistered:   true,
+	business.StewardStatusLost:         true,
+	business.StewardStatusArchived:     true,
+	business.StewardStatusDormant:      true,
+	business.StewardStatusDeregistered: true,
+	business.StewardStatusRevoked:      true,
 }
 
 const (
@@ -877,6 +900,64 @@ func (s *Server) admitRunCommandPayload(w http.ResponseWriter, ctx context.Conte
 		s.rejectBannedRunPattern(w, inlineContent)
 }
 
+// skipOfflineRunTargets splits a run's authorized stewards into those that get a job and
+// the IDs of those left out as offline. Without skip every steward gets a job. When all
+// are offline it refuses the run with 400 NO_CONNECTED_TARGETS, so no run, job or queue
+// entry is created, and returns ok=false.
+func (s *Server) skipOfflineRunTargets(w http.ResponseWriter, skip bool, devices []fleet.StewardResult) (kept []fleet.StewardResult, skipped []string, ok bool) {
+	if !skip {
+		return devices, nil, true
+	}
+	for _, device := range devices {
+		if offlineRunTargetStatuses[business.StewardStatus(device.Status)] {
+			skipped = append(skipped, device.ID)
+			continue
+		}
+		kept = append(kept, device)
+	}
+	if len(kept) == 0 {
+		s.writeErrorResponse(w, http.StatusBadRequest,
+			fmt.Sprintf("every matched steward is offline (%d matched); nothing was queued", len(devices)),
+			"NO_CONNECTED_TARGETS")
+		return nil, nil, false
+	}
+	return kept, skipped, true
+}
+
+// runCommandTargets is what an ad-hoc command's selector resolved to: the filter the run
+// records, the stewards that get a job, and the IDs of those skip_offline left out.
+type runCommandTargets struct {
+	filter         fleet.Filter
+	devices        []fleet.StewardResult
+	skippedOffline []string
+}
+
+// auditDetails says in the dispatch audit event how many of the signed targets got no job.
+// It is empty when no steward was left out.
+func (t runCommandTargets) auditDetails() []auditDetail {
+	if len(t.skippedOffline) == 0 {
+		return nil
+	}
+	return []auditDetail{{Key: "skipped_offline_count", Value: strconv.Itoa(len(t.skippedOffline))}}
+}
+
+// resolveRunCommandTargets resolves the request's selector once and authorizes every
+// match against ADR-025's tenant-crossing boundary (resolveAuthorizedRunTargets), then
+// leaves out the offline ones when the request says so. Exactly the devices it returns
+// are dispatched (Issue #4554). It writes the response and returns ok=false on refusal.
+func (s *Server) resolveRunCommandTargets(w http.ResponseWriter, r *http.Request, principal *Principal, tenantID string, req *postRunCommandRequest) (targets runCommandTargets, ok bool) {
+	filter, search, ok := s.runCommandTargetFilter(w, r, req.Target, tenantID)
+	if !ok {
+		return targets, false
+	}
+	matched, ok := s.resolveAuthorizedRunTargets(w, r, principal, search)
+	if !ok {
+		return targets, false
+	}
+	devices, skipped, ok := s.skipOfflineRunTargets(w, req.SkipOffline, matched)
+	return runCommandTargets{filter: filter, devices: devices, skippedOffline: skipped}, ok
+}
+
 // buildRunWebAuthnManifests builds the per-device roster manifests for a WebAuthn
 // proof (none for any other proof). Each steward
 // verifies the proof against its own roster manifest, so one is built per device;
@@ -920,7 +1001,8 @@ func (s *Server) enforceCallerRunIDTargetScope(w http.ResponseWriter, r *http.Re
 
 // handlePostRunCommand handles POST /api/v1/runs/command.
 // Creates a run record for an inline (ad-hoc) script and fans out one
-// QueuedExecution per matched steward.
+// QueuedExecution per matched steward; with skip_offline, per matched steward that is
+// not offline.
 func (s *Server) handlePostRunCommand(w http.ResponseWriter, r *http.Request) {
 	if s.runManager == nil || s.runExecutionQueue == nil {
 		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Run service not available", "SERVICE_UNAVAILABLE")
@@ -948,19 +1030,12 @@ func (s *Server) handlePostRunCommand(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	filter, search, ok := s.runCommandTargetFilter(w, r, req.Target, tenantID)
+	targets, ok := s.resolveRunCommandTargets(w, r, principal, tenantID, &req)
 	if !ok {
 		return
 	}
 
-	// Resolve the run's targets once and authorize them against ADR-025's
-	// tenant-crossing boundary; exactly this list is dispatched (Issue #4554).
-	devices, ok := s.resolveAuthorizedRunTargets(w, r, principal, search)
-	if !ok {
-		return
-	}
-
-	manifests, ok := s.buildRunWebAuthnManifests(w, r.Context(), principal, tenantID, &req, inlineContent, credentialID, devices)
+	manifests, ok := s.buildRunWebAuthnManifests(w, r.Context(), principal, tenantID, &req, inlineContent, credentialID, targets.devices)
 	if !ok {
 		return
 	}
@@ -969,10 +1044,10 @@ func (s *Server) handlePostRunCommand(w http.ResponseWriter, r *http.Request) {
 		r.Context(),
 		s.runManager,
 		s.runExecutionQueue,
-		devices,
+		targets.devices,
 		tenantID,
 		principal.ID,
-		filter,
+		targets.filter,
 		string(inlineContent),
 		scriptmodule.ShellType(req.Shell),
 		req.Params,
@@ -995,9 +1070,9 @@ func (s *Server) handlePostRunCommand(w http.ResponseWriter, r *http.Request) {
 	// Audit every accepted dispatch (Issue #3698) — literal payload text, the full
 	// operator-signed target list, the signing credential id, and the caller identity.
 	s.emitOperatorPayloadDispatchAudit(r.Context(), tenantID, principal.ID, string(inlineContent),
-		credentialID, req.Targets, runID, business.AuditResultSuccess, "")
+		credentialID, req.Targets, runID, business.AuditResultSuccess, "", targets.auditDetails()...)
 
-	s.writeSuccessResponse(w, map[string]string{"run_id": runID})
+	s.writeSuccessResponse(w, runCommandResponse{RunID: runID, SkippedOffline: targets.skippedOffline})
 }
 
 // handleListRuns handles GET /api/v1/runs.
