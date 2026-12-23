@@ -1382,10 +1382,11 @@ func registerStewardMovedByPeer(t *testing.T, server *Server, store business.Ste
 	server.SetStewardStore(store)
 	server.controllerService.SetStewardStore(store)
 	id := registerActiveSteward(t, server.controllerService, dnaID, testRootTenantID)
-	seedSteward(t, store, &business.StewardRecord{ID: id, TenantID: "client-1", Status: business.StewardStatusActive})
+	// With no record yet, the tenant that is read is the one of the entry.
 	info, ok := server.controllerService.GetStewardInfo(id)
 	require.True(t, ok)
-	require.Equal(t, testRootTenantID, info.TenantID, "precondition: this node still holds the former tenant")
+	require.Equal(t, testRootTenantID, info.TenantID, "precondition: this node's entry holds the former tenant")
+	seedSteward(t, store, &business.StewardRecord{ID: id, TenantID: "client-1", Status: business.StewardStatusActive})
 	return id
 }
 
