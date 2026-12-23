@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 
+	"github.com/cfgis/cfgms/features/controller/service"
 	controlplaneTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/logging"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
@@ -73,6 +74,16 @@ func (s *Server) fleetRecords(ctx context.Context, callerTenant string) (map[str
 	return out, true
 }
 
+// fleetStewardInfo is GetStewardInfo with the steward's status as the fleet knows it
+// (service.FleetStatus).
+func (s *Server) fleetStewardInfo(r *http.Request, stewardID string) (*service.StewardInfo, bool) {
+	info, ok := s.controllerService.GetStewardInfo(stewardID)
+	if ok {
+		info.Status = service.FleetStatus(info.Status, s.durableStewardRecord(r.Context(), stewardID))
+	}
+	return info, ok
+}
+
 // durableStewardRecord fetches one steward from the durable store, or nil when
 // there is no store, no such record, or the lookup fails. Used as the
 // cluster-wide fallback when a steward is not attached to this node.
@@ -127,12 +138,8 @@ func (s *Server) writeStewardFromDurableRecord(w http.ResponseWriter, r *http.Re
 		KeyProtectionLevel: rec.KeyProtectionLevel,
 		KeyAlgorithm:       effectiveKeyAlgorithm(rec.KeyAlgorithm),
 		HealthReasons:      healthReasonsFromRecord(rec),
-		LauncherVersion:    rec.LauncherVersion,
-		LauncherSHA256:     rec.LauncherSHA256,
-
-		LauncherChangeState:   rec.LauncherChangeState,
-		LauncherChangeVersion: rec.LauncherChangeVersion,
 	}
+	setLauncherView(&info, business.LauncherReportOf(rec))
 	s.attachTamperCodesTo(r.Context(), &info)
 	s.writeSuccessResponse(w, info)
 }

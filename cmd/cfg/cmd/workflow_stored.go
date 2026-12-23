@@ -279,11 +279,32 @@ var workflowCodeSentences = map[string]string{
 	"WORKFLOW_NOT_SHAREABLE":            "a shared workflow must not call other workflows (a workflow, error_workflow or composite step, at any depth), so this version cannot be shared or run through a share",
 	"WORKFLOW_SHARE_UNAVAILABLE":        "the root tenant cannot share workflows: it is not a sharing ancestor, so nothing it shares would reach any tenant",
 	"WORKFLOW_VERSION_NOT_PUBLISHED":    "only a published version can be shared; publish it first with 'cfg workflow publish <name> <version>'",
-	"WORKFLOW_PUBLICATION_NOT_VERIFIED": "the version's publication no longer verifies in your tenant; publish it again with 'cfg workflow publish <name> <version>'",
+	"WORKFLOW_PUBLICATION_NOT_VERIFIED": "the version's publication no longer verifies, so it was not shared or started; publish it again with 'cfg workflow publish <name> <version>'",
 	"WORKFLOW_VERSION_NOT_FOUND":        "your tenant stores no such version of the workflow",
 	"START_REFUSED":                     "the controller refused to start the workflow; nothing ran",
+	"START_NOT_PERMITTED":               "you may not start this workflow in this tenant (it needs workflow:execute there); nothing ran",
+	"START_CHECK_UNAVAILABLE":           "the controller could not check whether the workflow may start; nothing ran; try again shortly",
+	"APPROVAL_PENDING":                  "a run under an automation grant may start only a version approved for automation, and this version awaits an approval; nothing ran",
+	"CONTENT_NOT_APPROVED":              "a run under an automation grant may start only a version approved for automation, and this version is not; nothing ran",
+	"WORKFLOW_CALLS_OTHER_WORKFLOWS":    "a run of a trigger or an automation grant may start only a version that calls no other workflow, and this version calls one; nothing ran",
+	"OUTSIDE_GRANT_REACH":               "the run that asked acts under an automation grant, and the run tenant is unavailable or outside that grant's reach; nothing ran",
+	"RUN_ORIGIN_ENDED":                  "the run that asked acts under a trigger or automation grant that was revoked, ended or set up again; nothing ran",
 	"FANOUT_UNAVAILABLE":                "a caller of the root tenant cannot fan out; run the workflow in one tenant at a time with 'cfg workflow execute --tenant'",
 	"INVALID_FANOUT_TARGETS":            "the fan-out needs between 1 and 200 target tenants: name them with --tenants, or use --all-clients in a tenant that has client tenants",
+}
+
+// workflowCodeSentence is the sentence of e's code. A grant refusal that names why (the
+// missing automation opt-in) is not one an approval resolves, so it reads as "not
+// approved" followed by the reason.
+func workflowCodeSentence(e workflowAPIError) (string, bool) {
+	sentence, ok := workflowCodeSentences[e.code]
+	if e.code != "APPROVAL_PENDING" && e.code != "CONTENT_NOT_APPROVED" {
+		return sentence, ok
+	}
+	if _, reason, named := strings.Cut(e.message, ": "); named && reason != "" {
+		return workflowCodeSentences["CONTENT_NOT_APPROVED"] + ": " + escapeControl(reason), true
+	}
+	return sentence, ok
 }
 
 // workflowFailure turns a refused request into the error cfg prints. action is the verb's
@@ -298,7 +319,7 @@ func workflowFailure(action string, e workflowAPIError, name string) error {
 	case len(e.fields) > 0:
 		return fmt.Errorf("%s: invalid workflow inputs: %s", action, workflowFieldText(e.fields))
 	}
-	if sentence, ok := workflowCodeSentences[e.code]; ok {
+	if sentence, ok := workflowCodeSentence(e); ok {
 		return fmt.Errorf("%s: %s (%s)", action, sentence, e.code)
 	}
 	detail := escapeControl(e.message)

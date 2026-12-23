@@ -1649,6 +1649,7 @@ func (p *Provider) SendCapabilities(ctx context.Context, caps *types.StewardCapa
 	cp := *caps
 	cp.CommandTypes = append([]int32(nil), caps.CommandTypes...)
 	cp.SigningPayloadVersions = append([]uint32(nil), caps.SigningPayloadVersions...)
+	cp.Features = append([]string(nil), caps.Features...)
 	p.declaredCapsMu.Lock()
 	p.declaredCaps = &cp
 	p.declaredCapsMu.Unlock()

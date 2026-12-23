@@ -1285,3 +1285,90 @@ func TestSigningCredentialFlag_RegisteredOnSigningCommands(t *testing.T) {
 	}
 	assert.Nil(t, credentialRequestSigningCertCmd.Flags().Lookup("credential-name"), "--credential-name was removed")
 }
+
+// runCommandWait runs `cfg steward run-command --wait` against a fake controller
+// whose run ends with the given status and job counts.
+func runCommandWait(t *testing.T, status string, jobCount, completed int) (stdout string, err error) {
+	t.Helper()
+	bundleFile := generateTestBundleWithRSA(t, t.TempDir())
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/fleet/resolve":
+			writeRunAPIResponse(w, []map[string]interface{}{{"id": "s1", "status": "online"}})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/runs/command":
+			writeRunAPIResponse(w, map[string]string{"run_id": "wait-run-id"})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/runs/wait-run-id":
+			writeRunAPIResponse(w, map[string]interface{}{
+				"run_id": "wait-run-id", "status": status, "job_count": jobCount,
+				"completed_jobs": completed, "failed_jobs": jobCount - completed,
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	saveStewardRunGlobals(t)
+	stewardURL = server.URL
+	stewardTLSInsecure = true
+	bundlePath = bundleFile
+	stewardRunShell = "bash"
+	stewardRunTarget = "os:linux"
+	stewardRunWait = true
+	stewardRunWaitTimeout = 30 * time.Second
+	runWaitPollInterval = time.Millisecond
+
+	stdout = captureStdout(t, func() {
+		err = runRunCommand(stewardRunCommandCmd, []string{"echo hi"})
+	})
+	return stdout, err
+}
+
+// TestStewardRunCommand_WaitFailedRunErrorsAfterStatus proves --wait exits
+// non-zero for a failed run, after printing its status.
+func TestStewardRunCommand_WaitFailedRunErrorsAfterStatus(t *testing.T) {
+	stdout, err := runCommandWait(t, "failed", 1, 0)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "ended failed: 0 of 1 jobs completed")
+	assert.Contains(t, stdout, "Status: failed")
+	assert.Contains(t, stdout, "Jobs: 1 total, 0 completed, 1 failed")
+}
+
+// TestStewardRunCommand_WaitCompletedRunExitsZero proves --wait succeeds when
+// every job completed.
+func TestStewardRunCommand_WaitCompletedRunExitsZero(t *testing.T) {
+	stdout, err := runCommandWait(t, "completed", 2, 2)
+
+	require.NoError(t, err)
+	assert.Contains(t, stdout, "Status: completed")
+}
+
+// TestStewardRunCommand_WaitCompletedRunWithUnfinishedJobErrors proves a
+// "completed" run with a job that did not complete still exits non-zero.
+func TestStewardRunCommand_WaitCompletedRunWithUnfinishedJobErrors(t *testing.T) {
+	stdout, err := runCommandWait(t, "completed", 2, 1)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "1 of 2 jobs completed")
+	assert.Contains(t, stdout, "Status: completed")
+}
+
+// TestStewardRunScript_WaitFailedRunErrors proves run-script --wait exits
+// non-zero for a failed run, after printing its status.
+func TestStewardRunScript_WaitFailedRunErrors(t *testing.T) {
+	ciReportOnFailure(t)
+	c := newRunWorkflowController(t)
+	c.runStatuses = []string{"running", "failed"}
+	useRunWorkflowController(t, c)
+	stewardRunWait = true
+	stewardRunWaitTimeout = 30 * time.Second
+	runWaitPollInterval = time.Millisecond
+
+	var err error
+	out := captureStdout(t, func() { err = runRunScript(stewardRunScriptCmd, nil) })
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "ended failed: 0 of 1 jobs completed")
+	assert.Contains(t, out, "Status: failed")
+}

@@ -68,6 +68,7 @@ steward. That path is covered on a real Linux host with real systemd by
 `linux-launcher-guard-live`; see [CI test tiers](../development/ci-test-tiers.md)):
 the upgraded steward places its first rolled-out launcher, and the token is replaced
 by the placeholder `legacy-token-removed` in the unit file and the launcher's argv.
+The test also has Windows and macOS parts; no CI job runs them yet.
 
 Out of scope here: sending an unsupported command type to the floor steward (no
 operator route does so without an operator-signed envelope, which the harness

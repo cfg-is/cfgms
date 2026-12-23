@@ -76,6 +76,8 @@ type queuedRef struct{ deviceID, executionID string }
 type synthesisProgress struct {
 	jobIDs []string
 	queued []queuedRef
+	// deduplicated is set once enqueueJob has ended a job as a duplicate.
+	deduplicated bool
 }
 
 // rollbackSynthesis undoes a partly queued run: it cancels every execution queued
@@ -105,8 +107,10 @@ func rollbackSynthesis(manager *Manager, executionQueue *scriptmodule.ExecutionQ
 // QueueStepExecution for a workflow script step) and records it in progress. An
 // execution the queue already holds (ErrDuplicateExecution) is not an error: it
 // is reported as duplicate and not recorded, so a rollback never cancels an entry
-// this synthesis did not queue. A library script step ends the job of a duplicate
-// (StartScriptStep); an inline command or steward action run leaves it as it is.
+// this synthesis did not queue. An inline command is a duplicate only when its
+// device, text, shell and parameters are the same (the queue's key). An inline
+// command run and a library script step end the job of a duplicate (enqueueJob);
+// a steward action run leaves it as it is.
 func (p *synthesisProgress) enqueue(deviceID, executionID string, queue func() error) (duplicate bool, err error) {
 	if err := queue(); err != nil {
 		if errors.Is(err, scriptmodule.ErrDuplicateExecution) {
@@ -116,6 +120,35 @@ func (p *synthesisProgress) enqueue(deviceID, executionID string, queue func() e
 	}
 	p.queued = append(p.queued, queuedRef{deviceID: deviceID, executionID: executionID})
 	return false, nil
+}
+
+// enqueueJob is enqueue for the execution of job jobID, ending the job of a
+// duplicate at once: it is cancelled with result code "deduplicated"
+// (Manager.markJobDeduplicated), and start then recomputes the run. A failure to
+// record that is returned, and its caller rolls the run back.
+func (p *synthesisProgress) enqueueJob(manager *Manager, deviceID, jobID, executionID string, queue func() error) error {
+	duplicate, err := p.enqueue(deviceID, executionID, queue)
+	if err != nil || !duplicate {
+		return err
+	}
+	p.deduplicated = true
+	if err := manager.markJobDeduplicated(jobID); err != nil {
+		return fmt.Errorf("already queued: %w", err)
+	}
+	return nil
+}
+
+// start moves the run to running once every device is queued. A de-duplicated
+// job is already terminal, so the run may be finished: it is recomputed, and a
+// run whose every job was de-duplicated ends cancelled here.
+func (p *synthesisProgress) start(manager *Manager, runID string) error {
+	if err := manager.store.UpdateRunStatus(runID, RunStatusRunning); err != nil {
+		return fmt.Errorf("update run status: %w", err)
+	}
+	if p.deduplicated {
+		return manager.refreshRun(runID)
+	}
+	return nil
 }
 
 // stampOperatorPrincipal records the operator who created the run on a queue
@@ -245,6 +278,9 @@ func SynthesizeCommandRunForDevices(
 			"workflow_run_id":       runID,
 			"job_id":                jobID,
 			"inline_script_content": inlineContent,
+			// The job records when the command is sent and is closed when the
+			// queue entry expires.
+			scriptmodule.MetaJobSendTracked: true,
 		}
 		stampOperatorPrincipal(metadata, createdBy)
 		if commandSignature != nil {
@@ -258,13 +294,13 @@ func SynthesizeCommandRunForDevices(
 			Metadata:    metadata,
 			Timeout:     timeout,
 		}
-		if _, err := progress.enqueue(device.ID, qe.ExecutionID, func() error { return executionQueue.QueueExecution(device.ID, qe) }); err != nil {
+		if err := progress.enqueueJob(manager, device.ID, jobID, qe.ExecutionID, func() error { return executionQueue.QueueExecution(device.ID, qe) }); err != nil {
 			return "", rollbackSynthesis(manager, executionQueue, runID, progress, fmt.Errorf("synthesize command run: enqueue for device %s: %w", device.ID, err))
 		}
 	}
 
-	if err := manager.store.UpdateRunStatus(runID, RunStatusRunning); err != nil {
-		return "", rollbackSynthesis(manager, executionQueue, runID, progress, fmt.Errorf("synthesize command run: update run status: %w", err))
+	if err := progress.start(manager, runID); err != nil {
+		return "", rollbackSynthesis(manager, executionQueue, runID, progress, fmt.Errorf("synthesize command run: %w", err))
 	}
 
 	return runID, nil

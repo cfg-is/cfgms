@@ -46,6 +46,10 @@ const (
 // ParamHash already exists in the queued state for the same device.
 var ErrDuplicateExecution = errors.New("duplicate execution: identical script+device+params already queued")
 
+// ErrQueueEntryNotFound is returned by Get when the store holds no entry with the
+// execution id.
+var ErrQueueEntryNotFound = errors.New("queue entry not found")
+
 // QueueEntry is the durable record stored by a QueueStore.
 type QueueEntry struct {
 	ExecutionID      string                 `json:"execution_id"`
@@ -61,7 +65,7 @@ type QueueEntry struct {
 	DispatchedAt     *time.Time             `json:"dispatched_at,omitempty"`
 	CompletedAt      *time.Time             `json:"completed_at,omitempty"`
 	State            QueueState             `json:"state"`
-	ParamHash        string                 `json:"param_hash"`                  // Dedup key: ComputeParamHash(scriptRef, deviceID, parameters)
+	ParamHash        string                 `json:"param_hash"`                  // Dedup key (QueuedExecution.dedupKey): ComputeParamHash, plus shell and text for an inline command, plus the pin for a pinned execution
 	ExecutionContext ExecutionContext       `json:"execution_context,omitempty"` // run-as context (system or logged_in_user)
 	Metadata         map[string]interface{} `json:"metadata,omitempty"`
 	// Kind is QueueKindStewardAction for a structured steward action; empty or
@@ -120,6 +124,10 @@ type QueueStore interface {
 	// Pass an empty deviceID to list active entries across all devices.
 	List(deviceID string) ([]*QueueEntry, error)
 
+	// Get returns the entry of executionID in any state, terminal ones included.
+	// Returns an error wrapping ErrQueueEntryNotFound when there is none.
+	Get(executionID string) (*QueueEntry, error)
+
 	// GetStats returns aggregate statistics about the queue.
 	GetStats() (QueueStoreStats, error)
 }
@@ -129,7 +137,9 @@ type QueueStore interface {
 //
 // For a steward action the kind and the action (verb, target, parameters) are
 // folded in as well, so two different verbs on one target do not dedupe. A
-// script entry's hash is unchanged by the kind and action arguments.
+// script entry's hash is unchanged by the kind and action arguments. It does
+// not cover an inline command's shell or text: QueuedExecution.dedupKey folds
+// those into the key of an inline command on top of this hash.
 func ComputeParamHash(scriptRef, deviceID string, parameters map[string]string, kind string, action *StewardActionSpec) string {
 	if parameters == nil {
 		parameters = map[string]string{} // a nil map must hash like an empty one
@@ -332,6 +342,18 @@ func (s *InMemoryQueueStore) List(deviceID string) ([]*QueueEntry, error) {
 	}
 
 	return result, nil
+}
+
+// Get returns the entry of executionID in any state.
+func (s *InMemoryQueueStore) Get(executionID string) (*QueueEntry, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	entry, exists := s.entries[executionID]
+	if !exists {
+		return nil, fmt.Errorf("execution %s: %w", executionID, ErrQueueEntryNotFound)
+	}
+	return s.cloneEntry(entry), nil
 }
 
 // GetStats returns aggregate statistics about the store.

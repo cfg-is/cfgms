@@ -20,6 +20,8 @@ import (
 	egsqlite "github.com/cfgis/cfgms/pkg/entitygraph/providers/sqlite"
 	egtypes "github.com/cfgis/cfgms/pkg/entitygraph/types"
 	"github.com/cfgis/cfgms/pkg/logging"
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
+	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
 // setupComplianceTestServer creates a test server with a real DataProvider backed
@@ -251,6 +253,32 @@ func TestHandleGetStewardCompliance(t *testing.T) {
 		require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
 		assert.NotEmpty(t, resp.LastChecked)
 	})
+}
+
+// A steward this node loaded as lost and that connected to a peer node since is active in
+// its durable record: both compliance routes show it active, not lost.
+func TestHandleGetStewardCompliance_LostEntryOnAPeerNodeIsNotLost(t *testing.T) {
+	server, _ := setupComplianceTestServer(t)
+	store := pkgtesting.SetupTestStorage(t).GetStewardStore()
+	server.stewardStore = store
+	apiKey := NewTestKey(t, server, []string{"steward:read-compliance"})
+	require.NoError(t, server.controllerService.RegisterSteward("peer-steward", "test-tenant", "addr", "lost"))
+	require.NoError(t, store.RegisterSteward(context.Background(), &business.StewardRecord{
+		ID: "peer-steward", TenantID: "test-tenant", Status: business.StewardStatusActive, RegisteredAt: time.Now().UTC(),
+	}))
+
+	for _, path := range []string{"/compliance", "/compliance/report"} {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/stewards/peer-steward"+path, nil)
+		req.Header.Set("X-API-Key", apiKey)
+		rec := httptest.NewRecorder()
+		server.router.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var resp struct {
+			ConnectionStatus string `json:"connection_status"`
+		}
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
+		assert.Equal(t, "active", resp.ConnectionStatus, path)
+	}
 }
 
 func TestHandleGetStewardCompliance_TenantIsolation(t *testing.T) {

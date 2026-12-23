@@ -252,7 +252,7 @@ Per ADR-003, the providers and interfaces above are **not all implemented today*
 
 `StewardStore` is the durable fleet registry. The controller persists per-steward data (ID, hostname, platform, arch, version, IP address, status, `registered_at`, `last_seen`, `last_heartbeat_at`) so the fleet view survives controller restarts without waiting for all stewards to re-register.
 
-**Status values**: `registered` → `active` → `lost` / `deregistered`. Records are never deleted; `lost` and `deregistered` stewards are retained for audit history.
+**Status values**: `registered` → `active` → `lost` / `deregistered`. Records are never deleted; `lost` and `deregistered` stewards are retained for audit history. `UpdateHeartbeat` moves a `lost` record to `active` in the same write and keeps every other status.
 
 **Capability record**: `StewardRecord.Capabilities` (`StewardCapabilityRecord`: `State` of `pending`, `declared` or `floor`, `ConnectionID`, `ConnectedAt`, `CommandTypes`, `SigningPayloadVersions`, `UpdatedAt`) is shared durable state, so any controller node reads the same record. `ResetCapabilities(stewardID, connectionID)` starts a connection's record as `pending`. `DeclareCapabilities(stewardID, connectionID, record)` is a compare-and-set on the stored connection ID: it applies only while that ID equals the argument and otherwise returns `applied=false` and leaves the record unchanged, so a late write from an old stream cannot overwrite a newer connection. Records written before the field existed read back with `Capabilities == nil`. The store holds the record only; it defines no capability semantics.
 

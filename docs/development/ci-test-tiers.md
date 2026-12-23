@@ -416,7 +416,7 @@ each job fetches the floor tag and builds that launcher as the runner user (Linu
 `scripts/compat/build-tag-steward.sh`, Windows from a `git archive` of the tag), passing it to the test run as
 `CFGMS_FLOOR_LAUNCHER`. The `windows-steward` leg builds the floor launcher the same way before its test step. Without
 `CFGMS_FLOOR_LAUNCHER` the tests build it from a local floor tag.
-The Linux job then runs `TestLiveFloorStewardFirstLauncherRollout` (`features/controller/api`, a Linux-only test file) as
+The Linux job then runs `TestLiveFloorStewardFirstLauncherRollout` (`features/controller/api`) as
 root with `CFGMS_LIVE_STEWARD_INSTALL=1`, restricted to `^TestLiveFloorStewardFirstLauncherRollout$` with
 `-test.timeout 30m`. The runner user extracts the floor tag's tree with `git archive` into `$RUNNER_TEMP/floor-src`
 (passed as `CFGMS_FLOOR_SRC`), and the warm step builds the floor release from it as root. The test builds the floor
@@ -430,7 +430,13 @@ the token is gone from the unit file and from the argv of the service's main pro
 bytes), replaced by the placeholder `legacy-token-removed`, and that the steward the launcher started is given no
 `--regtoken`. It registers the token with `::add-mask::` and prints `***` for it in its diagnostics. With
 `CFGMS_LIVE_STEWARD_INSTALL=1` and no `CFGMS_FLOOR_SRC` it fails. Its cleanup uninstalls with the current steward's
-`uninstall --purge` and removes what the floor install left at the production paths.
+`uninstall --purge` and removes what the floor install left at the production paths. A run that passed prints a last line that
+starts with `CFGMS-LIVE-FLOOR-ROLLOUT-PASSED`; a step must require that line, because a `-test.run` pattern that matches no
+test exits 0.
+The same test has Windows and macOS parts, and neither the Windows nor the macOS job has a step that runs it. Such a step needs
+the floor tag's tree in `CFGMS_FLOOR_SRC` and root or an elevated token, like the Linux one. On Windows the test builds the
+floor release with the `go build` recipe of the tag's own release script. On macOS it does not check the token in the running
+launcher's arguments: launchd keeps the arguments a job was loaded with until it next loads the plist, normally at the next boot.
 `build-gate-pr-stub` judges each job with its own
 `scripts/macos-gate-rule.sh` call (Linux and Windows with `$CODE_CHANGES` and the labels `Linux` and `Windows`, macOS with
 `$MACOS_CHANGES`), never in the unit-leg loop.

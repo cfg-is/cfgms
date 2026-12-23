@@ -1039,8 +1039,8 @@ func (req ExecuteWorkflowRequest) suppliedValues() map[string]interface{} {
 // the tenant the request resolves (runScopeForRequest) with the caller's permissions,
 // runs the version the request resolves (resolveWorkflow: a holder's latest version, or
 // the version an ancestor shares), and records who started it. A run with no acting
-// principal is refused, and so is a shared version whose Publication no longer verifies
-// in its owner tenant.
+// principal is refused, and so is a version that carries a Publication which no longer
+// verifies in its owner tenant (a shared version's always carries one).
 func (h *WorkflowHandler) handleExecuteWorkflow(w http.ResponseWriter, r *http.Request) {
 	if h.engine == nil || h.configStore == nil {
 		h.sendError(w, http.StatusServiceUnavailable, "workflow engine not available")

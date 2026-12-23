@@ -127,6 +127,8 @@ func newStepScopeChain(t *testing.T) *stepScopeChain {
 
 	relayCP := &recordingControlPlane{}
 	handler := NewRelayHandler(relayCP, c.runs, srv.GetRouter(), nil, logging.NewNoopLogger())
+	state := newRelayStewardState(t, c.device)
+	handler.SetLockdownChecker(state.lockdown)
 	handler.SetRunPermissionFilter(srv)
 	handler.SetRunOriginChecker(srv)
 	rec := postAccount(t, srv, testAdminPrincipal(), AccountRequest{
@@ -134,7 +136,7 @@ func newStepScopeChain(t *testing.T) *stepScopeChain {
 	})
 	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
 	c.origin = business.RunOrigin{Kind: business.RunOriginPerson, ID: testAccountID(t, srv, "chain-runner")}
-	c.relay = &relayScopeEnv{srv: srv, cp: relayCP, runs: c.runs, handler: handler}
+	c.relay = &relayScopeEnv{srv: srv, cp: relayCP, runs: c.runs, handler: handler, state: state}
 
 	return c
 }

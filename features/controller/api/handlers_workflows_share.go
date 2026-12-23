@@ -50,11 +50,20 @@ const (
 	// content that was shared.
 	errCodeSharedVersionNotVerified = "SHARED_VERSION_NOT_VERIFIED"
 
+	// errCodePublicationNotVerified refuses to share a version, or to start a run of a
+	// version of the caller's own chain, whose Publication no longer verifies now.
+	errCodePublicationNotVerified = "WORKFLOW_PUBLICATION_NOT_VERIFIED"
+
 	// errCodeWorkflowNotShareable refuses to share, or to run through a share, a version
 	// that calls other workflows: the called workflow would resolve at the owner's latest
 	// version, not at a pinned one.
 	errCodeWorkflowNotShareable = "WORKFLOW_NOT_SHAREABLE"
 	msgWorkflowNotShareable     = "a shared workflow must not call other workflows"
+
+	// errCodeCallsOtherWorkflows refuses a start that runs only the one version it names
+	// (under an automation grant) of a version that calls other workflows.
+	errCodeCallsOtherWorkflows = "WORKFLOW_CALLS_OTHER_WORKFLOWS"
+	msgCallsOtherWorkflows     = "this workflow version calls other workflows; a trigger or an automation grant runs only a version that calls none"
 
 	// sharedRunNotVerifiedDetail is the one detail a denied run records, under the run
 	// tenant, for every way the owner's version failed to verify.
@@ -368,7 +377,7 @@ func (h *WorkflowHandler) publishedVersionToShare(ctx context.Context, w http.Re
 			"error", logging.SanitizeLogValue(err.Error()))
 		h.sendJSON(w, http.StatusConflict, map[string]interface{}{
 			"error": "the version's publication no longer verifies; publish it again",
-			"code":  "WORKFLOW_PUBLICATION_NOT_VERIFIED",
+			"code":  errCodePublicationNotVerified,
 		})
 		return nil, false
 	}

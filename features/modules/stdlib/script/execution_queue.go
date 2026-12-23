@@ -102,6 +102,20 @@ type QueuedExecution struct {
 // operator-origin marker on the command it sends (Issue #5665).
 const MetaOperatorPrincipal = "operator_principal"
 
+// MetaJobSendTracked is the QueuedExecution.Metadata key that selects the
+// executions whose run job records when the command was last handed to its
+// steward, and is closed by the controller when the queue entry expires
+// (run.Manager.ExpireScriptJobs). Inline command runs and library script steps
+// set it to true. It is never
+// forwarded to the steward and is not part of the de-duplication key.
+const MetaJobSendTracked = "job_send_tracked"
+
+// JobSendTracked reports whether metadata sets MetaJobSendTracked to true.
+func JobSendTracked(metadata map[string]interface{}) bool {
+	tracked, ok := metadata[MetaJobSendTracked].(bool)
+	return ok && tracked
+}
+
 // NewExecutionQueue creates a new ExecutionQueue backed by the provided QueueStore.
 //
 // If store is nil, an InMemoryQueueStore is used (suitable for testing and dev).
@@ -141,10 +155,12 @@ func NewExecutionQueue(
 
 // QueueExecution queues a script execution for a device.
 // Dedup: same ScriptRef + deviceID + parameters (+ kind and action) → returns
-// ErrDuplicateExecution so callers can handle cleanup (e.g. cancelling orphaned
-// monitor entries). A pinned execution's key also covers the pin's owner tenant,
-// version and approval hash, so runs pinned to different versions or content are
-// separate executions.
+// ErrDuplicateExecution and queues nothing. An inline command's key also covers
+// its shell and text, so only an identical command is a duplicate; a pinned
+// execution's key also covers the pin's owner tenant, version and approval hash
+// (dedupKey). The caller ends the duplicate's job: an inline command run and a
+// library script step record it cancelled with result code "deduplicated"; a
+// steward action run leaves it as it is.
 //
 // A library script (one naming a ScriptRef or ScriptID) is refused with
 // ErrLibraryScriptNeedsStep unless it is the retry copy of an entry the queue
@@ -267,6 +283,20 @@ func (q *ExecutionQueue) ActiveEntryState(deviceID, executionID string) (QueueSt
 	}
 	return "", nil
 }
+
+// LookupEntry returns the stored entry of executionID in any state, or an error
+// wrapping ErrQueueEntryNotFound when the queue holds none.
+func (q *ExecutionQueue) LookupEntry(executionID string) (*QueueEntry, error) {
+	entry, err := q.store.Get(executionID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to look up execution %s: %w", executionID, err)
+	}
+	return entry, nil
+}
+
+// MaxAge is how long a queued execution waits before it expires, unless it
+// carries its own expiry.
+func (q *ExecutionQueue) MaxAge() time.Duration { return q.maxAge }
 
 // GetQueueDepth returns the number of active (queued + dispatched) executions for a device.
 func (q *ExecutionQueue) GetQueueDepth(deviceID string) int {

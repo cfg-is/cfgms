@@ -4,6 +4,7 @@ package commands
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	controlplaneTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
@@ -19,6 +20,14 @@ const (
 	// own grace period, so a silent steward's first command is not held for the
 	// whole grace.
 	DefaultCapabilityResolveWait = 3 * time.Second
+
+	// DefaultCapabilitySettleWait is how long after a connection starts
+	// SupportsFeature waits for that connection to settle. It is a little past
+	// the control channel's grace period (DefaultCapabilityGrace in
+	// pkg/controlplane/providers/grpc, 5 s), after which a connection that
+	// declared nothing is settled at the floor profile, so a decision is made
+	// from a settled state and never from a connection still pending.
+	DefaultCapabilitySettleWait = 7 * time.Second
 
 	// defaultCapabilityPollInterval is how often a node that does not hold the
 	// connection re-reads the durable record while the connection is pending.
@@ -51,9 +60,10 @@ type CapabilityResolver struct {
 	store  StewardRecordReader
 	logger logging.Logger
 
-	wait time.Duration
-	poll time.Duration
-	now  func() time.Time
+	wait   time.Duration
+	settle time.Duration
+	poll   time.Duration
+	now    func() time.Time
 }
 
 // CapabilityResolverOption configures a CapabilityResolver.
@@ -65,6 +75,17 @@ func WithCapabilityResolveWait(d time.Duration) CapabilityResolverOption {
 	return func(r *CapabilityResolver) {
 		if d > 0 {
 			r.wait = d
+		}
+	}
+}
+
+// WithCapabilitySettleWait sets how long after a connection starts
+// SupportsFeature waits for it to settle. A value that is not positive keeps the
+// default.
+func WithCapabilitySettleWait(d time.Duration) CapabilityResolverOption {
+	return func(r *CapabilityResolver) {
+		if d > 0 {
+			r.settle = d
 		}
 	}
 }
@@ -98,6 +119,7 @@ func NewCapabilityResolver(conns ConnectionLookup, store StewardRecordReader, lo
 		store:  store,
 		logger: logger,
 		wait:   DefaultCapabilityResolveWait,
+		settle: DefaultCapabilitySettleWait,
 		poll:   defaultCapabilityPollInterval,
 		now:    time.Now,
 	}
@@ -170,6 +192,53 @@ func (r *CapabilityResolver) SupportsCommandType(ctx context.Context, stewardID 
 	return controlplaneTypes.CapabilityProfile{CommandTypes: res.CommandTypes}.SupportsCommandType(n)
 }
 
+// ErrNoStewardConnection reports that this node holds no connection for the
+// steward, so what it supports now cannot be read.
+var ErrNoStewardConnection = errors.New("no connection for the steward on this node")
+
+// ErrCapabilitiesPending reports that the steward's connection had neither
+// declared its capabilities nor been settled at the floor profile when the settle
+// wait ended, so what it supports is not known yet.
+var ErrCapabilitiesPending = errors.New("steward capabilities are not settled yet")
+
+// SupportsFeature reports whether the steward's connection on this node declares
+// the named feature. It decides only from a settled connection: one that declared,
+// or one whose grace period ended and settled it at the floor profile (no
+// features). A connection still pending is waited on until its start plus the
+// settle wait, which ends a little after the grace period; one still pending then
+// returns ErrCapabilitiesPending, and an ended ctx returns its error. It answers
+// only for a connection this node holds, the only one a command can be sent on:
+// the durable record of an earlier connection says nothing about the build that
+// connects next. An error means it could not be read, never that the feature is
+// absent.
+func (r *CapabilityResolver) SupportsFeature(ctx context.Context, stewardID, feature string) (bool, error) {
+	if r == nil || r.conns == nil {
+		return false, ErrNoStewardConnection
+	}
+	conn, ok := r.conns.Get(stewardID)
+	if !ok || conn == nil {
+		return false, ErrNoStewardConnection
+	}
+	snap, err := r.settledSnapshot(ctx, conn)
+	if err != nil {
+		return false, err
+	}
+	return controlplaneTypes.CapabilityProfile{Features: snap.Features}.SupportsFeature(feature), nil
+}
+
+// settledSnapshot returns the connection's capability state once it has left
+// pending, waiting at most until the connection's start plus the settle wait.
+func (r *CapabilityResolver) settledSnapshot(ctx context.Context, conn *registry.StewardConnection) (registry.CapabilitySnapshot, error) {
+	snap := r.awaitSettled(ctx, conn, r.settle)
+	if snap.State != registry.CapabilityPending {
+		return snap, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return snap, err
+	}
+	return snap, ErrCapabilitiesPending
+}
+
 // ConnectionID returns the ID of the connection this node holds for the steward,
 // or "" when it holds none. It reads no capability state and never waits.
 func (r *CapabilityResolver) ConnectionID(stewardID string) string {
@@ -195,19 +264,7 @@ func (r *CapabilityResolver) Connection(stewardID string) (connectionID string, 
 // the authority; the durable record is never read, so a record left by an earlier
 // connection cannot be taken for this one.
 func (r *CapabilityResolver) fromConnection(ctx context.Context, conn *registry.StewardConnection) Resolution {
-	snap := conn.CapabilitySnapshot()
-	if snap.State == registry.CapabilityPending {
-		if remaining := r.remaining(conn.ConnectedAt); remaining > 0 {
-			timer := time.NewTimer(remaining)
-			select {
-			case <-conn.CapabilitiesSettled():
-			case <-timer.C:
-			case <-ctx.Done():
-			}
-			timer.Stop()
-			snap = conn.CapabilitySnapshot()
-		}
-	}
+	snap := r.awaitSettled(ctx, conn, r.wait)
 	res := Resolution{ConnectionID: conn.ConnectionID, Undeclared: snap.State != registry.CapabilityDeclared}
 	if snap.State == registry.CapabilityDeclared {
 		res.Version = versionFor(snap.SigningPayloadVersions)
@@ -217,6 +274,28 @@ func (r *CapabilityResolver) fromConnection(ctx context.Context, conn *registry.
 	res.Version = controlplaneTypes.SigningPayloadV1 // floor, or still pending past the bound
 	res.CommandTypes = controlplaneTypes.FloorProfile().CommandTypes
 	return res
+}
+
+// awaitSettled returns the connection's capability state. While it is pending it
+// waits for it to settle, until the connection's start plus wait or until ctx
+// ends, whichever comes first; the state returned may still be pending.
+func (r *CapabilityResolver) awaitSettled(ctx context.Context, conn *registry.StewardConnection, wait time.Duration) registry.CapabilitySnapshot {
+	snap := conn.CapabilitySnapshot()
+	if snap.State != registry.CapabilityPending {
+		return snap
+	}
+	remaining := r.remaining(wait, conn.ConnectedAt)
+	if remaining <= 0 {
+		return snap
+	}
+	timer := time.NewTimer(remaining)
+	defer timer.Stop()
+	select {
+	case <-conn.CapabilitiesSettled():
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+	return conn.CapabilitySnapshot()
 }
 
 // fromRecord resolves from the durable record, for a steward whose connection
@@ -247,7 +326,7 @@ func (r *CapabilityResolver) fromRecord(ctx context.Context, stewardID string) R
 			if started.IsZero() {
 				started = firstRead
 			}
-			if !r.pause(ctx, r.remaining(started)) {
+			if !r.pause(ctx, r.remaining(r.wait, started)) {
 				return floor
 			}
 		default: // floor
@@ -294,14 +373,14 @@ func (r *CapabilityResolver) pause(ctx context.Context, remaining time.Duration)
 	}
 }
 
-// remaining is how much of the resolve wait is left for a connection that started
-// at connectedAt. An unknown start counts as now.
-func (r *CapabilityResolver) remaining(connectedAt time.Time) time.Duration {
+// remaining is how much of wait (the resolve or the settle wait) is left for a
+// connection that started at connectedAt. An unknown start counts as now.
+func (r *CapabilityResolver) remaining(wait time.Duration, connectedAt time.Time) time.Duration {
 	now := r.now()
 	if connectedAt.IsZero() {
 		connectedAt = now
 	}
-	return r.wait - now.Sub(connectedAt)
+	return wait - now.Sub(connectedAt)
 }
 
 // versionFor picks the version for a declared set: v2 when it lists v2, else v1
