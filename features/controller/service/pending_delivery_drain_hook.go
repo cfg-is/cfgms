@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/cfgis/cfgms/features/controller/commands"
+	"github.com/cfgis/cfgms/features/tenant"
 	controlplaneTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/logging"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
@@ -24,15 +25,16 @@ var errNoPushDeliveryGate = errors.New("no push delivery gate configured")
 // OnConnect's stewardID argument is the mTLS-authenticated CN of the
 // connecting steward, supplied by the transport layer on every successful
 // ControlChannel registration — never a value a client can otherwise choose.
-// This hook resolves that steward's CURRENT tenant from stewardStore itself
-// and passes both to CommandStore.ListPendingDeliveries, which further scopes
-// by the steward's tenant chain. A steward reconnecting can therefore never
-// trigger delivery of, or receive, another steward's pending rows: the ID it
-// is scoped by is the one the mTLS handshake proved it is, not one it
+// This hook resolves that steward's CURRENT tenant from stewardStore itself and
+// the tenant's ancestors from the tenant hierarchy, and passes that chain to
+// CommandStore.ListPendingDeliveries with the ID. A steward reconnecting can
+// therefore never trigger delivery of, or receive, another steward's pending rows:
+// the ID it is scoped by is the one the mTLS handshake proved it is, not one it
 // supplies in a request.
 type PendingDeliveryDrainHook struct {
 	commandStore business.CommandStore
 	stewardStore business.StewardStore
+	tenants      tenant.TenantPathGetter
 	logger       logging.Logger
 
 	floorSent *FloorSentTracker
@@ -59,15 +61,18 @@ type SigningResolutionSource interface {
 	Resolve(ctx context.Context, stewardID string) commands.Resolution
 }
 
-// NewPendingDeliveryDrainHook constructs the hook. publisher may be nil at
+// NewPendingDeliveryDrainHook constructs the hook. tenants is the tenant hierarchy
+// the ancestors of a steward's tenant are read from; without it OnConnect fails and
+// every row stays pending. publisher may be nil at
 // construction time — commands.Publisher is constructed later in the same
 // init-cycle break service.NewSigningRotationService's SetPublisher
 // documents — and must be supplied via SetPublisher before this hook does
 // anything; until then OnConnect is a no-op.
-func NewPendingDeliveryDrainHook(commandStore business.CommandStore, stewardStore business.StewardStore, publisher *commands.Publisher, logger logging.Logger) *PendingDeliveryDrainHook {
+func NewPendingDeliveryDrainHook(commandStore business.CommandStore, stewardStore business.StewardStore, tenants tenant.TenantPathGetter, publisher *commands.Publisher, logger logging.Logger) *PendingDeliveryDrainHook {
 	return &PendingDeliveryDrainHook{
 		commandStore: commandStore,
 		stewardStore: stewardStore,
+		tenants:      tenants,
 		publisher:    publisher,
 		logger:       logger,
 		floorSent:    NewFloorSentTracker(),
@@ -144,13 +149,9 @@ func (h *PendingDeliveryDrainHook) OnConnect(ctx context.Context, stewardID stri
 		return nil
 	}
 
-	pending, err := h.commandStore.ListPendingDeliveries(ctx, stewardID, record.TenantID)
+	pending, err := h.listPending(ctx, stewardID, record.TenantID)
 	if err != nil {
-		if h.logger != nil {
-			h.logger.Warn("pending-delivery drain: failed to list pending deliveries",
-				"steward_id", logging.SanitizeLogValue(stewardID),
-				"error", logging.SanitizeLogValue(err.Error()))
-		}
+		h.warnNotListed(stewardID, err)
 		return err
 	}
 
@@ -159,6 +160,25 @@ func (h *PendingDeliveryDrainHook) OnConnect(ctx context.Context, stewardID stri
 		h.drainRow(ctx, publisher, resolver, stewardID, record.TenantID, rec)
 	}
 	return nil
+}
+
+// listPending returns the steward's pending rows labelled with its current tenant,
+// stewardTenant, or one of that tenant's ancestors. When the hierarchy cannot be read
+// nothing is listed: the own tenant alone would hide the rows an ancestor owes.
+func (h *PendingDeliveryDrainHook) listPending(ctx context.Context, stewardID, stewardTenant string) ([]*business.CommandRecord, error) {
+	chain, err := tenant.AncestorChain(ctx, h.tenants, stewardTenant)
+	if err != nil {
+		return nil, err
+	}
+	return h.commandStore.ListPendingDeliveries(ctx, stewardID, chain)
+}
+
+func (h *PendingDeliveryDrainHook) warnNotListed(stewardID string, err error) {
+	if h.logger != nil {
+		h.logger.Warn("pending-delivery drain: failed to list pending deliveries",
+			"steward_id", logging.SanitizeLogValue(stewardID),
+			"error", logging.SanitizeLogValue(err.Error()))
+	}
 }
 
 // drainRow sends one pending row to the steward, whose current tenant is
@@ -184,10 +204,14 @@ func PushDeliveryID(rec *business.CommandRecord) string {
 // stewardTenant. Only a config push row is asked about. A refused row is ended
 // terminally with the gate's detail code; a row the gate could not decide, or for
 // which no gate is wired, stays pending for the next drain.
+//
+// Only a config push targets the stewards below its label. Any other row is meant for
+// a steward of the labelled tenant itself, so one that carries an ancestor's label was
+// written before the steward was in its current tenant: it is not sent and stays pending.
 func (h *PendingDeliveryDrainHook) admitPush(ctx context.Context, stewardID, stewardTenant string, rec *business.CommandRecord) bool {
 	pushID := PushDeliveryID(rec)
 	if pushID == "" {
-		return true
+		return rec.TenantID == stewardTenant
 	}
 	detail, err := "", errNoPushDeliveryGate
 	if gate := h.currentPushGate(); gate != nil {

@@ -1766,6 +1766,15 @@ on-connect hook, calls `CommandStore.ListPendingDeliveries` keyed by the
 mTLS-authenticated connecting steward's own identity (never a caller-supplied
 ID) and republishes each pending row through the normal publish path.
 
+The hook lists only the rows labelled with the steward's current tenant or one of
+its ancestors. The ancestors come from the tenant hierarchy
+(`TenantStore.GetTenantPath`), so a push an MSP labelled with its own tenant reaches
+the steward of a client tenant. When the hierarchy cannot be read, nothing is listed
+or sent and every row stays `pending` for the next connect. Only a config push
+targets the stewards below its label. Any other row that carries an ancestor's label
+was written before the steward was in its current tenant; it is not sent and stays
+`pending`.
+
 A pending config push row (a `sync_config` command whose payload carries a
 `push_id`) is sent only after the API server decides that its push may still reach
 the steward's current tenant (`PushDeliveryGate`, implemented by

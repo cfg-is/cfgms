@@ -5365,7 +5365,7 @@ func newConnectHooks(in *controlPlaneInputs, connRegistry registry.Registry, ste
 	// immediately rather than waiting for the next dispatch attempt. publisher
 	// is nil here (commands.Publisher does not exist yet — same init-cycle
 	// break as signingRotationSvc) and wired in via SetPublisher once it does.
-	drainHook := service.NewPendingDeliveryDrainHook(in.storageManager.GetCommandStore(), stewardStore, nil, logger)
+	drainHook := service.NewPendingDeliveryDrainHook(in.storageManager.GetCommandStore(), stewardStore, in.storageManager.GetTenantStore(), nil, logger)
 	hooks := &connectHooks{routingStore: routingStore, routingHook: routingHook, drainHook: drainHook}
 	if in.certManager == nil {
 		hooks.slotted = []service.SlottedConnectHook{
