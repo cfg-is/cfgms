@@ -58,6 +58,14 @@ func NewTestSecretBackend(t *testing.T) TestSecretBackend {
 	}
 }
 
+// WithoutKeyFile returns the same backend for a node that lost the key file: it
+// finds the stored secrets and cannot decrypt them.
+func (b TestSecretBackend) WithoutKeyFile(t *testing.T) TestSecretBackend {
+	t.Helper()
+	b.keyFile = newTestKeyFile(t)
+	return b
+}
+
 // Store returns a new secret store instance over the backend.
 func (b TestSecretBackend) Store(t *testing.T) secretsif.SecretStore {
 	t.Helper()

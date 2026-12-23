@@ -201,6 +201,7 @@ func TestCapabilitiesDeclaredBeforeOnConnectCommands(t *testing.T) {
 		assert.Equal(t, types.CapabilityDeclared, profile.State, "the hook builds its commands against the declared profile")
 		assert.True(t, profile.SupportsSigningPayloadVersion(types.SigningPayloadV2))
 		assert.Equal(t, grpcCP.LocalCapabilities(stewardID).CommandTypes, profile.CommandTypes)
+		assert.True(t, profile.SupportsFeature(types.FeatureLockedLibraryRun), "the owning node's profile carries the declared features")
 	case <-time.After(10 * time.Second):
 		t.Fatal("on-connect hook never saw the connection's capabilities")
 	}
@@ -208,6 +209,7 @@ func TestCapabilitiesDeclaredBeforeOnConnectCommands(t *testing.T) {
 	rec := f.requireRecordState(t, business.StewardCapabilityDeclared)
 	assert.Equal(t, conn.ConnectionID, rec.ConnectionID, "the record is this connection's, not the stored floor one")
 	assert.Contains(t, rec.SigningPayloadVersions, types.SigningPayloadV2)
+	assert.Equal(t, []string{types.FeatureLockedLibraryRun}, rec.Features, "the durable record stores the declared features")
 }
 
 func TestCapabilitiesSettledSignalRaceOutcomes(t *testing.T) {
@@ -326,6 +328,7 @@ func TestCapabilitiesNonOwningNodeWaitsOnPendingThenSeesDeclared(t *testing.T) {
 		require.NoError(t, r.err)
 		assert.Equal(t, types.CapabilityDeclared, r.profile.State)
 		assert.Equal(t, local.CommandTypes, r.profile.CommandTypes)
+		assert.True(t, r.profile.SupportsFeature(types.FeatureLockedLibraryRun), "a non-owning node reads the features from the durable record")
 	case <-time.After(10 * time.Second):
 		t.Fatal("non-owning node never saw the declaration")
 	}

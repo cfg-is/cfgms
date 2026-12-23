@@ -378,41 +378,17 @@ queue that every controller node of a cluster dispatches from: pending script
 runs, inline commands and steward actions, one entry per device. The store
 selects and transitions entries on their columns (`execution_id`, `device_id`,
 `param_hash`, `state`, `queued_at`, `expires_at`, `dispatched_at`,
-`completed_at`) and keeps `payload` as opaque bytes.
+`completed_at`) and must not interpret `payload`, which one adapter,
+`run.NewSharedQueueStore`, encodes and decodes (see
+[Execution Queue Stored Formats](controller-operating-model.md#execution-queue-stored-formats)).
 
-**What the store holds.** The controller writes every entry through one adapter,
-`run.NewSharedQueueStore` (`features/controller/run`), which encrypts the payload
-with a key held in the secrets provider and replaces the de-duplication value by
-a keyed hash before the store sees either (see
-[Execution Queue Entries at Rest](controller-operating-model.md#execution-queue-entries-at-rest)).
-A store implementation therefore never holds a parameter value in any column or
-index, and must not decode the payload. An entry that cannot be encrypted is not
-handed to the store.
-
-**Implementations**:
-- `pkg/storage/providers/database`: tables `cfgms_execution_queue_v2` (written)
-  and `cfgms_execution_queue` (entries a previous version wrote). Both carry the
-  same columns; `payload` is `BYTEA` in the first and `JSONB` in the second. A
-  queued entry is unique per device and `param_hash` (an exclusion constraint on
-  `cfgms_execution_queue_v2`, a partial unique index on `cfgms_execution_queue`);
-  each insert into `cfgms_execution_queue_v2` takes a transaction-scoped advisory
-  lock on the device and value, so concurrent duplicates are refused rather than
-  deadlocked. Every method covers both tables; a statement that changes one entry
-  runs on `cfgms_execution_queue` first and then on `cfgms_execution_queue_v2`,
-  and reads use one statement over both, so an entry being moved between them is
-  never missed.
-
-**Upgrade from the previous format.** The store also implements
-`business.ExecutionQueueOlderFormatStore`: `ListOlderFormat` pages through the
-entries of `cfgms_execution_queue` that are not dispatched, and
-`ReplaceOlderFormat` deletes one of them and inserts its encrypted form into
-`cfgms_execution_queue_v2` in one transaction, keeping its state and times. The
-adapter runs this on every queue maintenance cycle, so entries a previous
-version wrote, finished ones included, are encrypted and moved; a dispatched
-entry follows once it is acknowledged or re-queued. Previous-version nodes, which
-may still run during a rolling upgrade, use only `cfgms_execution_queue` and its
-original index, both unchanged. The new table is an expansion under
-[Schema evolution (N / N-1)](#schema-evolution-n--n-1).
+**Implementation**: `pkg/storage/providers/database`, table
+`cfgms_execution_queue`. A queued entry is unique per device and `param_hash`
+(a partial unique index). One execution has a different `param_hash` in each
+stored format, so `Enqueue` also compares `AlternateParamHash`, the value of the
+other format, which it never stores. Inserts for one device run one at a time under
+a transaction-scoped advisory lock, so when two nodes that write different formats
+enqueue the same execution, one of them is refused.
 
 ## Cluster Mode Provider Compatibility
 
@@ -459,6 +435,11 @@ matching numbers in the single-row table `cfgms_schema_version`:
 | `MinToleratedSchemaVersion` | build constant | The oldest recorded schema version this build still starts against. |
 | `version` | `cfgms_schema_version` | The highest `SchemaVersion` any node has applied. It only rises. |
 | `min_node_version` | `cfgms_schema_version` | The floor: the lowest node `SchemaVersion` that may still use the database. Only a contract step raises it. |
+
+`SchemaVersion` also rises, without a table change, when a build becomes able to read
+a new stored format, so that a later build can tell when every node reads it. Version
+2 marks the builds that read sealed execution queue entries and encrypted command texts
+in the script run store (Issue #7273).
 
 Each node also reports its own `SchemaVersion` and `MinToleratedSchemaVersion` in the
 shared node registry (`cfgms_node_registry.schema_required` and

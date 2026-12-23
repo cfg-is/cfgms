@@ -777,3 +777,24 @@ func TestAutomationApprove_PrintsTheHeaderNote(t *testing.T) {
 		})
 	}
 }
+
+// A version that does not opt in is refused on approve, and cfg prints the
+// controller's words and code.
+func TestAutomationApprove_NotOptedInPrintsWhatToAdd(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{
+			"code": "WORKFLOW_NOT_OPTED_IN", "message": notOptedInReason}})
+	}))
+	defer srv.Close()
+	h := newAutomationHarness(t, srv.URL)
+	automationVersion, automationApprovalHash = "1.0.0", "hash-a"
+
+	err := runAutomationApprove(h.cmd, automationKindWorkflow, "w-1")
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), notOptedInReason)
+	assert.Contains(t, err.Error(), "WORKFLOW_NOT_OPTED_IN")
+	assert.Empty(t, h.out.String(), "nothing is reported approved")
+}

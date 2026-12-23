@@ -55,6 +55,13 @@ describe('knownErrorSentence', () => {
     expect(new Set(sentences).size).toBe(codes.length)
   })
 
+  it.each(['APPROVAL_PENDING', 'CONTENT_NOT_APPROVED'])('names the reason a %s answer carries', (code) => {
+    const reason = 'workflow does not request pre-approval for automation: set `preapproved_for_automation: true` on the version and save it again'
+    const s = knownErrorSentence(parseApiError(409, { error: `This workflow version is not approved for automation: ${reason}`, code }))
+    expect(s).toContain('and this version is not. Nothing was started.')
+    expect(s).toContain(reason)
+  })
+
   it('names the holders of an ambiguous name', () => {
     const s = knownErrorSentence(parseApiError(409, { error: 'x', code: 'WORKFLOW_NAME_AMBIGUOUS', holders: ['client-1', 'msp-a'] }))
     expect(s).toContain('client-1, msp-a')

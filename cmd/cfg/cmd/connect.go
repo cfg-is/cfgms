@@ -45,6 +45,11 @@ Reconnect with a named connection (no bundle re-import):
 If the connection name is omitted and exactly one connection is registered it is
 selected automatically; otherwise a numbered selection is presented on stdin.
 
+With --bundle, a connection name that is signing-key or begins with signing-key. or
+authenticator. (in any letter case) is refused, whether given or derived from the
+--url host: cfg stores signing keys and authenticators under those names. Use
+--name <other> then.
+
 The --url value must be an HTTPS URL for any non-loopback address.`,
 	RunE: runConnect,
 }
@@ -144,31 +149,36 @@ func connectTLS() (tlsInsecure bool, serverName string) {
 	return tlsInsecureRequested(connectTLSInsecure), connectServerName
 }
 
-// connectionNameFor is the connection name: --name, else the first argument, else the
-// one derived from fallbackURL.
-func connectionNameFor(args []string, fallbackURL string) string {
+// givenConnectionName is the connection name the operator gave: --name, else the first
+// argument, else empty.
+func givenConnectionName(args []string) string {
 	if connectName != "" {
 		return connectName
 	}
 	if len(args) > 0 {
 		return args[0]
 	}
-	if fallbackURL != "" {
-		return deriveConnectionName(fallbackURL)
-	}
 	return ""
+}
+
+// firstConnectName checks --url and returns the name the new connection is stored under.
+func firstConnectName(args []string) (string, error) {
+	if connectURL == "" {
+		return "", fmt.Errorf("--url is required when --bundle is provided")
+	}
+	if err := requireHTTPS(connectURL); err != nil {
+		return "", err
+	}
+	return bundleConnectionName(givenConnectionName(args), connectURL)
 }
 
 // runConnectFirstTime handles cfg connect --bundle <path> --url <url>.
 func runConnectFirstTime(ctx context.Context, args []string) error {
-	if connectURL == "" {
-		return fmt.Errorf("--url is required when --bundle is provided")
-	}
-	if err := requireHTTPS(connectURL); err != nil {
+	name, err := firstConnectName(args)
+	if err != nil {
 		return err
 	}
 	tlsInsecure, serverName := connectTLS()
-	name := connectionNameFor(args, connectURL)
 
 	// Read bundle bytes — stored encrypted; the raw file is only read here.
 	// #nosec G304 - bundle path provided by the user via --bundle flag
@@ -225,7 +235,7 @@ func importConnection(ctx context.Context, name, controllerURL string, b *certbu
 // selectConnection returns the connection to reconnect to: the named one, the only
 // registered one, or the one picked from a numbered list on stdin.
 func selectConnection(reg *ConnectionRegistry, args []string) (string, error) {
-	if name := connectionNameFor(args, ""); name != "" {
+	if name := givenConnectionName(args); name != "" {
 		return name, nil
 	}
 	entries, err := reg.List()

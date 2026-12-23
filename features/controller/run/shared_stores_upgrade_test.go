@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026 Jordan Ritz
-// Rolling upgrade of a cluster: nodes of the previous version and of this one run
-// against one database at the same time.
+// Rolling upgrade of a cluster: one database holds entries written by the
+// previous build, by this build and in the sealed format.
 package run
 
 import (
 	"bytes"
 	"context"
+	"crypto/hkdf"
+	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -19,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	scriptmodule "github.com/cfgis/cfgms/features/modules/stdlib/script"
+	secretsif "github.com/cfgis/cfgms/pkg/secrets/interfaces"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
@@ -74,34 +77,44 @@ func (p previousBuildNode) insert(e *previousQueueEntry, payload string) error {
 	return err
 }
 
-func (p previousBuildNode) collect(rows *sql.Rows) ([]*previousQueueEntry, error) {
+// previousBuildCollect is the previous store's scan: it does not read the payload.
+func previousBuildCollect(rows *sql.Rows) ([]*business.ExecutionQueueEntry, error) {
 	defer func() { _ = rows.Close() }()
-	entries := make([]*previousQueueEntry, 0)
+	var entries []*business.ExecutionQueueEntry
 	for rows.Next() {
 		b := &business.ExecutionQueueEntry{}
 		var dispatchedAt, completedAt sql.NullTime
-		var payload []byte
 		if err := rows.Scan(&b.ExecutionID, &b.DeviceID, &b.ParamHash, &b.State, &b.QueuedAt, &b.ExpiresAt,
-			&dispatchedAt, &completedAt, &payload); err != nil {
+			&dispatchedAt, &completedAt, &b.Payload); err != nil {
 			return nil, err
 		}
+		if dispatchedAt.Valid {
+			b.DispatchedAt = &dispatchedAt.Time
+		}
+		if completedAt.Valid {
+			b.CompletedAt = &completedAt.Time
+		}
+		entries = append(entries, b)
+	}
+	return entries, rows.Err()
+}
+
+// previousBuildDecode is the previous adapter's decode, which runs after the
+// store returned: one entry it cannot decode fails the call.
+func previousBuildDecode(stored []*business.ExecutionQueueEntry) ([]*previousQueueEntry, error) {
+	entries := make([]*previousQueueEntry, 0, len(stored))
+	for _, b := range stored {
 		e := &previousQueueEntry{}
-		if err := json.Unmarshal(payload, e); err != nil {
+		if err := json.Unmarshal(b.Payload, e); err != nil {
 			return nil, fmt.Errorf("execution queue: decode entry %s: %w", b.ExecutionID, err)
 		}
 		e.ExecutionID = b.ExecutionID
 		e.DeviceID = b.DeviceID
 		e.State = b.State
-		e.DispatchedAt, e.CompletedAt = nil, nil
-		if dispatchedAt.Valid {
-			e.DispatchedAt = &dispatchedAt.Time
-		}
-		if completedAt.Valid {
-			e.CompletedAt = &completedAt.Time
-		}
+		e.DispatchedAt, e.CompletedAt = b.DispatchedAt, b.CompletedAt
 		entries = append(entries, e)
 	}
-	return entries, rows.Err()
+	return entries, nil
 }
 
 func (p previousBuildNode) dequeue(deviceID string) ([]*previousQueueEntry, error) {
@@ -125,7 +138,7 @@ func (p previousBuildNode) dequeue(deviceID string) ([]*previousQueueEntry, erro
 	if err != nil {
 		return nil, err
 	}
-	entries, err := p.collect(rows)
+	entries, err := previousBuildCollect(rows)
 	if err != nil {
 		return nil, err
 	}
@@ -146,7 +159,10 @@ func (p previousBuildNode) dequeue(deviceID string) ([]*previousQueueEntry, erro
 			return nil, err
 		}
 	}
-	return entries, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return previousBuildDecode(entries)
 }
 
 func (p previousBuildNode) list(deviceID string) ([]*previousQueueEntry, error) {
@@ -165,7 +181,11 @@ func (p previousBuildNode) list(deviceID string) ([]*previousQueueEntry, error) 
 	if err != nil {
 		return nil, err
 	}
-	return p.collect(rows)
+	entries, err := previousBuildCollect(rows)
+	if err != nil {
+		return nil, err
+	}
+	return previousBuildDecode(entries)
 }
 
 func previousBuildRequireOneRow(res sql.Result) error {
@@ -230,6 +250,7 @@ func (c upgradeCluster) enqueueAsPreviousBuild(t *testing.T, executionID string)
 // of their own.
 type upgradeCluster struct {
 	db       *sql.DB
+	secrets  secretsif.SecretStore
 	newNode  queueNode
 	previous previousBuildNode
 }
@@ -237,11 +258,10 @@ type upgradeCluster struct {
 func newUpgradeCluster(t *testing.T) upgradeCluster {
 	t.Helper()
 	dsn := newIsolatedDatabaseDSN(t)
-	node := newQueueNode(t, dsn, NewTestSecretBackend(t).Store(t))
-	db, err := sql.Open("postgres", dsn)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
-	return upgradeCluster{db: db, newNode: node, previous: previousBuildNode{db: db}}
+	secrets := NewTestSecretBackend(t).Store(t)
+	node := newQueueNode(t, dsn, secrets)
+	db := openTestDB(t, dsn)
+	return upgradeCluster{db: db, secrets: secrets, newNode: node, previous: previousBuildNode{db: db}}
 }
 
 func inlineCommandExecution(executionID, value string) *scriptmodule.QueuedExecution {
@@ -279,15 +299,50 @@ func (c upgradeCluster) assertNothingLeftToSend(t *testing.T) {
 	assert.Empty(t, byPrevious)
 }
 
+func TestUpgrade_WrittenEntryIsInThePreviousVersionFormat(t *testing.T) {
+	c := newUpgradeCluster(t)
+	require.NoError(t, c.newNode.queue.QueueExecution(upgradeDevice, inlineCommandExecution("exec-new", upgradeValue)))
+
+	var payload []byte
+	var paramHash string
+	require.NoError(t, c.db.QueryRow(`SELECT payload, param_hash FROM cfgms_execution_queue WHERE execution_id = 'exec-new'`).
+		Scan(&payload, &paramHash))
+	var read previousQueueEntry
+	decoder := json.NewDecoder(bytes.NewReader(payload))
+	decoder.DisallowUnknownFields()
+	require.NoError(t, decoder.Decode(&read))
+	assert.Equal(t, "exec-new", read.ExecutionID)
+	assert.Equal(t, upgradeDevice, read.DeviceID)
+	assert.Equal(t, "powershell", read.Shell)
+	assert.Equal(t, map[string]string{"password": upgradeValue}, read.Parameters)
+	assert.Equal(t, upgradeCommand, read.Metadata["inline_script_content"])
+	assert.Equal(t, upgradeParamHash, read.ParamHash)
+	assert.Equal(t, upgradeParamHash, paramHash)
+
+	listed, err := c.previous.list("")
+	require.NoError(t, err)
+	require.Len(t, listed, 1)
+	sent, err := c.previous.dequeue(upgradeDevice)
+	require.NoError(t, err)
+	require.Len(t, sent, 1)
+	assert.Equal(t, upgradeValue, sent[0].Parameters["password"])
+	assert.Equal(t, upgradeCommand, sent[0].Metadata["inline_script_content"])
+	assert.Equal(t, "job-exec-new", sent[0].Metadata["job_id"])
+	require.NoError(t, c.previous.acknowledge("exec-new", upgradeDevice, "completed"))
+	assert.ErrorIs(t, c.previous.cancel(upgradeDevice, "exec-new"), business.ErrExecutionQueueEntryNotFound)
+	c.assertNothingLeftToSend(t)
+}
+
 func TestUpgrade_EntryInPreviousVersionFormatIsReadAndSent(t *testing.T) {
 	c := newUpgradeCluster(t)
-	value := upgradeValue
 	c.enqueueAsPreviousBuild(t, "exec-old")
+	assert.ErrorIs(t, c.newNode.queue.QueueExecution(upgradeDevice, inlineCommandExecution("exec-again", upgradeValue)),
+		scriptmodule.ErrDuplicateExecution)
 
 	claimed, err := c.newNode.queue.DequeueForDevice(upgradeDevice)
 	require.NoError(t, err)
 	require.Len(t, claimed, 1)
-	assertInlineCommandIntact(t, claimed[0], "exec-old", value)
+	assertInlineCommandIntact(t, claimed[0], "exec-old", upgradeValue)
 
 	prepared, err := c.newNode.queue.PrepareExecutionForDevice(context.Background(), upgradeDevice, "tenant-x", claimed[0])
 	require.NoError(t, err)
@@ -296,105 +351,152 @@ func TestUpgrade_EntryInPreviousVersionFormatIsReadAndSent(t *testing.T) {
 	require.NoError(t, c.newNode.queue.AcknowledgeCompletion("exec-old", upgradeDevice,
 		scriptmodule.QueueStateCompleted, &scriptmodule.ExecutionResult{}))
 	c.assertNothingLeftToSend(t)
-
-	_, err = c.newNode.store.CleanupExpired()
-	require.NoError(t, err)
-	assert.Zero(t, olderRowCount(t, c.db), "the conversion leaves no row in the older table")
 }
 
-func TestUpgrade_PreviousVersionNodeNeitherSendsNorMisreadsNewEntry(t *testing.T) {
+func (c upgradeCluster) rowState(t *testing.T, executionID string) string {
+	t.Helper()
+	var state string
+	require.NoError(t, c.db.QueryRow(`SELECT state FROM cfgms_execution_queue WHERE execution_id = $1`, executionID).Scan(&state))
+	return state
+}
+
+func TestSealedFormat_EntryIsListedSentAndAcknowledged(t *testing.T) {
 	c := newUpgradeCluster(t)
 	value := randomValue(t)
-	require.NoError(t, c.newNode.queue.QueueExecution(upgradeDevice, inlineCommandExecution("exec-new", value)))
+	insertSealedRow(t, c.db, c.secrets, "exec-sealed", "device-sealed", business.ExecutionQueueStateQueued, value)
+
+	listed, err := c.newNode.store.List("device-sealed")
+	require.NoError(t, err)
+	require.Len(t, listed, 1)
+	assert.Equal(t, value, listed[0].Parameters["password"])
+
+	claimed, err := c.newNode.queue.DequeueForDevice("device-sealed")
+	require.NoError(t, err)
+	require.Len(t, claimed, 1)
+	assert.Equal(t, "exec-sealed", claimed[0].ExecutionID)
+	assert.Equal(t, value, claimed[0].Parameters["password"])
+	assert.Equal(t, value, claimed[0].Environment["APP_TOKEN"])
+	assert.Equal(t, value, claimed[0].Metadata["note"])
+
+	require.NoError(t, c.newNode.queue.AcknowledgeCompletion("exec-sealed", "device-sealed",
+		scriptmodule.QueueStateCompleted, &scriptmodule.ExecutionResult{}))
+	assert.Equal(t, business.ExecutionQueueStateCompleted, c.rowState(t, "exec-sealed"))
+
+	finished, err := c.newNode.store.Get("exec-sealed")
+	require.NoError(t, err)
+	assert.Equal(t, scriptmodule.QueueStateCompleted, finished.State)
+	assert.Equal(t, value, finished.Parameters["password"])
+}
+
+// A build that predates the sealed format must fail on a sealed entry, not take it
+// for an entry with nothing in it.
+// A node of the previous build sends nothing for a sealed entry. It leaves the
+// entry claimed, and a node of this build sends it once.
+func TestSealedFormat_PreviousVersionNodeSendsNothingAndTheEntryIsSentOnce(t *testing.T) {
+	c := newUpgradeCluster(t)
+	value := randomValue(t)
+	insertSealedRow(t, c.db, c.secrets, "exec-sealed", "device-sealed", business.ExecutionQueueStateQueued, value)
 
 	listed, err := c.previous.list("")
-	require.NoError(t, err)
+	require.ErrorContains(t, err, "decode entry exec-sealed")
 	assert.Empty(t, listed)
-	sent, err := c.previous.dequeue(upgradeDevice)
-	require.NoError(t, err)
+	sent, err := c.previous.dequeue("device-sealed")
+	require.ErrorContains(t, err, "decode entry exec-sealed")
 	assert.Empty(t, sent)
-	assert.ErrorIs(t, c.previous.cancel(upgradeDevice, "exec-new"), business.ErrExecutionQueueEntryNotFound)
-	assert.True(t, errors.Is(c.previous.acknowledge("exec-new", upgradeDevice, "completed"), business.ErrExecutionQueueEntryNotFound))
+	assert.Equal(t, business.ExecutionQueueStateDispatched, c.rowState(t, "exec-sealed"))
 
-	claimed, err := c.newNode.queue.DequeueForDevice(upgradeDevice)
+	n, err := c.newNode.store.RequeueStale(0)
+	require.NoError(t, err)
+	assert.Equal(t, 1, n)
+	claimed, err := c.newNode.queue.DequeueForDevice("device-sealed")
 	require.NoError(t, err)
 	require.Len(t, claimed, 1)
-	assertInlineCommandIntact(t, claimed[0], "exec-new", value)
-	require.NoError(t, c.newNode.queue.AcknowledgeCompletion("exec-new", upgradeDevice,
-		scriptmodule.QueueStateCompleted, &scriptmodule.ExecutionResult{}))
-	c.assertNothingLeftToSend(t)
+	assert.Equal(t, value, claimed[0].Parameters["password"])
+	require.NoError(t, c.newNode.queue.AcknowledgeCompletion("exec-sealed", "device-sealed", scriptmodule.QueueStateCompleted, nil))
+	n, err = c.newNode.store.RequeueStale(0)
+	require.NoError(t, err)
+	assert.Zero(t, n, "nothing is left to send")
 }
 
-func TestUpgrade_PreviousVersionNodeKeepsItsOwnEntriesAndTheyConvertAfterwards(t *testing.T) {
+func TestSealedFormat_EntryIsCancelled(t *testing.T) {
 	c := newUpgradeCluster(t)
-	value := upgradeValue
-	c.enqueueAsPreviousBuild(t, "exec-old")
+	insertSealedRow(t, c.db, c.secrets, "exec-sealed", "device-sealed", business.ExecutionQueueStateQueued, randomValue(t))
 
-	assert.ErrorIs(t, c.newNode.queue.QueueExecution(upgradeDevice, inlineCommandExecution("exec-again", value)),
-		scriptmodule.ErrDuplicateExecution, "the new node does not queue the previous node's run again")
+	require.NoError(t, c.newNode.store.Cancel("device-sealed", "exec-sealed"))
 
-	sent, err := c.previous.dequeue(upgradeDevice)
+	assert.Equal(t, business.ExecutionQueueStateCancelled, c.rowState(t, "exec-sealed"))
+	claimed, err := c.newNode.queue.DequeueForDevice("device-sealed")
 	require.NoError(t, err)
-	require.Len(t, sent, 1)
-	assert.Equal(t, value, sent[0].Parameters["password"])
-	require.NoError(t, c.previous.acknowledge("exec-old", upgradeDevice, "completed"))
-
-	_, err = c.newNode.store.CleanupExpired()
-	require.NoError(t, err)
-
-	assert.Zero(t, olderRowCount(t, c.db))
-	listed, err := c.previous.list("")
-	require.NoError(t, err)
-	assert.Empty(t, listed)
-	var state string
-	require.NoError(t, c.db.QueryRow(`SELECT state FROM cfgms_execution_queue_v2 WHERE execution_id = 'exec-old'`).Scan(&state))
-	assert.Equal(t, business.ExecutionQueueStateCompleted, state)
-	c.assertNothingLeftToSend(t)
+	assert.Empty(t, claimed)
 }
 
-func TestUpgrade_EntryConvertedBeforePreviousNodeDequeuesIsSentOnceByNewNode(t *testing.T) {
+func TestSealedFormat_EntryIsExpiredByCleanup(t *testing.T) {
 	c := newUpgradeCluster(t)
-	value := upgradeValue
-	c.enqueueAsPreviousBuild(t, "exec-moved")
-
-	_, err := c.newNode.store.CleanupExpired()
+	insertSealedRow(t, c.db, c.secrets, "exec-sealed", "device-sealed", business.ExecutionQueueStateQueued, randomValue(t))
+	_, err := c.db.Exec(`UPDATE cfgms_execution_queue SET expires_at = now() - interval '1 minute'`)
 	require.NoError(t, err)
-	require.Zero(t, olderRowCount(t, c.db))
 
-	sent, err := c.previous.dequeue(upgradeDevice)
+	n, err := c.newNode.store.CleanupExpired()
 	require.NoError(t, err)
-	assert.Empty(t, sent, "the previous node no longer has the entry")
 
-	claimed, err := c.newNode.queue.DequeueForDevice(upgradeDevice)
+	assert.Equal(t, 1, n)
+	assert.Equal(t, business.ExecutionQueueStateExpired, c.rowState(t, "exec-sealed"))
+}
+
+func TestSealedFormat_StaleEntryIsRequeuedAndSentAgain(t *testing.T) {
+	c := newUpgradeCluster(t)
+	value := randomValue(t)
+	insertSealedRow(t, c.db, c.secrets, "exec-sealed", "device-sealed", business.ExecutionQueueStateDispatched, value)
+
+	n, err := c.newNode.store.RequeueStale(time.Minute)
+	require.NoError(t, err)
+	assert.Equal(t, 1, n)
+	assert.Equal(t, business.ExecutionQueueStateQueued, c.rowState(t, "exec-sealed"))
+
+	claimed, err := c.newNode.queue.DequeueForDevice("device-sealed")
 	require.NoError(t, err)
 	require.Len(t, claimed, 1)
-	assertInlineCommandIntact(t, claimed[0], "exec-moved", value)
-	require.NoError(t, c.newNode.queue.AcknowledgeCompletion("exec-moved", upgradeDevice,
-		scriptmodule.QueueStateCompleted, &scriptmodule.ExecutionResult{}))
-	c.assertNothingLeftToSend(t)
+	assert.Equal(t, value, claimed[0].Parameters["password"])
+	assert.Equal(t, business.ExecutionQueueStateDispatched, c.rowState(t, "exec-sealed"))
 }
 
-// The script module's enqueue is unchanged by this version: the entry it builds
-// today, marshalled, is one the previous build's decode reads in full.
-func TestUpgrade_TodaysScriptModuleEntryIsReadByPreviousVersionDecode(t *testing.T) {
-	store := scriptmodule.NewInMemoryQueueStore()
-	queue := scriptmodule.NewExecutionQueue(scriptmodule.NewExecutionMonitor(), 0, store, nil, 0)
-	t.Cleanup(queue.Stop)
-	require.NoError(t, queue.QueueExecution(upgradeDevice, inlineCommandExecution("exec-today", upgradeValue)))
-	entries, err := store.List(upgradeDevice)
-	require.NoError(t, err)
-	require.Len(t, entries, 1)
-	payload, err := json.Marshal(entries[0])
-	require.NoError(t, err)
+func TestSealedFormat_QueuedSealedEntryRefusesTheSameExecution(t *testing.T) {
+	dsn := testDatabaseDSN(t)
+	secrets := NewTestSecretBackend(t)
+	nodeA := newQueueNode(t, dsn, secrets.Store(t))
+	nodeB := newQueueNode(t, dsn, secrets.Store(t))
+	device, value := "steward-dedup-"+randomValue(t), randomValue(t)
+	insertSealedRow(t, openTestDB(t, dsn), secrets.Store(t), "exec-"+randomValue(t), device,
+		business.ExecutionQueueStateQueued, value)
 
-	var read previousQueueEntry
-	decoder := json.NewDecoder(bytes.NewReader(payload))
-	decoder.DisallowUnknownFields()
-	require.NoError(t, decoder.Decode(&read))
-	assert.Equal(t, "exec-today", read.ExecutionID)
-	assert.Equal(t, upgradeDevice, read.DeviceID)
-	assert.Equal(t, "powershell", read.Shell)
-	assert.Equal(t, map[string]string{"password": upgradeValue}, read.Parameters)
-	assert.Equal(t, upgradeCommand, read.Metadata["inline_script_content"])
-	assert.Equal(t, upgradeParamHash, read.ParamHash)
+	for _, node := range []queueNode{nodeA, nodeB} {
+		assert.ErrorIs(t, node.queue.QueueExecution(device, paramExecution("exec-"+randomValue(t), value)),
+			scriptmodule.ErrDuplicateExecution)
+	}
+
+	rows := rawQueueRows(t, dsn, device)
+	require.Len(t, rows, 1)
+	stored, plain := rows[0]["param_hash"], paramHashOf(device, value)
+	assert.NotEqual(t, plain, stored)
+	otherKey := make([]byte, 32)
+	_, err := rand.Read(otherKey)
+	require.NoError(t, err)
+	assert.NotEqual(t, hmacHex(otherKey, plain), stored)
+	dedupKey, err := hkdf.Key(sha256.New, storedSealingKey(t, secrets.Store(t)), nil, "cfgms/execution-queue/dedup/v1", 32)
+	require.NoError(t, err)
+	assert.Equal(t, hmacHex(dedupKey, plain), stored)
+}
+
+func TestSealedFormat_QueuedEntryOfThisBuildRefusesTheSealedOne(t *testing.T) {
+	dsn := testDatabaseDSN(t)
+	secrets := NewTestSecretBackend(t).Store(t)
+	node := newQueueNode(t, dsn, secrets)
+	device, value := "steward-dedup-"+randomValue(t), randomValue(t)
+	require.NoError(t, node.queue.QueueExecution(device, paramExecution("exec-"+randomValue(t), value)))
+
+	err := clusterStorageFor(t, dsn).GetExecutionQueueStore().Enqueue(context.Background(),
+		sealedRowFor(t, queueKeysOf(t, secrets), "exec-"+randomValue(t), device, business.ExecutionQueueStateQueued, value))
+
+	assert.ErrorIs(t, err, business.ErrDuplicateQueuedExecution)
+	assert.Len(t, rawQueueRows(t, dsn, device), 1)
 }

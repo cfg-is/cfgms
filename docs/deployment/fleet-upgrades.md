@@ -582,10 +582,15 @@ cfg steward launcher halt --tenant acme-corp
 
 The command calls `POST /api/v1/launcher-rollout/halt` with `{"steward_id": "<id>"}` or
 `{"tenant_id": "<tenant>"}`. It removes the launcher declaration (the version and the downgrade
-authorization) stored at that level; every other field is kept. Halt does not revert anything:
-stewards keep the launcher they run, and a steward still under a declaration at another level
-(for example a parent tenant) keeps converging to that one. Halting a level that declares
-nothing answers `200` and writes nothing.
+authorization) stored at that level; every other field is kept, and the stewards under that
+level get a config sync. From then on they no longer place the removed version: a connected
+steward at once, one that is offline when it reconnects. This holds also for a steward whose only
+configuration was the declaration: the controller answers it "no configuration" and the steward
+stops enforcing the configuration it had. A change a steward already placed (its guard is
+running) finishes or rolls back as usual. Halt does not revert anything: stewards keep the
+launcher they run, and a steward still under a declaration at another level (a parent tenant, or
+the steward's own document when a tenant is halted) keeps converging to that one. Halting a level
+that declares nothing answers `200` and writes nothing.
 
 Halt needs `installer:dispatch:steward` and no passkey tap, so it stays fast during an
 incident; the rollout credential may halt whether or not unattended rollouts are on. Audited as

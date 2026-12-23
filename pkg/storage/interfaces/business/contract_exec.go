@@ -125,6 +125,7 @@ func ScriptRunStoreContract(t *testing.T, store ScriptRunStore) {
 	assert.ErrorIs(t, err, ErrExecutionGrantConsumed, "a failed-send end after an EndGrant end does not make it revivable")
 
 	t.Run("grant re-create", func(t *testing.T) { grantRecreateContract(t, store, tenant) })
+	t.Run("open script jobs", func(t *testing.T) { openScriptJobsContract(t, store, tenant) })
 	t.Run("grant origin", func(t *testing.T) { grantOriginContract(t, store, tenant, suffix) })
 
 	expiredID := "grant-expired-" + suffix
@@ -196,6 +197,149 @@ func ScriptRunStoreContract(t *testing.T, store ScriptRunStore) {
 
 	t.Run("steward action kind", func(t *testing.T) { stewardActionContract(t, store) })
 	t.Run("terminal job is not rewritten", func(t *testing.T) { terminalJobContract(t, store) })
+}
+
+// openScriptJobsContract proves the send stamp, unsent close (see
+// sendStampContract) and retry execution compare-and-sets, and that
+// ListOpenScriptJobs returns only the open jobs of script runs, inline command
+// and library script alike.
+func openScriptJobsContract(t *testing.T, store ScriptRunStore, tenant string) {
+	t.Helper()
+	ctx := context.Background()
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	old := now.Add(-time.Hour)
+	scriptRun, actionRun, libraryRun := "open-script-"+suffix, "open-action-"+suffix, "open-library-"+suffix
+	for _, r := range []*ScriptRun{
+		{RunID: scriptRun, InlineContent: "echo open"},
+		{RunID: actionRun, Kind: ScriptRunKindStewardAction},
+		{RunID: libraryRun, Kind: ScriptRunKindScript, ScriptRef: "library-script-" + suffix},
+	} {
+		r.TenantID, r.CreatedAt, r.Status = tenant, old, "running"
+		require.NoError(t, store.CreateRun(ctx, r))
+	}
+	job := func(id, runID, executionID string, created time.Time) string {
+		jobID := id + "-" + suffix
+		require.NoError(t, store.CreateJob(ctx, &ScriptRunJob{
+			JobID: jobID, RunID: runID, DeviceID: "steward-0", ExecutionID: executionID,
+			Status: "pending", CreatedAt: created,
+		}))
+		return jobID
+	}
+	open := job("open", scriptRun, "exec-open-"+suffix, old)
+	terminal := job("terminal", scriptRun, "exec-terminal-"+suffix, old)
+	young := job("young", scriptRun, "exec-young-"+suffix, now)
+	noExecution := job("noexec", scriptRun, "", old)
+	action := job("action", actionRun, "exec-action-"+suffix, old)
+	library := job("library", libraryRun, "exec-library-"+suffix, old)
+	completedAt := now
+	require.NoError(t, store.UpdateJobStatus(ctx, terminal, "completed", "", &completedAt))
+	unsent := job("unsent", scriptRun, "exec-unsent-"+suffix, old)
+
+	sendStampContract(t, store, scriptRun, open, unsent, terminal)
+
+	retryExecutionContract(t, store, scriptRun, open, terminal, suffix)
+
+	listed, err := store.ListOpenScriptJobs(ctx, now.Add(-time.Minute))
+	require.NoError(t, err)
+	ids := map[string]bool{}
+	for _, j := range listed {
+		ids[j.JobID] = true
+	}
+	assert.True(t, ids[open], "a stamped pending job is still open")
+	assert.True(t, ids[library], "a library script job is listed")
+	for _, excluded := range []string{terminal, young, noExecution, action, unsent} {
+		assert.False(t, ids[excluded], "job %s is not listed", excluded)
+	}
+}
+
+// retryExecutionContract proves SetJobExecution rewrites the execution id of a
+// pending job only.
+func retryExecutionContract(t *testing.T, store ScriptRunStore, runID, open, terminal, suffix string) {
+	t.Helper()
+	ctx := context.Background()
+	retry := "exec-retry-" + suffix
+	changed, err := store.SetJobExecution(ctx, open, retry)
+	require.NoError(t, err)
+	assert.True(t, changed)
+	assert.Equal(t, retry, findRunJob(t, store, runID, open).ExecutionID)
+	assert.Equal(t, "pending", findRunJob(t, store, runID, open).Status)
+
+	before := findRunJob(t, store, runID, terminal).ExecutionID
+	changed, err = store.SetJobExecution(ctx, terminal, retry)
+	require.NoError(t, err)
+	assert.False(t, changed, "a terminal job is not rewritten")
+	assert.Equal(t, before, findRunJob(t, store, runID, terminal).ExecutionID)
+}
+
+// sendStampContract proves only the first send stamps a pending job, that a
+// stamp is cleared only by its own time, and that ExpireUnsentJob closes only a
+// pending job without a stamp. It leaves open stamped and pending.
+func sendStampContract(t *testing.T, store ScriptRunStore, runID, open, unsent, terminal string) {
+	t.Helper()
+	at := time.Now().UTC().Truncate(time.Microsecond)
+	firstSendStampContract(t, store, runID, open, at)
+	unsentCloseContract(t, store, runID, open, unsent, terminal, at)
+}
+
+// assertJobCAS runs one job compare-and-set and checks whether it changed the row.
+func assertJobCAS(t *testing.T, want bool, msg string, op func(context.Context, string, time.Time) (bool, error), jobID string, at time.Time) {
+	t.Helper()
+	changed, err := op(context.Background(), jobID, at)
+	require.NoError(t, err)
+	assert.Equal(t, want, changed, msg)
+}
+
+func findRunJob(t *testing.T, store ScriptRunStore, runID, jobID string) *ScriptRunJob {
+	t.Helper()
+	jobs, err := store.ListRunJobs(context.Background(), runID)
+	require.NoError(t, err)
+	for _, j := range jobs {
+		if j.JobID == jobID {
+			return j
+		}
+	}
+	require.Fail(t, "job not found", jobID)
+	return nil
+}
+
+func firstSendStampContract(t *testing.T, store ScriptRunStore, runID, open string, at time.Time) {
+	t.Helper()
+	later := at.Add(time.Second)
+	assertJobCAS(t, true, "the first send stamps", store.StampJobSent, open, at)
+	assertJobCAS(t, false, "a later send does not", store.StampJobSent, open, later)
+	stamped := findRunJob(t, store, runID, open)
+	assert.Equal(t, "pending", stamped.Status, "a stamp leaves the status")
+	require.NotNil(t, stamped.DispatchedAt)
+	assert.True(t, at.Equal(*stamped.DispatchedAt))
+
+	assertJobCAS(t, false, "another time clears nothing", store.ClearJobSent, open, later)
+	assertJobCAS(t, true, "the stamp's own time clears it", store.ClearJobSent, open, at)
+	assert.Nil(t, findRunJob(t, store, runID, open).DispatchedAt)
+	assertJobCAS(t, true, "a cleared job is stamped again", store.StampJobSent, open, later)
+}
+
+func unsentCloseContract(t *testing.T, store ScriptRunStore, runID, open, unsent, terminal string, at time.Time) {
+	t.Helper()
+	const detail = "closed unsent"
+	expire := func(ctx context.Context, jobID string, at time.Time) (bool, error) {
+		return store.ExpireUnsentJob(ctx, jobID, detail, at)
+	}
+	assertJobCAS(t, false, "a stamped job is not closed as unsent", expire, open, at)
+	assertJobCAS(t, false, "a terminal job is not stamped", store.StampJobSent, terminal, at)
+	assertJobCAS(t, false, "a terminal job is not closed", expire, terminal, at)
+	done := findRunJob(t, store, runID, terminal)
+	assert.Nil(t, done.DispatchedAt)
+	assert.Equal(t, "completed", done.Status)
+
+	assertJobCAS(t, true, "an unsent pending job is closed", expire, unsent, at)
+	closed := findRunJob(t, store, runID, unsent)
+	assert.Equal(t, "expired", closed.Status)
+	assert.Equal(t, "expired", closed.ResultCode)
+	assert.Equal(t, detail, closed.Stderr)
+	require.NotNil(t, closed.CompletedAt)
+	assert.True(t, at.Equal(*closed.CompletedAt))
+	assertJobCAS(t, false, "a closed job is not closed again", expire, unsent, at.Add(time.Second))
 }
 
 // grantRecreateContract proves a grant lives for one run: a re-create of a valid
@@ -543,6 +687,13 @@ func ExecutionQueueStoreContract(t *testing.T, store ExecutionQueueStore) {
 		}
 	}
 
+	t.Run("alternate hash", func(t *testing.T) {
+		executionQueueAlternateHashContract(t, store, "dev-alt-"+suffix, now)
+	})
+	t.Run("concurrent enqueue in both forms", func(t *testing.T) {
+		executionQueueBothFormsContract(t, store, "dev-forms-"+suffix, now)
+	})
+
 	t.Run("lifecycle", func(t *testing.T) {
 		dev := "dev-life-" + suffix
 		require.NoError(t, store.Enqueue(ctx, entry(dev, "e1-"+suffix, "h1", now.Add(time.Hour))))
@@ -582,6 +733,27 @@ func ExecutionQueueStoreContract(t *testing.T, store ExecutionQueueStore) {
 		active, err = store.List(ctx, dev)
 		require.NoError(t, err)
 		assert.Empty(t, active)
+	})
+
+	t.Run("get", func(t *testing.T) {
+		dev := "dev-get-" + suffix
+		require.NoError(t, store.Enqueue(ctx, entry(dev, "g1-"+suffix, "h1", now.Add(time.Hour))))
+		require.NoError(t, store.Enqueue(ctx, entry(dev, "g2-"+suffix, "h2", now.Add(-time.Minute))))
+		_, err := store.CleanupExpired(ctx, now)
+		require.NoError(t, err)
+
+		queued, err := store.Get(ctx, "g1-"+suffix)
+		require.NoError(t, err)
+		assert.Equal(t, ExecutionQueueStateQueued, queued.State)
+		assert.Equal(t, dev, queued.DeviceID)
+		assert.JSONEq(t, fmt.Sprintf(`{"execution_id":%q}`, "g1-"+suffix), string(queued.Payload))
+
+		expired, err := store.Get(ctx, "g2-"+suffix)
+		require.NoError(t, err, "a terminal entry is still readable")
+		assert.Equal(t, ExecutionQueueStateExpired, expired.State)
+
+		_, err = store.Get(ctx, "missing-"+suffix)
+		assert.ErrorIs(t, err, ErrExecutionQueueEntryNotFound)
 	})
 
 	t.Run("maintenance", func(t *testing.T) {
@@ -696,4 +868,74 @@ func grantOriginContract(t *testing.T, store ScriptRunStore, tenant, suffix stri
 	g, err = store.LookupGrant(ctx, "steward-0", noneID)
 	require.NoError(t, err)
 	assert.False(t, g.Origin.Known())
+}
+
+// queuedContractEntry is a queued entry whose execution ID is unique within dev.
+func queuedContractEntry(dev, exec, hash, alternate string, now time.Time) *ExecutionQueueEntry {
+	return &ExecutionQueueEntry{
+		ExecutionID: dev + "-" + exec, DeviceID: dev, ParamHash: hash, AlternateParamHash: alternate,
+		State: ExecutionQueueStateQueued, QueuedAt: now, ExpiresAt: now.Add(time.Hour), Payload: []byte(`{}`),
+	}
+}
+
+func executionQueueAlternateHashContract(t *testing.T, store ExecutionQueueStore, dev string, now time.Time) {
+	t.Helper()
+	ctx := context.Background()
+	require.NoError(t, store.Enqueue(ctx, queuedContractEntry(dev, "first", "plain", "", now)))
+
+	err := store.Enqueue(ctx, queuedContractEntry(dev, "second", "keyed", "plain", now))
+	require.ErrorIs(t, err, ErrDuplicateQueuedExecution)
+	active, err := store.List(ctx, dev)
+	require.NoError(t, err)
+	require.Len(t, active, 1, "a refused entry is not stored")
+	assert.Equal(t, dev+"-first", active[0].ExecutionID)
+
+	other := dev + "-other"
+	require.NoError(t, store.Enqueue(ctx, queuedContractEntry(other, "second", "keyed", "plain", now)),
+		"another device's entry does not refuse")
+
+	_, err = store.Dequeue(ctx, dev, now)
+	require.NoError(t, err)
+	require.NoError(t, store.Enqueue(ctx, queuedContractEntry(dev, "third", "keyed", "plain", now)),
+		"an entry that is no longer queued does not refuse")
+}
+
+func executionQueueBothFormsContract(t *testing.T, store ExecutionQueueStore, devPrefix string, now time.Time) {
+	t.Helper()
+	ctx := context.Background()
+	const rounds, callers = 25, 8
+	for round := 0; round < rounds; round++ {
+		dev := fmt.Sprintf("%s-%d", devPrefix, round)
+		start := make(chan struct{})
+		errs := make([]error, callers)
+		var wg sync.WaitGroup
+		for c := 0; c < callers; c++ {
+			hash, alternate := "plain", "keyed"
+			if c%2 == 1 {
+				hash, alternate = alternate, hash
+			}
+			e := queuedContractEntry(dev, fmt.Sprintf("c%d", c), hash, alternate, now)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				errs[c] = store.Enqueue(ctx, e)
+			}()
+		}
+		close(start)
+		wg.Wait()
+
+		winners := 0
+		for _, err := range errs {
+			if err == nil {
+				winners++
+				continue
+			}
+			require.ErrorIs(t, err, ErrDuplicateQueuedExecution, "round %d", round)
+		}
+		require.Equal(t, 1, winners, "round %d", round)
+		active, err := store.List(ctx, dev)
+		require.NoError(t, err)
+		require.Len(t, active, 1, "round %d", round)
+	}
 }

@@ -14,6 +14,7 @@ import (
 	"github.com/cfgis/cfgms/features/controller/fleet"
 	"github.com/cfgis/cfgms/features/controller/run"
 	script "github.com/cfgis/cfgms/features/modules/stdlib/script"
+	controlplaneTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
@@ -52,6 +53,7 @@ func TestDispatcher_Lockdown_UnlockedLibraryRunGetsGrantAndScope(t *testing.T) {
 
 func TestDispatcher_Lockdown_LockedStewardGetsNoGrantAndNoScope(t *testing.T) {
 	h := newLockdownHarness(t, true)
+	h.connectDeclared(t, "locked-lib", controlplaneTypes.FeatureLockedLibraryRun)
 	h.pred.lock("locked-lib")
 	execID := h.startLibraryRun(t, "locked-lib")
 
@@ -65,6 +67,7 @@ func TestDispatcher_Lockdown_LockedStewardGetsNoGrantAndNoScope(t *testing.T) {
 
 func TestDispatcher_Lockdown_LockedStewardEndsALiveGrant(t *testing.T) {
 	h := newLockdownHarness(t, true)
+	h.connectDeclared(t, "locked-lib", controlplaneTypes.FeatureLockedLibraryRun)
 	execID := h.startLibraryRun(t, "locked-lib")
 	// The grant an earlier send of this execution left live.
 	require.NoError(t, h.manager.CreateGrant("locked-lib", "tenant-a", execID, []string{"runs:read"}, time.Minute, business.RunOrigin{}))

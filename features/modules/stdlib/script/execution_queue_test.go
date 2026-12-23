@@ -1085,3 +1085,39 @@ func TestDedup_InlineCommandKeyCoversTextAndShell(t *testing.T) {
 	assert.NotEqual(t, ComputeParamHash("", device, params, "", nil),
 		store.entries["inline-1"].ParamHash)
 }
+
+func TestExecutionQueue_ActiveExecution(t *testing.T) {
+	queue := newTestQueue(NewExecutionMonitor(), time.Hour)
+	defer queue.Stop()
+	require.NoError(t, queue.QueueExecution("device-a", &QueuedExecution{
+		ExecutionID: "exec-a", Shell: ShellBash, Metadata: map[string]interface{}{"job_id": "job-a"},
+	}))
+	requireActive := func(state QueueState) {
+		t.Helper()
+		qe, err := queue.ActiveExecution("device-a", "exec-a")
+		require.NoError(t, err)
+		require.NotNil(t, qe)
+		assert.Equal(t, state, qe.State)
+		assert.Equal(t, "job-a", qe.Metadata["job_id"])
+	}
+	requireActive(QueueStateQueued)
+	_, err := queue.DequeueForDevice("device-a")
+	require.NoError(t, err)
+	requireActive(QueueStateDispatched)
+
+	require.NoError(t, queue.AcknowledgeCompletion("exec-a", "device-a", QueueStateCompleted, &ExecutionResult{}))
+	for _, id := range [][2]string{{"device-a", "exec-a"}, {"device-b", "exec-a"}, {"device-a", "exec-unknown"}} {
+		qe, err := queue.ActiveExecution(id[0], id[1])
+		require.NoError(t, err)
+		assert.Nil(t, qe, "%v", id)
+	}
+}
+
+func TestExecutionQueue_ActiveExecutionOfAnotherDeviceIsNotReturned(t *testing.T) {
+	queue := newTestQueue(NewExecutionMonitor(), time.Hour)
+	defer queue.Stop()
+	require.NoError(t, queue.QueueExecution("device-a", &QueuedExecution{ExecutionID: "exec-a", Shell: ShellBash}))
+	qe, err := queue.ActiveExecution("device-b", "exec-a")
+	require.NoError(t, err)
+	assert.Nil(t, qe)
+}

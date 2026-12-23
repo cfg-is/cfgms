@@ -905,7 +905,8 @@ refused version 2 commands until it reconnects to an upgraded node (a one-time
 window at the first rollout).
 
 A steward declares which command types and signing payload versions its build
-handles in the first message of each control-channel stream (see the
+handles, and the named features of its build, in the first message of each
+control-channel stream (see the
 [steward operating model](steward-operating-model.md#capability-declaration-issue-6310)).
 The controller keeps one record per connection, in two places:
 
@@ -944,6 +945,10 @@ the compare-and-set.
 identity; a mismatch is rejected and counted like any other identity mismatch.
 Lists are untrusted: unknown command type numbers are dropped, duplicates removed,
 and the lists capped (`MaxDeclaredCommandTypes`, `MaxDeclaredSigningPayloadVersions`).
+Feature names are kept sorted and deduplicated, capped at `MaxDeclaredFeatures` (32);
+a name that is empty, longer than 64 characters or holds a character outside
+`[a-z0-9_]` is dropped, and a name this build does not know is kept but never asked
+about. The kept features are part of the connection profile and the durable record.
 A declaration left with no usable command type or version is ignored.
 
 **Reading it.** `ControllerService.CapabilityProfile` returns the current profile
@@ -1503,65 +1508,70 @@ Each steward re-verifies the proof it receives. Under `requireSignedAdhoc` the d
 
 An inline command is a duplicate only when its device, text, shell and parameters are all the same as those of an execution the device's queue holds and has not yet sent. The queue's de-duplication key of an inline command (`QueuedExecution.dedupKey`) is a digest over the device, parameters, shell and text; only the digest is stored, and the text never appears in a log or an error. The operator, signature, nonce, target list and timeout are not part of it. Two different commands for one device, or one command in two shells, are therefore separate executions and both run. When `run.SynthesizeCommandRunForDevices` meets a duplicate, nothing is queued for the new run's job: the job ends `cancelled` with result code `deduplicated` and a completion time, exactly as for a library script run (see "A duplicate run ends at once" below), and once the run is `running` it is recomputed, so a run whose every job was a duplicate ends `cancelled`. A failure to record that outcome rolls the run back like any other synthesis failure, and the rollback never cancels the other run's queue entry. An inline command queued by the previous controller version keeps its old key, so one identical command queued after the upgrade is not de-duplicated against it and both run.
 
+A script job whose queue entry expires ends with a trace, for an inline command and a library script run alike. `run.SynthesizeCommandRunForDevices` and `run.StartScriptStep` write the marker `job_send_tracked` (`scriptmodule.MetaJobSendTracked`) into the metadata of every execution they queue; the marker is not sent to the steward and is not part of the de-duplication key. Before the dispatcher first sends an execution that carries the marker, it stamps the job's `dispatched_at` (`run.Manager.MarkScriptJobSent`, a compare-and-set on a `pending` job with no stamp; the job stays `pending`), and a later send leaves the stamp as it is. A failure to stamp means the command is not sent: its grant ends as not sent and the queue sends the entry again later. When the send that set the stamp fails because the steward is not connected, is locked down or its lockdown status cannot be read, nothing left the controller and the stamp is cleared (`run.Manager.ClearScriptJobSent`); after any other send failure it stays, since the command may have reached the steward. When the dispatcher queues the retry of an idempotent run, the retry's execution ID is recorded on the job (`run.Manager.RecordJobRetry`). The poll-loop sweep on every node (`run.Manager.ExpireScriptJobs`, called next to the steward-action sweep) reads each script job still `pending` past the queue's maximum age (24 hours by default) and looks up its queue entry by execution ID. When that entry is `expired`, carries the marker and names the job and its device, the job ends `no_result` ("sent, no result reported": the command may have run) if it was stamped, and otherwise `expired` with the stored detail "expired in the queue, no record that it was sent" (`run.ScriptExpiredDetail`, kept in the job's `stderr`; a node of an earlier release sends without stamping, so the controller does not claim the command did not run). Either way the job gets a completion time and the run is recomputed; an expired or `no_result` job counts as failed. The transition is a compare-and-set: `expired` applies only while the job is `pending` with no stamp (`ExpireUnsentJob`), so a job stamped meanwhile ends `no_result` (`ExpireJobIfStatus`), and only the node whose update changed the row ends the job's relay grant, frees the device slot, recomputes the run and logs `script_job_expired` or `script_job_no_result`, and a job that already ended is never changed. A job whose entry is still queued or dispatched waits until the entry ends.
+
 **Saved (library) scripts (Issue #5422).** A saved script is a signed entry in the tenant's script library, and a library run works end to end:
 
 - **Stored per tenant.** The script library is a `TenantScriptRepository` (`features/modules/stdlib/script`) that returns one repository per tenant, so a script stored for tenant A is never found when resolving for tenant B. Controller startup gives it to the execution queue and to the API server, which also gets the privilege store. `GET /api/v1/scripts`, `GET /api/v1/scripts/{id}` and `PUT /api/v1/scripts/{id}/privilege` act on the caller's tenant library; `PUT /api/v1/scripts/{id}/privilege` takes only `param_platform_bindings`. The permission list of a script version is read and set with `GET` and `PUT /api/v1/scripts/{id}/versions/{version}/permissions` (see [Script version permissions](#script-version-permissions)).
 - **One way in (Epic #6900).** A library script is put on the execution queue only for a step of a workflow run: the workflow script step (`features/workflow/nodes`) holds the step capability (`script.NewStepCapability`) and queues through `ExecutionQueue.QueueStepExecution`, directly or through the run it starts (`run.StartScriptStep`). `ExecutionQueue.QueueExecution` refuses an entry that names a library script with `ErrLibraryScriptNeedsStep`, except the dispatcher's retry copy of an entry the queue holds (`RetryCopy`, idempotent retry); it queues inline commands and steward actions, which keep their own routes. `StartScriptStep` refuses a step without the capability or a workflow execution with the same error. An architecture test (`TestOneWayIn_*` in `features/modules/stdlib/script`) fails when any other non-test code calls these entries. There is no direct, grant or retry route that starts a library script.
 - **The version is fixed when the run is queued.** A workflow script step that names a `script_id` reads the library once, when it queues: the version it names, or, for a step that names none, the latest version at that moment. `cfg steward run-script` requires `--version` and, like the web script run panel, runs that version through its one-step workflow at the exact workflow version, so a version published between the operator's choice and the run never runs in its place. An unknown script or version refuses the step with nothing created. Every queued execution is pinned to that version and to its approval hash with `WithPinStepScope` (plain, published or grant-started step), which also pins the workflow version whose list governs the run, or none when the run names no stored version. `WithPin` and `WithPinScriptScope` (a person's direct run and a grant's script run before Epic #6900) have no caller left; an entry stored with their scope keys is still read. Every delivery sends exactly that version. When the stored version differs from the one that was read (its recomputed approval hash no longer matches) or is no longer in the library, preparation fails with `ErrPinMismatch`; when it cannot be read for another reason, preparation fails with the read error. In every case nothing is sent to the steward. The dispatcher ends the execution only for a failure that cannot clear by itself (`script.PrepareFailure`): a pinned version that is missing, changed or damaged in the library (`ErrPinMismatch`), a permission list record (or the queue entry's own scope keys) that its relay scope is decided from and that is damaged (`ErrAPIScopeRecordDamaged`), or, for an entry queued without API access by an earlier controller version, a script version that needs API permissions. It removes the queue entry first, so it is not re-queued, and only then ends the job as `failed` with result code `not_delivered`, exit code 1 and a fixed reason text as stderr (the error text itself is never recorded), and frees the device slot; if the entry cannot be removed the job is left untouched and the next cycle tries again. Any other prepare failure, such as a failed library read, privilege lookup or permission list read (`ErrAPIScopeUnavailable`), is left for the next cycle: the dispatcher logs it, frees the slot and leaves the entry for background maintenance to re-queue. The retry of an idempotent run follows an attempt that ran on the device, so when the retry can no longer be prepared its job ends `failed` without that result code and with a text that says an earlier attempt ran. A job that is already terminal, such as one of a cancelled run, is not changed. A guard failure is cancelled by the queue as before, and an unpinned entry whose preparation fails is left in the queue as before. The de-duplication key of a pinned execution includes the pin (owner tenant, version and approval hash), so runs of the same script, device and parameters that are pinned to different versions are separate executions; the key of an unpinned library script is unchanged. An entry queued by the previous controller version keeps its old key, so one identical run queued after the upgrade is not de-duplicated against it. A version published after the run was queued never reaches a device of that run, and the retry of an idempotent run keeps the pin of the execution it retries. An entry queued by a controller version that did not pin carries no pin and resolves its version when it is prepared.
 - **A duplicate run ends at once.** When `run.StartScriptStep` queues a device whose queue already holds the same execution not yet sent (same script, device, parameters and pin: the queue returns `ErrDuplicateExecution`), nothing is queued for the new run's job: the job ends `cancelled` with result code `deduplicated` (`run.ResultCodeDeduplicated`, assigned only by the controller) and a completion time, and its `result_detail` reads `not run: the same script run was already queued for this device`. The queue keeps the first run's entry, and the second job does not follow that entry's result. A rollback of the new run never cancels the first run's entry. Once the run is `running` it is recomputed, so a run whose jobs are all cancelled ends `cancelled` (0 completed, 0 failed); a run with any completed or failed job ends `completed` or `failed`.
+- **An expired entry ends its job.** A library script job whose queue entry expires ends `no_result` or `expired` exactly as an inline command job does (see the expiry paragraph under "Operator-signed execution of inline commands" above).
 - **The run records the pinned version.** The run record keeps `script_version`, `script_hash` (the library's content hash of that version) and `script_version_requested` (the version the workflow step names, which equals the pinned version; empty on a run created before the field existed or by a removed route whose caller named none). Each job record keeps `script_version` and `script_hash`. A delivery for a job sends the pinned version or nothing, so for a job that ran these are what its steward received. `GET /api/v1/runs/{run_id}` and `GET /api/v1/runs/{run_id}/jobs` return them.
 - **Permission list; no API key.** A script run is never issued an API key, and the prepared execution's environment carries no `CFGMS_API_KEY`. A workflow definition with a script step whose `config` sets `generate_api_key` or `api_key_ttl`, with any value, is refused when it is saved (create and update answer `400`), and such a step is refused when it runs, before anything is queued. Both use one rule, `ErrScriptAPIKeyRemoved` in `features/workflow`, and its message names the steward relay (`CFGMS_API_SOCKET`). A run reaches the API only through the steward relay, and its relay scope is decided from the permission lists of the exact versions it pins by one function, `api.Server.ContentAPIScope` (see Script version permissions below). The queue asks it at every dispatch (`script.APIScopeLookup`, registered by `SetRunManager` and by the server wiring), and the dispatcher creates the relay grant with that scope and names it in the command (`required_api_scope`), so the steward starts its relay only for a non-empty scope. A list narrowed after a run was queued reaches the run at its next dispatch; an entry stored by an earlier controller that is not a workflow step holds at most the script basic set (`WithPin`: the stored `required_api_scope`, narrowed at dispatch to the basic set), and an unpinned one gets no scope: a `required_api_scope` in its Metadata is never a grant scope. A list that cannot be read leaves the entry queued; a damaged list record ends it as `not_delivered`. A version with an empty scope gets no relay grant, and a list that cannot be read refuses a person's library run with `503` before anything is created. An entry pinned without API access (`WithPinNoAPIAccess`, and every entry an earlier controller version queued for a published workflow step or a grant run) runs with no relay, and is refused with `ErrAPIScopeNotGrantable` when the pinned version's effective list holds a permission beyond the basic set. The reverse holds during a mixed-version window (a cluster upgrade or a rollback): a previous-version node reads an entry pinned with `WithPinScriptScope` or `WithPinStepScope` as one without API access, so when it dispatches a grant run or a workflow script step whose script version's list holds a permission beyond the basic set, it ends the job `not_delivered`; one whose list holds none runs without a relay.
 - **Identity and signature travel with the run.** When the dispatcher prepares a library run (`ScriptRef` set), the queue reads the pinned version's content and stored signature from the library of the tenant the pin names, and `dispatcher.BuildScriptCommandParams` adds `script_id`, `signature_algorithm`, `signature_value` and `signature_public_key` to the `execute_script` command. The steward verifies the signature over the script content and shell against its `TrustedKeys` and refuses the run on a missing, untrusted or mismatched signature. An inline run carries none of these four params.
 - **No tenant, no run.** A library run resolves its tenant from the dispatch argument, else from `Metadata["tenant_id"]` (set by run synthesis and by the workflow script step from its authenticated tenant). With neither, the run fails with an error. A REST call whose principal has no tenant is refused with `400 TENANT_REQUIRED`. Neither path falls back to a global or root library.
 
-#### Execution Queue Entries at Rest
+#### Execution Queue Stored Formats
 
 In cluster mode the execution queue is the shared database store (Issue #4528).
-Every entry the controller writes to a durable queue store passes through one
-adapter, `run.NewSharedQueueStore` (`features/controller/run`), which encrypts the
-entry before the store and opens it after; the store keeps the result as opaque
-bytes and never sees an entry in plain form.
+Every entry passes through one adapter, `run.NewSharedQueueStore`
+(`features/controller/run`), which reads two stored formats:
 
-- **What is encrypted.** The whole entry: its parameters, environment and
-  metadata (operator envelopes, the text of an inline command, run linkage) and,
-  for a steward action, the action spec. The adapter seals the entry's JSON with
-  AES-256-GCM under a fresh random nonce and binds it to the entry's execution ID
-  and device ID, so a payload copied onto another row does not open. The stored
-  payload is a JSON envelope (`cfgms_sealed_queue_entry`: version, nonce,
-  ciphertext).
-- **The de-duplication value is keyed.** The store keeps an HMAC-SHA256 of the
-  queue's de-duplication key (`QueuedExecution.dedupKey`), not the key itself, so
-  the stored value cannot be computed from guessed parameters without the
-  controller secret. Identical executions still meet the same value and are
-  refused as duplicates, from any node.
-- **One key for the cluster.** The key material is one 32-byte controller secret
-  in the controller's secrets provider (tenant `system/execution-queue`, name
-  `sealing-key`). The first node that needs it creates it with a create-if-absent
-  compare-and-swap; every node then reads the stored value, so all nodes use the
-  same secret. The encryption key and the de-duplication key are derived from it
-  with HKDF-SHA256.
-- **Nothing is stored unencrypted.** When the secret cannot be read or created,
-  or the stored value is malformed, `Enqueue` returns an error that names only the
-  execution ID and stores nothing; the caller sees the queueing fail. A node loads
-  the key before it reads or claims entries, so a node that cannot open entries
-  claims none. No column, index, log line, error text or audit entry of an entry
-  this version stores holds a parameter value; entries a previous version stored
-  are converted as described below.
-- **Rolling upgrade.** New entries are stored in `cfgms_execution_queue_v2`.
-  Nodes of the previous version keep their own statements on
-  `cfgms_execution_queue` and never see a new entry, so they neither send nor
-  misread one. Nodes of this version read, claim, acknowledge, cancel, expire and
-  re-queue entries in both tables, and refuse a new entry as a duplicate of a run
-  a previous-version node already queued (the plain value is compared in that
-  statement, never stored). On every queue maintenance cycle (every 5 minutes) a
-  node of this version encrypts the entries the previous version wrote, finished
-  ones included, and moves each into `cfgms_execution_queue_v2` with a keyed
-  de-duplication value; an entry that is being sent is moved once it is
-  acknowledged or re-queued. Once every node runs this version, no node writes
-  the older format any more, and the following maintenance cycles leave
-  `cfgms_execution_queue` empty. While both versions run, an entry stored by this version
-  is sent only by a node of this version: it waits in the queue until its steward
-  is connected to such a node.
+- **The format this version writes**: the entry's JSON as the payload, with the
+  queue's de-duplication key (`QueuedExecution.dedupKey`) in `param_hash`.
+- **The sealed format** (Issue #7273), which this version reads but does not
+  write. The payload is a JSON envelope (`cfgms_sealed_queue_entry`: version, key
+  identifier, nonce, ciphertext) that holds the whole entry encrypted with
+  AES-256-GCM and bound to its execution ID and device ID. `param_hash` is an
+  HMAC-SHA256 of the de-duplication key under the controller secret.
+
+Listing, sending, acknowledging, cancelling, expiring and re-queueing work the
+same for both, and a new entry is refused as a duplicate of an identical queued
+entry in either format. This is the first of two steps: a version that writes the
+sealed format can then run beside this one during a rolling upgrade. A node of
+this version reports schema version 2 (see
+[Schema evolution](storage-architecture.md#schema-evolution-n--n-1)), so a later
+version can tell that it reads sealed entries and encrypted command texts.
+
+The encryption and de-duplication keys are derived with HKDF-SHA256 from one
+32-byte controller secret in the controller's secrets provider (tenant
+`system/execution-queue`, name `sealing-key`). The first node that queues an entry
+creates it with a create-if-absent compare-and-swap, and every node uses the stored
+value. Reading never creates one.
+While the secrets provider cannot supply it, a node returns an error for a new
+entry and stores nothing, and it does not claim the entries of a device that has a
+sealed one; entries in the other format are still read and sent. The listing over all
+devices, from which each dispatch cycle starts, then leaves the sealed entries out,
+and the node logs when that starts and ends. The result of an execution is recorded
+from its own queue entry, so another entry of the device does not matter; when that
+entry itself is sealed and the node has no key, the node logs an error and the run is
+not updated. A node keeps the key it loaded and reads the provider again when it meets
+an entry sealed under another key. There is no key rotation: entries sealed under a
+secret that was deleted cannot be opened again. An entry that cannot be opened is
+skipped and logged once by execution ID; it does not hold back the others.
+
+#### Command Text in the Run Store
+
+The run record of an inline command keeps the command text (`inline_content`).
+`run.sealedRunStore` (`features/controller/run`) wraps the SQLite run store of a single
+node and the shared run store of a cluster. It opens a text that is stored encrypted: a
+JSON envelope (`cfgms_sealed_run_text`) with AES-256-GCM under its own key, derived from
+the same controller secret as the queue's keys, and bound to the run ID and the tenant,
+so a text copied to another run does not open. As for the queue, this version reads the
+form and does not write it. `GET /runs/{id}` and the run list return the opened text. A
+text that does not open is shown as it is stored and logged once by run ID (once per
+call when the key is missing); the run, its jobs and its results stay readable.
 
 #### Steward Actions in the Execution Queue
 
@@ -2930,7 +2940,7 @@ sense. The one candidate that resembles queue-shaped work —
 executions per device — is excluded: in cluster mode its `ExecutionQueue` is the
 shared database store, claimed row by row with `FOR UPDATE SKIP LOCKED`, and each
 node dispatches only to the stewards whose sessions it holds (see
-[Execution Queue Entries at Rest](#execution-queue-entries-at-rest)), so it needs
+[Execution Queue Stored Formats](#execution-queue-stored-formats)), so it needs
 no lease.
 
 Several other loops matching a `time.NewTicker` search were found unwired to any

@@ -2075,6 +2075,25 @@ describe('TriggerPanel — set-up refusals for scope and grant', () => {
   })
 })
 
+describe('TriggerPanel — a version that does not opt in to automation', () => {
+  it('shows what to add in the form', async () => {
+    const reason = 'workflow does not request pre-approval for automation: set `preapproved_for_automation: true` on the version and save it again'
+    routeFetch(() => [], (method, url) =>
+      method === 'POST' && url === '/api/v1/triggers'
+        ? json(400, { error: `the pinned workflow version is not approved for automation: ${reason}`, code: 'version_not_approved' })
+        : undefined,
+    )
+    render(panelWith({}))
+    await waitFor(() => expect(screen.getByTestId('trigger-empty')).toBeInTheDocument())
+    fireEvent.click(screen.getByTestId('toggle-trigger-create-btn'))
+    fireEvent.change(screen.getByTestId('trigger-name-input'), { target: { value: 'n' } })
+    fireEvent.change(screen.getByTestId('trigger-workflow-input'), { target: { value: 'wf-1' } })
+    fireEvent.change(screen.getByTestId('trigger-version-input'), { target: { value: '1.0.0' } })
+    fireEvent.click(screen.getByTestId('trigger-create-submit-btn'))
+    expect(await screen.findByRole('alert')).toHaveTextContent(reason)
+  })
+})
+
 describe('TriggerPanel — claim sets its own scope and authority', () => {
   const grantTrigger = () =>
     makeTrigger({ owner: 'acct-x', workflow_version: '1.0.0', scope: { mode: 'clients' }, authority: { kind: 'grant', grant_id: 'g-prev' } })

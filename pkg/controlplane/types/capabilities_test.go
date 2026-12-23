@@ -5,6 +5,8 @@ package types
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -140,4 +142,56 @@ func TestPeerSupportsCommandType(t *testing.T) {
 	assert.True(t, PeerSupportsCommandType(ctx, signingOnlySource{}, "s", CommandStewardAction), "a source that only signs gates nothing")
 	assert.True(t, PeerSupportsCommandType(ctx, commandSupportSource{allow: true}, "s", CommandStewardAction))
 	assert.False(t, PeerSupportsCommandType(ctx, commandSupportSource{allow: false}, "s", CommandStewardAction))
+}
+
+func TestSupportsFeature(t *testing.T) {
+	assert.False(t, FloorProfile().SupportsFeature(FeatureLockedLibraryRun), "the floor profile has no features")
+	assert.Empty(t, FloorProfile().Features)
+	assert.False(t, CapabilityProfile{State: CapabilityPending}.SupportsFeature(FeatureLockedLibraryRun))
+
+	p := CapabilityProfile{State: CapabilityDeclared, Features: []string{FeatureLockedLibraryRun}}
+	assert.True(t, p.SupportsFeature(FeatureLockedLibraryRun))
+	assert.False(t, p.SupportsFeature("locked_library_run_v2"))
+	assert.False(t, p.SupportsFeature(""))
+	assert.Equal(t, "locked_library_run_v1", FeatureLockedLibraryRun)
+}
+
+func TestNormalizeDeclaredFeatures(t *testing.T) {
+	t.Run("sorts, deduplicates and keeps unknown well-formed names", func(t *testing.T) {
+		got := NormalizeDeclaredFeatures([]string{"zeta_1", FeatureLockedLibraryRun, "zeta_1", "alpha"})
+		assert.Equal(t, []string{"alpha", FeatureLockedLibraryRun, "zeta_1"}, got)
+	})
+
+	t.Run("drops malformed names", func(t *testing.T) {
+		long := strings.Repeat("a", MaxDeclaredFeatureNameLength+1)
+		edge := strings.Repeat("b", MaxDeclaredFeatureNameLength)
+		got := NormalizeDeclaredFeatures([]string{
+			"", "Upper", "with-dash", "with space", "dot.ted", "new\nline", "ü", long, edge, "ok_1",
+		})
+		assert.Equal(t, []string{edge, "ok_1"}, got)
+	})
+
+	t.Run("caps the kept list", func(t *testing.T) {
+		in := make([]string, 0, MaxDeclaredFeatures+10)
+		for i := 0; i < MaxDeclaredFeatures+10; i++ {
+			in = append(in, fmt.Sprintf("f_%03d", i))
+		}
+		got := NormalizeDeclaredFeatures(in)
+		require.Len(t, got, MaxDeclaredFeatures)
+		assert.Equal(t, "f_000", got[0])
+	})
+
+	t.Run("examines a bounded prefix of a hostile list", func(t *testing.T) {
+		in := make([]string, maxRawDeclaredEntries+1)
+		for i := range in {
+			in[i] = "Bad"
+		}
+		in[maxRawDeclaredEntries] = FeatureLockedLibraryRun
+		assert.Nil(t, NormalizeDeclaredFeatures(in))
+	})
+
+	t.Run("nothing usable is nil", func(t *testing.T) {
+		assert.Nil(t, NormalizeDeclaredFeatures(nil))
+		assert.Nil(t, NormalizeDeclaredFeatures([]string{"BAD"}))
+	})
 }

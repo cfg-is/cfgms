@@ -503,7 +503,10 @@ func TestAutomationWorkflowRun_EditedUnpublishedVersionIsRefused(t *testing.T) {
 	noOptIn.PreapprovedForAutomation = false
 	f.approveWorkflow(t, runMSP, f.putWorkflow(t, runMSP, noOptIn))
 	rec = f.start(runID, "no-opt-in", map[string]any{"version": "1.0.0"})
-	assert.Contains(t, []int{http.StatusConflict, http.StatusForbidden}, rec.Code, rec.Body.String())
+	assert.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+	assert.Equal(t, "APPROVAL_PENDING", codeOf(t, rec))
+	assert.Contains(t, rec.Body.String(), "This workflow version is not approved for automation: ")
+	assert.Contains(t, rec.Body.String(), "preapproved_for_automation: true")
 	assert.Empty(t, f.executionsOfRunTenant(t))
 }
 

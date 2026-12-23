@@ -213,7 +213,7 @@ List registered stewards. The returned set depends on the session's tenant scope
 
 Use the `?q=` selector parameter to narrow further (e.g. `?q=root/msp-a/all` or `?q=hostname:web-01`). The selector grammar is defined in `features/controller/fleet/selector`.
 
-**Steward reads by ID need a crossing.** For a root session subject to the boundary, every `GET` under `/api/v1/stewards/{id}` — the steward, `/dna`, `/logs`, `/modules`, `/config`, `/config/effective`, `/connection`, `/scripts/executions`, `/scripts/executions/{execution_id}`, `/scripts/metrics`, `/scripts/status`, `/tags`, `/compliance`, `/compliance/report`, `/reboot-window` and `/pending-deliveries` — on a steward owned by a tenant below root returns the `401` tenant-crossing challenge (see [Tenant Scope](#tenant-scope)) instead of data, whether the steward is attached to this node or served from the durable record. With an active crossing on the owning MSP or on that client, the request succeeds as for any other caller. A steward unknown to the controller is `404` for every caller, and a tenant-scoped caller still receives `404` for a steward outside its subtree. The same rule applies to `GET /api/v1/compliance/summary`, `GET /api/v1/stewards/refresh/pending`, `POST /api/v1/fleet/resolve` and the live telemetry stream `GET /api/v1/telemetry/ws/{id}`: client-tenant rows are omitted from the lists, and the stream is refused with the challenge, until a crossing is active.
+**Steward reads by ID need a crossing.** For a root session subject to the boundary, every `GET` under `/api/v1/stewards/{id}` — the steward, `/dna`, `/logs`, `/modules`, `/config`, `/config/effective`, `/connection`, `/tags`, `/compliance`, `/compliance/report`, `/reboot-window` and `/pending-deliveries` — on a steward owned by a tenant below root returns the `401` tenant-crossing challenge (see [Tenant Scope](#tenant-scope)) instead of data, whether the steward is attached to this node or served from the durable record. With an active crossing on the owning MSP or on that client, the request succeeds as for any other caller. A steward unknown to the controller is `404` for every caller, and a tenant-scoped caller still receives `404` for a steward outside its subtree. The same rule applies to `GET /api/v1/compliance/summary`, `GET /api/v1/stewards/refresh/pending`, `POST /api/v1/fleet/resolve` and the live telemetry stream `GET /api/v1/telemetry/ws/{id}`: client-tenant rows are omitted from the lists, and the stream is refused with the challenge, until a crossing is active.
 
 By default, **operator-hidden** and **quarantined** stewards are excluded from the response. Use the visibility query parameters to re-include them.
 
@@ -493,6 +493,22 @@ documents in the controller's config store, which the launcher rollout routes
 write; values in git-sourced documents, cluster-policies documents and role
 fragments are ignored.
 
+#### DELETE /api/v1/stewards/{id}/config
+
+Delete the steward's own configuration document.
+
+**Authentication:** Required  
+**Required permission:** `steward:delete-config`
+
+Answers `204` and, as a configuration update does, records a `sync_config`
+delivery for the steward and sends it; a steward that is not connected receives
+it when it reconnects. The steward then pulls its configuration again: it applies
+what its tenants still declare, and when no configuration is left at any level it
+stops enforcing the deleted document (it no longer applies it on convergence,
+stops its monitors and places no launcher it declared). Nothing already applied
+on the host is reverted. A steward with no document answers `404
+CONFIG_NOT_FOUND`; a document that declares a launcher is refused (see above).
+
 #### GET /api/v1/stewards/{id}/config/effective
 
 Get the effective (merged/inherited) configuration for a specific steward, resolving tenant hierarchy inheritance.
@@ -626,55 +642,6 @@ What was run against a client tenant's endpoints, and with what output, is that 
 - A run that fanned out across tenants lists, in `GET /api/v1/runs/{run_id}/jobs`, only the per-target rows whose steward is in a tenant the caller can read. A row whose steward's tenant cannot be resolved is omitted.
 
 With an active crossing the same requests succeed as before. Tenant-scoped callers and unrestricted certificate administrators are unchanged.
-
-### Script Management
-
-Script execution endpoints let operators inspect and retry steward-side script runs.
-
-#### GET /api/v1/stewards/{id}/scripts/executions
-
-List script executions for a steward.
-
-**Authentication:** Required  
-**Required permission:** `steward:read-scripts`
-
-**Parameters:**
-
-- `id` (path): Steward ID
-
-#### GET /api/v1/stewards/{id}/scripts/executions/{execution_id}
-
-Get details of a specific script execution.
-
-**Authentication:** Required  
-**Required permission:** `steward:read-scripts`
-
-**Parameters:**
-
-- `id` (path): Steward ID
-- `execution_id` (path): Execution ID
-
-#### GET /api/v1/stewards/{id}/scripts/metrics
-
-Get script execution metrics for a steward (aggregated counts, success/failure rates).
-
-**Authentication:** Required  
-**Required permission:** `steward:read-scripts`
-
-**Parameters:**
-
-- `id` (path): Steward ID
-
-#### GET /api/v1/stewards/{id}/scripts/status
-
-Get the current script execution status for a steward.
-
-**Authentication:** Required  
-**Required permission:** `steward:read-scripts`
-
-**Parameters:**
-
-- `id` (path): Steward ID
 
 ### Script Publication
 
@@ -1287,10 +1254,13 @@ request queues nothing. A queued action that is not delivered within 2 minutes e
 /api/v1/runs/{run_id}/jobs` returns each job's `status` and, for an action, `result_code`:
 `ok`, `self_protect`, `process_changed`, `unsupported`, `not_found`, `permission_denied`,
 `failed`, `expired` or `no_result`. A script job carries a `result_code` only when the
-controller ended it: `rejected`, `not_delivered`, `refused` or `deduplicated`. `result_detail`
-carries the controller's text for an outcome it assigned itself: `expired, not run`, `sent, no
+controller ended it: `rejected`, `not_delivered`, `refused`, `locked_run_unsupported`,
+`deduplicated`, `expired` or `no_result`. `result_detail`
+carries the controller's text for an outcome it assigned itself: `expired, not run` (a steward
+action), `expired in the queue, no record that it was sent` (a script job), `sent, no
 result reported`, `refused: locked down`, `steward too old: it does not support this action`,
-`not run: the same script run was already queued for this device`, or
+`not run: the same script run was already queued for this device`, `this steward's version cannot
+run a library script while it is locked down; update the steward`, or
 `rejected by steward: <reason>`, which names the steward's refusal code. The steward's raw error
 text is never returned. A `self_protect` refusal is visible only as the job `result_code`;
 there is no synchronous 409.
@@ -1302,6 +1272,13 @@ A script job whose `execute_script` the steward refused on receipt (for example 
 (`unauthenticated`, `wrong_steward`, `stale_timestamp`, `params_too_large` or
 `invalid_command`). Only the controller assigns `rejected`; nothing ran on the device, and the
 execution is not sent again. Run the command again once the cause is fixed.
+
+A library script job for a locked-down steward whose version cannot run a library script while
+locked ends `failed` with `result_code` `locked_run_unsupported`, exit code 1, and that text as
+`result_detail` and `stderr`. Only the controller assigns `locked_run_unsupported`; a steward cannot
+report it. Nothing was sent to the device and the execution is not sent again: update the steward,
+then run the script again. The retry of an idempotent run that the steward cannot run while locked
+ends `failed` without that code, because an earlier attempt ran.
 
 A library script job whose pinned version the controller can never deliver (it is missing, changed or
 damaged, or a permission list its relay scope is read from is damaged) ends `failed` with `result_code`
@@ -1319,6 +1296,14 @@ shell is a separate command and runs), ends `cancelled` as soon as its run start
 earlier run's entry, and the job does not follow that entry's result. A run whose jobs are all
 `cancelled` ends `cancelled`, with 0 completed and 0 failed jobs; any other finished run ends `failed`
 when a job failed, expired or reported no result, and `completed` otherwise.
+
+A script job (inline command or library script) whose queue entry expired (24 hours after it was
+queued, by default) ends `no_result` with `result_detail` `sent, no result reported` when the
+controller recorded sending its command (the command may have run), and otherwise `expired` with
+`result_detail` `expired in the queue, no record that it was sent`. Both carry a completion time and
+count as failed when the run's status is computed. A job that already ended is never changed. While a
+script job is open, `dispatched_at` is the time its command was first handed to the steward; it is
+absent until then.
 
 A job whose run's origin was revoked while its command waited in the queue (the person or API key
 that started the run is disabled, deleted or no longer holds `steward:execute-scripts` in the run
@@ -2671,6 +2656,8 @@ Carve-out categories (a closed list): failed web logins and credential assertion
 
 Entries from all sources are ordered newest first and `limit`, `offset` and `has_more` apply to the merged list. For a root-scoped caller `offset` is capped at 5000; a larger value returns `400`.
 
+**Time range.** `since` and `until` are optional RFC 3339 timestamps with a time and an offset (for example `2026-01-01T00:00:00Z`, or `2026-01-01T09:00:00+02:00` sent as `2026-01-01T09:00:00%2B02:00`); only entries at or after `since` and at or before `until` are returned. An absent or empty value sets no bound. Any other value, including a date without a time such as `2026-12-22`, returns `400 VALIDATION_ERROR` with a message that names the parameter, and no entries. So does a `since` or `until` given more than once, and a query string that cannot be parsed (a bad percent escape or an unescaped `;`). This applies to every caller.
+
 
 #### GET /api/v1/tenant-crossings/active
 
@@ -3988,7 +3975,8 @@ tenant, and a trigger of the root tenant can only use scope `own` (`400`
 the grant to exist in the trigger's tenant or an ancestor, be neither revoked nor expired,
 cover every tenant of the scope, and the caller to hold `automation-grant:create` in the
 grant's tenant; any of these failing is one identical `404` `grant_unavailable`. A pinned
-version not approved for automation is `400` `version_not_approved`.
+version not approved for automation is `400` `version_not_approved`; for a version without
+`preapproved_for_automation` the message says to set it on the version and save it again.
 
 **Grant authority at fire:** the owner's account must still exist, or the owner must have
 been deleted without having been root-bound (step 4; its disabled state is not a reason,
@@ -4507,7 +4495,7 @@ Starts one pinned workflow version as a grant-bound execution under the run tena
 | 400 | `INPUT_REFUSED`, `INVALID_INPUTS` | An input is undeclared, too large, too many, or fails the declared type, options or required rule (the message names the field, never the value) |
 | 403 | `CONTENT_NOT_APPROVED` | The evaluator denied this version (publication does not verify, or the library mode refuses it) |
 | 404 | `WORKFLOW_NOT_FOUND` | No such version in the library chain |
-| 409 | `APPROVAL_PENDING` | The version awaits approval, or does not opt in with `preapproved_for_automation` (set it in the `POST` or `PUT /api/v1/workflows` body, the workflow file, or the builder; saving a changed value needs a new publication or approval) |
+| 409 | `APPROVAL_PENDING` | The version awaits approval, or does not opt in with `preapproved_for_automation` (set it in the `POST` or `PUT /api/v1/workflows` body, the workflow file, or the builder; saving a changed value needs a new publication or approval). For a missing opt-in the message ends with ``workflow does not request pre-approval for automation: set `preapproved_for_automation: true` on the version and save it again`` |
 | 409 | `WORKFLOW_CALLS_OTHER_WORKFLOWS` | The version calls other workflows (a `workflow`, `error_workflow` or `composite` step, or a workflow-level error workflow, at any depth); a grant starts only a version that calls none, approved or not. Audited with reason `calls_other_workflows`; nothing ran |
 | 403 | `STEP_NOT_PERMITTED` | The version's [permission list](#workflow-version-permissions) does not allow one of its steps; nothing ran |
 | 503 | `SERVICE_UNAVAILABLE` | The version's permission list cannot be read; nothing ran |
@@ -4531,6 +4519,7 @@ Approval routes act on the caller's own tenant's library. An approval is bound t
 
 - **List** returns `{ "mode": "...", "scripts": [...] }` (or `"workflows"`): every version in the caller's library with `content_hash`, `approval_hash`, `state` (`approved` or `pending`) and the `approval` record (`approved_by`, `approved_at`, `method`). Workflow entries also carry `reason`.
 - **Approve** takes `script_id` (or `workflow_id`), `version`, `approval_hash` (required) and `content_hash` (optional; must equal the stored one). `201 Created` with the entry. The approval of a script version whose header does not request pre-approval (no `cfgms-preapproved: automation` line in the leading comment block, or an invalid one) is still recorded, and counts as a person's publication for run now, but the entry carries a `note`: for a missing line it names the line to add in the script's comment syntax (for example `# cfgms-preapproved: automation`, or `REM cfgms-preapproved: automation` for `cmd`); for an invalid header it says the header is not valid, without quoting it. An automation grant does not run the version until the header carries the line. `cfg automation approve script` and the web approval panel show the note. `400` `MISSING_FIELDS`, `404` `NOT_FOUND`, `409` `HASH_MISMATCH` (the body no longer names what the controller holds), `422` `NOT_APPROVABLE`. Audit event `content_approval.approve`.
+- **Approve** of a workflow version that does not opt in with `preapproved_for_automation` is `409` `WORKFLOW_NOT_OPTED_IN` with the message ``workflow does not request pre-approval for automation: set `preapproved_for_automation: true` on the version and save it again``; nothing is recorded. The list shows such a version as `pending` with that sentence as its `reason`.
 - **Withdraw** finds the approval by its stored key, so an approval of a version that has since changed can still be withdrawn. `204 No Content`, or `404` `NOT_FOUND`. Audit event `content_approval.revoke`.
 - **Pending** lists approved scripts whose new version awaits approval: `{ "changes": [...] }` with `script_id`, `version`, `content_hash`, `approval_hash`, `previous_version`, `previous_approval_hash`, `first_seen` and a unified `diff` against the previously approved content. The diff is shown only to an administrator of the owner tenant. The `cfg` command lists a workflow's pending versions from the workflow approvals list.
 
@@ -4604,7 +4593,7 @@ The POST bodies name exactly one level, `{"steward_id": "<id>"}` or `{"tenant_id
 
 `tenant_id` replaces `steward_id` for a tenant. With no declaration at that level, `version` is `""` and `allow_downgrade` and `declared` are `false`.
 
-- **Start** stores the version with `allow_launcher_downgrade: false`. **Rollback** stores the version with `allow_launcher_downgrade: true`; it requires a declaration at that level and a version strictly older (semantic version precedence) than the declared one, so it can never move a level forward without the start route's tap and gate. Neither changes `allow_downgrade`, `desired_version` or any other field at that level. **Halt** removes the version and the downgrade authorization; stewards keep the launcher they run. Halting a level with no declaration writes nothing.
+- **Start** stores the version with `allow_launcher_downgrade: false`. **Rollback** stores the version with `allow_launcher_downgrade: true`; it requires a declaration at that level and a version strictly older (semantic version precedence) than the declared one, so it can never move a level forward without the start route's tap and gate. Neither changes `allow_downgrade`, `desired_version` or any other field at that level. **Halt** removes the version and the downgrade authorization; the stewards under that level no longer place the removed version, now or when they reconnect, a change a steward already placed finishes or rolls back as usual, and stewards keep the launcher they run. Halting a level with no declaration writes nothing.
 - Start and rollback require a launcher of the version that is published and approved (the approval covering the SHA-256 recomputed from the stored bytes) for at least one supported platform and arch, where every steward the write reaches can fetch it: for a steward, in its tenant's blob namespace or in `default`; for a tenant, in `default`, or else in the blob namespace of the tenant and of every descendant tenant with a registered steward. The `403` `NOT_APPROVED` refusal names no tenant or namespace.
 - A write that changes the stored declaration is audited first, then delivered. A write on a steward records a `sync_config` delivery and triggers it before the response, as `PUT /api/v1/stewards/{id}/config` does. A write on a tenant does the same in the background, after the response, for every registered steward in that tenant or a descendant tenant, skipping stewards that are lost, deregistered, quarantined or tampered; an offline steward receives its config when it connects. A failed delivery never fails the write.
 - A write that changes nothing stored (declaring the version and downgrade setting a level already holds, or a halt with nothing declared) is a no-op: `200` with the current declaration, and no store, audit or delivery.

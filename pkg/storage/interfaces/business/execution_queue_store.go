@@ -41,36 +41,11 @@ type ExecutionQueueEntry struct {
 	DispatchedAt *time.Time
 	CompletedAt  *time.Time
 	Payload      []byte
-	// OlderFormatParamHash is the de-duplication value a previous build computes
-	// for the same execution. Enqueue also refuses the entry when a queued
-	// older-format entry of the device carries it, so a run queued by a previous
-	// build is not queued again. It is only compared, never stored or returned.
-	OlderFormatParamHash string
-}
-
-// ExecutionQueueOlderFormatStore is implemented by an ExecutionQueueStore that
-// can hold entries a previous build wrote in the older format. The caller turns
-// each one into the current format and hands it back; after that the older
-// entry no longer exists. Every ExecutionQueueStore method already covers both
-// formats.
-type ExecutionQueueOlderFormatStore interface {
-	// ListOlderFormat returns up to limit older-format entries that are not
-	// dispatched and whose ExecutionID sorts after afterExecutionID (empty
-	// lists from the start), ordered by ExecutionID, with their payload as the
-	// previous build wrote it. A caller pages through them by passing the last
-	// ExecutionID of each page, so an entry it could not replace does not hide
-	// the ones behind it. A dispatched entry is listed once it is acknowledged,
-	// cancelled or re-queued.
-	ListOlderFormat(ctx context.Context, afterExecutionID string, limit int) ([]*ExecutionQueueEntry, error)
-	// ReplaceOlderFormat atomically removes the older-format entry
-	// entry.ExecutionID, provided it is still in state entry.State and not
-	// dispatched, and stores it in the current format with entry.ParamHash and
-	// entry.Payload; the device, state and times come from the removed entry.
-	// replaced is false when the older entry is gone or its state changed; the
-	// caller lists it again later. Returns ErrDuplicateQueuedExecution, and
-	// changes nothing, when a queued current-format entry of the device already
-	// has entry.ParamHash.
-	ReplaceOlderFormat(ctx context.Context, entry *ExecutionQueueEntry) (replaced bool, err error)
+	// AlternateParamHash is the ParamHash the same execution has when a node of
+	// an adjacent build stores it. Enqueue also refuses the entry when a queued
+	// entry of the device carries it. It is only compared, never stored or
+	// returned; empty compares nothing.
+	AlternateParamHash string
 }
 
 // ExecutionQueueStats aggregates queue entries by state.
@@ -87,7 +62,8 @@ type ExecutionQueueStats struct {
 // concurrently from several nodes.
 type ExecutionQueueStore interface {
 	// Enqueue adds a queued entry. Returns ErrDuplicateQueuedExecution when a
-	// queued entry with the same ParamHash exists for the same device.
+	// queued entry of the same device has this ParamHash or this
+	// AlternateParamHash, also when several nodes enqueue at the same time.
 	Enqueue(ctx context.Context, entry *ExecutionQueueEntry) error
 	// Dequeue atomically claims the device's entries: queued entries past
 	// their expiry become expired; the remaining queued entries move to
@@ -110,5 +86,8 @@ type ExecutionQueueStore interface {
 	CleanupExpired(ctx context.Context, now time.Time) (int, error)
 	// List returns queued and dispatched entries; an empty deviceID lists all.
 	List(ctx context.Context, deviceID string) ([]*ExecutionQueueEntry, error)
+	// Get returns the entry of executionID in any state, terminal ones included,
+	// or ErrExecutionQueueEntryNotFound.
+	Get(ctx context.Context, executionID string) (*ExecutionQueueEntry, error)
 	GetStats(ctx context.Context) (ExecutionQueueStats, error)
 }

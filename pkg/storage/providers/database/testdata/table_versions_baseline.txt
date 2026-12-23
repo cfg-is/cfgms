@@ -18,7 +18,6 @@ cfgms_batch_jobs 1
 cfgms_cert_revocations 1
 cfgms_execution_grants 1
 cfgms_execution_queue 1
-cfgms_execution_queue_v2 1
 cfgms_ip_trust_ranges 1
 cfgms_leases 1
 cfgms_module_approvals 1

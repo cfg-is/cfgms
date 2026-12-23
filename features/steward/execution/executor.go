@@ -258,6 +258,24 @@ func (e *Executor) SetModuleDriftModes(modes map[string]config.DriftMode) {
 	e.mu.Unlock()
 }
 
+// ForgetConfiguration returns the executor to the state of one that has applied
+// no controller config: it stops the module monitors, drops the module DNA of
+// the resources it managed, and clears the drift modes and the module installer
+// a config sync set. Nothing applied on the host is changed.
+func (e *Executor) ForgetConfiguration() {
+	e.stopMonitorEngine()
+	e.pruneModuleDNAState(nil)
+	e.monitorStateMu.Lock()
+	clear(e.monitorState)
+	e.monitorStateMu.Unlock()
+	e.mu.Lock()
+	e.driftMode = ""
+	e.moduleDriftModes = nil
+	e.moduleInstaller = nil
+	e.securityFailures = nil
+	e.mu.Unlock()
+}
+
 // ExecuteConfiguration executes the complete configuration for all resources.
 func (e *Executor) ExecuteConfiguration(ctx context.Context, cfg config.StewardConfig) ExecutionReport {
 	return e.executeConfiguration(ctx, cfg, nil)

@@ -3,6 +3,7 @@
 package server
 
 import (
+	"context"
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
@@ -19,6 +20,7 @@ import (
 	scriptmodule "github.com/cfgis/cfgms/features/modules/stdlib/script"
 	grpcCP "github.com/cfgis/cfgms/pkg/controlplane/providers/grpc"
 	"github.com/cfgis/cfgms/pkg/logging"
+	secretsif "github.com/cfgis/cfgms/pkg/secrets/interfaces"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces"
 	"github.com/cfgis/cfgms/pkg/testutil"
 	"github.com/cfgis/cfgms/pkg/transport/registry"
@@ -59,9 +61,9 @@ func isolatedQueueDatabaseDSN(t *testing.T) string {
 	return base + " dbname=" + name
 }
 
-// In cluster mode the queue the server builds, with the secret store the server
-// passes it, stores entries sealed and delivers them.
-func TestNewScriptDispatchStage_ClusterQueueSealsAndDelivers(t *testing.T) {
+// In cluster mode the queue the server builds queues and delivers an execution,
+// and holds its sealing key in the secret store the server passes it.
+func TestNewScriptDispatchStage_ClusterQueueDeliversAndUsesTheSecretStore(t *testing.T) {
 	dsn := isolatedQueueDatabaseDSN(t)
 	cfg := &config.Config{
 		HA:      &config.HAConfig{Mode: "cluster"},
@@ -85,18 +87,22 @@ func TestNewScriptDispatchStage_ClusterQueueSealsAndDelivers(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(stage.queue.Stop)
 
+	const keyRef = "system/execution-queue/sealing-key"
+	_, err = secrets.GetSecret(context.Background(), keyRef)
+	require.ErrorIs(t, err, secretsif.ErrSecretNotFound)
+
 	require.NoError(t, stage.queue.QueueExecution("device-1", &scriptmodule.QueuedExecution{
 		ExecutionID: "exec-1", Shell: scriptmodule.ShellBash, Parameters: map[string]string{"password": "server-wiring-value"},
 	}))
 
+	_, err = secrets.GetSecret(context.Background(), keyRef)
+	require.NoError(t, err)
 	db, err := sql.Open("postgres", dsn)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
-	var payload string
-	require.NoError(t, db.QueryRow(`SELECT convert_from(payload, 'UTF8') FROM cfgms_execution_queue_v2
-		WHERE execution_id = 'exec-1'`).Scan(&payload))
-	assert.Contains(t, payload, "cfgms_sealed_queue_entry")
-	assert.NotContains(t, payload, "server-wiring-value")
+	var rows int
+	require.NoError(t, db.QueryRow(`SELECT count(*) FROM cfgms_execution_queue WHERE execution_id = 'exec-1'`).Scan(&rows))
+	assert.Equal(t, 1, rows, "the entry is in the shared queue")
 
 	claimed, err := stage.queue.DequeueForDevice("device-1")
 	require.NoError(t, err)

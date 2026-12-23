@@ -56,6 +56,7 @@ func TestRelayStart_GrantOriginStartsOnlyContentApprovedForAutomation(t *testing
 
 	rec := f.relayStartRun(t, "unapproved-wf", relay)
 	assert.NotEqual(t, http.StatusAccepted, rec.Code, "a grant's run may not start content that is not approved for automation: %s", rec.Body.String())
+	assert.Contains(t, rec.Body.String(), "preapproved_for_automation: true")
 	assert.Empty(t, f.executionsOfRunTenant(t), "nothing started")
 	denied := 0
 	for _, e := range f.auditEntries(t, runClient1, workflowRunAuditAction) {

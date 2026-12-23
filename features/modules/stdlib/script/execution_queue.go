@@ -102,6 +102,20 @@ type QueuedExecution struct {
 // operator-origin marker on the command it sends (Issue #5665).
 const MetaOperatorPrincipal = "operator_principal"
 
+// MetaJobSendTracked is the QueuedExecution.Metadata key that selects the
+// executions whose run job records when the command was last handed to its
+// steward, and is closed by the controller when the queue entry expires
+// (run.Manager.ExpireScriptJobs). Inline command runs and library script steps
+// set it to true. It is never
+// forwarded to the steward and is not part of the de-duplication key.
+const MetaJobSendTracked = "job_send_tracked"
+
+// JobSendTracked reports whether metadata sets MetaJobSendTracked to true.
+func JobSendTracked(metadata map[string]interface{}) bool {
+	tracked, ok := metadata[MetaJobSendTracked].(bool)
+	return ok && tracked
+}
+
 // NewExecutionQueue creates a new ExecutionQueue backed by the provided QueueStore.
 //
 // If store is nil, an InMemoryQueueStore is used (suitable for testing and dev).
@@ -269,6 +283,37 @@ func (q *ExecutionQueue) ActiveEntryState(deviceID, executionID string) (QueueSt
 	}
 	return "", nil
 }
+
+// ActiveExecution returns deviceID's active (queued or dispatched) execution
+// executionID, or nil when it is not active for that device. It reads that one
+// entry, so another entry of the device that the store cannot read does not matter.
+func (q *ExecutionQueue) ActiveExecution(deviceID, executionID string) (*QueuedExecution, error) {
+	entry, err := q.LookupEntry(executionID)
+	if errors.Is(err, ErrQueueEntryNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if entry.DeviceID != deviceID || (entry.State != QueueStateQueued && entry.State != QueueStateDispatched) {
+		return nil, nil
+	}
+	return entryToQueued(entry), nil
+}
+
+// LookupEntry returns the stored entry of executionID in any state, or an error
+// wrapping ErrQueueEntryNotFound when the queue holds none.
+func (q *ExecutionQueue) LookupEntry(executionID string) (*QueueEntry, error) {
+	entry, err := q.store.Get(executionID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to look up execution %s: %w", executionID, err)
+	}
+	return entry, nil
+}
+
+// MaxAge is how long a queued execution waits before it expires, unless it
+// carries its own expiry.
+func (q *ExecutionQueue) MaxAge() time.Duration { return q.maxAge }
 
 // GetQueueDepth returns the number of active (queued + dispatched) executions for a device.
 func (q *ExecutionQueue) GetQueueDepth(deviceID string) int {
