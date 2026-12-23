@@ -148,7 +148,7 @@ func (s *FlatFileStewardStore) checkDeviceIDConflict(record *business.StewardRec
 }
 
 // UpdateHeartbeat records a heartbeat for the steward, updating last_heartbeat_at and last_seen.
-// An empty version leaves the stored version unchanged.
+// An empty version leaves the stored version unchanged. A lost record becomes active.
 func (s *FlatFileStewardStore) UpdateHeartbeat(_ context.Context, stewardID, version string) error {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
@@ -162,6 +162,9 @@ func (s *FlatFileStewardStore) UpdateHeartbeat(_ context.Context, stewardID, ver
 	record.LastSeen = now
 	if version != "" {
 		record.Version = version
+	}
+	if record.Status == business.StewardStatusLost {
+		record.Status = business.StewardStatusActive
 	}
 	return s.writeSteward(record)
 }

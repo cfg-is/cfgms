@@ -516,7 +516,55 @@ func TestSelectorScope_RootWithCrossingOnClientOnly(t *testing.T) {
 	assert.Empty(t, out.targets)
 }
 
-// selFaultStore is the real tenant store with one hierarchy read made to fail.
+// TestSelectorScope_RootPathBelowMSPIsDecidedOnTheNamedTenant proves that a path that
+// starts below the MSP is decided, for a root caller with no crossing, on the tenant it
+// names (its last segment): the MSP's challenge when that tenant exists, a refusal when it
+// does not. A chain that is not parent and child gets the challenge too, so the answer
+// does not tell which tenant is whose parent.
+func TestSelectorScope_RootPathBelowMSPIsDecidedOnTheNamedTenant(t *testing.T) {
+	f := newSelFixture(t)
+	for _, route := range selActionRoutes {
+		for _, selector := range []string{
+			"client-1/all", "client-1/site-1/all", "root/client-1/site-1/all", "client-1/client-2/all",
+		} {
+			t.Run(route+" "+selector, func(t *testing.T) {
+				out := f.call(t, route, selCall{selector: selector})
+				require.Equal(t, http.StatusUnauthorized, out.status, "%v", out.body)
+				assert.Equal(t, "tenant_crossing_required", out.code())
+				assert.Equal(t, "/api/v1/tenants/msp-a/break-glass", out.body["break_glass_endpoint"])
+				assert.Empty(t, out.targets)
+			})
+		}
+		// A first tenant that does not exist makes the path one that names no tenant.
+		for _, selector := range []string{
+			"nope/all", "client-1/nope/all", "root/client-1/nope/all", "client-1/site-1/nope/all", "nope/client-1/all",
+		} {
+			t.Run(route+" "+selector, func(t *testing.T) {
+				f.requireRefused(t, route, selCall{selector: selector})
+			})
+		}
+	}
+}
+
+// TestSelectorScope_RootPathBelowMSPWithCrossing proves that a crossing that covers the
+// named tenant admits a path that starts below the MSP, on every route, and that a broken
+// chain is then refused.
+func TestSelectorScope_RootPathBelowMSPWithCrossing(t *testing.T) {
+	for _, crossing := range []string{"msp-a", "site-1"} {
+		f := newSelFixture(t)
+		seedCrossing(t, f.server, "grant-"+crossing, crossing, f.accountID, crossing+"-admin", business.TenantCrossingKindGrant)
+		for _, route := range selActionRoutes {
+			t.Run(crossing+" "+route, func(t *testing.T) {
+				f.requireMatched(t, route, selCall{selector: "client-1/site-1/all"}, selS1Web, selS1App)
+				f.requireRefused(t, route, selCall{selector: "client-2/site-1/all"})
+				f.requireRefused(t, route, selCall{selector: "client-1/nope/all"})
+			})
+		}
+	}
+}
+
+// selFaultStore is the real tenant store with one hierarchy read made to fail: on every
+// call, or for "ListTenants once" on the first call only.
 type selFaultStore struct {
 	tenant.Store
 	fail string
@@ -546,7 +594,11 @@ func (s *selFaultStore) GetChildTenants(ctx context.Context, id string) ([]*busi
 }
 
 func (s *selFaultStore) ListTenants(ctx context.Context, filter *business.TenantFilter) ([]*business.TenantData, error) {
-	if s.fail == "ListTenants" {
+	switch s.fail {
+	case "ListTenants once":
+		s.fail = ""
+		return nil, errSelFault
+	case "ListTenants":
 		return nil, errSelFault
 	}
 	return s.Store.ListTenants(ctx, filter)
@@ -606,7 +658,7 @@ func TestSelectorScope_RootDecisionReadFaultIs503(t *testing.T) {
 	f := newSelFixture(t)
 	setFault := f.withFaultStore(t)
 	seedCrossing(t, f.server, "grant-msp", "msp-a", f.accountID, "msp-a-admin", business.TenantCrossingKindGrant)
-	for _, fault := range []string{"IsTenantAncestor", "ListTenants"} {
+	for _, fault := range []string{"GetTenantPath", "IsTenantAncestor", "ListTenants"} {
 		for _, route := range selActionRoutes {
 			t.Run(fault+" "+route, func(t *testing.T) {
 				setFault(fault)
@@ -620,6 +672,34 @@ func TestSelectorScope_RootDecisionReadFaultIs503(t *testing.T) {
 				assert.Equal(t, http.StatusServiceUnavailable, out.status, "%v", out.body)
 			})
 		}
+	}
+}
+
+// TestSelectorScope_RootLookupFaultLearnsNothing proves that one failed lookup of the root
+// tenant, with the store working again right after it, does not make the answer to a root
+// caller with no crossing depend on what exists below the MSP the path names.
+func TestSelectorScope_RootLookupFaultLearnsNothing(t *testing.T) {
+	f := newSelFixture(t)
+	setFault := f.withFaultStore(t)
+	for _, route := range selActionRoutes {
+		t.Run(route, func(t *testing.T) {
+			var first selOutcome
+			for i, selector := range []string{"root/msp-a/client-1/all", "root/msp-a/nope/all", "root/msp-a/site-1/all"} {
+				setFault("ListTenants once")
+				out := f.call(t, route, selCall{selector: selector})
+				assert.Empty(t, out.targets, selector)
+				if i == 0 {
+					first = out
+				}
+				assert.Equal(t, first.status, out.status, selector)
+				assert.Equal(t, first.body, out.body, selector)
+				// Config push authorizes the config's tenant first and refuses a root it
+				// cannot read.
+				if route != "push" {
+					assert.Equal(t, http.StatusServiceUnavailable, out.status, "%s: %v", selector, out.body)
+				}
+			}
+		})
 	}
 }
 

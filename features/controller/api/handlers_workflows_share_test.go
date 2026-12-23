@@ -879,6 +879,7 @@ func TestWorkflowShare_VersionCallingOtherWorkflowsIsRefused(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f := newShareFixture(t)
 			f.store(t, mrMSP, "child", "1.0.0")
+			f.publish(t, mrMSP, "child", "1.0.0") // a calling version publishes only with its callee published
 			sv := workflow.SemanticVersion{Major: 1}
 			require.NoError(t, workflow.NewWorkflowStore(f.cs, mrMSP).StoreWorkflow(context.Background(), &workflow.VersionedWorkflow{
 				Workflow: workflow.Workflow{Name: "outer", Version: "1.0.0", Steps: def.Steps, ErrorWorkflows: def.ErrorWorkflows}, SemanticVersion: sv,

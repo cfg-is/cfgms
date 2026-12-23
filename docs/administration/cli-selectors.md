@@ -138,11 +138,17 @@ stewards the caller may not read, and a path that does not resolve matches no
 steward. A command that resolves its selector first therefore reports that it
 matched no stewards. An API request that acts on stewards (a batch job, an
 upgrade, an osquery query, an ad-hoc command, a config push, an operator-payload
-signature) needs an active crossing into the MSP the path names, or into the
-named tenant itself. Without one, a root caller subject to the tenant-crossing
-boundary gets the crossing challenge for that MSP, whether or not the tenant
-below it exists. A path that does not name the MSP is judged on its first
-tenant: the challenge when that tenant exists, `403` when it does not.
+signature) needs an active crossing into the MSP the path names, or into a
+tenant below it that is the named tenant or above it. Without one, a root caller
+subject to the tenant-crossing boundary gets the crossing challenge for that
+MSP, whether or not the tenant below it exists. A path that starts below the MSP (`client-1/all`,
+`client-1/site-1/all`) is judged on the tenant it names, the last one in the
+path: the challenge when that tenant exists, `403` when it does not. A path whose
+first tenant does not exist gets `403`.
+
+A config push is first judged on the tenant of the configuration, which can give
+the challenge for that tenant. After that, a path that names a tenant outside its
+subtree gets `403`, whatever crossing the caller holds on the MSP the path names.
 
 ---
 

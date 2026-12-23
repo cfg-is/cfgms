@@ -1363,6 +1363,132 @@ func TestEnsureSteward_FirstCheckin_PromotesRegisteredSteward(t *testing.T) {
 	assert.Len(t, all, 1, "first check-in must not create a duplicate StewardStore entry")
 }
 
+// contactStatuses are the statuses a steward's registry entry and durable record can
+// hold when it connects or heartbeats after a controller restart, and the status it has
+// afterwards: only registered and lost end, a status set by an operator or a tamper
+// alarm stays.
+var contactStatuses = map[business.StewardStatus]business.StewardStatus{
+	business.StewardStatusRegistered: business.StewardStatusActive,
+	business.StewardStatusLost:       business.StewardStatusActive,
+	business.StewardStatusActive:     business.StewardStatusActive,
+	business.StewardStatusTampered:   business.StewardStatusTampered,
+	business.StewardStatusRevoked:    business.StewardStatusRevoked,
+	business.StewardStatusArchived:   business.StewardStatusArchived,
+	business.StewardStatusDormant:    business.StewardStatusDormant,
+}
+
+// TestEnsureSteward_ConnectEndsLost: a steward that was lost when the controller
+// restarted is warm-loaded as lost; its connect shows it active in the registry and in
+// the durable record, before any heartbeat.
+func TestEnsureSteward_ConnectEndsLost(t *testing.T) {
+	assertContactStatuses(t, "connect", func(svc *ControllerService, id string) {
+		svc.EnsureSteward(id, "", "active")
+	})
+}
+
+// TestRecordHeartbeat_EndsRegistryLost is the same for a heartbeat. The store ends only a
+// lost record on a heartbeat, so the durable status is checked for the others.
+func TestRecordHeartbeat_EndsRegistryLost(t *testing.T) {
+	assertContactStatuses(t, "heartbeat", func(svc *ControllerService, id string) {
+		require.True(t, svc.RecordHeartbeat(id, "v1.0.0", time.Now()))
+	})
+}
+
+func assertContactStatuses(t *testing.T, contact string, do func(svc *ControllerService, id string)) {
+	t.Helper()
+	ctx := context.Background()
+	ss := pkgtesting.SetupTestStorage(t).GetStewardStore()
+	for status := range contactStatuses {
+		require.NoError(t, ss.RegisterSteward(ctx, &business.StewardRecord{
+			ID: "dev-" + string(status), TenantID: "tenant-a", Status: status, RegisteredAt: time.Now().UTC(),
+		}))
+	}
+	svc := NewControllerService(logging.NewNoopLogger())
+	svc.SetStewardStore(ss)
+	require.NoError(t, svc.LoadFromStorage(ctx))
+
+	for status, want := range contactStatuses {
+		id := "dev-" + string(status)
+		info, ok := svc.GetStewardInfo(id)
+		require.True(t, ok)
+		require.Equal(t, string(status), info.Status, "precondition: warm-loaded with the durable status")
+
+		do(svc, id)
+
+		info, _ = svc.GetStewardInfo(id)
+		assert.Equal(t, string(want), info.Status, "registry status of a %s steward after a %s", status, contact)
+		if status == business.StewardStatusRegistered && contact == "heartbeat" {
+			continue // the durable promotion is the heartbeat service's (server.makeHeartbeatStatusChangeCallback)
+		}
+		rec, err := ss.GetSteward(ctx, id)
+		require.NoError(t, err)
+		assert.Equal(t, want, rec.Status, "durable status of a %s steward after a %s", status, contact)
+	}
+}
+
+// TestEnsureSteward_ConnectEndsRecordedLost: a steward that went silent while the
+// controller ran is lost in the durable record only; its connect ends that too.
+func TestEnsureSteward_ConnectEndsRecordedLost(t *testing.T) {
+	ctx := context.Background()
+	ss := pkgtesting.SetupTestStorage(t).GetStewardStore()
+	require.NoError(t, ss.RegisterSteward(ctx, &business.StewardRecord{
+		ID: "dev-silent", TenantID: "tenant-a", Status: business.StewardStatusLost, RegisteredAt: time.Now().UTC(),
+	}))
+	svc := NewControllerService(logging.NewNoopLogger())
+	svc.SetStewardStore(ss)
+	require.NoError(t, svc.RegisterSteward("dev-silent", "tenant-a", "addr", "active"))
+
+	svc.EnsureSteward("dev-silent", "", "active")
+
+	rec, err := ss.GetSteward(ctx, "dev-silent")
+	require.NoError(t, err)
+	assert.Equal(t, business.StewardStatusActive, rec.Status)
+}
+
+// TestFleetStatus_LostEntryOnAPeerNode: a steward lost when this node started and
+// connected to a peer node since has a lost entry here and an active durable record; the
+// fleet list shows the record's status. A record a peer moved to tampered, or an operator
+// to revoked, shows too; any other entry keeps its own status.
+func TestFleetStatus_LostEntryOnAPeerNode(t *testing.T) {
+	ctx := context.Background()
+	ss := pkgtesting.SetupTestStorage(t).GetStewardStore()
+	cases := []struct {
+		id, local string
+		record    business.StewardStatus
+		want      string
+	}{
+		{"dev-peer-connected", "lost", business.StewardStatusActive, "active"},
+		{"dev-still-lost", "lost", business.StewardStatusLost, "lost"},
+		{"dev-peer-tampered", "lost", business.StewardStatusTampered, "tampered"},
+		{"dev-active-tampered", "active", business.StewardStatusTampered, "tampered"},
+		{"dev-revoked", "lost", business.StewardStatusRevoked, "revoked"},
+		{"dev-active-revoked", "active", business.StewardStatusRevoked, "revoked"},
+		{"dev-active-archived", "active", business.StewardStatusArchived, "archived"},
+		{"dev-active-dormant", "active", business.StewardStatusDormant, "dormant"},
+		{"dev-active", "active", business.StewardStatusRegistered, "active"},
+		{"dev-active-silent", "active", business.StewardStatusLost, "active"},
+	}
+	svc := NewControllerService(logging.NewNoopLogger())
+	svc.SetStewardStore(ss)
+	for _, c := range cases {
+		require.NoError(t, ss.RegisterSteward(ctx, &business.StewardRecord{
+			ID: c.id, TenantID: "tenant-a", Status: c.record, RegisteredAt: time.Now().UTC(),
+		}))
+		require.NoError(t, svc.RegisterSteward(c.id, "tenant-a", "addr", c.local))
+	}
+	// A steward with no durable record keeps its entry's status.
+	require.NoError(t, svc.RegisterSteward("dev-no-record", "tenant-a", "addr", "lost"))
+
+	got := make(map[string]string)
+	for _, st := range svc.ListFleetStewards(ctxkeys.WithSystem(ctx)) {
+		got[st.ID] = st.Status
+	}
+	for _, c := range cases {
+		assert.Equal(t, c.want, got[c.id], c.id)
+	}
+	assert.Equal(t, "lost", got["dev-no-record"])
+}
+
 // TestLoadFromStorage_UnapprovedStewardNotIncluded: AC3 — a steward whose
 // registration is pending (quarantined, awaiting operator approval) must NOT
 // appear in the in-memory registry. Only the claim step (buildClaimResponse)

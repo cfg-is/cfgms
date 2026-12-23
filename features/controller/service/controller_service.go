@@ -1171,7 +1171,7 @@ func (s *ControllerService) RecordHeartbeat(stewardID, version string, ts time.T
 
 	// A tampered record keeps its durable status in the rebuilt entry.
 	createdStatus := "active"
-	if s.durableStatusIs(stewardID, business.StewardStatusTampered) {
+	if s.durableStatus(stewardID) == business.StewardStatusTampered {
 		createdStatus = string(business.StewardStatusTampered)
 	}
 
@@ -1213,16 +1213,16 @@ func (s *ControllerService) RecordHeartbeat(stewardID, version string, ts time.T
 }
 
 // refreshHeartbeatLocked applies a heartbeat to an existing registry entry:
-// last heartbeat, version (when reported), registered -> active promotion on the
-// first heartbeat (any other lifecycle status, e.g. an operator-set state or
-// tampered, is left untouched) and the clock offset. It reports whether a clock
+// last heartbeat, version (when reported), registered or lost -> active promotion
+// (any other lifecycle status, e.g. an operator-set state or tampered, is left
+// untouched) and the clock offset. It reports whether a clock
 // skew warning is due. The caller holds s.mu.
 func (s *ControllerService) refreshHeartbeatLocked(steward *StewardInfo, version string, ts time.Time, offset time.Duration, offsetKnown bool, receivedAt time.Time) bool {
 	steward.LastHeartbeat = ts
 	if version != "" {
 		steward.Version = version
 	}
-	if steward.Status == "" || steward.Status == "registered" {
+	if activeOnContact(steward.Status) {
 		steward.Status = "active"
 	}
 	return s.recordClockOffset(steward, offset, offsetKnown, receivedAt)
@@ -1613,7 +1613,8 @@ func validLauncherSHA256(h string) string {
 // once per heartbeatPersistInterval per steward unless the version changed. It
 // must be called without s.mu held. Failures are logged and never propagate:
 // the in-memory heartbeat has already succeeded. The update keys on the steward
-// ID only and never touches the tenant.
+// ID only and never touches the tenant. The store ends a durable lost with it, so a
+// lost written late by a node the steward has left does not outlive the next write.
 func (s *ControllerService) persistHeartbeat(stewardID, version string) {
 	if s.stewardStore == nil {
 		return
@@ -1676,7 +1677,7 @@ func (s *ControllerService) persistHeartbeat(stewardID, version string) {
 //     durable storage; the supplied tenantID is used only as a fallback and is
 //     never preferred over a storage-derived value. DNA is persisted (mirroring
 //     RegisterSteward) so the entry survives a later controller restart.
-//   - Present: refresh LastHeartbeat and promote registered -> active.
+//   - Present: refresh LastHeartbeat and promote registered or lost -> active.
 //
 // Idempotent: repeated calls do not duplicate the entry.
 //
@@ -1687,9 +1688,6 @@ func (s *ControllerService) persistHeartbeat(stewardID, version string) {
 func (s *ControllerService) EnsureSteward(stewardID, tenantID, status string) {
 	if stewardID == "" {
 		return
-	}
-	if status == "" {
-		status = "active"
 	}
 	now := time.Now()
 
@@ -1707,21 +1705,17 @@ func (s *ControllerService) EnsureSteward(stewardID, tenantID, status string) {
 		durableDNA, dnaUnread = s.lookupDurableDNA(stewardID)
 	}
 
-	// A tampered record keeps its status across a reconnect: the node-local entry
-	// must show the durable status, never the "active" a connect would assert.
-	tampered := haveDurable && s.durableStatusIs(stewardID, business.StewardStatusTampered)
-	if tampered {
-		status = string(business.StewardStatusTampered)
-	}
+	durable := s.durableStatus(stewardID)
+	status, tampered := connectStatus(status, durable, haveDurable)
 
 	s.mu.Lock()
 	if existing, ok := s.stewards[stewardID]; ok {
-		promoted := refreshEnsuredLocked(existing, now, tampered)
+		persist := refreshEnsuredLocked(existing, now, tampered, durable)
 		s.mu.Unlock()
 
 		// Persist the status promotion and last-seen to the durable fleet store so
 		// GET /api/v1/stewards shows "active" after a first connect (Issue #3403).
-		if promoted {
+		if persist {
 			s.transitionOnConnect(stewardID, business.StewardStatusActive,
 				"EnsureSteward: failed to persist status promotion to fleet store")
 		}
@@ -1770,20 +1764,49 @@ func (s *ControllerService) EnsureSteward(stewardID, tenantID, status string) {
 		"status", logging.SanitizeLogValue(status))
 }
 
+// connectStatus returns the status an authenticated connect gives a registry entry:
+// asserted ("active" when empty), except that a steward with a durable tenant whose
+// record is tampered keeps that status across the reconnect.
+func connectStatus(asserted string, durable business.StewardStatus, haveDurable bool) (status string, tampered bool) {
+	if haveDurable && durable == business.StewardStatusTampered {
+		return string(durable), true
+	}
+	if asserted == "" {
+		return "active", false
+	}
+	return asserted, false
+}
+
+// activeOnContact reports whether a registry entry in status becomes active when
+// its steward connects or heartbeats: a status not set yet, registered, or lost
+// (an entry loaded at startup carries the durable lost). Every other status was
+// set by an operator or a tamper alarm and stays.
+func activeOnContact(status string) bool {
+	switch business.StewardStatus(status) {
+	case "", business.StewardStatusRegistered, business.StewardStatusLost:
+		return true
+	default:
+		return false
+	}
+}
+
 // refreshEnsuredLocked applies an authenticated connect to the steward's
 // existing registry entry: last heartbeat, the tampered status when the durable
-// record is tampered, and registered -> active promotion. It reports whether the
-// entry was promoted. The caller holds s.mu.
-func refreshEnsuredLocked(existing *StewardInfo, now time.Time, tampered bool) (promoted bool) {
+// record is tampered, and registered or lost -> active promotion. It reports
+// whether the durable record must become active too: the entry was promoted, or the
+// record (status durable) is lost, which a steward that went silent while this node
+// ran is in its record only. The caller holds s.mu.
+func refreshEnsuredLocked(existing *StewardInfo, now time.Time, tampered bool, durable business.StewardStatus) (persist bool) {
 	existing.LastHeartbeat = now
 	if tampered {
 		existing.Status = string(business.StewardStatusTampered)
 	}
-	promoted = existing.Status == "" || existing.Status == "registered"
-	if promoted {
+	persist = durable == business.StewardStatusLost
+	if activeOnContact(existing.Status) {
 		existing.Status = "active"
+		persist = true
 	}
-	return promoted
+	return persist
 }
 
 // transitionOnConnect moves the durable fleet record to status `to`, only from
@@ -1803,14 +1826,17 @@ func (s *ControllerService) transitionOnConnect(stewardID string, to business.St
 	}
 }
 
-// durableStatusIs reports whether the steward's durable record holds status. A
-// missing store, a missing record or a read error all report false.
-func (s *ControllerService) durableStatusIs(stewardID string, status business.StewardStatus) bool {
+// durableStatus returns the status in the steward's durable record. A missing
+// store, a missing record or a read error all return "".
+func (s *ControllerService) durableStatus(stewardID string) business.StewardStatus {
 	if s.stewardStore == nil {
-		return false
+		return ""
 	}
 	rec, err := s.stewardStore.GetSteward(context.Background(), stewardID)
-	return err == nil && rec != nil && rec.Status == status
+	if err != nil || rec == nil {
+		return ""
+	}
+	return rec.Status
 }
 
 // SetRingConfig updates the deployment ring set. If the ring set has changed,
@@ -2272,7 +2298,8 @@ func clusterTenantInScope(ctx context.Context, ancestry TenantAncestryFunc, logg
 // data between ticks).
 //
 // Live-takes-precedence rule: a steward actively connected to this node is
-// never overwritten by a possibly stale durable read for the same ID.
+// never overwritten by a possibly stale durable read for the same ID, except its
+// status where FleetStatus says the durable record knows better.
 //
 // Degradation: a list-level failure (ListDeviceTenants, ListAllDeviceIDs,
 // ListStewards) degrades the entire class of devices that source would
@@ -2403,6 +2430,7 @@ func (s *ControllerService) listFleetStewards(ctx context.Context) ([]*StewardIn
 			if clusterTenantInScope(ctx, s.tenantAncestry, s.logger, callerTenant, live.TenantID) {
 				entry := *live
 				entry.Tags = s.fleetTagsCopy(deviceID, entry.Tags)
+				entry.Status = FleetStatus(live.Status, src.stewardByID[deviceID])
 				result = append(result, &entry)
 			}
 			continue
@@ -2599,6 +2627,25 @@ func fleetTenantFallback(tenantID, dnaRecordTenant string, mappingReadable bool)
 		return dnaRecordTenant
 	}
 	return tenantID
+}
+
+// FleetStatus returns the lifecycle status of a steward that has an entry on this
+// node with status local and the durable record rec (nil when there is none). A peer
+// node may have written the record after this node's entry was last refreshed, so the
+// record decides when it holds a status that contact does not end (tampered, or one
+// an operator set), and when the entry is lost, which a connect to a peer node ends
+// in the record only.
+func FleetStatus(local string, rec *business.StewardRecord) string {
+	if rec == nil || rec.Status == "" {
+		return local
+	}
+	if local == string(business.StewardStatusLost) {
+		return string(rec.Status)
+	}
+	if rec.Status != business.StewardStatusActive && !activeOnContact(string(rec.Status)) {
+		return string(rec.Status)
+	}
+	return local
 }
 
 // mergeStewardRecord applies a durable steward record to facts gathered from

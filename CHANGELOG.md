@@ -380,6 +380,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A selector with a tenant path (`msp-a/client-1/all`) selects the stewards of the named tenant and
+  of every tenant below it, on every controller route that takes a target selector (Epic #7297).
+  Before, a path of several segments matched nothing, a single tenant ID left out its child
+  tenants, and an ad-hoc command ignored the path and reached the caller's whole subtree. A
+  tenant-scoped caller gets one `403` for a path outside its subtree and for one that does not
+  resolve. `docs/administration/cli-selectors.md` has the path forms and the answers a root
+  caller gets.
+
+- A tenant-level launcher rollout, halt or rollback reaches a steward that was `lost` when it was
+  written (Epic #6896). Before, the write left such a steward out and it heard nothing when it
+  connected again. The controller now records a config delivery for every steward of the tenant's
+  subtree together, also for a lost one, and sends it when the steward reconnects; the
+  steward does not need a restart. The deliveries are recorded before they are sent, so
+  a controller shutdown in between no longer drops them. Deregistered, revoked, quarantined and tampered stewards are still
+  left out.
+
+- A steward that connects or heartbeats again is no longer shown as `lost` (Epic #6896). A
+  controller that restarted while a steward was lost kept that status after the steward was back,
+  and in a cluster a node the steward had left could record it lost after it connected to another
+  node. A status set by an operator, and `tampered`, do not change, and one set through another
+  node of the cluster now shows on every node.
+
 - A steward stops enforcing a configuration the controller no longer assigns to it (Epic #6896).
   When its last config document is deleted, or a launcher halt removes a declaration that was its
   only configuration, the controller answers its config pull "no configuration"; the steward now

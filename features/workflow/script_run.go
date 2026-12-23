@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/cfgis/cfgms/features/modules/stdlib/script"
+	"github.com/cfgis/cfgms/pkg/operatorpayload"
 )
 
 // Run now of a library script is a trigger of a published one-step workflow (Epic
@@ -19,8 +20,10 @@ import (
 // ScriptRunTargetsInput and each parameter's literal value from the input
 // ScriptRunParamInputPrefix + the parameter's name.
 const (
-	// ScriptRunWorkflowPrefix prefixes the name of a script's one-step workflow.
-	ScriptRunWorkflowPrefix = "script-run-"
+	// ScriptRunWorkflowPrefix prefixes the name of a script's one-step workflow. It is
+	// the operator-payload constant, so a workflow binding (WorkflowBinding) can never
+	// name one.
+	ScriptRunWorkflowPrefix = operatorpayload.ScriptRunWorkflowPrefix
 	// ScriptRunTargetsInput is the run input holding the device selector, which
 	// selects devices inside the run tenant only.
 	ScriptRunTargetsInput = "targets"

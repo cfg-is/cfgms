@@ -87,17 +87,15 @@ func (s *Server) scopeSelector(r *http.Request, f *fleet.Filter, tenantPath stri
 
 // selectorTenant returns the tenant segments name (resolveSelectorTenant). A root caller
 // on an action route needs the ADR-025 decision for it: a tenantCrossingRequiredError says
-// that a crossing would admit the caller. The decision comes first where the path may lead
-// outside what the caller was already judged for; a bound below the root is a tenant the
-// route has judged, so there a path outside the bound is refused as for any caller.
+// that a crossing would admit the caller.
 func (s *Server) selectorTenant(r *http.Request, segments []string, sc selectorScope) (string, error) {
 	if slices.ContainsFunc(segments, malformedTenantSegment) {
 		return "", errSelectorTenantRefused
 	}
 	scope := callerTenantScope(r)
 	rootAction := sc.actionRoute != "" && scope.IsRoot() //architecture:allow-root-scope -- selects the callers rootSelectorDecision judges with tenantAccessForScope
-	if rootAction && (sc.bound == "" || sc.bound == s.rootTenantID(r.Context())) {
-		if err := s.rootSelectorDecision(r, segments, sc.actionRoute); err != nil {
+	if rootAction {
+		if err := s.rootSelectorDecision(r, segments, sc); err != nil {
 			return "", err
 		}
 	}
@@ -118,31 +116,58 @@ func malformedTenantSegment(segment string) bool {
 }
 
 // rootSelectorDecision applies the ADR-025 decision to a root caller that names a tenant
-// on an action route. It judges the first tenant below the root in the path (the MSP
-// tenant, when the path has it) and reads no tenant below that one, so the answer to a
-// caller with no crossing is the same whether or not the rest of the path exists. A
-// caller that holds a crossing into a tenant further down the path already knows that
-// tenant: it goes on, and the named tenant is judged once the path has resolved.
-func (s *Server) rootSelectorDecision(r *http.Request, segments []string, route string) error {
+// on an action route, before the path is resolved. For a path that starts at an MSP tenant
+// it judges that MSP and reads no tenant below it, so the answer to a caller with no
+// crossing is the same whether or not the rest of the path exists. A caller that holds a
+// crossing into a tenant further down that path already knows the tenant: it goes on, and
+// the named tenant is judged once the path has resolved. A path that starts below the MSP
+// is judged on the tenant it names. A bound below the root is a tenant the route has judged
+// the caller for: nothing is judged here, and a path outside it is refused as for any caller.
+func (s *Server) rootSelectorDecision(r *http.Request, segments []string, sc selectorScope) error {
 	ctx := r.Context()
-	head, below := segments[0], segments[1:]
-	if len(below) > 0 && head == s.rootTenantID(ctx) {
-		head, below = below[0], below[1:]
+	root := s.rootTenantID(ctx)
+	if principal, _ := ctx.Value(principalContextKey).(*Principal); root == "" && s.tenantManager != nil && subjectToTenantCrossingBoundary(principal) {
+		// Which segment is the MSP cannot be told without the root, and "" may be one
+		// failed read: the next one could admit "root" and resolve the path undecided.
+		return errSelectorTenantUnconfirmed
 	}
-	if s.tenantManager != nil {
-		// tenantAccessForScope answers a tenant that does not exist and a failed store
-		// read alike; this read tells them apart.
-		if _, err := s.tenantManager.GetTenantPath(ctx, head); err != nil {
-			return err
-		}
+	if sc.bound != "" && sc.bound != root {
+		return nil
 	}
-	access := s.tenantAccessForScope(ctx, callerTenantScope(r), head, route)
-	if access != tenantAuthAllowed && slices.ContainsFunc(s.tenantReadScope(r, route).CrossingTenants(), func(id string) bool {
+	judged, below, err := s.rootDecisionTenant(ctx, segments, root)
+	if err != nil {
+		return err
+	}
+	access := s.tenantAccessForScope(ctx, callerTenantScope(r), judged, sc.actionRoute)
+	if access != tenantAuthAllowed && slices.ContainsFunc(s.tenantReadScope(r, sc.actionRoute).CrossingTenants(), func(id string) bool {
 		return slices.Contains(below, id)
 	}) {
 		return nil
 	}
-	return selectorAccessError(access, head)
+	return selectorAccessError(access, judged)
+}
+
+// rootDecisionTenant returns the tenant rootSelectorDecision judges, and the segments
+// below it when that is the MSP tenant the path starts at. The tenant store is asked for
+// the judged tenant here because tenantAccessForScope answers a tenant that does not exist
+// and a failed read alike. The other segments of a path that starts below the MSP are not
+// checked against each other: that would tell a caller with no crossing which tenant is
+// whose parent.
+func (s *Server) rootDecisionTenant(ctx context.Context, segments []string, root string) (judged string, below []string, err error) {
+	judged, below = segments[0], segments[1:]
+	if len(below) > 0 && judged == root {
+		judged, below = below[0], below[1:]
+	}
+	if s.tenantManager == nil {
+		return judged, below, nil
+	}
+	path, err := s.tenantManager.GetTenantPath(ctx, judged)
+	if err != nil || len(path) <= 2 || len(below) == 0 { // root, or a direct child of it: the MSP
+		return judged, below, err
+	}
+	judged = below[len(below)-1]
+	_, err = s.tenantManager.GetTenantPath(ctx, judged)
+	return judged, nil, err
 }
 
 // resolveSelectorTenant returns the tenant a selector's path names, its last segment. The

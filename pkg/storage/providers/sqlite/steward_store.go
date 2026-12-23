@@ -131,7 +131,7 @@ func (s *SQLiteStewardStore) classifyRegisterError(ctx context.Context, stewardI
 }
 
 // UpdateHeartbeat records a heartbeat, updating last_heartbeat_at and last_seen.
-// An empty version leaves the stored version unchanged.
+// An empty version leaves the stored version unchanged. A lost record becomes active.
 func (s *SQLiteStewardStore) UpdateHeartbeat(ctx context.Context, stewardID, version string) error {
 	now := formatTime(nowUTC())
 	var res sql.Result
@@ -139,9 +139,11 @@ func (s *SQLiteStewardStore) UpdateHeartbeat(ctx context.Context, stewardID, ver
 		var e error
 		res, e = s.db.ExecContext(ctx, `
 			UPDATE stewards SET last_heartbeat_at = ?, last_seen = ?,
-				version = CASE WHEN ? = '' THEN version ELSE ? END
+				version = CASE WHEN ? = '' THEN version ELSE ? END,
+				status = CASE WHEN status = ? THEN ? ELSE status END
 			WHERE id = ?`,
-			now, now, version, version, stewardID,
+			now, now, version, version,
+			string(business.StewardStatusLost), string(business.StewardStatusActive), stewardID,
 		)
 		return e
 	})
