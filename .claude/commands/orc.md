@@ -726,8 +726,9 @@ whose body has `<!-- owner-flow -->`. Its `number` is null; use its
   - `private_security_draft` — the draft has
     `<!-- private-security-draft -->` (with or without the owner-flow
     marker). Nothing publishes it, and no owner or story dispatch starts it:
-    the tooling cannot build a private item yet. `Needs a person`: the
-    founder releases it (`techlead --release-private`).
+    the tooling cannot build a private item yet. Set it back to `Draft`. Ask
+    the founder nothing: a private fix waits for the tooling, not for a
+    decision.
   - `draft_has_parent_epic` — the draft has the owner-flow marker and names
     a parent epic. `Needs a person`: remove one of the two.
   - `adr_publish_issue` — the body has an `<!-- adr-publish` block. An ADR
@@ -1743,8 +1744,10 @@ be public, and keeps every other item private.
   owner in step 6 (`dispatch --draft`), which makes it a public issue at the
   start. `techlead` never adds that marker. A draft with
   `<!-- private-security-draft -->` is never started and never set to
-  `Ready` by `/orc` until the tooling can build a private item.
-  List each one under `Needs a person` as "legacy private draft <ITEM_ID>:
+  `Ready` by `/orc` until the tooling can build a private item. It is not
+  listed under `Needs a person` either: it waits for the tooling, not for a
+  decision.
+  List each other one under `Needs a person` as "legacy private draft <ITEM_ID>:
   Reeve or the founder decides (to publish: Reeve runs techlead with
   `--release-private` after the founder's yes)", one time (see the record
   below). `/orc` never passes `--release-private`.
