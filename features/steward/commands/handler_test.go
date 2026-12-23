@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -149,25 +150,20 @@ func (m *memCommandStore) UpdateDeliveryStatus(_ context.Context, id string, sta
 }
 
 // ListPendingDeliveries mirrors the contract's tenant scoping: results are
-// limited to records stamped with stewardTenant or one of its ancestors, so a
-// record left behind by a previous tenant binding is not returned.
-func (m *memCommandStore) ListPendingDeliveries(_ context.Context, stewardID, stewardTenant string) ([]*business.CommandRecord, error) {
+// limited to records labelled with a tenant in tenantChain, so a record left
+// behind by a previous tenant binding is not returned.
+func (m *memCommandStore) ListPendingDeliveries(_ context.Context, stewardID string, tenantChain []string) ([]*business.CommandRecord, error) {
 	if stewardID == "" {
 		return nil, business.ErrCommandStewardIDRequired
 	}
-	if stewardTenant == "" {
+	if len(tenantChain) == 0 || slices.Contains(tenantChain, "") {
 		return nil, business.ErrCommandTenantIDRequired
 	}
-	allowed := make(map[string]struct{})
-	for _, tenant := range business.TenantPathChain(stewardTenant) {
-		allowed[tenant] = struct{}{}
-	}
-
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var out []*business.CommandRecord
 	for _, rec := range m.records {
-		if _, ok := allowed[rec.TenantID]; !ok {
+		if !slices.Contains(tenantChain, rec.TenantID) {
 			continue
 		}
 		if rec.StewardID == stewardID && rec.DeliveryStatus == business.DeliveryStatusPending {
