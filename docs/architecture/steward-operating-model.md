@@ -211,6 +211,23 @@ This is the steward's core activity. It runs on startup, on schedule, and in res
 | **Event hook** | Module-defined monitor detects a relevant change (e.g., file modified, service stopped) |
 | **Controller command** | Controller sends `sync_config` — immediate convergence trigger, an optimization not a dependency |
 
+### No Configuration Assigned
+
+The controller answers a config pull with "no configuration" (gRPC `NotFound`) only for a known steward that has no configuration at any level: none was assigned yet, its last config document was deleted (`DELETE /api/v1/stewards/{id}/config`, which also sends the steward a `sync_config`), or a halt removed a launcher declaration that was its only configuration. The steward then stops enforcing the configuration it had and is in the state of a steward that never received one:
+
+- convergence ticks no longer apply the last configuration, and its `desired_version` is no longer converged;
+- the monitors that configuration started stop, and the module DNA of its resources is dropped;
+- no launcher declaration is in force: a placement waiting for the steward to settle does not run, and the heartbeat reports the placement state `none`;
+- `converge_interval` returns to 30 minutes, the drift modes and the required-module installer are cleared, and `allow_downgrade` returns to its `steward.cfg` value.
+
+Nothing already applied on the host is reverted. The removal of a configuration that was in force is logged at warning level; a steward that never had one logs "no configuration assigned" at info level.
+
+After such a removal, and until a configuration is applied again, each convergence tick pulls the configuration (the same pull as a `sync_config`) instead of finding nothing to apply, so a removal caused by a transient controller fault ends within one convergence interval (30 minutes). A steward that never had a configuration does not pull on its ticks; it waits for a `sync_config` or its next connection.
+
+Config applications are serialized: a sync, a removal and a convergence tick's apply never run at the same time, and a later one waits for the one in progress; one that gets its turn after the steward started stopping is skipped. The steward version and launcher steps of a sync or a tick run after its application, so a sync or a removal that arrives during a steward binary or launcher download is applied at once, and each step acts only while the configuration it belongs to is still in force. The result of a pull (a configuration or "no configuration") is discarded when a pull that started after it already had its result applied. A fetched configuration's launcher declaration (none for "no configuration") is in force from the moment the steward accepts the fetch (its signature verified, or the "no configuration" answer received), before its apply and before it waits for an application in progress; of two fetches, the later one's declaration wins. A launcher placement checks, right before it places the downloaded launcher, that its version is still the declared one (for a version older than the running launcher, still with its downgrade authorization), and no fetch is accepted between that check and the end of the placement. Once the steward accepted a halt or a removal, it therefore places no launcher of the earlier declaration, also while a download or a settle wait is in progress or the halt's own apply is still running; a placement that ended before the acceptance is a change already placed, which finishes or rolls back.
+
+Every other failed pull (an unknown steward, a cross-tenant refusal, a controller or storage fault, a transport error, a missing session or a signature failure) keeps the last configuration in force; the next pull tries again. The controller answers "no configuration" only from reads that succeeded: a config store, cluster membership or controller tag read that fails is a controller fault, not an absent configuration. A flat-file config store whose root directory is gone is such a fault; an existing but empty root (such as the mount point of a volume that is not mounted) reads as a store without configurations. A steward whose stored DNA the controller could not read gets failed pulls until that DNA can be read again or the steward syncs its DNA.
+
 ### Tiered Convergence (ADR-024 Amendment 1)
 
 Each convergence tick is classified as **Tier-1** or **Tier-2**. Both tiers enforce identical drift-detection and resource-enforcement semantics; they differ only in what happens after declared-resource work completes.

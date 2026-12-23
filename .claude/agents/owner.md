@@ -338,6 +338,12 @@ The judge answers in one of three ways:
 Do not ask the same question twice in other words to get another answer. Do
 not decide a held question yourself.
 
+To add facts to a held question, write
+`/memory/held/<YYYY-MM-DD>-<epic>-<short-slug>-owner-facts.md`. Its front
+matter has `epic`, `author: owner/<epic>` and `relates-to: <the question's
+file name>`, and no `outcome`. Without the file name the audit cannot close
+the epic.
+
 ## Memory
 
 `/memory/` is how you talk to the owners that come after you and the ones

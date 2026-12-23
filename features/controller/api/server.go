@@ -129,9 +129,6 @@ type Server struct {
 	fleetQuery                      fleet.FleetQuery                         // ADR-031 Decision 3, Issue #3764: one cluster-safe-by-construction fleet source (retires the Issue #603/#3495 node-local vs. cluster-wide split)
 	gitSyncWebhookHandler           http.Handler                             // Issue #666: git-sync webhook endpoint (optional)
 	auditManager                    *audit.Manager                           // Issue #775: registration audit events
-	scriptTracker                   script.ExecutionTracker                  // Issue #708: durable execution audit records
-	scriptAuditLogger               *script.AuditLogger                      // Issue #708: in-memory execution metrics
-	scriptMonitor                   *script.ExecutionMonitor                 // Issue #708: active execution tracking
 	scriptRepo                      script.ScriptRepository                  // Issue #1670: git-backed script library
 	privilegeStore                  cfgconfig.ConfigStore                    // Issue #1670: controller-side script privilege metadata
 	commandPublisher                *commands.Publisher                      // Issue #1319: fan-out config push to active stewards
@@ -1930,18 +1927,6 @@ func (s *Server) SetWorkflowHandler(h *WorkflowHandler) {
 	s.logger.Info("Workflow and trigger API routes registered")
 }
 
-// GetRouter returns the HTTP router for testing purposes.
-func (s *Server) GetRouter() http.Handler {
-	return s.router
-}
-
-// GetSecretStore returns the central secrets provider so callers outside the api
-// package (e.g. server.initializeWorkflowHandler) can thread it into subsystems
-// that require secret access (Issue #2374).
-func (s *Server) GetSecretStore() secretsif.SecretStore {
-	return s.secretStore
-}
-
 // SetApprovalHook replaces the registration approval hook (Issue #422).
 // Called during server startup when a workflow engine is available.
 func (s *Server) SetApprovalHook(hook RegistrationApprovalHook) {
@@ -1952,15 +1937,16 @@ func (s *Server) SetApprovalHook(hook RegistrationApprovalHook) {
 	}
 }
 
-// SetScriptModule wires the script module components so the script API handlers
-// return real execution data (Issue #708). Call this after New() returns but
-// before Start() is called.
-func (s *Server) SetScriptModule(tracker script.ExecutionTracker, auditLogger *script.AuditLogger, monitor *script.ExecutionMonitor) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.scriptTracker = tracker
-	s.scriptAuditLogger = auditLogger
-	s.scriptMonitor = monitor
+// GetRouter returns the HTTP router for testing purposes.
+func (s *Server) GetRouter() http.Handler {
+	return s.router
+}
+
+// GetSecretStore returns the central secrets provider so callers outside the api
+// package (e.g. server.initializeWorkflowHandler) can thread it into subsystems
+// that require secret access (Issue #2374).
+func (s *Server) GetSecretStore() secretsif.SecretStore {
+	return s.secretStore
 }
 
 // SetScriptRepository wires the git-backed script library so that

@@ -1163,7 +1163,11 @@ Its last line is
 - `incremental` (a repeat audit; `since` is the commit the previous audit
   verified): only the earlier gaps and what changed since. It never closes an
   epic.
-- `light`: a fix issue with one merged slice, one checker.
+- `light`: a fix issue (labels `bug` and `story`, no sub-issues) with one
+  owner run and one merged slice, one checker.
+
+With `held=unknown`, the line `AUDIT_CONTEXT_NOTE:<N>:held_unknown:<why>`
+before it names the reason, for example the file that cannot be read.
 
 The tool records the mode and the origin commit it fetched for exactly this
 audit; `audit-close` reads the base from it and checks `--mode` against it.

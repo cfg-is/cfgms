@@ -16,7 +16,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/cfgis/cfgms/features/controller/fleet"
-	"github.com/cfgis/cfgms/features/modules/stdlib/script"
 	reportsprovider "github.com/cfgis/cfgms/features/reports/provider"
 	"github.com/cfgis/cfgms/features/tenant"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
@@ -79,7 +78,6 @@ func newStewardReadFixture(t *testing.T) *stewardReadFixture {
 	}})
 
 	// Backing services the by-ID reads need before they reach the tenant decision.
-	server.SetScriptModule(newTestScriptTracker(t), script.NewAuditLogger(1000), script.NewExecutionMonitor())
 	egProvider, err := egsqlite.NewSQLiteEntityGraphProvider(filepath.Join(t.TempDir(), "eg.db"))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = egProvider.Close() })
@@ -130,10 +128,6 @@ func TestRootStewardReads_ByIDCrossingBoundary(t *testing.T) {
 		{"GET /stewards/{id}/config", s.handleGetStewardConfig, f.clientSteward, func(c int) bool { return c != http.StatusUnauthorized }},
 		{"GET /stewards/{id}/config/effective", s.handleGetEffectiveConfig, f.clientSteward, func(c int) bool { return c != http.StatusUnauthorized }},
 		{"GET /stewards/{id}/connection", s.handleGetStewardConnection, f.clientSteward, func(c int) bool { return c == http.StatusOK }},
-		{"GET /stewards/{id}/scripts/executions", s.handleGetScriptExecutions, f.clientSteward, func(c int) bool { return c != http.StatusUnauthorized }},
-		{"GET /stewards/{id}/scripts/executions/{execution_id}", s.handleGetScriptExecution, f.clientSteward, func(c int) bool { return c != http.StatusUnauthorized }},
-		{"GET /stewards/{id}/scripts/metrics", s.handleGetScriptMetrics, f.clientSteward, func(c int) bool { return c != http.StatusUnauthorized }},
-		{"GET /stewards/{id}/scripts/status", s.handleGetScriptStatus, f.clientSteward, func(c int) bool { return c != http.StatusUnauthorized }},
 		{"GET /stewards/{id}/tags", s.handleListStewardTags, f.clientSteward, func(c int) bool { return c != http.StatusUnauthorized }},
 		{"GET /stewards/{id}/compliance", s.handleGetStewardCompliance, f.clientSteward, func(c int) bool { return c != http.StatusUnauthorized }},
 		{"GET /stewards/{id}/compliance/report", s.handleGetStewardComplianceReport, f.clientSteward, func(c int) bool { return c != http.StatusUnauthorized }},

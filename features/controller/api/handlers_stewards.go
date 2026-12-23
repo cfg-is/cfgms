@@ -359,23 +359,16 @@ func appendPeerStewards(stewardList []StewardInfo, durable map[string]*business.
 		if visibility.excludes(string(rec.Status), string(rec.Status), rec.Hidden) {
 			continue
 		}
-		stewardList = append(stewardList, StewardInfo{
-			ID:              rec.ID,
-			TenantID:        rec.TenantID,
-			Version:         rec.Version,
-			Status:          string(rec.Status),
-			LastSeen:        rec.LastSeen,
-			Hidden:          rec.Hidden,
-			LauncherVersion: rec.LauncherVersion,
-			LauncherSHA256:  rec.LauncherSHA256,
-
-			LauncherChangeState:   rec.LauncherChangeState,
-			LauncherChangeVersion: rec.LauncherChangeVersion,
-
-			LauncherDeclaredVersion: rec.LauncherDeclaredVersion,
-			LauncherPlacementState:  rec.LauncherPlacementState,
-			LauncherPlacementError:  rec.LauncherPlacementError,
-		})
+		info := StewardInfo{
+			ID:       rec.ID,
+			TenantID: rec.TenantID,
+			Version:  rec.Version,
+			Status:   string(rec.Status),
+			LastSeen: rec.LastSeen,
+			Hidden:   rec.Hidden,
+		}
+		setLauncherView(&info, business.LauncherReportOf(rec))
+		stewardList = append(stewardList, info)
 	}
 	return stewardList
 }
@@ -502,6 +495,16 @@ func launcherReportOfView(info *StewardInfo) business.LauncherReport {
 	}
 }
 
+// setLauncherView sets the launcher values of the API view from r, a stored
+// launcher report, as they are shown (service.SettledLauncherReport).
+func setLauncherView(info *StewardInfo, r business.LauncherReport) {
+	r = service.SettledLauncherReport(r)
+	info.LauncherVersion, info.LauncherSHA256 = r.LauncherVersion, r.LauncherSHA256
+	info.LauncherChangeState, info.LauncherChangeVersion = r.LauncherChangeState, r.LauncherChangeVersion
+	info.LauncherDeclaredVersion = r.LauncherDeclaredVersion
+	info.LauncherPlacementState, info.LauncherPlacementError = r.LauncherPlacementState, r.LauncherPlacementError
+}
+
 // validatedLauncherReport returns the launcher values the controller validated
 // from stewardID's heartbeats: the registry entry's, with each group it has
 // none of taken from the durable record (applyDurableRecord), or the durable
@@ -509,11 +512,7 @@ func launcherReportOfView(info *StewardInfo) business.LauncherReport {
 func (s *Server) validatedLauncherReport(ctx context.Context, stewardID string) business.LauncherReport {
 	var view StewardInfo
 	if info, ok := s.controllerService.GetStewardInfo(stewardID); ok {
-		r := service.LauncherReportOfInfo(info)
-		view.LauncherVersion, view.LauncherSHA256 = r.LauncherVersion, r.LauncherSHA256
-		view.LauncherChangeState, view.LauncherChangeVersion = r.LauncherChangeState, r.LauncherChangeVersion
-		view.LauncherDeclaredVersion = r.LauncherDeclaredVersion
-		view.LauncherPlacementState, view.LauncherPlacementError = r.LauncherPlacementState, r.LauncherPlacementError
+		setLauncherView(&view, service.LauncherReportOfInfo(info))
 	}
 	applyDurableRecord(&view, s.durableStewardRecord(ctx, stewardID))
 	return launcherReportOfView(&view)
@@ -547,6 +546,8 @@ func applyDurableRecord(info *StewardInfo, rec *business.StewardRecord) {
 		info.LauncherDeclaredVersion = rec.LauncherDeclaredVersion
 		info.LauncherPlacementState, info.LauncherPlacementError = rec.LauncherPlacementState, rec.LauncherPlacementError
 	}
+	// The merged groups can come from both sources; they are shown settled.
+	setLauncherView(info, launcherReportOfView(info))
 }
 
 // attachStewardTags populates Tags (and, from the durable store, health
@@ -911,9 +912,9 @@ func (s *Server) authorizeStewardReadTenant(w http.ResponseWriter, r *http.Reque
 
 // authorizeStewardScopeLenient resolves stewardID's owning tenant the same way
 // handleUpdateStewardConfig does — falling back to the caller's own tenant (never
-// denying outright) when the steward is not known anywhere, since config and
-// script-history endpoints keyed by steward ID can legitimately be queried before a
-// steward first connects — and authorizes it against the caller's ctxkeys.TenantScope
+// denying outright) when the steward is not known anywhere, since config endpoints
+// keyed by steward ID can legitimately be queried before a steward first
+// connects — and authorizes it against the caller's ctxkeys.TenantScope
 // (Issue #4335). Unlike authorizeStewardScope, this never 404s solely because the
 // steward is unknown: an unknown steward resolves to the caller's own tenant, which
 // is always self-authorized, leaving the downstream lookup to decide not-found on
@@ -1414,7 +1415,8 @@ func (s *Server) handleStewardAuthRefresh(w http.ResponseWriter, r *http.Request
 	s.respondJSON(w, http.StatusOK, map[string]string{"steward_id": id, "status": "refresh_requested"})
 }
 
-// handleDeleteStewardConfig handles DELETE /api/v1/stewards/{id}/config
+// handleDeleteStewardConfig handles DELETE /api/v1/stewards/{id}/config. After the
+// delete it records and attempts a sync_config delivery, as a config update does.
 func (s *Server) handleDeleteStewardConfig(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	stewardID := vars["id"]
@@ -1423,6 +1425,13 @@ func (s *Server) handleDeleteStewardConfig(w http.ResponseWriter, r *http.Reques
 
 	if !identifierRegex.MatchString(stewardID) {
 		s.writeErrorResponse(w, http.StatusBadRequest, "Invalid steward ID format", "INVALID_STEWARD_ID")
+		return
+	}
+
+	// The delivery record names the caller as its issuer, so a request with no
+	// acting principal is refused before anything is deleted.
+	principal, ok := s.requireActingPrincipal(w, r)
+	if !ok {
 		return
 	}
 
@@ -1449,6 +1458,10 @@ func (s *Server) handleDeleteStewardConfig(w http.ResponseWriter, r *http.Reques
 	}
 
 	s.logger.Info("Configuration deleted", "steward_id", stewardIDForLog)
+	// The steward pulls its config again, as after a config update: with its last
+	// document gone the controller answers "no configuration" and the steward stops
+	// enforcing the deleted one.
+	s.recordConfigUpdateDelivery(r, principal, stewardID, tenantID, stewardIDForLog, map[string]any{})
 	w.WriteHeader(http.StatusNoContent)
 }
 

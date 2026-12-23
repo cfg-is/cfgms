@@ -5,7 +5,6 @@
 package client
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"strings"
@@ -69,12 +68,29 @@ type launcherConvergeState struct {
 	// async tracks the convergence runs the config-apply path started.
 	async sync.WaitGroup
 
-	// applySeq numbers the declarations the config-apply path observed. A
-	// convergence run that waited for the steward to settle acts only if its
-	// declaration is still the latest one; a later apply runs its own.
-	applySeq atomic.Uint64
+	// runSeq numbers the convergence runs the config-apply path started. A
+	// run that waited for the steward to settle acts only if no later one was
+	// started meanwhile, so the runs of repeated fetches of one declaration
+	// do not all act when the steward settles.
+	runSeq atomic.Uint64
+
+	// gateWaitHook, when set, is called when observeFetched waits for a
+	// placement in progress (placeGate). Test seam.
+	gateWaitHook func()
+
+	// placeGate orders the acceptance of a config fetch against a launcher
+	// placement: placeIfDeclared holds it across its declaration check and
+	// the placement, and observeFetched takes it to record an accepted
+	// fetch. A fetch accepted while a placement runs is therefore recorded
+	// after that placement ended (the change was placed before the fetch was
+	// accepted), and a placement that starts after the acceptance sees it.
+	placeGate sync.Mutex
 
 	mu sync.Mutex
+	// observedSeq is the config fetch sequence number of the newest
+	// declaration observed through observeFetched; an observation of an
+	// older fetch is ignored.
+	observedSeq uint64
 	// warned holds, per warning kind, the value last warned about, so a
 	// condition that holds on every tick is logged at warn level once.
 	warned map[string]string
@@ -87,17 +103,19 @@ type launcherConvergeState struct {
 	declarationChanged bool
 
 	// declared is the latest launcher declaration (possibly empty) this
-	// process observed; declaredSeen is set once it observed one. failure is
+	// process observed and declaredAllow its allow_launcher_downgrade;
+	// declaredSeen is set once it observed one. failure is
 	// the placement failure recorded for a declared version, nil when none.
 	// verdict is set once a convergence run in this process judged the
 	// current declaration: it recorded a failure for it, or cleared it
 	// because the declared launcher runs, a change is pending or the
 	// placement succeeded. A change of declaration resets it. Together they
 	// are the placement report the heartbeat carries.
-	declared     string
-	declaredSeen bool
-	failure      *launcherPlacementFailure
-	verdict      bool
+	declared      string
+	declaredAllow bool
+	declaredSeen  bool
+	failure       *launcherPlacementFailure
+	verdict       bool
 
 	// processStart, when set, replaces stewardProcessStart, and settleAfter,
 	// when set, replaces time.After in the settle wait. Injectable for
@@ -147,16 +165,66 @@ type launcherPlacementFailure struct {
 	reason  string
 }
 
-// observeDeclaration records a launcher declaration seen on a convergence call.
-// A declaration other than the last one observed drops the recorded failure
-// and the verdict: the next convergence run for it reaches its own.
-func (s *launcherConvergeState) observeDeclaration(desired string) {
+// observeFetched records the launcher declaration (empty for a removal) of
+// config fetch fetchSeq and its allow_launcher_downgrade, ordered by fetch: an observation of a fetch older
+// than the newest one observed is ignored. The config-apply path observes a
+// fetch as soon as it accepts it (a verified config, or the controller's "no
+// configuration"), before its apply and before it waits for the config-apply
+// lock, so a placement re-checking its declaration sees it at once. It reports
+// whether this is the first observation of a newer fetch, which starts the
+// config-apply convergence run for that declaration; an ignored observation,
+// or a repeated one of the newest fetch (a convergence tick of its stored
+// config), reports false.
+func (s *launcherConvergeState) observeFetched(fetchSeq uint64, desired string, allowDowngrade bool) (newer bool) {
+	if newer, done := s.observeUnchanged(fetchSeq, desired, allowDowngrade); done {
+		return newer
+	}
+	if !s.placeGate.TryLock() {
+		if hook := s.gateWaitHook; hook != nil {
+			hook()
+		}
+		s.placeGate.Lock()
+	}
+	defer s.placeGate.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if fetchSeq < s.observedSeq {
+		return false
+	}
+	newer = fetchSeq > s.observedSeq
+	s.observedSeq = fetchSeq
+	s.observeLocked(desired, allowDowngrade)
+	return newer
+}
+
+// observeUnchanged is observeFetched for an observation that changes no
+// placement's check: one of an older fetch (ignored), or one that declares
+// what is already declared. It does not wait for a placement in progress and
+// reports done; for any other observation it changes nothing and reports
+// done false.
+func (s *launcherConvergeState) observeUnchanged(fetchSeq uint64, desired string, allowDowngrade bool) (newer, done bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if fetchSeq < s.observedSeq {
+		return false, true
+	}
+	if !s.declaredSeen || s.declared != desired || s.declaredAllow != allowDowngrade {
+		return false, false
+	}
+	newer = fetchSeq > s.observedSeq
+	s.observedSeq = fetchSeq
+	s.observeLocked(desired, allowDowngrade)
+	return newer, true
+}
+
+// observeLocked records desired as the latest launcher declaration, with s.mu
+// held. A declaration other than the last one observed drops the recorded
+// failure and the verdict: the next convergence run for it reaches its own.
+func (s *launcherConvergeState) observeLocked(desired string, allowDowngrade bool) {
 	if s.declaredSeen && desired != s.declared {
 		s.failure, s.verdict = nil, false
 	}
-	s.declared, s.declaredSeen = desired, true
+	s.declared, s.declaredAllow, s.declaredSeen = desired, allowDowngrade, true
 	if !s.declarationSeen {
 		s.declarationSeen, s.firstDeclaration = true, desired
 		return
@@ -164,6 +232,40 @@ func (s *launcherConvergeState) observeDeclaration(desired string) {
 	if desired != s.firstDeclaration {
 		s.declarationChanged = true
 	}
+}
+
+// stillDeclared reports whether desired is the latest launcher declaration
+// this process observed, or no declaration was observed yet. A run that
+// relies on a downgrade authorization (needsAuthorization: an older version
+// than the running launcher, see downgradeReliedOn) needs it to be still
+// declared too. A run for a declaration that was replaced or removed (a
+// halt, a removed configuration) or whose needed downgrade authorization was
+// withdrawn meanwhile places nothing.
+func (s *launcherConvergeState) stillDeclared(desired string, needsAuthorization bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return !s.declaredSeen || (s.declared == desired && (!needsAuthorization || s.declaredAllow))
+}
+
+// downgradeReliedOn reports whether placing desired over the running launcher
+// relies on the declaration's allow_launcher_downgrade: it is set, and
+// desired is not admitted without it (launcherupdate.CheckDowngrade).
+func downgradeReliedOn(desired, running string, allowDowngrade bool) bool {
+	return allowDowngrade && launcherupdate.CheckDowngrade(desired, running, false) != nil
+}
+
+// placeIfDeclared runs place only while desired, with the downgrade
+// authorization when the placement needs it, is still the latest launcher
+// declaration (stillDeclared), holding placeGate across the check and place,
+// and reports errLauncherDeclarationChanged otherwise. No config fetch that
+// changes the declaration is accepted between the check and the end of place.
+func (s *launcherConvergeState) placeIfDeclared(desired string, needsAuthorization bool, place func() error) error {
+	s.placeGate.Lock()
+	defer s.placeGate.Unlock()
+	if !s.stillDeclared(desired, needsAuthorization) {
+		return errLauncherDeclarationChanged
+	}
+	return place()
 }
 
 // rollbackRetryReleased reports whether a rolled-back version may be placed
@@ -270,54 +372,9 @@ func (s *launcherConvergeState) warnOnce(kind, value string) bool {
 	return true
 }
 
-// triggerLauncherConvergence brings the launcher that supervises this steward
-// to the declared steward.upgrade.desired_launcher_version. Each convergence
-// tick calls it, so a steward that was offline converges when it comes back;
-// the config-apply path uses startLauncherConvergence. allowLauncherDowngrade comes from the delivered config
-// only; it authorizes a declared version older than the running launcher.
-//
-// It never fails the caller: every refusal or error is logged and the next
-// tick tries again, except a version whose change rolled back, which is not
-// retried until this process has seen the declaration change (another version
-// or a halt) and name it again. Until this steward process has run
-// LauncherPlacementSettle a tick does nothing and does not wait.
-//
-// A run that ends without placing for a reason an admin must act on records it
-// as the placement failure the heartbeat reports; a run that finds the
-// declared launcher running, a change pending or that places it clears it,
-// and a transient skip (not settled, another run, a steward binary upgrade)
-// leaves it unchanged.
-func (c *TransportClient) triggerLauncherConvergence(ctx context.Context, desiredLauncherVersion string, allowLauncherDowngrade bool) {
-	c.launcherConverge.observeDeclaration(desiredLauncherVersion)
-	c.convergeLauncher(ctx, desiredLauncherVersion, allowLauncherDowngrade)
-}
-
-// triggerLauncherConvergenceForConfig is triggerLauncherConvergence for the
-// convergence tick, whose declaration comes from a snapshot of the last stored
-// config (cfgYAML, cfgVersion) taken before an apply that can run for
-// minutes. When the stored config is no longer that snapshot, a newer config
-// (another declaration, or a halt) arrived meanwhile and its own apply path
-// observes and converges its declaration; the tick then neither observes nor
-// converges the old one, which would bring it back. The check and the
-// observation hold lastConfigMu, so a config stored after the check is
-// observed after this one.
-func (c *TransportClient) triggerLauncherConvergenceForConfig(ctx context.Context, cfgYAML []byte, cfgVersion, desiredLauncherVersion string, allowLauncherDowngrade bool) {
-	c.lastConfigMu.RLock()
-	current := c.lastConfigVersion == cfgVersion && bytes.Equal(c.lastConfigYAML, cfgYAML)
-	if current {
-		c.launcherConverge.observeDeclaration(desiredLauncherVersion)
-	}
-	c.lastConfigMu.RUnlock()
-	if !current {
-		c.logger.Debug("A newer config arrived during the convergence run; launcher convergence left to its apply",
-			"config_version", logging.SanitizeLogValue(cfgVersion))
-		return
-	}
-	c.convergeLauncher(ctx, desiredLauncherVersion, allowLauncherDowngrade)
-}
-
-// startLauncherConvergence is triggerLauncherConvergence for the config-apply
-// path: the declaration is observed now and the convergence runs in a
+// startLauncherConvergence starts the convergence run of the config-apply
+// path for a declaration observeFetched observed when the fetch was accepted
+// (newer is what it returned; false starts nothing). The convergence runs in a
 // goroutine, so a sync_config does not wait for a launcher download. The
 // goroutine's context is the steward's run context when wired and is
 // cancelled when the client disconnects. The running flag keeps it from
@@ -326,20 +383,23 @@ func (c *TransportClient) triggerLauncherConvergenceForConfig(ctx context.Contex
 // On a steward that has not yet run LauncherPlacementSettle, the goroutine
 // first waits until it has, so a steward that has just started places the
 // launcher soon after the startup window instead of on a later tick. After the
-// wait it acts only if no later config apply observed another declaration.
-func (c *TransportClient) startLauncherConvergence(desiredLauncherVersion string, allowLauncherDowngrade bool) {
-	seq := c.launcherConverge.applySeq.Add(1)
-	c.launcherConverge.observeDeclaration(desiredLauncherVersion)
-	if desiredLauncherVersion == "" {
+// wait it acts only if no later run was started and its declaration (with the
+// downgrade authorization when it needs it) is still the latest one accepted:
+// a halt or another version accepted meanwhile ends it, a later fetch of the
+// same declaration whose apply did not start a run does not.
+func (c *TransportClient) startLauncherConvergence(newer bool, desiredLauncherVersion string, allowLauncherDowngrade bool) {
+	if desiredLauncherVersion == "" || !newer {
 		return
 	}
+	run := c.launcherConverge.runSeq.Add(1)
 	ctx, cancel := c.launcherConvergenceContext()
 	c.launcherConverge.async.Add(1)
 	go func() {
 		defer c.launcherConverge.async.Done()
 		defer cancel()
-		if !c.launcherConverge.waitSettled(ctx) || c.launcherConverge.applySeq.Load() != seq {
-			c.logger.Debug("Launcher convergence from the config apply ended before placement (client stopped or a later config arrived)",
+		if !c.launcherConverge.waitSettled(ctx) || c.launcherConverge.runSeq.Load() != run ||
+			!c.launcherConverge.stillDeclared(desiredLauncherVersion, downgradeReliedOn(desiredLauncherVersion, launcherVersionFromEnv(), allowLauncherDowngrade)) {
+			c.logger.Debug("Launcher convergence from the config apply ended before placement (client stopped, a later run started, or the declaration changed)",
 				"desired_launcher_version", logging.SanitizeLogValue(desiredLauncherVersion))
 			return
 		}
@@ -398,23 +458,44 @@ func (c *TransportClient) convergeLauncher(ctx context.Context, desiredLauncherV
 	if !c.launcherPlacementWanted(desiredLauncherVersion, allowLauncherDowngrade) {
 		return
 	}
-	err := c.PlaceLauncher(ctx, desiredLauncherVersion, allowLauncherDowngrade)
+	c.recordPlacementOutcome(ctx, desiredLauncherVersion, c.PlaceLauncher(ctx, desiredLauncherVersion, allowLauncherDowngrade))
+}
+
+// recordPlacementOutcome logs and records the result err of placing desired.
+// A placement that ends with ctx done was interrupted because the client
+// stops (the guard restarting the service stops the steward): it is logged at
+// info level and records nothing; a change it placed is left to its guard,
+// which commits or rolls it back. A placement whose declaration changed
+// during the download placed nothing for a declaration no longer in force: it
+// is logged at debug level and records nothing.
+func (c *TransportClient) recordPlacementOutcome(ctx context.Context, desired string, err error) {
 	if err == nil {
-		c.launcherConverge.clearFailure(desiredLauncherVersion)
-		c.launcherConverge.placedDeclaration(desiredLauncherVersion)
+		c.launcherConverge.clearFailure(desired)
+		c.launcherConverge.placedDeclaration(desired)
+		return
+	}
+	if errors.Is(err, errLauncherDeclarationChanged) {
+		c.logger.Debug("The launcher declaration changed during the download; launcher convergence left to the latest one",
+			"desired_launcher_version", logging.SanitizeLogValue(desired))
+		return
+	}
+	if ctx.Err() != nil {
+		c.logger.Info("Launcher convergence: placement interrupted because the steward is stopping; a placed change is left to its launcher guard",
+			"desired_launcher_version", logging.SanitizeLogValue(desired),
+			"reason", logging.SanitizeLogValue(err.Error()))
 		return
 	}
 	c.logger.Warn("Launcher convergence: placement failed; retrying on the next convergence tick",
-		"desired_launcher_version", logging.SanitizeLogValue(desiredLauncherVersion),
+		"desired_launcher_version", logging.SanitizeLogValue(desired),
 		"error", logging.SanitizeLogValue(err.Error()))
 	switch {
-	case errors.Is(err, errStewardBinaryUpgradeInProgress) || ctx.Err() != nil:
-		// Transient: a steward binary upgrade started, or the client stops.
+	case errors.Is(err, errStewardBinaryUpgradeInProgress):
+		// Transient: a steward binary upgrade started.
 	case errors.Is(err, launcherupdate.ErrChangePending):
 		// A change appeared meanwhile; its guard owns it.
-		c.launcherConverge.clearFailure(desiredLauncherVersion)
+		c.launcherConverge.clearFailure(desired)
 	default:
-		c.launcherConverge.recordFailure(desiredLauncherVersion, launcherPlacementReason(err))
+		c.launcherConverge.recordFailure(desired, launcherPlacementReason(err))
 	}
 }
 
@@ -528,6 +609,11 @@ func launcherPlacementReason(err error) string {
 // launcherPlacementWanted reports whether the declared launcher version should
 // be fetched and placed now. Every check here runs before any download.
 func (c *TransportClient) launcherPlacementWanted(desired string, allowDowngrade bool) bool {
+	if !c.launcherConverge.stillDeclared(desired, downgradeReliedOn(desired, launcherVersionFromEnv(), allowDowngrade)) {
+		c.logger.Debug("The launcher declaration changed before placement; launcher convergence left to the latest one",
+			"desired_launcher_version", logging.SanitizeLogValue(desired))
+		return false
+	}
 	if !stewardBinaryVersionRe.MatchString(desired) || !version.IsSemantic(desired) {
 		c.warnLauncher(launcherWarnInvalid, desired,
 			"desired_launcher_version has an invalid format; launcher convergence skipped")
