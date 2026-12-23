@@ -131,7 +131,9 @@ command type numbers and signing payload versions this build handles, the named
 features of the build (`features`, field 4) and its own steward ID. A feature names a
 behaviour that no command type or payload version shows; this build declares
 `locked_library_run_v1` ([library-script runs](#operator-tools-on-a-locked-steward)
-while locked). It is a message of its own rather than a heartbeat field because
+while locked) and `person_run_verified_v1` (an unlocked steward
+[verifies a person's run signature](#a-persons-run-of-a-library-script-epic-6900) on a
+library script). It is a message of its own rather than a heartbeat field because
 heartbeats go through the controller's admission queues and can be dropped, and a
 declaration must not be.
 
@@ -705,7 +707,7 @@ Stewards send heartbeats at a base interval of **20 seconds**, with **uniform pe
 
 - **NGFW UDP idle timeout survival**: Most Next-Generation Firewalls and NAT devices expire UDP pinholes after 30 s of silence. With a maximum effective interval of 30 s (exclusive), and QUIC keepalives at 20 s, at least one keepalive or heartbeat always fires before the 30 s timeout — keeping the QUIC connection alive through NGFW/NAT devices without requiring shorter (more expensive) keepalives.
 - **Herd prevention**: Jitter prevents 50 k stewards from synchronising their heartbeats, which would create CPU spikes on the controller. Uniform jitter distributes heartbeat load evenly across the 10 s window.
-- **Controller offline threshold**: The controller marks a steward offline after **60 s of silence** (3 missed heartbeats at 20 s base). The 3-miss threshold provides tolerance for transient network blips while detecting genuinely lost stewards within 60–90 s.
+- **Controller offline threshold**: The controller marks a steward offline (`lost`) after **60 s of silence** (3 missed heartbeats at 20 s base). The steward's durable record decides: it holds the heartbeats and connects that any controller node received, so a steward that moves to another node within that time stays online, and one that was already silent when a controller node started or stopped is still marked. A steward that goes silent while its node runs is detected within 60–90 s. A controller that has just started first gives the stewards 6 minutes to reconnect. See [who writes `lost`](controller-operating-model.md#who-writes-lost).
 
 The QUIC `KeepAlivePeriod` is set to **20 s** (aligned with the heartbeat base) so the QUIC layer and application layer cooperate — a QUIC PING fires at 20 s regardless of jitter, ensuring the UDP pinhole never reaches 30 s idle even when the heartbeat fires at its maximum interval.
 
@@ -863,6 +865,8 @@ The steward receives new cfgs via two paths, both arriving over the gRPC data pl
 Either path lands the same outcome: the steward fetches the new cfg, verifies the controller's signature, stores it locally, and triggers a convergence run. Cfgs are signed by the controller's signing certificate — the steward verifies the signature before applying, ensuring cfgs cannot be tampered with in transit or injected by a rogue source.
 
 The steward's signing trust set is de-duplicated by certificate fingerprint. A certificate pushed to it by `push_signing_cert` is applied only if the command is signed by an already-trusted key **and** the certificate chains to the controller CA the steward pins (CodeSigning usage, intermediates taken from the pushed bundle); the command can also name serials to remove with `retire_serials`, never the pushed certificate and never leaving the set empty. See [Certificate Rotation](../security/certificate-rotation.md#steward-trust-set-rules).
+
+The steward receives commands concurrently, so a command signed with a new certificate can arrive while the push that carries that certificate is still being applied. A command whose signature check fails during a push is not refused at once: it waits until the push has ended and is then checked one more time, including the term fence. The wait is at most 10 seconds for one command and at most 8 commands wait at the same time; a command over either limit is refused as `unauthenticated`, unless a push applied during the wait already changed the trust set, in which case it is checked again at the time limit. Waiting commands are checked one at a time, in the order in which their first check failed, so two pushes in short order are both applied. A steward that enters report-only mode refuses its waiting commands. Only a failed check of the command signature waits. With no push in progress such a command is refused at once, and a failed script or operator signature check never waits.
 
 In a controller cluster any node can sign what the steward verifies, because every node signs with the same shared certificate; a steward enrolled through one node keeps working when it reconnects through another. Three things reach the steward as `push_signing_cert` commands, each signed by a key the steward already trusts: a rotation (the new certificate, added to the trust set), the move of an existing cluster to the shared certificate (a legacy node key is replaced by the shared certificate once the steward confirms it, and the controller records the confirmation), and a retirement or emergency revoke (`retire_serials` names the serials to remove). A steward that was offline for any of these receives them in the single push it gets when it reconnects, so the order of connections never matters. While a cluster is moving to the shared certificate, a steward that has not yet confirmed and trusts only a legacy node key rejects commands signed by the shared key until its confirmation completes; see [Cluster Signing Identity Migration](../operations/cluster-signing-migration.md#transition-window).
 
@@ -1131,6 +1135,72 @@ command:
   Unlike the X.509 path, WebAuthn verification has no "no CA roots configured"
   relaxation: the public key has no other source, so it fails closed rather than silently
   skipping verification.
+
+#### A Person's Run of a Library Script (Epic #6900)
+
+A person who runs a library script now signs that exact run. The signed content
+(`operatorpayload.LibraryRunContent`) holds the script id, the SHA-256 of the exact
+script bytes, the interpreter (`shell`), the parameter values the person gave and,
+when there are any, the names of the parameters whose values the controller fills at
+dispatch (DNA-bound parameters), as a sorted `controller_parameters` list. A name is
+either a signed value or a controller-filled name, never both. A run with no
+controller-filled names encodes byte for byte as it did before the list existed, so a
+steward that predates it verifies the same bytes. The envelope around the content
+binds the signed target stewards, a single-use nonce, an expiry and the execution
+context, and its shell is the reserved value `library-script-run`. The proof travels
+under `run_signature_algorithm`, `run_signature_value` and `run_signature_public_key`
+(X.509) or the `webauthn_*` params, never under the publisher signature params.
+
+The signature covers the script id, the exact script bytes, the interpreter, the
+parameter values, the controller-filled parameter names, the target stewards, the
+nonce, the expiry and the execution context. It does not cover the run timeout or an
+API scope (`required_api_scope`); the controller sets both outside the signed run.
+
+A steward of this build verifies a person's signature over the run, before the script
+starts, whenever a command carries one: a locked steward
+[requires one](#operator-tools-on-a-locked-steward), and an unlocked steward verifies
+one when the command carries it (`verifyLibraryScript`,
+`features/steward/commands/execute_script.go`):
+
+- The publisher signature over the script bytes must still verify against the
+  trusted keys, as for every library script; a person's run does not replace it.
+- When any `run_signature_*` or `webauthn_*` param is present, the proof must verify
+  in full: through the same routine and the same trust as an inline script on an
+  unlocked steward (the controller CA roots, the signer roster and the revocation
+  manifest), with the envelope shell `library-script-run` over the content the steward
+  rebuilds from the script bytes, interpreter, `script_id` and parameters it is about
+  to run. The steward must be a signed target, the envelope must not be expired or
+  valid for more than five minutes, and its nonce must be unused. A proof that is
+  present but incomplete or fails any check refuses the command.
+- Without a proof (a schedule, an event or a grant run) the publisher signature alone
+  decides, as before.
+
+**Controller-filled parameters.** The command's `parameters` param holds every value
+the script is given: the person's signed values plus one value for each
+controller-filled name. The `controller_parameters` param lists those names (a list
+of strings). The steward takes the listed values out of the delivered set, rebuilds
+the content from the rest and the listed names, and verifies it, so the signature
+binds the names: a value under any name that is neither signed nor listed, a listed
+name the person did not sign, a signed value relabelled as controller-filled, or a
+dropped list all fail verification. A listed name with no delivered value is refused:
+the person signed that the controller fills it. The script receives every delivered
+value. A locked steward refuses any run that lists controller-filled names
+(`library_run_controller_param`): while locked it runs only values the person signed.
+
+An unlocked steward of this build declares `person_run_verified_v1` in its
+[capability declaration](#capability-declaration-issue-6310). An unlocked steward
+without it checks only the publisher signature and ignores a person's proof. The
+controller sends a person's run proof with a person's run now; at this revision it
+forwards the proof only to a locked steward and does not yet read this feature.
+
+**What this does not protect.** On an unlocked steward the controller decides whether
+a proof is attached: a library command without one is checked against the publisher
+signature only, so a compromised controller can send a publisher-signed library
+script with parameters, targets and an API scope of its choosing and no person's
+proof, and the unlocked steward runs it. A person's signature therefore does not
+protect an unlocked steward against a compromised controller; it binds only a run
+that carries it. A locked steward refuses any library script without a person's
+signature and any library run with an API scope.
 
 Residual-risk profile (Issue #3695's own note, restated here for the verifying side): a
 WebAuthn private key is hardware-bound and never exists server-side at all, so the
@@ -1769,9 +1839,10 @@ handler has no verifier or fallback of its own.
 
 **Library-script runs.** A locked steward runs a library script only when the
 command carries a person's signature over that exact run. The signed content
-(`operatorpayload.LibraryRunContent`) holds the script id, the SHA-256 of the exact
-script bytes, the interpreter (`shell`) and the parameter values (at most 64, each a
-string). The envelope around it binds the signed target stewards, a single-use
+(`operatorpayload.LibraryRunContent`, described under
+[A Person's Run of a Library Script](#a-persons-run-of-a-library-script-epic-6900))
+holds the script id, the SHA-256 of the exact script bytes, the interpreter (`shell`)
+and the parameter values (at most 64, each a string). The envelope around it binds the signed target stewards, a single-use
 nonce, an expiry of at most five minutes and the execution context, and its shell
 is the reserved value `library-script-run`. The proof is an X.509 signature under
 `run_signature_algorithm`, `run_signature_value` and `run_signature_public_key`, or a
@@ -1787,8 +1858,9 @@ The publisher signature a library command carries (`signature_algorithm`,
 allowed and never read while locked, and a valid person signature sent under those
 keys is refused. The `environment` param is never read. A library run is refused
 when it asks for an API scope (a non-empty `required_api_scope`; a locked steward
-starts no API relay), carries a param outside its allowlist, has a non-string
-`script_id`, names a reserved envelope shell (`library-script-run`, `steward-action`,
+starts no API relay), carries a param outside its allowlist, lists parameters the
+controller fills (a non-empty or malformed `controller_parameters`; a locked steward
+runs only values the person signed), has a non-string `script_id`, names a reserved envelope shell (`library-script-run`, `steward-action`,
 `terminal-open`, `workflow-version`) as its interpreter, or carries no person
 signature. A schedule, an event or a grant run carries none, so it is refused. An
 inline script whose shell is `library-script-run` is refused too, so a person's
@@ -1811,6 +1883,20 @@ nothing is sent, the job is not ended and the queue entry stays dispatched. The
 queue's maintenance sweep, every 5 minutes, re-queues a dispatched entry that has
 had no completion for the dispatch timeout (1 hour by default), so the run is
 tried again after about an hour.
+
+The controller sends a person-signed run only for a person's run now whose execute
+request carried a verified `run_signature` naming the steward
+([Run Now of a Library Script](controller-operating-model.md#run-now-of-a-library-script));
+it forwards the proof intact with exactly the signed parameter values. Any other
+library run for a locked steward that declares the feature (a schedule, event or grant
+run, or a run now without a signature for that steward) ends `failed` with result code
+`locked_run_unsigned`, a signed run whose signature expired before the controller
+could send it also ends `locked_run_unsigned`, with the text that the person's
+signature for this run expired and the run must be started again, and a signed run
+of a script with a DNA-bound parameter ends `locked_run_dna_parameter`; in each case
+nothing is sent. The retry of an idempotent run never carries the person's
+signature, so a locked steward is never sent a retry (it ends `failed`, with the
+text that an earlier attempt ran).
 
 Each command passes these steps in order; the first failure refuses it:
 
@@ -1864,6 +1950,7 @@ keys:
 | `library_script` | A library run with no person signature (no proof, or only the publisher signature), one whose signature does not verify for this exact run (changed script, interpreter, parameters, targets or execution context; replayed nonce; expired; signer not trusted, not in the roster or revoked), more than 64 parameters, a non-string `script_id`, or a reserved envelope shell other than `library-script-run` as its interpreter; also a `script_id` or non-empty `required_api_scope` on a command that is not a library run |
 | `library_run_api_scope` | A library run with a non-empty `required_api_scope` |
 | `library_run_param` | A library run carrying a param outside its allowlist |
+| `library_run_controller_param` | A library run whose `controller_parameters` lists any name, or is not a list of strings |
 | `library_run_shell` | An `execute_script` whose `shell` is `library-script-run` |
 | `envelope_ttl` | An inline script or library run whose expiry is more than five minutes ahead |
 

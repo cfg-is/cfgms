@@ -76,7 +76,8 @@ const (
 const caInitService = "ha-ca-init"
 
 // haServiceContainers maps the Compose services this suite starts to their
-// container names, for log capture when a service fails to come up.
+// container names, for log capture when a service fails to come up and for
+// StartService.
 var haServiceContainers = map[string]string{
 	"controller-east":    "controller-east",
 	"controller-central": "controller-central",
@@ -378,7 +379,8 @@ const maxStartRepeats = 2
 
 // databaseLookupFailure is in the log of a controller that exited because the
 // DNS service of the container network did not answer for the database. In
-// production the service unit starts such a controller again.
+// production the service unit starts such a controller again. The host entries
+// of the controllers (x-ha-hosts in the compose file) should prevent it.
 const databaseLookupFailure = "lookup " + sharedDatabaseService
 
 // retryStart reports whether a failed start step may run again: at least one
@@ -657,9 +659,20 @@ func (h *DockerComposeHelper) StopService(ctx context.Context, service string) e
 	return h.serviceCommand(ctx, "stop", service)
 }
 
-// StartService starts a stopped service of the cluster
+// StartService starts a stopped controller again. It starts the container and
+// not the Compose service: `docker compose start` looks for the depends_on
+// services in its own project, and the shared database can belong to another
+// one (see sharedDatabaseContainer).
 func (h *DockerComposeHelper) StartService(ctx context.Context, service string) error {
-	return h.serviceCommand(ctx, "start", service)
+	container, ok := haServiceContainers[service]
+	if !ok {
+		return fmt.Errorf("failed to start %s: not a service with a known container", service)
+	}
+	// #nosec G204 -- fixed argv; container is a value of a package-level map.
+	if output, err := exec.CommandContext(ctx, "docker", "start", container).CombinedOutput(); err != nil {
+		return fmt.Errorf("failed to start %s: %w\nOutput: %s", container, err, output)
+	}
+	return nil
 }
 
 // RestartService restarts a specific service in the cluster
@@ -712,6 +725,8 @@ func (h *DockerComposeHelper) GetServiceStatus(ctx context.Context, services ...
 func (h *DockerComposeHelper) WaitForServices(ctx context.Context, timeout time.Duration, services ...string) error {
 	deadline := time.Now().Add(timeout)
 
+	var missing []string
+	var statusErr error
 	for time.Now().Before(deadline) {
 		select {
 		case <-ctx.Done():
@@ -719,26 +734,27 @@ func (h *DockerComposeHelper) WaitForServices(ctx context.Context, timeout time.
 		default:
 		}
 
-		status, err := h.GetServiceStatus(ctx, services...)
-		if err != nil {
+		var status map[string]bool
+		if status, statusErr = h.GetServiceStatus(ctx, services...); statusErr != nil {
 			time.Sleep(2 * time.Second)
 			continue
 		}
 
-		allRunning := true
-		for _, service := range services {
-			if !status[service] {
-				allRunning = false
-				break
-			}
-		}
-
-		if allRunning {
+		missing = slices.DeleteFunc(slices.Clone(services), func(service string) bool { return status[service] })
+		if len(missing) == 0 {
 			return nil
 		}
 
 		time.Sleep(2 * time.Second)
 	}
 
-	return fmt.Errorf("services did not start within %v", timeout)
+	var logs strings.Builder
+	for _, service := range missing {
+		output, err := h.GetContainerLogs(ctx, service)
+		if err != nil {
+			output = err.Error()
+		}
+		fmt.Fprintf(&logs, "\n--- %s logs ---\n%s", service, tailLines(output, containerLogTailLines))
+	}
+	return errors.Join(fmt.Errorf("services did not start within %v, not running: %v%s", timeout, missing, logs.String()), statusErr)
 }

@@ -32,7 +32,9 @@ containers, networks and volumes of the run. The header of the script lists the 
 engine settings.
 
 The `go test` limit is 60 minutes for the whole suite: each test starts its own
-three-node cluster. No other target starts these clusters: `make test-e2e-ci`,
+three-node cluster. The longest measured run took 28 minutes (rootless podman on
+a busy host, 2026-12-23); a run with Docker on the same host took 22 minutes.
+No other target starts these clusters: `make test-e2e-ci`,
 `make test-integration-unified` and the default suites of
 `make test-validator-docker` leave the package out, and targets that run it with
 `-short` skip every test that needs a cluster.
@@ -57,6 +59,12 @@ key per controller, which belongs to that tenant.
 `TestHASeededRegionKey_ReachesSuiteRoutes` in `features/controller/server` checks
 without containers that the key reaches the HA, workflow and push routes. When
 the suite calls a new route that needs no connected steward, add it to that test.
+
+The HA containers and the runner have fixed host entries (`x-ha-hosts` in
+`docker-compose.test.yml`), because the name service of a podman network can time
+out on a busy host. A new shared service of the cluster needs an entry there.
+The suite reuses running database, object store and OpenBao containers; remove
+them once when their address in the compose file has changed.
 
 A refused request is an error with its HTTP status in the test output. It never
 counts as a cluster without a leader.

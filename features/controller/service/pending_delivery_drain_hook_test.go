@@ -17,6 +17,7 @@ import (
 	"github.com/cfgis/cfgms/features/controller/commands"
 	"github.com/cfgis/cfgms/features/controller/service"
 	stewardcommands "github.com/cfgis/cfgms/features/steward/commands"
+	"github.com/cfgis/cfgms/features/tenant"
 	"github.com/cfgis/cfgms/pkg/cert"
 	cpinterfaces "github.com/cfgis/cfgms/pkg/controlplane/interfaces"
 	grpcCP "github.com/cfgis/cfgms/pkg/controlplane/providers/grpc"
@@ -36,6 +37,26 @@ import (
 func newDrainHookTestStores(t *testing.T) (business.CommandStore, business.StewardStore) {
 	t.Helper()
 	return newSQLiteDrainHookStores(t)
+}
+
+// newDrainHookTestTenants returns a real tenant hierarchy that holds the tenants the
+// drain hook tests put their stewards in, both directly below root.
+func newDrainHookTestTenants(t *testing.T) *tenant.Manager {
+	t.Helper()
+	tenants := tenant.NewManager(pkgtesting.SetupTestStorage(t).GetTenantStore(), nil)
+	createTestTenants(t, tenants,
+		&tenant.TenantRequest{ID: "root"},
+		&tenant.TenantRequest{ID: "tenant-a", ParentID: "root"},
+		&tenant.TenantRequest{ID: "tenant-shared", ParentID: "root"})
+	return tenants
+}
+
+func createTestTenants(t *testing.T, tenants *tenant.Manager, reqs ...*tenant.TenantRequest) {
+	t.Helper()
+	for _, req := range reqs {
+		_, err := tenants.CreateTenant(context.Background(), req)
+		require.NoError(t, err)
+	}
 }
 
 // newDrainHookTestPublisher starts a real memory.Provider server/client pair
@@ -112,7 +133,7 @@ func TestPendingDeliveryDrainHook_OnConnect_RedeliversPendingRecord(t *testing.T
 		DeliveryStatus: business.DeliveryStatusPending,
 	}))
 
-	hook := service.NewPendingDeliveryDrainHook(commandStore, stewardStore, nil, logging.NewNoopLogger())
+	hook := service.NewPendingDeliveryDrainHook(commandStore, stewardStore, newDrainHookTestTenants(t), nil, logging.NewNoopLogger())
 	hook.SetPublisher(publisher)
 
 	require.NoError(t, hook.OnConnect(ctx, "steward-1"))
@@ -141,7 +162,7 @@ func TestPendingDeliveryDrainHook_OnConnect_NoopWithoutPublisher(t *testing.T) {
 	}))
 
 	// publisher deliberately nil: construction may happen before commands.Publisher exists.
-	hook := service.NewPendingDeliveryDrainHook(commandStore, stewardStore, nil, logging.NewNoopLogger())
+	hook := service.NewPendingDeliveryDrainHook(commandStore, stewardStore, newDrainHookTestTenants(t), nil, logging.NewNoopLogger())
 	require.NoError(t, hook.OnConnect(ctx, "steward-1"))
 
 	rec, err := commandStore.GetCommandRecord(ctx, "cmd-1")
@@ -154,7 +175,7 @@ func TestPendingDeliveryDrainHook_OnConnect_UnknownStewardIsNoop(t *testing.T) {
 	commandStore, stewardStore := newDrainHookTestStores(t)
 	publisher, _ := newDrainHookTestPublisher(t, "steward-ghost")
 
-	hook := service.NewPendingDeliveryDrainHook(commandStore, stewardStore, publisher, logging.NewNoopLogger())
+	hook := service.NewPendingDeliveryDrainHook(commandStore, stewardStore, newDrainHookTestTenants(t), publisher, logging.NewNoopLogger())
 	// steward-ghost was never registered in stewardStore, so its tenant cannot
 	// be resolved: OnConnect must not error, and must not attempt an unscoped read.
 	require.NoError(t, hook.OnConnect(ctx, "steward-ghost"))
@@ -183,7 +204,7 @@ func TestPendingDeliveryDrainHook_OnConnect_NeverDrainsAnotherStewardsRecords(t 
 		DeliveryStatus: business.DeliveryStatusPending,
 	}))
 
-	hook := service.NewPendingDeliveryDrainHook(commandStore, stewardStore, publisherA, logging.NewNoopLogger())
+	hook := service.NewPendingDeliveryDrainHook(commandStore, stewardStore, newDrainHookTestTenants(t), publisherA, logging.NewNoopLogger())
 
 	// steward-a connects; only steward-a's own (empty) backlog may be drained.
 	require.NoError(t, hook.OnConnect(ctx, "steward-a"))
@@ -215,7 +236,7 @@ func TestPendingDeliveryDrainHook_OnConnect_RedeliversUnderRecordID(t *testing.T
 		DeliveryStatus: business.DeliveryStatusPending,
 	}))
 
-	hook := service.NewPendingDeliveryDrainHook(commandStore, stewardStore, nil, logging.NewNoopLogger())
+	hook := service.NewPendingDeliveryDrainHook(commandStore, stewardStore, newDrainHookTestTenants(t), nil, logging.NewNoopLogger())
 	hook.SetPublisher(publisher)
 	require.NoError(t, hook.OnConnect(ctx, "steward-1"))
 
@@ -282,7 +303,7 @@ func TestPendingDeliveryDrainHook_RedeliveryRejectedAsDuplicate(t *testing.T) {
 	handler.Wait()
 
 	require.NoError(t, commandStore.UpdateDeliveryStatus(ctx, "cmd-dup-1", business.DeliveryStatusPending, ""))
-	hook := service.NewPendingDeliveryDrainHook(commandStore, stewardStore, nil, logging.NewNoopLogger())
+	hook := service.NewPendingDeliveryDrainHook(commandStore, stewardStore, newDrainHookTestTenants(t), nil, logging.NewNoopLogger())
 	hook.SetPublisher(publisher)
 	require.NoError(t, hook.OnConnect(ctx, "steward-1"))
 
@@ -394,11 +415,12 @@ type lateChain struct {
 	hooks      []service.SlottedConnectHook
 }
 
-func newLateChain(commandStore business.CommandStore, stewardStore business.StewardStore) *lateChain {
+func newLateChain(t *testing.T, commandStore business.CommandStore, stewardStore business.StewardStore) *lateChain {
+	t.Helper()
 	c := &lateChain{
 		nonSigning: map[service.ConnectHookSlot]*countingHook{},
 		signing:    map[service.ConnectHookSlot]*signingProbeHook{},
-		drain:      service.NewPendingDeliveryDrainHook(commandStore, stewardStore, nil, logging.NewNoopLogger()),
+		drain:      service.NewPendingDeliveryDrainHook(commandStore, stewardStore, newDrainHookTestTenants(t), nil, logging.NewNoopLogger()),
 	}
 	for _, slot := range []service.ConnectHookSlot{
 		service.SlotRegistry, service.SlotCompletionReconcile, service.SlotRouting, service.SlotLockdown, service.SlotRepair,
@@ -463,7 +485,7 @@ func TestLateDeclarationReplacesFloor(t *testing.T) {
 		TenantID: "tenant-a", DeliveryStatus: business.DeliveryStatusPending,
 	}))
 
-	chain := newLateChain(commandStore, stewardStore)
+	chain := newLateChain(t, commandStore, stewardStore)
 	entry := &lateHook{}
 	var replay atomic.Pointer[service.LateDeclarationReplay]
 	f := newCapFixture(t, stewardID, stewardStore, capConfig{
@@ -602,7 +624,7 @@ func runSilentSteward(t *testing.T, stewardID string, build func(*lateChain) *se
 		RegisteredAt: time.Now().UTC(), LastSeen: time.Now().UTC(),
 	}))
 
-	chain := newLateChain(commandStore, stewardStore)
+	chain := newLateChain(t, commandStore, stewardStore)
 	entry := &lateHook{}
 	f := newCapFixture(t, stewardID, stewardStore, capConfig{
 		grace: silentGrace,
@@ -875,7 +897,7 @@ func newLateEnv(t *testing.T, gated bool) *lateEnv {
 	})
 	require.NoError(t, err)
 
-	env.chain = newLateChain(cmds, stewardStore)
+	env.chain = newLateChain(t, cmds, stewardStore)
 	env.drain = env.chain.drain
 	env.chain.setPublisher(publisher)
 	env.drain.SetSigningResolver(env.resolver)

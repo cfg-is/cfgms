@@ -105,6 +105,27 @@ func TestServer_RunManagerOpensAnEncryptedCommandText(t *testing.T) {
 	assert.Equal(t, "echo golden", got.InlineContent)
 }
 
+// goldenTriggerConfig is the stored configuration that
+// TestSealedTriggerStore_StoredFormIsFixed in features/controller/run opens.
+const goldenTriggerConfig = `{"cfgms_sealed_trigger_config":{"v":1,"kid":"3287bd6148cd1ef0","nonce":"XQU9cS8obc6DRPmm","ciphertext":"OtXtpbbwofEJNwzLm05RYEORa3V3zBFeF5EBgCNzCZ7t/gl8PXHSEIxiKJHmf9o0AMF5uw/R+t1xug0YGEfWOLEQSwvdFiNRGuUfXX2E8vpz81wj0FoStw1s8Ux5rL19HO/IN0vugwEMBSD24mp4TGbDHv8tBIfWdjbf+1K4ipq7vxrD4Qhgms5oNsRPeptBg3xc/lX2mhRV9ZEalhz6z4/slQ1220xM8qq1STB9sKL5KLcQ75x+dYXGtcVUJ44M72Q0aFmngW8WXevaelGHL5QY7FYPSy2ZY0wTM60ArS8tXPOfQke1vWl9jfehYoDKB+30KTA5iEMWenUhXSGw17Rg6DqmEGdeCNzHxfqkdt4MMZgVeEGDi9u36ZNmEUYbL2S0HHvMFhSXUDo="},"path":0}`
+
+// A started controller opens an encrypted trigger configuration through the trigger
+// manager New builds.
+func TestServer_TriggerManagerOpensAnEncryptedConfiguration(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv("CFGMS_SECRETS_REPO_PATH", filepath.Join(t.TempDir(), "secrets"))
+	srv, _ := relayWiringStart(t, relayWiringConfig(t))
+	createGoldenKey(t, srv.routerSecretStore)
+	require.NoError(t, srv.storageManager.GetTriggerStore().StoreTrigger(ctx, &business.TriggerRecord{
+		ID: "trigger-golden", TenantID: "tenant-x", Name: "golden", Type: "schedule", Status: "inactive",
+		WorkflowName: "wf", ConfigPayload: []byte(goldenTriggerConfig),
+	}))
+
+	got, err := srv.triggerManager.LoadTriggerForFire(ctx, "trigger-golden")
+	require.NoError(t, err)
+	assert.Equal(t, map[string]interface{}{"param_token": "golden"}, got.Variables)
+}
+
 // initializeRunManager builds a run manager that opens an encrypted command text
 // with the key from the secret store it is given, in both deployment modes.
 func TestInitializeRunManager_OpensAnEncryptedCommandText(t *testing.T) {

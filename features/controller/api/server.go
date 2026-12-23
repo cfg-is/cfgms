@@ -1899,6 +1899,8 @@ func (s *Server) SetWorkflowHandler(h *WorkflowHandler) {
 	}
 	// Epic #6900: script-run-<id> is derived from the script library whenever it runs.
 	h.scriptRuns = s
+	// Epic #6900: a run now of a library script may carry the person's run signature.
+	h.runSignatures = s
 	// ADR-036 Amendment 3: the trigger manager checks and audits every set-up.
 	s.installTriggerSetup(h)
 	workflowRouter := s.apiRouter.PathPrefix("/workflows").Subrouter()

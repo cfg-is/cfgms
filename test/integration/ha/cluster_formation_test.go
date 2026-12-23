@@ -204,6 +204,7 @@ func waitForHealthy(ctx context.Context, url string, timeout time.Duration) erro
 		return fmt.Errorf("invalid URL %s: %w", url, err)
 	}
 
+	var dialErr error
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		select {
@@ -213,8 +214,9 @@ func waitForHealthy(ctx context.Context, url string, timeout time.Duration) erro
 		}
 
 		// Try to connect to the gRPC port to verify server is running
-		conn, err := net.DialTimeout("tcp", u.Host, 2*time.Second)
-		if err == nil {
+		var conn net.Conn
+		conn, dialErr = net.DialTimeout("tcp", u.Host, 2*time.Second)
+		if dialErr == nil {
 			_ = conn.Close()
 			return nil
 		}
@@ -222,7 +224,7 @@ func waitForHealthy(ctx context.Context, url string, timeout time.Duration) erro
 		time.Sleep(2 * time.Second)
 	}
 
-	return fmt.Errorf("controller at %s did not become healthy within %v", url, timeout)
+	return fmt.Errorf("controller at %s did not become healthy within %v: %w", url, timeout, dialErr)
 }
 
 // getAPIKeyForURL returns the appropriate API key based on the controller URL
@@ -313,8 +315,9 @@ func getControllerState(url string) (ControllerInstance, error) {
 
 // clusterObservation is what one sweep over controllers saw.
 type clusterObservation struct {
-	Healthy int
-	Leaders []ControllerInstance
+	Healthy  int
+	Leaders  []ControllerInstance
+	Problems []error // why a controller was not reached or gave no state
 }
 
 // pollLogf is t.Logf for an Eventually condition. A condition that is still
@@ -334,6 +337,7 @@ func observeCluster(ctx context.Context, t *testing.T, healthTimeout time.Durati
 	var seen clusterObservation
 	for _, url := range urls {
 		if err := waitForHealthy(ctx, url, healthTimeout); err != nil {
+			seen.Problems = append(seen.Problems, err)
 			continue
 		}
 		seen.Healthy++
@@ -341,6 +345,7 @@ func observeCluster(ctx context.Context, t *testing.T, healthTimeout time.Durati
 		instance, err := getControllerState(url)
 		if err != nil {
 			pollLogf(t, "state of %s: %v", url, err)
+			seen.Problems = append(seen.Problems, fmt.Errorf("%s: %w", url, err))
 			continue
 		}
 		if instance.IsLeader {
@@ -399,15 +404,19 @@ func failOverLeader(ctx context.Context, t *testing.T, helper *DockerComposeHelp
 	require.NoError(t, helper.StopService(ctx, leader.Name))
 
 	others := otherURLs(urls, leader.URL)
-	var newLeader ControllerInstance
-	require.Eventually(t, func() bool {
-		seen := observeCluster(ctx, t, 5*time.Second, others)
-		if seen.Healthy != len(others) || len(seen.Leaders) != 1 {
-			return false
+	var seen clusterObservation
+	for deadline := time.Now().Add(within); ; time.Sleep(time.Second) {
+		seen = observeCluster(ctx, t, 5*time.Second, others)
+		if time.Now().After(deadline) {
+			require.FailNow(t, "no other controller took over from "+leader.Name,
+				"within %v; last look: %d of %d healthy, %d leaders, problems: %v",
+				within, seen.Healthy, len(others), len(seen.Leaders), errors.Join(seen.Problems...))
 		}
-		newLeader = seen.Leaders[0]
-		return true
-	}, within, time.Second, "no other controller took over from %s", leader.Name)
+		if seen.Healthy == len(others) && len(seen.Leaders) == 1 {
+			break
+		}
+	}
+	newLeader := seen.Leaders[0]
 
 	require.NoError(t, helper.StartService(ctx, leader.Name))
 	t.Logf("New leader: %s", newLeader.Name)

@@ -290,7 +290,8 @@ func (s *Server) scopeDispatchSelector(w http.ResponseWriter, r *http.Request, e
 	return filter, true
 }
 
-// resolveDispatchStewards resolves the filter against the fleet and applies the
+// resolveDispatchStewards resolves the filter against the fleet, leaves out the
+// stewards that can never receive an upgrade (fleet.Reachable) and applies the
 // per-steward tenant decision.
 func (s *Server) resolveDispatchStewards(w http.ResponseWriter, r *http.Request, filter fleet.Filter) ([]fleet.StewardResult, bool) {
 	stewards, err := s.fleetQuery.Search(r.Context(), filter)
@@ -300,6 +301,7 @@ func (s *Server) resolveDispatchStewards(w http.ResponseWriter, r *http.Request,
 		return nil, false
 	}
 
+	stewards = fleet.OnlyReachable(stewards)
 	if len(stewards) == 0 {
 		s.writeErrorResponse(w, http.StatusForbidden,
 			"No stewards match the given selector within the caller's tenant scope",

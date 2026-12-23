@@ -74,6 +74,7 @@ DEFAULT_SUITES=(controller_integration postgres fleet compat)
 VALID_SUITES=("${DEFAULT_SUITES[@]}" ha)
 ENGINE="docker"
 RUNNER_CMD=()
+RUNNER_HOST_ARGS=()
 PODMAN_SOCK=""
 PROJECT=""
 
@@ -240,7 +241,7 @@ use_engine() {
 # runner_run_command <engine> <repo_dir> <docker_gid> [podman_socket] fills
 # RUNNER_CMD with the run command up to and including the image name. Under
 # podman the socket (default PODMAN_SOCK) is mounted at /var/run/docker.sock and
-# the gid is unused.
+# the gid is unused. RUNNER_HOST_ARGS goes in before the image name.
 runner_run_command() {
     local engine="$1" repo="$2" gid="$3" sock="${4:-${PODMAN_SOCK:-}}"
     case "$engine" in
@@ -263,7 +264,7 @@ runner_run_command() {
             if [[ "$uid" != 1001 ]]; then
                 RUNNER_CMD+=(--user "$uid:$gids" -e HOME=/tmp)
             fi
-            RUNNER_CMD+=(cfgms-test-runner)
+            RUNNER_CMD+=(${RUNNER_HOST_ARGS[@]+"${RUNNER_HOST_ARGS[@]}"} cfgms-test-runner)
             ;;
         podman)
             if [[ -z "$sock" ]]; then
@@ -279,7 +280,7 @@ runner_run_command() {
                 -w "$repo" -e CFGMS_TEST_INTEGRATION=1 -e GITHUB_ACTIONS=true
                 -e CFGMS_TEST_CONTAINER_ENGINE=podman
                 -e DOCKER_BUILDKIT=0 -e COMPOSE_BAKE=false
-                cfgms-test-runner)
+                ${RUNNER_HOST_ARGS[@]+"${RUNNER_HOST_ARGS[@]}"} cfgms-test-runner)
             ;;
         *)
             echo "unknown engine '$engine'" >&2
@@ -313,6 +314,24 @@ set -e
 bash scripts/go-fetch-retry.sh mod download
 go test -v -race -timeout=60m ./test/integration/ha/...
 SCRIPT
+}
+
+# ha_host_args fills RUNNER_HOST_ARGS with one --add-host per entry of x-ha-hosts
+# in docker-compose.test.yml, so that the HA tests reach the cluster without the
+# name service of the container network. An empty list fails.
+ha_host_args() {
+    local entry
+    RUNNER_HOST_ARGS=()
+    while IFS= read -r entry; do
+        RUNNER_HOST_ARGS+=(--add-host "$entry")
+    done < <(awk '
+        /^x-ha-hosts:/ { on = 1; next }
+        on && /^  - / { gsub(/["\047]/, "", $2); print $2; next }
+        /^[^ #]/ { on = 0 }' docker-compose.test.yml)
+    if [[ ${#RUNNER_HOST_ARGS[@]} -eq 0 ]]; then
+        echo "validator-docker-tier: no x-ha-hosts entries in docker-compose.test.yml" >&2
+        return 1
+    fi
 }
 
 # compose_services prints one line per service of docker-compose.test.yml:
@@ -592,6 +611,7 @@ suite_controller_integration() {
 
 suite_ha() {
     preflight_suite ha || return 1
+    ha_host_args || return 1
     step "ha: pre-pull base images ($ENGINE)"
     prepull_base_images
     step "ha: test infrastructure"

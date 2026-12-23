@@ -223,6 +223,7 @@ type Server struct {
 	clusterAwareSender              *internaldelivery.ClusterAwareSender        // ADR-031 Decision 3, Issue #3764: dispatch-path cluster fallback; nil outside cluster mode
 	admissionQueues                 *ingestAdmissionQueues                      // Issue #3759: per-tenant ingest admission gates, split by bucket-key trust level
 	heartbeatService                *heartbeat.Service
+	lostSweep                       *heartbeat.LostSweep // marks silent steward records lost; built when the heartbeat service starts
 	commandPublisher                *commands.Publisher
 	registrationTokenStore          pkgRegistration.Store
 	dataPlaneProvider               dataplaneInterfaces.DataPlaneProvider
@@ -479,10 +480,6 @@ func resolveWORMMarkerRoot(cfg *config.Config) string {
 	return filepath.Join(cfg.DataDir, "audit-worm-pending")
 }
 
-// makeHeartbeatStatusChangeCallback builds the OnStatusChange closure wired into
-// the heartbeat.Service. When a steward's liveness state changes, the callback
-// persists the new status to the durable StewardStore so that cfg steward list
-// and GET /api/v1/stewards reflect the change without a restart (Issue #2463).
 // newHeartbeatReceivedHook builds the per-heartbeat hook: it drains the steward's
 // pending jobs, persists its health reasons (written only when the set changes,
 // Issue #5651) and, when a routing table is configured, refreshes the steward's
@@ -808,6 +805,13 @@ func recordRoutingHeartbeat(routingStore business.RoutingStore, localNodeID, ste
 	}
 }
 
+// makeHeartbeatStatusChangeCallback builds the OnStatusChange closure wired into
+// the heartbeat.Service. When a steward's liveness state changes, the callback
+// persists the new status to the durable StewardStore so that cfg steward list
+// and GET /api/v1/stewards reflect the change without a restart (Issue #2463).
+// A steward that went silent here becomes lost only when its record is silent too
+// (heartbeat.RecordSilent): a newer heartbeat in it means a peer node serves the
+// steward. A record that cannot be read is left to heartbeat.LostSweep.
 func makeHeartbeatStatusChangeCallback(store business.StewardStore, logger logging.Logger) heartbeat.StatusChangeCallback {
 	return func(sid string, healthy bool, status heartbeat.StewardStatus) {
 		if healthy {
@@ -826,6 +830,17 @@ func makeHeartbeatStatusChangeCallback(store business.StewardStore, logger loggi
 		} else {
 			logger.Warn("Steward heartbeat failed", "steward_id", logging.SanitizeLogValue(sid), "status", status.Status)
 			if store == nil {
+				return
+			}
+			rec, getErr := store.GetSteward(context.Background(), sid)
+			if getErr != nil {
+				logger.Warn("Heartbeat lost: failed to read the steward record",
+					"steward_id", logging.SanitizeLogValue(sid), "error", logging.SanitizeLogValue(getErr.Error()))
+				return
+			}
+			if !heartbeat.RecordSilent(rec, time.Now()) {
+				logger.Info("Steward not marked lost: its record is not silent past the offline threshold",
+					"steward_id", logging.SanitizeLogValue(sid), "record_status", string(rec.Status))
 				return
 			}
 			// Lost is only a valid successor of registered/active; a revoked,
@@ -2484,14 +2499,8 @@ func (w *apiWiring) wireSigningRotation() {
 		logger.Info("Signing rotation service wired to HTTP API server (Issue #1816)")
 
 		// Issue #4795: the retirement sweep and the emergency revoke share one
-		// service. In a cluster only the node holding lease-backed authority
-		// sweeps; HasLeadership(), never the raw Raft flag. A nil haManager is
-		// single-node mode, which is always authoritative.
-		var hasLeadership func() bool
-		if s.haManager != nil {
-			hasLeadership = s.haManager.HasLeadership
-		}
-		s.signingRetirementSvc = service.NewSigningRetirementService(w.signingRotationSvc, hasLeadership, logger)
+		// service.
+		s.signingRetirementSvc = service.NewSigningRetirementService(w.signingRotationSvc, s.leadershipGate(), logger)
 		s.signingRetirementSvc.SetAuditManager(s.auditManager)
 		httpServer.SetSigningRetirementService(s.signingRetirementSvc)
 	}
@@ -2749,6 +2758,7 @@ func (w *apiWiring) wireWorkflow() error {
 		FireAuthorizer:    s.httpServer,
 		FireAuditor:       s.httpServer,
 		ParamBindings:     s.httpServer.ScriptParamBindings,
+		OperatorManifests: s.httpServer.BuildWebAuthnManifestForSteward,
 
 		ContentPermissions: s.httpServer.WorkflowStepPermissions,
 		ResumeGuard:        s.httpServer.ResumeRunGuard,
@@ -3300,6 +3310,10 @@ type workflowScriptDeps struct {
 	// (api.Server.ScriptParamBindings). When nil
 	// a script step resolves parameters with no admin bindings.
 	ParamBindings func(ctx context.Context, tenantID, scriptID string) (map[string]string, error)
+	// OperatorManifests builds the signed WebAuthn roster manifest a steward verifies
+	// a person's WebAuthn run signature against (api.Server.BuildWebAuthnManifestForSteward).
+	// When nil a WebAuthn run signature is not recorded and a locked target gets nothing.
+	OperatorManifests func(ctx context.Context, stewardID string) (string, error)
 	// ContentPermissions reads the permission list a person set on a workflow version
 	// (api.Server.WorkflowStepPermissions). The engine resolves it at each start and
 	// resume and runs a step only when its permission is on the list. When nil every
@@ -3328,6 +3342,7 @@ func newWorkflowScriptExecutor(deps workflowScriptDeps) *workflownodes.ScriptSte
 		executor.SetApprover(deps.ScriptApprover)
 	}
 	executor.SetParamBindingLookup(deps.ParamBindings)
+	executor.SetOperatorManifestLookup(deps.OperatorManifests)
 	executor.SetRunManager(deps.Runs)
 	return executor
 }
@@ -3479,7 +3494,7 @@ func initializeWorkflowHandler(
 	// manager was built from implements no trigger store, which left triggers in
 	// memory only: every trigger was lost on restart.
 	triggerMgr := workflowtrigger.NewControllerTriggerManager(nil, adapter)
-	triggerMgr.SetPersistence(storageManager.GetTriggerStore(), secrets)
+	triggerMgr.SetPersistence(controllerrun.NewSealedTriggerStore(storageManager.GetTriggerStore(), secrets, logger), secrets)
 	// The outcome of each fire is stored on the trigger; set before anything fires.
 	adapter.recorder = triggerMgr
 
@@ -3853,6 +3868,7 @@ func (s *Server) startTransportServices() error {
 			return fmt.Errorf("failed to start heartbeat service: %w", err)
 		}
 		s.logger.Info("Heartbeat monitoring service started")
+		s.startLostSweep()
 	}
 
 	// Start command publisher
@@ -3880,6 +3896,33 @@ func (s *Server) startTransportServices() error {
 		s.logger.Info("Script relay handler started")
 	}
 	return nil
+}
+
+// leadershipGate returns the check that lets only one node of a cluster run a
+// background loop: lease-backed authority (HasLeadership, never the raw Raft flag). It
+// is nil without an haManager: a single node is always authoritative.
+func (s *Server) leadershipGate() func() bool {
+	if s.haManager == nil {
+		return nil
+	}
+	return s.haManager.HasLeadership
+}
+
+// lostSweepConfig binds the lost sweep to the server's steward store and leadership.
+func (s *Server) lostSweepConfig() heartbeat.LostSweepConfig {
+	return heartbeat.LostSweepConfig{
+		Store: s.storageManager.GetStewardStore(), HasLeadership: s.leadershipGate(), Logger: s.logger,
+	}
+}
+
+// startLostSweep starts the sweep that marks silent steward records lost.
+func (s *Server) startLostSweep() {
+	cfg := s.lostSweepConfig()
+	if cfg.Store == nil {
+		return
+	}
+	s.lostSweep = heartbeat.NewLostSweep(cfg)
+	s.lostSweep.Start(ctxkeys.WithSystem(context.Background()))
 }
 
 // startExpiryJobs starts the background expiry jobs (Issue #1697).
@@ -4283,8 +4326,8 @@ func (s *Server) stopControlAndDataPlanes() {
 	}
 }
 
-// stopCommandAndHeartbeatServices stops the command publisher and the
-// heartbeat service.
+// stopCommandAndHeartbeatServices stops the command publisher, the lost sweep and
+// the heartbeat service.
 func (s *Server) stopCommandAndHeartbeatServices() {
 	// Stop command publisher
 	if s.commandPublisher != nil {
@@ -4292,6 +4335,14 @@ func (s *Server) stopCommandAndHeartbeatServices() {
 		defer cancel()
 		if err := s.commandPublisher.Stop(ctx); err != nil {
 			s.logger.Warn("Failed to stop command publisher", "error", err)
+		}
+	}
+
+	if s.lostSweep != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := s.lostSweep.Stop(ctx); err != nil {
+			s.logger.Warn("Failed to stop lost sweep", "error", logging.SanitizeLogValue(err.Error()))
 		}
 	}
 
@@ -5366,7 +5417,7 @@ func newConnectHooks(in *controlPlaneInputs, connRegistry registry.Registry, ste
 	// immediately rather than waiting for the next dispatch attempt. publisher
 	// is nil here (commands.Publisher does not exist yet — same init-cycle
 	// break as signingRotationSvc) and wired in via SetPublisher once it does.
-	drainHook := service.NewPendingDeliveryDrainHook(in.storageManager.GetCommandStore(), stewardStore, nil, logger)
+	drainHook := service.NewPendingDeliveryDrainHook(in.storageManager.GetCommandStore(), stewardStore, in.storageManager.GetTenantStore(), nil, logger)
 	hooks := &connectHooks{routingStore: routingStore, routingHook: routingHook, drainHook: drainHook}
 	if in.certManager == nil {
 		hooks.slotted = []service.SlottedConnectHook{

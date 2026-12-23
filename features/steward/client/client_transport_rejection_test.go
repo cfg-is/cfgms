@@ -27,7 +27,9 @@ type rejectionHarness struct {
 	responses chan *cpTypes.Response
 }
 
-func newRejectionHarness(t *testing.T) *rejectionHarness {
+// newRejectionControlPlane returns a started client-mode control plane for stewardID
+// and the responses that its controller side receives.
+func newRejectionControlPlane(t *testing.T, stewardID string) (*memory.Provider, chan *cpTypes.Response) {
 	t.Helper()
 	ctx := context.Background()
 
@@ -36,7 +38,7 @@ func newRejectionHarness(t *testing.T) *rejectionHarness {
 	require.NoError(t, server.Initialize(ctx, map[string]interface{}{"bus": bus}))
 	require.NoError(t, server.Start(ctx))
 	client := memory.New(memory.ModeClient)
-	require.NoError(t, client.Initialize(ctx, map[string]interface{}{"bus": bus, "steward_id": rejectionTestSteward}))
+	require.NoError(t, client.Initialize(ctx, map[string]interface{}{"bus": bus, "steward_id": stewardID}))
 	require.NoError(t, client.Start(ctx))
 	t.Cleanup(func() {
 		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -45,11 +47,17 @@ func newRejectionHarness(t *testing.T) *rejectionHarness {
 		_ = server.Stop(stopCtx)
 	})
 
-	responses := make(chan *cpTypes.Response, 8)
+	responses := make(chan *cpTypes.Response, 16)
 	require.NoError(t, server.SubscribeResponses(ctx, func(_ context.Context, resp *cpTypes.Response) error {
 		responses <- resp
 		return nil
 	}))
+	return client, responses
+}
+
+func newRejectionHarness(t *testing.T) *rejectionHarness {
+	t.Helper()
+	client, responses := newRejectionControlPlane(t, rejectionTestSteward)
 
 	handler, err := commands.New(&commands.Config{
 		StewardID:      rejectionTestSteward,

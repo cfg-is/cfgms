@@ -194,7 +194,7 @@ func SynthesizeCommandRun(
 	if err != nil {
 		return "", fmt.Errorf("synthesize command run: fleet search: %w", err)
 	}
-	return SynthesizeCommandRunForDevices(ctx, manager, executionQueue, devices, tenantID, createdBy, filter,
+	return SynthesizeCommandRunForDevices(ctx, manager, executionQueue, fleet.OnlyReachable(devices), tenantID, createdBy, filter,
 		inlineContent, shell, params, commandSignature, nil, targets, nonce, expiresAt, timeout)
 }
 

@@ -4,13 +4,13 @@
 package commands
 
 import (
-	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"maps"
 	"runtime"
+	"slices"
 	"strconv"
-	"strings"
 	"testing"
 	"time"
 
@@ -45,9 +45,12 @@ type libRun struct {
 	body     string
 	shell    string
 	params   map[string]string
-	targets  []string
-	nonce    string
-	expires  time.Time
+	// controller holds the values the controller fills at dispatch, by name: the
+	// person signs the names, the command delivers the values.
+	controller map[string]string
+	targets    []string
+	nonce      string
+	expires    time.Time
 }
 
 func newLibRun(t *testing.T) libRun {
@@ -68,6 +71,7 @@ func (r libRun) content(t *testing.T) []byte {
 	sum := sha256.Sum256([]byte(r.body))
 	c, err := operatorpayload.LibraryRunContent(operatorpayload.LibraryRun{
 		ScriptID: r.scriptID, ScriptSHA256: hex.EncodeToString(sum[:]), Shell: r.shell, Parameters: r.params,
+		ControllerParameters: r.controllerNames(),
 	})
 	require.NoError(t, err)
 	return c
@@ -80,8 +84,17 @@ func (r libRun) envelope(t *testing.T) operatorpayload.Envelope {
 	}
 }
 
+// controllerNames are the sorted names of r's controller-filled parameters.
+func (r libRun) controllerNames() []string {
+	if len(r.controller) == 0 {
+		return nil
+	}
+	return slices.Sorted(maps.Keys(r.controller))
+}
+
 // deliveryParams are the params of a library command carrying r's script, shell,
-// parameters and envelope coordinates, without any proof.
+// parameters (the signed values and the controller-filled ones) and envelope
+// coordinates, without any proof.
 func (r libRun) deliveryParams(id string) map[string]interface{} {
 	p := map[string]interface{}{
 		"execution_id":   "exec-" + id,
@@ -92,12 +105,18 @@ func (r libRun) deliveryParams(id string) map[string]interface{} {
 		"nonce":          r.nonce,
 		"expires_at":     r.expires.UTC().Format(time.RFC3339),
 	}
-	if r.params != nil {
-		params := make(map[string]interface{}, len(r.params))
+	if r.params != nil || r.controller != nil {
+		params := make(map[string]interface{}, len(r.params)+len(r.controller))
 		for k, v := range r.params {
 			params[k] = v
 		}
+		for k, v := range r.controller {
+			params[k] = v
+		}
 		p["parameters"] = params
+	}
+	if names := r.controllerNames(); names != nil {
+		p[controllerParametersParam] = names
 	}
 	return p
 }
@@ -398,6 +417,34 @@ func TestLockedLibraryRun_APIScopeRefused(t *testing.T) {
 	lh.requireRanWith(t, "greeting=hello-locked")
 }
 
+// A locked steward runs only values the person signed: a signed run naming
+// parameters the controller fills is refused under its own key, before any
+// verification, even though the signature over it is valid.
+func TestLockedLibraryRun_ControllerParametersRefused(t *testing.T) {
+	t.Run("signed names with delivered values", func(t *testing.T) {
+		lh := newLockedHarness(t, newLockedFx(t, false), harnessOpts{})
+		r := newLibRun(t)
+		r.controller = map[string]string{"site_code": "dna-value"}
+		err := lh.libraryRefusal(t, lh.libraryRunCmd(t, "lr-ctl", r), "library_run_controller_param")
+		assert.ErrorIs(t, err, errLibraryRunControllerParam)
+		assert.Zero(t, lh.trust.RefusalCount("library_script"))
+	})
+	t.Run("a malformed list", func(t *testing.T) {
+		lh := newLockedHarness(t, newLockedFx(t, false), harnessOpts{})
+		p := lh.x509RunParams(t, "lr-ctl-bad", newLibRun(t))
+		p[controllerParametersParam] = "site_code"
+		lh.requireLibraryRefused(t, lh.fx.sign(t, lockedCmd("lr-ctl-bad", cpTypes.CommandExecuteScript, p)), "library_run_controller_param")
+	})
+	t.Run("an empty list names none and runs", func(t *testing.T) {
+		lh := newLockedHarness(t, newLockedFx(t, false), harnessOpts{})
+		p := lh.x509RunParams(t, "lr-ctl-empty", newLibRun(t))
+		p[controllerParametersParam] = []string{}
+		require.NoError(t, lh.handle(lh.fx.sign(t, lockedCmd("lr-ctl-empty", cpTypes.CommandExecuteScript, p))))
+		lh.h.Wait()
+		lh.requireRanWith(t, "greeting=hello-locked")
+	})
+}
+
 func TestLockedLibraryRun_UnknownParamRefused(t *testing.T) {
 	lh := newLockedHarness(t, newLockedFx(t, false), harnessOpts{})
 	p := lh.x509RunParams(t, "lr-unknown", newLibRun(t))
@@ -463,38 +510,6 @@ func TestLockedLibraryRun_InlineEnvelopePresentedAsLibraryRunRefused(t *testing.
 		p["parameters"] = map[string]interface{}{"greeting": "hello-locked"}
 		lh.requireLibraryRefused(t, fx.sign(t, lockedCmd("lr-inl-wa", cpTypes.CommandExecuteScript, p)), "library_script")
 	})
-}
-
-// On an unlocked steward a person run proof is neither required nor read: the
-// publisher signature against TrustedKeys decides, as before.
-func TestLibraryRun_UnlockedIgnoresPersonRunProof(t *testing.T) {
-	f := newLibraryRunFixture(t)
-	body := echoScriptBody("unlocked-library")
-	withRunProof := func(p map[string]interface{}) map[string]interface{} {
-		p["run_signature_algorithm"] = "rsa-sha256"
-		p["run_signature_value"] = "bm90LWEtc2lnbmF0dXJl"
-		p["run_signature_public_key"] = "not a certificate"
-		return p
-	}
-
-	signed := withRunProof(map[string]interface{}{
-		"script_id": "lib-1", "script_content": base64.StdEncoding.EncodeToString([]byte(body)), "shell": platformShell(),
-		"signature_algorithm": "rsa-sha256", "signature_value": sigTestSignRSASHA256(t, f.key, []byte(body)),
-		"signature_public_key": sigTestPubKeyPEM(f.key), "execution_id": "u-lib-1",
-	})
-	require.NoError(t, f.handler.HandleCommand(context.Background(), testSignedCommandWithParams("u-lib-1", cpTypes.CommandExecuteScript, signed)))
-	f.handler.Wait()
-	evt := f.completed()
-	require.NotNil(t, evt)
-	stdout, _ := evt.Details["stdout"].(string)
-	assert.True(t, strings.Contains(stdout, "unlocked-library"))
-
-	unsigned := withRunProof(map[string]interface{}{
-		"script_id": "lib-1", "script_content": base64.StdEncoding.EncodeToString([]byte(body)), "shell": platformShell(),
-		"execution_id": "u-lib-2",
-	})
-	err := f.handler.HandleCommand(context.Background(), testSignedCommandWithParams("u-lib-2", cpTypes.CommandExecuteScript, unsigned))
-	assert.ErrorIs(t, err, ErrUnauthenticatedCommand)
 }
 
 // Every reserved envelope shell is refused as the interpreter of a library run, even
