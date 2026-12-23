@@ -17,6 +17,7 @@ import (
 	"github.com/cfgis/cfgms/features/tenant"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/session"
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -214,6 +215,108 @@ func TestHandleFleetHealth_FleetQueryError_SanitizesErrorLog(t *testing.T) {
 		assert.NotContains(t, v, "\n", "raw newline from the fleet query error reached the logger unsanitized")
 		assert.NotContains(t, v, "\r", "raw carriage return from the fleet query error reached the logger unsanitized")
 	}
+}
+
+// TestSilentSteward_LostInEveryFleetView: a steward that goes silent while the node that
+// serves it keeps running is lost in its durable record only. The list, the detail, the
+// fleet health counts and a selector all show it lost, and active again after contact.
+// The real service and steward store are read through the server's own fleet query.
+func TestSilentSteward_LostInEveryFleetView(t *testing.T) {
+	contacts := map[string]func(server *Server, id string){
+		"heartbeat": func(server *Server, id string) {
+			require.True(t, server.controllerService.RecordHeartbeat(id, "v1.0", time.Now()))
+		},
+		"connect": func(server *Server, id string) { server.controllerService.EnsureSteward(id, "", "active") },
+	}
+	for name, contact := range contacts {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			server := setupTestServer(t)
+			seedTenantTree(t, server)
+			st := wireSharedStewardStore(t, server)
+			id := registerTestStewardWithDNA(t, server, map[string]string{"hostname": "h-silent", "os": "linux"}, "msp-a")
+			seedSteward(t, st, &business.StewardRecord{ID: id, TenantID: "msp-a", Status: business.StewardStatusRegistered})
+			server.controllerService.EnsureSteward(id, "", "active")
+			key := NewEphemeralTestKey(t, server, []string{"steward:read", "steward:list"}, "msp-a", 5*time.Minute)
+
+			assertStatus := func(want string, health fleetHealthData) {
+				t.Helper()
+				code, detail := getStewardJSON(t, server, key, id)
+				require.Equal(t, http.StatusOK, code)
+				assert.Equal(t, want, detail.Status, "detail")
+				assert.Equal(t, map[string]string{id: want}, listedStatuses(t, server, key, ""), "list")
+				assert.Equal(t, map[string]string{id: want}, listedStatuses(t, server, key, "?q=name:h-silent"), "list with a selector")
+				assert.Equal(t, health, extractFleetHealth(t, getFleetHealthWithTenant(server, "msp-a")), "fleet health")
+				matched, err := server.fleetQuery.Count(ctx, fleet.Filter{Status: want})
+				require.NoError(t, err)
+				assert.Equal(t, 1, matched, "fleet query for status %s", want)
+			}
+			assertStatus("active", fleetHealthData{Healthy: 1})
+
+			// The write of the heartbeat monitor: the record only.
+			moved, err := st.TransitionStewardStatus(ctx, id, business.StewardStatusLost,
+				business.StewardStatusRegistered, business.StewardStatusActive)
+			require.NoError(t, err)
+			require.True(t, moved)
+			assertStatus("lost", fleetHealthData{Unreachable: 1})
+
+			contact(server, id)
+			assertStatus("active", fleetHealthData{Healthy: 1})
+		})
+	}
+}
+
+// TestLateLostRecord_KeepsServedStewardActive: a lost that another node wrote before this
+// node's latest heartbeat does not hide the steward in the list, the detail or its
+// compliance: each passes the entry's last contact.
+func TestLateLostRecord_KeepsServedStewardActive(t *testing.T) {
+	ctx := context.Background()
+	server := setupTestServer(t)
+	seedTenantTree(t, server)
+	st := wireSharedStewardStore(t, server)
+	id := registerTestStewardWithDNA(t, server, map[string]string{"hostname": "h-moved", "os": "linux"}, "msp-a")
+	seedSteward(t, st, &business.StewardRecord{ID: id, TenantID: "msp-a", Status: business.StewardStatusActive})
+	require.True(t, server.controllerService.RecordHeartbeat(id, "v1.0", time.Now()))
+	moved, err := st.TransitionStewardStatus(ctx, id, business.StewardStatusLost, business.StewardStatusActive)
+	require.NoError(t, err)
+	require.True(t, moved)
+	rec, err := st.GetSteward(ctx, id)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { return time.Now().After(rec.LastSeen) }, 5*time.Second, time.Millisecond)
+
+	// Within the store write interval: the record stays lost.
+	require.True(t, server.controllerService.RecordHeartbeat(id, "v1.0", time.Now()))
+
+	rec, err = st.GetSteward(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, business.StewardStatusLost, rec.Status, "precondition: the heartbeat was not written")
+	key := NewEphemeralTestKey(t, server, []string{"steward:read", "steward:list"}, "msp-a", 5*time.Minute)
+	code, detail := getStewardJSON(t, server, key, id)
+	require.Equal(t, http.StatusOK, code)
+	assert.Equal(t, "active", detail.Status, "detail")
+	assert.Equal(t, map[string]string{id: "active"}, listedStatuses(t, server, key, ""), "list")
+	info, ok := server.fleetStewardInfo(httptest.NewRequest(http.MethodGet, "/", nil), id)
+	require.True(t, ok)
+	assert.Equal(t, "active", info.Status, "compliance")
+}
+
+// listedStatuses returns the status of each steward GET /api/v1/stewards lists, by ID.
+func listedStatuses(t *testing.T, server *Server, key, query string) map[string]string {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/stewards"+query, nil)
+	req.Header.Set("X-API-Key", key)
+	rec := httptest.NewRecorder()
+	server.router.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var resp struct {
+		Data []StewardInfo `json:"data"`
+	}
+	require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
+	out := make(map[string]string, len(resp.Data))
+	for _, s := range resp.Data {
+		out[s.ID] = s.Status
+	}
+	return out
 }
 
 // fleetTestStewardProvider backs MemoryQuery with a fixed steward list for resolve tests.

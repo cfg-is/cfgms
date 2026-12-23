@@ -385,10 +385,12 @@ func resolveComposedWorkflow(ctx context.Context, execution *WorkflowExecution, 
 
 // resolveBoundCall resolves name for a run whose verified Publication binds its calls:
 // exactly the version execution's binding names, through exact, in the tenant that owns
-// execution's definition (returned), whose canonical content hash must be the bound hash
-// (matchesBinding); the version then passes check (when set), which verifies its own
-// Publication now. A name the Publication binds no version of is ErrCalledWorkflowNotBound;
-// a bound version that is gone or is not the bound content is ErrCalledWorkflowNotVerified.
+// execution's definition (returned), whose canonical content hash and own workflow
+// bindings hash must be the bound ones (matchesBinding); the version then passes check
+// (when set), which verifies its own Publication now. A name the Publication binds no
+// version of is ErrCalledWorkflowNotBound; a bound version that is gone, is not the bound
+// content or whose own workflow bindings do not hash to the bound bindings hash is
+// ErrCalledWorkflowNotVerified.
 func resolveBoundCall(ctx context.Context, execution *WorkflowExecution, exact WorkflowVersionResolver,
 	check ComposedWorkflowCheck, name string) (*VersionedWorkflow, string, error) {
 	if execution.TenantID == "" {
