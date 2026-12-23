@@ -774,11 +774,56 @@ type SignedCommand struct {
 	// serialised to JSON.
 	UnmappedWireType *int32 `json:"-"`
 
+	// Position is the command's place in the order of its control stream, set by the
+	// provider on receipt. It is nil for a command that no provider received and for
+	// one received in report-only, where no push is accepted. Never transmitted on the
+	// wire or serialised to JSON.
+	Position *StreamPosition `json:"-"`
+
 	// SignerChainPEM is the controller's signer certificate chain, with the root
 	// as the last element, set at signing time. The gRPC provider strips it unless
 	// the target steward is locked down, so unlocked traffic is unchanged on the
 	// wire. It is outside the signed payload; the receiver validates it itself.
 	SignerChainPEM []byte `json:"signer_chain_pem,omitempty"`
+}
+
+// StreamPosition orders a received command against the push_signing_cert commands of
+// its control stream. The provider's receive loop sets it, because commands are handed
+// to the handler concurrently and the stream order is lost from then on. The methods
+// accept a nil receiver.
+type StreamPosition struct {
+	earlierEnded <-chan struct{}
+	endPush      func()
+}
+
+var noEarlierPush = func() <-chan struct{} {
+	ended := make(chan struct{})
+	close(ended)
+	return ended
+}()
+
+// NewStreamPosition returns a position. earlierEnded is closed when every push that came
+// before the command has ended; nil means there is none. endPush ends the command's own
+// place and must be safe to call more than once; it is nil for a command that is no push.
+func NewStreamPosition(earlierEnded <-chan struct{}, endPush func()) *StreamPosition {
+	return &StreamPosition{earlierEnded: earlierEnded, endPush: endPush}
+}
+
+// EarlierPushesEnded returns a channel that is closed when every push that came before
+// the command on the stream has ended: applied, failed or refused. It is never nil.
+func (p *StreamPosition) EarlierPushesEnded() <-chan struct{} {
+	if p == nil || p.earlierEnded == nil {
+		return noEarlierPush
+	}
+	return p.earlierEnded
+}
+
+// EndPush reports that the push has ended, so that later commands stop waiting for it.
+// It does nothing for a command that is no push, and when it is called again.
+func (p *StreamPosition) EndPush() {
+	if p != nil && p.endPush != nil {
+		p.endPush()
+	}
 }
 
 // commandSigningPayload is the version-1 canonical form used when signing/verifying
