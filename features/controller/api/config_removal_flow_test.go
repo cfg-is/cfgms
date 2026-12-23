@@ -184,7 +184,7 @@ func pendingDelivery(t *testing.T, driver *controllerapi.LauncherRolloutDriver, 
 			pending = append(pending, d)
 		}
 	}
-	require.Len(t, pending, 1, "the halt's config sync waits for the steward")
+	require.Len(t, pending, 1, "one config sync waits for the steward")
 	return pending[0]
 }
 
@@ -300,6 +300,7 @@ type flowRelay struct {
 	pc       net.PacketConn
 	upstream *net.UDPAddr
 	refuse   atomic.Bool
+	silent   atomic.Bool
 
 	mu       sync.Mutex
 	sessions map[string]*net.UDPConn
@@ -324,12 +325,19 @@ func (r *flowRelay) addr() string { return r.pc.LocalAddr().String() }
 // while on is set.
 func (r *flowRelay) refuseNewConnections(on bool) { r.refuse.Store(on) }
 
+// dropAll drops every datagram in both directions while on is set: the connection is
+// dead and neither end has noticed yet.
+func (r *flowRelay) dropAll(on bool) { r.silent.Store(on) }
+
 func (r *flowRelay) serve() {
 	buf := make([]byte, 64*1024)
 	for {
 		n, from, err := r.pc.ReadFrom(buf)
 		if err != nil {
 			return
+		}
+		if r.silent.Load() {
+			continue
 		}
 		if up := r.session(from); up != nil {
 			_, _ = up.Write(buf[:n])
@@ -364,6 +372,9 @@ func (r *flowRelay) back(up *net.UDPConn, to net.Addr) {
 		n, err := up.Read(buf)
 		if err != nil {
 			return
+		}
+		if r.silent.Load() {
+			continue
 		}
 		_, _ = r.pc.WriteTo(buf[:n], to)
 	}

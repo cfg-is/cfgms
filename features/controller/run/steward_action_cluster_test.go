@@ -12,6 +12,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"sync"
@@ -107,17 +108,21 @@ type clusterNode struct {
 	audit   *auditLog
 }
 
+func clusterDSN() string {
+	port := os.Getenv("CFGMS_TEST_DB_PORT")
+	if port == "" {
+		port = "5432"
+	}
+	return fmt.Sprintf("host=localhost port=%s dbname=cfgms_test user=cfgms_test password=%s sslmode=disable",
+		port, testutil.GetTestDBPassword())
+}
+
 func newClusterStorage(t *testing.T) *interfaces.StorageManager {
 	t.Helper()
 	if testing.Short() {
 		t.Skip("skipping PostgreSQL-backed test in short mode")
 	}
-	port := os.Getenv("CFGMS_TEST_DB_PORT")
-	if port == "" {
-		port = "5432"
-	}
-	dsn := fmt.Sprintf("host=localhost port=%s dbname=cfgms_test user=cfgms_test password=%s sslmode=disable",
-		port, testutil.GetTestDBPassword())
+	dsn := clusterDSN()
 	db, err := sql.Open("postgres", dsn)
 	require.NoError(t, err)
 	if err := db.Ping(); err != nil {
@@ -145,6 +150,7 @@ func newClusterNode(t *testing.T, secrets run.TestSecretBackend, holdsSession fu
 		run.NewSharedQueueStore(sm.GetExecutionQueueStore(), secretStore, logger), nil, 0)
 	t.Cleanup(queue.Stop)
 	manager := run.NewManager(run.NewSharedRunStore(sm.GetScriptRunStore(), secretStore, logger), queue)
+	t.Cleanup(func() { _ = manager.Close() })
 
 	cp := &clusterCP{}
 	audit := &auditLog{}
@@ -223,6 +229,24 @@ func TestStewardAction_AcceptedOnOneNodeDeliveredAndCompletedOnAnother(t *testin
 	assert.Equal(t, run.RunKindStewardAction, r.Kind)
 }
 
+// storeInOlderFormat rewrites the payload of a queued execution as a node of the
+// previous version stores it.
+func storeInOlderFormat(t *testing.T, queue *script.ExecutionQueue, executionID string) {
+	t.Helper()
+	entry, err := queue.LookupEntry(executionID)
+	require.NoError(t, err)
+	payload, err := json.Marshal(entry)
+	require.NoError(t, err)
+	db, err := sql.Open("postgres", clusterDSN())
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	res, err := db.Exec(`UPDATE cfgms_execution_queue SET payload = $1::jsonb WHERE execution_id = $2`, string(payload), executionID)
+	require.NoError(t, err)
+	n, err := res.RowsAffected()
+	require.NoError(t, err)
+	require.EqualValues(t, 1, n)
+}
+
 // The result of an execution is recorded on its run by a node that cannot load the
 // sealing key, also while the device has a sealed entry that node cannot read.
 func TestDispatch_ResultIsRecordedBesideAnEntryTheNodeCannotRead(t *testing.T) {
@@ -234,6 +258,10 @@ func TestDispatch_ResultIsRecordedBesideAnEntryTheNodeCannotRead(t *testing.T) {
 		[]fleet.StewardResult{{ID: device, TenantID: "tenant-x"}}, "tenant-x", "admin", fleet.Filter{},
 		"hostname", script.ShellBash, nil, nil, nil, nil, "", time.Time{}, 0)
 	require.NoError(t, err)
+	jobs, err := nodeA.manager.ListRunJobs(ctx, runID)
+	require.NoError(t, err)
+	require.Len(t, jobs, 1)
+	storeInOlderFormat(t, nodeA.queue, jobs[0].ExecutionID)
 	keyless := newClusterNode(t, secrets.WithoutKeyFile(t), func(id string) bool { return id == device })
 	keyless.d.OnHeartbeat(device)
 	require.Eventually(t, func() bool { return len(keyless.cp.sentCommands()) == 1 }, 5*time.Second, 20*time.Millisecond)
@@ -256,7 +284,7 @@ func TestDispatch_ResultIsRecordedBesideAnEntryTheNodeCannotRead(t *testing.T) {
 	r, err := nodeA.manager.GetRun(ctx, runID)
 	require.NoError(t, err)
 	assert.Equal(t, run.RunStatusCompleted, r.Status)
-	jobs, err := nodeA.manager.ListRunJobs(ctx, runID)
+	jobs, err = nodeA.manager.ListRunJobs(ctx, runID)
 	require.NoError(t, err)
 	require.Len(t, jobs, 1)
 	assert.Equal(t, "HOST", jobs[0].Output)

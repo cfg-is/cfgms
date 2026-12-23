@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -209,9 +210,8 @@ func (s *Server) listStewardsBySelector(w http.ResponseWriter, r *http.Request, 
 }
 
 // selectorListFilter parses the ?q= selector and enforces the caller's tenant
-// subtree on it — identical to handleResolveSelector (same grammar, same
-// boundary, same 403 CROSS_TENANT response code). On failure it has written the
-// error response and ok is false.
+// subtree on it with scopeSelector, as handleResolveSelector does. On failure it has
+// written the error response and ok is false.
 func (s *Server) selectorListFilter(w http.ResponseWriter, r *http.Request, q, tenantID string) (fleet.Filter, bool) {
 	selectorFilter, parsedTenantPath, parseErr := selector.Parse(q)
 	if parseErr != nil {
@@ -220,21 +220,10 @@ func (s *Server) selectorListFilter(w http.ResponseWriter, r *http.Request, q, t
 		s.writeErrorResponse(w, http.StatusBadRequest, "invalid selector expression", "INVALID_SELECTOR")
 		return fleet.Filter{}, false
 	}
-	if parsedTenantPath == "" {
-		if tenantID != "" {
-			s.scopeFilterToTenantSubtree(r.Context(), &selectorFilter, tenantID)
-		}
-		return selectorFilter, true
-	}
-	if tenantID != "" && !selectorPathWithinCaller(tenantID, parsedTenantPath) {
-		s.logger.Info("Selector tenant outside caller subtree",
-			"parsed_tenant", logging.SanitizeLogValue(parsedTenantPath),
-			"caller_tenant", logging.SanitizeLogValue(tenantID))
-		s.writeErrorResponse(w, http.StatusForbidden,
-			"Target tenant is outside the caller's authorized subtree", "CROSS_TENANT")
+	if rerr := s.scopeSelector(r, &selectorFilter, parsedTenantPath, selectorScope{bound: tenantID}); rerr != nil {
+		s.writeSelectorResolveError(w, rerr)
 		return fleet.Filter{}, false
 	}
-	selectorFilter.TenantSubtree = parsedTenantPath
 	return selectorFilter, true
 }
 
@@ -334,7 +323,7 @@ func (s *Server) unfilteredStewardList(r *http.Request, tenantID string, readSco
 			continue
 		}
 		seen[steward.ID] = true
-		status := listedStewardStatus(steward.Status, durable[steward.ID])
+		status := service.FleetStatus(steward.Status, durable[steward.ID])
 		if visibility.excludes(steward.Status, status, steward.Hidden) {
 			continue
 		}
@@ -383,13 +372,13 @@ type stewardListVisibility struct {
 }
 
 // excludes reports whether a row is left out of the list. recordStatus is the
-// row's own status (deregistration is judged on it); status is the listed
-// status. Only quarantined is excluded by status: tampered stays in the default
+// row's own status and status the listed one; deregistration is judged on both.
+// Only quarantined is excluded by status: tampered stays in the default
 // list, and hidden is orthogonal to status except that a tampered steward is
 // never concealed.
 func (v stewardListVisibility) excludes(recordStatus, status string, hidden bool) bool {
 	switch {
-	case !v.includeDeregistered && recordStatus == string(business.StewardStatusDeregistered):
+	case !v.includeDeregistered && slices.Contains([]string{recordStatus, status}, string(business.StewardStatusDeregistered)):
 		return true
 	case !v.includeQuarantined && status == "quarantined":
 		return true
@@ -398,16 +387,6 @@ func (v stewardListVisibility) excludes(recordStatus, status string, hidden bool
 	default:
 		return false
 	}
-}
-
-// listedStewardStatus returns the status to list for a node-local entry. The
-// durable record is authoritative for tampered: a peer node may have recorded
-// the alarm after this node's entry was last refreshed.
-func listedStewardStatus(localStatus string, rec *business.StewardRecord) string {
-	if rec != nil && rec.Status == business.StewardStatusTampered {
-		return string(business.StewardStatusTampered)
-	}
-	return localStatus
 }
 
 // localStewardInfo builds the API view of a steward this node handled, with its
@@ -698,7 +677,7 @@ func (s *Server) handleGetSteward(w http.ResponseWriter, r *http.Request) {
 	// attachment does not carry. Read after the tenant check above.
 	durableRec := s.durableStewardRecord(r.Context(), stewardID)
 	applyDurableRecord(&apiStewardInfo, durableRec)
-	apiStewardInfo.Status = listedStewardStatus(apiStewardInfo.Status, durableRec)
+	apiStewardInfo.Status = service.FleetStatus(apiStewardInfo.Status, durableRec)
 	s.attachTamperCodesTo(r.Context(), &apiStewardInfo)
 
 	// Include DNA information if available
@@ -1275,23 +1254,23 @@ func (s *Server) storeStewardConfig(w http.ResponseWriter, r *http.Request, tena
 // delivery_status to resp. It leaves resp untouched when no command store is
 // configured or the row fails to persist.
 func (s *Server) recordConfigUpdateDelivery(r *http.Request, principal *Principal, stewardID, tenantID, stewardIDForLog string, resp map[string]any) {
-	id, status, ok := s.recordAndDeliverConfigUpdate(r.Context(), principal.ID, stewardID, tenantID, stewardIDForLog)
-	if !ok {
+	if s.commandStore == nil {
 		return
 	}
-	resp["command_id"] = id
-	resp["delivery_status"] = string(status)
+	rec := newConfigUpdateRecord(principal.ID, stewardID, tenantID)
+	if err := s.commandStore.CreateCommandRecord(r.Context(), rec); err != nil {
+		s.logger.Warn("Failed to durably record config update delivery",
+			"steward_id", stewardIDForLog, "error", logging.SanitizeLogValue(err.Error()))
+		return
+	}
+	resp["command_id"] = rec.ID
+	resp["delivery_status"] = string(s.deliverConfigUpdate(r.Context(), rec, stewardID, stewardIDForLog))
 }
 
-// recordAndDeliverConfigUpdate records a durable sync_config outbox row for a stored
-// config update, issued by issuedBy, and attempts delivery. It returns the record ID and
-// the delivery status written back to it; ok is false when no command store is
-// configured or the row fails to persist (logged).
-func (s *Server) recordAndDeliverConfigUpdate(ctx context.Context, issuedBy, stewardID, tenantID, stewardIDForLog string) (string, business.DeliveryStatus, bool) {
-	if s.commandStore == nil {
-		return "", "", false
-	}
-	rec := &business.CommandRecord{
+// newConfigUpdateRecord is the pending sync_config outbox row for a config update of
+// stewardID, issued by issuedBy, in the steward's own tenant.
+func newConfigUpdateRecord(issuedBy, stewardID, tenantID string) *business.CommandRecord {
+	return &business.CommandRecord{
 		ID:             "cfg-update-" + stewardID + "-" + uuid.NewString(),
 		Type:           string(controlplaneTypes.CommandSyncConfig),
 		StewardID:      stewardID,
@@ -1300,12 +1279,6 @@ func (s *Server) recordAndDeliverConfigUpdate(ctx context.Context, issuedBy, ste
 		IssuedBy:       issuedBy,
 		DeliveryStatus: business.DeliveryStatusPending,
 	}
-	if err := s.commandStore.CreateCommandRecord(ctx, rec); err != nil {
-		s.logger.Warn("Failed to durably record config update delivery",
-			"steward_id", stewardIDForLog, "error", logging.SanitizeLogValue(err.Error()))
-		return "", "", false
-	}
-	return rec.ID, s.deliverConfigUpdate(ctx, rec, stewardID, stewardIDForLog), true
 }
 
 // deliverConfigUpdate triggers the config sync for a recorded config update and

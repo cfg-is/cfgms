@@ -896,7 +896,12 @@ list or change it) and refuses it when it is a symlink, not a directory or not o
 the steward user; the helper directory has an unpredictable name, mode 0700 and files
 0700/0600 (a `logged_in_user` run shares it with the user, see below). On Windows it is
 created in the admin-only `%ProgramData%\cfgms\script-staging`, or for a `logged_in_user`
-run in the user staging base `%ProgramData%\cfgms\script-user-staging` (see below):
+run in the user staging base `%ProgramData%\cfgms\script-user-staging` (see below). A
+staging call in the admin-only base checks the base itself (a plain directory owned by
+SYSTEM or Administrators with the protected admin-only DACL; a missing or unsound base
+is secured, and walked entry by entry, as `security.EnsureAdminOnlyDir` does) and then
+the script or directory it created, never the entries of other runs, so a run that ends
+in another process cannot fail the next one's start:
 - bash, sh and zsh get the `/bin/sh` command `cfgms_api METHOD PATH [curl args...]`,
   with its directory first on `PATH`. It prints the body and exits 0 below HTTP 400,
   22 from 400, 2 for a missing, empty or space/CR/LF-carrying METHOD or PATH, and with
@@ -1592,7 +1597,7 @@ file content or token.
 
 | Fault | Steward behavior | Controller-visible reason code | Operator action |
 |-------|------------------|--------------------------------|-----------------|
-| The Windows data directory is not secure (owned by a non-admin principal, holds a link or a foreign write grant), or the tamper latch file is unreadable, corrupt or of an unknown version | Latches. Reads no config, module cache or token from the directory and drops the registration token. Opens the [report-only link](#locked-mode-the-report-only-link) on the stored identity; if no identity loads, the reason goes to the local system log only and the link is retried every 30 s. The fault is re-checked at start and hourly; once it has cleared the steward reports `tamper.locked` until restored | `tamper.data_dir` | Inspect and remove the foreign entry; `cfg steward tamper restore` succeeds once the fault has cleared; or `cfg steward tamper repair` (resets rights on the declared paths) when the controller still shows the fault; or `cfg steward tamper ban` |
+| The Windows data directory is not secure (owned by a non-admin principal, holds a link or a foreign write grant), or the tamper latch file is unreadable, corrupt or of an unknown version | Latches. Reads no config, module cache or token from the directory and drops the registration token. Opens the [report-only link](#locked-mode-the-report-only-link) on the stored identity; if no identity loads, the reason goes to the local system log only and the link is retried every 30 s. The fault is re-checked at start, hourly, before each retry of the link, after a repair request and before a release; once it has cleared **and** the controller has acknowledged the lock, the steward reports `tamper.locked` until restored. Until the acknowledgement it keeps reporting the fault code, also when the fault is already gone | `tamper.data_dir` | Inspect and remove the foreign entry; `cfg steward tamper restore` succeeds once the fault has cleared; or `cfg steward tamper repair` (resets rights on the declared paths) when the controller still shows the fault; or `cfg steward tamper ban`. For a steward that holds the latch while the controller shows it `active`, see [Latched but Shown Active on an Older Build](#latched-but-shown-active-on-an-older-build) |
 | The configured trust source is weaker than the one the steward enrolled with (`trust downgrade rejected`) | Latches; same alarm behavior as above | `tamper.trust_downgrade` | Reinstall with the trust source the steward enrolled with (or wipe the identity to change the anchor deliberately), then restore; repair is refused with `repair.anchor_untrusted` on a host with no usable baked root (see [Repair](#repair)); or ban |
 | The pinned controller CA is unreadable, or does not re-derive to its pin (including a same-level re-enroll against a different CA) | Latches. With a registration token and a compile-baked or install-pinned trust source, and when this is the only latched code, it re-keys and registers as a new device naming the old one ([Broken Trust](#broken-trust-new-identity)). Otherwise stays latched with the reason kept locally | `tamper.ca_mismatch`; then `identity.broken_trust` after the re-key | Restore the installer CA file and restore; or link or ban the locked new identity |
 | The security profile is invalid, or the environment profile downgrades a compiled `public-beta` profile | Latches; the alarm path runs with the strictest (`public-beta`) settings | `tamper.security_profile` | Correct the profile, then restore; or ban |
@@ -1622,15 +1627,43 @@ written atomically. It holds the codes raised and whether the controller locked
 the host. A latch file that is present but unreadable, not a regular file,
 corrupt or of an unknown version counts as latched under `tamper.data_dir`; a
 missing file is recovered when the controller sends `TamperState{locked: true}`
-on connect. While the fault is present the heartbeat reports the first code
-raised. The alarm re-checks the local fault at the start of each run and at the
-hourly interval; once a re-check finds nothing, the heartbeat reports
-`tamper.locked` (a code `IsTamperCode` does not accept) with the message "the
-local fault has cleared; awaiting operator restore", so the controller accepts a
-restore. A fault that reappears is reported under its own code again at the next
-re-check. The exception is `tamper.trust_downgrade`: it can also be raised by a
-connect attempt, which a re-check cannot see, so while the latch holds it the
-heartbeat keeps reporting the code. Nothing is enforced either way until the
+on connect. While the fault is present the heartbeat reports the first local fault
+code raised, also when the controller had locked the host before the fault was
+found; a latch that only records the controller's lock reports `tamper.locked`.
+
+The alarm re-checks the local fault at the start of each run, at the hourly
+interval, before each retry of a link that could not be opened, after it has handled
+a repair request and before a release. A changed result is reported at once. What the
+heartbeat reports once a re-check finds nothing depends on whether the controller has
+acknowledged the lock with `TamperState{locked: true}`:
+
+- **Not acknowledged:** the heartbeat keeps reporting the latched fault code, with
+  the message "the local fault has cleared; waiting for the controller to record
+  the lock". Only a fault code moves the steward to `tampered` on the controller,
+  so a fault that is gone before the controller has heard of it (for example a
+  corrupt latch file in a sound data directory) still raises the alarm and can be
+  restored.
+- **Acknowledged:** the heartbeat reports `tamper.locked` (a code `IsTamperCode`
+  does not accept) with the message "the local fault has cleared; awaiting operator
+  restore", so the controller accepts a restore and this report does not undo it.
+
+The acknowledgement is persisted in the latch file, so it survives a restart (when
+the file cannot be written it holds until the process ends), and the controller
+sends it again on every connect while the steward is `tampered`. If it never reached
+the steward and an operator restores the host while it is offline, the next report
+makes it `tampered` once more; the second restore releases it.
+
+If the controller has restored a host whose fault has cleared but the latch file
+cannot be removed, the steward stays latched. The heartbeat keeps `tamper.locked`,
+with the message "the controller restored this host, but its tamper latch could not
+be removed; nothing is enforced", and the removal is retried at every hourly
+re-check.
+
+A fault that reappears is reported under its own code again at the next
+re-check; when that re-check is the one before a release, the restored steward
+returns to `tampered`. The exception is `tamper.trust_downgrade`: it can also be
+raised by a connect attempt, which a re-check cannot see, so while the latch holds it
+the heartbeat keeps reporting the code. Nothing is enforced either way until the
 controller restores the host.
 
 The latch releases only when **both** hold:
@@ -1650,6 +1683,21 @@ pulled again on that connect.
 `TamperState{locked: true}` is always honored because it only lowers trust.
 `TamperState{locked: false}` and `RepairRequest` are honored only on a session
 whose server certificate verified against the steward's recorded trust anchor.
+
+#### Latched but Shown Active on an Older Build
+
+An older steward build reports `tamper.locked` as soon as the fault has cleared,
+acknowledged or not. If the controller never received the fault code, it shows the
+steward `active` with the reason `tamper.locked`, `cfg steward tamper restore`
+answers `409` "Steward is active, not tampered", and the steward refuses pushed
+commands, so the controller cannot upgrade it. The way out is on the host:
+
+1. Install a steward build that reports the fault code until the acknowledgement on
+   the host itself, and keep the steward's data directory: it holds the identity
+   and the latch.
+2. Restart the steward service. The steward reports the latched fault code and the
+   controller shows it `tampered`.
+3. Run `cfg steward tamper restore <steward-id>`.
 
 ### Locked Mode: the Report-Only Link
 

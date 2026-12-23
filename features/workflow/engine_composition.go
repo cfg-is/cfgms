@@ -10,6 +10,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/cfgis/cfgms/pkg/logging"
+	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
 )
 
 // executeWorkflowStep executes a nested workflow step
@@ -55,7 +58,7 @@ func (e *Engine) executeWorkflowStep(ctx context.Context, step Step, execution *
 	if err != nil {
 		return NewWorkflowError(
 			ErrorCodeValidation,
-			fmt.Sprintf("failed to load workflow '%s': %v", workflowConfig.WorkflowName, err),
+			loadFailureMessage(workflowConfig.WorkflowName, err),
 			step.Name,
 			step.Type,
 			err,
@@ -109,25 +112,7 @@ func (e *Engine) executeWorkflowStep(ctx context.Context, step Step, execution *
 		).WithVariableState(execution.GetVariables())
 	}
 
-	// Apply output mappings (map nested workflow outputs back to current variables)
-	if len(workflowConfig.OutputMappings) > 0 {
-		logger.Debug("Applying output mappings",
-			"mapping_count", len(workflowConfig.OutputMappings))
-
-		for currentVar, nestedVar := range workflowConfig.OutputMappings {
-			if value, exists := nestedExecution.GetVariable(nestedVar); exists {
-				execution.SetVariable(currentVar, value)
-				logger.Debug("Mapped output variable",
-					"current_var", currentVar,
-					"nested_var", nestedVar,
-					"value", value)
-			} else {
-				logger.Warn("Output mapping source variable not found in nested workflow",
-					"current_var", currentVar,
-					"nested_var", nestedVar)
-			}
-		}
-	}
+	applyNestedOutputMappings(logger, workflowConfig.OutputMappings, nestedExecution, execution)
 
 	logger.InfoCtx(ctx, "Nested workflow completed successfully",
 		"operation", "nested_workflow_complete",
@@ -135,6 +120,29 @@ func (e *Engine) executeWorkflowStep(ctx context.Context, step Step, execution *
 		"status", nestedExecution.GetStatus())
 
 	return nil
+}
+
+// applyNestedOutputMappings maps the nested workflow's outputs back onto the calling
+// execution's variables (current variable name to nested variable name).
+func applyNestedOutputMappings(logger *logging.ModuleLogger, mappings map[string]string, nested, execution *WorkflowExecution) {
+	if len(mappings) == 0 {
+		return
+	}
+	logger.Debug("Applying output mappings", "mapping_count", len(mappings))
+	for currentVar, nestedVar := range mappings {
+		value, exists := nested.GetVariable(nestedVar)
+		if !exists {
+			logger.Warn("Output mapping source variable not found in nested workflow",
+				"current_var", currentVar,
+				"nested_var", nestedVar)
+			continue
+		}
+		execution.SetVariable(currentVar, value)
+		logger.Debug("Mapped output variable",
+			"current_var", currentVar,
+			"nested_var", nestedVar,
+			"value", logging.SanitizeLogValue(fmt.Sprint(value)))
+	}
 }
 
 // executeNestedWorkflowSync executes a nested workflow synchronously
@@ -236,6 +244,13 @@ const maxWorkflowNestingDepth = 8
 // executions without repeating a name or exceeding the depth limit.
 const maxComposedWorkflowsPerExecution = 64
 
+// MaxBoundWorkflowCalls bounds how many distinct workflows one published version may
+// call (ResolveWorkflowBindings): publishing a version that calls more is refused before
+// any called workflow is read, so one publish reads and verifies at most this many called workflows.
+// It equals maxComposedWorkflowsPerExecution, the most composed workflows one execution
+// may start.
+const MaxBoundWorkflowCalls = maxComposedWorkflowsPerExecution
+
 // composedWorkflowBudgetKey carries the count of composed workflows started
 // under one top-level execution. The outermost ExecuteWorkflow creates it and
 // every nested execution inherits it through its context.
@@ -284,15 +299,20 @@ func enterComposedWorkflow(ctx context.Context, execution *WorkflowExecution, na
 
 // loadWorkflowByName resolves a workflow referenced by name from within
 // execution, and returns the context the composed workflow must run under (the
-// call chain extended with it). With a WorkflowResolver set (the controller),
-// it resolves only in the tenant that owns the execution's definition: the owner
-// tenant its run record names when the version is held by an ancestor, otherwise
+// call chain extended with it). A run whose verified Publication binds the workflows
+// it calls (callsBound) resolves name only at the version its binding names
+// (resolveBoundCall), whatever started the run, and starts it as that stored version
+// (withBoundCall): its own verified Publication then governs its own calls and script
+// steps. Any other run, with a WorkflowResolver set (the controller), resolves the
+// latest version of name, only in the tenant that owns the execution's definition: the
+// owner tenant its run record names when the version is held by an ancestor, otherwise
 // the execution's authenticated tenant. A run tenant therefore never substitutes a
 // workflow of its own for a step of a definition it does not own. The resolved version
 // then passes the ComposedWorkflowCheck, when one is set. Every way a run calls another
 // workflow loads it here: a workflow step, an error_workflow step and a composite
-// component, each also when it runs asynchronously. Without a resolver it reads the
-// in-memory registry populated by RegisterWorkflow. On error ctx is returned unchanged.
+// component, each also when it runs asynchronously. Without a resolver an unbound run
+// reads the in-memory registry populated by RegisterWorkflow. On error ctx is returned
+// unchanged.
 func (e *Engine) loadWorkflowByName(ctx context.Context, execution *WorkflowExecution, name string) (Workflow, context.Context, error) {
 	if strings.HasPrefix(name, ScriptRunWorkflowPrefix) {
 		// A script-run workflow is derived from the script library for a run of its own;
@@ -305,21 +325,39 @@ func (e *Engine) loadWorkflowByName(ctx context.Context, execution *WorkflowExec
 	}
 
 	e.mutex.RLock()
-	resolver, check := e.workflowResolver, e.composedWorkflowCheck
+	resolver, exact, check := e.workflowResolver, e.workflowVersionResolver, e.composedWorkflowCheck
 	w, ok := e.workflows[name]
 	e.mutex.RUnlock()
+	if execution != nil && execution.callsBound {
+		resolved, owner, err := resolveBoundCall(ctx, execution, exact, check, name)
+		if err != nil {
+			return Workflow{}, ctx, e.refuseCalledVersion(ctx, name, err)
+		}
+		return resolved.Workflow, withBoundCall(nestedCtx, resolved, owner), nil
+	}
 	if resolver != nil {
 		resolved, owner, err := resolveComposedWorkflow(ctx, execution, resolver, check, name)
 		if err != nil {
 			return Workflow{}, ctx, err
 		}
-		// The composed workflow runs under its own version's permission list.
-		return resolved.Workflow, WithPermissionListOf(nestedCtx, resolved, owner), nil
+		return resolved.Workflow, composedStart(nestedCtx, resolved, owner), nil
 	}
 	if !ok {
 		return Workflow{}, ctx, fmt.Errorf("workflow '%s' not found in registry", name)
 	}
 	return w, nestedCtx, nil
+}
+
+// composedStart names how a version resolved at the latest version of its name (a
+// person's own run of an unpublished version) starts. A published one starts as the
+// published version it is (withBoundCall): its own Publication must verify at admission,
+// its script steps run under it and its own calls follow its own bindings. An
+// unpublished one runs under its own version's permission list only.
+func composedStart(ctx context.Context, resolved *VersionedWorkflow, owner string) context.Context {
+	if resolved.Publication != nil {
+		return withBoundCall(ctx, resolved, owner)
+	}
+	return WithPermissionListOf(ctx, resolved, owner)
 }
 
 // resolveComposedWorkflow resolves name through resolver in the tenant that owns
@@ -345,6 +383,53 @@ func resolveComposedWorkflow(ctx context.Context, execution *WorkflowExecution, 
 	return resolved, owner, nil
 }
 
+// resolveBoundCall resolves name for a run whose verified Publication binds its calls:
+// exactly the version execution's binding names, through exact, in the tenant that owns
+// execution's definition (returned), whose canonical content hash must be the bound hash
+// (matchesBinding); the version then passes check (when set), which verifies its own
+// Publication now. A name the Publication binds no version of is ErrCalledWorkflowNotBound;
+// a bound version that is gone or is not the bound content is ErrCalledWorkflowNotVerified.
+func resolveBoundCall(ctx context.Context, execution *WorkflowExecution, exact WorkflowVersionResolver,
+	check ComposedWorkflowCheck, name string) (*VersionedWorkflow, string, error) {
+	if execution.TenantID == "" {
+		return nil, "", fmt.Errorf("workflow '%s' cannot be resolved: execution has no authenticated tenant", name)
+	}
+	binding, ok := execution.boundCall(name)
+	if !ok {
+		return nil, "", fmt.Errorf("workflow '%s': %w", name, ErrCalledWorkflowNotBound)
+	}
+	if exact == nil {
+		return nil, "", fmt.Errorf("workflow '%s' cannot be resolved at its bound version: %w", name, ErrCalledWorkflowNotVerified)
+	}
+	owner := execution.DefinitionTenant()
+	resolved, err := readBoundVersion(ctx, exact, owner, binding)
+	if err == nil {
+		err = matchesBinding(resolved, binding)
+	}
+	if err == nil && check != nil {
+		err = check(ctx, execution, owner, resolved)
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	return resolved, owner, nil
+}
+
+// readBoundVersion reads exactly the version binding names from owner through exact. A
+// version that is absent is "not stored"; a read that failed keeps its error for the
+// controller's log (refuseCalledVersion logs it sanitized), and the run carries only the
+// generic sentence. Both wrap ErrCalledWorkflowNotVerified.
+func readBoundVersion(ctx context.Context, exact WorkflowVersionResolver, owner string, binding WorkflowBinding) (*VersionedWorkflow, error) {
+	resolved, err := exact(ctx, owner, binding.Name, binding.Version)
+	if err != nil && !errors.Is(err, cfgconfig.ErrConfigNotFound) {
+		return nil, fmt.Errorf("workflow '%s' version %s could not be read (%v): %w", binding.Name, binding.Version, err, ErrCalledWorkflowNotVerified)
+	}
+	if err != nil || resolved == nil {
+		return nil, fmt.Errorf("workflow '%s' version %s is not stored: %w", binding.Name, binding.Version, ErrCalledWorkflowNotVerified)
+	}
+	return resolved, nil
+}
+
 // applyParameterMappings copies each variable of execution that mappings names into params,
 // under the called workflow's parameter name, after refusing a mapping onto a run input of
 // the called workflow's script steps (CheckMappedRunInputs): a run input is never mapped
@@ -364,6 +449,42 @@ func applyParameterMappings(called Workflow, mappings map[string]string, executi
 		}
 	}
 	return nil
+}
+
+// loadFailureMessage is the message of a workflow step whose called workflow did not
+// load: a refused bound call carries its one sentence alone (the name stays in the
+// controller's log), anything else names the workflow.
+func loadFailureMessage(name string, err error) string {
+	if isCalledVersionRefusal(err) {
+		return err.Error()
+	}
+	return fmt.Sprintf("failed to load workflow '%s': %v", name, err)
+}
+
+// errorWorkflowParameters builds an error workflow's parameters: the step's direct
+// parameters, its mappings from the failed execution's variables (never onto a run input
+// of the error workflow's script steps), then the failed run's identity and error
+// (addErrorContext), refused when one of those names is a run input of its script steps.
+func errorWorkflowParameters(errorWorkflow Workflow, config *ErrorWorkflowConfig, execution *WorkflowExecution) (map[string]interface{}, error) {
+	parameters := make(map[string]interface{}, len(config.Parameters))
+	for key, value := range config.Parameters {
+		parameters[key] = value
+	}
+	if err := applyParameterMappings(errorWorkflow, config.ParameterMappings, execution, parameters, nil); err != nil {
+		return nil, err
+	}
+	if err := CheckMappedRunInputs(errorWorkflow, errorContextInputs); err != nil {
+		return nil, err
+	}
+	addErrorContext(parameters, execution)
+	return parameters, nil
+}
+
+// errorContextInputs are the parameters addErrorContext sets on an error workflow. A
+// called workflow whose script steps read a run input of one of these names is refused
+// (CheckMappedRunInputs): the failed run's error text is never a run input.
+var errorContextInputs = map[string]string{
+	"original_execution_id": "", "original_workflow": "", "error_message": "", "error_details": "",
 }
 
 // addErrorContext adds the failed execution's identity and error to the parameters of an
@@ -432,20 +553,10 @@ func (e *Engine) executeErrorWorkflowStep(ctx context.Context, step Step, execut
 
 	e.logger.Info("Executing error workflow", "step", step.Name, "error_workflow", errorWorkflow.Name)
 
-	// Create parameters for the error workflow
-	parameters := make(map[string]interface{})
-
-	// Add direct parameters
-	for key, value := range config.Parameters {
-		parameters[key] = value
-	}
-
-	// Add parameter mappings from current execution variables
-	if err := applyParameterMappings(errorWorkflow, config.ParameterMappings, execution, parameters, nil); err != nil {
+	parameters, err := errorWorkflowParameters(errorWorkflow, config, execution)
+	if err != nil {
 		return fmt.Errorf("step %s: error workflow: %w", step.Name, err)
 	}
-
-	addErrorContext(parameters, execution)
 
 	// Execute the error workflow
 	var errorExecution *WorkflowExecution

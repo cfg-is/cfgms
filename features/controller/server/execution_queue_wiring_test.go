@@ -22,6 +22,7 @@ import (
 	"github.com/cfgis/cfgms/pkg/logging"
 	secretsif "github.com/cfgis/cfgms/pkg/secrets/interfaces"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces"
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	"github.com/cfgis/cfgms/pkg/testutil"
 	"github.com/cfgis/cfgms/pkg/transport/registry"
 )
@@ -103,6 +104,12 @@ func TestNewScriptDispatchStage_ClusterQueueDeliversAndUsesTheSecretStore(t *tes
 	var rows int
 	require.NoError(t, db.QueryRow(`SELECT count(*) FROM cfgms_execution_queue WHERE execution_id = 'exec-1'`).Scan(&rows))
 	assert.Equal(t, 1, rows, "the entry is in the shared queue")
+	var sealed bool
+	var stored string
+	require.NoError(t, db.QueryRow(`SELECT payload ? $1, q::text FROM cfgms_execution_queue q WHERE execution_id = 'exec-1'`,
+		business.SealedExecutionQueueField).Scan(&sealed, &stored))
+	assert.True(t, sealed, "the entry is stored sealed")
+	assert.NotContains(t, stored, "server-wiring-value")
 
 	claimed, err := stage.queue.DequeueForDevice("device-1")
 	require.NoError(t, err)

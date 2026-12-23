@@ -156,7 +156,7 @@ cfg workflow execute patch-linux-fleet --tenant client-1 --origin msp-a
 
 `--input key=value` gives a value to a declared input and may be repeated (a key given twice is refused). The values go in the request's `inputs` object. A value that is exactly `true` or `false` is sent as a boolean; a value in double quotes (`"true"`, `"hello world"`) is sent as the quoted text; anything else is sent as typed, so `42` and `null` arrive as the strings `"42"` and `"null"`. The controller checks the values against the declared inputs (string, enum, bool) and names each refused one.
 
-Refusals map to one sentence each: `TENANT_NOT_FOUND` (the tenant does not exist or is not inside your tenant subtree; the API gives one answer for both), `SHARED_VERSION_NOT_VERIFIED` (the shared version is no longer published by its owner), `WORKFLOW_PUBLICATION_NOT_VERIFIED` (the version's publication no longer verifies; publish it again), `WORKFLOW_NOT_SHAREABLE` (the version calls other workflows), `START_REFUSED` (nothing ran). `--output json` prints the controller's response unchanged.
+Refusals map to one sentence each: `TENANT_NOT_FOUND` (the tenant does not exist or is not inside your tenant subtree; the API gives one answer for both), `SHARED_VERSION_NOT_VERIFIED` (the shared version is no longer published by its owner), `WORKFLOW_PUBLICATION_NOT_VERIFIED` (the version's publication no longer verifies, or a workflow it calls is no longer published at the version its publication binds, or the workflows it calls nest deeper than 8, call each other in a cycle or bind more than 64 versions in all; publish it again), `WORKFLOW_NOT_SHAREABLE` (the version calls other workflows its publication does not bind; publish it again to bind them), `START_REFUSED` (nothing ran). `--output json` prints the controller's response unchanged.
 
 **Flags:**
 
@@ -196,7 +196,7 @@ owner_tenant:  msp-a
 shared:        yes (runs exactly the version its owner shares)
 ```
 
-`started_by` is the kind (`user`, `api_key`, `automation_grant`, `trigger` or `relay`) and id of who started the run, `authority` is who authorized the start (`caller`, `owner` or `grant`; the run's permissions come from the version's permission list), `version` is the version that ran. `owner_tenant` appears only when the version belongs to another tenant, and `shared` only for a run through a share. An execution recorded without a run record prints `started_by:  -`.
+`started_by` is the kind (`user`, `api_key`, `automation_grant`, `trigger` or `relay`) and id of who started the run, `authority` is who authorized the start (`caller`, `owner` or `grant`; the run's permissions come from the version's permission list), `version` is the version that ran (for a workflow another workflow called, the called version when it carries a publication: the version the caller's publication binds, or the published latest version a person's run of an unpublished version calls; an unpublished called version shows none). `owner_tenant` appears only when the version belongs to another tenant, and `shared` only for a run through a share. An execution recorded without a run record prints `started_by:  -`.
 
 **Flags:**
 
@@ -255,7 +255,7 @@ Content hash:  sha256:...
 Tenants below msp-a now run exactly version 1.2.0 of patch-linux-fleet in their own tenant.
 ```
 
-Descendants run exactly this version, not a later one; sharing again with another version moves the pin. Each refusal prints one sentence with its code: `WORKFLOW_VERSION_NOT_FOUND` (your tenant stores no such version), `WORKFLOW_VERSION_NOT_PUBLISHED` (publish it first), `WORKFLOW_PUBLICATION_NOT_VERIFIED` (the publication no longer verifies; publish it again), `WORKFLOW_NOT_SHAREABLE` (the version calls other workflows), `WORKFLOW_SHARE_UNAVAILABLE` (the root tenant cannot share). `--version` takes only `MAJOR.MINOR.PATCH` in plain digits, with no leading zeros and no pre-release or build suffix, and is sent as typed; anything else is refused before anything is sent.
+Descendants run exactly this version, not a later one; sharing again with another version moves the pin. Each refusal prints one sentence with its code: `WORKFLOW_VERSION_NOT_FOUND` (your tenant stores no such version), `WORKFLOW_VERSION_NOT_PUBLISHED` (publish it first), `WORKFLOW_PUBLICATION_NOT_VERIFIED` (the publication no longer verifies, or a workflow it calls is no longer published at the version its publication binds, or the workflows it calls nest deeper than 8, call each other in a cycle or bind more than 64 versions in all; publish it again), `WORKFLOW_NOT_SHAREABLE` (the version calls other workflows its publication does not bind; publish it again to bind them), `WORKFLOW_SHARE_UNAVAILABLE` (the root tenant cannot share). `--version` takes only `MAJOR.MINOR.PATCH` in plain digits, with no leading zeros and no pre-release or build suffix, and is sent as typed; anything else is refused before anything is sent.
 
 | Flag | Default | Description |
 |------|---------|-------------|
@@ -279,7 +279,7 @@ Prints `Workflow patch-linux-fleet is no longer shared (was version 1.2.0). Runs
 Publish one stored workflow version by driving the controller's publish ceremony
 (`POST /api/v1/workflows/{id}/versions/{version}/publish/begin` and `/finish`) with a
 software authenticator, then print the resulting publication: name, version, content
-hash and signer.
+hash, signer and the workflows it calls.
 
 ```bash
 cfg workflow publish <id> <version> --authenticator <name>
@@ -312,6 +312,50 @@ changed, between begin and finish is refused by the controller (`VERSION_CHANGED
 reference that no longer resolves at finish is `SCRIPT_REFERENCE_UNRESOLVED`) and
 nothing is published.
 
+**The publication signs each workflow the version calls.** For each workflow the
+version calls (a `workflow` step, an `error_workflow` step, a composite component or a
+workflow-level error workflow, nested steps included), the controller picks the highest
+version your tenant holds of that workflow that is not deprecated and whose own
+publication verifies now, and the signature covers that name, version and content hash.
+A field that only carries data, such as an `http` body, a `webhook` payload, a `notify`
+message, a transform or step variables, is never read as a call, even when it holds a
+`workflow_name` key. Before it signs, the command prints each called version the
+signature also approves under `Signing this publication also approves:` (on standard
+error with `--json`), and it prints them again as `Calls:` lines with the publication;
+`--json` returns them as `workflow_bindings`. Publishing refuses, with nothing started,
+a call it cannot bind (`WORKFLOW_REFERENCE_UNRESOLVED`; the message names the called
+workflow where there is one to name: one with no version that verifies, or a
+`script-run-*` name): a called workflow with no version that is not deprecated and whose
+publication verifies in your tenant, a call by `workflow_path`, a call that names no
+workflow, a `script-run-*` name, and a version that calls more than 64 distinct workflows. Publish the called workflow first, then the calling
+one. A newer version of a called workflow published between begin and finish is refused
+(`VERSION_CHANGED`); publish again.
+
+A run calls each workflow at the version its publication binds, from your tenant, never a
+later one; the bound version runs as a published version, and its own calls follow its own
+bindings. Every start of the calling version, by a person, a trigger, an automation grant
+or through a share, first checks each bound version, at every depth (at most 8 levels
+and 64 bindings followed in all; a cycle fails): it must still be stored at that version,
+have the bound content and its publication must still verify (revoking what its publisher
+set up stops it). Otherwise the start is refused (`version_not_verified`, or
+`WORKFLOW_PUBLICATION_NOT_VERIFIED`, `SHARED_VERSION_NOT_VERIFIED` through a share) and
+nothing runs; when a bound version cannot be read the start is refused
+`authorization_unavailable` (`503`) instead. If the
+calling version's own publication stops verifying between that check and the run's
+start, the run is refused too; it never calls a workflow at its latest version instead. A
+called version needs no approval for automation of its own: the approval of the version
+that calls it covers it. To move a calling version to a newer published version of a
+called workflow, publish the calling version again. An unpublished calling version
+runs its calls at their latest version only in a person's own run; a trigger, an
+automation grant and a share refuse a calling version whose publication does not bind
+them (`calls_other_workflows`, `WORKFLOW_CALLS_OTHER_WORKFLOWS`, `WORKFLOW_NOT_SHAREABLE`)
+until it is published again.
+
+A calling version published before workflow bindings were signed carries none, so its
+publication no longer verifies and a person's run of it is refused until a person
+publishes it again; nothing binds it automatically. A version that calls no workflow is
+not affected.
+
 On success:
 
 ```
@@ -321,7 +365,14 @@ Workflow published
   Content hash: 3f5a…
   Signer:       account-1
   Signed at:    2026-11-12T09:40:00Z
+  Calls:        collect-logs 1.4.0
 ```
+
+There is one `Calls:` line per called workflow, and none for a version that calls no
+workflow. In the web console's workflow builder, Publish on a calling version first lists
+the called versions under "This also approves:" and opens the passkey prompt only after
+you continue; once published, the text next to the publication chip lists the same versions ("Calls
+collect-logs 1.4.0").
 
 A refusal from the controller exits non-zero and names the step, the HTTP status and the
 server's error code, for example `publish refused at begin (status 403): FORBIDDEN: Insufficient permissions`
@@ -334,7 +385,7 @@ or `publish refused at finish (status 409): VERSION_CHANGED: …`.
 | `--authenticator` | — | Software authenticator to log in with (required; env: CFGMS_AUTHENTICATOR) |
 | `--url` | the authenticator's controller | Must be omitted or equal the controller the authenticator is bound to |
 | `--server-name` | — | Override TLS server name for certificate verification |
-| `--json` | false | Print the publication as JSON (`name`, `version`, `content_hash`, `signer_account_id`, `signed_at`) |
+| `--json` | false | Print the publication as JSON (`name`, `version`, `content_hash`, `signer_account_id`, `signed_at`, `workflow_bindings`) |
 
 `--bundle`, `--no-bundle` and `--tls-insecure` cannot be combined with `--authenticator`.
 
@@ -474,11 +525,13 @@ variables set the run inputs: when the fire starts the pinned version, an event 
 header (even through the trigger's `payload_mapping`), a schedule's or event's field and
 the body of a run now named `targets` or `param_<name>` (or like any other run input its
 script steps read) are dropped, and the tenant comes only from the trigger's scope; other
-event data still reaches the run as variables. A trigger never runs a version that calls
-another workflow (set-up and each fire refuse it with `calls_other_workflows`). In a
-person's own run, a workflow that calls another workflow (a workflow step, an error workflow
-or a component) cannot map one of its variables onto a run input of the called workflow's
-script steps: that step fails before the called workflow starts. Setting the trigger up decides who may start which version where; what a run may do
+event data still reaches the run as variables. A trigger's run calls other
+workflows only at the versions its publication binds (set-up and each fire refuse a
+version that calls workflows its publication does not bind with `calls_other_workflows`,
+and one whose bound version no longer holds with `version_not_verified`). In every run, a
+workflow that calls another workflow (a workflow step, an error workflow or a component)
+cannot map one of its variables onto a run input of the called workflow's script steps:
+that step fails before the called workflow starts. Setting the trigger up decides who may start which version where; what a run may do
 comes from the version's permission list.
 
 - **cfg:** `cfg workflow trigger create <name> --script <id> --version <version> --target
@@ -532,7 +585,7 @@ Status: running
 # Unambiguous single-tenant host with one cluster:
 cfg workflow promote-hv-role MyVM hv01
 
-# Multi-tenant environment — use tenant path to pin the correct steward:
+# Multi-tenant environment — use a tenant path to search one tenant and those below it:
 cfg workflow promote-hv-role MyVM acme-corp/hv01
 
 # Host in multiple clusters — specify which cluster:
@@ -743,7 +796,10 @@ descendant tenants (its clients and their sites).
 `workflow:share` permission and a passkey tap; `workflow:write` alone is not enough, and
 an API key cannot share. Only a version whose publication still verifies can be shared,
 and a version that calls other workflows (a workflow, error_workflow or composite step,
-or a workflow-level error workflow) cannot be shared at all (`WORKFLOW_NOT_SHAREABLE`).
+or a workflow-level error workflow) can be shared only when its publication binds them
+(`WORKFLOW_NOT_SHAREABLE` otherwise; publish it again to bind them) and every bound version
+still verifies. A run through the share calls each workflow at the version its publication
+binds, from the MSP's tenant, even when the client holds a workflow of the same name.
 Sharing again with another version moves the pin; storing or publishing a newer version
 does not. [`cfg workflow unshare <name>`](#cfg-workflow-unshare) (`DELETE /api/v1/workflows/{id}/share`) withdraws the share (no tap). The MSP's
 own workflow list shows the share on its entry (`shared`: version, who shared it, when).
@@ -988,7 +1044,7 @@ Each fire starts one run per tenant, each in its own tenant, for the owner (an o
 
 ### What a trigger decides
 
-A trigger decides who may start which workflow version, and where. What a run may do is not set on the trigger: it comes from the permission list of the workflow version the trigger pins (see [Workflow version permissions](#workflow-version-permissions)), the same list that holds a manual run of that version. Every run start, manual or by a trigger or an automation grant, goes through one start check that asks only whether the origin may start this content in that tenant and whether the content is the content named; nothing else is checked at start. A person's start checks that the person may trigger the workflow in that tenant (`workflow:execute` there, decided for each tenant of a fan-out) and that a version carrying a publication still verifies, with or without a script step (`409 WORKFLOW_PUBLICATION_NOT_VERIFIED` otherwise): a person may run an unpublished version of their own or an inherited library, whose permission list is bound to that body and was checked against whoever set it. A trigger additionally pins a published version, and an automation grant names an exact version approved for automation. A called workflow passes the same version checks as the workflow that calls it: a trigger, an automation grant and a run of a shared version run only a version that calls no other workflow (a workflow, error_workflow or composite step, or a workflow-level error workflow, at any depth), because a called workflow resolves at the latest version of its name, which no pin or approval covers. Setting up, changing or claiming a trigger on such a version is refused (`calls_other_workflows`), and a grant start of one is refused `409 WORKFLOW_CALLS_OTHER_WORKFLOWS`. A person's own run of a calling version starts, and each version it calls is checked when it loads, as a direct start of it is: a called version whose publication no longer verifies fails the calling step and the run, and none of its steps run; an unpublished called version runs. A create, update or claim body that still sends the removed `setup_grant` field is refused with `400 removed_field`, and a trigger an earlier release stored with one keeps working with the field ignored.
+A trigger decides who may start which workflow version, and where. What a run may do is not set on the trigger: it comes from the permission list of the workflow version the trigger pins (see [Workflow version permissions](#workflow-version-permissions)), the same list that holds a manual run of that version. Every run start, manual or by a trigger or an automation grant, goes through one start check that asks only whether the origin may start this content in that tenant and whether the content is the content named; nothing else is checked at start. A person's start checks that the person may trigger the workflow in that tenant (`workflow:execute` there, decided for each tenant of a fan-out) and that a version carrying a publication still verifies, with or without a script step (`409 WORKFLOW_PUBLICATION_NOT_VERIFIED` otherwise): a person may run an unpublished version of their own or an inherited library, whose permission list is bound to that body and was checked against whoever set it. A trigger additionally pins a published version, and an automation grant names an exact version approved for automation. A run calls each workflow at the version its publication binds: every start of a published calling version, a person's included, checks each bound version at every depth (stored at that version, the bound content, a publication that verifies now) and is refused when one no longer holds (`version_not_verified`, `409 WORKFLOW_PUBLICATION_NOT_VERIFIED`, `409 SHARED_VERSION_NOT_VERIFIED` through a share), or `authorization_unavailable` (`503`) when a bound version cannot be read; a bound version needs no approval for automation of its own. A trigger, an automation grant and a run of a shared version refuse a version that calls other workflows (a workflow, error_workflow or composite step, or a workflow-level error workflow, at any depth) its publication does not bind, a draft or a version published before publications bound their calls: setting up, changing or claiming a trigger on such a version is refused (`calls_other_workflows`), and a grant start of one is refused `409 WORKFLOW_CALLS_OTHER_WORKFLOWS`; publish it again to bind the workflows it calls. A person's own run of an unpublished calling version starts, and each version it calls is checked when it loads, as a direct start of it is: a called version whose publication no longer verifies fails the calling step and the run, and none of its steps run; a published called version that verifies runs as that publication (its script steps run and its own calls run at the versions it binds); an unpublished called version runs only if it has no script step, and one with a script step is refused before any of its steps run. A run whose call is refused stores on the run and the step only "a called workflow did not pass its version check", behind the step's own prefix where it has one (for example `nested workflow execution failed: `), naming no bound version or reason; the called run's rejected record stores it, and names the workflow, only when the refusal happens at that run's admission (a refusal when the call loads creates no child record). The controller's log holds the bound version and the reason. A create, update or claim body that still sends the removed `setup_grant` field is refused with `400 removed_field`, and a trigger an earlier release stored with one keeps working with the field ignored.
 
 ### When the owner's access changes
 
@@ -1018,7 +1074,7 @@ With `cfg`, the choice is `--revoke-set-up` on `cfg account update`, `cfg accoun
 
 - **The owner's account is deleted and the controller cannot show the owner was not root-bound** (a trigger outside the root tenant; see [When the owner's access changes](#when-the-owners-access-changes)): every fire is refused at once (`owner_deleted`), and the trigger is stopped once the account has been missing, fire after fire, for at least five minutes (`last_fire.since` shows since when); a store that briefly fails to read an account must not stop a trigger, because a stop needs a person to undo it. A stopped trigger's status becomes `inactive`, `stopped` records the reason and the time, and it carries the attention marker `stopped`. It does not fire again until it is enabled or claimed. Disabling a stopped trigger clears `stopped`: the admin's disable becomes the reason it is inactive, and a later claim leaves it disabled.
 - **The owner's set-up was revoked** (`owner_access_revoked`): stopped as described above; only a claim resumes it. In the web console the trigger list shows "Revoked with its owner's access by <administrator> on <time>. A person must claim it to resume it.", offers Claim and no Enable for it, and shows the same sentence if an enable is refused with `TRIGGER_REVOKED`.
-- **A root-tenant owner's crossing ended in every target tenant** (`owner_lost_access`), **the pinned version was deleted** (`version_not_found`), **its publication no longer verifies** (`version_not_verified`, for example what its publisher set up was revoked) or **it calls other workflows** (`calls_other_workflows`, a trigger an earlier release set up on such a version): that run is refused and the trigger is not stopped. It tries again at its next fire; for `calls_other_workflows`, pin a version that calls none with an update or a claim.
+- **A root-tenant owner's crossing ended in every target tenant** (`owner_lost_access`), **the pinned version was deleted** (`version_not_found`), **its publication no longer verifies** (`version_not_verified`, for example what its publisher set up was revoked, also when a workflow it calls is no longer published at the version its publication binds) or **it calls other workflows its publication does not bind** (`calls_other_workflows`, a trigger an earlier release set up on such a version): that run is refused and the trigger is not stopped. It tries again at its next fire; for `calls_other_workflows`, publish the version again to bind the workflows it calls and pin the new publication with an update or a claim.
 
 The outcome of the last fire is shown on the trigger as `last_fire`: when, `started` or `refused` (or `failed`, reason `start_failed`, when the check allowed the fire but no run could be started), the reason, the tenants it ran in, the tenants it left out with the reason, and the execution IDs. Another controller node shows a new `last_fire` after it next reloads the trigger. Every fire is audited as `trigger.fire`. Runs missed while a trigger did not fire are never replayed.
 

@@ -8,6 +8,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/lib/pq"
@@ -108,14 +110,11 @@ func (s *DatabaseCommandStore) CreateCommandRecord(ctx context.Context, record *
 
 // CreateCommandRecords atomically creates a batch of command records in a single
 // transaction: every record commits, or none do (Issue #3757, ADR-031 Decision 2).
-// All records must share the same tenant — callers fanning a single desired-state
-// write out to multiple stewards in one tenant call this once with the full batch
-// so the durable outbox rows for that fan-out are one commit, not N independent ones.
+// The records may belong to different tenants: each is written under its own tenant.
 func (s *DatabaseCommandStore) CreateCommandRecords(ctx context.Context, records []*business.CommandRecord) error {
 	if len(records) == 0 {
 		return nil
 	}
-	tenantID := records[0].TenantID
 	for _, r := range records {
 		if r == nil {
 			return fmt.Errorf("database: command record cannot be nil")
@@ -136,11 +135,25 @@ func (s *DatabaseCommandStore) CreateCommandRecords(ctx context.Context, records
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if err := setTenantLocal(ctx, tx, tenantID); err != nil {
-		return fmt.Errorf("database: failed to set tenant context: %w", err)
+	if err := dbInsertCommandRecords(ctx, tx, records, now); err != nil {
+		return err
 	}
 
-	for _, record := range records {
+	return tx.Commit()
+}
+
+// dbInsertCommandRecords inserts records as pending within tx. The row-level security
+// policy admits a row only under its own tenant, so the rows are written tenant by
+// tenant, with app.current_tenant set for each.
+func dbInsertCommandRecords(ctx context.Context, tx *sql.Tx, records []*business.CommandRecord, now time.Time) error {
+	byTenant := slices.Clone(records)
+	slices.SortStableFunc(byTenant, func(a, b *business.CommandRecord) int { return strings.Compare(a.TenantID, b.TenantID) })
+	for i, record := range byTenant {
+		if i == 0 || record.TenantID != byTenant[i-1].TenantID {
+			if err := setTenantLocal(ctx, tx, record.TenantID); err != nil {
+				return fmt.Errorf("database: failed to set tenant context: %w", err)
+			}
+		}
 		if record.IssuedAt.IsZero() {
 			record.IssuedAt = now
 		}
@@ -152,8 +165,7 @@ func (s *DatabaseCommandStore) CreateCommandRecords(ctx context.Context, records
 			return err
 		}
 	}
-
-	return tx.Commit()
+	return nil
 }
 
 // CreatePushAndCommandRecords atomically creates push (the "config write") and
@@ -167,7 +179,6 @@ func (s *DatabaseCommandStore) CreatePushAndCommandRecords(ctx context.Context, 
 	if push == nil && len(records) == 0 {
 		return nil
 	}
-	var tenantID string
 	for _, r := range records {
 		if r == nil {
 			return fmt.Errorf("database: command record cannot be nil")
@@ -178,10 +189,6 @@ func (s *DatabaseCommandStore) CreatePushAndCommandRecords(ctx context.Context, 
 		if r.StewardID == "" {
 			return business.ErrCommandStewardIDRequired
 		}
-		tenantID = r.TenantID
-	}
-	if tenantID == "" && push != nil {
-		tenantID = push.TenantID
 	}
 
 	now := time.Now().UTC()
@@ -198,22 +205,8 @@ func (s *DatabaseCommandStore) CreatePushAndCommandRecords(ctx context.Context, 
 		}
 	}
 
-	if len(records) > 0 {
-		if err := setTenantLocal(ctx, tx, tenantID); err != nil {
-			return fmt.Errorf("database: failed to set tenant context: %w", err)
-		}
-		for _, record := range records {
-			if record.IssuedAt.IsZero() {
-				record.IssuedAt = now
-			}
-			record.Status = business.CommandStatusPending
-			if record.DeliveryStatus == "" {
-				record.DeliveryStatus = business.DeliveryStatusPending
-			}
-			if err := dbInsertCommandRecord(ctx, tx, record, now); err != nil {
-				return err
-			}
-		}
+	if err := dbInsertCommandRecords(ctx, tx, records, now); err != nil {
+		return err
 	}
 
 	return tx.Commit()

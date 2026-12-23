@@ -18,7 +18,10 @@ import (
 )
 
 // Compile-time assertion.
-var _ business.ScriptRunStore = (*DatabaseScriptRunStore)(nil)
+var (
+	_ business.ScriptRunStore            = (*DatabaseScriptRunStore)(nil)
+	_ business.ScriptRunTextUpgradeStore = (*DatabaseScriptRunStore)(nil)
+)
 
 // DatabaseScriptRunStore implements business.ScriptRunStore using PostgreSQL.
 type DatabaseScriptRunStore struct {
@@ -568,6 +571,45 @@ func (s *DatabaseScriptRunStore) EndGrantAfterFailedSend(ctx context.Context, de
 	if _, err := s.db.ExecContext(ctx, `UPDATE cfgms_execution_grants SET consumed = true, end_reason = $1
 		WHERE execution_id = $2 AND device_id = $3 AND NOT consumed`, grantEndSendFailed, executionID, deviceID); err != nil {
 		return fmt.Errorf("database: end execution grant after failed send: %w", err)
+	}
+	return nil
+}
+
+// SealedTextAllowed implements business.ScriptRunTextUpgradeStore.
+func (s *DatabaseScriptRunStore) SealedTextAllowed(ctx context.Context) (bool, error) {
+	return sealedFormatsAllowed(ctx, s.db)
+}
+
+// AllowSealedText implements business.ScriptRunTextUpgradeStore.
+func (s *DatabaseScriptRunStore) AllowSealedText(ctx context.Context) (bool, error) {
+	return allowSealedFormats(ctx, s.db)
+}
+
+// ListUnsealedText implements business.ScriptRunTextUpgradeStore.
+func (s *DatabaseScriptRunStore) ListUnsealedText(ctx context.Context, afterRunID string, limit int) ([]business.ScriptRunText, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT run_id, tenant_id, inline_content FROM cfgms_script_runs
+		WHERE run_id > $1 AND inline_content <> '' AND NOT starts_with(inline_content, $3)
+		ORDER BY run_id LIMIT $2`, afterRunID, limit, business.SealedScriptRunTextPrefix)
+	if err != nil {
+		return nil, fmt.Errorf("database: list command texts: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var texts []business.ScriptRunText
+	for rows.Next() {
+		var t business.ScriptRunText
+		if err := rows.Scan(&t.RunID, &t.TenantID, &t.Text); err != nil {
+			return nil, fmt.Errorf("database: scan command text: %w", err)
+		}
+		texts = append(texts, t)
+	}
+	return texts, rows.Err()
+}
+
+// ReplaceText implements business.ScriptRunTextUpgradeStore.
+func (s *DatabaseScriptRunStore) ReplaceText(ctx context.Context, runID, old, sealed string) error {
+	if _, err := s.db.ExecContext(ctx, `UPDATE cfgms_script_runs SET inline_content = $3
+		WHERE run_id = $1 AND inline_content = $2`, runID, old, sealed); err != nil {
+		return fmt.Errorf("database: replace command text: %w", err)
 	}
 	return nil
 }

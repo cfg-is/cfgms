@@ -17,7 +17,10 @@ import (
 )
 
 // Compile-time assertion.
-var _ business.ExecutionQueueStore = (*DatabaseExecutionQueueStore)(nil)
+var (
+	_ business.ExecutionQueueStore        = (*DatabaseExecutionQueueStore)(nil)
+	_ business.ExecutionQueueUpgradeStore = (*DatabaseExecutionQueueStore)(nil)
+)
 
 // DatabaseExecutionQueueStore implements business.ExecutionQueueStore using
 // PostgreSQL. Every transition is a single statement or a row-locked
@@ -78,17 +81,22 @@ func collectExecutionQueueEntries(rows *sql.Rows) ([]*business.ExecutionQueueEnt
 // duplicate, so that statement sees every entry an earlier insert committed. The
 // unique index alone cannot refuse a duplicate stored with AlternateParamHash.
 func (s *DatabaseExecutionQueueStore) Enqueue(ctx context.Context, e *business.ExecutionQueueEntry) error {
-	// READ COMMITTED gives the insert a snapshot taken after the lock.
+	return s.withDeviceLock(ctx, e.DeviceID, func(tx *sql.Tx) error { return insertQueueEntry(ctx, tx, e) })
+}
+
+// withDeviceLock commits what fn does while it holds the device's enqueue lock.
+func (s *DatabaseExecutionQueueStore) withDeviceLock(ctx context.Context, deviceID string, fn func(tx *sql.Tx) error) error {
+	// READ COMMITTED gives each statement of fn a snapshot taken after the lock.
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return fmt.Errorf("database: enqueue begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if err := lockDeviceEnqueue(ctx, tx, e.DeviceID); err != nil {
+	if err := lockDeviceEnqueue(ctx, tx, deviceID); err != nil {
 		return err
 	}
-	if err := insertQueueEntry(ctx, tx, e); err != nil {
+	if err := fn(tx); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
@@ -371,4 +379,53 @@ func (s *DatabaseExecutionQueueStore) GetStats(ctx context.Context) (business.Ex
 		}
 	}
 	return stats, rows.Err()
+}
+
+// SealedEntriesAllowed implements business.ExecutionQueueUpgradeStore.
+func (s *DatabaseExecutionQueueStore) SealedEntriesAllowed(ctx context.Context) (bool, error) {
+	return sealedFormatsAllowed(ctx, s.db)
+}
+
+// AllowSealedEntries implements business.ExecutionQueueUpgradeStore.
+func (s *DatabaseExecutionQueueStore) AllowSealedEntries(ctx context.Context) (bool, error) {
+	return allowSealedFormats(ctx, s.db)
+}
+
+// ListOlderFormat implements business.ExecutionQueueUpgradeStore.
+func (s *DatabaseExecutionQueueStore) ListOlderFormat(ctx context.Context, afterExecutionID string, limit int) ([]*business.ExecutionQueueEntry, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+executionQueueColumns+` FROM cfgms_execution_queue
+		WHERE NOT (payload ? $3) AND execution_id > $1 ORDER BY execution_id LIMIT $2`,
+		afterExecutionID, limit, business.SealedExecutionQueueField)
+	if err != nil {
+		return nil, fmt.Errorf("database: list older-format executions: %w", err)
+	}
+	entries, err := collectExecutionQueueEntries(rows)
+	if err != nil {
+		return nil, fmt.Errorf("database: list older-format executions scan: %w", err)
+	}
+	return entries, nil
+}
+
+// ReplaceOlderFormat implements business.ExecutionQueueUpgradeStore. It changes the
+// row in one statement, so a node that acknowledges or cancels the entry at the
+// same time finds it before or after; a Dequeue that meets the row while it is
+// locked skips it and the next one sends it. It holds the device's
+// enqueue lock: an insert that looked for a duplicate before the change and stores
+// after it would match neither the old nor the new ParamHash.
+func (s *DatabaseExecutionQueueStore) ReplaceOlderFormat(ctx context.Context, e *business.ExecutionQueueEntry) (replaced bool, err error) {
+	err = s.withDeviceLock(ctx, e.DeviceID, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `UPDATE cfgms_execution_queue SET param_hash = $2, payload = $3::jsonb
+			WHERE execution_id = $1 AND NOT (payload ? $4)`,
+			e.ExecutionID, e.ParamHash, string(e.Payload), business.SealedExecutionQueueField)
+		if isQueuedDuplicate(err) {
+			return business.ErrDuplicateQueuedExecution
+		}
+		if err != nil {
+			return fmt.Errorf("database: replace older-format execution: %w", err)
+		}
+		n, err := res.RowsAffected()
+		replaced = n > 0
+		return err
+	})
+	return replaced && err == nil, err
 }

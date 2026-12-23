@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -186,6 +187,9 @@ type workflowRunFixture struct {
 	// cancels its queued command once the result wait ends, after which the queue no
 	// longer lists it; the record is what persists.
 	recorded *recordingQueueStore
+	// beforeEngineVerify, when set, runs once before the engine's next Publication
+	// verification at admission: what changes after the start check.
+	beforeEngineVerify atomic.Pointer[func()]
 }
 
 // recordingQueueStore wraps a real in-memory queue store and keeps a copy of every
@@ -250,7 +254,13 @@ func newWorkflowRunFixture(t *testing.T) *workflowRunFixture {
 	executor.SetResultWaitTimeout(300 * time.Millisecond)
 
 	f.engine = workflow.NewEngine(workflow.NewWorkflowModuleFactory(nil, nil), logging.NewNoopLogger(), nil, nil, nil, nil, nil,
-		workflow.WithScriptStepExecutor(executor), workflow.WithContentPermissionLookup(workflowStepPermissionsIn(f.raw)))
+		workflow.WithScriptStepExecutor(executor), workflow.WithContentPermissionLookup(workflowStepPermissionsIn(f.raw)),
+		workflow.WithPublicationVerifier(func(ctx context.Context, vw *workflow.VersionedWorkflow) error {
+			if hook := f.beforeEngineVerify.Swap(nil); hook != nil {
+				(*hook)()
+			}
+			return engineVerifierOf(f.srv)(ctx, vw)
+		}))
 	t.Cleanup(f.engine.Shutdown)
 	f.srv.SetWorkflowHandler(NewWorkflowHandler(f.engine, f.trip, nil, logging.NewNoopLogger()))
 	return f
