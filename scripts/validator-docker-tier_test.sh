@@ -217,6 +217,14 @@ CFGMS_DOCKER_TIER_SUITES="fleet postgres" run_tier
 expect "subset: only fleet then postgres" $?
 [[ "$(summary_lines | wc -l)" == 2 ]]; expect "subset: two summary lines" $?
 
+CFGMS_DOCKER_TIER_SUITES=ha run_tier
+[[ $RC -eq 0 && "$(make_targets)" == $'test-validator-docker-ha\ntest-transport-cleanup\ntest-integration-cleanup' ]]
+expect "ha: only test-validator-docker-ha, then both cleanup targets" $?
+[[ "$(summary_lines)" == "PASS ha" ]]; expect "ha: one PASS line" $?
+CFGMS_DOCKER_TIER_SUITES=ha FAKE_MAKE_FAIL="test-validator-docker-ha" run_tier
+[[ $RC -eq 1 && "$(summary_lines)" == "FAIL ha (exit 3)" && "$(make_targets | wc -l)" == 3 ]]
+expect "ha failing: FAIL line, cleanup still ran" $?
+
 CFGMS_DOCKER_TIER_SUITES="postgres bogus" run_tier
 [[ $RC -eq 2 ]]; expect "unknown name: exit 2" $?
 grep -q 'bogus' <<<"$OUT"; expect "unknown name: output names it" $?
@@ -463,6 +471,9 @@ for pair in fleet:"fleet-controller fleet-steward-1 fleet-steward-2" compat:"com
     OUT="$(cd "$REPO_ROOT" && in_script "suite_container_names $st | tr '\n' ' '")"
     [[ "$OUT" == "${pair#*:} " ]]; expect "suite_container_names $st: the real compose file declares exactly ${pair#*:}; got: $OUT" $?
 done
+OUT="$(cd "$REPO_ROOT" && in_script "suite_container_names ha | tr '\n' ' '")"
+[[ "$OUT" == "cfgms-postgres-test cfgms-timescaledb-test cfgms-s3-test cfgms-openbao-test cfgms-ha-ca-init controller-east controller-central controller-west steward-east steward-central steward-west cfgms-git-server-ha " ]]
+expect "suite_container_names ha: the real compose file declares them all; got: $OUT" $?
 [[ "$(grep -cE '^      - fleet( |$)' "$REPO_ROOT/docker-compose.test.yml")" == 3 && "$(grep -cE '^      - compat( |$)' "$REPO_ROOT/docker-compose.test.yml")" == 2 ]]
 expect "compose file: three fleet and two compat profile entries (matches the lists above)" $?
 
@@ -473,6 +484,14 @@ for needle in 'go test -v -race -timeout=10m' './test/integration/...' 'grep -v 
 done
 expect "runner script: go test line and package filters" $ok
 ! grep -q 'TestE2EScenarios' <<<"$OUT"; expect "runner script: no TestE2EScenarios" $?
+
+OUT="$(in_script 'runner_ha_test_script')"
+[[ "$(grep -c 'go test ' <<<"$OUT")" == 1 && "$(grep 'go test ' <<<"$OUT" | grep -oE '\./[^ ]+')" == "./test/integration/ha/..." ]]
+expect "ha runner script: one go test line, only ./test/integration/ha/...; got: $OUT" $?
+minutes="$(sed -n 's/.*go test .*-timeout=\([0-9][0-9]*\)m .*/\1/p' <<<"$OUT")"
+[[ -n "$minutes" && "$minutes" -ge 60 ]]; expect "ha runner script: go test timeout of 60 minutes or more; got: ${minutes:-none}" $?
+[[ "$(head -n 1 <<<"$OUT")" == "set -e" ]] && grep -qxF 'bash scripts/go-fetch-retry.sh mod download' <<<"$OUT"
+expect "ha runner script: set -e and module download with retry" $?
 
 FIX="$TMP_ROOT/fix"
 mkdir -p "$FIX"
@@ -595,6 +614,26 @@ services:
     container_name: compat-c
     profiles:
       - compat
+  s3-test:
+    container_name: cfgms-s3-test
+  openbao-test:
+    container_name: cfgms-openbao-test
+  ha-ca-init:
+    container_name: cfgms-ha-ca-init
+  controller-east:
+    container_name: controller-east
+  controller-central:
+    container_name: controller-central
+  controller-west:
+    container_name: controller-west
+  steward-east:
+    container_name: steward-east
+  steward-central:
+    container_name: steward-central
+  steward-west:
+    container_name: steward-west
+  git-server-ha:
+    container_name: cfgms-git-server-ha
 networks:
   cfgms-test:
     driver: bridge
@@ -764,6 +803,29 @@ want="docker run --rm --network cfgms-test --group-add 998 -v $FXR:$FXR -v /var/
 run_fx controller_integration RUNNER_HOST_UID= RUNNER_HOST_GID= FAKE_RULES=$'id -u|||1234\nid -g|||5678'
 [[ $RC -eq 0 && "$(calls | tail -n 1)" == *" --user 1234:5678 -e HOME=/tmp cfgms-test-runner sh -c "* ]]; expect "ci docker: default host ids come from id -u / id -g" $?
 
+echo "suite body: ha"
+
+HA_SCRIPT_FLAT="$(in_script runner_ha_test_script)"; HA_SCRIPT_FLAT="${HA_SCRIPT_FLAT//$'\n'/ }"
+HA_SETUP="make --no-print-directory test-integration-setup"
+run_fx ha
+want="$(expected_prepull docker)"$'\n'"$HA_SETUP"$'\n'"docker build -t cfgms-test-runner -f Dockerfile.test-runner ."$'\n'"stat -c %g /var/run/docker.sock"
+want="$want"$'\n'"docker run --rm --network cfgms-test --group-add 998 -v $FXR:$FXR -v /var/run/docker.sock:/var/run/docker.sock -w $FXR -e CFGMS_TEST_INTEGRATION=1 -e GITHUB_ACTIONS=true cfgms-test-runner sh -c $HA_SCRIPT_FLAT"
+[[ $RC -eq 0 && "$(calls)" == "$want" ]]; expect "ha docker: pull, integration setup only, runner build, gid lookup, run of the ha script" $?
+[[ -e "$FXR/test/integration/data/stale" && ! -s "$CALLS.gen" ]]; expect "ha docker: no certificate generation and no removal of test data" $?
+[[ "$(envs 'docker run')" == *"CFGMS_FIXTURE_ENV=from-env-test "* ]]; expect "ha docker: the run sees .env.test" $?
+run_fx ha "${CIP[@]}" XDG_RUNTIME_DIR="$XDG_OK"
+run="$(calls | tail -n 1)"
+[[ $RC -eq 0 && "$run" == "podman run --rm --userns=keep-id:uid=1001,gid=1001 --security-opt label=disable --network cfgms-test -v $FXR:$FXR -v $SOCK_OK:/var/run/docker.sock -w $FXR -e CFGMS_TEST_INTEGRATION=1 -e GITHUB_ACTIONS=true -e CFGMS_TEST_CONTAINER_ENGINE=podman -e DOCKER_BUILDKIT=0 -e COMPOSE_BAKE=false cfgms-test-runner sh -c $HA_SCRIPT_FLAT" ]]
+expect "ha podman: the podman run line, ending in the ha script" $?
+[[ "$(calls | grep -c '^podman build -t cfgms-test-runner ')" == 1 ]] && ! grep -qE '^(docker|stat) ' <<<"$(calls)"
+expect "ha podman: podman build, no docker and no stat call" $?
+for f in "docker pull" test-integration-setup "docker build"; do
+    run_fx ha FAKE_FAIL="$f"
+    [[ $RC -ne 0 ]] && ! grep -q '^docker run ' <<<"$(calls)"; expect "ha: failing '$f' fails the suite, no run" $?
+done
+run_fx ha FAKE_FAIL="run --rm"
+[[ $RC -ne 0 ]]; expect "ha: a failing test run fails the suite" $?
+
 # hermetic_path <dir> <fake>... fills <dir> with symlinks to basic tools and to
 # the fake tool under each given name, and prints the dir.
 hermetic_path() {
@@ -819,7 +881,11 @@ HB="$(hermetic_path "$TMP_ROOT/hb10" make go docker podman)"
 run_fx fleet "${CIP[@]}" XDG_RUNTIME_DIR="$XDG_OK" PATH="$HB"
 [[ $RC -eq 0 ]]; expect "podman with make go docker podman: fleet passes without stat, psql, jq" $?
 
-for s in controller_integration postgres fleet compat; do
+HB="$(hermetic_path "$TMP_ROOT/hbha" make go docker)"
+run_fx ha PATH="$HB"
+[[ $RC -ne 0 && "$(missing_list)" == "stat" && -z "$(calls)" ]]; expect "ha under docker without stat: fails naming stat" $?
+
+for s in controller_integration postgres fleet compat ha; do
     run_fx "$s" FAKE_FAIL="compose version"
     [[ $RC -ne 0 && "$(missing_list)" == *"docker compose"* ]] && ! grep -q '^make ' <<<"$(rawcalls)"
     expect "$s: missing docker compose plugin fails the suite, no make call" $?
@@ -878,9 +944,15 @@ run_fx postgres
 [[ $RC -ne 0 && "$OUT" == *"service 'postgres-test' of suite postgres has no container_name"* ]]; expect "drift: a suite service without container_name fails the suite" $?
 cp "$TMP_ROOT/compose.bak" "$FXR/docker-compose.test.yml"
 
+for c in controller-east cfgms-postgres-test cfgms-s3-test cfgms-openbao-test cfgms-ha-ca-init cfgms-git-server-ha; do
+    run_fx ha FAKE_RULES="$PSN|||$c|other|/elsewhere"
+    [[ $RC -ne 0 && "$OUT" == *"$c (compose project 'other'"* ]] && ! grep -qE '^(docker rm|make )' <<<"$(rawcalls)"
+    expect "ha: a foreign $c blocks the suite before any make call" $?
+done
+
 echo "preflight: podman host"
 
-for s in controller_integration postgres fleet compat; do
+for s in controller_integration postgres fleet compat ha; do
     run_fx "$s" "${CIP[@]}" XDG_RUNTIME_DIR="$XDG_OK" FAKE_RULES=$'NetworkBackend|||cni'
     [[ $RC -ne 0 && "$OUT" == *"network backend is 'cni'"* && "$OUT" == *"netavark with aardvark-dns"* ]] && ! grep -q '^make ' <<<"$(rawcalls)"
     expect "$s under podman: a cni network backend fails the suite before any make call" $?
@@ -900,7 +972,7 @@ echo "preflight: podman subnet"
 # addr_rule <interface line>... builds the FAKE_RULES text for ip -4 -o addr show.
 IPK='ip -4 -o addr'
 for cidr in 172.20.0.1/16 172.16.5.1/12 172.20.5.5/24 172.20.0.0/16; do
-    for s in controller_integration postgres; do
+    for s in controller_integration postgres ha; do
         run_fx "$s" "${CIP[@]}" XDG_RUNTIME_DIR="$XDG_OK" FAKE_RULES="$IPK|||1: lo    inet 127.0.0.1/8 scope host lo\\n3: br-x    inet $cidr brd 0.0.0.0 scope global br-x"
         [[ $RC -ne 0 && "$OUT" == *"172.20.0.0/16"* && "$OUT" == *"inet $cidr"* && "$OUT" != *"inet 127.0.0.1"* && "$OUT" == *"env -u DOCKER_HOST docker network rm"* ]] && ! grep -q '^make ' <<<"$(rawcalls)"
         expect "$s under podman: interface $cidr overlaps the compose subnet and fails, naming the interface line" $?
@@ -976,6 +1048,41 @@ mk_run test-integration-cleanup no-env FAKE_DOCKER_FAIL_OVERRIDE=1
     && ! grep -q 'override' <<<"$(sed -n 2p "$MKLOG")"
 expect "test-integration-cleanup: both down calls (with and without the override file) carry both profiles; key file /dev/null without .env.test" $?
 [[ ! -e "$MKF/.env.test" && ! -e "$MKF/docker-compose.test.override.yml" ]]; expect "test-integration-cleanup: removes the generated .env.test and override file" $?
+
+echo "makefile targets (dry runs in a fixture dir)"
+
+# make still runs a recipe line that names $(MAKE) under -n, so the dry runs use
+# the Makefile copy and the fake docker too.
+mk_dry() {
+    : >"$MKLOG"
+    OUT="$(env -u CFGMS_TEST_CONTAINER_ENGINE -u MAKEFLAGS -u MFLAGS -u MAKELEVEL \
+        PATH="$MKBIN:$PATH" MK_LOG="$MKLOG" make --no-print-directory -C "$MKF" -n "$1" 2>/dev/null)"
+    RC=$?
+}
+for pair in test-validator-docker: \
+    test-validator-docker-controller-integration:controller_integration \
+    test-validator-docker-postgres:postgres test-validator-docker-fleet:fleet \
+    test-validator-docker-compat:compat test-validator-docker-ha:ha; do
+    t="${pair%%:*}" s="${pair#*:}"
+    mk_dry "$t"
+    want="./scripts/validator-docker-tier.sh${s:+ suite $s}"
+    [[ $RC -eq 0 && "$OUT" == "$want" ]]; expect "$t: runs $want" $?
+    grep -qE "^\.PHONY:.* $t( |\$)" "$MKF/Makefile"; expect "$t: is .PHONY" $?
+done
+mk_dry test-integration-ha
+[[ $RC -eq 0 && "$OUT" == "CFGMS_DOCKER_TIER_SUITES=ha ./scripts/validator-docker-tier.sh" ]]
+expect "test-integration-ha: runs the tier script with CFGMS_DOCKER_TIER_SUITES=ha" $?
+grep -qE '^\.PHONY:.* test-integration-ha( |$)' "$MKF/Makefile" && grep -qE '^test-integration-ha: +## .+' "$MKF/Makefile"
+expect "test-integration-ha: is .PHONY and has a help text" $?
+mk_dry test-e2e-ci
+[[ $RC -eq 0 ]] && grep -qF 'grep -v "test/integration/ha$"' <<<"$OUT"
+expect "test-e2e-ci: leaves test/integration/ha out of go test" $?
+grep -E 'echo .*test/integration/ha is not run here.*make test-integration-ha' <<<"$OUT" >/dev/null
+expect "test-e2e-ci: says that HA is not run and names make test-integration-ha" $?
+mk_dry test-integration-unified
+[[ $RC -eq 0 ]] && ! grep -qE 'go test[^;&|]*test/integration/ha' <<<"$OUT"
+expect "test-integration-unified: no go test of test/integration/ha" $?
+grep -qF 'make test-integration-ha' <<<"$OUT"; expect "test-integration-unified: names make test-integration-ha" $?
 
 echo "static checks"
 bash -n "$SCRIPT" && bash -n "${BASH_SOURCE[0]}"; expect "bash -n" $?
