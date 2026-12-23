@@ -557,7 +557,7 @@ Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior 
 
 Trigger an immediate fan-out of a configuration version to the stewards matched by `selector` within the configuration's tenant. Returns `202 Accepted` once the controller has tried to notify the matched stewards; it means that the push was accepted, not that every steward received it. Any controller node accepts the request.
 
-A `selector` field is **required** — there is no implicit "all" default. Use the literal string `"all"` to target every steward in `tenant_id`'s fleet. The fan-out is always scoped to `tenant_id` and the tenants below it: an admin pushing a tenant-A-labelled config with `"all"` reaches only stewards in tenant A's subtree, never other tenants'.
+A `selector` field is **required** — there is no implicit "all" default. Use the literal string `"all"` to target every steward in `tenant_id`'s fleet; a deregistered or revoked steward is never a target and gets no delivery record (see [Targets of an action](#action-targets)). The fan-out is always scoped to `tenant_id` and the tenants below it: an admin pushing a tenant-A-labelled config with `"all"` reaches only stewards in tenant A's subtree, never other tenants'.
 
 A root caller subject to the tenant-crossing boundary also needs an active crossing for the tenant of each matched steward, whatever `tenant_id` the configuration carries (see [Tenant Scope](#tenant-scope)). When one matched steward needs a crossing the caller does not have, the whole push is refused with the tenant-crossing challenge: nothing is recorded and nothing is sent to any steward.
 
@@ -917,7 +917,7 @@ Permission `steward:move-identity`, **AssuranceStrong**. Request body `{"pending
 
 ### Script Runs
 
-A library script runs only as a step of a workflow run: run it now or on a schedule or event as a trigger of its one-step workflow ([Run now of a library script](#run-now-of-a-library-script)). No other route puts a library script on the execution queue; the controller refuses to queue one from any other path. The run, its jobs and its cancel are read and acted on under `/api/v1/runs/{run_id}`. An inline command (`POST /api/v1/runs/command`) and a steward action are not library scripts and keep their own routes. A selector of `POST /api/v1/runs/command` that matches no steward is refused with `400` `NO_TARGETS_MATCHED`, and no run is created.
+A library script runs only as a step of a workflow run: run it now or on a schedule or event as a trigger of its one-step workflow ([Run now of a library script](#run-now-of-a-library-script)). No other route puts a library script on the execution queue; the controller refuses to queue one from any other path. The run, its jobs and its cancel are read and acted on under `/api/v1/runs/{run_id}`. An inline command (`POST /api/v1/runs/command`) and a steward action are not library scripts and keep their own routes. A selector of `POST /api/v1/runs/command` that matches no steward is refused with `400` `NO_TARGETS_MATCHED`, and no run is created; a deregistered or revoked steward is never a match (see [Targets of an action](#action-targets)).
 
 #### GET /api/v1/runs/{run_id} and GET /api/v1/runs/{run_id}/jobs
 
@@ -953,7 +953,7 @@ The name prefix `script-run-` is reserved: `POST` and `PUT /api/v1/workflows` an
 
 A run now, and a trigger fire under its owner's authority, creates one run record and one job per targeted device; a grant-bound fire creates neither (see above). Every queued command is pinned to the script version and to the one-step workflow version; the relay scope is the script version list ∪ the script basic set (no workflow list is involved), decided at each dispatch. A person's run now of a script's `script-run-<id>` workflow is operator-origin (a locked-down steward accepts its command, without a controller-resolved environment and with no API answers); a schedule, event, grant, API key or any other workflow run is not. Parameters with no input value are filled per device: the admin DNA binding, then the parameter's `dna_path`, then its default. A supplied value wins over all three, an empty string included: send no `param_<name>` to let a DNA binding fill it.
 
-**Refusals.** A `param_<name>` input the script version does not declare, and a `targets` or parameter value that is not a literal string (it holds `{{` or `${`), refuse the start with `400` and `fields`; nothing starts. A `targets` selector that names a tenant (`<tenant>/...`), does not parse, matches no device of the run tenant, or names with `id:` a device the run tenant's matches do not hold (a device of another tenant, or an unknown one) fails the execution before anything is created or queued; a device of another tenant is never targeted.
+**Refusals.** A `param_<name>` input the script version does not declare, and a `targets` or parameter value that is not a literal string (it holds `{{` or `${`), refuse the start with `400` and `fields`; nothing starts. A `targets` selector that names a tenant (`<tenant>/...`), does not parse, matches no device of the run tenant, or names with `id:` a device the run tenant's matches do not hold (a device of another tenant, an unknown one, or a [deregistered or revoked one](#action-targets)) fails the execution before anything is created or queued; a device of another tenant is never targeted.
 
 **A person's run signature (locked stewards).** A locked-down steward runs a library script only when the person who runs it signs that exact run. The execute body of `script-run-<id>` takes an optional `run_signature` for this: `{"targets": [...], "nonce": "...", "expires_at": "<RFC3339>", "x509": {"algorithm", "value", "public_key"}}` or the same with `"webauthn": {"authenticator_data", "client_data_json", "signature", "credential_id"}` (the [Signed Action Envelope](#signed-action-envelope) proof blocks, exactly one). The API accepts it; `cfg` and the web console do not send one yet. A run without one is unchanged.
 
@@ -1068,7 +1068,7 @@ The response is `202` with the ID the job is polled under:
 }
 ```
 
-The job runs after the response is sent; read its progress with `GET /api/v1/jobs/{id}`. Every matched steward must be in a tenant the caller may write to; a request that matches a steward outside that scope is refused whole.
+The job runs after the response is sent; read its progress with `GET /api/v1/jobs/{id}`. A deregistered or revoked steward is never a target and is not in `target_count` (see [Targets of an action](#action-targets)). Every other matched steward must be in a tenant the caller may write to; a request that matches a steward outside that scope is refused whole.
 
 | Status | Code | Meaning |
 |--------|------|---------|
@@ -1134,6 +1134,10 @@ What an action does:
 
 ### Fleet Query
 
+<a id="action-targets"></a>**Targets of an action.** A fleet selector matches stewards of every status. A route that acts on the matched stewards leaves out the `deregistered` and the `revoked` ones, because neither can ever receive the action: they are not authorized, counted, signed, recorded or sent to. This applies to `POST /api/v1/operator-payload/sign/begin`, `POST /api/v1/runs/command`, `POST /api/v1/jobs`, `POST /api/v1/osquery/query`, `POST /api/v1/config/push`, `POST /api/v1/stewards/upgrade` and to a script step of a workflow. A steward in any other status, `lost` included, stays a target. A selector that matches only deregistered or revoked stewards, also `id:<steward id>`, gets the answer the route gives for a selector that matches no steward. A script step that names a deregistered or revoked device by ID in its run input `targets`, or in the `devices` of a published or restricted step, is refused whole and queues nothing.
+
+`POST /api/v1/fleet/resolve` is a read: it returns the deregistered and revoked stewards too, each with its `status`. A client that uses it to preview an action leaves them out itself.
+
 #### GET /api/v1/osquery/catalog
 
 Lists the catalog queries a fleet query may run, sorted by `id`, each with its parameter
@@ -1153,8 +1157,9 @@ A parameter's `type` is `enum` or `charset`; `allowed_values` is present for `en
 
 #### POST /api/v1/osquery/query
 
-Runs one catalog query on every steward the `selector` matches and waits for all of them
-before responding. The query is dispatched from the controller node that serves the request.
+Runs one catalog query on every steward the `selector` matches, except a deregistered or
+revoked one (see [Targets of an action](#action-targets)), and waits for all of them before
+responding. The query is dispatched from the controller node that serves the request.
 After dispatch the controller records an audit event with the catalog id and the targeted stewards.
 
 **Required permission:** `osquery:execute` (strong assurance with a presence tap: an
@@ -1180,7 +1185,7 @@ subtree is used).
 
 | Field | Meaning |
 |-------|---------|
-| `matched` | Number of stewards the selector matched; equals the number of entries in `results` |
+| `matched` | Number of stewards the selector matched, without the deregistered and revoked ones; equals the number of entries in `results` |
 | `answered` | Number of results with outcome `answered` |
 | `not_connected` | Number of results with outcome `not_connected` |
 | `failed` | Number of results with outcome `failed` |

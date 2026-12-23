@@ -407,7 +407,8 @@ func (s *Server) runCommandTargetFilter(w http.ResponseWriter, r *http.Request, 
 }
 
 // searchAuthorizedRunTargets searches the stewards the filter matches, as the
-// caller scoped it, and authorizes them against ADR-025's tenant-crossing
+// caller scoped it, leaves out those that can never receive the run
+// (fleet.Reachable) and authorizes the rest against ADR-025's tenant-crossing
 // boundary (authorizeRunTargetTenants). It writes the response and returns
 // ok=false on refusal; an empty result is not refused here.
 func (s *Server) searchAuthorizedRunTargets(w http.ResponseWriter, r *http.Request, principal *Principal, filter fleet.Filter) ([]fleet.StewardResult, bool) {
@@ -420,6 +421,7 @@ func (s *Server) searchAuthorizedRunTargets(w http.ResponseWriter, r *http.Reque
 		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Fleet query not available", "SERVICE_UNAVAILABLE")
 		return nil, false
 	}
+	devices = fleet.OnlyReachable(devices)
 	if !s.authorizeRunTargetTenants(w, r, principal, devices) {
 		return nil, false
 	}
