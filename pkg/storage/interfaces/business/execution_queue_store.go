@@ -48,6 +48,38 @@ type ExecutionQueueEntry struct {
 	AlternateParamHash string
 }
 
+// SealedExecutionQueueField is the one field that marks a stored payload as
+// sealed: the payload is a JSON object that carries it. An entry in the older
+// format has no such field.
+const SealedExecutionQueueField = "cfgms_sealed_queue_entry"
+
+// ExecutionQueueUpgradeStore is implemented by an ExecutionQueueStore that nodes
+// that store the older format may share. A store that does not implement it holds
+// sealed entries only.
+type ExecutionQueueUpgradeStore interface {
+	// SealedEntriesAllowed reports whether every node that can use the store
+	// reads sealed entries. Until it does, the caller stores entries in the older
+	// format. Once true it stays true: an earlier node that starts later is
+	// refused by the store.
+	SealedEntriesAllowed(ctx context.Context) (bool, error)
+	// AllowSealedEntries makes SealedEntriesAllowed true when no node that cannot
+	// read sealed entries uses the store any more, and returns the new answer. It
+	// may wait for a lock, so callers use it in background work.
+	AllowSealedEntries(ctx context.Context) (bool, error)
+	// ListOlderFormat returns up to limit older-format entries, in any state,
+	// whose ExecutionID sorts after afterExecutionID (empty lists from the
+	// start), ordered by ExecutionID. A caller pages through them by passing the
+	// last ExecutionID of each page, so an entry it could not replace does not
+	// hide the ones behind it.
+	ListOlderFormat(ctx context.Context, afterExecutionID string, limit int) ([]*ExecutionQueueEntry, error)
+	// ReplaceOlderFormat overwrites the ParamHash and Payload of the older-format
+	// entry entry.ExecutionID and leaves its state and times as they are now.
+	// replaced is false when that entry is no longer in the older format. Returns
+	// ErrDuplicateQueuedExecution, and changes nothing, when the entry is queued
+	// and another queued entry of the device already has entry.ParamHash.
+	ReplaceOlderFormat(ctx context.Context, entry *ExecutionQueueEntry) (replaced bool, err error)
+}
+
 // ExecutionQueueStats aggregates queue entries by state.
 type ExecutionQueueStats struct {
 	TotalEntries      int

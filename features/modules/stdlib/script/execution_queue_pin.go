@@ -257,12 +257,23 @@ func (e *QueuedExecution) Pinned() bool { return e.pin != nil }
 // only a person's run reaches a locked-down steward. The run's start time is not
 // part of it, so repeat fires of one set-up, and repeat runs now by one person,
 // still de-duplicate. An execution without an origin keeps the key it always had.
+//
+// An execution that carries a person's run signature (MetaPersonRunSignature) also
+// covers that signature's nonce. The nonce is single-use, so each signed run is its
+// own execution: a person's new signed run is never dropped as a duplicate of an
+// earlier entry for the same script, parameters and person that is still queued
+// unsigned, with an expired signature or with another signature, and it is the run
+// a locked steward is sent. An execution without a readable signature, a retry copy
+// included (RetryCopy drops the signature), keeps the key it had before.
 func (e *QueuedExecution) dedupKey(scriptRef, deviceID string) string {
-	base := e.contentDedupKey(scriptRef, deviceID)
-	if e.origin == nil {
-		return base
+	key := e.contentDedupKey(scriptRef, deviceID)
+	if e.origin != nil {
+		key = ApprovalDigest("cfgms/queue-dedup/with-origin/v1", append([]string{key}, originDedupFields(e.origin)...)...)
 	}
-	return ApprovalDigest("cfgms/queue-dedup/with-origin/v1", append([]string{base}, originDedupFields(e.origin)...)...)
+	if sig, signed := e.PersonRunSignature(); signed {
+		key = ApprovalDigest("cfgms/queue-dedup/person-run/v1", key, sig.Nonce)
+	}
+	return key
 }
 
 // originDedupFields lists the identity fields of an origin, and of the origin

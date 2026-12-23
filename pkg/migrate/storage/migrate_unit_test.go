@@ -459,6 +459,40 @@ func TestStorageMigrator_AcknowledgedSkip(t *testing.T) {
 	}
 }
 
+// TestStorageMigrator_KeepsFinishedPushOwedADelivery verifies that a finished push is
+// migrated with its origin while a delivery row of it is still pending, and is left out
+// once every row has ended.
+func TestStorageMigrator_KeepsFinishedPushOwedADelivery(t *testing.T) {
+	ctx := context.Background()
+	src, dst := newOSSManager(t), newOSSManager(t)
+	for id, status := range map[string]business.DeliveryStatus{
+		"push-owed": business.DeliveryStatusPending,
+		"push-done": business.DeliveryStatusDelivered,
+	} {
+		require.NoError(t, src.GetCommandStore().CreatePushAndCommandRecords(ctx, &business.PushRecord{
+			ID: id, ConfigID: "cfg1", TenantID: "tenant-1", Version: "v1", InitiatedBy: "op",
+			Status: business.PushStatusCompleted, Data: []byte(`{}`),
+			CrossingBoundary: business.PushCrossingBoundaryExempt,
+		}, []*business.CommandRecord{{
+			ID: id + "-steward-1", Type: "sync_config", StewardID: "steward-1", TenantID: "tenant-1",
+			Payload: map[string]interface{}{"push_id": id}, DeliveryStatus: status,
+		}}))
+	}
+
+	_, err := migratestorage.NewStorageMigrator(src, dst).Run(ctx)
+	require.NoError(t, err)
+
+	owed, err := dst.GetPushStore().GetPush(ctx, "push-owed")
+	require.NoError(t, err)
+	assert.Equal(t, business.PushStatusCompleted, owed.Status)
+	assert.Equal(t, business.PushCrossingBoundaryExempt, owed.CrossingBoundary)
+	_, err = dst.GetPushStore().GetPush(ctx, "push-done")
+	assert.ErrorIs(t, err, business.ErrPushNotFound)
+	row, err := dst.GetCommandStore().GetCommandRecord(ctx, "push-owed-steward-1")
+	require.NoError(t, err)
+	assert.Equal(t, business.DeliveryStatusPending, row.DeliveryStatus)
+}
+
 // TestStorageMigrator_AcknowledgedSkip_RecordsNotImported verifies that records
 // of acknowledged-skip kinds are not written to the destination.
 func TestStorageMigrator_AcknowledgedSkip_RecordsNotImported(t *testing.T) {

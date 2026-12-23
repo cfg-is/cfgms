@@ -52,7 +52,7 @@ Each endpoint requires a specific permission scope. Scopes follow the format `re
 
 Every authenticated caller is either **root** (a `root_scope` account, or the bootstrap admin certificate) or **bound to one tenant**. A root caller's identity carries the deployment's root tenant; its reach comes from the root flag, never from an empty tenant. A credential that is neither root nor bound to a tenant is refused with `403 NO_TENANT_SCOPE` before any handler runs.
 
-A tenant-scoped caller reaches its own tenant's records. A root caller not subject to the boundary (for example an unbound bootstrap certificate) lists and reads every tenant. A root caller subject to the boundary lists and reads by ID across every tenant, except for the identity and credential records and the operational records below, which it reads for a client tenant only under a crossing. For a root caller subject to the tenant-crossing boundary (ADR-025), an action on a record owned by a tenant below root — whether the route names that tenant, names the record by ID (an account, a certificate or cert binding, a token, a registration or credential request, a rollout, a run, a rollback, an API key, a role), or selects stewards with a fleet selector (a batch job, an upgrade, an osquery query, a signed operator payload) — requires an active grant or break-glass crossing, and otherwise returns `401` with `WWW-Authenticate: CFGMS-StepUp realm="cfgms", required="tenant-crossing"` and a body naming the tenant's break-glass endpoint:
+A tenant-scoped caller reaches its own tenant's records. A root caller not subject to the boundary (for example an unbound bootstrap certificate) lists and reads every tenant. A root caller subject to the boundary lists and reads by ID across every tenant, except for the identity and credential records and the operational records below, which it reads for a client tenant only under a crossing. For a root caller subject to the tenant-crossing boundary (ADR-025), an action on a record owned by a tenant below root — whether the route names that tenant, names the record by ID (an account, a certificate or cert binding, a token, a registration or credential request, a rollout, a run, a rollback, an API key, a role), or selects stewards with a fleet selector (a config push, a batch job, an upgrade, an osquery query, a signed operator payload) — requires an active grant or break-glass crossing, and otherwise returns `401` with `WWW-Authenticate: CFGMS-StepUp realm="cfgms", required="tenant-crossing"` and a body naming the tenant's break-glass endpoint:
 
 ```json
 {
@@ -216,6 +216,8 @@ Use the `?q=` selector parameter to narrow further (e.g. `?q=root/msp-a/all` or 
 **Steward reads by ID need a crossing.** For a root session subject to the boundary, every `GET` under `/api/v1/stewards/{id}` — the steward, `/dna`, `/logs`, `/modules`, `/config`, `/config/effective`, `/connection`, `/tags`, `/compliance`, `/compliance/report`, `/reboot-window` and `/pending-deliveries` — on a steward owned by a tenant below root returns the `401` tenant-crossing challenge (see [Tenant Scope](#tenant-scope)) instead of data, whether the steward is attached to this node or served from the durable record. With an active crossing on the owning MSP or on that client, the request succeeds as for any other caller. A steward unknown to the controller is `404` for every caller, and a tenant-scoped caller still receives `404` for a steward outside its subtree. The same rule applies to `GET /api/v1/compliance/summary`, `GET /api/v1/stewards/refresh/pending`, `POST /api/v1/fleet/resolve` and the live telemetry stream `GET /api/v1/telemetry/ws/{id}`: client-tenant rows are omitted from the lists, and the stream is refused with the challenge, until a crossing is active.
 
 <a id="steward-status"></a>**`status` and `lost`.** A steward that is `lost` in its durable record and has had no contact with the answering controller node since is `lost` in every list, detail, count and selector: this list with and without `?q=`, `GET /api/v1/stewards/{id}`, the `unreachable` count of `GET /api/v1/fleet/health` and every other route that shows a steward's fleet status. This includes the node the steward was last connected to. Two times decide it, both controller times: the time the record became `lost`, and the time this node last received a registration, connection or heartbeat from the steward. `last_seen` is not one of them; for a steward this node served it can be the send time on the steward's clock. A steward whose record another node marked `lost` does not show `lost` here while its last contact with this node is later than that and no older than 60 seconds. Just after a steward moved to this node it can show `lost` until this node next writes a heartbeat to the record: at most 30 seconds plus one heartbeat interval, and dependent on the clock skew between the controller nodes; see [Fleet Status](../architecture/controller-operating-model.md#fleet-status).
+
+**`last_seen`** is the steward's last heartbeat, in the list, in the detail and in every other route that returns it from the fleet. A controller node that has not heard from the steward for 60 seconds shows the last heartbeat in the durable record when that is later than its own; the record can be 30 seconds plus one heartbeat interval old while the steward keeps heartbeating. A change of status, such as becoming `lost`, does not move it. A steward that has never sent a heartbeat shows the time it registered, connected or stored its DNA.
 
 By default, **operator-hidden** and **quarantined** stewards are excluded from the response. Use the visibility query parameters to re-include them.
 
@@ -393,8 +395,8 @@ Return tenant-scoped counts of stewards by health classification.
 
 | Bucket | Condition |
 |--------|-----------|
-| `healthy` | `status == "active"` and heartbeat within 5 minutes |
-| `degraded` | `status == "active"` and heartbeat older than 5 minutes |
+| `healthy` | `status == "active"` and last heartbeat, on any controller node, within 5 minutes |
+| `degraded` | `status == "active"` and last heartbeat, on any controller node, older than 5 minutes |
 | `unreachable` | `status == "lost"`: lost in the durable record with no contact on this node since (see [`status` and `lost`](#steward-status)) |
 | `hidden` | `hidden == true` (excluded from healthy/degraded/unreachable buckets) |
 
@@ -551,9 +553,20 @@ Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior 
 
 #### POST /api/v1/config/push
 
-Trigger an immediate fan-out of a configuration version to the stewards matched by `selector` within the configuration's tenant. Returns `202 Accepted` immediately; delivery is fire-and-forget in a background goroutine. The leader node returns `503 Service Unavailable` for follower nodes in an HA cluster.
+Trigger an immediate fan-out of a configuration version to the stewards matched by `selector` within the configuration's tenant. Returns `202 Accepted` once the controller has tried to notify the matched stewards; it means that the push was accepted, not that every steward received it. Any controller node accepts the request.
 
-A `selector` field is **required** — there is no implicit "all" default. Use the literal string `"all"` to target every steward in `tenant_id`'s fleet. The fan-out is always scoped to `cfg.tenant_id`: an admin pushing a tenant-A-labelled config with `"all"` reaches only tenant-A stewards, never other tenants'.
+A `selector` field is **required** — there is no implicit "all" default. Use the literal string `"all"` to target every steward in `tenant_id`'s fleet. The fan-out is always scoped to `tenant_id` and the tenants below it: an admin pushing a tenant-A-labelled config with `"all"` reaches only stewards in tenant A's subtree, never other tenants'.
+
+A root caller subject to the tenant-crossing boundary also needs an active crossing for the tenant of each matched steward, whatever `tenant_id` the configuration carries (see [Tenant Scope](#tenant-scope)). When one matched steward needs a crossing the caller does not have, the whole push is refused with the tenant-crossing challenge: nothing is recorded and nothing is sent to any steward.
+
+A delivery that was not made during the request can be made later: when the steward connects, or when a controller starts and resumes an interrupted push. For the push of a root caller subject to the boundary, a later delivery to a tenant below root needs a crossing that admits the caller and is active for the steward's tenant at that time. When a steward connects and its pending delivery may not be sent, `GET /api/v1/commands/{id}` shows `delivery_status` `rejected` with one of these values in `delivery_detail`, and the delivery is not sent at a later connect. Push the configuration again.
+
+| `delivery_detail` | Meaning |
+|---|---|
+| `push_crossing_not_active` | No crossing that admits the caller was active for the steward's tenant |
+| `push_origin_unknown_push_again` | The controller has no record of whether the caller was subject to the boundary. This does not depend on a crossing, and it can also end a delivery of a tenant-scoped caller's push |
+
+The later delivery of a push that is recorded as made by a tenant-scoped caller needs no crossing.
 
 **Authentication:** Required  
 **Required permission:** `config:push`
@@ -577,9 +590,10 @@ A `selector` field is **required** — there is no implicit "all" default. Use t
 |--------|-----------|
 | `400` | Missing or empty `selector`, invalid selector expression, missing required config fields |
 | `401` | No valid authentication |
-| `401` | Tenant-crossing challenge (see [Tenant Scope](#tenant-scope)): a root caller without a crossing for `tenant_id`, or for the tenant a selector's path is judged on (see [Tenant-path scoping](../administration/cli-selectors.md#tenant-path-scoping)). A caller admitted to `tenant_id` gets `403` for a path outside its subtree |
+| `401` | Tenant-crossing challenge (see [Tenant Scope](#tenant-scope)): a root caller without a crossing for `tenant_id`, for the tenant a selector's path is judged on (see [Tenant-path scoping](../administration/cli-selectors.md#tenant-path-scoping)), or for the tenant of a matched steward. A caller admitted to `tenant_id` gets `403` for a path outside its subtree |
 | `403` | Tenant-scoped caller submitted a `tenant_id` different from their own, or the selector's tenant path does not name `tenant_id` or a tenant below it (whatever crossing a root caller holds on the tenant it names) |
-| `503` | Node is not the HA leader, or the tenant hierarchy could not be read for the selector's tenant path |
+| `404` | `STEWARD_NOT_FOUND`: the controller could not confirm that the tenant of a matched steward is one the caller may reach |
+| `503` | The tenant hierarchy could not be read for the selector's tenant path |
 
 **Response (202 Accepted):**
 
@@ -2918,7 +2932,7 @@ List the role configs of the target tenant (`tenant` query parameter).
 
 **Response:** `data` is the array of valid role configs. A role config that cannot be read or parsed is not omitted: it is reported in a top-level `errors` array, a sibling of `data`, with one `{name, reason}` item per broken role. `reason` is a fixed string (`malformed role config`), never the raw parse error. `errors` is absent when every role is readable.
 
-A role config that is applied to no steward because its selector names a tenant other than the role's own stays in `data` and carries `not_applied`, a string with a fixed reason. The field is computed on read, reports this case only, and is absent from every other role. `GET /api/v1/roles/{name}` returns the same field. To repair such a role, create it again under the same name with a selector without a tenant path.
+A role config that is applied to no steward because its selector names a tenant other than the role's own stays in `data` and carries `not_applied`, a string with a fixed reason. The field is computed on read, reports this case only, and is absent from every other role. `GET /api/v1/roles/{name}` returns the same field. To repair such a role, create it again under the same name with a selector without a tenant path. When git sync wrote the role, correct its file at the git origin instead.
 
 ```json
 {
@@ -4907,7 +4921,7 @@ Returns 404 under the same conditions as `GET /api/v1/clusters/{name}`.
 |--------|---------|
 | `present-with-live-owner` | Declared resource exists in the registry with a heartbeat-live owner. |
 | `declared-but-missing` | Declared in `cluster-policies` but no registry entry (create-coverage gap). Non-owner stewards' compliant-by-delegation abstain is **not safe** here. |
-| `orphan-dead-owner` | Registry entry exists but owner's last heartbeat exceeds 60 s. |
+| `orphan-dead-owner` | Registry entry exists but the owner is `lost`, or its last heartbeat is older than 60 s (90 s when it was taken from the durable record, which is written at most every 30 s). |
 | `split-brain` | Multiple cluster members report different owner values for the same role; all claims listed in `all_owner_claims`. |
 
 **Alert severity:**

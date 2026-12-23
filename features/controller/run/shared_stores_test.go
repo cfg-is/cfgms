@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -286,6 +287,82 @@ func insertSealedRow(t *testing.T, db *sql.DB, secrets secretsif.SecretStore, ex
 	require.NoError(t, err)
 }
 
+// insertOlderRow stores a row in the older format: the entry itself as payload
+// and the plain hash.
+func insertOlderRow(t *testing.T, db *sql.DB, executionID, deviceID, state, value string) {
+	t.Helper()
+	now := time.Now().UTC()
+	entry := &scriptmodule.QueueEntry{
+		ExecutionID: executionID, DeviceID: deviceID, Shell: scriptmodule.ShellBash,
+		Parameters:  map[string]string{"password": value},
+		Environment: map[string]string{"APP_TOKEN": value},
+		Metadata:    map[string]interface{}{"note": value},
+		QueuedAt:    now, ExpiresAt: now.Add(time.Hour),
+		State: scriptmodule.QueueState(state), ParamHash: paramHashOf(deviceID, value),
+	}
+	var dispatchedAt, completedAt *time.Time
+	switch state {
+	case business.ExecutionQueueStateDispatched:
+		dispatchedAt = &now
+	case business.ExecutionQueueStateCompleted, business.ExecutionQueueStateFailed:
+		dispatchedAt, completedAt = &now, &now
+	}
+	payload, err := json.Marshal(entry)
+	require.NoError(t, err)
+	_, err = db.Exec(`INSERT INTO cfgms_execution_queue (execution_id, device_id, param_hash, state, queued_at, expires_at,
+		dispatched_at, completed_at, payload) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+		executionID, deviceID, entry.ParamHash, state, entry.QueuedAt, entry.ExpiresAt,
+		dispatchedAt, completedAt, string(payload))
+	require.NoError(t, err)
+}
+
+// assertNoColumnHolds checks every column of every row for each forbidden string.
+func assertNoColumnHolds(t *testing.T, rows []map[string]string, forbidden ...string) {
+	t.Helper()
+	for _, row := range rows {
+		for column, stored := range row {
+			for i, f := range forbidden {
+				assert.False(t, strings.Contains(stored, f), "column %s holds forbidden value %d", column, i)
+			}
+		}
+	}
+}
+
+// assertSealedPayload checks that the stored payload carries the envelope field.
+func assertSealedPayload(t *testing.T, payload string) {
+	t.Helper()
+	var fields map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal([]byte(payload), &fields))
+	assert.Contains(t, fields, business.SealedExecutionQueueField)
+}
+
+func olderRowCount(t *testing.T, db *sql.DB) int {
+	t.Helper()
+	var n int
+	require.NoError(t, db.QueryRow(`SELECT count(*) FROM cfgms_execution_queue
+		WHERE NOT (payload ? 'cfgms_sealed_queue_entry')`).Scan(&n))
+	return n
+}
+
+// createNodeRegistry creates the node registry table as the storage provider
+// does, so that a node can be registered before any store starts.
+func createNodeRegistry(t *testing.T, db *sql.DB) {
+	t.Helper()
+	_, err := db.Exec(`CREATE TABLE IF NOT EXISTS cfgms_node_registry (
+		node_id TEXT PRIMARY KEY, address TEXT NOT NULL, version TEXT NOT NULL DEFAULT '',
+		started_at TIMESTAMP WITH TIME ZONE, updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now(),
+		schema_required INTEGER NOT NULL DEFAULT 0, schema_min_tolerated INTEGER NOT NULL DEFAULT 0)`)
+	require.NoError(t, err)
+}
+
+func registerOlderNode(t *testing.T, db *sql.DB) {
+	t.Helper()
+	createNodeRegistry(t, db)
+	_, err := db.Exec(`INSERT INTO cfgms_node_registry (node_id, address, version, schema_required)
+		VALUES ('node-older', 'addr', 'test', 1)`)
+	require.NoError(t, err)
+}
+
 // corruptSealedRow flips one ciphertext byte of a stored sealed entry.
 func corruptSealedRow(t *testing.T, db *sql.DB, executionID string) {
 	t.Helper()
@@ -356,7 +433,7 @@ func TestSharedQueueStore_WithoutTheKeyNothingIsStoredAndNoSealedEntryIsClaimed(
 			assert.Equal(t, business.ExecutionQueueStateQueued, rows[0]["state"], "the entry is left for a node that can open it")
 
 			unsealed := "steward-unsealed-" + randomValue(t)
-			require.NoError(t, writer.queue.QueueExecution(unsealed, paramExecution("exec-"+randomValue(t), value)))
+			insertOlderRow(t, openTestDB(t, dsn), "exec-"+randomValue(t), unsealed, business.ExecutionQueueStateQueued, value)
 			listed, err := node.store.List(unsealed)
 			require.NoError(t, err, "an entry that needs no key is read without it")
 			require.Len(t, listed, 1)
@@ -382,8 +459,7 @@ func TestSharedQueueStore_WithoutTheKeyTheOtherDevicesAreStillListed(t *testing.
 	logger, logged := captureLogger(t)
 	adapterOf(t, node).logger = logger
 	insertSealedRow(t, db, healthy, "exec-sealed", "device-sealed", business.ExecutionQueueStateQueued, randomValue(t))
-	writer := newQueueNode(t, dsn, healthy)
-	require.NoError(t, writer.queue.QueueExecution("device-other", paramExecution("exec-other", randomValue(t))))
+	insertOlderRow(t, db, "exec-other", "device-other", business.ExecutionQueueStateQueued, randomValue(t))
 
 	byDevice := node.queue.ListQueuedExecutions()
 	require.Len(t, byDevice, 1)
@@ -617,6 +693,175 @@ func TestSharedQueueStore_HungSecretStoreDoesNotBlockTheQueue(t *testing.T) {
 	assert.Less(t, time.Since(start), 20*time.Second, "the callers share one failed load instead of waiting in turn")
 }
 
+func TestSharedQueueStore_QueuedEntryIsStoredSealed(t *testing.T) {
+	field, ok := reflect.TypeOf(sealedPayload{}).FieldByName("Sealed")
+	require.True(t, ok)
+	assert.Equal(t, field.Tag.Get("json"), business.SealedExecutionQueueField)
+
+	dsn := newIsolatedDatabaseDSN(t)
+	secrets := NewTestSecretBackend(t)
+	nodeA := newQueueNode(t, dsn, secrets.Store(t))
+	nodeB := newQueueNode(t, dsn, secrets.Store(t))
+	device, value := "steward-sealed", randomValue(t)
+
+	require.NoError(t, nodeA.queue.QueueExecution(device, paramExecution("exec-sealed", value)))
+
+	rows := rawQueueRows(t, dsn, device)
+	require.Len(t, rows, 1)
+	assertNoColumnHolds(t, rows, value, paramHashOf(device, value))
+	assertSealedPayload(t, rows[0]["payload"])
+
+	claimed, err := nodeB.queue.DequeueForDevice(device)
+	require.NoError(t, err)
+	require.Len(t, claimed, 1)
+	assert.Equal(t, "exec-sealed", claimed[0].ExecutionID)
+	assert.Equal(t, scriptmodule.ShellBash, claimed[0].Shell)
+	assert.Equal(t, map[string]string{"password": value}, claimed[0].Parameters)
+	assert.Equal(t, map[string]string{"APP_TOKEN": value}, claimed[0].Environment)
+	assert.Equal(t, value, claimed[0].Metadata["note"])
+}
+
+// Older-format entries of every state are sealed in place by CleanupExpired.
+func TestSharedQueueStore_CleanupSealsOlderEntriesOfEveryState(t *testing.T) {
+	dsn := newIsolatedDatabaseDSN(t)
+	node := newQueueNode(t, dsn, NewTestSecretBackend(t).Store(t))
+	db := openTestDB(t, dsn)
+	states := []string{
+		business.ExecutionQueueStateQueued, business.ExecutionQueueStateDispatched,
+		business.ExecutionQueueStateCompleted, business.ExecutionQueueStateFailed,
+		business.ExecutionQueueStateExpired, business.ExecutionQueueStateCancelled,
+	}
+	values := map[string]string{}
+	for _, state := range states {
+		values[state] = randomValue(t)
+		insertOlderRow(t, db, "exec-"+state, "device-"+state, state, values[state])
+	}
+	refuse := func() {
+		t.Helper()
+		err := node.queue.QueueExecution("device-queued",
+			paramExecution("exec-again-"+randomValue(t), values[business.ExecutionQueueStateQueued]))
+		assert.ErrorIs(t, err, scriptmodule.ErrDuplicateExecution)
+	}
+	refuse()
+
+	_, err := node.store.CleanupExpired()
+	require.NoError(t, err)
+
+	assert.Zero(t, olderRowCount(t, db))
+	for _, state := range states {
+		rows := rawQueueRows(t, dsn, "device-"+state)
+		require.Len(t, rows, 1, state)
+		assertNoColumnHolds(t, rows, values[state], paramHashOf("device-"+state, values[state]))
+		assertSealedPayload(t, rows[0]["payload"])
+		assert.Equal(t, state, rows[0]["state"])
+		entry, err := node.store.Get("exec-" + state)
+		require.NoError(t, err)
+		assert.Equal(t, values[state], entry.Parameters["password"])
+		assert.Equal(t, values[state], entry.Environment["APP_TOKEN"])
+		assert.Equal(t, values[state], entry.Metadata["note"])
+	}
+	refuse()
+
+	for _, state := range []string{business.ExecutionQueueStateQueued, business.ExecutionQueueStateDispatched} {
+		claimed, err := node.queue.DequeueForDevice("device-" + state)
+		require.NoError(t, err)
+		require.Len(t, claimed, 1, state)
+		assert.Equal(t, values[state], claimed[0].Parameters["password"])
+		require.NoError(t, node.queue.AcknowledgeCompletion("exec-"+state, "device-"+state,
+			scriptmodule.QueueStateCompleted, &scriptmodule.ExecutionResult{}))
+	}
+}
+
+func TestSharedQueueStore_OnePassSealsMoreThanOnePage(t *testing.T) {
+	dsn := newIsolatedDatabaseDSN(t)
+	node := newQueueNode(t, dsn, NewTestSecretBackend(t).Store(t))
+	db := openTestDB(t, dsn)
+	const count = 2*olderFormatPageSize + 5
+	for i := 0; i < count; i++ {
+		insertOlderRow(t, db, fmt.Sprintf("exec-%04d", i), "device-pages", business.ExecutionQueueStateQueued, randomValue(t))
+	}
+
+	_, err := node.store.CleanupExpired()
+	require.NoError(t, err)
+
+	assert.Zero(t, olderRowCount(t, db))
+}
+
+func TestSharedQueueStore_QueuedDuplicateDoesNotHoldBackTheOthers(t *testing.T) {
+	dsn := newIsolatedDatabaseDSN(t)
+	secrets := NewTestSecretBackend(t).Store(t)
+	node := newQueueNode(t, dsn, secrets)
+	logger := logging.NewCapturingLogger()
+	adapterOf(t, node).logger = logger
+	db := openTestDB(t, dsn)
+	// The duplicates sort before the other entries and fill more than one page.
+	const duplicates, others = olderFormatPageSize + 20, 5
+	for i := 0; i < duplicates; i++ {
+		device, value := fmt.Sprintf("device-dup-%04d", i), randomValue(t)
+		insertSealedRow(t, db, secrets, fmt.Sprintf("exec-z-sealed-%04d", i), device, business.ExecutionQueueStateQueued, value)
+		insertOlderRow(t, db, fmt.Sprintf("exec-a-older-%04d", i), device, business.ExecutionQueueStateQueued, value)
+	}
+	for i := 0; i < others; i++ {
+		insertOlderRow(t, db, fmt.Sprintf("exec-b-other-%d", i), "device-other", business.ExecutionQueueStateQueued, randomValue(t))
+	}
+
+	_, err := node.store.CleanupExpired()
+	require.NoError(t, err)
+
+	assert.Equal(t, duplicates, olderRowCount(t, db), "only the duplicates stay in the older format")
+	var queued int
+	require.NoError(t, db.QueryRow(`SELECT count(*) FROM cfgms_execution_queue WHERE state = 'queued'`).Scan(&queued))
+	assert.Equal(t, 2*duplicates+others, queued)
+	assert.Zero(t, logger.WarnCount(), "a duplicate that waits is not a failure")
+
+	for i := 0; i < duplicates; i++ {
+		require.NoError(t, node.store.Cancel(fmt.Sprintf("device-dup-%04d", i), fmt.Sprintf("exec-a-older-%04d", i)))
+	}
+	_, err = node.store.CleanupExpired()
+	require.NoError(t, err)
+
+	assert.Zero(t, olderRowCount(t, db))
+}
+
+func TestSharedQueueStore_ConversionRestsAfterACleanPass(t *testing.T) {
+	dsn := newIsolatedDatabaseDSN(t)
+	node := newQueueNode(t, dsn, NewTestSecretBackend(t).Store(t))
+	db := openTestDB(t, dsn)
+	_, err := node.store.CleanupExpired()
+	require.NoError(t, err)
+
+	insertOlderRow(t, db, "exec-later", "device-later", business.ExecutionQueueStateQueued, randomValue(t))
+	_, err = node.store.CleanupExpired()
+	require.NoError(t, err)
+	assert.Equal(t, 1, olderRowCount(t, db), "no new search during the rest")
+
+	adapterOf(t, node).olderFormatRest = time.Time{}
+	_, err = node.store.CleanupExpired()
+	require.NoError(t, err)
+	assert.Zero(t, olderRowCount(t, db))
+}
+
+func TestSharedQueueStore_ConversionRunsWhenExpiringFails(t *testing.T) {
+	dsn := newIsolatedDatabaseDSN(t)
+	node := newQueueNode(t, dsn, NewTestSecretBackend(t).Store(t))
+	db := openTestDB(t, dsn)
+	insertOlderRow(t, db, "exec-older", "device-older", business.ExecutionQueueStateQueued, randomValue(t))
+	for _, statement := range []string{
+		`CREATE FUNCTION refuse_state_change() RETURNS trigger LANGUAGE plpgsql AS
+			$$ BEGIN RAISE EXCEPTION 'state changes are refused'; END $$`,
+		`CREATE TRIGGER refuse_state_change BEFORE UPDATE OF state ON cfgms_execution_queue
+			FOR EACH STATEMENT EXECUTE FUNCTION refuse_state_change()`,
+	} {
+		_, err := db.Exec(statement)
+		require.NoError(t, err)
+	}
+
+	_, err := node.store.CleanupExpired()
+
+	require.ErrorContains(t, err, "state changes are refused")
+	assert.Zero(t, olderRowCount(t, db))
+}
+
 // The sealed format is read by controllers that are already deployed: these values
 // were written once and must stay readable. A change that breaks this test needs a
 // new envelope version.
@@ -718,13 +963,45 @@ func TestSharedQueueStore_LogsHoldNoParameterValueOrKey(t *testing.T) {
 	require.Error(t, failure)
 	logger.Error("dequeue failed", "error", logging.SanitizeLogValue(failure.Error()))
 
+	// A blocked pass, a failing one and one that converts.
+	insertOlderRow(t, db, "exec-older", "device-older", business.ExecutionQueueStateQueued, value)
+	registerOlderNode(t, db)
+	_, err := db.Exec(`UPDATE cfgms_schema_version SET min_node_version = 0, contract_applied = 0,
+		recent_gate_required = NULL, recent_gate_at = NULL WHERE id = 1`)
+	require.NoError(t, err)
+	_, err = node.store.CleanupExpired()
+	require.NoError(t, err)
+	require.Equal(t, 1, olderRowCount(t, db))
+	_, err = db.Exec(`DELETE FROM cfgms_node_registry`)
+	require.NoError(t, err)
+	for _, statement := range []string{
+		`CREATE FUNCTION refuse_replace() RETURNS trigger LANGUAGE plpgsql AS
+			$$ BEGIN RAISE EXCEPTION 'replace is refused'; END $$`,
+		`CREATE TRIGGER refuse_replace BEFORE UPDATE OF payload ON cfgms_execution_queue
+			FOR EACH ROW EXECUTE FUNCTION refuse_replace()`,
+	} {
+		_, err = db.Exec(statement)
+		require.NoError(t, err)
+	}
+	_, err = node.store.CleanupExpired()
+	require.NoError(t, err)
+	require.Equal(t, 1, olderRowCount(t, db))
+	_, err = db.Exec(`DROP TRIGGER refuse_replace ON cfgms_execution_queue`)
+	require.NoError(t, err)
+	_, err = node.store.CleanupExpired()
+	require.NoError(t, err)
+	require.Zero(t, olderRowCount(t, db))
+
 	output := logged()
 	require.Contains(t, output, "exec-bad", "the log is the one the queue wrote to")
+	assert.Contains(t, output, "cannot read encrypted entries is still running")
+	assert.Contains(t, output, "older-format entries are left")
+	assert.Contains(t, output, "encrypted older-format entries")
 
 	key := storedSealingKey(t, secrets.Store(t))
 	keys := queueKeysOf(t, store)
 	forbidden := []string{value, base64.StdEncoding.EncodeToString(key), hex.EncodeToString(key)}
-	for _, device := range []string{"device-written", "device-sealed", "device-bad", "device-blind"} {
+	for _, device := range []string{"device-written", "device-sealed", "device-bad", "device-blind", "device-older"} {
 		forbidden = append(forbidden, paramHashOf(device, value), keys.dedupValue(paramHashOf(device, value)))
 	}
 	for i, secret := range forbidden {
@@ -745,6 +1022,8 @@ func TestSharedQueueStore_OnlyQueueingCreatesTheKey(t *testing.T) {
 	claimed, err := node.store.Dequeue("device-empty")
 	require.NoError(t, err)
 	assert.Empty(t, claimed)
+	_, err = node.store.CleanupExpired()
+	require.NoError(t, err, "a cycle without an older entry needs no key")
 	_, err = backend.Store(t).GetSecret(context.Background(), testSealingKeyRef)
 	require.ErrorIs(t, err, secretsif.ErrSecretNotFound)
 

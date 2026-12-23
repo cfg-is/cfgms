@@ -51,11 +51,18 @@ func webAuthnSignedRun(manifest string, targets ...string) *script.PersonRunSign
 // params as the run's resolved parameter values, and returns the run ID.
 func (h *lockdownHarness) startSignedRun(t *testing.T, device string, sig *script.PersonRunSignature, params map[string]string) string {
 	t.Helper()
+	return h.startSignedRunPinned(t, device, h.libraryPin(t, "tenant-a", "lib-script"), sig, params)
+}
+
+// startSignedRunPinned is startSignedRun for a library script already stored, run
+// at pin, so a test can start several runs of one script version.
+func (h *lockdownHarness) startSignedRunPinned(t *testing.T, device string, pin run.ScriptRunPin, sig *script.PersonRunSignature, params map[string]string) string {
+	t.Helper()
 	h.q.SetAPIScopeLookup(func(context.Context, script.APIScopeRequest) ([]string, error) { return nil, nil })
 	spec := run.ScriptStep{
 		Step: script.NewStepCapability(), Devices: []fleet.StewardResult{{ID: device, TenantID: "tenant-a"}},
 		TenantID: "tenant-a", CreatedBy: "alice", ScriptRef: "lib-script", Shell: script.ShellBash,
-		Pin:               h.libraryPin(t, "tenant-a", "lib-script"),
+		Pin:               pin,
 		Workflow:          &run.WorkflowOrigin{ExecutionID: "wf-exec-1", Name: "script-run-lib-script"},
 		OperatorPrincipal: "alice", PersonRun: sig, Params: params,
 	}

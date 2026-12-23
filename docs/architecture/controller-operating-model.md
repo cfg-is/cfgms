@@ -381,9 +381,9 @@ A device-level resource always wins. A role resource overrides cluster-policies 
 
 | Status | Meaning |
 |--------|---------|
-| `present-with-live-owner` | Resource exists in the registry and its owner steward has a heartbeat within the last 60 s. Healthy. |
+| `present-with-live-owner` | Resource exists in the registry and its owner steward is not `lost` and has a heartbeat within the last 60 s, or within the last 90 s when it is taken from the durable record. Healthy. |
 | `declared-but-missing` | Resource declared in `cluster-policies` but no steward has published a `resource_owner.<role>` DNA attribute for it (create-coverage gap). Non-owner stewards' compliant-by-delegation abstain is **not safe** for this resource. |
-| `orphan-dead-owner` | Registry entry exists but the owner steward's last heartbeat exceeds 60 s (`DeadOwnerStaleThreshold`, matching the 3-missed-heartbeat offline timeout from epic #1664). Resource is orphaned. |
+| `orphan-dead-owner` | Registry entry exists but the owner steward is `lost`, or its last heartbeat is older than 60 s (`DeadOwnerStaleThreshold`, matching the 3-missed-heartbeat offline timeout from epic #1664). For a heartbeat taken from the durable record (another node received it, or this node before it restarted) the limit is 90 s, because a node writes heartbeats to the record at most every 30 s. Resource is orphaned. |
 | `split-brain` | Two or more cluster members report different `resource_owner.<role>` values for the same role. All distinct claims are listed in `all_owner_claims`. |
 
 Non-healthy statuses surface as `health.Alert` entries (critical for missing/split-brain, warning for dead-owner) and `health.ComponentHealth` entries in the response. Detection is on-demand (no background poll): the endpoint scans the current DNA snapshot and config store on each call.
@@ -427,7 +427,7 @@ ConfigKey{TenantID: "<tenant>", Namespace: "role-policies", Name: "<roleName>"}
 
 **Resolution:** `InheritanceResolver.ResolveConfiguration()` applies matching role fragments between cluster-policies and device-level config (Issue #2546). The `roleConfigAdapter` in `config_service_v2.go` lists all `role-policies` entries for the tenant, parses each selector via `features/controller/fleet/selector.Parse`, and returns the matching fragments sorted alphabetically by name. Multiple matching roles merge in that order; later names override earlier ones for the same resource. A role entry that is malformed, or whose stored selector does not parse, is skipped with a WARN. A role-provider error (the role configs, the steward's DNA or its tags cannot be read) fails the resolution: a failed read never yields a configuration without the role layer.
 
-A role applies to stewards of its own tenant only, so its selector takes no tenant path and `POST /api/v1/roles` refuses one. A stored role config whose selector carries a path applies only when the last path segment is the role's own tenant. With any other path it matches no steward: resolution skips it with a WARN and continues, and the read routes and `cfg role ls` / `cfg role show` report it as not applied, with the reason. The rule is `service.ParseRoleSelector`. A resource that leaves the resolved configuration this way is no longer enforced; what is already on the host is not removed.
+A role applies to stewards of its own tenant only, so its selector takes no tenant path and `POST /api/v1/roles` refuses one. Git sync into `role-policies` refuses such a role file too: nothing is stored, a role already stored under that name is kept, and the refusal is logged with a WARN and audited as `git_sync_config_refused`. A stored role config whose selector carries a path applies only when the last path segment is the role's own tenant. With any other path it matches no steward: resolution skips it with a WARN and continues, and the read routes and `cfg role ls` / `cfg role show` report it as not applied, with the reason. The rule for a new selector is `service.ParseNewRoleSelector`, the rule for a stored one `service.ParseRoleSelector`. A resource that leaves the resolved configuration this way is no longer enforced; what is already on the host is not removed.
 
 ### Directory Authority, Domain Registry and Owner Immutability (Issue #5551)
 
@@ -774,6 +774,8 @@ The fleet registry is backed by a `StewardStore` (see `pkg/storage/interfaces/bu
 - An entry that is `registered` with a record that is `active` shows `active`: the steward registered on this node and connected to a peer node.
 - An entry that is `registered` or `active` with a record that is `lost` is decided by two times. The *time of loss* is the record's `last_seen`, which a transition to `lost` sets. The *last contact* is when this node last received a registration, connect or heartbeat from the steward (`StewardInfo.LastContact`, this node's clock, never the send time in the heartbeat). With no contact since the time of loss, the steward is `lost`. With a later contact, another node wrote the `lost` late, and the steward keeps the entry's status for as long as that contact is no older than the 60-second offline threshold. After that it is `lost`: the contact may not have reached the record, and the monitor does not write a second `lost` for a steward that then goes silent. A record without a time of loss does not change the status.
 - Any other entry keeps its own status.
+
+**Heartbeat time**: the last heartbeat that is shown with the status (`last_seen`, the `healthy` and `degraded` counts, cluster owner liveness) is the one this node received, until the steward has been silent here for 60 seconds and the durable record holds a later heartbeat that this node did not write. Then it is the record's `last_heartbeat_at` (`StewardInfo.UseRecordedHeartbeat`), as it is for a steward with no entry on this node, and for one loaded at startup until it connects or heartbeats here. The two times are compared across controller clocks. The record's `last_seen` is not used, because a change of status sets it.
 
 **Skew window**: when a steward moves to this node, the node it left writes `lost` about one offline threshold later, after this node's latest contact, so the steward shows `lost` here, and on a node that only registered it, until this node next writes a heartbeat to the record, which makes the record `active`. A node writes at most one heartbeat per steward every 30 seconds, so the window is at most 30 seconds plus one heartbeat interval. The time of loss is the writing node's clock and the last contact is this node's clock, so clock skew between the nodes can lengthen or shorten the part of the window in which the steward shows `lost`; keep controller clocks synchronized.
 
@@ -1549,56 +1551,108 @@ A job that has ended keeps its outcome: a cancel of the run (`UpdateJobStatus`) 
 - **Identity and signature travel with the run.** When the dispatcher prepares a library run (`ScriptRef` set), the queue reads the pinned version's content and stored signature from the library of the tenant the pin names, and `dispatcher.BuildScriptCommandParams` adds `script_id`, `signature_algorithm`, `signature_value` and `signature_public_key` to the `execute_script` command. The steward verifies the signature over the script content and shell against its `TrustedKeys` and refuses the run on a missing, untrusted or mismatched signature. An inline run carries none of these four params.
 - **No tenant, no run.** A library run resolves its tenant from the dispatch argument, else from `Metadata["tenant_id"]` (set by run synthesis and by the workflow script step from its authenticated tenant). With neither, the run fails with an error. A REST call whose principal has no tenant is refused with `400 TENANT_REQUIRED`. Neither path falls back to a global or root library.
 
-#### Execution Queue Stored Formats
+#### Execution Queue Entries at Rest
 
 In cluster mode the execution queue is the shared database store (Issue #4528).
-Every entry passes through one adapter, `run.NewSharedQueueStore`
-(`features/controller/run`), which reads two stored formats:
+Every entry the controller writes to a durable queue store passes through one
+adapter, `run.NewSharedQueueStore` (`features/controller/run`), which encrypts it
+before the store and opens it after (Issue #7273). An upgrade has rules of its own
+(below).
 
-- **The format this version writes**: the entry's JSON as the payload, with the
-  queue's de-duplication key (`QueuedExecution.dedupKey`) in `param_hash`.
-- **The sealed format** (Issue #7273), which this version reads but does not
-  write. The payload is a JSON envelope (`cfgms_sealed_queue_entry`: version, key
-  identifier, nonce, ciphertext) that holds the whole entry encrypted with
-  AES-256-GCM and bound to its execution ID and device ID. `param_hash` is an
-  HMAC-SHA256 of the de-duplication key under the controller secret.
+- **What is encrypted.** The whole entry: parameters, environment, metadata
+  (operator envelopes, the text of an inline command, run linkage) and the action
+  spec of a steward action, with AES-256-GCM under a fresh random nonce. The
+  payload is a JSON envelope (`cfgms_sealed_queue_entry`: version, key identifier,
+  nonce, ciphertext). It is bound to the entry's execution ID and device ID and is
+  refused when the row's expiry differs from the encrypted one, so a payload copied
+  to another row does not open.
+- **The de-duplication value is keyed.** `param_hash` is an HMAC-SHA256 of the
+  queue's de-duplication key (`QueuedExecution.dedupKey`). Identical executions
+  have the same value on every node; without the controller secret it cannot be
+  computed.
+- **One key for the cluster.** Both keys are derived with HKDF-SHA256 from one
+  32-byte controller secret in the controller's secrets provider (tenant
+  `system/execution-queue`, name `sealing-key`). The first node that has
+  something to encrypt creates it with a create-if-absent compare-and-swap, and every
+  node uses the stored value. Reading never creates one. There is no key rotation: a
+  node keeps the key it loaded, reads the provider again when it meets an entry encrypted under another key, and entries
+  whose secret was deleted cannot be opened again.
+- **Failure.** While the secrets provider cannot supply the key, a node returns an
+  error for a new entry and stores nothing, and it does not claim the entries of a
+  device that has an encrypted one. An entry that cannot be opened is skipped and
+  logged once by execution ID and cause; it does not hold back the others. The
+  listing over all devices, from which each dispatch cycle starts, leaves out the
+  entries that need the missing key, and the node logs when that starts and ends. The
+  result of an execution is recorded from its own queue entry, so another entry of the
+  device does not matter; when that entry itself is encrypted and the node has no key,
+  the node logs an error and the run is not updated. No error or log line holds a
+  parameter value.
 
-Listing, sending, acknowledging, cancelling, expiring and re-queueing work the
-same for both, and a new entry is refused as a duplicate of an identical queued
-entry in either format. This is the first of two steps: a version that writes the
-sealed format can then run beside this one during a rolling upgrade. A node of
-this version reports schema version 2 (see
-[Schema evolution](storage-architecture.md#schema-evolution-n--n-1)), so a later
-version can tell that it reads sealed entries and encrypted command texts.
+**Upgrade.** Schema version 2 reads encrypted entries and still writes the older
+format; version 3 writes encrypted ones. Both use the same table, so while the two
+run side by side each can send, acknowledge, cancel and de-duplicate what the other
+stored. No operator action or setting is involved:
 
-The encryption and de-duplication keys are derived with HKDF-SHA256 from one
-32-byte controller secret in the controller's secrets provider (tenant
-`system/execution-queue`, name `sealing-key`). The first node that queues an entry
-creates it with a create-if-absent compare-and-swap, and every node uses the stored
-value. Reading never creates one.
-While the secrets provider cannot supply it, a node returns an error for a new
-entry and stores nothing, and it does not claim the entries of a device that has a
-sealed one; entries in the other format are still read and sent. The listing over all
-devices, from which each dispatch cycle starts, then leaves the sealed entries out,
-and the node logs when that starts and ends. The result of an execution is recorded
-from its own queue entry, so another entry of the device does not matter; when that
-entry itself is sealed and the node has no key, the node logs an error and the run is
-not updated. A node keeps the key it loaded and reads the provider again when it meets
-an entry sealed under another key. There is no key rotation: entries sealed under a
-secret that was deleted cannot be opened again. An entry that cannot be opened is
-skipped and logged once by execution ID; it does not hold back the others.
+1. A version 3 node stores encrypted entries only while the database floor
+   (`min_node_version`) is 2 or higher. The floor is raised when no older node is
+   seen in the node registry or passed the version gate in the last 90 seconds, and
+   from then on an older node that starts is refused. In an upgrade from version 2
+   the first version 3 node raises the floor when it starts.
+2. In an upgrade that skipped version 2, older nodes that cannot read encrypted
+   entries are still live. Until they are gone, version 3 nodes store the older
+   format, which every node reads. They try the floor again on every maintenance
+   cycle (every 5 minutes), and change over without a restart. Stop an older node
+   rather than cut it off from the database: one that runs on without reaching the
+   registry for 90 seconds is no longer seen.
+3. From then on each maintenance cycle encrypts the older-format entries that are
+   left, finished ones included, in place, for at most a minute per cycle. A cycle
+   that leaves none is followed by an hour without a search, so an entry a version 2
+   node wrote last is encrypted by the first cycle after that hour. A queued entry whose
+   execution is also queued in encrypted form is encrypted once it is no longer
+   queued.
+
+Entries in the older format are still accepted on read, because a node of the
+previous version may write them; the steward verifies operator signatures itself. The
+conversion changes the live table. Backups and write-ahead log archives keep the format
+they were taken in.
 
 #### Command Text in the Run Store
 
-The run record of an inline command keeps the command text (`inline_content`).
-`run.sealedRunStore` (`features/controller/run`) wraps the SQLite run store of a single
-node and the shared run store of a cluster. It opens a text that is stored encrypted: a
-JSON envelope (`cfgms_sealed_run_text`) with AES-256-GCM under its own key, derived from
-the same controller secret as the queue's keys, and bound to the run ID and the tenant,
-so a text copied to another run does not open. As for the queue, this version reads the
-form and does not write it. `GET /runs/{id}` and the run list return the opened text. A
-text that does not open is shown as it is stored and logged once by run ID (once per
-call when the key is missing); the run, its jobs and its results stay readable.
+The run record of an inline command keeps the command text (`inline_content`), which
+is part of the payload of the execution. `run.sealedRunStore`
+(`features/controller/run`) encrypts the text before the store it wraps and opens it
+after (Issue #7273). `GET /runs/{id}` and the run list return the text as before.
+
+- **Encryption.** AES-256-GCM with its own key, derived from the same controller
+  secret as the queue's keys. The stored form is a JSON envelope
+  (`cfgms_sealed_run_text`), bound to the run ID and the tenant, so a text copied to
+  another run does not open.
+- **Failure.** While the secrets provider cannot supply the key, an inline command is
+  refused with an error and no run is stored. A text that does not open is shown as it
+  is stored and logged once by run ID (once per call when the key is missing); the run,
+  its jobs and its results stay readable.
+- **Single node.** The SQLite run store writes encrypted texts. After an upgrade the
+  controller converts the texts in the older form in the background, those of finished
+  runs included, and then compacts the database file (`VACUUM`) and empties the
+  write-ahead log, so the files keep no copy of a replaced text either. It looks again
+  every hour, or after 5 minutes when a pass failed. A row in `script_run_text_erase`
+  records that the compaction is due, so a restarted controller finishes it. Other
+  writes to the file wait while it is compacted, so only a file of at most 64 MiB is. A
+  transaction that reads before it writes, such as the rotation of a registration
+  token, fails in that time instead of waiting, changes nothing and can be repeated.
+  For a larger file the controller logs a warning once per start: its texts are
+  encrypted, and its free space may hold older bytes until SQLite reuses it. To compact
+  such a file, stop the controller and run
+  `sqlite3 -bail <file> "VACUUM; DELETE FROM script_run_text_erase;"`. A controller
+  of an older version that is started on the database again shows the stored envelope
+  instead of the text.
+- **Cluster.** The shared run store follows the same rule as the queue: schema version
+  2 reads encrypted texts and version 3 writes them, only while the database floor
+  (`min_node_version`) is 2 or higher. Beside an older node, which would show the
+  envelope, a version 3 node writes the older form. It tries the floor again every 5
+  minutes in the background, and then converts the texts in the older form, those of
+  finished runs included; after that it looks every hour. No operator action or restart
+  is involved.
 
 #### Steward Actions in the Execution Queue
 
@@ -1606,7 +1660,8 @@ A steward action (verb, target kind, target name, parameters) travels the same
 shared queue as a script run (Issue #4528), as a run and queue entry of kind
 `steward_action` (Issue #4625):
 
-- **Record.** The run (`script_runs.kind`, `action_json`) and each device's job
+- **Record.** The run (`script_runs.kind`, and in `action_json` the verb and the
+  identity of its target, which is not encrypted) and each device's job
   (`script_run_jobs.result_code`, `dispatched_at`) are kept in the run store — the
   shared database in cluster mode, SQLite on a single node. The controller-local
   SQLite store uses those table names; the cluster-shared Postgres store uses
@@ -1708,6 +1763,25 @@ node — `features/controller/service.PendingDeliveryDrainHook`, wired as an
 on-connect hook, calls `CommandStore.ListPendingDeliveries` keyed by the
 mTLS-authenticated connecting steward's own identity (never a caller-supplied
 ID) and republishes each pending row through the normal publish path.
+
+A pending config push row (a `sync_config` command whose payload carries a
+`push_id`) is sent only after the API server decides that its push may still reach
+the steward's current tenant (`PushDeliveryGate`, implemented by
+`api.Server.PushDeliveryRefusal`). The push record states whether its caller was a
+root caller subject to the crossing boundary (ADR-025) or exempt from it:
+
+- An exempt caller's push, and any push to a steward of the root tenant, is sent.
+- The push of a caller subject to the boundary is sent to a steward below root only
+  while a crossing that admits that caller is active for the steward's tenant.
+  Otherwise the row ends `rejected` with detail `push_crossing_not_active`.
+- When the push record is missing or does not state its origin, the row of a steward
+  below root ends `rejected` with detail `push_origin_unknown_push_again`.
+- When the push record, the tenant hierarchy or the crossing cannot be read, nothing
+  is sent and the row stays `pending` for the next connect.
+
+A row that ended with either code is not sent at a later connect, even when a
+crossing is given in the meantime: the configuration must be pushed again. Other command types, and `sync_config` rows with
+no `push_id`, are not subject to this check.
 
 A record-backed command is sent to the steward under its delivery record ID
 (`Publisher.PublishCommandWithID` / `TriggerConfigSyncWithID`): the `command_id`
@@ -2095,7 +2169,7 @@ steward:
 
 **Version tracking in DNA and heartbeats:**
 - `steward.version` is injected into every DNA delta before publish. The controller stores it as a DNA attribute and exposes it in the fleet list API (`GET /api/v1/stewards`).
-- Every heartbeat now carries a `Version` field, which `RecordHeartbeat` uses to keep the in-memory fleet registry current. `RecordHeartbeat` also persists last-seen and version to the shared steward store at a rate-limited interval (at most once per 30 seconds per steward, or immediately when the version changes), so every controller node reports the same values for every steward, not only the node holding the session. Connection state, active sessions and live metrics stay node-local.
+- Every heartbeat now carries a `Version` field, which `RecordHeartbeat` uses to keep the in-memory fleet registry current. `RecordHeartbeat` also persists last-seen and version to the shared steward store at a rate-limited interval (at most once per 30 seconds per steward, or immediately when the version changes), so every controller node reports the version and a last-seen for every steward, not only the node holding the session. The node holding the session shows the time in the last heartbeat; the others show the time of the last write (see [Fleet Status](#fleet-status)). Connection state, active sessions and live metrics stay node-local.
 
 **Fleet visibility:** the steward API list response includes `version` (from `steward.version` DNA attribute) alongside `id`, `status`, and `last_seen`. Operators can filter and audit version skew across the fleet without a separate inventory tool.
 
@@ -2972,7 +3046,7 @@ sense. The one candidate that resembles queue-shaped work —
 executions per device — is excluded: in cluster mode its `ExecutionQueue` is the
 shared database store, claimed row by row with `FOR UPDATE SKIP LOCKED`, and each
 node dispatches only to the stewards whose sessions it holds (see
-[Execution Queue Stored Formats](#execution-queue-stored-formats)), so it needs
+[Execution Queue Entries at Rest](#execution-queue-entries-at-rest)), so it needs
 no lease.
 
 Several other loops matching a `time.NewTicker` search were found unwired to any
@@ -3100,6 +3174,8 @@ Removing the gate transferred the safety obligation it used to provide implicitl
 #### Config push and background loops
 
 `POST /api/v1/config/push` (`handleConfigPush`), the save=deploy fanout callback (`RegisterFanoutCallback` in `server.go`), and the startup replay of interrupted pushes (`resumePendingPushes`) are, likewise, no longer leadership-gated. Any node now accepts a push, resolves the selector, queries the fleet, writes desired state to the entity graph, and fans out to stewards via `commandPublisher` directly. Delivery durability — one outbox row per targeted steward, committed atomically with the push record so a controller crash mid-fan-out cannot silently drop a steward — is ADR-031 Decision 2, a separate concern from this admission change.
+
+The startup replay is a later act of the caller who made the push, so it takes the crossing decision again for each target steward, on the steward's current tenant, with the same check as the outbox drain (`api.Server.PushRecordDeliveryRefusal`). The push of a root caller subject to the crossing boundary (ADR-025) is replayed to a steward below root only while a crossing that admits that caller is active, and a push whose record does not state its origin is not replayed below root. A steward whose decision cannot be made because a lookup fails is not sent to either. The replay neither reads nor changes a delivery row: it decides on the push record alone, and the outbox drain decides on its own before it sends a row that is still `pending`. The push record ends `completed` when at least one send succeeded or nothing was withheld or failed, and `failed` otherwise.
 
 `HasLeadership()` remains the correct primitive for the one thing that is still a genuine cluster singleton: background sweep/expiry/scheduler loops, which claim a `pkg/lease.SingletonJob` lease per cycle rather than gating a request (see Background-Loop Singleton Scheduling above). It also remains available for status/diagnostic reporting. `IsLeader()`/`IsRaftLeader()` — the raw Raft replication-protocol primitives the architecture rule (Story #3391) used to police outside `pkg/ha` — were deleted along with Raft itself (Issue #3763); `TestNoRawLeaderPrimitiveOutsidePkgHA` (`pkg/ha/architecture_test.go`) remains in place as a name-based guard against either being reintroduced.
 
