@@ -11,10 +11,11 @@
  * sends nothing: the ceremony throws SignCancelledError before publish/finish.
  *
  * The publication signs the version and content hash of every workflow the version
- * calls (workflow_bindings). Begin's answer lists them; when there are any, the
+ * calls (workflow_bindings), and for a called version that calls workflows the hash of
+ * its own workflow bindings (bindings_hash). Begin's answer lists them; when there are any, the
  * caller's confirmCalls shows them to the publisher and the passkey prompt opens only
  * after the publisher continues. Finish reports the bindings it stored, which must
- * equal the ones begin listed.
+ * equal the ones begin listed, bindings_hash included.
  */
 import {
   ContentMismatchError,

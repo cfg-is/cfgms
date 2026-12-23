@@ -57,7 +57,8 @@ func (g *grantFireStarter) StartRun(ctx context.Context, target string, vars map
 	// The run is the stored version of the version's owner: it is held to that version's
 	// permission list (Epic #6900) — for a script-run workflow whose script an ancestor's
 	// library holds, that ancestor's — and the engine verifies its Publication at start
-	// so the workflows it calls run at the versions that Publication binds.
+	// when the version calls other workflows, so they run at the versions that
+	// Publication binds.
 	listCtx := workflow.WithExecutingVersionOwnedBy(ctx, g.version, owner)
 	exec, err := g.s.startGrantRun(listCtx, g.engine, store, run, trigger.RunWorkflow(g.trig, g.version), workflow.RunRecord{
 		StartedBy:   workflow.RunInitiator{Kind: workflow.RunInitiatorTrigger, ID: g.trig.ID},

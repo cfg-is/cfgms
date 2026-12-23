@@ -506,7 +506,7 @@ func TestWorkflowShare_EachRefusalCodeHasOneSentence(t *testing.T) {
 	}{
 		{404, "WORKFLOW_VERSION_NOT_FOUND", "your tenant stores no such version of the workflow"},
 		{409, "WORKFLOW_VERSION_NOT_PUBLISHED", "only a published version can be shared; publish it first"},
-		{409, "WORKFLOW_PUBLICATION_NOT_VERIFIED", "or a workflow it calls is no longer published at the version its publication binds, so it was not shared or started"},
+		{409, "WORKFLOW_PUBLICATION_NOT_VERIFIED", "or the workflows it calls nest deeper than 8, call each other in a cycle or bind more than 64 versions in all, so it was not shared or started"},
 		{409, "WORKFLOW_NOT_SHAREABLE", "publish it again with 'cfg workflow publish <name> <version>' to bind the workflows it calls"},
 		{409, "WORKFLOW_SHARE_UNAVAILABLE", "the root tenant cannot share workflows"},
 	}

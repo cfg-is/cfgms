@@ -4,6 +4,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"testing"
@@ -309,13 +310,17 @@ func TestCalledWorkflow_GrantRouteRunsTheBoundVersion(t *testing.T) {
 	assertBoundChildRuns(t, awaitChildren(t, f.engine, runClient1, "child", 1), "bound-child-step", "1.0.0")
 
 	// The start check passes, then the caller's publisher's set-up is revoked before the
-	// engine admits it: the engine refuses it, and the route answers and audits it as the
-	// start check answers a version whose bound workflows do not hold.
+	// engine admits it: the engine refuses it, and the route answers and audits it as a
+	// version whose own publication no longer verifies.
 	hook := func() { revokeSetUpOf(t, f.srv, p.username) }
 	f.beforeEngineVerify.Store(&hook)
 	rec := f.start(f.beginOK(t, f.cred, runClient1, "ticket-2"), wfRunName, map[string]any{"version": "1.0.0"})
 	require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
 	assert.Equal(t, errCodePublicationNotVerified, codeOf(t, rec))
+	var refusal ErrorResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &refusal))
+	require.NotNil(t, refusal.Error)
+	assert.Equal(t, msgPublicationNotVerified, refusal.Error.Message, "the calling version's own publication failed, not a called one")
 	assert.Len(t, runsIn(t, f.engine, runClient1, "child"), 1, "no child runs")
 	var denied []*business.AuditEntry
 	for _, e := range f.workflowAudit(t) {

@@ -103,7 +103,7 @@ var triggerCodeSentences = map[string]string{
 	"owner_deleted":              "the owner's account was deleted",
 	"owner_disabled":             "the owner's account is disabled",
 	"owner_lost_access":          "the owner, an account of the root tenant, may not run in the tenant now (it needs an active access crossing there)",
-	"version_not_verified":       "the pinned version, or a workflow it calls at the version its publication binds, no longer verifies",
+	"version_not_verified":       "the pinned version, or a workflow it calls at the version its publication binds, no longer verifies, or the workflows it calls nest deeper than 8, call each other in a cycle or bind more than 64 versions in all",
 	"authorization_unavailable":  "the controller could not check the authorization, so nothing ran",
 	"tenant_unavailable":         "a tenant the trigger runs in is not available",
 	"over_limit":                 "the trigger reaches more tenants than allowed",

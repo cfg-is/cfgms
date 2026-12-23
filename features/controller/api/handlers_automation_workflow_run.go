@@ -424,8 +424,8 @@ func (s *Server) startGrantWorkflow(w http.ResponseWriter, r *http.Request, run 
 	// The run record names the grant, the pinned version and the owner tenant of an
 	// inherited version; the engine drops the owner when it is the run tenant.
 	// The run is the owner's stored version: it is held to that version's permission
-	// list (Epic #6900), and the engine verifies its Publication at start so the
-	// workflows it calls run at the versions that Publication binds.
+	// list (Epic #6900), and the engine verifies its Publication at start when the
+	// version calls other workflows, so they run at the versions that Publication binds.
 	listCtx := workflow.WithExecutingVersionOwnedBy(r.Context(), res.vw, res.owner)
 	exec, err := s.startGrantRun(listCtx, env.handler.engine, runs, run, res.vw.Workflow, workflow.RunRecord{
 		StartedBy:   workflow.RunInitiator{Kind: workflow.RunInitiatorAutomationGrant, ID: run.GrantID},
@@ -508,9 +508,9 @@ func (s *Server) refuseWorkflowStart(w http.ResponseWriter, r *http.Request, run
 		return
 	}
 	if errors.Is(err, workflow.ErrCallingVersionNotVerified) {
-		// The engine verified the calling version again at admission and it no longer
-		// verifies: the answer the start check gives when what it binds does not hold.
-		s.refuseWorkflowRun(w, r, run, ev, http.StatusConflict, msgCalledVersionNotVerified, errCodePublicationNotVerified,
+		// The engine verified the calling version's own Publication again at admission
+		// and it no longer verifies.
+		s.refuseWorkflowRun(w, r, run, ev, http.StatusConflict, msgPublicationNotVerified, errCodePublicationNotVerified,
 			trigger.FireReasonVersionNotVerified)
 		return
 	}

@@ -58,10 +58,11 @@ type RunRecord struct {
 	StartedBy RunInitiator `json:"started_by"`
 	Authority RunAuthority `json:"authority"`
 	// Version is the semantic version that ran. A nested run (a workflow step, an error
-	// workflow, a composite component) inherits the record without it; a nested run
-	// called at the version its caller's verified Publication binds names that version
-	// here, and any other nested run (the latest version of the name it references)
-	// names none.
+	// workflow, a composite component) inherits the record without it; a nested run of
+	// a called version that carries a publication (the version its caller's verified
+	// Publication binds, or a published latest version a person's run of an unpublished
+	// version calls) names that version here, and a nested run of an unpublished called
+	// version names none.
 	Version string `json:"version,omitempty"`
 	// OwnerTenant is the tenant whose library holds the version, set only when it is
 	// not the execution's own tenant. Nested workflow references of the execution

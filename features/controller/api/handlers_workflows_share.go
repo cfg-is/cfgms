@@ -66,9 +66,15 @@ const (
 	errCodeCallsOtherWorkflows = "WORKFLOW_CALLS_OTHER_WORKFLOWS"
 	msgCallsOtherWorkflows     = "this workflow version calls other workflows its publication does not bind; publish it again to bind the workflows it calls"
 
-	// msgCalledVersionNotVerified refuses to share a version a workflow it calls no
-	// longer holds for at the version its Publication binds.
+	// msgCalledVersionNotVerified refuses to share, or to start under an automation grant
+	// (the start check), a version a workflow it calls no longer holds for at the version
+	// its Publication binds.
 	msgCalledVersionNotVerified = "a workflow this version calls is no longer published at the version its publication binds; publish it again"
+
+	// msgPublicationNotVerified refuses a start of a version of the caller's own chain
+	// whose own Publication no longer verifies: a person's start the start check refuses,
+	// and a start the engine refuses at admission (workflow.ErrCallingVersionNotVerified).
+	msgPublicationNotVerified = "the version's publication no longer verifies; a person who may publish must publish it again"
 
 	// sharedRunNotVerifiedDetail is the one detail a denied run records, under the run
 	// tenant, for every way the owner's version failed to verify.
@@ -406,7 +412,7 @@ func (h *WorkflowHandler) publishedVersionToShare(ctx context.Context, w http.Re
 			ConfigStore: h.configStore, Verify: h.verifyPublicationFn})
 	}
 	if err != nil {
-		h.logger.Warn("Workflow share refused: the publication does not verify",
+		h.logger.Warn("Workflow share refused: the publication check did not pass",
 			"name", logging.SanitizeLogValue(target.name),
 			"error", logging.SanitizeLogValue(err.Error()))
 		h.refuseUnverifiedShare(w, err, message)

@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/cfgis/cfgms/features/controller/commands"
 	"github.com/cfgis/cfgms/features/controller/fleet"
 	"github.com/cfgis/cfgms/features/controller/run"
 	script "github.com/cfgis/cfgms/features/modules/stdlib/script"
@@ -21,6 +22,7 @@ import (
 	controlplaneTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/logging"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
+	"github.com/cfgis/cfgms/pkg/transport/registry"
 )
 
 // lockedSet is the lockdown predicate for the dispatcher tests.
@@ -84,6 +86,7 @@ type lockdownHarness struct {
 	logs  *logging.CapturingLogger
 
 	library *script.TenantScriptRepository
+	conns   *registry.InMemoryRegistry
 }
 
 // newLockdownHarness wires a dispatcher whose control plane is gated. withPrecheck
@@ -106,7 +109,12 @@ func newLockdownHarness(t *testing.T, withPrecheck bool) *lockdownHarness {
 	cp := &gatedControlPlane{testControlPlane: inner, gate: cpinterfaces.NewLockdownGate(pred, audit)}
 
 	logs := logging.NewCapturingLogger()
+	// The same resolver over a real connection registry the controller hands the
+	// dispatcher.
+	conns := registry.NewRegistry()
 	cfg := &Config{
+		SigningVersions: commands.NewCapabilityResolver(conns, nil, logging.NewNoopLogger(),
+			commands.WithCapabilityResolveWait(50*time.Millisecond), commands.WithCapabilitySettleWait(lockdownSettleWait)),
 		Queue: q, ControlPlane: cp, Signer: testCommandSigner{}, TermSource: staticTermSource{term: testActionTerm},
 		PollInterval: 24 * time.Hour, Logger: logs,
 	}
@@ -123,8 +131,35 @@ func newLockdownHarness(t *testing.T, withPrecheck bool) *lockdownHarness {
 
 	return &lockdownHarness{
 		actionHarness: &actionHarness{cp: inner, q: q, store: store, manager: manager, d: d},
-		pred:          pred, audit: audit, logs: logs, library: library,
+		pred:          pred, audit: audit, logs: logs, library: library, conns: conns,
 	}
+}
+
+// lockdownSettleWait is the harness resolver's settle wait. A test that needs a
+// connection whose settle wait is over registers it as started earlier
+// (connectStartedAt) instead of waiting for it.
+const lockdownSettleWait = 5 * time.Second
+
+// connect registers a connection for device that has declared nothing yet.
+func (h *lockdownHarness) connect(t *testing.T, device string) *registry.StewardConnection {
+	t.Helper()
+	return h.connectStartedAt(t, device, time.Now())
+}
+
+// connectStartedAt registers a connection for device, started at startedAt, that
+// has declared nothing yet.
+func (h *lockdownHarness) connectStartedAt(t *testing.T, device string, startedAt time.Time) *registry.StewardConnection {
+	t.Helper()
+	conn := &registry.StewardConnection{StewardID: device, Sender: peerSupportSender{}, ConnectionID: "conn-" + device, ConnectedAt: startedAt}
+	require.NoError(t, h.conns.Register(conn))
+	return conn
+}
+
+// connectDeclared registers a connection for device that declared features.
+func (h *lockdownHarness) connectDeclared(t *testing.T, device string, features ...string) {
+	t.Helper()
+	h.connect(t, device).SettleDeclaredCapabilities(
+		controlplaneTypes.FloorProfile().CommandTypes, controlplaneTypes.SupportedSigningPayloadVersions(), features)
 }
 
 // libraryPin stores a library script for tenant and returns the pin an operator run
@@ -362,6 +397,7 @@ func TestSynthesis_LibraryScriptRun_OperatorMarkOnlyFromTheStep(t *testing.T) {
 				return []string{"runs:read"}, nil
 			})
 			pin := h.libraryPin(t, "tenant-a", "lib-script")
+			h.connectDeclared(t, "locked-lib", controlplaneTypes.FeatureLockedLibraryRun)
 
 			runID, err := run.StartScriptStep(context.Background(), h.manager, h.q, run.ScriptStep{
 				Step: script.NewStepCapability(), Devices: []fleet.StewardResult{{ID: "locked-lib", TenantID: "tenant-a"}},

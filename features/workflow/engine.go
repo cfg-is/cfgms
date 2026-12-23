@@ -294,9 +294,10 @@ type executingVersionKey struct{}
 // says it is running, when that is not the execution's tenant.
 type executingVersionOwnerKey struct{}
 
-// boundCallKey marks the start of a workflow a run calls at the version its verified
-// Publication binds (loadWorkflowByName): the started version must verify, or the
-// start is refused.
+// boundCallKey marks the start of a called version that carries a publication
+// (withBoundCall): the version its caller's verified Publication binds, or a published
+// latest version a person's run of an unpublished version calls (loadWorkflowByName).
+// The started version must verify, or the start is refused.
 type boundCallKey struct{}
 
 // publicationTenantKey keys the tenant a PublicationVerifier verifies the
@@ -587,7 +588,7 @@ func (v *verifiedContent) publishedVersion() string {
 
 // logPublicationRefused logs a start whose publication did not verify.
 func (e *Engine) logPublicationRefused(ctx context.Context, name string, err error) {
-	e.logger.WarnCtx(ctx, "Workflow publication did not verify; script steps will be refused",
+	e.logger.WarnCtx(ctx, "Workflow publication did not verify",
 		"operation", "workflow_publication_verify",
 		"workflow", logging.SanitizeLogValue(name),
 		"error", logging.SanitizeLogValue(err.Error()))
@@ -712,8 +713,10 @@ func admitRunInputs(workflow Workflow, variables map[string]interface{}) (map[st
 	return resolvedInputs, nil
 }
 
-// recordBoundVersion names, on the run record of a bound call that names no version,
-// the version its caller's Publication binds.
+// recordBoundVersion names, on the run record of a nested run of a called version that
+// carries a publication (withBoundCall) and names no version, that version: the version
+// its caller's Publication binds, or the published latest version a person's run of an
+// unpublished version calls.
 func recordBoundVersion(sv startVersion, record *RunRecord) {
 	if sv.boundCall && record != nil && record.Version == "" {
 		record.Version = sv.vw.SemanticVersion.String()

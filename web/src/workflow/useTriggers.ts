@@ -64,7 +64,7 @@ export function triggerReasonSentence(code: string): string {
     case 'version_not_found':
       return 'That workflow version is not stored in this tenant.'
     case 'version_not_verified':
-      return 'The pinned version, or a workflow it calls at the version its publication binds, was changed or is no longer published. Publish it again and pin a published version.'
+      return 'The pinned version, or a workflow it calls at the version its publication binds, was changed or is no longer published, or the workflows it calls nest deeper than 8, call each other in a cycle or bind more than 64 versions in all. Publish it again and pin a published version.'
     case 'calls_other_workflows':
       return 'The pinned version calls other workflows its publication does not bind. A run calls each workflow at the version its publication binds: publish it again to bind the workflows it calls.'
     case 'start_failed':

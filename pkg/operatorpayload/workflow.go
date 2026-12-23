@@ -73,15 +73,17 @@ type WorkflowScriptBinding struct {
 // hash of that version's own workflow bindings. ContentHash is a lowercase hex SHA-256;
 // this package takes it as input and does not compute it. BindingsHash is
 // WorkflowBindingsHash of the workflow bindings the called version's publication held
-// when the publisher tapped, and is empty exactly when the called version calls no
-// workflow: a binding then signs the bytes it signed before the field existed. Because
-// each binding fixes the bindings of the version it binds, a publication fixes the
-// version of every workflow it calls, at every depth.
+// when the publisher tapped. A publish ceremony leaves it empty exactly when the called
+// version calls no workflow: a binding then signs the bytes it signed before the field
+// existed. A binding signed before the field existed has none whatever the called version
+// calls, and the features/workflow check refuses it when that version calls workflows.
+// Because each binding fixes the workflow bindings of the version it binds, a publication
+// fixes the version of every workflow it calls, at every depth.
 //
 // BindingsHash need not cover the called version's script bindings: a script step names
-// an exact script_version in the definition's content (covered by ContentHash), and a
-// library script version can be neither changed nor deleted. If either ever changes, the
-// bindings hash must cover the called version's script bindings too.
+// an exact script_version in the definition's content (covered by ContentHash), and the
+// controller's script library neither changes nor deletes a stored version. If either ever
+// changes, the bindings hash must cover the called version's script bindings too.
 type WorkflowCallBinding struct {
 	Name         string `yaml:"name" json:"name"`
 	Version      string `yaml:"version" json:"version"`
@@ -112,8 +114,8 @@ func WorkflowBindingsHash(bindings []WorkflowCallBinding) (string, error) {
 }
 
 // workflowContent fixes the key order of the canonical JSON. script_bindings and
-// workflow_bindings are omitted when there are none, so a version without script steps
-// or workflow calls signs the same bytes it always did.
+// workflow_bindings are omitted when there are none, so a version with neither script
+// steps nor workflow calls signs the same bytes it always did.
 type workflowContent struct {
 	V                int                     `json:"v"`
 	TenantID         string                  `json:"tenant_id"`

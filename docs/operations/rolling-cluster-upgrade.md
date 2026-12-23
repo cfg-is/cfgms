@@ -175,16 +175,18 @@ It still refuses a publication whose signer is disabled or lacks `workflow:publi
 ### Workflow publications that bind called workflows
 
 A publication made on an upgraded node signs the version and content hash of every
-workflow the published version calls (`workflow_bindings`). A node of the previous
+workflow the published version calls (`workflow_bindings`; for a called version that
+calls workflows, also the hash of its own workflow bindings, `bindings_hash`). A node of the previous
 revision rebuilds the signed envelope without those bindings, so such a publication does
 not verify on it, and a run it starts for that version is refused. A calling version
 published through a node of the previous revision carries no bindings, and the upgraded
 nodes refuse a run of it until it is published again. Versions that call no
 workflow are not affected. Finish the rollout, then publish again any calling version
 published during it. A person's run suspended at an approval gate before the upgrade (its
-checkpoint holds no workflow bindings) resumes as it did before: its calls after the
-gate run at the latest version of each called workflow, checked as a person's run of an
-unpublished version is. See [Publishing a workflow version](../administration/workflows.md#cfg-workflow-publish).
+checkpoint holds no workflow bindings) resumes with its calls not bound: its calls after
+the gate resolve at the latest version of each called workflow, checked as in a person's
+run of an unpublished version, and a called version that carries a publication runs as
+that published version. See [Publishing a workflow version](../administration/workflows.md#cfg-workflow-publish).
 
 ### Which controls are automatic
 

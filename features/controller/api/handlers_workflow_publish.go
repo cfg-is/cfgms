@@ -377,8 +377,8 @@ func (s *Server) resolvePublishBindings(ctx context.Context, w http.ResponseWrit
 
 // publishWorkflowBindings binds every workflow vw calls to the highest version tenantID's
 // workflow store holds of it whose publication verifies now (VerifyWorkflowPublication).
-// It writes a 409 WORKFLOW_REFERENCE_UNRESOLVED naming the call that cannot be bound (or
-// a 500) and returns false when they cannot all be bound.
+// It writes a 409 WORKFLOW_REFERENCE_UNRESOLVED saying why the calls cannot be bound,
+// naming the called workflow where there is one to name (or a 500) and returns false when they cannot all be bound.
 func (s *Server) publishWorkflowBindings(ctx context.Context, w http.ResponseWriter, tenantID string, vw *workflow.VersionedWorkflow) ([]workflow.WorkflowBinding, bool) {
 	s.mu.RLock()
 	h := s.workflowHandler

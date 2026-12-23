@@ -549,7 +549,9 @@ func (h *WorkflowHandler) checkManualStart(ctx context.Context, principal *Princ
 // version in the run tenant with the caller's record, and audits the start under the run
 // tenant. ctx is the request context. It returns the execution, which for a start the
 // engine refused is the failed execution it recorded (or nil), and the error: a
-// *runStartRefusedError for a start the check refused, which never reaches the engine.
+// *runStartRefusedError for a start the start check refused, which never reaches the
+// engine, and for one the engine refuses at admission (admissionRefusal), answered the
+// same way.
 func (h *WorkflowHandler) launchManualRun(ctx context.Context, principal *Principal, run manualRun, values map[string]interface{}) (*workflow.WorkflowExecution, error) {
 	// The run starts when its start check begins (Epic #6900): a disable that lands
 	// between the check and the engine start then still ends the run.
@@ -669,8 +671,7 @@ func manualStartRefusal(refused *runStartRefusedError) (int, map[string]interfac
 			"code": "OUTSIDE_GRANT_REACH"}
 	case trigger.FireReasonVersionNotVerified:
 		if !refused.shared {
-			return http.StatusConflict, map[string]interface{}{"error": "the version's publication no longer verifies; a person who may publish must publish it again",
-				"code": errCodePublicationNotVerified}
+			return http.StatusConflict, map[string]interface{}{"error": msgPublicationNotVerified, "code": errCodePublicationNotVerified}
 		}
 		return http.StatusConflict, map[string]interface{}{"error": "the shared workflow version is no longer published by its owner tenant",
 			"code": errCodeSharedVersionNotVerified}

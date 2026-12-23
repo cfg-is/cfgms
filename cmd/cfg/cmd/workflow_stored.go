@@ -280,7 +280,7 @@ var workflowCodeSentences = map[string]string{
 	"WORKFLOW_NOT_SHAREABLE":            "this version calls other workflows its publication does not bind, so it cannot be shared or run through a share; publish it again with 'cfg workflow publish <name> <version>' to bind the workflows it calls",
 	"WORKFLOW_SHARE_UNAVAILABLE":        "the root tenant cannot share workflows: it is not a sharing ancestor, so nothing it shares would reach any tenant",
 	"WORKFLOW_VERSION_NOT_PUBLISHED":    "only a published version can be shared; publish it first with 'cfg workflow publish <name> <version>'",
-	"WORKFLOW_PUBLICATION_NOT_VERIFIED": "the version's publication no longer verifies, or a workflow it calls is no longer published at the version its publication binds, so it was not shared or started; publish it again with 'cfg workflow publish <name> <version>'",
+	"WORKFLOW_PUBLICATION_NOT_VERIFIED": "the version's publication no longer verifies, or a workflow it calls is no longer published at the version its publication binds, or the workflows it calls nest deeper than 8, call each other in a cycle or bind more than 64 versions in all, so it was not shared or started; publish it again with 'cfg workflow publish <name> <version>'",
 	"WORKFLOW_VERSION_NOT_FOUND":        "your tenant stores no such version of the workflow",
 	"START_REFUSED":                     "the controller refused to start the workflow; nothing ran",
 	"START_NOT_PERMITTED":               "you may not start this workflow in this tenant (it needs workflow:execute there); nothing ran",

@@ -75,7 +75,7 @@ describe('triggerReasonSentence', () => {
     expect(triggerReasonSentence('no_pinned_version')).toBe('No pinned version. Pin a published version to let it run.')
     expect(triggerReasonSentence('not_pinned')).toBe('No pinned version. Pin a published version to let it run.')
     expect(triggerReasonSentence('version_not_verified')).toBe(
-      'The pinned version, or a workflow it calls at the version its publication binds, was changed or is no longer published. Publish it again and pin a published version.',
+      'The pinned version, or a workflow it calls at the version its publication binds, was changed or is no longer published, or the workflows it calls nest deeper than 8, call each other in a cycle or bind more than 64 versions in all. Publish it again and pin a published version.',
     )
     expect(triggerReasonSentence('start_failed')).toBe('The run could not be started.')
     expect(triggerReasonSentence('calls_other_workflows')).toBe(

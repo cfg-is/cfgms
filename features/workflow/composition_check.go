@@ -101,9 +101,10 @@ type CalledVersionVerifier func(ctx context.Context, tenantID string, vw *Versio
 // A run whose verified Publication binds the workflows it calls (callsBound: a run of a
 // published version, whatever started it, grant-bound runs included) skips steps 1 to 6:
 // the called version must be exactly the one the binding names (matchesBinding: name,
-// version and canonical content hash) and carry a Publication that verifies now in
-// ownerTenant (boundCallMayRun). A grant-bound caller was approved for automation at its
-// start; the versions it binds need no approval of their own.
+// version, canonical content hash and the hash of its own workflow bindings) and carry
+// a Publication that verifies now in ownerTenant (boundCallMayRun). A grant-bound caller
+// was approved for automation at its start; the versions it binds need no approval of
+// their own.
 func NewComposedWorkflowCheck(verify CalledVersionVerifier) ComposedWorkflowCheck {
 	return func(ctx context.Context, execution *WorkflowExecution, ownerTenant string, called *VersionedWorkflow) error {
 		if execution != nil && execution.callsBound {

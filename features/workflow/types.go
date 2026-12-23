@@ -421,10 +421,10 @@ type WorkflowExecution struct {
 	// PublicationVerified is true only for an execution outside an automation
 	// grant whose caller named the stored version it runs (WithExecutingVersion)
 	// and whose Publication the engine verified at start. It is set by the engine
-	// and never from Variables or a step's Config. A nested run (except one called at
-	// the version its caller's verified Publication binds, which the engine starts as
-	// that stored version), a resumed approval tail and a run whose caller named no
-	// version leave it false. A script step runs outside a grant only when it is true.
+	// and never from Variables or a step's Config. A nested run (except a published
+	// called version in a run that is not grant-bound, which the engine starts as that
+	// stored version), a resumed approval tail and a run whose caller named no version
+	// leave it false. A script step runs outside a grant only when it is true.
 	PublicationVerified bool `json:"-"`
 
 	// PublishedScripts are the script bindings of the Publication the engine verified

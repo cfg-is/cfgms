@@ -51,17 +51,19 @@ publish. Compare it with the hash you expect. The signature covers that hash, th
 tenant, the workflow name and the version. It also covers, for each library script
 version the version's script steps reference, that script version's approval hash in
 the workflow's tenant. The command does not print these script bindings. It also
-covers, for each workflow the version calls (at any depth), the version and content hash
+covers, for each workflow the version calls (at any depth of its definition), the version and content hash
 of the highest version of that workflow stored in the tenant that is not deprecated and
-whose own publication verifies. Before it signs, the command prints these called
+whose own publication verifies and, when that version calls workflows itself, the hash of
+its own workflow bindings (bindings_hash, in the --json output only). Before it signs, the command prints these called
 versions under "Signing this publication also approves:" (on stderr with --json), and
 prints them again with the publication. A script step whose script version is not in the
 tenant's library, or that names no version, is refused at begin
 (SCRIPT_REFERENCE_UNRESOLVED). Publishing refuses a call it cannot bind: a called
-workflow with no such version, a call by path, or more than 64 distinct called workflows
-is refused at begin (WORKFLOW_REFERENCE_UNRESOLVED): publish the called workflow first.
-A version edited, a referenced script version changed or a newer version of a called
-workflow published between begin and finish is refused by the controller
+workflow with no such version, a call by path, a call that names no workflow, a
+script's run workflow name, or more than 64 distinct called workflows is refused at begin (WORKFLOW_REFERENCE_UNRESOLVED): publish the called workflow first.
+A version edited, a referenced script version changed, a newer version of a called
+workflow published or a called version published again with other workflow bindings
+between begin and finish is refused by the controller
 (VERSION_CHANGED; a reference that no longer resolves at finish is
 SCRIPT_REFERENCE_UNRESOLVED or WORKFLOW_REFERENCE_UNRESOLVED) and nothing is published.
 A calling version published before called workflow versions were signed must be

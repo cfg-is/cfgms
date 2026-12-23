@@ -1428,6 +1428,13 @@ paths:
         steward's refusal code (unauthenticated, wrong_steward, stale_timestamp,
         params_too_large or invalid_command); only the controller assigns
         rejected, nothing ran and the execution is not sent again. A library
+        script job for a locked-down steward whose version cannot run a library
+        script while locked ends failed with result_code locked_run_unsupported,
+        which only the controller assigns, and result_detail "this steward's
+        version cannot run a library script while it is locked down; update the
+        steward"; nothing was sent and the execution is not sent again. The
+        retry of an idempotent run that the steward cannot run while locked ends
+        failed without that code, because an earlier attempt ran. A library
         script job whose pinned version
         the controller can never deliver ends failed with result_code
         not_delivered, which only the controller assigns; nothing was sent to the
@@ -1878,7 +1885,7 @@ paths:
         '404':
           description: Unknown workflow, TENANT_NOT_FOUND for a tenant the caller may not act in, or VERSION_NOT_FOUND for a named version the owner does not hold
         '409':
-          description: WORKFLOW_NAME_AMBIGUOUS (with holders), CONTENT_HASH_MISMATCH, SHARED_VERSION_NOT_VERIFIED, WORKFLOW_PUBLICATION_NOT_VERIFIED (the version that runs carries a Publication that no longer verifies, with or without a script step, or a workflow it calls no longer holds at the version its Publication binds), APPROVAL_PENDING (a start under an automation grant of a version that awaits an approval for automation), WORKFLOW_CALLS_OTHER_WORKFLOWS or WORKFLOW_NOT_SHAREABLE (a version that calls other workflows its Publication does not bind, started under an automation grant or through a share; a run calls each workflow at the version its publication binds, so publish it again to bind them), VERSION_NOT_LATEST or VERSION_NOT_PUBLISHED (a named version that is not the latest, or carries no Publication). The body is {"error", "code"}; nothing started.
+          description: WORKFLOW_NAME_AMBIGUOUS (with holders), CONTENT_HASH_MISMATCH, SHARED_VERSION_NOT_VERIFIED, WORKFLOW_PUBLICATION_NOT_VERIFIED (the version that runs carries a Publication that no longer verifies, with or without a script step, or a workflow it calls no longer holds at the version its Publication binds), APPROVAL_PENDING (a start under an automation grant of a version that awaits an approval for automation), WORKFLOW_CALLS_OTHER_WORKFLOWS or WORKFLOW_NOT_SHAREABLE (a version that calls other workflows its Publication does not bind, started under an automation grant, through the relay by a trigger's run under no grant, or through a share; a run calls each workflow at the version its publication binds, so publish it again to bind them), VERSION_NOT_LATEST or VERSION_NOT_PUBLISHED (a named version that is not the latest, or carries no Publication). The body is {"error", "code"}; nothing started.
         '500':
           description: The engine could not start the run
         '503':
@@ -4569,8 +4576,8 @@ paths:
         stored in the caller's tenant and its publication must verify there now. A
         version that calls other workflows must bind them in its publication, and each
         bound version must verify (409 WORKFLOW_NOT_SHAREABLE, 409
-        WORKFLOW_PUBLICATION_NOT_VERIFIED): a run calls each workflow at the version its
-        publication binds, from the owner tenant.
+        WORKFLOW_PUBLICATION_NOT_VERIFIED, or 503 when a bound version cannot be read): a
+        run calls each workflow at the version its publication binds, from the owner tenant.
         Audit action workflow.share under the owner tenant, recorded before the
         share record is written. A workflow named script-run-<id> is refused with 409
         SCRIPT_RUN_WORKFLOW_RESERVED.
@@ -4615,6 +4622,11 @@ paths:
           description: WORKFLOW_VERSION_NOT_PUBLISHED or WORKFLOW_PUBLICATION_NOT_VERIFIED
         '500':
           description: AUDIT_ERROR (nothing changed)
+        '503':
+          description: >-
+            Sharing is not available: publication verification is not wired, the root
+            tenant cannot be resolved, or a version the publication binds cannot be read
+            (nothing changed)
     delete:
       summary: Withdraw the share of a workflow
       description: >-
@@ -5180,10 +5192,10 @@ components:
             description: >-
               Lowercase hex SHA-256 of the canonical JSON of the bound version's own
               workflow_bindings (sorted by name). Absent when the bound version calls
-              no workflow. A start is refused while the bound version's publication
-              binds workflows whose hash is not this one, and a binding of a version
-              that calls workflows without it never matches: publish the calling
-              version again.
+              no workflow. A start of the calling version, and a call its run reaches,
+              is refused while the hash of the bound version's own workflow_bindings
+              is not this one; a binding without it of a version that calls workflows
+              is refused too: publish the calling version again.
     WorkflowOrigin:
       type: object
       description: Who holds the workflow, present only when it is not the caller's own entry in its own tenant
