@@ -211,7 +211,7 @@ List registered stewards. The returned set depends on the session's tenant scope
 - **Root-scoped session** (web account with `root_scope: true`, or mTLS admin bundle with empty tenant): a session subject to the tenant-crossing boundary (ADR-025) returns the root tenant's own stewards plus the stewards of every tenant covered by an active grant or break-glass crossing; stewards of other tenants are silently omitted, and `total` under pagination counts only the returned set. This applies to the `?q=` selector and filter parameters too. A root session not subject to the boundary (an unbound bootstrap certificate) returns stewards from all tenants.
 - **Tenant-scoped session** (web account with a `tenant_id`): returns only stewards in the session tenant's subtree — path-prefix inclusive, not exact-match. For example, a session scoped to `root/msp-a` sees stewards under `root/msp-a`, `root/msp-a/client-1`, etc.
 
-Use the `?q=` selector parameter to narrow further (e.g. `?q=root/msp-a/all` or `?q=hostname:web-01`). The selector grammar is defined in `features/controller/fleet/selector`.
+Use the `?q=` selector parameter to narrow further (e.g. `?q=root/msp-a/all` or `?q=name:web-01`). The selector grammar is defined in `features/controller/fleet/selector`; the forms a tenant path may take and how it is refused are in [Tenant-path scoping](../administration/cli-selectors.md#tenant-path-scoping).
 
 **Steward reads by ID need a crossing.** For a root session subject to the boundary, every `GET` under `/api/v1/stewards/{id}` — the steward, `/dna`, `/logs`, `/modules`, `/config`, `/config/effective`, `/connection`, `/tags`, `/compliance`, `/compliance/report`, `/reboot-window` and `/pending-deliveries` — on a steward owned by a tenant below root returns the `401` tenant-crossing challenge (see [Tenant Scope](#tenant-scope)) instead of data, whether the steward is attached to this node or served from the durable record. With an active crossing on the owning MSP or on that client, the request succeeds as for any other caller. A steward unknown to the controller is `404` for every caller, and a tenant-scoped caller still receives `404` for a steward outside its subtree. The same rule applies to `GET /api/v1/compliance/summary`, `GET /api/v1/stewards/refresh/pending`, `POST /api/v1/fleet/resolve` and the live telemetry stream `GET /api/v1/telemetry/ws/{id}`: client-tenant rows are omitted from the lists, and the stream is refused with the challenge, until a crossing is active.
 
@@ -567,7 +567,7 @@ A `selector` field is **required** — there is no implicit "all" default. Use t
 }
 ```
 
-`selector` supports the full fleet selector grammar (same as `POST /api/v1/fleet/resolve` and `POST /api/v1/jobs`): `id:`, `name:`, `os:`, `platform:`, `arch:`, `tag:`, `dna.<key>:`. Empty selector → 400. Unknown selector key → 400.
+`selector` supports the full fleet selector grammar (same as `POST /api/v1/fleet/resolve` and `POST /api/v1/jobs`): `id:`, `name:`, `os:`, `platform:`, `arch:`, `tag:`, `dna.<key>:`. Empty selector → 400. Unknown selector key → 400. A leading tenant path must name `tenant_id` or a tenant below it; the forms a tenant path may take and how it is refused are in [Tenant-path scoping](../administration/cli-selectors.md#tenant-path-scoping).
 
 **Error responses:**
 
@@ -575,8 +575,9 @@ A `selector` field is **required** — there is no implicit "all" default. Use t
 |--------|-----------|
 | `400` | Missing or empty `selector`, invalid selector expression, missing required config fields |
 | `401` | No valid authentication |
-| `403` | Tenant-scoped caller submitted a `tenant_id` different from their own |
-| `503` | Node is not the HA leader |
+| `401` | Tenant-crossing challenge (see [Tenant Scope](#tenant-scope)): a root caller without a crossing for `tenant_id`, or for the MSP a selector's tenant path names |
+| `403` | Tenant-scoped caller submitted a `tenant_id` different from their own, or the selector's tenant path does not name `tenant_id` or a tenant below it |
+| `503` | Node is not the HA leader, or the tenant hierarchy could not be read for the selector's tenant path |
 
 **Response (202 Accepted):**
 
@@ -1028,7 +1029,7 @@ Submits a batch job and starts it.
 
 **Required permission:** `jobs:write`
 
-Body fields: `selector` (required; a fleet selector such as `all`, `tag:web` or `os:linux`, with an optional leading tenant path), `batch_size` (optional; a value of 0 or less means 10) and `previous_config_ref` (optional; the config version to return to). When a wave fails in a job that has a `previous_config_ref`, the controller sends the baseline to the stewards of every completed wave and the job ends `rolled_back` or `failed`. In a job without one, the job is paused with `PauseReason` `step_failed`.
+Body fields: `selector` (required; a fleet selector such as `all`, `tag:web` or `os:linux`, with an optional leading [tenant path](../administration/cli-selectors.md#tenant-path-scoping)), `batch_size` (optional; a value of 0 or less means 10) and `previous_config_ref` (optional; the config version to return to). When a wave fails in a job that has a `previous_config_ref`, the controller sends the baseline to the stewards of every completed wave and the job ends `rolled_back` or `failed`. In a job without one, the job is paused with `PauseReason` `step_failed`.
 
 The response is `202` with the ID the job is polled under:
 
@@ -1048,10 +1049,10 @@ The job runs after the response is sent; read its progress with `GET /api/v1/job
 | 400 | `INVALID_JSON` | The body is not valid JSON |
 | 400 | `MISSING_SELECTOR` | `selector` is empty |
 | 400 | `INVALID_SELECTOR` | The selector does not parse |
-| 403 | `CROSS_TENANT` | The selector names a tenant outside the caller's subtree |
+| 403 | `CROSS_TENANT` | The selector's tenant path names a tenant outside the caller's subtree, or does not resolve |
 | 404 | `STEWARD_NOT_FOUND` | A matched steward has no tenant or its tenant is outside the caller's scope |
 | 500 | `INTERNAL_ERROR` | The request could not be served |
-| 503 | `SERVICE_UNAVAILABLE` | The controller has no batch job store, or no command publisher to run jobs with; nothing is stored |
+| 503 | `SERVICE_UNAVAILABLE` | The controller has no batch job store, or no command publisher to run jobs with, or the tenant hierarchy could not be read for the selector's tenant path; nothing is stored |
 
 #### GET /api/v1/jobs/{id}
 
@@ -1188,10 +1189,10 @@ Result fields (one entry per matched steward):
 | 400 | `INVALID_SELECTOR` | `selector` does not parse |
 | 401 | `AUTHENTICATION_REQUIRED` | No authenticated acting principal |
 | 401 | | Below strong assurance or missing presence token (step-up challenge), or tenant-crossing challenge |
-| 403 | `CROSS_TENANT` | The selector's tenant prefix is outside the caller's tenant subtree |
+| 403 | `CROSS_TENANT` | The selector's tenant path names a tenant outside the caller's subtree, or does not resolve |
 | 404 | `STEWARD_NOT_FOUND` | A matched steward is in a tenant the caller may not act on, or has no tenant |
 | 500 | `INTERNAL_ERROR` | The fleet selector could not be resolved |
-| 503 | `SERVICE_UNAVAILABLE` | Query dispatch or the fleet query is not configured on this node |
+| 503 | `SERVICE_UNAVAILABLE` | Query dispatch or the fleet query is not configured on this node, or the tenant hierarchy could not be read for the selector's tenant path |
 
 ### Steward Service and Process Actions
 
