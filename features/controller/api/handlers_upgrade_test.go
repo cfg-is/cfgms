@@ -465,6 +465,29 @@ func TestDispatch_EmptySelectorReturns400(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 }
 
+// TestDispatch_RepeatedTermRefused: a selector that repeats name: is refused with 400
+// INVALID_SELECTOR and records no upgrade, although a steward matches its last value.
+func TestDispatch_RepeatedTermRefused(t *testing.T) {
+	server, store := setupUpgradeServer(t, "tenant-a", []fleet.StewardData{
+		{ID: "steward-1", TenantID: "tenant-a", Status: "online", DNAAttributes: map[string]string{"hostname": "web-02"}},
+	})
+	publishApprovedBinary(t, server, "tenant-a", "v0.5.12", "linux", "amd64")
+
+	rec := doDispatchUpgrade(server, "tenant-a", "name:web-01 name:web-02", "v0.5.12", "linux", "amd64")
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	var resp ErrorResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	assert.Equal(t, "INVALID_SELECTOR", resp.Error.Code)
+	assert.Contains(t, resp.Error.Message, `"name" takes one value`)
+	recs, err := store.ListUpgradesByTenant(context.Background(), "tenant-a")
+	require.NoError(t, err)
+	assert.Empty(t, recs, "no upgrade is recorded")
+
+	// The last value alone is dispatched: the refusal is what kept it out.
+	rec = doDispatchUpgrade(server, "tenant-a", "name:web-02", "v0.5.12", "linux", "amd64")
+	require.Equal(t, http.StatusAccepted, rec.Code, rec.Body.String())
+}
+
 // TestDispatch_NoMatchingStewardsReturns403 verifies 403 when selector matches
 // no stewards in the caller's tenant.
 func TestDispatch_NoMatchingStewardsReturns403(t *testing.T) {
