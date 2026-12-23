@@ -20,6 +20,7 @@ import (
 
 	"github.com/cfgis/cfgms/pkg/logging"
 	secretsif "github.com/cfgis/cfgms/pkg/secrets/interfaces"
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
 // The controller's execution-queue sealing key is one secret shared by every
@@ -112,6 +113,19 @@ func (k *queueKeys) sealWith(aead cipher.AEAD, plaintext, additionalData []byte)
 		Version: queueSealVersion, KeyID: k.id, Nonce: nonce,
 		Ciphertext: aead.Seal(nil, nonce, plaintext, additionalData),
 	}, nil
+}
+
+// sealRow returns a copy of row, whose Payload and ParamHash are in the older
+// format, with both in sealed form.
+func (k *queueKeys) sealRow(row *business.ExecutionQueueEntry) (*business.ExecutionQueueEntry, error) {
+	payload, err := k.seal(row.ExecutionID, row.DeviceID, row.Payload)
+	if err != nil {
+		return nil, err
+	}
+	sealed := *row
+	sealed.Payload = payload
+	sealed.ParamHash = k.dedupValue(row.ParamHash)
+	return &sealed, nil
 }
 
 func (k *queueKeys) open(executionID, deviceID string, sealed *sealedEntry) ([]byte, error) {

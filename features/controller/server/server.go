@@ -3187,8 +3187,8 @@ func reportShareScope(tenantPath func(ctx context.Context, tenantID string) ([]s
 // check the dispatcher uses. In cluster mode with a shared queue store it is that
 // store, so the node holding a steward's session dispatches its work whichever
 // node queued it (Issue #4528); otherwise both are nil and the queue keeps its
-// in-memory store. secrets holds the key that opens the shared store's sealed
-// entries.
+// in-memory store. secrets holds the key that the shared store's entries
+// are encrypted with.
 func clusterQueueStore(cfg *config.Config, storageManager *interfaces.StorageManager, connRegistry registry.Registry, secrets secretsif.SecretStore, logger logging.Logger) (scriptmodule.QueueStore, func(string) bool) {
 	if !cfg.HA.IsClusterMode() {
 		return nil, nil
@@ -6573,7 +6573,7 @@ func (s *Server) GetTransportListenAddr() string {
 // initializeRunManager opens a dedicated SQLite connection for the run store,
 // initializes the schema, and returns a run.Manager. Returns nil on failure so
 // the controller starts without run support rather than failing. secrets holds the
-// key that opens the encrypted command text of a run.
+// key the command text of a run is encrypted with.
 func initializeRunManager(
 	ctx context.Context,
 	cfg *config.Config,
