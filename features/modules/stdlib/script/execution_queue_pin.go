@@ -345,9 +345,12 @@ func isReservedKey(k string) bool {
 // WithOrigin records the origin of the run the execution belongs to (Epic #6900).
 // QueueExecution stores it under MetaRunOrigin; the dispatcher checks it is still live
 // before the entry is sent, and the relay grant created at dispatch carries it. An
-// origin that is not known is not recorded.
+// origin that is not known is not recorded. A person's run signature the origin
+// carries is not recorded here: the run step records it on its own key
+// (MetaPersonRunSignature), so a relay grant never carries it.
 func (e *QueuedExecution) WithOrigin(o business.RunOrigin) *QueuedExecution {
 	if o.Known() {
+		o.RunSignature = nil
 		e.origin = &o
 	}
 	return e
@@ -400,6 +403,10 @@ func hasReservedKey(m map[string]interface{}) bool {
 // copy keeps the pin and the guard, so a retry delivers the same library version
 // under the same guard checks. It drops the reserved Metadata keys, which
 // QueueExecution writes again, and the queue times, so the retry gets a new expiry.
+// It drops the person's run signature (MetaPersonRunSignature): a person signs one
+// run, and its single-use nonce is spent on the attempt that ran, so a retry never
+// presents it again; a locked target's retry is not sent (locked_run_unsigned, with
+// the text that an earlier attempt ran).
 // Other Metadata is copied as stored, a required_api_scope included: the dispatcher
 // never takes a grant scope from it (an unpinned execution gets none), so a retry
 // of an old unpinned entry carries the key without effect.
@@ -415,7 +422,7 @@ func (e *QueuedExecution) RetryCopy(executionID string) *QueuedExecution {
 	c.Action = e.Action.clone()
 	c.Metadata = make(map[string]interface{}, len(e.Metadata))
 	for k, v := range e.Metadata {
-		if !isReservedKey(k) {
+		if !isReservedKey(k) && k != MetaPersonRunSignature {
 			c.Metadata[k] = v
 		}
 	}

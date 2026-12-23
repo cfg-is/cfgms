@@ -109,6 +109,20 @@ type OperatorPayloadSignBeginRequest struct {
 	// empty. It is bound into the signed Envelope so the steward can compare it with the
 	// delivered command.
 	ExecutionContext string `json:"execution_context,omitempty"`
+	// LibraryRun, when set, asks for a person's signature over one run now of a
+	// library script (Epic #6900) instead of an inline payload: Content and Shell
+	// must then be empty, and the server builds them (signLibraryRunPayload).
+	LibraryRun *OperatorPayloadSignLibraryRun `json:"library_run,omitempty"`
+}
+
+// OperatorPayloadSignLibraryRun names a run now of a library script to sign: the
+// script, the exact version and the parameter values given as run inputs. The
+// version resolves as POST /api/v1/workflows/script-run-<id>/execute resolves it,
+// with the same ?tenant= and ?origin= addressing.
+type OperatorPayloadSignLibraryRun struct {
+	ScriptID   string            `json:"script_id"`
+	Version    string            `json:"version"`
+	Parameters map[string]string `json:"parameters,omitempty"`
 }
 
 // OperatorPayloadSignedEnvelope is the JSON view of an operatorpayload.Envelope returned to
@@ -505,11 +519,22 @@ func (s *Server) loadCeremonyAccount(w http.ResponseWriter, r *http.Request, op,
 	return principal, sessID, acct, true
 }
 
-// decodeSignBeginRequest decodes and validates the sign begin request body. On any
+// decodeSignBeginRequest decodes and validates the sign begin request body; for a
+// library_run it also builds the content and shell (libraryRunSignRequest). On any
 // failure it writes the response and returns ok=false.
 func (s *Server) decodeSignBeginRequest(w http.ResponseWriter, r *http.Request) (req OperatorPayloadSignBeginRequest, ok bool) {
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		s.writeErrorResponse(w, http.StatusBadRequest, "Invalid JSON body", "INVALID_JSON")
+		return req, false
+	}
+	if req.LibraryRun != nil {
+		return s.libraryRunSignRequest(w, r, req)
+	}
+	if req.Shell == operatorpayload.LibraryRunShell {
+		// The library-run content is built by the server from the script library
+		// (library_run), never taken from a client.
+		s.writeErrorResponse(w, http.StatusBadRequest,
+			"shell "+operatorpayload.LibraryRunShell+" is reserved for a library_run request", "RESERVED_SHELL")
 		return req, false
 	}
 	if len(req.Content) == 0 {

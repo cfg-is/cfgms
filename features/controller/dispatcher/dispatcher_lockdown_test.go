@@ -403,7 +403,7 @@ func TestSynthesis_LibraryScriptRun_OperatorMarkOnlyFromTheStep(t *testing.T) {
 				Step: script.NewStepCapability(), Devices: []fleet.StewardResult{{ID: "locked-lib", TenantID: "tenant-a"}},
 				TenantID: "tenant-a", CreatedBy: "alice", ScriptRef: "lib-script", Shell: script.ShellBash, Pin: pin,
 				Workflow:          &run.WorkflowOrigin{ExecutionID: "wf-exec-1", Name: "script-run-lib-script"},
-				OperatorPrincipal: tc.principal,
+				OperatorPrincipal: tc.principal, PersonRun: signedRun("locked-lib"),
 			})
 			require.NoError(t, err)
 

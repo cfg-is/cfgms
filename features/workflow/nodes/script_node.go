@@ -154,6 +154,10 @@ type ScriptNode struct {
 	// paramBindings reads the admin DNA bindings of a library script's parameters in
 	// a tenant. Nil means no bindings.
 	paramBindings ParamBindingLookup
+	// operatorManifests builds the signed WebAuthn roster manifest a steward
+	// verifies a person's WebAuthn run signature against. Nil means a WebAuthn run
+	// signature is not recorded on the entries (a locked target then gets nothing).
+	operatorManifests OperatorManifestLookup
 	// runOrigin is the origin of the run (its run record, Epic #6900), set by the
 	// engine through the step executor. Every entry the step queues records it, so the
 	// dispatcher and the relay check it is still live.
@@ -188,6 +192,10 @@ type runStepOrigin struct {
 // bindings; an error refuses the step, since resolving against a partial binding
 // set could hand a device the wrong value.
 type ParamBindingLookup func(ctx context.Context, tenantID, scriptID string) (map[string]string, error)
+
+// OperatorManifestLookup builds the signed WebAuthn roster manifest (JSON) the
+// steward stewardID verifies an operator's WebAuthn assertion against.
+type OperatorManifestLookup func(ctx context.Context, stewardID string) (string, error)
 
 // NewScriptNode creates a new script execution node
 func NewScriptNode(id, name string, config *ScriptStepConfig, repository script.ScriptRepository, monitor *script.ExecutionMonitor) *ScriptNode {
@@ -1353,15 +1361,16 @@ func (n *ScriptNode) SetResultWaitTimeout(d time.Duration) {
 
 // ScriptStepExecutor executes script workflow steps
 type ScriptStepExecutor struct {
-	runs             *controllerrun.Manager
-	paramBindings    ParamBindingLookup
-	repository       script.ScriptRepository
-	monitor          *script.ExecutionMonitor
-	fleetQuery       fleet.FleetQuery
-	executionQueue   *script.ExecutionQueue
-	executionTracker script.ExecutionTracker
-	approver         workflow.ScriptApprover
-	resultWait       time.Duration
+	runs              *controllerrun.Manager
+	paramBindings     ParamBindingLookup
+	operatorManifests OperatorManifestLookup
+	repository        script.ScriptRepository
+	monitor           *script.ExecutionMonitor
+	fleetQuery        fleet.FleetQuery
+	executionQueue    *script.ExecutionQueue
+	executionTracker  script.ExecutionTracker
+	approver          workflow.ScriptApprover
+	resultWait        time.Duration
 }
 
 // NewScriptStepExecutor creates a new script step executor
@@ -1419,6 +1428,7 @@ func (e *ScriptStepExecutor) ExecuteStep(ctx context.Context, step workflow.Step
 	// Create script node
 	node := NewScriptNode(step.Name, step.Name, config, e.repository, e.monitor)
 	node.SetParamBindingLookup(e.paramBindings)
+	node.operatorManifests = e.operatorManifests
 	node.SetFleetQuery(e.fleetQuery)
 	node.SetTenantID(tenantID)
 	node.SetExecutionQueue(e.executionQueue)
@@ -1466,6 +1476,12 @@ func (e *ScriptStepExecutor) ExecuteStep(ctx context.Context, step workflow.Step
 // created script nodes.
 func (e *ScriptStepExecutor) SetParamBindingLookup(l ParamBindingLookup) {
 	e.paramBindings = l
+}
+
+// SetOperatorManifestLookup sets how a run step builds the WebAuthn roster
+// manifest each target steward verifies a person's WebAuthn run signature against.
+func (e *ScriptStepExecutor) SetOperatorManifestLookup(l OperatorManifestLookup) {
+	e.operatorManifests = l
 }
 
 // SetRunManager sets the run manager a run step records its run in; without one a
