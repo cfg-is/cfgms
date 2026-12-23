@@ -876,7 +876,12 @@ list or change it) and refuses it when it is a symlink, not a directory or not o
 the steward user; the helper directory has an unpredictable name, mode 0700 and files
 0700/0600 (a `logged_in_user` run shares it with the user, see below). On Windows it is
 created in the admin-only `%ProgramData%\cfgms\script-staging`, or for a `logged_in_user`
-run in the user staging base `%ProgramData%\cfgms\script-user-staging` (see below):
+run in the user staging base `%ProgramData%\cfgms\script-user-staging` (see below). A
+staging call in the admin-only base checks the base itself (a plain directory owned by
+SYSTEM or Administrators with the protected admin-only DACL; a missing or unsound base
+is secured, and walked entry by entry, as `security.EnsureAdminOnlyDir` does) and then
+the script or directory it created, never the entries of other runs, so a run that ends
+in another process cannot fail the next one's start:
 - bash, sh and zsh get the `/bin/sh` command `cfgms_api METHOD PATH [curl args...]`,
   with its directory first on `PATH`. It prints the body and exits 0 below HTTP 400,
   22 from 400, 2 for a missing, empty or space/CR/LF-carrying METHOD or PATH, and with
