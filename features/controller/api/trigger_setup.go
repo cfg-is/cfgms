@@ -298,6 +298,21 @@ var errSetupCalledVersionNotVerified = setupForbidden(trigger.FireReasonVersionN
 var errSetupCalledVersionsUnavailable = trigger.NewSetupError(trigger.ErrSetupCheckUnavailable, trigger.FireReasonAuthorizationUnavailable,
 	"the workflows the pinned version calls could not be read; try again shortly")
 
+// withPublication is a copy of the set-up refusal err that carries state (why the pinned
+// version does not verify and which called workflows to publish first) and says it after
+// its own message. The trigger's set-up acts in the tenant that holds the pinned version,
+// so the state names the called workflows. A state that is nil or verifies, or an err
+// that is not a *trigger.SetupError, leaves err as it is.
+func withPublication(err error, state *workflow.PublicationState) error {
+	var se *trigger.SetupError
+	if state == nil || state.Verifies || !errors.As(err, &se) {
+		return err
+	}
+	c := *se
+	c.Message, c.Publication = se.Message+". "+state.Message, state
+	return &c
+}
+
 // checkVersion requires a pinned version of the trigger's workflow, stored in the
 // trigger's tenant, whose publication verifies now, that binds every workflow it calls
 // (loadPinnedVersion), each bound version holding at every depth (boundCallsRefusal, the
@@ -311,7 +326,7 @@ func (a *triggerSetupAuthorizer) checkVersion(ctx context.Context, t *trigger.Tr
 	}
 	if refusal := a.s.boundCallsRefusal(ctx, vw, owner); refusal != nil {
 		if refusal.Reason == trigger.FireReasonVersionNotVerified {
-			return errSetupCalledVersionNotVerified
+			return withPublication(errSetupCalledVersionNotVerified, refusal.Publication)
 		}
 		return errSetupCalledVersionsUnavailable
 	}
@@ -387,7 +402,7 @@ func (a *triggerSetupAuthorizer) loadPinnedVersion(ctx context.Context, t *trigg
 	vw, hash, owner, err := a.s.loadPublishedVersion(ctx, a.h.configStore, t.TenantID, t.WorkflowName, t.WorkflowVersion)
 	switch {
 	case errors.Is(err, errPinnedVersionCallsUnbound):
-		return nil, "", errSetupCallsOtherWorkflows
+		return nil, "", withPublication(errSetupCallsOtherWorkflows, a.s.pinnedPublicationState(ctx, t, a.s.publicationLookup()))
 	case errors.Is(err, errPinnedVersionNotVerified):
 		return nil, "", setupForbidden("version_not_published", "the pinned workflow version is not published")
 	case err != nil:
@@ -519,11 +534,19 @@ type triggerSetupInstaller interface {
 	SetSetupAuditor(trigger.SetupAuditor)
 }
 
-// installTriggerSetup installs the set-up authorizer and auditor on h's trigger
+// installTriggerSetup wires the trigger list's pinned publication state and what a
+// refused run now answers of it on h's trigger API, and installs the set-up authorizer and auditor on h's trigger
 // manager, if it accepts them.
 func (s *Server) installTriggerSetup(h *WorkflowHandler) {
 	if h == nil || h.triggerManager == nil {
 		return
+	}
+	if h.triggerAPI != nil {
+		// Each enabled trigger in the list shows its pinned version's publication state,
+		// other than a script's one-step workflow or a pinned version that cannot be read,
+		// and a refused run now names called workflows only to a caller that may read them.
+		h.triggerAPI.SetPinnedPublication(s.pinnedPublicationFor)
+		h.triggerAPI.SetRefusalPublication(s.runNowPublication)
 	}
 	if inst, ok := h.triggerManager.(triggerSetupInstaller); ok {
 		inst.SetSetupAuthorizer(newTriggerSetupAuthorizer(s, h))

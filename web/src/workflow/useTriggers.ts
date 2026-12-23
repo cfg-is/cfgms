@@ -152,7 +152,11 @@ export function triggerErrorMessage(info: ApiErrorInfo, fallback: string): strin
     const reason = at >= 0 ? info.message.slice(at + 2).trim() : ''
     if (reason !== '') return `${triggerReasonSentence(info.code)} ${reason}`
   }
-  if (info.code !== '' && triggerReasonSentence(info.code) !== info.code) return triggerReasonSentence(info.code)
+  if (info.code !== '' && triggerReasonSentence(info.code) !== info.code) {
+    // A refused pinned version: the controller says why and what to publish first.
+    const why = info.publication !== undefined && !info.publication.verifies ? (info.publication.message ?? '') : ''
+    return why !== '' ? `${triggerReasonSentence(info.code)} ${why}` : triggerReasonSentence(info.code)
+  }
   if (info.status === 401) return sessionEndedSentence
   return info.message !== '' ? info.message : fallback
 }

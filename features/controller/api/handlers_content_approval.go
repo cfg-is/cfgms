@@ -24,6 +24,11 @@ import (
 const (
 	auditActionContentApprovalApprove = "content_approval.approve"
 	auditActionContentApprovalRevoke  = "content_approval.revoke"
+	// auditActionContentApprovalNotStored is recorded, best effort, after a
+	// content_approval.approve event whose approval was not stored: what was stored
+	// changed first, or the write failed. It may be missing, so an approve event is
+	// checked against the stored approval.
+	auditActionContentApprovalNotStored = "content_approval.approve_not_stored"
 )
 
 // ScriptApprovalState is the evaluator state of one script version.
@@ -74,6 +79,19 @@ type ScriptApprovalEntry struct {
 	// Note is set on an approval answer when the approval was recorded but an
 	// automation grant will not run the version yet; it names what to add.
 	Note string `json:"note,omitempty"`
+	// Outcome and Replaced are set on an approval answer only (approveOutcome*).
+	Outcome  string              `json:"outcome,omitempty"`
+	Replaced *ScriptApprovalInfo `json:"replaced,omitempty"`
+	// CountsForRunNow is set on a list entry that has an approval: whether it still
+	// counts as a person's tap on the version (approvalStands), which run now and the
+	// version's one-step workflow under a trigger or grant need. RunNowReason says why it
+	// does not; another person approving the version again renews it. It is not the
+	// evaluator's state (State), which in approve mode, and in signed mode when the owner
+	// tenant trusts no keys or the version carries no signature, counts a stored approval
+	// by its presence, so a workflow's script step may still run a version whose approval
+	// does not count here.
+	CountsForRunNow *bool  `json:"counts_for_run_now,omitempty"`
+	RunNowReason    string `json:"run_now_reason,omitempty"`
 }
 
 // ScriptApprovalListResponse is the body of GET /api/v1/automation/approvals/scripts.
@@ -183,10 +201,11 @@ func isHumanChannel(c AuthChannel) bool {
 }
 
 // recordContentApprovalAudit stores the audit event in the audit store and returns
-// its error. The callers write it BEFORE changing the approval, so an audit failure
-// changes nothing. The wait is detached from the request and bounded by
-// auditWriteTimeout.
-func (s *Server) recordContentApprovalAudit(ctx context.Context, action, owner string, p *Principal, id, version, contentHash, approvalHash string) error {
+// its error. The callers write the approve and revoke events BEFORE changing the
+// approval, so an audit failure changes nothing (storeTappedApproval for an approve). The
+// wait is detached from the request and bounded by auditWriteTimeout. details are added
+// to the event (nil: none).
+func (s *Server) recordContentApprovalAudit(ctx context.Context, action, owner string, p *Principal, id, version, contentHash, approvalHash string, details map[string]interface{}) error {
 	if s.auditManager == nil {
 		return errors.New("audit manager not configured")
 	}
@@ -203,6 +222,9 @@ func (s *Server) recordContentApprovalAudit(ctx context.Context, action, owner s
 		Detail("content_hash", logging.SanitizeLogValue(contentHash)).
 		Detail("approval_hash", logging.SanitizeLogValue(approvalHash)).
 		Detail("actor", logging.SanitizeLogValue(p.ID))
+	if details != nil {
+		b.Details(details)
+	}
 	auditCtx, cancel := detachedAuditContext(ctx)
 	defer cancel()
 	return s.auditManager.RecordEventDurable(auditCtx, b)
@@ -273,17 +295,14 @@ func (s *Server) handleApproveScript(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := s.recordContentApprovalAudit(r.Context(), auditActionContentApprovalApprove, owner, p, req.ScriptID, req.Version, vs.Hash, approvalHash); err != nil {
-		s.writeAuditFailure(w, auditActionContentApprovalApprove, err)
-		return
-	}
 	rec := ContentApproval{
 		TenantID: owner, Kind: LibraryKindScript, ContentID: req.ScriptID, Version: req.Version,
 		ContentHash: approvalHash, ApprovedBy: p.ID, Method: ApprovalMethodApproveTap,
 	}
-	if err := st.PutApproval(r.Context(), rec); err != nil {
-		s.logger.Error("Failed to store script approval", "error", logging.SanitizeLogValue(err.Error()))
-		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to record approval", "INTERNAL_ERROR")
+	renewal, ok := s.storeTappedApproval(w, r, st, rec, func(action string, details map[string]interface{}) error {
+		return s.recordContentApprovalAudit(r.Context(), action, owner, p, req.ScriptID, req.Version, vs.Hash, approvalHash, details)
+	})
+	if !ok {
 		return
 	}
 	// The approval is what lets the version run; clearing its pending record is
@@ -292,13 +311,183 @@ func (s *Server) handleApproveScript(w http.ResponseWriter, r *http.Request) {
 	if err := st.ClearPending(r.Context(), owner, req.ScriptID, req.Version, approvalHash); err != nil {
 		s.logger.Warn("Failed to clear pending content change after approval", "error", logging.SanitizeLogValue(err.Error()))
 	}
-	s.writeResponse(w, http.StatusCreated, ScriptApprovalEntry{
+	status, outcome := renewal.answer()
+	s.writeResponse(w, status, ScriptApprovalEntry{
 		ScriptID: req.ScriptID, Version: req.Version, ContentHash: vs.Hash, ApprovalHash: approvalHash,
-		State: ScriptApprovalApproved, Approval: &ScriptApprovalInfo{
-			ApprovedBy: p.ID, ApprovedAt: time.Now().UTC().Format(time.RFC3339), Method: string(ApprovalMethodApproveTap),
-		},
-		Note: s.preapprovalNote(vs),
+		State: ScriptApprovalApproved, Approval: approvalInfoOf(renewal.Stored),
+		Note: s.preapprovalNote(vs), Outcome: outcome, Replaced: approvalInfoOf(renewal.Replaced),
 	})
+}
+
+// Outcomes of an approve answer (ScriptApprovalEntry.Outcome, WorkflowApprovalEntry.Outcome).
+const (
+	// approveOutcomeApproved: no approval was stored; the caller's is stored now (201).
+	approveOutcomeApproved = "approved"
+	// approveOutcomeRenewed: the stored approval no longer counted (approvalStands) and
+	// the caller's replaced it (201); Replaced names the earlier one.
+	approveOutcomeRenewed = "renewed"
+	// approveOutcomeAlreadyApproved: a stored approval that counts is kept as it is (200);
+	// Approval names it and the caller's was not written. When it was already stored when
+	// the approve decided, no audit event was recorded; when another approval was stored
+	// during the approve, the caller's approve event is already recorded and an
+	// approve_not_stored event was attempted (approvalNotStored).
+	approveOutcomeAlreadyApproved = "already_approved"
+)
+
+// answer is the status and outcome of an approve answer for the plan stored or kept.
+func (r ApprovalPlan) answer() (int, string) {
+	switch {
+	case r.Kept:
+		return http.StatusOK, approveOutcomeAlreadyApproved
+	case r.Replaced != nil:
+		return http.StatusCreated, approveOutcomeRenewed
+	}
+	return http.StatusCreated, approveOutcomeApproved
+}
+
+// approvalInfoOf is a as an approve or list answer shows it; nil for nil.
+func approvalInfoOf(a *ContentApproval) *ScriptApprovalInfo {
+	if a == nil {
+		return nil
+	}
+	return &ScriptApprovalInfo{ApprovedBy: a.ApprovedBy, ApprovedAt: a.ApprovedAt.UTC().Format(time.RFC3339), Method: string(a.Method)}
+}
+
+// approveAuditDetails are the details of the approve event of plan: when the approval
+// to be stored was made, and who made the approval it replaces, and when.
+func approveAuditDetails(plan ApprovalPlan) map[string]interface{} {
+	d := map[string]interface{}{"approved_at": plan.Stored.ApprovedAt.UTC().Format(time.RFC3339Nano)}
+	if plan.Replaced != nil {
+		d["replaced_approved_by"] = logging.SanitizeLogValue(plan.Replaced.ApprovedBy)
+		d["replaced_approved_at"] = plan.Replaced.ApprovedAt.UTC().Format(time.RFC3339Nano)
+	}
+	return d
+}
+
+// Causes an approve_not_stored event names.
+const (
+	approveNotStoredChanged = "the stored approval changed before the write"
+	approveNotStoredFailed  = "the approval store write failed"
+)
+
+// approvalStands is the one decision whether an approval record counts as a person's tap,
+// the one the run-now check makes of it; an approve refuses an approval for which it is
+// false. A person's tapped approval of a script version counts as
+// that person's publication of it (scriptVersionPublished) while personRecordStands holds
+// at the record's ApprovedAt: it stops counting once what the approver set up is revoked.
+// Any other record counts while it is stored: the evaluator reads a workflow approval and
+// a script approval in approve mode, and in signed mode when the owner tenant trusts no
+// keys or the version carries no signature, by their presence (evaluateWorkflowApprove,
+// evaluateScriptApproval, decideSigned).
+func (s *Server) approvalStands(ctx context.Context, a *ContentApproval) (bool, error) {
+	if a.Kind == LibraryKindScript && a.Method == ApprovalMethodApproveTap {
+		return s.personRecordStands(ctx, a.ApprovedBy, a.ApprovedAt)
+	}
+	return true, nil
+}
+
+// storeTappedApproval is the one store step of both approve routes (scripts and
+// workflows), fail-closed: PlanApproval decides against what is stored; a stored approval
+// that still counts is kept with no event and no write. Otherwise the one approve event
+// for the decided outcome is written first, so an audit failure changes nothing, and then
+// one conditional write stores the approval only while the stored record is still the one
+// decided on (StoreApprovalIfUnchanged). The decision is never made again after it was
+// audited: when the write loses or fails, the controller tries to record an
+// approve_not_stored event and answers from what is stored now (approvalNotStored). That
+// event is best effort: if it fails too, or the controller stops between the two writes,
+// the approve event stands alone, so an approve event is checked against the stored
+// approval. When there is no approval to answer with, it writes the refusal and returns
+// false.
+func (s *Server) storeTappedApproval(w http.ResponseWriter, r *http.Request, st *ContentApprovalStore, rec ContentApproval,
+	audit func(action string, details map[string]interface{}) error) (ApprovalPlan, bool) {
+	plan, err := st.PlanApproval(r.Context(), rec, s.approvalStands)
+	if err != nil {
+		s.writeRenewalRefusal(w, rec, err)
+		return ApprovalPlan{}, false
+	}
+	if plan.Kept {
+		return plan, true
+	}
+	if err := audit(auditActionContentApprovalApprove, approveAuditDetails(plan)); err != nil {
+		s.logger.Error("Approval not stored: its audit event could not be stored", approvalLogFields(&rec, err)...)
+		s.writeAuditFailure(w, auditActionContentApprovalApprove, err)
+		return ApprovalPlan{}, false
+	}
+	if err := st.StoreApprovalIfUnchanged(r.Context(), plan); err != nil {
+		return s.approvalNotStored(w, r, st, plan, err, audit)
+	}
+	return plan, true
+}
+
+// approvalNotStored answers an approve whose audited plan's write lost or failed. It
+// re-reads the record: when the approval is stored after all (a write that reported an
+// error but landed) the plan stands. When the re-read fails too, whether the approval is
+// stored is unknown: no approve_not_stored event is written, and the answer is 503 asking
+// the caller to read the approvals. Otherwise it tries to record an approve_not_stored
+// event naming the approval and the cause (best effort, bounded), and answers with the
+// stored approval that still counts (200 already_approved), 409 APPROVAL_CHANGED, or 503.
+// It never names an approver that was not stored.
+func (s *Server) approvalNotStored(w http.ResponseWriter, r *http.Request, st *ContentApprovalStore, plan ApprovalPlan, cause error,
+	audit func(action string, details map[string]interface{}) error) (ApprovalPlan, bool) {
+	a := plan.Stored
+	ctx, cancel := detachedAuditContext(r.Context())
+	defer cancel()
+	stored, readErr := st.GetApproval(ctx, a.TenantID, a.Kind, a.ContentID, a.Version, a.ContentHash)
+	if readErr != nil {
+		s.logger.Error("Approval write failed and its result could not be read back", approvalLogFields(a, readErr)...)
+		s.writeErrorResponse(w, http.StatusServiceUnavailable,
+			"The approval could not be confirmed as stored; read the approvals before approving again", "APPROVAL_STORE_UNAVAILABLE")
+		return ApprovalPlan{}, false
+	}
+	if sameApproval(stored, a) {
+		return plan, true
+	}
+	why := approveNotStoredFailed
+	if errors.Is(cause, errApprovalChanged) {
+		why = approveNotStoredChanged
+	}
+	s.logger.Warn("Approval not stored after its audit event", approvalLogFields(a, cause)...)
+	details := approveAuditDetails(plan)
+	details["cause"] = why
+	if err := audit(auditActionContentApprovalNotStored, details); err != nil {
+		s.logger.Error("Failed to record that an audited approval was not stored", approvalLogFields(a, err)...)
+	}
+	if stored != nil {
+		if counts, err := s.approvalStands(ctx, stored); err == nil && counts {
+			return ApprovalPlan{Stored: stored, Kept: true}, true
+		}
+	}
+	if why == approveNotStoredChanged {
+		s.writeErrorResponse(w, http.StatusConflict,
+			"The approval changed while this one was being recorded; this approval was not stored. Read the approvals and approve again",
+			"APPROVAL_CHANGED")
+		return ApprovalPlan{}, false
+	}
+	s.writeErrorResponse(w, http.StatusServiceUnavailable, "The approval could not be stored; it was not recorded", "APPROVAL_STORE_UNAVAILABLE")
+	return ApprovalPlan{}, false
+}
+
+// approvalLogFields are the sanitized identifiers of a (tenant, kind, id, version) and
+// err, for a log line of a failed approve.
+func approvalLogFields(a *ContentApproval, err error) []any {
+	return []any{"tenant", logging.SanitizeLogValue(a.TenantID), "kind", logging.SanitizeLogValue(string(a.Kind)),
+		"id", logging.SanitizeLogValue(a.ContentID), "version", logging.SanitizeLogValue(a.Version),
+		"error", logging.SanitizeLogValue(err.Error())}
+}
+
+// writeRenewalRefusal answers a PlanApproval error for rec.
+func (s *Server) writeRenewalRefusal(w http.ResponseWriter, rec ContentApproval, err error) {
+	switch {
+	case errors.Is(err, errApprovalWouldNotCount):
+		s.writeErrorResponse(w, http.StatusConflict, "An approval by this account would not count; nothing was changed",
+			"APPROVAL_WOULD_NOT_COUNT")
+	case errors.Is(err, errApprovalSameApprover):
+		s.writeErrorResponse(w, http.StatusConflict,
+			"An approval that no longer counts must be renewed by another person; nothing was changed", "APPROVAL_SAME_APPROVER")
+	default:
+		s.logger.Error("Failed to decide an approval", approvalLogFields(&rec, err)...)
+		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to record approval", "INTERNAL_ERROR")
+	}
 }
 
 // preapprovalNote is the note of an approval of vs: "" when its header requests
@@ -337,7 +526,7 @@ func (s *Server) handleRevokeScriptApproval(w http.ResponseWriter, r *http.Reque
 	id, version, hash := vars["id"], vars["version"], vars["approval_hash"]
 	existing, err := st.GetApproval(r.Context(), owner, LibraryKindScript, id, version, hash)
 	if err != nil {
-		s.logger.Error("Failed to read script approval", "error", logging.SanitizeLogValue(err.Error()))
+		s.logger.Error("Failed to read script approval", approvalLogFields(&ContentApproval{TenantID: owner, Kind: LibraryKindScript, ContentID: id, Version: version}, err)...)
 		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to read approval", "INTERNAL_ERROR")
 		return
 	}
@@ -345,12 +534,12 @@ func (s *Server) handleRevokeScriptApproval(w http.ResponseWriter, r *http.Reque
 		s.writeErrorResponse(w, http.StatusNotFound, "Approval not found", "NOT_FOUND")
 		return
 	}
-	if err := s.recordContentApprovalAudit(r.Context(), auditActionContentApprovalRevoke, owner, p, id, version, "", hash); err != nil {
+	if err := s.recordContentApprovalAudit(r.Context(), auditActionContentApprovalRevoke, owner, p, id, version, "", hash, nil); err != nil {
 		s.writeAuditFailure(w, auditActionContentApprovalRevoke, err)
 		return
 	}
 	if _, err := st.DeleteApproval(r.Context(), owner, LibraryKindScript, id, version, hash); err != nil {
-		s.logger.Error("Failed to delete script approval", "error", logging.SanitizeLogValue(err.Error()))
+		s.logger.Error("Failed to delete script approval", approvalLogFields(&ContentApproval{TenantID: owner, Kind: LibraryKindScript, ContentID: id, Version: version}, err)...)
 		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to withdraw approval", "INTERNAL_ERROR")
 		return
 	}
@@ -387,7 +576,7 @@ func (s *Server) scriptApprovalEntries(ctx context.Context, st *ContentApprovalS
 	out := []ScriptApprovalEntry{}
 	for _, m := range metas {
 		for _, version := range s.scriptVersionNames(resolver, owner, m) {
-			e, ok, err := scriptApprovalEntry(ctx, st, resolver, owner, m.ID, version)
+			e, ok, err := s.scriptApprovalEntry(ctx, st, resolver, owner, m.ID, version)
 			if err != nil {
 				return nil, err
 			}
@@ -405,9 +594,10 @@ func (s *Server) scriptApprovalEntries(ctx context.Context, st *ContentApprovalS
 	return out, nil
 }
 
-// scriptApprovalEntry builds the list entry of one version. ok is false for a
-// version that cannot be loaded, which the list leaves out.
-func scriptApprovalEntry(ctx context.Context, st *ContentApprovalStore, resolver script.TenantScriptResolver, owner, id, version string) (ScriptApprovalEntry, bool, error) {
+// scriptApprovalEntry builds the list entry of one version, with whether its approval
+// still counts (approvalCountsForRunNow). ok is false for a version that cannot be loaded, which
+// the list leaves out.
+func (s *Server) scriptApprovalEntry(ctx context.Context, st *ContentApprovalStore, resolver script.TenantScriptResolver, owner, id, version string) (ScriptApprovalEntry, bool, error) {
 	vs, err := resolver.GetForTenant(owner, id, version)
 	if err != nil || vs == nil || vs.Metadata == nil || vs.Metadata.Version == nil {
 		return ScriptApprovalEntry{}, false, nil
@@ -420,10 +610,34 @@ func scriptApprovalEntry(ctx context.Context, st *ContentApprovalStore, resolver
 		ScriptID: id, Version: vs.Metadata.Version.String(), ContentHash: vs.Hash,
 		ApprovalHash: approvalHash, State: state,
 	}
+	e.Approval = approvalInfoOf(a)
 	if a != nil {
-		e.Approval = &ScriptApprovalInfo{ApprovedBy: a.ApprovedBy, ApprovedAt: a.ApprovedAt.Format(time.RFC3339), Method: string(a.Method)}
+		counts, why := s.approvalCountsForRunNow(ctx, a)
+		e.CountsForRunNow, e.RunNowReason = &counts, why
 	}
 	return e, true, nil
+}
+
+// Why an approval does not count for run now, as the approval list says it. Neither
+// says which of the approver's records decided it.
+const (
+	runNowReasonLapsed    = "its approver's tap no longer counts"
+	runNowReasonUndecided = "whether its approver's tap counts could not be decided"
+)
+
+// approvalCountsForRunNow is whether a still counts as a person's tap (approvalStands)
+// and, when not, why. A failed read of the approver's records is shown as not counting,
+// so the list never says it counts when that could not be decided, and stays readable.
+func (s *Server) approvalCountsForRunNow(ctx context.Context, a *ContentApproval) (bool, string) {
+	ok, err := s.approvalStands(ctx, a)
+	if err != nil {
+		s.logger.Warn("Could not decide whether a script approval counts", "error", logging.SanitizeLogValue(err.Error()))
+		return false, runNowReasonUndecided
+	}
+	if !ok {
+		return false, runNowReasonLapsed
+	}
+	return true, ""
 }
 
 // scriptVersionNames lists the versions of one library script, falling back to
@@ -472,7 +686,7 @@ func (s *Server) handleListPendingScriptChanges(w http.ResponseWriter, r *http.R
 	for _, rec := range records {
 		approved, err := st.GetApproval(r.Context(), owner, LibraryKindScript, rec.ScriptID, rec.Version, rec.ApprovalHash)
 		if err != nil {
-			s.logger.Error("Failed to read script approval", "error", logging.SanitizeLogValue(err.Error()))
+			s.logger.Error("Failed to read script approval", approvalLogFields(&ContentApproval{TenantID: owner, Kind: LibraryKindScript, ContentID: rec.ScriptID, Version: rec.Version}, err)...)
 			s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to list pending changes", "INTERNAL_ERROR")
 			return
 		}

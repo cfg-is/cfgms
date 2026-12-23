@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/gorilla/mux"
 
@@ -331,10 +332,13 @@ func (s *Server) requireGrantStart(w http.ResponseWriter, r *http.Request, run *
 	case trigger.FireReasonCallsOtherWorkflows:
 		// A grant run calls a workflow only at the version the approved version's
 		// Publication binds; this version binds none.
-		s.refuseWorkflowRun(w, r, run, ev, http.StatusConflict, msgCallsOtherWorkflows, errCodeCallsOtherWorkflows, refusal.Reason)
+		s.refusePublication(w, r, run, ev, msgCallsOtherWorkflows, errCodeCallsOtherWorkflows, refusal,
+			s.grantPublicationAnswer(r.Context(), run, res.owner, refusal.Publication))
 	case trigger.FireReasonVersionNotVerified:
-		// A workflow the version calls no longer holds at the version it binds.
-		s.refuseWorkflowRun(w, r, run, ev, http.StatusConflict, msgCalledVersionNotVerified, errCodePublicationNotVerified, refusal.Reason)
+		// The version's publication, or a workflow it calls at the version it binds, no
+		// longer holds.
+		s.refusePublication(w, r, run, ev, msgCalledVersionNotVerified, errCodePublicationNotVerified, refusal,
+			s.grantPublicationAnswer(r.Context(), run, res.owner, refusal.Publication))
 	default:
 		// The grant is revoked, expired or gone, or the run tenant is unavailable or
 		// outside its reach.
@@ -342,6 +346,82 @@ func (s *Server) requireGrantStart(w http.ResponseWriter, r *http.Request, run *
 			"The automation run does not permit this request", "AUTOMATION_RUN_DENIED", refusal.Reason)
 	}
 	return Decision{}, false
+}
+
+// grantPublicationAnswer is the publication state a refused grant start answers
+// (publicationAnswer): the called workflows are named only when the run acts in owner,
+// the tenant that holds the version, and the grant's authority may list workflows there
+// (originMayListWorkflowsIn); otherwise the state carries no names. The run token is
+// held by a script, which is told no more than the grant's creator may read.
+func (s *Server) grantPublicationAnswer(ctx context.Context, run *RunBinding, owner string, state *workflow.PublicationState) *workflow.PublicationState {
+	if state == nil {
+		return nil
+	}
+	named := owner == run.TenantID && s.originMayListWorkflowsIn(ctx,
+		business.RunOrigin{Kind: business.RunOriginGrant, ID: run.GrantID, Tenant: run.GrantTenantID}, owner)
+	return publicationAnswer(state, false, named)
+}
+
+// workflowListPermission is the permission the workflow list route
+// (GET /api/v1/workflows) requires.
+const workflowListPermission = "workflow:list"
+
+// originMayListWorkflowsIn reports whether the authority of a run started by origin may
+// list workflows in tenantID now (workflowListPermission), read fresh: a person or an
+// API key itself (personMayActIn); a trigger's owner; an automation grant's creator. An
+// account that is gone or disabled, a grant that cannot be read, an origin of another
+// kind and a failed read all answer false.
+func (s *Server) originMayListWorkflowsIn(ctx context.Context, origin business.RunOrigin, tenantID string) bool {
+	switch origin.Kind {
+	case business.RunOriginPerson, business.RunOriginAPIKey:
+		p, refusal := s.runningPerson(ctx, origin)
+		if refusal != nil {
+			return false
+		}
+		ok, err := s.personMayActIn(ctx, p, workflowListPermission, tenantID, "")
+		return err == nil && ok
+	case business.RunOriginTrigger:
+		return s.accountMayListWorkflowsIn(ctx, origin.Owner, tenantID)
+	case business.RunOriginGrant:
+		store := s.grantStoreOrNil()
+		if store == nil {
+			return false
+		}
+		g, err := store.Get(ctx, origin.Tenant, origin.ID)
+		if err != nil || g == nil {
+			return false
+		}
+		return s.accountMayListWorkflowsIn(ctx, g.CreatedBy, tenantID)
+	}
+	return false
+}
+
+// accountMayListWorkflowsIn reports whether account id, read fresh, may list workflows in
+// tenantID now (accountMayActIn).
+func (s *Server) accountMayListWorkflowsIn(ctx context.Context, id, tenantID string) bool {
+	acct, err := s.loadAccountByIDFresh(ctx, id)
+	if err != nil || acct == nil {
+		return false
+	}
+	ok, err := s.accountMayActIn(ctx, acct, workflowListPermission, tenantID)
+	return err == nil && ok
+}
+
+// refusePublication answers and audits, with 409 and code, a grant start the start
+// check refused for its publication (refusal): when state is set, the message is the
+// state's and error.details.publication carries it (grantPublicationAnswer); else
+// message.
+func (s *Server) refusePublication(w http.ResponseWriter, r *http.Request, run *RunBinding, ev *workflowRunEvidence, message, code string, refusal *trigger.FireRefusal, state *workflow.PublicationState) {
+	if state == nil || state.Verifies {
+		s.refuseWorkflowRun(w, r, run, ev, http.StatusConflict, message, code, refusal.Reason)
+		return
+	}
+	s.auditWorkflowCall(r.Context(), run, business.AuditResultDenied, ev,
+		auditDetail{Key: "reason", Value: refusal.Reason}, auditDetail{Key: "code", Value: code})
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusConflict)
+	s.encodeJSONBody(w, ErrorResponse{Error: &APIError{Code: code, Message: state.Message,
+		Details: map[string]interface{}{"publication": state}}, Timestamp: time.Now().UTC()}, "error")
 }
 
 // automationApprovalRefusal is the answer to a start under an automation grant of a
