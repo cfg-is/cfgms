@@ -229,12 +229,14 @@ By default, **operator-hidden** and **quarantined** stewards are excluded from t
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | `q` | (none) | Selector string — see `features/controller/fleet/selector` |
+| `status` | (none) | Return only the stewards with this status. See below |
 | `limit` | 50 | Page size |
 | `offset` | 0 | Page offset |
 | `include_hidden` | `false` | Set `true` to include operator-hidden stewards |
 | `include_quarantined` | `false` | Set `true` to include quarantined stewards |
 | `include_deregistered` | `false` | Set `true` to include deregistered stewards |
 
+`status` compares with the `status` that the list shows, so a silent steward is returned for `lost` and not for `active` (see [`status` and `lost`](#steward-status)). It accepts `registered`, `active`, `lost`, `deregistered`, `archived`, `dormant`, `revoked`, `tampered` and `quarantined`. `online` is another name for `active` and `offline` another name for `lost`; a steward in any other status is in neither. `any` matches every status. Another value is refused with `400 INVALID_FILTER`. A hidden, quarantined or deregistered steward that has the requested status is returned without its `include_*` parameter. With `q`, `status` is ignored and not checked.
 
 Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior and authorization constraints above.
 
@@ -2355,8 +2357,8 @@ Compliance status is derived from real drift/convergence signal (DNA delta
 detection), not from agent liveness. A rendered "94% compliant" means "94% of
 fleet DNA matches desired state," not "94% of agents are currently connected."
 Liveness/connectivity is exposed as a separate `connection_status` field on
-per-steward responses so operators can distinguish "drifted but online" from
-"offline."
+per-steward responses so operators can distinguish "drifted but connected"
+from "lost."
 
 Compliance buckets map from `DeviceStats.RiskLevel` (computed by the reports
 engine): `low` → compliant, `medium` → warning, `high`/`critical` → critical.
@@ -2379,7 +2381,7 @@ Compliance status for a specific steward.
 **Response fields:**
 
 - `status`: compliance status derived from drift signal — `"compliant"`, `"warning"`, or `"critical"`.
-- `connection_status`: liveness/connectivity state — `"online"`, `"offline"`, etc. Never used to compute `status`.
+- `connection_status`: liveness/connectivity state. The steward's fleet status, for example `"active"` or `"lost"`, decided by the same rule as in the steward list (see [`status` and `lost`](#steward-status)). Never used to compute `status`.
 - `alert_level`: mirrors severity of `status` — `"info"`, `"warning"`, or `"critical"`.
 - `last_checked`: ISO 8601 timestamp of the most recent DNA snapshot, or the last heartbeat if no snapshot exists.
 - `days_until_breach`: reserved for future patch-deadline integration; currently always `0`.
@@ -2404,7 +2406,7 @@ Full compliance report for a specific steward.
 **Response fields:**
 
 - `status`: compliance status derived from drift signal — same semantics as the `/compliance` endpoint.
-- `connection_status`: liveness/connectivity state — separate from `status`, never used to compute it.
+- `connection_status`: liveness/connectivity state, with the same values and rule as in the compliance status above (see [`status` and `lost`](#steward-status)). Separate from `status`, never used to compute it.
 - `missing_patches`, `days_until_breach`: reserved for future patch module integration; currently empty/zero.
 
 **Error responses:**

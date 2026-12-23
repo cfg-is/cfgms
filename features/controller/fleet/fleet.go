@@ -45,7 +45,7 @@ type Filter struct {
 	Architecture     string            // Match DNA["arch"] (exact)
 	Tags             []string          // All tags must be present (DNA["tags"] is comma-separated)
 	DNAAttributes    map[string]string // All key-value pairs must match exactly
-	Status           string            // "online", "offline", or "any"/empty (any status)
+	Status           string            // Match the fleet status (exact, e.g. "active" or "lost"); "any"/empty matches every status
 	Hostname         string            // Substring/prefix-glob match on DNA["hostname"]; query-param path only — do not set from a selector-string parser
 	Name             string            // Glob match on DNA["hostname"] via path.Match (use name: selector key)
 	DeviceID         string            // Match by exact device ID (id: selector)
