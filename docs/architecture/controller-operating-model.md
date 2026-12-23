@@ -1139,9 +1139,14 @@ verbs wins.
 inside the previous 5 minutes still carries a tamper code, restore returns
 `409 fault_still_reported` with the codes and audits `steward_tamper_restore_refused`.
 No request field overrides it; such a steward is repaired or banned. A latched
-steward whose local fault has cleared reports `tamper.locked`, which is not a tamper
-code, so it is restorable. A locked
-copy that names an old identity cannot be restored as a new one
+steward reports its fault code until the controller has acknowledged the lock with
+`TamperState{locked: true}`, also when the fault is already gone, so a fault that
+clears early still raises the alarm. Once the lock is acknowledged and the local
+fault has cleared it reports `tamper.locked`, which is not a tamper code, so it is
+restorable. A steward whose latch holds `tamper.trust_downgrade` is the exception: it
+reports a tamper code for as long as it is latched
+([steward operating model](steward-operating-model.md#tamper-alarm-and-the-latch)).
+A locked copy that names an old identity cannot be restored as a new one
 (`409 LINK_REQUIRED`): it is linked or banned. A restored steward that reports a tamper code again
 returns to `tampered` on its next heartbeat.
 
