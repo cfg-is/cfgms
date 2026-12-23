@@ -478,7 +478,7 @@ func TestBuildFleetFilter_AllParams(t *testing.T) {
 	assert.Equal(t, "windows", filter.OS)
 	assert.Equal(t, "server", filter.Platform)
 	assert.Equal(t, "amd64", filter.Architecture)
-	assert.Equal(t, "online", filter.Status)
+	assert.Equal(t, "active", filter.Status)
 	assert.Equal(t, "web", filter.Hostname)
 	// Issue #2919: buildFleetFilter uses TenantSubtree (subtree-aware) not TenantID (exact).
 	assert.Equal(t, "tenant-a", filter.TenantSubtree) // comes from context, not query param
@@ -504,11 +504,31 @@ func TestBuildFleetFilter_TenantID_FromContext_NotQueryParam(t *testing.T) {
 	assert.Empty(t, filter.TenantID)
 }
 
+// TestBuildFleetFilter_Status: every status the list can show is accepted as it is, and
+// online and offline select the active and the lost stewards.
+func TestBuildFleetFilter_Status(t *testing.T) {
+	want := map[string]string{"": "", "any": "any", "online": "active", "offline": "lost"}
+	for _, status := range []string{
+		"registered", "active", "lost", "deregistered", "archived", "dormant", "revoked", "tampered", "quarantined",
+	} {
+		want[status] = status
+	}
+	for param, status := range want {
+		req := httptest.NewRequest("GET", "/api/v1/stewards?status="+param, nil)
+		filter, err := buildFleetFilter(req, "")
+		require.NoError(t, err, param)
+		assert.Equal(t, status, filter.Status, param)
+	}
+}
+
 func TestBuildFleetFilter_InvalidStatus_ReturnsError(t *testing.T) {
-	req := httptest.NewRequest("GET", "/api/v1/stewards?status=invalid", nil)
-	_, err := buildFleetFilter(req, "")
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "invalid status")
+	for _, status := range []string{"invalid", "LOST", "lost,active"} {
+		req := httptest.NewRequest("GET", "/api/v1/stewards?status="+status, nil)
+		_, err := buildFleetFilter(req, "")
+		require.Error(t, err, status)
+		assert.Contains(t, err.Error(), "invalid status")
+		assert.Contains(t, err.Error(), "lost", "the message names the accepted values")
+	}
 }
 
 func TestBuildFleetFilter_FieldTooLong_ReturnsError(t *testing.T) {
@@ -778,28 +798,41 @@ func TestHandleListStewards_FilterByOS_ReturnsSubset(t *testing.T) {
 	}
 }
 
+// TestHandleListStewards_FilterByStatus_ReturnsOnlineOnly: online selects the steward that
+// is connected, not one that only registered.
 func TestHandleListStewards_FilterByStatus_ReturnsOnlineOnly(t *testing.T) {
 	server := setupTestServer(t)
 	apiKey := NewTestKey(t, server, []string{"steward:list"})
 
-	registerTestSteward(t, server.controllerService, map[string]string{
-		"hostname": "host-1", "os": "linux",
+	registered := registerTestSteward(t, server.controllerService, map[string]string{
+		"hostname": "host-registered", "os": "linux",
 	})
+	connected := registerTestSteward(t, server.controllerService, map[string]string{
+		"hostname": "host-connected", "os": "linux",
+	})
+	server.controllerService.EnsureSteward(connected, "", "active")
 
-	req := httptest.NewRequest("GET", "/api/v1/stewards?status=online", nil)
-	req.Header.Set("X-API-Key", apiKey)
-	rec := httptest.NewRecorder()
-	server.router.ServeHTTP(rec, req)
+	assert.Equal(t, map[string]string{connected: "active"}, listedStatuses(t, server, apiKey, "?status=online"))
+	assert.Equal(t, map[string]string{registered: "registered"}, listedStatuses(t, server, apiKey, "?status=registered"))
+	assert.Empty(t, listedStatuses(t, server, apiKey, "?status=offline"))
+}
 
-	// Registered stewards have status "registered", not "online", so filter returns none
-	require.Equal(t, http.StatusOK, rec.Code)
-	var resp struct {
-		Data []StewardInfo `json:"data"`
-	}
-	require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
-	// No stewards with status=online; empty result is correct behavior
-	assert.NotNil(t, resp.Data)
-	assert.Empty(t, resp.Data)
+// TestHandleListStewards_FilterByStatus_ReturnsWhatTheDefaultListLeavesOut: a requested
+// status returns the hidden and the deregistered stewards that have it, and a selector
+// ignores the status parameter.
+func TestHandleListStewards_FilterByStatus_ReturnsWhatTheDefaultListLeavesOut(t *testing.T) {
+	server := setupTestServer(t)
+	apiKey := NewTestKey(t, server, []string{"steward:list"})
+	svc := server.controllerService
+	require.NoError(t, svc.RegisterSteward("s-hidden", "test-tenant", "addr-1", "active"))
+	require.NoError(t, svc.SetStewardHidden("s-hidden", true))
+	require.NoError(t, svc.RegisterSteward("s-gone", "test-tenant", "addr-2", "active"))
+	require.NoError(t, svc.UpdateStewardStatus("s-gone", "deregistered"))
+
+	assert.Equal(t, map[string]string{"s-hidden": "active"}, listedStatuses(t, server, apiKey, "?status=active"))
+	assert.Equal(t, map[string]string{"s-gone": "deregistered"}, listedStatuses(t, server, apiKey, "?status=deregistered"))
+	assert.Equal(t, map[string]string{"s-hidden": "active", "s-gone": "deregistered"},
+		listedStatuses(t, server, apiKey, "?q=all&status=lost"))
 }
 
 func TestHandleListStewards_FilterByHostname_SubstringMatch(t *testing.T) {

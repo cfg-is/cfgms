@@ -414,6 +414,7 @@ func TestRelayWiring_ClusterGrantCreatedOnOneNodeIsServedOnTheNodeWithTheStream(
 	smB := clusterStorageManagerOrSkip(t)
 	nodeA := controllerrun.NewManager(controllerrun.NewSharedRunStore(smA.GetScriptRunStore(), nil, nil), nil)
 	nodeB := controllerrun.NewManager(controllerrun.NewSharedRunStore(smB.GetScriptRunStore(), nil, nil), nil)
+	t.Cleanup(func() { _, _ = nodeA.Close(), nodeB.Close() })
 
 	srv, _ := relayWiringStart(t, relayWiringConfig(t))
 	relayWiringTenant(t, srv)

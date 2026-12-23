@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/cfgis/cfgms/features/controller/health"
+	"github.com/cfgis/cfgms/features/controller/service"
 	controlplaneTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
@@ -155,7 +156,7 @@ func (o *convergenceObserver) openPushDelivery(ctx context.Context, store busine
 		}
 		return nil
 	}
-	if rec == nil || !isPushDelivery(rec) || isTerminalCommandStatus(rec.Status) {
+	if rec == nil || service.PushDeliveryID(rec) == "" || isTerminalCommandStatus(rec.Status) {
 		return nil
 	}
 	return rec
@@ -191,16 +192,6 @@ func (o *convergenceObserver) record(rec *business.CommandRecord, terminal busin
 		o.logger.Warn("Convergence observer could not record signal",
 			"error", logging.SanitizeLogValue(err.Error()))
 	}
-}
-
-// isPushDelivery reports whether rec is a config push delivery row: a
-// sync_config command whose payload names the push it belongs to.
-func isPushDelivery(rec *business.CommandRecord) bool {
-	if rec.Type != string(controlplaneTypes.CommandSyncConfig) {
-		return false
-	}
-	pushID, _ := rec.Payload["push_id"].(string)
-	return pushID != ""
 }
 
 func isTerminalCommandStatus(status business.CommandStatus) bool {

@@ -52,7 +52,7 @@ Each endpoint requires a specific permission scope. Scopes follow the format `re
 
 Every authenticated caller is either **root** (a `root_scope` account, or the bootstrap admin certificate) or **bound to one tenant**. A root caller's identity carries the deployment's root tenant; its reach comes from the root flag, never from an empty tenant. A credential that is neither root nor bound to a tenant is refused with `403 NO_TENANT_SCOPE` before any handler runs.
 
-A tenant-scoped caller reaches its own tenant's records. A root caller not subject to the boundary (for example an unbound bootstrap certificate) lists and reads every tenant. A root caller subject to the boundary lists and reads by ID across every tenant, except for the identity and credential records and the operational records below, which it reads for a client tenant only under a crossing. For a root caller subject to the tenant-crossing boundary (ADR-025), an action on a record owned by a tenant below root — whether the route names that tenant, names the record by ID (an account, a certificate or cert binding, a token, a registration or credential request, a rollout, a run, a rollback, an API key, a role), or selects stewards with a fleet selector (a batch job, an upgrade, an osquery query, a signed operator payload) — requires an active grant or break-glass crossing, and otherwise returns `401` with `WWW-Authenticate: CFGMS-StepUp realm="cfgms", required="tenant-crossing"` and a body naming the tenant's break-glass endpoint:
+A tenant-scoped caller reaches its own tenant's records. A root caller not subject to the boundary (for example an unbound bootstrap certificate) lists and reads every tenant. A root caller subject to the boundary lists and reads by ID across every tenant, except for the identity and credential records and the operational records below, which it reads for a client tenant only under a crossing. For a root caller subject to the tenant-crossing boundary (ADR-025), an action on a record owned by a tenant below root — whether the route names that tenant, names the record by ID (an account, a certificate or cert binding, a token, a registration or credential request, a rollout, a run, a rollback, an API key, a role), or selects stewards with a fleet selector (a config push, a batch job, an upgrade, an osquery query, a signed operator payload) — requires an active grant or break-glass crossing, and otherwise returns `401` with `WWW-Authenticate: CFGMS-StepUp realm="cfgms", required="tenant-crossing"` and a body naming the tenant's break-glass endpoint:
 
 ```json
 {
@@ -229,12 +229,14 @@ By default, **operator-hidden** and **quarantined** stewards are excluded from t
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | `q` | (none) | Selector string — see `features/controller/fleet/selector` |
+| `status` | (none) | Return only the stewards with this status. See below |
 | `limit` | 50 | Page size |
 | `offset` | 0 | Page offset |
 | `include_hidden` | `false` | Set `true` to include operator-hidden stewards |
 | `include_quarantined` | `false` | Set `true` to include quarantined stewards |
 | `include_deregistered` | `false` | Set `true` to include deregistered stewards |
 
+`status` compares with the `status` that the list shows, so a silent steward is returned for `lost` and not for `active` (see [`status` and `lost`](#steward-status)). It accepts `registered`, `active`, `lost`, `deregistered`, `archived`, `dormant`, `revoked`, `tampered` and `quarantined`. `online` is another name for `active` and `offline` another name for `lost`; a steward in any other status is in neither. `any` matches every status. Another value is refused with `400 INVALID_FILTER`. A hidden, quarantined or deregistered steward that has the requested status is returned without its `include_*` parameter. With `q`, `status` is ignored and not checked.
 
 Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior and authorization constraints above.
 
@@ -553,9 +555,20 @@ Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior 
 
 #### POST /api/v1/config/push
 
-Trigger an immediate fan-out of a configuration version to the stewards matched by `selector` within the configuration's tenant. Returns `202 Accepted` immediately; delivery is fire-and-forget in a background goroutine. The leader node returns `503 Service Unavailable` for follower nodes in an HA cluster.
+Trigger an immediate fan-out of a configuration version to the stewards matched by `selector` within the configuration's tenant. Returns `202 Accepted` once the controller has tried to notify the matched stewards; it means that the push was accepted, not that every steward received it. Any controller node accepts the request.
 
-A `selector` field is **required** — there is no implicit "all" default. Use the literal string `"all"` to target every steward in `tenant_id`'s fleet. The fan-out is always scoped to `cfg.tenant_id`: an admin pushing a tenant-A-labelled config with `"all"` reaches only tenant-A stewards, never other tenants'.
+A `selector` field is **required** — there is no implicit "all" default. Use the literal string `"all"` to target every steward in `tenant_id`'s fleet. The fan-out is always scoped to `tenant_id` and the tenants below it: an admin pushing a tenant-A-labelled config with `"all"` reaches only stewards in tenant A's subtree, never other tenants'.
+
+A root caller subject to the tenant-crossing boundary also needs an active crossing for the tenant of each matched steward, whatever `tenant_id` the configuration carries (see [Tenant Scope](#tenant-scope)). When one matched steward needs a crossing the caller does not have, the whole push is refused with the tenant-crossing challenge: nothing is recorded and nothing is sent to any steward.
+
+A delivery that was not made during the request can be made later: when the steward connects, or when a controller starts and resumes an interrupted push. For the push of a root caller subject to the boundary, a later delivery to a tenant below root needs a crossing that admits the caller and is active for the steward's tenant at that time. When a steward connects and its pending delivery may not be sent, `GET /api/v1/commands/{id}` shows `delivery_status` `rejected` with one of these values in `delivery_detail`, and the delivery is not sent at a later connect. Push the configuration again.
+
+| `delivery_detail` | Meaning |
+|---|---|
+| `push_crossing_not_active` | No crossing that admits the caller was active for the steward's tenant |
+| `push_origin_unknown_push_again` | The controller has no record of whether the caller was subject to the boundary. This does not depend on a crossing, and it can also end a delivery of a tenant-scoped caller's push |
+
+The later delivery of a push that is recorded as made by a tenant-scoped caller needs no crossing.
 
 **Authentication:** Required  
 **Required permission:** `config:push`
@@ -579,9 +592,10 @@ A `selector` field is **required** — there is no implicit "all" default. Use t
 |--------|-----------|
 | `400` | Missing or empty `selector`, invalid selector expression, missing required config fields |
 | `401` | No valid authentication |
-| `401` | Tenant-crossing challenge (see [Tenant Scope](#tenant-scope)): a root caller without a crossing for `tenant_id`, or for the tenant a selector's path is judged on (see [Tenant-path scoping](../administration/cli-selectors.md#tenant-path-scoping)). A caller admitted to `tenant_id` gets `403` for a path outside its subtree |
+| `401` | Tenant-crossing challenge (see [Tenant Scope](#tenant-scope)): a root caller without a crossing for `tenant_id`, for the tenant a selector's path is judged on (see [Tenant-path scoping](../administration/cli-selectors.md#tenant-path-scoping)), or for the tenant of a matched steward. A caller admitted to `tenant_id` gets `403` for a path outside its subtree |
 | `403` | Tenant-scoped caller submitted a `tenant_id` different from their own, or the selector's tenant path does not name `tenant_id` or a tenant below it (whatever crossing a root caller holds on the tenant it names) |
-| `503` | Node is not the HA leader, or the tenant hierarchy could not be read for the selector's tenant path |
+| `404` | `STEWARD_NOT_FOUND`: the controller could not confirm that the tenant of a matched steward is one the caller may reach |
+| `503` | The tenant hierarchy could not be read for the selector's tenant path |
 
 **Response (202 Accepted):**
 
@@ -2343,8 +2357,8 @@ Compliance status is derived from real drift/convergence signal (DNA delta
 detection), not from agent liveness. A rendered "94% compliant" means "94% of
 fleet DNA matches desired state," not "94% of agents are currently connected."
 Liveness/connectivity is exposed as a separate `connection_status` field on
-per-steward responses so operators can distinguish "drifted but online" from
-"offline."
+per-steward responses so operators can distinguish "drifted but connected"
+from "lost."
 
 Compliance buckets map from `DeviceStats.RiskLevel` (computed by the reports
 engine): `low` → compliant, `medium` → warning, `high`/`critical` → critical.
@@ -2367,7 +2381,7 @@ Compliance status for a specific steward.
 **Response fields:**
 
 - `status`: compliance status derived from drift signal — `"compliant"`, `"warning"`, or `"critical"`.
-- `connection_status`: liveness/connectivity state — `"online"`, `"offline"`, etc. Never used to compute `status`.
+- `connection_status`: liveness/connectivity state. The steward's fleet status, for example `"active"` or `"lost"`, decided by the same rule as in the steward list (see [`status` and `lost`](#steward-status)). Never used to compute `status`.
 - `alert_level`: mirrors severity of `status` — `"info"`, `"warning"`, or `"critical"`.
 - `last_checked`: ISO 8601 timestamp of the most recent DNA snapshot, or the last heartbeat if no snapshot exists.
 - `days_until_breach`: reserved for future patch-deadline integration; currently always `0`.
@@ -2392,7 +2406,7 @@ Full compliance report for a specific steward.
 **Response fields:**
 
 - `status`: compliance status derived from drift signal — same semantics as the `/compliance` endpoint.
-- `connection_status`: liveness/connectivity state — separate from `status`, never used to compute it.
+- `connection_status`: liveness/connectivity state, with the same values and rule as in the compliance status above (see [`status` and `lost`](#steward-status)). Separate from `status`, never used to compute it.
 - `missing_patches`, `days_until_breach`: reserved for future patch module integration; currently empty/zero.
 
 **Error responses:**
@@ -2891,7 +2905,7 @@ List the role configs of the target tenant (`tenant` query parameter).
 
 **Response:** `data` is the array of valid role configs. A role config that cannot be read or parsed is not omitted: it is reported in a top-level `errors` array, a sibling of `data`, with one `{name, reason}` item per broken role. `reason` is a fixed string (`malformed role config`), never the raw parse error. `errors` is absent when every role is readable.
 
-A role config that is applied to no steward because its selector names a tenant other than the role's own stays in `data` and carries `not_applied`, a string with a fixed reason. The field is computed on read, reports this case only, and is absent from every other role. `GET /api/v1/roles/{name}` returns the same field. To repair such a role, create it again under the same name with a selector without a tenant path.
+A role config that is applied to no steward because its selector names a tenant other than the role's own stays in `data` and carries `not_applied`, a string with a fixed reason. The field is computed on read, reports this case only, and is absent from every other role. `GET /api/v1/roles/{name}` returns the same field. To repair such a role, create it again under the same name with a selector without a tenant path. When git sync wrote the role, correct its file at the git origin instead.
 
 ```json
 {
