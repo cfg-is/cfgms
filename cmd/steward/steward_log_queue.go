@@ -11,7 +11,8 @@ import (
 )
 
 const (
-	// logQueueEntries and logQueueBytes bound what waits for a slow disk.
+	// logQueueEntries and logQueueBytes bound what log calls leave waiting for a slow
+	// disk. What newLogQueue was given comes on top.
 	logQueueEntries = 1024
 	logQueueBytes   = 4 << 20
 
@@ -33,6 +34,8 @@ type logWriter interface {
 type logQueue struct {
 	w        logWriter
 	patience time.Duration
+
+	maxItems, maxBytes int // log calls find no room beyond this
 
 	mu      sync.Mutex
 	items   []queuedLog
@@ -65,6 +68,7 @@ func newLogQueue(w logWriter, first []logoutbox.Item) *logQueue {
 		}
 		q.push(*item.Entry)
 	}
+	q.maxItems, q.maxBytes = logQueueEntries+len(q.items), logQueueBytes+q.bytes
 	if len(q.items) > 0 {
 		q.start()
 	}
@@ -75,7 +79,7 @@ func newLogQueue(w logWriter, first []logoutbox.Item) *logQueue {
 // stored later or counted as lost.
 func (q *logQueue) put(e logoutbox.Entry) {
 	q.mu.Lock()
-	if q.closed || len(q.items) >= logQueueEntries || q.bytes >= logQueueBytes {
+	if q.closed || len(q.items) >= q.maxItems || q.bytes >= q.maxBytes {
 		q.lose(1)
 		q.start()
 		q.mu.Unlock()
