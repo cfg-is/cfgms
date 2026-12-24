@@ -30,6 +30,7 @@ type FileProvider struct {
 	stopRotation chan struct{}
 	bgWg         sync.WaitGroup // tracks backgroundMaintenance goroutine and compressOldFiles goroutines
 	compressMu   sync.Mutex     // serializes compressOldFiles passes; see rotation.go
+	rotationErr  error          // entries of a rotated file that may not be on disk; the next Flush reports it
 }
 
 // FileConfig holds configuration for the file-based logging provider
@@ -350,7 +351,32 @@ func (p *FileProvider) QueryTimeRange(ctx context.Context, query interfaces.Time
 		return nil, fmt.Errorf("failed to find relevant log files: %w", err)
 	}
 
+	results := p.readLogFiles(files, query)
+
+	// Sort results by timestamp if needed
+	if query.OrderBy == "" || query.OrderBy == "timestamp" {
+		sort.Slice(results, func(i, j int) bool {
+			if query.SortDesc {
+				return results[i].Timestamp.After(results[j].Timestamp)
+			}
+			return results[i].Timestamp.Before(results[j].Timestamp)
+		})
+	}
+
+	if wantsNewest(query) && len(results) > query.Limit {
+		results = results[:query.Limit]
+	}
+
+	return results, nil
+}
+
+// readLogFiles collects the matching entries of files, bounded by query.Limit.
+func (p *FileProvider) readLogFiles(files []string, query interfaces.TimeRangeQuery) []interfaces.LogEntry {
 	var results []interfaces.LogEntry
+
+	// For the newest Limit entries every relevant file has to be read: the files
+	// are not in entry order, and each one holds its oldest entries first.
+	newest := wantsNewest(query)
 
 	// Parse each relevant file
 	for _, filename := range files {
@@ -364,23 +390,29 @@ func (p *FileProvider) QueryTimeRange(ctx context.Context, query interfaces.Time
 		results = append(results, entries...)
 
 		// Check limit
-		if query.Limit > 0 && len(results) >= query.Limit {
-			results = results[:query.Limit]
-			break
+		if newest {
+			results = trimToNewest(results, query.Limit)
+		} else if query.Limit > 0 && len(results) >= query.Limit {
+			return results[:query.Limit]
 		}
 	}
 
-	// Sort results by timestamp if needed
-	if query.OrderBy == "" || query.OrderBy == "timestamp" {
-		sort.Slice(results, func(i, j int) bool {
-			if query.SortDesc {
-				return results[i].Timestamp.After(results[j].Timestamp)
-			}
-			return results[i].Timestamp.Before(results[j].Timestamp)
-		})
-	}
+	return results
+}
 
-	return results, nil
+// wantsNewest reports whether query asks for the newest Limit entries.
+func wantsNewest(query interfaces.TimeRangeQuery) bool {
+	return query.SortDesc && query.Limit > 0 && (query.OrderBy == "" || query.OrderBy == "timestamp")
+}
+
+// trimToNewest bounds what a newest-first query holds: once entries reaches
+// twice the limit it is cut to the newest limit of them.
+func trimToNewest(entries []interfaces.LogEntry, limit int) []interfaces.LogEntry {
+	if len(entries)/2 < limit {
+		return entries
+	}
+	sort.SliceStable(entries, func(i, j int) bool { return entries[i].Timestamp.After(entries[j].Timestamp) })
+	return entries[:limit]
 }
 
 // QueryCount returns count of log entries matching criteria
@@ -483,7 +515,8 @@ func (p *FileProvider) GetStats(ctx context.Context) (interfaces.ProviderStats, 
 	return stats, nil
 }
 
-// Flush forces buffered writes to disk.
+// Flush forces buffered writes to disk. It also fails, once, when a rotation
+// since the previous Flush could not put the old file on disk.
 //
 // The initialized check is under p.mutex for the same reason as in WriteEntry:
 // read outside the lock it races Close()'s write of the same field.
@@ -491,6 +524,17 @@ func (p *FileProvider) Flush(ctx context.Context) error {
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
 
+	if err := p.flushLocked(); err != nil {
+		return err
+	}
+
+	err := p.rotationErr
+	p.rotationErr = nil
+	return err
+}
+
+// flushLocked flushes and syncs the current file. The caller holds p.mutex.
+func (p *FileProvider) flushLocked() error {
 	if !p.initialized {
 		return fmt.Errorf("provider not initialized")
 	}

@@ -6,7 +6,6 @@ package file
 import (
 	"bufio"
 	"compress/gzip"
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -50,16 +49,16 @@ func (p *FileProvider) rotateLogFile() error {
 		return fmt.Errorf("cannot rotate log file: provider is closed")
 	}
 
-	// Flush and close current file
-	if p.writer != nil {
-		_ = p.writer.Flush() // Ignore flush error during rotation
-		p.writer = nil
-	}
-
+	// Flush, sync and close the current file. A failure does not stop the
+	// rotation; the next Flush reports it, so no caller takes it as durable.
 	if p.currentFile != nil {
+		if err := p.flushLocked(); err != nil {
+			p.rotationErr = fmt.Errorf("rotated log file may be incomplete: %w", err)
+		}
 		_ = p.currentFile.Close() // Ignore close error during rotation
 		p.currentFile = nil
 	}
+	p.writer = nil
 
 	// Create new log file with timestamp
 	timestamp := time.Now().Format("2006-01-02-15-04-05")
@@ -278,6 +277,29 @@ func (p *FileProvider) findRelevantLogFiles(startTime, endTime time.Time) ([]str
 	return relevantFiles, nil
 }
 
+// openLogFile opens a log file, compressed or not, for reading. The caller has
+// validated filename.
+// #nosec G304 - Filename parameter is from controlled directory scan
+func openLogFile(filename string) (io.Reader, func(), error) {
+	file, err := os.Open(filename)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to open file: %w", err)
+	}
+	if !strings.HasSuffix(filename, ".gz") {
+		return file, func() { _ = file.Close() }, nil
+	}
+
+	gzReader, err := gzip.NewReader(file)
+	if err != nil {
+		_ = file.Close()
+		return nil, nil, fmt.Errorf("failed to create gzip reader: %w", err)
+	}
+	return gzReader, func() {
+		_ = gzReader.Close()
+		_ = file.Close()
+	}, nil
+}
+
 // parseLogFile parses a log file and returns entries matching the query
 // #nosec G304 - Filename parameter is from controlled directory scan
 func (p *FileProvider) parseLogFile(filename string, query interfaces.TimeRangeQuery) ([]interfaces.LogEntry, error) {
@@ -286,32 +308,13 @@ func (p *FileProvider) parseLogFile(filename string, query interfaces.TimeRangeQ
 		return nil, fmt.Errorf("invalid file path for parsing: %w", err)
 	}
 
-	var reader io.Reader
-
-	// Open file (handle compressed files)
-	if strings.HasSuffix(filename, ".gz") {
-		file, err := os.Open(filename)
-		if err != nil {
-			return nil, fmt.Errorf("failed to open compressed file: %w", err)
-		}
-		defer func() { _ = file.Close() }()
-
-		gzReader, err := gzip.NewReader(file)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create gzip reader: %w", err)
-		}
-		defer func() { _ = gzReader.Close() }()
-
-		reader = gzReader
-	} else {
-		file, err := os.Open(filename)
-		if err != nil {
-			return nil, fmt.Errorf("failed to open file: %w", err)
-		}
-		defer func() { _ = file.Close() }()
-
-		reader = file
+	reader, closeReader, err := openLogFile(filename)
+	if err != nil {
+		return nil, err
 	}
+	defer closeReader()
+
+	newest := wantsNewest(query)
 
 	var entries []interfaces.LogEntry
 	scanner := bufio.NewScanner(reader)
@@ -346,7 +349,9 @@ func (p *FileProvider) parseLogFile(filename string, query interfaces.TimeRangeQ
 		entries = append(entries, entry)
 
 		// Check limit
-		if query.Limit > 0 && len(entries) >= query.Limit {
+		if newest {
+			entries = trimToNewest(entries, query.Limit)
+		} else if query.Limit > 0 && len(entries) >= query.Limit {
 			break
 		}
 	}
@@ -473,8 +478,11 @@ func (p *FileProvider) backgroundMaintenance(flushInterval time.Duration) {
 				return
 			}
 
-			// Periodic flush
-			if err := p.Flush(context.TODO()); err != nil {
+			// Periodic flush. A rotation failure stays for the next Flush call.
+			p.mutex.Lock()
+			err := p.flushLocked()
+			p.mutex.Unlock()
+			if err != nil {
 				fmt.Printf("Warning: periodic flush failed: %v\n", err)
 			}
 
