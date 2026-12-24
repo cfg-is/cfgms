@@ -374,8 +374,7 @@ func TestBuildRegistrationRequest_CloneReasonOnlyWhenSet(t *testing.T) {
 // token (not the old certificate) authenticates the registration that follows.
 func TestIdentityLifecycle_DeviceKeyUnusable_StartsBrokenTrust(t *testing.T) {
 	clearBrokenTrustReasonOnCleanup(t)
-	h := newLifecycleHarness(t, 4*time.Second, time.Hour)
-	time.Sleep(2500 * time.Millisecond)
+	h, due := newDueLifecycle(t, lifecycleInWindow)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -384,7 +383,8 @@ func TestIdentityLifecycle_DeviceKeyUnusable_StartsBrokenTrust(t *testing.T) {
 	certStoreDirResolver = func() string { return h.dir }
 	t.Cleanup(func() { certStoreDirResolver = prev })
 	lc := newConnectedIdentityLifecycle(h.tc, nil, h.controller.server.URL, trustSourceCompileBaked, "", logging.NewLogger("error"), nil, 0, 0, restart)
-	lc.mu = h.lifecycle(t).mu
+	lc.mu = due.mu
+	lc.now = due.now
 
 	require.False(t, lc.checkOnce(ctx), "no device key store: renewal cannot proceed")
 
@@ -413,17 +413,17 @@ func TestIdentityLifecycle_DeviceKeyUnusable_NoToken_NoFallback(t *testing.T) {
 	assert.Nil(t, m)
 }
 
-// An expired certificate with a working device key renews; it is not broken trust.
+// A certificate that has expired by the watcher's clock renews with a working
+// device key; it is not broken trust.
 func TestIdentityLifecycle_ExpiredCertificateWithWorkingKey_NoFallback(t *testing.T) {
-	h := newLifecycleHarness(t, 2*time.Second, time.Hour)
-	time.Sleep(2500 * time.Millisecond)
+	h, lc := newDueLifecycle(t, lifecycleExpired)
 	_, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	restart := &brokenTrustRestart{dir: h.dir, token: brokenTrustToken, trustSrc: trustSourceCompileBaked, ks: h.ks, cancel: cancel, logger: logging.NewLogger("error")}
-	lc := h.lifecycle(t)
 	lc.onDeviceKeyUnusable = restart.onDeviceKeyUnusable
 
 	assert.True(t, lc.checkOnce(context.Background()), "the expired certificate renews by proof")
+	assert.Equal(t, 1, h.controller.completes, "exactly one renewal took place")
 	assert.False(t, restart.Requested())
 	m, err := loadCloneMarker(h.dir)
 	require.NoError(t, err)
