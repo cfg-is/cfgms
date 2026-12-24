@@ -19,7 +19,8 @@ Git is not a storage backend. File-based storage is served by a flat-file provid
 | Config storage | Flat file | PostgreSQL |
 | Config *git sync* (optional, per-scope) | External git origin → flat file | External git origin → PostgreSQL |
 | Secrets | SOPS files | SOPS or OpenBao; select an implemented provider |
-| Timeseries | File logging provider | Timescale logging provider |
+| Timeseries: logs of the stewards (`LogStore`) | SQLite, in a file of its own | PostgreSQL |
+| Timeseries: the controller's own logs | File logging provider | Timescale logging provider |
 | Blobs | Local filesystem | S3-compatible object storage |
 
 **Deployment columns are examples, not licensing tiers.** Backend choice and
