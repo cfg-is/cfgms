@@ -322,7 +322,7 @@ func TestIdentityLifecycle_ReadmissionFetchesConfiguration(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	_, _, err := h.tc.GetConfiguration(ctx, nil)
+	_, err := h.tc.GetConfiguration(ctx, "")
 	require.Error(t, err)
 	assert.Equal(t, codes.PermissionDenied, status.Code(err), "a fetch on the revoked certificate is refused: %v", err)
 	require.Contains(t, h.endpoint.refusedSerials(), original)
