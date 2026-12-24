@@ -2653,6 +2653,8 @@ func (w *apiWiring) wireDNAGraphRunAndRollback() error {
 			// Per-run relay grants: the dispatcher creates one at dispatch time and
 			// ends it at completion; the relay handler below looks it up.
 			s.jobDispatcher.SetGrantManager(runManager)
+			// A cancelled run or an expired job frees the device for its next command.
+			runManager.SetDeviceLockReleaser(s.jobDispatcher)
 		}
 		s.relayHandler = s.newRelayHandler(runManager)
 		logger.Info("Run manager wired to HTTP API server and job dispatcher")
