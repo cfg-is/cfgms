@@ -2179,7 +2179,17 @@ script text is never changed); no API key reaches the device. The steward sends 
   cannot be read, or an unwired check, is `503` and the grant is kept. The `relay_response`
   carrying either answer is not operator-origin, so the lockdown gate does not send it to
   a locked steward. The dispatcher gives a command to a locked steward no API scope
-  (`withholdAPIScope`), so it creates no grant for it.
+  (`withholdAPIScope`), so it creates no grant for it. When the script's version declares
+  API actions, the dispatcher records that command's ID on the run job before the send
+  (`run.Manager.RecordJobAPIAccess`; a failed record, or a job that is not pending, means
+  the command is not sent, and a command that is then not sent has its record undone).
+  The job keeps the IDs of its last two such sends; a send with access records nothing.
+  Before the device's result is recorded, the dispatcher matches the command that
+  reported it against them (`run.Manager.SettleJobAPIAccess`): only a `script_completed`
+  result from a recorded command says `ran without cfg API access (steward locked)`
+  (`run.JobNote`); a `command_failed` result, where the steward could not run the
+  command, never does. The script's author must handle a failed API call: on a locked
+  steward every such call fails.
 - **How long a grant lives.** The dispatcher creates the grant when it sends the
   run's `execute_script`, with one lifetime: the script's declared timeout, else the
   steward's default script timeout, never above 60 minutes
