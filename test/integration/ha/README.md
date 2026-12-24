@@ -32,8 +32,9 @@ containers, networks and volumes of the run. The header of the script lists the 
 engine settings.
 
 The `go test` limit is 60 minutes for the whole suite: each test starts its own
-three-node cluster. The longest measured run took 28 minutes (rootless podman on
-a busy host, 2026-12-23); a run with Docker on the same host took 22 minutes.
+three-node cluster. The recorded runs, in which every test passed, took 23
+minutes with rootless podman and 19 minutes with Docker (busy host, 2026-12-23).
+An earlier podman run on the same host took 28 minutes.
 No other target starts these clusters: `make test-e2e-ci`,
 `make test-integration-unified` and the default suites of
 `make test-validator-docker` leave the package out, and targets that run it with
