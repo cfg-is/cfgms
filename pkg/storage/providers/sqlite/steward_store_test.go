@@ -760,3 +760,122 @@ func TestSQLiteStewardStore_LegacySigningPayloadVersionColumn(t *testing.T) {
 	require.Len(t, list, 1)
 	assert.Equal(t, "s-legacy", list[0].ID)
 }
+
+func TestSQLiteStewardStore_TenantMoves_SurviveReopen(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "stewards.db")
+	ctx := context.Background()
+	db, err := openAndInit(dbPath)
+	require.NoError(t, err)
+	store := &SQLiteStewardStore{db: db}
+	rec := testStewardRec("s-moves")
+	rec.TenantID = "tenant-a"
+	require.NoError(t, store.RegisterSteward(ctx, rec))
+	require.NoError(t, store.UpdateStewardTenant(ctx, "s-moves", "tenant-a", "tenant-b"))
+	require.NoError(t, store.Close())
+
+	db, err = openAndInit(dbPath)
+	require.NoError(t, err)
+	store = &SQLiteStewardStore{db: db}
+	defer func() { _ = store.Close() }()
+	require.NoError(t, store.UpdateHeartbeat(ctx, "s-moves", "2.0.0"))
+	got, err := store.GetSteward(ctx, "s-moves")
+	require.NoError(t, err)
+	require.Len(t, got.TenantMoves, 1)
+	assert.Equal(t, "tenant-a", got.TenantAt(got.TenantMoves[0].At.Add(-time.Hour)))
+	assert.Equal(t, "tenant-b", got.TenantAt(time.Now()))
+}
+
+// Two store handles on one file stand for two processes: SQLite's own write lock,
+// not the single pool connection, must keep the history whole.
+func TestSQLiteStewardStore_TenantMoves_TwoHandlesLoseNothing(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "stewards.db")
+	ctx := context.Background()
+	stores := make([]*SQLiteStewardStore, 2)
+	for i := range stores {
+		db, err := openAndInit(dbPath)
+		require.NoError(t, err)
+		stores[i] = &SQLiteStewardStore{db: db}
+		t.Cleanup(func() { _ = db.Close() })
+	}
+	rec := testStewardRec("s-race")
+	rec.TenantID = "t0"
+	require.NoError(t, stores[0].RegisterSteward(ctx, rec))
+
+	const rounds = 10
+	for round := 0; round < rounds; round++ {
+		from, to := fmt.Sprintf("t%d", round), fmt.Sprintf("t%d", round+1)
+		errs := make([]error, len(stores))
+		var wg sync.WaitGroup
+		for i := range stores {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				errs[i] = stores[i].UpdateStewardTenant(ctx, "s-race", from, to)
+			}()
+		}
+		wg.Wait()
+		wins := 0
+		for _, err := range errs {
+			if err == nil {
+				wins++
+				continue
+			}
+			require.ErrorIs(t, err, business.ErrStewardNotFound)
+		}
+		require.Equal(t, 1, wins)
+	}
+	got, err := stores[1].GetSteward(ctx, "s-race")
+	require.NoError(t, err)
+	require.Len(t, got.TenantMoves, rounds)
+	for i, m := range got.TenantMoves {
+		assert.Equal(t, fmt.Sprintf("t%d", i), m.FromTenantID)
+	}
+}
+
+// TestSQLiteStewardStore_TenantMoves_LegacyRowReadsEmpty covers a stewards table
+// created before the tenant_moves column existed.
+func TestSQLiteStewardStore_TenantMoves_LegacyRowReadsEmpty(t *testing.T) {
+	store := newTestStewardStore(t)
+	ctx := context.Background()
+	rec := testStewardRec("s-legacy")
+	rec.TenantID = "tenant-a"
+	require.NoError(t, store.RegisterSteward(ctx, rec))
+
+	// test-only schema surgery: recreate the shape without the column.
+	_, err := store.db.ExecContext(ctx, `ALTER TABLE stewards DROP COLUMN tenant_moves`)
+	require.NoError(t, err)
+	require.NoError(t, backfillStewardColumns(ctx, store.db))
+
+	got, err := store.GetSteward(ctx, "s-legacy")
+	require.NoError(t, err)
+	assert.Empty(t, got.TenantMoves)
+	require.NoError(t, store.UpdateStewardTenant(ctx, "s-legacy", "tenant-a", "tenant-b"))
+	got, err = store.GetSteward(ctx, "s-legacy")
+	require.NoError(t, err)
+	assert.Len(t, got.TenantMoves, 1)
+}
+
+func TestSQLiteStewardStore_TenantMoves_UnreadableIsAnError(t *testing.T) {
+	store := newTestStewardStore(t)
+	ctx := context.Background()
+	rec := testStewardRec("s-bad")
+	rec.TenantID = "tenant-b"
+	require.NoError(t, store.RegisterSteward(ctx, rec))
+	_, err := store.db.ExecContext(ctx, `UPDATE stewards SET tenant_moves = '{not json' WHERE id = 's-bad'`)
+	require.NoError(t, err)
+
+	_, err = store.GetSteward(ctx, "s-bad")
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, business.ErrStewardNotFound)
+	_, err = store.ListStewards(ctx)
+	assert.Error(t, err)
+
+	err = store.UpdateStewardTenant(ctx, "s-bad", "tenant-b", "tenant-c")
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, business.ErrStewardNotFound)
+	var tenant, moves string
+	require.NoError(t, store.db.QueryRowContext(ctx,
+		`SELECT tenant_id, tenant_moves FROM stewards WHERE id = 's-bad'`).Scan(&tenant, &moves))
+	assert.Equal(t, "tenant-b", tenant)
+	assert.Equal(t, "{not json", moves)
+}

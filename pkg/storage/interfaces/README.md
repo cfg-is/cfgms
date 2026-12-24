@@ -38,7 +38,7 @@ pkg/storage/interfaces/
 | `rbac_store.go` | `RBACStore` | RBAC policy and role data |
 | `registration_store.go` | `RegistrationTokenStore`, `RegistrationTokenData` | Steward registration tokens |
 | `session_store.go` | `SessionStore`, `Session`, `SessionType`, `SessionStatus`, `ClientInfo`, `SessionFilter`, `RuntimeStoreStats`, plus typed session-data payloads (terminal, JIT, API, websocket) | Durable session state |
-| `steward_store.go` | `StewardStore`, `StewardRecord`, `StewardStatus`, `StewardCapabilityRecord` | Durable fleet registry, including the per-connection capability record (`ResetCapabilities`, compare-and-set `DeclareCapabilities`) |
+| `steward_store.go` | `StewardStore`, `StewardRecord`, `StewardStatus`, `StewardCapabilityRecord`, `StewardTenantMove` | Durable fleet registry, including the per-connection capability record (`ResetCapabilities`, compare-and-set `DeclareCapabilities`) and the tenant move history (`TenantMoves`, read with `TenantAt`) |
 | `command_store.go` | `CommandStore`, `CommandRecord`, `CommandStatus`, `CommandTransition` | Durable command dispatch state |
 | `dna_history_store.go` | `DNAHistoryStore` | DNA history access interface used by drift detection |
 | `batch_job_store.go` | `BatchJobStore`, `ErrBatchJobNotFound`, `ErrBatchJobStatusConflict`, `ErrInvalidBatchJobTransition`, `BatchJob`, `BatchJobConfig`, `BatchStep`, `BatchJobTransition`, `BatchJobControlAction`, `BatchJobStatus*`, `BatchJobPauseReason*`, `BatchJobAction*`, `BatchStepStatus*` | Fleet rolling-batch update job persistence (types and store contract defined here). A job's status changes only through `TransitionBatchJobStatus`, a compare-and-set on status and pause reason whose `BatchJobTransition.Validate` holds the job state machine; `StartBatchStep` starts a wave only while the job is running and no operator control action was recorded since the run began |
@@ -333,7 +333,7 @@ The established pattern, and where each variant lives:
     (Issue #3895).
   - `business.StewardStore.UpdateStewardTenant(ctx, stewardID,
     expectedTenantID, newTenantID)` (Issue #3895) applies the same guard to
-    steward tenant moves.
+    steward tenant moves and records the move in the same atomic step.
   - `business.StewardStore.DeclareCapabilities(ctx, stewardID, connectionID,
     record)` applies only while the stored capability record's
     `ConnectionID` equals `connectionID` and returns `applied=false`

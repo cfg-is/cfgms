@@ -693,6 +693,153 @@ func TestStewardStoreContract_RebindStewardIdentityIf(t *testing.T) {
 	})
 }
 
+// moveAfter moves the steward once the clock has passed the last recorded move,
+// so that two moves never carry the same time.
+func moveAfter(t *testing.T, store business.StewardStore, id, from, to string) {
+	t.Helper()
+	ctx := context.Background()
+	rec, err := store.GetSteward(ctx, id)
+	require.NoError(t, err)
+	if n := len(rec.TenantMoves); n > 0 {
+		for !time.Now().After(rec.TenantMoves[n-1].At) {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	require.NoError(t, store.UpdateStewardTenant(ctx, id, from, to))
+}
+
+// assertStewardTenantMoves is the tenant history contract: every applied move is
+// recorded with its time, a refused or empty move is not, every read path returns
+// the history, and no other write changes it.
+func assertStewardTenantMoves(t *testing.T, store business.StewardStore) {
+	t.Helper()
+	ctx := context.Background()
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	id, dev := "steward-mv-"+suffix, "dev-mv-"+suffix
+	a, b, c := "tenant-a-"+suffix, "tenant-b-"+suffix, "tenant-c-"+suffix
+
+	require.NoError(t, store.RegisterSteward(ctx, contractStewardRec(id, a, dev)))
+	got, err := store.GetSteward(ctx, id)
+	require.NoError(t, err)
+	assert.Empty(t, got.TenantMoves)
+
+	start := time.Now()
+	moveAfter(t, store, id, a, b)
+	moveAfter(t, store, id, b, c)
+
+	// A lost compare-and-swap, a move to the same tenant and an unknown steward.
+	assert.ErrorIs(t, store.UpdateStewardTenant(ctx, id, a, b), business.ErrStewardNotFound)
+	require.NoError(t, store.UpdateStewardTenant(ctx, id, c, c))
+	assert.ErrorIs(t, store.UpdateStewardTenant(ctx, "ghost-"+suffix, a, b), business.ErrStewardNotFound)
+
+	got, err = store.GetSteward(ctx, id)
+	require.NoError(t, err)
+	want := got.TenantMoves
+	require.Len(t, want, 2)
+	assert.Equal(t, a, want[0].FromTenantID)
+	assert.Equal(t, b, want[1].FromTenantID)
+	assert.False(t, want[0].At.Before(start.Add(-time.Second)))
+	assert.False(t, want[1].At.After(time.Now()))
+	assert.Equal(t, c, got.TenantID)
+	assert.Equal(t, a, got.TenantAt(want[0].At.Add(-time.Nanosecond)))
+	assert.Equal(t, b, got.TenantAt(want[0].At))
+	assert.Equal(t, c, got.TenantAt(want[1].At))
+
+	// Every other writer of the record keeps the history.
+	require.NoError(t, store.UpdateHeartbeat(ctx, id, "2.0.0"))
+	require.NoError(t, store.UpdateStewardStatus(ctx, id, business.StewardStatusActive))
+	_, err = store.TransitionStewardStatus(ctx, id, business.StewardStatusLost, business.StewardStatusActive)
+	require.NoError(t, err)
+	require.NoError(t, store.SetStewardHidden(ctx, id, true))
+	require.NoError(t, store.SetHealthReasons(ctx, id, []business.HealthReasonRecord{{Component: "disk", Code: "disk.low"}}))
+	require.NoError(t, store.SetLauncherIdentity(ctx, id, launcherReport("v1", "", "", "")))
+	require.NoError(t, store.ResetCapabilities(ctx, id, "conn"))
+	_, err = store.DeclareCapabilities(ctx, id, "conn", business.StewardCapabilityRecord{})
+	require.NoError(t, err)
+	require.NoError(t, store.SetStewardProvenance(ctx, id, `{"machine_id":"m"}`))
+	require.NoError(t, store.RebindStewardIdentity(ctx, id, dev, []byte("k1"), "file", ""))
+	require.NoError(t, store.RebindStewardIdentityIf(ctx, id, []byte("k1"), dev, []byte("k2"), "file", ""))
+	assert.ErrorIs(t, store.RegisterSteward(ctx, contractStewardRec(id, a, dev)), business.ErrStewardAlreadyExists)
+
+	check := func(path string, recs ...*business.StewardRecord) {
+		t.Helper()
+		for _, r := range recs {
+			if r.ID == id {
+				assert.Equal(t, c, r.TenantID, path)
+				assert.Equal(t, want, r.TenantMoves, path)
+				return
+			}
+		}
+		assert.Fail(t, "steward not returned", path)
+	}
+	got, err = store.GetSteward(ctx, id)
+	require.NoError(t, err)
+	check("GetSteward", got)
+	got, err = store.GetStewardByDeviceID(ctx, dev)
+	require.NoError(t, err)
+	check("GetStewardByDeviceID", got)
+	got, err = store.GetStewardByDeviceIDForTenant(ctx, dev, c)
+	require.NoError(t, err)
+	check("GetStewardByDeviceIDForTenant", got)
+	list, err := store.ListStewards(ctx)
+	require.NoError(t, err)
+	check("ListStewards", list...)
+	list, err = store.ListStewardsByStatus(ctx, business.StewardStatusLost)
+	require.NoError(t, err)
+	check("ListStewardsByStatus", list...)
+	list, err = store.GetStewardsSeen(ctx, start.Add(-time.Hour))
+	require.NoError(t, err)
+	check("GetStewardsSeen", list...)
+
+	// A storage migration copies a record with RegisterSteward.
+	carried := contractStewardRec("steward-mv-copy-"+suffix, c, "dev-mv-copy-"+suffix)
+	carried.TenantMoves = want
+	require.NoError(t, store.RegisterSteward(ctx, carried))
+	got, err = store.GetSteward(ctx, carried.ID)
+	require.NoError(t, err)
+	assert.Equal(t, want, got.TenantMoves)
+
+	// Concurrent moves from one tenant: one wins and only that one is recorded.
+	const racers = 8
+	errs := make([]error, racers)
+	var wg sync.WaitGroup
+	for i := 0; i < racers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			errs[i] = store.UpdateStewardTenant(ctx, id, c, fmt.Sprintf("tenant-race-%d-%s", i, suffix))
+		}(i)
+	}
+	wg.Wait()
+	winner := ""
+	for i, e := range errs {
+		if e == nil {
+			assert.Empty(t, winner, "exactly one concurrent move may win")
+			winner = fmt.Sprintf("tenant-race-%d-%s", i, suffix)
+			continue
+		}
+		assert.ErrorIs(t, e, business.ErrStewardNotFound)
+	}
+	got, err = store.GetSteward(ctx, id)
+	require.NoError(t, err)
+	assert.Equal(t, winner, got.TenantID)
+	require.Len(t, got.TenantMoves, 3)
+	assert.Equal(t, want, got.TenantMoves[:2])
+	assert.Equal(t, c, got.TenantMoves[2].FromTenantID)
+}
+
+func TestStewardStoreContract_TenantMoves(t *testing.T) {
+	t.Run("flatfile", func(t *testing.T) {
+		assertStewardTenantMoves(t, newContractFlatFileStewardStore(t))
+	})
+	t.Run("sqlite", func(t *testing.T) {
+		assertStewardTenantMoves(t, newContractSQLiteStewardStore(t))
+	})
+	t.Run("database", func(t *testing.T) {
+		assertStewardTenantMoves(t, newContractDatabaseStewardStoreOrSkip(t))
+	})
+}
+
 // ---------------------------------------------------------------------------
 // AuditStore.AppendChainedEntry contract (Issue #3754)
 // ---------------------------------------------------------------------------

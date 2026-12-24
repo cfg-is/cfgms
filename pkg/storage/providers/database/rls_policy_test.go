@@ -12,6 +12,8 @@ import (
 
 	"github.com/lib/pq"
 	"github.com/stretchr/testify/require"
+
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
 // Issue #4321: rls_update and rls_delete on sessions, steward_records,
@@ -309,6 +311,37 @@ func TestRLSWritePolicy_StewardRecordsTenantMove_IntentionallyAllowed(t *testing
 	require.NoError(t, db.QueryRowContext(context.Background(),
 		`SELECT tenant_id FROM steward_records WHERE id = $1`, id).Scan(&gotTenant))
 	require.Equal(t, rlsWriteTenantB, gotTenant)
+}
+
+// TestRLSWritePolicy_StewardRecordsTenantMove_RecordsHistory runs
+// UpdateStewardTenant itself as a role that row-level security applies to: the
+// locked read of the history must see the row of the source tenant.
+func TestRLSWritePolicy_StewardRecordsTenantMove_RecordsHistory(t *testing.T) {
+	db := getTestDB(t)
+	// Closed after the row and role clean-ups, which still need it.
+	t.Cleanup(func() { _ = db.Close() })
+
+	ctx := context.Background()
+	require.NoError(t, NewDatabaseSchemas().CreateStewardRecordsTable(ctx, db))
+
+	id := "rls4321-steward-move-history"
+	rlsSeedStewardRecord(t, db, id, rlsWriteTenantA)
+
+	pool, err := sql.Open("postgres", provisionRLSWriteProbeRole(t, db, []string{"steward_records"}))
+	require.NoError(t, err)
+	defer func() { _ = pool.Close() }()
+	store := &DatabaseStewardStore{db: pool}
+
+	require.NoError(t, store.UpdateStewardTenant(ctx, id, rlsWriteTenantA, rlsWriteTenantB))
+	require.ErrorIs(t, store.UpdateStewardTenant(ctx, id, rlsWriteTenantA, "rls4321-tenant-c"), business.ErrStewardNotFound)
+	require.NoError(t, store.UpdateStewardTenant(ctx, id, rlsWriteTenantB, "rls4321-tenant-c"))
+
+	got, err := (&DatabaseStewardStore{db: db}).GetSteward(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, "rls4321-tenant-c", got.TenantID)
+	require.Len(t, got.TenantMoves, 2)
+	require.Equal(t, rlsWriteTenantA, got.TenantMoves[0].FromTenantID)
+	require.Equal(t, rlsWriteTenantB, got.TenantMoves[1].FromTenantID)
 }
 
 // TestRLSWritePolicy_StewardRecordsTenantMove_UnauthorizedRefused is the companion

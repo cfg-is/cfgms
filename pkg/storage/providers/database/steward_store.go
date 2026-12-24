@@ -83,6 +83,10 @@ func (s *DatabaseStewardStore) RegisterSteward(ctx context.Context, record *busi
 	if err != nil {
 		return fmt.Errorf("database: %w", err)
 	}
+	tenantMovesJSON, err := business.EncodeStewardTenantMoves(record.TenantMoves)
+	if err != nil {
+		return fmt.Errorf("database: %w", err)
+	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -100,8 +104,8 @@ func (s *DatabaseStewardStore) RegisterSteward(ctx context.Context, record *busi
 			 registered_at, last_seen, last_heartbeat_at,
 			 device_id, identity_key_pub, key_protection_level, key_algorithm, last_provenance_json, hidden, health_reasons, capabilities,
 			 launcher_version, launcher_sha256, launcher_change_state, launcher_change_version,
-			 launcher_declared_version, launcher_placement_state, launcher_placement_error)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NULL,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25)`,
+			 launcher_declared_version, launcher_placement_state, launcher_placement_error, tenant_moves)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NULL,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26)`,
 		record.ID,
 		record.TenantID,
 		record.Hostname,
@@ -127,6 +131,7 @@ func (s *DatabaseStewardStore) RegisterSteward(ctx context.Context, record *busi
 		record.LauncherDeclaredVersion,
 		record.LauncherPlacementState,
 		record.LauncherPlacementError,
+		tenantMovesJSON,
 	)
 	if err != nil {
 		return s.classifyRegisterError(ctx, record.ID, err)
@@ -214,7 +219,7 @@ func (s *DatabaseStewardStore) GetSteward(ctx context.Context, stewardID string)
 		       registered_at, last_seen, last_heartbeat_at,
 		       device_id, identity_key_pub, key_protection_level, key_algorithm, last_provenance_json, hidden, health_reasons, capabilities,
 		       launcher_version, launcher_sha256, launcher_change_state, launcher_change_version,
-		       launcher_declared_version, launcher_placement_state, launcher_placement_error
+		       launcher_declared_version, launcher_placement_state, launcher_placement_error, tenant_moves
 		FROM steward_records WHERE id = $1`, stewardID)
 	return scanStewardDBRow(row)
 }
@@ -238,7 +243,7 @@ func (s *DatabaseStewardStore) GetStewardByDeviceID(ctx context.Context, deviceI
 		       registered_at, last_seen, last_heartbeat_at,
 		       device_id, identity_key_pub, key_protection_level, key_algorithm, last_provenance_json, hidden, health_reasons, capabilities,
 		       launcher_version, launcher_sha256, launcher_change_state, launcher_change_version,
-		       launcher_declared_version, launcher_placement_state, launcher_placement_error
+		       launcher_declared_version, launcher_placement_state, launcher_placement_error, tenant_moves
 		FROM steward_records WHERE device_id = $1 ORDER BY (status = 'deregistered') ASC, id ASC LIMIT 1`, deviceID)
 	return scanStewardDBRow(row)
 }
@@ -256,7 +261,7 @@ func (s *DatabaseStewardStore) GetStewardByDeviceIDForTenant(ctx context.Context
 		       registered_at, last_seen, last_heartbeat_at,
 		       device_id, identity_key_pub, key_protection_level, key_algorithm, last_provenance_json, hidden, health_reasons, capabilities,
 		       launcher_version, launcher_sha256, launcher_change_state, launcher_change_version,
-		       launcher_declared_version, launcher_placement_state, launcher_placement_error
+		       launcher_declared_version, launcher_placement_state, launcher_placement_error, tenant_moves
 		FROM steward_records WHERE device_id = $1 AND tenant_id = $2 ORDER BY (status = 'deregistered') ASC, id ASC LIMIT 1`,
 		deviceID, tenantID)
 	return scanStewardDBRow(row)
@@ -269,7 +274,7 @@ func (s *DatabaseStewardStore) ListStewards(ctx context.Context) ([]*business.St
 		       registered_at, last_seen, last_heartbeat_at,
 		       device_id, identity_key_pub, key_protection_level, key_algorithm, last_provenance_json, hidden, health_reasons, capabilities,
 		       launcher_version, launcher_sha256, launcher_change_state, launcher_change_version,
-		       launcher_declared_version, launcher_placement_state, launcher_placement_error
+		       launcher_declared_version, launcher_placement_state, launcher_placement_error, tenant_moves
 		FROM steward_records ORDER BY registered_at ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("database: failed to list stewards: %w", err)
@@ -285,7 +290,7 @@ func (s *DatabaseStewardStore) ListStewardsByStatus(ctx context.Context, status 
 		       registered_at, last_seen, last_heartbeat_at,
 		       device_id, identity_key_pub, key_protection_level, key_algorithm, last_provenance_json, hidden, health_reasons, capabilities,
 		       launcher_version, launcher_sha256, launcher_change_state, launcher_change_version,
-		       launcher_declared_version, launcher_placement_state, launcher_placement_error
+		       launcher_declared_version, launcher_placement_state, launcher_placement_error, tenant_moves
 		FROM steward_records WHERE status = $1 ORDER BY registered_at ASC`,
 		string(status))
 	if err != nil {
@@ -689,7 +694,8 @@ func (s *DatabaseStewardStore) DeregisterSteward(ctx context.Context, stewardID 
 }
 
 // UpdateStewardTenant moves a steward to a different tenant by updating its tenant_id
-// column, guarded by the expectedTenantID compare-and-swap.
+// column and adding the move to tenant_moves, guarded by the expectedTenantID
+// compare-and-swap.
 //
 // steward_records' rls_update policy (Issue #4321) requires the row targeted by
 // UPDATE to belong to app.current_tenant -- set here to expectedTenantID, the
@@ -719,9 +725,26 @@ func (s *DatabaseStewardStore) UpdateStewardTenant(ctx context.Context, stewardI
 		return fmt.Errorf("database: failed to authorize tenant move: %w", err)
 	}
 
+	// The row lock keeps the history as read here until the write below. A caller
+	// that waited for it behind another move finds no row for expectedTenantID.
+	var movesJSON string
+	err = tx.QueryRowContext(ctx,
+		`SELECT tenant_moves FROM steward_records WHERE id = $1 AND tenant_id = $2 FOR UPDATE`,
+		stewardID, expectedTenantID).Scan(&movesJSON)
+	if err == sql.ErrNoRows {
+		return business.ErrStewardNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("database: failed to read tenant moves for steward %s: %w", stewardID, err)
+	}
+	movesJSON, err = business.AppendStewardTenantMoveJSON(movesJSON, expectedTenantID, newTenantID, time.Now().UTC())
+	if err != nil {
+		return fmt.Errorf("database: steward %s: %w", stewardID, err)
+	}
+
 	res, err := tx.ExecContext(ctx,
-		`UPDATE steward_records SET tenant_id = $2 WHERE id = $1 AND tenant_id = $3`,
-		stewardID, newTenantID, expectedTenantID)
+		`UPDATE steward_records SET tenant_id = $2, tenant_moves = $4 WHERE id = $1 AND tenant_id = $3`,
+		stewardID, newTenantID, expectedTenantID, movesJSON)
 	if err != nil {
 		return fmt.Errorf("database: failed to update tenant for steward %s: %w", stewardID, err)
 	}
@@ -739,7 +762,7 @@ func (s *DatabaseStewardStore) GetStewardsSeen(ctx context.Context, since time.T
 		       registered_at, last_seen, last_heartbeat_at,
 		       device_id, identity_key_pub, key_protection_level, key_algorithm, last_provenance_json, hidden, health_reasons, capabilities,
 		       launcher_version, launcher_sha256, launcher_change_state, launcher_change_version,
-		       launcher_declared_version, launcher_placement_state, launcher_placement_error
+		       launcher_declared_version, launcher_placement_state, launcher_placement_error, tenant_moves
 		FROM steward_records WHERE last_seen > $1 ORDER BY last_seen DESC`,
 		since)
 	if err != nil {
@@ -762,14 +785,14 @@ func scanStewardDBRow(row *sql.Row) (*business.StewardRecord, error) {
 	var registeredAt, lastSeen time.Time
 	var lastHeartbeat sql.NullTime
 	var keyPub []byte
-	var reasonsJSON, capabilitiesJSON string
+	var reasonsJSON, capabilitiesJSON, movesJSON string
 
 	err := row.Scan(
 		&r.ID, &r.TenantID, &r.Hostname, &r.Platform, &r.Arch, &r.Version, &r.IPAddress,
 		&statusStr, &registeredAt, &lastSeen, &lastHeartbeat,
 		&r.DeviceID, &keyPub, &r.KeyProtectionLevel, &r.KeyAlgorithm, &r.LastProvenanceJSON, &r.Hidden, &reasonsJSON, &capabilitiesJSON,
 		&r.LauncherVersion, &r.LauncherSHA256, &r.LauncherChangeState, &r.LauncherChangeVersion,
-		&r.LauncherDeclaredVersion, &r.LauncherPlacementState, &r.LauncherPlacementError,
+		&r.LauncherDeclaredVersion, &r.LauncherPlacementState, &r.LauncherPlacementError, &movesJSON,
 	)
 	if err == sql.ErrNoRows {
 		return nil, business.ErrStewardNotFound
@@ -786,6 +809,9 @@ func scanStewardDBRow(row *sql.Row) (*business.StewardRecord, error) {
 	r.IdentityKeyPub = keyPub
 	r.HealthReasons = decodeHealthReasons(reasonsJSON)
 	r.Capabilities = business.DecodeStewardCapabilities(capabilitiesJSON)
+	if r.TenantMoves, err = business.DecodeStewardTenantMoves(movesJSON); err != nil {
+		return nil, fmt.Errorf("database: steward %s: %w", r.ID, err)
+	}
 	return r, nil
 }
 
@@ -797,14 +823,14 @@ func scanStewardDBRows(rows *sql.Rows) ([]*business.StewardRecord, error) {
 		var registeredAt, lastSeen time.Time
 		var lastHeartbeat sql.NullTime
 		var keyPub []byte
-		var reasonsJSON, capabilitiesJSON string
+		var reasonsJSON, capabilitiesJSON, movesJSON string
 
 		if err := rows.Scan(
 			&r.ID, &r.TenantID, &r.Hostname, &r.Platform, &r.Arch, &r.Version, &r.IPAddress,
 			&statusStr, &registeredAt, &lastSeen, &lastHeartbeat,
 			&r.DeviceID, &keyPub, &r.KeyProtectionLevel, &r.KeyAlgorithm, &r.LastProvenanceJSON, &r.Hidden, &reasonsJSON, &capabilitiesJSON,
 			&r.LauncherVersion, &r.LauncherSHA256, &r.LauncherChangeState, &r.LauncherChangeVersion,
-			&r.LauncherDeclaredVersion, &r.LauncherPlacementState, &r.LauncherPlacementError,
+			&r.LauncherDeclaredVersion, &r.LauncherPlacementState, &r.LauncherPlacementError, &movesJSON,
 		); err != nil {
 			return nil, fmt.Errorf("database: failed to scan steward row: %w", err)
 		}
@@ -817,6 +843,11 @@ func scanStewardDBRows(rows *sql.Rows) ([]*business.StewardRecord, error) {
 		r.IdentityKeyPub = keyPub
 		r.HealthReasons = decodeHealthReasons(reasonsJSON)
 		r.Capabilities = business.DecodeStewardCapabilities(capabilitiesJSON)
+		moves, err := business.DecodeStewardTenantMoves(movesJSON)
+		if err != nil {
+			return nil, fmt.Errorf("database: steward %s: %w", r.ID, err)
+		}
+		r.TenantMoves = moves
 		records = append(records, r)
 	}
 	return records, rows.Err()

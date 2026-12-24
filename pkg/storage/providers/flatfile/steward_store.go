@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -106,8 +107,12 @@ func (s *FlatFileStewardStore) RegisterSteward(_ context.Context, record *busine
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
+	// Only a missing file may be written: a file that cannot be read still holds
+	// this steward's tenant history.
 	if _, err := s.readSteward(record.ID); err == nil {
 		return business.ErrStewardAlreadyExists
+	} else if !errors.Is(err, business.ErrStewardNotFound) {
+		return err
 	}
 
 	if err := s.checkDeviceIDConflict(record); err != nil {
@@ -515,6 +520,7 @@ func (s *FlatFileStewardStore) UpdateStewardTenant(_ context.Context, stewardID,
 	if record.TenantID != expectedTenantID {
 		return business.ErrStewardNotFound
 	}
+	record.TenantMoves = business.AppendStewardTenantMove(record.TenantMoves, record.TenantID, newTenantID, time.Now().UTC())
 	record.TenantID = newTenantID
 	return s.writeSteward(record)
 }

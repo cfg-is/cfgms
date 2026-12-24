@@ -500,6 +500,57 @@ func TestDatabaseStewardStore_UpdateStewardTenant_StaleExpectedTenantLoses(t *te
 	assert.Equal(t, "tenant-dst-a", got.TenantID, "the winner's destination must survive; the loser's must never apply")
 }
 
+// TestDatabaseStewardStore_TenantMoves_LegacyRowReadsEmpty covers a
+// steward_records table created before the tenant_moves column existed, and a
+// second store on the same database.
+func TestDatabaseStewardStore_TenantMoves_LegacyRowReadsEmpty(t *testing.T) {
+	store := newTestStewardStore(t)
+	ctx := context.Background()
+	require.NoError(t, store.RegisterSteward(ctx, makeSampleSteward("sw-moves", "tenant-a")))
+
+	// test-only schema surgery: recreate the shape without the column.
+	_, err := store.db.ExecContext(ctx, `ALTER TABLE steward_records DROP COLUMN tenant_moves`)
+	require.NoError(t, err)
+	require.NoError(t, NewDatabaseSchemas().CreateStewardRecordsTable(ctx, store.db))
+
+	got, err := store.GetSteward(ctx, "sw-moves")
+	require.NoError(t, err)
+	assert.Empty(t, got.TenantMoves)
+	require.NoError(t, store.UpdateStewardTenant(ctx, "sw-moves", "tenant-a", "tenant-b"))
+
+	reopened, err := NewDatabaseStewardStore(store.db, getTestConfig())
+	require.NoError(t, err)
+	require.NoError(t, reopened.UpdateHeartbeat(ctx, "sw-moves", "2.0.0"))
+	got, err = reopened.GetSteward(ctx, "sw-moves")
+	require.NoError(t, err)
+	require.Len(t, got.TenantMoves, 1)
+	assert.Equal(t, "tenant-a", got.TenantAt(got.TenantMoves[0].At.Add(-time.Hour)))
+	assert.Equal(t, "tenant-b", got.TenantAt(time.Now()))
+}
+
+func TestDatabaseStewardStore_TenantMoves_UnreadableIsAnError(t *testing.T) {
+	store := newTestStewardStore(t)
+	ctx := context.Background()
+	require.NoError(t, store.RegisterSteward(ctx, makeSampleSteward("sw-bad", "tenant-b")))
+	_, err := store.db.ExecContext(ctx, `UPDATE steward_records SET tenant_moves = '{not json' WHERE id = 'sw-bad'`)
+	require.NoError(t, err)
+
+	_, err = store.GetSteward(ctx, "sw-bad")
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, business.ErrStewardNotFound)
+	_, err = store.ListStewards(ctx)
+	assert.Error(t, err)
+
+	err = store.UpdateStewardTenant(ctx, "sw-bad", "tenant-b", "tenant-c")
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, business.ErrStewardNotFound)
+	var tenant, moves string
+	require.NoError(t, store.db.QueryRowContext(ctx,
+		`SELECT tenant_id, tenant_moves FROM steward_records WHERE id = 'sw-bad'`).Scan(&tenant, &moves))
+	assert.Equal(t, "tenant-b", tenant)
+	assert.Equal(t, "{not json", moves)
+}
+
 func TestDatabaseStewardStore_SetStewardHidden(t *testing.T) {
 	store := newTestStewardStore(t)
 	ctx := context.Background()
