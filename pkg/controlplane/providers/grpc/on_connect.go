@@ -129,6 +129,7 @@ func WithStewardCapabilities(caps types.StewardCapabilities) option {
 		cp := caps
 		cp.CommandTypes = append([]int32(nil), caps.CommandTypes...)
 		cp.SigningPayloadVersions = append([]uint32(nil), caps.SigningPayloadVersions...)
+		cp.Features = append([]string(nil), caps.Features...)
 		p.declaredCaps = &cp
 	}
 }
@@ -409,7 +410,8 @@ func (s *transportServer) runCapabilityGrace(ctx context.Context, conn *registry
 // updates the connection's in-memory state inline and queues the durable write;
 // it never waits on the store. The authenticated identity wins: a declaration
 // naming another steward is rejected. The lists are untrusted, so unknown command
-// type numbers are ignored and the lists are capped.
+// type numbers are ignored, malformed feature names are dropped and the lists are
+// capped.
 func (s *transportServer) receiveCapabilities(ctx context.Context, pb *transportpb.StewardCapabilities, stewardID string, conn *registry.StewardConnection, w *capabilityWriter) {
 	caps := capabilitiesFromProto(pb)
 	if caps == nil {
@@ -429,7 +431,9 @@ func (s *transportServer) receiveCapabilities(ctx context.Context, pb *transport
 		return
 	}
 
-	changed, late := conn.SettleCapabilities(registry.CapabilityDeclared, cmds, vers)
+	features := types.NormalizeDeclaredFeatures(caps.Features)
+
+	changed, late := conn.SettleDeclaredCapabilities(cmds, vers, features)
 	if !changed {
 		return
 	}
@@ -437,6 +441,7 @@ func (s *transportServer) receiveCapabilities(ctx context.Context, pb *transport
 		State:                  types.CapabilityDeclared,
 		CommandTypes:           cmds,
 		SigningPayloadVersions: vers,
+		Features:               features,
 	})
 	if late {
 		s.provider.logger.Info("steward declared capabilities after the grace period",

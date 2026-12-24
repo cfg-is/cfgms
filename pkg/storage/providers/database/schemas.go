@@ -1569,7 +1569,10 @@ func (s DatabaseSchemas) CreateStewardRecordsTable(ctx context.Context, db schem
 			launcher_version     TEXT NOT NULL DEFAULT '',
 			launcher_sha256      TEXT NOT NULL DEFAULT '',
 			launcher_change_state   TEXT NOT NULL DEFAULT '',
-			launcher_change_version TEXT NOT NULL DEFAULT ''
+			launcher_change_version TEXT NOT NULL DEFAULT '',
+			launcher_declared_version TEXT NOT NULL DEFAULT '',
+			launcher_placement_state  TEXT NOT NULL DEFAULT '',
+			launcher_placement_error  TEXT NOT NULL DEFAULT ''
 		);`
 	if _, err := db.ExecContext(ctx, ddl); err != nil {
 		return fmt.Errorf("failed to create steward_records table: %w", err)
@@ -1588,6 +1591,9 @@ func (s DatabaseSchemas) CreateStewardRecordsTable(ctx context.Context, db schem
 		{"launcher_sha256", `ALTER TABLE steward_records ADD COLUMN IF NOT EXISTS launcher_sha256 TEXT NOT NULL DEFAULT '';`},
 		{"launcher_change_state", `ALTER TABLE steward_records ADD COLUMN IF NOT EXISTS launcher_change_state TEXT NOT NULL DEFAULT '';`},
 		{"launcher_change_version", `ALTER TABLE steward_records ADD COLUMN IF NOT EXISTS launcher_change_version TEXT NOT NULL DEFAULT '';`},
+		{"launcher_declared_version", `ALTER TABLE steward_records ADD COLUMN IF NOT EXISTS launcher_declared_version TEXT NOT NULL DEFAULT '';`},
+		{"launcher_placement_state", `ALTER TABLE steward_records ADD COLUMN IF NOT EXISTS launcher_placement_state TEXT NOT NULL DEFAULT '';`},
+		{"launcher_placement_error", `ALTER TABLE steward_records ADD COLUMN IF NOT EXISTS launcher_placement_error TEXT NOT NULL DEFAULT '';`},
 	}
 	for _, col := range addedColumns {
 		if _, err := db.ExecContext(ctx, col.ddl); err != nil {
@@ -2132,6 +2138,7 @@ func (s DatabaseSchemas) CreatePushRecordsTable(ctx context.Context, db schemaEx
 			initiated_by TEXT NOT NULL DEFAULT '',
 			data         BYTEA,
 			target_steward_ids TEXT NOT NULL DEFAULT '',
+			crossing_boundary  TEXT NOT NULL DEFAULT '',
 			created_at   TIMESTAMPTZ NOT NULL,
 			updated_at   TIMESTAMPTZ NOT NULL
 		);`
@@ -2139,10 +2146,13 @@ func (s DatabaseSchemas) CreatePushRecordsTable(ctx context.Context, db schemaEx
 		return fmt.Errorf("failed to create cfgms_push_records table: %w", err)
 	}
 	// CREATE TABLE IF NOT EXISTS leaves an existing table untouched; add the
-	// authorized-target column to upgraded databases. Existing rows read as empty.
+	// authorized-target and crossing-boundary columns to upgraded databases.
+	// Existing rows read as empty: no targets, and an unknown crossing boundary.
 	if _, err := db.ExecContext(ctx, `ALTER TABLE cfgms_push_records ADD COLUMN IF NOT EXISTS target_steward_ids TEXT NOT NULL DEFAULT ''`); err != nil {
 		return fmt.Errorf("failed to add cfgms_push_records.target_steward_ids: %w", err)
-		//duplication:justified pkg/storage/providers/database/schemas.go -- repeated schema-creation scaffold; the lock-safe wrapper line (Issue #6101) lifted this run over the clone threshold and the DDL text is unchanged
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE cfgms_push_records ADD COLUMN IF NOT EXISTS crossing_boundary TEXT NOT NULL DEFAULT ''`); err != nil {
+		return fmt.Errorf("failed to add cfgms_push_records.crossing_boundary: %w", err)
 	}
 	indexes := []string{
 		"CREATE INDEX IF NOT EXISTS idx_cfgms_push_records_tenant_id  ON cfgms_push_records(tenant_id);",

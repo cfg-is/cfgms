@@ -98,7 +98,9 @@ these names.
 | `cfgms_heap_bytes` | gauge |
 
 A storage series the configured provider does not instrument is omitted rather
-than reported as zero. Before the collector's first snapshot only the registered
+than reported as zero. `cfgms_memory_percent` and `cfgms_memory_bytes` are
+omitted when the controller cannot read host memory statistics (as under the
+shipped service unit). Before the collector's first snapshot only the registered
 signals are rendered.
 
 ## Limits

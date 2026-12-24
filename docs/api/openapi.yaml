@@ -366,7 +366,15 @@ paths:
                           absent if no command store is configured.
                       delivery_status:
                         type: string
-                        enum: [pending, delivered]
+                        enum: [pending, acknowledged, rejected]
+                        description: >-
+                          Normally pending: the sync was sent and waits for the
+                          steward's confirmation.
+                      delivery_detail:
+                        type: string
+                        description: >-
+                          Why the delivery is in this status, for example
+                          sent_awaiting_steward. Absent when empty.
                   timestamp:
                     type: string
                     format: date-time
@@ -536,6 +544,78 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/NotFound'
+
+  /operator-payload/sign/begin:
+    post:
+      summary: Begin a passkey signature over an operator envelope
+      description: >-
+        Resolves the selector into the envelope's frozen targets, sets a single-use
+        nonce and an expiry 5 minutes ahead, and returns the WebAuthn assertion options
+        whose challenge is operatorpayload.ChallengeHash of the envelope; POST
+        /operator-payload/sign/finish returns the assertion. Requires
+        operator-payload:sign, a web session and a registered passkey. For an inline
+        payload send content and shell (the shell library-script-run is reserved: 400
+        RESERVED_SHELL). For a person's run now of a library script send library_run
+        instead, with no content or shell: the script version resolves exactly as POST
+        /workflows/script-run-<id>/execute resolves it (same tenant and origin query
+        parameters, same refusals), the server builds the content
+        (operatorpayload.LibraryRunContent) and the shell library-script-run, and the
+        caller needs workflow:execute. Send the result as the execute's run_signature.
+      operationId: beginOperatorPayloadSign
+      tags:
+        - Steward Actions
+      parameters:
+        - $ref: '#/components/parameters/workflowTargetTenant'
+        - $ref: '#/components/parameters/workflowOrigin'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [selector]
+              properties:
+                selector:
+                  type: string
+                content:
+                  type: string
+                  format: byte
+                shell:
+                  type: string
+                execution_context:
+                  type: string
+                  description: system, logged_in_user or empty; must be empty with library_run
+                library_run:
+                  type: object
+                  required: [script_id]
+                  properties:
+                    script_id: {type: string}
+                    version: {type: string, description: The exact script version}
+                    parameters:
+                      type: object
+                      description: Values of parameters the version declares, literal strings only
+                      additionalProperties: {type: string}
+      responses:
+        '200':
+          description: The assertion options, the envelope and its hex challenge hash (envelope_hash)
+        '400':
+          description: >-
+            INVALID_JSON, MISSING_CONTENT, MISSING_SHELL, RESERVED_SHELL,
+            INVALID_EXECUTION_CONTEXT, INVALID_LIBRARY_RUN (content or shell beside
+            library_run, no script_id, or a parameter the version does not declare or
+            whose value is not literal), SESSION_REQUIRED, NO_TARGETS_MATCHED,
+            BLAST_RADIUS_EXCEEDED, or a refusal of the script version as the execute
+            gives it
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: INSUFFICIENT_PERMISSIONS (a library_run without workflow:execute), or a target outside the caller's tenants
+        '404':
+          description: ACCOUNT_NOT_FOUND, or the script version as the execute refuses it
+        '409':
+          description: NO_CREDENTIALS, or WORKFLOW_NAME_AMBIGUOUS for a library_run
+        '503':
+          description: WEBAUTHN_NOT_CONFIGURED or WORKFLOW_UNAVAILABLE
 
   /terminal/prepare/{steward_id}:
     post:
@@ -953,9 +1033,17 @@ paths:
       description: >-
         Requires script:admin or workflow:execute at strong assurance; no tap. The
         script is read from the library of the tenant the caller acts in only. A
-        caller with script:admin gets the script with its content, hash and
-        signature. A caller that holds workflow:execute and not script:admin gets
-        the run-pick view (ScriptRunPick) and never the script content.
+        caller with script:admin gets the latest version of the script with its
+        content, hash and signature. A caller that holds workflow:execute and not
+        script:admin gets the run-pick view (ScriptRunPick) and never the script
+        content. An id outside the id character set, or longer than 4096
+        characters, is 400 VALIDATION_ERROR before the handler runs. A script the
+        library does not hold, and an id that cannot name a stored script (a
+        reserved device name such as CON, or an id of 244 to 4096 characters), are
+        404;
+        a library that could not be read (the store failed, or the stored record
+        does not parse or fails its integrity check) is 503 with a generic message
+        and nothing of the cause.
       operationId: getScript
       tags:
         - Scripts
@@ -972,6 +1060,17 @@ paths:
                       - type: object
                         description: The script with its content (script:admin)
                       - $ref: '#/components/schemas/ScriptRunPick'
+        '400':
+          description: >-
+            VALIDATION_ERROR (the id holds a character other than a letter, a
+            digit, a dash or an underscore, or is longer than 4096 characters) or
+            TENANT_REQUIRED (the caller acts in no tenant)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
         '403':
           description: INSUFFICIENT_PERMISSIONS (neither script:admin nor workflow:execute)
           content:
@@ -979,7 +1078,21 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '404':
-          $ref: '#/components/responses/NotFound'
+          description: >-
+            NOT_FOUND: the script is not in the caller tenant's library, or the id
+            cannot name a stored script
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: >-
+            SERVICE_UNAVAILABLE: no script library is configured, or the library
+            could not be read
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   /scripts/{id}/versions:
     post:
@@ -1395,18 +1508,58 @@ paths:
         steward's refusal code (unauthenticated, wrong_steward, stale_timestamp,
         params_too_large or invalid_command); only the controller assigns
         rejected, nothing ran and the execution is not sent again. A library
+        script job for a locked-down steward whose version cannot run a library
+        script while locked ends failed with result_code locked_run_unsupported,
+        which only the controller assigns, and result_detail "this steward's
+        version cannot run a library script while it is locked down; update the
+        steward"; nothing was sent and the execution is not sent again. The
+        retry of an idempotent run that the steward cannot run while locked ends
+        failed without that code, because an earlier attempt ran. A library
+        script job for a locked-down steward that can run one while locked ends
+        failed with result_code locked_run_unsigned and result_detail "a locked
+        steward runs a library script only when the person who runs it signs
+        that run" when its run carries no person's run signature naming that
+        steward, with result_code locked_run_unsigned and result_detail "the
+        person's signature for this run expired before it reached the locked
+        steward; start the run again" when the signature expired before it could
+        be sent, and with result_code locked_run_dna_parameter and result_detail
+        "a DNA-bound parameter cannot be signed for a locked steward" when the
+        signed script declares a DNA-bound parameter; only the controller assigns
+        either, nothing was sent and the execution is not sent again. A library
         script job whose pinned version
         the controller can never deliver ends failed with result_code
         not_delivered, which only the controller assigns; nothing was sent to the
         device, and stderr carries the reason as text for people to read. The
         retry of an idempotent run that cannot be delivered ends failed without
         that code, because an earlier attempt ran. A library script job whose
-        device already has the same execution queued and not yet sent ends
+        device already has the same execution queued and not yet sent, or an
+        inline command job whose device already has the same text, shell and
+        parameters queued and not yet sent, ends
         cancelled with result_code deduplicated, which only the controller
         assigns, and result_detail "not run: the same script run was already
         queued for this device"; nothing is queued for it and the queue keeps
-        the earlier run's entry. A run whose jobs are all cancelled ends
-        cancelled. Each job of
+        the earlier run's entry. A library script job that carries a
+        person's run signature is its own queue entry and never ends
+        deduplicated: it is queued beside an identical queued run, signed or
+        unsigned, and each such entry that is delivered runs. A run whose jobs
+        are all cancelled ends cancelled. A script job (inline command or library script) whose queue
+        entry expired (24 hours after it was queued, by default) ends no_result
+        with "sent, no result reported" when the controller recorded sending
+        its command, and otherwise expired with result_detail "expired in the
+        queue, no record that it was sent". When the queue holds an entry of the
+        job that ended in another way, but the controller could not store the
+        job's outcome, the job is closed once it is older than that limit, as
+        no_result with "its queue entry ended, the controller holds no result".
+        A job for which the controller had already stored refused, rejected,
+        not_delivered or locked_run_unsupported ends failed with that
+        result_code instead, however its entry ended. A script job that has no
+        queue entry while its run is still pending past that limit belongs to a
+        start that stopped midway: it ends no_result with "starting its run did
+        not finish, the controller holds no result", or cancelled when
+        deduplicated was already stored for it. All of these carry a completion
+        time and, except a cancelled one, count as failed. While a script job is
+        open, dispatched_at is when its
+        command was first handed to the steward. Each job of
         a library script run carries
         script_version and script_hash, the pinned version and its content hash;
         for a job that ran they are what its steward received. Requires
@@ -1575,6 +1728,8 @@ paths:
                         enabled_trigger_count:
                           type: integer
                           description: Those triggers whose status is active
+                        publication_state:
+                          $ref: '#/components/schemas/PublicationState'
                         last_execution:
                           type: object
                           nullable: true
@@ -1798,6 +1953,8 @@ paths:
                     The canonical content hash the client read. When set the run starts only
                     if the version the name resolves to has that hash (CONTENT_HASH_MISMATCH
                     409; nothing starts).
+                run_signature:
+                  $ref: '#/components/schemas/RunSignature'
       responses:
         '202':
           description: Run started
@@ -1815,29 +1972,50 @@ paths:
                   run_record:
                     $ref: '#/components/schemas/WorkflowRunRecord'
         '400':
-          description: 'The inputs violate the declared inputs. The body is {"error": "invalid workflow inputs", "fields": [{"field", "message"}]}; nothing started.'
+          description: >-
+            The inputs violate the declared inputs. The body is {"error": "invalid workflow
+            inputs", "fields": [{"field", "message"}]}; nothing started. For a run_signature
+            ({"error", "code"}; nothing started): INVALID_RUN_SIGNATURE (expires_at not
+            RFC3339, no targets or nonce, a non-empty execution_context, not exactly one
+            proof), RUN_SIGNATURE_EXPIRED (expired, or valid for more than 5 minutes from
+            now), RUN_SIGNATURE_NOT_VERIFIED (not the caller's signature over this run) or
+            BLAST_RADIUS_EXCEEDED (more signed targets than the run tenant's target bound).
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
           description: >-
+            RUN_SIGNATURE_NOT_ALLOWED ({"error", "code"}; a run_signature from a caller or on
+            a run that may not carry one: only a person's own run now of a script-run-<id>
+            workflow, by an account-bound caller on a web session cookie, cfg CLI Bearer
+            session or mTLS admin certificate, not through a share, may; nothing ran),
             START_NOT_PERMITTED ({"error", "code"}; the one start check refused a caller
-            without workflow:execute, nothing ran), START_REFUSED ({"error", "code"}; the
-            version owner and run-record owner differ, nothing ran), STEP_NOT_PERMITTED ({"error", "code", "step",
+            without workflow:execute in the run tenant, nothing ran), OUTSIDE_GRANT_REACH
+            ({"error", "code"}; for a start a script asks through the relay for a run
+            under an automation grant, a run tenant that is unavailable or outside the grant's
+            reach; nothing ran), CONTENT_NOT_APPROVED ({"error", "code"}; a
+            start under an automation grant of a version not approved for automation, nothing
+            ran), RUN_ORIGIN_ENDED ({"error", "code", "reason"}; a start a script asks through the
+            relay for a run whose trigger or automation grant was revoked, expired, removed,
+            disabled or set up again; nothing ran), START_REFUSED ({"error", "code"}; the
+            version owner and run-record owner differ, or {"error", "code", "reason"} for any
+            other definite refusal of the start check; nothing ran), STEP_NOT_PERMITTED ({"error", "code", "step",
             "step_type", "permission"}; the version's permission list does not allow a
             step, checked for every step before any runs, nothing ran), or the
             permission or assurance is not met
         '404':
           description: Unknown workflow, TENANT_NOT_FOUND for a tenant the caller may not act in, or VERSION_NOT_FOUND for a named version the owner does not hold
         '409':
-          description: WORKFLOW_NAME_AMBIGUOUS (with holders), CONTENT_HASH_MISMATCH, SHARED_VERSION_NOT_VERIFIED, WORKFLOW_NOT_SHAREABLE (a shared version that calls other workflows), VERSION_NOT_LATEST or VERSION_NOT_PUBLISHED (a named version that is not the latest, or carries no Publication). The body is {"error", "code"}; nothing started.
+          description: WORKFLOW_NAME_AMBIGUOUS (with holders), CONTENT_HASH_MISMATCH, SHARED_VERSION_NOT_VERIFIED, WORKFLOW_PUBLICATION_NOT_VERIFIED (the version that runs carries a Publication that no longer verifies, with or without a script step, or a workflow it calls no longer holds at the version its Publication binds), APPROVAL_PENDING (a start under an automation grant of a version that awaits an approval for automation), WORKFLOW_CALLS_OTHER_WORKFLOWS or WORKFLOW_NOT_SHAREABLE (a version that calls other workflows its Publication does not bind, started under an automation grant, through the relay by a trigger's run under no grant, or through a share; a run calls each workflow at the version its publication binds, so publish it again to bind them), VERSION_NOT_LATEST or VERSION_NOT_PUBLISHED (a named version that is not the latest, or carries no Publication), RUN_SIGNATURE_NONCE_USED (the run_signature nonce was already used). The body is {"error", "code"}; nothing started. A WORKFLOW_PUBLICATION_NOT_VERIFIED or WORKFLOW_CALLS_OTHER_WORKFLOWS answer of the start check also carries "publication" (PublicationState), and its "error" is that state's message, except a WORKFLOW_PUBLICATION_NOT_VERIFIED for a version with no publication, or a script's one-step workflow, that a trigger's run asks through the relay; SHARED_VERSION_NOT_VERIFIED never does.
         '500':
           description: The engine could not start the run
         '503':
           description: >-
             Workflow engine or tenant resolution not available,
-            START_CHECK_UNAVAILABLE (the one start check could not be made; nothing ran),
-            or STEP_PERMISSIONS_UNAVAILABLE (the version's permission list could not be
-            read; nothing ran)
+            START_CHECK_UNAVAILABLE (the one start check could not be made, and only then;
+            every definite refusal has its own 403 or 409 code; nothing ran),
+            STEP_PERMISSIONS_UNAVAILABLE (the version's permission list could not be
+            read; nothing ran), or a run_signature whose verification or nonce claim could
+            not be made (nothing ran)
 
   /workflows/{id}/executions:
     get:
@@ -3723,7 +3901,7 @@ paths:
         '404':
           description: WORKFLOW_NOT_FOUND
         '409':
-          description: 'APPROVAL_PENDING: the version awaits approval or does not opt in with preapproved_for_automation'
+          description: 'APPROVAL_PENDING: the version awaits approval or does not opt in with preapproved_for_automation (the message then says to set it on the version and save it again). WORKFLOW_CALLS_OTHER_WORKFLOWS or WORKFLOW_PUBLICATION_NOT_VERIFIED from the start check: error.details.publication is a PublicationState and error.message its message; it names the called workflows only when the run tenant holds the version and the account that created the grant holds workflow:list there now'
         '503':
           description: A dependency is not wired or authorization data is unavailable
 
@@ -3733,7 +3911,10 @@ paths:
       description: >-
         Lists every script version in the caller's own tenant's library with its
         content hash, approval hash and evaluator state (approved or pending), and
-        the library's approval mode. Requires automation-approval:read.
+        the library's approval mode. An entry with an approval carries
+        counts_for_run_now: whether the stored approval still counts as a person's
+        tap for run now, with run_now_reason when it does not. Requires
+        automation-approval:read.
       operationId: listAutomationScriptApprovals
       tags:
         - Automation
@@ -3770,7 +3951,12 @@ paths:
         content-approval:approve at strong assurance with a presence tap. Only a
         human channel may approve; a grant, API key or relay principal is refused.
         The approval never carries to another version or hash. The audit event is
-        written before the approval is stored. Audit action content_approval.approve.
+        written before the approval is stored, and the approval is stored only if the
+        record has not changed since the approve decided; when it is not stored the
+        controller tries to record a content_approval.approve_not_stored event (best
+        effort: if that fails too, or the controller stops between the two writes,
+        the approve event stands alone, so check it against the stored approval) and
+        the answer comes from what is stored. Audit action content_approval.approve.
       operationId: approveAutomationScript
       tags:
         - Automation
@@ -3794,7 +3980,22 @@ paths:
                   description: Optional; must equal the stored content hash
       responses:
         '201':
-          description: Approval recorded
+          description: Approval stored (outcome approved or renewed)
+          content:
+            application/json:
+                schema:
+                  type: object
+                  properties:
+                    data:
+                      $ref: '#/components/schemas/AutomationApprovalEntry'
+                    timestamp:
+                      type: string
+                      format: date-time
+        '200':
+          description: >-
+            outcome already_approved: a stored approval that still counts was kept,
+            or another approval was stored first; approval names the stored one and
+            this one was not stored
           content:
             application/json:
                 schema:
@@ -3814,11 +4015,13 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
-          description: 'HASH_MISMATCH: the body no longer names what the controller holds'
+          description: 'HASH_MISMATCH: the body no longer names what the controller holds; APPROVAL_WOULD_NOT_COUNT: the caller''s approval would not count as a person''s tap; APPROVAL_SAME_APPROVER: the stored approval no longer counts and the caller made it, so another person must renew it; APPROVAL_CHANGED: the record changed after the approve decided and no approval that counts is stored. Nothing was stored'
         '422':
           description: NOT_APPROVABLE
         '500':
           description: 'AUDIT_UNAVAILABLE: nothing was changed'
+        '503':
+          description: 'APPROVAL_STORE_UNAVAILABLE: the approval could not be stored after its audit event, and the controller tries to record a content_approval.approve_not_stored event; or it could not be confirmed as stored (the record could not be read back), and no approve_not_stored event is written: read the approvals before approving again'
 
   /automation/approvals/scripts/{id}/{version}/{approval_hash}:
     delete:
@@ -3943,8 +4146,15 @@ paths:
         Approves one exact version by its approval hash. Requires
         content-approval:approve at strong assurance with a presence tap. Only a
         human channel may approve; a grant, API key or relay principal is refused.
-        The approval never carries to another version or hash. The audit event is
-        written before the approval is stored. Audit action content_approval.approve.
+        The approval never carries to another version or hash. A version that does
+        not opt in with preapproved_for_automation is refused and nothing is
+        recorded. The audit event is written before the approval is stored, and the
+        approval is stored only if the record has not changed since the approve
+        decided; when it is not stored the controller tries to record a
+        content_approval.approve_not_stored event (best effort: if that fails too, or
+        the controller stops between the two writes, the approve event stands alone,
+        so check it against the stored approval) and the answer comes from what is
+        stored. Audit action content_approval.approve.
       operationId: approveAutomationWorkflow
       tags:
         - Automation
@@ -3968,7 +4178,22 @@ paths:
                   description: Optional; must equal the stored content hash
       responses:
         '201':
-          description: Approval recorded
+          description: Approval stored (outcome approved or renewed)
+          content:
+            application/json:
+                schema:
+                  type: object
+                  properties:
+                    data:
+                      $ref: '#/components/schemas/AutomationApprovalEntry'
+                    timestamp:
+                      type: string
+                      format: date-time
+        '200':
+          description: >-
+            outcome already_approved: a stored approval that still counts was kept,
+            or another approval was stored first; approval names the stored one and
+            this one was not stored
           content:
             application/json:
                 schema:
@@ -3988,11 +4213,13 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
-          description: 'HASH_MISMATCH: the body no longer names what the controller holds'
+          description: 'HASH_MISMATCH: the body no longer names what the controller holds; WORKFLOW_NOT_OPTED_IN: the version does not set preapproved_for_automation; APPROVAL_CHANGED: the record changed after the approve decided and no approval is stored. Nothing was stored'
         '422':
           description: NOT_APPROVABLE
         '500':
           description: 'AUDIT_UNAVAILABLE: nothing was changed'
+        '503':
+          description: 'APPROVAL_STORE_UNAVAILABLE: the approval could not be stored after its audit event, and the controller tries to record a content_approval.approve_not_stored event; or it could not be confirmed as stored (the record could not be read back), and no approve_not_stored event is written: read the approvals before approving again'
 
   /automation/approvals/workflows/{id}/{version}/{approval_hash}:
     delete:
@@ -4354,8 +4581,11 @@ paths:
       description: >-
         Loads the exact stored version, resolves every library script its script
         steps reference (nested steps included) in the workflow tenant's library,
-        and returns a WebAuthn challenge over its envelope (tenant, name, version,
-        canonical content hash, script bindings, nonce and expiry). Requires workflow:publish at strong assurance, a
+        binds every workflow it calls (at any depth) to the highest version the
+        workflow tenant holds of it that is not deprecated and whose publication
+        verifies now, and returns a
+        WebAuthn challenge over its envelope (tenant, name, version, canonical
+        content hash, script bindings, workflow bindings, nonce and expiry). Requires workflow:publish at strong assurance, a
         cookie-authenticated web session and a registered passkey. The signer must
         hold workflow:publish in the workflow's tenant.
         A workflow named script-run-<id> is refused with 409 SCRIPT_RUN_WORKFLOW_RESERVED.
@@ -4398,6 +4628,8 @@ paths:
                               script_id: {type: string}
                               script_version: {type: string}
                               approval_hash: {type: string}
+                        workflow_bindings:
+                          $ref: '#/components/schemas/WorkflowBindings'
                     timestamp:
                       type: string
                       format: date-time
@@ -4414,7 +4646,14 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
-          description: 'NO_CREDENTIALS: enroll a passkey first'
+          description: >-
+            NO_CREDENTIALS (enroll a passkey first) or WORKFLOW_REFERENCE_UNRESOLVED
+            (a workflow the version calls has no stored version that is not
+            deprecated and whose publication verifies in the workflow's tenant, or
+            is called by workflow_path or by no name, or the version calls more
+            than 64 distinct workflows; the message names the called workflow
+            where there is one to name, a called workflow with no version that
+            verifies or a script-run-* name; no ceremony is started)
         '503':
           description: WEBAUTHN_NOT_CONFIGURED or the workflow engine is not available
 
@@ -4423,17 +4662,23 @@ paths:
       summary: Finish publishing a workflow version
       description: >-
         Takes the WebAuthn assertion produced for the begin challenge. The
-        controller reloads the version and resolves its script references again,
-        rebuilds the envelope from the current canonical hash and script bindings
-        and refuses with 409 VERSION_CHANGED if it no longer equals the issued one
-        (the version or a referenced library version changed since begin; a
-        reference that no longer resolves is 400 SCRIPT_REFERENCE_UNRESOLVED),
-        verifies the assertion under the account's registered credential and
-        stores it, with the script bindings, as the version's publication. The
+        controller reloads the version and resolves its script references and
+        its called workflows again, rebuilds the envelope from the current
+        canonical hash, script bindings and workflow bindings and refuses with 409
+        VERSION_CHANGED if it no longer equals the issued one (the version, a
+        referenced library version or the bound version of a called workflow
+        changed since begin; a script reference that no longer resolves is 400
+        SCRIPT_REFERENCE_UNRESOLVED, a called workflow with no version that
+        verifies any more is 409 WORKFLOW_REFERENCE_UNRESOLVED), verifies the
+        assertion under the account's registered credential and stores it, with
+        the script and workflow bindings, as the version's publication. The
         controller holds no workflow-signing key. A publication is re-verified at
         every evaluation and start, applies no maximum age, and stops verifying
-        when the version changes or moves tenant, when its stored script bindings
-        differ from the signed ones, when the signing passkey is no longer
+        when the version changes or moves tenant, when its stored script or
+        workflow bindings differ from the signed ones, when its workflow bindings
+        do not name exactly the workflows the version calls (a calling version
+        published before workflow bindings were signed names none: publish it
+        again), when the signing passkey is no longer
         registered to the signer, when the controller holds no record of the
         signer account, or when an administrator revoked what the signer set up
         (a publication whose ceremony began before the revocation, or within
@@ -4471,6 +4716,8 @@ paths:
                         content_hash: {type: string}
                         signer_account_id: {type: string}
                         signed_at: {type: string, format: date-time}
+                        workflow_bindings:
+                          $ref: '#/components/schemas/WorkflowBindings'
                     timestamp:
                       type: string
                       format: date-time
@@ -4483,7 +4730,7 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
-          description: VERSION_CHANGED or INVALID_ENVELOPE
+          description: VERSION_CHANGED, INVALID_ENVELOPE or WORKFLOW_REFERENCE_UNRESOLVED
         '429':
           description: THROTTLED
   /workflows/{id}/share:
@@ -4494,7 +4741,11 @@ paths:
         descendant of the caller's tenant, or moves the pin of an existing share.
         Acts in the caller's own resolved tenant. Requires workflow:share at strong
         assurance with a presence tap; an API key is refused. The version must be
-        stored in the caller's tenant and its publication must verify there now.
+        stored in the caller's tenant and its publication must verify there now. A
+        version that calls other workflows must bind them in its publication, and each
+        bound version must verify (409 WORKFLOW_NOT_SHAREABLE, 409
+        WORKFLOW_PUBLICATION_NOT_VERIFIED, or 503 when a bound version cannot be read): a
+        run calls each workflow at the version its publication binds, from the owner tenant.
         Audit action workflow.share under the owner tenant, recorded before the
         share record is written. A workflow named script-run-<id> is refused with 409
         SCRIPT_RUN_WORKFLOW_RESERVED.
@@ -4539,6 +4790,11 @@ paths:
           description: WORKFLOW_VERSION_NOT_PUBLISHED or WORKFLOW_PUBLICATION_NOT_VERIFIED
         '500':
           description: AUDIT_ERROR (nothing changed)
+        '503':
+          description: >-
+            Sharing is not available: publication verification is not wired, the root
+            tenant cannot be resolved, or a version the publication binds cannot be read
+            (nothing changed)
     delete:
       summary: Withdraw the share of a workflow
       description: >-
@@ -5064,12 +5320,102 @@ components:
           items: {type: object}
         publication:
           type: object
-          description: The stored publication of this version; absent for a version a descendant reads through a share
+          description: >-
+            The stored publication of this version; absent for a version a
+            descendant reads through a share. Its workflow_bindings (absent when
+            the version calls no workflow) are the called workflow versions it
+            binds.
           additionalProperties: true
+          properties:
+            workflow_bindings:
+              $ref: '#/components/schemas/WorkflowBindings'
         preapproved_for_automation: {type: boolean}
         signature:
           type: object
           additionalProperties: true
+    WorkflowBindings:
+      type: array
+      description: >-
+        One entry per workflow the version calls, at any depth of its definition
+        (workflow steps, error_workflow steps, composite components and
+        workflow-level error workflows; a workflow_name key inside step data such
+        as an http body is not a call), sorted by name: the highest version the
+        workflow's tenant held of it that was not deprecated and whose own
+        publication verified when the publisher tapped, with that version's
+        canonical content hash and, when that version calls workflows, the hash of
+        its own workflow bindings (bindings_hash), so the publication fixes the
+        version of every workflow at every depth. Signed by the passkey assertion; the begin answer
+        carries them so the publisher sees them before the passkey prompt. At most
+        64 entries: a version calling more distinct workflows is refused with 409
+        WORKFLOW_REFERENCE_UNRESOLVED. Never null in the publish answers; an empty
+        array when the version calls no workflow.
+      items:
+        type: object
+        properties:
+          name: {type: string}
+          version: {type: string}
+          content_hash: {type: string, description: Lowercase hex SHA-256 canonical content hash}
+          bindings_hash:
+            type: string
+            description: >-
+              Lowercase hex SHA-256 of the canonical JSON of the bound version's own
+              workflow_bindings (sorted by name). Absent when the bound version calls
+              no workflow. A start of the calling version, and a call its run reaches,
+              is refused while the hash of the bound version's own workflow_bindings
+              is not this one; a binding without it of a version that calls workflows
+              is refused too: publish the calling version again.
+    PublicationState:
+      type: object
+      description: >-
+        Whether a published version's publication verifies now, its bound versions
+        at every depth included, and when it does not, why and what to publish. On a
+        workflow list entry (absent for a version with no publication and for an entry
+        an ancestor shares), on a trigger list entry and a trigger read
+        (pinned_publication, for an
+        enabled trigger with a pinned version, other than a script's one-step workflow
+        or a pinned version that cannot be read), on a trigger's last_fire (when the
+        fire has one), and on a
+        start refusal (publication, or error.details.publication on the automation
+        grant route). called and publish_first are present only for a caller that
+        acts in the tenant that holds the version and, on the automation grant route
+        and for a start, a trigger run now or a trigger list or read through the relay, only when the run's authority (the grant's
+        creator, the trigger's owner, or the person or API key) holds workflow:list
+        there now; a client of a share is never given a state. A trigger answer that may
+        not name called workflows also carries no last_fire.runs[].error_detail, which
+        names steps. Without them, revoked
+        reads not_verified. A computed state is kept for 30 seconds for the lists and
+        a trigger's refusals; a start never decides on it.
+      required: [verifies]
+      properties:
+        verifies: {type: boolean}
+        reason:
+          type: string
+          enum: [not_published, calls_not_bound, called_not_verified, called_bindings_hash_missing,
+            called_bindings_changed, calls_over_limit, revoked, not_verified, unavailable, pinned_content_changed]
+          description: Why it does not verify; absent when it does
+        called:
+          type: object
+          description: The called workflow the reason is about and the version bound
+          properties:
+            name: {type: string}
+            version: {type: string}
+        publish_first:
+          type: array
+          description: >-
+            The workflows to publish before this version is published again: in
+            this order, bottom up, for the reasons about a bound version; for
+            calls_not_bound and not_published, in no particular order, the called
+            workflows with no published version that verifies now, with no version
+            (only the newest 16 versions of each are checked, and one with more
+            versions, none of those verifying, is not listed)
+          items:
+            type: object
+            properties:
+              name: {type: string}
+              version: {type: string}
+        message:
+          type: string
+          description: The same in one sentence; it names no workflow when called and publish_first are absent
     WorkflowOrigin:
       type: object
       description: Who holds the workflow, present only when it is not the caller's own entry in its own tenant
@@ -5478,6 +5824,55 @@ components:
               allowed_values:
                 type: array
                 items: {type: string}
+    RunSignature:
+      type: object
+      description: >-
+        A person's signature over one run now of a library script (optional; a run
+        without one is unchanged). The signed envelope has shell library-script-run and
+        content operatorpayload.LibraryRunContent (script id, SHA-256 of the script
+        version's exact bytes, its interpreter, the parameter inputs plus the static
+        defaults of declared parameters with no input; never a DNA or admin-bound
+        value); POST /operator-payload/sign/begin with library_run builds it. The
+        controller rebuilds the envelope from the run it starts, verifies the proof as
+        the caller's (an X.509 certificate bound to the caller's account, chain,
+        payload-signing marker and revocation checked, or a passkey registered to the
+        caller's account; the account holds operator-payload:sign) and claims the nonce
+        once in its durable store. The signature goes to a locked steward that declares
+        it can run a library script while locked; a locked steward not in targets is
+        sent nothing (job result_code locked_run_unsigned). The API accepts it; no client
+        sends it yet.
+      required: [targets, nonce, expires_at]
+      properties:
+        targets:
+          type: array
+          minItems: 1
+          items: {type: string}
+          description: The steward ids the person signed for
+        nonce:
+          type: string
+          description: Single use
+        expires_at:
+          type: string
+          format: date-time
+          description: RFC3339; in the future and at most 5 minutes from now
+        execution_context:
+          type: string
+          description: Must be empty; a run now of a library script delivers none
+        x509:
+          type: object
+          description: Exactly one of x509 or webauthn
+          properties:
+            algorithm: {type: string}
+            value: {type: string}
+            public_key: {type: string, description: The operator certificate PEM}
+        webauthn:
+          type: object
+          description: The raw assertion sign/finish returns
+          properties:
+            authenticator_data: {type: string, format: byte}
+            client_data_json: {type: string, format: byte}
+            signature: {type: string, format: byte}
+            credential_id: {type: string, format: byte}
     ScriptRunWorkflowEnvelope:
       type: object
       properties:
@@ -5517,12 +5912,12 @@ components:
         effective:
           type: array
           items: {type: string}
-        set_by: {type: string, description: Only for state edited, not for a version held through a share}
-        set_at: {type: string, format: date-time, description: Only for state edited, not for a version held through a share}
+        set_by: {type: string, description: "Only for state edited, not for a version held through a share"}
+        set_at: {type: string, format: date-time, description: "Only for state edited, not for a version held through a share"}
         revision: {type: integer}
         approval_hash: {type: string}
         content_hash: {type: string, description: Canonical content hash of the version the list is bound to}
-        editable: {type: boolean, description: True when the caller may set this list (its own tenant's version and workflow:write held)}
+        editable: {type: boolean, description: "True when the caller may set this list (its own tenant's version and workflow:write held)"}
     WorkflowVersionPermissionsEnvelope:
       type: object
       properties:
@@ -5554,10 +5949,6 @@ components:
           description: End date of the grant; absent for a grant with no expiry
         revoked_at: {type: string, format: date-time}
         revoked_by: {type: string}
-          description: https only, a host, no user information, no template
-        tenant_id:
-          type: string
-          description: Defaults to the caller's tenant; required for a root-scoped caller
     AutomationGrantCreateRequest:
       type: object
       required: [name]
@@ -5658,13 +6049,7 @@ components:
           type: string
           description: Present on workflow entries
         approval:
-          type: object
-          properties:
-            approved_by: {type: string}
-            approved_at: {type: string}
-            method:
-              type: string
-              enum: [approve-tap, signature, workflow-publish]
+          $ref: '#/components/schemas/AutomationApprovalInfo'
         note:
           type: string
           description: >-
@@ -5674,6 +6059,45 @@ components:
             example "# cfgms-preapproved: automation", or "REM cfgms-preapproved: automation"
             for cmd) before an automation grant runs the version, or, for an invalid
             header, says the header is not valid without quoting it.
+        outcome:
+          type: string
+          enum: [approved, renewed, already_approved]
+          description: >-
+            Present only on an approve answer. approved: no approval was stored and
+            the caller's is stored now. renewed: the stored script approval no longer
+            counted as a person's tap and the caller's replaced it (replaced names it).
+            already_approved: the stored approval still counts and was kept (approval
+            names it); the caller's was not written. When it was already stored when
+            the approve decided, no audit event was recorded; when it was stored
+            during the approve, the caller's approve event is already recorded and an
+            approve_not_stored event was attempted. A workflow
+            approval counts while it is stored, so a workflow answer is never renewed.
+        replaced:
+          $ref: '#/components/schemas/AutomationApprovalInfo'
+        counts_for_run_now:
+          type: boolean
+          description: >-
+            Present on a script list entry that has an approval: whether the stored
+            approval still counts as a person's tap, which run now and the version's
+            one-step workflow under a trigger or grant need. It is not the evaluator
+            state: in approve mode, and in signed mode when the owner tenant trusts no
+            keys or the version carries no signature, a workflow's script step counts a
+            stored approval by its presence. Another person approving the version again renews an
+            approval that does not count.
+        run_now_reason:
+          type: string
+          description: >-
+            Why the approval does not count, when counts_for_run_now is false: "its
+            approver's tap no longer counts", or "whether its approver's tap counts
+            could not be decided".
+    AutomationApprovalInfo:
+      type: object
+      properties:
+        approved_by: {type: string}
+        approved_at: {type: string}
+        method:
+          type: string
+          enum: [approve-tap, signature, workflow-publish]
     AutomationLibraryMode:
       type: object
       properties:

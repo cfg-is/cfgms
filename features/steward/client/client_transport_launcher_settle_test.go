@@ -44,6 +44,14 @@ func (f launcherFixture) holdSettleWait(t *testing.T) (waits <-chan time.Duratio
 	}
 }
 
+// startAcceptedLauncherConvergence is what the config-apply path does for a
+// newly accepted config fetch declaring launcher desired: it observes the
+// declaration and starts the convergence run for it.
+func (f launcherFixture) startAcceptedLauncherConvergence(desired string) {
+	newer := f.c.launcherConverge.observeFetched(f.c.configFetchSeq.Add(1), desired, false)
+	f.c.startLauncherConvergence(newer, desired, false)
+}
+
 // awaitSettleWait returns the duration of the next settle wait the
 // config-apply path starts, bounded.
 func awaitSettleWait(t *testing.T, waits <-chan time.Duration) time.Duration {
@@ -143,16 +151,16 @@ func TestSyncConfigNow_LauncherSettleWaitEndsWithTheClient(t *testing.T) {
 }
 
 // TestStartLauncherConvergence_SupersededDeclarationAfterTheSettleWait: a
-// config-apply convergence that waited acts only if no later config apply
-// came in meanwhile; the latest declaration decides.
+// config-apply convergence that waited acts only if no later one was started
+// and its declaration is still the latest one; the latest declaration decides.
 func TestStartLauncherConvergence_SupersededDeclarationAfterTheSettleWait(t *testing.T) {
 	t.Run("halted during the wait", func(t *testing.T) {
 		f := validLauncherFixture(t)
 		waits, fire := f.holdSettleWait(t)
-		f.c.startLauncherConvergence(placeVersion, false)
+		f.startAcceptedLauncherConvergence(placeVersion)
 		awaitSettleWait(t, waits)
 
-		f.c.startLauncherConvergence("", false) // the rollout is halted
+		f.startAcceptedLauncherConvergence("") // the rollout is halted
 
 		fire()
 		f.waitLauncherConvergence(t)
@@ -162,14 +170,14 @@ func TestStartLauncherConvergence_SupersededDeclarationAfterTheSettleWait(t *tes
 	t.Run("declared again during the wait", func(t *testing.T) {
 		f := validLauncherFixture(t)
 		waits, fire := f.holdSettleWait(t)
-		f.c.startLauncherConvergence(placeVersion, false)
+		f.startAcceptedLauncherConvergence(placeVersion)
 		awaitSettleWait(t, waits)
-		f.c.startLauncherConvergence(placeVersion, false)
+		f.startAcceptedLauncherConvergence(placeVersion)
 		awaitSettleWait(t, waits)
 
 		fire()
 		f.waitLauncherConvergence(t)
-		require.Len(t, f.launcherRequests(), 1, "the latest config apply alone fetches")
+		require.Len(t, f.launcherRequests(), 1, "only the latest started run fetches")
 		f.assertLauncherPlaced(t, placeVersion)
 	})
 }
@@ -180,7 +188,7 @@ func TestStartLauncherConvergence_SupersededDeclarationAfterTheSettleWait(t *tes
 func TestStartLauncherConvergence_StewardBinaryUpgradeRecheckedAfterTheSettleWait(t *testing.T) {
 	f := validLauncherFixture(t)
 	waits, fire := f.holdSettleWait(t)
-	f.c.startLauncherConvergence(placeVersion, false)
+	f.startAcceptedLauncherConvergence(placeVersion)
 	awaitSettleWait(t, waits)
 
 	upgradeDone := f.c.stewardBinaryUpgradeStarted()

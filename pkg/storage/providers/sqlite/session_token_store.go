@@ -12,6 +12,7 @@ import (
 
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/session"
+	"github.com/cfgis/cfgms/pkg/storage/providers/internal/sqlstore"
 )
 
 // SQLiteSessionTokenStore implements pkg/session.Store using SQLite.
@@ -25,10 +26,23 @@ type SQLiteSessionTokenStore struct {
 	// proofPurgeInterval is the minimum gap between two purges.
 	lastProofPurge     atomic.Int64
 	proofPurgeInterval time.Duration
+
+	// lastSessionPurge is the unix time of the last purge of rows past their absolute
+	// expiry; sessionPurgeInterval is the minimum gap between two such purges and
+	// sessionPurgeBatch the most rows one purge removes (a test may lower both).
+	lastSessionPurge     atomic.Int64
+	sessionPurgeInterval time.Duration
+	sessionPurgeBatch    int
 }
 
-// defaultProofPurgeInterval bounds how often ReserveProofID sweeps expired proof IDs.
-const defaultProofPurgeInterval = 30 * time.Second
+const (
+	// defaultProofPurgeInterval bounds how often ReserveProofID sweeps expired proof IDs.
+	defaultProofPurgeInterval = 30 * time.Second
+	// defaultSessionPurgeInterval bounds how often Set and Rotate sweep rows past their
+	// absolute expiry, and defaultSessionPurgeBatch how many rows one sweep removes.
+	defaultSessionPurgeInterval = 30 * time.Second
+	defaultSessionPurgeBatch    = 1000
+)
 
 // Compile-time assertion.
 var _ session.Store = (*SQLiteSessionTokenStore)(nil)
@@ -36,7 +50,12 @@ var _ session.Store = (*SQLiteSessionTokenStore)(nil)
 // NewSessionTokenStore wraps an already-opened, schema-initialised *sql.DB as a session.Store.
 // The caller retains ownership of db and must call db.Close() when done.
 func NewSessionTokenStore(db *sql.DB) *SQLiteSessionTokenStore {
-	return &SQLiteSessionTokenStore{db: db, proofPurgeInterval: defaultProofPurgeInterval}
+	return &SQLiteSessionTokenStore{
+		db:                   db,
+		proofPurgeInterval:   defaultProofPurgeInterval,
+		sessionPurgeInterval: defaultSessionPurgeInterval,
+		sessionPurgeBatch:    defaultSessionPurgeBatch,
+	}
 }
 
 // Close closes the underlying database connection. Only call this when the
@@ -52,9 +71,14 @@ func (s *SQLiteSessionTokenStore) Close() error {
 // Set creates the Session under the given token hash (SHA-256 hex); it is used only
 // when a session is first issued. The raw token is never passed to this method;
 // callers must hash via session.HashToken. Writes to an existing session must use
-// Update so they cannot resurrect a revoked session.
+// Update so they cannot resurrect a revoked session. A successful Set may purge rows
+// past their absolute expiry (see purgeExpiredSessions).
 func (s *SQLiteSessionTokenStore) Set(ctx context.Context, tokenHash string, sess *session.Session) error {
-	return s.upsert(ctx, tokenHash, sess, false)
+	if err := s.upsert(ctx, tokenHash, sess, false); err != nil {
+		return err
+	}
+	s.maybePurgeExpiredSessions(ctx)
+	return nil
 }
 
 // Update writes to an existing session (activity sync, token rotation, elevation).
@@ -155,6 +179,7 @@ func upsertOn(ctx context.Context, db sqlExecer, tokenHash string, sess *session
 // so the transaction takes SQLite's write lock before reading anything and is
 // serialized with a concurrent Delete of the same session: Delete either commits first
 // (the UPDATE matches no row and nothing is written) or after (and removes both rows).
+// A successful Rotate may purge rows past their absolute expiry after its commit.
 func (s *SQLiteSessionTokenStore) Rotate(ctx context.Context, prevHash, newHash string, sess *session.Session, prevExpiry time.Time) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -189,6 +214,7 @@ func (s *SQLiteSessionTokenStore) Rotate(ctx context.Context, prevHash, newHash 
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("sqlite: session token rotate: commit failed: %w", err)
 	}
+	s.maybePurgeExpiredSessions(ctx)
 	return nil
 }
 
@@ -378,15 +404,9 @@ func (s *SQLiteSessionTokenStore) ReserveProofID(ctx context.Context, id string,
 	return n == 1, nil
 }
 
-// purgeProofIDs deletes expired proof IDs, at most once per proofPurgeInterval per
-// store: the compare-and-swap on lastProofPurge lets one caller win each interval.
+// purgeProofIDs deletes expired proof IDs, at most once per proofPurgeInterval per store.
 func (s *SQLiteSessionTokenStore) purgeProofIDs(ctx context.Context, now time.Time) {
-	last := s.lastProofPurge.Load()
-	interval := s.proofPurgeInterval
-	if interval <= 0 {
-		interval = defaultProofPurgeInterval
-	}
-	if now.Unix()-last < int64(interval/time.Second) || !s.lastProofPurge.CompareAndSwap(last, now.Unix()) {
+	if !sqlstore.PurgeDue(&s.lastProofPurge, s.proofPurgeInterval, defaultProofPurgeInterval, now.Unix()) {
 		return
 	}
 	// Best-effort: a failed purge only leaves expired rows for the next one and must
@@ -395,4 +415,51 @@ func (s *SQLiteSessionTokenStore) purgeProofIDs(ctx context.Context, now time.Ti
 		logging.ForComponent("storage_sqlite").Warn("Failed to purge expired session proof ids",
 			"error", logging.SanitizeLogValue(err.Error()))
 	}
+}
+
+// maybePurgeExpiredSessions runs purgeExpiredSessions at most once per
+// sessionPurgeInterval per store. It is best-effort: a failure is logged and leaves the
+// rows for a later purge, and never changes the result of the Set or Rotate that ran it.
+func (s *SQLiteSessionTokenStore) maybePurgeExpiredSessions(ctx context.Context) {
+	now := time.Now()
+	if !sqlstore.PurgeDue(&s.lastSessionPurge, s.sessionPurgeInterval, defaultSessionPurgeInterval, now.Unix()) {
+		return
+	}
+	batch := s.sessionPurgeBatch
+	if batch <= 0 {
+		batch = defaultSessionPurgeBatch
+	}
+	if _, err := s.purgeExpiredSessions(ctx, now, batch); err != nil {
+		logging.ForComponent("storage_sqlite").Warn("Failed to purge expired session tokens",
+			"error", logging.SanitizeLogValue(err.Error()))
+	}
+}
+
+// purgeExpiredSessions removes at most batch rows whose absolute expiry is before now
+// and returns how many it removed. All rows of a session share its absolute expiry, so
+// they all become removable together (a batch may still split them over two purges), and
+// a rotated-away row of a live session stays until then (Update keeps a row's
+// hash_expires_at on conflict, so removing it earlier would let a later Update write
+// that hash again as a current one).
+//
+// absolute_expires_at is RFC 3339 text with trailing zeros trimmed: ordered as text
+// across whole seconds, not inside one ("...:05Z" sorts after "...:05.5Z"). The cutoff
+// is therefore now truncated to its second, without fraction or zone, so a row matches
+// only when its second is before now's; a row that expires within the current second
+// waits for a later purge and a row whose expiry is still ahead is never removed.
+func (s *SQLiteSessionTokenStore) purgeExpiredSessions(ctx context.Context, now time.Time, batch int) (int64, error) {
+	cutoff := now.UTC().Format("2006-01-02T15:04:05")
+	result, err := s.db.ExecContext(ctx, `
+		DELETE FROM session_token_records WHERE token_hash IN (
+			SELECT token_hash FROM session_token_records
+			WHERE absolute_expires_at < ?
+			LIMIT ?)`, cutoff, batch)
+	if err != nil {
+		return 0, fmt.Errorf("sqlite: session token purge failed: %w", err)
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("sqlite: session token purge: rows affected: %w", err)
+	}
+	return n, nil
 }

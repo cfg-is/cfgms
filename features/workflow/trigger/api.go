@@ -15,6 +15,7 @@ import (
 
 	"github.com/gorilla/mux"
 
+	"github.com/cfgis/cfgms/features/workflow"
 	"github.com/cfgis/cfgms/pkg/logging"
 )
 
@@ -22,6 +23,48 @@ import (
 type APIHandler struct {
 	logger         *logging.ModuleLogger
 	triggerManager TriggerManager
+	// pinnedPublication returns the publication state of the pinned version of each
+	// enabled trigger the list and get answer (SetPinnedPublication); nil answers none.
+	pinnedPublication PinnedPublicationFunc
+	// namesWorkflows is the rule for the called workflow names in every trigger
+	// answer (SetNamesWorkflows).
+	namesWorkflows NamesWorkflowsFunc
+}
+
+// PinnedPublicationFunc returns a function, for one answer, that gives the publication
+// state of a trigger's pinned version: why it does not verify and which called workflows
+// to publish first, or nil when there is nothing to say.
+type PinnedPublicationFunc func(ctx context.Context) func(*Trigger) *workflow.PublicationState
+
+// SetPinnedPublication wires the publication state the trigger list and get show for
+// each enabled trigger (listedTrigger.PinnedPublication).
+func (api *APIHandler) SetPinnedPublication(fn PinnedPublicationFunc) { api.pinnedPublication = fn }
+
+// listedTrigger is one trigger of the list or get answer: the trigger and, for an
+// enabled trigger with a pinned version, that version's publication state.
+type listedTrigger struct {
+	*Trigger
+	PinnedPublication *workflow.PublicationState `json:"pinned_publication,omitempty"`
+}
+
+// listedTriggers is triggers as the list and get answer r (answeredTrigger): each
+// enabled (active) trigger carries the publication state of its pinned version when
+// api.pinnedPublication says one, because such a trigger fails with nobody watching.
+func (api *APIHandler) listedTriggers(r *http.Request, triggers []*Trigger) []listedTrigger {
+	var stateOf func(*Trigger) *workflow.PublicationState
+	if api.pinnedPublication != nil {
+		stateOf = api.pinnedPublication(r.Context())
+	}
+	named := api.namesFor(r)
+	out := make([]listedTrigger, 0, len(triggers))
+	for _, t := range triggers {
+		item := listedTrigger{Trigger: answeredTrigger(t, named)}
+		if stateOf != nil && t.Status == TriggerStatusActive && t.WorkflowVersion != "" {
+			item.PinnedPublication = visibleState(named, t.TenantID, stateOf(t))
+		}
+		out = append(out, item)
+	}
+	return out
 }
 
 // NewAPIHandler creates a new API handler for triggers
@@ -100,7 +143,7 @@ func (api *APIHandler) handleCreateTrigger(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	api.sendJSONResponse(w, http.StatusCreated, withoutHistory(&trigger))
+	api.sendJSONResponse(w, http.StatusCreated, answeredTrigger(&trigger, api.namesFor(r)))
 	logger.InfoCtx(ctx, "Trigger created successfully via API",
 		"trigger_id", logging.SanitizeLogValue(trigger.ID))
 }
@@ -126,7 +169,7 @@ func (api *APIHandler) handleListTriggers(w http.ResponseWriter, r *http.Request
 	}
 
 	response := map[string]interface{}{
-		"triggers": triggers,
+		"triggers": api.listedTriggers(r, triggers),
 		"count":    len(triggers),
 	}
 
@@ -162,7 +205,7 @@ func (api *APIHandler) handleGetTrigger(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	api.sendJSONResponse(w, http.StatusOK, withoutHistory(trigger))
+	api.sendJSONResponse(w, http.StatusOK, api.listedTriggers(r, []*Trigger{trigger})[0])
 }
 
 // handleUpdateTrigger updates an existing trigger
@@ -201,7 +244,7 @@ func (api *APIHandler) handleUpdateTrigger(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	api.sendJSONResponse(w, http.StatusOK, withoutHistory(&trigger))
+	api.sendJSONResponse(w, http.StatusOK, answeredTrigger(&trigger, api.namesFor(r)))
 	logger.InfoCtx(ctx, "Trigger updated successfully via API",
 		"trigger_id", logging.SanitizeLogValue(triggerID))
 }
@@ -242,7 +285,7 @@ func (api *APIHandler) handleClaimTrigger(w http.ResponseWriter, r *http.Request
 		api.sendErrorResponse(w, http.StatusInternalServerError, "Failed to claim trigger", nil)
 		return
 	}
-	api.sendJSONResponse(w, http.StatusOK, withoutHistory(claimed))
+	api.sendJSONResponse(w, http.StatusOK, answeredTrigger(claimed, api.namesFor(r)))
 }
 
 // removedTriggerFields are request fields a release removed, with the message a body
@@ -305,7 +348,7 @@ func (api *APIHandler) sendSetupError(w http.ResponseWriter, err error) bool {
 		status = http.StatusNotFound
 	case errors.Is(err, ErrNotTriggerOwner), errors.Is(err, ErrTriggerRevoked), errors.Is(err, ErrTriggerChanged):
 		status = http.StatusConflict
-	case errors.Is(err, ErrSetupAuditUnavailable):
+	case errors.Is(err, ErrSetupAuditUnavailable), errors.Is(err, ErrSetupCheckUnavailable):
 		status = http.StatusServiceUnavailable
 	default:
 		return false
@@ -313,10 +356,11 @@ func (api *APIHandler) sendSetupError(w http.ResponseWriter, err error) bool {
 	message := err.Error()
 	code := setupReason(err)
 	var se *SetupError
+	var publication *workflow.PublicationState
 	if errors.As(err, &se) {
-		message = se.Message
+		message, publication = se.Message, se.Publication
 	}
-	api.sendCodedErrorResponse(w, status, message, code)
+	api.sendRefusal(w, status, message, code, publication)
 	return true
 }
 
@@ -417,23 +461,18 @@ func (api *APIHandler) handleExecuteTrigger(w http.ResponseWriter, r *http.Reque
 			logger.WarnCtx(ctx, "Failed to decode execution data", "error", logging.SanitizeLogValue(err.Error()))
 		}
 	}
+	// A person's run signature belongs only to that person's own run now of a
+	// library script (POST /workflows/script-run-<id>/execute); a trigger's run is
+	// never one, so a run now that sends one is refused, not run without it.
+	if _, signed := executionData["run_signature"]; signed {
+		api.sendCodedErrorResponse(w, http.StatusForbidden,
+			"a trigger's run never carries a run signature", "RUN_SIGNATURE_NOT_ALLOWED")
+		return
+	}
 
 	execution, err := api.triggerManager.ExecuteTrigger(ctx, triggerID, executionData)
 	if err != nil {
-		if api.sendSetupError(w, err) {
-			return
-		}
-		if reason := FireRefusalReason(err); reason != "" {
-			logger.WarnCtx(ctx, "Trigger run-now refused", "reason", logging.SanitizeLogValue(reason))
-			api.sendCodedErrorResponse(w, http.StatusConflict, "The trigger may not start a run now", reason)
-			return
-		}
-		if strings.Contains(err.Error(), "not found") {
-			api.sendErrorResponse(w, http.StatusNotFound, "Trigger not found", nil)
-		} else {
-			logger.ErrorCtx(ctx, "Failed to execute trigger", "trigger_id", logging.SanitizeLogValue(triggerID), "error", logging.SanitizeLogValue(err.Error()))
-			api.sendErrorResponse(w, http.StatusInternalServerError, "Failed to execute trigger", nil)
-		}
+		api.sendExecuteTriggerError(w, r, logger, triggerID, err)
 		return
 	}
 
@@ -442,6 +481,29 @@ func (api *APIHandler) handleExecuteTrigger(w http.ResponseWriter, r *http.Reque
 	logger.InfoCtx(ctx, "Trigger executed successfully via API",
 		"trigger_id", logging.SanitizeLogValue(triggerID),
 		"execution_id", logging.SanitizeLogValue(execution.ID))
+}
+
+// sendExecuteTriggerError answers a run now that ExecuteTrigger refused or failed: a
+// set-up error, a fire refusal (with the publication state the caller may read), a
+// trigger that is not found, or a failure.
+func (api *APIHandler) sendExecuteTriggerError(w http.ResponseWriter, r *http.Request, logger *logging.ModuleLogger, triggerID string, err error) {
+	ctx := r.Context()
+	if api.sendSetupError(w, err) {
+		return
+	}
+	var refused *FireRefusedError
+	if errors.As(err, &refused) && refused.Reason != "" {
+		logger.WarnCtx(ctx, "Trigger run-now refused", "reason", logging.SanitizeLogValue(refused.Reason))
+		publication := visibleState(api.namesFor(r), refused.Tenant, refused.Publication)
+		api.sendRefusal(w, http.StatusConflict, "The trigger may not start a run now", refused.Reason, publication)
+		return
+	}
+	if strings.Contains(err.Error(), "not found") {
+		api.sendErrorResponse(w, http.StatusNotFound, "Trigger not found", nil)
+		return
+	}
+	logger.ErrorCtx(ctx, "Failed to execute trigger", "trigger_id", logging.SanitizeLogValue(triggerID), "error", logging.SanitizeLogValue(err.Error()))
+	api.sendErrorResponse(w, http.StatusInternalServerError, "Failed to execute trigger", nil)
 }
 
 // handleGetTriggerExecutions retrieves execution history for a trigger
@@ -605,6 +667,22 @@ func (api *APIHandler) sendCodedErrorResponse(w http.ResponseWriter, statusCode 
 	})
 }
 
+// sendRefusal is sendCodedErrorResponse with, when publication is not nil, the
+// "publication" field: why the version does not verify and which called workflows to
+// publish first.
+func (api *APIHandler) sendRefusal(w http.ResponseWriter, statusCode int, message, code string, publication *workflow.PublicationState) {
+	if publication == nil {
+		api.sendCodedErrorResponse(w, statusCode, message, code)
+		return
+	}
+	api.sendJSONResponse(w, statusCode, map[string]interface{}{
+		"error":       message,
+		"code":        code,
+		"publication": publication,
+		"timestamp":   time.Now().Format(time.RFC3339),
+	})
+}
+
 // parseRFC3339Param returns the time v names, or nil when v is empty or not RFC 3339.
 func parseRFC3339Param(v string) *time.Time {
 	if v == "" {
@@ -615,13 +693,4 @@ func parseRFC3339Param(v string) *time.Time {
 		return nil
 	}
 	return &ts
-}
-
-// withoutHistory is t as answered to a caller: the fire history is listed only by the
-// executions route, so no trigger response carries recent_fires. The stored trigger is
-// not changed.
-func withoutHistory(t *Trigger) *Trigger {
-	c := *t
-	c.RecentFires = nil
-	return &c
 }

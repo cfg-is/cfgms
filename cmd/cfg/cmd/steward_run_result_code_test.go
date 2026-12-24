@@ -89,3 +89,45 @@ func TestStewardRunResult_PrintsDeduplicatedJob(t *testing.T) {
 	assert.True(t, strings.HasSuffix(lines[2], "not run: already queued"), lines[2])
 	assert.NotContains(t, output, "unrecognised result")
 }
+
+// A steward too old to run a library script while locked is named per device, with
+// the controller's detail when it sends one and the same sentence without it.
+func TestStewardRunResult_NamesStewardTooOldForLockedLibraryRun(t *testing.T) {
+	const sentence = "this steward's version cannot run a library script while it is locked down; update the steward"
+	output := runResultOutput(t, []map[string]interface{}{
+		{"job_id": "job-001", "device_id": "device-alpha", "status": "failed", "result_code": "locked_run_unsupported", "result_detail": sentence},
+		{"job_id": "job-002", "device_id": "device-beta", "status": "failed", "result_code": "locked_run_unsupported"},
+	})
+
+	lines := strings.Split(strings.TrimSpace(output), "\n")
+	require.Len(t, lines, 4)
+	for i, device := range map[int]string{2: "device-alpha", 3: "device-beta"} {
+		assert.True(t, strings.HasPrefix(lines[i], device), lines[i])
+		assert.True(t, strings.HasSuffix(lines[i], sentence), lines[i])
+	}
+	assert.NotContains(t, output, "unrecognised")
+}
+
+// A library script not sent to a locked steward because the run is unsigned, or
+// because the script declares a DNA-bound parameter, is named per device with the
+// controller's sentence, with or without the detail the controller sends.
+func TestStewardRunResult_NamesLockedRunRefusals(t *testing.T) {
+	for code, sentence := range map[string]string{
+		"locked_run_unsigned":      "a locked steward runs a library script only when the person who runs it signs that run",
+		"locked_run_dna_parameter": "a DNA-bound parameter cannot be signed for a locked steward",
+	} {
+		t.Run(code, func(t *testing.T) {
+			output := runResultOutput(t, []map[string]interface{}{
+				{"job_id": "job-001", "device_id": "device-alpha", "status": "failed", "result_code": code, "result_detail": sentence},
+				{"job_id": "job-002", "device_id": "device-beta", "status": "failed", "result_code": code},
+			})
+			lines := strings.Split(strings.TrimSpace(output), "\n")
+			require.Len(t, lines, 4)
+			for i, device := range map[int]string{2: "device-alpha", 3: "device-beta"} {
+				assert.True(t, strings.HasPrefix(lines[i], device), lines[i])
+				assert.True(t, strings.HasSuffix(lines[i], sentence), lines[i])
+			}
+			assert.NotContains(t, output, "unrecognised")
+		})
+	}
+}

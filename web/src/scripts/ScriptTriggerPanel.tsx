@@ -115,7 +115,7 @@ export default function ScriptTriggerPanel({ runWorkflow, selector, params }: Sc
             {form.kind === 'schedule' ? 'On a schedule' : 'On an event'}, runs workflow{' '}
             <code>{runWorkflow.workflow_id}</code> version <code>{runWorkflow.workflow_version}</code> on{' '}
             <code>{selector === '' ? '(no selector)' : selector}</code>
-            {paramText !== '' && <> with {paramText}</>}. You become its owner; your access to run it lets the trigger start.
+            {paramText !== '' && <> with {paramText}</>}. You become its owner; a later change to your access does not stop the trigger, only a revocation of what you set up does.
             The targets and values are stored on the trigger; an event never changes them.
           </p>
           <div className="cfg-push-field">

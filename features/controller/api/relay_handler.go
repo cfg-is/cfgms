@@ -67,6 +67,9 @@ type RelayHandler struct {
 	// liveness decides on every relay call whether the origin of the grant's run is
 	// still live (Epic #6900). Nil refuses every relay request.
 	liveness RunOriginChecker
+	// lockdown decides on every relay call whether the calling steward is locked
+	// down. Nil refuses every relay request.
+	lockdown cpInterfaces.LockdownChecker
 	// requestTimeout bounds each relayed request; the steward stops waiting for an
 	// answer after relayRequestTimeout.
 	requestTimeout time.Duration
@@ -104,6 +107,11 @@ type RunOriginChecker interface {
 // grant's run is still live (the controller's *Server). Unset, every relay request is
 // refused.
 func (h *RelayHandler) SetRunOriginChecker(c RunOriginChecker) { h.liveness = c }
+
+// SetLockdownChecker binds the predicate that says, on every relay call, whether the
+// calling steward is locked down (the one the dispatcher is given). Unset, every
+// relay request is refused.
+func (h *RelayHandler) SetLockdownChecker(c cpInterfaces.LockdownChecker) { h.lockdown = c }
 
 // SetTermSource binds the source of the fencing term stamped on each relay_response.
 func (h *RelayHandler) SetTermSource(src RelayTermSource) { h.terms = src }
@@ -185,9 +193,12 @@ const relayPathPrefix = "/api/v1/"
 //  2. Refuses a method, path or body a script may not relay.
 //  3. Validates the grant keyed on (deviceID, executionID) and builds a scoped,
 //     non-admin Principal holding exactly its scope's known permissions.
-//  4. Routes the embedded HTTP request through the REST handler, locked to the
-//     grant's tenant.
-//  5. Sends the response back as CommandRelayResponse.
+//  4. Builds the embedded HTTP request, locked to the grant's tenant.
+//  5. Refuses a steward that is locked down, read as the last step before the call
+//     is routed so the time between the state read and the routing is as short as
+//     possible.
+//  6. Routes the request through the REST handler.
+//  7. Sends the response back as CommandRelayResponse.
 func (h *RelayHandler) handleRelayEvent(ctx context.Context, event *cpTypes.Event) error {
 	if event.Type != cpTypes.EventRelayRequest {
 		return nil
@@ -217,6 +228,9 @@ func (h *RelayHandler) handleRelayEvent(ctx context.Context, event *cpTypes.Even
 			"path", logging.SanitizeLogValue(rr.path),
 			"error", logging.SanitizeLogValue(err.Error()))
 		return h.sendErrorResponse(ctx, rr.deviceID, rr.executionID, rr.seq, http.StatusInternalServerError)
+	}
+	if status := h.lockdownRefusal(ctx, rr); status != 0 {
+		return h.sendErrorResponse(ctx, rr.deviceID, rr.executionID, rr.seq, status)
 	}
 	return h.serveRelayRequest(ctx, rr, req)
 }
@@ -319,10 +333,12 @@ func relayPathAllowed(path string) bool {
 	return strings.HasPrefix(u.Path, relayPathPrefix) && strings.HasPrefix(pathpkg.Clean(u.Path)+"/", relayPathPrefix)
 }
 
-// relayPrincipal looks up the grant for (deviceID, executionID) and builds the
-// relay principal from it. On refusal it returns nil and the status to answer:
-// 403 for a missing, consumed or expired grant and for a run whose origin is no longer
-// live, 503 when the origin check or the run permission rule is not wired or fails.
+// relayPrincipal looks up the grant for (deviceID, executionID) and builds the relay
+// principal from it. On refusal it returns nil and the status to answer: 403 for a
+// missing, consumed or expired grant and for a run whose origin is no longer live,
+// 503 when the origin check or the run permission rule is not wired or fails. The
+// steward's state is not checked here: handleRelayEvent checks it after the request
+// is built, as the last step before routing (lockdownRefusal).
 func (h *RelayHandler) relayPrincipal(ctx context.Context, rr *relayRequest) (*Principal, int) {
 	grant, err := h.runManager.LookupGrant(rr.deviceID, rr.executionID)
 	if err != nil {
@@ -370,6 +386,48 @@ func (h *RelayHandler) relayPrincipal(ctx context.Context, rr *relayRequest) (*P
 	}, 0
 }
 
+// lockdownRefusal decides whether the calling steward may be served (Epic #6900),
+// read fresh on every call, as the last step before the call is routed: this keeps
+// the time between the state read and the routing as short as possible. It returns
+// 0 when the steward is not locked down; 403 when it is, after ending the grant for
+// good so no later call is served; 503 when the check is not wired or could not be
+// made (the grant is kept: the decision is made again on the next call).
+func (h *RelayHandler) lockdownRefusal(ctx context.Context, rr *relayRequest) int {
+	if h.lockdown == nil {
+		h.logger.Error("relay: steward state check not wired; refusing relay request",
+			"device_id", logging.SanitizeLogValue(rr.deviceID))
+		return http.StatusServiceUnavailable
+	}
+	locked, err := h.lockdown.IsLockedDown(ctx, rr.deviceID)
+	if err != nil {
+		h.logger.Error("relay: steward state could not be checked; refusing relay request",
+			"device_id", logging.SanitizeLogValue(rr.deviceID),
+			"execution_id", logging.SanitizeLogValue(rr.executionID),
+			"error", logging.SanitizeLogValue(err.Error()))
+		return http.StatusServiceUnavailable
+	}
+	if !locked {
+		return 0
+	}
+	h.logger.Warn("relay: the steward is locked down; grant ended",
+		"event", "relay_steward_locked",
+		"device_id", logging.SanitizeLogValue(rr.deviceID),
+		"execution_id", logging.SanitizeLogValue(rr.executionID))
+	h.endRefusedGrant(rr)
+	return http.StatusForbidden
+}
+
+// endRefusedGrant ends the grant of a refused call for good. A failure is logged: the
+// call is refused either way.
+func (h *RelayHandler) endRefusedGrant(rr *relayRequest) {
+	if err := h.runManager.EndGrant(rr.deviceID, rr.executionID); err != nil {
+		h.logger.Error("relay: ending the grant of a refused call failed",
+			"device_id", logging.SanitizeLogValue(rr.deviceID),
+			"execution_id", logging.SanitizeLogValue(rr.executionID),
+			"error", logging.SanitizeLogValue(err.Error()))
+	}
+}
+
 // originRefusal decides, before the principal is built, whether the origin of the
 // grant's run is still live (Epic #6900), read fresh on every call. It returns 0 when
 // it is; 403 when it is not, or the grant names no known origin (one stored before
@@ -398,12 +456,7 @@ func (h *RelayHandler) originRefusal(ctx context.Context, rr *relayRequest, gran
 		"device_id", logging.SanitizeLogValue(rr.deviceID),
 		"execution_id", logging.SanitizeLogValue(rr.executionID),
 		"reason", logging.SanitizeLogValue(reason))
-	if endErr := h.runManager.EndGrant(rr.deviceID, rr.executionID); endErr != nil {
-		h.logger.Error("relay: ending the grant of a revoked run failed",
-			"device_id", logging.SanitizeLogValue(rr.deviceID),
-			"execution_id", logging.SanitizeLogValue(rr.executionID),
-			"error", logging.SanitizeLogValue(endErr.Error()))
-	}
+	h.endRefusedGrant(rr)
 	return http.StatusForbidden
 }
 

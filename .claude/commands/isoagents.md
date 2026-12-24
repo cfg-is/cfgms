@@ -11,7 +11,7 @@ parameters:
 
 Show the status of all agent containers and FSM supervisor runs, and offer lifecycle actions (cleanup, review, logs).
 
-Headless dev, fix-pr, resolve-conflict and branch work runs under an FSM supervisor run (`.claude/tooling/scripts/fsm/`). One run starts several containers in turn (agent sessions `cfg-agent-<N>`, `cfg-agent-pr-fix-<N>`, `cfg-agent-resolve-conflict-<N>`, `cfg-agent-branch-<…>`, and validators `cfg-validate-<N>`), and has no container at all while it prepares, snapshots, syncs or publishes. Its workspace lives in the run dir under `~/.cache/cfgms-fsm-runs/`, not under `../worktrees/`. Read run state from the run list, not from containers.
+Headless dev, fix-pr, resolve-conflict and branch work runs under an FSM supervisor run (`.claude/tooling/scripts/fsm/`). One run starts several containers (agent sessions `cfg-agent-<N>`, `cfg-agent-pr-fix-<N>`, `cfg-agent-resolve-conflict-<N>`, `cfg-agent-branch-<…>`, and validators `cfg-validate-<N>`); an epic run also has its owner `cfg-owner-<epic>` and up to `CFGMS_FSM_VALIDATORS_PER_RUN` (default 2) validators at once. A run without an owner has no container at all while it prepares, snapshots, syncs or publishes. Its workspace lives in the run dir under `~/.cache/cfgms-fsm-runs/`, not under `../worktrees/`. Read run state from the run list, not from containers.
 
 **All operations are instant** — reads container state, no blocking.
 
@@ -53,7 +53,7 @@ Headless dev, fix-pr, resolve-conflict and branch work runs under an FSM supervi
    - Container status and logs: `./.claude/tooling/scripts/agent-dispatch.sh inspect-container <NAME>`
    - Extract branch from container labels, check for PR on that branch
    - For PR-fix containers: show the original PR being fixed
-   - For interactive containers: show "Connect at https://claude.ai/code" and `docker exec -it <NAME> bash` for shell access
+   - For interactive containers: show "Connect at https://claude.ai/code" and `podman exec -it <NAME> bash` for shell access
    - Suggest next actions based on state
 
 4. **If `$ARGUMENTS` is 'cleanup'** (no target): `cleanup-issue` and `cleanup-container` never remove a container that belongs to an unfinished FSM run; they print `SKIP:container:<name> belongs to an unfinished FSM run (po-act.sh dispatch status)` instead. Finished (`done` or `abandoned`) run dirs are removed by `agent-dispatch.sh cleanup-stale` once idle for 24 h, not here; `cleanup-stale` also abandons crashed runs whose work finished elsewhere. For each exited container:
@@ -100,11 +100,11 @@ Headless dev, fix-pr, resolve-conflict and branch work runs under an FSM supervi
    - If running agents: "Agent still running (25 min). Check back with `/isoagents`"
    - If a run is `crashed`: "Run <RUN_ID> for <TARGET> crashed in <STATE> — resume with `./.claude/tooling/scripts/po-act.sh dispatch resume <RUN_ID>`" (resume re-checks the work first and abandons the run, `FSM_ABANDONED:…`, when it already finished elsewhere)
    - If a run is `hung`: "Run <RUN_ID> holds its lock but its heartbeat is <HEARTBEAT> old — leave it; the watcher reports it as `container_stalled … reason=heartbeat`"
-   - If interactive containers running: "Interactive session on `<branch>` — connect at https://claude.ai/code or shell: `docker exec -it <name> bash`"
+   - If interactive containers running: "Interactive session on `<branch>` — connect at https://claude.ai/code or shell: `podman exec -it <name> bash`"
    - If nothing running: "No active agents. Use `/dispatch` to launch new ones."
 
 ## Error Handling
 
-- **Docker not running**: Tell user to start Docker
+- **podman not working**: Tell user to fix podman
 - **No containers found**: "No active or completed agents. Use `/dispatch` to launch."
 - **Container inspect fails**: Skip that container, note it in output

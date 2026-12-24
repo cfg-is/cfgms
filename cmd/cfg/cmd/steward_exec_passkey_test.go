@@ -54,6 +54,9 @@ type passkeyExecController struct {
 	auth  *softauthn.Authenticator
 
 	targets []StewardInfo
+	// resolved, when set, is what fleet/resolve answers in place of targets; the sign
+	// ceremony still binds targets, as the controller does when it leaves stewards out.
+	resolved []StewardInfo
 
 	// beginMutate edits the begin response before it is sent (nil: honest).
 	beginMutate func(resp *passkeyBeginView)
@@ -62,6 +65,8 @@ type passkeyExecController struct {
 	// beginStatus, when set, makes begin answer this status with beginError.
 	beginStatus int
 	beginError  string
+	// jobsFail makes the dispatched run and every one of its jobs end "failed".
+	jobsFail bool
 
 	mu            sync.Mutex
 	pending       map[string]operatorpayload.Envelope // session cookie -> envelope awaiting finish
@@ -105,6 +110,10 @@ func (c *passkeyExecController) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	switch {
 	case r.Method == http.MethodPost && r.URL.Path == "/api/v1/fleet/resolve":
+		if c.resolved != nil {
+			writeRunAPIResponse(w, c.resolved)
+			return
+		}
 		writeRunAPIResponse(w, c.targets)
 	case r.Method == http.MethodPost && r.URL.Path == operatorPayloadSignBeginPath:
 		c.begin(w, r, session)
@@ -113,15 +122,23 @@ func (c *passkeyExecController) serve(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodPost && r.URL.Path == "/api/v1/runs/command":
 		c.dispatch(w, r)
 	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/runs/"+passkeyExecRunID:
+		status, completed := "completed", len(c.targets)
+		if c.jobsFail {
+			status, completed = "failed", 0
+		}
 		writeRunAPIResponse(w, map[string]interface{}{
-			"run_id": passkeyExecRunID, "status": "completed",
-			"job_count": len(c.targets), "completed_jobs": len(c.targets), "failed_jobs": 0,
+			"run_id": passkeyExecRunID, "status": status,
+			"job_count": len(c.targets), "completed_jobs": completed, "failed_jobs": len(c.targets) - completed,
 		})
 	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/runs/"+passkeyExecRunID+"/jobs":
+		status, exitCode := "completed", 0
+		if c.jobsFail {
+			status, exitCode = "failed", 1
+		}
 		jobs := make([]map[string]interface{}, 0, len(c.targets))
 		for _, m := range c.targets {
 			jobs = append(jobs, map[string]interface{}{
-				"job_id": "job-" + m.ID, "device_id": m.ID, "status": "completed", "output": "passkey\n", "exit_code": 0,
+				"job_id": "job-" + m.ID, "device_id": m.ID, "status": status, "output": "passkey\n", "exit_code": exitCode,
 			})
 		}
 		writeRunAPIResponse(w, jobs)
@@ -420,6 +437,22 @@ func TestExecPasskey_DispatchesWebAuthnProofWithoutSignatureOrExecutionContext(t
 
 	require.Len(t, ctl.beginBodies, 1)
 	assert.NotContains(t, string(ctl.beginBodies[0]), "execution_context")
+}
+
+// TestExecPasskey_FailedJobErrors proves a passkey-signed exec whose job failed
+// prints the block and exits non-zero.
+func TestExecPasskey_FailedJobErrors(t *testing.T) {
+	ctl := newPasskeyExecEnv(t, oneStewardTarget())
+	ctl.jobsFail = true
+
+	var err error
+	out := captureStdout(t, func() { err = runRunCommandSingle(stewardExecCmd, []string{"host-abc"}) })
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "host-abc#host-abc")
+	assert.Contains(t, out, "Exit code: 1")
+	_, _, dispatches := ctl.counts()
+	assert.Equal(t, 1, dispatches)
 }
 
 func TestExecPasskey_MultiHostEnvelopeBindsEveryResolvedTarget(t *testing.T) {

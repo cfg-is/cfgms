@@ -241,10 +241,14 @@ func (e *QueuedExecution) WithPinStepScope(ownerTenant, version, approvalHash st
 func (e *QueuedExecution) Pinned() bool { return e.pin != nil }
 
 // dedupKey is the de-duplication key QueueExecution stores as the entry's
-// ParamHash. An unpinned execution keeps ComputeParamHash, so entries already
-// stored still match. A pinned one also covers the pin's owner tenant, version and
-// approval hash, so two runs pinned to different versions or content are separate
-// executions.
+// ParamHash. An unpinned library script or steward action keeps ComputeParamHash,
+// so entries already stored still match. An inline command (inlineCommandText)
+// also covers its shell and text: only the same text in the same shell with the
+// same parameters for the device is a duplicate. An inline command queued by an
+// older controller keeps its old key, so one identical command after an upgrade
+// is not folded into it. A pinned execution also covers the pin's owner tenant,
+// version and approval hash, so two runs pinned to different versions or content
+// are separate executions.
 //
 // An execution that records an origin also covers the origin's identity (kind, ID,
 // tenant, owner, permission, set-up time and, for a trigger run now, who ran it),
@@ -253,12 +257,23 @@ func (e *QueuedExecution) Pinned() bool { return e.pin != nil }
 // only a person's run reaches a locked-down steward. The run's start time is not
 // part of it, so repeat fires of one set-up, and repeat runs now by one person,
 // still de-duplicate. An execution without an origin keeps the key it always had.
+//
+// An execution that carries a person's run signature (MetaPersonRunSignature) also
+// covers that signature's nonce. The nonce is single-use, so each signed run is its
+// own execution: a person's new signed run is never dropped as a duplicate of an
+// earlier entry for the same script, parameters and person that is still queued
+// unsigned, with an expired signature or with another signature, and it is the run
+// a locked steward is sent. An execution without a readable signature, a retry copy
+// included (RetryCopy drops the signature), keeps the key it had before.
 func (e *QueuedExecution) dedupKey(scriptRef, deviceID string) string {
-	base := e.contentDedupKey(scriptRef, deviceID)
-	if e.origin == nil {
-		return base
+	key := e.contentDedupKey(scriptRef, deviceID)
+	if e.origin != nil {
+		key = ApprovalDigest("cfgms/queue-dedup/with-origin/v1", append([]string{key}, originDedupFields(e.origin)...)...)
 	}
-	return ApprovalDigest("cfgms/queue-dedup/with-origin/v1", append([]string{base}, originDedupFields(e.origin)...)...)
+	if sig, signed := e.PersonRunSignature(); signed {
+		key = ApprovalDigest("cfgms/queue-dedup/person-run/v1", key, sig.Nonce)
+	}
+	return key
 }
 
 // originDedupFields lists the identity fields of an origin, and of the origin
@@ -272,10 +287,15 @@ func originDedupFields(o *business.RunOrigin) []string {
 }
 
 // contentDedupKey is the part of the key that covers the script, device,
-// parameters and pin.
+// parameters and pin, and for an inline command its shell and text.
 func (e *QueuedExecution) contentDedupKey(scriptRef, deviceID string) string {
 	base := ComputeParamHash(scriptRef, deviceID, e.Parameters, e.Kind, e.Action)
 	if e.pin == nil {
+		if text, inline := e.inlineCommandText(); inline {
+			// Two different inline commands for one device are separate
+			// executions; only the digest of the text is stored.
+			return ApprovalDigest("cfgms/queue-dedup/inline/v1", base, string(e.Shell), text)
+		}
 		return base
 	}
 	if e.pin.scope.fromContent() {
@@ -289,6 +309,17 @@ func (e *QueuedExecution) contentDedupKey(scriptRef, deviceID string) string {
 			e.pin.approvalHash, e.pin.scopeValue(), wf.OwnerTenant, wf.ID, wf.Version, wf.ContentHash)
 	}
 	return ApprovalDigest("cfgms/queue-dedup/pinned/v1", base, e.pin.ownerTenant, e.pin.version, e.pin.approvalHash)
+}
+
+// inlineCommandText returns the text of an inline command: an unpinned
+// execution that is neither a steward action nor a library script and whose
+// Metadata holds a string inline_script_content.
+func (e *QueuedExecution) inlineCommandText() (string, bool) {
+	if e.pin != nil || IsStewardAction(e.Kind) || e.isLibraryScript() {
+		return "", false
+	}
+	text, ok := e.Metadata["inline_script_content"].(string)
+	return text, ok
 }
 
 // WithPinNoAPIAccess is WithPin without API access: prepare refuses a script that
@@ -325,9 +356,12 @@ func isReservedKey(k string) bool {
 // WithOrigin records the origin of the run the execution belongs to (Epic #6900).
 // QueueExecution stores it under MetaRunOrigin; the dispatcher checks it is still live
 // before the entry is sent, and the relay grant created at dispatch carries it. An
-// origin that is not known is not recorded.
+// origin that is not known is not recorded. A person's run signature the origin
+// carries is not recorded here: the run step records it on its own key
+// (MetaPersonRunSignature), so a relay grant never carries it.
 func (e *QueuedExecution) WithOrigin(o business.RunOrigin) *QueuedExecution {
 	if o.Known() {
+		o.RunSignature = nil
 		e.origin = &o
 	}
 	return e
@@ -380,6 +414,10 @@ func hasReservedKey(m map[string]interface{}) bool {
 // copy keeps the pin and the guard, so a retry delivers the same library version
 // under the same guard checks. It drops the reserved Metadata keys, which
 // QueueExecution writes again, and the queue times, so the retry gets a new expiry.
+// It drops the person's run signature (MetaPersonRunSignature): a person signs one
+// run, and its single-use nonce is spent on the attempt that ran, so a retry never
+// presents it again; a locked target's retry is not sent (locked_run_unsigned, with
+// the text that an earlier attempt ran).
 // Other Metadata is copied as stored, a required_api_scope included: the dispatcher
 // never takes a grant scope from it (an unpinned execution gets none), so a retry
 // of an old unpinned entry carries the key without effect.
@@ -395,7 +433,7 @@ func (e *QueuedExecution) RetryCopy(executionID string) *QueuedExecution {
 	c.Action = e.Action.clone()
 	c.Metadata = make(map[string]interface{}, len(e.Metadata))
 	for k, v := range e.Metadata {
-		if !isReservedKey(k) {
+		if !isReservedKey(k) && k != MetaPersonRunSignature {
 			c.Metadata[k] = v
 		}
 	}

@@ -407,12 +407,12 @@ func TestSQLiteCommandStore_ListPendingDeliveries(t *testing.T) {
 	// Mark one of steward-001's records delivered — it must drop out of the pending list.
 	require.NoError(t, store.UpdateDeliveryStatus(ctx, "pd-1", business.DeliveryStatusDelivered, ""))
 
-	pending, err := store.ListPendingDeliveries(ctx, "steward-001", "tenant-001")
+	pending, err := store.ListPendingDeliveries(ctx, "steward-001", []string{"tenant-001"})
 	require.NoError(t, err)
 	require.Len(t, pending, 1)
 	assert.Equal(t, "pd-2", pending[0].ID)
 
-	otherPending, err := store.ListPendingDeliveries(ctx, "steward-002", "tenant-001")
+	otherPending, err := store.ListPendingDeliveries(ctx, "steward-002", []string{"tenant-001"})
 	require.NoError(t, err)
 	require.Len(t, otherPending, 1)
 	assert.Equal(t, "pd-3", otherPending[0].ID)
@@ -421,20 +421,8 @@ func TestSQLiteCommandStore_ListPendingDeliveries(t *testing.T) {
 func TestSQLiteCommandStore_ListPendingDeliveries_EmptyStewardID(t *testing.T) {
 	store := newTestCommandStore(t)
 	ctx := context.Background()
-	_, err := store.ListPendingDeliveries(ctx, "", "tenant-001")
+	_, err := store.ListPendingDeliveries(ctx, "", []string{"tenant-001"})
 	require.Error(t, err)
-}
-
-// TestSQLiteCommandStore_ListPendingDeliveries_EmptyTenantFailsClosed proves the
-// tenant argument is mandatory: an empty tenant is refused rather than silently
-// widening the query to every tenant's rows for that steward ID.
-func TestSQLiteCommandStore_ListPendingDeliveries_EmptyTenantFailsClosed(t *testing.T) {
-	store := newTestCommandStore(t)
-	ctx := context.Background()
-	require.NoError(t, store.CreateCommandRecord(ctx, testCommandRecord("pd-no-tenant")))
-
-	_, err := store.ListPendingDeliveries(ctx, "steward-001", "")
-	require.ErrorIs(t, err, business.ErrCommandTenantIDRequired)
 }
 
 // TestSQLiteCommandStore_ListPendingDeliveries_ExcludesForeignTenant is the
@@ -453,39 +441,72 @@ func TestSQLiteCommandStore_ListPendingDeliveries_ExcludesForeignTenant(t *testi
 	require.NoError(t, store.CreateCommandRecord(ctx, current))
 	require.NoError(t, store.CreateCommandRecord(ctx, previous))
 
-	pending, err := store.ListPendingDeliveries(ctx, "steward-001", "tenant-new")
+	pending, err := store.ListPendingDeliveries(ctx, "steward-001", []string{"tenant-new"})
 	require.NoError(t, err)
 	require.Len(t, pending, 1, "only the record stamped with the steward's current tenant is returned")
 	assert.Equal(t, "pd-current-tenant", pending[0].ID)
 }
 
-// TestSQLiteCommandStore_ListPendingDeliveries_IncludesAncestorTenant proves the
-// filter does not break subtree pushes: handleConfigPush stamps a record with the
-// config's tenant, which for a fan-out is an ancestor of the targeted steward's
-// own tenant. Those rows must still drain.
-func TestSQLiteCommandStore_ListPendingDeliveries_IncludesAncestorTenant(t *testing.T) {
+// TestSQLiteCommandStore_ListPendingDeliveries_TenantChain proves the
+// result is exactly the rows labelled with a tenant of the chain. Tenant IDs are flat:
+// msp-a is the parent of client-1 and client-2, client-1 the parent of site-1, and
+// msp-b another root. The IDs say nothing about that; only the chain does.
+func TestSQLiteCommandStore_ListPendingDeliveries_TenantChain(t *testing.T) {
 	store := newTestCommandStore(t)
 	ctx := context.Background()
-
-	own := testCommandRecord("pd-own")
-	own.TenantID = "root/msp-a/client-1"
-	ancestor := testCommandRecord("pd-ancestor")
-	ancestor.TenantID = "root/msp-a"
-	sibling := testCommandRecord("pd-sibling")
-	sibling.TenantID = "root/msp-a/client-2"
-	require.NoError(t, store.CreateCommandRecord(ctx, own))
-	require.NoError(t, store.CreateCommandRecord(ctx, ancestor))
-	require.NoError(t, store.CreateCommandRecord(ctx, sibling))
-
-	pending, err := store.ListPendingDeliveries(ctx, "steward-001", "root/msp-a/client-1")
-	require.NoError(t, err)
-
-	ids := make([]string, 0, len(pending))
-	for _, rec := range pending {
-		ids = append(ids, rec.ID)
+	for _, tenantID := range []string{"client-1", "msp-a", "client-2", "msp-b", "site-1"} {
+		rec := testCommandRecord("pd-" + tenantID)
+		rec.TenantID = tenantID
+		require.NoError(t, store.CreateCommandRecord(ctx, rec))
 	}
-	assert.ElementsMatch(t, []string{"pd-own", "pd-ancestor"}, ids,
-		"own and ancestor tenants drain; a sibling tenant's row never does")
+
+	pending, err := store.ListPendingDeliveries(ctx, "steward-001", []string{"client-1", "msp-a"})
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"client-1", "msp-a"}, recordTenants(pending),
+		"own and ancestor tenants drain; a sibling, another MSP and a descendant never do")
+}
+
+// TestSQLiteCommandStore_ListPendingDeliveries_EmptyChainFailsClosed proves
+// the chain is mandatory: an empty one, or one that holds an empty ID, is refused
+// rather than widening the query.
+func TestSQLiteCommandStore_ListPendingDeliveries_EmptyChainFailsClosed(t *testing.T) {
+	store := newTestCommandStore(t)
+	for _, chain := range [][]string{nil, {}, {""}, {"client-1", ""}} {
+		_, err := store.ListPendingDeliveries(context.Background(), "steward-001", chain)
+		require.ErrorIs(t, err, business.ErrCommandTenantIDRequired)
+	}
+}
+
+// TestSQLiteCommandStore_ListPendingDeliveries_ChainIsComparedLiterally
+// proves a tenant ID is bound as a value: wildcard and quote characters match only
+// themselves.
+func TestSQLiteCommandStore_ListPendingDeliveries_ChainIsComparedLiterally(t *testing.T) {
+	store := newTestCommandStore(t)
+	ctx := context.Background()
+	special := []string{"client%", "client_1", "o'brien", "x' OR '1'='1"}
+	for _, tenantID := range append([]string{"client-1"}, special...) {
+		rec := testCommandRecord("pd-" + tenantID)
+		rec.TenantID = tenantID
+		require.NoError(t, store.CreateCommandRecord(ctx, rec))
+	}
+
+	for _, tenantID := range append([]string{"%", "_", "'"}, special...) {
+		pending, err := store.ListPendingDeliveries(ctx, "steward-001", []string{tenantID})
+		require.NoError(t, err, tenantID)
+		want := []string{tenantID}
+		if len(tenantID) == 1 {
+			want = []string{}
+		}
+		assert.Equal(t, want, recordTenants(pending), tenantID)
+	}
+}
+
+func recordTenants(records []*business.CommandRecord) []string {
+	tenants := make([]string, 0, len(records))
+	for _, rec := range records {
+		tenants = append(tenants, rec.TenantID)
+	}
+	return tenants
 }
 
 // TestSQLiteCommandStore_CreateCommandRecords_Atomic proves the batch create is
@@ -676,4 +697,26 @@ func TestSQLiteCommandStore_DeliveryStatusRejected(t *testing.T) {
 
 	err = store.UpdateDeliveryStatus(ctx, "no-such-record", business.DeliveryStatusRejected, "term_fenced")
 	assert.ErrorIs(t, err, business.ErrCommandNotFound)
+}
+
+// The steward's confirmation is final: a later write of the sender, of the drain or of a
+// rejection leaves it as it is.
+func TestSQLiteCommandStore_DeliveryStatusAcknowledgedIsFinal(t *testing.T) {
+	store := newTestCommandStore(t)
+	ctx := context.Background()
+
+	require.NoError(t, store.CreateCommandRecord(ctx, testCommandRecord("delivery-acked")))
+	require.NoError(t, store.UpdateDeliveryStatus(ctx, "delivery-acked", business.DeliveryStatusAcknowledged, ""))
+
+	for _, status := range []business.DeliveryStatus{
+		business.DeliveryStatusPending, business.DeliveryStatusDelivered,
+		business.DeliveryStatusRejected, business.DeliveryStatusAcknowledged,
+	} {
+		err := store.UpdateDeliveryStatus(ctx, "delivery-acked", status, "late")
+		assert.ErrorIs(t, err, business.ErrDeliveryStatusTerminal, string(status))
+	}
+	got, err := store.GetCommandRecord(ctx, "delivery-acked")
+	require.NoError(t, err)
+	assert.Equal(t, business.DeliveryStatusAcknowledged, got.DeliveryStatus)
+	assert.Empty(t, got.DeliveryDetail)
 }

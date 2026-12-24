@@ -27,15 +27,15 @@ import (
 
 // Locked-trust command handling.
 //
-// A steward latched into report-only mode still runs three kinds of
-// operator-signed action: an inline script, a structured steward action and a
-// remote terminal. It never verifies them with trust material from its data
-// folder. The only anchor is a root certificate whose SHA-256 fingerprint is
-// baked into the binary. The root arrives as the last certificate of the signer
-// chain the controller attaches to each command; it is accepted only after the
-// baked-fingerprint check, never by position alone. Certificates and keys cached
-// in the data folder (the persisted CA, the signing certificates) are never
-// consulted.
+// A steward latched into report-only mode still runs four kinds of
+// operator-signed action: an inline script, a library script a person signed for
+// that exact run, a structured steward action and a remote terminal. It never
+// verifies them with trust material from its data folder. The only anchor is a
+// root certificate whose SHA-256 fingerprint is baked into the binary. The root
+// arrives as the last certificate of the signer chain the controller attaches to
+// each command; it is accepted only after the baked-fingerprint check, never by
+// position alone. Certificates and keys cached in the data folder (the persisted
+// CA, the signing certificates) are never consulted.
 //
 // The LockedTrust is a separate construction from the normal verifier: a handler
 // built with Config.Locked has no signature.Verifier, no store and no fallback to
@@ -48,9 +48,28 @@ import (
 //   - execution_id: a correlation label echoed on result events.
 //   - session_id, cols, rows: terminal bookkeeping; the terminal dialer is
 //     controller-side, so these choose no destination, shell or credential.
-//   - script_id and required_api_scope: library-script selectors. Library scripts
-//     are refused while locked, so a non-empty script_id or required_api_scope
-//     is refused, not dropped and run.
+//   - script_id and required_api_scope: library-script selectors. A library
+//     script runs while locked only with a person's run signature (below); its
+//     script_id is bound inside that signature. A non-empty required_api_scope is
+//     always refused, not dropped and run: a locked steward starts no API relay.
+//
+// Library runs (Epic #6900). A command with a script_id is a library run. The
+// publisher's script signature it carries (signature_algorithm, signature_value,
+// signature_public_key) is not what authorizes it: a locked steward has no
+// trusted publisher keys, and those params are allowed but never read. What
+// authorizes it is a person's operator envelope with Shell =
+// operatorpayload.LibraryRunShell over operatorpayload.LibraryRunContent of the
+// script_id, the SHA-256 of the exact script bytes, the shell and the delivered
+// parameters, proved by run_signature_* (X.509) or webauthn_* and verified by the
+// same routine and baked-root trust as an inline script (verifyPersonRun,
+// person_run.go). The steward rebuilds that content from what it will run, so any
+// change to the script, interpreter or parameters breaks the signature. A run
+// without such a proof (a schedule, an event, a grant, or a command with only the
+// publisher signature) is refused, and so is a run naming parameters the
+// controller fills (controller_parameters): while locked only values the person
+// signed run. The
+// environment param is never read by the steward on any path, so the script never
+// sees it.
 //
 // Residual replay window, stated plainly: the replay cache and the envelope nonce
 // cache are in memory and reset on restart. After a restart a captured envelope
@@ -111,6 +130,22 @@ var lockedExecuteScriptKeys = map[string]bool{
 	// reads it, so it carries no authority here.
 	"environment": true, "timeout_seconds": true, "targets": true, "nonce": true, "expires_at": true,
 	"signature_algorithm": true, "signature_value": true, "signature_public_key": true,
+	"webauthn_authenticator_data": true, "webauthn_client_data_json": true,
+	"webauthn_signature": true, "webauthn_credential_id": true, "webauthn_manifest": true,
+}
+
+// lockedLibraryRunKeys are the only params a locked library-script run may carry:
+// the script and its selector, its parameters, the unsigned bookkeeping above, the
+// publisher's script signature (allowed, never read), and the person's run proof.
+// required_api_scope and controller_parameters are allowed only empty
+// (lockedLibraryRunGuards). It is a separate list so the inline allowlist is not
+// widened.
+var lockedLibraryRunKeys = map[string]bool{
+	"script_id": true, "script_content": true, "shell": true, "parameters": true, "required_api_scope": true,
+	controllerParametersParam: true, "execution_id": true, "execution_context": true, "environment": true, "timeout_seconds": true,
+	"targets": true, "nonce": true, "expires_at": true,
+	"signature_algorithm": true, "signature_value": true, "signature_public_key": true,
+	"run_signature_algorithm": true, "run_signature_value": true, "run_signature_public_key": true,
 	"webauthn_authenticator_data": true, "webauthn_client_data_json": true,
 	"webauthn_signature": true, "webauthn_credential_id": true, "webauthn_manifest": true,
 }
@@ -225,8 +260,15 @@ func (t *LockedTrust) count(key string) {
 }
 
 // RefusalCount returns how many commands were refused under key. Keys are the
-// reason codes, "type_not_allowed:<command type>", "no_envelope", "library_script",
-// "stale_or_invalid".
+// reason codes, "type_not_allowed:<command type>", "no_envelope", "stale_or_invalid",
+// and for library scripts: "library_script" (a library script without a valid
+// person run: no run proof, only the publisher signature, or a run proof that
+// does not verify for this exact run), "library_run_api_scope" (a library run
+// asking for an API scope), "library_run_param" (a library run carrying a param
+// outside its allowlist), "library_run_controller_param" (a library run naming
+// parameters the controller fills: a locked steward runs only values the person
+// signed) and "library_run_shell" (an execute_script whose shell is
+// operatorpayload.LibraryRunShell).
 func (t *LockedTrust) RefusalCount(key string) int64 {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -561,6 +603,9 @@ func (h *Handler) stepOuterSignature(c *lockedCall) (string, error) {
 		return "unsigned", err
 	}
 	restoreOperatorProofParams(c.signed)
+	// A digits-only script_id would otherwise arrive decoded as a number; the run
+	// signature binds it as the string the controller sent.
+	restoreRawStringParams(c.signed, []string{"script_id"})
 	return "", nil
 }
 
@@ -584,16 +629,31 @@ func (h *Handler) stepIdentity(c *lockedCall) (string, error) {
 
 func (h *Handler) stepParams(c *lockedCall) (string, error) {
 	if err := lockedParamGuards(c.cmd); err != nil {
-		if errors.Is(err, errLibraryScript) {
-			return "library_script", err
+		for _, k := range lockedParamRefusalKeys {
+			if errors.Is(err, k.err) {
+				return k.key, err
+			}
 		}
 		return "no_envelope", err
 	}
 	return "", nil
 }
 
-// stepEnvelopeTTL gives an inline script the action ceiling; steward actions and
-// terminals apply their own in their handlers.
+// lockedParamRefusalKeys maps a parameter-guard refusal to the key it is counted
+// under.
+var lockedParamRefusalKeys = []struct {
+	err error
+	key string
+}{
+	{errLibraryScript, "library_script"},
+	{errLibraryRunAPIScope, "library_run_api_scope"},
+	{errLibraryRunParam, "library_run_param"},
+	{errLibraryRunControllerParam, "library_run_controller_param"},
+	{errLibraryRunShell, "library_run_shell"},
+}
+
+// stepEnvelopeTTL gives an inline script and a library run the action ceiling;
+// steward actions and terminals apply their own in their handlers.
 func (h *Handler) stepEnvelopeTTL(c *lockedCall) (string, error) {
 	if c.cmd.Type != cpTypes.CommandExecuteScript {
 		return "", nil
@@ -615,36 +675,93 @@ func (h *Handler) stepRevocation(c *lockedCall) (string, error) {
 	return "", nil
 }
 
-// dispatchLocked binds the command's trust and runs it. Inline-script envelope
-// verification runs before dispatch (as in HandleCommand); steward_action and
-// open_terminal verify inside their handlers, with the trust bound here.
+// dispatchLocked binds the command's trust and runs it. Inline-script and
+// library-run envelope verification runs before dispatch (as in HandleCommand);
+// steward_action and open_terminal verify inside their handlers, with the trust
+// bound here.
 func (h *Handler) dispatchLocked(c *lockedCall) error {
 	h.lockedCmds.Store(c.cmd, &lockedCommandTrust{roots: c.lc.roots, intermediates: c.lc.intermediates})
 	if c.cmd.Type == cpTypes.CommandExecuteScript {
-		if err := h.preflightScriptSignature(c.cmd); err != nil {
+		verify, key := h.preflightScriptSignature, "stale_or_invalid"
+		if isLibraryRun(c.cmd) {
+			verify, key = h.verifyPersonRun, "library_script"
+		}
+		if err := verify(c.cmd); err != nil {
 			h.lockedCmds.Delete(c.cmd)
-			return h.lockedFail("stale_or_invalid", err)
+			return h.lockedFail(key, err)
 		}
 	}
 	if h.locked.cfg.OnReason != nil {
 		h.locked.cfg.OnReason("")
 	}
-	return h.dispatch(c.ctx, c.cmd)
+	return h.dispatch(c.ctx, c.cmd, nil)
 }
 
-var errLibraryScript = errors.New("library scripts are refused while locked")
+var (
+	errLibraryScript      = errors.New("a library script needs a person's signature for this run while locked")
+	errLibraryRunAPIScope = errors.New("a library run may not request an API scope while locked")
+	errLibraryRunParam    = errors.New("a library run carries a param outside its allowlist")
+	errLibraryRunShell    = errors.New("the library-run shell is not a script shell")
+
+	errLibraryRunControllerParam = errors.New("a library run with controller-filled parameters is refused while locked")
+)
 
 // lockedParamGuards enforces the allowlisted param keys and requires an operator
-// envelope. A script_id or non-empty required_api_scope is refused, not dropped.
+// envelope. An execute_script with a script_id is a library run and has its own
+// guards. Otherwise a script_id or non-empty required_api_scope is refused, not
+// dropped.
 func lockedParamGuards(cmd *cpTypes.Command) error {
+	if isLibraryRun(cmd) {
+		return lockedLibraryRunGuards(cmd)
+	}
 	if err := refuseLibrarySelectors(cmd); err != nil {
 		return err
 	}
 	if err := refuseUnknownParams(cmd); err != nil {
 		return err
 	}
+	if cmd.Type == cpTypes.CommandExecuteScript && stringParam(cmd, "shell") == operatorpayload.LibraryRunShell {
+		return fmt.Errorf("%w: %w", ErrUnauthenticatedCommand, errLibraryRunShell)
+	}
 	if !hasX509Proof(cmd) && !hasWebAuthnProof(cmd) {
 		return fmt.Errorf("%w: a locked steward needs an operator envelope", ErrUnauthenticatedCommand)
+	}
+	return nil
+}
+
+// isLibraryRun reports whether cmd is an execute_script naming a library script.
+func isLibraryRun(cmd *cpTypes.Command) bool {
+	v, ok := cmd.Params["script_id"]
+	return cmd.Type == cpTypes.CommandExecuteScript && ok && fmt.Sprint(v) != ""
+}
+
+// lockedLibraryRunGuards admits a library run to verification: no API scope, only
+// allowlisted params, no controller-filled parameter names, a string script_id,
+// and a person's run proof (run_signature_* or webauthn_*). The publisher
+// signature params never count as a proof.
+func lockedLibraryRunGuards(cmd *cpTypes.Command) error {
+	if apiScopeRequested(cmd) {
+		return fmt.Errorf("%w: %w", ErrUnauthenticatedCommand, errLibraryRunAPIScope)
+	}
+	for k := range cmd.Params {
+		if !lockedLibraryRunKeys[k] {
+			return fmt.Errorf("%w: %w: %q", ErrUnauthenticatedCommand, errLibraryRunParam, logging.SanitizeLogValue(k))
+		}
+	}
+	// A locked steward runs only values the person signed: a run naming any
+	// parameter the controller fills is refused. An empty list names none and
+	// rebuilds the same content as no list.
+	if names, err := controllerParameterNames(cmd); err != nil || len(names) > 0 {
+		return fmt.Errorf("%w: %w", ErrUnauthenticatedCommand, errLibraryRunControllerParam)
+	}
+	if stringParam(cmd, "shell") == operatorpayload.LibraryRunShell {
+		return fmt.Errorf("%w: %w", ErrUnauthenticatedCommand, errLibraryRunShell)
+	}
+	if _, ok := cmd.Params["script_id"].(string); !ok {
+		return fmt.Errorf("%w: %w: script_id must be a string", ErrUnauthenticatedCommand, errLibraryScript)
+	}
+	if !hasX509ProofKeys(cmd, runProofKeys) && !hasWebAuthnProof(cmd) {
+		return fmt.Errorf("%w: %w", ErrUnauthenticatedCommand, errLibraryScript)
 	}
 	return nil
 }
@@ -653,11 +770,16 @@ func refuseLibrarySelectors(cmd *cpTypes.Command) error {
 	if v, ok := cmd.Params["script_id"]; ok && fmt.Sprint(v) != "" {
 		return fmt.Errorf("%w: %w", ErrUnauthenticatedCommand, errLibraryScript)
 	}
-	v, ok := cmd.Params["required_api_scope"]
-	if ok && (len(extractStringSlice(v)) > 0 || (fmt.Sprint(v) != "" && fmt.Sprint(v) != "[]")) {
+	if apiScopeRequested(cmd) {
 		return fmt.Errorf("%w: %w", ErrUnauthenticatedCommand, errLibraryScript)
 	}
 	return nil
+}
+
+// apiScopeRequested reports whether cmd carries a non-empty required_api_scope.
+func apiScopeRequested(cmd *cpTypes.Command) bool {
+	v, ok := cmd.Params["required_api_scope"]
+	return ok && (len(extractStringSlice(v)) > 0 || (fmt.Sprint(v) != "" && fmt.Sprint(v) != "[]"))
 }
 
 // refuseUnknownParams refuses any param outside the kind's allowlist; the empty
@@ -679,8 +801,14 @@ func refuseUnknownParams(cmd *cpTypes.Command) error {
 }
 
 func hasX509Proof(cmd *cpTypes.Command) bool {
-	return stringParam(cmd, "signature_algorithm") != "" && stringParam(cmd, "signature_value") != "" &&
-		stringParam(cmd, "signature_public_key") != ""
+	return hasX509ProofKeys(cmd, inlineProofKeys)
+}
+
+// hasX509ProofKeys reports whether all three X.509 proof params named by keys are
+// non-empty strings.
+func hasX509ProofKeys(cmd *cpTypes.Command, keys x509ProofKeys) bool {
+	return stringParam(cmd, keys.algorithm) != "" && stringParam(cmd, keys.value) != "" &&
+		stringParam(cmd, keys.publicKey) != ""
 }
 
 func hasWebAuthnProof(cmd *cpTypes.Command) bool {

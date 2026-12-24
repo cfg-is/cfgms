@@ -230,7 +230,7 @@ func (l *identityLifecycle) renew(ctx context.Context, certMgr *cert.Manager) bo
 
 	attemptCtx, cancel := context.WithTimeout(ctx, renewAttemptTimeout)
 	defer cancel()
-	serial, err := renewIntoCertStore(attemptCtx, id, l.ks, certMgr, l.certStoreDir, l.controllerURL, l.trustSrc, l.installCAPEM, l.logger)
+	renewed, err := renewIntoCertStore(attemptCtx, id, l.ks, certMgr, l.certStoreDir, l.controllerURL, l.trustSrc, l.installCAPEM, l.logger)
 	switch {
 	case err == nil:
 	case errors.Is(err, errDeviceKeyUnusable), errors.Is(err, registration.ErrRefreshUnknownDevice):
@@ -238,7 +238,7 @@ func (l *identityLifecycle) renew(ctx context.Context, certMgr *cert.Manager) bo
 	default:
 		return l.fail("client certificate renewal failed", err)
 	}
-	l.logger.Info("Client certificate renewed", "serial", logging.SanitizeLogValue(serial))
+	l.logger.Info("Client certificate renewed", "serial", logging.SanitizeLogValue(renewed.serial))
 	l.reconnectPending = true
 	return l.reconnect(ctx)
 }
@@ -288,7 +288,9 @@ func (l *identityLifecycle) keyUnusable(err error) bool {
 // the controller approves or ctx ends. The refusal itself still holds, so a
 // refused request waits the slow rejectedRetry — never a hot loop — and a request
 // queued for an operator is polled at pendingPoll. An approved credential is
-// persisted into the certificate store and the SAME client re-dials with it.
+// persisted into the certificate store, the signing certificate that came with it
+// replaces the steward's signing certificates, and the SAME client re-dials and
+// fetches its configuration.
 func (l *identityLifecycle) readmit(ctx context.Context) {
 	rejectedRetry, pendingPoll := l.rejectedRetry, l.pendingPoll
 	if rejectedRetry <= 0 {
@@ -332,7 +334,7 @@ func (l *identityLifecycle) readmitOnce(ctx context.Context, stored *bool, rejec
 		*stored = true
 	}
 
-	if err := l.tc.ReconnectWithNewCredentials(ctx); err != nil {
+	if err := l.tc.ReconnectReadmitted(ctx); err != nil {
 		l.failures++
 		l.logger.Warn("Re-admitted credential stored but reconnect failed; will retry",
 			"operation", "identity_readmit",
@@ -347,9 +349,10 @@ func (l *identityLifecycle) readmitOnce(ctx context.Context, stored *bool, rejec
 }
 
 // requestReadmission asks the controller to re-admit this device with the
-// device-key refresh flow and persists an approved credential into the
-// certificate store. It reports true once the credential is stored; otherwise it
-// returns how long to wait before asking again. l.mu must be held.
+// device-key refresh flow, persists an approved credential into the certificate
+// store and replaces the signing certificates. It reports true once the
+// credential is stored; otherwise it returns how long to wait before asking
+// again. l.mu must be held.
 func (l *identityLifecycle) requestReadmission(ctx context.Context, rejectedRetry, pendingPoll time.Duration) (time.Duration, bool) {
 	certMgr := l.tc.CertManager()
 	id, err := loadIdentity(l.certStoreDir)
@@ -372,13 +375,30 @@ func (l *identityLifecycle) requestReadmission(ctx context.Context, rejectedRetr
 	}
 
 	attemptCtx, cancel := context.WithTimeout(ctx, renewAttemptTimeout)
-	serial, err := renewIntoCertStore(attemptCtx, id, l.ks, certMgr, l.certStoreDir, l.controllerURL, l.trustSrc, l.installCAPEM, l.logger)
+	renewed, err := renewIntoCertStore(attemptCtx, id, l.ks, certMgr, l.certStoreDir, l.controllerURL, l.trustSrc, l.installCAPEM, l.logger)
 	cancel()
 	if err != nil {
 		return l.readmissionFailed(err, rejectedRetry, pendingPoll), false
 	}
-	l.logger.Info("Re-admitted after controller refusal", "serial", logging.SanitizeLogValue(serial))
+	l.logger.Info("Re-admitted after controller refusal", "serial", logging.SanitizeLogValue(renewed.serial))
+	l.replaceSigningCertificates(renewed.signingBundle)
 	return 0, true
+}
+
+// replaceSigningCertificates replaces the steward's signing certificates with the
+// one an approved re-admission carried. A response without one changes nothing.
+// A failure is only logged: the approved response is delivered once, so the
+// steward still comes back on its new client certificate with the previous set
+// complete, and the operator can repeat the re-admission.
+func (l *identityLifecycle) replaceSigningCertificates(bundlePEM string) {
+	if bundlePEM == "" {
+		return
+	}
+	if err := l.tc.ReplaceSigningCertificates(bundlePEM); err != nil {
+		l.logger.Error("Signing certificates not replaced after re-admission; the previous set stays in force",
+			"operation", "identity_readmit_signing_certs",
+			"error", logging.SanitizeLogValue(err.Error()))
+	}
 }
 
 // readmissionFailed classifies a failed re-admission request and returns how

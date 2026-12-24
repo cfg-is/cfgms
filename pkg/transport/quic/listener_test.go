@@ -5,7 +5,10 @@ package quic
 
 import (
 	"context"
+	"crypto/tls"
+	"errors"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -320,4 +323,130 @@ func TestListener_CloseUnblocksAccept(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for Accept to unblock after Close")
 	}
+}
+
+// dialWithStream dials lis and writes one byte, so the server side sees the
+// connection's first stream.
+func dialWithStream(t *testing.T, lis *Listener, tlsPair *testTLSPair) net.Conn {
+	t.Helper()
+
+	dialCtx, cancel := context.WithTimeout(t.Context(), testHandshakeTimeout)
+	defer cancel()
+	conn, err := Dial(dialCtx, lis.Addr().String(), tlsPair.client, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	_, err = conn.Write([]byte{0x00})
+	require.NoError(t, err)
+	return conn
+}
+
+// requireClosedByPeer requires qc to end within stopNoticeLimit because the
+// server closed it.
+func requireClosedByPeer(t *testing.T, qc *quicgo.Conn) {
+	t.Helper()
+
+	select {
+	case <-qc.Context().Done():
+	case <-time.After(stopNoticeLimit):
+		require.FailNow(t, "the client did not see the listener close", "waited %s", stopNoticeLimit)
+	}
+	cause := context.Cause(qc.Context())
+	var appErr *quicgo.ApplicationError
+	var transportErr *quicgo.TransportError
+	closedByPeer := errors.As(cause, &appErr) && appErr.Remote ||
+		errors.As(cause, &transportErr) && transportErr.Remote
+	assert.True(t, closedByPeer, "the close must come from the server, got: %v", cause)
+}
+
+// ticketSignal is a TLS session cache that keeps nothing and reports the first
+// session ticket. A server sends it only after its side of the handshake is done.
+type ticketSignal struct {
+	once     sync.Once
+	received chan struct{}
+}
+
+func (s *ticketSignal) Get(string) (*tls.ClientSessionState, bool) { return nil, false }
+
+func (s *ticketSignal) Put(string, *tls.ClientSessionState) {
+	s.once.Do(func() { close(s.received) })
+}
+
+// TestListener_CloseEndsQueuedConnection verifies that a connection waiting in
+// the ready queue, which no Accept call ever took, is closed with the listener.
+func TestListener_CloseEndsQueuedConnection(t *testing.T) {
+	tlsPair := newTestTLSPair(t)
+	lis, err := Listen("127.0.0.1:0", tlsPair.server, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = lis.Close() })
+
+	client := dialWithStream(t, lis, tlsPair).(*Conn)
+	require.Eventually(t, func() bool { return len(lis.conns) == 1 },
+		stopNoticeLimit, 10*time.Millisecond, "the connection did not reach the ready queue")
+
+	require.NoError(t, lis.Close())
+	requireClosedByPeer(t, client.quicConn)
+}
+
+// TestListener_CloseEndsConnectionNotYetTaken verifies that a connection whose
+// handshake completed, but which acceptLoop had not taken when Close began, is
+// closed too. The canceled context stops acceptLoop before the client dials.
+func TestListener_CloseEndsConnectionNotYetTaken(t *testing.T) {
+	tlsPair := newTestTLSPair(t)
+	lis, err := Listen("127.0.0.1:0", tlsPair.server, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = lis.Close() })
+	lis.cancel()
+	lis.wg.Wait()
+
+	dialCtx, cancel := context.WithTimeout(t.Context(), testHandshakeTimeout)
+	defer cancel()
+	ticket := &ticketSignal{received: make(chan struct{})}
+	clientTLS := tlsPair.client.Clone()
+	clientTLS.ClientSessionCache = ticket
+	client, err := quicgo.DialAddr(dialCtx, lis.Addr().String(), clientTLS, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.CloseWithError(0, "") })
+	select {
+	case <-ticket.received:
+	case <-dialCtx.Done():
+		require.FailNow(t, "the server did not finish the handshake")
+	}
+
+	require.NoError(t, lis.Close())
+	requireClosedByPeer(t, client)
+}
+
+// TestListener_TracksOnlyOpenConnections verifies that a listener that keeps
+// running holds nothing for connections that ended, whichever side ended them
+// and whether or not they ever opened a stream.
+func TestListener_TracksOnlyOpenConnections(t *testing.T) {
+	tlsPair := newTestTLSPair(t)
+	lis, err := Listen("127.0.0.1:0", tlsPair.server, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = lis.Close() })
+
+	for _, serverCloses := range []bool{true, false} {
+		client := dialWithStream(t, lis, tlsPair)
+		server, aerr := lis.Accept()
+		require.NoError(t, aerr)
+		require.Equal(t, 1, lis.open.len())
+		if !serverCloses {
+			require.NoError(t, client.Close())
+		}
+		require.NoError(t, server.Close())
+		requireListenerIdle(t, lis)
+	}
+
+	noStream, err := quicgo.DialAddr(t.Context(), lis.Addr().String(), tlsPair.client, nil)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { return lis.open.len() == 1 }, stopNoticeLimit, 10*time.Millisecond)
+	require.NoError(t, noStream.CloseWithError(0, ""))
+	requireListenerIdle(t, lis)
+}
+
+func requireListenerIdle(t *testing.T, lis *Listener) {
+	t.Helper()
+
+	require.Eventually(t, func() bool { return lis.open.len() == 0 && lis.ActiveConnections() == 0 },
+		closeGrace+stopNoticeLimit, 10*time.Millisecond, "the listener still holds a connection that ended")
 }

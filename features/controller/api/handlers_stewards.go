@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -32,6 +33,7 @@ import (
 	"github.com/cfgis/cfgms/pkg/audit"
 	controlplaneTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
+	sdna "github.com/cfgis/cfgms/pkg/dna"
 	"github.com/cfgis/cfgms/pkg/logging"
 	loggingInterfaces "github.com/cfgis/cfgms/pkg/logging/interfaces"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
@@ -113,6 +115,8 @@ func paginateStewards(stewards []StewardInfo, limit, offset int) StewardListPage
 // handleListStewards handles GET /api/v1/stewards
 // Supports optional query parameters for filtered search: os, platform, arch, status, hostname,
 // tag (repeatable). TenantID is always taken from the authenticated context, never from query params.
+// With no q and none of them the include_* parameters decide which stewards are left out
+// (unfilteredStewardList), for a root and for a tenant-scoped caller.
 //
 // Optional pagination (Issue #2489): limit (1..500) and offset (>=0) select a page
 // over a deterministic steward-ID-sorted order and switch the response payload to
@@ -139,13 +143,12 @@ func (s *Server) handleListStewards(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Build a filter from query params and authenticated tenant scope.
-	filter, err := buildFleetFilter(r, tenantID)
+	// The tenant scope is added below: alone it does not make the request a filtered one.
+	filter, err := buildFleetFilter(r, "")
 	if err != nil {
 		s.writeErrorResponse(w, http.StatusBadRequest, err.Error(), "INVALID_FILTER")
 		return
 	}
-	s.scopeFilterToTenantSubtree(r.Context(), &filter, tenantID)
 
 	// Parse optional pagination params. Rejected values are logged sanitized;
 	// the error body names the offending param, never the raw client value.
@@ -154,8 +157,9 @@ func (s *Server) handleListStewards(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// When a filter is specified, use FleetQuery for filtered results (connected stewards only).
+	// A filtered list returns every status and ignores the include_* params.
 	if !isEmptyFilter(filter) {
+		s.scopeFilterToTenantSubtree(r.Context(), &filter, tenantID)
 		results, err := s.fleetQuery.Search(r.Context(), filter)
 		if err != nil {
 			s.logger.Error("Fleet query failed", "error", logging.SanitizeLogValue(err.Error()))
@@ -208,9 +212,8 @@ func (s *Server) listStewardsBySelector(w http.ResponseWriter, r *http.Request, 
 }
 
 // selectorListFilter parses the ?q= selector and enforces the caller's tenant
-// subtree on it — identical to handleResolveSelector (same grammar, same
-// boundary, same 403 CROSS_TENANT response code). On failure it has written the
-// error response and ok is false.
+// subtree on it with scopeSelector, as handleResolveSelector does. On failure it has
+// written the error response and ok is false.
 func (s *Server) selectorListFilter(w http.ResponseWriter, r *http.Request, q, tenantID string) (fleet.Filter, bool) {
 	selectorFilter, parsedTenantPath, parseErr := selector.Parse(q)
 	if parseErr != nil {
@@ -219,21 +222,10 @@ func (s *Server) selectorListFilter(w http.ResponseWriter, r *http.Request, q, t
 		s.writeErrorResponse(w, http.StatusBadRequest, "invalid selector expression", "INVALID_SELECTOR")
 		return fleet.Filter{}, false
 	}
-	if parsedTenantPath == "" {
-		if tenantID != "" {
-			s.scopeFilterToTenantSubtree(r.Context(), &selectorFilter, tenantID)
-		}
-		return selectorFilter, true
-	}
-	if tenantID != "" && !selectorPathWithinCaller(tenantID, parsedTenantPath) {
-		s.logger.Info("Selector tenant outside caller subtree",
-			"parsed_tenant", logging.SanitizeLogValue(parsedTenantPath),
-			"caller_tenant", logging.SanitizeLogValue(tenantID))
-		s.writeErrorResponse(w, http.StatusForbidden,
-			"Target tenant is outside the caller's authorized subtree", "CROSS_TENANT")
+	if rerr := s.scopeSelector(r, &selectorFilter, parsedTenantPath, selectorScope{bound: tenantID}); rerr != nil {
+		s.writeSelectorResolveError(w, rerr)
 		return fleet.Filter{}, false
 	}
-	selectorFilter.TenantSubtree = parsedTenantPath
 	return selectorFilter, true
 }
 
@@ -333,7 +325,7 @@ func (s *Server) unfilteredStewardList(r *http.Request, tenantID string, readSco
 			continue
 		}
 		seen[steward.ID] = true
-		status := listedStewardStatus(steward.Status, durable[steward.ID])
+		status := service.FleetStatus(steward.Status, steward.LastContact, durable[steward.ID])
 		if visibility.excludes(steward.Status, status, steward.Hidden) {
 			continue
 		}
@@ -358,19 +350,16 @@ func appendPeerStewards(stewardList []StewardInfo, durable map[string]*business.
 		if visibility.excludes(string(rec.Status), string(rec.Status), rec.Hidden) {
 			continue
 		}
-		stewardList = append(stewardList, StewardInfo{
-			ID:              rec.ID,
-			TenantID:        rec.TenantID,
-			Version:         rec.Version,
-			Status:          string(rec.Status),
-			LastSeen:        rec.LastSeen,
-			Hidden:          rec.Hidden,
-			LauncherVersion: rec.LauncherVersion,
-			LauncherSHA256:  rec.LauncherSHA256,
-
-			LauncherChangeState:   rec.LauncherChangeState,
-			LauncherChangeVersion: rec.LauncherChangeVersion,
-		})
+		info := StewardInfo{
+			ID:       rec.ID,
+			TenantID: rec.TenantID,
+			Version:  rec.Version,
+			Status:   string(rec.Status),
+			LastSeen: recordLastSeen(rec),
+			Hidden:   rec.Hidden,
+		}
+		setLauncherView(&info, business.LauncherReportOf(rec))
+		stewardList = append(stewardList, info)
 	}
 	return stewardList
 }
@@ -385,13 +374,13 @@ type stewardListVisibility struct {
 }
 
 // excludes reports whether a row is left out of the list. recordStatus is the
-// row's own status (deregistration is judged on it); status is the listed
-// status. Only quarantined is excluded by status: tampered stays in the default
+// row's own status and status the listed one; deregistration is judged on both.
+// Only quarantined is excluded by status: tampered stays in the default
 // list, and hidden is orthogonal to status except that a tampered steward is
 // never concealed.
 func (v stewardListVisibility) excludes(recordStatus, status string, hidden bool) bool {
 	switch {
-	case !v.includeDeregistered && recordStatus == string(business.StewardStatusDeregistered):
+	case !v.includeDeregistered && slices.Contains([]string{recordStatus, status}, string(business.StewardStatusDeregistered)):
 		return true
 	case !v.includeQuarantined && status == "quarantined":
 		return true
@@ -400,16 +389,6 @@ func (v stewardListVisibility) excludes(recordStatus, status string, hidden bool
 	default:
 		return false
 	}
-}
-
-// listedStewardStatus returns the status to list for a node-local entry. The
-// durable record is authoritative for tampered: a peer node may have recorded
-// the alarm after this node's entry was last refreshed.
-func listedStewardStatus(localStatus string, rec *business.StewardRecord) string {
-	if rec != nil && rec.Status == business.StewardStatusTampered {
-		return string(business.StewardStatusTampered)
-	}
-	return localStatus
 }
 
 // localStewardInfo builds the API view of a steward this node handled, with its
@@ -429,6 +408,10 @@ func localStewardInfo(steward *service.StewardInfo, status string) StewardInfo {
 
 		LauncherChangeState:   steward.LauncherChangeState,
 		LauncherChangeVersion: steward.LauncherChangeVersion,
+
+		LauncherDeclaredVersion: steward.LauncherDeclaredVersion,
+		LauncherPlacementState:  steward.LauncherPlacementState,
+		LauncherPlacementError:  steward.LauncherPlacementError,
 	}
 	if steward.ClockOffsetKnown {
 		ms := steward.ClockOffset.Milliseconds()
@@ -437,8 +420,10 @@ func localStewardInfo(steward *service.StewardInfo, status string) StewardInfo {
 	if steward.DNA == nil {
 		return info
 	}
-	attrs := filteredDNAAttrs(service.FlattenDNAFragments(steward.DNA.Fragments))
-	applyLauncherIdentity(&info, attrs)
+	// The steward.launcher.* attributes come from the validated registry
+	// values, never from a fragment the steward published.
+	attrs := service.SetLauncherAttributes(filteredDNAAttrs(sdna.WithPlatformArch(service.FlattenDNAFragments(steward.DNA.Fragments))),
+		service.LauncherReportOfInfo(steward))
 	if steward.TenantID != "" {
 		merged := make(map[string]string, len(attrs)+1)
 		for k, v := range attrs {
@@ -456,10 +441,13 @@ func localStewardInfo(steward *service.StewardInfo, status string) StewardInfo {
 	return info
 }
 
-// applyLauncherIdentity copies the launcher identity and change status attributes onto the API
-// view. The fleet index carries them (service.FleetDNAAttributes, fed by the
-// heartbeat); a value an attribute map does not carry leaves the view's
-// value, taken from the registry entry or the durable record, in place.
+// applyLauncherIdentity copies the launcher identity, change status and
+// placement status attributes onto the API view. The fleet index carries them
+// (service.FleetDNAAttributes, fed by the heartbeat); a value an attribute map
+// does not carry leaves the view's value, taken from the registry entry or the
+// durable record, in place. The change pair and the placement group are each
+// taken as a whole from the attributes when they carry its state, never mixed
+// per field with another source.
 func applyLauncherIdentity(info *StewardInfo, attrs map[string]string) {
 	if v := attrs[service.FleetLauncherVersionAttr]; v != "" {
 		info.LauncherVersion = v
@@ -471,12 +459,52 @@ func applyLauncherIdentity(info *StewardInfo, attrs map[string]string) {
 		info.LauncherChangeState = st
 		info.LauncherChangeVersion = attrs[service.FleetLauncherChangeVersionAttr]
 	}
+	if st := attrs[service.FleetLauncherPlacementStateAttr]; st != "" {
+		info.LauncherPlacementState = st
+		info.LauncherDeclaredVersion = attrs[service.FleetLauncherDeclaredVersionAttr]
+		info.LauncherPlacementError = attrs[service.FleetLauncherPlacementErrorAttr]
+	}
+}
+
+// launcherReportOfView returns the launcher values on an API view.
+func launcherReportOfView(info *StewardInfo) business.LauncherReport {
+	return business.LauncherReport{
+		LauncherVersion: info.LauncherVersion, LauncherSHA256: info.LauncherSHA256,
+		LauncherChangeState: info.LauncherChangeState, LauncherChangeVersion: info.LauncherChangeVersion,
+		LauncherDeclaredVersion: info.LauncherDeclaredVersion,
+		LauncherPlacementState:  info.LauncherPlacementState, LauncherPlacementError: info.LauncherPlacementError,
+	}
+}
+
+// setLauncherView sets the launcher values of the API view from r, a stored
+// launcher report, as they are shown (service.SettledLauncherReport).
+func setLauncherView(info *StewardInfo, r business.LauncherReport) {
+	r = service.SettledLauncherReport(r)
+	info.LauncherVersion, info.LauncherSHA256 = r.LauncherVersion, r.LauncherSHA256
+	info.LauncherChangeState, info.LauncherChangeVersion = r.LauncherChangeState, r.LauncherChangeVersion
+	info.LauncherDeclaredVersion = r.LauncherDeclaredVersion
+	info.LauncherPlacementState, info.LauncherPlacementError = r.LauncherPlacementState, r.LauncherPlacementError
+}
+
+// validatedLauncherReport returns the launcher values the controller validated
+// from stewardID's heartbeats: the registry entry's, with each group it has
+// none of taken from the durable record (applyDurableRecord), or the durable
+// record's alone when this node has no registry entry.
+func (s *Server) validatedLauncherReport(ctx context.Context, stewardID string) business.LauncherReport {
+	var view StewardInfo
+	if info, ok := s.controllerService.GetStewardInfo(stewardID); ok {
+		setLauncherView(&view, service.LauncherReportOfInfo(info))
+	}
+	applyDurableRecord(&view, s.durableStewardRecord(ctx, stewardID))
+	return launcherReportOfView(&view)
 }
 
 // applyDurableRecord copies the facts only the durable record carries (key
 // protection and health reasons) onto the API view, and its launcher identity
-// when the view has none and its launcher change status when the view has no
-// change state (a registry entry that has had no heartbeat with one on this node). A nil record leaves it unchanged.
+// when the view has none, its launcher change status when the view has no
+// change state and its placement status when the view has no placement state
+// (a registry entry that has had no heartbeat with one on this node). A nil
+// record leaves it unchanged.
 func applyDurableRecord(info *StewardInfo, rec *business.StewardRecord) {
 	if rec == nil {
 		return
@@ -493,6 +521,14 @@ func applyDurableRecord(info *StewardInfo, rec *business.StewardRecord) {
 	if info.LauncherChangeState == "" {
 		info.LauncherChangeState, info.LauncherChangeVersion = rec.LauncherChangeState, rec.LauncherChangeVersion
 	}
+	// So is the placement status: the group comes from one source, keyed on
+	// its state.
+	if info.LauncherPlacementState == "" {
+		info.LauncherDeclaredVersion = rec.LauncherDeclaredVersion
+		info.LauncherPlacementState, info.LauncherPlacementError = rec.LauncherPlacementState, rec.LauncherPlacementError
+	}
+	// The merged groups can come from both sources; they are shown settled.
+	setLauncherView(info, launcherReportOfView(info))
 }
 
 // attachStewardTags populates Tags (and, from the durable store, health
@@ -523,22 +559,51 @@ func (s *Server) attachStewardTags(ctx context.Context, list []StewardInfo) {
 	}
 }
 
+// listedStewardStatuses are the values the steward list can show as a status.
+var listedStewardStatuses = []string{
+	string(business.StewardStatusRegistered),
+	string(business.StewardStatusActive),
+	string(business.StewardStatusLost),
+	string(business.StewardStatusDeregistered),
+	string(business.StewardStatusArchived),
+	string(business.StewardStatusDormant),
+	string(business.StewardStatusRevoked),
+	string(business.StewardStatusTampered),
+	"quarantined",
+}
+
+// stewardStatusFilter maps the status query parameter to the fleet status it selects.
+// online and offline are other names for active and lost, as in the online and offline
+// counts of FleetAnonymizedMetrics and the billing rollup.
+func stewardStatusFilter(param string) (string, error) {
+	switch {
+	case param == "online":
+		return string(business.StewardStatusActive), nil
+	case param == "offline":
+		return string(business.StewardStatusLost), nil
+	case param == "", param == "any", slices.Contains(listedStewardStatuses, param):
+		return param, nil
+	default:
+		return "", fmt.Errorf("invalid status %q: must be any, online, offline, %s",
+			param, strings.Join(listedStewardStatuses, ", "))
+	}
+}
+
 // buildFleetFilter constructs a fleet.Filter from HTTP query parameters.
 // tenantID comes from the authenticated context, not from query params, to prevent
 // cross-tenant enumeration. Recognized params: os, platform, arch, status, hostname,
 // tag (repeatable).
 //
 // Validation rules:
-//   - status must be "online", "offline", "any", or empty
+//   - status must be a value stewardStatusFilter accepts
 //   - string fields are capped at 253 characters (max DNS hostname length)
 func buildFleetFilter(r *http.Request, tenantID string) (fleet.Filter, error) {
 	const maxFieldLen = 253
 	q := r.URL.Query()
 
-	status := q.Get("status")
-	if status != "" && status != "online" && status != "offline" && status != "any" &&
-		status != string(business.StewardStatusTampered) {
-		return fleet.Filter{}, fmt.Errorf("invalid status %q: must be online, offline, tampered, or any", status)
+	status, err := stewardStatusFilter(q.Get("status"))
+	if err != nil {
+		return fleet.Filter{}, err
 	}
 
 	os := q.Get("os")
@@ -629,6 +694,10 @@ func (s *Server) handleGetSteward(w http.ResponseWriter, r *http.Request) {
 
 		LauncherChangeState:   stewardInfo.LauncherChangeState,
 		LauncherChangeVersion: stewardInfo.LauncherChangeVersion,
+
+		LauncherDeclaredVersion: stewardInfo.LauncherDeclaredVersion,
+		LauncherPlacementState:  stewardInfo.LauncherPlacementState,
+		LauncherPlacementError:  stewardInfo.LauncherPlacementError,
 	}
 	if stewardInfo.ClockOffsetKnown {
 		ms := stewardInfo.ClockOffset.Milliseconds()
@@ -639,15 +708,20 @@ func (s *Server) handleGetSteward(w http.ResponseWriter, r *http.Request) {
 	// attachment does not carry. Read after the tenant check above.
 	durableRec := s.durableStewardRecord(r.Context(), stewardID)
 	applyDurableRecord(&apiStewardInfo, durableRec)
-	apiStewardInfo.Status = listedStewardStatus(apiStewardInfo.Status, durableRec)
+	apiStewardInfo.Status = service.FleetStatus(apiStewardInfo.Status, stewardInfo.LastContact, durableRec)
+	stewardInfo.UseRecordedHeartbeat(durableRec)
+	apiStewardInfo.LastSeen = stewardInfo.LastHeartbeat
 	s.attachTamperCodesTo(r.Context(), &apiStewardInfo)
 
 	// Include DNA information if available
 	if stewardInfo.DNA != nil {
 		apiStewardInfo.DNA = DNAFromProto(stewardInfo.DNA)
 		if apiStewardInfo.DNA != nil {
-			attrs := filteredDNAAttrs(apiStewardInfo.DNA.Attributes)
-			applyLauncherIdentity(&apiStewardInfo, attrs)
+			// The steward.launcher.* attributes are the validated values the
+			// view already carries (registry entry, else durable record), never
+			// a fragment the steward published.
+			attrs := service.SetLauncherAttributes(filteredDNAAttrs(apiStewardInfo.DNA.Attributes),
+				launcherReportOfView(&apiStewardInfo))
 			if stewardInfo.TenantID != "" {
 				attrs["tenant"] = stewardInfo.TenantID
 			}
@@ -747,6 +821,10 @@ func (s *Server) handleGetStewardDNA(w http.ResponseWriter, r *http.Request) {
 		s.writeErrorResponse(w, http.StatusNotFound, "DNA not found for steward", "DNA_NOT_FOUND")
 		return
 	}
+	// The fragments carry no validated launcher values; the controller's own
+	// (from the heartbeat) are authoritative for every steward.launcher.*
+	// attribute, also for the ?attribute= lookup below.
+	dnaInfo.Attributes = service.SetLauncherAttributes(dnaInfo.Attributes, s.validatedLauncherReport(r.Context(), stewardID))
 
 	// Handle optional ?attribute=<key> filter.
 	attrKey := r.URL.Query().Get("attribute")
@@ -846,9 +924,9 @@ func (s *Server) authorizeStewardReadTenant(w http.ResponseWriter, r *http.Reque
 
 // authorizeStewardScopeLenient resolves stewardID's owning tenant the same way
 // handleUpdateStewardConfig does — falling back to the caller's own tenant (never
-// denying outright) when the steward is not known anywhere, since config and
-// script-history endpoints keyed by steward ID can legitimately be queried before a
-// steward first connects — and authorizes it against the caller's ctxkeys.TenantScope
+// denying outright) when the steward is not known anywhere, since config endpoints
+// keyed by steward ID can legitimately be queried before a steward first
+// connects — and authorizes it against the caller's ctxkeys.TenantScope
 // (Issue #4335). Unlike authorizeStewardScope, this never 404s solely because the
 // steward is unknown: an unknown steward resolves to the caller's own tenant, which
 // is always self-authorized, leaving the downstream lookup to decide not-found on
@@ -1205,27 +1283,30 @@ func (s *Server) storeStewardConfig(w http.ResponseWriter, r *http.Request, tena
 }
 
 // recordConfigUpdateDelivery records a durable sync_config outbox row for a
-// stored config update, issued by principal, and attempts delivery, adding command_id and
-// delivery_status to resp. It leaves resp untouched when no command store is
-// configured or the row fails to persist.
+// stored config update, issued by principal, and attempts delivery, adding command_id,
+// delivery_status and, when there is one, delivery_detail to resp. It leaves resp
+// untouched when no command store is configured or the row fails to persist.
 func (s *Server) recordConfigUpdateDelivery(r *http.Request, principal *Principal, stewardID, tenantID, stewardIDForLog string, resp map[string]any) {
-	id, status, ok := s.recordAndDeliverConfigUpdate(r.Context(), principal.ID, stewardID, tenantID, stewardIDForLog)
-	if !ok {
+	if s.commandStore == nil {
 		return
 	}
-	resp["command_id"] = id
-	resp["delivery_status"] = string(status)
+	rec := newConfigUpdateRecord(principal.ID, stewardID, tenantID)
+	if err := s.commandStore.CreateCommandRecord(r.Context(), rec); err != nil {
+		s.logger.Warn("Failed to durably record config update delivery",
+			"steward_id", stewardIDForLog, "error", logging.SanitizeLogValue(err.Error()))
+		return
+	}
+	resp["command_id"] = rec.ID
+	resp["delivery_status"] = string(s.deliverConfigUpdate(r.Context(), rec, stewardID, stewardIDForLog))
+	if rec.DeliveryDetail != "" {
+		resp["delivery_detail"] = rec.DeliveryDetail
+	}
 }
 
-// recordAndDeliverConfigUpdate records a durable sync_config outbox row for a stored
-// config update, issued by issuedBy, and attempts delivery. It returns the record ID and
-// the delivery status written back to it; ok is false when no command store is
-// configured or the row fails to persist (logged).
-func (s *Server) recordAndDeliverConfigUpdate(ctx context.Context, issuedBy, stewardID, tenantID, stewardIDForLog string) (string, business.DeliveryStatus, bool) {
-	if s.commandStore == nil {
-		return "", "", false
-	}
-	rec := &business.CommandRecord{
+// newConfigUpdateRecord is the pending sync_config outbox row for a config update of
+// stewardID, issued by issuedBy, in the steward's own tenant.
+func newConfigUpdateRecord(issuedBy, stewardID, tenantID string) *business.CommandRecord {
+	return &business.CommandRecord{
 		ID:             "cfg-update-" + stewardID + "-" + uuid.NewString(),
 		Type:           string(controlplaneTypes.CommandSyncConfig),
 		StewardID:      stewardID,
@@ -1234,36 +1315,45 @@ func (s *Server) recordAndDeliverConfigUpdate(ctx context.Context, issuedBy, ste
 		IssuedBy:       issuedBy,
 		DeliveryStatus: business.DeliveryStatusPending,
 	}
-	if err := s.commandStore.CreateCommandRecord(ctx, rec); err != nil {
-		s.logger.Warn("Failed to durably record config update delivery",
-			"steward_id", stewardIDForLog, "error", logging.SanitizeLogValue(err.Error()))
-		return "", "", false
-	}
-	return rec.ID, s.deliverConfigUpdate(ctx, rec, stewardID, stewardIDForLog), true
 }
 
 // deliverConfigUpdate triggers the config sync for a recorded config update and
-// returns the delivery status written back to the record: delivered on success,
-// otherwise the record's initial (pending) status.
+// returns the record's resulting delivery status, which rec takes with its detail. After
+// a successful send that is pending, sent and waiting for the steward, or the steward's
+// answer when it came first (service.MarkSent). After a failed one it stays pending with
+// a code for the reason (service.MarkNotSent). A pending record is sent again when the
+// steward connects.
 func (s *Server) deliverConfigUpdate(ctx context.Context, rec *business.CommandRecord, stewardID, stewardIDForLog string) business.DeliveryStatus {
 	if s.commandPublisher == nil {
 		return rec.DeliveryStatus
 	}
 	if pubErr := s.commandPublisher.TriggerConfigSyncWithID(ctx, rec.ID, stewardID); pubErr != nil {
+		s.recordConfigUpdateNotSent(ctx, rec, stewardIDForLog, pubErr)
+		return rec.DeliveryStatus
+	}
+	status, err := service.MarkSent(ctx, s.commandStore, rec)
+	if err != nil {
+		s.logger.Warn("Failed to record that the config sync was sent",
+			"steward_id", stewardIDForLog, "error", logging.SanitizeLogValue(err.Error()))
+	}
+	return status
+}
+
+// recordConfigUpdateNotSent keeps rec pending with a code for the reason; the send error
+// itself goes to the log only. A steward that is not connected is an expected state, not a
+// fault, so it is logged at Debug.
+func (s *Server) recordConfigUpdateNotSent(ctx context.Context, rec *business.CommandRecord, stewardIDForLog string, sendErr error) {
+	if service.NeverSent(sendErr) {
+		s.logger.Debug("Config sync waits for the steward to connect",
+			"steward_id", stewardIDForLog, "error", logging.SanitizeLogValue(sendErr.Error()))
+	} else {
 		s.logger.Warn("Failed to trigger config sync after config update",
-			"steward_id", stewardIDForLog, "error", logging.SanitizeLogValue(pubErr.Error()))
-		if updErr := s.commandStore.UpdateDeliveryStatus(ctx, rec.ID, business.DeliveryStatusPending, logging.SanitizeLogValue(pubErr.Error())); updErr != nil {
-			s.logger.Warn("Failed to record delivery attempt failure",
-				"steward_id", stewardIDForLog, "error", logging.SanitizeLogValue(updErr.Error()))
-		}
-		return rec.DeliveryStatus
+			"steward_id", stewardIDForLog, "error", logging.SanitizeLogValue(sendErr.Error()))
 	}
-	if updErr := s.commandStore.UpdateDeliveryStatus(ctx, rec.ID, business.DeliveryStatusDelivered, ""); updErr != nil {
-		s.logger.Warn("Failed to record delivered status",
-			"steward_id", stewardIDForLog, "error", logging.SanitizeLogValue(updErr.Error()))
-		return rec.DeliveryStatus
+	if err := service.MarkNotSent(ctx, s.commandStore, rec, sendErr); err != nil {
+		s.logger.Warn("Failed to record delivery attempt failure",
+			"steward_id", stewardIDForLog, "error", logging.SanitizeLogValue(err.Error()))
 	}
-	return business.DeliveryStatusDelivered
 }
 
 // handleValidateConfig handles POST /api/v1/stewards/{id}/config/validate
@@ -1349,7 +1439,8 @@ func (s *Server) handleStewardAuthRefresh(w http.ResponseWriter, r *http.Request
 	s.respondJSON(w, http.StatusOK, map[string]string{"steward_id": id, "status": "refresh_requested"})
 }
 
-// handleDeleteStewardConfig handles DELETE /api/v1/stewards/{id}/config
+// handleDeleteStewardConfig handles DELETE /api/v1/stewards/{id}/config. After the
+// delete it records and attempts a sync_config delivery, as a config update does.
 func (s *Server) handleDeleteStewardConfig(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	stewardID := vars["id"]
@@ -1358,6 +1449,13 @@ func (s *Server) handleDeleteStewardConfig(w http.ResponseWriter, r *http.Reques
 
 	if !identifierRegex.MatchString(stewardID) {
 		s.writeErrorResponse(w, http.StatusBadRequest, "Invalid steward ID format", "INVALID_STEWARD_ID")
+		return
+	}
+
+	// The delivery record names the caller as its issuer, so a request with no
+	// acting principal is refused before anything is deleted.
+	principal, ok := s.requireActingPrincipal(w, r)
+	if !ok {
 		return
 	}
 
@@ -1384,6 +1482,10 @@ func (s *Server) handleDeleteStewardConfig(w http.ResponseWriter, r *http.Reques
 	}
 
 	s.logger.Info("Configuration deleted", "steward_id", stewardIDForLog)
+	// The steward pulls its config again, as after a config update: with its last
+	// document gone the controller answers "no configuration" and the steward stops
+	// enforcing the deleted one.
+	s.recordConfigUpdateDelivery(r, principal, stewardID, tenantID, stewardIDForLog, map[string]any{})
 	w.WriteHeader(http.StatusNoContent)
 }
 

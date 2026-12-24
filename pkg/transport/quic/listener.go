@@ -143,7 +143,7 @@ type Listener struct {
 	slots             chan struct{} // one token per accepted QUIC connection
 	streamOpenTimeout time.Duration
 	wg                sync.WaitGroup // tracks acceptLoop and acceptStream goroutines
-	grace             *graceTracker  // accepted conns awaiting a deferred close
+	open              *connTracker   // every accepted connection that has not ended
 }
 
 // Compile-time check that Listener implements net.Listener.
@@ -221,7 +221,7 @@ func ListenWithLimits(addr string, tlsConfig *tls.Config, quicConfig *quicgo.Con
 		conns:             make(chan net.Conn, limits.ReadyQueueSize),
 		slots:             make(chan struct{}, limits.MaxConnections),
 		streamOpenTimeout: limits.StreamOpenTimeout,
-		grace:             newGraceTracker(),
+		open:              newConnTracker(),
 	}
 	l.wg.Add(1)
 	go func() {
@@ -246,6 +246,7 @@ func (l *Listener) acceptLoop() {
 			_ = quicConn.CloseWithError(2, "connection limit reached")
 			continue
 		}
+		l.open.add(quicConn)
 		l.wg.Add(1)
 		go l.acceptStream(quicConn)
 	}
@@ -273,7 +274,7 @@ func (l *Listener) acceptStream(quicConn *quicgo.Conn) {
 	local := newAddr(quicConn.LocalAddr().String())
 	remote := newAddr(quicConn.RemoteAddr().String())
 	conn := newConnWithCloseHook(quicConn, stream, local, remote, func() { <-l.slots })
-	conn.grace = l.grace
+	conn.deferClose = true
 	queueTimer := time.NewTimer(l.streamOpenTimeout)
 	defer queueTimer.Stop()
 	select {
@@ -300,7 +301,9 @@ func (l *Listener) Accept() (net.Conn, error) {
 	}
 }
 
-// Close stops the listener. Any blocked Accept call will return with an error.
+// Close stops the listener and closes every connection it accepted, including
+// those gRPC holds, so each peer learns of the stop at once. Any blocked Accept
+// call will return with an error.
 func (l *Listener) Close() error {
 	l.cancel()
 	// Wait for acceptLoop and all in-flight acceptStream goroutines to exit
@@ -309,10 +312,13 @@ func (l *Listener) Close() error {
 	// quic-go transport goroutines (runSendQueue, listen) can proceed to
 	// their own exit without competing I/O from our side.
 	l.wg.Wait()
-	// Connections still inside their close grace period end now, while the
-	// transport can still send their CONNECTION_CLOSE.
-	l.grace.closeAll()
+	// Close the quic-go listener first, so a peer that is closed early cannot
+	// complete a new handshake here while the others are still being closed.
 	err := l.ql.Close()
+	l.trackUntaken()
+	// Transport.Close ends connections without a CONNECTION_CLOSE, so close
+	// them while the transport can still send one.
+	l.open.closeAll()
 	if l.tr != nil {
 		_ = l.tr.Close()
 		// Transport.Close with createdConn=false does not close the underlying UDP
@@ -322,6 +328,19 @@ func (l *Listener) Close() error {
 		}
 	}
 	return err
+}
+
+// trackUntaken tracks the connections that completed their handshake but that
+// acceptLoop did not take before it exited. The closed quic-go listener returns
+// them first and then an error.
+func (l *Listener) trackUntaken() {
+	for {
+		quicConn, err := l.ql.Accept(context.Background())
+		if err != nil {
+			return
+		}
+		l.open.add(quicConn)
+	}
 }
 
 // Addr returns the listener's network address.

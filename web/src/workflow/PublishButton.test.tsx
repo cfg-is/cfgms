@@ -18,6 +18,7 @@ let finishStatus: number
 let beginStatus: number
 let beginCode: string
 let finishCode: string
+let beginCalls: unknown[]
 
 function jsonResp(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
@@ -37,19 +38,26 @@ beforeEach(() => {
   beginStatus = 200
   beginCode = 'FORBIDDEN'
   finishCode = 'CONTENT_CHANGED'
+  beginCalls = []
   vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
     const path = String(input)
     paths.push(path)
     if (path.endsWith('/publish/begin')) {
       if (beginStatus !== 200) return jsonResp(beginStatus, { error: { code: beginCode } })
       return jsonResp(200, {
-        data: { assertion: { publicKey: { challenge: 'AAEC' } }, name: 'wf', version: '1.0.0', content_hash: 'h' },
+        data: {
+          assertion: { publicKey: { challenge: 'AAEC' } }, name: 'wf', version: '1.0.0', content_hash: 'h',
+          workflow_bindings: beginCalls,
+        },
       })
     }
     if (path.endsWith('/publish/finish')) {
       if (finishStatus !== 200) return jsonResp(finishStatus, { error: { code: finishCode } })
       return jsonResp(200, {
-        data: { name: 'wf', version: '1.0.0', content_hash: 'h', signer_account_id: 'acct-7', signed_at: '2030-01-02T03:04:05Z' },
+        data: {
+          name: 'wf', version: '1.0.0', content_hash: 'h', signer_account_id: 'acct-7', signed_at: '2030-01-02T03:04:05Z',
+          workflow_bindings: beginCalls,
+        },
       })
     }
     return jsonResp(404, {})
@@ -60,7 +68,9 @@ beforeEach(() => {
 
 afterEach(() => vi.unstubAllGlobals())
 
-const PUBLISHED: PublicationInfo = { signer_account_id: 'acct-7', signed_at: '2030-01-02T03:04:05Z', content_hash: 'h' }
+const PUBLISHED: PublicationInfo = {
+  signer_account_id: 'acct-7', signed_at: '2030-01-02T03:04:05Z', content_hash: 'h', workflow_bindings: [],
+}
 
 function view(over: Partial<React.ComponentProps<typeof PublishButton>> = {}) {
   const onPublished = vi.fn()
@@ -74,6 +84,44 @@ function view(over: Partial<React.ComponentProps<typeof PublishButton>> = {}) {
 }
 
 describe('PublishButton', () => {
+  it('enables Publish again for a publication that no longer verifies, and keeps it disabled for one that does', async () => {
+    const { onPublished, rerender } = view({
+      publication: PUBLISHED,
+      publicationState: { verifies: false, reason: 'calls_not_bound', message: 'Publish middle first, then publish this version again.' },
+    })
+    expect(screen.queryByTestId('publish-chip')).toBeNull()
+    expect(screen.getByTestId('publish-not-counting')).toHaveTextContent('Publish middle first, then publish this version again.')
+    const btn = screen.getByTestId('builder-publish')
+    expect(btn).toBeEnabled()
+    expect(btn).toHaveTextContent('Publish again')
+    fireEvent.click(btn)
+    await waitFor(() => expect(onPublished).toHaveBeenCalledWith(PUBLISHED))
+
+    rerender(
+      <PublishButton name="wf" version="1.0.0" isNew={false} unsaved={false} publication={PUBLISHED}
+        publicationState={{ verifies: true }} onPublished={onPublished} />,
+    )
+    expect(screen.getByTestId('publish-chip')).toHaveTextContent('acct-7')
+    expect(screen.getByTestId('builder-publish')).toBeDisabled()
+  })
+
+  it('says a publication that could not be checked is unknown, and does not offer to publish it again', () => {
+    const { onPublished } = view({
+      publication: PUBLISHED,
+      publicationState: { verifies: false, reason: 'unavailable', message: 'Whether this version’s publication verifies could not be checked now.' },
+    })
+    expect(screen.getByTestId('publish-chip')).toHaveTextContent('acct-7')
+    expect(screen.queryByTestId('publish-not-counting')).toBeNull()
+    expect(screen.getByTestId('publish-unchecked')).toHaveTextContent('could not be checked')
+    const btn = screen.getByTestId('builder-publish')
+    expect(btn).toBeDisabled()
+    expect(btn).toHaveTextContent('Publish')
+    expect(btn).not.toHaveTextContent('Publish again')
+    fireEvent.click(btn)
+    expect(onPublished).not.toHaveBeenCalled()
+    expect(paths).toEqual([])
+  })
+
   it('runs begin, WebAuthn and finish, then reports the publication', async () => {
     const { onPublished } = view()
     fireEvent.click(screen.getByTestId('builder-publish'))
@@ -127,6 +175,36 @@ describe('PublishButton', () => {
     expect(chip).toHaveTextContent(new Date('2030-01-02T03:04:05Z').toLocaleString())
     expect(screen.getByTestId('builder-publish')).toBeDisabled()
     expect(screen.queryByTestId('publish-disabled-reason')).toBeNull()
+  })
+
+  it('lists each called workflow at the version the publication binds', () => {
+    view({
+      publication: {
+        ...PUBLISHED,
+        workflow_bindings: [{ name: 'child', version: '1.4.0', content_hash: 'c1' }, { name: 'other', version: '2.0.0', content_hash: 'c2' }],
+      },
+    })
+    expect(screen.getByTestId('publish-calls')).toHaveTextContent('Calls child 1.4.0, other 2.0.0')
+  })
+
+  it('lists no calls for a publication that binds none', () => {
+    view({ publication: PUBLISHED })
+    expect(screen.queryByTestId('publish-calls')).toBeNull()
+  })
+
+  it('says why when begin refuses a called workflow with no published version, and never prompts', async () => {
+    beginStatus = 409
+    beginCode = 'WORKFLOW_REFERENCE_UNRESOLVED'
+    const { onPublished } = view()
+    fireEvent.click(screen.getByTestId('builder-publish'))
+    const error = await screen.findByTestId('publish-error')
+    expect(error).toHaveTextContent(/calls a workflow it cannot bind: one with no published version in this tenant/i)
+    expect(error).toHaveTextContent(/publish each workflow it calls first/i)
+    // The same code also refuses a call by no name and more than 64 called workflows.
+    expect(error).toHaveTextContent(/by path or by no name/i)
+    expect(error).toHaveTextContent(/more than 64 different workflows/i)
+    expect(credentialsGet).not.toHaveBeenCalled()
+    expect(onPublished).not.toHaveBeenCalled()
   })
 
   it('shows no chip for an unpublished version', () => {
@@ -194,8 +272,51 @@ describe('PublishButton', () => {
     fireEvent.click(screen.getByTestId('builder-publish'))
     const error = await screen.findByTestId('publish-error')
     expect(error).toHaveTextContent(/changed while you were publishing/i)
+    expect(error).toHaveTextContent(/a workflow it calls/i)
     expect(error).toHaveTextContent(/publish again/i)
     expect(onPublished).not.toHaveBeenCalled()
+  })
+
+  it('lists the called workflow versions the tap also approves before the passkey prompt, then publishes', async () => {
+    beginCalls = [
+      { name: 'child', version: '1.4.0', content_hash: 'c1' },
+      { name: '<b>other</b>', version: '2.0.0', content_hash: 'c2' },
+    ]
+    const { onPublished, container } = view()
+    fireEvent.click(screen.getByTestId('builder-publish'))
+    const confirm = await screen.findByTestId('publish-confirm')
+    expect(confirm).toHaveTextContent('This also approves:')
+    const items = Array.from(screen.getByTestId('publish-confirm-calls').querySelectorAll('li')).map((li) => li.textContent)
+    expect(items).toEqual(['child 1.4.0', '<b>other</b> 2.0.0'])
+    // Names are text, never markup.
+    expect(container.querySelector('b')).toBeNull()
+    expect(credentialsGet).not.toHaveBeenCalled()
+    expect(paths).toEqual(['/api/v1/workflows/wf/versions/1.0.0/publish/begin'])
+
+    fireEvent.click(screen.getByTestId('publish-confirm-continue'))
+    await waitFor(() => expect(onPublished).toHaveBeenCalledTimes(1))
+    expect(credentialsGet).toHaveBeenCalledTimes(1)
+    expect(screen.queryByTestId('publish-confirm')).toBeNull()
+  })
+
+  it('sends nothing more and shows no error when the publisher cancels at the called workflow versions', async () => {
+    beginCalls = [{ name: 'child', version: '1.4.0', content_hash: 'c1' }]
+    const { onPublished } = view()
+    fireEvent.click(screen.getByTestId('builder-publish'))
+    fireEvent.click(await screen.findByTestId('publish-confirm-cancel'))
+    await waitFor(() => expect(screen.getByTestId('builder-publish')).toBeEnabled())
+    expect(screen.queryByTestId('publish-confirm')).toBeNull()
+    expect(credentialsGet).not.toHaveBeenCalled()
+    expect(paths).toEqual(['/api/v1/workflows/wf/versions/1.0.0/publish/begin'])
+    expect(onPublished).not.toHaveBeenCalled()
+    expect(screen.queryByTestId('publish-error')).toBeNull()
+  })
+
+  it('shows no confirmation for a version that calls no workflow', async () => {
+    const { onPublished } = view()
+    fireEvent.click(screen.getByTestId('builder-publish'))
+    await waitFor(() => expect(onPublished).toHaveBeenCalledTimes(1))
+    expect(screen.queryByTestId('publish-confirm')).toBeNull()
   })
 
   it('ignores a second click while a ceremony is running', async () => {
@@ -295,15 +416,46 @@ describe('PublishButton in WorkflowBuilder', () => {
 
   it('shows Published for a loaded version that carries a publication, and drops it when a save replaces the version', async () => {
     mountBuilder({
-      publication: { content_hash: 'h', signer_account_id: 'acct-3', signed_at: '2030-05-06T07:08:09Z', signature: 'x' },
+      publication: {
+        content_hash: 'h', signer_account_id: 'acct-3', signed_at: '2030-05-06T07:08:09Z', signature: 'x',
+        workflow_bindings: [{ name: 'child', version: '1.0.0', content_hash: 'c' }],
+      },
     })
     await screen.findByTestId('workflow-builder')
     expect(screen.getByTestId('publish-chip')).toHaveTextContent('acct-3')
+    expect(screen.getByTestId('publish-calls')).toHaveTextContent('Calls child 1.0.0')
 
     fireEvent.click(screen.getByTestId('builder-save'))
     await screen.findByTestId('builder-save-success')
     expect(screen.queryByTestId('publish-chip')).toBeNull()
+    expect(screen.queryByTestId('publish-calls')).toBeNull()
     expect(screen.getByTestId('builder-publish')).toBeEnabled()
+  })
+
+  it('shows a publication that no longer verifies as not counting, and publishes the version again', async () => {
+    mountBuilder({
+      publication: {
+        content_hash: 'h', signer_account_id: 'acct-3', signed_at: '2030-05-06T07:08:09Z', signature: 'x',
+        workflow_bindings: [],
+      },
+      publication_state: { verifies: false, reason: 'revoked', message: 'An administrator revoked what this version’s signer set up.' },
+    })
+    await screen.findByTestId('workflow-builder')
+    expect(screen.queryByTestId('publish-chip')).toBeNull()
+    expect(screen.getByTestId('publish-not-counting')).toHaveTextContent('Publication no longer counts')
+    expect(screen.getByTestId('publish-not-counting')).toHaveTextContent('An administrator revoked what this version’s signer set up.')
+    const btn = screen.getByTestId('builder-publish')
+    expect(btn).toBeEnabled()
+    expect(btn).toHaveTextContent('Publish again')
+
+    fireEvent.click(btn)
+    expect(await screen.findByTestId('publish-chip')).toHaveTextContent('acct-7')
+    expect(screen.queryByTestId('publish-not-counting')).toBeNull()
+    expect(paths).toEqual([
+      '/api/v1/workflows/wf/versions/1.0.0/publish/begin',
+      '/api/v1/workflows/wf/versions/1.0.0/publish/finish',
+    ])
+    expect(screen.getByTestId('builder-publish')).toBeDisabled()
   })
 
   it('disables Publish for a new, unsaved workflow', async () => {

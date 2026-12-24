@@ -912,6 +912,13 @@ func TestStewardExecFlagsRegistered(t *testing.T) {
 // newRunCommandResolveServer creates a minimal test server for run-command confirm-gate tests.
 func newRunCommandResolveServer(t *testing.T, runID string, resolveMatches []map[string]interface{}, capturedBody *[]byte) *httptest.Server {
 	t.Helper()
+	return newRunCommandAnswerServer(t, map[string]interface{}{"run_id": runID}, resolveMatches, capturedBody)
+}
+
+// newRunCommandAnswerServer is newRunCommandResolveServer with the whole answer to the
+// command given.
+func newRunCommandAnswerServer(t *testing.T, answer map[string]interface{}, resolveMatches []map[string]interface{}, capturedBody *[]byte) *httptest.Server {
+	t.Helper()
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/fleet/resolve":
@@ -920,7 +927,7 @@ func newRunCommandResolveServer(t *testing.T, runID string, resolveMatches []map
 			if capturedBody != nil {
 				*capturedBody, _ = io.ReadAll(r.Body)
 			}
-			writeRunAPIResponse(w, map[string]string{"run_id": runID})
+			writeRunAPIResponse(w, answer)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -1042,6 +1049,98 @@ func TestRunCommand_JSONOutput_KeyedBySteward(t *testing.T) {
 	}
 	assert.True(t, keys["host-one#s1"], "output must contain key 'host-one#s1'")
 	assert.True(t, keys["host-two#s2"], "output must contain key 'host-two#s2'")
+}
+
+// runCommandSkipOffline runs `cfg steward run-command --skip-offline` for the stewards s1
+// (host-one) and s2 (host-two) against a controller that answers with answer, and returns
+// stdout, the "skipped" lines of stderr and the request body it received.
+func runCommandSkipOffline(t *testing.T, target string, jsonOutput bool, answer map[string]interface{}) (stdout string, skippedLines []string, body map[string]interface{}) {
+	t.Helper()
+	bundleFile := generateTestBundleWithRSA(t, t.TempDir())
+	var captured []byte
+	srv := newRunCommandAnswerServer(t, answer,
+		[]map[string]interface{}{
+			{"id": "s1", "dna": map[string]interface{}{"hostname": "host-one"}},
+			{"id": "s2", "dna": map[string]interface{}{"hostname": "host-two\x1b[31m"}},
+		},
+		&captured,
+	)
+	t.Cleanup(srv.Close)
+
+	saveStewardRunGlobals(t)
+	stewardURL = srv.URL
+	stewardTLSInsecure = true
+	bundlePath = bundleFile
+	stewardRunShell = "bash"
+	stewardRunTarget = target
+	stewardRunSkipOffline = true
+	stewardYes = true
+	stewardRunCommandJSONOutput = jsonOutput
+
+	stderr := captureStderr(t, func() {
+		stdout = captureStdout(t, func() {
+			require.NoError(t, runRunCommand(stewardRunCommandCmd, []string{"echo hello"}))
+		})
+	})
+	for _, line := range strings.Split(stderr, "\n") {
+		if strings.HasPrefix(line, "skipped ") {
+			skippedLines = append(skippedLines, line)
+		}
+	}
+	require.NoError(t, json.Unmarshal(captured, &body))
+	return stdout, skippedLines, body
+}
+
+// TestRunCommand_SkipOffline_NamesSkippedStewards verifies that each steward the
+// controller left out is named on stderr, with and without --target, and that stdout
+// still carries only the run ID.
+func TestRunCommand_SkipOffline_NamesSkippedStewards(t *testing.T) {
+	for _, target := range []string{"os:linux", ""} {
+		stdout, skippedLines, body := runCommandSkipOffline(t, target, false,
+			map[string]interface{}{"run_id": "run-skip", "skipped_offline": []string{"s2", "s-unlisted"}})
+
+		assert.Equal(t, true, body["skip_offline"])
+		assert.Equal(t, []interface{}{"s1", "s2"}, body["targets"], "the signed list names every matched steward")
+		assert.Equal(t, "run-skip\n", stdout)
+		assert.Equal(t, []string{
+			"skipped host-two\\x1b[31m#s2: offline, nothing was queued for it",
+			"skipped s-unlisted: offline, nothing was queued for it",
+		}, skippedLines)
+	}
+}
+
+// TestRunCommand_SkipOffline_JSONMarksSkippedStewards verifies that with --json a skipped
+// steward's entry is a failure with no run_id payload, and the others are successes.
+func TestRunCommand_SkipOffline_JSONMarksSkippedStewards(t *testing.T) {
+	stdout, skippedLines, _ := runCommandSkipOffline(t, "os:linux", true,
+		map[string]interface{}{"run_id": "run-skip", "skipped_offline": []string{"s2"}})
+
+	require.Len(t, skippedLines, 1)
+	assert.Contains(t, skippedLines[0], "#s2: offline")
+	var entries []KeyedOutputEntry
+	require.NoError(t, json.Unmarshal([]byte(stdout), &entries))
+	require.Len(t, entries, 2)
+	assert.Equal(t, "host-one#s1", entries[0].Key)
+	assert.True(t, entries[0].Success)
+	assert.JSONEq(t, `{"run_id":"run-skip"}`, string(entries[0].Payload))
+	assert.Empty(t, entries[0].Error)
+	assert.False(t, entries[1].Success)
+	assert.Empty(t, entries[1].Payload)
+	assert.Contains(t, entries[1].Error, "skipped: the steward is offline")
+}
+
+// TestRunCommand_SkipOffline_NoneSkipped verifies that an answer without skipped_offline
+// names no steward as skipped and marks every steward as a success.
+func TestRunCommand_SkipOffline_NoneSkipped(t *testing.T) {
+	stdout, skippedLines, _ := runCommandSkipOffline(t, "os:linux", true, map[string]interface{}{"run_id": "run-all"})
+
+	assert.Empty(t, skippedLines)
+	var entries []KeyedOutputEntry
+	require.NoError(t, json.Unmarshal([]byte(stdout), &entries))
+	require.Len(t, entries, 2)
+	for _, e := range entries {
+		assert.True(t, e.Success, e.Key)
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -1284,4 +1383,91 @@ func TestSigningCredentialFlag_RegisteredOnSigningCommands(t *testing.T) {
 		assert.NotNil(t, c.Flags().Lookup("signing-credential"), "%s must accept --signing-credential", c.Name())
 	}
 	assert.Nil(t, credentialRequestSigningCertCmd.Flags().Lookup("credential-name"), "--credential-name was removed")
+}
+
+// runCommandWait runs `cfg steward run-command --wait` against a fake controller
+// whose run ends with the given status and job counts.
+func runCommandWait(t *testing.T, status string, jobCount, completed int) (stdout string, err error) {
+	t.Helper()
+	bundleFile := generateTestBundleWithRSA(t, t.TempDir())
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/fleet/resolve":
+			writeRunAPIResponse(w, []map[string]interface{}{{"id": "s1", "status": "online"}})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/runs/command":
+			writeRunAPIResponse(w, map[string]string{"run_id": "wait-run-id"})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/runs/wait-run-id":
+			writeRunAPIResponse(w, map[string]interface{}{
+				"run_id": "wait-run-id", "status": status, "job_count": jobCount,
+				"completed_jobs": completed, "failed_jobs": jobCount - completed,
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	saveStewardRunGlobals(t)
+	stewardURL = server.URL
+	stewardTLSInsecure = true
+	bundlePath = bundleFile
+	stewardRunShell = "bash"
+	stewardRunTarget = "os:linux"
+	stewardRunWait = true
+	stewardRunWaitTimeout = 30 * time.Second
+	runWaitPollInterval = time.Millisecond
+
+	stdout = captureStdout(t, func() {
+		err = runRunCommand(stewardRunCommandCmd, []string{"echo hi"})
+	})
+	return stdout, err
+}
+
+// TestStewardRunCommand_WaitFailedRunErrorsAfterStatus proves --wait exits
+// non-zero for a failed run, after printing its status.
+func TestStewardRunCommand_WaitFailedRunErrorsAfterStatus(t *testing.T) {
+	stdout, err := runCommandWait(t, "failed", 1, 0)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "ended failed: 0 of 1 jobs completed")
+	assert.Contains(t, stdout, "Status: failed")
+	assert.Contains(t, stdout, "Jobs: 1 total, 0 completed, 1 failed")
+}
+
+// TestStewardRunCommand_WaitCompletedRunExitsZero proves --wait succeeds when
+// every job completed.
+func TestStewardRunCommand_WaitCompletedRunExitsZero(t *testing.T) {
+	stdout, err := runCommandWait(t, "completed", 2, 2)
+
+	require.NoError(t, err)
+	assert.Contains(t, stdout, "Status: completed")
+}
+
+// TestStewardRunCommand_WaitCompletedRunWithUnfinishedJobErrors proves a
+// "completed" run with a job that did not complete still exits non-zero.
+func TestStewardRunCommand_WaitCompletedRunWithUnfinishedJobErrors(t *testing.T) {
+	stdout, err := runCommandWait(t, "completed", 2, 1)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "1 of 2 jobs completed")
+	assert.Contains(t, stdout, "Status: completed")
+}
+
+// TestStewardRunScript_WaitFailedRunErrors proves run-script --wait exits
+// non-zero for a failed run, after printing its status.
+func TestStewardRunScript_WaitFailedRunErrors(t *testing.T) {
+	ciReportOnFailure(t)
+	c := newRunWorkflowController(t)
+	c.runStatuses = []string{"running", "failed"}
+	useRunWorkflowController(t, c)
+	stewardRunWait = true
+	stewardRunWaitTimeout = 30 * time.Second
+	runWaitPollInterval = time.Millisecond
+
+	var err error
+	out := captureStdout(t, func() { err = runRunScript(stewardRunScriptCmd, nil) })
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "ended failed: 0 of 1 jobs completed")
+	assert.Contains(t, out, "Status: failed")
 }

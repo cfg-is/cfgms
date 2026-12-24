@@ -81,8 +81,9 @@ const (
 	SetupActionClaim  SetupAction = "claim"
 )
 
-// Sentinel kinds of a refused set-up. The REST handlers map them to 400, 403, 404
-// and 409; a SetupError wraps one of them.
+// Sentinel kinds of a refused set-up. The REST handlers map them to 400, 403, 404,
+// 409 and 503; a SetupError wraps one of them. ErrSetupCheckUnavailable is a check
+// that could not be made (a store read failed): nothing was found wrong with the set-up.
 var (
 	ErrSetupInvalid            = errors.New("trigger set-up is invalid")
 	ErrSetupForbidden          = errors.New("trigger set-up is not allowed")
@@ -90,6 +91,7 @@ var (
 	ErrGrantUnavailable        = errors.New("the automation grant is not available")
 	ErrNotTriggerOwner         = errors.New("caller is not the trigger owner")
 	ErrSetupAuditUnavailable   = errors.New("trigger set-up could not be audited")
+	ErrSetupCheckUnavailable   = errors.New("trigger set-up could not be checked")
 	errSetupAuthorizerRequired = "this set-up requires a set-up authorizer"
 )
 
@@ -104,6 +106,9 @@ type SetupError struct {
 	Kind    error
 	Reason  string
 	Message string
+	// Publication says why the pinned version does not verify and which called workflows
+	// to publish first; nil for a refusal about something else.
+	Publication *workflow.PublicationState
 }
 
 func (e *SetupError) Error() string { return e.Message }

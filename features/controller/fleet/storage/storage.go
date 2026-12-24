@@ -25,6 +25,7 @@ package storage
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -125,6 +126,10 @@ const (
 	BackendDatabase BackendType = "database" // External PostgreSQL database (scale)
 	BackendHybrid   BackendType = "hybrid"   // Git + database (DEPRECATED)
 )
+
+// ErrDNARecordNotFound is returned (wrapped) by GetLatestByDeviceID when the
+// device has no stored DNA record. Any other error is a read fault.
+var ErrDNARecordNotFound = errors.New("no DNA record found")
 
 // DNARecord represents a stored DNA record with metadata
 type DNARecord struct {
@@ -230,7 +235,7 @@ func NewManager(config *Config, logger logging.Logger) (*Manager, error) {
 type StoreOptions struct {
 	// TenantID identifies which tenant this steward belongs to.
 	TenantID string
-	// Status is the current steward status (e.g. "online", "offline", "registered").
+	// Status is the current steward status (e.g. "active", "lost", "registered").
 	Status string
 }
 

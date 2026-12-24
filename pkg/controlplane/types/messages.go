@@ -399,7 +399,36 @@ type Heartbeat struct {
 	// LauncherChangeState is empty. Steward-controlled, so untrusted at the
 	// controller.
 	LauncherChangeVersion string `json:"launcher_change_version,omitempty"`
+
+	// LauncherDeclaredVersion is the steward.upgrade.desired_launcher_version
+	// in the last config this steward applied, sent with an "ok" or "failed"
+	// LauncherPlacementState; empty otherwise and from older stewards.
+	// Steward-controlled, so untrusted at the controller.
+	LauncherDeclaredVersion string `json:"launcher_declared_version,omitempty"`
+
+	// LauncherPlacementState reports whether placing the declared launcher
+	// failed: "" when not reported (older stewards, no config applied yet by
+	// this process, or no launcher convergence run in this process has judged
+	// the declared version yet, as after a restart or a change of
+	// declaration; the controller keeps what it stored), "none" when no
+	// launcher version is declared, "ok" when a run found the declared
+	// launcher running, a change pending or placed it, and "failed" when
+	// placing it failed or cannot run here. Steward-controlled, so untrusted
+	// at the controller.
+	LauncherPlacementState string `json:"launcher_placement_state,omitempty"`
+
+	// LauncherPlacementError is why the placement failed, only with "failed":
+	// a fixed phrase, valid UTF-8, at most MaxLauncherPlacementErrorLen bytes.
+	// Steward-controlled, so untrusted at the controller.
+	LauncherPlacementError string `json:"launcher_placement_error,omitempty"`
 }
+
+// Launcher placement states a steward reports in a heartbeat.
+const (
+	LauncherPlacementNone   = "none"
+	LauncherPlacementOK     = "ok"
+	LauncherPlacementFailed = "failed"
+)
 
 // Limits on HealthReason content. Reasons are untrusted input at the controller.
 const (
@@ -408,6 +437,19 @@ const (
 	MaxHealthReasonCode       = 64
 	MaxHealthReasonMessageLen = 256
 )
+
+// MaxLauncherPlacementErrorLen bounds Heartbeat.LauncherPlacementError. The
+// reason is untrusted input at the controller.
+const MaxLauncherPlacementErrorLen = 256
+
+// TruncateLauncherPlacementError makes a launcher placement error valid UTF-8
+// (invalid bytes, as raw command output in a non-UTF-8 code page can carry,
+// are dropped) and cuts it to MaxLauncherPlacementErrorLen bytes without
+// splitting a rune. A heartbeat string field that is not valid UTF-8 fails
+// protobuf marshalling, so the whole heartbeat would be lost.
+func TruncateLauncherPlacementError(s string) string {
+	return truncateUTF8(strings.ToValidUTF8(s, ""), MaxLauncherPlacementErrorLen)
+}
 
 // HealthReason explains one reason a steward reports a non-healthy status.
 // Message must be a fixed or sanitized string: never secrets, file contents or tokens.
@@ -732,11 +774,56 @@ type SignedCommand struct {
 	// serialised to JSON.
 	UnmappedWireType *int32 `json:"-"`
 
+	// Position is the command's place in the order of its control stream, set by the
+	// provider on receipt. It is nil for a command that no provider received and for
+	// one received in report-only, where no push is accepted. Never transmitted on the
+	// wire or serialised to JSON.
+	Position *StreamPosition `json:"-"`
+
 	// SignerChainPEM is the controller's signer certificate chain, with the root
 	// as the last element, set at signing time. The gRPC provider strips it unless
 	// the target steward is locked down, so unlocked traffic is unchanged on the
 	// wire. It is outside the signed payload; the receiver validates it itself.
 	SignerChainPEM []byte `json:"signer_chain_pem,omitempty"`
+}
+
+// StreamPosition orders a received command against the push_signing_cert commands of
+// its control stream. The provider's receive loop sets it, because commands are handed
+// to the handler concurrently and the stream order is lost from then on. The methods
+// accept a nil receiver.
+type StreamPosition struct {
+	earlierEnded <-chan struct{}
+	endPush      func()
+}
+
+var noEarlierPush = func() <-chan struct{} {
+	ended := make(chan struct{})
+	close(ended)
+	return ended
+}()
+
+// NewStreamPosition returns a position. earlierEnded is closed when every push that came
+// before the command has ended; nil means there is none. endPush ends the command's own
+// place and must be safe to call more than once; it is nil for a command that is no push.
+func NewStreamPosition(earlierEnded <-chan struct{}, endPush func()) *StreamPosition {
+	return &StreamPosition{earlierEnded: earlierEnded, endPush: endPush}
+}
+
+// EarlierPushesEnded returns a channel that is closed when every push that came before
+// the command on the stream has ended: applied, failed or refused. It is never nil.
+func (p *StreamPosition) EarlierPushesEnded() <-chan struct{} {
+	if p == nil || p.earlierEnded == nil {
+		return noEarlierPush
+	}
+	return p.earlierEnded
+}
+
+// EndPush reports that the push has ended, so that later commands stop waiting for it.
+// It does nothing for a command that is no push, and when it is called again.
+func (p *StreamPosition) EndPush() {
+	if p != nil && p.endPush != nil {
+		p.endPush()
+	}
 }
 
 // commandSigningPayload is the version-1 canonical form used when signing/verifying

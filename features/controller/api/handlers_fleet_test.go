@@ -5,17 +5,21 @@ package api
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"testing"
 	"time"
 
 	commonpb "github.com/cfgis/cfgms/api/proto/common"
 	"github.com/cfgis/cfgms/features/controller/fleet"
+	"github.com/cfgis/cfgms/features/tenant"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/session"
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -213,6 +217,272 @@ func TestHandleFleetHealth_FleetQueryError_SanitizesErrorLog(t *testing.T) {
 		assert.NotContains(t, v, "\n", "raw newline from the fleet query error reached the logger unsanitized")
 		assert.NotContains(t, v, "\r", "raw carriage return from the fleet query error reached the logger unsanitized")
 	}
+}
+
+// TestSilentSteward_LostInEveryFleetView: a steward that goes silent while the node that
+// serves it keeps running is lost in its durable record only. The list, the detail, the
+// fleet health counts and a selector all show it lost, and active again after contact.
+// The real service and steward store are read through the server's own fleet query.
+func TestSilentSteward_LostInEveryFleetView(t *testing.T) {
+	contacts := map[string]func(server *Server, id string){
+		"heartbeat": func(server *Server, id string) {
+			require.True(t, server.controllerService.RecordHeartbeat(id, "v1.0", time.Now()))
+		},
+		"connect": func(server *Server, id string) { server.controllerService.EnsureSteward(id, "", "active") },
+	}
+	for name, contact := range contacts {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			server := setupTestServer(t)
+			seedTenantTree(t, server)
+			st := wireSharedStewardStore(t, server)
+			id := registerTestStewardWithDNA(t, server, map[string]string{"hostname": "h-silent", "os": "linux"}, "msp-a")
+			seedSteward(t, st, &business.StewardRecord{ID: id, TenantID: "msp-a", Status: business.StewardStatusRegistered})
+			server.controllerService.EnsureSteward(id, "", "active")
+			key := NewEphemeralTestKey(t, server, []string{"steward:read", "steward:list"}, "msp-a", 5*time.Minute)
+
+			assertStatus := func(want string, health fleetHealthData) {
+				t.Helper()
+				code, detail := getStewardJSON(t, server, key, id)
+				require.Equal(t, http.StatusOK, code)
+				assert.Equal(t, want, detail.Status, "detail")
+				assert.Equal(t, map[string]string{id: want}, listedStatuses(t, server, key, ""), "list")
+				assert.Equal(t, map[string]string{id: want}, statusByID(rootListedStewards(t, server)), "list of a root caller")
+				assert.Equal(t, map[string]string{id: want}, listedStatuses(t, server, key, "?q=name:h-silent"), "list with a selector")
+				for query, status := range map[string]string{
+					"?status=active": "active", "?status=online": "active",
+					"?status=lost": "lost", "?status=offline": "lost",
+					"?status=registered": "registered", "?status=any": want,
+				} {
+					rows := map[string]string{}
+					if status == want {
+						rows[id] = want
+					}
+					assert.Equal(t, rows, listedStatuses(t, server, key, query), query)
+				}
+				assert.Equal(t, health, extractFleetHealth(t, getFleetHealthWithTenant(server, "msp-a")), "fleet health")
+				info, ok := server.fleetStewardInfo(httptest.NewRequest(http.MethodGet, "/", nil), id)
+				require.True(t, ok)
+				assert.Equal(t, want, info.Status, "compliance connection_status")
+				matched, err := server.fleetQuery.Count(ctx, fleet.Filter{Status: want})
+				require.NoError(t, err)
+				assert.Equal(t, 1, matched, "fleet query for status %s", want)
+			}
+			assertStatus("active", fleetHealthData{Healthy: 1})
+
+			// The write of the heartbeat monitor: the record only.
+			moved, err := st.TransitionStewardStatus(ctx, id, business.StewardStatusLost,
+				business.StewardStatusRegistered, business.StewardStatusActive)
+			require.NoError(t, err)
+			require.True(t, moved)
+			assertStatus("lost", fleetHealthData{Unreachable: 1})
+
+			contact(server, id)
+			assertStatus("active", fleetHealthData{Healthy: 1})
+		})
+	}
+}
+
+// TestLateLostRecord_KeepsServedStewardActive: a lost that another node wrote before this
+// node's latest heartbeat does not hide the steward in the list, the detail or its
+// compliance: each passes the entry's last contact.
+func TestLateLostRecord_KeepsServedStewardActive(t *testing.T) {
+	ctx := context.Background()
+	server := setupTestServer(t)
+	seedTenantTree(t, server)
+	st := wireSharedStewardStore(t, server)
+	id := registerTestStewardWithDNA(t, server, map[string]string{"hostname": "h-moved", "os": "linux"}, "msp-a")
+	seedSteward(t, st, &business.StewardRecord{ID: id, TenantID: "msp-a", Status: business.StewardStatusActive})
+	require.True(t, server.controllerService.RecordHeartbeat(id, "v1.0", time.Now()))
+	moved, err := st.TransitionStewardStatus(ctx, id, business.StewardStatusLost, business.StewardStatusActive)
+	require.NoError(t, err)
+	require.True(t, moved)
+	rec, err := st.GetSteward(ctx, id)
+	require.NoError(t, err)
+	waitPast(t, rec.LastSeen)
+
+	// Within the store write interval: the record stays lost.
+	require.True(t, server.controllerService.RecordHeartbeat(id, "v1.0", time.Now()))
+
+	rec, err = st.GetSteward(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, business.StewardStatusLost, rec.Status, "precondition: the heartbeat was not written")
+	key := NewEphemeralTestKey(t, server, []string{"steward:read", "steward:list"}, "msp-a", 5*time.Minute)
+	code, detail := getStewardJSON(t, server, key, id)
+	require.Equal(t, http.StatusOK, code)
+	assert.Equal(t, "active", detail.Status, "detail")
+	assert.Equal(t, map[string]string{id: "active"}, listedStatuses(t, server, key, ""), "list")
+	assert.Equal(t, map[string]string{id: "active"}, statusByID(rootListedStewards(t, server)), "list of a root caller")
+	info, ok := server.fleetStewardInfo(httptest.NewRequest(http.MethodGet, "/", nil), id)
+	require.True(t, ok)
+	assert.Equal(t, "active", info.Status, "compliance")
+}
+
+// peerServedSteward is a steward that a peer node serves: this server has its record in the
+// shared store and, when loaded, the entry of a start before the peer's heartbeats.
+type peerServedSteward struct {
+	server *Server
+	store  business.StewardStore
+	id     string
+	key    string
+	dbPath string
+}
+
+// newPeerServedSteward registers the steward an hour ago and records a heartbeat, both
+// through a peer node, with this server not serving it.
+func newPeerServedSteward(t *testing.T, loaded bool) *peerServedSteward {
+	t.Helper()
+	p := &peerServedSteward{server: setupTestServer(t), id: "s-peer", dbPath: filepath.Join(t.TempDir(), "stewards.db")}
+	seedTenantTree(t, p.server)
+	st := newTestSQLiteStewardStoreAt(t, p.dbPath)
+	p.store = st
+	p.server.SetStewardStore(st)
+	p.server.controllerService.SetStewardStore(st)
+	p.key = NewEphemeralTestKey(t, p.server, []string{"steward:read", "steward:list"}, "msp-a", 5*time.Minute)
+
+	seedSteward(t, st, &business.StewardRecord{ID: p.id, TenantID: "msp-a", Status: business.StewardStatusActive})
+	p.setRecordTime(t, "registered_at", time.Hour)
+	if loaded {
+		require.NoError(t, p.server.controllerService.LoadFromStorage(context.Background()))
+	}
+	_, known := p.server.controllerService.GetStewardInfo(p.id)
+	require.Equal(t, loaded, known)
+	require.NoError(t, st.UpdateHeartbeat(context.Background(), p.id, "v1.0"))
+	return p
+}
+
+// setRecordTime moves a time column of the steward's record to age ago. The store stamps
+// these columns itself, so an old value can only be made in its database.
+func (p *peerServedSteward) setRecordTime(t *testing.T, column string, age time.Duration) {
+	t.Helper()
+	db, err := sql.Open("sqlite", p.dbPath)
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	res, err := db.Exec("UPDATE stewards SET "+column+" = ? WHERE id = ?", time.Now().Add(-age).UTC().Format(time.RFC3339Nano), p.id)
+	require.NoError(t, err)
+	n, err := res.RowsAffected()
+	require.NoError(t, err)
+	require.EqualValues(t, 1, n)
+}
+
+// recordHeartbeatAge makes the last heartbeat in the record age old and returns its time.
+func (p *peerServedSteward) recordHeartbeatAge(t *testing.T, age time.Duration) time.Time {
+	t.Helper()
+	p.setRecordTime(t, "last_heartbeat_at", age)
+	rec, err := p.store.GetSteward(context.Background(), p.id)
+	require.NoError(t, err)
+	return rec.LastHeartbeatAt
+}
+
+// TestPeerServedSteward_HeartbeatTimeFromRecord: a node that does not serve a steward,
+// with no entry for it or with an old one, reports the last heartbeat in its record: in
+// the fleet health buckets, the list, the detail and the fleet query that osquery results
+// and selectors read.
+func TestPeerServedSteward_HeartbeatTimeFromRecord(t *testing.T) {
+	for name, loaded := range map[string]bool{"no entry": false, "old entry": true} {
+		t.Run(name, func(t *testing.T) {
+			p := newPeerServedSteward(t, loaded)
+			assertTimes := func(want time.Time, health fleetHealthData) {
+				t.Helper()
+				assert.Equal(t, health, extractFleetHealth(t, getFleetHealthWithTenant(p.server, "msp-a")), "fleet health")
+				code, detail := getStewardJSON(t, p.server, p.key, p.id)
+				require.Equal(t, http.StatusOK, code)
+				assert.True(t, detail.LastSeen.Equal(want), "detail last_seen %v, want %v", detail.LastSeen, want)
+				for _, query := range []string{"", "?q=id:" + p.id} {
+					listed := listedStewards(t, p.server, p.key, query)
+					require.Len(t, listed, 1)
+					assert.True(t, listed[0].LastSeen.Equal(want), "list%s last_seen %v, want %v", query, listed[0].LastSeen, want)
+				}
+				listed := rootListedStewards(t, p.server)
+				require.Len(t, listed, 1)
+				assert.True(t, listed[0].LastSeen.Equal(want), "list of a root caller: last_seen %v, want %v", listed[0].LastSeen, want)
+				results, err := p.server.fleetQuery.Search(context.Background(), fleet.Filter{DeviceID: p.id})
+				require.NoError(t, err)
+				require.Len(t, results, 1)
+				assert.True(t, results[0].LastHeartbeat.Equal(want), "fleet query")
+			}
+			assertTimes(p.recordHeartbeatAge(t, 20*time.Second), fleetHealthData{Healthy: 1})
+			beat := p.recordHeartbeatAge(t, 6*time.Minute)
+			assertTimes(beat, fleetHealthData{Degraded: 1})
+
+			// The time of loss is not shown as the last heartbeat.
+			moved, err := p.store.TransitionStewardStatus(context.Background(), p.id, business.StewardStatusLost, business.StewardStatusActive)
+			require.NoError(t, err)
+			require.True(t, moved)
+			assertTimes(beat, fleetHealthData{Unreachable: 1})
+		})
+	}
+}
+
+// TestStewardWithoutHeartbeat_ListAndDetailAgree: a steward that has sent no heartbeat
+// shows its registration in the list and in the detail, also after a change of status.
+func TestStewardWithoutHeartbeat_ListAndDetailAgree(t *testing.T) {
+	p := newPeerServedSteward(t, false)
+	const id = "s-never"
+	seedSteward(t, p.store, &business.StewardRecord{ID: id, TenantID: "msp-a", Status: business.StewardStatusRegistered})
+	rec, err := p.store.GetSteward(context.Background(), id)
+	require.NoError(t, err)
+	waitPast(t, rec.LastSeen)
+	_, err = p.store.TransitionStewardStatus(context.Background(), id, business.StewardStatusLost, business.StewardStatusRegistered)
+	require.NoError(t, err)
+
+	code, detail := getStewardJSON(t, p.server, p.key, id)
+	require.Equal(t, http.StatusOK, code)
+	listed := listedStewards(t, p.server, p.key, "?q=id:"+id)
+	require.Len(t, listed, 1)
+	assert.True(t, detail.LastSeen.Equal(rec.RegisteredAt), "detail %v, registered %v", detail.LastSeen, rec.RegisteredAt)
+	assert.True(t, listed[0].LastSeen.Equal(rec.RegisteredAt), "list %v, registered %v", listed[0].LastSeen, rec.RegisteredAt)
+}
+
+// waitPast returns once the clock is past at.
+func waitPast(t *testing.T, at time.Time) {
+	t.Helper()
+	require.Eventually(t, func() bool { return time.Now().After(at) }, 5*time.Second, time.Millisecond)
+}
+
+// listedStatuses returns the status of each steward GET /api/v1/stewards lists, by ID.
+func listedStatuses(t *testing.T, server *Server, key, query string) map[string]string {
+	t.Helper()
+	return statusByID(listedStewards(t, server, key, query))
+}
+
+// statusByID returns the status of each listed steward, by ID.
+func statusByID(listed []StewardInfo) map[string]string {
+	out := make(map[string]string, len(listed))
+	for _, s := range listed {
+		out[s.ID] = s.Status
+	}
+	return out
+}
+
+// listedStewards returns the rows of GET /api/v1/stewards for a tenant's API key. The
+// fleet query answers a query with q or a filter, unfilteredStewardList any other.
+func listedStewards(t *testing.T, server *Server, key, query string) []StewardInfo {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/stewards"+query, nil)
+	req.Header.Set("X-API-Key", key)
+	return stewardRows(t, server.router, req)
+}
+
+// rootListedStewards returns the rows of GET /api/v1/stewards for a root caller with no
+// query parameter. unfilteredStewardList answers it, not the fleet query.
+func rootListedStewards(t *testing.T, server *Server) []StewardInfo {
+	t.Helper()
+	req := withTenant(httptest.NewRequest(http.MethodGet, "/api/v1/stewards", nil), "")
+	return stewardRows(t, http.HandlerFunc(server.handleListStewards), req)
+}
+
+// stewardRows returns the steward list that h answers req with.
+func stewardRows(t *testing.T, h http.Handler, req *http.Request) []StewardInfo {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var resp struct {
+		Data []StewardInfo `json:"data"`
+	}
+	require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
+	return resp.Data
 }
 
 // fleetTestStewardProvider backs MemoryQuery with a fixed steward list for resolve tests.
@@ -589,17 +859,33 @@ func postResolveSelectorWithPrincipal(server *Server, body, tenantID string, isA
 }
 
 // multiTenantFleet returns a fleet with stewards in several tenant positions for
-// subtree boundary tests.
+// subtree boundary tests. seedSelectorFleetTree creates the hierarchy its tenant
+// IDs belong to.
 func multiTenantFleet() []fleet.StewardData {
 	return []fleet.StewardData{
-		{ID: "s-msp-a-client-1", TenantID: "msp-a/client-1", Status: "online",
+		{ID: "s-msp-a-client-1", TenantID: "client-1", Status: "online",
 			LastHeartbeat: time.Now(), DNAAttributes: map[string]string{"hostname": "host-1"}},
-		{ID: "s-msp-a-client-1-web", TenantID: "msp-a/client-1/servers/web", Status: "online",
+		{ID: "s-msp-a-client-1-web", TenantID: "servers", Status: "online",
 			LastHeartbeat: time.Now(), DNAAttributes: map[string]string{"hostname": "web-1"}},
-		{ID: "s-msp-a-client-2", TenantID: "msp-a/client-2", Status: "online",
+		{ID: "s-msp-a-client-2", TenantID: "client-2", Status: "online",
 			LastHeartbeat: time.Now(), DNAAttributes: map[string]string{"hostname": "host-2"}},
-		{ID: "s-msp-b-client-1", TenantID: "msp-b/client-1", Status: "online",
+		{ID: "s-msp-b-client-1", TenantID: "client-b", Status: "online",
 			LastHeartbeat: time.Now(), DNAAttributes: map[string]string{"hostname": "host-3"}},
+	}
+}
+
+// seedSelectorFleetTree extends seedTenantTree with the rest of multiTenantFleet's
+// tenants: msp-a > {client-1 > servers, client-2} and msp-b > client-b.
+func seedSelectorFleetTree(t *testing.T, server *Server) {
+	t.Helper()
+	seedTenantTree(t, server)
+	for _, req := range []*tenant.TenantRequest{
+		{ID: "client-2", ParentID: "msp-a"},
+		{ID: "servers", ParentID: "client-1"},
+		{ID: "client-b", ParentID: "msp-b"},
+	} {
+		_, err := server.tenantManager.CreateTenant(context.Background(), req)
+		require.NoError(t, err)
 	}
 }
 
@@ -643,10 +929,11 @@ func TestHandleResolveSelector_SubtreeBoundary_DefaultSubtree(t *testing.T) {
 // that an operator may explicitly target a descendant tenant in their selector.
 func TestHandleResolveSelector_SubtreeBoundary_ExplicitDescendantAllowed(t *testing.T) {
 	server := setupTestServer(t)
+	seedSelectorFleetTree(t, server)
 	server.fleetQuery = fleet.NewMemoryQuery(&fleetTestStewardProvider{stewards: multiTenantFleet()})
 
-	// Operator at msp-a targets descendant msp-a/client-1/servers/web explicitly.
-	rec := postResolveSelectorWithTenant(server, `{"selector":"msp-a/client-1/servers/web/all"}`, "msp-a")
+	// Operator at msp-a targets descendant msp-a/client-1/servers explicitly.
+	rec := postResolveSelectorWithTenant(server, `{"selector":"msp-a/client-1/servers/all"}`, "msp-a")
 	require.Equal(t, http.StatusOK, rec.Code)
 
 	ids := resolveIDs(t, rec)
@@ -659,10 +946,11 @@ func TestHandleResolveSelector_SubtreeBoundary_ExplicitDescendantAllowed(t *test
 // operator cannot target a sibling tenant — the request returns 403.
 func TestHandleResolveSelector_SubtreeBoundary_SiblingRejected(t *testing.T) {
 	server := setupTestServer(t)
+	seedSelectorFleetTree(t, server)
 	server.fleetQuery = fleet.NewMemoryQuery(&fleetTestStewardProvider{stewards: multiTenantFleet()})
 
-	// Operator at msp-a/client-1 attempts to target msp-a/client-2 — must be 403.
-	rec := postResolveSelectorWithTenant(server, `{"selector":"msp-a/client-2/all"}`, "msp-a/client-1")
+	// Operator at client-1 attempts to target its sibling msp-a/client-2 — must be 403.
+	rec := postResolveSelectorWithTenant(server, `{"selector":"msp-a/client-2/all"}`, "client-1")
 	require.Equal(t, http.StatusForbidden, rec.Code)
 
 	var resp ErrorResponse
@@ -674,10 +962,11 @@ func TestHandleResolveSelector_SubtreeBoundary_SiblingRejected(t *testing.T) {
 // that targeting a completely unrelated tenant returns 403.
 func TestHandleResolveSelector_SubtreeBoundary_UnrelatedTenantRejected(t *testing.T) {
 	server := setupTestServer(t)
+	seedSelectorFleetTree(t, server)
 	server.fleetQuery = fleet.NewMemoryQuery(&fleetTestStewardProvider{stewards: multiTenantFleet()})
 
-	// Operator at msp-a/client-1 attempts to target msp-b/client-1 — must be 403.
-	rec := postResolveSelectorWithTenant(server, `{"selector":"msp-b/client-1/all"}`, "msp-a/client-1")
+	// Operator at client-1 attempts to target msp-b/client-b — must be 403.
+	rec := postResolveSelectorWithTenant(server, `{"selector":"msp-b/client-b/all"}`, "client-1")
 	require.Equal(t, http.StatusForbidden, rec.Code)
 
 	var resp ErrorResponse
@@ -689,18 +978,17 @@ func TestHandleResolveSelector_SubtreeBoundary_UnrelatedTenantRejected(t *testin
 // that a parent operator can explicitly target a child or grandchild tenant.
 func TestHandleResolveSelector_SubtreeBoundary_ParentTargetsDescendant(t *testing.T) {
 	server := setupTestServer(t)
+	seedSelectorFleetTree(t, server)
 	server.fleetQuery = fleet.NewMemoryQuery(&fleetTestStewardProvider{stewards: multiTenantFleet()})
 
 	// Operator at msp-a (parent) targets msp-a/client-1 (child).
 	rec := postResolveSelectorWithTenant(server, `{"selector":"msp-a/client-1/all"}`, "msp-a")
 	require.Equal(t, http.StatusOK, rec.Code)
 
-	// A selector path matches the named tenant exactly; it is not a string-prefix
-	// test over tenant IDs (ADR-025 A1.1), so the grandchild is not reached by it.
+	// A selector path reaches the named tenant's subtree, resolved through ParentID
+	// ancestry, so the grandchild is matched and the sibling is not.
 	ids := resolveIDs(t, rec)
-	assert.Contains(t, ids, "s-msp-a-client-1")
-	assert.NotContains(t, ids, "s-msp-a-client-1-web")
-	assert.NotContains(t, ids, "s-msp-a-client-2")
+	assert.ElementsMatch(t, []string{"s-msp-a-client-1", "s-msp-a-client-1-web"}, ids)
 }
 
 // TestHandleResolveSelector_SubtreeBoundary_AdminUnrestricted verifies that an
@@ -721,15 +1009,16 @@ func TestHandleResolveSelector_SubtreeBoundary_AdminUnrestricted(t *testing.T) {
 // that a caller may explicitly name their own tenant as the selector prefix.
 func TestHandleResolveSelector_SubtreeBoundary_ExplicitOwnTenantAllowed(t *testing.T) {
 	server := setupTestServer(t)
+	seedSelectorFleetTree(t, server)
 	server.fleetQuery = fleet.NewMemoryQuery(&fleetTestStewardProvider{stewards: multiTenantFleet()})
 
-	// Operator at msp-a/client-1 explicitly targets msp-a/client-1 (themselves).
-	rec := postResolveSelectorWithTenant(server, `{"selector":"msp-a/client-1/all"}`, "msp-a/client-1")
+	// Operator at client-1 explicitly targets msp-a/client-1 (themselves).
+	rec := postResolveSelectorWithTenant(server, `{"selector":"msp-a/client-1/all"}`, "client-1")
 	require.Equal(t, http.StatusOK, rec.Code)
 
 	ids := resolveIDs(t, rec)
-	assert.Contains(t, ids, "s-msp-a-client-1")
-	assert.NotContains(t, ids, "s-msp-a-client-1-web", "selector path matches the named tenant exactly, never by prefix")
+	assert.ElementsMatch(t, []string{"s-msp-a-client-1", "s-msp-a-client-1-web"}, ids,
+		"the caller's own tenant path covers its subtree and nothing beside it")
 }
 
 // TestHandleResolveSelector_TenantIsolation verifies that a caller authenticated
@@ -873,4 +1162,23 @@ func TestHandleFleetHealth_HiddenCountNonSuppressible(t *testing.T) {
 	}
 	require.NoError(t, json.Unmarshal(raw, &h))
 	assert.Equal(t, 1, h.Hidden, "hidden count must be in health response even without include_hidden")
+}
+
+// TestHandleResolveSelector_ShowsRetiredStewards: the read still returns the
+// deregistered and revoked stewards that action routes leave out.
+func TestHandleResolveSelector_ShowsRetiredStewards(t *testing.T) {
+	server := setupTestServer(t)
+	active, lost, deregistered, revoked := seedOneStewardPerReach(t, server, "msp-a")
+
+	rec := postResolveSelectorWithTenant(server, `{"selector":"all"}`, "msp-a")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var resp struct {
+		Data []StewardInfo `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	ids := make([]string, 0, len(resp.Data))
+	for _, st := range resp.Data {
+		ids = append(ids, st.ID)
+	}
+	assert.ElementsMatch(t, []string{active, lost, deregistered, revoked}, ids)
 }

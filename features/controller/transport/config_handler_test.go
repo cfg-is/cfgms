@@ -19,11 +19,14 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	common "github.com/cfgis/cfgms/api/proto/common"
+	controllerpb "github.com/cfgis/cfgms/api/proto/controller"
 	transportpb "github.com/cfgis/cfgms/api/proto/transport"
 	"github.com/cfgis/cfgms/features/config/signature"
 	stewardtypes "github.com/cfgis/cfgms/features/config/stewardtypes"
+	fleetStorage "github.com/cfgis/cfgms/features/controller/fleet/storage"
 	"github.com/cfgis/cfgms/features/controller/service"
 	cfgcert "github.com/cfgis/cfgms/pkg/cert"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
@@ -386,6 +389,62 @@ func TestHandleGRPC_TenantIsolation_ReceivesRegisteredTenantConfig(t *testing.T)
 		"steward registered in tenant-a must receive its config without error; "+
 			"a NOT_FOUND error means the handler used the wrong tenant (default instead of tenant-a)")
 	assert.NotEmpty(t, stream.chunks, "at least one config chunk must be streamed")
+}
+
+// TestHandleGRPC_MovedStewardOnPeerNode: after a move through one node, a configuration
+// sync of the steward on another node, whose entry names the former tenant, delivers the
+// configuration of the new tenant.
+func TestHandleGRPC_MovedStewardOnPeerNode(t *testing.T) {
+	const stewardID = "steward-moved"
+	ctx := ctxkeys.WithSystem(context.Background())
+	storageManager := pkgtesting.SetupTestStorage(t)
+	records := storageManager.GetStewardStore()
+	dnaConfig := fleetStorage.DefaultConfig()
+	dnaConfig.DataDir = t.TempDir()
+	dnaStorage, err := fleetStorage.NewManager(dnaConfig, logging.NewNoopLogger())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = dnaStorage.Close() })
+
+	newNode := func() *service.ControllerService {
+		svc := service.NewControllerServiceWithStorage(logging.NewNoopLogger(), dnaStorage)
+		svc.SetStewardStore(records)
+		require.NoError(t, svc.RegisterSteward(stewardID, "tenant-a", "localhost:4433", "active"))
+		return svc
+	}
+	node, peerNode := newNode(), newNode()
+	require.NoError(t, records.RegisterSteward(ctx, &business.StewardRecord{
+		ID: stewardID, TenantID: "tenant-a", Status: business.StewardStatusActive,
+	}))
+	svc := service.NewConfigurationServiceV2(logging.NewNoopLogger(), storageManager, peerNode)
+	for _, tenantID := range []string{"tenant-a", "tenant-b"} {
+		require.NoError(t, storageManager.GetTenantStore().CreateTenant(ctx,
+			&business.TenantData{ID: tenantID, Name: tenantID, Status: business.TenantStatusActive}))
+		cfg := minimalStewardConfig(stewardID)
+		cfg.Resources[0].Name = tenantID + "-dir"
+		require.NoError(t, svc.SetConfiguration(ctx, tenantID, stewardID, cfg))
+	}
+
+	ca := newTestCA(t)
+	h := NewConfigHandler(svc, logging.NewNoopLogger(), newTestSignerFromCA(t, ca)).WithControllerService(peerNode)
+	syncedResources := func() []string {
+		t.Helper()
+		stream := &testConfigStream{}
+		require.NoError(t, h.HandleGRPC(peerContextWithCA(t, ca, stewardID), &transportpb.ConfigSyncRequest{StewardId: stewardID}, stream))
+		signed := &controllerpb.SignedConfig{}
+		require.NoError(t, proto.Unmarshal(assembleConfigTransfer(t, stream).Data, signed))
+		cfg, err := stewardtypes.FromProto(signed.Config)
+		require.NoError(t, err)
+		names := make([]string, 0, len(cfg.Resources))
+		for _, r := range cfg.Resources {
+			names = append(names, r.Name)
+		}
+		return names
+	}
+
+	require.Equal(t, []string{"tenant-a-dir"}, syncedResources(), "before the move")
+	require.NoError(t, records.UpdateStewardTenant(ctx, stewardID, "tenant-a", "tenant-b"))
+	require.NoError(t, node.UpdateStewardTenant(stewardID, "tenant-b"))
+	assert.Equal(t, []string{"tenant-b-dir"}, syncedResources(), "after the move")
 }
 
 // TestHandleGRPC_TenantIsolation_NoInjection_FallsBackToDefault verifies the

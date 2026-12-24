@@ -8,10 +8,14 @@ import (
 	"sync"
 
 	"github.com/cfgis/cfgms/features/controller/commands"
+	"github.com/cfgis/cfgms/features/tenant"
 	controlplaneTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/logging"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
+
+// errNoPushDeliveryGate leaves config push rows pending while no gate is wired.
+var errNoPushDeliveryGate = errors.New("no push delivery gate configured")
 
 // PendingDeliveryDrainHook drains a reconnecting steward's durable outbox
 // backlog (Issue #3757) immediately on connect, rather than waiting for some
@@ -21,15 +25,21 @@ import (
 // OnConnect's stewardID argument is the mTLS-authenticated CN of the
 // connecting steward, supplied by the transport layer on every successful
 // ControlChannel registration — never a value a client can otherwise choose.
-// This hook resolves that steward's CURRENT tenant from stewardStore itself
-// and passes both to CommandStore.ListPendingDeliveries, which further scopes
-// by the steward's tenant chain. A steward reconnecting can therefore never
-// trigger delivery of, or receive, another steward's pending rows: the ID it
-// is scoped by is the one the mTLS handshake proved it is, not one it
+// This hook resolves that steward's CURRENT tenant from stewardStore itself and
+// the tenant's ancestors from the tenant hierarchy, and passes that chain to
+// CommandStore.ListPendingDeliveries with the ID. A steward reconnecting can
+// therefore never trigger delivery of, or receive, another steward's pending rows:
+// the ID it is scoped by is the one the mTLS handshake proved it is, not one it
 // supplies in a request.
+//
+// A send does not prove that the steward got the command. A sync_config row therefore
+// stays pending after it is sent here, until the steward confirms it, and is sent again
+// on each later connect (config_sync_delivery.go). Of the config syncs that belong to no
+// push only the newest is sent, for all of them. A row of any other type is sent once.
 type PendingDeliveryDrainHook struct {
 	commandStore business.CommandStore
 	stewardStore business.StewardStore
+	tenants      tenant.TenantPathGetter
 	logger       logging.Logger
 
 	floorSent *FloorSentTracker
@@ -37,6 +47,17 @@ type PendingDeliveryDrainHook struct {
 	mu        sync.RWMutex
 	publisher *commands.Publisher
 	resolver  SigningResolutionSource
+	pushGate  PushDeliveryGate
+}
+
+// PushDeliveryGate decides whether a config push may still be delivered to a
+// steward after the request that made it (ADR-025). stewardTenant is the steward's
+// current tenant. An empty detail means the push may be sent, a delivery detail
+// code (business.DeliveryDetailPush...) means it is refused for good, and an error
+// means the question could not be decided: the caller sends nothing and keeps the
+// delivery pending. *api.Server satisfies it.
+type PushDeliveryGate interface {
+	PushDeliveryRefusal(ctx context.Context, pushID, stewardTenant string) (detail string, err error)
 }
 
 // SigningResolutionSource reports how a steward's connection resolves for
@@ -45,15 +66,18 @@ type SigningResolutionSource interface {
 	Resolve(ctx context.Context, stewardID string) commands.Resolution
 }
 
-// NewPendingDeliveryDrainHook constructs the hook. publisher may be nil at
+// NewPendingDeliveryDrainHook constructs the hook. tenants is the tenant hierarchy
+// the ancestors of a steward's tenant are read from; without it OnConnect fails and
+// every row stays pending. publisher may be nil at
 // construction time — commands.Publisher is constructed later in the same
 // init-cycle break service.NewSigningRotationService's SetPublisher
 // documents — and must be supplied via SetPublisher before this hook does
 // anything; until then OnConnect is a no-op.
-func NewPendingDeliveryDrainHook(commandStore business.CommandStore, stewardStore business.StewardStore, publisher *commands.Publisher, logger logging.Logger) *PendingDeliveryDrainHook {
+func NewPendingDeliveryDrainHook(commandStore business.CommandStore, stewardStore business.StewardStore, tenants tenant.TenantPathGetter, publisher *commands.Publisher, logger logging.Logger) *PendingDeliveryDrainHook {
 	return &PendingDeliveryDrainHook{
 		commandStore: commandStore,
 		stewardStore: stewardStore,
+		tenants:      tenants,
 		publisher:    publisher,
 		logger:       logger,
 		floorSent:    NewFloorSentTracker(),
@@ -91,6 +115,20 @@ func (h *PendingDeliveryDrainHook) SetPublisher(p *commands.Publisher) {
 	h.publisher = p
 }
 
+// SetPushDeliveryGate injects the gate a config push row must pass before it is
+// sent. Without one no config push row is sent; it stays pending.
+func (h *PendingDeliveryDrainHook) SetPushDeliveryGate(g PushDeliveryGate) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.pushGate = g
+}
+
+func (h *PendingDeliveryDrainHook) currentPushGate() PushDeliveryGate {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.pushGate
+}
+
 func (h *PendingDeliveryDrainHook) currentPublisher() *commands.Publisher {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
@@ -116,32 +154,168 @@ func (h *PendingDeliveryDrainHook) OnConnect(ctx context.Context, stewardID stri
 		return nil
 	}
 
-	pending, err := h.commandStore.ListPendingDeliveries(ctx, stewardID, record.TenantID)
+	pending, err := h.listPending(ctx, stewardID, record.TenantID)
 	if err != nil {
-		if h.logger != nil {
-			h.logger.Warn("pending-delivery drain: failed to list pending deliveries",
-				"steward_id", logging.SanitizeLogValue(stewardID),
-				"error", logging.SanitizeLogValue(err.Error()))
-		}
+		h.warnNotListed(stewardID, err)
 		return err
 	}
 
 	resolver := h.currentResolver()
-	for _, rec := range pending {
-		if rec != nil {
-			h.redeliver(ctx, publisher, resolver, stewardID, rec)
-		}
+	for _, send := range h.planDrain(ctx, stewardID, record.TenantID, pending) {
+		h.drainRow(ctx, publisher, resolver, stewardID, record.TenantID, send)
 	}
 	return nil
 }
 
-// redeliver publishes one pending row and records it delivered. A failed publish
+// plannedSend is a pending row to send and the command ID it goes out under.
+type plannedSend struct {
+	rec       *business.CommandRecord
+	commandID string
+}
+
+// planDrain returns the sends for pending, in its order (oldest first). A sync_config may
+// have been sent before, so it goes out under a new command ID; every other type keeps the
+// row's ID. Of the config syncs that belong to no push only the newest is sent: the
+// others get its command ID as their detail, before anything is sent.
+func (h *PendingDeliveryDrainHook) planDrain(ctx context.Context, stewardID, stewardTenant string, pending []*business.CommandRecord) []plannedSend {
+	// admitPush sends no such row that carries another tenant's label.
+	shared := func(rec *business.CommandRecord) bool {
+		return isOwnConfigSync(rec) && rec.TenantID == stewardTenant
+	}
+	var carrier plannedSend
+	for _, rec := range pending {
+		if shared(rec) {
+			carrier.rec = rec
+		}
+	}
+	if carrier.rec != nil {
+		carrier.commandID = RepeatCommandID(carrier.rec.ID)
+	}
+
+	sends := make([]plannedSend, 0, len(pending))
+	for _, rec := range pending {
+		switch {
+		case rec == carrier.rec:
+			sends = append(sends, carrier)
+		case shared(rec):
+			h.recordCovered(ctx, stewardID, rec, carrier.commandID)
+		case isConfigSync(rec):
+			sends = append(sends, plannedSend{rec, RepeatCommandID(rec.ID)})
+		default:
+			sends = append(sends, plannedSend{rec, rec.ID})
+		}
+	}
+	return sends
+}
+
+// recordCovered notes on a pending config sync row that command commandID is sent for it.
+// Without the note the row stays pending and the next connect sends or covers it again.
+func (h *PendingDeliveryDrainHook) recordCovered(ctx context.Context, stewardID string, rec *business.CommandRecord, commandID string) {
+	err := setDelivery(ctx, h.commandStore, rec, business.DeliveryStatusPending, business.DeliveryDetailCoveredByPrefix+commandID)
+	if err != nil && h.logger != nil {
+		h.logger.Warn("pending-delivery drain: failed to record the command that covers a config sync",
+			"steward_id", logging.SanitizeLogValue(stewardID),
+			"command_id", logging.SanitizeLogValue(rec.ID),
+			"error", logging.SanitizeLogValue(err.Error()))
+	}
+}
+
+// listPending returns the steward's pending rows labelled with its current tenant,
+// stewardTenant, or one of that tenant's ancestors. When the hierarchy cannot be read
+// nothing is listed: the own tenant alone would hide the rows an ancestor owes.
+func (h *PendingDeliveryDrainHook) listPending(ctx context.Context, stewardID, stewardTenant string) ([]*business.CommandRecord, error) {
+	chain, err := tenant.AncestorChain(ctx, h.tenants, stewardTenant)
+	if err != nil {
+		return nil, err
+	}
+	return h.commandStore.ListPendingDeliveries(ctx, stewardID, chain)
+}
+
+func (h *PendingDeliveryDrainHook) warnNotListed(stewardID string, err error) {
+	if h.logger != nil {
+		h.logger.Warn("pending-delivery drain: failed to list pending deliveries",
+			"steward_id", logging.SanitizeLogValue(stewardID),
+			"error", logging.SanitizeLogValue(err.Error()))
+	}
+}
+
+// drainRow sends one pending row to the steward, whose current tenant is
+// stewardTenant, unless it is a config push row that may not be sent.
+func (h *PendingDeliveryDrainHook) drainRow(ctx context.Context, publisher *commands.Publisher, resolver SigningResolutionSource, stewardID, stewardTenant string, send plannedSend) {
+	if h.admitPush(ctx, stewardID, stewardTenant, send.rec) {
+		h.redeliver(ctx, publisher, resolver, stewardID, send)
+	}
+}
+
+// PushDeliveryID returns the ID of the push rec delivers, or "" when rec is not a
+// config push delivery row: a sync_config command whose payload names the push it
+// belongs to.
+func PushDeliveryID(rec *business.CommandRecord) string {
+	if rec.Type != string(controlplaneTypes.CommandSyncConfig) {
+		return ""
+	}
+	pushID, _ := rec.Payload["push_id"].(string)
+	return pushID
+}
+
+// admitPush reports whether rec may be sent to the steward, whose current tenant is
+// stewardTenant. Only a config push row is asked about. A refused row is ended
+// terminally with the gate's detail code; a row the gate could not decide, or for
+// which no gate is wired, stays pending for the next drain.
+//
+// Only a config push targets the stewards below its label. Any other row is meant for
+// a steward of the labelled tenant itself, so one that carries an ancestor's label was
+// written before the steward was in its current tenant: it is not sent and stays pending.
+func (h *PendingDeliveryDrainHook) admitPush(ctx context.Context, stewardID, stewardTenant string, rec *business.CommandRecord) bool {
+	pushID := PushDeliveryID(rec)
+	if pushID == "" {
+		return rec.TenantID == stewardTenant
+	}
+	detail, err := "", errNoPushDeliveryGate
+	if gate := h.currentPushGate(); gate != nil {
+		detail, err = gate.PushDeliveryRefusal(ctx, pushID, stewardTenant)
+	}
+	if err != nil {
+		if h.logger != nil {
+			h.logger.Warn("pending-delivery drain: could not decide whether a config push may be sent, leaving pending",
+				"steward_id", logging.SanitizeLogValue(stewardID),
+				"command_id", logging.SanitizeLogValue(rec.ID),
+				"error", logging.SanitizeLogValue(err.Error()))
+		}
+		return false
+	}
+	if detail == "" {
+		return true
+	}
+	h.rejectPush(ctx, stewardID, rec, detail)
+	return false
+}
+
+// rejectPush ends a pending config push row the gate refused. It is not sent now, but an
+// earlier send may have reached the steward without a confirmation.
+func (h *PendingDeliveryDrainHook) rejectPush(ctx context.Context, stewardID string, rec *business.CommandRecord, detail string) {
+	if h.logger != nil {
+		h.logger.Info("pending-delivery drain: config push not sent, refused after the request",
+			"steward_id", logging.SanitizeLogValue(stewardID),
+			"command_id", logging.SanitizeLogValue(rec.ID),
+			"delivery_detail", logging.SanitizeLogValue(detail))
+	}
+	if err := h.commandStore.UpdateDeliveryStatus(ctx, rec.ID, business.DeliveryStatusRejected, detail); err != nil && h.logger != nil {
+		h.logger.Warn("pending-delivery drain: failed to record refused config push",
+			"steward_id", logging.SanitizeLogValue(stewardID),
+			"command_id", logging.SanitizeLogValue(rec.ID),
+			"error", logging.SanitizeLogValue(err.Error()))
+	}
+}
+
+// redeliver publishes one pending row and records it sent (MarkSent). A failed publish
 // leaves the row pending for the next drain.
-func (h *PendingDeliveryDrainHook) redeliver(ctx context.Context, publisher *commands.Publisher, resolver SigningResolutionSource, stewardID string, rec *business.CommandRecord) {
+func (h *PendingDeliveryDrainHook) redeliver(ctx context.Context, publisher *commands.Publisher, resolver SigningResolutionSource, stewardID string, send plannedSend) {
+	rec := send.rec
 	tracked := h.trackIfFloor(ctx, resolver, stewardID, rec.ID)
-	if pubErr := publisher.PublishCommandWithID(ctx, rec.ID, stewardID, controlplaneTypes.CommandType(rec.Type), rec.Payload); pubErr != nil {
+	if pubErr := publisher.PublishCommandWithID(ctx, send.commandID, stewardID, controlplaneTypes.CommandType(rec.Type), rec.Payload); pubErr != nil {
 		if tracked {
-			// Never sent, so there is no floor-form command to recover from.
+			// Not sent on this connection, so there is no floor-form command to recover from.
 			h.floorSent.Untrack(stewardID, rec.ID)
 		}
 		if errors.Is(pubErr, commands.ErrCommandTypeUnsupportedByPeer) {
@@ -159,10 +333,10 @@ func (h *PendingDeliveryDrainHook) redeliver(ctx context.Context, publisher *com
 		return
 	}
 	// A late declaration may already have marked this row refused for its
-	// signing form; that outcome stands, so delivered is not written over it.
+	// signing form; that outcome stands, so nothing is written over it.
 	h.floorSent.WriteUnlessRefused(stewardID, rec.ID, func() {
-		if updErr := h.commandStore.UpdateDeliveryStatus(ctx, rec.ID, business.DeliveryStatusDelivered, ""); updErr != nil && h.logger != nil {
-			h.logger.Warn("pending-delivery drain: failed to record delivered status",
+		if _, updErr := MarkSent(ctx, h.commandStore, rec); updErr != nil && h.logger != nil {
+			h.logger.Warn("pending-delivery drain: failed to record the send",
 				"steward_id", logging.SanitizeLogValue(stewardID),
 				"command_id", logging.SanitizeLogValue(rec.ID),
 				"error", logging.SanitizeLogValue(updErr.Error()))
@@ -217,8 +391,9 @@ const (
 
 // FloorSentTracker remembers, in memory and per connection, the outbox rows the
 // drain hook published while the connection was settled at the floor profile
-// (signed v1). Only the drain hook has a delivery row for a command it sends
-// during the grace; every other command sent in v1 has none and needs no entry.
+// (signed v1). It holds row IDs, also for a command sent under a repeat's ID. Only the
+// drain hook has a delivery row for a command it sends during the grace; every other
+// command sent in v1 has none and needs no entry.
 //
 // The memory is safe to lose: it only exists to relabel rows of a connection that
 // declares late, and a connection that ended is not going to.
