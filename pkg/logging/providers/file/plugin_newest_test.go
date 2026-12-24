@@ -84,11 +84,12 @@ func TestQueryTimeRange_NewestLimitOverAllFiles(t *testing.T) {
 		"a nil filter value selects entries without the field")
 }
 
-// A rotation that cannot put the old file on disk is reported by the next Flush.
-func TestFlush_ReportsFailedRotationOnce(t *testing.T) {
+// A failed flush is counted, also one of a rotation that no caller sees.
+func TestFlushFailures_CountsAFailedRotation(t *testing.T) {
 	ctx := context.Background()
 	p := openTestProvider(t, t.TempDir())
 	require.NoError(t, p.WriteEntry(ctx, interfaces.LogEntry{Timestamp: time.Now(), Message: "buffered"}))
+	before := p.FlushFailures()
 
 	p.mutex.Lock()
 	require.NoError(t, p.currentFile.Close()) // the buffered entry can no longer reach the file
@@ -96,6 +97,50 @@ func TestFlush_ReportsFailedRotationOnce(t *testing.T) {
 	p.mutex.Unlock()
 	require.NoError(t, err)
 
-	assert.ErrorContains(t, p.Flush(ctx), "rotated log file may be incomplete")
-	assert.NoError(t, p.Flush(ctx))
+	assert.NoError(t, p.Flush(ctx), "the new file is fine")
+	assert.Equal(t, before+1, p.FlushFailures())
+}
+
+// A file is read exactly once while it is being compressed and after.
+func TestQueryTimeRange_ReadsAFileBeingCompressedOnce(t *testing.T) {
+	base := time.Now().Add(-time.Hour)
+	p := severalFiles(t, base)
+	original := filepath.Join(p.config.Directory, "q-part-0.log")
+	info, err := os.Stat(original)
+	require.NoError(t, err)
+	content, err := os.ReadFile(original) // #nosec G304 -- test-owned temp directory
+	require.NoError(t, err)
+	query := interfaces.TimeRangeQuery{StartTime: base.Add(-time.Minute), EndTime: time.Now(), Limit: 100, SortDesc: true}
+
+	require.NoError(t, p.compressFile(original))
+	entries, err := p.QueryTimeRange(context.Background(), query)
+	require.NoError(t, err)
+	assert.Len(t, entries, 12)
+	compressed, err := os.Stat(original + ".gz")
+	require.NoError(t, err)
+	assert.WithinDuration(t, info.ModTime(), compressed.ModTime(), time.Second, "the cleanup deletes the oldest log, not the oldest compression")
+
+	require.NoError(t, os.WriteFile(original, content, 0o600)) // both forms exist
+	entries, err = p.QueryTimeRange(context.Background(), query)
+	require.NoError(t, err)
+	assert.Len(t, entries, 12)
+
+	// Listed before, compressed since.
+	require.NoError(t, os.Remove(original))
+	entries, err = p.parseLogFile(original, query)
+	require.NoError(t, err)
+	assert.Len(t, entries, 4)
+}
+
+func TestHeldSince_IsTheStartOfTheOldestFile(t *testing.T) {
+	dir := t.TempDir()
+	p := openTestProvider(t, dir)
+	since, err := p.HeldSince()
+	require.NoError(t, err)
+	assert.WithinDuration(t, time.Now(), since, time.Minute)
+
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "q-2026-01-02-03-04-05.log.gz"), nil, 0o600))
+	since, err = p.HeldSince()
+	require.NoError(t, err)
+	assert.Equal(t, time.Date(2026, 1, 2, 3, 4, 5, 0, time.Local), since)
 }

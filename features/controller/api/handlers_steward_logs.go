@@ -8,7 +8,6 @@ package api
 
 import (
 	"context"
-	"math"
 	"net/http"
 	"net/url"
 	"slices"
@@ -31,6 +30,13 @@ const (
 	// that are compared; stewardLogGapScan the number of newest gaps read.
 	stewardLogWatermarkScan = 100
 	stewardLogGapScan       = 1000
+
+	// stewardLogMaxScan is the most entries one request takes from the provider
+	// at a time. A steward that repeats one entry cannot make a read grow past it.
+	stewardLogMaxScan = 20000
+
+	// stewardLogFlushTimeout bounds the flush before a read.
+	stewardLogFlushTimeout = 30 * time.Second
 
 	// stewardLogEventSource is the source of an entry that is not log text.
 	stewardLogEventSource = "event"
@@ -83,6 +89,7 @@ type stewardLogSourceState struct {
 type stewardLogCompleteness struct {
 	LastSeen    *time.Time                        `json:"last_seen,omitempty"`
 	WindowStart time.Time                         `json:"window_start"`
+	HeldSince   *time.Time                        `json:"held_since,omitempty"`
 	Truncated   bool                              `json:"truncated"`
 	Sources     map[string]*stewardLogSourceState `json:"sources"`
 }
@@ -152,9 +159,11 @@ func (s *Server) handleGetStewardLogs(w http.ResponseWriter, r *http.Request) {
 // detail route reads it. It is nil for a steward never seen.
 func (s *Server) stewardLastSeen(ctx context.Context, stewardID string) *time.Time {
 	var seen time.Time
+	rec := s.durableStewardRecord(ctx, stewardID)
 	if info, ok := s.controllerService.GetStewardInfo(stewardID); ok {
+		info.UseRecordedHeartbeat(rec)
 		seen = info.LastHeartbeat
-	} else if rec := s.durableStewardRecord(ctx, stewardID); rec != nil {
+	} else if rec != nil {
 		seen = recordLastSeen(rec)
 	}
 	if seen.IsZero() {
@@ -286,17 +295,20 @@ func parseStewardLogTime(value string, now time.Time) (time.Time, bool) {
 }
 
 // windowStart is since when given. Otherwise the window is the 24 hours that end
-// now, or, when the newest watermark is older than that, the 24 hours that end
-// at the watermark, so a steward long offline still shows its last log.
-func (p stewardLogParams) windowStart(now, watermark time.Time) time.Time {
+// at until, or now. When neither is given and newest, the newest entry held, is
+// older than that, it is the 24 hours that end there, so a steward long offline
+// still shows its last log.
+func (p stewardLogParams) windowStart(now, newest time.Time) time.Time {
 	if !p.since.IsZero() {
 		return p.since
 	}
-	start := now.Add(-stewardLogDefaultWindow)
-	if !watermark.IsZero() && watermark.Before(start) {
-		return watermark.Add(-stewardLogDefaultWindow)
+	end := now
+	if !p.until.IsZero() {
+		end = p.until
+	} else if !newest.IsZero() && newest.Before(now.Add(-stewardLogDefaultWindow)) {
+		end = newest
 	}
-	return start
+	return end.Add(-stewardLogDefaultWindow)
 }
 
 // stewardLogReader reads the held entries of one steward.
@@ -311,15 +323,27 @@ type stewardLogReader struct {
 func (rd stewardLogReader) read(response *stewardLogsResponse, now time.Time) error {
 	// The manager batches events (Issue #4857): flush so every accepted entry is
 	// visible. A failed flush fails the read rather than serve a stale result.
-	if err := rd.mgr.Flush(rd.ctx); err != nil {
+	// The flush writes what other stewards sent too, so it goes on when this
+	// request ends.
+	flushCtx, cancel := context.WithTimeout(context.WithoutCancel(rd.ctx), stewardLogFlushTimeout)
+	defer cancel()
+	if err := rd.mgr.Flush(flushCtx); err != nil {
 		return err
 	}
 
-	watermark, err := rd.readThrough(response.Completeness.Sources)
+	if heldSince, err := rd.mgr.HeldSince(); err != nil {
+		return err
+	} else if !heldSince.IsZero() {
+		response.Completeness.HeldSince = &heldSince
+	}
+	if err := rd.readThrough(response.Completeness.Sources); err != nil {
+		return err
+	}
+	newest, err := rd.newestHeld()
 	if err != nil {
 		return err
 	}
-	response.Completeness.WindowStart = rd.params.windowStart(now, watermark)
+	response.Completeness.WindowStart = rd.params.windowStart(now, newest)
 
 	if err := rd.readGaps(&response.Completeness); err != nil {
 		return err
@@ -329,8 +353,8 @@ func (rd stewardLogReader) read(response *stewardLogsResponse, now time.Time) er
 	if err != nil {
 		return err
 	}
-	response.Completeness.Truncated = truncated
-	response.Events = rollupStewardLogsByCorrelationID(entries)
+	response.Completeness.Truncated = response.Completeness.Truncated || truncated
+	response.Events = rollupStewardLogsByCorrelationID(entries, len(rd.params.levels) == 0)
 	return nil
 }
 
@@ -362,70 +386,73 @@ func (rd stewardLogReader) query(filters map[string]interface{}, start, end time
 	return own, returned, nil
 }
 
-// readThrough sets the through time of every requested source and returns the
-// newest watermark among them. A source that has entries but no watermark yet is
-// held through its newest entry.
-func (rd stewardLogReader) readThrough(sources map[string]*stewardLogSourceState) (time.Time, error) {
-	var newest time.Time
+// newest returns the newest limit entries that match filters. The last days are
+// tried first: a steward that is connected has entries there, and the provider
+// then reads only its recent files.
+func (rd stewardLogReader) newest(filters map[string]interface{}, limit int) ([]loggingInterfaces.LogEntry, error) {
+	entries, _, err := rd.query(filters, time.Now().Add(-stewardLogDefaultWindow), stewardLogLatest, limit)
+	if err != nil || len(entries) > 0 {
+		return entries, err
+	}
+	entries, _, err = rd.query(filters, stewardLogEarliest, stewardLogLatest, limit)
+	return entries, err
+}
+
+// readThrough sets the through time of every requested source: the latest time a
+// held watermark claims. A source without a watermark has none, also when some of
+// its entries are held, because nothing says that they are all.
+func (rd stewardLogReader) readThrough(sources map[string]*stewardLogSourceState) error {
 	for source, state := range sources {
-		through, err := rd.newestWatermark(source)
+		watermarks, err := rd.newest(map[string]interface{}{
+			logging.StewardLogFieldKind:   logging.StewardLogKindWatermark,
+			logging.StewardLogFieldSource: source,
+		}, stewardLogWatermarkScan)
 		if err != nil {
-			return time.Time{}, err
+			return err
 		}
-		if through.After(newest) {
-			newest = through
-		}
-		if through.IsZero() {
-			if through, err = rd.newestEntryTime(source); err != nil {
-				return time.Time{}, err
+		for _, e := range watermarks {
+			through, ok := stewardLogFieldTime(e, logging.StewardLogFieldThrough)
+			if ok && (state.Through == nil || through.After(*state.Through)) {
+				state.Through = &through
 			}
 		}
-		if !through.IsZero() {
-			state.Through = &through
+	}
+	return nil
+}
+
+// newestHeld is the time of the newest requested entry the controller holds, or
+// zero. It is read only when the request leaves the window open.
+func (rd stewardLogReader) newestHeld() (time.Time, error) {
+	var newest time.Time
+	if !rd.params.since.IsZero() || !rd.params.until.IsZero() {
+		return newest, nil
+	}
+	for _, filters := range rd.params.selections() {
+		entries, err := rd.newest(filters, 1)
+		if err != nil {
+			return newest, err
+		}
+		if len(entries) > 0 && entries[0].Timestamp.After(newest) {
+			newest = entries[0].Timestamp
 		}
 	}
 	return newest, nil
 }
 
-// newestWatermark is the latest time a held watermark of source claims, or zero.
-func (rd stewardLogReader) newestWatermark(source string) (time.Time, error) {
-	var through time.Time
-	watermarks, _, err := rd.query(map[string]interface{}{
-		logging.StewardLogFieldKind:   logging.StewardLogKindWatermark,
-		logging.StewardLogFieldSource: source,
-	}, stewardLogEarliest, stewardLogLatest, stewardLogWatermarkScan)
-	for _, e := range watermarks {
-		if t, ok := stewardLogFieldTime(e, logging.StewardLogFieldThrough); ok && t.After(through) {
-			through = t
-		}
-	}
-	return through, err
-}
-
-// newestEntryTime is the time of the newest held log entry of source, or zero.
-func (rd stewardLogReader) newestEntryTime(source string) (time.Time, error) {
-	entries, _, err := rd.query(map[string]interface{}{
-		logging.StewardLogFieldKind:   logging.StewardLogKindEntry,
-		logging.StewardLogFieldSource: source,
-	}, stewardLogEarliest, stewardLogLatest, 1)
-	if len(entries) == 0 {
-		return time.Time{}, err
-	}
-	return entries[0].Timestamp, err
-}
-
-// readGaps adds the gaps that overlap the window to their sources.
+// readGaps adds the gaps that overlap the window to their sources. A gap frame is
+// dated at the end of its gap, so none that overlaps is older than the window.
 func (rd stewardLogReader) readGaps(completeness *stewardLogCompleteness) error {
 	if len(rd.params.sources) == 0 {
 		return nil
 	}
-	gaps, _, err := rd.query(map[string]interface{}{
+	gaps, returned, err := rd.query(map[string]interface{}{
 		logging.StewardLogFieldKind:   logging.StewardLogKindGap,
 		logging.StewardLogFieldSource: slices.Clone(rd.params.sources),
-	}, stewardLogEarliest, stewardLogLatest, stewardLogGapScan)
+	}, completeness.WindowStart, stewardLogLatest, stewardLogGapScan)
 	if err != nil {
 		return err
 	}
+	completeness.Truncated = returned >= stewardLogGapScan
 
 	for _, e := range dedupeStewardLogs(gaps) {
 		state := completeness.Sources[stewardLogField(e, logging.StewardLogFieldSource)]
@@ -490,17 +517,19 @@ func (rd stewardLogReader) readEntries(start time.Time) ([]loggingInterfaces.Log
 	}
 
 	var matches []loggingInterfaces.LogEntry
+	truncated := false
 	for _, filters := range rd.params.selections() {
-		found, err := rd.newestMatches(filters, start, end)
+		found, cut, err := rd.newestMatches(filters, start, end)
 		if err != nil {
 			return nil, false, err
 		}
+		truncated = truncated || cut
 		matches = append(matches, found...)
 	}
 
 	sortStewardLogs(matches)
-	truncated := len(matches) > rd.params.tail
-	if truncated {
+	if len(matches) > rd.params.tail {
+		truncated = true
 		matches = matches[len(matches)-rd.params.tail:]
 	}
 	return matches, truncated, nil
@@ -509,18 +538,22 @@ func (rd stewardLogReader) readEntries(start time.Time) ([]loggingInterfaces.Log
 // newestMatches returns at least the newest tail distinct entries that match
 // filters, and one more when there is one. Frames sent twice make the provider
 // return fewer distinct entries than asked for, so the limit grows until enough
-// are found, including every entry that shares the oldest time of the tail.
-func (rd stewardLogReader) newestMatches(filters map[string]interface{}, start, end time.Time) ([]loggingInterfaces.LogEntry, error) {
+// are found, including every entry that shares the oldest time of the tail, or
+// until stewardLogMaxScan: cut then says that older matches may be missing.
+func (rd stewardLogReader) newestMatches(filters map[string]interface{}, start, end time.Time) (matches []loggingInterfaces.LogEntry, cut bool, err error) {
 	tail := rd.params.tail
-	for limit := tail + 1; ; limit *= 2 {
+	for limit := tail + 1; ; limit = min(2*limit, stewardLogMaxScan) {
 		entries, returned, err := rd.query(filters, start, end, limit)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		distinct := dedupeStewardLogs(entries)
-		if returned < limit || limit > math.MaxInt32 ||
+		if returned < limit ||
 			(len(distinct) > tail && distinct[len(distinct)-1].Timestamp.Before(distinct[tail-1].Timestamp)) {
-			return distinct, nil
+			return distinct, false, nil
+		}
+		if limit == stewardLogMaxScan {
+			return distinct, true, nil
 		}
 	}
 }
@@ -571,15 +604,17 @@ func stewardLogField(e loggingInterfaces.LogEntry, key string) string {
 
 func stewardLogFieldTime(e loggingInterfaces.LogEntry, key string) (time.Time, bool) {
 	t, err := time.Parse(time.RFC3339, stewardLogField(e, key))
-	return t, err == nil
+	return t.UTC(), err == nil
 }
 
 // rollupStewardLogsByCorrelationID turns entries, ordered oldest first, into
 // records in the order of their detection. Log entries, and events without a
 // correlation_id, are records of their own. Correlated events are merged into
 // one record (detection = earlier timestamp, outcome = later). A detection with
-// no paired outcome is marked PendingOutcome=true.
-func rollupStewardLogsByCorrelationID(entries []loggingInterfaces.LogEntry) []stewardLogRecord {
+// no paired outcome is marked PendingOutcome=true, unless allLevels is false:
+// the outcome may then have been left out by the level filter. An outcome whose
+// detection was cut off is a record of its own.
+func rollupStewardLogsByCorrelationID(entries []loggingInterfaces.LogEntry, allLevels bool) []stewardLogRecord {
 	records := []stewardLogRecord{}
 	paired := make(map[string]int) // correlation_id -> index of its record
 
@@ -597,7 +632,7 @@ func rollupStewardLogsByCorrelationID(entries []loggingInterfaces.LogEntry) []st
 			records = append(records, stewardLogRecord{
 				CorrelationID:  e.CorrelationID,
 				Detection:      logEntryToStewardEvent(e),
-				PendingOutcome: true,
+				PendingOutcome: allLevels && stewardLogField(e, "event_kind") != "outcome",
 			})
 			continue
 		}

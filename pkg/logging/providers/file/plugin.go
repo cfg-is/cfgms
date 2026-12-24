@@ -30,7 +30,7 @@ type FileProvider struct {
 	stopRotation chan struct{}
 	bgWg         sync.WaitGroup // tracks backgroundMaintenance goroutine and compressOldFiles goroutines
 	compressMu   sync.Mutex     // serializes compressOldFiles passes; see rotation.go
-	rotationErr  error          // entries of a rotated file that may not be on disk; the next Flush reports it
+	flushFails   uint64         // see FlushFailures; guarded by mutex
 }
 
 // FileConfig holds configuration for the file-based logging provider
@@ -515,8 +515,7 @@ func (p *FileProvider) GetStats(ctx context.Context) (interfaces.ProviderStats, 
 	return stats, nil
 }
 
-// Flush forces buffered writes to disk. It also fails, once, when a rotation
-// since the previous Flush could not put the old file on disk.
+// Flush forces buffered writes to disk.
 //
 // The initialized check is under p.mutex for the same reason as in WriteEntry:
 // read outside the lock it races Close()'s write of the same field.
@@ -524,20 +523,28 @@ func (p *FileProvider) Flush(ctx context.Context) error {
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
 
-	if err := p.flushLocked(); err != nil {
-		return err
-	}
-
-	err := p.rotationErr
-	p.rotationErr = nil
-	return err
-}
-
-// flushLocked flushes and syncs the current file. The caller holds p.mutex.
-func (p *FileProvider) flushLocked() error {
 	if !p.initialized {
 		return fmt.Errorf("provider not initialized")
 	}
+	return p.flushLocked()
+}
+
+// FlushFailures implements interfaces.FlushFailureCounter.
+func (p *FileProvider) FlushFailures() uint64 {
+	p.mutex.RLock()
+	defer p.mutex.RUnlock()
+	return p.flushFails
+}
+
+// flushLocked flushes and syncs the current file. The caller holds p.mutex. The
+// operating system reports a failed sync only once, to whoever asks first, so
+// every failure is also counted.
+func (p *FileProvider) flushLocked() (err error) {
+	defer func() {
+		if err != nil {
+			p.flushFails++
+		}
+	}()
 
 	if p.writer != nil {
 		if err := p.writer.Flush(); err != nil {

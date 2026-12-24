@@ -154,6 +154,9 @@ func (h *LogStreamHandler) HandleGRPC(stream grpc.ClientStreamingServer[transpor
 
 	// Derive TenantID server-side from the authenticated peer's fleet-registry record.
 	in := &logStreamIngest{h: h, peerID: peerID}
+	if h.loggingManager != nil {
+		in.failures = h.loggingManager.FlushFailures()
+	}
 	if h.controllerService != nil {
 		if info, ok := h.controllerService.GetStewardInfo(peerID); ok {
 			in.tenantID = info.TenantID
@@ -179,6 +182,7 @@ func (h *LogStreamHandler) HandleGRPC(stream grpc.ClientStreamingServer[transpor
 		// Rate-limit: drop entries above per-steward budget without blocking.
 		if !bucket.tryConsume() {
 			h.incrementDropCounter(peerID)
+			in.missed = true
 			if h.logger != nil {
 				h.logger.Warn("LogStream entry dropped: rate limit exceeded",
 					"steward_id", logging.SanitizeLogValue(peerID),

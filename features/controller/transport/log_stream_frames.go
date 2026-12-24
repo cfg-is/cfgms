@@ -19,7 +19,18 @@ const (
 	// maxFrameFieldBytes bounds the keys and values kept from one frame. The
 	// file provider cannot read a file that holds an over-long line, so one
 	// steward's frame must not be able to write one.
-	maxFrameFieldBytes = 64 * 1024
+	maxFrameFieldBytes = 16 * 1024
+
+	// maxFrameTextBytes bounds the text that is searched for secrets. What is
+	// stored of it is shorter.
+	maxFrameTextBytes = 8 * 1024
+
+	// maxClockLead is how far ahead of the controller an entry may be dated.
+	maxClockLead = 5 * time.Minute
+
+	// reportedTimeField keeps the steward's own time of an entry whose time was
+	// not usable.
+	reportedTimeField = "reported_time"
 
 	// maxColumnRunes is the width of the component and correlation_id columns
 	// of the database log provider; a longer value fails its whole batch.
@@ -46,6 +57,14 @@ func cleanText(s string) string {
 	return strings.ToValidUTF8(logging.SanitizeLogValue(s), "")
 }
 
+// redactText removes secrets from the part of s that can be stored.
+func redactText(s string) string {
+	if len(s) > maxFrameTextBytes {
+		s = s[:maxFrameTextBytes]
+	}
+	return cleanText(audit.RedactString(s))
+}
+
 // truncateRunes cuts s to at most n runes.
 func truncateRunes(s string, n int) string {
 	if utf8.RuneCountInString(s) <= n {
@@ -69,7 +88,8 @@ func frameFieldKeys(wire map[string]string) []string {
 	}
 	others := make([]string, 0, len(wire))
 	for key := range wire {
-		if !slices.Contains(first, key) {
+		// A name that is changed by cleaning could turn into a protocol field.
+		if !slices.Contains(first, key) && cleanText(key) == key {
 			others = append(others, key)
 		}
 	}
@@ -90,7 +110,7 @@ func cleanFrameFields(wire map[string]string) map[string]interface{} {
 	keys := frameFieldKeys(wire)
 	raw := make(map[string]interface{}, len(keys))
 	for _, key := range keys {
-		raw[key] = wire[key]
+		raw[key] = wire[key][:min(len(wire[key]), maxFrameTextBytes)]
 	}
 	redacted := audit.RedactMap(raw)
 	for _, key := range stewardLogFrameFields {
@@ -103,7 +123,7 @@ func cleanFrameFields(wire map[string]string) map[string]interface{} {
 		if text, ok := value.(string); ok {
 			value = cleanText(text)
 		}
-		clean[cleanText(key)] = value
+		clean[key] = value
 	}
 	return clean
 }
@@ -118,18 +138,31 @@ func mapLogEntry(entry *transportpb.LogEntry, peerID, tenantID string) loggingIn
 	// Stamp CN-verified steward identity (overrides any wire-supplied steward_id).
 	fields["steward_id"] = peerID
 
-	// An invalid wire timestamp cannot be encoded by the log provider.
-	ts := time.Now()
+	// An invalid time cannot be encoded by the log provider, and an entry from
+	// the future would stay the newest one of every answer.
+	now := time.Now()
+	ts := now
 	if wire := entry.GetTimestamp(); wire != nil && wire.IsValid() {
 		ts = wire.AsTime()
+		if ts.After(now.Add(maxClockLead)) {
+			fields[reportedTimeField] = ts.Format(time.RFC3339Nano)
+			ts = now
+		}
+	}
+
+	// The database log provider refuses an empty message and a longer
+	// correlation_id, and with it the whole batch.
+	message := redactText(entry.GetMessage())
+	if message == "" {
+		message = "(no message)"
 	}
 
 	return loggingInterfaces.LogEntry{
 		Timestamp:     ts,
 		Level:         mapSeverityToLevel(entry.GetLevel()),
-		Message:       cleanText(audit.RedactString(entry.GetMessage())),
+		Message:       message,
 		TenantID:      tenantID,
-		CorrelationID: cleanText(entry.GetCorrelationId()),
+		CorrelationID: truncateRunes(cleanText(entry.GetCorrelationId()), maxColumnRunes),
 		Fields:        fields,
 	}
 }
@@ -155,15 +188,23 @@ func mapLogFrame(entry *transportpb.LogEntry, peerID, tenantID string, now time.
 	}
 	if component, ok := mapped.Fields[logging.StewardLogFieldComponent].(string); ok {
 		mapped.Component = truncateRunes(component, maxColumnRunes)
+	} else {
+		mapped.Component = source
 	}
 	mapped.ServiceName = source
 	mapped.Fields["service_name"] = source
-	mapped.CorrelationID = truncateRunes(mapped.CorrelationID, maxColumnRunes)
-	// The database log provider refuses an empty message.
-	if mapped.Message == "" {
-		mapped.Message = wire[logging.StewardLogFieldKind]
-	}
 	return mapped, true
+}
+
+// frameTime reads a time field of a frame and stores it in UTC: an offset that
+// time.Parse accepts may be one that no JSON encoder does.
+func frameTime(wire map[string]string, stored map[string]interface{}, key string) (time.Time, bool) {
+	t, err := time.Parse(time.RFC3339, wire[key])
+	if t = t.UTC(); err != nil || t.Year() < 1 || t.Year() > 9999 {
+		return time.Time{}, false
+	}
+	stored[key] = t.Format(time.RFC3339Nano)
+	return t, true
 }
 
 // readStewardLogKind checks the kind of a log frame and the times it carries. A
@@ -173,18 +214,15 @@ func readStewardLogKind(wire map[string]string, stored map[string]interface{}, n
 	case logging.StewardLogKindEntry:
 		return true
 	case logging.StewardLogKindWatermark:
-		through, err := time.Parse(time.RFC3339, wire[logging.StewardLogFieldThrough])
-		if err != nil {
-			return false
-		}
-		if through.After(now) {
+		through, ok := frameTime(wire, stored, logging.StewardLogFieldThrough)
+		if ok && through.After(now) {
 			stored[logging.StewardLogFieldThrough] = now.UTC().Format(time.RFC3339Nano)
 		}
-		return true
+		return ok
 	case logging.StewardLogKindGap:
-		_, fromErr := time.Parse(time.RFC3339, wire[logging.StewardLogFieldGapFrom])
-		_, toErr := time.Parse(time.RFC3339, wire[logging.StewardLogFieldGapTo])
-		return fromErr == nil && toErr == nil
+		_, fromOK := frameTime(wire, stored, logging.StewardLogFieldGapFrom)
+		_, toOK := frameTime(wire, stored, logging.StewardLogFieldGapTo)
+		return fromOK && toOK
 	default:
 		return false
 	}

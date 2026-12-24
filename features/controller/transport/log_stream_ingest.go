@@ -7,14 +7,23 @@ import (
 	"sync"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	transportpb "github.com/cfgis/cfgms/api/proto/transport"
 	"github.com/cfgis/cfgms/pkg/logging"
 	loggingInterfaces "github.com/cfgis/cfgms/pkg/logging/interfaces"
 )
 
-// logFrameBatchSize is the number of log frames of one stream that are held
-// before they are written.
-const logFrameBatchSize = 500
+const (
+	// logFrameBatchSize and logFrameBatchBytes bound the log frames of one stream
+	// that are held in memory before they are written. A stream may stay open and
+	// send nothing more.
+	logFrameBatchSize  = 100
+	logFrameBatchBytes = 256 * 1024
+
+	// logFlushTimeout bounds the flush at the end of a stream.
+	logFlushTimeout = 30 * time.Second
+)
 
 // logStreamIngest holds what one LogStream has accepted.
 type logStreamIngest struct {
@@ -23,6 +32,9 @@ type logStreamIngest struct {
 	tenantID string
 
 	batch    []loggingInterfaces.LogEntry // log frames not yet written
+	held     int                          // wire size of batch
+	missed   bool                         // a frame was dropped or not written
+	failures uint64                       // the manager's flush failures when the stream began
 	written  int64                        // log frames written, not yet flushed
 	received int64                        // frames to acknowledge
 }
@@ -32,6 +44,12 @@ type logStreamIngest struct {
 func (in *logStreamIngest) accept(ctx context.Context, entry *transportpb.LogEntry) {
 	if _, isLog := entry.GetFields()[logging.StewardLogFieldKind]; !isLog {
 		in.writeEvent(ctx, entry)
+		return
+	}
+
+	// A watermark says that everything before it has arrived. After a missed
+	// frame that is not true; it is not counted, so the steward sends again.
+	if in.missed && entry.GetFields()[logging.StewardLogFieldKind] == logging.StewardLogKindWatermark {
 		return
 	}
 
@@ -45,7 +63,8 @@ func (in *logStreamIngest) accept(ctx context.Context, entry *transportpb.LogEnt
 		return
 	}
 	in.batch = append(in.batch, mapped)
-	if len(in.batch) >= logFrameBatchSize {
+	in.held += proto.Size(entry)
+	if len(in.batch) >= logFrameBatchSize || in.held >= logFrameBatchBytes {
 		in.writeBatch(ctx)
 	}
 }
@@ -66,11 +85,12 @@ func (in *logStreamIngest) writeEvent(ctx context.Context, entry *transportpb.Lo
 // counted.
 func (in *logStreamIngest) writeBatch(ctx context.Context) {
 	batch := in.batch
-	in.batch = nil
+	in.batch, in.held = nil, 0
 	if len(batch) == 0 || in.h.loggingManager == nil {
 		return
 	}
 	if err := in.h.loggingManager.WriteBatch(ctx, batch); err != nil {
+		in.missed = true
 		in.warn("LogStream WriteBatch failed",
 			"frames", len(batch), "error", logging.SanitizeLogValue(err.Error()))
 		return
@@ -86,10 +106,16 @@ func (in *logStreamIngest) finish(ctx context.Context) int64 {
 		return in.received
 	}
 	// The flush is shared with other streams, so it must not end with this one.
-	flushCtx := context.WithoutCancel(ctx)
+	flushCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), logFlushTimeout)
+	defer cancel()
 	if err := in.h.flushes.do(func() error { return in.h.loggingManager.Flush(flushCtx) }); err != nil {
 		in.warn("LogStream flush failed",
 			"frames", in.written, "error", logging.SanitizeLogValue(err.Error()))
+		return in.received
+	}
+	// Another flush since the stream began may have lost what it wrote.
+	if in.h.loggingManager.FlushFailures() != in.failures {
+		in.warn("LogStream frames not confirmed: a flush failed while they were written", "frames", in.written)
 		return in.received
 	}
 	return in.received + in.written

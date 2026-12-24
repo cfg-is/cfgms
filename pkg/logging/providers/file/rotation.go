@@ -6,17 +6,22 @@ package file
 import (
 	"bufio"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/cfgis/cfgms/pkg/logging/interfaces"
 )
+
+// logFileTimeFormat is the start time in the name of a log file.
+const logFileTimeFormat = "2006-01-02-15-04-05"
 
 // needsRotation checks if the current log file needs to be rotated
 func (p *FileProvider) needsRotation() bool {
@@ -50,10 +55,10 @@ func (p *FileProvider) rotateLogFile() error {
 	}
 
 	// Flush, sync and close the current file. A failure does not stop the
-	// rotation; the next Flush reports it, so no caller takes it as durable.
+	// rotation; flushLocked counts it, so no caller takes the entries as durable.
 	if p.currentFile != nil {
 		if err := p.flushLocked(); err != nil {
-			p.rotationErr = fmt.Errorf("rotated log file may be incomplete: %w", err)
+			fmt.Printf("Warning: rotated log file may be incomplete: %v\n", err)
 		}
 		_ = p.currentFile.Close() // Ignore close error during rotation
 		p.currentFile = nil
@@ -61,7 +66,7 @@ func (p *FileProvider) rotateLogFile() error {
 	p.writer = nil
 
 	// Create new log file with timestamp
-	timestamp := time.Now().Format("2006-01-02-15-04-05")
+	timestamp := time.Now().Format(logFileTimeFormat)
 	filename := fmt.Sprintf("%s-%s.log", p.config.FilePrefix, timestamp)
 
 	// Build secure file path
@@ -229,6 +234,11 @@ func (p *FileProvider) compressFile(filename string) error {
 		return fmt.Errorf("failed to close compressed file: %w", err)
 	}
 
+	// Queries and the cleanup of old files go by the modification time.
+	if info, err := os.Stat(filename); err == nil {
+		_ = os.Chtimes(compressedFilename, info.ModTime(), info.ModTime())
+	}
+
 	// Remove original file after successful compression. src is guaranteed
 	// closed by this point (explicitly, above -- not via a still-pending defer).
 	if err := os.Remove(filename); err != nil {
@@ -251,6 +261,11 @@ func (p *FileProvider) findRelevantLogFiles(startTime, endTime time.Time) ([]str
 	var relevantFiles []string
 
 	for _, filename := range allFiles {
+		// While a file is compressed both forms exist; the original is complete.
+		if original, ok := strings.CutSuffix(filename, ".gz"); ok && slices.Contains(allFiles, original) {
+			continue
+		}
+
 		// Get file modification time as a proxy for content time range
 		info, err := os.Stat(filename)
 		if err != nil {
@@ -277,11 +292,46 @@ func (p *FileProvider) findRelevantLogFiles(startTime, endTime time.Time) ([]str
 	return relevantFiles, nil
 }
 
+// HeldSince implements interfaces.HeldSinceReporter: the oldest log file was
+// started then. The start time is part of the file name; a file named otherwise
+// counts with its modification time.
+func (p *FileProvider) HeldSince() (time.Time, error) {
+	p.mutex.RLock()
+	directory, prefix := p.config.Directory, p.config.FilePrefix
+	p.mutex.RUnlock()
+
+	files, err := filepath.Glob(filepath.Join(directory, prefix+"*"))
+	if err != nil {
+		return time.Time{}, fmt.Errorf("failed to find log files: %w", err)
+	}
+	var oldest time.Time
+	for _, filename := range files {
+		stamp, _, _ := strings.Cut(strings.TrimPrefix(filepath.Base(filename), prefix+"-"), ".")
+		started, err := time.ParseInLocation(logFileTimeFormat, stamp, time.Local)
+		if err != nil {
+			info, statErr := os.Stat(filename)
+			if statErr != nil {
+				continue // removed since it was listed
+			}
+			started = info.ModTime()
+		}
+		if oldest.IsZero() || started.Before(oldest) {
+			oldest = started
+		}
+	}
+	return oldest, nil
+}
+
 // openLogFile opens a log file, compressed or not, for reading. The caller has
-// validated filename.
+// validated filename. A file that was compressed since it was listed is read in
+// its compressed form.
 // #nosec G304 - Filename parameter is from controlled directory scan
 func openLogFile(filename string) (io.Reader, func(), error) {
 	file, err := os.Open(filename)
+	if os.IsNotExist(err) && !strings.HasSuffix(filename, ".gz") {
+		filename += ".gz"
+		file, err = os.Open(filename)
+	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to open file: %w", err)
 	}
@@ -478,11 +528,8 @@ func (p *FileProvider) backgroundMaintenance(flushInterval time.Duration) {
 				return
 			}
 
-			// Periodic flush. A rotation failure stays for the next Flush call.
-			p.mutex.Lock()
-			err := p.flushLocked()
-			p.mutex.Unlock()
-			if err != nil {
+			// Periodic flush
+			if err := p.Flush(context.TODO()); err != nil {
 				fmt.Printf("Warning: periodic flush failed: %v\n", err)
 			}
 
