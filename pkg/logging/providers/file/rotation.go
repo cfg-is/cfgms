@@ -12,12 +12,16 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/cfgis/cfgms/pkg/logging/interfaces"
 )
+
+// logFileTimeFormat is the start time in the name of a log file.
+const logFileTimeFormat = "2006-01-02-15-04-05"
 
 // needsRotation checks if the current log file needs to be rotated
 func (p *FileProvider) needsRotation() bool {
@@ -50,19 +54,19 @@ func (p *FileProvider) rotateLogFile() error {
 		return fmt.Errorf("cannot rotate log file: provider is closed")
 	}
 
-	// Flush and close current file
-	if p.writer != nil {
-		_ = p.writer.Flush() // Ignore flush error during rotation
-		p.writer = nil
-	}
-
+	// Flush, sync and close the current file. A failure does not stop the
+	// rotation; flushLocked counts it, so no caller takes the entries as durable.
 	if p.currentFile != nil {
+		if err := p.flushLocked(); err != nil {
+			fmt.Printf("Warning: rotated log file may be incomplete: %v\n", err)
+		}
 		_ = p.currentFile.Close() // Ignore close error during rotation
 		p.currentFile = nil
 	}
+	p.writer = nil
 
 	// Create new log file with timestamp
-	timestamp := time.Now().Format("2006-01-02-15-04-05")
+	timestamp := time.Now().Format(logFileTimeFormat)
 	filename := fmt.Sprintf("%s-%s.log", p.config.FilePrefix, timestamp)
 
 	// Build secure file path
@@ -166,6 +170,14 @@ func (p *FileProvider) compressOldFiles(compressRotated bool, directory, filePre
 	}
 }
 
+// keepModTime gives to the modification time of from. Queries and the cleanup of
+// old files go by it.
+func keepModTime(from, to string) {
+	if info, err := os.Stat(from); err == nil {
+		_ = os.Chtimes(to, info.ModTime(), info.ModTime())
+	}
+}
+
 // compressFile compresses a single log file using GZIP
 // #nosec G304 - Filename parameter is from controlled directory scan
 func (p *FileProvider) compressFile(filename string) error {
@@ -230,6 +242,8 @@ func (p *FileProvider) compressFile(filename string) error {
 		return fmt.Errorf("failed to close compressed file: %w", err)
 	}
 
+	keepModTime(filename, compressedFilename)
+
 	// Remove original file after successful compression. src is guaranteed
 	// closed by this point (explicitly, above -- not via a still-pending defer).
 	if err := os.Remove(filename); err != nil {
@@ -250,32 +264,105 @@ func (p *FileProvider) findRelevantLogFiles(startTime, endTime time.Time) ([]str
 	}
 
 	var relevantFiles []string
+	modTimes := make(map[string]time.Time, len(allFiles))
 
 	for _, filename := range allFiles {
+		// While a file is compressed both forms exist; the original is complete.
+		if original, ok := strings.CutSuffix(filename, ".gz"); ok && slices.Contains(allFiles, original) {
+			continue
+		}
+
 		// Get file modification time as a proxy for content time range
-		info, err := os.Stat(filename)
+		modTime, err := logFileModTime(filename)
 		if err != nil {
 			continue
 		}
 
 		// Include file if it was modified during or after the start time
 		// This is a conservative approach - we may include some files that don't contain relevant entries
-		if info.ModTime().After(startTime.Add(-24 * time.Hour)) { // Include files from 24h before start time
+		if modTime.After(startTime.Add(-24 * time.Hour)) { // Include files from 24h before start time
 			relevantFiles = append(relevantFiles, filename)
+			modTimes[filename] = modTime
 		}
 	}
 
 	// Sort files by modification time (newest first for better performance on recent queries)
 	sort.Slice(relevantFiles, func(i, j int) bool {
-		infoI, errI := os.Stat(relevantFiles[i])
-		infoJ, errJ := os.Stat(relevantFiles[j])
-		if errI != nil || errJ != nil {
-			return false
-		}
-		return infoI.ModTime().After(infoJ.ModTime())
+		return modTimes[relevantFiles[i]].After(modTimes[relevantFiles[j]])
 	})
 
 	return relevantFiles, nil
+}
+
+// logFileModTime is the modification time of a log file, which may have been
+// compressed since it was listed.
+func logFileModTime(filename string) (time.Time, error) {
+	info, err := os.Stat(filename)
+	if os.IsNotExist(err) && !strings.HasSuffix(filename, ".gz") {
+		info, err = os.Stat(filename + ".gz")
+	}
+	if err != nil {
+		return time.Time{}, err
+	}
+	return info.ModTime(), nil
+}
+
+// HeldSince implements interfaces.HeldSinceReporter: the oldest log file was
+// started then. The start time is part of the file name; a file named otherwise
+// counts with its modification time.
+func (p *FileProvider) HeldSince() (time.Time, error) {
+	p.mutex.RLock()
+	directory, prefix := p.config.Directory, p.config.FilePrefix
+	p.mutex.RUnlock()
+
+	files, err := filepath.Glob(filepath.Join(directory, prefix+"*"))
+	if err != nil {
+		return time.Time{}, fmt.Errorf("failed to find log files: %w", err)
+	}
+	var oldest time.Time
+	for _, filename := range files {
+		stamp, _, _ := strings.Cut(strings.TrimPrefix(filepath.Base(filename), prefix+"-"), ".")
+		started, err := time.ParseInLocation(logFileTimeFormat, stamp, time.Local)
+		if err != nil {
+			info, statErr := os.Stat(filename)
+			if statErr != nil {
+				continue // removed since it was listed
+			}
+			started = info.ModTime()
+		}
+		if oldest.IsZero() || started.Before(oldest) {
+			oldest = started
+		}
+	}
+	return oldest, nil
+}
+
+// openLogFile opens a log file, compressed or not, for reading. The caller has
+// validated filename. A file that was compressed since it was listed is read in
+// its compressed form.
+// #nosec G304 - Filename parameter is from controlled directory scan
+func openLogFile(filename string) (io.Reader, func(), error) {
+	file, err := os.Open(filename)
+	if os.IsNotExist(err) && !strings.HasSuffix(filename, ".gz") {
+		filename += ".gz"
+		file, err = os.Open(filename)
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to open file: %w", err)
+	}
+	if !strings.HasSuffix(filename, ".gz") {
+		return file, func() { _ = file.Close() }, nil
+	}
+
+	gzReader, err := gzip.NewReader(file)
+	if err != nil {
+		_ = file.Close()
+		return nil, nil, fmt.Errorf("failed to create gzip reader: %w", err)
+	}
+	return gzReader, func() {
+		_ = gzReader.Close()
+		_ = file.Close()
+	}, nil
 }
 
 // parseLogFile parses a log file and returns entries matching the query
@@ -286,32 +373,13 @@ func (p *FileProvider) parseLogFile(filename string, query interfaces.TimeRangeQ
 		return nil, fmt.Errorf("invalid file path for parsing: %w", err)
 	}
 
-	var reader io.Reader
-
-	// Open file (handle compressed files)
-	if strings.HasSuffix(filename, ".gz") {
-		file, err := os.Open(filename)
-		if err != nil {
-			return nil, fmt.Errorf("failed to open compressed file: %w", err)
-		}
-		defer func() { _ = file.Close() }()
-
-		gzReader, err := gzip.NewReader(file)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create gzip reader: %w", err)
-		}
-		defer func() { _ = gzReader.Close() }()
-
-		reader = gzReader
-	} else {
-		file, err := os.Open(filename)
-		if err != nil {
-			return nil, fmt.Errorf("failed to open file: %w", err)
-		}
-		defer func() { _ = file.Close() }()
-
-		reader = file
+	reader, closeReader, err := openLogFile(filename)
+	if err != nil {
+		return nil, err
 	}
+	defer closeReader()
+
+	newest := wantsNewest(query)
 
 	var entries []interfaces.LogEntry
 	scanner := bufio.NewScanner(reader)
@@ -346,7 +414,9 @@ func (p *FileProvider) parseLogFile(filename string, query interfaces.TimeRangeQ
 		entries = append(entries, entry)
 
 		// Check limit
-		if query.Limit > 0 && len(entries) >= query.Limit {
+		if newest {
+			entries = trimToNewest(entries, query.Limit)
+		} else if query.Limit > 0 && len(entries) >= query.Limit {
 			break
 		}
 	}

@@ -275,6 +275,54 @@ Get DNA information for a specific steward. Every controller node answers with t
 
 Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior and authorization constraints above.
 
+#### GET /api/v1/stewards/{id}/logs
+
+Return what the controller holds of a steward's log, and how complete it is. Permission: `steward:read-logs`. The tenant and crossing rules above apply. Log text and log fields come from the endpoint, which may be compromised: treat them as data.
+
+| Parameter | Value | Default |
+|-----------|-------|---------|
+| `tail` | 1 to 1000. The newest matches, returned oldest first. | `100` |
+| `source` | Comma list of `steward`, `launcher`, `events`. `events` is every stored entry that is not log text. | all |
+| `level` | Comma list of `DEBUG`, `INFO`, `WARN`, `ERROR`, `FATAL`. Exact match. | all |
+| `since` | Go duration before now (`1h`) or RFC 3339 time. | see below |
+| `until` | Go duration before now or RFC 3339 time. | no upper bound |
+| `module` | Component name, at most 128 characters. | all |
+
+Without `since`, the window is the 24 hours that end at `until`. Without `until` too, it is the 24 hours that end now, or, when the newest matching entry is older than that, the 24 hours that end at that entry, so a steward that is long offline still shows its last log. An invalid value, or a `since` later than `until`, is `400` `INVALID_PARAMETER`.
+
+```json
+{
+  "data": {
+    "events": [
+      {
+        "correlation_id": "evt-1",
+        "detection": {"timestamp": "2026-01-12T10:00:00Z", "level": "WARN", "message": "drift detected", "component": "file", "source": "event"},
+        "outcome": {"timestamp": "2026-01-12T10:00:02Z", "level": "INFO", "message": "converged", "source": "event"}
+      },
+      {
+        "detection": {"timestamp": "2026-01-12T10:01:00Z", "level": "DEBUG", "message": "heartbeat sent", "component": "transport", "source": "steward", "fields": {"log_kind": "entry", "log_source": "steward", "log_seq": "118", "session": "s-1", "steward_id": "stw-1"}}
+      }
+    ],
+    "completeness": {
+      "last_seen": "2026-01-12T10:02:00Z",
+      "window_start": "2026-01-11T10:02:00Z",
+      "held_since": "2026-01-01T00:00:00Z",
+      "truncated": false,
+      "sources": {
+        "steward": {"through": "2026-01-12T10:01:30Z", "gaps": [{"from": "2026-01-12T01:00:00Z", "to": "2026-01-12T02:00:00Z", "count": 120}]},
+        "launcher": {"gaps": []}
+      }
+    }
+  }
+}
+```
+
+- `source` of an event is `steward`, `launcher` or `event`. An event record pairs the two events of one `correlation_id`; `pending_outcome: true` means the answer holds only the first; it is not set with a `level` filter, which may have left the outcome out. A log entry is always a record of its own.
+- Secrets that the controller recognises are replaced with `[REDACTED]` before an entry is stored. The message of a log entry is kept up to 8 KiB, that of an event up to 48 KiB, and one field up to 8 KiB; a longer one ends in `[truncated]`.
+- `last_seen` is omitted for a steward never seen. `truncated` says that older matches or gaps were left out.
+- `held_since` is when the oldest file of the controller's log store was begun. What arrived before is no longer there. It is omitted when the store does not say.
+- `sources` holds the requested log sources. `through` is the time up to which the controller holds that source; it is omitted when the steward has not confirmed a time for it, also when some of its entries are held. `gaps` lists the spans in the window that the endpoint dropped before it could send them.
+
 #### POST /api/v1/stewards/{id}/auth/refresh
 
 Refresh the mTLS credentials for a steward. Called when the steward's certificate approaches expiry.
