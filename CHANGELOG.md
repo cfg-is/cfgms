@@ -460,6 +460,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that did not handle the move could keep the former tenant until it restarted. A config push is
   refused with `500` when the steward records, which hold the tenants, cannot be read.
 
+- On a controller with several nodes, a steward that was moved to another tenant gets the
+  configuration and the roles of its new tenant from every node, at its next sync, and the routes
+  for one steward show and use the new tenant on every node (Issue #7358). Before, a node that did
+  not handle the move used the former tenant for them until it restarted. When a node cannot read
+  the steward's tenant, a configuration sync fails and the steward keeps the configuration it has.
+  A sync that runs while the steward is moved may fail in the same way, or may still deliver the
+  former tenant's configuration, never a mix of the two; the next sync delivers the new tenant's.
+
 - A selector with a tenant path (`msp-a/client-1/all`) selects the stewards of the named tenant and
   of every tenant below it, on every controller route that takes a target selector (Epic #7297).
   Before, a path of several segments matched nothing, a single tenant ID left out its child
@@ -574,6 +582,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   expression or path; before, it sent only the expression or path and lost the rest.
 
 ### Removed
+
+- **Breaking:** the external public API certificate source is removed (Issue #7294). Stewards and
+  `cfg` trust only the controller CA, so they could not use a listener with a certificate from
+  another CA. The controller now refuses to start when `certificate.public_api.source` or
+  `CFGMS_CERT_PUBLIC_API_SOURCE` is anything but `internal`; a mistyped value used to mean
+  `internal` without a word. `certificate.public_api.cert_path` and `key_path`,
+  `CFGMS_CERT_PUBLIC_API_CERT_PATH` and `CFGMS_CERT_PUBLIC_API_KEY_PATH` are gone, and so are
+  `certificate.public_api.common_name` and `dns_names`, which nothing read. Upgrading: set
+  `source: internal` or remove it, and set the names of the API certificate under
+  `certificate.server`.
 
 - **Breaking:** the four per-steward script read routes are removed (Epic #7265):
   `GET /api/v1/stewards/{id}/scripts/executions`,

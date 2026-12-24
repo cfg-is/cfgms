@@ -72,8 +72,8 @@ const SealedTriggerConfigPrefix = `{"cfgms_sealed_trigger_config":`
 
 // TriggerConfig is the configuration of a stored trigger.
 type TriggerConfig struct {
-	TriggerID, TenantID string
-	Payload             []byte
+	TriggerID string
+	Payload   []byte
 }
 
 // TriggerConfigUpgradeStore is implemented by a TriggerStore that nodes of an earlier

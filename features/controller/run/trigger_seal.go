@@ -276,13 +276,9 @@ func (s *sealedTriggerStore) convertConfigs(ctx context.Context) error {
 	return errors.Join(failure, err)
 }
 
-// convertConfig leaves a configuration of another tenant than its record's as it is: it
-// would not open once it is encrypted. A damaged one is encrypted like the others, and
-// does not open then: the trigger does not fire.
+// convertConfig encrypts the configuration, also a damaged one and one of another tenant
+// than its record's, which do not open then: the trigger does not fire.
 func (s *sealedTriggerStore) convertConfig(ctx context.Context, upgrade business.TriggerConfigUpgradeStore, config business.TriggerConfig) error {
-	if named, err := namedTenant(config.Payload); err == nil && named != nil && *named != config.TenantID {
-		return errNotOfTrigger
-	}
 	keys, err := s.sealingKeys(ctx)
 	if err != nil {
 		return err
@@ -378,20 +374,11 @@ func (s *sealedTriggerStore) openConfig(ctx context.Context, record *business.Tr
 // of the additional data, because UpdateTriggerState does not have it. A configuration
 // that names no trigger holds webhook settings only.
 func ofTenant(config []byte, tenantID string) bool {
-	named, err := namedTenant(config)
-	return err == nil && (named == nil || *named == tenantID)
-}
-
-// namedTenant returns the tenant of the trigger that config names, or nil when it names
-// none.
-func namedTenant(config []byte) (*string, error) {
 	var named struct {
 		Trigger *struct {
 			TenantID string `json:"tenant_id"`
 		} `json:"trigger"`
 	}
-	if err := json.Unmarshal(config, &named); err != nil || named.Trigger == nil {
-		return nil, err
-	}
-	return &named.Trigger.TenantID, nil
+	err := json.Unmarshal(config, &named)
+	return err == nil && (named.Trigger == nil || named.Trigger.TenantID == tenantID)
 }

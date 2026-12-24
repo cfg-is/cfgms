@@ -777,7 +777,7 @@ The fleet registry is backed by a `StewardStore` (see `pkg/storage/interfaces/bu
 
 **Heartbeat time**: the last heartbeat or authenticated connect that is shown with the status (`last_seen`, the `healthy` and `degraded` counts, cluster owner liveness) is the one this node received, until the steward has been silent here for 60 seconds and the durable record holds a later heartbeat that this node did not write. Then it is the record's `last_heartbeat_at` (`StewardInfo.UseRecordedHeartbeat`), as it is for a steward with no entry on this node, and for one loaded at startup until it connects or heartbeats here. The two times are compared across controller clocks. The record's `last_seen` is not used, because a change of status sets it.
 
-**Tenant**: a move to another tenant writes the shared durable stores and the registry entry of the node that handled the request only. `ListFleetStewards`, and with it the fleet query behind target selectors, therefore takes the tenant from the steward record (from the device-tenant mapping when there is no record), not from the entry. When the records cannot be read, the list falls back to the tenant in the mapping or the entry. A decision that must not rest on it reads `ListFleetStewardsWithRecordedTenant`, which fails instead: a config push is then refused with `500`, and an interrupted push that needs a crossing decision is not sent and stays in progress until a controller next resumes it at startup.
+**Tenant**: a move to another tenant writes the shared durable stores and the registry entry of the node that handled the request only. `ListFleetStewards`, and with it the fleet query behind target selectors, therefore takes the tenant from the steward record (from the device-tenant mapping when there is no record), not from the entry. The reads of one steward (`GetStewardInfo`, `TenantForDevice`) do the same on every call, for a steward that has an entry on the node, so the per-steward routes, the steward-facing transport handlers and the resolution of the steward's configuration and roles use the new tenant on every node as soon as the move is recorded. A DNA sync stores the DNA record under it. When the tenant of one steward cannot be read, these reads log it and return the tenant of the entry, which the steward may have left; configuration resolution, and the check of the directory domains the steward declares, return an error instead, and a steward whose sync failed this way keeps the configuration it has. A resolution reads the tenant when it starts and again when it selects the roles, and also returns an error when a move was recorded between the two reads, so one configuration never mixes two tenants. A move recorded after the second read is not detected: that resolution still gives the former tenant's configuration and roles, and the next one gives the new tenant's. When the records cannot be read, the list falls back to the tenant in the mapping or the entry. A decision that must not rest on it reads `ListFleetStewardsWithRecordedTenant`, which fails instead: a config push is then refused with `500`, and an interrupted push that needs a crossing decision is not sent and stays in progress until a controller next resumes it at startup.
 
 <a id="who-writes-lost"></a>**Who writes `lost`, and when**: the durable record decides, on every node by one rule (`heartbeat.RecordSilent`). A record may become `lost` when it is `active` or `registered` and its last heartbeat (`last_heartbeat_at`, or `last_seen` when it has none) is more than 60 seconds old on the writing node's clock. Any other status stays as it is. Two writers apply the rule:
 
@@ -1685,8 +1685,9 @@ other.
   secrets provider cannot supply, does not fire on that node and is not written by it: the
   node treats it as a record it cannot decode. A configuration that does not open is
   logged once until it opens again; a missing key is logged for the node, when it starts
-  and when it ends. Deleting such a trigger is refused with an error, and a revocation of
-  an owner's triggers reports it as `unreadable` and is incomplete.
+  and when it ends. A node that has not loaded such a trigger refuses to delete it, with an
+  error; a node that loaded it before its configuration stopped opening deletes it. A
+  revocation of an owner's triggers reports it as `unreadable` and is incomplete.
   While the secrets provider cannot supply the key, no write of a trigger is stored, also
   beside an older node and for a trigger still in the older form: creating, changing,
   disabling and claiming return an error, and a revocation reports `failed`. A trigger in
@@ -1695,10 +1696,11 @@ other.
   form in the background, those of inactive and stopped triggers included. It replaces a
   configuration only while it is still the one it read, and changes nothing else of the
   record, `updated_at` included. It looks again every hour, or after 5 minutes when a
-  pass failed or is not allowed yet. A configuration that names another tenant than its
-  record would not open once it is encrypted: it stays as it is, and the log names the
-  trigger. The others are converted, also a damaged one, whose trigger does not fire.
-  The conversion ends before the storage manager closes.
+  pass failed or is not allowed yet. A damaged configuration, or one that names another
+  tenant than its record, is encrypted too; it does not open then, the trigger does not
+  fire, and the log names it. The controller does not store such a configuration itself.
+  One of another tenant opens again when the tenant of the record is corrected in the
+  database and the controller is restarted. The conversion ends before the storage manager closes.
 - **Single node.** The SQLite store writes the encrypted form at once. Replacing or
   deleting a configuration in the older form, by the conversion or by any other write,
   sets the row in `script_run_text_erase`, so the next pass of the run store compacts the

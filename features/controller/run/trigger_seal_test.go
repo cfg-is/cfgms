@@ -277,6 +277,14 @@ func TestSealedTriggerStore_LoadedTriggerThatNoLongerOpensIsStopped(t *testing.T
 	assert.Equal(t, workflowtrigger.TriggerStatusError, got.Status)
 	_, err = manager.LoadTriggerForFire(ctx, "a")
 	assert.Error(t, err)
+
+	other := startTriggerManager(t, openTriggerStore(t, raw, secrets, nil, defaultConversionPace))
+	require.Error(t, other.DeleteTrigger(ctx, "a"), "a node that has not loaded it")
+	_, err = raw.GetTrigger(ctx, "a")
+	require.NoError(t, err)
+	require.NoError(t, manager.DeleteTrigger(ctx, "a"), "the node that loaded it")
+	_, err = raw.GetTrigger(ctx, "a")
+	require.ErrorIs(t, err, business.ErrTriggerNotFound)
 }
 
 // A configuration that opens again and then breaks again is logged again.
@@ -628,11 +636,12 @@ func TestSealedTriggerStore_ConversionKeepsANewerConfiguration(t *testing.T) {
 	})
 }
 
-// A configuration of another tenant than its record's stays as it is, is logged by
-// trigger ID, and does not hold back the others. A damaged one is encrypted.
-func TestSealedTriggerStore_FailingRecordDoesNotStopTheConversion(t *testing.T) {
+// No configuration stays in the older form: also a damaged one and one of another tenant
+// than its record's are encrypted. They do not open then, and the log names the trigger.
+// The latter opens again for a controller that starts after the tenant was corrected.
+func TestSealedTriggerStore_ConversionLeavesNoConfigurationOut(t *testing.T) {
 	eachTriggerStore(t, func(t *testing.T, raw business.TriggerStore) {
-		value := randomValue(t)
+		ctx, value, secrets := triggerContext(), randomValue(t), NewTestSecretBackend(t).Store(t)
 		moved := triggerRecord("a-moved", value)
 		moved.TenantID = "tenant-y"
 		storeOlderForm(t, raw, moved, value)
@@ -640,19 +649,60 @@ func TestSealedTriggerStore_FailingRecordDoesNotStopTheConversion(t *testing.T) 
 		damaged.ConfigPayload = damaged.ConfigPayload[:len(damaged.ConfigPayload)-1]
 		storeOlderForm(t, raw, damaged, value)
 		storeOlderForm(t, raw, triggerRecord("b", value), value)
-		before, _ := rawTrigger(t, raw, "a-moved")
 		logger, logged := captureLogger(t)
-		store := openTriggerStore(t, raw, NewTestSecretBackend(t).Store(t), logger, defaultConversionPace)
-
-		require.Eventually(t, func() bool { return strings.Contains(logged(), "not all encrypted yet") }, 30*time.Second, 10*time.Millisecond)
+		store := openTriggerStore(t, raw, secrets, logger, defaultConversionPace)
 		StopTriggerConversion(store)
-		assert.Contains(t, logged(), "trigger a-moved: the configuration is damaged or of another tenant")
+		require.NoError(t, store.convertConfigs(ctx))
+
+		manager := startTriggerManager(t, store)
+		for id, opens := range map[string]bool{"b": true, "a-damaged": false, "a-moved": false} {
+			requireStoredEncrypted(t, raw, id, value, id)
+			_, err := manager.LoadTriggerForFire(ctx, id)
+			require.Equal(t, opens, err == nil, id)
+		}
+		assert.Contains(t, logged(), "a-damaged")
+		assert.Contains(t, logged(), "a-moved")
 		assert.NotContains(t, logged(), value)
-		requireStoredEncrypted(t, raw, "b", value, "the one behind it")
-		requireStoredEncrypted(t, raw, "a-damaged", value, "the damaged one")
-		after, _ := rawTrigger(t, raw, "a-moved")
-		assert.Equal(t, before, after)
+
+		record, _ := rawTrigger(t, raw, "a-moved")
+		record.TenantID = triggerTenant
+		require.NoError(t, raw.StoreTrigger(ctx, record))
+		restarted := startTriggerManager(t, openTriggerStore(t, raw, secrets, nil, defaultConversionPace))
+		got, err := restarted.GetTrigger(ctx, "a-moved")
+		require.NoError(t, err)
+		assert.Equal(t, workflowtrigger.TriggerStatusActive, got.Status)
+		assert.Equal(t, value, got.Variables["param_token"])
 	})
+}
+
+// A configuration that cannot be replaced now is logged by trigger ID and does not hold
+// back the ones behind it.
+func TestSealedTriggerStore_FailingRecordDoesNotStopTheConversion(t *testing.T) {
+	ctx, value := context.Background(), randomValue(t)
+	path := filepath.Join(t.TempDir(), "business.db")
+	sm, err := interfaces.CreateOSSStorageManager(t.TempDir(), path)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sm.Close() })
+	raw := sm.GetTriggerStore()
+	storeOlderForm(t, raw, triggerRecord("a", value), value)
+	storeOlderForm(t, raw, triggerRecord("b", value), value)
+	runs, err := NewRunStoreSQLFromDSN(path)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = runs.Close() })
+	_, err = runs.db.Exec(`CREATE TRIGGER refuse BEFORE UPDATE OF payload ON triggers WHEN OLD.id = 'a'
+		BEGIN SELECT RAISE(ABORT, 'refused'); END`)
+	require.NoError(t, err)
+
+	store := openTriggerStore(t, raw, NewTestSecretBackend(t).Store(t), nil, defaultConversionPace)
+	StopTriggerConversion(store)
+	err = store.convertConfigs(ctx)
+	require.ErrorContains(t, err, "trigger a: ")
+	assert.NotContains(t, err.Error(), value)
+	requireStoredEncrypted(t, raw, "b", value, "the one behind it")
+	_, err = runs.db.Exec(`DROP TRIGGER refuse`)
+	require.NoError(t, err)
+	require.NoError(t, store.convertConfigs(ctx))
+	requireStoredEncrypted(t, raw, "a", value, "the next pass")
 }
 
 // A node that reads the encrypted form and writes the older one can put a trigger back
