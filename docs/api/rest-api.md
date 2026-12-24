@@ -451,10 +451,12 @@ Get configuration for a specific steward.
 **Required permission:** `steward:read-config`
 
 **Tenant scope:** a scoped caller may read configuration only for a steward
-within its own tenant subtree. A steward outside the subtree, or unknown to the
-caller, is rejected with `404 STEWARD_NOT_FOUND` — the same response for both
-cases, so the endpoint cannot be used to probe steward existence across
-tenants. Root/unscoped callers may read any steward's configuration.
+within its own tenant subtree: a steward of the caller's own tenant or of a
+descendant of it. A steward outside the subtree is rejected with
+`404 STEWARD_NOT_FOUND`. A caller confined to the root tenant reads only that
+tenant's own stewards: the root tenant's access does not extend to its
+descendants (ADR-025), and the request is refused. Root/unscoped callers may
+read any steward's configuration.
 
 **Parameters:**
 
@@ -529,13 +531,32 @@ Get the effective (merged/inherited) configuration for a specific steward, resol
 **Authentication:** Required  
 **Required permission:** `steward:read-config`
 
-**Tenant scope:** resolved against the steward's own tenant when the steward is
-known to the controller's in-memory registry; a caller whose tenant differs
-from the steward's owning tenant is rejected, mapped to `500 INTERNAL_ERROR`
-(this check does not distinguish a cross-tenant rejection from a genuine
-resolution failure, unlike the plain GET endpoint above). A steward not yet in
-the registry falls back to resolving under the caller's own tenant, so a
-mismatch cannot disclose another tenant's configuration.
+**Tenant scope:** the same as `GET /api/v1/stewards/{id}/config`: a scoped
+caller may read a steward of its own tenant or of a descendant of it, a
+steward outside that subtree is rejected with `404 STEWARD_NOT_FOUND`, and a
+caller confined to the root tenant reads only that tenant's own stewards. The
+configuration is resolved against the steward's own tenant, whichever of these
+callers asks. A steward ID that the controller has no record of resolves under
+the caller's own tenant.
+
+**Parameters:**
+
+- `id` (path): Steward ID
+
+#### GET /api/v1/stewards/{id}/reboot-window
+
+Get the reboot window in effect for a specific steward, resolved from its
+effective configuration, with its next occurrence and the schedule declared on
+the steward itself.
+
+**Authentication:** Required  
+**Required permission:** `reboot_window:read`
+
+**Tenant scope:** the same as `GET /api/v1/stewards/{id}/config`: a scoped
+caller may read a steward of its own tenant or of a descendant of it, and a
+caller confined to the root tenant reads only that tenant's own stewards. A
+steward outside the caller's subtree, or not in the live registry of the
+controller node that answers, is rejected with `404 STEWARD_NOT_FOUND`.
 
 **Parameters:**
 
