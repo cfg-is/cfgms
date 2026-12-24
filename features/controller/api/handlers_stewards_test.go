@@ -2484,7 +2484,7 @@ func TestGetStewardLogs_CrossTenantBlocked(t *testing.T) {
 	require.NoError(t, err)
 	stewardID := resp.StewardId
 
-	store := setTestLogStore(t, server)
+	setTestLogStore(t, server)
 
 	// Caller is scoped to "tenant-a" — different from the steward's "tenant-b".
 	apiKey := NewEphemeralTestKey(t, server, []string{"steward:read-logs"}, "tenant-a", 5*time.Minute)
