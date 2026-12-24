@@ -288,7 +288,7 @@ Return what the controller holds of a steward's log, and how complete it is. Per
 | `until` | Go duration before now or RFC 3339 time. | no upper bound |
 | `module` | Component name, at most 128 characters. | all |
 
-Without `since`, the window is the 24 hours that end now. When the newest watermark of the requested sources is older than 24 hours, the window is the 24 hours that end at that watermark, so a steward that is long offline still shows its last log. An invalid value, or a `since` later than `until`, is `400` `INVALID_PARAMETER`.
+Without `since`, the window is the 24 hours that end at `until`. Without `until` too, it is the 24 hours that end now, or, when the newest matching entry is older than that, the 24 hours that end at that entry, so a steward that is long offline still shows its last log. An invalid value, or a `since` later than `until`, is `400` `INVALID_PARAMETER`.
 
 ```json
 {
@@ -300,12 +300,13 @@ Without `since`, the window is the 24 hours that end now. When the newest waterm
         "outcome": {"timestamp": "2026-01-12T10:00:02Z", "level": "INFO", "message": "converged", "source": "event"}
       },
       {
-        "detection": {"timestamp": "2026-01-12T10:01:00Z", "level": "DEBUG", "message": "heartbeat sent", "component": "transport", "source": "steward"}
+        "detection": {"timestamp": "2026-01-12T10:01:00Z", "level": "DEBUG", "message": "heartbeat sent", "component": "transport", "source": "steward", "fields": {"log_kind": "entry", "log_source": "steward", "log_seq": "118", "session": "s-1", "steward_id": "stw-1"}}
       }
     ],
     "completeness": {
       "last_seen": "2026-01-12T10:02:00Z",
       "window_start": "2026-01-11T10:02:00Z",
+      "held_since": "2026-01-01T00:00:00Z",
       "truncated": false,
       "sources": {
         "steward": {"through": "2026-01-12T10:01:30Z", "gaps": [{"from": "2026-01-12T01:00:00Z", "to": "2026-01-12T02:00:00Z", "count": 120}]},
@@ -316,9 +317,10 @@ Without `since`, the window is the 24 hours that end now. When the newest waterm
 }
 ```
 
-- `source` of an event is `steward`, `launcher` or `event`. An event record pairs the two events of one `correlation_id`; `pending_outcome: true` means the answer holds only the first. A log entry is always a record of its own.
-- `last_seen` is omitted for a steward never seen. `truncated` says that `tail` cut off older matches.
-- `sources` holds the requested log sources. `through` is the time up to which the controller holds that source; it is omitted when the controller holds no log of it. `gaps` lists the spans in the window that the endpoint dropped before it could send them.
+- `source` of an event is `steward`, `launcher` or `event`. An event record pairs the two events of one `correlation_id`; `pending_outcome: true` means the answer holds only the first; it is not set with a `level` filter, which may have left the outcome out. A log entry is always a record of its own.
+- `last_seen` is omitted for a steward never seen. `truncated` says that older matches or gaps were left out.
+- `held_since` is when the oldest file of the controller's log store was begun. What arrived before is no longer there. It is omitted when the store does not say.
+- `sources` holds the requested log sources. `through` is the time up to which the controller holds that source; it is omitted when the steward has not confirmed a time for it, also when some of its entries are held. `gaps` lists the spans in the window that the endpoint dropped before it could send them.
 
 #### POST /api/v1/stewards/{id}/auth/refresh
 

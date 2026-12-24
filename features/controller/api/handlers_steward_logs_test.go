@@ -5,6 +5,7 @@ package api
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -21,6 +22,7 @@ import (
 	transportpb "github.com/cfgis/cfgms/api/proto/transport"
 	controllerTransport "github.com/cfgis/cfgms/features/controller/transport"
 	"github.com/cfgis/cfgms/pkg/logging"
+	loggingInterfaces "github.com/cfgis/cfgms/pkg/logging/interfaces"
 )
 
 // stewardLogsFixture is a server whose steward log is filled through the real
@@ -192,8 +194,9 @@ func TestStewardLogs_IngestToRead(t *testing.T) {
 	require.Len(t, c.Sources["steward"].Gaps, 1)
 	assert.Equal(t, int64(17), c.Sources["steward"].Gaps[0].Count)
 	assert.Empty(t, c.Sources["launcher"].Gaps, "a gap before the window is not reported")
-	require.NotNil(t, c.Sources["launcher"].Through, "held entries without a watermark")
-	assert.True(t, c.Sources["launcher"].Through.Equal(now.Add(10*time.Second)))
+	assert.Nil(t, c.Sources["launcher"].Through, "entries without a watermark do not say how far the log reaches")
+	require.NotNil(t, c.HeldSince)
+	assert.WithinDuration(t, time.Now(), *c.HeldSince, time.Minute)
 }
 
 func TestStewardLogs_TailReturnsNewestOverSeveralFiles(t *testing.T) {
@@ -283,12 +286,68 @@ func TestStewardLogs_LongOfflineStewardShowsItsLastDay(t *testing.T) {
 
 	response := f.read(t, "")
 	assert.Equal(t, []string{"last-day"}, logMessages(response))
-	assert.True(t, response.Completeness.WindowStart.Equal(last.Add(-24*time.Hour)))
+	assert.True(t, response.Completeness.WindowStart.Equal(last.Add(-25*time.Hour)), "24 hours up to the newest entry")
 	assert.Len(t, response.Completeness.Sources["steward"].Gaps, 1)
+
+	until := last.Add(-10 * time.Hour)
+	response = f.read(t, url.Values{"until": {until.Format(time.RFC3339)}}.Encode())
+	assert.Equal(t, []string{"older"}, logMessages(response), "until without since is the 24 hours before it")
+	assert.True(t, response.Completeness.WindowStart.Equal(until.Add(-24*time.Hour)))
 
 	response = f.read(t, "since=1h")
 	assert.Empty(t, response.Events)
 	require.NotNil(t, response.Completeness.Sources["steward"].Through)
+}
+
+// A steward that reports only events has no watermark. Its last events show too.
+func TestStewardLogs_LongOfflineStewardWithOnlyEvents(t *testing.T) {
+	f := newStewardLogsFixture(t)
+	last := time.Now().Add(-10 * 24 * time.Hour).Truncate(time.Second)
+	f.ingest(t, eventFrame(last, "", "last-event"))
+
+	assert.Equal(t, []string{"last-event"}, logMessages(f.read(t, "")))
+}
+
+// One entry held more often than a request may scan is reported as a cut list.
+func TestStewardLogs_ScanIsBounded(t *testing.T) {
+	f := newStewardLogsFixture(t)
+	at := time.Now().Add(-time.Minute).Truncate(time.Second)
+	f.ingest(t, entryFrame("steward", 1, at.Add(-time.Minute), "older"))
+	same := entryFrame("steward", 2, at, "again")
+	copies := make([]loggingInterfaces.LogEntry, stewardLogMaxScan+1)
+	mgr := openStewardLogManager(t, f.dir)
+	f.server.SetStewardEventLoggingManager(mgr)
+	held, err := mgr.QueryTimeRange(t.Context(), loggingInterfaces.TimeRangeQuery{StartTime: at.Add(-time.Hour), EndTime: time.Now(), Limit: 1, SortDesc: true})
+	require.NoError(t, err)
+	require.Len(t, held, 1)
+	for i := range copies {
+		copies[i] = held[0]
+		copies[i].Timestamp, copies[i].Message = at, same.Message
+		copies[i].Fields = maps.Clone(held[0].Fields)
+		copies[i].Fields[logging.StewardLogFieldSeq] = "2"
+	}
+	require.NoError(t, mgr.WriteBatch(t.Context(), copies))
+
+	response := f.read(t, "")
+	assert.Equal(t, []string{"again"}, logMessages(response))
+	assert.True(t, response.Completeness.Truncated)
+}
+
+func TestStewardLogs_PendingOutcomeIsOnlyClaimedWhenKnown(t *testing.T) {
+	f := newStewardLogsFixture(t)
+	now := time.Now().Add(-time.Minute).Truncate(time.Second)
+	outcome := eventFrame(now, "cut", "outcome without its detection")
+	outcome.Fields = map[string]string{"event_kind": "outcome"}
+	f.ingest(t, outcome, eventFrame(now.Add(time.Second), "open", "unfinished"))
+
+	response := f.read(t, "")
+	require.Len(t, response.Events, 2)
+	assert.False(t, response.Events[0].PendingOutcome)
+	assert.True(t, response.Events[1].PendingOutcome)
+
+	response = f.read(t, "level=WARN")
+	require.Len(t, response.Events, 2)
+	assert.False(t, response.Events[1].PendingOutcome, "the level filter may have left the outcome out")
 }
 
 func TestStewardLogs_StewardWithoutLog(t *testing.T) {
@@ -330,14 +389,25 @@ func TestStewardLogs_InvalidParameters(t *testing.T) {
 }
 
 func TestStewardLogs_SiblingTenantRefused(t *testing.T) {
-	f := newStewardLogsFixture(t)
-	f.ingest(t, entryFrame("steward", 1, time.Now(), "secret-line"))
-	f.apiKey = NewEphemeralTestKey(t, f.server, []string{"steward:read-logs"}, "test-tenant-sibling", 5*time.Minute)
+	f := newStewardReadFixture(t)
+	mgr := openStewardLogManager(t, t.TempDir())
+	f.server.SetStewardEventLoggingManager(mgr)
+	ingestStewardFrames(t, f.server, mgr, f.clientSteward, entryFrame("steward", 1, time.Now(), "client-line"))
+	read := func(tenantID string) *httptest.ResponseRecorder {
+		key := NewEphemeralTestKey(t, f.server, []string{"steward:read-logs"}, tenantID, 5*time.Minute)
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/stewards/"+f.clientSteward+"/logs", nil)
+		req.Header.Set("X-API-Key", key)
+		rec := httptest.NewRecorder()
+		f.server.router.ServeHTTP(rec, req)
+		return rec
+	}
 
-	rec := f.get(t, "")
-
-	assert.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
-	assert.NotContains(t, rec.Body.String(), "secret-line")
+	owner := read(stewardReadClient)
+	require.Equal(t, http.StatusOK, owner.Code, owner.Body.String())
+	assert.Contains(t, owner.Body.String(), "client-line")
+	sibling := read(stewardReadOtherMS)
+	assert.Equal(t, http.StatusNotFound, sibling.Code, sibling.Body.String())
+	assert.NotContains(t, sibling.Body.String(), "client-line")
 }
 
 func TestStewardLogs_RootCallerNeedsCrossing(t *testing.T) {

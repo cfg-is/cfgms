@@ -351,7 +351,10 @@ func (p *FileProvider) QueryTimeRange(ctx context.Context, query interfaces.Time
 		return nil, fmt.Errorf("failed to find relevant log files: %w", err)
 	}
 
-	results := p.readLogFiles(files, query)
+	results, err := p.readLogFiles(ctx, files, query)
+	if err != nil {
+		return nil, err
+	}
 
 	// Sort results by timestamp if needed
 	if query.OrderBy == "" || query.OrderBy == "timestamp" {
@@ -370,8 +373,9 @@ func (p *FileProvider) QueryTimeRange(ctx context.Context, query interfaces.Time
 	return results, nil
 }
 
-// readLogFiles collects the matching entries of files, bounded by query.Limit.
-func (p *FileProvider) readLogFiles(files []string, query interfaces.TimeRangeQuery) []interfaces.LogEntry {
+// readLogFiles collects the matching entries of files, bounded by query.Limit. It
+// stops when ctx ends.
+func (p *FileProvider) readLogFiles(ctx context.Context, files []string, query interfaces.TimeRangeQuery) ([]interfaces.LogEntry, error) {
 	var results []interfaces.LogEntry
 
 	// For the newest Limit entries every relevant file has to be read: the files
@@ -380,6 +384,9 @@ func (p *FileProvider) readLogFiles(files []string, query interfaces.TimeRangeQu
 
 	// Parse each relevant file
 	for _, filename := range files {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		entries, err := p.parseLogFile(filename, query)
 		if err != nil {
 			// Log error but continue with other files
@@ -393,11 +400,11 @@ func (p *FileProvider) readLogFiles(files []string, query interfaces.TimeRangeQu
 		if newest {
 			results = trimToNewest(results, query.Limit)
 		} else if query.Limit > 0 && len(results) >= query.Limit {
-			return results[:query.Limit]
+			return results[:query.Limit], nil
 		}
 	}
 
-	return results
+	return results, nil
 }
 
 // wantsNewest reports whether query asks for the newest Limit entries.

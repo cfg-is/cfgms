@@ -411,8 +411,7 @@ cfg steward dna acme-corp/web-01
 # Fan out to all hosts starting with 'db-' (glob must be quoted)
 cfg steward status 'db-*'
 
-# Steward and launcher log of a specific host, newest 50 entries.
-# See steward-management.md, "Reading a steward's log".
+# What the controller holds of the log of a specific host, newest 50 entries
 cfg steward logs web-01 --tail 50
 ```
 

@@ -152,7 +152,7 @@ describe('LogsPanel fetch and rendering', () => {
 
     expect(await screen.findByText('boot complete')).toBeTruthy()
     const url = String(fetchMock.mock.calls[0]?.[0])
-    expect(url).toBe('/api/v1/stewards/stw-42/logs?source=steward%2Clauncher')
+    expect(url).toBe('/api/v1/stewards/stw-42/logs')
   })
 
   it('encodes special characters in the steward ID', async () => {
@@ -161,7 +161,7 @@ describe('LogsPanel fetch and rendering', () => {
 
     await screen.findByText('Test log message')
     const url = String(fetchMock.mock.calls[0]?.[0])
-    expect(url).toBe('/api/v1/stewards/stw%2Fspecial%20id/logs?source=steward%2Clauncher')
+    expect(url).toBe('/api/v1/stewards/stw%2Fspecial%20id/logs')
   })
 
   it('renders log entries with level and message', async () => {
@@ -331,7 +331,7 @@ describe('filters', () => {
   it('builds the query from source, minimum level and time range', async () => {
     renderPanel()
     await screen.findByTestId('logs-empty')
-    expect(lastQuery()).toEqual({ source: 'steward,launcher' })
+    expect(lastQuery()).toEqual({})
 
     choose('Source', 'events')
     choose('Level', 'WARN')
@@ -344,6 +344,26 @@ describe('filters', () => {
     choose('Time range', '1h')
     await screen.findByTestId('logs-empty')
     expect(lastQuery()).toEqual({ since: '1h' })
+
+    choose('Entries', '1000')
+    choose('Source', 'steward,launcher')
+    await screen.findByTestId('logs-empty')
+    expect(lastQuery()).toEqual({ since: '1h', tail: '1000', source: 'steward,launcher' })
+  })
+
+  it('applies the component when the field is left or on Enter, not on each key', async () => {
+    renderPanel()
+    await screen.findByTestId('logs-empty')
+    choose('Component', ' execution ')
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    fireEvent.blur(screen.getByLabelText('Component'))
+    await screen.findByTestId('logs-empty')
+    expect(lastQuery()).toEqual({ module: 'execution' })
+
+    choose('Component', '')
+    fireEvent.keyDown(screen.getByLabelText('Component'), { key: 'Enter' })
+    await screen.findByTestId('logs-empty')
+    expect(lastQuery()).toEqual({})
   })
 
   it('sends a custom range as RFC 3339 times and refuses an inverted one', async () => {
@@ -354,7 +374,6 @@ describe('filters', () => {
     choose('To (UTC)', '2026-12-24T09:30')
     await screen.findByTestId('logs-empty')
     expect(lastQuery()).toEqual({
-      source: 'steward,launcher',
       since: '2026-12-24T08:00:00Z',
       until: '2026-12-24T09:30:00Z',
     })
@@ -407,7 +426,7 @@ describe('entries and completeness', () => {
         detection: {
           ...makeEvent({ component: 'execution' }),
           source: 'launcher',
-          fields: { resource: 'motd', error: '<b>denied</b>', n: 3, log_seq: 9, steward_id: 's' },
+          fields: { resource: 'motd', error: '<b>denied</b>', n: 3, log_seq: 9, steward_id: 's', service_name: 'launcher', component: 'execution' },
         },
       },
     ])
@@ -450,9 +469,20 @@ describe('entries and completeness', () => {
     expect(text).toContain('except the gaps below')
     expect(text).toContain('12 entries missing between A and B')
     expect(text).toContain('2 entries missing between C and D')
-    expect(text).toContain('Launcher log: the controller holds no log of this source yet.')
+    expect(text).toContain('Launcher log: the controller has not received this log, or only a part of it.')
     expect(text).toContain('The list is cut')
     expect(text).toContain('no record of when this steward was last seen')
+  })
+
+  it('says where the log store starts when that is inside the window', async () => {
+    const window_start = '2026-12-23T10:00:00Z'
+    expect(await show({ window_start, held_since: '2026-12-24T01:00:00Z', sources: {} })).toContain(
+      'log store starts at 2026-12-24T01:00:00Z',
+    )
+    cleanup()
+    expect(await show({ window_start, held_since: '2026-12-20T01:00:00Z', sources: {} })).not.toContain(
+      'log store starts',
+    )
   })
 
   it('says so when the answer carries no completeness', async () => {
@@ -462,7 +492,7 @@ describe('entries and completeness', () => {
   it('treats malformed completeness as unknown, never as complete', async () => {
     const text = await show({ sources: { steward: 'x', launcher: { through: 5, gaps: 'x' } } })
     expect(text).toContain('Steward log: the controller did not say')
-    expect(text).toContain('Launcher log: the controller holds no log')
+    expect(text).toContain('Launcher log: the controller has not received')
     expect(text).not.toContain('Complete up to')
   })
 })

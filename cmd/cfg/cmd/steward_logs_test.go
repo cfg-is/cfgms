@@ -18,7 +18,7 @@ import (
 // logsGapAnswer is one answer of the logs route for a steward whose log has a gap.
 const logsGapAnswer = `{"data":{"events":[
  {"detection":{"timestamp":"2026-12-24T09:00:00Z","level":"ERROR","message":"resource failed","component":"execution","source":"steward",
-   "fields":{"resource":"motd","error":"open /etc/motd: permission denied","attempts":3,"log_kind":"entry","log_seq":7,"steward_id":"sw-aaa"}}},
+   "fields":{"resource":"motd","error":"open /etc/motd: permission denied","attempts":3,"log_kind":"entry","log_seq":7,"steward_id":"sw-aaa","service_name":"steward","component":"execution"}}},
  {"detection":{"timestamp":"2026-12-24T09:01:00Z","level":"INFO","message":"launcher started","source":"launcher"}},
  {"correlation_id":"c1","detection":{"timestamp":"2026-12-24T09:02:00Z","level":"WARN","message":"drift detected","component":"file","source":"event"},
    "outcome":{"timestamp":"2026-12-24T09:02:05Z","level":"INFO","message":"drift corrected","component":"file","source":"event"}},
@@ -93,9 +93,9 @@ func TestStewardLogs_OutputWithGap(t *testing.T) {
   Entries shown start no earlier than 2026-12-23T10:00:00Z.
   steward log: complete up to 2026-12-24T09:29:00Z, except the gaps below.
     gap: 12 entries missing between 2026-12-24T08:00:00Z and 2026-12-24T08:10:00Z.
-  launcher log: the controller holds no log of this source.
+  launcher log: the controller has not received this log, or only a part of it.
   Steward last seen 2026-12-24T09:30:00Z.
-  The list is cut: older matching entries were left out by --tail 100.
+  The list is cut: older matching entries are left out. Raise --tail (now 100) or narrow the range.
 `, stderr)
 }
 
@@ -106,7 +106,7 @@ func TestStewardLogs_NoEntriesAndNeverSeenSaidInWords(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, stdout)
 	assert.Contains(t, stderr, "No entries match.")
-	assert.Contains(t, stderr, "steward log: the controller holds no log of this source.")
+	assert.Contains(t, stderr, "steward log: the controller has not received this log, or only a part of it.")
 	assert.Contains(t, stderr, "launcher log: the controller did not say how complete it is.")
 	assert.Contains(t, stderr, "The controller has no record of when this steward was last seen.")
 	assert.NotContains(t, stderr, "cut")
@@ -155,12 +155,12 @@ func TestStewardLogs_Query(t *testing.T) {
 		flags map[string]string
 		want  url.Values
 	}{
-		"defaults": {nil, url.Values{"tail": {"100"}, "source": {"steward,launcher"}}},
+		"defaults": {nil, url.Values{"tail": {"100"}}},
 		"everything": {
 			map[string]string{"tail": "5", "since": "24h", "until": "2026-12-24T10:00:00Z", "level": "warn, ERROR", "module": "file", "source": "events,launcher"},
 			url.Values{"tail": {"5"}, "since": {"24h"}, "until": {"2026-12-24T10:00:00Z"}, "level": {"WARN,ERROR"}, "module": {"file"}, "source": {"events,launcher"}},
 		},
-		"all sources": {map[string]string{"source": "all"}, url.Values{"tail": {"100"}}},
+		"log sources": {map[string]string{"source": "steward,launcher"}, url.Values{"tail": {"100"}, "source": {"steward,launcher"}}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var got url.Values
@@ -219,6 +219,34 @@ func TestStewardLogs_JSONPassesTheAnswerThrough(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(stdout), &entries))
 	require.Len(t, entries, 1)
 	assert.JSONEq(t, logsGapAnswer, string(entries[0].Payload))
+}
+
+func TestStewardLogs_JSONEscapesInvisibleCharacters(t *testing.T) {
+	message := "del\x7f c1\u009b bidi\u202e tag\U000E0041 text\u00e9"
+	answer := `{"data":{"events":[{"detection":{"message":"` + message + `"}}]}}`
+	useLogsServer(t, oneSteward, answerWith(answer))
+	setLogsFlags(t, map[string]string{"json": "true"})
+
+	stdout, _, err := runLogs(t, "host-a")
+	require.NoError(t, err)
+	assert.Contains(t, stdout, `del\u007f c1\u009b bidi\u202e tag\udb40\udc41 text`+"\u00e9")
+	var entries []KeyedOutputEntry
+	require.NoError(t, json.Unmarshal([]byte(stdout), &entries))
+	require.Len(t, entries, 1)
+	assert.JSONEq(t, answer, string(entries[0].Payload), "the value is unchanged")
+}
+
+func TestStewardLogs_SaysWhereTheLogStoreStarts(t *testing.T) {
+	const answer = `{"data":{"events":[],"completeness":{"window_start":"2026-12-23T10:00:00Z","held_since":"%s","sources":{}}}}`
+	for heldSince, want := range map[string]bool{
+		"2026-12-24T01:00:00Z": true,
+		"2026-12-20T01:00:00Z": false,
+	} {
+		useLogsServer(t, oneSteward, answerWith(strings.Replace(answer, "%s", heldSince, 1)))
+		_, stderr, err := runLogs(t, "host-a")
+		require.NoError(t, err)
+		assert.Equal(t, want, strings.Contains(stderr, "log store starts at "+heldSince), stderr)
+	}
 }
 
 func TestStewardLogs_CompletenessPerStewardAndFailureNamed(t *testing.T) {

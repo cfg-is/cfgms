@@ -84,6 +84,16 @@ func TestQueryTimeRange_NewestLimitOverAllFiles(t *testing.T) {
 		"a nil filter value selects entries without the field")
 }
 
+func TestQueryTimeRange_StopsForACallerThatIsGone(t *testing.T) {
+	base := time.Now().Add(-time.Hour)
+	p := severalFiles(t, base)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := p.QueryTimeRange(ctx, interfaces.TimeRangeQuery{StartTime: base.Add(-time.Minute), EndTime: time.Now()})
+	assert.ErrorIs(t, err, context.Canceled)
+}
+
 // A failed flush is counted, also one of a rotation that no caller sees.
 func TestFlushFailures_CountsAFailedRotation(t *testing.T) {
 	ctx := context.Background()

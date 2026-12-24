@@ -115,7 +115,84 @@ func TestLogStreamHandler_WatermarkClampedAndEmptyMessageFilled(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, through.After(time.Now()))
 	assert.WithinDuration(t, time.Now(), through, time.Minute)
-	assert.Equal(t, "watermark", entries[0].Message, "the database provider refuses an empty message")
+	assert.Equal(t, "(no message)", entries[0].Message, "the database provider refuses an empty message")
+}
+
+func TestLogStreamHandler_EntryFromTheFutureIsStoredAsNow(t *testing.T) {
+	mgr := newTestLoggingManager(t)
+	h := NewLogStreamHandler(mgr, nil, logging.NewNoopLogger(), DefaultLogStreamConfig())
+	future := time.Now().Add(48 * time.Hour).UTC()
+	entry := logFrame("s1", "fast clock", entryFields(1))
+	entry.Timestamp = timestamppb.New(future)
+	lead := logFrame("s1", "small lead", entryFields(2))
+	lead.Timestamp = timestamppb.New(time.Now().Add(time.Minute))
+
+	streamFrames(t, h, "s1", entry, lead)
+
+	entries := queryAllEntries(t, mgr)
+	require.Len(t, entries, 2)
+	for _, e := range entries {
+		if e.Message == "small lead" {
+			assert.Nil(t, e.Fields[reportedTimeField])
+			assert.True(t, e.Timestamp.After(time.Now()))
+			continue
+		}
+		assert.WithinDuration(t, time.Now(), e.Timestamp, time.Minute)
+		assert.Equal(t, future.Format(time.RFC3339Nano), e.Fields[reportedTimeField])
+	}
+}
+
+// RFC 3339 parsing accepts an offset that cannot be written back.
+func TestLogStreamHandler_FrameTimesAreStoredInUTC(t *testing.T) {
+	mgr := newTestLoggingManager(t)
+	h := NewLogStreamHandler(mgr, nil, logging.NewNoopLogger(), DefaultLogStreamConfig())
+	watermark := func(seq int, through string) *transportpb.LogEntry {
+		return logFrame("s1", "", entryFields(seq,
+			logging.StewardLogFieldKind, logging.StewardLogKindWatermark, logging.StewardLogFieldThrough, through))
+	}
+
+	got := streamFrames(t, h, "s1",
+		watermark(1, "2026-01-02T10:00:00+24:00"),
+		watermark(2, "9999-12-31T23:59:59-01:00"))
+
+	assert.Equal(t, int64(2), got)
+	entries := queryAllEntries(t, mgr)
+	require.Len(t, entries, 1, "a time outside the years 1 to 9999 is unreadable")
+	assert.Equal(t, "2026-01-01T10:00:00Z", entries[0].Fields[logging.StewardLogFieldThrough])
+}
+
+// A field name that only becomes a protocol name by cleaning is left out.
+func TestLogStreamHandler_ForgedFieldNamesAreDropped(t *testing.T) {
+	mgr := newTestLoggingManager(t)
+	h := NewLogStreamHandler(mgr, nil, logging.NewNoopLogger(), DefaultLogStreamConfig())
+	fields := map[string]string{"note": "kept"}
+	for _, r := range []string{"\x00", "\n", "\x1b", "\x7f"} {
+		fields["log"+r+"kind"] = logging.StewardLogKindWatermark
+	}
+
+	streamFrames(t, h, "s1", logFrame("s1", "event", fields))
+
+	entries := queryAllEntries(t, mgr)
+	require.Len(t, entries, 1)
+	assert.Equal(t, "kept", entries[0].Fields["note"])
+	for name := range entries[0].Fields {
+		assert.NotContains(t, name, "log")
+	}
+}
+
+// The columns of the database provider bound every kind of frame.
+func TestLogStreamHandler_EventFitsTheDatabaseColumns(t *testing.T) {
+	mgr := newTestLoggingManager(t)
+	h := NewLogStreamHandler(mgr, nil, logging.NewNoopLogger(), DefaultLogStreamConfig())
+	event := logFrame("s1", "", nil)
+	event.CorrelationId = strings.Repeat("é", 300)
+
+	streamFrames(t, h, "s1", event)
+
+	entries := queryAllEntries(t, mgr)
+	require.Len(t, entries, 1)
+	assert.Equal(t, "(no message)", entries[0].Message)
+	assert.LessOrEqual(t, len([]rune(entries[0].CorrelationID)), 255)
 }
 
 func TestLogStreamHandler_RedactsAndSanitizesEveryStoredFrame(t *testing.T) {
@@ -196,12 +273,56 @@ func TestLogStreamHandler_RateLimitedLogFrameNotCounted(t *testing.T) {
 	assert.Len(t, queryAllEntries(t, mgr), int(got))
 }
 
+// A watermark says that all before it has arrived, so after a missed frame it is
+// neither stored nor counted.
+func TestLogStreamHandler_NoWatermarkAfterAMissedFrame(t *testing.T) {
+	mgr := newTestLoggingManager(t)
+	h := NewLogStreamHandler(mgr, nil, logging.NewNoopLogger(), LogStreamConfig{RateLimitPerSteward: 100000})
+	in := &logStreamIngest{h: h, peerID: "s1", failures: mgr.FlushFailures()}
+	watermark := logFrame("s1", "", entryFields(9,
+		logging.StewardLogFieldKind, logging.StewardLogKindWatermark,
+		logging.StewardLogFieldThrough, time.Now().Format(time.RFC3339)))
+
+	in.accept(t.Context(), logFrame("s1", "held", entryFields(1)))
+	in.missed = true // what the rate limit and a failed write do
+	in.accept(t.Context(), watermark)
+
+	assert.Equal(t, int64(1), in.finish(t.Context()))
+	entries := queryAllEntries(t, mgr)
+	require.Len(t, entries, 1)
+	assert.Equal(t, "held", entries[0].Message)
+}
+
+// An open stream holds a bounded amount in memory, also with few large frames.
+func TestLogStreamHandler_LargeFramesAreWrittenEarly(t *testing.T) {
+	mgr := newTestLoggingManager(t)
+	h := NewLogStreamHandler(mgr, nil, logging.NewNoopLogger(), DefaultLogStreamConfig())
+	in := &logStreamIngest{h: h, peerID: "s1", failures: mgr.FlushFailures()}
+	for i := 0; i < 20; i++ {
+		in.accept(t.Context(), logFrame("s1", strings.Repeat("x", 60*1024), entryFields(i)))
+		assert.Less(t, in.held, logFrameBatchBytes)
+		assert.LessOrEqual(t, len(in.batch), 5)
+	}
+	assert.Equal(t, int64(20), in.finish(t.Context()))
+}
+
 func TestLogStreamHandler_FailedWriteNotCounted(t *testing.T) {
 	mgr := newTestLoggingManager(t)
 	require.NoError(t, mgr.Close())
 	h := NewLogStreamHandler(mgr, nil, logging.NewNoopLogger(), DefaultLogStreamConfig())
 
 	assert.Zero(t, streamFrames(t, h, "s1", logFrame("s1", "lost", entryFields(1))))
+}
+
+// Streams share the provider's buffer: a flush of somebody else that failed may
+// have lost the frames of this one.
+func TestLogStreamHandler_FlushFailureOfAnotherCallerNotCounted(t *testing.T) {
+	mgr := newTestLoggingManager(t)
+	h := NewLogStreamHandler(mgr, nil, logging.NewNoopLogger(), DefaultLogStreamConfig())
+	in := &logStreamIngest{h: h, peerID: "s1", failures: mgr.FlushFailures() - 1} // one failed since the start
+
+	in.accept(t.Context(), logFrame("s1", "maybe lost", entryFields(1)))
+	assert.Zero(t, in.finish(t.Context()))
 }
 
 func TestLogStreamHandler_NoManagerStoresNoLogFrame(t *testing.T) {
