@@ -745,7 +745,8 @@ func TestRegisterAndConnect_UnreachableForBudgetReadmits(t *testing.T) {
 	defer func() { unreachableReadmitJitter = prevJitter }()
 
 	controller := newReadmitTestController(t, "queue")
-	f := newStoredIdentityFixture(t, unusedUDPAddr(t))
+	f := newStoredIdentityFixture(t, "placeholder")
+	f.setTransportAddress(t, f.refusedQUICAddr(t))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -786,7 +787,8 @@ func TestRegisterAndConnect_OpenRequestIsCollectedUnpaced(t *testing.T) {
 	defer func() { storedIdentityConnectBudget = prevBudget }()
 
 	controller := newReadmitTestController(t, "queue")
-	f := newStoredIdentityFixture(t, unusedUDPAddr(t))
+	f := newStoredIdentityFixture(t, "placeholder")
+	f.setTransportAddress(t, f.refusedQUICAddr(t))
 	saveReadmitPace(f.certStoreDir, time.Now().Add(time.Hour))
 	require.NoError(t, saveRefreshPendingState(f.certStoreDir, PendingState{PendingID: "refresh-pending-1", ClientKeyPEM: "unused"}))
 
@@ -807,7 +809,8 @@ func TestRegisterAndConnect_UnreachablePacedReturnsWithoutReadmitting(t *testing
 	storedIdentityConnectBudget = 2 * time.Second
 	defer func() { storedIdentityConnectBudget = prevBudget }()
 	controller := newReadmitTestController(t, "queue")
-	f := newStoredIdentityFixture(t, unusedUDPAddr(t))
+	f := newStoredIdentityFixture(t, "placeholder")
+	f.setTransportAddress(t, f.refusedQUICAddr(t))
 	saveReadmitPace(f.certStoreDir, time.Now().Add(time.Hour))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
