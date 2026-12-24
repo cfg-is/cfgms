@@ -102,6 +102,24 @@ func TestLogStreamHandler_LogFrameMapping(t *testing.T) {
 	assert.Equal(t, timeseries.LogSourceEvent, byMessage["event"].Source)
 }
 
+// One frame that the store would refuse must not keep its whole batch out.
+func TestLogStreamHandler_FrameTheStoreRefusesDoesNotBlockItsBatch(t *testing.T) {
+	store := newTestLogStore(t)
+	h := newTestLogStreamHandler(t, store, DefaultLogStreamConfig(), "s1")
+	noTime := testFrame("no time", entryFields(2))
+	noTime.Timestamp = timestamppb.New(time.Time{})
+	noEventTime := testFrame("event without a time", nil)
+	noEventTime.Timestamp = timestamppb.New(time.Time{})
+
+	assert.Equal(t, int64(4), streamFrames(t, h,
+		testFrame("good", entryFields(1)),
+		noTime,
+		testFrame("bad", entryFields(3, logging.StewardLogFieldEpoch, strings.Repeat("e", timeseries.MaxLogIDLength+1))),
+		noEventTime,
+	))
+	assert.Len(t, heldEntries(t, store, "s1"), 4)
+}
+
 // A frame sent twice is acknowledged twice, so the steward can delete it, and
 // stored once.
 func TestLogStreamHandler_FrameSentTwiceIsStoredOnce(t *testing.T) {

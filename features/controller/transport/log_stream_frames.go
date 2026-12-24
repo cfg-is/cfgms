@@ -154,7 +154,7 @@ func mapFrame(entry *transportpb.LogEntry, now time.Time, messageLimit int) time
 
 	// An entry from the future would stay the newest one of every answer.
 	at := now
-	if wire := entry.GetTimestamp(); wire != nil && wire.IsValid() {
+	if wire := entry.GetTimestamp(); wire != nil && wire.IsValid() && !wire.AsTime().IsZero() {
 		at = wire.AsTime()
 		if at.After(now.Add(maxClockLead)) {
 			fields[reportedTimeField] = at.Format(time.RFC3339Nano)
@@ -197,6 +197,11 @@ func mapLogFrame(entry *transportpb.LogEntry, now time.Time) logFrame {
 		mapped.Source = timeseries.LogSourceLauncher
 	default:
 		return unreadableFrame(mapped, timeseries.LogSourceSteward, timeseries.LogSourceLauncher)
+	}
+	if len(mapped.Epoch) > timeseries.MaxLogIDLength {
+		// The store would refuse the whole batch, now and each time it is sent again.
+		mapped.Epoch = ""
+		return unreadableFrame(mapped, mapped.Source)
 	}
 	frame := logFrame{source: mapped.Source}
 
@@ -267,7 +272,7 @@ func unreadableFrame(mapped timeseries.LogEntry, sources ...timeseries.LogSource
 // frameTime reads a time field of a frame in UTC. A time after now is now.
 func frameTime(wire map[string]string, key string, now time.Time) (time.Time, bool) {
 	t, err := time.Parse(time.RFC3339, wire[key])
-	if t = t.UTC(); err != nil || t.Year() < 1 || t.Year() > 9999 {
+	if t = t.UTC(); err != nil || t.IsZero() || t.Year() < 1 || t.Year() > 9999 {
 		return time.Time{}, false
 	}
 	if t.After(now) {
