@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2968,14 +2969,15 @@ func (s *Server) getServerCertificate() (*cert.Certificate, error) {
 		return nil, fmt.Errorf("no valid API certificate found and certificate lifecycle management is disabled")
 	}
 
+	names := s.cfg.Certificate.ServerOrDefault()
 	s.logger.Info("Generating new API certificate for HTTP server",
-		"common_name", s.cfg.Certificate.Server.CommonName)
+		"common_name", names.CommonName)
 
 	serverConfig := &cert.ServerCertConfig{
-		CommonName:   s.cfg.Certificate.Server.CommonName,
-		DNSNames:     s.cfg.Certificate.Server.DNSNames,
-		IPAddresses:  s.cfg.Certificate.Server.IPAddresses,
-		Organization: s.cfg.Certificate.Server.Organization,
+		CommonName:   names.CommonName,
+		DNSNames:     names.DNSNames,
+		IPAddresses:  names.IPAddresses,
+		Organization: names.Organization,
 		ValidityDays: s.cfg.Certificate.ServerCertValidityDays,
 	}
 
@@ -3000,31 +3002,16 @@ func (s *Server) missingServerCertSANs(c *cert.Certificate) ([]string, error) {
 		return nil, fmt.Errorf("failed to parse API certificate: %w", err)
 	}
 
+	names := s.cfg.Certificate.ServerOrDefault()
 	var missing []string
-	for _, want := range s.cfg.Certificate.Server.DNSNames {
-		found := false
-		for _, have := range parsed.DNSNames {
-			if strings.EqualFold(want, have) {
-				found = true
-				break
-			}
-		}
-		if !found {
+	for _, want := range names.DNSNames {
+		if !slices.ContainsFunc(parsed.DNSNames, func(have string) bool { return strings.EqualFold(want, have) }) {
 			missing = append(missing, want)
 		}
 	}
-	for _, want := range s.cfg.Certificate.Server.IPAddresses {
-		wantIP := net.ParseIP(want)
-		found := false
-		if wantIP != nil {
-			for _, have := range parsed.IPAddresses {
-				if have.Equal(wantIP) {
-					found = true
-					break
-				}
-			}
-		}
-		if !found {
+	for _, want := range names.IPAddresses {
+		// An entry that is not an IP address parses to nil, which equals no SAN.
+		if !slices.ContainsFunc(parsed.IPAddresses, net.ParseIP(want).Equal) {
 			missing = append(missing, want)
 		}
 	}

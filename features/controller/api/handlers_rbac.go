@@ -75,19 +75,15 @@ func (s *Server) roleReadableByTenant(ctx context.Context, role *common.Role, ca
 	return role != nil && (role.IsSystemRole || callerTenant == "" || s.isWithinTenantScope(ctx, callerTenant, role.TenantId)) //architecture:allow-root-scope -- unrestricted callers keep global scope; a boundary-subject root caller is decided by authorizeCrossingRead at the read site
 }
 
-// getRoleSeeingOtherNodes reads a role, and when this node does not know it, loads it
-// from the durable store and reads it again: it may have been created on another node.
-// storeErr reports a durable store that could not be read.
-func (s *Server) getRoleSeeingOtherNodes(ctx context.Context, roleID string) (resp *controller.GetRoleResponse, err, storeErr error) {
-	req := &controller.GetRoleRequest{RoleId: roleID}
-	resp, err = s.rbacService.GetRole(ctx, req)
-	if err == nil || s.rbacManager == nil {
-		return resp, err, nil
+// getStoredRole reads a role as the durable store holds it now, so that a change or a
+// delete made on another node is seen. storeErr reports a store that could not be read.
+func (s *Server) getStoredRole(ctx context.Context, roleID string) (resp *controller.GetRoleResponse, err, storeErr error) {
+	if s.rbacManager != nil {
+		if storeErr = s.rbacManager.ReloadRole(ctx, roleID); storeErr != nil {
+			return nil, nil, storeErr
+		}
 	}
-	if storeErr = s.rbacManager.ReloadRole(ctx, roleID); storeErr != nil {
-		return nil, err, storeErr
-	}
-	resp, err = s.rbacService.GetRole(ctx, req)
+	resp, err = s.rbacService.GetRole(ctx, &controller.GetRoleRequest{RoleId: roleID})
 	return resp, err, nil
 }
 
@@ -99,7 +95,7 @@ func (s *Server) getRoleSeeingOtherNodes(ctx context.Context, roleID string) (re
 // they are visible to every tenant but owned by none, so no tenant operator may
 // edit or delete them (the store rejects system-role deletion as well).
 func (s *Server) loadRoleForWrite(w http.ResponseWriter, r *http.Request, roleID, callerTenant, action string) (*common.Role, bool) {
-	resp, err, storeErr := s.getRoleSeeingOtherNodes(r.Context(), roleID)
+	resp, err, storeErr := s.getStoredRole(r.Context(), roleID)
 	if storeErr != nil {
 		s.logger.Error("Failed to read the role from the store", "role_id", logging.SanitizeLogValue(roleID),
 			"action", action, "error", logging.SanitizeLogValue(storeErr.Error()))

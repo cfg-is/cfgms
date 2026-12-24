@@ -410,6 +410,13 @@ func (s *Store) deleteAssignmentsOf(subjectID string) {
 	}
 }
 
+// ReplaceRole stores a record read from the durable store in place of the role.
+func (s *Store) ReplaceRole(role *common.Role) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.roles[role.Id] = role
+}
+
 // ReplaceSubject replaces, in one step, a subject, its assignments and the roles they
 // name with the given records. A nil subject drops the subject and its assignments; a
 // nil role drops that role. The subject's role list is derived from the assignments.

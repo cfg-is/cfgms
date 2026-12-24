@@ -4,6 +4,7 @@ package rbac
 
 import (
 	"context"
+	"database/sql"
 	"sync"
 	"testing"
 	"time"
@@ -268,4 +269,96 @@ func TestAccountSubject_RolesGiveNoPermission(t *testing.T) {
 			}
 		})
 	}
+}
+
+// openStoreDB opens the database of sharedStore directly, to inject real failures.
+func openStoreDB(t *testing.T, dir string) *sql.DB {
+	t.Helper()
+	db, err := sql.Open("sqlite", dir+"/cfgms.db")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	return db
+}
+
+func TestDeleteSubject_PartialFailureKeepsMemoryInLine(t *testing.T) {
+	dir := t.TempDir()
+	storage, err := interfaces.CreateOSSStorageManager(dir+"/flatfile", dir+"/cfgms.db")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = storage.Close() })
+	node := startNode(t, storage)
+	makeSubjectWithRole(t, node)
+	_, err = openStoreDB(t, dir).Exec(`CREATE TRIGGER keep_subject BEFORE DELETE ON rbac_subjects
+		BEGIN SELECT RAISE(ABORT, 'kept'); END`)
+	require.NoError(t, err)
+
+	require.Error(t, node.DeleteSubject(syncCtx(), "sync-subject"))
+
+	assert.Empty(t, roleIDs(t, node), "the assignments the store removed are gone from memory")
+}
+
+func TestDeleteSubject_LeavesNothingInMemory(t *testing.T) {
+	node := startNode(t, sharedStore(t))
+	makeSubjectWithRole(t, node)
+
+	require.NoError(t, node.DeleteSubject(syncCtx(), "sync-subject"))
+
+	_, err := node.GetSubject(syncCtx(), "sync-subject")
+	assert.Error(t, err)
+	held, err := node.GetSubjectAssignments(syncCtx(), "sync-subject", "t1")
+	require.NoError(t, err)
+	assert.Empty(t, held)
+}
+
+func TestUpdateSubject_RollsMemoryBackWhenTheStoreFails(t *testing.T) {
+	storage := sharedStore(t)
+	node := startNode(t, storage)
+	require.NoError(t, node.CreateSubject(syncCtx(), &common.Subject{
+		Id: "sync-subject", DisplayName: "before", TenantId: "t1", IsActive: true}))
+	require.NoError(t, storage.GetRBACStore().Close())
+
+	require.Error(t, node.UpdateSubject(syncCtx(), &common.Subject{
+		Id: "sync-subject", DisplayName: "after", TenantId: "t1", IsActive: true}))
+
+	subject, err := node.GetSubject(syncCtx(), "sync-subject")
+	require.NoError(t, err)
+	assert.Equal(t, "before", subject.DisplayName)
+}
+
+func TestMemoryRevokeRole_RemovesEveryRowOfTheRole(t *testing.T) {
+	node := startNode(t, sharedStore(t))
+	makeSubjectWithRole(t, node)
+	require.NoError(t, node.GetStore().AssignRole(syncCtx(), &common.RoleAssignment{
+		Id: "second-row", SubjectId: "sync-subject", RoleId: "sync-role", TenantId: "t1"}))
+
+	require.NoError(t, node.GetStore().RevokeRole(syncCtx(), "sync-subject", "sync-role", "t1"))
+
+	held, err := node.GetSubjectAssignments(syncCtx(), "sync-subject", "t1")
+	require.NoError(t, err)
+	assert.Empty(t, held)
+}
+
+func TestReloadRole_DropsARoleDeletedOnAnotherNode(t *testing.T) {
+	storage := sharedStore(t)
+	writer := startNode(t, storage)
+	require.NoError(t, writer.CreateRole(syncCtx(), &common.Role{Id: "gone-role", Name: "Gone", TenantId: "t1"}))
+	reader := startNode(t, storage)
+	require.NoError(t, writer.DeleteRole(syncCtx(), "gone-role"))
+
+	require.NoError(t, reader.ReloadRole(syncCtx(), "gone-role"))
+
+	_, err := reader.GetRole(syncCtx(), "gone-role")
+	assert.Error(t, err)
+}
+
+func TestDeleteSubjectsByTenant_RemovesSubjectsOfOtherNodes(t *testing.T) {
+	storage := sharedStore(t)
+	deleter := startNode(t, storage)
+	other := startNode(t, storage)
+	require.NoError(t, other.CreateSubject(syncCtx(), &common.Subject{Id: "sync-subject", TenantId: "t1", IsActive: true}))
+
+	require.NoError(t, deleter.DeleteSubjectsByTenant(syncCtx(), "t1"))
+
+	left, err := storage.GetRBACStore().ListSubjects(syncCtx(), "t1", common.SubjectType_SUBJECT_TYPE_UNSPECIFIED)
+	require.NoError(t, err)
+	assert.Empty(t, left)
 }

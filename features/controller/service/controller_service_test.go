@@ -1497,6 +1497,157 @@ func TestFleetStatus_LostEntryOnAPeerNode(t *testing.T) {
 	assert.Equal(t, "lost", got["dev-no-record"])
 }
 
+// TestFleetStatus_StaleEntryOnAPeerNode: another node ended the archived, tampered or
+// quarantined status that the entry here still holds, so the record decides. With no
+// record the entry keeps it.
+func TestFleetStatus_StaleEntryOnAPeerNode(t *testing.T) {
+	ctx := context.Background()
+	ss := pkgtesting.SetupTestStorage(t).GetStewardStore()
+	svc := NewControllerService(logging.NewNoopLogger())
+	svc.SetStewardStore(ss)
+	for _, local := range []string{"archived", "tampered", "quarantined"} {
+		for _, status := range []business.StewardStatus{business.StewardStatusRegistered, business.StewardStatusActive, business.StewardStatusLost} {
+			t.Run(local+" entry, "+string(status)+" record", func(t *testing.T) {
+				id := "dev-" + local + "-" + string(status)
+				require.NoError(t, ss.RegisterSteward(ctx, &business.StewardRecord{
+					ID: id, TenantID: "tenant-a", Status: status, RegisteredAt: time.Now().UTC(),
+				}))
+				require.NoError(t, svc.RegisterSteward(id, "tenant-a", "addr", local))
+				rec, err := ss.GetSteward(ctx, id)
+				require.NoError(t, err)
+				info, ok := svc.GetStewardInfo(id)
+				require.True(t, ok)
+				require.Equal(t, local, info.Status, "precondition: the entry on this node is old")
+
+				assert.Equal(t, string(status), FleetStatus(info.Status, info.LastContact, rec))
+				assert.Equal(t, string(status), listedStatus(t, svc, id))
+			})
+		}
+		t.Run(local+" entry, no record", func(t *testing.T) {
+			id := "dev-" + local + "-no-record"
+			require.NoError(t, svc.RegisterSteward(id, "tenant-a", "addr", local))
+			assert.Equal(t, local, FleetStatus(local, time.Now(), nil))
+			assert.Equal(t, local, listedStatus(t, svc, id))
+		})
+	}
+}
+
+// TestEnsureSteward_ConnectReplacesStaleEntryStatus: a connect to the node whose entry is
+// still archived makes the entry and the record active, once another node ended the
+// archived status in the record. While the record holds it, a connect ends neither.
+func TestEnsureSteward_ConnectReplacesStaleEntryStatus(t *testing.T) {
+	cases := []struct{ record, want business.StewardStatus }{
+		{business.StewardStatusRegistered, business.StewardStatusActive},
+		{business.StewardStatusActive, business.StewardStatusActive},
+		{business.StewardStatusLost, business.StewardStatusActive},
+		{business.StewardStatusArchived, business.StewardStatusArchived},
+	}
+	for _, c := range cases {
+		t.Run(string(c.record)+" record", func(t *testing.T) {
+			ctx := context.Background()
+			ss := pkgtesting.SetupTestStorage(t).GetStewardStore()
+			require.NoError(t, ss.RegisterSteward(ctx, &business.StewardRecord{
+				ID: "dev-back", TenantID: "tenant-a", Status: c.record, RegisteredAt: time.Now().UTC(),
+			}))
+			svc := NewControllerService(logging.NewNoopLogger())
+			svc.SetStewardStore(ss)
+			require.NoError(t, svc.RegisterSteward("dev-back", "tenant-a", "addr", "archived"))
+
+			svc.EnsureSteward("dev-back", "", "active")
+
+			info, ok := svc.GetStewardInfo("dev-back")
+			require.True(t, ok)
+			assert.Equal(t, string(c.want), info.Status, "entry")
+			assert.Equal(t, string(c.want), listedStatus(t, svc, "dev-back"), "fleet list")
+			rec, err := ss.GetSteward(ctx, "dev-back")
+			require.NoError(t, err)
+			assert.Equal(t, c.want, rec.Status, "record")
+		})
+	}
+}
+
+// unreadableStore is a real steward store whose single records cannot be read.
+type unreadableStore struct{ business.StewardStore }
+
+func (unreadableStore) GetSteward(context.Context, string) (*business.StewardRecord, error) {
+	return nil, errors.New("store unavailable")
+}
+
+// TestEnsureSteward_KeepsEntryStatusWithoutARecord: a connect does not end a status that
+// contact does not end when no record says that it is over.
+func TestEnsureSteward_KeepsEntryStatusWithoutARecord(t *testing.T) {
+	ss := pkgtesting.SetupTestStorage(t).GetStewardStore()
+	require.NoError(t, ss.RegisterSteward(context.Background(), &business.StewardRecord{
+		ID: "dev-unread", TenantID: "tenant-a", Status: business.StewardStatusActive, RegisteredAt: time.Now().UTC(),
+	}))
+	cases := map[string]struct {
+		id    string
+		store business.StewardStore
+	}{
+		"no record":               {"dev-held", ss},
+		"record cannot be read":   {"dev-unread", unreadableStore{ss}},
+		"no steward store at all": {"dev-no-store", nil},
+	}
+	for name, c := range cases {
+		for _, held := range []string{"archived", "quarantined"} {
+			t.Run(name+", "+held, func(t *testing.T) {
+				svc := NewControllerService(logging.NewNoopLogger())
+				if c.store != nil {
+					svc.SetStewardStore(c.store)
+				}
+				require.NoError(t, svc.RegisterSteward(c.id, "tenant-a", "addr", held))
+
+				svc.EnsureSteward(c.id, "", "active")
+
+				info, ok := svc.GetStewardInfo(c.id)
+				require.True(t, ok)
+				assert.Equal(t, held, info.Status)
+			})
+		}
+	}
+}
+
+// archivingStore is a real steward store on which the steward is archived on this node,
+// record and then entry, right after the first read of its record.
+type archivingStore struct {
+	business.StewardStore
+	archive func()
+}
+
+func (a *archivingStore) GetSteward(ctx context.Context, id string) (*business.StewardRecord, error) {
+	rec, err := a.StewardStore.GetSteward(ctx, id)
+	if archive := a.archive; archive != nil {
+		a.archive = nil
+		archive()
+	}
+	return rec, err
+}
+
+// TestEnsureSteward_KeepsStatusSetAfterTheRecordRead: a steward archived on this node
+// after the connect read its record stays archived in the entry: the read is older.
+func TestEnsureSteward_KeepsStatusSetAfterTheRecordRead(t *testing.T) {
+	ctx := context.Background()
+	svc, ss := newServedSteward(t, "dev-rotated")
+	archived := false
+	svc.SetStewardStore(&archivingStore{StewardStore: ss, archive: func() {
+		moved, err := ss.TransitionStewardStatus(ctx, "dev-rotated", business.StewardStatusArchived, business.StewardStatusActive)
+		require.NoError(t, err)
+		require.True(t, moved)
+		require.NoError(t, svc.UpdateStewardStatus("dev-rotated", "archived"))
+		archived = true
+	}})
+
+	svc.EnsureSteward("dev-rotated", "", "active")
+
+	require.True(t, archived, "precondition: the record was read")
+	info, ok := svc.GetStewardInfo("dev-rotated")
+	require.True(t, ok)
+	assert.Equal(t, "archived", info.Status)
+	rec, err := ss.GetSteward(ctx, "dev-rotated")
+	require.NoError(t, err)
+	assert.Equal(t, business.StewardStatusArchived, rec.Status)
+}
+
 // recordLost moves the steward's durable record to lost, as the heartbeat
 // monitor does (server.makeHeartbeatStatusChangeCallback), and returns the record.
 func recordLost(t *testing.T, ss business.StewardStore, id string) *business.StewardRecord {

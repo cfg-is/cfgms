@@ -760,6 +760,12 @@ func (m *Manager) DeleteSubject(ctx context.Context, id string) error {
 
 	stored, err := m.removeDurableSubject(ctx, id)
 	if err != nil {
+		// A part may be gone: memory follows what the store now holds.
+		if reloadErr := m.reloadSubjectLocked(ctx, id); reloadErr != nil {
+			slog.Warn("rbac: failed to read the subject after a failed delete",
+				"subject_id", logging.SanitizeLogValue(id),
+				"error", logging.SanitizeLogValue(reloadErr.Error()))
+		}
 		return fmt.Errorf("failed to persist subject deletion: %w", err)
 	}
 	if err := m.store.DeleteSubject(ctx, id); err != nil && !stored {
@@ -781,13 +787,22 @@ func (m *Manager) ListAllSubjects(ctx context.Context, tenantID string) ([]*comm
 	return m.store.ListSubjects(ctx, tenantID, common.SubjectType_SUBJECT_TYPE_UNSPECIFIED)
 }
 
+// storedSubjects lists a tenant's subjects from the durable store, which also holds the
+// ones other nodes created; without one, from memory.
+func (m *Manager) storedSubjects(ctx context.Context, tenantID string) ([]*common.Subject, error) {
+	if m.rbacStore == nil {
+		return m.ListAllSubjects(ctx, tenantID)
+	}
+	return m.rbacStore.ListSubjects(ctxkeys.WithSystem(ctx), tenantID, common.SubjectType_SUBJECT_TYPE_UNSPECIFIED)
+}
+
 // DeleteSubjectsByTenant removes all subjects scoped to a tenant.
 // Failures on individual deletes are logged and the loop continues (best-effort).
 func (m *Manager) DeleteSubjectsByTenant(ctx context.Context, tenantID string) error {
 	if tenantID == "" {
 		return fmt.Errorf("tenantID must not be empty")
 	}
-	subjects, err := m.ListAllSubjects(ctx, tenantID)
+	subjects, err := m.storedSubjects(ctx, tenantID)
 	if err != nil {
 		return fmt.Errorf("failed to list subjects for tenant %s: %w", tenantID, err)
 	}

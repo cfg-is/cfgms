@@ -67,8 +67,9 @@ func (m *Manager) reloadSubjectLocked(ctx context.Context, subjectID string) err
 	return nil
 }
 
-// ReloadRole brings one role into memory from the durable store, for a role that was
-// created on another node. A role the durable store does not hold is left as it is.
+// ReloadRole brings one role in line with the durable store: a role created or changed
+// on another node is loaded, and one the store no longer holds is dropped (never a system
+// role, which the memory store does not delete).
 func (m *Manager) ReloadRole(ctx context.Context, roleID string) error {
 	if m.rbacStore == nil {
 		return nil
@@ -81,47 +82,51 @@ func (m *Manager) ReloadRole(ctx context.Context, roleID string) error {
 		return fmt.Errorf("failed to read role: %w", err)
 	}
 	if role != nil {
-		m.store.LoadRoles([]*common.Role{role})
+		m.store.ReplaceRole(role)
+		return nil
+	}
+	if held, err := m.store.GetRole(ctx, roleID); err == nil && !held.IsSystemRole {
+		return m.store.DeleteRole(ctx, roleID)
 	}
 	return nil
 }
 
-// durableSubject returns the stored subject, or nil when the store holds none. The
-// providers report a missing row with a plain error, so a failed read is confirmed
-// by a listing: only a listing that succeeds without the ID means "absent".
-func (m *Manager) durableSubject(ctx context.Context, id string) (*common.Subject, error) {
-	subject, err := m.rbacStore.GetSubject(ctx, id)
+// durableRecord returns the stored record, or nil when the store holds none. The
+// providers report a missing row with a plain error, so a failed read is confirmed by a
+// listing: only a listing that succeeds without the ID means "absent".
+func durableRecord[T interface {
+	comparable
+	GetId() string
+}](id string, get func() (T, error), list func() ([]T, error)) (T, error) {
+	var none T
+	record, err := get()
 	if err == nil {
-		return subject, nil
+		return record, nil
 	}
-	all, listErr := m.rbacStore.ListSubjects(ctx, "", common.SubjectType_SUBJECT_TYPE_UNSPECIFIED)
+	all, listErr := list()
 	if listErr != nil {
-		return nil, listErr
-	}
-	for _, s := range all {
-		if s.Id == id {
-			return nil, err
-		}
-	}
-	return nil, nil
-}
-
-// durableRole is durableSubject for a role.
-func (m *Manager) durableRole(ctx context.Context, id string) (*common.Role, error) {
-	role, err := m.rbacStore.GetRole(ctx, id)
-	if err == nil {
-		return role, nil
-	}
-	all, listErr := m.rbacStore.ListRoles(ctx, "")
-	if listErr != nil {
-		return nil, listErr
+		return none, listErr
 	}
 	for _, r := range all {
-		if r.Id == id {
-			return nil, err
+		if r.GetId() == id {
+			return none, err
 		}
 	}
-	return nil, nil
+	return none, nil
+}
+
+func (m *Manager) durableSubject(ctx context.Context, id string) (*common.Subject, error) {
+	return durableRecord(id,
+		func() (*common.Subject, error) { return m.rbacStore.GetSubject(ctx, id) },
+		func() ([]*common.Subject, error) {
+			return m.rbacStore.ListSubjects(ctx, "", common.SubjectType_SUBJECT_TYPE_UNSPECIFIED)
+		})
+}
+
+func (m *Manager) durableRole(ctx context.Context, id string) (*common.Role, error) {
+	return durableRecord(id,
+		func() (*common.Role, error) { return m.rbacStore.GetRole(ctx, id) },
+		func() ([]*common.Role, error) { return m.rbacStore.ListRoles(ctx, "") })
 }
 
 // removeDurableSubject deletes the stored role assignments of a subject and then the

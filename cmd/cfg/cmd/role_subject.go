@@ -53,7 +53,8 @@ X-Justification. cfg refuses a missing or unusable justification before anything
 Assigning a role takes a presence tap: cfg shows where to approve it, as it does for
 'cfg account create'.
 
-The controller refuses a system role and a role outside the tenants you can reach. A role
+A role is assigned to accounts of its own tenant. The controller refuses a system role, a
+role outside the tenants you can reach and a role of another tenant than the account's. A role
 grants an account no permission; those come from the account's permission list.
 
 Examples:
@@ -244,11 +245,13 @@ func roleSubjectError(resp *http.Response, action, roleID string) error {
 	case "JUSTIFICATION_REQUIRED":
 		return fmt.Errorf("%s: the controller requires a justification of 10 to 1000 characters (--justification)", action)
 	case "SUBJECT_NOT_FOUND":
-		return fmt.Errorf("%s: the controller holds no RBAC subject for this account in a tenant you can reach", action)
+		return fmt.Errorf("%s: no such account subject in a tenant you can reach", action)
 	case "ROLE_NOT_FOUND":
 		return fmt.Errorf("%s: role %q not found in a tenant you can reach", action, role)
 	case "SYSTEM_ROLE_IMMUTABLE":
 		return fmt.Errorf("%s: role %q is a system role, which cannot be assigned to an account this way", action, role)
+	case "ROLE_TENANT_MISMATCH":
+		return fmt.Errorf("%s: role %q belongs to another tenant than the account", action, role)
 	case "ESCALATION_BLOCKED":
 		return fmt.Errorf("%s: the privilege escalation prevention of the controller refused role %q", action, role)
 	case "REVOKE_SET_UP_NOT_PERMITTED":

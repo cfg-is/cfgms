@@ -9,6 +9,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -24,6 +25,7 @@ import (
 	"github.com/cfgis/cfgms/features/tenant"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/session"
+	"github.com/cfgis/cfgms/pkg/storage/interfaces"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
@@ -180,6 +182,12 @@ func secondNode(t *testing.T, first *Server) *Server {
 	node.secretStore = first.secretStore
 	node.tenantManager = first.tenantManager
 	return node
+}
+
+func TestAccountSubject_ANewAccountsSubjectIsMarked(t *testing.T) {
+	server := accountSubjectServer(t)
+	made := createAccountViaAPI(t, server, asRootCaller(), AccountRequest{Username: "as-marked", TenantID: asMSPA})
+	assert.True(t, rbac.IsAccountSubject(storedSubject(t, server, made.ID)), "marked before any start step or route read")
 }
 
 func TestAccountSubject_CreateAssignListRevoke(t *testing.T) {
@@ -599,4 +607,197 @@ func TestAccountSubject_ARoleGivesTheAccountNoPermission(t *testing.T) {
 		require.NoError(t, err)
 		assert.False(t, resp.Granted, id)
 	}
+}
+
+func TestAccountSubject_ARoleOfAnotherTenantIsRefused(t *testing.T) {
+	server := accountSubjectServer(t)
+	_, err := server.tenantManager.CreateTenant(context.Background(),
+		&tenant.TenantRequest{ID: "as-client", Name: "as-client", ParentID: asMSPA})
+	require.NoError(t, err)
+	createRoleForTenant(t, server, asMSPA, "as-role-parent", "Parent")
+	acct := createAccountViaAPI(t, server, asRootCaller(), AccountRequest{Username: "as-child", TenantID: "as-client"})
+
+	rec := assignVia(t, server, asTenantCaller(asMSPA), acct.ID, "as-role-parent")
+
+	require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+	assert.Equal(t, "ROLE_TENANT_MISMATCH", errorCode(t, rec))
+	assert.Empty(t, storedAssignments(t, server, acct.ID))
+	assert.Empty(t, accountAuditEvents(t, server, "as-client", "account.role_assigned"))
+}
+
+func TestAccountSubject_RootScopeAccountRevokesItsSetUp(t *testing.T) {
+	server := accountSubjectServer(t)
+	createRoleForTenant(t, server, testRootTenantID, "as-role-root", "Role Root")
+	acct := createAccountViaAPI(t, server, asRootCaller(), AccountRequest{Username: "as-rootsetup", RootScope: true})
+	require.Equal(t, http.StatusCreated, assignVia(t, server, asRootCaller(), acct.ID, "as-role-root").Code)
+
+	rec := routeCall(t, server, asRootCaller(), http.MethodDelete,
+		"/api/v1/rbac/subjects/"+acct.ID+"/roles/as-role-root?revoke_set_up=true", nil, "")
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+}
+
+// trippedNode is a node whose RBAC store lives in a database the test can fail by hand.
+func trippedNode(t *testing.T, first *Server) (*Server, *sql.DB) {
+	t.Helper()
+	dir := t.TempDir()
+	storage, err := interfaces.CreateOSSStorageManager(dir+"/flatfile", dir+"/cfgms.db")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = storage.Close() })
+	db, err := sql.Open("sqlite", dir+"/cfgms.db")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	mgr := rbac.NewManagerWithStorage(storage.GetAuditStore(), storage.GetRBACStore())
+	require.NoError(t, mgr.Initialize(context.Background()))
+	first.rbacManager = mgr
+	first.rbacService = service.NewRBACService(mgr)
+	return first, db
+}
+
+func TestAccountSubject_AHalfDoneMoveIsAudited(t *testing.T) {
+	server, db := trippedNode(t, accountSubjectServer(t))
+	createRoleForTenant(t, server, asMSPB, "as-role-b", "B")
+	acct := createAccountViaAPI(t, server, asRootCaller(), AccountRequest{Username: "as-half", TenantID: asMSPA})
+	misplaceSubject(t, server, acct.ID, asMSPB, "as-role-b")
+	_, err := db.Exec(`CREATE TRIGGER keep_subject BEFORE DELETE ON rbac_subjects
+		BEGIN SELECT RAISE(ABORT, 'kept'); END`)
+	require.NoError(t, err)
+
+	rec := routeCall(t, server, asRootCaller(), http.MethodGet, "/api/v1/rbac/subjects/"+acct.ID+"/roles", nil, "")
+
+	require.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
+	assert.Empty(t, storedAssignments(t, server, acct.ID))
+	assert.Len(t, accountAuditEvents(t, server, asMSPB, "account.roles_removed"), 1)
+}
+
+func TestAccountSubject_ARequestNeverRemovesADeletedAccountsSubject(t *testing.T) {
+	server := accountSubjectServer(t)
+	acct := createAccountViaAPI(t, server, asRootCaller(), AccountRequest{Username: "as-ghost", TenantID: asMSPA})
+	rec := routeCall(t, server, asRootCaller(), http.MethodDelete, "/api/v1/accounts/as-ghost", nil, "")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.NoError(t, server.rbacManager.CreateSubject(ctxkeys.WithSystem(context.Background()), &common.Subject{
+		Id: acct.ID, Type: common.SubjectType_SUBJECT_TYPE_USER, TenantId: asMSPA, IsActive: true}))
+
+	rec = routeCall(t, server, asTenantCaller(asMSPB), http.MethodGet, "/api/v1/rbac/subjects/"+acct.ID+"/roles", nil, "")
+
+	assert.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+	assert.NotNil(t, storedSubject(t, server, acct.ID))
+}
+
+// secondUsernameLookup runs hook at the second lookup of username's record: the first is
+// the subject route's own read, the second the first read of settleAccountSubject, after
+// which the subject is written.
+func secondUsernameLookup(race *raceSecretStore, username string, hook func()) {
+	race.arm(username, func() { race.arm(username, hook) })
+}
+
+func TestAccountSubject_AResetRacingAReadIsFollowed(t *testing.T) {
+	server, race := casRaceServer(t)
+	createCASAccount(t, server, "as-retry", nil)
+	id := casStoredAccount(t, server, "as-retry").ID
+	fired := false
+	secondUsernameLookup(race, "as-retry", func() {
+		fired = true
+		rec := postAccount(t, server, testAdminPrincipal(), AccountRequest{Username: "as-retry", TenantID: "tenant-b"})
+		require.Less(t, rec.Code, 300, rec.Body.String())
+	})
+
+	rec := routeCall(t, server, asRootCaller(), http.MethodGet, "/api/v1/rbac/subjects/"+id+"/roles", nil, "")
+
+	require.True(t, fired)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.Equal(t, "tenant-b", storedSubject(t, server, id).TenantId)
+}
+
+func TestAccountSubject_ADeleteRacingAReadLeavesNoSubject(t *testing.T) {
+	server, race := casRaceServer(t)
+	createCASAccount(t, server, "as-vanish", nil)
+	id := casStoredAccount(t, server, "as-vanish").ID
+	fired := false
+	secondUsernameLookup(race, "as-vanish", func() {
+		fired = true
+		rec := routeCall(t, server, asRootCaller(), http.MethodDelete, "/api/v1/accounts/as-vanish", nil, "")
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	})
+
+	rec := routeCall(t, server, asRootCaller(), http.MethodGet, "/api/v1/rbac/subjects/"+id+"/roles", nil, "")
+
+	require.True(t, fired)
+	assert.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+	assert.Nil(t, storedSubject(t, server, id))
+}
+
+func TestAccountSubject_AResetGoesOnWhenTheSubjectCannotBeStored(t *testing.T) {
+	server := accountSubjectServer(t)
+	createAccountViaAPI(t, server, asRootCaller(), AccountRequest{Username: "as-taken", TenantID: asMSPA})
+	require.NoError(t, server.rbacManager.GetRBACStore().Close())
+
+	rec := postAccount(t, server, testAdminPrincipal(),
+		AccountRequest{Username: "as-taken", TenantID: asMSPA, ResetCredentials: true})
+
+	require.Less(t, rec.Code, 300, rec.Body.String())
+	assert.Contains(t, rec.Body.String(), "enrollment_magic_link")
+	require.NoError(t, server.auditManager.Flush(context.Background()))
+	entries, err := server.auditManager.QueryEntries(context.Background(), &business.AuditFilter{TenantID: asMSPA})
+	require.NoError(t, err)
+	marked := 0
+	for _, e := range entries {
+		if e.Details["rbac_subject_store_failed"] == true {
+			marked++
+		}
+	}
+	assert.Equal(t, 1, marked)
+
+	// A tenant move still fails closed.
+	rec = postAccount(t, server, testAdminPrincipal(),
+		AccountRequest{Username: "as-taken", TenantID: asMSPB, ResetCredentials: true})
+	assert.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
+}
+
+func TestAccountSubject_AnUnmarkedSubjectIsMarked(t *testing.T) {
+	server := accountSubjectServer(t)
+	storedAccountWithoutSubject(t, server, "as-nomark", asMSPA, false, false)
+	require.NoError(t, server.rbacManager.CreateSubject(ctxkeys.WithSystem(context.Background()), &common.Subject{
+		Id: "as-nomark", Type: common.SubjectType_SUBJECT_TYPE_USER, DisplayName: "as-nomark",
+		TenantId: asMSPA, IsActive: true}))
+
+	rolesVia(t, server, asRootCaller(), "as-nomark")
+
+	assert.True(t, rbac.IsAccountSubject(storedSubject(t, server, "as-nomark")))
+}
+
+func TestAccountSubject_ASubjectInAnotherTenantThanItsAccountIsRefused(t *testing.T) {
+	server := accountSubjectServer(t)
+	_, err := server.subjectDecidingTenant(context.Background(),
+		&common.Subject{Id: "s", TenantId: asMSPB}, &account{ID: "s", TenantID: asMSPA})
+	assert.ErrorIs(t, err, errAccountSubjectNotSettled)
+}
+
+func TestAccountSubject_UnreadableRoleStoreRefusesARoleWrite(t *testing.T) {
+	server := accountSubjectServer(t)
+	createRoleForTenant(t, server, asMSPA, "as-role-a", "A")
+	require.NoError(t, server.rbacManager.GetRBACStore().Close())
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodDelete, "/api/v1/rbac/roles/as-role-a", nil)
+	req = req.WithContext(withCallerTenant(context.WithValue(req.Context(), principalContextKey, asRootCaller()), ""))
+	_, ok := server.loadRoleForWrite(rec, req, "as-role-a", "", "deleted")
+
+	assert.False(t, ok)
+	assert.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
+	assert.Equal(t, "STORE_ERROR", errorCode(t, rec))
+}
+
+func TestAccountSubject_ApprovalFailsWhenTheSubjectCannotBeStored(t *testing.T) {
+	server := accountSubjectServer(t)
+	lodged := lodgeTestCredentialRequest(t, server, asMSPA)
+	require.NoError(t, server.rbacManager.GetRBACStore().Close())
+
+	rec := approveCredentialRequest(t, server, implicitAdminPrincipal("as-approver"), lodged.RequestID,
+		ApproveCredentialRequestBody{Fingerprint: lodged.PublicKeyFingerprint, NewAccountUsername: "as-unstored"})
+
+	assert.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
+	missing, err := server.loadAccountFromStore(context.Background(), "as-unstored", "")
+	require.NoError(t, err)
+	assert.Nil(t, missing)
 }

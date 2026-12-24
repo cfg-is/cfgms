@@ -1359,7 +1359,12 @@ which needs `rbac:list-subject-roles`) and refuses, with nothing assigned, when 
 already holds the role; then it calls `POST /api/v1/rbac/subjects/{account-id}/roles`, which
 needs `rbac:assign-role` and takes a presence tap (cfg shows where to approve it). The controller
 refuses a system role and a role outside the tenants you can reach, and cfg says which in one
-sentence. A role grants an account no permission; those come from the account's permission
+sentence. A role is assigned to accounts of its own tenant (`ROLE_TENANT_MISMATCH` otherwise;
+a root-scope account belongs to the root tenant). Two limits can refuse an assignment with
+`ESCALATION_BLOCKED`, counted per controller node: more than four assignments to one account
+within 2 minutes (and more than two high-privilege roles within 5 minutes), and, after an
+account was moved to another tenant, assignments in both tenants within 10 minutes. The exact
+rules are in the [REST API reference](../api/rest-api.md#accounts-and-rbac-roles). A role grants an account no permission; those come from the account's permission
 list.
 
 `revoke` first reads the account's roles (`rbac:list-subject-roles`) and refuses, with nothing revoked, when the role is not assigned to the account; then it

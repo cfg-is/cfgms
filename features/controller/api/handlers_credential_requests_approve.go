@@ -280,7 +280,7 @@ func (s *Server) newApprovalAccount(w http.ResponseWriter, r *http.Request, prin
 	}
 	// Version 0 is create-if-absent (Issue #5205): a username another writer created
 	// since the existence check above is never overwritten.
-	newVersion, swapped, persistErr := s.persistAccountWithSubject(r.Context(), newAcct, nil, principal.ID)
+	newVersion, swapped, _, persistErr := s.persistAccountWithSubject(r.Context(), newAcct, nil, principal.ID)
 	if persistErr != nil {
 		s.logger.Error("Failed to persist headless-host account", "error", logging.SanitizeLogValue(persistErr.Error()))
 		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to create account", "STORE_ERROR")

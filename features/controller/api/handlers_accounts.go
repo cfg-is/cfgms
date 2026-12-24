@@ -1381,7 +1381,7 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 	if existing != nil && !moved {
 		acct.Version = existing.Version
 	}
-	newVersion, swapped, persistErr := s.persistAccountWithSubject(r.Context(), acct, existing, actingPrincipalID)
+	newVersion, swapped, subjectFailed, persistErr := s.persistAccountWithSubject(r.Context(), acct, existing, actingPrincipalID)
 	if persistErr != nil {
 		s.logger.Error("Failed to persist account to secret store", "error", logging.SanitizeLogValue(persistErr.Error()),
 			"username", logging.SanitizeLogValue(acct.Username))
@@ -1414,7 +1414,8 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 	// or audited.
 	approvedNow := approvedKeyOf(acct, enrollReq)
 	s.emitAccountAudit(r.Context(), action, acct.TenantID, actingPrincipalID, acct.Username,
-		addEnrollmentKeyAudit(accountMintAuditDetails(rawToken, flagCleared), acct, existing, enrollReq))
+		noteSubjectStoreFailure(subjectFailed,
+			addEnrollmentKeyAudit(accountMintAuditDetails(rawToken, flagCleared), acct, existing, enrollReq)))
 	s.logger.Info("Web admin account provisioned",
 		"action", action,
 		"username", logging.SanitizeLogValue(acct.Username),

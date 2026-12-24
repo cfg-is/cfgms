@@ -94,6 +94,10 @@ func (s *Server) subjectDecidingTenant(ctx context.Context, subject *common.Subj
 }
 
 func (s *Server) writeSubjectStoreError(w http.ResponseWriter, subjectID string, err error) {
+	if errors.Is(err, errAccountSubjectGone) {
+		s.writeErrorResponse(w, http.StatusNotFound, "Subject not found", "SUBJECT_NOT_FOUND")
+		return
+	}
 	s.logger.Error("Failed to read the subject from the store",
 		"subject_id", logging.SanitizeLogValue(subjectID),
 		"error", logging.SanitizeLogValue(err.Error()))
@@ -205,7 +209,8 @@ func (s *Server) handleAssignSubjectRole(w http.ResponseWriter, r *http.Request)
 	// TenantId is "", and system roles bypass the store's tenant filter when effective
 	// permissions are resolved) and escalate beyond that subtree. Same guard as role
 	// CRUD: 403 for system roles, 404 for roles outside the caller's subtree.
-	if _, inScope := s.loadRoleForWrite(w, r, req.RoleID, callerTenant, "assigned"); !inScope {
+	role, inScope := s.loadRoleForWrite(w, r, req.RoleID, callerTenant, "assigned")
+	if !inScope || !s.roleFitsAccount(w, r, role, acct) {
 		return
 	}
 
@@ -240,6 +245,17 @@ func (s *Server) handleAssignSubjectRole(w http.ResponseWriter, r *http.Request)
 		"tenant_id":  subjectTenant,
 		"assigned":   true,
 	})
+}
+
+// roleFitsAccount refuses, before any write, a role of another tenant than the
+// account's: an account holds roles of its own tenant only, and a role of another one
+// would be stored and never listed. It applies to accounts only.
+func (s *Server) roleFitsAccount(w http.ResponseWriter, r *http.Request, role *common.Role, acct *account) bool {
+	if acct == nil || role.TenantId == s.accountPrincipalTenant(r.Context(), acct) {
+		return true
+	}
+	s.writeErrorResponse(w, http.StatusConflict, "The role belongs to another tenant than the account", "ROLE_TENANT_MISMATCH")
+	return false
 }
 
 // writeAssignRoleError answers a role assignment the RBAC service refused or failed.
@@ -375,7 +391,7 @@ func (s *Server) subjectSetUpRevokeTarget(w http.ResponseWriter, r *http.Request
 		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to look up account", "STORE_ERROR")
 		return nil, false
 	}
-	if acct == nil || acct.TenantID != subject.TenantId {
+	if acct == nil || s.accountPrincipalTenant(r.Context(), acct) != subject.TenantId {
 		return refuse()
 	}
 	scope, _ := r.Context().Value(ctxkeys.TenantScopeKey).(ctxkeys.TenantScope)

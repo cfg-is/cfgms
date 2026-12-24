@@ -451,6 +451,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Cancelling a run frees the device for its next command (Issue #7439). The device's next queued
+  command is now sent within one dispatcher poll interval (30 seconds by default) after the cancel, on
+  a single controller and on a cluster, whichever node served the cancel. The same holds after the
+  controller closes an expired job. Before, the next command waited until the lock of the cancelled
+  execution ended: two times the execution timeout for a script.
+
 - A steward's configuration fetch that gets no answer no longer waits without end (Issue #7384). It
   fails when its stream does not open within 10 seconds or an open stream delivers nothing for 15
   seconds. A fetch at connect, after a re-admission or after a change of the trusted signing

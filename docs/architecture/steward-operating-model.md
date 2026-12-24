@@ -929,7 +929,8 @@ Each call is sent as a `relay_request` event; the controller answers with a sign
 term-stamped `relay_response` command, and the relay writes it to the script. A call
 the controller does not answer within 30 seconds returns 504. The controller serves
 the call only while the run's grant lasts, only in the run's tenant and only for the
-permissions the grant holds; see [Script API relay](controller-operating-model.md#script-api-relay).
+permissions the grant holds, and serves none for a locked steward; see
+[Script API relay](controller-operating-model.md#script-api-relay).
 
 **Only the run's process tree is served.** The executor reports the script's root
 process to the relay the moment it has started (`script.Executor.SetOnStart`, called
@@ -1236,10 +1237,11 @@ steward's mTLS certificate carries no CFGMS admin marker and cannot authenticate
 `certificate:list` at all. The steward route instead authorizes the caller from its own
 peer certificate: the controller resolves the certificate's CommonName to a registered
 steward via the fleet registry, and refuses any certificate — admin-marked or not — that
-does not resolve to one. This holds on any controller node of a cluster: the node looks
-in its own live registry first and, when the steward is not there (it registered or is
-connected through a peer node), in the shared durable steward store, with the same
-terminal-status bar.
+does not resolve to one, or to one in a terminal status. This holds on any controller node
+of a cluster: a steward in the node's own live registry is judged by its
+[fleet status](controller-operating-model.md#fleet-status), and one that is not there (it
+registered or is connected through a peer node) by its record in the shared durable
+steward store.
 
 The response is filtered per requesting steward, unlike the fleet-wide manifest:
 `revoked_serials` is served in full (a narrower list could only reduce coverage, and
@@ -1911,8 +1913,7 @@ waited on until its start plus 7 s, a little past the 5 s grace period. A person
 library run for a locked steward whose settled connection does not declare the
 feature (the floor profile included) ends `failed` with result code
 `locked_run_unsupported`, and any relay grant an earlier send of it left live is
-ended. The retry of an idempotent run ends `failed` without that code, because an
-earlier attempt ran. When the capabilities cannot be read (this node holds no
+ended. When the capabilities cannot be read (this node holds no
 connection for the steward, or the connection is still pending after the wait)
 nothing is sent, the job is not ended and the queue entry stays dispatched. The
 queue's maintenance sweep, every 5 minutes, re-queues a dispatched entry that has
@@ -1923,15 +1924,16 @@ The controller sends a person-signed run only for a person's run now whose execu
 request carried a verified `run_signature` naming the steward
 ([Run Now of a Library Script](controller-operating-model.md#run-now-of-a-library-script));
 it forwards the proof intact with exactly the signed parameter values. Any other
-library run for a locked steward that declares the feature (a schedule, event or grant
-run, or a run now without a signature for that steward) ends `failed` with result code
+library run for a locked steward (a schedule, event or grant run, a trigger's run now
+or an API key run) is refused by the lockdown gate, and a job it tracks ends `failed`
+with result code `refused`. A person's run whose queue entry carries no readable
+signature naming that steward (or a passkey signature with no roster manifest) ends
 `locked_run_unsigned`, a signed run whose signature expired before the controller
 could send it ends `expired`, with the text that the person's signature for this run
 expired and the run must be started again, and a signed run of a script with a
 DNA-bound parameter ends `locked_run_dna_parameter`; in each case nothing is sent. A
 person's run is never retried: the person signed one attempt. The retry of an
-idempotent run no person signed is not sent to a locked steward (it ends `failed`,
-with the text that an earlier attempt ran).
+idempotent run no person signed is refused for a locked steward like its first attempt.
 
 Each command passes these steps in order; the first failure refuses it:
 
@@ -1946,7 +1948,7 @@ Each command passes these steps in order; the first failure refuses it:
    usage);
 6. steward ID, timestamp window, replay and size rules, then an allowlist of
    parameters and an operator envelope (X.509 or WebAuthn proof; for a library
-   run, the X.509 proof under `run_signature_*`) are required;
+   run, the X.509 proof is under `run_signature_*`) are required;
 7. an inline script's or a library run's envelope validity does not exceed the
    five-minute action ceiling;
 8. a **fresh revocation manifest** verified against that root exists, then the
