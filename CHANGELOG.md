@@ -421,6 +421,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A steward's configuration fetch that gets no answer no longer waits without end (Issue #7384). It
+  fails when its stream does not open within 10 seconds or an open stream delivers nothing for 15
+  seconds. A fetch at connect, after a re-admission or after a change of the trusted signing
+  certificates is then repeated, three attempts in all. A data connection that was not
+  established is dialed again for that.
+
 - Stewards reconnect at once after a controller stop (Issue #7364). A controller that stops now closes
   the connection of every connected steward. Before, a steward noticed the stop only when its idle
   timeout ended, 30 to 40 seconds later in measured runs, and a `sync_config` or `sync_dna` that

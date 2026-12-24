@@ -206,6 +206,10 @@ func (s *testTransportServer) SyncConfig(req *transportpb.ConfigSyncRequest, str
 	if err != nil {
 		return status.Error(codes.Unauthenticated, "mTLS certificate required")
 	}
+	if s.endpoint.takeUnanswered() {
+		<-stream.Context().Done()
+		return stream.Context().Err()
+	}
 	signer := s.endpoint.recordFetch(serial)
 	return controllerTransport.NewConfigHandler(s.endpoint.configSvc, logging.NewNoopLogger(), signer).
 		WithControllerService(s.endpoint.controllerSvc).HandleGRPC(stream.Context(), req, stream)
@@ -232,6 +236,7 @@ type testEndpoint struct {
 	mu        sync.Mutex
 	signer    signature.Signer // nil until a configuration is assigned
 	fetches   []string         // client certificate serial of each admitted SyncConfig
+	leaveOpen int              // how many of the next SyncConfig calls get no answer and no record
 	refused   []string         // serial of each stream refused as revoked
 	events    []*cpTypes.Event
 	responses []*cpTypes.Response
@@ -308,6 +313,30 @@ func (e *testEndpoint) recordFetch(serial string) signature.Signer {
 	defer e.mu.Unlock()
 	e.fetches = append(e.fetches, serial)
 	return e.signer
+}
+
+// leaveNextUnanswered makes the next SyncConfig call never answer.
+func (e *testEndpoint) leaveNextUnanswered() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.leaveOpen = 1
+}
+
+// takeUnanswered reports whether this SyncConfig call must not be answered.
+func (e *testEndpoint) takeUnanswered() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.leaveOpen == 0 {
+		return false
+	}
+	e.leaveOpen--
+	return true
+}
+
+func (e *testEndpoint) unansweredLeft() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.leaveOpen
 }
 
 func (e *testEndpoint) fetchSerials() []string {
