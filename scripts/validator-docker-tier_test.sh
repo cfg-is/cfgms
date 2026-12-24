@@ -4,8 +4,10 @@
 #
 # Tests for scripts/validator-docker-tier.sh.
 #
-# The orchestrator cases put a fake `make` first on PATH; it logs its
-# arguments and exits with a code chosen per target (FAKE_MAKE_FAIL). The
+# The orchestrator cases run a copy of the script in a fixture checkout, with a
+# fake `make` first on PATH; it logs its arguments and exits with a code chosen
+# per target (FAKE_MAKE_FAIL). FAKE_SUITE_HOOK is shell code it runs in a suite
+# target: the interrupt and lock cases use it to act while a suite runs. The
 # builder cases source the script and call its functions. Nothing here needs
 # Docker or podman.
 #
@@ -99,9 +101,14 @@ name="$(basename "$0")"
 args="${*//$'\n'/ }"
 line="$name${args:+ $args}"
 echo "$line @@ DOCKER_HOST=${DOCKER_HOST:-} CFGMS_TEST_INTEGRATION=${CFGMS_TEST_INTEGRATION:-} COMPOSE_BAKE=${COMPOSE_BAKE:-} CFGMS_SCHEMA_COMPAT_BASE_SHA=${CFGMS_SCHEMA_COMPAT_BASE_SHA:-} CFGMS_FIXTURE_ENV=${CFGMS_FIXTURE_ENV:-} DOCKER_BUILDKIT=${DOCKER_BUILDKIT-unset} COMPOSE_PROJECT_NAME=${COMPOSE_PROJECT_NAME:-}" >>"$FAKE_LOG"
+if [[ "$name" == docker && -n "${FAKE_HANG:-}" && -e "$FAKE_HANG" ]]; then
+    exec sleep 60
+fi
 if [[ -n "${FAKE_FAIL:-}" && "$line" == *"$FAKE_FAIL"* ]]; then
     exit 3
 fi
+# FAKE_LATE_RULES names a file: the rules count only once it exists.
+[[ -z "${FAKE_LATE_RULES:-}" || -e "$FAKE_LATE_RULES" ]] || FAKE_RULES=""
 while IFS= read -r rule; do
     [[ -n "$rule" ]] || continue
     if [[ "$line" == *"${rule%%|||*}"* ]]; then
@@ -123,11 +130,14 @@ fi
 # make generate-test-certificates: record whether the stale dirs are still there.
 if [[ "$name" == make && "$line" == *generate-test-certificates* ]]; then
     echo "data=$([[ -e test/integration/data ]] && echo present || echo gone) certs=$([[ -e test/integration/transport/certs ]] && echo present || echo gone)" >>"$FAKE_LOG.gen"
+    # Write what the real target writes (controller.cfg stays when its init fails).
+    mkdir -p test/integration/data test/integration/logs test/integration/transport/certs/ca test/integration/mqtt_quic/certs
+    touch test/integration/transport/certs/ca/ca.key test/integration/mqtt_quic/certs/expired-key.pem controller.cfg
 fi
 exit 0
 FAKE
 chmod +x "$TMP_ROOT/fake-tool"
-for t in docker podman psql jq ip id; do ln -s "$TMP_ROOT/fake-tool" "$BIN/$t"; done
+for t in docker podman psql jq ip id go stat; do ln -s "$TMP_ROOT/fake-tool" "$BIN/$t"; done
 cat >"$BIN/make" <<'FAKE'
 #!/usr/bin/env bash
 # Fake make: log the target, fail with exit 3 when it is listed in FAKE_MAKE_FAIL.
@@ -136,6 +146,11 @@ echo "$*" >>"$FAKE_MAKE_LOG"
 echo "${DOCKER_HOST:-}" >>"$FAKE_DH_LOG"
 echo "BK=${DOCKER_BUILDKIT-unset} BAKE=${COMPOSE_BAKE-unset} PROJECT=${COMPOSE_PROJECT_NAME-unset}" >>"$FAKE_ENV_LOG"
 echo "make $target" >>"$FAKE_LOG"
+if [[ "$target" == test-validator-docker-* ]]; then
+    eval "${FAKE_SUITE_HOOK:-}"
+else
+    eval "${FAKE_CLEANUP_HOOK:-}"
+fi
 for t in ${FAKE_MAKE_FAIL:-}; do
     [[ "$t" == "$target" ]] && exit 3
 done
@@ -146,15 +161,29 @@ chmod +x "$BIN/make"
 OUT=""
 RC=0
 
-# run_tier <args>... runs the real script (or $TIER_SCRIPT) as a child process
-# with the fake make and the fake docker family in front of PATH.
+# new_checkout <dir> makes a fixture checkout: a copy of the script and the real
+# compose file. The script takes a lock on its checkout and removes credential
+# files there, so it never runs in the real repository.
+new_checkout() {
+    mkdir -p "$1/scripts"
+    cp "$SCRIPT" "$1/scripts/validator-docker-tier.sh"
+    cp "$REPO_ROOT/docker-compose.test.yml" "$1/docker-compose.test.yml"
+}
+OFX="$TMP_ROOT/ofx"
+new_checkout "$OFX"
+
+# run_tier <args>... runs the script in the fixture checkout (or $TIER_SCRIPT) as
+# a child process with the fake make and the fake docker family in front of PATH.
+# TIER_LAUNCH is a command prefix for it. A shell cannot trap a signal that was
+# ignored when it started, and the caller of this test may ignore some.
+DEFAULT_SIGNALS=(env "--default-signal=HUP,INT,PIPE,TERM")
 run_tier() {
     : >"$MAKE_LOG"
     : >"$DH_LOG"
     : >"$ENV_LOG"
     : >"$ORCH_CALLS"
     OUT="$(PATH="$BIN:$PATH" FAKE_MAKE_LOG="$MAKE_LOG" FAKE_DH_LOG="$DH_LOG" FAKE_ENV_LOG="$ENV_LOG" FAKE_LOG="$ORCH_CALLS" \
-        bash "${TIER_SCRIPT:-$SCRIPT}" "$@" 2>&1)"
+        ${TIER_LAUNCH:-} "${DEFAULT_SIGNALS[@]}" bash "${TIER_SCRIPT:-$OFX/scripts/validator-docker-tier.sh}" "$@" 2>&1)"
     RC=$?
 }
 
@@ -291,8 +320,7 @@ DOCKER_BUILDKIT=1 COMPOSE_PROJECT_NAME=tierproj run_tier
 echo "orchestrator: compose project"
 
 PDIR="$TMP_ROOT/My.Repo_X"
-mkdir -p "$PDIR/scripts"
-cp "$SCRIPT" "$PDIR/scripts/validator-docker-tier.sh"
+new_checkout "$PDIR"
 TIER_SCRIPT="$PDIR/scripts/validator-docker-tier.sh" run_tier
 [[ $RC -eq 0 && "$(sort -u "$ENV_LOG")" == "BK=unset BAKE=unset PROJECT=myrepo_x" ]]
 expect "project: directory My.Repo_X is normalised to myrepo_x and exported to make" $?
@@ -302,8 +330,7 @@ expect "project: COMPOSE_PROJECT_NAME wins over the directory and is normalised"
 TIER_SCRIPT="$PDIR/scripts/validator-docker-tier.sh" run_tier
 grep -q 'network ls -q --filter label=com.docker.compose.project=myrepo_x$' <(sed 's/ @@ .*//' "$ORCH_CALLS"); expect "project: the sweep looks at the networks of the normalised name" $?
 EDIR="$TMP_ROOT/..."
-mkdir -p "$EDIR/scripts"
-cp "$SCRIPT" "$EDIR/scripts/validator-docker-tier.sh"
+new_checkout "$EDIR"
 TIER_SCRIPT="$EDIR/scripts/validator-docker-tier.sh" run_tier
 [[ $RC -eq 2 && ! -s "$MAKE_LOG" && "$OUT" == *COMPOSE_PROJECT_NAME* ]]; expect "project: empty after normalisation exits 2, nothing ran" $?
 TIER_SCRIPT="$EDIR/scripts/validator-docker-tier.sh" COMPOSE_PROJECT_NAME="..." run_tier
@@ -314,9 +341,9 @@ TIER_SCRIPT="$EDIR/scripts/validator-docker-tier.sh" run_tier suite fleet
 echo "orchestrator: own-checkout sweep"
 
 # Containers are ours by their working_dir label, not by project name.
-ROOT_P="$(cd "$REPO_ROOT" && pwd -P)"
+ROOT_P="$(cd "$OFX" && pwd -P)"
 PS_KEY='ps -a --format {{.ID}}'
-OURS_ONLY="$PS_KEY|||cid1|name-one|tierproj|$ROOT_P\\ncid2|name-two|cfgms-test|$REPO_ROOT"
+OURS_ONLY="$PS_KEY|||cid1|name-one|tierproj|$ROOT_P\\ncid2|name-two|cfgms-test|$OFX"
 NETS=$'network ls -q --filter label=com.docker.compose.project=cfgms-test|||ctnet\nnetwork ls -q --filter label=com.docker.compose.project=tierproj|||projnet\nvolume ls -q --filter label=com.docker.compose.project=cfgms-test|||ctvol\nvolume ls -q --filter label=com.docker.compose.project=tierproj|||projvol'
 removed_calls() { sed 's/ @@ .*//' "$ORCH_CALLS" | grep -E '^docker (rm|network rm|volume rm) '; }
 
@@ -335,7 +362,7 @@ cleanup_one="$(grep -n '^make test-integration-cleanup' "$ORCH_CALLS" | head -n 
 expect "sweep: every network and volume listing filters on a project label" $?
 
 # A container of the same project name but another working dir is never touched.
-FOREIGN_SAME="$PS_KEY|||cid1|name-one|tierproj|$REPO_ROOT\\ncid9|alien|tierproj|/other/checkout\\ncid8|alien2||/other/none"
+FOREIGN_SAME="$PS_KEY|||cid1|name-one|tierproj|$OFX\\ncid9|alien|tierproj|/other/checkout\\ncid8|alien2||/other/none"
 FAKE_RULES="$FOREIGN_SAME"$'\n'"$NETS" COMPOSE_PROJECT_NAME=tierproj run_tier
 [[ $RC -eq 0 ]] && ! removed_calls | grep -qE 'cid9|cid8|alien'; expect "sweep: a same-named project from another working dir: its containers are never passed to rm" $?
 ! removed_calls | grep -qE 'projnet|projvol' && ! grep -qE 'network ls .*project=tierproj|volume ls .*project=tierproj' "$ORCH_CALLS"
@@ -345,11 +372,11 @@ expect "sweep: a warning names the shared project and the other working dir" $?
 removed_calls | grep -qxF 'docker network rm ctnet'; expect "sweep: networks of cfgms-test are removed when no foreign cfgms-test container remains" $?
 
 # Containers of the fixed Go-helper project cfgms-test with our working dir are removed.
-CT_OURS="$PS_KEY|||cid3|ct-one|cfgms-test|$REPO_ROOT\\ncid4|ct-two|cfgms-test|$ROOT_P"
+CT_OURS="$PS_KEY|||cid3|ct-one|cfgms-test|$OFX\\ncid4|ct-two|cfgms-test|$ROOT_P"
 FAKE_RULES="$CT_OURS"$'\n'"$NETS" COMPOSE_PROJECT_NAME=tierproj run_tier
 removed_calls | grep -qxF 'docker rm -f -v cid3 cid4'; expect "sweep: cfgms-test containers with our working dir (logical or physical) are removed" $?
 # ... but their networks and volumes stay while a foreign cfgms-test container is left.
-CT_MIXED="$PS_KEY|||cid3|ct-one|cfgms-test|$REPO_ROOT\\ncid7|ct-alien|cfgms-test|/other/checkout"
+CT_MIXED="$PS_KEY|||cid3|ct-one|cfgms-test|$OFX\\ncid7|ct-alien|cfgms-test|/other/checkout"
 FAKE_RULES="$CT_MIXED"$'\n'"$NETS" COMPOSE_PROJECT_NAME=tierproj run_tier
 removed_calls | grep -qxF 'docker rm -f -v cid3' && ! removed_calls | grep -qE 'cid7|ctnet|ctvol'; expect "sweep: cfgms-test networks and volumes stay while another working dir's cfgms-test container exists; that container is not removed" $?
 grep -qF "warning: leaving the networks and volumes of compose project 'cfgms-test': containers of other working dirs still use it: /other/checkout" <<<"$OUT"
@@ -365,6 +392,190 @@ FAKE_FAIL="network ls" COMPOSE_PROJECT_NAME=tierproj run_tier
 [[ $RC -eq 1 && "$(summary_lines | grep -c '^FAIL .* (cleanup failed)$')" == 4 ]]; expect "sweep: failing listing fails the cleanup" $?
 FAKE_RULES="$OURS_ONLY" CFGMS_DOCKER_TIER_SUITES="fleet" FAKE_MAKE_FAIL="test-validator-docker-fleet" COMPOSE_PROJECT_NAME=tierproj run_tier
 has_line "FAIL fleet (exit 3)" "$OUT"; expect "sweep: a removal that worked does not turn a suite failure into a cleanup failure" $?
+
+# The test runner is no compose container: it has only the working dir label.
+FAKE_RULES="$PS_KEY|||rid|runner-x||$OFX\\nrid9|runner-y||/other/checkout" CFGMS_DOCKER_TIER_SUITES=fleet run_tier
+[[ $RC -eq 0 && "$(removed_calls)" == $'docker rm -f -v rid\ndocker rm -f -v rid' ]]
+expect "sweep: a container with only our working dir label is removed, one of another checkout is not" $?
+FAKE_RULES="$PS_KEY|||cid9|alien|tierproj|"$'\n'"$NETS" COMPOSE_PROJECT_NAME=tierproj CFGMS_DOCKER_TIER_SUITES=fleet run_tier
+! removed_calls | grep -qE 'cid9|projnet|projvol'; expect "sweep: a container of our project without a working dir label counts as another checkout's" $?
+
+CREDS=(.env.test .cfgms-test-secrets.key docker-compose.test.override.yml)
+# make_creds <dir>: the files generate-test-credentials.sh writes, as text to compare.
+make_creds() { local f; for f in "${CREDS[@]}"; do echo "first run $f" >"$1/$f"; done; }
+# creds_kept <dir>: all of them exist and are unchanged. creds_gone <dir>: none exists.
+creds_kept() { local f; for f in "${CREDS[@]}"; do [[ "$(cat "$1/$f" 2>/dev/null)" == "first run $f" ]] || return 1; done; }
+creds_gone() { local f; for f in "${CREDS[@]}"; do [[ ! -e "$1/$f" ]] || return 1; done; }
+CLEANUPS=$'test-transport-cleanup\ntest-integration-cleanup'
+orch_calls() { sed 's/ @@ .*//' "$ORCH_CALLS"; }
+
+make_creds "$OFX"
+FAKE_RULES="$FOREIGN_SAME" COMPOSE_PROJECT_NAME=tierproj CFGMS_DOCKER_TIER_SUITES=fleet run_tier
+[[ "$(make_targets)" == test-validator-docker-fleet && "$(summary_lines)" == "PASS fleet" ]]
+expect "shared project: the suite ran and no cleanup target was called" $?
+grep -qF "not calling test-integration-cleanup: containers of other working dirs use compose project 'tierproj': /other/checkout" <<<"$OUT"
+expect "shared project: a warning names the project and the other working dir" $?
+[[ "$(removed_calls)" == $'docker rm -f -v cid1\ndocker network rm ctnet\ndocker rm -f -v cid1\ndocker network rm ctnet' || "$(removed_calls)" == $'docker rm -f -v cid1\ndocker rm -f -v cid1' ]]
+expect "shared project: only the container of this checkout is removed" $?
+creds_gone "$OFX"; expect "shared project: the credential files are gone" $?
+
+# The other checkout starts its containers while the first cleanup target runs.
+FAKE_CLEANUP_HOOK="touch '$TMP_ROOT/late'" FAKE_LATE_RULES="$TMP_ROOT/late" FAKE_RULES="$FOREIGN_SAME" COMPOSE_PROJECT_NAME=tierproj CFGMS_DOCKER_TIER_SUITES=fleet run_tier
+[[ "$(make_targets)" == $'test-validator-docker-fleet\ntest-transport-cleanup' ]]; expect "shared project: checked again before the second cleanup target" $?
+rm -f "$TMP_ROOT/late"
+
+echo "orchestrator: refused preflight"
+
+PS_NAMES='ps -a --format {{.Names}}'
+PG_FOREIGN="$PS_NAMES|||cfgms-postgres-test|cfgms|/other/checkout"
+make_creds "$OFX"
+FAKE_RULES="$PG_FOREIGN" CFGMS_DOCKER_TIER_SUITES=postgres run_tier
+[[ $RC -eq 1 && ! -s "$MAKE_LOG" ]] && ! removed_calls; expect "refused: exit 1, no make call (suite or cleanup target), no rm call" $?
+[[ "$(summary_lines)" == "FAIL postgres (refused by the preflight; not started)" ]]; expect "refused: one FAIL line for the suite" $?
+[[ "$OUT" == *"cfgms-postgres-test (compose project 'cfgms', working dir '/other/checkout')"* ]]; expect "refused: the output names the container" $?
+creds_kept "$OFX"; expect "refused: the credential files are untouched" $?
+[[ "$(orch_calls | grep -c '^docker ps -a --format {{.ID}}')" == 1 ]]; expect "refused: no sweep for the suite, only the one before the first suite" $?
+FAKE_RULES="$PG_FOREIGN" CFGMS_DOCKER_TIER_SUITES="postgres fleet" run_tier
+[[ $RC -eq 1 && "$(make_targets)" == "test-validator-docker-fleet"$'\n'"$CLEANUPS" ]] && has_line "PASS fleet" "$OUT"
+expect "refused: the next suite runs and is cleaned up" $?
+make_creds "$OFX"
+FAKE_RULES="$PG_FOREIGN" run_tier suite postgres
+[[ $RC -eq 1 && ! -s "$MAKE_LOG" ]] && ! removed_calls && creds_kept "$OFX"; expect "refused, suite form: exit 1, nothing called or removed" $?
+
+echo "orchestrator: interrupt"
+
+# suite_hook <signal> <target>: the running suite notes its process and a child,
+# signals the script (its parent) and then waits for the child. When nobody stops
+# it, it ends after a minute and says so. The child does not hold the output open.
+suite_hook() {
+    rm -f "$TMP_ROOT/suite.pids" "$TMP_ROOT/suite.finished"
+    echo "sleep 60 >/dev/null 2>&1 & echo \"\$\$ \$!\" >'$TMP_ROOT/suite.pids'; grep SigIgn /proc/\$\$/status >'$TMP_ROOT/suite.sigign'; kill -s $1 -- $2; wait; touch '$TMP_ROOT/suite.finished'"
+}
+# suite_gone: both noted processes were ended (a zombie has ended too); the suite
+# did not run to its end.
+suite_gone() {
+    [[ ! -e "$TMP_ROOT/suite.finished" ]] || return 1
+    local p n=0 pids=()
+    read -r -a pids <"$TMP_ROOT/suite.pids"
+    for p in "${pids[@]}"; do
+        n=$((n + 1))
+        ! kill -0 "$p" 2>/dev/null || grep -q '^State:[[:space:]]*Z' "/proc/$p/status" 2>/dev/null || return 1
+    done
+    [[ $n -eq 2 ]]
+}
+RUNNER_RULE="$PS_KEY|||rid|runner-x||$OFX"
+# after_suite prints the calls that follow the suite target, without the listings.
+after_suite() { orch_calls | sed '1,/^make test-validator-docker-/d' | grep -E '^make |^docker [a-z ]*rm '; }
+# interrupt <signal> [target]: run the suite fleet, interrupted by the hook.
+interrupt() {
+    make_creds "$OFX"
+    FAKE_SUITE_HOOK="$(suite_hook "$1" "${2:-\$PPID}")" FAKE_RULES="$RUNNER_RULE" CFGMS_DOCKER_TIER_SUITES="fleet compat" run_tier
+}
+for pair in TERM:143 INT:130 HUP:129; do
+    sig="${pair%%:*}"
+    interrupt "$sig"
+    [[ $RC -eq "${pair#*:}" ]]; expect "SIG$sig to the script alone: exit ${pair#*:}; got $RC" $?
+    [[ "$OUT" == *"SIG$sig: stopping suite fleet and cleaning up after it"* ]]; expect "SIG$sig: a message says so" $?
+    suite_gone; expect "SIG$sig: the suite and its child process have ended" $?
+    calls_after="$(after_suite)"
+    [[ "$(head -n 1 <<<"$calls_after")" == "docker rm -f -v rid" && "$(tail -n 3 <<<"$calls_after")" == $'make test-transport-cleanup\nmake test-integration-cleanup\ndocker rm -f -v rid' ]]
+    expect "SIG$sig: the runner is removed first, then both cleanup targets and the sweep run; got: $calls_after" $?
+    creds_gone "$OFX"; expect "SIG$sig: the credential files are gone" $?
+    [[ "$(suite_targets)" == test-validator-docker-fleet ]] && ! summary_lines >/dev/null; expect "SIG$sig: the next suite does not start and there is no summary" $?
+done
+ign="$(awk '{ print $2 }' "$TMP_ROOT/suite.sigign")"
+[[ -n "$ign" && $((0x$ign & 2)) -eq 0 ]]; expect "the suite does not run with SIGINT ignored; ignored signals: $ign" $?
+# The docker CLI of a runner that does not react to SIGTERM ends only when the
+# runner is removed, so that has to come before the wait for the suite.
+rm -f "$TMP_ROOT/runner.removed" "$TMP_ROOT/runner.up"
+FAKE_SUITE_HOOK="trap '' TERM; touch '$TMP_ROOT/runner.up'; kill \$PPID; until grep -q '^docker rm -f -v rid' '$ORCH_CALLS'; do sleep 0.1; done; touch '$TMP_ROOT/runner.removed'" \
+    FAKE_LATE_RULES="$TMP_ROOT/runner.up" FAKE_RULES="$RUNNER_RULE" CFGMS_DOCKER_TIER_SUITES=fleet run_tier
+[[ $RC -eq 143 && -e "$TMP_ROOT/runner.removed" ]]; expect "the runner is removed while the suite still waits for it" $?
+# Ctrl-C reaches the whole process group; SIGTERM follows during the cleanup.
+TIER_LAUNCH="setsid -w" FAKE_CLEANUP_HOOK="kill -s TERM -- -\$(cat '$TMP_ROOT/script.pid')" \
+    interrupt INT "-\$(echo \$PPID | tee '$TMP_ROOT/script.pid')"
+[[ $RC -eq 130 ]] && suite_gone && creds_gone "$OFX" && [[ "$(make_targets | tail -n 2)" == "$CLEANUPS" ]]
+expect "SIGINT to the process group, then SIGTERM during the cleanup: exit 130, all cleaned up" $?
+# A suite that ignores SIGTERM is killed; the copy has a short grace time.
+sed 's/^STOP_GRACE_SECONDS=30$/STOP_GRACE_SECONDS=1/' "$SCRIPT" >"$OFX/scripts/validator-docker-tier.sh"
+! cmp -s "$SCRIPT" "$OFX/scripts/validator-docker-tier.sh"; expect "the grace time can be shortened in the copy" $?
+make_creds "$OFX"
+FAKE_SUITE_HOOK="trap '' TERM; $(suite_hook TERM '$PPID')" CFGMS_DOCKER_TIER_SUITES=fleet run_tier
+[[ $RC -eq 143 ]] && suite_gone && creds_gone "$OFX"; expect "a suite that ignores SIGTERM is killed after the grace time" $?
+cp "$SCRIPT" "$OFX/scripts/validator-docker-tier.sh"
+FAKE_MAKE_FAIL=test-transport-cleanup interrupt TERM
+[[ $RC -eq 143 && "$OUT" == *"the cleanup after suite fleet failed"* && "$(make_targets | tail -n 2)" == "$CLEANUPS" ]] && creds_gone "$OFX"
+expect "interrupt: a failing cleanup target is reported, the other steps still run, the exit code stays 143" $?
+# A suite that is killed cannot remove its temporary files and worktrees: they are
+# in the directory of the run, which goes away. RUN_NOTE holds its TMPDIR.
+RUN_NOTE="$TMP_ROOT/run.note"
+git -C "$OFX" init -q . && git -C "$OFX" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -q --allow-empty -m init
+TMP_HOOK="echo \"\$TMPDIR\" >'$RUN_NOTE'; echo key >\"\$(mktemp)\"; git worktree add -q --detach \"\$TMPDIR/wt\" HEAD;"
+for how in TERM none; do
+    hook="$TMP_HOOK"
+    [[ "$how" == none ]] || hook="$TMP_HOOK $(suite_hook "$how" '$PPID')"
+    FAKE_SUITE_HOOK="$hook" CFGMS_DOCKER_TIER_SUITES=fleet run_tier
+    note="$(cat "$RUN_NOTE")"
+    [[ "$note" == */cfgms-tier.*/tmp && ! -e "${note%/tmp}" && "$(git -C "$OFX" worktree list | wc -l)" == 1 ]]
+    expect "temporary files and worktrees of the suite are gone (signal: $how); its TMPDIR was $note" $?
+done
+rm -rf "$OFX/.git"
+# An engine that does not answer: the calls end at the time limit (1 s in the copy).
+sed 's/^ENGINE_CALL_SECONDS=.*/ENGINE_CALL_SECONDS=1/' "$SCRIPT" >"$OFX/scripts/validator-docker-tier.sh"
+make_creds "$OFX"
+FAKE_SUITE_HOOK="touch '$TMP_ROOT/engine.hangs'; $(suite_hook TERM '$PPID')" FAKE_HANG="$TMP_ROOT/engine.hangs" CFGMS_DOCKER_TIER_SUITES=fleet run_tier
+[[ $RC -eq 143 && "$OUT" == *"cannot list the containers"* ]] && suite_gone && creds_gone "$OFX"; expect "interrupt with an engine that hangs: the script still ends, the files are gone" $?
+rm -f "$TMP_ROOT/engine.hangs"
+# The same for a cleanup target that does not end.
+sed 's/^CLEANUP_TARGET_SECONDS=.*/CLEANUP_TARGET_SECONDS=1/' "$SCRIPT" >"$OFX/scripts/validator-docker-tier.sh"
+rm -f "$TMP_ROOT/cleanup.finished"
+FAKE_CLEANUP_HOOK="sleep 30 >/dev/null 2>&1; touch '$TMP_ROOT/cleanup.finished'" CFGMS_DOCKER_TIER_SUITES=fleet run_tier
+[[ $RC -eq 1 && "$(summary_lines)" == "FAIL fleet (cleanup failed)" && "$(make_targets | tail -n 2)" == "$CLEANUPS" && ! -e "$TMP_ROOT/cleanup.finished" ]]
+expect "a cleanup target that hangs is ended at its time limit and fails the cleanup" $?
+cp "$SCRIPT" "$OFX/scripts/validator-docker-tier.sh"
+# The reader of the output ends while the suite runs (for example `| tee`, Ctrl-C).
+make_creds "$OFX"
+: >"$MAKE_LOG"
+PATH="$BIN:$PATH" FAKE_MAKE_LOG="$MAKE_LOG" FAKE_DH_LOG="$DH_LOG" FAKE_ENV_LOG="$ENV_LOG" FAKE_LOG="$ORCH_CALLS" CFGMS_DOCKER_TIER_SUITES=fleet \
+    FAKE_SUITE_HOOK="for i in \$(seq 100); do [[ -e '$TMP_ROOT/reader.gone' ]] && break; sleep 0.1; done" \
+    "${DEFAULT_SIGNALS[@]}" bash "$OFX/scripts/validator-docker-tier.sh" 2>/dev/null | { read -r _; read -r _; exec 0<&-; touch "$TMP_ROOT/reader.gone"; }
+RC="${PIPESTATUS[0]}"
+[[ $RC -eq 141 && "$(make_targets | tail -n 2)" == "$CLEANUPS" ]] && creds_gone "$OFX"; expect "closed output pipe: exit 141 and all cleaned up; got $RC" $?
+
+echo "orchestrator: one run per checkout"
+
+# second_run <VAR=value>... [suite <name>]: from inside a running suite, start the
+# script again in the same checkout; its logs, output and exit code go to second.*.
+SECOND="$TMP_ROOT/second"
+second_run() {
+    echo "env -u FAKE_SUITE_HOOK -u CFGMS_DOCKER_TIER_RUN FAKE_MAKE_LOG='$SECOND.make' FAKE_LOG='$SECOND.calls' $1 bash '$OFX/scripts/validator-docker-tier.sh' ${2:-} >'$SECOND.out' 2>&1; echo \$? >'$SECOND.rc'"
+}
+for second in "docker:A=b:" "podman:CFGMS_TEST_CONTAINER_ENGINE=podman XDG_RUNTIME_DIR=$XDG_OK:" "suite form:A=b:suite postgres" "other project:COMPOSE_PROJECT_NAME=other:"; do
+    label="${second%%:*}" rest="${second#*:}"
+    rm -f "$SECOND".*
+    : >"$SECOND.calls"
+    : >"$SECOND.make"
+    make_creds "$OFX"
+    FAKE_SUITE_HOOK="$(second_run "${rest%%:*}" "${rest#*:}"); cat .env.test .cfgms-test-secrets.key >'$SECOND.creds'" FAKE_RULES="$OURS_ONLY" CFGMS_DOCKER_TIER_SUITES=fleet run_tier
+    [[ "$(cat "$SECOND.rc")" == 1 && "$(cat "$SECOND.out")" == *"another run is active in this checkout"* ]]
+    expect "second run ($label): exit 1 and a message; got: $(cat "$SECOND.out")" $?
+    [[ ! -s "$SECOND.make" ]] && ! grep -qE ' rm ' "$SECOND.calls"; expect "second run ($label): no make and no rm call" $?
+    [[ "$(cat "$SECOND.creds")" == $'first run .env.test\nfirst run .cfgms-test-secrets.key' ]]; expect "second run ($label): the files of the first run are unchanged" $?
+    [[ $RC -eq 0 ]] && has_line "PASS fleet" "$OUT"; expect "second run ($label): the first run goes on and passes" $?
+done
+# The first run is gone (SIGKILL) while its suite still runs: no lock is left.
+FAKE_SUITE_HOOK="exec >/dev/null 2>&1; $(suite_hook KILL '$PPID')" CFGMS_DOCKER_TIER_SUITES=fleet run_tier
+[[ $RC -eq 137 ]] && ! suite_gone; expect "SIGKILL: the script is gone, its suite still runs" $?
+CFGMS_DOCKER_TIER_SUITES=fleet run_tier
+[[ $RC -eq 0 && "$(summary_lines)" == "PASS fleet" ]]; expect "a lock of a process that is gone does not stop the next run" $?
+# shellcheck disable=SC2046
+kill $(cat "$TMP_ROOT/suite.pids") 2>/dev/null
+[[ "$(cd "$OFX" && find . -type f | sort)" == $'./docker-compose.test.yml\n./scripts/validator-docker-tier.sh' ]]
+expect "no lock file or other file is left in the checkout" $?
+HOLD="$(mktemp -d "$TMP_ROOT/noflock.XXXX")"
+for t in bash env dirname tr id timeout; do ln -s "$(type -P "$t")" "$HOLD/$t"; done
+OUT="$(PATH="$HOLD" bash "$OFX/scripts/validator-docker-tier.sh" 2>&1)"; RC=$?
+[[ $RC -eq 1 && "$OUT" == *"missing host tools: flock, setsid"* ]]; expect "without flock and setsid: exit 1, both named" $?
 
 echo "builders"
 
@@ -382,6 +593,7 @@ PSOCK=/run/user/4242/podman/podman.sock
 OUT="$(in_script "runner_run_command podman /repo/x 999 $PSOCK && echo \"\${RUNNER_CMD[*]}\"")"
 [[ "$OUT" == "podman run "* ]]; expect "podman: starts with podman run" $?
 [[ "$OUT" == *" --userns=keep-id:uid=1001,gid=1001 "* ]]; expect "podman: keep-id userns" $?
+[[ "$OUT" == *" --label com.docker.compose.project.working_dir=/repo/x "* ]]; expect "podman: the working dir label" $?
 [[ "$OUT" == *" -v $PSOCK:/var/run/docker.sock "* ]]; expect "podman: socket mount" $?
 [[ "$OUT" == *" -e CFGMS_TEST_CONTAINER_ENGINE=podman "* ]]; expect "podman: engine env for the runner" $?
 [[ "$OUT" == *" --security-opt label=disable "* ]]; expect "podman: SELinux label separation off for the socket and repo mounts" $?
@@ -414,7 +626,7 @@ OUT="$(XDG_RUNTIME_DIR="" in_script 'podman_socket_path; echo "rc=$?"')"
 [[ "$OUT" == *"rc=2" ]]; expect "podman_socket_path: empty XDG_RUNTIME_DIR and no DOCKER_HOST exits 2" $?
 
 OUT="$(RUNNER_HOST_UID=1001 RUNNER_HOST_GID=1001 in_script 'runner_run_command docker /repo/x 999 && echo "${RUNNER_CMD[*]}"')"
-want="docker run --rm --network cfgms-test --group-add 999 -v /repo/x:/repo/x -v /var/run/docker.sock:/var/run/docker.sock -w /repo/x -e CFGMS_TEST_INTEGRATION=1 -e GITHUB_ACTIONS=true cfgms-test-runner"
+want="docker run --rm --label com.docker.compose.project.working_dir=/repo/x --network cfgms-test --group-add 999 -v /repo/x:/repo/x -v /var/run/docker.sock:/var/run/docker.sock -w /repo/x -e CFGMS_TEST_INTEGRATION=1 -e GITHUB_ACTIONS=true cfgms-test-runner"
 [[ "$OUT" == "$want" ]]; expect "docker: command equals the expected line" $?
 # The same line, read from the Controller Integration job: the words from
 # `docker run` to the runner image, with the job's $DOCKER_GID and $(pwd)
@@ -426,7 +638,10 @@ ci_line="$(awk '
 ' "$REPO_ROOT/.github/workflows/production-gates.yml" | tr -d '\\"' | tr -s ' ' | sed 's/^ //; s/ $//')"
 ci_line="${ci_line//\$DOCKER_GID/999}"
 ci_line="${ci_line//\$(pwd)//repo/x}"
-[[ -n "$ci_line" && "$OUT" == "$ci_line" ]]; expect "docker: command equals the production-gates.yml line; got CI line: $ci_line" $?
+# CI has a fresh host per job, so its line has no label for the sweep.
+[[ -n "$ci_line" ]]; expect "the docker run line is found in production-gates.yml" $?
+ci_line="${ci_line/#docker run --rm /docker run --rm --label com.docker.compose.project.working_dir=/repo/x }"
+[[ "$OUT" == "$ci_line" ]]; expect "docker: command equals the production-gates.yml line plus the label; got CI line: $ci_line" $?
 OUT="$(RUNNER_HOST_UID=1000 RUNNER_HOST_GID=1000 in_script 'runner_run_command docker /repo/x 999 && echo "${RUNNER_CMD[*]}"')"
 want="${ci_line% cfgms-test-runner} --user 1000:1000 -e HOME=/tmp cfgms-test-runner"
 [[ "$OUT" == "$want" ]]; expect "docker: uid 1000 adds --user 1000:1000 -e HOME=/tmp before the image; got: $OUT" $?
@@ -660,7 +875,14 @@ for t in check-schema-compat.sh check-schema-compat_test.sh; do ln -s "$TMP_ROOT
 FXSHA="$(git -C "$FXR" rev-parse HEAD)"
 [[ -n "$FXSHA" ]]; expect "fixture repo has a commit" $?
 
-# run_fx <suite> [VAR=value]... runs the real script copy in suite mode.
+FX_LABEL="--label com.docker.compose.project.working_dir=$FXR"
+FX_RUN="$TMP_ROOT/fx-run"
+FXR_ROOT="$(cd "$FXR" && pwd -P)"
+mkdir -p "$FX_RUN"
+echo "$$ $FXR_ROOT" >"$FX_RUN/owner"
+
+# run_fx <suite> [VAR=value]... runs the real script copy in suite mode, as the
+# child call of a run (CFGMS_DOCKER_TIER_RUN is set): only the suite body.
 run_fx() {
     local suite="$1"
     shift
@@ -668,7 +890,7 @@ run_fx() {
     : >"$CALLS.gen"
     mkdir -p "$FXR/test/integration/data" "$FXR/test/integration/transport/certs/ca"
     touch "$FXR/test/integration/data/stale" "$FXR/test/integration/transport/certs/ca/.cfgms-initialized"
-    OUT="$(env PATH="$FBIN:$PATH" FAKE_LOG="$CALLS" RUNNER_HOST_UID=1001 RUNNER_HOST_GID=1001 "$@" \
+    OUT="$(env PATH="$FBIN:$PATH" FAKE_LOG="$CALLS" CFGMS_DOCKER_TIER_RUN="$FX_RUN" RUNNER_HOST_UID=1001 RUNNER_HOST_GID=1001 "$@" \
         bash "$FXR/scripts/validator-docker-tier.sh" suite "$suite" 2>&1)"
     RC=$?
 }
@@ -699,7 +921,7 @@ run_fx controller_integration
 want="$(expected_prepull docker)"$'\n'"$INFRA"$'\n'"docker build -t cfgms-test-runner -f Dockerfile.test-runner ."$'\n'"stat -c %g /var/run/docker.sock"
 [[ "$(calls | sed '$d')" == "$want" ]]; expect "ci docker: pull of every base image, then setup, build, gid lookup, then run" $?
 [[ -n "$BASES" && "$(calls | grep -c '^docker pull ')" == "$(wc -l <<<"$BASES")" ]]; expect "ci docker: every Dockerfile base image pulled" $?
-want="docker run --rm --network cfgms-test --group-add 998 -v $FXR:$FXR -v /var/run/docker.sock:/var/run/docker.sock -w $FXR -e CFGMS_TEST_INTEGRATION=1 -e GITHUB_ACTIONS=true cfgms-test-runner sh -c $RUNNER_SCRIPT_FLAT"
+want="docker run --rm $FX_LABEL --network cfgms-test --group-add 998 -v $FXR:$FXR -v /var/run/docker.sock:/var/run/docker.sock -w $FXR -e CFGMS_TEST_INTEGRATION=1 -e GITHUB_ACTIONS=true cfgms-test-runner sh -c $RUNNER_SCRIPT_FLAT"
 [[ "$(calls | tail -n 1)" == "$want" ]]; expect "ci docker: run line is the CI line with the docker gid, ending in sh -c <script>" $?
 [[ "$(grep -vc 'DOCKER_HOST= CFGMS' "$CALLS")" == 0 ]]; expect "ci docker: DOCKER_HOST empty in every call" $?
 
@@ -732,7 +954,7 @@ run_fx controller_integration "${CIP[@]}" XDG_RUNTIME_DIR="$XDG_OK"
 expect "ci podman: every make call has DOCKER_HOST=unix://<socket>" $?
 [[ "$(calls | grep -c '^podman build -t cfgms-test-runner -f Dockerfile.test-runner \.$')" == 1 ]]; expect "ci podman: podman build" $?
 run="$(calls | grep '^podman run')"
-[[ "$run" == "podman run --rm --userns=keep-id:uid=1001,gid=1001 "* && "$run" == *" -v $SOCK_OK:/var/run/docker.sock "* \
+[[ "$run" == "podman run --rm $FX_LABEL --userns=keep-id:uid=1001,gid=1001 "* && "$run" == *" -v $SOCK_OK:/var/run/docker.sock "* \
     && "$run" == *" -e CFGMS_TEST_CONTAINER_ENGINE=podman "* && "$run" != *"--group-add"* && "$run" == *" cfgms-test-runner sh -c "* ]]
 expect "ci podman: run line has keep-id, socket mount and engine env, no group-add" $?
 ! grep -qE '^(docker|stat) ' <<<"$(calls)"; expect "ci podman: no docker and no stat call" $?
@@ -801,7 +1023,7 @@ run_fx controller_integration
 [[ "$(envs 'make ' | sort -u | grep -c 'DOCKER_BUILDKIT=unset ')" == 1 && "$(envs 'make ' | sort -u | wc -l)" == 1 ]]
 expect "ci docker: the script sets no DOCKER_BUILDKIT" $?
 run_fx controller_integration RUNNER_HOST_UID=1000 RUNNER_HOST_GID=1000
-want="docker run --rm --network cfgms-test --group-add 998 -v $FXR:$FXR -v /var/run/docker.sock:/var/run/docker.sock -w $FXR -e CFGMS_TEST_INTEGRATION=1 -e GITHUB_ACTIONS=true --user 1000:1000 -e HOME=/tmp cfgms-test-runner sh -c $RUNNER_SCRIPT_FLAT"
+want="docker run --rm $FX_LABEL --network cfgms-test --group-add 998 -v $FXR:$FXR -v /var/run/docker.sock:/var/run/docker.sock -w $FXR -e CFGMS_TEST_INTEGRATION=1 -e GITHUB_ACTIONS=true --user 1000:1000 -e HOME=/tmp cfgms-test-runner sh -c $RUNNER_SCRIPT_FLAT"
 [[ $RC -eq 0 && "$(calls | tail -n 1)" == "$want" ]]; expect "ci docker: uid 1000 run line carries --user 1000:1000 -e HOME=/tmp before the image" $?
 run_fx controller_integration RUNNER_HOST_UID= RUNNER_HOST_GID= FAKE_RULES=$'id -u|||1234\nid -g|||5678'
 [[ $RC -eq 0 && "$(calls | tail -n 1)" == *" --user 1234:5678 -e HOME=/tmp cfgms-test-runner sh -c "* ]]; expect "ci docker: default host ids come from id -u / id -g" $?
@@ -813,13 +1035,13 @@ HA_SETUP="make --no-print-directory test-integration-setup"
 HA_HOSTS="--add-host controller-east:172.20.0.11 --add-host timescaledb-test:172.20.1.21"
 run_fx ha
 want="$(expected_prepull docker)"$'\n'"$HA_SETUP"$'\n'"docker build -t cfgms-test-runner -f Dockerfile.test-runner ."$'\n'"stat -c %g /var/run/docker.sock"
-want="$want"$'\n'"docker run --rm --network cfgms-test --group-add 998 -v $FXR:$FXR -v /var/run/docker.sock:/var/run/docker.sock -w $FXR -e CFGMS_TEST_INTEGRATION=1 -e GITHUB_ACTIONS=true $HA_HOSTS cfgms-test-runner sh -c $HA_SCRIPT_FLAT"
+want="$want"$'\n'"docker run --rm $FX_LABEL --network cfgms-test --group-add 998 -v $FXR:$FXR -v /var/run/docker.sock:/var/run/docker.sock -w $FXR -e CFGMS_TEST_INTEGRATION=1 -e GITHUB_ACTIONS=true $HA_HOSTS cfgms-test-runner sh -c $HA_SCRIPT_FLAT"
 [[ $RC -eq 0 && "$(calls)" == "$want" ]]; expect "ha docker: pull, integration setup only, runner build, gid lookup, run of the ha script" $?
 [[ -e "$FXR/test/integration/data/stale" && ! -s "$CALLS.gen" ]]; expect "ha docker: no certificate generation and no removal of test data" $?
 [[ "$(envs 'docker run')" == *"CFGMS_FIXTURE_ENV=from-env-test "* ]]; expect "ha docker: the run sees .env.test" $?
 run_fx ha "${CIP[@]}" XDG_RUNTIME_DIR="$XDG_OK"
 run="$(calls | tail -n 1)"
-[[ $RC -eq 0 && "$run" == "podman run --rm --userns=keep-id:uid=1001,gid=1001 --security-opt label=disable --network cfgms-test -v $FXR:$FXR -v $SOCK_OK:/var/run/docker.sock -w $FXR -e CFGMS_TEST_INTEGRATION=1 -e GITHUB_ACTIONS=true -e CFGMS_TEST_CONTAINER_ENGINE=podman -e DOCKER_BUILDKIT=0 -e COMPOSE_BAKE=false $HA_HOSTS cfgms-test-runner sh -c $HA_SCRIPT_FLAT" ]]
+[[ $RC -eq 0 && "$run" == "podman run --rm $FX_LABEL --userns=keep-id:uid=1001,gid=1001 --security-opt label=disable --network cfgms-test -v $FXR:$FXR -v $SOCK_OK:/var/run/docker.sock -w $FXR -e CFGMS_TEST_INTEGRATION=1 -e GITHUB_ACTIONS=true -e CFGMS_TEST_CONTAINER_ENGINE=podman -e DOCKER_BUILDKIT=0 -e COMPOSE_BAKE=false $HA_HOSTS cfgms-test-runner sh -c $HA_SCRIPT_FLAT" ]]
 expect "ha podman: the podman run line, ending in the ha script" $?
 [[ "$(calls | grep -c '^podman build -t cfgms-test-runner ')" == 1 ]] && ! grep -qE '^(docker|stat) ' <<<"$(calls)"
 expect "ha podman: podman build, no docker and no stat call" $?
@@ -837,13 +1059,51 @@ cp "$TMP_ROOT/compose.hosts" "$FXR/docker-compose.test.yml"
 OUT="$(cd "$REPO_ROOT" && bash -c "source '$SCRIPT'; ha_host_args && printf '%s\n' \"\${RUNNER_HOST_ARGS[@]}\"")"
 [[ "$(grep -c '^--add-host$' <<<"$OUT")" == 6 && "$(grep -cE '^[a-z0-9-]+:172\.20\.[0-9]+\.[0-9]+$' <<<"$OUT")" == 6 ]]; expect "ha: six host entries read from the real compose file" $?
 
+echo "suite form called directly"
+
+# run_direct <suite> [VAR=value]...: the suite form as a person calls it.
+run_direct() { rm -rf "$FXR/test/integration/logs" "$FXR/test/integration/mqtt_quic" "$FXR/controller.cfg"; direct_as_is "$@"; }
+direct_as_is() { make_creds "$FXR"; echo 'CFGMS_FIXTURE_ENV=from-env-test' >"$FXR/.env.test"; run_fx "$1" CFGMS_DOCKER_TIER_RUN= "${@:2}"; }
+FX_CLEANUPS=$'make --no-print-directory test-transport-cleanup\nmake --no-print-directory test-integration-cleanup'
+run_direct controller_integration
+[[ $RC -eq 0 && "$(calls | grep '^make ')" == "$INFRA"$'\n'"$FX_CLEANUPS" && "$(calls | grep -c '^docker run ')" == 1 ]]
+expect "direct: the suite body runs once, then both cleanup targets" $?
+creds_gone "$FXR"; expect "direct: the credential files are gone" $?
+[[ -s "$CALLS.gen" && "$(cd "$FXR" && echo test/integration/* test/integration/transport/*)" == "test/integration/transport test/integration/transport/*" && ! -e "$FXR/controller.cfg" ]]
+expect "direct: the generated certificates, test data, logs and controller.cfg are gone" $?
+mkdir -p "$FXR/test/integration/logs" "$FXR/test/integration/mqtt_quic/certs"
+echo mine >"$FXR/test/integration/logs/mine"
+echo mine >"$FXR/test/integration/mqtt_quic/certs/mine"
+direct_as_is controller_integration
+[[ $RC -eq 0 && -e "$FXR/test/integration/logs/mine" && -e "$FXR/test/integration/mqtt_quic/certs/mine" && ! -e "$FXR/test/integration/data" && ! -e "$FXR/controller.cfg" ]]
+expect "direct: directories that were there before the suite stay" $?
+run_direct controller_integration FAKE_FAIL="docker pull"
+[[ $RC -eq 1 && -e "$FXR/test/integration/data/stale" && -e "$FXR/test/integration/transport/certs/ca/.cfgms-initialized" ]]
+expect "direct: a suite that fails before it generates certificates leaves the ones of an earlier run" $?
+run_direct postgres FAKE_FAIL="pkg/testing/storage"
+[[ $RC -eq 3 && "$(calls | grep '^make ' | tail -n 2)" == "$FX_CLEANUPS" ]] && creds_gone "$FXR"; expect "direct: a failing suite is cleaned up and keeps its exit code" $?
+[[ -e "$FXR/test/integration/data/stale" ]]; expect "direct: postgres does not touch the test data" $?
+run_direct postgres FAKE_FAIL="test-transport-cleanup"
+[[ $RC -eq 1 && "$(calls | grep -c test-integration-cleanup)" == 1 ]]; expect "direct: a failed cleanup fails a suite that passed" $?
+# A leftover CFGMS_DOCKER_TIER_RUN is not taken for a child call: with the lock held,
+# the suite form is refused. Own is the control: it is a child call and runs.
+STALE="$TMP_ROOT/stale-run"
+mkdir -p "$STALE"
+for own in "dead:4194305 $FXR_ROOT" "other checkout:$$ $OFX" "own:$$ $FXR_ROOT"; do
+    echo "${own#*:}" >"$STALE/owner"
+    OUT="$(cd "$FXR" && flock -n . env PATH="$FBIN:$PATH" FAKE_LOG="$CALLS" CFGMS_DOCKER_TIER_RUN="$STALE" bash scripts/validator-docker-tier.sh suite fleet 2>&1)"; RC=$?
+    if [[ "$own" == own:* ]]; then [[ $RC -eq 0 ]]; else [[ $RC -eq 1 && "$OUT" == *"another run is active"* ]]; fi
+    expect "CFGMS_DOCKER_TIER_RUN of a run that is '${own%%:*}'" $?
+done
+echo 'CFGMS_FIXTURE_ENV=from-env-test' >"$FXR/.env.test"
+
 # hermetic_path <dir> <fake>... fills <dir> with symlinks to basic tools and to
 # the fake tool under each given name, and prints the dir.
 hermetic_path() {
     local d="$1" t real
     shift
     mkdir -p "$d"
-    for t in bash env awk sed grep git cat mkdir rm dirname basename tr sort head tail wc cut; do
+    for t in bash env awk sed grep git cat mkdir rm dirname basename tr sort head tail wc cut timeout; do
         [[ "$t" == git && -n "${HERMETIC_NO_GIT:-}" ]] && continue
         real="$(type -P "$t")" && ln -sf "$real" "$d/$t"
     done
@@ -1030,6 +1290,7 @@ mk_run() {
     shift 2
     : >"$MKLOG"
     rm -f "$MKF/.env.test" "$MKF/docker-compose.test.override.yml"
+    echo key >"$MKF/.cfgms-test-secrets.key"
     if [[ "$withenv" == with-env ]]; then
         echo 'CFGMS_SECRETS_KEY_FILE=/tmp/dummy-key' >"$MKF/.env.test"
     fi
@@ -1052,6 +1313,7 @@ mk_run test-transport-cleanup no-env
 [[ $RC -eq 0 && "$OUT" == *"boom: engine down"* ]]; expect "test-transport-cleanup: a failing down stays visible (stderr kept) and does not fail the target" $?
 mv "$MKBIN/docker.real" "$MKBIN/docker"
 mk_run test-integration-cleanup with-env
+[[ ! -e "$MKF/.env.test" && ! -e "$MKF/.cfgms-test-secrets.key" ]]; expect "test-integration-cleanup: removes .cfgms-test-secrets.key together with .env.test" $?
 [[ $RC -eq 0 && "$(wc -l <"$MKLOG")" == 1 && "$(cat "$MKLOG")" == *"-f docker-compose.test.override.yml --profile database --profile timescale down -v --remove-orphans @@ KEY=/tmp/dummy-key" ]]
 expect "test-integration-cleanup: down with --profile database --profile timescale and the key file from .env.test" $?
 mk_run test-integration-cleanup no-env FAKE_DOCKER_FAIL_OVERRIDE=1

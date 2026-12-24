@@ -451,10 +451,12 @@ Get configuration for a specific steward.
 **Required permission:** `steward:read-config`
 
 **Tenant scope:** a scoped caller may read configuration only for a steward
-within its own tenant subtree. A steward outside the subtree, or unknown to the
-caller, is rejected with `404 STEWARD_NOT_FOUND` — the same response for both
-cases, so the endpoint cannot be used to probe steward existence across
-tenants. Root/unscoped callers may read any steward's configuration.
+within its own tenant subtree: a steward of the caller's own tenant or of a
+descendant of it. A steward outside the subtree is rejected with
+`404 STEWARD_NOT_FOUND`. A caller confined to the root tenant reads only that
+tenant's own stewards: the root tenant's access does not extend to its
+descendants (ADR-025), and the request is refused. Root/unscoped callers may
+read any steward's configuration.
 
 **Parameters:**
 
@@ -506,6 +508,29 @@ documents in the controller's config store, which the launcher rollout routes
 write; values in git-sourced documents, cluster-policies documents and role
 fragments are ignored.
 
+<a id="config-delivery-status"></a>
+**Delivery:** the write records a `sync_config` delivery and sends it. The response
+names it: `command_id`, `delivery_status` and, when there is one, `delivery_detail`.
+`delivery_status` is normally `pending` at this moment, also when all is well: the
+controller sent the sync and waits for the steward. Read
+`GET /api/v1/commands/{command_id}` to follow it:
+
+| `delivery_status` | `delivery_detail` | Meaning |
+|---|---|---|
+| `pending` | `sent_awaiting_steward` | Sent; the steward has not reported yet. Normal while it fetches and runs the configuration |
+| `pending` | `steward_reported_failure` | The steward could not fetch, verify or read the configuration. The sync is sent again when it connects again |
+| `pending` | `steward_not_connected` or empty | Not sent yet. It is sent when the steward connects |
+| `pending` | `send_failed` | The send failed or its outcome is not known; the controller's log has the reason. It is sent again when the steward connects |
+| `pending` | `covered_by_command:<command ID>` | The sync that was sent for a newer change also brings this one. It is settled with that command |
+| `acknowledged` | | The steward fetched its configuration and ran it. Final. A resource that failed is reported in the steward's configuration status, not here |
+| `rejected` | a reason code | The steward refused the command, or the controller ended the delivery. It is not sent again |
+
+A sync that the steward did not confirm is sent again when it connects again, under a
+command ID that is the `command_id` followed by `~` and eight hex digits. Every
+`sync_config` delivery (config delete, launcher rollout, config push, tag and role
+changes) follows these rules. A delivery recorded by an earlier controller version can
+show `delivered`: sent, not confirmed.
+
 #### DELETE /api/v1/stewards/{id}/config
 
 Delete the steward's own configuration document.
@@ -514,8 +539,9 @@ Delete the steward's own configuration document.
 **Required permission:** `steward:delete-config`
 
 Answers `204` and, as a configuration update does, records a `sync_config`
-delivery for the steward and sends it; a steward that is not connected receives
-it when it reconnects. The steward then pulls its configuration again: it applies
+delivery for the steward and sends it; a steward that is not connected, or whose
+connection had gone silent, receives it when it reconnects (see
+[Delivery](#config-delivery-status)). The steward then pulls its configuration again: it applies
 what its tenants still declare, and when no configuration is left at any level it
 stops enforcing the deleted document (it no longer applies it on convergence,
 stops its monitors and places no launcher it declared). Nothing already applied
@@ -529,13 +555,32 @@ Get the effective (merged/inherited) configuration for a specific steward, resol
 **Authentication:** Required  
 **Required permission:** `steward:read-config`
 
-**Tenant scope:** resolved against the steward's own tenant when the steward is
-known to the controller's in-memory registry; a caller whose tenant differs
-from the steward's owning tenant is rejected, mapped to `500 INTERNAL_ERROR`
-(this check does not distinguish a cross-tenant rejection from a genuine
-resolution failure, unlike the plain GET endpoint above). A steward not yet in
-the registry falls back to resolving under the caller's own tenant, so a
-mismatch cannot disclose another tenant's configuration.
+**Tenant scope:** the same as `GET /api/v1/stewards/{id}/config`: a scoped
+caller may read a steward of its own tenant or of a descendant of it, a
+steward outside that subtree is rejected with `404 STEWARD_NOT_FOUND`, and a
+caller confined to the root tenant reads only that tenant's own stewards. The
+configuration is resolved against the steward's own tenant, whichever of these
+callers asks. A steward ID that the controller has no record of resolves under
+the caller's own tenant.
+
+**Parameters:**
+
+- `id` (path): Steward ID
+
+#### GET /api/v1/stewards/{id}/reboot-window
+
+Get the reboot window in effect for a specific steward, resolved from its
+effective configuration, with its next occurrence and the schedule declared on
+the steward itself.
+
+**Authentication:** Required  
+**Required permission:** `reboot_window:read`
+
+**Tenant scope:** the same as `GET /api/v1/stewards/{id}/config`: a scoped
+caller may read a steward of its own tenant or of a descendant of it, and a
+caller confined to the root tenant reads only that tenant's own stewards. A
+steward outside the caller's subtree, or not in the live registry of the
+controller node that answers, is rejected with `404 STEWARD_NOT_FOUND`.
 
 **Parameters:**
 
@@ -568,7 +613,9 @@ A `selector` field is **required** — there is no implicit "all" default. Use t
 
 A root caller subject to the tenant-crossing boundary also needs an active crossing for the tenant of each matched steward, whatever `tenant_id` the configuration carries (see [Tenant Scope](#tenant-scope)). When one matched steward needs a crossing the caller does not have, the whole push is refused with the tenant-crossing challenge: nothing is recorded and nothing is sent to any steward.
 
-A delivery that was not made during the request can be made later: when the steward connects, or when a controller starts and resumes an interrupted push. For the push of a root caller subject to the boundary, a later delivery to a tenant below root needs a crossing that admits the caller and is active for the steward's tenant at that time. When a steward connects and its pending delivery may not be sent, `GET /api/v1/commands/{id}` shows `delivery_status` `rejected` with one of these values in `delivery_detail`, and the delivery is not sent at a later connect. Push the configuration again.
+Each entry of `deliveries` names the steward, its `command_id` and the delivery `status`, normally `pending` until the steward confirms (see [Delivery](#config-delivery-status)).
+
+A delivery that was not made during the request, or that the steward did not confirm, can be made later: when the steward connects, or when a controller starts and resumes an interrupted push. For the push of a root caller subject to the boundary, a later delivery to a tenant below root needs a crossing that admits the caller and is active for the steward's tenant at that time. When a steward connects and its pending delivery may not be sent, `GET /api/v1/commands/{id}` shows `delivery_status` `rejected` with one of these values in `delivery_detail`, and the delivery is not sent at a later connect. It may have been sent once before, without a confirmation from the steward. Push the configuration again.
 
 | `delivery_detail` | Meaning |
 |---|---|
@@ -4018,6 +4065,16 @@ check every run passes.
   (absent for a script's one-step workflow and for a pinned version that cannot be read). `pinned_content_changed` marks a pinned
   version that verifies but was changed and published again since it was pinned.
 
+- `schedule.next_execution` — on the reads of a schedule trigger, the next time (UTC) the
+  schedule is due, computed by the node that answers from `cron_expression`, `timezone`,
+  `start_time` and `end_time`, so every node answers it, also before the first run. It is
+  absent when the trigger is not `active` or the schedule is not due again: it is not
+  `enabled`, `end_time` comes first, or it has reached `max_runs` (each node counts the
+  runs it started itself). It does not include `jitter`, which can start a run up to that
+  many seconds later.
+- `schedule.last_execution` — when the schedule last started a run (a refused fire and a run
+  now do not count), from the stored fire history, which keeps the last 50 fires.
+
 A request body that sets `owner`, `workflow_hash`, `authorized_by`, `authorized_at`,
 `attention`, `stopped`, `last_fire` or `recent_fires` is ignored for those fields. The fire
 history behind `recent_fires` is read with `GET /api/v1/triggers/{id}/executions`.
@@ -4527,7 +4584,10 @@ refuses the fire, nothing starts and the answer is `409 Conflict` with the reaso
 ```
 
 A start that fails for another reason keeps its existing answer: `status` `failed` with
-`error`. A started run answers `status` `success`:
+`error`. In an answer that may not name called workflows
+([publication state](#publication-state)), `error` is the reason code of the failure (the
+`error_reason` values of `last_fire`), because its text can name steps. A started run
+answers `status` `success`:
 
 ```json
 {
@@ -4823,8 +4883,8 @@ The POST bodies name exactly one level, `{"steward_id": "<id>"}` or `{"tenant_id
 `tenant_id` replaces `steward_id` for a tenant. With no declaration at that level, `version` is `""` and `allow_downgrade` and `declared` are `false`.
 
 - **Start** stores the version with `allow_launcher_downgrade: false`. **Rollback** stores the version with `allow_launcher_downgrade: true`; it requires a declaration at that level and a version strictly older (semantic version precedence) than the declared one, so it can never move a level forward without the start route's tap and gate. Neither changes `allow_downgrade`, `desired_version` or any other field at that level. **Halt** removes the version and the downgrade authorization; the stewards under that level no longer place the removed version, now or when they reconnect, a change a steward already placed finishes or rolls back as usual, and stewards keep the launcher they run. Halting a level with no declaration writes nothing.
-- Start and rollback require a launcher of the version that is published and approved (the approval covering the SHA-256 recomputed from the stored bytes) for at least one supported platform and arch, where every steward the write reaches can fetch it: for a steward, in its tenant's blob namespace or in `default`; for a tenant, in `default`, or else in the blob namespace of the tenant and of every descendant tenant with a registered steward. The `403` `NOT_APPROVED` refusal names no tenant or namespace.
-- A write that changes the stored declaration is audited first, then delivered. A write on a steward records a `sync_config` delivery and triggers it before the response, as `PUT /api/v1/stewards/{id}/config` does. A write on a tenant records a delivery for every registered steward in that tenant or a descendant tenant, skipping stewards that are deregistered, revoked, quarantined or tampered, and triggers them in the background; a steward that has no connection or is `lost` gets its config sync when it connects again. A failed delivery never fails the write.
+- Start and rollback require a launcher of the version that is published and approved (the approval covering the SHA-256 recomputed from the stored bytes) for every platform and arch among the stewards the write reaches, each looked up in the steward's own tenant's blob namespace and then in `default`. When the write reaches no steward with a known platform and arch, one approved platform and arch is enough: in `default`, or else in the blob namespace of the target tenant and of every tenant below it with a registered steward. The `403` `NOT_APPROVED` refusal names the platform and arch that is not covered, and no tenant or namespace.
+- A write that changes the stored declaration is audited first, then delivered. A write on a steward records a `sync_config` delivery and triggers it before the response, as `PUT /api/v1/stewards/{id}/config` does. A write on a tenant records a delivery for every registered steward in that tenant or a descendant tenant, skipping stewards that are deregistered, revoked, quarantined or tampered, and triggers them in the background; a steward that has no connection, is `lost` or whose connection had gone silent gets its config sync when it connects again (see [Delivery](#config-delivery-status)). A failed delivery never fails the write.
 - A write that changes nothing stored (declaring the version and downgrade setting a level already holds, or a halt with nothing declared) is a no-op: `200` with the current declaration, and no store, audit or delivery.
 - Audit events (with a marker row of the same kind): `launcher_rollout_started`, `launcher_rollout_halted` (with `removed_version`) and `launcher_rolled_back` (with `allow_launcher_downgrade: true`). Start and rollback also record `previous_version`, the version declared before the write. Each names the principal, the target (`target_kind`, `steward_id` or `tenant_id`) and the version.
 
@@ -4835,7 +4895,7 @@ The POST bodies name exactly one level, `{"steward_id": "<id>"}` or `{"tenant_id
 | 400 | `INVALID_STEWARD_ID` | The steward ID has an invalid format |
 | 400 | `INVALID_TENANT_ID` | The tenant ID is not a tenant path (`^[a-zA-Z0-9_-]+(/[a-zA-Z0-9_-]+)*$`) |
 | 400 | `MISSING_VERSION`, `INVALID_VERSION` | Start or rollback without a version, or one that does not match `^v\d+\.\d+\.\d+(-[a-zA-Z0-9][a-zA-Z0-9.-]*)?$` |
-| 403 | `NOT_APPROVED` | No approved launcher of the version |
+| 403 | `NOT_APPROVED` | No approved launcher of the version for a platform and arch among the stewards the write reaches; the message names it |
 | 403 | `CROSS_TENANT` | The tenant is outside the caller's subtree (writes) |
 | 403 | `UNATTENDED_ROLLOUTS_DISABLED` | Start by the rollout credential while unattended rollouts are off (audited as `unattended_rollout_refused`) |
 | 404 | `STEWARD_NOT_FOUND` | Unknown steward, or one outside the caller's scope |
@@ -4844,6 +4904,7 @@ The POST bodies name exactly one level, `{"steward_id": "<id>"}` or `{"tenant_id
 | 409 | `ROLLBACK_NOT_OLDER` | Rollback to a version that is not older than the declared one; use start |
 | 503 | `UNATTENDED_ROLLOUTS_UNAVAILABLE` | Start by the rollout credential while the setting cannot be read |
 | 503 | `BINARY_STORE_UNAVAILABLE`, `APPROVAL_UNAVAILABLE` | The approved-launcher check cannot be made (including when the tenant subtree a tenant-level write reaches cannot be read); it fails closed |
+| 503 | `FLEET_QUERY_UNAVAILABLE` | The stewards the write reaches cannot be read, so the controller cannot tell which platforms need an approved launcher |
 | 503 | `SERVICE_UNAVAILABLE` | The config store is not available |
 
 A root caller subject to the tenant-crossing boundary gets the crossing challenge for a client tenant's steward or tenant with no active crossing.
@@ -4868,6 +4929,9 @@ Loads the exact stored version, resolves every library script its script steps r
   "workflow_bindings": [
     {"name": "collect-logs", "version": "1.4.0", "content_hash": "<hex SHA-256>"},
     {"name": "offboard-user", "version": "2.0.0", "content_hash": "<hex SHA-256>", "bindings_hash": "<hex SHA-256>"}
+  ],
+  "stopped_callers": [
+    {"name": "nightly-offboarding", "version": "1.0.0", "enabled_trigger": true}
   ]
 }
 ```
@@ -4875,6 +4939,8 @@ Loads the exact stored version, resolves every library script its script steps r
 `script_bindings` holds one entry per distinct `script_id` and `script_version` the steps name, with the approval hash of that exact library version (the hash a script approval is bound to: content, shell, timeout and parameter schema under the workflow's tenant). It is `[]` for a version without script steps. The bindings are part of what the passkey assertion signs.
 
 `workflow_bindings` holds one entry per workflow the version calls anywhere in its definition (a `workflow` step, an `error_workflow` step, a composite component or a workflow-level error workflow, nested steps included), sorted by name: the highest version the workflow's tenant holds of that workflow that is not deprecated and whose own publication verifies now (the check a run start makes, a revocation of what its signer set up included), with that version's canonical content hash and, when that version itself calls workflows, `bindings_hash`: the hex SHA-256 of the canonical JSON of that version's own `workflow_bindings` (sorted by name, each entry with its own `bindings_hash`). `bindings_hash` is absent for a version that calls no workflow. A newer version that is deprecated, not published, or whose publication no longer verifies, is not bound. Only those four places are calls: a `workflow_name` key inside data a step carries (an `http` body, a `webhook` payload, a `notify` message, a transform, step config or variables) is not. It is `[]` for a version that calls no workflow. The bindings are part of what the passkey assertion signs, and the publisher sees them in this answer before the passkey prompt: the web console lists them under "This also approves:", and `cfg workflow publish` prints them before it signs. A version that calls more than 64 distinct workflows is refused before any called workflow is read. A calling version stays bound to those versions: a run calls each workflow at the version its publication binds (see **Composed workflows** under [Workflow Engine](#workflow-engine)), never a later one, and a start is refused while a bound version no longer holds. Because each binding fixes the workflow bindings of the version it binds, the publication fixes the version of every workflow the composition calls, at every depth: when a called version is published again (or removed, saved again and published) and its publication then binds other versions, every caller that binds it is refused at start, and at the call in a run, until that caller is published again. A caller whose binding of a version that calls workflows carries no `bindings_hash` (one published before bindings hashes were signed) is refused until it is published again; a binding of a version that calls no workflow carries none and needs none. To bind a newer published version of a called workflow, at any depth, publish each version above it again, from the one that calls it up.
+
+`stopped_callers` names the published workflow versions of the same tenant that this publish stops until each is published again: the version being published already carries a publication, its new `workflow_bindings` differ from it, and the listed version binds it, directly or through other workflows. Only a version whose publication verifies now is listed, deprecated ones included; one that already fails is not. When the version being published is deprecated and its workflow has no other version that verifies, publish a version of it that is not deprecated first: a caller never binds a deprecated one. The order is the one to publish them again in: every listed version of a called name before the listed versions that call that name, otherwise by name and version; workflows whose names call each other in a cycle (through different versions) have no such order, and one of them may need publishing twice. Publishing a caller again binds the highest published version, not deprecated, of each workflow it calls, which can be newer than the one it bound before; `begin` of that publish lists those versions, and the web console and `cfg` show them before the tap. `enabled_trigger` is `true` when an enabled trigger of the tenant pins that name and version; a trigger in `error` counts as enabled. It is `[]` when the publish stops nothing, for example a first publish or unchanged bindings. The field informs only: `begin` does not refuse for it. When the list, or the triggers, cannot be read, `begin` still succeeds and adds `stopped_callers_unavailable: true`; the list is then empty, or complete with every `enabled_trigger` `false`. The controller spends at most 5 seconds on it; out of time, `begin` answers without it: the list is empty and `stopped_callers_unavailable` is `true`. The web console shows the list before the passkey prompt and `cfg workflow publish` prints it before it signs.
 
 Errors: `400` `INVALID_VERSION` or `SESSION_REQUIRED`; `400` `OUTBOUND_DESTINATION_NOT_LITERAL` when an `http`, `webhook` or `notify` step does not write the scheme, host and port of its `url` literally; `400` `SCRIPT_REFERENCE_UNRESOLVED` when a script step names no `script_id` or no `script_version`, or names a version the workflow tenant's library does not hold under exactly that version string (an alias such as `latest` is refused), and no ceremony is started; `409` `WORKFLOW_REFERENCE_UNRESOLVED` when a workflow the version calls has no version in the workflow's tenant that is not deprecated and whose publication verifies, is called by `workflow_path` or names no workflow, or is a `script-run-*` name, or when the version calls more than 64 distinct workflows; the message names the called workflow where there is one to name (a called workflow with no version that verifies, or a `script-run-*` name) and gives the counts for more than 64, and no ceremony is started (publish the called workflow first); `403` `FORBIDDEN`, `404` `NOT_FOUND`, `409` `NO_CREDENTIALS`, `503` `WEBAUTHN_NOT_CONFIGURED`.
 

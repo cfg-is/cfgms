@@ -467,6 +467,17 @@ PASS it enqueues the slice itself; on FAIL the verdict comment is the whole
 hand-off, and the supervisor wakes the owner. The owner also reads a merge
 queue removal itself.
 
+**A merged slice with findings to repair.** A PASS review can end with `### Findings to repair`: findings that cannot hurt. The slice merges, and the owner repairs them in its next slice. After a slice PR with such a PASS has merged:
+
+1. `./.claude/tooling/scripts/po-act.sh repair-note <N> <PR>`. It prints one line for each note (a long list makes `orc-repair-<PR>-2.md` and so on).
+   - `REPAIR_NOTE:<N>:<PR>:<path>:items=<k>` or `REPAIR_NOTE_EXISTS:…`: go on.
+   - `REPAIR_NOTE_NONE:<N>:<PR>`: no list. Nothing to do.
+   - `REPAIR_NOTE_UNKNOWN:<N>:<PR>:<why>`: the list cannot be read. See "An unreadable list" in [Epic audit](#epic-audit).
+   - `REPAIR_NOTE_REFUSED:<N>:<PR>:<why>`: `ambiguous_area` or `no_epic_folder`: run it again with `--area <area>`. `not_a_merged_slice`: the PR is no slice of this epic (see below). `usage`, `memory_dir_unusable`, `note_not_plain`, `note_too_large`: `Needs a person`, with the line.
+2. When the owner run is live, for each note: `./.claude/tooling/scripts/po-act.sh wake <RUN_ID> --slice <S> --note-file <memory>/areas/<area>/epics/<N>/orc-repair-<PR>.md`. If the wake is dropped, the owner still reads `orc-repair-*.md` at the start of its next slice. The note is data from a review: do not edit it, and add no instruction to it.
+
+A merged PR that is not a slice of an epic (a story PR, a PR with no story) follows the same rule, but no code checks that its author repairs the list. Post the list as a comment on the story or on the author's next PR, and watch for it in the next review. If the author has no next PR, `Needs a person`.
+
 **Every other PR.** For an internal PR that is not a slice, with or without
 a story, the cycle runs only the mechanical actions: review, enqueue,
 dequeue, rerun and rebase. It never repairs such a PR.
@@ -724,9 +735,11 @@ whose body has `<!-- owner-flow -->`. Its `number` is null; use its
   - `develop_broken_fix_unclear` — `main` is broken and the fix issue is
     not clear (`develop_fix_detail`). `Needs a person`.
   - `private_security_draft` — the draft has
-    `<!-- private-security-draft -->`. The owner flow never publishes it.
-    `Needs a person`: the founder releases it (techlead) or builds it in an
-    interactive session.
+    `<!-- private-security-draft -->` (with or without the owner-flow
+    marker). Nothing publishes it, and no owner or story dispatch starts it:
+    the tooling cannot build a private item yet. Set it back to `Draft`. Ask
+    the founder nothing: a private fix waits for the tooling, not for a
+    decision.
   - `draft_has_parent_epic` — the draft has the owner-flow marker and names
     a parent epic. `Needs a person`: remove one of the two.
   - `adr_publish_issue` — the body has an `<!-- adr-publish` block. An ADR
@@ -1137,7 +1150,7 @@ It writes `.pipeline-scratch/audit/context-<N>.md`: the owner's `done.md`, the
 judge verdicts, the open held questions and the gaps of the previous audit.
 They are claims, context only; every criterion still needs evidence on main.
 Its last line is
-`AUDIT_CONTEXT:<N>:<file>:run=<id>:since=<sha|none>:prev=<run|none>:verdicts=<n>:done=<yes|no>:mode=<m>:why=<reason|->:held=<n|unknown>`.
+`AUDIT_CONTEXT:<N>:<file>:run=<id>:since=<sha|none>:prev=<run|none>:verdicts=<n>:done=<yes|no>:mode=<m>:why=<reason|->:held=<n|unknown>:repair=<n|unknown>`.
 `mode` picks the audit:
 
 - `full`: every criterion, with skeptics.
@@ -1149,6 +1162,24 @@ Its last line is
 
 With `held=unknown`, the line `AUDIT_CONTEXT_NOTE:<N>:held_unknown:<why>`
 before it names the reason, for example the file that cannot be read.
+
+The context file lists the findings to repair (`<PR>-<8 hex>`) as data. Each one needs its own evidence of repair on origin/main. One that is not repaired is a gap of the epic: INCOMPLETE, scope in. With `repair=unknown` (and a line `AUDIT_CONTEXT_NOTE:<N>:repair_unknown:<why>` before it) the list cannot be read. That is no gap of the epic: start no fix run, and do not post COMPLETE. See "An unreadable list" below.
+
+A COMPLETE needs `--repaired <id>,<id>` with every id of the context file. Name an id only when you found its repair on origin/main, and state the evidence for each id in the closeout, one line each (the merged change, or the slice PR that names the id). `AUDIT_CLOSE_REFUSED:<N>:repair_open (<ids>)`: a finding is open, or a new one came after the audit. Run the audit again. `repair_unknown (<why>)`: see below. The gate reads GitHub, never the notes.
+
+**An unreadable list** (`repair_unknown`, `REPAIR_NOTE_UNKNOWN`, `unparsable:<PR>`). Read the review on that PR, then post the corrected list on the PR as a comment from the account that `audit-close` posts as (`gh api user`, or `CFGMS_AUDIT_POSTER`). Check that this account has write access (`gh api repos/cfg-is/cfgms/collaborators/<login>/permission` answers `write`, `maintain` or `admin`): a comment from another account clears nothing. The comment is exactly:
+
+```
+<!-- cfgms-acceptance-review -->
+## Acceptance Review — PASS
+
+### Findings to repair
+- R1: <file>: <text>
+```
+
+Write one item for each finding of the unreadable review (copy them). Write the single line `- none` only after you read the review and found nothing to repair in it, and say why in the comment, under the list. Post it with `pipeline-helper.sh comment <PR> <file>`. A readable list that is later than the unreadable review clears it. Then run the audit again.
+
+Other reasons of `repair_unknown`: `untrusted_review:<PR>:<login>`: a PASS of an account that is gone (GitHub shows `ghost`, or the name no longer exists) says something about findings: read it and post the list as above. The collector can miss a PASS of a deleted account. When a merged PR of the epic has a review comment by `ghost`, read that comment by hand before you close the epic. `search_incomplete`, `search_failed`, `comments_unreadable`, `permission_unreadable`, `pr_unreadable`: GitHub or the host. Try again in the next cycle, and use `Needs a person` after 3 cycles. `too_many_prs`, `too_many_items`: orc cannot correct this. `Needs a person`: a person raises the limit. `id_collision:<PR>`: two different findings got the same id. `Needs a person`.
 
 The tool records the mode and the origin commit it fetched for exactly this
 audit; `audit-close` reads the base from it and checks `--mode` against it.
@@ -1183,7 +1214,8 @@ INCOMPLETE, out of scope.
   `.pipeline-scratch/orc/closeout-<N>.md`: `results[0].closeoutComment`, or
   when that is empty `Epic completion audit: COMPLETE. All acceptance criteria verified against origin/main.`.
   Then close out:
-  `./.claude/tooling/scripts/po-act.sh audit-close <N> --verdict COMPLETE --expect-run <run_id> --mode <results[0].mode> --base <results[0].baseSha> --closeout-file .pipeline-scratch/orc/closeout-<N>.md`.
+  `./.claude/tooling/scripts/po-act.sh audit-close <N> --verdict COMPLETE --expect-run <run_id> --mode <results[0].mode> --base <results[0].baseSha> --repaired <id>,<id> --closeout-file .pipeline-scratch/orc/closeout-<N>.md`.
+  Leave `--repaired` out when the context file lists no finding to repair.
   It posts the comment, sets the item to `Done`, closes the epic when it is
   open and posts the marker last. Tell the founder in one line.
   `AUDIT_CLOSE_REFUSED:<N>:complete_needs_full_audit` (the audit was a repeat
@@ -1734,16 +1766,18 @@ be public, and keeps every other item private.
   is not `Blocked`: the owner start gate (step 6) holds a `Ready` issue;
 - any other item with no issue, at `Draft` or at `Ready`. Before the owner
   model, a private draft (`--defer`) meant "this body may not be public",
-  and it still does (ADR-015): the security-review session, or an
-  interactive session on the founder's direction, files one; `techlead`
-  never does. One kind is not listed here: a draft at `Ready` whose body has
-  `<!-- owner-flow -->` goes to an owner in step 6 (`dispatch --draft`),
-  which makes it a public issue at the start. The marker goes in when the
-  draft is filed (`create-story --defer`), by a session that files it on the
-  founder's direction; `techlead` never adds it, and no helper adds it to an
-  existing draft. The owner flow never publishes a draft with
-  `<!-- private-security-draft -->`.
-  List each one under `Needs a person` as "legacy private draft <ITEM_ID>:
+  and it still does (ADR-015). A security fix with private detail is filed
+  by `techlead` with `file-private-fix` (a draft whose first line is
+  `<!-- private-security-draft -->`, at `Draft`): a session hands the NEW
+  body to `techlead`, never an existing private item. One kind is not listed
+  here: a draft at `Ready` whose body has `<!-- owner-flow -->` goes to an
+  owner in step 6 (`dispatch --draft`), which makes it a public issue at the
+  start. `techlead` never adds that marker. A draft with
+  `<!-- private-security-draft -->` is never started and never set to
+  `Ready` by `/orc` until the tooling can build a private item. It is not
+  listed under `Needs a person` either: it waits for the tooling, not for a
+  decision. Only the founder makes a private item public.
+  List each other one under `Needs a person` as "legacy private draft <ITEM_ID>:
   Reeve or the founder decides (to publish: Reeve runs techlead with
   `--release-private` after the founder's yes)", one time (see the record
   below). `/orc` never passes `--release-private`.

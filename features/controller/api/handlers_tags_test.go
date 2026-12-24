@@ -515,7 +515,8 @@ func TestTagChangeTriggersConfigSync(t *testing.T) {
 	assert.Equal(t, []string{"s-tag-sync"}, cp.ReceivedIDs())
 	recs := syncConfigRecords(t, store, "s-tag-sync")
 	require.Len(t, recs, 1)
-	assert.Equal(t, business.DeliveryStatusDelivered, recs[0].DeliveryStatus)
+	assert.Equal(t, business.DeliveryStatusPending, recs[0].DeliveryStatus)
+	assert.Equal(t, business.DeliveryDetailSentAwaitingSteward, recs[0].DeliveryDetail)
 	assert.Equal(t, "test-tenant", recs[0].TenantID)
 
 	rec = doTagRequest(server, http.MethodPost, path, apiKey, body)
