@@ -48,8 +48,8 @@ type allowAllApproval struct{}
 
 func (allowAllApproval) IsApproved(context.Context, string) (bool, error) { return true, nil }
 
-// lifecycleHarness is a connected steward whose client certificate is short
-// lived, against a real gRPC control plane and the refresh endpoints of a real CA.
+// lifecycleHarness is a connected steward against a real gRPC control plane and
+// the refresh endpoints of a real CA.
 type lifecycleHarness struct {
 	controller *readmitTestController
 	tc         *client.TransportClient
@@ -563,6 +563,27 @@ func (h *lifecycleHarness) lifecycle(t *testing.T) *identityLifecycle {
 	}
 }
 
+// The harness renews in the second half of a certificate's life. These are how far
+// the watcher's clock runs ahead to put a certificate of one hour inside that
+// window, or past its end. A renewed certificate of three hours is not due at
+// either offset.
+const (
+	lifecycleInWindow = 40 * time.Minute
+	lifecycleExpired  = time.Hour + time.Minute
+)
+
+// newDueLifecycle is a harness connected with a client certificate of one hour,
+// and a watcher whose clock runs that far ahead. The certificate is due for
+// the watcher only: a slow connect cannot outlive it, and no test waits for it to
+// age. A test that builds its own watcher gives it the same clock.
+func newDueLifecycle(t *testing.T, ahead time.Duration) (*lifecycleHarness, *identityLifecycle) {
+	t.Helper()
+	h := newLifecycleHarnessMode(t, "issue", time.Minute, time.Hour, 3*time.Hour)
+	lc := h.lifecycle(t)
+	lc.now = func() time.Time { return time.Now().Add(ahead) }
+	return h, lc
+}
+
 // newestClientSerial is the serial of the client certificate the next handshake presents.
 func (h *lifecycleHarness) newestClientSerial(t *testing.T) string {
 	t.Helper()
@@ -590,11 +611,19 @@ func reasonCodes(tc *client.TransportClient) []string {
 // certificate inside its renewal window and the SAME client re-dials with the
 // new one — no new client, no restart.
 func TestIdentityLifecycle_RenewsInWindowWithoutRestart(t *testing.T) {
-	h := newLifecycleHarness(t, 8*time.Second, time.Hour)
+	h, lc := newDueLifecycle(t, lifecycleInWindow)
 	original := h.newestClientSerial(t)
 	tcBefore := h.tc
+	// Nothing is due at the first check, so a later one has to find the certificate
+	// in its window. Only Run's goroutine calls renewWindow.
+	window, checks := lc.renewWindow, 0
+	lc.renewWindow = func(lifetime time.Duration) time.Duration {
+		if checks++; checks == 1 {
+			return 0
+		}
+		return window(lifetime)
+	}
 
-	lc := h.lifecycle(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { lc.Run(ctx); close(done) }()
@@ -612,20 +641,12 @@ func TestIdentityLifecycle_RenewsInWindowWithoutRestart(t *testing.T) {
 }
 
 // TestIdentityLifecycle_ExpiredCertificateRenewsThroughProof: a certificate that
-// already lapsed is replaced through the device-key proof flow in-process.
+// has lapsed by the watcher's clock is replaced through the device-key proof flow in-process.
 func TestIdentityLifecycle_ExpiredCertificateRenewsThroughProof(t *testing.T) {
-	h := newLifecycleHarness(t, 2*time.Second, time.Hour)
+	h, lc := newDueLifecycle(t, lifecycleExpired)
 	original := h.newestClientSerial(t)
-	time.Sleep(3 * time.Second)
-	certs, err := h.tc.CertManager().ListCertificates()
-	require.NoError(t, err)
-	for _, c := range certs {
-		if c.Type == cert.CertificateTypeClient {
-			require.False(t, c.ExpiresAt.After(time.Now()), "the client certificate has expired")
-		}
-	}
+	require.False(t, h.newestClientCert(t).NotAfter.After(lc.clock()), "the client certificate has expired by the watcher's clock")
 
-	lc := h.lifecycle(t)
 	require.True(t, lc.checkOnce(context.Background()))
 
 	assert.NotEqual(t, original, h.newestClientSerial(t))
@@ -640,12 +661,10 @@ func TestIdentityLifecycle_ExpiredCertificateRenewsThroughProof(t *testing.T) {
 // TestIdentityLifecycle_FailureReportsAndClears: an unreachable refresh endpoint
 // surfaces client_cert.renewal_failed and a later success clears it.
 func TestIdentityLifecycle_FailureReportsAndClears(t *testing.T) {
-	h := newLifecycleHarness(t, 4*time.Second, time.Hour)
+	h, lc := newDueLifecycle(t, lifecycleInWindow)
 	original := h.newestClientSerial(t)
 	h.controller.failComplete.Store(true)
-	time.Sleep(2500 * time.Millisecond) // inside the window
 
-	lc := h.lifecycle(t)
 	require.False(t, lc.checkOnce(context.Background()))
 	assert.Equal(t, []string{clientCertReasonRenewalFailed}, reasonCodes(h.tc))
 	assert.Equal(t, original, h.newestClientSerial(t), "a failed renewal keeps the current credential")
@@ -659,8 +678,7 @@ func TestIdentityLifecycle_FailureReportsAndClears(t *testing.T) {
 // TestIdentityLifecycle_DeviceKeyUnusable: without a usable device key no
 // renewal is attempted, the reason is set and the hook runs exactly once.
 func TestIdentityLifecycle_DeviceKeyUnusable(t *testing.T) {
-	h := newLifecycleHarness(t, 4*time.Second, time.Hour)
-	time.Sleep(2500 * time.Millisecond)
+	h, due := newDueLifecycle(t, lifecycleInWindow)
 
 	missing, err := identity.NewFileKeyStoreForTesting(t.TempDir()) // GenerateOrLoad never ran: no key
 	require.NoError(t, err)
@@ -668,6 +686,7 @@ func TestIdentityLifecycle_DeviceKeyUnusable(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			var calls int
 			lc := h.lifecycle(t)
+			lc.now = due.now
 			lc.ks = ks
 			lc.onDeviceKeyUnusable = func() { calls++ }
 			before := h.controller.completes
@@ -708,10 +727,9 @@ func TestIdentityLifecycle_FreshMTLSKeyEveryRenewal(t *testing.T) {
 // certificate and transport address stay, and the next dial presents the new
 // certificate.
 func TestIdentityLifecycle_CertificateOnlyResponseKeepsStoredIdentity(t *testing.T) {
-	h := newLifecycleHarness(t, 4*time.Second, time.Hour)
+	h, lc := newDueLifecycle(t, lifecycleInWindow)
 	h.controller.certOnly = true
 	original := h.newestClientSerial(t)
-	time.Sleep(2500 * time.Millisecond)
 
 	id, err := loadIdentity(h.dir)
 	require.NoError(t, err)
@@ -722,7 +740,6 @@ func TestIdentityLifecycle_CertificateOnlyResponseKeepsStoredIdentity(t *testing
 	assert.Equal(t, id.ServerCertPEM, cred.bundle.ServerCert)
 	assert.Equal(t, id.TransportAddress, cred.bundle.TransportAddress)
 
-	lc := h.lifecycle(t)
 	require.True(t, lc.checkOnce(context.Background()))
 	assert.Equal(t, h.idBefore, readIdentityBytes(t, h.dir), "CA, server certificate and transport address are kept")
 	renewed := h.newestClientSerial(t)
