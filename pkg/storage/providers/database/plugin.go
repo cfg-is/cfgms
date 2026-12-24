@@ -456,16 +456,14 @@ func (p *DatabaseProvider) CreateBatchJobStore(config map[string]interface{}) (b
 // CreateLogStore creates the PostgreSQL-backed LogStore shared by every controller
 // node (Epic #7443), with the limits that config carries under
 // timeseries.LogLimitsConfigKey. Implements interfaces.LogStoreCreator.
+//
+//duplication:justified pkg/storage/providers/database/plugin.go -- same sharedPool-then-construct shape as CreateScriptRunStore and the other Create*Store methods; each returns a different store type
 func (p *DatabaseProvider) CreateLogStore(config map[string]interface{}) (timeseries.LogStore, error) {
-	limits, err := timeseries.LogLimitsFromConfig(config)
-	if err != nil {
-		return nil, fmt.Errorf("invalid database configuration: %w", err)
-	}
 	db, err := p.sharedPool(config)
 	if err != nil {
 		return nil, fmt.Errorf("invalid database configuration: %w", err)
 	}
-	store, err := NewDatabaseLogStore(db, limits)
+	store, err := NewDatabaseLogStore(db, config)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create database log store: %w", err)
 	}

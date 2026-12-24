@@ -33,7 +33,7 @@ func logTestEntry(seq uint64, tenantID string) timeseries.LogEntry {
 // role that is subject to row-level security, as a controller's service role is.
 func logStoreProbe(t *testing.T, db *sql.DB) *sql.DB {
 	t.Helper()
-	_, err := NewDatabaseLogStore(db, timeseries.DefaultLogLimits())
+	_, err := NewDatabaseLogStore(db, nil)
 	require.NoError(t, err)
 	probe := provisionTableProbe(t, db, logProbeRole, newProbePassword(t), tableStewardLogs, "cfgms_steward_log_state")
 	// The limits remove records, which provisionTableProbe does not allow.
@@ -46,7 +46,7 @@ func TestDatabaseLogStore_Contract(t *testing.T) {
 	db := setupTestDatabase(t)
 	t.Cleanup(func() { _ = db.Close() })
 	open := func(t *testing.T, limits timeseries.LogLimits) timeseries.LogStore {
-		store, err := NewDatabaseLogStore(db, limits)
+		store, err := NewDatabaseLogStore(db, map[string]interface{}{timeseries.LogLimitsConfigKey: limits})
 		require.NoError(t, err)
 		return store
 	}
@@ -104,9 +104,9 @@ func TestDatabaseLogStore_TwoNodes(t *testing.T) {
 	dbB := getTestDB(t)
 	t.Cleanup(func() { _ = dbB.Close() })
 	ctx := context.Background()
-	nodeA, err := NewDatabaseLogStore(dbA, timeseries.DefaultLogLimits())
+	nodeA, err := NewDatabaseLogStore(dbA, nil)
 	require.NoError(t, err)
-	nodeB, err := NewDatabaseLogStore(dbB, timeseries.DefaultLogLimits())
+	nodeB, err := NewDatabaseLogStore(dbB, nil)
 	require.NoError(t, err)
 
 	const batches = 20
@@ -142,7 +142,7 @@ func TestDatabaseLogStore_QueryPlan(t *testing.T) {
 	db := setupTestDatabase(t)
 	t.Cleanup(func() { _ = db.Close() })
 	ctx := context.Background()
-	store, err := NewDatabaseLogStore(db, timeseries.DefaultLogLimits())
+	store, err := NewDatabaseLogStore(db, nil)
 	require.NoError(t, err)
 
 	tx, err := db.BeginTx(ctx, nil)
