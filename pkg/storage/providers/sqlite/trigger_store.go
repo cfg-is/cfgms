@@ -402,3 +402,51 @@ func scanTriggerRow(scan func(...interface{}) error) (*business.TriggerRecord, e
 
 	return &rec, nil
 }
+
+// Compile-time assertion that SQLiteTriggerStore can move to encrypted configurations.
+var _ business.TriggerConfigUpgradeStore = (*SQLiteTriggerStore)(nil)
+
+// SealedConfigAllowed implements business.TriggerConfigUpgradeStore: one controller owns
+// the database.
+func (s *SQLiteTriggerStore) SealedConfigAllowed(context.Context) (bool, error) { return true, nil }
+
+// AllowSealedConfig implements business.TriggerConfigUpgradeStore.
+func (s *SQLiteTriggerStore) AllowSealedConfig(context.Context) (bool, error) { return true, nil }
+
+// ListUnsealedConfigs implements business.TriggerConfigUpgradeStore. The casts make a
+// payload stored as text compare like one stored as a blob.
+func (s *SQLiteTriggerStore) ListUnsealedConfigs(ctx context.Context, afterTriggerID string, limit int) ([]business.TriggerConfig, error) {
+	prefix := []byte(business.SealedTriggerConfigPrefix)
+	rows, err := s.db.QueryContext(ctx, `SELECT id, CAST(payload AS BLOB) FROM triggers
+		WHERE id > ? AND length(payload) > 0 AND substr(CAST(payload AS BLOB), 1, ?) <> ?
+		ORDER BY id LIMIT ?`, afterTriggerID, len(prefix), prefix, limit)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: list trigger configurations: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var configs []business.TriggerConfig
+	for rows.Next() {
+		var c business.TriggerConfig
+		if err := rows.Scan(&c.TriggerID, &c.Payload); err != nil {
+			return nil, fmt.Errorf("sqlite: scan trigger configuration: %w", err)
+		}
+		configs = append(configs, c)
+	}
+	return configs, rows.Err()
+}
+
+// ReplaceConfig implements business.TriggerConfigUpgradeStore. Like every write that
+// replaces a configuration that is not encrypted, it leaves the database file to be
+// compacted (triggerEraseDDL); the run store of the same file does that
+// (RunStoreSQL.eraseReplaced in features/controller/run).
+func (s *SQLiteTriggerStore) ReplaceConfig(ctx context.Context, triggerID string, old, sealed []byte) error {
+	err := retryOnBusy(ctx, func() error {
+		_, err := s.db.ExecContext(ctx, `UPDATE triggers SET payload = ?
+			WHERE id = ? AND CAST(payload AS BLOB) = ?`, sealed, triggerID, old)
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("sqlite: replace trigger configuration: %w", err)
+	}
+	return nil
+}

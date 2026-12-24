@@ -20,6 +20,7 @@ import (
 
 	"github.com/cfgis/cfgms/pkg/logging"
 	secretsif "github.com/cfgis/cfgms/pkg/secrets/interfaces"
+	"github.com/cfgis/cfgms/pkg/storage/interfaces"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
@@ -136,7 +137,7 @@ func TestSealedRunStore_StoredTextsAreEncryptedAfterTheUpgrade(t *testing.T) {
 	value := randomValue(t)
 	statuses := []RunStatus{RunStatusRunning, RunStatusCompleted, RunStatusFailed}
 	want := map[string]string{}
-	for i := range runTextPageSize + 5 {
+	for i := range conversionPageSize + 5 {
 		runID := fmt.Sprintf("run-%03d", i)
 		want[runID] = fmt.Sprintf("echo %d %s", i, value)
 		require.NoError(t, previous.CreateRun(commandRun(runID, want[runID], statuses[i%len(statuses)])))
@@ -265,7 +266,7 @@ func TestRunStoreSQL_LargeDatabaseIsNotCompacted(t *testing.T) {
 	t.Cleanup(func() { _ = restarted.Close() })
 	logger, logged := captureLogger(t)
 	store := newSealedRunStore(restarted, NewTestSecretBackend(t).Store(t), logger,
-		runTextPace{rest: time.Hour, retry: time.Hour})
+		conversionPace{rest: time.Hour, retry: time.Hour})
 	require.Eventually(t, func() bool { return strings.Contains(logged(), "too large to be compacted") },
 		30*time.Second, 10*time.Millisecond)
 	closeRunStore(t, store)
@@ -278,7 +279,7 @@ func TestSealedRunStore_ConversionRunsAgain(t *testing.T) {
 	raw, _ := newFileRunStore(t)
 	require.NoError(t, raw.Init(context.Background()))
 	store := newSealedRunStore(raw, NewTestSecretBackend(t).Store(t), nil,
-		runTextPace{rest: 10 * time.Millisecond, retry: 10 * time.Millisecond})
+		conversionPace{rest: 10 * time.Millisecond, retry: 10 * time.Millisecond})
 	t.Cleanup(func() { closeRunStore(t, store) })
 	for _, runID := range []string{"run-a", "run-b"} {
 		require.NoError(t, raw.CreateRun(commandRun(runID, "echo "+runID, RunStatusRunning)))
@@ -433,10 +434,13 @@ func TestSealedRunStore_StoredFormIsFixed(t *testing.T) {
 	assert.Equal(t, "echo golden", got.InlineContent)
 }
 
-// openClusterRunStore is one node's run store over the database at dsn.
-func openClusterRunStore(t *testing.T, dsn string, secrets secretsif.SecretStore) *sealedRunStore {
+// openClusterRunStore is one node's run store over its cluster storage. The storage of
+// every node of a test is opened before the first run store, as a controller does it: the
+// nodes share one connection pool here, and while a storage creates its tables no
+// background conversion may use that pool.
+func openClusterRunStore(t *testing.T, storage *interfaces.StorageManager, secrets secretsif.SecretStore) *sealedRunStore {
 	t.Helper()
-	store, ok := NewSharedRunStore(clusterStorageFor(t, dsn).GetScriptRunStore(), secrets, logging.NewNoopLogger()).(*sealedRunStore)
+	store, ok := NewSharedRunStore(storage.GetScriptRunStore(), secrets, logging.NewNoopLogger()).(*sealedRunStore)
 	require.True(t, ok)
 	t.Cleanup(func() { closeRunStore(t, store) })
 	return store
@@ -452,8 +456,9 @@ func requireNotInRunTable(t *testing.T, db *sql.DB, value string) {
 
 func TestSharedRunStore_CommandTextIsEncryptedAndReadOnAnotherNode(t *testing.T) {
 	dsn, backend, value := newIsolatedDatabaseDSN(t), NewTestSecretBackend(t), randomValue(t)
-	nodeA := openClusterRunStore(t, dsn, backend.Store(t))
-	nodeB := openClusterRunStore(t, dsn, backend.Store(t))
+	storageA, storageB := clusterStorageFor(t, dsn), clusterStorageFor(t, dsn)
+	nodeA := openClusterRunStore(t, storageA, backend.Store(t))
+	nodeB := openClusterRunStore(t, storageB, backend.Store(t))
 
 	require.NoError(t, nodeA.CreateRun(commandRun("run-a", "echo "+value, RunStatusRunning)))
 
@@ -469,7 +474,7 @@ func TestSharedRunStore_CommandTextIsEncryptedAndReadOnAnotherNode(t *testing.T)
 
 func TestSharedRunStore_NothingIsStoredWhenTheTextCannotBeEncrypted(t *testing.T) {
 	dsn, value := newIsolatedDatabaseDSN(t), randomValue(t)
-	store := openClusterRunStore(t, dsn, nil)
+	store := openClusterRunStore(t, clusterStorageFor(t, dsn), nil)
 
 	err := store.CreateRun(commandRun("run-a", "echo "+value, RunStatusRunning))
 
@@ -491,8 +496,9 @@ func TestSharedRunStore_OlderNodeKeepsTheOlderFormUntilItIsGone(t *testing.T) {
 	_, err := db.Exec(`INSERT INTO cfgms_node_registry (node_id, address, version, schema_required)
 		VALUES ('node-older', 'addr', 'test', 1)`)
 	require.NoError(t, err)
-	store := openClusterRunStore(t, dsn, NewTestSecretBackend(t).Store(t))
-	previous := &sharedRunStore{store: clusterStorageFor(t, dsn).GetScriptRunStore()}
+	storage, olderStorage, keylessStorage := clusterStorageFor(t, dsn), clusterStorageFor(t, dsn), clusterStorageFor(t, dsn)
+	store := openClusterRunStore(t, storage, NewTestSecretBackend(t).Store(t))
+	previous := &sharedRunStore{store: olderStorage.GetScriptRunStore()}
 
 	want := map[string]string{}
 	for _, status := range []RunStatus{RunStatusRunning, RunStatusCompleted, RunStatusFailed} {
@@ -503,8 +509,8 @@ func TestSharedRunStore_OlderNodeKeepsTheOlderFormUntilItIsGone(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, want[runID], got.InlineContent, "the older node reads it")
 	}
-	require.ErrorIs(t, store.convertTexts(ctx), errSealedTextNotAllowed)
-	keyless := openClusterRunStore(t, dsn, nil)
+	require.ErrorIs(t, store.convertTexts(ctx), errSealedFormNotAllowed)
+	keyless := openClusterRunStore(t, keylessStorage, nil)
 	require.ErrorIs(t, keyless.CreateRun(commandRun("run-keyless", "echo "+value, RunStatusRunning)), errQueueKeyUnavailable)
 	runs, err := previous.ListRuns("tenant-x", 10, 0)
 	require.NoError(t, err)
@@ -530,5 +536,5 @@ func TestSharedRunStore_OlderNodeKeepsTheOlderFormUntilItIsGone(t *testing.T) {
 	}
 	var floor int
 	require.NoError(t, db.QueryRow(`SELECT min_node_version FROM cfgms_schema_version WHERE id = 1`).Scan(&floor))
-	assert.Equal(t, 2, floor, "the version gate refuses a node that does not read them from here on")
+	assert.Equal(t, 4, floor, "the version gate refuses a node that does not read them from here on")
 }

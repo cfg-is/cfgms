@@ -49,9 +49,13 @@ func (s *RunStoreSQL) ReplaceText(ctx context.Context, runID, old, sealed string
 		WHERE run_id = ? AND inline_content = ?`, sealed, runID, old); err != nil {
 		return fmt.Errorf("run store: replace command text: %w", err)
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO script_run_text_erase (id, compacted) VALUES (1, 0)
-		ON CONFLICT (id) DO UPDATE SET compacted = 0`); err != nil {
-		return fmt.Errorf("run store: record that the database has to be compacted: %w", err)
+	for _, statement := range []string{
+		`INSERT INTO script_run_text_erase (id, compacted) VALUES (1, 0) ON CONFLICT (id) DO UPDATE SET compacted = 0`,
+		`INSERT INTO script_run_text_replaced (id) VALUES (1) ON CONFLICT (id) DO NOTHING`,
+	} {
+		if _, err := tx.ExecContext(ctx, statement); err != nil {
+			return fmt.Errorf("run store: record that the database has to be compacted: %w", err)
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("run store: replace command text: %w", err)
@@ -71,7 +75,20 @@ const (
 	// eraseLockWaitMillis is how long eraseReplaced waits for a lock. Other writers
 	// wait as long while the write-ahead log is emptied.
 	eraseLockWaitMillis = 2000
+
+	// The values of script_run_text_erase.compacted. The previous version of the
+	// controller reads the column as a boolean, so it never holds another value. Every
+	// replacement sets eraseDueAll, also that of a trigger configuration, which the
+	// trigger store of the same file makes at any time (SQLiteTriggerStore.ReplaceConfig
+	// in pkg/storage/providers/sqlite). It also adds the row of script_run_text_replaced,
+	// which compact removes before it starts and looks for when it is done.
+	eraseDueAll    = 0
+	eraseCompacted = 1
 )
+
+// errReplacedMeanwhile means that a value was replaced while the file was compacted, so
+// it has to be compacted again.
+var errReplacedMeanwhile = errors.New("run store: another stored value was replaced while the database was compacted")
 
 // eraseReplaced rewrites the database file without its free space, where SQLite
 // keeps the bytes of overwritten texts, and empties the write-ahead log.
@@ -104,8 +121,22 @@ func (s *RunStoreSQL) eraseReplaced(ctx context.Context) error {
 	if err := truncateWAL(ctx, conn); err != nil {
 		return fmt.Errorf("run store: empty the write-ahead log: %w", err)
 	}
-	if _, err := conn.ExecContext(ctx, `DELETE FROM script_run_text_erase`); err != nil {
+	return moveErase(ctx, conn, `DELETE FROM script_run_text_erase WHERE compacted = ?`, eraseCompacted)
+}
+
+// moveErase runs a statement that changes script_run_text_erase from the state the
+// caller left it in. It returns errReplacedMeanwhile when a replacement changed it since.
+func moveErase(ctx context.Context, conn *sql.Conn, statement string, args ...any) error {
+	res, err := conn.ExecContext(ctx, statement, args...)
+	if err != nil {
 		return fmt.Errorf("run store: record that the database is compacted: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("run store: record that the database is compacted: %w", err)
+	}
+	if n == 0 {
+		return errReplacedMeanwhile
 	}
 	return nil
 }
@@ -113,10 +144,12 @@ func (s *RunStoreSQL) eraseReplaced(ctx context.Context) error {
 // eraseDue reports whether eraseReplaced has work left for this start, and whether
 // the file is compacted and only the write-ahead log is left.
 func (s *RunStoreSQL) eraseDue(ctx context.Context, conn *sql.Conn) (due, compacted bool, err error) {
-	err = conn.QueryRowContext(ctx, `SELECT compacted FROM script_run_text_erase`).Scan(&compacted)
+	state := eraseDueAll
+	err = conn.QueryRowContext(ctx, `SELECT compacted FROM script_run_text_erase`).Scan(&state)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, false, nil
 	}
+	compacted = state == eraseCompacted
 	return err == nil && (compacted || !s.tooLargeToCompact), compacted, err
 }
 
@@ -144,13 +177,14 @@ func (s *RunStoreSQL) compact(ctx context.Context, conn *sql.Conn) error {
 		return fmt.Errorf("run store: the command texts are encrypted, but at %d MiB the database file is too large "+
 			"to be compacted while the controller runs; its free space may hold older bytes", size>>20)
 	}
+	if _, err := conn.ExecContext(ctx, `DELETE FROM script_run_text_replaced`); err != nil {
+		return fmt.Errorf("run store: compact the database: %w", err)
+	}
 	if _, err := conn.ExecContext(ctx, `VACUUM`); err != nil {
 		return fmt.Errorf("run store: compact the database: %w", err)
 	}
-	if _, err := conn.ExecContext(ctx, `UPDATE script_run_text_erase SET compacted = 1`); err != nil {
-		return fmt.Errorf("run store: record that the database is compacted: %w", err)
-	}
-	return nil
+	return moveErase(ctx, conn, `UPDATE script_run_text_erase SET compacted = ?
+		WHERE NOT EXISTS (SELECT 1 FROM script_run_text_replaced)`, eraseCompacted)
 }
 
 func truncateWAL(ctx context.Context, conn *sql.Conn) error {

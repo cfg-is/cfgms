@@ -397,8 +397,9 @@ func NewRunStoreSQLFromDSN(dsn string) (*RunStoreSQL, error) {
 	return NewRunStoreSQL(db), nil
 }
 
-// Init creates the script_runs, script_run_jobs, execution_grants and
-// script_run_text_erase tables and their indexes if they do not already exist. Safe to call multiple times (idempotent).
+// Init creates the script_runs, script_run_jobs, execution_grants, script_run_text_erase
+// and script_run_text_replaced tables and their indexes if they do not already exist. Safe
+// to call multiple times (idempotent).
 func (s *RunStoreSQL) Init(_ context.Context) error {
 	const createRuns = `
 CREATE TABLE IF NOT EXISTS script_runs (
@@ -458,14 +459,22 @@ CREATE TABLE IF NOT EXISTS execution_grants (
 );`
 	const createGrantsIndex = `
 CREATE INDEX IF NOT EXISTS idx_eg_device ON execution_grants(device_id, execution_id);`
-	// One row while the database file still has to be compacted (eraseReplaced).
+	// script_run_text_erase has one row while the database file still has to be compacted
+	// (eraseReplaced), script_run_text_replaced when something was replaced since that
+	// last began. The SQLite provider's schema (pkg/storage/providers/sqlite) repeats both
+	// definitions for its trigger store; they must stay the same.
 	const createTextErase = `
 CREATE TABLE IF NOT EXISTS script_run_text_erase (
     id        INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
     compacted INTEGER NOT NULL
 );`
+	const createTextReplaced = `
+CREATE TABLE IF NOT EXISTS script_run_text_replaced (
+    id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1)
+);`
 
-	for _, stmt := range []string{createRuns, createJobs, createJobsIndex, createGrants, createGrantsIndex, createTextErase} {
+	for _, stmt := range []string{createRuns, createJobs, createJobsIndex, createGrants, createGrantsIndex,
+		createTextErase, createTextReplaced} {
 		if _, err := s.db.Exec(stmt); err != nil {
 			return fmt.Errorf("run store init: %w", err)
 		}
