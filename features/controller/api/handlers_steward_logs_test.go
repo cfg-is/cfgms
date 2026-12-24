@@ -593,6 +593,6 @@ func moveRecord(t *testing.T, f *stewardReadFixture, moves ...business.StewardTe
 	t.Helper()
 	st, _ := newTestStewardDurableStore(t)
 	seedSteward(t, st, &business.StewardRecord{ID: f.clientSteward, TenantID: stewardReadClient, Status: business.StewardStatusActive,
-		TenantMoves: []business.StewardTenantMove{move}})
+		TenantMoves: moves})
 	f.server.controllerService.SetStewardStore(st)
 }
