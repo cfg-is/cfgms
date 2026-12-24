@@ -1354,7 +1354,7 @@ func newCertificateServices(cfg *config.Config, logger logging.Logger, storageMa
 	if cfg.Certificate.ClientCertValidityDays > 0 {
 		certProvisioningService.SetCertificateDefaults(
 			cfg.Certificate.ClientCertValidityDays,
-			cfg.Certificate.Server.Organization,
+			cfg.Certificate.ServerOrDefault().Organization,
 		)
 	}
 	return certManager, certProvisioningService, signingMigrationSvc, nil
@@ -2780,6 +2780,8 @@ func (w *apiWiring) wireWorkflow() error {
 		ResumeGuard:        s.httpServer.ResumeRunGuard,
 		EndRunBinding:      s.httpServer.EndResumedRun,
 		Runs:               s.runManager,
+
+		DeliverStewardConfig: s.httpServer.SyncStewardConfigForWorkflow,
 	})
 	w.workflowHandler = workflowHandler
 	// Issue #5562: converge the tenants' declared m365-entra-user/-group resources
@@ -3344,6 +3346,11 @@ type workflowScriptDeps struct {
 	// Runs records the run a script's one-step workflow starts (its run step). When
 	// nil such a step refuses to run.
 	Runs *controllerrun.Manager
+	// DeliverStewardConfig delivers a steward's configuration after a step changed it
+	// (api.Server.SyncStewardConfigForWorkflow). It reads the API server's command store
+	// and publisher at each call. When nil the save=deploy fan-out is the only delivery,
+	// and a steward that is not connected misses it.
+	DeliverStewardConfig workflownodes.DeliverConfigFunc
 }
 
 // newWorkflowScriptExecutor builds the script step executor from the queue,
@@ -3429,8 +3436,8 @@ func initializeWorkflowHandler(
 
 	configStore := storageManager.GetConfigStore()
 
-	setHARoleExecutor := workflownodes.NewSetHARoleNodeExecutor(configStore, configService)
-	moveResourceToClusterExecutor := workflownodes.NewMoveResourceToClusterNodeExecutor(configStore, configService)
+	setHARoleExecutor := workflownodes.NewSetHARoleNodeExecutor(configStore, configService, scriptDeps.DeliverStewardConfig)
+	moveResourceToClusterExecutor := workflownodes.NewMoveResourceToClusterNodeExecutor(configStore, configService, scriptDeps.DeliverStewardConfig)
 	// The approval store is the durable home of approval gates (Issue #4609); a nil
 	// store (provider without one) makes approval steps fail with a clear error.
 	engineOpts := []workflow.EngineOption{}
@@ -5974,6 +5981,8 @@ func (s *Server) handleEventFromProvider(ctx context.Context, event *controlplan
 	case controlplaneTypes.EventObserveSweepRequest:
 		return s.handleObserveSweepRequest(ctx, event)
 	case controlplaneTypes.EventCommandCompleted, controlplaneTypes.EventCommandFailed:
+		// The steward's report settles the delivery of a sync_config; never fails the event.
+		service.ConfirmConfigSync(ctx, s.commandStoreOrNil(), s.logger, event)
 		// Convergence signals: measured off the command id; never fails the event.
 		s.observeConvergence(ctx, event)
 	default:

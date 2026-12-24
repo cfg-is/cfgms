@@ -580,7 +580,7 @@ func TestHandlersStewardsChar_Logs_FlushFailure_500(t *testing.T) {
 	assert.Equal(t, "QUERY_ERROR", handlersstewardsCharErrCode(t, rec))
 }
 
-func TestHandlersStewardsChar_UpdateConfig_WithPublisher_ReportsDeliveredRecord(t *testing.T) {
+func TestHandlersStewardsChar_UpdateConfig_WithPublisher_ReportsSentRecord(t *testing.T) {
 	server := setupTestServer(t)
 	cp, store := newSyncRecorder(t, server)
 	req := httptest.NewRequest(http.MethodPut, "/c", bytes.NewReader(validCfgUploadBody("char-deliver")))
@@ -591,13 +591,15 @@ func TestHandlersStewardsChar_UpdateConfig_WithPublisher_ReportsDeliveredRecord(
 	handlersstewardsCharData(t, rec, &data)
 	commandID, _ := data["command_id"].(string)
 	require.NotEmpty(t, commandID)
-	assert.Equal(t, string(business.DeliveryStatusDelivered), data["delivery_status"])
+	assert.Equal(t, string(business.DeliveryStatusPending), data["delivery_status"])
+	assert.Equal(t, business.DeliveryDetailSentAwaitingSteward, data["delivery_detail"])
 	assert.NotContains(t, data, "status")
 	assert.Equal(t, []string{"char-deliver"}, cp.ReceivedIDs())
 
 	got, err := store.GetCommandRecord(context.Background(), commandID)
 	require.NoError(t, err)
-	assert.Equal(t, business.DeliveryStatusDelivered, got.DeliveryStatus)
+	assert.Equal(t, business.DeliveryStatusPending, got.DeliveryStatus)
+	assert.Equal(t, business.DeliveryDetailSentAwaitingSteward, got.DeliveryDetail)
 	assert.Equal(t, "tenant-a", got.TenantID)
 	assert.Equal(t, "scoped-admin", got.IssuedBy)
 }

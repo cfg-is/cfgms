@@ -5,6 +5,7 @@
 package client
 
 import (
+	"errors"
 	"fmt"
 	"time"
 
@@ -41,6 +42,20 @@ const logConfigApplyStopping = "Config application skipped: the client is stoppi
 // logConfigChangedDuringRun is the Debug message of a steward version or
 // launcher step skipped because the config it belongs to is no longer in force.
 const logConfigChangedDuringRun = "The config in force changed; the remaining convergence steps of the previous one are skipped"
+
+// errConfigApplyStopping is the error of a config sync or removal whose result was not
+// applied because the client stops: the steward must not report the command that asked for
+// it completed. The controller sends it again when the steward connects.
+var errConfigApplyStopping = errors.New("configuration not applied: the client is stopping")
+
+// logConfigSyncFailure logs err, the failure of a config sync no command waits for, with
+// log. A client that stops is not a failure and is logged at Debug level.
+func (c *TransportClient) logConfigSyncFailure(log func(msg string, keysAndValues ...interface{}), msg string, err error) {
+	if errors.Is(err, errConfigApplyStopping) {
+		log = c.logger.Debug
+	}
+	log(msg, "error", logging.SanitizeLogValue(err.Error()))
+}
 
 // lockConfigApply takes configApplyMu and reports whether the application may
 // run. It does not take a context: a config application waits for the one in
@@ -120,7 +135,8 @@ func (c *TransportClient) staleConfigFetch(seq uint64, commandID, version string
 // the configuration it had in force (dropAppliedConfiguration) and the sync
 // succeeds. Every other failure (an unknown steward, a cross-tenant refusal, a
 // controller fault, a transport error, a missing session, a signature failure)
-// keeps the configuration in force and fails the sync.
+// keeps the configuration in force and fails the sync. So does a client that stops
+// before it can drop the configuration (errConfigApplyStopping).
 func (c *TransportClient) handleConfigRetrievalError(commandID string, seq uint64, err error) error {
 	if status.Code(err) != codes.NotFound {
 		c.logger.Error("Failed to retrieve configuration",
@@ -133,7 +149,7 @@ func (c *TransportClient) handleConfigRetrievalError(commandID string, seq uint6
 	// (ordered by fetch, a newer fetch's declaration wins).
 	c.launcherConverge.observeFetched(seq, "", false)
 	if !c.lockConfigApply() {
-		return nil
+		return errConfigApplyStopping
 	}
 	defer c.configApplyMu.Unlock()
 	if c.staleConfigFetch(seq, commandID, "") {
