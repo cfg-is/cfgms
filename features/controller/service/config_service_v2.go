@@ -572,7 +572,7 @@ func (s *ConfigurationServiceV2) GetConfiguration(ctx context.Context, req *cont
 	}
 	s.logger.Debug("Configuration request received", "steward_id", logging.SanitizeLogValue(req.StewardId), "modules", sanitizedModules)
 
-	tenantID, refusal, err := s.configurationTenant(ctx, req.StewardId)
+	ctx, tenantID, refusal, err := s.configurationTenant(ctx, req.StewardId)
 	if err != nil {
 		return nil, err
 	}
@@ -632,46 +632,48 @@ func (s *ConfigurationServiceV2) GetConfiguration(ctx context.Context, req *cont
 }
 
 // configurationTenant returns the tenant whose configuration GetConfiguration resolves
-// for stewardID, or the response that refuses the request. Per-steward config lives under
-// the steward's own tenant, so the steward's recorded tenant decides, not the ctx tenant,
-// which the mTLS-authenticated data-plane sync path does not set (Issue #1572). When the
-// recorded tenant cannot be read it returns an error, so that a steward is not given the
+// for stewardID and the context to resolve it under (configurationReadContext), or the
+// response that refuses the request. Per-steward config lives under the steward's own
+// tenant, so the steward's recorded tenant decides, not the ctx tenant, which the
+// mTLS-authenticated data-plane sync path does not set (Issue #1572). When the recorded
+// tenant cannot be read it returns an error, so that a steward is not given the
 // configuration of a tenant it may have left.
-func (s *ConfigurationServiceV2) configurationTenant(ctx context.Context, stewardID string) (tenantID string, refusal *controller.ConfigResponse, err error) {
+func (s *ConfigurationServiceV2) configurationTenant(ctx context.Context, stewardID string) (readCtx context.Context, tenantID string, refusal *controller.ConfigResponse, err error) {
 	if s.controllerSvc == nil {
 		// No substituted tenant: with neither a known steward nor a context tenant
 		// there is nothing to resolve the configuration under.
 		tenantID, _ = extractTenantID(ctx)
 		if tenantID == "" {
-			return "", refusedConfig(common.Status_NOT_FOUND, "Steward not found"), nil
+			return ctx, "", refusedConfig(common.Status_NOT_FOUND, "Steward not found"), nil
 		}
-		return tenantID, nil, nil
+		return ctx, tenantID, nil, nil
 	}
 
 	stewardInfo, exists, err := s.controllerSvc.stewardInfoChecked(ctx, stewardID)
 	if err != nil {
-		return "", nil, err
+		return ctx, "", nil, err
 	}
 	if !exists {
 		s.logger.Warn("Configuration request from unknown steward", "steward_id", logging.SanitizeLogValue(stewardID))
-		return "", refusedConfig(common.Status_NOT_FOUND, "Steward not found"), nil
+		return ctx, "", refusedConfig(common.Status_NOT_FOUND, "Steward not found"), nil
 	}
 
 	// Cross-tenant guard: a caller presenting an explicit, non-empty tenant
-	// context must match the steward's tenant. The data-plane sync path
-	// (steward authenticated by its mTLS CN) carries no tenant context and
+	// context must be allowed to read the steward's tenant. The data-plane sync
+	// path (steward authenticated by its mTLS CN) carries no tenant context and
 	// is trusted to resolve to the steward's own tenant. (Issue #1572)
-	if reqTenant, denied := tenantGuardDenies(ctx, stewardInfo.TenantID); denied {
+	readCtx, reqTenant, denied := s.configurationReadContext(ctx, stewardInfo.TenantID)
+	if denied {
 		s.logger.Warn("Configuration request cross-tenant access denied",
 			"steward_id", logging.SanitizeLogValue(stewardID),
 			"steward_tenant", logging.SanitizeLogValue(stewardInfo.TenantID),
 			"request_tenant", logging.SanitizeLogValue(reqTenant))
-		return "", refusedConfig(common.Status_UNAUTHORIZED, "Cross-tenant access denied"), nil
+		return ctx, "", refusedConfig(common.Status_UNAUTHORIZED, "Cross-tenant access denied"), nil
 	}
 	if stewardInfo.TenantID == "" {
-		return "", refusedConfig(common.Status_NOT_FOUND, "Steward not found"), nil
+		return ctx, "", refusedConfig(common.Status_NOT_FOUND, "Steward not found"), nil
 	}
-	return stewardInfo.TenantID, nil, nil
+	return readCtx, stewardInfo.TenantID, nil, nil
 }
 
 // refusedConfig is the GetConfiguration response that carries a status and no
@@ -855,11 +857,13 @@ func (s *ConfigurationServiceV2) SetConfiguration(ctx context.Context, tenantID,
 //
 // tenantID is trusted as given only when stewardID is empty (a tenant-only
 // cascade, e.g. GET /api/v1/tenants/{id}/reboot-window, where there is no
-// steward resource to resolve an owner for) or when the steward is not known to
-// the live registry. When stewardID names a live steward, its tenant is
-// resolved authoritatively here — mirroring GetConfiguration's guard (Issue #1572)
-// — rather than trusting the tenantID a caller supplies; when its recorded tenant
-// cannot be read, an error is returned.
+// steward resource to resolve an owner for). When stewardID names a live
+// steward, its tenant is resolved authoritatively here — mirroring
+// GetConfiguration's guard (Issue #1572) — rather than trusting the tenantID a
+// caller supplies; when its recorded tenant cannot be read, an error is returned.
+// For a steward the live registry does not know, tenantID is the tenant to
+// resolve. Either way the caller must be allowed to read that tenant: its own or,
+// with a tenant scope, a descendant of it (configurationReadContext).
 //
 // Before Issue #4346 this was a bare passthrough with no check at all: its
 // caller, handleGetEffectiveConfig, set tenantID from the caller's OWN session
@@ -872,15 +876,17 @@ func (s *ConfigurationServiceV2) GetEffectiveConfiguration(ctx context.Context, 
 			return nil, err
 		}
 		if exists {
-			if reqTenant, denied := tenantGuardDenies(ctx, stewardInfo.TenantID); denied {
-				s.logger.Warn("Effective configuration request cross-tenant access denied",
-					"steward_id", logging.SanitizeLogValue(stewardID),
-					"steward_tenant", logging.SanitizeLogValue(stewardInfo.TenantID),
-					"request_tenant", logging.SanitizeLogValue(reqTenant))
-				return nil, fmt.Errorf("cross-tenant access denied for steward %s", logging.SanitizeLogValue(stewardID))
-			}
 			tenantID = stewardInfo.TenantID
 		}
+		readCtx, reqTenant, denied := s.configurationReadContext(ctx, tenantID)
+		if denied {
+			s.logger.Warn("Effective configuration request cross-tenant access denied",
+				"steward_id", logging.SanitizeLogValue(stewardID),
+				"steward_tenant", logging.SanitizeLogValue(tenantID),
+				"request_tenant", logging.SanitizeLogValue(reqTenant))
+			return nil, fmt.Errorf("cross-tenant access denied for steward %s", logging.SanitizeLogValue(stewardID))
+		}
+		ctx = readCtx
 	}
 	return s.resolveCascade(ctx, tenantID, stewardID)
 }
@@ -1274,4 +1280,40 @@ func tenantGuardDenies(ctx context.Context, stewardTenant string) (reqTenant str
 	default:
 		return tenant, tenant != stewardTenant
 	}
+}
+
+// configurationReadContext decides whether the caller in ctx may read the configuration of
+// a steward in stewardTenant, and returns the context to resolve it under. It is
+// tenantGuardDenies, wider for reads only: a caller whose tenant scope is an ancestor of
+// stewardTenant may read too (ADR-025, Decision 1). The config router refuses a tenant
+// scope the documents of its descendants, so that caller's read resolves under the scope
+// of the steward's own tenant. reqTenant names the caller's tenant for logging.
+func (s *ConfigurationServiceV2) configurationReadContext(ctx context.Context, stewardTenant string) (readCtx context.Context, reqTenant string, denied bool) {
+	reqTenant, denied = tenantGuardDenies(ctx, stewardTenant)
+	if !denied || !s.ancestorScopeMayRead(ctx, stewardTenant) {
+		return ctx, reqTenant, denied
+	}
+	return context.WithValue(ctx, ctxkeys.TenantScopeKey, ctxkeys.NewTenantScope(stewardTenant)), reqTenant, false
+}
+
+// ancestorScopeMayRead reports whether ctx carries the scope of a tenant above
+// stewardTenant whose access extends to its descendants. The root tenant's does not
+// (ADR-025, Decision 1), nor does one under an exact-tenant lock that excludes
+// stewardTenant. A context with only a bare ctxkeys.TenantID never qualifies, and a failed
+// tenant lookup refuses.
+func (s *ConfigurationServiceV2) ancestorScopeMayRead(ctx context.Context, stewardTenant string) bool {
+	scope, _ := ctx.Value(ctxkeys.TenantScopeKey).(ctxkeys.TenantScope)
+	if !scope.IsTenant() || scope.Path() == "" || ctxkeys.ExactTenantLockExcludes(ctx, stewardTenant) {
+		return false
+	}
+	tenants := s.storageManager.GetTenantStore()
+	caller, err := tenants.GetTenant(ctx, scope.Path())
+	if err != nil {
+		s.logger.Warn("Caller tenant lookup failed; denying",
+			"request_tenant", logging.SanitizeLogValue(scope.Path()),
+			"error", logging.SanitizeLogValue(err.Error()))
+		return false
+	}
+	return caller.ParentID != "" &&
+		tenantSubtreeContains(ctx, tenants.IsTenantAncestor, s.logger, scope.Path(), stewardTenant)
 }

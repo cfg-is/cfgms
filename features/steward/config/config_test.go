@@ -16,6 +16,8 @@ import (
 
 	"github.com/cfgis/cfgms/features/modules/stdlib/script"
 	"github.com/cfgis/cfgms/pkg/security"
+	"github.com/cfgis/cfgms/pkg/testutil"
+	"github.com/cfgis/cfgms/pkg/testutil/logcapture"
 )
 
 func TestLoadConfiguration(t *testing.T) {
@@ -1506,4 +1508,81 @@ func TestLoadConfiguration_RecordsLoadedBootConfig(t *testing.T) {
 	_, err := LoadConfiguration(path)
 	require.NoError(t, err)
 	assert.True(t, security.IsProtectedBootConfigPath(path))
+}
+
+func TestFindCandidate(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "steward.cfg")
+	require.NoError(t, os.WriteFile(file, nil, 0o600))
+
+	t.Run("present", func(t *testing.T) {
+		found, err := findCandidate(file)
+		require.NoError(t, err)
+		assert.True(t, found)
+	})
+	for name, path := range map[string]string{
+		"absent file":                filepath.Join(dir, "other.cfg"),
+		"absent directory":           filepath.Join(dir, "none", "steward.cfg"),
+		"parent is a regular file":   filepath.Join(file, "steward.cfg"),
+		"ancestor is a regular file": filepath.Join(file, ".config", "steward.cfg"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			found, err := findCandidate(path)
+			require.NoError(t, err)
+			assert.False(t, found)
+		})
+	}
+
+	unreachable := func(t *testing.T, path string) {
+		t.Helper()
+		found, err := findCandidate(path)
+		assert.False(t, found)
+		require.Error(t, err)
+		assert.NotErrorIs(t, err, ErrNoConfiguration)
+	}
+	t.Run("file is a link to a missing target", func(t *testing.T) {
+		link := filepath.Join(dir, "linked.cfg")
+		testutil.MakeDanglingLink(t, link)
+		unreachable(t, link)
+	})
+	t.Run("directory is a link to a missing target", func(t *testing.T) {
+		link := filepath.Join(dir, "cfgms")
+		testutil.MakeDanglingLink(t, link)
+		unreachable(t, filepath.Join(link, "steward.cfg"))
+	})
+	t.Run("ancestor is a link to a missing target", func(t *testing.T) {
+		link := filepath.Join(dir, "etc")
+		testutil.MakeDanglingLink(t, link)
+		unreachable(t, filepath.Join(link, "cfgms", "steward.cfg"))
+	})
+	t.Run("directory is a link to an empty directory", func(t *testing.T) {
+		link := filepath.Join(dir, "mounted")
+		testutil.MakeDirLink(t, t.TempDir(), link)
+		found, err := findCandidate(filepath.Join(link, "steward.cfg"))
+		require.NoError(t, err)
+		assert.False(t, found)
+	})
+}
+
+// TestLoadConfiguration_ReachableFileWinsOverUnreachableOne keeps the search
+// order working when an earlier candidate cannot be reached, and says so in the
+// log.
+func TestLoadConfiguration_ReachableFileWinsOverUnreachableOne(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	testutil.MakeDanglingLink(t, filepath.Join(dir, security.BootConfigFileNames()[0]))
+	_, err := LoadConfiguration("")
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, ErrNoConfiguration)
+
+	require.NoError(t, os.WriteFile(security.BootConfigFileName, []byte("steward:\n  id: from-second\n"), 0o600))
+	readLogs := logcapture.Start(t, "steward-config")
+	cfg, err := LoadConfiguration("")
+	require.NoError(t, err)
+	assert.Equal(t, "from-second", cfg.Steward.ID)
+
+	logged := logcapture.With(readLogs(), "WARN", "a higher-priority steward configuration file cannot be reached; settings in it have no effect")
+	require.Len(t, logged, 1)
+	assert.Contains(t, logged[0].Fields["loaded_path"], security.BootConfigFileName)
+	assert.Contains(t, logged[0].Fields["error"], security.BootConfigFileNames()[0], "the Warn names the file that was passed over")
 }

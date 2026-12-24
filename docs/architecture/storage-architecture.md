@@ -267,7 +267,7 @@ Per ADR-003, the providers and interfaces above are **not all implemented today*
 
 On Linux and macOS the SQLite provider creates the database file and its `-wal` / `-shm` side files `0600`. An existing database file keeps its current mode. The controller's other SQLite databases (fleet DNA, run store, tag store, entity graph) are created with the same modes through `pkg/storage/sqlitefile`; the fleet DNA data directory is created `0700`.
 
-Every connection to the SQLite business database waits up to 10 minutes for the write lock (`sqlitefile.LockWait`; 2 seconds while the run store empties the write-ahead log), because the controller compacts that file while it runs (see [Command Text in the Run Store](controller-operating-model.md#command-text-in-the-run-store)); the lock is not free before the compaction is over. A write that has to end earlier gets a context with a deadline and fails when it passes; if that happens just as the write takes effect, it is stored all the same. The stores of the runs and of the batch jobs do not pass a deadline on. SQLite does not wait for a transaction that has read before it writes: it fails as soon as another connection holds the lock. Such a transaction therefore takes the lock at its start, through `sqlitefile.InImmediateTx`. The schema initialization, which rarely has something to write, does so only after a first try that found the lock held.
+Every connection to the SQLite business database waits up to 10 minutes for the write lock (`sqlitefile.LockWait`; 2 seconds while the run store empties the write-ahead log), because the controller compacts that file while it runs (see [Command Text in the Run Store](controller-operating-model.md#command-text-in-the-run-store)); the lock is not free before the compaction is over. A request to the API that can write does not wait for the lock: the controller refuses it after 5 seconds. A write that has to end earlier gets a context with a deadline and fails when it passes; if that happens just as the write takes effect, it is stored all the same. The stores of the runs and of the batch jobs do not pass a deadline on. SQLite does not wait for a transaction that has read before it writes: it fails as soon as another connection holds the lock. Such a transaction therefore takes the lock at its start, through `sqlitefile.InImmediateTx`. The schema initialization, which rarely has something to write, does so only after a first try that found the lock held.
 
 ### CommandStore (Issue #665; delivery lifecycle: Issue #3757, ADR-031 Decision 2)
 
@@ -278,14 +278,16 @@ independent lifecycles on the same `CommandRecord`:
   has executed the command: `pending` → `executing` → `completed` / `failed` /
   `cancelled`. Owned and transitioned by `features/steward/commands.Handler` on
   the steward side.
-- **Delivery status** (`DeliveryStatus`, Issue #3757) — whether the *dispatching
-  controller* has gotten the command onto the wire to that steward at all:
-  `pending` → `delivered` → `acknowledged`, with terminal failures recorded
-  distinctly as `failed`. Owned and transitioned by the controller (e.g.
+- **Delivery status** (`DeliveryStatus`, Issue #3757) — whether the command
+  reached the steward: `pending` → `delivered` → `acknowledged`, with terminal
+  failures recorded distinctly as `failed` or `rejected`. `delivered` means that the
+  dispatching controller's send succeeded. A `sync_config` row skips it: it stays
+  `pending` until the steward reports that it ran the sync and is then `acknowledged`
+  (see [Controller operating model](controller-operating-model.md)). Owned and transitioned by the controller (e.g.
   `handleConfigPush` in `features/controller/api`).
 
 The two are orthogonal: a record can be execution-`pending` and
-delivery-`delivered` (the steward has it but hasn't started on it yet), or
+delivery-`delivered` (sent to the steward, no outcome reported yet), or
 execution-`completed` with delivery history irrelevant on the steward's own
 copy of the record (a steward only ever writes its own execution status).
 
@@ -361,8 +363,9 @@ copy of the record (a steward only ever writes its own execution status).
   for in-flight cancellation — durable state is entirely in the store.
 
 **Status values**: execution `pending` → `executing` → `completed` / `failed` /
-`cancelled`. Delivery `pending` → `delivered` → `acknowledged`, or `pending` →
-`failed` (terminal).
+`cancelled`. Delivery `pending` → `delivered` → `acknowledged`, `pending` →
+`acknowledged` for a `sync_config` row, or `failed` / `rejected`. `acknowledged` and
+`rejected` are never left again.
 
 **Implementations**:
 - `pkg/storage/providers/sqlite`: `commands` and `command_transitions` tables in

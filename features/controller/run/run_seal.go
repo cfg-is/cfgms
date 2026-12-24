@@ -41,13 +41,10 @@ func (k *queueKeys) sealRunText(runID, tenantID, text string) (string, error) {
 // NewSealedRunStoreSQL returns store with the command text of its runs encrypted.
 // secrets holds the controller secret the key is derived from; without it an
 // inline command run is not stored. The store also compacts its database file when that is
-// due; onCompaction, which may be nil, gets the start and the end of each compaction, on
-// the goroutine that compacts. Closing the store closes the one it wraps.
-func NewSealedRunStoreSQL(store *RunStoreSQL, secrets secretsif.SecretStore, logger logging.Logger, onCompaction func(CompactionEvent)) RunStore {
+// due, with hooks. Closing the store closes the one it wraps.
+func NewSealedRunStoreSQL(store *RunStoreSQL, secrets secretsif.SecretStore, logger logging.Logger, hooks CompactionHooks) RunStore {
 	store.compactor.logger = loggerOrNoop(logger)
-	if onCompaction != nil {
-		store.compactor.observe = onCompaction
-	}
+	store.compactor.setHooks(hooks)
 	return newSealedRunStore(store, secrets, logger, defaultConversionPace)
 }
 

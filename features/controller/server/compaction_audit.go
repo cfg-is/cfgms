@@ -21,9 +21,18 @@ const (
 )
 
 // compactionAuditTimeout bounds how long an event waits for a place in the audit queue.
-// The entry itself is written in the background, which may have to wait for the compaction
-// to release the write lock.
+// The entry itself is written in the background.
 const compactionAuditTimeout = 5 * time.Second
+
+// compactionHooks connect the compaction of the database file, which holds its write lock
+// for minutes on a large file, to the API: no request that can write meets the lock. The
+// audit trail of a controller with such a file is in flat files and goes on.
+func (s *Server) compactionHooks(logger logging.Logger) controllerrun.CompactionHooks {
+	return controllerrun.CompactionHooks{
+		Pause:   s.httpServer.PauseChanges,
+		Observe: compactionAudit(s.auditManager, logger),
+	}
+}
 
 // compactionAudit returns the observer that records the start and the end of each
 // compaction. The events hold durations, sizes and the kind of a failure only.

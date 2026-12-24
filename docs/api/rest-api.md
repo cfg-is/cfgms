@@ -115,6 +115,16 @@ Most JSON handlers use the wrappers below. Binary/download, WebSocket and some n
 }
 ```
 
+### Pauses for Changes
+
+A single-node controller compacts its database file when encrypted values have replaced
+older ones (see [Command Text in the Run Store](../architecture/controller-operating-model.md#command-text-in-the-run-store)).
+While it waits for the changes in progress, and until it is over, a request that can change
+something and every authenticated request in a session, also one that only reads, wait for
+up to 5 seconds and are then answered with `503`, the code `CHANGES_PAUSED` and
+`Retry-After` in seconds. Such a request was not carried out and can be sent again. A
+session stays valid; a logout that is answered this way has not ended it.
+
 ## Endpoints
 
 This is an integration/behavior guide, not a second exhaustive schema catalog.
@@ -213,7 +223,7 @@ List registered stewards. The returned set depends on the session's tenant scope
 
 Use the `?q=` selector parameter to narrow further (e.g. `?q=root/msp-a/all` or `?q=name:web-01`). The selector grammar is defined in `features/controller/fleet/selector`; the forms a tenant path may take and how it is refused are in [Tenant-path scoping](../administration/cli-selectors.md#tenant-path-scoping).
 
-**Steward reads by ID need a crossing.** For a root session subject to the boundary, every `GET` under `/api/v1/stewards/{id}` — the steward, `/dna`, `/logs`, `/modules`, `/config`, `/config/effective`, `/connection`, `/tags`, `/compliance`, `/compliance/report`, `/reboot-window` and `/pending-deliveries` — on a steward owned by a tenant below root returns the `401` tenant-crossing challenge (see [Tenant Scope](#tenant-scope)) instead of data, whether the steward is attached to this node or served from the durable record. With an active crossing on the owning MSP or on that client, the request succeeds as for any other caller. A steward unknown to the controller is `404` for every caller, and a tenant-scoped caller still receives `404` for a steward outside its subtree. `/pending-deliveries` lists only the records whose owning tenant the caller can read, so a tenant-scoped caller is not shown a pending push made by a tenant above its own. The same rule applies to `GET /api/v1/compliance/summary`, `GET /api/v1/stewards/refresh/pending`, `POST /api/v1/fleet/resolve` and the live telemetry stream `GET /api/v1/telemetry/ws/{id}`: client-tenant rows are omitted from the lists, and the stream is refused with the challenge, until a crossing is active.
+**Steward reads by ID need a crossing.** For a root session subject to the boundary, every `GET` under `/api/v1/stewards/{id}` — the steward, `/dna`, `/logs`, `/modules`, `/config`, `/config/effective`, `/connection`, `/tags`, `/compliance`, `/compliance/report`, `/reboot-window` and `/pending-deliveries` — on a steward owned by a tenant below root returns the `401` tenant-crossing challenge (see [Tenant Scope](#tenant-scope)) instead of data, whether the steward is attached to this node or served from the durable record. With an active crossing on the owning MSP or on that client, the request succeeds as for any other caller. A steward unknown to the controller is `404` for every caller on each of these routes except `/config` and `/config/effective`, which authorize such an ID against the caller's own tenant. On all of them a tenant-scoped caller still receives `404` for a steward outside its subtree. `/pending-deliveries` lists only the records whose owning tenant the caller can read, so a tenant-scoped caller is not shown a pending push made by a tenant above its own. The same rule applies to `GET /api/v1/compliance/summary`, `GET /api/v1/stewards/refresh/pending`, `POST /api/v1/fleet/resolve` and the live telemetry stream `GET /api/v1/telemetry/ws/{id}`: client-tenant rows are omitted from the lists, and the stream is refused with the challenge, until a crossing is active.
 
 <a id="steward-status"></a>**`status` and `lost`.** A steward that is `lost` in its durable record and has had no contact with the answering controller node since is `lost` in every list, detail, count and selector: this list with and without `?q=`, `GET /api/v1/stewards/{id}`, the `unreachable` count of `GET /api/v1/fleet/health` and every other route that shows a steward's fleet status. This includes the node the steward was last connected to. Two times decide it, both controller times: the time the record became `lost`, and the time this node last received a registration, connection or heartbeat from the steward. `last_seen` is not one of them; for a steward this node served it can be the send time on the steward's clock. A steward whose record another node marked `lost` does not show `lost` here while its last contact with this node is later than that and no older than 60 seconds. A record becomes `lost` when its last heartbeat or connection, received by any controller node, is more than 60 seconds old. The node that last served the steward checks this when it stops hearing from it, and one node of the controller checks all active stewards every 30 seconds, starting 6 minutes after that node started. So a steward that goes silent while its controller node is down becomes `lost` too, and one that moves to another node within 60 seconds stays `active`. See [who writes `lost`](../architecture/controller-operating-model.md#who-writes-lost).
 
@@ -451,10 +461,12 @@ Get configuration for a specific steward.
 **Required permission:** `steward:read-config`
 
 **Tenant scope:** a scoped caller may read configuration only for a steward
-within its own tenant subtree. A steward outside the subtree, or unknown to the
-caller, is rejected with `404 STEWARD_NOT_FOUND` — the same response for both
-cases, so the endpoint cannot be used to probe steward existence across
-tenants. Root/unscoped callers may read any steward's configuration.
+within its own tenant subtree: a steward of the caller's own tenant or of a
+descendant of it. A steward outside the subtree is rejected with
+`404 STEWARD_NOT_FOUND`. A caller confined to the root tenant reads only that
+tenant's own stewards: the root tenant's access does not extend to its
+descendants (ADR-025), and the request is refused. Root/unscoped callers may
+read any steward's configuration.
 
 **Parameters:**
 
@@ -506,6 +518,29 @@ documents in the controller's config store, which the launcher rollout routes
 write; values in git-sourced documents, cluster-policies documents and role
 fragments are ignored.
 
+<a id="config-delivery-status"></a>
+**Delivery:** the write records a `sync_config` delivery and sends it. The response
+names it: `command_id`, `delivery_status` and, when there is one, `delivery_detail`.
+`delivery_status` is normally `pending` at this moment, also when all is well: the
+controller sent the sync and waits for the steward. Read
+`GET /api/v1/commands/{command_id}` to follow it:
+
+| `delivery_status` | `delivery_detail` | Meaning |
+|---|---|---|
+| `pending` | `sent_awaiting_steward` | Sent; the steward has not reported yet. Normal while it fetches and runs the configuration |
+| `pending` | `steward_reported_failure` | The steward could not fetch, verify or read the configuration. The sync is sent again when it connects again |
+| `pending` | `steward_not_connected` or empty | Not sent yet. It is sent when the steward connects |
+| `pending` | `send_failed` | The send failed or its outcome is not known; the controller's log has the reason. It is sent again when the steward connects |
+| `pending` | `covered_by_command:<command ID>` | The sync that was sent for a newer change also brings this one. It is settled with that command |
+| `acknowledged` | | The steward fetched its configuration and ran it. Final. A resource that failed is reported in the steward's configuration status, not here |
+| `rejected` | a reason code | The steward refused the command, or the controller ended the delivery. It is not sent again |
+
+A sync that the steward did not confirm is sent again when it connects again, under a
+command ID that is the `command_id` followed by `~` and eight hex digits. Every
+`sync_config` delivery (config delete, launcher rollout, config push, tag and role
+changes) follows these rules. A delivery recorded by an earlier controller version can
+show `delivered`: sent, not confirmed.
+
 #### DELETE /api/v1/stewards/{id}/config
 
 Delete the steward's own configuration document.
@@ -514,8 +549,9 @@ Delete the steward's own configuration document.
 **Required permission:** `steward:delete-config`
 
 Answers `204` and, as a configuration update does, records a `sync_config`
-delivery for the steward and sends it; a steward that is not connected receives
-it when it reconnects. The steward then pulls its configuration again: it applies
+delivery for the steward and sends it; a steward that is not connected, or whose
+connection had gone silent, receives it when it reconnects (see
+[Delivery](#config-delivery-status)). The steward then pulls its configuration again: it applies
 what its tenants still declare, and when no configuration is left at any level it
 stops enforcing the deleted document (it no longer applies it on convergence,
 stops its monitors and places no launcher it declared). Nothing already applied
@@ -529,13 +565,32 @@ Get the effective (merged/inherited) configuration for a specific steward, resol
 **Authentication:** Required  
 **Required permission:** `steward:read-config`
 
-**Tenant scope:** resolved against the steward's own tenant when the steward is
-known to the controller's in-memory registry; a caller whose tenant differs
-from the steward's owning tenant is rejected, mapped to `500 INTERNAL_ERROR`
-(this check does not distinguish a cross-tenant rejection from a genuine
-resolution failure, unlike the plain GET endpoint above). A steward not yet in
-the registry falls back to resolving under the caller's own tenant, so a
-mismatch cannot disclose another tenant's configuration.
+**Tenant scope:** the same as `GET /api/v1/stewards/{id}/config`: a scoped
+caller may read a steward of its own tenant or of a descendant of it, a
+steward outside that subtree is rejected with `404 STEWARD_NOT_FOUND`, and a
+caller confined to the root tenant reads only that tenant's own stewards. The
+configuration is resolved against the steward's own tenant, whichever of these
+callers asks. A steward ID that the controller has no record of resolves under
+the caller's own tenant.
+
+**Parameters:**
+
+- `id` (path): Steward ID
+
+#### GET /api/v1/stewards/{id}/reboot-window
+
+Get the reboot window in effect for a specific steward, resolved from its
+effective configuration, with its next occurrence and the schedule declared on
+the steward itself.
+
+**Authentication:** Required  
+**Required permission:** `reboot_window:read`
+
+**Tenant scope:** the same as `GET /api/v1/stewards/{id}/config`: a scoped
+caller may read a steward of its own tenant or of a descendant of it, and a
+caller confined to the root tenant reads only that tenant's own stewards. A
+steward outside the caller's subtree, or not in the live registry of the
+controller node that answers, is rejected with `404 STEWARD_NOT_FOUND`.
 
 **Parameters:**
 
@@ -568,7 +623,9 @@ A `selector` field is **required** — there is no implicit "all" default. Use t
 
 A root caller subject to the tenant-crossing boundary also needs an active crossing for the tenant of each matched steward, whatever `tenant_id` the configuration carries (see [Tenant Scope](#tenant-scope)). When one matched steward needs a crossing the caller does not have, the whole push is refused with the tenant-crossing challenge: nothing is recorded and nothing is sent to any steward.
 
-A delivery that was not made during the request can be made later: when the steward connects, or when a controller starts and resumes an interrupted push. For the push of a root caller subject to the boundary, a later delivery to a tenant below root needs a crossing that admits the caller and is active for the steward's tenant at that time. When a steward connects and its pending delivery may not be sent, `GET /api/v1/commands/{id}` shows `delivery_status` `rejected` with one of these values in `delivery_detail`, and the delivery is not sent at a later connect. Push the configuration again.
+Each entry of `deliveries` names the steward, its `command_id` and the delivery `status`, normally `pending` until the steward confirms (see [Delivery](#config-delivery-status)).
+
+A delivery that was not made during the request, or that the steward did not confirm, can be made later: when the steward connects, or when a controller starts and resumes an interrupted push. For the push of a root caller subject to the boundary, a later delivery to a tenant below root needs a crossing that admits the caller and is active for the steward's tenant at that time. When a steward connects and its pending delivery may not be sent, `GET /api/v1/commands/{id}` shows `delivery_status` `rejected` with one of these values in `delivery_detail`, and the delivery is not sent at a later connect. It may have been sent once before, without a confirmation from the steward. Push the configuration again.
 
 | `delivery_detail` | Meaning |
 |---|---|
@@ -989,9 +1046,9 @@ Every run now of a library script by a person carries that person's signature ov
 The run's stored origin records the verified signature (the execution reads do not return it). The run step checks it again when it starts the run: the script version, interpreter, signed values and controller-filled names it starts must be the signed ones and every device it targets must be one of the signed `targets`; otherwise the execution fails with nothing queued (`sign the run again`). It then copies the signature onto each queued command; a queued command's own origin and a relay grant never carry it. The controller sends the person's proof to every target and the steward verifies it itself:
 
 - A steward that is not locked receives the proof (`run_signature_*`, or `webauthn_*` with its roster manifest), the signed `targets`, `nonce` and `expires_at`, the signed parameter values plus, for each name in `controller_parameters`, the value the controller resolved for that device, and the names as `controller_parameters`; the publisher signature is still sent and verified. It is sent only when the steward declares it verifies a person's run (`person_run_verified_v1`); otherwise the job ends `run_unsupported` and nothing is sent. A device that resolves no value for a controller-filled parameter (an optional DNA-bound parameter it lacks) is sent none, and its steward runs the script without it, as a run no person signed would: the signature binds the names the controller fills, not that every device has a value. A value delivered under a name the person neither signed nor listed is still refused.
-- A locked steward that declares it can run a library script while locked receives the proof with exactly the signed parameter values. A locked target that cannot be sent the run ends its job with `locked_run_unsigned` or `locked_run_dna_parameter` ([Run fields for actions](#run-fields-for-actions)).
+- A locked steward that declares it can run a library script while locked receives the proof with exactly the signed parameter values. A locked target that cannot be sent the run ends its job with `locked_run_unsupported` (its version cannot run a library script while locked), `locked_run_unsigned`, `locked_run_dna_parameter` or `expired` ([Run fields for actions](#run-fields-for-actions)). Any library script run that is not a person's run now is refused for a locked steward (`refused`).
 
-A signature that expired before the run reached its steward, locked or not, is not sent: the job ends `expired` with `result_detail` `the person's signature for this run expired before it reached the steward; start the run again`. A person's run is never retried, even for an idempotent script: the person signed one attempt and its nonce is spent, so a failed attempt ends the job with that attempt's result. A queue entry of a person's run that carries no readable signature (a retry copy, which keeps the operator principal and drops the signature, or a damaged record) is never sent, to a locked or an unlocked steward: the job ends `not_delivered` (a retry's text says an earlier attempt ran).
+A signature that expired before the run reached its steward, locked or not, is not sent: the job ends `expired` with `result_detail` `the person's signature for this run expired before it reached the steward; start the run again`. A person's run is never retried, even for an idempotent script: the person signed one attempt and its nonce is spent, so a failed attempt ends the job with that attempt's result. A queue entry of a person's run that carries no readable signature (a retry copy, which keeps the operator principal and drops the signature, or a damaged record) is never sent, to a locked or an unlocked steward: the job ends `not_delivered` for an unlocked steward and `locked_run_unsigned` for a locked one that can run library scripts (a retry ends `failed` with a text that says an earlier attempt ran, without that code).
 
 #### GET /api/v1/scripts/{id}/versions/{version}/run-workflow
 
@@ -1342,17 +1399,22 @@ A script job whose `execute_script` the steward refused on receipt (for example 
 `invalid_command`). Only the controller assigns `rejected`; nothing ran on the device, and the
 execution is not sent again. Run the command again once the cause is fixed.
 
-A library script job for a locked-down steward whose version cannot run a library script while
+A locked-down steward is sent a library script only for a person's run now. Any other library
+script job for it (a schedule, event, trigger's run now or API key run, a retry of an idempotent one
+included) ends `failed` with `result_code` `refused` and `result_detail` `refused: locked down`. For a
+first attempt nothing was sent. For a retry only the retry was not sent: an earlier attempt of the job
+was sent before the steward was locked, ran on the device and failed (that attempt may still have been
+running when the steward was locked).
+
+A person's run now job for a locked-down steward whose version cannot run a library script while
 locked ends `failed` with `result_code` `locked_run_unsupported`, exit code 1, and that text as
 `result_detail` and `stderr`. Only the controller assigns `locked_run_unsupported`; a steward cannot
 report it. Nothing was sent to the device and the execution is not sent again: update the steward,
-then run the script again. The retry of an idempotent run that the steward cannot run while locked
-ends `failed` without that code, because an earlier attempt ran.
+then run the script again.
 
-A library script job for a locked-down steward that can run a library script while locked, but whose
-run carries no person's run signature naming that steward (any run that is not a person's signed
-run now: a schedule, event or grant run, or a run now without a `run_signature` or signed for other
-targets), ends `failed` with `result_code` `locked_run_unsigned` and `result_detail` `a locked
+A person's run now job for a locked-down steward that can run a library script while locked, but whose
+queue entry carries no readable person's run signature naming that steward (or a passkey signature
+with no roster manifest for it), ends `failed` with `result_code` `locked_run_unsigned` and `result_detail` `a locked
 steward runs a library script only when the person who runs it signs that run`. A signed run whose
 signature expired (its `expires_at`, at most 5 minutes after signing, passed) before the controller
 could send it to its steward, locked or not, is not a locked-steward refusal: it ends `failed` with
@@ -1362,9 +1424,7 @@ script that declares a DNA-bound parameter (a `dna_path`, or an admin DNA bindin
 `result_code` `locked_run_dna_parameter` and `result_detail` `a DNA-bound parameter cannot be signed
 for a locked steward`: the person cannot sign a value the controller resolves per device. Only the
 controller assigns either code; a steward cannot report it. Nothing was sent to the device and the
-execution is not sent again. The retry of an idempotent run no person signed (for example a
-schedule's, whose earlier attempt ran before the steward was locked) ends `failed` without the code,
-because an earlier attempt ran. A person's run is never retried.
+execution is not sent again. A person's run is never retried.
 
 A person's run now of a library script to a steward that is not locked and whose version does not
 declare it verifies a person's run (`person_run_verified_v1`) ends `failed` with `result_code`
@@ -1416,7 +1476,7 @@ script job is open, `dispatched_at` is the time its command was first handed to 
 absent until then.
 
 A job whose run's origin was revoked while its command waited in the queue (the person or API key
-that started the run is disabled, deleted or no longer holds `steward:execute-scripts` in the run
+that started the run is disabled, deleted or no longer holds `workflow:execute` in the run
 tenant; for a run started by an automation grant, the grant is revoked or expired) also ends `failed`
 with `result_code` `not_delivered`; nothing was sent to the device, and `stderr` reads
 `not delivered: the run's origin was revoked` (the specific reason is logged, not shown). The
@@ -4022,9 +4082,19 @@ check every run passes.
   schedule is due, computed by the node that answers from `cron_expression`, `timezone`,
   `start_time` and `end_time`, so every node answers it, also before the first run. It is
   absent when the trigger is not `active` or the schedule is not due again: it is not
-  `enabled`, `end_time` comes first, or it has reached `max_runs` (each node counts the
-  runs it started itself). It does not include `jitter`, which can start a run up to that
-  many seconds later.
+  `enabled`, `end_time` comes first, it has reached `max_runs`, or the trigger's
+  `error_handling` stopped it (`on_error` set to `pause` or `disable`, or
+  `max_consecutive_failures` reached). It does not include `jitter`, which can start a run
+  up to that many seconds later.
+
+  The run count and an `error_handling` stop do not hold for good: only the memory of the
+  node that ran the schedule keeps them. The schedule runs again after that node restarts,
+  also when it is the only node (a scheduled run does not store `current_runs`, so the
+  restart forgets the runs since the trigger was last changed), and when another node takes
+  over the scheduler, which can already answer a `next_execution` for it. A change to the
+  trigger (an update, a claim, or a disable followed by an enable) lifts an
+  `error_handling` stop and can start the count again. To stop a schedule for good, disable
+  the trigger or set the schedule's `end_time`.
 - `schedule.last_execution` — when the schedule last started a run (a refused fire and a run
   now do not count), from the stored fire history, which keeps the last 50 fires.
 
@@ -4836,8 +4906,8 @@ The POST bodies name exactly one level, `{"steward_id": "<id>"}` or `{"tenant_id
 `tenant_id` replaces `steward_id` for a tenant. With no declaration at that level, `version` is `""` and `allow_downgrade` and `declared` are `false`.
 
 - **Start** stores the version with `allow_launcher_downgrade: false`. **Rollback** stores the version with `allow_launcher_downgrade: true`; it requires a declaration at that level and a version strictly older (semantic version precedence) than the declared one, so it can never move a level forward without the start route's tap and gate. Neither changes `allow_downgrade`, `desired_version` or any other field at that level. **Halt** removes the version and the downgrade authorization; the stewards under that level no longer place the removed version, now or when they reconnect, a change a steward already placed finishes or rolls back as usual, and stewards keep the launcher they run. Halting a level with no declaration writes nothing.
-- Start and rollback require a launcher of the version that is published and approved (the approval covering the SHA-256 recomputed from the stored bytes) for at least one supported platform and arch, where every steward the write reaches can fetch it: for a steward, in its tenant's blob namespace or in `default`; for a tenant, in `default`, or else in the blob namespace of the tenant and of every descendant tenant with a registered steward. The `403` `NOT_APPROVED` refusal names no tenant or namespace.
-- A write that changes the stored declaration is audited first, then delivered. A write on a steward records a `sync_config` delivery and triggers it before the response, as `PUT /api/v1/stewards/{id}/config` does. A write on a tenant records a delivery for every registered steward in that tenant or a descendant tenant, skipping stewards that are deregistered, revoked, quarantined or tampered, and triggers them in the background; a steward that has no connection or is `lost` gets its config sync when it connects again. A failed delivery never fails the write.
+- Start and rollback require a launcher of the version that is published and approved (the approval covering the SHA-256 recomputed from the stored bytes) for every platform and arch among the stewards the write reaches, each looked up in the steward's own tenant's blob namespace and then in `default`. When the write reaches no steward with a known platform and arch, one approved platform and arch is enough: in `default`, or else in the blob namespace of the target tenant and of every tenant below it with a registered steward. The `403` `NOT_APPROVED` refusal names the platform and arch that is not covered, and no tenant or namespace.
+- A write that changes the stored declaration is audited first, then delivered. A write on a steward records a `sync_config` delivery and triggers it before the response, as `PUT /api/v1/stewards/{id}/config` does. A write on a tenant records a delivery for every registered steward in that tenant or a descendant tenant, skipping stewards that are deregistered, revoked, quarantined or tampered, and triggers them in the background; a steward that has no connection, is `lost` or whose connection had gone silent gets its config sync when it connects again (see [Delivery](#config-delivery-status)). A failed delivery never fails the write.
 - A write that changes nothing stored (declaring the version and downgrade setting a level already holds, or a halt with nothing declared) is a no-op: `200` with the current declaration, and no store, audit or delivery.
 - Audit events (with a marker row of the same kind): `launcher_rollout_started`, `launcher_rollout_halted` (with `removed_version`) and `launcher_rolled_back` (with `allow_launcher_downgrade: true`). Start and rollback also record `previous_version`, the version declared before the write. Each names the principal, the target (`target_kind`, `steward_id` or `tenant_id`) and the version.
 
@@ -4848,7 +4918,7 @@ The POST bodies name exactly one level, `{"steward_id": "<id>"}` or `{"tenant_id
 | 400 | `INVALID_STEWARD_ID` | The steward ID has an invalid format |
 | 400 | `INVALID_TENANT_ID` | The tenant ID is not a tenant path (`^[a-zA-Z0-9_-]+(/[a-zA-Z0-9_-]+)*$`) |
 | 400 | `MISSING_VERSION`, `INVALID_VERSION` | Start or rollback without a version, or one that does not match `^v\d+\.\d+\.\d+(-[a-zA-Z0-9][a-zA-Z0-9.-]*)?$` |
-| 403 | `NOT_APPROVED` | No approved launcher of the version |
+| 403 | `NOT_APPROVED` | No approved launcher of the version for a platform and arch among the stewards the write reaches; the message names it |
 | 403 | `CROSS_TENANT` | The tenant is outside the caller's subtree (writes) |
 | 403 | `UNATTENDED_ROLLOUTS_DISABLED` | Start by the rollout credential while unattended rollouts are off (audited as `unattended_rollout_refused`) |
 | 404 | `STEWARD_NOT_FOUND` | Unknown steward, or one outside the caller's scope |
@@ -4857,6 +4927,7 @@ The POST bodies name exactly one level, `{"steward_id": "<id>"}` or `{"tenant_id
 | 409 | `ROLLBACK_NOT_OLDER` | Rollback to a version that is not older than the declared one; use start |
 | 503 | `UNATTENDED_ROLLOUTS_UNAVAILABLE` | Start by the rollout credential while the setting cannot be read |
 | 503 | `BINARY_STORE_UNAVAILABLE`, `APPROVAL_UNAVAILABLE` | The approved-launcher check cannot be made (including when the tenant subtree a tenant-level write reaches cannot be read); it fails closed |
+| 503 | `FLEET_QUERY_UNAVAILABLE` | The stewards the write reaches cannot be read, so the controller cannot tell which platforms need an approved launcher |
 | 503 | `SERVICE_UNAVAILABLE` | The config store is not available |
 
 A root caller subject to the tenant-crossing boundary gets the crossing challenge for a client tenant's steward or tenant with no active crossing.

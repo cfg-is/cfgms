@@ -929,7 +929,8 @@ Each call is sent as a `relay_request` event; the controller answers with a sign
 term-stamped `relay_response` command, and the relay writes it to the script. A call
 the controller does not answer within 30 seconds returns 504. The controller serves
 the call only while the run's grant lasts, only in the run's tenant and only for the
-permissions the grant holds; see [Script API relay](controller-operating-model.md#script-api-relay).
+permissions the grant holds, and serves none for a locked steward; see
+[Script API relay](controller-operating-model.md#script-api-relay).
 
 **Only the run's process tree is served.** The executor reports the script's root
 process to the relay the moment it has started (`script.Executor.SetOnStart`, called
@@ -1236,10 +1237,11 @@ steward's mTLS certificate carries no CFGMS admin marker and cannot authenticate
 `certificate:list` at all. The steward route instead authorizes the caller from its own
 peer certificate: the controller resolves the certificate's CommonName to a registered
 steward via the fleet registry, and refuses any certificate — admin-marked or not — that
-does not resolve to one. This holds on any controller node of a cluster: the node looks
-in its own live registry first and, when the steward is not there (it registered or is
-connected through a peer node), in the shared durable steward store, with the same
-terminal-status bar.
+does not resolve to one, or to one in a terminal status. This holds on any controller node
+of a cluster: a steward in the node's own live registry is judged by its
+[fleet status](controller-operating-model.md#fleet-status), and one that is not there (it
+registered or is connected through a peer node) by its record in the shared durable
+steward store.
 
 The response is filtered per requesting steward, unlike the fleet-wide manifest:
 `revoked_serials` is served in full (a narrower list could only reduce coverage, and
@@ -1679,7 +1681,7 @@ file content or token.
 | The pinned controller CA is unreadable, or does not re-derive to its pin (including a same-level re-enroll against a different CA) | Latches. With a registration token and a compile-baked or install-pinned trust source, and when this is the only latched code, it re-keys and registers as a new device naming the old one ([Broken Trust](#broken-trust-new-identity)). Otherwise stays latched with the reason kept locally | `tamper.ca_mismatch`; then `identity.broken_trust` after the re-key | Restore the installer CA file and restore; or link or ban the locked new identity |
 | The security profile is invalid, or the environment profile downgrades a compiled `public-beta` profile | Latches; the alarm path runs with the strictest (`public-beta`) settings | `tamper.security_profile` | Correct the profile, then restore; or ban |
 | The controller reports the host locked (`TamperState{locked: true}`) or refuses a pull with the typed `controller.locked_down` error | Enters report-only on the same connection. A `TamperState` lock is also persisted in the latch, so a restart stays locked and the steward holds until the controller restores it; a pull refusal alone ends the process's pulls, and the controller sends `TamperState` again on every connect | `tamper.locked` (under component `report_only`; `controller.locked_down` when a pull refusal caused it) | Investigate with [locked-mode tools](#operator-tools-on-a-locked-steward); then restore, repair and restore, or ban |
-| The local steward config is rejected (parse or validation failure, or a value the security profile forbids) | Connects with the strictest settings: `module_trust.mode: strict`, signed ad-hoc commands required, remote terminal off. The file is re-read on every connect attempt, so fixing it clears the fault on the next reconnect | `config.invalid` (component `config`; status `degraded`) | Fix the config file |
+| The local steward config is rejected (parse or validation failure, a value the security profile forbids, or a file that may exist but cannot be reached, such as a link whose target is missing) | Connects with the strictest settings: `module_trust.mode: strict`, signed ad-hoc commands required, remote terminal off. The file is re-read on every connect attempt, so fixing it clears the fault on the next reconnect | `config.invalid` (component `config`; status `degraded`) | Fix the config file |
 | A registration token file is missing, empty, unsafe to read or unusable, and a stored identity exists | Starts on the stored identity with an empty token; the unsafe file's content is never used | `token_file.missing`, `token_file.empty`, `token_file.permissions` or `token_file.invalid` (component `registration_token`) | Repair the token file before the next enrollment or re-registration |
 | No controller URL is configured and a stored identity exists | Uses the address recorded in the stored identity with the stored trust mode, never a weaker one | `controller_url.missing` (component `trust`) | Configure the controller URL |
 | No stored identity, no usable identity and no registration token | Keeps running without connecting. Retries with a backoff of 5 s doubling to a 5 min cap (up to 10% jitter), writes the reason to the local system log, rewrites an unchanged reason once an hour, and enrolls through the normal path as soon as a valid token file appears. It never creates an identity itself | None (not connected). Local system log keys: `no_registration_token`, `identity_unreadable`, `token_file.<kind>` | Supply a valid registration token file |
@@ -1911,8 +1913,7 @@ waited on until its start plus 7 s, a little past the 5 s grace period. A person
 library run for a locked steward whose settled connection does not declare the
 feature (the floor profile included) ends `failed` with result code
 `locked_run_unsupported`, and any relay grant an earlier send of it left live is
-ended. The retry of an idempotent run ends `failed` without that code, because an
-earlier attempt ran. When the capabilities cannot be read (this node holds no
+ended. When the capabilities cannot be read (this node holds no
 connection for the steward, or the connection is still pending after the wait)
 nothing is sent, the job is not ended and the queue entry stays dispatched. The
 queue's maintenance sweep, every 5 minutes, re-queues a dispatched entry that has
@@ -1923,15 +1924,16 @@ The controller sends a person-signed run only for a person's run now whose execu
 request carried a verified `run_signature` naming the steward
 ([Run Now of a Library Script](controller-operating-model.md#run-now-of-a-library-script));
 it forwards the proof intact with exactly the signed parameter values. Any other
-library run for a locked steward that declares the feature (a schedule, event or grant
-run, or a run now without a signature for that steward) ends `failed` with result code
+library run for a locked steward (a schedule, event or grant run, a trigger's run now
+or an API key run) is refused by the lockdown gate, and a job it tracks ends `failed`
+with result code `refused`. A person's run whose queue entry carries no readable
+signature naming that steward (or a passkey signature with no roster manifest) ends
 `locked_run_unsigned`, a signed run whose signature expired before the controller
 could send it ends `expired`, with the text that the person's signature for this run
 expired and the run must be started again, and a signed run of a script with a
 DNA-bound parameter ends `locked_run_dna_parameter`; in each case nothing is sent. A
 person's run is never retried: the person signed one attempt. The retry of an
-idempotent run no person signed is not sent to a locked steward (it ends `failed`,
-with the text that an earlier attempt ran).
+idempotent run no person signed is refused for a locked steward like its first attempt.
 
 Each command passes these steps in order; the first failure refuses it:
 
@@ -1946,7 +1948,7 @@ Each command passes these steps in order; the first failure refuses it:
    usage);
 6. steward ID, timestamp window, replay and size rules, then an allowlist of
    parameters and an operator envelope (X.509 or WebAuthn proof; for a library
-   run, the X.509 proof under `run_signature_*`) are required;
+   run, the X.509 proof is under `run_signature_*`) are required;
 7. an inline script's or a library run's envelope validity does not exceed the
    five-minute action ceiling;
 8. a **fresh revocation manifest** verified against that root exists, then the
