@@ -426,8 +426,8 @@ from the reason before it stores it. The steward API returns `launcher_declared_
 attribute (`version`, `sha256`, `change_state`, `change_version`, `declared_version`,
 `placement_state`, `placement_error`) is set from these validated heartbeat values; a DNA
 fragment the steward publishes with such a key is dropped. `GET /api/v1/stewards/{id}/dna`
-includes the same `steward.launcher.*` attributes, from the controller's registry entry for
-the steward or, for a value it does not hold, the durable steward record.
+includes the same `steward.launcher.*` attributes, from the durable steward record or, for
+values the record does not hold, the registry entry of the controller node that answers.
 `cfg steward status` prints, after the `Launcher change:` line, `Launcher target:  <version>`
 when a declared version is reported and `Launcher error:   placement of <version> failed:
 <reason>` when placing it failed. In the web UI, the fleet view has an optional **Launcher
@@ -565,10 +565,13 @@ ID (for example `acme-corp`), not by a slash-separated path. Every route answers
   A write on one steward goes to that steward before the response. A write on a tenant
   records a delivery for every registered steward in that tenant or any tenant under it,
   except stewards that are deregistered, revoked, quarantined or tampered, and sends them in
-  the background. A steward that has no connection or is `lost`, or is not reached before
-  a controller shutdown, keeps its delivery pending and gets the config sync when it connects
-  again, without a restart. A failed delivery is logged and never undoes the stored
-  declaration.
+  the background. The delivery stays `pending` until the steward reports that it fetched and
+  ran its configuration, and is then `acknowledged` (the placement itself is reported
+  separately, see [Follow a launcher rollout](#follow-a-launcher-rollout)). So a steward that has no connection
+  or is `lost`, whose connection went silent before the controller noticed, or that is not
+  reached before a controller shutdown gets the config sync when it connects again, without
+  a restart. `GET /api/v1/stewards/{id}/pending-deliveries` lists what is still open. A failed
+  delivery is logged and never undoes the stored declaration.
 - **Repeating a write is a no-op:** declaring the version a level already declares (with the
   same downgrade setting), or halting a level with no declaration, stores, audits and
   delivers nothing, and still answers `200`.
@@ -586,7 +589,7 @@ The command calls `POST /api/v1/launcher-rollout/halt` with `{"steward_id": "<id
 `{"tenant_id": "<tenant>"}`. It removes the launcher declaration (the version and the downgrade
 authorization) stored at that level; every other field is kept, and the stewards under that
 level get a config sync. From then on they no longer place the removed version: a connected
-steward at once, one that is offline when it reconnects. This holds also for a steward whose only
+steward at once, one that is offline, or whose connection had gone silent, when it reconnects. This holds also for a steward whose only
 configuration was the declaration: the controller answers it "no configuration" and the steward
 stops enforcing the configuration it had. A change a steward already placed (its guard is
 running) finishes or rolls back as usual. Halt does not revert anything: stewards keep the

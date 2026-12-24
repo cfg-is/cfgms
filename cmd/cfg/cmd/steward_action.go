@@ -206,9 +206,11 @@ var stewardActionResultTexts = map[string]string{
 		"update the steward",
 	"locked_run_unsigned":      "a locked steward runs a library script only when the person who runs it signs that run",
 	"locked_run_dna_parameter": "a DNA-bound parameter cannot be signed for a locked steward",
-	"failed":                   "failed",
-	"expired":                  "expired, not run",
-	"no_result":                "sent, no result reported: the action may have run",
+	"run_unsupported": "this steward's version cannot verify a person's run of a library script; " +
+		"update the steward",
+	"failed":    "failed",
+	"expired":   "expired, not run",
+	"no_result": "sent, no result reported: the action may have run",
 }
 
 // stewardActionResultText is the plain-words text for a controller result code.

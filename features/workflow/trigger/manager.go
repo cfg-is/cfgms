@@ -485,7 +485,7 @@ func (tm *TriggerManagerImpl) UpdateTrigger(ctx context.Context, trigger *Trigge
 // updateTriggerLocked is one attempt of UpdateTrigger on this node's copy, reconciled
 // from the store first. Caller holds tm.mutex.
 func (tm *TriggerManagerImpl) updateTriggerLocked(ctx context.Context, trigger *Trigger) error {
-	tm.reconcileFromStoreLocked(ctx)
+	_ = tm.reconcileFromStoreLocked(ctx) // logged there; this node's copy answers
 
 	tenantID := extractTenantFromContext(ctx)
 	logger := tm.logger.WithTenant(logging.SanitizeLogValue(tenantID))
@@ -742,7 +742,7 @@ func (tm *TriggerManagerImpl) registerIfActive(ctx context.Context, t *Trigger, 
 func (tm *TriggerManagerImpl) DeleteTrigger(ctx context.Context, triggerID string) error {
 	tm.mutex.Lock()
 	defer tm.mutex.Unlock()
-	tm.reconcileFromStoreLocked(ctx)
+	_ = tm.reconcileFromStoreLocked(ctx) // logged there; this node's copy answers
 
 	tenantID := extractTenantFromContext(ctx)
 	logger := tm.logger.WithTenant(logging.SanitizeLogValue(tenantID))
@@ -753,7 +753,7 @@ func (tm *TriggerManagerImpl) DeleteTrigger(ctx context.Context, triggerID strin
 	// Check if trigger exists
 	trigger, exists := tm.triggers[triggerID]
 	if !exists {
-		return ErrTriggerNotFound
+		return tm.absentTrigger(ctx, triggerID, tenantID)
 	}
 
 	// Ensure tenant ID matches (security check)
@@ -792,9 +792,30 @@ func (tm *TriggerManagerImpl) DeleteTrigger(ctx context.Context, triggerID strin
 	return nil
 }
 
+// errTriggerUnreadable means that the trigger is stored and this node cannot decode it, so
+// it is not loaded here. Another node may still fire it.
+var errTriggerUnreadable = errors.New("the stored trigger cannot be read by this node; nothing was changed")
+
+// absentTrigger returns the error for a trigger of tenantID that is not loaded:
+// errTriggerUnreadable when its record is stored and does not decode, else
+// ErrTriggerNotFound, also for a trigger of another tenant.
+func (tm *TriggerManagerImpl) absentTrigger(ctx context.Context, triggerID, tenantID string) error {
+	if tm.triggerStore == nil {
+		return ErrTriggerNotFound
+	}
+	record, err := tm.triggerStore.GetTrigger(ctx, triggerID)
+	if err != nil || record.TenantID != tenantID {
+		return ErrTriggerNotFound
+	}
+	if _, err := triggerFromRecord(record); err != nil {
+		return errTriggerUnreadable
+	}
+	return ErrTriggerNotFound
+}
+
 // GetTrigger retrieves a trigger by ID
 func (tm *TriggerManagerImpl) GetTrigger(ctx context.Context, triggerID string) (*Trigger, error) {
-	tm.reconcileFromStore(ctx)
+	_ = tm.reconcileFromStore(ctx) // logged there; this node's copy answers
 	tm.mutex.RLock()
 	defer tm.mutex.RUnlock()
 
@@ -811,12 +832,14 @@ func (tm *TriggerManagerImpl) GetTrigger(ctx context.Context, triggerID string) 
 	}
 
 	// Return a copy to prevent external modification
-	return readCopy(trigger), nil
+	return tm.answeredCopy(trigger), nil
 }
 
 // ListTriggers lists triggers with optional filtering
 func (tm *TriggerManagerImpl) ListTriggers(ctx context.Context, filter *TriggerFilter) ([]*Trigger, error) {
-	tm.reconcileFromStore(ctx)
+	if err := tm.reconcileFromStore(ctx); err != nil && filter != nil && filter.RequireStore {
+		return nil, fmt.Errorf("failed to read the triggers from the store: %w", err)
+	}
 	tm.mutex.RLock()
 	defer tm.mutex.RUnlock()
 
@@ -843,7 +866,7 @@ func (tm *TriggerManagerImpl) ListTriggers(ctx context.Context, filter *TriggerF
 
 		// Create a copy to prevent external modification; the ownerless marker is
 		// set on the copy so stored state is never mutated.
-		triggers = append(triggers, readCopy(trigger))
+		triggers = append(triggers, tm.answeredCopy(trigger))
 	}
 
 	return paginateTriggers(triggers, filter), nil
@@ -898,7 +921,7 @@ func (tm *TriggerManagerImpl) WorkflowTrigger() WorkflowTrigger {
 
 // ExecuteTrigger manually executes a trigger
 func (tm *TriggerManagerImpl) ExecuteTrigger(ctx context.Context, triggerID string, data map[string]interface{}) (*TriggerExecution, error) {
-	tm.reconcileFromStore(ctx)
+	_ = tm.reconcileFromStore(ctx) // logged there; this node's copy answers
 	tm.mutex.RLock()
 	stored, exists := tm.triggers[triggerID]
 	var trigger *Trigger
@@ -972,6 +995,7 @@ func (tm *TriggerManagerImpl) ExecuteTrigger(ctx context.Context, triggerID stri
 	if err != nil {
 		execution.Status = TriggerExecutionStatusFailed
 		execution.Error = err.Error()
+		execution.failureReason, _ = startFailureOf(err)
 		logger.ErrorCtx(ctx, "Manual trigger execution failed",
 			"trigger_id", logging.SanitizeLogValue(triggerID),
 			"execution_id", logging.SanitizeLogValue(execution.ID),
@@ -1257,7 +1281,7 @@ func (tm *TriggerManagerImpl) setTriggerStatus(ctx context.Context, triggerID st
 // setTriggerStatusLocked is one attempt of setTriggerStatus on this node's copy,
 // reconciled from the store first. Caller holds tm.mutex.
 func (tm *TriggerManagerImpl) setTriggerStatusLocked(ctx context.Context, triggerID string, status TriggerStatus) error {
-	tm.reconcileFromStoreLocked(ctx)
+	_ = tm.reconcileFromStoreLocked(ctx) // logged there; this node's copy answers
 
 	tenantID := extractTenantFromContext(ctx)
 	logger := tm.logger.WithTenant(logging.SanitizeLogValue(tenantID))
@@ -1466,7 +1490,7 @@ func (tm *TriggerManagerImpl) startStoreSync() {
 			case <-stop:
 				return
 			case <-ticker.C:
-				tm.reconcileFromStore(context.Background())
+				_ = tm.reconcileFromStore(context.Background()) // logged there; this node's copy answers
 			}
 		}
 	}()
@@ -1474,13 +1498,13 @@ func (tm *TriggerManagerImpl) startStoreSync() {
 
 // reconcileFromStore brings this node's trigger registrations in line with the
 // shared trigger store (Issue #4660). See reconcileFromStoreLocked.
-func (tm *TriggerManagerImpl) reconcileFromStore(ctx context.Context) {
+func (tm *TriggerManagerImpl) reconcileFromStore(ctx context.Context) error {
 	if tm.triggerStore == nil {
-		return
+		return nil
 	}
 	tm.mutex.Lock()
 	defer tm.mutex.Unlock()
-	tm.reconcileFromStoreLocked(ctx)
+	return tm.reconcileFromStoreLocked(ctx)
 }
 
 // reconcileFromStoreLocked makes the durable trigger store the source of truth
@@ -1492,15 +1516,16 @@ func (tm *TriggerManagerImpl) reconcileFromStore(ctx context.Context) {
 // webhook was reachable only through its creating node. Triggers new or changed
 // in the store are (re)registered, and triggers gone from it are unregistered
 // and dropped. A trigger whose updated_at is unchanged only takes the stored fire
-// record (refreshFireFieldsLocked). Caller holds tm.mutex for writing.
-func (tm *TriggerManagerImpl) reconcileFromStoreLocked(ctx context.Context) {
+// record (refreshFireFieldsLocked). A store that cannot be read is logged and returned,
+// and this node's copy stays as it was. Caller holds tm.mutex for writing.
+func (tm *TriggerManagerImpl) reconcileFromStoreLocked(ctx context.Context) error {
 	if tm.triggerStore == nil {
-		return
+		return nil
 	}
 	records, err := tm.triggerStore.ListTriggers(ctx, business.TriggerStoreFilter{})
 	if err != nil {
 		tm.logger.WarnCtx(ctx, "failed to reconcile triggers with the store", "error", logging.SanitizeLogValue(err.Error()))
-		return
+		return err
 	}
 
 	inStore := make(map[string]bool, len(records))
@@ -1532,16 +1557,24 @@ func (tm *TriggerManagerImpl) reconcileFromStoreLocked(ctx context.Context) {
 		if known {
 			tm.unregisterActiveLocked(ctx, existing, "failed to unregister changed trigger")
 		}
-		if restored.Status == TriggerStatusActive {
-			if regErr := tm.registerTriggerWithHandler(ctx, restored); regErr != nil {
-				tm.logger.WarnCtx(ctx, "failed to register trigger from the store",
-					"trigger_id", logging.SanitizeLogValue(record.ID), "error", logging.SanitizeLogValue(regErr.Error()))
-				restored.Status = TriggerStatusError
-			}
-		}
+		tm.registerRestoredLocked(ctx, restored)
 		tm.triggers[record.ID] = restored
 	}
 	tm.dropDeletedLocked(ctx, inStore)
+	return nil
+}
+
+// registerRestoredLocked arms restored, a trigger read from the store, when it is active,
+// and sets it in error when it cannot be registered. Caller holds tm.mutex for writing.
+func (tm *TriggerManagerImpl) registerRestoredLocked(ctx context.Context, restored *Trigger) {
+	if restored.Status != TriggerStatusActive {
+		return
+	}
+	if err := tm.registerTriggerWithHandler(ctx, restored); err != nil {
+		tm.logger.WarnCtx(ctx, "failed to register trigger from the store",
+			"trigger_id", logging.SanitizeLogValue(restored.ID), "error", logging.SanitizeLogValue(err.Error()))
+		restored.Status = TriggerStatusError
+	}
 }
 
 // dropDeletedLocked unregisters and forgets the triggers that are not in the store.

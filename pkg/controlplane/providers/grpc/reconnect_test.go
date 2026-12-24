@@ -17,6 +17,8 @@ import (
 	quicgo "github.com/quic-go/quic-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/connectivity"
 )
 
 // restartServerAndRepoint starts a new server on an ephemeral port and updates
@@ -469,4 +471,170 @@ func TestRapidDisconnectReconnectCycles(t *testing.T) {
 		_, ok := reg.Get("steward-rapid")
 		return ok && reg.Count() == 1
 	}, 5*time.Second, 10*time.Millisecond, "steward should be registered with no duplicates")
+}
+
+// TestStopWhileStreamOpens_ClosesTheNewConnection stops the client between the opening of
+// a stream and its publication. Stop finds no connection to close then, so the dial has to
+// close its own.
+func TestStopWhileStreamOpens_ClosesTheNewConnection(t *testing.T) {
+	const stewardID = "steward-stop-while-opening"
+	tc := newTestCA(t)
+	reg := registry.NewRegistry()
+	server := New(ModeServer)
+	require.NoError(t, server.Initialize(context.Background(), map[string]interface{}{
+		"mode":       "server",
+		"addr":       "127.0.0.1:0",
+		"tls_config": tc.serverTLSConfig(t),
+		"registry":   reg,
+	}))
+	require.NoError(t, server.Start(context.Background()))
+	t.Cleanup(server.ForceStop)
+	listener := server.listener
+	client := newTestClient(t, server.ListenAddr(), tc.clientTLSConfig(t, stewardID), stewardID)
+
+	// The dial takes this lock after it opened the stream and before it publishes it.
+	client.declaredCapsMu.Lock()
+	started := make(chan error, 1)
+	go func() { started <- client.Start(context.Background()) }()
+	opened := assert.Eventually(t, func() bool {
+		_, ok := reg.Get(stewardID)
+		return ok
+	}, 30*time.Second, 5*time.Millisecond, "the server has the stream")
+	openConns := listener.ActiveConnections()
+	stopErr := client.Stop(context.Background())
+	client.declaredCapsMu.Unlock()
+	dialErr := <-started
+	require.True(t, opened)
+	require.NoError(t, stopErr)
+	require.Positive(t, openConns, "the dial has its connection open when Stop runs")
+
+	assert.ErrorIs(t, dialErr, context.Canceled)
+	client.sendMu.Lock()
+	conn, stream := client.grpcConn, client.controlStream
+	client.sendMu.Unlock()
+	assert.Nil(t, conn, "a stopped client keeps no connection")
+	assert.Nil(t, stream, "a stopped client keeps no stream")
+	// The server still runs, so its shutdown does not end the connection for the client.
+	assert.Eventually(t, func() bool { return listener.ActiveConnections() == 0 },
+		30*time.Second, 10*time.Millisecond, "the connection the dial opened is closed")
+}
+
+// TestReconnectOverLiveConnection_ClosesOnlyTheReplacedOne runs the reconnect loop while a
+// connection is published, as happens when two reconnect loops run one after the other:
+// the one of a receive loop that ended, and the one that Reconnect starts.
+func TestReconnectOverLiveConnection_ClosesOnlyTheReplacedOne(t *testing.T) {
+	const stewardID = "steward-replaced-connection"
+	tc := newTestCA(t)
+	reg := registry.NewRegistry()
+	server := New(ModeServer)
+	require.NoError(t, server.Initialize(context.Background(), map[string]interface{}{
+		"mode":       "server",
+		"addr":       "127.0.0.1:0",
+		"tls_config": tc.serverTLSConfig(t),
+		"registry":   reg,
+	}))
+	require.NoError(t, server.Start(context.Background()))
+	t.Cleanup(server.ForceStop)
+	listener := server.listener
+
+	received := make(chan *types.SignedCommand, 1)
+	client := newTestClient(t, server.ListenAddr(), tc.clientTLSConfig(t, stewardID), stewardID)
+	require.NoError(t, client.SubscribeCommands(context.Background(), stewardID, func(_ context.Context, sc *types.SignedCommand) error {
+		received <- sc
+		return nil
+	}))
+	require.NoError(t, client.Start(context.Background()))
+	t.Cleanup(func() { _ = client.Stop(context.Background()) })
+	published := func() *grpc.ClientConn {
+		client.sendMu.Lock()
+		defer client.sendMu.Unlock()
+		return client.grpcConn
+	}
+	first := published()
+	require.NotNil(t, first)
+	var firstSession string
+	require.Eventually(t, func() bool {
+		conn, ok := reg.Get(stewardID)
+		if ok {
+			firstSession = conn.ConnectionID
+		}
+		return ok
+	}, 30*time.Second, 5*time.Millisecond, "the server has the first stream")
+
+	client.reconnectLoop()
+	attempts := client.reconnectAttempts.Load()
+
+	second := published()
+	require.NotNil(t, second)
+	require.NotSame(t, first, second)
+	assert.Equal(t, connectivity.Shutdown, first.GetState(), "the replaced connection is closed")
+	require.Eventually(t, func() bool {
+		conn, ok := reg.Get(stewardID)
+		return ok && conn.ConnectionID != firstSession && listener.ActiveConnections() == 1
+	}, 30*time.Second, 10*time.Millisecond, "the server is left with the new connection only")
+
+	require.NoError(t, server.SendCommand(context.Background(), &types.SignedCommand{Command: types.Command{
+		ID:        "cmd-after-replacement",
+		Type:      types.CommandSyncConfig,
+		StewardID: stewardID,
+		Timestamp: time.Now(),
+	}}))
+	select {
+	case got := <-received:
+		assert.Equal(t, "cmd-after-replacement", got.Command.ID)
+	case <-time.After(30 * time.Second):
+		t.Fatal("no command over the new connection")
+	}
+	assert.Same(t, second, published(), "the end of the replaced stream leaves the new connection published")
+	assert.Equal(t, StateConnected, GetState(client))
+	assert.Equal(t, attempts, client.reconnectAttempts.Load(), "the end of the replaced stream starts no reconnect")
+
+	require.NoError(t, client.Stop(context.Background()))
+	assert.Eventually(t, func() bool { return listener.ActiveConnections() == 0 },
+		30*time.Second, 10*time.Millisecond, "no client connection is open after Stop")
+}
+
+// TestStopWhileDisconnectIsReported_ClosesTheEndedConnection stops the client while its
+// receive loop reports the disconnect to the state callback.
+func TestStopWhileDisconnectIsReported_ClosesTheEndedConnection(t *testing.T) {
+	const stewardID = "steward-stop-in-callback"
+	tc := newTestCA(t)
+	server := New(ModeServer)
+	require.NoError(t, server.Initialize(context.Background(), map[string]interface{}{
+		"mode":       "server",
+		"addr":       "127.0.0.1:0",
+		"tls_config": tc.serverTLSConfig(t),
+		"registry":   registry.NewRegistry(),
+	}))
+	require.NoError(t, server.Start(context.Background()))
+	t.Cleanup(server.ForceStop)
+
+	reported := make(chan struct{})
+	release := make(chan struct{})
+	var once, releaseOnce sync.Once
+	client := newTestClient(t, server.ListenAddr(), tc.clientTLSConfig(t, stewardID), stewardID)
+	client.onStateChange = func(state ConnectionState) {
+		if state == StateDisconnected {
+			once.Do(func() {
+				close(reported)
+				<-release
+			})
+		}
+	}
+	require.NoError(t, client.Start(context.Background()))
+	t.Cleanup(func() { _ = client.Stop(context.Background()) })
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	client.sendMu.Lock()
+	conn := client.grpcConn
+	client.sendMu.Unlock()
+	require.NotNil(t, conn)
+
+	server.ForceStop()
+	select {
+	case <-reported:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the client did not report the disconnect")
+	}
+	require.NoError(t, client.Stop(context.Background()))
+	assert.Equal(t, connectivity.Shutdown, conn.GetState(), "the connection is closed when Stop returns")
 }

@@ -279,11 +279,14 @@ type ConfigPushResponse struct {
 
 // ConfigPushDelivery references one steward's durable delivery record for a
 // config push (Issue #3757). CommandID is the ID to pass to
-// GET /api/v1/commands/{id} to watch this specific delivery's lifecycle.
+// GET /api/v1/commands/{id} to watch this specific delivery's lifecycle. Status is
+// normally pending with the detail sent_awaiting_steward: the sync was sent, and the
+// delivery becomes acknowledged when the steward reports it completed.
 type ConfigPushDelivery struct {
 	StewardID string `json:"steward_id"`
 	CommandID string `json:"command_id"`
 	Status    string `json:"status"`
+	Detail    string `json:"detail,omitempty"`
 }
 
 // DeploymentSummary holds aggregate counts for a config deployment query.

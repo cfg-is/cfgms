@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/cfgis/cfgms/features/controller/config"
 	"github.com/cfgis/cfgms/pkg/cert"
 )
 
@@ -132,4 +133,23 @@ func TestMissingCertificateSANs(t *testing.T) {
 
 	_, err = s.missingServerCertSANs(&cert.Certificate{CertificatePEM: []byte("not pem")})
 	assert.Error(t, err)
+}
+
+// A null certificate.server section means the default names, as a missing one does.
+func TestGetServerCertificate_NullServerSectionUsesDefaultNames(t *testing.T) {
+	s := setupTestServerWithCertMgr(t, newServerCertTestManager(t))
+	s.cfg.Certificate.EnableCertManagement = true
+	s.cfg.Certificate.Server = nil
+
+	first, err := s.getServerCertificate()
+	require.NoError(t, err)
+	firstSerial, dns, ips := parseServerCert(t, first)
+	defaults := config.DefaultConfig().Certificate.Server
+	assert.ElementsMatch(t, defaults.DNSNames, dns)
+	assert.Subset(t, ips, defaults.IPAddresses)
+
+	second, err := s.getServerCertificate()
+	require.NoError(t, err)
+	secondSerial, _, _ := parseServerCert(t, second)
+	assert.Equal(t, firstSerial, secondSerial, "the certificate covers the default names and is reused")
 }

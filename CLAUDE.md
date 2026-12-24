@@ -111,13 +111,16 @@ Installs pre-commit (artifact detection) and pre-push (`make test`) hooks. Bypas
     born locked + `internal`, created by *convert*, never raw issue creation. The
     lock (not deferral) closes the injection surface.
   - Issue bodies are world-readable at creation: no secrets, no customer or
-    business specifics, no exploit-grade vulnerability detail. Sensitive-body
-    work uses `create-story --defer` and stays a private draft (ADR-015).
-    `techlead` never passes `--defer`; the security-review session, or an
-    interactive session on the founder's direction, may file such a draft. No
-    owner builds an issueless draft: it is built when the founder releases it
-    (`techlead` with `--release-private`) or in an interactive session. This is
-    a known gap, tracked as a tooling issue.
+    business specifics, no exploit-grade vulnerability detail. A security fix
+    that needs such detail is a private draft (ADR-015): its body starts with
+    `<!-- private-security-draft -->`, and any agent hands it to `techlead`,
+    which files it with `pipeline-helper.sh file-private-fix` (a project
+    draft, no issue). The tooling refuses a marked body in the issue, comment
+    and edit helpers and in the draft-to-issue conversion; there is no bypass
+    flag. `techlead` never passes `--defer`. Only the founder makes a private
+    draft public (`techlead --release-private` files a new body without the
+    marker). A private fix ships through a plain public PR; the tooling cannot
+    build a private item yet, so the draft stays at `Draft` until it can.
   - Capability tags: epics and stories may carry descriptive `cap:*` labels
     (`cap:cms`/`twin`/`dex`/`workflow`/`directory`/`web`/`msp`) naming the
     product capability that consumes the work (multi-valued; applied via
@@ -220,7 +223,7 @@ all validation. Do not promise an instant or fixed-duration merge path.
 **Merging:** Use `.claude/tooling/scripts/po-act.sh enqueue <PR>` after the applicable
 review and validation. It checks author trust and binds the action to a head SHA.
 The merge queue validates the combined revision; do not treat a merge itself as
-proof that every real scan ran. Acceptance review with findings cannot auto-merge.
+proof that every real scan ran. Acceptance review with a FAIL cannot auto-merge. A PASS lists findings that cannot hurt under `### Findings to repair`; the owner repairs them and the epic does not close before that.
 
 **Local coverage:** `make test-complete` includes local comprehensive checks,
 Docker integration and E2E targets. `make test-agent-complete` does not run the

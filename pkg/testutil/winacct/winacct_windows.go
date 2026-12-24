@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"unsafe"
 
@@ -22,6 +23,10 @@ var (
 	procNetUserAdd              = modnetapi32.NewProc("NetUserAdd")
 	procNetUserDel              = modnetapi32.NewProc("NetUserDel")
 	procNetLocalGroupAddMembers = modnetapi32.NewProc("NetLocalGroupAddMembers")
+
+	modadvapi32                 = windows.NewLazySystemDLL("advapi32.dll")
+	procLogonUser               = modadvapi32.NewProc("LogonUserW")
+	procImpersonateLoggedOnUser = modadvapi32.NewProc("ImpersonateLoggedOnUser")
 )
 
 // userInfo1 is USER_INFO_1.
@@ -88,22 +93,31 @@ func OtherAdministratorsMember(t testing.TB) *windows.SID {
 
 func createLocalAdmin(t testing.TB) *windows.SID {
 	t.Helper()
+	// The account is disabled and never logs on.
+	_, _, sid := createLocalAccount(t, ufAccountDisable, windows.WinBuiltinAdministratorsSid)
+	return sid
+}
+
+// createLocalAccount creates a local account with a random name and password
+// and the extra USER_INFO_1 flags, adds it to the built-in group and deletes it
+// when the test ends.
+func createLocalAccount(t testing.TB, flags uint32, group windows.WELL_KNOWN_SID_TYPE) (name, password string, sid *windows.SID) {
+	t.Helper()
 	raw := make([]byte, 6)
 	_, err := rand.Read(raw)
 	require.NoError(t, err)
-	name := "cfgmst" + hex.EncodeToString(raw)
-	// The account is disabled and never logs on; the password only has to
-	// satisfy the local password policy.
+	name = "cfgmst" + hex.EncodeToString(raw)
 	pw := make([]byte, 24)
 	_, err = rand.Read(pw)
 	require.NoError(t, err)
-	password := "Aa1!" + hex.EncodeToString(pw)
+	// The prefix satisfies the local password policy.
+	password = "Aa1!" + hex.EncodeToString(pw)
 
 	info := userInfo1{
 		name:     windows.StringToUTF16Ptr(name),
 		password: windows.StringToUTF16Ptr(password),
 		priv:     userPrivUser,
-		flags:    ufScript | ufAccountDisable | ufDontExpirePasswd,
+		flags:    ufScript | ufDontExpirePasswd | flags,
 	}
 	if r, _, _ := procNetUserAdd.Call(0, 1, uintptr(unsafe.Pointer(&info)), 0); r != 0 {
 		t.Fatalf("NetUserAdd %s: %v", name, windows.Errno(r))
@@ -112,17 +126,67 @@ func createLocalAdmin(t testing.TB) *windows.SID {
 		_, _, _ = procNetUserDel.Call(0, uintptr(unsafe.Pointer(windows.StringToUTF16Ptr(name))))
 	})
 
-	sid, _, _, err := windows.LookupSID("", name)
+	sid, _, _, err = windows.LookupSID("", name)
 	require.NoError(t, err)
-	admins, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	groupSID, err := windows.CreateWellKnownSid(group)
 	require.NoError(t, err)
-	group, _, _, err := admins.LookupAccount("")
+	groupName, _, _, err := groupSID.LookupAccount("")
 	require.NoError(t, err)
 	member := localGroupMembersInfo0{sid: sid}
-	if r, _, _ := procNetLocalGroupAddMembers.Call(0, uintptr(unsafe.Pointer(windows.StringToUTF16Ptr(group))), 0, uintptr(unsafe.Pointer(&member)), 1); r != 0 {
-		t.Fatalf("add %s to Administrators: %v", name, windows.Errno(r))
+	if r, _, _ := procNetLocalGroupAddMembers.Call(0, uintptr(unsafe.Pointer(windows.StringToUTF16Ptr(groupName))), 0, uintptr(unsafe.Pointer(&member)), 1); r != 0 && windows.Errno(r) != windows.ERROR_MEMBER_IN_ALIAS {
+		t.Fatalf("add %s to %s: %v", name, groupName, windows.Errno(r))
 	}
-	return sid
+	return name, password, sid
+}
+
+const (
+	logon32LogonNetwork    = 3 // LOGON32_LOGON_NETWORK
+	logon32ProviderDefault = 0 // LOGON32_PROVIDER_DEFAULT
+)
+
+// LogonUsersMember creates a local account that is a member of BUILTIN\Users
+// and not of Administrators, and logs it on. The returned impersonation token
+// is for RunAs; the token is closed and the account deleted when the test ends.
+// It needs an elevated token.
+func LogonUsersMember(t testing.TB) windows.Token {
+	t.Helper()
+	name, password, _ := createLocalAccount(t, 0, windows.WinBuiltinUsersSid)
+	var token windows.Token
+	if r, _, err := procLogonUser.Call(
+		uintptr(unsafe.Pointer(windows.StringToUTF16Ptr(name))),
+		uintptr(unsafe.Pointer(windows.StringToUTF16Ptr("."))),
+		uintptr(unsafe.Pointer(windows.StringToUTF16Ptr(password))),
+		logon32LogonNetwork, logon32ProviderDefault,
+		uintptr(unsafe.Pointer(&token))); r == 0 {
+		t.Fatalf("LogonUser %s: %v", name, err)
+	}
+	t.Cleanup(func() { _ = token.Close() })
+
+	admins, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	require.NoError(t, err)
+	isAdmin, err := token.IsMember(admins)
+	require.NoError(t, err)
+	require.False(t, isAdmin, "%s must not be a member of Administrators", name)
+	return token
+}
+
+// RunAs runs fn on the calling thread with the access rights of token. Only the
+// calling goroutine has them: fn must not start others, and must not end the
+// test.
+func RunAs(t testing.TB, token windows.Token, fn func()) {
+	t.Helper()
+	runtime.LockOSThread()
+	if r, _, err := procImpersonateLoggedOnUser.Call(uintptr(token)); r == 0 {
+		runtime.UnlockOSThread()
+		t.Fatalf("ImpersonateLoggedOnUser: %v", err)
+	}
+	defer func() {
+		// A thread that keeps the other account's rights must not run other
+		// goroutines: it stays locked and ends with this one.
+		require.NoError(t, windows.RevertToSelf())
+		runtime.UnlockOSThread()
+	}()
+	fn()
 }
 
 // SetOwner makes sid the owner of path. Assigning an owner other than oneself

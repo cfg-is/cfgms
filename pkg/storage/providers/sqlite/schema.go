@@ -724,6 +724,47 @@ func runSchemaBackfills(ctx context.Context, db *sql.DB) error {
 	return nil
 }
 
+// scriptRunTextEraseDDL has one row while the database file still has to be compacted, and
+// scriptRunTextReplacedDDL when something was replaced since that last began. They repeat
+// the definitions in RunStoreSQL.Init (features/controller/run/run.go), whose store shares
+// the file and compacts it: triggerEraseDDL sets the rows, and either store may open the
+// file first or alone. The definitions must stay the same.
+const (
+	scriptRunTextEraseDDL = `CREATE TABLE IF NOT EXISTS script_run_text_erase (
+	id        INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
+	compacted INTEGER NOT NULL
+)`
+	scriptRunTextReplacedDDL = `CREATE TABLE IF NOT EXISTS script_run_text_replaced (
+	id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1)
+)`
+)
+
+// triggerEraseDDL sets both rows when a trigger configuration that is not encrypted is
+// replaced or deleted, by whatever statement does it. INSERT OR REPLACE runs no delete
+// trigger, so replacing a row that way has its own. The bodies have no conflict clause,
+// because that of the outer statement would take its place.
+func triggerEraseDDL() []string {
+	unsealed := func(payload string) string {
+		return fmt.Sprintf("length(%[1]s) > 0 AND substr(CAST(%[1]s AS BLOB), 1, %[2]d) <> CAST('%[3]s' AS BLOB)",
+			payload, len(business.SealedTriggerConfigPrefix), business.SealedTriggerConfigPrefix)
+	}
+	const body = ` BEGIN
+		UPDATE script_run_text_erase SET compacted = 0;
+		INSERT INTO script_run_text_erase (id, compacted)
+			SELECT 1, 0 WHERE NOT EXISTS (SELECT 1 FROM script_run_text_erase);
+		INSERT INTO script_run_text_replaced (id)
+			SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM script_run_text_replaced);
+	END`
+	return []string{
+		`CREATE TRIGGER IF NOT EXISTS triggers_erase_on_update AFTER UPDATE OF payload ON triggers
+			WHEN ` + unsealed("OLD.payload") + body,
+		`CREATE TRIGGER IF NOT EXISTS triggers_erase_on_replace BEFORE INSERT ON triggers
+			WHEN EXISTS (SELECT 1 FROM triggers WHERE id = NEW.id AND ` + unsealed("payload") + `)` + body,
+		`CREATE TRIGGER IF NOT EXISTS triggers_erase_on_delete AFTER DELETE ON triggers
+			WHEN ` + unsealed("OLD.payload") + body,
+	}
+}
+
 // initializeSchema creates all tables and tracks schema version.
 // It is safe to call multiple times (all statements use IF NOT EXISTS).
 // All DDL statements are executed inside a single transaction to reduce WAL
@@ -1029,6 +1070,7 @@ func initializeSchema(ctx context.Context, db *sql.DB) error {
 			basic_pass_ref   TEXT NOT NULL DEFAULT '',
 			payload          BLOB NOT NULL DEFAULT ''
 		)`,
+		createTriggerScheduleClaims,
 		`CREATE INDEX IF NOT EXISTS idx_triggers_tenant_id ON triggers(tenant_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_triggers_type      ON triggers(type)`,
 		`CREATE INDEX IF NOT EXISTS idx_triggers_status    ON triggers(status)`,
@@ -1374,7 +1416,8 @@ func initializeSchema(ctx context.Context, db *sql.DB) error {
 		}
 	}()
 
-	statements = append(statements, sessionProofIDsDDL)
+	statements = append(statements, sessionProofIDsDDL, scriptRunTextEraseDDL, scriptRunTextReplacedDDL)
+	statements = append(statements, triggerEraseDDL()...)
 
 	for _, stmt := range statements {
 		if _, err := tx.ExecContext(ctx, stmt); err != nil {

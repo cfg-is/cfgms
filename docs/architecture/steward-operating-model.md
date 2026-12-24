@@ -1187,16 +1187,18 @@ of strings). The steward takes the listed values out of the delivered set, rebui
 the content from the rest and the listed names, and verifies it, so the signature
 binds the names: a value under any name that is neither signed nor listed, a listed
 name the person did not sign, a signed value relabelled as controller-filled, or a
-dropped list all fail verification. A listed name with no delivered value is refused:
-the person signed that the controller fills it. The script receives every delivered
-value. A locked steward refuses any run that lists controller-filled names
+dropped list all fail verification. A listed name with no delivered value runs
+without it: the person signed the names the controller may fill, and a device that
+resolves no value for one (an optional DNA-bound parameter it lacks) is given none, as
+a run no person signed would be. The script receives every delivered value. A locked steward refuses any run that lists controller-filled names
 (`library_run_controller_param`): while locked it runs only values the person signed.
 
 An unlocked steward of this build declares `person_run_verified_v1` in its
 [capability declaration](#capability-declaration-issue-6310). An unlocked steward
 without it checks only the publisher signature and ignores a person's proof. The
-controller sends a person's run proof with a person's run now; at this revision it
-forwards the proof only to a locked steward and does not yet read this feature.
+controller sends a person's run proof with every person's run now, locked or not; it
+sends a person's run to an unlocked steward only when the steward declares this
+feature (otherwise the job ends `run_unsupported` and nothing is sent).
 
 **What this does not protect.** On an unlocked steward the controller decides whether
 a proof is attached: a library command without one is checked against the publisher
@@ -1677,13 +1679,13 @@ file content or token.
 | The pinned controller CA is unreadable, or does not re-derive to its pin (including a same-level re-enroll against a different CA) | Latches. With a registration token and a compile-baked or install-pinned trust source, and when this is the only latched code, it re-keys and registers as a new device naming the old one ([Broken Trust](#broken-trust-new-identity)). Otherwise stays latched with the reason kept locally | `tamper.ca_mismatch`; then `identity.broken_trust` after the re-key | Restore the installer CA file and restore; or link or ban the locked new identity |
 | The security profile is invalid, or the environment profile downgrades a compiled `public-beta` profile | Latches; the alarm path runs with the strictest (`public-beta`) settings | `tamper.security_profile` | Correct the profile, then restore; or ban |
 | The controller reports the host locked (`TamperState{locked: true}`) or refuses a pull with the typed `controller.locked_down` error | Enters report-only on the same connection. A `TamperState` lock is also persisted in the latch, so a restart stays locked and the steward holds until the controller restores it; a pull refusal alone ends the process's pulls, and the controller sends `TamperState` again on every connect | `tamper.locked` (under component `report_only`; `controller.locked_down` when a pull refusal caused it) | Investigate with [locked-mode tools](#operator-tools-on-a-locked-steward); then restore, repair and restore, or ban |
-| The local steward config is rejected (parse or validation failure, or a value the security profile forbids) | Connects with the strictest settings: `module_trust.mode: strict`, signed ad-hoc commands required, remote terminal off. The file is re-read on every connect attempt, so fixing it clears the fault on the next reconnect | `config.invalid` (component `config`; status `degraded`) | Fix the config file |
+| The local steward config is rejected (parse or validation failure, a value the security profile forbids, or a file that may exist but cannot be reached, such as a link whose target is missing) | Connects with the strictest settings: `module_trust.mode: strict`, signed ad-hoc commands required, remote terminal off. The file is re-read on every connect attempt, so fixing it clears the fault on the next reconnect | `config.invalid` (component `config`; status `degraded`) | Fix the config file |
 | A registration token file is missing, empty, unsafe to read or unusable, and a stored identity exists | Starts on the stored identity with an empty token; the unsafe file's content is never used | `token_file.missing`, `token_file.empty`, `token_file.permissions` or `token_file.invalid` (component `registration_token`) | Repair the token file before the next enrollment or re-registration |
 | No controller URL is configured and a stored identity exists | Uses the address recorded in the stored identity with the stored trust mode, never a weaker one | `controller_url.missing` (component `trust`) | Configure the controller URL |
 | No stored identity, no usable identity and no registration token | Keeps running without connecting. Retries with a backoff of 5 s doubling to a 5 min cap (up to 10% jitter), writes the reason to the local system log, rewrites an unchanged reason once an hour, and enrolls through the normal path as soon as a valid token file appears. It never creates an identity itself | None (not connected). Local system log keys: `no_registration_token`, `identity_unreadable`, `token_file.<kind>` | Supply a valid registration token file |
 | The stored identity or clone marker cannot be read, or the device key becomes unusable | With a registration token and a compile-baked or install-pinned trust source, re-keys and registers as a new device naming the old one. Without a token, it logs, retries and keeps the stored identity | `identity.broken_trust` after the re-key; `client_cert.device_key_unusable` for an unusable key | Link or ban the locked new identity; or supply a token |
 | The client certificate renewal fails | Renews when less than the greater of 25% of its lifetime or 7 days remains, or when no valid client certificate is left; the check runs every 10 min plus up to 1 min jitter, and after a wake from sleep. Failure retries with a backoff of 1 min doubling to a 10 min cap, never from a weaker credential, and re-dials on the same connection after success | `client_cert.renewal_failed` | Check controller reachability and the tenant refresh policy |
-| The controller refuses the identity mid-session | Re-admits in process with the device key. A refusal is retried every hour and a request queued for an operator is polled every 15 s; an approved credential is stored, the steward's signing certificates are replaced with the one in the response when it carries one (same check as a pushed certificate), and the same client re-dials its control and data connections with the new certificate and fetches its configuration once (a report-only steward re-dials the control connection only). A failed replacement is logged, keeps the previous signing certificates and does not stop the reconnect. The stored CA, server certificate, transport address and identity stay as they are | `identity.refused` | Approve the queued refresh (`cfg steward refresh approve`) or leave the refusal in place |
+| The controller refuses the identity mid-session | Re-admits in process with the device key. A refusal is retried every hour and a request queued for an operator is polled every 15 s; an approved credential is stored, the steward's signing certificates are replaced with the one in the response when it carries one (same check as a pushed certificate), and the same client re-dials its control and data connections with the new certificate and fetches its configuration (a report-only steward re-dials the control connection only). A fetch that gets no answer ends and is repeated, three attempts in all; a data connection that was not established is dialed again for that. A failed replacement is logged, keeps the previous signing certificates and does not stop the reconnect. The stored CA, server certificate, transport address and identity stay as they are | `identity.refused` | Approve the queued refresh (`cfg steward refresh approve`) or leave the refusal in place |
 | A long-running component panics | The panic is contained and logged with a sanitized value and stack; the loop continues. The next clean iteration clears the reason | `panic` under the component name (`heartbeat`, `convergence`, `dna_refresh`, `config_refetch`, `on_connect_sync`, `command_handler`, `event_emitter`, `telemetry_stream`) with the message `<component> recovered from a panic` | Report the recurring component; the panic value never leaves the host |
 | The steward runs under a non-default account that lacks rights the default account has | Runs, reports the missing rights and never claims compliance it cannot establish | `account.insufficient_rights` (component `run_account`; status `degraded`) | Run the steward as SYSTEM or root, or grant the listed rights |
 | The Windows service exits with a failure | The service manager restarts it; see [Windows Service Recovery](#windows-service-recovery-and-launcher-backoff) | None; the controller sees a heartbeat gap | None |
@@ -1924,12 +1926,12 @@ it forwards the proof intact with exactly the signed parameter values. Any other
 library run for a locked steward that declares the feature (a schedule, event or grant
 run, or a run now without a signature for that steward) ends `failed` with result code
 `locked_run_unsigned`, a signed run whose signature expired before the controller
-could send it also ends `locked_run_unsigned`, with the text that the person's
-signature for this run expired and the run must be started again, and a signed run
-of a script with a DNA-bound parameter ends `locked_run_dna_parameter`; in each case
-nothing is sent. The retry of an idempotent run never carries the person's
-signature, so a locked steward is never sent a retry (it ends `failed`, with the
-text that an earlier attempt ran).
+could send it ends `expired`, with the text that the person's signature for this run
+expired and the run must be started again, and a signed run of a script with a
+DNA-bound parameter ends `locked_run_dna_parameter`; in each case nothing is sent. A
+person's run is never retried: the person signed one attempt. The retry of an
+idempotent run no person signed is not sent to a locked steward (it ends `failed`,
+with the text that an earlier attempt ran).
 
 Each command passes these steps in order; the first failure refuses it:
 

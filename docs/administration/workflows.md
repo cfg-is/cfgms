@@ -334,6 +334,24 @@ one. Finish is refused (`VERSION_CHANGED`) when, between begin and finish, a new
 of a called workflow was published or a called version was published again with other
 workflow bindings; publish again.
 
+**It names the callers the publish stops.** Publishing a version again with other workflow
+bindings stops each published caller that binds it, directly or through other workflows,
+until that caller is published again. Before it signs, the command prints them, in the
+order to publish them again, and marks the ones an enabled trigger pins, which would fail
+with nobody watching (on standard error with `--json`):
+
+```
+This publish stops these published callers until each is published again, in this order:
+  offboard-user 2.0.0
+  nightly-offboarding 1.0.0 (has an enabled trigger)
+```
+
+Publishing a caller again binds the highest published version, not deprecated, of each
+workflow it calls, which can be newer than the one it bound before; the command and the
+web builder show those versions before the tap. The publish is not refused for them.
+When the controller cannot check this, the command
+prints that it could not be checked.
+
 A run calls each workflow at the version its publication binds, from your tenant, never a
 later one; the bound version runs as a published version, and its own calls follow its own
 bindings. Every start of the calling version, by a person, a trigger, an automation grant
@@ -369,10 +387,14 @@ publication no longer verifies and a person's run of it is refused until a perso
 publishes it again; nothing binds it automatically. A version that calls no workflow is
 not affected.
 
-A version that is already published can be published again, through `cfg workflow
-publish` or Publish in the web builder; the new publication replaces the stored one. In
-the web builder, a version whose publication no longer verifies shows "Publication no
-longer counts" with the reason, and Publish is enabled so a person can publish it again.
+A version that is already published can be published again; the new publication replaces
+the stored one. `cfg workflow publish` publishes any published version again. The web
+builder offers "Publish again" for two: a version whose publication no longer verifies,
+which shows "Publication no longer counts" with the reason, and a version whose
+publication verifies and calls other workflows, to bind their newest published versions.
+It offers none for a verifying version that calls nothing, or while the check could not
+be made. When the new publication binds other versions, `cfg` and the web builder name the
+published callers it stops before the tap (see [`cfg workflow publish`](#cfg-workflow-publish)).
 
 #### Why a published version is refused
 
@@ -442,7 +464,9 @@ Workflow published
 There is one `Calls:` line per called workflow, and none for a version that calls no
 workflow. In the web console's workflow builder, Publish on a calling version first lists
 the called versions under "This also approves:" and opens the passkey prompt only after
-you continue; once published, the text next to the publication chip lists the same versions ("Calls
+you continue. The same confirmation lists the published workflows the publish stops,
+marking those with an enabled trigger, or says that this could not be checked; it opens
+for that even when the version calls nothing. Once published, the text next to the publication chip lists the same versions ("Calls
 collect-logs 1.4.0").
 
 A refusal from the controller exits non-zero and names the step, the HTTP status and the
@@ -464,9 +488,10 @@ or `publish refused at finish (status 409): VERSION_CHANGED: …`.
 
 A library script runs only as a step of a workflow run: the controller has no other route
 that starts one and refuses to queue one from any other path. Running a library script now
-is one act with one tap: one request runs the script version's one-step workflow
-(`script-run-<script id>`, numbered as the script version, whose one script step runs
-exactly that script version). The devices (`targets`, a selector inside the run tenant)
+is one act: the person signs the run (one passkey tap, or a signature with their operator
+signing certificate), then one request that carries the signature runs the script
+version's one-step workflow (`script-run-<script id>`, numbered as the script version,
+whose one script step runs exactly that script version). The devices (`targets`, a selector inside the run tenant)
 and the parameter values (`param_<name>`, literal values of the parameters the script
 version declares) are given with each run; they are never part of the workflow.
 
@@ -499,22 +524,52 @@ either does. On the controller the flow is:
    only, as the library read that picks the script does (`GET /api/v1/scripts`: `script:admin`,
    or `workflow:execute` for the run-pick view of id, name, description, shell, version and
    parameters, with no script content).
-2. Run it: `POST /api/v1/workflows/script-run-<id>/execute` with
-   `{"version": "<version>", "inputs": {"targets": "tag:web", "param_zone": "eu"}}`
-   (`workflow:execute`; no `workflow:write` or `workflow:publish`). A person takes a tap; a
-   scoped API key that holds `workflow:execute` runs it with no tap, and its run is never
-   operator-origin. `version` is the exact script version; it need not be the latest. Send
-   the `content_hash` step 1 answered (`cfg` and the web console do): when the content the
-   script version builds has changed since, the run is refused (`409`
-   `CONTENT_HASH_MISMATCH`). A version no person published with a tap is refused (`409`
-   `VERSION_NOT_PUBLISHED`) and nothing starts.
-3. The execution's `run_id` variable names the run; read its status and per-device
+2. A person signs the run. A client sends the same version, parameter values and target
+   selector, as `{"selector": "tag:web", "library_run": {"script_id": "<id>", "version":
+   "<version>", "parameters": {"zone": "eu"}}}`, to `POST /api/v1/operator-payload/sign/begin`
+   and `sign/finish` to sign with a passkey, or to
+   `POST /api/v1/operator-payload/library-run/envelope` to get the envelope and sign it
+   locally with the person's operator signing certificate. Both take the same `?tenant=`
+   and `?origin=` as the execute. The envelope names the script version's exact bytes, the
+   parameter values, the names of the parameters the controller fills per device from DNA,
+   the matched stewards (the selector matches devices of the run tenant only, never of a
+   tenant below it), a single-use nonce and an expiry 5 minutes ahead. Signing needs
+   `operator-payload:sign` as well as `workflow:execute`.
+3. Run it: `POST /api/v1/workflows/script-run-<id>/execute` with
+   `{"version": "<version>", "inputs": {"targets": "tag:web", "param_zone": "eu"},
+   "run_signature": {...}}` (`workflow:execute`; no `workflow:write` or `workflow:publish`).
+   The signature is the person's one tap for the run: no separate presence tap is taken, and
+   a person's run without one is refused (`400` `RUN_SIGNATURE_REQUIRED`) and nothing starts.
+   A scoped API key that holds `workflow:execute` runs it with no tap and no signature, and
+   its run is never operator-origin. `version` is the exact script version; it need not be
+   the latest. Send the `content_hash` step 1 answered: when the content the script version
+   builds has changed since, the run is refused (`409` `CONTENT_HASH_MISMATCH`). A version no
+   person published with a tap is refused (`409` `VERSION_NOT_PUBLISHED`) and nothing starts.
+   A signature over another version, other values, other DNA bindings or other stewards
+   than the request's own is refused (`400` `RUN_SIGNATURE_NOT_VERIFIED`): the controller
+   checks the proof over the targets the request sends. A signature that names a device
+   that is not a device of the run tenant is refused (`400` `INVALID_RUN_SIGNATURE`). When
+   the `targets` selector of the run matches a device the signature does not name, the
+   run's step fails with nothing queued and the message says to sign the run again.
+   Every principal of a person channel (web session, `cfg` session, admin certificate)
+   must sign; one with no account cannot sign, so its run now is refused.
+4. The execution's `run_id` variable names the run; read its status and per-device
    results with `GET /api/v1/runs/{run_id}` and `GET /api/v1/runs/{run_id}/jobs`, and
    cancel it with `DELETE /api/v1/runs/{run_id}`. `workflow:read` and `workflow:execute`
    in the run tenant are enough for these three.
 
-Only a person's run now of a `script-run-<id>` workflow reaches a locked-down (tampered)
-steward: its script runs there, with no controller API answers. A trigger's run now, a
+Every steward a person's run now reaches verifies the person's signature itself before the
+script starts. A steward whose version cannot verify it is sent nothing, and its job ends
+`run_unsupported` (update the steward, then run again); a signature that expired before
+the run reached its steward ends the job `expired`, with the text that the signature
+expired, and nothing is sent. A person's run is never retried, even when the script is
+idempotent: the person signed one attempt, so a failed attempt ends the job with that
+attempt's result, and a copy of the run without the signature is never sent. A parameter
+the controller fills from DNA that a device has no value for is sent no value, and the
+steward runs the script without it, as a run no person signed would. Only a person's run now of
+a `script-run-<id>` workflow reaches a locked-down (tampered) steward: its script runs
+there, with no controller API answers, and only with the values the person signed (a
+script with a DNA-bound parameter the person gave no value does not run there). A trigger's run now, a
 schedule, an event, a grant and an API key never reach one, and neither does any other
 workflow. A fan-out never carries a `script-run-<id>` workflow (it is refused), so it has no such commands. A "person" is an
 account-bound principal. The script's relay gets the items on the script version's
@@ -538,20 +593,25 @@ During a rolling upgrade a controller node that predates this step fails the run
 reads whether the version runs now first; when it is not `published` it runs nothing.
 Otherwise it confirms the matched stewards (`--yes` for more than one), runs
 the workflow at that exact version with `--target` as `targets` and each `--param` as
-`param_<name>` (a tap), waits at most a minute for the execution to name its run, and
+`param_<name>`, waits at most a minute for the execution to name its run, and
 prints the run ID. `cfg steward run-status`, `run-result` and `run-cancel` then read and
 cancel that run as any other; `run-status` also names the workflow execution. `--target`
 selects devices inside the run tenant only; name a child tenant with `--tenant`, never
 in the selector. When more than one library of the run tenant's chain holds the script id,
 the read is refused (`409` `WORKFLOW_NAME_AMBIGUOUS`): `cfg` prints the holders and the
 `--origin <tenant>` that picks one, and nothing runs. `--origin` is sent on the read and on
-the run. `--skip-offline` is not available for a library script.
+the run. `--skip-offline` is not available for a library script. `cfg` signs the run before
+it starts it: by default with the person's operator signing credential (the library-run
+envelope, signed locally), or with a passkey (`--passkey` with `--authenticator`), and
+sends the signature with the run.
 
-`workflow:execute` in the run tenant is the only permission the run itself needs. A person
-who holds only that cannot list stewards (`steward:list`) or read the execution (`workflow:read`),
-so: with `--yes` cfg runs without the matched-stewards preview and says the stewards could not
-be listed; without `--yes` it refuses before anything runs and names `--yes` and
-`steward:list`. When the execution cannot be read for the run ID, cfg prints the execution ID
+`workflow:execute` and `operator-payload:sign` in the run tenant are the only permissions the
+run itself needs: a person's run must be signed, and both ways to sign need
+`operator-payload:sign`. A person who holds only those two cannot list stewards
+(`steward:list`) or read the execution (`workflow:read`), so: with `--yes` cfg runs without
+the matched-stewards preview, says the stewards could not be listed, and signs for the
+devices the controller resolved and prints how many; without `--yes` it refuses before
+anything runs and names `--yes` and `steward:list`. When the execution cannot be read for the run ID, cfg prints the execution ID
 and that the run started (exit 0; `--json` gives `execution_id` and an empty `run_id`);
 `--wait` returns an error that says the run started and that following it needs
 `workflow:read`, because the run ID is learned only from that read. `--json` prints an
@@ -566,18 +626,19 @@ run-pick view.
 The script run panel (Scripts, then a row of the library table) shows whether the script
 version you picked runs now. Run script is enabled only for a published version: after
 you resolve the target count, the confirm step shows the script, its version and the
-count; Confirm run runs it (a tap), waits for its run, and shows the run's
+number of stewards in the signed run (the devices the controller resolved for it); Confirm run signs the run with one passkey tap and runs it with that signature, waits for its run, and shows the run's
 status, per-device results and a Cancel run control. Runs a workflow started name the
 workflow in the run list and the run detail. Inline commands (Run command) stay
 outside workflows. When more than one library of the chain holds the script, the panel
 lists the holders in a Library select; the one you pick is sent as `?origin=` on the read
 and on the run, and nothing runs until you pick.
 
-A person who holds `workflow:execute` and not `script:admin` picks and runs a script in the
-same panel: the library table loads the run-pick view (name, description, shell, version,
+A person who holds `workflow:execute` and `operator-payload:sign` (the run is signed) and not
+`script:admin` picks and runs a script in the same panel: the library table loads the run-pick view (name, description, shell, version,
 parameters), the approvals, privilege and permission-list panels are not offered, an
-unpublished version cannot be run, and a refused steward listing does not block the run (the
-confirm step has no count). When reading the execution is refused, the panel says the run
+unpublished version cannot be run, and a refused steward listing does not block the run: the
+confirm step still shows the number of stewards in the signed run, which the controller
+resolved. When reading the execution is refused, the panel says the run
 started, names the execution, and says that following it needs `workflow:read`.
 
 #### On a schedule or on an event
@@ -698,7 +759,7 @@ cfg workflow trigger delete <id> [--force] [--tenant <id>]
 
 `<id>` is the trigger id, as printed in the ID column of `list`. An empty id, the id `.`, and an id that contains `/`, `\` or `..` are refused before a request is sent; `claim`, `set`, `run` and `delete` also refuse an id that contains control or invisible formatting characters.
 
-**`list`** prints a plain-text table sorted by name with columns ID, NAME, TYPE, STATUS, WORKFLOW, NEXT RUN, VERSION, OWNER, RUNS IN, RUNS AS and ATTENTION. STATUS is the trigger's status as the controller reports it (`active`, `inactive`, `paused` or `error`). NEXT RUN prints the trigger's `schedule.next_execution` in UTC, and `-` when the trigger is not `active`, because a trigger that is not active does not fire at that time, or when the controller reports none (it does so only after the schedule has fired once). VERSION is the pinned workflow version and OWNER the account that owns the trigger. RUNS IN is `own`, `clients` or `N tenants`; RUNS AS is `owner` or `grant <grant-id>`. ATTENTION is a comma list of `owner_unknown`, `not_pinned` and `stopped`, followed, for an enabled trigger whose pinned version's publication does not verify now, by a comma and what to do (only what to do when none of those three applies), as the workflow list's NOTE prints it (for example `publish again after: <workflow> <bound version>, then <workflow> <bound version> (<reason>)`, or `publish again after: <workflow>, <workflow> (calls_not_bound)`; `not published` or `publish after: <workflow>, … (not_published)` for a pinned version with no publication; `set the version again (pinned_content_changed)` for a pinned version changed and published again since it was pinned; see [Why a published version is refused](#why-a-published-version-is-refused)). `-` stands for a value the controller does not report, so a controller without trigger ownership prints `-` in each of the last five columns.
+**`list`** prints a plain-text table sorted by name with columns ID, NAME, TYPE, STATUS, WORKFLOW, NEXT RUN, VERSION, OWNER, RUNS IN, RUNS AS and ATTENTION. STATUS is the trigger's status as the controller reports it (`active`, `inactive`, `paused` or `error`). NEXT RUN prints the trigger's `schedule.next_execution` in UTC, and `-` when the trigger is not `active`, because a trigger that is not active does not fire at that time, or when the schedule is not due again (it is not enabled, its `end_time` comes first, or it has reached `max_runs`). Every controller node answers it, also before the first run; a schedule with `jitter` can start up to that many seconds later. Two stops do not hold for good, because only the memory of the controller node that ran the schedule keeps them: the count of runs for `max_runs`, and a stop by the trigger's `error_handling` (`on_error` set to `pause` or `disable`, or `max_consecutive_failures` reached); both are set through REST only. The schedule runs again after that node restarts, also when it is the only node (a scheduled run does not store the count, so the restart forgets the runs since the trigger was last changed), and when another node takes over the scheduler, which can already answer a NEXT RUN for it. A change to the trigger (an update, a claim, or a disable followed by an enable) lifts an `error_handling` stop and can start the count again. To stop a schedule for good, disable the trigger or give the schedule an `end_time`. VERSION is the pinned workflow version and OWNER the account that owns the trigger. RUNS IN is `own`, `clients` or `N tenants`; RUNS AS is `owner` or `grant <grant-id>`. ATTENTION is a comma list of `owner_unknown`, `not_pinned` and `stopped`, followed, for an enabled trigger whose pinned version's publication does not verify now, by a comma and what to do (only what to do when none of those three applies), as the workflow list's NOTE prints it (for example `publish again after: <workflow> <bound version>, then <workflow> <bound version> (<reason>)`, or `publish again after: <workflow>, <workflow> (calls_not_bound)`; `not published` or `publish after: <workflow>, … (not_published)` for a pinned version with no publication; `set the version again (pinned_content_changed)` for a pinned version changed and published again since it was pinned; see [Why a published version is refused](#why-a-published-version-is-refused)). `-` stands for a value the controller does not report, so a controller without trigger ownership prints `-` in each of the last five columns.
 
 **`create <name>`** sets up a schedule (`--cron`, read in `--timezone`, default UTC) or an event (`--webhook-path`, which must start with `/`; no inbound route delivers events to the trigger yet) trigger that pins `--version` of a published workflow; you become its owner. `--workflow` names the workflow and each `--input name=value` is a stored variable. `--script <id>` names the script version's one-step workflow `script-run-<id>` instead, stores `--target` as `targets` (required; a selector that names a tenant is refused, use `--tenant`; the same check applies to `--input targets=` of a `--workflow script-run-<id>`) and each `--param name=value` as `param_<name>` (see [On a schedule or on an event](#on-a-schedule-or-on-an-event)). `--scope`, `--tenants` and `--grant` are those of `claim`. Every value is checked before a request is sent. The controller asks for a presence tap. The output names the trigger `id`, its `type`, the `workflow`, the pinned `version` and `content_hash` (the controller's `workflow_hash`), the cron expression and time zone or the webhook path, one `input` line per stored input, the `owner`, `runs_in`, `runs_as` and `status`; `--output json` prints the controller's answer. A refused set-up prints the reason sentence and code; for `inputs_invalid` it also prints the inputs the controller named.
 
@@ -720,7 +781,7 @@ When the controller returns no triggers, exits 0 and prints:
 No triggers.
 ```
 
-**`show <id>`** prints one field per line: `id`, `name`, `type`, `status` and `workflow`; `ownerless: true` for a trigger the controller reports as ownerless; for a trigger with a schedule `cron`, `schedule_enabled`, `last_run` and `next_run` (the trigger's `schedule.cron_expression`, `schedule.enabled`, `schedule.last_execution` and `schedule.next_execution`; `next_run` is `-` when the trigger is not `active`, and until the schedule has fired once: the controller reports a next execution only from then on); then `owner`, `version` (the pinned version), `runs_in` (with the tenant list), `runs_as` (with the grant's tenant), `authorized_by`, `authorized_at`, `attention` (marked as in the list for an active trigger whose pinned version's publication does not verify, followed then by a `pinned_publication` row with the reason and what to publish), `stopped` (the reason sentence and the time the controller stopped the trigger; for a trigger revoked with its owner's access, "revoked with its owner's access by `<administrator>` on `<time>`; a person must claim it to resume it") and `last_fire` (time, outcome and reason sentence), followed when the controller reports them by `since`, one `run` line per tenant with its execution id or, for a run that did not start, the failure sentence, the controller's detail (the refused step or inputs) and the refused execution id when one was recorded, one `dropped` line per tenant left out with the reason sentence, and the `fanout` id with the command that follows it. `-` stands for a value the trigger does not have.
+**`show <id>`** prints one field per line: `id`, `name`, `type`, `status` and `workflow`; `ownerless: true` for a trigger the controller reports as ownerless; for a trigger with a schedule `cron`, `schedule_enabled`, `last_run` and `next_run` (the trigger's `schedule.cron_expression`, `schedule.enabled`, `schedule.last_execution` and `schedule.next_execution`; `last_run` is when the schedule last started a run, not a run now; `next_run` is `-` when the trigger is not `active` or its schedule is not due again); then `owner`, `version` (the pinned version), `runs_in` (with the tenant list), `runs_as` (with the grant's tenant), `authorized_by`, `authorized_at`, `attention` (marked as in the list for an active trigger whose pinned version's publication does not verify, followed then by a `pinned_publication` row with the reason and what to publish), `stopped` (the reason sentence and the time the controller stopped the trigger; for a trigger revoked with its owner's access, "revoked with its owner's access by `<administrator>` on `<time>`; a person must claim it to resume it") and `last_fire` (time, outcome and reason sentence), followed when the controller reports them by `since`, one `run` line per tenant with its execution id or, for a run that did not start, the failure sentence, the controller's detail (the refused step or inputs) and the refused execution id when one was recorded, one `dropped` line per tenant left out with the reason sentence, and the `fanout` id with the command that follows it. `-` stands for a value the trigger does not have.
 
 ```bash
 cfg workflow trigger show trigger_3f0c9a52-6f0e-4a59-9d0b-7f8f4f1f2a10
@@ -1158,7 +1219,7 @@ The outcome of the last fire is shown on the trigger as `last_fire`: when, `star
 
 ### Where these are set
 
-In the web console the trigger form and the claim dialog ask for the workflow version to pin, where the trigger runs ("Runs in": this tenant, all client tenants, or chosen tenants) and who authorizes the start ("Runs as": the owner, or an automation grant the user may bind). The trigger list shows the owner, the pinned version, where and as whom each trigger runs, why a trigger does not run, and the last fire with one line per tenant: its execution, or why it did not start. `cfg workflow trigger list` and `show` print the same; `claim` and `set` change the pinned version (`--version`), the scope (`--scope own|clients`, `--tenants`) and the authority (`--grant`, `--owner-authority`). See [cfg workflow trigger](#cfg-workflow-trigger).
+In the web console the trigger form and the claim dialog ask for the workflow version to pin, where the trigger runs ("Runs in": this tenant, all client tenants, or chosen tenants) and who authorizes the start ("Runs as": the owner, or an automation grant the user may bind). The trigger list shows the owner, the pinned version, where and as whom each trigger runs, why a trigger does not run, when an active schedule runs next, and the last fire with one line per tenant: its execution, or why it did not start. `cfg workflow trigger list` and `show` print the same; `claim` and `set` change the pinned version (`--version`), the scope (`--scope own|clients`, `--tenants`) and the authority (`--grant`, `--owner-authority`). See [cfg workflow trigger](#cfg-workflow-trigger).
 
 ### Claiming a trigger
 
