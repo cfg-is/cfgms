@@ -383,12 +383,12 @@ func (s *DatabaseExecutionQueueStore) GetStats(ctx context.Context) (business.Ex
 
 // SealedEntriesAllowed implements business.ExecutionQueueUpgradeStore.
 func (s *DatabaseExecutionQueueStore) SealedEntriesAllowed(ctx context.Context) (bool, error) {
-	return sealedFormatsAllowed(ctx, s.db)
+	return sealedFormatsAllowed(ctx, s.db, sealedReaderVersion)
 }
 
 // AllowSealedEntries implements business.ExecutionQueueUpgradeStore.
 func (s *DatabaseExecutionQueueStore) AllowSealedEntries(ctx context.Context) (bool, error) {
-	return allowSealedFormats(ctx, s.db)
+	return allowSealedFormats(ctx, s.db, sealedReaderVersion)
 }
 
 // ListOlderFormat implements business.ExecutionQueueUpgradeStore.

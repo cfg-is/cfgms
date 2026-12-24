@@ -25,7 +25,7 @@ import (
 
 // The controller's execution-queue sealing key is one secret shared by every
 // node. The keys derived from it encrypt queue entries, key the stored
-// de-duplication value, encrypt the command text of a run record, and open the
+// de-duplication value, encrypt the command text of a run record, and encrypt the
 // configuration of a trigger. Its directory is part of the tenant because the
 // database and flat-file secret backends both reject "/" in a secret name.
 const (
