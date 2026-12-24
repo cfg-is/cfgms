@@ -56,16 +56,7 @@ func TestResolveConnectedRuntimeConfig_UnreachableFileStaysStrict(t *testing.T) 
 	useNoLocalConfig(t)
 	dir := t.TempDir()
 	t.Chdir(dir)
-	link, target := filepath.Join(dir, "steward.cfg"), filepath.Join(dir, "not-mounted")
-	require.NoError(t, os.Mkdir(target, 0o750))
-	if runtime.GOOS == "windows" {
-		// A junction needs no privilege, unlike a symbolic link.
-		out, err := exec.Command("cmd", "/c", "mklink", "/J", link, target).CombinedOutput()
-		require.NoError(t, err, string(out))
-	} else {
-		require.NoError(t, os.Symlink(target, link))
-	}
-	require.NoError(t, os.Remove(target))
+	testutil.MakeDanglingLink(t, filepath.Join(dir, "steward.cfg"))
 
 	cfg, fault := resolveConnectedRuntimeConfig(true, logging.NewNoopLogger())
 	require.NotNil(t, fault, "the rejection is reported")
