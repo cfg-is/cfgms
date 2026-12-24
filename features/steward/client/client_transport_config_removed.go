@@ -27,17 +27,16 @@ const (
 	logConfigurationRemoved    = "Configuration removed by the controller; the last applied configuration is no longer enforced"
 )
 
-// logRefetchRemovedConfig is the Info message of a convergence tick that pulls
-// the configuration again after the controller removed the one in force.
-const logRefetchRemovedConfig = "No configuration in force since the controller removed it; pulling the configuration again"
-
 // logStaleConfigFetch is the Debug message of a config fetch whose result is
 // discarded because the result of a later fetch was applied first.
 const logStaleConfigFetch = "Config sync result discarded: the result of a later config sync was applied first"
 
-// logConfigApplyStopping is the Debug message of a config application
-// skipped because the client stops.
-const logConfigApplyStopping = "Config application skipped: the client is stopping"
+// Debug messages of a config application that is skipped because the client
+// stops or became report-only.
+const (
+	logConfigApplyStopping   = "Config application skipped: the client is stopping"
+	logConfigApplyReportOnly = "Config application skipped: the client is report-only"
+)
 
 // logConfigChangedDuringRun is the Debug message of a steward version or
 // launcher step skipped because the config it belongs to is no longer in force.
@@ -48,23 +47,28 @@ const logConfigChangedDuringRun = "The config in force changed; the remaining co
 // it completed. The controller sends it again when the steward connects.
 var errConfigApplyStopping = errors.New("configuration not applied: the client is stopping")
 
+// errConfigApplyReportOnly is errConfigApplyStopping for a client that became report-only.
+var errConfigApplyReportOnly = errors.New("configuration not applied: the client is report-only")
+
 // logConfigSyncFailure logs err, the failure of a config sync no command waits for, with
-// log. A client that stops is not a failure and is logged at Debug level.
+// log. A client that stops or became report-only is not a failure and is logged at Debug
+// level.
 func (c *TransportClient) logConfigSyncFailure(log func(msg string, keysAndValues ...interface{}), msg string, err error) {
-	if errors.Is(err, errConfigApplyStopping) {
+	if errors.Is(err, errConfigApplyStopping) || errors.Is(err, errConfigApplyReportOnly) {
 		log = c.logger.Debug
 	}
 	log(msg, "error", logging.SanitizeLogValue(err.Error()))
 }
 
-// lockConfigApply takes configApplyMu and reports whether the application may
+// lockConfigApply takes configApplyMu, or returns why the application must not
 // run. It does not take a context: a config application waits for the one in
 // progress however long it runs, as the apply itself runs without the
 // command's deadline. An application that gets the lock after the client
 // started stopping (Disconnect closed convergenceStop, or the steward's run
-// context ended) is skipped: lockConfigApply then releases the lock and
-// returns false.
-func (c *TransportClient) lockConfigApply() bool {
+// context ended), or after it became report-only, is skipped: lockConfigApply
+// then releases the lock and returns errConfigApplyStopping or
+// errConfigApplyReportOnly.
+func (c *TransportClient) lockConfigApply() error {
 	if !c.configApplyMu.TryLock() {
 		if hook := c.configApplyWaitHook; hook != nil {
 			hook()
@@ -74,9 +78,14 @@ func (c *TransportClient) lockConfigApply() bool {
 	if c.clientStopping() {
 		c.configApplyMu.Unlock()
 		c.logger.Debug(logConfigApplyStopping)
-		return false
+		return errConfigApplyStopping
 	}
-	return true
+	if c.reportOnly.Load() {
+		c.configApplyMu.Unlock()
+		c.logger.Debug(logConfigApplyReportOnly)
+		return errConfigApplyReportOnly
+	}
+	return nil
 }
 
 // clientStopping reports whether Disconnect closed convergenceStop or the
@@ -100,9 +109,13 @@ func (c *TransportClient) clientStopping() bool {
 }
 
 // configStillCurrent reports whether gen is still the generation of the
-// config in force: no config was applied or removed since. A step that is
-// skipped because it is not is logged at Debug level.
+// config in force: no config was applied or removed since, and the client did
+// not become report-only, which enforces none. A step that is skipped because
+// it is not is logged at Debug level.
 func (c *TransportClient) configStillCurrent(gen uint64) bool {
+	if c.reportOnly.Load() {
+		return false
+	}
 	if c.configGen.Load() == gen {
 		return true
 	}
@@ -136,7 +149,7 @@ func (c *TransportClient) staleConfigFetch(seq uint64, commandID, version string
 // succeeds. Every other failure (an unknown steward, a cross-tenant refusal, a
 // controller fault, a transport error, a missing session, a signature failure)
 // keeps the configuration in force and fails the sync. So does a client that stops
-// before it can drop the configuration (errConfigApplyStopping).
+// or becomes report-only before it can drop the configuration (lockConfigApply).
 func (c *TransportClient) handleConfigRetrievalError(commandID string, seq uint64, err error) error {
 	if status.Code(err) != codes.NotFound {
 		c.logger.Error("Failed to retrieve configuration",
@@ -148,8 +161,8 @@ func (c *TransportClient) handleConfigRetrievalError(commandID string, seq uint6
 	// placement's re-check from now on, before the wait for configApplyMu
 	// (ordered by fetch, a newer fetch's declaration wins).
 	c.launcherConverge.observeFetched(seq, "", false)
-	if !c.lockConfigApply() {
-		return errConfigApplyStopping
+	if err := c.lockConfigApply(); err != nil {
+		return err
 	}
 	defer c.configApplyMu.Unlock()
 	if c.staleConfigFetch(seq, commandID, "") {
@@ -168,7 +181,7 @@ func (c *TransportClient) handleConfigRetrievalError(commandID string, seq uint6
 //
 //   - the last applied config is cleared, so no convergence tick applies it
 //     again and its desired steward version is no longer converged; a tick
-//     pulls the configuration again instead (configRemoved);
+//     pulls the configuration instead (pullScheduledConfig);
 //   - no launcher declaration is in force (handleConfigRetrievalError observed
 //     the empty declaration when it accepted the removal), so a placement
 //     waiting for the steward to settle, or one whose download is in
@@ -188,9 +201,8 @@ func (c *TransportClient) handleConfigRetrievalError(commandID string, seq uint6
 func (c *TransportClient) dropAppliedConfiguration() bool {
 	c.lastConfigMu.Lock()
 	hadConfig := len(c.lastConfigYAML) != 0
-	c.lastConfigYAML, c.lastConfigVersion = nil, ""
+	c.lastConfigYAML, c.lastConfigVersion, c.lastConfigContentID = nil, "", ""
 	c.lastConfigMu.Unlock()
-	c.configRemoved = c.configRemoved || hadConfig
 	c.configGen.Add(1)
 
 	c.setConvergeInterval(defaultConvergeInterval)

@@ -35,6 +35,13 @@ type ConfigTransfer struct {
 	// Version is the configuration version
 	Version string `json:"version"`
 
+	// ContentID identifies the content of the configuration: equal content has
+	// an equal ContentID, whichever controller node sends it. Version does not,
+	// because it counts one of the levels the configuration is merged from. The
+	// receiver keeps it and never computes it. Empty when the controller sends
+	// none.
+	ContentID string `json:"content_id,omitempty"`
+
 	// Timestamp when the transfer was initiated
 	Timestamp time.Time `json:"timestamp"`
 
