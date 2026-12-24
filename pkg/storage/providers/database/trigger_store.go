@@ -464,7 +464,7 @@ func (s *DatabaseTriggerStore) AllowSealedConfig(ctx context.Context) (bool, err
 
 // ListUnsealedConfigs implements business.TriggerConfigUpgradeStore.
 func (s *DatabaseTriggerStore) ListUnsealedConfigs(ctx context.Context, afterTriggerID string, limit int) ([]business.TriggerConfig, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, tenant_id, config_payload FROM cfgms_triggers
+	rows, err := s.db.QueryContext(ctx, `SELECT id, config_payload FROM cfgms_triggers
 		WHERE id > $1 AND length(config_payload) > 0
 		  AND substring(config_payload FROM 1 FOR length($3::bytea)) <> $3::bytea
 		ORDER BY id LIMIT $2`, afterTriggerID, limit, []byte(business.SealedTriggerConfigPrefix))
@@ -475,7 +475,7 @@ func (s *DatabaseTriggerStore) ListUnsealedConfigs(ctx context.Context, afterTri
 	var configs []business.TriggerConfig
 	for rows.Next() {
 		var c business.TriggerConfig
-		if err := rows.Scan(&c.TriggerID, &c.TenantID, &c.Payload); err != nil {
+		if err := rows.Scan(&c.TriggerID, &c.Payload); err != nil {
 			return nil, fmt.Errorf("database: scan trigger configuration: %w", err)
 		}
 		configs = append(configs, c)

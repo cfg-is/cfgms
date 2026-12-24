@@ -15,8 +15,8 @@ import (
 )
 
 // Every statement that changes or deletes a payload with a run signature leaves the file
-// to be compacted. A write that leaves the payload as it is, and one of a payload without
-// a signature, does not.
+// to be compacted. A write that brings the stored payload again, and one of a payload
+// without a signature, does not.
 func TestWorkflowExecutions_ReplacedSignaturesMarkTheFileForCompaction(t *testing.T) {
 	ctx := context.Background()
 	db, err := openAndInit(filepath.Join(t.TempDir(), "business.db"))

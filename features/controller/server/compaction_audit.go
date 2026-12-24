@@ -21,7 +21,8 @@ const (
 )
 
 // compactionAuditTimeout bounds how long an event waits for a place in the audit queue.
-// The queue is written once the compaction has released the write lock.
+// The entry itself is written in the background, which may have to wait for the compaction
+// to release the write lock.
 const compactionAuditTimeout = 5 * time.Second
 
 // compactionAudit returns the observer that records the start and the end of each

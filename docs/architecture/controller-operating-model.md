@@ -1651,39 +1651,51 @@ after (Issue #7273). `GET /runs/{id}` and the run list return the text as before
   envelope instead of the text.
 - **Compaction (single node).** SQLite keeps replaced bytes in unused parts of the file,
   so after a replacement the controller compacts the database file (`VACUUM`) and empties
-  the write-ahead log. No operator step is involved.
+  the write-ahead log. It does this by itself, but not without enough disk space and not
+  for a file that it cannot copy in 4 minutes: until that changes, the replaced bytes stay
+  in the file, and the log and the audit trail say so.
   - *When.* A row in `script_run_text_erase` records that a compaction is due. It is
     removed once the file is compacted and the log is empty, so a restarted controller
     finishes the work. The run store looks at the row every 5 minutes. An existing
     database also gets the row once, when this version first opens it. A file of at most
-    64 MiB is compacted at once. A larger one is not compacted in the first 10 minutes
-    after the controller started, and then at most once in 24 hours.
-  - *Other writes.* Reads go on. Writes to the file wait, for up to 10 minutes, and are
-    then stored. An operation with a deadline of its own ends with an error at that
-    deadline instead of waiting on. Changes of workflow triggers, and requests that read
-    the trigger list, wait behind a trigger change that waits. An API client may stop
-    waiting before that; its change can still be stored afterwards. The workflow engine
-    tries to store the last state of a run again for 15 minutes.
+    64 MiB is compacted when the run store sees the row. A larger one is not compacted in
+    the first 10 minutes after the controller started, and then at most once in 24 hours
+    while it runs.
+  - *Other reads and writes.* Reading the file goes on. Writes to it wait, for up to 10
+    minutes, and are then stored. A request in a session (web UI, `cfg login`) writes to
+    the file when the session is checked and its token renewed, so it waits as well, also
+    when it only reads; the other requests of the session wait behind it. The server
+    sends no response after 15 seconds: the new token of such a request does not arrive,
+    and the user may have to sign in again. A write that is given a deadline fails at
+    that deadline instead of waiting on, except in the run store and the batch job store,
+    which take none. Every other use of the workflow triggers, reading and firing them
+    included, waits behind a trigger change that waits. An API client may stop waiting
+    before that; its change can still be stored afterwards. The workflow engine tries to
+    store the last state of a run again for 15 minutes, or until the controller stops.
   - *Time limit.* A compaction that is still copying after 4 minutes, or when the
     controller stops, ends and changes nothing. The last step, writing the copy back,
     cannot be interrupted: the controller stops after it. A file that cannot be copied
     in 4 minutes is not compacted.
   - *Disk space.* The copy is made in SQLite's directory for temporary files (on Linux
-    and macOS `SQLITE_TMPDIR`, `TMPDIR`, `/var/tmp`, `/usr/tmp` or `/tmp`, the first one
-    that is writable) and written back through the write-ahead log beside the database.
-    Each place needs the size of the database plus 10 percent, twice that when both are
-    on one volume. With less, the compaction is not started.
+    and macOS `SQLITE_TMPDIR`, `TMPDIR`, `/var/tmp`, `/usr/tmp`, `/tmp` or the working
+    directory, the first one that is writable) and written back through the write-ahead
+    log beside the database. Each place needs the size of the database plus 10 percent, twice that when both are
+    on one file system (on Windows: under one drive letter). With less, the compaction is
+    not started. File systems that share their free space, such as two subvolumes, count as
+    two.
   - *After a failure.* A file of at most 64 MiB is tried again after 5 minutes, a larger
     one after 24 hours, or 10 minutes after a restart. If only the log could not be
     emptied, that alone is repeated after 5 minutes.
   - *Log and audit trail.* The log has the start and the end with the duration and the
     sizes before and after, and a warning with the cause for a failure; for too little
-    space it names the free and the needed MiB. The audit trail has
-    `database_compaction_started`, `database_compaction_finished` and
-    `database_compaction_failed` in the system tenant, with `size_before_bytes`,
-    `size_after_bytes`, `duration_ms` and `reason` (`disk_space`, `time_limit`,
-    `controller_stopped` or `error`). The entry of the start is stored when the
-    compaction is over, because it waits as well.
+    space it names the free and the needed MiB. A compaction that ends because the
+    controller stops is logged as information. The audit trail has, in the system tenant,
+    `database_compaction_started` (`size_before_bytes`), `database_compaction_finished`
+    (also `size_after_bytes` and `duration_ms`) and `database_compaction_failed`
+    (`size_before_bytes`, `duration_ms` and `reason`: `disk_space`, `time_limit`,
+    `controller_stopped` or `error`). The entry of the start may have to wait until the
+    compaction is over. That the log could not be
+    emptied is in the log only.
 - **Cluster.** The shared run store follows the same rule as the queue: schema version
   2 reads encrypted texts and version 3 writes them, only while the database floor
   (`min_node_version`) is 2 or higher. Beside an older node, which would show the
@@ -1710,8 +1722,9 @@ other.
   secrets provider cannot supply, does not fire on that node and is not written by it: the
   node treats it as a record it cannot decode. A configuration that does not open is
   logged once until it opens again; a missing key is logged for the node, when it starts
-  and when it ends. Deleting such a trigger is refused with an error, and a revocation of
-  an owner's triggers reports it as `unreadable` and is incomplete.
+  and when it ends. A node that has not loaded such a trigger refuses to delete it, with an
+  error; a node that loaded it before its configuration stopped opening deletes it. A
+  revocation of an owner's triggers reports it as `unreadable` and is incomplete.
   While the secrets provider cannot supply the key, no write of a trigger is stored, also
   beside an older node and for a trigger still in the older form: creating, changing,
   disabling and claiming return an error, and a revocation reports `failed`. A trigger in
@@ -1720,10 +1733,11 @@ other.
   form in the background, those of inactive and stopped triggers included. It replaces a
   configuration only while it is still the one it read, and changes nothing else of the
   record, `updated_at` included. It looks again every hour, or after 5 minutes when a
-  pass failed or is not allowed yet. A configuration that names another tenant than its
-  record would not open once it is encrypted: it stays as it is, and the log names the
-  trigger. The others are converted, also a damaged one, whose trigger does not fire.
-  The conversion ends before the storage manager closes.
+  pass failed or is not allowed yet. A damaged configuration, or one that names another
+  tenant than its record, is encrypted too; it does not open then, the trigger does not
+  fire, and the log names it. The controller does not store such a configuration itself.
+  One of another tenant opens again when the tenant of the record is corrected in the
+  database and the controller is restarted. The conversion ends before the storage manager closes.
 - **Single node.** The SQLite store writes the encrypted form at once. Replacing or
   deleting a configuration in the older form, by the conversion or by any other write,
   sets the row in `script_run_text_erase`, and the controller compacts the database file

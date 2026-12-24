@@ -267,7 +267,7 @@ Per ADR-003, the providers and interfaces above are **not all implemented today*
 
 On Linux and macOS the SQLite provider creates the database file and its `-wal` / `-shm` side files `0600`. An existing database file keeps its current mode. The controller's other SQLite databases (fleet DNA, run store, tag store, entity graph) are created with the same modes through `pkg/storage/sqlitefile`; the fleet DNA data directory is created `0700`.
 
-Every connection to the SQLite business database waits up to 10 minutes for the write lock (`sqlitefile.LockWait`), because the controller compacts that file while it runs (see [Command Text in the Run Store](controller-operating-model.md#command-text-in-the-run-store)); the lock is not free before the compaction is over. A write that has to end earlier gets a context with a deadline and stores nothing when it passes. SQLite does not wait for a transaction that has read before it writes: it fails as soon as another connection holds the lock. Such a transaction therefore takes the lock at its start, through `sqlitefile.InImmediateTx`.
+Every connection to the SQLite business database waits up to 10 minutes for the write lock (`sqlitefile.LockWait`; 2 seconds while the run store empties the write-ahead log), because the controller compacts that file while it runs (see [Command Text in the Run Store](controller-operating-model.md#command-text-in-the-run-store)); the lock is not free before the compaction is over. A write that has to end earlier gets a context with a deadline and fails when it passes; if that happens just as the write takes effect, it is stored all the same. The stores of the runs and of the batch jobs do not pass a deadline on. SQLite does not wait for a transaction that has read before it writes: it fails as soon as another connection holds the lock. Such a transaction therefore takes the lock at its start, through `sqlitefile.InImmediateTx`. The schema initialization, which rarely has something to write, does so only after a first try that found the lock held.
 
 ### CommandStore (Issue #665; delivery lifecycle: Issue #3757, ADR-031 Decision 2)
 
@@ -438,7 +438,10 @@ contract floor, as for the queue.
 A workflow execution payload can hold a person's run signature (the key `run_signature`
 in `run_origin`, and in its nested `by`). The controller removes it in the background from
 the records of every tenant and status. Nothing else in a record changes. A pass runs when
-the controller starts, then every hour, and 5 minutes after a pass that failed.
+the controller starts, then every hour, and 5 minutes after a pass that failed. A payload
+in which the record, `run_origin` or a `by` is not a JSON object is not written by the
+controller; one that contains the key is left as it is, and each pass fails on it and
+logs a warning.
 
 The SQLite and the database workflow execution store implement
 `business.WorkflowExecutionCleanupStore`: `ListExecutionsContaining` pages through the
@@ -450,7 +453,8 @@ removes what an older node still writes.
 
 On SQLite, SQL triggers on `workflow_executions` record in `script_run_text_erase` that the
 database file has to be compacted when a payload that contains those bytes in its run
-origin is changed or deleted, by the cleanup or by pruning. The script run store compacts the file afterwards.
+origin is changed or deleted, by whatever write: the cleanup, a later state of the
+execution, or pruning. The script run store compacts the file afterwards.
 
 ## Trigger Store Configuration
 

@@ -27,7 +27,8 @@ import (
 // controller runs (features/controller/run) and holds the write lock meanwhile, for
 // minutes on a large file, so every pool on the file waits longer than that. A statement
 // whose context ends earlier fails at that time: a write that must not wait this long
-// gets a context with a deadline. A transaction that has read before it writes does not
+// gets a context with a deadline. One that takes effect at that very time is reported as
+// failed too. A transaction that has read before it writes does not
 // wait at all; see InImmediateTx.
 const LockWait = 10 * time.Minute
 

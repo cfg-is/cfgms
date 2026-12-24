@@ -47,6 +47,7 @@ type stewardReadFixture struct {
 func newStewardReadFixture(t *testing.T) *stewardReadFixture {
 	t.Helper()
 	server := seedRootTenant(t, setupCrossingTestServer(t))
+	server.controllerService.SetTenantAncestry(server.tenantManager.IsTenantAncestor)
 	ctx := context.Background()
 	for _, tr := range []*tenant.TenantRequest{
 		{ID: stewardReadMSP, ParentID: testRootTenantID},
@@ -230,14 +231,21 @@ func TestRootStewardReads_ListsOmitClientTenants(t *testing.T) {
 	})
 
 	t.Run("a tenant-scoped MSP admin sees its subtree as before", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/api/v1/stewards", nil)
-		ctx := context.WithValue(req.Context(), principalContextKey, &Principal{ID: "msp-admin", TenantID: stewardReadMSP})
-		ctx = context.WithValue(ctx, ctxkeys.TenantID, stewardReadMSP)
-		ctx = context.WithValue(ctx, ctxkeys.TenantScopeKey, ctxkeys.NewTenantScope(stewardReadMSP))
-		rec := httptest.NewRecorder()
-		s.handleListStewards(rec, req.WithContext(ctx))
-		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-		assert.ElementsMatch(t, []string{f.clientSteward, "client-lost"}, idsOf(decodeData[[]StewardInfo](t, rec)))
+		// The filtered list comes from the fixture's fleet query, the plain one from its
+		// service and steward store.
+		for query, want := range map[string][]string{
+			"":            {f.clientSteward, f.durableOnly},
+			"?status=any": {f.clientSteward, "client-lost"},
+		} {
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/stewards"+query, nil)
+			ctx := context.WithValue(req.Context(), principalContextKey, &Principal{ID: "msp-admin", TenantID: stewardReadMSP})
+			ctx = context.WithValue(ctx, ctxkeys.TenantID, stewardReadMSP)
+			ctx = context.WithValue(ctx, ctxkeys.TenantScopeKey, ctxkeys.NewTenantScope(stewardReadMSP))
+			rec := httptest.NewRecorder()
+			s.handleListStewards(rec, req.WithContext(ctx))
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			assert.ElementsMatch(t, want, idsOf(decodeData[[]StewardInfo](t, rec)), "query %q", query)
+		}
 	})
 }
 

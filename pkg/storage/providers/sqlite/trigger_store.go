@@ -418,7 +418,7 @@ func (s *SQLiteTriggerStore) AllowSealedConfig(context.Context) (bool, error) { 
 // payload stored as text compare like one stored as a blob.
 func (s *SQLiteTriggerStore) ListUnsealedConfigs(ctx context.Context, afterTriggerID string, limit int) ([]business.TriggerConfig, error) {
 	prefix := []byte(business.SealedTriggerConfigPrefix)
-	rows, err := s.db.QueryContext(ctx, `SELECT id, tenant_id, CAST(payload AS BLOB) FROM triggers
+	rows, err := s.db.QueryContext(ctx, `SELECT id, CAST(payload AS BLOB) FROM triggers
 		WHERE id > ? AND length(payload) > 0 AND substr(CAST(payload AS BLOB), 1, ?) <> ?
 		ORDER BY id LIMIT ?`, afterTriggerID, len(prefix), prefix, limit)
 	if err != nil {
@@ -428,7 +428,7 @@ func (s *SQLiteTriggerStore) ListUnsealedConfigs(ctx context.Context, afterTrigg
 	var configs []business.TriggerConfig
 	for rows.Next() {
 		var c business.TriggerConfig
-		if err := rows.Scan(&c.TriggerID, &c.TenantID, &c.Payload); err != nil {
+		if err := rows.Scan(&c.TriggerID, &c.Payload); err != nil {
 			return nil, fmt.Errorf("sqlite: scan trigger configuration: %w", err)
 		}
 		configs = append(configs, c)

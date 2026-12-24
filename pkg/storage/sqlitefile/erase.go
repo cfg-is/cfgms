@@ -46,8 +46,10 @@ func EraseTriggersDDL(table, idColumn, column, sealedPrefix string) []string {
 // EraseMarkedTriggersDDL returns the SQL triggers that run MarkForCompaction when a value
 // of column that contains the bytes of marker inside the JSON field at path is changed or
 // deleted. The rest of the value may contain marker without a mark, else a file would be
-// compacted for it again and again; a value that is no JSON is looked at as a whole. A
-// write that leaves the value as it is marks nothing. keyColumns are the primary key of
+// compacted for it again and again; a value that is no JSON is looked at as a whole. An
+// update that leaves the value as it is marks nothing, nor does an insert that brings the
+// stored value again; an insert with another value marks the file also when its conflict
+// clause then keeps the row. keyColumns are the primary key of
 // the table; a statement that moves a row over another one by changing its key is not
 // seen. The arguments go into the statements as they are: constants only.
 func EraseMarkedTriggersDDL(table string, keyColumns []string, column, path, marker string) []string {

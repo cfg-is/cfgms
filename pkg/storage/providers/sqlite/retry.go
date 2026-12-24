@@ -26,7 +26,7 @@ import (
 // TestRetryOnBusy_BackoffBounded pins. Per-attempt waiting belongs in the
 // busy_timeout pragma (sqlitefile.LockWait, openDB), which bounds each attempt; this
 // loop only backstops the BUSY the driver returns without honoring that pragma, so it
-// ends once an attempt has waited that long.
+// ends once the attempts have taken that long together.
 const (
 	busyMaxAttempts = 6
 	busyBaseBackoff = 10 * time.Millisecond
@@ -52,7 +52,8 @@ func isBusyErr(err error) bool {
 // concurrent writers on slow I/O (observed on Windows CI runners — Issue
 // #2068) even with busy_timeout set per connection: the C busy handler is
 // not always honored across the database/sql pool. SQLite is single-writer, so
-// the contending lock is always released promptly and a retry converges.
+// the contending lock is released once its holder is done, promptly except for a
+// compaction of the file, and a retry converges.
 //
 // Only lock-contention errors are retried; every other error (and success)
 // returns immediately, so semantic errors like a UNIQUE-constraint violation

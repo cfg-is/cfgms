@@ -28,7 +28,8 @@ func Of(dir string) (Usage, error) {
 }
 
 // SameVolume reports whether a and b are on one file system, so that both draw on the
-// same free space.
+// same free space. Two file systems that share their free space, such as subvolumes, are
+// not one.
 func SameVolume(a, b string) (bool, error) {
 	var statA, statB syscall.Stat_t
 	if err := syscall.Stat(a, &statA); err != nil {

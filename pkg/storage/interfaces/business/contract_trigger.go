@@ -48,7 +48,7 @@ func TriggerConfigUpgradeStoreContract(t *testing.T, store TriggerStore) {
 		t.Cleanup(func() { _ = store.DeleteTrigger(context.Background(), prefix+id) })
 	}
 	config := func(id string) TriggerConfig {
-		return TriggerConfig{TriggerID: prefix + id, TenantID: "tenant-" + id, Payload: payloads[id]}
+		return TriggerConfig{TriggerID: prefix + id, Payload: payloads[id]}
 	}
 
 	page, err := upgrade.ListUnsealedConfigs(ctx, prefix, 2)

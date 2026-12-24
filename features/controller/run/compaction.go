@@ -18,7 +18,7 @@ import (
 const (
 	// largeDatabaseBytes is the size above which a database file is compacted under the
 	// rules of a large one: not before largeCompactionDelay after the store was opened,
-	// and once in largeCompactionInterval.
+	// and once in largeCompactionInterval while the controller runs.
 	largeDatabaseBytes = 64 << 20
 
 	// largeCompactionDelay keeps the compaction out of a controller upgrade, in which the
@@ -26,7 +26,8 @@ const (
 	largeCompactionDelay = 10 * time.Minute
 
 	// largeCompactionInterval is the time from one compaction of a large file to the next,
-	// whatever became of it: each one holds up the writes of every store in the file.
+	// whatever became of it: each one holds up the writes of every store in the file. It is
+	// not kept over a restart, after which largeCompactionDelay applies.
 	largeCompactionInterval = 24 * time.Hour
 
 	// compactionTimeLimit ends a compaction that is still copying. SQLite holds the write
@@ -57,8 +58,8 @@ var errReplacedMeanwhile = errors.New("run store: another stored value was repla
 // CompactionState says what a CompactionEvent reports.
 type CompactionState string
 
-// The states of a compaction. A failure may come without a start: for want of disk space,
-// or when the write lock was not free within the time limit.
+// The states of a compaction. A failure before VACUUM is run comes without a start: for
+// want of disk space, for example.
 const (
 	CompactionStarted  CompactionState = "started"
 	CompactionFinished CompactionState = "finished"
@@ -108,8 +109,8 @@ func newCompactor() compactor {
 	}
 }
 
-// report logs the event, except a failure, which eraseReplaced returns with its cause,
-// and hands it to the observer.
+// report logs the event and hands it to the observer. It does not log a failure other than
+// a stop, which eraseReplaced returns with its cause.
 func (c *compactor) report(e CompactionEvent) {
 	switch {
 	case e.State == CompactionStarted:
@@ -285,8 +286,9 @@ func (c *compactor) checkFree(dir, what string, needed int64) error {
 	return nil
 }
 
-// vacuum rewrites the database file and returns its new size. An interrupted VACUUM
-// changes nothing.
+// vacuum rewrites the database file and returns its new size. A VACUUM that is interrupted
+// before it writes the copy back changes nothing; one that is interrupted later has taken
+// place.
 func (c *compactor) vacuum(ctx context.Context, conn *sql.Conn, size int64) (sizeAfter int64, err error) {
 	if err := c.checkSpace(ctx, conn, size); err != nil {
 		return 0, err

@@ -49,8 +49,9 @@ func startExecutionCleanup(
 	}).stop
 }
 
-// pass cleans every record once. One that cannot be cleaned now does not hold back the
-// others; the first failure is returned.
+// pass tries to clean each listed record once. One that cannot be cleaned now does not hold
+// back the others; the first failure is returned. A page that cannot be listed ends the
+// pass, and a record that was saved again meanwhile is left for the next one.
 func (c *executionCleanup) pass(ctx context.Context) error {
 	failure, err := convertPages(
 		func(after business.WorkflowExecutionKey, limit int) ([]business.WorkflowExecutionPayload, error) {
