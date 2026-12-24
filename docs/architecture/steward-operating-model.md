@@ -1237,10 +1237,11 @@ steward's mTLS certificate carries no CFGMS admin marker and cannot authenticate
 `certificate:list` at all. The steward route instead authorizes the caller from its own
 peer certificate: the controller resolves the certificate's CommonName to a registered
 steward via the fleet registry, and refuses any certificate — admin-marked or not — that
-does not resolve to one. This holds on any controller node of a cluster: the node looks
-in its own live registry first and, when the steward is not there (it registered or is
-connected through a peer node), in the shared durable steward store, with the same
-terminal-status bar.
+does not resolve to one, or to one in a terminal status. This holds on any controller node
+of a cluster: a steward in the node's own live registry is judged by its
+[fleet status](controller-operating-model.md#fleet-status), and one that is not there (it
+registered or is connected through a peer node) by its record in the shared durable
+steward store.
 
 The response is filtered per requesting steward, unlike the fleet-wide manifest:
 `revoked_serials` is served in full (a narrower list could only reduce coverage, and

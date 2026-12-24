@@ -261,7 +261,7 @@ func TestSilentSteward_LostInEveryFleetView(t *testing.T) {
 					assert.Equal(t, rows, listedStatuses(t, server, key, query), query)
 				}
 				assert.Equal(t, health, extractFleetHealth(t, getFleetHealthWithTenant(server, "msp-a")), "fleet health")
-				info, ok := server.fleetStewardInfo(httptest.NewRequest(http.MethodGet, "/", nil), id)
+				info, ok := server.fleetStewardInfo(context.Background(), id)
 				require.True(t, ok)
 				assert.Equal(t, want, info.Status, "compliance connection_status")
 				matched, err := server.fleetQuery.Count(ctx, fleet.Filter{Status: want})
@@ -313,7 +313,7 @@ func TestLateLostRecord_KeepsServedStewardActive(t *testing.T) {
 	assert.Equal(t, "active", detail.Status, "detail")
 	assert.Equal(t, map[string]string{id: "active"}, listedStatuses(t, server, key, ""), "list")
 	assert.Equal(t, map[string]string{id: "active"}, statusByID(rootListedStewards(t, server)), "list of a root caller")
-	info, ok := server.fleetStewardInfo(httptest.NewRequest(http.MethodGet, "/", nil), id)
+	info, ok := server.fleetStewardInfo(context.Background(), id)
 	require.True(t, ok)
 	assert.Equal(t, "active", info.Status, "compliance")
 }
