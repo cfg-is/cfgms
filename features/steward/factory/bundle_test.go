@@ -585,6 +585,19 @@ func TestLoadModule_RefusesExtraFileNextToBinary(t *testing.T) {
 	require.Error(t, loadWidget(t, installRoot))
 }
 
+// makeWritableByOthers gives non-administrators write access to dir.
+func makeWritableByOthers(t *testing.T, dir string) {
+	t.Helper()
+	if goruntime.GOOS == "windows" {
+		// Grant Users (S-1-5-32-545) write on the directory.
+		out, err := exec.Command("icacls", dir, "/grant", "*S-1-5-32-545:(OI)(CI)W").CombinedOutput()
+		require.NoError(t, err, string(out))
+		return
+	}
+	// #nosec G302 -- deliberately unsafe mode under test.
+	require.NoError(t, os.Chmod(dir, 0o777))
+}
+
 func TestLoadModule_RefusesTreeWritableByOthers(t *testing.T) {
 	for _, target := range []string{"root", "module"} {
 		t.Run(target, func(t *testing.T) {
@@ -594,18 +607,9 @@ func TestLoadModule_RefusesTreeWritableByOthers(t *testing.T) {
 			if target == "module" {
 				dir = moduleRoot
 			}
-			if goruntime.GOOS == "windows" {
-				// Grant Users (S-1-5-32-545) write on the directory.
-				out, err := exec.Command("icacls", dir, "/grant", "*S-1-5-32-545:(OI)(CI)W").CombinedOutput()
-				require.NoError(t, err, string(out))
-			} else {
-				// #nosec G302 -- deliberately unsafe mode under test.
-				require.NoError(t, os.Chmod(dir, 0o777))
-			}
+			makeWritableByOthers(t, dir)
 
-			// LoadModule folds every errBundleModuleNotAvailable refusal into its
-			// ordinary "not found" error.
-			require.Error(t, loadWidget(t, installRoot))
+			require.ErrorIs(t, loadWidget(t, installRoot), install.ErrTreeNotProtected)
 		})
 	}
 }
