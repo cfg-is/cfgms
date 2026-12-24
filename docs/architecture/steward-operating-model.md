@@ -911,6 +911,9 @@ The controller can push a one-off script for immediate execution, outside the cf
 - One-time operations that don't belong in desired state
 
 Results are reported back to the controller. Ad-hoc scripts do not modify the cfg.
+An `execute_script` whose executor fails reports `command_failed`; when the script's process
+had started (for example a script killed at its timeout), its details carry `script_started`,
+the string `"true"`.
 
 #### Script API Relay
 
