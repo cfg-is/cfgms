@@ -5,6 +5,7 @@ package database
 
 import (
 	"context"
+	"database/sql"
 	"testing"
 	"time"
 
@@ -546,7 +547,7 @@ func TestDatabaseTriggerStore_ClaimScheduleDue(t *testing.T) {
 	claimed, at, err = store.ClaimScheduleDue(ctx, "pg-claim", due, through)
 	require.NoError(t, err)
 	assert.False(t, claimed, "a deleted trigger gets no claim")
-	assert.True(t, due.Equal(at))
+	assert.True(t, through.Equal(at), "%s: no due time is left", at)
 	require.ErrorIs(t, store.DeleteTrigger(ctx, "pg-claim"), business.ErrTriggerNotFound)
 	require.NoError(t, store.StoreTrigger(ctx, testTriggerRecord("pg-claim", "tenant-a")))
 	claimed, _, err = store.ClaimScheduleDue(ctx, "pg-claim", due, through)
@@ -579,4 +580,74 @@ func TestDatabaseTriggerStore_ADeleteLeavesNoClaim(t *testing.T) {
 		require.True(t, claimed)
 		require.NoError(t, store.DeleteTrigger(ctx, "pg-gone"))
 	}
+}
+
+// TestDatabaseTriggerStore_AClaimAndADeleteWait: a delete waits for a claim that is still
+// open and then removes it; a claim waits for a delete that is still open and then stores
+// nothing.
+func TestDatabaseTriggerStore_AClaimAndADeleteWait(t *testing.T) {
+	store := newTestTriggerStore(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	t.Cleanup(cancel)
+	due := time.Date(2026, 12, 24, 2, 0, 0, 0, time.UTC)
+	const id = "pg-wait"
+	// open runs a statement in a transaction it leaves open, and waitBlocked waits until
+	// another connection waits for a lock of that transaction.
+	open := func(t *testing.T, statement string, args ...any) (tx *sql.Tx, waitBlocked func()) {
+		t.Helper()
+		require.NoError(t, store.StoreTrigger(ctx, testTriggerRecord(id, "tenant-a")))
+		tx, err := store.db.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = tx.Rollback() })
+		var pid int
+		require.NoError(t, tx.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&pid))
+		_, err = tx.ExecContext(ctx, statement, args...)
+		require.NoError(t, err)
+		return tx, func() {
+			t.Helper()
+			require.Eventually(t, func() bool {
+				var waiting int
+				err := store.db.QueryRowContext(ctx,
+					`SELECT count(*) FROM pg_stat_activity WHERE $1::int = ANY (pg_blocking_pids(pid))`, pid).Scan(&waiting)
+				return err == nil && waiting > 0
+			}, 20*time.Second, 10*time.Millisecond, "nothing waits for the open transaction")
+		}
+	}
+	claims := func(t *testing.T) (n int) {
+		t.Helper()
+		require.NoError(t, store.db.QueryRowContext(ctx,
+			`SELECT count(*) FROM cfgms_trigger_schedule_claims WHERE trigger_id = $1`, id).Scan(&n))
+		return n
+	}
+
+	t.Run("a delete during a claim", func(t *testing.T) {
+		tx, waitBlocked := open(t, claimScheduleDue, id, due.UnixMicro(), due.UnixMicro())
+		deleted := make(chan error, 1)
+		go func() { deleted <- store.DeleteTrigger(ctx, id) }()
+		waitBlocked()
+		require.NoError(t, tx.Commit())
+		require.NoError(t, <-deleted)
+		assert.Zero(t, claims(t))
+	})
+
+	t.Run("a claim during a delete", func(t *testing.T) {
+		tx, waitBlocked := open(t, `DELETE FROM cfgms_triggers WHERE id = $1`, id)
+		type answer struct {
+			claimed bool
+			through time.Time
+			err     error
+		}
+		answered := make(chan answer, 1)
+		go func() {
+			claimed, through, err := store.ClaimScheduleDue(ctx, id, due, due.Add(time.Hour))
+			answered <- answer{claimed, through, err}
+		}()
+		waitBlocked()
+		require.NoError(t, tx.Commit())
+		got := <-answered
+		require.NoError(t, got.err)
+		assert.False(t, got.claimed)
+		assert.True(t, due.Add(time.Hour).Equal(got.through), "%s: no due time is left", got.through)
+		assert.Zero(t, claims(t))
+	})
 }

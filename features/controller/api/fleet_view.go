@@ -77,10 +77,10 @@ func (s *Server) fleetRecords(ctx context.Context, callerTenant string) (map[str
 
 // fleetStewardInfo is GetStewardInfo with the steward's status and last heartbeat as the
 // fleet knows them (service.FleetStatus, StewardInfo.UseRecordedHeartbeat).
-func (s *Server) fleetStewardInfo(r *http.Request, stewardID string) (*service.StewardInfo, bool) {
+func (s *Server) fleetStewardInfo(ctx context.Context, stewardID string) (*service.StewardInfo, bool) {
 	info, ok := s.controllerService.GetStewardInfo(stewardID)
 	if ok {
-		rec := s.durableStewardRecord(r.Context(), stewardID)
+		rec := s.durableStewardRecord(ctx, stewardID)
 		info.Status = service.FleetStatus(info.Status, info.LastContact, rec)
 		info.UseRecordedHeartbeat(rec)
 	}

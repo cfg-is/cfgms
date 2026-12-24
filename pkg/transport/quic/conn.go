@@ -35,7 +35,7 @@ type Conn struct {
 	deferClose bool
 }
 
-// closeParallelism bounds how many connections closeAll closes at a time.
+// closeParallelism is how many connections a listener closes at a time.
 const closeParallelism = 64
 
 // connTracker holds the open connections of a listener so that the listener can
@@ -70,16 +70,16 @@ func (t *connTracker) len() int {
 	return len(t.open)
 }
 
-// closeAll closes every tracked connection and returns when all of them have
-// ended. A connection stays tracked until then, so a concurrent second call
-// waits for it too.
-func (t *connTracker) closeAll() {
+// closeAll closes every tracked connection, at most parallelism at a time, and
+// returns when all of them have ended. A connection stays tracked until then,
+// so a concurrent second call waits for it too.
+func (t *connTracker) closeAll(parallelism int) {
 	t.mu.Lock()
 	open := slices.Collect(maps.Keys(t.open))
 	t.mu.Unlock()
 
 	var wg sync.WaitGroup
-	limit := make(chan struct{}, closeParallelism)
+	limit := make(chan struct{}, parallelism)
 	for _, qc := range open {
 		limit <- struct{}{}
 		wg.Go(func() {

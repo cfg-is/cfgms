@@ -16,7 +16,14 @@ Five scenarios against the support floor. The first, in
    build; it is not a stand-in.
 3. A config upload (`PUT /api/v1/stewards/{id}/config`) triggers a `sync_config`
    command. The steward applies it (the declared file appears with the declared
-   content) and the command's delivery record ends `delivered` — not `rejected`.
+   content) and reports the command completed. The test asserts that the command's
+   delivery record ends `acknowledged` or `delivered`, not `rejected` or `failed`.
+
+The tests in all three files check a delivery record the same way (`deliveryOutcome`
+in `test/e2e/compat/harness_test.go`): `acknowledged` and `delivered` both pass. The
+current controller keeps a `sync_config` record `pending` until the steward reports,
+and then records `acknowledged`; `delivered` is what it records for a sent command of
+any other type. A pass therefore does not show which of the two the record held.
 
 If the controller signs a command in a payload version the floor steward cannot
 verify (the negotiation added in Issue #6311), the record ends `rejected`, the
@@ -31,7 +38,8 @@ The other two are in `test/e2e/compat/connect_no_rejection_test.go`:
   is the observable form of "unsupported is not a signature failure" for a steward
   that cannot be changed.
 - `TestSharedTypeAfterConnect` sends a `sync_config` after that point and asserts
-  it executes, is delivered, and draws no rejection in the steward log.
+  it executes, its delivery record ends `acknowledged` or `delivered`, and it draws
+  no rejection in the steward log.
 
 The last two are in `test/e2e/compat/upgrade_from_floor_test.go`. They run after
 the scenarios above, because they change the steward:
@@ -49,9 +57,10 @@ the scenarios above, because they change the steward:
   new version for the same steward ID, with no command rejection in the steward log.
 - `TestCommandsVerifyAfterUpgrade` asserts that, after the upgrade, the first
   on-connect command (`advertise_transport_address`, which the floor steward was
-  never sent) is sent and completed, a `sync_config` executes and is delivered, and
-  the controller's durable capability record for the steward is `declared` with
-  the current signing payload version and the on-connect command type.
+  never sent) is sent and completed, a `sync_config` executes and its delivery
+  record ends `acknowledged` or `delivered`, and the controller's durable capability
+  record for the steward is `declared` with the current signing payload version and
+  the on-connect command type.
 
 The launcher passes the registration token to its child in the form the current
 steward takes (`--regtoken-file`); the floor takes `--regtoken`. The harness bridges

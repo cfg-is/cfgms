@@ -566,7 +566,7 @@ func TestSQLiteTriggerStore_ClaimScheduleDue(t *testing.T) {
 	claimed, at, err = store.ClaimScheduleDue(ctx, "sq-claim", due, through)
 	require.NoError(t, err)
 	assert.False(t, claimed, "a deleted trigger gets no claim")
-	assert.True(t, due.Equal(at))
+	assert.True(t, through.Equal(at), "%s: no due time is left", at)
 	require.ErrorIs(t, store.DeleteTrigger(ctx, "sq-claim"), business.ErrTriggerNotFound)
 	require.NoError(t, store.StoreTrigger(ctx, testTriggerRecord("sq-claim", "tenant-a")))
 	claimed, _, err = store.ClaimScheduleDue(ctx, "sq-claim", due, through)
