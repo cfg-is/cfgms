@@ -2,7 +2,10 @@
 // Copyright 2026 Jordan Ritz
 package sqlitefile
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
 
 // EraseTablesDDL creates two tables of at most one row. script_run_text_erase has its row
 // while the database file still has to be compacted, so that nothing is left of replaced
@@ -27,21 +30,58 @@ const MarkForCompaction = `UPDATE script_run_text_erase SET compacted = 0;
 		SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM script_run_text_replaced);`
 
 // EraseTriggersDDL returns the SQL triggers that run MarkForCompaction when a value of
-// column that is neither empty nor starts with sealedPrefix is replaced or deleted, by
-// whatever statement. INSERT OR REPLACE runs no delete trigger, so replacing a row that way
-// has its own. The arguments go into the statements as they are: constants only.
+// column that is neither empty nor starts with sealedPrefix is replaced or deleted, unless
+// a statement moves a row over another one by changing its key. INSERT OR REPLACE runs no
+// delete trigger, so replacing a row that way has its own. The arguments go into the
+// statements as they are: constants only.
 func EraseTriggersDDL(table, idColumn, column, sealedPrefix string) []string {
 	unsealed := func(value string) string {
 		return fmt.Sprintf("length(%[1]s) > 0 AND substr(CAST(%[1]s AS BLOB), 1, %[2]d) <> CAST('%[3]s' AS BLOB)",
 			value, len(sealedPrefix), sealedPrefix)
 	}
+	return eraseTriggers(table, column, idColumn+" = NEW."+idColumn,
+		unsealed("OLD."+column), unsealed(column), unsealed("OLD."+column))
+}
+
+// EraseMarkedTriggersDDL returns the SQL triggers that run MarkForCompaction when a value
+// of column that contains the bytes of marker inside the JSON field at path is changed or
+// deleted. The rest of the value may contain marker without a mark, else a file would be
+// compacted for it again and again; a value that is no JSON is looked at as a whole. A
+// write that leaves the value as it is marks nothing. keyColumns are the primary key of
+// the table; a statement that moves a row over another one by changing its key is not
+// seen. The arguments go into the statements as they are: constants only.
+func EraseMarkedTriggersDDL(table string, keyColumns []string, column, path, marker string) []string {
+	holds := func(value string) string {
+		contains := "instr(CAST(%s AS BLOB), CAST('" + marker + "' AS BLOB)) > 0"
+		return "(CASE WHEN NOT " + fmt.Sprintf(contains, value) + " THEN 0" +
+			" WHEN json_valid(CAST(" + value + " AS TEXT)) THEN " +
+			fmt.Sprintf(contains, "coalesce(json_extract(CAST("+value+" AS TEXT), '"+path+"'), '')") +
+			" ELSE 1 END)"
+	}
+	differs := func(old string) string {
+		return fmt.Sprintf("CAST(%s AS BLOB) IS NOT CAST(NEW.%s AS BLOB)", old, column)
+	}
+	match := make([]string, len(keyColumns))
+	for i, key := range keyColumns {
+		match[i] = key + " = NEW." + key
+	}
+	return eraseTriggers(table, column, strings.Join(match, " AND "),
+		holds("OLD."+column)+" AND "+differs("OLD."+column),
+		holds(column)+" AND "+differs(column),
+		holds("OLD."+column))
+}
+
+// eraseTriggers returns the triggers that run MarkForCompaction on an update of column
+// when updated holds, on an insert over a row (one that sameRow selects) for which
+// replaced holds, and on the delete of a row when deleted holds.
+func eraseTriggers(table, column, sameRow, updated, replaced, deleted string) []string {
 	body := "\nBEGIN\n\t" + MarkForCompaction + "\nEND"
 	return []string{
 		fmt.Sprintf("CREATE TRIGGER IF NOT EXISTS %[1]s_erase_on_update AFTER UPDATE OF %[2]s ON %[1]s\nWHEN ", table, column) +
-			unsealed("OLD."+column) + body,
+			updated + body,
 		fmt.Sprintf("CREATE TRIGGER IF NOT EXISTS %[1]s_erase_on_replace BEFORE INSERT ON %[1]s\n"+
-			"WHEN EXISTS (SELECT 1 FROM %[1]s WHERE %[2]s = NEW.%[2]s AND ", table, idColumn) + unsealed(column) + ")" + body,
+			"WHEN EXISTS (SELECT 1 FROM %[1]s WHERE %[2]s AND ", table, sameRow) + replaced + ")" + body,
 		fmt.Sprintf("CREATE TRIGGER IF NOT EXISTS %[1]s_erase_on_delete AFTER DELETE ON %[1]s\nWHEN ", table) +
-			unsealed("OLD."+column) + body,
+			deleted + body,
 	}
 }

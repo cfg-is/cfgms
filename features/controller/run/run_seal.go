@@ -230,7 +230,7 @@ func (s *sealedRunStore) convertTexts(ctx context.Context) error {
 }
 
 // erase removes what replaced texts left behind when that is due. Between the passes it
-// is called on its own, because a replaced trigger configuration makes it due as well.
+// is called on its own, because other stores of the file make it due as well.
 func (s *sealedRunStore) erase(ctx context.Context) error {
 	if err := s.eraseReplaced(ctx); err != nil {
 		return &eraseError{cause: err}

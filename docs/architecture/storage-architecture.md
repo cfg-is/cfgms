@@ -433,6 +433,25 @@ so from the background conversion, `ListUnsealedText` pages through the other te
 SQLite has one controller and always allows them; the database store answers from the
 contract floor, as for the queue.
 
+## Run Signatures in Stored Executions
+
+A workflow execution payload can hold a person's run signature (the key `run_signature`
+in `run_origin`, and in its nested `by`). The controller removes it in the background from
+the records of every tenant and status. Nothing else in a record changes. A pass runs when
+the controller starts, then every hour, and 5 minutes after a pass that failed.
+
+The SQLite and the database workflow execution store implement
+`business.WorkflowExecutionCleanupStore`: `ListExecutionsContaining` pages through the
+payloads that contain the bytes `"run_signature"`, and `ReplaceExecutionPayload`
+overwrites a payload only while it has not changed since it was read.
+
+A cluster needs no schema version for this, because the field is optional. A later pass
+removes what an older node still writes.
+
+On SQLite, SQL triggers on `workflow_executions` record in `script_run_text_erase` that the
+database file has to be compacted when a payload that contains those bytes in its run
+origin is changed or deleted, by the cleanup or by pruning. The script run store compacts the file afterwards.
+
 ## Trigger Store Configuration
 
 A store must not interpret `business.TriggerRecord.ConfigPayload`. One that starts with
@@ -449,7 +468,7 @@ trigger ID, and `ReplaceConfig` overwrites one that has not changed since it was
 leaves `updated_at` and every other column alone. SQLite has one controller and always
 allows them. SQL triggers on its table record in `script_run_text_erase` that the
 database file has to be compacted when a configuration that is not encrypted is replaced
-or deleted, and so does the first open of an older database (schema version 3 of the
+or deleted, and so does the first open of an older database (schema version 4 of the
 SQLite provider). The database store answers from the contract floor
 (`min_node_version` at 4 or above). A store without the interface is given encrypted
 configurations only.
