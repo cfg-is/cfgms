@@ -1179,7 +1179,7 @@ A COMPLETE needs `--repaired <id>,<id>` with every id of the context file. Name 
 
 Write one item for each finding of the unreadable review (copy them). Write the single line `- none` only after you read the review and found nothing to repair in it, and say why in the comment, under the list. Post it with `pipeline-helper.sh comment <PR> <file>`. A readable list that is later than the unreadable review clears it. Then run the audit again.
 
-Other reasons of `repair_unknown`: `untrusted_review:<PR>:<login>`: a PASS of an account that is gone (GitHub shows `ghost`, or the name no longer exists) says something about findings: read it and post the list as above. The collector can miss a PASS of a deleted account. When a merged PR of the epic has a review comment by `ghost`, read that comment by hand before you close the epic. `search_incomplete`, `search_failed`, `comments_unreadable`, `permission_unreadable`, `pr_unreadable`: GitHub or the host. Try again in the next cycle, and use `Needs a person` after 3 cycles. `too_many_prs`, `too_many_items`: orc cannot correct this. `Needs a person`: a person raises the limit.
+Other reasons of `repair_unknown`: `untrusted_review:<PR>:<login>`: a PASS of an account that is gone (GitHub shows `ghost`, or the name no longer exists) says something about findings: read it and post the list as above. The collector can miss a PASS of a deleted account. When a merged PR of the epic has a review comment by `ghost`, read that comment by hand before you close the epic. `search_incomplete`, `search_failed`, `comments_unreadable`, `permission_unreadable`, `pr_unreadable`: GitHub or the host. Try again in the next cycle, and use `Needs a person` after 3 cycles. `too_many_prs`, `too_many_items`: orc cannot correct this. `Needs a person`: a person raises the limit. `id_collision:<PR>`: two different findings got the same id. `Needs a person`.
 
 The tool records the mode and the origin commit it fetched for exactly this
 audit; `audit-close` reads the base from it and checks `--mode` against it.
@@ -1214,7 +1214,8 @@ INCOMPLETE, out of scope.
   `.pipeline-scratch/orc/closeout-<N>.md`: `results[0].closeoutComment`, or
   when that is empty `Epic completion audit: COMPLETE. All acceptance criteria verified against origin/main.`.
   Then close out:
-  `./.claude/tooling/scripts/po-act.sh audit-close <N> --verdict COMPLETE --expect-run <run_id> --mode <results[0].mode> --base <results[0].baseSha> --closeout-file .pipeline-scratch/orc/closeout-<N>.md`.
+  `./.claude/tooling/scripts/po-act.sh audit-close <N> --verdict COMPLETE --expect-run <run_id> --mode <results[0].mode> --base <results[0].baseSha> --repaired <id>,<id> --closeout-file .pipeline-scratch/orc/closeout-<N>.md`.
+  Leave `--repaired` out when the context file lists no finding to repair.
   It posts the comment, sets the item to `Done`, closes the epic when it is
   open and posts the marker last. Tell the founder in one line.
   `AUDIT_CLOSE_REFUSED:<N>:complete_needs_full_audit` (the audit was a repeat
