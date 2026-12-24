@@ -186,7 +186,7 @@ can pipe the entries.
 | Line | Meaning |
 |------|---------|
 | `complete up to <time>` | The controller has this log up to that time, apart from listed gaps. Later entries may still be on the host. |
-| `gap: <n> entries missing between ...` | The host dropped these entries before it could send them. The controller does not have them. |
+| `gap: <n> entries missing between ...` | The host dropped these entries before it could send them. The controller does not have them. `an unknown number of entries` means that the host cannot tell how many, or whether there were any. |
 | `the controller has not received this log, or only a part of it` | The steward has not said up to when its log is complete. This does not mean that nothing happened. |
 | `Entries up to <time> may be missing` | The controller keeps a limited log of each steward and has removed the oldest entries. |
 | `Entries before <time> may not be available to you` | The steward belonged to another tenant until then, and you may not read the log of that tenant. |
