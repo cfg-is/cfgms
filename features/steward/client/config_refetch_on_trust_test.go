@@ -22,18 +22,26 @@ import (
 
 	"github.com/cfgis/cfgms/features/steward/execution"
 	cpTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
+	dataplaneInterfaces "github.com/cfgis/cfgms/pkg/dataplane/interfaces"
 	dpTypes "github.com/cfgis/cfgms/pkg/dataplane/types"
 )
 
 // countingConfigSession returns a fixed config transfer and counts fetches.
+// fail, when set, gives the error of fetch n (from 1), nil to answer it.
 type countingConfigSession struct {
 	testDataPlaneSession
 	transfer *dpTypes.ConfigTransfer
 	fetches  atomic.Int32
+	fail     func(n int32) error
 }
 
 func (s *countingConfigSession) ReceiveConfig(_ context.Context) (*dpTypes.ConfigTransfer, error) {
-	s.fetches.Add(1)
+	n := s.fetches.Add(1)
+	if s.fail != nil {
+		if err := s.fail(n); err != nil {
+			return nil, err
+		}
+	}
 	return s.transfer, nil
 }
 
@@ -100,6 +108,37 @@ func TestConfigRefetchedAfterSigningCertPushTrustsItsSigner(t *testing.T) {
 	require.Eventually(t, configApplied(capture), 5*time.Second, 10*time.Millisecond,
 		"the push must trigger a config re-fetch that now verifies and applies")
 	assert.Equal(t, int32(2), sess.fetches.Load(), "exactly one re-fetch")
+}
+
+// The re-fetch that a push starts, and the on-connect fetch, are repeated when
+// they get no answer.
+func TestBackgroundConfigFetchesAreRepeatedWithoutAnAnswer(t *testing.T) {
+	noAnswerOnce := func(at int32) func(int32) error {
+		return func(n int32) error {
+			if n == at {
+				return dataplaneInterfaces.ErrConfigNoAnswer
+			}
+			return nil
+		}
+	}
+	t.Run("signing trust change", func(t *testing.T) {
+		c, sess, capture, newPEM := newRotatedClient(t)
+		sess.fail = noAnswerOnce(2)
+		require.Error(t, c.syncConfigNow(context.Background(), "on-connect", nil))
+		pushSigningCert(t, c, newPEM)
+		require.Eventually(t, configApplied(capture), 10*time.Second, 10*time.Millisecond)
+		assert.EqualValues(t, 3, sess.fetches.Load())
+	})
+	t.Run("on connect", func(t *testing.T) {
+		c, sess, capture, newPEM := newRotatedClient(t)
+		c.mu.Lock()
+		c.signingCertPEMs = append(c.signingCertPEMs, newPEM)
+		c.mu.Unlock()
+		sess.fail = noAnswerOnce(1)
+		c.startOnConnectSync()
+		require.Eventually(t, configApplied(capture), 10*time.Second, 10*time.Millisecond)
+		assert.EqualValues(t, 2, sess.fetches.Load())
+	})
 }
 
 // A push that follows no rejected transfer — every rotation fan-out to a

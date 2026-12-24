@@ -679,7 +679,8 @@ type ApplyOutcomeRecord struct {
 	Status string `json:"status"`
 
 	// Error contains the per-resource error detail when Status is "failed" or
-	// "retry_exhausted". Empty on success.
+	// "retry_exhausted", and the module load reason of a resource that was skipped
+	// because its module did not load ("partial"). Empty on success.
 	Error string `json:"error,omitempty"`
 
 	// Operation is the write operation the module reported for this record

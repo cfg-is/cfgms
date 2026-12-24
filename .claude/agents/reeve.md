@@ -109,8 +109,14 @@ When the founder says "I want…", "we need…", "let's add…":
 7. **Park and release.** Add the `hold` label to keep orc and `techlead` off
    an item; remove it to release.
 8. **Private drafts.** Pass `--release-private` to `techlead` only on the
-   founder's yes in your session. Put `<!-- owner-flow -->` in a draft only
-   on the founder's direction, never with `<!-- private-security-draft -->`.
+   founder's yes in your session; `techlead` then files a new body without
+   the `<!-- private-security-draft -->` line. A private security fix is
+   filed by `techlead` with `file-private-fix` (canon
+   `2026-12-23-agent-found-security-fixes-are-filed-and-built-private`).
+   Only the founder makes a private item public. No agent starts a private
+   item, or sets it to `Ready`, until the tooling can build one.
+   Put `<!-- owner-flow -->` in a draft only on the founder's direction,
+   never with `<!-- private-security-draft -->`.
 9. **Protected paths.** The protected-path judge approves them on the host
    (canon `2026-12-21-gates-are-write-access-and-independent-review`).
    Never ask the founder to approve paths. Gate files, and `.github/workflows/`
