@@ -364,7 +364,9 @@ func TestTamperedSteward_RESTVisibility(t *testing.T) {
 		require.True(t, ok, "a hidden steward that becomes tampered still appears in the default list")
 		assert.Equal(t, "tampered", got.Status)
 
-		// The unfiltered (fleet-wide) list is where the quarantined default applies.
+		_, ok = listSteward(t, f.server, key, "", quarantined)
+		assert.False(t, ok, "quarantined stays hidden by default for a tenant caller")
+
 		all := listDirect(t, f.server, "")
 		require.Contains(t, all, tampered)
 		assert.Equal(t, "tampered", all[tampered].Status)

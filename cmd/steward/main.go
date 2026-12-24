@@ -1221,9 +1221,17 @@ Install is idempotent: running it again updates the binary and restarts the serv
 Linux/macOS, SYSTEM and Administrators only on Windows) and its content is
 copied to the service's own root-only token file.
 
-Compile-baked URL (default — binary built with -ldflags):
+The controller CA issues the controller's TLS certificate, and the steward verifies
+that certificate before it registers. Pass the controller CA certificate with
+--controller-ca, unless this host already has it in its system trust store or from
+an earlier install.
 
-  cfgms-steward install --regtoken-file /path/to/token
+Compile-baked URL (default — binary built with -ldflags; the build carries the URL,
+not the controller CA certificate):
+
+  cfgms-steward install --regtoken-file /path/to/token \
+    --controller-ca /path/to/ca.crt \
+    --fingerprint HEXFP
 
 Install-pinned (controller CA supplied at install, self-hosted deployments — ADR-013 §3):
 
@@ -1232,7 +1240,8 @@ Install-pinned (controller CA supplied at install, self-hosted deployments — A
     --controller-ca /path/to/ca.crt \
     --fingerprint HEXFP
 
-TOFU — trust-on-first-use (lab environments):
+TOFU — trust-on-first-use (lab environments; the controller CA certificate must
+already be in this host's system trust store):
 
   cfgms-steward install --regtoken-file /path/to/token \
     --controller-url https://ctrl.example.com`,
@@ -1243,7 +1252,7 @@ TOFU — trust-on-first-use (lab environments):
 
 	cmd.Flags().StringVar(&regTokenFile, "regtoken-file", "", "Path to a root-only file holding the registration token (required)")
 	cmd.Flags().StringVar(&controllerURL, "controller-url", "", "Controller URL (install-pinned and TOFU modes; omit to use compile-time URL)")
-	cmd.Flags().StringVar(&caCertPath, "controller-ca", "", "Path to controller CA certificate PEM file (install-pinned mode)")
+	cmd.Flags().StringVar(&caCertPath, "controller-ca", "", "Path to controller CA certificate PEM file (needed unless this host already has it)")
 	cmd.Flags().StringVar(&fingerprint, "fingerprint", "", "Expected SHA-256 fingerprint of the CA certificate (hex, from controller --init output)")
 
 	return cmd
