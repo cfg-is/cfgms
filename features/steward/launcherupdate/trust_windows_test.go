@@ -108,6 +108,11 @@ func TestRealWindowsCheckTrustedDir_SystemAndAdministratorsOnly(t *testing.T) {
 	mustNoError(t, securePrivateDir(child))
 	mustNoError(t, checkTrustedDir(child))
 	mustNoError(t, checkPrivateDir(child))
+
+	// The launcher keeps its log in such a directory.
+	log := filepath.Join(dir, "launcher-log")
+	mustNoError(t, EnsurePrivateDir(log))
+	mustNoError(t, checkPrivateDir(log))
 }
 
 func TestRealWindowsCheckTrustedDir_ReadOnlyGrantToUsersPasses(t *testing.T) {
@@ -262,7 +267,7 @@ func TestRealWindowsEnsureLaunchersDir_AppliesPrivateDACL(t *testing.T) {
 	requireElevated(t)
 	p := Paths{Root: filepath.Join(t.TempDir(), "CFGMS")}
 	mustNoError(t, os.MkdirAll(p.Root, 0o755))
-	mustNoError(t, ensureLaunchersDir(p.Dir()))
+	mustNoError(t, EnsurePrivateDir(p.Dir()))
 	mustNoError(t, checkPrivateDir(p.Dir()))
 
 	mustNoError(t, WritePending(p, Pending{Version: "2"}))

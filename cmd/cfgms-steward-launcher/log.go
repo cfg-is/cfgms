@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cfgis/cfgms/features/steward/launcherupdate"
 	"github.com/cfgis/cfgms/features/steward/logoutbox"
 )
 
@@ -25,6 +26,15 @@ const (
 // launcherLogLimits bound the launcher's log. The launcher logs a few lines for each
 // start of a steward.
 var launcherLogLimits = logoutbox.Limits{MaxBytes: 2 << 20, SegmentBytes: 256 << 10}
+
+// openLauncherLog opens the store in dir, which on Windows only SYSTEM and
+// Administrators may read: it lies in the install root, which every user can.
+func openLauncherLog(dir string) (*logoutbox.Writer, error) {
+	if err := launcherupdate.EnsurePrivateDir(dir); err != nil {
+		return nil, err
+	}
+	return logoutbox.OpenWriter(dir, launcherLogLimits)
+}
 
 // logf logs one line; see logLine.
 func (s *Supervisor) logf(level, format string, args ...any) {

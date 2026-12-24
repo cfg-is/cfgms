@@ -32,7 +32,6 @@ import (
 	"time"
 
 	"github.com/cfgis/cfgms/features/steward/launcherupdate"
-	"github.com/cfgis/cfgms/features/steward/logoutbox"
 )
 
 func main() {
@@ -122,7 +121,7 @@ func runSuperviseWithCtx(ctx context.Context, args []string) int {
 		},
 	}
 
-	log, err := logoutbox.OpenWriter(sup.Layout.LogDir(), launcherLogLimits)
+	log, err := openLauncherLog(sup.Layout.LogDir())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "launcher: the launcher's log is not kept for the controller: %v\n", err)
 	} else {

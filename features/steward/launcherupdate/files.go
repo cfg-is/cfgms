@@ -38,7 +38,7 @@ func writeJSON(path string, v any) error {
 		return err
 	}
 	dir := filepath.Dir(path)
-	if err := ensureLaunchersDir(dir); err != nil {
+	if err := EnsurePrivateDir(dir); err != nil {
 		return err
 	}
 	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+"-*.tmp")
@@ -77,10 +77,11 @@ func removeIfExists(path string) error {
 	return nil
 }
 
-// ensureLaunchersDir creates the launchers directory dir when it is missing
-// and gives it the private ACL securePrivateDir sets (Windows), so that the
-// markers, guard.lock and guard.log created in it inherit that ACL.
-func ensureLaunchersDir(dir string) error {
+// EnsurePrivateDir creates dir, a directory of the launcher root, when it is
+// missing and gives it the private ACL securePrivateDir sets (Windows), which
+// the files created in it inherit: the markers, guard.lock and guard.log in the
+// launchers directory, and the log of the launcher.
+func EnsurePrivateDir(dir string) error {
 	_, err := os.Lstat(dir)
 	if err == nil {
 		return nil
