@@ -256,7 +256,7 @@ Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior 
 
 #### GET /api/v1/stewards/{id}/dna
 
-Get DNA information for a specific steward.
+Get DNA information for a specific steward. Every controller node answers with the DNA that was stored last for the steward, also a node the steward has never connected to.
 
 **Authentication:** Required  
 **Required permission:** `steward:read-dna`
@@ -264,6 +264,13 @@ Get DNA information for a specific steward.
 **Parameters:**
 
 - `id` (path): Steward ID
+- `attribute` (query, optional): return the value of this one attribute, as `{"value": "..."}`
+
+| Status | Code | Meaning |
+|---|---|---|
+| 404 | `STEWARD_NOT_FOUND` | Steward unknown or outside the caller's tenant |
+| 404 | `DNA_NOT_FOUND` | The steward is known and has no DNA yet |
+| 500 | `INTERNAL_ERROR` | The stored DNA cannot be read; the answer is never older DNA instead |
 
 
 Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior and authorization constraints above.
