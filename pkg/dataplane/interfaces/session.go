@@ -20,6 +20,10 @@ var ErrConfigNoAnswer = errors.New("no answer to the configuration fetch")
 // its dial failed.
 var ErrConfigNotConnected = fmt.Errorf("%w: the data connection was not established", ErrConfigNoAnswer)
 
+// ErrConfigUnchanged is returned by ReceiveConfigIfChanged when the peer would
+// send the configuration the caller already holds. Nothing was transferred.
+var ErrConfigUnchanged = errors.New("the configuration is unchanged")
+
 // DataPlaneSession represents an established data plane connection.
 //
 // Sessions provide high-level transfer operations (config, DNA, bulk data).
@@ -54,6 +58,12 @@ type DataPlaneSession interface {
 	// nothing arrives for the session's bound (ErrConfigNoAnswer).
 	// Handles decompression and deserialization automatically.
 	ReceiveConfig(ctx context.Context) (*types.ConfigTransfer, error)
+
+	// ReceiveConfigIfChanged is ReceiveConfig for a caller that holds the
+	// configuration with the given ConfigTransfer.ContentID: it returns
+	// ErrConfigUnchanged when the peer would send that same configuration. A
+	// peer that does not know the check sends the configuration.
+	ReceiveConfigIfChanged(ctx context.Context, contentID string) (*types.ConfigTransfer, error)
 
 	// =================================================================
 	// DNA Transfers

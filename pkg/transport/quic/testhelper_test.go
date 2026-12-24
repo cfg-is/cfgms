@@ -25,8 +25,14 @@ type testTLSPair struct {
 }
 
 // newTestTLSPair creates a CA, signs server and client certificates, and returns
-// matched TLS configs for both sides.
+// matched TLS configs for both sides. The server certificate is for localhost.
 func newTestTLSPair(t *testing.T) *testTLSPair {
+	t.Helper()
+	return newTestTLSPairForHost(t, "localhost")
+}
+
+// newTestTLSPairForHost is newTestTLSPair with a server certificate for host.
+func newTestTLSPairForHost(t *testing.T, host string) *testTLSPair {
 	t.Helper()
 
 	// Create and initialize a test CA.
@@ -44,8 +50,8 @@ func newTestTLSPair(t *testing.T) *testTLSPair {
 
 	// Server certificate signed by the CA.
 	serverCert, err := ca.GenerateServerCertificate(&cfgcert.ServerCertConfig{
-		CommonName:   "localhost",
-		DNSNames:     []string{"localhost"},
+		CommonName:   host,
+		DNSNames:     []string{host},
 		ValidityDays: 1,
 		KeySize:      2048,
 	})
@@ -70,7 +76,7 @@ func newTestTLSPair(t *testing.T) *testTLSPair {
 	// Build client TLS config (provides client cert, verifies server).
 	clientTLS, err := cfgcert.CreateClientTLSConfig(
 		clientCert.CertificatePEM, clientCert.PrivateKeyPEM,
-		caPEM, "localhost", tls.VersionTLS13,
+		caPEM, host, tls.VersionTLS13,
 	)
 	require.NoError(t, err)
 	clientTLS.NextProtos = []string{testALPN}

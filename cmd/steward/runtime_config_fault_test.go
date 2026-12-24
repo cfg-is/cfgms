@@ -99,6 +99,7 @@ func TestResolveConnectedRuntimeConfig_FixedFileClearsFault(t *testing.T) {
 // control plane with a corrupt local config and checks the heartbeat reports
 // config.invalid, then that a fixed file connects with no such reason.
 func TestRegisterAndConnect_CorruptConfigStillConnectsDegraded(t *testing.T) {
+	shortAdmissionWindow(t)
 	f := newStoredIdentityFixture(t, "placeholder")
 
 	got := startHeartbeatServer(t, f)
@@ -172,6 +173,7 @@ func assertConfigInvalidHeartbeat(t *testing.T, hb *cpTypes.Heartbeat) {
 // the client returned by connect already reports config.invalid, so a periodic
 // heartbeat that fires before sendInitialHeartbeat cannot report healthy.
 func TestStoredIdentityDialerConnect_AppliesConfigFaultBeforeFirstHeartbeat(t *testing.T) {
+	shortAdmissionWindow(t)
 	t.Cleanup(func() { pendingRuntimeConfigFault.Store(nil) })
 	f := newStoredIdentityFixture(t, "placeholder")
 	_ = startHeartbeatServer(t, f)
