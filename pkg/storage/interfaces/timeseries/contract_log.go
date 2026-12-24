@@ -700,8 +700,9 @@ func (c *logContract) concurrentAppends(t *testing.T) {
 		for b := range batches {
 			// Two writers send the same records, as a steward does that sends again.
 			entries := c.entries(size, func(i int, e *LogEntry) {
-				e.Seq = uint64(w/2*1000 + b*size + i) // #nosec G115 -- small test numbers
-				e.Time = c.now.Add(time.Duration(e.Seq) * time.Millisecond)
+				n := w/2*1000 + b*size + i
+				e.Seq = uint64(n) // #nosec G115 -- small test numbers
+				e.Time = c.now.Add(time.Duration(n) * time.Millisecond)
 				e.Source = []LogSource{LogSourceSteward, LogSourceEvent}[i%2]
 			})
 			if err := store.Append(context.Background(), LogBatch{StewardID: id, Entries: entries,
@@ -727,8 +728,9 @@ func (c *logContract) concurrentAppends(t *testing.T) {
 func (c *logContract) appendBatches(store LogStore, stewardID string, writer int) error {
 	for b := range 25 {
 		entries := c.entries(10, func(i int, e *LogEntry) {
-			e.Epoch, e.Seq = fmt.Sprint(writer), uint64(b*10+i) // #nosec G115 -- small test numbers
-			e.Time = c.now.Add(time.Duration(e.Seq) * time.Millisecond)
+			n := b*10 + i
+			e.Epoch, e.Seq = fmt.Sprint(writer), uint64(n) // #nosec G115 -- small test numbers
+			e.Time = c.now.Add(time.Duration(n) * time.Millisecond)
 			e.TenantID = fmt.Sprintf("tenant-%d", i%2)
 		})
 		if err := store.Append(context.Background(), LogBatch{StewardID: stewardID, Entries: entries}); err != nil {
