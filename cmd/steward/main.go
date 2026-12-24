@@ -1605,12 +1605,17 @@ type approvedRegistration struct {
 	// by the registration client from the keypair it generated for the CSR. For
 	// the registration-refresh path it comes from the fresh keypair
 	// refreshAndConnect generates locally before submitting the refresh CSR.
-	ClientKey      string
-	CACert         string
-	ServerCert     string
-	SigningCert    string
-	DeviceID       string // stable device identity ID (Issue #2094)
-	IdentityKeyPub string // base64 public key: raw for ed25519, PKIX DER for ecdsa-p256 (Issue #2094)
+	ClientKey   string
+	CACert      string
+	ServerCert  string
+	SigningCert string
+	// SigningCertPEMs and OverlapExpiresAt are the signing trust set of a
+	// re-admission (readmittedSigningTrust). They are stored and used for this
+	// process. A registration leaves them empty.
+	SigningCertPEMs  []string
+	OverlapExpiresAt *time.Time
+	DeviceID         string // stable device identity ID (Issue #2094)
+	IdentityKeyPub   string // base64 public key: raw for ed25519, PKIX DER for ecdsa-p256 (Issue #2094)
 	// KeyAlgorithm and KeyProtectionLevel describe the device key (ADR-034 §7).
 	KeyAlgorithm       string
 	KeyProtectionLevel string
@@ -2116,6 +2121,8 @@ func connectWithApprovedRegistration(
 		CACertPEM:          reg.CACert,
 		ServerCertPEM:      reg.ServerCert,
 		SigningCertPEM:     reg.SigningCert,
+		SigningCertPEMs:    reg.SigningCertPEMs,
+		OverlapExpiresAt:   reg.OverlapExpiresAt,
 		DeviceID:           reg.DeviceID,
 		IdentityKeyPub:     reg.IdentityKeyPub,
 		KeyAlgorithm:       reg.KeyAlgorithm,
@@ -2165,6 +2172,7 @@ func connectWithApprovedRegistration(
 		CACertPEM:                       reg.CACert,
 		ClientCertPEM:                   reg.ClientCert,
 		ServerCertPEM:                   reg.ServerCert,
+		SigningCertPEMs:                 reg.SigningCertPEMs,
 		CertManager:                     certMgr,
 		SecretStore:                     secretStore,
 		SignedCommandReplayWindow:       commandReplayWindow,
@@ -2850,6 +2858,7 @@ func readmitWithDeviceKey(
 	if err != nil {
 		return nil, err
 	}
+	readmittedSigningTrust(cred, id, logger)
 	tc, err := connectWithApprovedRegistration(ctx, cred.bundle, certStoreDir, token, controllerURL, cred.trustSrc, cred.pinCAPEM, cred.priorCAPin, runtimeCfg, publicBeta, logger)
 	if adopted {
 		// The identity is rewritten under the old steward ID before connecting,
@@ -2875,6 +2884,9 @@ type refreshedCredential struct {
 	trustSrc          TrustSource
 	pinCAPEM          string
 	priorCAPin        string
+	// signingBundle is the signing certificate the response itself carried,
+	// followed by the issuer chain; empty when the response carried none.
+	signingBundle string
 }
 
 // nextConnectBackoff doubles the connect-retry backoff, capped at maxBackoff.
@@ -2952,7 +2964,7 @@ func requestRefreshedCredential(
 	if refreshTrustSrc == trustSourceInstallPinned {
 		pinCAPEM = installCAPEM
 	}
-	return &refreshedCredential{responseStewardID: completeResp.StewardID, bundle: bundle, trustSrc: refreshTrustSrc, pinCAPEM: pinCAPEM, priorCAPin: priorCAPin}, nil
+	return &refreshedCredential{responseStewardID: completeResp.StewardID, bundle: bundle, trustSrc: refreshTrustSrc, pinCAPEM: pinCAPEM, priorCAPin: priorCAPin, signingBundle: responseSigningBundle(completeResp)}, nil
 }
 
 // refreshProof is the signed answer to one refresh challenge.
@@ -3097,10 +3109,52 @@ func refreshedBundle(resp *registration.RefreshCompleteResponse, clientKeyPEM st
 	bundle.ServerCert = firstNonEmpty(bundle.ServerCert, id.ServerCertPEM)
 	// A certificate-only response (a tampered steward's) omits the CA and
 	// signing certificate: the stored values stay, so an empty CA is never
-	// persisted over the pinned one.
+	// persisted over the pinned one. readmittedSigningTrust does the same for
+	// the signing certificates.
 	bundle.CACert = firstNonEmpty(bundle.CACert, id.CACertPEM)
-	bundle.SigningCert = firstNonEmpty(bundle.SigningCert, id.SigningCertPEM)
 	return bundle
+}
+
+// readmittedSigningTrust sets the signing certificates of a steward re-admitted at
+// process start. The one the approved response carried becomes the only one when
+// it passes the check a running steward applies: usable for code signing and
+// chained to the pinned controller CA. A response without one, or with one that
+// fails, leaves every stored signing certificate as it is, the pushed ones too.
+// With nothing stored a refused one leaves the steward connected without a
+// verifier: it refuses commands until the re-admission is repeated.
+func readmittedSigningTrust(cred *refreshedCredential, id *StewardIdentity, logger logging.Logger) {
+	bundle := &cred.bundle
+	if id == nil {
+		id = &StewardIdentity{}
+	}
+	bundle.SigningCert, bundle.SigningCertPEMs, bundle.OverlapExpiresAt = id.SigningCertPEM, id.SigningCertPEMs, id.OverlapExpiresAt
+	if cred.signingBundle == "" {
+		return
+	}
+	caPEM := firstNonEmpty(id.CACertPEM, firstNonEmpty(cred.pinCAPEM, bundle.CACert))
+	leafPEM, err := client.CheckedSigningCertificate(cred.signingBundle, caPEM)
+	if err != nil {
+		logger.Error("Signing certificate of the re-admission response refused and not stored",
+			"operation", "readmit_signing_certs",
+			"error", logging.SanitizeLogValue(err.Error()))
+		// The controller sends the same certificate as its server certificate,
+		// which verifies commands when there is no signing certificate.
+		bundle.ServerCert = id.ServerCertPEM
+		return
+	}
+	bundle.SigningCert, bundle.SigningCertPEMs, bundle.OverlapExpiresAt = leafPEM, []string{leafPEM}, nil
+}
+
+// responseSigningBundle returns the signing certificate of resp followed by
+// candidate intermediates, or "" when resp carries no signing certificate. The
+// controller sends the certificate with its own issuer chain; an older one sends
+// the leaf alone, which the chain of the client certificate verifies while the
+// same intermediate CA issued both.
+func responseSigningBundle(resp *registration.RefreshCompleteResponse) string {
+	if resp.SigningCert == "" {
+		return ""
+	}
+	return resp.SigningCert + "\n" + resp.IssuerChain
 }
 
 // firstNonEmpty returns v when set, and fallback otherwise.
@@ -3111,13 +3165,22 @@ func firstNonEmpty(v, fallback string) string {
 	return fallback
 }
 
+// renewedCredential is what renewIntoCertStore reports about a stored renewal.
+type renewedCredential struct {
+	serial string // serial of the new client certificate
+	// signingBundle is refreshedCredential.signingBundle. An approved
+	// re-admission replaces the signing certificates with it; the scheduled
+	// renewal ignores it.
+	signingBundle string
+}
+
 // renewIntoCertStore renews the client certificate of a steward that is already
 // running: it performs the refresh exchange and imports the new certificate and
 // its freshly generated key into certMgr, so the next TLS handshake presents
 // them. It creates no client and leaves the stored identity untouched — CA,
 // server certificate, signing certificates and transport address all stay as
 // pinned — and it never persists material the controller did not sign for this
-// device. Returns the serial of the new certificate.
+// device. The signing certificate of the response is returned, not stored.
 func renewIntoCertStore(
 	ctx context.Context,
 	id *StewardIdentity,
@@ -3127,26 +3190,26 @@ func renewIntoCertStore(
 	trustSrc TrustSource,
 	installCAPEM string,
 	logger logging.Logger,
-) (string, error) {
+) (renewedCredential, error) {
 	if id == nil {
-		return "", fmt.Errorf("no stored identity to renew")
+		return renewedCredential{}, fmt.Errorf("no stored identity to renew")
 	}
 	if certMgr == nil {
-		return "", fmt.Errorf("no certificate manager to store the renewed certificate in")
+		return renewedCredential{}, fmt.Errorf("no certificate manager to store the renewed certificate in")
 	}
 	cred, err := requestRefreshedCredential(ctx, id, ks, certStoreDir, controllerURL, trustSrc, installCAPEM, logger)
 	if err != nil {
-		return "", err
+		return renewedCredential{}, err
 	}
 	if cred.bundle.ClientCert == "" || cred.bundle.ClientKey == "" {
-		return "", fmt.Errorf("renewal response carries no usable client certificate")
+		return renewedCredential{}, fmt.Errorf("renewal response carries no usable client certificate")
 	}
 	fullChain := cred.bundle.ClientCert + cred.bundle.IssuerChain
 	imported, err := certMgr.ImportCertificate([]byte(fullChain), []byte(cred.bundle.ClientKey), cert.CertificateTypeClient)
 	if err != nil {
-		return "", fmt.Errorf("store renewed client certificate: %w", err)
+		return renewedCredential{}, fmt.Errorf("store renewed client certificate: %w", err)
 	}
-	return imported.SerialNumber, nil
+	return renewedCredential{serial: imported.SerialNumber, signingBundle: cred.signingBundle}, nil
 }
 
 // hasOpenReadmission reports whether a re-admission request is already filed and

@@ -323,7 +323,7 @@ func TestServerlifecycleChar_New_SeedTestAPIKeys(t *testing.T) {
 		assert.Equal(t, []string{
 			"steward:read", "steward:read-dna", "steward:auth-refresh",
 			"config:push",
-			"workflow:execute", "workflow:read",
+			"workflow:execute", "workflow:read", "workflow:write",
 			"ha:read-status", "ha:read-cluster", "ha:read-leader", "ha:read-nodes",
 		}, east.Permissions)
 		assert.NotNil(t, apiKey(server, "lifecycle-char-west"))

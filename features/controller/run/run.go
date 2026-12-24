@@ -352,8 +352,9 @@ func NewRunStoreSQLFromDSN(dsn string) (*RunStoreSQL, error) {
 	return NewRunStoreSQL(db), nil
 }
 
-// Init creates the script_runs, script_run_jobs, execution_grants and
-// script_run_text_erase tables and their indexes if they do not already exist. Safe to call multiple times (idempotent).
+// Init creates the script_runs, script_run_jobs, execution_grants, script_run_text_erase
+// and script_run_text_replaced tables and their indexes if they do not already exist. Safe
+// to call multiple times (idempotent).
 func (s *RunStoreSQL) Init(_ context.Context) error {
 	const createRuns = `
 CREATE TABLE IF NOT EXISTS script_runs (
@@ -410,7 +411,7 @@ CREATE TABLE IF NOT EXISTS execution_grants (
 );`
 	const createGrantsIndex = `
 CREATE INDEX IF NOT EXISTS idx_eg_device ON execution_grants(device_id, execution_id);`
-	statements := append([]string{createRuns, createJobs, createJobsIndex, createGrants, createGrantsIndex, sqlitefile.EraseTableDDL},
+	statements := append([]string{createRuns, createJobs, createJobsIndex, createGrants, createGrantsIndex, sqlitefile.EraseTablesDDL},
 		sqlitefile.EraseTriggersDDL("script_runs", "run_id", "inline_content", business.SealedScriptRunTextPrefix)...)
 	for _, stmt := range statements {
 		if _, err := s.db.Exec(stmt); err != nil {

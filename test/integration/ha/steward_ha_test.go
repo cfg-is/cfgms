@@ -4,9 +4,13 @@
 package ha
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"maps"
 	"net/http"
 	"strings"
 	"testing"
@@ -19,14 +23,12 @@ import (
 
 // StewardStatus represents the status of a steward instance
 type StewardStatus struct {
-	StewardID         string    `json:"steward_id"`
-	Name              string    `json:"name"`
-	Region            string    `json:"region"`
-	ConnectedTo       string    `json:"connected_to"`     // Current controller connection
-	ConnectionState   string    `json:"connection_state"` // connected, disconnected, reconnecting
-	LastHeartbeat     time.Time `json:"last_heartbeat"`
-	ConfigurationHash string    `json:"configuration_hash"` // Hash of current configuration
-	ActiveSessions    int       `json:"active_sessions"`    // Number of active gRPC streams
+	StewardID         string
+	ConnectedTo       string // Current controller connection
+	ConnectionState   string // connected, disconnected
+	ConfigurationHash string // Hash of current configuration
+	ActiveSessions    int    // Number of active gRPC streams
+	ReadErrors        error  // Controller reads that failed while this status was built
 }
 
 // TestStewardControllerHA tests steward High Availability with real controller cluster
@@ -71,34 +73,14 @@ func TestStewardControllerHA(t *testing.T) {
 	// Wait for initial cluster formation
 	t.Log("Waiting for controller cluster formation...")
 	require.Eventually(t, func() bool {
-		leaderCount := 0
-		healthyCount := 0
-
-		for _, url := range controllers {
-			if err := waitForHealthy(ctx, url, 10*time.Second); err != nil {
-				continue
-			}
-			healthyCount++
-
-			instance, err := getControllerState(url)
-			if err != nil {
-				continue
-			}
-			if instance.IsLeader {
-				leaderCount++
-			}
-		}
-
-		return healthyCount == 3 && leaderCount == 1
+		seen := observeCluster(ctx, t, 10*time.Second, controllers)
+		return seen.Healthy == 3 && len(seen.Leaders) == 1
 	}, 3*time.Minute, 5*time.Second, "Controller cluster formation failed")
 
 	// Wait for steward connections
 	t.Log("Waiting for steward connections...")
-	// Record the last observation per steward. Every error here was previously
-	// swallowed by the polling loop, so the only output on failure was
-	// "Stewards failed to connect to controllers" — which is equally consistent
-	// with a steward that never started, an ID that resolves to no such steward,
-	// and a controller that reports it as connected. Each needs a different fix.
+	// Record the last observation per steward, so that a failure tells a steward
+	// that never started from an unknown ID and from a refused read.
 	lastObservation := make(map[string]string, len(stewards))
 	require.Eventually(t, func() bool {
 		connectedStewards := 0
@@ -118,7 +100,7 @@ func TestStewardControllerHA(t *testing.T) {
 
 		if connectedStewards != 3 {
 			for _, stewardName := range stewards {
-				t.Logf("  %s: %s", stewardName, lastObservation[stewardName])
+				pollLogf(t, "  %s: %s", stewardName, lastObservation[stewardName])
 			}
 		}
 
@@ -159,18 +141,7 @@ func testStewardControllerFailover(t *testing.T, ctx context.Context, helper *Do
 	}
 
 	// Find current leader
-	var currentLeader string
-	var leaderService string
-	for i, url := range controllers {
-		instance, err := getControllerState(url)
-		if err == nil && instance.IsLeader {
-			currentLeader = instance.NodeID
-			services := []string{"controller-east", "controller-central", "controller-west"}
-			leaderService = services[i]
-			break
-		}
-	}
-	require.NotEmpty(t, currentLeader, "Could not identify current leader")
+	leaderService := requireLeader(t, controllers).Name
 
 	// Record stewards connected to the leader that will fail
 	stewardsAffectedByFailover := make([]string, 0)
@@ -212,14 +183,14 @@ func testStewardControllerFailover(t *testing.T, ctx context.Context, helper *Do
 		reconnectedCount := 0
 
 		for _, stewardName := range stewardsAffectedByFailover {
-			status, err := getStewardStatus(ctx, helper, stewardName, controllers)
-			if err != nil {
+			status, ok := observeSteward(ctx, t, helper, stewardName, controllers)
+			if !ok {
 				continue
 			}
 
 			if status.ConnectionState == "connected" {
 				reconnectedCount++
-				t.Logf("Steward %s reconnected to %s", stewardName, status.ConnectedTo)
+				pollLogf(t, "Steward %s reconnected to %s", stewardName, status.ConnectedTo)
 			}
 		}
 
@@ -237,6 +208,7 @@ func testStewardControllerFailover(t *testing.T, ctx context.Context, helper *Do
 	connectedStewards := 0
 	for _, stewardName := range stewards {
 		status, err := getStewardStatus(ctx, helper, stewardName, controllers)
+		assert.NoError(t, err, "Failed to get status for %s", stewardName)
 		if err == nil && status.ConnectionState == "connected" {
 			connectedStewards++
 		}
@@ -252,10 +224,6 @@ func testConfigurationContinuity(t *testing.T, ctx context.Context, helper *Dock
 	testConfig := push.StewardConfiguration{
 		ConfigID: "test-config-continuity",
 		Version:  "1.0.0",
-		// The tenant the HA stewards register into. Pushing into "test-tenant" —
-		// which belongs to the standalone fixture — is a cross-tenant write for
-		// the API key this suite authenticates with, and the controller answered
-		// 403 rather than pushing anything.
 		TenantID: haStewardTenant,
 		Policies: map[string]interface{}{
 			"security": map[string]string{
@@ -267,24 +235,40 @@ func testConfigurationContinuity(t *testing.T, ctx context.Context, helper *Dock
 	}
 
 	// Apply configuration via current leader
-	leaderURL := ""
-	for _, url := range controllers {
-		instance, err := getControllerState(url)
-		if err == nil && instance.IsLeader {
-			leaderURL = url
-			break
+	leader := requireLeader(t, controllers)
+
+	// A steward can have a configuration before the push: its tenant inherits
+	// the seeded policy of fleet-root. The hash covers the signature, which holds
+	// its time, so a steward that fetches again reports another hash. A steward
+	// also fetches when it connects: push only once the hashes stay the same.
+	var hashBeforePush map[string]string
+	require.Eventually(t, func() bool {
+		hashes := make(map[string]string, len(stewards))
+		for _, stewardName := range stewards {
+			status, ok := observeSteward(ctx, t, helper, stewardName, controllers)
+			if !ok || status.ReadErrors != nil || status.ConnectionState != "connected" {
+				hashBeforePush = nil
+				return false
+			}
+			hashes[stewardName] = status.ConfigurationHash
 		}
-	}
-	require.NotEmpty(t, leaderURL, "Could not find leader for configuration push")
+		stable := maps.Equal(hashes, hashBeforePush)
+		hashBeforePush = hashes
+		return stable
+	}, 30*time.Second, 2*time.Second, "Configuration hashes do not settle before the push")
 
 	t.Log("Pushing configuration to stewards...")
-	require.NoError(t, pushConfigurationToStewards(leaderURL, testConfig))
+	require.NoError(t, pushConfiguration(leader.URL, testConfig, configPushTimeout))
 
 	// Wait for configuration to propagate to all stewards.
 	require.Eventually(t, func() bool {
 		for _, stewardName := range stewards {
-			status, err := getStewardStatus(ctx, helper, stewardName, controllers)
-			if err != nil || status.ConfigurationHash == "" {
+			status, ok := observeSteward(ctx, t, helper, stewardName, controllers)
+			if !ok {
+				return false
+			}
+			if status.ConfigurationHash == "" || status.ConfigurationHash == hashBeforePush[stewardName] {
+				pollLogf(t, "%s has no new configuration: hash %q", stewardName, status.ConfigurationHash)
 				return false
 			}
 		}
@@ -302,21 +286,12 @@ func testConfigurationContinuity(t *testing.T, ctx context.Context, helper *Dock
 	updatePushErr := make(chan error, 1)
 	go func() {
 		time.Sleep(2 * time.Second) // Small delay before update
-		updatePushErr <- pushConfigurationToStewards(leaderURL, updatedConfig)
+		updatePushErr <- pushConfiguration(leader.URL, updatedConfig, configPushTimeout)
 	}()
 
 	// Trigger failover during configuration push
 	time.Sleep(1 * time.Second)
-	var leaderService string
-	for i, url := range controllers {
-		if url == leaderURL {
-			services := []string{"controller-east", "controller-central", "controller-west"}
-			leaderService = services[i]
-			break
-		}
-	}
-
-	require.NoError(t, helper.RestartService(ctx, leaderService))
+	failOverLeader(ctx, t, helper, controllers, leader, 30*time.Second)
 
 	// Collect push result (may have failed due to failover — that is expected)
 	select {
@@ -328,25 +303,16 @@ func testConfigurationContinuity(t *testing.T, ctx context.Context, helper *Dock
 
 	// Wait for failover and new leader
 	require.Eventually(t, func() bool {
-		leaderCount := 0
-		for _, url := range controllers {
-			if url == leaderURL {
-				continue // Skip failed leader
-			}
-			instance, err := getControllerState(url)
-			if err == nil && instance.IsLeader {
-				leaderCount++
-			}
-		}
-		return leaderCount == 1
+		others := otherURLs(controllers, leader.URL) // Skip failed leader
+		return len(observeCluster(ctx, t, 5*time.Second, others).Leaders) == 1
 	}, 30*time.Second, 2*time.Second, "New leader not elected after failover")
 
 	// Verify configuration consistency after failover
 	t.Log("Verifying configuration consistency after failover...")
 	require.Eventually(t, func() bool {
 		for _, stewardName := range stewards {
-			status, err := getStewardStatus(ctx, helper, stewardName, controllers)
-			if err != nil || status.ConfigurationHash == "" {
+			status, ok := observeSteward(ctx, t, helper, stewardName, controllers)
+			if !ok || status.ConfigurationHash == "" {
 				return false
 			}
 		}
@@ -376,8 +342,8 @@ func testSessionPersistence(t *testing.T, ctx context.Context, helper *DockerCom
 	// Wait for session state to be observable on every steward.
 	require.Eventually(t, func() bool {
 		for _, stewardName := range stewards {
-			status, err := getStewardStatus(ctx, helper, stewardName, controllers)
-			if err != nil || status.ActiveSessions == 0 {
+			status, ok := observeSteward(ctx, t, helper, stewardName, controllers)
+			if !ok || status.ActiveSessions == 0 {
 				return false
 			}
 		}
@@ -385,29 +351,11 @@ func testSessionPersistence(t *testing.T, ctx context.Context, helper *DockerCom
 	}, 30*time.Second, 2*time.Second, "Not all stewards have active sessions after monitoring established")
 
 	// Trigger controller failover.
-	var leaderService string
-	for i, url := range controllers {
-		instance, err := getControllerState(url)
-		if err == nil && instance.IsLeader {
-			services := []string{"controller-east", "controller-central", "controller-west"}
-			leaderService = services[i]
-			break
-		}
-	}
-	require.NotEmpty(t, leaderService, "Could not identify leader service for failover")
-
-	t.Logf("Triggering failover by stopping %s...", leaderService)
-	require.NoError(t, helper.RestartService(ctx, leaderService))
+	failOverLeader(ctx, t, helper, controllers, requireLeader(t, controllers), 45*time.Second)
 
 	// Wait for a new leader to be elected before verifying session restoration.
 	require.Eventually(t, func() bool {
-		for _, url := range controllers {
-			instance, err := getControllerState(url)
-			if err == nil && instance.IsLeader {
-				return true
-			}
-		}
-		return false
+		return len(observeCluster(ctx, t, 5*time.Second, controllers).Leaders) > 0
 	}, 45*time.Second, 2*time.Second, "New leader not elected after failover")
 
 	// Verify sessions are restored/maintained
@@ -416,8 +364,8 @@ func testSessionPersistence(t *testing.T, ctx context.Context, helper *DockerCom
 		restoredSessions := 0
 
 		for _, stewardName := range stewards {
-			status, err := getStewardStatus(ctx, helper, stewardName, controllers)
-			if err != nil {
+			status, ok := observeSteward(ctx, t, helper, stewardName, controllers)
+			if !ok {
 				continue
 			}
 
@@ -447,26 +395,16 @@ func testAuthenticationPersistence(t *testing.T, ctx context.Context, helper *Do
 	}
 
 	// Trigger controller failover
-	var leaderService string
-	for i, url := range controllers {
-		instance, err := getControllerState(url)
-		if err == nil && instance.IsLeader {
-			services := []string{"controller-east", "controller-central", "controller-west"}
-			leaderService = services[i]
-			break
-		}
-	}
-
 	t.Logf("Triggering failover to test authentication persistence...")
-	require.NoError(t, helper.RestartService(ctx, leaderService))
+	failOverLeader(ctx, t, helper, controllers, requireLeader(t, controllers), 45*time.Second)
 
 	// Monitor authentication status during and after failover
 	require.Eventually(t, func() bool {
 		authenticatedStewards := 0
 
 		for _, stewardName := range stewards {
-			status, err := getStewardStatus(ctx, helper, stewardName, controllers)
-			if err != nil {
+			status, ok := observeSteward(ctx, t, helper, stewardName, controllers)
+			if !ok {
 				continue
 			}
 
@@ -484,23 +422,29 @@ func testAuthenticationPersistence(t *testing.T, ctx context.Context, helper *Do
 
 // Helper functions for steward testing
 
+// observeSteward reads a steward's status inside a polling loop and logs why it
+// could not be read. It never fails the test.
+func observeSteward(ctx context.Context, t *testing.T, helper *DockerComposeHelper, stewardName string, controllers []string) (*StewardStatus, bool) {
+	t.Helper()
+	status, err := getStewardStatus(ctx, helper, stewardName, controllers)
+	if err != nil {
+		pollLogf(t, "status of %s: %v", stewardName, err)
+		return nil, false
+	}
+	if status.ReadErrors != nil {
+		pollLogf(t, "status of %s is %s, but: %v", stewardName, status.ConnectionState, status.ReadErrors)
+	}
+	return status, true
+}
+
 // getStewardStatus gets the status of a steward via Docker logs and the controller API.
 // ConnectedTo is derived from Docker logs (not available in the stewards API).
-// ActiveSessions and ConnectionState are populated from GET /api/v1/stewards/{id} on the
-// active controller; the function tries each controller and uses the first "connected" response.
+// The configuration hash is empty while no controller reports the steward as
+// connected and when it cannot be read; ReadErrors then holds the reason.
 func getStewardStatus(ctx context.Context, helper *DockerComposeHelper, stewardName string, controllers []string) (*StewardStatus, error) {
-	// Docker logs provide which controller the steward is connected to — this field
-	// is not available from the stewards API.
 	_, connectedTo, err := helper.CheckStewardConnection(ctx, stewardName)
 	if err != nil {
 		return nil, fmt.Errorf("failed to check steward connection: %w", err)
-	}
-
-	// Parse region from steward name (e.g., "steward-east" -> "east")
-	region := ""
-	parts := strings.Split(stewardName, "-")
-	if len(parts) > 1 {
-		region = parts[1]
 	}
 
 	// The controller assigns the steward ID at registration; it is not derivable
@@ -510,125 +454,98 @@ func getStewardStatus(ctx context.Context, helper *DockerComposeHelper, stewardN
 		return nil, err
 	}
 
-	// Get configuration hash from the DNA endpoint on any reachable controller.
-	configHash := getStewardConfigHash(ctx, stewardID, controllers)
+	session, answered, err := getStewardSession(ctx, stewardID, controllers)
+	if !answered {
+		return nil, err
+	}
 
-	// Get active_sessions and connection_state from the stewards API.
-	// Falls back to (0, "disconnected") when no controller API is reachable.
-	activeSessions, connectionState := getStewardSessionInfo(ctx, stewardID, controllers)
-
-	return &StewardStatus{
-		StewardID:         stewardID,
-		Name:              stewardName,
-		Region:            region,
-		ConnectedTo:       connectedTo,
-		ConnectionState:   connectionState,
-		LastHeartbeat:     time.Now(),
-		ConfigurationHash: configHash,
-		ActiveSessions:    activeSessions,
-	}, nil
+	status := &StewardStatus{
+		StewardID:       stewardID,
+		ConnectedTo:     connectedTo,
+		ConnectionState: "disconnected",
+		ReadErrors:      err,
+	}
+	if session == nil {
+		return status, nil
+	}
+	status.ConnectionState = "connected"
+	status.ActiveSessions = session.ActiveSessions
+	status.ConfigurationHash, status.ReadErrors = getStewardConfigHash(ctx, session.ControllerURL, stewardID)
+	return status, nil
 }
 
-// getStewardSessionInfo calls GET /api/v1/stewards/{id} on each controller in turn and
-// returns (active_sessions, connection_state) from the first controller that reports
-// connection_state == "connected". Falls back to (0, "disconnected") when all controllers
-// are unreachable or none report the steward as connected.
-func getStewardSessionInfo(ctx context.Context, stewardID string, controllers []string) (int, string) {
+// stewardSession is the session of a steward and the controller that holds it.
+type stewardSession struct {
+	ControllerURL  string
+	ActiveSessions int
+}
+
+// getStewardSession calls GET /api/v1/stewards/{id} on each controller in turn and
+// returns the session of the first one that reports connection_state "connected",
+// or nil when none does. answered is true when at least one controller knew the
+// state. The error joins the reads that failed; it is nil when a session is found.
+func getStewardSession(ctx context.Context, stewardID string, controllers []string) (session *stewardSession, answered bool, err error) {
+	var errs []error
 	for _, controllerURL := range controllers {
-		client := buildTLSClient(containerNameForURL(controllerURL))
-
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet,
-			fmt.Sprintf("%s/api/v1/stewards/%s", controllerURL, stewardID),
-			nil)
-		if err != nil {
-			continue
-		}
-		req.Header.Set("X-API-Key", getAPIKeyForURL(controllerURL))
-
-		resp, err := client.Do(req)
-		if err != nil {
-			continue
-		}
-
-		if resp.StatusCode != http.StatusOK {
-			_ = resp.Body.Close()
-			continue
-		}
-
 		var apiResp struct {
 			Data struct {
 				ActiveSessions  int    `json:"active_sessions"`
 				ConnectionState string `json:"connection_state"`
 			} `json:"data"`
 		}
-		if err := json.NewDecoder(resp.Body).Decode(&apiResp); err != nil {
-			_ = resp.Body.Close()
+		if err := getControllerJSON(ctx, controllerURL, "/api/v1/stewards/"+stewardID, &apiResp); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", controllerURL, err))
 			continue
 		}
-		_ = resp.Body.Close()
-
-		if apiResp.Data.ConnectionState == "connected" {
-			return apiResp.Data.ActiveSessions, apiResp.Data.ConnectionState
+		switch apiResp.Data.ConnectionState {
+		case "connected":
+			return &stewardSession{ControllerURL: controllerURL, ActiveSessions: apiResp.Data.ActiveSessions}, true, nil
+		case "":
+			errs = append(errs, fmt.Errorf("%s: answer has no connection_state", controllerURL))
+		default:
+			answered = true
 		}
 	}
-	return 0, "disconnected"
+	return nil, answered, errors.Join(errs...)
 }
 
-// getStewardConfigHash calls GET /api/v1/stewards/{id}/dna on each controller
-// and returns the config_hash from the DNA response, or empty string if unavailable.
-func getStewardConfigHash(ctx context.Context, stewardID string, controllers []string) string {
-	for _, controllerURL := range controllers {
-		client := buildTLSClient(containerNameForURL(controllerURL))
-
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet,
-			fmt.Sprintf("%s/api/v1/stewards/%s/dna", controllerURL, stewardID),
-			nil)
-		if err != nil {
-			continue
-		}
-		req.Header.Set("X-API-Key", getAPIKeyForURL(controllerURL))
-
-		resp, err := client.Do(req)
-		if err != nil {
-			continue
-		}
-
-		if resp.StatusCode != http.StatusOK {
-			_ = resp.Body.Close()
-			continue
-		}
-
-		var apiResp struct {
-			Data struct {
-				ConfigHash string `json:"config_hash"`
-			} `json:"data"`
-		}
-		if err := json.NewDecoder(resp.Body).Decode(&apiResp); err != nil {
-			_ = resp.Body.Close()
-			continue
-		}
-		_ = resp.Body.Close()
-
-		if apiResp.Data.ConfigHash != "" {
-			return apiResp.Data.ConfigHash
-		}
+// getStewardConfigHash returns the config_hash of GET /api/v1/stewards/{id}/dna.
+// controllerURL must be the controller that holds the session of the steward:
+// the others answer from what they loaded at their start, or not at all.
+func getStewardConfigHash(ctx context.Context, controllerURL, stewardID string) (string, error) {
+	var apiResp struct {
+		Data struct {
+			ConfigHash string `json:"config_hash"`
+		} `json:"data"`
 	}
-	return ""
+	if err := getControllerJSON(ctx, controllerURL, "/api/v1/stewards/"+stewardID+"/dna", &apiResp); err != nil {
+		return "", err
+	}
+	return apiResp.Data.ConfigHash, nil
 }
 
-// pushConfigurationToStewards pushes configuration to stewards via the controller.
-// Uses a TLS-enabled client with the controller CA cert.
-func pushConfigurationToStewards(controllerURL string, config push.StewardConfiguration) error {
+// Client timeouts of a configuration push.
+const (
+	configPushTimeout      = 10 * time.Second
+	largeConfigPushTimeout = 30 * time.Second
+)
+
+// pushConfiguration pushes config to all stewards of its tenant via the controller.
+func pushConfiguration(controllerURL string, config push.StewardConfiguration, timeout time.Duration) error {
 	client := buildTLSClient(containerNameForURL(controllerURL))
+	client.Timeout = timeout
 
-	configJSON, err := json.Marshal(config)
+	body, err := json.Marshal(struct {
+		Selector string `json:"selector"`
+		push.StewardConfiguration
+	}{Selector: "all", StewardConfiguration: config})
 	if err != nil {
 		return fmt.Errorf("failed to marshal config: %w", err)
 	}
 
 	req, err := http.NewRequest(http.MethodPost,
 		fmt.Sprintf("%s/api/v1/config/push", controllerURL),
-		strings.NewReader(string(configJSON)))
+		bytes.NewReader(body))
 	if err != nil {
 		return fmt.Errorf("failed to build push request: %w", err)
 	}
@@ -642,59 +559,40 @@ func pushConfigurationToStewards(controllerURL string, config push.StewardConfig
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusAccepted {
-		return fmt.Errorf("config push failed with status %d", resp.StatusCode)
+		return fmt.Errorf("config push failed with status %d: %s", resp.StatusCode, refusalMessage(resp.Body))
 	}
 
 	return nil
 }
 
-// startSessionMonitoring verifies that stewardName has an active ControlChannel session by
-// calling GET /api/v1/stewards/{id} on each controller in turn (mTLS via buildTLSClient) and
-// confirming connection_state == "connected". Returns nil when any controller confirms the
-// steward is connected; returns an error only when no controller reports it as connected.
-// A non-"connected" response from one controller does not fail fast — the steward may be
-// connected to a different node in the cluster.
+// refusalMessage returns the message of an error answer, or the body itself.
+func refusalMessage(body io.Reader) string {
+	raw, err := io.ReadAll(io.LimitReader(body, 4096))
+	if err != nil {
+		return fmt.Sprintf("body unreadable: %v", err)
+	}
+	var refusal struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(raw, &refusal) == nil && refusal.Error.Message != "" {
+		return refusal.Error.Message
+	}
+	return strings.TrimSpace(string(raw))
+}
+
+// startSessionMonitoring verifies that some controller reports stewardName as
+// connected, which means it holds an active ControlChannel session.
 func startSessionMonitoring(ctx context.Context, helper *DockerComposeHelper, stewardName string, controllers []string) error {
 	// The controller-assigned ID, not a name derived from the Compose service.
 	stewardID, err := helper.StewardID(ctx, stewardName)
 	if err != nil {
 		return err
 	}
-	for _, controllerURL := range controllers {
-		client := buildTLSClient(containerNameForURL(controllerURL))
-
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet,
-			fmt.Sprintf("%s/api/v1/stewards/%s", controllerURL, stewardID),
-			nil)
-		if err != nil {
-			continue
-		}
-		req.Header.Set("X-API-Key", getAPIKeyForURL(controllerURL))
-
-		resp, err := client.Do(req)
-		if err != nil {
-			continue
-		}
-
-		if resp.StatusCode != http.StatusOK {
-			_ = resp.Body.Close()
-			continue
-		}
-
-		var apiResp struct {
-			Data struct {
-				ConnectionState string `json:"connection_state"`
-			} `json:"data"`
-		}
-		if err := json.NewDecoder(resp.Body).Decode(&apiResp); err != nil {
-			_ = resp.Body.Close()
-			continue
-		}
-		_ = resp.Body.Close()
-
-		if apiResp.Data.ConnectionState == "connected" {
-			return nil
-		}
+	session, _, err := getStewardSession(ctx, stewardID, controllers)
+	if session == nil {
+		return errors.Join(fmt.Errorf("no controller reports steward %s as connected", stewardName), err)
 	}
-	return fmt.Errorf("could not reach any controller to verify session for steward %s", stewardName)
+	return nil
 }

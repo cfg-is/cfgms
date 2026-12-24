@@ -45,7 +45,7 @@ The file module manages files, directories, and symlinks on managed endpoints. T
 | `mode` as a string of octal digits, with or without a leading zero | `mode: "0640"`, `mode: "640"` | octal |
 | `permissions` or `mode` as a number without a leading zero | `416` | **decimal**: 416 is `0640` |
 
-The largest value is `0777`; the setuid, setgid and sticky bits are not accepted. A value of `0` does not enforce a mode.
+The largest value is `0777`; the setuid, setgid and sticky bits are not accepted. A value of `0` has the same effect as not declaring a mode: no mode is enforced.
 
 Always write the leading zero on a number. Without it, `750` is decimal 750, which is above `0777` (decimal 511), so it is refused. `400` is decimal 400, which is in range, so it is accepted and sets mode `0620`, not `0400`. A number is judged after the config is parsed, so the module does not see how it was written. A `mode` string is judged as written, which makes `mode: "0640"` the safest form: a digit in it that is not octal, for example `"0648"`, is always refused.
 
@@ -95,7 +95,9 @@ modules:
 
 ## `type: directory`
 
-When `type: directory`, the module manages directory existence, permissions, and ownership. The `path` field (or the resource ID) identifies the target directory. When `recursive: true`, missing parent directories are created with the same permissions.
+When `type: directory`, the module manages directory existence, permissions, and ownership. The `path` field (or the resource ID) identifies the target directory. When `recursive: true`, missing parent directories are created with the same mode, reduced by the steward's umask; the mode of a parent that already exists is left as it is.
+
+On Linux and macOS, when `permissions` (or the `mode` alias) is set, the directory has exactly those permission bits after apply, whether it is new or already existed. When no mode is declared, an existing directory keeps its mode, also when the apply changes its owner or group, and a new directory is created with exactly `0755`, whatever the steward's umask. `recursive` makes no difference to this. A directory that already exists is accepted with the mode it has, so declare a mode when access to the directory must be limited.
 
 ### Example: create a directory with permissions
 

@@ -42,11 +42,12 @@ const (
 	// (sqlitefile.EraseTriggersDDL), also that of a trigger configuration, which the
 	// trigger store of the same file makes at any time, and so does the first open of an
 	// older database (recordSchemaVersion in pkg/storage/providers/sqlite).
-	// eraseCompacting is set before the file is compacted, so that a replacement during
-	// it is seen after it.
-	eraseDueAll     = 0
-	eraseCompacted  = 1
-	eraseCompacting = 2
+	// The previous version of the controller reads the column as a boolean, so it never
+	// holds another value. Every replacement also adds the row of
+	// script_run_text_replaced, which is removed before the file is compacted and looked
+	// for after it.
+	eraseDueAll    = 0
+	eraseCompacted = 1
 )
 
 // errReplacedMeanwhile means that a value was replaced while the file was compacted, so
@@ -206,7 +207,8 @@ func (c *compactor) compact(ctx context.Context, conn *sql.Conn) (bool, error) {
 	c.report(CompactionEvent{State: CompactionFinished, Duration: took, BytesBefore: size, BytesAfter: sizeAfter})
 	record, cancel := detachIfDone(ctx)
 	defer cancel()
-	return true, moveErase(record, conn, `UPDATE script_run_text_erase SET compacted = ? WHERE compacted = ?`, eraseCompacted, eraseCompacting)
+	return true, moveErase(record, conn, `UPDATE script_run_text_erase SET compacted = ?
+		WHERE NOT EXISTS (SELECT 1 FROM script_run_text_replaced)`, eraseCompacted)
 }
 
 func failureReason(ctx context.Context, err error) string {
@@ -291,7 +293,7 @@ func (c *compactor) vacuum(ctx context.Context, conn *sql.Conn, size int64) (siz
 	}
 	limited, cancel := context.WithTimeout(ctx, c.timeLimit)
 	defer cancel()
-	if _, err := conn.ExecContext(limited, `UPDATE script_run_text_erase SET compacted = ?`, eraseCompacting); err != nil {
+	if _, err := conn.ExecContext(limited, `DELETE FROM script_run_text_replaced`); err != nil {
 		return 0, err
 	}
 	before, err := readSchemaState(limited, conn)

@@ -1335,7 +1335,7 @@ func initializeSchema(ctx context.Context, db *sql.DB) error {
 		`CREATE INDEX IF NOT EXISTS idx_case_content_case_id ON case_content(case_id)`,
 	}
 
-	statements = append(statements, sessionProofIDsDDL, sqlitefile.EraseTableDDL)
+	statements = append(statements, sessionProofIDsDDL, sqlitefile.EraseTablesDDL)
 	statements = append(statements, sqlitefile.EraseTriggersDDL("triggers", "id", "payload", business.SealedTriggerConfigPrefix)...)
 	create := func(conn sqlConn) error { return createSchema(ctx, conn, statements) }
 

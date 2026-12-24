@@ -4,20 +4,27 @@ package sqlitefile
 
 import "fmt"
 
-// EraseTableDDL creates the table that holds one row while the database file still has to
-// be compacted, so that nothing is left of replaced values in the space SQLite no longer
-// uses. Every store that marks the file or compacts it creates the table, because any of
-// them may open the file first or alone.
-const EraseTableDDL = `CREATE TABLE IF NOT EXISTS script_run_text_erase (
+// EraseTablesDDL creates two tables of at most one row. script_run_text_erase has its row
+// while the database file still has to be compacted, so that nothing is left of replaced
+// values in the space SQLite no longer uses. The previous version of the controller reads
+// compacted as a boolean: it is 0 or 1. script_run_text_replaced has its row when a value
+// was replaced since the last compaction began. Every store that marks the file or compacts
+// it creates the tables, because any of them may open the file first or alone.
+const EraseTablesDDL = `CREATE TABLE IF NOT EXISTS script_run_text_erase (
 	id        INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
 	compacted INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS script_run_text_replaced (
+	id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1)
 )`
 
 // MarkForCompaction records that the database file has to be compacted. It has no conflict
 // clause, because in a trigger that of the outer statement would take its place.
 const MarkForCompaction = `UPDATE script_run_text_erase SET compacted = 0;
 	INSERT INTO script_run_text_erase (id, compacted)
-		SELECT 1, 0 WHERE NOT EXISTS (SELECT 1 FROM script_run_text_erase);`
+		SELECT 1, 0 WHERE NOT EXISTS (SELECT 1 FROM script_run_text_erase);
+	INSERT INTO script_run_text_replaced (id)
+		SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM script_run_text_replaced);`
 
 // EraseTriggersDDL returns the SQL triggers that run MarkForCompaction when a value of
 // column that is neither empty nor starts with sealedPrefix is replaced or deleted, by

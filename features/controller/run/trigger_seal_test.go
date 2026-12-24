@@ -787,23 +787,107 @@ func TestSealedTriggerStore_FileKeepsNothingOfReplacedConfigurations(t *testing.
 	require.NoError(t, runs.Init(ctx))
 	require.True(t, inFiles(t, path, value[:100]), "the bytes are still in free space")
 
-	// Each trigger does what a replacement does, just after the step that follows state.
-	for _, state := range []int{eraseCompacting, eraseCompacted} {
-		_, err = runs.db.Exec(fmt.Sprintf(`CREATE TRIGGER meanwhile AFTER UPDATE ON script_run_text_erase
-			WHEN NEW.compacted = %d BEGIN UPDATE script_run_text_erase SET compacted = 0; END`, state))
+	// Each trigger does what a replacement does, just before and just after the file is
+	// compacted.
+	const replacement = ` BEGIN
+		INSERT INTO script_run_text_replaced (id) SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM script_run_text_replaced);
+		UPDATE script_run_text_erase SET compacted = 0;
+	END`
+	for _, event := range []string{
+		`DELETE ON script_run_text_replaced`,
+		`UPDATE ON script_run_text_erase WHEN NEW.compacted = 1`,
+	} {
+		_, err = runs.db.Exec(`CREATE TRIGGER meanwhile AFTER ` + event + replacement)
 		require.NoError(t, err)
-		require.ErrorIs(t, runs.eraseReplaced(ctx), errReplacedMeanwhile, "state %d", state)
-		var left int
-		require.NoError(t, runs.db.QueryRow(`SELECT compacted FROM script_run_text_erase`).Scan(&left))
-		require.Equal(t, eraseDueAll, left, "the file is compacted again")
+		require.ErrorIs(t, runs.eraseReplaced(ctx), errReplacedMeanwhile, event)
+		require.False(t, compactedAsBool(t, runs), "the file is compacted again")
 		_, err = runs.db.Exec(`DROP TRIGGER meanwhile`)
 		require.NoError(t, err)
 	}
-	// A controller that stopped while it compacted the file starts over.
-	_, err = runs.db.Exec(`UPDATE script_run_text_erase SET compacted = ?`, eraseCompacting)
+	// The row stays for a controller that is started again.
+	require.NoError(t, runs.Close())
+	runs, err = NewRunStoreSQLFromDSN(path)
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = runs.Close() })
+	require.NoError(t, runs.Init(ctx))
+	require.False(t, compactedAsBool(t, runs))
 	require.NoError(t, runs.eraseReplaced(ctx))
 	assert.False(t, inFiles(t, path, value[:100]))
+	var rows int
+	require.NoError(t, runs.db.QueryRow(`SELECT count(*) FROM script_run_text_erase`).Scan(&rows))
+	assert.Zero(t, rows, "nothing is left to do")
+}
+
+// A file that could not be compacted is compacted by the next controller.
+func TestEraseReplaced_FailedCompactionStaysDue(t *testing.T) {
+	ctx := context.Background()
+	runs, path := newFileRunStore(t)
+	require.NoError(t, runs.Init(ctx))
+	value := strings.Repeat(randomValue(t), 200)
+	require.NoError(t, runs.CreateRun(commandRun("run-a", value, RunStatusCompleted)))
+	require.NoError(t, runs.ReplaceText(ctx, "run-a", value, business.SealedScriptRunTextPrefix+`{}}`))
+	// VACUUM attaches a database of its own, and only that fails here.
+	runs.db.SetMaxOpenConns(1)
+	for i := range 10 {
+		_, err := runs.db.Exec(fmt.Sprintf(`ATTACH ':memory:' AS other_%d`, i))
+		require.NoError(t, err)
+	}
+	require.ErrorContains(t, runs.eraseReplaced(ctx), "too many attached databases")
+	require.False(t, compactedAsBool(t, runs))
+	require.NoError(t, runs.Close())
+	require.True(t, inFiles(t, path, value[:100]), "the bytes are still in free space")
+
+	runs, err := NewRunStoreSQLFromDSN(path)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = runs.Close() })
+	require.NoError(t, runs.Init(ctx))
+	require.NoError(t, runs.eraseReplaced(ctx))
+	assert.False(t, inFiles(t, path, value[:100]))
+}
+
+// compactedAsBool reads script_run_text_erase.compacted as the previous version does,
+// which fails for any value but 0 and 1.
+func compactedAsBool(t *testing.T, s *RunStoreSQL) bool {
+	t.Helper()
+	var compacted bool
+	require.NoError(t, s.db.QueryRow(`SELECT compacted FROM script_run_text_erase`).Scan(&compacted))
+	return compacted
+}
+
+// The previous version of the controller can be started on the file again. Whatever step
+// this version stopped at, the previous one reads the row and finishes the work.
+func TestEraseReplaced_PreviousVersionFinishesIt(t *testing.T) {
+	ctx := context.Background()
+	for name, stopAt := range map[string]string{
+		"before the file is compacted": `DELETE ON script_run_text_replaced`,
+		"after the file is compacted":  `UPDATE ON script_run_text_erase`,
+		"before the row is removed":    `DELETE ON script_run_text_erase`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			runs, path := newFileRunStore(t)
+			require.NoError(t, runs.Init(ctx))
+			value := strings.Repeat(randomValue(t), 200)
+			require.NoError(t, runs.CreateRun(commandRun("run-a", value, RunStatusCompleted)))
+			require.NoError(t, runs.ReplaceText(ctx, "run-a", value, business.SealedScriptRunTextPrefix+`{}}`))
+			_, err := runs.db.Exec(`CREATE TRIGGER stop BEFORE ` + stopAt + ` BEGIN SELECT RAISE(ABORT, 'stopped'); END`)
+			require.NoError(t, err)
+			require.ErrorContains(t, runs.eraseReplaced(ctx), "stopped")
+			_, err = runs.db.Exec(`DROP TRIGGER stop`)
+			require.NoError(t, err)
+
+			// The statements of the previous version.
+			steps := []string{`PRAGMA wal_checkpoint(TRUNCATE)`, `DELETE FROM script_run_text_erase`}
+			if !compactedAsBool(t, runs) {
+				steps = append([]string{`VACUUM`, `UPDATE script_run_text_erase SET compacted = 1`}, steps...)
+			}
+			for _, step := range steps {
+				_, err := runs.db.Exec(step)
+				require.NoError(t, err, step)
+			}
+			assert.False(t, inFiles(t, path, value[:100]))
+			require.NoError(t, runs.eraseReplaced(ctx), "this version finds nothing left to do")
+		})
+	}
 }
 
 // Every statement that replaces or deletes a configuration in the older form leaves the
@@ -822,8 +906,9 @@ func TestSealedTriggerStore_EveryReplacementOfTheOlderFormIsErased(t *testing.T)
 	StopTriggerConversion(store)
 	due := func() bool {
 		var rows int
-		require.NoError(t, runs.db.QueryRow(`SELECT count(*) FROM script_run_text_erase WHERE compacted = 0`).Scan(&rows))
-		_, err := runs.db.Exec(`DELETE FROM script_run_text_erase`)
+		require.NoError(t, runs.db.QueryRow(`SELECT count(*) FROM script_run_text_erase, script_run_text_replaced
+			WHERE compacted = 0`).Scan(&rows))
+		_, err := runs.db.Exec(`DELETE FROM script_run_text_erase; DELETE FROM script_run_text_replaced`)
 		require.NoError(t, err)
 		return rows == 1
 	}

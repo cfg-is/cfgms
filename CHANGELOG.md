@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A trigger says why its last fire was refused or failed, on every controller node
+  (Epic #6490). A node answers the stored `last_fire` on its next list or read, whichever node
+  fired. A start the engine refuses is recorded with its reason (`step_not_permitted`,
+  `step_permissions_unavailable`, `inputs_invalid`, `version_not_verified`,
+  `grant_run_refused` or `start_failed`), the refused execution's id and, for a refused step or
+  refused inputs, one sentence (`error_detail`); the executions route lists it as `failed`.
+  `GET /api/v1/triggers/{id}` answers `pinned_publication` as the list does, every trigger
+  answer follows one rule for who sees the names of called workflows, and `cfg workflow trigger
+  show` and the web console show these. The publication message reads right for one workflow to
+  publish first.
+
 - The scheme, host and port of an outbound step's URL are written literally in the workflow
   (Epic #6900). For every `http`, `webhook` and `notify` step of every run, whether run now,
   schedule, event or automation grant, no input, variable, trigger payload or earlier step output
@@ -410,6 +421,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Stewards reconnect at once after a controller stop (Issue #7364). A controller that stops now closes
+  the connection of every connected steward. Before, a steward noticed the stop only when its idle
+  timeout ended, 30 to 40 seconds later in measured runs, and a `sync_config` or `sync_dna` that
+  arrived in that time failed.
+
 - A selector that gives a single-value term more than once is refused (Issue #7334). `name:` (a bare
   hostname included), `os:`, `platform:`, `arch:` and each `dna.<key>:` take one value. Before, the
   last value silently replaced the earlier ones, so the selector acted on other stewards than the one
@@ -443,6 +459,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   matched by a target selector, under its new tenant on every node (Issue #7316). Before, a node
   that did not handle the move could keep the former tenant until it restarted. A config push is
   refused with `500` when the steward records, which hold the tenants, cannot be read.
+
+- On a controller with several nodes, a steward that was moved to another tenant gets the
+  configuration and the roles of its new tenant from every node, at its next sync, and the routes
+  for one steward show and use the new tenant on every node (Issue #7358). Before, a node that did
+  not handle the move used the former tenant for them until it restarted. When a node cannot read
+  the steward's tenant, a configuration sync fails and the steward keeps the configuration it has.
+  A sync that runs while the steward is moved may fail in the same way, or may still deliver the
+  former tenant's configuration, never a mix of the two; the next sync delivers the new tenant's.
 
 - A selector with a tenant path (`msp-a/client-1/all`) selects the stewards of the named tenant and
   of every tenant below it, on every controller route that takes a target selector (Epic #7297).

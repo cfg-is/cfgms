@@ -15,14 +15,30 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/peer"
+	"google.golang.org/grpc/status"
 
+	controllerpb "github.com/cfgis/cfgms/api/proto/controller"
+	transportpb "github.com/cfgis/cfgms/api/proto/transport"
+	"github.com/cfgis/cfgms/features/config/signature"
+	"github.com/cfgis/cfgms/features/config/stewardtypes"
+	"github.com/cfgis/cfgms/features/controller/service"
+	controllerTransport "github.com/cfgis/cfgms/features/controller/transport"
 	"github.com/cfgis/cfgms/features/steward/client"
 	stewardconfig "github.com/cfgis/cfgms/features/steward/config"
 	"github.com/cfgis/cfgms/pkg/cert"
 	grpcCP "github.com/cfgis/cfgms/pkg/controlplane/providers/grpc"
+	cpTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
+	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	dataplaneInterfaces "github.com/cfgis/cfgms/pkg/dataplane/interfaces"
+	dataplaneGRPC "github.com/cfgis/cfgms/pkg/dataplane/providers/grpc"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/registration/identity"
+	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
+	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 	quictransport "github.com/cfgis/cfgms/pkg/transport/quic"
 	"github.com/cfgis/cfgms/pkg/transport/registry"
 )
@@ -41,6 +57,9 @@ type lifecycleHarness struct {
 	dir        string
 	idBefore   []byte
 
+	server   *grpcCP.Provider
+	endpoint *testEndpoint
+
 	mu         sync.Mutex
 	handshakes []string // serial of the client certificate presented on each handshake
 }
@@ -56,6 +75,8 @@ func newLifecycleHarness(t *testing.T, initialLifetime, renewedLifetime time.Dur
 	return newLifecycleHarnessMode(t, "issue", time.Second, initialLifetime, renewedLifetime)
 }
 
+const lifecycleTenant = "tenant-lifecycle"
+
 // newLifecycleHarnessMode builds the harness with the refresh endpoint answering
 // in completeMode and the initial certificate issued initialAge ago. The cert
 // store ranks client certificates by NotBefore at one-second resolution, so a
@@ -63,9 +84,24 @@ func newLifecycleHarness(t *testing.T, initialLifetime, renewedLifetime time.Dur
 // certificate an age that keeps it strictly older than the replacement.
 func newLifecycleHarnessMode(t *testing.T, completeMode string, initialAge, initialLifetime, renewedLifetime time.Duration) *lifecycleHarness {
 	t.Helper()
+	h, address, serverCertPEM := newLifecycleServer(t, completeMode, renewedLifetime)
+	bundle := lifecycleBundle(t, h.controller, h.ks, address, serverCertPEM, initialAge, initialLifetime)
+	h.connect(t, func(ctx context.Context, cancel context.CancelFunc) (*client.TransportClient, error) {
+		return connectLifecycle(ctx, cancel, lifecycleConnectBound, bundle, h.dir)
+	})
+	return h
+}
+
+// newLifecycleServer starts the harness's controller: the refresh endpoints, and
+// one gRPC server on one QUIC listener that carries the control plane and the
+// configuration fetch, as the real controller does. It returns the transport
+// address and the server certificate.
+func newLifecycleServer(t *testing.T, completeMode string, renewedLifetime time.Duration) (*lifecycleHarness, string, string) {
+	t.Helper()
 	controller := newReadmitTestController(t, completeMode)
 	controller.lifetime = renewedLifetime
 	h := &lifecycleHarness{controller: controller, dir: t.TempDir(), ks: newReadmitKeyStore(t)}
+	h.endpoint = newTestEndpoint(t, h.ks.DeviceID())
 
 	serverCert, err := controller.certMgr.GenerateServerCertificate(&cert.ServerCertConfig{
 		CommonName: "localhost", DNSNames: []string{"localhost"}, IPAddresses: []string{"127.0.0.1"}, ValidityDays: 30,
@@ -84,15 +120,41 @@ func newLifecycleHarnessMode(t *testing.T, completeMode string, initialAge, init
 		}
 		return nil
 	}
+	grpcServer := grpc.NewServer(append([]grpc.ServerOption{
+		grpc.Creds(quictransport.TransportCredentials()),
+		grpc.ChainStreamInterceptor(h.endpoint.refuseRevoked(controller.certMgr)),
+	}, dataplaneGRPC.ServerOptions()...)...)
+	listener, err := quictransport.Listen("127.0.0.1:0", serverTLS, nil)
+	require.NoError(t, err)
+
 	server := grpcCP.New(grpcCP.ModeServer, grpcCP.WithApprovalChecker(allowAllApproval{}),
 		grpcCP.WithRevocationChecker(controller.certMgr), grpcCP.WithRevocationRecheckInterval(50*time.Millisecond))
 	require.NoError(t, server.Initialize(context.Background(), map[string]interface{}{
 		"mode": "server", "addr": "127.0.0.1:0", "tls_config": serverTLS, "registry": registry.NewRegistry(),
+		"grpc_server": grpcServer,
 	}))
 	require.NoError(t, server.Start(context.Background()))
-	t.Cleanup(server.ForceStop)
+	require.NoError(t, server.SubscribeEvents(context.Background(), nil, h.endpoint.recordEvent))
+	require.NoError(t, server.SubscribeResponses(context.Background(), h.endpoint.recordResponse))
+	transportpb.RegisterStewardTransportServer(grpcServer, &testTransportServer{control: server.ServerHandler(), endpoint: h.endpoint})
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		_ = grpcServer.Serve(listener)
+	}()
+	t.Cleanup(func() {
+		server.ForceStop()
+		grpcServer.Stop()
+		_ = listener.Close()
+		<-served
+	})
+	h.server = server
+	return h, listener.Addr().String(), string(serverCert.CertificatePEM)
+}
 
-	bundle := lifecycleBundle(t, controller, h.ks, server.ListenAddr(), string(serverCert.CertificatePEM), initialAge, initialLifetime)
+// connect runs one steward connect against the harness and registers its cleanup.
+func (h *lifecycleHarness) connect(t *testing.T, connect func(context.Context, context.CancelFunc) (*client.TransportClient, error)) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	// The data plane provider is process-global; release it for the next test,
@@ -104,8 +166,9 @@ func newLifecycleHarnessMode(t *testing.T, completeMode string, initialAge, init
 	})
 	// The bound cancels the harness context, which also governs the established
 	// session, so it is armed only for the connect.
-	tc, err := connectLifecycle(ctx, cancel, lifecycleConnectBound, bundle, h.dir)
+	tc, err := connect(ctx, cancel)
 	require.NoError(t, err)
+	require.NotNil(t, tc)
 	t.Cleanup(func() {
 		dctx, dcancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer dcancel()
@@ -114,7 +177,195 @@ func newLifecycleHarnessMode(t *testing.T, completeMode string, initialAge, init
 	h.tc = tc
 	h.idBefore = readIdentityBytes(t, h.dir)
 	require.Eventually(t, tc.ControlStreamConnected, 10*time.Second, 50*time.Millisecond)
-	return h
+}
+
+// testTransportServer serves the control plane through the provider's handler and
+// SyncConfig through the controller's ConfigHandler.
+type testTransportServer struct {
+	transportpb.UnimplementedStewardTransportServer
+	control  transportpb.StewardTransportServer
+	endpoint *testEndpoint
+}
+
+func (s *testTransportServer) Register(ctx context.Context, req *controllerpb.RegisterRequest) (*controllerpb.RegisterResponse, error) {
+	return s.control.Register(ctx, req)
+}
+
+func (s *testTransportServer) Ping(ctx context.Context, req *transportpb.PingRequest) (*transportpb.PingResponse, error) {
+	return s.control.Ping(ctx, req)
+}
+
+func (s *testTransportServer) ControlChannel(stream grpc.BidiStreamingServer[transportpb.ControlMessage, transportpb.ControlMessage]) error {
+	return s.control.ControlChannel(stream)
+}
+
+// SyncConfig records the client certificate of the fetch and answers it with the
+// controller's ConfigHandler.
+func (s *testTransportServer) SyncConfig(req *transportpb.ConfigSyncRequest, stream grpc.ServerStreamingServer[transportpb.ConfigChunk]) error {
+	serial, err := peerSerial(stream.Context())
+	if err != nil {
+		return status.Error(codes.Unauthenticated, "mTLS certificate required")
+	}
+	signer := s.endpoint.recordFetch(serial)
+	return controllerTransport.NewConfigHandler(s.endpoint.configSvc, logging.NewNoopLogger(), signer).
+		WithControllerService(s.endpoint.controllerSvc).HandleGRPC(stream.Context(), req, stream)
+}
+
+func peerSerial(ctx context.Context) (string, error) {
+	p, ok := peer.FromContext(ctx)
+	if !ok {
+		return "", errors.New("no peer")
+	}
+	info, ok := p.AuthInfo.(credentials.TLSInfo)
+	if !ok || len(info.State.PeerCertificates) == 0 {
+		return "", errors.New("no peer certificate")
+	}
+	return info.State.PeerCertificates[0].SerialNumber.String(), nil
+}
+
+// testEndpoint is what the harness controller saw and what it serves.
+type testEndpoint struct {
+	stewardID     string // the common name of the steward's client certificate
+	controllerSvc *service.ControllerService
+	configSvc     *service.ConfigurationServiceV2
+
+	mu        sync.Mutex
+	signer    signature.Signer // nil until a configuration is assigned
+	fetches   []string         // client certificate serial of each admitted SyncConfig
+	refused   []string         // serial of each stream refused as revoked
+	events    []*cpTypes.Event
+	responses []*cpTypes.Response
+}
+
+// newTestEndpoint is an endpoint with the controller's configuration service on
+// real storage, where stewardID is registered and has no configuration.
+func newTestEndpoint(t *testing.T, stewardID string) *testEndpoint {
+	t.Helper()
+	logger := logging.NewNoopLogger()
+	sm := pkgtesting.SetupTestStorage(t)
+	require.NoError(t, sm.GetTenantStore().CreateTenant(ctxkeys.WithSystem(context.Background()),
+		&business.TenantData{ID: lifecycleTenant, Name: lifecycleTenant, Status: business.TenantStatusActive}))
+	ctrl := service.NewControllerService(logger)
+	require.NoError(t, ctrl.RegisterSteward(stewardID, lifecycleTenant, "localhost:4433", "connected"))
+	return &testEndpoint{stewardID: stewardID, controllerSvc: ctrl, configSvc: service.NewConfigurationServiceV2(logger, sm, ctrl)}
+}
+
+// refuseRevoked refuses a stream on a revoked client certificate. It is a reduced
+// copy of the controller's newStreamRevocationInterceptor in
+// features/controller/server/stream_revocation.go, which is not exported: it
+// checks at admission only and records the refused serial.
+func (e *testEndpoint) refuseRevoked(certMgr *cert.Manager) grpc.StreamServerInterceptor {
+	return func(srv interface{}, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		if info.FullMethod == transportpb.StewardTransport_ControlChannel_FullMethodName {
+			return handler(srv, ss) // the control plane provider checks it
+		}
+		serial, err := peerSerial(ss.Context())
+		if err != nil {
+			return status.Error(codes.Unauthenticated, "failed to read peer certificate")
+		}
+		revoked, err := certMgr.IsRevoked(serial)
+		if err != nil {
+			return status.Error(codes.Unavailable, "certificate revocation service unavailable")
+		}
+		if revoked {
+			e.mu.Lock()
+			e.refused = append(e.refused, serial)
+			e.mu.Unlock()
+			return status.Error(codes.PermissionDenied, "client certificate revoked")
+		}
+		return handler(srv, ss)
+	}
+}
+
+// serveConfig assigns the steward a configuration without resources, served
+// signed by signer from now on. It returns the version the controller gives it.
+func (e *testEndpoint) serveConfig(t *testing.T, signer signature.Signer) string {
+	t.Helper()
+	ctx := ctxkeys.WithSystem(context.Background())
+	require.NoError(t, e.configSvc.SetConfiguration(ctx, lifecycleTenant, e.stewardID, &stewardtypes.StewardConfig{
+		Steward: stewardtypes.StewardSettings{
+			ID:      e.stewardID,
+			Logging: stewardtypes.LoggingConfig{Level: "info"},
+			ErrorHandling: stewardtypes.ErrorHandlingConfig{
+				ModuleLoadFailure:  stewardtypes.ActionContinue,
+				ResourceFailure:    stewardtypes.ActionWarn,
+				ConfigurationError: stewardtypes.ActionFail,
+			},
+		},
+	}))
+	resp, err := e.configSvc.GetConfiguration(ctx, &controllerpb.ConfigRequest{StewardId: e.stewardID})
+	require.NoError(t, err)
+	require.NotEmpty(t, resp.GetVersion())
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.signer = signer
+	return resp.GetVersion()
+}
+
+// recordFetch records an admitted fetch and returns the signer to serve it with.
+func (e *testEndpoint) recordFetch(serial string) signature.Signer {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.fetches = append(e.fetches, serial)
+	return e.signer
+}
+
+func (e *testEndpoint) fetchSerials() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return append([]string(nil), e.fetches...)
+}
+
+func (e *testEndpoint) refusedSerials() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return append([]string(nil), e.refused...)
+}
+
+func (e *testEndpoint) recordEvent(_ context.Context, event *cpTypes.Event) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.events = append(e.events, event)
+	return nil
+}
+
+func (e *testEndpoint) recordResponse(_ context.Context, resp *cpTypes.Response) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.responses = append(e.responses, resp)
+	return nil
+}
+
+// appliedVersions lists the config versions the steward reported as applied
+// without an error.
+func (e *testEndpoint) appliedVersions() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var versions []string
+	for _, ev := range e.events {
+		if ev.Type == cpTypes.EventConfigApplied && ev.Details["status"] == "OK" {
+			versions = append(versions, fmt.Sprint(ev.Details["config_version"]))
+		}
+	}
+	return versions
+}
+
+// commandOutcome is "completed", the steward's refusal reason, or "" when the
+// steward has reported neither.
+func (e *testEndpoint) commandOutcome(commandID string) string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, r := range e.responses {
+		if r.CommandID == commandID && !r.Success {
+			return r.Message
+		}
+	}
+	for _, ev := range e.events {
+		if ev.CommandID == commandID && ev.Type == cpTypes.EventCommandCompleted {
+			return "completed"
+		}
+	}
+	return ""
 }
 
 // lifecycleConnectBound leaves room for one slow dial attempt under -race on a
@@ -138,7 +389,7 @@ func lifecycleBundle(t *testing.T, controller *readmitTestController, ks identit
 	require.NoError(t, err)
 	bundle := approvedRegistration{
 		StewardID:        "steward-lifecycle",
-		TenantID:         "tenant-lifecycle",
+		TenantID:         lifecycleTenant,
 		TransportAddress: transportAddress,
 		ClientCert:       string(initial.CertificatePEM),
 		ClientKey:        string(initial.PrivateKeyPEM),
@@ -286,11 +537,16 @@ func (h *lifecycleHarness) lifecycle(t *testing.T) *identityLifecycle {
 // newestClientSerial is the serial of the client certificate the next handshake presents.
 func (h *lifecycleHarness) newestClientSerial(t *testing.T) string {
 	t.Helper()
+	return h.newestClientCert(t).SerialNumber.String()
+}
+
+func (h *lifecycleHarness) newestClientCert(t *testing.T) *x509.Certificate {
+	t.Helper()
 	tlsCert, err := h.tc.CertManager().GetClientCertificate(context.Background())
 	require.NoError(t, err)
 	leaf, err := x509.ParseCertificate(tlsCert.Certificate[0])
 	require.NoError(t, err)
-	return leaf.SerialNumber.String()
+	return leaf
 }
 
 func reasonCodes(tc *client.TransportClient) []string {
@@ -446,6 +702,33 @@ func TestIdentityLifecycle_CertificateOnlyResponseKeepsStoredIdentity(t *testing
 		s := h.presentedSerials()
 		return s[len(s)-1] == renewed && h.tc.ControlStreamConnected()
 	}, 20*time.Second, 100*time.Millisecond, "the new certificate is used on the next dial")
+}
+
+// TestIdentityLifecycle_ScheduledRenewalKeepsSigningCertificates: a renewal
+// inside the window replaces the client certificate only, also when the response
+// carries a newer signing certificate, and fetches no configuration.
+func TestIdentityLifecycle_ScheduledRenewalKeepsSigningCertificates(t *testing.T) {
+	h, certs := newSigningHarness(t, "issue")
+	h.controller.setSigningCert(certs.current.pem())
+	original := h.newestClientSerial(t)
+	fetches := len(h.endpoint.fetchSerials())
+
+	lc := h.lifecycle(t)
+	// The certificate stays valid for the whole test; the window alone makes it due.
+	lc.renewWindow = func(lifetime time.Duration) time.Duration { return 2 * lifetime }
+	require.True(t, lc.checkOnce(context.Background()))
+
+	renewed := h.newestClientSerial(t)
+	require.NotEqual(t, original, renewed, "the client certificate is replaced")
+	require.Eventually(t, func() bool {
+		s := h.presentedSerials()
+		return s[len(s)-1] == renewed && h.tc.ControlStreamConnected()
+	}, 20*time.Second, 50*time.Millisecond)
+	assert.Equal(t, string(h.idBefore), string(readIdentityBytes(t, h.dir)), "the stored identity is untouched")
+	require.Never(t, func() bool { return len(h.endpoint.fetchSerials()) != fetches },
+		2*time.Second, 50*time.Millisecond, "a renewal starts no configuration fetch")
+	assert.Equal(t, "completed", h.sendAdvertise(t, certs.old2, h.storedIdentity(t).TransportAddress),
+		"the old signing certificate is still trusted")
 }
 
 func TestDefaultRenewWindow(t *testing.T) {

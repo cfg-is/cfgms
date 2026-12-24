@@ -232,12 +232,22 @@ type KeyedOutputEntry struct {
 // run-command, and upgrade --json, where the server fans out to all matches
 // under a single run/upgrade ID rather than issuing per-steward REST calls.
 func emitKeyedDispatchOutput(matches []StewardInfo, payload map[string]interface{}) error {
+	return emitKeyedDispatchOutputExcept(matches, payload, nil)
+}
+
+// emitKeyedDispatchOutputExcept is emitKeyedDispatchOutput, except a steward whose ID
+// has an entry in notDispatched is a failure with that error and no payload.
+func emitKeyedDispatchOutputExcept(matches []StewardInfo, payload map[string]interface{}, notDispatched map[string]error) error {
 	payloadJSON, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("failed to marshal payload: %w", err)
 	}
 	perStewardResult := make(map[string]fanOutResult, len(matches))
 	for _, m := range matches {
+		if reason, left := notDispatched[m.ID]; left {
+			perStewardResult[stewardKey(m)] = fanOutResult{Err: reason}
+			continue
+		}
 		perStewardResult[stewardKey(m)] = fanOutResult{
 			Success: true,
 			Payload: payloadJSON,

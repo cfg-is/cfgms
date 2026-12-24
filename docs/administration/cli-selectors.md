@@ -320,7 +320,7 @@ The `payload` field is verb-specific:
 | `exec` | `exit_code`, `output`, `stderr`, `status`, `result_code`, `result_detail` — all six on every entry with a job record. `result_code` and `result_detail` are empty for a job whose steward reported a result; a non-empty `result_code` marks an outcome the controller assigned itself. With `deduplicated` nothing was queued for the job. With `refused`, `rejected` or `not_delivered` the delivery was refused and did not start the command. With `no_result` it may have run and the controller holds no result; with `expired` it waited in the queue until it expired and the controller has no record that it was sent. `result_detail` is the controller's text for the code when it has one (otherwise the reason, if any, is in `stderr`). Strings are as the controller returned them, not truncated |
 | `move` | `steward_id`, `tenant_id`, `previous_tenant`, `status` |
 | `decommission` | `status: "decommissioned"` |
-| `upgrade`, `run-command` | `upgrade_id` or `run_id` (dispatch ID shared across all targets) |
+| `upgrade`, `run-command` | `upgrade_id` or `run_id` (dispatch ID shared across all targets). A steward that `run-command --skip-offline` left out has no payload ([below](#run-command---skip-offline)) |
 | `run-script` | `run_id` (shared across all targets) and `execution_id` (the workflow execution that started the run) |
 
 ### Exit status of `exec` and `--wait`
@@ -345,6 +345,45 @@ non-zero when the run does not end `completed` with every job completed; the
 `Status:` and `Jobs:` lines are printed first. `run-script --json`, and
 `run-command --json` with `--target`, print the run ID and return at once without
 waiting, so their exit status does not reflect the run.
+
+### `run-command --skip-offline`
+
+By default `cfg steward run-command` queues the command for every matched steward,
+and an offline one runs it if it comes back in time. With `--skip-offline` nothing is
+queued for a matched steward that is offline: its fleet status is `lost`, `dormant`,
+`archived` or `registered`. A `deregistered` or `revoked` steward is offline too, but it
+is [never a target](#which-stewards-an-action-targets), so it is not reported as left
+out. A steward that has just lost its connection may not show `lost` yet and still gets
+the command.
+
+Each steward that was left out is named on stderr:
+
+```
+skipped web-02#steward-def456: offline, nothing was queued for it
+```
+
+With `--json` its entry has `success` false, an `error`, and no `payload`; the other
+entries have `success` true and the `run_id`:
+
+```json
+[
+  {
+    "key": "web-01#steward-abc123",
+    "success": true,
+    "payload": { "run_id": "..." }
+  },
+  {
+    "key": "web-02#steward-def456",
+    "success": false,
+    "error": "skipped: the steward is offline; nothing was queued for it"
+  }
+]
+```
+
+A steward that was left out does not make the command fail, and `--wait` does not wait
+for it. When every matched steward is offline, no run is created and the command exits
+non-zero with `NO_CONNECTED_TARGETS`. `exec` has no such option, and `run-script`
+refuses it.
 
 ---
 

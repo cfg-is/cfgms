@@ -66,6 +66,11 @@ type RefreshCompleteResponse struct {
 	ServerCert       string `json:"server_cert,omitempty"`
 	TransportAddress string `json:"transport_address"`
 
+	// SigningCert is the controller's current signing certificate followed by its
+	// own issuer chain (older controllers: the certificate alone). Absent from a
+	// certificate-only response (a tampered steward's).
+	SigningCert string `json:"signing_cert,omitempty"`
+
 	// StewardID and TenantID identify the record the certificate was issued for,
 	// so a steward re-admitting without its stored identity record can rebuild it
 	// (Issue #4532). Empty from controllers that predate the fields.

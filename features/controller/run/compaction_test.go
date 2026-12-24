@@ -25,6 +25,7 @@ import (
 	"github.com/cfgis/cfgms/pkg/diskspace"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
+	"github.com/cfgis/cfgms/pkg/storage/sqlitefile"
 )
 
 // textFragments are the halves of the unit that the texts of the fixture repeat, so that
@@ -152,12 +153,12 @@ func (fx *compactionFixture) fill(t *testing.T, tx *sql.Tx, rng *rand.Rand, i in
 	}
 }
 
-// contents returns a hash of the rows of every table but the one that says that the file
+// contents returns a hash of the rows of every table but the two that say that the file
 // has to be compacted.
 func (fx *compactionFixture) contents(t *testing.T) map[string]string {
 	t.Helper()
 	rows, err := fx.raw.db.Query(`SELECT name FROM sqlite_schema WHERE type = 'table'
-		AND name NOT IN ('script_run_text_erase', 'sqlite_sequence')`)
+		AND name NOT IN ('script_run_text_erase', 'script_run_text_replaced', 'sqlite_sequence')`)
 	require.NoError(t, err)
 	var tables []string
 	for rows.Next() {
@@ -445,8 +446,8 @@ func TestRunStoreSQL_LargeDatabaseIsCompactedOnceADay(t *testing.T) {
 	t.Run("replaced meanwhile", func(t *testing.T) {
 		fx := newCompactionFixture(t, 150)
 		fx.now = fx.now.Add(largeCompactionDelay)
-		exec(t, fx.raw.db, fmt.Sprintf(`CREATE TRIGGER meanwhile AFTER UPDATE ON script_run_text_erase
-			WHEN NEW.compacted = %d BEGIN UPDATE script_run_text_erase SET compacted = 0; END`, eraseCompacting))
+		exec(t, fx.raw.db, `CREATE TRIGGER meanwhile AFTER DELETE ON script_run_text_replaced
+			BEGIN `+sqlitefile.MarkForCompaction+` END`)
 		require.ErrorIs(t, fx.raw.eraseReplaced(ctx), errReplacedMeanwhile)
 		exec(t, fx.raw.db, `DROP TRIGGER meanwhile`)
 		require.NoError(t, fx.raw.eraseReplaced(ctx))
@@ -549,8 +550,9 @@ func TestRunStoreSQL_EveryReplacementOfTheOlderFormIsErased(t *testing.T) {
 	require.NoError(t, store.Init(ctx))
 	due := func() bool {
 		var rows int
-		require.NoError(t, store.db.QueryRow(`SELECT count(*) FROM script_run_text_erase WHERE compacted = 0`).Scan(&rows))
-		_, err := store.db.Exec(`DELETE FROM script_run_text_erase`)
+		require.NoError(t, store.db.QueryRow(`SELECT count(*) FROM script_run_text_erase, script_run_text_replaced
+			WHERE compacted = 0`).Scan(&rows))
+		_, err := store.db.Exec(`DELETE FROM script_run_text_erase; DELETE FROM script_run_text_replaced`)
 		require.NoError(t, err)
 		return rows == 1
 	}
