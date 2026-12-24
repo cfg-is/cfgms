@@ -922,5 +922,5 @@ func TestUpgrade_OlderNodeKeepsTheOlderFormatUntilItIsGone(t *testing.T) {
 	// The floor makes the version gate refuse a node below it from here on.
 	var floor int
 	require.NoError(t, db.QueryRow(`SELECT min_node_version FROM cfgms_schema_version WHERE id = 1`).Scan(&floor))
-	assert.Equal(t, 2, floor)
+	assert.Equal(t, 4, floor)
 }
