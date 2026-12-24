@@ -1,0 +1,292 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Jordan Ritz
+
+package logoutbox
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"sync"
+)
+
+// Limits bounds a disk store. A zero value takes the default.
+type Limits struct {
+	// MaxBytes is the most the directory may hold, cursor included. It must be
+	// at least twice SegmentBytes plus 1 KiB.
+	MaxBytes int64
+	// SegmentBytes is the size of one segment, from 1 KiB to 16 MiB. An entry
+	// longer than a quarter of it (or than 256 KiB) is cut.
+	SegmentBytes int64
+}
+
+// Default limits.
+const (
+	DefaultMaxBytes     = 16 << 20
+	DefaultSegmentBytes = 1 << 20
+	minSegmentBytes     = 1 << 10
+)
+
+type segment struct {
+	n    uint64
+	size int64
+}
+
+// Writer appends entries to a disk store. It is safe for concurrent use. There
+// must be only one Writer for a directory at a time.
+type Writer struct {
+	mu       sync.Mutex
+	dir      string
+	limits   Limits
+	epoch    string
+	seq      uint64
+	segments []segment // oldest first; all regular files
+	total    int64
+	lastN    uint64   // highest segment number ever seen
+	f        *os.File // open on the last of segments, or nil
+	dropped  uint64
+	closed   bool
+}
+
+var _ Appender = (*Writer)(nil)
+
+// OpenWriter opens the store in dir, creating it when missing. It continues the
+// last segment only when that ends in a complete line and is not full.
+func OpenWriter(dir string, limits Limits) (*Writer, error) {
+	if limits.MaxBytes == 0 {
+		limits.MaxBytes = DefaultMaxBytes
+	}
+	if limits.SegmentBytes == 0 {
+		limits.SegmentBytes = DefaultSegmentBytes
+	}
+	if limits.SegmentBytes < minSegmentBytes || limits.SegmentBytes > maxSegmentBytes ||
+		limits.MaxBytes-cursorReserve < 2*limits.SegmentBytes {
+		return nil, fmt.Errorf("logoutbox: invalid limits: %d bytes in segments of %d", limits.MaxBytes, limits.SegmentBytes)
+	}
+	if err := prepareDir(dir); err != nil {
+		return nil, fmt.Errorf("logoutbox: %w", err)
+	}
+	epoch, err := newEpoch()
+	if err != nil {
+		return nil, fmt.Errorf("logoutbox: %w", err)
+	}
+	w := &Writer{dir: dir, limits: limits, epoch: epoch}
+	if err := w.load(); err != nil {
+		return nil, fmt.Errorf("logoutbox: %w", err)
+	}
+	return w, nil
+}
+
+// newEpoch is a random name for one run of a writer: with the sequence number
+// it identifies an entry.
+func newEpoch() (string, error) {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+// load reads what is on disk: sizes, the last sequence number, and whether the
+// last segment can be continued.
+func (w *Writer) load() error {
+	if err := w.loadSegments(); err != nil {
+		return err
+	}
+	continuable := w.loadSequence()
+
+	// A cursor past the end of the data means a power loss took lines that were
+	// read. Writing below the cursor would hide entries from the reader, so go
+	// to a segment past it. Numbering also continues from the cursor.
+	c := readCursor(w.dir)
+	w.seq = max(w.seq, c.Seq)
+	if c.Segment > w.lastN {
+		w.lastN, continuable = c.Segment, false
+	}
+	if continuable && (c.Segment != w.lastN || c.Offset <= w.segments[len(w.segments)-1].size) {
+		w.continueLast()
+	}
+	// The limits may be smaller than what an earlier writer used. A removal that
+	// fails here is tried again by Append, which drops rather than grows.
+	w.evict(0)
+	return nil
+}
+
+func (w *Writer) loadSegments() error {
+	numbers, err := listSegments(w.dir)
+	if err != nil {
+		return err
+	}
+	for _, n := range numbers {
+		w.lastN = n
+		info, err := os.Lstat(segmentPath(w.dir, n))
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		w.segments = append(w.segments, segment{n: n, size: info.Size()})
+		w.total += info.Size()
+	}
+	return nil
+}
+
+// loadSequence takes the number of the newest valid line and reports whether
+// the last segment ends in a complete line and has room.
+func (w *Writer) loadSequence() (continuable bool) {
+	for i := len(w.segments) - 1; i >= 0; i-- {
+		s := w.segments[i]
+		seq, complete, ok := scanSegment(segmentPath(w.dir, s.n))
+		if i == len(w.segments)-1 {
+			continuable = ok && complete && s.n == w.lastN && s.size < w.limits.SegmentBytes
+		}
+		if seq > 0 {
+			w.seq = seq
+			break
+		}
+	}
+	return continuable
+}
+
+// continueLast opens the last segment for appending. When it cannot be opened
+// safely, the next Append starts a new one.
+func (w *Writer) continueLast() {
+	f, info, err := openFile(segmentPath(w.dir, w.lastN), openAppend)
+	if err != nil {
+		return
+	}
+	w.f = f
+	last := &w.segments[len(w.segments)-1]
+	w.total += info.Size() - last.size
+	last.size = info.Size()
+}
+
+// scanSegment returns the sequence number of the last valid line, and whether
+// the segment is empty or ends in a newline.
+func scanSegment(path string) (seq uint64, complete, ok bool) {
+	f, _, err := openFile(path, openRead)
+	if err != nil {
+		return 0, false, false
+	}
+	defer func() { _ = f.Close() }()
+	lines := newLineReader(f, 0)
+	complete = true
+	for {
+		line, n, done, err := lines.next()
+		if err != nil {
+			return seq, false, false
+		}
+		if n == 0 {
+			return seq, complete, true
+		}
+		complete = done
+		if r, valid := decodeRecord(line); done && valid {
+			seq = r.Seq
+		}
+	}
+}
+
+// Append stores e with one write. It never waits for the reader.
+func (w *Writer) Append(e Entry) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return ErrClosed
+	}
+	// A dropped entry keeps its number: the hole is what the reader reports.
+	w.seq++
+	limit := int(min(w.limits.SegmentBytes/4, maxLineBytes))
+	line, err := encodeRecord(record{Epoch: w.epoch, Seq: w.seq, Entry: e}, limit)
+	if err != nil {
+		return w.drop(err)
+	}
+	need := int64(len(line))
+
+	if w.f != nil && w.segments[len(w.segments)-1].size+need > w.limits.SegmentBytes {
+		w.closeSegment()
+	}
+	if !w.evict(need) {
+		return w.drop(errors.New("no room: an old segment cannot be removed"))
+	}
+	if w.f == nil {
+		if err := w.newSegment(); err != nil {
+			return w.drop(err)
+		}
+	}
+	n, err := w.f.Write(line)
+	w.segments[len(w.segments)-1].size += int64(n)
+	w.total += int64(n)
+	if err != nil {
+		// Never append after a partial line.
+		w.closeSegment()
+		return w.drop(err)
+	}
+	return nil
+}
+
+func (w *Writer) drop(cause error) error {
+	w.dropped++
+	return fmt.Errorf("%w: %w", ErrDropped, cause)
+}
+
+// Dropped is the number of entries this writer could not store.
+func (w *Writer) Dropped() uint64 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.dropped
+}
+
+// evict removes the oldest segments until need more bytes fit. The open segment
+// is never removed.
+func (w *Writer) evict(need int64) bool {
+	for w.total+need+cursorReserve > w.limits.MaxBytes {
+		if len(w.segments) == 0 || (w.f != nil && len(w.segments) == 1) {
+			return false
+		}
+		oldest := w.segments[0]
+		if err := os.Remove(segmentPath(w.dir, oldest.n)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+		w.segments = w.segments[1:]
+		w.total -= oldest.size
+	}
+	return true
+}
+
+func (w *Writer) newSegment() error {
+	var err error
+	// A few tries step over names that something else has taken.
+	for range 8 {
+		w.lastN++
+		var f *os.File
+		if f, _, err = openFile(segmentPath(w.dir, w.lastN), openCreate); err == nil {
+			w.f = f
+			w.segments = append(w.segments, segment{n: w.lastN})
+			return nil
+		}
+		if !errors.Is(err, os.ErrExist) && !errors.Is(err, errUnsafeFile) {
+			break
+		}
+	}
+	return err
+}
+
+func (w *Writer) closeSegment() {
+	if w.f != nil {
+		_ = w.f.Close() // nothing is buffered in the process
+		w.f = nil
+	}
+}
+
+// Close closes the writer. It may be called more than once.
+func (w *Writer) Close() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.closed = true
+	if w.f == nil {
+		return nil
+	}
+	err := w.f.Close()
+	w.f = nil
+	return err
+}
