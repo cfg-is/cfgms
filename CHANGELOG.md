@@ -444,6 +444,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A steward's configuration fetch that gets no answer no longer waits without end (Issue #7384). It
+  fails when its stream does not open within 10 seconds or an open stream delivers nothing for 15
+  seconds. A fetch at connect, after a re-admission or after a change of the trusted signing
+  certificates is then repeated, three attempts in all. A data connection that was not
+  established is dialed again for that.
+
 - Stewards reconnect at once after a controller stop (Issue #7364). A controller that stops now closes
   the connection of every connected steward. Before, a steward noticed the stop only when its idle
   timeout ended, 30 to 40 seconds later in measured runs, and a `sync_config` or `sync_dna` that
@@ -603,6 +609,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `variables`, schedule and webhook back whole (time zone, authentication, allowed IPs,
   methods, payload validation, rate limit and `enabled` as stored) with only the edited cron
   expression or path; before, it sent only the expression or path and lost the rest.
+
+- `GET /api/v1/stewards/{id}/dna` gives the same DNA on every controller node of a cluster: the DNA
+  that was stored last for the steward (Issue #7367). Before, a node without the steward answered
+  `500`, and a node that had loaded the steward earlier answered with the DNA of that time. In a
+  cluster (PostgreSQL) a DNA record stored after a controller restart, or after the steward connected
+  to another node, now follows the newest stored one; before, it could replace an older record and
+  the older DNA was still read as the latest. A status change of a steward (a claimed registration, a
+  tamper alarm or restore, a repair) no longer stores the older DNA of the node that handles it as
+  the newest. The `steward.launcher.*` attributes in the answer come from the durable steward record
+  first, so they are the same on every node too. A steward that is known and has sent no DNA is `404 DNA_NOT_FOUND` on every node (before,
+  a node that held the steward could answer `200` with empty DNA), and stored DNA that cannot be read
+  is `500`, never an older answer.
 
 ### Removed
 

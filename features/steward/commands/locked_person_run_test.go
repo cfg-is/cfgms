@@ -38,11 +38,11 @@ import (
 // here because the locked steward harness (newLockedHarness) is test code of this
 // package; the controller packages it uses are importable from here.
 
-// lockedPersonRunPredicate reports every steward as locked.
-type lockedPersonRunPredicate struct{}
+// personRunPredicate reports every steward as locked, or none.
+type personRunPredicate struct{ locked bool }
 
-func (lockedPersonRunPredicate) IsLockedDown(context.Context, string) (bool, error) {
-	return true, nil
+func (p personRunPredicate) IsLockedDown(context.Context, string) (bool, error) {
+	return p.locked, nil
 }
 
 // nopConnSender is the transport of the registry connection the capability
@@ -59,9 +59,29 @@ type personRunController struct {
 	library *script.TenantScriptRepository
 	d       *dispatcher.Dispatcher
 	sent    chan *cpTypes.SignedCommand
+	// publisher is the publisher signature of the scripts it publishes.
+	publisher *script.ScriptSignature
 }
 
+// personRunSteward is the steward the controller half sends to: whether it is
+// locked, the features its connection declares, and the publisher signature its
+// library entry carries.
+type personRunSteward struct {
+	locked    bool
+	features  []string
+	publisher *script.ScriptSignature
+}
+
+// newPersonRunController is the controller half for a locked steward that declared
+// the locked library run feature.
 func newPersonRunController(t *testing.T, fx *lockedFx) *personRunController {
+	t.Helper()
+	return newPersonRunControllerFor(t, fx, personRunSteward{locked: true, features: []string{cpTypes.FeatureLockedLibraryRun},
+		// The publisher's signature; a locked steward ignores it.
+		publisher: &script.ScriptSignature{Algorithm: "rsa-sha256", Signature: "c2ln", PublicKey: "pem"}})
+}
+
+func newPersonRunControllerFor(t *testing.T, fx *lockedFx, steward personRunSteward) *personRunController {
 	t.Helper()
 	ctx := context.Background()
 	db, err := sqlitefile.Open(filepath.Join(t.TempDir(), "runs.db"))
@@ -91,18 +111,17 @@ func newPersonRunController(t *testing.T, fx *lockedFx) *personRunController {
 		return nil
 	}))
 
-	// The steward is connected and declared the locked library run feature.
+	// The steward is connected and declared steward.features.
 	conns := registry.NewRegistry()
 	conn := &registry.StewardConnection{StewardID: lockedStewardID, Sender: nopConnSender{}, ConnectionID: "conn-locked", ConnectedAt: time.Now()}
 	require.NoError(t, conns.Register(conn))
-	conn.SettleDeclaredCapabilities(cpTypes.FloorProfile().CommandTypes, cpTypes.SupportedSigningPayloadVersions(),
-		[]string{cpTypes.FeatureLockedLibraryRun})
+	conn.SettleDeclaredCapabilities(cpTypes.FloorProfile().CommandTypes, cpTypes.SupportedSigningPayloadVersions(), steward.features)
 
 	d, err := dispatcher.New(&dispatcher.Config{
 		Queue: q, ControlPlane: server, Signer: fx.signer, RequireSignedAdhoc: true,
 		SigningVersions: controllercommands.NewCapabilityResolver(conns, nil, logging.NewNoopLogger(),
 			controllercommands.WithCapabilityResolveWait(50*time.Millisecond)),
-		Lockdown: lockedPersonRunPredicate{}, PollInterval: 24 * time.Hour, Logger: logging.NewNoopLogger(),
+		Lockdown: personRunPredicate{locked: steward.locked}, PollInterval: 24 * time.Hour, Logger: logging.NewNoopLogger(),
 	})
 	require.NoError(t, err)
 	manager := run.NewManager(store, q)
@@ -110,23 +129,22 @@ func newPersonRunController(t *testing.T, fx *lockedFx) *personRunController {
 	d.SetRunCompletionSink(manager)
 	require.NoError(t, d.Start(ctx))
 	t.Cleanup(d.Stop)
-	return &personRunController{manager: manager, queue: q, library: library, d: d, sent: sent}
+	return &personRunController{manager: manager, queue: q, library: library, d: d, sent: sent, publisher: steward.publisher}
 }
 
-// publish stores r's script as version 1.0.0 of the tenant library and returns the
-// pin a run now of it carries.
-func (c *personRunController) publish(t *testing.T, r libRun) run.ScriptRunPin {
+// publish stores r's script as version 1.0.0 of the tenant library, declaring
+// params, and returns the pin a run now of it carries.
+func (c *personRunController) publish(t *testing.T, r libRun, params []script.ScriptParameter) run.ScriptRunPin {
 	t.Helper()
 	lib, err := c.library.ForTenant("tenant-a")
 	require.NoError(t, err)
 	require.NoError(t, lib.Create(&script.VersionedScript{
 		Metadata: &script.ScriptMetadata{
 			ID: r.scriptID, Name: r.scriptID, Version: &script.Version{Major: 1},
-			Shell: script.ShellType(r.shell), Platform: []string{"linux", "windows", "darwin"},
+			Shell: script.ShellType(r.shell), Platform: []string{"linux", "windows", "darwin"}, Parameters: params,
 		},
-		Content: r.body,
-		// The publisher's signature; a locked steward ignores it.
-		Signature: &script.ScriptSignature{Algorithm: "rsa-sha256", Signature: "c2ln", PublicKey: "pem"},
+		Content:   r.body,
+		Signature: c.publisher,
 	}))
 	vs, err := lib.Get(r.scriptID, "1.0.0")
 	require.NoError(t, err)
@@ -140,19 +158,52 @@ func (c *personRunController) publish(t *testing.T, r libRun) run.ScriptRunPin {
 // values are params) and returns the command the dispatcher sends the steward.
 func (c *personRunController) runNow(t *testing.T, r libRun, sig *script.PersonRunSignature, params map[string]string) *cpTypes.SignedCommand {
 	t.Helper()
+	c.start(t, r, sig, personRunDevice{params: params})
+	return c.awaitSent(t)
+}
+
+// personRunDevice is how the run's device and the script's declared parameters
+// look: the literal values the run is given, the declared parameters and the
+// device's DNA.
+type personRunDevice struct {
+	params   map[string]string
+	declared []script.ScriptParameter
+	dna      map[string]string
+}
+
+// start starts what a person's run now of r with sig starts for dev, the
+// controller resolving each parameter (ResolveParams) as the run step does, lets
+// the dispatcher dispatch it, and returns the run ID.
+func (c *personRunController) start(t *testing.T, r libRun, sig *script.PersonRunSignature, dev personRunDevice) string {
+	t.Helper()
+	pin := c.publish(t, r, dev.declared)
 	spec := run.ScriptStep{
-		Step: script.NewStepCapability(), Devices: []fleet.StewardResult{{ID: lockedStewardID, TenantID: "tenant-a"}},
+		Step:     script.NewStepCapability(),
+		Devices:  []fleet.StewardResult{{ID: lockedStewardID, TenantID: "tenant-a", DNAAttributes: dev.dna}},
 		TenantID: "tenant-a", CreatedBy: "alice", ScriptRef: r.scriptID, Shell: script.ShellType(r.shell),
-		Pin:               c.publish(t, r),
+		Pin:               pin,
 		Workflow:          &run.WorkflowOrigin{ExecutionID: "wf-exec-1", Name: "script-run-" + r.scriptID},
-		OperatorPrincipal: "alice", PersonRun: sig, Params: params,
+		OperatorPrincipal: "alice", PersonRun: sig, Params: dev.params,
+	}
+	if dev.declared != nil {
+		lib, err := c.library.ForTenant("tenant-a")
+		require.NoError(t, err)
+		vs, err := lib.Get(r.scriptID, "1.0.0")
+		require.NoError(t, err)
+		spec.ScriptMeta = vs.Metadata
 	}
 	if sig.WebAuthnManifest != "" {
 		spec.PersonRunManifests = map[string]string{lockedStewardID: sig.WebAuthnManifest}
 	}
-	_, err := run.StartScriptStep(context.Background(), c.manager, c.queue, spec)
+	runID, err := run.StartScriptStep(context.Background(), c.manager, c.queue, spec)
 	require.NoError(t, err)
 	c.d.OnHeartbeat(lockedStewardID)
+	return runID
+}
+
+// awaitSent returns the command the dispatcher sends the steward.
+func (c *personRunController) awaitSent(t *testing.T) *cpTypes.SignedCommand {
+	t.Helper()
 	select {
 	case sc := <-c.sent:
 		require.Equal(t, cpTypes.CommandExecuteScript, sc.Command.Type)

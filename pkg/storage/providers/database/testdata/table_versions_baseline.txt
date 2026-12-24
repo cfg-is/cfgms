@@ -37,7 +37,7 @@ cfgms_signing_cursor 1
 cfgms_signing_trust_acks 1
 cfgms_tenant_pending_deletions 1
 cfgms_tenants 1
-cfgms_trigger_schedule_claims 4
+cfgms_trigger_schedule_claims 5
 cfgms_triggers 1
 cfgms_upgrade_records 1
 cfgms_workflow_approvals 1
