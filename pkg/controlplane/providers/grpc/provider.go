@@ -983,21 +983,19 @@ func (p *Provider) clientReceiveLoop() {
 			p.firstRecvOnce.Do(func() { close(p.firstRecvCh) })
 		}
 		if err != nil {
-			// Record a refusal for awaitAdmission. Reconnection below is unchanged:
-			// a steward refused mid-session keeps retrying, as before (Issue #4532).
+			// The stream is withdrawn before the refusal is recorded: Start returns on the
+			// record, and a refused client must not look connected then.
+			reconnect := p.closeEndedConn(conn)
+			// Reconnection below is unchanged by a refusal: a steward refused mid-session
+			// keeps retrying (Issue #4532).
 			p.noteStreamRefusal(err, gen)
-			select {
-			case <-p.ctx.Done():
-				// The context of Start may have ended without a Stop.
-				p.closeClientConn()
-				p.setState(StateDisconnected)
-				return
-			default:
-			}
-			if !p.closeEndedConn(conn) {
+			if !reconnect {
 				return
 			}
-			p.logger.Error("ControlChannel receive error", "error", logging.SanitizeLogValue(err.Error()))
+			if p.ctx.Err() == nil {
+				p.logger.Error("ControlChannel receive error", "error", logging.SanitizeLogValue(err.Error()))
+			}
+			// Ends at once when the provider stops.
 			p.reconnectLost()
 			return
 		}

@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cfgis/cfgms/pkg/controlplane/interfaces"
 	"github.com/cfgis/cfgms/pkg/controlplane/types"
 	quictransport "github.com/cfgis/cfgms/pkg/transport/quic"
 	"github.com/cfgis/cfgms/pkg/transport/registry"
@@ -1246,6 +1247,59 @@ func TestReconnectOverDeadPath_ReturnsBeforeTheNewVerdict(t *testing.T) {
 	case <-refused:
 	case <-time.After(30 * time.Second):
 		t.Fatal("the refusal of the new credentials is reported")
+	}
+}
+
+// TestRefusedStream_IsWithdrawnBeforeTheRefusalIsKnown checks that no stream is published
+// once the refusal that Start waits for is recorded.
+func TestRefusedStream_IsWithdrawnBeforeTheRefusalIsKnown(t *testing.T) {
+	const (
+		stewardID = "steward-refused-at-start"
+		lookers   = 4
+	)
+	tc := newTestCA(t)
+	server, _ := startReconnectServer(t, tc, registry.NewRegistry(), WithApprovalChecker(rejectAll{}))
+	tlsConfig := tc.clientTLSConfig(t, stewardID)
+	for round := 0; round < 10; round++ {
+		client := newTestClient(t, server.ListenAddr(), tlsConfig, stewardID)
+		// The dial that follows the refusal must not publish a stream during the look.
+		client.backoffOverride = &backoff{initial: time.Minute, max: time.Minute, multiplier: 1}
+		client.admissionWindow = 30 * time.Second
+		// The lookers compete for sendMu, so one of them gets it between any two uses of it
+		// by the receive loop.
+		var published atomic.Bool
+		var wg sync.WaitGroup
+		done := make(chan struct{})
+		for i := 0; i < lookers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					client.sendMu.Lock()
+					select {
+					case <-client.rejectedCh:
+						if client.controlStream != nil {
+							published.Store(true)
+						}
+					default:
+					}
+					client.sendMu.Unlock()
+					select {
+					case <-done:
+						return
+					default:
+					}
+				}
+			}()
+		}
+		err := client.Start(context.Background())
+		connected := client.IsConnected()
+		close(done)
+		wg.Wait()
+		require.NoError(t, client.Stop(context.Background()))
+		require.ErrorIs(t, err, interfaces.ErrIdentityRejected)
+		assert.False(t, connected, "round %d: a refused client is not connected when Start returns", round)
+		assert.False(t, published.Load(), "round %d: the refused stream is still published", round)
 	}
 }
 
