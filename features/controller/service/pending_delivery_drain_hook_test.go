@@ -144,9 +144,7 @@ func TestPendingDeliveryDrainHook_OnConnect_RedeliversPendingRecord(t *testing.T
 		t.Fatal("steward never received the redelivered pending command")
 	}
 
-	rec, err := commandStore.GetCommandRecord(ctx, "cmd-pending-1")
-	require.NoError(t, err)
-	assert.Equal(t, business.DeliveryStatusDelivered, rec.DeliveryStatus)
+	requireDelivery(t, commandStore, "cmd-pending-1", business.DeliveryStatusPending, business.DeliveryDetailSentAwaitingSteward)
 }
 
 func TestPendingDeliveryDrainHook_OnConnect_NoopWithoutPublisher(t *testing.T) {
@@ -242,7 +240,7 @@ func TestPendingDeliveryDrainHook_OnConnect_RedeliversUnderRecordID(t *testing.T
 
 	select {
 	case cmd := <-received:
-		assert.Equal(t, "cmd-pending-1", cmd.Command.ID)
+		assert.Equal(t, "cmd-pending-1", service.DeliveryRowID(cmd.Command.ID))
 	case <-time.After(2 * time.Second):
 		t.Fatal("steward never received the redelivered pending command")
 	}
@@ -250,7 +248,9 @@ func TestPendingDeliveryDrainHook_OnConnect_RedeliversUnderRecordID(t *testing.T
 
 // TestPendingDeliveryDrainHook_RedeliveryRejectedAsDuplicate uses a real steward
 // command handler as the subscriber: a drained re-send of an ID the steward has
-// already accepted is dropped with ErrCommandReplay and does not run again.
+// already accepted is dropped with ErrCommandReplay and does not run again. It
+// uses a type other than sync_config, whose rows are repeated under a new ID on
+// purpose (TestPendingDeliveryDrainHook_ConfigSyncRepeatRunsOnTheSteward).
 func TestPendingDeliveryDrainHook_RedeliveryRejectedAsDuplicate(t *testing.T) {
 	ctx := context.Background()
 	commandStore, stewardStore := newDrainHookTestStores(t)
@@ -264,7 +264,7 @@ func TestPendingDeliveryDrainHook_RedeliveryRejectedAsDuplicate(t *testing.T) {
 
 	var mu sync.Mutex
 	runs := 0
-	handler.RegisterHandler(controlplaneTypes.CommandSyncConfig, func(context.Context, *controlplaneTypes.Command) error {
+	handler.RegisterHandler(controlplaneTypes.CommandSyncDNA, func(context.Context, *controlplaneTypes.Command) error {
 		mu.Lock()
 		defer mu.Unlock()
 		runs++
@@ -292,13 +292,13 @@ func TestPendingDeliveryDrainHook_RedeliveryRejectedAsDuplicate(t *testing.T) {
 	}))
 	require.NoError(t, commandStore.CreateCommandRecord(ctx, &business.CommandRecord{
 		ID:             "cmd-dup-1",
-		Type:           string(controlplaneTypes.CommandSyncConfig),
+		Type:           string(controlplaneTypes.CommandSyncDNA),
 		StewardID:      "steward-1",
 		TenantID:       "tenant-a",
 		DeliveryStatus: business.DeliveryStatusPending,
 	}))
 
-	require.NoError(t, publisher.PublishCommandWithID(ctx, "cmd-dup-1", "steward-1", controlplaneTypes.CommandSyncConfig, nil))
+	require.NoError(t, publisher.PublishCommandWithID(ctx, "cmd-dup-1", "steward-1", controlplaneTypes.CommandSyncDNA, nil))
 	require.NoError(t, waitErr())
 	handler.Wait()
 
@@ -533,9 +533,7 @@ func TestLateDeclarationReplacesFloor(t *testing.T) {
 	require.Eventually(t, func() bool { return refused.Load() >= 4 }, 5*time.Second, 10*time.Millisecond,
 		"three probes and the drain row were signed for the floor")
 	assert.Zero(t, accepted.Load())
-	row, err := commandStore.GetCommandRecord(context.Background(), "cmd-floor-row")
-	require.NoError(t, err)
-	assert.Equal(t, business.DeliveryStatusDelivered, row.DeliveryStatus, "marked delivered on publish")
+	requireDelivery(t, commandStore, "cmd-floor-row", business.DeliveryStatusPending, business.DeliveryDetailSentAwaitingSteward)
 
 	connectRuns := func() map[service.ConnectHookSlot]int {
 		out := map[service.ConnectHookSlot]int{}
@@ -577,9 +575,7 @@ func TestLateDeclarationReplacesFloor(t *testing.T) {
 		r, err := commandStore.GetCommandRecord(context.Background(), "cmd-floor-row")
 		return err == nil && r.DeliveryStatus == business.DeliveryStatusRejected
 	}, 5*time.Second, 10*time.Millisecond)
-	row, err = commandStore.GetCommandRecord(context.Background(), "cmd-floor-row")
-	require.NoError(t, err)
-	assert.Equal(t, business.DeliveryDetailSigningFormRefusedReissue, row.DeliveryDetail)
+	requireDelivery(t, commandStore, "cmd-floor-row", business.DeliveryStatusRejected, business.DeliveryDetailSigningFormRefusedReissue)
 
 	// A second declaration on the connection, and a second call of the callback
 	// for it, do not run the set again.
@@ -798,7 +794,8 @@ type lateEnv struct {
 	resolver  *commands.CapabilityResolver
 	sentCount atomic.Int32
 	failSend  atomic.Bool
-	gated     atomic.Bool // the one send the gate holds has been taken
+	gated     atomic.Bool  // the one send the gate holds has been taken
+	rowSentAs atomic.Value // the command ID the drain row last went out under
 }
 
 // deliveryWrites is the real command store, recording the delivery statuses
@@ -838,8 +835,11 @@ type gatedCP struct {
 	env *lateEnv
 }
 
-func (g *gatedCP) SendCommand(context.Context, *controlplaneTypes.SignedCommand) error {
+func (g *gatedCP) SendCommand(_ context.Context, sc *controlplaneTypes.SignedCommand) error {
 	g.env.sentCount.Add(1)
+	if service.DeliveryRowID(sc.Command.ID) == lateRowID {
+		g.env.rowSentAs.Store(sc.Command.ID)
+	}
 	if g.env.failSend.Load() {
 		return errors.New("send failed")
 	}
@@ -916,10 +916,15 @@ func (e *lateEnv) declareCurrent() {
 	require.True(e.t, late)
 }
 
-// steward refuses the stamped v1 command: the response a current steward sends.
+// steward refuses the stamped v1 command: the response a current steward sends, for the
+// command ID it received.
 func (e *lateEnv) refusal() *controlplaneTypes.Response {
+	commandID, ok := e.rowSentAs.Load().(string)
+	if !ok {
+		commandID = lateRowID
+	}
 	return &controlplaneTypes.Response{
-		CommandID: lateRowID, StewardID: e.id, Success: false,
+		CommandID: commandID, StewardID: e.id, Success: false,
 		Message: service.RejectionUnauthenticated,
 		Details: map[string]interface{}{"reason": service.RejectionUnauthenticated},
 	}
@@ -934,7 +939,7 @@ func (e *lateEnv) requireRow(status business.DeliveryStatus, detail string) {
 }
 
 // TestLateDeclarationFloorSentRowOrderings: whichever of the steward's refusal,
-// the late-declaration callback and the drain hook's own delivered write comes
+// the late-declaration callback and the drain hook's own write after the send comes
 // first, the row ends rejected with the re-issue detail.
 func TestLateDeclarationFloorSentRowOrderings(t *testing.T) {
 	t.Parallel()
@@ -945,7 +950,7 @@ func TestLateDeclarationFloorSentRowOrderings(t *testing.T) {
 		t.Parallel()
 		env := newLateEnv(t, false)
 		require.NoError(t, env.drain.OnConnect(ctx, env.id))
-		env.requireRow(business.DeliveryStatusDelivered, "")
+		env.requireRow(business.DeliveryStatusPending, business.DeliveryDetailSentAwaitingSteward)
 
 		env.declareCurrent()
 		require.NoError(t, env.recorder.HandleResponse(ctx, env.refusal()))
@@ -969,7 +974,7 @@ func TestLateDeclarationFloorSentRowOrderings(t *testing.T) {
 		assert.Equal(t, int64(1), env.recorder.RejectionCounts()[service.RejectionUnauthenticated])
 	})
 
-	t.Run("c: the callback before the drain hook's delivered write", func(t *testing.T) {
+	t.Run("c: the callback before the drain hook's own write", func(t *testing.T) {
 		t.Parallel()
 		env := newLateEnv(t, true)
 		drained := make(chan error, 1)
@@ -980,7 +985,7 @@ func TestLateDeclarationFloorSentRowOrderings(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatal("the drain hook never published the row")
 		}
-		// The row is in flight: published, delivered not yet written.
+		// The row is in flight: published, the send not yet recorded.
 		env.requireRow(business.DeliveryStatusPending, "")
 		env.declareCurrent()
 		env.replay.OnLateCapabilities(ctx, env.id)
@@ -994,8 +999,8 @@ func TestLateDeclarationFloorSentRowOrderings(t *testing.T) {
 			t.Fatal("the drain hook did not finish")
 		}
 		env.requireRow(business.DeliveryStatusRejected, want)
-		assert.Zero(t, env.commands.wrote(business.DeliveryStatusDelivered),
-			"the drain hook did not write delivered over a row the callback marked")
+		assert.Zero(t, env.commands.wrote(business.DeliveryStatusPending),
+			"the drain hook did not write over a row the callback marked")
 	})
 }
 
@@ -1005,14 +1010,14 @@ func TestFloorSentRowOfARealFloorStewardIsNotRewritten(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 
-	t.Run("no response and no declaration: the row stays delivered", func(t *testing.T) {
+	t.Run("no response and no declaration: the row waits for the steward", func(t *testing.T) {
 		t.Parallel()
 		env := newLateEnv(t, false)
 		require.NoError(t, env.drain.OnConnect(ctx, env.id))
 
 		// Nothing declares, so the callback never runs; running the replay without
 		// a late declaration must not mark anything either.
-		env.requireRow(business.DeliveryStatusDelivered, "")
+		env.requireRow(business.DeliveryStatusPending, business.DeliveryDetailSentAwaitingSteward)
 		assert.Zero(t, env.commands.wrote(business.DeliveryStatusRejected))
 	})
 
@@ -1073,7 +1078,7 @@ func TestLateDeclarationReplayRunsOncePerConnectionAndOnlyTheReplaySet(t *testin
 	}
 	// The drain, in the set, replayed the pending row once under the real
 	// resolution, now v2.
-	env.requireRow(business.DeliveryStatusDelivered, "")
+	env.requireRow(business.DeliveryStatusPending, business.DeliveryDetailSentAwaitingSteward)
 	assert.Equal(t, int32(4), env.sentCount.Load(), "three signing probes and the drain row")
 }
 

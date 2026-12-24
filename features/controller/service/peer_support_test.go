@@ -154,7 +154,7 @@ func TestPendingDeliveryDrainHook_UnsupportedTypeEndsTerminal(t *testing.T) {
 
 	select {
 	case sc := <-received:
-		assert.Equal(t, "cmd-shared", sc.Command.ID)
+		assert.Equal(t, "cmd-shared", service.DeliveryRowID(sc.Command.ID))
 		assert.Equal(t, controlplaneTypes.CommandSyncConfig, sc.Command.Type)
 	case <-time.After(2 * time.Second):
 		t.Fatal("the shared-type row was never delivered")
@@ -167,9 +167,10 @@ func TestPendingDeliveryDrainHook_UnsupportedTypeEndsTerminal(t *testing.T) {
 		assert.Equal(t, business.DeliveryStatusRejected, rec.DeliveryStatus, id)
 		assert.Equal(t, business.DeliveryDetailCommandTypeUnsupportedByPeer, rec.DeliveryDetail, id)
 	}
-	shared, err := commandStore.GetCommandRecord(ctx, "cmd-shared")
-	require.NoError(t, err)
-	assert.Equal(t, business.DeliveryStatusDelivered, shared.DeliveryStatus)
+	requireDelivery(t, commandStore, "cmd-shared", business.DeliveryStatusPending, business.DeliveryDetailSentAwaitingSteward)
+	service.ConfirmConfigSync(ctx, commandStore, logger, &controlplaneTypes.Event{
+		Type: controlplaneTypes.EventCommandCompleted, StewardID: "steward-floor", CommandID: "cmd-shared",
+	})
 
 	// Terminal: the next reconnect lists nothing for these rows and sends nothing.
 	pending, err := commandStore.ListPendingDeliveries(ctx, "steward-floor", []string{"tenant-a"})
