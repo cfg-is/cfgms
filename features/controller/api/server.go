@@ -639,8 +639,8 @@ func newServerAuthDefense(server *Server, logger logging.Logger) *authdefense.Au
 	)
 }
 
-// loadAPIKeysAndScan loads the persisted API keys and runs the startup scans
-// over them and over stored accounts. Every failure is logged and construction
+// loadAPIKeysAndScan loads the persisted API keys, runs the startup scans over them
+// and over stored accounts, and gives stored accounts their RBAC subjects. Every failure is logged and construction
 // continues.
 func (s *Server) loadAPIKeysAndScan() {
 	// M-AUTH-1: Load existing API keys from secret store
@@ -660,6 +660,10 @@ func (s *Server) loadAPIKeysAndScan() {
 	if err := s.scanAccountsForStalePermissions(context.Background()); err != nil {
 		s.logger.Warn("Startup scan for accounts with stale permissions failed; continuing", "error", err)
 	}
+
+	// Accounts stored before they had an RBAC subject get one, so that roles can be
+	// assigned to them.
+	s.ensureStoredAccountSubjects(context.Background())
 }
 
 // seedTestAPIKeys seeds test API keys only when explicitly requested via environment variable.

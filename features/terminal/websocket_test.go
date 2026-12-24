@@ -361,9 +361,7 @@ func TestWebSocketBidirectionalCommunication(t *testing.T) {
 	conn, _, err := websocket.DefaultDialer.Dial(wsURL+"?steward_id=test-steward&user_id=test-user&shell="+getTestShell(), headers)
 	require.NoError(t, err)
 	defer func() {
-		if err := conn.Close(); err != nil {
-			t.Logf("Failed to close connection: %v", err)
-		}
+		_ = conn.Close() // Only matters on an early exit; the test closes it below
 	}()
 
 	// Wait for the server to establish the session so we can drive both directions.
@@ -385,21 +383,43 @@ func TestWebSocketBidirectionalCommunication(t *testing.T) {
 	testOutput := []byte("CFGMS_BIDI_OUTPUT_SENTINEL_67890")
 	require.NoError(t, session.HandleOutput(context.Background(), testOutput))
 
-	deadline := time.Now().Add(2 * time.Second)
+	// One deadline covers the whole loop: a failed read is permanent on this
+	// connection, so retrying it can never succeed.
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
 	found := false
-	for time.Now().Before(deadline) && !found {
-		if setErr := conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond)); setErr != nil {
-			t.Logf("Failed to set read deadline: %v", setErr)
-		}
+	for !found {
 		var outputMsg TerminalMessage
 		if readErr := conn.ReadJSON(&outputMsg); readErr != nil {
-			continue
+			t.Logf("Reading from the WebSocket stopped: %v", readErr)
+			break
 		}
 		if outputMsg.Type == MessageTypeData && string(outputMsg.Data) == string(testOutput) {
 			found = true
 		}
 	}
 	assert.True(t, found, "steward output must be relayed back to the WebSocket client")
+
+	// The server handles the input frame on its own goroutine, which nothing else
+	// in this test waits for. Left in flight, it can recreate the recording file
+	// while t.TempDir() is being removed. The recording holds one frame per
+	// message, so the second frame means both the input and the output are in it.
+	// Frames are counted here because a recording comes back still compressed
+	// until the session has ended; the content is checked below.
+	assert.Eventually(t, func() bool {
+		recording, recErr := manager.GetSessionRecording(session.ID)
+		return recErr == nil && len(recording.Events) >= 2
+	}, 10*time.Second, 5*time.Millisecond, "server must record the input frame and the output frame")
+
+	// End the session before the manager is stopped and the directory is removed.
+	if err := conn.Close(); err != nil {
+		t.Logf("Failed to close connection: %v", err)
+	}
+	waitForSessionCleanup(t, manager, 0)
+
+	recording, err := manager.GetSessionRecording(session.ID)
+	require.NoError(t, err)
+	assert.Contains(t, string(recording.Data), string(inputMsg.Data), "input must be in the session recording")
+	assert.Contains(t, string(recording.Data), string(testOutput), "output must be in the session recording")
 }
 
 func TestWebSocketSessionCleanup(t *testing.T) {

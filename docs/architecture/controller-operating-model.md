@@ -1540,7 +1540,7 @@ Each steward re-verifies the proof it receives. Under `requireSignedAdhoc` the d
 
 **Where the X.509 signer roster comes from.** A steward accepts an X.509 operator signature only when the certificate's serial is in `authorized_x509_signers` of the signed manifest it fetches, and any node of a cluster can serve that manifest. A certificate directory belongs to one node, so every issued account-bound payload-signing certificate is also recorded in the controller's secret store, which all nodes share (`features/controller/api/signing_certificate_records.go`). There is one record per serial. It holds the public certificate, the serial and the owning account's ID, never a private key.
 
-- **Written at issue.** `POST /api/v1/signing-credential/request`, the collect of a credential request and `POST /api/v1/credential-renewal` write the record. When the record cannot be written, the new certificate is revoked and the request fails. When the revocation fails as well, the certificate is deleted from the node's certificate directory. Collect and renewal bind the certificate to its account first and record it last: a request whose bind fails writes no record, and when the record cannot be written the binding is removed again.
+- **Written at issue.** `POST /api/v1/signing-credential/request`, the collect of a credential request and `POST /api/v1/credential-renewal` write the record. When the record cannot be written, the new certificate is revoked and the request fails. When the revocation fails as well, the certificate is deleted from the node's certificate directory. Collect and renewal bind the certificate to its account first and record it last: a request whose bind fails writes no record, and when the record cannot be written the node also tries to remove the binding. That removal is best effort: when it fails, the failure is logged and the binding may stay on the account.
 - **Written at start.** Each node, when it starts, records every unexpired account-bound payload-signing certificate in its own certificate directory that has no record. A certificate issued before records existed is therefore known to every node once the node that holds it has started with this version. A failure is logged as a warning and does not stop the start.
 - **Read on every node.** The roster, `GET /api/v1/certificates`, `GET /api/v1/certificates/{serial}` and `POST /api/v1/certificates/{serial}/revoke` read the records together with the node's own certificate directory, and count each serial once. The roster still lists only unexpired certificates whose account is enabled and holds `operator-payload:sign`.
 
@@ -1561,7 +1561,7 @@ Ending a queue entry, storing the job's outcome and advancing the run are separa
 **When a device is free for its next command.** The dispatcher has one command in flight per device. The lock on the device is in the memory of the node that sent the command, and names the execution that holds it. The device is free again when the steward reports, and also when that execution ends before the steward has reported:
 
 - **On the node that holds the lock**, a cancel of the run (`run.Manager.CancelRun`) and the close of an expired job release the lock at once (`Dispatcher.ReleaseDeviceForCancelledExecution`; start-up gives the run manager the dispatcher as its `DeviceLockReleaser`).
-- **On any other node**, the cancel, the close or a result the steward reports there (it moved to that node while its command ran) ends the entry in the shared execution queue. On each poll (30 seconds by default), before it sends anything, the dispatcher of the node that holds the lock reads the queue entry of each execution that holds a lock, and releases the lock when the entry is no longer queued or dispatched (`releaseEndedLocks`). An entry that cannot be read keeps its lock. So does one whose end could not be written, when an expired job is closed while the queue store fails; that lock ends with its lifetime.
+- **On any other node**, the cancel, the close or a result the steward reports there (it moved to that node while its command ran) ends the entry in the shared execution queue. On each poll (30 seconds by default), before it sends anything, the dispatcher of the node that holds the lock reads the queue entry of each execution that holds a lock, and releases the lock when the entry is no longer queued or dispatched (`releaseEndedLocks`). An entry that cannot be read keeps its lock. So does one whose end could not be written because the queue store failed, for a reported result as for the close of an expired job; that lock ends with its lifetime, unless the queue entry expires first (next item). A cancel that cannot write the end returns an error and leaves the run open, so it can be repeated.
 - **When the queue entry expires.** Queue maintenance can move the entry of an execution that was sent to `expired`, once it is past its expiry and past the dispatch timeout (see above). The same check on the next poll of the node that holds the lock then releases it, on one node and in a cluster, also while the script may still run.
 
 So the device's next queued command is sent within one poll interval, whichever node served the cancel or closed the job. Every one of these paths also ends the execution's relay grant, and releases a lock only for the execution it names: a late cancel of an older execution leaves the lock of a newer one. When none applies, for example because the steward never reports and its run stays open, the lock ends with its lifetime. A command that was still being prepared when its execution lost the lock is not sent. Releasing the lock does not stop a script that already runs on the endpoint.
@@ -2226,7 +2226,23 @@ script text is never changed); no API key reaches the device. The steward sends 
   cannot be read, or an unwired check, is `503` and the grant is kept. The `relay_response`
   carrying either answer is not operator-origin, so the lockdown gate does not send it to
   a locked steward. The dispatcher gives a command to a locked steward no API scope
-  (`withholdAPIScope`), so it creates no grant for it.
+  (`withholdAPIScope`), so it creates no grant for it. When the script's version declares
+  API actions, the dispatcher records that command's ID on the run job before the send
+  (`run.Manager.RecordJobAPIAccess`; a failed record, or a job that is not pending, means
+  the command is not sent, and a command that is then not sent has its record undone).
+  The job keeps the IDs of its last two such send attempts, sent or not: an attempt that
+  was not sent gives its place back to the one before it, but a third attempt has already
+  dropped the oldest. A send with access records nothing.
+  Before the device's result is recorded, the dispatcher matches the command that
+  reported it against them (`run.Manager.SettleJobAPIAccess`): a `script_completed`
+  result from a recorded command says `ran without cfg API access (steward locked)`
+  (`run.JobNote`), and so does a `command_failed` result from a recorded command whose
+  steward reports that the script started (`script_started`), for example a script that
+  started and then failed on its timeout. A command the steward reports it could not run
+  (for example no logged-in user, invalid parameters, a relay or process that could not
+  start) never does, and a steward version that does not report `script_started` gives no
+  note for a script that started and then failed. The script's author must handle a
+  failed API call: on a locked steward every such call fails.
 - **How long a grant lives.** The dispatcher creates the grant when it sends the
   run's `execute_script`, with one lifetime: the script's declared timeout, else the
   steward's default script timeout, never above 60 minutes
@@ -2277,7 +2293,10 @@ script text is never changed); no API key reaches the device. The steward sends 
     origin beside it in the execution payload and the approval checkpoint, never in an
     execution read (it can name a trigger's owner and the tenant holding a trigger or
     grant). The execution payload is written without the origin's run signature, which
-    names the parameter values of the run (Issue #7273).
+    names the parameter values of the run (Issue #7273). The controller also removes that
+    signature from the execution records that are already stored, finished ones included.
+    It does this in the background: at start, then every hour, and 5 minutes after a pass
+    that failed (see [Run Signatures in Stored Executions](storage-architecture.md#run-signatures-in-stored-executions)).
   - *Revoked.* The trigger is disabled, deleted, revoked with its owner's set-up
     (`owner_access_revoked`, below) or set up again (claimed, by its owner or anyone
     else, or its set-up updated, or deleted and created again under the same id:
@@ -2836,9 +2855,11 @@ Two operational consequences follow, and both cut against the operator's expecta
 - **Granting a role does not grant API or web access.** The permission must be present on the account record (`account.Permissions`) for any surface to honour it.
 - **Revoking a role assignment does not revoke access.** This is the direction that matters for containment: a grant already written to `account.Permissions` keeps authorizing after the role assignment is removed. Removing a permission from the account record — or disabling the account, which is rejected at authentication on every surface — is what actually revokes it.
 
-Subject-role assignments are role modelling. `account.Permissions` is the enforced grant set on every surface; `requirePermission` in `features/controller/api/middleware.go` checks it directly.
+Subject-role assignments are role modelling. `account.Permissions` is the enforced grant set on every surface; `requirePermission` in `features/controller/api/middleware.go` checks it directly. The subject of an account is marked (`rbac.MarkAccountSubject`), and the RBAC manager's `CheckPermission`, `GetSubjectPermissions` and `GetEffectivePermissions` answer no permission for it, whatever its roles hold.
 
-When a role *is* assigned, the subject ID must be the account ID returned by `GET /api/v1/accounts/{username}` — never the certificate's CN field. `handleAssignSubjectRole` validates no foreign key against the account type, so a CN string is accepted as a subject ID and records a grant against an identity the auth chain never produces.
+**Every account has an RBAC subject** with the account ID (`features/controller/api/account_subject.go`). The subject is stored before a new account record and removed after a deleted one (an account that the host's setup tools write directly gets it at the next controller start or when a subject route addresses it). Its tenant is the account's tenant; a tenant move removes the old tenant's role assignments before the account record is written. At controller start, stored accounts without a subject get one, a subject in another tenant than its account is moved, and a subject a deleted account left behind is removed; this gives no role. On the subject routes the account record decides the tenant, both for the caller's scope check and for the subject, which is repaired before it is served; a tenant move that removes role assignments is audited as `account.roles_removed`. Each node loads RBAC records into memory once, at start, so the subject routes reload the subject, its assignments and the roles they name from the durable store on each request, and refuse when it cannot be read. Permission checks and the role names of the account list use the node's memory.
+
+When a role *is* assigned, the subject ID must be the account ID returned by `GET /api/v1/accounts/{username}` — never the certificate's CN field. A CN string is not an account ID and has no subject of its own, so the subject routes answer `404` for it.
 
 See `features/controller/api/middleware.go` (`extractAdminPrincipal`, `authenticationMiddleware`, `requirePermission`, `hasPermission`, `emitUnboundAdminCertDenied`) for the implementation; `features/controller/initialization/admin_bundle.go` (`BindAdminCertificate`) for the bootstrap side. `features/controller/api/account_rbac_integration_test.go` asserts both properties above end-to-end (Issue #3583): the identity pin, and that a role carrying `config:list` assigned to the account's own subject ID leaves a `config:list`-gated request denied.
 

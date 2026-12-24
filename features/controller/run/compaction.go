@@ -40,13 +40,13 @@ const (
 	truncateLockWait = 2 * time.Second
 
 	// The values of script_run_text_erase.compacted. Every replacement sets eraseDueAll
-	// (sqlitefile.EraseTriggersDDL), also that of a trigger configuration, which the
-	// trigger store of the same file makes at any time, and so does the first open of an
-	// older database (recordSchemaVersion in pkg/storage/providers/sqlite).
-	// The previous version of the controller reads the column as a boolean, so it never
-	// holds another value. Every replacement also adds the row of
-	// script_run_text_replaced, which is removed before the file is compacted and looked
-	// for after it.
+	// (the SQL triggers of sqlitefile), also that of a trigger configuration or of an
+	// execution payload with a run signature, which other stores of the same file make at
+	// any time, and so does the first open of an older database (recordSchemaVersion in
+	// pkg/storage/providers/sqlite). The previous version of the controller reads the
+	// column as a boolean, so it never holds another value. Every replacement also adds
+	// the row of script_run_text_replaced, which is removed before the file is compacted
+	// and looked for after it.
 	eraseDueAll    = 0
 	eraseCompacted = 1
 )

@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A Windows device reports its installed software as DNA, in a new fragment `host:software`
+  (name, version and publisher of the programs installed for the whole machine; store apps and
+  programs installed for one user are not included). The steward no longer reports the
+  attributes `installed_program_count` and `installed_programs_sample`.
+- An account can hold an RBAC role. Every account has an RBAC subject with the account ID,
+  so `GET`, `POST` and `DELETE /api/v1/rbac/subjects/{id}/roles` (and `cfg role assign`,
+  `revoke` and `assigned`) work for it, on every controller node and after a restart.
+  Accounts stored earlier get a subject at controller start, with no role. A reset that
+  moves an account to another tenant and a delete remove its role assignments. Assigning is
+  audited as `account.role_assigned`. A role grants an account no permission: those still come
+  from its own permission list.
 - A schedule does not fire again when another controller node takes over the scheduler, for
   example when the leading node restarts (Epic #6490). The node that fires claims the due time
   in the trigger store first (new table `cfgms_trigger_schedule_claims`, migration 022). The

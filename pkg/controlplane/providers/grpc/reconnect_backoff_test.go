@@ -13,6 +13,8 @@ import (
 	quicgo "github.com/quic-go/quic-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // Regression coverage for Issue #3481.
@@ -272,4 +274,104 @@ func TestReconnectBackoff_EscalatesThroughRealReconnectPath(t *testing.T) {
 	assert.GreaterOrEqual(t, last, maxWait-timerSlack,
 		"the tail reconnect interval must sit at the configured ceiling (%v), measured %v — "+
 			"not flat at ~1 attempt per initial interval forever", maxWait, last)
+}
+
+// TestReconnectBeforeTheWait_KeepsTheEscalation calls Reconnect on a client that stays
+// refused, before its second wait is drawn. The dial it asks for comes early; the wait after
+// that dial is the third of the escalation.
+func TestReconnectBeforeTheWait_KeepsTheEscalation(t *testing.T) {
+	const (
+		stewardID = "steward-still-refused"
+		thirdWait = 3 * time.Second
+	)
+	tc := newTestCA(t)
+	server, _ := startReconnectServer(t, tc, registry.NewRegistry(), WithApprovalChecker(rejectAll{}))
+	client := newTestClient(t, server.ListenAddr(), tc.clientTLSConfig(t, stewardID), stewardID)
+	client.backoffOverride = &backoff{initial: 30 * time.Millisecond, max: thirdWait, multiplier: 10}
+	waits := make(chan time.Time, 16)
+	var count int
+	client.onStateChange = func(state ConnectionState) {
+		if state != StateReconnecting {
+			return
+		}
+		count++
+		if count == 2 {
+			assert.NoError(t, client.Reconnect(context.Background()))
+		}
+		waits <- time.Now()
+	}
+	require.NoError(t, client.Start(context.Background()))
+	t.Cleanup(func() { _ = client.Stop(context.Background()) })
+
+	starts := make([]time.Time, 0, 4)
+	for len(starts) < 4 {
+		select {
+		case at := <-waits:
+			starts = append(starts, at)
+		case <-time.After(60 * time.Second):
+			t.Fatalf("the client stopped dialling after %d waits", len(starts))
+		}
+	}
+	// The gap holds the wait plus the dial and its refusal, so the wait is its lower bound.
+	assert.GreaterOrEqual(t, starts[3].Sub(starts[2]), thirdWait-5*time.Millisecond,
+		"the wait after the refused dial goes on where the escalation was")
+}
+
+// TestReconnectInTheWait_KeepsTheEscalation calls Reconnect on a client that stays refused
+// while its loop sleeps in the second wait. That wait is cut to the initial interval, and
+// the dial after it is refused into the third step.
+func TestReconnectInTheWait_KeepsTheEscalation(t *testing.T) {
+	const (
+		stewardID = "steward-refused-in-the-wait"
+		initial   = 500 * time.Millisecond
+	)
+	tc := newTestCA(t)
+	server, _ := startReconnectServer(t, tc, registry.NewRegistry(), WithApprovalChecker(rejectAll{}))
+	client := newTestClient(t, server.ListenAddr(), tc.clientTLSConfig(t, stewardID), stewardID)
+	client.backoffOverride = &backoff{initial: initial, max: 5 * time.Minute, multiplier: 1000}
+	require.NoError(t, client.Start(context.Background()))
+	t.Cleanup(func() { _ = client.Stop(context.Background()) })
+	step := func() int {
+		client.backoffMu.Lock()
+		defer client.backoffMu.Unlock()
+		if client.reconnectBackoff == nil {
+			return 0
+		}
+		return client.reconnectBackoff.attempt
+	}
+	require.Eventually(t, func() bool { return step() == 2 },
+		30*time.Second, 5*time.Millisecond, "the loop takes its second step")
+	// The step is taken a moment before the wait starts.
+	time.Sleep(200 * time.Millisecond)
+
+	asked := time.Now()
+	require.NoError(t, client.Reconnect(context.Background()))
+	require.Eventually(t, func() bool { return client.reconnectAttempts.Load() == 3 },
+		30*time.Second, 5*time.Millisecond, "the refused dial leads to a third wait")
+	assert.GreaterOrEqual(t, time.Since(asked), initial-5*time.Millisecond, "the dial waits the initial interval")
+	assert.Eventually(t, func() bool { return step() == 3 }, 10*time.Second, 5*time.Millisecond,
+		"the escalation goes on where it was")
+}
+
+// TestEndRejection_IgnoresAnOlderStream gives the client a message of a stream that the
+// latest Reconnect has replaced.
+func TestEndRejection_IgnoresAnOlderStream(t *testing.T) {
+	client := New(ModeClient)
+	client.ctx, client.cancel = context.WithCancel(context.Background())
+	client.cancel()
+	older := client.credGen.Load()
+	require.NoError(t, client.Reconnect(context.Background()))
+	client.nextReconnectBackoff()
+	client.noteStreamRefusal(status.Error(codes.PermissionDenied, "refused"), client.credGen.Load())
+	require.True(t, client.IdentityRejectionActive())
+
+	client.endRejection(older)
+	assert.True(t, client.IdentityRejectionActive(), "the new credentials are still refused")
+	_, attempt := client.nextReconnectBackoff()
+	assert.Equal(t, 2, attempt, "the escalation goes on")
+
+	client.endRejection(client.credGen.Load())
+	assert.False(t, client.IdentityRejectionActive())
+	_, attempt = client.nextReconnectBackoff()
+	assert.Equal(t, 1, attempt)
 }
