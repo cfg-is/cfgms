@@ -59,7 +59,9 @@ type executionPayload struct {
 	// record, and a reader that predates it ignores the field.
 	RunRecord *RunRecord `json:"run_record,omitempty"`
 	// RunOrigin is the origin the run record names (RunRecord.Origin), stored beside
-	// it because it is never part of an execution read. Additive like RunRecord.
+	// it because it is never part of an execution read. Additive like RunRecord. It
+	// has no run signature: that names the parameter values of the run, which are left
+	// out for the same reason as Variables.
 	RunOrigin *business.RunOrigin `json:"run_origin,omitempty"`
 }
 
@@ -115,6 +117,18 @@ func scrubTrace(trace []ExecutionStep) []ExecutionStep {
 	return trace
 }
 
+// withoutRunSignature returns o without the person's run signature, on the origins
+// behind it (By) too. o itself is the live run's and is not changed.
+func withoutRunSignature(o *business.RunOrigin) *business.RunOrigin {
+	if o == nil {
+		return nil
+	}
+	c := *o
+	c.RunSignature = nil
+	c.By = withoutRunSignature(o.By)
+	return &c
+}
+
 // buildExecutionRecord snapshots execution through its thread-safe getters.
 func buildExecutionRecord(execution *WorkflowExecution) (*business.WorkflowExecutionRecord, error) {
 	results := scrubStepResults(execution.GetStepResults())
@@ -126,7 +140,7 @@ func buildExecutionRecord(execution *WorkflowExecution) (*business.WorkflowExecu
 		Error:          execution.GetError(),
 		ErrorDetails:   scrubErrorDetails(execution.GetErrorDetails()),
 		RunRecord:      execution.Record,
-		RunOrigin:      storedOrigin(execution.Record),
+		RunOrigin:      withoutRunSignature(storedOrigin(execution.Record)),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("marshal execution payload: %w", err)

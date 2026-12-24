@@ -259,12 +259,12 @@ A criterion is "met" only when (a) the mechanical reference checks for that AC a
 
 ### Docs & Tests Currency Gate
 
-If the story body has a `## Docs In Scope` section listing files, **every file listed must appear in the PR diff**. If any listed doc file is missing from the diff, that is a finding:
+If the story body has a `## Docs In Scope` section listing files, **every file listed must appear in the PR diff**. If any listed doc file is missing from the diff, that is a finding that stops the merge:
 
 - **Severity**: High — docs currency is a product-shape commitment in the story's spec
 - **Description**: "Story lists `<file>` in Docs In Scope but no change present in PR diff"
 
-If the story changes product shape (adds/removes a backend, changes a public interface, changes CLI/API surface, changes the OSS/commercial boundary) but the PR has **no doc changes at all**, that is also a finding — even if the story body didn't list them. Check for obvious missed updates:
+If the story changes product shape (adds/removes a backend, changes a public interface, changes CLI/API surface, changes the OSS/commercial boundary) but the PR has **no doc changes at all**, that is also a finding that stops the merge — even if the story body didn't list them. Check for obvious missed updates:
 
 - Backend or provider added/removed → `LICENSING.md` or `docs/architecture/storage-architecture.md` expected
 - Public interface changed → the relevant `pkg/*/README.md` expected
@@ -289,11 +289,11 @@ Review the PR diff for:
    - `In a real implementation`
    - `In a full implementation`
 
-   Any newly-introduced match outside of a `// Deferred: tracked in #NNN — ...` annotation is a finding (catches agents shipping fresh stubs). Severity: **High** if the matched file is named by the story AC; **Medium** otherwise. A Deferred annotation must reference an open issue labeled `story` or `epic` — closed-issue references are themselves a Medium finding.
+   Any newly-introduced match outside of a `// Deferred: tracked in #NNN — ...` annotation is a finding that stops the merge (catches agents shipping fresh stubs). Severity: **High** if the matched file is named by the story AC; **Medium** otherwise. A Deferred annotation must reference an open issue labeled `story` or `epic` — closed-issue references are themselves a Medium finding.
 
    Pre-existing markers in unchanged lines are out of scope for this scan — they're handled by the sweep story (#1430) and by Phase 3's file-state check for AC-named files.
 
-6. **Complexity gate protection** — `gh pr diff <PR_NUM> --name-only` and list in the review comment every changed path under `scripts/complexity/`. A diff that edits `scripts/complexity/manifest.json` or anything under `scripts/complexity/analyzer/` (the counting rules) is a finding unless the story body names that edit (a finding forces manual `/pr-review`). A diff that touches the duplication threshold constant (`DefaultThreshold`) is likewise a finding unless the story names it. The review comment also lists every `//duplication:justified` line ADDED by the diff (visibility only, not a finding by itself).
+6. **Complexity gate protection** — `gh pr diff <PR_NUM> --name-only` and list in the review comment every changed path under `scripts/complexity/`. A diff that edits `scripts/complexity/manifest.json` or anything under `scripts/complexity/analyzer/` (the counting rules) is a finding that stops the merge unless the story body names that edit (it forces manual `/pr-review`). A diff that touches the duplication threshold constant (`DefaultThreshold`) likewise stops the merge unless the story names it. The review comment also lists every `//duplication:justified` line ADDED by the diff (visibility only, not a finding by itself).
 
 ### Capability-tag consistency (informational — NEVER a blocking finding)
 
@@ -306,9 +306,15 @@ Classify each finding by severity:
 
 ## Phase 5: Verdict
 
-### PASS — zero findings AND zero Code-Reference Verification FAILs
+### Does a finding stop the merge?
 
-PASS requires BOTH: the Findings table is empty AND every Code-Reference Verification row is `Pass`. A single FAIL row blocks PASS regardless of how many findings there are. If both gates are clear, enqueue the PR for merge and clean up:
+A finding stops the merge only when it can hurt. A pending or missing required check is a WAIT (Phase 2), not a finding; it stops the merge too. These are always a FAIL, and are never "Can hurt: no": a failing required check (Phase 2), any GHAS output (Phase 2.1), a Code-Reference Verification row that is FAIL, an edit of the complexity gate files or of `DefaultThreshold` that the story does not name, a Docs In Scope file missing from the diff (or no doc change for a change of product shape), a new banned phrase, and an ADR copy check that does not start with `ADR_VERIFY:PASS`. Every other rule in this file that says FAIL stays FAIL.
+
+For every other finding, write a line of its own that starts with `Can hurt: yes - <who or what is hurt>` or `Can hurt: no - <why nothing can be hurt>`. A finding can hurt when it can hurt a user, data or security, or when it makes a test give a false result. If it is not clear, it can hurt: write "yes". A false security statement, a wrong permission in an API document and a test that passes whatever the code does are always "yes". A "yes" is a FAIL. Write the words "Can hurt:" nowhere else, and not inside a table cell or bold text.
+
+### PASS — no FAIL rule applies and no finding can hurt
+
+PASS needs all of these: no failing or pending required check, no GHAS output, every Code-Reference Verification row is `Pass`, and every finding is "Can hurt: no" (or there is none). Findings that cannot hurt do not stop the merge. List them in the comment (see "Structured Review Comment"). If all is clear, enqueue the PR for merge and clean up:
 
 > **Run the enqueue command BEFORE you compose the review comment, and copy its literal
 > output into the verdict line.** Writing "Auto-merged" in the review comment is *reporting*,
@@ -339,7 +345,9 @@ Mark the story as done in the project queue:
 /opt/cfgms-trusted/.claude/tooling/scripts/project-queue.sh update-field <ITEM_ID> status Done
 ```
 
-### Any Findings — Round 1 (no prior `<!-- cfgms-acceptance-review -->` comment)
+### A FAIL — Round 1 (no prior `<!-- cfgms-acceptance-review -->` comment)
+
+A PASS with findings that cannot hurt is not a FAIL: it has no round, sets no `Fix` status and escalates nothing.
 
 Update project item status and post findings:
 
@@ -347,7 +355,7 @@ Update project item status and post findings:
 /opt/cfgms-trusted/.claude/tooling/scripts/project-queue.sh update-field <ITEM_ID> status Fix
 ```
 
-### Any Findings — Round 2 (exactly one prior `<!-- cfgms-acceptance-review -->` comment)
+### A FAIL — Round 2 (exactly one prior `<!-- cfgms-acceptance-review -->` comment)
 
 Escalate to founder (the dev agent is done regardless):
 
@@ -399,7 +407,19 @@ REVIEW_EOF
 rm /tmp/review-<PR_NUM>.md
 ```
 
-If there are zero findings, the Findings table should say "None" and the Acceptance Criteria should all be checked.
+The Findings table says "None" when there is no finding, and the Acceptance Criteria are all checked.
+
+Every PASS comment ends with this section, also when it has no finding. Put one blank line before the heading:
+
+```
+### Findings to repair
+- R1: <file>: <text>
+- R2: <file>: <text>
+```
+
+When there is no finding, the section is the single line `- none`. Each item is one line, `- R<n>: <file>: <text>`: one item for each finding in the table. `<file>` is a repo path, a check name, `<path>:<line>`, `<path>:<line>:<rule>`, or `-` when there is no file. The text is at most 500 characters. At most 50 items. Only `Reviewed head: <sha>` may follow the list. Never write this section in a FAIL comment.
+
+The owner repairs every item in its next slice, and the epic does not close before that. Never drop an item, and never move one to a follow-up issue because the PR merged.
 
 ## Slice PRs of an owner-run epic
 
@@ -407,7 +427,7 @@ A PR on `feature/epic-<N>-slice-<n>` is a slice of an owner-run epic, not a stor
 
 - The spec is the epic's project item and the slice's claim, not a story body. There is no story number.
 - The verdict comment carries a line `Reviewed head: <sha>` naming the commit you reviewed.
-- PASS: post the verdict comment first, then run `po-act.sh enqueue <PR> --head <reviewed sha>` with no story argument.
+- PASS: post the verdict comment first (it ends with `### Findings to repair`), then run `po-act.sh enqueue <PR> --head <reviewed sha>` with no story argument.
 - FAIL: post the verdict comment and nothing else. The epic run's supervisor wakes the owner, who repairs the slice.
 - Never write a board field or assignee, and never escalate a round 2 to `Blocked`: round counting and board status do not apply to a slice.
 
@@ -418,9 +438,9 @@ The assignment `pr:<PR_NUM> no-story` is a PR with no story, no issue and no pro
 - The PR title and body are the specification. There are no acceptance criteria and no item, so the item and status steps of this file do not apply: the `status "In Progress"` writes in Phase 0.5 and Phase 0 (post the comment that the phase asks for and stop), the item read and the round count in Phase 1, the story-body parts of Phase 2.5 and Phase 3, and the `Done` / `Fix` / `Blocked` writes and the assignee in Phase 5.
 - The verdict comment starts with the sentinel, the heading and a line `Reviewed head: <sha>` naming the commit you reviewed. It has no "Enqueued" line. Post it FIRST.
 - Class AUTO, PASS: after the comment, run `/opt/cfgms-trusted/.claude/tooling/scripts/po-act.sh enqueue <PR> --head <reviewed sha>` with no story argument; never the copy under /workspace. `ENQUEUED` or `ALREADY_QUEUED`: done. Anything else: post its line as a second, plain comment and stop; do not retry.
-- Class CLAUDE_DIR: before the verdict comment, write `/review-verdict/verdict.json` exactly as the prompt says (PASS or FAIL; no file on WAIT). Only that file counts. On PASS post the verdict comment only. Never enqueue: the pipeline enqueues the head after two review runs recorded a clean PASS of it.
+- Class CLAUDE_DIR: before the verdict comment, write `/review-verdict/verdict.json` exactly as the prompt says (PASS or FAIL; no file on WAIT). Only that file counts. Its `findings` is the number of findings that can hurt, so a PASS has `"findings": 0`. On PASS post the verdict comment only. Never enqueue: the pipeline enqueues the head after two review runs recorded a clean PASS of it.
 - Class APPROVAL, PASS: post the verdict comment only. Never enqueue, never apply a label, never approve: a person lets it merge.
-- ADR copy (branch `adr/issue-<N>`, from `adr-publish.sh`): the prompt has a line `ADR copy check:` and, under it, the `ADR_VERIFY:` result that the host got for the reviewed head. Put a line `ADR copy check:` in the verdict comment and, under it, that result exactly as the prompt gives it. A result that does not start with `ADR_VERIFY:PASS` is a finding. Do not run the check yourself. Do not ask for changes to the ADR text: the founder approved it, and a change goes through a new issue text. Put concerns about the text in the comment as notes for the founder; they are not findings.
+- ADR copy (branch `adr/issue-<N>`, from `adr-publish.sh`): the prompt has a line `ADR copy check:` and, under it, the `ADR_VERIFY:` result that the host got for the reviewed head. Put a line `ADR copy check:` in the verdict comment and, under it, that result exactly as the prompt gives it. A result that does not start with `ADR_VERIFY:PASS` is a finding that stops the merge. Do not run the check yourself. Do not ask for changes to the ADR text: the founder approved it, and a change goes through a new issue text. Put concerns about the text in the comment as notes for the founder; they are not findings.
 - FAIL (any class): the verdict comment and nothing else. No board field, no assignee, no second-review escalation, and no fix cycle.
 - WAIT (checks pending): as this file says for WAIT; the comment has no `Reviewed head:` line.
 
@@ -428,6 +448,7 @@ The assignment `pr:<PR_NUM> no-story` is a PR with no story, no issue and no pro
 
 - Never modify source code — you only read diffs and write PR comments
 - Never merge a PR with failing CI checks — CI is a hard gate
+- A finding that cannot hurt never blocks a PASS, but it is never dropped: it goes under `### Findings to repair`.
 - Never skip acceptance criteria verification — every checkbox must be checked against the diff AND the Code-Reference Verification table
 - **Any FAIL row in Code-Reference Verification forces `## Acceptance Review — FAIL`.** The reviewer CANNOT issue PASS while any reference is failing or unverified. "New functions added + tests pass" is NOT sufficient when the AC names a specific symbol that must change.
 - **Diff-blindness rule**: when an AC names existing code that must change, verify the post-change state by fetching the file from the PR's HEAD ref. Searching only `gh pr diff` will miss unchanged stubs (they're absent from the diff by definition).
