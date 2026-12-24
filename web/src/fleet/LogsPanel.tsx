@@ -50,7 +50,7 @@ export interface LogSourceState {
 export interface LogCompleteness {
   lastSeen: string
   windowStart: string
-  heldSince: string
+  removedThrough: string
   truncated: boolean
   sources: { steward?: LogSourceState; launcher?: LogSourceState }
 }
@@ -107,7 +107,7 @@ export function parseCompleteness(data: unknown): LogCompleteness | null {
   return {
     lastSeen: str(c.last_seen),
     windowStart: str(c.window_start),
-    heldSince: str(c.held_since),
+    removedThrough: str(c.removed_through),
     truncated: c.truncated === true,
     sources: {
       steward: parseSourceState(sources.steward),
@@ -276,10 +276,10 @@ function Completeness({
         {completeness.windowStart !== '' &&
           ` Entries shown start no earlier than ${completeness.windowStart}.`}
       </p>
-      {Date.parse(completeness.heldSince) > Date.parse(completeness.windowStart) && (
+      {Date.parse(completeness.removedThrough) >= Date.parse(completeness.windowStart) && (
         <p className="log-warn">
-          The controller&apos;s log store starts at {completeness.heldSince}: what arrived before is
-          no longer there.
+          Entries up to {completeness.removedThrough} may be missing: the controller keeps a limited
+          log of each steward and removed the oldest.
         </p>
       )}
       {completeness.truncated && (
@@ -345,6 +345,7 @@ function ComponentFilter({ onApply }: { onApply: (value: string) => void }) {
       <input
         type="text"
         maxLength={128}
+        placeholder="log entries only"
         value={text}
         onChange={(e) => setText(e.target.value)}
         onBlur={apply}

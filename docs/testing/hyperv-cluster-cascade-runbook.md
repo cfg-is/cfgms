@@ -188,11 +188,10 @@ Observe (`cfg config show <id>`) that all three members carry an **identical**
 proven 2026-07-15 (all 3 members converge clean; owner "already in desired state",
 both non-owners "managed on another node — compliant by delegation"; one VMId).
 
-> **Note — role/tag changes do not bump the steward config version.** A steward
-> won't re-pull a pure selector change until its version bumps. Force a re-pull
-> with `cfg config upload <device.cfg> --steward <id>` (which bumps the version),
-> then converge. Avoid triple rapid version bumps — overlapping converge passes
-> race and transiently mis-report.
+> **Note — role/tag changes do not bump the steward config version.** The version
+> counts changes of the device config only. A tag or role edit sends the affected
+> stewards a `sync_config`, and a steward that misses it fetches the new effective
+> config at its next scheduled convergence run.
 
 ### 4.3 Declarative FC placement (AC2)
 

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"io"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -20,10 +19,8 @@ import (
 	transportpb "github.com/cfgis/cfgms/api/proto/transport"
 	"github.com/cfgis/cfgms/features/controller/service"
 	"github.com/cfgis/cfgms/pkg/logging"
-	loggingInterfaces "github.com/cfgis/cfgms/pkg/logging/interfaces"
-
-	// Register the file provider so NewLoggingManager("file") works in tests.
-	_ "github.com/cfgis/cfgms/pkg/logging/providers/file"
+	"github.com/cfgis/cfgms/pkg/storage/interfaces/timeseries"
+	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
 // ---------------------------------------------------------------------------
@@ -36,6 +33,7 @@ type testLogStream struct {
 	resp    *transportpb.LogStreamResponse
 	ctx     context.Context
 	recvErr error
+	before  func(pos int) // runs before the entry at pos is received
 }
 
 func newTestLogStream(ctx context.Context, entries ...*transportpb.LogEntry) *testLogStream {
@@ -48,6 +46,9 @@ func (s *testLogStream) Recv() (*transportpb.LogEntry, error) {
 	}
 	if s.pos >= len(s.entries) {
 		return nil, io.EOF
+	}
+	if s.before != nil {
+		s.before(s.pos)
 	}
 	e := s.entries[s.pos]
 	s.pos++
@@ -70,45 +71,30 @@ func (s *testLogStream) RecvMsg(interface{}) error    { return nil }
 var _ grpc.ClientStreamingServer[transportpb.LogEntry, transportpb.LogStreamResponse] = (*testLogStream)(nil)
 
 // ---------------------------------------------------------------------------
-// Test helper: file-backed LoggingManager
+// Test helpers: the log store of a single-node controller
 // ---------------------------------------------------------------------------
 
-func newTestLoggingManager(t *testing.T) *logging.LoggingManager {
+func newTestLogStore(t *testing.T) timeseries.LogStore {
 	t.Helper()
-	cfg := &logging.LoggingConfig{
-		Provider: "file",
-		Config: map[string]interface{}{
-			"directory":        t.TempDir(),
-			"file_prefix":      "log-stream-test",
-			"max_file_size":    1024 * 1024,
-			"retention_days":   1,
-			"compress_rotated": false,
-		},
-		Level:       "DEBUG",
-		ServiceName: "cfgms",
-		Component:   "log-stream-handler-test",
-		BatchSize:   1,
-		AsyncWrites: false,
-	}
-	m, err := logging.NewLoggingManager(cfg)
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		if closeErr := m.Close(); closeErr != nil {
-			t.Logf("LoggingManager.Close() error: %v", closeErr)
-		}
-	})
-	return m
+	store := pkgtesting.SetupTestStorage(t).GetLogStore()
+	require.NotNil(t, store)
+	return store
 }
 
-// queryAllEntries flushes and returns every log entry written to the manager.
-func queryAllEntries(t *testing.T, m *logging.LoggingManager) []loggingInterfaces.LogEntry {
+// newTestLogStreamHandler returns a handler whose fleet registry knows stewards.
+func newTestLogStreamHandler(t *testing.T, store timeseries.LogStore, cfg LogStreamConfig, stewards ...string) *LogStreamHandler {
 	t.Helper()
-	ctx := context.Background()
-	require.NoError(t, m.Flush(ctx))
-	entries, err := m.QueryTimeRange(ctx, loggingInterfaces.TimeRangeQuery{
-		StartTime: time.Unix(0, 0),
-		EndTime:   time.Now().Add(time.Hour),
-	})
+	cs := service.NewControllerService(logging.NewNoopLogger())
+	for _, id := range stewards {
+		require.NoError(t, cs.RegisterSteward(id, "tenant-a", "", "active"))
+	}
+	return NewLogStreamHandler(store, cs, logging.NewNoopLogger(), cfg)
+}
+
+// heldEntries returns every record the store holds of a steward, newest first.
+func heldEntries(t *testing.T, store timeseries.LogStore, stewardID string) []timeseries.LogEntry {
+	t.Helper()
+	entries, err := store.Query(t.Context(), timeseries.LogQuery{StewardID: stewardID, Limit: timeseries.MaxLogQueryLimit})
 	require.NoError(t, err)
 	return entries
 }
@@ -165,15 +151,15 @@ func TestLogStreamHandler_EmptyCN_FailsClosed(t *testing.T) {
 
 // TestLogStreamHandler_RateLimit_DropWithCounter verifies that entries above
 // the per-steward rate limit are dropped (non-blocking) with the drop counter
-// incremented, while accepted entries are persisted via WriteEntry.
+// incremented, while accepted entries are stored.
 func TestLogStreamHandler_RateLimit_DropWithCounter(t *testing.T) {
 	ca := newTestCA(t)
-	mgr := newTestLoggingManager(t)
+	store := newTestLogStore(t)
 
 	const stewardID = "steward-rate"
 	// Set rate limit to 1 so the second entry is always dropped.
 	cfg := LogStreamConfig{RateLimitPerSteward: 1}
-	h := NewLogStreamHandler(mgr, nil, logging.NewNoopLogger(), cfg)
+	h := newTestLogStreamHandler(t, store, cfg, stewardID)
 
 	ctx := peerContextWithCA(t, ca, stewardID)
 
@@ -200,7 +186,7 @@ func TestLogStreamHandler_RateLimit_DropWithCounter(t *testing.T) {
 	assert.Equal(t, int64(3), received+drops, "received + drops must equal total sent")
 
 	// At least the first accepted entry must be retrievable from storage.
-	persisted := queryAllEntries(t, mgr)
+	persisted := heldEntries(t, store, stewardID)
 	assert.NotEmpty(t, persisted, "at least one entry must be persisted")
 }
 
@@ -209,7 +195,7 @@ func TestLogStreamHandler_RateLimit_DropWithCounter(t *testing.T) {
 // registry tenant, not the claimed one.
 func TestLogStreamHandler_TenantDerivedServerSide(t *testing.T) {
 	ca := newTestCA(t)
-	mgr := newTestLoggingManager(t)
+	store := newTestLogStore(t)
 
 	const stewardID = "steward-tenant"
 	const registryTenant = "tenant-registry"
@@ -218,7 +204,7 @@ func TestLogStreamHandler_TenantDerivedServerSide(t *testing.T) {
 	cs := service.NewControllerService(logging.NewNoopLogger())
 	require.NoError(t, cs.RegisterSteward(stewardID, registryTenant, "", "active"))
 
-	h := NewLogStreamHandler(mgr, cs, logging.NewNoopLogger(), DefaultLogStreamConfig())
+	h := NewLogStreamHandler(store, cs, logging.NewNoopLogger(), DefaultLogStreamConfig())
 	ctx := peerContextWithCA(t, ca, stewardID)
 
 	stream := newTestLogStream(ctx, &transportpb.LogEntry{
@@ -232,41 +218,32 @@ func TestLogStreamHandler_TenantDerivedServerSide(t *testing.T) {
 	err := h.HandleGRPC(stream)
 	require.NoError(t, err)
 
-	entries := queryAllEntries(t, mgr)
-	require.NotEmpty(t, entries)
+	entries := heldEntries(t, store, stewardID)
+	require.Len(t, entries, 1)
 	assert.Equal(t, registryTenant, entries[0].TenantID,
 		"persisted entry must use the server-derived tenant, not the wire value")
 }
 
-// TestLogStreamHandler_StampsCNVerifiedStewardID verifies that the persisted
-// entry's Fields["steward_id"] equals the CN-verified peer identity (not any
-// wire-supplied value), ensuring events are attributable per steward.
-func TestLogStreamHandler_StampsCNVerifiedStewardID(t *testing.T) {
-	ca := newTestCA(t)
-	mgr := newTestLoggingManager(t)
-
+// TestLogStreamHandler_StoresUnderCNVerifiedStewardID verifies that an entry is
+// stored under the CN-verified peer identity and that a steward_id field of the
+// wire is not kept.
+func TestLogStreamHandler_StoresUnderCNVerifiedStewardID(t *testing.T) {
 	const peerCN = "steward-verified"
-	h := NewLogStreamHandler(mgr, nil, logging.NewNoopLogger(), DefaultLogStreamConfig())
-	ctx := peerContextWithCA(t, ca, peerCN)
-
-	// Wire payload supplies a different steward_id in fields — must be overridden.
-	stream := newTestLogStream(ctx, &transportpb.LogEntry{
+	store := newTestLogStore(t)
+	h := newTestLogStreamHandler(t, store, DefaultLogStreamConfig(), peerCN, "some-other-steward")
+	stream := newTestLogStream(peerContextWithCA(t, newTestCA(t), peerCN), &transportpb.LogEntry{
 		StewardId: peerCN,
-		Level:     transportpb.Severity_SEVERITY_INFO,
 		Message:   "stamp-test",
 		Timestamp: timestamppb.Now(),
 		Fields:    map[string]string{"steward_id": "some-other-steward"},
 	})
 
-	err := h.HandleGRPC(stream)
-	require.NoError(t, err)
+	require.NoError(t, h.HandleGRPC(stream))
 
-	entries := queryAllEntries(t, mgr)
-	require.NotEmpty(t, entries)
-	sid, ok := entries[0].Fields["steward_id"]
-	require.True(t, ok, "steward_id must be present in persisted entry fields")
-	assert.Equal(t, peerCN, sid,
-		"persisted steward_id must be CN-verified peer identity, not the wire value")
+	entries := heldEntries(t, store, peerCN)
+	require.Len(t, entries, 1)
+	assert.NotContains(t, entries[0].Fields, "steward_id")
+	assert.Empty(t, heldEntries(t, store, "some-other-steward"))
 }
 
 // ---------------------------------------------------------------------------

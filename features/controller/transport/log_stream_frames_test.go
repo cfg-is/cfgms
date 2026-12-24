@@ -6,22 +6,23 @@ import (
 	"fmt"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	transportpb "github.com/cfgis/cfgms/api/proto/transport"
 	"github.com/cfgis/cfgms/pkg/logging"
-	loggingInterfaces "github.com/cfgis/cfgms/pkg/logging/interfaces"
+	"github.com/cfgis/cfgms/pkg/storage/interfaces/timeseries"
 )
 
-func logFrame(stewardID, message string, fields map[string]string) *transportpb.LogEntry {
+func testFrame(message string, fields map[string]string) *transportpb.LogEntry {
 	return &transportpb.LogEntry{
-		StewardId: stewardID,
+		StewardId: "s1",
 		Level:     transportpb.Severity_SEVERITY_INFO,
 		Message:   message,
 		Timestamp: timestamppb.Now(),
@@ -42,413 +43,419 @@ func entryFields(seq int, extra ...string) map[string]string {
 	return fields
 }
 
-// streamFrames runs one stream through h and returns the acknowledged count.
-func streamFrames(t *testing.T, h *LogStreamHandler, stewardID string, frames ...*transportpb.LogEntry) int64 {
+func watermark(seq int, through string) *transportpb.LogEntry {
+	return testFrame("", entryFields(seq,
+		logging.StewardLogFieldKind, logging.StewardLogKindWatermark,
+		logging.StewardLogFieldThrough, through))
+}
+
+// streamFrames runs one stream of s1 through h and returns the acknowledged count.
+func streamFrames(t *testing.T, h *LogStreamHandler, frames ...*transportpb.LogEntry) int64 {
 	t.Helper()
-	stream := newTestLogStream(peerContextWithCA(t, newTestCA(t), stewardID), frames...)
+	stream := newTestLogStream(peerContextWithCA(t, newTestCA(t), "s1"), frames...)
 	require.NoError(t, h.HandleGRPC(stream))
 	require.NotNil(t, stream.resp)
 	assert.True(t, stream.resp.GetAcknowledged())
 	return stream.resp.GetEntriesReceived()
 }
 
-func TestLogStreamHandler_LogFrameMapping(t *testing.T) {
-	mgr := newTestLoggingManager(t)
-	h := NewLogStreamHandler(mgr, nil, logging.NewNoopLogger(), DefaultLogStreamConfig())
+func stewardLogStatus(t *testing.T, store timeseries.LogStore) timeseries.LogSourceStatus {
+	t.Helper()
+	held, err := store.Status(t.Context(), "s1")
+	require.NoError(t, err)
+	return held[timeseries.LogSourceSteward]
+}
 
-	got := streamFrames(t, h, "s1",
-		logFrame("s1", "debug line", entryFields(1,
+func TestLogStreamHandler_LogFrameMapping(t *testing.T) {
+	store := newTestLogStore(t)
+	h := newTestLogStreamHandler(t, store, DefaultLogStreamConfig(), "s1")
+
+	got := streamFrames(t, h,
+		testFrame("debug line", entryFields(1,
 			logging.StewardLogFieldLevel, "DEBUG",
-			logging.StewardLogFieldComponent, "convergence")),
-		logFrame("s1", "unknown level", entryFields(2,
+			logging.StewardLogFieldComponent, "convergence",
+			"resource", "motd")),
+		testFrame("unknown level", entryFields(2,
 			logging.StewardLogFieldLevel, "TRACE",
 			logging.StewardLogFieldSource, logging.StewardLogSourceLauncher)),
+		testFrame("event", map[string]string{"event_kind": "detection"}),
 	)
-	assert.Equal(t, int64(2), got)
+	assert.Equal(t, int64(3), got)
 
-	byMessage := map[string]loggingInterfaces.LogEntry{}
-	for _, e := range queryAllEntries(t, mgr) {
+	byMessage := map[string]timeseries.LogEntry{}
+	for _, e := range heldEntries(t, store, "s1") {
 		byMessage[e.Message] = e
 	}
 	debug := byMessage["debug line"]
 	assert.Equal(t, "DEBUG", debug.Level)
 	assert.Equal(t, "convergence", debug.Component)
-	assert.Equal(t, "steward", debug.ServiceName)
-	assert.Equal(t, "s1", debug.Fields["steward_id"])
+	assert.Equal(t, timeseries.LogSourceSteward, debug.Source)
+	assert.Equal(t, "tenant-a", debug.TenantID)
+	assert.Equal(t, "a1b2", debug.Epoch)
+	assert.Equal(t, uint64(1), debug.Seq)
+	assert.Equal(t, map[string]string{"resource": "motd"}, debug.Fields, "frame fields are not kept as fields")
+	assert.WithinDuration(t, time.Now(), debug.Received, time.Minute)
 	other := byMessage["unknown level"]
 	assert.Equal(t, "INFO", other.Level, "an unknown log_level falls back to the severity")
-	assert.Equal(t, "launcher", other.ServiceName)
+	assert.Equal(t, timeseries.LogSourceLauncher, other.Source)
+	assert.Equal(t, "launcher", other.Component)
+	assert.Equal(t, timeseries.LogSourceEvent, byMessage["event"].Source)
 }
 
-func TestLogStreamHandler_UnreadableFramesCountedNotStored(t *testing.T) {
-	mgr := newTestLoggingManager(t)
-	h := NewLogStreamHandler(mgr, nil, logging.NewNoopLogger(), DefaultLogStreamConfig())
+// Entries without a readable sequence number are not copies of each other.
+func TestLogStreamHandler_FramesWithoutASequenceAreEachAGap(t *testing.T) {
+	store := newTestLogStore(t)
+	h := newTestLogStreamHandler(t, store, DefaultLogStreamConfig(), "s1")
+	noSeq := func() *transportpb.LogEntry { return testFrame("line", entryFields(0, logging.StewardLogFieldSeq, "")) }
 
-	got := streamFrames(t, h, "s1",
-		logFrame("s1", "bad kind", entryFields(1, logging.StewardLogFieldKind, "other")),
-		logFrame("s1", "empty kind", entryFields(2, logging.StewardLogFieldKind, "")),
-		logFrame("s1", "bad source", entryFields(3, logging.StewardLogFieldSource, "other")),
-		logFrame("s1", "bad through", entryFields(4,
-			logging.StewardLogFieldKind, logging.StewardLogKindWatermark,
-			logging.StewardLogFieldThrough, "yesterday")),
-		logFrame("s1", "bad gap", entryFields(5,
-			logging.StewardLogFieldKind, logging.StewardLogKindGap,
+	assert.Equal(t, int64(2), streamFrames(t, h, noSeq(), noSeq()))
+	assert.Len(t, heldEntries(t, store, "s1"), 2)
+}
+
+// One frame that the store would refuse must not keep its whole batch out.
+func TestLogStreamHandler_FrameTheStoreRefusesDoesNotBlockItsBatch(t *testing.T) {
+	store := newTestLogStore(t)
+	h := newTestLogStreamHandler(t, store, DefaultLogStreamConfig(), "s1")
+	noTime := testFrame("no time", entryFields(2))
+	noTime.Timestamp = timestamppb.New(time.Time{})
+	noEventTime := testFrame("event without a time", nil)
+	noEventTime.Timestamp = timestamppb.New(time.Time{})
+
+	assert.Equal(t, int64(4), streamFrames(t, h,
+		testFrame("good", entryFields(1)),
+		noTime,
+		testFrame("bad", entryFields(3, logging.StewardLogFieldEpoch, strings.Repeat("e", timeseries.MaxLogIDLength+1))),
+		noEventTime,
+	))
+	assert.Len(t, heldEntries(t, store, "s1"), 4)
+}
+
+// A frame sent twice is acknowledged twice, so the steward can delete it, and
+// stored once.
+func TestLogStreamHandler_FrameSentTwiceIsStoredOnce(t *testing.T) {
+	store := newTestLogStore(t)
+	h := newTestLogStreamHandler(t, store, DefaultLogStreamConfig(), "s1")
+
+	assert.Equal(t, int64(2), streamFrames(t, h, testFrame("a", entryFields(1)), testFrame("a", entryFields(1))))
+	assert.Equal(t, int64(1), streamFrames(t, h, testFrame("a", entryFields(1))))
+	assert.Len(t, heldEntries(t, store, "s1"), 1)
+}
+
+// A frame that cannot be read is acknowledged, or the steward would send it for
+// ever, and is a gap: the log must not look complete over it.
+func TestLogStreamHandler_UnreadableFramesAreGaps(t *testing.T) {
+	for name, tc := range map[string]struct {
+		fields  []string
+		sources []timeseries.LogSource
+	}{
+		"kind":       {[]string{logging.StewardLogFieldKind, "other"}, []timeseries.LogSource{"steward"}},
+		"empty kind": {[]string{logging.StewardLogFieldKind, ""}, []timeseries.LogSource{"steward"}},
+		"source":     {[]string{logging.StewardLogFieldSource, "other"}, []timeseries.LogSource{"steward", "launcher"}},
+		"sequence":   {[]string{logging.StewardLogFieldSeq, "18446744073709551616"}, []timeseries.LogSource{"steward"}},
+		"through": {[]string{logging.StewardLogFieldKind, logging.StewardLogKindWatermark,
+			logging.StewardLogFieldThrough, "yesterday"}, []timeseries.LogSource{"steward"}},
+		"gap time": {[]string{logging.StewardLogFieldKind, logging.StewardLogKindGap,
 			logging.StewardLogFieldGapFrom, time.Now().Format(time.RFC3339),
-			logging.StewardLogFieldGapTo, "later")),
-	)
+			logging.StewardLogFieldGapTo, "later"}, []timeseries.LogSource{"steward"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := newTestLogStore(t)
+			h := newTestLogStreamHandler(t, store, DefaultLogStreamConfig(), "s1")
+			through := time.Now().Add(-time.Second).UTC().Truncate(time.Second)
 
-	assert.Equal(t, int64(5), got, "a frame the steward would resend for ever is acknowledged")
-	assert.Empty(t, queryAllEntries(t, mgr))
+			got := streamFrames(t, h, testFrame("secret text", entryFields(1, tc.fields...)), watermark(2, through.Format(time.RFC3339)))
+
+			assert.Equal(t, int64(2), got)
+			sources := []timeseries.LogSource{}
+			for _, e := range heldEntries(t, store, "s1") {
+				assert.Equal(t, timeseries.LogKindGap, e.Kind)
+				assert.Equal(t, "1", e.Fields[logging.StewardLogFieldGapCount])
+				assert.Empty(t, e.Message)
+				sources = append(sources, e.Source)
+			}
+			assert.ElementsMatch(t, tc.sources, sources)
+			assert.True(t, stewardLogStatus(t, store).Through.Equal(through))
+		})
+	}
 }
 
-func TestLogStreamHandler_WatermarkClampedAndEmptyMessageFilled(t *testing.T) {
-	mgr := newTestLoggingManager(t)
-	h := NewLogStreamHandler(mgr, nil, logging.NewNoopLogger(), DefaultLogStreamConfig())
+func TestLogStreamHandler_GapIsStoredAtItsEnd(t *testing.T) {
+	store := newTestLogStore(t)
+	h := newTestLogStreamHandler(t, store, DefaultLogStreamConfig(), "s1")
+	to := time.Now().Add(-time.Hour).UTC().Truncate(time.Second)
 
-	streamFrames(t, h, "s1", logFrame("s1", "", entryFields(1,
-		logging.StewardLogFieldKind, logging.StewardLogKindWatermark,
-		logging.StewardLogFieldThrough, time.Now().Add(48*time.Hour).Format(time.RFC3339))))
+	streamFrames(t, h, testFrame("", entryFields(1,
+		logging.StewardLogFieldKind, logging.StewardLogKindGap,
+		logging.StewardLogFieldGapFrom, to.Add(-time.Hour).Format(time.RFC3339),
+		logging.StewardLogFieldGapTo, to.Format(time.RFC3339),
+		logging.StewardLogFieldGapCount, "17")))
 
-	entries := queryAllEntries(t, mgr)
+	entries := heldEntries(t, store, "s1")
 	require.Len(t, entries, 1)
-	through, err := time.Parse(time.RFC3339, entries[0].Fields[logging.StewardLogFieldThrough].(string))
-	require.NoError(t, err)
-	assert.False(t, through.After(time.Now()))
-	assert.WithinDuration(t, time.Now(), through, time.Minute)
-	assert.Equal(t, "(no message)", entries[0].Message, "the database provider refuses an empty message")
+	assert.Equal(t, timeseries.LogKindGap, entries[0].Kind)
+	assert.True(t, entries[0].Time.Equal(to))
+	assert.Equal(t, "17", entries[0].Fields[logging.StewardLogFieldGapCount])
+}
+
+func TestLogStreamHandler_WatermarkIsNeverAheadOfTheController(t *testing.T) {
+	store := newTestLogStore(t)
+	h := newTestLogStreamHandler(t, store, DefaultLogStreamConfig(), "s1")
+
+	assert.Equal(t, int64(1), streamFrames(t, h, watermark(1, time.Now().Add(48*time.Hour).Format(time.RFC3339))))
+
+	held := stewardLogStatus(t, store)
+	assert.False(t, held.Through.After(time.Now()))
+	assert.WithinDuration(t, time.Now(), held.Through, time.Minute)
+	assert.Empty(t, heldEntries(t, store, "s1"), "a watermark is not an entry")
+}
+
+func TestLogStreamHandler_WatermarkIsReadInUTC(t *testing.T) {
+	store := newTestLogStore(t)
+	h := newTestLogStreamHandler(t, store, DefaultLogStreamConfig(), "s1")
+
+	streamFrames(t, h, watermark(1, "2026-01-02T10:00:00+24:00"))
+
+	assert.Equal(t, time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC), stewardLogStatus(t, store).Through.UTC())
 }
 
 func TestLogStreamHandler_EntryFromTheFutureIsStoredAsNow(t *testing.T) {
-	mgr := newTestLoggingManager(t)
-	h := NewLogStreamHandler(mgr, nil, logging.NewNoopLogger(), DefaultLogStreamConfig())
+	store := newTestLogStore(t)
+	h := newTestLogStreamHandler(t, store, DefaultLogStreamConfig(), "s1")
 	future := time.Now().Add(48 * time.Hour).UTC()
-	entry := logFrame("s1", "fast clock", entryFields(1))
+	entry := testFrame("fast clock", entryFields(1))
 	entry.Timestamp = timestamppb.New(future)
-	lead := logFrame("s1", "small lead", entryFields(2))
-	lead.Timestamp = timestamppb.New(time.Now().Add(time.Minute))
+	lead := testFrame("small lead", entryFields(2))
+	lead.Timestamp = timestamppb.New(time.Now().Add(2 * time.Minute))
+	unencodable := testFrame("bad time", entryFields(3))
+	unencodable.Timestamp = &timestamppb.Timestamp{Seconds: 1 << 60}
 
-	streamFrames(t, h, "s1", entry, lead)
+	assert.Equal(t, int64(3), streamFrames(t, h, entry, lead, unencodable))
 
-	entries := queryAllEntries(t, mgr)
-	require.Len(t, entries, 2)
-	for _, e := range entries {
-		if e.Message == "small lead" {
-			assert.Nil(t, e.Fields[reportedTimeField])
-			assert.True(t, e.Timestamp.After(time.Now()))
-			continue
+	for _, e := range heldEntries(t, store, "s1") {
+		switch e.Message {
+		case "small lead":
+			assert.NotContains(t, e.Fields, reportedTimeField)
+			assert.True(t, e.Time.After(time.Now()))
+		case "fast clock":
+			assert.WithinDuration(t, time.Now(), e.Time, time.Minute)
+			assert.Equal(t, future.Format(time.RFC3339Nano), e.Fields[reportedTimeField])
+		default:
+			assert.WithinDuration(t, time.Now(), e.Time, time.Minute)
 		}
-		assert.WithinDuration(t, time.Now(), e.Timestamp, time.Minute)
-		assert.Equal(t, future.Format(time.RFC3339Nano), e.Fields[reportedTimeField])
 	}
 }
 
-// RFC 3339 parsing accepts an offset that cannot be written back.
-func TestLogStreamHandler_FrameTimesAreStoredInUTC(t *testing.T) {
-	mgr := newTestLoggingManager(t)
-	h := NewLogStreamHandler(mgr, nil, logging.NewNoopLogger(), DefaultLogStreamConfig())
-	watermark := func(seq int, through string) *transportpb.LogEntry {
-		return logFrame("s1", "", entryFields(seq,
-			logging.StewardLogFieldKind, logging.StewardLogKindWatermark, logging.StewardLogFieldThrough, through))
-	}
-
-	got := streamFrames(t, h, "s1",
-		watermark(1, "2026-01-02T10:00:00+24:00"),
-		watermark(2, "9999-12-31T23:59:59-01:00"))
-
-	assert.Equal(t, int64(2), got)
-	entries := queryAllEntries(t, mgr)
-	require.Len(t, entries, 1, "a time outside the years 1 to 9999 is unreadable")
-	assert.Equal(t, "2026-01-01T10:00:00Z", entries[0].Fields[logging.StewardLogFieldThrough])
-}
-
-// A field name that only becomes a protocol name by cleaning is left out.
+// A field name that only becomes a frame field by cleaning is left out.
 func TestLogStreamHandler_ForgedFieldNamesAreDropped(t *testing.T) {
-	mgr := newTestLoggingManager(t)
-	h := NewLogStreamHandler(mgr, nil, logging.NewNoopLogger(), DefaultLogStreamConfig())
+	store := newTestLogStore(t)
+	h := newTestLogStreamHandler(t, store, DefaultLogStreamConfig(), "s1")
 	fields := map[string]string{"note": "kept"}
 	for _, r := range []string{"\x00", "\n", "\x1b", "\x7f"} {
 		fields["log"+r+"kind"] = logging.StewardLogKindWatermark
 	}
 
-	streamFrames(t, h, "s1", logFrame("s1", "event", fields))
+	streamFrames(t, h, testFrame("event", fields))
 
-	entries := queryAllEntries(t, mgr)
+	entries := heldEntries(t, store, "s1")
 	require.Len(t, entries, 1)
-	assert.Equal(t, "kept", entries[0].Fields["note"])
-	for name := range entries[0].Fields {
-		assert.NotContains(t, name, "log")
-	}
-}
-
-// The columns of the database provider bound every kind of frame.
-func TestLogStreamHandler_EventFitsTheDatabaseColumns(t *testing.T) {
-	mgr := newTestLoggingManager(t)
-	h := NewLogStreamHandler(mgr, nil, logging.NewNoopLogger(), DefaultLogStreamConfig())
-	event := logFrame("s1", "", nil)
-	event.CorrelationId = strings.Repeat("é", 300)
-
-	streamFrames(t, h, "s1", event)
-
-	entries := queryAllEntries(t, mgr)
-	require.Len(t, entries, 1)
-	assert.Equal(t, "(no message)", entries[0].Message)
-	assert.LessOrEqual(t, len([]rune(entries[0].CorrelationID)), 255)
+	assert.Equal(t, map[string]string{"note": "kept"}, entries[0].Fields)
 }
 
 func TestLogStreamHandler_RedactsAndSanitizesEveryStoredFrame(t *testing.T) {
-	mgr := newTestLoggingManager(t)
-	h := NewLogStreamHandler(mgr, nil, logging.NewNoopLogger(), DefaultLogStreamConfig())
-	extra := []string{"password", "hunter2", "note", "a\nb"}
+	store := newTestLogStore(t)
+	h := newTestLogStreamHandler(t, store, DefaultLogStreamConfig(), "s1")
 
-	event := map[string]string{"password": "hunter2", "note": "a\nb"}
-	streamFrames(t, h, "s1",
-		logFrame("s1", "log password=hunter2\r\nforged", entryFields(7, extra...)),
-		logFrame("s1", "event token=hunter2\nforged", event),
+	streamFrames(t, h,
+		testFrame("log password=hunter2\r\nforged", entryFields(7, "password", "hunter2", "note", "a\x1bb")),
+		testFrame("event token=hunter2\nforged", map[string]string{"password": "hunter2", "note": "a\x1bb"}),
 	)
 
-	entries := queryAllEntries(t, mgr)
+	entries := heldEntries(t, store, "s1")
 	require.Len(t, entries, 2)
 	for _, e := range entries {
 		assert.NotContains(t, e.Message, "hunter2")
 		assert.NotContains(t, e.Message, "\r")
 		assert.Equal(t, "[REDACTED]", e.Fields["password"])
-		assert.Equal(t, "a\nb", e.Fields["note"])
-		assert.Equal(t, "s1", e.Fields["steward_id"])
-		if e.Fields[logging.StewardLogFieldKind] != nil {
-			assert.Equal(t, "a1b2", e.Fields[logging.StewardLogFieldEpoch])
-			assert.Equal(t, "7", e.Fields[logging.StewardLogFieldSeq])
-			assert.Equal(t, "steward", e.Fields[logging.StewardLogFieldSource])
-		}
+		assert.Equal(t, "a_b", e.Fields["note"])
 	}
 }
 
 // A repair deletes the local data it sent once it is confirmed, so an event of
 // its chunk size must be stored whole, line breaks too.
 func TestLogStreamHandler_LargeEventIsStoredWhole(t *testing.T) {
-	mgr := newTestLoggingManager(t)
-	h := NewLogStreamHandler(mgr, nil, logging.NewNoopLogger(), DefaultLogStreamConfig())
+	store := newTestLogStore(t)
+	h := newTestLogStreamHandler(t, store, DefaultLogStreamConfig(), "s1")
 	line := `{"level":"ERROR","message":"<resource> & \"path\""}` + "\n"
 	chunk := strings.Repeat(line, 32*1024/len(line)) + "the end"
 
-	got := streamFrames(t, h, "s1", logFrame("s1", chunk, map[string]string{"kind": "local_logs", "note": strings.Repeat("n", 5000)}))
+	got := streamFrames(t, h, testFrame(chunk, map[string]string{"kind": "local_logs", "note": strings.Repeat("n", 5000)}))
 
 	assert.Equal(t, int64(1), got)
-	entries := queryAllEntries(t, mgr)
+	entries := heldEntries(t, store, "s1")
 	require.Len(t, entries, 1)
 	assert.Equal(t, chunk, entries[0].Message)
 	assert.Len(t, entries[0].Fields["note"], 5000)
 }
 
-// The worst text a frame can carry still leaves a line the provider reads.
-func TestLogStreamHandler_LargestFrameStaysReadable(t *testing.T) {
-	mgr := newTestLoggingManager(t)
-	h := NewLogStreamHandler(mgr, nil, logging.NewNoopLogger(), DefaultLogStreamConfig())
+func TestLogStreamHandler_FrameSizeIsBounded(t *testing.T) {
+	store := newTestLogStore(t)
+	h := newTestLogStreamHandler(t, store, DefaultLogStreamConfig(), "s1")
 	fields := map[string]string{}
-	for i := 0; i < 50; i++ {
-		fields[fmt.Sprintf("%02d%s", i, strings.Repeat("<", 1000))] = strings.Repeat("<", 10000)
-	}
-
-	got := streamFrames(t, h, "s1",
-		logFrame("s1", strings.Repeat("<", 200*1024), fields),
-		logFrame("s1", "next", nil))
-
-	assert.Equal(t, int64(2), got)
-	entries := queryAllEntries(t, mgr)
-	require.Len(t, entries, 2)
-	for _, e := range entries {
-		if e.Message != "next" {
-			assert.Len(t, e.Message, maxEventMessageBytes)
-			assert.True(t, strings.HasSuffix(e.Message, "[truncated]"))
-		}
-	}
-}
-
-// A frame that the provider could not encode or read back must not spoil the
-// batch or the file it shares with other frames.
-func TestLogStreamHandler_HostileFrameDoesNotSpoilTheLog(t *testing.T) {
-	mgr := newTestLoggingManager(t)
-	h := NewLogStreamHandler(mgr, nil, logging.NewNoopLogger(), DefaultLogStreamConfig())
-
-	badTime := logFrame("s1", "bad time", entryFields(1))
-	badTime.Timestamp = &timestamppb.Timestamp{Seconds: 1 << 60}
-	huge := entryFields(2)
 	for i := 0; i < 2000; i++ {
-		huge[fmt.Sprintf("f%04d", i)] = strings.Repeat("<", 1024)
+		fields[fmt.Sprintf("f%04d", i)] = strings.Repeat("<", 1024)
 	}
+	event := testFrame(strings.Repeat("é", 100*1024), fields)
+	event.CorrelationId = strings.Repeat("c", 5000)
 
-	got := streamFrames(t, h, "s1", badTime, logFrame("s1", strings.Repeat("é", 2000), huge))
+	assert.Equal(t, int64(1), streamFrames(t, h, event))
 
-	assert.Equal(t, int64(2), got)
-	entries := queryAllEntries(t, mgr)
-	require.Len(t, entries, 2, "both frames must be readable")
-	for _, e := range entries {
-		assert.Equal(t, "steward", e.Fields[logging.StewardLogFieldSource])
-	}
+	entries := heldEntries(t, store, "s1")
+	require.Len(t, entries, 1)
+	assert.LessOrEqual(t, len(entries[0].Message), maxEventMessageBytes)
+	assert.True(t, strings.HasSuffix(entries[0].Message, "[truncated]"))
+	assert.Less(t, timeseries.LogEntrySize(entries[0]), int64(maxEventMessageBytes+maxFrameFieldBytes+4096))
 }
 
 func TestLogStreamHandler_MoreFramesThanOneBatch(t *testing.T) {
-	mgr := newTestLoggingManager(t)
-	h := NewLogStreamHandler(mgr, nil, logging.NewNoopLogger(), LogStreamConfig{RateLimitPerSteward: 100000})
+	store := newTestLogStore(t)
+	h := newTestLogStreamHandler(t, store, LogStreamConfig{RateLimitPerSteward: 100000}, "s1")
 	const n = 2*logFrameBatchSize + 1
 
 	frames := make([]*transportpb.LogEntry, n)
 	for i := range frames {
-		frames[i] = logFrame("s1", "line", entryFields(i))
+		frames[i] = testFrame("line", entryFields(i))
 	}
 
-	assert.Equal(t, int64(n), streamFrames(t, h, "s1", frames...))
-	assert.Len(t, queryAllEntries(t, mgr), n)
+	assert.Equal(t, int64(n), streamFrames(t, h, frames...))
+	assert.Len(t, heldEntries(t, store, "s1"), n)
 }
 
 func TestLogStreamHandler_RateLimitedLogFrameNotCounted(t *testing.T) {
-	mgr := newTestLoggingManager(t)
-	h := NewLogStreamHandler(mgr, nil, logging.NewNoopLogger(), LogStreamConfig{RateLimitPerSteward: 2})
+	store := newTestLogStore(t)
+	h := newTestLogStreamHandler(t, store, LogStreamConfig{RateLimitPerSteward: 2}, "s1")
 	frames := make([]*transportpb.LogEntry, 20)
 	for i := range frames {
-		frames[i] = logFrame("s1", "line", entryFields(i))
+		frames[i] = testFrame("line", entryFields(i))
 	}
 
-	got := streamFrames(t, h, "s1", frames...)
+	got := streamFrames(t, h, frames...)
 
 	assert.Equal(t, int64(len(frames)), got+h.GetDropCount("s1"))
-	assert.Len(t, queryAllEntries(t, mgr), int(got))
+	assert.Len(t, heldEntries(t, store, "s1"), int(got))
 }
 
-// A watermark says that all before it has arrived, so after a missed frame it is
-// neither stored nor counted.
+// A watermark says that all before it has arrived, so after a frame that was
+// dropped or not stored it is neither stored nor counted.
 func TestLogStreamHandler_NoWatermarkAfterAMissedFrame(t *testing.T) {
-	mgr := newTestLoggingManager(t)
-	h := NewLogStreamHandler(mgr, nil, logging.NewNoopLogger(), LogStreamConfig{RateLimitPerSteward: 100000})
-	in := &logStreamIngest{h: h, peerID: "s1", failures: mgr.FlushFailures()}
-	watermark := logFrame("s1", "", entryFields(9,
-		logging.StewardLogFieldKind, logging.StewardLogKindWatermark,
-		logging.StewardLogFieldThrough, time.Now().Format(time.RFC3339)))
+	const through = "2026-01-02T10:00:00Z"
+	t.Run("rate limit", func(t *testing.T) {
+		store := newTestLogStore(t)
+		h := newTestLogStreamHandler(t, store, LogStreamConfig{RateLimitPerSteward: 1}, "s1")
+		stream := newTestLogStream(peerContextWithCA(t, newTestCA(t), "s1"),
+			testFrame("a", entryFields(1)), testFrame("b", entryFields(2)), testFrame("c", entryFields(3)), watermark(4, through))
+		stream.before = func(pos int) {
+			if pos == 3 {
+				time.Sleep(1500 * time.Millisecond) // the budget for the watermark
+			}
+		}
 
-	in.accept(t.Context(), logFrame("s1", "held", entryFields(1)))
-	in.missed = true // what the rate limit and a failed write do
-	in.accept(t.Context(), watermark)
+		require.NoError(t, h.HandleGRPC(stream))
 
-	assert.Equal(t, int64(1), in.finish(t.Context()))
-	entries := queryAllEntries(t, mgr)
-	require.Len(t, entries, 1)
-	assert.Equal(t, "held", entries[0].Message)
+		dropped := h.GetDropCount("s1")
+		require.Positive(t, dropped)
+		require.Less(t, dropped, int64(3), "the watermark itself must pass the rate limit")
+		assert.Equal(t, 3-dropped, stream.resp.GetEntriesReceived())
+		assert.True(t, stewardLogStatus(t, store).Through.IsZero())
+	})
+	t.Run("failed write", func(t *testing.T) {
+		store := newTestLogStore(t)
+		// The steward has no tenant while the first batch is written, so that write fails.
+		h := newTestLogStreamHandler(t, store, LogStreamConfig{RateLimitPerSteward: 10000})
+		frames := make([]*transportpb.LogEntry, logFrameBatchSize, logFrameBatchSize+1)
+		for i := range frames {
+			frames[i] = testFrame("line", entryFields(i))
+		}
+		stream := newTestLogStream(peerContextWithCA(t, newTestCA(t), "s1"), append(frames, watermark(9, through))...)
+		stream.before = func(pos int) {
+			if pos == logFrameBatchSize {
+				require.NoError(t, h.controllerService.RegisterSteward("s1", "tenant-a", "", "active"))
+			}
+		}
+
+		require.NoError(t, h.HandleGRPC(stream))
+
+		assert.Zero(t, stream.resp.GetEntriesReceived())
+		assert.True(t, stewardLogStatus(t, store).Through.IsZero())
+		assert.Empty(t, heldEntries(t, store, "s1"))
+	})
 }
 
 // An open stream holds a bounded amount in memory, also with few large frames.
-func TestLogStreamHandler_LargeFramesAreWrittenEarly(t *testing.T) {
-	mgr := newTestLoggingManager(t)
-	h := NewLogStreamHandler(mgr, nil, logging.NewNoopLogger(), DefaultLogStreamConfig())
-	in := &logStreamIngest{h: h, peerID: "s1", failures: mgr.FlushFailures()}
+func TestLogStreamHandler_LargeFramesAreStoredEarly(t *testing.T) {
+	store := newTestLogStore(t)
+	in := &logStreamIngest{h: newTestLogStreamHandler(t, store, DefaultLogStreamConfig(), "s1"), peerID: "s1"}
 	for i := 0; i < 20; i++ {
-		in.accept(t.Context(), logFrame("s1", strings.Repeat("x", 60*1024), entryFields(i)))
+		require.NoError(t, in.accept(t.Context(), testFrame(strings.Repeat("x", 60*1024), entryFields(i))))
 		assert.Less(t, in.held, logFrameBatchBytes)
-		assert.LessOrEqual(t, len(in.batch), 5)
 	}
-	assert.Equal(t, int64(20), in.finish(t.Context()))
+	assert.NotEmpty(t, heldEntries(t, store, "s1"))
 }
 
-func TestLogStreamHandler_FailedWriteNotCounted(t *testing.T) {
-	mgr := newTestLoggingManager(t)
-	require.NoError(t, mgr.Close())
-	h := NewLogStreamHandler(mgr, nil, logging.NewNoopLogger(), DefaultLogStreamConfig())
+// An event is stored as it arrives: its stream may stay open for days.
+func TestLogStreamHandler_EventIsStoredWhileTheStreamIsOpen(t *testing.T) {
+	store := newTestLogStore(t)
+	in := &logStreamIngest{h: newTestLogStreamHandler(t, store, DefaultLogStreamConfig(), "s1"), peerID: "s1"}
 
-	assert.Zero(t, streamFrames(t, h, "s1", logFrame("s1", "lost", entryFields(1))))
+	require.NoError(t, in.accept(t.Context(), testFrame("event", nil)))
+	assert.Len(t, heldEntries(t, store, "s1"), 1)
 }
 
-// Streams share the provider's buffer: a flush of somebody else that failed may
-// have lost the frames of this one.
-func TestLogStreamHandler_FlushFailureOfAnotherCallerNotCounted(t *testing.T) {
-	mgr := newTestLoggingManager(t)
-	h := NewLogStreamHandler(mgr, nil, logging.NewNoopLogger(), DefaultLogStreamConfig())
-	in := &logStreamIngest{h: h, peerID: "s1", failures: mgr.FlushFailures() - 1} // one failed since the start
+// What cannot be stored is never confirmed: a log frame is left out of the count,
+// an event fails the stream, because its sender does not read the count.
+func TestLogStreamHandler_NothingIsConfirmedThatIsNotStored(t *testing.T) {
+	closed := newTestLogStore(t)
+	require.NoError(t, closed.Close())
+	for name, h := range map[string]*LogStreamHandler{
+		"store fails":    newTestLogStreamHandler(t, closed, DefaultLogStreamConfig(), "s1"),
+		"no store":       newTestLogStreamHandler(t, nil, DefaultLogStreamConfig(), "s1"),
+		"unknown tenant": newTestLogStreamHandler(t, newTestLogStore(t), DefaultLogStreamConfig()),
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Zero(t, streamFrames(t, h, testFrame("lost", entryFields(1))))
 
-	in.accept(t.Context(), logFrame("s1", "maybe lost", entryFields(1)))
-	assert.Zero(t, in.finish(t.Context()))
+			err := h.HandleGRPC(newTestLogStream(peerContextWithCA(t, newTestCA(t), "s1"), testFrame("lost", nil)))
+			assert.Equal(t, codes.Unavailable, status.Code(err))
+		})
+	}
 }
 
-func TestLogStreamHandler_NoManagerStoresNoLogFrame(t *testing.T) {
-	h := NewLogStreamHandler(nil, nil, logging.NewNoopLogger(), DefaultLogStreamConfig())
-	assert.Zero(t, streamFrames(t, h, "s1", logFrame("s1", "lost", entryFields(1))))
-}
-
-func TestLogStreamHandler_ConcurrentStreamsAllDurable(t *testing.T) {
-	mgr := newTestLoggingManager(t)
-	h := NewLogStreamHandler(mgr, nil, logging.NewNoopLogger(), DefaultLogStreamConfig())
-	ca := newTestCA(t)
+func TestLogStreamHandler_ConcurrentStreamsAllStored(t *testing.T) {
+	store := newTestLogStore(t)
 	const stewards, frames = 12, 20
-
-	streams := make([]*testLogStream, stewards)
-	for i := range streams {
-		id := fmt.Sprintf("steward-%d", i)
+	ids := make([]string, stewards)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("steward-%d", i)
+	}
+	h := newTestLogStreamHandler(t, store, DefaultLogStreamConfig(), ids...)
+	ca := newTestCA(t)
+	var wg sync.WaitGroup
+	for _, id := range ids {
 		entries := make([]*transportpb.LogEntry, frames)
 		for j := range entries {
-			entries[j] = logFrame(id, "line", entryFields(j))
+			entries[j] = testFrame("line", entryFields(j))
+			entries[j].StewardId = id
 		}
-		streams[i] = newTestLogStream(peerContextWithCA(t, ca, id), entries...)
-	}
-	var wg sync.WaitGroup
-	for _, stream := range streams {
+		stream := newTestLogStream(peerContextWithCA(t, ca, id), entries...)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			assert.NoError(t, h.HandleGRPC(stream))
+			assert.Equal(t, int64(frames), stream.resp.GetEntriesReceived())
 		}()
 	}
 	wg.Wait()
 
-	for _, stream := range streams {
-		require.NotNil(t, stream.resp)
-		assert.Equal(t, int64(frames), stream.resp.GetEntriesReceived())
+	for _, id := range ids {
+		assert.Len(t, heldEntries(t, store, id), frames)
 	}
-	entries, err := mgr.QueryTimeRange(t.Context(), loggingInterfaces.TimeRangeQuery{
-		StartTime: time.Unix(0, 0), EndTime: time.Now().Add(time.Hour),
-	})
-	require.NoError(t, err)
-	assert.Len(t, entries, stewards*frames, "acknowledged frames are readable without another flush")
-}
-
-// A caller that arrives while a flush runs must wait for a later one, and the
-// callers that arrive together share it.
-func TestGroupFlush_SharesOnlyAFlushStartedAfterTheCall(t *testing.T) {
-	var g groupFlush
-	var started atomic.Int32
-	release := make(chan struct{})
-	flush := func() error {
-		if started.Add(1) == 1 {
-			<-release
-		}
-		return nil
-	}
-	var wg sync.WaitGroup
-	call := func() {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			assert.NoError(t, g.do(flush))
-		}()
-	}
-
-	call()
-	require.Eventually(t, func() bool { return started.Load() == 1 }, 5*time.Second, time.Millisecond)
-	call()
-	require.Eventually(t, func() bool {
-		g.mu.Lock()
-		defer g.mu.Unlock()
-		return g.pending != nil
-	}, 5*time.Second, time.Millisecond)
-	g.mu.Lock()
-	next := g.pending
-	g.mu.Unlock()
-	call()
-	select {
-	case <-next.done:
-		t.Fatal("the next flush must not finish while the first one runs")
-	default:
-	}
-	// Give the third caller time to join the pending round.
-	time.Sleep(50 * time.Millisecond)
-	close(release)
-	wg.Wait()
-
-	assert.Equal(t, int32(2), started.Load())
 }

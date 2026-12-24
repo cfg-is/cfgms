@@ -474,14 +474,14 @@ describe('entries and completeness', () => {
     expect(text).toContain('no record of when this steward was last seen')
   })
 
-  it('says where the log store starts when that is inside the window', async () => {
+  it('says when the controller removed entries of the window', async () => {
     const window_start = '2026-12-23T10:00:00Z'
-    expect(await show({ window_start, held_since: '2026-12-24T01:00:00Z', sources: {} })).toContain(
-      'log store starts at 2026-12-24T01:00:00Z',
+    expect(await show({ window_start, removed_through: '2026-12-24T01:00:00Z', sources: {} })).toContain(
+      'Entries up to 2026-12-24T01:00:00Z may be missing',
     )
     cleanup()
-    expect(await show({ window_start, held_since: '2026-12-20T01:00:00Z', sources: {} })).not.toContain(
-      'log store starts',
+    expect(await show({ window_start, removed_through: '2026-12-20T01:00:00Z', sources: {} })).not.toContain(
+      'may be missing',
     )
   })
 

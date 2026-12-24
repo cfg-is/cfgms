@@ -52,12 +52,6 @@ packages:
       provider exists under pkg/storage/providers/ (CLAUDE.md Central
       Provider System, pkg/storage).
 
-  - path: pkg/storage/interfaces/timeseries
-    reason: >
-      Confirmed contract with no implementation yet — no timeseries storage
-      provider exists under pkg/storage/providers/ (CLAUDE.md Central
-      Provider System, pkg/storage / pkg/logging timescale backing store).
-
   # --- Confirmed contracts delivered through a non-Go-import mechanism -------
   - path: features/workflow/templates
     reason: >

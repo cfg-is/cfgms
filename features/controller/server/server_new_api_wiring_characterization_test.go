@@ -240,8 +240,8 @@ func TestServernewapiwiringChar_APIServer(t *testing.T) {
 
 		require.NotNil(t, srv.httpServer)
 		assert.True(t, logger.containsAny("HTTP API server initialized successfully"))
-		assert.NotNil(t, srv.stewardEventManager)
-		assert.Same(t, srv.stewardEventManager, srv.httpServer.GetStewardEventLoggingManager())
+		assert.NotNil(t, srv.stewardLogStore)
+		assert.Same(t, srv.stewardLogStore, srv.httpServer.GetStewardLogStore())
 		assert.NotNil(t, srv.httpServer.EntityGraphProvider())
 		assert.NotNil(t, srv.httpServer.EntityGraphWatchProvider())
 	})
@@ -326,15 +326,15 @@ func TestServernewapiwiringChar_APIServer(t *testing.T) {
 		counting := servernewCharInstallCountingFlatfile(t)
 		cfg := servernewCharConfig(t)
 		cfg.DataDir = t.TempDir()
-		// The steward event log directory is created right after the API
-		// server; a regular file in its place makes that fail.
-		require.NoError(t, os.WriteFile(filepath.Join(resolveDNADataRoot(cfg), "steward-events"), []byte("x"), 0o600))
+		// The API server takes the algorithm list after it was built and refuses
+		// a name it does not know.
+		cfg.SessionKeyAlgorithms = []string{"no-such-algorithm"}
 		logger := &recordingLogger{}
 
 		srv, err := New(cfg, logger)
 		assert.Nil(t, srv)
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "failed to create steward event log directory")
+		assert.Contains(t, err.Error(), "no-such-algorithm")
 		assert.True(t, logger.containsAny("HTTP API server initialized successfully"))
 		assert.Equal(t, 1, counting.auditCloses)
 	})

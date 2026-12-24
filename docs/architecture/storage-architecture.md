@@ -19,7 +19,8 @@ Git is not a storage backend. File-based storage is served by a flat-file provid
 | Config storage | Flat file | PostgreSQL |
 | Config *git sync* (optional, per-scope) | External git origin → flat file | External git origin → PostgreSQL |
 | Secrets | SOPS files | SOPS or OpenBao; select an implemented provider |
-| Timeseries | File logging provider | Timescale logging provider |
+| Timeseries: logs of the stewards (`LogStore`) | SQLite, in a file of its own | PostgreSQL |
+| Timeseries: the controller's own logs | File logging provider | Timescale logging provider |
 | Blobs | Local filesystem | S3-compatible object storage |
 
 **Deployment columns are examples, not licensing tiers.** Backend choice and
@@ -265,7 +266,7 @@ Per ADR-003, the providers and interfaces above are **not all implemented today*
 
 `SessionStore` is implemented in story #662. It stores only `Persistent=true` sessions; ephemeral state (non-persistent sessions, rebuildable runtime values) uses `pkg/cache`. The `ConfigStore` interface returns `ErrNotSupported` from the SQLite provider — config storage targets the flat-file and PostgreSQL providers.
 
-On Linux and macOS the SQLite provider creates the database file and its `-wal` / `-shm` side files `0600`. An existing database file keeps its current mode. The controller's other SQLite databases (fleet DNA, run store, tag store, entity graph) are created with the same modes through `pkg/storage/sqlitefile`; the fleet DNA data directory is created `0700`.
+On Linux and macOS the SQLite provider creates the database file and its `-wal` / `-shm` side files `0600`. An existing database file keeps its current mode. The logs of the stewards are in a second file next to the configured one, with the same modes: `storage.sqlite_path` `/var/lib/cfgms/cfgms.db` gives `/var/lib/cfgms/cfgms-logs.db`. The controller's other SQLite databases (fleet DNA, run store, tag store, entity graph) are created with the same modes through `pkg/storage/sqlitefile`; the fleet DNA data directory is created `0700`.
 
 ### CommandStore (Issue #665; delivery lifecycle: Issue #3757, ADR-031 Decision 2)
 

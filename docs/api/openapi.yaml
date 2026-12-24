@@ -336,7 +336,7 @@ paths:
             type: string
         - name: module
           in: query
-          description: Component name
+          description: Component of a log entry. Events have none and never match.
           schema:
             type: string
             maxLength: 128
@@ -364,7 +364,7 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
         '500':
-          description: QUERY_ERROR, the event log could not be read
+          description: QUERY_ERROR, the log store could not be read
 
   /stewards/{stewardId}/config:
     get:
@@ -1657,19 +1657,20 @@ paths:
         code 1 and result_detail "rejected by steward: <reason>", naming the
         steward's refusal code (unauthenticated, wrong_steward, stale_timestamp,
         params_too_large or invalid_command); only the controller assigns
-        rejected, nothing ran and the execution is not sent again. A library
-        script job for a locked-down steward whose version cannot run a library
+        rejected, nothing ran and the execution is not sent again. A locked-down
+        steward is sent a library script only for a person's run now; any other
+        library script job for it (a schedule, event, trigger's run now or API key
+        run) ends failed with result_code refused and result_detail "refused:
+        locked down". A person's run now job for a locked-down steward whose version cannot run a library
         script while locked ends failed with result_code locked_run_unsupported,
         which only the controller assigns, and result_detail "this steward's
         version cannot run a library script while it is locked down; update the
-        steward"; nothing was sent and the execution is not sent again. The
-        retry of an idempotent run that the steward cannot run while locked ends
-        failed without that code, because an earlier attempt ran. A library
-        script job for a locked-down steward that can run one while locked ends
+        steward"; nothing was sent and the execution is not sent again. A person's
+        run now job for a locked-down steward that can run one while locked ends
         failed with result_code locked_run_unsigned and result_detail "a locked
         steward runs a library script only when the person who runs it signs
-        that run" when its run carries no person's run signature naming that
-        steward, with result_code expired (not a locked-steward refusal) and
+        that run" when its queue entry carries no readable person's run signature
+        naming that steward, with result_code expired (not a locked-steward refusal) and
         result_detail "the person's signature for this run expired before it
         reached the steward; start the run again" when the signature expired
         before it could be sent (to a locked or an unlocked steward), and with
@@ -6346,7 +6347,8 @@ components:
                 type: boolean
                 description: >
                   The answer holds no outcome for this event. Not set with a
-                  level filter, which may have left the outcome out.
+                  level, module or until filter, which may have left the outcome
+                  out.
         completeness:
           type: object
           properties:
@@ -6360,12 +6362,13 @@ components:
             truncated:
               type: boolean
               description: Older matches or gaps were left out
-            held_since:
+            removed_through:
               type: string
               format: date-time
               description: >
-                Time the oldest file of the log store was begun. What arrived
-                before is no longer there. Omitted when the store does not say.
+                The controller keeps a limited log of each steward. Entries of
+                the requested sources up to this time may have been removed.
+                Omitted when none was.
             sources:
               type: object
               description: The requested log sources, keyed steward and launcher

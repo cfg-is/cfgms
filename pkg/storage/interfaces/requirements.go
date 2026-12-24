@@ -51,6 +51,7 @@ const (
 	StoreNameTenantCrossing      StoreName = "TenantCrossingStore"
 	StoreNameCase                StoreName = "CaseStore"
 	StoreNameLease               StoreName = "LeaseStore"
+	StoreNameLog                 StoreName = "LogStore"
 )
 
 // RequirementSeverity controls whether a missing store blocks startup.
@@ -105,54 +106,31 @@ type StoreRequirement struct {
 // Go nil-interface pitfall by comparing the concrete field directly rather than
 // boxing it into interface{} and comparing against nil.
 func (sm *StorageManager) HasStore(name StoreName) bool {
-	switch name {
-	case StoreNameConfig:
-		return sm.configStore != nil
-	case StoreNameAudit:
-		return sm.auditStore != nil
-	case StoreNameRBAC:
-		return sm.rbacStore != nil
-	case StoreNameTenant:
-		return sm.tenantStore != nil
-	case StoreNameRegistrationToken:
-		return sm.registrationTokenStore != nil
-	case StoreNameSession:
-		return sm.sessionStore != nil
-	case StoreNameSteward:
-		return sm.stewardStore != nil
-	case StoreNameCommand:
-		return sm.commandStore != nil
-	case StoreNameTrigger:
-		return sm.triggerStore != nil
-	case StoreNamePush:
-		return sm.pushStore != nil
-	case StoreNamePendingRegistration:
-		return sm.pendingRegistrationStore != nil
-	case StoreNameIPTrust:
-		return sm.ipTrustStore != nil
-	case StoreNameAlert:
-		return sm.alertStore != nil
-	case StoreNameApproval:
-		return sm.approvalStore != nil
-	case StoreNameReportTemplate:
-		return sm.reportTemplateStore != nil
-	case StoreNameWorkflowExecution:
-		return sm.workflowExecutionStore != nil
-	case StoreNamePendingRefresh:
-		return sm.pendingRefreshStore != nil
-	case StoreNameRefreshPolicy:
-		return sm.refreshPolicyStore != nil
-	case StoreNameAssurancePolicy:
-		return sm.assurancePolicyStore != nil
-	case StoreNameTenantCrossing:
-		return sm.tenantCrossingStore != nil
-	case StoreNameCase:
-		return sm.caseStore != nil
-	case StoreNameLease:
-		return sm.leaseStore != nil
-	default:
-		return false
-	}
+	return map[StoreName]bool{
+		StoreNameConfig:              sm.configStore != nil,
+		StoreNameAudit:               sm.auditStore != nil,
+		StoreNameRBAC:                sm.rbacStore != nil,
+		StoreNameTenant:              sm.tenantStore != nil,
+		StoreNameRegistrationToken:   sm.registrationTokenStore != nil,
+		StoreNameSession:             sm.sessionStore != nil,
+		StoreNameSteward:             sm.stewardStore != nil,
+		StoreNameCommand:             sm.commandStore != nil,
+		StoreNameTrigger:             sm.triggerStore != nil,
+		StoreNamePush:                sm.pushStore != nil,
+		StoreNamePendingRegistration: sm.pendingRegistrationStore != nil,
+		StoreNameIPTrust:             sm.ipTrustStore != nil,
+		StoreNameAlert:               sm.alertStore != nil,
+		StoreNameApproval:            sm.approvalStore != nil,
+		StoreNameReportTemplate:      sm.reportTemplateStore != nil,
+		StoreNameWorkflowExecution:   sm.workflowExecutionStore != nil,
+		StoreNamePendingRefresh:      sm.pendingRefreshStore != nil,
+		StoreNameRefreshPolicy:       sm.refreshPolicyStore != nil,
+		StoreNameAssurancePolicy:     sm.assurancePolicyStore != nil,
+		StoreNameTenantCrossing:      sm.tenantCrossingStore != nil,
+		StoreNameCase:                sm.caseStore != nil,
+		StoreNameLease:               sm.leaseStore != nil,
+		StoreNameLog:                 sm.logStore != nil,
+	}[name]
 }
 
 // ValidateStorageRequirements checks that every required store in reqs is present

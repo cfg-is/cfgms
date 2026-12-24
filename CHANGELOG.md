@@ -11,11 +11,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `cfg steward logs` and the Logs tab of the web console filter by source, level, component and
   time, and say how complete the answer is: up to when the controller has each log, the gaps in
-  it, when the steward was last seen, where the controller's log store starts and whether older
+  it, when the steward was last seen, up to when the controller removed entries and whether older
   entries were left out (Epic #7443). `GET /api/v1/stewards/{id}/logs` takes `source`, `level`,
   `since`, `until` and `module` and answers with `completeness`. The controller can now take the
-  log text of a steward and its launcher next to its events; it confirms only the entries it has
-  written to disk.
+  log text of a steward and its launcher next to its events. It stores both through the log store
+  of the configured storage provider, so every node of a cluster answers for every steward, and
+  confirms only what is stored. Events that a controller wrote to its log files before this
+  release are not shown any more; the files stay where they are.
 - A schedule does not fire again when another controller node takes over the scheduler, for
   example when the leading node restarts (Epic #6490). The node that fires claims the due time
   in the trigger store first (new table `cfgms_trigger_schedule_claims`, migration 022). The
@@ -451,8 +453,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- `cfg steward logs` shows the newest entries (Epic #7443). With more entries than asked for, the
-  file log provider returned the oldest ones, and `cfg` could not read the controller's answer.
+- `cfg steward logs` shows the newest entries (Epic #7443). With more entries than asked for,
+  the controller could return older ones, and `cfg` could not read the controller's answer.
 
 - Cancelling a run frees the device for its next command (Issue #7439). The device's next queued
   command is now sent within one dispatcher poll interval (30 seconds by default) after the cancel, on

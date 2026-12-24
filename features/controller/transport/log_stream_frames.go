@@ -5,6 +5,7 @@ package transport
 import (
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -13,12 +14,10 @@ import (
 	transportpb "github.com/cfgis/cfgms/api/proto/transport"
 	"github.com/cfgis/cfgms/pkg/audit"
 	"github.com/cfgis/cfgms/pkg/logging"
-	loggingInterfaces "github.com/cfgis/cfgms/pkg/logging/interfaces"
+	"github.com/cfgis/cfgms/pkg/storage/interfaces/timeseries"
 )
 
-// The file provider cannot read a file that holds a line over 512 KiB, so one
-// steward's frame must not be able to write one. JSON may write a byte as six:
-// the message and field bounds together stay under that.
+// What is kept of one frame is bounded: a steward may send any.
 const (
 	// maxEventMessageBytes bounds the message of an event. A repair sends the
 	// local data it is about to delete as events of 32 KiB each, so what is
@@ -40,9 +39,11 @@ const (
 	// not usable.
 	reportedTimeField = "reported_time"
 
-	// maxColumnRunes is the width of the component and correlation_id columns
-	// of the database log provider; a longer value fails its whole batch.
-	maxColumnRunes = 255
+	// fieldsTruncatedField marks an entry whose fields were over the size bound.
+	fieldsTruncatedField = "fields_truncated"
+
+	// maxComponentRunes is more than any component name has.
+	maxComponentRunes = 255
 )
 
 // stewardLogFrameFields are the protocol fields of a frame. They identify and
@@ -66,8 +67,7 @@ func cleanText(s string) string {
 }
 
 // boundedText is s in valid UTF-8 without control characters other than line
-// breaks and tabs, cut to at most limit bytes. The provider stores a line break
-// escaped, so it cannot forge an entry.
+// breaks and tabs, cut to at most limit bytes.
 func boundedText(s string, limit int) string {
 	const cut = "[truncated]"
 	s = strings.Map(func(r rune) rune {
@@ -97,9 +97,9 @@ func truncateRunes(s string, n int) string {
 
 // frameFieldKeys returns the keys of wire in the order they are kept: the
 // protocol fields and the component first, then the others by name, until the
-// size bound is reached.
-func frameFieldKeys(wire map[string]string) []string {
-	keys := make([]string, 0, len(wire))
+// size bound is reached. whole is false when the bound left fields out.
+func frameFieldKeys(wire map[string]string) (keys []string, whole bool) {
+	keys = make([]string, 0, len(wire))
 	size := 0
 	first := append(slices.Clone(stewardLogFrameFields), logging.StewardLogFieldComponent)
 	for _, key := range first {
@@ -119,18 +119,19 @@ func frameFieldKeys(wire map[string]string) []string {
 	for _, key := range others {
 		size += len(key) + min(len(wire[key]), maxFieldValueBytes)
 		if size > maxFrameFieldBytes {
-			break
+			return keys, false
 		}
 		keys = append(keys, key)
 	}
-	return keys
+	return keys, true
 }
 
 // cleanFrameFields redacts and sanitizes the fields of a frame (ADR-012
 // section 6). The protocol fields are not redacted.
-func cleanFrameFields(wire map[string]string) map[string]interface{} {
-	clean := make(map[string]interface{}, len(wire)+1)
-	for _, key := range frameFieldKeys(wire) {
+func cleanFrameFields(wire map[string]string) map[string]string {
+	keys, whole := frameFieldKeys(wire)
+	clean := make(map[string]string, len(keys)+2)
+	for _, key := range keys {
 		switch {
 		case slices.Contains(stewardLogFrameFields, key):
 			clean[key] = cleanText(wire[key])
@@ -140,111 +141,159 @@ func cleanFrameFields(wire map[string]string) map[string]interface{} {
 			clean[key] = redactText(wire[key], maxFieldValueBytes)
 		}
 	}
+	if !whole {
+		clean[fieldsTruncatedField] = "true"
+	}
 	return clean
 }
 
-// mapLogEntry converts a transport-layer LogEntry proto to a loggingInterfaces.LogEntry.
-// peerID (CN-verified) is always stamped into Fields["steward_id"], overriding
-// any wire-supplied value so events are attributable per steward. TenantID is
-// always the server-derived registry value. Message and fields are redacted and
-// sanitized.
-func mapLogEntry(entry *transportpb.LogEntry, peerID, tenantID string) loggingInterfaces.LogEntry {
-	fields := cleanFrameFields(entry.GetFields())
-	// Stamp CN-verified steward identity (overrides any wire-supplied steward_id).
-	fields["steward_id"] = peerID
+// mapEvent converts an event to its stored form.
+func mapEvent(entry *transportpb.LogEntry, now time.Time) timeseries.LogEntry {
+	return mapFrame(entry, now, maxEventMessageBytes)
+}
 
-	// An invalid time cannot be encoded by the log provider, and an entry from
-	// the future would stay the newest one of every answer.
-	now := time.Now()
-	ts := now
-	if wire := entry.GetTimestamp(); wire != nil && wire.IsValid() {
-		ts = wire.AsTime()
-		if ts.After(now.Add(maxClockLead)) {
-			fields[reportedTimeField] = ts.Format(time.RFC3339Nano)
-			ts = now
+// mapFrame converts what events and log frames have in common. The caller stores
+// it under the peer's verified identity and tenant: what the frame says about
+// either is not used. Message and fields are redacted and sanitized.
+func mapFrame(entry *transportpb.LogEntry, now time.Time, messageLimit int) timeseries.LogEntry {
+	fields := cleanFrameFields(entry.GetFields())
+	delete(fields, "steward_id")
+
+	// An entry from the future would stay the newest one of every answer.
+	at := now
+	if wire := entry.GetTimestamp(); wire != nil && wire.IsValid() && !wire.AsTime().IsZero() {
+		at = wire.AsTime()
+		if at.After(now.Add(maxClockLead)) {
+			fields[reportedTimeField] = at.Format(time.RFC3339Nano)
+			at = now
 		}
 	}
-
-	// The database log provider refuses an empty message and a longer
-	// correlation_id, and with it the whole batch.
-	limit := maxEventMessageBytes
-	if _, isLog := entry.GetFields()[logging.StewardLogFieldKind]; isLog {
-		limit = maxLogMessageBytes
-	}
-	message := redactText(entry.GetMessage(), limit)
-	if message == "" {
-		message = "(no message)"
-	}
-
-	return loggingInterfaces.LogEntry{
-		Timestamp:     ts,
+	return timeseries.LogEntry{
+		Source:        timeseries.LogSourceEvent,
+		Kind:          timeseries.LogKindEntry,
+		Time:          at,
+		Received:      now,
 		Level:         mapSeverityToLevel(entry.GetLevel()),
-		Message:       message,
-		TenantID:      tenantID,
-		CorrelationID: truncateRunes(cleanText(entry.GetCorrelationId()), maxColumnRunes),
+		Message:       redactText(entry.GetMessage(), messageLimit),
+		CorrelationID: cleanText(entry.GetCorrelationId()),
 		Fields:        fields,
 	}
 }
 
-// mapLogFrame maps a frame that carries log_kind. ok is false for a frame the
-// controller cannot read: an unknown kind or source, or an unreadable time in a
-// watermark or gap. now bounds the time a watermark may claim.
-func mapLogFrame(entry *transportpb.LogEntry, peerID, tenantID string, now time.Time) (loggingInterfaces.LogEntry, bool) {
-	mapped := mapLogEntry(entry, peerID, tenantID)
+// logFrame is what one log frame adds to the store: entries, or the time up to
+// which its source has arrived.
+type logFrame struct {
+	source     timeseries.LogSource
+	entries    []timeseries.LogEntry
+	through    time.Time
+	unreadable bool
+}
+
+// mapLogFrame maps a frame that carries log_kind. A frame that cannot be read is
+// a gap, so that the log does not look complete over it.
+func mapLogFrame(entry *transportpb.LogEntry, now time.Time) logFrame {
 	wire := entry.GetFields()
+	mapped := mapFrame(entry, now, maxLogMessageBytes)
+	mapped.Epoch = cleanText(wire[logging.StewardLogFieldEpoch])
+	seq, seqErr := strconv.ParseUint(wire[logging.StewardLogFieldSeq], 10, 64)
+	mapped.Seq = seq
 
-	source := wire[logging.StewardLogFieldSource]
-	if source != logging.StewardLogSourceSteward && source != logging.StewardLogSourceLauncher {
-		return mapped, false
+	switch wire[logging.StewardLogFieldSource] {
+	case logging.StewardLogSourceSteward:
+		mapped.Source = timeseries.LogSourceSteward
+	case logging.StewardLogSourceLauncher:
+		mapped.Source = timeseries.LogSourceLauncher
+	default:
+		return unreadableFrame(mapped, timeseries.LogSourceSteward, timeseries.LogSourceLauncher)
 	}
-	if !readStewardLogKind(wire, mapped.Fields, now) {
-		return mapped, false
+	if seqErr != nil || len(mapped.Epoch) > timeseries.MaxLogIDLength {
+		// Without its own identity a frame would be taken for a copy of another one,
+		// and a batch with a long epoch would be refused each time it is sent.
+		mapped.Epoch = ""
+		return unreadableFrame(mapped, mapped.Source)
 	}
+	frame := logFrame{source: mapped.Source}
 
+	switch wire[logging.StewardLogFieldKind] {
+	case logging.StewardLogKindEntry:
+		frame.entries = []timeseries.LogEntry{logEntryFrame(mapped, wire)}
+	case logging.StewardLogKindGap:
+		gap, ok := logGapFrame(mapped, wire, now)
+		if !ok {
+			return unreadableFrame(mapped, mapped.Source)
+		}
+		frame.entries = []timeseries.LogEntry{gap}
+	case logging.StewardLogKindWatermark:
+		through, ok := frameTime(wire, logging.StewardLogFieldThrough, now)
+		if !ok {
+			return unreadableFrame(mapped, mapped.Source)
+		}
+		frame.through = through
+	default:
+		return unreadableFrame(mapped, mapped.Source)
+	}
+	return frame
+}
+
+// logEntryFrame completes an entry of the log. The frame fields become columns.
+func logEntryFrame(mapped timeseries.LogEntry, wire map[string]string) timeseries.LogEntry {
 	switch level := wire[logging.StewardLogFieldLevel]; level {
 	case "DEBUG", "INFO", "WARN", "ERROR", "FATAL":
 		mapped.Level = level
 	}
-	if component, ok := mapped.Fields[logging.StewardLogFieldComponent].(string); ok {
-		mapped.Component = truncateRunes(cleanText(component), maxColumnRunes)
-	} else {
-		mapped.Component = source
+	mapped.Component = mapped.Fields[logging.StewardLogFieldComponent]
+	if mapped.Component == "" {
+		mapped.Component = string(mapped.Source)
 	}
-	mapped.ServiceName = source
-	mapped.Fields["service_name"] = source
-	return mapped, true
+	mapped.Component = truncateRunes(cleanText(mapped.Component), maxComponentRunes)
+	for _, name := range append(slices.Clone(stewardLogFrameFields), logging.StewardLogFieldComponent) {
+		delete(mapped.Fields, name)
+	}
+	return mapped
 }
 
-// frameTime reads a time field of a frame and stores it in UTC: an offset that
-// time.Parse accepts may be one that no JSON encoder does.
-func frameTime(wire map[string]string, stored map[string]interface{}, key string) (time.Time, bool) {
+// logGapFrame reads a gap; ok is false when its times cannot be read.
+func logGapFrame(mapped timeseries.LogEntry, wire map[string]string, now time.Time) (gap timeseries.LogEntry, ok bool) {
+	from, fromOK := frameTime(wire, logging.StewardLogFieldGapFrom, now)
+	to, toOK := frameTime(wire, logging.StewardLogFieldGapTo, now)
+	count, _ := strconv.ParseUint(wire[logging.StewardLogFieldGapCount], 10, 63)
+	return gapEntry(mapped, from, to, count), fromOK && toOK
+}
+
+// gapEntry is the stored form of a gap.
+func gapEntry(mapped timeseries.LogEntry, from, to time.Time, count uint64) timeseries.LogEntry {
+	mapped.Kind = timeseries.LogKindGap
+	mapped.Time = to
+	mapped.Message = ""
+	mapped.Fields = map[string]string{
+		logging.StewardLogFieldGapFrom:  from.Format(time.RFC3339Nano),
+		logging.StewardLogFieldGapTo:    to.Format(time.RFC3339Nano),
+		logging.StewardLogFieldGapCount: strconv.FormatUint(count, 10),
+	}
+	return mapped
+}
+
+// unreadableFrame records a frame as a gap of one entry in each of sources.
+func unreadableFrame(mapped timeseries.LogEntry, sources ...timeseries.LogSource) logFrame {
+	frame := logFrame{unreadable: true}
+	for _, source := range sources {
+		gap := gapEntry(mapped, mapped.Time, mapped.Time, 1)
+		gap.Source = source
+		frame.entries = append(frame.entries, gap)
+	}
+	return frame
+}
+
+// frameTime reads a time field of a frame in UTC. A time after now is now.
+func frameTime(wire map[string]string, key string, now time.Time) (time.Time, bool) {
 	t, err := time.Parse(time.RFC3339, wire[key])
-	if t = t.UTC(); err != nil || t.Year() < 1 || t.Year() > 9999 {
+	if t = t.UTC(); err != nil || t.IsZero() || t.Year() < 1 || t.Year() > 9999 {
 		return time.Time{}, false
 	}
-	stored[key] = t.Format(time.RFC3339Nano)
-	return t, true
-}
-
-// readStewardLogKind checks the kind of a log frame and the times it carries. A
-// watermark later than now is stored as now.
-func readStewardLogKind(wire map[string]string, stored map[string]interface{}, now time.Time) bool {
-	switch wire[logging.StewardLogFieldKind] {
-	case logging.StewardLogKindEntry:
-		return true
-	case logging.StewardLogKindWatermark:
-		through, ok := frameTime(wire, stored, logging.StewardLogFieldThrough)
-		if ok && through.After(now) {
-			stored[logging.StewardLogFieldThrough] = now.UTC().Format(time.RFC3339Nano)
-		}
-		return ok
-	case logging.StewardLogKindGap:
-		_, fromOK := frameTime(wire, stored, logging.StewardLogFieldGapFrom)
-		_, toOK := frameTime(wire, stored, logging.StewardLogFieldGapTo)
-		return fromOK && toOK
-	default:
-		return false
+	if t.After(now) {
+		return now.UTC(), true
 	}
+	return t, true
 }
 
 // mapSeverityToLevel converts a transport Severity to a logging level string.

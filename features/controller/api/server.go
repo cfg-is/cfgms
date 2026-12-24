@@ -67,6 +67,7 @@ import (
 	blob "github.com/cfgis/cfgms/pkg/storage/interfaces/blob"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
+	"github.com/cfgis/cfgms/pkg/storage/interfaces/timeseries"
 	"github.com/cfgis/cfgms/pkg/storage/sqlitefile"
 	"github.com/cfgis/cfgms/pkg/transport/registry"
 )
@@ -166,7 +167,7 @@ type Server struct {
 	repair                          *repairDelivery                          // Issue #5726: signer, chain builder and sender of repair requests; nil disables repair
 	popVerifier                     PoPVerifier                              // Issue #2096: injectable for revoked-before-PoP testing
 	isolationEngine                 *tenantsecurity.TenantIsolationEngine    // Issue #2123: tenant isolation enforcement for scoped API keys
-	stewardEventLoggingManager      *logging.LoggingManager                  // Issue #2139: dedicated sink for steward events; queried by handleGetStewardLogs (S6)
+	stewardLogStore                 timeseries.LogStore                      // Issues #2139, #7443: logs that stewards send, read by handleGetStewardLogs
 	sessionManager                  session.Manager                          // Issue #2232: admin session token issuance/revocation
 	sessionCfg                      session.Config                           // Issue #2232: session lifecycle tunables (idle TTL, absolute cap, grace window)
 	webSessionManager               session.Manager                          // Issue #2492: second session manager for browser cookie auth (ADR-018 §1,2)
@@ -2569,21 +2570,20 @@ func (s *Server) SetBatchJobExecutor(exec jobExecutor) {
 	s.batchJobExecutor = exec
 }
 
-// GetStewardEventLoggingManager returns the steward-event LoggingManager used
-// by handleGetStewardLogs, or nil when none is wired.
-func (s *Server) GetStewardEventLoggingManager() *logging.LoggingManager {
+// GetStewardLogStore returns the store that handleGetStewardLogs reads, or nil
+// when none is wired.
+func (s *Server) GetStewardLogStore() timeseries.LogStore {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.stewardEventLoggingManager
+	return s.stewardLogStore
 }
 
-// SetStewardEventLoggingManager injects the dedicated steward-event
-// LoggingManager. Call after New() and before Start(). The manager is used by
-// handleGetStewardLogs (S6) to serve per-steward event queries.
-func (s *Server) SetStewardEventLoggingManager(m *logging.LoggingManager) {
+// SetStewardLogStore injects the store of the logs that stewards send. Call after
+// New() and before Start().
+func (s *Server) SetStewardLogStore(store timeseries.LogStore) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.stewardEventLoggingManager = m
+	s.stewardLogStore = store
 }
 
 // SetTelemetryHandler wires the telemetry fan-out WebSocket handler and lazily

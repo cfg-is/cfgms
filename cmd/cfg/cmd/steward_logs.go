@@ -69,8 +69,8 @@ Examples:
   # Warnings and errors of Linux hosts
   cfg steward logs os:linux --level WARN,ERROR,FATAL
 
-  # One module over the last hour
-  cfg steward logs web-01 --since 1h --module file
+  # The log text (not the events) of one component over the last hour
+  cfg steward logs web-01 --since 1h --module execution
 
   # The launcher log in a time range
   cfg steward logs web-01 --source launcher --since 2026-01-05T08:00:00Z --until 2026-01-05T12:00:00Z`,
@@ -85,7 +85,7 @@ func init() {
 	f.StringVar(&stewardLogsUntil, "until", "", "Newest time: a duration ago (e.g. 30m) or an RFC 3339 time")
 	f.StringVar(&stewardLogsLevel, "level", "", "Log levels, comma separated (DEBUG, INFO, WARN, ERROR, FATAL)")
 	f.StringVar(&stewardLogsSource, "source", "all", "Sources, comma separated (steward, launcher, events, all)")
-	f.StringVar(&stewardLogsModule, "module", "", "Filter by module name")
+	f.StringVar(&stewardLogsModule, "module", "", "Component of a log entry; events have none and are left out")
 	f.BoolVar(&stewardLogsJSON, "json", false, "Emit raw JSON output instead of human-readable text")
 }
 
@@ -119,7 +119,7 @@ type stewardLogSource struct {
 type stewardLogCompleteness struct {
 	LastSeen    string                      `json:"last_seen"`
 	WindowStart string                      `json:"window_start"`
-	HeldSince   string                      `json:"held_since"`
+	Removed     string                      `json:"removed_through"`
 	Truncated   bool                        `json:"truncated"`
 	Sources     map[string]stewardLogSource `json:"sources"`
 }
@@ -379,10 +379,18 @@ func formatStewardLogEntry(e *stewardLogEntry) string {
 	for _, k := range keys {
 		parts = append(parts, k+"="+stewardLogFieldText(e.Fields[k]))
 	}
-	for i := range parts {
-		parts[i] = logging.SanitizeLogValue(parts[i])
-	}
-	return escapeInvisible(strings.Join(parts, " "))
+	return escapeInvisible(oneLine(strings.Join(parts, " ")))
+}
+
+// oneLine replaces every control character and does not shorten s: the controller
+// already bounds an entry, and what it holds is shown whole.
+func oneLine(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return '_'
+		}
+		return r
+	}, strings.ToValidUTF8(s, "?"))
 }
 
 // stewardLogFieldText is a string field as it is and any other value as JSON.
@@ -414,9 +422,9 @@ func printStewardLogCompleteness(w io.Writer, name string, answer stewardLogAnsw
 	if c.WindowStart != "" {
 		say("Entries shown start no earlier than %s.", logging.SanitizeLogValue(c.WindowStart))
 	}
-	if heldLater(c.HeldSince, c.WindowStart) {
-		say("The controller's log store starts at %s: what arrived before is no longer there.",
-			logging.SanitizeLogValue(c.HeldSince))
+	if removedInside(c.Removed, c.WindowStart) {
+		say("Entries up to %s may be missing: the controller keeps a limited log of each steward and removed the oldest.",
+			logging.SanitizeLogValue(c.Removed))
 	}
 	printStewardLogSources(say, c.Sources)
 	if c.LastSeen != "" {
@@ -425,16 +433,16 @@ func printStewardLogCompleteness(w io.Writer, name string, answer stewardLogAnsw
 		say("The controller has no record of when this steward was last seen.")
 	}
 	if c.Truncated {
-		say("The list is cut: older entries or gaps are left out. Raise --tail (now %d) or narrow the range.", stewardLogsTail)
+		say("The list is cut: older entries or gaps are left out. Raise --tail (now %d) or narrow the time range.", stewardLogsTail)
 	}
 }
 
-// heldLater reports whether the log store starts inside the window, so that the
-// window is not covered in full.
-func heldLater(heldSince, windowStart string) bool {
-	held, heldErr := time.Parse(time.RFC3339, heldSince)
+// removedInside reports whether the controller removed entries that lie in the
+// window.
+func removedInside(removedThrough, windowStart string) bool {
+	removed, removedErr := time.Parse(time.RFC3339, removedThrough)
 	start, startErr := time.Parse(time.RFC3339, windowStart)
-	return heldErr == nil && startErr == nil && held.After(start)
+	return removedErr == nil && startErr == nil && !removed.Before(start)
 }
 
 // requestedLogSources are the log sources the controller reports completeness for.

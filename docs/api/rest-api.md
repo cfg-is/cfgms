@@ -286,7 +286,7 @@ Return what the controller holds of a steward's log, and how complete it is. Per
 | `level` | Comma list of `DEBUG`, `INFO`, `WARN`, `ERROR`, `FATAL`. Exact match. | all |
 | `since` | Go duration before now (`1h`) or RFC 3339 time. | see below |
 | `until` | Go duration before now or RFC 3339 time. | no upper bound |
-| `module` | Component name, at most 128 characters. | all |
+| `module` | Component of a log entry, at most 128 characters. Events have no component and never match. | all |
 
 Without `since`, the window is the 24 hours that end at `until`. Without `until` too, it is the 24 hours that end now, or, when the newest matching entry is older than that, the 24 hours that end at that entry, so a steward that is long offline still shows its last log. An invalid value, or a `since` later than `until`, is `400` `INVALID_PARAMETER`.
 
@@ -296,17 +296,16 @@ Without `since`, the window is the 24 hours that end at `until`. Without `until`
     "events": [
       {
         "correlation_id": "evt-1",
-        "detection": {"timestamp": "2026-01-12T10:00:00Z", "level": "WARN", "message": "drift detected", "component": "file", "source": "event"},
-        "outcome": {"timestamp": "2026-01-12T10:00:02Z", "level": "INFO", "message": "converged", "source": "event"}
+        "detection": {"timestamp": "2026-01-12T10:00:00Z", "level": "INFO", "message": "convergence detection", "source": "event", "fields": {"event_kind": "detection", "resource_id": "motd"}},
+        "outcome": {"timestamp": "2026-01-12T10:00:02Z", "level": "INFO", "message": "convergence outcome", "source": "event", "fields": {"event_kind": "outcome", "action": "applied"}}
       },
       {
-        "detection": {"timestamp": "2026-01-12T10:01:00Z", "level": "DEBUG", "message": "heartbeat sent", "component": "transport", "source": "steward", "fields": {"log_kind": "entry", "log_source": "steward", "log_seq": "118", "session": "s-1", "steward_id": "stw-1"}}
+        "detection": {"timestamp": "2026-01-12T10:01:00Z", "level": "DEBUG", "message": "heartbeat sent", "component": "transport", "source": "steward", "fields": {"session": "s-1"}}
       }
     ],
     "completeness": {
       "last_seen": "2026-01-12T10:02:00Z",
       "window_start": "2026-01-11T10:02:00Z",
-      "held_since": "2026-01-01T00:00:00Z",
       "truncated": false,
       "sources": {
         "steward": {"through": "2026-01-12T10:01:30Z", "gaps": [{"from": "2026-01-12T01:00:00Z", "to": "2026-01-12T02:00:00Z", "count": 120}]},
@@ -317,10 +316,10 @@ Without `since`, the window is the 24 hours that end at `until`. Without `until`
 }
 ```
 
-- `source` of an event is `steward`, `launcher` or `event`. An event record pairs the two events of one `correlation_id`; `pending_outcome: true` means the answer holds only the first; it is not set with a `level` filter, which may have left the outcome out. A log entry is always a record of its own.
-- Secrets that the controller recognises are replaced with `[REDACTED]` before an entry is stored. The message of a log entry is kept up to 8 KiB, that of an event up to 48 KiB, and one field up to 8 KiB; a longer one ends in `[truncated]`.
+- `source` of an event is `steward`, `launcher` or `event`. An event record pairs the two events of one `correlation_id`; `pending_outcome: true` means the answer holds only the first; it is not set with a `level`, `module` or `until` filter, which may have left the outcome out. A log entry is always a record of its own.
+- Secrets that the controller recognises are replaced with `[REDACTED]` before an entry is stored. The message of a log entry is kept up to 8 KiB, that of an event up to 48 KiB, and one field up to 8 KiB; a longer one ends in `[truncated]`. The fields of one entry are kept up to 16 KiB together; when some were left out, the entry has the field `fields_truncated`.
 - `last_seen` is omitted for a steward never seen. `truncated` says that older matches or gaps were left out.
-- `held_since` is when the oldest file of the controller's log store was begun. What arrived before is no longer there. It is omitted when the store does not say.
+- The controller keeps a limited log of each steward: for each source (steward, launcher, events) at most 50,000 entries, 32 MiB and 90 days since arrival. The oldest entries are removed first. `removed_through` is the time up to which entries of the requested sources may have been removed; it is omitted when none was.
 - `sources` holds the requested log sources. `through` is the time up to which the controller holds that source; it is omitted when the steward has not confirmed a time for it, also when some of its entries are held. `gaps` lists the spans in the window that the endpoint dropped before it could send them.
 
 #### POST /api/v1/stewards/{id}/auth/refresh
@@ -1084,9 +1083,9 @@ Every run now of a library script by a person carries that person's signature ov
 The run's stored origin records the verified signature (the execution reads do not return it). The run step checks it again when it starts the run: the script version, interpreter, signed values and controller-filled names it starts must be the signed ones and every device it targets must be one of the signed `targets`; otherwise the execution fails with nothing queued (`sign the run again`). It then copies the signature onto each queued command; a queued command's own origin and a relay grant never carry it. The controller sends the person's proof to every target and the steward verifies it itself:
 
 - A steward that is not locked receives the proof (`run_signature_*`, or `webauthn_*` with its roster manifest), the signed `targets`, `nonce` and `expires_at`, the signed parameter values plus, for each name in `controller_parameters`, the value the controller resolved for that device, and the names as `controller_parameters`; the publisher signature is still sent and verified. It is sent only when the steward declares it verifies a person's run (`person_run_verified_v1`); otherwise the job ends `run_unsupported` and nothing is sent. A device that resolves no value for a controller-filled parameter (an optional DNA-bound parameter it lacks) is sent none, and its steward runs the script without it, as a run no person signed would: the signature binds the names the controller fills, not that every device has a value. A value delivered under a name the person neither signed nor listed is still refused.
-- A locked steward that declares it can run a library script while locked receives the proof with exactly the signed parameter values. A locked target that cannot be sent the run ends its job with `locked_run_unsigned` or `locked_run_dna_parameter` ([Run fields for actions](#run-fields-for-actions)).
+- A locked steward that declares it can run a library script while locked receives the proof with exactly the signed parameter values. A locked target that cannot be sent the run ends its job with `locked_run_unsupported` (its version cannot run a library script while locked), `locked_run_unsigned`, `locked_run_dna_parameter` or `expired` ([Run fields for actions](#run-fields-for-actions)). Any library script run that is not a person's run now is refused for a locked steward (`refused`).
 
-A signature that expired before the run reached its steward, locked or not, is not sent: the job ends `expired` with `result_detail` `the person's signature for this run expired before it reached the steward; start the run again`. A person's run is never retried, even for an idempotent script: the person signed one attempt and its nonce is spent, so a failed attempt ends the job with that attempt's result. A queue entry of a person's run that carries no readable signature (a retry copy, which keeps the operator principal and drops the signature, or a damaged record) is never sent, to a locked or an unlocked steward: the job ends `not_delivered` (a retry's text says an earlier attempt ran).
+A signature that expired before the run reached its steward, locked or not, is not sent: the job ends `expired` with `result_detail` `the person's signature for this run expired before it reached the steward; start the run again`. A person's run is never retried, even for an idempotent script: the person signed one attempt and its nonce is spent, so a failed attempt ends the job with that attempt's result. A queue entry of a person's run that carries no readable signature (a retry copy, which keeps the operator principal and drops the signature, or a damaged record) is never sent, to a locked or an unlocked steward: the job ends `not_delivered` for an unlocked steward and `locked_run_unsigned` for a locked one that can run library scripts (a retry ends `failed` with a text that says an earlier attempt ran, without that code).
 
 #### GET /api/v1/scripts/{id}/versions/{version}/run-workflow
 
@@ -1437,17 +1436,22 @@ A script job whose `execute_script` the steward refused on receipt (for example 
 `invalid_command`). Only the controller assigns `rejected`; nothing ran on the device, and the
 execution is not sent again. Run the command again once the cause is fixed.
 
-A library script job for a locked-down steward whose version cannot run a library script while
+A locked-down steward is sent a library script only for a person's run now. Any other library
+script job for it (a schedule, event, trigger's run now or API key run, a retry of an idempotent one
+included) ends `failed` with `result_code` `refused` and `result_detail` `refused: locked down`. For a
+first attempt nothing was sent. For a retry only the retry was not sent: an earlier attempt of the job
+was sent before the steward was locked, ran on the device and failed (that attempt may still have been
+running when the steward was locked).
+
+A person's run now job for a locked-down steward whose version cannot run a library script while
 locked ends `failed` with `result_code` `locked_run_unsupported`, exit code 1, and that text as
 `result_detail` and `stderr`. Only the controller assigns `locked_run_unsupported`; a steward cannot
 report it. Nothing was sent to the device and the execution is not sent again: update the steward,
-then run the script again. The retry of an idempotent run that the steward cannot run while locked
-ends `failed` without that code, because an earlier attempt ran.
+then run the script again.
 
-A library script job for a locked-down steward that can run a library script while locked, but whose
-run carries no person's run signature naming that steward (any run that is not a person's signed
-run now: a schedule, event or grant run, or a run now without a `run_signature` or signed for other
-targets), ends `failed` with `result_code` `locked_run_unsigned` and `result_detail` `a locked
+A person's run now job for a locked-down steward that can run a library script while locked, but whose
+queue entry carries no readable person's run signature naming that steward (or a passkey signature
+with no roster manifest for it), ends `failed` with `result_code` `locked_run_unsigned` and `result_detail` `a locked
 steward runs a library script only when the person who runs it signs that run`. A signed run whose
 signature expired (its `expires_at`, at most 5 minutes after signing, passed) before the controller
 could send it to its steward, locked or not, is not a locked-steward refusal: it ends `failed` with
@@ -1457,9 +1461,7 @@ script that declares a DNA-bound parameter (a `dna_path`, or an admin DNA bindin
 `result_code` `locked_run_dna_parameter` and `result_detail` `a DNA-bound parameter cannot be signed
 for a locked steward`: the person cannot sign a value the controller resolves per device. Only the
 controller assigns either code; a steward cannot report it. Nothing was sent to the device and the
-execution is not sent again. The retry of an idempotent run no person signed (for example a
-schedule's, whose earlier attempt ran before the steward was locked) ends `failed` without the code,
-because an earlier attempt ran. A person's run is never retried.
+execution is not sent again. A person's run is never retried.
 
 A person's run now of a library script to a steward that is not locked and whose version does not
 declare it verifies a person's run (`person_run_verified_v1`) ends `failed` with `result_code`
@@ -1511,7 +1513,7 @@ script job is open, `dispatched_at` is the time its command was first handed to 
 absent until then.
 
 A job whose run's origin was revoked while its command waited in the queue (the person or API key
-that started the run is disabled, deleted or no longer holds `steward:execute-scripts` in the run
+that started the run is disabled, deleted or no longer holds `workflow:execute` in the run
 tenant; for a run started by an automation grant, the grant is revoked or expired) also ends `failed`
 with `result_code` `not_delivered`; nothing was sent to the device, and `stderr` reads
 `not delivered: the run's origin was revoked` (the specific reason is logged, not shown). The

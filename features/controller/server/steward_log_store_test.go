@@ -3,16 +3,12 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
 	"io"
-	"os"
-	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -26,7 +22,7 @@ import (
 	cfgcert "github.com/cfgis/cfgms/pkg/cert"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
-	"github.com/cfgis/cfgms/pkg/logging/interfaces"
+	"github.com/cfgis/cfgms/pkg/storage/interfaces/timeseries"
 )
 
 type stewardEventTestStream struct {
@@ -81,103 +77,38 @@ func stewardEventTestConfig(dir string) *config.Config {
 	}
 }
 
-// TestNew_WiresSharedStewardEventManager constructs the server the way
-// production does (New, no setters) and verifies the log-stream handler and the
-// REST API share one non-nil manager, that an entry streamed through the
-// handler is queryable via that manager, and that Stop persists it.
-func TestNew_WiresSharedStewardEventManager(t *testing.T) {
+// TestNew_WiresOneLogStore constructs the server the way production does (New, no
+// setters) and verifies that the log-stream handler and the REST API share the
+// store of the storage provider, and that an entry survives a restart.
+func TestNew_WiresOneLogStore(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	srv, err := New(stewardEventTestConfig(dir), logging.NewNoopLogger())
 	require.NoError(t, err)
-	stopped := false
-	t.Cleanup(func() {
-		if !stopped {
-			_ = srv.Stop()
-		}
-	})
 
-	mgr := srv.GetStewardEventManager()
-	require.NotNil(t, mgr, "New must construct the steward-event manager; nil discards all steward logs")
-	assert.Same(t, mgr, srv.GetAPIServer().GetStewardEventLoggingManager(),
-		"the log-stream handler and the REST API must share one manager instance")
+	store := srv.GetAPIServer().GetStewardLogStore()
+	require.NotNil(t, store)
+	assert.Same(t, srv.storageManager.GetLogStore(), store)
 
 	const stewardID = "steward-4857"
-	const msg = "wiring-marker-4857"
-	h := srv.newLogStreamHandler()
-	require.NoError(t, h.HandleGRPC(&stewardEventTestStream{
+	require.NoError(t, srv.controllerService.RegisterSteward(stewardID, "tenant-a", "", "active"))
+	require.NoError(t, srv.newLogStreamHandler().HandleGRPC(&stewardEventTestStream{
 		ctx: stewardEventPeerContext(t, stewardID),
 		entries: []*transportpb.LogEntry{{
 			StewardId: stewardID,
 			Level:     transportpb.Severity_SEVERITY_INFO,
-			Message:   msg,
+			Message:   "wiring-marker-4857",
 			Timestamp: timestamppb.Now(),
 		}},
 	}))
-
 	require.NoError(t, srv.Stop())
-	stopped = true
 
-	files, err := filepath.Glob(filepath.Join(dir, "steward-events", "*"))
-	require.NoError(t, err)
-	require.NotEmpty(t, files, "steward events must be written under the data root")
-	found := false
-	for _, f := range files {
-		b, readErr := os.ReadFile(f) // #nosec G304 -- test-owned temp dir
-		require.NoError(t, readErr)
-		if containsBytes(b, msg) {
-			found = true
-		}
-	}
-	assert.True(t, found, "entry accepted before Stop must be flushed to durable storage")
-}
-
-func containsBytes(b []byte, s string) bool { return bytes.Contains(b, []byte(s)) }
-
-// TestNew_FailsWhenStewardEventManagerCannotBeBuilt verifies startup fails
-// loudly instead of leaving the manager nil.
-func TestNew_FailsWhenStewardEventManagerCannotBeBuilt(t *testing.T) {
-	t.Parallel()
-	cfg := stewardEventTestConfig(t.TempDir())
-	cfg.Logging = &config.LoggingConfig{
-		Provider: "no-such-provider",
-		Config:   map[string]interface{}{"x": "y"},
-	}
-	srv, err := New(cfg, logging.NewNoopLogger())
-	require.Error(t, err)
-	assert.Nil(t, srv)
-	assert.Contains(t, err.Error(), "steward event")
-}
-
-// The controller's log level must not drop what a steward sent: the entry is
-// acknowledged, so it has to be stored.
-func TestNew_StewardEventManagerKeepsEntriesBelowControllerLogLevel(t *testing.T) {
-	t.Parallel()
-	cfg := stewardEventTestConfig(t.TempDir())
-	cfg.LogLevel = "warn"
-	srv, err := New(cfg, logging.NewNoopLogger())
+	srv, err = New(stewardEventTestConfig(dir), logging.NewNoopLogger())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = srv.Stop() })
-
-	const stewardID = "steward-7443"
-	stream := &stewardEventTestStream{ctx: stewardEventPeerContext(t, stewardID)}
-	for _, level := range []string{"DEBUG", "INFO"} {
-		stream.entries = append(stream.entries, &transportpb.LogEntry{
-			StewardId: stewardID,
-			Message:   "kept-" + level,
-			Timestamp: timestamppb.Now(),
-			Fields: map[string]string{
-				logging.StewardLogFieldKind:   logging.StewardLogKindEntry,
-				logging.StewardLogFieldSource: logging.StewardLogSourceSteward,
-				logging.StewardLogFieldLevel:  level,
-			},
-		})
-	}
-	require.NoError(t, srv.newLogStreamHandler().HandleGRPC(stream))
-
-	entries, err := srv.GetStewardEventManager().QueryTimeRange(t.Context(), interfaces.TimeRangeQuery{
-		StartTime: time.Now().Add(-time.Hour), EndTime: time.Now().Add(time.Hour),
-	})
+	entries, err := srv.GetAPIServer().GetStewardLogStore().Query(t.Context(), timeseries.LogQuery{StewardID: stewardID, Limit: 10})
 	require.NoError(t, err)
-	assert.Len(t, entries, 2)
+	require.Len(t, entries, 1)
+	assert.Equal(t, "wiring-marker-4857", entries[0].Message)
+	assert.Equal(t, "tenant-a", entries[0].TenantID)
 }

@@ -21,9 +21,9 @@ const logsGapAnswer = `{"data":{"events":[
  {"detection":{"timestamp":"2026-12-24T09:00:00Z","level":"ERROR","message":"resource failed","component":"execution","source":"steward",
    "fields":{"resource":"motd","error":"open /etc/motd: permission denied","attempts":3,"log_kind":"entry","log_seq":7,"steward_id":"sw-aaa","service_name":"steward","component":"execution"}}},
  {"detection":{"timestamp":"2026-12-24T09:01:00Z","level":"INFO","message":"launcher started","source":"launcher"}},
- {"correlation_id":"c1","detection":{"timestamp":"2026-12-24T09:02:00Z","level":"WARN","message":"drift detected","component":"file","source":"event"},
-   "outcome":{"timestamp":"2026-12-24T09:02:05Z","level":"INFO","message":"drift corrected","component":"file","source":"event"}},
- {"correlation_id":"c2","detection":{"timestamp":"2026-12-24T09:03:00Z","level":"WARN","message":"drift detected","component":"service","source":"event"},
+ {"correlation_id":"c1","detection":{"timestamp":"2026-12-24T09:02:00Z","level":"WARN","message":"drift detected","source":"event"},
+   "outcome":{"timestamp":"2026-12-24T09:02:05Z","level":"INFO","message":"drift corrected","source":"event"}},
+ {"correlation_id":"c2","detection":{"timestamp":"2026-12-24T09:03:00Z","level":"WARN","message":"drift detected","source":"event"},
    "pending_outcome":true}
 ],"completeness":{"last_seen":"2026-12-24T09:30:00Z","window_start":"2026-12-23T10:00:00Z","truncated":true,
  "sources":{"steward":{"through":"2026-12-24T09:29:00Z","gaps":[{"from":"2026-12-24T08:00:00Z","to":"2026-12-24T08:10:00Z","count":12}]},
@@ -85,9 +85,9 @@ func TestStewardLogs_OutputWithGap(t *testing.T) {
 
 	assert.Equal(t, `2026-12-24T09:00:00Z ERROR steward execution resource failed attempts=3 error=open /etc/motd: permission denied resource=motd
 2026-12-24T09:01:00Z INFO launcher - launcher started
-2026-12-24T09:02:00Z WARN event file drift detected
-  outcome: 2026-12-24T09:02:05Z INFO event file drift corrected
-2026-12-24T09:03:00Z WARN event service drift detected
+2026-12-24T09:02:00Z WARN event - drift detected
+  outcome: 2026-12-24T09:02:05Z INFO event - drift corrected
+2026-12-24T09:03:00Z WARN event - drift detected
   outcome: pending
 `, stdout)
 	assert.Equal(t, `Completeness of host-a#sw-aaa:
@@ -96,7 +96,7 @@ func TestStewardLogs_OutputWithGap(t *testing.T) {
     gap: 12 entries missing between 2026-12-24T08:00:00Z and 2026-12-24T08:10:00Z.
   launcher log: the controller has not received this log, or only a part of it.
   Steward last seen 2026-12-24T09:30:00Z.
-  The list is cut: older entries or gaps are left out. Raise --tail (now 100) or narrow the range.
+  The list is cut: older entries or gaps are left out. Raise --tail (now 100) or narrow the time range.
 `, stderr)
 }
 
@@ -237,16 +237,16 @@ func TestStewardLogs_JSONEscapesInvisibleCharacters(t *testing.T) {
 	assert.JSONEq(t, answer, string(entries[0].Payload), "the value is unchanged")
 }
 
-func TestStewardLogs_SaysWhereTheLogStoreStarts(t *testing.T) {
-	const answer = `{"data":{"events":[],"completeness":{"window_start":"2026-12-23T10:00:00Z","held_since":"%s","sources":{}}}}`
-	for heldSince, want := range map[string]bool{
+func TestStewardLogs_SaysWhenTheControllerRemovedEntries(t *testing.T) {
+	const answer = `{"data":{"events":[],"completeness":{"window_start":"2026-12-23T10:00:00Z","removed_through":"%s","sources":{}}}}`
+	for removed, want := range map[string]bool{
 		"2026-12-24T01:00:00Z": true,
 		"2026-12-20T01:00:00Z": false,
 	} {
-		useLogsServer(t, oneSteward, answerWith(strings.Replace(answer, "%s", heldSince, 1)))
+		useLogsServer(t, oneSteward, answerWith(strings.Replace(answer, "%s", removed, 1)))
 		_, stderr, err := runLogs(t, "host-a")
 		require.NoError(t, err)
-		assert.Equal(t, want, strings.Contains(stderr, "log store starts at "+heldSince), stderr)
+		assert.Equal(t, want, strings.Contains(stderr, "Entries up to "+removed+" may be missing"), stderr)
 	}
 }
 
