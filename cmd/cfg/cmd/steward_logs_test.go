@@ -251,10 +251,11 @@ func TestStewardLogs_SaysWhenTheControllerRemovedEntries(t *testing.T) {
 }
 
 func TestStewardLogs_SaysThatEntriesAreWithheld(t *testing.T) {
-	useLogsServer(t, oneSteward, answerWith(`{"data":{"events":[],"completeness":{"withheld_before":"2026-12-24T01:00:00Z","sources":{}}}}`))
+	useLogsServer(t, oneSteward, answerWith(`{"data":{"events":[],"completeness":{"withheld_before":"2026-12-24T01:00:00Z","sources":{"steward":{"through":"2026-12-24T09:00:00Z","gaps":[{"from":"2026-12-24T01:00:00Z","to":"2026-12-24T02:00:00Z","count":0}]}}}}}`))
 	_, stderr, err := runLogs(t, "host-a")
 	require.NoError(t, err)
-	assert.Contains(t, stderr, "Some entries before 2026-12-24T01:00:00Z are not available to you.")
+	assert.Contains(t, stderr, "Entries before 2026-12-24T01:00:00Z may not be available to you.")
+	assert.Contains(t, stderr, "gap: an unknown number of entries missing between 2026-12-24T01:00:00Z and 2026-12-24T02:00:00Z.")
 }
 
 func TestStewardLogs_CompletenessPerStewardAndFailureNamed(t *testing.T) {

@@ -133,8 +133,8 @@ func (h *LogStreamHandler) incrementDropCounter(stewardID string) {
 //  1. Extracts the CN from the mTLS peer — fails closed if absent or empty.
 //  2. CN-matches every received LogEntry against the peer CN; mismatches return
 //     PermissionDenied without disclosing the peer CN in the error message.
-//  3. Derives TenantID server-side from the fleet registry; any wire-supplied
-//     tenant value is ignored to prevent a compromised steward from stamping
+//  3. Derives the tenant of each entry server-side from the steward's record and its
+//     tenant moves; any wire-supplied tenant value is ignored to prevent a compromised steward from stamping
 //     another tenant's events.
 //  4. Applies a per-steward token-bucket rate limit; entries above the limit are
 //     dropped (non-blocking) and counted per steward.

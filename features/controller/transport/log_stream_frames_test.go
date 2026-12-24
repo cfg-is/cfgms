@@ -16,7 +16,9 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	transportpb "github.com/cfgis/cfgms/api/proto/transport"
+	"github.com/cfgis/cfgms/features/controller/service"
 	"github.com/cfgis/cfgms/pkg/logging"
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces/timeseries"
 )
 
@@ -243,6 +245,115 @@ func TestLogStreamHandler_EntryFromTheFutureIsStoredAsNow(t *testing.T) {
 			assert.WithinDuration(t, time.Now(), e.Time, time.Minute)
 		}
 	}
+}
+
+// The times of a steward whose clock is wrong are corrected when it says its clock.
+func TestLogStreamHandler_WrongClockIsCorrected(t *testing.T) {
+	const ahead = 72 * time.Hour
+	store := newTestLogStore(t)
+	h := newTestLogStreamHandler(t, store, DefaultLogStreamConfig(), "s1")
+	written := time.Now().Add(-time.Hour).UTC()
+	reported := written.Add(ahead)
+	sent := []string{logging.StewardLogFieldSent, time.Now().Add(ahead).Format(time.RFC3339Nano)}
+
+	entry := testFrame("entry", entryFields(1, sent...))
+	entry.Timestamp = timestamppb.New(reported)
+	event := testFrame("event", map[string]string{sent[0]: sent[1]})
+	event.Timestamp = timestamppb.New(reported)
+	gap := testFrame("", entryFields(2, append(sent,
+		logging.StewardLogFieldKind, logging.StewardLogKindGap,
+		logging.StewardLogFieldGapFrom, reported.Add(-time.Hour).Format(time.RFC3339Nano),
+		logging.StewardLogFieldGapTo, reported.Format(time.RFC3339Nano),
+		logging.StewardLogFieldGapCount, "3")...))
+	through := testFrame("", entryFields(3, append(sent,
+		logging.StewardLogFieldKind, logging.StewardLogKindWatermark,
+		logging.StewardLogFieldThrough, reported.Format(time.RFC3339Nano))...))
+	streamFrames(t, h, entry, event, gap, through)
+
+	entries := heldEntries(t, store, "s1")
+	require.Len(t, entries, 3)
+	for _, e := range entries {
+		assert.WithinDuration(t, written, e.Time, time.Minute, e.Message)
+		assert.NotContains(t, e.Fields, logging.StewardLogFieldSent)
+		if e.Kind == timeseries.LogKindEntry {
+			assert.Equal(t, reported.Format(time.RFC3339Nano), e.Fields[reportedTimeField])
+			continue
+		}
+		from, to := gapSpan(e)
+		assert.Equal(t, time.Hour, to.Sub(from).Round(time.Second))
+	}
+	assert.WithinDuration(t, written, stewardLogStatus(t, store).Through, time.Minute)
+}
+
+func TestClockOffset(t *testing.T) {
+	now := time.Now()
+	for name, tc := range map[string]struct {
+		sent        string
+		known, want time.Duration
+	}{
+		"no clock":           {known: time.Hour, want: 0},
+		"unreadable clock":   {sent: "soon", want: 0},
+		"on its way":         {sent: now.Add(-10 * time.Second).Format(time.RFC3339Nano), want: 0},
+		"behind":             {sent: now.Add(-time.Hour).Format(time.RFC3339Nano), want: -time.Hour},
+		"stays with a delay": {sent: now.Add(time.Hour - time.Second).Format(time.RFC3339Nano), known: time.Hour, want: time.Hour},
+		"the clock was set":  {sent: now.Format(time.RFC3339Nano), known: time.Hour, want: 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := clockOffset(map[string]string{logging.StewardLogFieldSent: tc.sent}, now, tc.known)
+			assert.WithinDuration(t, now.Add(tc.want), now.Add(got), time.Millisecond)
+		})
+	}
+}
+
+// Each tenant learns only of its own part of a gap, and a gap that is sent again adds
+// nothing.
+func TestAssignTenants_GapOverMoves(t *testing.T) {
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	at := func(hours int) time.Time { return start.Add(time.Duration(hours) * time.Hour) }
+	tenancy := service.StewardTenancy{Current: "tenant-c", Moves: []business.StewardTenantMove{
+		{FromTenantID: "tenant-a", At: at(10)}, {FromTenantID: "tenant-b", At: at(20)},
+	}}
+	gap := gapEntry(timeseries.LogEntry{Source: timeseries.LogSourceSteward, Epoch: "a1b2", Seq: 7, Received: at(31)}, at(5), at(30), 9)
+
+	parts := assignTenants([]timeseries.LogEntry{gap}, tenancy)
+
+	require.Len(t, parts, 3)
+	for i, want := range []service.StewardTenure{
+		{TenantID: "tenant-a", From: at(5), To: at(10)},
+		{TenantID: "tenant-b", From: at(10), To: at(20)},
+		{TenantID: "tenant-c", From: at(20), To: at(30)},
+	} {
+		from, to := gapSpan(parts[i])
+		assert.Equal(t, want, service.StewardTenure{TenantID: parts[i].TenantID, From: from, To: to})
+		assert.Equal(t, "0", parts[i].Fields[logging.StewardLogFieldGapCount], "its size is not known")
+	}
+	assert.Equal(t, parts, assignTenants([]timeseries.LogEntry{gap}, tenancy))
+
+	store := newTestLogStore(t)
+	for range 2 {
+		require.NoError(t, store.Append(t.Context(), timeseries.LogBatch{StewardID: "s1", Entries: parts}))
+	}
+	assert.Len(t, heldEntries(t, store, "s1"), 3)
+}
+
+// A gap that ends now belongs to the present tenant, and an entry without a usable time
+// to the one before it.
+func TestAssignTenants_AfterAMove(t *testing.T) {
+	now := time.Now().UTC()
+	tenancy := service.StewardTenancy{Current: "tenant-b", Moves: []business.StewardTenantMove{
+		{FromTenantID: "tenant-a", At: now.Add(-time.Hour)},
+	}}
+	base := timeseries.LogEntry{Kind: timeseries.LogKindEntry, Time: now, Received: now}
+	known := base
+	known.Time = now.Add(-time.Minute)
+
+	assigned := assignTenants([]timeseries.LogEntry{gapEntry(base, now.Add(-time.Minute), now, 2), base, known}, tenancy)
+
+	require.Len(t, assigned, 3)
+	assert.Equal(t, "tenant-b", assigned[0].TenantID)
+	assert.Equal(t, "2", assigned[0].Fields[logging.StewardLogFieldGapCount])
+	assert.Equal(t, "tenant-a", assigned[1].TenantID)
+	assert.Equal(t, "tenant-b", assigned[2].TenantID)
 }
 
 // A field name that only becomes a frame field by cleaning is left out.

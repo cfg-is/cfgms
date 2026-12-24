@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -1226,10 +1227,46 @@ type StewardTenancy struct {
 	Moves   []business.StewardTenantMove
 }
 
+// unknownStewardTenant stands for the tenant that a steward left when its record named
+// none. It is no valid tenant ID, so no tenant's people read what is kept under it.
+const unknownStewardTenant = "?"
+
 // At returns the tenant the steward belonged to at time t.
 func (t StewardTenancy) At(at time.Time) string {
 	record := business.StewardRecord{TenantID: t.Current, TenantMoves: t.Moves}
 	return record.TenantAt(at)
+}
+
+// AtUnknownTime returns the tenant for an entry whose time is not known. After a move
+// that is the tenant before it: the entry may be older than the move.
+func (t StewardTenancy) AtUnknownTime() string {
+	if n := len(t.Moves); n > 0 {
+		return t.Moves[n-1].FromTenantID
+	}
+	return t.Current
+}
+
+// StewardTenure is a span of time in which a steward belonged to one tenant.
+type StewardTenure struct {
+	TenantID string
+	From, To time.Time
+}
+
+// Between returns the tenures from one time to another, oldest first. It is one tenure
+// when the steward did not move in between.
+func (t StewardTenancy) Between(from, to time.Time) []StewardTenure {
+	var tenures []StewardTenure
+	for _, move := range t.Moves {
+		if !from.Before(move.At) {
+			continue
+		}
+		if to.Before(move.At) {
+			break
+		}
+		tenures = append(tenures, StewardTenure{TenantID: move.FromTenantID, From: from, To: move.At})
+		from = move.At
+	}
+	return append(tenures, StewardTenure{TenantID: t.At(from), From: from, To: to})
 }
 
 // StewardTenancy reads the tenancy of a steward from its record, so a move made on
@@ -1264,7 +1301,12 @@ func (s *ControllerService) durableStewardTenancy(ctx context.Context, stewardID
 			return StewardTenancy{}, fmt.Errorf("steward record: %w", err)
 		}
 		if rec != nil {
-			tenancy.Moves = rec.TenantMoves
+			tenancy.Moves = slices.Clone(rec.TenantMoves)
+			for i := range tenancy.Moves {
+				if tenancy.Moves[i].FromTenantID == "" {
+					tenancy.Moves[i].FromTenantID = unknownStewardTenant
+				}
+			}
 		}
 	}
 	var err error

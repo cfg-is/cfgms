@@ -5,11 +5,13 @@ package transport
 import (
 	"context"
 	"errors"
+	"strconv"
 	"time"
 
 	"google.golang.org/protobuf/proto"
 
 	transportpb "github.com/cfgis/cfgms/api/proto/transport"
+	"github.com/cfgis/cfgms/features/controller/service"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces/timeseries"
 )
@@ -40,17 +42,20 @@ type logStreamIngest struct {
 	held     int                 // wire size of batch
 	missed   bool                // a frame was dropped or not stored
 	received int64               // frames to acknowledge
+	offset   time.Duration       // how far the steward's clock is ahead
 }
 
 // accept takes one frame that passed the peer check and the rate limit. A frame
 // without log_kind is an event; with it, it is a log frame. An error means that
 // an event was not stored: a steward learns that only when the stream fails.
 func (in *logStreamIngest) accept(ctx context.Context, entry *transportpb.LogEntry) error {
-	now := time.Now()
+	clock := frameClock{now: time.Now()}
+	clock.offset = clockOffset(entry.GetFields(), clock.now, in.offset)
+	in.offset = clock.offset
 	if _, isLog := entry.GetFields()[logging.StewardLogFieldKind]; !isLog {
 		// Stored at once: a stream of events stays open for as long as the
 		// steward is connected.
-		event := mapEvent(entry, now)
+		event := mapEvent(entry, clock)
 		if err := in.store(ctx, timeseries.LogBatch{Entries: []timeseries.LogEntry{event}}); err != nil {
 			in.warn("LogStream event not stored", "error", logging.SanitizeLogValue(err.Error()))
 			return err
@@ -59,7 +64,7 @@ func (in *logStreamIngest) accept(ctx context.Context, entry *transportpb.LogEnt
 		return nil
 	}
 
-	frame := mapLogFrame(entry, now)
+	frame := mapLogFrame(entry, clock)
 	// A watermark says that everything before it has arrived. After a missed
 	// frame that is not true; it is not counted, so the steward sends again.
 	if in.missed && !frame.through.IsZero() {
@@ -124,10 +129,48 @@ func (in *logStreamIngest) store(ctx context.Context, batch timeseries.LogBatch)
 		return errStewardNoTenant
 	}
 	batch.StewardID = in.peerID
-	for i := range batch.Entries {
-		batch.Entries[i].TenantID = tenancy.At(batch.Entries[i].Time)
-	}
+	batch.Entries = assignTenants(batch.Entries, tenancy)
 	return in.h.logStore.Append(storeCtx, batch)
+}
+
+// assignTenants gives each entry the tenant it belongs to.
+func assignTenants(entries []timeseries.LogEntry, tenancy service.StewardTenancy) []timeseries.LogEntry {
+	assigned := make([]timeseries.LogEntry, 0, len(entries))
+	for _, e := range entries {
+		switch {
+		case e.Kind == timeseries.LogKindGap:
+			assigned = append(assigned, splitGap(e, tenancy)...)
+		case timeIsUnknown(e):
+			e.TenantID = tenancy.AtUnknownTime()
+			assigned = append(assigned, e)
+		default:
+			e.TenantID = tenancy.At(e.Time)
+			assigned = append(assigned, e)
+		}
+	}
+	return assigned
+}
+
+// splitGap divides a gap over the tenants that the steward belonged to in it, so that
+// none learns when another one's entries were written or how many there were. How many
+// entries each part has is not known.
+func splitGap(gap timeseries.LogEntry, tenancy service.StewardTenancy) []timeseries.LogEntry {
+	tenures := tenancy.Between(gapSpan(gap))
+	if len(tenures) == 1 {
+		gap.TenantID = tenures[0].TenantID
+		return []timeseries.LogEntry{gap}
+	}
+	parts := make([]timeseries.LogEntry, len(tenures))
+	for i, tenure := range tenures {
+		part := gapEntry(gap, tenure.From, tenure.To, 0)
+		part.TenantID = tenure.TenantID
+		if i > 0 && gap.Epoch != "" {
+			// The parts are different records, the same ones when the gap is sent again.
+			part.Epoch = gap.Epoch + "/" + strconv.FormatInt(tenure.From.UnixMicro(), 10)
+		}
+		parts[i] = part
+	}
+	return parts
 }
 
 func (in *logStreamIngest) warn(msg string, kv ...interface{}) {

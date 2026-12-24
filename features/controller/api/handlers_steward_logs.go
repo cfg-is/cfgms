@@ -56,9 +56,10 @@ type stewardLogRecord struct {
 // stewardLogGap is a span of entries that the endpoint dropped before it could
 // send them.
 type stewardLogGap struct {
-	From  time.Time `json:"from"`
-	To    time.Time `json:"to"`
-	Count int64     `json:"count"`
+	From time.Time `json:"from"`
+	To   time.Time `json:"to"`
+	// Count is 0 when it is not known how many of the entries are of this span.
+	Count int64 `json:"count"`
 }
 
 // stewardLogSourceState says how complete the held log of one source is.
@@ -73,8 +74,9 @@ type stewardLogCompleteness struct {
 	WindowStart time.Time  `json:"window_start"`
 	// RemovedThrough is the time up to which the store's limits removed entries.
 	RemovedThrough *time.Time `json:"removed_through,omitempty"`
-	// WithheldBefore is set when the caller may not read some entries of the window
-	// that were written before this time, because the steward has moved since.
+	// WithheldBefore is set when entries of the window that were written before this
+	// time may be withheld: the steward then belonged to a tenant that the caller may
+	// not read.
 	WithheldBefore *time.Time                        `json:"withheld_before,omitempty"`
 	Truncated      bool                              `json:"truncated"`
 	Sources        map[string]*stewardLogSourceState `json:"sources"`
@@ -116,20 +118,22 @@ func (s *Server) handleGetStewardLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	store := s.GetStewardLogStore()
+	if store == nil {
+		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Log store not configured", "LOG_STORE_UNAVAILABLE")
+		return
+	}
+
 	response := newStewardLogsResponse(params, now)
 	response.Completeness.LastSeen = s.stewardLastSeen(r.Context(), stewardID)
-
-	// Without a store the controller holds nothing.
-	if store := s.GetStewardLogStore(); store != nil {
-		reader := stewardLogReader{ctx: r.Context(), store: store, stewardID: stewardID, params: params, access: access}
-		if err := reader.read(&response, now); err != nil {
-			s.logger.Error("Failed to query steward log store",
-				"steward_id", stewardIDForLog,
-				"error", logging.SanitizeLogValue(err.Error()),
-			)
-			s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to query steward log", "QUERY_ERROR")
-			return
-		}
+	reader := stewardLogReader{ctx: r.Context(), store: store, stewardID: stewardID, params: params, access: access}
+	if err := reader.read(&response, now); err != nil {
+		s.logger.Error("Failed to query steward log store",
+			"steward_id", stewardIDForLog,
+			"error", logging.SanitizeLogValue(err.Error()),
+		)
+		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to query steward log", "QUERY_ERROR")
+		return
 	}
 
 	s.writeSuccessResponse(w, response)
@@ -430,14 +434,15 @@ func (rd stewardLogReader) newestHeld() (time.Time, error) {
 	return entries[0].Time, nil
 }
 
-// readThrough sets how far each requested log reaches.
+// readThrough sets how far each requested log reaches. The store has one time for the
+// steward, whatever its tenant, so a time from before a withheld part is left out.
 func (rd stewardLogReader) readThrough(completeness *stewardLogCompleteness) error {
 	status, err := rd.store.Status(rd.ctx, rd.stewardID)
 	if err != nil {
 		return err
 	}
 	for _, source := range rd.params.logSources() {
-		if through := status[source].Through; !through.IsZero() {
+		if through := status[source].Through; through.After(rd.access.withheldBefore) {
 			completeness.Sources[string(source)].Through = &through
 		}
 	}
@@ -453,7 +458,7 @@ func (rd stewardLogReader) readRemoved(completeness *stewardLogCompleteness) err
 		return err
 	}
 	for _, source := range rd.params.sources {
-		if removed := status[source].RemovedThrough; !removed.IsZero() &&
+		if removed := status[source].RemovedThrough; removed.After(rd.access.withheldBefore) &&
 			(completeness.RemovedThrough == nil || removed.After(*completeness.RemovedThrough)) {
 			completeness.RemovedThrough = &removed
 		}

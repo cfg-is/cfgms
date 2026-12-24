@@ -365,6 +365,8 @@ paths:
           $ref: '#/components/responses/NotFound'
         '500':
           description: QUERY_ERROR, the log store could not be read
+        '503':
+          description: LOG_STORE_UNAVAILABLE, the storage provider has no log store
 
   /stewards/{stewardId}/config:
     get:
@@ -6373,8 +6375,9 @@ components:
               type: string
               format: date-time
               description: >
-                Some entries of the window that were written before this time are
-                not available to the caller. Omitted when there are none.
+                Entries of the window that were written before this time may be
+                withheld from the caller, because the steward then belonged to
+                another tenant.
             sources:
               type: object
               description: The requested log sources, keyed steward and launcher
@@ -6425,6 +6428,7 @@ components:
                 format: date-time
               count:
                 type: integer
+                description: How many entries are missing; 0 when that is not known
 
     StewardInfo:
       type: object

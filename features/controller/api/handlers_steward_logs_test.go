@@ -414,7 +414,6 @@ func TestStewardLogs_InvalidParameters(t *testing.T) {
 
 func TestStewardLogs_SiblingTenantRefused(t *testing.T) {
 	f := newStewardReadFixture(t)
-	setTestLogStore(t, f.server)
 	ingestStewardFrames(t, f.server, f.clientSteward, entryFrame("steward", 1, time.Now(), "client-line"))
 	read := func(tenantID string) *httptest.ResponseRecorder {
 		key := NewEphemeralTestKey(t, f.server, []string{"steward:read-logs"}, tenantID, 5*time.Minute)
@@ -435,7 +434,6 @@ func TestStewardLogs_SiblingTenantRefused(t *testing.T) {
 
 func TestStewardLogs_RootCallerNeedsCrossing(t *testing.T) {
 	f := newStewardReadFixture(t)
-	setTestLogStore(t, f.server)
 	ingestStewardFrames(t, f.server, f.clientSteward, entryFrame("steward", 1, time.Now(), "client-line"))
 	path, vars := "/api/v1/stewards/"+f.clientSteward+"/logs", map[string]string{"id": f.clientSteward}
 	operator := boundRootOperator("steward-logs-crossing")
@@ -473,7 +471,8 @@ func TestStewardLogs_EntriesFromBeforeAMoveStayWithTheOldTenant(t *testing.T) {
 	after := moved.TenantMoves[0].At.Add(time.Second)
 	ingestStewardFrames(t, server, id,
 		entryFrame("steward", 3, before.Add(time.Minute), "before, late"), event(before.Add(time.Minute), "event before, late"),
-		entryFrame("steward", 4, after, "after"), event(after, "event after"))
+		entryFrame("steward", 4, after, "after"), event(after, "event after"),
+		gapFrame("steward", 5, before, after, 9))
 
 	read := func(tenantID, query string) *httptest.ResponseRecorder {
 		key := NewEphemeralTestKey(t, server, []string{"steward:read-logs"}, tenantID, 5*time.Minute)
@@ -490,7 +489,10 @@ func TestStewardLogs_EntriesFromBeforeAMoveStayWithTheOldTenant(t *testing.T) {
 	assert.NotContains(t, rec.Body.String(), "source-tenant")
 	answer := decodeData[stewardLogsResponse](t, rec)
 	assert.ElementsMatch(t, []string{"after", "event after"}, logMessages(answer))
-	assert.Empty(t, answer.Completeness.Sources["steward"].Gaps, "the gap belongs to the old tenant")
+	gaps := answer.Completeness.Sources["steward"].Gaps
+	require.Len(t, gaps, 1, "the gap from before the move belongs to the old tenant")
+	assert.True(t, gaps[0].From.Equal(moved.TenantMoves[0].At), "the new tenant's part of the gap starts at the move")
+	assert.Zero(t, gaps[0].Count)
 	require.NotNil(t, answer.Completeness.WithheldBefore)
 	assert.True(t, moved.TenantMoves[0].At.Equal(*answer.Completeness.WithheldBefore))
 
@@ -502,12 +504,67 @@ func TestStewardLogs_EntriesFromBeforeAMoveStayWithTheOldTenant(t *testing.T) {
 	// A caller who may read both tenants gets both parts.
 	all := decodeData[stewardLogsResponse](t, read(testRootTenantID, ""))
 	assert.Len(t, all.Events, 6)
-	assert.Len(t, all.Completeness.Sources["steward"].Gaps, 1)
+	assert.Len(t, all.Completeness.Sources["steward"].Gaps, 3)
 	assert.Nil(t, all.Completeness.WithheldBefore)
 
 	// It moves back: what the tenant in between has written stays there.
 	require.Equal(t, http.StatusOK, postMoveSteward(server, id, "source-tenant").Code)
 	back := decodeData[stewardLogsResponse](t, read("source-tenant", ""))
 	assert.Subset(t, logMessages(back), []string{"before", "event before", "before, late", "event before, late"})
+	assert.NotContains(t, logMessages(back), "after")
+	assert.NotContains(t, logMessages(back), "event after")
 	require.NotNil(t, back.Completeness.WithheldBefore)
+}
+
+// How far the log had arrived before the steward left another tenant is that tenant's.
+func TestStewardLogs_ThroughFromBeforeAMoveIsLeftOut(t *testing.T) {
+	f := newStewardReadFixture(t)
+	written := time.Now().Add(-2 * time.Hour)
+	ingestStewardFrames(t, f.server, f.clientSteward, entryFrame("steward", 1, written, "old line"), watermarkFrame("steward", 2, written))
+	moveRecord(t, f, business.StewardTenantMove{FromTenantID: stewardReadOtherMS, At: time.Now().Add(-time.Hour)})
+	operator := boundRootOperator("steward-logs-moved")
+	read := func() stewardLogsResponse {
+		rec := f.get(t, f.server.handleGetStewardLogs, operator, "/api/v1/stewards/"+f.clientSteward+"/logs", map[string]string{"id": f.clientSteward})
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		return decodeData[stewardLogsResponse](t, rec)
+	}
+
+	// A root caller with a crossing into the present tenant only.
+	grantCrossing(t, f.server, operator.ID, stewardReadClient)
+	one := read()
+	assert.Nil(t, one.Completeness.Sources["steward"].Through)
+	require.NotNil(t, one.Completeness.WithheldBefore)
+
+	grantCrossing(t, f.server, operator.ID, stewardReadOtherMS)
+	both := read()
+	assert.NotNil(t, both.Completeness.Sources["steward"].Through)
+	assert.Nil(t, both.Completeness.WithheldBefore)
+}
+
+// This node has not heard of the move yet, the record has.
+func TestStewardLogs_StaleRegistryDoesNotKeepTheOldTenantReading(t *testing.T) {
+	f := newStewardReadFixture(t)
+	ingestStewardFrames(t, f.server, f.clientSteward, entryFrame("steward", 1, time.Now(), "client-line"))
+	st, _ := newTestStewardDurableStore(t)
+	seedSteward(t, st, &business.StewardRecord{ID: f.clientSteward, TenantID: stewardReadOtherMS, Status: business.StewardStatusActive,
+		TenantMoves: []business.StewardTenantMove{{FromTenantID: stewardReadClient, At: time.Now()}}})
+	f.server.controllerService.SetStewardStore(st)
+
+	key := NewEphemeralTestKey(t, f.server, []string{"steward:read-logs"}, stewardReadClient, 5*time.Minute)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/stewards/"+f.clientSteward+"/logs", nil)
+	req.Header.Set("X-API-Key", key)
+	rec := httptest.NewRecorder()
+	f.server.router.ServeHTTP(rec, req)
+
+	assert.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+	assert.NotContains(t, rec.Body.String(), "client-line")
+}
+
+// moveRecord gives the client's steward a record with the given move.
+func moveRecord(t *testing.T, f *stewardReadFixture, move business.StewardTenantMove) {
+	t.Helper()
+	st, _ := newTestStewardDurableStore(t)
+	seedSteward(t, st, &business.StewardRecord{ID: f.clientSteward, TenantID: stewardReadClient, Status: business.StewardStatusActive,
+		TenantMoves: []business.StewardTenantMove{move}})
+	f.server.controllerService.SetStewardStore(st)
 }

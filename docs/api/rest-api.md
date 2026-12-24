@@ -288,7 +288,7 @@ Return what the controller holds of a steward's log, and how complete it is. Per
 | `until` | Go duration before now or RFC 3339 time. | no upper bound |
 | `module` | Component of a log entry, at most 128 characters. Events have no component and never match. | all |
 
-Without `since`, the window is the 24 hours that end at `until`. Without `until` too, it is the 24 hours that end now, or, when the newest matching entry is older than that, the 24 hours that end at that entry, so a steward that is long offline still shows its last log. An invalid value, or a `since` later than `until`, is `400` `INVALID_PARAMETER`.
+Without `since`, the window is the 24 hours that end at `until`. Without `until` too, it is the 24 hours that end now, or, when the newest matching entry is older than that, the 24 hours that end at that entry, so a steward that is long offline still shows its last log. An invalid value, or a `since` later than `until`, is `400` `INVALID_PARAMETER`. A controller whose storage provider has no log store answers `503` `LOG_STORE_UNAVAILABLE`.
 
 ```json
 {
@@ -317,10 +317,12 @@ Without `since`, the window is the 24 hours that end at `until`. Without `until`
 ```
 
 - `source` of an event is `steward`, `launcher` or `event`. An event record pairs the two events of one `correlation_id`; `pending_outcome: true` means the answer holds only the first; it is not set with a `level`, `module` or `until` filter, which may have left the outcome out. A log entry is always a record of its own.
+- Times are on the controller's clock. When a steward says that its own clock differs by 30 seconds or more, the controller corrects the time and keeps the steward's own one in the field `reported_time`. An entry that is dated more than five minutes ahead, or has no usable time, gets the time at which it arrived.
 - Secrets that the controller recognises are replaced with `[REDACTED]` before an entry is stored. The message of a log entry is kept up to 8 KiB, that of an event up to 48 KiB, and one field up to 8 KiB; a longer one ends in `[truncated]`. The fields of one entry are kept up to 16 KiB together; when some were left out, the entry has the field `fields_truncated`.
 - `last_seen` is omitted for a steward never seen. `truncated` says that older matches or gaps were left out.
 - The controller keeps a limited log of each steward: for each source (steward, launcher, events) at most 50,000 entries, 32 MiB and 90 days since arrival. The oldest entries are removed first. `removed_through` is the time up to which entries of the requested sources may have been removed; it is omitted when none was.
-- An entry stays with the tenant that the steward belonged to when the entry was written, also when it arrives after a move. After a move between tenants, a caller who may read only the new one gets the entries from after the move, and `withheld_before` is the time of the move when the window reaches further back. It is omitted when the caller may read all of the window.
+- An entry stays with the tenant that the steward belonged to when the entry was written, also when it arrives after a move. After a move between tenants, a caller who may read only the new one gets the entries from after the move. `withheld_before` is then the time of the move, when the window reaches further back: entries from before it may be withheld. A gap that spans the move starts at the move for that caller and has `count` 0, which means unknown. `through` and `removed_through` are omitted when they are not later than the move. An entry without a usable time counts as written before the last move.
+- The controller knows the moves that a controller of this release or later has made, the newest 100 of each steward. For an earlier move, `withheld_before` is not set, and an entry that was written before it and arrives after it belongs to the new tenant.
 - `sources` holds the requested log sources. `through` is the time up to which the controller holds that source; it is omitted when the steward has not confirmed a time for it, also when some of its entries are held. `gaps` lists the spans in the window that the endpoint dropped before it could send them.
 
 #### POST /api/v1/stewards/{id}/auth/refresh

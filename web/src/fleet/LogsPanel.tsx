@@ -238,7 +238,8 @@ function SourceCompleteness({ name, state }: { name: string; state: LogSourceSta
       </p>
       {state?.gaps.map((gap, i) => (
         <p className="log-warn" key={i}>
-          Gap in the {name.toLowerCase()}: {gap.count} entries missing between {gap.from} and{' '}
+          Gap in the {name.toLowerCase()}: {gap.count === 0 ? 'an unknown number of' : gap.count} entries
+          missing between {gap.from} and{' '}
           {gap.to}.
         </p>
       ))}
@@ -286,7 +287,7 @@ function Completeness({
       )}
       {completeness.withheldBefore !== '' && (
         <p className="log-warn">
-          Some entries before {completeness.withheldBefore} are not available to you.
+          Entries before {completeness.withheldBefore} may not be available to you.
         </p>
       )}
       {completeness.truncated && (

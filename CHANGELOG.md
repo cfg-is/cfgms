@@ -18,6 +18,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of the configured storage provider, so every node of a cluster answers for every steward, and
   confirms only what is stored. Events that a controller wrote to its log files before this
   release are not shown any more; the files stay where they are.
+- A steward's log stays with the tenant the steward belonged to when each entry was written, also
+  after the steward is moved to another tenant and also for an entry that arrives after the move
+  (Epic #7443). Who may read only the new tenant gets the entries from after the move;
+  `withheld_before` in the answer, a line in `cfg steward logs` and one in the web console say so.
+  For this the steward record keeps when the steward was moved and from which tenant. Moves from
+  before this release are not known.
 - A schedule does not fire again when another controller node takes over the scheduler, for
   example when the leading node restarts (Epic #6490). The node that fires claims the due time
   in the trigger store first (new table `cfgms_trigger_schedule_claims`, migration 022). The

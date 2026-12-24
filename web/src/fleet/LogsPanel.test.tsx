@@ -487,10 +487,10 @@ describe('entries and completeness', () => {
 
   it('says that entries are withheld from the reader', async () => {
     expect(await show({ withheld_before: '2026-12-24T01:00:00Z', sources: {} })).toContain(
-      'Some entries before 2026-12-24T01:00:00Z are not available to you.',
+      'Entries before 2026-12-24T01:00:00Z may not be available to you.',
     )
     cleanup()
-    expect(await show({ sources: {} })).not.toContain('not available to you')
+    expect(await show({ sources: {} })).not.toContain('available to you')
   })
 
   it('says so when the answer carries no completeness', async () => {

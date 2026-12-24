@@ -428,7 +428,7 @@ func printStewardLogCompleteness(w io.Writer, name string, answer stewardLogAnsw
 			logging.SanitizeLogValue(c.Removed))
 	}
 	if c.Withheld != "" {
-		say("Some entries before %s are not available to you.", logging.SanitizeLogValue(c.Withheld))
+		say("Entries before %s may not be available to you.", logging.SanitizeLogValue(c.Withheld))
 	}
 	printStewardLogSources(say, c.Sources)
 	if c.LastSeen != "" {
@@ -447,6 +447,14 @@ func removedInside(removedThrough, windowStart string) bool {
 	removed, removedErr := time.Parse(time.RFC3339, removedThrough)
 	start, startErr := time.Parse(time.RFC3339, windowStart)
 	return removedErr == nil && startErr == nil && !removed.Before(start)
+}
+
+// gapSize names the number of entries in a gap; the controller may not know it.
+func gapSize(count int64) string {
+	if count == 0 {
+		return "an unknown number of entries"
+	}
+	return fmt.Sprintf("%d entries", count)
 }
 
 // requestedLogSources are the log sources the controller reports completeness for.
@@ -484,7 +492,7 @@ func printStewardLogSource(say func(string, ...interface{}), name string, source
 		say("%s log: complete up to %s, except the gaps below.", name, through)
 	}
 	for _, gap := range source.Gaps {
-		say("  gap: %d entries missing between %s and %s.", gap.Count,
+		say("  gap: %s missing between %s and %s.", gapSize(gap.Count),
 			logging.SanitizeLogValue(gap.From), logging.SanitizeLogValue(gap.To))
 	}
 }

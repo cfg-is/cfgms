@@ -35,8 +35,15 @@ const (
 	// maxClockLead is how far ahead of the controller an entry may be dated.
 	maxClockLead = 5 * time.Minute
 
+	// minClockOffset is the change of the difference between the clocks that counts.
+	// Less may be the time that a frame was on its way.
+	minClockOffset = 30 * time.Second
+
+	// maxEpochBytes is more than any epoch has.
+	maxEpochBytes = 128
+
 	// reportedTimeField keeps the steward's own time of an entry whose time was
-	// not usable.
+	// corrected or not usable.
 	reportedTimeField = "reported_time"
 
 	// fieldsTruncatedField marks an entry whose fields were over the size bound.
@@ -53,6 +60,7 @@ var stewardLogFrameFields = []string{
 	logging.StewardLogFieldSource,
 	logging.StewardLogFieldEpoch,
 	logging.StewardLogFieldSeq,
+	logging.StewardLogFieldSent,
 	logging.StewardLogFieldLevel,
 	logging.StewardLogFieldThrough,
 	logging.StewardLogFieldGapFrom,
@@ -148,36 +156,72 @@ func cleanFrameFields(wire map[string]string) map[string]string {
 }
 
 // mapEvent converts an event to its stored form.
-func mapEvent(entry *transportpb.LogEntry, now time.Time) timeseries.LogEntry {
-	return mapFrame(entry, now, maxEventMessageBytes)
+func mapEvent(entry *transportpb.LogEntry, clock frameClock) timeseries.LogEntry {
+	return mapFrame(entry, clock, maxEventMessageBytes)
 }
 
 // mapFrame converts what events and log frames have in common. The caller stores
 // it under the peer's verified identity and tenant: what the frame says about
 // either is not used. Message and fields are redacted and sanitized.
-func mapFrame(entry *transportpb.LogEntry, now time.Time, messageLimit int) timeseries.LogEntry {
+func mapFrame(entry *transportpb.LogEntry, clock frameClock, messageLimit int) timeseries.LogEntry {
 	fields := cleanFrameFields(entry.GetFields())
 	delete(fields, "steward_id")
+	delete(fields, logging.StewardLogFieldSent)
 
 	// An entry from the future would stay the newest one of every answer.
-	at := now
-	if wire := entry.GetTimestamp(); wire != nil && wire.IsValid() && !wire.AsTime().IsZero() {
-		at = wire.AsTime()
-		if at.After(now.Add(maxClockLead)) {
-			fields[reportedTimeField] = at.Format(time.RFC3339Nano)
-			at = now
+	at := clock.now
+	if wire := entry.GetTimestamp(); wire != nil && wire.IsValid() {
+		reported := wire.AsTime()
+		if corrected, ok := clock.correct(reported); ok && !corrected.After(clock.now.Add(maxClockLead)) {
+			at = corrected
+		}
+		if !at.Equal(reported) {
+			fields[reportedTimeField] = reported.Format(time.RFC3339Nano)
 		}
 	}
 	return timeseries.LogEntry{
 		Source:        timeseries.LogSourceEvent,
 		Kind:          timeseries.LogKindEntry,
 		Time:          at,
-		Received:      now,
+		Received:      clock.now,
 		Level:         mapSeverityToLevel(entry.GetLevel()),
 		Message:       redactText(entry.GetMessage(), messageLimit),
 		CorrelationID: cleanText(entry.GetCorrelationId()),
 		Fields:        fields,
 	}
+}
+
+// frameClock relates the times of a frame to the controller's clock.
+type frameClock struct {
+	now    time.Time     // when the frame arrived
+	offset time.Duration // how far the steward's clock is ahead
+}
+
+// clockOffset is how far the steward's clock was ahead of the controller's when it
+// sent the frame. known is the offset of the frames before it, which stays while the
+// difference is small: a new one for each frame would change the order of entries.
+func clockOffset(wire map[string]string, now time.Time, known time.Duration) time.Duration {
+	sent, err := time.Parse(time.RFC3339, wire[logging.StewardLogFieldSent])
+	if err != nil {
+		return 0
+	}
+	if offset := sent.Sub(now); (offset - known).Abs() >= minClockOffset {
+		return offset
+	}
+	return known
+}
+
+// correct returns the steward's time t on the controller's clock, in UTC. ok is false
+// when no store can hold it.
+func (c frameClock) correct(t time.Time) (corrected time.Time, ok bool) {
+	corrected = t.Add(-c.offset).UTC()
+	return corrected, !corrected.IsZero() && corrected.Year() >= 1 && corrected.Year() <= 9999
+}
+
+// timeIsUnknown reports whether the entry e has the time of its arrival because the frame had
+// no usable one.
+func timeIsUnknown(e timeseries.LogEntry) bool {
+	return e.Time.Equal(e.Received)
 }
 
 // logFrame is what one log frame adds to the store: entries, or the time up to
@@ -191,9 +235,9 @@ type logFrame struct {
 
 // mapLogFrame maps a frame that carries log_kind. A frame that cannot be read is
 // a gap, so that the log does not look complete over it.
-func mapLogFrame(entry *transportpb.LogEntry, now time.Time) logFrame {
+func mapLogFrame(entry *transportpb.LogEntry, clock frameClock) logFrame {
 	wire := entry.GetFields()
-	mapped := mapFrame(entry, now, maxLogMessageBytes)
+	mapped := mapFrame(entry, clock, maxLogMessageBytes)
 	mapped.Epoch = cleanText(wire[logging.StewardLogFieldEpoch])
 	seq, seqErr := strconv.ParseUint(wire[logging.StewardLogFieldSeq], 10, 64)
 	mapped.Seq = seq
@@ -206,7 +250,7 @@ func mapLogFrame(entry *transportpb.LogEntry, now time.Time) logFrame {
 	default:
 		return unreadableFrame(mapped, timeseries.LogSourceSteward, timeseries.LogSourceLauncher)
 	}
-	if seqErr != nil || len(mapped.Epoch) > timeseries.MaxLogIDLength {
+	if seqErr != nil || len(mapped.Epoch) > maxEpochBytes {
 		// Without its own identity a frame would be taken for a copy of another one,
 		// and a batch with a long epoch would be refused each time it is sent.
 		mapped.Epoch = ""
@@ -218,13 +262,13 @@ func mapLogFrame(entry *transportpb.LogEntry, now time.Time) logFrame {
 	case logging.StewardLogKindEntry:
 		frame.entries = []timeseries.LogEntry{logEntryFrame(mapped, wire)}
 	case logging.StewardLogKindGap:
-		gap, ok := logGapFrame(mapped, wire, now)
+		gap, ok := logGapFrame(mapped, wire, clock)
 		if !ok {
 			return unreadableFrame(mapped, mapped.Source)
 		}
 		frame.entries = []timeseries.LogEntry{gap}
 	case logging.StewardLogKindWatermark:
-		through, ok := frameTime(wire, logging.StewardLogFieldThrough, now)
+		through, ok := clock.field(wire, logging.StewardLogFieldThrough)
 		if !ok {
 			return unreadableFrame(mapped, mapped.Source)
 		}
@@ -253,9 +297,9 @@ func logEntryFrame(mapped timeseries.LogEntry, wire map[string]string) timeserie
 }
 
 // logGapFrame reads a gap; ok is false when its times cannot be read.
-func logGapFrame(mapped timeseries.LogEntry, wire map[string]string, now time.Time) (gap timeseries.LogEntry, ok bool) {
-	from, fromOK := frameTime(wire, logging.StewardLogFieldGapFrom, now)
-	to, toOK := frameTime(wire, logging.StewardLogFieldGapTo, now)
+func logGapFrame(mapped timeseries.LogEntry, wire map[string]string, clock frameClock) (gap timeseries.LogEntry, ok bool) {
+	from, fromOK := clock.field(wire, logging.StewardLogFieldGapFrom)
+	to, toOK := clock.field(wire, logging.StewardLogFieldGapTo)
 	count, _ := strconv.ParseUint(wire[logging.StewardLogFieldGapCount], 10, 63)
 	return gapEntry(mapped, from, to, count), fromOK && toOK
 }
@@ -273,6 +317,15 @@ func gapEntry(mapped timeseries.LogEntry, from, to time.Time, count uint64) time
 	return mapped
 }
 
+// gapSpan reads the times of a stored gap.
+func gapSpan(gap timeseries.LogEntry) (from, to time.Time) {
+	from, err := time.Parse(time.RFC3339, gap.Fields[logging.StewardLogFieldGapFrom])
+	if err != nil || from.After(gap.Time) {
+		from = gap.Time
+	}
+	return from, gap.Time
+}
+
 // unreadableFrame records a frame as a gap of one entry in each of sources.
 func unreadableFrame(mapped timeseries.LogEntry, sources ...timeseries.LogSource) logFrame {
 	frame := logFrame{unreadable: true}
@@ -284,16 +337,18 @@ func unreadableFrame(mapped timeseries.LogEntry, sources ...timeseries.LogSource
 	return frame
 }
 
-// frameTime reads a time field of a frame in UTC. A time after now is now.
-func frameTime(wire map[string]string, key string, now time.Time) (time.Time, bool) {
-	t, err := time.Parse(time.RFC3339, wire[key])
-	if t = t.UTC(); err != nil || t.IsZero() || t.Year() < 1 || t.Year() > 9999 {
+// field reads a time field of a frame, corrected as the time of an entry is. A time
+// after now is now.
+func (c frameClock) field(wire map[string]string, key string) (time.Time, bool) {
+	reported, err := time.Parse(time.RFC3339, wire[key])
+	if err != nil {
 		return time.Time{}, false
 	}
-	if t.After(now) {
-		return now.UTC(), true
+	t, ok := c.correct(reported)
+	if ok && t.After(c.now) {
+		return c.now.UTC(), true
 	}
-	return t, true
+	return t, ok
 }
 
 // mapSeverityToLevel converts a transport Severity to a logging level string.
