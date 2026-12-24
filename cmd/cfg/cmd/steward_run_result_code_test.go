@@ -4,14 +4,21 @@ package cmd
 
 import (
 	"bytes"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"text/tabwriter"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	runmanager "github.com/cfgis/cfgms/features/controller/run"
 )
 
 func runResultOutput(t *testing.T, jobs []map[string]interface{}) string {
@@ -129,5 +136,45 @@ func TestStewardRunResult_NamesLockedRunRefusals(t *testing.T) {
 			}
 			assert.NotContains(t, output, "unrecognised")
 		})
+	}
+}
+
+// controllerResultCodes are the values of the ResultCode constants run.go declares.
+func controllerResultCodes(t *testing.T) []string {
+	t.Helper()
+	path := filepath.Join("..", "..", "..", "features", "controller", "run", "run.go")
+	file, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
+	require.NoError(t, err)
+	var codes []string
+	ast.Inspect(file, func(n ast.Node) bool {
+		spec, ok := n.(*ast.ValueSpec)
+		if !ok {
+			return true
+		}
+		for i, name := range spec.Names {
+			if strings.HasPrefix(name.Name, "ResultCode") && i < len(spec.Values) {
+				if lit, ok := spec.Values[i].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+					code, err := strconv.Unquote(lit.Value)
+					require.NoError(t, err)
+					codes = append(codes, code)
+				}
+			}
+		}
+		return true
+	})
+	return codes
+}
+
+// Every result code the controller records has words in cfg, and the sentences that name
+// why a library script was not sent are the controller's own.
+func TestStewardResultTexts_CoverEveryControllerResultCode(t *testing.T) {
+	codes := controllerResultCodes(t)
+	require.Contains(t, codes, runmanager.ResultCodeRunUnsupported)
+	for _, code := range codes {
+		assert.Contains(t, stewardActionResultTexts, code, "result code %q has no text", code)
+	}
+	for _, code := range []string{runmanager.ResultCodeLockedRunUnsupported, runmanager.ResultCodeLockedRunUnsigned,
+		runmanager.ResultCodeLockedRunDNAParameter, runmanager.ResultCodeRunUnsupported} {
+		assert.Equal(t, runmanager.ResultCodeDetail(code), stewardActionResultTexts[code], code)
 	}
 }

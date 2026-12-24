@@ -20,6 +20,9 @@ func TempDir() string {
 		if dir == "" {
 			continue
 		}
+		// #nosec G703 -- the directory comes from the environment the controller process was
+		// started with, where SQLite itself reads it to place its temporary files. It is
+		// only inspected here; nothing in it is opened or written.
 		if info, err := os.Stat(dir); err == nil && info.IsDir() && unix.Access(dir, unix.W_OK|unix.X_OK) == nil {
 			return dir
 		}

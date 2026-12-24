@@ -426,8 +426,8 @@ from the reason before it stores it. The steward API returns `launcher_declared_
 attribute (`version`, `sha256`, `change_state`, `change_version`, `declared_version`,
 `placement_state`, `placement_error`) is set from these validated heartbeat values; a DNA
 fragment the steward publishes with such a key is dropped. `GET /api/v1/stewards/{id}/dna`
-includes the same `steward.launcher.*` attributes, from the controller's registry entry for
-the steward or, for a value it does not hold, the durable steward record.
+includes the same `steward.launcher.*` attributes, from the durable steward record or, for
+values the record does not hold, the registry entry of the controller node that answers.
 `cfg steward status` prints, after the `Launcher change:` line, `Launcher target:  <version>`
 when a declared version is reported and `Launcher error:   placement of <version> failed:
 <reason>` when placing it failed. In the web UI, the fleet view has an optional **Launcher

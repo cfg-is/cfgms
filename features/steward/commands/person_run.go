@@ -38,8 +38,11 @@ import (
 // enters the rebuilt content, so the person's signature binds it. The steward
 // takes the named values out of the delivered set and rebuilds the content from
 // the rest, so a value the person did not sign, under any name not listed, breaks
-// the signature. A listed name without a delivered value is refused: the person
-// signed that the controller fills it, and a run without it is not that run.
+// the signature. A listed name without a delivered value runs without it: the
+// person signed the names the controller may fill, not that every device has a
+// value (an optional DNA-bound parameter a device lacks gets none, as a run no
+// person signed would get none). A locked steward refuses every listed name
+// (lockedLibraryRunGuards).
 
 // controllerParametersParam is the params key listing the names of the parameters
 // whose values the controller filled at dispatch.
@@ -55,7 +58,7 @@ var personRunProofKeys = [...]string{
 
 var (
 	// errControllerParameters is the refusal for a malformed controller_parameters
-	// param or a listed name with no delivered value. It never echoes a name.
+	// param. It never echoes a name.
 	errControllerParameters = errors.New("invalid controller-filled parameters")
 )
 
@@ -113,19 +116,19 @@ func controllerParameterNames(cmd *cpTypes.Command) ([]string, error) {
 }
 
 // signedParameters returns the delivered values without the controller-filled
-// names: the values the person signed. Every name must have a delivered value.
-func signedParameters(delivered map[string]string, names []string) (map[string]string, error) {
+// names: the values the person signed. A listed name may have no delivered value
+// (the controller resolved none for this device); a delivered value under a name
+// not listed stays among the signed values, so the rebuilt content breaks the
+// signature unless the person signed that value.
+func signedParameters(delivered map[string]string, names []string) map[string]string {
 	if len(names) == 0 {
-		return delivered, nil
+		return delivered
 	}
 	signed := maps.Clone(delivered)
 	for _, name := range names {
-		if _, ok := delivered[name]; !ok {
-			return nil, errControllerParameters
-		}
 		delete(signed, name)
 	}
-	return signed, nil
+	return signed
 }
 
 // libraryRunContentOf rebuilds the content a person signed for cmd's library run
@@ -155,10 +158,7 @@ func libraryRunContentOf(cmd *cpTypes.Command) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrUnauthenticatedCommand, err)
 	}
-	signed, err := signedParameters(delivered, names)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrUnauthenticatedCommand, err)
-	}
+	signed := signedParameters(delivered, names)
 	sum := sha256.Sum256(content)
 	runContent, err := operatorpayload.LibraryRunContent(operatorpayload.LibraryRun{
 		ScriptID:             scriptID,

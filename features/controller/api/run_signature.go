@@ -11,9 +11,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"strings"
 	"time"
 
+	"github.com/cfgis/cfgms/features/controller/fleet"
 	"github.com/cfgis/cfgms/features/modules/stdlib/script"
 	"github.com/cfgis/cfgms/features/workflow"
 	"github.com/cfgis/cfgms/pkg/logging"
@@ -24,32 +27,41 @@ import (
 
 // A person's signature over one run now of a library script (Epic #6900).
 //
-// POST /api/v1/operator-payload/sign/begin with a library_run builds the content a
-// person signs for a run of a script version: the server resolves the version as the
-// run now of script-run-<id> resolves it and binds the SHA-256 of its exact bytes, its
-// interpreter and the parameter values (operatorpayload.LibraryRunContent under
-// operatorpayload.LibraryRunShell). POST /api/v1/workflows/script-run-<id>/execute
-// takes the proof as the optional run_signature body field: before anything starts
-// the server rebuilds the envelope from the run it is about to start, verifies that
-// the proof is the caller's, refuses an expired envelope and a nonce already used,
-// and records the signature on the run's origin. The workflow run step copies it onto
-// the queue entries, and the dispatcher sends it to a locked target, whose steward
-// verifies it again. The signature is optional: it adds what a locked steward needs
-// and changes nothing else about the run.
+// POST /api/v1/operator-payload/sign/begin with a library_run (passkey) and POST
+// /api/v1/operator-payload/library-run/envelope (a local X.509 signature) build the
+// envelope a person signs for a run of a script version: the server resolves the
+// version as the run now of script-run-<id> resolves it and binds the SHA-256 of its
+// exact bytes, its interpreter, the signed parameter values and the names of the
+// parameters the controller fills at dispatch (operatorpayload.LibraryRunContent under
+// operatorpayload.LibraryRunShell; script.PersonRunParameters splits them). POST
+// /api/v1/workflows/script-run-<id>/execute requires the proof from a person as the
+// run_signature body field, and it stands in for that request's presence tap
+// (signedRunExemptForRequest): before anything starts the server rebuilds the envelope
+// from the run it is about to start, verifies that the proof is the caller's, refuses
+// an expired envelope and a nonce already used, and records the signature on the run's
+// origin. The workflow run step checks it against the run again and copies it onto
+// the queue entries, and the dispatcher sends it to every target, locked or not, whose
+// steward verifies it again.
 //
-// Signed targets: the run resolves its own targets from its targets input. The
-// signature names the stewards it authorizes; a locked steward runs the script only
-// when it is one of them (the dispatcher does not send it to one that is not,
-// locked_run_unsigned, and the steward checks membership itself). An unlocked
-// target ignores the signature.
+// Signed targets: sign/begin and the envelope route resolve the selector in the run
+// tenant only (runTenantTargets), and the execute refuses a signature that names a
+// device that is not a device of the run tenant the caller may act in
+// (checkSignedTargets). The run resolves its own targets from its targets input; the
+// run step refuses a run that targets a device the signature does not name, the
+// dispatcher does not send it to a locked steward that is not one of them
+// (locked_run_unsigned), and every steward checks membership itself.
 
 // Error codes of the run_signature field of the execute route.
 const (
+	errCodeRunSignatureRequired    = "RUN_SIGNATURE_REQUIRED"
 	errCodeRunSignatureNotAllowed  = "RUN_SIGNATURE_NOT_ALLOWED"
 	errCodeInvalidRunSignature     = "INVALID_RUN_SIGNATURE"
 	errCodeRunSignatureExpired     = "RUN_SIGNATURE_EXPIRED"
 	errCodeRunSignatureNotVerified = "RUN_SIGNATURE_NOT_VERIFIED"
 	errCodeRunSignatureNonceUsed   = "RUN_SIGNATURE_NONCE_USED"
+	// errCodeBindingsUnavailable answers 503 when the run tenant's admin DNA
+	// bindings of the script cannot be read.
+	errCodeBindingsUnavailable = "BINDINGS_UNAVAILABLE"
 )
 
 // RunSignatureRequest is the optional run_signature field of a run now of a library
@@ -74,6 +86,12 @@ type RunSignatureRequest struct {
 type runSignatureVerifier interface {
 	verifyRunSignature(ctx context.Context, envelope operatorpayload.Envelope, proof OperatorProof) (string, error)
 	checkTargetBound(ctx context.Context, principal *Principal, tenantID string, targets []string, content []byte, credentialID string) (string, bool)
+	// ScriptParamBindings reads the run tenant's admin parameter bindings of a
+	// library script, which the run step reads too (Server.ScriptParamBindings).
+	ScriptParamBindings(ctx context.Context, tenantID, scriptID string) (map[string]string, error)
+	// signedTargetsActable reports whether every signed target is a device of the
+	// run tenant the caller may act in (Server.signedTargetsActable).
+	signedTargetsActable(r *http.Request, runTenant string, targets []string) (bool, error)
 }
 
 // verifyRunSignature verifies proof over envelope as the authenticated principal in
@@ -94,16 +112,20 @@ func (s *Server) verifyRunSignature(ctx context.Context, envelope operatorpayloa
 }
 
 // libraryRunOf is the run a person signs for a run of vs with the literal parameter
-// values params: the script id, the SHA-256 of the version's exact bytes (the bytes
-// the dispatcher sends), its interpreter, and script.LockedRunParameters. Its
+// values params, under the run tenant's admin parameter bindings bindings: the script
+// id, the SHA-256 of the version's exact bytes (the bytes the dispatcher sends), its
+// interpreter, and the signed values and controller-filled names
+// script.PersonRunParameters gives (the run step compares the same split). Its
 // operatorpayload.LibraryRunContent is the signed content.
-func libraryRunOf(vs *script.VersionedScript, params map[string]string) operatorpayload.LibraryRun {
+func libraryRunOf(vs *script.VersionedScript, params, bindings map[string]string) operatorpayload.LibraryRun {
 	sum := sha256.Sum256([]byte(vs.Content))
+	signed, controller := script.PersonRunParameters(vs.Metadata, bindings, params)
 	return operatorpayload.LibraryRun{
-		ScriptID:     vs.Metadata.ID,
-		ScriptSHA256: hex.EncodeToString(sum[:]),
-		Shell:        string(vs.Metadata.Shell),
-		Parameters:   script.LockedRunParameters(vs.Metadata, params),
+		ScriptID:             vs.Metadata.ID,
+		ScriptSHA256:         hex.EncodeToString(sum[:]),
+		Shell:                string(vs.Metadata.Shell),
+		Parameters:           signed,
+		ControllerParameters: controller,
 	}
 }
 
@@ -125,15 +147,60 @@ func runInputParams(vs *script.VersionedScript, values map[string]interface{}) m
 
 // mayCarryRunSignature reports whether principal's run of run may carry a run
 // signature: only a person's top-level run now of a library script's script-run
-// workflow, not through a share and not part of a fan-out. A person is an
-// account-bound principal authenticated on one of the person channels: a web session
-// cookie, a cfg CLI Bearer session or an mTLS admin certificate (isHumanChannel).
-// Every other channel is refused, an unknown one included (an account-bound principal
-// a trigger builds carries none), so a new channel carries no run signature until it
-// is added here.
+// workflow, not through a share and not part of a fan-out. A person who can sign is
+// an account-bound principal authenticated on one of the person channels: a web
+// session cookie, a cfg CLI Bearer session or an mTLS admin certificate
+// (isHumanChannel). Every other channel is refused, an unknown one included (an
+// account-bound principal a trigger builds carries none), so a new channel carries no
+// run signature until it is added here; so is a principal on a person channel with no
+// account (a cfg Bearer session with no bound account), which has no credential to
+// sign with and is refused either way (personMustSignRun).
 func mayCarryRunSignature(principal *Principal, run *manualRun) bool {
-	return principal != nil && principal.AccountBound && principal.ID != "" && isHumanChannel(principal.Channel) &&
-		run.vs != nil && run.vs.Metadata != nil && run.share == nil && run.fanoutID == ""
+	return isPerson(principal) && run.vs != nil && run.vs.Metadata != nil && run.share == nil && run.fanoutID == ""
+}
+
+// isPerson reports whether principal is a person who can sign a run: an
+// account-bound principal authenticated on a person channel (isHumanChannel).
+func isPerson(principal *Principal) bool {
+	return onPersonChannel(principal) && principal.AccountBound && principal.ID != ""
+}
+
+// onPersonChannel reports whether principal was authenticated on a person channel
+// (isHumanChannel), bound to an account or not.
+func onPersonChannel(principal *Principal) bool {
+	return principal != nil && isHumanChannel(principal.Channel)
+}
+
+// workflowExecuteRoute is the route of a manual run of a workflow, whose
+// script-run-<id> request from a person carries the person's run signature
+// (Requirement.SignedRunRoutes).
+const workflowExecuteRoute = "POST /api/v1/workflows/{id}/execute"
+
+// personMustSignRun reports whether principal's run of the workflow named name
+// must carry the person's signature over that run: a run now of a library script
+// (name is a script-run workflow name) by any principal on a person channel
+// (onPersonChannel), whether or not it is bound to an account. One with no account
+// cannot sign (mayCarryRunSignature), so its run now is always refused: 400
+// RUN_SIGNATURE_REQUIRED without a signature, 403 RUN_SIGNATURE_NOT_ALLOWED with
+// one. It is the one predicate both the execute handler (requireRunSignature) and
+// the presence check (signedRunExemptForRequest) apply, so a request the presence
+// check lets through without a tap is always one the handler refuses without a
+// verified signature.
+func personMustSignRun(principal *Principal, name string) bool {
+	return onPersonChannel(principal) && strings.HasPrefix(name, workflow.ScriptRunWorkflowPrefix)
+}
+
+// requireRunSignature refuses a person's run now of a library script that carries
+// no run signature: 400 RUN_SIGNATURE_REQUIRED, nothing starts. Every person's run
+// now of a library script carries the person's signature over that exact run; it is
+// the run's per-action proof, in place of a presence tap.
+func (h *WorkflowHandler) requireRunSignature(w http.ResponseWriter, principal *Principal, name string, req *ExecuteWorkflowRequest) bool {
+	if req.RunSignature != nil || !personMustSignRun(principal, name) {
+		return true
+	}
+	h.sendJSON(w, http.StatusBadRequest, map[string]interface{}{"code": errCodeRunSignatureRequired,
+		"error": "a person's run now of a library script carries that person's signature over the run (run_signature); sign the run and send it again"})
+	return false
 }
 
 // admitRunSignature admits the run_signature of a run now: it refuses (and writes the
@@ -142,9 +209,11 @@ func mayCarryRunSignature(principal *Principal, run *manualRun) bool {
 // than operatorpayload.ActionEnvelopeMaxTTL (400 RUN_SIGNATURE_EXPIRED), a proof that
 // does not verify over this run as this caller (400 RUN_SIGNATURE_NOT_VERIFIED),
 // signed targets over the run tenant's target bound (400 BLAST_RADIUS_EXCEEDED, as the
-// inline run route refuses them) and a nonce already used (409
-// RUN_SIGNATURE_NONCE_USED). On success run carries the verified signature, which the
-// run's origin records. Nothing has started either way.
+// inline run route refuses them), a signed target that is not a device of the run
+// tenant the caller may act in (400 INVALID_RUN_SIGNATURE) and a nonce already used
+// (409 RUN_SIGNATURE_NONCE_USED). What cannot be decided now is 503 with a code
+// (BINDINGS_UNAVAILABLE, or SERVICE_UNAVAILABLE). On success run carries the verified
+// signature, which the run's origin records. Nothing has started either way.
 func (h *WorkflowHandler) admitRunSignature(w http.ResponseWriter, r *http.Request, principal *Principal, run *manualRun, req *ExecuteWorkflowRequest) bool {
 	sigReq := req.RunSignature
 	if !mayCarryRunSignature(principal, run) {
@@ -161,11 +230,12 @@ func (h *WorkflowHandler) admitRunSignature(w http.ResponseWriter, r *http.Reque
 		h.sendJSON(w, http.StatusBadRequest, map[string]interface{}{"code": code, "error": err.Error()})
 		return false
 	}
-	signed := libraryRunOf(run.vs, runInputParams(run.vs, req.suppliedValues()))
-	content, err := operatorpayload.LibraryRunContent(signed)
-	if err != nil {
-		h.sendJSON(w, http.StatusBadRequest, map[string]interface{}{"code": errCodeInvalidRunSignature,
-			"error": "the run cannot be signed: its parameter values are not valid"})
+	if h.runSignatures == nil {
+		h.sendError(w, http.StatusServiceUnavailable, "run signatures cannot be verified")
+		return false
+	}
+	signed, content, ok := h.signedRunOf(w, r, run, req)
+	if !ok {
 		return false
 	}
 	envelope := operatorpayload.Envelope{Content: content, Shell: operatorpayload.LibraryRunShell,
@@ -181,11 +251,86 @@ func (h *WorkflowHandler) admitRunSignature(w http.ResponseWriter, r *http.Reque
 		h.sendJSON(w, http.StatusBadRequest, map[string]interface{}{"code": errCodeBlastRadiusExceeded, "error": refusal})
 		return false
 	}
+	if !h.checkSignedTargets(w, r, run.scope.tenant, envelope.Targets) {
+		return false
+	}
 	if !h.claimRunSignatureNonce(w, r, sigReq.Nonce, expiresAt) {
 		return false
 	}
 	run.runSignature = runSignatureRecord(signed, envelope, sigReq.OperatorProof)
 	return true
+}
+
+// checkSignedTargets refuses (400 INVALID_RUN_SIGNATURE) a run signature whose signed
+// targets name a device that is not a device of the run tenant runTenant the caller
+// may act in: the targets sign/begin and the envelope route resolve
+// (runTenantTargets), held to the same tenant decision (authorizeFleetTargets). A
+// decision that cannot be made now is 503 SERVICE_UNAVAILABLE. It writes the refusal
+// and returns false.
+func (h *WorkflowHandler) checkSignedTargets(w http.ResponseWriter, r *http.Request, runTenant string, targets []string) bool {
+	actable, err := h.runSignatures.signedTargetsActable(r, runTenant, targets)
+	switch {
+	case err != nil:
+		h.logger.Error("Run now refused: the run signature's targets could not be checked",
+			"error", logging.SanitizeLogValue(err.Error()))
+		h.sendError(w, http.StatusServiceUnavailable, "the run signature's targets could not be checked")
+		return false
+	case !actable:
+		h.sendJSON(w, http.StatusBadRequest, map[string]interface{}{"code": errCodeInvalidRunSignature,
+			"error": "the run signature names a device that is not a device of the run tenant; sign the run again"})
+		return false
+	}
+	return true
+}
+
+// signedTargetsActable reports whether every one of targets is a device of
+// runTenant (the fleet holds it under exactly that tenant) and the caller may act in
+// runTenant (tenantAccessForScope, the decision authorizeFleetTargets applies to
+// the devices sign/begin resolves). An error means it cannot be decided now.
+func (s *Server) signedTargetsActable(r *http.Request, runTenant string, targets []string) (bool, error) {
+	if s.fleetQuery == nil {
+		return false, errors.New("no fleet query is configured")
+	}
+	results, err := s.fleetQuery.Search(r.Context(), fleet.Filter{TenantID: runTenant, IDs: targets})
+	if err != nil {
+		return false, fmt.Errorf("resolve signed targets: %w", err)
+	}
+	inTenant := make(map[string]bool, len(results))
+	for _, res := range results {
+		if res.TenantID == runTenant {
+			inTenant[res.ID] = true
+		}
+	}
+	for _, id := range targets {
+		if !inTenant[id] {
+			return false, nil
+		}
+	}
+	return s.tenantAccessForScope(r.Context(), callerTenantScope(r), runTenant, workflowExecuteRoute) == tenantAuthAllowed, nil
+}
+
+// signedRunOf rebuilds the run a person signs for the run now run with req's
+// parameter inputs, under the run tenant's admin DNA bindings read now, and its
+// signed content. Bindings that cannot be read are 503 BINDINGS_UNAVAILABLE, values
+// that cannot be signed 400 INVALID_RUN_SIGNATURE. It writes the refusal and
+// returns false.
+func (h *WorkflowHandler) signedRunOf(w http.ResponseWriter, r *http.Request, run *manualRun, req *ExecuteWorkflowRequest) (operatorpayload.LibraryRun, []byte, bool) {
+	bindings, err := h.runSignatures.ScriptParamBindings(r.Context(), run.scope.tenant, run.vs.Metadata.ID)
+	if err != nil {
+		h.logger.Error("Run now refused: the script's parameter bindings could not be read",
+			"error", logging.SanitizeLogValue(err.Error()))
+		h.sendJSON(w, http.StatusServiceUnavailable, map[string]interface{}{"code": errCodeBindingsUnavailable,
+			"error": "the run's parameter bindings could not be read"})
+		return operatorpayload.LibraryRun{}, nil, false
+	}
+	signed := libraryRunOf(run.vs, runInputParams(run.vs, req.suppliedValues()), bindings)
+	content, err := operatorpayload.LibraryRunContent(signed)
+	if err != nil {
+		h.sendJSON(w, http.StatusBadRequest, map[string]interface{}{"code": errCodeInvalidRunSignature,
+			"error": "the run cannot be signed: its parameter values are not valid"})
+		return operatorpayload.LibraryRun{}, nil, false
+	}
+	return signed, content, true
 }
 
 // errRunSignatureExpired marks an envelope expiry outside the admission window.
@@ -214,13 +359,9 @@ func checkRunSignatureRequest(req *RunSignatureRequest, now time.Time) (time.Tim
 
 // verifyRunSignatureProof verifies the proof over envelope as principal and returns
 // the credential identifier. A failure is answered with the generic 400
-// RUN_SIGNATURE_NOT_VERIFIED; the cause is logged. Without a verifier the answer is
-// 503.
+// RUN_SIGNATURE_NOT_VERIFIED; the cause is logged. Its caller, admitRunSignature,
+// has answered 503 already when there is no verifier.
 func (h *WorkflowHandler) verifyRunSignatureProof(w http.ResponseWriter, r *http.Request, principal *Principal, envelope operatorpayload.Envelope, proof OperatorProof) (string, bool) {
-	if h.runSignatures == nil {
-		h.sendError(w, http.StatusServiceUnavailable, "run signatures cannot be verified")
-		return "", false
-	}
 	credentialID, err := h.runSignatures.verifyRunSignature(r.Context(), envelope, proof)
 	if err != nil {
 		h.logger.Warn("Run now refused: the run signature does not verify",
@@ -323,7 +464,8 @@ func pruneRunSignatureNonces(ctx context.Context, store cfgconfig.ConfigStore, n
 func runSignatureRecord(signed operatorpayload.LibraryRun, envelope operatorpayload.Envelope, proof OperatorProof) *business.RunSignature {
 	rec := &business.RunSignature{
 		ScriptID: signed.ScriptID, ScriptSHA256: signed.ScriptSHA256, Shell: signed.Shell, Parameters: signed.Parameters,
-		Targets: append([]string(nil), envelope.Targets...), Nonce: envelope.Nonce, ExpiresAt: envelope.ExpiresAt.UTC(),
+		ControllerParameters: signed.ControllerParameters,
+		Targets:              append([]string(nil), envelope.Targets...), Nonce: envelope.Nonce, ExpiresAt: envelope.ExpiresAt.UTC(),
 		ExecutionContext: envelope.ExecutionContext,
 	}
 	if proof.X509 != nil {
@@ -346,11 +488,11 @@ func (s *Server) libraryRunSignRequest(w http.ResponseWriter, r *http.Request, r
 	if !s.checkSignLibraryRunRequest(w, &req) {
 		return req, false
 	}
-	content, ok := s.signLibraryRunPayload(w, r, req.LibraryRun)
+	content, runTenant, ok := s.signLibraryRunPayload(w, r, req.LibraryRun)
 	if !ok {
 		return req, false
 	}
-	req.Content, req.Shell = content, operatorpayload.LibraryRunShell
+	req.Content, req.Shell, req.runTenant = content, operatorpayload.LibraryRunShell, runTenant
 	return req, true
 }
 
@@ -375,50 +517,141 @@ func (s *Server) checkSignLibraryRunRequest(w http.ResponseWriter, req *Operator
 	return false
 }
 
-// signLibraryRunPayload builds the content a person signs for the library run lr: the
-// script version resolves exactly as the run now of script-run-<id> resolves it
-// (runScopeForRequest, then resolveScriptRun: the same library chain, holder rules,
-// ?tenant= and ?origin=, and the same refusals), each parameter must be one the
-// version declares with a literal value, and the content is
-// operatorpayload.LibraryRunContent of libraryRunOf. It writes the refusal and
+// signLibraryRunPayload builds the content a person signs for the library run lr and
+// returns it with the run tenant: the caller passes the permission and assurance
+// checks of workflow:execute the execute route's gate applies
+// (requireRunNowPermission), the script version resolves exactly as the run now of
+// script-run-<id> resolves it (runScopeForRequest, then resolveScriptRun: the same
+// library chain, holder rules, ?tenant= and ?origin=, and the same refusals), each
+// parameter must be one the version declares with a literal value, and the content
+// is operatorpayload.LibraryRunContent of libraryRunOf. It writes the refusal and
 // returns false.
-func (s *Server) signLibraryRunPayload(w http.ResponseWriter, r *http.Request, lr *OperatorPayloadSignLibraryRun) ([]byte, bool) {
+func (s *Server) signLibraryRunPayload(w http.ResponseWriter, r *http.Request, lr *OperatorPayloadSignLibraryRun) ([]byte, string, bool) {
 	s.mu.RLock()
 	h := s.workflowHandler
 	s.mu.RUnlock()
 	if h == nil {
 		s.writeErrorResponse(w, http.StatusServiceUnavailable, "workflow engine not available", "WORKFLOW_UNAVAILABLE")
-		return nil, false
+		return nil, "", false
 	}
 	// The content tells what the library read tells (the script's hash, interpreter
 	// and parameter defaults): only a caller who may run it now gets it.
-	if principal, _ := r.Context().Value(principalContextKey).(*Principal); !s.hasPermission(principal, "workflow:execute") {
-		s.writeErrorResponse(w, http.StatusForbidden, "a library_run needs workflow:execute", "INSUFFICIENT_PERMISSIONS")
-		return nil, false
+	if !s.requireRunNowPermission(w, r) {
+		return nil, "", false
 	}
 	rs, ok := h.runScopeForRequest(w, r, workflowTargetRefusedAuditAction)
 	if !ok {
-		return nil, false
+		return nil, "", false
 	}
 	run, ok := h.resolveScriptRun(w, r, rs, workflow.ScriptRunWorkflowName(lr.ScriptID), lr.Version)
 	if !ok {
-		return nil, false
+		return nil, "", false
 	}
-	declared := make(map[string]bool, len(run.vs.Metadata.Parameters))
-	for _, p := range run.vs.Metadata.Parameters {
-		declared[p.Name] = true
+	if !declaresLiteralParameters(run.vs.Metadata, lr.Parameters) {
+		s.writeErrorResponse(w, http.StatusBadRequest,
+			"library_run.parameters names only parameters the script version declares, with literal values", "INVALID_LIBRARY_RUN")
+		return nil, "", false
 	}
-	for name, value := range lr.Parameters {
-		if !declared[name] || !workflow.IsLiteralRunInput(value) {
-			s.writeErrorResponse(w, http.StatusBadRequest,
-				"library_run.parameters names only parameters the script version declares, with literal values", "INVALID_LIBRARY_RUN")
-			return nil, false
-		}
+	bindings, err := s.ScriptParamBindings(r.Context(), rs.tenant, run.vs.Metadata.ID)
+	if err != nil {
+		s.logger.Error("Library run sign refused: the script's parameter bindings could not be read",
+			"error", logging.SanitizeLogValue(err.Error()))
+		s.writeErrorResponse(w, http.StatusServiceUnavailable, "the run's parameter bindings could not be read", errCodeBindingsUnavailable)
+		return nil, "", false
 	}
-	content, err := operatorpayload.LibraryRunContent(libraryRunOf(run.vs, lr.Parameters))
+	content, err := operatorpayload.LibraryRunContent(libraryRunOf(run.vs, lr.Parameters, bindings))
 	if err != nil {
 		s.writeErrorResponse(w, http.StatusBadRequest, "the library run cannot be signed", "INVALID_LIBRARY_RUN")
-		return nil, false
+		return nil, "", false
 	}
-	return content, true
+	return content, rs.tenant, true
 }
+
+// requireRunNowPermission applies to a library_run request the checks the gate of
+// POST /api/v1/workflows/{id}/execute applies for workflow:execute before the
+// handler: the caller holds it (403 INSUFFICIENT_PERMISSIONS), the assurance
+// requirement resolves with the tenant's assurance policy overrides (503
+// SERVICE_UNAVAILABLE when they cannot be read) and the caller's assurance meets its
+// floor (a step-up challenge otherwise). The presence check is left to the execute:
+// building the envelope runs nothing. It writes the refusal and returns false.
+func (s *Server) requireRunNowPermission(w http.ResponseWriter, r *http.Request) bool {
+	pr, ok := s.newPermissionRequest(w, r, "workflow", "execute")
+	if !ok {
+		return false
+	}
+	return s.checkPermissionHeld(w, r, pr) && s.resolveAssuranceRequirementFor(w, r, pr) && s.checkAssuranceFloor(w, r, pr)
+}
+
+// declaresLiteralParameters reports whether every parameter of params is one meta
+// declares and its value is a literal run input.
+func declaresLiteralParameters(meta *script.ScriptMetadata, params map[string]string) bool {
+	declared := make(map[string]bool, len(meta.Parameters))
+	for _, p := range meta.Parameters {
+		declared[p.Name] = true
+	}
+	for name, value := range params {
+		if !declared[name] || !workflow.IsLiteralRunInput(value) {
+			return false
+		}
+	}
+	return true
+}
+
+// admitPersonRunSignature admits the run_signature of a manual run of name: a person's
+// run now of a library script must carry one (requireRunSignature), and one that is
+// sent is verified (admitRunSignature). It writes the refusal and returns false.
+func (h *WorkflowHandler) admitPersonRunSignature(w http.ResponseWriter, r *http.Request, principal *Principal, name string, run *manualRun, req *ExecuteWorkflowRequest) bool {
+	if !h.requireRunSignature(w, principal, name, req) {
+		return false
+	}
+	return req.RunSignature == nil || h.admitRunSignature(w, r, principal, run, req)
+}
+
+// OperatorPayloadLibraryRunEnvelopeResponse is the JSON response of POST
+// /api/v1/operator-payload/library-run/envelope: the envelope the server would build
+// for the library run, for a client that signs it locally.
+type OperatorPayloadLibraryRunEnvelopeResponse struct {
+	Envelope OperatorPayloadSignedEnvelope `json:"envelope"`
+}
+
+// handleLibraryRunEnvelope handles POST /api/v1/operator-payload/library-run/envelope
+// (Epic #6900): the envelope a person signs for one run now of a library script,
+// with no WebAuthn ceremony, for a client that signs it locally with the person's
+// operator X.509 signing certificate, as cfg steward exec signs an inline command.
+// The body is the sign begin body with a library_run and no content or shell: the
+// content is the library-run content the server builds (signLibraryRunPayload, which
+// also requires workflow:execute as the execute route's gate does), under
+// operatorpayload.LibraryRunShell, the targets are resolved from the selector in the
+// run tenant as sign begin resolves them (buildSignEnvelope: the run tenant's devices,
+// the caller's tenant decision and the run tenant's target bound), and the server
+// sets the nonce and the expiry. Nothing is stored: the execute route rebuilds the
+// content from the run it starts, verifies the signature as the caller's and claims
+// the nonce once.
+func (s *Server) handleLibraryRunEnvelope(w http.ResponseWriter, r *http.Request) {
+	principal, _ := r.Context().Value(principalContextKey).(*Principal)
+	if principal == nil || principal.ID == "" {
+		s.writeErrorResponse(w, http.StatusUnauthorized, "Authentication required", "AUTHENTICATION_REQUIRED")
+		return
+	}
+	var req OperatorPayloadSignBeginRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, maxLibraryRunEnvelopeBody)).Decode(&req); err != nil {
+		s.writeErrorResponse(w, http.StatusBadRequest, "Invalid JSON body", "INVALID_JSON")
+		return
+	}
+	if req.LibraryRun == nil {
+		s.writeErrorResponse(w, http.StatusBadRequest, "library_run is required", "INVALID_LIBRARY_RUN")
+		return
+	}
+	req, ok := s.libraryRunSignRequest(w, r, req)
+	if !ok {
+		return
+	}
+	envelope, ok := s.buildSignEnvelope(w, r, principal, req, "POST /api/v1/operator-payload/library-run/envelope")
+	if !ok {
+		return
+	}
+	s.writeResponse(w, http.StatusOK, OperatorPayloadLibraryRunEnvelopeResponse{Envelope: toSignedEnvelopeView(envelope)})
+}
+
+// maxLibraryRunEnvelopeBody bounds the library-run envelope request body.
+const maxLibraryRunEnvelopeBody = 64 << 10

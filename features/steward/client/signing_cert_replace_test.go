@@ -649,6 +649,97 @@ func TestReconnectReadmittedFetchesOnceWhenControlComesUp(t *testing.T) {
 	}
 }
 
+// A fetch without an answer is repeated a limited number of times. Only a data
+// connection that was never established is renewed for that.
+func TestReconnectReadmittedRepeatsAnUnansweredFetch(t *testing.T) {
+	noAnswer := fmt.Errorf("fetch: %w", dataplaneInterfaces.ErrConfigNoAnswer)
+	notConnected := fmt.Errorf("fetch: %w", dataplaneInterfaces.ErrConfigNotConnected)
+	cases := []struct {
+		name        string
+		errs        []error // the first fetches fail with these, later ones are answered
+		wantFetches int32
+		wantDials   int32
+		wantApplied bool
+	}{
+		{"slow controller keeps the connection", []error{noAnswer}, 2, 1, true},
+		{"connection never established is renewed", []error{notConnected}, 2, 2, true},
+		{"gives up after three", []error{notConnected, noAnswer, notConnected}, 3, 2, false},
+		{"another failure is final", []error{errors.New("refused")}, 1, 1, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, dp, cp := newRedialClient(t)
+			dp.session.fail = func(n int32) error {
+				if int(n) <= len(tc.errs) {
+					return tc.errs[n-1]
+				}
+				return nil
+			}
+			require.NoError(t, c.ReconnectReadmitted(t.Context()))
+			requireFetches(t, dp, tc.wantFetches)
+			assert.Equal(t, tc.wantDials, dp.starts.Load(), "dials of the data connection")
+			assert.Equal(t, tc.wantApplied, configApplied(cp.eventCapture)())
+		})
+	}
+}
+
+// A client that stopped while a fetch had no answer does not ask again and gets
+// no new data connection.
+func TestReconnectReadmittedDoesNotRepeatOnAStoppedClient(t *testing.T) {
+	cases := map[string]func(*testing.T, *TransportClient, context.CancelFunc){
+		"context_cancelled": func(_ *testing.T, _ *TransportClient, cancel context.CancelFunc) { cancel() },
+		"client_disconnected": func(t *testing.T, c *TransportClient, _ context.CancelFunc) {
+			assert.NoError(t, c.Disconnect(context.Background()))
+		},
+	}
+	for name, end := range cases {
+		for _, fetchErr := range []error{dataplaneInterfaces.ErrConfigNoAnswer, dataplaneInterfaces.ErrConfigNotConnected} {
+			t.Run(name+"/"+fetchErr.Error(), func(t *testing.T) {
+				c, dp, _ := newRedialClient(t)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				dp.session.fail = func(int32) error {
+					end(t, c, cancel)
+					return fetchErr
+				}
+				require.NoError(t, c.ReconnectReadmitted(ctx))
+				requireFetches(t, dp, 1)
+				assert.EqualValues(t, 1, dp.starts.Load())
+			})
+		}
+	}
+}
+
+// Renewals and re-dials that overlap run one after the other: the provider
+// refuses a start while it is started.
+func TestRenewDataPlaneIsSerializedWithRedials(t *testing.T) {
+	c, dp, _ := newRedialClient(t)
+	require.NoError(t, c.redialDataPlane(t.Context()))
+	errs := make(chan error, 40)
+	var wg sync.WaitGroup
+	for range cap(errs) / 2 {
+		wg.Go(func() { errs <- c.redialDataPlane(t.Context()) })
+		wg.Go(func() { errs <- c.renewDataPlane(t.Context(), c.currentDataPlaneSession()) })
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		assert.NoError(t, err)
+	}
+	assert.True(t, dp.real.IsConnected())
+}
+
+// A re-admission that renewed the data connection while a fetch on the previous
+// one had no answer keeps its connection.
+func TestRenewDataPlaneKeepsALaterConnection(t *testing.T) {
+	c, dp, _ := newRedialClient(t)
+	require.NoError(t, c.redialDataPlane(t.Context()))
+	require.NoError(t, c.renewDataPlane(t.Context(), newTestSession()))
+	assert.EqualValues(t, 1, dp.starts.Load())
+	require.NoError(t, c.renewDataPlane(t.Context(), c.currentDataPlaneSession()))
+	assert.EqualValues(t, 2, dp.starts.Load())
+}
+
 // Right after a re-dial the provider can still report the old connection. That
 // is not the new one coming up.
 func TestReconnectReadmittedIgnoresTheOldConnection(t *testing.T) {

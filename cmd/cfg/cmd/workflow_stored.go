@@ -363,6 +363,12 @@ func truncateRunes(s string, max int) string {
 
 // workflowCodeSentences gives each refusal a controller code can carry one clear sentence.
 var workflowCodeSentences = map[string]string{
+	"RUN_SIGNATURE_REQUIRED":            "a person's run now of a library script must be signed and this request carried no signature, so nothing started; run it with 'cfg steward run-script', which signs it",
+	"RUN_SIGNATURE_NOT_ALLOWED":         "only a person's own run now of a library script may be signed (not an API key or other machine credential), so nothing started",
+	"INVALID_RUN_SIGNATURE":             "the controller could not read the run signature, so nothing started; check that cfg and the controller are the same version",
+	"RUN_SIGNATURE_EXPIRED":             "the run signature expired or is valid for too long, so nothing started; check this computer's clock and run the command again",
+	"RUN_SIGNATURE_NOT_VERIFIED":        "the signature is not yours over this run (the credential is not your account's, or the script, parameters or targets changed), so nothing started",
+	"RUN_SIGNATURE_NONCE_USED":          "the run signature was already used, so nothing started; run the command again to sign a new one",
 	"SHARED_VERSION_NOT_VERIFIED":       "the shared version is no longer published by its owner tenant, so nothing started; ask the owner to publish it again and share it again",
 	"WORKFLOW_NOT_SHAREABLE":            "this version calls other workflows its publication does not bind, so it cannot be shared or run through a share; publish it again with 'cfg workflow publish <name> <version>' to bind the workflows it calls",
 	"WORKFLOW_SHARE_UNAVAILABLE":        "the root tenant cannot share workflows: it is not a sharing ancestor, so nothing it shares would reach any tenant",
