@@ -1094,8 +1094,9 @@ func TestTamperAlarm_FaultCleared_RestoreReleasesWithoutTamperCodes(t *testing.T
 	require.NoError(t, stop())
 }
 
-// A latch holding tamper.trust_downgrade is never marked cleared: a rescan cannot
-// see a downgrade raised by a connect attempt.
+// A latch holding tamper.trust_downgrade is not marked cleared by a clean re-check
+// alone: this alarm has no proof of the trust source, and this process raised the
+// code itself.
 func TestTamperAlarm_TrustDowngradeLatch_NilRescan_KeepsReportingFault(t *testing.T) {
 	e := newAlarmEnv(t, trustSourceCompileBaked)
 	latch := openTamperLatch(e.f.dir, logging.NewNoopLogger())
@@ -1111,6 +1112,287 @@ func TestTamperAlarm_TrustDowngradeLatch_NilRescan_KeepsReportingFault(t *testin
 	code, msg := startupReasonFor(t, tamperReasonComponent)
 	assert.Equal(t, cpTypes.ReasonCodeTamperTrustDowngrade, code)
 	assert.Equal(t, tamperMessages[cpTypes.ReasonCodeTamperTrustDowngrade], msg)
+}
+
+// trustTestURL is a controller URL that is resolved and never dialed.
+const trustTestURL = "https://ctrl.test:4433"
+
+// ackedDowngradeLatch is a latch file the controller has acknowledged.
+const ackedDowngradeLatch = `{"version":1,"codes":["tamper.trust_downgrade","tamper.locked"],"controller_locked":true}`
+
+// installerCASlot points the steward at an installer CA file that does not exist yet
+// and returns a function that installs it. The file appears whole: a running steward
+// that read half of it would latch a CA mismatch too.
+func installerCASlot(t *testing.T, caPEM string) (install func()) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "controller-ca.crt")
+	t.Setenv("CFGMS_HTTP_CA_CERT_PATH", path)
+	return func() {
+		t.Helper()
+		require.NoError(t, os.WriteFile(path+".new", []byte(caPEM), 0o600))
+		require.NoError(t, os.Rename(path+".new", path))
+	}
+}
+
+// stopAndDrain stops the steward, waits until the controller has seen the link
+// close, and drops every heartbeat it sent.
+func stopAndDrain(t *testing.T, srv *roServer, stop func() error) {
+	t.Helper()
+	require.NoError(t, stop())
+	require.Eventually(t, func() bool { _, ok := srv.reg.Get(roStewardID); return !ok }, 20*time.Second, 20*time.Millisecond,
+		"the stopped steward's link is gone")
+	// Heartbeat handlers run beside the link, so one can still deliver after it closed.
+	for {
+		select {
+		case <-srv.heartbeats:
+		case <-time.After(500 * time.Millisecond):
+			return
+		}
+	}
+}
+
+// requireAlarmReason requires that every heartbeat received over several re-check
+// intervals, starting with the next one, carries code and msg, and that the reason a
+// new link would announce is the same.
+func requireAlarmReason(t *testing.T, srv *roServer, code, msg string) {
+	t.Helper()
+	hb := firstHeartbeat(t, srv)
+	for settled := time.After(6 * tamperRecheckInterval); hb != nil; {
+		r := reasonWithCode(hb, code)
+		require.NotNil(t, r, "every heartbeat reports %s: %+v", code, hb.Reasons)
+		require.Equal(t, msg, r.Message)
+		select {
+		case hb = <-srv.heartbeats:
+		case <-settled:
+			hb = nil
+		}
+	}
+	gotCode, gotMsg := startupReasonFor(t, tamperReasonComponent)
+	require.Equal(t, code, gotCode)
+	require.Equal(t, msg, gotMsg)
+}
+
+// A steward latched for a trust downgrade that starts again with the trust source it
+// enrolled with reports the fault as cleared while it is online, stays locked, and is
+// released by one operator restore.
+func TestTamperAlarm_TrustDowngrade_StartWithEnrolledSource_OneRestoreReleases(t *testing.T) {
+	cases := map[string]struct {
+		mode TrustSource
+		// installURL is the controller URL of the start with the enrolled source.
+		installURL string
+		// offline stops the first run before the controller has heard of the fault.
+		offline bool
+	}{
+		"compile-baked":  {mode: trustSourceCompileBaked},
+		"install-pinned": {mode: trustSourceInstallPinned, installURL: trustTestURL},
+		"install-pinned, the first run never reached the controller": {mode: trustSourceInstallPinned, installURL: trustTestURL, offline: true},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			e := newAlarmEnv(t, tc.mode)
+			ControllerURL = trustTestURL
+			resetStartupReasons(t)
+			installCA := installerCASlot(t, e.f.srv.caPEM)
+			latchPath := filepath.Join(e.f.dir, tamperLatchFileName)
+
+			// An install URL without an installer CA resolves to TOFU, weaker than
+			// either enrollment.
+			stop, _ := e.runSteward(t, trustTestURL, e.cf())
+			require.Eventually(t, func() bool {
+				return containsCode(openTamperLatch(e.f.dir, logging.NewNoopLogger()).codesSnapshot(), cpTypes.ReasonCodeTamperTrustDowngrade)
+			}, 20*time.Second, 20*time.Millisecond, "the weaker source latches")
+			if !tc.offline {
+				if tc.mode == trustSourceInstallPinned {
+					// This steward's link trusts the installer CA only, so it opens once
+					// the reinstall has put the file back.
+					installCA()
+				}
+				tamperHeartbeat(t, e.f.srv, cpTypes.ReasonCodeTamperTrustDowngrade)
+				sendTamperState(t, e.f.srv, true)
+				require.Eventually(t, func() bool {
+					return openTamperLatch(e.f.dir, logging.NewNoopLogger()).lockAcknowledged()
+				}, 20*time.Second, 20*time.Millisecond, "the acknowledgement is persisted")
+				time.Sleep(6 * tamperRecheckInterval)
+				code, _ := startupReasonFor(t, tamperReasonComponent)
+				assert.Equal(t, cpTypes.ReasonCodeTamperTrustDowngrade, code, "the process that raised the code never clears it")
+				stopAndDrain(t, e.f.srv, stop)
+			} else {
+				require.NoError(t, stop())
+				installCA()
+			}
+
+			_, done := e.runSteward(t, tc.installURL, e.cf())
+			if tc.offline {
+				requireAlarmReason(t, e.f.srv, cpTypes.ReasonCodeTamperTrustDowngrade, tamperUnacknowledgedMessage)
+				sendTamperState(t, e.f.srv, false)
+				time.Sleep(6 * tamperRecheckInterval)
+				assert.FileExists(t, latchPath, "a restore before the acknowledgement releases nothing")
+				sendTamperState(t, e.f.srv, true)
+				promptHeartbeat(t, e.f.srv, client.ReasonTamperLocked, 10*time.Second)
+			} else {
+				requireAlarmReason(t, e.f.srv, client.ReasonTamperLocked, tamperClearedMessage)
+			}
+			time.Sleep(6 * tamperRecheckInterval)
+			assertNoTamperCodeReceived(t, e.f.srv, "the enrolled source is proven and the lock is acknowledged")
+			assert.FileExists(t, latchPath, "the start check alone releases nothing")
+			assert.Zero(t, e.connect.Load(), "a latched steward never attempts the normal connect")
+			assertAlive(t, done)
+
+			sendTamperState(t, e.f.srv, false)
+			requireLatchReleased(t, latchPath)
+			assertNoTamperCodeReceived(t, e.f.srv, "one restore released the latch")
+			assertAlive(t, done)
+		})
+	}
+}
+
+// An acknowledged latch loaded from disk is reported as cleared only when the start
+// proves the trust source. Every other row keeps the fault code, which the controller
+// refuses to restore.
+func TestTamperAlarm_TrustDowngrade_ClearedOnlyWithProof(t *testing.T) {
+	const pinned, baked = "install-pinned", "compile-baked"
+	cases := map[string]struct {
+		recorded    string // trust mode in the stored identity
+		noPin       bool   // the identity has no recorded CA pin
+		compiledURL string
+		installURL  string
+		installCA   bool
+		noIdentity  bool // the identity file cannot be loaded; no link can open
+		dirBad      bool
+		cleared     bool
+	}{
+		"equal, compile-baked":             {recorded: baked, compiledURL: trustTestURL, cleared: true},
+		"equal, install-pinned":            {recorded: pinned, installURL: trustTestURL, installCA: true, cleared: true},
+		"stricter":                         {recorded: pinned, compiledURL: trustTestURL, installCA: true, cleared: true},
+		"weaker, tofu":                     {recorded: baked, installURL: trustTestURL},
+		"weaker, install-pinned":           {recorded: baked, installURL: trustTestURL, installCA: true},
+		"no loadable identity":             {recorded: baked, compiledURL: trustTestURL, noIdentity: true},
+		"empty recorded mode":              {recorded: "", compiledURL: trustTestURL},
+		"unknown recorded mode":            {recorded: "invented", compiledURL: trustTestURL},
+		"tofu recorded mode":               {recorded: "tofu", compiledURL: trustTestURL},
+		"no controller URL":                {recorded: baked},
+		"no controller URL, installer CA":  {recorded: pinned, installCA: true},
+		"install-pinned, no recorded pin":  {recorded: pinned, installURL: trustTestURL, installCA: true, noPin: true},
+		"proven source, other local fault": {recorded: baked, compiledURL: trustTestURL, dirBad: true},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			e := newAlarmEnv(t, trustSourceCompileBaked)
+			resetStartupReasons(t)
+			ControllerURL = tc.compiledURL
+			e.dirBad.Store(tc.dirBad)
+			if installCA := installerCASlot(t, e.f.srv.caPEM); tc.installCA {
+				installCA()
+			}
+			id := e.f.id
+			id.TrustMode = tc.recorded
+			if tc.noPin {
+				id.CAPinFingerprint = ""
+			}
+			require.NoError(t, saveIdentity(e.f.dir, id))
+			latchPath := filepath.Join(e.f.dir, tamperLatchFileName)
+			require.NoError(t, os.WriteFile(latchPath, []byte(ackedDowngradeLatch), 0o600))
+
+			code, msg := cpTypes.ReasonCodeTamperTrustDowngrade, tamperMessages[cpTypes.ReasonCodeTamperTrustDowngrade]
+			if tc.cleared {
+				code, msg = client.ReasonTamperLocked, tamperClearedMessage
+			}
+			if tc.noIdentity {
+				require.NoError(t, os.WriteFile(filepath.Join(e.f.dir, identityFileName), []byte("{not json"), 0o600))
+			}
+			_, done := e.runSteward(t, tc.installURL, e.cf())
+			if tc.noIdentity {
+				require.Eventually(t, func() bool { return len(e.sink.written()) > 0 }, 20*time.Second, 20*time.Millisecond,
+					"the first link attempt has failed, so the first re-check is done")
+				time.Sleep(6 * tamperRecheckInterval)
+				gotCode, gotMsg := startupReasonFor(t, tamperReasonComponent)
+				assert.Equal(t, code, gotCode)
+				assert.Equal(t, msg, gotMsg)
+			} else {
+				requireAlarmReason(t, e.f.srv, code, msg)
+			}
+			assert.FileExists(t, latchPath)
+			assert.Zero(t, e.connect.Load())
+			assertAlive(t, done)
+		})
+	}
+}
+
+// A connect attempt that refuses with a trust downgrade after the clear and the
+// restore latches again, and this process never clears that code: a re-check cannot
+// see why the attempt refused.
+func TestTamperAlarm_TrustDowngrade_ConnectAttemptAfterClearLatchesAgain(t *testing.T) {
+	e := newAlarmEnv(t, trustSourceCompileBaked)
+	ControllerURL = trustTestURL
+	latchPath := filepath.Join(e.f.dir, tamperLatchFileName)
+	require.NoError(t, os.WriteFile(latchPath, []byte(ackedDowngradeLatch), 0o600))
+	var attempts atomic.Int32
+	cf := connectFuncT(func(context.Context, string, string, TrustSource, string, identity.KeyStore, bool, logging.Logger) (*client.TransportClient, error) {
+		attempts.Add(1)
+		return nil, checkTrustDowngrade(trustSourceTOFU, "", &StewardIdentity{TrustMode: "install-pinned"})
+	})
+
+	_, done := e.runSteward(t, "", cf)
+	requireAlarmReason(t, e.f.srv, client.ReasonTamperLocked, tamperClearedMessage)
+	assert.Zero(t, attempts.Load())
+
+	sendTamperState(t, e.f.srv, false)
+	fault, faultMsg := cpTypes.ReasonCodeTamperTrustDowngrade, tamperMessages[cpTypes.ReasonCodeTamperTrustDowngrade]
+	tamperHeartbeat(t, e.f.srv, fault)
+	requireAlarmReason(t, e.f.srv, fault, faultMsg)
+	assert.False(t, openTamperLatch(e.f.dir, logging.NewNoopLogger()).lockAcknowledged(), "this is a new latch")
+
+	sendTamperState(t, e.f.srv, true)
+	require.Eventually(t, func() bool {
+		return openTamperLatch(e.f.dir, logging.NewNoopLogger()).lockAcknowledged()
+	}, 20*time.Second, 20*time.Millisecond)
+	time.Sleep(6 * tamperRecheckInterval)
+	code, msg := startupReasonFor(t, tamperReasonComponent)
+	assert.Equal(t, fault, code, "the acknowledgement does not clear a code this process raised")
+	assert.Equal(t, faultMsg, msg)
+	for drained := false; !drained; {
+		select {
+		case hb := <-e.f.srv.heartbeats:
+			assert.NotNil(t, reasonWithCode(hb, fault), "%+v", hb.Reasons)
+		default:
+			drained = true
+		}
+	}
+	assert.Equal(t, int32(1), attempts.Load(), "the refusal is not retried")
+	assertAlive(t, done)
+}
+
+// A repair resumed at the start can find a fault of its own. The first report after it
+// carries that fault, not the state from before the repair.
+func TestTamperAlarm_ResumedRepairFindsFault_FirstReportCarriesIt(t *testing.T) {
+	f := newRepairFixture(t, repairFixtureOpts{})
+	tamperRecheckInterval = time.Hour
+	f.start()
+	f.env.dirBad.Store(false)
+	f.latch.onController(true)
+	f.ctrl.mu.Lock()
+	f.ctrl.dropFirst = true
+	f.ctrl.onComplete = func() { go f.stop() } // the process ends with the repair unfinished
+	f.ctrl.mu.Unlock()
+	f.ctrl.allow("repair-resumed")
+	f.send(f.request("repair-resumed", requestOpts{}))
+	select {
+	case <-f.done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the first alarm did not stop")
+	}
+	stopAndDrain(t, f.env.f.srv, func() error { return nil })
+	require.FileExists(t, filepath.Join(f.env.f.dir, repairStateFileName), "the repair is recorded for the restart")
+
+	f.ctrl.mu.Lock()
+	f.ctrl.onComplete = func() { f.env.dirBad.Store(true) }
+	f.ctrl.mu.Unlock()
+	f.latch = openTamperLatch(f.env.f.dir, logging.NewLogger("error"))
+	require.True(t, f.latch.lockAcknowledged())
+	f.start()
+	hb := firstHeartbeat(t, f.env.f.srv)
+	assert.NotNil(t, reasonWithCode(hb, cpTypes.ReasonCodeTamperDataDir), "%+v", hb.Reasons)
+	assert.Nil(t, reasonWithCode(hb, client.ReasonTamperLocked))
 }
 
 func TestTamperAlarm_RecheckFault_Transitions(t *testing.T) {
