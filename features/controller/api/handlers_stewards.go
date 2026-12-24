@@ -485,16 +485,18 @@ func setLauncherView(info *StewardInfo, r business.LauncherReport) {
 }
 
 // validatedLauncherReport returns the launcher values the controller validated
-// from stewardID's heartbeats: the registry entry's, with each group it has
-// none of taken from the durable record (applyDurableRecord), or the durable
-// record's alone when this node has no registry entry.
+// from stewardID's heartbeats: the durable record's, which the node that receives
+// the heartbeats writes, with each group it has none of taken from this node's
+// registry entry, which can be older. So every node gives the same values.
 func (s *Server) validatedLauncherReport(ctx context.Context, stewardID string) business.LauncherReport {
-	var view StewardInfo
+	var entry, recorded business.LauncherReport
 	if info, ok := s.controllerService.GetStewardInfo(stewardID); ok {
-		setLauncherView(&view, service.LauncherReportOfInfo(info))
+		entry = service.LauncherReportOfInfo(info)
 	}
-	applyDurableRecord(&view, s.durableStewardRecord(ctx, stewardID))
-	return launcherReportOfView(&view)
+	if rec := s.durableStewardRecord(ctx, stewardID); rec != nil {
+		recorded = business.LauncherReportOf(rec)
+	}
+	return service.OverlayLauncherReport(entry, recorded)
 }
 
 // applyDurableRecord copies the facts only the durable record carries (key
