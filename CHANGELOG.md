@@ -9,26 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Every controller node answers when a trigger's schedule is due next
-  (`schedule.next_execution`), also before its first run, and when it last started a run
-  (`schedule.last_execution`); `cfg workflow trigger list` and `show` and the web trigger
-  list show the next run (Epic #6490). Before, only the node that had fired the schedule
-  answered them.
-- Publishing a workflow names the published callers it stops, before the tap (Epic #6490).
-  When a version is published again with other workflow bindings, `publish/begin` returns
-  `stopped_callers`: the published workflows of the tenant that bind it, directly or through
-  others, and stop until each is published again, in that order, with `enabled_trigger` on the
-  ones an enabled trigger pins. `cfg workflow publish` prints them before it signs and the web
-  console lists them before the passkey prompt. The publish is not refused for them. The web
-  builder now offers "Publish again" for a verifying published version that calls other
-  workflows, which binds their newest published versions.
 - A trigger says why its last fire was refused or failed, on every controller node
   (Epic #6490). A node answers the stored `last_fire` on its next list or read, whichever node
   fired. A start the engine refuses is recorded with its reason (`step_not_permitted`,
   `step_permissions_unavailable`, `inputs_invalid`, `version_not_verified`,
   `grant_run_refused` or `start_failed`), the refused execution's id and, for a refused step or
-  refused inputs, one sentence (`error_detail`); the executions route lists it as `failed`, and
-  a run now answers its reason code as `error` where the answer may not name called workflows.
+  refused inputs, one sentence (`error_detail`); the executions route lists it as `failed`.
   `GET /api/v1/triggers/{id}` answers `pinned_publication` as the list does, every trigger
   answer follows one rule for who sees the names of called workflows, and `cfg workflow trigger
   show` and the web console show these. The publication message reads right for one workflow to

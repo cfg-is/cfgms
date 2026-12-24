@@ -4018,16 +4018,6 @@ check every run passes.
   (absent for a script's one-step workflow and for a pinned version that cannot be read). `pinned_content_changed` marks a pinned
   version that verifies but was changed and published again since it was pinned.
 
-- `schedule.next_execution` — on the reads of a schedule trigger, the next time (UTC) the
-  schedule is due, computed by the node that answers from `cron_expression`, `timezone`,
-  `start_time` and `end_time`, so every node answers it, also before the first run. It is
-  absent when the trigger is not `active` or the schedule is not due again: it is not
-  `enabled`, `end_time` comes first, or it has reached `max_runs` (each node counts the
-  runs it started itself). It does not include `jitter`, which can start a run up to that
-  many seconds later.
-- `schedule.last_execution` — when the schedule last started a run (a refused fire and a run
-  now do not count), from the stored fire history, which keeps the last 50 fires.
-
 A request body that sets `owner`, `workflow_hash`, `authorized_by`, `authorized_at`,
 `attention`, `stopped`, `last_fire` or `recent_fires` is ignored for those fields. The fire
 history behind `recent_fires` is read with `GET /api/v1/triggers/{id}/executions`.
@@ -4537,10 +4527,7 @@ refuses the fire, nothing starts and the answer is `409 Conflict` with the reaso
 ```
 
 A start that fails for another reason keeps its existing answer: `status` `failed` with
-`error`. In an answer that may not name called workflows
-([publication state](#publication-state)), `error` is the reason code of the failure (the
-`error_reason` values of `last_fire`), because its text can name steps. A started run
-answers `status` `success`:
+`error`. A started run answers `status` `success`:
 
 ```json
 {
@@ -4881,9 +4868,6 @@ Loads the exact stored version, resolves every library script its script steps r
   "workflow_bindings": [
     {"name": "collect-logs", "version": "1.4.0", "content_hash": "<hex SHA-256>"},
     {"name": "offboard-user", "version": "2.0.0", "content_hash": "<hex SHA-256>", "bindings_hash": "<hex SHA-256>"}
-  ],
-  "stopped_callers": [
-    {"name": "nightly-offboarding", "version": "1.0.0", "enabled_trigger": true}
   ]
 }
 ```
@@ -4891,8 +4875,6 @@ Loads the exact stored version, resolves every library script its script steps r
 `script_bindings` holds one entry per distinct `script_id` and `script_version` the steps name, with the approval hash of that exact library version (the hash a script approval is bound to: content, shell, timeout and parameter schema under the workflow's tenant). It is `[]` for a version without script steps. The bindings are part of what the passkey assertion signs.
 
 `workflow_bindings` holds one entry per workflow the version calls anywhere in its definition (a `workflow` step, an `error_workflow` step, a composite component or a workflow-level error workflow, nested steps included), sorted by name: the highest version the workflow's tenant holds of that workflow that is not deprecated and whose own publication verifies now (the check a run start makes, a revocation of what its signer set up included), with that version's canonical content hash and, when that version itself calls workflows, `bindings_hash`: the hex SHA-256 of the canonical JSON of that version's own `workflow_bindings` (sorted by name, each entry with its own `bindings_hash`). `bindings_hash` is absent for a version that calls no workflow. A newer version that is deprecated, not published, or whose publication no longer verifies, is not bound. Only those four places are calls: a `workflow_name` key inside data a step carries (an `http` body, a `webhook` payload, a `notify` message, a transform, step config or variables) is not. It is `[]` for a version that calls no workflow. The bindings are part of what the passkey assertion signs, and the publisher sees them in this answer before the passkey prompt: the web console lists them under "This also approves:", and `cfg workflow publish` prints them before it signs. A version that calls more than 64 distinct workflows is refused before any called workflow is read. A calling version stays bound to those versions: a run calls each workflow at the version its publication binds (see **Composed workflows** under [Workflow Engine](#workflow-engine)), never a later one, and a start is refused while a bound version no longer holds. Because each binding fixes the workflow bindings of the version it binds, the publication fixes the version of every workflow the composition calls, at every depth: when a called version is published again (or removed, saved again and published) and its publication then binds other versions, every caller that binds it is refused at start, and at the call in a run, until that caller is published again. A caller whose binding of a version that calls workflows carries no `bindings_hash` (one published before bindings hashes were signed) is refused until it is published again; a binding of a version that calls no workflow carries none and needs none. To bind a newer published version of a called workflow, at any depth, publish each version above it again, from the one that calls it up.
-
-`stopped_callers` names the published workflow versions of the same tenant that this publish stops until each is published again: the version being published already carries a publication, its new `workflow_bindings` differ from it, and the listed version binds it, directly or through other workflows. Only a version whose publication verifies now is listed, deprecated ones included; one that already fails is not. When the version being published is deprecated and its workflow has no other version that verifies, publish a version of it that is not deprecated first: a caller never binds a deprecated one. The order is the one to publish them again in: every listed version of a called name before the listed versions that call that name, otherwise by name and version; workflows whose names call each other in a cycle (through different versions) have no such order, and one of them may need publishing twice. Publishing a caller again binds the highest published version, not deprecated, of each workflow it calls, which can be newer than the one it bound before; `begin` of that publish lists those versions, and the web console and `cfg` show them before the tap. `enabled_trigger` is `true` when an enabled trigger of the tenant pins that name and version; a trigger in `error` counts as enabled. It is `[]` when the publish stops nothing, for example a first publish or unchanged bindings. The field informs only: `begin` does not refuse for it. When the list, or the triggers, cannot be read, `begin` still succeeds and adds `stopped_callers_unavailable: true`; the list is then empty, or complete with every `enabled_trigger` `false`. The controller spends at most 5 seconds on it; out of time, `begin` answers without it: the list is empty and `stopped_callers_unavailable` is `true`. The web console shows the list before the passkey prompt and `cfg workflow publish` prints it before it signs.
 
 Errors: `400` `INVALID_VERSION` or `SESSION_REQUIRED`; `400` `OUTBOUND_DESTINATION_NOT_LITERAL` when an `http`, `webhook` or `notify` step does not write the scheme, host and port of its `url` literally; `400` `SCRIPT_REFERENCE_UNRESOLVED` when a script step names no `script_id` or no `script_version`, or names a version the workflow tenant's library does not hold under exactly that version string (an alias such as `latest` is refused), and no ceremony is started; `409` `WORKFLOW_REFERENCE_UNRESOLVED` when a workflow the version calls has no version in the workflow's tenant that is not deprecated and whose publication verifies, is called by `workflow_path` or names no workflow, or is a `script-run-*` name, or when the version calls more than 64 distinct workflows; the message names the called workflow where there is one to name (a called workflow with no version that verifies, or a `script-run-*` name) and gives the counts for more than 64, and no ceremony is started (publish the called workflow first); `403` `FORBIDDEN`, `404` `NOT_FOUND`, `409` `NO_CREDENTIALS`, `503` `WEBAUTHN_NOT_CONFIGURED`.
 

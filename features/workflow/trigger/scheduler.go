@@ -35,9 +35,6 @@ type scheduledTrigger struct {
 	nextRun      time.Time
 	cronSchedule *CronSchedule
 	enabled      bool
-	// nextDue is the next due time last answered (nextDueLocked). nextRun is not that: it
-	// moves only on the node that fires.
-	nextDue time.Time
 }
 
 // CronSchedule represents a parsed cron expression
@@ -617,6 +614,7 @@ func (cs *CronScheduler) updateTriggerStatistics(triggerID string) {
 		scheduled.trigger.Schedule.CurrentRuns++
 		scheduled.trigger.Schedule.LastExecution = &time.Time{}
 		*scheduled.trigger.Schedule.LastExecution = time.Now()
+		scheduled.trigger.Schedule.NextExecution = &scheduled.nextRun
 	}
 }
 

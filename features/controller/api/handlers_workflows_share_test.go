@@ -106,14 +106,6 @@ func (f *shareFixture) publish(t *testing.T, tenantID, name, version string) {
 // ceremonyPublish runs the publish ceremony on srv as p for version of name in tenantID.
 func ceremonyPublish(t *testing.T, srv *Server, p *sharePublisher, tenantID, name, version string) {
 	t.Helper()
-	_, finish := ceremonyBegin(t, srv, p, tenantID, name, version)
-	finish()
-}
-
-// ceremonyBegin runs publish/begin on srv as p for version of name in tenantID, and
-// returns its answer and the step that signs it and finishes the publish.
-func ceremonyBegin(t *testing.T, srv *Server, p *sharePublisher, tenantID, name, version string) (WorkflowPublishBeginResponse, func()) {
-	t.Helper()
 	p.sessions++
 	sess := fmt.Sprintf("share-sess-%s-%d", p.username, p.sessions)
 	call := func(step string, body io.Reader) *httptest.ResponseRecorder {
@@ -135,14 +127,11 @@ func ceremonyBegin(t *testing.T, srv *Server, p *sharePublisher, tenantID, name,
 		Data WorkflowPublishBeginResponse `json:"data"`
 	}
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &begin))
-	return begin.Data, func() {
-		t.Helper()
-		p.counter++
-		assertion := webauthntest.Assert(t, p.priv, p.credID, tvRPID, tvOrigin, begin.Data.Assertion.Response.Challenge.String(),
-			webauthntest.WithSignCount(p.counter), webauthntest.WithFlags(0x05))
-		rec := call("finish", assertion.Reader())
-		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-	}
+	p.counter++
+	assertion := webauthntest.Assert(t, p.priv, p.credID, tvRPID, tvOrigin, begin.Data.Assertion.Response.Challenge.String(),
+		webauthntest.WithSignCount(p.counter), webauthntest.WithFlags(0x05))
+	rec = call("finish", assertion.Reader())
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 }
 
 // shareAdmin is a person in tenantID who may write, run and share workflows.

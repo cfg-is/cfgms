@@ -1192,20 +1192,6 @@ describe('TriggerPanel — workflow version on create', () => {
 })
 
 describe('TriggerPanel — owner, version, attention and last fire in the list', () => {
-  it('shows when an active schedule is due next, and nothing for one that is not due', async () => {
-    const next = '2026-12-25T02:00:00Z'
-    routeFetch(() => [
-      makeTrigger({ id: 'due', name: 'due', type: 'schedule', status: 'active', schedule: { cron_expression: '0 2 * * *', next_execution: next } }),
-      makeTrigger({ id: 'none', name: 'none', type: 'schedule', status: 'active', schedule: { cron_expression: '0 2 * * *' } }),
-      makeTrigger({ id: 'off', name: 'off', type: 'schedule', status: 'inactive', schedule: { cron_expression: '0 2 * * *', next_execution: next } }),
-    ])
-    renderTriggerPanel()
-    const rows = await screen.findAllByTestId('trigger-row')
-    expect(within(rows[0]!).getByTestId('trigger-next-run')).toHaveTextContent(`Next run ${new Date(next).toLocaleString()}`)
-    expect(within(rows[1]!).queryByTestId('trigger-next-run')).toBeNull()
-    expect(within(rows[2]!).queryByTestId('trigger-next-run')).toBeNull()
-  })
-
   it('shows owner, pinned version, every attention marker, the stopped reason and last fires', async () => {
     routeFetch(() => [
       makeTrigger({

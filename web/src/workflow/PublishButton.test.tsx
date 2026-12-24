@@ -18,7 +18,6 @@ let finishStatus: number
 let beginStatus: number
 let beginCode: string
 let finishCode: string
-let beginStopped: Record<string, unknown>
 let beginCalls: unknown[]
 
 function jsonResp(status: number, body: unknown): Response {
@@ -40,7 +39,6 @@ beforeEach(() => {
   beginCode = 'FORBIDDEN'
   finishCode = 'CONTENT_CHANGED'
   beginCalls = []
-  beginStopped = {}
   vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
     const path = String(input)
     paths.push(path)
@@ -49,7 +47,7 @@ beforeEach(() => {
       return jsonResp(200, {
         data: {
           assertion: { publicKey: { challenge: 'AAEC' } }, name: 'wf', version: '1.0.0', content_hash: 'h',
-          workflow_bindings: beginCalls, ...beginStopped,
+          workflow_bindings: beginCalls,
         },
       })
     }
@@ -104,53 +102,6 @@ describe('PublishButton', () => {
         publicationState={{ verifies: true }} onPublished={onPublished} />,
     )
     expect(screen.getByTestId('publish-chip')).toHaveTextContent('acct-7')
-    expect(screen.getByTestId('builder-publish')).toBeDisabled()
-  })
-
-  const CALLING: PublicationInfo = {
-    ...PUBLISHED, workflow_bindings: [{ name: 'child', version: '1.4.0', content_hash: 'c1' }],
-  }
-
-  it('publishes a verifying calling publication again, naming what it stops before the passkey prompt', async () => {
-    beginCalls = [{ name: 'child', version: '1.5.0', content_hash: 'c2' }]
-    beginStopped = { stopped_callers: [{ name: 'zulu', version: '1.0.0', enabled_trigger: true }] }
-    const { onPublished } = view({ publication: CALLING, publicationState: { verifies: true } })
-    expect(screen.getByTestId('publish-chip')).toHaveTextContent('acct-7')
-    const btn = screen.getByTestId('builder-publish')
-    expect(btn).toBeEnabled()
-    expect(btn).toHaveTextContent('Publish again')
-    expect(btn).toHaveAttribute('title', 'Publish again binds the newest published version of each workflow it calls.')
-    fireEvent.click(btn)
-    const confirm = await screen.findByTestId('publish-confirm')
-    expect(confirm).toHaveTextContent('child 1.5.0')
-    expect(confirm).toHaveTextContent('zulu 1.0.0 (has an enabled trigger)')
-    expect(screen.getByTestId('publish-chip')).toHaveTextContent('acct-7')
-    expect(credentialsGet).not.toHaveBeenCalled()
-
-    fireEvent.click(screen.getByTestId('publish-confirm-continue'))
-    await waitFor(() => expect(onPublished).toHaveBeenCalledTimes(1))
-    expect(credentialsGet).toHaveBeenCalledTimes(1)
-  })
-
-  it('keeps Publish disabled for a verifying publication that calls nothing', () => {
-    view({ publication: PUBLISHED, publicationState: { verifies: true } })
-    const btn = screen.getByTestId('builder-publish')
-    expect(btn).toBeDisabled()
-    expect(btn).not.toHaveTextContent('Publish again')
-    expect(btn).not.toHaveAttribute('title')
-  })
-
-  it('disables publishing a calling publication again while the editor has unsaved edits, with the reason', () => {
-    view({ publication: CALLING, publicationState: { verifies: true }, unsaved: true })
-    const btn = screen.getByTestId('builder-publish')
-    expect(btn).toBeDisabled()
-    expect(screen.getByTestId('publish-disabled-reason')).toHaveTextContent(/save your changes/i)
-    fireEvent.click(btn)
-    expect(paths).toEqual([])
-  })
-
-  it('does not offer to publish a calling publication again when its check could not be made', () => {
-    view({ publication: CALLING, publicationState: { verifies: false, reason: 'unavailable' } })
     expect(screen.getByTestId('builder-publish')).toBeDisabled()
   })
 
@@ -368,53 +319,6 @@ describe('PublishButton', () => {
     expect(screen.queryByTestId('publish-confirm')).toBeNull()
   })
 
-  it('names the workflows the publish stops, marking enabled triggers, before the passkey prompt', async () => {
-    beginStopped = {
-      stopped_callers: [
-        { name: 'zulu', version: '1.0.0', enabled_trigger: true },
-        { name: '<b>bravo</b>', version: '2.0.0', enabled_trigger: false },
-      ],
-    }
-    beginCalls = [{ name: 'child', version: '1.5.0', content_hash: 'c2' }]
-    const { onPublished, container } = view({ publication: CALLING, publicationState: { verifies: true } })
-    fireEvent.click(screen.getByTestId('builder-publish'))
-    const confirm = await screen.findByTestId('publish-confirm')
-    expect(confirm).toHaveTextContent('This publish stops these published workflows until each is published again, in this order:')
-    expect(confirm).not.toHaveTextContent('could not be checked')
-    const items = Array.from(screen.getByTestId('publish-confirm-stopped').querySelectorAll('li')).map((li) => li.textContent)
-    expect(items).toEqual(['zulu 1.0.0 (has an enabled trigger)', '<b>bravo</b> 2.0.0'])
-    expect(container.querySelector('b')).toBeNull()
-    expect(screen.getByTestId('builder-publish')).toHaveTextContent('Confirm the called workflows')
-    expect(credentialsGet).not.toHaveBeenCalled()
-
-    fireEvent.click(screen.getByTestId('publish-confirm-continue'))
-    await waitFor(() => expect(onPublished).toHaveBeenCalledTimes(1))
-    expect(credentialsGet).toHaveBeenCalledTimes(1)
-  })
-
-  it.each([
-    ['the workflows it stops', [], 'Which published workflows this publish stops could not be checked.'],
-    ['their triggers', [{ name: 'zulu', version: '1.0.0', enabled_trigger: false }],
-      'Whether they have an enabled trigger could not be checked.'],
-  ])('asks before the passkey prompt when the controller could not check %s', async (_what, stopped, text) => {
-    beginStopped = { stopped_callers: stopped, stopped_callers_unavailable: true }
-    view({ publication: CALLING, publicationState: { verifies: true } })
-    fireEvent.click(screen.getByTestId('builder-publish'))
-    expect(await screen.findByTestId('publish-confirm')).toHaveTextContent(text)
-    expect(credentialsGet).not.toHaveBeenCalled()
-    fireEvent.click(screen.getByTestId('publish-confirm-cancel'))
-    await waitFor(() => expect(screen.getByTestId('builder-publish')).toBeEnabled())
-    expect(credentialsGet).not.toHaveBeenCalled()
-  })
-
-  it('shows no confirmation when the publish stops nothing', async () => {
-    beginStopped = { stopped_callers: [] }
-    const { onPublished } = view()
-    fireEvent.click(screen.getByTestId('builder-publish'))
-    await waitFor(() => expect(onPublished).toHaveBeenCalledTimes(1))
-    expect(screen.queryByTestId('publish-confirm')).toBeNull()
-  })
-
   it('ignores a second click while a ceremony is running', async () => {
     let release!: () => void
     credentialsGet.mockImplementation(
@@ -526,25 +430,6 @@ describe('PublishButton in WorkflowBuilder', () => {
     expect(screen.queryByTestId('publish-chip')).toBeNull()
     expect(screen.queryByTestId('publish-calls')).toBeNull()
     expect(screen.getByTestId('builder-publish')).toBeEnabled()
-  })
-
-  it('publishes a verifying calling version again from the builder', async () => {
-    beginCalls = [{ name: 'child', version: '1.5.0', content_hash: 'c2' }]
-    mountBuilder({
-      publication: {
-        content_hash: 'h', signer_account_id: 'acct-3', signed_at: '2030-05-06T07:08:09Z', signature: 'x',
-        workflow_bindings: [{ name: 'child', version: '1.4.0', content_hash: 'c1' }],
-      },
-      publication_state: { verifies: true },
-    })
-    await screen.findByTestId('workflow-builder')
-    const btn = screen.getByTestId('builder-publish')
-    expect(btn).toBeEnabled()
-    expect(btn).toHaveTextContent('Publish again')
-    fireEvent.click(btn)
-    fireEvent.click(await screen.findByTestId('publish-confirm-continue'))
-    await waitFor(() => expect(screen.getByTestId('publish-calls')).toHaveTextContent('Calls child 1.5.0'))
-    expect(screen.getByTestId('publish-chip')).toHaveTextContent('acct-7')
   })
 
   it('shows a publication that no longer verifies as not counting, and publishes the version again', async () => {

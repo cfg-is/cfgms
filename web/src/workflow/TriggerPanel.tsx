@@ -1285,11 +1285,6 @@ function TriggerRow({
             {trigger.pinned_publication.message}
           </div>
         )}
-        {trigger.status === 'active' && trigger.schedule?.next_execution !== undefined && (
-          <div className="mut" data-testid="trigger-next-run">
-            Next run <span className="mono2">{timeLabel(trigger.schedule.next_execution)}</span>
-          </div>
-        )}
       </td>
       <td className="wf-trigger-fire">
         <LastFire trigger={trigger} onOpenRuns={onOpenRuns} />

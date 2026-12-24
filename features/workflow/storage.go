@@ -149,31 +149,6 @@ func (ws *WorkflowStore) ListWorkflowVersions(ctx context.Context, name string) 
 
 // ListWorkflows lists all workflows (latest version of each)
 func (ws *WorkflowStore) ListWorkflows(ctx context.Context) ([]*VersionedWorkflow, error) {
-	versions, err := ws.ListAllWorkflowVersions(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	// Group by workflow name and keep latest version
-	workflowMap := make(map[string]*VersionedWorkflow)
-	for _, workflow := range versions {
-		existing, exists := workflowMap[workflow.Name]
-		if !exists || workflow.SemanticVersion.Compare(existing.SemanticVersion) > 0 {
-			workflowMap[workflow.Name] = workflow
-		}
-	}
-
-	workflows := make([]*VersionedWorkflow, 0, len(workflowMap))
-	for _, workflow := range workflowMap {
-		workflows = append(workflows, workflow)
-	}
-
-	return workflows, nil
-}
-
-// ListAllWorkflowVersions lists every stored version of every workflow, deprecated ones
-// included, most recently updated first. A stored script-run copy is not listed.
-func (ws *WorkflowStore) ListAllWorkflowVersions(ctx context.Context) ([]*VersionedWorkflow, error) {
 	filter := &cfgconfig.ConfigFilter{
 		TenantID:  ws.tenantID,
 		Namespace: WorkflowNamespace,
@@ -186,7 +161,8 @@ func (ws *WorkflowStore) ListAllWorkflowVersions(ctx context.Context) ([]*Versio
 		return nil, fmt.Errorf("failed to list workflows: %w", err)
 	}
 
-	workflows := make([]*VersionedWorkflow, 0, len(entries))
+	// Group by workflow name and keep latest version
+	workflowMap := make(map[string]*VersionedWorkflow)
 	for _, entry := range entries {
 		var workflow VersionedWorkflow
 		if err := yaml.Unmarshal(entry.Data, &workflow); err != nil {
@@ -195,7 +171,16 @@ func (ws *WorkflowStore) ListAllWorkflowVersions(ctx context.Context) ([]*Versio
 		if IsScriptRunName(workflow.Name) {
 			continue // a stored script-run copy is never listed (derived from the script library)
 		}
-		workflows = append(workflows, &workflow)
+
+		existing, exists := workflowMap[workflow.Name]
+		if !exists || workflow.SemanticVersion.Compare(existing.SemanticVersion) > 0 {
+			workflowMap[workflow.Name] = &workflow
+		}
+	}
+
+	workflows := make([]*VersionedWorkflow, 0, len(workflowMap))
+	for _, workflow := range workflowMap {
+		workflows = append(workflows, workflow)
 	}
 
 	return workflows, nil

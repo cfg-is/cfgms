@@ -12,9 +12,7 @@
 //	     WORKFLOW_REFERENCE_UNRESOLVED when one has none), builds the operatorpayload
 //	     workflow envelope (tenant, name, version, the canonical content hash and those
 //	     script and workflow bindings, with a fresh nonce and expiry) and issues a
-//	     WebAuthn challenge equal to its ChallengeHash. The answer also names the
-//	     published callers this publish would stop (stopped_callers); it never refuses
-//	     for them.
+//	     WebAuthn challenge equal to its ChallengeHash.
 //
 //	POST /api/v1/workflows/{id}/versions/{version}/publish/finish
 //	     Reloads the version, re-resolves its script and workflow bindings from the
@@ -74,12 +72,6 @@ type WorkflowPublishBeginResponse struct {
 	ScriptBindings []workflow.ScriptBinding `json:"script_bindings"`
 	// WorkflowBindings are the called workflow versions the publication binds; never null.
 	WorkflowBindings []workflow.WorkflowBinding `json:"workflow_bindings"`
-	// StoppedCallers are the published workflow versions of the tenant that this publish
-	// stops until each is published again, in that order; never null.
-	StoppedCallers []workflow.StoppedCaller `json:"stopped_callers"`
-	// StoppedCallersUnavailable says StoppedCallers, or their EnabledTrigger marks,
-	// could not be computed.
-	StoppedCallersUnavailable bool `json:"stopped_callers_unavailable,omitempty"`
 }
 
 // WorkflowPublishFinishResponse is the JSON response from publish/finish. It carries no
@@ -349,7 +341,6 @@ func (s *Server) handleWorkflowPublishBegin(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	stopped, unavailable := s.publishStoppedCallers(r.Context(), tenantID, target.vw, bindings.workflows)
 	s.writeResponse(w, http.StatusOK, WorkflowPublishBeginResponse{
 		Assertion:        assertion,
 		Name:             target.vw.Name,
@@ -357,9 +348,6 @@ func (s *Server) handleWorkflowPublishBegin(w http.ResponseWriter, r *http.Reque
 		ContentHash:      contentHash,
 		ScriptBindings:   nonNilBindings(bindings.scripts),
 		WorkflowBindings: nonNilBindings(bindings.workflows),
-
-		StoppedCallers:            stopped,
-		StoppedCallersUnavailable: unavailable,
 	})
 }
 

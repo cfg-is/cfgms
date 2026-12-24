@@ -70,9 +70,6 @@ type publishServer struct {
 	workflows             cfgconfig.ConfigStore   // the workflow tenant's real workflow store
 	finishWorkflowsFor    []wfpkg.WorkflowBinding // when set, finish reports these workflow bindings
 	beginWorkflowBindings [][]wfpkg.WorkflowBinding
-
-	stoppedCallers     []wfpkg.StoppedCaller // begin reports these callers as stopped
-	stoppedUnavailable bool                  // begin reports that it could not check them
 }
 
 func newPublishServer(t *testing.T) *publishServer {
@@ -198,19 +195,14 @@ func (ps *publishServer) begin(w http.ResponseWriter, session, name, version str
 	if ps.beginVersion != "" {
 		named = ps.beginVersion
 	}
-	data := map[string]any{
+	ps.reply(w, http.StatusOK, map[string]any{"data": map[string]any{
 		"assertion":         assertion,
 		"name":              vw.Name,
 		"version":           named,
 		"content_hash":      contentHash,
 		"script_bindings":   bindings,
 		"workflow_bindings": calls,
-		"stopped_callers":   append([]wfpkg.StoppedCaller{}, ps.stoppedCallers...),
-	}
-	if ps.stoppedUnavailable {
-		data["stopped_callers_unavailable"] = true
-	}
-	ps.reply(w, http.StatusOK, map[string]any{"data": data})
+	}})
 	if ps.editAfterBegin {
 		vw.Steps[0].Name = "edited-after-begin"
 	}
@@ -936,64 +928,4 @@ func TestWorkflowPublish_UnshownCalledWorkflowVersionsAreNotSigned(t *testing.T)
 	assert.Zero(t, finishes)
 	assert.Empty(t, published)
 	assert.Empty(t, stdout.String())
-}
-
-const stoppedHeader = "This publish stops these published callers until each is published again, in this order:\n"
-
-// The published callers a publish stops are printed in the controller's order before
-// anything is signed, with --json on stderr, and those with an enabled trigger are marked.
-func TestWorkflowPublish_PrintsStoppedCallersBeforeSigning(t *testing.T) {
-	ps := newPublishServer(t)
-	ps.putCalledWorkflow(t, "alpha", "1.4.0", true)
-	ps.setSteps(callStep("alpha"))
-	ps.stoppedCallers = []wfpkg.StoppedCaller{
-		{Name: "zulu", Version: "1.0.0", EnabledTrigger: true},
-		{Name: "bravo\x1b[2J", Version: "2.0.0"},
-	}
-
-	var stdout bytes.Buffer
-	stderr := &finishWatchWriter{ps: ps}
-	require.NoError(t, runPublishTo(t, &stdout, stderr, publishTestName, publishTestSemver, "--authenticator", ps.name, "--json"), stdout.String())
-
-	require.NotEmpty(t, stderr.writes)
-	assert.Zero(t, stderr.writes[0], "printed before the signed assertion reaches the controller")
-	assert.Equal(t, "Signing this publication also approves:\n  Calls:        alpha 1.4.0\n"+stoppedHeader+
-		"  zulu 1.0.0 (has an enabled trigger)\n  "+escapeControl("bravo\x1b[2J")+" 2.0.0\n", stderr.out.String())
-	assert.NotContains(t, stderr.out.String(), "\x1b")
-}
-
-// A version that calls nothing still names the callers its publish stops, and says what
-// the controller could not check.
-func TestWorkflowPublish_SaysWhatCouldNotBeCheckedAboutStoppedCallers(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		stopped []wfpkg.StoppedCaller
-		want    string
-	}{
-		{"callers unknown", nil, "Which published callers this publish stops could not be checked.\n"},
-		{"triggers unknown", []wfpkg.StoppedCaller{{Name: "zulu", Version: "1.0.0"}},
-			stoppedHeader + "  zulu 1.0.0\nWhether they have an enabled trigger could not be checked.\n"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ps := newPublishServer(t)
-			ps.stoppedCallers, ps.stoppedUnavailable = tc.stopped, true
-
-			out, err := runPublish(t, publishTestName, publishTestSemver, "--authenticator", ps.name)
-			require.NoError(t, err, out)
-			assert.True(t, strings.HasPrefix(out, tc.want+"Workflow published"), out)
-		})
-	}
-}
-
-// When the stopped callers cannot be shown, nothing is signed.
-func TestWorkflowPublish_UnshownStoppedCallersAreNotSigned(t *testing.T) {
-	ps := newPublishServer(t)
-	ps.stoppedCallers = []wfpkg.StoppedCaller{{Name: "zulu", Version: "1.0.0"}}
-
-	var stdout bytes.Buffer
-	err := runPublishTo(t, &stdout, failingWriter{}, publishTestName, publishTestSemver, "--authenticator", ps.name, "--json")
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "nothing was signed")
-	_, finishes, _ := ps.counts()
-	assert.Zero(t, finishes)
 }

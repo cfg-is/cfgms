@@ -244,11 +244,6 @@ describe('parseTriggerItem', () => {
     expect(t!.webhook).toBeUndefined()
   })
 
-  it('parses when a schedule is due next', () => {
-    const t = parseTriggerItem(makeTrigger({ schedule: { cron_expression: '0 * * * *', next_execution: '2026-12-25T02:00:00Z' } }))
-    expect(t!.schedule).toEqual({ cron_expression: '0 * * * *', next_execution: '2026-12-25T02:00:00Z' })
-  })
-
   it('coerces non-string schedule cron_expression to empty string', () => {
     const t = parseTriggerItem(makeTrigger({ schedule: { cron_expression: 42 } }))
     expect(t!.schedule).toEqual({ cron_expression: '' })

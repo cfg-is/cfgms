@@ -15,8 +15,8 @@ type NamesWorkflowsFunc func(r *http.Request) func(tenantID string) bool
 
 // SetNamesWorkflows wires the one rule for who sees called workflow names in the trigger
 // answers: pinned_publication, last_fire (its publication and each run's error_detail,
-// which names steps, often after the workflow they call), a refused run now and the error
-// of one that did not start. Unset, every answer may name them.
+// which names steps, often after the workflow they call) and a refused run now. Unset,
+// every answer may name them.
 func (api *APIHandler) SetNamesWorkflows(fn NamesWorkflowsFunc) { api.namesWorkflows = fn }
 
 // namesFor is the decision of one answer to r.
@@ -48,17 +48,5 @@ func answeredTrigger(t *Trigger, named func(string) bool) *Trigger {
 		last.Runs = withoutDetails(last.Runs)
 		c.LastFire = &last
 	}
-	return &c
-}
-
-// answeredExecution is e, a run now, as answered to a caller: when the answer may not
-// name called workflows, the error of a run that did not start is its reason code, since
-// the start error's own text can name steps and workflows. e is not changed.
-func answeredExecution(e *TriggerExecution, mayName bool) *TriggerExecution {
-	if mayName || e.Error == "" {
-		return e
-	}
-	c := *e
-	c.Error = c.failureReason
 	return &c
 }
