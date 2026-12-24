@@ -12,9 +12,11 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	transportpb "github.com/cfgis/cfgms/api/proto/transport"
@@ -111,4 +113,24 @@ func TestNew_WiresOneLogStore(t *testing.T) {
 	require.Len(t, entries, 1)
 	assert.Equal(t, "wiring-marker-4857", entries[0].Message)
 	assert.Equal(t, "tenant-a", entries[0].TenantID)
+}
+
+// A provider without a log store does not keep the controller from starting. What
+// stewards send is then not confirmed.
+func TestNew_ProviderWithoutLogStoreRefusesStewardLogs(t *testing.T) {
+	installSQLiteWithoutOptionalStoreCreators(t)
+	logger := &recordingLogger{}
+	srv := servernewCharNewServer(t, servernewCharConfig(t), logger)
+
+	require.Nil(t, srv.storageManager.GetLogStore())
+	assert.Nil(t, srv.httpServer.GetStewardLogStore(), "a missing store must not become a typed nil")
+	assert.True(t, logger.containsAny("The storage provider has no log store"))
+
+	const stewardID = "steward-no-log-store"
+	require.NoError(t, srv.controllerService.RegisterSteward(stewardID, "tenant-a", "", "active"))
+	err := srv.newLogStreamHandler().HandleGRPC(&stewardEventTestStream{
+		ctx:     stewardEventPeerContext(t, stewardID),
+		entries: []*transportpb.LogEntry{{StewardId: stewardID, Message: "event", Timestamp: timestamppb.Now()}},
+	})
+	assert.Equal(t, codes.Unavailable, status.Code(err))
 }

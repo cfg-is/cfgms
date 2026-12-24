@@ -288,7 +288,7 @@ Return what the controller holds of a steward's log, and how complete it is. Per
 | `until` | Go duration before now or RFC 3339 time. | no upper bound |
 | `module` | Component of a log entry, at most 128 characters. Events have no component and never match. | all |
 
-Without `since`, the window is the 24 hours that end at `until`. Without `until` too, it is the 24 hours that end now, or, when the newest matching entry is older than that, the 24 hours that end at that entry, so a steward that is long offline still shows its last log. An invalid value, or a `since` later than `until`, is `400` `INVALID_PARAMETER`.
+Without `since`, the window is the 24 hours that end at `until`. Without `until` too, it is the 24 hours that end now, or, when the newest matching entry is older than that, the 24 hours that end at that entry, so a steward that is long offline still shows its last log. An invalid value, or a `since` later than `until`, is `400` `INVALID_PARAMETER`. A controller whose storage provider has no log store answers `503` `LOG_STORE_UNAVAILABLE`.
 
 ```json
 {

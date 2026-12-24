@@ -84,6 +84,7 @@ func newStewardReadFixture(t *testing.T) *stewardReadFixture {
 	t.Cleanup(func() { _ = egProvider.Close() })
 	server.SetDataProvider(reportsprovider.New(egProvider, logging.NewNoopLogger()))
 	server.SetCommandStore(pkgtesting.SetupTestStorage(t).GetCommandStore())
+	setTestLogStore(t, server)
 
 	reg := registry.NewRegistry()
 	registerTestConnection(t, reg, f.rootSteward)

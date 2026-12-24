@@ -171,6 +171,7 @@ func (s *Store) writeTx(ctx context.Context, tx *sql.Tx, w write) (int64, error)
 // transactions can wait for each other in PostgreSQL.
 func (s *Store) lockStates(ctx context.Context, tx *sql.Tx, w write) (map[string]*state, error) {
 	// "WHERE true" keeps SQLite from reading ON as the start of a join condition.
+	// #nosec G202 -- only constants of the package and the dialect are joined; every value is a parameter.
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO `+StateTable+` (steward_id, source)
 		SELECT CAST($1 AS TEXT), listed.value FROM `+s.dialect.Listed("$2")+` WHERE true

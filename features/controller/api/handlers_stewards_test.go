@@ -1905,9 +1905,10 @@ func TestHandleGetStewardModules_RejectsCrossTenant(t *testing.T) {
 // ---- handleGetStewardLogs tests (from develop) ----
 
 // TestHandleGetStewardLogs_ReturnsEmpty verifies that GET /api/v1/stewards/{id}/logs
-// returns 200 with an empty event list when no steward event logging manager is wired.
+// returns 200 with an empty event list for a steward that has sent nothing.
 func TestHandleGetStewardLogs_ReturnsEmpty(t *testing.T) {
 	server := setupTestServer(t)
+	setTestLogStore(t, server)
 	apiKey := NewTestKey(t, server, []string{"steward:read-logs"})
 
 	stewardID := registerTestSteward(t, server.controllerService, map[string]string{
@@ -1928,7 +1929,7 @@ func TestHandleGetStewardLogs_ReturnsEmpty(t *testing.T) {
 	require.True(t, ok, "data should have events key")
 	eventsSlice, ok := events.([]interface{})
 	require.True(t, ok, "events should be a slice")
-	assert.Empty(t, eventsSlice, "events should be empty when no manager is wired")
+	assert.Empty(t, eventsSlice, "events should be empty")
 }
 
 // TestHandleGetStewardLogs_StewardNotFound verifies that GET /api/v1/stewards/{id}/logs

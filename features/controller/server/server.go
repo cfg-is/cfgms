@@ -2215,13 +2215,13 @@ func (w *apiWiring) bindAPIServerHooks() error {
 	bindRepairDelivery(httpServer, w.repairConnect, s.controlPlane, w.lockdown, w.repairSigner, w.repairChains)
 
 	// One log store shared by the log-stream handler (writer, built in Start) and
-	// the REST API (reader). A controller without it would confirm nothing that
-	// stewards send, so its absence aborts startup.
-	s.stewardLogStore = s.storageManager.GetLogStore()
-	if s.stewardLogStore == nil {
-		return errors.New("the configured storage provider has no log store for steward logs")
+	// the REST API (reader). Without it the handler refuses what stewards send and
+	// the logs route answers 503; nothing falls back to memory.
+	if s.stewardLogStore = s.storageManager.GetLogStore(); s.stewardLogStore != nil {
+		httpServer.SetStewardLogStore(s.stewardLogStore)
+	} else {
+		s.logger.Error("The storage provider has no log store: logs and events of stewards are refused")
 	}
-	httpServer.SetStewardLogStore(s.stewardLogStore)
 
 	// Issue #3409: Wire absent optional capabilities so GET /api/v1/ha/status
 	// reports them. Computed once above at composition; never recomputed per request.
