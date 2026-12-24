@@ -311,7 +311,7 @@ Controlled by the cfg's `error_handling` settings (three independent fields: `mo
 
 The default for `resource_failure` is `warn` (not `continue`). `module_load_failure` defaults to `continue`; `configuration_error` defaults to `fail`.
 
-Failed resources are reported individually — a failure on one resource does not mask the status of others.
+Failed resources are reported individually — a failure on one resource does not mask the status of others. A resource whose module did not load under any `module_load_failure` setting, and a resource that a cancelled run did not reach, are reported as failed with the reason, and the run reports `ERROR`.
 
 ### Idempotency
 

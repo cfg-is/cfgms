@@ -297,11 +297,13 @@ func (e *Executor) executeConfiguration(ctx context.Context, cfg config.StewardC
 
 	e.handDeclaredResources(cfg.Resources, failedModules)
 
-	for _, resource := range cfg.Resources {
+	for i, resource := range cfg.Resources {
 		select {
 		case <-ctx.Done():
 			e.logger.Warn("Configuration execution cancelled")
-			report.Errors = append(report.Errors, "execution cancelled: "+ctx.Err().Error())
+			reason := "execution cancelled: " + ctx.Err().Error()
+			report.Errors = append(report.Errors, reason)
+			report.failUnreached(cfg.Resources[i:], reason)
 			return report
 		default:
 			var result ResourceResult
@@ -322,8 +324,6 @@ func (e *Executor) executeConfiguration(ctx context.Context, cfg config.StewardC
 				report.SuccessfulCount++
 			case StatusFailed, StatusTimeout:
 				report.FailedCount++
-			case StatusSkipped:
-				report.SkippedCount++
 			case StatusNonCompliant:
 				report.NonCompliantCount++
 			case StatusDeferred:
@@ -349,13 +349,26 @@ func (e *Executor) executeConfiguration(ctx context.Context, cfg config.StewardC
 		"total", report.TotalResources,
 		"successful", report.SuccessfulCount,
 		"failed", report.FailedCount,
-		"skipped", report.SkippedCount,
 		"non_compliant", report.NonCompliantCount,
 		"deferred", report.DeferredCount,
 		"retry_exhausted", report.RetryExhaustedCount,
 		"duration", report.EndTime.Sub(report.StartTime))
 
 	return report
+}
+
+// failUnreached records each resource that a cancelled run did not reach as
+// failed, so that the report names it.
+func (r *ExecutionReport) failUnreached(resources []config.ResourceConfig, reason string) {
+	for _, resource := range resources {
+		r.ResourceResults = append(r.ResourceResults, ResourceResult{
+			ResourceName: resource.Name,
+			ModuleName:   resource.Module,
+			Status:       StatusFailed,
+			Error:        "not run: " + reason,
+		})
+		r.FailedCount++
+	}
 }
 
 // handDeclaredResources gives every module implementing
@@ -670,8 +683,9 @@ func (e *Executor) ExecuteResource(ctx context.Context, resource config.Resource
 }
 
 // loadResourceModule returns the module of a resource. When it does not load, the
-// reason is recorded in result and false is returned: the resource is skipped when
-// the module-load policy continues past the failure, and failed otherwise.
+// resource stays failed, the reason is recorded in result and false is returned.
+// The resource-failure policy applies only when the module-load policy does not
+// continue past the failure.
 func (e *Executor) loadResourceModule(result *ResourceResult, resource config.ResourceConfig, bundle string) (modules.Module, bool) {
 	module, err := e.factory.CreateModuleInstance(bundle)
 	if err == nil {
@@ -681,7 +695,6 @@ func (e *Executor) loadResourceModule(result *ResourceResult, resource config.Re
 	// goes to the controller once per resource: keep it on one line and bounded.
 	reason := logging.SanitizeLogValue(err.Error())
 	if errors.Is(err, factory.ErrModuleLoadSkipped) {
-		result.Status = StatusSkipped
 		result.Error = reason
 		return nil, false
 	}
@@ -947,8 +960,6 @@ func (e *Executor) ApplyConfiguration(ctx context.Context, configData []byte, ve
 				errList, _ := moduleStatus.Details["errors"].([]string)
 				moduleStatus.Details["errors"] = append(errList, fmt.Sprintf("%s: %s", result.ResourceName, result.Error))
 			}
-		case StatusSkipped:
-			// Skipped resources are counted but don't set ERROR status
 		case StatusNonCompliant:
 			// Drift detected in monitor mode — not corrected, not an execution error.
 			nonCompliantCount++
@@ -1058,11 +1069,11 @@ func applyOutcomeStatus(s ResourceStatus) string {
 	switch s {
 	case StatusSuccess, StatusNoChange:
 		return "applied"
-	case StatusNonCompliant, StatusSkipped, StatusDeferred:
+	case StatusNonCompliant, StatusDeferred:
 		return "partial"
 	case StatusRetryExhausted:
 		// Deliberately its own bucket, not "partial": a retry-exhausted resource will
-		// NOT be retried again automatically (unlike deferred/skipped/non-compliant),
+		// NOT be retried again automatically (unlike deferred/non-compliant),
 		// and not "failed": it is a known, already-explained gate, not an
 		// unclassified convergence bug — this is exactly the distinction Issue #3803
 		// exists to make queryable.

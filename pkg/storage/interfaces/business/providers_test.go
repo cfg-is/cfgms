@@ -607,6 +607,139 @@ func TestStewardStoreContract_LauncherIdentity(t *testing.T) {
 	})
 }
 
+// assertStewardRunRoundTrip is the last run contract: RecordRun is read back by
+// GetSteward and by every list path and changes nothing else on the record, a
+// later report replaces it, an older report is refused while the stored one was
+// received less than 10 minutes before and applies after that, RegisterSteward
+// persists a result, UpdateStewardTenant strips its details and an unknown
+// steward reports ErrStewardNotFound.
+func assertStewardRunRoundTrip(t *testing.T, store business.StewardStore) {
+	t.Helper()
+	ctx := context.Background()
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	tenant := "tenant-run-" + suffix
+	id := "steward-run-" + suffix
+	require.NoError(t, store.RegisterSteward(ctx, contractStewardRec(id, tenant, "dev-run-"+suffix)))
+
+	before, err := store.GetSteward(ctx, id)
+	require.NoError(t, err)
+	assert.Nil(t, before.LastRun)
+
+	base := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	failed := business.StewardRunResult{
+		ReportedAt: base, ReceivedAt: base.Add(time.Second), ConfigVersion: "v7", Status: "ERROR",
+		NotApplied:        []business.StewardResourceNotApplied{{Resource: "motd", Module: "file", Reason: "no such directory"}},
+		NotAppliedOmitted: 3,
+	}
+	record := func(run business.StewardRunResult) bool {
+		applied, err := store.RecordRun(ctx, id, run)
+		require.NoError(t, err)
+		return applied
+	}
+	stored := func() *business.StewardRunResult {
+		got, err := store.GetSteward(ctx, id)
+		require.NoError(t, err)
+		return got.LastRun
+	}
+	require.True(t, record(failed))
+	after, err := store.GetSteward(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, &failed, after.LastRun)
+	after.LastRun = nil
+	assert.Equal(t, before, after, "RecordRun must change no other field")
+
+	byStatus, err := store.ListStewardsByStatus(ctx, before.Status)
+	require.NoError(t, err)
+	all, err := store.ListStewards(ctx)
+	require.NoError(t, err)
+	seen, err := store.GetStewardsSeen(ctx, before.LastSeen.Add(-time.Hour))
+	require.NoError(t, err)
+	byDevice, err := store.GetStewardByDeviceID(ctx, "dev-run-"+suffix)
+	require.NoError(t, err)
+	forTenant, err := store.GetStewardByDeviceIDForTenant(ctx, "dev-run-"+suffix, tenant)
+	require.NoError(t, err)
+	assert.Equal(t, &failed, byDevice.LastRun)
+	assert.Equal(t, &failed, forTenant.LastRun)
+	for name, list := range map[string][]*business.StewardRecord{"by status": byStatus, "all": all, "seen": seen} {
+		found := false
+		for _, r := range list {
+			if r.ID == id {
+				found = true
+				assert.Equal(t, &failed, r.LastRun, name)
+			}
+		}
+		assert.True(t, found, name)
+	}
+
+	clean := business.StewardRunResult{ReportedAt: base.Add(time.Minute), ReceivedAt: base.Add(time.Minute), Status: "OK"}
+	require.True(t, record(clean))
+	assert.Equal(t, &clean, stored())
+
+	older := failed
+	older.ReceivedAt = clean.ReceivedAt.Add(10*time.Minute - time.Second)
+	assert.False(t, record(older), "an older report within the period is refused")
+	assert.Equal(t, &clean, stored())
+
+	older.ReceivedAt = clean.ReceivedAt.Add(10 * time.Minute)
+	assert.True(t, record(older), "an older report counts after the period")
+	assert.Equal(t, &older, stored())
+
+	given := contractStewardRec("steward-run-reg-"+suffix, tenant, "dev-run2-"+suffix)
+	given.LastRun = &failed
+	require.NoError(t, store.RegisterSteward(ctx, given))
+	got, err := store.GetSteward(ctx, given.ID)
+	require.NoError(t, err)
+	assert.Equal(t, &failed, got.LastRun)
+
+	// A move keeps that the run was incomplete and drops what it contained.
+	movedTo := "tenant-run-to-" + suffix
+	require.NoError(t, store.UpdateStewardTenant(ctx, given.ID, tenant, movedTo))
+	got, err = store.GetSteward(ctx, given.ID)
+	require.NoError(t, err)
+	assert.Equal(t, movedTo, got.TenantID)
+	assert.Equal(t, &business.StewardRunResult{ReportedAt: failed.ReportedAt, ReceivedAt: failed.ReceivedAt,
+		Status: "ERROR", NotAppliedOmitted: 4}, got.LastRun)
+	assert.True(t, got.LastRun.Incomplete())
+
+	_, err = store.RecordRun(ctx, "ghost-"+suffix, clean)
+	assert.ErrorIs(t, err, business.ErrStewardNotFound)
+}
+
+func TestStewardStoreContract_LastRun(t *testing.T) {
+	t.Run("flatfile", func(t *testing.T) { assertStewardRunRoundTrip(t, newContractFlatFileStewardStore(t)) })
+	t.Run("sqlite", func(t *testing.T) { assertStewardRunRoundTrip(t, newContractSQLiteStewardStore(t)) })
+	t.Run("database", func(t *testing.T) { assertStewardRunRoundTrip(t, newContractDatabaseStewardStoreOrSkip(t)) })
+}
+
+func TestStewardRunResult_Incomplete(t *testing.T) {
+	var none *business.StewardRunResult
+	assert.False(t, none.Incomplete())
+	assert.False(t, (&business.StewardRunResult{Status: "OK"}).Incomplete())
+	assert.True(t, (&business.StewardRunResult{Status: "ERROR"}).Incomplete())
+	assert.True(t, (&business.StewardRunResult{Status: "OK", NotAppliedOmitted: 1}).Incomplete())
+	assert.True(t, (&business.StewardRunResult{Status: "RETRY_EXHAUSTED"}).Incomplete())
+	assert.True(t, (&business.StewardRunResult{Status: "OK",
+		NotApplied: []business.StewardResourceNotApplied{{Resource: "r"}}}).Incomplete())
+}
+
+func TestDecodeStewardRun_UnreadableIsNotCompliantUntilTheNextReport(t *testing.T) {
+	assert.Nil(t, business.DecodeStewardRun(""))
+	for _, stored := range []string{"not json", "{}", "null"} {
+		run := business.DecodeStewardRun(stored)
+		assert.True(t, run.Incomplete(), stored)
+		assert.True(t, business.StewardRunSupersedes(run, business.StewardRunResult{ReportedAt: time.Now(), Status: "OK"}), stored)
+	}
+}
+
+func TestEncodeStewardRun_DoesNotGrowMarkup(t *testing.T) {
+	reason := strings.Repeat("<&>", 100)
+	run := &business.StewardRunResult{Status: "ERROR", NotApplied: []business.StewardResourceNotApplied{{Resource: "r", Reason: reason}}}
+	encoded, err := business.EncodeStewardRun(run)
+	require.NoError(t, err)
+	assert.Contains(t, encoded, reason)
+	assert.Equal(t, run, business.DecodeStewardRun(encoded))
+}
+
 // assertRebindStewardIdentityIf is the Issue #5722 contract: the compare-and-swap
 // rebind applies only while the stored identity key equals the expected old key,
 // reports ErrIdentityKeyChanged otherwise without changing anything, lets exactly
