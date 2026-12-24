@@ -153,7 +153,22 @@ func (s *ScriptStep) runRecord(runID string, now time.Time) *RunRecord {
 	}
 	run.WorkflowExecutionID = s.Workflow.ExecutionID
 	run.WorkflowName = s.Workflow.Name
+	run.SignatureKind = s.signatureKind()
 	return run
+}
+
+// signatureKind is the kind of the person's signature the run records, under the
+// condition personRunFor sends it: business.RunSignatureKindPasskey for a WebAuthn
+// proof, business.RunSignatureKindCertificate for an X.509 proof, and empty when
+// the run carries no person's signature.
+func (s *ScriptStep) signatureKind() string {
+	if s.PersonRun == nil || s.OperatorPrincipal == "" {
+		return ""
+	}
+	if s.PersonRun.IsWebAuthn() {
+		return business.RunSignatureKindPasskey
+	}
+	return business.RunSignatureKindCertificate
 }
 
 // queueDevice creates the job of one device and queues its execution. When the

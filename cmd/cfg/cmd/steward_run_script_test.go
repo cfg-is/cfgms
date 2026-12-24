@@ -19,6 +19,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/cfgis/cfgms/features/controller/fleet/selector"
 	wfpkg "github.com/cfgis/cfgms/features/workflow"
 	"github.com/cfgis/cfgms/pkg/operatorpayload"
 )
@@ -53,6 +54,14 @@ type runWorkflowController struct {
 	envelopeMutate func(env *passkeySignedEnvelope)
 	// runStatuses are the statuses GET /api/v1/runs/{id} answers, in order; the last repeats.
 	runStatuses []string
+	// ownTenant is the caller's own tenant, the run tenant of a request without ?tenant=;
+	// empty models a caller whose run tenant the test does not set.
+	ownTenant string
+	// tenantIDs maps a ?tenant= value to the stored tenant ID the controller resolves it
+	// to (a root-scoped caller's ?tenant=); a value not in it is its own ID.
+	tenantIDs map[string]string
+	// noRunTenant models a controller that does not send run_tenant on the run-workflow read.
+	noRunTenant bool
 
 	requests     []string // "METHOD path?query"
 	executeQuery string
@@ -103,8 +112,12 @@ func (c *runWorkflowController) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		version, _ := url.PathUnescape(parts[6])
-		writeRunAPIResponse(w, map[string]any{"state": c.state, "workflow_id": wfpkg.ScriptRunWorkflowName(id),
-			"workflow_version": version, "content_hash": "hash-1"})
+		answer := map[string]any{"state": c.state, "workflow_id": wfpkg.ScriptRunWorkflowName(id),
+			"workflow_version": version, "content_hash": "hash-1"}
+		if runTenant := c.runTenant(r); runTenant != "" && !c.noRunTenant {
+			answer["run_tenant"] = runTenant
+		}
+		writeRunAPIResponse(w, answer)
 	case r.Method == http.MethodPost && path == "/api/v1/fleet/resolve":
 		writeRunAPIResponse(w, c.matches)
 	case r.Method == http.MethodPost && path == libraryRunEnvelopePath:
@@ -143,17 +156,37 @@ func (c *runWorkflowController) serve(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// runTenant is the run tenant of r as the controller resolves it: the stored ID of the
+// tenant ?tenant= names, else the caller's own tenant.
+func (c *runWorkflowController) runTenant(r *http.Request) string {
+	named := r.URL.Query().Get("tenant")
+	if named == "" {
+		return c.ownTenant
+	}
+	if id, ok := c.tenantIDs[named]; ok {
+		return id
+	}
+	return named
+}
+
 // serveEnvelope builds the library-run envelope as the controller does: the canonical
 // library run of the named script and values under the reserved shell, targeting the
-// matched stewards of the run tenant only (?tenant=, as the controller resolves a
-// library run's selector), or every match when no run tenant is named.
+// matched stewards of the run tenant only (runTenant, as the controller resolves a
+// library run's selector), or every match when no run tenant is set. A selector that
+// names by id a device that is not a matched device of the run tenant is refused with
+// the controller's 400.
 func (c *runWorkflowController) serveEnvelope(w http.ResponseWriter, r *http.Request) {
 	raw := readAll(c.t, r)
 	var req librarySignRequest
 	require.NoError(c.t, json.Unmarshal(raw, &req))
 	c.gotEnvelope = map[string]any{}
 	require.NoError(c.t, json.Unmarshal(raw, &c.gotEnvelope))
-	runTenant := r.URL.Query().Get("tenant")
+	runTenant := c.runTenant(r)
+	if runTenant != "" && c.namesOutOfTenantDevice(req.Selector, runTenant) {
+		writeTriggerJSON(c.t, w, http.StatusBadRequest, map[string]any{
+			"error": "the selector names a device that is not a device of the run tenant", "code": "NO_TARGETS_MATCHED"})
+		return
+	}
 	targets := make([]string, 0, len(c.matches))
 	for _, m := range c.matches {
 		if tid, ok := m["tenant_id"].(string); runTenant != "" && ok && tid != runTenant {
@@ -167,6 +200,25 @@ func (c *runWorkflowController) serveEnvelope(w http.ResponseWriter, r *http.Req
 		c.envelopeMutate(&env)
 	}
 	writeRunAPIResponse(w, map[string]any{"envelope": env})
+}
+
+// namesOutOfTenantDevice reports whether expr names by id a device that is not a match
+// of runTenant, as the controller's library-run envelope route checks it.
+func (c *runWorkflowController) namesOutOfTenantDevice(expr, runTenant string) bool {
+	filter, _, err := selector.Parse(expr)
+	require.NoError(c.t, err)
+	inTenant := map[string]bool{}
+	for _, m := range c.matches {
+		if m["tenant_id"] == runTenant {
+			inTenant[m["id"].(string)] = true
+		}
+	}
+	for _, id := range filter.IDs {
+		if !inTenant[id] {
+			return true
+		}
+	}
+	return false
 }
 
 // libraryRunTestEnvelope is an honest envelope of run for targets.
@@ -384,9 +436,9 @@ func TestStewardRunScript_ConfirmCountsOnlyTheRunTenant(t *testing.T) {
 		"matches only in a child match no steward": {
 			tenant:  "acme-corp",
 			matches: []map[string]any{match("s1", "acme-child"), match("s2", "acme-child")},
-			wantErr: `selector "acme-corp/os:linux" matched no stewards`,
+			wantErr: `selector "acme-corp/os:linux" matched no stewards of tenant acme-corp`,
 		},
-		"without --tenant every match is counted": {
+		"without --tenant and no run tenant named by the controller every match is counted": {
 			matches: []map[string]any{match("s1", "acme-corp"), match("s2", "acme-child")},
 			wantErr: "operation targets 2 stewards",
 		},
@@ -413,6 +465,194 @@ func TestStewardRunScript_ConfirmCountsOnlyTheRunTenant(t *testing.T) {
 			assert.False(t, c.executed(), "nothing is executed")
 		})
 	}
+}
+
+// runTenantMatch is a fleet match of steward id in tenantID.
+func runTenantMatch(id, tenantID string) map[string]any {
+	return map[string]any{"id": id, "tenant_id": tenantID}
+}
+
+// runScriptCapturingStderr runs run-script and returns its stdout, stderr and error.
+func runScriptCapturingStderr(t *testing.T) (stdout, stderr string, err error) {
+	t.Helper()
+	stderr = captureStderr(t, func() {
+		stdout = captureStdout(t, func() { err = runRunScript(stewardRunScriptCmd, nil) })
+	})
+	return stdout, stderr, err
+}
+
+// jsonEntryKeys is the keys of run-script's --json entries.
+func jsonEntryKeys(t *testing.T, out string) []string {
+	t.Helper()
+	var entries []map[string]any
+	require.NoError(t, json.Unmarshal([]byte(out), &entries), out)
+	keys := make([]string, 0, len(entries))
+	for _, e := range entries {
+		keys = append(keys, e["key"].(string))
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+// Without --tenant the run tenant is the caller's own, which the controller names on the
+// run-workflow read (Epic #6900): the preview, the confirm count, the signed targets and
+// the --json entries are its stewards only; a match of a child tenant is left out, and
+// stderr says how many and that --tenant runs the script there.
+func TestStewardRunScript_RunsOnTheCallersOwnTenantOnly(t *testing.T) {
+	ciReportOnFailure(t)
+	c := newRunWorkflowController(t)
+	c.ownTenant = "msp-a"
+	c.matches = []map[string]any{runTenantMatch("s1", "msp-a"), runTenantMatch("s2", "msp-a"), runTenantMatch("s3", "client-1")}
+	useRunWorkflowController(t, c)
+	stewardYes, stewardRunScriptJSONOutput = true, true
+
+	stdout, stderr, err := runScriptCapturingStderr(t)
+
+	require.NoError(t, err)
+	assert.True(t, c.executed(), "the run is started")
+	assert.Equal(t, []string{"s1", "s2"}, c.envelope.Targets, "the person signs for the run tenant's two stewards")
+	assert.Equal(t, []string{"#s1", "#s2"}, jsonEntryKeys(t, stdout))
+	assert.Contains(t, stderr, "matched 2 stewards across 1 tenant(s)", "the confirm counts the run tenant's stewards")
+	assert.Contains(t, stderr, "1 matched steward of another tenant is left out: this run reaches only the stewards of tenant msp-a.")
+	assert.Contains(t, stderr, "--tenant <tenant>")
+	assert.NotContains(t, stderr, "s3")
+}
+
+// A selector that matches only stewards of other tenants than the run tenant is refused
+// before anything runs, with the --tenant hint.
+func TestStewardRunScript_OnlyOtherTenantsMatchedIsRefusedWithTheHint(t *testing.T) {
+	ciReportOnFailure(t)
+	c := newRunWorkflowController(t)
+	c.ownTenant = "msp-a"
+	c.matches = []map[string]any{runTenantMatch("s1", "client-1"), runTenantMatch("s2", "client-2")}
+	useRunWorkflowController(t, c)
+	stewardYes = true
+
+	_, _, err := runScriptCapturingStderr(t)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `selector "os:linux" matched no stewards of tenant msp-a; nothing was run.`)
+	assert.Contains(t, err.Error(), "2 matched stewards of other tenants are left out")
+	assert.Contains(t, err.Error(), "--tenant <tenant>")
+	reqs, _, _ := c.snapshot()
+	assert.NotContains(t, reqs, "POST "+libraryRunEnvelopePath, "nothing is signed")
+	assert.False(t, c.executed(), "nothing is executed")
+}
+
+// With --tenant the run tenant is the tenant the controller resolves it to, which is the
+// tenant compared, not the flag value: a root-scoped caller's --tenant names the stored ID
+// it resolves to.
+func TestStewardRunScript_TenantFlagFiltersToTheResolvedRunTenant(t *testing.T) {
+	ciReportOnFailure(t)
+	c := newRunWorkflowController(t)
+	c.ownTenant = "msp-a"
+	c.tenantIDs = map[string]string{"client one": "client-1"}
+	c.matches = []map[string]any{runTenantMatch("s1", "client-1"), runTenantMatch("s2", "client-1"),
+		runTenantMatch("s3", "client-1-site"), runTenantMatch("s4", "client-1-site")}
+	useRunWorkflowController(t, c)
+	stewardRunTenant, stewardYes, stewardRunScriptJSONOutput = "client one", true, true
+
+	stdout, stderr, err := runScriptCapturingStderr(t)
+
+	require.NoError(t, err)
+	assert.Equal(t, []string{"s1", "s2"}, c.envelope.Targets)
+	assert.Equal(t, []string{"#s1", "#s2"}, jsonEntryKeys(t, stdout))
+	assert.Contains(t, stderr, "2 matched stewards of other tenants are left out: this run reaches only the stewards of tenant client-1.")
+}
+
+// A --target that names by id a device of another tenant than the run tenant is refused
+// before the confirm and the envelope, as the controller refuses the whole run (Epic
+// #6900): it is never left out. Another selector that matches the same device leaves
+// it out.
+func TestStewardRunScript_NamedDeviceOfAnotherTenantIsRefused(t *testing.T) {
+	ciReportOnFailure(t)
+	cases := map[string]struct {
+		target  string
+		matches []map[string]any
+		wantErr string
+	}{
+		"one named device of a child tenant": {
+			target:  "id:s1,s3",
+			matches: []map[string]any{runTenantMatch("s1", "msp-a"), runTenantMatch("s3", "client-1")},
+			wantErr: "--target names 1 device of another tenant by id, outside the run tenant msp-a; nothing was run.",
+		},
+		"two named devices of child tenants, none of the run tenant": {
+			target:  "id:s3,s4",
+			matches: []map[string]any{runTenantMatch("s3", "client-1"), runTenantMatch("s4", "client-2")},
+			wantErr: "--target names 2 devices of other tenants by id, outside the run tenant msp-a; nothing was run.",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			c := newRunWorkflowController(t)
+			c.ownTenant = "msp-a"
+			c.matches = tc.matches
+			useRunWorkflowController(t, c)
+			stewardRunTarget, stewardYes = tc.target, false
+
+			_, stderr, err := runScriptCapturingStderr(t)
+
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantErr)
+			assert.Contains(t, err.Error(), "To run the script there, use --tenant <tenant>; to run it in msp-a, leave")
+			assert.NotContains(t, stderr, "matched ", "no confirm is shown")
+			reqs, _, _ := c.snapshot()
+			assert.NotContains(t, reqs, "POST "+libraryRunEnvelopePath, "nothing is signed")
+			assert.False(t, c.executed(), "nothing is executed")
+		})
+	}
+
+	t.Run("a selector that is not an id leaves the device out", func(t *testing.T) {
+		c := newRunWorkflowController(t)
+		c.ownTenant = "msp-a"
+		c.matches = []map[string]any{runTenantMatch("s1", "msp-a"), runTenantMatch("s3", "client-1")}
+		useRunWorkflowController(t, c)
+		stewardYes = true
+
+		_, stderr, err := runScriptCapturingStderr(t)
+
+		require.NoError(t, err)
+		assert.Equal(t, []string{"s1"}, c.envelope.Targets)
+		assert.Contains(t, stderr, "1 matched steward of another tenant is left out")
+	})
+}
+
+// A controller that does not send run_tenant leaves cfg the --tenant value as given to
+// filter on: the preview keeps that tenant's matches, so the envelope (which the
+// controller holds to the run tenant) equals it and the run goes ahead.
+func TestStewardRunScript_ControllerWithoutRunTenantFiltersOnTheTenantFlag(t *testing.T) {
+	ciReportOnFailure(t)
+	c := newRunWorkflowController(t)
+	c.noRunTenant = true
+	c.matches = []map[string]any{runTenantMatch("s1", "client-1"), runTenantMatch("s2", "client-1-site")}
+	useRunWorkflowController(t, c)
+	stewardRunTenant, stewardYes = "client-1", true
+
+	_, stderr, err := runScriptCapturingStderr(t)
+
+	require.NoError(t, err)
+	assert.True(t, c.executed(), "the run is started")
+	assert.Equal(t, []string{"s1"}, c.envelope.Targets)
+	assert.Contains(t, stderr, "1 matched steward of another tenant is left out: this run reaches only the stewards of tenant client-1.")
+}
+
+// A controller that does not send run_tenant leaves cfg nothing to filter on without
+// --tenant: the preview keeps every match, and the envelope check stays strict, so a
+// match the envelope leaves out refuses the run.
+func TestStewardRunScript_ControllerWithoutRunTenantKeepsTheStrictEnvelopeCheck(t *testing.T) {
+	ciReportOnFailure(t)
+	c := newRunWorkflowController(t)
+	c.ownTenant, c.noRunTenant = "msp-a", true
+	c.matches = []map[string]any{runTenantMatch("s1", "msp-a"), runTenantMatch("s2", "client-1")}
+	useRunWorkflowController(t, c)
+	stewardYes = true
+
+	_, stderr, err := runScriptCapturingStderr(t)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `the controller's envelope leaves out steward "s2"`)
+	assert.NotContains(t, stderr, "left out")
+	assert.False(t, c.executed(), "nothing is executed")
 }
 
 func TestStewardRunScript_ExecuteRefusalIsReturned(t *testing.T) {
