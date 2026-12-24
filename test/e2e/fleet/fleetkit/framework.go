@@ -399,7 +399,7 @@ func (s *FleetTestSuite) ContainerRestart(t *testing.T, container string, health
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	// #nosec G204 -- docker/tar are fixed binaries; arguments are test-controlled fleet container names and paths, never external input
-	if out, err := exec.CommandContext(ctx, "docker", "restart", container).CombinedOutput(); err != nil {
+	if out, err := exec.CommandContext(ctx, "docker", "restart", "-t", "10", container).CombinedOutput(); err != nil {
 		t.Fatalf("docker restart %s: %v (output: %s)", container, err, strings.TrimSpace(string(out)))
 	}
 	t.Logf("Restarted %s; waiting for healthy...", container)
