@@ -52,14 +52,6 @@ var (
 	stewardModulesJSON      bool
 )
 
-var (
-	stewardLogsTail   int
-	stewardLogsSince  string
-	stewardLogsLevel  string
-	stewardLogsModule string
-	stewardLogsJSON   bool
-)
-
 var stewardMoveToTenant string
 
 var (
@@ -552,33 +544,6 @@ func runStewardDecommission(_ *cobra.Command, args []string) error {
 	return overallErr
 }
 
-// stewardLogsCmd pulls recent log entries from one or more stewards via the controller REST API.
-var stewardLogsCmd = &cobra.Command{
-	Use:   "logs <selector>",
-	Short: "Pull recent log entries from stewards matching a selector",
-	Long: `Pull recent log entries from the controller's log-pull endpoint for every steward the selector matches.
-
-Note: Log pull is not yet available. Collect logs directly from the steward host.
-
-Examples:
-  # Exact hostname (bare token, no quotes needed)
-  cfg steward logs web-01
-
-  # Exact hostname in a child tenant
-  cfg steward logs acme-corp/web-01
-
-  # Hostname glob — all hosts starting with 'web-' (must quote)
-  cfg steward logs 'web-*' --tail 20
-
-  # Attribute filter with options
-  cfg steward logs os:linux --tail 50 --level WARN
-
-  # Single host with time filter
-  cfg steward logs web-01 --since 1h --module file`,
-	Args: cobra.ExactArgs(1),
-	RunE: runStewardLogs,
-}
-
 func runStewardMove(_ *cobra.Command, args []string) error {
 	selector := args[0]
 
@@ -704,129 +669,6 @@ func runStewardMove(_ *cobra.Command, args []string) error {
 	return overallErr
 }
 
-// logsNotImplementedPayload is the sentinel returned by the fan-out action when a
-// steward reports 501 (log pull not yet available). It lets the output phase
-// distinguish "not implemented" from a genuine read failure without forcing a
-// non-zero exit — matching the pre-selector single-ID behaviour.
-var logsNotImplementedPayload = json.RawMessage(`{"status":"not_implemented"}`)
-
-func runStewardLogs(_ *cobra.Command, args []string) error {
-	selector := args[0]
-
-	client, err := getStewardClient()
-	if err != nil {
-		return fmt.Errorf("failed to create API client: %w", err)
-	}
-
-	matches, err := resolveOrFailFast(context.Background(), client, selector)
-	if err != nil {
-		return err
-	}
-
-	v := url.Values{}
-	v.Set("tail", fmt.Sprintf("%d", stewardLogsTail))
-	if stewardLogsSince != "" {
-		v.Set("since", stewardLogsSince)
-	}
-	if stewardLogsLevel != "" {
-		v.Set("level", stewardLogsLevel)
-	}
-	if stewardLogsModule != "" {
-		v.Set("module", stewardLogsModule)
-	}
-	queryStr := v.Encode()
-
-	results, overallErr := fanOutConcurrent(context.Background(), matches,
-		func(ctx context.Context, s StewardInfo) (json.RawMessage, error) {
-			path := "/api/v1/stewards/" + s.ID + "/logs?" + queryStr
-			resp, err := client.Get(ctx, path)
-			if err != nil {
-				return nil, fmt.Errorf("failed to fetch logs: %w", err)
-			}
-			defer func() {
-				if err := resp.Body.Close(); err != nil {
-					fmt.Fprintf(os.Stderr, "failed to close response body: %v\n", err)
-				}
-			}()
-
-			if resp.StatusCode == http.StatusNotFound {
-				return nil, fmt.Errorf("steward %s not found", s.ID)
-			}
-			if resp.StatusCode == http.StatusNotImplemented {
-				return logsNotImplementedPayload, nil
-			}
-			if resp.StatusCode != http.StatusOK {
-				body, _ := io.ReadAll(resp.Body)
-				return nil, fmt.Errorf("API request failed: %s - %s", resp.Status, string(body))
-			}
-
-			body, err := io.ReadAll(resp.Body)
-			if err != nil {
-				return nil, fmt.Errorf("failed to read response: %w", err)
-			}
-			return body, nil
-		})
-
-	if stewardLogsJSON {
-		entries := keyedOutput(matches, results)
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		if err := enc.Encode(entries); err != nil {
-			return err
-		}
-		return overallErr
-	}
-
-	for _, m := range matches {
-		key := stewardKey(m)
-		r := results[key]
-		if r.Err != nil {
-			if len(matches) > 1 {
-				fmt.Fprintf(os.Stderr, "error: %s: %v\n", key, r.Err)
-			}
-			continue
-		}
-
-		if len(matches) > 1 {
-			fmt.Printf("=== %s ===\n", key)
-		}
-
-		var statusCheck struct {
-			Status string `json:"status"`
-		}
-		if json.Unmarshal(r.Payload, &statusCheck) == nil && statusCheck.Status == "not_implemented" {
-			fmt.Println("Log pull not yet available for this steward. Collect logs directly from the host.")
-			continue
-		}
-
-		var apiResp struct {
-			Lines []struct {
-				Timestamp string `json:"timestamp"`
-				Level     string `json:"level"`
-				Module    string `json:"module"`
-				Message   string `json:"message"`
-			} `json:"lines"`
-		}
-		if err := json.Unmarshal(r.Payload, &apiResp); err != nil {
-			fmt.Fprintf(os.Stderr, "error: %s: failed to parse response: %v\n", key, err)
-			continue
-		}
-
-		for _, line := range apiResp.Lines {
-			fmt.Printf("%s [%s] [%s] %s\n", line.Timestamp, line.Level, line.Module, line.Message)
-		}
-	}
-
-	if overallErr != nil && len(matches) == 1 {
-		for _, r := range results {
-			if r.Err != nil {
-				return r.Err
-			}
-		}
-	}
-	return overallErr
-}
-
 // stewardTLSInsecureUsage is the --tls-insecure help text of most cfg steward verbs.
 const stewardTLSInsecureUsage = "Skip TLS verification (env: CFGMS_TLS_INSECURE)"
 
@@ -888,13 +730,6 @@ func init() {
 
 	// modules flags
 	stewardModulesCmd.Flags().BoolVar(&stewardModulesJSON, "json", false, "Emit JSON output instead of human-readable text")
-
-	// logs flags
-	stewardLogsCmd.Flags().IntVar(&stewardLogsTail, "tail", 100, "Number of log lines to return (1-1000)")
-	stewardLogsCmd.Flags().StringVar(&stewardLogsSince, "since", "", "Return logs from this duration ago (e.g. 1h, 30m)")
-	stewardLogsCmd.Flags().StringVar(&stewardLogsLevel, "level", "", "Filter by log level (DEBUG, INFO, WARN, ERROR)")
-	stewardLogsCmd.Flags().StringVar(&stewardLogsModule, "module", "", "Filter by module name")
-	stewardLogsCmd.Flags().BoolVar(&stewardLogsJSON, "json", false, "Emit raw JSON output instead of human-readable text")
 
 	// move flags (Issue #2342, #2444)
 	stewardMoveCmd.Flags().StringVar(&stewardMoveToTenant, "to-tenant", "", "Destination tenant ID (required)")

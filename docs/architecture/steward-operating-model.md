@@ -684,12 +684,18 @@ Log locations:
 - Windows: Windows Event Log and `C:\ProgramData\CFGMS\logs\`
 - macOS: System log and `/usr/local/var/log/cfgms/`
 
+A connected steward's own log and its launcher's log are also read from the controller, with
+`cfg steward logs <selector>` or the console's Logs tab (see
+[Reading a steward's log](../administration/steward-management.md#reading-a-stewards-log)). A
+steward that never registered, or cannot connect, has only the local log.
+
 ### Controller (When Connected)
 
 When connected to a controller, the steward also reports upstream:
 
 | Report | Timing | Content |
 |--------|--------|---------|
+| **Logs** | As the steward and launcher write them | Log entries of both, how far each log has been sent, and gaps |
 | **Heartbeat** | Periodic (20 s base ± up to 10 s uniform jitter per tick; effective interval always in [20 s, 30 s)) | Health status, uptime |
 | **Launcher identity** | With each heartbeat, when launcher-managed | Launcher version, launcher SHA-256, state and target version of the most recent launcher change (see [Launcher Placement](#launcher-placement-epic-6896-adr-013-amendment-1)) |
 | **Convergence result** | After each convergence run | Per-resource compliance status, changes made, errors |

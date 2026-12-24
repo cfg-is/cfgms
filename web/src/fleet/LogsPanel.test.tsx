@@ -7,7 +7,7 @@
  * ordering, and URL encoding of the steward ID.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router'
 import LogsPanel, { parseLogsResponse } from './LogsPanel.tsx'
 
@@ -152,7 +152,7 @@ describe('LogsPanel fetch and rendering', () => {
 
     expect(await screen.findByText('boot complete')).toBeTruthy()
     const url = String(fetchMock.mock.calls[0]?.[0])
-    expect(url).toBe('/api/v1/stewards/stw-42/logs')
+    expect(url).toBe('/api/v1/stewards/stw-42/logs?source=steward%2Clauncher')
   })
 
   it('encodes special characters in the steward ID', async () => {
@@ -161,7 +161,7 @@ describe('LogsPanel fetch and rendering', () => {
 
     await screen.findByText('Test log message')
     const url = String(fetchMock.mock.calls[0]?.[0])
-    expect(url).toBe('/api/v1/stewards/stw%2Fspecial%20id/logs')
+    expect(url).toBe('/api/v1/stewards/stw%2Fspecial%20id/logs?source=steward%2Clauncher')
   })
 
   it('renders log entries with level and message', async () => {
@@ -301,5 +301,168 @@ describe('error states', () => {
 
     await screen.findByRole('alert')
     expect(screen.queryByTestId('logs-empty')).toBeNull()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Filters
+// ---------------------------------------------------------------------------
+
+function answer(events: unknown[] = [], completeness?: unknown) {
+  return new Response(JSON.stringify({ data: { events, completeness } }), {
+    status: 200,
+    headers: { 'Content-Type': 'application/json' },
+  })
+}
+
+const lastQuery = () => {
+  const url = String(fetchMock.mock.calls.at(-1)?.[0])
+  return Object.fromEntries(new URL(url, 'http://x').searchParams)
+}
+
+const choose = (label: string, value: string) =>
+  fireEvent.change(screen.getByLabelText(label), { target: { value } })
+
+describe('filters', () => {
+  beforeEach(() => {
+    fetchMock.mockImplementation(() => Promise.resolve(answer()))
+  })
+
+  it('builds the query from source, minimum level and time range', async () => {
+    renderPanel()
+    await screen.findByTestId('logs-empty')
+    expect(lastQuery()).toEqual({ source: 'steward,launcher' })
+
+    choose('Source', 'events')
+    choose('Level', 'WARN')
+    choose('Time range', '168h')
+    await screen.findByTestId('logs-empty')
+    expect(lastQuery()).toEqual({ source: 'events', level: 'WARN,ERROR,FATAL', since: '168h' })
+
+    choose('Source', 'all')
+    choose('Level', '')
+    choose('Time range', '1h')
+    await screen.findByTestId('logs-empty')
+    expect(lastQuery()).toEqual({ since: '1h' })
+  })
+
+  it('sends a custom range as RFC 3339 times and refuses an inverted one', async () => {
+    renderPanel()
+    await screen.findByTestId('logs-empty')
+    choose('Time range', 'custom')
+    choose('From (UTC)', '2026-12-24T08:00')
+    choose('To (UTC)', '2026-12-24T09:30')
+    await screen.findByTestId('logs-empty')
+    expect(lastQuery()).toEqual({
+      source: 'steward,launcher',
+      since: '2026-12-24T08:00:00Z',
+      until: '2026-12-24T09:30:00Z',
+    })
+
+    const calls = fetchMock.mock.calls.length
+    choose('To (UTC)', '2026-12-24T07:00')
+    expect(screen.getByRole('alert').textContent).toContain('later than its end')
+    expect(fetchMock).toHaveBeenCalledTimes(calls)
+  })
+
+  it('refresh reads the log again', async () => {
+    renderPanel()
+    await screen.findByTestId('logs-empty')
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    await screen.findByTestId('logs-empty')
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not let a late answer of an earlier filter win', async () => {
+    let release: (r: Response) => void = () => {}
+    fetchMock.mockReset()
+    fetchMock.mockReturnValueOnce(new Promise<Response>((resolve) => (release = resolve)))
+    fetchMock.mockResolvedValueOnce(answer([{ detection: makeEvent({ message: 'new answer' }) }]))
+    renderPanel()
+    choose('Level', 'ERROR')
+    await screen.findByText('new answer')
+
+    await act(async () => {
+      release(answer([{ detection: makeEvent({ message: 'late answer' }) }]))
+    })
+    expect(screen.queryByText('late answer')).toBeNull()
+    expect(screen.getByText('new answer')).toBeTruthy()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Entries and completeness
+// ---------------------------------------------------------------------------
+
+describe('entries and completeness', () => {
+  async function show(completeness: unknown, events: unknown[] = []) {
+    fetchMock.mockResolvedValue(answer(events, completeness))
+    renderPanel()
+    return (await screen.findByTestId('logs-completeness')).textContent ?? ''
+  }
+
+  it('shows source, component and sorted fields without internal ones', async () => {
+    await show(undefined, [
+      {
+        detection: {
+          ...makeEvent({ component: 'execution' }),
+          source: 'launcher',
+          fields: { resource: 'motd', error: '<b>denied</b>', n: 3, log_seq: 9, steward_id: 's' },
+        },
+      },
+    ])
+    expect(screen.getByText('launcher')).toBeTruthy()
+    expect(screen.getByText('execution')).toBeTruthy()
+    const fields = Array.from(document.querySelectorAll('.log-field-value'), (e) => e.textContent)
+    expect(fields).toEqual(['error=<b>denied</b>', 'n=3', 'resource=motd'])
+  })
+
+  it('says up to when each log is complete and when the steward was last seen', async () => {
+    const text = await show({
+      last_seen: '2026-12-24T09:30:00Z',
+      window_start: '2026-12-23T10:00:00Z',
+      truncated: false,
+      sources: {
+        steward: { through: '2026-12-24T09:29:00Z', gaps: [] },
+        launcher: { through: '2026-12-24T09:28:00Z', gaps: [] },
+      },
+    })
+    expect(text).toContain('Steward log: Complete up to 2026-12-24T09:29:00Z.')
+    expect(text).toContain('Launcher log: Complete up to 2026-12-24T09:28:00Z.')
+    expect(text).toContain('Steward last seen 2026-12-24T09:30:00Z.')
+    expect(text).not.toContain('cut')
+  })
+
+  it('gives a notice for each gap, for a source with no log and for a cut list', async () => {
+    const text = await show({
+      truncated: true,
+      sources: {
+        steward: {
+          through: '2026-12-24T09:29:00Z',
+          gaps: [
+            { from: 'A', to: 'B', count: 12 },
+            { from: 'C', to: 'D', count: 2 },
+          ],
+        },
+        launcher: { gaps: [] },
+      },
+    })
+    expect(text).toContain('except the gaps below')
+    expect(text).toContain('12 entries missing between A and B')
+    expect(text).toContain('2 entries missing between C and D')
+    expect(text).toContain('Launcher log: the controller holds no log of this source yet.')
+    expect(text).toContain('The list is cut')
+    expect(text).toContain('no record of when this steward was last seen')
+  })
+
+  it('says so when the answer carries no completeness', async () => {
+    expect(await show(undefined)).toContain('did not say how complete')
+  })
+
+  it('treats malformed completeness as unknown, never as complete', async () => {
+    const text = await show({ sources: { steward: 'x', launcher: { through: 5, gaps: 'x' } } })
+    expect(text).toContain('Steward log: the controller did not say')
+    expect(text).toContain('Launcher log: the controller holds no log')
+    expect(text).not.toContain('Complete up to')
   })
 })

@@ -134,6 +134,85 @@ success and failure are reported inline.
 
 ---
 
+## Reading a steward's log
+
+The controller holds the logs of the steward and of its launcher. Read them with
+`cfg steward logs` or in the web console. You do not need to sign in to the host.
+
+A steward that never registered, or cannot connect, has no log at the controller. Read the
+log on the host then.
+
+```
+cfg steward logs <selector> [--source ...] [--level ...] [--since ...] [--until ...]
+                            [--module <name>] [--tail <n>] [--json]
+```
+
+| Flag | Description |
+|------|-------------|
+| `--source` | Comma list of `steward`, `launcher`, `events` and `all`. Default: `steward,launcher`. `events` are the events the steward reports, for example drift and its correction. |
+| `--level` | Comma list of `DEBUG`, `INFO`, `WARN`, `ERROR`, `FATAL`. Each named level is shown and no other. Default: all levels. |
+| `--since`, `--until` | A duration before now (`1h`, `30m`) or an RFC 3339 time (`2026-01-05T08:00:00Z`). |
+| `--module` | Show one component only. |
+| `--tail` | Number of newest entries, 1 to 1000. Default 100. The oldest is printed first. |
+| `--json` | Print the controller's answer for each steward, keyed by steward. |
+
+The command needs the permission `steward:read-logs`. It takes a selector. See
+[selectors](cli-selectors.md).
+
+Without `--since` you see the last 24 hours. When the controller has nothing newer than 24
+hours ago, you see the 24 hours up to the newest log it has. So a steward that has been
+offline for a long time still shows its last log.
+
+```sh
+# Why did a resource fail on web-01?
+cfg steward logs web-01 --level WARN,ERROR,FATAL
+
+# What did the launcher do on web-01 during the last week?
+cfg steward logs web-01 --source launcher --since 168h
+```
+
+Each entry is one line: time, level, source, component, message, then the other fields as
+`key=value`. The reason of a failure is usually in these fields, for example `error=...`.
+An event with a result has a second line, `outcome:`. `outcome: pending` means no result
+was reported in the range.
+
+### What the completeness lines mean
+
+After the entries, `cfg` says how complete the answer is. These lines go to stderr, so you
+can pipe the entries.
+
+```
+Completeness of web-01#<steward-id>:
+  Entries shown start no earlier than 2026-01-04T10:00:00Z.
+  steward log: complete up to 2026-01-05T09:29:00Z, except the gaps below.
+    gap: 12 entries missing between 2026-01-05T08:00:00Z and 2026-01-05T08:10:00Z.
+  launcher log: the controller holds no log of this source.
+  Steward last seen 2026-01-05T09:30:00Z.
+  The list is cut: older matching entries were left out by --tail 100.
+```
+
+| Line | Meaning |
+|------|---------|
+| `complete up to <time>` | The controller has this log up to that time, apart from listed gaps. Later entries may still be on the host. |
+| `gap: <n> entries missing between ...` | The host dropped these entries before it could send them. The controller does not have them. |
+| `holds no log of this source` | The controller has received nothing of this log. This does not mean that nothing happened. |
+| `Steward last seen <time>` | The last time the controller heard from the steward. |
+| `The list is cut` | More entries matched than `--tail` allows. Raise `--tail` or narrow the range. |
+| `No entries match.` | Nothing matched the filters. Read the lines above before you conclude that nothing happened. |
+
+Stored events carry no completeness information. The command exits non-zero when the log of
+any matched steward cannot be read.
+
+### Web console
+
+Open a steward and choose the **Logs** tab. You can choose the source, the lowest level to
+show and the time range (last hour, last 24 hours, last 7 days or a custom range in UTC),
+and you can refresh. The tab shows the same completeness information above the entries,
+with a notice for each gap, for a log the controller does not have and for a cut list. The
+tab shows the newest 100 entries.
+
+---
+
 ## cfg steward clones list / rotate-credentials / move-identity
 
 Operator actions for a steward identity that appears on two machines (ADR-034 §5).
