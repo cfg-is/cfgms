@@ -11,7 +11,7 @@ on:
       - 'v*'
   # Daily run of the test/integration packages on the default branch (CI trim
   # phase 1b, founder decision A, 2026-12-05): they do not run in the merge
-  # queue.
+  # queue. The OS keyring tests run with them (Issue #6721).
   schedule:
     - cron: '30 4 * * *'
   workflow_dispatch:
@@ -208,6 +208,15 @@ jobs:
     # and ha runs 1 (16 skip) that execute in no other CI job — so they run here.
     - name: Run the test/integration packages no other job runs
       run: go test -v -race -short -timeout=15m ./test/integration ./test/integration/ha
+
+    # `make test` in the `validator` status skips the tests that need a usable
+    # OS keyring where the host has none. On a GitHub-hosted Linux runner
+    # (GITHUB_ACTIONS=true) they fail instead of skipping, so a pass of this
+    # step proves that they ran (Issue #6721). -v prints each test's result.
+    # It runs also when the step above failed: its result is separate evidence.
+    - name: Run the OS keyring tests
+      if: ${{ !cancelled() }}
+      run: go test -v -race -short -count=1 ./pkg/secrets/providers/oskeychain ./pkg/secrets/interfaces
 
     - name: Upload integration test results
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

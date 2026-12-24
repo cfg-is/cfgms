@@ -85,9 +85,11 @@ const (
 // Result codes recorded on JobRecord.ResultCode. The steward-action codes from
 // "ok" to "failed" are reported by the steward; the others are recorded by the
 // controller. "refused", "not_delivered", "rejected", "locked_run_unsupported",
-// "locked_run_unsigned" and "locked_run_dna_parameter" can also end a script job;
+// "locked_run_unsigned", "locked_run_dna_parameter" and "run_unsupported" can also
+// end a script job, and "expired" a library script job whose person's run
+// signature expired before it was sent (RecordJobRunSignatureExpired);
 // "deduplicated" ends only a library script or inline command job; "expired" and
-// "no_result" can also end a script job.
+// "no_result" can also end a script job whose queue entry expired.
 const (
 	ResultCodeOK             = "ok"
 	ResultCodeSelfProtect    = "self_protect"
@@ -125,6 +127,11 @@ const (
 	// per-device value a person cannot sign, so it was not sent: nothing ran.
 	// Never accepted from a steward as a result.
 	ResultCodeLockedRunDNAParameter = "locked_run_dna_parameter"
+	// ResultCodeRunUnsupported is recorded by the controller when a steward that
+	// is not locked runs a version that does not declare it verifies a person's
+	// run of a library script (person_run_verified_v1), so a person's run now was
+	// not sent to it: nothing ran. Never accepted from a steward as a result.
+	ResultCodeRunUnsupported = "run_unsupported"
 	// ResultCodeDeduplicated is recorded by the controller when a library script
 	// or inline command run found the same execution already queued and not yet
 	// sent for the device: nothing was queued for the job, which ends cancelled,
@@ -199,9 +206,11 @@ type JobRecord struct {
 	// ResultCode is the steward-action outcome (Issue #4625). A script job carries
 	// one only when the controller ended it: "rejected" when the steward refused
 	// the command, "refused", "not_delivered", "locked_run_unsupported",
-	// "locked_run_unsigned" or "locked_run_dna_parameter", "deduplicated" on a
-	// cancelled library script or inline command job whose execution was already
-	// queued, or "expired" or "no_result" on a script job whose queue entry expired;
+	// "locked_run_unsigned", "locked_run_dna_parameter", "run_unsupported" or
+	// "expired" (a person's run signature that expired before it was sent),
+	// "deduplicated" on a cancelled library script or inline command job whose
+	// execution was already queued, or "expired" or "no_result" on a script job
+	// whose queue entry expired;
 	// otherwise it is empty for scripts.
 	// DispatchedAt is when an action job was handed to its steward, or when a
 	// script job's command was first handed to its steward.
@@ -1580,6 +1589,16 @@ func (m *Manager) RecordJobLockedRunUnsupported(ctx context.Context, runID, jobI
 		ResultCodeDetail(ResultCodeLockedRunUnsupported))
 }
 
+// RecordJobRunUnsupported ends a person's run now of a library script whose target
+// is not locked and runs a steward version that cannot verify the person's run
+// signature. The job records result code "run_unsupported" with the
+// controller-assigned detail text and the run advances as for a failed job; the
+// command was never sent.
+func (m *Manager) RecordJobRunUnsupported(ctx context.Context, runID, jobID, executionID string) error {
+	return m.recordControllerFailure(ctx, runID, jobID, executionID, ResultCodeRunUnsupported,
+		ResultCodeDetail(ResultCodeRunUnsupported))
+}
+
 // RecordJobLockedRunRefused ends a library script job the controller did not send
 // to its locked target because the run cannot reach a locked steward: code is
 // ResultCodeLockedRunUnsigned or ResultCodeLockedRunDNAParameter. The job records
@@ -1594,18 +1613,19 @@ func (m *Manager) RecordJobLockedRunRefused(ctx context.Context, runID, jobID, e
 	return m.recordControllerFailure(ctx, runID, jobID, executionID, code, ResultCodeDetail(code))
 }
 
-// LockedRunSignatureExpiredDetail is the controller text of a
-// ResultCodeLockedRunUnsigned job whose person's run signature expired before the
-// run reached its locked steward: the person starts the run again.
-const LockedRunSignatureExpiredDetail = "the person's signature for this run expired before it reached the locked steward; start the run again"
+// RunSignatureExpiredDetail is the controller text of an "expired" library script
+// job whose person's run signature expired before the run reached its steward,
+// locked or not: nothing was sent and the person starts the run again.
+const RunSignatureExpiredDetail = "the person's signature for this run expired before it reached the steward; start the run again"
 
-// RecordJobLockedRunSignatureExpired ends a library script job the controller did
-// not send to its locked target because the person's signature over the run
-// expired first. The job records ResultCodeLockedRunUnsigned with
-// LockedRunSignatureExpiredDetail as its text, which JobResultDetail reads back,
-// and the run advances as for a failed job.
-func (m *Manager) RecordJobLockedRunSignatureExpired(ctx context.Context, runID, jobID, executionID string) error {
-	return m.recordControllerFailure(ctx, runID, jobID, executionID, ResultCodeLockedRunUnsigned, LockedRunSignatureExpiredDetail)
+// RecordJobRunSignatureExpired ends a library script job the controller did not
+// send to its target, locked or not, because the person's signature over the run
+// expired first. The job records ResultCodeExpired with RunSignatureExpiredDetail
+// as its text, which JobResultDetail reads back, and the run advances as for a
+// failed job. It is not a locked-steward refusal: the expiry decides it whatever
+// the steward's state.
+func (m *Manager) RecordJobRunSignatureExpired(ctx context.Context, runID, jobID, executionID string) error {
+	return m.recordControllerFailure(ctx, runID, jobID, executionID, ResultCodeExpired, RunSignatureExpiredDetail)
 }
 
 // RecordJobRejected ends a job whose execute_script the steward refused on its
@@ -1631,9 +1651,8 @@ func RejectedDetail(reason string) string {
 // storedJobDetails are, per result code, the texts the controller stores with a
 // job that JobResultDetail returns as they are.
 var storedJobDetails = map[string][]string{
-	ResultCodeLockedRunUnsigned: {LockedRunSignatureExpiredDetail},
-	ResultCodeExpired:           {ScriptExpiredDetail},
-	ResultCodeNoResult:          {ScriptOutcomeLostDetail, ScriptStartInterruptedDetail},
+	ResultCodeExpired:  {ScriptExpiredDetail, RunSignatureExpiredDetail},
+	ResultCodeNoResult: {ScriptOutcomeLostDetail, ScriptStartInterruptedDetail},
 }
 
 // JobResultDetail is the operator-facing text for the outcome of job that the
@@ -1670,27 +1689,21 @@ func NormalizeResultCode(code string) string {
 // reports it does not handle the verb, and the controller assigns it when it
 // refused to send an action to a steward that predates the command.
 func ResultCodeDetail(code string) string {
-	switch code {
-	case ResultCodeExpired:
-		return "expired, not run"
-	case ResultCodeNoResult:
-		return "sent, no result reported"
-	case ResultCodeRefused:
-		return "refused: locked down"
-	case ResultCodeUnsupported:
-		return "steward too old: it does not support this action"
-	case ResultCodeRejected:
-		return rejectedDetailPrefix
-	case ResultCodeLockedRunUnsupported:
-		return "this steward's version cannot run a library script while it is locked down; update the steward"
-	case ResultCodeLockedRunUnsigned:
-		return "a locked steward runs a library script only when the person who runs it signs that run"
-	case ResultCodeLockedRunDNAParameter:
-		return "a DNA-bound parameter cannot be signed for a locked steward"
-	case ResultCodeDeduplicated:
-		return "not run: the same script run was already queued for this device"
-	}
-	return ""
+	return resultCodeDetails[code]
+}
+
+// resultCodeDetails is the text ResultCodeDetail answers per controller-assigned code.
+var resultCodeDetails = map[string]string{
+	ResultCodeExpired:               "expired, not run",
+	ResultCodeNoResult:              "sent, no result reported",
+	ResultCodeRefused:               "refused: locked down",
+	ResultCodeUnsupported:           "steward too old: it does not support this action",
+	ResultCodeRejected:              rejectedDetailPrefix,
+	ResultCodeLockedRunUnsupported:  "this steward's version cannot run a library script while it is locked down; update the steward",
+	ResultCodeLockedRunUnsigned:     "a locked steward runs a library script only when the person who runs it signs that run",
+	ResultCodeLockedRunDNAParameter: "a DNA-bound parameter cannot be signed for a locked steward",
+	ResultCodeRunUnsupported:        "this steward's version cannot verify a person's run of a library script; update the steward",
+	ResultCodeDeduplicated:          "not run: the same script run was already queued for this device",
 }
 
 // unfinishedPendingAge is how old a pending run is before FinishRuns takes it as

@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/cfgis/cfgms/features/controller/commands"
 	"github.com/cfgis/cfgms/features/controller/dispatcher"
 	"github.com/cfgis/cfgms/features/controller/fleet"
 	controllerrun "github.com/cfgis/cfgms/features/controller/run"
@@ -26,6 +27,7 @@ import (
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
 	"github.com/cfgis/cfgms/pkg/storage/sqlitefile"
+	"github.com/cfgis/cfgms/pkg/transport/registry"
 )
 
 // Chain tests of a script step's relay scope (Epic #6900): a published one-step
@@ -69,9 +71,24 @@ type stepScopeChain struct {
 	steps  *workflownodes.ScriptStepExecutor
 	d      *dispatcher.Dispatcher
 	relay  *relayScopeEnv
+	// conns is the registry of connected stewards the dispatcher reads each
+	// steward's declared capabilities from.
+	conns *registry.InMemoryRegistry
 	// origin is the origin of the chain's runs: a person of publishTenant who may
 	// run workflows there (Epic #6900).
 	origin business.RunOrigin
+}
+
+// connectPersonRunVerified connects each steward to the chain's registry, declaring
+// the floor command profile and that it verifies a person's run of a library script.
+func (c *stepScopeChain) connectPersonRunVerified(t *testing.T, stewardIDs ...string) {
+	t.Helper()
+	for _, id := range stewardIDs {
+		conn := &registry.StewardConnection{StewardID: id, Sender: relayNopSender{}, ConnectionID: "conn-" + id, ConnectedAt: time.Now()}
+		require.NoError(t, c.conns.Register(conn))
+		conn.SettleDeclaredCapabilities(cpTypes.FloorProfile().CommandTypes, cpTypes.SupportedSigningPayloadVersions(),
+			[]string{cpTypes.FeaturePersonRunVerified})
+	}
 }
 
 func newStepScopeChain(t *testing.T) *stepScopeChain {
@@ -99,8 +116,13 @@ func newStepScopeChain(t *testing.T) *stepScopeChain {
 	c.runs = controllerrun.NewManager(store, c.queue)
 	srv.SetRunManager(c.runs, c.queue) // registers ContentAPIScope on the queue, as production does
 
+	// The chain's steward is connected and declared that it verifies a person's run
+	// of a library script: a person's run now reaches it with the signature.
+	c.conns = registry.NewRegistry()
+	c.connectPersonRunVerified(t, c.device)
 	c.d, err = dispatcher.New(&dispatcher.Config{Queue: c.queue, ControlPlane: c.cp, PollInterval: 24 * time.Hour,
-		Logger: logging.NewLogger("debug")}) // real logger: a failure's output says why no grant was made
+		SigningVersions: commands.NewCapabilityResolver(c.conns, nil, logging.NewNoopLogger()),
+		Logger:          logging.NewLogger("debug")}) // real logger: a failure's output says why no grant was made
 	require.NoError(t, err)
 	c.d.SetGrantManager(c.runs)
 	c.d.SetRunOriginChecker(srv)

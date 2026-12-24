@@ -124,7 +124,10 @@ func (n *ScriptNode) executeRunStep(ctx context.Context, _ workflow.NodeInput) (
 		return refuseStep(err)
 	}
 	spec := n.runStepSpec(vs, devices, filter, params, bindings)
-	spec.PersonRun, spec.PersonRunManifests = n.runStepPersonRun(ctx, vs, devices, params, bindings)
+	spec.PersonRun, spec.PersonRunManifests, err = n.runStepPersonRun(ctx, vs, devices, params, bindings)
+	if err != nil {
+		return refuseStep(err)
+	}
 	runID, err := controllerrun.StartScriptStep(ctx, n.runs, n.executionQueue, spec)
 	if err != nil {
 		return refuseStep(fmt.Errorf("the run of script %q could not be started; nothing was queued: %w", n.config.ScriptID, err))
@@ -290,56 +293,78 @@ func (n *ScriptNode) isTopLevelScriptRunWorkflow(vs *script.VersionedScript) boo
 		n.origin.publishedVersion == built.Version && n.origin.recordVersion == built.Version
 }
 
+// errPersonRunNotSigned refuses a person's run now whose verified run signature is
+// not over the run the step starts. Nothing is queued: an entry of that run without
+// the signature would reach a steward that has no person's signature to verify.
+var errPersonRunNotSigned = errors.New("the person's run signature is not over this run (the script version, its parameter values, " +
+	"the parameters the controller fills or the targets changed since it was signed); sign the run again; nothing was queued")
+
 // runStepPersonRun is the person's run signature a run step records on its queue
 // entries (Epic #6900), with each signed device's WebAuthn roster manifest for a
 // WebAuthn proof. Only the run that records an operator principal
-// (runStepOperatorPrincipal) records one, and only when its origin carries a
-// signature over exactly this run: the script id, the SHA-256 of the pinned
-// version's bytes, its interpreter and the parameter values
-// script.LockedRunParameters gives for the step's literal parameters. Anything
-// else records none, and a locked target then gets nothing (locked_run_unsigned).
-// DNABound records whether the version declares a DNA-bound parameter (a
-// dna_path or an admin binding), which a locked target refuses
-// (locked_run_dna_parameter).
+// (runStepOperatorPrincipal) records one, from its origin. A signature on such a
+// run must be over exactly the run the step starts (personRunSignsRun: the script
+// id, the SHA-256 of the pinned version's bytes, its interpreter, the signed values
+// and controller-filled names script.PersonRunParameters gives for the step's
+// literal parameters and the bindings read now) and name every device the step
+// queues, and a WebAuthn one needs the manifest lookup; anything else refuses the
+// step with nothing queued (errPersonRunNotSigned). A run whose origin carries a
+// signature but that is not such a run is refused the same way: the signature is
+// never dropped to queue the run unsigned. A run whose origin carries none records
+// none.
+// DNABound records whether the version declares a DNA-bound parameter (a dna_path
+// or an admin binding), which a locked target refuses (locked_run_dna_parameter).
 func (n *ScriptNode) runStepPersonRun(ctx context.Context, vs *script.VersionedScript, devices []fleet.StewardResult,
-	params, bindings map[string]string) (*script.PersonRunSignature, map[string]string) {
+	params, bindings map[string]string) (*script.PersonRunSignature, map[string]string, error) {
 	sig := n.runOrigin.RunSignature
-	if sig == nil || n.runStepOperatorPrincipal(vs) == "" || !personRunSignsRun(sig, vs, params) {
-		return nil, nil
+	if sig == nil {
+		return nil, nil, nil
+	}
+	if n.runStepOperatorPrincipal(vs) == "" || !personRunSignsRun(sig, vs, params, bindings) || !signsEveryDevice(sig, devices) {
+		return nil, nil, errPersonRunNotSigned
 	}
 	run := &script.PersonRunSignature{RunSignature: *sig, DNABound: script.DeclaresDNABoundParameter(vs.Metadata, bindings)}
 	if !sig.IsWebAuthn() {
-		return run, nil
+		return run, nil, nil
 	}
 	if n.operatorManifests == nil {
-		return nil, nil
+		return nil, nil, errors.New("a WebAuthn run signature cannot be carried: no operator manifest lookup is configured; nothing was queued")
 	}
 	manifests := make(map[string]string, len(devices))
 	for _, d := range devices {
-		if !slices.Contains(sig.Targets, d.ID) {
-			continue
-		}
-		// A device whose manifest cannot be built gets none; it is sent nothing
-		// while locked.
+		// A device whose manifest cannot be built gets none; its steward cannot
+		// verify the proof and refuses the run.
 		if m, err := n.operatorManifests(ctx, d.ID); err == nil {
 			manifests[d.ID] = m
 		}
 	}
-	return run, manifests
+	return run, manifests, nil
+}
+
+// signsEveryDevice reports whether sig's signed targets name every device.
+func signsEveryDevice(sig *business.RunSignature, devices []fleet.StewardResult) bool {
+	for _, d := range devices {
+		if !slices.Contains(sig.Targets, d.ID) {
+			return false
+		}
+	}
+	return true
 }
 
 // personRunSignsRun reports whether sig is a signature over the run of vs with
-// the literal parameter values params.
-func personRunSignsRun(sig *business.RunSignature, vs *script.VersionedScript, params map[string]string) bool {
+// the literal parameter values params and the admin bindings bindings: the signed
+// values and the controller-filled names script.PersonRunParameters gives.
+func personRunSignsRun(sig *business.RunSignature, vs *script.VersionedScript, params, bindings map[string]string) bool {
 	if vs == nil || vs.Metadata == nil {
 		return false
 	}
 	sum := sha256.Sum256([]byte(vs.Content))
+	want, controller := script.PersonRunParameters(vs.Metadata, bindings, params)
 	signed := sig.Parameters
 	if signed == nil {
 		signed = map[string]string{}
 	}
 	return sig.ScriptID == vs.Metadata.ID && sig.Shell == string(vs.Metadata.Shell) &&
 		sig.ScriptSHA256 == hex.EncodeToString(sum[:]) &&
-		maps.Equal(signed, script.LockedRunParameters(vs.Metadata, params))
+		maps.Equal(signed, want) && slices.Equal(sig.ControllerParameters, controller)
 }

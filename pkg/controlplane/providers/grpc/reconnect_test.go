@@ -520,8 +520,8 @@ func TestStopWhileStreamOpens_ClosesTheNewConnection(t *testing.T) {
 }
 
 // TestReconnectOverLiveConnection_ClosesOnlyTheReplacedOne runs the reconnect loop while a
-// connection is published, as happens when two receive loops end close together and the
-// second one takes reconnectMu after the first has already reconnected.
+// connection is published, as happens when two reconnect loops run one after the other:
+// the one of a receive loop that ended, and the one that Reconnect starts.
 func TestReconnectOverLiveConnection_ClosesOnlyTheReplacedOne(t *testing.T) {
 	const stewardID = "steward-replaced-connection"
 	tc := newTestCA(t)
@@ -592,4 +592,49 @@ func TestReconnectOverLiveConnection_ClosesOnlyTheReplacedOne(t *testing.T) {
 	require.NoError(t, client.Stop(context.Background()))
 	assert.Eventually(t, func() bool { return listener.ActiveConnections() == 0 },
 		30*time.Second, 10*time.Millisecond, "no client connection is open after Stop")
+}
+
+// TestStopWhileDisconnectIsReported_ClosesTheEndedConnection stops the client while its
+// receive loop reports the disconnect to the state callback.
+func TestStopWhileDisconnectIsReported_ClosesTheEndedConnection(t *testing.T) {
+	const stewardID = "steward-stop-in-callback"
+	tc := newTestCA(t)
+	server := New(ModeServer)
+	require.NoError(t, server.Initialize(context.Background(), map[string]interface{}{
+		"mode":       "server",
+		"addr":       "127.0.0.1:0",
+		"tls_config": tc.serverTLSConfig(t),
+		"registry":   registry.NewRegistry(),
+	}))
+	require.NoError(t, server.Start(context.Background()))
+	t.Cleanup(server.ForceStop)
+
+	reported := make(chan struct{})
+	release := make(chan struct{})
+	var once, releaseOnce sync.Once
+	client := newTestClient(t, server.ListenAddr(), tc.clientTLSConfig(t, stewardID), stewardID)
+	client.onStateChange = func(state ConnectionState) {
+		if state == StateDisconnected {
+			once.Do(func() {
+				close(reported)
+				<-release
+			})
+		}
+	}
+	require.NoError(t, client.Start(context.Background()))
+	t.Cleanup(func() { _ = client.Stop(context.Background()) })
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	client.sendMu.Lock()
+	conn := client.grpcConn
+	client.sendMu.Unlock()
+	require.NotNil(t, conn)
+
+	server.ForceStop()
+	select {
+	case <-reported:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the client did not report the disconnect")
+	}
+	require.NoError(t, client.Stop(context.Background()))
+	assert.Equal(t, connectivity.Shutdown, conn.GetState(), "the connection is closed when Stop returns")
 }

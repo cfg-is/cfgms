@@ -866,7 +866,12 @@ Either path lands the same outcome: the steward fetches the new cfg, verifies th
 
 The steward's signing trust set is de-duplicated by certificate fingerprint. A certificate pushed to it by `push_signing_cert` is applied only if the command is signed by an already-trusted key **and** the certificate chains to the controller CA the steward pins (CodeSigning usage, intermediates taken from the pushed bundle); the command can also name serials to remove with `retire_serials`, never the pushed certificate and never leaving the set empty. See [Certificate Rotation](../security/certificate-rotation.md#steward-trust-set-rules).
 
-The steward receives commands concurrently, so a command signed with a new certificate can arrive while the push that carries that certificate is still being applied. A command whose signature check fails during a push is not refused at once: it waits until the push has ended and is then checked one more time, including the term fence. The wait is at most 10 seconds for one command and at most 8 commands wait at the same time; a command over either limit is refused as `unauthenticated`, unless a push applied during the wait already changed the trust set, in which case it is checked again at the time limit. Waiting commands are checked one at a time, in the order in which their first check failed, so two pushes in short order are both applied. A steward that enters report-only mode refuses its waiting commands. Only a failed check of the command signature waits. With no push in progress such a command is refused at once, and a failed script or operator signature check never waits.
+The steward handles commands concurrently, but it keeps the order of its control stream where the signing trust set depends on it. The control plane gives every received command its position among the `push_signing_cert` commands before it starts to handle it, also for commands held until the steward subscribes and across a reconnect of the stream.
+
+- **Pushes** are checked and applied one after another, in stream order. A push is checked only when every push before it has ended: applied, failed or refused. Two or three rotations directly after each other are therefore all applied, also when their pushes arrive at the same moment. A refused push gives its place free at once.
+- **Any other command** is checked at once and runs without a wait when it verifies. When its signature check fails, it waits until the pushes that came before it have ended. If one of them changed the trust set, the command is checked one more time, including the term fence; otherwise it is refused as `unauthenticated`. A failed script or operator signature check never waits.
+- **Limits**: one command waits at most 10 seconds, and at most 8 commands, pushes included, wait at the same time. A push that reaches either limit is checked once at that moment, and that result is final. Another command that reaches either limit is checked again only if a push has changed the trust set since its first check. The stream order is guaranteed within these limits only. Commands held until the steward subscribes are handed over one at a time, so a held command that waits also delays the ones behind it.
+- The term fence is checked when a push's turn comes. A waiting command does not raise the term that other commands are fenced against, and a push that waited while a newer leader's command was accepted is refused as `term_fenced`. A steward that enters report-only mode or stops refuses every command that it has received and not yet accepted.
 
 In a controller cluster any node can sign what the steward verifies, because every node signs with the same shared certificate; a steward enrolled through one node keeps working when it reconnects through another. Three things reach the steward as `push_signing_cert` commands, each signed by a key the steward already trusts: a rotation (the new certificate, added to the trust set), the move of an existing cluster to the shared certificate (a legacy node key is replaced by the shared certificate once the steward confirms it, and the controller records the confirmation), and a retirement or emergency revoke (`retire_serials` names the serials to remove). A steward that was offline for any of these receives them in the single push it gets when it reconnects, so the order of connections never matters. While a cluster is moving to the shared certificate, a steward that has not yet confirmed and trusts only a legacy node key rejects commands signed by the shared key until its confirmation completes; see [Cluster Signing Identity Migration](../operations/cluster-signing-migration.md#transition-window).
 
@@ -1182,16 +1187,18 @@ of strings). The steward takes the listed values out of the delivered set, rebui
 the content from the rest and the listed names, and verifies it, so the signature
 binds the names: a value under any name that is neither signed nor listed, a listed
 name the person did not sign, a signed value relabelled as controller-filled, or a
-dropped list all fail verification. A listed name with no delivered value is refused:
-the person signed that the controller fills it. The script receives every delivered
-value. A locked steward refuses any run that lists controller-filled names
+dropped list all fail verification. A listed name with no delivered value runs
+without it: the person signed the names the controller may fill, and a device that
+resolves no value for one (an optional DNA-bound parameter it lacks) is given none, as
+a run no person signed would be. The script receives every delivered value. A locked steward refuses any run that lists controller-filled names
 (`library_run_controller_param`): while locked it runs only values the person signed.
 
 An unlocked steward of this build declares `person_run_verified_v1` in its
 [capability declaration](#capability-declaration-issue-6310). An unlocked steward
 without it checks only the publisher signature and ignores a person's proof. The
-controller sends a person's run proof with a person's run now; at this revision it
-forwards the proof only to a locked steward and does not yet read this feature.
+controller sends a person's run proof with every person's run now, locked or not; it
+sends a person's run to an unlocked steward only when the steward declares this
+feature (otherwise the job ends `run_unsupported` and nothing is sent).
 
 **What this does not protect.** On an unlocked steward the controller decides whether
 a proof is attached: a library command without one is checked against the publisher
@@ -1635,7 +1642,7 @@ Operators can also write custom workflows that implement arbitrary policy (e.g.,
 
 ### Bootstrap TLS Trust
 
-The initial registration call is an HTTPS request to a controller whose TLS certificate is signed by a CA the steward has never seen. By default the steward validates against system root CAs. For MSPs that deploy controllers with a private CA (self-signed or internal PKI), set:
+The initial registration call is an HTTPS request to a controller whose TLS certificate is issued by the controller CA, which the steward has never seen. Without a CA file the steward validates against the system root CAs, which do not hold the controller CA. Set:
 
 ```
 CFGMS_HTTP_CA_CERT_PATH=/path/to/controller-ca.crt
@@ -1919,12 +1926,12 @@ it forwards the proof intact with exactly the signed parameter values. Any other
 library run for a locked steward that declares the feature (a schedule, event or grant
 run, or a run now without a signature for that steward) ends `failed` with result code
 `locked_run_unsigned`, a signed run whose signature expired before the controller
-could send it also ends `locked_run_unsigned`, with the text that the person's
-signature for this run expired and the run must be started again, and a signed run
-of a script with a DNA-bound parameter ends `locked_run_dna_parameter`; in each case
-nothing is sent. The retry of an idempotent run never carries the person's
-signature, so a locked steward is never sent a retry (it ends `failed`, with the
-text that an earlier attempt ran).
+could send it ends `expired`, with the text that the person's signature for this run
+expired and the run must be started again, and a signed run of a script with a
+DNA-bound parameter ends `locked_run_dna_parameter`; in each case nothing is sent. A
+person's run is never retried: the person signed one attempt. The retry of an
+idempotent run no person signed is not sent to a locked steward (it ends `failed`,
+with the text that an earlier attempt ran).
 
 Each command passes these steps in order; the first failure refuses it:
 

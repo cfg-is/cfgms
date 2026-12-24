@@ -848,7 +848,9 @@ func (p *Provider) dialAndOpenStream() error {
 		_ = conn.Close()
 		return err
 	}
-	replaced := p.grpcConn
+	if p.grpcConn != nil {
+		_ = p.grpcConn.Close()
+	}
 	p.grpcConn = conn
 	p.grpcClient = transportpb.NewStewardTransportClient(conn)
 	p.controlStream = stream
@@ -858,9 +860,6 @@ func (p *Provider) dialAndOpenStream() error {
 	p.streamAnchorOK = anchorOK
 	p.sendMu.Unlock()
 
-	if replaced != nil {
-		_ = replaced.Close()
-	}
 	return nil
 }
 
@@ -933,7 +932,7 @@ func (p *Provider) clientReceiveLoop() {
 				return
 			default:
 			}
-			if p.detachConn(conn) {
+			if p.closeEndedConn(conn) {
 				return
 			}
 			p.logger.Error("ControlChannel receive error", "error", logging.SanitizeLogValue(err.Error()))
@@ -942,7 +941,6 @@ func (p *Provider) clientReceiveLoop() {
 			p.lastDisconnectedAt = time.Now()
 			p.mu.Unlock()
 
-			_ = conn.Close()
 			p.reconnectLoop()
 			return
 		}
@@ -951,10 +949,13 @@ func (p *Provider) clientReceiveLoop() {
 	}
 }
 
-// detachConn withdraws conn, whose stream has ended, from the provider; the caller closes
-// it. It reports true and withdraws nothing when another connection has replaced conn: that
-// one has its own receive loop, and a second reconnect would only take it down.
-func (p *Provider) detachConn(conn *grpc.ClientConn) (replaced bool) {
+// closeEndedConn closes conn, whose stream has ended, and withdraws it. It reports true and
+// does nothing when another connection has replaced conn: that one has its own receive loop,
+// and a second reconnect would only take it down.
+//
+// It closes conn before it releases sendMu. Otherwise a Stop in between would find no
+// connection to close and return while conn is still open.
+func (p *Provider) closeEndedConn(conn *grpc.ClientConn) (replaced bool) {
 	p.sendMu.Lock()
 	defer p.sendMu.Unlock()
 	if p.grpcConn != nil && p.grpcConn != conn {
@@ -962,6 +963,7 @@ func (p *Provider) detachConn(conn *grpc.ClientConn) (replaced bool) {
 	}
 	p.controlStream = nil
 	p.grpcConn = nil
+	_ = conn.Close()
 	return false
 }
 
@@ -1630,7 +1632,7 @@ func (p *Provider) handleCommand(handler pendingcmd.Handler, sc *types.SignedCom
 			}
 		}
 	}()
-	if err := handler(p.ctx, sc); err != nil {
+	if err := pendingcmd.Deliver(p.ctx, handler, sc); err != nil {
 		p.logger.Error("command handler error",
 			"command_id", logging.SanitizeLogValue(sc.Command.ID),
 			"error", logging.SanitizeLogValue(err.Error()))

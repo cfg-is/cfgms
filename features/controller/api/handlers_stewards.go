@@ -115,6 +115,8 @@ func paginateStewards(stewards []StewardInfo, limit, offset int) StewardListPage
 // handleListStewards handles GET /api/v1/stewards
 // Supports optional query parameters for filtered search: os, platform, arch, status, hostname,
 // tag (repeatable). TenantID is always taken from the authenticated context, never from query params.
+// With no q and none of them the include_* parameters decide which stewards are left out
+// (unfilteredStewardList), for a root and for a tenant-scoped caller.
 //
 // Optional pagination (Issue #2489): limit (1..500) and offset (>=0) select a page
 // over a deterministic steward-ID-sorted order and switch the response payload to
@@ -141,13 +143,12 @@ func (s *Server) handleListStewards(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Build a filter from query params and authenticated tenant scope.
-	filter, err := buildFleetFilter(r, tenantID)
+	// The tenant scope is added below: alone it does not make the request a filtered one.
+	filter, err := buildFleetFilter(r, "")
 	if err != nil {
 		s.writeErrorResponse(w, http.StatusBadRequest, err.Error(), "INVALID_FILTER")
 		return
 	}
-	s.scopeFilterToTenantSubtree(r.Context(), &filter, tenantID)
 
 	// Parse optional pagination params. Rejected values are logged sanitized;
 	// the error body names the offending param, never the raw client value.
@@ -156,8 +157,9 @@ func (s *Server) handleListStewards(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// When a filter is specified, use FleetQuery for filtered results (connected stewards only).
+	// A filtered list returns every status and ignores the include_* params.
 	if !isEmptyFilter(filter) {
+		s.scopeFilterToTenantSubtree(r.Context(), &filter, tenantID)
 		results, err := s.fleetQuery.Search(r.Context(), filter)
 		if err != nil {
 			s.logger.Error("Fleet query failed", "error", logging.SanitizeLogValue(err.Error()))
@@ -485,16 +487,18 @@ func setLauncherView(info *StewardInfo, r business.LauncherReport) {
 }
 
 // validatedLauncherReport returns the launcher values the controller validated
-// from stewardID's heartbeats: the registry entry's, with each group it has
-// none of taken from the durable record (applyDurableRecord), or the durable
-// record's alone when this node has no registry entry.
+// from stewardID's heartbeats: the durable record's, which the node that receives
+// the heartbeats writes, with each group it has none of taken from this node's
+// registry entry, which can be older. So every node gives the same values.
 func (s *Server) validatedLauncherReport(ctx context.Context, stewardID string) business.LauncherReport {
-	var view StewardInfo
+	var entry, recorded business.LauncherReport
 	if info, ok := s.controllerService.GetStewardInfo(stewardID); ok {
-		setLauncherView(&view, service.LauncherReportOfInfo(info))
+		entry = service.LauncherReportOfInfo(info)
 	}
-	applyDurableRecord(&view, s.durableStewardRecord(ctx, stewardID))
-	return launcherReportOfView(&view)
+	if rec := s.durableStewardRecord(ctx, stewardID); rec != nil {
+		recorded = business.LauncherReportOf(rec)
+	}
+	return service.OverlayLauncherReport(entry, recorded)
 }
 
 // applyDurableRecord copies the facts only the durable record carries (key

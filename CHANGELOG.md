@@ -581,7 +581,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   methods, payload validation, rate limit and `enabled` as stored) with only the edited cron
   expression or path; before, it sent only the expression or path and lost the rest.
 
+- `GET /api/v1/stewards/{id}/dna` gives the same DNA on every controller node of a cluster: the DNA
+  that was stored last for the steward (Issue #7367). Before, a node without the steward answered
+  `500`, and a node that had loaded the steward earlier answered with the DNA of that time. In a
+  cluster (PostgreSQL) a DNA record stored after a controller restart, or after the steward connected
+  to another node, now follows the newest stored one; before, it could replace an older record and
+  the older DNA was still read as the latest. A status change of a steward (a claimed registration, a
+  tamper alarm or restore, a repair) no longer stores the older DNA of the node that handles it as
+  the newest. The `steward.launcher.*` attributes in the answer come from the durable steward record
+  first, so they are the same on every node too. A steward that is known and has sent no DNA is `404 DNA_NOT_FOUND` on every node (before,
+  a node that held the steward could answer `200` with empty DNA), and stored DNA that cannot be read
+  is `500`, never an older answer.
+
 ### Removed
+
+- **Breaking:** the external public API certificate source is removed (Issue #7294). Stewards and
+  `cfg` trust only the controller CA, so they could not use a listener with a certificate from
+  another CA. The controller now refuses to start when `certificate.public_api.source` or
+  `CFGMS_CERT_PUBLIC_API_SOURCE` is anything but `internal`; a mistyped value used to mean
+  `internal` without a word. `certificate.public_api.cert_path` and `key_path`,
+  `CFGMS_CERT_PUBLIC_API_CERT_PATH` and `CFGMS_CERT_PUBLIC_API_KEY_PATH` are gone, and so are
+  `certificate.public_api.common_name` and `dns_names`, which nothing read. Upgrading: set
+  `source: internal` or remove it, and set the names of the API certificate under
+  `certificate.server`.
 
 - **Breaking:** the four per-steward script read routes are removed (Epic #7265):
   `GET /api/v1/stewards/{id}/scripts/executions`,
