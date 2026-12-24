@@ -43,6 +43,7 @@ import {
   type VersionPermissionsCore,
 } from '../permissions/versionPermissions.ts'
 import { apiFetch } from '../api/client.ts'
+import type { SignedProof } from '../fleet/signAction.ts'
 import { RunError, startWorkflowRun } from '../workflow/runInputs.ts'
 import { parseApiError } from '../workflow/workflowErrors.ts'
 import { parseWorkflowExecution, workflowQuery } from '../workflow/useWorkflows.ts'
@@ -862,8 +863,9 @@ export async function controlBatchJob(jobId: string, action: BatchJobAction): Pr
 // Running a library script version now is one act: the controller derives the
 // one-step workflow script-run-<script id> (numbered as the script version) from the
 // script version, and it runs only when a person published or approved that version
-// with a tap. Reading the state and running it (a tap) are the only acts here;
-// nothing is saved or published at run time.
+// with a tap. Reading the state and running it are the only acts here; a person's run
+// carries their passkey signature over that exact run (signLibraryRun), which is its
+// one tap. Nothing is saved or published at run time.
 
 export type RunWorkflowState = 'published' | 'unpublished'
 
@@ -994,16 +996,18 @@ export function scriptRunInputs(targets: string, params: Record<string, string>)
 /**
  * Runs the published one-step workflow at its exact version with the targets (a
  * selector inside the caller's tenant) and each parameter value as run inputs
- * (workflow:execute, a tap). Returns the execution ID.
+ * (workflow:execute), with the person's signature over this run as run_signature;
+ * the signature stands in for the presence tap. Returns the execution ID.
  */
 export async function startScriptRun(
   wf: ScriptRunWorkflow,
   targets: string,
   params: Record<string, string>,
+  runSignature: SignedProof,
   origin?: string,
 ): Promise<string> {
   const inputs = scriptRunInputs(targets, params)
-  const execId = await startWorkflowRun(wf.workflow_id, inputs, {}, origin ? { origin } : undefined, undefined, wf.workflow_version, wf.content_hash)
+  const execId = await startWorkflowRun(wf.workflow_id, inputs, {}, origin ? { origin } : undefined, undefined, wf.workflow_version, wf.content_hash, runSignature)
   if (execId === null) throw new Error('The controller accepted the run but named no execution')
   return execId
 }

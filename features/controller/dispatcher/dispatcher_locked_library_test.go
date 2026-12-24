@@ -149,18 +149,6 @@ func TestDispatcher_LockedLibraryRun_RetryDoesNotClaimNothingWasSent(t *testing.
 	assert.False(t, h.lockHeld("old-1"))
 }
 
-// An unlocked steward without the feature is sent the library script as before.
-func TestDispatcher_LockedLibraryRun_UnlockedStewardWithoutFeatureIsSent(t *testing.T) {
-	h := newLockdownHarness(t, true)
-	h.connectDeclared(t, "normal-1")
-	h.startPersonLibraryRun(t, "normal-1")
-
-	h.d.dispatchForDevice(context.Background(), "normal-1")
-
-	require.Equal(t, 1, h.cp.sentCount())
-	assert.Equal(t, controlplaneTypes.CommandExecuteScript, h.cp.lastSent().Command.Type)
-}
-
 // When the capabilities of a locked steward cannot be read (this node holds no
 // connection for it, nothing answers the question, or its connection never
 // settles within the settle wait) nothing is sent, the job is not ended and the

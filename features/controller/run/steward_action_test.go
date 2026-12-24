@@ -494,30 +494,43 @@ func TestManager_RecordJobNotDelivered(t *testing.T) {
 	assert.Empty(t, ResultCodeDetail(ResultCodeNotDelivered), "the specific reason is the job's stderr; no generic detail")
 }
 
-// A job ended because the steward is too old for a locked library run records the
-// controller's code and text, and reads back with that text as its detail.
-func TestManager_RecordJobLockedRunUnsupported(t *testing.T) {
-	manager, queue, _ := actionTestManager(t)
-	proof := &CommandSignature{Algorithm: "a", Value: "v", PublicKey: "k"}
-	runID, err := SynthesizeActionRunForDevices(context.Background(), manager, queue,
-		[]fleet.StewardResult{{ID: "dev-a"}}, "t", "admin", fleet.Filter{},
-		scriptmodule.StewardActionSpec{Verb: "service.stop", TargetKind: "service", TargetName: "x"},
-		proof, []string{"dev-a"}, "n", time.Now().Add(time.Minute))
-	require.NoError(t, err)
-	jobs, err := manager.ListRunJobs(context.Background(), runID)
-	require.NoError(t, err)
-	require.Len(t, jobs, 1)
+// A job ended because the steward is too old for a locked library run, or to verify
+// a person's run of a library script, records the controller's code and text, and
+// reads back with that text as its detail. A steward never reports either code.
+func TestManager_RecordJobStewardTooOldForALibraryRun(t *testing.T) {
+	for code, tc := range map[string]struct {
+		record func(m *Manager, ctx context.Context, runID, jobID, executionID string) error
+		text   string
+	}{
+		ResultCodeLockedRunUnsupported: {(*Manager).RecordJobLockedRunUnsupported,
+			"this steward's version cannot run a library script while it is locked down; update the steward"},
+		ResultCodeRunUnsupported: {(*Manager).RecordJobRunUnsupported,
+			"this steward's version cannot verify a person's run of a library script; update the steward"},
+	} {
+		t.Run(code, func(t *testing.T) {
+			manager, queue, _ := actionTestManager(t)
+			proof := &CommandSignature{Algorithm: "a", Value: "v", PublicKey: "k"}
+			runID, err := SynthesizeActionRunForDevices(context.Background(), manager, queue,
+				[]fleet.StewardResult{{ID: "dev-a"}}, "t", "admin", fleet.Filter{},
+				scriptmodule.StewardActionSpec{Verb: "service.stop", TargetKind: "service", TargetName: "x"},
+				proof, []string{"dev-a"}, "n", time.Now().Add(time.Minute))
+			require.NoError(t, err)
+			jobs, err := manager.ListRunJobs(context.Background(), runID)
+			require.NoError(t, err)
+			require.Len(t, jobs, 1)
 
-	require.NoError(t, manager.RecordJobLockedRunUnsupported(context.Background(), runID, jobs[0].JobID, jobs[0].ExecutionID))
+			require.NoError(t, tc.record(manager, context.Background(), runID, jobs[0].JobID, jobs[0].ExecutionID))
 
-	jobs, err = manager.ListRunJobs(context.Background(), runID)
-	require.NoError(t, err)
-	const text = "this steward's version cannot run a library script while it is locked down; update the steward"
-	assert.Equal(t, JobStatusFailed, jobs[0].Status)
-	assert.Equal(t, ResultCodeLockedRunUnsupported, jobs[0].ResultCode)
-	assert.Equal(t, text, jobs[0].Stderr)
-	assert.Equal(t, text, JobResultDetail(jobs[0]))
-	assert.Equal(t, 1, jobs[0].ExitCode)
+			jobs, err = manager.ListRunJobs(context.Background(), runID)
+			require.NoError(t, err)
+			assert.Equal(t, JobStatusFailed, jobs[0].Status)
+			assert.Equal(t, code, jobs[0].ResultCode)
+			assert.Equal(t, tc.text, jobs[0].Stderr)
+			assert.Equal(t, tc.text, JobResultDetail(jobs[0]))
+			assert.Equal(t, 1, jobs[0].ExitCode)
+			assert.Equal(t, "failed", NormalizeResultCode(code), "never accepted from a steward")
+		})
+	}
 }
 
 // A library script job not sent to its locked steward records the controller's
@@ -554,10 +567,10 @@ func TestManager_RecordJobLockedRunRefused(t *testing.T) {
 	}
 }
 
-// A library script job not sent to its locked steward because the person's
-// signature expired records locked_run_unsigned with the text that says so, and
-// reads back with that text as its detail.
-func TestManager_RecordJobLockedRunSignatureExpired(t *testing.T) {
+// A library script job not sent to its steward, locked or not, because the person's
+// signature expired records "expired" (not a locked-steward refusal) with the text
+// that says so, and reads back with that text as its detail.
+func TestManager_RecordJobRunSignatureExpired(t *testing.T) {
 	manager, queue, _ := actionTestManager(t)
 	proof := &CommandSignature{Algorithm: "a", Value: "v", PublicKey: "k"}
 	runID, err := SynthesizeActionRunForDevices(context.Background(), manager, queue,
@@ -569,17 +582,20 @@ func TestManager_RecordJobLockedRunSignatureExpired(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, jobs, 1)
 
-	require.NoError(t, manager.RecordJobLockedRunSignatureExpired(context.Background(), runID, jobs[0].JobID, jobs[0].ExecutionID))
+	require.NoError(t, manager.RecordJobRunSignatureExpired(context.Background(), runID, jobs[0].JobID, jobs[0].ExecutionID))
 
 	jobs, err = manager.ListRunJobs(context.Background(), runID)
 	require.NoError(t, err)
-	const text = "the person's signature for this run expired before it reached the locked steward; start the run again"
+	const text = "the person's signature for this run expired before it reached the steward; start the run again"
 	assert.Equal(t, JobStatusFailed, jobs[0].Status)
-	assert.Equal(t, ResultCodeLockedRunUnsigned, jobs[0].ResultCode)
+	assert.Equal(t, ResultCodeExpired, jobs[0].ResultCode)
 	assert.Equal(t, text, jobs[0].Stderr)
 	assert.Equal(t, text, JobResultDetail(jobs[0]))
 	assert.Equal(t, 1, jobs[0].ExitCode)
 	// Only that stored text is read back; any other text of the code reads the code's.
+	assert.Equal(t, ResultCodeDetail(ResultCodeExpired),
+		JobResultDetail(&JobRecord{ResultCode: ResultCodeExpired, Stderr: "steward-chosen text"}))
 	assert.Equal(t, ResultCodeDetail(ResultCodeLockedRunUnsigned),
-		JobResultDetail(&JobRecord{ResultCode: ResultCodeLockedRunUnsigned, Stderr: "steward-chosen text"}))
+		JobResultDetail(&JobRecord{ResultCode: ResultCodeLockedRunUnsigned, Stderr: text}),
+		"the expired text is not read back for a locked-steward refusal code")
 }

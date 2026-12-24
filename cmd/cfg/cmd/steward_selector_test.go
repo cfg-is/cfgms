@@ -531,6 +531,9 @@ func TestActionVerbs_NeverTargetDeregisteredOrRevokedStewards(t *testing.T) {
 	}
 	runScriptVerb := func(t *testing.T, answer []StewardInfo) (*fleetRecorder, func() error) {
 		c := newRunWorkflowController(t)
+		// The controller's envelope names the stewards its sign route resolves, and that
+		// route leaves out retired stewards as cfg does: here the two reachable ones.
+		c.matches = []map[string]any{{"id": active.ID}, {"id": lost.ID}}
 		f := newFleetRecorder(t, answer, http.HandlerFunc(c.serve))
 		useRunWorkflowController(t, c)
 		saveExecGlobals(t)

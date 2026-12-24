@@ -19,17 +19,19 @@ import (
 )
 
 // Epic #6900: the run step records the person's verified run signature on the queue
-// entries of that person's run now, so the dispatcher can send it to a locked
-// steward. It records one only for the run that records an operator principal, and
-// only when the signature is over exactly the run the step starts.
+// entries of that person's run now, so the dispatcher sends it to every target. It
+// records one only for the run that records an operator principal; a signature on
+// that run that is not over exactly the run the step starts, or does not name every
+// device it queues, refuses the step with nothing queued.
 
 // personRunSignature is an X.509 run signature over the fixture's run of vs with
-// the literal values params, signed for targets.
+// the literal values params and no admin binding, signed for targets.
 func personRunSignature(vs *script.VersionedScript, params map[string]string, targets ...string) *business.RunSignature {
 	sum := sha256.Sum256([]byte(vs.Content))
+	signed, controller := script.PersonRunParameters(vs.Metadata, nil, params)
 	return &business.RunSignature{
 		ScriptID: vs.Metadata.ID, ScriptSHA256: hex.EncodeToString(sum[:]), Shell: string(vs.Metadata.Shell),
-		Parameters: script.LockedRunParameters(vs.Metadata, params), Targets: targets, Nonce: "nonce-1",
+		Parameters: signed, ControllerParameters: controller, Targets: targets, Nonce: "nonce-1",
 		ExpiresAt: time.Now().Add(4 * time.Minute).UTC().Truncate(time.Second),
 		Algorithm: "rsa-sha256", Value: "c2ln", PublicKey: "operator certificate",
 	}
@@ -85,38 +87,96 @@ func TestRunStep_PersonRunSignatureRecordedOnTheEntries(t *testing.T) {
 	}
 }
 
-func TestRunStep_PersonRunSignatureNotRecorded(t *testing.T) {
-	user := workflow.RunInitiator{Kind: workflow.RunInitiatorUser, ID: "alice"}
-	eu := map[string]string{"zone": "eu"}
+// refusedWithSignature starts the fixture's published run workflow as a person
+// whose origin carries sig, and requires that the step was refused with
+// errPersonRunNotSigned (or msg) and nothing was queued.
+func (f *runStepFixture) refusedWithSignature(t *testing.T, vw *workflow.VersionedWorkflow, sig *business.RunSignature, msg string) {
+	t.Helper()
+	origin := business.RunOrigin{Kind: business.RunOriginPerson, ID: "acct-alice", StartedAt: time.Now().UTC(), RunSignature: sig}
+	exec, err := f.startAs(vw, workflow.RunInitiator{Kind: workflow.RunInitiatorUser, ID: "alice"}, origin)
+	require.NoError(t, err)
+	waitExecution(t, exec)
+	require.Equal(t, workflow.StatusFailed, exec.GetStatus())
+	assert.Contains(t, exec.GetError(), msg)
+	for _, device := range []string{paramDeviceA, paramDeviceB} {
+		assert.Empty(t, f.queue.PeekForDevice(device), "nothing was queued")
+	}
+}
+
+// A person's run now whose signature is not over exactly the run the step starts,
+// or does not name every device it queues, is refused with nothing queued: an
+// unsigned entry of a person's run now must never reach a steward.
+func TestRunStep_PersonRunNotSignedForThisRunIsRefused(t *testing.T) {
 	for name, tc := range map[string]struct {
-		by     workflow.RunInitiator
-		kind   string
-		params map[string]string
-		mutate func(*business.RunSignature)
+		params  map[string]string
+		targets []string
+		mutate  func(*business.RunSignature)
 	}{
-		"signed over another parameter value": {user, business.RunOriginPerson, map[string]string{"zone": "us"}, nil},
-		"signed over another interpreter": {user, business.RunOriginPerson, eu,
+		"signed over another parameter value": {map[string]string{"zone": "us"}, []string{paramDeviceA, paramDeviceB}, nil},
+		"signed over another interpreter": {nil, []string{paramDeviceA, paramDeviceB},
 			func(s *business.RunSignature) { s.Shell = "powershell" }},
-		"signed over another script id": {user, business.RunOriginPerson, eu,
+		"signed over another script id": {nil, []string{paramDeviceA, paramDeviceB},
 			func(s *business.RunSignature) { s.ScriptID = "another-script" }},
-		"signed over another script hash": {user, business.RunOriginPerson, eu, func(s *business.RunSignature) {
+		"signed over another script hash": {nil, []string{paramDeviceA, paramDeviceB}, func(s *business.RunSignature) {
 			sum := sha256.Sum256([]byte("#!/bin/bash\necho other bytes\n"))
 			s.ScriptSHA256 = hex.EncodeToString(sum[:])
 		}},
-		"an API key's run": {workflow.RunInitiator{Kind: workflow.RunInitiatorAPIKey, ID: "key-1"}, business.RunOriginAPIKey, eu, nil},
-		"a run a script starts through the relay": {workflow.RunInitiator{Kind: workflow.RunInitiatorRelay, ID: "relay:dev-a:exec-1"},
-			business.RunOriginPerson, eu, nil},
+		"signed without the controller-filled names": {nil, []string{paramDeviceA, paramDeviceB},
+			func(s *business.RunSignature) { s.ControllerParameters = nil }},
+		"signed with another controller-filled name": {nil, []string{paramDeviceA, paramDeviceB},
+			func(s *business.RunSignature) { s.ControllerParameters = []string{"site", "zone"} }},
+		"signed with the DNA value as a signed value": {nil, []string{paramDeviceA, paramDeviceB}, func(s *business.RunSignature) {
+			s.Parameters["site"], s.ControllerParameters = "site-a", nil
+		}},
+		"a device the signature does not name": {nil, []string{paramDeviceA}, nil},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newRunStepFixture(t, true)
 			vw := f.publishedRunWorkflow(t)
-			sig := personRunSignature(f.libraryVersion(t, rsRunTenant, "inventory"), tc.params, paramDeviceA, paramDeviceB)
+			params := tc.params
+			if params == nil {
+				params = map[string]string{"zone": "eu"}
+			}
+			sig := personRunSignature(f.libraryVersion(t, rsRunTenant, "inventory"), params, tc.targets...)
 			if tc.mutate != nil {
 				tc.mutate(sig)
 			}
-			for device, e := range f.runWithSignature(t, vw, tc.by, tc.kind, sig) {
-				_, ok := e.PersonRunSignature()
-				assert.False(t, ok, device)
+			f.refusedWithSignature(t, vw, sig, "sign the run again; nothing was queued")
+		})
+	}
+}
+
+// A signature on a run that is not a person's run now (an API key's run, a run a
+// script starts through the relay, a workflow other than the script's own
+// script-run workflow) fails closed: the step is refused with nothing queued, never
+// queued without the signature.
+func TestRunStep_PersonRunSignatureOnAnotherRunIsRefused(t *testing.T) {
+	eu := map[string]string{"zone": "eu"}
+	for name, tc := range map[string]struct {
+		by   workflow.RunInitiator
+		kind string
+	}{
+		"an API key's run": {workflow.RunInitiator{Kind: workflow.RunInitiatorAPIKey, ID: "key-1"}, business.RunOriginAPIKey},
+		"a run a script starts through the relay": {workflow.RunInitiator{Kind: workflow.RunInitiatorRelay, ID: "relay:dev-a:exec-1"},
+			business.RunOriginPerson},
+		"a person's run with no account id": {workflow.RunInitiator{Kind: workflow.RunInitiatorUser, ID: "alice"}, business.RunOriginPerson},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newRunStepFixture(t, true)
+			vw := f.publishedRunWorkflow(t)
+			sig := personRunSignature(f.libraryVersion(t, rsRunTenant, "inventory"), eu, paramDeviceA, paramDeviceB)
+			id := "acct-alice"
+			if name == "a person's run with no account id" {
+				id = ""
+			}
+			origin := business.RunOrigin{Kind: tc.kind, ID: id, StartedAt: time.Now().UTC(), RunSignature: sig}
+			exec, err := f.startAs(vw, tc.by, origin)
+			require.NoError(t, err)
+			waitExecution(t, exec)
+			require.Equal(t, workflow.StatusFailed, exec.GetStatus())
+			assert.Contains(t, exec.GetError(), "sign the run again; nothing was queued")
+			for _, device := range []string{paramDeviceA, paramDeviceB} {
+				assert.Empty(t, f.queue.PeekForDevice(device), "nothing was queued")
 			}
 		})
 	}
@@ -148,15 +208,13 @@ func TestRunStep_WebAuthnPersonRunRecordsEachDevicesManifest(t *testing.T) {
 	assert.Empty(t, b.WebAuthnManifest, "the dispatcher sends a locked steward without one nothing")
 }
 
-// Without a manifest lookup a WebAuthn run signature is not recorded at all.
+// Without a manifest lookup a WebAuthn run signature cannot be carried: the step
+// is refused with nothing queued.
 func TestRunStep_WebAuthnPersonRunNeedsAManifestLookup(t *testing.T) {
 	f := newRunStepFixture(t, true)
 	vw := f.publishedRunWorkflow(t)
-	sig := personRunSignature(f.libraryVersion(t, rsRunTenant, "inventory"), map[string]string{"zone": "eu"}, paramDeviceA)
+	sig := personRunSignature(f.libraryVersion(t, rsRunTenant, "inventory"), map[string]string{"zone": "eu"}, paramDeviceA, paramDeviceB)
 	sig.Algorithm, sig.Value, sig.PublicKey = "", "", ""
 	sig.WebAuthnSignature = "Yw=="
-	for device, e := range f.runWithSignature(t, vw, workflow.RunInitiator{Kind: workflow.RunInitiatorUser, ID: "alice"}, business.RunOriginPerson, sig) {
-		_, ok := e.PersonRunSignature()
-		assert.False(t, ok, device)
-	}
+	f.refusedWithSignature(t, vw, sig, "no operator manifest lookup is configured; nothing was queued")
 }

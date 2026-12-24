@@ -58,6 +58,7 @@ import (
 	"github.com/go-webauthn/webauthn/webauthn"
 
 	"github.com/cfgis/cfgms/features/controller/fleet"
+	"github.com/cfgis/cfgms/features/controller/fleet/selector"
 	scriptmodule "github.com/cfgis/cfgms/features/modules/stdlib/script"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
@@ -114,6 +115,11 @@ type OperatorPayloadSignBeginRequest struct {
 	// library script (Epic #6900) instead of an inline payload: Content and Shell
 	// must then be empty, and the server builds them (signLibraryRunPayload).
 	LibraryRun *OperatorPayloadSignLibraryRun `json:"library_run,omitempty"`
+
+	// runTenant is set by the server, never decoded: the run tenant of a library_run
+	// (the tenant the execute names with ?tenant=, or the caller's), in which the
+	// selector resolves (runTenantTargets).
+	runTenant string
 }
 
 // OperatorPayloadSignLibraryRun names a run now of a library script to sign: the
@@ -167,44 +173,6 @@ type OperatorPayloadSignFinishResponse struct {
 	CredentialID      []byte `json:"credential_id"`
 }
 
-// signBeginTargets resolves the selector of a sign ceremony to the steward IDs its
-// envelope freezes, each authorized for the caller. A deregistered or revoked steward is
-// never one of them (fleet.Reachable). It writes the response and returns false on
-// refusal and when no steward matches.
-func (s *Server) signBeginTargets(w http.ResponseWriter, r *http.Request, selectorExpr string) ([]string, bool) {
-	const route = "POST /api/v1/operator-payload/sign/begin"
-	filter, rerr := s.resolveSelectorFilter(r, selectorExpr, route)
-	if rerr != nil {
-		s.writeSelectorResolveError(w, rerr)
-		return nil, false
-	}
-
-	results, err := s.fleetQuery.Search(r.Context(), filter)
-	if err != nil {
-		s.logger.Error("Operator-payload sign begin: fleet query failed",
-			"error", logging.SanitizeLogValue(err.Error()))
-		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to resolve targets", "INTERNAL_ERROR")
-		return nil, false
-	}
-	results = fleet.OnlyReachable(results)
-	if len(results) == 0 {
-		s.writeErrorResponse(w, http.StatusBadRequest,
-			"selector matched no stewards", "NO_TARGETS_MATCHED")
-		return nil, false
-	}
-	// The signed envelope authorizes a payload on every matched steward: each
-	// one's tenant must pass the caller's tenant decision, crossing included,
-	// before the target list is frozen into it (Issue #4665).
-	if !s.authorizeFleetTargets(w, r, results, route) {
-		return nil, false
-	}
-	targets := make([]string, 0, len(results))
-	for _, res := range results {
-		targets = append(targets, res.ID)
-	}
-	return targets, true
-}
-
 // handleOperatorPayloadSignBegin handles POST /api/v1/operator-payload/sign/begin.
 //
 // Resolves req.Selector to a frozen Targets list via the same tenant-scoped resolution as
@@ -241,48 +209,11 @@ func (s *Server) handleOperatorPayloadSignBegin(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	targets, ok := s.signBeginTargets(w, r, req.Selector)
+	envelope, ok := s.buildSignEnvelope(w, r, principal, req, "POST /api/v1/operator-payload/sign/begin")
 	if !ok {
 		return
 	}
-
-	// Blast-radius bound (Issue #3698): a hard reject at admission for the WebAuthn
-	// path too. No execution endpoint yet consumes a WebAuthn-signed envelope (S8 is
-	// the future dispatch story), so this ceremony's begin call — the point where
-	// Targets is resolved and frozen into the envelope that gets signed — is the
-	// earliest and only place today to enforce it: no signing credential exists yet
-	// at this point (the operator has not authenticated the assertion), so the audit
-	// record for a rejection here carries no credential_id, which is expected and
-	// correct — an operator attempting to exceed the bound is itself the signal,
-	// regardless of which passkey they would have used.
-	tenantID, _ := r.Context().Value(ctxkeys.TenantID).(string)
-	if maxTargets := s.resolveMaxTargetsForTenant(r.Context(), tenantID); len(targets) > maxTargets {
-		s.emitOperatorPayloadDispatchAudit(r.Context(), tenantID, principal.ID, string(req.Content),
-			"", targets, "", business.AuditResultDenied,
-			fmt.Sprintf("resolved target count %d exceeds tenant bound of %d", len(targets), maxTargets))
-		s.writeErrorResponse(w, http.StatusBadRequest,
-			fmt.Sprintf("resolved target count %d exceeds the maximum of %d targets allowed for this tenant", len(targets), maxTargets),
-			"BLAST_RADIUS_EXCEEDED")
-		return
-	}
-
-	nonce, err := generateOperatorPayloadSignNonce()
-	if err != nil {
-		s.logger.Error("Operator-payload sign begin: nonce generation failed",
-			"error", logging.SanitizeLogValue(err.Error()))
-		s.writeErrorResponse(w, http.StatusInternalServerError,
-			"Failed to generate nonce", "NONCE_ERROR")
-		return
-	}
-
-	envelope := operatorpayload.Envelope{
-		Content:          req.Content,
-		Shell:            req.Shell,
-		Targets:          targets,
-		Nonce:            nonce,
-		ExpiresAt:        time.Now().Add(operatorPayloadSignExpiryTTL),
-		ExecutionContext: req.ExecutionContext,
-	}
+	targets := envelope.Targets
 
 	// Domain-separated challenge preimage (operatorpayload.ChallengeHash): the hash is
 	// taken over a tagged message, never over bare CanonicalBytes, so an assertion
@@ -329,6 +260,75 @@ func (s *Server) handleOperatorPayloadSignBegin(w http.ResponseWriter, r *http.R
 		Envelope:     toSignedEnvelopeView(envelope),
 		EnvelopeHash: hex.EncodeToString(hash[:]),
 	})
+}
+
+// buildSignEnvelope builds the envelope a person signs for req: Targets resolved
+// from req.Selector (signEnvelopeTargets: for an inline payload the same
+// tenant-scoped resolution as POST /api/v1/fleet/resolve, for a library run the run
+// tenant's devices only), each matched steward's tenant authorized for the caller
+// (route names the request in the audit), the tenant's blast-radius bound applied
+// (the run tenant's for a library run), a server-generated Nonce and the ExpiresAt
+// the server sets. It writes the refusal and returns false.
+func (s *Server) buildSignEnvelope(w http.ResponseWriter, r *http.Request, principal *Principal, req OperatorPayloadSignBeginRequest,
+	route string) (operatorpayload.Envelope, bool) {
+	results, ok := s.signEnvelopeTargets(w, r, req, route)
+	if !ok {
+		return operatorpayload.Envelope{}, false
+	}
+	if len(results) == 0 {
+		s.writeErrorResponse(w, http.StatusBadRequest,
+			"selector matched no stewards", "NO_TARGETS_MATCHED")
+		return operatorpayload.Envelope{}, false
+	}
+	// The signed envelope authorizes a payload on every matched steward: each
+	// one's tenant must pass the caller's tenant decision, crossing included,
+	// before the target list is frozen into it (Issue #4665).
+	if !s.authorizeFleetTargets(w, r, results, route) {
+		return operatorpayload.Envelope{}, false
+	}
+	targets := make([]string, 0, len(results))
+	for _, res := range results {
+		targets = append(targets, res.ID)
+	}
+
+	// Blast-radius bound (Issue #3698): a hard reject where Targets is resolved and
+	// frozen into the envelope that gets signed, before any signing credential
+	// exists (the person has not signed yet), so the audit record for a rejection
+	// here carries no credential_id: an operator attempting to exceed the bound is
+	// itself the signal, whichever credential they would have used. The route that
+	// consumes the signature applies the bound again.
+	// A library run is bounded by its run tenant's bound, as its execute is.
+	tenantID, _ := r.Context().Value(ctxkeys.TenantID).(string)
+	if req.runTenant != "" {
+		tenantID = req.runTenant
+	}
+	if maxTargets := s.resolveMaxTargetsForTenant(r.Context(), tenantID); len(targets) > maxTargets {
+		s.emitOperatorPayloadDispatchAudit(r.Context(), tenantID, principal.ID, string(req.Content),
+			"", targets, "", business.AuditResultDenied,
+			fmt.Sprintf("resolved target count %d exceeds tenant bound of %d", len(targets), maxTargets))
+		s.writeErrorResponse(w, http.StatusBadRequest,
+			fmt.Sprintf("resolved target count %d exceeds the maximum of %d targets allowed for this tenant", len(targets), maxTargets),
+			"BLAST_RADIUS_EXCEEDED")
+		return operatorpayload.Envelope{}, false
+	}
+
+	nonce, err := generateOperatorPayloadSignNonce()
+	if err != nil {
+		s.logger.Error("Operator-payload envelope: nonce generation failed",
+			"error", logging.SanitizeLogValue(err.Error()))
+		s.writeErrorResponse(w, http.StatusInternalServerError,
+			"Failed to generate nonce", "NONCE_ERROR")
+		return operatorpayload.Envelope{}, false
+	}
+
+	return operatorpayload.Envelope{
+		Content:          req.Content,
+		Shell:            req.Shell,
+		Targets:          targets,
+		Nonce:            nonce,
+		ExpiresAt:        time.Now().Add(operatorPayloadSignExpiryTTL),
+		ExecutionContext: req.ExecutionContext,
+	}, true
 }
 
 // handleOperatorPayloadSignFinish handles POST /api/v1/operator-payload/sign/finish.
@@ -659,4 +659,78 @@ func (s *Server) recordSignFailure(key string) {
 func readAllAndClose(r *http.Request) ([]byte, error) {
 	defer func() { _ = r.Body.Close() }()
 	return io.ReadAll(r.Body)
+}
+
+// signEnvelopeTargets resolves req.Selector into the stewards an envelope names. A
+// library run (req.runTenant set) resolves it in its run tenant only
+// (runTenantTargets), as the run step selects its devices; any other payload
+// resolves it in the caller's tenant subtree (resolveSelectorFilter). A deregistered or
+// revoked steward is never one of them (fleet.OnlyReachable): naming only such stewards
+// matches nothing. It writes the refusal and returns false.
+func (s *Server) signEnvelopeTargets(w http.ResponseWriter, r *http.Request, req OperatorPayloadSignBeginRequest, route string) ([]fleet.StewardResult, bool) {
+	if req.runTenant != "" {
+		return s.runTenantTargets(w, r, req.Selector, req.runTenant)
+	}
+	filter, rerr := s.resolveSelectorFilter(r, req.Selector, route)
+	if rerr != nil {
+		s.writeSelectorResolveError(w, rerr)
+		return nil, false
+	}
+	results, err := s.fleetQuery.Search(r.Context(), filter)
+	if err != nil {
+		s.logger.Error("Operator-payload envelope: fleet query failed",
+			"error", logging.SanitizeLogValue(err.Error()))
+		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to resolve targets", "INTERNAL_ERROR")
+		return nil, false
+	}
+	return fleet.OnlyReachable(results), true
+}
+
+// runTenantTargets resolves selectorExpr into the stewards of runTenant only, as a
+// run now's script step selects its devices (features/workflow/nodes
+// runStepTargets): a selector that names a tenant is refused, the query is held to
+// runTenant exactly (never its subtree, so a person of a parent tenant who runs in
+// a child signs only the child's devices), and a device named with id: that is not
+// a device of runTenant is refused, never dropped. It writes the refusal and
+// returns false.
+func (s *Server) runTenantTargets(w http.ResponseWriter, r *http.Request, selectorExpr, runTenant string) ([]fleet.StewardResult, bool) {
+	if selectorExpr == "" {
+		s.writeErrorResponse(w, http.StatusBadRequest, "selector is required: use 'all' to match all stewards", "MISSING_SELECTOR")
+		return nil, false
+	}
+	filter, tenantPath, err := selector.Parse(selectorExpr)
+	switch {
+	case err != nil:
+		s.writeErrorResponse(w, http.StatusBadRequest, err.Error(), "INVALID_SELECTOR")
+		return nil, false
+	case tenantPath != "":
+		s.writeErrorResponse(w, http.StatusBadRequest,
+			"a library run selects devices inside its run tenant: the selector never names a tenant (use ?tenant= to run in another tenant)",
+			"INVALID_SELECTOR")
+		return nil, false
+	}
+	filter.TenantID = runTenant
+	results, err := s.fleetQuery.Search(r.Context(), filter)
+	if err != nil {
+		s.logger.Error("Library run envelope: fleet query failed",
+			"error", logging.SanitizeLogValue(err.Error()))
+		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to resolve targets", "INTERNAL_ERROR")
+		return nil, false
+	}
+	inTenant := make([]fleet.StewardResult, 0, len(results))
+	found := make(map[string]bool, len(results))
+	for _, res := range results {
+		if res.TenantID == runTenant {
+			inTenant = append(inTenant, res)
+			found[res.ID] = true
+		}
+	}
+	for _, id := range filter.IDs {
+		if !found[id] {
+			s.writeErrorResponse(w, http.StatusBadRequest,
+				"the selector names a device that is not a device of the run tenant", "NO_TARGETS_MATCHED")
+			return nil, false
+		}
+	}
+	return fleet.OnlyReachable(inTenant), true
 }
