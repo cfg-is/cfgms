@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Every controller node answers when a trigger's schedule is due next
+  (`schedule.next_execution`), also before its first run, and when it last started a run
+  (`schedule.last_execution`); `cfg workflow trigger list` and `show` and the web trigger
+  list show the next run (Epic #6490). Before, only the node that had fired the schedule
+  answered them.
 - Publishing a workflow names the published callers it stops, before the tap (Epic #6490).
   When a version is published again with other workflow bindings, `publish/begin` returns
   `stopped_callers`: the published workflows of the tenant that bind it, directly or through

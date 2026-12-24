@@ -953,7 +953,7 @@ func TestHandleListStewards_HTTPRegistration_NoDuplicates(t *testing.T) {
 	require.NoError(t, server.controllerService.RegisterSteward("dup-steward", "test-tenant", "addr-1", "registered"))
 	require.NoError(t, server.controllerService.RegisterSteward("dup-steward", "test-tenant", "addr-2", "quarantined"))
 
-	req := httptest.NewRequest("GET", "/api/v1/stewards", nil)
+	req := httptest.NewRequest("GET", "/api/v1/stewards?include_quarantined=true", nil)
 	req.Header.Set("X-API-Key", apiKey)
 	rec := httptest.NewRecorder()
 	server.router.ServeHTTP(rec, req)
@@ -963,7 +963,7 @@ func TestHandleListStewards_HTTPRegistration_NoDuplicates(t *testing.T) {
 		Data []StewardInfo `json:"data"`
 	}
 	require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
-	assert.Len(t, resp.Data, 1, "duplicate steward ID should produce exactly one entry")
+	require.Len(t, resp.Data, 1, "duplicate steward ID should produce exactly one entry")
 	assert.Equal(t, "quarantined", resp.Data[0].Status)
 }
 
@@ -3539,8 +3539,6 @@ func TestListStewards_SurfacesLostStatusFromStore(t *testing.T) {
 // fleet-query path sets TenantID and injects dna.attributes["tenant"] on each result.
 func TestHandleListStewards_FilteredPath_TenantIDPopulated(t *testing.T) {
 	server := setupTestServer(t)
-	// NewTestKey creates a "test-tenant"-scoped key, which sets filter.TenantID and
-	// drives the filtered (fleetQuery) code path.
 	apiKey := NewTestKey(t, server, []string{"steward:list"})
 
 	registerTestSteward(t, server.controllerService, map[string]string{
@@ -4000,7 +3998,6 @@ func TestListStewards_RootScopedSession_SeesAllTenants(t *testing.T) {
 
 // TestListStewards_NonRootAccount_NoCrossTenantLeakage verifies that a non-root
 // web (or API-key) session scoped to "msp-a" never sees stewards from "msp-b".
-// Uses TenantSubtree filtering (Issue #2919: buildFleetFilter switched from TenantID).
 func TestListStewards_NonRootAccount_NoCrossTenantLeakage(t *testing.T) {
 	server := setupTestServer(t)
 
@@ -4027,6 +4024,115 @@ func TestListStewards_NonRootAccount_NoCrossTenantLeakage(t *testing.T) {
 	require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
 	assert.Len(t, resp.Data, 1, "msp-a-scoped account must see only msp-a stewards")
 	assert.Equal(t, "msp-a", resp.Data[0].TenantID, "returned steward must be in msp-a")
+}
+
+// ---- List defaults of a tenant-scoped caller (Issue #7328) ----
+
+// newTenantDefaultsServer returns a server wired as in production and a steward:list key
+// of msp-a. The msp-a subtree holds one steward of each kind the list tells apart, and
+// s-child of client-1, which has a durable record only. The sibling tenant msp-b and the
+// parent tenant hold one active steward each.
+func newTenantDefaultsServer(t *testing.T) (*Server, string) {
+	t.Helper()
+	server := setupTestServer(t)
+	seedTenantTree(t, server)
+	st := wireSharedStewardStore(t, server)
+	server.controllerService.SetTenantAncestry(server.tenantManager.IsTenantAncestor)
+
+	for _, s := range []struct{ id, tenantID, status string }{
+		{"s-active", "msp-a", "active"},
+		{"s-lost", "msp-a", "lost"},
+		{"s-tampered", "msp-a", "tampered"},
+		{"s-gone", "msp-a", "deregistered"},
+		{"s-quarantined", "msp-a", "quarantined"},
+		{"s-hidden", "msp-a", "active"},
+		{"s-sibling", "msp-b", "active"},
+		{"s-parent", testRootTenantID, "active"},
+	} {
+		seedSteward(t, st, &business.StewardRecord{ID: s.id, TenantID: s.tenantID, Status: business.StewardStatus(s.status)})
+		require.NoError(t, server.controllerService.RegisterSteward(s.id, s.tenantID, "addr-"+s.id, s.status))
+	}
+	seedSteward(t, st, &business.StewardRecord{ID: "s-child", TenantID: "client-1", Status: business.StewardStatusActive})
+	require.Equal(t, http.StatusOK, patchVisibility(server, "s-hidden", true).Code)
+
+	return server, NewEphemeralTestKey(t, server, []string{"steward:list"}, "msp-a", 5*time.Minute)
+}
+
+// tenantDefaultRows are the rows msp-a lists by default on newTenantDefaultsServer, plus extra.
+func tenantDefaultRows(extra map[string]string) map[string]string {
+	rows := map[string]string{"s-active": "active", "s-lost": "lost", "s-tampered": "tampered", "s-child": "active"}
+	for id, status := range extra {
+		rows[id] = status
+	}
+	return rows
+}
+
+func TestHandleListStewards_TenantCaller_DefaultLeavesOutGoneQuarantinedAndHidden(t *testing.T) {
+	server, key := newTenantDefaultsServer(t)
+	want := tenantDefaultRows(nil)
+
+	assert.Equal(t, want, listedStatuses(t, server, key, ""))
+	assert.Equal(t, want, listedStatuses(t, server, key,
+		"?include_deregistered=false&include_quarantined=false&include_hidden=false"))
+
+	page := getStewardsPage(t, server, key, "?limit=200")
+	assert.Equal(t, want, statusByID(page.Stewards))
+	assert.Len(t, page.Stewards, len(want), "one row for each steward")
+	assert.Equal(t, 4, page.Total)
+
+	first := getStewardsPage(t, server, key, "?limit=1")
+	assert.Len(t, first.Stewards, 1)
+	assert.Equal(t, 4, first.Total, "total counts the rows of every page")
+}
+
+func TestHandleListStewards_TenantCaller_IncludeParamAddsItsOwnKind(t *testing.T) {
+	server, key := newTenantDefaultsServer(t)
+
+	for param, extra := range map[string]map[string]string{
+		"include_deregistered": {"s-gone": "deregistered"},
+		"include_quarantined":  {"s-quarantined": "quarantined"},
+		"include_hidden":       {"s-hidden": "active"},
+	} {
+		t.Run(param, func(t *testing.T) {
+			listed := listedStewards(t, server, key, "?"+param+"=true")
+			assert.Equal(t, tenantDefaultRows(extra), statusByID(listed))
+			for _, s := range listed {
+				assert.Equal(t, s.ID == "s-hidden", s.Hidden, "hidden of %s", s.ID)
+			}
+		})
+	}
+}
+
+func TestHandleListStewards_TenantCaller_FilteredListStaysInSubtree(t *testing.T) {
+	server, key := newTenantDefaultsServer(t)
+
+	listed := listedStatuses(t, server, key, "?status=any")
+	assert.NotContains(t, listed, "s-sibling")
+	assert.NotContains(t, listed, "s-parent")
+	assert.Equal(t, tenantDefaultRows(map[string]string{
+		"s-gone": "deregistered", "s-quarantined": "quarantined", "s-hidden": "active",
+	}), listed, "a filtered list returns every status")
+}
+
+// TestHandleListStewards_ExactTenantLock_LeavesOutChildTenants: a caller locked to
+// exactly its own tenant, as a relayed script run is, lists no child tenant's steward.
+func TestHandleListStewards_ExactTenantLock_LeavesOutChildTenants(t *testing.T) {
+	server, _ := newTenantDefaultsServer(t)
+	req := withTenant(httptest.NewRequest(http.MethodGet, "/api/v1/stewards", nil), "msp-a")
+	req = req.WithContext(ctxkeys.WithExactTenantLock(req.Context(), "msp-a"))
+
+	assert.Equal(t, map[string]string{"s-active": "active", "s-lost": "lost", "s-tampered": "tampered"},
+		statusByID(stewardRows(t, http.HandlerFunc(server.handleListStewards), req)))
+}
+
+// TestHandleListStewards_NoUsableScope_ListsNothing: a request that carries no tenant
+// scope is not taken for a root caller.
+func TestHandleListStewards_NoUsableScope_ListsNothing(t *testing.T) {
+	server, _ := newTenantDefaultsServer(t)
+	for _, query := range []string{"", "?status=any"} {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/stewards"+query, nil)
+		assert.Empty(t, stewardRows(t, http.HandlerFunc(server.handleListStewards), req), "query %q", query)
+	}
 }
 
 // ---- handleSetStewardVisibility tests (Issue #2918) ----

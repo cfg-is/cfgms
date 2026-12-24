@@ -811,7 +811,7 @@ func (tm *TriggerManagerImpl) GetTrigger(ctx context.Context, triggerID string) 
 	}
 
 	// Return a copy to prevent external modification
-	return readCopy(trigger), nil
+	return tm.answeredCopy(trigger), nil
 }
 
 // ListTriggers lists triggers with optional filtering
@@ -845,7 +845,7 @@ func (tm *TriggerManagerImpl) ListTriggers(ctx context.Context, filter *TriggerF
 
 		// Create a copy to prevent external modification; the ownerless marker is
 		// set on the copy so stored state is never mutated.
-		triggers = append(triggers, readCopy(trigger))
+		triggers = append(triggers, tm.answeredCopy(trigger))
 	}
 
 	return paginateTriggers(triggers, filter), nil
