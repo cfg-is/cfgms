@@ -611,3 +611,52 @@ func FuzzDecodeCursor(f *testing.F) {
 		}
 	})
 }
+
+// Entries that were lost before they reached the writer are counted in the gap
+// ahead of the next entry.
+func TestSkipIsReportedAsAGap(t *testing.T) {
+	dir := t.TempDir()
+	w, err := OpenWriter(dir, Limits{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = w.Close() })
+	require.NoError(t, w.Append(Entry{Time: time.Now(), Message: "a"}))
+	w.Skip(3)
+	require.NoError(t, w.Append(Entry{Time: time.Now(), Message: "b"}))
+
+	r, err := OpenReader(dir, ReaderOptions{})
+	require.NoError(t, err)
+	items, err := r.Next(10)
+	require.NoError(t, err)
+	require.Len(t, items, 3)
+	require.NotNil(t, items[1].Gap)
+	assert.Equal(t, uint64(3), items[1].Gap.Count)
+	assert.Equal(t, "b", items[2].Entry.Message)
+}
+
+// A read-only reader hands its position over to the reader that follows it.
+func TestPositionContinuesOnAnotherReader(t *testing.T) {
+	dir := t.TempDir()
+	w, err := OpenWriter(dir, Limits{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = w.Close() })
+	for _, m := range []string{"a", "b", "c"} {
+		require.NoError(t, w.Append(Entry{Time: time.Now(), Message: m}))
+	}
+	first, err := OpenReader(dir, ReaderOptions{ReadOnly: true})
+	require.NoError(t, err)
+	_, ok := first.Position()
+	assert.False(t, ok, "nothing was committed yet")
+	items, err := first.Next(2)
+	require.NoError(t, err)
+	require.NoError(t, first.Commit(items[1]))
+
+	second, err := OpenReader(dir, ReaderOptions{})
+	require.NoError(t, err)
+	at, ok := first.Position()
+	require.True(t, ok)
+	require.NoError(t, second.Commit(at))
+	items, err = second.Next(10)
+	require.NoError(t, err)
+	require.Len(t, items, 1)
+	assert.Equal(t, "c", items[0].Entry.Message)
+}

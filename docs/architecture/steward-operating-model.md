@@ -684,12 +684,19 @@ Log locations:
 - Windows: Windows Event Log and `C:\ProgramData\CFGMS\logs\`
 - macOS: System log and `/usr/local/var/log/cfgms/`
 
+A connected steward's own log is also read from the controller, with
+`cfg steward logs <selector>` or the console's Logs tab (see
+[Reading a steward's log](../administration/steward-management.md#reading-a-stewards-log) and
+[The log the controller reads](#the-log-the-controller-reads)). A steward that never
+registered has only the local log.
+
 ### Controller (When Connected)
 
 When connected to a controller, the steward also reports upstream:
 
 | Report | Timing | Content |
 |--------|--------|---------|
+| **Logs** | Within about 10 seconds; a backlog after a reconnect | The steward's log entries without secrets, how far the log has been sent, and gaps |
 | **Heartbeat** | Periodic (20 s base ± up to 10 s uniform jitter per tick; effective interval always in [20 s, 30 s)) | Health status, uptime |
 | **Launcher identity** | With each heartbeat, when launcher-managed | Launcher version, launcher SHA-256, state and target version of the most recent launcher change (see [Launcher Placement](#launcher-placement-epic-6896-adr-013-amendment-1)) |
 | **Convergence result** | After each convergence run | Per-resource compliance status, changes made, errors |
@@ -850,6 +857,35 @@ The steward writes structured logs using the file logging provider. This is the 
 Log level is controlled by the `CFGMS_LOG_LEVEL` environment variable (default `INFO`). Accepted values are `debug`, `info`, `warn`, and `error` (case-insensitive). Invalid or empty values fall back to `INFO`.
 
 Log directory is controlled by `CFGMS_LOG_DIR`. The three native installers set it automatically to the platform-conventional paths listed under *Log locations* above (Linux `/var/log/cfgms/` via the systemd unit's `Environment=` line, Windows `C:\ProgramData\CFGMS\logs\` via the service's registry `Environment` value, macOS `/usr/local/var/log/cfgms/` via the launchd plist's `EnvironmentVariables` dict) — an installed steward never falls back silently. A steward run bare (no installer — dev/manual/e2e) keeps the `/tmp/cfgms`-with-a-warning fallback.
+
+### The log the controller reads
+
+A steward keeps a second copy of its log for the controller, with secrets removed, and
+sends it over `LogStream` while it is connected. The local log files stay as they are.
+
+- **Store.** Entries go to numbered files in `outbox/steward` below `CFGMS_LOG_DIR`. The
+  directory never holds more than 16 MiB. When it is full, the oldest file is deleted, sent
+  or not. Without `CFGMS_LOG_DIR`, or when the store cannot be opened, the newest 1 MiB is
+  kept in memory instead and a restart loses what was not sent.
+- **Delivery.** An entry leaves the store only after the controller confirmed that it is
+  stored. A connection that ends in between makes the steward send the entry again; the
+  controller shows it once. A steward that was offline sends its backlog after it
+  reconnects, at most 50 frames a second, which leaves room for events under the
+  controller's limit of 100 a second for each steward.
+- **Completeness.** Each batch ends with the time up to which the log has been sent, also
+  when the steward had nothing to log. Entries that were deleted before they were sent are
+  reported as a gap with their number and time range.
+- **Secrets.** The steward removes secrets before an entry is kept and again before it is
+  sent: the registration token and every value read from or written to its secret store,
+  text that has the form of a secret (private keys, authorization values, tokens,
+  credentials in URLs), and values under names such as `password` or `api_key`. The
+  controller applies its own rules before it stores the entry. A secret that a program
+  prints as free text, that did not come from the secret store and has no recognisable
+  form cannot be recognised.
+- **Locked steward.** A steward that starts locked writes nothing to its data directory. It
+  keeps its log in memory, and sends it and what an earlier run left in the store over the
+  report-only link. One that is locked while it runs goes on as before.
+- **Standalone.** A steward without a controller keeps no copy.
 
 ## Controller-Connected Capabilities
 
