@@ -1285,9 +1285,9 @@ func (s *Server) storeStewardConfig(w http.ResponseWriter, r *http.Request, tena
 }
 
 // recordConfigUpdateDelivery records a durable sync_config outbox row for a
-// stored config update, issued by principal, and attempts delivery, adding command_id and
-// delivery_status to resp. It leaves resp untouched when no command store is
-// configured or the row fails to persist.
+// stored config update, issued by principal, and attempts delivery, adding command_id,
+// delivery_status and, when there is one, delivery_detail to resp. It leaves resp
+// untouched when no command store is configured or the row fails to persist.
 func (s *Server) recordConfigUpdateDelivery(r *http.Request, principal *Principal, stewardID, tenantID, stewardIDForLog string, resp map[string]any) {
 	if s.commandStore == nil {
 		return
@@ -1300,6 +1300,9 @@ func (s *Server) recordConfigUpdateDelivery(r *http.Request, principal *Principa
 	}
 	resp["command_id"] = rec.ID
 	resp["delivery_status"] = string(s.deliverConfigUpdate(r.Context(), rec, stewardID, stewardIDForLog))
+	if rec.DeliveryDetail != "" {
+		resp["delivery_detail"] = rec.DeliveryDetail
+	}
 }
 
 // newConfigUpdateRecord is the pending sync_config outbox row for a config update of
@@ -1317,27 +1320,42 @@ func newConfigUpdateRecord(issuedBy, stewardID, tenantID string) *business.Comma
 }
 
 // deliverConfigUpdate triggers the config sync for a recorded config update and
-// returns the delivery status written back to the record: delivered on success,
-// otherwise the record's initial (pending) status.
+// returns the record's resulting delivery status, which rec takes with its detail. After
+// a successful send that is pending, sent and waiting for the steward, or the steward's
+// answer when it came first (service.MarkSent). After a failed one it stays pending with
+// a code for the reason (service.MarkNotSent). A pending record is sent again when the
+// steward connects.
 func (s *Server) deliverConfigUpdate(ctx context.Context, rec *business.CommandRecord, stewardID, stewardIDForLog string) business.DeliveryStatus {
 	if s.commandPublisher == nil {
 		return rec.DeliveryStatus
 	}
 	if pubErr := s.commandPublisher.TriggerConfigSyncWithID(ctx, rec.ID, stewardID); pubErr != nil {
+		s.recordConfigUpdateNotSent(ctx, rec, stewardIDForLog, pubErr)
+		return rec.DeliveryStatus
+	}
+	status, err := service.MarkSent(ctx, s.commandStore, rec)
+	if err != nil {
+		s.logger.Warn("Failed to record that the config sync was sent",
+			"steward_id", stewardIDForLog, "error", logging.SanitizeLogValue(err.Error()))
+	}
+	return status
+}
+
+// recordConfigUpdateNotSent keeps rec pending with a code for the reason; the send error
+// itself goes to the log only. A steward that is not connected is an expected state, not a
+// fault, so it is logged at Debug.
+func (s *Server) recordConfigUpdateNotSent(ctx context.Context, rec *business.CommandRecord, stewardIDForLog string, sendErr error) {
+	if service.NeverSent(sendErr) {
+		s.logger.Debug("Config sync waits for the steward to connect",
+			"steward_id", stewardIDForLog, "error", logging.SanitizeLogValue(sendErr.Error()))
+	} else {
 		s.logger.Warn("Failed to trigger config sync after config update",
-			"steward_id", stewardIDForLog, "error", logging.SanitizeLogValue(pubErr.Error()))
-		if updErr := s.commandStore.UpdateDeliveryStatus(ctx, rec.ID, business.DeliveryStatusPending, logging.SanitizeLogValue(pubErr.Error())); updErr != nil {
-			s.logger.Warn("Failed to record delivery attempt failure",
-				"steward_id", stewardIDForLog, "error", logging.SanitizeLogValue(updErr.Error()))
-		}
-		return rec.DeliveryStatus
+			"steward_id", stewardIDForLog, "error", logging.SanitizeLogValue(sendErr.Error()))
 	}
-	if updErr := s.commandStore.UpdateDeliveryStatus(ctx, rec.ID, business.DeliveryStatusDelivered, ""); updErr != nil {
-		s.logger.Warn("Failed to record delivered status",
-			"steward_id", stewardIDForLog, "error", logging.SanitizeLogValue(updErr.Error()))
-		return rec.DeliveryStatus
+	if err := service.MarkNotSent(ctx, s.commandStore, rec, sendErr); err != nil {
+		s.logger.Warn("Failed to record delivery attempt failure",
+			"steward_id", stewardIDForLog, "error", logging.SanitizeLogValue(err.Error()))
 	}
-	return business.DeliveryStatusDelivered
 }
 
 // handleValidateConfig handles POST /api/v1/stewards/{id}/config/validate

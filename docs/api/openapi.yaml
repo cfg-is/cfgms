@@ -368,7 +368,15 @@ paths:
                           absent if no command store is configured.
                       delivery_status:
                         type: string
-                        enum: [pending, delivered]
+                        enum: [pending, acknowledged, rejected]
+                        description: >-
+                          Normally pending: the sync was sent and waits for the
+                          steward's confirmation.
+                      delivery_detail:
+                        type: string
+                        description: >-
+                          Why the delivery is in this status, for example
+                          sent_awaiting_steward. Absent when empty.
                   timestamp:
                     type: string
                     format: date-time
