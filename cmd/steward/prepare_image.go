@@ -140,6 +140,43 @@ func buildPrepareImageCommand() *cobra.Command {
 // prepareImage removes the enrolled identity from opts.CertStoreDir. It checks
 // every precondition before it stops the service or removes anything.
 func prepareImage(opts prepareImageOptions, svc imageService, in io.Reader, out io.Writer) error {
+	dir := opts.CertStoreDir
+	if err := checkImagePreconditions(dir, svc); err != nil {
+		return err
+	}
+	trustMode := storedTrustMode(dir) // read before the identity file is removed
+	plan, err := planImageRemoval(opts)
+	if err != nil {
+		return err
+	}
+	if len(plan.remove) == 0 {
+		_, _ = fmt.Fprintf(out, "There is nothing to remove: no enrolled identity found in %s.\n", dir)
+		return nil
+	}
+
+	printRemovalPlan(out, dir, plan, opts.DryRun)
+	printTrustNotes(out, trustMode)
+	if opts.DryRun {
+		return nil
+	}
+	if !opts.Yes && !confirmRemoval(in, out) {
+		return errors.New("aborted: nothing was removed")
+	}
+
+	_, _ = fmt.Fprintln(out, "Stopping the steward service...")
+	if err := svc.Stop(); err != nil {
+		return fmt.Errorf("failed to stop the steward service; nothing was removed: %w", err)
+	}
+	if err := applyRemovalPlan(plan, opts); err != nil {
+		return err
+	}
+	_, _ = fmt.Fprintf(out, "\nRemoved %d items. The steward service is stopped and still enabled; it was not started.\n", len(plan.remove))
+	_, _ = fmt.Fprintln(out, "Capture the image now. Each clone enrolls as a new device on first boot.")
+	return nil
+}
+
+// checkImagePreconditions returns why the image cannot be prepared, or nil.
+func checkImagePreconditions(dir string, svc imageService) error {
 	if !svc.IsElevated() {
 		return fmt.Errorf("prepare-image requires elevated privileges\n" +
 			"  Windows: right-click the binary and select 'Run as administrator'\n" +
@@ -155,29 +192,23 @@ func prepareImage(opts prepareImageOptions, svc imageService, in io.Reader, out 
 			"  a clone could not enroll without one: run 'cfgms-steward install --regtoken-file PATH' first")
 	}
 
-	dir := opts.CertStoreDir
 	if info, lerr := os.Lstat(dir); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("refusing to prepare %s: the certificate store directory is a symlink", dir)
 	}
+	return nil
+}
 
-	// Read the trust mode before the identity file is removed.
-	trustMode := ""
-	if id, lerr := loadIdentity(dir); lerr == nil && id != nil {
-		trustMode = id.TrustMode
+// storedTrustMode returns the trust mode of the stored identity, "" when there is none.
+func storedTrustMode(dir string) string {
+	if id, err := loadIdentity(dir); err == nil && id != nil {
+		return id.TrustMode
 	}
+	return ""
+}
 
-	plan, err := planImageRemoval(opts)
-	if err != nil {
-		return err
-	}
-
-	if len(plan.remove) == 0 {
-		_, _ = fmt.Fprintf(out, "There is nothing to remove: no enrolled identity found in %s.\n", dir)
-		return nil
-	}
-
+func printRemovalPlan(out io.Writer, dir string, plan *identityRemovalPlan, dryRun bool) {
 	verb := "Will remove"
-	if opts.DryRun {
+	if dryRun {
 		verb = "Would remove (dry run)"
 	}
 	_, _ = fmt.Fprintf(out, "%s from %s:\n", verb, dir)
@@ -188,46 +219,36 @@ func prepareImage(opts prepareImageOptions, svc imageService, in io.Reader, out 
 	for _, p := range plan.leftInPlace {
 		_, _ = fmt.Fprintf(out, "  left in place (unexpected subdirectory): %s\n", p)
 	}
-	printTrustNotes(out, trustMode)
+}
 
-	if opts.DryRun {
-		return nil
+// confirmRemoval asks for a yes; anything else, or no answer, is a no.
+func confirmRemoval(in io.Reader, out io.Writer) bool {
+	_, _ = fmt.Fprint(out, "Stop the steward service and remove the identity above? [y/N]: ")
+	answer, _ := bufio.NewReader(in).ReadString('\n')
+	switch strings.ToLower(strings.TrimSpace(answer)) {
+	case "y", "yes":
+		return true
 	}
+	return false
+}
 
-	if !opts.Yes {
-		_, _ = fmt.Fprint(out, "Stop the steward service and remove the identity above? [y/N]: ")
-		answer, _ := bufio.NewReader(in).ReadString('\n')
-		switch strings.ToLower(strings.TrimSpace(answer)) {
-		case "y", "yes":
-		default:
-			return errors.New("aborted: nothing was removed")
-		}
-	}
-
-	_, _ = fmt.Fprintln(out, "Stopping the steward service...")
-	if err := svc.Stop(); err != nil {
-		return fmt.Errorf("failed to stop the steward service; nothing was removed: %w", err)
-	}
-
+// applyRemovalPlan removes the device keys and then what the plan lists.
+func applyRemovalPlan(plan *identityRemovalPlan, opts prepareImageOptions) error {
 	// Device keys go first, from every backend. A key held in a TPM or Secure
 	// Enclave has no file in the plan, yet left in place it would be reloaded
 	// on the next start and the image would keep this machine's DeviceID.
-	if err := removeDeviceKeys(dir); err != nil {
+	if err := removeDeviceKeys(opts.CertStoreDir); err != nil {
 		return fmt.Errorf("removed 0 of %d items before failing: %w", len(plan.remove), err)
 	}
-	removed := 0
-	keyPath := filepath.Join(dir, identity.StoredKeyFileName())
-	for _, p := range plan.remove {
-		if p != keyPath {
-			if err := removePlanned(p, opts.LogOutbox); err != nil {
-				return fmt.Errorf("removed %d of %d items before failing: %w", removed, len(plan.remove), err)
-			}
+	keyPath := filepath.Join(opts.CertStoreDir, identity.StoredKeyFileName())
+	for i, p := range plan.remove {
+		if p == keyPath {
+			continue // went with the device keys
 		}
-		removed++
+		if err := removePlanned(p, opts.LogOutbox); err != nil {
+			return fmt.Errorf("removed %d of %d items before failing: %w", i, len(plan.remove), err)
+		}
 	}
-
-	_, _ = fmt.Fprintf(out, "\nRemoved %d items. The steward service is stopped and still enabled; it was not started.\n", removed)
-	_, _ = fmt.Fprintln(out, "Capture the image now. Each clone enrolls as a new device on first boot.")
 	return nil
 }
 

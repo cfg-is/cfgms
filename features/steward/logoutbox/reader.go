@@ -245,6 +245,11 @@ func (s *scan) segment(dir string, n uint64, offset int64, final bool) error {
 	}
 	defer func() { _ = f.Close() }()
 	lines := newLineReader(f, offset, s.left)
+	return s.lines(&lines, final)
+}
+
+// lines takes what lines returns, until the scan has enough.
+func (s *scan) lines(lines *lineReader, final bool) error {
 	for len(s.items) < s.limit {
 		line, size, complete, err := lines.next()
 		if err != nil {
