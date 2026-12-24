@@ -1776,7 +1776,7 @@ be public, and keeps every other item private.
   `<!-- private-security-draft -->` is never started and never set to
   `Ready` by `/orc` until the tooling can build a private item. It is not
   listed under `Needs a person` either: it waits for the tooling, not for a
-  decision.
+  decision. Only the founder makes a private item public.
   List each other one under `Needs a person` as "legacy private draft <ITEM_ID>:
   Reeve or the founder decides (to publish: Reeve runs techlead with
   `--release-private` after the founder's yes)", one time (see the record
