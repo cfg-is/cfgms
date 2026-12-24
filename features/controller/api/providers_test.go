@@ -18,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
+	"github.com/cfgis/cfgms/pkg/storage/interfaces/timeseries"
 	_ "github.com/cfgis/cfgms/pkg/storage/providers/blobstore/filesystem" // register filesystem blob provider for installer tests
 	"github.com/cfgis/cfgms/pkg/storage/providers/database"
 	"github.com/cfgis/cfgms/pkg/storage/providers/flatfile"
@@ -59,6 +60,16 @@ func newTestSQLiteStewardStoreAt(t *testing.T, path string) business.StewardStor
 	require.NoError(t, err, "creating sqlite steward store")
 	// Registered after t.TempDir(), so it runs first (LIFO) and releases the
 	// file handle before the directory is removed (required on Windows).
+	t.Cleanup(func() { _ = st.Close() })
+	return st
+}
+
+// newTestSQLiteLogStore returns a real SQLite LogStore with the given limits.
+func newTestSQLiteLogStore(t *testing.T, limits timeseries.LogLimits) timeseries.LogStore {
+	t.Helper()
+	st, err := sqliteprovider.NewSQLiteProvider("").CreateLogStore(map[string]interface{}{
+		"path": filepath.Join(t.TempDir(), "logs.db"), timeseries.LogLimitsConfigKey: limits})
+	require.NoError(t, err, "creating sqlite log store")
 	t.Cleanup(func() { _ = st.Close() })
 	return st
 }
