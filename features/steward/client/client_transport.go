@@ -3883,8 +3883,8 @@ func (c *TransportClient) renewDataPlane(ctx context.Context, session dataplaneI
 
 // waitControlStream blocks until the control connection is up and reports true,
 // or false when ctx ends, the client disconnects or it enters report-only first.
-// It must see the connection up twice in a row: the provider's state still shows
-// the old connection for a moment after a re-dial was asked for.
+// It must see the connection up twice in a row: a refusal arrives only on the first
+// receive, so a stream that just opened can still be refused.
 func (c *TransportClient) waitControlStream(ctx context.Context) bool {
 	ticker := time.NewTicker(controlStreamPoll)
 	defer ticker.Stop()
