@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"sync"
+	"time"
 )
 
 // Memory is a store held in memory: a ring bounded by the size its entries would
@@ -23,6 +24,7 @@ type Memory struct {
 	cur     cursor
 	closed  bool
 	owner   string
+	since   time.Time // From of a gap when nothing was read yet
 }
 
 type memoryEntry struct {
@@ -48,8 +50,11 @@ func NewMemory(maxBytes int64) *Memory {
 		// crypto/rand.Read does not fail on supported systems.
 		panic(fmt.Sprintf("logoutbox: %v", err))
 	}
-	return &Memory{epoch: epoch, max: int(maxBytes)}
+	return &Memory{epoch: epoch, max: int(maxBytes), since: time.Now().UTC()}
 }
+
+// Epoch is the name of this ring, which no other one has.
+func (m *Memory) Epoch() string { return m.epoch }
 
 // Append stores e, evicting the oldest entries to make room.
 func (m *Memory) Append(e Entry) error {
@@ -85,11 +90,14 @@ func (m *Memory) pop() {
 }
 
 // Next returns up to limit items after the cursor without moving it.
-func (m *Memory) Next(limit int) ([]Item, error) {
+func (m *Memory) Next(limit int) (Batch, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var items []Item
 	at := m.cur
+	if at.Time.IsZero() {
+		at.Time = m.since
+	}
 	for _, e := range m.entries {
 		if len(items) >= limit {
 			break
@@ -99,7 +107,7 @@ func (m *Memory) Next(limit int) ([]Item, error) {
 		items = appendItems(items, limit, at, cursor{}, cursor{}, rec, 0)
 		at = cursor{Epoch: rec.Epoch, Seq: rec.Seq, Time: rec.Time}
 	}
-	return items, nil
+	return Batch{Items: items, More: len(items) >= limit}, nil
 }
 
 // Commit moves the cursor past item and frees what is behind it.
@@ -131,7 +139,7 @@ func (m *Memory) Bind(owner string) error {
 	if previous == "" || previous == owner {
 		return nil
 	}
-	m.cur = cursor{Epoch: m.epoch, Seq: m.seq}
+	m.cur = cursor{Epoch: m.epoch, Seq: m.seq, Time: time.Now().UTC()}
 	if len(m.entries) == 0 {
 		return nil
 	}

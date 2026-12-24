@@ -28,6 +28,9 @@ type drops struct {
 	Epoch string    `json:"epoch"`
 	Seq   uint64    `json:"seq"` // 0: nothing was lost yet
 	Time  time.Time `json:"time"`
+	// Since is when the store was created: a loss before the first entry that was
+	// read lies after it.
+	Since time.Time `json:"since"`
 }
 
 func encodeDrops(d drops) ([]byte, error) {
@@ -125,9 +128,13 @@ func (w *Writer) saveDrops(at time.Time) error {
 	if at.IsZero() {
 		at = time.Now().UTC()
 	}
-	d := drops{Epoch: w.epoch, Seq: w.seq, Time: at}
-	if err := updateDrops(w.dir, d); err != nil {
-		return createDrops(w.dir, d)
+	w.lost = drops{Epoch: w.epoch, Seq: w.seq, Time: at, Since: w.lost.Since}
+	return w.writeDrops()
+}
+
+func (w *Writer) writeDrops() error {
+	if err := updateDrops(w.dir, w.lost); err != nil {
+		return createDrops(w.dir, w.lost)
 	}
 	return nil
 }

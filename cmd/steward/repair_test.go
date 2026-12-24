@@ -1004,6 +1004,25 @@ func TestRepair_DiscardsExposedTrustMaterial(t *testing.T) {
 	assert.Empty(t, after.SigningCertPEM)
 }
 
+// The log kept for the controller has its own way there, and may be that of an
+// earlier identity.
+func TestRepairFlush_LeavesTheOutboxOut(t *testing.T) {
+	p := repairPaths{dataDir: t.TempDir(), logDir: t.TempDir()}
+	prev := repairPathsResolver
+	repairPathsResolver = func() repairPaths { return p }
+	t.Cleanup(func() { repairPathsResolver = prev })
+	for _, name := range []string{"steward.log", filepath.Join("old", "steward.log"), filepath.Join("outbox", "steward", "1.log")} {
+		path := filepath.Join(p.logDir, name)
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
+		require.NoError(t, os.WriteFile(path, []byte("text of "+name), 0o600))
+	}
+	var got []string
+	for _, e := range flushEntries(repairAssessment{Codes: []string{cpTypes.ReasonCodeRepairLossLocalLogs}}, "r1") {
+		got = append(got, e.GetMessage())
+	}
+	assert.ElementsMatch(t, []string{"text of steward.log", "text of " + filepath.Join("old", "steward.log")}, got)
+}
+
 func TestAssessRepairLoss_NothingLostWhenEverythingIsReadable(t *testing.T) {
 	p := repairPaths{dataDir: t.TempDir(), certStoreDir: t.TempDir(), logDir: t.TempDir()}
 	require.NoError(t, os.WriteFile(filepath.Join(p.logDir, "a.log"), []byte("x"), 0o600))

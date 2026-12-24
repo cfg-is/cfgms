@@ -57,6 +57,12 @@ From the certificate store directory (`/var/lib/cfgms/steward/certs` on Linux,
 | `ca/` | The local certificate-store CA and its key. |
 | `<serial>/` | Each issued mTLS credential: `cert.pem`, `chain.pem`, `key.pem`, `metadata.json`. |
 
+From the steward log directory:
+
+| Item | Holds |
+|------|-------|
+| `outbox/` | The log that was not sent to the controller yet. Without its removal every clone would send it. The other log files stay. |
+
 Removal never follows symlinks, and the command refuses a certificate store
 directory that is itself a symlink.
 

@@ -12,13 +12,18 @@
 //   - cursor.json, the reader's position;
 //   - owner, whose log this is. For another owner the reader discards what is
 //     stored (Bind);
-//   - drops, the last entry that was lost. It has a fixed size and is overwritten
-//     in place, which also works on a full disk.
+//   - drops, the last entry that was lost, and when the store was created. It has
+//     a fixed size and is overwritten in place, which also works on a full disk.
 //
 // The writer evicts the oldest segments, read or not, so that the directory never
 // exceeds Limits.MaxBytes. Every entry has a sequence number, also one that was
 // dropped, so the reader reports what is missing as a Gap. With the drops file it
 // does so also when no entry follows the lost one.
+//
+// One Next reads a bounded amount, whatever lies in the directory, and Batch.More
+// says whether the store was read to its end. Files that are deleted while a writer
+// uses them are noticed within about a second of logging: the writer starts a new
+// segment, and the reader reports the loss, or an error until there is one.
 //
 // On Unix the directory and its files must belong to the user of the process.
 // Numbers from files that leave no room to continue are not used.

@@ -715,6 +715,7 @@ func runStewardInternal(ctx context.Context, regToken, controllerURL, configPath
 	defer stewardLogs.close()
 	ctx = withStewardLog(ctx, stewardLogs)
 	consoleLogger := logging.NewConsoleLogger(logLevelFromEnv(), stewardLogs.keep)
+	stewardLogs.markRun(os.Getenv(version.EnvLauncherLogDir), consoleLogger)
 	latch, regToken := lockDownDataDirAtStart(regToken, consoleLogger)
 
 	// ── File logging provider ─────────────────────────────────────────────────
@@ -767,6 +768,7 @@ func connectAndRun(ctx context.Context, regToken, controllerURL, configPath stri
 	// running until a token appears or an identity is stored.
 	regToken, storedID, waitErr := resolveStartupIdentity(ctx, regToken, configPath, logger)
 	stewardLogFrom(ctx).addSecret(regToken)
+	stewardLogFrom(ctx).bindStored(storedID, logger)
 	if regToken == "" && storedID == nil {
 		return true, "", runStandaloneOrStop(ctx, configPath, waitErr, logger)
 	}

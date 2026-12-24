@@ -25,8 +25,8 @@ type Entry struct {
 }
 
 // Gap stands for entries that are missing from the store. From is the time of
-// the last entry before the gap (zero when there is none), To the time of the
-// first entry after it, or of the last one lost when nothing follows. Count is 0
+// the last entry before the gap, or that of the store's creation when there is
+// none, To the time of the first entry after it, or of the last one lost when nothing follows. Count is 0
 // when it is not known how many there are.
 type Gap struct {
 	From  time.Time
@@ -53,14 +53,22 @@ type Appender interface {
 	Close() error
 }
 
+// Batch is what one Next returns.
+type Batch struct {
+	Items []Item
+	// More is false only when the store was read to its end, so that nothing
+	// stored before the call is left. Items may be empty with More set.
+	More bool
+}
+
 // Source is the reading side of a store.
 type Source interface {
 	// Next returns up to max items after the cursor without moving it. With an
 	// error it still returns the items it read before it; more may be missing.
-	Next(max int) ([]Item, error)
+	Next(max int) (Batch, error)
 	// Commit moves the cursor past item. It never moves the cursor back.
 	Commit(item Item) error
-	// Pending reports whether Next has anything to return.
+	// Pending reports whether Next has, or may later have, something to return.
 	Pending() bool
 	// Bind says whose log this is. The first owner takes what is stored; another
 	// one never gets it: it is discarded, and Bind returns ErrDiscarded once.
@@ -226,8 +234,9 @@ type cursor struct {
 	Seq     uint64    `json:"seq"`
 	Time    time.Time `json:"time"`
 
-	// unknown marks a cursor that replaces an unreadable one: the last sequence
-	// number is not known, so the first entry reveals no gap.
+	// unknown marks a cursor without a last sequence number, because the cursor
+	// file was unreadable or entries were passed over unread: the first entry
+	// reveals no gap.
 	unknown bool
 }
 
@@ -241,7 +250,14 @@ func decodeCursor(data []byte) (cursor, bool) {
 	if c.Offset < 0 || c.Segment > maxCounter || c.Seq > maxCounter || len(c.Epoch) > maxEpochBytes {
 		return cursor{}, false
 	}
+	// A cursor that read something has its number.
+	c.unknown = c.Segment > 0 && c.Seq == 0
 	return c, true
+}
+
+// samePlace reports whether both cursors are behind the same item.
+func samePlace(a, b cursor) bool {
+	return a.Segment == b.Segment && a.Offset == b.Offset && a.Epoch == b.Epoch && a.Seq == b.Seq
 }
 
 // missing is the number of entries lost between prev and the entry numbered seq,

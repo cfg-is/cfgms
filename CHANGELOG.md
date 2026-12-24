@@ -30,10 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   why a resource failed without access to the device (Epic #7443). While the controller cannot be
   reached the log waits in a store of at most 16 MiB in `outbox` below `CFGMS_LOG_DIR` and is sent
   after the reconnect; when the store is full the oldest entries go and the answer shows a gap. A
-  locked steward sends its log too and writes nothing to disk. Known secret values, values of
-  fields and keys that name a secret, and texts with the shape of a credential are removed before
-  an entry is stored. `uninstall --purge` removes the log that waits. Upgrade the controller
-  first: a steward keeps its log until the controller can take it.
+  locked steward sends its log too and writes nothing to its data directory. Known secret values,
+  values of fields and keys that name a secret, and texts with the shape of a credential are
+  removed before an entry is stored. `uninstall --purge` removes the log that waits. Upgrade the
+  controller first: a steward keeps its log until the controller can take it.
 - The launcher keeps a log of the versions it starts, how each one ended and what it rolled back,
   and the steward sends it to the controller as source `launcher` (Epic #7443). So the reason of a
   failed upgrade can be read from the controller. The log waits in at most 2 MiB in `launcher-log`

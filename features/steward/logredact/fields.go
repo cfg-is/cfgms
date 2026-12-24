@@ -15,14 +15,16 @@ import (
 const maxDepth = 8
 
 // Fields returns a copy of fields without secrets: the value of a sensitive key
-// (the rules of pkg/audit) is removed whole, every other passes String.
+// (the rules of pkg/audit), and that of "value" next to a "name" or "key" field
+// with a sensitive name, is removed whole; every other passes String.
 func (r *Redactor) Fields(fields map[string]string) map[string]string {
 	if fields == nil {
 		return nil
 	}
 	out := make(map[string]string, len(fields))
+	named := namesSecret(fields)
 	for key, value := range fields {
-		if sensitiveKey(key) {
+		if sensitiveKey(key) || named && isValueKey(key) {
 			value = Placeholder
 		} else {
 			value = r.String(value)
@@ -40,15 +42,16 @@ func (r *Redactor) Any(fields map[string]interface{}) map[string]string {
 		return nil
 	}
 	out := make(map[string]string, len(fields))
+	named := namesSecret(fields)
 	for key, value := range fields {
-		r.flatten(out, key, value, 0)
+		r.flatten(out, key, value, 0, named && isValueKey(key))
 	}
 	return out
 }
 
-func (r *Redactor) flatten(out map[string]string, key string, value any, depth int) {
+func (r *Redactor) flatten(out map[string]string, key string, value any, depth int, secret bool) {
 	name := r.String(key)
-	if sensitiveKey(key) || depth > maxDepth {
+	if secret || sensitiveKey(key) || depth > maxDepth {
 		out[name] = Placeholder
 		return
 	}
@@ -59,8 +62,9 @@ func (r *Redactor) flatten(out map[string]string, key string, value any, depth i
 		if len(v) == 0 {
 			out[name] = "{}"
 		}
+		named := namesSecret(v)
 		for child, inner := range v {
-			r.flatten(out, key+"."+child, inner, depth+1)
+			r.flatten(out, key+"."+child, inner, depth+1, named && isValueKey(child))
 		}
 	default:
 		var buf bytes.Buffer
@@ -84,8 +88,9 @@ func (r *Redactor) tree(value any, depth int) any {
 		return r.String(v)
 	case map[string]any:
 		out := make(map[string]any, len(v))
+		named := namesSecret(v)
 		for key, inner := range v {
-			if sensitiveKey(key) {
+			if sensitiveKey(key) || named && isValueKey(key) {
 				out[r.String(key)] = Placeholder
 			} else {
 				out[r.String(key)] = r.tree(inner, depth+1)

@@ -61,6 +61,12 @@ func purgeRegistrationToken(purge bool) error {
 	return nil
 }
 
+// LogOutboxPath returns the directory of the log that the controller does not have
+// yet, in the log directory of an installed service.
+func LogOutboxPath() string {
+	return filepath.Join(platformLogDir(), logoutbox.DirName)
+}
+
 // purgeLogOutbox removes the log that the controller does not have yet from below
 // logDir when purge is true. It belongs to the identity of this install; the
 // local log files stay. A link in its place is removed, not followed.

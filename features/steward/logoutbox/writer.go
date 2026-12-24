@@ -52,6 +52,8 @@ type Writer struct {
 	f        *os.File // open on the last of segments, or nil
 	dropped  uint64
 	closed   bool
+	lost     drops     // what the drops file holds
+	checked  time.Time // when f was last compared with its path
 }
 
 var _ Appender = (*Writer)(nil)
@@ -99,6 +101,10 @@ func (w *Writer) load() error {
 	if err := w.loadSegments(); err != nil {
 		return err
 	}
+	// The limits may be smaller than what an earlier writer used, and files may
+	// have been planted. This comes first, so that only the bound is read below. A
+	// removal that fails is tried again by Append, which drops rather than grows.
+	w.evict(0)
 	continuable := w.loadSequence()
 
 	// A cursor past the end of the data means a power loss took lines that were
@@ -112,9 +118,6 @@ func (w *Writer) load() error {
 	if continuable && (c.Segment != w.lastN || c.Offset <= w.segments[len(w.segments)-1].size) {
 		w.continueLast()
 	}
-	// The limits may be smaller than what an earlier writer used. A removal that
-	// fails here is tried again by Append, which drops rather than grows.
-	w.evict(0)
 	return nil
 }
 
@@ -122,11 +125,23 @@ func (w *Writer) load() error {
 // makes the drops file when there is no valid one. A failure must not keep the log
 // from the disk: the file is tried again at the next loss.
 func (w *Writer) loadDrops() uint64 {
-	lost, ok := readDrops(w.dir)
-	if !ok {
-		_ = createDrops(w.dir, drops{Epoch: w.epoch})
+	w.lost, _ = readDrops(w.dir)
+	if w.lost.Since.IsZero() {
+		w.lost.Since = time.Now().UTC()
+		_ = w.writeDrops()
 	}
-	return lost.Seq
+	return w.lost.Seq
+}
+
+// Since says that the store holds the log from t on, when that is earlier than its
+// creation: the entries that follow were kept elsewhere until now.
+func (w *Writer) Since(t time.Time) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if t.Before(w.lost.Since) {
+		w.lost.Since = storable(t.UTC())
+		_ = w.writeDrops() // tried again at the next loss
+	}
 }
 
 func (w *Writer) loadSegments() error {
@@ -141,7 +156,7 @@ func (w *Writer) loadSegments() error {
 			_ = os.Remove(segmentPath(w.dir, n))
 			continue
 		}
-		w.lastN = n
+		w.lastN = max(w.lastN, n)
 		info, err := os.Lstat(segmentPath(w.dir, n))
 		if err != nil || !info.Mode().IsRegular() {
 			continue
@@ -153,10 +168,13 @@ func (w *Writer) loadSegments() error {
 }
 
 // loadSequence takes the number of the newest valid line and reports whether
-// the last segment ends in a complete line and has room.
+// the last segment ends in a complete line and has room. It reads about MaxBytes
+// at most, also when segments could not be removed.
 func (w *Writer) loadSequence() (continuable bool) {
-	for i := len(w.segments) - 1; i >= 0; i-- {
+	left := w.limits.MaxBytes
+	for i := len(w.segments) - 1; i >= 0 && left > 0; i-- {
 		s := w.segments[i]
+		left -= s.size
 		seq, complete, ok := scanSegment(segmentPath(w.dir, s.n))
 		if i == len(w.segments)-1 {
 			continuable = ok && complete && s.n == w.lastN && s.size < w.limits.SegmentBytes
@@ -190,7 +208,7 @@ func scanSegment(path string) (seq uint64, complete, ok bool) {
 		return 0, false, false
 	}
 	defer func() { _ = f.Close() }()
-	lines := newLineReader(f, 0)
+	lines := newLineReader(f, 0, maxSegmentBytes)
 	complete = true
 	for {
 		line, n, done, err := lines.next()
@@ -214,6 +232,7 @@ func (w *Writer) Append(e Entry) error {
 	if w.closed {
 		return ErrClosed
 	}
+	w.checkFile()
 	// A dropped entry keeps its number: the hole is what the reader reports.
 	w.seq++
 	limit := int(min(w.limits.SegmentBytes/4, maxLineBytes))
@@ -243,6 +262,43 @@ func (w *Writer) Append(e Entry) error {
 		return w.drop(e.Time, err)
 	}
 	return nil
+}
+
+// checkFile looks, at most once a second, whether the open segment is still in the
+// directory. When somebody deleted it, what was in it is lost and what is written
+// now would be too: the directory is made again, and a new segment follows.
+func (w *Writer) checkFile() {
+	if time.Since(w.checked) < time.Second {
+		return
+	}
+	w.checked = time.Now()
+	if !w.isGone() {
+		return
+	}
+	w.closeSegment()
+	w.segments, w.total = nil, 0
+	// What cannot be repaired here makes the next write fail, which is a loss that
+	// is recorded.
+	_ = prepareDir(w.dir)
+	_ = w.loadSegments()
+	if w.seq > 0 {
+		_ = w.saveDrops(w.checked)
+	} else {
+		_ = w.writeDrops()
+	}
+}
+
+func (w *Writer) isGone() bool {
+	if w.f == nil {
+		_, err := os.Lstat(w.dir)
+		return errors.Is(err, os.ErrNotExist)
+	}
+	open, err := w.f.Stat()
+	if err != nil {
+		return false
+	}
+	named, err := os.Lstat(segmentPath(w.dir, w.lastN))
+	return errors.Is(err, os.ErrNotExist) || (err == nil && !os.SameFile(open, named))
 }
 
 // cutBack removes the n bytes of a partial line from the open segment, so that the

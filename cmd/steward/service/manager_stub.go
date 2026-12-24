@@ -22,6 +22,16 @@ func platformCACertPath() string {
 	return p
 }
 
+// platformLogDir returns the steward log directory, respecting
+// CFGMS_INSTALL_PREFIX for test isolation.
+func platformLogDir() string {
+	const p = "/var/log/cfgms"
+	if prefix := os.Getenv("CFGMS_INSTALL_PREFIX"); prefix != "" {
+		return filepath.Join(prefix, p)
+	}
+	return p
+}
+
 func newManager(binaryPath string) Manager {
 	return &stubManager{}
 }

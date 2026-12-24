@@ -26,6 +26,7 @@ import (
 	transportpb "github.com/cfgis/cfgms/api/proto/transport"
 	"github.com/cfgis/cfgms/features/steward/client"
 	"github.com/cfgis/cfgms/features/steward/commands"
+	"github.com/cfgis/cfgms/features/steward/logoutbox"
 	"github.com/cfgis/cfgms/features/steward/registration"
 	"github.com/cfgis/cfgms/pkg/cert"
 	cpTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
@@ -1005,17 +1006,34 @@ func flushEntries(a repairAssessment, repairID string) []*transportpb.LogEntry {
 		}
 	}
 	if slices.Contains(a.Codes, cpTypes.ReasonCodeRepairLossLocalLogs) && paths.logDir != "" {
-		_ = filepath.WalkDir(paths.logDir, func(path string, d fs.DirEntry, err error) error {
-			if err == nil && d.Type().IsRegular() {
-				add(cpTypes.ReasonCodeRepairLossLocalLogs, path)
-			}
-			return nil
-		})
+		for _, path := range localLogs(paths.logDir) {
+			add(cpTypes.ReasonCodeRepairLossLocalLogs, path)
+		}
 	}
 	if slices.Contains(a.Codes, cpTypes.ReasonCodeRepairLossActionHistory) {
 		add(cpTypes.ReasonCodeRepairLossActionHistory, paths.actionHistory())
 	}
 	return entries
+}
+
+// localLogs lists the files of the local log below logDir. The log kept for the
+// controller is not one of them: it has its own way there, and may be that of an
+// earlier identity of this host.
+func localLogs(logDir string) []string {
+	var files []string
+	outbox := filepath.Join(logDir, logoutbox.DirName)
+	_ = filepath.WalkDir(logDir, func(path string, d fs.DirEntry, err error) error {
+		switch {
+		case path == outbox:
+			if d != nil && d.IsDir() {
+				return fs.SkipDir
+			}
+		case err == nil && d.Type().IsRegular():
+			files = append(files, path)
+		}
+		return nil
+	})
+	return files
 }
 
 // deliverFlush queues entries on the link and waits for the controller to

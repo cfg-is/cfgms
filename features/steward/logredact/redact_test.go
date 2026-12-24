@@ -360,6 +360,84 @@ func TestListsAndObjects(t *testing.T) {
 	}
 }
 
+func TestCommasInUnquotedValues(t *testing.T) {
+	r := New()
+	for in, want := range map[string]string{
+		"password=Xy,z9Qw":                 "password=[REDACTED]",
+		"password=Xy,z9Qw, user x":         "password=[REDACTED], user x",
+		"password=Xy,z9Qw\nnext, line":     "password=[REDACTED]\nnext, line",
+		"password=a,user=b":                "password=[REDACTED],user=b",
+		"password: a,b,user.name : b":      "password: [REDACTED],user.name : b",
+		"password=a,token=b,user=c":        "password=[REDACTED],token=[REDACTED],user=c",
+		`{\"token\":123,\"a\":1}`:          `{\"token\":[REDACTED],\"a\":1}`,
+		`{"token":123,"a":1}`:              `{"token":[REDACTED],"a":1}`,
+		"password=Xy,z9Qw=":                "password=[REDACTED]",
+		"password=Xy,z9Qw== done":          "password=[REDACTED]",
+		"password=,x":                      "password=[REDACTED]",
+		"password=,":                       "password=[REDACTED]",
+		"password= , x":                    "password= , x",
+		"token: failed at 1,2, password=a": "token: failed at 1,2, password=[REDACTED]",
+	} {
+		got := r.String(in)
+		assert.Equal(t, want, got, in)
+		assert.Equal(t, got, r.String(got), "twice")
+	}
+}
+
+func TestNameValuePairs(t *testing.T) {
+	r := New()
+	for in, want := range map[string]string{
+		`{"Name":"db_password","Value":"made-up"}`:                    `{"Name":"db_password","Value":"[REDACTED]"}`,
+		`{"value":"made-up","type":{"a":["}"]},"KEY":"api-key"}`:      `{"value":"[REDACTED]","type":{"a":["}"]},"KEY":"api-key"}`,
+		`{"name" : "token", "x":1, "value" : 12345 }`:                 `{"name" : "token", "x":1, "value" : [REDACTED] }`,
+		`{"name":"token","value":["a",{"b":"c"}],"x":1}`:              `{"name":"token","value":[REDACTED],"x":1}`,
+		`{"name":"token","value":{"name":"token","value":"a"}}`:       `{"name":"token","value":[REDACTED]}`,
+		`{"name":"env","value":{"name":"token","value":"a"}}`:         `{"name":"env","value":{"name":"token","value":"[REDACTED]"}}`,
+		`{'name': 'token', 'value': 'a'}`:                             `{'name': 'token', 'value': '[REDACTED]'}`,
+		`can't use a 5" disk: [{"name":"token","value":"a"}] refused`: `can't use a 5" disk: [{"name":"token","value":"[REDACTED]"}] refused`,
+		`{it's 5" [{"name":"token","value":"a"}]}`:                    `{it's 5" [{"name":"token","value":"[REDACTED]"}]}`,
+		`{"value":"a","name":"token"`:                                 `{"value":"[REDACTED]","name":"token"`,
+		`{"name":"token","value":"a, b[truncated]`:                    `{"name":"token","value":"[REDACTED]`,
+		`[{"name":"user","value":"x"},{"name":"token","value":"a"}]`:  `[{"name":"user","value":"x"},{"name":"token","value":"[REDACTED]"}]`,
+	} {
+		for level := range 4 {
+			got := r.String(in)
+			assert.Equal(t, want, got, "level %d", level)
+			assert.Equal(t, got, r.String(got), "twice")
+			in, want = `{"body":"`+inString(t, in)+`"}`, `{"body":"`+inString(t, want)+`"}`
+			if strings.Contains(in, cutMark) || strings.Contains(in, "5") {
+				break // not JSON: what the outer quotes hold ends elsewhere
+			}
+		}
+	}
+	for _, s := range []string{
+		`{"name":"user","value":"x"}`,
+		`{"name":"author","value":"x"}`,
+		`{"name":"token"},{"value":"x"}`,
+		`{"name":"token","of":{"value":"x"}}`,
+		`{"value":"x","of":{"name":"token"}}`,
+		`{"title":"token","value":"x"}`,
+		`{"name":"token","values":"x"}`,
+		`the token has a "name" and a "value" {}`,
+	} {
+		assert.Equal(t, s, r.String(s))
+	}
+
+	pair := map[string]any{"Name": "db_password", "Value": "made-up", "Type": "x"}
+	type entry struct{ Key, Value string }
+	got := r.Any(map[string]interface{}{
+		"name": "api_key", "value": "made-up", "env": pair, "list": []any{pair, entry{"token", "made-up"}, entry{"user", "x"}},
+	})
+	assert.Equal(t, map[string]string{
+		"name": "api_key", "value": Placeholder,
+		"env.Name": "db_password", "env.Value": Placeholder, "env.Type": "x",
+		"list": `[{"Name":"db_password","Type":"x","Value":"[REDACTED]"},{"Key":"token","Value":"[REDACTED]"},{"Key":"user","Value":"x"}]`,
+	}, got)
+	assert.Equal(t, got, r.Fields(got))
+	assert.Equal(t, map[string]string{"key": "token", "Value": Placeholder},
+		r.Fields(map[string]string{"key": "token", "Value": "made-up"}))
+}
+
 func TestCommandLines(t *testing.T) {
 	r := New()
 	for in, want := range map[string]string{
@@ -504,6 +582,7 @@ func TestRedactingTwice(t *testing.T) {
 		"://", "https://", "Bearer ", "Basic ", "eyJhbGci.eyJz.c2ln", "cfgag_ab12_xyz", cutMark, Placeholder,
 		"-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----", "aB3dE5fG7hJ9", "abcdefghijklmnopqrstuvwxyz",
 		strings.Repeat("aB3-", 11)[:43], secret, secret[:6], secret[8:], "é",
+		`{"name":"token",`, `"value":"x"`, `"Key":`, `"value":`, `{\"Value\":\"x\",\"key\":\"`, `,"`, "user=", "Xy,z9Qw=",
 	}
 	rng := mathrand.New(mathrand.NewPCG(7443, 1)) // #nosec G404 -- picks test inputs, the same in every run
 	for range 5000 {
@@ -537,6 +616,7 @@ func TestLinearTime(t *testing.T) {
 	for _, unit := range []string{
 		"token: failed x ", `token=\"`, "--token -a ", "--token (", "a://b:c@", "made-up-" + cutMark,
 		`token=[\\`, `token=["`, "token=[a] ",
+		"token: failed,x ", "token=a,b=", `{"name":"token","value":`, `{"value":["`, `{"value":"{`, `token{"a{'`, `{"token`, `:{'{\"`,
 	} {
 		// A pause of the machine makes a run longer, never shorter: the best of
 		// several runs counts.

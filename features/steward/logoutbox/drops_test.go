@@ -29,7 +29,7 @@ func TestLossAtTheEndIsReportedOnce(t *testing.T) {
 				w = openW(t, dir, small)
 			}
 
-			items, err := openR(t, dir).Next(10)
+			items, err := next(openR(t, dir), 10)
 			require.NoError(t, err)
 			require.Len(t, items, 3)
 			gap := items[2]
@@ -175,7 +175,7 @@ func TestPlantedHighNumbers(t *testing.T) {
 				appendRange(t, w, first, first+1)
 				require.NoError(t, w.Close())
 				r := openR(t, dir)
-				items, err := r.Next(100)
+				items, err := next(r, 100)
 				require.NoError(t, err)
 				var got []string
 				for _, it := range items {
@@ -203,10 +203,10 @@ func TestCommitMovesOnWhenTheCursorCannotBeWritten(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Join(dir, tempName, "held"), 0o700))
 	w, r := openW(t, dir, small), openR(t, dir)
 	appendRange(t, w, 1, 3)
-	items, err := r.Next(2)
+	items, err := next(r, 2)
 	require.NoError(t, err)
 	require.Error(t, r.Commit(items[1]))
-	items, err = r.Next(5)
+	items, err = next(r, 5)
 	require.NoError(t, err)
 	require.Len(t, items, 1)
 	assert.Equal(t, "m3", items[0].Entry.Message)

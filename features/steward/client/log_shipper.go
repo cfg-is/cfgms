@@ -211,13 +211,13 @@ func (s *LogShipper) pass(ctx context.Context, client transportpb.StewardTranspo
 		if pause && !sleepOrDone(ctx, s.cfg.Pause) {
 			return false, ctx.Err()
 		}
-		sent, err := s.shipSource(ctx, client, stewardID, src)
+		sent, left, err := s.shipSource(ctx, client, stewardID, src)
 		if err != nil && !errors.Is(err, errLogStore) {
 			return false, err
 		}
 		storeErr = errors.Join(storeErr, err)
-		pause = sent > 0
-		more = more || sent == logShipBatch-1
+		pause = sent
+		more = more || left
 	}
 	return more, storeErr
 }
@@ -238,58 +238,51 @@ func (s *LogShipper) bind(src LogSource, stewardID string) {
 	s.unbound[src.Name] = err != nil
 }
 
-// shipSource sends one batch of src and returns how many items the controller
-// confirmed. When the store cannot be read to the end, what it returned is sent
-// without a watermark, because more may be missing.
-func (s *LogShipper) shipSource(ctx context.Context, client transportpb.StewardTransportClient, stewardID string, src LogSource) (sent int, err error) {
+// shipSource sends one batch of src. sent reports that the controller confirmed
+// items, more that the store may have others. While it may, or when it cannot be
+// read, no watermark goes with the batch.
+func (s *LogShipper) shipSource(ctx context.Context, client transportpb.StewardTransportClient, stewardID string, src LogSource) (sent, more bool, err error) {
 	s.bind(src, stewardID)
 	observed := time.Now()
-	items, readErr := src.Store.Next(logShipBatch - 1)
+	batch, storeErr := src.Store.Next(logShipBatch - 1)
 	var mark time.Time
-	if readErr != nil {
-		readErr = fmt.Errorf("%w: read %s: %w", errLogStore, src.Name, readErr)
+	if storeErr != nil {
+		storeErr = fmt.Errorf("%w: read %s: %w", errLogStore, src.Name, storeErr)
 	} else {
-		mark = s.markDue(src.Name, items, observed)
+		mark = s.markDue(src.Name, batch, observed)
 	}
-	if len(items) == 0 && mark.IsZero() {
-		return 0, readErr
+	if len(batch.Items) == 0 && mark.IsZero() {
+		return false, batch.More, storeErr
 	}
-	if err := s.send(ctx, client, stewardID, src.Name, items, mark); err != nil {
-		return 0, err
+	if err := s.send(ctx, client, stewardID, src.Name, batch.Items, mark); err != nil {
+		return false, false, err
 	}
 	if !mark.IsZero() {
 		s.lastMark[src.Name] = observed
 	}
-	if len(items) == 0 {
-		return 0, nil
+	if len(batch.Items) == 0 {
+		return false, batch.More, nil
 	}
-	if err := src.Store.Commit(items[len(items)-1]); err != nil {
-		readErr = errors.Join(readErr, fmt.Errorf("%w: commit %s: %w", errLogStore, src.Name, err))
-	}
-	return len(items), readErr
+	return true, batch.More, errors.Join(storeErr, commit(src, batch.Items))
 }
 
-// markDue is the watermark that goes with items. For no items it is zero as long
-// as the last one is recent.
-func (s *LogShipper) markDue(source string, items []logoutbox.Item, observed time.Time) time.Time {
-	if len(items) == 0 && time.Since(s.lastMark[source]) < s.cfg.MarkInterval {
+func commit(src LogSource, items []logoutbox.Item) error {
+	if err := src.Store.Commit(items[len(items)-1]); err != nil {
+		return fmt.Errorf("%w: commit %s: %w", errLogStore, src.Name, err)
+	}
+	return nil
+}
+
+// markDue is the watermark that goes with batch, the time up to which the log is
+// complete once its items are stored. It is the moment of reading, less a margin
+// for an entry that had its time but was not stored yet. It is zero as long as the
+// store has more, and for an empty batch while the last one is recent. The times of
+// the entries say nothing about it: a clock may be wrong.
+func (s *LogShipper) markDue(source string, batch logoutbox.Batch, observed time.Time) time.Time {
+	if batch.More || (len(batch.Items) == 0 && time.Since(s.lastMark[source]) < s.cfg.MarkInterval) {
 		return time.Time{}
 	}
-	return through(items, observed)
-}
-
-// through is the time up to which the log is complete once items are stored; zero
-// when that is not known. With the store read to its end it is the moment of
-// reading, less a margin for an entry that had its time but was not stored yet.
-func through(items []logoutbox.Item, observed time.Time) time.Time {
-	if len(items) < logShipBatch-1 {
-		return observed.Add(-logMarkSafetyGap)
-	}
-	last := items[len(items)-1]
-	if last.Gap != nil {
-		return last.Gap.From
-	}
-	return last.Entry.Time
+	return observed.Add(-logMarkSafetyGap)
 }
 
 // openStream opens a LogStream and waits, for a bounded time, until the controller
@@ -358,7 +351,7 @@ func (s *LogShipper) frame(item logoutbox.Item) *transportpb.LogEntry {
 		id[logging.StewardLogFieldKind] = logging.StewardLogKindGap
 		id[logging.StewardLogFieldGapCount] = strconv.FormatUint(item.Gap.Count, 10)
 		from := item.Gap.From
-		if from.IsZero() {
+		if from.IsZero() || from.After(item.Gap.To) {
 			from = item.Gap.To
 		}
 		id[logging.StewardLogFieldGapFrom] = from.UTC().Format(time.RFC3339Nano)
