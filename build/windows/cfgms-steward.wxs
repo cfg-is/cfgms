@@ -4,8 +4,9 @@
 
   Accepts these MSI properties for silent RMM deployment:
     REGTOKEN_FILE   Path to a file holding the registration token (required for a new install)
-    CA_FINGERPRINT  SHA-256 hex fingerprint of the controller CA cert (required for private CA)
-    CA_CERT_PATH    Path to CA cert PEM file (optional; auto-detected from SourceDir when ca.crt is present)
+    CA_FINGERPRINT  SHA-256 hex fingerprint of the controller CA cert; the cert at CA_CERT_PATH is checked against it
+    CA_CERT_PATH    Path to the controller CA cert PEM file (auto-detected from SourceDir when ca.crt is present).
+                    Needed unless the endpoint already has the controller CA cert.
 
   Silent install from an extracted install package (includes ca.crt next to the MSI):
     msiexec /qn /i cfgms-steward-windows-amd64.msi REGTOKEN_FILE="C:\path\token.txt" CA_FINGERPRINT="<hex>"
