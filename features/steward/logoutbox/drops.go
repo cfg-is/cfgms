@@ -54,11 +54,17 @@ func decodeDrops(data []byte) (drops, bool) {
 		return drops{}, false
 	}
 	var d drops
-	if json.Unmarshal(body, &d) != nil || d.Seq > maxStored || len(d.Epoch) > maxEpochBytes ||
-		(d.Seq > 0 && (d.Epoch == "" || d.Time.IsZero())) {
+	if json.Unmarshal(body, &d) != nil || !d.valid() {
 		return drops{}, false
 	}
 	return d, true
+}
+
+func (d drops) valid() bool {
+	if d.Seq == 0 {
+		return true
+	}
+	return d.Seq <= maxStored && d.Epoch != "" && len(d.Epoch) <= maxEpochBytes && !d.Time.IsZero()
 }
 
 // readDrops returns the last loss. ok is false when there is no valid record. It

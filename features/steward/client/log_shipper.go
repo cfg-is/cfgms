@@ -57,6 +57,8 @@ type LogSource struct {
 	Present func() bool
 }
 
+func (src LogSource) absent() bool { return src.Present != nil && !src.Present() }
+
 // LogShipperConfig configures a LogShipper. Zero durations take the defaults.
 type LogShipperConfig struct {
 	Sources []LogSource
@@ -203,7 +205,7 @@ func (s *LogShipper) pass(ctx context.Context, client transportpb.StewardTranspo
 	var storeErr error
 	pause := false
 	for _, src := range s.cfg.Sources {
-		if src.Present != nil && !src.Present() {
+		if src.absent() {
 			continue
 		}
 		if pause && !sleepOrDone(ctx, s.cfg.Pause) {
@@ -246,8 +248,8 @@ func (s *LogShipper) shipSource(ctx context.Context, client transportpb.StewardT
 	var mark time.Time
 	if readErr != nil {
 		readErr = fmt.Errorf("%w: read %s: %w", errLogStore, src.Name, readErr)
-	} else if len(items) > 0 || time.Since(s.lastMark[src.Name]) >= s.cfg.MarkInterval {
-		mark = through(items, observed)
+	} else {
+		mark = s.markDue(src.Name, items, observed)
 	}
 	if len(items) == 0 && mark.IsZero() {
 		return 0, readErr
@@ -265,6 +267,15 @@ func (s *LogShipper) shipSource(ctx context.Context, client transportpb.StewardT
 		readErr = errors.Join(readErr, fmt.Errorf("%w: commit %s: %w", errLogStore, src.Name, err))
 	}
 	return len(items), readErr
+}
+
+// markDue is the watermark that goes with items. For no items it is zero as long
+// as the last one is recent.
+func (s *LogShipper) markDue(source string, items []logoutbox.Item, observed time.Time) time.Time {
+	if len(items) == 0 && time.Since(s.lastMark[source]) < s.cfg.MarkInterval {
+		return time.Time{}
+	}
+	return through(items, observed)
 }
 
 // through is the time up to which the log is complete once items are stored; zero
