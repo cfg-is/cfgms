@@ -1593,7 +1593,7 @@ func (p *Provider) handleCommand(handler pendingcmd.Handler, sc *types.SignedCom
 			}
 		}
 	}()
-	if err := handler(p.ctx, sc); err != nil {
+	if err := pendingcmd.Deliver(p.ctx, handler, sc); err != nil {
 		p.logger.Error("command handler error",
 			"command_id", logging.SanitizeLogValue(sc.Command.ID),
 			"error", logging.SanitizeLogValue(err.Error()))

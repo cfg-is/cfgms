@@ -531,8 +531,8 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
 
           {resolveUnavailable && (
             <span className="mono2" data-testid="run-resolve-unavailable">
-              Your permissions do not list stewards, so there is no count to confirm; the run goes to the
-              stewards the selector matches
+              Your permissions do not list stewards; the confirm step shows how many stewards the
+              controller resolved for the signed run
             </span>
           )}
 

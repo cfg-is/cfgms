@@ -1225,7 +1225,7 @@ Compile-baked URL (default — binary built with -ldflags):
 
   cfgms-steward install --regtoken-file /path/to/token
 
-Install-pinned (private CA, self-hosted deployments — ADR-013 §3):
+Install-pinned (controller CA supplied at install, self-hosted deployments — ADR-013 §3):
 
   cfgms-steward install --regtoken-file /path/to/token \
     --controller-url https://ctrl.example.com \

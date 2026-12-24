@@ -397,9 +397,9 @@ func (h *Handler) UpdateVerifier(v signature.Verifier) {
 }
 
 // beginSigningPush counts cmd as a signing certificate push in progress until the
-// returned function is called. That function may be called more than once. For any
-// other command type both do nothing.
-func (h *Handler) beginSigningPush(cmd *cpTypes.Command) (end func()) {
+// returned function is called, which also ends its place in the stream order. That
+// function may be called more than once. For any other command type both do nothing.
+func (h *Handler) beginSigningPush(cmd *cpTypes.Command, position *cpTypes.StreamPosition) (end func()) {
 	if cmd.Type != cpTypes.CommandPushSigningCert {
 		return func() {}
 	}
@@ -410,14 +410,19 @@ func (h *Handler) beginSigningPush(cmd *cpTypes.Command) (end func()) {
 	}
 	h.signingPushes++
 	return sync.OnceFunc(func() {
-		h.mu.Lock()
-		defer h.mu.Unlock()
-		h.signingPushes--
-		if h.signingPushes == 0 {
-			close(h.signingPushesEnded)
-			h.signingPushesEnded = nil
-		}
+		h.uncountSigningPush()
+		position.EndPush()
 	})
+}
+
+func (h *Handler) uncountSigningPush() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.signingPushes--
+	if h.signingPushes == 0 {
+		close(h.signingPushesEnded)
+		h.signingPushesEnded = nil
+	}
 }
 
 // HasVerifier reports whether the handler verifies command signatures. A handler
@@ -591,7 +596,7 @@ func (h *Handler) HandleCommand(ctx context.Context, signed *cpTypes.SignedComma
 		}
 	}
 
-	return h.dispatch(ctx, cmd)
+	return h.dispatch(ctx, cmd, signed.Position)
 }
 
 // admitCommand applies steps 2 to 5 of HandleCommand, in that order: steward ID,
@@ -661,11 +666,12 @@ func (h *Handler) checkParamsSize(cmd *cpTypes.Command) error {
 	return nil
 }
 
-// dispatch records an authenticated command and runs it in the background.
-func (h *Handler) dispatch(ctx context.Context, cmd *cpTypes.Command) error {
+// dispatch records an authenticated command and runs it in the background. position is
+// the command's place in the stream order, nil when it has none.
+func (h *Handler) dispatch(ctx context.Context, cmd *cpTypes.Command, position *cpTypes.StreamPosition) error {
 	// Counted before the store write and the event below: a command that the pushed
 	// certificate signs can arrive while they run.
-	endSigningPush := h.beginSigningPush(cmd)
+	endSigningPush := h.beginSigningPush(cmd, position)
 	started := false
 	defer func() {
 		// The provider recovers a panic of the store or the status callback; the

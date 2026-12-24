@@ -585,7 +585,7 @@ describe('RunPanel — a person with workflow:execute only', () => {
     expect(executeCalls()).toHaveLength(1)
   })
 
-  it('a refused steward listing (403) does not block the run: the confirm has no count', async () => {
+  it('a refused steward listing (403) does not block the run: the confirm shows the signed count', async () => {
     installScriptRoutes()
     const base = fetchMock.getMockImplementation()!
     fetchMock.mockImplementation((input, init) => {

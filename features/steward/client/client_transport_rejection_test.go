@@ -31,13 +31,21 @@ type rejectionHarness struct {
 // and the responses that its controller side receives.
 func newRejectionControlPlane(t *testing.T, stewardID string) (*memory.Provider, chan *cpTypes.Response) {
 	t.Helper()
+	_, client, responses := newInProcessControlPlane(t, stewardID)
+	return client, responses
+}
+
+// newInProcessControlPlane returns both started sides of a control plane for stewardID
+// and the responses that the controller side receives.
+func newInProcessControlPlane(t *testing.T, stewardID string) (server, client *memory.Provider, responses chan *cpTypes.Response) {
+	t.Helper()
 	ctx := context.Background()
 
 	bus := memory.NewBus()
-	server := memory.New(memory.ModeServer)
+	server = memory.New(memory.ModeServer)
 	require.NoError(t, server.Initialize(ctx, map[string]interface{}{"bus": bus}))
 	require.NoError(t, server.Start(ctx))
-	client := memory.New(memory.ModeClient)
+	client = memory.New(memory.ModeClient)
 	require.NoError(t, client.Initialize(ctx, map[string]interface{}{"bus": bus, "steward_id": stewardID}))
 	require.NoError(t, client.Start(ctx))
 	t.Cleanup(func() {
@@ -47,12 +55,12 @@ func newRejectionControlPlane(t *testing.T, stewardID string) (*memory.Provider,
 		_ = server.Stop(stopCtx)
 	})
 
-	responses := make(chan *cpTypes.Response, 16)
+	responses = make(chan *cpTypes.Response, 16)
 	require.NoError(t, server.SubscribeResponses(ctx, func(_ context.Context, resp *cpTypes.Response) error {
 		responses <- resp
 		return nil
 	}))
-	return client, responses
+	return server, client, responses
 }
 
 func newRejectionHarness(t *testing.T) *rejectionHarness {
