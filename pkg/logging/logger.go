@@ -155,6 +155,16 @@ func NewLogger(levelStr string) Logger {
 	}
 }
 
+// NewConsoleLogger is NewLogger for a logger that always writes to the console,
+// also when the global logging manager runs. hook receives every entry it writes
+// (see Config.EntryHook); it may be nil.
+func NewConsoleLogger(levelStr string, hook func(entry *interfaces.LogEntry)) Logger {
+	return &DefaultLogger{
+		config: &Config{Level: parseLevel(levelStr), Format: TextFormat, EntryHook: hook},
+		log:    log.New(os.Stdout, "", log.LstdFlags),
+	}
+}
+
 // NewLoggerWithConfig creates a new logger with the specified configuration.
 // This is the preferred constructor for new code requiring enhanced features.
 func NewLoggerWithConfig(config *Config) Logger {

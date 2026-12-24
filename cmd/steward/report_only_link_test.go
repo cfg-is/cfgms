@@ -66,6 +66,9 @@ type roServer struct {
 	logMu      sync.Mutex
 	logSeen    []*transportpb.LogEntry
 	refuseLogs atomic.Bool
+	// shipped is every frame of the steward's own log (LogShipper), guarded by
+	// logMu. These frames are not in logs or logSeen, which hold events.
+	shipped []*transportpb.LogEntry
 
 	// revoked holds the serials (decimal) the server refuses at admission;
 	// handshakes records the serial each client presented, in order.
@@ -189,16 +192,24 @@ func (s *roTransport) BulkTransfer(grpc.BidiStreamingServer[transportpb.BulkChun
 }
 
 func (s *roTransport) LogStream(stream grpc.ClientStreamingServer[transportpb.LogEntry, transportpb.LogStreamResponse]) error {
+	var received int64
 	for {
 		entry, err := stream.Recv()
 		if err != nil {
 			if err == io.EOF {
-				return stream.SendAndClose(&transportpb.LogStreamResponse{})
+				return stream.SendAndClose(&transportpb.LogStreamResponse{EntriesReceived: received, Acknowledged: true})
 			}
 			return err
 		}
 		if s.srv.refuseLogs.Load() {
 			return status.Error(codes.Unavailable, "log stream refused")
+		}
+		received++
+		if entry.GetFields()[logging.StewardLogFieldKind] != "" {
+			s.srv.logMu.Lock()
+			s.srv.shipped = append(s.srv.shipped, entry)
+			s.srv.logMu.Unlock()
+			continue
 		}
 		s.srv.logMu.Lock()
 		s.srv.logSeen = append(s.srv.logSeen, entry)

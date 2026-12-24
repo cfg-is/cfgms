@@ -167,6 +167,14 @@ func (r *Reader) Commit(item Item) error {
 	return nil
 }
 
+// Position is what was committed last, for Commit on another Reader of the same
+// store. ok is false when nothing was.
+func (r *Reader) Position() (item Item, ok bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return Item{Epoch: r.cur.Epoch, Seq: r.cur.Seq, pos: r.cur}, r.cur.Segment != 0
+}
+
 // Pending reports whether Next has anything to return.
 func (r *Reader) Pending() bool {
 	items, err := r.Next(1)

@@ -229,6 +229,14 @@ func (w *Writer) drop(cause error) error {
 	return fmt.Errorf("%w: %w", ErrDropped, cause)
 }
 
+// Skip records that count entries were lost before the next one: the reader
+// reports them as a Gap.
+func (w *Writer) Skip(count uint64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.seq += min(count, maxCounter)
+}
+
 // Dropped is the number of entries this writer could not store.
 func (w *Writer) Dropped() uint64 {
 	w.mu.Lock()

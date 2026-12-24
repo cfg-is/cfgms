@@ -65,10 +65,7 @@ func readAll(t *testing.T, dir string) string {
 // A logger that writes to the console, because no provider runs, feeds the hook too.
 func TestLogger_EntryHook_ConsoleLogger(t *testing.T) {
 	var seen []interfaces.LogEntry
-	logger := logging.NewLoggerWithConfig(&logging.Config{
-		Level: logging.InfoLevel, ServiceName: "steward", Component: "main",
-		EntryHook: func(e *interfaces.LogEntry) { seen = append(seen, *e) },
-	})
+	logger := logging.NewConsoleLogger("info", func(e *interfaces.LogEntry) { seen = append(seen, *e) })
 	logger.Debug("below the level")
 	logger.Warn("data directory refused", "path", "/x", "line", "a\nb")
 

@@ -135,6 +135,7 @@ func connectReportOnlyLink(ctx context.Context, certStoreDir string, trustSrc Tr
 		// Host facts only: no module DNA source, no osquery source.
 		DNACollector: reportOnlyHostFacts(logger),
 		Logger:       logger,
+		LogShipper:   stewardLogFrom(ctx).shipper(logger),
 		// The revocation manifest for locked operator actions is fetched from
 		// here and verified against the baked root alone.
 		ControllerHTTPSBaseURL: resolveControllerHTTPSBaseURL(opts.controllerURL, logger),

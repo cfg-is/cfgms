@@ -710,7 +710,11 @@ func runStewardInternal(ctx context.Context, regToken, controllerURL, configPath
 	// Once the check has completed, a registered, launcher-managed steward
 	// starts replacing the registration token a floor-installed service
 	// definition still holds (lockDownDataDirAtStart).
-	consoleLogger := logging.NewLogger(logLevelFromEnv())
+	stewardLogs := newStewardLog(os.Getenv("CFGMS_LOG_DIR"))
+	stewardLogs.addSecret(regToken)
+	defer stewardLogs.close()
+	ctx = withStewardLog(ctx, stewardLogs)
+	consoleLogger := logging.NewConsoleLogger(logLevelFromEnv(), stewardLogs.keep)
 	latch, regToken := lockDownDataDirAtStart(regToken, consoleLogger)
 
 	// ── File logging provider ─────────────────────────────────────────────────
@@ -739,38 +743,50 @@ func runStewardInternal(ctx context.Context, regToken, controllerURL, configPath
 		}
 		if !loggingStarted {
 			loggingStarted = true
-			logger, closeLogging = startFileLogging(earlyLog)
+			logger, closeLogging = startFileLogging(earlyLog, stewardLogs)
 			alarm.logger = logger
 		}
 
-		// ── gRPC transport registration flow ─────────────────────────────────
-		// A stored identity is enough to start: with an empty token the steward
-		// connects on the identity. This runs after the data directory check
-		// above, so the identity is only read from a checked data directory.
-		// With no usable identity, token or config, resolveStartupIdentity keeps
-		// the steward running until a token appears or an identity is stored.
-		var storedID *StewardIdentity
-		var waitErr error
-		regToken, storedID, waitErr = resolveStartupIdentity(ctx, regToken, configPath, logger)
-		if regToken == "" && storedID == nil {
-			return runStandaloneOrStop(ctx, configPath, waitErr, logger)
-		}
-		facts, fault, scanErr := scanStartupTamper(storedID, controllerURL, logger)
-		if scanErr != nil {
-			return scanErr
-		}
-		if fault != nil {
-			latch.raise(fault.code)
-			regToken = ""
-			continue
-		}
-		relatch, rekey, err := runControllerConnected(ctx, regToken, facts, cf, latch, logger)
-		if again, keepToken := afterConnected(relatch, rekey, err); !again {
+		done, nextToken, err := connectAndRun(ctx, regToken, controllerURL, configPath, cf, latch, logger)
+		if done {
 			return err
-		} else if !keepToken {
-			regToken = ""
 		}
+		regToken = nextToken
 	}
+}
+
+// connectAndRun starts the steward from its identity, token or config and runs
+// it. done=false means the caller goes round again with nextToken: the tamper
+// latch was raised, or the steward has to connect anew.
+func connectAndRun(ctx context.Context, regToken, controllerURL, configPath string, cf connectFuncT, latch *tamperLatch, logger logging.Logger) (done bool, nextToken string, err error) {
+	// ── gRPC transport registration flow ─────────────────────────────────
+	// A stored identity is enough to start: with an empty token the steward
+	// connects on the identity. This runs after the data directory check, so the
+	// identity is only read from a checked data directory. With no usable
+	// identity, token or config, resolveStartupIdentity keeps the steward
+	// running until a token appears or an identity is stored.
+	regToken, storedID, waitErr := resolveStartupIdentity(ctx, regToken, configPath, logger)
+	stewardLogFrom(ctx).addSecret(regToken)
+	if regToken == "" && storedID == nil {
+		return true, "", runStandaloneOrStop(ctx, configPath, waitErr, logger)
+	}
+	facts, fault, scanErr := scanStartupTamper(storedID, controllerURL, logger)
+	if scanErr != nil {
+		return true, "", scanErr
+	}
+	if fault != nil {
+		latch.raise(fault.code)
+		return false, "", nil
+	}
+	relatch, rekey, err := runControllerConnected(ctx, regToken, facts, cf, latch, logger)
+	again, keepToken := afterConnected(relatch, rekey, err)
+	if !again {
+		return true, "", err
+	}
+	if !keepToken {
+		regToken = ""
+	}
+	return false, regToken, nil
 }
 
 // lockDownDataDirAtStart runs the data directory check and opens the tamper
@@ -795,8 +811,9 @@ func lockDownDataDirAtStart(regToken string, logger logging.Logger) (*tamperLatc
 }
 
 // startFileLogging initialises the file logging provider and returns the logger
-// and the function that flushes and closes it.
-func startFileLogging(earlyLog *log.Logger) (logging.Logger, func()) {
+// and the function that flushes and closes it. What is logged from here on also
+// goes to the on-disk store the controller is served from.
+func startFileLogging(earlyLog *log.Logger, stewardLogs *stewardLog) (logging.Logger, func()) {
 	logDir := stewardLogDir(earlyLog)
 	loggingConfig := &logging.LoggingConfig{
 		Provider:          "file",
@@ -813,6 +830,7 @@ func startFileLogging(earlyLog *log.Logger) (logging.Logger, func()) {
 		Config: map[string]interface{}{
 			"directory": logDir,
 		},
+		EntryHook: stewardLogs.keep,
 	}
 
 	if err := logging.InitializeGlobalLogging(loggingConfig); err != nil {
@@ -820,13 +838,17 @@ func startFileLogging(earlyLog *log.Logger) (logging.Logger, func()) {
 		// Log to stderr and continue with a stdout fallback — process liveness
 		// must not depend on the log subsystem being ready. (Issue #2034)
 		earlyLog.Printf("WARNING: file logging unavailable (%v); using stdout fallback", err)
-		return logging.NewLogger(logLevelFromEnv()), func() {}
+		logger := logging.NewConsoleLogger(logLevelFromEnv(), stewardLogs.keep)
+		stewardLogs.startOutbox(logger)
+		return logger, func() {}
 	}
 	(&logging.TelemetryBridge{}).Initialize()
 	logging.InitializeGlobalLoggerFactory("steward", "main")
 	// Flush and close the logger when runStewardInternal returns so that
 	// buffered entries (AsyncWrites=true) reach disk before os.Exit fires.
-	return logging.ForComponent("steward"), func() {
+	logger := logging.ForComponent("steward")
+	stewardLogs.startOutbox(logger)
+	return logger, func() {
 		if mgr := logging.GetGlobalLoggingManager(); mgr != nil {
 			_ = mgr.Close()
 		}
@@ -1168,6 +1190,8 @@ func runStandaloneOrStop(ctx context.Context, configPath string, waitErr error, 
 // runStandalone runs the steward in standalone mode from the --config file at
 // configPath until ctx is cancelled, then stops it.
 func runStandalone(ctx context.Context, configPath string, logger logging.Logger) error {
+	// No controller will ask for this run's log.
+	stewardLogFrom(ctx).close()
 	legacyLogger := logging.GetLogger()
 	s, err := steward.NewStandalone(configPath, legacyLogger)
 	if err != nil {
@@ -2169,6 +2193,7 @@ func connectWithApprovedRegistration(
 	// Build cert.Manager and SecretStore for on-demand TLS cert loading and
 	// offline queue encryption (Issue #920).
 	certMgr, secretStore := buildCertManagerAndSecretStore(certStoreDir, reg.ClientCert, reg.ClientKey, reg.IssuerChain, logger)
+	secretStore = stewardLogFrom(ctx).watch(secretStore)
 
 	// Build the composite DNA collector early so we can wire the executor into it
 	// after InitializeConfigExecutor creates it (Issue #2435).
@@ -2205,7 +2230,8 @@ func connectWithApprovedRegistration(
 			runtimeCfg.Steward.ModuleTrust.AdditionalPublishers,
 			logger,
 		),
-		Logger: logger,
+		Logger:     logger,
+		LogShipper: stewardLogFrom(ctx).shipper(logger),
 		IdentityPersistFunc: func(pems []string, at *time.Time) error {
 			return persistSigningTrust(certStoreDir, pems, at)
 		},
@@ -2459,7 +2485,7 @@ func tryReconnectWithStoredIdentity(ctx context.Context, certStoreDir, token, co
 	var secretStore secretsif.SecretStore
 	if sp, spErr := secretsif.GetSecretProvider("steward"); spErr == nil {
 		if store, storeErr := sp.CreateSecretStore(map[string]interface{}{}); storeErr == nil {
-			secretStore = store
+			secretStore = stewardLogFrom(ctx).watch(store)
 		}
 	}
 
@@ -2476,6 +2502,7 @@ func tryReconnectWithStoredIdentity(ctx context.Context, certStoreDir, token, co
 		secretStore:   secretStore,
 		runtimeCfg:    runtimeCfg,
 		dnaAdapter:    dnaAdapterReconnect,
+		logShipper:    stewardLogFrom(ctx).shipper(logger),
 		logger:        logger,
 	}
 	transportClient, err := connectStoredIdentityWithFallback(id, func(addr string) (*client.TransportClient, error) {
@@ -2530,6 +2557,7 @@ type storedIdentityDialer struct {
 	secretStore   secretsif.SecretStore
 	runtimeCfg    stewardconfig.StewardConfig
 	dnaAdapter    *dnaCollectorAdapter
+	logShipper    *client.LogShipper
 	logger        logging.Logger
 }
 
@@ -2584,6 +2612,7 @@ func (d storedIdentityDialer) baseConfig(id *StewardIdentity, addr string) *clie
 		AdmissionWindow:        storedIdentityAdmissionWindow,
 		InitialConnectTimeout:  storedIdentityConnectBudget,
 		DNACollector:           d.dnaAdapter,
+		LogShipper:             d.logShipper,
 		Logger:                 d.logger,
 		IdentityPersistFunc: func(pems []string, at *time.Time) error {
 			return persistSigningTrust(d.certStoreDir, pems, at)
