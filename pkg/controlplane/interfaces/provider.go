@@ -154,15 +154,6 @@ type ControlPlaneProvider interface {
 	//
 	// The handler is called for each command received by this steward.
 	// Returns an error if subscription fails.
-	//
-	// Handler calls for live commands run concurrently, so they can start in any
-	// order. SignedCommand.Position keeps the stream order that matters: it is set
-	// in the order in which the stream delivered the commands, also for commands
-	// held before the subscription, and tells when every push_signing_cert that
-	// came before a command has ended. A handler that accepts a push (returns nil)
-	// must call Position.EndPush when the push has been applied or has failed. The
-	// provider ends the place of a push whose handler call returns an error or
-	// panics.
 	SubscribeCommands(ctx context.Context, stewardID string, handler CommandHandler) error
 
 	// SendTamperState tells a connected steward whether the controller considers

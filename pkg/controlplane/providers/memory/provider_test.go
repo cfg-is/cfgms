@@ -12,7 +12,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/cfgis/cfgms/pkg/controlplane/interfaces"
 	"github.com/cfgis/cfgms/pkg/controlplane/providers/memory"
 	"github.com/cfgis/cfgms/pkg/controlplane/types"
 )
@@ -300,66 +299,6 @@ func TestDeliveredMessagesAreCopies(t *testing.T) {
 	assert.Equal(t, "steward-a", copies["steward-a"].Command.Params["mutated_by"])
 	assert.Equal(t, "steward-b", copies["steward-b"].Command.Params["mutated_by"])
 	assert.Equal(t, original.Command.ID, copies["steward-a"].Command.ID)
-}
-
-// A relayed command still has the position of the stream it came from, which says nothing
-// about the receiver's stream.
-func TestSendCommand_SenderPositionIsNotHandedOver(t *testing.T) {
-	ctx := context.Background()
-	bus := memory.NewBus()
-	server := startServer(t, bus)
-	client := startClient(t, bus, "steward-1")
-	received := make(chan *types.SignedCommand, 1)
-	require.NoError(t, client.SubscribeCommands(ctx, "steward-1", func(_ context.Context, sc *types.SignedCommand) error {
-		received <- sc
-		return nil
-	}))
-	client.SetInboundHooks(interfaces.InboundHooks{
-		OnCommand: func(_ context.Context, sc *types.SignedCommand, _ interfaces.PeerChain) error {
-			received <- sc
-			return nil
-		},
-	})
-
-	var senderEnds atomic.Int32
-	relayed := &types.SignedCommand{
-		Command: types.Command{
-			ID:        "cmd-relayed",
-			Type:      types.CommandPushSigningCert,
-			StewardID: "steward-1",
-			Timestamp: time.Now(),
-		},
-		Position: types.NewStreamPosition(make(chan struct{}), func() { senderEnds.Add(1) }),
-	}
-	deliver := func(t *testing.T) *types.SignedCommand {
-		t.Helper()
-		require.NoError(t, server.SendCommand(ctx, relayed))
-		select {
-		case got := <-received:
-			return got
-		case <-time.After(5 * time.Second):
-			t.Fatal("relayed command was not delivered")
-			return nil
-		}
-	}
-
-	t.Run("subscribed handler", func(t *testing.T) {
-		got := deliver(t)
-		require.NotNil(t, got.Position)
-		select {
-		case <-got.Position.EarlierPushesEnded():
-		default:
-			t.Error("the receiver waits for a push of the sender's stream")
-		}
-		got.Position.EndPush()
-		assert.Zero(t, senderEnds.Load(), "the receiver ended the sender's place")
-	})
-
-	// No queue replaces the position on this path.
-	t.Run("report-only hook", func(t *testing.T) {
-		client.SetReportOnly(true)
-		assert.Nil(t, deliver(t).Position)
-	})
 }
 
 func TestEventDetailsAreCopied(t *testing.T) {

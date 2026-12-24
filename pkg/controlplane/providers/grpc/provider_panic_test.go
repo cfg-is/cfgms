@@ -43,12 +43,13 @@ func panicTestCommand(id string) *types.SignedCommand {
 	}}
 }
 
-// startPanicTestPair returns a server and a client connected to it over a real stream,
-// with rec as the client's panic hook.
-func startPanicTestPair(t *testing.T) (server, client *Provider, rec *panicHookRecorder) {
-	t.Helper()
+// A command handler that panics is recovered, the hook is called with
+// command_handler, and the next command delivered over the real stream is still
+// handled by the same receive loop.
+func TestClientReceiveLoop_HandlerPanic_RecoveredAndNextCommandDelivered(t *testing.T) {
+	t.Parallel()
 	tc := newTestCA(t)
-	server = New(ModeServer)
+	server := New(ModeServer)
 	require.NoError(t, server.Initialize(context.Background(), map[string]interface{}{
 		"logger": logging.NewNoopLogger(), "mode": "server", "addr": "127.0.0.1:0",
 		"tls_config": tc.serverTLSConfig(t), "registry": registry.NewRegistry(),
@@ -56,23 +57,14 @@ func startPanicTestPair(t *testing.T) (server, client *Provider, rec *panicHookR
 	require.NoError(t, server.Start(context.Background()))
 	t.Cleanup(server.ForceStop)
 
-	rec = &panicHookRecorder{}
-	client = New(ModeClient, WithPanicHook(rec.hook))
+	rec := &panicHookRecorder{}
+	client := New(ModeClient, WithPanicHook(rec.hook))
 	require.NoError(t, client.Initialize(context.Background(), map[string]interface{}{
 		"mode": "client", "addr": server.ListenAddr(),
 		"tls_config": tc.clientTLSConfig(t, "steward-panic"), "steward_id": "steward-panic",
 	}))
 	require.NoError(t, client.Start(context.Background()))
 	t.Cleanup(func() { _ = client.Stop(context.Background()) })
-	return server, client, rec
-}
-
-// A command handler that panics is recovered, the hook is called with
-// command_handler, and the next command delivered over the real stream is still
-// handled by the same receive loop.
-func TestClientReceiveLoop_HandlerPanic_RecoveredAndNextCommandDelivered(t *testing.T) {
-	t.Parallel()
-	server, client, rec := startPanicTestPair(t)
 
 	handled := make(chan string, 4)
 	require.NoError(t, client.SubscribeCommands(context.Background(), "steward-panic",
@@ -100,56 +92,6 @@ func TestClientReceiveLoop_HandlerPanic_RecoveredAndNextCommandDelivered(t *test
 	defer rec.mu.Unlock()
 	assert.Equal(t, []string{PanicComponentCommandHandler}, rec.components)
 	assert.Equal(t, "handler exploded", rec.values[0])
-}
-
-// A push whose handler call panics ends its place, so later commands do not wait for it.
-func TestClientReceiveLoop_PushHandlerPanic_EndsItsPlace(t *testing.T) {
-	t.Parallel()
-	server, client, rec := startPanicTestPair(t)
-
-	panicNow := make(chan struct{})
-	letPanic := sync.OnceFunc(func() { close(panicNow) })
-	t.Cleanup(letPanic)
-	received := make(chan *types.SignedCommand, 1)
-	require.NoError(t, client.SubscribeCommands(context.Background(), "steward-panic",
-		func(_ context.Context, sc *types.SignedCommand) error {
-			if sc.Command.ID == "boom" {
-				<-panicNow
-				panic("push exploded")
-			}
-			received <- sc
-			return nil
-		}))
-
-	push := func(id string) *types.SignedCommand {
-		sc := panicTestCommand(id)
-		sc.Command.Type = types.CommandPushSigningCert
-		return sc
-	}
-	require.Eventually(t, func() bool {
-		return server.SendCommand(context.Background(), push("boom")) == nil
-	}, 5*time.Second, 20*time.Millisecond)
-	require.NoError(t, server.SendCommand(context.Background(), push("later")))
-
-	var later *types.SignedCommand
-	select {
-	case later = <-received:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the later push was not delivered")
-	}
-	select {
-	case <-later.Position.EarlierPushesEnded():
-		t.Fatal("the first push ended before its handler call panicked")
-	default:
-	}
-
-	letPanic()
-	select {
-	case <-later.Position.EarlierPushesEnded():
-	case <-time.After(3 * time.Second):
-		t.Fatal("the panic did not end the place of the push")
-	}
-	require.Eventually(t, func() bool { return rec.count() == 1 }, 5*time.Second, 10*time.Millisecond)
 }
 
 // The Drain path (commands received before subscription) is guarded too: a

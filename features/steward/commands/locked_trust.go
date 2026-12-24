@@ -694,7 +694,7 @@ func (h *Handler) dispatchLocked(c *lockedCall) error {
 	if h.locked.cfg.OnReason != nil {
 		h.locked.cfg.OnReason("")
 	}
-	return h.dispatch(c.ctx, c.cmd, nil)
+	return h.dispatch(c.ctx, c.cmd)
 }
 
 var (

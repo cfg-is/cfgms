@@ -100,19 +100,13 @@ leaf is stored.
   persisted before it is applied in memory.
 - **`retire_old`** is unchanged: it replaces the whole set with the pushed
   certificate.
-- **Order of pushes**: pushes are checked and applied one after another, in the order in
-  which the control stream delivers them, also when they arrive at the same moment. A
-  push signed with the certificate of the push before it is therefore accepted. A push
-  that fails or is refused gives its place free at once.
-- **Commands during a push**: a command whose signature check fails waits until the
-  pushes that came before it on the stream have ended, and is then checked once more if
-  one of them changed the set. A command that verifies never waits. With no earlier push
-  open, a badly signed command is refused at once.
-- **Limits**: one command waits at most 10 seconds, and at most 8 commands, pushes
-  included, wait at the same time. A push at either limit is checked once at that moment
-  and the result is final; another command at either limit is checked again only if a
-  push has changed the set since its first check. The order is guaranteed within these
-  limits only.
+- **Commands during a push**: a command whose signature check fails while a push is
+  being applied waits for the push to end and is then checked once more against the
+  updated set. One command waits at most 10 seconds, and at most 8 commands wait at
+  the same time; a command over either limit is refused (at the time limit, only if
+  no push has changed the set since its first check). A push counts only after it
+  has authenticated, and with no push in progress a badly signed command is refused
+  at once.
 
 ### Rotation State Machine
 

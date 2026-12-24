@@ -1494,9 +1494,6 @@ func validateNewConfig(cfg *config.Config) error {
 	if err := cfg.ValidateExecutionSecurity(); err != nil {
 		return fmt.Errorf("execution security validation failed: %w", err)
 	}
-	if err := cfg.Certificate.ValidatePublicAPISource(); err != nil {
-		return err
-	}
 	return validateTransportExternalAddress(cfg)
 }
 

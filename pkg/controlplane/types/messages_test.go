@@ -3,7 +3,6 @@
 package types
 
 import (
-	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -306,30 +305,4 @@ func TestTruncateLauncherPlacementError_InvalidUTF8(t *testing.T) {
 	long := TruncateLauncherPlacementError(strings.Repeat("\x81", 100) + strings.Repeat("a", 300))
 	assert.True(t, utf8.ValidString(long))
 	assert.Equal(t, strings.Repeat("a", MaxLauncherPlacementErrorLen), long)
-}
-
-func TestSignedCommand_PositionIsNotInJSON(t *testing.T) {
-	sc := SignedCommand{Command: Command{ID: "cmd-1", Type: CommandPushSigningCert, StewardID: "steward-1"}}
-	without, err := json.Marshal(sc)
-	require.NoError(t, err)
-
-	sc.Position = NewStreamPosition(make(chan struct{}), func() {})
-	with, err := json.Marshal(sc)
-	require.NoError(t, err)
-	assert.Equal(t, string(without), string(with))
-
-	var decoded SignedCommand
-	require.NoError(t, json.Unmarshal(with, &decoded))
-	assert.Equal(t, "cmd-1", decoded.Command.ID)
-	assert.Nil(t, decoded.Position)
-}
-
-func TestStreamPosition_NilWaitsForNothing(t *testing.T) {
-	var position *StreamPosition
-	select {
-	case <-position.EarlierPushesEnded():
-	default:
-		t.Fatal("a command without a position must not wait")
-	}
-	assert.NotPanics(t, position.EndPush)
 }

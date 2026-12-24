@@ -798,7 +798,8 @@ func (p *Provider) dialInitial() error {
 }
 
 // dialAndOpenStream creates a new gRPC client connection over QUIC and opens the
-// ControlChannel bidi stream. On failure, any partially created connection is closed.
+// ControlChannel bidi stream. On failure, or when the provider was stopped meanwhile, the
+// new connection is closed. On success, a connection it replaces is closed.
 func (p *Provider) dialAndOpenStream() error {
 	// Check context before attempting to dial
 	select {
@@ -826,13 +827,7 @@ func (p *Provider) dialAndOpenStream() error {
 		return fmt.Errorf("failed to create gRPC client: %w", err)
 	}
 
-	streamCtx := p.ctx
-	if p.hostAttributes != nil {
-		if enc := encodeHostAttrs(p.hostAttributes()); enc != "" {
-			streamCtx = metadata.AppendToOutgoingContext(streamCtx, HostAttrsHeader, enc)
-		}
-	}
-	stream, err := transportpb.NewStewardTransportClient(conn).ControlChannel(streamCtx)
+	stream, err := transportpb.NewStewardTransportClient(conn).ControlChannel(p.streamContext())
 	if err != nil {
 		_ = conn.Close()
 		return fmt.Errorf("failed to open ControlChannel: %w", err)
@@ -846,6 +841,14 @@ func (p *Provider) dialAndOpenStream() error {
 	p.declareCapabilitiesOnStream(stream)
 
 	p.sendMu.Lock()
+	// Stop cancels p.ctx before it closes the published connection under sendMu. A
+	// connection published after that would never be closed.
+	if err := p.ctx.Err(); err != nil {
+		p.sendMu.Unlock()
+		_ = conn.Close()
+		return err
+	}
+	replaced := p.grpcConn
 	p.grpcConn = conn
 	p.grpcClient = transportpb.NewStewardTransportClient(conn)
 	p.controlStream = stream
@@ -855,7 +858,23 @@ func (p *Provider) dialAndOpenStream() error {
 	p.streamAnchorOK = anchorOK
 	p.sendMu.Unlock()
 
+	if replaced != nil {
+		_ = replaced.Close()
+	}
 	return nil
+}
+
+// streamContext returns the provider context, carrying the host attributes header when
+// this host reports any.
+func (p *Provider) streamContext() context.Context {
+	if p.hostAttributes == nil {
+		return p.ctx
+	}
+	enc := encodeHostAttrs(p.hostAttributes())
+	if enc == "" {
+		return p.ctx
+	}
+	return metadata.AppendToOutgoingContext(p.ctx, HostAttrsHeader, enc)
 }
 
 // peerCertChain returns the certificate chain the stream's peer presented, or nil
@@ -874,11 +893,12 @@ func peerCertChain(ctx context.Context) []*x509.Certificate {
 
 // clientReceiveLoop reads messages from the ControlChannel and dispatches them.
 // When the stream breaks, it triggers the reconnection loop unless the provider
-// is shutting down.
+// is shutting down or another connection has replaced this one.
 func (p *Provider) clientReceiveLoop() {
 	// Capture the stream reference at goroutine start to avoid reading the
 	// field concurrently with closeClientConn/dialAndOpenStream writes.
 	p.sendMu.Lock()
+	conn := p.grpcConn
 	stream := p.controlStream
 	gen := p.streamGen
 	chain := p.streamChain
@@ -913,19 +933,36 @@ func (p *Provider) clientReceiveLoop() {
 				return
 			default:
 			}
+			if p.detachConn(conn) {
+				return
+			}
 			p.logger.Error("ControlChannel receive error", "error", logging.SanitizeLogValue(err.Error()))
 			p.setState(StateDisconnected)
 			p.mu.Lock()
 			p.lastDisconnectedAt = time.Now()
 			p.mu.Unlock()
 
-			p.closeClientConn()
+			_ = conn.Close()
 			p.reconnectLoop()
 			return
 		}
 
 		p.dispatchInbound(msg, peerChain, anchorOK)
 	}
+}
+
+// detachConn withdraws conn, whose stream has ended, from the provider; the caller closes
+// it. It reports true and withdraws nothing when another connection has replaced conn: that
+// one has its own receive loop, and a second reconnect would only take it down.
+func (p *Provider) detachConn(conn *grpc.ClientConn) (replaced bool) {
+	p.sendMu.Lock()
+	defer p.sendMu.Unlock()
+	if p.grpcConn != nil && p.grpcConn != conn {
+		return true
+	}
+	p.controlStream = nil
+	p.grpcConn = nil
+	return false
 }
 
 // dispatchInbound is the client receive switch. Command goes to the normal
@@ -1593,7 +1630,7 @@ func (p *Provider) handleCommand(handler pendingcmd.Handler, sc *types.SignedCom
 			}
 		}
 	}()
-	if err := pendingcmd.Deliver(p.ctx, handler, sc); err != nil {
+	if err := handler(p.ctx, sc); err != nil {
 		p.logger.Error("command handler error",
 			"command_id", logging.SanitizeLogValue(sc.Command.ID),
 			"error", logging.SanitizeLogValue(err.Error()))

@@ -2169,7 +2169,6 @@ func TestSigningPush_InProgressUntilHandlerReturns(t *testing.T) {
 			signer, verifier := newTestSignerVerifier(t)
 			reporting := make(chan struct{})
 			reported := make(chan struct{})
-			var placeEnded atomic.Bool
 			var h *Handler
 			h, err := New(&Config{
 				StewardID: "steward-test", Logger: newTestLogger(t), Verifier: verifier,
@@ -2191,19 +2190,15 @@ func TestSigningPush_InProgressUntilHandlerReturns(t *testing.T) {
 			})
 			require.False(t, signingPushInProgress(h))
 
-			push := signTestCommand(t, signer, &cpTypes.Command{
+			require.NoError(t, h.HandleCommand(context.Background(), signTestCommand(t, signer, &cpTypes.Command{
 				ID: "push", Type: cpTypes.CommandPushSigningCert, StewardID: "steward-test", Timestamp: time.Now(),
-			})
-			push.Position = cpTypes.NewStreamPosition(nil, func() { placeEnded.Store(true) })
-			require.NoError(t, h.HandleCommand(context.Background(), push))
+			})))
 			<-entered
 			require.True(t, signingPushInProgress(h))
-			require.False(t, placeEnded.Load(), "a later push must not be checked before this one is applied")
 
 			close(release)
 			<-reporting
 			assert.False(t, signingPushInProgress(h), "a slow report must not prolong the push")
-			assert.True(t, placeEnded.Load(), "a slow report must not hold up a later push")
 			close(reported)
 			h.Wait()
 			assert.False(t, signingPushInProgress(h))
@@ -2288,22 +2283,8 @@ func TestSigningPush_PanicBeforeHandlerStartsEndsThePush(t *testing.T) {
 		OnStatus: func(context.Context, *cpTypes.Event) { panic("status exploded") },
 	})
 	require.NoError(t, err)
-	push := testSignedCommand("push", cpTypes.CommandPushSigningCert)
-	placeEnded := false
-	push.Position = cpTypes.NewStreamPosition(nil, func() { placeEnded = true })
 	assert.Panics(t, func() {
-		_ = h.HandleCommand(context.Background(), push)
+		_ = h.HandleCommand(context.Background(), testSignedCommand("push", cpTypes.CommandPushSigningCert))
 	})
 	assert.False(t, signingPushInProgress(h))
-	assert.True(t, placeEnded)
-}
-
-func TestSigningPush_WithoutARegisteredHandlerEndsItsPlace(t *testing.T) {
-	h := newTestHandler(t, nil)
-	push := testSignedCommand("push", cpTypes.CommandPushSigningCert)
-	var placeEnded atomic.Bool
-	push.Position = cpTypes.NewStreamPosition(nil, func() { placeEnded.Store(true) })
-	require.NoError(t, h.HandleCommand(context.Background(), push))
-	h.Wait()
-	assert.True(t, placeEnded.Load())
 }

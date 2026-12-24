@@ -64,9 +64,6 @@ func RunCPContractTests(t *testing.T, factory CPProviderFactory) {
 	t.Run("CommandsBeforeSubscribe", func(t *testing.T) {
 		testCPCommandsBeforeSubscribe(t, factory)
 	})
-	t.Run("SigningPushStreamOrder", func(t *testing.T) {
-		testCPSigningPushStreamOrder(t, factory)
-	})
 	t.Run("EventPubSub", func(t *testing.T) {
 		testCPEventPubSub(t, factory)
 	})
@@ -191,93 +188,6 @@ func testCPCommandsBeforeSubscribe(t *testing.T, factory CPProviderFactory) {
 		}
 	}
 	assert.Equal(t, ids, got, "commands held before subscribe are delivered in arrival order")
-}
-
-// earlierPushesEnded reports, without a wait, whether every push before sc has ended.
-func earlierPushesEnded(sc *cptypes.SignedCommand) bool {
-	select {
-	case <-sc.Position.EarlierPushesEnded():
-		return true
-	default:
-		return false
-	}
-}
-
-// requireEarlierPushesEnd waits until every push before sc has ended.
-func requireEarlierPushesEnd(t *testing.T, sc *cptypes.SignedCommand) {
-	t.Helper()
-	select {
-	case <-sc.Position.EarlierPushesEnded():
-	case <-time.After(5 * time.Second):
-		t.Fatalf("%s still waits for earlier pushes", sc.Command.ID)
-	}
-}
-
-// testCPSigningPushStreamOrder verifies that positions follow the order of sending when
-// the handler call of a later push runs first.
-func testCPSigningPushStreamOrder(t *testing.T, factory CPProviderFactory) {
-	t.Helper()
-	server, clients, cleanup := factory(t)
-	t.Cleanup(cleanup)
-
-	const push1, push2, other = "contract-order-push-1", "contract-order-push-2", "contract-order-other"
-	type observation struct {
-		sc    *cptypes.SignedCommand
-		ended bool // earlier pushes had ended when the handler call examined the position
-	}
-	seen := map[string]chan observation{
-		push1: make(chan observation, 1),
-		push2: make(chan observation, 1),
-		other: make(chan observation, 1),
-	}
-	push2Examined := make(chan struct{})
-	releasePush1 := sync.OnceFunc(func() { close(push2Examined) })
-	// Registered after the provider cleanup, so it runs before it: Stop waits for handlers.
-	t.Cleanup(releasePush1)
-
-	ctx := context.Background()
-	require.NoError(t, clients["contract-steward-0"].SubscribeCommands(ctx, "contract-steward-0",
-		func(_ context.Context, sc *cptypes.SignedCommand) error {
-			if sc.Command.ID == push1 {
-				<-push2Examined
-			}
-			seen[sc.Command.ID] <- observation{sc: sc, ended: earlierPushesEnded(sc)}
-			if sc.Command.ID == push2 {
-				releasePush1()
-			}
-			return nil
-		}))
-
-	for _, c := range []cptypes.Command{
-		{ID: push1, Type: cptypes.CommandPushSigningCert},
-		{ID: push2, Type: cptypes.CommandPushSigningCert},
-		{ID: other, Type: cptypes.CommandSyncConfig},
-	} {
-		c.StewardID, c.Timestamp = "contract-steward-0", time.Now()
-		require.NoError(t, server.SendCommand(ctx, &cptypes.SignedCommand{Command: c}))
-	}
-
-	observed := func(id string) observation {
-		select {
-		case o := <-seen[id]:
-			require.NotNil(t, o.sc.Position, "%s has no stream position", id)
-			return o
-		case <-time.After(5 * time.Second):
-			t.Fatalf("%s did not reach the handler", id)
-			return observation{}
-		}
-	}
-	second, third, first := observed(push2), observed(other), observed(push1)
-	assert.True(t, first.ended, "no push came before the first one")
-	assert.False(t, second.ended, "the first push has not ended")
-	assert.False(t, third.ended, "neither push has ended")
-
-	assert.False(t, earlierPushesEnded(second.sc), "an accepted push is open until EndPush")
-	first.sc.Position.EndPush()
-	requireEarlierPushesEnd(t, second.sc)
-	assert.False(t, earlierPushesEnded(third.sc), "the second push has not ended")
-	second.sc.Position.EndPush()
-	requireEarlierPushesEnd(t, third.sc)
 }
 
 // testCPEventPubSub verifies steward publishes an event and server receives it

@@ -952,12 +952,24 @@ type CertificateConfig struct {
 	ClusterCA *ClusterCAConfig `yaml:"cluster_ca,omitempty"`
 }
 
-// PublicAPICertConfig contains configuration for the public-facing API certificate.
-// Its names come from Server (ServerCertificateConfig).
+// PublicAPICertConfig contains configuration for the public-facing API certificate
 type PublicAPICertConfig struct {
-	// Source accepts only "internal" (the default when empty): the controller CA
-	// issues the certificate. ValidatePublicAPISource refuses any other value.
+	// Source specifies where the certificate comes from: "internal" (default) or "external"
+	// External: Load from CertPath/KeyPath (e.g., certbot/Let's Encrypt managed)
+	// Internal: Generate from internal CA
 	Source string `yaml:"source"`
+
+	// CertPath is the path to the certificate file (for source=external)
+	CertPath string `yaml:"cert_path"`
+
+	// KeyPath is the path to the private key file (for source=external)
+	KeyPath string `yaml:"key_path"`
+
+	// CommonName for the public API certificate
+	CommonName string `yaml:"common_name"`
+
+	// DNSNames for Subject Alternative Names
+	DNSNames []string `yaml:"dns_names"`
 }
 
 // InternalCertConfig contains configuration for the internal mTLS certificate
@@ -1634,15 +1646,27 @@ func applyEnvCertificateOverrides(cfg *Config) {
 	applyEnvPublicAPICertOverrides(cfg)
 }
 
-// applyEnvPublicAPICertOverrides applies the CFGMS_CERT_PUBLIC_API_SOURCE
-// override, creating the public API section on first use.
+// applyEnvPublicAPICertOverrides applies the CFGMS_CERT_PUBLIC_API_* overrides,
+// creating the public API section on first use.
 func applyEnvPublicAPICertOverrides(cfg *Config) {
-	envString("CFGMS_CERT_PUBLIC_API_SOURCE", func() *string {
+	publicAPI := func() *PublicAPICertConfig {
 		if cfg.Certificate.PublicAPI == nil {
 			cfg.Certificate.PublicAPI = &PublicAPICertConfig{}
 		}
-		return &cfg.Certificate.PublicAPI.Source
-	})
+		return cfg.Certificate.PublicAPI
+	}
+
+	if publicAPISource := os.Getenv("CFGMS_CERT_PUBLIC_API_SOURCE"); publicAPISource != "" {
+		publicAPI().Source = publicAPISource
+	}
+
+	if publicAPICertPath := os.Getenv("CFGMS_CERT_PUBLIC_API_CERT_PATH"); publicAPICertPath != "" {
+		publicAPI().CertPath = publicAPICertPath
+	}
+
+	if publicAPIKeyPath := os.Getenv("CFGMS_CERT_PUBLIC_API_KEY_PATH"); publicAPIKeyPath != "" {
+		publicAPI().KeyPath = publicAPIKeyPath
+	}
 }
 
 // envFirst returns the first non-empty value among the named variables.
@@ -1867,8 +1891,10 @@ func validateLoadedConfig(cfg *Config) error {
 		return err
 	}
 
-	if err := validateLoadedCertificate(cfg.Certificate); err != nil {
-		return err
+	if cfg.Certificate != nil && cfg.Certificate.CAPath != "" {
+		if err := ValidateCAPath(cfg.Certificate.CAPath); err != nil {
+			return err
+		}
 	}
 
 	if err := cfg.ValidateWebAuthn(); err != nil {
@@ -1888,16 +1914,6 @@ func validateLoadedConfig(cfg *Config) error {
 	}
 
 	return cfg.ValidateModuleTrust()
-}
-
-// validateLoadedCertificate checks the certificate section; nil passes.
-func validateLoadedCertificate(cc *CertificateConfig) error {
-	if cc != nil && cc.CAPath != "" {
-		if err := ValidateCAPath(cc.CAPath); err != nil {
-			return err
-		}
-	}
-	return cc.ValidatePublicAPISource()
 }
 
 // ValidateCAPath returns an error when caPath's final component is not "ca".
@@ -2060,23 +2076,12 @@ func (cc *CertificateConfig) ValidateCertificateArchitecture() error {
 	return nil
 }
 
-// ValidatePublicAPISource refuses every certificate.public_api.source other than
-// "internal". Stewards and cfg trust only the controller CA, so they cannot use a
-// listener whose certificate comes from anywhere else. An unset source means internal.
-func (cc *CertificateConfig) ValidatePublicAPISource() error {
-	if cc == nil || cc.PublicAPI == nil {
-		return nil
+// GetPublicAPISource returns the public API certificate source, defaulting to "internal"
+func (cc *CertificateConfig) GetPublicAPISource() string {
+	if cc != nil && cc.PublicAPI != nil && cc.PublicAPI.Source != "" {
+		return cc.PublicAPI.Source
 	}
-	switch cc.PublicAPI.Source {
-	case "", "internal":
-		return nil
-	default:
-		return fmt.Errorf(
-			"invalid certificate.public_api.source %q: use \"internal\"; "+
-				"the controller CA issues the public API certificate",
-			cc.PublicAPI.Source,
-		)
-	}
+	return "internal"
 }
 
 // GetIPTrustThreshold returns the IP-trust establishment threshold, defaulting
