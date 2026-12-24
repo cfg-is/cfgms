@@ -40,7 +40,7 @@ type stewardLog struct {
 	// writing guards queue alone, and is never held during file access, so that a
 	// log call never waits for the sender or a slow disk. It is taken after reading.
 	writing sync.RWMutex
-	queue   *logQueue // nil while the log is kept in memory
+	queue   *logoutbox.Queue // nil while the log is kept in memory
 
 	reading sync.Mutex
 	reader  *logoutbox.Reader
@@ -111,12 +111,12 @@ func (s *stewardLog) keep(e *interfaces.LogEntry) {
 		Fields:        s.redactor.Any(e.Fields),
 	}
 	if q := s.keepInMemory(entry); q != nil {
-		q.put(entry)
+		_ = q.Append(entry)
 	}
 }
 
 // keepInMemory keeps entry in memory, unless the log goes to the returned queue.
-func (s *stewardLog) keepInMemory(entry logoutbox.Entry) *logQueue {
+func (s *stewardLog) keepInMemory(entry logoutbox.Entry) *logoutbox.Queue {
 	s.writing.RLock()
 	defer s.writing.RUnlock()
 	if s.queue == nil {
@@ -125,7 +125,7 @@ func (s *stewardLog) keepInMemory(entry logoutbox.Entry) *logQueue {
 	return s.queue
 }
 
-func (s *stewardLog) diskQueue() *logQueue {
+func (s *stewardLog) diskQueue() *logoutbox.Queue {
 	s.writing.RLock()
 	defer s.writing.RUnlock()
 	return s.queue
@@ -202,7 +202,7 @@ func (s *stewardLog) moveTo(w *logoutbox.Writer) error {
 			return err
 		}
 	}
-	s.queue = newLogQueue(w, all.Items)
+	s.queue = logoutbox.NewQueue(w, all.Items, 0)
 	return nil
 }
 
@@ -213,7 +213,7 @@ func (s *stewardLog) close() {
 		return
 	}
 	if q := s.diskQueue(); q != nil {
-		q.close()
+		_ = q.Close()
 	}
 }
 
@@ -244,7 +244,7 @@ func (s *stewardLog) Bind(owner string) error {
 	// What is queued for the disk belongs to the owner until now. Written after the
 	// others are discarded, it would go to the next one.
 	q := s.diskQueue()
-	s.waiting = q != nil && s.owner != "" && s.owner != owner && !q.flush()
+	s.waiting = q != nil && s.owner != "" && s.owner != owner && !q.Flush()
 	if s.waiting {
 		return errStillQueued
 	}
@@ -291,7 +291,7 @@ func (s *stewardLog) Next(limit int) (logoutbox.Batch, error) {
 	}
 	q := s.diskQueue()
 	// Asked before the disk is read: what is queued now may be missing there.
-	batch := logoutbox.Batch{More: q != nil && q.busy()}
+	batch := logoutbox.Batch{More: q != nil && q.Busy()}
 	if s.gapIsDue(q) {
 		batch.Items = append(batch.Items, *s.gap)
 		s.gapReturned = true
@@ -303,7 +303,7 @@ func (s *stewardLog) Next(limit int) (logoutbox.Batch, error) {
 	return batch, errors.Join(err, diskErr)
 }
 
-func (s *stewardLog) gapIsDue(q *logQueue) bool {
+func (s *stewardLog) gapIsDue(q *logoutbox.Queue) bool {
 	return s.gap != nil && (s.gapSure || (q == nil && s.memory.Pending()))
 }
 
@@ -348,7 +348,7 @@ func (s *stewardLog) Pending() bool {
 	s.reading.Lock()
 	defer s.reading.Unlock()
 	q := s.diskQueue()
-	if s.gapIsDue(q) || (q != nil && q.busy()) || s.memory.Pending() {
+	if s.gapIsDue(q) || (q != nil && q.Busy()) || s.memory.Pending() {
 		return true
 	}
 	return s.openForReading() == nil && s.reader != nil && s.reader.Pending()

@@ -48,7 +48,7 @@ func OpenReader(dir string, opts ReaderOptions) (*Reader, error) {
 	if opts.ReadOnly {
 		check = checkDir
 	}
-	if err := check(dir); err != nil && !(opts.ReadOnly && errors.Is(err, os.ErrNotExist)) {
+	if err := check(dir); err != nil && (!opts.ReadOnly || !errors.Is(err, os.ErrNotExist)) {
 		return nil, fmt.Errorf("logoutbox: %w", err)
 	}
 	return &Reader{dir: dir, opts: opts, cur: readCursor(dir)}, nil
@@ -256,7 +256,7 @@ func (s *scan) lines(lines *lineReader, final bool) error {
 			return err
 		}
 		s.spent = !complete && size >= s.left
-		if size == 0 || !(complete || s.takesPart(size, final)) {
+		if size == 0 || (!complete && !s.takesPart(size, final)) {
 			return nil
 		}
 		s.left -= size

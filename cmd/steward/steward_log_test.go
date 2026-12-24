@@ -450,39 +450,51 @@ func TestStewardLog_OwnerIsNamedWithoutAConnection(t *testing.T) {
 // stuckWriter is a store on a disk that hangs until released.
 type stuckWriter struct {
 	*logoutbox.Writer
-	released chan struct{}
+	entered, released chan struct{}
 }
 
 func (w stuckWriter) Append(e logoutbox.Entry) error {
+	select {
+	case w.entered <- struct{}{}:
+	default:
+	}
 	<-w.released
 	return w.Writer.Append(e)
 }
 
-func stuckLog(t *testing.T, first ...logoutbox.Item) (s *stewardLog, release func()) {
+func stuckLog(t *testing.T, first ...logoutbox.Item) (s *stewardLog, w stuckWriter, release func()) {
 	t.Helper()
 	s = newStewardLog(t.TempDir())
 	require.NoError(t, s.openDisk())
 	s.gap = nil
-	w := stuckWriter{s.queue.w.(*logoutbox.Writer), make(chan struct{})}
-	s.queue = newLogQueue(w, first)
-	s.queue.patience = 20 * time.Millisecond
+	s.close()
+	disk, err := logoutbox.OpenWriter(s.dir, logoutbox.Limits{})
+	require.NoError(t, err)
+	w = stuckWriter{disk, make(chan struct{}, 1), make(chan struct{})}
+	s.queue = logoutbox.NewQueue(w, first, 20*time.Millisecond)
 	release = sync.OnceFunc(func() { close(w.released) })
-	t.Cleanup(func() { release(); s.queue.patience = time.Minute; s.close() })
-	return s, release
+	t.Cleanup(func() { release(); assert.True(t, stored(s)); s.close() })
+	return s, w, release
+}
+
+// stored waits until the disk has everything.
+func stored(s *stewardLog) bool {
+	for range 3000 {
+		if s.queue.Flush() {
+			return true
+		}
+	}
+	return false
 }
 
 // While the disk hangs, log calls go on, nothing says that the log is complete,
 // and later every entry is there or counted at its place.
 func TestStewardLog_ADiskThatHangsDoesNotHoldUpLogCalls(t *testing.T) {
-	s, release := stuckLog(t)
+	s, w, release := stuckLog(t)
 	const lost = 3
 	s.keep(logLine("0", nil))
-	require.Eventually(t, func() bool { // the writer has it in hand
-		s.queue.mu.Lock()
-		defer s.queue.mu.Unlock()
-		return len(s.queue.items) == 0
-	}, 60*time.Second, time.Millisecond)
-	for i := range logQueueEntries + lost {
+	<-w.entered // the writer has it in hand
+	for i := range logoutbox.QueueEntries + lost {
 		s.keep(logLine(fmt.Sprint(i+1), nil))
 	}
 	b, err := s.Next(5)
@@ -492,28 +504,28 @@ func TestStewardLog_ADiskThatHangsDoesNotHoldUpLogCalls(t *testing.T) {
 	require.NotNil(t, s.shipper(logging.NewNoopLogger()))
 
 	release()
-	require.Eventually(t, func() bool { return !s.queue.busy() }, 60*time.Second, 5*time.Millisecond)
-	s.queue.patience = time.Minute
+	require.True(t, stored(s))
 	s.keep(logLine("after", nil))
+	require.True(t, stored(s))
 	items := drain(t, s)
-	require.Len(t, items, 1+logQueueEntries+2)
-	for i, item := range items[:1+logQueueEntries] {
+	require.Len(t, items, 1+logoutbox.QueueEntries+2)
+	for i, item := range items[:1+logoutbox.QueueEntries] {
 		require.Equal(t, fmt.Sprint(i), item.Entry.Message)
 	}
-	assert.Equal(t, uint64(lost), items[1+logQueueEntries].Gap.Count)
-	assert.Equal(t, "after", items[2+logQueueEntries].Entry.Message)
+	assert.Equal(t, uint64(lost), items[1+logoutbox.QueueEntries].Gap.Count)
+	assert.Equal(t, "after", items[2+logoutbox.QueueEntries].Entry.Message)
 }
 
 // The entries that were in memory do not take the room of the log calls that follow.
 func TestStewardLog_EntriesFromMemoryTakeNoRoomInTheQueue(t *testing.T) {
-	first := make([]logoutbox.Item, 2*logQueueEntries)
+	first := make([]logoutbox.Item, 2*logoutbox.QueueEntries)
 	for i := range first {
 		first[i].Entry = &logoutbox.Entry{Time: time.Now(), Message: "from memory"}
 	}
-	s, release := stuckLog(t, first...)
+	s, _, release := stuckLog(t, first...)
 	s.keep(logLine("after", nil))
 	release()
-	require.Eventually(t, func() bool { return !s.queue.busy() }, 60*time.Second, 5*time.Millisecond)
+	require.True(t, stored(s))
 	items := drain(t, s)
 	require.Len(t, items, len(first)+1)
 	require.NotNil(t, items[len(first)].Entry)
@@ -523,14 +535,14 @@ func TestStewardLog_EntriesFromMemoryTakeNoRoomInTheQueue(t *testing.T) {
 // What an earlier identity logged may still be queued. The next one gets nothing
 // until that was written and discarded.
 func TestStewardLog_QueuedEntriesAreNotGivenToTheNextIdentity(t *testing.T) {
-	s, release := stuckLog(t)
+	s, _, release := stuckLog(t)
 	require.NoError(t, s.Bind("steward-a"))
 	s.keep(logLine("of a", nil))
 	require.Error(t, s.Bind("steward-b"))
 	_, err := s.Next(5)
 	require.Error(t, err)
 	release()
-	require.Eventually(t, func() bool { return !s.queue.busy() }, 60*time.Second, 5*time.Millisecond)
+	require.True(t, stored(s))
 	require.ErrorIs(t, s.Bind("steward-b"), logoutbox.ErrDiscarded)
 	assert.Empty(t, texts(drain(t, s)))
 }
