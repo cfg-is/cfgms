@@ -1491,6 +1491,45 @@ func (s *Server) handleDeleteStewardConfig(w http.ResponseWriter, r *http.Reques
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// backfillForDecommission writes the durable record of a steward that has only a registry
+// entry on this node, so that its decommission has a record to tombstone. On false the
+// response has been written.
+func (s *Server) backfillForDecommission(w http.ResponseWriter, r *http.Request, stewardID string) bool {
+	// Fallback: steward registered via gRPC path exists only in the in-memory
+	// registry but not in the durable store (Issue #2929 root cause).
+	memInfo, memExists := s.controllerService.GetStewardInfo(stewardID)
+	if !memExists {
+		// Not in either store — genuinely unknown steward.
+		s.writeErrorResponse(w, http.StatusNotFound, "Steward not found", "STEWARD_NOT_FOUND")
+		return false
+	}
+	// Cross-tenant scope check using the in-memory record's TenantID (fallback path).
+	// 404 instead of 403 to avoid existence disclosure across tenant boundaries.
+	if access := s.tenantAccessForScope(r.Context(), callerTenantScope(r), memInfo.TenantID, "DELETE /api/v1/stewards/{id}"); access != tenantAuthAllowed {
+		if !s.writeTenantCrossingIfNeeded(w, access, memInfo.TenantID) {
+			s.writeErrorResponse(w, http.StatusNotFound, "Steward not found", "STEWARD_NOT_FOUND")
+		}
+		return false
+	}
+	// Backfill a durable record before tombstoning — must succeed before any in-memory
+	// updates (mirrors the "durable write must succeed first" invariant). Populate at
+	// minimum ID and TenantID; the store stamps RegisteredAt/LastSeen itself. The record
+	// is born deregistered: the record decides the fleet status (service.FleetStatus), so
+	// a registered one would admit a quarantined steward if the tombstone write failed.
+	backfill := &business.StewardRecord{
+		ID:       stewardID,
+		TenantID: memInfo.TenantID,
+		Status:   business.StewardStatusDeregistered,
+	}
+	if backfillErr := s.stewardStore.RegisterSteward(r.Context(), backfill); backfillErr != nil && !errors.Is(backfillErr, business.ErrStewardAlreadyExists) {
+		s.logger.Error("decommission failed: backfill registration error",
+			"steward_id", logging.SanitizeLogValue(stewardID), "error", logging.SanitizeLogValue(backfillErr.Error()))
+		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to decommission steward", "INTERNAL_ERROR")
+		return false
+	}
+	return true
+}
+
 // handleDecommissionSteward handles DELETE /api/v1/stewards/{id}.
 // Tombstones the steward's durable record (status: deregistered), updates the in-memory
 // registry, and drops any active QUIC/gRPC session. The record is retained for audit.
@@ -1528,33 +1567,7 @@ func (s *Server) handleDecommissionSteward(w http.ResponseWriter, r *http.Reques
 			s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to look up steward", "INTERNAL_ERROR")
 			return
 		}
-		// Fallback: steward registered via gRPC path exists only in the in-memory
-		// registry but not in the durable store (Issue #2929 root cause).
-		memInfo, memExists := s.controllerService.GetStewardInfo(stewardID)
-		if !memExists {
-			// Not in either store — genuinely unknown steward.
-			s.writeErrorResponse(w, http.StatusNotFound, "Steward not found", "STEWARD_NOT_FOUND")
-			return
-		}
-		// Cross-tenant scope check using the in-memory record's TenantID (fallback path).
-		// 404 instead of 403 to avoid existence disclosure across tenant boundaries.
-		if access := s.tenantAccessForScope(r.Context(), callerTenantScope(r), memInfo.TenantID, "DELETE /api/v1/stewards/{id}"); access != tenantAuthAllowed {
-			if !s.writeTenantCrossingIfNeeded(w, access, memInfo.TenantID) {
-				s.writeErrorResponse(w, http.StatusNotFound, "Steward not found", "STEWARD_NOT_FOUND")
-			}
-			return
-		}
-		// Backfill a durable record before tombstoning — must succeed before any in-memory
-		// updates (mirrors the "durable write must succeed first" invariant). Populate at
-		// minimum ID and TenantID; the store stamps RegisteredAt/LastSeen/Status itself.
-		backfill := &business.StewardRecord{
-			ID:       stewardID,
-			TenantID: memInfo.TenantID,
-		}
-		if backfillErr := s.stewardStore.RegisterSteward(r.Context(), backfill); backfillErr != nil && !errors.Is(backfillErr, business.ErrStewardAlreadyExists) {
-			s.logger.Error("decommission failed: backfill registration error",
-				"steward_id", logging.SanitizeLogValue(stewardID), "error", logging.SanitizeLogValue(backfillErr.Error()))
-			s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to decommission steward", "INTERNAL_ERROR")
+		if !s.backfillForDecommission(w, r, stewardID) {
 			return
 		}
 	} else {
