@@ -639,3 +639,41 @@ func TestWorkflowPublicationReason_AgainstRealController(t *testing.T) {
 	publish(caller)
 	assert.NotContains(t, noteOf(), "publish again", "published again bottom up, the caller verifies")
 }
+
+// Publishing a called version again with other workflow bindings names, before the tap,
+// the published callers it stops.
+func TestWorkflowPublishStoppedCallers_AgainstRealController(t *testing.T) {
+	c := startWorkflowRealController(t)
+	const leaf, child, caller = "stop-leaf", "stop-child", "stop-caller"
+	store := workflow.NewWorkflowStore(c.ctrl.GetConfigStore(), journeyTenant)
+	calling := func(name, callee string) {
+		t.Helper()
+		vw, err := workflow.SavedVersion(workflow.Workflow{Name: name, Version: wfRealVersion, Steps: []workflow.Step{
+			{Name: "call", Type: workflow.StepTypeWorkflow, WorkflowCall: &workflow.WorkflowCallConfig{WorkflowName: callee}},
+		}}, false)
+		require.NoError(t, err)
+		require.NoError(t, store.StoreWorkflow(context.Background(), vw))
+	}
+	publish := func(name, version string) captured {
+		t.Helper()
+		ran, err := c.runWorkflowAs(t, wfRealAdmin, "publish", name, version)
+		require.NoError(t, err, ran.all())
+		return ran
+	}
+	c.seedWorkflow(t, journeyTenant, leaf)
+	calling(child, leaf)
+	calling(caller, child)
+	publish(leaf, wfRealVersion)
+	publish(child, wfRealVersion)
+	publish(caller, wfRealVersion)
+
+	newer, err := workflow.SavedVersion(workflow.Workflow{Name: leaf, Version: "9.0.0",
+		Steps: []workflow.Step{{Name: "newer", Type: workflow.StepTypeDelay, Delay: &workflow.DelayConfig{Duration: 10 * time.Millisecond}}}}, false)
+	require.NoError(t, err)
+	require.NoError(t, store.StoreWorkflow(context.Background(), newer))
+	publish(leaf, "9.0.0")
+
+	out := publish(child, wfRealVersion).stdout
+	assert.Contains(t, out, "This publish stops these published callers until each is published again, in this order:\n  "+
+		caller+" "+wfRealVersion+"\n")
+}
