@@ -53,6 +53,9 @@ func platformCACertPath() string {
 	return linuxCACertPath
 }
 
+// platformLauncherLogDir returns the directory of the launcher's log.
+func platformLauncherLogDir() string { return linuxLauncherChangePaths().LogDir() }
+
 // platformLogDir returns the steward log directory, respecting CFGMS_INSTALL_PREFIX
 // for test isolation.
 func platformLogDir() string {

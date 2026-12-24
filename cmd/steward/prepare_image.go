@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -40,7 +41,7 @@ var _ imageService = service.Manager(nil)
 // prepareImageOptions configures prepareImage.
 type prepareImageOptions struct {
 	CertStoreDir string
-	LogOutbox    string // the log not sent yet; "" when there is none to remove
+	UnsentLogs   []string // directories of logs that were not sent yet
 	DryRun       bool
 	Yes          bool
 }
@@ -87,6 +88,9 @@ Removed, from the log directory:
   outbox/                        the log that was not sent to the controller yet;
                                  a clone would send it as its own
 
+Removed, from the launcher's install root:
+  launcher-log/                  the same for the launcher's log
+
 Kept:
   the installed binary and the local log files
   the service definition and the registration token file (registration-token,
@@ -124,7 +128,7 @@ func buildPrepareImageCommand() *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("failed to determine executable path: %w", err)
 			}
-			opts.LogOutbox = service.LogOutboxPath()
+			opts.UnsentLogs = service.UnsentLogPaths()
 			return prepareImage(opts, service.New(exe), cmd.InOrStdin(), cmd.OutOrStdout())
 		},
 	}
@@ -245,7 +249,7 @@ func applyRemovalPlan(plan *identityRemovalPlan, opts prepareImageOptions) error
 		if p == keyPath {
 			continue // went with the device keys
 		}
-		if err := removePlanned(p, opts.LogOutbox); err != nil {
+		if err := removePlanned(p, opts.UnsentLogs); err != nil {
 			return fmt.Errorf("removed %d of %d items before failing: %w", i, len(plan.remove), err)
 		}
 	}
@@ -270,21 +274,23 @@ type identityRemovalPlan struct {
 // planImageRemoval lists everything prepare-image removes.
 func planImageRemoval(opts prepareImageOptions) (*identityRemovalPlan, error) {
 	plan, err := planIdentityRemoval(opts.CertStoreDir)
-	if err != nil || opts.LogOutbox == "" {
-		return plan, err
+	if err != nil {
+		return nil, err
 	}
-	if _, err := os.Lstat(opts.LogOutbox); err == nil {
-		plan.remove = append(plan.remove, opts.LogOutbox)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("failed to inspect the unsent log: %w", err)
+	for _, dir := range opts.UnsentLogs {
+		if _, err := os.Lstat(dir); err == nil {
+			plan.remove = append(plan.remove, dir)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("failed to inspect an unsent log: %w", err)
+		}
 	}
 	return plan, nil
 }
 
-// removePlanned removes path: the outbox with all it holds, anything else only when
+// removePlanned removes path: an unsent log with all it holds, anything else only when
 // it holds nothing unexpected. A link is removed, not followed.
-func removePlanned(path, outbox string) error {
-	if path != outbox {
+func removePlanned(path string, unsentLogs []string) error {
+	if !slices.Contains(unsentLogs, path) {
 		return removeNoFollow(path)
 	}
 	if err := os.RemoveAll(path); err != nil {

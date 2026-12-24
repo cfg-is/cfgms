@@ -160,7 +160,7 @@ func TestPrepareImage_RemovesIdentityKeepsTrustAnchorAndToken(t *testing.T) {
 }
 
 // A clone must not send the log of the machine the image was made from.
-func TestPrepareImage_RemovesTheStewardLogOutbox(t *testing.T) {
+func TestPrepareImage_RemovesUnsentLogs(t *testing.T) {
 	img := newEnrolledImage(t)
 	logDir := t.TempDir()
 	logs := newStewardLog(logDir)
@@ -169,17 +169,23 @@ func TestPrepareImage_RemovesTheStewardLogOutbox(t *testing.T) {
 	logs.close()
 	local := filepath.Join(logDir, "cfgms.log")
 	require.NoError(t, os.WriteFile(local, []byte("x"), 0600))
-	opts := prepareImageOptions{DryRun: true, LogOutbox: filepath.Join(logDir, logoutbox.DirName)}
+	outbox, launcherLog := filepath.Join(logDir, logoutbox.DirName), filepath.Join(t.TempDir(), "launcher-log")
+	require.NoError(t, os.MkdirAll(launcherLog, 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(launcherLog, "0000000000000001.log"), []byte("x"), 0600))
+	opts := prepareImageOptions{DryRun: true, UnsentLogs: []string{outbox, launcherLog}}
 
 	out, err := img.run(t, opts)
 	require.NoError(t, err)
-	assert.Contains(t, out, opts.LogOutbox)
-	assert.DirExists(t, opts.LogOutbox)
+	for _, dir := range opts.UnsentLogs {
+		assert.Contains(t, out, dir)
+		assert.DirExists(t, dir)
+	}
 
 	opts.DryRun, opts.Yes = false, true
 	_, err = img.run(t, opts)
 	require.NoError(t, err)
-	assert.NoDirExists(t, opts.LogOutbox)
+	assert.NoDirExists(t, outbox)
+	assert.NoDirExists(t, launcherLog)
 	assert.FileExists(t, local)
 	out, err = img.run(t, opts)
 	require.NoError(t, err)

@@ -22,6 +22,9 @@ func platformCACertPath() string {
 	return p
 }
 
+// platformLauncherLogDir returns "": no service is installed on this platform.
+func platformLauncherLogDir() string { return "" }
+
 // platformLogDir returns the steward log directory, respecting
 // CFGMS_INSTALL_PREFIX for test isolation.
 func platformLogDir() string {

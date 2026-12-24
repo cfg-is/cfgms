@@ -266,6 +266,11 @@ func TestPlatformLogDirNoPrefix(t *testing.T) {
 	assert.Equal(t, linuxLogDir, platformLogDir())
 }
 
+func TestUnsentLogPaths(t *testing.T) {
+	t.Setenv("CFGMS_INSTALL_PREFIX", "")
+	assert.Equal(t, []string{"/var/log/cfgms/outbox", linuxLauncherRoot + "/launcher-log"}, UnsentLogPaths())
+}
+
 // TestServiceUserIDs verifies that serviceUserIDs returns the correct uid/gid.
 // Uses the current process user (always exists) rather than the cfgms service user
 // which may not be present in test environments.

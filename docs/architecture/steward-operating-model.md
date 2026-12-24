@@ -897,7 +897,8 @@ sends it over `LogStream` while it is connected. The local log files stay as the
   another one, the steward discards what is stored, because it may be the log of another
   tenant, logs that the log starts anew and reports a gap of unknown size. The steward
   names itself as the owner when it starts, before it has a connection.
-  `cfgms-steward prepare-image` removes the store, so that a clone does not send it.
+  `cfgms-steward prepare-image` removes the store and the launcher's log, so that a clone
+  does not send them.
 - **Delivery.** An entry leaves the store only after the controller confirmed that it is
   stored. A connection that ends in between makes the steward send the entry again; the
   controller shows it once. A steward that was offline sends its backlog after it

@@ -91,6 +91,9 @@ func prepareDataDir() error {
 	return nil
 }
 
+// platformLauncherLogDir returns the directory of the launcher's log.
+func platformLauncherLogDir() string { return windowsLauncherChangePaths().LogDir() }
+
 // platformLogDir returns the platform-conventional steward log directory
 // (docs/architecture/steward-operating-model.md), mirroring
 // platformCACertPath's ProgramData-with-fallback resolution including the

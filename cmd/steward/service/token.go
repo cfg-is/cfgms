@@ -61,10 +61,14 @@ func purgeRegistrationToken(purge bool) error {
 	return nil
 }
 
-// LogOutboxPath returns the directory of the log that the controller does not have
-// yet, in the log directory of an installed service.
-func LogOutboxPath() string {
-	return filepath.Join(platformLogDir(), logoutbox.DirName)
+// UnsentLogPaths returns the directories of the logs that the controller does not have
+// yet, the steward's and the launcher's, of an installed service.
+func UnsentLogPaths() []string {
+	paths := []string{filepath.Join(platformLogDir(), logoutbox.DirName)}
+	if dir := platformLauncherLogDir(); dir != "" {
+		paths = append(paths, dir)
+	}
+	return paths
 }
 
 // purgeLogOutbox removes the log that the controller does not have yet from below

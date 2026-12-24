@@ -63,6 +63,12 @@ From the steward log directory:
 |------|-------|
 | `outbox/` | The log that was not sent to the controller yet. Without its removal every clone would send it. The other log files stay. |
 
+From the install root of the launcher:
+
+| Item | Holds |
+|------|-------|
+| `launcher-log/` | The launcher's log that was not sent to the controller yet. |
+
 Removal never follows symlinks, and the command refuses a certificate store
 directory that is itself a symlink.
 

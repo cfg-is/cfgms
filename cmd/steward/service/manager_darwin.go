@@ -46,6 +46,9 @@ func platformCACertPath() string {
 	return darwinCACertPath
 }
 
+// platformLauncherLogDir returns the directory of the launcher's log.
+func platformLauncherLogDir() string { return darwinLauncherChangePaths().LogDir() }
+
 // platformLogDir returns the steward log directory, respecting
 // CFGMS_INSTALL_PREFIX for test isolation.
 func platformLogDir() string {
