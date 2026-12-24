@@ -74,6 +74,11 @@ type Config struct {
 
 	// Component identifies the component within the service (e.g., "controller", "steward")
 	Component string
+
+	// EntryHook, when set, receives every entry this logger writes to the
+	// console. Entries that go to the global logging manager reach the manager's
+	// own hook instead.
+	EntryHook func(entry *interfaces.LogEntry)
 }
 
 // DefaultConfig returns a configuration suitable for development.
@@ -210,6 +215,17 @@ func (l *DefaultLogger) logEntry(ctx context.Context, level Level, levelStr, msg
 			}
 			return
 		}
+	}
+
+	if l.config.EntryHook != nil {
+		l.config.EntryHook(&interfaces.LogEntry{
+			Timestamp:   time.Now().UTC(),
+			Level:       levelStr,
+			Message:     SanitizeLogValue(msg),
+			ServiceName: l.config.ServiceName,
+			Component:   l.config.Component,
+			Fields:      keysAndValuesToMap(keysAndValues),
+		})
 	}
 
 	// Fallback to legacy stdout logging

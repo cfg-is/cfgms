@@ -69,6 +69,12 @@ type LoggingConfig struct {
 
 	// Event subscriber configuration (optional)
 	Subscribers []SubscriberConfig `yaml:"subscribers" json:"subscribers"` // Event subscribers for real-time forwarding
+
+	// EntryHook, when set, runs synchronously on every entry that passed the
+	// level filter, before the provider stores it. It may change the entry, but
+	// must replace the Fields map rather than write to it: the map may belong to
+	// the caller. It must not log through this manager.
+	EntryHook func(entry *interfaces.LogEntry) `yaml:"-" json:"-"`
 }
 
 // SubscriberConfig holds configuration for event subscribers
@@ -206,6 +212,7 @@ func (m *LoggingManager) WriteEntry(ctx context.Context, entry interfaces.LogEnt
 	if !m.shouldLog(entry.Level) {
 		return nil
 	}
+	m.runEntryHook(&entry)
 
 	var err error
 
@@ -225,6 +232,12 @@ func (m *LoggingManager) WriteEntry(ctx context.Context, entry interfaces.LogEnt
 	return err
 }
 
+func (m *LoggingManager) runEntryHook(entry *interfaces.LogEntry) {
+	if m.config.EntryHook != nil {
+		m.config.EntryHook(entry)
+	}
+}
+
 // WriteBatch writes multiple log entries efficiently
 func (m *LoggingManager) WriteBatch(ctx context.Context, entries []interfaces.LogEntry) error {
 	m.lifecycle.RLock()
@@ -239,6 +252,7 @@ func (m *LoggingManager) WriteBatch(ctx context.Context, entries []interfaces.Lo
 	for _, entry := range entries {
 		m.enhanceLogEntry(&entry, ctx)
 		if m.shouldLog(entry.Level) {
+			m.runEntryHook(&entry)
 			filteredEntries = append(filteredEntries, entry)
 		}
 	}
