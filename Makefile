@@ -1,4 +1,4 @@
-.PHONY: build test test-framework-api-sharded test-go-group-controller-core test-go-group-heavy-providers test-go-group-rest test-go-group-windows-api test-go-group-windows-controller test-go-group-windows-steward test-go-group-windows-cmd test-go-group-windows-cmd-steward-1 test-go-group-windows-cmd-steward-2 test-go-group-windows-cmd-steward-3 test-go-group-windows-cmd-steward-4 test-go-group-windows-rest test-go-group-macos-providers test-go-group-macos-steward test-go-group-macos-cmd-steward-1 test-go-group-macos-cmd-steward-2 test-go-group-macos-cmd-steward-3 test-go-group-macos-cmd-steward-4 test-go-group-macos-rest test-scripts test-unit test-integration-factory test-watch test-commit test-complete test-e2e-local test-e2e-parallel test-e2e-ci test-e2e-controller test-e2e-scenarios test-e2e-fleet test-ci test-integration test-security test-docker proto proto-gen proto-gen-modules proto-gen-clusterdelivery lint lint-log-injection complexity-report complexity-check complexity-replay duplication-report duplication-replay duplication-check clean security-trivy security-deps security-scan security-check security-precommit check-architecture check-license-headers generate-test-certificates build-msi-windows build-pkg-darwin release-artifacts test-release-artifacts test-install-sh install-cfg uninstall-cfg test-install-cfg test-frontend
+.PHONY: build test check-gosec-load-length test-framework-api-sharded test-go-group-controller-core test-go-group-heavy-providers test-go-group-rest test-go-group-windows-api test-go-group-windows-controller test-go-group-windows-steward test-go-group-windows-cmd test-go-group-windows-cmd-steward-1 test-go-group-windows-cmd-steward-2 test-go-group-windows-cmd-steward-3 test-go-group-windows-cmd-steward-4 test-go-group-windows-rest test-go-group-macos-providers test-go-group-macos-steward test-go-group-macos-cmd-steward-1 test-go-group-macos-cmd-steward-2 test-go-group-macos-cmd-steward-3 test-go-group-macos-cmd-steward-4 test-go-group-macos-rest test-scripts test-unit test-integration-factory test-watch test-commit test-complete test-e2e-local test-e2e-parallel test-e2e-ci test-e2e-controller test-e2e-scenarios test-e2e-fleet test-ci test-integration test-security test-docker proto proto-gen proto-gen-modules proto-gen-clusterdelivery lint lint-log-injection complexity-report complexity-check complexity-replay duplication-report duplication-replay duplication-check clean security-trivy security-deps security-scan security-check security-precommit check-architecture check-license-headers generate-test-certificates build-msi-windows build-pkg-darwin release-artifacts test-release-artifacts test-install-sh install-cfg uninstall-cfg test-install-cfg test-frontend
 
 # Use bash for all recipe commands (required for credential loading scripts)
 SHELL := /bin/bash
@@ -538,6 +538,9 @@ test-install-cfg: build-cli
 # test with pkg/testutil/buildinputs, or a change to the helper alone can pass
 # on a cached result.
 #
+# check-gosec-load-length is the first step: a package that is too long for
+# gosec fails here within seconds, not after the long Go groups (Issue #7528).
+#
 # CFGMS_TEST_INTEGRATION=0 on every Go group: `make test` is the
 # no-infrastructure unit run (the validator's PR unit run), also when the
 # environment says CI.
@@ -545,6 +548,7 @@ test: fix-git-bare
 	@echo "🧪 Running Tests (Smart Mode)"
 	@echo "============================="
 	@if [ "$$GITHUB_ACTIONS" != "true" ] && [ "$${CFGMS_VALIDATOR:-}" != "1" ]; then go clean -testcache; fi
+	@$(MAKE) check-gosec-load-length
 	@echo "🧪 Testing OSS Build..."
 	@CFGMS_TEST_INTEGRATION=0 $(MAKE) test-go-group-controller-core
 	@CFGMS_TEST_INTEGRATION=0 $(MAKE) test-go-group-heavy-providers
@@ -555,6 +559,13 @@ test: fix-git-bare
 	@$(MAKE) test-scripts
 	@echo ""
 	@echo "✅ ALL VALIDATION COMPLETE (HA + Scripts)"
+
+# Fails when the file list of a package is too long for one gosec load, and
+# warns when it is close (see the header of the script). The scan root has the
+# length of the one run-gosec.sh makes with mktemp; only its length matters, so
+# the path does not need to exist. Uses `go list` only: gosec is not needed.
+check-gosec-load-length:
+	@GOSEC_SCAN_ROOT=/tmp/gXXXXXX/s bash scripts/check-gosec-load-length.sh
 
 #	-timeout is a HANG DETECTOR, not a performance budget (Issue #2887). It applies
 #	per test binary (per package), so it scales with package size, not test health:
