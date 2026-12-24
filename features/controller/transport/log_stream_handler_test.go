@@ -33,6 +33,7 @@ type testLogStream struct {
 	resp    *transportpb.LogStreamResponse
 	ctx     context.Context
 	recvErr error
+	before  func(pos int) // runs before the entry at pos is received
 }
 
 func newTestLogStream(ctx context.Context, entries ...*transportpb.LogEntry) *testLogStream {
@@ -45,6 +46,9 @@ func (s *testLogStream) Recv() (*transportpb.LogEntry, error) {
 	}
 	if s.pos >= len(s.entries) {
 		return nil, io.EOF
+	}
+	if s.before != nil {
+		s.before(s.pos)
 	}
 	e := s.entries[s.pos]
 	s.pos++

@@ -102,6 +102,34 @@ func TestLogStreamHandler_LogFrameMapping(t *testing.T) {
 	assert.Equal(t, timeseries.LogSourceEvent, byMessage["event"].Source)
 }
 
+// Entries without a readable sequence number are not copies of each other.
+func TestLogStreamHandler_FramesWithoutASequenceAreEachAGap(t *testing.T) {
+	store := newTestLogStore(t)
+	h := newTestLogStreamHandler(t, store, DefaultLogStreamConfig(), "s1")
+	noSeq := func() *transportpb.LogEntry { return testFrame("line", entryFields(0, logging.StewardLogFieldSeq, "")) }
+
+	assert.Equal(t, int64(2), streamFrames(t, h, noSeq(), noSeq()))
+	assert.Len(t, heldEntries(t, store, "s1"), 2)
+}
+
+// One frame that the store would refuse must not keep its whole batch out.
+func TestLogStreamHandler_FrameTheStoreRefusesDoesNotBlockItsBatch(t *testing.T) {
+	store := newTestLogStore(t)
+	h := newTestLogStreamHandler(t, store, DefaultLogStreamConfig(), "s1")
+	noTime := testFrame("no time", entryFields(2))
+	noTime.Timestamp = timestamppb.New(time.Time{})
+	noEventTime := testFrame("event without a time", nil)
+	noEventTime.Timestamp = timestamppb.New(time.Time{})
+
+	assert.Equal(t, int64(4), streamFrames(t, h,
+		testFrame("good", entryFields(1)),
+		noTime,
+		testFrame("bad", entryFields(3, logging.StewardLogFieldEpoch, strings.Repeat("e", timeseries.MaxLogIDLength+1))),
+		noEventTime,
+	))
+	assert.Len(t, heldEntries(t, store, "s1"), 4)
+}
+
 // A frame sent twice is acknowledged twice, so the steward can delete it, and
 // stored once.
 func TestLogStreamHandler_FrameSentTwiceIsStoredOnce(t *testing.T) {
@@ -123,6 +151,7 @@ func TestLogStreamHandler_UnreadableFramesAreGaps(t *testing.T) {
 		"kind":       {[]string{logging.StewardLogFieldKind, "other"}, []timeseries.LogSource{"steward"}},
 		"empty kind": {[]string{logging.StewardLogFieldKind, ""}, []timeseries.LogSource{"steward"}},
 		"source":     {[]string{logging.StewardLogFieldSource, "other"}, []timeseries.LogSource{"steward", "launcher"}},
+		"sequence":   {[]string{logging.StewardLogFieldSeq, "18446744073709551616"}, []timeseries.LogSource{"steward"}},
 		"through": {[]string{logging.StewardLogFieldKind, logging.StewardLogKindWatermark,
 			logging.StewardLogFieldThrough, "yesterday"}, []timeseries.LogSource{"steward"}},
 		"gap time": {[]string{logging.StewardLogFieldKind, logging.StewardLogKindGap,
@@ -315,19 +344,50 @@ func TestLogStreamHandler_RateLimitedLogFrameNotCounted(t *testing.T) {
 	assert.Len(t, heldEntries(t, store, "s1"), int(got))
 }
 
-// A watermark says that all before it has arrived, so after a missed frame it is
-// neither stored nor counted.
+// A watermark says that all before it has arrived, so after a frame that was
+// dropped or not stored it is neither stored nor counted.
 func TestLogStreamHandler_NoWatermarkAfterAMissedFrame(t *testing.T) {
-	store := newTestLogStore(t)
-	in := &logStreamIngest{h: newTestLogStreamHandler(t, store, DefaultLogStreamConfig(), "s1"), peerID: "s1"}
+	const through = "2026-01-02T10:00:00Z"
+	t.Run("rate limit", func(t *testing.T) {
+		store := newTestLogStore(t)
+		h := newTestLogStreamHandler(t, store, LogStreamConfig{RateLimitPerSteward: 1}, "s1")
+		stream := newTestLogStream(peerContextWithCA(t, newTestCA(t), "s1"),
+			testFrame("a", entryFields(1)), testFrame("b", entryFields(2)), testFrame("c", entryFields(3)), watermark(4, through))
+		stream.before = func(pos int) {
+			if pos == 3 {
+				time.Sleep(1500 * time.Millisecond) // the budget for the watermark
+			}
+		}
 
-	require.NoError(t, in.accept(t.Context(), testFrame("held", entryFields(1))))
-	in.missed = true // what the rate limit and a failed write do
-	require.NoError(t, in.accept(t.Context(), watermark(9, time.Now().Format(time.RFC3339))))
-	in.storeFrames(t.Context())
+		require.NoError(t, h.HandleGRPC(stream))
 
-	assert.Equal(t, int64(1), in.received)
-	assert.True(t, stewardLogStatus(t, store).Through.IsZero())
+		dropped := h.GetDropCount("s1")
+		require.Positive(t, dropped)
+		require.Less(t, dropped, int64(3), "the watermark itself must pass the rate limit")
+		assert.Equal(t, 3-dropped, stream.resp.GetEntriesReceived())
+		assert.True(t, stewardLogStatus(t, store).Through.IsZero())
+	})
+	t.Run("failed write", func(t *testing.T) {
+		store := newTestLogStore(t)
+		// The steward has no tenant while the first batch is written, so that write fails.
+		h := newTestLogStreamHandler(t, store, LogStreamConfig{RateLimitPerSteward: 10000})
+		frames := make([]*transportpb.LogEntry, logFrameBatchSize, logFrameBatchSize+1)
+		for i := range frames {
+			frames[i] = testFrame("line", entryFields(i))
+		}
+		stream := newTestLogStream(peerContextWithCA(t, newTestCA(t), "s1"), append(frames, watermark(9, through))...)
+		stream.before = func(pos int) {
+			if pos == logFrameBatchSize {
+				require.NoError(t, h.controllerService.RegisterSteward("s1", "tenant-a", "", "active"))
+			}
+		}
+
+		require.NoError(t, h.HandleGRPC(stream))
+
+		assert.Zero(t, stream.resp.GetEntriesReceived())
+		assert.True(t, stewardLogStatus(t, store).Through.IsZero())
+		assert.Empty(t, heldEntries(t, store, "s1"))
+	})
 }
 
 // An open stream holds a bounded amount in memory, also with few large frames.

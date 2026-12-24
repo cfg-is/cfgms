@@ -17,7 +17,7 @@ pkg/storage/interfaces/
   business/     // durable business data (tenants, RBAC, audit, sessions, stewards, commands, tokens)
   config/       // human-editable configuration data (YAML/JSON, inheritance)
   secrets/      // package doc only; secret persistence lives in pkg/secrets/interfaces
-  timeseries/   // package doc only; no contract defined
+  timeseries/   // append-only data kept for a limited time (logs of the stewards)
   blob/         // large binary objects (installers, reports, DNA snapshots)
 ```
 
@@ -72,7 +72,9 @@ visible in the tree while secrets remain in their dedicated package.
 
 ### `timeseries/`
 
-Holds a package doc and no interfaces.
+| File | Interface(s) | Purpose |
+|------|--------------|---------|
+| `log_store.go` | `LogStore`, `LogEntry`, `LogBatch`, `LogQuery`, `LogSource*`, `LogKind*`, `LogSourceStatus`, `LogLimits`, `ErrInvalidLogEntry`, `ErrInvalidLogQuery` | The logs that stewards send. Each source of each steward is limited on its own by number, size and age (`DefaultLogLimits`, or a `LogLimits` under `LogLimitsConfigKey`); a record sent twice is stored once. Conformance: `LogStoreContract`, `LogStoreDurabilityContract` |
 
 ## Root Package — Provider Registry
 
@@ -110,6 +112,7 @@ and fall back to a node-local default:
 | `RateCounterStoreCreator` | `business.RateCounterStore` | the per-source rate limiters' and the operator-payload sign throttle's node-local in-memory counters (ADR-031 Decision 1, Issue #3896) |
 | `UpgradeStoreCreator` | `business.UpgradeStore` | nothing — no in-memory fallback; the steward upgrade endpoints answer `503 UPGRADE_STORE_UNAVAILABLE`. The database provider shares records across nodes; the SQLite provider serves a single node (Issue #5977) |
 | `BatchJobStoreCreator` | `business.BatchJobStore` | nothing — no in-memory fallback; the batch job endpoints answer `503 SERVICE_UNAVAILABLE`. The database provider shares jobs across nodes; the SQLite provider serves a single node (Issue #6568) |
+| `LogStoreCreator` | `timeseries.LogStore` | nothing; both shipped providers implement it. The database provider shares the logs across nodes; the SQLite provider serves a single node and keeps the logs in a file of its own next to the configured one (`cfgms.db` gives `cfgms-logs.db`), so log writes do not hold up the business data |
 
 `RateCounterStoreCreator` backs cluster-visible, fixed-window abuse-budget
 counters — the durable replacement for Issue #3761's `clusterBudgetDivisor`,
@@ -191,7 +194,7 @@ Per ADR-003, deployments compose one provider per type:
 | Business data | SQLite | PostgreSQL |
 | Config storage | Flat file (`flatfile`) | PostgreSQL (`database`) |
 | Secrets | SOPS files | Key vault |
-| Timeseries | Local log files | ClickHouse / Timescale / Influx |
+| Timeseries | SQLite, in a file of its own | PostgreSQL |
 | Blobs | Local filesystem | S3-compatible object storage |
 
 The OSS column is the zero-config default, not a limit. Any commercial backend
@@ -223,6 +226,7 @@ providers per the ADR-003 mapping:
 | `business.RegistrationTokenStore` | SQLite |
 | `business.SessionStore` | SQLite |
 | `business.CommandStore` | SQLite |
+| `timeseries.LogStore` | SQLite (`<sqliteConnStr without .db>-logs.db`) |
 
 `sqliteConnStr` is a caller-controlled DSN:
 - Production: `"/var/lib/cfgms/cfgms.db"` (file path)

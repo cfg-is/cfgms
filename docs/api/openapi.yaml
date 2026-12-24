@@ -2965,7 +2965,7 @@ paths:
         - name: component
           in: path
           required: true
-          description: Component of a log entry. Events have none and never match.
+          description: Component name
           schema:
             type: string
       responses:
@@ -3016,7 +3016,7 @@ paths:
         - name: component
           in: path
           required: true
-          description: Component of a log entry. Events have none and never match.
+          description: Component name
           schema:
             type: string
       responses:

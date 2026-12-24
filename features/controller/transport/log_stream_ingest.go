@@ -70,6 +70,15 @@ func (in *logStreamIngest) accept(ctx context.Context, entry *transportpb.LogEnt
 			"log_kind", logging.SanitizeLogValue(entry.GetFields()[logging.StewardLogFieldKind]),
 			"log_source", logging.SanitizeLogValue(entry.GetFields()[logging.StewardLogFieldSource]))
 	}
+	in.hold(frame, proto.Size(entry))
+	if in.frames >= logFrameBatchSize || in.held >= logFrameBatchBytes {
+		in.storeFrames(ctx)
+	}
+	return nil
+}
+
+// hold adds a frame of the given wire size to the batch.
+func (in *logStreamIngest) hold(frame logFrame, size int) {
 	in.batch.Entries = append(in.batch.Entries, frame.entries...)
 	if !frame.through.IsZero() && frame.through.After(in.batch.Through[frame.source]) {
 		if in.batch.Through == nil {
@@ -78,11 +87,7 @@ func (in *logStreamIngest) accept(ctx context.Context, entry *transportpb.LogEnt
 		in.batch.Through[frame.source] = frame.through
 	}
 	in.frames++
-	in.held += proto.Size(entry)
-	if in.frames >= logFrameBatchSize || in.held >= logFrameBatchBytes {
-		in.storeFrames(ctx)
-	}
-	return nil
+	in.held += size
 }
 
 // storeFrames stores the held log frames. Frames of a failed write are not

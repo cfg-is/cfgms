@@ -23,6 +23,7 @@ import (
 	"github.com/cfgis/cfgms/pkg/storage/interfaces"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
+	"github.com/cfgis/cfgms/pkg/storage/interfaces/timeseries"
 	"github.com/cfgis/cfgms/pkg/storage/sqlitefile"
 )
 
@@ -40,6 +41,8 @@ var (
 	_ interfaces.UpgradeStoreCreator = (*SQLiteProvider)(nil)
 	// SQLite holds batch jobs in its own connection for a single node (Issue #6568).
 	_ interfaces.BatchJobStoreCreator = (*SQLiteProvider)(nil)
+	// SQLite holds the logs of the stewards in a file of their own (Epic #7443).
+	_ interfaces.LogStoreCreator = (*SQLiteProvider)(nil)
 )
 
 // SQLiteProvider implements the StorageProvider interface using SQLite for persistence.
@@ -341,6 +344,18 @@ func openBatchJobStore(ctx context.Context, dsn string) (business.BatchJobStore,
 		return nil, err
 	}
 	return store, nil
+}
+
+// CreateLogStore returns a SQLite-backed LogStore (Epic #7443) that serves a single
+// node. It opens a database file of its own next to the configured one (see
+// logDatabasePath) with the limits that config carries under
+// timeseries.LogLimitsConfigKey. Implements interfaces.LogStoreCreator.
+func (p *SQLiteProvider) CreateLogStore(config map[string]interface{}) (timeseries.LogStore, error) {
+	limits, err := timeseries.LogLimitsFromConfig(config)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: %w", err)
+	}
+	return openLogStore(context.Background(), logDatabasePath(getPath(config)), limits)
 }
 
 // nowUTC returns the current time in UTC (facilitates testing overrides if needed).

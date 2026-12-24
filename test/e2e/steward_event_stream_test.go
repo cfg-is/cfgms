@@ -156,7 +156,7 @@ func findFreePort(t *testing.T) int {
 
 // newStreamEnv creates a fully wired event-stream test environment:
 //   - cert manager (creates CA)
-//   - controller with file-backed steward event logging
+//   - controller, whose log store holds the events
 //   - one registered steward (HTTP registration + mTLS gRPC transport)
 //   - EventEmitter connected to the controller's LogStream RPC
 //   - admin mTLS HTTP client for querying GET /api/v1/stewards/{id}/logs
