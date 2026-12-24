@@ -4,7 +4,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, render, screen, fireEvent, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router'
-import { AuthProvider, useAuth } from '../auth/AuthContext.tsx'
+import { AuthProvider, RequireAuth, useAuth } from '../auth/AuthContext.tsx'
 import UserMenu from './UserMenu.tsx'
 
 // UserMenu uses <Link> (react-router) for the "My Passkeys" menu item.
@@ -202,7 +202,7 @@ describe('UserMenu', () => {
   })
 
   it('opens the menu and dispatches logout on click', async () => {
-    fetchMock.mockResolvedValueOnce(jsonResponse(204))
+    fetchMock.mockImplementation(() => Promise.resolve(jsonResponse(204)))
     renderWithRouter(
       <AuthProvider>
         <UserMenu />
@@ -216,6 +216,98 @@ describe('UserMenu', () => {
         '/api/v1/web/logout',
         expect.objectContaining({ method: 'POST' }),
       )
+    })
+  })
+
+  describe('sign-out while the controller pauses changes', () => {
+    const failureText = 'You are still signed in. Signing out did not work; try again.'
+
+    const paused = () => jsonResponse(503, { error: { code: 'CHANGES_PAUSED' } })
+
+    /** Renders the menu behind RequireAuth, as the app does, with a live session. */
+    async function openMenu(answerLogout: () => Promise<Response>) {
+      fetchMock.mockImplementation((input) => {
+        const url = String(input)
+        if (url.endsWith('/api/v1/web/logout')) return answerLogout()
+        return Promise.resolve(
+          jsonResponse(200, {
+            data: { ok: true, username: 'admin@msp-a', tenant_id: '', root_scope: false },
+          }),
+        )
+      })
+      renderWithRouter(
+        <AuthProvider>
+          <RequireAuth>
+            <UserMenu />
+          </RequireAuth>
+        </AuthProvider>,
+      )
+      const avatar = screen.getByRole('button', { name: /account menu/i })
+      await waitFor(() => expect(avatar).toHaveTextContent('AD'))
+      fireEvent.click(avatar)
+    }
+
+    function clickSignOut() {
+      fireEvent.click(screen.getByRole('menuitem', { name: /sign out/i }))
+    }
+
+    function logoutCalls() {
+      return fetchMock.mock.calls.filter((c) => String(c[0]).endsWith('/api/v1/web/logout'))
+    }
+
+    it.each([200, 401])('shows the login screen and no failure on %i', async (status) => {
+      await openMenu(() => Promise.resolve(jsonResponse(status)))
+      clickSignOut()
+      expect(
+        await screen.findByRole('button', { name: /sign in with a passkey/i }),
+      ).toBeInTheDocument()
+      expect(screen.queryByText(failureText)).not.toBeInTheDocument()
+      expect(screen.queryByText(/session expired/i)).not.toBeInTheDocument()
+    })
+
+    it('stays signed in and says so when changes are paused', async () => {
+      await openMenu(() => Promise.resolve(paused()))
+      clickSignOut()
+      expect(await screen.findByRole('alert')).toHaveTextContent(failureText)
+      expect(screen.getByText('admin@msp-a')).toBeInTheDocument()
+      expect(screen.getByRole('menuitem', { name: /sign out/i })).toBeInTheDocument()
+    })
+
+    it('handles a failure of a sign-out started with the keyboard', async () => {
+      await openMenu(() => Promise.resolve(paused()))
+      fireEvent.keyDown(screen.getByRole('menuitem', { name: /sign out/i }), { key: 'Enter' })
+      expect(await screen.findByRole('alert')).toHaveTextContent(failureText)
+    })
+
+    it('shows the failure even when the menu was closed before the answer', async () => {
+      let answer: (response: Response) => void = () => {}
+      await openMenu(
+        () =>
+          new Promise<Response>((resolve) => {
+            answer = resolve
+          }),
+      )
+      clickSignOut()
+      fireEvent.keyDown(document, { key: 'Escape' })
+      expect(screen.queryByRole('menu')).not.toBeInTheDocument()
+      act(() => answer(paused()))
+      expect(await screen.findByRole('alert')).toHaveTextContent(failureText)
+    })
+
+    it('sends the request again on a second click and signs out on 200', async () => {
+      let answer = paused()
+      await openMenu(() => Promise.resolve(answer))
+      clickSignOut()
+      await screen.findByRole('alert')
+      expect(logoutCalls()).toHaveLength(1)
+
+      answer = jsonResponse(200)
+      clickSignOut()
+      expect(
+        await screen.findByRole('button', { name: /sign in with a passkey/i }),
+      ).toBeInTheDocument()
+      expect(logoutCalls()).toHaveLength(2)
+      expect(screen.queryByText(failureText)).not.toBeInTheDocument()
     })
   })
 

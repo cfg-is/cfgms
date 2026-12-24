@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -156,11 +157,11 @@ func (h *Handler) handleExecuteScript(ctx context.Context, cmd *cpTypes.Command)
 	defer cancel()
 
 	executor := script.NewExecutor(cfg)
-	if relay != nil {
-		// The relay serves only this run's process tree: the executor reports
-		// the script process to it as soon as the process has started.
-		executor.SetOnStart(relay.ScriptStarted)
-	}
+	// The executor reports the script's root process once it has started: the
+	// handler records that it started, and the relay, when there is one, serves
+	// only this run's process tree from then on.
+	var started atomic.Bool
+	executor.SetOnStart(scriptOnStart(relay, &started))
 	result, execErr := executor.Execute(timeoutCtx)
 
 	if execErr != nil {
@@ -168,11 +169,7 @@ func (h *Handler) handleExecuteScript(ctx context.Context, cmd *cpTypes.Command)
 			"command_id", logging.SanitizeLogValue(cmd.ID),
 			"execution_id", logging.SanitizeLogValue(executionID),
 			"error", logging.SanitizeLogValue(execErr.Error()))
-		h.sendScriptFailed(ctx, cmd, map[string]interface{}{
-			"execution_id":    executionID,
-			"error":           execErr.Error(),
-			"timeout_seconds": int(timeoutSecs),
-		})
+		h.sendScriptFailed(ctx, cmd, executorFailedDetails(executionID, execErr, int(timeoutSecs), started.Load()))
 		return nil
 	}
 
@@ -240,6 +237,35 @@ func (h *Handler) resolveScriptRunAs(ctx context.Context, cmd *cpTypes.Command, 
 	}
 	cfg.RunAs = runAs
 	return true
+}
+
+// scriptOnStart returns the executor's onStart callback: it records in started
+// that the script's root process has started and, when relay is not nil, reports
+// the process to the relay (scriptrelay.Relay.ScriptStarted).
+func scriptOnStart(relay *scriptrelay.Relay, started *atomic.Bool) func(script.StartedProcess) {
+	return func(p script.StartedProcess) {
+		started.Store(true)
+		if relay != nil {
+			relay.ScriptStarted(p)
+		}
+	}
+}
+
+// executorFailedDetails are the command_failed details of a run whose executor
+// returned execErr. When the script's process had started (for example a script
+// killed at its timeout), they carry script_started "true", so the controller
+// knows the script ran; event details travel as strings over gRPC. Otherwise the
+// key is absent.
+func executorFailedDetails(executionID string, execErr error, timeoutSecs int, started bool) map[string]interface{} {
+	details := map[string]interface{}{
+		"execution_id":    executionID,
+		"error":           execErr.Error(),
+		"timeout_seconds": timeoutSecs,
+	}
+	if started {
+		details["script_started"] = "true"
+	}
+	return details
 }
 
 // sendScriptFailed reports an execute_script run that did not complete as

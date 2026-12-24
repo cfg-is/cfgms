@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -19,6 +20,7 @@ import (
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
+	"github.com/cfgis/cfgms/pkg/storage/sqlitefile"
 )
 
 const executionTestTenant = "tenant-exec"
@@ -228,10 +230,10 @@ func TestExecutionRetentionDefault(t *testing.T) {
 }
 
 // failingExecutionStore always fails, to prove a store outage never fails a run.
-type failingExecutionStore struct{ saves int }
+type failingExecutionStore struct{ saves atomic.Int64 }
 
 func (f *failingExecutionStore) Save(context.Context, *business.WorkflowExecutionRecord) error {
-	f.saves++
+	f.saves.Add(1)
 	return errors.New("store unavailable\ninjected")
 }
 func (f *failingExecutionStore) Get(context.Context, string, string) (*business.WorkflowExecutionRecord, error) {
@@ -250,7 +252,7 @@ func TestExecutionStoreWriteFailureNeverFailsRun(t *testing.T) {
 
 	exec := runToCompletion(t, e, execStoreCtx(executionTestTenant), twoStepWorkflow("failing-store-wf"))
 	assert.Equal(t, StatusCompleted, exec.GetStatus())
-	assert.Greater(t, failing.saves, 0, "the engine must have attempted to persist")
+	assert.Greater(t, failing.saves.Load(), int64(0), "the engine must have attempted to persist")
 
 	// The live in-memory state still answers while the store is down.
 	got, err := e.GetExecution(context.Background(), executionTestTenant, exec.ID)
@@ -261,6 +263,48 @@ func TestExecutionStoreWriteFailureNeverFailsRun(t *testing.T) {
 	_, err = e.GetExecution(context.Background(), executionTestTenant, "unknown")
 	require.Error(t, err)
 	assert.False(t, errors.Is(err, ErrExecutionNotFound))
+}
+
+// The last snapshot of a run that the store refused is stored once the store takes it
+// again. A shutdown in between tries once more and does not wait on.
+func TestTerminalSnapshotIsStoredOnceTheStoreRecovers(t *testing.T) {
+	for _, shutdown := range []bool{false, true} {
+		t.Run(fmt.Sprintf("shutdown=%t", shutdown), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "cfgms.db")
+			store := openSQLiteExecutionStore(t, path)
+			db, err := sqlitefile.Open(path)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = db.Close() })
+			for _, event := range []string{"INSERT", "UPDATE"} {
+				_, err = db.Exec(`CREATE TRIGGER refuse_` + event + ` BEFORE ` + event + ` ON workflow_executions
+					WHEN NEW.status = 'completed' BEGIN SELECT RAISE(ABORT, 'refused'); END`)
+				require.NoError(t, err)
+			}
+			e := newExecutionStoreEngine(t, store)
+			e.terminalSavePause = 10 * time.Millisecond
+			if shutdown {
+				e.terminalSavePause = time.Hour
+			}
+
+			exec := runToCompletion(t, e, execStoreCtx(executionTestTenant), twoStepWorkflow("recovering-store-wf"))
+			stored := func() string {
+				rec, err := store.Get(context.Background(), executionTestTenant, exec.ID)
+				require.NoError(t, err)
+				return rec.Status
+			}
+			require.Equal(t, string(StatusRunning), stored())
+			for _, event := range []string{"INSERT", "UPDATE"} {
+				_, err = db.Exec(`DROP TRIGGER refuse_` + event)
+				require.NoError(t, err)
+			}
+			if shutdown {
+				e.Shutdown()
+				assert.Equal(t, string(StatusCompleted), stored())
+				return
+			}
+			require.Eventually(t, func() bool { return stored() == string(StatusCompleted) }, 10*time.Second, 10*time.Millisecond)
+		})
+	}
 }
 
 func TestGetExecutionWithoutStoreIsNodeLocal(t *testing.T) {

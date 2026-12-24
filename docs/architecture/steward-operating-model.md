@@ -228,7 +228,7 @@ The controller computes the identifier from the effective configuration as it de
 So a change that sends no `sync_config` (a git sync import, an edit of an inherited level), or whose `sync_config` never arrives, is in force within one `converge_interval`.
 
 - **Bounds.** The call ends after 10 seconds without a connection, after 15 seconds in which the controller sends nothing, and after 60 seconds in all.
-- **Clock.** Only the steward's own convergence schedule starts a check. A lost connection that comes back, also after a controller restart, starts none: the steward asks at its next scheduled run, or fetches when a `sync_config` waited for it.
+- **Clock.** Only the steward's own convergence schedule starts a check. A lost connection that comes back, also after a controller restart, starts none: the steward asks at its next scheduled run, or fetches when a `sync_config` waited for it. Only a connection that comes back through an approved re-admission starts a pull ([Cfg Delivery](#cfg-delivery)).
 - **No check.** A steward without a controller connection, and one whose controller sent no identifier with the configuration it holds, applies that configuration and asks nothing; the checks start with the next configuration that arrives with an identifier. A report-only steward asks nothing and applies none. A connected steward that holds no configuration has no identifier to name, so its run pulls.
 - **Authorization.** The controller answers a check only where it would answer a pull: the same certificate, steward ID and lockdown rules apply, and a refused steward learns no identifier. A request that names no identifier gets the whole configuration.
 
@@ -580,6 +580,8 @@ Fragments are sourced by class:
 
 **Prefix-allowlisted keys.** The partition step admits a `host:*` attribute either by exact key or, where a key family is dynamic, by a declared prefix (`fragmentSpec.prefixes`). Matching keys are selected in sorted order, so a fragment hash changes only when its keys or values change. `host:os` carries the prefix `windows_feature.`: every Windows steward reports each enabled optional feature as `windows_feature.<Name>` = `enabled` on every DNA collection, where `<Name>` is the WMI `Name` of `Win32_OptionalFeature` with `InstallState` 1 (for example `windows_feature.Microsoft-Hyper-V`, `windows_feature.DirectoryServices-DomainController`, `windows_feature.DNS-Server-Full-Role`). On Server SKUs, roles such as AD DS, DNS and Hyper-V appear as optional features. The list is not truncated. If the query fails or times out (30 s limit), no `windows_feature.*` key is emitted for that collection. A role selector matches one with `dna.windows_feature.Microsoft-Hyper-V:enabled`. Feature collection runs in the background software pass, not the baseline fast path, and is absent on the osquery source path, which builds `host:os` from osquery state.
 
+**Installed software (`host:software`).** A Windows steward reports the programs installed for the whole machine (name, version, publisher) as one fragment; store apps and programs installed for one user are not included. The fragment holds `programs` (a list of `name`, `version`, `publisher`), `total` and `complete`; the shape is defined in `pkg/dna/software.go`, and every reader decodes it with `DecodeSoftwareInventory`, which refuses a wrong shape. It is read at the first DNA collection and again in each slow pass (below). The list is de-duplicated and sorted, so the hash changes only when the software changes. It is bounded to 5000 entries, 512 KiB of canonical bytes and 512 bytes per value; a cut list has `complete: false` and `total` gives the number found. An entry that cannot be read counts in `total` and sets `complete: false`. When an uninstall key itself cannot be opened or listed, the last good list is kept with its own `observed_at` (the time the list was read), and no fragment is emitted before the first good read; a device with no programs has a fragment with an empty list. The list is not a flat attribute, so role selectors cannot match on it. It comes from the gatherer on both source paths.
+
 **Slow software/security refresh.** The background software and security pass (packages, services, processes, security facts) starts on the first DNA collection and is re-collected on an interval (default 30 minutes, `dna.DefaultSlowCollectionInterval`; overridable in code with `dna.WithSlowCollectionInterval`, not yet configurable from steward config), so software installed or removed after the steward started is reflected in DNA within one interval. Only one slow collection runs at a time per collector. Each full controller connection builds its own collector, so no cached facts pass from one connection or steward identity to the next, and the connection's slow run is cancelled when that connection is disconnected (`Collector.Stop`): a cancelled run keeps no partial result, and repeated full connects in one process never leave an earlier connection's run going. Report-only links share one collector for the life of the process. A DNA refresh or unmanaged-drift comparison never waits for the slow run: it merges the result of the last completed run. A re-run that hits its 5-minute bound keeps the previous result and the next attempt waits one interval. The completion time of the last kept run is available through `Collector.SlowCollectedAt()`; it is not carried in the attributes or fragment payloads, so it does not alter fragment hashes.
 
 Ephemeral runtime values (utilisation, PIDs, per-process metrics, health) are **not DNA** (ADR-017 clause 4) — see [Performance](#performance) below. DNA serves two purposes:
@@ -745,7 +747,7 @@ When the controller connection is lost:
 
 The controller channel is an **additive overlay** on top of the convergence loop, not a replacement for it. A controller-connected steward behaves identically to a standalone steward for all convergence operations — the connection adds:
 
-1. **Cfg delivery** — the steward fetches its cfg over the gRPC data plane: when it starts, on a `sync_config`, and on a scheduled run when the controller's cfg [differs from the one it holds](#scheduled-configuration-check)
+1. **Cfg delivery** — the steward fetches its cfg over the gRPC data plane: on a `sync_config`, on a scheduled run when the controller's cfg [differs from the one it holds](#scheduled-configuration-check), when it starts, after an approved re-admission, and after a signing certificate push when a cfg had failed verification (see [Cfg Delivery](#cfg-delivery))
 2. **Near-real-time reporting** — convergence results, events, and heartbeats are forwarded upstream
 3. **Out-of-band `sync_config` trigger** — the controller can request immediate convergence (optimization only; the loop continues on schedule regardless, and each scheduled run asks for a changed cfg)
 
@@ -878,11 +880,13 @@ These behaviors require an active controller connection and are not available in
 
 ### Cfg Delivery
 
-The steward receives new cfgs in three ways, all over the gRPC data plane service:
+The steward receives new cfgs in five ways, all over the gRPC data plane service:
 
 - **Controller-initiated sync** — after a save-IS-deploy ConfigStore write on the controller, the controller fans out a `CommandSyncConfig` to the steward, prompting it to fetch the new cfg immediately.
 - **Scheduled check** — each scheduled convergence run [asks the controller](#scheduled-configuration-check) whether the cfg differs from the one the steward holds, and fetches it only when it does.
-- **Start** — the steward pulls its cfg when its process connects for the first time, and after an approved re-admission.
+- **Start** — the steward pulls its cfg when its process connects for the first time.
+- **Re-admission** — the steward pulls its cfg when its control connection is up again after an approved re-admission.
+- **Signing certificate push** — when the signature of a fetched cfg does not verify against the signing certificates the steward trusts, it fetches the cfg again once a `push_signing_cert` has been applied. A push without such a failure before it starts no fetch.
 
 Each lands the same outcome: the steward fetches the new cfg, verifies the controller's signature, stores it locally, and triggers a convergence run. Cfgs are signed by the controller's signing certificate — the steward verifies the signature before applying, ensuring cfgs cannot be tampered with in transit or injected by a rogue source.
 
@@ -907,6 +911,9 @@ The controller can push a one-off script for immediate execution, outside the cf
 - One-time operations that don't belong in desired state
 
 Results are reported back to the controller. Ad-hoc scripts do not modify the cfg.
+An `execute_script` whose executor fails reports `command_failed`; when the script's process
+had started (for example a script killed at its timeout), its details carry `script_started`,
+the string `"true"`.
 
 #### Script API Relay
 
