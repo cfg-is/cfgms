@@ -228,7 +228,7 @@ The controller computes the identifier from the effective configuration as it de
 So a change that sends no `sync_config` (a git sync import, an edit of an inherited level), or whose `sync_config` never arrives, is in force within one `converge_interval`.
 
 - **Bounds.** The call ends after 10 seconds without a connection, after 15 seconds in which the controller sends nothing, and after 60 seconds in all.
-- **Clock.** Only the steward's own convergence schedule starts a check. A lost connection that comes back, also after a controller restart, starts none: the steward asks at its next scheduled run, or fetches when a `sync_config` waited for it.
+- **Clock.** Only the steward's own convergence schedule starts a check. A lost connection that comes back, also after a controller restart, starts none: the steward asks at its next scheduled run, or fetches when a `sync_config` waited for it. Only a connection that comes back through an approved re-admission starts a pull ([Cfg Delivery](#cfg-delivery)).
 - **No check.** A steward without a controller connection, and one whose controller sent no identifier with the configuration it holds, applies that configuration and asks nothing; the checks start with the next configuration that arrives with an identifier. A report-only steward asks nothing and applies none. A connected steward that holds no configuration has no identifier to name, so its run pulls.
 - **Authorization.** The controller answers a check only where it would answer a pull: the same certificate, steward ID and lockdown rules apply, and a refused steward learns no identifier. A request that names no identifier gets the whole configuration.
 
@@ -745,7 +745,7 @@ When the controller connection is lost:
 
 The controller channel is an **additive overlay** on top of the convergence loop, not a replacement for it. A controller-connected steward behaves identically to a standalone steward for all convergence operations — the connection adds:
 
-1. **Cfg delivery** — the steward fetches its cfg over the gRPC data plane: when it starts, on a `sync_config`, and on a scheduled run when the controller's cfg [differs from the one it holds](#scheduled-configuration-check)
+1. **Cfg delivery** — the steward fetches its cfg over the gRPC data plane: on a `sync_config`, on a scheduled run when the controller's cfg [differs from the one it holds](#scheduled-configuration-check), when it starts, after an approved re-admission, and after a signing certificate push when a cfg had failed verification (see [Cfg Delivery](#cfg-delivery))
 2. **Near-real-time reporting** — convergence results, events, and heartbeats are forwarded upstream
 3. **Out-of-band `sync_config` trigger** — the controller can request immediate convergence (optimization only; the loop continues on schedule regardless, and each scheduled run asks for a changed cfg)
 
@@ -878,11 +878,13 @@ These behaviors require an active controller connection and are not available in
 
 ### Cfg Delivery
 
-The steward receives new cfgs in three ways, all over the gRPC data plane service:
+The steward receives new cfgs in five ways, all over the gRPC data plane service:
 
 - **Controller-initiated sync** — after a save-IS-deploy ConfigStore write on the controller, the controller fans out a `CommandSyncConfig` to the steward, prompting it to fetch the new cfg immediately.
 - **Scheduled check** — each scheduled convergence run [asks the controller](#scheduled-configuration-check) whether the cfg differs from the one the steward holds, and fetches it only when it does.
-- **Start** — the steward pulls its cfg when its process connects for the first time, and after an approved re-admission.
+- **Start** — the steward pulls its cfg when its process connects for the first time.
+- **Re-admission** — the steward pulls its cfg when its control connection is up again after an approved re-admission.
+- **Signing certificate push** — when the signature of a fetched cfg does not verify against the signing certificates the steward trusts, it fetches the cfg again once a `push_signing_cert` has been applied. A push without such a failure before it starts no fetch.
 
 Each lands the same outcome: the steward fetches the new cfg, verifies the controller's signature, stores it locally, and triggers a convergence run. Cfgs are signed by the controller's signing certificate — the steward verifies the signature before applying, ensuring cfgs cannot be tampered with in transit or injected by a rogue source.
 
