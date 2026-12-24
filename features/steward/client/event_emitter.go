@@ -5,6 +5,7 @@ package client
 import (
 	"context"
 	"errors"
+	"maps"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -279,6 +280,14 @@ type emitterStream struct {
 
 // send writes one entry, counting the stream's unconfirmed entries as lost on failure.
 func (s *emitterStream) send(entry *transportpb.LogEntry) error {
+	// An event can wait in the buffer. With the time of sending the controller can
+	// tell a wrong clock from a late event.
+	fields := maps.Clone(entry.GetFields())
+	if fields == nil {
+		fields = map[string]string{}
+	}
+	fields[logging.StewardLogFieldSent] = time.Now().UTC().Format(time.RFC3339Nano)
+	entry.Fields = fields
 	if err := s.stream.Send(entry); err != nil {
 		s.e.lostCount.Add(s.sent + 1)
 		return err
