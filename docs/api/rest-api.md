@@ -115,6 +115,16 @@ Most JSON handlers use the wrappers below. Binary/download, WebSocket and some n
 }
 ```
 
+### Pauses for Changes
+
+A single-node controller compacts its database file when encrypted values have replaced
+older ones (see [Command Text in the Run Store](../architecture/controller-operating-model.md#command-text-in-the-run-store)).
+While it waits for the changes in progress, and until it is over, a request that can change
+something and every authenticated request in a session, also one that only reads, wait for
+up to 5 seconds and are then answered with `503`, the code `CHANGES_PAUSED` and
+`Retry-After` in seconds. Such a request was not carried out and can be sent again. A
+session stays valid; a logout that is answered this way has not ended it.
+
 ## Endpoints
 
 This is an integration/behavior guide, not a second exhaustive schema catalog.

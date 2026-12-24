@@ -146,6 +146,8 @@ type Engine struct {
 	// terminal snapshot is stored (WithRunFinishedHook).
 	runFinished        func(FinishedRun)
 	executionRetention int
+	terminalSaveWindow time.Duration
+	terminalSavePause  time.Duration
 
 	// Approval gate state (engine_approval.go). secrets holds encrypted
 	// checkpoints, approvalStore the pending/decided approval records.
@@ -157,6 +159,7 @@ type Engine struct {
 	baseCancel    context.CancelFunc
 	resuming      map[string]struct{}
 	background    sync.WaitGroup
+	backgroundMu  sync.Mutex // orders startBackground and Shutdown
 }
 
 // NewEngine creates a new workflow engine instance.
@@ -206,6 +209,8 @@ func NewEngine(moduleFactory ModuleLoader, logger logging.Logger, secrets secret
 		nodeID:                        defaultApprovalNodeID(),
 		resuming:                      make(map[string]struct{}),
 		executionRetention:            DefaultExecutionRetention,
+		terminalSaveWindow:            terminalSaveWindow,
+		terminalSavePause:             terminalSavePause,
 	}
 	engine.baseCtx, engine.baseCancel = context.WithCancel(context.Background())
 	for _, opt := range opts {
