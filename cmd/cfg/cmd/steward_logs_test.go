@@ -96,7 +96,7 @@ func TestStewardLogs_OutputWithGap(t *testing.T) {
     gap: 12 entries missing between 2026-12-24T08:00:00Z and 2026-12-24T08:10:00Z.
   launcher log: the controller has not received this log, or only a part of it.
   Steward last seen 2026-12-24T09:30:00Z.
-  The list is cut: older entries or gaps are left out. Raise --tail (now 100) or narrow the range.
+  The list is cut: older entries or gaps are left out. Raise --tail (now 100) or narrow the time range.
 `, stderr)
 }
 

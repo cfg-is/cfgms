@@ -369,17 +369,16 @@ func TestLogStreamHandler_NoWatermarkAfterAMissedFrame(t *testing.T) {
 	})
 	t.Run("failed write", func(t *testing.T) {
 		store := newTestLogStore(t)
-		h := newTestLogStreamHandler(t, store, LogStreamConfig{RateLimitPerSteward: 10000}, "s1")
+		// The steward has no tenant while the first batch is written, so that write fails.
+		h := newTestLogStreamHandler(t, store, LogStreamConfig{RateLimitPerSteward: 10000})
 		frames := make([]*transportpb.LogEntry, logFrameBatchSize, logFrameBatchSize+1)
 		for i := range frames {
 			frames[i] = testFrame("line", entryFields(i))
 		}
 		stream := newTestLogStream(peerContextWithCA(t, newTestCA(t), "s1"), append(frames, watermark(9, through))...)
-		// The steward has no tenant while the first batch is written, so that write fails.
-		h.controllerService = service.NewControllerService(logging.NewNoopLogger())
 		stream.before = func(pos int) {
 			if pos == logFrameBatchSize {
-				require.NoError(t, h.controllerService.RegisterSteward("s1", "tenant-1", "", "active"))
+				require.NoError(t, h.controllerService.RegisterSteward("s1", "tenant-a", "", "active"))
 			}
 		}
 
