@@ -50,14 +50,14 @@ func (f *pushGateFixture) requireRowOf(t *testing.T, tenantID string, status bus
 	assert.Equal(t, detail, rec.DeliveryDetail, tenantID)
 }
 
-// requireReceived takes one command per wanted ID, in any order, and then none.
+// requireReceived takes one command per wanted row ID, in any order, and then none.
 func (f *pushGateFixture) requireReceived(t *testing.T, want ...string) {
 	t.Helper()
 	got := make([]string, 0, len(want))
 	for range want {
 		select {
 		case cmd := <-f.received:
-			got = append(got, cmd.Command.ID)
+			got = append(got, service.DeliveryRowID(cmd.Command.ID))
 		case <-time.After(2 * time.Second):
 			t.Fatalf("the steward received %v, want %v", got, want)
 		}
@@ -76,7 +76,7 @@ func TestPendingDeliveryDrainHook_AncestorLabelledPushIsSentOnConnect(t *testing
 
 		f.connect(t)
 		f.requireReceived(t, "row-msp-a")
-		f.requireRowOf(t, "msp-a", business.DeliveryStatusDelivered, "")
+		f.requireRowOf(t, "msp-a", business.DeliveryStatusPending, business.DeliveryDetailSentAwaitingSteward)
 	})
 	t.Run("push of a root caller with an active crossing", func(t *testing.T) {
 		f := newAncestorFixture(t)
@@ -86,7 +86,7 @@ func TestPendingDeliveryDrainHook_AncestorLabelledPushIsSentOnConnect(t *testing
 
 		f.connect(t)
 		f.requireReceived(t, "row-root")
-		f.requireRowOf(t, "root", business.DeliveryStatusDelivered, "")
+		f.requireRowOf(t, "root", business.DeliveryStatusPending, business.DeliveryDetailSentAwaitingSteward)
 	})
 }
 

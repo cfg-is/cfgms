@@ -1558,6 +1558,14 @@ Ending a queue entry, storing the job's outcome and advancing the run are separa
 - **The start stopped midway.** A start creates each job and then queues it, and moves the run from `pending` to `running` once every device is queued. A script job that has no queue entry past the queue's maximum age while its run is still `pending` is closed (`closeInterruptedStart`): `no_result` with the stored detail "starting its run did not finish, the controller holds no result" (`run.ScriptStartInterruptedDetail`), or, when it already carries `deduplicated`, `cancelled` with that code. A job without a queue entry whose run is in any other state, or cannot be read, stays open.
 - **The run was not advanced.** `run.Manager.FinishRuns` recomputes every run, of every kind, that is `running` although all its jobs have ended, and one with no open job that is still `pending` an hour after it was created (a start that stopped midway; it ends `failed` when it has fewer jobs than devices). The recompute writes the run's status only while the run is open (`FinishRun`), so it never overwrites a cancel.
 
+**When a device is free for its next command.** The dispatcher has one command in flight per device. The lock on the device is in the memory of the node that sent the command, and names the execution that holds it. The device is free again when the steward reports, and also when that execution ends before the steward has reported:
+
+- **On the node that holds the lock**, a cancel of the run (`run.Manager.CancelRun`) and the close of an expired job release the lock at once (`Dispatcher.ReleaseDeviceForCancelledExecution`; start-up gives the run manager the dispatcher as its `DeviceLockReleaser`).
+- **On any other node**, the cancel or the close ends the entry in the shared execution queue. On each poll (30 seconds by default), before it sends anything, the dispatcher of the node that holds the lock reads the queue entry of each execution that holds a lock, and releases the lock when the entry is no longer queued or dispatched (`releaseEndedLocks`). An entry that cannot be read keeps its lock. So does one whose end could not be written, when an expired job is closed while the queue store fails; that lock ends with its lifetime.
+- **When the queue entry expires.** Queue maintenance can move the entry of an execution that was sent to `expired`, once it is past its expiry and past the dispatch timeout (see above). The same check on the next poll of the node that holds the lock then releases it, on one node and in a cluster, also while the script may still run.
+
+So the device's next queued command is sent within one poll interval, whichever node served the cancel or closed the job. Every one of these paths also ends the execution's relay grant, and releases a lock only for the execution it names: a late cancel of an older execution leaves the lock of a newer one. When none applies, for example because the steward never reports and its run stays open, the lock ends with its lifetime. A command that was still being prepared when its execution lost the lock is not sent. Releasing the lock does not stop a script that already runs on the endpoint.
+
 A job that has ended keeps its outcome: a cancel of the run (`UpdateJobStatus`) changes only jobs that are still open. When the retry of an idempotent script cannot be queued, for example because another run's identical execution is waiting, the reported failure is the job's outcome.
 
 **Saved (library) scripts (Issue #5422).** A saved script is a signed entry in the tenant's script library, and a library run works end to end:
@@ -1864,10 +1872,60 @@ A record-backed command is sent to the steward under its delivery record ID
 (`Publisher.PublishCommandWithID` / `TriggerConfigSyncWithID`): the `command_id`
 an operator sees in the API is the `Command.ID` the steward receives. A drained
 re-send of a `pending` record reuses that same ID, so a steward that already
-accepted it inside its replay window (`ErrCommandReplay`, 5 minutes) drops the
+accepted it inside its replay window (`ErrCommandDuplicate`, 5 minutes) drops the
 re-send instead of running the command a second time. A re-send after the window,
-or after a steward restart, still runs; `sync_config` is idempotent. Send paths
-with no delivery record keep generated IDs.
+or after a steward restart, still runs. Send paths with no delivery record keep
+generated IDs. `sync_config` is the exception, described next.
+
+**A configuration sync is settled by the steward, not by the send.** A send into a
+connection that went silent without a close succeeds locally until the QUIC idle
+timeout ends the connection, so for a `sync_config` row a successful send proves
+nothing. The row stays `pending` with detail `sent_awaiting_steward`
+(`service.MarkSent`), and the steward's events for the command decide
+(`service.ConfirmConfigSync`, called for every completion and failure event; only the
+steward that owns the row can settle it):
+
+| Steward event | Row |
+|---|---|
+| `command_completed`: it fetched its configuration and ran it, or was told that it has none | `acknowledged`, which is final |
+| `command_failed`: it could not fetch, verify or read it | stays `pending`, detail `steward_reported_failure` |
+| none, or only `command_received` | stays `pending` |
+
+`acknowledged` does not say that every resource converged. A resource that failed is
+reported in the steward's configuration status, and the steward tries it again on each
+convergence tick because it holds the configuration.
+
+A row that is still `pending` when the steward connects again is sent again. The
+repeat carries a new command ID, the row ID plus `~` and eight hex digits
+(`service.RepeatCommandID`, mapped back by `service.DeliveryRowID`): under the same ID
+the steward's replay window would refuse a repeat of a sync whose fetch was lost in the
+same cut. A repeat can therefore run a sync a second time, which is harmless: the
+command carries no configuration, the steward fetches its current one. All other
+command types keep the rule that a successful send makes the row `delivered`.
+
+One sync brings a steward up to date for all its open rows, so a connect sends one: the
+newest row that is not a config push is sent, and the older ones get the detail
+`covered_by_command:<command ID of the repeat>`. When the steward completes exactly that
+command, they are acknowledged with it. The match is on the command ID and not on time,
+because the clocks of controller nodes differ. Each config push row is still sent by
+itself, because the crossing decision and the push's own status belong to that row. A
+steward whose sync always fails therefore gets one repeat, plus one for each open push,
+at each connect. A steward from before the "no configuration" answer reports a failure
+when its last configuration was removed and is one such case.
+
+While nodes of a cluster run different versions, a node from before this rule still
+records its own sends as `delivered` and does not read the steward's report, so a sync it
+sent into a silent connection is lost as before, and a row stays `pending` until the
+steward connects to an upgraded node.
+
+This covers every configuration change that records a delivery: a config upload or
+delete, a launcher rollout, rollback or halt on a steward or a tenant, a config push, a
+tag or role change, and the workflow steps `set_ha_role` and
+`move_resource_to_cluster`. These have no delivery row: a git sync import and a
+reboot-window change, which send no sync at all (the steward reads them at its next
+configuration fetch); the save=deploy fan-out to the other stewards of the tenant,
+which includes the other cluster members after `move_resource_to_cluster` changed the
+cluster's document; and a batch job, which waits for each steward's completion itself.
 
 **Steward rejection report (Issue #4569).** When a steward refuses an inbound
 command on its receive path, it sends the controller a `types.Response` with
@@ -1886,7 +1944,9 @@ writes `DeliveryDetail` from its own constants, never the wire string. Two rules
 
 - `duplicate_id` on a `pending` or `delivered` record means the steward already
   holds the ID, so the record becomes `delivered` (this is how a drained re-send
-  of an already-accepted command resolves).
+  of an already-accepted command resolves). A `sync_config` record is left
+  unchanged: that the steward holds the command does not say that it applied the
+  configuration.
 - Any other code on a `pending` or `delivered` record makes it `rejected`.
   Records in any other state are left unchanged.
 
@@ -1894,20 +1954,21 @@ A `term_fenced` rejection is the one exception, and only when the report also
 carries `retryable: true` (Issue #4866). Both the code and the flag are required,
 because the flag comes from a steward that may be compromised. Such a command was
 most likely stamped during a leadership change, so the recorder asks
-`Publisher.RetryFenced` to re-send it — same ID, type and params from the delivery
-record — after `FenceRetryDelay` (default 2 seconds), with the term read again at
+`Publisher.RetryFenced` to re-send it — the refused command's ID, with type and params
+from the delivery record — after `FenceRetryDelay` (default 2 seconds), with the term read again at
 send time. A fence-rejected command never enters the steward's replay cache, so the
-re-send is not a `duplicate_id`. Each command gets at most `MaxFenceRetries` (3)
-re-sends. A re-send the steward accepts leaves the record `delivered` with detail
-`term_fenced: delivered on retry <n>`; a transport failure on a re-send returns the
+re-send is not a `duplicate_id`. Each delivery record gets at most `MaxFenceRetries` (3)
+re-sends, whatever repeat ID a refusal names. A re-send the steward accepts leaves the record `delivered` with detail
+`term_fenced: delivered on retry <n>` (a `sync_config` record stays `pending` until
+the steward reports the outcome); a transport failure on a re-send returns the
 record to `pending` for the on-connect drain. When all 3 re-sends are rejected, the
 record ends `rejected` with detail `term_fenced`. The attempt count is held per
 node in a TTL cache and is not persisted, so a controller restart or a stream that
 moves nodes can restart the budget. Every other rejection code is not retried.
 
-`rejected` is terminal: `UpdateDeliveryStatus` never moves a record out of it and
-returns `ErrDeliveryStatusTerminal`, which also settles the race where the
-steward's rejection arrives before the publisher's own `delivered` write.
+`rejected` and `acknowledged` are terminal: `UpdateDeliveryStatus` never moves a record
+out of them and returns `ErrDeliveryStatusTerminal`, which also settles the race where
+the steward's answer arrives before the sender's own write.
 Commands with no delivery record (generated IDs) are counted, not recorded.
 
 The job dispatcher sends `execute_script` under a generated ID with no delivery
