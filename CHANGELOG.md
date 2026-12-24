@@ -28,7 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before this release are not known.
 - A steward sends its own log to the controller, so `cfg steward logs` and the web console show
   why a resource failed without access to the device (Epic #7443). While the controller cannot be
-  reached the log waits in a store of at most 8 MiB in `outbox` below `CFGMS_LOG_DIR` and is sent
+  reached the log waits in a store of at most 16 MiB in `outbox` below `CFGMS_LOG_DIR` and is sent
   after the reconnect; when the store is full the oldest entries go and the answer shows a gap. A
   locked steward sends its log too and writes nothing to disk. Known secret values, values of
   fields and keys that name a secret, and texts with the shape of a credential are removed before
