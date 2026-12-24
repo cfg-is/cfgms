@@ -6,6 +6,7 @@ package logoutbox
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -17,35 +18,47 @@ func TestMark(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "a", "mark")
 	m, err := OpenMark(dir)
 	require.NoError(t, err)
-	assert.True(t, m.Time().IsZero())
-	require.NoError(t, m.Clear(), "nothing to clear")
+	_, known := m.Loss()
+	assert.False(t, known)
+	require.NoError(t, m.Forget(), "nothing to forget")
 
-	at := time.Now().Add(-time.Hour).UTC()
-	require.NoError(t, m.Set(at.Add(-time.Hour)))
-	require.NoError(t, m.Set(at))
-	m, err = OpenMark(dir)
-	require.NoError(t, err)
-	assert.True(t, at.Equal(m.Time()))
+	from := time.Now().Add(-time.Hour).UTC()
+	for _, want := range []Loss{
+		{From: from, Owner: "steward-a"},
+		{From: from, Until: from.Add(time.Minute), Owner: "steward-a"},
+		{},
+	} {
+		require.NoError(t, m.Set(want))
+		m, err = OpenMark(dir)
+		require.NoError(t, err)
+		got, known := m.Loss()
+		assert.True(t, known)
+		assert.Equal(t, want, got)
+	}
 
-	require.NoError(t, m.Clear())
-	assert.True(t, m.Time().IsZero())
+	require.NoError(t, m.Forget())
+	_, known = m.Loss()
+	assert.False(t, known)
 }
 
-// A mark that is damaged, or was planted, still says that there was one.
-func TestMark_UnusableIsNow(t *testing.T) {
+// A mark that is damaged, or was planted, still says that there was one, and names no
+// time that is still to come.
+func TestMark_Unusable(t *testing.T) {
 	for name, content := range map[string]string{
 		"empty":     "",
-		"no time":   "{}",
-		"in future": `{"time":"2999-01-01T00:00:00Z"}`,
-		"too large": `{"time":"2026-01-01T00:00:00Z","x":"` + string(make([]byte, maxSmallBytes)) + `"}`,
+		"in future": `{"from":"2999-01-01T00:00:00Z","until":"2999-01-02T00:00:00Z"}`,
+		"too large": `{"from":"2026-01-01T00:00:00Z","owner":"` + strings.Repeat("x", maxSmallBytes) + `"}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			m, err := OpenMark(filepath.Join(t.TempDir(), "mark"))
 			require.NoError(t, err)
 			require.NoError(t, os.WriteFile(filepath.Join(m.dir, markName), []byte(content), 0o600))
 			before := time.Now()
-			assert.False(t, m.Time().Before(before.Add(-time.Second)))
-			assert.False(t, m.Time().After(time.Now()))
+			got, known := m.Loss()
+			assert.True(t, known)
+			assert.False(t, got.From.Before(before))
+			assert.False(t, got.From.After(time.Now()))
+			assert.True(t, got.Until.IsZero())
 		})
 	}
 }

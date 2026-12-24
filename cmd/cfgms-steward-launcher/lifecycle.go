@@ -354,8 +354,8 @@ func (l *superviseLoop) resolveChild() (current, exe string, ok bool) {
 // runChild executes the child once and records its exit, runtime and whether
 // the binary that ran is the recorded known-good one.
 func (s *Supervisor) runChild(ctx context.Context, current, exe string) childRun {
-	started := s.clock.Now()
 	s.logf(levelInfo, "starting steward version %q", current)
+	started := s.clock.Now() // after the log call: how long the child ran decides on a rollback
 	exitErr := s.execOnce(ctx, current, exe)
 	ranFor := s.clock.Since(started)
 	s.logExit(current, ranFor, exitErr)

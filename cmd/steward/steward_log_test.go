@@ -28,7 +28,6 @@ import (
 	"github.com/cfgis/cfgms/pkg/logging/interfaces"
 	"github.com/cfgis/cfgms/pkg/registration/identity"
 	secretsif "github.com/cfgis/cfgms/pkg/secrets/interfaces"
-	"github.com/cfgis/cfgms/pkg/version"
 )
 
 func (s *roServer) shippedFrames() []*transportpb.LogEntry {
@@ -313,8 +312,8 @@ func TestStewardLog_LauncherLogReachesTheController(t *testing.T) {
 	t.Cleanup(func() { _ = writer.Close() })
 	require.NoError(t, writer.Append(logoutbox.Entry{
 		Time: time.Now(), Level: "WARN", Component: "launcher", Message: "rolled back to version v1, password=hunter2-hunter2"}))
-	t.Setenv(version.EnvLauncherLogDir, dir)
 	logs := newStewardLog(t.TempDir())
+	logs.openLauncher(dir, logging.NewNoopLogger())
 	require.NoError(t, logs.openDisk())
 	t.Cleanup(logs.close)
 	t.Cleanup(connectNormally(t, withStewardLog(context.Background(), logs), srv))
@@ -335,9 +334,11 @@ func TestStewardLog_LauncherLogReachesTheController(t *testing.T) {
 }
 
 // Under a launcher that keeps no log, the controller is not told that it has one.
-func TestLauncherLogSource_NoneWithoutADirectory(t *testing.T) {
-	t.Setenv(version.EnvLauncherLogDir, "")
-	assert.Nil(t, launcherLogSource(logging.NewNoopLogger()))
+func TestOpenLauncher_NothingWithoutADirectory(t *testing.T) {
+	s := newStewardLog("")
+	s.openLauncher("", logging.NewNoopLogger())
+	assert.Nil(t, s.launcher)
+	assert.Nil(t, s.mark)
 }
 
 func TestStewardLog_WithoutALogDirectoryStaysInMemory(t *testing.T) {

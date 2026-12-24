@@ -109,9 +109,18 @@ func TestRealWindowsCheckTrustedDir_SystemAndAdministratorsOnly(t *testing.T) {
 	mustNoError(t, checkTrustedDir(child))
 	mustNoError(t, checkPrivateDir(child))
 
-	// The launcher keeps its log in such a directory.
+	// The launcher keeps its log in such a directory, also in one that an earlier start
+	// left with the rights of its parent.
 	log := filepath.Join(dir, "launcher-log")
-	mustNoError(t, EnsurePrivateDir(log))
+	mustNoError(t, os.Mkdir(log, 0o755))
+	setDirSDDL(t, log, trustedDirSDDL+"(A;OICI;0x1200a9;;;BU)")
+	if err := checkPrivateDir(log); err == nil {
+		t.Fatal("a directory that every user can read counts as private")
+	}
+	mustNoError(t, EnsureLogDir(log))
+	mustNoError(t, checkPrivateDir(log))
+	mustNoError(t, os.Remove(log))
+	mustNoError(t, EnsureLogDir(log))
 	mustNoError(t, checkPrivateDir(log))
 }
 
@@ -267,7 +276,7 @@ func TestRealWindowsEnsureLaunchersDir_AppliesPrivateDACL(t *testing.T) {
 	requireElevated(t)
 	p := Paths{Root: filepath.Join(t.TempDir(), "CFGMS")}
 	mustNoError(t, os.MkdirAll(p.Root, 0o755))
-	mustNoError(t, EnsurePrivateDir(p.Dir()))
+	mustNoError(t, ensureLaunchersDir(p.Dir()))
 	mustNoError(t, checkPrivateDir(p.Dir()))
 
 	mustNoError(t, WritePending(p, Pending{Version: "2"}))

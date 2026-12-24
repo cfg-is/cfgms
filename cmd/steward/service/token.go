@@ -66,6 +66,9 @@ func purgeRegistrationToken(purge bool) error {
 func UnsentLogPaths() []string {
 	paths := []string{filepath.Join(platformLogDir(), logoutbox.DirName)}
 	if dir := platformLauncherLogDir(); dir != "" {
+		if prefix := os.Getenv("CFGMS_INSTALL_PREFIX"); prefix != "" {
+			dir = filepath.Join(prefix, dir[len(filepath.VolumeName(dir)):])
+		}
 		paths = append(paths, dir)
 	}
 	return paths

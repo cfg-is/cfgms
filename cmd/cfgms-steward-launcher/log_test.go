@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,12 +22,12 @@ func keptLog(t *testing.T, dir string) []logoutbox.Entry {
 	if err != nil {
 		t.Fatalf("OpenReader: %v", err)
 	}
-	items, err := reader.Next(1000)
+	batch, err := reader.Next(1000)
 	if err != nil {
 		t.Fatalf("Next: %v", err)
 	}
 	var entries []logoutbox.Entry
-	for _, item := range items {
+	for _, item := range batch.Items {
 		if item.Entry == nil {
 			t.Fatalf("the log has a gap: %+v", item.Gap)
 		}
@@ -143,5 +144,62 @@ func TestWarnWriter(t *testing.T) {
 	entries := keptLog(t, dir)
 	if len(entries) != 1 || entries[0].Level != levelWarn || entries[0].Message != "WARN service registration was deleted" {
 		t.Errorf("kept %+v", entries)
+	}
+}
+
+// hangingWriter is a store on a disk that hangs until released.
+type hangingWriter struct {
+	*logoutbox.Writer
+	released chan struct{}
+}
+
+func (w hangingWriter) Append(e logoutbox.Entry) error {
+	<-w.released
+	return w.Writer.Append(e)
+}
+
+// A disk that hangs keeps the launcher neither from starting the steward nor from
+// stopping.
+func TestSupervise_ADiskThatHangsDoesNotHoldItUp(t *testing.T) {
+	l := newLayout(t)
+	installFakeSteward(t, l, "v1")
+	if err := l.WriteCurrent("v1"); err != nil {
+		t.Fatalf("WriteCurrent: %v", err)
+	}
+	started := filepath.Join(t.TempDir(), "started")
+	envForChild(t, map[string]string{"FAKE_STEWARD_EXIT_CODE": "0", "FAKE_STEWARD_RECORD_LOG_DIR_FILE": started})
+	w, err := openLauncherStore(l.LogDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	hanging := hangingWriter{w, make(chan struct{})}
+	log := logoutbox.NewQueue(hanging, nil, 10*time.Millisecond)
+	s := &Supervisor{
+		Layout: l, StartupWindow: 50 * time.Millisecond, clock: &fakeClock{sinceResult: 0},
+		Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{},
+		ExtraArgs: []string{"-test.run=TestHelperProcess"}, Log: log,
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- s.Supervise(ctx) }()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		if _, err := os.Stat(started); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the steward was not started")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the launcher did not stop")
+	}
+	close(hanging.released)
+	if err := log.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
 	}
 }

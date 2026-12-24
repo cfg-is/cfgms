@@ -931,8 +931,10 @@ sends it over `LogStream` while it is connected. The local log files stay as the
   controller has not received it.
 - **Log in memory.** While the log of a run is in memory only, the steward keeps the time
   from which on its log is not sent in `launcher-log/steward-memory` below the install root.
-  The next run finds it and reports a gap of unknown size from that time to its own start. A
-  steward that runs without a launcher, or under one that predates this, has no such place:
+  The next run finds it and reports a gap of unknown size from that time to its own start,
+  also when that steward was locked again or has its store now. Because the last lines before
+  the end of a run are never sent from memory, each restart of a locked steward shows one.
+  A steward that runs without a launcher, or under one that predates this, has no such place:
   then a run that sends from memory first reports a gap of unknown size that ends at its
   start, and a run that has its store does not know that an earlier one lost its log.
 - **Locked steward.** A steward that starts locked writes nothing to its data directory. It

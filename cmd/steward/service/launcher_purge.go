@@ -31,7 +31,7 @@ const ensureGuardTimeout = 2 * time.Minute
 // every OS; missing files are not an error.
 func removeLauncherChangeFiles(p launcherupdate.Paths) error {
 	for _, dir := range []string{p.Dir(), p.LogDir()} {
-		if _, err := os.Stat(dir); err == nil {
+		if _, err := os.Lstat(dir); err == nil {
 			fmt.Printf("Removing %s...\n", dir)
 			if err := os.RemoveAll(dir); err != nil {
 				return fmt.Errorf("failed to remove launcher directory: %w", err)

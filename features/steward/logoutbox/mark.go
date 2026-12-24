@@ -14,15 +14,20 @@ import (
 
 const markName = "mark"
 
-// Mark is a time in a directory of its own. A program whose log is in memory only
-// keeps there from when on its log is not sent: a later run that finds the mark
-// knows that the entries since then are lost.
+// Mark is a file in a directory of its own that outlives a run whose log is in memory
+// only. A later run reads there which entries are lost.
 //
 // A Mark is not safe for concurrent use.
 type Mark struct{ dir string }
 
-type markFile struct {
-	Time time.Time `json:"time"`
+// Loss is what a Mark says.
+type Loss struct {
+	// From is the time from which on entries were not sent. Zero: none were lost.
+	From time.Time `json:"from"`
+	// Until is when the entries went to a store again, zero when they did not.
+	Until time.Time `json:"until"`
+	// Owner is the steward that wrote the entries, "" when it had no identity yet.
+	Owner string `json:"owner"`
 }
 
 // OpenMark opens the mark in dir, creating the directory when missing.
@@ -33,31 +38,38 @@ func OpenMark(dir string) (*Mark, error) {
 	return &Mark{dir: dir}, nil
 }
 
-// Time returns the stored time. It is zero when there is no mark, and at most now,
-// also when the mark cannot be read: that an earlier run left one is known then.
-func (m *Mark) Time() time.Time {
+// Loss returns what is stored. known is false when nothing is: an earlier run may then
+// have lost entries without a trace. A mark that cannot be read is a loss up to now.
+func (m *Mark) Loss() (loss Loss, known bool) {
 	data, err := readSmall(m.dir, markName)
 	if errors.Is(err, os.ErrNotExist) {
-		return time.Time{}
+		return Loss{}, false
 	}
 	now := time.Now().UTC()
-	var f markFile
-	if err != nil || json.Unmarshal(data, &f) != nil || f.Time.IsZero() || f.Time.After(now) {
-		return now
+	if err != nil || json.Unmarshal(data, &loss) != nil {
+		return Loss{From: now}, true
 	}
-	return f.Time.UTC()
+	// A planted time must not reach into the future.
+	if loss.From.After(now) {
+		loss.From = now
+	}
+	if loss.Until.After(now) || loss.Until.Before(loss.From) {
+		loss.Until = time.Time{}
+	}
+	return loss, true
 }
 
-// Set stores t.
-func (m *Mark) Set(t time.Time) error {
-	if err := replaceSmall(m.dir, markName, markFile{Time: storable(t.UTC())}); err != nil {
+// Set stores loss. When it fails the mark is as before.
+func (m *Mark) Set(loss Loss) error {
+	loss.From, loss.Until = storable(loss.From.UTC()), storable(loss.Until.UTC())
+	if err := replaceSmall(m.dir, markName, loss); err != nil {
 		return fmt.Errorf("logoutbox: %w", err)
 	}
 	return nil
 }
 
-// Clear removes the mark.
-func (m *Mark) Clear() error {
+// Forget removes the mark, so that nothing is known. It works when the disk is full.
+func (m *Mark) Forget() error {
 	if err := os.Remove(filepath.Join(m.dir, markName)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("logoutbox: %w", err)
 	}

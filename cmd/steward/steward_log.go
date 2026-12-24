@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"os"
 	"path/filepath"
 	"sync"
 	"time"
@@ -19,7 +18,6 @@ import (
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/logging/interfaces"
 	secretsif "github.com/cfgis/cfgms/pkg/secrets/interfaces"
-	"github.com/cfgis/cfgms/pkg/version"
 )
 
 // stewardLog keeps what this process logs until the controller has it. Secrets
@@ -58,9 +56,12 @@ type stewardLog struct {
 	gapSeq  uint64
 	gapSure bool // gap is sent in any case
 
+	gapOwner string // the steward whose earlier run lost gap; "" when not known
+
 	// mark stands on disk, outside the steward's data directory, while the log is in
 	// memory only. It is nil without a launcher and once the log is on disk.
-	mark *logoutbox.Mark
+	mark     *logoutbox.Mark
+	markFrom time.Time
 
 	// What the last Next returned: the last item of each store, and whether gap
 	// was among them.
@@ -71,6 +72,8 @@ type stewardLog struct {
 	// the disk.
 	sending sync.Mutex
 	sender  *client.LogShipper
+
+	launcher *logoutbox.Reader // the launcher's log; nil without one
 }
 
 var _ logoutbox.Source = (*stewardLog)(nil)
@@ -96,10 +99,15 @@ func stewardLogFrom(ctx context.Context) *stewardLog {
 	return s
 }
 
-// setGapNow says that a log was discarded.
+// setGapNow says that a log was discarded. A loss of the same owner before that stays
+// in the gap.
 func (s *stewardLog) setGapNow() {
 	now := time.Now().UTC()
-	s.setGap(now, now, true)
+	from := now
+	if s.gap != nil && s.gapOwner != "" && s.gapOwner == s.owner {
+		from = s.gap.Gap.From
+	}
+	s.setGap(from, now, true)
 }
 
 // setGap puts a gap of unknown size ahead of what is sent next.
@@ -169,6 +177,7 @@ func (s *stewardLog) openDisk() error {
 		return errors.Join(err, w.Close())
 	}
 	s.reader = r
+	s.diskQueue().Flush()
 	s.updateMark()
 	return nil
 }
@@ -226,6 +235,10 @@ func (s *stewardLog) close() {
 	}
 	if q := s.diskQueue(); q != nil {
 		_ = q.Close()
+		if s.reading.TryLock() { // a read that hangs must not hold up the end
+			s.updateMark()
+			s.reading.Unlock()
+		}
 	}
 }
 
@@ -262,6 +275,7 @@ func (s *stewardLog) Bind(owner string) error {
 	}
 	// Opened before the owner is set, so that this call reports what it discards.
 	errs := []error{s.openForReading()}
+	isNew := s.owner != owner
 	s.owner = owner
 	errs = append(errs, s.memory.Bind(owner))
 	if s.reader != nil {
@@ -270,6 +284,9 @@ func (s *stewardLog) Bind(owner string) error {
 	err := errors.Join(errs...)
 	if errors.Is(err, logoutbox.ErrDiscarded) {
 		s.setGapNow()
+	}
+	if isNew {
+		s.bindMark()
 	}
 	return err
 }
@@ -281,12 +298,18 @@ func (s *stewardLog) bindStored(id *StewardIdentity, logger logging.Logger) {
 	if s == nil || id == nil || id.StewardID == "" {
 		return
 	}
-	err := s.Bind(id.StewardID)
+	reportBind(s.Bind(id.StewardID), logging.StewardLogSourceSteward, logger)
+	if s.launcher != nil {
+		reportBind(s.launcher.Bind(id.StewardID), logging.StewardLogSourceLauncher, logger)
+	}
+}
+
+func reportBind(err error, log string, logger logging.Logger) {
 	switch {
 	case errors.Is(err, logoutbox.ErrDiscarded):
-		logger.Info("The log kept for the controller starts anew because this steward has a new identity")
+		logger.Info("The log kept for the controller starts anew because this steward has a new identity", "log", log)
 	case err != nil:
-		logger.Warn("The owner of the log kept for the controller could not be stored",
+		logger.Warn("The owner of the log kept for the controller could not be stored", "log", log,
 			"error", logging.SanitizeLogValue(err.Error()))
 	}
 }
@@ -388,8 +411,8 @@ func (s *stewardLog) shipper(logger logging.Logger) *client.LogShipper {
 		return s.sender
 	}
 	sources := []client.LogSource{{Name: logging.StewardLogSourceSteward, Store: s}}
-	if launcher := launcherLogSource(logger); launcher != nil {
-		sources = append(sources, *launcher)
+	if s.launcher != nil {
+		sources = append(sources, client.LogSource{Name: logging.StewardLogSourceLauncher, Store: s.launcher})
 	}
 	sender, err := client.NewLogShipper(client.LogShipperConfig{
 		Sources: sources,
@@ -402,23 +425,6 @@ func (s *stewardLog) shipper(logger logging.Logger) *client.LogShipper {
 	}
 	s.sender = sender
 	return sender
-}
-
-// launcherLogSource is the log of the launcher that supervises this process, or nil when
-// there is none or the launcher keeps no log. The directory lies in the launcher's
-// install root, not in the steward's data directory, so a locked steward reads and
-// commits it too.
-func launcherLogSource(logger logging.Logger) *client.LogSource {
-	dir := os.Getenv(version.EnvLauncherLogDir)
-	if dir == "" {
-		return nil
-	}
-	reader, err := logoutbox.OpenReader(dir, logoutbox.ReaderOptions{})
-	if err != nil {
-		logger.Warn("The launcher's log is not sent to the controller", "error", logging.SanitizeLogValue(err.Error()))
-		return nil
-	}
-	return &client.LogSource{Name: logging.StewardLogSourceLauncher, Store: reader}
 }
 
 // addSecret makes sure value never appears in a log entry.

@@ -269,6 +269,12 @@ func TestPlatformLogDirNoPrefix(t *testing.T) {
 func TestUnsentLogPaths(t *testing.T) {
 	t.Setenv("CFGMS_INSTALL_PREFIX", "")
 	assert.Equal(t, []string{"/var/log/cfgms/outbox", linuxLauncherRoot + "/launcher-log"}, UnsentLogPaths())
+
+	prefix := t.TempDir()
+	t.Setenv("CFGMS_INSTALL_PREFIX", prefix)
+	for _, path := range UnsentLogPaths() {
+		assert.True(t, strings.HasPrefix(path, prefix), path)
+	}
 }
 
 // TestServiceUserIDs verifies that serviceUserIDs returns the correct uid/gid.

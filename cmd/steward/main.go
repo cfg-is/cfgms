@@ -715,7 +715,7 @@ func runStewardInternal(ctx context.Context, regToken, controllerURL, configPath
 	defer stewardLogs.close()
 	ctx = withStewardLog(ctx, stewardLogs)
 	consoleLogger := logging.NewConsoleLogger(logLevelFromEnv(), stewardLogs.keep)
-	stewardLogs.markRun(os.Getenv(version.EnvLauncherLogDir), consoleLogger)
+	stewardLogs.openLauncher(os.Getenv(version.EnvLauncherLogDir), consoleLogger)
 	latch, regToken := lockDownDataDirAtStart(regToken, consoleLogger)
 
 	// ── File logging provider ─────────────────────────────────────────────────

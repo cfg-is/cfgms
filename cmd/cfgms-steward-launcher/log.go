@@ -29,8 +29,17 @@ var launcherLogLimits = logoutbox.Limits{MaxBytes: 2 << 20, SegmentBytes: 256 <<
 
 // openLauncherLog opens the store in dir, which on Windows only SYSTEM and
 // Administrators may read: it lies in the install root, which every user can.
-func openLauncherLog(dir string) (*logoutbox.Writer, error) {
-	if err := launcherupdate.EnsurePrivateDir(dir); err != nil {
+// Behind the queue a disk that hangs holds up the launcher for a second at most.
+func openLauncherLog(dir string) (logoutbox.Appender, error) {
+	w, err := openLauncherStore(dir)
+	if err != nil {
+		return nil, err
+	}
+	return logoutbox.NewQueue(w, nil, 0), nil
+}
+
+func openLauncherStore(dir string) (*logoutbox.Writer, error) {
+	if err := launcherupdate.EnsureLogDir(dir); err != nil {
 		return nil, err
 	}
 	return logoutbox.OpenWriter(dir, launcherLogLimits)
