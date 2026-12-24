@@ -40,23 +40,29 @@ func buildDNATestDSN() string {
 		host, port, "cfgms_test", "cfgms_test", password)
 }
 
-// skipIfDatabaseUnavailable skips the test when PostgreSQL is unreachable or
-// when running in short mode.
+// skipIfDatabaseUnavailable skips the test in short mode, or when PostgreSQL is
+// unreachable. With CFGMS_TEST_INTEGRATION=1 an unreachable PostgreSQL fails the
+// test: the PostgreSQL job sets it, and a skip there would look like a pass.
 func skipIfDatabaseUnavailable(t *testing.T) {
 	t.Helper()
 	if testing.Short() {
 		t.Skip("Skipping DNA database backend tests in short mode")
 	}
 
+	unavailable := t.Skip
+	if os.Getenv("CFGMS_TEST_INTEGRATION") == "1" {
+		unavailable = t.Fatal
+	}
+
 	dsn := buildDNATestDSN()
 	db, err := sql.Open("postgres", dsn)
 	if err != nil {
-		t.Skip("PostgreSQL test database not available:", err)
+		unavailable("PostgreSQL test database not available:", err)
 	}
 	defer db.Close() //nolint:errcheck
 
 	if err := db.Ping(); err != nil {
-		t.Skip("PostgreSQL test database not reachable:", err)
+		unavailable("PostgreSQL test database not reachable:", err)
 	}
 }
 
