@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -20,13 +21,16 @@ import (
 	"github.com/cfgis/cfgms/features/modules/stdlib/file"
 	"github.com/cfgis/cfgms/features/steward/config"
 	"github.com/cfgis/cfgms/features/steward/discovery"
+	"github.com/cfgis/cfgms/features/steward/modules/install"
 	moduleruntime "github.com/cfgis/cfgms/features/steward/modules/runtime"
 	"github.com/cfgis/cfgms/pkg/logging"
 	maintinterfaces "github.com/cfgis/cfgms/pkg/maintenance/interfaces"
+	"github.com/cfgis/cfgms/pkg/modules/bundle"
 	pkgtrust "github.com/cfgis/cfgms/pkg/modules/trust"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	storagecfg "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
+	"github.com/cfgis/cfgms/pkg/testutil"
 
 	pkgconfig "github.com/cfgis/cfgms/pkg/config"
 
@@ -102,6 +106,7 @@ func TestCreateModuleInstance(t *testing.T) {
 		errorAction  config.ErrorAction
 		expectModule bool
 		expectErr    bool
+		expectSkip   bool
 	}{
 		{
 			name:         "module not in registry - fail action",
@@ -117,7 +122,8 @@ func TestCreateModuleInstance(t *testing.T) {
 			registry:     discovery.ModuleRegistry{},
 			errorAction:  config.ActionContinue,
 			expectModule: false,
-			expectErr:    false,
+			expectErr:    true,
+			expectSkip:   true,
 		},
 		{
 			name:         "module not in registry - warn action",
@@ -125,7 +131,8 @@ func TestCreateModuleInstance(t *testing.T) {
 			registry:     discovery.ModuleRegistry{},
 			errorAction:  config.ActionWarn,
 			expectModule: false,
-			expectErr:    false,
+			expectErr:    true,
+			expectSkip:   true,
 		},
 		{
 			name:         "built-in file module loads successfully",
@@ -152,6 +159,7 @@ func TestCreateModuleInstance(t *testing.T) {
 			} else {
 				assert.NoError(t, err)
 			}
+			assert.Equal(t, tt.expectSkip, errors.Is(err, ErrModuleLoadSkipped))
 
 			if tt.expectModule {
 				assert.NotNil(t, module)
@@ -160,6 +168,109 @@ func TestCreateModuleInstance(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestCreateModuleInstance_LoadFailureIsLogged loads a real installed bundle
+// under an unset trust mode, which the trust check refuses.
+func TestCreateModuleInstance_LoadFailureIsLogged(t *testing.T) {
+	installRoot := t.TempDir()
+	installEchoBundle(t, installRoot, "widget", "cfgms", nil)
+	t.Setenv(installedModulesBundleDirEnvVar, installRoot)
+
+	for _, action := range []config.ErrorAction{config.ActionContinue, config.ActionWarn} {
+		t.Run(string(action), func(t *testing.T) {
+			logger := logging.NewCapturingLogger()
+			f := New(discovery.ModuleRegistry{}, config.ErrorHandlingConfig{ModuleLoadFailure: action}, logger)
+			f.SetModuleRuntime(moduleruntime.NewModuleRuntime(shortRuntimeDir(t)), "", nil)
+			t.Cleanup(f.UnloadAllModules)
+
+			instance, err := f.CreateModuleInstance("widget")
+			assert.Nil(t, instance)
+			require.ErrorIs(t, err, ErrModuleLoadSkipped)
+			assert.Contains(t, err.Error(), "unknown module trust mode")
+
+			require.Len(t, logger.WarnEntries, 1)
+			assert.Equal(t, "widget", logger.WarnEntries[0]["module"])
+			assert.Contains(t, logger.WarnEntries[0]["error"], "unknown module trust mode")
+		})
+	}
+}
+
+func TestLoadModule_UnprotectedTreeReasonIsKept(t *testing.T) {
+	installRoot := t.TempDir()
+	moduleRoot := installEchoBundle(t, installRoot, "widget", "cfgms", nil)
+	makeWritableByOthers(t, moduleRoot)
+
+	err := loadWidget(t, installRoot)
+	require.ErrorIs(t, err, install.ErrTreeNotProtected)
+	assert.Contains(t, err.Error(), `installation tree of module "widget" is not protected`)
+	assert.NotContains(t, err.Error(), "not found")
+
+	t.Run("a sibling's tree is not reported as this module's", func(t *testing.T) {
+		installRoot := t.TempDir()
+		installEchoBundle(t, installRoot, "widget", "cfgms", nil)
+		makeWritableByOthers(t, installEchoBundle(t, installRoot, "gadget", "cfgms", nil))
+
+		err := loadWidget(t, installRoot)
+		require.ErrorIs(t, err, install.ErrTreeNotProtected)
+		assert.Contains(t, err.Error(), "the modules directory, or another module in it, is not protected")
+		assert.NotContains(t, err.Error(), "installation tree of module")
+	})
+}
+
+// TestLoadModule_StartFailureNamesNoAbsolutePath installs a bundle whose binary
+// is not a program, so the module process cannot start.
+func TestLoadModule_StartFailureNamesNoAbsolutePath(t *testing.T) {
+	installRoot := filepath.Join(t.TempDir(), "modules")
+	require.NoError(t, install.EnsureProtectedDir(installRoot))
+	testutil.NewSignedBundle(t, testutil.BundleOptions{Name: "widget"}).
+		WriteRoot(t, filepath.Join(installRoot, "widget"), bundle.WriteOptions{})
+
+	err := loadWidget(t, installRoot)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `start bundle module "widget"`)
+	assert.Contains(t, err.Error(), filepath.Join("widget", testutil.BinaryFileName("widget", osArch())))
+	assert.NotContains(t, err.Error(), installRoot)
+	var pathErr *os.PathError
+	assert.ErrorAs(t, err, &pathErr, "the cause stays inspectable")
+}
+
+func TestLoadModule_UnreadableBundleReasonIsKept(t *testing.T) {
+	damage := func(t *testing.T, installRoot, name string) {
+		t.Helper()
+		moduleRoot := installEchoBundle(t, installRoot, name, "cfgms", nil)
+		require.NoError(t, os.WriteFile(filepath.Join(moduleRoot, "helper.dll"), []byte("x"), 0o600))
+	}
+
+	t.Run("the module itself", func(t *testing.T) {
+		installRoot := t.TempDir()
+		damage(t, installRoot, "widget")
+		err := loadWidget(t, installRoot)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "could not be read: read installed bundle at widget:")
+		assert.Contains(t, err.Error(), "helper.dll")
+		assert.NotContains(t, err.Error(), installRoot, "the reason reaches the controller; it names no absolute path")
+	})
+
+	t.Run("an absent module beside other damaged bundles", func(t *testing.T) {
+		installRoot := t.TempDir()
+		damage(t, installRoot, "gadget")
+		damage(t, installRoot, "gizmo")
+		err := loadWidget(t, installRoot)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "module widget not found; installed module bundles that could not be read: read installed bundle at gadget:")
+		assert.Contains(t, err.Error(), "; read installed bundle at gizmo:")
+		assert.NotContains(t, err.Error(), "\n")
+	})
+
+	t.Run("the modules directory", func(t *testing.T) {
+		installRoot := filepath.Join(t.TempDir(), "modules")
+		require.NoError(t, os.WriteFile(installRoot, []byte("not a directory"), 0o600))
+		err := loadWidget(t, installRoot)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "read installation directory the modules directory:")
+		assert.NotContains(t, err.Error(), installRoot)
+	})
 }
 
 func TestGetLoadedModules(t *testing.T) {
