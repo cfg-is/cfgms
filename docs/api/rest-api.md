@@ -4024,11 +4024,17 @@ check every run passes.
   absent when the trigger is not `active` or the schedule is not due again: it is not
   `enabled`, `end_time` comes first, it has reached `max_runs`, or the trigger's
   `error_handling` stopped it (`on_error` set to `pause` or `disable`, or
-  `max_consecutive_failures` reached). The last two are known only to the node that ran the
-  schedule: each node counts the runs it started itself, and an `error_handling` stop is
-  held in that node's memory. Another node can still answer a time for such a schedule, and
-  runs it when it takes over the scheduler. `next_execution` does not include `jitter`,
-  which can start a run up to that many seconds later.
+  `max_consecutive_failures` reached). It does not include `jitter`, which can start a run
+  up to that many seconds later.
+
+  The run count and an `error_handling` stop do not hold for good: only the memory of the
+  node that ran the schedule keeps them. The schedule runs again after that node restarts,
+  also when it is the only node (a scheduled run does not store `current_runs`, so the
+  restart forgets the runs since the trigger was last changed), and when another node takes
+  over the scheduler, which can already answer a `next_execution` for it. A change to the
+  trigger (an update, a claim, or a disable followed by an enable) lifts an
+  `error_handling` stop and can start the count again. To stop a schedule for good, disable
+  the trigger or set the schedule's `end_time`.
 - `schedule.last_execution` — when the schedule last started a run (a refused fire and a run
   now do not count), from the stored fire history, which keeps the last 50 fires.
 
