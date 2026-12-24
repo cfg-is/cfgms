@@ -38,15 +38,24 @@ var configloadCharEnvVars = []string{
 	"CFGMS_HTTP_LISTEN_ADDR", "CFGMS_REGISTRATION_WORKFLOW", "CFGMS_HA_MODE",
 	"CFGMS_STORAGE_CLUSTER_POSTGRES_DSN", "CFGMS_STORAGE_CLUSTER_SESSION_HMAC_KEY", "CFGMS_AUDIT_SINK",
 	"CFGMS_CLUSTER_CA_VAULT_ADDRESS", "CFGMS_CLUSTER_CA_VAULT_KEY_PATH", "CFGMS_CONTROLLER_CONFIG",
+	"CFGMS_SESSION_KEY_ALGORITHMS",
 }
 
-// configloadCharLoad clears every override variable, applies env, writes yaml
+// configloadCharUnsetEnv unsets every override variable for the test. A blank value
+// would not do: for CFGMS_SESSION_KEY_ALGORITHMS it counts as set and is refused.
+func configloadCharUnsetEnv(t *testing.T) {
+	t.Helper()
+	for _, k := range configloadCharEnvVars {
+		t.Setenv(k, "") // restores the caller's value when the test ends
+		require.NoError(t, os.Unsetenv(k))
+	}
+}
+
+// configloadCharLoad unsets every override variable, applies env, writes yaml
 // under t.TempDir() and loads it.
 func configloadCharLoad(t *testing.T, yamlText string, env map[string]string) (*Config, error) {
 	t.Helper()
-	for _, k := range configloadCharEnvVars {
-		t.Setenv(k, "")
-	}
+	configloadCharUnsetEnv(t)
 	for k, v := range env {
 		t.Setenv(k, v)
 	}
@@ -224,9 +233,7 @@ func TestConfigloadChar_StageOrderAndErrors(t *testing.T) {
 		assert.Contains(t, err.Error(), "failed to parse config file")
 	})
 	t.Run("relative cert_path anchored to config dir", func(t *testing.T) {
-		for _, k := range configloadCharEnvVars {
-			t.Setenv(k, "")
-		}
+		configloadCharUnsetEnv(t)
 		dir := t.TempDir()
 		path := filepath.Join(dir, "controller.cfg")
 		require.NoError(t, os.WriteFile(path, []byte("cert_path: certs\n"), 0600))
@@ -295,9 +302,7 @@ func TestConfigloadChar_PostOverrideValidation(t *testing.T) {
 		assert.Contains(t, err.Error(), "invalid certificate.ca_path")
 	})
 	t.Run("defaults without any config file", func(t *testing.T) {
-		for _, k := range configloadCharEnvVars {
-			t.Setenv(k, "")
-		}
+		configloadCharUnsetEnv(t)
 		t.Chdir(t.TempDir())
 		if _, statErr := os.Stat("/etc/cfgms/controller.cfg"); statErr == nil {
 			t.Fatal("unexpected production config present in test environment")
