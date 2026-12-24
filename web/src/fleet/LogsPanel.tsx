@@ -51,6 +51,7 @@ export interface LogCompleteness {
   lastSeen: string
   windowStart: string
   removedThrough: string
+  withheldBefore: string
   truncated: boolean
   sources: { steward?: LogSourceState; launcher?: LogSourceState }
 }
@@ -108,6 +109,7 @@ export function parseCompleteness(data: unknown): LogCompleteness | null {
     lastSeen: str(c.last_seen),
     windowStart: str(c.window_start),
     removedThrough: str(c.removed_through),
+    withheldBefore: str(c.withheld_before),
     truncated: c.truncated === true,
     sources: {
       steward: parseSourceState(sources.steward),
@@ -280,6 +282,11 @@ function Completeness({
         <p className="log-warn">
           Entries up to {completeness.removedThrough} may be missing: the controller keeps a limited
           log of each steward and removed the oldest.
+        </p>
+      )}
+      {completeness.withheldBefore !== '' && (
+        <p className="log-warn">
+          Some entries before {completeness.withheldBefore} are not available to you.
         </p>
       )}
       {completeness.truncated && (

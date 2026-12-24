@@ -106,23 +106,27 @@ func (in *logStreamIngest) storeFrames(ctx context.Context) {
 	in.received += frames
 }
 
-// store writes batch for the peer. The tenant is the one the registry has now: a
-// stream may stay open while its steward is moved.
+// store writes batch for the peer. An entry belongs to the tenant that the steward
+// had when the entry was written, also when it arrives after a move. The tenancy is
+// read each time: a stream may stay open while its steward is moved.
 func (in *logStreamIngest) store(ctx context.Context, batch timeseries.LogBatch) error {
 	if in.h.logStore == nil {
 		return errNoLogStore
 	}
-	tenantID := in.h.stewardTenant(in.peerID)
-	if tenantID == "" {
+	// A steward that disconnects does not undo what it has sent.
+	storeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), logStoreTimeout)
+	defer cancel()
+	tenancy, err := in.h.stewardTenancy(storeCtx, in.peerID)
+	if err != nil {
+		return err
+	}
+	if tenancy.Current == "" {
 		return errStewardNoTenant
 	}
 	batch.StewardID = in.peerID
 	for i := range batch.Entries {
-		batch.Entries[i].TenantID = tenantID
+		batch.Entries[i].TenantID = tenancy.At(batch.Entries[i].Time)
 	}
-	// A steward that disconnects does not undo what it has sent.
-	storeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), logStoreTimeout)
-	defer cancel()
 	return in.h.logStore.Append(storeCtx, batch)
 }
 

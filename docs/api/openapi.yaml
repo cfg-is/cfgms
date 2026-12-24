@@ -6369,6 +6369,12 @@ components:
                 The controller keeps a limited log of each steward. Entries of
                 the requested sources up to this time may have been removed.
                 Omitted when none was.
+            withheld_before:
+              type: string
+              format: date-time
+              description: >
+                Some entries of the window that were written before this time are
+                not available to the caller. Omitted when there are none.
             sources:
               type: object
               description: The requested log sources, keyed steward and launcher

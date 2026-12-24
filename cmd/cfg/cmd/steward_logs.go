@@ -120,6 +120,7 @@ type stewardLogCompleteness struct {
 	LastSeen    string                      `json:"last_seen"`
 	WindowStart string                      `json:"window_start"`
 	Removed     string                      `json:"removed_through"`
+	Withheld    string                      `json:"withheld_before"`
 	Truncated   bool                        `json:"truncated"`
 	Sources     map[string]stewardLogSource `json:"sources"`
 }
@@ -425,6 +426,9 @@ func printStewardLogCompleteness(w io.Writer, name string, answer stewardLogAnsw
 	if removedInside(c.Removed, c.WindowStart) {
 		say("Entries up to %s may be missing: the controller keeps a limited log of each steward and removed the oldest.",
 			logging.SanitizeLogValue(c.Removed))
+	}
+	if c.Withheld != "" {
+		say("Some entries before %s are not available to you.", logging.SanitizeLogValue(c.Withheld))
 	}
 	printStewardLogSources(say, c.Sources)
 	if c.LastSeen != "" {

@@ -72,7 +72,10 @@ type stewardLogCompleteness struct {
 	LastSeen    *time.Time `json:"last_seen,omitempty"`
 	WindowStart time.Time  `json:"window_start"`
 	// RemovedThrough is the time up to which the store's limits removed entries.
-	RemovedThrough *time.Time                        `json:"removed_through,omitempty"`
+	RemovedThrough *time.Time `json:"removed_through,omitempty"`
+	// WithheldBefore is set when the caller may not read some entries of the window
+	// that were written before this time, because the steward has moved since.
+	WithheldBefore *time.Time                        `json:"withheld_before,omitempty"`
 	Truncated      bool                              `json:"truncated"`
 	Sources        map[string]*stewardLogSourceState `json:"sources"`
 }
@@ -108,9 +111,8 @@ func (s *Server) handleGetStewardLogs(w http.ResponseWriter, r *http.Request) {
 		"module", logging.SanitizeLogValue(params.module),
 	)
 
-	// Containment resolves through ParentID ancestry, so "msp-ab" never matches "msp-a";
-	// a root caller subject to the ADR-025 boundary needs a crossing (Issue #4715).
-	if !s.authorizeStewardRead(w, r, stewardID, "GET /api/v1/stewards/{id}/logs") {
+	access, ok := s.authorizeStewardLogRead(w, r, stewardID)
+	if !ok {
 		return
 	}
 
@@ -119,7 +121,7 @@ func (s *Server) handleGetStewardLogs(w http.ResponseWriter, r *http.Request) {
 
 	// Without a store the controller holds nothing.
 	if store := s.GetStewardLogStore(); store != nil {
-		reader := stewardLogReader{ctx: r.Context(), store: store, stewardID: stewardID, params: params}
+		reader := stewardLogReader{ctx: r.Context(), store: store, stewardID: stewardID, params: params, access: access}
 		if err := reader.read(&response, now); err != nil {
 			s.logger.Error("Failed to query steward log store",
 				"steward_id", stewardIDForLog,
@@ -131,6 +133,60 @@ func (s *Server) handleGetStewardLogs(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.writeSuccessResponse(w, response)
+}
+
+// stewardLogAccess is what a caller may read of the log of one steward.
+type stewardLogAccess struct {
+	// tenants are those of the steward, now and before, that the caller may read.
+	// It is never empty: an empty filter of the store means every tenant.
+	tenants []string
+	// withheldBefore is when the steward last left a tenant that the caller may not
+	// read. Zero when there is none.
+	withheldBefore time.Time
+}
+
+// authorizeStewardLogRead gates on the caller's tenant and says which entries the
+// caller may read. An entry stays with the tenant the steward had when the entry was
+// written, so who reads a steward now does not read what it wrote for another tenant.
+// On a refusal the response has been written and ok is false.
+//
+// Containment resolves through ParentID ancestry, so "msp-ab" never matches "msp-a";
+// a root caller subject to the ADR-025 boundary needs a crossing (Issue #4715).
+func (s *Server) authorizeStewardLogRead(w http.ResponseWriter, r *http.Request, stewardID string) (access stewardLogAccess, ok bool) {
+	const route = "GET /api/v1/stewards/{id}/logs"
+	known, ok := s.authorizeStewardReadTenant(w, r, stewardID, route)
+	if !ok {
+		return access, false
+	}
+	tenancy, err := s.controllerService.StewardTenancy(r.Context(), stewardID)
+	if err != nil {
+		s.logger.Error("Failed to read the tenancy of a steward",
+			"steward_id", logging.SanitizeLogValue(stewardID),
+			"error", logging.SanitizeLogValue(err.Error()),
+		)
+		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to query steward log", "QUERY_ERROR")
+		return access, false
+	}
+	if tenancy.Current == "" {
+		tenancy.Current = known
+	}
+	// The registry of this node may not know of a move yet; the record does.
+	if tenancy.Current != known && !s.authorizeRecordRead(w, r, tenancy.Current, route, func() {
+		s.writeErrorResponse(w, http.StatusNotFound, "Steward not found", "STEWARD_NOT_FOUND")
+	}) {
+		return access, false
+	}
+
+	access.tenants = []string{tenancy.Current}
+	scope := s.tenantReadScope(r, route)
+	for _, move := range tenancy.Moves {
+		if scope.decide(move.FromTenantID) != tenantAuthAllowed {
+			access.withheldBefore = move.At
+		} else if !slices.Contains(access.tenants, move.FromTenantID) {
+			access.tenants = append(access.tenants, move.FromTenantID)
+		}
+	}
+	return access, true
 }
 
 // stewardLastSeen is when the steward was last heard from, read as the steward
@@ -306,6 +362,7 @@ type stewardLogReader struct {
 	store     timeseries.LogStore
 	stewardID string
 	params    stewardLogParams
+	access    stewardLogAccess
 }
 
 // read fills response with the matching events and their completeness.
@@ -321,6 +378,9 @@ func (rd stewardLogReader) read(response *stewardLogsResponse, now time.Time) er
 		return err
 	}
 	completeness.WindowStart = rd.params.windowStart(now, newest)
+	if rd.access.withheldBefore.After(completeness.WindowStart) {
+		completeness.WithheldBefore = &rd.access.withheldBefore
+	}
 	if err := rd.readGaps(completeness); err != nil {
 		return err
 	}
@@ -343,6 +403,7 @@ func (rd stewardLogReader) read(response *stewardLogsResponse, now time.Time) er
 func (rd stewardLogReader) entryQuery(start time.Time, limit int) timeseries.LogQuery {
 	query := timeseries.LogQuery{
 		StewardID: rd.stewardID,
+		TenantIDs: rd.access.tenants,
 		Sources:   rd.params.sources,
 		Kinds:     []timeseries.LogKind{timeseries.LogKindEntry},
 		Levels:    rd.params.levels,
@@ -409,6 +470,7 @@ func (rd stewardLogReader) readGaps(completeness *stewardLogCompleteness) error 
 	}
 	gaps, err := rd.store.Query(rd.ctx, timeseries.LogQuery{
 		StewardID: rd.stewardID,
+		TenantIDs: rd.access.tenants,
 		Sources:   sources,
 		Kinds:     []timeseries.LogKind{timeseries.LogKindGap},
 		Since:     completeness.WindowStart,

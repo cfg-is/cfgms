@@ -19,6 +19,7 @@ import (
 	transportpb "github.com/cfgis/cfgms/api/proto/transport"
 	controllerTransport "github.com/cfgis/cfgms/features/controller/transport"
 	"github.com/cfgis/cfgms/pkg/logging"
+	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces/timeseries"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
@@ -447,4 +448,66 @@ func TestStewardLogs_RootCallerNeedsCrossing(t *testing.T) {
 	rec = f.get(t, f.server.handleGetStewardLogs, operator, path, vars)
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	assert.Equal(t, []string{"client-line"}, logMessages(decodeData[stewardLogsResponse](t, rec)))
+}
+
+// An entry stays with the tenant the steward had when the entry was written, also
+// when it arrives after the move.
+func TestStewardLogs_EntriesFromBeforeAMoveStayWithTheOldTenant(t *testing.T) {
+	server, records, _ := setupMoveStewardServer(t)
+	server.controllerService.SetStewardStore(records)
+	setTestLogStore(t, server)
+	const id = "s-moved-log"
+	require.NoError(t, server.controllerService.RegisterSteward(id, "source-tenant", "addr", "registered"))
+	seedSteward(t, records, &business.StewardRecord{ID: id, TenantID: "source-tenant", Status: business.StewardStatusRegistered})
+	event := func(at time.Time, message string) *transportpb.LogEntry {
+		return &transportpb.LogEntry{Level: transportpb.Severity_SEVERITY_INFO, Message: message, Timestamp: timestamppb.New(at)}
+	}
+	before := time.Now().Add(-10 * time.Minute)
+
+	ingestStewardFrames(t, server, id, entryFrame("steward", 1, before, "before"), event(before, "event before"),
+		gapFrame("steward", 2, before.Add(-time.Minute), before, 5))
+	require.Equal(t, http.StatusOK, postMoveSteward(server, id, "dest-tenant").Code)
+	moved, err := records.GetSteward(t.Context(), id)
+	require.NoError(t, err)
+	require.Len(t, moved.TenantMoves, 1)
+	after := moved.TenantMoves[0].At.Add(time.Second)
+	ingestStewardFrames(t, server, id,
+		entryFrame("steward", 3, before.Add(time.Minute), "before, late"), event(before.Add(time.Minute), "event before, late"),
+		entryFrame("steward", 4, after, "after"), event(after, "event after"))
+
+	read := func(tenantID, query string) *httptest.ResponseRecorder {
+		key := NewEphemeralTestKey(t, server, []string{"steward:read-logs"}, tenantID, 5*time.Minute)
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/stewards/"+id+"/logs?"+query, nil)
+		req.Header.Set("X-API-Key", key)
+		rec := httptest.NewRecorder()
+		server.router.ServeHTTP(rec, req)
+		return rec
+	}
+
+	rec := read("dest-tenant", "")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.NotContains(t, rec.Body.String(), "before,")
+	assert.NotContains(t, rec.Body.String(), "source-tenant")
+	answer := decodeData[stewardLogsResponse](t, rec)
+	assert.ElementsMatch(t, []string{"after", "event after"}, logMessages(answer))
+	assert.Empty(t, answer.Completeness.Sources["steward"].Gaps, "the gap belongs to the old tenant")
+	require.NotNil(t, answer.Completeness.WithheldBefore)
+	assert.True(t, moved.TenantMoves[0].At.Equal(*answer.Completeness.WithheldBefore))
+
+	recent := decodeData[stewardLogsResponse](t, read("dest-tenant", "since="+after.UTC().Format(time.RFC3339Nano)))
+	assert.Nil(t, recent.Completeness.WithheldBefore, "nothing of this window is withheld")
+
+	assert.Equal(t, http.StatusNotFound, read("source-tenant", "").Code, "the old tenant has no steward any more")
+
+	// A caller who may read both tenants gets both parts.
+	all := decodeData[stewardLogsResponse](t, read(testRootTenantID, ""))
+	assert.Len(t, all.Events, 6)
+	assert.Len(t, all.Completeness.Sources["steward"].Gaps, 1)
+	assert.Nil(t, all.Completeness.WithheldBefore)
+
+	// It moves back: what the tenant in between has written stays there.
+	require.Equal(t, http.StatusOK, postMoveSteward(server, id, "source-tenant").Code)
+	back := decodeData[stewardLogsResponse](t, read("source-tenant", ""))
+	assert.Subset(t, logMessages(back), []string{"before", "event before", "before, late", "event before, late"})
+	require.NotNil(t, back.Completeness.WithheldBefore)
 }

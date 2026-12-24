@@ -1219,23 +1219,66 @@ func (s *ControllerService) readStewardTenant(ctx context.Context, stewardID str
 	return r, true, nil
 }
 
-// durableStewardTenant applies stewardTenant to the steward's record and mapping.
+// StewardTenancy is the tenant a steward belongs to and its recorded moves, oldest
+// first.
+type StewardTenancy struct {
+	Current string
+	Moves   []business.StewardTenantMove
+}
+
+// At returns the tenant the steward belonged to at time t.
+func (t StewardTenancy) At(at time.Time) string {
+	record := business.StewardRecord{TenantID: t.Current, TenantMoves: t.Moves}
+	return record.TenantAt(at)
+}
+
+// StewardTenancy reads the tenancy of a steward from its record, so a move made on
+// another node counts at once. Current is empty for a steward that is known nowhere.
+func (s *ControllerService) StewardTenancy(ctx context.Context, stewardID string) (StewardTenancy, error) {
+	s.mu.RLock()
+	entryTenant := ""
+	if info, ok := s.stewards[stewardID]; ok {
+		entryTenant = info.TenantID
+	}
+	s.mu.RUnlock()
+
+	ctx, cancel := context.WithTimeout(ctx, stewardTenantReadTimeout)
+	defer cancel()
+	return s.durableStewardTenancy(ctx, stewardID, entryTenant)
+}
+
+// durableStewardTenant is the current tenant of durableStewardTenancy.
 func (s *ControllerService) durableStewardTenant(ctx context.Context, stewardID, entryTenant string) (string, error) {
+	tenancy, err := s.durableStewardTenancy(ctx, stewardID, entryTenant)
+	return tenancy.Current, err
+}
+
+// durableStewardTenancy applies stewardTenant to the steward's record and mapping.
+func (s *ControllerService) durableStewardTenancy(ctx context.Context, stewardID, entryTenant string) (StewardTenancy, error) {
+	var tenancy StewardTenancy
 	var rec *business.StewardRecord
 	if s.stewardStore != nil {
 		var err error
 		rec, err = s.stewardStore.GetSteward(ctx, stewardID)
 		if err != nil && !errors.Is(err, business.ErrStewardNotFound) {
-			return "", fmt.Errorf("steward record: %w", err)
+			return StewardTenancy{}, fmt.Errorf("steward record: %w", err)
+		}
+		if rec != nil {
+			tenancy.Moves = rec.TenantMoves
 		}
 	}
-	return stewardTenant(rec, func() (string, error) {
+	var err error
+	tenancy.Current, err = stewardTenant(rec, func() (string, error) {
 		if s.dnaStorage == nil {
 			return "", nil
 		}
 		mapped, _, err := s.dnaStorage.GetDeviceTenant(ctx, stewardID)
 		return mapped, err
 	}, entryTenant)
+	if err != nil {
+		return StewardTenancy{}, err
+	}
+	return tenancy, nil
 }
 
 // stewardTenant is the one precedence rule for the tenant of a steward: its record rec

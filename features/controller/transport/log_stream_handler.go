@@ -192,17 +192,13 @@ func (h *LogStreamHandler) HandleGRPC(stream grpc.ClientStreamingServer[transpor
 	})
 }
 
-// stewardTenant is the tenant of a steward in the fleet registry, empty when the
-// steward is not known. It never comes from the wire.
-func (h *LogStreamHandler) stewardTenant(stewardID string) string {
+// stewardTenancy is the tenancy of a steward in the fleet registry, with no tenant
+// when the steward is not known. It never comes from the wire.
+func (h *LogStreamHandler) stewardTenancy(ctx context.Context, stewardID string) (service.StewardTenancy, error) {
 	if h.controllerService == nil {
-		return ""
+		return service.StewardTenancy{}, nil
 	}
-	info, ok := h.controllerService.GetStewardInfo(stewardID)
-	if !ok {
-		return ""
-	}
-	return info.TenantID
+	return h.controllerService.StewardTenancy(ctx, stewardID)
 }
 
 // logStreamPeerID returns the CN of the mTLS peer and fails closed without one.
