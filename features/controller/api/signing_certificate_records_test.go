@@ -263,8 +263,10 @@ func TestSigningCertificateRecords_ListGetAndRevokeThroughAnotherNode(t *testing
 	var fromFirst, fromSecond CertificateInfo
 	require.Equal(t, http.StatusOK, c.first.adminGet(t, "/api/v1/certificates/"+serial, &fromFirst))
 	require.Equal(t, http.StatusOK, c.second.adminGet(t, "/api/v1/certificates/"+serial, &fromSecond))
-	// The certificate directory keeps the expiry to the nanosecond, the certificate to the second.
-	fromFirst.ExpiresAt = fromFirst.ExpiresAt.Truncate(time.Second)
+	// The certificate directory keeps the expiry to the nanosecond and in the node's time zone, the
+	// certificate to the second and in UTC.
+	fromFirst.ExpiresAt = fromFirst.ExpiresAt.Truncate(time.Second).UTC()
+	fromSecond.ExpiresAt = fromSecond.ExpiresAt.UTC()
 	assert.Equal(t, fromFirst, fromSecond)
 	assert.Equal(t, serial, fromSecond.SerialNumber)
 

@@ -167,7 +167,8 @@ type TriggerConditionalStorer interface {
 // through which its due times are claimed. ClaimScheduleDue moves it to through, in one
 // atomic write, when the claim is before due or there is none, and answers claimed true.
 // Otherwise a node claimed due already: claimed is false and claimedThrough is the claim,
-// or due when the claim could not be read.
+// or due when the claim could not be read. A trigger that is not stored gets no claim:
+// claimed is false and claimedThrough is through, as it has no due times left.
 // Times are kept to the microsecond. The claim is not part of the TriggerRecord, so no
 // write of the record changes it; DeleteTrigger removes it.
 type TriggerScheduleClaimer interface {
