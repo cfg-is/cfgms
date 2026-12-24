@@ -51,6 +51,7 @@ const (
 	StoreNameTenantCrossing      StoreName = "TenantCrossingStore"
 	StoreNameCase                StoreName = "CaseStore"
 	StoreNameLease               StoreName = "LeaseStore"
+	StoreNameLog                 StoreName = "LogStore"
 )
 
 // RequirementSeverity controls whether a missing store blocks startup.
@@ -150,6 +151,8 @@ func (sm *StorageManager) HasStore(name StoreName) bool {
 		return sm.caseStore != nil
 	case StoreNameLease:
 		return sm.leaseStore != nil
+	case StoreNameLog:
+		return sm.logStore != nil
 	default:
 		return false
 	}
