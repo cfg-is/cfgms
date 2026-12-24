@@ -30,6 +30,7 @@ type FileProvider struct {
 	stopRotation chan struct{}
 	bgWg         sync.WaitGroup // tracks backgroundMaintenance goroutine and compressOldFiles goroutines
 	compressMu   sync.Mutex     // serializes compressOldFiles passes; see rotation.go
+	flushFails   uint64         // see FlushFailures; guarded by mutex
 }
 
 // FileConfig holds configuration for the file-based logging provider
@@ -350,24 +351,9 @@ func (p *FileProvider) QueryTimeRange(ctx context.Context, query interfaces.Time
 		return nil, fmt.Errorf("failed to find relevant log files: %w", err)
 	}
 
-	var results []interfaces.LogEntry
-
-	// Parse each relevant file
-	for _, filename := range files {
-		entries, err := p.parseLogFile(filename, query)
-		if err != nil {
-			// Log error but continue with other files
-			fmt.Printf("Warning: failed to parse log file %s: %v\n", filename, err)
-			continue
-		}
-
-		results = append(results, entries...)
-
-		// Check limit
-		if query.Limit > 0 && len(results) >= query.Limit {
-			results = results[:query.Limit]
-			break
-		}
+	results, err := p.readLogFiles(ctx, files, query)
+	if err != nil {
+		return nil, err
 	}
 
 	// Sort results by timestamp if needed
@@ -380,7 +366,60 @@ func (p *FileProvider) QueryTimeRange(ctx context.Context, query interfaces.Time
 		})
 	}
 
+	if wantsNewest(query) && len(results) > query.Limit {
+		results = results[:query.Limit]
+	}
+
 	return results, nil
+}
+
+// readLogFiles collects the matching entries of files, bounded by query.Limit. It
+// stops when ctx ends.
+func (p *FileProvider) readLogFiles(ctx context.Context, files []string, query interfaces.TimeRangeQuery) ([]interfaces.LogEntry, error) {
+	var results []interfaces.LogEntry
+
+	// For the newest Limit entries every relevant file has to be read: the files
+	// are not in entry order, and each one holds its oldest entries first.
+	newest := wantsNewest(query)
+
+	// Parse each relevant file
+	for _, filename := range files {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		entries, err := p.parseLogFile(filename, query)
+		if err != nil {
+			// Log error but continue with other files
+			fmt.Printf("Warning: failed to parse log file %s: %v\n", filename, err)
+			continue
+		}
+
+		results = append(results, entries...)
+
+		// Check limit
+		if newest {
+			results = trimToNewest(results, query.Limit)
+		} else if query.Limit > 0 && len(results) >= query.Limit {
+			return results[:query.Limit], nil
+		}
+	}
+
+	return results, nil
+}
+
+// wantsNewest reports whether query asks for the newest Limit entries.
+func wantsNewest(query interfaces.TimeRangeQuery) bool {
+	return query.SortDesc && query.Limit > 0 && (query.OrderBy == "" || query.OrderBy == "timestamp")
+}
+
+// trimToNewest bounds what a newest-first query holds: once entries reaches
+// twice the limit it is cut to the newest limit of them.
+func trimToNewest(entries []interfaces.LogEntry, limit int) []interfaces.LogEntry {
+	if len(entries)/2 < limit {
+		return entries
+	}
+	sort.SliceStable(entries, func(i, j int) bool { return entries[i].Timestamp.After(entries[j].Timestamp) })
+	return entries[:limit]
 }
 
 // QueryCount returns count of log entries matching criteria
@@ -494,6 +533,25 @@ func (p *FileProvider) Flush(ctx context.Context) error {
 	if !p.initialized {
 		return fmt.Errorf("provider not initialized")
 	}
+	return p.flushLocked()
+}
+
+// FlushFailures implements interfaces.FlushFailureCounter.
+func (p *FileProvider) FlushFailures() uint64 {
+	p.mutex.RLock()
+	defer p.mutex.RUnlock()
+	return p.flushFails
+}
+
+// flushLocked flushes and syncs the current file. The caller holds p.mutex. The
+// operating system reports a failed sync only once, to whoever asks first, so
+// every failure is also counted.
+func (p *FileProvider) flushLocked() (err error) {
+	defer func() {
+		if err != nil {
+			p.flushFails++
+		}
+	}()
 
 	if p.writer != nil {
 		if err := p.writer.Flush(); err != nil {

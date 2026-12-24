@@ -121,8 +121,10 @@ func newStewardEventManager(cfg *config.Config, store secretsif.SecretStore) (*l
 	}
 
 	mgr, err := logging.NewLoggingManager(&logging.LoggingConfig{
-		Provider:          provider,
-		Level:             strings.ToUpper(cfg.LogLevel),
+		Provider: provider,
+		// The controller's own log level must not filter what stewards sent:
+		// a filtered entry would be lost after it was acknowledged.
+		Level:             "DEBUG",
 		ServiceName:       "controller",
 		Component:         "steward-events",
 		TenantIsolation:   true,

@@ -303,6 +303,24 @@ func (m *LoggingManager) Flush(ctx context.Context) error {
 	return m.provider.Flush(ctx)
 }
 
+// FlushFailures counts the flushes that may have lost entries (see
+// interfaces.FlushFailureCounter). It is zero for a provider that has no count.
+func (m *LoggingManager) FlushFailures() uint64 {
+	if counter, ok := m.provider.(interfaces.FlushFailureCounter); ok {
+		return counter.FlushFailures()
+	}
+	return 0
+}
+
+// HeldSince is the time before which entries may have been deleted, or zero
+// when the provider does not say (see interfaces.HeldSinceReporter).
+func (m *LoggingManager) HeldSince() (time.Time, error) {
+	if reporter, ok := m.provider.(interfaces.HeldSinceReporter); ok {
+		return reporter.HeldSince()
+	}
+	return time.Time{}, nil
+}
+
 // Close shuts down the logging manager
 func (m *LoggingManager) Close() error {
 	m.lifecycle.Lock()
