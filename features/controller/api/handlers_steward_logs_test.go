@@ -308,6 +308,21 @@ func TestStewardLogs_LongOfflineStewardWithOnlyEvents(t *testing.T) {
 	assert.Equal(t, []string{"last-event"}, logMessages(f.read(t, "")))
 }
 
+// One log that is recent does not hide how far the other one, older, reaches.
+func TestStewardLogs_OldLauncherLogNextToARecentStewardLog(t *testing.T) {
+	f := newStewardLogsFixture(t)
+	old := time.Now().Add(-5 * 24 * time.Hour).Truncate(time.Second)
+	f.ingest(t, entryFrame("launcher", 1, old, "old"), watermarkFrame("launcher", 2, old))
+	f.ingest(t, watermarkFrame("steward", 1, time.Now()))
+
+	response := f.read(t, "source=launcher")
+	assert.Equal(t, []string{"old"}, logMessages(response))
+	response = f.read(t, "since=1h")
+	assert.Empty(t, response.Events)
+	require.NotNil(t, response.Completeness.Sources["launcher"].Through)
+	assert.True(t, response.Completeness.Sources["launcher"].Through.Equal(old))
+}
+
 // One entry held more often than a request may scan is reported as a cut list.
 func TestStewardLogs_ScanIsBounded(t *testing.T) {
 	f := newStewardLogsFixture(t)

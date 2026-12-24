@@ -140,6 +140,9 @@ func TestQueryTimeRange_ReadsAFileBeingCompressedOnce(t *testing.T) {
 	entries, err = p.parseLogFile(original, query)
 	require.NoError(t, err)
 	assert.Len(t, entries, 4)
+	modTime, err := logFileModTime(original)
+	require.NoError(t, err)
+	assert.True(t, modTime.Equal(compressed.ModTime()))
 }
 
 func TestHeldSince_IsTheStartOfTheOldestFile(t *testing.T) {

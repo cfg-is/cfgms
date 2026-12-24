@@ -170,6 +170,14 @@ func (p *FileProvider) compressOldFiles(compressRotated bool, directory, filePre
 	}
 }
 
+// keepModTime gives to the modification time of from. Queries and the cleanup of
+// old files go by it.
+func keepModTime(from, to string) {
+	if info, err := os.Stat(from); err == nil {
+		_ = os.Chtimes(to, info.ModTime(), info.ModTime())
+	}
+}
+
 // compressFile compresses a single log file using GZIP
 // #nosec G304 - Filename parameter is from controlled directory scan
 func (p *FileProvider) compressFile(filename string) error {
@@ -234,10 +242,7 @@ func (p *FileProvider) compressFile(filename string) error {
 		return fmt.Errorf("failed to close compressed file: %w", err)
 	}
 
-	// Queries and the cleanup of old files go by the modification time.
-	if info, err := os.Stat(filename); err == nil {
-		_ = os.Chtimes(compressedFilename, info.ModTime(), info.ModTime())
-	}
+	keepModTime(filename, compressedFilename)
 
 	// Remove original file after successful compression. src is guaranteed
 	// closed by this point (explicitly, above -- not via a still-pending defer).
@@ -259,6 +264,7 @@ func (p *FileProvider) findRelevantLogFiles(startTime, endTime time.Time) ([]str
 	}
 
 	var relevantFiles []string
+	modTimes := make(map[string]time.Time, len(allFiles))
 
 	for _, filename := range allFiles {
 		// While a file is compressed both forms exist; the original is complete.
@@ -267,29 +273,38 @@ func (p *FileProvider) findRelevantLogFiles(startTime, endTime time.Time) ([]str
 		}
 
 		// Get file modification time as a proxy for content time range
-		info, err := os.Stat(filename)
+		modTime, err := logFileModTime(filename)
 		if err != nil {
 			continue
 		}
 
 		// Include file if it was modified during or after the start time
 		// This is a conservative approach - we may include some files that don't contain relevant entries
-		if info.ModTime().After(startTime.Add(-24 * time.Hour)) { // Include files from 24h before start time
+		if modTime.After(startTime.Add(-24 * time.Hour)) { // Include files from 24h before start time
 			relevantFiles = append(relevantFiles, filename)
+			modTimes[filename] = modTime
 		}
 	}
 
 	// Sort files by modification time (newest first for better performance on recent queries)
 	sort.Slice(relevantFiles, func(i, j int) bool {
-		infoI, errI := os.Stat(relevantFiles[i])
-		infoJ, errJ := os.Stat(relevantFiles[j])
-		if errI != nil || errJ != nil {
-			return false
-		}
-		return infoI.ModTime().After(infoJ.ModTime())
+		return modTimes[relevantFiles[i]].After(modTimes[relevantFiles[j]])
 	})
 
 	return relevantFiles, nil
+}
+
+// logFileModTime is the modification time of a log file, which may have been
+// compressed since it was listed.
+func logFileModTime(filename string) (time.Time, error) {
+	info, err := os.Stat(filename)
+	if os.IsNotExist(err) && !strings.HasSuffix(filename, ".gz") {
+		info, err = os.Stat(filename + ".gz")
+	}
+	if err != nil {
+		return time.Time{}, err
+	}
+	return info.ModTime(), nil
 }
 
 // HeldSince implements interfaces.HeldSinceReporter: the oldest log file was

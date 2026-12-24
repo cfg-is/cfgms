@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	transportpb "github.com/cfgis/cfgms/api/proto/transport"
@@ -15,15 +16,22 @@ import (
 	loggingInterfaces "github.com/cfgis/cfgms/pkg/logging/interfaces"
 )
 
+// The file provider cannot read a file that holds a line over 512 KiB, so one
+// steward's frame must not be able to write one. JSON may write a byte as six:
+// the message and field bounds together stay under that.
 const (
-	// maxFrameFieldBytes bounds the keys and values kept from one frame. The
-	// file provider cannot read a file that holds an over-long line, so one
-	// steward's frame must not be able to write one.
-	maxFrameFieldBytes = 16 * 1024
+	// maxEventMessageBytes bounds the message of an event. A repair sends the
+	// local data it is about to delete as events of 32 KiB each, so what is
+	// confirmed must be stored whole.
+	maxEventMessageBytes = 48 * 1024
 
-	// maxFrameTextBytes bounds the text that is searched for secrets. What is
-	// stored of it is shorter.
-	maxFrameTextBytes = 8 * 1024
+	// maxLogMessageBytes bounds the message of a log frame.
+	maxLogMessageBytes = 8 * 1024
+
+	// maxFrameFieldBytes bounds the names and values kept from one frame, and
+	// maxFieldValueBytes one value.
+	maxFrameFieldBytes = 16 * 1024
+	maxFieldValueBytes = 8 * 1024
 
 	// maxClockLead is how far ahead of the controller an entry may be dated.
 	maxClockLead = 5 * time.Minute
@@ -51,18 +59,32 @@ var stewardLogFrameFields = []string{
 	logging.StewardLogFieldGapCount,
 }
 
-// cleanText makes a steward-supplied string safe to store: control characters
-// are replaced, the length is bounded and the result is valid UTF-8.
+// cleanText makes a short steward-supplied string safe to store: control
+// characters are replaced, the length is bounded and the result is valid UTF-8.
 func cleanText(s string) string {
 	return strings.ToValidUTF8(logging.SanitizeLogValue(s), "")
 }
 
-// redactText removes secrets from the part of s that can be stored.
-func redactText(s string) string {
-	if len(s) > maxFrameTextBytes {
-		s = s[:maxFrameTextBytes]
+// boundedText is s in valid UTF-8 without control characters other than line
+// breaks and tabs, cut to at most limit bytes. The provider stores a line break
+// escaped, so it cannot forge an entry.
+func boundedText(s string, limit int) string {
+	const cut = "[truncated]"
+	s = strings.Map(func(r rune) rune {
+		if r != '\n' && r != '\t' && unicode.IsControl(r) {
+			return '_'
+		}
+		return r
+	}, strings.ToValidUTF8(s, "?"))
+	if len(s) <= limit {
+		return s
 	}
-	return cleanText(audit.RedactString(s))
+	return strings.ToValidUTF8(s[:limit-len(cut)], "") + cut
+}
+
+// redactText removes secrets from the part of s that can be stored.
+func redactText(s string, limit int) string {
+	return boundedText(audit.RedactString(boundedText(s, limit)), limit)
 }
 
 // truncateRunes cuts s to at most n runes.
@@ -83,7 +105,7 @@ func frameFieldKeys(wire map[string]string) []string {
 	for _, key := range first {
 		if value, ok := wire[key]; ok {
 			keys = append(keys, key)
-			size += len(key) + min(len(value), 1024)
+			size += len(key) + min(len(value), maxFieldValueBytes)
 		}
 	}
 	others := make([]string, 0, len(wire))
@@ -95,7 +117,7 @@ func frameFieldKeys(wire map[string]string) []string {
 	}
 	sort.Strings(others)
 	for _, key := range others {
-		size += min(len(key), 1024) + min(len(wire[key]), 1024)
+		size += len(key) + min(len(wire[key]), maxFieldValueBytes)
 		if size > maxFrameFieldBytes {
 			break
 		}
@@ -107,23 +129,16 @@ func frameFieldKeys(wire map[string]string) []string {
 // cleanFrameFields redacts and sanitizes the fields of a frame (ADR-012
 // section 6). The protocol fields are not redacted.
 func cleanFrameFields(wire map[string]string) map[string]interface{} {
-	keys := frameFieldKeys(wire)
-	raw := make(map[string]interface{}, len(keys))
-	for _, key := range keys {
-		raw[key] = wire[key][:min(len(wire[key]), maxFrameTextBytes)]
-	}
-	redacted := audit.RedactMap(raw)
-	for _, key := range stewardLogFrameFields {
-		if value, ok := raw[key]; ok {
-			redacted[key] = value
+	clean := make(map[string]interface{}, len(wire)+1)
+	for _, key := range frameFieldKeys(wire) {
+		switch {
+		case slices.Contains(stewardLogFrameFields, key):
+			clean[key] = cleanText(wire[key])
+		case audit.IsSensitiveKey(key):
+			clean[key] = "[REDACTED]"
+		default:
+			clean[key] = redactText(wire[key], maxFieldValueBytes)
 		}
-	}
-	clean := make(map[string]interface{}, len(redacted)+1)
-	for key, value := range redacted {
-		if text, ok := value.(string); ok {
-			value = cleanText(text)
-		}
-		clean[key] = value
 	}
 	return clean
 }
@@ -152,7 +167,11 @@ func mapLogEntry(entry *transportpb.LogEntry, peerID, tenantID string) loggingIn
 
 	// The database log provider refuses an empty message and a longer
 	// correlation_id, and with it the whole batch.
-	message := redactText(entry.GetMessage())
+	limit := maxEventMessageBytes
+	if _, isLog := entry.GetFields()[logging.StewardLogFieldKind]; isLog {
+		limit = maxLogMessageBytes
+	}
+	message := redactText(entry.GetMessage(), limit)
 	if message == "" {
 		message = "(no message)"
 	}
@@ -187,7 +206,7 @@ func mapLogFrame(entry *transportpb.LogEntry, peerID, tenantID string, now time.
 		mapped.Level = level
 	}
 	if component, ok := mapped.Fields[logging.StewardLogFieldComponent].(string); ok {
-		mapped.Component = truncateRunes(component, maxColumnRunes)
+		mapped.Component = truncateRunes(cleanText(component), maxColumnRunes)
 	} else {
 		mapped.Component = source
 	}

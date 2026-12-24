@@ -210,14 +210,55 @@ func TestLogStreamHandler_RedactsAndSanitizesEveryStoredFrame(t *testing.T) {
 	require.Len(t, entries, 2)
 	for _, e := range entries {
 		assert.NotContains(t, e.Message, "hunter2")
-		assert.NotContains(t, e.Message, "\n")
+		assert.NotContains(t, e.Message, "\r")
 		assert.Equal(t, "[REDACTED]", e.Fields["password"])
-		assert.Equal(t, "a_b", e.Fields["note"])
+		assert.Equal(t, "a\nb", e.Fields["note"])
 		assert.Equal(t, "s1", e.Fields["steward_id"])
 		if e.Fields[logging.StewardLogFieldKind] != nil {
 			assert.Equal(t, "a1b2", e.Fields[logging.StewardLogFieldEpoch])
 			assert.Equal(t, "7", e.Fields[logging.StewardLogFieldSeq])
 			assert.Equal(t, "steward", e.Fields[logging.StewardLogFieldSource])
+		}
+	}
+}
+
+// A repair deletes the local data it sent once it is confirmed, so an event of
+// its chunk size must be stored whole, line breaks too.
+func TestLogStreamHandler_LargeEventIsStoredWhole(t *testing.T) {
+	mgr := newTestLoggingManager(t)
+	h := NewLogStreamHandler(mgr, nil, logging.NewNoopLogger(), DefaultLogStreamConfig())
+	line := `{"level":"ERROR","message":"<resource> & \"path\""}` + "\n"
+	chunk := strings.Repeat(line, 32*1024/len(line)) + "the end"
+
+	got := streamFrames(t, h, "s1", logFrame("s1", chunk, map[string]string{"kind": "local_logs", "note": strings.Repeat("n", 5000)}))
+
+	assert.Equal(t, int64(1), got)
+	entries := queryAllEntries(t, mgr)
+	require.Len(t, entries, 1)
+	assert.Equal(t, chunk, entries[0].Message)
+	assert.Len(t, entries[0].Fields["note"], 5000)
+}
+
+// The worst text a frame can carry still leaves a line the provider reads.
+func TestLogStreamHandler_LargestFrameStaysReadable(t *testing.T) {
+	mgr := newTestLoggingManager(t)
+	h := NewLogStreamHandler(mgr, nil, logging.NewNoopLogger(), DefaultLogStreamConfig())
+	fields := map[string]string{}
+	for i := 0; i < 50; i++ {
+		fields[fmt.Sprintf("%02d%s", i, strings.Repeat("<", 1000))] = strings.Repeat("<", 10000)
+	}
+
+	got := streamFrames(t, h, "s1",
+		logFrame("s1", strings.Repeat("<", 200*1024), fields),
+		logFrame("s1", "next", nil))
+
+	assert.Equal(t, int64(2), got)
+	entries := queryAllEntries(t, mgr)
+	require.Len(t, entries, 2)
+	for _, e := range entries {
+		if e.Message != "next" {
+			assert.Len(t, e.Message, maxEventMessageBytes)
+			assert.True(t, strings.HasSuffix(e.Message, "[truncated]"))
 		}
 	}
 }

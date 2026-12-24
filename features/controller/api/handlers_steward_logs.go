@@ -33,7 +33,7 @@ const (
 
 	// stewardLogMaxScan is the most entries one request takes from the provider
 	// at a time. A steward that repeats one entry cannot make a read grow past it.
-	stewardLogMaxScan = 20000
+	stewardLogMaxScan = 5000
 
 	// stewardLogFlushTimeout bounds the flush before a read.
 	stewardLogFlushTimeout = 30 * time.Second
@@ -141,7 +141,7 @@ func (s *Server) handleGetStewardLogs(w http.ResponseWriter, r *http.Request) {
 
 	// Without a manager the controller holds nothing.
 	if mgr != nil {
-		reader := stewardLogReader{ctx: r.Context(), mgr: mgr, stewardID: stewardID, params: params}
+		reader := &stewardLogReader{ctx: r.Context(), mgr: mgr, stewardID: stewardID, params: params}
 		if err := reader.read(&response, now); err != nil {
 			s.logger.Error("Failed to query steward event log",
 				"steward_id", stewardIDForLog,
@@ -317,10 +317,11 @@ type stewardLogReader struct {
 	mgr       *logging.LoggingManager
 	stewardID string
 	params    stewardLogParams
+	logs      *bool // what sendsLogs found, nil before it looked
 }
 
 // read fills response with the matching events and their completeness.
-func (rd stewardLogReader) read(response *stewardLogsResponse, now time.Time) error {
+func (rd *stewardLogReader) read(response *stewardLogsResponse, now time.Time) error {
 	// The manager batches events (Issue #4857): flush so every accepted entry is
 	// visible. A failed flush fails the read rather than serve a stale result.
 	// The flush writes what other stewards sent too, so it goes on when this
@@ -360,7 +361,7 @@ func (rd stewardLogReader) read(response *stewardLogsResponse, now time.Time) er
 
 // query returns the newest limit entries that match filters, newest first, and
 // the number the provider returned.
-func (rd stewardLogReader) query(filters map[string]interface{}, start, end time.Time, limit int) ([]loggingInterfaces.LogEntry, int, error) {
+func (rd *stewardLogReader) query(filters map[string]interface{}, start, end time.Time, limit int) ([]loggingInterfaces.LogEntry, int, error) {
 	filters["steward_id"] = rd.stewardID
 	entries, err := rd.mgr.QueryTimeRange(rd.ctx, loggingInterfaces.TimeRangeQuery{
 		StartTime: start,
@@ -389,19 +390,41 @@ func (rd stewardLogReader) query(filters map[string]interface{}, start, end time
 // newest returns the newest limit entries that match filters. The last days are
 // tried first: a steward that is connected has entries there, and the provider
 // then reads only its recent files.
-func (rd stewardLogReader) newest(filters map[string]interface{}, limit int) ([]loggingInterfaces.LogEntry, error) {
+func (rd *stewardLogReader) newest(filters map[string]interface{}, limit int) ([]loggingInterfaces.LogEntry, error) {
 	entries, _, err := rd.query(filters, time.Now().Add(-stewardLogDefaultWindow), stewardLogLatest, limit)
 	if err != nil || len(entries) > 0 {
 		return entries, err
+	}
+	if filters[logging.StewardLogFieldKind] != nil {
+		if found, err := rd.sendsLogs(); err != nil || !found {
+			return nil, err
+		}
 	}
 	entries, _, err = rd.query(filters, stewardLogEarliest, stewardLogLatest, limit)
 	return entries, err
 }
 
+// sendsLogs reports whether the controller holds any log frame of the steward. A
+// steward that never sent one is so answered with one read of the whole store,
+// not one for each source.
+func (rd *stewardLogReader) sendsLogs() (bool, error) {
+	if rd.logs == nil {
+		frames, _, err := rd.query(map[string]interface{}{logging.StewardLogFieldKind: []string{
+			logging.StewardLogKindEntry, logging.StewardLogKindWatermark, logging.StewardLogKindGap,
+		}}, stewardLogEarliest, stewardLogLatest, 1)
+		if err != nil {
+			return false, err
+		}
+		found := len(frames) > 0
+		rd.logs = &found
+	}
+	return *rd.logs, nil
+}
+
 // readThrough sets the through time of every requested source: the latest time a
 // held watermark claims. A source without a watermark has none, also when some of
 // its entries are held, because nothing says that they are all.
-func (rd stewardLogReader) readThrough(sources map[string]*stewardLogSourceState) error {
+func (rd *stewardLogReader) readThrough(sources map[string]*stewardLogSourceState) error {
 	for source, state := range sources {
 		watermarks, err := rd.newest(map[string]interface{}{
 			logging.StewardLogFieldKind:   logging.StewardLogKindWatermark,
@@ -422,7 +445,7 @@ func (rd stewardLogReader) readThrough(sources map[string]*stewardLogSourceState
 
 // newestHeld is the time of the newest requested entry the controller holds, or
 // zero. It is read only when the request leaves the window open.
-func (rd stewardLogReader) newestHeld() (time.Time, error) {
+func (rd *stewardLogReader) newestHeld() (time.Time, error) {
 	var newest time.Time
 	if !rd.params.since.IsZero() || !rd.params.until.IsZero() {
 		return newest, nil
@@ -441,7 +464,7 @@ func (rd stewardLogReader) newestHeld() (time.Time, error) {
 
 // readGaps adds the gaps that overlap the window to their sources. A gap frame is
 // dated at the end of its gap, so none that overlaps is older than the window.
-func (rd stewardLogReader) readGaps(completeness *stewardLogCompleteness) error {
+func (rd *stewardLogReader) readGaps(completeness *stewardLogCompleteness) error {
 	if len(rd.params.sources) == 0 {
 		return nil
 	}
@@ -510,7 +533,7 @@ func (p stewardLogParams) selections() []map[string]interface{} {
 
 // readEntries returns the newest tail matches, oldest first, and whether older
 // matches were cut off.
-func (rd stewardLogReader) readEntries(start time.Time) ([]loggingInterfaces.LogEntry, bool, error) {
+func (rd *stewardLogReader) readEntries(start time.Time) ([]loggingInterfaces.LogEntry, bool, error) {
 	end := rd.params.until
 	if end.IsZero() {
 		end = stewardLogLatest
@@ -540,7 +563,7 @@ func (rd stewardLogReader) readEntries(start time.Time) ([]loggingInterfaces.Log
 // return fewer distinct entries than asked for, so the limit grows until enough
 // are found, including every entry that shares the oldest time of the tail, or
 // until stewardLogMaxScan: cut then says that older matches may be missing.
-func (rd stewardLogReader) newestMatches(filters map[string]interface{}, start, end time.Time) (matches []loggingInterfaces.LogEntry, cut bool, err error) {
+func (rd *stewardLogReader) newestMatches(filters map[string]interface{}, start, end time.Time) (matches []loggingInterfaces.LogEntry, cut bool, err error) {
 	tail := rd.params.tail
 	for limit := tail + 1; ; limit = min(2*limit, stewardLogMaxScan) {
 		entries, returned, err := rd.query(filters, start, end, limit)

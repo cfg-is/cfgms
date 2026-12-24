@@ -318,6 +318,7 @@ Without `since`, the window is the 24 hours that end at `until`. Without `until`
 ```
 
 - `source` of an event is `steward`, `launcher` or `event`. An event record pairs the two events of one `correlation_id`; `pending_outcome: true` means the answer holds only the first; it is not set with a `level` filter, which may have left the outcome out. A log entry is always a record of its own.
+- Secrets that the controller recognises are replaced with `[REDACTED]` before an entry is stored. The message of a log entry is kept up to 8 KiB, that of an event up to 48 KiB, and one field up to 8 KiB; a longer one ends in `[truncated]`.
 - `last_seen` is omitted for a steward never seen. `truncated` says that older matches or gaps were left out.
 - `held_since` is when the oldest file of the controller's log store was begun. What arrived before is no longer there. It is omitted when the store does not say.
 - `sources` holds the requested log sources. `through` is the time up to which the controller holds that source; it is omitted when the steward has not confirmed a time for it, also when some of its entries are held. `gaps` lists the spans in the window that the endpoint dropped before it could send them.

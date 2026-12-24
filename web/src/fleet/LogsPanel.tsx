@@ -284,8 +284,8 @@ function Completeness({
       )}
       {completeness.truncated && (
         <p className="log-warn">
-          The list is cut: only the newest entries are shown. Show more entries or narrow the time
-          range to see older ones.
+          The list is cut: older entries or gaps are left out. Show more entries or narrow the time
+          range to see them.
         </p>
       )}
     </div>

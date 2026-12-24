@@ -308,9 +308,9 @@ func runStewardLogs(_ *cobra.Command, args []string) error {
 	return overallErr
 }
 
-// escapeInvisible writes the control and format characters of a JSON text as
-// JSON escapes. JSON allows them in a string, but the text is from an endpoint
-// and a terminal may obey them.
+// escapeInvisible writes the control and format characters of text as JSON
+// escapes. The text is from an endpoint, and a terminal may obey them. In JSON
+// they only stand in strings, so the value stays the same.
 func escapeInvisible(text string) string {
 	var b strings.Builder
 	for _, r := range text {
@@ -382,7 +382,7 @@ func formatStewardLogEntry(e *stewardLogEntry) string {
 	for i := range parts {
 		parts[i] = logging.SanitizeLogValue(parts[i])
 	}
-	return strings.Join(parts, " ")
+	return escapeInvisible(strings.Join(parts, " "))
 }
 
 // stewardLogFieldText is a string field as it is and any other value as JSON.
@@ -425,7 +425,7 @@ func printStewardLogCompleteness(w io.Writer, name string, answer stewardLogAnsw
 		say("The controller has no record of when this steward was last seen.")
 	}
 	if c.Truncated {
-		say("The list is cut: older matching entries are left out. Raise --tail (now %d) or narrow the range.", stewardLogsTail)
+		say("The list is cut: older entries or gaps are left out. Raise --tail (now %d) or narrow the range.", stewardLogsTail)
 	}
 }
 

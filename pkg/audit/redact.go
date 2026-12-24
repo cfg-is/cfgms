@@ -17,3 +17,9 @@ func RedactString(s string) string {
 func RedactMap(m map[string]interface{}) map[string]interface{} {
 	return redactMap(m)
 }
+
+// IsSensitiveKey reports whether the value of the field named key must be
+// redacted, by the rules RedactMap applies.
+func IsSensitiveKey(key string) bool {
+	return isSensitiveKey(key)
+}

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -95,7 +96,7 @@ func TestStewardLogs_OutputWithGap(t *testing.T) {
     gap: 12 entries missing between 2026-12-24T08:00:00Z and 2026-12-24T08:10:00Z.
   launcher log: the controller has not received this log, or only a part of it.
   Steward last seen 2026-12-24T09:30:00Z.
-  The list is cut: older matching entries are left out. Raise --tail (now 100) or narrow the range.
+  The list is cut: older entries or gaps are left out. Raise --tail (now 100) or narrow the range.
 `, stderr)
 }
 
@@ -139,13 +140,13 @@ func TestStewardLogs_UndecodableAnswerIsAnError(t *testing.T) {
 }
 
 func TestStewardLogs_ControlCharactersNeverReachTheTerminal(t *testing.T) {
-	useLogsServer(t, oneSteward, answerWith(`{"data":{"events":[{"detection":{"timestamp":"t\u001b[1m","level":"INFO\u009b","message":"a\u001b]0;x\u0007\nforged","component":"c\r","source":"steward\u007f",
+	useLogsServer(t, oneSteward, answerWith(`{"data":{"events":[{"detection":{"timestamp":"t\u001b[1m","level":"INFO\u009b","message":"a\u202e\u001b]0;x\u0007\nforged","component":"c\r","source":"steward\u007f",
 "fields":{"k\u001b":"v\u001b[2J","nested":{"a":"\u009b"}}}}],"completeness":{"last_seen":"x\u001b[31m","window_start":"w\u001b","truncated":false,"sources":{"steward":{"through":"t\u001b","gaps":[{"from":"f\u001b","to":"t\u009b","count":1}]}}}}}`))
 
 	stdout, stderr, err := runLogs(t, "host-a")
 	require.NoError(t, err)
 	for _, r := range stdout + stderr {
-		assert.False(t, r != '\n' && (r < 0x20 || (r >= 0x7f && r <= 0x9f)), "control character %U reached the terminal", r)
+		assert.False(t, r != '\n' && unicode.In(r, unicode.Cc, unicode.Cf), "control character %U reached the terminal", r)
 	}
 	assert.Equal(t, 1, strings.Count(stdout, "\n"), "a message must not forge a line")
 }
