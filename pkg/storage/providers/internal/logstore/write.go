@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 
 	"github.com/cfgis/cfgms/pkg/storage/interfaces/timeseries"
 )
@@ -96,9 +97,15 @@ func encodeEntry(e timeseries.LogEntry) (Row, error) {
 	if len(fields) == 0 {
 		return row, nil
 	}
-	encoded, err := json.Marshal(fields)
-	row.Fields = string(encoded)
-	return row, err
+	var encoded strings.Builder
+	encoder := json.NewEncoder(&encoded)
+	// Escaped for HTML, "<", ">" and "&" would take six times what the size counts.
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(fields); err != nil {
+		return Row{}, err
+	}
+	row.Fields = strings.TrimSuffix(encoded.String(), "\n")
+	return row, nil
 }
 
 // write runs w in one transaction and returns how many expired records it removed.

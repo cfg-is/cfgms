@@ -27,6 +27,8 @@ type lockNode struct {
 	manager *run.Manager
 	d       *Dispatcher
 	cp      *testControlPlane
+	// holdsSession says whether the stewards are connected to this node.
+	holdsSession bool
 }
 
 // lockStores are the queue and run stores the nodes of a test share. The same
@@ -47,17 +49,16 @@ func newLockStores(t *testing.T) lockStores {
 }
 
 // newLockNode builds a node connected as the controller's start-up code connects
-// it. holdsSession says whether the stewards are connected to this node. Its poll
-// loop is not started: a test calls tick for one poll.
+// it. Its poll loop is not started: a test calls tick for one poll.
 func newLockNode(t *testing.T, stores lockStores, holdsSession bool, poll time.Duration) *lockNode {
 	t.Helper()
-	n := &lockNode{cp: &testControlPlane{}}
+	n := &lockNode{cp: &testControlPlane{}, holdsSession: holdsSession}
 	n.queue = script.NewExecutionQueue(script.NewExecutionMonitor(), time.Hour, stores.queue, nil, time.Hour)
 	t.Cleanup(n.queue.Stop)
 	n.manager = run.NewManager(stores.runs, n.queue)
 	d, err := New(&Config{
 		Queue: n.queue, ControlPlane: n.cp, PollInterval: poll, Logger: logging.NewNoopLogger(),
-		IsLocallyConnected: func(string) bool { return holdsSession },
+		IsLocallyConnected: func(string) bool { return n.holdsSession },
 	})
 	require.NoError(t, err)
 	n.d = d
@@ -234,6 +235,38 @@ func TestExpiredJob_FreesDevice(t *testing.T) {
 	}
 	t.Run("the holder wins the sweep", func(t *testing.T) { test(t, false) })
 	t.Run("the other node wins the sweep", func(t *testing.T) { test(t, true) })
+}
+
+// A steward that moves to another node while its command runs reports the result
+// there. The node that sent the command frees the device on its next poll, without a
+// cancel, so the device does not wait for that lock when it comes back.
+func TestResultOnOtherNode_FreesDevice(t *testing.T) {
+	const device = "steward-moved"
+	stores := newLockStores(t)
+	sender := newLockNode(t, stores, true, 24*time.Hour)
+	other := newLockNode(t, stores, false, 24*time.Hour)
+
+	firstRun, first := sender.command(t, device, "echo first")
+	sender.tick()
+	require.Equal(t, []string{first}, sender.sentTo(device))
+
+	sender.holdsSession, other.holdsSession = false, true
+	require.NoError(t, other.d.handleCompletionEvent(context.Background(), &controlplaneTypes.Event{
+		ID: "evt-" + first, Type: controlplaneTypes.EventScriptCompleted, StewardID: device, Timestamp: time.Now(),
+		Details: map[string]interface{}{"execution_id": first, "exit_code": float64(0)},
+	}))
+	other.d.wg.Wait()
+	r, err := sender.manager.GetRun(context.Background(), firstRun)
+	require.NoError(t, err)
+	require.Equal(t, run.RunStatusCompleted, r.Status)
+	require.Equal(t, first, sender.holder(device), "the sender has not polled yet")
+
+	sender.holdsSession, other.holdsSession = true, false
+	_, second := sender.command(t, device, "echo second")
+	sender.tick()
+
+	assert.Equal(t, []string{first, second}, sender.sentTo(device))
+	assert.Equal(t, second, sender.holder(device))
 }
 
 // unreadableEntryStore is a queue store whose single-entry read fails while

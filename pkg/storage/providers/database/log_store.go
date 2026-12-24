@@ -30,8 +30,13 @@ type DatabaseLogStore struct {
 }
 
 // NewDatabaseLogStore creates the store on the shared connection pool db (owned by
-// DatabaseProvider; ADR-031 Decision 6) and ensures its tables exist.
-func NewDatabaseLogStore(db *sql.DB, limits timeseries.LogLimits) (*DatabaseLogStore, error) {
+// DatabaseProvider; ADR-031 Decision 6), with the limits that config carries, and
+// ensures its tables exist.
+func NewDatabaseLogStore(db *sql.DB, config map[string]interface{}) (*DatabaseLogStore, error) {
+	limits, err := timeseries.LogLimitsFromConfig(config)
+	if err != nil {
+		return nil, fmt.Errorf("invalid log limits: %w", err)
+	}
 	if err := createSchemaUnderAdvisoryLock(context.Background(), db, logSchemaLockID, "steward log",
 		NewDatabaseSchemas().CreateStewardLogTables); err != nil {
 		return nil, err
@@ -66,23 +71,36 @@ func logDialect() logstore.Dialect {
 	}
 }
 
+// logColumn is the array of one column of rows.
+func logColumn[T any](rows []logstore.Row, column func(logstore.Row) T) any {
+	values := make([]T, len(rows))
+	for i, row := range rows {
+		values[i] = column(row)
+	}
+	return pq.Array(values)
+}
+
+// logColumns are the parameters of insertLogRows after the first two.
+func logColumns(rows []logstore.Row) []any {
+	return []any{
+		logColumn(rows, func(r logstore.Row) string { return r.Source }),
+		logColumn(rows, func(r logstore.Row) string { return r.Kind }),
+		logColumn(rows, func(r logstore.Row) string { return r.Epoch }),
+		logColumn(rows, func(r logstore.Row) int64 { return r.Seq }),
+		logColumn(rows, func(r logstore.Row) int64 { return r.Time }),
+		logColumn(rows, func(r logstore.Row) int64 { return r.Received }),
+		logColumn(rows, func(r logstore.Row) string { return r.Level }),
+		logColumn(rows, func(r logstore.Row) string { return r.Component }),
+		logColumn(rows, func(r logstore.Row) string { return r.Message }),
+		logColumn(rows, func(r logstore.Row) string { return r.CorrelationID }),
+		logColumn(rows, func(r logstore.Row) string { return r.Fields }),
+		logColumn(rows, func(r logstore.Row) int64 { return r.Size }),
+	}
+}
+
 // insertLogRows implements logstore.Dialect.Insert with one statement for any number
 // of rows: each parameter is the array of one column.
 func insertLogRows(ctx context.Context, tx *sql.Tx, stewardID, tenantID string, rows []logstore.Row) ([]logstore.Added, error) {
-	texts := func(column func(logstore.Row) string) any {
-		values := make([]string, len(rows))
-		for i, row := range rows {
-			values[i] = column(row)
-		}
-		return pq.Array(values)
-	}
-	numbers := func(column func(logstore.Row) int64) any {
-		values := make([]int64, len(rows))
-		for i, row := range rows {
-			values[i] = column(row)
-		}
-		return pq.Array(values)
-	}
 	result, err := tx.QueryContext(ctx, `
 		WITH added AS (
 			INSERT INTO cfgms_steward_logs (steward_id, tenant_id, source, kind, epoch, seq, time_us, received_us,
@@ -96,19 +114,7 @@ func insertLogRows(ctx context.Context, tx *sql.Tx, stewardID, tenantID string, 
 			ON CONFLICT DO NOTHING
 			RETURNING source, size)
 		SELECT source, COUNT(*), SUM(size)::bigint FROM added GROUP BY source`,
-		stewardID, tenantID,
-		texts(func(r logstore.Row) string { return r.Source }),
-		texts(func(r logstore.Row) string { return r.Kind }),
-		texts(func(r logstore.Row) string { return r.Epoch }),
-		numbers(func(r logstore.Row) int64 { return r.Seq }),
-		numbers(func(r logstore.Row) int64 { return r.Time }),
-		numbers(func(r logstore.Row) int64 { return r.Received }),
-		texts(func(r logstore.Row) string { return r.Level }),
-		texts(func(r logstore.Row) string { return r.Component }),
-		texts(func(r logstore.Row) string { return r.Message }),
-		texts(func(r logstore.Row) string { return r.CorrelationID }),
-		texts(func(r logstore.Row) string { return r.Fields }),
-		numbers(func(r logstore.Row) int64 { return r.Size }))
+		append([]any{stewardID, tenantID}, logColumns(rows)...)...)
 	if err != nil {
 		return nil, withoutRowContent(err)
 	}

@@ -218,13 +218,11 @@ func mapLogFrame(entry *transportpb.LogEntry, now time.Time) logFrame {
 	case logging.StewardLogKindEntry:
 		frame.entries = []timeseries.LogEntry{logEntryFrame(mapped, wire)}
 	case logging.StewardLogKindGap:
-		from, fromOK := frameTime(wire, logging.StewardLogFieldGapFrom, now)
-		to, toOK := frameTime(wire, logging.StewardLogFieldGapTo, now)
-		if !fromOK || !toOK {
+		gap, ok := logGapFrame(mapped, wire, now)
+		if !ok {
 			return unreadableFrame(mapped, mapped.Source)
 		}
-		count, _ := strconv.ParseUint(wire[logging.StewardLogFieldGapCount], 10, 63)
-		frame.entries = []timeseries.LogEntry{gapEntry(mapped, from, to, count)}
+		frame.entries = []timeseries.LogEntry{gap}
 	case logging.StewardLogKindWatermark:
 		through, ok := frameTime(wire, logging.StewardLogFieldThrough, now)
 		if !ok {
@@ -252,6 +250,14 @@ func logEntryFrame(mapped timeseries.LogEntry, wire map[string]string) timeserie
 		delete(mapped.Fields, name)
 	}
 	return mapped
+}
+
+// logGapFrame reads a gap; ok is false when its times cannot be read.
+func logGapFrame(mapped timeseries.LogEntry, wire map[string]string, now time.Time) (gap timeseries.LogEntry, ok bool) {
+	from, fromOK := frameTime(wire, logging.StewardLogFieldGapFrom, now)
+	to, toOK := frameTime(wire, logging.StewardLogFieldGapTo, now)
+	count, _ := strconv.ParseUint(wire[logging.StewardLogFieldGapCount], 10, 63)
+	return gapEntry(mapped, from, to, count), fromOK && toOK
 }
 
 // gapEntry is the stored form of a gap.

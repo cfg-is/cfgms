@@ -46,9 +46,9 @@ const (
 
 	flowConfigRemoved = "Configuration removed by the controller; the last applied configuration is no longer enforced"
 	// flowConvergenceRefetch is logged by a convergence tick that finds no
-	// configuration in force after a removal and pulls it again; the
+	// configuration in force and asks the controller for one; the
 	// controller still answering "no configuration" logs flowNoConfiguration.
-	flowConvergenceRefetch = "No configuration in force since the controller removed it; pulling the configuration again"
+	flowConvergenceRefetch = "No configuration in force; asking the controller for one"
 	flowNoConfiguration    = "No configuration assigned to this steward yet"
 	flowReconnectDeadline  = 90 * time.Second
 )

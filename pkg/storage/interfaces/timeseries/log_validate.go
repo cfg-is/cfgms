@@ -94,8 +94,8 @@ func (e LogEntry) validate() error {
 // Validate returns an error that wraps ErrInvalidLogQuery when the query names no
 // steward or its limit is out of range.
 func (q LogQuery) Validate() error {
-	if err := validateLogID(q.StewardID); err != nil {
-		return fmt.Errorf("%w: steward id %w", ErrInvalidLogQuery, err)
+	if err := ValidateLogStewardID(q.StewardID); err != nil {
+		return err
 	}
 	for _, tenantID := range q.TenantIDs {
 		if err := validateLogName(tenantID); err != nil {
@@ -104,6 +104,15 @@ func (q LogQuery) Validate() error {
 	}
 	if q.Limit < 1 || q.Limit > MaxLogQueryLimit {
 		return fmt.Errorf("%w: limit must be 1 to %d", ErrInvalidLogQuery, MaxLogQueryLimit)
+	}
+	return nil
+}
+
+// ValidateLogStewardID returns an error that wraps ErrInvalidLogQuery when no steward
+// can have the id.
+func ValidateLogStewardID(id string) error {
+	if err := validateLogID(id); err != nil {
+		return fmt.Errorf("%w: steward id %w", ErrInvalidLogQuery, err)
 	}
 	return nil
 }
