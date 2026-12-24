@@ -355,6 +355,10 @@ func TestReconnectInTheWait_KeepsTheEscalation(t *testing.T) {
 
 // TestEndRejection_IgnoresAnOlderStream gives the client a message of a stream that the
 // latest Reconnect has replaced.
+//
+// It calls endRejection, so this file does not build with the provider.go of 5ad1d6281. To see
+// the tests of reconnect_test.go fail on that code, overlay both provider.go and this file with
+// their versions of 5ad1d6281 (go test -overlay).
 func TestEndRejection_IgnoresAnOlderStream(t *testing.T) {
 	client := New(ModeClient)
 	client.ctx, client.cancel = context.WithCancel(context.Background())
