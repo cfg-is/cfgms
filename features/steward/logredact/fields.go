@@ -9,8 +9,6 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
-
-	"github.com/cfgis/cfgms/pkg/audit"
 )
 
 // maxDepth bounds nesting; what lies deeper is removed.
@@ -24,7 +22,7 @@ func (r *Redactor) Fields(fields map[string]string) map[string]string {
 	}
 	out := make(map[string]string, len(fields))
 	for key, value := range fields {
-		if audit.IsSensitiveKey(key) {
+		if sensitiveKey(key) {
 			value = Placeholder
 		} else {
 			value = r.String(value)
@@ -50,7 +48,7 @@ func (r *Redactor) Any(fields map[string]interface{}) map[string]string {
 
 func (r *Redactor) flatten(out map[string]string, key string, value any, depth int) {
 	name := r.String(key)
-	if audit.IsSensitiveKey(key) || depth > maxDepth {
+	if sensitiveKey(key) || depth > maxDepth {
 		out[name] = Placeholder
 		return
 	}
@@ -87,7 +85,7 @@ func (r *Redactor) tree(value any, depth int) any {
 	case map[string]any:
 		out := make(map[string]any, len(v))
 		for key, inner := range v {
-			if audit.IsSensitiveKey(key) {
+			if sensitiveKey(key) {
 				out[r.String(key)] = Placeholder
 			} else {
 				out[r.String(key)] = r.tree(inner, depth+1)

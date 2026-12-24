@@ -6,8 +6,6 @@ package logredact
 import (
 	"regexp"
 	"strings"
-
-	"github.com/cfgis/cfgms/pkg/audit"
 )
 
 var (
@@ -54,13 +52,24 @@ func redactSchemes(s string) string {
 	if !strings.Contains(lower, "bearer") && !strings.Contains(lower, "basic") && !strings.Contains(lower, "dpop") {
 		return s
 	}
-	return authScheme.ReplaceAllStringFunc(s, func(m string) string {
-		parts := authScheme.FindStringSubmatch(m)
-		if plainWord.MatchString(parts[2]) {
-			return m
+	var out strings.Builder
+	copied, at := 0, 0
+	for {
+		m := authScheme.FindStringSubmatchIndex(s[at:])
+		if m == nil {
+			break
 		}
-		return parts[1] + Placeholder
-	})
+		from, to := at+m[4], at+m[5]
+		if plainWord.MatchString(s[from:to]) {
+			at = from // the word may itself be a scheme: "Basic Bearer x"
+			continue
+		}
+		out.WriteString(s[copied:from])
+		out.WriteString(Placeholder)
+		copied, at = to, to
+	}
+	out.WriteString(s[copied:])
+	return out.String()
 }
 
 func redactURLUsers(s string) string {
@@ -164,60 +173,4 @@ func hasThreeClasses(s string) bool {
 		lower, upper, digit = lower || isLower(c), upper || isUpper(c), digit || isDigit(c)
 	}
 	return lower && upper && digit
-}
-
-// errorStarts are the first words of the error texts that follow "something
-// token: " in a wrapped error.
-var errorStarts = map[string]bool{
-	"cannot": true, "close": true, "connection": true, "context": true, "could": true,
-	"create": true, "credential": true, "decode": true, "dial": true, "encode": true,
-	"encoding/json": true, "exec": true, "exit": true, "failed": true, "fetch": true,
-	"generate": true, "get": true, "invalid": true, "json:": true, "load": true,
-	"lookup": true, "lstat": true, "mkdir": true, "no": true, "not": true, "open": true,
-	"parse": true, "permission": true, "read": true, "remove": true, "rename": true,
-	"rpc": true, "secret": true, "stat": true, "store": true, "sync": true, "tls:": true,
-	"unable": true, "unexpected": true, "unmarshal": true, "write": true, "x509:": true,
-}
-
-// isErrorText reports that a match of the audit rules is a wrapped error rather
-// than a value: an unquoted "key: " followed by the words of an error. Without
-// this, "read registration token: open /path: ..." would lose its cause.
-func isErrorText(key, value string) bool {
-	if strings.ContainsAny(key, `"=`) || !strings.HasSuffix(strings.TrimRight(key, " \t"), ":") ||
-		strings.TrimRight(key, " \t") == key {
-		return false
-	}
-	words := strings.Fields(value)
-	if len(words) == 1 {
-		return words[0] == "EOF"
-	}
-	return len(words) > 1 && errorStarts[words[0]]
-}
-
-// mayHoldKey reports whether the audit pattern can match s at all. Most
-// messages name no sensitive key, and the pattern costs far more than this. A
-// text outside ASCII always goes to the pattern, whose case folding is wider.
-func mayHoldKey(s string) bool {
-	if !strings.ContainsAny(s, ":=") {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		if s[i] >= 0x80 {
-			return true
-		}
-	}
-	lower := strings.ToLower(s)
-	for _, key := range audit.RedactedKeys {
-		if strings.Contains(lower, key) {
-			return true
-		}
-	}
-	return false
-}
-
-func redactKeyValues(s string) string {
-	if !mayHoldKey(s) {
-		return s
-	}
-	return audit.RedactStringExcept(s, isErrorText)
 }

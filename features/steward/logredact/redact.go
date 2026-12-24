@@ -10,7 +10,15 @@
 //     Bearer, Basic and DPoP credentials, JWTs, credentials in URLs,
 //     registration tokens, API keys, session-style tokens and automation grant
 //     credentials;
-//  3. the key=value rules of pkg/audit.
+//  3. values that follow a sensitive key of pkg/audit: key=value, key: value,
+//     JSON (also escaped inside a string), and --key value on a command line.
+//
+// A text that was cut ends in "[truncated]". What stands right before that mark
+// is also removed when it is the beginning of a registered value, or could be the
+// beginning of a token.
+//
+// The time taken grows linearly with the text, and redacting twice changes
+// nothing more than redacting once.
 //
 // Secrets that are plain hex (enrolment tokens, collect secrets) or free text
 // (passwords) have no shape of their own: they are removed only when they are
@@ -55,6 +63,10 @@ func (r *Redactor) AddSecret(value string) {
 	if len(strings.TrimSpace(value)) < MinSecretLength || len(value) > maxSecretLength {
 		return
 	}
+	// These would be found in this package's own output, over and over.
+	if strings.Contains(Placeholder+cutMark, strings.TrimSpace(value)) {
+		return
+	}
 	added := secret{value: value, forms: forms(value)}
 
 	r.mu.Lock()
@@ -73,10 +85,30 @@ func (r *Redactor) AddSecret(value string) {
 	r.index.Store(newPatternIndex(r.secrets))
 }
 
-// String returns s without its secrets.
+// maxPasses bounds the repetition in String. Two passes settle nearly every text
+// that holds a secret at all.
+const maxPasses = 5
+
+// String returns s without its secrets. What one filter removes can uncover
+// something for a filter before it, so the filters run until nothing changes.
 func (r *Redactor) String(s string) string {
+	for range maxPasses {
+		redacted := r.pass(s)
+		if redacted == s {
+			break
+		}
+		s = redacted
+	}
+	return s
+}
+
+func (r *Redactor) pass(s string) string {
 	if index := r.index.Load(); index != nil {
 		s = index.redact(s)
 	}
-	return redactKeyValues(redactShapes(s))
+	s = redactCut(redactShapes(s))
+	if !mayHoldKey(s) {
+		return s
+	}
+	return redactOptions(redactKeyValues(s))
 }

@@ -106,6 +106,31 @@ func newPatternIndex(secrets []secret) *patternIndex {
 	return x
 }
 
+// minCutSecret is how much of a registered value is recognised where a text was
+// cut.
+const minCutSecret = 4
+
+// matchLength is how much of s from i on is form: all of it, or the beginning
+// that is left right before a cut mark at mark (negative for none).
+func matchLength(s string, i, mark int, form string) int {
+	if strings.HasPrefix(s[i:], form) {
+		return len(form)
+	}
+	if left := mark - i; left >= minCutSecret && left < len(form) && form[:left] == s[i:mark] {
+		return left
+	}
+	return 0
+}
+
+// longestAt is the longest matchLength of any form.
+func (x *patternIndex) longestAt(s string, i, mark int) int {
+	longest := 0
+	for _, form := range x.byPrefix[prefixKey(s, i)] {
+		longest = max(longest, matchLength(s, i, mark, form))
+	}
+	return longest
+}
+
 // redact replaces every occurrence. Matches that overlap or touch are removed as
 // one, so that no part of either survives.
 func (x *patternIndex) redact(s string) string {
@@ -119,22 +144,25 @@ func (x *patternIndex) redact(s string) string {
 		out.WriteString(Placeholder)
 		copied, start = end, -1
 	}
+	mark := nextCut(s, 0)
 	for i := 0; i+MinSecretLength <= len(s); i++ {
-		for _, form := range x.byPrefix[prefixKey(s, i)] {
-			if !strings.HasPrefix(s[i:], form) {
-				continue
-			}
-			if start >= 0 && i > end {
-				flush()
-			}
-			if start < 0 {
-				start = i
-			}
-			end = max(end, i+len(form))
+		if i == mark {
+			mark = nextCut(s, i+1)
 		}
+		length := x.longestAt(s, i, mark)
+		if length == 0 {
+			continue
+		}
+		if start >= 0 && i > end {
+			flush()
+		}
+		if start < 0 {
+			start = i
+		}
+		end = max(end, i+length)
 	}
 	flush()
-	if copied == 0 && out.Len() == 0 {
+	if copied == 0 {
 		return s
 	}
 	out.WriteString(s[copied:])
