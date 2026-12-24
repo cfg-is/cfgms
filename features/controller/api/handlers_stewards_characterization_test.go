@@ -553,27 +553,25 @@ func TestHandlersStewardsChar_Logs_CrossTenant_404(t *testing.T) {
 
 func TestHandlersStewardsChar_Logs_FiltersAndScopesToPathSteward(t *testing.T) {
 	server := setupTestServer(t)
-	mgr := newTestStewardEventManager(t)
-	server.SetStewardEventLoggingManager(mgr)
+	store := setTestLogStore(t, server)
 	require.NoError(t, server.controllerService.RegisterSteward("char-logs", "tenant-a", "addr", "active"))
 
-	writeTestStewardEvent(t, mgr, "char-logs", "INFO", "mine-info", "")
-	writeTestStewardEvent(t, mgr, "char-logs", "ERROR", "mine-error", "")
-	writeTestStewardEvent(t, mgr, "char-other", "INFO", "theirs", "")
+	writeTestStewardEvent(t, store, "char-logs", "INFO", "mine-info", "")
+	writeTestStewardEvent(t, store, "char-logs", "ERROR", "mine-error", "")
+	writeTestStewardEvent(t, store, "char-other", "INFO", "theirs", "")
 
 	rec := handlersstewardsCharLogs(server, "char-logs", "since=1h&tail=50", handlersstewardsCharRoot())
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	assert.Contains(t, rec.Body.String(), "mine-info")
 	assert.Contains(t, rec.Body.String(), "mine-error")
-	assert.NotContains(t, rec.Body.String(), "theirs", "entries of other stewards must be post-filtered out")
+	assert.NotContains(t, rec.Body.String(), "theirs", "entries of other stewards must not be read")
 }
 
-func TestHandlersStewardsChar_Logs_FlushFailure_500(t *testing.T) {
+func TestHandlersStewardsChar_Logs_StoreFailure_500(t *testing.T) {
 	server := setupTestServer(t)
-	mgr := newTestStewardEventManager(t)
+	store := setTestLogStore(t, server)
 	require.NoError(t, server.controllerService.RegisterSteward("char-logs", "tenant-a", "addr", "active"))
-	server.SetStewardEventLoggingManager(mgr)
-	require.NoError(t, mgr.Close())
+	require.NoError(t, store.Close())
 
 	rec := handlersstewardsCharLogs(server, "char-logs", "", handlersstewardsCharRoot())
 	require.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
@@ -606,11 +604,10 @@ func TestHandlersStewardsChar_UpdateConfig_WithPublisher_ReportsSentRecord(t *te
 
 func TestHandlersStewardsChar_Logs_LevelAndModuleFiltersApplied(t *testing.T) {
 	server := setupTestServer(t)
-	mgr := newTestStewardEventManager(t)
-	server.SetStewardEventLoggingManager(mgr)
+	store := setTestLogStore(t, server)
 	require.NoError(t, server.controllerService.RegisterSteward("char-logs", "tenant-a", "addr", "active"))
-	writeTestStewardEvent(t, mgr, "char-logs", "INFO", "info-entry", "")
-	writeTestStewardEvent(t, mgr, "char-logs", "ERROR", "error-entry", "")
+	writeTestStewardEvent(t, store, "char-logs", "INFO", "info-entry", "")
+	writeTestStewardEvent(t, store, "char-logs", "ERROR", "error-entry", "")
 
 	rec := handlersstewardsCharLogs(server, "char-logs", "level=ERROR", handlersstewardsCharRoot())
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())

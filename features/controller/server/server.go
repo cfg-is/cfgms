@@ -110,6 +110,7 @@ import (
 	blob "github.com/cfgis/cfgms/pkg/storage/interfaces/blob"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
+	"github.com/cfgis/cfgms/pkg/storage/interfaces/timeseries"
 	"github.com/cfgis/cfgms/pkg/storage/providers/auditsink"
 	_ "github.com/cfgis/cfgms/pkg/storage/providers/blobstore/filesystem" // register filesystem blob provider (Issue #1702)
 	_ "github.com/cfgis/cfgms/pkg/storage/providers/blobstore/s3"         // register S3 blob provider for cluster mode (Issue #2118)
@@ -257,7 +258,7 @@ type Server struct {
 	sessionStoreShared      bool                                     // Issue #6672: sessionStore is a view over the storage manager's handle; the manager closes it, Server must not
 	ipTrustExpiryJob        *controllerRegistration.IPTrustExpiryJob // Issue #1697: 30-day dark-window expiry
 	pendingExpiryJob        *controllerRegistration.PendingExpiryJob // Issue #1697: 5-day pending-registration expiry
-	stewardEventManager     *logging.LoggingManager                  // Issue #2139: dedicated sink for ingested steward events
+	stewardLogStore         timeseries.LogStore                      // Issues #2139, #7443: logs that stewards send; owned by the storage manager
 	observeManifestProvider ObserveManifestProvider                  // Issue #3104: nil = Tier-2 disabled
 	moduleCache             *modulecache.ModuleCache                 // Issue #4985: serves FetchModuleBundle; nil = RPC Unimplemented
 	outcomeAuditSources     applyOutcomeAuditSources                 // Issue #5564: nil = built from controllerService, configService and moduleCache
@@ -2213,17 +2214,14 @@ func (w *apiWiring) bindAPIServerHooks() error {
 	// over the control plane; a reconnecting steward is sent its pending one.
 	bindRepairDelivery(httpServer, w.repairConnect, s.controlPlane, w.lockdown, w.repairSigner, w.repairChains)
 
-	// Issue #4857: one dedicated steward-event LoggingManager shared by the
-	// log-stream handler (writer, built in Start) and the REST API (reader). It
-	// must exist before Start builds the handler; failure aborts startup rather
-	// than leaving a nil manager that silently discards steward logs.
-	stewardEventManager, err := newStewardEventManager(s.cfg, s.routerSecretStore)
-	if err != nil {
-		return err
+	// One log store shared by the log-stream handler (writer, built in Start) and
+	// the REST API (reader). A controller without it would confirm nothing that
+	// stewards send, so its absence aborts startup.
+	s.stewardLogStore = s.storageManager.GetLogStore()
+	if s.stewardLogStore == nil {
+		return errors.New("the configured storage provider has no log store for steward logs")
 	}
-	s.stewardEventManager = stewardEventManager
-	*w.openedStores = append(*w.openedStores, stewardEventManager.Close)
-	httpServer.SetStewardEventLoggingManager(stewardEventManager)
+	httpServer.SetStewardLogStore(s.stewardLogStore)
 
 	// Issue #3409: Wire absent optional capabilities so GET /api/v1/ha/status
 	// reports them. Computed once above at composition; never recomputed per request.
@@ -4204,7 +4202,7 @@ func (s *Server) Stop() error {
 	s.closeEntityGraphAndSessionStore()
 	s.stopSyncServices()
 	s.stopSigningServices()
-	s.closeCertAndEventStores()
+	s.closeCertAndDirectoryStores()
 	s.closeAPIServerAndStorage()
 
 	return nil
@@ -4554,24 +4552,15 @@ func (s *Server) stopSigningServices() {
 	}
 }
 
-// closeCertAndEventStores closes the cert manager's secret store, the
-// steward-event manager, the directory manager and the config-router secret
-// store.
-func (s *Server) closeCertAndEventStores() {
+// closeCertAndDirectoryStores closes the cert manager's secret store, the
+// directory manager and the config-router secret store.
+func (s *Server) closeCertAndDirectoryStores() {
 	// Release the cert manager's retained vault connection (cluster mode): the
 	// shared signing-key store reads through it for the Manager's whole lifetime
 	// (Issue #4689). Runs after every component that signs has stopped.
 	if s.certManager != nil {
 		if err := s.certManager.Close(); err != nil {
 			s.logger.Warn("Failed to close certificate manager secret store", "error", logging.SanitizeLogValue(err.Error()))
-		}
-	}
-
-	// Flush and close the steward-event manager (Issue #4857) so buffered steward
-	// log entries are persisted. Runs after the transport/API stopped writing.
-	if s.stewardEventManager != nil {
-		if err := closeStewardEventManager(s.stewardEventManager); err != nil {
-			s.logger.Warn("Failed to flush and close steward event manager", "error", logging.SanitizeLogValue(err.Error()))
 		}
 	}
 
@@ -6671,32 +6660,15 @@ func (s *Server) handleObserveSweepRequest(ctx context.Context, event *controlpl
 	return nil
 }
 
-// newLogStreamHandler builds the LogStream ingestion handler on the dedicated
-// steward-event manager that New constructed (Issue #4857). The manager is never
-// nil here: New fails if it cannot be built.
+// newLogStreamHandler builds the LogStream ingestion handler on the log store of
+// the configured storage provider.
 func (s *Server) newLogStreamHandler() *controllerTransport.LogStreamHandler {
 	return controllerTransport.NewLogStreamHandler(
-		s.stewardEventManager,
+		s.stewardLogStore,
 		s.controllerService,
 		s.logger,
 		controllerTransport.DefaultLogStreamConfig(),
 	)
-}
-
-// SetStewardEventManager injects the dedicated steward-event LoggingManager.
-// Called by the Controller before Start so the LogStream handler (S2) can
-// write ingested steward events to this manager.
-func (s *Server) SetStewardEventManager(m *logging.LoggingManager) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.stewardEventManager = m
-}
-
-// GetStewardEventManager returns the dedicated steward-event LoggingManager.
-func (s *Server) GetStewardEventManager() *logging.LoggingManager {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.stewardEventManager
 }
 
 // GetAPIServer returns the REST API server owned by this transport server.

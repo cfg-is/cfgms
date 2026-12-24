@@ -237,16 +237,16 @@ func TestStewardLogs_JSONEscapesInvisibleCharacters(t *testing.T) {
 	assert.JSONEq(t, answer, string(entries[0].Payload), "the value is unchanged")
 }
 
-func TestStewardLogs_SaysWhereTheLogStoreStarts(t *testing.T) {
-	const answer = `{"data":{"events":[],"completeness":{"window_start":"2026-12-23T10:00:00Z","held_since":"%s","sources":{}}}}`
-	for heldSince, want := range map[string]bool{
+func TestStewardLogs_SaysWhenTheControllerRemovedEntries(t *testing.T) {
+	const answer = `{"data":{"events":[],"completeness":{"window_start":"2026-12-23T10:00:00Z","removed_through":"%s","sources":{}}}}`
+	for removed, want := range map[string]bool{
 		"2026-12-24T01:00:00Z": true,
 		"2026-12-20T01:00:00Z": false,
 	} {
-		useLogsServer(t, oneSteward, answerWith(strings.Replace(answer, "%s", heldSince, 1)))
+		useLogsServer(t, oneSteward, answerWith(strings.Replace(answer, "%s", removed, 1)))
 		_, stderr, err := runLogs(t, "host-a")
 		require.NoError(t, err)
-		assert.Equal(t, want, strings.Contains(stderr, "log store starts at "+heldSince), stderr)
+		assert.Equal(t, want, strings.Contains(stderr, "Entries up to "+removed+" may be missing"), stderr)
 	}
 }
 

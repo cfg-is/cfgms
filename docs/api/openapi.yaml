@@ -336,7 +336,7 @@ paths:
             type: string
         - name: module
           in: query
-          description: Component name
+          description: Component of a log entry. Events have none and never match.
           schema:
             type: string
             maxLength: 128
@@ -364,7 +364,7 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
         '500':
-          description: QUERY_ERROR, the event log could not be read
+          description: QUERY_ERROR, the log store could not be read
 
   /stewards/{stewardId}/config:
     get:
@@ -2965,7 +2965,7 @@ paths:
         - name: component
           in: path
           required: true
-          description: Component name
+          description: Component of a log entry. Events have none and never match.
           schema:
             type: string
       responses:
@@ -3016,7 +3016,7 @@ paths:
         - name: component
           in: path
           required: true
-          description: Component name
+          description: Component of a log entry. Events have none and never match.
           schema:
             type: string
       responses:
@@ -6347,7 +6347,8 @@ components:
                 type: boolean
                 description: >
                   The answer holds no outcome for this event. Not set with a
-                  level filter, which may have left the outcome out.
+                  level, module or until filter, which may have left the outcome
+                  out.
         completeness:
           type: object
           properties:
@@ -6361,12 +6362,13 @@ components:
             truncated:
               type: boolean
               description: Older matches or gaps were left out
-            held_since:
+            removed_through:
               type: string
               format: date-time
               description: >
-                Time the oldest file of the log store was begun. What arrived
-                before is no longer there. Omitted when the store does not say.
+                The controller keeps a limited log of each steward. Entries of
+                the requested sources up to this time may have been removed.
+                Omitted when none was.
             sources:
               type: object
               description: The requested log sources, keyed steward and launcher
