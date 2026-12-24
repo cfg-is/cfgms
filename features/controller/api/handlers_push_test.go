@@ -867,11 +867,18 @@ func TestHandleConfigPush_PersistenceStatusFailed(t *testing.T) {
 // asserted on directly.
 func makePushServerWithCommandStore(t *testing.T, cp controlplaneInterfaces.ControlPlaneProvider) (*Server, business.CommandStore) {
 	t.Helper()
+	return makeLoggedPushServerWithCommandStore(t, cp, logging.NewNoopLogger())
+}
+
+// makeLoggedPushServerWithCommandStore is makePushServerWithCommandStore with a logger of
+// the test. New starts goroutines that read the server's logger, so setting it on the
+// finished server is a data race.
+func makeLoggedPushServerWithCommandStore(t *testing.T, cp controlplaneInterfaces.ControlPlaneProvider, logger logging.Logger) (*Server, business.CommandStore) {
+	t.Helper()
 	setTestSecretsEnv(t)
 
 	cfg := config.DefaultConfig()
 	cfg.Certificate.EnableCertManagement = false
-	logger := logging.NewNoopLogger()
 
 	storageManager := pkgtesting.SetupTestStorage(t)
 

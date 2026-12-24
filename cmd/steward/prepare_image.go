@@ -86,8 +86,8 @@ Kept:
   the installed binary
   the service definition and the registration token file (registration-token,
     beside the installed CA certificate)
-  the trust anchor: the install-pinned CA file (controller-ca.crt); a
-    compile-baked trust anchor needs nothing
+  the trust anchor: the controller CA file (controller-ca.crt); a build with
+    a compile-baked controller URL does not carry the CA certificate
   machine-generic state: the key-derivation salt and machine-id files, the
     steward secrets store (its offline-queue key names no identity)
 

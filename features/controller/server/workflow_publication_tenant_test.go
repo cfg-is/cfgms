@@ -32,7 +32,7 @@ func TestInitializeWorkflowHandler_VerifiesPublicationInOwnerTenant(t *testing.T
 	var asked []string
 	errStop := errors.New("not published in this test")
 	sm := pkgtesting.SetupTestStorage(t)
-	_, triggers, engine, _ := initializeWorkflowHandler(sm, nil, nil, logging.NewNoopLogger(), nil, nil, workflowScriptDeps{
+	_, triggers, engine, _ := initializeWorkflowHandler(sm, sm.GetTriggerStore(), nil, nil, logging.NewNoopLogger(), nil, nil, workflowScriptDeps{
 		VerifyPublication: func(_ context.Context, tenantID string, _ *workflow.VersionedWorkflow) error {
 			asked = append(asked, tenantID)
 			return errStop
@@ -70,7 +70,7 @@ func TestInitializeWorkflowHandler_AuditsRunFinished(t *testing.T) {
 	auditMgr, err := audit.NewManager(sm.GetAuditStore(), "controller")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = auditMgr.Stop(context.Background()) })
-	_, triggers, engine, _ := initializeWorkflowHandler(sm, nil, nil, logging.NewNoopLogger(), nil, nil, workflowScriptDeps{RunAudit: auditMgr})
+	_, triggers, engine, _ := initializeWorkflowHandler(sm, sm.GetTriggerStore(), nil, nil, logging.NewNoopLogger(), nil, nil, workflowScriptDeps{RunAudit: auditMgr})
 	require.NotNil(t, engine)
 	t.Cleanup(engine.Shutdown)
 	if triggers != nil {
@@ -118,7 +118,7 @@ func TestInitializeWorkflowHandler_ChecksEachCalledVersion(t *testing.T) {
 	var asked []string
 	logger := &eventCapturingLogger{}
 	sm := pkgtesting.SetupTestStorage(t)
-	_, triggers, engine, _ := initializeWorkflowHandler(sm, nil, nil, logger, nil, nil, workflowScriptDeps{
+	_, triggers, engine, _ := initializeWorkflowHandler(sm, sm.GetTriggerStore(), nil, nil, logger, nil, nil, workflowScriptDeps{
 		VerifyPublication: func(_ context.Context, tenantID string, _ *workflow.VersionedWorkflow) error {
 			asked = append(asked, tenantID)
 			return errors.New("signer set-up revoked\nin this test")
@@ -187,7 +187,7 @@ func TestInitializeWorkflowHandler_StepDeliversTheConfigurationItChanged(t *test
 	logger := logging.NewNoopLogger()
 	configService := service.NewConfigurationServiceV2(logger, sm, nil)
 	delivered := make(chan string, 4)
-	_, triggers, engine, _ := initializeWorkflowHandler(sm, nil, nil, logger, nil, configService, workflowScriptDeps{
+	_, triggers, engine, _ := initializeWorkflowHandler(sm, sm.GetTriggerStore(), nil, nil, logger, nil, configService, workflowScriptDeps{
 		ContentPermissions: func(context.Context, string, string, string, string) (bool, []string, error) {
 			return true, workflow.StepPermissionIDs(), nil
 		},

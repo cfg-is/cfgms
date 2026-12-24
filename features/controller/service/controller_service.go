@@ -1008,21 +1008,45 @@ func (s *ControllerService) syncDNALocked(ctx context.Context, dna *common.DNA, 
 	}, s.postDNASyncHook, true
 }
 
-// GetStewardDNA retrieves DNA information for a specific steward
+// GetStewardDNA returns the DNA stored last for a steward, whichever controller
+// node it was stored through: it reads the durable record on each call, because
+// the registry entry of this node can be older than the record or absent. The
+// entry answers only when there is no durable DNA storage or it holds no record
+// of the steward. The DNA is nil, without an error, when none is known for the
+// steward; whether the steward itself is known is for the caller to decide. A
+// record that cannot be read is an error, never an older answer.
 func (s *ControllerService) GetStewardDNA(ctx context.Context, req *controller.StewardRequest) (*common.DNA, error) {
 	s.logger.Debug("DNA retrieval request", "steward_id", logging.SanitizeLogValue(req.StewardId))
 
+	record, readOK := s.readLatestDNA(ctx, req.StewardId)
+	if !readOK {
+		return nil, fmt.Errorf("stored DNA of steward %s cannot be read", logging.SanitizeLogValue(req.StewardId))
+	}
+	var dna *common.DNA
+	if record != nil {
+		dna = record.DNA
+	} else {
+		dna = s.registryDNA(req.StewardId)
+	}
+	if len(dna.GetFragments()) == 0 {
+		// The DNA of a steward that has not sent any: an empty one that carries the
+		// steward ID stands for it in the registry and, after registration or a
+		// connect, in the store.
+		return nil, nil
+	}
+	return dna, nil
+}
+
+// registryDNA returns a copy of the DNA in this node's registry entry of
+// stewardID, or nil when there is no entry.
+func (s *ControllerService) registryDNA(stewardID string) *common.DNA {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-
-	steward, exists := s.stewards[req.StewardId]
-	if !exists {
-		s.logger.Warn("DNA request for unknown steward", "steward_id", logging.SanitizeLogValue(req.StewardId))
-		return nil, fmt.Errorf("steward not found: %s", logging.SanitizeLogValue(req.StewardId))
+	entry, ok := s.stewards[stewardID]
+	if !ok {
+		return nil
 	}
-
-	s.logger.Debug("DNA retrieved successfully", "steward_id", logging.SanitizeLogValue(req.StewardId))
-	return steward.DNA, nil
+	return cloneDNA(entry.DNA)
 }
 
 // durableDNAProtected reports whether the stored DNA of stewardID must be
@@ -1045,9 +1069,9 @@ func (s *ControllerService) storeDNA(ctx context.Context, stewardID, tenantID st
 	}
 	if err := s.dnaStorage.Store(ctx, stewardID, dna, opts); err != nil {
 		s.logger.Error("Failed to persist DNA to fleet storage",
-			"steward_id", stewardID,
-			"tenant_id", tenantID,
-			"error", err)
+			"steward_id", logging.SanitizeLogValue(stewardID),
+			"tenant_id", logging.SanitizeLogValue(tenantID),
+			"error", logging.SanitizeLogValue(err.Error()))
 	}
 }
 
@@ -1558,6 +1582,13 @@ func (id launcherIdentity) settledPlacement() launcherIdentity {
 // stored record for display goes through it.
 func SettledLauncherReport(r business.LauncherReport) business.LauncherReport {
 	return launcherIdentityOf(r).settledPlacement().report()
+}
+
+// OverlayLauncherReport returns base with each group that over carries (identity,
+// change status, placement status) replacing it as a whole. The result is as it is
+// shown (SettledLauncherReport).
+func OverlayLauncherReport(base, over business.LauncherReport) business.LauncherReport {
+	return launcherIdentityOf(base).overlay(launcherIdentityOf(over)).report()
 }
 
 // validHeartbeatIdentity returns the valid parts of a heartbeat's launcher
@@ -2235,18 +2266,21 @@ func (s *ControllerService) UpdateStewardStatus(stewardID, status string) error 
 
 // UpdateStewardStatusDurable updates the steward's status in both the
 // in-memory registry and the durable DNA storage so a controller restart
-// warm-loads the correct status (Issue #3403). It is a best-effort call:
-// a missing in-memory entry is logged and the DNA write is skipped; a DNA
+// warm-loads the correct status (Issue #3403). The status is stored with the DNA
+// of the latest stored record, not with the DNA of this node's registry entry,
+// which can be older when the steward synced through another node: storing that
+// would make the older DNA the latest record. The read and the write are two
+// steps, without a lock: DNA synced between them is followed by a record with the
+// DNA read before it, until the steward's next sync. It is a best-effort call: a
+// missing in-memory entry is logged and the DNA write is skipped; a DNA read or
 // write failure is logged but does not fail the caller.
 func (s *ControllerService) UpdateStewardStatusDurable(stewardID, tenantID, status string) error {
 	s.mu.Lock()
 	steward, exists := s.stewards[stewardID]
 	var dna *common.DNA
-	unread := false
 	if exists {
 		steward.Status = status
 		dna = cloneDNA(steward.DNA)
-		unread = steward.dnaUnread
 	}
 	s.mu.Unlock()
 
@@ -2255,19 +2289,21 @@ func (s *ControllerService) UpdateStewardStatusDurable(stewardID, tenantID, stat
 			"steward_id", logging.SanitizeLogValue(stewardID))
 		return fmt.Errorf("steward %s not found in registry", stewardID)
 	}
-	if unread {
-		// The in-memory DNA is a stub standing in for a stored record that could
-		// not be read; storing it would replace that record with an empty one.
-		s.logger.Warn("UpdateStewardStatusDurable: stored DNA unread since warm load; DNA record not rewritten",
+
+	record, readOK := s.readLatestDNA(context.Background(), stewardID)
+	if !readOK {
+		// Storing anything else would replace a record that may be readable later.
+		s.logger.Warn("UpdateStewardStatusDurable: stored DNA cannot be read; DNA record not rewritten",
 			"steward_id", logging.SanitizeLogValue(stewardID))
 		return nil
 	}
+	if record != nil {
+		dna = record.DNA
+	}
 	if dna == nil {
-		// The in-memory DNA is nil when the steward registered via the direct-approval
-		// path with no initial attributes. A minimal placeholder is used here: it records
-		// the status transition without clobbering any earlier DNA. checkDNAIntegrity is
-		// intentionally skipped — the placeholder carries only the steward ID and status,
-		// which is sufficient for warm-load; the steward's real DNA arrives on first sync.
+		// No DNA is known: the steward registered without initial attributes. The
+		// placeholder carries only the steward ID and the status, which is enough for
+		// warm-load; the steward's real DNA arrives on first sync.
 		dna = &common.DNA{Id: stewardID}
 	}
 	s.storeDNA(context.Background(), stewardID, tenantID, dna, status)

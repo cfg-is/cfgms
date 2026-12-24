@@ -291,6 +291,55 @@ func TestDatabaseBackend_QueryFleet(t *testing.T) {
 	})
 }
 
+// TestDatabaseBackend_GetNextVersion: the next version of a device comes from its
+// rows in dna_history: 1 for a new device, then the highest stored version plus 1,
+// whichever backend stored it.
+func TestDatabaseBackend_GetNextVersion(t *testing.T) {
+	skipIfDatabaseUnavailable(t)
+
+	dsn := buildDNATestDSN()
+	dropDNATables(t, dsn)
+
+	open := func() *DatabaseBackend {
+		cfg := DefaultConfig()
+		cfg.Backend = BackendDatabase
+		cfg.DatabaseURL = dsn
+		backend, err := NewBackend(BackendDatabase, cfg, logging.NewNoopLogger())
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = backend.Close() })
+		db, ok := backend.(*DatabaseBackend)
+		require.True(t, ok)
+		return db
+	}
+	backend, peer := open(), open()
+	ctx := context.Background()
+
+	requireNext := func(b *DatabaseBackend, deviceID string, want int64) {
+		t.Helper()
+		got, err := b.GetNextVersion(ctx, deviceID)
+		require.NoError(t, err)
+		assert.Equal(t, want, got)
+	}
+	store := func(version int64) {
+		t.Helper()
+		require.NoError(t, backend.StoreRecord(ctx, &DNARecord{
+			DeviceID: "nv-device", DNA: &commonpb.DNA{Id: "nv-device"}, StoredAt: time.Now(),
+			ContentHash: fmt.Sprintf("nv-hash-%d", version), Version: version,
+			OriginalSize: 200, CompressedSize: 100, CompressionRatio: 0.5, ShardID: "default",
+		}, nil))
+	}
+
+	requireNext(backend, "nv-device", 1)
+	requireNext(backend, "nv-device", 1) // reading reserves nothing
+	store(1)
+	requireNext(backend, "nv-device", 2)
+	store(7)
+	store(3)
+	requireNext(backend, "nv-device", 8)
+	requireNext(peer, "nv-device", 8)
+	requireNext(backend, "nv-other-device", 1)
+}
+
 // TestDatabaseBackend_DeviceTenant exercises the PostgreSQL implementations of
 // setDeviceTenant, getDeviceTenant and listDeviceTenants through the Manager
 // (Issue #3324). It also pins the schema requirement: initializeSchema must

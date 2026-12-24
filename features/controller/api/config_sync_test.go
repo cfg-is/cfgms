@@ -186,9 +186,8 @@ func TestSyncStewardConfig_FailedSendStaysPending(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			cp := &failingControlPlane{sendErr: tt.sendErr}
 			cp.wg.Add(1)
-			server, store := makePushServerWithCommandStore(t, cp)
 			logger := logging.NewCapturingLogger()
-			server.logger = logger
+			server, store := makeLoggedPushServerWithCommandStore(t, cp, logger)
 
 			server.syncStewardConfig(context.Background(), "s-1", "tenant-test", "tester")
 

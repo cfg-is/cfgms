@@ -73,8 +73,8 @@ func TestDispatcher_PersonRun_FreshSignedRunIsSentBesideAnExpiredQueuedOne(t *te
 	assert.Equal(t, run.JobStatusCompleted, h.onlyJob(t, freshRun).Status)
 	old := h.onlyJob(t, oldRun)
 	assert.Equal(t, run.JobStatusFailed, old.Status)
-	assert.Equal(t, run.ResultCodeLockedRunUnsigned, old.ResultCode)
-	assert.Equal(t, run.LockedRunSignatureExpiredDetail, run.JobResultDetail(old))
+	assert.Equal(t, run.ResultCodeExpired, old.ResultCode)
+	assert.Equal(t, run.RunSignatureExpiredDetail, run.JobResultDetail(old))
 }
 
 func TestDispatcher_PersonRun_FreshSignedRunIsSentBesideAnUnsignedQueuedOne(t *testing.T) {

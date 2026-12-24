@@ -67,8 +67,8 @@ directory that is itself a symlink.
   again, and a plain `uninstall` keeps it so an uninstall and reinstall cycle still
   has it. Only `cfgms-steward uninstall --purge` deletes it.
 - The trust anchor: the install-pinned CA file (`/etc/cfgms/controller-ca.crt`, or
-  `%ProgramData%\cfgms\controller-ca.crt` on Windows). A compile-baked trust anchor
-  needs nothing.
+  `%ProgramData%\cfgms\controller-ca.crt` on Windows). A steward with a compile-baked
+  controller URL uses the same file: the build does not carry the CA certificate.
 - Machine-generic state: the key-derivation salt and machine-id files, and the
   steward secrets store (its offline-queue key names no identity). The steward
   keeps no DNA cache or offline queue on disk.

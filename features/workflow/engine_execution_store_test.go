@@ -166,6 +166,37 @@ func TestExecutionStoreDoesNotPersistVariables(t *testing.T) {
 	assert.True(t, json.Valid(rec.Payload))
 }
 
+// A person's signature over a run names the parameter values of the run. The stored
+// execution keeps the origin without the signature; the live run keeps it, because the
+// script step that queues the run reads it.
+func TestExecutionStoreDoesNotPersistSignedParameters(t *testing.T) {
+	store := openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db"))
+	e := newExecutionStoreEngine(t, store)
+	signature := &business.RunSignature{ScriptID: "inventory", Nonce: "n-1",
+		Parameters: map[string]string{"zone": "sentinel-parameter-value"}}
+	origin := business.RunOrigin{Kind: business.RunOriginPerson, ID: "acct-alice", RunSignature: signature,
+		By: &business.RunOrigin{Kind: business.RunOriginPerson, ID: "acct-bob", RunSignature: signature}}
+	ctx := WithRunRecord(execStoreCtx(executionTestTenant), RunRecord{
+		StartedBy: RunInitiator{Kind: RunInitiatorUser, ID: "acct-alice"}, Origin: &origin})
+	exec := runToCompletion(t, e, ctx, twoStepWorkflow("signed-run-wf"))
+
+	rec, err := store.Get(context.Background(), executionTestTenant, exec.ID)
+	require.NoError(t, err)
+	assert.NotContains(t, string(rec.Payload), "sentinel-parameter-value")
+	assert.NotContains(t, string(rec.Payload), "run_signature")
+
+	back, err := executionFromRecord(rec)
+	require.NoError(t, err)
+	stored, named := back.Record.RunOrigin()
+	require.True(t, named)
+	assert.Equal(t, business.RunOrigin{Kind: business.RunOriginPerson, ID: "acct-alice",
+		By: &business.RunOrigin{Kind: business.RunOriginPerson, ID: "acct-bob"}}, stored)
+
+	live, _ := exec.Record.RunOrigin()
+	assert.Equal(t, signature, live.RunSignature, "the live run keeps the signature")
+	assert.Equal(t, signature, live.By.RunSignature)
+}
+
 func TestExecutionRetentionBoundsTerminalRecords(t *testing.T) {
 	store := openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db"))
 	e := newExecutionStoreEngine(t, store, WithExecutionRetention(2))

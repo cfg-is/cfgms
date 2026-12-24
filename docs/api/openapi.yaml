@@ -559,8 +559,12 @@ paths:
         instead, with no content or shell: the script version resolves exactly as POST
         /workflows/script-run-<id>/execute resolves it (same tenant and origin query
         parameters, same refusals), the server builds the content
-        (operatorpayload.LibraryRunContent) and the shell library-script-run, and the
-        caller needs workflow:execute. Send the result as the execute's run_signature.
+        (operatorpayload.LibraryRunContent) and the shell library-script-run, the
+        selector resolves among the devices of the run tenant only (a selector naming a
+        tenant is 400 INVALID_SELECTOR), and the caller needs workflow:execute (checked
+        as the execute's gate checks it). Send the result as the execute's
+        run_signature. 503 BINDINGS_UNAVAILABLE when the run tenant's admin DNA bindings
+        cannot be read.
       operationId: beginOperatorPayloadSign
       tags:
         - Steward Actions
@@ -615,7 +619,74 @@ paths:
         '409':
           description: NO_CREDENTIALS, or WORKFLOW_NAME_AMBIGUOUS for a library_run
         '503':
-          description: WEBAUTHN_NOT_CONFIGURED or WORKFLOW_UNAVAILABLE
+          description: WEBAUTHN_NOT_CONFIGURED, WORKFLOW_UNAVAILABLE or BINDINGS_UNAVAILABLE
+
+  /operator-payload/library-run/envelope:
+    post:
+      summary: Build the envelope of a person's run now of a library script
+      description: >-
+        For a person who signs with an operator X.509 signing certificate instead of a
+        passkey. Takes the body of POST /operator-payload/sign/begin with library_run
+        (no content or shell) on the same tenant and origin query parameters, and
+        answers the envelope the server builds: the content
+        (operatorpayload.LibraryRunContent), the shell library-script-run, the targets
+        the selector resolves to among the devices of the run tenant only (never a
+        tenant below it), a single-use nonce and an expiry 5 minutes ahead. The
+        client signs operatorpayload.CanonicalBytes of it locally and sends the result
+        as the execute's run_signature (x509 proof). Nothing is stored; the nonce is
+        claimed once when the signature is used. Requires operator-payload:sign (strong
+        assurance, no tap) and workflow:execute (the permission and its assurance with
+        the tenant's assurance policy, as the execute's gate checks it; no tap).
+      operationId: buildLibraryRunEnvelope
+      tags:
+        - Steward Actions
+      parameters:
+        - $ref: '#/components/parameters/workflowTargetTenant'
+        - $ref: '#/components/parameters/workflowOrigin'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [selector, library_run]
+              properties:
+                selector:
+                  type: string
+                execution_context:
+                  type: string
+                  description: Must be empty
+                library_run:
+                  type: object
+                  required: [script_id]
+                  properties:
+                    script_id: {type: string}
+                    version: {type: string, description: The exact script version}
+                    parameters:
+                      type: object
+                      description: Values of parameters the version declares, literal strings only
+                      additionalProperties: {type: string}
+      responses:
+        '200':
+          description: 'The envelope: {"data": {"envelope": {"content", "shell", "targets", "nonce", "expires_at"}}}'
+        '400':
+          description: >-
+            INVALID_JSON, INVALID_LIBRARY_RUN (no library_run, content or shell beside it,
+            no script_id, or a parameter the version does not declare or whose value is not
+            literal), INVALID_EXECUTION_CONTEXT, INVALID_SELECTOR (a selector that names a
+            tenant), NO_TARGETS_MATCHED (no device of the run tenant, or an id: the run tenant
+            does not hold), BLAST_RADIUS_EXCEEDED (the run tenant's bound), or a refusal of
+            the script version as the execute gives it
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: INSUFFICIENT_PERMISSIONS (without workflow:execute)
+        '404':
+          description: The script version as the execute refuses it
+        '409':
+          description: WORKFLOW_NAME_AMBIGUOUS
+        '503':
+          description: WORKFLOW_UNAVAILABLE or BINDINGS_UNAVAILABLE
 
   /terminal/prepare/{steward_id}:
     post:
@@ -1519,13 +1590,20 @@ paths:
         failed with result_code locked_run_unsigned and result_detail "a locked
         steward runs a library script only when the person who runs it signs
         that run" when its run carries no person's run signature naming that
-        steward, with result_code locked_run_unsigned and result_detail "the
-        person's signature for this run expired before it reached the locked
-        steward; start the run again" when the signature expired before it could
-        be sent, and with result_code locked_run_dna_parameter and result_detail
-        "a DNA-bound parameter cannot be signed for a locked steward" when the
-        signed script declares a DNA-bound parameter; only the controller assigns
-        either, nothing was sent and the execution is not sent again. A library
+        steward, with result_code expired (not a locked-steward refusal) and
+        result_detail "the person's signature for this run expired before it
+        reached the steward; start the run again" when the signature expired
+        before it could be sent (to a locked or an unlocked steward), and with
+        result_code
+        locked_run_dna_parameter and result_detail "a DNA-bound parameter cannot
+        be signed for a locked steward" when the signed script declares a
+        DNA-bound parameter; only the controller assigns either, nothing was sent
+        and the execution is not sent again. A person's run now of a library
+        script to a steward that is not locked and whose version cannot verify a
+        person's run ends failed with result_code run_unsupported and
+        result_detail "this steward's version cannot verify a person's run of a
+        library script; update the steward"; only the controller assigns it,
+        nothing was sent and the execution is not sent again. A library
         script job whose pinned version
         the controller can never deliver ends failed with result_code
         not_delivered, which only the controller assigns; nothing was sent to the
@@ -1905,7 +1983,11 @@ paths:
       summary: Run a stored workflow now
       description: >-
         Requires workflow:execute: strong assurance and a presence tap for a human
-        session, no tap for a scoped API key. A request without an authenticated
+        session, no tap for a scoped API key. A person's run now of a script-run-<id>
+        workflow instead requires run_signature, the person's signature over the run,
+        which is that request's one tap: no presence token is taken for it, and a
+        request without one is 400 RUN_SIGNATURE_REQUIRED (a tenant assurance policy
+        that requires presence for workflow:execute takes the tap as well). A request without an authenticated
         principal is 401 AUTHENTICATION_REQUIRED. The run acts in one tenant (the tenant
         query parameter, default the caller's own) with the caller's permissions, at the
         version the name resolves to. A shared version runs at its pin after its
@@ -1974,10 +2056,13 @@ paths:
         '400':
           description: >-
             The inputs violate the declared inputs. The body is {"error": "invalid workflow
-            inputs", "fields": [{"field", "message"}]}; nothing started. For a run_signature
+            inputs", "fields": [{"field", "message"}]}; nothing started.
+            RUN_SIGNATURE_REQUIRED ({"error", "code"}): a person's run now of a
+            script-run-<id> workflow without run_signature; nothing started. For a run_signature
             ({"error", "code"}; nothing started): INVALID_RUN_SIGNATURE (expires_at not
             RFC3339, no targets or nonce, a non-empty execution_context, not exactly one
-            proof), RUN_SIGNATURE_EXPIRED (expired, or valid for more than 5 minutes from
+            proof, or a signed target that is not a device of the run tenant the caller may
+            act in), RUN_SIGNATURE_EXPIRED (expired, or valid for more than 5 minutes from
             now), RUN_SIGNATURE_NOT_VERIFIED (not the caller's signature over this run) or
             BLAST_RADIUS_EXCEEDED (more signed targets than the run tenant's target bound).
         '401':
@@ -1987,7 +2072,9 @@ paths:
             RUN_SIGNATURE_NOT_ALLOWED ({"error", "code"}; a run_signature from a caller or on
             a run that may not carry one: only a person's own run now of a script-run-<id>
             workflow, by an account-bound caller on a web session cookie, cfg CLI Bearer
-            session or mTLS admin certificate, not through a share, may; nothing ran),
+            session or mTLS admin certificate, not through a share, may; a caller on one of
+            those channels with no account must sign but cannot, so it is refused without a
+            signature (400 RUN_SIGNATURE_REQUIRED) and with one; nothing ran),
             START_NOT_PERMITTED ({"error", "code"}; the one start check refused a caller
             without workflow:execute in the run tenant, nothing ran), OUTSIDE_GRANT_REACH
             ({"error", "code"}; for a start a script asks through the relay for a run
@@ -2014,8 +2101,10 @@ paths:
             START_CHECK_UNAVAILABLE (the one start check could not be made, and only then;
             every definite refusal has its own 403 or 409 code; nothing ran),
             STEP_PERMISSIONS_UNAVAILABLE (the version's permission list could not be
-            read; nothing ran), or a run_signature whose verification or nonce claim could
-            not be made (nothing ran)
+            read; nothing ran), or a run_signature whose verification, nonce claim or
+            targets check could not be made (SERVICE_UNAVAILABLE) or whose bindings could
+            not be read (BINDINGS_UNAVAILABLE); nothing ran. Every 503 body is {"error",
+            "code"}; one without a more specific code carries SERVICE_UNAVAILABLE
 
   /workflows/{id}/executions:
     get:
@@ -4630,6 +4719,38 @@ paths:
                               approval_hash: {type: string}
                         workflow_bindings:
                           $ref: '#/components/schemas/WorkflowBindings'
+                        stopped_callers:
+                          type: array
+                          description: >-
+                            The published workflow versions of the same tenant that
+                            this publish stops until each is published again, in the
+                            order to publish them again (every listed version of a
+                            called name before the listed versions that call it,
+                            otherwise by name and version; names that call
+                            each other in a cycle have no such order; a caller published again
+                            binds the highest published version, not deprecated, of
+                            each workflow it calls): their
+                            publication verifies now and binds, directly or through
+                            other workflows, the version being published, whose
+                            bindings this publish changes. Never null. It does not
+                            refuse the publish.
+                          items:
+                            type: object
+                            properties:
+                              name: {type: string}
+                              version: {type: string}
+                              enabled_trigger:
+                                type: boolean
+                                description: >-
+                                  An enabled trigger of the tenant pins this version; a
+                                  trigger in error counts as enabled.
+                        stopped_callers_unavailable:
+                          type: boolean
+                          description: >-
+                            Present and true when stopped_callers, or their
+                            enabled_trigger marks, could not be read within 5 seconds:
+                            the list is then empty, or has every enabled_trigger
+                            false.
                     timestamp:
                       type: string
                       format: date-time
@@ -5827,20 +5948,31 @@ components:
     RunSignature:
       type: object
       description: >-
-        A person's signature over one run now of a library script (optional; a run
-        without one is unchanged). The signed envelope has shell library-script-run and
-        content operatorpayload.LibraryRunContent (script id, SHA-256 of the script
-        version's exact bytes, its interpreter, the parameter inputs plus the static
-        defaults of declared parameters with no input; never a DNA or admin-bound
-        value); POST /operator-payload/sign/begin with library_run builds it. The
+        A person's signature over one run now of a library script, required on a
+        person's run now of a script-run-<id> workflow. The signed envelope has shell
+        library-script-run and content operatorpayload.LibraryRunContent (script id,
+        SHA-256 of the script version's exact bytes, its interpreter, the parameter
+        inputs plus the static defaults of declared parameters with no input and no DNA
+        binding, and controller_parameters: the sorted names of the declared parameters
+        with a dna_path or admin DNA binding and no input, which the controller fills
+        per device; never a DNA or admin-bound value); POST
+        /operator-payload/sign/begin with library_run (passkey) or POST
+        /operator-payload/library-run/envelope (operator certificate) builds it. The
         controller rebuilds the envelope from the run it starts, verifies the proof as
         the caller's (an X.509 certificate bound to the caller's account, chain,
         payload-signing marker and revocation checked, or a passkey registered to the
         caller's account; the account holds operator-payload:sign) and claims the nonce
-        once in its durable store. The signature goes to a locked steward that declares
-        it can run a library script while locked; a locked steward not in targets is
-        sent nothing (job result_code locked_run_unsigned). The API accepts it; no client
-        sends it yet.
+        once in its durable store. The proof goes to every target steward and the
+        steward verifies it: a locked steward that declares it can run a library script
+        while locked, or an unlocked steward that declares it verifies a person's run
+        (with the controller-filled values beside the signed ones; otherwise job
+        result_code run_unsupported). A locked steward not in targets is sent nothing (job
+        result_code locked_run_unsigned). Every signed target must be a device of the run
+        tenant the caller may act in (400 INVALID_RUN_SIGNATURE otherwise). Every caller
+        on a person channel must send one; one with no account cannot and is refused.
+        The web console signs with one passkey tap; cfg steward run-script signs with the
+        person's operator signing credential, or with a passkey (--passkey with
+        --authenticator). A person's run is never retried.
       required: [targets, nonce, expires_at]
       properties:
         targets:

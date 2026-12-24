@@ -448,3 +448,46 @@ func nullableBytes(b []byte) interface{} {
 	}
 	return b
 }
+
+// Compile-time assertion that DatabaseTriggerStore can move to encrypted configurations.
+var _ business.TriggerConfigUpgradeStore = (*DatabaseTriggerStore)(nil)
+
+// SealedConfigAllowed implements business.TriggerConfigUpgradeStore.
+func (s *DatabaseTriggerStore) SealedConfigAllowed(ctx context.Context) (bool, error) {
+	return sealedFormatsAllowed(ctx, s.db, sealedTriggerReaderVersion)
+}
+
+// AllowSealedConfig implements business.TriggerConfigUpgradeStore.
+func (s *DatabaseTriggerStore) AllowSealedConfig(ctx context.Context) (bool, error) {
+	return allowSealedFormats(ctx, s.db, sealedTriggerReaderVersion)
+}
+
+// ListUnsealedConfigs implements business.TriggerConfigUpgradeStore.
+func (s *DatabaseTriggerStore) ListUnsealedConfigs(ctx context.Context, afterTriggerID string, limit int) ([]business.TriggerConfig, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, config_payload FROM cfgms_triggers
+		WHERE id > $1 AND length(config_payload) > 0
+		  AND substring(config_payload FROM 1 FOR length($3::bytea)) <> $3::bytea
+		ORDER BY id LIMIT $2`, afterTriggerID, limit, []byte(business.SealedTriggerConfigPrefix))
+	if err != nil {
+		return nil, fmt.Errorf("database: list trigger configurations: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var configs []business.TriggerConfig
+	for rows.Next() {
+		var c business.TriggerConfig
+		if err := rows.Scan(&c.TriggerID, &c.Payload); err != nil {
+			return nil, fmt.Errorf("database: scan trigger configuration: %w", err)
+		}
+		configs = append(configs, c)
+	}
+	return configs, rows.Err()
+}
+
+// ReplaceConfig implements business.TriggerConfigUpgradeStore.
+func (s *DatabaseTriggerStore) ReplaceConfig(ctx context.Context, triggerID string, old, sealed []byte) error {
+	if _, err := s.db.ExecContext(ctx, `UPDATE cfgms_triggers SET config_payload = $3
+		WHERE id = $1 AND config_payload = $2`, triggerID, old, sealed); err != nil {
+		return fmt.Errorf("database: replace trigger configuration: %w", err)
+	}
+	return nil
+}

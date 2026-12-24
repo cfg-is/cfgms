@@ -240,6 +240,10 @@ type TransportClient struct {
 	// waits for the control connection before it fetches the configuration.
 	readmissionFetchPending atomic.Bool
 
+	// dataPlaneDialMu makes one re-dial of the data connection run at a time. It
+	// is acquired before mu.
+	dataPlaneDialMu sync.Mutex
+
 	// identityPersistFunc is called by the push-signing-cert handler to atomically
 	// persist updated signing cert PEMs before in-memory state is updated (Issue #1816).
 	// If nil, persistence is skipped and the cert is learned in memory only.
@@ -2676,10 +2680,7 @@ func (c *TransportClient) GetConfiguration(ctx context.Context, modules []string
 	}
 	c.logger.Info("Requesting configuration via gRPC data plane")
 
-	c.mu.RLock()
-	session := c.dataPlaneSession
-	c.mu.RUnlock()
-
+	session := c.currentDataPlaneSession()
 	if session == nil || session.IsClosed() {
 		return nil, "", fmt.Errorf("data plane session not available")
 	}
@@ -3783,7 +3784,7 @@ const controlStreamPoll = 250 * time.Millisecond
 // ReconnectReadmitted brings a re-admitted client back on its new client
 // certificate. It first renews the data connection, which would otherwise keep
 // presenting the certificate the controller refuses, then the control connection,
-// and fetches the configuration once when the control connection is up. An error
+// and fetches the configuration when the control connection is up. An error
 // means that the client is not back; the caller may call it again. A report-only
 // client gets its control connection only. Calls must not overlap, and ctx must live
 // as long as the client: the wait for the control connection ends with it.
@@ -3794,7 +3795,7 @@ func (c *TransportClient) ReconnectReadmitted(ctx context.Context) error {
 	if err := c.ReconnectWithNewCredentials(ctx); err != nil {
 		return err
 	}
-	// A goroutine that still waits from an earlier call does the one fetch.
+	// A goroutine that still waits from an earlier call fetches for this one too.
 	if c.readmissionFetchPending.CompareAndSwap(false, true) {
 		go c.guard(componentConfigRefetch, func() { c.fetchAfterReadmission(ctx) })
 	}
@@ -3802,8 +3803,8 @@ func (c *TransportClient) ReconnectReadmitted(ctx context.Context) error {
 }
 
 // fetchAfterReadmission waits for the control connection and fetches the
-// configuration once. When ctx ends before the connection is up it does nothing;
-// a fetch that has started is not cut short.
+// configuration. When ctx ends before the connection is up it does nothing; the
+// end of ctx does not cut a started fetch short.
 func (c *TransportClient) fetchAfterReadmission(ctx context.Context) {
 	up := c.waitControlStream(ctx)
 	// Cleared before the fetch: a re-admission from here on renews the data
@@ -3812,11 +3813,72 @@ func (c *TransportClient) fetchAfterReadmission(ctx context.Context) {
 	if !up {
 		return
 	}
-	// #nosec G118 -- like the on-connect sync, the fetch is not cut short by
-	// its caller; each module operation has its own bound.
-	if err := c.syncConfigNow(context.Background(), "readmission", nil); err != nil {
+	if err := c.syncConfigInBackground(ctx, "readmission"); err != nil {
 		c.logConfigSyncFailure(c.logger.Warn, "Configuration fetch after re-admission failed", err)
 	}
+}
+
+// backgroundFetchAttempts is how often syncConfigInBackground fetches when the
+// controller gives no answer.
+const backgroundFetchAttempts = 3
+
+// syncConfigInBackground is syncConfigNow for a sync that no command waits for,
+// so nobody else would ask again. A fetch that got no answer is repeated, up to
+// backgroundFetchAttempts in all, on the data connection that is current then.
+// ctx ends the repeats, not a fetch or an apply in progress.
+func (c *TransportClient) syncConfigInBackground(ctx context.Context, trigger string) error {
+	for attempt := 1; ; attempt++ {
+		session := c.currentDataPlaneSession()
+		// #nosec G118 -- the sync outlives its caller; the fetch and each module
+		// operation have their own bound.
+		err := c.syncConfigNow(context.Background(), trigger, nil)
+		if err == nil || attempt == backgroundFetchAttempts || !errors.Is(err, dataplaneInterfaces.ErrConfigNoAnswer) ||
+			!c.prepareRefetch(ctx, session, err) {
+			return err
+		}
+	}
+}
+
+// prepareRefetch gets the client ready to repeat a fetch that got no answer on
+// session. A connection that was never established is renewed: every fetch on it
+// would wait for the same dial. One that is up is kept, since other transfers use
+// it. Then it waits a random time, so stewards that lost their answers together do
+// not ask again together. It reports false when the client must not fetch again.
+func (c *TransportClient) prepareRefetch(ctx context.Context, session dataplaneInterfaces.DataPlaneSession, fetchErr error) bool {
+	if errors.Is(fetchErr, dataplaneInterfaces.ErrConfigNotConnected) {
+		// Before the wait, in which a slow dial could still succeed and other
+		// transfers start on the connection. The next fetch dials the new one.
+		if err := c.renewDataPlane(ctx, session); err != nil {
+			c.logger.Warn("Data connection not renewed after a fetch without an answer",
+				"error", logging.SanitizeLogValue(err.Error()))
+			return false
+		}
+	}
+	c.logger.Info("Configuration fetch got no answer; fetching again shortly")
+	pause := time.NewTimer(500*time.Millisecond + time.Duration(rand.Int63n(int64(time.Second)))) //#nosec G404 -- non-crypto jitter
+	defer pause.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-c.heartbeatStop:
+		return false
+	case <-pause.C:
+		return true
+	}
+}
+
+// renewDataPlane re-dials the data connection unless session is no longer the
+// current one: then a later re-admission renewed it already.
+func (c *TransportClient) renewDataPlane(ctx context.Context, session dataplaneInterfaces.DataPlaneSession) error {
+	c.dataPlaneDialMu.Lock()
+	defer c.dataPlaneDialMu.Unlock()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if c.currentDataPlaneSession() != session {
+		return nil
+	}
+	return c.redialDataPlaneLocked(ctx)
 }
 
 // waitControlStream blocks until the control connection is up and reports true,
@@ -3866,6 +3928,13 @@ func (c *TransportClient) dataPlaneRefusal() error {
 // certificate manager. A report-only or disconnected client is refused, also
 // when it becomes one during the re-dial.
 func (c *TransportClient) redialDataPlane(ctx context.Context) error {
+	c.dataPlaneDialMu.Lock()
+	defer c.dataPlaneDialMu.Unlock()
+	return c.redialDataPlaneLocked(ctx)
+}
+
+// redialDataPlaneLocked is redialDataPlane for a caller that holds dataPlaneDialMu.
+func (c *TransportClient) redialDataPlaneLocked(ctx context.Context) error {
 	if err := c.dataPlaneRefusal(); err != nil {
 		return err
 	}
@@ -3891,6 +3960,13 @@ func (c *TransportClient) redialDataPlane(ctx context.Context) error {
 		return errors.Join(err, dpProvider.Stop(ctx))
 	}
 	return nil
+}
+
+// currentDataPlaneSession returns the data plane session, nil when there is none.
+func (c *TransportClient) currentDataPlaneSession() dataplaneInterfaces.DataPlaneSession {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.dataPlaneSession
 }
 
 // dropDataPlaneSession forgets the data plane session.
@@ -4614,10 +4690,11 @@ func (c *TransportClient) refetchConfigWhenTrusted(gen uint64) {
 // startOnConnectSync pulls and applies the stored config in a background
 // goroutine, recovering a panic as an "on_connect_sync" health reason.
 func (c *TransportClient) startOnConnectSync() {
-	// #nosec G118 -- on-connect sync intentionally survives Connect's caller;
-	// every module operation is bounded by its declared ModuleCallTimeoutSec.
+	// #nosec G118 -- on-connect sync intentionally survives Connect's caller; a
+	// disconnect ends its repeats, and every module operation is bounded by its
+	// declared ModuleCallTimeoutSec.
 	go c.guard(componentOnConnectSync, func() {
-		if err := c.syncConfigNow(context.Background(), "on-connect", nil); err != nil {
+		if err := c.syncConfigInBackground(context.Background(), "on-connect"); err != nil {
 			c.logConfigSyncFailure(c.logger.Info, "On-connect config sync skipped", err)
 		}
 	})
@@ -4631,7 +4708,7 @@ func (c *TransportClient) startConfigRefetch() {
 	// command that triggered it; each module operation is bounded by its declared
 	// ModuleCallTimeoutSec.
 	go c.guard(componentConfigRefetch, func() {
-		if err := c.syncConfigNow(context.Background(), "signing-trust-change", nil); err != nil {
+		if err := c.syncConfigInBackground(context.Background(), "signing-trust-change"); err != nil {
 			c.logConfigSyncFailure(c.logger.Info, "Configuration re-fetch after signing-cert trust change failed", err)
 		}
 	})

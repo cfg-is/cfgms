@@ -52,6 +52,16 @@ func (b *DatabaseBackend) GetLatestByDeviceID(ctx context.Context, deviceID stri
 	return scanLatestDNARecord(row, deviceID, "database: ")
 }
 
+// GetNextVersion returns the version for the next record of a device: the highest
+// version stored by any controller node plus 1.
+func (b *DatabaseBackend) GetNextVersion(ctx context.Context, deviceID string) (int64, error) {
+	var nextVersion int64
+	if err := b.stmts.getNextVersion.QueryRowContext(ctx, deviceID).Scan(&nextVersion); err != nil {
+		return 0, fmt.Errorf("database: failed to get next version for device %s: %w", deviceID, err)
+	}
+	return nextVersion, nil
+}
+
 // setDeviceTenant upserts (device_id, tenant_id) into the device_tenant table.
 func (b *DatabaseBackend) setDeviceTenant(ctx context.Context, deviceID, tenantID string) error {
 	_, err := b.db.ExecContext(ctx,
