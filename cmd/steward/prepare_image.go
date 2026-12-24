@@ -40,6 +40,7 @@ var _ imageService = service.Manager(nil)
 // prepareImageOptions configures prepareImage.
 type prepareImageOptions struct {
 	CertStoreDir string
+	LogOutbox    string // the log not sent yet; "" when there is none to remove
 	DryRun       bool
 	Yes          bool
 }
@@ -82,8 +83,12 @@ Removed, from the certificate store directory (--cert-store-dir):
   <serial>/                      each issued mTLS credential directory
                                  (cert.pem, chain.pem, key.pem, metadata.json)
 
+Removed, from the log directory:
+  outbox/                        the log that was not sent to the controller yet;
+                                 a clone would send it as its own
+
 Kept:
-  the installed binary
+  the installed binary and the local log files
   the service definition and the registration token file (registration-token,
     beside the installed CA certificate)
   the trust anchor: the controller CA file (controller-ca.crt); a build with
@@ -119,6 +124,7 @@ func buildPrepareImageCommand() *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("failed to determine executable path: %w", err)
 			}
+			opts.LogOutbox = service.LogOutboxPath()
 			return prepareImage(opts, service.New(exe), cmd.InOrStdin(), cmd.OutOrStdout())
 		},
 	}
@@ -160,7 +166,7 @@ func prepareImage(opts prepareImageOptions, svc imageService, in io.Reader, out 
 		trustMode = id.TrustMode
 	}
 
-	plan, err := planIdentityRemoval(dir)
+	plan, err := planImageRemoval(opts)
 	if err != nil {
 		return err
 	}
@@ -213,7 +219,7 @@ func prepareImage(opts prepareImageOptions, svc imageService, in io.Reader, out 
 	keyPath := filepath.Join(dir, identity.StoredKeyFileName())
 	for _, p := range plan.remove {
 		if p != keyPath {
-			if err := removeNoFollow(p); err != nil {
+			if err := removePlanned(p, opts.LogOutbox); err != nil {
 				return fmt.Errorf("removed %d of %d items before failing: %w", removed, len(plan.remove), err)
 			}
 		}
@@ -238,6 +244,32 @@ func printTrustNotes(out io.Writer, trustMode string) {
 type identityRemovalPlan struct {
 	remove      []string // files, then directories, in removal order
 	leftInPlace []string // unexpected subdirectories that are not removed
+}
+
+// planImageRemoval lists everything prepare-image removes.
+func planImageRemoval(opts prepareImageOptions) (*identityRemovalPlan, error) {
+	plan, err := planIdentityRemoval(opts.CertStoreDir)
+	if err != nil || opts.LogOutbox == "" {
+		return plan, err
+	}
+	if _, err := os.Lstat(opts.LogOutbox); err == nil {
+		plan.remove = append(plan.remove, opts.LogOutbox)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("failed to inspect the unsent log: %w", err)
+	}
+	return plan, nil
+}
+
+// removePlanned removes path: the outbox with all it holds, anything else only when
+// it holds nothing unexpected. A link is removed, not followed.
+func removePlanned(path, outbox string) error {
+	if path != outbox {
+		return removeNoFollow(path)
+	}
+	if err := os.RemoveAll(path); err != nil {
+		return fmt.Errorf("failed to remove the unsent log %s: %w", path, err)
+	}
+	return nil
 }
 
 // planIdentityRemoval lists what prepare-image removes from dir without

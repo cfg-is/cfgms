@@ -5,10 +5,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	transportpb "github.com/cfgis/cfgms/api/proto/transport"
+	"github.com/cfgis/cfgms/features/steward/client"
 	stewardconfig "github.com/cfgis/cfgms/features/steward/config"
 	"github.com/cfgis/cfgms/features/steward/logoutbox"
 	"github.com/cfgis/cfgms/pkg/cert"
@@ -23,6 +26,7 @@ import (
 	dataplaneInterfaces "github.com/cfgis/cfgms/pkg/dataplane/interfaces"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/logging/interfaces"
+	"github.com/cfgis/cfgms/pkg/registration/identity"
 	secretsif "github.com/cfgis/cfgms/pkg/secrets/interfaces"
 )
 
@@ -51,13 +55,14 @@ func drain(t *testing.T, s logoutbox.Source) []logoutbox.Item {
 	t.Helper()
 	var all []logoutbox.Item
 	for {
-		items, err := s.Next(7)
+		b, err := s.Next(7)
 		require.NoError(t, err)
-		if len(items) == 0 {
+		if n := len(b.Items); n > 0 {
+			require.NoError(t, s.Commit(b.Items[n-1]))
+		} else if !b.More {
 			return all
 		}
-		all = append(all, items...)
-		require.NoError(t, s.Commit(items[len(items)-1]))
+		all = append(all, b.Items...)
 	}
 }
 
@@ -180,9 +185,9 @@ func TestStewardLog_NoSecretIsStoredOrSent(t *testing.T) {
 		CAConfig:    &cert.CAConfig{Organization: "CFGMS Redaction Test CA", Country: "US", ValidityDays: 1},
 	})
 	require.NoError(t, err)
-	client, err := mgr.GenerateClientCertificate(&cert.ClientCertConfig{CommonName: "x", ClientID: "x", ValidityDays: 1})
+	clientCert, err := mgr.GenerateClientCertificate(&cert.ClientCertConfig{CommonName: "x", ClientID: "x", ValidityDays: 1})
 	require.NoError(t, err)
-	key := string(client.PrivateKeyPEM)
+	key := string(clientCert.PrivateKeyPEM)
 	keyLine := strings.Split(key, "\n")[1]
 
 	logDir := t.TempDir()
@@ -317,7 +322,7 @@ func TestStewardLog_WithoutALogDirectoryStaysInMemory(t *testing.T) {
 func lockedLog(t *testing.T, logDir string, messages ...string) *stewardLog {
 	t.Helper()
 	s := newStewardLog(logDir)
-	s.startGapSent = true
+	s.gap = nil
 	for _, m := range messages {
 		s.keep(logLine(m, nil))
 	}
@@ -332,13 +337,13 @@ func TestStewardLog_UnreadableDiskDoesNotHideMemory(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Dir(s.dir), 0o700))
 	require.NoError(t, os.WriteFile(s.dir, nil, 0o600))
 
-	items, err := s.Next(10)
+	b, err := s.Next(10)
 	require.Error(t, err)
-	assert.Equal(t, []string{"locked 1", "locked 2"}, texts(items))
-	require.NoError(t, s.Commit(items[1]))
-	items, err = s.Next(10)
+	assert.Equal(t, []string{"locked 1", "locked 2"}, texts(b.Items))
+	require.NoError(t, s.Commit(b.Items[1]))
+	b, err = s.Next(10)
 	require.Error(t, err)
-	assert.Empty(t, items)
+	assert.Empty(t, b.Items)
 }
 
 // Many lines on disk do not hold up the entries of a locked steward, and one
@@ -353,24 +358,21 @@ func TestStewardLog_LockedStewardSendsItsOwnEntriesFirst(t *testing.T) {
 	earlier.close()
 
 	s := lockedLog(t, logDir, "own 0", "own 1", "own 2", "own 3")
-	for _, want := range [][]string{
-		// A full batch ends with an entry from the disk, the oldest log not sent
-		// yet, so that the watermark taken from it holds for both stores.
-		{"own 0", "own 1", "disk 0"}, {"own 2", "own 3", "disk 1"}, {"disk 2", "disk 3", "disk 4"}, nil,
+	for _, want := range []struct {
+		texts []string
+		more  bool
+	}{
+		{[]string{"own 0", "own 1", "own 2"}, true}, {[]string{"own 3", "disk 0", "disk 1"}, true},
+		{[]string{"disk 2", "disk 3", "disk 4"}, true}, {nil, false},
 	} {
-		items, err := s.Next(3)
+		b, err := s.Next(3)
 		require.NoError(t, err)
-		assert.Equal(t, want, texts(items))
-		if len(items) > 0 {
-			require.NoError(t, s.Commit(items[len(items)-1]))
+		assert.Equal(t, want.texts, texts(b.Items))
+		assert.Equal(t, want.more, b.More)
+		if len(b.Items) > 0 {
+			require.NoError(t, s.Commit(b.Items[len(b.Items)-1]))
 		}
 	}
-	for i := range 3 {
-		s.keep(logLine(fmt.Sprintf("more %d", i), nil))
-	}
-	items, err := s.Next(3)
-	require.NoError(t, err)
-	assert.Equal(t, []string{"more 0", "more 1", "more 2"}, texts(items), "a full batch shows that more may follow")
 }
 
 // What is logged after the store was closed, as in a standalone run, is counted
@@ -411,7 +413,154 @@ func TestStewardLog_AnotherIdentityDoesNotGetTheLog(t *testing.T) {
 	require.NoError(t, s.openDisk())
 	t.Cleanup(s.close)
 	require.NoError(t, s.Bind("steward-b"))
-	assert.Equal(t, []string{"of b"}, texts(drain(t, s)))
+	items := drain(t, s)
+	require.Len(t, items, 2)
+	require.NotNil(t, items[0].Gap, "the discarded log is a gap")
+	assert.Zero(t, items[0].Gap.Count)
+	assert.Equal(t, items[0].Gap.From, items[0].Gap.To)
+	assert.WithinRange(t, items[0].Gap.To, s.started, time.Now())
+	assert.Equal(t, "of b", items[1].Entry.Message)
+}
+
+// A steward that has an identity but never reaches its controller still names
+// itself as the owner of the log.
+func TestStewardLog_OwnerIsNamedWithoutAConnection(t *testing.T) {
+	logDir := t.TempDir()
+	t.Setenv("CFGMS_LOG_DIR", logDir)
+	resetStartupReasons(t)
+	f := newStoredIdentityFixture(t, "127.0.0.1:4433")
+	id, err := loadIdentity(f.certStoreDir)
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cf := connectFuncT(func(context.Context, string, string, TrustSource, string,
+		identity.KeyStore, bool, logging.Logger) (*client.TransportClient, error) {
+		cancel()
+		return nil, errors.New("controller unreachable")
+	})
+	require.NoError(t, runStewardInternal(ctx, "", "https://ctrl.test:4433", "", cf))
+
+	next := newStewardLog(logDir)
+	require.NoError(t, next.Bind(id.StewardID), "the log is this steward's")
+	assert.NotEmpty(t, texts(drain(t, next)))
+	other := newStewardLog(logDir)
+	assert.ErrorIs(t, other.Bind("steward-b"), logoutbox.ErrDiscarded)
+}
+
+// stuckWriter is a store on a disk that hangs until released.
+type stuckWriter struct {
+	*logoutbox.Writer
+	released chan struct{}
+}
+
+func (w stuckWriter) Append(e logoutbox.Entry) error {
+	<-w.released
+	return w.Writer.Append(e)
+}
+
+func stuckLog(t *testing.T) (s *stewardLog, release func()) {
+	t.Helper()
+	s = newStewardLog(t.TempDir())
+	require.NoError(t, s.openDisk())
+	s.gap = nil
+	w := stuckWriter{s.queue.w.(*logoutbox.Writer), make(chan struct{})}
+	s.queue = newLogQueue(w, nil)
+	s.queue.patience = 20 * time.Millisecond
+	release = sync.OnceFunc(func() { close(w.released) })
+	t.Cleanup(func() { release(); s.queue.patience = time.Minute; s.close() })
+	return s, release
+}
+
+// While the disk hangs, log calls go on, nothing says that the log is complete,
+// and later every entry is there or counted at its place.
+func TestStewardLog_ADiskThatHangsDoesNotHoldUpLogCalls(t *testing.T) {
+	s, release := stuckLog(t)
+	const lost = 3
+	s.keep(logLine("0", nil))
+	require.Eventually(t, func() bool { // the writer has it in hand
+		s.queue.mu.Lock()
+		defer s.queue.mu.Unlock()
+		return len(s.queue.items) == 0
+	}, 60*time.Second, time.Millisecond)
+	for i := range logQueueEntries + lost {
+		s.keep(logLine(fmt.Sprint(i+1), nil))
+	}
+	b, err := s.Next(5)
+	require.NoError(t, err)
+	assert.Empty(t, b.Items)
+	assert.True(t, b.More)
+	require.NotNil(t, s.shipper(logging.NewNoopLogger()))
+
+	release()
+	require.Eventually(t, func() bool { return !s.queue.busy() }, 60*time.Second, 5*time.Millisecond)
+	s.queue.patience = time.Minute
+	s.keep(logLine("after", nil))
+	items := drain(t, s)
+	require.Len(t, items, 1+logQueueEntries+2)
+	for i, item := range items[:1+logQueueEntries] {
+		require.Equal(t, fmt.Sprint(i), item.Entry.Message)
+	}
+	assert.Equal(t, uint64(lost), items[1+logQueueEntries].Gap.Count)
+	assert.Equal(t, "after", items[2+logQueueEntries].Entry.Message)
+}
+
+// What an earlier identity logged may still be queued. The next one gets nothing
+// until that was written and discarded.
+func TestStewardLog_QueuedEntriesAreNotGivenToTheNextIdentity(t *testing.T) {
+	s, release := stuckLog(t)
+	require.NoError(t, s.Bind("steward-a"))
+	s.keep(logLine("of a", nil))
+	require.Error(t, s.Bind("steward-b"))
+	_, err := s.Next(5)
+	require.Error(t, err)
+	release()
+	require.Eventually(t, func() bool { return !s.queue.busy() }, 60*time.Second, 5*time.Millisecond)
+	require.ErrorIs(t, s.Bind("steward-b"), logoutbox.ErrDiscarded)
+	assert.Empty(t, texts(drain(t, s)))
+}
+
+// A reconnect asks for the shipper; it must not wait for a slow read.
+func TestStewardLog_ShipperDoesNotWaitForTheDisk(t *testing.T) {
+	s := newStewardLog("")
+	s.reading.Lock()
+	defer s.reading.Unlock()
+	assert.NotNil(t, s.shipper(logging.NewNoopLogger()))
+}
+
+// Log calls while the log moves to disk: every entry is kept once, in order.
+func TestStewardLog_LogCallsDuringTheMoveToDisk(t *testing.T) {
+	s := newStewardLog(t.TempDir())
+	t.Cleanup(s.close)
+	const total = 200
+	logged := make(chan struct{})
+	go func() {
+		defer close(logged)
+		for i := range total {
+			s.keep(logLine(fmt.Sprint(i), nil))
+		}
+	}()
+	require.NoError(t, s.openDisk())
+	<-logged
+	got := texts(drain(t, s))
+	require.Len(t, got, total)
+	for i, text := range got {
+		require.Equal(t, fmt.Sprint(i), text)
+	}
+}
+
+func TestStewardLog_ComponentAndCorrelationIDAreRedacted(t *testing.T) {
+	s := lockedLog(t, "")
+	s.addSecret("hunter2-value")
+	e := logLine("x", nil)
+	e.Component, e.CorrelationID = "of hunter2-value", "id hunter2-value"
+	s.keep(e)
+	kept := *drain(t, s)[0].Entry
+	sent := s.redact(logoutbox.Entry{Component: e.Component, CorrelationID: e.CorrelationID})
+	for _, got := range []logoutbox.Entry{kept, sent} {
+		assert.NotContains(t, got.Component, "hunter2")
+		assert.NotContains(t, got.CorrelationID, "hunter2")
+		assert.Contains(t, got.Component, "of ")
+	}
 }
 
 func TestStewardLog_NilKeepsNothing(t *testing.T) {

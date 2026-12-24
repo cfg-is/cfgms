@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/cfgis/cfgms/cmd/steward/service"
+	"github.com/cfgis/cfgms/features/steward/logoutbox"
 	"github.com/cfgis/cfgms/pkg/registration/identity"
 )
 
@@ -156,6 +157,33 @@ func TestPrepareImage_RemovesIdentityKeepsTrustAnchorAndToken(t *testing.T) {
 	assert.Equal(t, 1, img.svc.stopped, "service must be stopped before removal")
 	assert.NotContains(t, out, prepareImageTestToken, "output must never print the registration token")
 	assert.Contains(t, out, "stopped")
+}
+
+// A clone must not send the log of the machine the image was made from.
+func TestPrepareImage_RemovesTheStewardLogOutbox(t *testing.T) {
+	img := newEnrolledImage(t)
+	logDir := t.TempDir()
+	logs := newStewardLog(logDir)
+	require.NoError(t, logs.openDisk())
+	logs.keep(logLine("of the template", nil))
+	logs.close()
+	local := filepath.Join(logDir, "cfgms.log")
+	require.NoError(t, os.WriteFile(local, []byte("x"), 0600))
+	opts := prepareImageOptions{DryRun: true, LogOutbox: filepath.Join(logDir, logoutbox.DirName)}
+
+	out, err := img.run(t, opts)
+	require.NoError(t, err)
+	assert.Contains(t, out, opts.LogOutbox)
+	assert.DirExists(t, opts.LogOutbox)
+
+	opts.DryRun, opts.Yes = false, true
+	_, err = img.run(t, opts)
+	require.NoError(t, err)
+	assert.NoDirExists(t, opts.LogOutbox)
+	assert.FileExists(t, local)
+	out, err = img.run(t, opts)
+	require.NoError(t, err)
+	assert.Contains(t, out, "nothing to remove")
 }
 
 func TestPrepareImage_NextStartGeneratesDifferentDeviceID(t *testing.T) {

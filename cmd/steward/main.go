@@ -767,6 +767,7 @@ func connectAndRun(ctx context.Context, regToken, controllerURL, configPath stri
 	// running until a token appears or an identity is stored.
 	regToken, storedID, waitErr := resolveStartupIdentity(ctx, regToken, configPath, logger)
 	stewardLogFrom(ctx).addSecret(regToken)
+	stewardLogFrom(ctx).bindStored(storedID, logger)
 	if regToken == "" && storedID == nil {
 		return true, "", runStandaloneOrStop(ctx, configPath, waitErr, logger)
 	}
