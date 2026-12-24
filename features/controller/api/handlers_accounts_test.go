@@ -2539,6 +2539,7 @@ func setupTwoNodeSharedStoreServers(t *testing.T) (*Server, *Server) {
 
 		tenantStore := tenant.NewStorageAdapter(storageManager.GetTenantStore())
 		tenantManager := tenant.NewManager(tenantStore, rbacManager)
+		seedTestRootTenant(t, tenantManager)
 		controllerSvc := service.NewControllerService(logger)
 		configSvc := service.NewConfigurationServiceV2(logger, storageManager, controllerSvc)
 		rbacSvc := service.NewRBACService(rbacManager)
