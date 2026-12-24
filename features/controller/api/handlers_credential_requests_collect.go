@@ -195,10 +195,6 @@ func (s *Server) signAndBindCollectedCertificate(ctx context.Context, claimed *p
 		return nil, nil, fmt.Errorf("failed to record collected certificate serial: %w", err)
 	}
 
-	if err := s.recordIssuedSigningCertificate(ctx, issued); err != nil {
-		return nil, nil, fmt.Errorf("failed to record collected certificate: %w", err)
-	}
-
 	newBinding := CertBinding{
 		Serial:      issued.SerialNumber,
 		Fingerprint: claimed.PublicKeyFingerprint,
@@ -210,9 +206,8 @@ func (s *Server) signAndBindCollectedCertificate(ctx context.Context, claimed *p
 		// the date a person last vouched for it.
 		HumanApprovedAt: claimed.ApprovedAt,
 	}
-	if err := s.bindCertOnAccount(ctx, acct.Username, newBinding, credentialRequestCollectActor); err != nil {
-		s.revokeUnusedCertificate(issued.SerialNumber, "the collected certificate could not be bound to its account")
-		return nil, nil, fmt.Errorf("failed to bind collected certificate to account: %w", err)
+	if err := s.bindIssuedCertificate(ctx, acct.Username, issued, newBinding, credentialRequestCollectActor); err != nil {
+		return nil, nil, fmt.Errorf("failed to bind and record collected certificate: %w", err)
 	}
 
 	return issued, acct, nil
