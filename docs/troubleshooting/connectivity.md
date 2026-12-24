@@ -16,6 +16,10 @@ sudo journalctl -u cfgms-controller -n 100 --no-pager
 sudo journalctl -u cfgms-steward -n 100 --no-pager
 ```
 
+For a steward that was connected before, `cfg steward logs <selector>` shows the log the
+controller already holds, with the time up to which it is complete. A steward that never
+registered, or cannot connect, sends nothing: read its log on the host.
+
 Use the corresponding service manager on Windows/macOS, or the actual Compose
 service names for a [container deployment](../deployment/container/README.md).
 Do not assume a container named `steward-standalone` exists in a host deployment.

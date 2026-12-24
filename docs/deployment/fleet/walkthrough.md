@@ -461,6 +461,10 @@ sudo systemctl status cfgms-steward
 sudo journalctl -u cfgms-steward -n 20 --no-pager
 ```
 
+Once a steward is connected, you can also read its log from your workstation with
+`cfg steward logs <hostname>`. A steward that cannot register or connect has no log at the
+controller.
+
 Look for these log messages on successful registration and connection:
 
 ```
@@ -670,7 +674,8 @@ The default `converge_interval` is `30m`; an explicit push triggers immediate co
 
 ### On each steward VM
 
-Watch the steward logs for convergence activity:
+Read the steward logs with `cfg steward logs <hostname> --since 1h`, or watch them on the VM
+for convergence activity:
 
 ```bash
 sudo journalctl -u cfgms-steward -f
@@ -733,7 +738,8 @@ sudo rm -rf /etc/myapp
 ### Apply mode — automatic correction
 
 All stewards run in `apply` mode by default. On the next convergence cycle (within
-`converge_interval`, default `30m`) the steward detects the drift and corrects it:
+`converge_interval`, default `30m`) the steward detects the drift and corrects it. Read it
+with `cfg steward logs <hostname> --since 1h`, or watch it on the VM:
 
 ```bash
 sudo journalctl -u cfgms-steward -f
@@ -860,7 +866,7 @@ sudo journalctl -u cfgms-steward -f
 | Steward registration fails: `controller URL not set` | Neither `--controller-url` nor compile-baked URL set | Pass `--controller-url` to `install.sh`, or rebuild with `make build-steward STEWARD_CONTROLLER_URL=https://<IP>:9080` |
 | `Connected Stewards: 0` in controller metrics | Stewards registered but not connecting on 4433/UDP | Check firewall — port 4433 must be open for UDP |
 | `curl` REST API call returns `401` | No valid auth credentials | Extract cert/key from admin bundle; see Phase 5 |
-| Convergence not running | Managed identity, connection or convergence failed; explicit `--config` selects standalone mode | Inspect steward logs, stored-identity access and controller connectivity. A registered steward can start from its stored identity without a new token. |
+| Convergence not running | Managed identity, connection or convergence failed; explicit `--config` selects standalone mode | Inspect the steward log (`cfg steward logs <hostname>`; on the host if the steward cannot connect), stored-identity access and controller connectivity. A registered steward can start from its stored identity without a new token. |
 | Config not applied after push | `converge_interval` delay | Wait up to 30m, or check push was accepted (202) |
 | `cfgms-steward status` shows `not installed` | install subcommand not run as root | Re-run `sudo cfgms-steward install --regtoken-file <path>`; the token file must meet platform access controls |
 
@@ -877,6 +883,9 @@ curl --fail --cacert /var/lib/cfgms/certs/ca/ca.crt \
 
 # Controller logs
 sudo journalctl -u cfgms-controller -n 50 --no-pager
+
+# Steward and launcher logs, from the controller (connected stewards)
+cfg steward logs <hostname>
 
 # Steward logs (on steward VM)
 sudo journalctl -u cfgms-steward -n 50 --no-pager

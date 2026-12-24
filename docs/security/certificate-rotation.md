@@ -344,7 +344,7 @@ This happens when the replacement failed for a passing reason, and when the stew
 client certificate had already expired: the scheduled renewal then collects the first
 approval, and a renewal replaces the client certificate only. That renewal looks for the
 approval after 1 minute at first and then at growing intervals of up to 10 minutes.
-The steward log says why a replacement failed.
+The steward log says why a replacement failed (`cfg steward logs <hostname>`).
 
 Step 1 refuses a tampered steward. Restore it first (`cfg steward tamper restore`), then run
 the steps.
@@ -392,7 +392,7 @@ Align with your heartbeat SLO if you have one.
 | Steward missed one rotation | Normal reconnect, refresh-on-connect delivers cert | No action needed — automatic |
 | Steward missed two or more rotations | The steward is connected but refuses every command and every new configuration | `cfg steward rotate-credentials`, then approve its refresh; see [Offline Steward Recovery](#offline-steward-recovery) |
 | Network partition during rotation | Some stewards not notified | Stewards receive cert on reconnect via refresh-on-connect |
-| Old cert used after overlap expiry | Steward rejects payload with signature verification error | Ensure refresh-on-connect has run; check steward logs |
+| Old cert used after overlap expiry | Steward rejects payload with signature verification error | Ensure refresh-on-connect has run; check steward logs (`cfg steward logs <hostname>`) |
 
 ## Implementation Notes
 
