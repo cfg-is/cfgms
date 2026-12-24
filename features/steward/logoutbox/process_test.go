@@ -62,17 +62,17 @@ func TestWriterAndReaderInTwoProcesses(t *testing.T) {
 			done := make(chan error, 1)
 			go func() { done <- cmd.Wait() }()
 
-			next, gapped := 1, 0
+			due, gapped := 1, 0
 			take := func() {
-				items, err := r.Next(50)
+				items, err := next(r, 50)
 				require.NoError(t, err)
 				for _, it := range items {
 					if it.Gap != nil {
-						next += int(it.Gap.Count)
+						due += int(it.Gap.Count)
 						gapped += int(it.Gap.Count)
 					} else {
-						require.Equal(t, fmt.Sprintf("m%d", next), it.Entry.Message)
-						next++
+						require.Equal(t, fmt.Sprintf("m%d", due), it.Entry.Message)
+						due++
 					}
 				}
 				if len(items) > 0 {
@@ -95,7 +95,7 @@ func TestWriterAndReaderInTwoProcesses(t *testing.T) {
 			for r.Pending() {
 				take()
 			}
-			assert.Equal(t, processCount+1, next)
+			assert.Equal(t, processCount+1, due)
 			if mode == "all kept" {
 				assert.Zero(t, gapped)
 			}

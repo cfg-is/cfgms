@@ -49,20 +49,27 @@ func appendRange(t *testing.T, a Appender, from, to int) {
 	}
 }
 
+// next is s.Next for a test that does not look at More.
+func next(s Source, limit int) ([]Item, error) {
+	b, err := s.Next(limit)
+	return b.Items, err
+}
+
 // drain reads and commits everything, returning messages and "gap:N" marks.
 func drain(t *testing.T, s Source) []string {
 	t.Helper()
 	var out []string
 	for {
-		items, err := s.Next(7)
+		b, err := s.Next(7)
 		require.NoError(t, err)
-		if len(items) == 0 {
+		if n := len(b.Items); n > 0 {
+			require.NoError(t, s.Commit(b.Items[n-1]))
+		} else if !b.More {
 			return out
 		}
-		for _, it := range items {
+		for _, it := range b.Items {
 			out = append(out, label(it))
 		}
-		require.NoError(t, s.Commit(items[len(items)-1]))
 	}
 }
 
@@ -119,14 +126,14 @@ func TestRoundTripAndLayout(t *testing.T) {
 	require.NoError(t, w.Append(entry(1)))
 	assert.True(t, r.Pending())
 
-	items, err := r.Next(10)
+	items, err := next(r, 10)
 	require.NoError(t, err)
 	require.Len(t, items, 1)
 	assert.Equal(t, entry(1), *items[0].Entry)
 	assert.Equal(t, uint64(1), items[0].Seq)
 	assert.Len(t, items[0].Epoch, 16)
 
-	again, err := r.Next(10)
+	again, err := next(r, 10)
 	require.NoError(t, err)
 	assert.Equal(t, items, again, "Next does not move the cursor")
 	require.NoError(t, r.Commit(items[0]))
@@ -168,7 +175,7 @@ func TestRandomStopAndReopen(t *testing.T) {
 			case 1:
 				r = openR(t, dir)
 			case 2, 3:
-				items, err := r.Next(1 + rng.IntN(9))
+				items, err := next(r, 1+rng.IntN(9))
 				require.NoError(t, err)
 				keep := rng.IntN(len(items) + 1)
 				for _, it := range items[:keep] {
@@ -196,7 +203,7 @@ func TestBoundHoldsAndGapsAreExact(t *testing.T) {
 		w, r := openW(t, dir, small), openR(t, dir)
 		written, read, gapped, last := 0, 0, 0, 0
 		take := func(n int) {
-			items, err := r.Next(n)
+			items, err := next(r, n)
 			require.NoError(t, err)
 			for _, it := range items {
 				if it.Gap != nil {
@@ -242,7 +249,7 @@ func TestEvictionGivesExactGap(t *testing.T) {
 	require.Equal(t, messages(1, 3), drain(t, r))
 	appendRange(t, w, 4, 200)
 
-	items, err := r.Next(2)
+	items, err := next(r, 2)
 	require.NoError(t, err)
 	require.Len(t, items, 2)
 	gap, first := items[0].Gap, items[1].Entry
@@ -267,7 +274,7 @@ func TestCommittingOnlyAGapInsideASegment(t *testing.T) {
 	require.Equal(t, messages(1, 1), drain(t, r))
 	addRaw(t, segments(t, dir)[0], `{"epoch":"ab","seq":5,"message":"m5"}`+"\n")
 
-	items, err := r.Next(1)
+	items, err := next(r, 1)
 	require.NoError(t, err)
 	require.Len(t, items, 1)
 	require.NotNil(t, items[0].Gap)
@@ -380,7 +387,7 @@ func TestPowerLoss(t *testing.T) {
 			dir := t.TempDir()
 			w, r := openW(t, dir, small), openR(t, dir)
 			appendRange(t, w, 1, 6)
-			items, err := r.Next(readBefore)
+			items, err := next(r, readBefore)
 			require.NoError(t, err)
 			require.NoError(t, r.Commit(items[len(items)-1]))
 			require.NoError(t, w.Close())
@@ -453,7 +460,7 @@ func TestCommitNeverMovesBack(t *testing.T) {
 	dir := t.TempDir()
 	w, r := openW(t, dir, small), openR(t, dir)
 	appendRange(t, w, 1, 3)
-	items, err := r.Next(3)
+	items, err := next(r, 3)
 	require.NoError(t, err)
 	require.NoError(t, r.Commit(items[2]))
 	require.NoError(t, r.Commit(items[0]))
@@ -475,7 +482,7 @@ func TestLongEntriesAreCut(t *testing.T) {
 	require.NoError(t, err)
 	assert.LessOrEqual(t, info.Size(), int64(2*limit))
 	for _, s := range []Source{openR(t, disk), mem} {
-		items, err := s.Next(5)
+		items, err := next(s, 5)
 		require.NoError(t, err)
 		require.Len(t, items, 2)
 		assert.True(t, strings.HasSuffix(items[0].Entry.Message, truncatedMark))
@@ -521,7 +528,7 @@ func TestMemory(t *testing.T) {
 	fields := map[string]string{"a": "1"}
 	require.NoError(t, m.Append(Entry{Message: "m1", Fields: fields}))
 	fields["a"] = "changed"
-	items, err := m.Next(5)
+	items, err := next(m, 5)
 	require.NoError(t, err)
 	assert.Equal(t, "1", items[0].Entry.Fields["a"])
 	require.NoError(t, m.Commit(items[0]))
@@ -548,7 +555,7 @@ func TestMemoryStoresNeverShareAnEpoch(t *testing.T) {
 	for range 100 {
 		m := NewMemory(0)
 		appendRange(t, m, 1, 1)
-		items, err := m.Next(1)
+		items, err := next(m, 1)
 		require.NoError(t, err)
 		require.Len(t, items[0].Epoch, 16)
 		require.False(t, seen[items[0].Epoch])
@@ -574,7 +581,7 @@ func TestDirectoryInPlaceOfSegmentOrCursor(t *testing.T) {
 	w := openW(t, dir, small)
 	appendRange(t, w, 1, 2)
 	r := openR(t, dir)
-	items, err := r.Next(5)
+	items, err := next(r, 5)
 	require.NoError(t, err)
 	require.Len(t, items, 2)
 	assert.Error(t, r.Commit(items[1]), "a cursor that cannot be written is reported")
@@ -625,7 +632,7 @@ func TestSkipIsReportedAsAGap(t *testing.T) {
 
 	r, err := OpenReader(dir, ReaderOptions{})
 	require.NoError(t, err)
-	items, err := r.Next(10)
+	items, err := next(r, 10)
 	require.NoError(t, err)
 	require.Len(t, items, 3)
 	require.NotNil(t, items[1].Gap)
@@ -646,7 +653,7 @@ func TestPositionContinuesOnAnotherReader(t *testing.T) {
 	require.NoError(t, err)
 	_, ok := first.Position()
 	assert.False(t, ok, "nothing was committed yet")
-	items, err := first.Next(2)
+	items, err := next(first, 2)
 	require.NoError(t, err)
 	require.NoError(t, first.Commit(items[1]))
 
@@ -655,7 +662,7 @@ func TestPositionContinuesOnAnotherReader(t *testing.T) {
 	at, ok := first.Position()
 	require.True(t, ok)
 	require.NoError(t, second.Commit(at))
-	items, err = second.Next(10)
+	items, err = next(second, 10)
 	require.NoError(t, err)
 	require.Len(t, items, 1)
 	assert.Equal(t, "c", items[0].Entry.Message)

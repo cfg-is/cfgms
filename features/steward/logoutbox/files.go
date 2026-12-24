@@ -88,8 +88,9 @@ func segmentNumber(name string) uint64 {
 // lineReader reads bounded lines from at most maxSegmentBytes of a segment.
 type lineReader struct{ r *bufio.Reader }
 
-func newLineReader(f *os.File, offset int64) lineReader {
-	section := io.NewSectionReader(f, offset, max(0, maxSegmentBytes-offset))
+// newLineReader reads at most limit bytes from offset.
+func newLineReader(f *os.File, offset, limit int64) lineReader {
+	section := io.NewSectionReader(f, offset, min(limit, max(0, maxSegmentBytes-offset)))
 	return lineReader{bufio.NewReader(section)}
 }
 

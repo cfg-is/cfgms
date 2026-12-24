@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -111,7 +112,7 @@ func TestNextReturnsWhatItReadBeforeAnError(t *testing.T) {
 		appendRange(t, w, n, n)
 	}
 	require.NoError(t, os.Chmod(segments(t, dir)[1], 0))
-	items, err := r.Next(100)
+	items, err := next(r, 100)
 	var got []string
 	for _, it := range items {
 		got = append(got, label(it))
@@ -153,4 +154,43 @@ func TestPartialWriteIsOneLoss(t *testing.T) {
 	assert.Equal(t, []string{"m1", "m2", "gap:1"}, drain(t, r))
 	appendRange(t, w, 4, 4)
 	assert.Equal(t, []string{"m4"}, drain(t, r))
+}
+
+// Files deleted under a running steward: nothing says that the log is complete,
+// what is logged next is stored again, and what is missing is a gap.
+func TestStoreDeletedWhileInUse(t *testing.T) {
+	for name, all := range map[string]bool{"directory": true, "segment": false} {
+		t.Run(name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "o")
+			w, r := openW(t, dir, small), openR(t, dir)
+			require.NoError(t, r.Bind("a"))
+			appendRange(t, w, 1, 3)
+			items, err := next(r, 1)
+			require.NoError(t, err)
+			require.NoError(t, r.Commit(items[0]))
+			gone := segments(t, dir)[0]
+			if all {
+				gone = dir
+			}
+			require.NoError(t, os.RemoveAll(gone))
+			_, err = r.Next(5)
+			require.Error(t, err)
+
+			w.checked = w.checked.Add(-time.Second)
+			appendRange(t, w, 4, 5)
+			items, err = next(r, 5)
+			require.NoError(t, err)
+			require.Len(t, items, 3)
+			assert.Equal(t, uint64(2), items[0].Gap.Count)
+			assert.Equal(t, entry(1).Time, items[0].Gap.From)
+			assert.Equal(t, "m5", label(items[2]))
+			require.NoError(t, r.Commit(items[2]))
+			assert.LessOrEqual(t, dirSize(t, dir), small.MaxBytes)
+
+			r = openR(t, dir)
+			require.NoError(t, r.Bind("a"))
+			assert.Empty(t, drain(t, r), "cursor and owner are there again")
+			assert.FileExists(t, filepath.Join(dir, ownerName))
+		})
+	}
 }

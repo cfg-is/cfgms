@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"time"
 )
 
@@ -53,17 +54,15 @@ func (r *Reader) Bind(owner string) error {
 	if err := r.setOwner(owner); err != nil {
 		return fmt.Errorf("logoutbox: %w", err)
 	}
-	discarded := false
 	if r.stale {
-		var err error
-		if discarded, err = r.discard(); err != nil {
+		if err := r.discard(); err != nil {
 			return fmt.Errorf("logoutbox: %w", err)
 		}
 		r.stale = false
 	}
 	var result error
-	if discarded {
-		result = ErrDiscarded
+	if r.discarded {
+		result, r.discarded = ErrDiscarded, false
 	}
 	if err := r.saveOwner(); err != nil {
 		return errors.Join(result, fmt.Errorf("logoutbox: %w", err))
@@ -93,25 +92,40 @@ func (r *Reader) setOwner(owner string) error {
 	return nil
 }
 
-// discard moves the cursor to the end of what is stored. found reports whether
-// there was something.
-func (r *Reader) discard() (found bool, err error) {
-	for {
-		items, err := r.next(256)
-		if n := len(items); n > 0 {
-			found = true
-			r.cur, r.curUnsaved = items[n-1].pos, true
-			// The next gap starts for a new owner, who must not learn when the
-			// log of the earlier one ended.
-			r.cur.Time = time.Time{}
-		}
-		if err != nil {
-			return found, err
-		}
-		if len(items) == 0 {
-			return found, nil
-		}
+// discard moves the cursor to the end of what is stored. Only the newest segment is
+// read, for the last number in it. The next gap starts now: the new owner must not
+// learn when the log of the earlier one ended.
+func (r *Reader) discard() error {
+	numbers, err := r.list()
+	if err != nil {
+		return err
 	}
+	if n := newest(numbers); n > r.cur.Segment {
+		r.cur, r.discarded = cursor{Segment: n, unknown: true}, true
+	}
+	for more := true; more; {
+		b, err := r.next(256)
+		if n := len(b.Items); n > 0 {
+			r.cur, r.discarded = b.Items[n-1].pos, true
+		}
+		if err != nil && !errors.Is(err, errStoreGone) {
+			return err
+		}
+		more = b.More
+	}
+	r.cur.Time, r.curUnsaved = time.Now().UTC(), true
+	return nil
+}
+
+// restoreOwner writes the owner again when its file was deleted.
+func (r *Reader) restoreOwner() error {
+	if !r.ownerSaved {
+		return nil // Bind is called again and saves it
+	}
+	if _, err := os.Lstat(filepath.Join(r.dir, ownerName)); !errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return r.saveOwner()
 }
 
 // saveOwner writes the owner. The cursor goes first: with the new owner beside an
