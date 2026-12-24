@@ -271,8 +271,12 @@ func (s *ControllerService) warnClockSkew(stewardID string, offset time.Duration
 type StewardInfo struct {
 	ID       string
 	TenantID string // Multi-tenant support
-	Version  string
-	DNA      *common.DNA
+	// tenantMoves counts the moves UpdateStewardTenant wrote to a registry entry. It
+	// lets a tenant read see that a move completed on this node meanwhile
+	// (tenantReading).
+	tenantMoves uint64
+	Version     string
+	DNA         *common.DNA
 	// LastHeartbeat is the time shown as last_seen. After a control-plane heartbeat
 	// it is the steward's send time (steward clock); see LastContact.
 	LastHeartbeat time.Time
@@ -904,15 +908,18 @@ func (s *ControllerService) ProcessHeartbeat(ctx context.Context, req *controlle
 // SyncDNA handles DNA synchronization requests.
 // The full DNA snapshot is written to durable storage on every sync.
 //
-// The registry update and storage write run under s.mu in syncDNALocked; the
-// post-sync hook is called only after s.mu is released. The hook may take other
+// The DNA record is stored under the steward's recorded tenant, which is read before
+// s.mu is taken. The registry update and storage write run under s.mu in syncDNALocked;
+// the post-sync hook is called only after s.mu is released. The hook may take other
 // locks (for example heartbeat.Service.mu via SetExpectedDNAHash) that other
 // code holds while calling back into ControllerService, so it must never run
 // under s.mu.
 func (s *ControllerService) SyncDNA(ctx context.Context, dna *common.DNA) (*common.Status, error) {
 	s.logger.Debug("DNA sync request received", "steward_id", logging.SanitizeLogValue(dna.Id))
 
-	status, hook, synced := s.syncDNALocked(ctx, dna)
+	// An unreadable record was logged where it was read; the entry's tenant is used then.
+	tenant, _, _ := s.readStewardTenant(ctx, dna.Id)
+	status, hook, synced := s.syncDNALocked(ctx, dna, tenant)
 
 	// Fire post-sync hook (Issue #2524). Called unconditionally on the success
 	// path — storeDNA logs its own errors and never returns one to callers.
@@ -929,8 +936,9 @@ func (s *ControllerService) SyncDNA(ctx context.Context, dna *common.DNA) (*comm
 
 // syncDNALocked applies the DNA sync under s.mu. It returns the response status,
 // whether the sync was applied and, on that path only, the post-sync hook read
-// while locked (nil when none is wired). It does not call the hook.
-func (s *ControllerService) syncDNALocked(ctx context.Context, dna *common.DNA) (status *common.Status, hook func(stewardID string, dna *common.DNA), synced bool) {
+// while locked (nil when none is wired). It does not call the hook. tenant is the
+// steward's tenant as read before the lock.
+func (s *ControllerService) syncDNALocked(ctx context.Context, dna *common.DNA, tenant tenantReading) (status *common.Status, hook func(stewardID string, dna *common.DNA), synced bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -992,7 +1000,7 @@ func (s *ControllerService) syncDNALocked(ctx context.Context, dna *common.DNA) 
 	steward.dnaUnread = false
 
 	// Persist full DNA snapshot to durable storage
-	s.storeDNA(ctx, dna.Id, steward.TenantID, dna, steward.Status)
+	s.storeDNA(ctx, dna.Id, tenant.of(steward), dna, steward.Status)
 
 	return &common.Status{
 		Code:    common.Status_OK,
@@ -1070,34 +1078,58 @@ func (s *ControllerService) GetStewardCount() int {
 
 // GetStewardInfo returns information about a specific steward from the
 // node-local in-memory registry. It only knows stewards that registered or
-// reconnected through this controller node; stewards attached to peer nodes
-// in a cluster are invisible here. See ListFleetStewards for the
+// reconnected through this controller node, or were loaded at startup; other
+// stewards of a cluster are invisible here. See ListFleetStewards for the
 // cluster-wide read.
+//
+// The tenant is the recorded one, read from the durable stores on every call
+// (stewardTenant), so a move made through a peer node is seen at once. When it
+// cannot be read, the fault is logged and the tenant is the one of this node's
+// entry, which the steward may have left; stewardInfoChecked reports the fault.
 //
 // The returned value is a copy-on-read: the DNA pointer is deep-cloned and
 // the Metrics map is shallow-copied under the read lock, so callers can
 // safely read (or marshal) the result concurrently with SyncDNA writes.
 func (s *ControllerService) GetStewardInfo(stewardID string) (*StewardInfo, bool) {
+	info, exists, _ := s.stewardInfoChecked(context.Background(), stewardID)
+	return info, exists
+}
+
+// stewardInfoChecked is GetStewardInfo for a caller that must not act on a tenant the
+// steward may have left (configuration resolution): when the recorded tenant cannot be
+// read it also returns an error. The entry is returned in that case too.
+func (s *ControllerService) stewardInfoChecked(ctx context.Context, stewardID string) (*StewardInfo, bool, error) {
+	tenant, known, readErr := s.readStewardTenant(ctx, stewardID)
+	if !known {
+		return nil, false, nil
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	info, exists := s.stewards[stewardID]
 	if !exists {
-		return nil, false
+		return nil, false, nil
 	}
 	copied := *info
+	copied.TenantID = tenant.of(info)
 	copied.DNA = cloneDNA(info.DNA)
 	copied.Metrics = copyMetrics(info.Metrics)
 	copied.HealthReasons = append([]business.HealthReasonRecord(nil), info.HealthReasons...)
-	return &copied, true
+	return &copied, true, readErr
 }
 
 // TenantForDevice returns the tenant that owns deviceID, where a device ID is a
-// steward ID. known is false when the steward is not in the registry, so callers
-// enforcing a tenant boundary treat unknown devices as out of scope rather than
-// unowned. This satisfies the reports API's DeviceTenantResolver, making the
-// steward registry the single authority for device→tenant ownership.
+// steward ID: the recorded tenant, read on every call as GetStewardInfo reads it, with
+// the same fallback to the tenant of this node's entry. known is false when the
+// steward is not in the registry of this node, so callers enforcing a tenant boundary
+// treat unknown devices as out of scope rather than unowned. This satisfies the
+// reports API's DeviceTenantResolver.
 func (s *ControllerService) TenantForDevice(deviceID string) (tenantID string, known bool) {
 	if s == nil {
+		return "", false
+	}
+	// An unreadable record was logged where it was read.
+	tenant, known, _ := s.readStewardTenant(context.Background(), deviceID)
+	if !known {
 		return "", false
 	}
 	s.mu.RLock()
@@ -1106,7 +1138,97 @@ func (s *ControllerService) TenantForDevice(deviceID string) (tenantID string, k
 	if !exists {
 		return "", false
 	}
-	return info.TenantID, true
+	return tenant.of(info), true
+}
+
+// stewardTenantReadTimeout bounds the read of one steward's tenant, which callers of
+// GetStewardInfo and TenantForDevice make without a context of their own.
+const stewardTenantReadTimeout = 5 * time.Second
+
+// tenantReading is a read of a steward's tenant from the durable stores, made without
+// s.mu held, with the entry's tenant and move count when it began.
+type tenantReading struct {
+	entry  string
+	moves  uint64
+	tenant string
+}
+
+// of returns the steward's tenant, given its entry now. When a move through this node, or
+// a registration, changed the entry since the read began, what was read may be older, so
+// the entry decides. The caller holds s.mu.
+func (r tenantReading) of(info *StewardInfo) string {
+	if info.TenantID != r.entry || info.tenantMoves != r.moves {
+		return info.TenantID
+	}
+	return r.tenant
+}
+
+// readStewardTenant reads the tenant of a steward that has an entry on this node from
+// the durable stores (stewardTenant). known is false, and nothing is read, when there is
+// no entry. A failed read is logged and returned, with the tenant of the entry as the
+// reading. The result is not written to the entry: a read that began before a move could
+// then undo it. The caller must not hold s.mu.
+func (s *ControllerService) readStewardTenant(ctx context.Context, stewardID string) (r tenantReading, known bool, err error) {
+	s.mu.RLock()
+	info, known := s.stewards[stewardID]
+	if known {
+		r = tenantReading{entry: info.TenantID, moves: info.tenantMoves, tenant: info.TenantID}
+	}
+	s.mu.RUnlock()
+	if !known {
+		return r, false, nil
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, stewardTenantReadTimeout)
+	defer cancel()
+	tenant, err := s.durableStewardTenant(ctx, stewardID, r.entry)
+	if err != nil {
+		s.logger.Warn("Failed to read the recorded tenant of a steward; this node's entry may name one it has left",
+			"steward_id", logging.SanitizeLogValue(stewardID),
+			"error", logging.SanitizeLogValue(err.Error()))
+		return r, true, fmt.Errorf("recorded tenant of the steward: %w", errFleetSourcesUnreadable)
+	}
+	r.tenant = tenant
+	return r, true, nil
+}
+
+// durableStewardTenant applies stewardTenant to the steward's record and mapping.
+func (s *ControllerService) durableStewardTenant(ctx context.Context, stewardID, entryTenant string) (string, error) {
+	var rec *business.StewardRecord
+	if s.stewardStore != nil {
+		var err error
+		rec, err = s.stewardStore.GetSteward(ctx, stewardID)
+		if err != nil && !errors.Is(err, business.ErrStewardNotFound) {
+			return "", fmt.Errorf("steward record: %w", err)
+		}
+	}
+	return stewardTenant(rec, func() (string, error) {
+		if s.dnaStorage == nil {
+			return "", nil
+		}
+		mapped, _, err := s.dnaStorage.GetDeviceTenant(ctx, stewardID)
+		return mapped, err
+	}, entryTenant)
+}
+
+// stewardTenant is the one precedence rule for the tenant of a steward: its record rec
+// (nil when there is none), then the device_tenant mapping, then entryTenant, the tenant
+// of its entry on this node ("" when there is none). A move writes the record first and
+// the mapping after it (applyStewardMove in the REST API), so the record decides; the
+// mapping covers a device without one. mapped reads the mapping ("" when it has no
+// tenant) and is called only when the record names no tenant.
+func stewardTenant(rec *business.StewardRecord, mapped func() (string, error), entryTenant string) (string, error) {
+	if rec != nil && rec.TenantID != "" {
+		return rec.TenantID, nil
+	}
+	tenantID, err := mapped()
+	if err != nil {
+		return "", fmt.Errorf("device tenant mapping: %w", err)
+	}
+	if tenantID != "" {
+		return tenantID, nil
+	}
+	return entryTenant, nil
 }
 
 // The steward registry is the rollback manager's ownership authority; the
@@ -1725,6 +1847,7 @@ func (s *ControllerService) noteHeartbeatWritten(stewardID, version string) {
 //     never preferred over a storage-derived value. DNA is persisted (mirroring
 //     RegisterSteward) so the entry survives a later controller restart.
 //   - Present: refresh LastHeartbeat and promote registered or lost -> active.
+//   - Both: the connect is written to the durable record as a heartbeat (recordConnect).
 //
 // Idempotent: repeated calls do not duplicate the entry.
 //
@@ -1766,6 +1889,7 @@ func (s *ControllerService) EnsureSteward(stewardID, tenantID, status string) {
 			s.transitionOnConnect(stewardID, business.StewardStatusActive,
 				"EnsureSteward: failed to persist status promotion to fleet store")
 		}
+		s.recordConnect(stewardID, durable)
 		return
 	}
 
@@ -1804,6 +1928,7 @@ func (s *ControllerService) EnsureSteward(stewardID, tenantID, status string) {
 		s.transitionOnConnect(stewardID, business.StewardStatus(status),
 			"EnsureSteward: failed to update fleet store status on reconnect")
 	}
+	s.recordConnect(stewardID, durable)
 
 	s.logger.Info("Steward ensured in registry on authenticated connect",
 		"steward_id", logging.SanitizeLogValue(stewardID),
@@ -1871,6 +1996,18 @@ func (s *ControllerService) transitionOnConnect(stewardID string, to business.St
 		s.logger.Warn(failureMsg,
 			"steward_id", logging.SanitizeLogValue(stewardID),
 			"error", logging.SanitizeLogValue(err.Error()))
+	}
+}
+
+// recordConnect writes an authenticated connect to the steward's durable record as a
+// heartbeat, when the record's status durable is one that transitionOnConnect moves. A
+// steward that reconnects in a running process sends its first heartbeat only at the next
+// tick, and until then heartbeat.LostSweep would judge it by the time from before the
+// outage. A tampered record is left out: the restore check reads its last heartbeat.
+func (s *ControllerService) recordConnect(stewardID string, durable business.StewardStatus) {
+	switch durable {
+	case business.StewardStatusRegistered, business.StewardStatusLost, business.StewardStatusActive:
+		s.persistHeartbeat(stewardID, "")
 	}
 }
 
@@ -2178,6 +2315,7 @@ func (s *ControllerService) UpdateStewardTenant(stewardID, newTenantID string) e
 		return fmt.Errorf("steward %s not found: %w", stewardID, ErrStewardNotInRegistry)
 	}
 	steward.TenantID = newTenantID
+	steward.tenantMoves++
 	return nil
 }
 
@@ -2511,9 +2649,7 @@ func (s *ControllerService) listFleetStewards(ctx context.Context) ([]*StewardIn
 // controller tags. It returns nil when the tenant is outside the caller's scope.
 func (s *ControllerService) liveFleetEntry(ctx context.Context, src fleetSources, live *StewardInfo, callerTenant string) *StewardInfo {
 	entry := *live
-	if recorded := src.recordedTenant(live.ID); recorded != "" {
-		entry.TenantID = recorded
-	}
+	entry.TenantID = src.recordedTenant(live.ID, live.TenantID)
 	if !clusterTenantInScope(ctx, s.tenantAncestry, s.logger, callerTenant, entry.TenantID) {
 		return nil
 	}
@@ -2535,7 +2671,7 @@ func (s *ControllerService) durableFleetEntry(ctx context.Context, src fleetSour
 	// stewards (Issue #3403). The durable record carries the version
 	// persistHeartbeat and the launcher identity RecordLauncherIdentity wrote; a
 	// steward attached to a peer node has no live entry on this node.
-	facts := mergeStewardRecord(registryFacts{tenantID: src.recordedTenant(deviceID), status: status, storedAt: storedAt}, src.stewardByID[deviceID])
+	facts := mergeStewardRecord(registryFacts{tenantID: src.recordedTenant(deviceID, ""), status: status, storedAt: storedAt}, src.stewardByID[deviceID])
 
 	// Last resort: the tenant recorded on the DNA history record. This covers
 	// devices that predate the device_tenant migration and have no fleet
@@ -2574,14 +2710,14 @@ type fleetSources struct {
 	recordsUnread     bool
 }
 
-// recordedTenant returns the tenant durable storage holds for deviceID, or "" when it
-// holds none. A move writes the steward record first and the device_tenant mapping after
-// it (handleMoveSteward), so the record decides; the mapping covers a device without one.
-func (src fleetSources) recordedTenant(deviceID string) string {
-	if rec := src.stewardByID[deviceID]; rec != nil && rec.TenantID != "" {
-		return rec.TenantID
-	}
-	return src.tenantMap[deviceID]
+// recordedTenant returns the tenant of deviceID by the shared rule (stewardTenant).
+// entryTenant is the tenant of its entry on this node, "" when there is none. A mapping
+// that could not be read, which loadFleetSources counted, holds no tenant here.
+func (src fleetSources) recordedTenant(deviceID, entryTenant string) string {
+	tenantID, _ := stewardTenant(src.stewardByID[deviceID], func() (string, error) {
+		return src.tenantMap[deviceID], nil // never fails
+	}, entryTenant)
+	return tenantID
 }
 
 // deviceUnion returns the union of all known device IDs across every source
@@ -2717,8 +2853,8 @@ func fleetTenantFallback(tenantID, dnaRecordTenant string, mappingReadable bool)
 // record may have been written after this node's entry was last refreshed, so it decides
 // when it holds a status that contact does not end (tampered, or one an operator set),
 // when the entry is lost, which a connect to a peer node ends in the record only, and
-// when the entry is registered or active but the steward went silent, which the
-// heartbeat monitor of the node that served it writes to the record only
+// when the entry is registered or active but the steward went silent, which is written
+// to the record only, by the node that served it or by heartbeat.LostSweep
 // (recordedLostSince). It also decides when the entry is registered and the record is
 // active: the steward registered here and connected to a peer node.
 func FleetStatus(local string, lastContact time.Time, rec *business.StewardRecord) string {

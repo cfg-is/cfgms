@@ -16,6 +16,7 @@ import (
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	sdna "github.com/cfgis/cfgms/pkg/dna"
 	"github.com/cfgis/cfgms/pkg/logging"
+	"github.com/cfgis/cfgms/pkg/storage/interfaces"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
@@ -78,37 +79,46 @@ func TestListFleetStewardsCheckedFor_ReadFaultIsAnError(t *testing.T) {
 // steward was served that configuration once.
 func clusterConfigService(t *testing.T) (*ConfigurationServiceV2, *ControllerService, *fleetStorage.Manager) {
 	t.Helper()
-	ctx := ctxkeys.WithSystem(context.Background())
 	sm := pkgtesting.SetupTestStorage(t)
+	storeClusterConfig(t, sm, "tenant-cm", "cluster-resource")
+	controllerSvc, storage := clusterMemberService(t)
+	svc := NewConfigurationServiceV2(logging.NewNoopLogger(), sm, controllerSvc)
+	requireClusterConfig(t, svc, "cluster-resource")
+	return svc, controllerSvc, storage
+}
+
+// storeClusterConfig creates tenantID and gives its cluster cm-cluster a configuration
+// with the one resource named resource.
+func storeClusterConfig(t *testing.T, sm *interfaces.StorageManager, tenantID, resource string) {
+	t.Helper()
+	ctx := ctxkeys.WithSystem(context.Background())
 	require.NoError(t, sm.GetTenantStore().CreateTenant(ctx,
-		&business.TenantData{ID: "tenant-cm", Name: "Tenant CM", Status: business.TenantStatusActive}))
+		&business.TenantData{ID: tenantID, Name: tenantID, Status: business.TenantStatusActive}))
 	require.NoError(t, sm.GetConfigStore().StoreConfig(ctx, &cfgconfig.ConfigEntry{
-		Key: &cfgconfig.ConfigKey{TenantID: "tenant-cm", Namespace: "cluster-policies", Name: "cm-cluster"},
+		Key: &cfgconfig.ConfigKey{TenantID: tenantID, Namespace: "cluster-policies", Name: "cm-cluster"},
 		Data: marshalStewardConfigYAML(t, stewardtypes.StewardConfig{
 			Resources: []stewardtypes.ResourceConfig{
-				{Name: "cluster-resource", Module: "file", Config: map[string]interface{}{"path": "/tmp/cm"}},
+				{Name: resource, Module: "file", Config: map[string]interface{}{"path": "/tmp/cm"}},
 			},
 		}),
 		Format: cfgconfig.ConfigFormatYAML,
 	}))
-	controllerSvc, storage := clusterMemberService(t)
-	svc := NewConfigurationServiceV2(logging.NewNoopLogger(), sm, controllerSvc)
-	requireClusterConfig(t, svc)
-	return svc, controllerSvc, storage
 }
 
-func requireClusterConfig(t *testing.T, svc *ConfigurationServiceV2) {
+// requireClusterConfig requires that cluster-member is served the configuration with the
+// one resource named resource.
+func requireClusterConfig(t *testing.T, svc *ConfigurationServiceV2, resource string) {
 	t.Helper()
 	resp, err := svc.GetConfiguration(ctxkeys.WithSystem(context.Background()), &controllerpb.ConfigRequest{StewardId: "cluster-member"})
 	require.NoError(t, err)
 	require.Equal(t, commonpb.Status_OK, resp.Status.Code, resp.Status.Message)
 	require.Len(t, resp.Config.Config.Resources, 1)
-	assert.Equal(t, "cluster-resource", resp.Config.Config.Resources[0].Name)
+	assert.Equal(t, resource, resp.Config.Config.Resources[0].Name)
 }
 
 // TestGetConfiguration_ClusterMemberMovedThroughPeerNode: a peer node moved the steward to
-// another tenant, so the fleet list and this node's registry entry name different tenants.
-// The steward keeps its cluster, and is not told that it has no configuration.
+// another tenant, which this node's registry entry does not name. The steward keeps its
+// cluster and is served the configuration its new tenant gives that cluster.
 func TestGetConfiguration_ClusterMemberMovedThroughPeerNode(t *testing.T) {
 	ctx := ctxkeys.WithSystem(context.Background())
 	svc, controllerSvc, _ := clusterConfigService(t)
@@ -117,9 +127,10 @@ func TestGetConfiguration_ClusterMemberMovedThroughPeerNode(t *testing.T) {
 		ID: "cluster-member", TenantID: "tenant-new", Status: business.StewardStatusActive,
 	}))
 	controllerSvc.SetStewardStore(stewardStore)
+	storeClusterConfig(t, svc.storageManager, "tenant-new", "cluster-resource-new")
 	require.Equal(t, "tenant-new", fleetTenantOf(ctx, controllerSvc, "cluster-member"))
 
-	requireClusterConfig(t, svc)
+	requireClusterConfig(t, svc, "cluster-resource-new")
 	assert.Equal(t, []string{"cm-cluster"}, MemberClustersAmong("cluster-member", controllerSvc.ListFleetStewards(ctx)))
 }
 

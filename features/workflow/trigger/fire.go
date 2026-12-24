@@ -83,7 +83,9 @@ const (
 	FireOutcomeFailed = "failed"
 )
 
-// FireReasonStartFailed is the reason of a FireOutcomeFailed record.
+// FireReasonStartFailed is the reason of a failed start that has no more specific one
+// (start_failure.go), and of a FireOutcomeFailed record whose targets failed for
+// different reasons.
 const FireReasonStartFailed = "start_failed"
 
 // FireAuthorizer is the one fire-time authorization point (ADR-036 Amendment 3, point 3).
@@ -192,7 +194,7 @@ type FireRecord struct {
 	Targets      []string            `json:"targets,omitempty"`
 	Dropped      []FireDroppedTenant `json:"dropped,omitempty"`
 	ExecutionIDs []string            `json:"execution_ids,omitempty"`
-	// Runs lists every target of a started fire with its execution ID or, for a start
+	// Runs lists every target of an allowed fire with its execution ID and, for a start
 	// that failed, error_reason; Targets and ExecutionIDs keep the simple lists.
 	Runs []FireRun `json:"runs,omitempty"`
 	// FanoutID names the fan-out record (workflow.RunFanout) of a fan-out fire.
@@ -231,9 +233,13 @@ const FireKindManual = "manual"
 
 // FireRun is one target of a fire and the run started there.
 type FireRun struct {
-	Tenant      string `json:"tenant"`
+	Tenant string `json:"tenant"`
+	// ExecutionID is the run: the started one, or the refused one the engine recorded.
 	ExecutionID string `json:"execution_id,omitempty"`
 	ErrorReason string `json:"error_reason,omitempty"`
+	// ErrorDetail is the refusal's sentence for a refused step or refused inputs, at most
+	// 512 bytes; only LastFire keeps it.
+	ErrorDetail string `json:"error_detail,omitempty"`
 }
 
 // FanoutRecorder stores the fan-out record of a trigger fan-out (workflow.RunFanoutStore).
@@ -380,8 +386,9 @@ func (f *Firer) startPlan(ctx context.Context, trig *Trigger, plan *FirePlan, fa
 	var startErr error
 	for i, target := range plan.Targets {
 		exec, err := f.startRunRecovered(trig, plan, target, workflow.DeepCopyValues(data), rec.FanoutID)
-		rec.Runs = append(rec.Runs, fireRunOf(target, exec, err))
-		f.recordFanoutTarget(ctx, fan, i, exec, err)
+		run := fireRunOf(target, exec, err)
+		rec.Runs = append(rec.Runs, run)
+		f.recordFanoutTarget(ctx, fan, i, exec, err, run.ErrorReason)
 		if err != nil {
 			startErr = err
 			continue
@@ -394,7 +401,7 @@ func (f *Firer) startPlan(ctx context.Context, trig *Trigger, plan *FirePlan, fa
 	f.completeFanout(ctx, fan)
 	rec.Outcome = FireOutcomeStarted
 	if first == nil {
-		rec.Outcome, rec.Reason = FireOutcomeFailed, FireReasonStartFailed
+		rec.Outcome, rec.Reason = FireOutcomeFailed, failedFireReason(rec.Runs)
 	}
 	f.record(ctx, trig, rec, nil)
 	if first == nil {
@@ -426,11 +433,8 @@ func fireRunOf(target string, exec *workflow.WorkflowExecution, err error) FireR
 	if exec != nil {
 		run.ExecutionID = exec.ID
 	}
-	switch {
-	case errors.Is(err, ErrGrantRunRefused):
-		run.ErrorReason = FireReasonGrantRunRefused
-	case err != nil:
-		run.ErrorReason = FireReasonStartFailed
+	if err != nil {
+		run.ErrorReason, run.ErrorDetail = startFailureOf(err)
 	}
 	return run
 }
@@ -470,12 +474,13 @@ func (f *Firer) beginFanout(ctx context.Context, trig *Trigger, plan *FirePlan) 
 	return fan, nil
 }
 
-// recordFanoutTarget records target i's start on fan and stores it.
-func (f *Firer) recordFanoutTarget(ctx context.Context, fan *workflow.RunFanout, i int, exec *workflow.WorkflowExecution, err error) {
+// recordFanoutTarget records target i's start on fan, with the fire record's reason when
+// it failed, and stores it.
+func (f *Firer) recordFanoutTarget(ctx context.Context, fan *workflow.RunFanout, i int, exec *workflow.WorkflowExecution, err error, reason string) {
 	if fan == nil {
 		return
 	}
-	fan.Targets[i].RecordStart(exec, err, FireReasonStartFailed)
+	fan.Targets[i].RecordStart(exec, err, reason)
 	f.putFanout(ctx, fan)
 }
 
@@ -867,8 +872,9 @@ func historyEntry(rec FireRecord) FireRecord {
 	rec.Targets, rec.ExecutionIDs, rec.Dropped = nil, nil, nil
 	if len(rec.Runs) > MaxRunsPerHistoryEntry {
 		rec.RunsOmitted = len(rec.Runs) - MaxRunsPerHistoryEntry
-		rec.Runs = append([]FireRun(nil), rec.Runs[:MaxRunsPerHistoryEntry]...)
+		rec.Runs = rec.Runs[:MaxRunsPerHistoryEntry]
 	}
+	rec.Runs = withoutDetails(rec.Runs)
 	return rec
 }
 

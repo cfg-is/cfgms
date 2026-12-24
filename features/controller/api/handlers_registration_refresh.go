@@ -89,8 +89,8 @@ type RefreshCompleteResponse struct {
 	ClientCert  string `json:"client_cert,omitempty"`
 	CACert      string `json:"ca_cert,omitempty"`
 	IssuerChain string `json:"issuer_chain,omitempty"` // Issue #3778: chain from ClientCert's direct issuer up to (not including) CACert
-	SigningCert string `json:"signing_cert,omitempty"`
-	ServerCert  string `json:"server_cert,omitempty"` // same value as signing_cert; matches initial registration response field name
+	SigningCert string `json:"signing_cert,omitempty"` // leaf first, then its own issuer chain up to (not including) CACert
+	ServerCert  string `json:"server_cert,omitempty"`  // the leaf of signing_cert; matches initial registration response field name
 
 	// Identity fields, set with the certificate, so a steward that re-admits with
 	// its device key after losing its stored identity record can rebuild it
@@ -965,9 +965,13 @@ func (s *Server) buildRefreshClaimResponse(ctx context.Context, record *business
 		resp.TransportAddress = transportAddr
 	}
 
-	if signingCertPEM, sigErr := s.certManager.GetSigningCertificate(); sigErr == nil && len(signingCertPEM) > 0 {
-		resp.SigningCert = string(signingCertPEM)
-		resp.ServerCert = string(signingCertPEM) // matches initial registration response field name
+	leafPEM, bundlePEM, sigErr := s.currentSigningCertBundle()
+	resp.SigningCert = string(bundlePEM)
+	resp.ServerCert = string(leafPEM) // matches initial registration response field name
+	if sigErr != nil {
+		s.logger.Warn("Refresh response lacks the signing certificate or its issuer chain",
+			"steward_id", logging.SanitizeLogValue(record.ID),
+			"error", logging.SanitizeLogValue(sigErr.Error()))
 	}
 
 	s.restoreRegisteredStatusAfterRefresh(ctx, record)
@@ -977,6 +981,24 @@ func (s *Server) buildRefreshClaimResponse(ctx context.Context, record *business
 		"validity_days", validityDays)
 
 	return resp, serial, nil
+}
+
+// currentSigningCertBundle returns the current signing certificate alone and
+// followed by its own issuer chain, the form push_signing_cert carries. The chain
+// differs from the client certificate's when the intermediate CA was rotated after
+// the signing certificate was issued, and the steward needs it to verify the leaf
+// against its pinned root. When only the chain is unavailable it returns the leaf
+// in both forms with the error.
+func (s *Server) currentSigningCertBundle() (leafPEM, bundlePEM []byte, err error) {
+	current, err := s.certManager.GetCurrentCertForPurpose(cert.PurposeSigning)
+	if err != nil {
+		return nil, nil, fmt.Errorf("current signing certificate: %w", err)
+	}
+	bundlePEM, _, err = s.certManager.ExportCertificate(current.SerialNumber, false, true)
+	if err != nil {
+		return current.CertificatePEM, current.CertificatePEM, fmt.Errorf("export signing certificate: %w", err)
+	}
+	return current.CertificatePEM, bundlePEM, nil
 }
 
 // restoreRegisteredStatusAfterRefresh promotes the steward of record back to registered

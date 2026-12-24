@@ -5,7 +5,10 @@ verb. This document describes the full grammar, per-shell quoting rules,
 tenant-path scoping, the `--yes` confirmation gate, and `--json` output format.
 
 Use `cfg steward list <selector>` as a dry-run before any mutating command:
-`list` is read-only and shows exactly which stewards a selector would target.
+`list` is read-only and shows every steward the selector matches. It also shows
+deregistered and revoked stewards, which an action leaves out, so `list` can show
+more stewards than the action targets. See
+[Which stewards an action targets](#which-stewards-an-action-targets).
 
 > **Web UI:** The fleet overview search box (Story #2726) uses the same
 > selector grammar via `GET /api/v1/stewards?q=<selector>`. Results are
@@ -46,6 +49,34 @@ Every route and command that takes a selector refuses one that does not parse. T
 message names the repeated term, except where the route answers with a fixed text: the
 steward list with `?q=` (the web search box), an osquery query, and the set-up of a
 workflow trigger.
+
+---
+
+## Which stewards an action targets
+
+A selector matches stewards of every status. An action then leaves out the two that
+can never receive it:
+
+- `deregistered`: the steward was decommissioned. The device comes back only as a new
+  registration, with a new steward ID.
+- `revoked`: the steward is permanently denied re-entry.
+
+| Command | Deregistered and revoked stewards |
+|---------|-----------------------------------|
+| `cfg steward exec`, `run-command`, `run-script`, `upgrade`, `service`, `process`; `cfg job submit`; `cfg osquery query`; `cfg workflow promote-hv-role` | Never a target. They are not in the confirmation, the signed target list or the counts |
+| `cfg steward list`, `status`, `dna`, `logs`, `modules`, `move`, `decommission` | Matched like any other steward. `move` accepts a deregistered steward and refuses a revoked one |
+
+A selector that matches only deregistered or revoked stewards, `id:<steward id>`
+included, gets the answer of a selector that matches nothing: a `cfg steward` action
+fails with "matched no stewards".
+
+A steward in any other status stays a target, a `lost`, `archived` or `dormant` one
+included, because it can come back. A command or a script queued for it waits until it
+connects or the entry expires.
+
+The controller applies the same rule to the API routes, a config push and a script
+step of a workflow included; see
+[Targets of an action](../api/rest-api.md#action-targets).
 
 ---
 
@@ -289,7 +320,7 @@ The `payload` field is verb-specific:
 | `exec` | `exit_code`, `output`, `stderr`, `status`, `result_code`, `result_detail` — all six on every entry with a job record. `result_code` and `result_detail` are empty for a job whose steward reported a result; a non-empty `result_code` marks an outcome the controller assigned itself. With `deduplicated` nothing was queued for the job. With `refused`, `rejected` or `not_delivered` the delivery was refused and did not start the command. With `no_result` it may have run and the controller holds no result; with `expired` it waited in the queue until it expired and the controller has no record that it was sent. `result_detail` is the controller's text for the code when it has one (otherwise the reason, if any, is in `stderr`). Strings are as the controller returned them, not truncated |
 | `move` | `steward_id`, `tenant_id`, `previous_tenant`, `status` |
 | `decommission` | `status: "decommissioned"` |
-| `upgrade`, `run-command` | `upgrade_id` or `run_id` (dispatch ID shared across all targets) |
+| `upgrade`, `run-command` | `upgrade_id` or `run_id` (dispatch ID shared across all targets). A steward that `run-command --skip-offline` left out has no payload ([below](#run-command---skip-offline)) |
 | `run-script` | `run_id` (shared across all targets) and `execution_id` (the workflow execution that started the run) |
 
 ### Exit status of `exec` and `--wait`
@@ -315,6 +346,45 @@ non-zero when the run does not end `completed` with every job completed; the
 `run-command --json` with `--target`, print the run ID and return at once without
 waiting, so their exit status does not reflect the run.
 
+### `run-command --skip-offline`
+
+By default `cfg steward run-command` queues the command for every matched steward,
+and an offline one runs it if it comes back in time. With `--skip-offline` nothing is
+queued for a matched steward that is offline: its fleet status is `lost`, `dormant`,
+`archived` or `registered`. A `deregistered` or `revoked` steward is offline too, but it
+is [never a target](#which-stewards-an-action-targets), so it is not reported as left
+out. A steward that has just lost its connection may not show `lost` yet and still gets
+the command.
+
+Each steward that was left out is named on stderr:
+
+```
+skipped web-02#steward-def456: offline, nothing was queued for it
+```
+
+With `--json` its entry has `success` false, an `error`, and no `payload`; the other
+entries have `success` true and the `run_id`:
+
+```json
+[
+  {
+    "key": "web-01#steward-abc123",
+    "success": true,
+    "payload": { "run_id": "..." }
+  },
+  {
+    "key": "web-02#steward-def456",
+    "success": false,
+    "error": "skipped: the steward is offline; nothing was queued for it"
+  }
+]
+```
+
+A steward that was left out does not make the command fail, and `--wait` does not wait
+for it. When every matched steward is offline, no run is created and the command exits
+non-zero with `NO_CONNECTED_TARGETS`. `exec` has no such option, and `run-script`
+refuses it.
+
 ---
 
 ## Worked examples
@@ -322,7 +392,8 @@ waiting, so their exit status does not reflect the run.
 ### Preview before acting
 
 ```sh
-# See which stewards match before running a mutating command
+# See which stewards match before running a mutating command. An action leaves out
+# the ones whose STATUS is deregistered or revoked.
 cfg steward list 'os:linux tag:prod'
 cfg steward list 'acme-corp/web-*'
 cfg steward list msp-a/client-1/all

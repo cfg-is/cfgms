@@ -7,6 +7,7 @@ import (
 	"time"
 
 	commonpb "github.com/cfgis/cfgms/api/proto/common"
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
 // StewardData is the minimal steward information needed for fleet queries.
@@ -74,4 +75,35 @@ type StewardResult struct {
 type FleetQuery interface {
 	Search(ctx context.Context, filter Filter) ([]StewardResult, error)
 	Count(ctx context.Context, filter Filter) (int, error)
+}
+
+// Reachable reports whether a steward with this fleet status can still receive an
+// action or apply a declaration. The fleet keeps the records of a revoked steward
+// (permanently denied re-entry) and of a deregistered one (it comes back only as a new
+// registration, never as this record) for audit; neither is reached. Every other status
+// is reachable, because the steward can return and then acts on what waits for it: lost
+// (re-registers), archived and dormant (registration refresh) and tampered (an operator
+// restore ends it).
+//
+// A FleetQuery does not apply this rule: reads show retired stewards too. Whatever takes
+// its targets from a query to act on them applies it first (OnlyReachable).
+func Reachable(status string) bool {
+	switch business.StewardStatus(status) {
+	case business.StewardStatusDeregistered, business.StewardStatusRevoked:
+		return false
+	default:
+		return true
+	}
+}
+
+// OnlyReachable returns the stewards an action can target (Reachable), in order. The
+// given slice is not changed.
+func OnlyReachable(stewards []StewardResult) []StewardResult {
+	reached := make([]StewardResult, 0, len(stewards))
+	for _, st := range stewards {
+		if Reachable(st.Status) {
+			reached = append(reached, st)
+		}
+	}
+	return reached
 }

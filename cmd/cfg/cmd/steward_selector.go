@@ -8,11 +8,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	commonpb "github.com/cfgis/cfgms/api/proto/common"
+	"github.com/cfgis/cfgms/features/controller/fleet"
 	"github.com/mattn/go-isatty"
 )
 
@@ -63,14 +65,30 @@ func stewardKey(s StewardInfo) string {
 }
 
 // resolveOrFailFast calls ResolveSelector and returns a clear error when
-// the selector matches zero stewards. All multi-host verbs must call this
-// instead of ResolveSelector directly so the 0-match behaviour lives in
-// exactly one place.
+// the selector matches zero stewards. All multi-host verbs must call this (or
+// resolveActionTargets, when they act on the matches) instead of ResolveSelector
+// directly so the 0-match behaviour lives in exactly one place.
 func resolveOrFailFast(ctx context.Context, client *APIClient, selector string) ([]StewardInfo, error) {
 	matches, err := client.ResolveSelector(ctx, selector)
 	if err != nil {
 		return nil, err
 	}
+	if len(matches) == 0 {
+		return nil, noStewardsMatchedError(selector)
+	}
+	return matches, nil
+}
+
+// resolveActionTargets is resolveOrFailFast for a verb that acts on the matched
+// stewards: it leaves out those that can never receive an action (fleet.Reachable:
+// deregistered or revoked), as the controller does, so the confirmed and signed list is
+// the list the action reaches. Read verbs, move and decommission use resolveOrFailFast.
+func resolveActionTargets(ctx context.Context, client *APIClient, selector string) ([]StewardInfo, error) {
+	matches, err := resolveOrFailFast(ctx, client, selector)
+	if err != nil {
+		return nil, err
+	}
+	matches = slices.DeleteFunc(matches, func(m StewardInfo) bool { return !fleet.Reachable(m.Status) })
 	if len(matches) == 0 {
 		return nil, noStewardsMatchedError(selector)
 	}
@@ -91,7 +109,7 @@ func noStewardsMatchedError(selector string) error {
 //   - N>1 + yes=false + interactive TTY: prompts interactively.
 //
 // This function never suppresses the 0-match fail-fast error; callers must
-// call resolveOrFailFast before confirmMultiHost.
+// call resolveOrFailFast or resolveActionTargets before confirmMultiHost.
 func confirmMultiHost(matches []StewardInfo, yes bool) error {
 	if len(matches) <= 1 {
 		return nil
@@ -214,12 +232,22 @@ type KeyedOutputEntry struct {
 // run-command, and upgrade --json, where the server fans out to all matches
 // under a single run/upgrade ID rather than issuing per-steward REST calls.
 func emitKeyedDispatchOutput(matches []StewardInfo, payload map[string]interface{}) error {
+	return emitKeyedDispatchOutputExcept(matches, payload, nil)
+}
+
+// emitKeyedDispatchOutputExcept is emitKeyedDispatchOutput, except a steward whose ID
+// has an entry in notDispatched is a failure with that error and no payload.
+func emitKeyedDispatchOutputExcept(matches []StewardInfo, payload map[string]interface{}, notDispatched map[string]error) error {
 	payloadJSON, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("failed to marshal payload: %w", err)
 	}
 	perStewardResult := make(map[string]fanOutResult, len(matches))
 	for _, m := range matches {
+		if reason, left := notDispatched[m.ID]; left {
+			perStewardResult[stewardKey(m)] = fanOutResult{Err: reason}
+			continue
+		}
 		perStewardResult[stewardKey(m)] = fanOutResult{
 			Success: true,
 			Payload: payloadJSON,

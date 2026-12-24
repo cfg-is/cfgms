@@ -745,3 +745,57 @@ func TestWorkflowTrigger_PinnedPublicationIsShown(t *testing.T) {
 	assert.Contains(t, err.Error(), "Publish middle first, then publish this version again.")
 	assert.Contains(t, err.Error(), "calls_other_workflows")
 }
+
+// show marks an enabled trigger whose pinned version does not verify as the list does, and
+// prints why.
+func TestWorkflowTriggerShow_PinnedPublication(t *testing.T) {
+	ciReportOnFailure(t)
+	shown := scheduleTrigger("trg-old", "old", nil)
+	shown["pinned_publication"] = publicationStateBody()
+	ts := newTriggerServer(t, respondTriggerJSON(t, http.StatusOK, shown))
+	out, err := runTriggerCmd(t, "workflow", "trigger", "show", "trg-old", "--url", ts.URL)
+	require.NoError(t, err)
+	assert.Regexp(t, `(?m)^attention:\s+publish again after: middle \(calls_not_bound\)$`, out)
+	assert.Regexp(t, `(?m)^pinned_publication:\s+This version's publication does not bind the workflows it calls\. Publish middle first`, out)
+
+	shown["pinned_publication"] = map[string]any{"verifies": true}
+	ts = newTriggerServer(t, respondTriggerJSON(t, http.StatusOK, shown))
+	out, err = runTriggerCmd(t, "workflow", "trigger", "show", "trg-old", "--url", ts.URL)
+	require.NoError(t, err)
+	assert.Regexp(t, `(?m)^attention:\s+-$`, out)
+	assert.NotContains(t, out, "pinned_publication:")
+}
+
+// show says why each run of a failed last fire did not start, with the controller's
+// sentence and the refused execution; executions lists such a run as failed with its
+// reason code and execution id.
+func TestWorkflowTrigger_FailedStartSaysWhy(t *testing.T) {
+	ciReportOnFailure(t)
+	detail := `step "tell" (type "notify") needs permission "workflow:notify"`
+	shown := scheduleTrigger("trg-1", "nightly", nil)
+	shown["last_fire"] = map[string]any{"at": "2030-01-02T03:04:05Z", "outcome": "failed", "reason": "step_not_permitted",
+		"runs": []any{
+			map[string]any{"tenant": "client-1", "execution_id": "exec_1", "error_reason": "step_not_permitted", "error_detail": detail + "\x1b[31m"},
+			map[string]any{"tenant": "client-2", "error_reason": "start_failed"},
+		}}
+	ts := newTriggerServer(t, respondTriggerJSON(t, http.StatusOK, shown))
+	out, err := runTriggerCmd(t, "workflow", "trigger", "show", "trg-1", "--url", ts.URL)
+	require.NoError(t, err)
+	sentence := triggerCodeSentences["step_not_permitted"]
+	require.NotEmpty(t, sentence)
+	assert.Regexp(t, `(?m)^last_fire:\s+2030-01-02T03:04:05Z failed: `+regexp.QuoteMeta(sentence)+`$`, out)
+	assert.Contains(t, out, "client-1 failed: "+sentence+": "+detail)
+	assert.Contains(t, out, "(execution exec_1)")
+	assert.Regexp(t, `(?m)^  run:\s+client-2 failed: the workflow failed to start$`, out)
+	assert.NotContains(t, out, "\x1b")
+
+	for _, code := range []string{"step_permissions_unavailable", "inputs_invalid", "version_not_verified"} {
+		assert.NotEmpty(t, triggerCodeSentences[code], code)
+	}
+
+	ts = newTriggerServer(t, respondTriggerJSON(t, http.StatusOK, map[string]any{"executions": []any{map[string]any{
+		"id": "exec_1", "status": "failed", "error": "step_not_permitted", "workflow_execution_id": "exec_1", "start_time": "2030-01-02T03:04:05Z"}}}))
+	out, err = runTriggerCmd(t, "workflow", "trigger", "executions", "trg-1", "--url", ts.URL)
+	require.NoError(t, err)
+	assert.Regexp(t, `failed\s.*exec_1\s+step_not_permitted`, out)
+}

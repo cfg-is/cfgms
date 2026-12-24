@@ -307,7 +307,7 @@ func runStartedUnfollowable(err error) (execID string, ok bool) {
 // 403: with --yes the run goes ahead without the local preview and the matches are nil; without
 // --yes nothing runs, because there is no count to confirm.
 func resolveRunScriptTargets(client *APIClient) ([]StewardInfo, error) {
-	matches, err := resolveOrFailFast(context.Background(), client, runScriptResolveSelector(stewardRunTarget, stewardRunTenant))
+	matches, err := resolveActionTargets(context.Background(), client, runScriptResolveSelector(stewardRunTarget, stewardRunTenant))
 	var refused *apiStatusError
 	if errors.As(err, &refused) && refused.Status == http.StatusForbidden {
 		if !stewardYes {

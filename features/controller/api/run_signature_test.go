@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	configsignature "github.com/cfgis/cfgms/features/config/signature"
+	"github.com/cfgis/cfgms/features/controller/fleet"
 	"github.com/cfgis/cfgms/features/modules/stdlib/script"
 	"github.com/cfgis/cfgms/features/workflow"
 	"github.com/cfgis/cfgms/pkg/cert"
@@ -1113,4 +1114,36 @@ func TestRunSignature_LibraryRunNeedsTheExecuteAssurance(t *testing.T) {
 	rec := doSignBegin(t, f.srv, &weak, "sess-run-sig-weak", bytes.NewReader(b))
 	require.Equal(t, http.StatusUnauthorized, rec.Code, rec.Body.String())
 	assert.Contains(t, rec.Body.String(), "step_up_required")
+}
+
+// A library-run envelope never names a deregistered or revoked steward of the run
+// tenant (fleet.OnlyReachable), as every other selector resolution for an action:
+// the selector all leaves them out, and naming one with id: matches nothing.
+func TestRunSignature_EnvelopeLeavesOutRetiredStewards(t *testing.T) {
+	lr := &OperatorPayloadSignLibraryRun{ScriptID: rsigScriptID, Version: "1.0.0", Parameters: map[string]string{"zone": "eu"}}
+	const deregistered, revoked = "rw-dev-child-deregistered", "rw-dev-child-revoked"
+	retiredFleet := func(t *testing.T) *runSigFixture {
+		f := newRunSigFixture(t)
+		f.srv.fleetQuery = fleet.NewMemoryQuery(&fleetTestStewardProvider{stewards: []fleet.StewardData{
+			{ID: rwChildDev, TenantID: rwChildTenant, Status: "online", LastHeartbeat: time.Now()},
+			{ID: deregistered, TenantID: rwChildTenant, Status: string(business.StewardStatusDeregistered), LastHeartbeat: time.Now()},
+			{ID: revoked, TenantID: rwChildTenant, Status: string(business.StewardStatusRevoked), LastHeartbeat: time.Now()},
+		}})
+		return f
+	}
+	t.Run("all leaves them out", func(t *testing.T) {
+		f := retiredFleet(t)
+		env := envelopeOf(t, f.envelopeAsIn(t, f.signerPrincipal(), "?tenant="+rwChildTenant,
+			OperatorPayloadSignBeginRequest{Selector: "all", LibraryRun: lr}))
+		assert.Equal(t, []string{rwChildDev}, env.Targets)
+	})
+	for _, id := range []string{deregistered, revoked} {
+		t.Run("naming "+id+" matches nothing", func(t *testing.T) {
+			f := retiredFleet(t)
+			rec := f.envelopeAsIn(t, f.signerPrincipal(), "?tenant="+rwChildTenant,
+				OperatorPayloadSignBeginRequest{Selector: "id:" + id, LibraryRun: lr})
+			require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+			assert.Equal(t, "NO_TARGETS_MATCHED", errCode(t, rec.Body.Bytes()))
+		})
+	}
 }

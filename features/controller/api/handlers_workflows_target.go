@@ -696,17 +696,25 @@ func namesCalledWorkflowsTo(ctx context.Context, principal *Principal, owner, ru
 	return principal.RunOrigin != nil && mayList != nil && mayList(ctx, *principal.RunOrigin, owner)
 }
 
-// runNowPublication is the publication state a refused trigger run now answers the
-// caller of r (trigger.RefusalPublicationFunc): as the fire recorded it, naming the
-// called workflows, except to a run now a script asks through the relay whose run's
-// authority may not list workflows in tenantID, the trigger's tenant, which holds the
-// pinned version (namesCalledWorkflowsTo); that caller gets it without names.
-func (s *Server) runNowPublication(r *http.Request, tenantID string, state *workflow.PublicationState) *workflow.PublicationState {
+// triggerNamesWorkflows is the trigger.NamesWorkflowsFunc: whether an answer to r about
+// a trigger may name the workflows called by the versions of the trigger's tenant. It
+// may, except for a script on the relay whose run's authority may not list workflows in
+// that tenant (namesCalledWorkflowsTo), and for a request with no principal. The
+// authority is read fresh, once per tenant per answer.
+func (s *Server) triggerNamesWorkflows(r *http.Request) func(tenantID string) bool {
 	principal, _ := actingPrincipal(r)
-	if principal == nil {
-		return state.WithoutNames()
+	named := map[string]bool{}
+	return func(tenantID string) bool {
+		if principal == nil {
+			return false
+		}
+		may, known := named[tenantID]
+		if !known {
+			may = namesCalledWorkflowsTo(r.Context(), principal, tenantID, tenantID, s.originMayListWorkflowsIn)
+			named[tenantID] = may
+		}
+		return may
 	}
-	return publicationAnswer(state, false, namesCalledWorkflowsTo(r.Context(), principal, tenantID, tenantID, s.originMayListWorkflowsIn))
 }
 
 // publicationAnswer is the publication state a refused start may answer its caller:

@@ -664,8 +664,9 @@ func readAllAndClose(r *http.Request) ([]byte, error) {
 // signEnvelopeTargets resolves req.Selector into the stewards an envelope names. A
 // library run (req.runTenant set) resolves it in its run tenant only
 // (runTenantTargets), as the run step selects its devices; any other payload
-// resolves it in the caller's tenant subtree (resolveSelectorFilter). It writes the
-// refusal and returns false.
+// resolves it in the caller's tenant subtree (resolveSelectorFilter). A deregistered or
+// revoked steward is never one of them (fleet.OnlyReachable): naming only such stewards
+// matches nothing. It writes the refusal and returns false.
 func (s *Server) signEnvelopeTargets(w http.ResponseWriter, r *http.Request, req OperatorPayloadSignBeginRequest, route string) ([]fleet.StewardResult, bool) {
 	if req.runTenant != "" {
 		return s.runTenantTargets(w, r, req.Selector, req.runTenant)
@@ -682,7 +683,7 @@ func (s *Server) signEnvelopeTargets(w http.ResponseWriter, r *http.Request, req
 		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to resolve targets", "INTERNAL_ERROR")
 		return nil, false
 	}
-	return results, true
+	return fleet.OnlyReachable(results), true
 }
 
 // runTenantTargets resolves selectorExpr into the stewards of runTenant only, as a
@@ -731,5 +732,5 @@ func (s *Server) runTenantTargets(w http.ResponseWriter, r *http.Request, select
 			return nil, false
 		}
 	}
-	return inTenant, true
+	return fleet.OnlyReachable(inTenant), true
 }

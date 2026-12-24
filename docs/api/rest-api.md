@@ -178,7 +178,7 @@ Submits the proof and a CSR over a fresh keypair generated on the steward.
 **Request Body:** `{"nonce": "...", "issued_at": <server_ts>, "signature": "<base64url>", "csr_pem": "-----BEGIN CERTIFICATE REQUEST-----..."}`
 
 **Response:**
-- `200` — issued now (tenant policy `auto_accept`): `client_cert`, `ca_cert`, `issuer_chain`, `signing_cert`/`server_cert`, `steward_id`, `tenant_id`, `transport_address`. No private key is ever returned.
+- `200` — issued now (tenant policy `auto_accept`): `client_cert`, `ca_cert`, `issuer_chain`, `signing_cert` (the current signing certificate followed by its own issuer chain), `server_cert` (the same certificate alone), `steward_id`, `tenant_id`, `transport_address`. No private key is ever returned.
 - `202` — queued for approval: `{"status": "queued", "pending_id": "..."}`. A new request from the same device supersedes its open one.
 - `401` bad or expired proof, `403` revoked or refused by policy, `404` unknown device.
 
@@ -215,9 +215,9 @@ Use the `?q=` selector parameter to narrow further (e.g. `?q=root/msp-a/all` or 
 
 **Steward reads by ID need a crossing.** For a root session subject to the boundary, every `GET` under `/api/v1/stewards/{id}` — the steward, `/dna`, `/logs`, `/modules`, `/config`, `/config/effective`, `/connection`, `/tags`, `/compliance`, `/compliance/report`, `/reboot-window` and `/pending-deliveries` — on a steward owned by a tenant below root returns the `401` tenant-crossing challenge (see [Tenant Scope](#tenant-scope)) instead of data, whether the steward is attached to this node or served from the durable record. With an active crossing on the owning MSP or on that client, the request succeeds as for any other caller. A steward unknown to the controller is `404` for every caller, and a tenant-scoped caller still receives `404` for a steward outside its subtree. `/pending-deliveries` lists only the records whose owning tenant the caller can read, so a tenant-scoped caller is not shown a pending push made by a tenant above its own. The same rule applies to `GET /api/v1/compliance/summary`, `GET /api/v1/stewards/refresh/pending`, `POST /api/v1/fleet/resolve` and the live telemetry stream `GET /api/v1/telemetry/ws/{id}`: client-tenant rows are omitted from the lists, and the stream is refused with the challenge, until a crossing is active.
 
-<a id="steward-status"></a>**`status` and `lost`.** A steward that is `lost` in its durable record and has had no contact with the answering controller node since is `lost` in every list, detail, count and selector: this list with and without `?q=`, `GET /api/v1/stewards/{id}`, the `unreachable` count of `GET /api/v1/fleet/health` and every other route that shows a steward's fleet status. This includes the node the steward was last connected to. Two times decide it, both controller times: the time the record became `lost`, and the time this node last received a registration, connection or heartbeat from the steward. `last_seen` is not one of them; for a steward this node served it can be the send time on the steward's clock. A steward whose record another node marked `lost` does not show `lost` here while its last contact with this node is later than that and no older than 60 seconds. Just after a steward moved to this node it can show `lost` until this node next writes a heartbeat to the record: at most 30 seconds plus one heartbeat interval, and dependent on the clock skew between the controller nodes; see [Fleet Status](../architecture/controller-operating-model.md#fleet-status).
+<a id="steward-status"></a>**`status` and `lost`.** A steward that is `lost` in its durable record and has had no contact with the answering controller node since is `lost` in every list, detail, count and selector: this list with and without `?q=`, `GET /api/v1/stewards/{id}`, the `unreachable` count of `GET /api/v1/fleet/health` and every other route that shows a steward's fleet status. This includes the node the steward was last connected to. Two times decide it, both controller times: the time the record became `lost`, and the time this node last received a registration, connection or heartbeat from the steward. `last_seen` is not one of them; for a steward this node served it can be the send time on the steward's clock. A steward whose record another node marked `lost` does not show `lost` here while its last contact with this node is later than that and no older than 60 seconds. A record becomes `lost` when its last heartbeat or connection, received by any controller node, is more than 60 seconds old. The node that last served the steward checks this when it stops hearing from it, and one node of the controller checks all active stewards every 30 seconds, starting 6 minutes after that node started. So a steward that goes silent while its controller node is down becomes `lost` too, and one that moves to another node within 60 seconds stays `active`. See [who writes `lost`](../architecture/controller-operating-model.md#who-writes-lost).
 
-**`last_seen`** is the steward's last heartbeat, in the list, in the detail and in every other route that returns it from the fleet. A controller node that has not heard from the steward for 60 seconds shows the last heartbeat in the durable record when that is later than its own; the record can be 30 seconds plus one heartbeat interval old while the steward keeps heartbeating. A change of status, such as becoming `lost`, does not move it. A steward that has never sent a heartbeat shows the time it registered, connected or stored its DNA.
+**`last_seen`** is the steward's last heartbeat or authenticated connection, in the list, in the detail and in every other route that returns it from the fleet. A controller node that has not heard from the steward for 60 seconds shows the last heartbeat in the durable record when that is later than its own; the record can be 30 seconds plus one heartbeat interval old while the steward keeps heartbeating. A change of status, such as becoming `lost`, does not move it. A steward that has never sent a heartbeat shows the time it registered, connected or stored its DNA.
 
 By default, **operator-hidden** and **quarantined** stewards are excluded from the response. Use the visibility query parameters to re-include them.
 
@@ -398,8 +398,8 @@ Return tenant-scoped counts of stewards by health classification.
 | Bucket | Condition |
 |--------|-----------|
 | `healthy` | `status == "active"` and last heartbeat, on any controller node, within 5 minutes |
-| `degraded` | `status == "active"` and last heartbeat, on any controller node, older than 5 minutes |
-| `unreachable` | `status == "lost"`: lost in the durable record with no contact on this node since (see [`status` and `lost`](#steward-status)) |
+| `degraded` | `status == "active"` and last heartbeat, on any controller node, older than 5 minutes: a silent steward whose record is not `lost` yet, for example just after a controller restart, because a controller node checks all stewards only when it has run for 6 minutes |
+| `unreachable` | `status == "lost"`: lost in the durable record, which was silent for more than 60 seconds, with no contact on this node since (see [`status` and `lost`](#steward-status)) |
 | `hidden` | `hidden == true` (excluded from healthy/degraded/unreachable buckets) |
 
 Lifecycle terminal states (registered, deregistered, archived, dormant, revoked) are not counted in any bucket. Scoping includes the caller's full tenant subtree (caller plus all descendants).
@@ -557,7 +557,7 @@ Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior 
 
 Trigger an immediate fan-out of a configuration version to the stewards matched by `selector` within the configuration's tenant. Returns `202 Accepted` once the controller has tried to notify the matched stewards; it means that the push was accepted, not that every steward received it. Any controller node accepts the request.
 
-A `selector` field is **required** — there is no implicit "all" default. Use the literal string `"all"` to target every steward in `tenant_id`'s fleet. The fan-out is always scoped to `tenant_id` and the tenants below it: an admin pushing a tenant-A-labelled config with `"all"` reaches only stewards in tenant A's subtree, never other tenants'.
+A `selector` field is **required** — there is no implicit "all" default. Use the literal string `"all"` to target every steward in `tenant_id`'s fleet; a deregistered or revoked steward is never a target and gets no delivery record (see [Targets of an action](#action-targets)). The fan-out is always scoped to `tenant_id` and the tenants below it: an admin pushing a tenant-A-labelled config with `"all"` reaches only stewards in tenant A's subtree, never other tenants'.
 
 A root caller subject to the tenant-crossing boundary also needs an active crossing for the tenant of each matched steward, whatever `tenant_id` the configuration carries (see [Tenant Scope](#tenant-scope)). When one matched steward needs a crossing the caller does not have, the whole push is refused with the tenant-crossing challenge: nothing is recorded and nothing is sent to any steward.
 
@@ -917,7 +917,15 @@ Permission `steward:move-identity`, **AssuranceStrong**. Request body `{"pending
 
 ### Script Runs
 
-A library script runs only as a step of a workflow run: run it now or on a schedule or event as a trigger of its one-step workflow ([Run now of a library script](#run-now-of-a-library-script)). No other route puts a library script on the execution queue; the controller refuses to queue one from any other path. The run, its jobs and its cancel are read and acted on under `/api/v1/runs/{run_id}`. An inline command (`POST /api/v1/runs/command`) and a steward action are not library scripts and keep their own routes. A selector of `POST /api/v1/runs/command` that matches no steward is refused with `400` `NO_TARGETS_MATCHED`, and no run is created.
+A library script runs only as a step of a workflow run: run it now or on a schedule or event as a trigger of its one-step workflow ([Run now of a library script](#run-now-of-a-library-script)). No other route puts a library script on the execution queue; the controller refuses to queue one from any other path. The run, its jobs and its cancel are read and acted on under `/api/v1/runs/{run_id}`. An inline command (`POST /api/v1/runs/command`) and a steward action are not library scripts and keep their own routes. A selector of `POST /api/v1/runs/command` that matches no steward is refused with `400` `NO_TARGETS_MATCHED`, and no run is created; a deregistered or revoked steward is never a match (see [Targets of an action](#action-targets)).
+
+**`skip_offline` on `POST /api/v1/runs/command`.** Without it (absent or `false`), every matched steward gets a job, an offline one included. With `"skip_offline": true`, nothing is queued for a matched steward that is offline.
+
+- A steward is offline when its fleet status (the `status` of a steward read) is `lost`, `dormant`, `archived`, `registered` (it has not connected since it registered), `deregistered` or `revoked`. The last two are never a target ([Targets of an action](#action-targets)), so they are neither matched nor named in `skipped_offline`. A steward in any other status gets a job. The status holds for the whole cluster: a steward connected to another controller node is not offline.
+- A steward that has just lost its connection may not show `lost` yet. It still gets a job, and the command runs if the steward comes back in time.
+- When at least one steward was left out, the answer names them beside `run_id`: `{"run_id": "...", "skipped_offline": ["<steward id>", ...]}`. Otherwise `skipped_offline` is absent.
+- When every matched steward is offline, the request is refused with `400` `NO_CONNECTED_TARGETS`; no run, job or queue entry is created.
+- `skip_offline` is not part of the signed envelope. `targets` still lists every steward the signature authorizes, the offline ones included, and the caller must be allowed to act on every matched steward, also one that is left out. The `operator_payload.dispatch` audit event names the signed targets and, when stewards were left out, how many in `skipped_offline_count`.
 
 #### GET /api/v1/runs/{run_id} and GET /api/v1/runs/{run_id}/jobs
 
@@ -954,7 +962,7 @@ The name prefix `script-run-` is reserved: `POST` and `PUT /api/v1/workflows` an
 
 A run now, and a trigger fire under its owner's authority, creates one run record and one job per targeted device; a grant-bound fire creates neither (see above). Every queued command is pinned to the script version and to the one-step workflow version; the relay scope is the script version list ∪ the script basic set (no workflow list is involved), decided at each dispatch. A person's run now of a script's `script-run-<id>` workflow is operator-origin (a locked-down steward accepts its command, without a controller-resolved environment and with no API answers); a schedule, event, grant, API key or any other workflow run is not. Parameters with no input value are filled per device: the admin DNA binding, then the parameter's `dna_path`, then its default. A supplied value wins over all three, an empty string included: send no `param_<name>` to let a DNA binding fill it.
 
-**Refusals.** A `param_<name>` input the script version does not declare, and a `targets` or parameter value that is not a literal string (it holds `{{` or `${`), refuse the start with `400` and `fields`; nothing starts. A `targets` selector that names a tenant (`<tenant>/...`), does not parse, matches no device of the run tenant, or names with `id:` a device the run tenant's matches do not hold (a device of another tenant, or an unknown one) fails the execution before anything is created or queued; a device of another tenant is never targeted.
+**Refusals.** A `param_<name>` input the script version does not declare, and a `targets` or parameter value that is not a literal string (it holds `{{` or `${`), refuse the start with `400` and `fields`; nothing starts. A `targets` selector that names a tenant (`<tenant>/...`), does not parse, matches no device of the run tenant, or names with `id:` a device the run tenant's matches do not hold (a device of another tenant, an unknown one, or a [deregistered or revoked one](#action-targets)) fails the execution before anything is created or queued; a device of another tenant is never targeted.
 
 **Mixed versions.** During a rolling upgrade, a controller node that predates this step does not know `target_input`: it runs the step with no devices or device filter and fails it with nothing queued and no run created. Start such runs once every node runs the new version.
 
@@ -1080,7 +1088,7 @@ The response is `202` with the ID the job is polled under:
 }
 ```
 
-The job runs after the response is sent; read its progress with `GET /api/v1/jobs/{id}`. Every matched steward must be in a tenant the caller may write to; a request that matches a steward outside that scope is refused whole.
+The job runs after the response is sent; read its progress with `GET /api/v1/jobs/{id}`. A deregistered or revoked steward is never a target and is not in `target_count` (see [Targets of an action](#action-targets)). Every other matched steward must be in a tenant the caller may write to; a request that matches a steward outside that scope is refused whole.
 
 | Status | Code | Meaning |
 |--------|------|---------|
@@ -1146,6 +1154,10 @@ What an action does:
 
 ### Fleet Query
 
+<a id="action-targets"></a>**Targets of an action.** A fleet selector matches stewards of every status. A route that acts on the matched stewards leaves out the `deregistered` and the `revoked` ones, because neither can ever receive the action: they are not authorized, counted, signed, recorded or sent to. This applies to `POST /api/v1/operator-payload/sign/begin`, `POST /api/v1/runs/command`, `POST /api/v1/jobs`, `POST /api/v1/osquery/query`, `POST /api/v1/config/push`, `POST /api/v1/stewards/upgrade` and to a script step of a workflow. A steward in any other status, `lost` included, stays a target. A selector that matches only deregistered or revoked stewards, also `id:<steward id>`, gets the answer the route gives for a selector that matches no steward. A script step that names a deregistered or revoked device by ID in its run input `targets`, or in the `devices` of a published or restricted step, is refused whole and queues nothing.
+
+`POST /api/v1/fleet/resolve` is a read: it returns the deregistered and revoked stewards too, each with its `status`. A client that uses it to preview an action leaves them out itself.
+
 #### GET /api/v1/osquery/catalog
 
 Lists the catalog queries a fleet query may run, sorted by `id`, each with its parameter
@@ -1165,8 +1177,9 @@ A parameter's `type` is `enum` or `charset`; `allowed_values` is present for `en
 
 #### POST /api/v1/osquery/query
 
-Runs one catalog query on every steward the `selector` matches and waits for all of them
-before responding. The query is dispatched from the controller node that serves the request.
+Runs one catalog query on every steward the `selector` matches, except a deregistered or
+revoked one (see [Targets of an action](#action-targets)), and waits for all of them before
+responding. The query is dispatched from the controller node that serves the request.
 After dispatch the controller records an audit event with the catalog id and the targeted stewards.
 
 **Required permission:** `osquery:execute` (strong assurance with a presence tap: an
@@ -1192,7 +1205,7 @@ subtree is used).
 
 | Field | Meaning |
 |-------|---------|
-| `matched` | Number of stewards the selector matched; equals the number of entries in `results` |
+| `matched` | Number of stewards the selector matched, without the deregistered and revoked ones; equals the number of entries in `results` |
 | `answered` | Number of results with outcome `answered` |
 | `not_connected` | Number of results with outcome `not_connected` |
 | `failed` | Number of results with outcome `failed` |
@@ -3234,7 +3247,7 @@ bound versions at every depth included, and when it does not, why and what to pu
 {"verifies": false, "reason": "called_not_verified",
  "called": {"name": "collect-logs", "version": "1.4.0"},
  "publish_first": [{"name": "collect-logs", "version": "1.4.0"}],
- "message": "A workflow called by this version, directly or through other workflows, at the version bound (collect-logs version 1.4.0), is no longer stored, is not the content bound, or its own publication does not verify now. Publish collect-logs (bound at 1.4.0) first, in that order; then publish this version again."}
+ "message": "A workflow called by this version, directly or through other workflows, at the version bound (collect-logs version 1.4.0), is no longer stored, is not the content bound, or its own publication does not verify now. Publish collect-logs (bound at 1.4.0) first; then publish this version again."}
 ```
 
 - `verifies` — `true` (with no other field) when the publication and every bound version
@@ -3255,8 +3268,8 @@ bound versions at every depth included, and when it does not, why and what to pu
 
 `called` and `publish_first` are present, and `message` names a workflow, only for a
 caller that acts in the tenant that holds the version. On the automation grant route and
-for a start or a trigger run now a script asks through the relay, they are present only
-when, in addition, the
+for a start, a trigger run now or a trigger list or read a script asks through the relay,
+they are present only when, in addition, the
 run's authority may list workflows in that tenant now (`workflow:list`, the permission of
 `GET /api/v1/workflows`): the account that created the grant, the owner of the trigger
 whose run the script belongs to, or the person or API key whose run it belongs to; the
@@ -3981,16 +3994,28 @@ check every run passes.
 - `last_fire` — the outcome of the last fire: `at`, `outcome` (`started`, `refused`, or
   `failed` when the check allowed the fire but the engine started no run), `reason`,
   `targets`, `dropped` (`[{"tenant": ..., "reason": ...}]`), `execution_ids` (the runs
-  that started), `runs` (every target in order: `{"tenant", "execution_id", "error_reason"}`,
-  `error_reason` `start_failed` for a start that failed), `fanout_id` (for a fan-out) and
+  that started), `runs` (every target in order:
+  `{"tenant", "execution_id", "error_reason", "error_detail"}`), `fanout_id` (for a fan-out) and
   `since` (when the current run of fires with this same outcome and reason began), and
   for a fire refused `version_not_verified` or `calls_other_workflows`, when one is
   available, `publication`: a [publication state](#publication-state) of the pinned
   version that names the called workflows to publish first. A script's one-step workflow
   has none, and neither does a fire whose kept state still reads as verifying. It is
-  recorded with names whoever ran the trigger, and is read through the trigger routes by
-  callers in the trigger's tenant, which holds the pinned version.
-- `pinned_publication` — on `GET /api/v1/triggers` only, for each `active` trigger with a
+  recorded with names whoever ran the trigger; every trigger answer carries it, and
+  `pinned_publication`, under the [rule for called workflow names](#publication-state).
+  For a start that failed, `error_reason` is `step_not_permitted` (the version's permission
+  list does not allow a step), `step_permissions_unavailable` (that list could not be read),
+  `inputs_invalid` (the run's inputs are not the ones the version declares),
+  `version_not_verified` (a version that calls workflows or has a script step did not
+  verify when the engine started it), `grant_run_refused` or `start_failed` (anything else), and `execution_id`,
+  when present, is the execution the engine recorded for the refused start. `error_detail`
+  is present only for a refused step or refused inputs: one sentence, at most 512 bytes,
+  that names the pinned version's own steps, permissions or inputs, never an input value.
+  A step is often named after the workflow it calls, so an answer that may not name called
+  workflows ([publication state](#publication-state)) carries no `error_detail`.
+  The `reason` of a `failed` fire is the runs'
+  `error_reason` when all are the same, else `start_failed`.
+- `pinned_publication` — on `GET /api/v1/triggers` and `GET /api/v1/triggers/{id}`, for each `active` trigger with a
   pinned version: the [publication state](#publication-state) of that version as a fire
   would find it, checked in the trigger's tenant (a state may be kept up to 30 seconds)
   (absent for a script's one-step workflow and for a pinned version that cannot be read). `pinned_content_changed` marks a pinned
@@ -4091,13 +4116,13 @@ tenant). A start that fails in one target does not stop the others; the fire's o
 than one target, is a fan-out: every run record carries one `fanout_id`, and a fan-out
 record is stored under the trigger's tenant (written before the first start, after each
 target and when complete; `started_by` is the trigger, each target `started` with its
-execution or `refused` with `start_failed`), read through
+execution or `refused` with the run's `error_reason`), read through
 [`GET /api/v1/workflows/fanouts/{fanout_id}`](#get-apiv1workflowsfanoutsfanout_id) and
 the fan-out list. Dropped tenants are not targets of that record; they are in
 `last_fire.dropped`. A fan-out fire whose record cannot be created or first stored is
 refused with `record_unavailable` (not a stop) and starts nothing; later updates of the
 record are best effort. A start that fails or panics in one target is that target's
-`start_failed`; the other targets, the fan-out record, the fire record and the audit
+failure, with its `error_reason`; the other targets, the fan-out record, the fire record and the audit
 still complete. Each run gets its own deep copy of the trigger's variables and the event
 data. When the pinned version's script steps read run inputs (a script's one-step
 workflow), only the trigger's stored `variables` set them: an event datum (a payload
@@ -4140,9 +4165,9 @@ after three such conflicts the fire record is dropped (the run, if it started, i
 affected). A trigger store without the conditional update gets no fire record at all;
 the record is kept on the firing node only. What stays possible: the
 check decides on the trigger as read when the fire starts, so a disable, delete or claim
-stored after that read does not stop that one run; and a plain fire record does not
-change `updated_at`, so another controller node shows the new `last_fire` only after it
-next reloads that trigger.
+stored after that read does not stop that one run. A plain fire record does not change
+`updated_at`; every controller node still answers the stored `last_fire` on its next
+list or read of the trigger.
 
 **Set-up refusals:** create, update and claim answer a refusal with
 `{"error": "<message>", "code": "<reason>", "timestamp": "..."}`. Codes include
@@ -4540,8 +4565,9 @@ outside the caller's tenant answers `404`.
 Each entry is one run of a fire:
 
 - `status` `success` for a run that started (`workflow_execution_id` is its id and `tenant_id`
-  the tenant it runs in), `failed` for a target whose start failed (`error` is the reason code,
-  for example `start_failed`) and `skipped` for a refused fire (`error` is the refusal reason
+  the tenant it runs in), `failed` for a target whose start failed (`error` is the run's
+  `error_reason`, for example `step_not_permitted`; `workflow_execution_id` names the refused
+  execution when the engine recorded one) and `skipped` for a refused fire (`error` is the refusal reason
   code; no run started, no `tenant_id`).
 - `id` is the workflow execution id of a started run, otherwise derived from the fire time; it
   is the same on every read.
