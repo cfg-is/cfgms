@@ -1863,10 +1863,60 @@ A record-backed command is sent to the steward under its delivery record ID
 (`Publisher.PublishCommandWithID` / `TriggerConfigSyncWithID`): the `command_id`
 an operator sees in the API is the `Command.ID` the steward receives. A drained
 re-send of a `pending` record reuses that same ID, so a steward that already
-accepted it inside its replay window (`ErrCommandReplay`, 5 minutes) drops the
+accepted it inside its replay window (`ErrCommandDuplicate`, 5 minutes) drops the
 re-send instead of running the command a second time. A re-send after the window,
-or after a steward restart, still runs; `sync_config` is idempotent. Send paths
-with no delivery record keep generated IDs.
+or after a steward restart, still runs. Send paths with no delivery record keep
+generated IDs. `sync_config` is the exception, described next.
+
+**A configuration sync is settled by the steward, not by the send.** A send into a
+connection that went silent without a close succeeds locally until the QUIC idle
+timeout ends the connection, so for a `sync_config` row a successful send proves
+nothing. The row stays `pending` with detail `sent_awaiting_steward`
+(`service.MarkSent`), and the steward's events for the command decide
+(`service.ConfirmConfigSync`, called for every completion and failure event; only the
+steward that owns the row can settle it):
+
+| Steward event | Row |
+|---|---|
+| `command_completed`: it fetched its configuration and ran it, or was told that it has none | `acknowledged`, which is final |
+| `command_failed`: it could not fetch, verify or read it | stays `pending`, detail `steward_reported_failure` |
+| none, or only `command_received` | stays `pending` |
+
+`acknowledged` does not say that every resource converged. A resource that failed is
+reported in the steward's configuration status, and the steward tries it again on each
+convergence tick because it holds the configuration.
+
+A row that is still `pending` when the steward connects again is sent again. The
+repeat carries a new command ID, the row ID plus `~` and eight hex digits
+(`service.RepeatCommandID`, mapped back by `service.DeliveryRowID`): under the same ID
+the steward's replay window would refuse a repeat of a sync whose fetch was lost in the
+same cut. A repeat can therefore run a sync a second time, which is harmless: the
+command carries no configuration, the steward fetches its current one. All other
+command types keep the rule that a successful send makes the row `delivered`.
+
+One sync brings a steward up to date for all its open rows, so a connect sends one: the
+newest row that is not a config push is sent, and the older ones get the detail
+`covered_by_command:<command ID of the repeat>`. When the steward completes exactly that
+command, they are acknowledged with it. The match is on the command ID and not on time,
+because the clocks of controller nodes differ. Each config push row is still sent by
+itself, because the crossing decision and the push's own status belong to that row. A
+steward whose sync always fails therefore gets one repeat, plus one for each open push,
+at each connect. A steward from before the "no configuration" answer reports a failure
+when its last configuration was removed and is one such case.
+
+While nodes of a cluster run different versions, a node from before this rule still
+records its own sends as `delivered` and does not read the steward's report, so a sync it
+sent into a silent connection is lost as before, and a row stays `pending` until the
+steward connects to an upgraded node.
+
+This covers every configuration change that records a delivery: a config upload or
+delete, a launcher rollout, rollback or halt on a steward or a tenant, a config push, a
+tag or role change, and the workflow steps `set_ha_role` and
+`move_resource_to_cluster`. These have no delivery row: a git sync import and a
+reboot-window change, which send no sync at all (the steward reads them at its next
+configuration fetch); the save=deploy fan-out to the other stewards of the tenant,
+which includes the other cluster members after `move_resource_to_cluster` changed the
+cluster's document; and a batch job, which waits for each steward's completion itself.
 
 **Steward rejection report (Issue #4569).** When a steward refuses an inbound
 command on its receive path, it sends the controller a `types.Response` with
@@ -1885,7 +1935,9 @@ writes `DeliveryDetail` from its own constants, never the wire string. Two rules
 
 - `duplicate_id` on a `pending` or `delivered` record means the steward already
   holds the ID, so the record becomes `delivered` (this is how a drained re-send
-  of an already-accepted command resolves).
+  of an already-accepted command resolves). A `sync_config` record is left
+  unchanged: that the steward holds the command does not say that it applied the
+  configuration.
 - Any other code on a `pending` or `delivered` record makes it `rejected`.
   Records in any other state are left unchanged.
 
@@ -1893,20 +1945,21 @@ A `term_fenced` rejection is the one exception, and only when the report also
 carries `retryable: true` (Issue #4866). Both the code and the flag are required,
 because the flag comes from a steward that may be compromised. Such a command was
 most likely stamped during a leadership change, so the recorder asks
-`Publisher.RetryFenced` to re-send it — same ID, type and params from the delivery
-record — after `FenceRetryDelay` (default 2 seconds), with the term read again at
+`Publisher.RetryFenced` to re-send it — the refused command's ID, with type and params
+from the delivery record — after `FenceRetryDelay` (default 2 seconds), with the term read again at
 send time. A fence-rejected command never enters the steward's replay cache, so the
-re-send is not a `duplicate_id`. Each command gets at most `MaxFenceRetries` (3)
-re-sends. A re-send the steward accepts leaves the record `delivered` with detail
-`term_fenced: delivered on retry <n>`; a transport failure on a re-send returns the
+re-send is not a `duplicate_id`. Each delivery record gets at most `MaxFenceRetries` (3)
+re-sends, whatever repeat ID a refusal names. A re-send the steward accepts leaves the record `delivered` with detail
+`term_fenced: delivered on retry <n>` (a `sync_config` record stays `pending` until
+the steward reports the outcome); a transport failure on a re-send returns the
 record to `pending` for the on-connect drain. When all 3 re-sends are rejected, the
 record ends `rejected` with detail `term_fenced`. The attempt count is held per
 node in a TTL cache and is not persisted, so a controller restart or a stream that
 moves nodes can restart the budget. Every other rejection code is not retried.
 
-`rejected` is terminal: `UpdateDeliveryStatus` never moves a record out of it and
-returns `ErrDeliveryStatusTerminal`, which also settles the race where the
-steward's rejection arrives before the publisher's own `delivered` write.
+`rejected` and `acknowledged` are terminal: `UpdateDeliveryStatus` never moves a record
+out of them and returns `ErrDeliveryStatusTerminal`, which also settles the race where
+the steward's answer arrives before the sender's own write.
 Commands with no delivery record (generated IDs) are counted, not recorded.
 
 The job dispatcher sends `execute_script` under a generated ID with no delivery

@@ -495,7 +495,8 @@ func TestTriggerConvergence_NeverAssignedDoesNotPull(t *testing.T) {
 // TestSyncConfigNow_QueuedApplicationAfterStopIsSkipped: a config sync waiting
 // for the application in progress when the client stops (Disconnect closes
 // convergenceStop and stops the monitors) is not applied once it gets its
-// turn: its config is not stored and none of its resources is written.
+// turn: its config is not stored, none of its resources is written, and the sync
+// fails, so the steward does not report the command completed.
 func TestSyncConfigNow_QueuedApplicationAfterStopIsSkipped(t *testing.T) {
 	f := newSerializationFixture(t)
 	f.script(
@@ -512,7 +513,8 @@ func TestSyncConfigNow_QueuedApplicationAfterStopIsSkipped(t *testing.T) {
 	close(f.c.convergenceStop) // what Disconnect closes before it stops the monitors
 	f.mod.open()
 	require.NoError(t, awaitResult(t, first, "the first apply"))
-	require.NoError(t, awaitResult(t, second, "the queued sync"))
+	require.ErrorContains(t, awaitResult(t, second, "the queued sync"), "the client is stopping",
+		"a config that was not applied is not reported as applied")
 
 	_, version := f.storedConfig()
 	assert.Equal(t, "v-first", version, "the queued config is not stored")
@@ -520,4 +522,33 @@ func TestSyncConfigNow_QueuedApplicationAfterStopIsSkipped(t *testing.T) {
 	assert.Equal(t, 2, sets, "only the first apply wrote the resources")
 	_, skipped := f.log.FindDebug(logConfigApplyStopping)
 	assert.True(t, skipped, "the skipped application is logged at debug level")
+}
+
+// TestSyncConfigNow_RemovalAfterStopFails: the controller's "no configuration" that
+// arrives when the client stops removes nothing, and the sync fails.
+func TestSyncConfigNow_RemovalAfterStopFails(t *testing.T) {
+	f := newSerializationFixture(t)
+	f.mod.open()
+	f.script(f.configPull(t, "v-first", &controllerpb.StewardSettings{Id: f.c.stewardID}, gatedResources(t)), noConfigurationPull())
+	require.NoError(t, f.c.syncConfigNow(context.Background(), "sync-first", nil))
+
+	close(f.c.convergenceStop)
+	require.ErrorContains(t, f.c.syncConfigNow(context.Background(), "sync-removal", nil), "the client is stopping")
+	_, version := f.storedConfig()
+	assert.Equal(t, "v-first", version, "the config stays in force")
+}
+
+// TestStartOnConnectSync_StoppingIsNotAFailure: the on-connect pull of a client that stops
+// is not logged as a failed pull.
+func TestStartOnConnectSync_StoppingIsNotAFailure(t *testing.T) {
+	f := newSerializationFixture(t)
+	f.script(f.configPull(t, "v-late", &controllerpb.StewardSettings{Id: f.c.stewardID}, nil))
+	close(f.c.convergenceStop)
+	f.c.startOnConnectSync()
+	require.Eventually(t, func() bool {
+		_, ok := f.log.FindDebug("On-connect config sync skipped")
+		return ok
+	}, 10*time.Second, 10*time.Millisecond)
+	_, info := f.log.FindInfo("On-connect config sync skipped")
+	assert.False(t, info)
 }

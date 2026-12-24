@@ -360,8 +360,8 @@ func (s *DatabaseCommandStore) UpdateDeliveryStatus(
 
 	res, err := tx.ExecContext(ctx, `
 		UPDATE command_records SET delivery_status = $2, delivery_detail = $3
-		WHERE id = $1 AND delivery_status <> $4`,
-		id, string(status), detail, string(business.DeliveryStatusRejected))
+		WHERE id = $1 AND delivery_status NOT IN ($4, $5)`,
+		id, string(status), detail, string(business.DeliveryStatusRejected), string(business.DeliveryStatusAcknowledged))
 	if err != nil {
 		return fmt.Errorf("database: failed to update delivery status for %s: %w", id, err)
 	}
