@@ -311,7 +311,9 @@ type stewardLogReader struct {
 // read fills response with the matching events and their completeness.
 func (rd stewardLogReader) read(response *stewardLogsResponse, now time.Time) error {
 	completeness := &response.Completeness
-	if err := rd.readStatus(completeness); err != nil {
+	// How far a log reaches is read before its entries: an entry that arrives in
+	// between is shown, never promised.
+	if err := rd.readThrough(completeness); err != nil {
 		return err
 	}
 	newest, err := rd.newestHeld()
@@ -334,7 +336,7 @@ func (rd stewardLogReader) read(response *stewardLogsResponse, now time.Time) er
 	}
 	slices.Reverse(entries)
 	response.Events = rollupStewardLogsByCorrelationID(entries, rd.params.seesOutcomes())
-	return nil
+	return rd.readRemoved(completeness)
 }
 
 // entryQuery selects the newest limit requested entries of the window.
@@ -367,19 +369,30 @@ func (rd stewardLogReader) newestHeld() (time.Time, error) {
 	return entries[0].Time, nil
 }
 
-// readStatus sets how far each requested log reaches, and up to when the limits
-// of the store removed entries of a requested source.
-func (rd stewardLogReader) readStatus(completeness *stewardLogCompleteness) error {
+// readThrough sets how far each requested log reaches.
+func (rd stewardLogReader) readThrough(completeness *stewardLogCompleteness) error {
+	status, err := rd.store.Status(rd.ctx, rd.stewardID)
+	if err != nil {
+		return err
+	}
+	for _, source := range rd.params.logSources() {
+		if through := status[source].Through; !through.IsZero() {
+			completeness.Sources[string(source)].Through = &through
+		}
+	}
+	return nil
+}
+
+// readRemoved sets up to when the limits of the store removed entries of a
+// requested source. It is read after the entries, so that it covers what was
+// removed while they were read.
+func (rd stewardLogReader) readRemoved(completeness *stewardLogCompleteness) error {
 	status, err := rd.store.Status(rd.ctx, rd.stewardID)
 	if err != nil {
 		return err
 	}
 	for _, source := range rd.params.sources {
-		held := status[source]
-		if state := completeness.Sources[string(source)]; state != nil && !held.Through.IsZero() {
-			state.Through = &held.Through
-		}
-		if removed := held.RemovedThrough; !removed.IsZero() &&
+		if removed := status[source].RemovedThrough; !removed.IsZero() &&
 			(completeness.RemovedThrough == nil || removed.After(*completeness.RemovedThrough)) {
 			completeness.RemovedThrough = &removed
 		}

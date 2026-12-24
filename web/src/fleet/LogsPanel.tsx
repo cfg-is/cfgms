@@ -345,6 +345,7 @@ function ComponentFilter({ onApply }: { onApply: (value: string) => void }) {
       <input
         type="text"
         maxLength={128}
+        placeholder="log entries only"
         value={text}
         onChange={(e) => setText(e.target.value)}
         onBlur={apply}

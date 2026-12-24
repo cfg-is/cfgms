@@ -39,6 +39,9 @@ const (
 	// not usable.
 	reportedTimeField = "reported_time"
 
+	// fieldsTruncatedField marks an entry whose fields were over the size bound.
+	fieldsTruncatedField = "fields_truncated"
+
 	// maxComponentRunes is more than any component name has.
 	maxComponentRunes = 255
 )
@@ -94,9 +97,9 @@ func truncateRunes(s string, n int) string {
 
 // frameFieldKeys returns the keys of wire in the order they are kept: the
 // protocol fields and the component first, then the others by name, until the
-// size bound is reached.
-func frameFieldKeys(wire map[string]string) []string {
-	keys := make([]string, 0, len(wire))
+// size bound is reached. whole is false when the bound left fields out.
+func frameFieldKeys(wire map[string]string) (keys []string, whole bool) {
+	keys = make([]string, 0, len(wire))
 	size := 0
 	first := append(slices.Clone(stewardLogFrameFields), logging.StewardLogFieldComponent)
 	for _, key := range first {
@@ -116,18 +119,19 @@ func frameFieldKeys(wire map[string]string) []string {
 	for _, key := range others {
 		size += len(key) + min(len(wire[key]), maxFieldValueBytes)
 		if size > maxFrameFieldBytes {
-			break
+			return keys, false
 		}
 		keys = append(keys, key)
 	}
-	return keys
+	return keys, true
 }
 
 // cleanFrameFields redacts and sanitizes the fields of a frame (ADR-012
 // section 6). The protocol fields are not redacted.
 func cleanFrameFields(wire map[string]string) map[string]string {
-	clean := make(map[string]string, len(wire)+1)
-	for _, key := range frameFieldKeys(wire) {
+	keys, whole := frameFieldKeys(wire)
+	clean := make(map[string]string, len(keys)+2)
+	for _, key := range keys {
 		switch {
 		case slices.Contains(stewardLogFrameFields, key):
 			clean[key] = cleanText(wire[key])
@@ -136,6 +140,9 @@ func cleanFrameFields(wire map[string]string) map[string]string {
 		default:
 			clean[key] = redactText(wire[key], maxFieldValueBytes)
 		}
+	}
+	if !whole {
+		clean[fieldsTruncatedField] = "true"
 	}
 	return clean
 }
@@ -188,7 +195,8 @@ func mapLogFrame(entry *transportpb.LogEntry, now time.Time) logFrame {
 	wire := entry.GetFields()
 	mapped := mapFrame(entry, now, maxLogMessageBytes)
 	mapped.Epoch = cleanText(wire[logging.StewardLogFieldEpoch])
-	mapped.Seq, _ = strconv.ParseUint(wire[logging.StewardLogFieldSeq], 10, 64)
+	seq, seqErr := strconv.ParseUint(wire[logging.StewardLogFieldSeq], 10, 64)
+	mapped.Seq = seq
 
 	switch wire[logging.StewardLogFieldSource] {
 	case logging.StewardLogSourceSteward:
@@ -198,8 +206,9 @@ func mapLogFrame(entry *transportpb.LogEntry, now time.Time) logFrame {
 	default:
 		return unreadableFrame(mapped, timeseries.LogSourceSteward, timeseries.LogSourceLauncher)
 	}
-	if len(mapped.Epoch) > timeseries.MaxLogIDLength {
-		// The store would refuse the whole batch, now and each time it is sent again.
+	if seqErr != nil || len(mapped.Epoch) > timeseries.MaxLogIDLength {
+		// Without its own identity a frame would be taken for a copy of another one,
+		// and a batch with a long epoch would be refused each time it is sent.
 		mapped.Epoch = ""
 		return unreadableFrame(mapped, mapped.Source)
 	}

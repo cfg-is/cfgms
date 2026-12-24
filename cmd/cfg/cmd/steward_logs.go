@@ -69,8 +69,8 @@ Examples:
   # Warnings and errors of Linux hosts
   cfg steward logs os:linux --level WARN,ERROR,FATAL
 
-  # One module over the last hour
-  cfg steward logs web-01 --since 1h --module file
+  # The log text (not the events) of one component over the last hour
+  cfg steward logs web-01 --since 1h --module execution
 
   # The launcher log in a time range
   cfg steward logs web-01 --source launcher --since 2026-01-05T08:00:00Z --until 2026-01-05T12:00:00Z`,
@@ -379,10 +379,18 @@ func formatStewardLogEntry(e *stewardLogEntry) string {
 	for _, k := range keys {
 		parts = append(parts, k+"="+stewardLogFieldText(e.Fields[k]))
 	}
-	for i := range parts {
-		parts[i] = logging.SanitizeLogValue(parts[i])
-	}
-	return escapeInvisible(strings.Join(parts, " "))
+	return escapeInvisible(oneLine(strings.Join(parts, " ")))
+}
+
+// oneLine replaces every control character and does not shorten s: the controller
+// already bounds an entry, and what it holds is shown whole.
+func oneLine(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return '_'
+		}
+		return r
+	}, strings.ToValidUTF8(s, "?"))
 }
 
 // stewardLogFieldText is a string field as it is and any other value as JSON.
@@ -425,7 +433,7 @@ func printStewardLogCompleteness(w io.Writer, name string, answer stewardLogAnsw
 		say("The controller has no record of when this steward was last seen.")
 	}
 	if c.Truncated {
-		say("The list is cut: older entries or gaps are left out. Raise --tail (now %d) or narrow the range.", stewardLogsTail)
+		say("The list is cut: older entries or gaps are left out. Raise --tail (now %d) or narrow the time range.", stewardLogsTail)
 	}
 }
 
