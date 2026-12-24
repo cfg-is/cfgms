@@ -41,10 +41,9 @@ func TransportCertSANs(cfg *config.Config) (dnsNames, ipAddresses []string) {
 	ipAddresses = []string{"127.0.0.1", "0.0.0.0"}
 
 	if cfg != nil && cfg.Certificate != nil {
-		if cfg.Certificate.Server != nil {
-			dnsNames = append(dnsNames, cfg.Certificate.Server.DNSNames...)
-			ipAddresses = append(ipAddresses, cfg.Certificate.Server.IPAddresses...)
-		}
+		server := cfg.Certificate.ServerOrDefault()
+		dnsNames = append(dnsNames, server.DNSNames...)
+		ipAddresses = append(ipAddresses, server.IPAddresses...)
 		if cfg.Certificate.Internal != nil {
 			dnsNames = append(dnsNames, cfg.Certificate.Internal.DNSNames...)
 			ipAddresses = append(ipAddresses, cfg.Certificate.Internal.IPAddresses...)

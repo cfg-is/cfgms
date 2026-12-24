@@ -346,6 +346,14 @@ func TestServernewChar_CertificateManager(t *testing.T) {
 		assert.NotNil(t, srv.signingMigrationSvc)
 	})
 
+	t.Run("enabled with a null server section", func(t *testing.T) {
+		cfg := servernewCharCertConfig(t)
+		cfg.Certificate.Server = nil
+
+		srv := servernewCharNewServer(t, cfg, logging.NewNoopLogger())
+		assert.NotNil(t, srv.certProvisioningService)
+	})
+
 	t.Run("enabled with custom validity days and common names", func(t *testing.T) {
 		cfg := servernewCharCertConfig(t)
 		// The custom names and validity apply when New mints the transport and

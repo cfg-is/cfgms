@@ -5,11 +5,14 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/cfgis/cfgms/pkg/logging"
 )
 
 // Characterization tests for LoadWithPath (Issue #5820). They pin the current
@@ -430,11 +433,107 @@ func TestConfigloadChar_CertificateOverridesOnNullSections(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, cfg.Certificate)
 		assert.True(t, cfg.Certificate.EnableCertManagement)
-		assert.NotNil(t, cfg.Certificate.Server, "startup reads the server section when management is on")
+		assert.Nil(t, cfg.Certificate.Server, "no variable set it, so it stays null")
+		assert.Equal(t, DefaultConfig().Certificate.Server, cfg.Certificate.ServerOrDefault())
+	})
+	t.Run("a server override keeps the other default names", func(t *testing.T) {
+		cfg, err := configloadCharLoad(t, "certificate:\n  server: null\n", map[string]string{"CFGMS_CERT_SERVER_ORGANIZATION": "org-a"})
+		require.NoError(t, err)
+		want := DefaultConfig().Certificate.Server
+		want.Organization = "org-a"
+		assert.Equal(t, want, cfg.Certificate.Server)
 	})
 	t.Run("no variable leaves the section unset", func(t *testing.T) {
 		cfg, err := configloadCharLoad(t, nullCertificate, nil)
 		require.NoError(t, err)
 		assert.Nil(t, cfg.Certificate)
 	})
+}
+
+// TestConfigloadChar_LoggingOverridesOnNullSection: a null logging section means the
+// defaults of the logging package, so an override changes only its own field of them.
+func TestConfigloadChar_LoggingOverridesOnNullSection(t *testing.T) {
+	cases := []struct {
+		variable string
+		apply    func(want *logging.LoggingConfig, value string)
+	}{
+		{"CFGMS_LOGGING_PROVIDER", func(want *logging.LoggingConfig, value string) { want.Provider = value }},
+		{"CFGMS_LOG_LEVEL", func(want *logging.LoggingConfig, value string) { want.Level = value }},
+		{"CFGMS_LOGGING_SERVICE_NAME", func(want *logging.LoggingConfig, value string) { want.ServiceName = value }},
+		{"CFGMS_LOGGING_COMPONENT", func(want *logging.LoggingConfig, value string) { want.Component = value }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.variable, func(t *testing.T) {
+			cfg, err := configloadCharLoad(t, "logging: null\n", map[string]string{tc.variable: "value-a"})
+			require.NoError(t, err)
+
+			var null *LoggingConfig
+			want := null.ToLoggingManagerConfig()
+			tc.apply(want, "value-a")
+			assert.Equal(t, want, cfg.Logging.ToLoggingManagerConfig())
+		})
+	}
+
+	t.Run("no variable leaves the section unset", func(t *testing.T) {
+		cfg, err := configloadCharLoad(t, "logging: null\n", nil)
+		require.NoError(t, err)
+		assert.Nil(t, cfg.Logging)
+	})
+}
+
+// TestConfigloadChar_StorageOverridesOnNullSection: an override on a null storage
+// section adds nothing that the operator did not set, no default data path above all.
+func TestConfigloadChar_StorageOverridesOnNullSection(t *testing.T) {
+	cases := []struct {
+		name string
+		env  map[string]string
+		want *StorageConfig
+	}{
+		{"provider", map[string]string{"CFGMS_STORAGE_PROVIDER": "database", "CFGMS_DB_HOST": "db.example"},
+			&StorageConfig{Provider: "database", Config: map[string]interface{}{"host": "db.example"}}},
+		{"cluster postgres dsn", map[string]string{"CFGMS_STORAGE_CLUSTER_POSTGRES_DSN": "host=db.example"},
+			&StorageConfig{Cluster: &ClusterStorageConfig{PostgresDSN: "host=db.example"}}},
+		{"no variable leaves the section unset", nil, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := configloadCharLoad(t, "storage: null\n", tc.env)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, cfg.Storage)
+		})
+	}
+}
+
+// TestConfigloadChar_EveryOverrideOnNullSections: no override variable may panic on a
+// file that sets every section to null. An error is fine; it reaches the operator.
+func TestConfigloadChar_EveryOverrideOnNullSections(t *testing.T) {
+	const nullSections = "certificate: null\nstorage: null\nlogging: null\ntransport: null\n" +
+		"registration: null\nha: null\naudit: null\n"
+
+	for _, variable := range configloadCharEnvVars {
+		if variable == "CFGMS_CONTROLLER_CONFIG" {
+			continue // names the file to load; it overrides no section
+		}
+		for _, value := range []string{"1", "true", "30s"} {
+			t.Run(variable+"="+value, func(t *testing.T) {
+				env := map[string]string{variable: value}
+				// The provider's own variables are read only when it is selected.
+				switch {
+				case strings.HasPrefix(variable, "CFGMS_STORAGE_GIT_"):
+					env["CFGMS_STORAGE_PROVIDER"] = "git"
+				case strings.HasPrefix(variable, "CFGMS_STORAGE_DATABASE_"), strings.HasPrefix(variable, "CFGMS_DB_"):
+					env["CFGMS_STORAGE_PROVIDER"] = "database"
+				}
+				require.NotPanics(t, func() { _, _ = configloadCharLoad(t, nullSections, env) })
+			})
+		}
+	}
+}
+
+// The refusal must also reach the operator when other sections are null and overridden.
+func TestConfigloadChar_PublicAPISourceRefusedWithOtherNullSections(t *testing.T) {
+	_, err := configloadCharLoad(t, "certificate:\n  public_api:\n    source: external\nlogging: null\nstorage: null\n",
+		map[string]string{"CFGMS_LOG_LEVEL": "DEBUG", "CFGMS_STORAGE_PROVIDER": "flatfile"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "certificate.public_api.source")
 }
