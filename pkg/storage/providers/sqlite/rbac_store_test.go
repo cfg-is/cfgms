@@ -6,6 +6,7 @@ import (
 	"context"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -304,4 +305,29 @@ func TestRBACStore_GetSubjectRoles(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, roles, 1)
 	assert.Equal(t, "r-1", roles[0].Id)
+}
+
+// common.Role times are Unix seconds, whoever set them: the caller or the store.
+func TestRBACStore_RoleTimesAreUnixSeconds(t *testing.T) {
+	store := newRBACStore(t)
+	ctx := context.Background()
+	start := time.Now().Unix()
+	require.NoError(t, store.StoreRole(ctx, &common.Role{Id: "by-caller", Name: "A", TenantId: "t", CreatedAt: 1700000000}))
+	require.NoError(t, store.StoreBulkRoles(ctx, []*common.Role{{Id: "by-store", Name: "B", TenantId: "t"}}))
+
+	listed, err := store.ListRoles(ctx, "t")
+	require.NoError(t, err)
+	require.Len(t, listed, 2)
+	for _, role := range listed {
+		got, err := store.GetRole(ctx, role.Id)
+		require.NoError(t, err)
+		for _, r := range []*common.Role{role, got} {
+			assert.InDelta(t, start, r.UpdatedAt, 60)
+			if r.Id == "by-caller" {
+				assert.EqualValues(t, 1700000000, r.CreatedAt)
+			} else {
+				assert.InDelta(t, start, r.CreatedAt, 60)
+			}
+		}
+	}
 }

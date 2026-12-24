@@ -980,11 +980,9 @@ function mutationHeaders(justification: string, withBody: boolean): Headers {
 // ── Role mutations ────────────────────────────────────────────────────────────
 
 /*
- * No tenant_id is sent by any role mutation: the caller's tenant is authoritative
- * only on the server, which derives it from the session context
- * (handlers_rbac.go — callerTenantForRole) and rejects a mismatched body value
- * with 403 TENANT_MISMATCH. A browser-supplied tenant would be a cross-tenant
- * write vector, so the client never sends one.
+ * No tenant_id is sent by any role mutation. The server creates the role of a
+ * tenant account that names none in the account's own tenant (handlers_rbac.go,
+ * handleCreateRole).
  */
 export async function createRole(
   name: string,
@@ -1009,7 +1007,7 @@ export async function createRole(
 /*
  * The role's tenant attribution survives the edit without the client sending it:
  * handleUpdateRole loads the stored role, refuses the write when it belongs to
- * another tenant (404) or is a system role (403), and carries the stored
+ * a tenant outside the caller's scope (404) or is a system role (403), and carries the stored
  * tenant_id — plus hierarchy links and creation time — into the replacement
  * record itself.
  */
