@@ -435,21 +435,11 @@ contract floor, as for the queue.
 
 A store must not interpret `business.TriggerRecord.ConfigPayload`. One that starts with
 `business.SealedTriggerConfigPrefix` is encrypted; a wrapper in `features/controller/run`
-encrypts and opens it with a key derived from the execution queue's controller secret
-(see
+opens it with a key derived from the execution queue's controller secret (see
 [Trigger Configuration at Rest](controller-operating-model.md#trigger-configuration-at-rest)).
-
-The SQLite and the database trigger store implement
-`business.TriggerConfigUpgradeStore`: `SealedConfigAllowed` tells the wrapper whether it
-may write encrypted configurations, `AllowSealedConfig` tries to make that so from the
-background conversion, `ListUnsealedConfigs` pages through the other configurations by
-trigger ID, and `ReplaceConfig` overwrites one that has not changed since it was read and
-leaves `updated_at` and every other column alone. SQLite has one controller and always
-allows them; SQL triggers on its table record in `script_run_text_erase` that the
-database file has to be compacted when a configuration that is not encrypted is replaced
-or deleted. The database store answers from the contract floor
-(`min_node_version` at 4 or above). A store without the interface is given encrypted
-configurations only.
+This version reads the encrypted form and does not write it: the wrapper passes writes
+through, so every configuration it stores, one written over an encrypted configuration
+included, is in the older format, not in the encrypted form.
 
 ## Cluster Mode Provider Compatibility
 
@@ -501,7 +491,7 @@ matching numbers in the single-row table `cfgms_schema_version`:
 or write a new stored format, so that a build can tell when every node reads it.
 Version 2 reads encrypted execution queue entries and encrypted command texts in the
 script run store, and version 3 writes both. Version 4 reads encrypted trigger
-configurations, and version 5 writes them (Issue #7273).
+configurations (Issue #7273).
 
 Each node also reports its own `SchemaVersion` and `MinToleratedSchemaVersion` in the
 shared node registry (`cfgms_node_registry.schema_required` and
@@ -619,10 +609,9 @@ and the statements. It is valid only when `1 <= UnusedSince < Version <= SchemaV
 `ApplyContractSteps` runs after the gate, in ascending `Version` order, each step in its
 own transaction under a 5 second `lock_timeout`. A step without statements only raises
 the floor: it guards a stored format rather than a table shape. The production list
-`contractSteps` holds two such steps. Version 3 with `UnusedSince` 2 must apply
+`contractSteps` holds one such step, version 3 with `UnusedSince` 2, which must apply
 before any node writes encrypted execution queue entries or, in the shared run store,
-encrypted command texts. Version 5 with `UnusedSince` 4 must apply before any node writes
-encrypted trigger configurations; while it is blocked, the formats of version 3 are not.
+encrypted command texts.
 
 The floor is the marker. A step is applied only when no live node has a schema version
 below `UnusedSince`. A node exactly at `UnusedSince` does not block, so N-1 beside N
@@ -641,8 +630,8 @@ A blocked step changes nothing, logs a warning and lets the node start. Nothing 
 it on a timer. It is retried on a later node start, once the older nodes' registry rows
 have gone stale; the restarting node's own pre-restart row also blocks it for up to the
 staleness window. A contract therefore ships a release after the expansion it follows.
-The execution queue store, the script run store and the trigger store are the exception:
-while one waits for its floor it tries the steps again itself (`allowSealedFormats`). Any other step failure (a statement error, a lock timeout) rolls the step back and
+The execution queue store and the script run store are the exception: while one waits
+for its floor it tries the steps again itself (`allowSealedFormats`). Any other step failure (a statement error, a lock timeout) rolls the step back and
 refuses the pool.
 
 ### Markers

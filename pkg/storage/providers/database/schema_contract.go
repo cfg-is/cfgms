@@ -74,10 +74,6 @@ type ContractStep struct {
 // queue entries and encrypted command texts of script runs.
 const sealedReaderVersion = 2
 
-// sealedTriggerReaderVersion is the first schema version whose nodes read encrypted
-// trigger configurations.
-const sealedTriggerReaderVersion = 4
-
 // contractSteps is the production step list.
 var contractSteps = []ContractStep{
 	{
@@ -87,33 +83,26 @@ var contractSteps = []ContractStep{
 		UnusedSince: sealedReaderVersion,
 		Description: "queue entries and command texts are stored encrypted; every node must read them",
 	},
-	{
-		// A stored-format contract like the one above.
-		Version:     5,
-		UnusedSince: sealedTriggerReaderVersion,
-		Description: "trigger configurations are stored encrypted; every node must read them",
-	},
 }
 
-// sealedFormatsAllowed reports whether the contract floor is at least readerVersion,
-// the first schema version that reads the format: then the contract step found no live
-// node below it (see ApplyContractSteps for how it looks), and the schema-version gate
-// refuses one that starts later.
-func sealedFormatsAllowed(ctx context.Context, db *sql.DB, readerVersion int) (bool, error) {
+// sealedFormatsAllowed reports whether the contract floor is at least
+// sealedReaderVersion: then the contract step found no live node below it (see
+// ApplyContractSteps for how it looks), and the schema-version gate refuses one that
+// starts later.
+func sealedFormatsAllowed(ctx context.Context, db *sql.DB) (bool, error) {
 	var allowed bool
 	if err := db.QueryRowContext(ctx, `SELECT min_node_version >= $1 FROM cfgms_schema_version WHERE id = 1`,
-		readerVersion).Scan(&allowed); err != nil {
+		sealedReaderVersion).Scan(&allowed); err != nil {
 		return false, fmt.Errorf("database: read schema floor: %w", err)
 	}
 	return allowed, nil
 }
 
-// allowSealedFormats tries the contract steps again while the floor is below
-// readerVersion, so a node that started beside older nodes goes on without a restart
-// once they are gone, and returns sealedFormatsAllowed. A later step that is still
-// blocked does not hold back the format of an earlier one.
-func allowSealedFormats(ctx context.Context, db *sql.DB, readerVersion int) (bool, error) {
-	allowed, err := sealedFormatsAllowed(ctx, db, readerVersion)
+// allowSealedFormats tries the contract steps again while the floor is too low, so a
+// node that started beside older nodes goes on without a restart once they are gone,
+// and returns sealedFormatsAllowed.
+func allowSealedFormats(ctx context.Context, db *sql.DB) (bool, error) {
+	allowed, err := sealedFormatsAllowed(ctx, db)
 	if err != nil || allowed {
 		return allowed, err
 	}
@@ -121,7 +110,7 @@ func allowSealedFormats(ctx context.Context, db *sql.DB, readerVersion int) (boo
 	if err != nil && !errors.Is(err, ErrContractStepBlocked) {
 		return false, fmt.Errorf("database: raise schema floor: %w", err)
 	}
-	return sealedFormatsAllowed(ctx, db, readerVersion)
+	return sealedFormatsAllowed(ctx, db)
 }
 
 // validateContractSteps checks every step against r before any database access and

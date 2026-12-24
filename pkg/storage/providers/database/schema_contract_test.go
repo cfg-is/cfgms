@@ -145,24 +145,11 @@ func TestApplyContractSteps_ProductionListRaisesFloorWithoutOlderNodes(t *testin
 
 	db := contractEnv(t, SchemaVersion, true)
 	require.NoError(t, ApplyContractSteps(context.Background(), db, currentSchemaRange(), contractSteps))
-	requireUnchanged(t, db, 4, 5)
+	requireUnchanged(t, db, 2, 3)
 
-	older := newGateProvider(t, schemaRange{SchemaVersion: 3})
+	older := newGateProvider(t, schemaRange{SchemaVersion: 1})
 	_, err = older.sharedPool(getTestConfig())
 	require.ErrorIs(t, err, ErrSchemaVersionOutOfRange)
-	previous := newGateProvider(t, schemaRange{SchemaVersion: 4})
-	_, err = previous.sharedPool(getTestConfig())
-	require.NoError(t, err, "rollback by one version")
-}
-
-// A node at version 3 blocks the later step only.
-func TestApplyContractSteps_ProductionListStopsAtTheBlockedStep(t *testing.T) {
-	db := contractEnv(t, SchemaVersion, true)
-	insertNode(t, db, "node-other", 3, 0)
-	err := ApplyContractSteps(context.Background(), db, currentSchemaRange(), contractSteps)
-	require.ErrorIs(t, err, ErrContractStepBlocked)
-	require.ErrorContains(t, err, "step version 5")
-	requireUnchanged(t, db, 2, 3)
 }
 
 func TestApplyContractSteps_InvalidStepRejected(t *testing.T) {

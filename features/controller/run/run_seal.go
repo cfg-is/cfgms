@@ -10,6 +10,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/cfgis/cfgms/pkg/logging"
 	secretsif "github.com/cfgis/cfgms/pkg/secrets/interfaces"
@@ -42,7 +43,7 @@ func (k *queueKeys) sealRunText(runID, tenantID, text string) (string, error) {
 // secrets holds the controller secret the key is derived from; without it an
 // inline command run is not stored. Closing it closes store.
 func NewSealedRunStoreSQL(store *RunStoreSQL, secrets secretsif.SecretStore, logger logging.Logger) RunStore {
-	return newSealedRunStore(store, secrets, logger, defaultConversionPace)
+	return newSealedRunStore(store, secrets, logger, defaultRunTextPace)
 }
 
 // runTextStore is a RunStore that lets sealedRunStore encrypt the command texts
@@ -63,22 +64,36 @@ type sealedRunStore struct {
 	sealer   queueSealer
 	logger   logging.Logger
 	reported sync.Map // run IDs already logged as unopenable
-	// conversion encrypts the texts already stored, in the background until Close.
-	conversion *conversionLoop
+	pace     runTextPace
+	cancel   context.CancelFunc
+	done     chan struct{}
 }
+
+// runTextPace is how long the background conversion waits after a pass that left
+// nothing to encrypt, and after one that did not finish.
+type runTextPace struct {
+	rest, retry time.Duration
+}
+
+var defaultRunTextPace = runTextPace{rest: time.Hour, retry: 5 * time.Minute}
 
 // newSealedRunStore wraps store and starts encrypting the texts already in it in
 // the background until Close.
-func newSealedRunStore(store runTextStore, secrets secretsif.SecretStore, logger logging.Logger, pace conversionPace) *sealedRunStore {
+func newSealedRunStore(store runTextStore, secrets secretsif.SecretStore, logger logging.Logger, pace runTextPace) *sealedRunStore {
 	logger = loggerOrNoop(logger)
-	s := &sealedRunStore{runTextStore: store, sealer: queueSealer{secrets: secrets, logger: logger}, logger: logger}
-	s.conversion = startConversion(pace, s.convertTexts, s.reportPass)
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &sealedRunStore{
+		runTextStore: store, sealer: queueSealer{secrets: secrets, logger: logger}, logger: logger,
+		pace: pace, cancel: cancel, done: make(chan struct{}),
+	}
+	go s.convertUntil(ctx)
 	return s
 }
 
 // Close stops the conversion and closes the wrapped store.
 func (s *sealedRunStore) Close() error {
-	s.conversion.stop()
+	s.cancel()
+	<-s.done
 	if closer, ok := s.runTextStore.(io.Closer); ok {
 		return closer.Close()
 	}
@@ -175,21 +190,36 @@ func (s *sealedRunStore) unsealText(r *RunRecord) (string, error) {
 	return string(text), err
 }
 
-// reportPass logs the result of a pass of the background conversion.
-func (s *sealedRunStore) reportPass(err error) {
-	switch {
-	case err == nil:
-	case errors.Is(err, errSealedFormNotAllowed):
-		s.logger.Info("Run store: a controller that cannot read encrypted command texts is still running; " +
-			"command texts are stored in the older form until it is gone")
-	case errors.As(err, new(*eraseError)):
-		s.logger.Warn("Run store: the stored command texts are encrypted, but the database file is not compacted yet",
-			"error", logging.SanitizeLogValue(err.Error()))
-	default:
-		s.logger.Warn("Run store: stored command texts are not all encrypted yet",
-			"error", logging.SanitizeLogValue(err.Error()))
+func (s *sealedRunStore) convertUntil(ctx context.Context) {
+	defer close(s.done)
+	for {
+		wait := s.pace.rest
+		err := s.convertTexts(ctx)
+		if err != nil {
+			wait = s.pace.retry
+		}
+		switch {
+		case err == nil || ctx.Err() != nil:
+		case errors.Is(err, errSealedTextNotAllowed):
+			s.logger.Info("Run store: a controller that cannot read encrypted command texts is still running; " +
+				"command texts are stored in the older form until it is gone")
+		case errors.As(err, new(*eraseError)):
+			s.logger.Warn("Run store: the stored command texts are encrypted, but the database file is not compacted yet",
+				"error", logging.SanitizeLogValue(err.Error()))
+		default:
+			s.logger.Warn("Run store: stored command texts are not all encrypted yet",
+				"error", logging.SanitizeLogValue(err.Error()))
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
 	}
 }
+
+// errSealedTextNotAllowed means the store may not hold encrypted texts yet.
+var errSealedTextNotAllowed = errors.New("encrypted command texts are not allowed yet")
 
 // eraseError means that every stored text is encrypted and only the removal of the
 // replaced bytes from the database file is left.
@@ -197,6 +227,8 @@ type eraseError struct{ cause error }
 
 func (e *eraseError) Error() string { return e.cause.Error() }
 func (e *eraseError) Unwrap() error { return e.cause }
+
+const runTextPageSize = 100
 
 // convertTexts encrypts every stored command text that is not encrypted yet. A
 // text that cannot be encrypted now does not hold back the ones behind it; the
@@ -207,16 +239,21 @@ func (s *sealedRunStore) convertTexts(ctx context.Context) error {
 		return err
 	}
 	if !allowed {
-		return errSealedFormNotAllowed
+		return errSealedTextNotAllowed
 	}
-	failure, err := convertPages(
-		func(after string, limit int) ([]business.ScriptRunText, error) {
-			return s.ListUnsealedText(ctx, after, limit)
-		},
-		func(text business.ScriptRunText) string { return text.RunID },
-		func(text business.ScriptRunText) error { return s.convertText(ctx, text) })
-	if err != nil {
-		return err
+	var failure error
+	for after, more := "", true; more; {
+		page, err := s.ListUnsealedText(ctx, after, runTextPageSize)
+		if err != nil {
+			return err
+		}
+		for _, text := range page {
+			after = text.RunID
+			if err := s.convertText(ctx, text); err != nil && failure == nil {
+				failure = fmt.Errorf("run %s: %w", text.RunID, err)
+			}
+		}
+		more = len(page) == runTextPageSize
 	}
 	switch err := s.eraseReplaced(ctx); {
 	case err == nil:
@@ -231,14 +268,11 @@ func (s *sealedRunStore) convertTexts(ctx context.Context) error {
 func (s *sealedRunStore) convertText(ctx context.Context, text business.ScriptRunText) error {
 	keys, err := s.sealer.keys(ctx)
 	if err != nil {
-		return fmt.Errorf("run %s: %w", text.RunID, err)
+		return err
 	}
 	sealed, err := keys.sealRunText(text.RunID, text.TenantID, text.Text)
 	if err != nil {
-		return fmt.Errorf("run %s: %w", text.RunID, err)
+		return err
 	}
-	if err := s.ReplaceText(ctx, text.RunID, text.Text, sealed); err != nil {
-		return fmt.Errorf("run %s: %w", text.RunID, err)
-	}
-	return nil
+	return s.ReplaceText(ctx, text.RunID, text.Text, sealed)
 }

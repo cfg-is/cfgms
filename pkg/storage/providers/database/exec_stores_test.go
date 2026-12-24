@@ -370,7 +370,7 @@ func TestExecutionQueueStore_SealedEntriesAllowed(t *testing.T) {
 		allowed, err := store.AllowSealedEntries(ctx)
 		require.NoError(t, err)
 		assert.True(t, allowed)
-		requireUnchanged(t, db, 4, 5)
+		requireUnchanged(t, db, 2, 3)
 	})
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -434,13 +434,10 @@ func TestScriptRunStore_ListsAndReplacesTextsInTheOlderForm(t *testing.T) {
 	assert.Equal(t, "echo d", got.InlineContent, "a text that changed since is left alone")
 }
 
-// A node at version 2 reads sealed queue entries and command texts, and one at version 4
-// also trigger configurations. Each format waits for its own readers only: the step of
-// the later one, while it is blocked, does not hold back the earlier ones.
-func TestStoredFormats_EachWaitsForItsReaders(t *testing.T) {
-	for version, want := range map[int]struct{ queueAndRuns, triggers bool }{
-		1: {false, false}, 2: {true, false}, 3: {true, false}, 4: {true, true}, 5: {true, true},
-	} {
+// A node at version 2 reads both sealed formats and lets them through; a node at
+// version 1 holds both back.
+func TestStoredFormats_BothWaitForTheirReaders(t *testing.T) {
+	for version, want := range map[int]bool{1: false, 2: true} {
 		t.Run(fmt.Sprintf("node at version %d", version), func(t *testing.T) {
 			db := contractEnv(t, SchemaVersion, true)
 			ctx := context.Background()
@@ -448,36 +445,17 @@ func TestStoredFormats_EachWaitsForItsReaders(t *testing.T) {
 			require.NoError(t, err)
 			runs, err := NewDatabaseScriptRunStore(db, getTestConfig())
 			require.NoError(t, err)
-			triggers, err := NewDatabaseTriggerStore(db, getTestConfig())
-			require.NoError(t, err)
 			insertNode(t, db, "node-other", version, 0)
-			requireAnswer := func(want bool, ask func(context.Context) (bool, error)) {
-				t.Helper()
-				allowed, err := ask(ctx)
-				require.NoError(t, err)
-				assert.Equal(t, want, allowed)
-			}
 
-			requireAnswer(want.queueAndRuns, runs.AllowSealedText)
-			requireAnswer(want.queueAndRuns, runs.SealedTextAllowed)
-			requireAnswer(want.queueAndRuns, queue.AllowSealedEntries)
-			requireAnswer(want.queueAndRuns, queue.SealedEntriesAllowed)
-			requireAnswer(want.triggers, triggers.AllowSealedConfig)
-			requireAnswer(want.triggers, triggers.SealedConfigAllowed)
-			switch {
-			case want.triggers:
-				requireUnchanged(t, db, 4, 5)
-			case want.queueAndRuns:
-				requireUnchanged(t, db, 2, 3)
-			default:
-				requireUnchanged(t, db, 0, 0)
-			}
-
-			_, err = db.Exec(`DELETE FROM cfgms_node_registry`)
+			allowed, err := runs.AllowSealedText(ctx)
 			require.NoError(t, err)
-			requireAnswer(want.triggers, triggers.SealedConfigAllowed)
-			requireAnswer(true, triggers.AllowSealedConfig)
-			requireAnswer(true, runs.SealedTextAllowed)
+			assert.Equal(t, want, allowed)
+			allowed, err = runs.SealedTextAllowed(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, want, allowed)
+			allowed, err = queue.AllowSealedEntries(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, want, allowed)
 		})
 	}
 }

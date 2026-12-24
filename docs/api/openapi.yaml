@@ -404,11 +404,9 @@ paths:
       summary: Get effective configuration with inheritance
       description: >-
         Returns the effective configuration after applying inheritance
-        hierarchy. Tenant scope: resolved against the steward's own tenant
-        when known to the controller's registry; a caller whose tenant
-        differs from the steward's owning tenant is rejected (mapped to 500,
-        since this check does not distinguish the case from a genuine
-        resolution failure).
+        hierarchy, resolved against the steward's own tenant. Tenant scope: a
+        scoped caller may read a steward of its own tenant or of a descendant
+        of it; a steward outside that subtree returns 404.
       operationId: getEffectiveConfig
       tags:
         - Configuration

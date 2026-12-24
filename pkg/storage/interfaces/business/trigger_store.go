@@ -59,8 +59,7 @@ type TriggerRecord struct {
 	BasicUsernameRef   string `json:"basic_username_ref"`
 	BasicCredentialRef string `json:"basic_password_ref"`
 
-	// ConfigPayload holds the serialized trigger config, which includes the values the
-	// trigger passes to its runs (its variables).
+	// ConfigPayload holds the serialized trigger config.
 	// Authentication fields must be zeroed before marshaling into this field.
 	// A store must not interpret it: it can be encrypted (SealedTriggerConfigPrefix).
 	ConfigPayload []byte `json:"config_payload,omitempty"`
@@ -69,34 +68,6 @@ type TriggerRecord struct {
 // SealedTriggerConfigPrefix starts every TriggerRecord.ConfigPayload that is
 // encrypted. No other payload starts with it.
 const SealedTriggerConfigPrefix = `{"cfgms_sealed_trigger_config":`
-
-// TriggerConfig is the configuration of a stored trigger.
-type TriggerConfig struct {
-	TriggerID string
-	Payload   []byte
-}
-
-// TriggerConfigUpgradeStore is implemented by a TriggerStore that nodes of an earlier
-// build, which store the older form, may share. A store that does not implement it holds
-// encrypted configurations only.
-type TriggerConfigUpgradeStore interface {
-	// SealedConfigAllowed reports whether every node that can use the store reads
-	// encrypted configurations. Until it does, the caller stores the older form. Once
-	// true it stays true: an earlier node that starts later is refused by the store.
-	SealedConfigAllowed(ctx context.Context) (bool, error)
-	// AllowSealedConfig makes SealedConfigAllowed true when no node that cannot read
-	// encrypted configurations uses the store any more, and returns the new answer. It
-	// may wait for a lock, so callers use it in background work.
-	AllowSealedConfig(ctx context.Context) (bool, error)
-	// ListUnsealedConfigs returns up to limit triggers, in any status, whose
-	// configuration is not empty and not encrypted and whose ID sorts after
-	// afterTriggerID (empty lists from the start), ordered by ID.
-	ListUnsealedConfigs(ctx context.Context, afterTriggerID string, limit int) ([]TriggerConfig, error)
-	// ReplaceConfig overwrites the configuration of the trigger with sealed when it
-	// still is old, and otherwise changes nothing. No other field changes, updated_at
-	// included: the trigger is the same to every node.
-	ReplaceConfig(ctx context.Context, triggerID string, old, sealed []byte) error
-}
 
 // TriggerStoreFilter constrains ListTriggers queries.
 type TriggerStoreFilter struct {

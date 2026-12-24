@@ -577,12 +577,12 @@ func (s *DatabaseScriptRunStore) EndGrantAfterFailedSend(ctx context.Context, de
 
 // SealedTextAllowed implements business.ScriptRunTextUpgradeStore.
 func (s *DatabaseScriptRunStore) SealedTextAllowed(ctx context.Context) (bool, error) {
-	return sealedFormatsAllowed(ctx, s.db, sealedReaderVersion)
+	return sealedFormatsAllowed(ctx, s.db)
 }
 
 // AllowSealedText implements business.ScriptRunTextUpgradeStore.
 func (s *DatabaseScriptRunStore) AllowSealedText(ctx context.Context) (bool, error) {
-	return allowSealedFormats(ctx, s.db, sealedReaderVersion)
+	return allowSealedFormats(ctx, s.db)
 }
 
 // ListUnsealedText implements business.ScriptRunTextUpgradeStore.

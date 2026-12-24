@@ -241,7 +241,6 @@ type Server struct {
 	healthTraceManager      *health.DefaultTraceManager              // Issue #4208: request trace manager backing GET /api/v1/health/trace/{request_id}
 	dnaStorageManager       *dnaStorage.Manager                      // Reports engine DNA storage (must be closed on Stop)
 	triggerManager          *workflowtrigger.TriggerManagerImpl      // Issue #414: Workflow trigger manager
-	triggerStore            business.TriggerStore                    // The trigger manager's store over the storage manager's; its background conversion must end before the storage manager closes
 	workflowEngine          *workflow.Engine                         // Issue #4609: owns approval-gate recovery; shut down on Stop
 	gitSyncer               *gitsync.Syncer                          // Issue #666: git-sync write-through component
 	webhookHandler          *gitsync.WebhookHandler                  // Issue #681: drain in-flight webhook syncs on shutdown
@@ -2749,17 +2748,7 @@ func (w *apiWiring) wireWorkflow() error {
 
 	workflowRuntimeDir := filepath.Join(resolveDNADataRoot(s.cfg), "workflow-runtime")
 	workflowModuleRuntime := workflowruntime.NewModuleRuntime(workflowRuntimeDir)
-	// The trigger store encrypts the configuration of each trigger with a key from the
-	// secret store, and converts the stored ones in the background. The storage manager
-	// owns the wrapped store and closes it, so only the conversion is ended here: before
-	// the storage manager closes, when New fails and in Stop.
-	secrets := s.httpServer.GetSecretStore()
-	s.triggerStore = controllerrun.NewSealedTriggerStore(s.storageManager.GetTriggerStore(), secrets, logger)
-	w.openedStores.add(func() error {
-		controllerrun.StopTriggerConversion(s.triggerStore)
-		return nil
-	})
-	workflowHandler, triggerMgr, workflowEngine, workflowModuleFactory := initializeWorkflowHandler(s.storageManager, s.triggerStore, w.moduleCache, workflowModuleRuntime, logger, secrets, s.configService, workflowScriptDeps{
+	workflowHandler, triggerMgr, workflowEngine, workflowModuleFactory := initializeWorkflowHandler(s.storageManager, w.moduleCache, workflowModuleRuntime, logger, s.httpServer.GetSecretStore(), s.configService, workflowScriptDeps{
 		Queue:   s.executionQueue,
 		Monitor: w.scriptMonitor,
 		Library: w.scriptLibrary,
@@ -3407,7 +3396,6 @@ func loggedCalledVersionVerifier(verify workflow.CalledVersionVerifier, logger l
 
 func initializeWorkflowHandler(
 	storageManager *interfaces.StorageManager,
-	triggerStore business.TriggerStore,
 	moduleCache *modulecache.ModuleCache,
 	workflowRT *workflowruntime.ModuleRuntime,
 	logger logging.Logger,
@@ -3504,12 +3492,12 @@ func initializeWorkflowHandler(
 		fanouts: workflow.NewRunFanoutStore(configStore, logger),
 	}
 
-	// Triggers persist in triggerStore, over the storage manager's, their credentials
+	// Triggers persist in the storage manager's trigger store, their credentials
 	// in the controller's secret store (Issue #4641). The flatfile provider the
 	// manager was built from implements no trigger store, which left triggers in
 	// memory only: every trigger was lost on restart.
 	triggerMgr := workflowtrigger.NewControllerTriggerManager(nil, adapter)
-	triggerMgr.SetPersistence(triggerStore, secrets)
+	triggerMgr.SetPersistence(controllerrun.NewSealedTriggerStore(storageManager.GetTriggerStore(), secrets, logger), secrets)
 	// The outcome of each fire is stored on the trigger; set before anything fires.
 	adapter.recorder = triggerMgr
 
@@ -4241,8 +4229,8 @@ func (s *Server) stopApprovalAndSessions() {
 	}
 }
 
-// stopWorkflowEngineAndTriggers stops approval recovery, the workflow trigger
-// manager and the background conversion of its store.
+// stopWorkflowEngineAndTriggers stops approval recovery and the workflow
+// trigger manager.
 func (s *Server) stopWorkflowEngineAndTriggers() {
 	// Stop approval recovery and cancel runs resumed from approvals; their
 	// claims lapse and another engine finishes them (Issue #4609).
@@ -4258,8 +4246,6 @@ func (s *Server) stopWorkflowEngineAndTriggers() {
 			s.logger.Warn("Failed to stop trigger manager", "error", err)
 		}
 	}
-	// It runs from New on, also when the trigger manager was never started.
-	controllerrun.StopTriggerConversion(s.triggerStore)
 }
 
 // stopDispatchFallbackAndHA closes the dispatch fallback's peer connections and

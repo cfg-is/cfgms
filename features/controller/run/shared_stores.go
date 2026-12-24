@@ -29,7 +29,7 @@ type sharedRunStore struct {
 // controller secret the key is derived from; without it an inline command run is
 // not stored.
 func NewSharedRunStore(store business.ScriptRunStore, secrets secretsif.SecretStore, logger logging.Logger) RunStore {
-	return newSealedRunStore(&sharedRunStore{store: store}, secrets, logger, defaultConversionPace)
+	return newSealedRunStore(&sharedRunStore{store: store}, secrets, logger, defaultRunTextPace)
 }
 
 // SealedTextAllowed implements business.ScriptRunTextUpgradeStore, as the
