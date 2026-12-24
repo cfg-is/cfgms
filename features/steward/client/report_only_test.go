@@ -56,6 +56,7 @@ type reportOnlyController struct {
 	bulkCalls       atomic.Int64
 	fetchCalls      atomic.Int64
 	lockdownPulls   atomic.Bool
+	silentPulls     atomic.Bool // SyncConfig holds its stream open and sends nothing
 }
 
 type reportOnlyTransport struct {
@@ -63,8 +64,12 @@ type reportOnlyTransport struct {
 	ctl *reportOnlyController
 }
 
-func (s *reportOnlyTransport) SyncConfig(_ *transportpb.ConfigSyncRequest, _ grpc.ServerStreamingServer[transportpb.ConfigChunk]) error {
+func (s *reportOnlyTransport) SyncConfig(_ *transportpb.ConfigSyncRequest, stream grpc.ServerStreamingServer[transportpb.ConfigChunk]) error {
 	s.ctl.syncConfigCalls.Add(1)
+	if s.ctl.silentPulls.Load() {
+		<-stream.Context().Done()
+		return stream.Context().Err()
+	}
 	return status.Error(codes.Unavailable, "test controller serves no config")
 }
 
@@ -170,6 +175,16 @@ func (c *reportOnlyController) clientCertManager(t *testing.T, stewardID string)
 	_, err := c.mgr.GenerateClientCertificate(&cert.ClientCertConfig{CommonName: stewardID, ClientID: stewardID, ValidityDays: 30})
 	require.NoError(t, err)
 	return c.mgr
+}
+
+// clientTLS returns the mTLS client configuration of the report-only steward.
+func (c *reportOnlyController) clientTLS(t *testing.T) *tls.Config {
+	t.Helper()
+	mgr := c.clientCertManager(t, reportOnlyStewardID)
+	tlsCfg, err := mgr.CreateOnDemandClientTLSConfig(c.caPEM, tls.VersionTLS13)
+	require.NoError(t, err)
+	tlsCfg.NextProtos = []string{quictransport.ALPNProtocol}
+	return tlsCfg
 }
 
 func (c *reportOnlyController) waitConnected(t *testing.T, stewardID string) {
@@ -302,7 +317,7 @@ func TestReportOnly_StartsOnlyWhitelistedComponents(t *testing.T) {
 	c.mu.RUnlock()
 
 	// Config, convergence and sync entry points refuse.
-	_, _, err := c.GetConfiguration(context.Background(), nil)
+	_, err := c.GetConfiguration(context.Background(), "")
 	assert.ErrorIs(t, err, ErrReportOnly)
 	assert.ErrorIs(t, c.syncConfigNow(context.Background(), "x", nil), ErrReportOnly)
 	assert.NoError(t, c.TriggerConvergence(context.Background()))
@@ -536,7 +551,7 @@ func TestHandleLockedDown_SyncConfigRefusal_EntersReportOnlyAndDoesNotRetry(t *t
 	sess := &lockdownSession{testDataPlaneSession: *newTestSession(), err: controlplaneInterfaces.NewLockedDownError()}
 	c := newMinimalClientWithCP(t, sess, nil, newEventCapture(), "steward-locked-pull", "t")
 
-	_, _, err := c.GetConfiguration(context.Background(), nil)
+	_, err := c.GetConfiguration(context.Background(), "")
 	require.Error(t, err)
 	require.True(t, c.IsReportOnly())
 	var codes []string
@@ -546,7 +561,7 @@ func TestHandleLockedDown_SyncConfigRefusal_EntersReportOnlyAndDoesNotRetry(t *t
 	assert.Contains(t, codes, ReasonControllerLockedDown)
 
 	for i := 0; i < 5; i++ {
-		_, _, err := c.GetConfiguration(context.Background(), nil)
+		_, err := c.GetConfiguration(context.Background(), "")
 		assert.ErrorIs(t, err, ErrReportOnly)
 	}
 	assert.EqualValues(t, 1, sess.calls.Load(), "a locked-down controller must not be pulled from again")
@@ -557,12 +572,8 @@ func TestHandleLockedDown_FetchModuleBundleRefusal_FromRealServer(t *testing.T) 
 	ctl.lockdownPulls.Store(true)
 
 	prov := grpcCP.New(grpcCP.ModeClient)
-	mgr := ctl.clientCertManager(t, reportOnlyStewardID)
-	tlsCfg, err := mgr.CreateOnDemandClientTLSConfig(ctl.caPEM, tls.VersionTLS13)
-	require.NoError(t, err)
-	tlsCfg.NextProtos = []string{quictransport.ALPNProtocol}
 	require.NoError(t, prov.Initialize(context.Background(), map[string]interface{}{
-		"mode": "client", "addr": ctl.addr, "tls_config": tlsCfg, "steward_id": reportOnlyStewardID,
+		"mode": "client", "addr": ctl.addr, "tls_config": ctl.clientTLS(t), "steward_id": reportOnlyStewardID,
 	}))
 	require.NoError(t, prov.Start(context.Background()))
 	t.Cleanup(func() { _ = prov.Stop(context.Background()) })

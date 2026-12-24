@@ -53,15 +53,18 @@ func (s *DatabaseTriggerStore) UpdateTriggerState(ctx context.Context, id string
 var _ business.TriggerScheduleClaimer = (*DatabaseTriggerStore)(nil)
 
 const (
+	// FOR KEY SHARE makes a claim and a delete of the trigger wait for each other: the
+	// claim then finds no trigger, or the delete finds the claim.
 	claimScheduleDue = `
-		INSERT INTO cfgms_trigger_schedule_claims (trigger_id, claimed_through_us) VALUES ($1, $2)
+		INSERT INTO cfgms_trigger_schedule_claims (trigger_id, claimed_through_us)
+		SELECT id, $2::bigint FROM cfgms_triggers WHERE id = $1 FOR KEY SHARE
 		ON CONFLICT (trigger_id) DO UPDATE SET claimed_through_us = excluded.claimed_through_us
 		WHERE cfgms_trigger_schedule_claims.claimed_through_us < $3`
 	readScheduleClaim = `SELECT claimed_through_us FROM cfgms_trigger_schedule_claims WHERE trigger_id = $1`
 )
 
 // ClaimScheduleDue implements business.TriggerScheduleClaimer: one upsert that applies
-// only while the stored claim is before due.
+// only while the trigger exists and the stored claim is before due.
 func (s *DatabaseTriggerStore) ClaimScheduleDue(ctx context.Context, triggerID string, due, through time.Time) (bool, time.Time, error) {
 	claimed, claimedThrough, err := sqlstore.ClaimThrough(ctx, s.db, claimScheduleDue, readScheduleClaim, triggerID, due, through)
 	if err != nil {
@@ -294,14 +297,12 @@ func (s *DatabaseTriggerStore) DeleteTrigger(ctx context.Context, id string) err
 	if id == "" {
 		return fmt.Errorf("database: trigger ID is required")
 	}
-	res, err := s.db.ExecContext(ctx, `
-		WITH claim AS (DELETE FROM cfgms_trigger_schedule_claims WHERE trigger_id = $1)
-		DELETE FROM cfgms_triggers WHERE id = $1`, id)
+	found, err := sqlstore.DeleteWithClaim(ctx, s.db,
+		`DELETE FROM cfgms_triggers WHERE id = $1`, `DELETE FROM cfgms_trigger_schedule_claims WHERE trigger_id = $1`, id)
 	if err != nil {
-		return fmt.Errorf("database: failed to delete trigger %s: %w", id, err)
+		return fmt.Errorf("database: %w", err)
 	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
+	if !found {
 		return business.ErrTriggerNotFound
 	}
 	return nil

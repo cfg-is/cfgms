@@ -167,6 +167,7 @@ func DefaultTaxonomy() *Taxonomy {
 		{Kind: "host:memory", AuthorityClasses: []string{"host"}},
 		{Kind: "host:os", AuthorityClasses: []string{"host"}},
 		{Kind: "host:bios", AuthorityClasses: []string{"host"}},
+		{Kind: "host:software", AuthorityClasses: []string{"host"}},
 	}
 	for _, d := range hostObserveSeeds {
 		tx.entityTypes[d.Kind] = d
