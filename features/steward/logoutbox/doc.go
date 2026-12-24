@@ -8,10 +8,20 @@
 // and pkg/atomicfile only. It does not redact: the caller does that first.
 //
 // On disk the directory holds append-only segment files named by a rising
-// 16-digit number, one JSON object per line, and cursor.json, the reader's
-// position. The writer evicts the oldest segments, read or not, so that the
-// directory never exceeds Limits.MaxBytes. Every entry has a sequence number,
-// also one that was dropped, so the reader reports what is missing as a Gap.
+// 16-digit number, one JSON object per line, and three small files:
+//   - cursor.json, the reader's position;
+//   - owner, whose log this is. For another owner the reader discards what is
+//     stored (Bind);
+//   - drops, the last entry that was lost. It has a fixed size and is overwritten
+//     in place, which also works on a full disk.
+//
+// The writer evicts the oldest segments, read or not, so that the directory never
+// exceeds Limits.MaxBytes. Every entry has a sequence number, also one that was
+// dropped, so the reader reports what is missing as a Gap. With the drops file it
+// does so also when no entry follows the lost one.
+//
+// On Unix the directory and its files must belong to the user of the process.
+// Numbers from files that leave no room to continue are not used.
 //
 // Nothing is fsynced per entry. After a power loss the last lines may be
 // missing; that is not reported as a gap.

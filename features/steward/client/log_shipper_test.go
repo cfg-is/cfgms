@@ -4,6 +4,7 @@ package client_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strconv"
@@ -16,21 +17,26 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	transportpb "github.com/cfgis/cfgms/api/proto/transport"
 	"github.com/cfgis/cfgms/features/steward/client"
 	"github.com/cfgis/cfgms/features/steward/logoutbox"
 	"github.com/cfgis/cfgms/pkg/logging"
+	"github.com/cfgis/cfgms/pkg/logging/interfaces"
 )
 
 // logCollector is a controller side that keeps what it confirms and nothing else.
 type logCollector struct {
 	transportpb.UnimplementedStewardTransportServer
-	mu       sync.Mutex
-	kept     []*transportpb.LogEntry
-	mode     string // "", "refuse" (stream error), "short" (confirms one frame fewer)
+	mu   sync.Mutex
+	kept []*transportpb.LogEntry
+	// mode is "", "refuse" (stream error), "short" (confirms one frame fewer) or
+	// "old" (a controller that knows no log frames and sends no header).
+	mode     string
 	attempts int
+	opened   int
 }
 
 func (c *logCollector) set(mode string) {
@@ -40,6 +46,15 @@ func (c *logCollector) set(mode string) {
 }
 
 func (c *logCollector) LogStream(stream grpc.ClientStreamingServer[transportpb.LogEntry, transportpb.LogStreamResponse]) error {
+	c.mu.Lock()
+	c.opened++
+	old := c.mode == "old"
+	c.mu.Unlock()
+	if !old {
+		if err := stream.SendHeader(metadata.Pairs(logging.StewardLogHeader, logging.StewardLogHeaderValue)); err != nil {
+			return err
+		}
+	}
 	var got []*transportpb.LogEntry
 	for {
 		f, err := stream.Recv()
@@ -54,7 +69,7 @@ func (c *logCollector) LogStream(stream grpc.ClientStreamingServer[transportpb.L
 	c.mu.Lock()
 	c.attempts++
 	mode := c.mode
-	if mode == "" {
+	if mode == "" || mode == "old" {
 		c.kept = append(c.kept, got...)
 	}
 	c.mu.Unlock()
@@ -65,6 +80,12 @@ func (c *logCollector) LogStream(stream grpc.ClientStreamingServer[transportpb.L
 		return stream.SendAndClose(&transportpb.LogStreamResponse{EntriesReceived: int64(len(got) - 1), Acknowledged: true})
 	}
 	return stream.SendAndClose(&transportpb.LogStreamResponse{EntriesReceived: int64(len(got)), Acknowledged: true})
+}
+
+func (c *logCollector) streams() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.opened
 }
 
 func (c *logCollector) tried() int {
@@ -302,4 +323,125 @@ func TestLogShipper_OneClientAtATime(t *testing.T) {
 func TestNewLogShipper_RefusesToSendWithoutARedactor(t *testing.T) {
 	_, err := client.NewLogShipper(client.LogShipperConfig{})
 	require.Error(t, err)
+}
+
+// An older controller would confirm log frames as events and store none of them.
+// It gets no frame; the log waits for a controller that takes it.
+func TestLogShipper_OldControllerGetsNothing(t *testing.T) {
+	srv := &logCollector{mode: "old"}
+	c := serveTransport(t, srv)
+	w, r := openStore(t, t.TempDir(), testLimits)
+	want := appendN(t, w, 1, 3)
+	startShipper(t, client.LogShipperConfig{
+		Sources: []client.LogSource{{Name: "steward", Store: r}}, HeaderWait: 200 * time.Millisecond,
+	}, c)
+	require.Eventually(t, func() bool { return srv.streams() >= 2 }, 60*time.Second, 10*time.Millisecond)
+	assert.Empty(t, srv.of("entry"))
+	assert.True(t, r.Pending())
+	srv.set("")
+	require.Eventually(t, func() bool { return len(srv.of("entry")) >= 3 }, 60*time.Second, 10*time.Millisecond)
+	assert.Equal(t, want, messages(srv.of("entry")))
+}
+
+// Two logs with a backlog must not add up to more than the controller takes.
+func TestLogShipper_PausesBetweenTwoSources(t *testing.T) {
+	srv := &logCollector{}
+	c := serveTransport(t, srv)
+	first, second := logoutbox.NewMemory(0), logoutbox.NewMemory(0)
+	appendN(t, first, 1, 1)
+	appendN(t, second, 2, 2)
+	const pause = 500 * time.Millisecond
+	s, err := client.NewLogShipper(client.LogShipperConfig{
+		Sources: []client.LogSource{{Name: "steward", Store: first}, {Name: "launcher", Store: second}},
+		Redact:  keepAsIs, Pause: pause, Interval: 20 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.Run(ctx, func() transportpb.StewardTransportClient { return c }, "stw-1", nil)
+	}()
+	t.Cleanup(func() { cancel(); <-done })
+	require.Eventually(t, func() bool { return len(srv.of("entry")) == 2 }, 60*time.Second, 10*time.Millisecond)
+
+	sent := func(f *transportpb.LogEntry) time.Time {
+		at, err := time.Parse(time.RFC3339, f.GetFields()["log_sent"])
+		require.NoError(t, err)
+		return at
+	}
+	assert.GreaterOrEqual(t, sent(srv.of("entry")[1]).Sub(sent(srv.of("entry")[0])), pause)
+}
+
+// failingStore is a store whose reader fails after what it returned.
+type failingStore struct{ logoutbox.Source }
+
+func (f failingStore) Next(limit int) ([]logoutbox.Item, error) {
+	items, err := f.Source.Next(limit)
+	return items, errors.Join(err, errors.New("bad sector"))
+}
+
+// What a failing store still returned is sent, but nothing says that the log is
+// complete. The error is logged, and does not slow down the next entries.
+func TestLogShipper_FailingStoreGetsNoWatermark(t *testing.T) {
+	srv := &logCollector{}
+	c := serveTransport(t, srv)
+	m := logoutbox.NewMemory(0)
+	logged := &logLines{}
+	want := appendN(t, m, 1, 3)
+	startShipper(t, client.LogShipperConfig{
+		Sources: []client.LogSource{{Name: "steward", Store: failingStore{m}}},
+		Logger:  logging.NewConsoleLogger("INFO", logged.keep), MarkInterval: time.Millisecond,
+	}, c)
+	require.Eventually(t, func() bool { return !m.Pending() }, 60*time.Second, 5*time.Millisecond)
+	want = append(want, appendN(t, m, 4, 6)...)
+	require.Eventually(t, func() bool { return !m.Pending() }, 60*time.Second, 5*time.Millisecond)
+	assert.Equal(t, want, messages(srv.of("entry")), "each entry once")
+	assert.Empty(t, srv.of("watermark"))
+	require.Len(t, logged.all(), 1)
+	assert.Contains(t, logged.all()[0], "failed")
+}
+
+// logLines keeps the messages of a logger.
+type logLines struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (l *logLines) keep(e *interfaces.LogEntry) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.lines = append(l.lines, e.Message)
+}
+
+func (l *logLines) all() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.lines...)
+}
+
+// The host was enrolled again, perhaps in another tenant: the new steward does not
+// send what the earlier one logged.
+func TestLogShipper_NewIdentityStartsAnew(t *testing.T) {
+	srv := &logCollector{}
+	c := serveTransport(t, srv)
+	dir := t.TempDir()
+	w, r := openStore(t, dir, testLimits)
+	require.NoError(t, r.Bind("stw-0"))
+	appendN(t, w, 1, 3)
+
+	r, err := logoutbox.OpenReader(dir, logoutbox.ReaderOptions{})
+	require.NoError(t, err)
+	logged := &logLines{}
+	startShipper(t, client.LogShipperConfig{
+		Sources: []client.LogSource{{Name: "steward", Store: r}},
+		Logger:  logging.NewConsoleLogger("INFO", logged.keep),
+	}, c)
+	require.Eventually(t, func() bool { return len(srv.of("watermark")) > 0 }, 60*time.Second, 5*time.Millisecond)
+	want := appendN(t, w, 4, 4)
+	require.Eventually(t, func() bool { return len(srv.of("entry")) > 0 }, 60*time.Second, 5*time.Millisecond)
+	assert.Equal(t, want, messages(srv.of("entry")))
+	assert.Empty(t, srv.of("gap"))
+	require.Len(t, logged.all(), 1)
+	assert.Contains(t, logged.all()[0], "new identity")
 }

@@ -11,6 +11,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 
@@ -131,6 +132,7 @@ func (h *LogStreamHandler) incrementDropCounter(stewardID string) {
 // HandleGRPC processes a LogStream RPC.
 //
 //  1. Extracts the CN from the mTLS peer — fails closed if absent or empty.
+//     Then tells the steward in the gRPC header that log frames are understood.
 //  2. CN-matches every received LogEntry against the peer CN; mismatches return
 //     PermissionDenied without disclosing the peer CN in the error message.
 //  3. Derives the tenant of each entry server-side from the steward's record and its
@@ -148,6 +150,11 @@ func (h *LogStreamHandler) HandleGRPC(stream grpc.ClientStreamingServer[transpor
 
 	peerID, err := logStreamPeerID(ctx)
 	if err != nil {
+		return err
+	}
+
+	// Sent now, not with the response: the steward waits for it before it sends.
+	if err := stream.SendHeader(metadata.Pairs(logging.StewardLogHeader, logging.StewardLogHeaderValue)); err != nil {
 		return err
 	}
 

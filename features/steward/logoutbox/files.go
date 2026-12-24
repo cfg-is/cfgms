@@ -17,6 +17,10 @@ import (
 	"github.com/cfgis/cfgms/pkg/atomicfile"
 )
 
+// DirName is the directory below the log directory that holds the stores of this
+// host, one directory for each program.
+const DirName = "outbox"
+
 const (
 	segmentSuffix = ".log"
 	segmentDigits = 16

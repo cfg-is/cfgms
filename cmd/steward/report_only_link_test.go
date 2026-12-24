@@ -29,6 +29,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	transportpb "github.com/cfgis/cfgms/api/proto/transport"
@@ -192,6 +193,9 @@ func (s *roTransport) BulkTransfer(grpc.BidiStreamingServer[transportpb.BulkChun
 }
 
 func (s *roTransport) LogStream(stream grpc.ClientStreamingServer[transportpb.LogEntry, transportpb.LogStreamResponse]) error {
+	if err := stream.SendHeader(metadata.Pairs(logging.StewardLogHeader, logging.StewardLogHeaderValue)); err != nil {
+		return err
+	}
 	var received int64
 	for {
 		entry, err := stream.Recv()

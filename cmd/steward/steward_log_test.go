@@ -289,7 +289,7 @@ func TestStewardLog_ReleaseContinuesWhereTheLockedRunStopped(t *testing.T) {
 	s := newStewardLog(logDir)
 	require.NotNil(t, s.shipper(logging.NewNoopLogger()))
 	s.keep(logLine("while locked", nil))
-	assert.Equal(t, []string{"before the lock", "while locked"}, texts(drain(t, s)))
+	assert.Equal(t, []string{"while locked", "before the lock"}, texts(drain(t, s)), "its own entries go first")
 
 	s.keep(logLine("released", nil))
 	require.NoError(t, s.openDisk())
@@ -301,7 +301,117 @@ func TestStewardLog_WithoutALogDirectoryStaysInMemory(t *testing.T) {
 	s := newStewardLog("")
 	require.Error(t, s.openDisk())
 	s.keep(logLine("kept", nil))
-	assert.Equal(t, []string{"kept"}, texts(drain(t, s)))
+	items := drain(t, s)
+	require.Len(t, items, 2)
+	require.NotNil(t, items[0].Gap, "an earlier run may have lost its log")
+	assert.Zero(t, items[0].Gap.Count, "nobody knows how much")
+	assert.Equal(t, s.started, items[0].Gap.To)
+	assert.Equal(t, "kept", items[1].Entry.Message)
+	s.keep(logLine("later", nil))
+	items = drain(t, s)
+	require.Len(t, items, 1, "it is said once")
+	assert.Equal(t, "later", items[0].Entry.Message)
+}
+
+// lockedLog is the log of a steward that may not write to logDir.
+func lockedLog(t *testing.T, logDir string, messages ...string) *stewardLog {
+	t.Helper()
+	s := newStewardLog(logDir)
+	s.startGapSent = true
+	for _, m := range messages {
+		s.keep(logLine(m, nil))
+	}
+	return s
+}
+
+// What a locked steward logs arrives although its disk cannot be read, and the
+// error is not lost.
+func TestStewardLog_UnreadableDiskDoesNotHideMemory(t *testing.T) {
+	logDir := t.TempDir()
+	s := lockedLog(t, logDir, "locked 1", "locked 2")
+	require.NoError(t, os.MkdirAll(filepath.Dir(s.dir), 0o700))
+	require.NoError(t, os.WriteFile(s.dir, nil, 0o600))
+
+	items, err := s.Next(10)
+	require.Error(t, err)
+	assert.Equal(t, []string{"locked 1", "locked 2"}, texts(items))
+	require.NoError(t, s.Commit(items[1]))
+	items, err = s.Next(10)
+	require.Error(t, err)
+	assert.Empty(t, items)
+}
+
+// Many lines on disk do not hold up the entries of a locked steward, and one
+// Commit covers both stores.
+func TestStewardLog_LockedStewardSendsItsOwnEntriesFirst(t *testing.T) {
+	logDir := t.TempDir()
+	earlier := newStewardLog(logDir)
+	require.NoError(t, earlier.openDisk())
+	for i := range 5 {
+		earlier.keep(logLine(fmt.Sprintf("disk %d", i), nil))
+	}
+	earlier.close()
+
+	s := lockedLog(t, logDir, "own 0", "own 1", "own 2", "own 3")
+	for _, want := range [][]string{
+		// A full batch ends with an entry from the disk, the oldest log not sent
+		// yet, so that the watermark taken from it holds for both stores.
+		{"own 0", "own 1", "disk 0"}, {"own 2", "own 3", "disk 1"}, {"disk 2", "disk 3", "disk 4"}, nil,
+	} {
+		items, err := s.Next(3)
+		require.NoError(t, err)
+		assert.Equal(t, want, texts(items))
+		if len(items) > 0 {
+			require.NoError(t, s.Commit(items[len(items)-1]))
+		}
+	}
+	for i := range 3 {
+		s.keep(logLine(fmt.Sprintf("more %d", i), nil))
+	}
+	items, err := s.Next(3)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"more 0", "more 1", "more 2"}, texts(items), "a full batch shows that more may follow")
+}
+
+// What is logged after the store was closed, as in a standalone run, is counted
+// for the controller that the host connects to later.
+func TestStewardLog_EntriesAfterCloseAreAGap(t *testing.T) {
+	logDir := t.TempDir()
+	alone := newStewardLog(logDir)
+	require.NoError(t, alone.openDisk())
+	alone.keep(logLine("start", nil))
+	alone.close()
+	alone.keep(logLine("standalone 1", nil))
+	alone.keep(logLine("standalone 2", nil))
+	alone.close()
+
+	s := newStewardLog(logDir)
+	require.NoError(t, s.openDisk())
+	t.Cleanup(s.close)
+	items := drain(t, s)
+	require.Len(t, items, 2)
+	assert.Equal(t, "start", items[0].Entry.Message)
+	require.NotNil(t, items[1].Gap)
+	assert.Equal(t, uint64(2), items[1].Gap.Count)
+}
+
+// The log of an earlier identity is sent by neither a normal nor a locked steward,
+// also not after the release. What the new one logged itself is.
+func TestStewardLog_AnotherIdentityDoesNotGetTheLog(t *testing.T) {
+	logDir := t.TempDir()
+	earlier := newStewardLog(logDir)
+	require.NoError(t, earlier.openDisk())
+	require.NoError(t, earlier.Bind("steward-a"))
+	earlier.keep(logLine("of a", nil))
+	earlier.close()
+
+	s := lockedLog(t, logDir, "of b")
+	require.ErrorIs(t, s.Bind("steward-b"), logoutbox.ErrDiscarded)
+	require.NoError(t, s.Bind("steward-b"))
+	require.NoError(t, s.openDisk())
+	t.Cleanup(s.close)
+	require.NoError(t, s.Bind("steward-b"))
+	assert.Equal(t, []string{"of b"}, texts(drain(t, s)))
 }
 
 func TestStewardLog_NilKeepsNothing(t *testing.T) {

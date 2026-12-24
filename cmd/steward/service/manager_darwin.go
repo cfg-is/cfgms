@@ -34,6 +34,7 @@ const (
 	darwinPlistPath   = "/Library/LaunchDaemons/com.cfgms.steward.plist"
 	darwinServiceName = "com.cfgms.steward"
 	darwinCACertPath  = "/etc/cfgms/controller-ca.crt"
+	darwinLogDir      = "/usr/local/var/log/cfgms"
 )
 
 // platformCACertPath returns the path where the CA cert is written, respecting
@@ -43,6 +44,15 @@ func platformCACertPath() string {
 		return filepath.Join(prefix, darwinCACertPath)
 	}
 	return darwinCACertPath
+}
+
+// platformLogDir returns the steward log directory, respecting
+// CFGMS_INSTALL_PREFIX for test isolation.
+func platformLogDir() string {
+	if prefix := os.Getenv("CFGMS_INSTALL_PREFIX"); prefix != "" {
+		return filepath.Join(prefix, darwinLogDir)
+	}
+	return darwinLogDir
 }
 
 func newManager(binaryPath string) Manager {
@@ -222,6 +232,9 @@ func (m *darwinManager) Uninstall(purge bool) error {
 	if err := purgeRegistrationToken(purge); err != nil {
 		return err
 	}
+	if err := purgeLogOutbox(purge, platformLogDir()); err != nil {
+		return err
+	}
 
 	if purge {
 		if err := m.purgeInstalledBinaries(); err != nil {
@@ -344,7 +357,7 @@ func generateLaunchdPlist(tokenFilePath, controllerURL string) string {
   <key>EnvironmentVariables</key>
   <dict>
     <key>CFGMS_LOG_DIR</key>
-    <string>/usr/local/var/log/cfgms</string>
+    <string>%s</string>
     <key>CFGMS_SECURITY_PROFILE</key>
     <string>public-beta</string>
   </dict>
@@ -354,5 +367,5 @@ func generateLaunchdPlist(tokenFilePath, controllerURL string) string {
   <string>/var/log/cfgms-steward.log</string>
 </dict>
 </plist>
-`, darwinServiceName, darwinLauncherPath, darwinLauncherRoot, childArgs)
+`, darwinServiceName, darwinLauncherPath, darwinLauncherRoot, childArgs, darwinLogDir)
 }

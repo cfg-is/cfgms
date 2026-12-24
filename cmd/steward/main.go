@@ -1190,7 +1190,8 @@ func runStandaloneOrStop(ctx context.Context, configPath string, waitErr error, 
 // runStandalone runs the steward in standalone mode from the --config file at
 // configPath until ctx is cancelled, then stops it.
 func runStandalone(ctx context.Context, configPath string, logger logging.Logger) error {
-	// No controller will ask for this run's log.
+	// No controller takes this run's log. From here on it is only counted, so that
+	// a controller this host connects to later knows that entries are missing.
 	stewardLogFrom(ctx).close()
 	legacyLogger := logging.GetLogger()
 	s, err := steward.NewStandalone(configPath, legacyLogger)
@@ -1290,8 +1291,9 @@ func buildUninstallCommand() *cobra.Command {
 		Use:   "uninstall",
 		Short: "Stop and remove the OS service",
 		Long: `Uninstall stops the running cfgms-steward service and removes the service
-definition from the OS service manager. With --purge the installed binary and
-the registration token file are also deleted. A plain uninstall keeps the token
+definition from the OS service manager. With --purge the installed binary, the
+registration token file and the log that was not sent to the controller yet are
+also deleted. A plain uninstall keeps the token
 file so a reinstall (for example after image preparation) can register again.
 
 Requires elevated privileges (Administrator on Windows, root on Linux/macOS).`,
@@ -1300,7 +1302,7 @@ Requires elevated privileges (Administrator on Windows, root on Linux/macOS).`,
 		},
 	}
 
-	cmd.Flags().BoolVar(&purge, "purge", false, "Also remove the installed binary and the registration token file")
+	cmd.Flags().BoolVar(&purge, "purge", false, "Also remove the installed binary, the registration token file and the unsent log")
 
 	return cmd
 }

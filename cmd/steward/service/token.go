@@ -11,6 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/cfgis/cfgms/features/steward/logoutbox"
 )
 
 // validateToken rejects registration tokens that contain whitespace or control
@@ -55,6 +57,21 @@ func purgeRegistrationToken(purge bool) error {
 	fmt.Printf("Removing %s...\n", path)
 	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("failed to remove registration token file %s: %w", path, err)
+	}
+	return nil
+}
+
+// purgeLogOutbox removes the log that the controller does not have yet from below
+// logDir when purge is true. It belongs to the identity of this install; the
+// local log files stay. A link in its place is removed, not followed.
+func purgeLogOutbox(purge bool, logDir string) error {
+	if !purge {
+		return nil
+	}
+	path := filepath.Join(logDir, logoutbox.DirName)
+	fmt.Printf("Removing %s...\n", path)
+	if err := os.RemoveAll(path); err != nil {
+		return fmt.Errorf("failed to remove the unsent log %s: %w", path, err)
 	}
 	return nil
 }

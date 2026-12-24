@@ -86,6 +86,22 @@ func TestPurgeRegistrationToken(t *testing.T) {
 	assert.NoError(t, purgeRegistrationToken(true), "missing file is not an error")
 }
 
+func TestPurgeLogOutbox(t *testing.T) {
+	logDir := t.TempDir()
+	stored := filepath.Join(logDir, "outbox", "steward", "0000000000000001.log")
+	local := filepath.Join(logDir, "cfgms.log")
+	require.NoError(t, os.MkdirAll(filepath.Dir(stored), 0700))
+	require.NoError(t, os.WriteFile(stored, []byte("x"), 0600))
+	require.NoError(t, os.WriteFile(local, []byte("x"), 0600))
+
+	require.NoError(t, purgeLogOutbox(false, logDir))
+	assert.FileExists(t, stored, "a plain uninstall keeps it")
+	require.NoError(t, purgeLogOutbox(true, logDir))
+	assert.NoDirExists(t, filepath.Join(logDir, "outbox"))
+	assert.FileExists(t, local, "the local log stays")
+	assert.NoError(t, purgeLogOutbox(true, logDir), "a missing directory is not an error")
+}
+
 func TestPurgeRegistrationTokenRemovalError(t *testing.T) {
 	t.Setenv("CFGMS_INSTALL_PREFIX", t.TempDir())
 	path := platformTokenFilePath()

@@ -718,6 +718,9 @@ func (m *windowsManager) Uninstall(purge bool) error {
 	if err := purgeRegistrationToken(purge); err != nil {
 		return err
 	}
+	if err := purgeLogOutbox(purge, platformLogDir()); err != nil {
+		return err
+	}
 
 	if purge {
 		if err := m.purgeInstalledBinaries(); err != nil {
