@@ -28,6 +28,34 @@ func TestLockedRunParameters_InputsAndDefaultsOnly(t *testing.T) {
 	assert.Empty(t, LockedRunParameters(nil, nil))
 }
 
+// A person's run splits into the values the person signs (run inputs and static
+// defaults) and the names of the DNA-bound parameters the controller fills at
+// dispatch: every DNA-bound parameter (dna_path or admin binding) given no run input,
+// whether or not it has a default, so the steward is given the same value an
+// unsigned run gets. A DNA-bound parameter given a run input is signed.
+func TestPersonRunParameters_SplitsSignedAndControllerFilled(t *testing.T) {
+	meta := &ScriptMetadata{Parameters: []ScriptParameter{
+		{Name: "zone", Required: true},
+		{Name: "level", Default: 3},
+		{Name: "site", DNAPath: "network.site_code", Default: "hq"},
+		{Name: "owner", DNAPath: "owner.name", Required: true},
+		{Name: "region", DNAPath: "geo.region"},
+		{Name: "rack", Default: "r1"},
+		{Name: "unset"},
+	}}
+	bindings := map[string]string{"rack": "dc.rack", "undeclared": "x.y"}
+	signed, controller := PersonRunParameters(meta, bindings, map[string]string{"zone": "eu", "region": "emea", "extra": "x"})
+	assert.Equal(t, map[string]string{"zone": "eu", "level": "3", "region": "emea", "extra": "x"}, signed)
+	assert.Equal(t, []string{"owner", "rack", "site"}, controller, "sorted; a binding of an undeclared name binds nothing")
+
+	signed, controller = PersonRunParameters(&ScriptMetadata{Parameters: []ScriptParameter{{Name: "zone"}}}, nil, map[string]string{"zone": "eu"})
+	assert.Equal(t, map[string]string{"zone": "eu"}, signed)
+	assert.Nil(t, controller, "no DNA-bound parameter: no controller-filled names")
+	signed, controller = PersonRunParameters(nil, nil, nil)
+	assert.Empty(t, signed)
+	assert.Nil(t, controller)
+}
+
 func TestDeclaresDNABoundParameter(t *testing.T) {
 	plain := &ScriptMetadata{Parameters: []ScriptParameter{{Name: "zone"}}}
 	assert.False(t, DeclaresDNABoundParameter(plain, nil))

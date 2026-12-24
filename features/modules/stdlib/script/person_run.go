@@ -12,8 +12,9 @@ import (
 // signature over a run now of a library script (Epic #6900), as JSON of a
 // PersonRunSignature. Only the workflow run step writes it, on the entries of a
 // person's top-level run now of the script's own script-run workflow. The
-// dispatcher reads it only for a locked target, and then sends the proof under the
-// steward's run-signature params, never under the publisher signature params.
+// dispatcher reads it for every target, sends the proof under the steward's
+// run-signature params, never under the publisher signature params, and never
+// re-queues an entry that records it.
 const MetaPersonRunSignature = "person_run_signature"
 
 // PersonRunSignature is what one queue entry records about the person's run

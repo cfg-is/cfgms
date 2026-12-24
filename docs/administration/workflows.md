@@ -464,9 +464,10 @@ or `publish refused at finish (status 409): VERSION_CHANGED: …`.
 
 A library script runs only as a step of a workflow run: the controller has no other route
 that starts one and refuses to queue one from any other path. Running a library script now
-is one act with one tap: one request runs the script version's one-step workflow
-(`script-run-<script id>`, numbered as the script version, whose one script step runs
-exactly that script version). The devices (`targets`, a selector inside the run tenant)
+is one act: the person signs the run (one passkey tap, or a signature with their operator
+signing certificate), then one request that carries the signature runs the script
+version's one-step workflow (`script-run-<script id>`, numbered as the script version,
+whose one script step runs exactly that script version). The devices (`targets`, a selector inside the run tenant)
 and the parameter values (`param_<name>`, literal values of the parameters the script
 version declares) are given with each run; they are never part of the workflow.
 
@@ -499,22 +500,52 @@ either does. On the controller the flow is:
    only, as the library read that picks the script does (`GET /api/v1/scripts`: `script:admin`,
    or `workflow:execute` for the run-pick view of id, name, description, shell, version and
    parameters, with no script content).
-2. Run it: `POST /api/v1/workflows/script-run-<id>/execute` with
-   `{"version": "<version>", "inputs": {"targets": "tag:web", "param_zone": "eu"}}`
-   (`workflow:execute`; no `workflow:write` or `workflow:publish`). A person takes a tap; a
-   scoped API key that holds `workflow:execute` runs it with no tap, and its run is never
-   operator-origin. `version` is the exact script version; it need not be the latest. Send
-   the `content_hash` step 1 answered (`cfg` and the web console do): when the content the
-   script version builds has changed since, the run is refused (`409`
-   `CONTENT_HASH_MISMATCH`). A version no person published with a tap is refused (`409`
-   `VERSION_NOT_PUBLISHED`) and nothing starts.
-3. The execution's `run_id` variable names the run; read its status and per-device
+2. A person signs the run. A client sends the same version, parameter values and target
+   selector, as `{"selector": "tag:web", "library_run": {"script_id": "<id>", "version":
+   "<version>", "parameters": {"zone": "eu"}}}`, to `POST /api/v1/operator-payload/sign/begin`
+   and `sign/finish` to sign with a passkey, or to
+   `POST /api/v1/operator-payload/library-run/envelope` to get the envelope and sign it
+   locally with the person's operator signing certificate. Both take the same `?tenant=`
+   and `?origin=` as the execute. The envelope names the script version's exact bytes, the
+   parameter values, the names of the parameters the controller fills per device from DNA,
+   the matched stewards (the selector matches devices of the run tenant only, never of a
+   tenant below it), a single-use nonce and an expiry 5 minutes ahead. Signing needs
+   `operator-payload:sign` as well as `workflow:execute`.
+3. Run it: `POST /api/v1/workflows/script-run-<id>/execute` with
+   `{"version": "<version>", "inputs": {"targets": "tag:web", "param_zone": "eu"},
+   "run_signature": {...}}` (`workflow:execute`; no `workflow:write` or `workflow:publish`).
+   The signature is the person's one tap for the run: no separate presence tap is taken, and
+   a person's run without one is refused (`400` `RUN_SIGNATURE_REQUIRED`) and nothing starts.
+   A scoped API key that holds `workflow:execute` runs it with no tap and no signature, and
+   its run is never operator-origin. `version` is the exact script version; it need not be
+   the latest. Send the `content_hash` step 1 answered: when the content the script version
+   builds has changed since, the run is refused (`409` `CONTENT_HASH_MISMATCH`). A version no
+   person published with a tap is refused (`409` `VERSION_NOT_PUBLISHED`) and nothing starts.
+   A signature over another version, other values, other DNA bindings or other stewards
+   than the request's own is refused (`400` `RUN_SIGNATURE_NOT_VERIFIED`): the controller
+   checks the proof over the targets the request sends. A signature that names a device
+   that is not a device of the run tenant is refused (`400` `INVALID_RUN_SIGNATURE`). When
+   the `targets` selector of the run matches a device the signature does not name, the
+   run's step fails with nothing queued and the message says to sign the run again.
+   Every principal of a person channel (web session, `cfg` session, admin certificate)
+   must sign; one with no account cannot sign, so its run now is refused.
+4. The execution's `run_id` variable names the run; read its status and per-device
    results with `GET /api/v1/runs/{run_id}` and `GET /api/v1/runs/{run_id}/jobs`, and
    cancel it with `DELETE /api/v1/runs/{run_id}`. `workflow:read` and `workflow:execute`
    in the run tenant are enough for these three.
 
-Only a person's run now of a `script-run-<id>` workflow reaches a locked-down (tampered)
-steward: its script runs there, with no controller API answers. A trigger's run now, a
+Every steward a person's run now reaches verifies the person's signature itself before the
+script starts. A steward whose version cannot verify it is sent nothing, and its job ends
+`run_unsupported` (update the steward, then run again); a signature that expired before
+the run reached its steward ends the job `expired`, with the text that the signature
+expired, and nothing is sent. A person's run is never retried, even when the script is
+idempotent: the person signed one attempt, so a failed attempt ends the job with that
+attempt's result, and a copy of the run without the signature is never sent. A parameter
+the controller fills from DNA that a device has no value for is sent no value, and the
+steward runs the script without it, as a run no person signed would. Only a person's run now of
+a `script-run-<id>` workflow reaches a locked-down (tampered) steward: its script runs
+there, with no controller API answers, and only with the values the person signed (a
+script with a DNA-bound parameter the person gave no value does not run there). A trigger's run now, a
 schedule, an event, a grant and an API key never reach one, and neither does any other
 workflow. A fan-out never carries a `script-run-<id>` workflow (it is refused), so it has no such commands. A "person" is an
 account-bound principal. The script's relay gets the items on the script version's
@@ -538,14 +569,17 @@ During a rolling upgrade a controller node that predates this step fails the run
 reads whether the version runs now first; when it is not `published` it runs nothing.
 Otherwise it confirms the matched stewards (`--yes` for more than one), runs
 the workflow at that exact version with `--target` as `targets` and each `--param` as
-`param_<name>` (a tap), waits at most a minute for the execution to name its run, and
+`param_<name>`, waits at most a minute for the execution to name its run, and
 prints the run ID. `cfg steward run-status`, `run-result` and `run-cancel` then read and
 cancel that run as any other; `run-status` also names the workflow execution. `--target`
 selects devices inside the run tenant only; name a child tenant with `--tenant`, never
 in the selector. When more than one library of the run tenant's chain holds the script id,
 the read is refused (`409` `WORKFLOW_NAME_AMBIGUOUS`): `cfg` prints the holders and the
 `--origin <tenant>` that picks one, and nothing runs. `--origin` is sent on the read and on
-the run. `--skip-offline` is not available for a library script.
+the run. `--skip-offline` is not available for a library script. `cfg` signs the run before
+it starts it: by default with the person's operator signing credential (the library-run
+envelope, signed locally), or with a passkey (`--passkey` with `--authenticator`), and
+sends the signature with the run.
 
 `workflow:execute` in the run tenant is the only permission the run itself needs. A person
 who holds only that cannot list stewards (`steward:list`) or read the execution (`workflow:read`),
@@ -566,7 +600,7 @@ run-pick view.
 The script run panel (Scripts, then a row of the library table) shows whether the script
 version you picked runs now. Run script is enabled only for a published version: after
 you resolve the target count, the confirm step shows the script, its version and the
-count; Confirm run runs it (a tap), waits for its run, and shows the run's
+count; Confirm run signs the run with one passkey tap and runs it with that signature, waits for its run, and shows the run's
 status, per-device results and a Cancel run control. Runs a workflow started name the
 workflow in the run list and the run detail. Inline commands (Run command) stay
 outside workflows. When more than one library of the chain holds the script, the panel
