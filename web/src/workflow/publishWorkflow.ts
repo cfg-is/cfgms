@@ -16,6 +16,11 @@
  * caller's confirmCalls shows them to the publisher and the passkey prompt opens only
  * after the publisher continues. Finish reports the bindings it stored, which must
  * equal the ones begin listed, bindings_hash included.
+ *
+ * Begin's answer also names the published workflows this publish stops until each is
+ * published again (stopped_callers), or says it could not check
+ * (stopped_callers_unavailable). Either is shown by the same confirmCalls before the
+ * prompt. It does not refuse the publish.
  */
 import {
   ContentMismatchError,
@@ -43,11 +48,25 @@ export interface PublicationInfo {
   workflow_bindings: WorkflowBindingInfo[]
 }
 
+/** One published workflow version the publish stops until it is published again. */
+export interface StoppedCaller {
+  name: string
+  version: string
+  enabled_trigger: boolean
+}
+
+/** What the publish stops, in the order to publish again; unavailable: not fully checked. */
+export interface StoppedCallers {
+  callers: StoppedCaller[]
+  unavailable: boolean
+}
+
 /**
- * Shows the publisher the called workflow versions the signature also approves, before
- * the passkey prompt. Resolves true to continue to the prompt, false to stop.
+ * Shows the publisher the called workflow versions the signature also approves and the
+ * published workflows the publish stops, before the passkey prompt. Resolves true to
+ * continue to the prompt, false to stop.
  */
-export type ConfirmCalls = (calls: WorkflowBindingInfo[]) => Promise<boolean>
+export type ConfirmCalls = (calls: WorkflowBindingInfo[], stopped: StoppedCallers) => Promise<boolean>
 
 interface BeginResponse {
   assertion: {
@@ -63,6 +82,8 @@ interface BeginResponse {
   version: string
   content_hash: string
   workflow_bindings?: unknown
+  stopped_callers?: unknown
+  stopped_callers_unavailable?: unknown
 }
 
 // duplication:justified web/src/fleet/signAction.ts -- signAction.ts keeps its base64url
@@ -106,6 +127,23 @@ export function workflowBindingsFrom(value: unknown): WorkflowBindingInfo[] {
   return out
 }
 
+/* Reads begin's stopped callers; a controller that sends neither field stops none. */
+function stoppedCallersFrom(begin: BeginResponse): StoppedCallers {
+  const list: unknown[] = Array.isArray(begin.stopped_callers) ? begin.stopped_callers : []
+  const callers = list.flatMap((v) => {
+    const r = (typeof v === 'object' && v !== null ? v : {}) as Record<string, unknown>
+    const name = str(r.name)
+    const version = str(r.version)
+    return name === '' || version === '' ? [] : [{ name, version, enabled_trigger: r.enabled_trigger === true }]
+  })
+  return { callers, unavailable: begin.stopped_callers_unavailable === true }
+}
+
+/* Whether the publisher is to see something before the passkey prompt. */
+function needsConfirm(calls: WorkflowBindingInfo[], stopped: StoppedCallers): boolean {
+  return calls.length > 0 || stopped.callers.length > 0 || stopped.unavailable
+}
+
 function bindingKey(b: WorkflowBindingInfo): string {
   return JSON.stringify([b.name, b.version, b.content_hash, b.bindings_hash ?? ''])
 }
@@ -143,9 +181,9 @@ export function publicationFrom(value: unknown): PublicationInfo | null {
  * finish reports other called workflow versions than begin named, and
  * ControlHttpError for any refused request.
  *
- * When begin lists called workflow versions, confirmCalls is awaited before the
- * prompt; a false answer, or no confirmCalls, throws SignCancelledError and nothing is
- * prompted or finished.
+ * When begin lists called workflow versions or stopped callers, or says it could not
+ * check the latter, confirmCalls is awaited before the prompt; a false answer, or no
+ * confirmCalls, throws SignCancelledError and nothing is prompted or finished.
  */
 export async function publishWorkflow(
   name: string,
@@ -169,10 +207,11 @@ export async function publishWorkflow(
     throw new ContentMismatchError()
   }
 
-  // The signature also approves each called workflow version begin lists: the
-  // publisher sees them before the prompt opens.
+  // The signature also approves each called workflow version begin lists, and the
+  // publish stops each caller it names: the publisher sees them before the prompt opens.
   const calls = workflowBindingsFrom(begin.workflow_bindings)
-  if (calls.length > 0 && (confirmCalls === undefined || !(await confirmCalls(calls)))) {
+  const stopped = stoppedCallersFrom(begin)
+  if (needsConfirm(calls, stopped) && (confirmCalls === undefined || !(await confirmCalls(calls, stopped)))) {
     throw new SignCancelledError()
   }
 

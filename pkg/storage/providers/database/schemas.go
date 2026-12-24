@@ -2047,6 +2047,7 @@ func (s DatabaseSchemas) DropAllTables(ctx context.Context, db schemaExecutor) e
 		"DROP TABLE IF EXISTS sessions;",
 		"DROP TABLE IF EXISTS session_token_store;",
 		"DROP TABLE IF EXISTS session_proof_ids;",
+		"DROP TABLE IF EXISTS cfgms_trigger_schedule_claims;",
 		"DROP TABLE IF EXISTS cfgms_alert_states;",
 		"DROP TABLE IF EXISTS cfgms_workflow_approvals;",
 		"DROP TABLE IF EXISTS cfgms_report_templates;",
@@ -2123,6 +2124,23 @@ func (s DatabaseSchemas) CreateTriggersTable(ctx context.Context, db schemaExecu
 		if _, err := db.ExecContext(ctx, idx); err != nil {
 			return fmt.Errorf("failed to create cfgms_triggers index: %w", err)
 		}
+	}
+	return nil
+}
+
+// CreateTriggerScheduleClaimsTable creates cfgms_trigger_schedule_claims (Issue #6490):
+// the time, in Unix microseconds, through which a schedule's due times are claimed by a
+// controller node that fires them. It holds no tenant data, and the primary key serves
+// its only access, by trigger ID.
+func (s DatabaseSchemas) CreateTriggerScheduleClaimsTable(ctx context.Context, db schemaExecutor) error {
+	db = lockSafe(db)
+	ddl := `
+		CREATE TABLE IF NOT EXISTS cfgms_trigger_schedule_claims (
+			trigger_id         TEXT NOT NULL PRIMARY KEY,
+			claimed_through_us BIGINT NOT NULL
+		);`
+	if _, err := db.ExecContext(ctx, ddl); err != nil {
+		return fmt.Errorf("failed to create cfgms_trigger_schedule_claims table: %w", err)
 	}
 	return nil
 }

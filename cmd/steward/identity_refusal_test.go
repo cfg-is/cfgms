@@ -341,6 +341,26 @@ func TestIdentityLifecycle_ReadmissionFetchesConfiguration(t *testing.T) {
 	assert.Equal(t, []string{version}, h.endpoint.appliedVersions())
 }
 
+// The first fetch on the new data connection reaches the controller and is never
+// answered: the steward fetches again and applies the configuration.
+func TestIdentityLifecycle_UnansweredReadmissionFetchIsRepeated(t *testing.T) {
+	h, certs := newSigningHarness(t, "queue")
+	h.controller.setSigningCert(certs.current.pem())
+	original := h.revokeAndQueue(t)
+	version := h.endpoint.serveConfig(t, certs.current.signer)
+	fetched := len(h.endpoint.fetchSerials())
+	h.endpoint.leaveNextUnanswered()
+
+	renewed := h.approveAndReconnect(t, original)
+
+	require.Eventually(t, func() bool { return h.endpoint.unansweredLeft() == 0 },
+		20*time.Second, 50*time.Millisecond, "the first fetch reaches the controller")
+	require.Eventually(t, func() bool { return len(h.endpoint.appliedVersions()) > 0 },
+		40*time.Second, 50*time.Millisecond, "the configuration is fetched again and applied")
+	assert.Equal(t, []string{renewed}, h.endpoint.fetchSerials()[fetched:], "fetched on the new client certificate")
+	assert.Equal(t, []string{version}, h.endpoint.appliedVersions())
+}
+
 // The operator can repeat the re-admission when its signing replacement was
 // refused: a second one with the right certificate replaces the signing
 // certificates and renews the data connection again.

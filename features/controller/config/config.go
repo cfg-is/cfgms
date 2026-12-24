@@ -1610,26 +1610,46 @@ func envString(name string, dst func() *string) {
 	}
 }
 
+// materializeCertificate returns cfg.Certificate, creating an empty section when the
+// file set it to null. An empty section keeps certificate management off, as null does.
+// It has a server section, because the code that runs with management on reads it.
+func materializeCertificate(cfg *Config) *CertificateConfig {
+	if cfg.Certificate == nil {
+		cfg.Certificate = &CertificateConfig{Server: &ServerCertificateConfig{}}
+	}
+	return cfg.Certificate
+}
+
+// materializeServerCertificate returns the certificate.server section, creating it on
+// first use.
+func materializeServerCertificate(cfg *Config) *ServerCertificateConfig {
+	cc := materializeCertificate(cfg)
+	if cc.Server == nil {
+		cc.Server = &ServerCertificateConfig{}
+	}
+	return cc.Server
+}
+
 // applyEnvCertificateOverrides applies the CFGMS_CERT_* overrides.
 func applyEnvCertificateOverrides(cfg *Config) {
 	if enableCertMgmt := os.Getenv("CFGMS_CERT_ENABLE_MANAGEMENT"); enableCertMgmt != "" {
 		if val, err := strconv.ParseBool(enableCertMgmt); err == nil {
-			cfg.Certificate.EnableCertManagement = val
+			materializeCertificate(cfg).EnableCertManagement = val
 		}
 	}
 
-	envString("CFGMS_CERT_CA_PATH", func() *string { return &cfg.Certificate.CAPath })
-	envAtoi("CFGMS_CERT_RENEWAL_THRESHOLD_DAYS", func() *int { return &cfg.Certificate.RenewalThresholdDays })
-	envAtoi("CFGMS_CERT_SERVER_VALIDITY_DAYS", func() *int { return &cfg.Certificate.ServerCertValidityDays })
-	envAtoi("CFGMS_CERT_CLIENT_VALIDITY_DAYS", func() *int { return &cfg.Certificate.ClientCertValidityDays })
-	envString("CFGMS_CERT_SERVER_COMMON_NAME", func() *string { return &cfg.Certificate.Server.CommonName })
-	envString("CFGMS_CERT_SERVER_ORGANIZATION", func() *string { return &cfg.Certificate.Server.Organization })
+	envString("CFGMS_CERT_CA_PATH", func() *string { return &materializeCertificate(cfg).CAPath })
+	envAtoi("CFGMS_CERT_RENEWAL_THRESHOLD_DAYS", func() *int { return &materializeCertificate(cfg).RenewalThresholdDays })
+	envAtoi("CFGMS_CERT_SERVER_VALIDITY_DAYS", func() *int { return &materializeCertificate(cfg).ServerCertValidityDays })
+	envAtoi("CFGMS_CERT_CLIENT_VALIDITY_DAYS", func() *int { return &materializeCertificate(cfg).ClientCertValidityDays })
+	envString("CFGMS_CERT_SERVER_COMMON_NAME", func() *string { return &materializeServerCertificate(cfg).CommonName })
+	envString("CFGMS_CERT_SERVER_ORGANIZATION", func() *string { return &materializeServerCertificate(cfg).Organization })
 
 	// CFGMS_CERT_ARCHITECTURE: parsed for legacy detection only.
 	// Setting to "unified" triggers a startup error at ValidateCertificateArchitecture.
-	envString("CFGMS_CERT_ARCHITECTURE", func() *string { return &cfg.Certificate.Architecture })
+	envString("CFGMS_CERT_ARCHITECTURE", func() *string { return &materializeCertificate(cfg).Architecture })
 
-	envAtoi("CFGMS_CERT_SIGNING_VALIDITY_DAYS", func() *int { return &cfg.Certificate.SigningCertValidityDays })
+	envAtoi("CFGMS_CERT_SIGNING_VALIDITY_DAYS", func() *int { return &materializeCertificate(cfg).SigningCertValidityDays })
 
 	applyEnvPublicAPICertOverrides(cfg)
 }
@@ -1638,10 +1658,11 @@ func applyEnvCertificateOverrides(cfg *Config) {
 // override, creating the public API section on first use.
 func applyEnvPublicAPICertOverrides(cfg *Config) {
 	envString("CFGMS_CERT_PUBLIC_API_SOURCE", func() *string {
-		if cfg.Certificate.PublicAPI == nil {
-			cfg.Certificate.PublicAPI = &PublicAPICertConfig{}
+		cc := materializeCertificate(cfg)
+		if cc.PublicAPI == nil {
+			cc.PublicAPI = &PublicAPICertConfig{}
 		}
-		return &cfg.Certificate.PublicAPI.Source
+		return &cc.PublicAPI.Source
 	})
 }
 
@@ -1847,10 +1868,11 @@ func applyEnvClusterStorageOverrides(cfg *Config) {
 // OPENBAO_TOKEN or BAO_TOKEN environment variables, never from a config file.
 func applyEnvClusterCAOverrides(cfg *Config) {
 	clusterCA := func() *ClusterCAConfig {
-		if cfg.Certificate.ClusterCA == nil {
-			cfg.Certificate.ClusterCA = &ClusterCAConfig{}
+		cc := materializeCertificate(cfg)
+		if cc.ClusterCA == nil {
+			cc.ClusterCA = &ClusterCAConfig{}
 		}
-		return cfg.Certificate.ClusterCA
+		return cc.ClusterCA
 	}
 
 	if vaultAddr := os.Getenv("CFGMS_CLUSTER_CA_VAULT_ADDRESS"); vaultAddr != "" {

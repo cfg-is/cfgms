@@ -139,6 +139,20 @@ func TestTriggerAnswers_ErrorDetailFollowsTheNameRule(t *testing.T) {
 			assert.Contains(t, body, `"error_detail":"step \"tell-payroll\"`)
 		}
 	}
+	// A run now that does not start follows the same rule in its error.
+	runNow := func(p *Principal) string {
+		t.Helper()
+		rec := f.doTrigger(t, p, http.MethodPost, "/api/v1/triggers/deny/execute", map[string]string{})
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		assert.Contains(t, rec.Body.String(), `"status":"failed"`)
+		return rec.Body.String()
+	}
+	unnamed := runNow(relayOf(alice))
+	assert.NotContains(t, unnamed, "tell-payroll")
+	assert.Contains(t, unnamed, `"error":"`+trigger.FireReasonStepNotPermitted+`"`)
+	for _, p := range []*Principal{relayOf(reader), alice} {
+		assert.Contains(t, runNow(p), "tell-payroll")
+	}
 	record, err := f.ts.GetTrigger(context.Background(), "deny")
 	require.NoError(t, err)
 	assert.Contains(t, string(record.ConfigPayload), "tell-payroll")
