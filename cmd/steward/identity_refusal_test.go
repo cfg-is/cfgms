@@ -159,13 +159,14 @@ func oldSigningIdentity(certs signingCerts, stewardID, address, caPEM, serverCer
 
 // newSigningServer starts the harness's controller and stores, without
 // connecting, a steward identity from oldSigningIdentity and its client
-// certificate, valid for an hour.
+// certificate.
 func newSigningServer(t *testing.T, completeMode string) (*lifecycleHarness, signingCerts) {
 	t.Helper()
 	shortAdmissionWindow(t)
 	h, address, serverCertPEM := newLifecycleServer(t, completeMode, 3*time.Hour)
 	certs := newSigningCerts(t, h.controller.certMgr)
-	bundle := lifecycleBundle(t, h.controller, h.ks, address, serverCertPEM, time.Minute, time.Hour)
+	// Far from its renewal, so a request to the refresh endpoint is a re-admission.
+	bundle := lifecycleBundle(t, h.controller, h.ks, address, serverCertPEM, time.Minute, 29*24*time.Hour)
 	seedPooledCA(t, h.dir)
 	require.NotNil(t, buildClientCertManagerAtPath(h.dir, bundle.ClientCert, bundle.ClientKey, "", logging.NewLogger("error")))
 	// The controller keys a connection on the certificate's common name, which
@@ -204,7 +205,7 @@ func (h *lifecycleHarness) sendAdvertise(t *testing.T, signer signingCert, addre
 	t.Helper()
 	cmd := &cpTypes.Command{
 		ID: uuid.NewString(), Type: cpTypes.CommandAdvertiseTransportAddress,
-		StewardID: h.tc.GetStewardID(), TenantID: lifecycleTenant, Timestamp: time.Now(),
+		StewardID: h.endpoint.stewardID, TenantID: lifecycleTenant, Timestamp: time.Now(),
 		Params: map[string]interface{}{cpTypes.ParamTransportAddress: address},
 	}
 	signed, err := cpTypes.SignCommand(cmd, signer.signer)

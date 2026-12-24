@@ -60,7 +60,7 @@ import (
 	grpcCP "github.com/cfgis/cfgms/pkg/controlplane/providers/grpc"
 	cpTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	dataplaneInterfaces "github.com/cfgis/cfgms/pkg/dataplane/interfaces"
-	_ "github.com/cfgis/cfgms/pkg/dataplane/providers/grpc" // Register gRPC data plane provider
+	grpcDP "github.com/cfgis/cfgms/pkg/dataplane/providers/grpc"
 	dpTypes "github.com/cfgis/cfgms/pkg/dataplane/types"
 	pkgdna "github.com/cfgis/cfgms/pkg/dna"
 	"github.com/cfgis/cfgms/pkg/logging"
@@ -337,8 +337,8 @@ type TransportClient struct {
 	// publish. The steward version and launcher steps that follow run after it
 	// is released, and act only while configGen is unchanged. Taken through
 	// lockConfigApply, never with a command's context, after the config fetch
-	// and its signature check.
-	configApplyMu sync.Mutex
+	// and its signature check. Clients of one steward share it (hostApplyLock).
+	configApplyMu hostApplyLock
 	// configGen counts changes of the config in force (a config applied, a
 	// config removed). Written under configApplyMu.
 	configGen atomic.Uint64
@@ -528,9 +528,10 @@ type TransportClient struct {
 	launcherUpdatePathsOverride  *launcherupdate.Paths
 	launcherGuardSpawnerOverride launcherupdate.GuardSpawner
 
-	// dataPlaneProviderOverride, when set, replaces the registered gRPC data
-	// plane provider in Connect (TransportConfig.DataPlaneProvider).
-	dataPlaneProviderOverride dataplaneInterfaces.DataPlaneProvider
+	// dataPlane is this client's own data plane provider. No other client uses
+	// it, so starting and stopping it never touches the data connection of
+	// another client in the process.
+	dataPlane dataplaneInterfaces.DataPlaneProvider
 
 	// launcherPlaceMu serializes PlaceLauncher calls: one launcher placement
 	// at a time per steward process.
@@ -631,6 +632,9 @@ type TransportClient struct {
 	reportOnly       atomic.Bool
 	reportOnlyMu     sync.Mutex
 	tamperHandler    func(locked bool)
+	controllerLocked bool // a TamperState{locked: true} arrived
+	pullRefused      bool // report-only because of a refused pull, before any such lock
+	refusalLifted    bool // TamperState{locked: false} arrived after that
 	repairHandler    func(req cpTypes.RepairRequest)
 	lockedCmdHandler LockedCommandHandler
 	lockedTrust      *commands.LockedTrust
@@ -821,10 +825,10 @@ type TransportConfig struct {
 	LauncherUpdatePaths  *launcherupdate.Paths
 	LauncherGuardSpawner launcherupdate.GuardSpawner
 
-	// DataPlaneProvider, when set, is the gRPC data plane provider Connect uses
-	// instead of the process-wide registered one. A test that runs a controller
-	// and a steward in one process gives the steward its own instance, as a
-	// separate steward process has. Production deployments leave it nil.
+	// DataPlaneProvider, when set, is the data plane provider the client uses
+	// instead of a gRPC provider it creates for itself. The client starts and stops
+	// it, so it must not be shared with another client. A test sets it to observe
+	// the provider. Production deployments leave it nil.
 	DataPlaneProvider dataplaneInterfaces.DataPlaneProvider
 
 	// DNARefreshInterval is how often the connected steward re-collects and
@@ -1013,7 +1017,7 @@ func NewTransportClient(cfg *TransportConfig) (*TransportClient, error) {
 		upgradePublisherTrustStore:      cfg.UpgradePublisherTrustStore,
 		launcherUpdatePathsOverride:     cfg.LauncherUpdatePaths,
 		launcherGuardSpawnerOverride:    cfg.LauncherGuardSpawner,
-		dataPlaneProviderOverride:       cfg.DataPlaneProvider,
+		dataPlane:                       dataPlaneProviderFor(cfg),
 		// Self-exit after a pushed-upgrade swap only when a launcher is supervising
 		// this process (it sets EnvStewardLauncherManaged=1 on its child). (Issue #2003)
 		launcherManaged:     os.Getenv(version.EnvStewardLauncherManaged) == "1",
@@ -1023,6 +1027,7 @@ func NewTransportClient(cfg *TransportConfig) (*TransportClient, error) {
 	}
 	c.applyReportOnlyConfig(cfg)
 
+	c.configApplyMu.share(cfg.CertStoreDir)
 	return c, nil
 }
 
@@ -1211,26 +1216,10 @@ func (c *TransportClient) Connect(ctx context.Context) error {
 		return err
 	}
 
-	// Setup command handler
-	cmdHandler, err := c.setupCommandHandler(ctx, stewardID)
-	if err != nil {
-		return fmt.Errorf("failed to setup command handler: %w", err)
-	}
-
-	c.mu.Lock()
-	c.commandHandler = cmdHandler
-	c.mu.Unlock()
-
-	// Subscribe to commands via gRPC control plane provider
-	c.logger.Info("Subscribing to commands", "steward_id", logging.RedactedID(stewardID))
-	if err := controlPlane.SubscribeCommands(ctx, stewardID, func(ctx context.Context, sc *cpTypes.SignedCommand) error {
-		err := c.receiveCommand(ctx, sc, cmdHandler.HandleCommand)
-		// Reached only when the dispatch did not panic (a panic unwinds to the
-		// provider's recover), so a completed command clears the panic reason.
-		c.healthReasonRegistry().ClearIfCode(componentCommandHandle, healthReasonCodePanic)
+	if err := c.subscribeCommands(ctx, controlPlane, stewardID); err != nil {
+		// The caller gets no client to disconnect, only this error.
+		c.closeDataPlane(ctx)
 		return err
-	}); err != nil {
-		return fmt.Errorf("failed to subscribe to commands: %w", err)
 	}
 
 	c.mu.Lock()
@@ -1263,6 +1252,31 @@ func (c *TransportClient) Connect(ctx context.Context) error {
 	go c.startHeartbeat()
 
 	c.logger.Info("Connected to controller successfully via gRPC transport")
+	return nil
+}
+
+// subscribeCommands sets up the command handler and subscribes it to the commands
+// that arrive on controlPlane.
+func (c *TransportClient) subscribeCommands(ctx context.Context, controlPlane controlplaneInterfaces.ControlPlaneProvider, stewardID string) error {
+	cmdHandler, err := c.setupCommandHandler(ctx, stewardID)
+	if err != nil {
+		return fmt.Errorf("failed to setup command handler: %w", err)
+	}
+
+	c.mu.Lock()
+	c.commandHandler = cmdHandler
+	c.mu.Unlock()
+
+	c.logger.Info("Subscribing to commands", "steward_id", logging.RedactedID(stewardID))
+	if err := controlPlane.SubscribeCommands(ctx, stewardID, func(ctx context.Context, sc *cpTypes.SignedCommand) error {
+		err := c.receiveCommand(ctx, sc, cmdHandler.HandleCommand)
+		// Reached only when the dispatch did not panic (a panic unwinds to the
+		// provider's recover), so a completed command clears the panic reason.
+		c.healthReasonRegistry().ClearIfCode(componentCommandHandle, healthReasonCodePanic)
+		return err
+	}); err != nil {
+		return fmt.Errorf("failed to subscribe to commands: %w", err)
+	}
 	return nil
 }
 
@@ -3687,12 +3701,7 @@ func (c *TransportClient) disconnectLocked(ctx context.Context) func() {
 		c.eventEmitter.Close()
 	}
 
-	// Close data plane session
-	if c.dataPlaneSession != nil {
-		if err := c.dataPlaneSession.Close(ctx); err != nil {
-			c.logger.Warn("Failed to close data plane session", "error", err)
-		}
-	}
+	c.closeDataPlaneLocked(ctx)
 
 	// Stop control plane provider
 	if c.controlPlane != nil {
@@ -3711,11 +3720,6 @@ func (c *TransportClient) disconnectLocked(ctx context.Context) func() {
 // transportAddress over tlsConfig and opens the data plane session Connect keeps.
 func (c *TransportClient) connectDataPlane(ctx context.Context, transportAddress, stewardID string, tlsConfig *tls.Config) error {
 	c.logger.Info("Initializing gRPC data plane provider", "addr", transportAddress)
-	dpProvider := c.dataPlaneProvider()
-	if dpProvider == nil {
-		return fmt.Errorf("gRPC data plane provider not registered")
-	}
-
 	dpCfg := map[string]interface{}{
 		"mode":        "client",
 		"server_addr": transportAddress,
@@ -3726,17 +3730,17 @@ func (c *TransportClient) connectDataPlane(ctx context.Context, transportAddress
 	}
 	dpCfg["tls_config"] = tlsConfig
 
-	if err := dpProvider.Initialize(ctx, dpCfg); err != nil {
+	if err := c.dataPlane.Initialize(ctx, dpCfg); err != nil {
 		return fmt.Errorf("failed to initialize gRPC data plane provider: %w", err)
 	}
 
-	if err := dpProvider.Start(ctx); err != nil {
+	if err := c.dataPlane.Start(ctx); err != nil {
 		return fmt.Errorf("failed to start gRPC data plane provider: %w", err)
 	}
 
-	session, err := dpProvider.Connect(ctx, "")
+	session, err := c.dataPlane.Connect(ctx, "")
 	if err != nil {
-		return fmt.Errorf("failed to establish data plane session: %w", err)
+		return errors.Join(fmt.Errorf("failed to establish data plane session: %w", err), c.dataPlane.Stop(ctx))
 	}
 
 	c.mu.Lock()
@@ -3747,13 +3751,38 @@ func (c *TransportClient) connectDataPlane(ctx context.Context, transportAddress
 	return nil
 }
 
-// dataPlaneProvider returns the data plane provider Connect uses: the
-// configured one, else the process-wide registered gRPC provider.
-func (c *TransportClient) dataPlaneProvider() dataplaneInterfaces.DataPlaneProvider {
-	if c.dataPlaneProviderOverride != nil {
-		return c.dataPlaneProviderOverride
+// dataPlaneProviderFor returns the data plane provider of a client built from
+// cfg: the configured one, else a new gRPC provider.
+func dataPlaneProviderFor(cfg *TransportConfig) dataplaneInterfaces.DataPlaneProvider {
+	if cfg.DataPlaneProvider != nil {
+		return cfg.DataPlaneProvider
 	}
-	return dataplaneInterfaces.GetProvider("grpc")
+	return grpcDP.New()
+}
+
+// closeDataPlane is closeDataPlaneLocked for a caller that does not hold c.mu.
+func (c *TransportClient) closeDataPlane(ctx context.Context) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.closeDataPlaneLocked(ctx)
+}
+
+// closeDataPlaneLocked closes the data plane session and stops the provider, which
+// closes its connection to the controller. It does nothing when no data plane was
+// started. The caller holds c.mu.
+func (c *TransportClient) closeDataPlaneLocked(ctx context.Context) {
+	if c.dataPlaneSession != nil {
+		if err := c.dataPlaneSession.Close(ctx); err != nil {
+			c.logger.Warn("Failed to close data plane session",
+				"error", logging.SanitizeLogValue(err.Error()))
+		}
+	}
+	if c.dataPlane != nil {
+		if err := c.dataPlane.Stop(ctx); err != nil {
+			c.logger.Warn("Failed to stop data plane provider",
+				"error", logging.SanitizeLogValue(err.Error()))
+		}
+	}
 }
 
 // IsConnected returns whether the client is connected.
@@ -3967,10 +3996,6 @@ func (c *TransportClient) redialDataPlaneLocked(ctx context.Context) error {
 	if err := c.dataPlaneRefusal(); err != nil {
 		return err
 	}
-	dpProvider := c.dataPlaneProvider()
-	if dpProvider == nil {
-		return fmt.Errorf("gRPC data plane provider not registered")
-	}
 	tlsConfig, err := c.createTLSConfig()
 	if err != nil {
 		return fmt.Errorf("create TLS config: %w", err)
@@ -3978,7 +4003,7 @@ func (c *TransportClient) redialDataPlaneLocked(ctx context.Context) error {
 	c.mu.RLock()
 	transportAddress, stewardID := c.transportAddress, c.stewardID
 	c.mu.RUnlock()
-	if err := dpProvider.Stop(ctx); err != nil {
+	if err := c.dataPlane.Stop(ctx); err != nil {
 		return fmt.Errorf("stop data plane provider: %w", err)
 	}
 	if err := c.connectDataPlane(ctx, transportAddress, stewardID, tlsConfig); err != nil {
@@ -3986,7 +4011,7 @@ func (c *TransportClient) redialDataPlaneLocked(ctx context.Context) error {
 	}
 	if err := c.dataPlaneRefusal(); err != nil {
 		c.dropDataPlaneSession()
-		return errors.Join(err, dpProvider.Stop(ctx))
+		return errors.Join(err, c.dataPlane.Stop(ctx))
 	}
 	return nil
 }
