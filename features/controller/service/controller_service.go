@@ -1877,7 +1877,8 @@ func (s *ControllerService) noteHeartbeatWritten(stewardID, version string) {
 //     durable storage; the supplied tenantID is used only as a fallback and is
 //     never preferred over a storage-derived value. DNA is persisted (mirroring
 //     RegisterSteward) so the entry survives a later controller restart.
-//   - Present: refresh LastHeartbeat and promote registered or lost -> active.
+//   - Present: refresh LastHeartbeat and promote registered or lost -> active. A status
+//     that contact does not end is promoted too when the durable record no longer holds one.
 //   - Both: the connect is written to the durable record as a heartbeat (recordConnect).
 //
 // Idempotent: repeated calls do not duplicate the entry.
@@ -1906,12 +1907,14 @@ func (s *ControllerService) EnsureSteward(stewardID, tenantID, status string) {
 		durableDNA, dnaUnread = s.lookupDurableDNA(stewardID)
 	}
 
+	// The entry's status is taken before the record is read: see refreshEnsuredLocked.
+	entryStatus := s.entryStatus(stewardID)
 	durable := s.durableStatus(stewardID)
 	status, tampered := connectStatus(status, durable, haveDurable)
 
 	s.mu.Lock()
 	if existing, ok := s.stewards[stewardID]; ok {
-		persist := refreshEnsuredLocked(existing, now, tampered, durable)
+		persist := refreshEnsuredLocked(existing, now, tampered, entryStatus, durable)
 		s.mu.Unlock()
 
 		// Persist the status promotion and last-seen to the durable fleet store so
@@ -1982,8 +1985,8 @@ func connectStatus(asserted string, durable business.StewardStatus, haveDurable 
 
 // activeOnContact reports whether a registry entry in status becomes active when
 // its steward connects or heartbeats: a status not set yet, registered, or lost
-// (an entry loaded at startup carries the durable lost). Every other status was
-// set by an operator or a tamper alarm and stays.
+// (an entry loaded at startup carries the durable lost). Every other status but active
+// was set by an operator or a tamper alarm and stays (heldOnContact).
 func activeOnContact(status string) bool {
 	switch business.StewardStatus(status) {
 	case "", business.StewardStatusRegistered, business.StewardStatusLost:
@@ -1993,20 +1996,44 @@ func activeOnContact(status string) bool {
 	}
 }
 
+// heldOnContact reports whether a steward in status keeps it when it connects or
+// heartbeats: every status but active and those activeOnContact names. The node that sets
+// or ends such a status writes the durable record first and then its own entry, so the
+// entry of another node can still hold it after the record does not. Only a registration
+// held as quarantined has no record: it gets one when it is claimed.
+func heldOnContact(status string) bool {
+	return status != string(business.StewardStatusActive) && !activeOnContact(status)
+}
+
+// entryStatus returns the status of the steward's entry on this node, "" when there is
+// no entry.
+func (s *ControllerService) entryStatus(stewardID string) string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if info, ok := s.stewards[stewardID]; ok {
+		return info.Status
+	}
+	return ""
+}
+
 // refreshEnsuredLocked applies an authenticated connect to the steward's
 // existing registry entry: last heartbeat and contact, the tampered status when the durable
-// record is tampered, and registered or lost -> active promotion. It reports
+// record is tampered, and registered or lost -> active promotion. An entry that holds a
+// status contact does not end is promoted too when the record (status durable) holds none:
+// another node ended it. That needs seen, the entry's status from before the record was
+// read, to be its status still: a status set since is newer than durable. It reports
 // whether the durable record must become active too: the entry was promoted, or the
-// record (status durable) is lost, which a steward that went silent while this node
-// ran is in its record only. The caller holds s.mu.
-func refreshEnsuredLocked(existing *StewardInfo, now time.Time, tampered bool, durable business.StewardStatus) (persist bool) {
+// record is lost, which a steward that went silent while this node ran is in its record
+// only. The caller holds s.mu.
+func refreshEnsuredLocked(existing *StewardInfo, now time.Time, tampered bool, seen string, durable business.StewardStatus) (persist bool) {
 	existing.LastHeartbeat = now
 	existing.LastContact = now
 	if tampered {
 		existing.Status = string(business.StewardStatusTampered)
 	}
 	persist = durable == business.StewardStatusLost
-	if activeOnContact(existing.Status) {
+	endedElsewhere := durable != "" && !heldOnContact(string(durable)) && existing.Status == seen
+	if activeOnContact(existing.Status) || (endedElsewhere && heldOnContact(existing.Status)) {
 		existing.Status = "active"
 		persist = true
 	}
@@ -2888,7 +2915,9 @@ func fleetTenantFallback(tenantID, dnaRecordTenant string, mappingReadable bool)
 // (StewardInfo.LastContact), and the durable record rec (nil when there is none). The
 // record may have been written after this node's entry was last refreshed, so it decides
 // when it holds a status that contact does not end (tampered, or one an operator set),
-// when the entry is lost, which a connect to a peer node ends in the record only, and
+// when the entry holds one that the record does not, because another node ended it (a
+// re-admission, a tamper restore, the claim of an approved registration), when the entry
+// is lost, which a connect to a peer node ends in the record only, and
 // when the entry is registered or active but the steward went silent, which is written
 // to the record only, by the node that served it or by heartbeat.LostSweep
 // (recordedLostSince). It also decides when the entry is registered and the record is
@@ -2897,10 +2926,7 @@ func FleetStatus(local string, lastContact time.Time, rec *business.StewardRecor
 	if rec == nil || rec.Status == "" {
 		return local
 	}
-	if local == string(business.StewardStatusLost) {
-		return string(rec.Status)
-	}
-	if rec.Status != business.StewardStatusActive && !activeOnContact(string(rec.Status)) {
+	if local == string(business.StewardStatusLost) || heldOnContact(local) || heldOnContact(string(rec.Status)) {
 		return string(rec.Status)
 	}
 	switch business.StewardStatus(local) {

@@ -6087,3 +6087,33 @@ func TestStewards_HostileLauncherFragmentCannotOverrideValidatedValues(t *testin
 		}
 	}
 }
+
+// failingTombstoneStore is a real steward store on which DeregisterSteward fails.
+type failingTombstoneStore struct{ business.StewardStore }
+
+func (failingTombstoneStore) DeregisterSteward(context.Context, string) error {
+	return errors.New("store unavailable")
+}
+
+// TestHandleDecommissionSteward_FailedTombstoneDoesNotAdmitQuarantined: a quarantined
+// steward has no record, so its decommission writes one before the tombstone. When the
+// tombstone write then fails, that record must not make the steward a registered one.
+func TestHandleDecommissionSteward_FailedTombstoneDoesNotAdmitQuarantined(t *testing.T) {
+	server := setupTestServer(t)
+	st, _ := newTestStewardDurableStore(t)
+	server.SetStewardStore(failingTombstoneStore{st})
+	server.controllerService.SetStewardStore(st)
+	const id = "s-quarantined"
+	require.NoError(t, server.controllerService.RegisterSteward(id, "test-tenant", "addr", "quarantined"))
+
+	rec := deleteDecommissionSteward(server, id)
+	require.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
+
+	info, ok := server.fleetStewardInfo(context.Background(), id)
+	require.True(t, ok)
+	assert.Equal(t, "deregistered", info.Status)
+
+	server.SetStewardStore(st)
+	rec = deleteDecommissionSteward(server, id)
+	assert.Equal(t, http.StatusOK, rec.Code, "a retry completes the decommission: %s", rec.Body.String())
+}
