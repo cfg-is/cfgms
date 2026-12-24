@@ -5,6 +5,7 @@ package config
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"testing"
@@ -1506,4 +1507,95 @@ func TestLoadConfiguration_RecordsLoadedBootConfig(t *testing.T) {
 	_, err := LoadConfiguration(path)
 	require.NoError(t, err)
 	assert.True(t, security.IsProtectedBootConfigPath(path))
+}
+
+func TestFindCandidate(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "steward.cfg")
+	require.NoError(t, os.WriteFile(file, nil, 0o600))
+
+	t.Run("present", func(t *testing.T) {
+		found, err := findCandidate(file)
+		require.NoError(t, err)
+		assert.True(t, found)
+	})
+	for name, path := range map[string]string{
+		"absent file":                filepath.Join(dir, "other.cfg"),
+		"absent directory":           filepath.Join(dir, "none", "steward.cfg"),
+		"parent is a regular file":   filepath.Join(file, "steward.cfg"),
+		"ancestor is a regular file": filepath.Join(file, ".config", "steward.cfg"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			found, err := findCandidate(path)
+			require.NoError(t, err)
+			assert.False(t, found)
+		})
+	}
+
+	unreachable := func(t *testing.T, path string) {
+		t.Helper()
+		found, err := findCandidate(path)
+		assert.False(t, found)
+		require.Error(t, err)
+		assert.NotErrorIs(t, err, ErrNoConfiguration)
+	}
+	t.Run("file is a link to a missing target", func(t *testing.T) {
+		link := filepath.Join(dir, "linked.cfg")
+		makeDanglingLink(t, link)
+		unreachable(t, link)
+	})
+	t.Run("directory is a link to a missing target", func(t *testing.T) {
+		link := filepath.Join(dir, "cfgms")
+		makeDanglingLink(t, link)
+		unreachable(t, filepath.Join(link, "steward.cfg"))
+	})
+	t.Run("ancestor is a link to a missing target", func(t *testing.T) {
+		link := filepath.Join(dir, "etc")
+		makeDanglingLink(t, link)
+		unreachable(t, filepath.Join(link, "cfgms", "steward.cfg"))
+	})
+	t.Run("directory is a link to an empty directory", func(t *testing.T) {
+		link := filepath.Join(dir, "mounted")
+		makeDirLink(t, t.TempDir(), link)
+		found, err := findCandidate(filepath.Join(link, "steward.cfg"))
+		require.NoError(t, err)
+		assert.False(t, found)
+	})
+}
+
+// makeDirLink links link to the directory target. On Windows it creates a
+// junction, which needs no privilege.
+func makeDirLink(t *testing.T, target, link string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		out, err := exec.Command("cmd", "/c", "mklink", "/J", link, target).CombinedOutput()
+		require.NoError(t, err, string(out))
+		return
+	}
+	require.NoError(t, os.Symlink(target, link))
+}
+
+// makeDanglingLink links link to a directory that is then removed.
+func makeDanglingLink(t *testing.T, link string) {
+	t.Helper()
+	target := filepath.Join(t.TempDir(), "not-mounted")
+	require.NoError(t, os.Mkdir(target, 0o750))
+	makeDirLink(t, target, link)
+	require.NoError(t, os.Remove(target))
+}
+
+// TestLoadConfiguration_ReachableFileWinsOverUnreachableOne keeps the search
+// order working when an earlier candidate cannot be reached.
+func TestLoadConfiguration_ReachableFileWinsOverUnreachableOne(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	makeDanglingLink(t, filepath.Join(dir, security.BootConfigFileNames()[0]))
+	_, err := LoadConfiguration("")
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, ErrNoConfiguration)
+
+	require.NoError(t, os.WriteFile(security.BootConfigFileName, []byte("steward:\n  id: from-second\n"), 0o600))
+	cfg, err := LoadConfiguration("")
+	require.NoError(t, err)
+	assert.Equal(t, "from-second", cfg.Steward.ID)
 }
