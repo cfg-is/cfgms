@@ -436,6 +436,27 @@ func TestSigningCertificateRecords_UnbindsAfterAnotherNodeChangedTheAccount(t *t
 	assert.Equal(t, "bound-on-second", acct.CertBindings[0].Serial)
 }
 
+func TestSigningCertificateRecords_UnbindsAfterTheRequestWasCancelled(t *testing.T) {
+	c := newSigningCertCluster(t)
+	fx := lodgeAndApprove(t, c.first.server, testRootTenantID, "collect-cancelled",
+		ApproveCredentialRequestBody{GrantPayloadSigningMarker: true})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c.first.failRecords().onStore = func() {
+		acct, err := c.second.server.getAccount(context.Background(), fx.accountUser)
+		require.NoError(t, err)
+		require.Len(t, acct.CertBindings, 1, "the certificate is bound before it is recorded")
+		cancel()
+	}
+
+	rec := collectCredentialRequestWithContext(ctx, t, c.first.server, fx.requestID, fx.collectSecret)
+	assert.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
+	require.ErrorIs(t, ctx.Err(), context.Canceled, "the request was cancelled before the record write failed")
+	acct, err := c.second.server.getAccount(context.Background(), fx.accountUser)
+	require.NoError(t, err)
+	assert.Empty(t, acct.CertBindings)
+}
+
 // fillCertBindings binds certificates to username until no further one can be bound.
 func (n signingCertNode) fillCertBindings(t *testing.T, username string) {
 	t.Helper()
