@@ -43,7 +43,7 @@ func TestInitializeRunManager_SingleNodeEncryptsTheCommandText(t *testing.T) {
 	secrets, err := api.NewSecretStore(cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = secrets.Close() })
-	manager := initializeRunManager(ctx, cfg, nil, nil, secrets, logging.NewNoopLogger())
+	manager := initializeRunManager(ctx, cfg, nil, nil, secrets, nil, logging.NewNoopLogger())
 	require.NotNil(t, manager)
 	t.Cleanup(func() { _ = manager.Close() })
 	queue := scriptmodule.NewExecutionQueue(scriptmodule.NewExecutionMonitor(), 0, scriptmodule.NewInMemoryQueueStore(), nil, 0)
@@ -258,7 +258,7 @@ func TestInitializeRunManager_OpensAnEncryptedCommandText(t *testing.T) {
 	t.Run("single node", func(t *testing.T) {
 		cfg, secrets := newConfig(t)
 		createGoldenRun(t, cfg.Storage.SQLitePath)
-		requireOpens(t, initializeRunManager(ctx, cfg, nil, nil, secrets, logging.NewNoopLogger()))
+		requireOpens(t, initializeRunManager(ctx, cfg, nil, nil, secrets, nil, logging.NewNoopLogger()))
 	})
 	t.Run("cluster", func(t *testing.T) {
 		dsn := isolatedQueueDatabaseDSN(t)
@@ -270,6 +270,6 @@ func TestInitializeRunManager_OpensAnEncryptedCommandText(t *testing.T) {
 		require.NoError(t, storageManager.GetScriptRunStore().CreateRun(ctx, &business.ScriptRun{
 			RunID: "run-golden", TenantID: "tenant-x", CreatedAt: time.Now(), Status: "completed", InlineContent: goldenRunText,
 		}))
-		requireOpens(t, initializeRunManager(ctx, cfg, storageManager, nil, secrets, logging.NewNoopLogger()))
+		requireOpens(t, initializeRunManager(ctx, cfg, storageManager, nil, secrets, nil, logging.NewNoopLogger()))
 	})
 }

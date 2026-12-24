@@ -40,8 +40,14 @@ func (k *queueKeys) sealRunText(runID, tenantID, text string) (string, error) {
 
 // NewSealedRunStoreSQL returns store with the command text of its runs encrypted.
 // secrets holds the controller secret the key is derived from; without it an
-// inline command run is not stored. Closing it closes store.
-func NewSealedRunStoreSQL(store *RunStoreSQL, secrets secretsif.SecretStore, logger logging.Logger) RunStore {
+// inline command run is not stored. The store also compacts its database file when that is
+// due; onCompaction, which may be nil, gets the start and the end of each compaction, on
+// the goroutine that compacts. Closing the store closes the one it wraps.
+func NewSealedRunStoreSQL(store *RunStoreSQL, secrets secretsif.SecretStore, logger logging.Logger, onCompaction func(CompactionEvent)) RunStore {
+	store.compactor.logger = loggerOrNoop(logger)
+	if onCompaction != nil {
+		store.compactor.observe = onCompaction
+	}
 	return newSealedRunStore(store, secrets, logger, defaultConversionPace)
 }
 
@@ -72,7 +78,7 @@ type sealedRunStore struct {
 func newSealedRunStore(store runTextStore, secrets secretsif.SecretStore, logger logging.Logger, pace conversionPace) *sealedRunStore {
 	logger = loggerOrNoop(logger)
 	s := &sealedRunStore{runTextStore: store, sealer: queueSealer{secrets: secrets, logger: logger}, logger: logger}
-	s.conversion = startConversion(pace, s.convertTexts, s.reportPass)
+	s.conversion = startConversion(pace, s.convertTexts, s.erase, s.reportPass)
 	return s
 }
 
@@ -183,7 +189,7 @@ func (s *sealedRunStore) reportPass(err error) {
 		s.logger.Info("Run store: a controller that cannot read encrypted command texts is still running; " +
 			"command texts are stored in the older form until it is gone")
 	case errors.As(err, new(*eraseError)):
-		s.logger.Warn("Run store: the stored command texts are encrypted, but the database file is not compacted yet",
+		s.logger.Warn("Run store: the database file is not compacted yet",
 			"error", logging.SanitizeLogValue(err.Error()))
 	default:
 		s.logger.Warn("Run store: stored command texts are not all encrypted yet",
@@ -191,8 +197,7 @@ func (s *sealedRunStore) reportPass(err error) {
 	}
 }
 
-// eraseError means that every stored text is encrypted and only the removal of the
-// replaced bytes from the database file is left.
+// eraseError means that the removal of the replaced bytes from the database file is left.
 type eraseError struct{ cause error }
 
 func (e *eraseError) Error() string { return e.cause.Error() }
@@ -218,14 +223,19 @@ func (s *sealedRunStore) convertTexts(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	switch err := s.eraseReplaced(ctx); {
-	case err == nil:
-		return failure
-	case failure != nil:
-		return errors.Join(failure, err)
-	default:
+	if failure != nil {
+		return errors.Join(failure, s.eraseReplaced(ctx))
+	}
+	return s.erase(ctx)
+}
+
+// erase removes what replaced texts left behind when that is due. Between the passes it
+// is called on its own, because a replaced trigger configuration makes it due as well.
+func (s *sealedRunStore) erase(ctx context.Context) error {
+	if err := s.eraseReplaced(ctx); err != nil {
 		return &eraseError{cause: err}
 	}
+	return nil
 }
 
 func (s *sealedRunStore) convertText(ctx context.Context, text business.ScriptRunText) error {

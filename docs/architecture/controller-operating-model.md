@@ -1646,19 +1646,56 @@ after (Issue #7273). `GET /runs/{id}` and the run list return the text as before
   its jobs and its results stay readable.
 - **Single node.** The SQLite run store writes encrypted texts. After an upgrade the
   controller converts the texts in the older form in the background, those of finished
-  runs included, and then compacts the database file (`VACUUM`) and empties the
-  write-ahead log, so the files keep no copy of a replaced text either. It looks again
-  every hour, or after 5 minutes when a pass failed. A row in `script_run_text_erase`
-  records that the compaction is due, so a restarted controller finishes it. Other
-  writes to the file wait while it is compacted, so only a file of at most 64 MiB is. A
-  transaction that reads before it writes, such as the rotation of a registration
-  token, fails in that time instead of waiting, changes nothing and can be repeated.
-  For a larger file the controller logs a warning once per start: its texts are
-  encrypted, and its free space may hold older bytes until SQLite reuses it. To compact
-  such a file, stop the controller and run
-  `sqlite3 -bail <file> "VACUUM; DELETE FROM script_run_text_erase;"`. A controller
-  of an older version that is started on the database again shows the stored envelope
-  instead of the text.
+  runs included, and looks again every hour, or after 5 minutes when a pass failed. A
+  controller of an older version that is started on the database again shows the stored
+  envelope instead of the text.
+- **Compaction (single node).** SQLite keeps replaced bytes in unused parts of the file,
+  so after a replacement the controller compacts the database file (`VACUUM`) and empties
+  the write-ahead log. It does this by itself, but not without enough disk space and not
+  for a file that it cannot copy in 4 minutes: until that changes, the replaced bytes stay
+  in the file, and the log and the audit trail say so.
+  - *When.* A row in `script_run_text_erase` records that a compaction is due. It is
+    removed once the file is compacted and the log is empty, so a restarted controller
+    finishes the work. The run store looks at the row every 5 minutes. An existing
+    database also gets the row once, when this version first opens it. A file of at most
+    64 MiB is compacted when the run store sees the row. A larger one is not compacted in
+    the first 10 minutes after the controller started, and then at most once in 24 hours
+    while it runs.
+  - *Other reads and writes.* Reading the file goes on. Writes to it wait, for up to 10
+    minutes, and are then stored. A request in a session (web UI, `cfg login`) writes to
+    the file when the session is checked and its token renewed, so it waits as well, also
+    when it only reads; the other requests of the session wait behind it. The server
+    sends no response after 15 seconds: the new token of such a request does not arrive,
+    and the user may have to sign in again. A write that is given a deadline fails at
+    that deadline instead of waiting on, except in the run store and the batch job store,
+    which take none. Every other use of the workflow triggers, reading and firing them
+    included, waits behind a trigger change that waits. An API client may stop waiting
+    before that; its change can still be stored afterwards. The workflow engine tries to
+    store the last state of a run again for 15 minutes, or until the controller stops.
+  - *Time limit.* A compaction that is still copying after 4 minutes, or when the
+    controller stops, ends and changes nothing. The last step, writing the copy back,
+    cannot be interrupted: the controller stops after it. A file that cannot be copied
+    in 4 minutes is not compacted.
+  - *Disk space.* The copy is made in SQLite's directory for temporary files (on Linux
+    and macOS `SQLITE_TMPDIR`, `TMPDIR`, `/var/tmp`, `/usr/tmp`, `/tmp` or the working
+    directory, the first one that is writable) and written back through the write-ahead
+    log beside the database. Each place needs the size of the database plus 10 percent, twice that when both are
+    on one file system (on Windows: under one drive letter). With less, the compaction is
+    not started. File systems that share their free space, such as two subvolumes, count as
+    two.
+  - *After a failure.* A file of at most 64 MiB is tried again after 5 minutes, a larger
+    one after 24 hours, or 10 minutes after a restart. If only the log could not be
+    emptied, that alone is repeated after 5 minutes.
+  - *Log and audit trail.* The log has the start and the end with the duration and the
+    sizes before and after, and a warning with the cause for a failure; for too little
+    space it names the free and the needed MiB. A compaction that ends because the
+    controller stops is logged as information. The audit trail has, in the system tenant,
+    `database_compaction_started` (`size_before_bytes`), `database_compaction_finished`
+    (also `size_after_bytes` and `duration_ms`) and `database_compaction_failed`
+    (`size_before_bytes`, `duration_ms` and `reason`: `disk_space`, `time_limit`,
+    `controller_stopped` or `error`). The entry of the start may have to wait until the
+    compaction is over. That the log could not be
+    emptied is in the log only.
 - **Cluster.** The shared run store follows the same rule as the queue: schema version
   2 reads encrypted texts and version 3 writes them, only while the database floor
   (`min_node_version`) is 2 or higher. Beside an older node, which would show the
@@ -1703,10 +1740,9 @@ other.
   database and the controller is restarted. The conversion ends before the storage manager closes.
 - **Single node.** The SQLite store writes the encrypted form at once. Replacing or
   deleting a configuration in the older form, by the conversion or by any other write,
-  sets the row in `script_run_text_erase`, so the next pass of the run store compacts the
-  database file as described for the
-  [command text](#command-text-in-the-run-store), within an hour. A replacement during
-  the compaction makes it due again.
+  sets the row in `script_run_text_erase`, and the controller compacts the database file
+  as described for the [command text](#command-text-in-the-run-store). It sees the row
+  within 5 minutes. A replacement during the compaction makes it due again.
 - **Cluster.** Schema version 4 reads the encrypted form and version 5 writes it, only
   while the database floor (`min_node_version`) is 4 or higher. Beside an older node a
   version 5 node writes the older form and converts nothing; it tries the floor again

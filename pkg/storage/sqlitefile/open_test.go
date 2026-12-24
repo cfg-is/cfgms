@@ -52,7 +52,7 @@ func TestOpen_InMemoryPinnedToOneConnection(t *testing.T) {
 			db := openForTest(t, dsn)
 
 			assert.Equal(t, 1, db.Stats().MaxOpenConnections)
-			assert.Equal(t, 15000, pragmaInt(t, ctx, db, "busy_timeout"))
+			assert.Equal(t, int(LockWait.Milliseconds()), pragmaInt(t, ctx, db, "busy_timeout"))
 
 			_, err := db.ExecContext(ctx, "CREATE TABLE t (v TEXT)")
 			require.NoError(t, err)
@@ -92,7 +92,7 @@ func TestOpen_FileDSNSetsLockWaitOnEveryConnection(t *testing.T) {
 				conns = append(conns, c)
 			}
 			for i, c := range conns {
-				assert.Equal(t, 15000, pragmaInt(t, ctx, c, "busy_timeout"), "connection %d", i)
+				assert.Equal(t, int(LockWait.Milliseconds()), pragmaInt(t, ctx, c, "busy_timeout"), "connection %d", i)
 			}
 			assert.Equal(t, 0, db.Stats().MaxOpenConnections)
 			assert.FileExists(t, path)
@@ -106,7 +106,7 @@ func TestOpen_BarePathWithQueryKeepsItsQuery(t *testing.T) {
 	path := filepath.Join(dir, "query.db")
 	db := openForTest(t, path+"?_pragma=foreign_keys(1)")
 
-	assert.Equal(t, 15000, pragmaInt(t, ctx, db, "busy_timeout"))
+	assert.Equal(t, int(LockWait.Milliseconds()), pragmaInt(t, ctx, db, "busy_timeout"))
 	assert.Equal(t, 1, pragmaInt(t, ctx, db, "foreign_keys"))
 	assert.FileExists(t, path)
 
@@ -125,7 +125,7 @@ func TestOpen_BarePathIsNotReadAsURI(t *testing.T) {
 
 	_, err := db.ExecContext(ctx, "CREATE TABLE t (v TEXT)")
 	require.NoError(t, err)
-	assert.Equal(t, 15000, pragmaInt(t, ctx, db, "busy_timeout"))
+	assert.Equal(t, int(LockWait.Milliseconds()), pragmaInt(t, ctx, db, "busy_timeout"))
 
 	entries, err := os.ReadDir(dir)
 	require.NoError(t, err)

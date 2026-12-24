@@ -2642,7 +2642,7 @@ func (w *apiWiring) wireDNAGraphRunAndRollback() error {
 
 	// Issue #1673: Wire run/job/execution model into API server.
 	// The run store opens a dedicated connection to the same SQLite database.
-	if runManager := initializeRunManager(context.Background(), s.cfg, s.storageManager, s.executionQueue, s.routerSecretStore, logger); runManager != nil {
+	if runManager := initializeRunManager(context.Background(), s.cfg, s.storageManager, s.executionQueue, s.routerSecretStore, compactionAudit(s.auditManager, logger), logger); runManager != nil {
 		s.runManager = runManager
 		w.openedStores.add(runManager.Close)
 		httpServer.SetRunManager(runManager, s.executionQueue)
@@ -4182,6 +4182,7 @@ func (s *Server) Stop() error {
 
 	s.logger.Info("Shutting down controller server")
 
+	s.stopDatabaseCompaction()
 	s.stopHealthServices()
 	s.stopApprovalAndSessions()
 	s.stopWorkflowEngineAndTriggers()
@@ -4199,6 +4200,14 @@ func (s *Server) Stop() error {
 	s.closeAPIServerAndStorage()
 
 	return nil
+}
+
+// stopDatabaseCompaction ends the background work of the run store. It comes first: the
+// steps after it write to the database file and would wait for a running compaction.
+func (s *Server) stopDatabaseCompaction() {
+	if s.runManager != nil {
+		s.runManager.StopConversion()
+	}
 }
 
 // stopHealthServices stops the health collector, system monitor and alert
@@ -6711,13 +6720,15 @@ func (s *Server) GetTransportListenAddr() string {
 // initializeRunManager opens a dedicated SQLite connection for the run store,
 // initializes the schema, and returns a run.Manager. Returns nil on failure so
 // the controller starts without run support rather than failing. secrets holds the
-// key the command text of a run is encrypted with.
+// key the command text of a run is encrypted with; onCompaction gets the start and the
+// end of each compaction of the SQLite file.
 func initializeRunManager(
 	ctx context.Context,
 	cfg *config.Config,
 	storageManager *interfaces.StorageManager,
 	executionQueue *scriptmodule.ExecutionQueue,
 	secrets secretsif.SecretStore,
+	onCompaction func(controllerrun.CompactionEvent),
 	logger logging.Logger,
 ) *controllerrun.Manager {
 	// Issue #4528: in cluster mode runs live in the shared database so a run
@@ -6750,7 +6761,7 @@ func initializeRunManager(
 	}
 
 	logger.Info("Run manager initialized", "sqlite_path", cfg.Storage.SQLitePath)
-	return controllerrun.NewManager(controllerrun.NewSealedRunStoreSQL(store, secrets, logger), executionQueue)
+	return controllerrun.NewManager(controllerrun.NewSealedRunStoreSQL(store, secrets, logger, onCompaction), executionQueue)
 }
 
 // initializeTagStore opens a SQLite-backed tag store at cfg.Storage.SQLitePath,
