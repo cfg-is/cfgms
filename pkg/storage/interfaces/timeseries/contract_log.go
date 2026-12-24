@@ -507,8 +507,10 @@ func (c *logContract) ageLimit(t *testing.T) {
 		return time.Now().After(short.Received.Add(limits.MaxAge))
 	}, 10*time.Second, 50*time.Millisecond)
 	assert.Empty(t, c.query(t, store, LogQuery{StewardID: id}))
+	gone := map[LogSource]LogSourceStatus{LogSourceSteward: {RemovedThrough: short.Time}}
+	assert.Equal(t, gone, c.status(t, store, id), "the status says what a query returns")
 	require.NoError(t, store.Append(context.Background(), LogBatch{StewardID: id}))
-	assert.Equal(t, map[LogSource]LogSourceStatus{LogSourceSteward: {RemovedThrough: short.Time}}, c.status(t, store, id))
+	assert.Equal(t, gone, c.status(t, store, id))
 }
 
 func (c *logContract) limitAcrossTenants(t *testing.T) {
@@ -605,6 +607,10 @@ func (c *logContract) invalidQueries(t *testing.T) {
 			require.ErrorIs(t, err, ErrInvalidLogQuery)
 			assert.Nil(t, entries)
 		})
+	}
+	for _, id := range []string{"", "s\x00", strings.Repeat("s", MaxLogIDLength+1)} {
+		_, err := store.Status(context.Background(), id)
+		require.ErrorIs(t, err, ErrInvalidLogQuery)
 	}
 }
 

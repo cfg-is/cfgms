@@ -124,20 +124,41 @@ func (s *Store) Append(ctx context.Context, batch timeseries.LogBatch) error {
 	return nil
 }
 
-// Status implements timeseries.LogStore.
+// Status implements timeseries.LogStore. Expired records that are still stored count as
+// removed, as they do for Query. One statement reads both tables, so that no write can
+// come between the counters and the records that are taken off them.
 func (s *Store) Status(ctx context.Context, stewardID string) (map[timeseries.LogSource]timeseries.LogSourceStatus, error) {
-	states, err := readStates(ctx, s.db, stewardID, "")
-	if err != nil {
-		return nil, s.fail("read steward log status", err)
+	if err := timeseries.ValidateLogStewardID(stewardID); err != nil {
+		return nil, err
 	}
-	status := make(map[timeseries.LogSource]timeseries.LogSourceStatus, len(states))
-	for source, st := range states {
+	status := map[timeseries.LogSource]timeseries.LogSourceStatus{}
+	err := queryRows(ctx, s.db, func(scan scanFunc) error {
+		var source string
+		var st state
+		var expired sql.NullInt64
+		if err := scan(&source, &st.through, &st.removed, &st.entries, &st.bytes, &expired); err != nil {
+			return err
+		}
+		if expired.Valid {
+			advance(&st.removed, expired.Int64)
+		}
 		status[timeseries.LogSource(source)] = timeseries.LogSourceStatus{
 			Through:        decodeTime(st.through),
 			RemovedThrough: decodeTime(st.removed),
 			Entries:        st.entries,
 			Bytes:          st.bytes,
 		}
+		return nil
+	}, `
+		SELECT s.source, s.through_us, s.removed_through_us,
+			s.entries - COALESCE(x.entries, 0), s.bytes - COALESCE(x.bytes, 0), x.newest_us
+		FROM `+StateTable+` AS s LEFT JOIN (
+			SELECT source, COUNT(*) AS entries, CAST(SUM(size) AS BIGINT) AS bytes, MAX(time_us) AS newest_us
+			FROM `+EntriesTable+` WHERE steward_id = $1 AND received_us < $2 GROUP BY source
+		) AS x ON x.source = s.source
+		WHERE s.steward_id = $1`, stewardID, s.cutoff())
+	if err != nil {
+		return nil, s.fail("read steward log status", err)
 	}
 	return status, nil
 }
