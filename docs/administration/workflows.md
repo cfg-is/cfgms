@@ -334,6 +334,24 @@ one. Finish is refused (`VERSION_CHANGED`) when, between begin and finish, a new
 of a called workflow was published or a called version was published again with other
 workflow bindings; publish again.
 
+**It names the callers the publish stops.** Publishing a version again with other workflow
+bindings stops each published caller that binds it, directly or through other workflows,
+until that caller is published again. Before it signs, the command prints them, in the
+order to publish them again, and marks the ones an enabled trigger pins, which would fail
+with nobody watching (on standard error with `--json`):
+
+```
+This publish stops these published callers until each is published again, in this order:
+  offboard-user 2.0.0
+  nightly-offboarding 1.0.0 (has an enabled trigger)
+```
+
+Publishing a caller again binds the highest published version, not deprecated, of each
+workflow it calls, which can be newer than the one it bound before; the command and the
+web builder show those versions before the tap. The publish is not refused for them.
+When the controller cannot check this, the command
+prints that it could not be checked.
+
 A run calls each workflow at the version its publication binds, from your tenant, never a
 later one; the bound version runs as a published version, and its own calls follow its own
 bindings. Every start of the calling version, by a person, a trigger, an automation grant
@@ -369,10 +387,14 @@ publication no longer verifies and a person's run of it is refused until a perso
 publishes it again; nothing binds it automatically. A version that calls no workflow is
 not affected.
 
-A version that is already published can be published again, through `cfg workflow
-publish` or Publish in the web builder; the new publication replaces the stored one. In
-the web builder, a version whose publication no longer verifies shows "Publication no
-longer counts" with the reason, and Publish is enabled so a person can publish it again.
+A version that is already published can be published again; the new publication replaces
+the stored one. `cfg workflow publish` publishes any published version again. The web
+builder offers "Publish again" for two: a version whose publication no longer verifies,
+which shows "Publication no longer counts" with the reason, and a version whose
+publication verifies and calls other workflows, to bind their newest published versions.
+It offers none for a verifying version that calls nothing, or while the check could not
+be made. When the new publication binds other versions, `cfg` and the web builder name the
+published callers it stops before the tap (see [`cfg workflow publish`](#cfg-workflow-publish)).
 
 #### Why a published version is refused
 
@@ -442,7 +464,9 @@ Workflow published
 There is one `Calls:` line per called workflow, and none for a version that calls no
 workflow. In the web console's workflow builder, Publish on a calling version first lists
 the called versions under "This also approves:" and opens the passkey prompt only after
-you continue; once published, the text next to the publication chip lists the same versions ("Calls
+you continue. The same confirmation lists the published workflows the publish stops,
+marking those with an enabled trigger, or says that this could not be checked; it opens
+for that even when the version calls nothing. Once published, the text next to the publication chip lists the same versions ("Calls
 collect-logs 1.4.0").
 
 A refusal from the controller exits non-zero and names the step, the HTTP status and the
