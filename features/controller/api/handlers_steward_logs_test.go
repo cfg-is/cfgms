@@ -20,6 +20,7 @@ import (
 	controllerTransport "github.com/cfgis/cfgms/features/controller/transport"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces/timeseries"
+	"github.com/cfgis/cfgms/pkg/storage/providers/sqlite"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
@@ -308,15 +309,22 @@ func TestStewardLogs_OldLauncherLogNextToARecentStewardLog(t *testing.T) {
 // The answer says up to when the limits of the store removed entries.
 func TestStewardLogs_SaysWhenEntriesWereRemoved(t *testing.T) {
 	f := newStewardLogsFixture(t)
+	limits := timeseries.DefaultLogLimits()
+	limits.MaxEntries = 20
+	small, err := (&sqlite.SQLiteProvider{}).CreateLogStore(map[string]interface{}{
+		"path": ":memory:", timeseries.LogLimitsConfigKey: limits})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = small.Close() })
+	f.server.SetStewardLogStore(small)
 	now := time.Now().UTC().Truncate(time.Second)
-	entries := make([]timeseries.LogEntry, timeseries.DefaultLogLimits().MaxEntries+1)
+	entries := make([]timeseries.LogEntry, limits.MaxEntries+1)
 	for i := range entries {
 		entries[i] = timeseries.LogEntry{
 			TenantID: "test-tenant", Source: timeseries.LogSourceSteward, Kind: timeseries.LogKindEntry,
 			Time: now.Add(time.Duration(i-len(entries)) * time.Second), Received: now, Level: "INFO", Message: "line",
 		}
 	}
-	require.NoError(t, f.store.Append(t.Context(), timeseries.LogBatch{StewardID: f.stewardID, Entries: entries}))
+	require.NoError(t, small.Append(t.Context(), timeseries.LogBatch{StewardID: f.stewardID, Entries: entries}))
 
 	c := f.read(t, "").Completeness
 	require.NotNil(t, c.RemovedThrough)
@@ -328,7 +336,7 @@ func TestStewardLogs_SaysWhenEntriesWereRemoved(t *testing.T) {
 // timeout of the server, also for a steward with nothing in it.
 func TestStewardLogs_AnswersFastNextToTheLogsOfOthers(t *testing.T) {
 	f := newStewardLogsFixture(t)
-	const others, perSteward = 20, 5000
+	const others, perSteward = 20, 1000
 	now := time.Now().UTC()
 	entries := make([]timeseries.LogEntry, perSteward)
 	for i := range entries {

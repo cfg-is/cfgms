@@ -116,7 +116,7 @@ func TestNew_WiresOneLogStore(t *testing.T) {
 }
 
 // A provider without a log store does not keep the controller from starting. What
-// stewards send is then refused, so that they keep it.
+// stewards send is then not confirmed.
 func TestNew_ProviderWithoutLogStoreRefusesStewardLogs(t *testing.T) {
 	installSQLiteWithoutOptionalStoreCreators(t)
 	logger := &recordingLogger{}
