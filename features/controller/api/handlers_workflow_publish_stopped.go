@@ -30,23 +30,28 @@ func (s *Server) publishStoppedCallers(ctx context.Context, tenantID string, vw 
 	s.mu.RUnlock()
 	ctx, cancel := context.WithTimeout(ctx, publishStoppedCallersTimeout)
 	defer cancel()
-	stopped, err := workflow.CallersStoppedByPublish(ctx, tenantID, vw, newBindings, workflow.WorkflowBindingLookup{
-		ConfigStore: h.configStore,
-		Verify:      memoVerifier(s.VerifyWorkflowPublication),
-	})
-	// The reason is a fixed word: the errors behind it are not logged, as they may
-	// carry values read beside a signer's ids.
-	reason := ""
-	switch {
-	case err != nil:
-		reason = "callers_unavailable"
-	case len(stopped) > 0 && h.markEnabledTriggers(ctx, tenantID, stopped) != nil:
-		reason = "triggers_unavailable"
+	type result struct {
+		stopped []workflow.StoppedCaller
+		reason  string
+	}
+	// A store need not notice the deadline, so the work runs beside the answer, which
+	// does not wait past it. The work only reads vw and newBindings, and a late result
+	// is dropped (the channel holds one).
+	done := make(chan result, 1)
+	go func() {
+		stopped, reason := h.stoppedCallers(ctx, tenantID, vw, newBindings, s.VerifyWorkflowPublication)
+		done <- result{stopped, reason}
+	}()
+	var res result
+	select {
+	case res = <-done:
+	case <-ctx.Done():
 	}
 	if ctx.Err() != nil {
-		// A store need not notice the deadline: nothing computed past it is reported.
-		stopped, reason = nil, "deadline"
+		// Nothing computed past the deadline is reported.
+		res = result{reason: "deadline"}
 	}
+	stopped, reason := res.stopped, res.reason
 	if stopped == nil {
 		stopped = []workflow.StoppedCaller{}
 	}
@@ -57,14 +62,32 @@ func (s *Server) publishStoppedCallers(ctx context.Context, tenantID string, vw 
 	return stopped, reason != ""
 }
 
+// stoppedCallers is the list of publishStoppedCallers and, when it or its marks could
+// not be computed, why. The reason is a fixed word: the errors behind it are not logged,
+// as they may carry values read beside a signer's ids.
+func (h *WorkflowHandler) stoppedCallers(ctx context.Context, tenantID string, vw *workflow.VersionedWorkflow,
+	newBindings []workflow.WorkflowBinding, verify workflow.CalledVersionVerifier) ([]workflow.StoppedCaller, string) {
+	stopped, err := workflow.CallersStoppedByPublish(ctx, tenantID, vw, newBindings,
+		workflow.WorkflowBindingLookup{ConfigStore: h.configStore, Verify: memoVerifier(verify)})
+	if err != nil {
+		return nil, "callers_unavailable"
+	}
+	if len(stopped) > 0 && h.markEnabledTriggers(ctx, tenantID, stopped) != nil {
+		return stopped, "triggers_unavailable"
+	}
+	return stopped, ""
+}
+
 // markEnabledTriggers sets EnabledTrigger on each of stopped that an enabled trigger of
 // tenantID pins at that version, however the trigger spells it. A trigger in error
-// counts: this node could not register it, another node may still fire it.
+// counts: this node could not register it, another node may still fire it. A trigger
+// store that cannot be read is an error, never this node's older copy.
 func (h *WorkflowHandler) markEnabledTriggers(ctx context.Context, tenantID string, stopped []workflow.StoppedCaller) error {
 	if h.triggerManager == nil {
 		return errors.New("no trigger manager is available")
 	}
-	triggers, err := h.triggerManager.ListTriggers(context.WithValue(ctx, ctxkeys.TenantID, tenantID), nil)
+	triggers, err := h.triggerManager.ListTriggers(context.WithValue(ctx, ctxkeys.TenantID, tenantID),
+		&trigger.TriggerFilter{RequireStore: true})
 	if err != nil {
 		return err
 	}

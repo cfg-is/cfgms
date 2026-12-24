@@ -28,37 +28,23 @@ var (
 
 // AuthenticationState represents the authentication state of a steward
 type AuthenticationState struct {
-	StewardID            string    `json:"steward_id"`
-	Authenticated        bool      `json:"authenticated"`
-	TokenValid           bool      `json:"token_valid"`
-	CertificateValid     bool      `json:"certificate_valid"`
-	LastAuthentication   time.Time `json:"last_authentication"`
-	AuthenticationMethod string    `json:"authentication_method"` // mTLS, JWT, etc.
-	ConnectionCount      int       `json:"connection_count"`      // Number of reconnections
+	Authenticated    bool
+	CertificateValid bool
+	ConnectionCount  int // Number of connects and reconnects
 }
 
 // WorkflowExecution represents a workflow execution during HA testing
 type WorkflowExecution struct {
-	WorkflowID  string                 `json:"workflow_id"`
-	ExecutionID string                 `json:"execution_id"`
-	StewardID   string                 `json:"steward_id"`
-	Status      string                 `json:"status"` // running, completed, failed, interrupted
-	StartedAt   time.Time              `json:"started_at"`
-	CompletedAt *time.Time             `json:"completed_at,omitempty"`
-	Steps       []WorkflowStep         `json:"steps"`
-	Failover    bool                   `json:"failover"` // Whether failover occurred during execution
-	Resume      bool                   `json:"resume"`   // Whether execution was resumed after failover
-	Data        map[string]interface{} `json:"data"`
+	WorkflowID  string
+	ExecutionID string
+	Status      string // running, completed, failed, interrupted
+	Steps       []WorkflowStep
 }
 
-// WorkflowStep represents a step in a workflow execution
+// WorkflowStep is a delay step of a workflow
 type WorkflowStep struct {
-	StepID      string                 `json:"step_id"`
-	Name        string                 `json:"name"`
-	Status      string                 `json:"status"` // pending, running, completed, failed
-	StartedAt   *time.Time             `json:"started_at,omitempty"`
-	CompletedAt *time.Time             `json:"completed_at,omitempty"`
-	Output      map[string]interface{} `json:"output,omitempty"`
+	Name     string
+	Duration time.Duration
 }
 
 // TestAuthenticationPersistence tests steward authentication persistence across failover
@@ -201,7 +187,7 @@ func TestWorkflowExecutionResilience(t *testing.T) {
 
 	// Test workflow resilience scenarios
 	t.Run("LongRunningWorkflowWithFailover", func(t *testing.T) {
-		testLongRunningWorkflowWithFailover(t, ctx, helper, controllers, stewards)
+		testLongRunningWorkflowWithFailover(t, ctx, helper, controllers)
 	})
 
 	t.Run("MultipleWorkflowsWithFailover", func(t *testing.T) {
@@ -209,7 +195,7 @@ func TestWorkflowExecutionResilience(t *testing.T) {
 	})
 
 	t.Run("WorkflowStateRecoveryAfterFailover", func(t *testing.T) {
-		testWorkflowStateRecoveryAfterFailover(t, ctx, helper, controllers, stewards)
+		testWorkflowStateRecoveryAfterFailover(t, ctx, helper, controllers)
 	})
 }
 
@@ -228,19 +214,7 @@ func testCertificateValidityDuringFailover(t *testing.T, ctx context.Context, he
 	}
 
 	// Trigger controller failover
-	var leaderService string
-	for i, url := range controllers {
-		instance, err := getControllerState(url)
-		if err == nil && instance.IsLeader {
-			services := []string{"controller-east", "controller-central", "controller-west"}
-			leaderService = services[i]
-			break
-		}
-	}
-
-	require.NotEmpty(t, leaderService, "must identify a leader before triggering failover")
-	t.Logf("Triggering failover by stopping %s...", leaderService)
-	require.NoError(t, helper.RestartService(ctx, leaderService))
+	failOverLeader(ctx, t, helper, controllers, requireLeader(t, controllers), 45*time.Second)
 
 	// Monitor authentication states during and after failover
 	require.Eventually(t, func() bool {
@@ -249,6 +223,7 @@ func testCertificateValidityDuringFailover(t *testing.T, ctx context.Context, he
 		for _, steward := range stewards {
 			state, err := getAuthenticationState(ctx, helper, steward)
 			if err != nil {
+				pollLogf(t, "auth state of %s: %v", steward, err)
 				continue
 			}
 
@@ -395,11 +370,11 @@ func testReconnectionAuthenticationFlow(t *testing.T, ctx context.Context, helpe
 
 // Workflow resilience test implementations
 
-func testLongRunningWorkflowWithFailover(t *testing.T, ctx context.Context, helper *DockerComposeHelper, controllers []string, stewards []string) {
+func testLongRunningWorkflowWithFailover(t *testing.T, ctx context.Context, helper *DockerComposeHelper, controllers []string) {
 	t.Log("Testing long-running workflow with controller failover...")
 
 	// Start a long-running workflow on one steward
-	workflow := createLongRunningWorkflow("long-workflow-failover-test", stewards[0])
+	workflow := createLongRunningWorkflow("long-workflow-failover-test")
 
 	require.NoError(t, startWorkflowExecution(workflow))
 
@@ -412,31 +387,17 @@ func testLongRunningWorkflowWithFailover(t *testing.T, ctx context.Context, help
 	assert.Equal(t, "running", status.Status, "Workflow should be running")
 
 	// Trigger controller failover
-	var leaderService string
-	for i, url := range controllers {
-		instance, err := getControllerState(url)
-		if err == nil && instance.IsLeader {
-			services := []string{"controller-east", "controller-central", "controller-west"}
-			leaderService = services[i]
-			break
-		}
-	}
-	require.NotEmpty(t, leaderService, "must identify a leader before triggering failover")
-
 	t.Logf("Triggering failover during long-running workflow...")
-	require.NoError(t, helper.RestartService(ctx, leaderService))
+	failOverLeader(ctx, t, helper, controllers, requireLeader(t, controllers), 30*time.Second)
 
 	// Wait for failover and workflow recovery
 	time.Sleep(30 * time.Second)
 
 	// Verify workflow resilience — status must be queryable; specific outcome is implementation-defined.
 	finalStatus, err := getWorkflowStatus(workflow.ExecutionID)
-	if err != nil {
-		t.Logf("Workflow status unavailable after failover: %v", err)
-	} else {
-		t.Logf("Workflow status after failover: %s", finalStatus.Status)
-		assert.NotEmpty(t, finalStatus.Status, "post-failover workflow status must be a non-empty string")
-	}
+	require.NoError(t, err, "Workflow status unavailable after failover")
+	t.Logf("Workflow status after failover: %s", finalStatus.Status)
+	assert.NotEmpty(t, finalStatus.Status, "post-failover workflow status must be a non-empty string")
 
 	t.Log("✓ Long-running workflow failover behavior verified")
 }
@@ -446,8 +407,8 @@ func testMultipleWorkflowsWithFailover(t *testing.T, ctx context.Context, helper
 
 	// Start workflows on all stewards
 	workflows := make([]*WorkflowExecution, len(stewards))
-	for i, steward := range stewards {
-		workflow := createTestWorkflow(fmt.Sprintf("multi-workflow-%d", i), steward)
+	for i := range stewards {
+		workflow := createTestWorkflow(fmt.Sprintf("multi-workflow-%d", i))
 		workflows[i] = workflow
 		require.NoError(t, startWorkflowExecution(workflow))
 	}
@@ -456,19 +417,8 @@ func testMultipleWorkflowsWithFailover(t *testing.T, ctx context.Context, helper
 	time.Sleep(5 * time.Second)
 
 	// Trigger controller failover
-	var leaderService string
-	for i, url := range controllers {
-		instance, err := getControllerState(url)
-		if err == nil && instance.IsLeader {
-			services := []string{"controller-east", "controller-central", "controller-west"}
-			leaderService = services[i]
-			break
-		}
-	}
-
-	require.NotEmpty(t, leaderService, "must identify a leader before triggering failover")
 	t.Logf("Triggering failover with multiple active workflows...")
-	require.NoError(t, helper.RestartService(ctx, leaderService))
+	failOverLeader(ctx, t, helper, controllers, requireLeader(t, controllers), 30*time.Second)
 
 	// Wait for recovery
 	time.Sleep(30 * time.Second)
@@ -477,14 +427,11 @@ func testMultipleWorkflowsWithFailover(t *testing.T, ctx context.Context, helper
 	runningWorkflows := 0
 	for i, workflow := range workflows {
 		status, err := getWorkflowStatus(workflow.ExecutionID)
-		if err != nil {
-			t.Logf("Workflow %d status unavailable: %v", i, err)
-		} else {
-			t.Logf("Workflow %d status: %s", i, status.Status)
-			assert.NotEmpty(t, status.Status, "workflow %d should have a non-empty status after failover", i)
-			if status.Status == "running" || status.Status == "completed" {
-				runningWorkflows++
-			}
+		require.NoError(t, err, "Workflow %d status unavailable after failover", i)
+		t.Logf("Workflow %d status: %s", i, status.Status)
+		assert.NotEmpty(t, status.Status, "workflow %d should have a non-empty status after failover", i)
+		if status.Status == "running" || status.Status == "completed" {
+			runningWorkflows++
 		}
 	}
 
@@ -492,11 +439,11 @@ func testMultipleWorkflowsWithFailover(t *testing.T, ctx context.Context, helper
 	t.Log("✓ Multiple workflows failover behavior verified")
 }
 
-func testWorkflowStateRecoveryAfterFailover(t *testing.T, ctx context.Context, helper *DockerComposeHelper, controllers []string, stewards []string) {
+func testWorkflowStateRecoveryAfterFailover(t *testing.T, ctx context.Context, helper *DockerComposeHelper, controllers []string) {
 	t.Log("Testing workflow state recovery after controller failover...")
 
 	// Create and start a multi-step workflow
-	workflow := createMultiStepWorkflow("state-recovery-test", stewards[0])
+	workflow := createMultiStepWorkflow("state-recovery-test")
 	require.NoError(t, startWorkflowExecution(workflow))
 
 	// Wait for partial execution
@@ -509,31 +456,17 @@ func testWorkflowStateRecoveryAfterFailover(t *testing.T, ctx context.Context, h
 	assert.NotEmpty(t, preFailoverStatus.Status, "pre-failover status must be non-empty")
 
 	// Trigger failover
-	var leaderService string
-	for i, url := range controllers {
-		instance, err := getControllerState(url)
-		if err == nil && instance.IsLeader {
-			services := []string{"controller-east", "controller-central", "controller-west"}
-			leaderService = services[i]
-			break
-		}
-	}
-	require.NotEmpty(t, leaderService, "must identify a leader before triggering failover")
-
 	t.Logf("Triggering failover for state recovery test...")
-	require.NoError(t, helper.RestartService(ctx, leaderService))
+	failOverLeader(ctx, t, helper, controllers, requireLeader(t, controllers), 30*time.Second)
 
 	// Wait for recovery
 	time.Sleep(30 * time.Second)
 
 	// Check state recovery — status must be a non-empty string if queryable.
 	postFailoverStatus, err := getWorkflowStatus(workflow.ExecutionID)
-	if err != nil {
-		t.Logf("Post-failover state unavailable: %v", err)
-	} else {
-		t.Logf("Post-failover workflow state: %s", postFailoverStatus.Status)
-		assert.NotEmpty(t, postFailoverStatus.Status, "post-failover status must be non-empty")
-	}
+	require.NoError(t, err, "Post-failover state unavailable")
+	t.Logf("Post-failover workflow state: %s", postFailoverStatus.Status)
+	assert.NotEmpty(t, postFailoverStatus.Status, "post-failover status must be non-empty")
 
 	t.Log("✓ Workflow state recovery behavior verified")
 }
@@ -541,100 +474,53 @@ func testWorkflowStateRecoveryAfterFailover(t *testing.T, ctx context.Context, h
 // Helper functions for authentication and workflow testing
 
 func getAuthenticationState(ctx context.Context, helper *DockerComposeHelper, stewardName string) (*AuthenticationState, error) {
-	// Check connection via Docker logs — mTLS connection implies authentication
-	connected, _, err := helper.CheckStewardConnection(ctx, stewardName)
+	// The whole log: the connect records are written once per event.
+	logs, err := helper.GetStewardLogs(ctx, stewardName, allLogLines)
 	if err != nil {
-		return nil, fmt.Errorf("failed to check steward connection: %w", err)
+		return nil, fmt.Errorf("failed to read steward connection history: %w", err)
 	}
-
-	// Get logs to analyze connection history
-	logs, _ := helper.GetStewardLogs(ctx, stewardName, 100)
-
-	// Count connection events from logs
-	connectionCount := 0
-	for _, line := range strings.Split(logs, "\n") {
-		if strings.Contains(line, "Connected to controller") || strings.Contains(line, "gRPC connection established") {
-			connectionCount++
-		}
-	}
-	if connectionCount == 0 && connected {
-		connectionCount = 1
-	}
-
-	// Best-effort: this field is diagnostic here, and the caller legitimately
-	// observes stewards that have not registered yet, for which no
-	// controller-assigned ID exists. The Compose service name is the honest
-	// fallback — unlike "<service>-1", it does not read as a real steward ID.
-	stewardID := stewardName
-	if resolved, idErr := helper.StewardID(ctx, stewardName); idErr == nil {
-		stewardID = resolved
-	}
+	connected, _, connections := parseConnectionHistory(logs)
 
 	return &AuthenticationState{
-		StewardID:            stewardID,
-		Authenticated:        connected,
-		TokenValid:           connected, // mTLS-based: connection = valid token
-		CertificateValid:     connected, // mTLS-based: connection = valid cert
-		LastAuthentication:   time.Now(),
-		AuthenticationMethod: "mTLS",
-		ConnectionCount:      connectionCount,
+		Authenticated:    connected,
+		CertificateValid: connected, // mTLS-based: connection = valid cert
+		ConnectionCount:  connections,
 	}, nil
 }
 
-func createLongRunningWorkflow(workflowID string, stewardID string) *WorkflowExecution {
-	return &WorkflowExecution{
-		WorkflowID:  workflowID,
-		ExecutionID: fmt.Sprintf("%s-exec-1", workflowID),
-		StewardID:   stewardID,
-		Status:      "pending",
-		StartedAt:   time.Now(),
-		Steps: []WorkflowStep{
-			{StepID: "step1", Name: "initialization", Status: "pending"},
-			{StepID: "step2", Name: "data_processing", Status: "pending"},
-			{StepID: "step3", Name: "validation", Status: "pending"},
-			{StepID: "step4", Name: "finalization", Status: "pending"},
-		},
-		Data: map[string]interface{}{
-			"duration": "30s",
-			"type":     "long-running",
-		},
-	}
+// Each workflow is still running when its test triggers the failover.
+func createLongRunningWorkflow(workflowID string) *WorkflowExecution {
+	return newWorkflow(workflowID,
+		WorkflowStep{Name: "initialization", Duration: 30 * time.Second},
+		WorkflowStep{Name: "data_processing", Duration: 30 * time.Second},
+		WorkflowStep{Name: "validation", Duration: 30 * time.Second},
+		WorkflowStep{Name: "finalization", Duration: 30 * time.Second},
+	)
 }
 
-func createTestWorkflow(workflowID string, stewardID string) *WorkflowExecution {
-	return &WorkflowExecution{
-		WorkflowID:  workflowID,
-		ExecutionID: fmt.Sprintf("%s-exec-1", workflowID),
-		StewardID:   stewardID,
-		Status:      "pending",
-		StartedAt:   time.Now(),
-		Steps: []WorkflowStep{
-			{StepID: "step1", Name: "setup", Status: "pending"},
-			{StepID: "step2", Name: "execute", Status: "pending"},
-		},
-		Data: map[string]interface{}{
-			"type": "test",
-		},
-	}
+func createTestWorkflow(workflowID string) *WorkflowExecution {
+	return newWorkflow(workflowID,
+		WorkflowStep{Name: "setup", Duration: 30 * time.Second},
+		WorkflowStep{Name: "execute", Duration: 30 * time.Second},
+	)
 }
 
-func createMultiStepWorkflow(workflowID string, stewardID string) *WorkflowExecution {
+// createMultiStepWorkflow has its first step done and its second one running
+// when the failover starts.
+func createMultiStepWorkflow(workflowID string) *WorkflowExecution {
+	return newWorkflow(workflowID,
+		WorkflowStep{Name: "prepare", Duration: 3 * time.Second},
+		WorkflowStep{Name: "process", Duration: 60 * time.Second},
+		WorkflowStep{Name: "validate", Duration: 3 * time.Second},
+		WorkflowStep{Name: "cleanup", Duration: 3 * time.Second},
+	)
+}
+
+func newWorkflow(workflowID string, steps ...WorkflowStep) *WorkflowExecution {
 	return &WorkflowExecution{
 		WorkflowID:  workflowID,
 		ExecutionID: fmt.Sprintf("%s-exec-1", workflowID),
-		StewardID:   stewardID,
-		Status:      "pending",
-		StartedAt:   time.Now(),
-		Steps: []WorkflowStep{
-			{StepID: "step1", Name: "prepare", Status: "pending"},
-			{StepID: "step2", Name: "process", Status: "pending"},
-			{StepID: "step3", Name: "validate", Status: "pending"},
-			{StepID: "step4", Name: "cleanup", Status: "pending"},
-		},
-		Data: map[string]interface{}{
-			"type":  "multi-step",
-			"steps": 4,
-		},
+		Steps:       steps,
 	}
 }
 
@@ -674,8 +560,9 @@ func startWorkflowExecution(workflow *WorkflowExecution) error {
 	steps := make([]map[string]interface{}, 0, len(workflow.Steps))
 	for _, step := range workflow.Steps {
 		steps = append(steps, map[string]interface{}{
-			"name": step.Name,
-			"type": "task",
+			"name":  step.Name,
+			"type":  "delay",
+			"delay": map[string]interface{}{"duration": step.Duration},
 		})
 	}
 

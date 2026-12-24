@@ -23,7 +23,7 @@ var configloadCharEnvVars = []string{
 	"CFGMS_CERT_RENEWAL_THRESHOLD_DAYS", "CFGMS_CERT_SERVER_VALIDITY_DAYS",
 	"CFGMS_CERT_CLIENT_VALIDITY_DAYS", "CFGMS_CERT_SERVER_COMMON_NAME",
 	"CFGMS_CERT_SERVER_ORGANIZATION", "CFGMS_CERT_ARCHITECTURE", "CFGMS_CERT_SIGNING_VALIDITY_DAYS",
-	"CFGMS_CERT_PUBLIC_API_SOURCE", "CFGMS_CERT_PUBLIC_API_CERT_PATH", "CFGMS_CERT_PUBLIC_API_KEY_PATH",
+	"CFGMS_CERT_PUBLIC_API_SOURCE",
 	"CFGMS_STORAGE_PROVIDER", "CFGMS_STORAGE_DATABASE_HOST", "CFGMS_DB_HOST",
 	"CFGMS_STORAGE_DATABASE_PORT", "CFGMS_DB_PORT", "CFGMS_STORAGE_DATABASE_NAME", "CFGMS_DB_NAME",
 	"CFGMS_STORAGE_DATABASE_USER", "CFGMS_DB_USER", "CFGMS_STORAGE_DATABASE_PASSWORD", "CFGMS_DB_PASSWORD",
@@ -82,14 +82,9 @@ func TestConfigloadChar_EnvOverrides(t *testing.T) {
 		{"server cn", map[string]string{"CFGMS_CERT_SERVER_COMMON_NAME": "cn-a"}, func(t *testing.T, c *Config) { assert.Equal(t, "cn-a", c.Certificate.Server.CommonName) }},
 		{"server org", map[string]string{"CFGMS_CERT_SERVER_ORGANIZATION": "org-a"}, func(t *testing.T, c *Config) { assert.Equal(t, "org-a", c.Certificate.Server.Organization) }},
 		{"cert architecture", map[string]string{"CFGMS_CERT_ARCHITECTURE": "unified"}, func(t *testing.T, c *Config) { assert.Equal(t, "unified", c.Certificate.Architecture) }},
-		{"public api source", map[string]string{"CFGMS_CERT_PUBLIC_API_SOURCE": "file"}, func(t *testing.T, c *Config) {
+		{"public api source", map[string]string{"CFGMS_CERT_PUBLIC_API_SOURCE": "internal"}, func(t *testing.T, c *Config) {
 			require.NotNil(t, c.Certificate.PublicAPI)
-			assert.Equal(t, "file", c.Certificate.PublicAPI.Source)
-		}},
-		{"public api cert and key", map[string]string{"CFGMS_CERT_PUBLIC_API_CERT_PATH": "/p/c.pem", "CFGMS_CERT_PUBLIC_API_KEY_PATH": "/p/k.pem"}, func(t *testing.T, c *Config) {
-			require.NotNil(t, c.Certificate.PublicAPI)
-			assert.Equal(t, "/p/c.pem", c.Certificate.PublicAPI.CertPath)
-			assert.Equal(t, "/p/k.pem", c.Certificate.PublicAPI.KeyPath)
+			assert.Equal(t, "internal", c.Certificate.PublicAPI.Source)
 		}},
 		{"database primary vars", map[string]string{
 			"CFGMS_STORAGE_PROVIDER": "database", "CFGMS_STORAGE_DATABASE_HOST": "h1", "CFGMS_STORAGE_DATABASE_PORT": "5433",
@@ -326,12 +321,6 @@ func TestConfigloadChar_ValidationOrderAndNilSections(t *testing.T) {
 		require.Error(t, err)
 		assert.ErrorIs(t, err, ErrModuleSourceBadBase)
 	})
-	t.Run("public api key path alone materialises section", func(t *testing.T) {
-		cfg, err := configloadCharLoad(t, "listen_addr: \"127.0.0.1:8080\"\n", map[string]string{"CFGMS_CERT_PUBLIC_API_KEY_PATH": "/p/k.pem"})
-		require.NoError(t, err)
-		require.NotNil(t, cfg.Certificate.PublicAPI)
-		assert.Equal(t, "/p/k.pem", cfg.Certificate.PublicAPI.KeyPath)
-	})
 	t.Run("vault key path alone materialises section", func(t *testing.T) {
 		cfg, err := configloadCharLoad(t, "listen_addr: \"127.0.0.1:8080\"\n", map[string]string{"CFGMS_CLUSTER_CA_VAULT_KEY_PATH": "transit/k"})
 		require.NoError(t, err)
@@ -355,6 +344,49 @@ func TestConfigloadChar_NilSectionsWithoutEnv(t *testing.T) {
 				_, err := configloadCharLoad(t, section+": null\n", nil)
 				require.NoError(t, err)
 			})
+		})
+	}
+}
+
+// The public API certificate always comes from the controller CA: any other
+// source is refused at load, whether the file or the environment sets it.
+func TestConfigloadChar_PublicAPISource(t *testing.T) {
+	const sourceVar = "CFGMS_CERT_PUBLIC_API_SOURCE"
+
+	refused := []struct {
+		name string
+		yaml string
+		env  map[string]string
+	}{
+		{"file sets external", "certificate:\n  public_api:\n    source: external\n", nil},
+		{"file sets a mistyped value", "certificate:\n  public_api:\n    source: internl\n", nil},
+		{"file sets another case", "certificate:\n  public_api:\n    source: Internal\n", nil},
+		{"variable sets external without a section", "listen_addr: \"127.0.0.1:8080\"\n", map[string]string{sourceVar: "external"}},
+		{"variable overrides internal in the file", "certificate:\n  public_api:\n    source: internal\n", map[string]string{sourceVar: "external"}},
+	}
+	for _, tc := range refused {
+		t.Run("refused: "+tc.name, func(t *testing.T) {
+			_, err := configloadCharLoad(t, tc.yaml, tc.env)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "certificate.public_api.source")
+			assert.Contains(t, err.Error(), `"internal"`)
+		})
+	}
+
+	accepted := []struct {
+		name string
+		yaml string
+	}{
+		{"no section and no variable", "listen_addr: \"127.0.0.1:8080\"\n"},
+		{"source internal", "certificate:\n  public_api:\n    source: internal\n"},
+		{"section without a source", "certificate:\n  public_api: {}\n"},
+		{"certificate section set to null", "certificate: null\n"},
+		{"cert_path directly under certificate", "certificate:\n  cert_path: /p/c.pem\n"},
+	}
+	for _, tc := range accepted {
+		t.Run("accepted: "+tc.name, func(t *testing.T) {
+			_, err := configloadCharLoad(t, tc.yaml, nil)
+			require.NoError(t, err)
 		})
 	}
 }

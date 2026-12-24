@@ -46,8 +46,18 @@ func CallersStoppedByPublish(ctx context.Context, tenantID string, vw *Versioned
 	if err != nil {
 		return nil, ErrBoundWorkflowsUnavailable
 	}
-	var stopped []*VersionedWorkflow
-	for _, v := range callersOfBroken(versions, calledVersionOf(vw), breaks) {
+	stopped, err := verifyingNow(ctx, tenantID, callersOfBroken(versions, calledVersionOf(vw), breaks), lookup)
+	if err != nil {
+		return nil, err
+	}
+	return inPublishOrder(stopped), nil
+}
+
+// verifyingNow is those of callers whose publication verifies now. A check that cannot be
+// made is ErrBoundWorkflowsUnavailable.
+func verifyingNow(ctx context.Context, tenantID string, callers []*VersionedWorkflow, lookup WorkflowBindingLookup) ([]*VersionedWorkflow, error) {
+	var verifying []*VersionedWorkflow
+	for _, v := range callers {
 		if ctx.Err() != nil {
 			return nil, ErrBoundWorkflowsUnavailable
 		}
@@ -56,10 +66,10 @@ func CallersStoppedByPublish(ctx context.Context, tenantID string, vw *Versioned
 			return nil, ErrBoundWorkflowsUnavailable
 		}
 		if state.Verifies {
-			stopped = append(stopped, v)
+			verifying = append(verifying, v)
 		}
 	}
-	return inPublishOrder(stopped), nil
+	return verifying, nil
 }
 
 // bindingsBrokenByPublish reports which bindings of vw stop matching once vw binds

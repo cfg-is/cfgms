@@ -635,6 +635,10 @@ type TriggerExecution struct {
 	// Error contains error information if execution failed
 	Error string `json:"error,omitempty"`
 
+	// failureReason is the reason code of a run now that did not start. An answer that may
+	// not name called workflows carries it as Error (see answeredExecution).
+	failureReason string
+
 	// Metadata contains additional execution metadata
 	Metadata map[string]interface{} `json:"metadata,omitempty"`
 }
@@ -723,6 +727,10 @@ type TriggerFilter struct {
 
 	// Offset specifies the result offset
 	Offset int `json:"offset,omitempty"`
+
+	// RequireStore makes the listing fail when the trigger store cannot be read, instead
+	// of answering from this node's copy, which can be older.
+	RequireStore bool `json:"-"`
 }
 
 // Scheduler defines the interface for scheduling workflow executions

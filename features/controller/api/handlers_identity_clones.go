@@ -433,7 +433,7 @@ func (s *Server) handleRotateCredentials(w http.ResponseWriter, r *http.Request)
 		ID:             record.ID,
 		Status:         string(business.StewardStatusArchived),
 		RevokedSerials: serials,
-		NextStep:       "The approved machine will re-admit with its device key; complete the rotation with `cfg refresh approve` after checking that machine.",
+		NextStep:       "The approved machine will re-admit with its device key; complete the rotation with `cfg steward refresh approve` after checking that machine.",
 	})
 }
 

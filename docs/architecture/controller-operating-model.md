@@ -316,12 +316,12 @@ The controller runs several concurrent activities:
 
 ### Shutdown
 
-1. Stop accepting new API requests
-2. Complete in-progress orchestrated operations (or safely pause them)
-3. Notify stewards of impending disconnect (stewards continue operating independently)
-4. Flush pending writes to storage
-5. Leave HA cluster cleanly (if clustered)
-6. Close transport server (gRPC-over-QUIC)
+1. Stop the health and alert services, the terminal sessions (live shells close and their recordings are completed), the workflow engine and the triggers
+2. Stop the HA manager
+3. Record the shutdown in the audit log and write out the queued audit entries
+4. Stop the control plane and data plane and close the transport server (gRPC-over-QUIC). This is how a steward learns of the stop: closing the transport server sends every connected steward a connection close, and a steward that receives it starts to reconnect at once. There is no separate notice before it. A steward that the close does not reach notices the stop at its QUIC idle timeout. Stewards continue operating independently until they are connected again
+5. Stop the command, heartbeat and job services, the background sweeps and syncs and the signing services, and close their stores
+6. Close the REST API server, then the main storage
 7. Exit
 
 ## Cfg Management
@@ -777,7 +777,7 @@ The fleet registry is backed by a `StewardStore` (see `pkg/storage/interfaces/bu
 
 **Heartbeat time**: the last heartbeat or authenticated connect that is shown with the status (`last_seen`, the `healthy` and `degraded` counts, cluster owner liveness) is the one this node received, until the steward has been silent here for 60 seconds and the durable record holds a later heartbeat that this node did not write. Then it is the record's `last_heartbeat_at` (`StewardInfo.UseRecordedHeartbeat`), as it is for a steward with no entry on this node, and for one loaded at startup until it connects or heartbeats here. The two times are compared across controller clocks. The record's `last_seen` is not used, because a change of status sets it.
 
-**Tenant**: a move to another tenant writes the shared durable stores and the registry entry of the node that handled the request only. `ListFleetStewards`, and with it the fleet query behind target selectors, therefore takes the tenant from the steward record (from the device-tenant mapping when there is no record), not from the entry. When the records cannot be read, the list falls back to the tenant in the mapping or the entry. A decision that must not rest on it reads `ListFleetStewardsWithRecordedTenant`, which fails instead: a config push is then refused with `500`, and an interrupted push that needs a crossing decision is not sent and stays in progress until a controller next resumes it at startup.
+**Tenant**: a move to another tenant writes the shared durable stores and the registry entry of the node that handled the request only. `ListFleetStewards`, and with it the fleet query behind target selectors, therefore takes the tenant from the steward record (from the device-tenant mapping when there is no record), not from the entry. The reads of one steward (`GetStewardInfo`, `TenantForDevice`) do the same on every call, for a steward that has an entry on the node, so the per-steward routes, the steward-facing transport handlers and the resolution of the steward's configuration and roles use the new tenant on every node as soon as the move is recorded. A DNA sync stores the DNA record under it. When the tenant of one steward cannot be read, these reads log it and return the tenant of the entry, which the steward may have left; configuration resolution, and the check of the directory domains the steward declares, return an error instead, and a steward whose sync failed this way keeps the configuration it has. A resolution reads the tenant when it starts and again when it selects the roles, and also returns an error when a move was recorded between the two reads, so one configuration never mixes two tenants. A move recorded after the second read is not detected: that resolution still gives the former tenant's configuration and roles, and the next one gives the new tenant's. When the records cannot be read, the list falls back to the tenant in the mapping or the entry. A decision that must not rest on it reads `ListFleetStewardsWithRecordedTenant`, which fails instead: a config push is then refused with `500`, and an interrupted push that needs a crossing decision is not sent and stays in progress until a controller next resumes it at startup.
 
 <a id="who-writes-lost"></a>**Who writes `lost`, and when**: the durable record decides, on every node by one rule (`heartbeat.RecordSilent`). A record may become `lost` when it is `active` or `registered` and its last heartbeat (`last_heartbeat_at`, or `last_seen` when it has none) is more than 60 seconds old on the writing node's clock. Any other status stays as it is. Two writers apply the rule:
 
@@ -1168,9 +1168,10 @@ steward reports its fault code until the controller has acknowledged the lock wi
 `TamperState{locked: true}`, also when the fault is already gone, so a fault that
 clears early still raises the alarm. Once the lock is acknowledged and the local
 fault has cleared it reports `tamper.locked`, which is not a tamper code, so it is
-restorable. A steward whose latch holds `tamper.trust_downgrade` is the exception: it
-reports a tamper code for as long as it is latched
-([steward operating model](steward-operating-model.md#tamper-alarm-and-the-latch)).
+restorable. A `tamper.trust_downgrade` counts as cleared only after the steward has
+started again and has proven that its trust source is at least as strict as the one it
+enrolled with; until then every heartbeat carries that code
+([steward operating model](steward-operating-model.md#clearing-a-trust-downgrade)).
 A locked copy that names an old identity cannot be restored as a new one
 (`409 LINK_REQUIRED`): it is linked or banned. A restored steward that reports a tamper code again
 returns to `tampered` on its next heartbeat.

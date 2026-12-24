@@ -23,7 +23,8 @@
 // bidirectional stream. Peers that stall are closed via CloseWithError and do
 // not prevent other peers from being accepted. Ready connections are queued in
 // a buffered channel (capacity 64); Accept() returns the next queued connection
-// or blocks until one is available.
+// or blocks until one is available. Close closes every accepted connection, so
+// each peer learns of the stop at once.
 //
 // # Server usage
 //

@@ -7,8 +7,11 @@ package api
 
 import (
 	"context"
+	"errors"
 	"net/http"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -16,6 +19,8 @@ import (
 	"github.com/cfgis/cfgms/features/workflow"
 	"github.com/cfgis/cfgms/features/workflow/trigger"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
+	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
@@ -169,6 +174,91 @@ func TestWorkflowPublish_StoppedCallersOutOfTimeAreUnavailable(t *testing.T) {
 	// Nothing computed past the deadline is reported as checked, an empty list included.
 	_, unavailable = f.srv.publishStoppedCallers(expired, mrMSP, child, child.Publication.WorkflowBindings)
 	assert.True(t, unavailable)
+}
+
+// stalledListStore is a config store whose listing does not return, whatever its
+// context says, until release is closed.
+type stalledListStore struct {
+	cfgconfig.ConfigStore
+	listing chan context.Context
+	release chan struct{}
+}
+
+func (s *stalledListStore) ListConfigs(ctx context.Context, filter *cfgconfig.ConfigFilter) ([]*cfgconfig.ConfigEntry, error) {
+	s.listing <- ctx
+	<-s.release
+	return s.ConfigStore.ListConfigs(ctx, filter)
+}
+
+// A store that ignores the deadline does not hold the answer: it comes when the time is
+// up, while the store is still listing.
+func TestWorkflowPublish_AStalledStoreDoesNotHoldTheAnswer(t *testing.T) {
+	f := newStoppedCallersFixture(t)
+	f.publishNewerLeaf(t)
+	child := storedWorkflow(t, f.cs, mrMSP, "child", "1.0.0")
+	stalled := &stalledListStore{ConfigStore: f.cs, listing: make(chan context.Context, 1), release: make(chan struct{})}
+	defer close(stalled.release)
+	f.handler.configStore = stalled
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	type answer struct {
+		stopped     []workflow.StoppedCaller
+		unavailable bool
+	}
+	answered := make(chan answer, 1)
+	called := time.Now()
+	go func() {
+		stopped, unavailable := f.srv.publishStoppedCallers(ctx, mrMSP, child, nil)
+		answered <- answer{stopped, unavailable}
+	}()
+	listing := <-stalled.listing
+	deadline, bounded := listing.Deadline()
+	require.True(t, bounded, "the time is bounded for a caller with no deadline of its own")
+	assert.LessOrEqual(t, deadline.Sub(called), publishStoppedCallersTimeout+time.Second)
+
+	cancel()
+	select {
+	case got := <-answered:
+		assert.Equal(t, answer{[]workflow.StoppedCaller{}, true}, got)
+	case <-time.After(30 * time.Second):
+		t.Fatal("the answer waits for the stalled store")
+	}
+}
+
+// failingTriggerListStore is a trigger store whose listing fails while fail is set.
+type failingTriggerListStore struct {
+	business.TriggerStore
+	fail atomic.Bool
+}
+
+func (s *failingTriggerListStore) ListTriggers(ctx context.Context, filter business.TriggerStoreFilter) ([]*business.TriggerRecord, error) {
+	if s.fail.Load() {
+		return nil, errors.New("listing unavailable")
+	}
+	return s.TriggerStore.ListTriggers(ctx, filter)
+}
+
+// When the trigger store cannot be read, begin says so; it never marks the callers from
+// this node's copy, which another node's change may have outdated.
+func TestWorkflowPublish_BeginSaysWhenTheTriggerStoreCannotBeRead(t *testing.T) {
+	f := newStoppedCallersFixture(t)
+	store := &failingTriggerListStore{TriggerStore: pkgtesting.SetupTestStorage(t).GetTriggerStore()}
+	f.triggers.SetPersistence(store, f.srv.secretStore)
+	f.pinnedTrigger(t, mrMSP, "on-mid", "mid", "1.0.0", trigger.TriggerStatusActive)
+	f.publishNewerLeaf(t)
+
+	store.fail.Store(true)
+	begin, _ := f.beginChild(t)
+	assert.True(t, begin.StoppedCallersUnavailable)
+	assert.Equal(t, []workflow.StoppedCaller{
+		{Name: "mid", Version: "1.0.0"}, {Name: "side", Version: "1.0.0"}, {Name: "top", Version: "1.0.0"},
+	}, begin.StoppedCallers)
+
+	store.fail.Store(false)
+	begin, _ = f.beginChild(t)
+	assert.False(t, begin.StoppedCallersUnavailable)
+	assert.True(t, begin.StoppedCallers[0].EnabledTrigger)
 }
 
 // The publish goes on when the triggers cannot be read, and begin says so.

@@ -684,10 +684,11 @@ func (s *Server) seedRegionAPIKeys() {
 				// steward:read-dna and config:push cover the other endpoints
 				// that suite calls: GET /stewards/{id}/dna for the config hash
 				// and POST /config/push for configuration continuity.
+				// workflow:write lets it create the workflows that it executes.
 				Permissions: []string{
 					"steward:read", "steward:read-dna", "steward:auth-refresh",
 					"config:push",
-					"workflow:execute", "workflow:read",
+					"workflow:execute", "workflow:read", "workflow:write",
 					"ha:read-status", "ha:read-cluster", "ha:read-leader", "ha:read-nodes",
 				},
 				// Steward lookups are tenant-scoped. These keys exist to observe
@@ -2856,12 +2857,6 @@ func (s *Server) setupTLS() (*tls.Config, error) {
 
 // setupManagedTLS configures TLS using managed certificates.
 func (s *Server) setupManagedTLS() (*tls.Config, error) {
-	// External source: load API cert from disk (e.g., certbot/Let's Encrypt)
-	if s.cfg.Certificate != nil && s.cfg.Certificate.GetPublicAPISource() == "external" {
-		return s.setupExternalPublicAPICert()
-	}
-
-	// Internal source: use or generate a purpose-scoped PublicAPI certificate
 	serverCert, err := s.getServerCertificate()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get server certificate: %w", err)
@@ -2893,41 +2888,6 @@ func (s *Server) setupManagedTLS() (*tls.Config, error) {
 			tlsConfig.ClientCAs.AppendCertsFromPEM(haCACertPEM)
 		}
 	}
-
-	return tlsConfig, nil
-}
-
-// setupExternalPublicAPICert loads TLS certificates from external files (e.g., certbot/Let's Encrypt)
-func (s *Server) setupExternalPublicAPICert() (*tls.Config, error) {
-	if s.cfg.Certificate.PublicAPI == nil {
-		return nil, fmt.Errorf("public API certificate configuration required for external source")
-	}
-
-	certPath := s.cfg.Certificate.PublicAPI.CertPath
-	keyPath := s.cfg.Certificate.PublicAPI.KeyPath
-	if certPath == "" || keyPath == "" {
-		return nil, fmt.Errorf("cert_path and key_path required for external public API certificate")
-	}
-
-	// #nosec G304 - Certificate paths are controlled via configuration
-	certPEM, err := os.ReadFile(certPath)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read external public API certificate: %w", err)
-	}
-
-	// #nosec G304 - Certificate paths are controlled via configuration
-	keyPEM, err := os.ReadFile(keyPath)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read external public API key: %w", err)
-	}
-
-	tlsConfig, err := cert.CreateServerTLSConfig(certPEM, keyPEM, nil, tls.VersionTLS12)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create TLS config from external certificates: %w", err)
-	}
-
-	s.logger.Info("HTTP API using external public API certificate",
-		"cert_path", certPath)
 
 	return tlsConfig, nil
 }

@@ -489,7 +489,7 @@ func (tm *TriggerManagerImpl) ClaimTrigger(ctx context.Context, triggerID string
 // the store first. The write is conditional on the record the claim was decided on, so a
 // claim lifts a revocation only when it read it. Caller holds tm.mutex.
 func (tm *TriggerManagerImpl) claimTriggerLocked(ctx context.Context, triggerID string, req *ClaimRequest) (*Trigger, error) {
-	tm.reconcileFromStoreLocked(ctx)
+	_ = tm.reconcileFromStoreLocked(ctx) // logged there; this node's copy answers
 
 	tenantID := extractTenantFromContext(ctx)
 	base, err := tm.decisionBaseLocked(ctx, triggerID)
