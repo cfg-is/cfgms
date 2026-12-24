@@ -2465,7 +2465,8 @@ func writeTestStewardEventAt(t *testing.T, store timeseries.LogStore, stewardID,
 	}))
 }
 
-// writeTestStewardEvent stores an event with the current time.
+// writeTestStewardEvent stores an event with the current time. It belongs to
+// "test-tenant": the steward must be registered there to be read.
 func writeTestStewardEvent(t *testing.T, store timeseries.LogStore, stewardID, level, message, correlationID string) {
 	t.Helper()
 	writeTestStewardEventAt(t, store, stewardID, level, message, correlationID, time.Now())
