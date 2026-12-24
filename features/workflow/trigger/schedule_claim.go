@@ -16,8 +16,8 @@ import (
 // the lease holds due times an earlier holder already fired.
 type dueClaimer interface {
 	// ClaimDue claims every due time of the trigger from due up to now. It does not when
-	// a node already claimed due: claimed is then false and through is the time that
-	// claim reached.
+	// a node already claimed due, or when the trigger was deleted: claimed is then false
+	// and through is the time that claim reached, or due.
 	ClaimDue(ctx context.Context, triggerID string, due, now time.Time) (claimed bool, through time.Time, err error)
 }
 
@@ -65,7 +65,7 @@ func (cs *CronScheduler) claimDue(ctx context.Context, scheduled *scheduledTrigg
 		if claimed {
 			return true
 		}
-		cs.logger.InfoCtx(ctx, "Another node already claimed this due time", "trigger_id", logging.RedactedID(id))
+		cs.logger.InfoCtx(ctx, "Due time not fired here: another node claimed it, or the trigger was deleted", "trigger_id", logging.RedactedID(id))
 		if next := cs.advance(scheduled, through); next.IsZero() || next.After(now) {
 			return false
 		}

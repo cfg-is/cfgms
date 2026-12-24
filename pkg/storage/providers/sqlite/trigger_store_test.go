@@ -563,11 +563,40 @@ func TestSQLiteTriggerStore_ClaimScheduleDue(t *testing.T) {
 	assert.True(t, claimed)
 
 	require.NoError(t, store.DeleteTrigger(ctx, "sq-claim"))
+	claimed, at, err = store.ClaimScheduleDue(ctx, "sq-claim", due, through)
+	require.NoError(t, err)
+	assert.False(t, claimed, "a deleted trigger gets no claim")
+	assert.True(t, due.Equal(at))
+	require.ErrorIs(t, store.DeleteTrigger(ctx, "sq-claim"), business.ErrTriggerNotFound)
+	require.NoError(t, store.StoreTrigger(ctx, testTriggerRecord("sq-claim", "tenant-a")))
 	claimed, _, err = store.ClaimScheduleDue(ctx, "sq-claim", due, through)
 	require.NoError(t, err)
 	assert.True(t, claimed, "the claim went with the trigger")
-	require.ErrorIs(t, store.DeleteTrigger(ctx, "sq-claim"), business.ErrTriggerNotFound)
 
 	_, _, err = store.ClaimScheduleDue(ctx, "", due, through)
 	require.Error(t, err)
+}
+
+// TestSQLiteTriggerStore_ADeleteLeavesNoClaim: whichever of a claim and a delete at the same
+// time comes first, no claim is left: a new trigger with that ID can claim the same due time.
+func TestSQLiteTriggerStore_ADeleteLeavesNoClaim(t *testing.T) {
+	store := newTestTriggerStore(t)
+	ctx := context.Background()
+	due := time.Date(2026, 12, 24, 2, 0, 0, 0, time.UTC)
+	for range 25 {
+		require.NoError(t, store.StoreTrigger(ctx, testTriggerRecord("sq-gone", "tenant-a")))
+		claimErr := make(chan error, 1)
+		go func() {
+			_, _, err := store.ClaimScheduleDue(ctx, "sq-gone", due, due)
+			claimErr <- err
+		}()
+		require.NoError(t, store.DeleteTrigger(ctx, "sq-gone"))
+		require.NoError(t, <-claimErr)
+
+		require.NoError(t, store.StoreTrigger(ctx, testTriggerRecord("sq-gone", "tenant-a")))
+		claimed, _, err := store.ClaimScheduleDue(ctx, "sq-gone", due, due)
+		require.NoError(t, err)
+		require.True(t, claimed)
+		require.NoError(t, store.DeleteTrigger(ctx, "sq-gone"))
+	}
 }
