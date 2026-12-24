@@ -142,8 +142,7 @@ func TestAPIHandler_HandleCreateTrigger(t *testing.T) {
 			expectedError:  "Invalid JSON payload",
 		},
 		{
-			// A schedule trigger with no schedule configuration fails real
-			// validation inside the manager, which the handler maps to 500.
+			// A schedule trigger with no schedule is refused, and the caller is told why.
 			name: "trigger validation failure",
 			requestBody: Trigger{
 				ID:           "test-2",
@@ -151,8 +150,8 @@ func TestAPIHandler_HandleCreateTrigger(t *testing.T) {
 				Type:         TriggerTypeSchedule,
 				WorkflowName: "test-workflow",
 			},
-			expectedStatus: http.StatusInternalServerError,
-			expectedError:  "Failed to create trigger",
+			expectedStatus: http.StatusBadRequest,
+			expectedError:  "the schedule cannot run: the trigger has no schedule",
 		},
 	}
 
@@ -506,8 +505,8 @@ func TestAPIHandler_HandleUpdateTrigger(t *testing.T) {
 			expectedError:  "Trigger not found",
 		},
 		{
-			// Updating an existing trigger with an invalid schedule config fails
-			// real validation, which the handler maps to 500.
+			// Updating a trigger to a schedule trigger with no schedule is refused,
+			// and the caller is told why.
 			name:      "update validation failure",
 			triggerID: "test-1",
 			requestBody: Trigger{
@@ -516,8 +515,8 @@ func TestAPIHandler_HandleUpdateTrigger(t *testing.T) {
 				Type:         TriggerTypeSchedule,
 				WorkflowName: "test-workflow",
 			},
-			expectedStatus: http.StatusInternalServerError,
-			expectedError:  "Failed to update trigger",
+			expectedStatus: http.StatusBadRequest,
+			expectedError:  "the schedule cannot run: the trigger has no schedule",
 		},
 	}
 

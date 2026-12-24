@@ -137,6 +137,9 @@ func TestWorkflowTriggerCreate_ControllerRefusals(t *testing.T) {
 		{"undeclared param", http.StatusBadRequest,
 			map[string]any{"error": "invalid workflow inputs: param_bogus: is not a parameter of the script version", "code": "inputs_invalid"},
 			[]string{"the pinned version does not take the trigger's stored inputs", "param_bogus: is not a parameter of the script version", "(inputs_invalid)"}},
+		{"a schedule that never comes", http.StatusBadRequest,
+			map[string]any{"error": "the schedule cannot run: it names a date that never comes", "code": "schedule_invalid"},
+			[]string{"create trigger: controller returned status 400: the schedule cannot run: it names a date that never comes"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newCreateTriggerController(t)

@@ -120,7 +120,7 @@ func (tm *TriggerManagerImpl) forgetCopyLocked(ctx context.Context, triggerID st
 	}
 	tm.unregisterActiveLocked(ctx, local, "failed to unregister a trigger written from the store")
 	stale := *local
-	stale.Status, stale.UpdatedAt = TriggerStatusError, time.Time{}
+	stale.Status, stale.StatusReason, stale.UpdatedAt = TriggerStatusError, "", time.Time{}
 	tm.triggers[triggerID] = &stale
 }
 
