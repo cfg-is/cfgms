@@ -36,18 +36,25 @@ type scriptedPull struct {
 }
 
 // scriptedConfigSession is a real in-process data-plane session whose config
-// pulls answer, in order, the scripted answers; the last one repeats.
+// pulls answer, in order, the scripted answers; the last one repeats. asked
+// holds the content identifier each pull named, empty for a pull without one.
 type scriptedConfigSession struct {
 	testDataPlaneSession
 	mu    sync.Mutex
 	pulls []*scriptedPull
 	next  int
+	asked []string
 }
 
 func (s *scriptedConfigSession) ReceiveConfig(ctx context.Context) (*dpTypes.ConfigTransfer, error) {
+	return s.ReceiveConfigIfChanged(ctx, "")
+}
+
+func (s *scriptedConfigSession) ReceiveConfigIfChanged(ctx context.Context, contentID string) (*dpTypes.ConfigTransfer, error) {
 	s.mu.Lock()
 	p := s.pulls[min(s.next, len(s.pulls)-1)]
 	s.next++
+	s.asked = append(s.asked, contentID)
 	s.mu.Unlock()
 	if p.entered != nil {
 		close(p.entered)
@@ -78,7 +85,8 @@ func noConfigurationPull() *scriptedPull {
 // gatedMonitorModule is a real Monitor-capable module whose state always
 // differs from the declared one. While armed, the next Get is held until the
 // gate is opened (its entered channel is closed when it starts); every Get,
-// every Set and every running monitor is counted. A new module is armed.
+// every Set, every monitor start and every running monitor is counted, and
+// written names the resources in the order of their Sets. A new module is armed.
 type gatedMonitorModule struct {
 	mu       sync.Mutex
 	armed    bool
@@ -87,6 +95,8 @@ type gatedMonitorModule struct {
 	gets     int
 	sets     int
 	monitors int
+	started  int
+	written  []string
 }
 
 func newGatedMonitorModule() *gatedMonitorModule {
@@ -142,10 +152,11 @@ func (m *gatedMonitorModule) Get(ctx context.Context, _ string) (modules.ConfigS
 	return execution.NewConfigState(map[string]interface{}{"state": "drifted"}), nil
 }
 
-func (m *gatedMonitorModule) Set(context.Context, string, modules.ConfigState) error {
+func (m *gatedMonitorModule) Set(_ context.Context, resourceID string, _ modules.ConfigState) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.sets++
+	m.written = append(m.written, resourceID)
 	return nil
 }
 
@@ -153,6 +164,7 @@ func (m *gatedMonitorModule) Monitor(context.Context, string, modules.ConfigStat
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.monitors++
+	m.started++
 	return nil
 }
 
@@ -184,12 +196,19 @@ func gatedResources(t *testing.T) []*controllerpb.ResourceConfig {
 // gatedResourcesOf declares two resources of the named gated module.
 func gatedResourcesOf(t *testing.T, module string) []*controllerpb.ResourceConfig {
 	t.Helper()
+	return namedResources(t, module, "res-a", "res-b")
+}
+
+// namedResources declares one resource of module per name.
+func namedResources(t *testing.T, module string, names ...string) []*controllerpb.ResourceConfig {
+	t.Helper()
 	desired, err := structpb.NewStruct(map[string]interface{}{"state": "present"})
 	require.NoError(t, err)
-	return []*controllerpb.ResourceConfig{
-		{Name: "res-a", Module: module, Config: desired},
-		{Name: "res-b", Module: module, Config: desired},
+	resources := make([]*controllerpb.ResourceConfig, 0, len(names))
+	for _, name := range names {
+		resources = append(resources, &controllerpb.ResourceConfig{Name: name, Module: module, Config: desired})
 	}
+	return resources
 }
 
 // serializationFixture is a launcher fixture whose controller answers config
@@ -221,6 +240,8 @@ func newSerializationFixtureOn(t *testing.T, f launcherFixture) serializationFix
 	f.c.controlPlane = newEventCapture()
 	f.c.dataPlaneSession = sess
 	f.c.signingCertPEMs = []string{certPEM}
+	f.c.scheduledPullBound = defaultScheduledPullBound
+	f.c.convergeIntervalCh = make(chan struct{}, 1)
 	f.c.mu.Unlock()
 	return serializationFixture{launcherFixture: f, signer: signer, sess: sess, mod: mod, log: capLog}
 }
@@ -235,7 +256,7 @@ func (f serializationFixture) configPull(t *testing.T, version string, settings 
 
 func (f serializationFixture) script(pulls ...*scriptedPull) {
 	f.sess.mu.Lock()
-	f.sess.pulls, f.sess.next = pulls, 0
+	f.sess.pulls, f.sess.next, f.sess.asked = pulls, 0, nil
 	f.sess.mu.Unlock()
 }
 
@@ -352,10 +373,12 @@ func TestSyncConfigNow_StaleNoConfigurationKeepsNewerConfig(t *testing.T) {
 	assert.False(t, removed, "the stale answer removes nothing")
 	_, discarded := f.log.FindDebug(logStaleConfigFetch)
 	assert.True(t, discarded, "the stale answer is logged at debug level")
-	f.c.configApplyMu.Lock()
-	removedFlag := f.c.configRemoved
-	f.c.configApplyMu.Unlock()
-	assert.False(t, removedFlag)
+
+	applied, _, _ := f.mod.counts()
+	require.NoError(t, f.c.TriggerConvergence(context.Background()))
+	assert.Equal(t, 2, f.sess.pullCount(), "a tick does not pull as it does while no configuration is in force")
+	gets, _, _ := f.mod.counts()
+	assert.Greater(t, gets, applied, "a tick applies the newer config")
 }
 
 // TestSyncConfigNow_StaleConfigAfterRemovalIsNotEnforced: a config delivered
@@ -438,6 +461,13 @@ func (s *scriptedConfigSession) pullCount() int {
 	return s.next
 }
 
+// askedFor returns the content identifier each config pull named.
+func (s *scriptedConfigSession) askedFor() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.asked...)
+}
+
 // TestTriggerConvergence_PullsAgainAfterARemoval: after the controller removed
 // the configuration in force, each convergence tick pulls the configuration
 // again while none is in force, so a removal that a transient controller fault
@@ -474,28 +504,46 @@ func TestTriggerConvergence_PullsAgainAfterARemoval(t *testing.T) {
 	assert.Greater(t, gets, applied, "the tick applied the configuration in force")
 }
 
-// TestTriggerConvergence_NeverAssignedDoesNotPull: a steward that never had a
-// configuration in force keeps waiting for one: a convergence tick pulls
-// nothing.
-func TestTriggerConvergence_NeverAssignedDoesNotPull(t *testing.T) {
+// TestTriggerConvergence_NeverAssignedPullsUntilAConfigurationArrives: a
+// steward that never had a configuration in force pulls on each convergence
+// tick, and the tick that receives one applies it.
+func TestTriggerConvergence_NeverAssignedPullsUntilAConfigurationArrives(t *testing.T) {
 	f := newSerializationFixture(t)
-	f.script(noConfigurationPull())
+	f.mod.open()
+	f.script(
+		noConfigurationPull(),
+		noConfigurationPull(),
+		f.configPull(t, "v-assigned", &controllerpb.StewardSettings{Id: f.c.stewardID}, gatedResources(t)),
+	)
 	require.NoError(t, f.c.syncConfigNow(context.Background(), "on-connect", nil))
 	_, never := f.log.FindInfo(logNoConfigurationAssigned)
 	require.True(t, never)
 
 	require.NoError(t, f.c.TriggerConvergence(context.Background()))
-	assert.Equal(t, 1, f.sess.pullCount(), "the tick pulled nothing")
-	_, skipped := f.log.FindInfo("No configuration available yet, skipping convergence run")
-	assert.True(t, skipped)
-	_, refetched := f.log.FindInfo(logRefetchRemovedConfig)
-	assert.False(t, refetched)
+	assert.Equal(t, 2, f.sess.pullCount(), "the tick pulled the configuration")
+	_, asked := f.log.FindInfo(logScheduledPullNoConfig)
+	assert.True(t, asked)
+	cfg, _ := f.storedConfig()
+	assert.Empty(t, cfg, "the controller still answers no configuration")
+	gets, sets, monitors := f.mod.counts()
+	assert.Zero(t, gets+sets+monitors, "there is nothing to apply")
+
+	require.NoError(t, f.c.TriggerConvergence(context.Background()))
+	assert.Equal(t, []string{"", "", ""}, f.sess.askedFor(), "no pull names a configuration")
+	_, version := f.storedConfig()
+	assert.Equal(t, "v-assigned", version, "the configuration is in force")
+	_, sets, monitors = f.mod.counts()
+	assert.Equal(t, 2, sets, "the tick that received the configuration applied it, once")
+	assert.Equal(t, 2, monitors, "its monitors are started as by a config sync")
+	_, removed := f.log.FindWarn(logConfigurationRemoved)
+	assert.False(t, removed, "no configuration was in force, so none was removed")
 }
 
 // TestSyncConfigNow_QueuedApplicationAfterStopIsSkipped: a config sync waiting
 // for the application in progress when the client stops (Disconnect closes
 // convergenceStop and stops the monitors) is not applied once it gets its
-// turn: its config is not stored and none of its resources is written.
+// turn: its config is not stored, none of its resources is written, and the sync
+// fails, so the steward does not report the command completed.
 func TestSyncConfigNow_QueuedApplicationAfterStopIsSkipped(t *testing.T) {
 	f := newSerializationFixture(t)
 	f.script(
@@ -512,7 +560,8 @@ func TestSyncConfigNow_QueuedApplicationAfterStopIsSkipped(t *testing.T) {
 	close(f.c.convergenceStop) // what Disconnect closes before it stops the monitors
 	f.mod.open()
 	require.NoError(t, awaitResult(t, first, "the first apply"))
-	require.NoError(t, awaitResult(t, second, "the queued sync"))
+	require.ErrorContains(t, awaitResult(t, second, "the queued sync"), "the client is stopping",
+		"a config that was not applied is not reported as applied")
 
 	_, version := f.storedConfig()
 	assert.Equal(t, "v-first", version, "the queued config is not stored")
@@ -520,4 +569,33 @@ func TestSyncConfigNow_QueuedApplicationAfterStopIsSkipped(t *testing.T) {
 	assert.Equal(t, 2, sets, "only the first apply wrote the resources")
 	_, skipped := f.log.FindDebug(logConfigApplyStopping)
 	assert.True(t, skipped, "the skipped application is logged at debug level")
+}
+
+// TestSyncConfigNow_RemovalAfterStopFails: the controller's "no configuration" that
+// arrives when the client stops removes nothing, and the sync fails.
+func TestSyncConfigNow_RemovalAfterStopFails(t *testing.T) {
+	f := newSerializationFixture(t)
+	f.mod.open()
+	f.script(f.configPull(t, "v-first", &controllerpb.StewardSettings{Id: f.c.stewardID}, gatedResources(t)), noConfigurationPull())
+	require.NoError(t, f.c.syncConfigNow(context.Background(), "sync-first", nil))
+
+	close(f.c.convergenceStop)
+	require.ErrorContains(t, f.c.syncConfigNow(context.Background(), "sync-removal", nil), "the client is stopping")
+	_, version := f.storedConfig()
+	assert.Equal(t, "v-first", version, "the config stays in force")
+}
+
+// TestStartOnConnectSync_StoppingIsNotAFailure: the on-connect pull of a client that stops
+// is not logged as a failed pull.
+func TestStartOnConnectSync_StoppingIsNotAFailure(t *testing.T) {
+	f := newSerializationFixture(t)
+	f.script(f.configPull(t, "v-late", &controllerpb.StewardSettings{Id: f.c.stewardID}, nil))
+	close(f.c.convergenceStop)
+	f.c.startOnConnectSync()
+	require.Eventually(t, func() bool {
+		_, ok := f.log.FindDebug("On-connect config sync skipped")
+		return ok
+	}, 10*time.Second, 10*time.Millisecond)
+	_, info := f.log.FindInfo("On-connect config sync skipped")
+	assert.False(t, info)
 }

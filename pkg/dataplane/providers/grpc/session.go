@@ -77,13 +77,19 @@ func (s *Session) SendConfig(_ context.Context, _ *types.ConfigTransfer) error {
 // Client mode: calls the SyncConfig RPC and collects config chunks.
 // Server mode: not the typical direction; returns an error.
 func (s *Session) ReceiveConfig(ctx context.Context) (*types.ConfigTransfer, error) {
+	return s.ReceiveConfigIfChanged(ctx, "")
+}
+
+// ReceiveConfigIfChanged is ReceiveConfig that names the configuration the
+// steward holds, so the controller can answer that it is unchanged.
+func (s *Session) ReceiveConfigIfChanged(ctx context.Context, contentID string) (*types.ConfigTransfer, error) {
 	if s.closed.Load() {
 		return nil, fmt.Errorf("session closed")
 	}
 
 	switch s.mode {
 	case "client":
-		return s.clientReceiveConfig(ctx)
+		return s.clientReceiveConfig(ctx, contentID)
 	default:
 		return nil, fmt.Errorf("ReceiveConfig is a client-side operation (steward receives config from controller); use SendConfig on the server side")
 	}
@@ -100,14 +106,14 @@ var (
 	configIdleBound    = 15 * time.Second
 )
 
-func (s *Session) clientReceiveConfig(ctx context.Context) (*types.ConfigTransfer, error) {
+func (s *Session) clientReceiveConfig(ctx context.Context, contentID string) (*types.ConfigTransfer, error) {
 	// Cancelling on return tears the RPC down when a bound trips mid-stream.
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 
 	bound := time.AfterFunc(configConnectBound, func() { cancel(interfaces.ErrConfigNoAnswer) })
 	defer bound.Stop()
-	stream, err := s.openConfigStream(ctx)
+	stream, err := s.openConfigStream(ctx, contentID)
 	if err != nil {
 		return nil, err
 	}
@@ -131,6 +137,10 @@ func (s *Session) clientReceiveConfig(ctx context.Context) (*types.ConfigTransfe
 		s.provider.stats.bytesReceived.Add(int64(len(chunk.Data)))
 	}
 
+	if contentID != "" && len(chunks) == 1 && chunks[0].GetUnchanged() {
+		return nil, interfaces.ErrConfigUnchanged
+	}
+
 	cfg, err := chunksToConfigTransfer(chunks)
 	if err != nil {
 		return nil, s.configFetchError(ctx, "failed to reassemble config", err, interfaces.ErrConfigNoAnswer)
@@ -140,10 +150,10 @@ func (s *Session) clientReceiveConfig(ctx context.Context) (*types.ConfigTransfe
 	return cfg, nil
 }
 
-// openConfigStream asks the controller for the configuration. It waits for the
-// connection when that is not up yet.
-func (s *Session) openConfigStream(ctx context.Context) (grpc.ServerStreamingClient[transportpb.ConfigChunk], error) {
-	stream, err := s.client.SyncConfig(ctx, &transportpb.ConfigSyncRequest{StewardId: s.stewardID})
+// openConfigStream asks the controller for the configuration, unless it is the
+// one with contentID. It waits for the connection when that is not up yet.
+func (s *Session) openConfigStream(ctx context.Context, contentID string) (grpc.ServerStreamingClient[transportpb.ConfigChunk], error) {
+	stream, err := s.client.SyncConfig(ctx, &transportpb.ConfigSyncRequest{StewardId: s.stewardID, CurrentVersion: contentID})
 	if err == nil {
 		return stream, nil
 	}
