@@ -947,6 +947,62 @@ func TestReconnectDuringHangingDial_DoesNotWaitForIt(t *testing.T) {
 	assert.True(t, commandArrives(server, stewardID, received, 15*time.Second), "the client is back before the dial gives up")
 }
 
+// TestReconnectDuringTwoHangingDials_EndsBoth calls Reconnect while Start and the loop of an
+// earlier Reconnect both dial an address that does not answer. Neither may be left to wait for
+// the end of its dial, which takes 20 seconds.
+func TestReconnectDuringTwoHangingDials_EndsBoth(t *testing.T) {
+	const stewardID = "steward-two-hanging-dials"
+	tc := newTestCA(t)
+	server, listener := startReconnectServer(t, tc, registry.NewRegistry())
+	silent, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = silent.Close() })
+	client := newTestClient(t, silent.LocalAddr().String(), tc.clientTLSConfig(t, stewardID), stewardID)
+	client.quicConfigOverride = nil
+	received := receiveCommands(t, client, stewardID)
+
+	// Each dial has its own source address.
+	dialers := make(map[string]struct{})
+	waitForDialers := func(n int) {
+		t.Helper()
+		require.NoError(t, silent.SetReadDeadline(time.Now().Add(30*time.Second)))
+		buf := make([]byte, 2048)
+		for len(dialers) < n {
+			_, from, err := silent.ReadFrom(buf)
+			require.NoError(t, err, "%d of %d dials seen", len(dialers), n)
+			dialers[from.String()] = struct{}{}
+		}
+	}
+
+	started := make(chan error, 1)
+	go func() { started <- client.Start(context.Background()) }()
+	t.Cleanup(func() { _ = client.Stop(context.Background()) })
+	waitForDialers(1)
+	require.NoError(t, client.Reconnect(context.Background()))
+	waitForDialers(3)
+	attempts := client.reconnectAttempts.Load()
+
+	SetAddrUnderSendMu(client, server.ListenAddr())
+	require.NoError(t, client.Reconnect(context.Background()))
+	limit := time.After(15 * time.Second)
+	select {
+	case err := <-started:
+		require.NoError(t, err)
+	case <-limit:
+		t.Fatal("Start still waits for its old dial")
+	}
+	for client.reconnectAttempts.Load() == attempts {
+		select {
+		case <-limit:
+			t.Fatal("the loop still waits for its old dial")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	assert.True(t, commandArrives(server, stewardID, received, 30*time.Second))
+	assert.Eventually(t, func() bool { return listener.ActiveConnections() == 1 },
+		30*time.Second, 10*time.Millisecond, "one connection is left")
+}
+
 // TestReconnectDuringStart_StartEndsConnected lets the loop of a Reconnect connect the
 // client while the first dial of Start is held until the time for Start is over.
 func TestReconnectDuringStart_StartEndsConnected(t *testing.T) {
