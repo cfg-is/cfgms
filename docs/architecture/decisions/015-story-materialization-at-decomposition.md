@@ -32,6 +32,8 @@ Re-examining what dispatch-time deferral actually protected:
 
 **`--defer` is the exception path.** A story whose body must not be world-readable while queued — a security fix describing a live vulnerability, business/customer specifics — is created with `create-story ... --defer`. It stays a private draft and is materialized by `po-act.sh dispatch` exactly as under the #1469 model. Deferral is a deliberate per-story call, never the default.
 
+**Note (2026-12-23): private security fixes.** A private security fix no longer follows the path above. Its body carries the private-security-draft marker, and `techlead` files it with `pipeline-helper.sh file-private-fix`. It stays a private draft: dispatch and `materialize` refuse a body with the marker, so neither makes it public. Only the founder makes it public (`techlead --release-private` files a new body without the marker). The fix ships through a public pull request whose text names no weakness. Other `--defer` drafts are unchanged.
+
 **Public-body hygiene becomes a standing authoring rule.** Story bodies are public at creation: no secrets, no credentials, no customer/business specifics, no exploit-grade detail about unfixed vulnerabilities. Content that fails this test either moves to a `--defer` draft or is rewritten.
 
 Corollaries:
