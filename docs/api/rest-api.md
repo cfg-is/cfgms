@@ -1386,7 +1386,10 @@ the result of a script it ran (`completed` or `failed`, with no `result_code`) f
 that left out the cfg API access the script version declares because the steward was locked.
 The note follows the command that reported: when an entry was sent more than once, a result
 from a send with access has no note. A command the steward reports it could not run (for
-example no logged-in user, or a script that started and timed out) has no note. Such a job
+example no logged-in user, invalid parameters, a relay or process that could not start) has
+no note; a script that started and then failed (for example on its timeout) has the note when
+its steward reports that it started (`script_started` on its `command_failed` event); a
+steward version that does not report it gives no note for such a failure. Such a job
 has `api_access_withheld` `true`, set as the result is recorded. `note` is absent on every
 other job.
 
@@ -5895,6 +5898,54 @@ Each web account has exactly one of:
 | neither | Account belongs to the caller's own tenant on creation. A caller with no tenant is refused with `403 NO_TENANT_SCOPE`. |
 
 `root_scope` and `tenant_id` are mutually exclusive — supplying both returns `400 INVALID_SCOPE`. An empty `tenant_id` alone **never** grants root scope; `root_scope: true` must be set explicitly (defense-in-depth).
+
+#### Accounts and RBAC roles
+
+Every account has an RBAC subject whose ID is the account `id`. Creating an account
+(this route, or approving a credential request for a new account) stores the subject
+first. An account that the controller host's own setup tools create (the first
+administrator and admin bundles) gets its subject at the next controller start, or when a
+subject route first addresses it. A new account holds no role. The subject's
+tenant follows the account's tenant; a root-scope account's subject is in the
+deployment's root tenant. A reset that moves an account to another tenant removes all its
+role assignments, recorded as `account.roles_removed`. Deleting an account removes its
+subject and assignments. A reset that keeps the account's tenant goes on when the subject
+cannot be stored: the account event then carries `rbac_subject_store_failed`. A new account
+and a tenant move fail with `500` instead. On a tenant move the roles are removed before the
+account record is written, so a move that then fails with `409` or `500` has already
+removed them; that is audited as `account.roles_removed`. At controller start, every stored account without a subject gets
+one, a subject in another tenant than its account is moved (losing its roles), and a
+subject a deleted account left behind is removed.
+
+On the subject routes the account record decides the tenant: the caller's scope is checked
+on the account's tenant, under the same rule as the account routes, and a subject stored
+in another tenant is repaired before it is served.
+
+`GET`, `POST` and `DELETE /api/v1/rbac/subjects/{id}/roles` list, assign and revoke the
+roles of an account. Every controller node reads the subject from the durable store on
+each of these requests, so a change made on another node is seen; when the store cannot
+be read the answer is `500 STORE_ERROR`. Assigning a role the account already holds
+answers success, adds nothing and writes no audit event. A role is assigned to accounts of
+its own tenant: a role of another tenant than the account's (a root-scope account belongs
+to the deployment's root tenant) is refused with `409 ROLE_TENANT_MISMATCH`. A caller cannot
+assign a system role or a role outside the tenants it can reach. Assigning, changing and
+deleting a role read it from the durable store, so a role deleted on another node answers
+`404`. Assigning a role to an account is audited as `account.role_assigned`, revoking one as
+`account.role_revoked`.
+
+The controller's privilege escalation prevention limits assignments to one account. Each
+node counts its own, in memory, and answers `403 ESCALATION_BLOCKED`:
+
+- after four successful assignments to the account within 2 minutes, every further one;
+- after two successful assignments of high-privilege roles within 5 minutes, another
+  high-privilege role (a role whose name or ID contains `admin`, `super`, `root`, `system`,
+  `manager` or `owner`);
+- after assignment attempts in two tenants within 10 minutes (an account that was moved and
+  given a role on both sides of the move), every further one until the older attempts are
+  more than 10 minutes old.
+
+A role grants an account no permission: those come only from the account's `permissions`
+list, and the RBAC manager answers no permission for the subject of an account.
 
 #### POST /api/v1/accounts
 

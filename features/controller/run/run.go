@@ -226,10 +226,12 @@ type JobRecord struct {
 	// arrives (Manager.SettleJobAPIAccess): a send records the ID of a command it
 	// sends without that scope (Manager.RecordJobAPIAccess), and the result is
 	// matched to the command whose script reported it. A job keeps the IDs of
-	// its last two such sends; a send with access records nothing, since its
-	// command ID is never among them. A command the steward reports it could not
-	// run (command_failed) matches none. JobNote words it for the device's
-	// result.
+	// its last two such send attempts, sent or not: an attempt that was not sent
+	// gives its place back to the one before it (Manager.RestoreJobAPIAccess),
+	// but a third attempt has already dropped the oldest. A send with access
+	// records nothing, since its command ID is never among them. A command the
+	// steward reports it could not run (command_failed without script_started)
+	// matches none. JobNote words it for the device's result.
 	APIAccessWithheld bool `json:"api_access_withheld,omitempty"`
 }
 

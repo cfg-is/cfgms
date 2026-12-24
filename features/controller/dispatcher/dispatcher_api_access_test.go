@@ -271,3 +271,52 @@ BEGIN SELECT RAISE(ABORT, 'refused'); END`)
 	require.Equal(t, 1, h.cp.sentCount())
 	assert.Empty(t, run.JobNote(h.scriptRan(t, runID, h.cp.lastSent().Command.ID)))
 }
+
+// A script whose process started and then failed (for example killed at its
+// timeout) ran without cfg API access, and the steward says it started: its
+// command_failed result keeps the note.
+func TestDispatcher_APIAccess_StartedScriptThatFailedKeepsTheNote(t *testing.T) {
+	h := newLockdownHarness(t, true)
+	h.pred.lock("device-1")
+	runID := startSignedRunDeclaring(t, h, []string{"runs:read"})
+	h.d.dispatchForDevice(context.Background(), "device-1")
+	require.Equal(t, 1, h.cp.sentCount())
+	commandID := h.cp.lastSent().Command.ID
+	job := h.onlyJob(t, runID)
+
+	require.NoError(t, h.cp.injectEvent(context.Background(), &controlplaneTypes.Event{
+		ID: "evt-" + commandID, Type: controlplaneTypes.EventCommandFailed, StewardID: "device-1", CommandID: commandID,
+		Timestamp: time.Now(), Details: map[string]interface{}{
+			"execution_id":    job.ExecutionID,
+			"error":           "script execution timed out after 1s",
+			"timeout_seconds": "1",
+			"script_started":  "true",
+		},
+	}))
+
+	job = h.onlyJob(t, runID)
+	assert.Equal(t, run.JobStatusFailed, job.Status)
+	assert.Empty(t, job.ResultCode)
+	assert.True(t, job.APIAccessWithheld)
+	assert.Equal(t, run.APIAccessWithheldNote, run.JobNote(job))
+}
+
+// ranCommand counts a command_failed event as run only when its details say the
+// script's process had started.
+func TestRanCommand(t *testing.T) {
+	for name, tc := range map[string]struct {
+		eventType controlplaneTypes.EventType
+		details   map[string]interface{}
+		want      string
+	}{
+		"script_completed":                    {controlplaneTypes.EventScriptCompleted, map[string]interface{}{"exit_code": float64(0)}, "cmd-1"},
+		"command_failed, started as a string": {controlplaneTypes.EventCommandFailed, map[string]interface{}{"script_started": "true"}, "cmd-1"},
+		"command_failed, started as a bool":   {controlplaneTypes.EventCommandFailed, map[string]interface{}{"script_started": true}, "cmd-1"},
+		"command_failed, no script_started":   {controlplaneTypes.EventCommandFailed, map[string]interface{}{"error": "no user is logged in"}, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			event := &controlplaneTypes.Event{Type: tc.eventType, CommandID: "cmd-1", Details: tc.details}
+			assert.Equal(t, tc.want, ranCommand(event, tc.eventType == controlplaneTypes.EventCommandFailed))
+		})
+	}
+}

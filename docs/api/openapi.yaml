@@ -1593,7 +1593,8 @@ paths:
         failed with result_code locked_run_unsigned and result_detail "a locked
         steward runs a library script only when the person who runs it signs
         that run" when its queue entry carries no readable person's run signature
-        naming that steward, with result_code expired (not a locked-steward refusal) and
+        naming that steward (or a passkey signature with no roster manifest for
+        it), with result_code expired (not a locked-steward refusal) and
         result_detail "the person's signature for this run expired before it
         reached the steward; start the run again" when the signature expired
         before it could be sent (to a locked or an unlocked steward), and with

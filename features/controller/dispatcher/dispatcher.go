@@ -1200,10 +1200,13 @@ func (d *Dispatcher) endLockedRunUnsupported(ctx context.Context, deviceID strin
 // endLockedRun ends a library script that cannot reach its locked steward, with
 // code ("locked_run_unsigned" or "locked_run_dna_parameter") and text, its
 // controller text; a first attempt is recorded by first. As
-// endLockedRunUnsupported does, the retry of an idempotent run records a plain
-// failure whose text says an earlier attempt ran: a retry is never a person's run
-// (those are never re-queued), so it is the retry of a run no person signed, such
-// as a schedule's, whose earlier attempt ran before the steward was locked.
+// endLockedRunUnsupported does, a retry (retry_count > 0) records a plain failure
+// whose text says an earlier attempt ran. Only an operator-origin entry reaches
+// this function: the retry of a run no person signed, such as a schedule's, is
+// refused by the lockdown gate first (refuseLockedDown). A retry that reaches it
+// is an operator-origin copy (a person's run is never re-queued, and RetryCopy
+// keeps the operator principal and drops the signature) whose earlier attempt
+// already ran on the device.
 func (d *Dispatcher) endLockedRun(ctx context.Context, deviceID string, exec *script.QueuedExecution, code, text string, first lockedRunRecord) {
 	d.logger.Warn("Execution refused: a library script for a locked steward cannot be sent",
 		"device_id", logging.SanitizeLogValue(deviceID),
@@ -2249,22 +2252,39 @@ type completionMeta struct {
 	personRun  bool
 	retryCount int
 	origQE     *script.QueuedExecution
-	// ranCommand is the command whose script reported the completion (see
-	// ranCommand); it is not read from the queue entry.
+	// ranCommand is the command whose script reported the completion, empty
+	// when the steward reports the script did not run (see ranCommand); it is
+	// not read from the queue entry.
 	ranCommand string
 }
 
 // ranCommand is the ID of the command whose script the completion event reports
-// as run: the event's command ID for a script_completed event, and empty for a
-// command_failed one, where the steward reports it could not run the command
-// (no logged-in user, invalid parameters, a relay or an executor that could not
-// start the script). A script that started and then failed on a timeout is
-// reported command_failed too, and is treated the same way.
+// as run: the event's command ID for a script_completed event, and for a
+// command_failed one whose details say the script's process had started
+// (script_started, for example a script killed at its timeout). It is empty for
+// every other command_failed event, where the steward reports it could not run
+// the command (no logged-in user, invalid parameters, a relay or a process that
+// could not start). A steward version that does not send script_started reports
+// a script that started and then failed as one that could not run, so such a
+// failure gives no note.
 func ranCommand(event *controlplaneTypes.Event, commandFailed bool) string {
-	if commandFailed {
+	if commandFailed && !scriptStartedDetail(event.Details) {
 		return ""
 	}
 	return event.CommandID
+}
+
+// scriptStartedDetail reports whether a command_failed event's details say the
+// script's process had started: script_started is the string "true", as it
+// travels over gRPC, or the bool true an in-process event may carry.
+func scriptStartedDetail(details map[string]interface{}) bool {
+	switch v := details["script_started"].(type) {
+	case string:
+		return v == "true"
+	case bool:
+		return v
+	}
+	return false
 }
 
 // shouldRetry reports whether a failed execution is re-queued: an action is never

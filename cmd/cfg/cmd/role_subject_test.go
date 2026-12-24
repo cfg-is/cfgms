@@ -117,10 +117,11 @@ func TestRoleSubjectError_Sentences(t *testing.T) {
 		{"INSUFFICIENT_PERMISSIONS", "act: you do not hold the permission this needs (rbac:assign-role to assign, " +
 			"rbac:revoke-role to revoke, rbac:list-subject-roles to list)"},
 		{"JUSTIFICATION_REQUIRED", "act: the controller requires a justification of 10 to 1000 characters (--justification)"},
-		{"SUBJECT_NOT_FOUND", "act: the controller holds no RBAC subject for this account in a tenant you can reach"},
+		{"SUBJECT_NOT_FOUND", "act: no such account subject in a tenant you can reach"},
+		{"ROLE_TENANT_MISMATCH", `act: role "r?1" belongs to another tenant than the account`},
 		{"ROLE_NOT_FOUND", `act: role "r?1" not found in a tenant you can reach`},
 		{"SYSTEM_ROLE_IMMUTABLE", `act: role "r?1" is a system role, which cannot be assigned to an account this way`},
-		{"ESCALATION_BLOCKED", `act: role "r?1" holds permissions you do not hold yourself (privilege escalation prevention)`},
+		{"ESCALATION_BLOCKED", `act: the privilege escalation prevention of the controller refused role "r?1"`},
 		{"REVOKE_SET_UP_NOT_PERMITTED", "act: revoking what this account set up needs account:update and an account of " +
 			"the role's tenant within your scope; nothing was revoked, the role included"},
 		{"SERVICE_UNAVAILABLE", "act: the controller's RBAC service is not available"},
