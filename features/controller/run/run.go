@@ -219,6 +219,37 @@ type JobRecord struct {
 
 	ScriptVersion string `json:"script_version,omitempty"`
 	ScriptHash    string `json:"script_hash,omitempty"`
+
+	// APIAccessWithheld records that the result the device reported came from a
+	// command that left out the cfg API scope its script version declares,
+	// because the steward was locked (Epic #6900). It is decided as the result
+	// arrives (Manager.SettleJobAPIAccess): a send records the ID of a command it
+	// sends without that scope (Manager.RecordJobAPIAccess), and the result is
+	// matched to the command whose script reported it. A job keeps the IDs of
+	// its last two such send attempts, sent or not: an attempt that was not sent
+	// gives its place back to the one before it (Manager.RestoreJobAPIAccess),
+	// but a third attempt has already dropped the oldest. A send with access
+	// records nothing, since its command ID is never among them. A command the
+	// steward reports it could not run (command_failed without script_started)
+	// matches none. JobNote words it for the device's result.
+	APIAccessWithheld bool `json:"api_access_withheld,omitempty"`
+}
+
+// APIAccessWithheldNote is what the result of a script that ran on a locked
+// steward without its declared cfg API access says.
+const APIAccessWithheldNote = "ran without cfg API access (steward locked)"
+
+// JobNote is APIAccessWithheldNote for a job whose device reported the result of
+// a script it ran from a command sent without the script's declared cfg API
+// access (APIAccessWithheld), and empty for every other job: one not finished
+// yet, one the controller ended with a result code, and one whose command the
+// steward could not run never claims the script ran.
+func JobNote(job *JobRecord) string {
+	if job == nil || !job.APIAccessWithheld || job.ResultCode != "" ||
+		(job.Status != JobStatusCompleted && job.Status != JobStatusFailed) {
+		return ""
+	}
+	return APIAccessWithheldNote
 }
 
 // ExecutionGrant records a per-execution API access grant created at dispatch time.
@@ -307,6 +338,12 @@ type RunStore interface {
 	// expiry sweep reads: the queue entry's script.MetaJobSendTracked marker
 	// decides which job the sweep closes.
 	ListOpenScriptJobs(createdBefore time.Time) ([]*JobRecord, error)
+
+	// RecordJobWithheldCommand, RestoreJobWithheldCommand and SettleJobAPIAccess
+	// are business.ScriptRunStore's methods of the same names (Epic #6900).
+	RecordJobWithheldCommand(jobID, commandID string) (changed bool, err error)
+	RestoreJobWithheldCommand(jobID, commandID string) (changed bool, err error)
+	SettleJobAPIAccess(jobID, reportingCommandID string) (pending bool, err error)
 
 	// Grant management for zero-trust script API access (Issue #1675).
 
@@ -403,7 +440,10 @@ CREATE TABLE IF NOT EXISTS script_run_jobs (
     result_code   TEXT,
     dispatched_at DATETIME,
     script_version TEXT,
-    script_hash    TEXT
+    script_hash    TEXT,
+    api_access_withheld INTEGER NOT NULL DEFAULT 0,
+    api_access_command TEXT NOT NULL DEFAULT '',
+    api_access_prev_command TEXT NOT NULL DEFAULT ''
 );`
 	const createJobsIndex = `
 CREATE INDEX IF NOT EXISTS idx_srj_run_id ON script_run_jobs(run_id);`
@@ -461,8 +501,9 @@ CREATE TABLE IF NOT EXISTS script_run_text_replaced (
 
 // migrateJobColumns adds the columns script_run_jobs gained after its first
 // release when they are missing: output/stderr/exit_code (Issue #1995) and the
-// steward-action result_code/dispatched_at (Issue #4625), and the pinned
-// script_version/script_hash.
+// steward-action result_code/dispatched_at (Issue #4625), the pinned
+// script_version/script_hash, and api_access_withheld with the withheld
+// commands api_access_command/api_access_prev_command (Epic #6900).
 func (s *RunStoreSQL) migrateJobColumns() error {
 	return s.addMissingColumns("script_run_jobs", []columnDDL{
 		{"output", "ALTER TABLE script_run_jobs ADD COLUMN output TEXT"},
@@ -472,6 +513,9 @@ func (s *RunStoreSQL) migrateJobColumns() error {
 		{"dispatched_at", "ALTER TABLE script_run_jobs ADD COLUMN dispatched_at DATETIME"},
 		{"script_version", "ALTER TABLE script_run_jobs ADD COLUMN script_version TEXT"},
 		{"script_hash", "ALTER TABLE script_run_jobs ADD COLUMN script_hash TEXT"},
+		{"api_access_withheld", "ALTER TABLE script_run_jobs ADD COLUMN api_access_withheld INTEGER NOT NULL DEFAULT 0"},
+		{"api_access_command", "ALTER TABLE script_run_jobs ADD COLUMN api_access_command TEXT NOT NULL DEFAULT ''"},
+		{"api_access_prev_command", "ALTER TABLE script_run_jobs ADD COLUMN api_access_prev_command TEXT NOT NULL DEFAULT ''"},
 	})
 }
 
@@ -598,8 +642,8 @@ func (s *RunStoreSQL) CreateJob(j *JobRecord) error {
 	const q = `
 INSERT INTO script_run_jobs
     (job_id, run_id, device_id, execution_id, status, created_at, completed_at, output, stderr, exit_code,
-     result_code, dispatched_at, script_version, script_hash)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+     result_code, dispatched_at, script_version, script_hash, api_access_withheld)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	var completedAt, dispatchedAt interface{}
 	if j.CompletedAt != nil {
 		completedAt = *j.CompletedAt
@@ -613,7 +657,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 		string(j.Status), j.CreatedAt, completedAt,
 		nullableStr(j.Output), nullableStr(j.Stderr), j.ExitCode,
 		nullableStr(j.ResultCode), dispatchedAt,
-		nullableStr(j.ScriptVersion), nullableStr(j.ScriptHash),
+		nullableStr(j.ScriptVersion), nullableStr(j.ScriptHash), j.APIAccessWithheld,
 	)
 	return err
 }
@@ -729,13 +773,13 @@ LIMIT ? OFFSET ?`, limit, offset)
 }
 
 const jobSelectCols = `job_id, run_id, device_id, execution_id, status, created_at, completed_at, output, stderr, exit_code,
-       result_code, dispatched_at, script_version, script_hash`
+       result_code, dispatched_at, script_version, script_hash, api_access_withheld`
 
 // jobSelectColsQualified is jobSelectCols prefixed with the "j" alias for the
 // jobs/runs joins in ListStaleActionJobs and ListOpenScriptJobs. It is a literal so the query text is
 // never built at runtime; a test keeps it in step with jobSelectCols.
 const jobSelectColsQualified = `j.job_id, j.run_id, j.device_id, j.execution_id, j.status, j.created_at, j.completed_at, j.output, j.stderr, j.exit_code,
-       j.result_code, j.dispatched_at, j.script_version, j.script_hash`
+       j.result_code, j.dispatched_at, j.script_version, j.script_hash, j.api_access_withheld`
 
 func scanJob(row rowScanner) (*JobRecord, error) {
 	j := &JobRecord{}
@@ -754,7 +798,7 @@ func scanJob(row rowScanner) (*JobRecord, error) {
 		&j.JobID, &j.RunID, &j.DeviceID, &executionID,
 		(*string)(&j.Status), &j.CreatedAt, &completedAt,
 		&output, &stderr, &exitCode, &resultCode, &dispatchedAt,
-		&scriptVer, &scriptHash,
+		&scriptVer, &scriptHash, &j.APIAccessWithheld,
 	); err != nil {
 		return nil, err
 	}
@@ -876,6 +920,46 @@ WHERE job_id = ? AND status = ? AND dispatched_at IS NULL`, at.UTC(), jobID, str
 func (s *RunStoreSQL) ClearJobSent(jobID string, at time.Time) (bool, error) {
 	res, err := s.db.Exec(`UPDATE script_run_jobs SET dispatched_at = NULL
 WHERE job_id = ? AND status = ? AND dispatched_at = ?`, jobID, string(JobStatusPending), at.UTC())
+	if err != nil {
+		return false, err
+	}
+	return rowsChanged(res)
+}
+
+// RecordJobWithheldCommand records commandID as the latest withheld command of
+// a pending job, keeping the one it replaces as the previous one. Every SET
+// expression reads the row as it was before the update.
+func (s *RunStoreSQL) RecordJobWithheldCommand(jobID, commandID string) (bool, error) {
+	res, err := s.db.Exec(`UPDATE script_run_jobs
+SET api_access_prev_command = api_access_command, api_access_command = ?
+WHERE job_id = ? AND status = ? AND api_access_command <> ?`, commandID, jobID, string(JobStatusPending), commandID)
+	if err != nil {
+		return false, err
+	}
+	return rowsChanged(res)
+}
+
+// RestoreJobWithheldCommand makes the previous withheld command of a pending
+// job the latest again while commandID is still the latest.
+func (s *RunStoreSQL) RestoreJobWithheldCommand(jobID, commandID string) (bool, error) {
+	if commandID == "" {
+		return false, nil
+	}
+	res, err := s.db.Exec(`UPDATE script_run_jobs
+SET api_access_command = api_access_prev_command, api_access_prev_command = ''
+WHERE job_id = ? AND status = ? AND api_access_command = ?`, jobID, string(JobStatusPending), commandID)
+	if err != nil {
+		return false, err
+	}
+	return rowsChanged(res)
+}
+
+// SettleJobAPIAccess sets api_access_withheld of a pending job to whether
+// reportingCommandID is one of its withheld commands; an empty one matches none.
+func (s *RunStoreSQL) SettleJobAPIAccess(jobID, reportingCommandID string) (bool, error) {
+	res, err := s.db.Exec(`UPDATE script_run_jobs
+SET api_access_withheld = (? <> '' AND (api_access_command = ? OR api_access_prev_command = ?))
+WHERE job_id = ? AND status = ?`, reportingCommandID, reportingCommandID, reportingCommandID, jobID, string(JobStatusPending))
 	if err != nil {
 		return false, err
 	}
@@ -1872,6 +1956,47 @@ func (m *Manager) MarkScriptJobSent(_ context.Context, runID, jobID string, at t
 func (m *Manager) ClearScriptJobSent(_ context.Context, runID, jobID string, at time.Time) error {
 	if _, err := m.store.ClearJobSent(jobID, at); err != nil {
 		return fmt.Errorf("clear script job sent: job %s of run %s: %w", jobID, runID, err)
+	}
+	return nil
+}
+
+// RecordJobAPIAccess records on a pending job that commandID, the command about
+// to be sent, leaves out the cfg API scope its script declares (Epic #6900). It
+// returns an error, and the command must not be sent, unless the job exists,
+// is pending and now records commandID.
+func (m *Manager) RecordJobAPIAccess(_ context.Context, runID, jobID, commandID string) error {
+	if commandID == "" {
+		return fmt.Errorf("record job API access: job %s of run %s: no command ID", jobID, runID)
+	}
+	changed, err := m.store.RecordJobWithheldCommand(jobID, commandID)
+	if err != nil {
+		return fmt.Errorf("record job API access: job %s of run %s: %w", jobID, runID, err)
+	}
+	if !changed {
+		return fmt.Errorf("record job API access: job %s of run %s is not pending", jobID, runID)
+	}
+	return nil
+}
+
+// RestoreJobAPIAccess undoes RecordJobAPIAccess for commandID, a command that
+// was never sent, so that the record names the commands that may have reached
+// the steward. A job whose latest withheld command is another one, or that is no
+// longer pending, is left as it is, which is not an error.
+func (m *Manager) RestoreJobAPIAccess(_ context.Context, runID, jobID, commandID string) error {
+	if _, err := m.store.RestoreJobWithheldCommand(jobID, commandID); err != nil {
+		return fmt.Errorf("restore job API access: job %s of run %s: %w", jobID, runID, err)
+	}
+	return nil
+}
+
+// SettleJobAPIAccess decides, before the device's result is recorded on the
+// pending job, whether that result came from a command sent without the
+// script's declared cfg API access: reportingCommandID is the command whose
+// script reported it, empty when the steward reports the command did not run. A
+// job that is no longer pending is left as it is, which is not an error.
+func (m *Manager) SettleJobAPIAccess(_ context.Context, runID, jobID, reportingCommandID string) error {
+	if _, err := m.store.SettleJobAPIAccess(jobID, reportingCommandID); err != nil {
+		return fmt.Errorf("settle job API access: job %s of run %s: %w", jobID, runID, err)
 	}
 	return nil
 }

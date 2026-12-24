@@ -32,7 +32,11 @@ enum TaskMessageType {
 
 message ConfigSyncRequest {
   string steward_id = 1;
-  string current_version = 2;  // steward's current config version (for delta)
+  // Content identifier of the configuration the steward holds, as the controller
+  // sent it with that configuration. When the controller would serve the same
+  // content it answers with one unchanged ConfigChunk. Empty asks for the
+  // configuration itself.
+  string current_version = 2;
   repeated string modules = 3; // optional: specific modules to sync
 }
 
@@ -42,6 +46,10 @@ message ConfigChunk {
   int32 total_chunks = 3;
   string version = 4;
   string config_id = 5;
+  // The configuration named by ConfigSyncRequest.current_version is the one the
+  // controller would serve. Sent only in answer to a request that names one, as
+  // the only chunk of the stream and without data.
+  bool unchanged = 6;
 }
 
 // === Module Bundle Fetch ===

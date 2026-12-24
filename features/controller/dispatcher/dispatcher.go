@@ -208,6 +208,18 @@ type RunCompletionSink interface {
 	// same at set. It is called only when the send proved the command never left
 	// the controller.
 	ClearScriptJobSent(ctx context.Context, runID, jobID string, at time.Time) error
+	// RecordJobAPIAccess records on a pending job that commandID, the command
+	// about to be sent, leaves out the cfg API scope its script declares. An
+	// error means the job does not record it, and the command must not be sent.
+	RecordJobAPIAccess(ctx context.Context, runID, jobID, commandID string) error
+	// RestoreJobAPIAccess undoes RecordJobAPIAccess for commandID, a command that
+	// was never sent.
+	RestoreJobAPIAccess(ctx context.Context, runID, jobID, commandID string) error
+	// SettleJobAPIAccess decides, before a script's result is recorded on its
+	// pending job, whether the result came from a command RecordJobAPIAccess
+	// recorded: reportingCommandID is the command whose script reported it,
+	// empty when the steward could not run the command.
+	SettleJobAPIAccess(ctx context.Context, runID, jobID, reportingCommandID string) error
 	// RecordJobRetry records on a pending job the execution id its retry was
 	// queued under.
 	RecordJobRetry(ctx context.Context, runID, jobID, executionID string) error
@@ -1188,13 +1200,10 @@ func (d *Dispatcher) endLockedRunUnsupported(ctx context.Context, deviceID strin
 // endLockedRun ends a library script that cannot reach its locked steward, with
 // code ("locked_run_unsigned" or "locked_run_dna_parameter") and text, its
 // controller text; a first attempt is recorded by first. As
-// endLockedRunUnsupported does, a retry (retry_count > 0) records a plain failure
-// whose text says an earlier attempt ran. Only an operator-origin entry reaches
-// this function: the retry of a run no person signed, such as a schedule's, is
-// refused by the lockdown gate first (refuseLockedDown). A retry that reaches it
-// is an operator-origin copy (a person's run is never re-queued, and RetryCopy
-// keeps the operator principal and drops the signature) whose earlier attempt
-// already ran on the device.
+// endLockedRunUnsupported does, the retry of an idempotent run records a plain
+// failure whose text says an earlier attempt ran: a retry is never a person's run
+// (those are never re-queued), so it is the retry of a run no person signed, such
+// as a schedule's, whose earlier attempt ran before the steward was locked.
 func (d *Dispatcher) endLockedRun(ctx context.Context, deviceID string, exec *script.QueuedExecution, code, text string, first lockedRunRecord) {
 	d.logger.Warn("Execution refused: a library script for a locked steward cannot be sent",
 		"device_id", logging.SanitizeLogValue(deviceID),
@@ -1543,7 +1552,7 @@ func (d *Dispatcher) dispatchForDevice(ctx context.Context, deviceID string) {
 		return
 	}
 
-	if err := d.sendScriptCommand(ctx, deviceID, exec, withholdAPIScope(prepared, locked), locked); err != nil {
+	if err := d.sendScriptCommand(ctx, deviceID, exec, prepared, locked); err != nil {
 		d.abortScriptSend(ctx, deviceID, exec, err)
 		return
 	}
@@ -1829,8 +1838,12 @@ func withholdAPIScope(prepared *script.PreparedExecution, locked bool) *script.P
 // sendScriptCommand builds and transmits a CommandExecuteScript via the control
 // plane. A person's run of a library script carries the person's run proof to every
 // target (BuildLockedLibraryRunParams, BuildPersonRunParams); every other command
-// is BuildScriptCommandParams.
+// is BuildScriptCommandParams. A locked target's command names no API scope
+// (withholdAPIScope), and when the script declares one the job records the
+// command's ID before the send.
 func (d *Dispatcher) sendScriptCommand(ctx context.Context, deviceID string, exec *script.QueuedExecution, prepared *script.PreparedExecution, locked bool) error {
+	apiWithheld := locked && len(runAPIScope(exec, prepared)) > 0
+	prepared = withholdAPIScope(prepared, locked)
 	params, err := d.scriptCommandParams(exec, prepared, locked)
 	if err != nil {
 		return err
@@ -1866,7 +1879,7 @@ func (d *Dispatcher) sendScriptCommand(ctx context.Context, deviceID string, exe
 	if err != nil {
 		return notSent(err)
 	}
-	stamp, err := d.beforeSend(ctx, exec, signed)
+	stamp, err := d.beforeSend(ctx, exec, signed, apiWithheld)
 	if err != nil {
 		return notSent(err)
 	}
@@ -1896,51 +1909,93 @@ func (d *Dispatcher) sendIfHeld(ctx context.Context, signed *controlplaneTypes.S
 	return nil
 }
 
-// sendStamp identifies the send record one send attempt set. It is zero when the
-// attempt set none.
+// sendStamp identifies what one send attempt recorded on its run job. It is zero
+// when the attempt recorded nothing. at is set when the attempt set the send
+// stamp; withheldCommand when it recorded its command as one sent without the
+// script's declared cfg API access.
 type sendStamp struct {
-	runID, jobID string
-	at           time.Time
+	runID, jobID    string
+	at              time.Time
+	withheldCommand string
 }
 
 // beforeSend is the last step before a signed execute_script is sent: the signed
-// ad-hoc check, then the send stamp. The job is stamped before the send, so a
-// command that may have reached the steward is never reported as not run. An
-// error means the command must not be sent.
-func (d *Dispatcher) beforeSend(ctx context.Context, exec *script.QueuedExecution, signed *controlplaneTypes.SignedCommand) (sendStamp, error) {
+// ad-hoc check, then, for a command that leaves out the API scope its script
+// declares (apiWithheld), the record of its ID on the job, then the send stamp.
+// The job is stamped before the send, so a command that may have reached the
+// steward is never reported as not run. An error means the command must not be
+// sent, and leaves the job as it was: a command that withholds the script's API
+// access never goes out without the job saying so. A send with access records
+// nothing, because only a command whose ID the job records is reported as run
+// without access.
+func (d *Dispatcher) beforeSend(ctx context.Context, exec *script.QueuedExecution, signed *controlplaneTypes.SignedCommand, apiWithheld bool) (sendStamp, error) {
 	if err := d.checkAdhocSigned(signed); err != nil {
 		return sendStamp{}, err
 	}
-	return d.stampJobSent(ctx, exec)
+	var stamp sendStamp
+	if d.runSink == nil {
+		return stamp, nil
+	}
+	stamp.runID, _ = exec.Metadata["workflow_run_id"].(string)
+	stamp.jobID, _ = exec.Metadata["job_id"].(string)
+	if stamp.runID == "" || stamp.jobID == "" {
+		return sendStamp{}, nil
+	}
+	if apiWithheld {
+		if err := d.runSink.RecordJobAPIAccess(ctx, stamp.runID, stamp.jobID, signed.Command.ID); err != nil {
+			return sendStamp{}, err
+		}
+		stamp.withheldCommand = signed.Command.ID
+	}
+	var err error
+	if stamp.at, err = d.stampJobSent(ctx, exec, stamp.runID, stamp.jobID); err != nil {
+		d.restoreAPIAccess(ctx, stamp)
+		return sendStamp{}, err
+	}
+	return stamp, nil
+}
+
+// restoreAPIAccess undoes the API access record of a send attempt whose command
+// is not sent, so that a job never names a command that cannot report. A failure
+// to restore is logged; the record then names a command no result will come from.
+func (d *Dispatcher) restoreAPIAccess(ctx context.Context, stamp sendStamp) {
+	if stamp.withheldCommand == "" {
+		return
+	}
+	if err := d.runSink.RestoreJobAPIAccess(ctx, stamp.runID, stamp.jobID, stamp.withheldCommand); err != nil {
+		d.logger.Warn("Failed to undo the API access record of a command that was not sent",
+			"run_id", logging.SanitizeLogValue(stamp.runID),
+			"job_id", logging.SanitizeLogValue(stamp.jobID),
+			"error", logging.SanitizeLogValue(err.Error()))
+	}
 }
 
 // stampJobSent records on the run job of a tracked execution that its command is
-// about to be sent for the first time. An untracked execution, or one without run
-// metadata, is left alone.
-func (d *Dispatcher) stampJobSent(ctx context.Context, exec *script.QueuedExecution) (sendStamp, error) {
-	if d.runSink == nil || !script.JobSendTracked(exec.Metadata) {
-		return sendStamp{}, nil
-	}
-	runID, _ := exec.Metadata["workflow_run_id"].(string)
-	jobID, _ := exec.Metadata["job_id"].(string)
-	if runID == "" || jobID == "" {
-		return sendStamp{}, nil
+// about to be sent for the first time, and returns the time it recorded: zero for
+// an untracked execution, or a job that already has a stamp.
+func (d *Dispatcher) stampJobSent(ctx context.Context, exec *script.QueuedExecution, runID, jobID string) (time.Time, error) {
+	if !script.JobSendTracked(exec.Metadata) {
+		return time.Time{}, nil
 	}
 	// Microseconds, the coarsest precision a run store keeps, so that the stamp
 	// can be matched again when it is cleared.
 	at := time.Now().UTC().Truncate(time.Microsecond)
 	stamped, err := d.runSink.MarkScriptJobSent(ctx, runID, jobID, at)
 	if err != nil || !stamped {
-		return sendStamp{}, err
+		return time.Time{}, err
 	}
-	return sendStamp{runID: runID, jobID: jobID, at: at}, nil
+	return at, nil
 }
 
-// clearUnsentStamp removes the stamp this attempt set when sendErr proves the
+// clearUnsentStamp removes what this attempt recorded when sendErr proves the
 // command never left the controller. A failure to clear is logged and leaves the
-// stamp, so the job is reported as sent rather than as not run.
+// record, so the job is reported as sent rather than as not run.
 func (d *Dispatcher) clearUnsentStamp(ctx context.Context, stamp sendStamp, sendErr error) {
 	if stamp.jobID == "" || !provesNotSent(sendErr) {
+		return
+	}
+	d.restoreAPIAccess(ctx, stamp)
+	if stamp.at.IsZero() {
 		return
 	}
 	if err := d.runSink.ClearScriptJobSent(ctx, stamp.runID, stamp.jobID, stamp.at); err != nil {
@@ -2112,6 +2167,7 @@ func (d *Dispatcher) handleCompletionEvent(ctx context.Context, event *controlpl
 	// job_id, and idempotent flag through QueuedExecution.Metadata (Issue #1673,
 	// Issue #1674).
 	meta := d.captureCompletionMeta(deviceID, executionID)
+	meta.ranCommand = ranCommand(event, commandFailed)
 
 	// A steward action reports a result code, not script output. The code decides
 	// the recorded outcome; an action is never retried — it was authorized once,
@@ -2193,6 +2249,39 @@ type completionMeta struct {
 	personRun  bool
 	retryCount int
 	origQE     *script.QueuedExecution
+	// ranCommand is the command whose script reported the completion, empty
+	// when the steward reports the script did not run (see ranCommand); it is
+	// not read from the queue entry.
+	ranCommand string
+}
+
+// ranCommand is the ID of the command whose script the completion event reports
+// as run: the event's command ID for a script_completed event, and for a
+// command_failed one whose details say the script's process had started
+// (script_started, for example a script killed at its timeout). It is empty for
+// every other command_failed event, where the steward reports it could not run
+// the command (no logged-in user, invalid parameters, a relay or a process that
+// could not start). A steward version that does not send script_started reports
+// a script that started and then failed as one that could not run, so such a
+// failure gives no note.
+func ranCommand(event *controlplaneTypes.Event, commandFailed bool) string {
+	if commandFailed && !scriptStartedDetail(event.Details) {
+		return ""
+	}
+	return event.CommandID
+}
+
+// scriptStartedDetail reports whether a command_failed event's details say the
+// script's process had started: script_started is the string "true", as it
+// travels over gRPC, or the bool true an in-process event may carry.
+func scriptStartedDetail(details map[string]interface{}) bool {
+	switch v := details["script_started"].(type) {
+	case string:
+		return v == "true"
+	case bool:
+		return v
+	}
+	return false
 }
 
 // shouldRetry reports whether a failed execution is re-queued: an action is never
@@ -2433,6 +2522,15 @@ func (d *Dispatcher) recordScriptOutcome(ctx context.Context, deviceID, executio
 		output = result.Stdout
 		stderr = result.Stderr
 		exitCode = result.ExitCode
+	}
+	// The job is still pending: decide whether this result came from a command
+	// sent without the script's API access before the result closes it. A
+	// failure is logged and keeps the mark the job had, which no send sets.
+	if err := d.runSink.SettleJobAPIAccess(ctx, m.runID, m.jobID, m.ranCommand); err != nil {
+		d.logger.Warn("Failed to settle the API access record of a job",
+			"run_id", logging.SanitizeLogValue(m.runID),
+			"job_id", logging.SanitizeLogValue(m.jobID),
+			"error", logging.SanitizeLogValue(err.Error()))
 	}
 	if err := d.runSink.RecordJobResult(ctx, m.runID, m.jobID, executionID,
 		state == script.QueueStateFailed, output, stderr, exitCode); err != nil {

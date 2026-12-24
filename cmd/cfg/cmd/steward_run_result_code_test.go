@@ -178,3 +178,16 @@ func TestStewardResultTexts_CoverEveryControllerResultCode(t *testing.T) {
 		assert.Equal(t, runmanager.ResultCodeDetail(code), stewardActionResultTexts[code], code)
 	}
 }
+
+func TestStewardRunResult_ShowsTheNoteOfAJobThatRanWithoutAPIAccess(t *testing.T) {
+	output := runResultOutput(t, []map[string]interface{}{
+		{"job_id": "job-001", "device_id": "device-alpha", "status": "completed", "note": runmanager.APIAccessWithheldNote},
+		{"job_id": "job-002", "device_id": "device-beta", "status": "completed"},
+	})
+
+	lines := strings.Split(strings.TrimSpace(output), "\n")
+	require.Len(t, lines, 4)
+	assert.Contains(t, lines[0], "RESULT")
+	assert.True(t, strings.HasSuffix(lines[2], "ran without cfg API access (steward locked)"), lines[2])
+	assert.True(t, strings.HasSuffix(lines[3], "-"), lines[3])
+}
