@@ -2612,12 +2612,12 @@ test_ci_path_filter_matches_workflows() {
     local -a wfs=("$xpb" "$xpb" "$pg")
     local -a lines=(
         '        go test -race -timeout=10m ./pkg/testing/storage/... ./features/controller/server/...'
-        '        go test -v -race -p 1 -tags=integration -timeout=20m ./pkg/cert/... ./pkg/storage/providers/database/... ./features/controller/run/...'
+        '        go test -v -race -p 1 -tags=integration -timeout=20m ./pkg/cert/... ./pkg/storage/providers/database/... ./features/controller/run/... ./features/controller/fleet/storage/...'
         '            go test -v -race -timeout=10m $(go list ./test/integration/... | grep -v "test/integration$" | grep -v "test/integration/ha$")'
     )
     local -a specs=(
         'test||./pkg/testing/storage/... ./features/controller/server/...'
-        'test|integration|./pkg/cert/... ./pkg/storage/providers/database/... ./features/controller/run/...'
+        'test|integration|./pkg/cert/... ./pkg/storage/providers/database/... ./features/controller/run/... ./features/controller/fleet/storage/...'
         'test||CI_TEST_PACKAGES'
     )
     local i

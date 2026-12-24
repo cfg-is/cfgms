@@ -4711,6 +4711,38 @@ paths:
                               approval_hash: {type: string}
                         workflow_bindings:
                           $ref: '#/components/schemas/WorkflowBindings'
+                        stopped_callers:
+                          type: array
+                          description: >-
+                            The published workflow versions of the same tenant that
+                            this publish stops until each is published again, in the
+                            order to publish them again (every listed version of a
+                            called name before the listed versions that call it,
+                            otherwise by name and version; names that call
+                            each other in a cycle have no such order; a caller published again
+                            binds the highest published version, not deprecated, of
+                            each workflow it calls): their
+                            publication verifies now and binds, directly or through
+                            other workflows, the version being published, whose
+                            bindings this publish changes. Never null. It does not
+                            refuse the publish.
+                          items:
+                            type: object
+                            properties:
+                              name: {type: string}
+                              version: {type: string}
+                              enabled_trigger:
+                                type: boolean
+                                description: >-
+                                  An enabled trigger of the tenant pins this version; a
+                                  trigger in error counts as enabled.
+                        stopped_callers_unavailable:
+                          type: boolean
+                          description: >-
+                            Present and true when stopped_callers, or their
+                            enabled_trigger marks, could not be read within 5 seconds:
+                            the list is then empty, or has every enabled_trigger
+                            false.
                     timestamp:
                       type: string
                       format: date-time
