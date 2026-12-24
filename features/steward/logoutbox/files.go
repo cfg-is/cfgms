@@ -56,11 +56,7 @@ func listSegments(dir string) ([]uint64, error) {
 	for seen := 0; seen < maxDirEntries; {
 		names, err := d.Readdirnames(256)
 		for _, name := range names {
-			digits, ok := strings.CutSuffix(name, segmentSuffix)
-			if !ok || len(digits) != segmentDigits {
-				continue
-			}
-			if n, perr := strconv.ParseUint(digits, 10, 64); perr == nil && n > 0 && n <= maxCounter {
+			if n := segmentNumber(name); n > 0 {
 				out = append(out, n)
 			}
 		}
@@ -74,6 +70,19 @@ func listSegments(dir string) ([]uint64, error) {
 	}
 	slices.Sort(out)
 	return out, nil
+}
+
+// segmentNumber is the number in a name shaped like a segment, else zero.
+func segmentNumber(name string) uint64 {
+	digits, ok := strings.CutSuffix(name, segmentSuffix)
+	if !ok || len(digits) != segmentDigits {
+		return 0
+	}
+	n, err := strconv.ParseUint(digits, 10, 64)
+	if err != nil || n > maxCounter {
+		return 0
+	}
+	return n
 }
 
 // lineReader reads bounded lines from at most maxSegmentBytes of a segment.
