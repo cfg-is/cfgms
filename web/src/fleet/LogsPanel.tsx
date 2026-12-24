@@ -50,6 +50,8 @@ export interface LogSourceState {
 export interface LogCompleteness {
   lastSeen: string
   windowStart: string
+  removedThrough: string
+  withheldBefore: string
   truncated: boolean
   sources: { steward?: LogSourceState; launcher?: LogSourceState }
 }
@@ -60,11 +62,14 @@ function isObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v)
 }
 
-/** The fields shown with an entry: sorted, without log_* and steward_id. */
+/** Fields whose value the entry already shows. */
+const SHOWN_FIELDS = ['steward_id', 'service_name', 'component']
+
+/** The fields shown with an entry: sorted, without log_* and the shown ones. */
 function parseLogFields(raw: unknown): [string, string][] {
   if (!isObject(raw)) return []
   return Object.entries(raw)
-    .filter(([name]) => !name.startsWith('log_') && name !== 'steward_id')
+    .filter(([name]) => !name.startsWith('log_') && !SHOWN_FIELDS.includes(name))
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
     .map(([name, value]) => [name, typeof value === 'string' ? value : JSON.stringify(value)])
 }
@@ -103,6 +108,8 @@ export function parseCompleteness(data: unknown): LogCompleteness | null {
   return {
     lastSeen: str(c.last_seen),
     windowStart: str(c.window_start),
+    removedThrough: str(c.removed_through),
+    withheldBefore: str(c.withheld_before),
     truncated: c.truncated === true,
     sources: {
       steward: parseSourceState(sources.steward),
@@ -138,11 +145,11 @@ export function parseLogsResponse(data: unknown): LogRecord[] {
 }
 
 const SOURCES = [
+  { value: 'all', label: 'All sources' },
   { value: 'steward,launcher', label: 'Steward and launcher' },
   { value: 'steward', label: 'Steward' },
   { value: 'launcher', label: 'Launcher' },
   { value: 'events', label: 'Events' },
-  { value: 'all', label: 'All sources' },
 ]
 
 const LEVELS = ['DEBUG', 'INFO', 'WARN', 'ERROR', 'FATAL']
@@ -154,8 +161,12 @@ const RANGES = [
   { value: 'custom', label: 'Custom range' },
 ]
 
+const TAILS = ['100', '500', '1000'].map((n) => ({ value: n, label: `Newest ${n}` }))
+
 interface Filters {
   source: string
+  component: string
+  tail: string
   minLevel: string
   range: string
   from: string
@@ -163,7 +174,9 @@ interface Filters {
 }
 
 const DEFAULT_FILTERS: Filters = {
-  source: 'steward,launcher',
+  source: 'all',
+  component: '',
+  tail: '100',
   minLevel: '',
   range: '24h',
   from: '',
@@ -182,6 +195,8 @@ function toRFC3339(value: string): string {
 function logsQuery(filters: Filters): string {
   const query = new URLSearchParams()
   if (filters.source !== 'all') query.set('source', filters.source)
+  if (filters.component !== '') query.set('module', filters.component)
+  if (filters.tail !== DEFAULT_FILTERS.tail) query.set('tail', filters.tail)
   if (filters.minLevel !== '') {
     query.set('level', LEVELS.slice(LEVELS.indexOf(filters.minLevel)).join(','))
   }
@@ -210,7 +225,7 @@ interface FetchOutcome {
 
 function sourceLine(state: LogSourceState | undefined): string {
   if (state === undefined) return 'the controller did not say how complete it is.'
-  if (state.through === '') return 'the controller holds no log of this source yet.'
+  if (state.through === '') return 'the controller has not received this log, or only a part of it.'
   const gaps = state.gaps.length > 0 ? ', except the gaps below' : ''
   return `Complete up to ${state.through}${gaps}.`
 }
@@ -223,7 +238,8 @@ function SourceCompleteness({ name, state }: { name: string; state: LogSourceSta
       </p>
       {state?.gaps.map((gap, i) => (
         <p className="log-warn" key={i}>
-          Gap in the {name.toLowerCase()}: {gap.count} entries missing between {gap.from} and{' '}
+          Gap in the {name.toLowerCase()}: {gap.count === 0 ? 'an unknown number of' : gap.count} entries
+          missing between {gap.from} and{' '}
           {gap.to}.
         </p>
       ))}
@@ -263,10 +279,21 @@ function Completeness({
         {completeness.windowStart !== '' &&
           ` Entries shown start no earlier than ${completeness.windowStart}.`}
       </p>
+      {Date.parse(completeness.removedThrough) >= Date.parse(completeness.windowStart) && (
+        <p className="log-warn">
+          Entries up to {completeness.removedThrough} may be missing: the controller keeps a limited
+          log of each steward and removed the oldest.
+        </p>
+      )}
+      {completeness.withheldBefore !== '' && (
+        <p className="log-warn">
+          Entries before {completeness.withheldBefore} may not be available to you.
+        </p>
+      )}
       {completeness.truncated && (
         <p className="log-warn">
-          The list is cut: only the newest entries are shown. Narrow the time range or raise the
-          level to see older ones.
+          The list is cut: older entries or gaps are left out. Show more entries or narrow the time
+          range to see them.
         </p>
       )}
     </div>
@@ -316,6 +343,28 @@ function Choice({
   )
 }
 
+/** A text filter that applies on Enter or when the field is left. */
+function ComponentFilter({ onApply }: { onApply: (value: string) => void }) {
+  const [text, setText] = useState('')
+  const apply = () => onApply(text.trim())
+  return (
+    <label className="log-field">
+      Component
+      <input
+        type="text"
+        maxLength={128}
+        placeholder="log entries only"
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+        onBlur={apply}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') apply()
+        }}
+      />
+    </label>
+  )
+}
+
 const LEVEL_OPTIONS = [
   { value: '', label: 'All levels' },
   ...LEVELS.slice(1).map((level) => ({ value: level, label: `${level} and above` })),
@@ -340,6 +389,8 @@ function LogToolbar({
         options={LEVEL_OPTIONS}
         onChange={set('minLevel')}
       />
+      <ComponentFilter onApply={set('component')} />
+      <Choice label="Entries" value={filters.tail} options={TAILS} onChange={set('tail')} />
       <Choice label="Time range" value={filters.range} options={RANGES} onChange={set('range')} />
       {filters.range === 'custom' &&
         (['from', 'to'] as const).map((name) => (

@@ -1305,6 +1305,17 @@ func (t *TransportConfig) Validate() error {
 	return nil
 }
 
+// defaultServerCertificate returns the certificate.server section that applies when
+// the configuration has none.
+func defaultServerCertificate() *ServerCertificateConfig {
+	return &ServerCertificateConfig{
+		CommonName:   "cfgms-controller",
+		DNSNames:     []string{"localhost", "cfgms-controller", "controller-standalone"},
+		IPAddresses:  []string{"127.0.0.1"},
+		Organization: "CFGMS",
+	}
+}
+
 // DefaultConfig returns a Config with reasonable defaults
 func DefaultConfig() *Config {
 	cfg := &Config{
@@ -1321,12 +1332,7 @@ func DefaultConfig() *Config {
 			RenewalThresholdDays:   30,
 			ServerCertValidityDays: 365,
 			ClientCertValidityDays: 365,
-			Server: &ServerCertificateConfig{
-				CommonName:   "cfgms-controller",
-				DNSNames:     []string{"localhost", "cfgms-controller", "controller-standalone"},
-				IPAddresses:  []string{"127.0.0.1"},
-				Organization: "CFGMS",
-			},
+			Server:                 defaultServerCertificate(),
 		},
 		Storage: &StorageConfig{
 			Provider:     "flatfile",
@@ -1612,22 +1618,39 @@ func envString(name string, dst func() *string) {
 
 // materializeCertificate returns cfg.Certificate, creating an empty section when the
 // file set it to null. An empty section keeps certificate management off, as null does.
-// It has a server section, because the code that runs with management on reads it.
 func materializeCertificate(cfg *Config) *CertificateConfig {
 	if cfg.Certificate == nil {
-		cfg.Certificate = &CertificateConfig{Server: &ServerCertificateConfig{}}
+		cfg.Certificate = &CertificateConfig{}
 	}
 	return cfg.Certificate
 }
 
-// materializeServerCertificate returns the certificate.server section, creating it on
-// first use.
+// materializeServerCertificate returns the certificate.server section, creating it with
+// the default names on first use.
 func materializeServerCertificate(cfg *Config) *ServerCertificateConfig {
 	cc := materializeCertificate(cfg)
-	if cc.Server == nil {
-		cc.Server = &ServerCertificateConfig{}
-	}
+	cc.Server = cc.ServerOrDefault()
 	return cc.Server
+}
+
+// materializeStorage returns cfg.Storage, creating an empty section when the file set it
+// to null.
+func materializeStorage(cfg *Config) *StorageConfig {
+	if cfg.Storage == nil {
+		cfg.Storage = &StorageConfig{}
+	}
+	return cfg.Storage
+}
+
+// materializeLogging returns cfg.Logging. When the file set it to null it creates the
+// section that null stands for: the default settings without provider settings
+// (logging.config), so the code that reads it still chooses those itself.
+func materializeLogging(cfg *Config) *LoggingConfig {
+	if cfg.Logging == nil {
+		cfg.Logging = DefaultConfig().Logging
+		cfg.Logging.Config = map[string]interface{}{}
+	}
+	return cfg.Logging
 }
 
 // applyEnvCertificateOverrides applies the CFGMS_CERT_* overrides.
@@ -1683,19 +1706,20 @@ func applyEnvStorageOverrides(cfg *Config) {
 	if storageProvider == "" {
 		return
 	}
-	cfg.Storage.Provider = storageProvider
+	storage := materializeStorage(cfg)
+	storage.Provider = storageProvider
 
 	// Initialize storage config map if nil
-	if cfg.Storage.Config == nil {
-		cfg.Storage.Config = make(map[string]interface{})
+	if storage.Config == nil {
+		storage.Config = make(map[string]interface{})
 	}
 
 	// Map provider-specific environment variables to config
 	switch storageProvider {
 	case "database":
-		applyEnvDatabaseStorageOverrides(cfg.Storage.Config)
+		applyEnvDatabaseStorageOverrides(storage.Config)
 	case "git":
-		applyEnvGitStorageOverrides(cfg.Storage.Config)
+		applyEnvGitStorageOverrides(storage.Config)
 	}
 }
 
@@ -1742,10 +1766,10 @@ func applyEnvGitStorageOverrides(conf map[string]interface{}) {
 
 // applyEnvLoggingOverrides applies the logging configuration overrides.
 func applyEnvLoggingOverrides(cfg *Config) {
-	envString("CFGMS_LOGGING_PROVIDER", func() *string { return &cfg.Logging.Provider })
-	envString("CFGMS_LOG_LEVEL", func() *string { return &cfg.Logging.Level })
-	envString("CFGMS_LOGGING_SERVICE_NAME", func() *string { return &cfg.Logging.ServiceName })
-	envString("CFGMS_LOGGING_COMPONENT", func() *string { return &cfg.Logging.Component })
+	envString("CFGMS_LOGGING_PROVIDER", func() *string { return &materializeLogging(cfg).Provider })
+	envString("CFGMS_LOG_LEVEL", func() *string { return &materializeLogging(cfg).Level })
+	envString("CFGMS_LOGGING_SERVICE_NAME", func() *string { return &materializeLogging(cfg).ServiceName })
+	envString("CFGMS_LOGGING_COMPONENT", func() *string { return &materializeLogging(cfg).Component })
 }
 
 // applyEnvTransportOverrides applies the CFGMS_TRANSPORT_* overrides and the
@@ -1846,10 +1870,11 @@ func applyEnvClusterOverrides(cfg *Config) {
 // HMAC key overrides (Issue #2119).
 func applyEnvClusterStorageOverrides(cfg *Config) {
 	clusterStorage := func() *ClusterStorageConfig {
-		if cfg.Storage.Cluster == nil {
-			cfg.Storage.Cluster = &ClusterStorageConfig{}
+		storage := materializeStorage(cfg)
+		if storage.Cluster == nil {
+			storage.Cluster = &ClusterStorageConfig{}
 		}
-		return cfg.Storage.Cluster
+		return storage.Cluster
 	}
 
 	// CFGMS_STORAGE_CLUSTER_POSTGRES_DSN overrides storage.cluster.postgres_dsn.
@@ -2080,6 +2105,15 @@ func (cc *CertificateConfig) ValidateCertificateArchitecture() error {
 		)
 	}
 	return nil
+}
+
+// ServerOrDefault returns the certificate.server section, or the default one when the
+// section is null.
+func (cc *CertificateConfig) ServerOrDefault() *ServerCertificateConfig {
+	if cc.Server == nil {
+		return defaultServerCertificate()
+	}
+	return cc.Server
 }
 
 // ValidatePublicAPISource refuses every certificate.public_api.source other than

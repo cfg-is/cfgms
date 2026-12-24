@@ -34,8 +34,8 @@ func (s *logStreamServer) LogStream(stream grpc.ClientStreamingServer[transportp
 }
 
 // connectStewardLogs returns a mutual TLS connection of stewardID to the real
-// LogStream handler over mgr, with the production rate limit.
-func connectStewardLogs(t *testing.T, server *Server, mgr *logging.LoggingManager, stewardID string) *grpc.ClientConn {
+// LogStream handler over the server's log store, with the production rate limit.
+func connectStewardLogs(t *testing.T, server *Server, stewardID string) *grpc.ClientConn {
 	t.Helper()
 	ca, err := cert.NewManager(&cert.ManagerConfig{
 		StoragePath: t.TempDir(),
@@ -55,7 +55,7 @@ func connectStewardLogs(t *testing.T, server *Server, mgr *logging.LoggingManage
 
 	grpcServer := grpc.NewServer(grpc.Creds(credentials.NewTLS(serverTLS)))
 	transportpb.RegisterStewardTransportServer(grpcServer, &logStreamServer{
-		handler: controllerTransport.NewLogStreamHandler(mgr, server.controllerService, logging.NewNoopLogger(), controllerTransport.LogStreamConfig{}),
+		handler: controllerTransport.NewLogStreamHandler(server.GetStewardLogStore(), server.controllerService, logging.NewNoopLogger(), controllerTransport.LogStreamConfig{}),
 	})
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -73,8 +73,6 @@ func connectStewardLogs(t *testing.T, server *Server, mgr *logging.LoggingManage
 // each once, and counts exactly what the bound cut off.
 func TestStewardLogs_OfflineLogIsAnsweredAfterReconnect(t *testing.T) {
 	f := newStewardLogsFixture(t)
-	mgr := openStewardLogManager(t, f.dir)
-	f.server.SetStewardEventLoggingManager(mgr)
 
 	outbox := t.TempDir()
 	writer, err := logoutbox.OpenWriter(outbox, logoutbox.Limits{MaxBytes: 32 << 10, SegmentBytes: 8 << 10})
@@ -101,7 +99,7 @@ func TestStewardLogs_OfflineLogIsAnsweredAfterReconnect(t *testing.T) {
 		Interval: 100 * time.Millisecond, Pause: 10 * time.Millisecond,
 	})
 	require.NoError(t, err)
-	client := transportpb.NewStewardTransportClient(connectStewardLogs(t, f.server, mgr, f.stewardID))
+	client := transportpb.NewStewardTransportClient(connectStewardLogs(t, f.server, f.stewardID))
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {

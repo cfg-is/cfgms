@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -73,37 +72,17 @@ func readbackPeerContext(t *testing.T, stewardID string) context.Context {
 }
 
 // TestGetStewardLogs_ReadsBackEntryWrittenByLogStreamHandler streams an entry
-// through the real LogStreamHandler into an asynchronously batching manager
-// (production settings: large batch, long flush interval) and reads it back
-// over the REST API without the test ever calling Flush. The handler flushes
-// before reading, so every entry the stream handler accepted is visible.
+// through the real LogStreamHandler and reads it back over the REST API: every
+// entry the stream handler accepted is visible at once.
 func TestGetStewardLogs_ReadsBackEntryWrittenByLogStreamHandler(t *testing.T) {
 	server := setupTestServer(t)
 	apiKey := NewTestKey(t, server, []string{"steward:read-logs"})
 	stewardID := registerTestSteward(t, server.controllerService, map[string]string{
 		"hostname": "readback-host", "os": "linux",
 	})
+	store := setTestLogStore(t, server)
 
-	mgr, err := logging.NewLoggingManager(&logging.LoggingConfig{
-		Provider: "file",
-		Config: map[string]interface{}{
-			"directory":        t.TempDir(),
-			"file_prefix":      "steward-events",
-			"max_file_size":    10 * 1024 * 1024,
-			"compress_rotated": false,
-		},
-		Level:         "DEBUG",
-		ServiceName:   "test-controller",
-		Component:     "steward-events",
-		AsyncWrites:   true,
-		BatchSize:     1000,
-		FlushInterval: time.Hour,
-	})
-	require.NoError(t, err)
-	t.Cleanup(func() { assert.NoError(t, mgr.Close()) })
-	server.SetStewardEventLoggingManager(mgr)
-
-	h := controllerTransport.NewLogStreamHandler(mgr, server.controllerService, logging.NewNoopLogger(),
+	h := controllerTransport.NewLogStreamHandler(store, server.controllerService, logging.NewNoopLogger(),
 		controllerTransport.DefaultLogStreamConfig())
 	const msg = "readback-marker-4857"
 	require.NoError(t, h.HandleGRPC(&readbackLogStream{
@@ -123,5 +102,5 @@ func TestGetStewardLogs_ReadsBackEntryWrittenByLogStreamHandler(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	assert.Contains(t, rec.Body.String(), msg,
-		"entry written by the log-stream handler must be readable through the API without an explicit Flush")
+		"entry written by the log-stream handler must be readable through the API")
 }

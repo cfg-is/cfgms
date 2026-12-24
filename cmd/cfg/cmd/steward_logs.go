@@ -15,6 +15,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf16"
 
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/spf13/cobra"
@@ -38,11 +40,12 @@ var (
 // stewardLogsCmd reads the logs the controller holds for one or more stewards.
 var stewardLogsCmd = &cobra.Command{
 	Use:   "logs <selector>",
-	Short: "Read the steward and launcher logs of the stewards matching a selector",
-	Long: `Read the logs the controller holds for every steward the selector matches.
+	Short: "Read what the controller holds of the logs of the stewards matching a selector",
+	Long: `Read what the controller holds of the log of every steward the selector matches:
+the events the steward reports and, from a steward that sends them, its own log
+and the log of its launcher.
 
-Sources (--source): steward and launcher are the logs the two programs write;
-events are the events the steward reports; all is every one of them.
+Sources (--source): steward, launcher, events, or all of them (the default).
 
 Each entry is one line: time, level, source, component, message and then the
 other fields as key=value. The entries go to stdout. How complete the answer is
@@ -50,8 +53,8 @@ goes to stderr: up to what time the controller has each log, each gap, when the
 steward was last seen and whether --tail cut older entries.
 
 A steward that never registered, or cannot connect, has no log at the controller.
-A steward of a version that does not send its log has none either. The answer then
-says that the controller holds no log of this source.
+A steward that does not send its log has only events there. The answer says for
+each log when the controller has not received it.
 
 Examples:
   # Exact hostname (bare token, no quotes needed)
@@ -66,8 +69,8 @@ Examples:
   # Warnings and errors of Linux hosts
   cfg steward logs os:linux --level WARN,ERROR,FATAL
 
-  # One module over the last hour
-  cfg steward logs web-01 --since 1h --module file
+  # The log text (not the events) of one component over the last hour
+  cfg steward logs web-01 --since 1h --module execution
 
   # The launcher log in a time range
   cfg steward logs web-01 --source launcher --since 2026-01-05T08:00:00Z --until 2026-01-05T12:00:00Z`,
@@ -81,8 +84,8 @@ func init() {
 	f.StringVar(&stewardLogsSince, "since", "", "Oldest time: a duration ago (e.g. 1h) or an RFC 3339 time")
 	f.StringVar(&stewardLogsUntil, "until", "", "Newest time: a duration ago (e.g. 30m) or an RFC 3339 time")
 	f.StringVar(&stewardLogsLevel, "level", "", "Log levels, comma separated (DEBUG, INFO, WARN, ERROR, FATAL)")
-	f.StringVar(&stewardLogsSource, "source", "steward,launcher", "Sources, comma separated (steward, launcher, events, all)")
-	f.StringVar(&stewardLogsModule, "module", "", "Filter by module name")
+	f.StringVar(&stewardLogsSource, "source", "all", "Sources, comma separated (steward, launcher, events, all)")
+	f.StringVar(&stewardLogsModule, "module", "", "Component of a log entry; events have none and are left out")
 	f.BoolVar(&stewardLogsJSON, "json", false, "Emit raw JSON output instead of human-readable text")
 }
 
@@ -116,6 +119,8 @@ type stewardLogSource struct {
 type stewardLogCompleteness struct {
 	LastSeen    string                      `json:"last_seen"`
 	WindowStart string                      `json:"window_start"`
+	Removed     string                      `json:"removed_through"`
+	Withheld    string                      `json:"withheld_before"`
 	Truncated   bool                        `json:"truncated"`
 	Sources     map[string]stewardLogSource `json:"sources"`
 }
@@ -288,9 +293,11 @@ func runStewardLogs(_ *cobra.Command, args []string) error {
 		})
 
 	if stewardLogsJSON {
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		if err := enc.Encode(keyedOutput(matches, results)); err != nil {
+		encoded, err := json.MarshalIndent(keyedOutput(matches, results), "", "  ")
+		if err != nil {
+			return err
+		}
+		if _, err := fmt.Println(escapeInvisible(string(encoded))); err != nil {
 			return err
 		}
 		return overallErr
@@ -300,6 +307,23 @@ func runStewardLogs(_ *cobra.Command, args []string) error {
 	}
 	printStewardLogsResults(matches, results)
 	return overallErr
+}
+
+// escapeInvisible writes the control and format characters of text as JSON
+// escapes. The text is from an endpoint, and a terminal may obey them. In JSON
+// they only stand in strings, so the value stays the same.
+func escapeInvisible(text string) string {
+	var b strings.Builder
+	for _, r := range text {
+		if r == '\n' || !unicode.In(r, unicode.Cc, unicode.Cf) {
+			b.WriteRune(r)
+			continue
+		}
+		for _, unit := range utf16.Encode([]rune{r}) {
+			fmt.Fprintf(&b, "\\u%04x", unit)
+		}
+	}
+	return b.String()
 }
 
 // printStewardLogsResults prints each steward's entries to stdout, followed by
@@ -339,13 +363,16 @@ func printStewardLogEntries(w io.Writer, items []stewardLogItem) {
 	}
 }
 
+// stewardLogShownFields are fields whose value the entry already shows.
+var stewardLogShownFields = []string{"steward_id", "service_name", "component"}
+
 // formatStewardLogEntry renders one entry as one line. Every part is text from
 // an endpoint, so control characters are removed before it reaches the terminal.
 func formatStewardLogEntry(e *stewardLogEntry) string {
 	parts := []string{e.Timestamp, e.Level, e.Source, dashIfEmpty(e.Component), e.Message}
 	keys := make([]string, 0, len(e.Fields))
 	for k := range e.Fields {
-		if !strings.HasPrefix(k, "log_") && k != "steward_id" {
+		if !strings.HasPrefix(k, "log_") && !slices.Contains(stewardLogShownFields, k) {
 			keys = append(keys, k)
 		}
 	}
@@ -353,10 +380,18 @@ func formatStewardLogEntry(e *stewardLogEntry) string {
 	for _, k := range keys {
 		parts = append(parts, k+"="+stewardLogFieldText(e.Fields[k]))
 	}
-	for i := range parts {
-		parts[i] = logging.SanitizeLogValue(parts[i])
-	}
-	return strings.Join(parts, " ")
+	return escapeInvisible(oneLine(strings.Join(parts, " ")))
+}
+
+// oneLine replaces every control character and does not shorten s: the controller
+// already bounds an entry, and what it holds is shown whole.
+func oneLine(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return '_'
+		}
+		return r
+	}, strings.ToValidUTF8(s, "?"))
 }
 
 // stewardLogFieldText is a string field as it is and any other value as JSON.
@@ -388,6 +423,13 @@ func printStewardLogCompleteness(w io.Writer, name string, answer stewardLogAnsw
 	if c.WindowStart != "" {
 		say("Entries shown start no earlier than %s.", logging.SanitizeLogValue(c.WindowStart))
 	}
+	if removedInside(c.Removed, c.WindowStart) {
+		say("Entries up to %s may be missing: the controller keeps a limited log of each steward and removed the oldest.",
+			logging.SanitizeLogValue(c.Removed))
+	}
+	if c.Withheld != "" {
+		say("Entries before %s may not be available to you.", logging.SanitizeLogValue(c.Withheld))
+	}
 	printStewardLogSources(say, c.Sources)
 	if c.LastSeen != "" {
 		say("Steward last seen %s.", logging.SanitizeLogValue(c.LastSeen))
@@ -395,8 +437,24 @@ func printStewardLogCompleteness(w io.Writer, name string, answer stewardLogAnsw
 		say("The controller has no record of when this steward was last seen.")
 	}
 	if c.Truncated {
-		say("The list is cut: older matching entries were left out by --tail %d.", stewardLogsTail)
+		say("The list is cut: older entries or gaps are left out. Raise --tail (now %d) or narrow the time range.", stewardLogsTail)
 	}
+}
+
+// removedInside reports whether the controller removed entries that lie in the
+// window.
+func removedInside(removedThrough, windowStart string) bool {
+	removed, removedErr := time.Parse(time.RFC3339, removedThrough)
+	start, startErr := time.Parse(time.RFC3339, windowStart)
+	return removedErr == nil && startErr == nil && !removed.Before(start)
+}
+
+// gapSize names the number of entries in a gap; the controller may not know it.
+func gapSize(count int64) string {
+	if count == 0 {
+		return "an unknown number of entries"
+	}
+	return fmt.Sprintf("%d entries", count)
 }
 
 // requestedLogSources are the log sources the controller reports completeness for.
@@ -427,14 +485,14 @@ func printStewardLogSource(say func(string, ...interface{}), name string, source
 	through := logging.SanitizeLogValue(source.Through)
 	switch {
 	case through == "":
-		say("%s log: the controller holds no log of this source.", name)
+		say("%s log: the controller has not received this log, or only a part of it.", name)
 	case len(source.Gaps) == 0:
 		say("%s log: complete up to %s.", name, through)
 	default:
 		say("%s log: complete up to %s, except the gaps below.", name, through)
 	}
 	for _, gap := range source.Gaps {
-		say("  gap: %d entries missing between %s and %s.", gap.Count,
+		say("  gap: %s missing between %s and %s.", gapSize(gap.Count),
 			logging.SanitizeLogValue(gap.From), logging.SanitizeLogValue(gap.To))
 	}
 }

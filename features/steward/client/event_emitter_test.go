@@ -93,6 +93,8 @@ type testLogStreamServer struct {
 	// refuse, when set, makes the next received entry fail the stream, as a
 	// controller that cannot take logs would.
 	refuse atomic.Bool
+	// dropped is how many entries the controller says it did not take.
+	dropped atomic.Int64
 }
 
 func (s *testLogStreamServer) LogStream(
@@ -130,7 +132,7 @@ func (s *testLogStreamServer) LogStream(
 		s.mu.Unlock()
 	}
 	return stream.SendAndClose(&transportpb.LogStreamResponse{
-		EntriesReceived: int64(len(s.entries)),
+		EntriesReceived: int64(len(s.entries)) - s.dropped.Load(),
 		Acknowledged:    true,
 	})
 }
@@ -585,6 +587,25 @@ func TestEventEmitter_Flush_RefusedStreamReportsErrorAndLoss(t *testing.T) {
 	require.Error(t, emitter.Flush(ctx))
 	assert.Greater(t, emitter.Lost(), before, "an unconfirmed entry counts as lost")
 	assert.Empty(t, env.srv.Collected())
+}
+
+// The controller closed the stream well but took fewer entries than it carried.
+func TestEventEmitter_Flush_UnconfirmedEntriesReportErrorAndLoss(t *testing.T) {
+	env := newEmitterTestEnv(t)
+	emitter := startFlushEmitter(t, func() transportpb.StewardTransportClient { return env.client })
+	env.srv.dropped.Store(2)
+	for _, id := range []string{"one", "two", "three"} {
+		emitter.Enqueue(&transportpb.LogEntry{StewardId: id})
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	require.Error(t, emitter.Flush(ctx))
+	assert.EqualValues(t, 2, emitter.Lost())
+
+	env.srv.dropped.Store(0)
+	emitter.Enqueue(&transportpb.LogEntry{StewardId: "four"})
+	require.NoError(t, emitter.Flush(ctx), "the next stream is judged by itself")
 }
 
 func TestEventEmitter_Flush_FullBufferDropCountsAsLoss(t *testing.T) {

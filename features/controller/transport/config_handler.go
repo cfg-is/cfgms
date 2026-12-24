@@ -5,6 +5,7 @@ package transport
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -88,7 +89,10 @@ func (h *ConfigHandler) authorizeSync(ctx context.Context, stewardID string) err
 // This is the gRPC path used by the composite handler (Story #515).
 //
 // It extracts the steward ID from the request, looks up the configuration,
-// requires a configured signer, and streams signed ConfigChunks.
+// requires a configured signer, and streams signed ConfigChunks. A request that
+// names the content the steward holds is authorized and resolved the same way;
+// when the configuration still has that content, the answer is one unchanged
+// chunk and no configuration.
 func (h *ConfigHandler) HandleGRPC(ctx context.Context, req *transportpb.ConfigSyncRequest, stream grpc.ServerStreamingServer[transportpb.ConfigChunk]) error {
 	stewardID := req.GetStewardId()
 	h.logger.Info("Handling gRPC config sync request",
@@ -99,85 +103,29 @@ func (h *ConfigHandler) HandleGRPC(ctx context.Context, req *transportpb.ConfigS
 		return err
 	}
 
-	// Inject the steward's authenticated tenant ID from the fleet registry into the
-	// request context before calling GetConfiguration. The mTLS data-plane sync path
-	// carries no tenant context value, so without this injection extractTenantID(ctx)
-	// reports no tenant and the config lookup has nothing to scope to. (Issue #1720)
-	//
-	// The caller here is a steward proven by its certificate to be stewardID, not a
-	// tenant principal, so the context is marked system-internal (Issue #4665); the
-	// steward's own tenant, injected below whenever the registry knows it, confines
-	// every tenant-guarded read to that tenant.
-	ctx = ctxkeys.WithSystem(ctx)
-	if h.controllerSvc != nil {
-		if info, ok := h.controllerSvc.GetStewardInfo(stewardID); ok && info.TenantID != "" {
-			ctx = context.WithValue(ctx, ctxkeys.TenantID, info.TenantID)
-		}
-	}
-
-	// Get configuration from service
-	configReq := &controller.ConfigRequest{
-		StewardId: stewardID,
-	}
-
-	configResp, err := h.configService.GetConfiguration(ctx, configReq)
+	configResp, err := h.effectiveConfig(ctx, stewardID)
 	if err != nil {
-		h.logger.Error("Failed to get configuration",
-			"steward_id", logging.SanitizeLogValue(stewardID),
-			"error", logging.SanitizeLogValue(err.Error()))
-		// A storage or cascade fault: report it as Internal with a fixed message.
-		// Wrapping err would forward its text to the steward and could re-expose
-		// a wrapped gRPC NotFound, which the steward reads as "no configuration".
-		return status.Error(codes.Internal, "failed to get configuration")
+		return err
 	}
-
-	if configResp.Status.Code != common.Status_OK {
-		return h.configStatusError(stewardID, configResp.Status)
-	}
-
 	if h.signer == nil {
 		return status.Error(codes.FailedPrecondition, "configuration signing service unavailable")
 	}
-	finalConfig, err := signature.SignProtoConfig(h.signer, configResp.Config.Config)
+	contentID, err := configContentID(configResp.Config.Config)
 	if err != nil {
-		h.logger.Error("Failed to sign configuration",
+		h.logger.Error("Failed to identify configuration content",
 			"steward_id", logging.SanitizeLogValue(stewardID),
 			"error", logging.SanitizeLogValue(err.Error()))
-		return fmt.Errorf("failed to sign configuration: %w", err)
+		return err
 	}
-	h.logger.Info("Configuration signed successfully",
-		"steward_id", stewardID,
-		"algorithm", h.signer.Algorithm(),
-		"key_fingerprint", h.signer.KeyFingerprint())
-
-	// Marshal to bytes
-	configBytes, err := proto.Marshal(finalConfig)
-	if err != nil {
-		return fmt.Errorf("failed to marshal configuration: %w", err)
+	if req.GetCurrentVersion() == contentID {
+		h.logger.Info("Configuration unchanged; none sent", "steward_id", logging.SanitizeLogValue(stewardID))
+		return stream.Send(&transportpb.ConfigChunk{TotalChunks: 1, Unchanged: true})
 	}
 
-	// Build the ConfigTransfer that will be JSON-encoded and chunked.
-	transfer := &dataplaneTypes.ConfigTransfer{
-		ID:        fmt.Sprintf("cfg-%s-%d", stewardID, time.Now().UnixNano()),
-		StewardID: stewardID,
-		Version:   configResp.Version,
-		Timestamp: time.Now(),
-		Data:      configBytes,
-	}
-
-	// Sign the proto payload and store the JSON-serialised signature in the transfer.
-	sig, err := h.signer.Sign(configBytes)
+	transfer, err := h.signedTransfer(stewardID, contentID, configResp)
 	if err != nil {
-		h.logger.Error("Failed to sign config transfer",
-			"steward_id", logging.SanitizeLogValue(stewardID),
-			"error", logging.SanitizeLogValue(err.Error()))
-		return fmt.Errorf("failed to sign config transfer: %w", err)
+		return err
 	}
-	sigJSON, err := json.Marshal(sig)
-	if err != nil {
-		return fmt.Errorf("failed to marshal config signature: %w", err)
-	}
-	transfer.Signature = sigJSON
 
 	// JSON-encode the ConfigTransfer so chunksToConfigTransfer can reassemble it.
 	transferBytes, err := json.Marshal(transfer)
@@ -198,6 +146,94 @@ func (h *ConfigHandler) HandleGRPC(ctx context.Context, req *transportpb.ConfigS
 		"signed", h.signer != nil)
 
 	return nil
+}
+
+// effectiveConfig returns the configuration the controller serves stewardID, or
+// the gRPC status error the steward receives instead.
+func (h *ConfigHandler) effectiveConfig(ctx context.Context, stewardID string) (*controller.ConfigResponse, error) {
+	// Inject the steward's authenticated tenant ID from the fleet registry into the
+	// request context before calling GetConfiguration. The mTLS data-plane sync path
+	// carries no tenant context value, so without this injection extractTenantID(ctx)
+	// reports no tenant and the config lookup has nothing to scope to. (Issue #1720)
+	//
+	// The caller here is a steward proven by its certificate to be stewardID, not a
+	// tenant principal, so the context is marked system-internal (Issue #4665); the
+	// steward's own tenant, injected below whenever the registry knows it, confines
+	// every tenant-guarded read to that tenant.
+	ctx = ctxkeys.WithSystem(ctx)
+	if h.controllerSvc != nil {
+		if info, ok := h.controllerSvc.GetStewardInfo(stewardID); ok && info.TenantID != "" {
+			ctx = context.WithValue(ctx, ctxkeys.TenantID, info.TenantID)
+		}
+	}
+
+	configResp, err := h.configService.GetConfiguration(ctx, &controller.ConfigRequest{StewardId: stewardID})
+	if err != nil {
+		h.logger.Error("Failed to get configuration",
+			"steward_id", logging.SanitizeLogValue(stewardID),
+			"error", logging.SanitizeLogValue(err.Error()))
+		// A storage or cascade fault: report it as Internal with a fixed message.
+		// Wrapping err would forward its text to the steward and could re-expose
+		// a wrapped gRPC NotFound, which the steward reads as "no configuration".
+		return nil, status.Error(codes.Internal, "failed to get configuration")
+	}
+	if configResp.Status.Code != common.Status_OK {
+		return nil, h.configStatusError(stewardID, configResp.Status)
+	}
+	return configResp, nil
+}
+
+// configContentID identifies the content of a configuration as it is delivered:
+// the SHA-256 of its deterministic encoding, before any signature or timestamp.
+// It depends on nothing else, so every controller node computes the same one.
+func configContentID(cfg *controller.StewardConfig) (string, error) {
+	content, err := proto.MarshalOptions{Deterministic: true}.Marshal(cfg)
+	if err != nil {
+		return "", fmt.Errorf("failed to marshal configuration content: %w", err)
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(content)), nil
+}
+
+// signedTransfer signs the configuration in configResp and builds the transfer
+// that carries it to stewardID, with a detached signature over the same bytes.
+func (h *ConfigHandler) signedTransfer(stewardID, contentID string, configResp *controller.ConfigResponse) (*dataplaneTypes.ConfigTransfer, error) {
+	finalConfig, err := signature.SignProtoConfig(h.signer, configResp.Config.Config)
+	if err != nil {
+		h.logger.Error("Failed to sign configuration",
+			"steward_id", logging.SanitizeLogValue(stewardID),
+			"error", logging.SanitizeLogValue(err.Error()))
+		return nil, fmt.Errorf("failed to sign configuration: %w", err)
+	}
+	h.logger.Info("Configuration signed successfully",
+		"steward_id", logging.SanitizeLogValue(stewardID),
+		"algorithm", h.signer.Algorithm(),
+		"key_fingerprint", h.signer.KeyFingerprint())
+
+	configBytes, err := proto.Marshal(finalConfig)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal configuration: %w", err)
+	}
+
+	sig, err := h.signer.Sign(configBytes)
+	if err != nil {
+		h.logger.Error("Failed to sign config transfer",
+			"steward_id", logging.SanitizeLogValue(stewardID),
+			"error", logging.SanitizeLogValue(err.Error()))
+		return nil, fmt.Errorf("failed to sign config transfer: %w", err)
+	}
+	sigJSON, err := json.Marshal(sig)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal config signature: %w", err)
+	}
+	return &dataplaneTypes.ConfigTransfer{
+		ID:        fmt.Sprintf("cfg-%s-%d", stewardID, time.Now().UnixNano()),
+		StewardID: stewardID,
+		Version:   configResp.Version,
+		ContentID: contentID,
+		Timestamp: time.Now(),
+		Data:      configBytes,
+		Signature: sigJSON,
+	}, nil
 }
 
 // configStatusError turns a non-OK config service status into the gRPC status

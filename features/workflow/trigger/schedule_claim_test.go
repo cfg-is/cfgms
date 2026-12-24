@@ -5,13 +5,17 @@ package trigger
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"fmt"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/cfgis/cfgms/pkg/storage/interfaces"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
@@ -219,4 +223,56 @@ func TestSchedule_StartTimeAfterATakeover(t *testing.T) {
 	node := nodeOf(t, ma)
 	node.tick(t, start.Add(time.Hour), 0, "02:00 has not come since the start")
 	node.tick(t, start.Add(14*time.Hour), 1, "the first due time after the start")
+}
+
+// claimCountingStore is a trigger store that counts the claims asked of it.
+type claimCountingStore struct {
+	business.TriggerStore
+	claims *int
+}
+
+func (s claimCountingStore) ClaimScheduleDue(ctx context.Context, triggerID string, due, through time.Time) (bool, time.Time, error) {
+	*s.claims++
+	return s.TriggerStore.(business.TriggerScheduleClaimer).ClaimScheduleDue(ctx, triggerID, due, through)
+}
+
+// TestSchedule_ADeletedTriggerIsPassedInOneStep: a node that has not seen a trigger's delete
+// and still holds a due time from long ago asks for one claim, fires nothing and holds no
+// due time from before now, also when an earlier claim outlived the trigger.
+func TestSchedule_ADeletedTriggerIsPassedInOneStep(t *testing.T) {
+	for _, claimLeft := range []bool{false, true} {
+		t.Run(fmt.Sprintf("claim left %t", claimLeft), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "triggers.db")
+			sm, err := interfaces.CreateOSSStorageManager(t.TempDir(), path)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = sm.Close() })
+			ts, claims := sm.GetTriggerStore(), 0
+			m := restartedManager(t, claimCountingStore{TriggerStore: ts, claims: &claims})
+			m.SetSetupAuthorizer(allowAllAuthorizer{})
+			require.NoError(t, m.CreateTrigger(contextWithTenantAndPrincipal("tenant-a", "alice"), scheduleTrigger("n-1")))
+			node := nodeOf(t, m)
+			due, err := node.cs.GetNextExecutionTime("n-1")
+			require.NoError(t, err)
+			now := due.Add(30*24*time.Hour + time.Minute)
+			require.NoError(t, ts.DeleteTrigger(context.Background(), "n-1"))
+			if claimLeft { // as by a node of an earlier build, whose delete does not know claims
+				db, err := sql.Open("sqlite", path)
+				require.NoError(t, err)
+				_, err = db.Exec(`INSERT INTO trigger_schedule_claims VALUES ('n-1', ?)`, due.Add(-24*time.Hour).UnixMicro())
+				require.NoError(t, err)
+				require.NoError(t, db.Close())
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			node.cs.checkAndExecuteDueTriggers(ctx, now)
+			node.cs.fires.Wait()
+			require.NoError(t, ctx.Err(), "the tick ends by itself")
+			assert.Empty(t, node.started.GetExecutions())
+			assert.Equal(t, 1, claims)
+			next, err := node.cs.GetNextExecutionTime("n-1")
+			require.NoError(t, err)
+			assert.True(t, next.After(now), "%s", next)
+		})
+	}
 }

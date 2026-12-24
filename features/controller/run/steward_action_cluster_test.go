@@ -144,6 +144,12 @@ func newClusterStorage(t *testing.T) *interfaces.StorageManager {
 // which steward, as the session registry does in cluster mode.
 func newClusterNode(t *testing.T, secrets run.TestSecretBackend, holdsSession func(string) bool) *clusterNode {
 	t.Helper()
+	return newPollingClusterNode(t, secrets, holdsSession, 24*time.Hour)
+}
+
+// newPollingClusterNode is newClusterNode with a poll loop that runs every poll.
+func newPollingClusterNode(t *testing.T, secrets run.TestSecretBackend, holdsSession func(string) bool, poll time.Duration) *clusterNode {
+	t.Helper()
 	sm := newClusterStorage(t)
 	secretStore, logger := secrets.Store(t), logging.NewNoopLogger()
 	queue := script.NewExecutionQueue(script.NewExecutionMonitor(), 0,
@@ -155,7 +161,7 @@ func newClusterNode(t *testing.T, secrets run.TestSecretBackend, holdsSession fu
 	cp := &clusterCP{}
 	audit := &auditLog{}
 	d, err := dispatcher.New(&dispatcher.Config{
-		Queue: queue, ControlPlane: cp, PollInterval: 24 * time.Hour,
+		Queue: queue, ControlPlane: cp, PollInterval: poll,
 		IsLocallyConnected: holdsSession, ActionAudit: audit, Logger: logging.NewNoopLogger(),
 	})
 	require.NoError(t, err)
@@ -227,6 +233,61 @@ func TestStewardAction_AcceptedOnOneNodeDeliveredAndCompletedOnAnother(t *testin
 	require.NoError(t, err)
 	assert.Equal(t, run.RunStatusFailed, r.Status)
 	assert.Equal(t, run.RunKindStewardAction, r.Kind)
+}
+
+// TestDeviceLock_FreedByAnotherNode covers the device lock over the shared stores of
+// a cluster: node B holds the steward's session and the lock, node A cancels the run,
+// closes its expired job or records its result, and node B's poll then sends the device's next command.
+func TestDeviceLock_FreedByAnotherNode(t *testing.T) {
+	ctx := context.Background()
+	proof := &run.CommandSignature{Algorithm: "ecdsa-sha256", Value: "v", PublicKey: "k"}
+	for name, end := range map[string]func(t *testing.T, nodeA *clusterNode, device, runID, executionID string){
+		"cancel": func(t *testing.T, nodeA *clusterNode, _, runID, _ string) {
+			require.NoError(t, nodeA.manager.CancelRun(ctx, runID))
+		},
+		"expired job": func(t *testing.T, nodeA *clusterNode, _, runID, _ string) {
+			closed, err := nodeA.manager.ExpireActionJobs(ctx, time.Now().Add(script.StewardActionTimeout+time.Second))
+			require.NoError(t, err)
+			for _, job := range closed {
+				if job.RunID == runID {
+					return
+				}
+			}
+			t.Fatal("node A closed no job of the run")
+		},
+		// Node A records the steward's result while node B holds the lock.
+		"result": func(t *testing.T, nodeA *clusterNode, device, _, executionID string) {
+			require.NoError(t, nodeA.cp.inject(ctx, &controlplaneTypes.Event{
+				ID: "evt-" + executionID, Type: controlplaneTypes.EventScriptCompleted, StewardID: device, Timestamp: time.Now(),
+				Details: map[string]interface{}{"execution_id": executionID, "exit_code": float64(0)},
+			}))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			device := fmt.Sprintf("steward-lock-%d", time.Now().UnixNano())
+			secrets := run.NewTestSecretBackend(t)
+			nodeA := newClusterNode(t, secrets, func(string) bool { return false })
+			nodeB := newPollingClusterNode(t, secrets, func(id string) bool { return id == device }, 50*time.Millisecond)
+
+			runID, first := enqueueClusterAction(t, nodeA, device, proof)
+			require.Eventually(t, func() bool { return len(nodeB.cp.sentCommands()) == 1 }, 10*time.Second, 10*time.Millisecond)
+			nextRun, err := run.SynthesizeCommandRunForDevices(ctx, nodeA.manager, nodeA.queue,
+				[]fleet.StewardResult{{ID: device, TenantID: "tenant-x"}}, "tenant-x", "admin", fleet.Filter{},
+				"hostname", script.ShellBash, nil, nil, nil, nil, "", time.Time{}, 0)
+			require.NoError(t, err)
+			jobs, err := nodeA.manager.ListRunJobs(ctx, nextRun)
+			require.NoError(t, err)
+			require.Len(t, jobs, 1)
+
+			end(t, nodeA, device, runID, first)
+
+			// The lock's own lifetime is script.StewardActionTimeout, a minute.
+			require.Eventually(t, func() bool { return len(nodeB.cp.sentCommands()) == 2 }, 20*time.Second, 10*time.Millisecond)
+			sent := nodeB.cp.sentCommands()
+			assert.Equal(t, first, sent[0].Command.Params["execution_id"])
+			assert.Equal(t, jobs[0].ExecutionID, sent[1].Command.Params["execution_id"])
+		})
+	}
 }
 
 // storeInOlderFormat rewrites the payload of a queued execution as a node of the

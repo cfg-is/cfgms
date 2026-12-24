@@ -148,6 +148,34 @@ func riskLevelToCompliance(level reportinterfaces.RiskLevel) (status, alertLevel
 	}
 }
 
+// complianceSteward returns the steward that a compliance read of route names, with its
+// status as the fleet knows it. On false the response has been written.
+func (s *Server) complianceSteward(w http.ResponseWriter, r *http.Request, route string) (*service.StewardInfo, bool) {
+	if s.dataProvider == nil {
+		http.Error(w, "compliance data unavailable", http.StatusServiceUnavailable)
+		return nil, false
+	}
+
+	stewardID := mux.Vars(r)["id"]
+	if stewardID == "" {
+		http.Error(w, "steward ID is required", http.StatusBadRequest)
+		return nil, false
+	}
+
+	stewardInfo, found := s.fleetStewardInfo(r.Context(), stewardID)
+	if !found {
+		http.Error(w, "steward not found", http.StatusNotFound)
+		return nil, false
+	}
+
+	// Cross-tenant guard: a caller scoped to tenant A must not see tenant B's
+	// steward compliance data. 404 (not 403) avoids disclosing steward existence
+	// across tenants — matching tenantScopedTerminalWrapper behavior.
+	return stewardInfo, s.authorizeRecordRead(w, r, stewardInfo.TenantID, route, func() {
+		http.Error(w, "steward not found", http.StatusNotFound)
+	})
+}
+
 // handleGetStewardCompliance returns the compliance status for a specific steward.
 //
 // GET /api/v1/stewards/{id}/compliance
@@ -157,33 +185,11 @@ func riskLevelToCompliance(level reportinterfaces.RiskLevel) (status, alertLevel
 // status is included separately as connection_status.
 // Returns 503 when the data provider is unavailable.
 func (s *Server) handleGetStewardCompliance(w http.ResponseWriter, r *http.Request) {
-	if s.dataProvider == nil {
-		http.Error(w, "compliance data unavailable", http.StatusServiceUnavailable)
+	stewardInfo, ok := s.complianceSteward(w, r, "GET /api/v1/stewards/{id}/compliance")
+	if !ok {
 		return
 	}
-
-	vars := mux.Vars(r)
-	stewardID := vars["id"]
-
-	if stewardID == "" {
-		http.Error(w, "steward ID is required", http.StatusBadRequest)
-		return
-	}
-
-	stewardInfo, found := s.fleetStewardInfo(r, stewardID)
-	if !found {
-		http.Error(w, "steward not found", http.StatusNotFound)
-		return
-	}
-
-	// Cross-tenant guard: a caller scoped to tenant A must not see tenant B's
-	// steward compliance data. 404 (not 403) avoids disclosing steward existence
-	// across tenants — matching tenantScopedTerminalWrapper behavior.
-	if !s.authorizeRecordRead(w, r, stewardInfo.TenantID, "GET /api/v1/stewards/{id}/compliance", func() {
-		http.Error(w, "steward not found", http.StatusNotFound)
-	}) {
-		return
-	}
+	stewardID := stewardInfo.ID
 
 	now := time.Now().UTC()
 	timeRange := reportinterfaces.TimeRange{
@@ -247,32 +253,11 @@ func (s *Server) handleGetStewardCompliance(w http.ResponseWriter, r *http.Reque
 // status is present as a separate connection_status field.
 // Returns 503 when the data provider is unavailable.
 func (s *Server) handleGetStewardComplianceReport(w http.ResponseWriter, r *http.Request) {
-	if s.dataProvider == nil {
-		http.Error(w, "compliance data unavailable", http.StatusServiceUnavailable)
+	stewardInfo, ok := s.complianceSteward(w, r, "GET /api/v1/stewards/{id}/compliance/report")
+	if !ok {
 		return
 	}
-
-	vars := mux.Vars(r)
-	stewardID := vars["id"]
-
-	if stewardID == "" {
-		http.Error(w, "steward ID is required", http.StatusBadRequest)
-		return
-	}
-
-	stewardInfo, found := s.fleetStewardInfo(r, stewardID)
-	if !found {
-		http.Error(w, "steward not found", http.StatusNotFound)
-		return
-	}
-
-	// Cross-tenant guard: mirroring tenantScopedTerminalWrapper — 404 to avoid
-	// disclosing steward existence across tenants.
-	if !s.authorizeRecordRead(w, r, stewardInfo.TenantID, "GET /api/v1/stewards/{id}/compliance/report", func() {
-		http.Error(w, "steward not found", http.StatusNotFound)
-	}) {
-		return
-	}
+	stewardID := stewardInfo.ID
 
 	now := time.Now().UTC()
 	timeRange := reportinterfaces.TimeRange{

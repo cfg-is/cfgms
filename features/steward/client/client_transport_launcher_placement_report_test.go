@@ -6,7 +6,6 @@ package client
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"net/http"
@@ -25,7 +24,6 @@ import (
 	"github.com/cfgis/cfgms/features/steward/launcherupdate"
 	grpcCP "github.com/cfgis/cfgms/pkg/controlplane/providers/grpc"
 	cpTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
-	quictransport "github.com/cfgis/cfgms/pkg/transport/quic"
 	"github.com/cfgis/cfgms/pkg/version"
 )
 
@@ -668,12 +666,8 @@ func TestTriggerConvergence_HaltDuringTheLauncherDownloadPlacesNothing(t *testin
 func TestSendHeartbeat_InvalidUTF8PlacementReasonReachesTheController(t *testing.T) {
 	ctl := newReportOnlyController(t)
 	prov := grpcCP.New(grpcCP.ModeClient)
-	mgr := ctl.clientCertManager(t, reportOnlyStewardID)
-	tlsCfg, err := mgr.CreateOnDemandClientTLSConfig(ctl.caPEM, tls.VersionTLS13)
-	require.NoError(t, err)
-	tlsCfg.NextProtos = []string{quictransport.ALPNProtocol}
 	require.NoError(t, prov.Initialize(context.Background(), map[string]interface{}{
-		"mode": "client", "addr": ctl.addr, "tls_config": tlsCfg, "steward_id": reportOnlyStewardID,
+		"mode": "client", "addr": ctl.addr, "tls_config": ctl.clientTLS(t), "steward_id": reportOnlyStewardID,
 	}))
 	require.NoError(t, prov.Start(context.Background()))
 	t.Cleanup(func() { _ = prov.Stop(context.Background()) })

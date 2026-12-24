@@ -17,6 +17,7 @@ import (
 	transportpb "github.com/cfgis/cfgms/api/proto/transport"
 	"github.com/cfgis/cfgms/features/controller/service"
 	"github.com/cfgis/cfgms/pkg/logging"
+	"github.com/cfgis/cfgms/pkg/storage/interfaces/timeseries"
 	quictransport "github.com/cfgis/cfgms/pkg/transport/quic"
 )
 
@@ -73,15 +74,13 @@ func (tb *tokenBucket) tryConsume() bool {
 
 // LogStreamHandler handles LogStream RPCs from stewards. Each ingested LogEntry
 // is CN-matched to the authenticated mTLS peer, tenant-derived server-side from
-// the fleet registry, rate-limited per steward, and written via the dedicated
-// steward-event LoggingManager (Issue #2140). Log frames are stored and flushed
-// before they are acknowledged (Issue #7443).
+// the fleet registry, rate-limited per steward, and stored in the LogStore of the
+// configured storage provider before it is acknowledged (Issues #2140, #7443).
 type LogStreamHandler struct {
-	loggingManager    *logging.LoggingManager
+	logStore          timeseries.LogStore
 	controllerService *service.ControllerService
 	logger            logging.Logger
 	config            LogStreamConfig
-	flushes           groupFlush
 
 	mu           sync.Mutex
 	dropCounters map[string]int64
@@ -90,13 +89,13 @@ type LogStreamHandler struct {
 
 // NewLogStreamHandler creates a new LogStreamHandler.
 func NewLogStreamHandler(
-	loggingManager *logging.LoggingManager,
+	logStore timeseries.LogStore,
 	controllerService *service.ControllerService,
 	logger logging.Logger,
 	config LogStreamConfig,
 ) *LogStreamHandler {
 	return &LogStreamHandler{
-		loggingManager:    loggingManager,
+		logStore:          logStore,
 		controllerService: controllerService,
 		logger:            logger,
 		config:            config,
@@ -134,16 +133,16 @@ func (h *LogStreamHandler) incrementDropCounter(stewardID string) {
 //  1. Extracts the CN from the mTLS peer — fails closed if absent or empty.
 //  2. CN-matches every received LogEntry against the peer CN; mismatches return
 //     PermissionDenied without disclosing the peer CN in the error message.
-//  3. Derives TenantID server-side from the fleet registry; any wire-supplied
-//     tenant value is ignored to prevent a compromised steward from stamping
+//  3. Derives the tenant of each entry server-side from the steward's record and its
+//     tenant moves; any wire-supplied tenant value is ignored to prevent a compromised steward from stamping
 //     another tenant's events.
 //  4. Applies a per-steward token-bucket rate limit; entries above the limit are
 //     dropped (non-blocking) and counted per steward.
-//  5. Writes events with WriteEntry. Collects log frames, writes them with
-//     WriteBatch and flushes before answering.
+//  5. Stores each event as it arrives and fails the stream with Unavailable when
+//     it cannot. Stores log frames in batches.
 //
 // On clean EOF, returns LogStreamResponse{EntriesReceived: N, Acknowledged: true}.
-// N counts no log frame that is not durably stored.
+// N counts only what is durably stored.
 func (h *LogStreamHandler) HandleGRPC(stream grpc.ClientStreamingServer[transportpb.LogEntry, transportpb.LogStreamResponse]) error {
 	ctx := stream.Context()
 
@@ -152,14 +151,7 @@ func (h *LogStreamHandler) HandleGRPC(stream grpc.ClientStreamingServer[transpor
 		return err
 	}
 
-	// Derive TenantID server-side from the authenticated peer's fleet-registry record.
 	in := &logStreamIngest{h: h, peerID: peerID}
-	if h.controllerService != nil {
-		if info, ok := h.controllerService.GetStewardInfo(peerID); ok {
-			in.tenantID = info.TenantID
-		}
-	}
-
 	bucket := h.getOrCreateBucket(peerID)
 
 	for {
@@ -179,6 +171,7 @@ func (h *LogStreamHandler) HandleGRPC(stream grpc.ClientStreamingServer[transpor
 		// Rate-limit: drop entries above per-steward budget without blocking.
 		if !bucket.tryConsume() {
 			h.incrementDropCounter(peerID)
+			in.missed = true
 			if h.logger != nil {
 				h.logger.Warn("LogStream entry dropped: rate limit exceeded",
 					"steward_id", logging.SanitizeLogValue(peerID),
@@ -187,13 +180,25 @@ func (h *LogStreamHandler) HandleGRPC(stream grpc.ClientStreamingServer[transpor
 			continue
 		}
 
-		in.accept(ctx, entry)
+		if err := in.accept(ctx, entry); err != nil {
+			return status.Error(codes.Unavailable, "entry not stored")
+		}
 	}
+	in.storeFrames(ctx)
 
 	return stream.SendAndClose(&transportpb.LogStreamResponse{
-		EntriesReceived: in.finish(ctx),
+		EntriesReceived: in.received,
 		Acknowledged:    true,
 	})
+}
+
+// stewardTenancy is the tenancy of a steward in the fleet registry, with no tenant
+// when the steward is not known. It never comes from the wire.
+func (h *LogStreamHandler) stewardTenancy(ctx context.Context, stewardID string) (service.StewardTenancy, error) {
+	if h.controllerService == nil {
+		return service.StewardTenancy{}, nil
+	}
+	return h.controllerService.StewardTenancy(ctx, stewardID)
 }
 
 // logStreamPeerID returns the CN of the mTLS peer and fails closed without one.

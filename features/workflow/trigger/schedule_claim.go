@@ -17,7 +17,7 @@ import (
 type dueClaimer interface {
 	// ClaimDue claims every due time of the trigger from due up to now. It does not when
 	// a node already claimed due: claimed is then false and through is the time that
-	// claim reached.
+	// claim reached. Nor when the trigger was deleted: through is then now.
 	ClaimDue(ctx context.Context, triggerID string, due, now time.Time) (claimed bool, through time.Time, err error)
 }
 
@@ -41,7 +41,9 @@ const claimTimeout = 10 * time.Second
 // claimDue reports whether this node fires scheduled, which is due, at now. When another
 // node already claimed the due time, scheduled moves on to the first one after that; one
 // no node claimed is still fired, late. A claimed time is not fired again, also when the
-// node that claimed it stopped before its fire ran or its fire was refused.
+// node that claimed it stopped before its fire ran or its fire was refused. A deleted
+// trigger that this node still holds gets no claim: it does not fire, and scheduled moves
+// on past now.
 //
 // When ctx is done (the lease was lost, or this node stops) nothing is claimed or fired:
 // the due time stays for the node that holds the lease next. A claim that was begun is
@@ -65,7 +67,7 @@ func (cs *CronScheduler) claimDue(ctx context.Context, scheduled *scheduledTrigg
 		if claimed {
 			return true
 		}
-		cs.logger.InfoCtx(ctx, "Another node already claimed this due time", "trigger_id", logging.RedactedID(id))
+		cs.logger.InfoCtx(ctx, "Due time not fired here: another node claimed it, or the trigger was deleted", "trigger_id", logging.RedactedID(id))
 		if next := cs.advance(scheduled, through); next.IsZero() || next.After(now) {
 			return false
 		}

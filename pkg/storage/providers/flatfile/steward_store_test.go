@@ -695,3 +695,50 @@ func TestFlatFileStewardStore_LegacySigningPayloadVersionField(t *testing.T) {
 	require.Len(t, list, 1)
 	assert.Equal(t, "s-legacy", list[0].ID)
 }
+
+func TestFlatFileStewardStore_TenantMoves_SurviveReopen(t *testing.T) {
+	root := t.TempDir()
+	ctx := context.Background()
+	store, err := NewFlatFileStewardStore(root)
+	require.NoError(t, err)
+	rec := testStewardRecord("s-moves")
+	rec.TenantID = "tenant-a"
+	require.NoError(t, store.RegisterSteward(ctx, rec))
+	require.NoError(t, store.UpdateStewardTenant(ctx, "s-moves", "tenant-a", "tenant-b"))
+	require.NoError(t, store.Close())
+
+	store, err = NewFlatFileStewardStore(root)
+	require.NoError(t, err)
+	defer func() { _ = store.Close() }()
+	require.NoError(t, store.UpdateHeartbeat(ctx, "s-moves", "2.0.0"))
+	got, err := store.GetSteward(ctx, "s-moves")
+	require.NoError(t, err)
+	require.Len(t, got.TenantMoves, 1)
+	assert.Equal(t, "tenant-a", got.TenantAt(got.TenantMoves[0].At.Add(-time.Hour)))
+	assert.Equal(t, "tenant-b", got.TenantAt(time.Now()))
+}
+
+// A record whose history cannot be read is an error on every path that would
+// otherwise answer "never moved" or write a new, empty history.
+func TestFlatFileStewardStore_TenantMoves_UnreadableIsAnError(t *testing.T) {
+	root := t.TempDir()
+	ctx := context.Background()
+	store, err := NewFlatFileStewardStore(root)
+	require.NoError(t, err)
+	defer func() { _ = store.Close() }()
+
+	path := filepath.Join(root, "stewards", "s-bad.json")
+	bad := []byte(`{"id":"s-bad","tenant_id":"tenant-b","status":"active","tenant_moves":"x"}`)
+	require.NoError(t, os.WriteFile(path, bad, 0o600))
+
+	_, err = store.GetSteward(ctx, "s-bad")
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, business.ErrStewardNotFound)
+	assert.Error(t, store.UpdateStewardTenant(ctx, "s-bad", "tenant-b", "tenant-c"))
+	assert.Error(t, store.UpdateHeartbeat(ctx, "s-bad", ""))
+	assert.Error(t, store.RegisterSteward(ctx, testStewardRecord("s-bad")))
+
+	kept, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, bad, kept)
+}

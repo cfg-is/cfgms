@@ -73,6 +73,9 @@ const (
 	repairFlushMaxBytesPerFile = 1 << 20
 	repairFlushChunkBytes      = 32 << 10
 	repairFlushMaxEntries      = 200
+	// repairFlushPerSecond is how fast the entries are sent. The controller drops
+	// what exceeds 100 a second from one steward, its log and its events together.
+	repairFlushPerSecond = 40
 	// repairFlushTimeout bounds the wait for the controller to acknowledge the flush.
 	repairFlushTimeout        = 15 * time.Second
 	repairProbeBytes          = 64 << 10
@@ -1019,7 +1022,10 @@ func deliverFlush(tc *client.TransportClient, entries []*transportpb.LogEntry) e
 		return errors.New("no link to the controller")
 	}
 	lostBefore := tc.LogLoss()
-	for _, entry := range entries {
+	for i, entry := range entries {
+		if i > 0 && i%repairFlushPerSecond == 0 {
+			time.Sleep(time.Second)
+		}
 		if !tc.EnqueueLog(entry) {
 			return errors.New("the link has no event emitter")
 		}

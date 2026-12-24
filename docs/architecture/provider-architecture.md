@@ -33,7 +33,7 @@ pkg/
 │   │   ├── config/           # ConfigStore — human-editable configs
 │   │   ├── blob/             # BlobStore — installer binaries, script bodies
 │   │   ├── secrets/          # SecretStore — credentials, API keys
-│   │   └── timeseries/       # MetricsStore, LogStore — append-only metrics
+│   │   └── timeseries/       # LogStore — the logs of the stewards
 │   └── providers/            # Storage implementations (one per type)
 │       ├── sqlite/           # Business data default
 │       ├── flatfile/         # Config + audit default
@@ -324,7 +324,7 @@ Per [ADR-003](decisions/003-storage-data-taxonomy.md), storage is split into fiv
 - **Business data** (tenants, RBAC, sessions, commands, audit): `sqlite` (default), `database`/PostgreSQL (production scale)
 - **Config storage** (templates, policies, firewall rules): `flatfile` (default), `database`/PostgreSQL (production scale)
 - **Secrets** (credentials, certificates): `sops` (default), key vault (production scale / SaaS)
-- **Timeseries** (metrics, logs): local files (default), ClickHouse/Timescale (production scale)
+- **Timeseries**: the logs of the stewards are in the `LogStore` (`pkg/storage/interfaces/timeseries`) of the `sqlite` (default) or `database`/PostgreSQL provider. The controller's own logs go through the logging providers (`pkg/logging/providers`: `file`, `timescale`)
 - **Blobs** (installers, script bodies): `filesystem` (default), `s3` (production scale / SaaS)
 
 ### Configuration Flow

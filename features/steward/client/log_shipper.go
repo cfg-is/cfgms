@@ -246,6 +246,7 @@ func (s *LogShipper) send(ctx context.Context, client transportpb.StewardTranspo
 	for _, f := range frames {
 		f.StewardId = stewardID
 		f.Fields[logging.StewardLogFieldSource] = source
+		f.Fields[logging.StewardLogFieldSent] = time.Now().UTC().Format(time.RFC3339Nano)
 		if err := stream.Send(f); err != nil {
 			// The reason the controller gave is on the receiving side.
 			_, recvErr := stream.CloseAndRecv()

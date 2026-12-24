@@ -19,6 +19,11 @@ const (
 	StewardLogFieldEpoch = "log_epoch"
 	StewardLogFieldSeq   = "log_seq"
 
+	// StewardLogFieldSent is the steward's own clock (RFC 3339) when it sent the
+	// frame. The controller corrects the times of the frame by the difference to its
+	// own clock. An event may carry it too.
+	StewardLogFieldSent = "log_sent"
+
 	// StewardLogFieldLevel is the level as logged (DEBUG, INFO, WARN, ERROR,
 	// FATAL); the wire severity cannot carry all of them.
 	StewardLogFieldLevel = "log_level"

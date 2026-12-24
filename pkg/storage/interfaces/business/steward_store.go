@@ -201,6 +201,52 @@ type StewardRecord struct {
 	// field existed and for stewards that have never connected since. Written only
 	// by ResetCapabilities and DeclareCapabilities.
 	Capabilities *StewardCapabilityRecord `json:"capabilities,omitempty"`
+
+	// TenantMoves is the history of the steward's tenant moves, oldest first.
+	// Written only by UpdateStewardTenant; RegisterSteward stores what the new
+	// record carries, so a copy to another store keeps the history. Empty for a
+	// steward that never moved and for moves made before the field existed. Use
+	// TenantAt to read it.
+	TenantMoves []StewardTenantMove `json:"tenant_moves,omitempty"`
+}
+
+// StewardTenantMove is one tenant move of a steward: it belonged to
+// FromTenantID until At.
+type StewardTenantMove struct {
+	FromTenantID string    `json:"from_tenant_id"`
+	At           time.Time `json:"at"`
+}
+
+// maxStewardTenantMoves bounds the history so that a record cannot grow without
+// limit. TenantAt cannot see past the oldest move that is kept.
+const maxStewardTenantMoves = 100
+
+// TenantAt returns the tenant the steward belonged to at time t.
+func (r *StewardRecord) TenantAt(t time.Time) string {
+	for _, m := range r.TenantMoves {
+		if t.Before(m.At) {
+			return m.FromTenantID
+		}
+	}
+	return r.TenantID
+}
+
+// AppendStewardTenantMove returns moves with the move from one tenant to another
+// at time at added. A move to the same tenant adds nothing.
+func AppendStewardTenantMove(moves []StewardTenantMove, from, to string, at time.Time) []StewardTenantMove {
+	if from == to {
+		return moves
+	}
+	// TenantAt needs the times in order, but the clock can go back and controller
+	// nodes do not share one.
+	if n := len(moves); n > 0 && at.Before(moves[n-1].At) {
+		at = moves[n-1].At
+	}
+	moves = append(moves, StewardTenantMove{FromTenantID: from, At: at})
+	if extra := len(moves) - maxStewardTenantMoves; extra > 0 {
+		moves = moves[extra:]
+	}
+	return moves
 }
 
 // LauncherReport is the launcher report SetLauncherIdentity writes onto a
@@ -321,6 +367,47 @@ func DecodeStewardCapabilities(s string) *StewardCapabilityRecord {
 		return nil
 	}
 	return &c
+}
+
+// EncodeStewardTenantMoves serialises the move history as JSON for the SQL
+// providers; an empty history is stored as "".
+func EncodeStewardTenantMoves(moves []StewardTenantMove) (string, error) {
+	if len(moves) == 0 {
+		return "", nil
+	}
+	b, err := json.Marshal(moves)
+	if err != nil {
+		return "", fmt.Errorf("failed to encode steward tenant moves: %w", err)
+	}
+	return string(b), nil
+}
+
+// DecodeStewardTenantMoves parses the stored JSON. Unlike the capability record,
+// a value that cannot be read is an error and not an empty history: "never
+// moved" would give the steward's old data to its new tenant.
+func DecodeStewardTenantMoves(s string) ([]StewardTenantMove, error) {
+	if s == "" {
+		return nil, nil
+	}
+	var moves []StewardTenantMove
+	if err := json.Unmarshal([]byte(s), &moves); err != nil {
+		return nil, fmt.Errorf("failed to decode steward tenant moves: %w", err)
+	}
+	// An empty history is stored as "", so JSON without a move is not ours.
+	if len(moves) == 0 {
+		return nil, errors.New("failed to decode steward tenant moves: no move in a non-empty value")
+	}
+	return moves, nil
+}
+
+// AppendStewardTenantMoveJSON is AppendStewardTenantMove for the providers that
+// store the history as JSON.
+func AppendStewardTenantMoveJSON(existingJSON, from, to string, at time.Time) (string, error) {
+	moves, err := DecodeStewardTenantMoves(existingJSON)
+	if err != nil {
+		return "", err
+	}
+	return EncodeStewardTenantMoves(AppendStewardTenantMove(moves, from, to, at))
 }
 
 // NewDeclaredStewardCapabilities builds the record DeclareCapabilities stores:
@@ -550,6 +637,10 @@ type StewardStore interface {
 	// Callers that already resolved existence via their own GetSteward should
 	// treat a post-existence-check ErrStewardNotFound as a lost race, not a
 	// fresh not-found.
+	//
+	// The same atomic step adds the move to TenantMoves, so a lost race adds
+	// nothing. A stored history that cannot be read is an error and the steward
+	// is not moved, because the write would replace that history.
 	UpdateStewardTenant(ctx context.Context, stewardID, expectedTenantID, newTenantID string) error
 
 	// DeregisterSteward marks the steward as deregistered. Records are retained

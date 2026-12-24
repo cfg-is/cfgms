@@ -5,7 +5,6 @@ package config
 import (
 	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"testing"
@@ -17,6 +16,8 @@ import (
 
 	"github.com/cfgis/cfgms/features/modules/stdlib/script"
 	"github.com/cfgis/cfgms/pkg/security"
+	"github.com/cfgis/cfgms/pkg/testutil"
+	"github.com/cfgis/cfgms/pkg/testutil/logcapture"
 )
 
 func TestLoadConfiguration(t *testing.T) {
@@ -1541,61 +1542,47 @@ func TestFindCandidate(t *testing.T) {
 	}
 	t.Run("file is a link to a missing target", func(t *testing.T) {
 		link := filepath.Join(dir, "linked.cfg")
-		makeDanglingLink(t, link)
+		testutil.MakeDanglingLink(t, link)
 		unreachable(t, link)
 	})
 	t.Run("directory is a link to a missing target", func(t *testing.T) {
 		link := filepath.Join(dir, "cfgms")
-		makeDanglingLink(t, link)
+		testutil.MakeDanglingLink(t, link)
 		unreachable(t, filepath.Join(link, "steward.cfg"))
 	})
 	t.Run("ancestor is a link to a missing target", func(t *testing.T) {
 		link := filepath.Join(dir, "etc")
-		makeDanglingLink(t, link)
+		testutil.MakeDanglingLink(t, link)
 		unreachable(t, filepath.Join(link, "cfgms", "steward.cfg"))
 	})
 	t.Run("directory is a link to an empty directory", func(t *testing.T) {
 		link := filepath.Join(dir, "mounted")
-		makeDirLink(t, t.TempDir(), link)
+		testutil.MakeDirLink(t, t.TempDir(), link)
 		found, err := findCandidate(filepath.Join(link, "steward.cfg"))
 		require.NoError(t, err)
 		assert.False(t, found)
 	})
 }
 
-// makeDirLink links link to the directory target. On Windows it creates a
-// junction, which needs no privilege.
-func makeDirLink(t *testing.T, target, link string) {
-	t.Helper()
-	if runtime.GOOS == "windows" {
-		out, err := exec.Command("cmd", "/c", "mklink", "/J", link, target).CombinedOutput()
-		require.NoError(t, err, string(out))
-		return
-	}
-	require.NoError(t, os.Symlink(target, link))
-}
-
-// makeDanglingLink links link to a directory that is then removed.
-func makeDanglingLink(t *testing.T, link string) {
-	t.Helper()
-	target := filepath.Join(t.TempDir(), "not-mounted")
-	require.NoError(t, os.Mkdir(target, 0o750))
-	makeDirLink(t, target, link)
-	require.NoError(t, os.Remove(target))
-}
-
 // TestLoadConfiguration_ReachableFileWinsOverUnreachableOne keeps the search
-// order working when an earlier candidate cannot be reached.
+// order working when an earlier candidate cannot be reached, and says so in the
+// log.
 func TestLoadConfiguration_ReachableFileWinsOverUnreachableOne(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
-	makeDanglingLink(t, filepath.Join(dir, security.BootConfigFileNames()[0]))
+	testutil.MakeDanglingLink(t, filepath.Join(dir, security.BootConfigFileNames()[0]))
 	_, err := LoadConfiguration("")
 	require.Error(t, err)
 	assert.NotErrorIs(t, err, ErrNoConfiguration)
 
 	require.NoError(t, os.WriteFile(security.BootConfigFileName, []byte("steward:\n  id: from-second\n"), 0o600))
+	readLogs := logcapture.Start(t, "steward-config")
 	cfg, err := LoadConfiguration("")
 	require.NoError(t, err)
 	assert.Equal(t, "from-second", cfg.Steward.ID)
+
+	logged := logcapture.With(readLogs(), "WARN", "a higher-priority steward configuration file cannot be reached; settings in it have no effect")
+	require.Len(t, logged, 1)
+	assert.Contains(t, logged[0].Fields["loaded_path"], security.BootConfigFileName)
+	assert.Contains(t, logged[0].Fields["error"], security.BootConfigFileNames()[0], "the Warn names the file that was passed over")
 }

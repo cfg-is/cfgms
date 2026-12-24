@@ -19,7 +19,8 @@ Git is not a storage backend. File-based storage is served by a flat-file provid
 | Config storage | Flat file | PostgreSQL |
 | Config *git sync* (optional, per-scope) | External git origin → flat file | External git origin → PostgreSQL |
 | Secrets | SOPS files | SOPS or OpenBao; select an implemented provider |
-| Timeseries | File logging provider | Timescale logging provider |
+| Timeseries: logs of the stewards (`LogStore`) | SQLite, in a file of its own | PostgreSQL |
+| Timeseries: the controller's own logs | File logging provider | Timescale logging provider |
 | Blobs | Local filesystem | S3-compatible object storage |
 
 **Deployment columns are examples, not licensing tiers.** Backend choice and
@@ -256,16 +257,18 @@ Per ADR-003, the providers and interfaces above are **not all implemented today*
 
 **Capability record**: `StewardRecord.Capabilities` (`StewardCapabilityRecord`: `State` of `pending`, `declared` or `floor`, `ConnectionID`, `ConnectedAt`, `CommandTypes`, `SigningPayloadVersions`, `UpdatedAt`) is shared durable state, so any controller node reads the same record. `ResetCapabilities(stewardID, connectionID)` starts a connection's record as `pending`. `DeclareCapabilities(stewardID, connectionID, record)` is a compare-and-set on the stored connection ID: it applies only while that ID equals the argument and otherwise returns `applied=false` and leaves the record unchanged, so a late write from an old stream cannot overwrite a newer connection. Records written before the field existed read back with `Capabilities == nil`. The store holds the record only; it defines no capability semantics.
 
+**Tenant history**: `StewardRecord.TenantMoves` holds the steward's tenant moves, oldest first, each with the tenant it left and the time. `UpdateStewardTenant` adds the move in the same atomic step as the tenant change, so a move that loses the compare-and-swap adds nothing; no other write changes the history of an existing record. `StewardRecord.TenantAt(t)` returns the tenant the steward belonged to at time `t`. The newest 100 moves are kept; for a time before the oldest of them `TenantAt` returns the tenant that move left. Moves made before the field existed are not known. A stored history that cannot be read is an error from the read, in the SQL providers also from a list that contains the record, and it is never read as "never moved".
+
 **Implementations**:
 - `pkg/storage/providers/flatfile`: one JSON file per steward at `<root>/stewards/<stewardID>.json`. `ListStewards` is O(n) in the number of stewards — a known limitation for large fleets; prefer SQLite for fleets where query performance matters.
-- `pkg/storage/providers/sqlite`: stewards stored in the `stewards` table; `ListStewardsByStatus` uses an indexed query on `status`. The capability record is a JSON `capabilities` column (empty = absent).
-- `pkg/storage/providers/database`: stewards stored in the `steward_records` table with tenant row-level security; the capability record is a JSON `capabilities` column (empty = absent), and `DeclareCapabilities` holds a row lock for its compare and write.
+- `pkg/storage/providers/sqlite`: stewards stored in the `stewards` table; `ListStewardsByStatus` uses an indexed query on `status`. The capability record is a JSON `capabilities` column (empty = absent) and the tenant history a JSON `tenant_moves` column (empty = never moved).
+- `pkg/storage/providers/database`: stewards stored in the `steward_records` table with tenant row-level security; the capability record is a JSON `capabilities` column (empty = absent) and the tenant history a JSON `tenant_moves` column (empty = never moved). `DeclareCapabilities` and `UpdateStewardTenant` hold a row lock for their compare and write.
 
 **Fleet tracker**: `features/controller/fleet/fleet.HealthTracker` wraps a `StewardStore` for durable fields and keeps ephemeral per-process metrics (`HealthMetrics`) in-memory via a `sync.Map`.
 
 `SessionStore` is implemented in story #662. It stores only `Persistent=true` sessions; ephemeral state (non-persistent sessions, rebuildable runtime values) uses `pkg/cache`. The `ConfigStore` interface returns `ErrNotSupported` from the SQLite provider — config storage targets the flat-file and PostgreSQL providers.
 
-On Linux and macOS the SQLite provider creates the database file and its `-wal` / `-shm` side files `0600`. An existing database file keeps its current mode. The controller's other SQLite databases (fleet DNA, run store, tag store, entity graph) are created with the same modes through `pkg/storage/sqlitefile`; the fleet DNA data directory is created `0700`.
+On Linux and macOS the SQLite provider creates the database file and its `-wal` / `-shm` side files `0600`. An existing database file keeps its current mode. The logs of the stewards are in a second file next to the configured one, with the same modes: `storage.sqlite_path` `/var/lib/cfgms/cfgms.db` gives `/var/lib/cfgms/cfgms-logs.db`. The controller's other SQLite databases (fleet DNA, run store, tag store, entity graph) are created with the same modes through `pkg/storage/sqlitefile`; the fleet DNA data directory is created `0700`.
 
 ### CommandStore (Issue #665; delivery lifecycle: Issue #3757, ADR-031 Decision 2)
 
@@ -276,14 +279,16 @@ independent lifecycles on the same `CommandRecord`:
   has executed the command: `pending` → `executing` → `completed` / `failed` /
   `cancelled`. Owned and transitioned by `features/steward/commands.Handler` on
   the steward side.
-- **Delivery status** (`DeliveryStatus`, Issue #3757) — whether the *dispatching
-  controller* has gotten the command onto the wire to that steward at all:
-  `pending` → `delivered` → `acknowledged`, with terminal failures recorded
-  distinctly as `failed`. Owned and transitioned by the controller (e.g.
+- **Delivery status** (`DeliveryStatus`, Issue #3757) — whether the command
+  reached the steward: `pending` → `delivered` → `acknowledged`, with terminal
+  failures recorded distinctly as `failed` or `rejected`. `delivered` means that the
+  dispatching controller's send succeeded. A `sync_config` row skips it: it stays
+  `pending` until the steward reports that it ran the sync and is then `acknowledged`
+  (see [Controller operating model](controller-operating-model.md)). Owned and transitioned by the controller (e.g.
   `handleConfigPush` in `features/controller/api`).
 
 The two are orthogonal: a record can be execution-`pending` and
-delivery-`delivered` (the steward has it but hasn't started on it yet), or
+delivery-`delivered` (sent to the steward, no outcome reported yet), or
 execution-`completed` with delivery history irrelevant on the steward's own
 copy of the record (a steward only ever writes its own execution status).
 
@@ -359,8 +364,9 @@ copy of the record (a steward only ever writes its own execution status).
   for in-flight cancellation — durable state is entirely in the store.
 
 **Status values**: execution `pending` → `executing` → `completed` / `failed` /
-`cancelled`. Delivery `pending` → `delivered` → `acknowledged`, or `pending` →
-`failed` (terminal).
+`cancelled`. Delivery `pending` → `delivered` → `acknowledged`, `pending` →
+`acknowledged` for a `sync_config` row, or `failed` / `rejected`. `acknowledged` and
+`rejected` are never left again.
 
 **Implementations**:
 - `pkg/storage/providers/sqlite`: `commands` and `command_transitions` tables in

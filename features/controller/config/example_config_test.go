@@ -39,9 +39,7 @@ func TestLoadWithPath_ParsesCanonicalExample(t *testing.T) {
 // TestLoadWithPath_ParsesCertificateExample verifies that the certificate
 // example loads and names the public API certificate under certificate.server.
 func TestLoadWithPath_ParsesCertificateExample(t *testing.T) {
-	for _, k := range configloadCharEnvVars {
-		t.Setenv(k, "")
-	}
+	configloadCharUnsetEnv(t)
 	_, thisFile, _, ok := runtime.Caller(0)
 	require.True(t, ok, "runtime.Caller must succeed")
 

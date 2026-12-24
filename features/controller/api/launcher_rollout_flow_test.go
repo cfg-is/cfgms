@@ -40,6 +40,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -54,10 +55,12 @@ import (
 	controllerConfig "github.com/cfgis/cfgms/features/controller/config"
 	"github.com/cfgis/cfgms/features/controller/initialization"
 	"github.com/cfgis/cfgms/features/controller/server"
+	"github.com/cfgis/cfgms/features/controller/service"
 	"github.com/cfgis/cfgms/features/steward/client"
 	"github.com/cfgis/cfgms/features/steward/launcherupdate"
 	stewardregistration "github.com/cfgis/cfgms/features/steward/registration"
 	"github.com/cfgis/cfgms/features/tenant"
+	"github.com/cfgis/cfgms/pkg/cert"
 	dpgrpc "github.com/cfgis/cfgms/pkg/dataplane/providers/grpc"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/modules/trust"
@@ -290,8 +293,8 @@ func connectFlowSteward(t *testing.T, base string, reg *stewardregistration.Regi
 
 // connectFlowStewardVia is connectFlowSteward with the steward dialling the
 // controller's transport at transportAddr instead of the address its registration
-// returned.
-func connectFlowStewardVia(t *testing.T, base, transportAddr string, reg *stewardregistration.RegistrationResponse, publisher trust.TrustStore) *flowSteward {
+// returned. adjust changes the client's configuration before it is built.
+func connectFlowStewardVia(t *testing.T, base, transportAddr string, reg *stewardregistration.RegistrationResponse, publisher trust.TrustStore, adjust ...func(*client.TransportConfig)) *flowSteward {
 	t.Helper()
 	t.Setenv(version.EnvStewardLauncherManaged, "1")
 	t.Setenv(version.EnvLauncherVersion, flowRunningLauncher)
@@ -323,7 +326,7 @@ func connectFlowStewardVia(t *testing.T, base, transportAddr string, reg *stewar
 	}
 
 	dataPlane := dpgrpc.New()
-	c, err := client.NewTransportClient(&client.TransportConfig{
+	cfg := &client.TransportConfig{
 		ControllerURL:              transportAddr,
 		ControllerHTTPSBaseURL:     base,
 		TLSCertPath:                tlsDir,
@@ -341,7 +344,11 @@ func connectFlowStewardVia(t *testing.T, base, transportAddr string, reg *stewar
 		// Bounds the first dial; the controller is already up.
 		InitialConnectTimeout: 30 * time.Second,
 		Logger:                s.log,
-	})
+	}
+	for _, a := range adjust {
+		a(cfg)
+	}
+	c, err := client.NewTransportClient(cfg)
 	require.NoError(t, err, "steward NewTransportClient")
 	c.SetStewardID(reg.StewardID)
 	c.SetTenantID(reg.TenantID)
@@ -516,7 +523,17 @@ func connectLostFlowSteward(t *testing.T) (*flowController, *lostFlowSteward) {
 	driver := controllerapi.NewLauncherRolloutDriver(t, ctrl.ctrl.GetAPIServer())
 	reg := ctrl.registerFlowSteward(t, controllerapi.LauncherFlowTenant)
 	relay := startFlowRelay(t, reg.TransportAddress)
-	steward := connectFlowStewardVia(t, ctrl.base, relay.addr(), reg, driver.PublisherTrustStore())
+	// The client certificate comes from a certificate manager, as in an installed
+	// steward, so that the steward can dial again in place (abandonDeadConnection).
+	certs, err := cert.NewManager(&cert.ManagerConfig{
+		StoragePath: t.TempDir(),
+		CAConfig:    &cert.CAConfig{Organization: "Test Steward", Country: "US", ValidityDays: 1, KeySize: 2048},
+	})
+	require.NoError(t, err)
+	_, err = certs.ImportCertificate([]byte(reg.ClientCert), []byte(reg.ClientKeyPEM), cert.CertificateTypeClient)
+	require.NoError(t, err)
+	steward := connectFlowStewardVia(t, ctrl.base, relay.addr(), reg, driver.PublisherTrustStore(),
+		func(cfg *client.TransportConfig) { cfg.CertManager = certs })
 	return ctrl, &lostFlowSteward{flowSteward: steward, relay: relay, driver: driver}
 }
 
@@ -561,15 +578,61 @@ func (s *lostFlowSteward) assertPlaces(t *testing.T, id, version, sha string) {
 	require.NoError(t, err)
 	require.NotNil(t, pending)
 	assert.Equal(t, version, pending.Version)
-	// The controller records a delivery after its send.
-	s.waitFor(t, "the tenant write's own config sync recorded delivered", func() bool {
-		for _, d := range s.driver.ConfigUpdateDeliveries(s.id) {
+	s.waitAcknowledged(t, s.driver, id)
+}
+
+// waitAcknowledged waits until the controller holds config sync delivery id as
+// acknowledged: the steward reported the sync completed.
+func (s *flowSteward) waitAcknowledged(t *testing.T, driver *controllerapi.LauncherRolloutDriver, id string) {
+	t.Helper()
+	s.waitFor(t, "config sync "+id+" acknowledged by the steward", func() bool {
+		for _, d := range driver.ConfigUpdateDeliveries(s.id) {
 			if d.ID == id {
-				return d.DeliveryStatus != business.DeliveryStatusPending
+				return d.DeliveryStatus == business.DeliveryStatusAcknowledged
 			}
 		}
 		return false
 	})
+}
+
+// waitAllAcknowledged is waitAcknowledged for every config sync delivery of the steward
+// so far.
+func (s *flowSteward) waitAllAcknowledged(t *testing.T, driver *controllerapi.LauncherRolloutDriver) {
+	t.Helper()
+	for _, id := range deliveryIDs(driver, s.id) {
+		s.waitAcknowledged(t, driver, id)
+	}
+}
+
+// writeIntoDeadConnection makes write while the steward's connection carries nothing and
+// the controller has not noticed: the steward is connected, active and not lost, and the
+// send succeeds. It proves that the write still waits for the steward, gives the dead
+// connection up and returns the write's delivery.
+func (s *lostFlowSteward) writeIntoDeadConnection(t *testing.T, write func() *httptest.ResponseRecorder) *business.CommandRecord {
+	t.Helper()
+	s.relay.dropAll(true)
+	require.True(t, s.driver.StewardConnected(s.id), "the controller has not noticed yet")
+	live, durable := s.driver.StewardStatuses(s.id)
+	require.NotContains(t, []string{live, durable}, string(business.StewardStatusLost))
+	rec := write()
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	s.driver.WaitConfigDeliveries()
+	delivery := pendingDelivery(t, s.driver, s.id)
+	assert.Equal(t, business.DeliveryDetailSentAwaitingSteward, delivery.DeliveryDetail)
+
+	s.abandonDeadConnection(t)
+	return delivery
+}
+
+// abandonDeadConnection makes both ends give the connection up while it still carries
+// nothing, and then lets datagrams pass again. A connection that carries datagrams again
+// retransmits what was sent into it, so without this nothing would be lost.
+func (s *lostFlowSteward) abandonDeadConnection(t *testing.T) {
+	t.Helper()
+	require.NoError(t, s.client.ReconnectWithNewCredentials(context.Background()))
+	require.True(t, s.driver.DropStewardConnection(s.id))
+	s.waitFor(t, "the controller seeing the steward disconnected", func() bool { return !s.driver.StewardConnected(s.id) })
+	s.relay.dropAll(false)
 }
 
 // A tenant-level launcher write made while a steward is lost reaches the steward when its
@@ -603,8 +666,7 @@ func TestLauncherRolloutFlow_TenantRolloutIntoDeadConnectionReachesLostSteward(t
 	steward.driver.WaitConfigDeliveries()
 	delivery := pendingDelivery(t, steward.driver, steward.id)
 
-	steward.relay.dropAll(false)
-	require.True(t, steward.driver.DropStewardConnection(steward.id))
+	steward.abandonDeadConnection(t)
 	steward.comeBack(t)
 	steward.assertPlaces(t, delivery.ID, flowDeclaredLauncher, sha)
 }
@@ -639,6 +701,63 @@ func TestLauncherRolloutFlow_TenantHaltReachesLostSteward(t *testing.T) {
 	assertHaltHolds(t, ctrl, steward.driver, steward.flowSteward)
 }
 
+// A steward whose connection just went silent is not lost yet. A write made then reaches
+// it all the same when it reconnects, whatever the write is.
+func TestLauncherRolloutFlow_StewardRolloutIntoSilentConnection(t *testing.T) {
+	_, steward := connectLostFlowSteward(t)
+	sha := steward.publishApproved(t, flowDeclaredLauncher)
+	delivery := steward.writeIntoDeadConnection(t, func() *httptest.ResponseRecorder {
+		return steward.driver.StartLauncherRollout(steward.id, flowDeclaredLauncher)
+	})
+	steward.comeBack(t)
+	steward.assertPlaces(t, delivery.ID, flowDeclaredLauncher, sha)
+}
+
+func TestLauncherRolloutFlow_StewardRollbackIntoSilentConnection(t *testing.T) {
+	ctrl, steward := connectLostFlowSteward(t)
+	declareUnplaceable(t, ctrl, steward.driver, steward.flowSteward)
+	sha := steward.publishApproved(t, flowOlderLauncher)
+	delivery := steward.writeIntoDeadConnection(t, func() *httptest.ResponseRecorder {
+		return steward.driver.RollbackLauncher(steward.id, flowOlderLauncher)
+	})
+	steward.comeBack(t)
+	steward.assertPlaces(t, delivery.ID, flowOlderLauncher, sha)
+}
+
+func TestLauncherRolloutFlow_StewardHaltIntoSilentConnection(t *testing.T) {
+	ctrl, steward := connectLostFlowSteward(t)
+	declareUnplaceable(t, ctrl, steward.driver, steward.flowSteward)
+	delivery := steward.writeIntoDeadConnection(t, func() *httptest.ResponseRecorder {
+		return steward.driver.HaltLauncherRollout(steward.id)
+	})
+	steward.comeBack(t)
+	removedBy := steward.waitConfigRemoved(t, steward.driver, flowReconnectDeadline)
+	assert.Equal(t, delivery.ID, removedBy, "the halt's own config sync removed the declaration")
+	assertHaltHolds(t, ctrl, steward.driver, steward.flowSteward)
+}
+
+func TestLauncherRolloutFlow_TenantRolloutIntoSilentConnection(t *testing.T) {
+	_, steward := connectLostFlowSteward(t)
+	sha := steward.publishApproved(t, flowDeclaredLauncher)
+	delivery := steward.writeIntoDeadConnection(t, func() *httptest.ResponseRecorder {
+		return steward.driver.StartTenantLauncherRollout(controllerapi.LauncherFlowTenant, flowDeclaredLauncher)
+	})
+	steward.comeBack(t)
+	steward.assertPlaces(t, delivery.ID, flowDeclaredLauncher, sha)
+}
+
+func TestConfigFlow_UploadIntoSilentConnection(t *testing.T) {
+	_, steward := connectLostFlowSteward(t)
+	dir := t.TempDir()
+	path := filepath.ToSlash(filepath.Join(dir, "managed.txt"))
+	delivery := steward.writeIntoDeadConnection(t, func() *httptest.ResponseRecorder {
+		return steward.driver.PutStewardConfig(steward.id, managedFileConfig(steward.id, filepath.ToSlash(dir), path))
+	})
+	steward.comeBack(t)
+	steward.waitAcknowledged(t, steward.driver, delivery.ID)
+	assertFileContent(t, path, "managed", "the steward applied the uploaded configuration")
+}
+
 // When the delivery records of a tenant write cannot be committed together, each steward
 // still gets its config sync, whether the failed batch was written or not.
 func TestLauncherRolloutFlow_TenantWriteWithFailedBatchIsStillDelivered(t *testing.T) {
@@ -670,11 +789,8 @@ func declareUnplaceableForTenant(t *testing.T, s *lostFlowSteward) {
 		entry, ok := s.log.FindWarn(flowPlacementFailed)
 		return ok && entry["desired_launcher_version"] == flowUnplaceableLauncher
 	})
-	// The controller records a delivery after its send.
-	s.waitFor(t, "the tenant declaration recorded delivered", func() bool {
-		ds := s.driver.ConfigUpdateDeliveries(s.id)
-		return len(ds) == 1 && ds[0].DeliveryStatus != business.DeliveryStatusPending
-	})
+	require.Len(t, s.driver.ConfigUpdateDeliveries(s.id), 1)
+	s.waitAllAcknowledged(t, s.driver)
 	s.assertNothingPlaced(t)
 }
 
@@ -692,15 +808,15 @@ func otherPublisher(t *testing.T) trust.TrustStore {
 }
 
 // assertDeliveredBySyncConfig proves the steward's one declaration reached it as a
-// sync_config delivery: the controller holds one delivered record, and the steward
-// pulled its config for that command.
+// sync_config delivery: the controller holds one record, which the steward
+// acknowledged, and the steward pulled its config for that command.
 func (s *flowSteward) assertDeliveredBySyncConfig(t *testing.T, driver *controllerapi.LauncherRolloutDriver) {
 	t.Helper()
 	deliveries := driver.ConfigUpdateDeliveries(s.id)
 	require.Len(t, deliveries, 1)
-	assert.Contains(t, []business.DeliveryStatus{business.DeliveryStatusDelivered, business.DeliveryStatusAcknowledged},
-		deliveries[0].DeliveryStatus, "the sync_config was delivered")
+	s.waitAcknowledged(t, driver, deliveries[0].ID)
 	received, ok := s.log.FindInfo("Received sync_config command")
 	require.True(t, ok, "the steward received the sync_config")
-	assert.Equal(t, deliveries[0].ID, received["command_id"])
+	receivedID, _ := received["command_id"].(string)
+	assert.Equal(t, deliveries[0].ID, service.DeliveryRowID(receivedID))
 }

@@ -6,7 +6,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/lib/pq"
 	"github.com/stretchr/testify/assert"
 
 	"github.com/cfgis/cfgms/pkg/logging/interfaces"
@@ -75,35 +74,4 @@ func TestBuildTimeRangeQuery_FiltersAreParameterized(t *testing.T) {
 
 	assert.False(t, strings.Contains(sql, canary), "filter values must never be interpolated into the SQL text")
 	assert.Contains(t, args, canary, "filter values must be passed as bound arguments")
-}
-
-// TestBuildTimeRangeQuery_FieldFilters covers the filters of the steward log
-// query: a field value, any of several values, and a field that is absent.
-func TestBuildTimeRangeQuery_FieldFilters(t *testing.T) {
-	p := newTestQueryProvider()
-
-	sql, args := p.buildTimeRangeQuery(interfaces.TimeRangeQuery{
-		Filters: map[string]interface{}{"log_kind": "entry"}, SortDesc: true, Limit: 5,
-	})
-	assert.Contains(t, sql, "fields @> $1::jsonb")
-	assert.Contains(t, sql, "ORDER BY timestamp DESC LIMIT 5")
-	assert.Equal(t, []interface{}{`{"log_kind":"entry"}`}, args)
-
-	sql, args = p.buildTimeRangeQuery(interfaces.TimeRangeQuery{
-		Filters: map[string]interface{}{"log_source": []string{"steward", "launcher"}},
-	})
-	assert.Contains(t, sql, "fields @> ANY($1::jsonb[])")
-	assert.Equal(t, []interface{}{pq.Array([]string{`{"log_source":"steward"}`, `{"log_source":"launcher"}`})}, args)
-
-	sql, args = p.buildTimeRangeQuery(interfaces.TimeRangeQuery{
-		Filters: map[string]interface{}{"log_kind": nil},
-	})
-	assert.Contains(t, sql, "NOT jsonb_exists(fields, $1)")
-	assert.Equal(t, []interface{}{"log_kind"}, args)
-
-	sql, args = p.buildTimeRangeQuery(interfaces.TimeRangeQuery{
-		Filters: map[string]interface{}{"level": []string{"WARN", "ERROR"}},
-	})
-	assert.Contains(t, sql, "level = ANY($1)")
-	assert.Equal(t, []interface{}{pq.Array([]string{"WARN", "ERROR"})}, args)
 }

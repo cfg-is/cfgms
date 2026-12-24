@@ -26,6 +26,10 @@ var errStreamFlushed = errors.New("log stream closed by flush")
 // running, so nothing queued can be delivered.
 var ErrEmitterNotRunning = errors.New("event emitter is not running")
 
+// errEntriesNotConfirmed is returned by finish when the controller confirmed fewer
+// entries than the stream carried, for example because of its rate limit.
+var errEntriesNotConfirmed = errors.New("the controller did not confirm every entry")
+
 // flushRequest asks the send goroutine to deliver everything queued and have the
 // controller acknowledge it. The goroutine answers on reply.
 type flushRequest struct {
@@ -49,8 +53,8 @@ type EventEmitter struct {
 	ch        chan *transportpb.LogEntry
 	dropCount atomic.Int64
 	// lostCount counts entries taken off the channel whose delivery the
-	// controller did not confirm: a failed send, or a stream that ended with an
-	// error after carrying them.
+	// controller did not confirm: a failed send, a stream that ended with an
+	// error after carrying them, or a confirmation of fewer entries.
 	lostCount atomic.Int64
 	flushCh   chan flushRequest
 
@@ -169,7 +173,7 @@ func (e *EventEmitter) Lost() int64 {
 // controller acknowledged the stream. Unlike Close it does not stop the emitter,
 // and it fails instead of dropping entries silently: it returns an error when no
 // stream can be opened (no client yet, or the open fails), when a send fails, or
-// when ctx ends first. A nil return means the controller received the entries
+// or is not confirmed, or when ctx ends first. A nil return means the controller received the entries
 // queued before the call. An emitter that was never started or has been closed
 // returns ErrEmitterNotRunning regardless of ctx, so a caller can tell "emitter
 // stopped" from "my deadline passed".
@@ -300,11 +304,16 @@ func (s *emitterStream) drain() error {
 	}
 }
 
-// finish ends the stream and reports whether the controller acknowledged it.
+// finish ends the stream and reports whether the controller confirmed every entry.
 func (s *emitterStream) finish() error {
-	if _, err := s.stream.CloseAndRecv(); err != nil {
+	resp, err := s.stream.CloseAndRecv()
+	if err != nil {
 		s.e.lostCount.Add(s.sent)
 		return err
+	}
+	if missing := s.sent - resp.GetEntriesReceived(); missing > 0 {
+		s.e.lostCount.Add(missing)
+		return errEntriesNotConfirmed
 	}
 	return nil
 }

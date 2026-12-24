@@ -2,13 +2,12 @@
 // Copyright 2026 Jordan Ritz
 package api
 
-// GET /api/v1/stewards/{id}/logs. Everything in a stored entry except
-// steward_id and the tenant was written by the steward, which may be
+// GET /api/v1/stewards/{id}/logs. Everything in a stored entry except its
+// steward, its tenant and the time it was received was written by the steward, which may be
 // compromised. It is data to show, never an input to a decision.
 
 import (
 	"context"
-	"math"
 	"net/http"
 	"net/url"
 	"slices"
@@ -20,37 +19,26 @@ import (
 	"github.com/gorilla/mux"
 
 	"github.com/cfgis/cfgms/pkg/logging"
-	loggingInterfaces "github.com/cfgis/cfgms/pkg/logging/interfaces"
+	"github.com/cfgis/cfgms/pkg/storage/interfaces/timeseries"
 )
 
 const (
 	// stewardLogDefaultWindow is the window of a request without since.
 	stewardLogDefaultWindow = 24 * time.Hour
 
-	// stewardLogWatermarkScan is the number of newest watermarks of a source
-	// that are compared; stewardLogGapScan the number of newest gaps read.
-	stewardLogWatermarkScan = 100
-	stewardLogGapScan       = 1000
-
-	// stewardLogEventSource is the source of an entry that is not log text.
-	stewardLogEventSource = "event"
-)
-
-// Times that bound a query that has no lower or upper bound.
-var (
-	stewardLogEarliest = time.Unix(0, 0).UTC()
-	stewardLogLatest   = time.Date(9999, time.December, 31, 0, 0, 0, 0, time.UTC)
+	// stewardLogMaxGaps is the most gaps one answer shows, newest first.
+	stewardLogMaxGaps = 1000
 )
 
 // stewardLogEvent is the per-event shape returned in the logs response.
 type stewardLogEvent struct {
-	Timestamp     time.Time              `json:"timestamp"`
-	Level         string                 `json:"level"`
-	Message       string                 `json:"message"`
-	Component     string                 `json:"component,omitempty"`
-	Source        string                 `json:"source"`
-	CorrelationID string                 `json:"correlation_id,omitempty"`
-	Fields        map[string]interface{} `json:"fields,omitempty"`
+	Timestamp     time.Time         `json:"timestamp"`
+	Level         string            `json:"level"`
+	Message       string            `json:"message"`
+	Component     string            `json:"component,omitempty"`
+	Source        string            `json:"source"`
+	CorrelationID string            `json:"correlation_id,omitempty"`
+	Fields        map[string]string `json:"fields,omitempty"`
 }
 
 // stewardLogRecord is one logical event in the logs response. Correlated
@@ -68,9 +56,10 @@ type stewardLogRecord struct {
 // stewardLogGap is a span of entries that the endpoint dropped before it could
 // send them.
 type stewardLogGap struct {
-	From  time.Time `json:"from"`
-	To    time.Time `json:"to"`
-	Count int64     `json:"count"`
+	From time.Time `json:"from"`
+	To   time.Time `json:"to"`
+	// Count is 0 when it is not known how many of the entries are of this span.
+	Count int64 `json:"count"`
 }
 
 // stewardLogSourceState says how complete the held log of one source is.
@@ -81,10 +70,16 @@ type stewardLogSourceState struct {
 
 // stewardLogCompleteness says how complete the answer is.
 type stewardLogCompleteness struct {
-	LastSeen    *time.Time                        `json:"last_seen,omitempty"`
-	WindowStart time.Time                         `json:"window_start"`
-	Truncated   bool                              `json:"truncated"`
-	Sources     map[string]*stewardLogSourceState `json:"sources"`
+	LastSeen    *time.Time `json:"last_seen,omitempty"`
+	WindowStart time.Time  `json:"window_start"`
+	// RemovedThrough is the time up to which the store's limits removed entries.
+	RemovedThrough *time.Time `json:"removed_through,omitempty"`
+	// WithheldBefore is set when entries of the window that were written before this
+	// time may be withheld: the steward then belonged to a tenant that the caller may
+	// not read.
+	WithheldBefore *time.Time                        `json:"withheld_before,omitempty"`
+	Truncated      bool                              `json:"truncated"`
+	Sources        map[string]*stewardLogSourceState `json:"sources"`
 }
 
 // stewardLogsResponse is the data of the logs answer.
@@ -94,9 +89,8 @@ type stewardLogsResponse struct {
 }
 
 // handleGetStewardLogs handles GET /api/v1/stewards/{id}/logs.
-// Reads from the dedicated steward-event LoggingManager via QueryTimeRange,
-// scopes to the path steward by post-filtering on steward_id, rolls up
-// correlated detection+outcome pairs, and gates on the caller's tenant.
+// Reads the LogStore of the configured storage provider, rolls up correlated
+// detection+outcome pairs, and gates on the caller's tenant.
 func (s *Server) handleGetStewardLogs(w http.ResponseWriter, r *http.Request) {
 	stewardID := mux.Vars(r)["id"]
 	stewardIDForLog := logging.SanitizeLogValue(stewardID)
@@ -119,42 +113,95 @@ func (s *Server) handleGetStewardLogs(w http.ResponseWriter, r *http.Request) {
 		"module", logging.SanitizeLogValue(params.module),
 	)
 
-	// Containment resolves through ParentID ancestry, so "msp-ab" never matches "msp-a";
-	// a root caller subject to the ADR-025 boundary needs a crossing (Issue #4715).
-	if !s.authorizeStewardRead(w, r, stewardID, "GET /api/v1/stewards/{id}/logs") {
+	access, ok := s.authorizeStewardLogRead(w, r, stewardID)
+	if !ok {
+		return
+	}
+
+	store := s.GetStewardLogStore()
+	if store == nil {
+		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Log store not configured", "LOG_STORE_UNAVAILABLE")
 		return
 	}
 
 	response := newStewardLogsResponse(params, now)
 	response.Completeness.LastSeen = s.stewardLastSeen(r.Context(), stewardID)
-
-	s.mu.RLock()
-	mgr := s.stewardEventLoggingManager
-	s.mu.RUnlock()
-
-	// Without a manager the controller holds nothing.
-	if mgr != nil {
-		reader := stewardLogReader{ctx: r.Context(), mgr: mgr, stewardID: stewardID, params: params}
-		if err := reader.read(&response, now); err != nil {
-			s.logger.Error("Failed to query steward event log",
-				"steward_id", stewardIDForLog,
-				"error", logging.SanitizeLogValue(err.Error()),
-			)
-			s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to query event log", "QUERY_ERROR")
-			return
-		}
+	reader := stewardLogReader{ctx: r.Context(), store: store, stewardID: stewardID, params: params, access: access}
+	if err := reader.read(&response, now); err != nil {
+		s.logger.Error("Failed to query steward log store",
+			"steward_id", stewardIDForLog,
+			"error", logging.SanitizeLogValue(err.Error()),
+		)
+		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to query steward log", "QUERY_ERROR")
+		return
 	}
 
 	s.writeSuccessResponse(w, response)
+}
+
+// stewardLogAccess is what a caller may read of the log of one steward.
+type stewardLogAccess struct {
+	// tenants are those of the steward, now and before, that the caller may read.
+	// It is never empty: an empty filter of the store means every tenant.
+	tenants []string
+	// withheldBefore is when the steward last left a tenant that the caller may not
+	// read. Zero when there is none.
+	withheldBefore time.Time
+}
+
+// authorizeStewardLogRead gates on the caller's tenant and says which entries the
+// caller may read. An entry stays with the tenant the steward had when the entry was
+// written, so who reads a steward now does not read what it wrote for another tenant.
+// On a refusal the response has been written and ok is false.
+//
+// Containment resolves through ParentID ancestry, so "msp-ab" never matches "msp-a";
+// a root caller subject to the ADR-025 boundary needs a crossing (Issue #4715).
+func (s *Server) authorizeStewardLogRead(w http.ResponseWriter, r *http.Request, stewardID string) (access stewardLogAccess, ok bool) {
+	const route = "GET /api/v1/stewards/{id}/logs"
+	known, ok := s.authorizeStewardReadTenant(w, r, stewardID, route)
+	if !ok {
+		return access, false
+	}
+	tenancy, err := s.controllerService.StewardTenancy(r.Context(), stewardID)
+	if err != nil {
+		s.logger.Error("Failed to read the tenancy of a steward",
+			"steward_id", logging.SanitizeLogValue(stewardID),
+			"error", logging.SanitizeLogValue(err.Error()),
+		)
+		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to query steward log", "QUERY_ERROR")
+		return access, false
+	}
+	if tenancy.Current == "" {
+		tenancy.Current = known
+	}
+	// The registry of this node may not know of a move yet; the record does.
+	if tenancy.Current != known && !s.authorizeRecordRead(w, r, tenancy.Current, route, func() {
+		s.writeErrorResponse(w, http.StatusNotFound, "Steward not found", "STEWARD_NOT_FOUND")
+	}) {
+		return access, false
+	}
+
+	access.tenants = []string{tenancy.Current}
+	scope := s.tenantReadScope(r, route)
+	for _, move := range tenancy.Moves {
+		if scope.decide(move.FromTenantID) != tenantAuthAllowed {
+			access.withheldBefore = move.At
+		} else if !slices.Contains(access.tenants, move.FromTenantID) {
+			access.tenants = append(access.tenants, move.FromTenantID)
+		}
+	}
+	return access, true
 }
 
 // stewardLastSeen is when the steward was last heard from, read as the steward
 // detail route reads it. It is nil for a steward never seen.
 func (s *Server) stewardLastSeen(ctx context.Context, stewardID string) *time.Time {
 	var seen time.Time
+	rec := s.durableStewardRecord(ctx, stewardID)
 	if info, ok := s.controllerService.GetStewardInfo(stewardID); ok {
+		info.UseRecordedHeartbeat(rec)
 		seen = info.LastHeartbeat
-	} else if rec := s.durableStewardRecord(ctx, stewardID); rec != nil {
+	} else if rec != nil {
 		seen = recordLastSeen(rec)
 	}
 	if seen.IsZero() {
@@ -172,8 +219,8 @@ func newStewardLogsResponse(params stewardLogParams, now time.Time) stewardLogsR
 			Sources:     map[string]*stewardLogSourceState{},
 		},
 	}
-	for _, source := range params.sources {
-		response.Completeness.Sources[source] = &stewardLogSourceState{Gaps: []stewardLogGap{}}
+	for _, source := range params.logSources() {
+		response.Completeness.Sources[string(source)] = &stewardLogSourceState{Gaps: []stewardLogGap{}}
 	}
 	return response
 }
@@ -181,8 +228,7 @@ func newStewardLogsResponse(params stewardLogParams, now time.Time) stewardLogsR
 // stewardLogParams is the validated query of GET /api/v1/stewards/{id}/logs.
 type stewardLogParams struct {
 	tail    int
-	sources []string // requested log sources
-	events  bool     // entries without log_kind are requested
+	sources []timeseries.LogSource
 	levels  []string // empty means all
 	module  string
 	since   time.Time // zero when absent
@@ -199,7 +245,7 @@ func parseStewardLogParams(q url.Values, now time.Time) (stewardLogParams, strin
 	if p.tail, ok = parseStewardLogTail(q.Get("tail")); !ok {
 		return p, "tail must be an integer between 1 and 1000"
 	}
-	if p.sources, p.events, ok = parseStewardLogSources(q.Get("source")); !ok {
+	if p.sources, ok = parseStewardLogSources(q.Get("source")); !ok {
 		return p, "source must be a comma list of steward, launcher, events"
 	}
 	if p.levels, ok = parseStewardLogLevels(q.Get("level")); !ok {
@@ -236,24 +282,36 @@ func parseStewardLogTail(tailStr string) (int, bool) {
 	return v, true
 }
 
+// stewardLogSources are the values of the source parameter.
+var stewardLogSources = map[string]timeseries.LogSource{
+	"steward":  timeseries.LogSourceSteward,
+	"launcher": timeseries.LogSourceLauncher,
+	"events":   timeseries.LogSourceEvent,
+}
+
 // parseStewardLogSources parses the source parameter; absent means all.
-func parseStewardLogSources(value string) (sources []string, events, ok bool) {
-	all := []string{logging.StewardLogSourceSteward, logging.StewardLogSourceLauncher}
+func parseStewardLogSources(value string) ([]timeseries.LogSource, bool) {
 	if value == "" {
-		return all, true, true
+		value = "steward,launcher,events"
 	}
-	items := strings.Split(value, ",")
-	for _, item := range items {
-		if item != "events" && !slices.Contains(all, item) {
-			return nil, false, false
+	var sources []timeseries.LogSource
+	for _, item := range strings.Split(value, ",") {
+		source, ok := stewardLogSources[item]
+		if !ok {
+			return nil, false
 		}
-	}
-	for _, source := range all {
-		if slices.Contains(items, source) {
+		if !slices.Contains(sources, source) {
 			sources = append(sources, source)
 		}
 	}
-	return sources, slices.Contains(items, "events"), true
+	return sources, true
+}
+
+// logSources are the requested sources that say how complete they are.
+func (p stewardLogParams) logSources() []timeseries.LogSource {
+	return slices.DeleteFunc(slices.Clone(p.sources), func(source timeseries.LogSource) bool {
+		return source == timeseries.LogSourceEvent
+	})
 }
 
 // parseStewardLogLevels parses the level parameter; absent means all.
@@ -286,151 +344,153 @@ func parseStewardLogTime(value string, now time.Time) (time.Time, bool) {
 }
 
 // windowStart is since when given. Otherwise the window is the 24 hours that end
-// now, or, when the newest watermark is older than that, the 24 hours that end
-// at the watermark, so a steward long offline still shows its last log.
-func (p stewardLogParams) windowStart(now, watermark time.Time) time.Time {
+// at until, or now. When neither is given and newest, the newest entry held, is
+// older than that, it is the 24 hours that end there, so a steward long offline
+// still shows its last log.
+func (p stewardLogParams) windowStart(now, newest time.Time) time.Time {
 	if !p.since.IsZero() {
 		return p.since
 	}
-	start := now.Add(-stewardLogDefaultWindow)
-	if !watermark.IsZero() && watermark.Before(start) {
-		return watermark.Add(-stewardLogDefaultWindow)
+	end := now
+	if !p.until.IsZero() {
+		end = p.until
+	} else if !newest.IsZero() && newest.Before(now.Add(-stewardLogDefaultWindow)) {
+		end = newest
 	}
-	return start
+	return end.Add(-stewardLogDefaultWindow)
 }
 
 // stewardLogReader reads the held entries of one steward.
 type stewardLogReader struct {
 	ctx       context.Context
-	mgr       *logging.LoggingManager
+	store     timeseries.LogStore
 	stewardID string
 	params    stewardLogParams
+	access    stewardLogAccess
 }
 
 // read fills response with the matching events and their completeness.
 func (rd stewardLogReader) read(response *stewardLogsResponse, now time.Time) error {
-	// The manager batches events (Issue #4857): flush so every accepted entry is
-	// visible. A failed flush fails the read rather than serve a stale result.
-	if err := rd.mgr.Flush(rd.ctx); err != nil {
+	completeness := &response.Completeness
+	// How far a log reaches is read before its entries: an entry that arrives in
+	// between is shown, never promised.
+	if err := rd.readThrough(completeness); err != nil {
 		return err
 	}
-
-	watermark, err := rd.readThrough(response.Completeness.Sources)
+	newest, err := rd.newestHeld()
 	if err != nil {
 		return err
 	}
-	response.Completeness.WindowStart = rd.params.windowStart(now, watermark)
-
-	if err := rd.readGaps(&response.Completeness); err != nil {
+	completeness.WindowStart = rd.params.windowStart(now, newest)
+	if rd.access.withheldBefore.After(completeness.WindowStart) {
+		completeness.WithheldBefore = &rd.access.withheldBefore
+	}
+	if err := rd.readGaps(completeness); err != nil {
 		return err
 	}
 
-	entries, truncated, err := rd.readEntries(response.Completeness.WindowStart)
+	// One more than asked for tells whether there are older matches.
+	entries, err := rd.store.Query(rd.ctx, rd.entryQuery(completeness.WindowStart, rd.params.tail+1))
 	if err != nil {
 		return err
 	}
-	response.Completeness.Truncated = truncated
-	response.Events = rollupStewardLogsByCorrelationID(entries)
+	if len(entries) > rd.params.tail {
+		completeness.Truncated = true
+		entries = entries[:rd.params.tail]
+	}
+	slices.Reverse(entries)
+	response.Events = rollupStewardLogsByCorrelationID(entries, rd.params.seesOutcomes())
+	return rd.readRemoved(completeness)
+}
+
+// entryQuery selects the newest limit requested entries of the window.
+func (rd stewardLogReader) entryQuery(start time.Time, limit int) timeseries.LogQuery {
+	query := timeseries.LogQuery{
+		StewardID: rd.stewardID,
+		TenantIDs: rd.access.tenants,
+		Sources:   rd.params.sources,
+		Kinds:     []timeseries.LogKind{timeseries.LogKindEntry},
+		Levels:    rd.params.levels,
+		Since:     start,
+		Until:     rd.params.until,
+		Limit:     limit,
+	}
+	if rd.params.module != "" {
+		query.Components = []string{rd.params.module}
+	}
+	return query
+}
+
+// newestHeld is the time of the newest requested entry the controller holds, or
+// zero. It is read only when the request leaves the window open.
+func (rd stewardLogReader) newestHeld() (time.Time, error) {
+	if !rd.params.since.IsZero() || !rd.params.until.IsZero() {
+		return time.Time{}, nil
+	}
+	entries, err := rd.store.Query(rd.ctx, rd.entryQuery(time.Time{}, 1))
+	if err != nil || len(entries) == 0 {
+		return time.Time{}, err
+	}
+	return entries[0].Time, nil
+}
+
+// readThrough sets how far each requested log reaches. The store has one time for the
+// steward, whatever its tenant, so a time from before a withheld part is left out.
+func (rd stewardLogReader) readThrough(completeness *stewardLogCompleteness) error {
+	status, err := rd.store.Status(rd.ctx, rd.stewardID)
+	if err != nil {
+		return err
+	}
+	for _, source := range rd.params.logSources() {
+		if through := status[source].Through; through.After(rd.access.withheldBefore) {
+			completeness.Sources[string(source)].Through = &through
+		}
+	}
 	return nil
 }
 
-// query returns the newest limit entries that match filters, newest first, and
-// the number the provider returned.
-func (rd stewardLogReader) query(filters map[string]interface{}, start, end time.Time, limit int) ([]loggingInterfaces.LogEntry, int, error) {
-	filters["steward_id"] = rd.stewardID
-	entries, err := rd.mgr.QueryTimeRange(rd.ctx, loggingInterfaces.TimeRangeQuery{
-		StartTime: start,
-		EndTime:   end,
-		Filters:   filters,
-		Limit:     limit,
-		SortDesc:  true,
-	})
-	if err != nil {
-		return nil, 0, err
-	}
-
-	// Defensive post-filter: the shared steward-event manager co-mingles all stewards;
-	// the ACL gates endpoint access but does not scope the result set. Only entries
-	// whose steward_id field exactly matches the path parameter are returned.
-	returned := len(entries)
-	own := entries[:0]
-	for _, e := range entries {
-		if sid, ok := e.Fields["steward_id"].(string); ok && sid == rd.stewardID {
-			own = append(own, e)
-		}
-	}
-	return own, returned, nil
-}
-
-// readThrough sets the through time of every requested source and returns the
-// newest watermark among them. A source that has entries but no watermark yet is
-// held through its newest entry.
-func (rd stewardLogReader) readThrough(sources map[string]*stewardLogSourceState) (time.Time, error) {
-	var newest time.Time
-	for source, state := range sources {
-		through, err := rd.newestWatermark(source)
-		if err != nil {
-			return time.Time{}, err
-		}
-		if through.After(newest) {
-			newest = through
-		}
-		if through.IsZero() {
-			if through, err = rd.newestEntryTime(source); err != nil {
-				return time.Time{}, err
-			}
-		}
-		if !through.IsZero() {
-			state.Through = &through
-		}
-	}
-	return newest, nil
-}
-
-// newestWatermark is the latest time a held watermark of source claims, or zero.
-func (rd stewardLogReader) newestWatermark(source string) (time.Time, error) {
-	var through time.Time
-	watermarks, _, err := rd.query(map[string]interface{}{
-		logging.StewardLogFieldKind:   logging.StewardLogKindWatermark,
-		logging.StewardLogFieldSource: source,
-	}, stewardLogEarliest, stewardLogLatest, stewardLogWatermarkScan)
-	for _, e := range watermarks {
-		if t, ok := stewardLogFieldTime(e, logging.StewardLogFieldThrough); ok && t.After(through) {
-			through = t
-		}
-	}
-	return through, err
-}
-
-// newestEntryTime is the time of the newest held log entry of source, or zero.
-func (rd stewardLogReader) newestEntryTime(source string) (time.Time, error) {
-	entries, _, err := rd.query(map[string]interface{}{
-		logging.StewardLogFieldKind:   logging.StewardLogKindEntry,
-		logging.StewardLogFieldSource: source,
-	}, stewardLogEarliest, stewardLogLatest, 1)
-	if len(entries) == 0 {
-		return time.Time{}, err
-	}
-	return entries[0].Timestamp, err
-}
-
-// readGaps adds the gaps that overlap the window to their sources.
-func (rd stewardLogReader) readGaps(completeness *stewardLogCompleteness) error {
-	if len(rd.params.sources) == 0 {
-		return nil
-	}
-	gaps, _, err := rd.query(map[string]interface{}{
-		logging.StewardLogFieldKind:   logging.StewardLogKindGap,
-		logging.StewardLogFieldSource: slices.Clone(rd.params.sources),
-	}, stewardLogEarliest, stewardLogLatest, stewardLogGapScan)
+// readRemoved sets up to when the limits of the store removed entries of a
+// requested source. It is read after the entries, so that it covers what was
+// removed while they were read.
+func (rd stewardLogReader) readRemoved(completeness *stewardLogCompleteness) error {
+	status, err := rd.store.Status(rd.ctx, rd.stewardID)
 	if err != nil {
 		return err
 	}
+	for _, source := range rd.params.sources {
+		if removed := status[source].RemovedThrough; removed.After(rd.access.withheldBefore) &&
+			(completeness.RemovedThrough == nil || removed.After(*completeness.RemovedThrough)) {
+			completeness.RemovedThrough = &removed
+		}
+	}
+	return nil
+}
 
-	for _, e := range dedupeStewardLogs(gaps) {
-		state := completeness.Sources[stewardLogField(e, logging.StewardLogFieldSource)]
-		gap, ok := parseStewardLogGap(e)
-		if state != nil && ok && rd.params.overlapsWindow(gap, completeness.WindowStart) {
+// readGaps adds the gaps that overlap the window to their sources. A gap is
+// stored at its end, so none that overlaps is older than the window.
+func (rd stewardLogReader) readGaps(completeness *stewardLogCompleteness) error {
+	sources := rd.params.logSources()
+	if len(sources) == 0 {
+		return nil
+	}
+	gaps, err := rd.store.Query(rd.ctx, timeseries.LogQuery{
+		StewardID: rd.stewardID,
+		TenantIDs: rd.access.tenants,
+		Sources:   sources,
+		Kinds:     []timeseries.LogKind{timeseries.LogKindGap},
+		Since:     completeness.WindowStart,
+		Limit:     stewardLogMaxGaps + 1,
+	})
+	if err != nil {
+		return err
+	}
+	if len(gaps) > stewardLogMaxGaps {
+		completeness.Truncated = true
+		gaps = gaps[:stewardLogMaxGaps]
+	}
+	for _, e := range gaps {
+		state := completeness.Sources[string(e.Source)]
+		if gap := parseStewardLogGap(e); state != nil && rd.params.overlapsWindow(gap, completeness.WindowStart) {
 			state.Gaps = append(state.Gaps, gap)
 		}
 	}
@@ -440,15 +500,23 @@ func (rd stewardLogReader) readGaps(completeness *stewardLogCompleteness) error 
 	return nil
 }
 
-// parseStewardLogGap reads a held gap frame. An unreadable count is shown as zero.
-func parseStewardLogGap(e loggingInterfaces.LogEntry) (stewardLogGap, bool) {
-	from, fromOK := stewardLogFieldTime(e, logging.StewardLogFieldGapFrom)
-	to, toOK := stewardLogFieldTime(e, logging.StewardLogFieldGapTo)
-	count, err := strconv.ParseInt(stewardLogField(e, logging.StewardLogFieldGapCount), 10, 64)
-	if err != nil || count < 0 {
-		count = 0
+// seesOutcomes reports whether the answer holds the outcome of each event it
+// shows, when there is one. A level, a component or an until may leave it out.
+func (p stewardLogParams) seesOutcomes() bool {
+	return len(p.levels) == 0 && p.module == "" && p.until.IsZero()
+}
+
+// parseStewardLogGap reads a held gap. The controller wrote its times; one that
+// is missing is the time of the gap itself.
+func parseStewardLogGap(e timeseries.LogEntry) stewardLogGap {
+	at := func(field string) time.Time {
+		if t, err := time.Parse(time.RFC3339, e.Fields[field]); err == nil {
+			return t
+		}
+		return e.Time
 	}
-	return stewardLogGap{From: from, To: to, Count: count}, fromOK && toOK
+	count, _ := strconv.ParseInt(e.Fields[logging.StewardLogFieldGapCount], 10, 64)
+	return stewardLogGap{From: at(logging.StewardLogFieldGapFrom), To: at(logging.StewardLogFieldGapTo), Count: count}
 }
 
 // overlapsWindow reports whether part of gap lies between start and until.
@@ -456,139 +524,20 @@ func (p stewardLogParams) overlapsWindow(gap stewardLogGap, start time.Time) boo
 	return !gap.To.Before(start) && (p.until.IsZero() || !gap.From.After(p.until))
 }
 
-// selections are the filters of the requested entries. Log entries and events
-// are read apart: watermark and gap frames match neither.
-func (p stewardLogParams) selections() []map[string]interface{} {
-	var selections []map[string]interface{}
-	if len(p.sources) > 0 {
-		selections = append(selections, map[string]interface{}{
-			logging.StewardLogFieldKind:   logging.StewardLogKindEntry,
-			logging.StewardLogFieldSource: slices.Clone(p.sources),
-		})
-	}
-	if p.events {
-		// A nil filter value selects entries without the field.
-		selections = append(selections, map[string]interface{}{logging.StewardLogFieldKind: nil})
-	}
-	for _, filters := range selections {
-		if len(p.levels) > 0 {
-			filters["level"] = p.levels
-		}
-		if p.module != "" {
-			filters["component"] = p.module
-		}
-	}
-	return selections
-}
-
-// readEntries returns the newest tail matches, oldest first, and whether older
-// matches were cut off.
-func (rd stewardLogReader) readEntries(start time.Time) ([]loggingInterfaces.LogEntry, bool, error) {
-	end := rd.params.until
-	if end.IsZero() {
-		end = stewardLogLatest
-	}
-
-	var matches []loggingInterfaces.LogEntry
-	for _, filters := range rd.params.selections() {
-		found, err := rd.newestMatches(filters, start, end)
-		if err != nil {
-			return nil, false, err
-		}
-		matches = append(matches, found...)
-	}
-
-	sortStewardLogs(matches)
-	truncated := len(matches) > rd.params.tail
-	if truncated {
-		matches = matches[len(matches)-rd.params.tail:]
-	}
-	return matches, truncated, nil
-}
-
-// newestMatches returns at least the newest tail distinct entries that match
-// filters, and one more when there is one. Frames sent twice make the provider
-// return fewer distinct entries than asked for, so the limit grows until enough
-// are found, including every entry that shares the oldest time of the tail.
-func (rd stewardLogReader) newestMatches(filters map[string]interface{}, start, end time.Time) ([]loggingInterfaces.LogEntry, error) {
-	tail := rd.params.tail
-	for limit := tail + 1; ; limit *= 2 {
-		entries, returned, err := rd.query(filters, start, end, limit)
-		if err != nil {
-			return nil, err
-		}
-		distinct := dedupeStewardLogs(entries)
-		if returned < limit || limit > math.MaxInt32 ||
-			(len(distinct) > tail && distinct[len(distinct)-1].Timestamp.Before(distinct[tail-1].Timestamp)) {
-			return distinct, nil
-		}
-	}
-}
-
-// dedupeStewardLogs keeps one of the log frames that share steward, source,
-// epoch and sequence. The caller has already scoped entries to one steward.
-// Events carry no such identity and are all kept.
-func dedupeStewardLogs(entries []loggingInterfaces.LogEntry) []loggingInterfaces.LogEntry {
-	type identity struct{ kind, source, epoch, seq string }
-	seen := make(map[identity]bool, len(entries))
-	distinct := make([]loggingInterfaces.LogEntry, 0, len(entries))
-	for _, e := range entries {
-		id := identity{
-			kind:   stewardLogField(e, logging.StewardLogFieldKind),
-			source: stewardLogField(e, logging.StewardLogFieldSource),
-			epoch:  stewardLogField(e, logging.StewardLogFieldEpoch),
-			seq:    stewardLogField(e, logging.StewardLogFieldSeq),
-		}
-		if id.kind != "" && id.epoch != "" && id.seq != "" {
-			if seen[id] {
-				continue
-			}
-			seen[id] = true
-		}
-		distinct = append(distinct, e)
-	}
-	return distinct
-}
-
-// sortStewardLogs orders entries by time, then sequence, oldest first.
-func sortStewardLogs(entries []loggingInterfaces.LogEntry) {
-	sequence := func(e loggingInterfaces.LogEntry) uint64 {
-		n, _ := strconv.ParseUint(stewardLogField(e, logging.StewardLogFieldSeq), 10, 64)
-		return n
-	}
-	sort.SliceStable(entries, func(i, j int) bool {
-		if !entries[i].Timestamp.Equal(entries[j].Timestamp) {
-			return entries[i].Timestamp.Before(entries[j].Timestamp)
-		}
-		return sequence(entries[i]) < sequence(entries[j])
-	})
-}
-
-func stewardLogField(e loggingInterfaces.LogEntry, key string) string {
-	value, _ := e.Fields[key].(string)
-	return value
-}
-
-func stewardLogFieldTime(e loggingInterfaces.LogEntry, key string) (time.Time, bool) {
-	t, err := time.Parse(time.RFC3339, stewardLogField(e, key))
-	return t, err == nil
-}
-
 // rollupStewardLogsByCorrelationID turns entries, ordered oldest first, into
 // records in the order of their detection. Log entries, and events without a
 // correlation_id, are records of their own. Correlated events are merged into
-// one record (detection = earlier timestamp, outcome = later). A detection with
-// no paired outcome is marked PendingOutcome=true.
-func rollupStewardLogsByCorrelationID(entries []loggingInterfaces.LogEntry) []stewardLogRecord {
+// one record (detection = earlier timestamp, outcome = later). A detection
+// without an outcome is marked PendingOutcome=true, unless seesOutcomes is false:
+// the outcome may then be held and not shown. An outcome whose detection was cut
+// off is a record of its own.
+func rollupStewardLogsByCorrelationID(entries []timeseries.LogEntry, seesOutcomes bool) []stewardLogRecord {
 	records := []stewardLogRecord{}
 	paired := make(map[string]int) // correlation_id -> index of its record
 
 	for _, e := range entries {
-		if e.CorrelationID == "" || stewardLogField(e, logging.StewardLogFieldKind) != "" {
-			records = append(records, stewardLogRecord{
-				CorrelationID: e.CorrelationID,
-				Detection:     logEntryToStewardEvent(e),
-			})
+		if e.CorrelationID == "" || e.Source != timeseries.LogSourceEvent {
+			records = append(records, stewardLogRecord{CorrelationID: e.CorrelationID, Detection: stewardEventOf(e)})
 			continue
 		}
 		i, seen := paired[e.CorrelationID]
@@ -596,13 +545,13 @@ func rollupStewardLogsByCorrelationID(entries []loggingInterfaces.LogEntry) []st
 			paired[e.CorrelationID] = len(records)
 			records = append(records, stewardLogRecord{
 				CorrelationID:  e.CorrelationID,
-				Detection:      logEntryToStewardEvent(e),
-				PendingOutcome: true,
+				Detection:      stewardEventOf(e),
+				PendingOutcome: seesOutcomes && e.Fields["event_kind"] != "outcome",
 			})
 			continue
 		}
 		if records[i].Outcome == nil {
-			records[i].Outcome = logEntryToStewardEvent(e)
+			records[i].Outcome = stewardEventOf(e)
 			records[i].PendingOutcome = false
 		}
 	}
@@ -610,18 +559,14 @@ func rollupStewardLogsByCorrelationID(entries []loggingInterfaces.LogEntry) []st
 	return records
 }
 
-// logEntryToStewardEvent converts a LogEntry to the API response event shape.
-func logEntryToStewardEvent(e loggingInterfaces.LogEntry) *stewardLogEvent {
-	source := stewardLogEventSource
-	if stewardLogField(e, logging.StewardLogFieldKind) != "" {
-		source = stewardLogField(e, logging.StewardLogFieldSource)
-	}
+// stewardEventOf converts a stored entry to its shape in the answer.
+func stewardEventOf(e timeseries.LogEntry) *stewardLogEvent {
 	return &stewardLogEvent{
-		Timestamp:     e.Timestamp,
+		Timestamp:     e.Time,
 		Level:         e.Level,
 		Message:       e.Message,
 		Component:     e.Component,
-		Source:        source,
+		Source:        string(e.Source),
 		CorrelationID: e.CorrelationID,
 		Fields:        e.Fields,
 	}

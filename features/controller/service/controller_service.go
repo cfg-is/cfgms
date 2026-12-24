@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -292,9 +293,12 @@ type StewardInfo struct {
 	// heartbeatRecorded is set by UseRecordedHeartbeat when LastHeartbeat was taken from
 	// the durable record. Never set on a registry entry.
 	heartbeatRecorded bool
-	Status            string
-	Metrics           map[string]string
-	Token             string
+	// Status is changed on a registry entry through setStatus only, which counts the
+	// writes in statusWrites: a write of the same value counts too (entryStatusMark).
+	Status       string
+	statusWrites uint64
+	Metrics      map[string]string
+	Token        string
 
 	// ClockOffset is the steward's clock minus the controller's clock at the
 	// last heartbeat (negative when the steward is behind). Only meaningful
@@ -885,7 +889,7 @@ func (s *ControllerService) ProcessHeartbeat(ctx context.Context, req *controlle
 	now := time.Now()
 	steward.LastHeartbeat = now
 	steward.LastContact = now
-	steward.Status = req.Status
+	steward.setStatus(req.Status)
 	steward.Metrics = req.Metrics
 
 	// Persist updated status to durable storage if DNA is known for this steward.
@@ -1216,23 +1220,107 @@ func (s *ControllerService) readStewardTenant(ctx context.Context, stewardID str
 	return r, true, nil
 }
 
-// durableStewardTenant applies stewardTenant to the steward's record and mapping.
+// StewardTenancy is the tenant a steward belongs to and its recorded moves, oldest
+// first.
+type StewardTenancy struct {
+	Current string
+	Moves   []business.StewardTenantMove
+}
+
+// unknownStewardTenant stands for the tenant that a steward left when its record named
+// none. It is no valid tenant ID, so no tenant's people read what is kept under it.
+const unknownStewardTenant = "?"
+
+// At returns the tenant the steward belonged to at time t.
+func (t StewardTenancy) At(at time.Time) string {
+	record := business.StewardRecord{TenantID: t.Current, TenantMoves: t.Moves}
+	return record.TenantAt(at)
+}
+
+// AtUnknownTime returns the tenant for an entry whose time is not known. After a move
+// that is the tenant before it: the entry may be older than the move.
+func (t StewardTenancy) AtUnknownTime() string {
+	if n := len(t.Moves); n > 0 {
+		return t.Moves[n-1].FromTenantID
+	}
+	return t.Current
+}
+
+// StewardTenure is a span of time in which a steward belonged to one tenant.
+type StewardTenure struct {
+	TenantID string
+	From, To time.Time
+}
+
+// Between returns the tenures from one time to another, oldest first. It is one tenure
+// when the steward did not move in between.
+func (t StewardTenancy) Between(from, to time.Time) []StewardTenure {
+	var tenures []StewardTenure
+	for _, move := range t.Moves {
+		if !from.Before(move.At) {
+			continue
+		}
+		if to.Before(move.At) {
+			break
+		}
+		tenures = append(tenures, StewardTenure{TenantID: move.FromTenantID, From: from, To: move.At})
+		from = move.At
+	}
+	return append(tenures, StewardTenure{TenantID: t.At(from), From: from, To: to})
+}
+
+// StewardTenancy reads the tenancy of a steward from its record, so a move made on
+// another node counts at once. Current is empty for a steward that is known nowhere.
+func (s *ControllerService) StewardTenancy(ctx context.Context, stewardID string) (StewardTenancy, error) {
+	s.mu.RLock()
+	entryTenant := ""
+	if info, ok := s.stewards[stewardID]; ok {
+		entryTenant = info.TenantID
+	}
+	s.mu.RUnlock()
+
+	ctx, cancel := context.WithTimeout(ctx, stewardTenantReadTimeout)
+	defer cancel()
+	return s.durableStewardTenancy(ctx, stewardID, entryTenant)
+}
+
+// durableStewardTenant is the current tenant of durableStewardTenancy.
 func (s *ControllerService) durableStewardTenant(ctx context.Context, stewardID, entryTenant string) (string, error) {
+	tenancy, err := s.durableStewardTenancy(ctx, stewardID, entryTenant)
+	return tenancy.Current, err
+}
+
+// durableStewardTenancy applies stewardTenant to the steward's record and mapping.
+func (s *ControllerService) durableStewardTenancy(ctx context.Context, stewardID, entryTenant string) (StewardTenancy, error) {
+	var tenancy StewardTenancy
 	var rec *business.StewardRecord
 	if s.stewardStore != nil {
 		var err error
 		rec, err = s.stewardStore.GetSteward(ctx, stewardID)
 		if err != nil && !errors.Is(err, business.ErrStewardNotFound) {
-			return "", fmt.Errorf("steward record: %w", err)
+			return StewardTenancy{}, fmt.Errorf("steward record: %w", err)
+		}
+		if rec != nil {
+			tenancy.Moves = slices.Clone(rec.TenantMoves)
+			for i := range tenancy.Moves {
+				if tenancy.Moves[i].FromTenantID == "" {
+					tenancy.Moves[i].FromTenantID = unknownStewardTenant
+				}
+			}
 		}
 	}
-	return stewardTenant(rec, func() (string, error) {
+	var err error
+	tenancy.Current, err = stewardTenant(rec, func() (string, error) {
 		if s.dnaStorage == nil {
 			return "", nil
 		}
 		mapped, _, err := s.dnaStorage.GetDeviceTenant(ctx, stewardID)
 		return mapped, err
 	}, entryTenant)
+	if err != nil {
+		return StewardTenancy{}, err
+	}
+	return tenancy, nil
 }
 
 // stewardTenant is the one precedence rule for the tenant of a steward: its record rec
@@ -1400,7 +1488,7 @@ func (s *ControllerService) refreshHeartbeatLocked(steward *StewardInfo, version
 		steward.Version = version
 	}
 	if activeOnContact(steward.Status) {
-		steward.Status = "active"
+		steward.setStatus("active")
 	}
 	return s.recordClockOffset(steward, offset, offsetKnown, receivedAt)
 }
@@ -1877,7 +1965,8 @@ func (s *ControllerService) noteHeartbeatWritten(stewardID, version string) {
 //     durable storage; the supplied tenantID is used only as a fallback and is
 //     never preferred over a storage-derived value. DNA is persisted (mirroring
 //     RegisterSteward) so the entry survives a later controller restart.
-//   - Present: refresh LastHeartbeat and promote registered or lost -> active.
+//   - Present: refresh LastHeartbeat and promote registered or lost -> active. A status
+//     that contact does not end is promoted too when the durable record no longer holds one.
 //   - Both: the connect is written to the durable record as a heartbeat (recordConnect).
 //
 // Idempotent: repeated calls do not duplicate the entry.
@@ -1906,12 +1995,14 @@ func (s *ControllerService) EnsureSteward(stewardID, tenantID, status string) {
 		durableDNA, dnaUnread = s.lookupDurableDNA(stewardID)
 	}
 
+	// The entry is marked before the record is read: see refreshEnsuredLocked.
+	seen := s.markEntryStatus(stewardID)
 	durable := s.durableStatus(stewardID)
 	status, tampered := connectStatus(status, durable, haveDurable)
 
 	s.mu.Lock()
 	if existing, ok := s.stewards[stewardID]; ok {
-		persist := refreshEnsuredLocked(existing, now, tampered, durable)
+		persist := refreshEnsuredLocked(existing, now, tampered, seen, durable)
 		s.mu.Unlock()
 
 		// Persist the status promotion and last-seen to the durable fleet store so
@@ -1982,8 +2073,8 @@ func connectStatus(asserted string, durable business.StewardStatus, haveDurable 
 
 // activeOnContact reports whether a registry entry in status becomes active when
 // its steward connects or heartbeats: a status not set yet, registered, or lost
-// (an entry loaded at startup carries the durable lost). Every other status was
-// set by an operator or a tamper alarm and stays.
+// (an entry loaded at startup carries the durable lost). Every other status but active
+// was set by an operator or a tamper alarm and stays (heldOnContact).
 func activeOnContact(status string) bool {
 	switch business.StewardStatus(status) {
 	case "", business.StewardStatusRegistered, business.StewardStatusLost:
@@ -1993,21 +2084,66 @@ func activeOnContact(status string) bool {
 	}
 }
 
+// heldOnContact reports whether a steward in status keeps it when it connects or
+// heartbeats: every status but active and those activeOnContact names. The node that sets
+// or ends such a status writes the durable record first and then its own entry, so the
+// entry of another node can still hold it after the record does not. Only a registration
+// held as quarantined has no record: it gets one when it is claimed.
+func heldOnContact(status string) bool {
+	return status != string(business.StewardStatusActive) && !activeOnContact(status)
+}
+
+// setStatus sets the status of a registry entry and counts the write. The caller holds
+// the registry's lock.
+func (i *StewardInfo) setStatus(status string) {
+	i.Status = status
+	i.statusWrites++
+}
+
+// entryStatusMark identifies the last write of a registry entry's status. Two marks of a
+// steward are equal only when its entry was neither replaced nor given a status between
+// them, the same value included.
+type entryStatusMark struct {
+	entry  *StewardInfo
+	writes uint64
+}
+
+// statusMark returns the entry's present mark. The caller holds the registry's lock.
+func (i *StewardInfo) statusMark() entryStatusMark {
+	return entryStatusMark{entry: i, writes: i.statusWrites}
+}
+
+// markEntryStatus returns the mark of the steward's entry on this node, the zero mark
+// when there is no entry.
+func (s *ControllerService) markEntryStatus(stewardID string) entryStatusMark {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if info, ok := s.stewards[stewardID]; ok {
+		return info.statusMark()
+	}
+	return entryStatusMark{}
+}
+
 // refreshEnsuredLocked applies an authenticated connect to the steward's
 // existing registry entry: last heartbeat and contact, the tampered status when the durable
-// record is tampered, and registered or lost -> active promotion. It reports
+// record is tampered, and registered or lost -> active promotion. An entry that holds a
+// status contact does not end is promoted too when the record (status durable) holds none:
+// another node ended it. That needs seen, the entry's mark from before the record was
+// read, to be its mark still: a status set since is newer than durable. It reports
 // whether the durable record must become active too: the entry was promoted, or the
-// record (status durable) is lost, which a steward that went silent while this node
-// ran is in its record only. The caller holds s.mu.
-func refreshEnsuredLocked(existing *StewardInfo, now time.Time, tampered bool, durable business.StewardStatus) (persist bool) {
+// record is lost, which a steward that went silent while this node ran is in its record
+// only. The caller holds s.mu.
+func refreshEnsuredLocked(existing *StewardInfo, now time.Time, tampered bool, seen entryStatusMark, durable business.StewardStatus) (persist bool) {
 	existing.LastHeartbeat = now
 	existing.LastContact = now
+	unchanged := existing.statusMark() == seen
 	if tampered {
-		existing.Status = string(business.StewardStatusTampered)
+		existing.setStatus(string(business.StewardStatusTampered))
 	}
 	persist = durable == business.StewardStatusLost
-	if activeOnContact(existing.Status) {
-		existing.Status = "active"
+	endedElsewhere := durable != "" && !heldOnContact(string(durable)) && unchanged
+	if activeOnContact(existing.Status) || (endedElsewhere && heldOnContact(existing.Status)) {
+		existing.setStatus("active")
 		persist = true
 	}
 	return persist
@@ -2260,7 +2396,7 @@ func (s *ControllerService) UpdateStewardStatus(stewardID, status string) error 
 	if !exists {
 		return fmt.Errorf("steward %s not found", stewardID)
 	}
-	steward.Status = status
+	steward.setStatus(status)
 	return nil
 }
 
@@ -2279,7 +2415,7 @@ func (s *ControllerService) UpdateStewardStatusDurable(stewardID, tenantID, stat
 	steward, exists := s.stewards[stewardID]
 	var dna *common.DNA
 	if exists {
-		steward.Status = status
+		steward.setStatus(status)
 		dna = cloneDNA(steward.DNA)
 	}
 	s.mu.Unlock()
@@ -2888,7 +3024,9 @@ func fleetTenantFallback(tenantID, dnaRecordTenant string, mappingReadable bool)
 // (StewardInfo.LastContact), and the durable record rec (nil when there is none). The
 // record may have been written after this node's entry was last refreshed, so it decides
 // when it holds a status that contact does not end (tampered, or one an operator set),
-// when the entry is lost, which a connect to a peer node ends in the record only, and
+// when the entry holds one that the record does not, because another node ended it (a
+// re-admission, a tamper restore, the claim of an approved registration), when the entry
+// is lost, which a connect to a peer node ends in the record only, and
 // when the entry is registered or active but the steward went silent, which is written
 // to the record only, by the node that served it or by heartbeat.LostSweep
 // (recordedLostSince). It also decides when the entry is registered and the record is
@@ -2897,10 +3035,7 @@ func FleetStatus(local string, lastContact time.Time, rec *business.StewardRecor
 	if rec == nil || rec.Status == "" {
 		return local
 	}
-	if local == string(business.StewardStatusLost) {
-		return string(rec.Status)
-	}
-	if rec.Status != business.StewardStatusActive && !activeOnContact(string(rec.Status)) {
+	if local == string(business.StewardStatusLost) || heldOnContact(local) || heldOnContact(string(rec.Status)) {
 		return string(rec.Status)
 	}
 	switch business.StewardStatus(local) {

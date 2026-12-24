@@ -73,13 +73,15 @@ type lockedCtlTransport struct {
 }
 
 func (s *lockedCtlTransport) LogStream(stream grpc.ClientStreamingServer[transportpb.LogEntry, transportpb.LogStreamResponse]) error {
+	var received int64
 	for {
 		if _, err := stream.Recv(); err != nil {
 			if err == io.EOF {
-				return stream.SendAndClose(&transportpb.LogStreamResponse{})
+				return stream.SendAndClose(&transportpb.LogStreamResponse{EntriesReceived: received, Acknowledged: true})
 			}
 			return err
 		}
+		received++
 	}
 }
 

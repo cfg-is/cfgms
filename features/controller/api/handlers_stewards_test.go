@@ -32,10 +32,9 @@ import (
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	sdna "github.com/cfgis/cfgms/pkg/dna"
 	"github.com/cfgis/cfgms/pkg/logging"
-	loggingInterfaces "github.com/cfgis/cfgms/pkg/logging/interfaces"
-	_ "github.com/cfgis/cfgms/pkg/logging/providers/file"
 	"github.com/cfgis/cfgms/pkg/session"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
+	"github.com/cfgis/cfgms/pkg/storage/interfaces/timeseries"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 	"github.com/cfgis/cfgms/pkg/transport/registry"
 )
@@ -1906,9 +1905,10 @@ func TestHandleGetStewardModules_RejectsCrossTenant(t *testing.T) {
 // ---- handleGetStewardLogs tests (from develop) ----
 
 // TestHandleGetStewardLogs_ReturnsEmpty verifies that GET /api/v1/stewards/{id}/logs
-// returns 200 with an empty event list when no steward event logging manager is wired.
+// returns 200 with an empty event list for a steward that has sent nothing.
 func TestHandleGetStewardLogs_ReturnsEmpty(t *testing.T) {
 	server := setupTestServer(t)
+	setTestLogStore(t, server)
 	apiKey := NewTestKey(t, server, []string{"steward:read-logs"})
 
 	stewardID := registerTestSteward(t, server.controllerService, map[string]string{
@@ -1929,7 +1929,7 @@ func TestHandleGetStewardLogs_ReturnsEmpty(t *testing.T) {
 	require.True(t, ok, "data should have events key")
 	eventsSlice, ok := events.([]interface{})
 	require.True(t, ok, "events should be a slice")
-	assert.Empty(t, eventsSlice, "events should be empty when no manager is wired")
+	assert.Empty(t, eventsSlice, "events should be empty")
 }
 
 // TestHandleGetStewardLogs_StewardNotFound verifies that GET /api/v1/stewards/{id}/logs
@@ -2446,52 +2446,29 @@ func TestHandleCreateAPIKey_AcceptsStewardReadLogs(t *testing.T) {
 	assert.Equal(t, http.StatusCreated, rec.Code, "steward:read-logs must be a known permission")
 }
 
-// newTestStewardEventManager creates a synchronous file-backed LoggingManager
-// suitable for test use. Entries are immediately queryable after WriteEntry + Flush.
-func newTestStewardEventManager(t *testing.T) *logging.LoggingManager {
+// writeTestStewardEventAt stores an event of a steward with an explicit time, so
+// that a correlated pair has a certain order.
+func writeTestStewardEventAt(t *testing.T, store timeseries.LogStore, stewardID, level, message, correlationID string, ts time.Time) {
 	t.Helper()
-	mgr, err := logging.NewLoggingManager(&logging.LoggingConfig{
-		Provider: "file",
-		Config: map[string]interface{}{
-			"directory":        t.TempDir(),
-			"file_prefix":      "steward-events",
-			"max_file_size":    10 * 1024 * 1024,
-			"retention_days":   1,
-			"compress_rotated": false,
-		},
-		Level:       "DEBUG",
-		ServiceName: "test-controller",
-		Component:   "test",
-		AsyncWrites: false, // synchronous so entries are visible immediately
-		BatchSize:   1,
-	})
-	require.NoError(t, err)
-	t.Cleanup(func() { assert.NoError(t, mgr.Close()) })
-	return mgr
+	require.NoError(t, store.Append(context.Background(), timeseries.LogBatch{
+		StewardID: stewardID,
+		Entries: []timeseries.LogEntry{{
+			TenantID:      "test-tenant",
+			Source:        timeseries.LogSourceEvent,
+			Kind:          timeseries.LogKindEntry,
+			Time:          ts,
+			Received:      time.Now(),
+			Level:         level,
+			Message:       message,
+			CorrelationID: correlationID,
+		}},
+	}))
 }
 
-// writeTestStewardEventAt writes a log entry with the given steward_id and explicit
-// timestamp into the manager. Use explicit timestamps in correlated-pair tests to
-// ensure deterministic detection-before-outcome ordering without relying on wall-clock races.
-func writeTestStewardEventAt(t *testing.T, mgr *logging.LoggingManager, stewardID, level, message, correlationID string, ts time.Time) {
+// writeTestStewardEvent stores an event with the current time.
+func writeTestStewardEvent(t *testing.T, store timeseries.LogStore, stewardID, level, message, correlationID string) {
 	t.Helper()
-	entry := loggingInterfaces.LogEntry{
-		Timestamp:     ts,
-		Level:         level,
-		Message:       message,
-		CorrelationID: correlationID,
-		Fields: map[string]interface{}{
-			"steward_id": stewardID,
-		},
-	}
-	require.NoError(t, mgr.WriteEntry(context.Background(), entry))
-	require.NoError(t, mgr.Flush(context.Background()))
-}
-
-// writeTestStewardEvent writes a log entry with the current wall-clock timestamp.
-func writeTestStewardEvent(t *testing.T, mgr *logging.LoggingManager, stewardID, level, message, correlationID string) {
-	t.Helper()
-	writeTestStewardEventAt(t, mgr, stewardID, level, message, correlationID, time.Now())
+	writeTestStewardEventAt(t, store, stewardID, level, message, correlationID, time.Now())
 }
 
 // TestGetStewardLogs_CrossTenantBlocked verifies that a caller scoped to tenant A
@@ -2508,8 +2485,7 @@ func TestGetStewardLogs_CrossTenantBlocked(t *testing.T) {
 	require.NoError(t, err)
 	stewardID := resp.StewardId
 
-	mgr := newTestStewardEventManager(t)
-	server.SetStewardEventLoggingManager(mgr)
+	setTestLogStore(t, server)
 
 	// Caller is scoped to "tenant-a" — different from the steward's "tenant-b".
 	apiKey := NewEphemeralTestKey(t, server, []string{"steward:read-logs"}, "tenant-a", 5*time.Minute)
@@ -2523,7 +2499,7 @@ func TestGetStewardLogs_CrossTenantBlocked(t *testing.T) {
 }
 
 // TestGetStewardLogs_ScopedToPathSteward verifies that when two stewards' events share
-// the same steward-event LoggingManager, GET /stewards/{A}/logs returns only steward A's
+// the same log store, GET /stewards/{A}/logs returns only steward A's
 // entries and never steward B's (result-set scoping by steward_id, not just ACL).
 func TestGetStewardLogs_ScopedToPathSteward(t *testing.T) {
 	server := setupTestServer(t)
@@ -2536,12 +2512,11 @@ func TestGetStewardLogs_ScopedToPathSteward(t *testing.T) {
 		"hostname": "scope-host-b", "os": "linux",
 	})
 
-	mgr := newTestStewardEventManager(t)
-	server.SetStewardEventLoggingManager(mgr)
+	store := setTestLogStore(t, server)
 
 	// Write one event for steward A and one for steward B.
-	writeTestStewardEvent(t, mgr, stewardA, "INFO", "event from A", "")
-	writeTestStewardEvent(t, mgr, stewardB, "INFO", "event from B", "")
+	writeTestStewardEvent(t, store, stewardA, "INFO", "event from A", "")
+	writeTestStewardEvent(t, store, stewardB, "INFO", "event from B", "")
 
 	req := httptest.NewRequest("GET", "/api/v1/stewards/"+stewardA+"/logs?since=1h", nil)
 	req.Header.Set("X-API-Key", apiKey)
@@ -2571,14 +2546,13 @@ func TestGetStewardLogs_RollupByCorrelationID(t *testing.T) {
 		"hostname": "rollup-host", "os": "linux",
 	})
 
-	mgr := newTestStewardEventManager(t)
-	server.SetStewardEventLoggingManager(mgr)
+	store := setTestLogStore(t, server)
 
 	corrID := "corr-abc-123"
 	t0 := time.Now()
 	t1 := t0.Add(time.Millisecond)
-	writeTestStewardEventAt(t, mgr, stewardID, "INFO", "monitor fired", corrID, t0)
-	writeTestStewardEventAt(t, mgr, stewardID, "INFO", "convergence complete", corrID, t1)
+	writeTestStewardEventAt(t, store, stewardID, "INFO", "monitor fired", corrID, t0)
+	writeTestStewardEventAt(t, store, stewardID, "INFO", "convergence complete", corrID, t1)
 
 	req := httptest.NewRequest("GET", "/api/v1/stewards/"+stewardID+"/logs?since=1h", nil)
 	req.Header.Set("X-API-Key", apiKey)
@@ -2611,12 +2585,11 @@ func TestGetStewardLogs_PendingOutcome(t *testing.T) {
 		"hostname": "pending-outcome-host", "os": "linux",
 	})
 
-	mgr := newTestStewardEventManager(t)
-	server.SetStewardEventLoggingManager(mgr)
+	store := setTestLogStore(t, server)
 
 	// Write only the detection event — no paired outcome.
 	corrID := "corr-pending-xyz"
-	writeTestStewardEvent(t, mgr, stewardID, "WARN", "monitor fired, no response yet", corrID)
+	writeTestStewardEvent(t, store, stewardID, "WARN", "monitor fired, no response yet", corrID)
 
 	req := httptest.NewRequest("GET", "/api/v1/stewards/"+stewardID+"/logs?since=1h", nil)
 	req.Header.Set("X-API-Key", apiKey)
@@ -6086,4 +6059,34 @@ func TestStewards_HostileLauncherFragmentCannotOverrideValidatedValues(t *testin
 			assert.False(t, strings.HasPrefix(k, service.FleetLauncherAttrPrefix), "fragment key %q survived", k)
 		}
 	}
+}
+
+// failingTombstoneStore is a real steward store on which DeregisterSteward fails.
+type failingTombstoneStore struct{ business.StewardStore }
+
+func (failingTombstoneStore) DeregisterSteward(context.Context, string) error {
+	return errors.New("store unavailable")
+}
+
+// TestHandleDecommissionSteward_FailedTombstoneDoesNotAdmitQuarantined: a quarantined
+// steward has no record, so its decommission writes one before the tombstone. When the
+// tombstone write then fails, that record must not make the steward a registered one.
+func TestHandleDecommissionSteward_FailedTombstoneDoesNotAdmitQuarantined(t *testing.T) {
+	server := setupTestServer(t)
+	st, _ := newTestStewardDurableStore(t)
+	server.SetStewardStore(failingTombstoneStore{st})
+	server.controllerService.SetStewardStore(st)
+	const id = "s-quarantined"
+	require.NoError(t, server.controllerService.RegisterSteward(id, "test-tenant", "addr", "quarantined"))
+
+	rec := deleteDecommissionSteward(server, id)
+	require.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
+
+	info, ok := server.fleetStewardInfo(context.Background(), id)
+	require.True(t, ok)
+	assert.Equal(t, "deregistered", info.Status)
+
+	server.SetStewardStore(st)
+	rec = deleteDecommissionSteward(server, id)
+	assert.Equal(t, http.StatusOK, rec.Code, "a retry completes the decommission: %s", rec.Body.String())
 }

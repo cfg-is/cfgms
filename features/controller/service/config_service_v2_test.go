@@ -20,6 +20,7 @@ import (
 	controllerpb "github.com/cfgis/cfgms/api/proto/controller"
 	stewardtypes "github.com/cfgis/cfgms/features/config/stewardtypes"
 	"github.com/cfgis/cfgms/features/controller/tagstore"
+	"github.com/cfgis/cfgms/pkg/config"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	sdna "github.com/cfgis/cfgms/pkg/dna"
 	"github.com/cfgis/cfgms/pkg/logging"
@@ -582,6 +583,154 @@ func TestGetEffectiveConfiguration_ResolvesOwningTenantNotCallerSupplied(t *test
 	}
 	assert.True(t, names["device-resource"],
 		"the steward's real tenant (not the wrong tenantID argument) must be used for the cascade lookup")
+}
+
+// tenantScopeCtx is the context the REST authentication builds for a caller confined to
+// tenantID.
+func tenantScopeCtx(tenantID string) context.Context {
+	ctx := context.WithValue(context.Background(), ctxkeys.TenantID, tenantID)
+	return context.WithValue(ctx, ctxkeys.TenantScopeKey, ctxkeys.NewTenantScope(tenantID))
+}
+
+// newAncestorReadService builds a service over the tenants top > parent > child and
+// parent > sibling, where child has the steward "dev-child" and parent has "dev-parent". The
+// child's steward gets a resource from each of: its own document, a role of its tenant and
+// the policy document of the parent.
+func newAncestorReadService(t *testing.T) (*ConfigurationServiceV2, *interfaces.StorageManager) {
+	t.Helper()
+	ctx := ctxkeys.WithSystem(context.Background())
+	sm := pkgtesting.SetupTestStorage(t)
+	for _, td := range []*business.TenantData{
+		{ID: "top"},
+		{ID: "parent", ParentID: "top"},
+		{ID: "child", ParentID: "parent"},
+		{ID: "sibling", ParentID: "parent"},
+	} {
+		td.Name, td.Status = td.ID, business.TenantStatusActive
+		require.NoError(t, sm.GetTenantStore().CreateTenant(ctx, td))
+	}
+
+	controllerSvc := NewControllerService(logging.NewNoopLogger())
+	svc := NewConfigurationServiceV2(logging.NewNoopLogger(), sm, controllerSvc)
+	t.Cleanup(svc.Close)
+	fileConfig := func(name string) stewardtypes.StewardConfig {
+		return stewardtypes.StewardConfig{
+			Modules: map[string]string{"file": "file"},
+			Resources: []stewardtypes.ResourceConfig{
+				{Name: name, Module: "file", Config: map[string]interface{}{"path": "/tmp/" + name}},
+			},
+		}
+	}
+	for stewardID, tenantID := range map[string]string{"dev-child": "child", "dev-parent": "parent"} {
+		require.NoError(t, controllerSvc.RegisterStewardWithAttributes(stewardID, tenantID, "", "active", map[string]string{"os": "linux"}))
+		device := fileConfig(stewardID + "-device")
+		device.Steward.ID = stewardID
+		require.NoError(t, svc.SetConfiguration(ctx, tenantID, stewardID, &device))
+	}
+	storeRoleConfig(t, sm.GetConfigStore(), "child", "linux-role", "os:linux", fileConfig("child-role"))
+	policyKey, ok := config.TenantLevelConfigKey(config.LevelClient, "parent")
+	require.True(t, ok)
+	require.NoError(t, sm.GetConfigStore().StoreConfig(ctx, &cfgconfig.ConfigEntry{
+		Key: policyKey, Data: marshalStewardConfigYAML(t, fileConfig("parent-policy")), Format: cfgconfig.ConfigFormatYAML,
+	}))
+	return svc, sm
+}
+
+// assertConfigReadRefused asserts that both reads refuse the caller in ctx and return no
+// configuration.
+func assertConfigReadRefused(t *testing.T, svc *ConfigurationServiceV2, ctx context.Context, stewardID string) {
+	t.Helper()
+	resp, err := svc.GetConfiguration(ctx, &controllerpb.ConfigRequest{StewardId: stewardID})
+	require.NoError(t, err)
+	assert.Equal(t, commonpb.Status_UNAUTHORIZED, resp.Status.Code)
+	assert.Nil(t, resp.Config)
+
+	eff, err := svc.GetEffectiveConfiguration(ctx, "child", stewardID)
+	require.ErrorContains(t, err, "cross-tenant access denied for steward")
+	assert.Nil(t, eff)
+}
+
+// TestConfigurationReads_AncestorTenantScope: a caller whose tenant scope is an ancestor of
+// the steward's tenant is served the same configuration as a caller of that tenant, and
+// nothing else widens the equality rule.
+func TestConfigurationReads_AncestorTenantScope(t *testing.T) {
+	svc, sm := newAncestorReadService(t)
+	want := []string{"parent-policy", "child-role", "dev-child-device"}
+
+	for _, tenantID := range []string{"child", "parent"} {
+		t.Run("served to "+tenantID, func(t *testing.T) {
+			resp, err := svc.GetConfiguration(tenantScopeCtx(tenantID), &controllerpb.ConfigRequest{StewardId: "dev-child"})
+			require.NoError(t, err)
+			require.Equal(t, commonpb.Status_OK, resp.Status.Code, resp.Status.Message)
+			assert.Equal(t, "v1", resp.Version)
+			served, err := stewardtypes.FromProto(resp.Config.Config)
+			require.NoError(t, err)
+			assert.ElementsMatch(t, want, resourceNames(served.Resources))
+
+			eff, err := svc.GetEffectiveConfiguration(tenantScopeCtx(tenantID), tenantID, "dev-child")
+			require.NoError(t, err)
+			assert.Equal(t, "child", eff.TenantID)
+			assert.ElementsMatch(t, want, resourceNames(eff.Config.Resources))
+		})
+	}
+
+	for name, tc := range map[string]struct {
+		ctx       context.Context
+		stewardID string
+	}{
+		"bare tenant ID of the parent":                {context.WithValue(context.Background(), ctxkeys.TenantID, "parent"), "dev-child"},
+		"bare tenant ID of the parent, marked system": {context.WithValue(ctxkeys.WithSystem(context.Background()), ctxkeys.TenantID, "parent"), "dev-child"},
+		"parent scope locked to the parent":           {ctxkeys.WithExactTenantLock(tenantScopeCtx("parent"), "parent"), "dev-child"},
+		"scope of the root tenant":                    {tenantScopeCtx("top"), "dev-child"},
+		"scope of a sibling":                          {tenantScopeCtx("sibling"), "dev-child"},
+		"scope of the child on the parent's steward":  {tenantScopeCtx("child"), "dev-parent"},
+		"scope of a tenant with no record":            {tenantScopeCtx("ghost"), "dev-child"},
+		"scope with an empty path":                    {tenantScopeCtx(""), "dev-child"},
+	} {
+		t.Run("refused: "+name, func(t *testing.T) {
+			assertConfigReadRefused(t, svc, tc.ctx, tc.stewardID)
+		})
+	}
+
+	t.Run("refused: the caller's tenant record cannot be read", func(t *testing.T) {
+		faulty := newFaultInjectedService(t, sm, &faultTenantStore{TenantStore: sm.GetTenantStore(), err: fmt.Errorf("storage backend unavailable")}, nil)
+		faulty.controllerSvc = svc.controllerSvc
+		assertConfigReadRefused(t, faulty, tenantScopeCtx("parent"), "dev-child")
+	})
+}
+
+// TestGetEffectiveConfiguration_UnregisteredStewardJudgesTheGivenTenant: for a steward the
+// live registry does not know, the caller must be allowed to read the tenant it names.
+func TestGetEffectiveConfiguration_UnregisteredStewardJudgesTheGivenTenant(t *testing.T) {
+	svc, _ := newAncestorReadService(t)
+
+	eff, err := svc.GetEffectiveConfiguration(tenantScopeCtx("parent"), "child", "dev-elsewhere")
+	require.NoError(t, err)
+	assert.Equal(t, "child", eff.TenantID)
+	assert.Equal(t, []string{"parent-policy"}, resourceNames(eff.Config.Resources))
+
+	for name, ctx := range map[string]context.Context{
+		"scope of a sibling":           tenantScopeCtx("sibling"),
+		"scope of the root tenant":     tenantScopeCtx("top"),
+		"bare tenant ID of the parent": context.WithValue(context.Background(), ctxkeys.TenantID, "parent"),
+	} {
+		_, err := svc.GetEffectiveConfiguration(ctx, "child", "dev-elsewhere")
+		assert.ErrorContains(t, err, "cross-tenant access denied for steward", name)
+	}
+}
+
+// TestConfigurationReadContext_ResolvesUnderTheStewardsTenant: an ancestor's read resolves
+// confined to the steward's tenant, not under an unrestricted context.
+func TestConfigurationReadContext_ResolvesUnderTheStewardsTenant(t *testing.T) {
+	svc, _ := newAncestorReadService(t)
+
+	readCtx, reqTenant, denied := svc.configurationReadContext(tenantScopeCtx("parent"), "child")
+	require.False(t, denied)
+	assert.Equal(t, "parent", reqTenant)
+	tenant, unrestricted, ok := ctxkeys.TenantRestriction(readCtx)
+	assert.True(t, ok)
+	assert.False(t, unrestricted)
+	assert.Equal(t, "child", tenant)
 }
 
 // TestFlattenDNAFragments_SelectorRelevantKeys verifies that the selector-relevant

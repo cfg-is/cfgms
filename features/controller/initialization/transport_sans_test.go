@@ -160,3 +160,19 @@ func TestTransportCertSANs_DedupesAndPreservesOrder(t *testing.T) {
 	assert.Equal(t, 1, count, "localhost must appear once even when present in defaults, config, and env")
 	assert.Equal(t, "localhost", dnsNames[0], "first-seen order is preserved across merge")
 }
+
+// A null certificate.server section gives the transport certificate the same names as a
+// missing one does.
+func TestTransportCertSANs_NullServerSectionUsesDefaultNames(t *testing.T) {
+	t.Setenv("CFGMS_EXTERNAL_HOSTNAME", "")
+	missing := config.DefaultConfig()
+	null := config.DefaultConfig()
+	null.Certificate.Server = nil
+
+	wantDNS, wantIPs := TransportCertSANs(missing)
+	dnsNames, ipAddresses := TransportCertSANs(null)
+
+	assert.Contains(t, dnsNames, "cfgms-controller")
+	assert.Equal(t, wantDNS, dnsNames)
+	assert.Equal(t, wantIPs, ipAddresses)
+}

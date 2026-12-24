@@ -245,6 +245,9 @@ func (s *pairSession) SendConfig(context.Context, *dptypes.ConfigTransfer) error
 func (s *pairSession) ReceiveConfig(context.Context) (*dptypes.ConfigTransfer, error) {
 	return nil, nil
 }
+func (s *pairSession) ReceiveConfigIfChanged(context.Context, string) (*dptypes.ConfigTransfer, error) {
+	return nil, dpinterfaces.ErrConfigUnchanged
+}
 func (s *pairSession) ReceiveDNA(context.Context) (*dptypes.DNATransfer, error)   { return nil, nil }
 func (s *pairSession) SendBulk(context.Context, *dptypes.BulkTransfer) error      { return nil }
 func (s *pairSession) ReceiveBulk(context.Context) (*dptypes.BulkTransfer, error) { return nil, nil }

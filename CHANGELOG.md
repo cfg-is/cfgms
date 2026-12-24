@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `cfg steward logs` and the Logs tab of the web console filter by source, level, component and
+  time, and say how complete the answer is: up to when the controller has each log, the gaps in
+  it, when the steward was last seen, up to when the controller removed entries and whether older
+  entries were left out (Epic #7443). `GET /api/v1/stewards/{id}/logs` takes `source`, `level`,
+  `since`, `until` and `module` and answers with `completeness`. The controller can now take the
+  log text of a steward and its launcher next to its events. It stores both through the log store
+  of the configured storage provider, so every node of a cluster answers for every steward, and
+  confirms only what is stored. Events that a controller wrote to its log files before this
+  release are not shown any more; the files stay where they are.
+- A steward's log stays with the tenant the steward belonged to when each entry was written, also
+  after the steward is moved to another tenant and also for an entry that arrives after the move
+  (Epic #7443). Who may read only the new tenant gets the entries from after the move;
+  `withheld_before` in the answer, a line in `cfg steward logs` and one in the web console say so.
+  For this the steward record keeps when the steward was moved and from which tenant. Moves from
+  before this release are not known.
 - A schedule does not fire again when another controller node takes over the scheduler, for
   example when the leading node restarts (Epic #6490). The node that fires claims the due time
   in the trigger store first (new table `cfgms_trigger_schedule_claims`, migration 022). The
@@ -444,6 +459,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `cfg steward logs` shows the newest entries (Epic #7443). With more entries than asked for,
+  the controller could return older ones, and `cfg` could not read the controller's answer.
+
+- Cancelling a run frees the device for its next command (Issue #7439). The device's next queued
+  command is now sent within one dispatcher poll interval (30 seconds by default) after the cancel, on
+  a single controller and on a cluster, whichever node served the cancel. The same holds after the
+  controller closes an expired job. Before, the next command waited until the lock of the cancelled
+  execution ended: two times the execution timeout for a script.
+
 - A steward's configuration fetch that gets no answer no longer waits without end (Issue #7384). It
   fails when its stream does not open within 10 seconds or an open stream delivers nothing for 15
   seconds. A fetch at connect, after a re-admission or after a change of the trusted signing
@@ -504,6 +528,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tenant-scoped caller gets one `403` for a path outside its subtree and for one that does not
   resolve. `docs/administration/cli-selectors.md` has the path forms and the answers a root
   caller gets.
+
+- A configuration change reaches its steward also when the steward's connection had gone silent
+  before the controller noticed (Epic #6896). Before, a config sync sent into such a connection
+  was recorded `delivered` and never sent again, so a config upload, a config push, a tag or role
+  change or a launcher rollout, halt or rollback was lost until the next change or a steward
+  restart. A `sync_config` delivery now stays `pending` until the steward reports that it fetched
+  and ran its configuration, is then `acknowledged`, and is sent again when the steward
+  reconnects without having reported it. **API change:** `PUT /api/v1/stewards/{id}/config` and
+  `POST /api/v1/config/push` normally answer `pending` where they answered `delivered`, with the
+  reason in `delivery_detail` (`detail` for a push); read `GET /api/v1/commands/{id}` for the
+  outcome. For these deliveries `delivery_detail` holds a fixed code instead of the raw send error.
+  It works with stewards already installed, and in a cluster once every node is upgraded. The
+  workflow steps `set_ha_role` and `move_resource_to_cluster` now record a delivery too.
 
 - A tenant-level launcher rollout, halt or rollback reaches a steward that was `lost` when it was
   written (Epic #6896). Before, the write left such a steward out and it heard nothing when it

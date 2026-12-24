@@ -8,8 +8,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -21,16 +19,18 @@ import (
 	transportpb "github.com/cfgis/cfgms/api/proto/transport"
 	controllerTransport "github.com/cfgis/cfgms/features/controller/transport"
 	"github.com/cfgis/cfgms/pkg/logging"
+	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
+	"github.com/cfgis/cfgms/pkg/storage/interfaces/timeseries"
+	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
-// stewardLogsFixture is a server whose steward log is filled through the real
+// stewardLogsFixture is a server whose log store is filled through the real
 // LogStream handler and read through the router.
 type stewardLogsFixture struct {
 	server    *Server
+	store     timeseries.LogStore
 	apiKey    string
 	stewardID string
-	dir       string
-	files     int
 }
 
 func newStewardLogsFixture(t *testing.T) *stewardLogsFixture {
@@ -38,33 +38,27 @@ func newStewardLogsFixture(t *testing.T) *stewardLogsFixture {
 	server := setupTestServer(t)
 	return &stewardLogsFixture{
 		server: server,
+		store:  setTestLogStore(t, server),
 		apiKey: NewTestKey(t, server, []string{"steward:read-logs"}),
 		stewardID: registerTestSteward(t, server.controllerService, map[string]string{
 			"hostname": "log-host", "os": "linux",
 		}),
-		dir: t.TempDir(),
 	}
 }
 
-func openStewardLogManager(t *testing.T, dir string) *logging.LoggingManager {
+// setTestLogStore gives server the log store of a single-node controller.
+func setTestLogStore(t *testing.T, server *Server) timeseries.LogStore {
 	t.Helper()
-	mgr, err := logging.NewLoggingManager(&logging.LoggingConfig{
-		Provider: "file",
-		Config: map[string]interface{}{
-			"directory": dir, "file_prefix": "steward-events", "compress_rotated": false,
-		},
-		Level: "DEBUG", ServiceName: "controller", Component: "steward-events",
-		AsyncWrites: true, BatchSize: 1000, FlushInterval: time.Hour,
-	})
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = mgr.Close() })
-	return mgr
+	store := pkgtesting.SetupTestStorage(t).GetLogStore()
+	require.NotNil(t, store)
+	server.SetStewardLogStore(store)
+	return store
 }
 
-// ingest streams frames as stewardID. Each call writes a log file of its own.
-func ingestStewardFrames(t *testing.T, server *Server, mgr *logging.LoggingManager, stewardID string, frames ...*transportpb.LogEntry) {
+// ingestStewardFrames streams frames as stewardID.
+func ingestStewardFrames(t *testing.T, server *Server, stewardID string, frames ...*transportpb.LogEntry) {
 	t.Helper()
-	h := controllerTransport.NewLogStreamHandler(mgr, server.controllerService, logging.NewNoopLogger(),
+	h := controllerTransport.NewLogStreamHandler(server.GetStewardLogStore(), server.controllerService, logging.NewNoopLogger(),
 		controllerTransport.LogStreamConfig{RateLimitPerSteward: 10000})
 	for _, f := range frames {
 		f.StewardId = stewardID
@@ -74,15 +68,7 @@ func ingestStewardFrames(t *testing.T, server *Server, mgr *logging.LoggingManag
 
 func (f *stewardLogsFixture) ingest(t *testing.T, frames ...*transportpb.LogEntry) {
 	t.Helper()
-	mgr := openStewardLogManager(t, f.dir)
-	ingestStewardFrames(t, f.server, mgr, f.stewardID, frames...)
-	require.NoError(t, mgr.Close())
-	written, err := filepath.Glob(filepath.Join(f.dir, "steward-events-2*.log"))
-	require.NoError(t, err)
-	require.Len(t, written, 1)
-	f.files++
-	require.NoError(t, os.Rename(written[0], filepath.Join(f.dir, fmt.Sprintf("steward-events-part-%03d.log", f.files))))
-	f.server.SetStewardEventLoggingManager(openStewardLogManager(t, f.dir))
+	ingestStewardFrames(t, f.server, f.stewardID, frames...)
 }
 
 func (f *stewardLogsFixture) get(t *testing.T, query string) *httptest.ResponseRecorder {
@@ -192,17 +178,17 @@ func TestStewardLogs_IngestToRead(t *testing.T) {
 	require.Len(t, c.Sources["steward"].Gaps, 1)
 	assert.Equal(t, int64(17), c.Sources["steward"].Gaps[0].Count)
 	assert.Empty(t, c.Sources["launcher"].Gaps, "a gap before the window is not reported")
-	require.NotNil(t, c.Sources["launcher"].Through, "held entries without a watermark")
-	assert.True(t, c.Sources["launcher"].Through.Equal(now.Add(10*time.Second)))
+	assert.Nil(t, c.Sources["launcher"].Through, "entries without a watermark do not say how far the log reaches")
+	assert.Nil(t, c.RemovedThrough)
 }
 
-func TestStewardLogs_TailReturnsNewestOverSeveralFiles(t *testing.T) {
+func TestStewardLogs_TailReturnsNewest(t *testing.T) {
 	f := newStewardLogsFixture(t)
 	base := time.Now().Add(-time.Hour).Truncate(time.Second)
-	for file := 0; file < 3; file++ {
+	for stream := 0; stream < 3; stream++ {
 		frames := []*transportpb.LogEntry{}
 		for i := 0; i < 5; i++ {
-			n := file*5 + i
+			n := stream*5 + i
 			frames = append(frames, entryFrame("steward", n, base.Add(time.Duration(n)*time.Second), fmt.Sprint(n)))
 		}
 		f.ingest(t, frames...)
@@ -283,17 +269,114 @@ func TestStewardLogs_LongOfflineStewardShowsItsLastDay(t *testing.T) {
 
 	response := f.read(t, "")
 	assert.Equal(t, []string{"last-day"}, logMessages(response))
-	assert.True(t, response.Completeness.WindowStart.Equal(last.Add(-24*time.Hour)))
+	assert.True(t, response.Completeness.WindowStart.Equal(last.Add(-25*time.Hour)), "24 hours up to the newest entry")
 	assert.Len(t, response.Completeness.Sources["steward"].Gaps, 1)
+
+	until := last.Add(-10 * time.Hour)
+	response = f.read(t, url.Values{"until": {until.Format(time.RFC3339)}}.Encode())
+	assert.Equal(t, []string{"older"}, logMessages(response), "until without since is the 24 hours before it")
+	assert.True(t, response.Completeness.WindowStart.Equal(until.Add(-24*time.Hour)))
 
 	response = f.read(t, "since=1h")
 	assert.Empty(t, response.Events)
 	require.NotNil(t, response.Completeness.Sources["steward"].Through)
 }
 
+// A steward that reports only events has no watermark. Its last events show too.
+func TestStewardLogs_LongOfflineStewardWithOnlyEvents(t *testing.T) {
+	f := newStewardLogsFixture(t)
+	last := time.Now().Add(-10 * 24 * time.Hour).Truncate(time.Second)
+	f.ingest(t, eventFrame(last, "", "last-event"))
+
+	assert.Equal(t, []string{"last-event"}, logMessages(f.read(t, "")))
+}
+
+// One log that is recent does not hide how far the other one, older, reaches.
+func TestStewardLogs_OldLauncherLogNextToARecentStewardLog(t *testing.T) {
+	f := newStewardLogsFixture(t)
+	old := time.Now().Add(-5 * 24 * time.Hour).Truncate(time.Second)
+	f.ingest(t, entryFrame("launcher", 1, old, "old"), watermarkFrame("launcher", 2, old))
+	f.ingest(t, watermarkFrame("steward", 1, time.Now()))
+
+	response := f.read(t, "source=launcher")
+	assert.Equal(t, []string{"old"}, logMessages(response))
+	response = f.read(t, "since=1h")
+	assert.Empty(t, response.Events)
+	require.NotNil(t, response.Completeness.Sources["launcher"].Through)
+	assert.True(t, response.Completeness.Sources["launcher"].Through.Equal(old))
+}
+
+// The answer says up to when the limits of the store removed entries.
+func TestStewardLogs_SaysWhenEntriesWereRemoved(t *testing.T) {
+	f := newStewardLogsFixture(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	entries := make([]timeseries.LogEntry, timeseries.DefaultLogLimits().MaxEntries+1)
+	for i := range entries {
+		entries[i] = timeseries.LogEntry{
+			TenantID: "test-tenant", Source: timeseries.LogSourceSteward, Kind: timeseries.LogKindEntry,
+			Time: now.Add(time.Duration(i-len(entries)) * time.Second), Received: now, Level: "INFO", Message: "line",
+		}
+	}
+	require.NoError(t, f.store.Append(t.Context(), timeseries.LogBatch{StewardID: f.stewardID, Entries: entries}))
+
+	c := f.read(t, "").Completeness
+	require.NotNil(t, c.RemovedThrough)
+	assert.False(t, c.RemovedThrough.Before(entries[0].Time))
+	assert.Nil(t, f.read(t, "source=launcher,events").Completeness.RemovedThrough, "only the requested sources count")
+}
+
+// Every steward shares the store. A request must stay well inside the write
+// timeout of the server, also for a steward with nothing in it.
+func TestStewardLogs_AnswersFastNextToTheLogsOfOthers(t *testing.T) {
+	f := newStewardLogsFixture(t)
+	const others, perSteward = 20, 5000
+	now := time.Now().UTC()
+	entries := make([]timeseries.LogEntry, perSteward)
+	for i := range entries {
+		entries[i] = timeseries.LogEntry{
+			TenantID: "test-tenant", Source: timeseries.LogSourceEvent, Kind: timeseries.LogKindEntry,
+			Time: now.Add(-time.Duration(i) * time.Second), Received: now, Level: "INFO", Message: "convergence detection",
+			Fields: map[string]string{"event_kind": "detection", "resource_id": "motd"},
+		}
+	}
+	for i := 0; i < others; i++ {
+		require.NoError(t, f.store.Append(t.Context(), timeseries.LogBatch{StewardID: fmt.Sprintf("other-%d", i), Entries: entries}))
+	}
+
+	start := time.Now()
+	response := f.read(t, "")
+	took := time.Since(start)
+
+	t.Logf("a request next to %d entries of other stewards took %s", others*perSteward, took)
+	assert.Empty(t, response.Events)
+	assert.Less(t, took, 3*time.Second, "the server gives up writing an answer after 15 s")
+}
+
+func TestStewardLogs_PendingOutcomeIsOnlyClaimedWhenKnown(t *testing.T) {
+	f := newStewardLogsFixture(t)
+	now := time.Now().Add(-time.Minute).Truncate(time.Second)
+	outcome := eventFrame(now, "cut", "outcome without its detection")
+	outcome.Fields = map[string]string{"event_kind": "outcome"}
+	f.ingest(t, outcome, eventFrame(now.Add(time.Second), "open", "unfinished"))
+
+	response := f.read(t, "")
+	require.Len(t, response.Events, 2)
+	assert.False(t, response.Events[0].PendingOutcome)
+	assert.True(t, response.Events[1].PendingOutcome)
+
+	response = f.read(t, "level=WARN")
+	require.Len(t, response.Events, 2)
+	assert.False(t, response.Events[1].PendingOutcome, "the level filter may have left the outcome out")
+
+	f.ingest(t, eventFrame(now.Add(-time.Hour), "late", "detection"), eventFrame(now.Add(-10*time.Minute), "late", "its outcome"))
+	response = f.read(t, "until=30m")
+	assert.Equal(t, []string{"detection"}, logMessages(response))
+	assert.False(t, response.Events[0].PendingOutcome, "the outcome is later than until")
+	require.NotNil(t, f.read(t, "").Events[0].Outcome)
+}
+
 func TestStewardLogs_StewardWithoutLog(t *testing.T) {
 	f := newStewardLogsFixture(t)
-	f.server.SetStewardEventLoggingManager(openStewardLogManager(t, f.dir))
 
 	rec := f.get(t, "")
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
@@ -330,21 +413,28 @@ func TestStewardLogs_InvalidParameters(t *testing.T) {
 }
 
 func TestStewardLogs_SiblingTenantRefused(t *testing.T) {
-	f := newStewardLogsFixture(t)
-	f.ingest(t, entryFrame("steward", 1, time.Now(), "secret-line"))
-	f.apiKey = NewEphemeralTestKey(t, f.server, []string{"steward:read-logs"}, "test-tenant-sibling", 5*time.Minute)
+	f := newStewardReadFixture(t)
+	ingestStewardFrames(t, f.server, f.clientSteward, entryFrame("steward", 1, time.Now(), "client-line"))
+	read := func(tenantID string) *httptest.ResponseRecorder {
+		key := NewEphemeralTestKey(t, f.server, []string{"steward:read-logs"}, tenantID, 5*time.Minute)
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/stewards/"+f.clientSteward+"/logs", nil)
+		req.Header.Set("X-API-Key", key)
+		rec := httptest.NewRecorder()
+		f.server.router.ServeHTTP(rec, req)
+		return rec
+	}
 
-	rec := f.get(t, "")
-
-	assert.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
-	assert.NotContains(t, rec.Body.String(), "secret-line")
+	owner := read(stewardReadClient)
+	require.Equal(t, http.StatusOK, owner.Code, owner.Body.String())
+	assert.Contains(t, owner.Body.String(), "client-line")
+	sibling := read(stewardReadOtherMS)
+	assert.Equal(t, http.StatusNotFound, sibling.Code, sibling.Body.String())
+	assert.NotContains(t, sibling.Body.String(), "client-line")
 }
 
 func TestStewardLogs_RootCallerNeedsCrossing(t *testing.T) {
 	f := newStewardReadFixture(t)
-	mgr := openStewardLogManager(t, t.TempDir())
-	f.server.SetStewardEventLoggingManager(mgr)
-	ingestStewardFrames(t, f.server, mgr, f.clientSteward, entryFrame("steward", 1, time.Now(), "client-line"))
+	ingestStewardFrames(t, f.server, f.clientSteward, entryFrame("steward", 1, time.Now(), "client-line"))
 	path, vars := "/api/v1/stewards/"+f.clientSteward+"/logs", map[string]string{"id": f.clientSteward}
 	operator := boundRootOperator("steward-logs-crossing")
 
@@ -356,4 +446,125 @@ func TestStewardLogs_RootCallerNeedsCrossing(t *testing.T) {
 	rec = f.get(t, f.server.handleGetStewardLogs, operator, path, vars)
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	assert.Equal(t, []string{"client-line"}, logMessages(decodeData[stewardLogsResponse](t, rec)))
+}
+
+// An entry stays with the tenant the steward had when the entry was written, also
+// when it arrives after the move.
+func TestStewardLogs_EntriesFromBeforeAMoveStayWithTheOldTenant(t *testing.T) {
+	server, records, _ := setupMoveStewardServer(t)
+	server.controllerService.SetStewardStore(records)
+	setTestLogStore(t, server)
+	const id = "s-moved-log"
+	require.NoError(t, server.controllerService.RegisterSteward(id, "source-tenant", "addr", "registered"))
+	seedSteward(t, records, &business.StewardRecord{ID: id, TenantID: "source-tenant", Status: business.StewardStatusRegistered})
+	event := func(at time.Time, message string) *transportpb.LogEntry {
+		return &transportpb.LogEntry{Level: transportpb.Severity_SEVERITY_INFO, Message: message, Timestamp: timestamppb.New(at)}
+	}
+	before := time.Now().Add(-10 * time.Minute)
+
+	ingestStewardFrames(t, server, id, entryFrame("steward", 1, before, "before"), event(before, "event before"),
+		gapFrame("steward", 2, before.Add(-time.Minute), before, 5))
+	require.Equal(t, http.StatusOK, postMoveSteward(server, id, "dest-tenant").Code)
+	moved, err := records.GetSteward(t.Context(), id)
+	require.NoError(t, err)
+	require.Len(t, moved.TenantMoves, 1)
+	after := moved.TenantMoves[0].At.Add(time.Second)
+	ingestStewardFrames(t, server, id,
+		entryFrame("steward", 3, before.Add(time.Minute), "before, late"), event(before.Add(time.Minute), "event before, late"),
+		entryFrame("steward", 4, after, "after"), event(after, "event after"),
+		gapFrame("steward", 5, before, after, 9))
+
+	read := func(tenantID, query string) *httptest.ResponseRecorder {
+		key := NewEphemeralTestKey(t, server, []string{"steward:read-logs"}, tenantID, 5*time.Minute)
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/stewards/"+id+"/logs?"+query, nil)
+		req.Header.Set("X-API-Key", key)
+		rec := httptest.NewRecorder()
+		server.router.ServeHTTP(rec, req)
+		return rec
+	}
+
+	rec := read("dest-tenant", "")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.NotContains(t, rec.Body.String(), "before,")
+	assert.NotContains(t, rec.Body.String(), "source-tenant")
+	answer := decodeData[stewardLogsResponse](t, rec)
+	assert.ElementsMatch(t, []string{"after", "event after"}, logMessages(answer))
+	gaps := answer.Completeness.Sources["steward"].Gaps
+	require.Len(t, gaps, 1, "the gap from before the move belongs to the old tenant")
+	assert.True(t, gaps[0].From.Equal(moved.TenantMoves[0].At), "the new tenant's part of the gap starts at the move")
+	assert.Zero(t, gaps[0].Count)
+	require.NotNil(t, answer.Completeness.WithheldBefore)
+	assert.True(t, moved.TenantMoves[0].At.Equal(*answer.Completeness.WithheldBefore))
+
+	recent := decodeData[stewardLogsResponse](t, read("dest-tenant", "since="+after.UTC().Format(time.RFC3339Nano)))
+	assert.Nil(t, recent.Completeness.WithheldBefore, "nothing of this window is withheld")
+
+	assert.Equal(t, http.StatusNotFound, read("source-tenant", "").Code, "the old tenant has no steward any more")
+
+	// A caller who may read both tenants gets both parts.
+	all := decodeData[stewardLogsResponse](t, read(testRootTenantID, ""))
+	assert.Len(t, all.Events, 6)
+	assert.Len(t, all.Completeness.Sources["steward"].Gaps, 3)
+	assert.Nil(t, all.Completeness.WithheldBefore)
+
+	// It moves back: what the tenant in between has written stays there.
+	require.Equal(t, http.StatusOK, postMoveSteward(server, id, "source-tenant").Code)
+	back := decodeData[stewardLogsResponse](t, read("source-tenant", ""))
+	assert.Subset(t, logMessages(back), []string{"before", "event before", "before, late", "event before, late"})
+	assert.NotContains(t, logMessages(back), "after")
+	assert.NotContains(t, logMessages(back), "event after")
+	require.NotNil(t, back.Completeness.WithheldBefore)
+}
+
+// How far the log had arrived before the steward left another tenant is that tenant's.
+func TestStewardLogs_ThroughFromBeforeAMoveIsLeftOut(t *testing.T) {
+	f := newStewardReadFixture(t)
+	written := time.Now().Add(-2 * time.Hour)
+	ingestStewardFrames(t, f.server, f.clientSteward, entryFrame("steward", 1, written, "old line"), watermarkFrame("steward", 2, written))
+	moveRecord(t, f, business.StewardTenantMove{FromTenantID: stewardReadOtherMS, At: time.Now().Add(-time.Hour)})
+	operator := boundRootOperator("steward-logs-moved")
+	read := func() stewardLogsResponse {
+		rec := f.get(t, f.server.handleGetStewardLogs, operator, "/api/v1/stewards/"+f.clientSteward+"/logs", map[string]string{"id": f.clientSteward})
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		return decodeData[stewardLogsResponse](t, rec)
+	}
+
+	// A root caller with a crossing into the present tenant only.
+	grantCrossing(t, f.server, operator.ID, stewardReadClient)
+	one := read()
+	assert.Nil(t, one.Completeness.Sources["steward"].Through)
+	require.NotNil(t, one.Completeness.WithheldBefore)
+
+	grantCrossing(t, f.server, operator.ID, stewardReadOtherMS)
+	both := read()
+	assert.NotNil(t, both.Completeness.Sources["steward"].Through)
+	assert.Nil(t, both.Completeness.WithheldBefore)
+}
+
+// This node has not heard of the move yet, the record has.
+func TestStewardLogs_StaleRegistryDoesNotKeepTheOldTenantReading(t *testing.T) {
+	f := newStewardReadFixture(t)
+	ingestStewardFrames(t, f.server, f.clientSteward, entryFrame("steward", 1, time.Now(), "client-line"))
+	st, _ := newTestStewardDurableStore(t)
+	seedSteward(t, st, &business.StewardRecord{ID: f.clientSteward, TenantID: stewardReadOtherMS, Status: business.StewardStatusActive,
+		TenantMoves: []business.StewardTenantMove{{FromTenantID: stewardReadClient, At: time.Now()}}})
+	f.server.controllerService.SetStewardStore(st)
+
+	key := NewEphemeralTestKey(t, f.server, []string{"steward:read-logs"}, stewardReadClient, 5*time.Minute)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/stewards/"+f.clientSteward+"/logs", nil)
+	req.Header.Set("X-API-Key", key)
+	rec := httptest.NewRecorder()
+	f.server.router.ServeHTTP(rec, req)
+
+	assert.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+	assert.NotContains(t, rec.Body.String(), "client-line")
+}
+
+// moveRecord gives the client's steward a record with the given move.
+func moveRecord(t *testing.T, f *stewardReadFixture, move business.StewardTenantMove) {
+	t.Helper()
+	st, _ := newTestStewardDurableStore(t)
+	seedSteward(t, st, &business.StewardRecord{ID: f.clientSteward, TenantID: stewardReadClient, Status: business.StewardStatusActive,
+		TenantMoves: []business.StewardTenantMove{move}})
+	f.server.controllerService.SetStewardStore(st)
 }

@@ -159,6 +159,9 @@ func (s *testDataPlaneSession) SendConfig(_ context.Context, _ *dpTypes.ConfigTr
 func (s *testDataPlaneSession) ReceiveConfig(_ context.Context) (*dpTypes.ConfigTransfer, error) {
 	return nil, nil
 }
+func (s *testDataPlaneSession) ReceiveConfigIfChanged(_ context.Context, _ string) (*dpTypes.ConfigTransfer, error) {
+	return nil, dataplaneInterfaces.ErrConfigUnchanged
+}
 func (s *testDataPlaneSession) SendDNA(_ context.Context, dna *dpTypes.DNATransfer) error {
 	s.dnaSent <- dna
 	return nil
