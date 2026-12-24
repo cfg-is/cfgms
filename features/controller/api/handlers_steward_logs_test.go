@@ -413,7 +413,6 @@ func TestStewardLogs_InvalidParameters(t *testing.T) {
 
 func TestStewardLogs_SiblingTenantRefused(t *testing.T) {
 	f := newStewardReadFixture(t)
-	setTestLogStore(t, f.server)
 	ingestStewardFrames(t, f.server, f.clientSteward, entryFrame("steward", 1, time.Now(), "client-line"))
 	read := func(tenantID string) *httptest.ResponseRecorder {
 		key := NewEphemeralTestKey(t, f.server, []string{"steward:read-logs"}, tenantID, 5*time.Minute)
@@ -434,7 +433,6 @@ func TestStewardLogs_SiblingTenantRefused(t *testing.T) {
 
 func TestStewardLogs_RootCallerNeedsCrossing(t *testing.T) {
 	f := newStewardReadFixture(t)
-	setTestLogStore(t, f.server)
 	ingestStewardFrames(t, f.server, f.clientSteward, entryFrame("steward", 1, time.Now(), "client-line"))
 	path, vars := "/api/v1/stewards/"+f.clientSteward+"/logs", map[string]string{"id": f.clientSteward}
 	operator := boundRootOperator("steward-logs-crossing")

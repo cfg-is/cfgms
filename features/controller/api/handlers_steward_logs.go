@@ -114,20 +114,22 @@ func (s *Server) handleGetStewardLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	store := s.GetStewardLogStore()
+	if store == nil {
+		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Log store not configured", "LOG_STORE_UNAVAILABLE")
+		return
+	}
+
 	response := newStewardLogsResponse(params, now)
 	response.Completeness.LastSeen = s.stewardLastSeen(r.Context(), stewardID)
-
-	// Without a store the controller holds nothing.
-	if store := s.GetStewardLogStore(); store != nil {
-		reader := stewardLogReader{ctx: r.Context(), store: store, stewardID: stewardID, params: params}
-		if err := reader.read(&response, now); err != nil {
-			s.logger.Error("Failed to query steward log store",
-				"steward_id", stewardIDForLog,
-				"error", logging.SanitizeLogValue(err.Error()),
-			)
-			s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to query steward log", "QUERY_ERROR")
-			return
-		}
+	reader := stewardLogReader{ctx: r.Context(), store: store, stewardID: stewardID, params: params}
+	if err := reader.read(&response, now); err != nil {
+		s.logger.Error("Failed to query steward log store",
+			"steward_id", stewardIDForLog,
+			"error", logging.SanitizeLogValue(err.Error()),
+		)
+		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to query steward log", "QUERY_ERROR")
+		return
 	}
 
 	s.writeSuccessResponse(w, response)

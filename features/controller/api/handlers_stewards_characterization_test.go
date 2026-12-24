@@ -528,18 +528,15 @@ func TestHandlersStewardsChar_Logs_ValidParameterBoundaries_PassValidation(t *te
 	}
 }
 
-func TestHandlersStewardsChar_Logs_NoManager_EmptyEvents(t *testing.T) {
+// Without a store nobody can say what a steward has sent, so the answer is not an
+// empty log.
+func TestHandlersStewardsChar_Logs_NoStore_503(t *testing.T) {
 	server := setupTestServer(t)
 	require.NoError(t, server.controllerService.RegisterSteward("char-logs", "tenant-a", "addr", "active"))
 	rec := handlersstewardsCharLogs(server, "char-logs", "tail=5", handlersstewardsCharRoot())
 
-	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-	var data struct {
-		Events []stewardLogRecord `json:"events"`
-	}
-	handlersstewardsCharData(t, rec, &data)
-	assert.NotNil(t, data.Events)
-	assert.Empty(t, data.Events)
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+	assert.Equal(t, "LOG_STORE_UNAVAILABLE", handlersstewardsCharErrCode(t, rec))
 }
 
 func TestHandlersStewardsChar_Logs_CrossTenant_404(t *testing.T) {
