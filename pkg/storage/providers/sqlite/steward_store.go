@@ -13,6 +13,7 @@ import (
 	"time"
 
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
+	"github.com/cfgis/cfgms/pkg/storage/sqlitefile"
 )
 
 // SQLiteStewardStore implements business.StewardStore using a SQLite database.
@@ -449,7 +450,7 @@ func (s *SQLiteStewardStore) swapStewardColumn(ctx context.Context, stewardID st
 	}
 	err := retryOnBusy(ctx, func() error {
 		applied, stepErr = false, nil
-		return inImmediateTx(ctx, s.db, func(conn *sql.Conn) error {
+		return sqlitefile.InImmediateTx(ctx, s.db, func(conn *sql.Conn) error {
 			applied, stepErr = swapStewardColumnTx(ctx, conn, stewardID, q, apply)
 			return stepErr
 		})
@@ -636,7 +637,7 @@ func (s *SQLiteStewardStore) GetStewardsSeen(ctx context.Context, since time.Tim
 // tenant (Issue #3895).
 func (s *SQLiteStewardStore) UpdateStewardTenant(ctx context.Context, stewardID, expectedTenantID, newTenantID string) error {
 	err := retryOnBusy(ctx, func() error {
-		return inImmediateTx(ctx, s.db, func(conn *sql.Conn) error {
+		return sqlitefile.InImmediateTx(ctx, s.db, func(conn *sql.Conn) error {
 			return moveStewardTx(ctx, conn, stewardID, expectedTenantID, newTenantID)
 		})
 	})

@@ -44,7 +44,14 @@ func setupCollectTestServer(t *testing.T) *Server {
 // authentication and state-machine logic.
 func collectCredentialRequest(t *testing.T, server *Server, id, secret string) *httptest.ResponseRecorder {
 	t.Helper()
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/credential-requests/"+id+"/collect", nil)
+	return collectCredentialRequestWithContext(context.Background(), t, server, id, secret)
+}
+
+// collectCredentialRequestWithContext is collectCredentialRequest for a client that can go away:
+// the request ends when ctx does.
+func collectCredentialRequestWithContext(ctx context.Context, t *testing.T, server *Server, id, secret string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/v1/credential-requests/"+id+"/collect", nil)
 	if secret != "" {
 		req.Header.Set("Authorization", "Bearer "+secret)
 	}

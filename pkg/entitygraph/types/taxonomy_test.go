@@ -143,12 +143,12 @@ func TestTaxonomy_DNAFragmentKinds(t *testing.T) {
 	}
 }
 
-// TestTaxonomy_HostObserveOnlyKinds verifies the four fixed host:* observe-only kinds
-// from ADR-017 §8 are registered per ADR-017/A1.2.
+// TestTaxonomy_HostObserveOnlyKinds verifies the host:* observe-only kinds
+// of ADR-017 §8 and host:software are registered.
 func TestTaxonomy_HostObserveOnlyKinds(t *testing.T) {
 	tx := types.DefaultTaxonomy()
 
-	observeKinds := []string{"host:cpu", "host:memory", "host:os", "host:bios"}
+	observeKinds := []string{"host:cpu", "host:memory", "host:os", "host:bios", "host:software"}
 
 	for _, kind := range observeKinds {
 		t.Run(kind, func(t *testing.T) {

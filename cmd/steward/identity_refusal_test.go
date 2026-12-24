@@ -162,13 +162,11 @@ func oldSigningIdentity(certs signingCerts, stewardID, address, caPEM, serverCer
 // certificate, valid for an hour.
 func newSigningServer(t *testing.T, completeMode string) (*lifecycleHarness, signingCerts) {
 	t.Helper()
-	window := storedIdentityAdmissionWindow
-	storedIdentityAdmissionWindow = time.Second
-	t.Cleanup(func() { storedIdentityAdmissionWindow = window })
-
+	shortAdmissionWindow(t)
 	h, address, serverCertPEM := newLifecycleServer(t, completeMode, 3*time.Hour)
 	certs := newSigningCerts(t, h.controller.certMgr)
 	bundle := lifecycleBundle(t, h.controller, h.ks, address, serverCertPEM, time.Minute, time.Hour)
+	seedPooledCA(t, h.dir)
 	require.NotNil(t, buildClientCertManagerAtPath(h.dir, bundle.ClientCert, bundle.ClientKey, "", logging.NewLogger("error")))
 	// The controller keys a connection on the certificate's common name, which
 	// here is the device ID, so commands and events use it as the steward ID.
