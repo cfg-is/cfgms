@@ -236,16 +236,16 @@ func TestStewardAction_AcceptedOnOneNodeDeliveredAndCompletedOnAnother(t *testin
 }
 
 // TestDeviceLock_FreedByAnotherNode covers the device lock over the shared stores of
-// a cluster: node B holds the steward's session and the lock, node A cancels the run
-// or closes its expired job, and node B's poll then sends the device's next command.
+// a cluster: node B holds the steward's session and the lock, node A cancels the run,
+// closes its expired job or records its result, and node B's poll then sends the device's next command.
 func TestDeviceLock_FreedByAnotherNode(t *testing.T) {
 	ctx := context.Background()
 	proof := &run.CommandSignature{Algorithm: "ecdsa-sha256", Value: "v", PublicKey: "k"}
-	for name, end := range map[string]func(t *testing.T, nodeA *clusterNode, runID string){
-		"cancel": func(t *testing.T, nodeA *clusterNode, runID string) {
+	for name, end := range map[string]func(t *testing.T, nodeA *clusterNode, device, runID, executionID string){
+		"cancel": func(t *testing.T, nodeA *clusterNode, _, runID, _ string) {
 			require.NoError(t, nodeA.manager.CancelRun(ctx, runID))
 		},
-		"expired job": func(t *testing.T, nodeA *clusterNode, runID string) {
+		"expired job": func(t *testing.T, nodeA *clusterNode, _, runID, _ string) {
 			closed, err := nodeA.manager.ExpireActionJobs(ctx, time.Now().Add(script.StewardActionTimeout+time.Second))
 			require.NoError(t, err)
 			for _, job := range closed {
@@ -254,6 +254,13 @@ func TestDeviceLock_FreedByAnotherNode(t *testing.T) {
 				}
 			}
 			t.Fatal("node A closed no job of the run")
+		},
+		// Node A records the steward's result while node B holds the lock.
+		"result": func(t *testing.T, nodeA *clusterNode, device, _, executionID string) {
+			require.NoError(t, nodeA.cp.inject(ctx, &controlplaneTypes.Event{
+				ID: "evt-" + executionID, Type: controlplaneTypes.EventScriptCompleted, StewardID: device, Timestamp: time.Now(),
+				Details: map[string]interface{}{"execution_id": executionID, "exit_code": float64(0)},
+			}))
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -272,7 +279,7 @@ func TestDeviceLock_FreedByAnotherNode(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, jobs, 1)
 
-			end(t, nodeA, runID)
+			end(t, nodeA, device, runID, first)
 
 			// The lock's own lifetime is script.StewardActionTimeout, a minute.
 			require.Eventually(t, func() bool { return len(nodeB.cp.sentCommands()) == 2 }, 20*time.Second, 10*time.Millisecond)

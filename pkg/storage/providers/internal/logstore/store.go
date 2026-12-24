@@ -43,15 +43,26 @@ const (
 	// purgeInterval is the least time between two purges of the expired records of
 	// all stewards. A steward that still sends removes its own with each Append.
 	purgeInterval = time.Hour
-	// purgeChunk bounds the records one transaction of a purge removes (records that
-	// were received at one time are removed together), purgeRecords those of one
-	// purge, and purgeStewards the stewards it visits.
-	purgeChunk    = 10_000
-	purgeRecords  = 50_000
-	purgeStewards = 1000
+	// purgeRetry is the time to the next purge after one that left work behind.
+	purgeRetry = time.Minute
+	// purgeTimeout bounds how long a purge holds up the Append that runs it.
+	purgeTimeout = 5 * time.Second
 	// cutPage is how many records the search for the oldest ones reads at a time.
 	cutPage = 5000
 )
+
+// purgeBounds bound one purge: chunk the records that one transaction removes (records
+// that were received at one time are removed together), records those of the whole
+// purge, and stewards the stewards it visits.
+type purgeBounds struct {
+	chunk    int
+	records  int64
+	stewards int
+}
+
+func defaultPurgeBounds() purgeBounds {
+	return purgeBounds{chunk: 10_000, records: 50_000, stewards: 1000}
+}
 
 // Row is a record as it is stored.
 type Row struct {
@@ -100,12 +111,13 @@ type Store struct {
 	db        *sql.DB
 	dialect   Dialect
 	limits    timeseries.LogLimits
+	bounds    purgeBounds
 	lastPurge atomic.Int64
 }
 
 // New returns a store on db. The caller keeps the ownership of db.
 func New(db *sql.DB, dialect Dialect, limits timeseries.LogLimits) *Store {
-	return &Store{db: db, dialect: dialect, limits: limits}
+	return &Store{db: db, dialect: dialect, limits: limits, bounds: defaultPurgeBounds()}
 }
 
 // Append implements timeseries.LogStore.
@@ -124,20 +136,41 @@ func (s *Store) Append(ctx context.Context, batch timeseries.LogBatch) error {
 	return nil
 }
 
-// Status implements timeseries.LogStore.
+// Status implements timeseries.LogStore. Expired records that are still stored count as
+// removed, as they do for Query. One statement reads both tables, so that no write can
+// come between the counters and the records that are taken off them.
 func (s *Store) Status(ctx context.Context, stewardID string) (map[timeseries.LogSource]timeseries.LogSourceStatus, error) {
-	states, err := readStates(ctx, s.db, stewardID, "")
-	if err != nil {
-		return nil, s.fail("read steward log status", err)
+	if err := timeseries.ValidateLogStewardID(stewardID); err != nil {
+		return nil, err
 	}
-	status := make(map[timeseries.LogSource]timeseries.LogSourceStatus, len(states))
-	for source, st := range states {
+	status := map[timeseries.LogSource]timeseries.LogSourceStatus{}
+	err := queryRows(ctx, s.db, func(scan scanFunc) error {
+		var source string
+		var st state
+		var expired sql.NullInt64
+		if err := scan(&source, &st.through, &st.removed, &st.entries, &st.bytes, &expired); err != nil {
+			return err
+		}
+		if expired.Valid {
+			advance(&st.removed, expired.Int64)
+		}
 		status[timeseries.LogSource(source)] = timeseries.LogSourceStatus{
 			Through:        decodeTime(st.through),
 			RemovedThrough: decodeTime(st.removed),
 			Entries:        st.entries,
 			Bytes:          st.bytes,
 		}
+		return nil
+	}, `
+		SELECT s.source, s.through_us, s.removed_through_us,
+			s.entries - COALESCE(x.entries, 0), s.bytes - COALESCE(x.bytes, 0), x.newest_us
+		FROM `+StateTable+` AS s LEFT JOIN (
+			SELECT source, COUNT(*) AS entries, CAST(SUM(size) AS BIGINT) AS bytes, MAX(time_us) AS newest_us
+			FROM `+EntriesTable+` WHERE steward_id = $1 AND received_us < $2 GROUP BY source
+		) AS x ON x.source = s.source
+		WHERE s.steward_id = $1`, stewardID, s.cutoff())
+	if err != nil {
+		return nil, s.fail("read steward log status", err)
 	}
 	return status, nil
 }
@@ -153,40 +186,63 @@ func (s *Store) cutoff() int64 {
 	return time.Now().Add(-s.limits.MaxAge).UnixMicro()
 }
 
-// maybePurge removes expired records of all stewards at most once per purgeInterval.
-// The batch of the Append that runs it is already durable and Query never returns an
-// expired record, so a failure is logged and the next purge tries again.
+// maybePurge removes expired records of all stewards when a purge is due. The batch of
+// the Append that runs it is already durable, so the purge has a time of its own and
+// no failure of it reaches the caller. Query never returns an expired record, so what
+// a purge leaves behind can wait for the next one.
 func (s *Store) maybePurge(ctx context.Context) {
 	if !sqlstore.PurgeDue(&s.lastPurge, purgeInterval, purgeInterval, time.Now().Unix()) {
 		return
 	}
-	if err := s.purge(ctx); err != nil {
-		logging.ForComponent("storage_"+s.dialect.Name).Warn("Failed to purge expired steward logs",
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), purgeTimeout)
+	defer cancel()
+	finished, err := s.purge(ctx)
+	if err != nil {
+		logging.ForComponent("storage_"+s.dialect.Name).Warn("Failed to purge some expired steward logs",
 			"error", logging.SanitizeLogValue(err.Error()))
+	}
+	if !finished {
+		s.lastPurge.Store(time.Now().Add(purgeRetry - purgeInterval).Unix())
 	}
 }
 
-// purge removes expired records of any steward, in transactions of a bounded size.
-func (s *Store) purge(ctx context.Context) error {
+// purge removes expired records of any steward, in transactions of a bounded size, and
+// reports whether it removed them all. A steward that fails does not keep the others
+// from their turn; the error is the first one.
+func (s *Store) purge(ctx context.Context) (finished bool, err error) {
 	stewardIDs, err := s.stewardsWithExpired(ctx)
 	if err != nil {
-		return s.fail("find expired steward logs", err)
+		return false, s.fail("find expired steward logs", err)
 	}
-	var removed int64
+	finished = len(stewardIDs) < s.bounds.stewards
+	budget := s.bounds.records
 	for _, stewardID := range stewardIDs {
-		for more := true; more; {
-			if removed >= purgeRecords {
-				return nil
-			}
-			n, err := s.write(ctx, write{stewardID: stewardID, maxExpired: purgeChunk})
-			if err != nil {
-				return err
-			}
-			removed += n
-			more = n > purgeChunk
+		if budget <= 0 || ctx.Err() != nil {
+			return false, err
+		}
+		done, failure := s.purgeSteward(ctx, stewardID, &budget)
+		finished = finished && done
+		if err == nil {
+			err = failure
 		}
 	}
-	return nil
+	return finished, err
+}
+
+// purgeSteward removes the expired records of one steward while budget lasts, and
+// reports whether it removed them all.
+func (s *Store) purgeSteward(ctx context.Context, stewardID string, budget *int64) (bool, error) {
+	for *budget > 0 {
+		removed, err := s.write(ctx, write{stewardID: stewardID, maxExpired: s.bounds.chunk})
+		if err != nil {
+			return false, err
+		}
+		*budget -= removed
+		if removed <= int64(s.bounds.chunk) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // stewardsWithExpired probes the age index once for each steward. The subquery is a
@@ -203,7 +259,7 @@ func (s *Store) stewardsWithExpired(ctx context.Context) ([]string, error) {
 		WHERE s.entries > 0 AND (
 			SELECT e.received_us FROM `+EntriesTable+` AS e
 			WHERE e.steward_id = s.steward_id ORDER BY e.received_us LIMIT 1) < $1
-		LIMIT $2`, s.cutoff(), purgeStewards)
+		LIMIT $2`, s.cutoff(), s.bounds.stewards)
 	return stewardIDs, err
 }
 

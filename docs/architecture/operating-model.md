@@ -73,10 +73,10 @@ Any source that writes a cfg to the controller's ConfigStore (CLI, web UI, GitOp
 - **Single write path.** All sources write to ConfigStore via the same path.
 - **Write triggers fanout.** A successful ConfigStore write inside `ConfigurationServiceV2.SetConfiguration` invokes the registered fanout callback (`RegisterFanoutCallback`) synchronously. Burst edits each trigger fanout, and idempotency (below) absorbs the repeats.
 - **Durable queue.** Fanout uses the controller's durable job queue — the same primitive used for retries, deferred operations, and HA failover replay.
-- **Idempotency carries load.** A steward already at the target DNA hash treats a sync command as a no-op.
+- **Idempotency carries load.** A sync command for a configuration the steward already has changes nothing on the host: each module compares the current state with the declared one and writes only a difference.
 - **Resource-bounded fanout.** Fanout is bounded by controller capacity (CPU, outbound bandwidth) to prevent thundering-herd saturation.
 
-Stewards' own heartbeat-driven loops also notice config divergence via DNA hash mismatch — the fanout command is an optimization on top of that steady-state loop, not a dependency for correctness.
+Each scheduled convergence run of a connected steward also asks the controller whether the configuration it would serve differs from the one the steward holds, and fetches and applies it when it does. The fanout command is an optimization on top of that check, not a dependency for correctness: a write that sends no command, or whose command never arrives, is in force within one `converge_interval`. See [Scheduled Configuration Check](steward-operating-model.md#scheduled-configuration-check).
 
 ## Safety Primitives
 
@@ -173,7 +173,7 @@ Controller                              Steward
 
 Both planes use the unified **gRPC-over-QUIC** transport (port 4433, mTLS). All controller-steward communication flows over a single multiplexed QUIC connection with distinct gRPC services for control and data operations.
 
-The controller can tell a steward to sync its cfg immediately (e.g., after an admin pushes a change). But the steward also re-checks on its own schedule. The command is an optimization, not a dependency.
+The controller can tell a steward to sync its cfg immediately (e.g., after an admin pushes a change). But the steward also asks the controller for a changed cfg at each scheduled convergence run. The command is an optimization, not a dependency.
 
 ### Trust Model
 

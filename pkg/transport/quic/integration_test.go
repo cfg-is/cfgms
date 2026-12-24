@@ -562,6 +562,10 @@ func TestGRPCOverQUIC_ServerStopEndsClientStream(t *testing.T) {
 // TestGRPCOverQUIC_GracefulStopEndsEveryClient uses more clients than the
 // listener closes in parallel, so a client beyond the first batch is covered.
 // The listener's parallelism is lowered to keep the number of handshakes small.
+//
+// Limit: the test relies on Listener.Close passing the listener's
+// closeParallelism field to closeAll and cannot detect that it passes the
+// constant instead: all clients then fit in the first batch and still end.
 func TestGRPCOverQUIC_GracefulStopEndsEveryClient(t *testing.T) {
 	tlsPair := newTestTLSPair(t)
 	lis, err := Listen("127.0.0.1:0", tlsPair.server, nil)

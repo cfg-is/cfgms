@@ -322,6 +322,10 @@ type TransportClient struct {
 	lastConfigYAML    []byte
 	lastConfigMu      sync.RWMutex
 	lastConfigVersion string
+	// lastConfigContentID is the identifier the controller sent with
+	// lastConfigYAML; a convergence tick names it to ask whether the
+	// configuration changed. Empty when the controller sent none.
+	lastConfigContentID string
 	// lastConfigSeq is the config fetch sequence number of lastConfigYAML; a
 	// convergence tick observes the config's launcher declaration with it, so
 	// the declaration of a newer accepted fetch wins.
@@ -345,10 +349,9 @@ type TransportClient struct {
 	// or the controller's "no configuration") was applied; a result of an
 	// older fetch is stale and discarded. Protected by configApplyMu.
 	configAppliedSeq uint64
-	// configRemoved is set once the controller removed a configuration that
-	// was in force and no configuration has been applied since; a convergence
-	// tick then pulls the configuration again. Protected by configApplyMu.
-	configRemoved bool
+	// scheduledPullBound limits the pull a convergence tick makes, which the
+	// tick's own apply waits for.
+	scheduledPullBound time.Duration
 	// configApplyWaitHook, when set (tests only), is called when a config
 	// application finds configApplyMu held and starts waiting for it.
 	configApplyWaitHook func()
@@ -976,6 +979,7 @@ func NewTransportClient(cfg *TransportConfig) (*TransportClient, error) {
 		convergenceStop:                 make(chan struct{}),
 		dnaRefreshStop:                  make(chan struct{}),
 		convergeInterval:                defaultConvergeInterval,
+		scheduledPullBound:              defaultScheduledPullBound,
 		convergeIntervalCh:              make(chan struct{}, 1),
 		dnaRefreshInterval:              dnaRefreshInterval,
 		dnaCollector:                    cfg.DNACollector,
@@ -2381,47 +2385,54 @@ func (c *TransportClient) storedHostFragments() []*commonpb.Fragment {
 // had its result applied first; a stale result is discarded.
 //
 // commandID is used only for log correlation; pass "" when triggered outside of a
-// command context. modules filters which modules to sync; nil means all.
+// command context. modules is not used: the controller serves the configuration
+// as a whole.
 func (c *TransportClient) syncConfigNow(ctx context.Context, commandID string, modules []string) error {
 	// The fetch takes its number before it starts, so a result that arrives
 	// after the result of a later fetch was applied is recognized as stale.
 	seq := c.configFetchSeq.Add(1)
-	// Retrieve configuration via gRPC data plane.
-	configData, version, err := c.GetConfiguration(ctx, modules)
+	transfer, err := c.GetConfiguration(ctx, "")
 	if err != nil {
 		return c.handleConfigRetrievalError(commandID, seq, err)
 	}
-
-	c.logger.Info("Configuration retrieved",
-		"command_id", logging.SanitizeLogValue(commandID),
-		"version", logging.SanitizeLogValue(version),
-		"config_size", len(configData))
-
-	// Compute SHA-256 of the raw wire bytes for DNA delivery verification (Issue #1316).
-	configHash := fmt.Sprintf("%x", sha256.Sum256(configData))
-
-	goConfig, err := c.decodeVerifiedConfig(commandID, version, configData)
+	goConfig, err := c.decodeVerifiedConfig(commandID, transfer.Version, transfer.Data)
 	if err != nil {
 		return err
 	}
+	return c.applyPulledConfig(commandID, seq, transfer, goConfig)
+}
+
+// applyPulledConfig puts the verified configuration goConfig, delivered by
+// transfer to config fetch seq, in force, unless the result is stale, and
+// converges the steward version it declares.
+func (c *TransportClient) applyPulledConfig(commandID string, seq uint64, transfer *dpTypes.ConfigTransfer, goConfig *stewardconfig.StewardConfig) error {
+	c.logger.Info("Configuration retrieved",
+		"command_id", logging.SanitizeLogValue(commandID),
+		"version", logging.SanitizeLogValue(transfer.Version),
+		"config_size", len(transfer.Data))
+
+	// Compute SHA-256 of the raw wire bytes for DNA delivery verification (Issue #1316).
+	configHash := fmt.Sprintf("%x", sha256.Sum256(transfer.Data))
+
 	// The verified config is accepted: its launcher declaration is in force for
 	// a placement's re-check from now on, before the apply and before the wait
 	// for configApplyMu (ordered by fetch, a newer fetch's declaration wins).
 	newer := c.launcherConverge.observeFetched(seq, goConfig.Steward.Upgrade.DesiredLauncherVersion, goConfig.Steward.Upgrade.AllowLauncherDowngrade)
 
-	// The fetch and the signature check above keep the caller's ctx and run
+	// The fetch and the signature check before this keep the caller's ctx and run
 	// beside other config applications; the application holds configApplyMu,
 	// which is waited for without that ctx.
-	gen, applied, err := c.applyFetchedConfigLocked(fetchedConfig{seq: seq, newer: newer}, commandID, version, configHash, goConfig)
+	fetch := fetchedConfig{seq: seq, newer: newer, contentID: transfer.ContentID}
+	gen, applied, err := c.applyFetchedConfigLocked(fetch, commandID, transfer.Version, configHash, goConfig)
 	if !applied {
 		return err
 	}
 
 	// Version auto-convergence on config delivery. syncConfigNow is the config-change
-	// entry point (on-connect pull + the sync_config command); the scheduled loop's
-	// TriggerConvergence is the only other caller of triggerVersionConvergence. Without
-	// this call, a freshly delivered desired_version would not be acted on until the
-	// next scheduled convergence tick — up to converge_interval later. Running it here
+	// entry point of the on-connect pull and the sync_config command, and a scheduled
+	// run that found a changed config ends here too. Without this call, a freshly
+	// delivered desired_version would not be acted on until the next scheduled
+	// convergence tick — up to converge_interval later. Running it here
 	// makes "declare desired_version -> steward self-fetches and swaps" converge as soon
 	// as the new config lands. Idempotent: a no-op when desired_version is absent, equals
 	// the running version, or is already staged. (Issue #2833) It runs after
@@ -2433,21 +2444,23 @@ func (c *TransportClient) syncConfigNow(ctx context.Context, commandID string, m
 	return nil
 }
 
-// fetchedConfig identifies an accepted config fetch: its sequence number and
-// whether observeFetched found it newer than every fetch observed before.
+// fetchedConfig identifies an accepted config fetch: its sequence number,
+// whether observeFetched found it newer than every fetch observed before, and
+// the content identifier the controller sent with the config.
 type fetchedConfig struct {
-	seq   uint64
-	newer bool
+	seq       uint64
+	newer     bool
+	contentID string
 }
 
 // applyFetchedConfigLocked applies the result of config fetch fetch holding
 // configApplyMu, unless the client is stopping or the result is stale. It
 // reports the generation of the config it put in force and whether it was
 // applied without error. A stale result is no error, a newer one was applied; a
-// stopping client is (errConfigApplyStopping).
+// client that is stopping or report-only is (lockConfigApply).
 func (c *TransportClient) applyFetchedConfigLocked(fetch fetchedConfig, commandID, version, configHash string, goConfig *stewardconfig.StewardConfig) (gen uint64, applied bool, err error) {
-	if !c.lockConfigApply() {
-		return 0, false, errConfigApplyStopping
+	if err := c.lockConfigApply(); err != nil {
+		return 0, false, err
 	}
 	defer c.configApplyMu.Unlock()
 	if c.staleConfigFetch(fetch.seq, commandID, version) {
@@ -2492,9 +2505,9 @@ func (c *TransportClient) applyFetchedConfig(fetch fetchedConfig, commandID, ver
 	c.lastConfigMu.Lock()
 	c.lastConfigYAML = configYAML
 	c.lastConfigVersion = version
+	c.lastConfigContentID = fetch.contentID
 	c.lastConfigSeq = fetch.seq
 	c.lastConfigMu.Unlock()
-	c.configRemoved = false
 	c.configGen.Add(1)
 
 	// From here on, ApplyConfiguration/StartMonitors and everything that depends on
@@ -2524,12 +2537,7 @@ func (c *TransportClient) applyFetchedConfig(fetch fetchedConfig, commandID, ver
 		return fmt.Errorf("config application failed: %w", err)
 	}
 
-	// Start module monitors for the new config's resources (Issue #2435).
-	// Full stop+restart — previous engine (from any prior config push) is closed first.
-	// TriggerConvergence re-applies the SAME config and must NOT restart monitors.
-	if startErr := executor.StartMonitors(applyCtx, goConfig.Resources); startErr != nil {
-		c.logger.Warn("Failed to start module monitors after config sync", "error", logging.SanitizeLogValue(startErr.Error()))
-	}
+	c.restartMonitors(applyCtx, executor, goConfig.Resources)
 
 	// Publish configuration status report.
 	report.StewardID = sid
@@ -2550,6 +2558,23 @@ func (c *TransportClient) applyFetchedConfig(fetch fetchedConfig, commandID, ver
 	c.startLauncherConvergence(fetch.newer, goConfig.Steward.Upgrade.DesiredLauncherVersion, goConfig.Steward.Upgrade.AllowLauncherDowngrade)
 
 	return nil
+}
+
+// restartMonitors starts the module monitors for the resources of a new config
+// (Issue #2435), after a full stop of the ones a previous config started. A run
+// that re-applies the config in force must not call it. A client that became
+// report-only during the apply gets no monitors: EnterReportOnly stopped them.
+func (c *TransportClient) restartMonitors(ctx context.Context, executor *execution.Executor, resources []stewardconfig.ResourceConfig) {
+	if c.reportOnly.Load() {
+		return
+	}
+	if err := executor.StartMonitors(ctx, resources); err != nil {
+		c.logger.Warn("Failed to start module monitors after config sync", "error", logging.SanitizeLogValue(err.Error()))
+	}
+	// The switch can fall between the check above and the start.
+	if c.reportOnly.Load() {
+		executor.StopMonitors()
+	}
 }
 
 // applyConfigSettings puts the steward settings of a delivered config in force:
@@ -2606,7 +2631,7 @@ func (c *TransportClient) decodeVerifiedConfig(commandID, version string, config
 	if err := proto.Unmarshal(configData, &signedProtoConfig); err != nil {
 		c.logger.Error("Failed to unmarshal protobuf configuration",
 			"command_id", logging.SanitizeLogValue(commandID),
-			"version", version,
+			"version", logging.SanitizeLogValue(version),
 			"error", logging.SanitizeLogValue(err.Error()))
 		return nil, fmt.Errorf("failed to unmarshal protobuf config: %w", err)
 	}
@@ -2620,7 +2645,7 @@ func (c *TransportClient) decodeVerifiedConfig(commandID, version string, config
 	if signedProtoConfig.Signature == nil {
 		c.logger.Error("Configuration is not signed",
 			"command_id", logging.SanitizeLogValue(commandID),
-			"version", version)
+			"version", logging.SanitizeLogValue(version))
 		return nil, fmt.Errorf("configuration signature verification failed: missing signature")
 	}
 
@@ -2628,21 +2653,21 @@ func (c *TransportClient) decodeVerifiedConfig(commandID, version string, config
 	if err != nil {
 		c.logger.Error("Configuration signature verification failed",
 			"command_id", logging.SanitizeLogValue(commandID),
-			"version", version,
+			"version", logging.SanitizeLogValue(version),
 			"error", logging.SanitizeLogValue(err.Error()))
 		return nil, fmt.Errorf("configuration signature verification failed: %w", err)
 	}
 
 	c.logger.Info("Configuration signature verified",
 		"command_id", logging.SanitizeLogValue(commandID),
-		"version", version)
+		"version", logging.SanitizeLogValue(version))
 
 	// Convert protobuf to Go struct.
 	goConfig, err := stewardconfig.FromProto(unsignedProtoConfig)
 	if err != nil {
 		c.logger.Error("Failed to convert protobuf to Go struct",
 			"command_id", logging.SanitizeLogValue(commandID),
-			"version", version,
+			"version", logging.SanitizeLogValue(version),
 			"error", logging.SanitizeLogValue(err.Error()))
 		return nil, fmt.Errorf("failed to convert protobuf config: %w", err)
 	}
@@ -2672,27 +2697,30 @@ func (c *TransportClient) publishDNAAfterApply(ctx context.Context, configHash s
 	}
 }
 
-// GetConfiguration retrieves configuration from the controller via gRPC data plane.
-// Story #516: Uses DataPlaneSession.ReceiveConfig() over gRPC instead of raw QUIC streams.
-func (c *TransportClient) GetConfiguration(ctx context.Context, modules []string) ([]byte, string, error) {
+// GetConfiguration retrieves the configuration from the controller via the gRPC
+// data plane and verifies the signature of the transfer. A non-empty
+// heldContentID names the configuration the steward holds: when the controller
+// would serve that same one, nothing is transferred and the error is
+// ErrConfigUnchanged.
+func (c *TransportClient) GetConfiguration(ctx context.Context, heldContentID string) (*dpTypes.ConfigTransfer, error) {
 	if c.reportOnly.Load() {
-		return nil, "", ErrReportOnly
+		return nil, ErrReportOnly
 	}
 	c.logger.Info("Requesting configuration via gRPC data plane")
 
 	session := c.currentDataPlaneSession()
 	if session == nil || session.IsClosed() {
-		return nil, "", fmt.Errorf("data plane session not available")
+		return nil, fmt.Errorf("data plane session not available")
 	}
 
-	transfer, err := session.ReceiveConfig(ctx)
+	transfer, err := receiveConfig(ctx, session, heldContentID)
 	if err != nil {
 		c.HandleLockedDown(err)
-		return nil, "", fmt.Errorf("failed to receive configuration: %w", err)
+		return nil, fmt.Errorf("failed to receive configuration: %w", err)
 	}
 
 	if len(transfer.Signature) == 0 {
-		return nil, "", status.Error(codes.DataLoss, "config signature missing")
+		return nil, status.Error(codes.DataLoss, "config signature missing")
 	}
 	// Read the trust generation before building the verifier: a push that lands
 	// in between then shows up as a changed generation, never as a missed one.
@@ -2701,25 +2729,34 @@ func (c *TransportClient) GetConfiguration(ctx context.Context, modules []string
 	c.mu.RUnlock()
 	verifier := c.buildVerifierOnDemand()
 	if verifier == nil {
-		return nil, "", status.Error(codes.FailedPrecondition, "config signature verifier unavailable")
+		return nil, status.Error(codes.FailedPrecondition, "config signature verifier unavailable")
 	}
 	var sig signature.ConfigSignature
 	if err := json.Unmarshal(transfer.Signature, &sig); err != nil {
-		return nil, "", status.Error(codes.DataLoss, "config signature verification failed")
+		return nil, status.Error(codes.DataLoss, "config signature verification failed")
 	}
 	if err := verifier.Verify(transfer.Data, &sig); err != nil {
 		c.logger.Error("Config transfer signature verification failed",
-			"version", transfer.Version,
-			"error", err)
+			"version", logging.SanitizeLogValue(transfer.Version),
+			"error", logging.SanitizeLogValue(err.Error()))
 		c.refetchConfigWhenTrusted(trustGen)
-		return nil, "", status.Error(codes.DataLoss, "config signature verification failed")
+		return nil, status.Error(codes.DataLoss, "config signature verification failed")
 	}
 
 	c.logger.Info("Configuration received",
-		"version", transfer.Version,
+		"version", logging.SanitizeLogValue(transfer.Version),
 		"data_size", len(transfer.Data))
 
-	return transfer.Data, transfer.Version, nil
+	return transfer, nil
+}
+
+// receiveConfig asks the peer of session for the configuration, or for a
+// different one than heldContentID names when that is not empty.
+func receiveConfig(ctx context.Context, session dataplaneInterfaces.DataPlaneSession, heldContentID string) (*dpTypes.ConfigTransfer, error) {
+	if heldContentID == "" {
+		return session.ReceiveConfig(ctx)
+	}
+	return session.ReceiveConfigIfChanged(ctx, heldContentID)
 }
 
 // SendHeartbeat sends a heartbeat to the controller via the gRPC control plane provider.
@@ -2961,17 +2998,17 @@ func applyDriftModeDefault(mode stewardconfig.DriftMode) stewardconfig.DriftMode
 	return mode
 }
 
-// StartConvergenceLoop starts a background goroutine that re-converges against
-// the last-received cfg on a schedule driven by the cfg's converge_interval field.
+// StartConvergenceLoop starts a background goroutine that converges on a schedule
+// driven by the cfg's converge_interval field.
 //
 // The initial interval defaults to 30 minutes and is updated automatically
 // whenever a sync_config command delivers a cfg with a different converge_interval
 // value. The ticker is reset when the interval changes so that the new value
 // takes effect on the next tick.
 //
-// On each tick the loop calls TriggerConvergence, which re-applies the last
-// verified cfg using the unified execution engine. If no cfg has been received
-// yet the tick is skipped silently and the loop waits for the next interval.
+// On each tick the loop calls TriggerConvergence, which asks the controller for a
+// changed cfg and applies that, or else re-applies the last verified cfg, using
+// the unified execution engine.
 //
 // The loop stops when ctx is cancelled or Disconnect is called.
 func (c *TransportClient) StartConvergenceLoop(ctx context.Context) {
@@ -3030,24 +3067,21 @@ func (c *TransportClient) StartConvergenceLoop(ctx context.Context) {
 	}()
 }
 
-// TriggerConvergence re-applies the last configuration received from the controller.
+// TriggerConvergence runs one convergence: it asks the controller for a changed
+// configuration and applies that one, or else re-applies the last configuration
+// received from the controller.
 //
-// This is called both by the scheduled convergence loop and can be used directly
-// for immediate convergence outside the normal schedule (e.g. after reconnecting).
-// Returns nil without error if no cfg has been received yet. After the
-// controller removed the configuration that was in force, and until a
-// configuration is applied again, it pulls the configuration instead
-// (syncConfigNow), so a removal caused by a transient controller fault ends
-// within one convergence interval.
+// The scheduled convergence loop calls it on each tick. Returns nil without error
+// if there is no cfg to apply. A failed pull does not fail the run: the last
+// configuration stays in force and is applied.
 func (c *TransportClient) TriggerConvergence(ctx context.Context) error {
 	if c.reportOnly.Load() {
 		return nil
 	}
-	run, err := c.convergeLastConfig(ctx)
-	if run.refetch {
-		c.logger.Info(logRefetchRemovedConfig)
-		return c.syncConfigNow(ctx, "convergence-refetch", nil)
+	if ended, err := c.pullScheduledConfig(ctx); ended {
+		return err
 	}
+	run, err := c.convergeLastConfig(ctx)
 	if err != nil || !run.applied {
 		return err
 	}
@@ -3056,10 +3090,9 @@ func (c *TransportClient) TriggerConvergence(ctx context.Context) error {
 }
 
 // convergenceRun is what the locked part of a convergence tick leaves to the
-// rest of the tick: whether to pull the configuration again, or the
-// generation and the upgrade declarations of the config it applied.
+// rest of the tick: the generation and the upgrade declarations of the config
+// it applied.
 type convergenceRun struct {
-	refetch bool
 	applied bool
 	gen     uint64
 	upgrade stewardconfig.UpgradeConfig
@@ -3068,10 +3101,9 @@ type convergenceRun struct {
 // convergeLastConfig is the locked part of a convergence run against the last
 // stored config: the apply, its status publish and the observation of its
 // launcher declaration, holding configApplyMu so no config sync or removal is
-// applied meanwhile. With no config stored it reports whether the controller
-// removed the one that was in force (refetch).
+// applied meanwhile.
 func (c *TransportClient) convergeLastConfig(ctx context.Context) (convergenceRun, error) {
-	if !c.lockConfigApply() {
+	if c.lockConfigApply() != nil {
 		return convergenceRun{}, nil
 	}
 	defer c.configApplyMu.Unlock()
@@ -3083,9 +3115,6 @@ func (c *TransportClient) convergeLastConfig(ctx context.Context) (convergenceRu
 	c.lastConfigMu.RUnlock()
 
 	if len(lastCfg) == 0 {
-		if c.configRemoved {
-			return convergenceRun{refetch: true}, nil
-		}
 		c.logger.Info("No configuration available yet, skipping convergence run")
 		return convergenceRun{}, nil
 	}

@@ -5,6 +5,7 @@ package timeseries
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -37,15 +38,19 @@ func LogStoreContract(t *testing.T, open func(t *testing.T, limits LogLimits) Lo
 		{"through", c.through},
 		{"unknown steward", c.unknownSteward},
 		{"entry limit", c.entryLimit},
+		{"entry limit of one", c.entryLimitOfOne},
 		{"byte limit", c.byteLimit},
 		{"entries over the byte limit", c.oversized},
 		{"age limit", c.ageLimit},
+		{"age limit of held records", c.expiresWhileHeld},
 		{"limits remove the oldest of every tenant", c.limitAcrossTenants},
+		{"limit within one time", c.limitWithinOneTime},
 		{"batch over the limit", c.oversizedBatch},
 		{"lowered limits reach every source", c.loweredLimits},
 		{"invalid batches", c.invalidBatches},
 		{"invalid queries", c.invalidQueries},
 		{"concurrent appends", c.concurrentAppends},
+		{"two stores on the same data", c.twoStores},
 		{"cancelled context", c.cancelledContext},
 	} {
 		t.Run(test.name, test.run)
@@ -288,17 +293,40 @@ func (c *logContract) orderAndLimit(t *testing.T) {
 
 func (c *logContract) filters(t *testing.T) {
 	store, id := c.open(t, DefaultLogLimits()), c.steward("filters")
-	entries := c.entries(48, func(i int, e *LogEntry) {
+	entries := c.filterEntries()
+	c.append(t, store, id, entries...)
+	c.append(t, store, c.steward("filters-other"), entries...)
+
+	for name, q := range filterQueries(entries) {
+		t.Run(name, func(t *testing.T) {
+			q.StewardID = id
+			want := []LogEntry{}
+			for _, e := range newest(entries) {
+				if matches(q, e) {
+					want = append(want, e)
+				}
+			}
+			assert.Equal(t, messages(want), messages(c.query(t, store, q)))
+			q.Limit = 2
+			assert.Equal(t, messages(want[:min(2, len(want))]), messages(c.query(t, store, q)))
+		})
+	}
+}
+
+// filterEntries are records that mix the values of every field that a query filters.
+func (c *logContract) filterEntries() []LogEntry {
+	return c.entries(48, func(i int, e *LogEntry) {
 		e.TenantID = []string{"tenant-a", "tenant-b", "tenant-c"}[i%3]
 		e.Source = []LogSource{LogSourceSteward, LogSourceLauncher, LogSourceEvent}[i/3%3]
 		e.Kind = []LogKind{LogKindEntry, LogKindGap}[i%2]
 		e.Level = []string{"info", "error"}[i/2%2]
 		e.Component = []string{"dna", "transport", ""}[i/5%3]
 	})
-	c.append(t, store, id, entries...)
-	c.append(t, store, c.steward("filters-other"), entries...)
+}
 
-	for name, q := range map[string]LogQuery{
+// filterQueries has a query for every filter.
+func filterQueries(entries []LogEntry) map[string]LogQuery {
+	return map[string]LogQuery{
 		"none":           {},
 		"tenant":         {TenantIDs: []string{"tenant-b"}},
 		"tenants":        {TenantIDs: []string{"tenant-b", "tenant-c", "tenant-x"}},
@@ -316,19 +344,6 @@ func (c *logContract) filters(t *testing.T) {
 		"all": {TenantIDs: []string{"tenant-a", "tenant-b"}, Sources: []LogSource{LogSourceSteward, LogSourceEvent},
 			Kinds: []LogKind{LogKindEntry}, Levels: []string{"info"}, Components: []string{"dna", "transport"},
 			Since: entries[3].Time, Until: entries[40].Time},
-	} {
-		t.Run(name, func(t *testing.T) {
-			q.StewardID = id
-			want := []LogEntry{}
-			for _, e := range newest(entries) {
-				if matches(q, e) {
-					want = append(want, e)
-				}
-			}
-			assert.Equal(t, messages(want), messages(c.query(t, store, q)))
-			q.Limit = 2
-			assert.Equal(t, messages(want[:min(2, len(want))]), messages(c.query(t, store, q)))
-		})
 	}
 }
 
@@ -428,13 +443,15 @@ func (c *logContract) entryLimit(t *testing.T) {
 		before = held
 	}
 	untouched()
+}
 
-	one := limits
-	one.MaxEntries = 1
-	store, id = c.open(t, one), c.steward("entry-limit-one")
-	for i := range all[:5] {
-		c.append(t, store, id, c.entry(uint64(i))) // #nosec G115 -- small test numbers
-		_, held := c.requireWithin(t, store, id, LogSourceSteward, one)
+func (c *logContract) entryLimitOfOne(t *testing.T) {
+	limits := DefaultLogLimits()
+	limits.MaxEntries = 1
+	store, id := c.open(t, limits), c.steward("entry-limit-one")
+	for seq := range uint64(5) {
+		c.append(t, store, id, c.entry(seq))
+		_, held := c.requireWithin(t, store, id, LogSourceSteward, limits)
 		require.Len(t, held, 1)
 	}
 }
@@ -495,11 +512,14 @@ func (c *logContract) ageLimit(t *testing.T) {
 	assert.Equal(t, []LogEntry{fresh, old}, held)
 	assert.Equal(t, expired.Time, status.RemovedThrough)
 	untouched()
+}
 
-	// A record that expires while it is held is not returned, also before the next
-	// write removes it.
+// expiresWhileHeld checks that a record that expires while it is held is not
+// returned, also before the next write removes it.
+func (c *logContract) expiresWhileHeld(t *testing.T) {
+	limits := DefaultLogLimits()
 	limits.MaxAge = 2 * time.Second
-	store, id = c.open(t, limits), c.steward("age-limit-held")
+	store, id := c.open(t, limits), c.steward("age-limit-held")
 	short := c.entry(1)
 	short.Received = time.Now().Add(-limits.MaxAge + 500*time.Millisecond)
 	c.append(t, store, id, short)
@@ -507,8 +527,10 @@ func (c *logContract) ageLimit(t *testing.T) {
 		return time.Now().After(short.Received.Add(limits.MaxAge))
 	}, 10*time.Second, 50*time.Millisecond)
 	assert.Empty(t, c.query(t, store, LogQuery{StewardID: id}))
+	gone := map[LogSource]LogSourceStatus{LogSourceSteward: {RemovedThrough: short.Time}}
+	assert.Equal(t, gone, c.status(t, store, id), "the status says what a query returns")
 	require.NoError(t, store.Append(context.Background(), LogBatch{StewardID: id}))
-	assert.Equal(t, map[LogSource]LogSourceStatus{LogSourceSteward: {RemovedThrough: short.Time}}, c.status(t, store, id))
+	assert.Equal(t, gone, c.status(t, store, id))
 }
 
 func (c *logContract) limitAcrossTenants(t *testing.T) {
@@ -522,6 +544,34 @@ func (c *logContract) limitAcrossTenants(t *testing.T) {
 	}
 	status, held := c.requireWithin(t, store, id, LogSourceSteward, limits)
 	requireNewest(t, all, held, status)
+}
+
+// limitWithinOneTime makes a limit cut through records that have one time, and in pairs
+// one sequence, and that belong to several tenants. Which record of a pair goes first is
+// not defined, but the sequences that are held are the highest ones.
+func (c *logContract) limitWithinOneTime(t *testing.T) {
+	limits := DefaultLogLimits()
+	limits.MaxEntries = 30
+	store, id := c.open(t, limits), c.steward("limit-one-time")
+	all := c.entries(100, func(i int, e *LogEntry) {
+		e.Time, e.Seq = c.now, uint64(i/2) // #nosec G115 -- small test numbers
+		e.Kind = []LogKind{LogKindEntry, LogKindGap}[i%2]
+		e.TenantID = fmt.Sprintf("tenant-%d", i%3)
+	})
+	stored := 0
+	for batch := range slices.Chunk(all, 13) {
+		c.append(t, store, id, batch...)
+		stored += len(batch)
+		status, held := c.requireWithin(t, store, id, LogSourceSteward, limits)
+		require.GreaterOrEqual(t, len(held), min(stored, 27))
+		distinct := map[string]bool{}
+		for i, e := range held {
+			require.Equal(t, uint64((stored-1-i)/2), e.Seq, "the lowest sequences must go first") // #nosec G115 -- small test numbers
+			distinct[e.Message] = true
+		}
+		require.Len(t, distinct, len(held))
+		require.Equal(t, stored > 30, status.RemovedThrough.Equal(c.now))
+	}
 }
 
 func (c *logContract) oversizedBatch(t *testing.T) {
@@ -558,33 +608,38 @@ func (c *logContract) loweredLimits(t *testing.T) {
 	}
 }
 
+// logContractContent stands for the text of a steward, which no error may repeat.
+const logContractContent = "text-of-the-steward"
+
+// invalidLogBatches turn a valid batch into one that must be refused.
+var invalidLogBatches = map[string]func(b *LogBatch){
+	"no steward":        func(b *LogBatch) { b.StewardID = "" },
+	"long steward":      func(b *LogBatch) { b.StewardID = strings.Repeat("x", MaxLogIDLength+1) },
+	"no tenant":         func(b *LogBatch) { b.Entries[1].TenantID = "" },
+	"NUL in tenant":     func(b *LogBatch) { b.Entries[1].TenantID = logContractContent + "\x00" },
+	"no source":         func(b *LogBatch) { b.Entries[1].Source = "" },
+	"unknown source":    func(b *LogBatch) { b.Entries[1].Source = logContractContent },
+	"unknown kind":      func(b *LogBatch) { b.Entries[1].Kind = logContractContent },
+	"long epoch":        func(b *LogBatch) { b.Entries[1].Epoch = strings.Repeat(logContractContent, MaxLogIDLength) },
+	"NUL in epoch":      func(b *LogBatch) { b.Entries[1].Epoch = logContractContent + "\x00" },
+	"no time":           func(b *LogBatch) { b.Entries[1].Time = time.Time{} },
+	"time before range": func(b *LogBatch) { b.Entries[1].Time = time.Date(-5, 1, 1, 0, 0, 0, 0, time.UTC) },
+	"time after range":  func(b *LogBatch) { b.Entries[1].Time = time.Date(10_000, 1, 1, 0, 0, 0, 0, time.UTC) },
+	"no received":       func(b *LogBatch) { b.Entries[1].Received = time.Time{} },
+	"unknown through":   func(b *LogBatch) { b.Through = map[LogSource]time.Time{logContractContent: time.Now()} },
+	"through too late":  func(b *LogBatch) { b.Through[LogSourceSteward] = time.Date(10_000, 1, 1, 0, 0, 0, 0, time.UTC) },
+}
+
 func (c *logContract) invalidBatches(t *testing.T) {
 	store, id := c.open(t, DefaultLogLimits()), c.steward("invalid")
-	const secret = "s3cret-content"
-	for name, change := range map[string]func(b *LogBatch){
-		"no steward":        func(b *LogBatch) { b.StewardID = "" },
-		"long steward":      func(b *LogBatch) { b.StewardID = strings.Repeat("x", MaxLogIDLength+1) },
-		"no tenant":         func(b *LogBatch) { b.Entries[1].TenantID = "" },
-		"NUL in tenant":     func(b *LogBatch) { b.Entries[1].TenantID = secret + "\x00" },
-		"no source":         func(b *LogBatch) { b.Entries[1].Source = "" },
-		"unknown source":    func(b *LogBatch) { b.Entries[1].Source = secret },
-		"unknown kind":      func(b *LogBatch) { b.Entries[1].Kind = secret },
-		"long epoch":        func(b *LogBatch) { b.Entries[1].Epoch = strings.Repeat(secret, MaxLogIDLength) },
-		"NUL in epoch":      func(b *LogBatch) { b.Entries[1].Epoch = secret + "\x00" },
-		"no time":           func(b *LogBatch) { b.Entries[1].Time = time.Time{} },
-		"time before range": func(b *LogBatch) { b.Entries[1].Time = time.Date(-5, 1, 1, 0, 0, 0, 0, time.UTC) },
-		"time after range":  func(b *LogBatch) { b.Entries[1].Time = time.Date(10_000, 1, 1, 0, 0, 0, 0, time.UTC) },
-		"no received":       func(b *LogBatch) { b.Entries[1].Received = time.Time{} },
-		"unknown through":   func(b *LogBatch) { b.Through = map[LogSource]time.Time{secret: c.now} },
-		"through too late":  func(b *LogBatch) { b.Through[LogSourceSteward] = time.Date(10_000, 1, 1, 0, 0, 0, 0, time.UTC) },
-	} {
+	for name, change := range invalidLogBatches {
 		t.Run(name, func(t *testing.T) {
-			entries := c.entries(2, func(_ int, e *LogEntry) { e.Message = secret })
+			entries := c.entries(2, func(_ int, e *LogEntry) { e.Message = logContractContent })
 			batch := LogBatch{StewardID: id, Entries: entries, Through: map[LogSource]time.Time{LogSourceSteward: c.now}}
 			change(&batch)
 			err := store.Append(context.Background(), batch)
 			require.ErrorIs(t, err, ErrInvalidLogEntry)
-			assert.NotContains(t, err.Error(), secret)
+			assert.NotContains(t, err.Error(), logContractContent)
 			assert.Empty(t, c.query(t, store, LogQuery{StewardID: id}), "nothing of the batch is stored")
 			assert.Empty(t, c.status(t, store, id))
 		})
@@ -606,39 +661,105 @@ func (c *logContract) invalidQueries(t *testing.T) {
 			assert.Nil(t, entries)
 		})
 	}
+	for _, id := range []string{"", "s\x00", strings.Repeat("s", MaxLogIDLength+1)} {
+		_, err := store.Status(context.Background(), id)
+		require.ErrorIs(t, err, ErrInvalidLogQuery)
+	}
+}
+
+// requireConcurrently runs write for each writer at the same time.
+func requireConcurrently(t *testing.T, writers int, write func(writer int) error) {
+	t.Helper()
+	var wg sync.WaitGroup
+	errs := make([]error, writers)
+	for w := range writers {
+		wg.Go(func() { errs[w] = write(w) })
+	}
+	wg.Wait()
+	for _, err := range errs {
+		require.NoError(t, err)
+	}
+}
+
+// requireDistinct checks that a record that two writers sent is stored once.
+func requireDistinct(t *testing.T, held []LogEntry) {
+	t.Helper()
+	seen := map[uint64]bool{}
+	for _, e := range held {
+		require.False(t, seen[e.Seq], "a record that two writers sent is stored once")
+		seen[e.Seq] = true
+	}
 }
 
 func (c *logContract) concurrentAppends(t *testing.T) {
 	const writers, batches, size = 8, 12, 10
 	limits := DefaultLogLimits()
-	limits.MaxEntries = 300
+	limits.MaxEntries = 100 // of the 240 different records of each source
 	store, id := c.open(t, limits), c.steward("concurrent")
-	var wg sync.WaitGroup
-	errs := make(chan error, writers*batches)
-	for w := range writers {
-		wg.Go(func() {
-			for b := range batches {
-				// Two writers send the same records, as a steward does that sends again.
-				entries := c.entries(size, func(i int, e *LogEntry) {
-					e.Seq = uint64(w/2*1000 + b*size + i) // #nosec G115 -- small test numbers
-					e.Time = c.now.Add(time.Duration(e.Seq) * time.Millisecond)
-					e.Source = []LogSource{LogSourceSteward, LogSourceEvent}[(w+i)%2]
-				})
-				errs <- store.Append(context.Background(), LogBatch{StewardID: id, Entries: entries,
-					Through: map[LogSource]time.Time{LogSourceLauncher: entries[0].Time}})
+	requireConcurrently(t, writers, func(w int) error {
+		for b := range batches {
+			// Two writers send the same records, as a steward does that sends again.
+			entries := c.entries(size, func(i int, e *LogEntry) {
+				e.Seq = uint64(w/2*1000 + b*size + i) // #nosec G115 -- small test numbers
+				e.Time = c.now.Add(time.Duration(e.Seq) * time.Millisecond)
+				e.Source = []LogSource{LogSourceSteward, LogSourceEvent}[i%2]
+			})
+			if err := store.Append(context.Background(), LogBatch{StewardID: id, Entries: entries,
+				Through: map[LogSource]time.Time{LogSourceLauncher: entries[0].Time}}); err != nil {
+				return err
 			}
-		})
-	}
-	wg.Wait()
-	close(errs)
-	for err := range errs {
-		require.NoError(t, err)
-	}
+		}
+		return nil
+	})
 	for _, source := range []LogSource{LogSourceSteward, LogSourceEvent} {
-		c.requireWithin(t, store, id, source, limits)
+		status, held := c.requireWithin(t, store, id, source, limits)
+		assert.False(t, status.RemovedThrough.IsZero(), "the limit must have removed records")
+		requireDistinct(t, held)
 	}
 	assert.Equal(t, c.now.Add((writers/2-1)*1000*time.Millisecond+(batches-1)*size*time.Millisecond),
 		c.status(t, store, id)[LogSourceLauncher].Through)
+}
+
+// twoStores writes one steward's log through two stores at the same time, as two nodes
+// do, while a limit removes records and each store purges what expired: the first
+// Append of a store runs a purge of all stewards.
+// appendBatches writes 25 batches of the records of one writer.
+func (c *logContract) appendBatches(store LogStore, stewardID string, writer int) error {
+	for b := range 25 {
+		entries := c.entries(10, func(i int, e *LogEntry) {
+			e.Epoch, e.Seq = fmt.Sprint(writer), uint64(b*10+i) // #nosec G115 -- small test numbers
+			e.Time = c.now.Add(time.Duration(e.Seq) * time.Millisecond)
+			e.TenantID = fmt.Sprintf("tenant-%d", i%2)
+		})
+		if err := store.Append(context.Background(), LogBatch{StewardID: stewardID, Entries: entries}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *logContract) twoStores(t *testing.T) {
+	id := c.steward("two-stores")
+	c.append(t, c.open(t, DefaultLogLimits()), id, c.entries(500, func(i int, e *LogEntry) {
+		e.Epoch, e.Received = "old", c.now.Add(-2*time.Hour+time.Duration(i)*time.Millisecond)
+	})...)
+	limits := DefaultLogLimits()
+	limits.MaxEntries, limits.MaxAge = 100, time.Hour
+	stores := []LogStore{c.open(t, limits), c.open(t, limits)}
+	if len(c.status(t, stores[0], id)) == 0 {
+		t.Log("each open gives another store: there are no two stores on the same data")
+		return
+	}
+	requireConcurrently(t, len(stores), func(n int) error {
+		// A steward of its own first, so that the purge finds the other's records.
+		own := LogBatch{StewardID: fmt.Sprintf("%s-%d", id, n), Entries: c.entries(1, nil)}
+		return errors.Join(stores[n].Append(context.Background(), own), c.appendBatches(stores[n], id, n))
+	})
+	for _, store := range stores {
+		status, held := c.requireWithin(t, store, id, LogSourceSteward, limits)
+		assert.GreaterOrEqual(t, len(held), 90)
+		assert.False(t, status.RemovedThrough.IsZero())
+	}
 }
 
 func (c *logContract) cancelledContext(t *testing.T) {
