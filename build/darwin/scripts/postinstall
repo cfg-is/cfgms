@@ -14,8 +14,9 @@
 # Plist format (Apple XML plist <dict>):
 #   REGTOKEN       — required; one-time registration token from the controller.
 #                    Consumed: removed from the plist after a successful install.
-#   CA_FINGERPRINT — optional; SHA-256 hex fingerprint for private-CA TOFU
-#   CA_CERT_PATH   — optional; path to controller CA cert PEM for private-CA installs
+#   CA_FINGERPRINT — optional; SHA-256 hex fingerprint; the cert at CA_CERT_PATH is checked against it
+#   CA_CERT_PATH   — path to the controller CA cert PEM; needed unless this Mac already
+#                    has the controller CA cert
 #
 # CFGMS_INSTALL_PREFIX — optional; prefix for the installed binary path (tests only)
 

@@ -12,9 +12,10 @@
 #   changes_result  needs.changes.result of cross-platform-build-pr.yml
 #   leg_output      the change-filter output for this leg: needs.changes.outputs.macos
 #                   for a macOS leg, needs.changes.outputs.win_<leg> for a
-#                   Windows leg (may be empty)
+#                   Windows leg, needs.changes.outputs.live_launcher for a live
+#                   launcher job (may be empty)
 #   leg_result      needs.<leg>.result
-#   label           optional, for messages only: macOS (default) or Windows
+#   label           optional, for messages only: macOS (default), Windows or Linux
 #
 # Exit codes:
 #   0  the leg result is acceptable
@@ -23,8 +24,10 @@
 # The macOS legs are skipped on a pull request that does not touch the macOS
 # package closure (scripts/macos-pr-filter.sh); each Windows leg is skipped on
 # a pull request that does not touch its own GOOS=windows closure
-# (scripts/windows-pr-filter.sh). Neither runs in the merge queue, so a skipped
-# leg is only believable when `changes` succeeded AND the leg's output is
+# (scripts/windows-pr-filter.sh); the three live launcher jobs are skipped on a
+# pull request that changes no launcher or install code
+# (scripts/live-launcher-pr-filter.sh). None of them runs in the merge queue,
+# so a skipped leg is only believable when `changes` succeeded AND the leg's output is
 # exactly `false`. An empty or unexpected output, a failed `changes` job, or a
 # failed/cancelled leg is rejected. A leg that ran and succeeded is accepted
 # whatever the output says.

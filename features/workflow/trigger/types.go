@@ -210,10 +210,12 @@ type ScheduleConfig struct {
 	// Jitter adds randomness to execution time (in seconds)
 	Jitter int `json:"jitter,omitempty" yaml:"jitter,omitempty"`
 
-	// LastExecution records the last execution time
+	// LastExecution is when the schedule last started a run; reads take it from the
+	// trigger's stored fire history
 	LastExecution *time.Time `json:"last_execution,omitempty" yaml:"last_execution,omitempty"`
 
-	// NextExecution predicts the next execution time
+	// NextExecution is the next time the schedule is due. Reads compute it
+	// (Scheduler.AnsweredSchedule); a value sent or stored is never answered by them
 	NextExecution *time.Time `json:"next_execution,omitempty" yaml:"next_execution,omitempty"`
 }
 
@@ -740,6 +742,10 @@ type Scheduler interface {
 
 	// UnscheduleWorkflow removes a scheduled workflow
 	UnscheduleWorkflow(ctx context.Context, triggerID string) error
+
+	// AnsweredSchedule returns a copy of the trigger's schedule with NextExecution set to
+	// the next time after now it is due, nil when there is none
+	AnsweredSchedule(trigger *Trigger, now time.Time) *ScheduleConfig
 
 	// Start starts the scheduler
 	Start(ctx context.Context) error

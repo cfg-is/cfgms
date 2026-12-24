@@ -92,7 +92,7 @@ func TestCallersStoppedByPublish_CycleOfNamesEnds(t *testing.T) {
 	w.publishedCalling(t, "ping", "1.0.0", "p1", "child")
 	w.publishedCalling(t, "pong", "1.0.0", "p1", "child")
 	ping2 := w.publishedCalling(t, "ping", "2.0.0", "p1", "pong")
-	require.NoError(t, w.store.DeprecateWorkflow(context.Background(), "ping", ping2.SemanticVersion, "for now"))
+	require.NoError(t, w.store.DeprecateWorkflow(context.Background(), "ping", ping2.SemanticVersion, "superseded by pong 2.0.0"))
 	w.publishedCalling(t, "pong", "2.0.0", "p1", "ping")
 	w.put(t, "leaf", "2.0.0", "p1")
 

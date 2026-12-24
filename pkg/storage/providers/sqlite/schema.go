@@ -1029,6 +1029,7 @@ func initializeSchema(ctx context.Context, db *sql.DB) error {
 			basic_pass_ref   TEXT NOT NULL DEFAULT '',
 			payload          BLOB NOT NULL DEFAULT ''
 		)`,
+		createTriggerScheduleClaims,
 		`CREATE INDEX IF NOT EXISTS idx_triggers_tenant_id ON triggers(tenant_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_triggers_type      ON triggers(type)`,
 		`CREATE INDEX IF NOT EXISTS idx_triggers_status    ON triggers(status)`,

@@ -798,7 +798,8 @@ func (p *Provider) dialInitial() error {
 }
 
 // dialAndOpenStream creates a new gRPC client connection over QUIC and opens the
-// ControlChannel bidi stream. On failure, any partially created connection is closed.
+// ControlChannel bidi stream. On failure, or when the provider was stopped meanwhile, the
+// new connection is closed.
 func (p *Provider) dialAndOpenStream() error {
 	// Check context before attempting to dial
 	select {
@@ -846,6 +847,13 @@ func (p *Provider) dialAndOpenStream() error {
 	p.declareCapabilitiesOnStream(stream)
 
 	p.sendMu.Lock()
+	// Stop cancels p.ctx before it closes the published connection under sendMu. A
+	// connection published after that would never be closed.
+	if err := p.ctx.Err(); err != nil {
+		p.sendMu.Unlock()
+		_ = conn.Close()
+		return err
+	}
 	p.grpcConn = conn
 	p.grpcClient = transportpb.NewStewardTransportClient(conn)
 	p.controlStream = stream
@@ -1593,7 +1601,7 @@ func (p *Provider) handleCommand(handler pendingcmd.Handler, sc *types.SignedCom
 			}
 		}
 	}()
-	if err := handler(p.ctx, sc); err != nil {
+	if err := pendingcmd.Deliver(p.ctx, handler, sc); err != nil {
 		p.logger.Error("command handler error",
 			"command_id", logging.SanitizeLogValue(sc.Command.ID),
 			"error", logging.SanitizeLogValue(err.Error()))

@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A schedule does not fire again when another controller node takes over the scheduler, for
+  example when the leading node restarts (Epic #6490). The node that fires claims the due time
+  in the trigger store first (new table `cfgms_trigger_schedule_claims`, migration 022). The
+  next node still fires, late, a due time that no node claimed, when it had armed the schedule
+  before that time. While nodes of the previous release still run, a takeover can fire the
+  last due time again.
+- A schedule runs only at the times it names. A cron expression whose next date is more than a
+  year away (`0 0 29 2 *`) ran every hour until then; it now waits for its date, and one whose
+  date never comes (`0 0 31 2 *`) is refused.
+- Every controller node answers when a trigger's schedule is due next
+  (`schedule.next_execution`), also before its first run, and when it last started a run
+  (`schedule.last_execution`); `cfg workflow trigger list` and `show` and the web trigger
+  list show the next run (Epic #6490). Before, only the node that had fired the schedule
+  answered them.
 - Publishing a workflow names the published callers it stops, before the tap (Epic #6490).
   When a version is published again with other workflow bindings, `publish/begin` returns
   `stopped_callers`: the published workflows of the tenant that bind it, directly or through

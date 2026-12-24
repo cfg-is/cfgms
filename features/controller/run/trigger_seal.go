@@ -57,6 +57,7 @@ type sealedTriggerStore struct {
 
 var (
 	_ business.TriggerStateUpdater      = (*sealedTriggerStore)(nil)
+	_ business.TriggerScheduleClaimer   = (*sealedTriggerStore)(nil)
 	_ business.TriggerConditionalStorer = (*sealedTriggerStore)(nil)
 	_ business.TriggerInserter          = (*sealedTriggerStore)(nil)
 )
@@ -106,6 +107,16 @@ func (s *sealedTriggerStore) UpdateTriggerState(ctx context.Context, id string, 
 		return false, errTriggerStoreLacks
 	}
 	return updater.UpdateTriggerState(ctx, id, expectedUpdatedAt, status, payload, newUpdatedAt)
+}
+
+// ClaimScheduleDue implements business.TriggerScheduleClaimer. A claim holds no
+// configuration.
+func (s *sealedTriggerStore) ClaimScheduleDue(ctx context.Context, triggerID string, due, through time.Time) (bool, time.Time, error) {
+	claimer, ok := s.TriggerStore.(business.TriggerScheduleClaimer)
+	if !ok {
+		return false, time.Time{}, errTriggerStoreLacks
+	}
+	return claimer.ClaimScheduleDue(ctx, triggerID, due, through)
 }
 
 // StoreTriggerIfUnchanged implements business.TriggerConditionalStorer.

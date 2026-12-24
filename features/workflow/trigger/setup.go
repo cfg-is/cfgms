@@ -518,7 +518,7 @@ func (tm *TriggerManagerImpl) claimTriggerLocked(ctx context.Context, triggerID 
 	if err := tm.replaceTriggerLocked(ctx, base, next, claim); err != nil {
 		return nil, err
 	}
-	return readCopy(next), nil
+	return tm.answeredCopy(next), nil
 }
 
 // claimedCopy is existing as claimed by principal at now with req applied.

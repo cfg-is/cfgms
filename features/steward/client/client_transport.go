@@ -1382,15 +1382,115 @@ func (c *TransportClient) receiveCommand(
 	dispatch func(context.Context, *cpTypes.SignedCommand) error,
 ) error {
 	attempt := func() error { return c.attemptCommand(ctx, sc, dispatch) }
-	err := attempt()
-	var refused *commands.SignatureCheckError
-	if errors.As(err, &refused) {
-		err = c.retryAfterSigningPush(ctx, sc, refused, attempt)
-	}
+	err := c.checkInStreamOrder(ctx, sc, attempt)
 	if err != nil {
+		// Before the report: a slow control channel must not hold up a later push.
+		sc.Position.EndPush()
 		c.reportRejection(ctx, sc, err)
 	}
 	return err
+}
+
+// checkInStreamOrder checks one command against the state that the signing certificate
+// pushes before it on the control stream leave behind. A push waits for them and is then
+// checked once. Any other command is checked at once, and one more time after them when
+// its signature did not verify.
+//
+// A command has no stream position when it was received in report-only, where no push is
+// accepted, or did not come from a control plane provider. retryAfterSigningPush orders
+// those by their first failed check.
+func (c *TransportClient) checkInStreamOrder(ctx context.Context, sc *cpTypes.SignedCommand, attempt func() error) error {
+	if sc.Position != nil {
+		return c.checkAtPosition(ctx, sc, attempt)
+	}
+	err := attempt()
+	var refused *commands.SignatureCheckError
+	if errors.As(err, &refused) {
+		return c.retryAfterSigningPush(ctx, sc, refused, attempt)
+	}
+	return err
+}
+
+// checkAtPosition checks a command that has a stream position. A waiting push holds no
+// term reservation, which would refuse other commands: the attempt after the wait
+// includes the term fence.
+func (c *TransportClient) checkAtPosition(ctx context.Context, sc *cpTypes.SignedCommand, attempt func() error) error {
+	isPush := sc.Command.Type == cpTypes.CommandPushSigningCert
+	if isPush {
+		c.awaitEarlierPushes(ctx, sc)
+	}
+	// Also for a command that did not wait itself: it can have been held behind one that did.
+	if c.dropsReceivedCommands(ctx) {
+		return fmt.Errorf("%w: the client stopped before the command was checked", commands.ErrUnauthenticatedCommand)
+	}
+	err := attempt()
+	var refused *commands.SignatureCheckError
+	if isPush || !errors.As(err, &refused) {
+		return err
+	}
+	return c.recheckAfterEarlierPushes(ctx, sc, refused, attempt)
+}
+
+// recheckAfterEarlierPushes gives a command that failed the signature check one more
+// attempt after the pushes that came before it. The attempt can only have another result
+// when one of them replaced the verifier since the failed check read it.
+func (c *TransportClient) recheckAfterEarlierPushes(
+	ctx context.Context,
+	sc *cpTypes.SignedCommand,
+	refused *commands.SignatureCheckError,
+	attempt func() error,
+) error {
+	c.awaitEarlierPushes(ctx, sc)
+	_, verifierChanged := refused.SigningPush()
+	if !verifierChanged || c.dropsReceivedCommands(ctx) {
+		return refused
+	}
+	return attempt()
+}
+
+// dropsReceivedCommands reports whether a command that was received before must no longer
+// run. The control plane drops commands from the moment the client is report-only, but
+// only on receipt.
+func (c *TransportClient) dropsReceivedCommands(ctx context.Context) bool {
+	return ctx.Err() != nil || c.reportOnly.Load()
+}
+
+// awaitEarlierPushes blocks until every push that came before sc on the control stream
+// has ended, the time limit is reached or ctx ends. It does not wait when
+// maxSigningPushWaiters commands do.
+func (c *TransportClient) awaitEarlierPushes(ctx context.Context, sc *cpTypes.SignedCommand) {
+	earlierEnded := sc.Position.EarlierPushesEnded()
+	select {
+	case <-earlierEnded:
+		return
+	default:
+	}
+	_, leave, ok := c.signingPushWaiters.join()
+	if !ok {
+		c.logger.Warn("Too many commands wait for signing certificate pushes; checking this one now",
+			"command_id", logging.SanitizeLogValue(sc.Command.ID))
+		return
+	}
+	defer leave()
+	c.logger.Info("Command waits for the signing certificate pushes that came before it",
+		"command_id", logging.SanitizeLogValue(sc.Command.ID),
+		"command_type", logging.SanitizeLogValue(string(sc.Command.Type)))
+
+	ctx, cancel := context.WithTimeout(ctx, c.signingPushWaitLimit())
+	defer cancel()
+	select {
+	case <-earlierEnded:
+	case <-ctx.Done():
+		c.logger.Warn("Signing certificate pushes that came before a command did not end while it waited",
+			"command_id", logging.SanitizeLogValue(sc.Command.ID))
+	}
+}
+
+func (c *TransportClient) signingPushWaitLimit() time.Duration {
+	if c.signingPushWait == 0 {
+		return defaultSigningPushWait
+	}
+	return c.signingPushWait
 }
 
 // attemptCommand runs the fence check and the dispatch for one command, once. It
@@ -1431,8 +1531,8 @@ const (
 	maxSigningPushWaiters = 8
 )
 
-// retryAfterSigningPush gives a command that failed the signature check one more
-// attempt when a signing certificate push can have changed the result. A command
+// retryAfterSigningPush gives a command without a stream position that failed the
+// signature check one more attempt when a signing certificate push can have changed the result. A command
 // signed with a certificate that is still being applied arrives as badly signed, and
 // the controller does not send a refused command again.
 //
@@ -1481,11 +1581,7 @@ func (c *TransportClient) retryAfterSigningPush(
 // awaitSigningPush blocks until it is the command's turn and no signing certificate
 // push is in progress. It reports false when the time limit or ctx ended the wait.
 func (c *TransportClient) awaitSigningPush(ctx context.Context, turn <-chan struct{}, refused *commands.SignatureCheckError) bool {
-	limit := c.signingPushWait
-	if limit == 0 {
-		limit = defaultSigningPushWait
-	}
-	ctx, cancel := context.WithTimeout(ctx, limit)
+	ctx, cancel := context.WithTimeout(ctx, c.signingPushWaitLimit())
 	defer cancel()
 
 	for next := turn; next != nil; next, _ = refused.SigningPush() {
@@ -1499,7 +1595,8 @@ func (c *TransportClient) awaitSigningPush(ctx context.Context, turn <-chan stru
 }
 
 // signingPushQueue holds the waiting commands in the order they joined. The turn of the
-// first one has come.
+// first one has come. A command with a stream position joins only to be counted: its
+// position orders it, not its turn.
 type signingPushQueue struct {
 	mu    sync.Mutex
 	turns []chan struct{}
