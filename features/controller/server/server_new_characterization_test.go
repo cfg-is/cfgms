@@ -520,4 +520,14 @@ func TestServernewChar_RegionFailures(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), `certificate architecture "unified" is no longer supported`)
 	})
+
+	t.Run("an external public API certificate source is refused", func(t *testing.T) {
+		cfg := servernewCharCertConfig(t)
+		cfg.Certificate.PublicAPI = &config.PublicAPICertConfig{Source: "external"}
+
+		srv, err := New(cfg, logging.NewNoopLogger())
+		assert.Nil(t, srv)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "certificate.public_api.source")
+	})
 }

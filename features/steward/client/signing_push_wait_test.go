@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"github.com/cfgis/cfgms/features/config/signature"
 	"github.com/cfgis/cfgms/features/steward/commands"
 	cfgcert "github.com/cfgis/cfgms/pkg/cert"
+	"github.com/cfgis/cfgms/pkg/controlplane/providers/memory"
 	cpTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 )
 
@@ -27,11 +29,13 @@ const pushWaitTimeout = 20 * time.Second
 // pushWaitHarness is a steward that trusts certA, with its real command handler and
 // a file-backed identity save that stays open until release is called.
 type pushWaitHarness struct {
-	c         *TransportClient
-	handler   *commands.Handler
-	responses chan *cpTypes.Response
+	c          *TransportClient
+	handler    *commands.Handler
+	controller *memory.Provider // the controller side of the control plane
+	steward    *memory.Provider // the steward side
+	responses  chan *cpTypes.Response
 
-	certA, certB, certC *cfgcert.Certificate
+	certA, certB, certC, certD *cfgcert.Certificate
 
 	saving  chan struct{} // receives one value each time a save starts
 	release func()
@@ -39,21 +43,50 @@ type pushWaitHarness struct {
 	dir     string
 }
 
-func newPushWaitHarness(t *testing.T) *pushWaitHarness {
+// pushCerts is a CA with signing certificates.
+type pushCerts struct {
+	caPEM []byte
+	certs [4]*cfgcert.Certificate
+}
+
+var sharedPushCerts struct {
+	mu sync.Mutex
+	p  *pushCerts
+}
+
+// testPushCerts generates the certificates once for all tests: the RSA keys take most of
+// a test's time, and no test changes a certificate.
+func testPushCerts(t *testing.T) *pushCerts {
+	t.Helper()
+	sharedPushCerts.mu.Lock()
+	defer sharedPushCerts.mu.Unlock()
+	if sharedPushCerts.p == nil {
+		sharedPushCerts.p = generatePushCerts(t)
+	}
+	return sharedPushCerts.p
+}
+
+func generatePushCerts(t *testing.T) *pushCerts {
 	t.Helper()
 	ca := newTestCA(t)
-	newCert := func() *cfgcert.Certificate {
-		crt, err := ca.GenerateSigningCertificate(&cfgcert.SigningCertConfig{CommonName: "s", ValidityDays: 1, KeySize: 2048})
+	caPEM, err := ca.GetCACertificate()
+	require.NoError(t, err)
+	p := &pushCerts{caPEM: caPEM}
+	for i := range p.certs {
+		p.certs[i], err = ca.GenerateSigningCertificate(&cfgcert.SigningCertConfig{CommonName: "s", ValidityDays: 1, KeySize: 2048})
 		require.NoError(t, err)
-		return crt
 	}
+	return p
+}
+
+func newPushWaitHarness(t *testing.T) *pushWaitHarness {
+	t.Helper()
+	p := testPushCerts(t)
 	h := &pushWaitHarness{
-		certA: newCert(), certB: newCert(), certC: newCert(),
+		certA: p.certs[0], certB: p.certs[1], certC: p.certs[2], certD: p.certs[3],
 		saving: make(chan struct{}, 16), saveOne: make(chan struct{}),
 		dir: t.TempDir(),
 	}
-	caPEM, err := ca.GetCACertificate()
-	require.NoError(t, err)
 
 	held := make(chan struct{})
 	var released atomic.Bool
@@ -64,9 +97,10 @@ func newPushWaitHarness(t *testing.T) *pushWaitHarness {
 	}
 	save := fileBackedTrustPersist(t, h.dir)
 
+	var err error
 	h.c, err = NewTransportClient(&TransportConfig{
 		ControllerURL:   "localhost:4433",
-		CACertPEM:       string(caPEM),
+		CACertPEM:       string(p.caPEM),
 		SigningCertPEMs: []string{string(h.certA.CertificatePEM)},
 		Logger:          newTestLogger(t),
 		IdentityPersistFunc: func(pems []string, at *time.Time) error {
@@ -79,14 +113,13 @@ func newPushWaitHarness(t *testing.T) *pushWaitHarness {
 		},
 	})
 	require.NoError(t, err)
-	cp, responses := newRejectionControlPlane(t, "test-steward")
-	h.responses = responses
+	h.controller, h.steward, h.responses = newInProcessControlPlane(t, "test-steward")
 
 	h.handler, err = h.c.setupCommandHandler(context.Background(), "test-steward")
 	require.NoError(t, err)
 	h.c.mu.Lock()
 	h.c.stewardID = "test-steward"
-	h.c.controlPlane = cp
+	h.c.controlPlane = h.steward
 	h.c.commandHandler = h.handler
 	h.c.mu.Unlock()
 	t.Cleanup(func() {

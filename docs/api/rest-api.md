@@ -219,7 +219,7 @@ Use the `?q=` selector parameter to narrow further (e.g. `?q=root/msp-a/all` or 
 
 **`last_seen`** is the steward's last heartbeat or authenticated connection, in the list, in the detail and in every other route that returns it from the fleet. A controller node that has not heard from the steward for 60 seconds shows the last heartbeat in the durable record when that is later than its own; the record can be 30 seconds plus one heartbeat interval old while the steward keeps heartbeating. A change of status, such as becoming `lost`, does not move it. A steward that has never sent a heartbeat shows the time it registered, connected or stored its DNA.
 
-By default, **operator-hidden** and **quarantined** stewards are excluded from the response. Use the visibility query parameters to re-include them.
+<a id="steward-list-defaults"></a>**Stewards left out by default.** A list with no `q` and no filter parameter (`os`, `platform`, `arch`, `status`, `hostname`, `tag`) leaves out **deregistered**, **quarantined** and **operator-hidden** stewards. Each `include_*` parameter adds its own kind; a steward of two kinds, for example hidden and quarantined, needs both parameters. This is the same for every caller, root-scoped or tenant-scoped, and `limit` and `offset` do not change it: `total` counts the stewards that the list returns over all pages. A hidden steward that is `tampered` is listed. A list with `q` or with a filter parameter leaves out none of the three: it returns every steward that matches, whatever its status, and ignores the `include_*` parameters.
 
 **Authentication:** Required  
 **Required permission:** `steward:list`
@@ -230,11 +230,11 @@ By default, **operator-hidden** and **quarantined** stewards are excluded from t
 |-----------|---------|-------------|
 | `q` | (none) | Selector string — see `features/controller/fleet/selector` |
 | `status` | (none) | Return only the stewards with this status. See below |
-| `limit` | 50 | Page size |
-| `offset` | 0 | Page offset |
-| `include_hidden` | `false` | Set `true` to include operator-hidden stewards |
-| `include_quarantined` | `false` | Set `true` to include quarantined stewards |
-| `include_deregistered` | `false` | Set `true` to include deregistered stewards |
+| `limit` | (none) | Page size, 1 to 500. Without `limit` the whole list is returned |
+| `offset` | 0 | Page offset. Needs `limit` |
+| `include_hidden` | `false` | Set `true` to include operator-hidden stewards. Ignored with `q` or a filter parameter |
+| `include_quarantined` | `false` | Set `true` to include quarantined stewards. Ignored with `q` or a filter parameter |
+| `include_deregistered` | `false` | Set `true` to include deregistered stewards. Ignored with `q` or a filter parameter |
 
 `status` compares with the `status` that the list shows, so a silent steward is returned for `lost` and not for `active` (see [`status` and `lost`](#steward-status)). It accepts `registered`, `active`, `lost`, `deregistered`, `archived`, `dormant`, `revoked`, `tampered` and `quarantined`. `online` is another name for `active` and `offline` another name for `lost`; a steward in any other status is in neither. `any` matches every status. Another value is refused with `400 INVALID_FILTER`. A hidden, quarantined or deregistered steward that has the requested status is returned without its `include_*` parameter. With `q`, `status` is ignored and not checked.
 
