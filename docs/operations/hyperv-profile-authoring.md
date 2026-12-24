@@ -95,7 +95,7 @@ provision time — never stored in the profile):
 | `{{ .BundleURL }}` | The enrollment-bundle URL from the profile's `enroll.bundle_url`. |
 | `{{ .EnrollToken }}` | The tenant join token. The controller supplies it to the Hyper-V steward through config sync as the `hyperv` module's `enroll_token` config value (ADR-010 §2). Still available to existing custom profiles, but not recommended: rendering it puts the token in the answer file and on the installer command line. Prefer `{{ .EnrollTokenFile }}`. Empty when the module has no `enroll_token`. |
 | `{{ .EnrollTokenFile }}` | The guest path at which the installer reads the token: `%SystemRoot%\Temp\cfgms-regtoken` for Windows, `/root/.cfgms-regtoken` for Linux. The token is written to a `regtoken` file on the seed volume; the first-boot command copies it to this path, restricts it to admin-only, runs `cfgms-steward install --regtoken-file {{ .EnrollTokenFile }}`, then removes it. All built-in profiles use this form. |
-| `{{ .CAFingerprint }}` | The controller CA's SHA-256 fingerprint (hex), from the `hyperv` module's `enroll_ca_fingerprint` config value. Passed to `cfgms-steward install --fingerprint`. Not a secret. Empty when not applicable. |
+| `{{ .CAFingerprint }}` | The controller CA's SHA-256 fingerprint (hex), from the `hyperv` module's `enroll_ca_fingerprint` config value. Passed to `cfgms-steward install --fingerprint`. Not a secret. Empty when the module has no `enroll_ca_fingerprint`. |
 | `{{ .AdminPassword }}` | A per-VM random local password generated at render time. Windows uses it for the one-shot AutoLogon that runs enrollment; Linux uses it for the local `cfgms` user. It is never persisted or surfaced. |
 | `{{ .ProductEdition }}` | Windows only. The Windows Server image/edition name selected in the autounattend image-install step. Ignored by Linux profiles. |
 | `{{ secret "key-name" }}` | Resolves the named secret from the secrets provider at render time and inserts its value into the rendered output. See [§5 Secret references](#5-secret-references). |
@@ -320,8 +320,8 @@ There are two ways a profile pulls a secret:
 
 The tenant join token itself is **not** a `{{ secret }}` lookup. ADR-010 §2
 routes it through the existing controller-to-steward config sync: the controller
-sets the `hyperv` module's `enroll_token` config value (and, for a private CA,
-`enroll_ca_fingerprint`), and the renderer exposes them as `{{ .EnrollToken }}`
+sets the `hyperv` module's `enroll_token` and `enroll_ca_fingerprint` (controller
+CA fingerprint) config values, and the renderer exposes them as `{{ .EnrollToken }}`
 and `{{ .CAFingerprint }}`. Mint the token with `cfg token create`.
 
 The token reaches the guest as a file, not as text in the answer file: seed

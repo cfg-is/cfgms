@@ -455,8 +455,8 @@ func statusByID(listed []StewardInfo) map[string]string {
 	return out
 }
 
-// listedStewards returns the rows of GET /api/v1/stewards for a tenant's API key, which
-// the fleet query answers.
+// listedStewards returns the rows of GET /api/v1/stewards for a tenant's API key. The
+// fleet query answers a query with q or a filter, unfilteredStewardList any other.
 func listedStewards(t *testing.T, server *Server, key, query string) []StewardInfo {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/stewards"+query, nil)

@@ -210,11 +210,14 @@ jobs:
         persist-credentials: false
         fetch-depth: 0
 
-    # The Postgres data volume and the Go build cache share the runner's root
-    # disk. It filled up late in this job, Postgres could not extend a file,
-    # and the schema-compat self-test failed on sound code (Issue #6758). The
-    # trees removed here are the runner image's .NET, Android, Haskell and
-    # CodeQL toolchains, which no step of this job calls.
+    # The Go build cache and the container images share the runner's root disk,
+    # so space is freed here before the heavy steps (Issue #6758). The Postgres
+    # data volume is not on that disk: docker-compose.test.yml puts
+    # postgres_test_data on a 512 MB tmpfs. A `No space left on device` from
+    # Postgres is about that volume, so the steps below print its free space
+    # beside that of `/`; that line never fails a step, also when the container
+    # is not running. The trees removed here are the runner image's .NET,
+    # Android, Haskell and CodeQL toolchains, which no step of this job calls.
     - name: Free disk space
       run: |
         df -h /
@@ -254,6 +257,7 @@ jobs:
         CFGMS_TEST_INTEGRATION: "1"
       run: |
         df -h /
+        timeout 30 docker exec cfgms-postgres-test df -h /var/lib/postgresql/data || echo "Postgres data volume: free space not available"
         set -a
         source .env.test
         set +a
@@ -265,6 +269,7 @@ jobs:
     - name: Free the race build cache
       run: |
         df -h /
+        timeout 30 docker exec cfgms-postgres-test df -h /var/lib/postgresql/data || echo "Postgres data volume: free space not available"
         go clean -cache
         df -h /
 
@@ -280,6 +285,7 @@ jobs:
         EVENT_NAME: ${{ github.event_name }}
       run: |
         df -h /
+        timeout 30 docker exec cfgms-postgres-test df -h /var/lib/postgresql/data || echo "Postgres data volume: free space not available"
         set -a
         source .env.test
         set +a
@@ -303,6 +309,7 @@ jobs:
       timeout-minutes: 20
       run: |
         df -h /
+        timeout 30 docker exec cfgms-postgres-test df -h /var/lib/postgresql/data || echo "Postgres data volume: free space not available"
         set -a
         source .env.test
         set +a
@@ -312,6 +319,7 @@ jobs:
       if: always()
       run: |
         df -h /
+        timeout 30 docker exec cfgms-postgres-test df -h /var/lib/postgresql/data || echo "Postgres data volume: free space not available"
         make test-integration-cleanup
 
   # QUEUE-REAL (#2595): the authoritative Build Gate on the merge commit. It

@@ -581,11 +581,13 @@ it starts it: by default with the person's operator signing credential (the libr
 envelope, signed locally), or with a passkey (`--passkey` with `--authenticator`), and
 sends the signature with the run.
 
-`workflow:execute` in the run tenant is the only permission the run itself needs. A person
-who holds only that cannot list stewards (`steward:list`) or read the execution (`workflow:read`),
-so: with `--yes` cfg runs without the matched-stewards preview and says the stewards could not
-be listed; without `--yes` it refuses before anything runs and names `--yes` and
-`steward:list`. When the execution cannot be read for the run ID, cfg prints the execution ID
+`workflow:execute` and `operator-payload:sign` in the run tenant are the only permissions the
+run itself needs: a person's run must be signed, and both ways to sign need
+`operator-payload:sign`. A person who holds only those two cannot list stewards
+(`steward:list`) or read the execution (`workflow:read`), so: with `--yes` cfg runs without
+the matched-stewards preview, says the stewards could not be listed, and signs for the
+devices the controller resolved and prints how many; without `--yes` it refuses before
+anything runs and names `--yes` and `steward:list`. When the execution cannot be read for the run ID, cfg prints the execution ID
 and that the run started (exit 0; `--json` gives `execution_id` and an empty `run_id`);
 `--wait` returns an error that says the run started and that following it needs
 `workflow:read`, because the run ID is learned only from that read. `--json` prints an
@@ -600,18 +602,19 @@ run-pick view.
 The script run panel (Scripts, then a row of the library table) shows whether the script
 version you picked runs now. Run script is enabled only for a published version: after
 you resolve the target count, the confirm step shows the script, its version and the
-count; Confirm run signs the run with one passkey tap and runs it with that signature, waits for its run, and shows the run's
+number of stewards in the signed run (the devices the controller resolved for it); Confirm run signs the run with one passkey tap and runs it with that signature, waits for its run, and shows the run's
 status, per-device results and a Cancel run control. Runs a workflow started name the
 workflow in the run list and the run detail. Inline commands (Run command) stay
 outside workflows. When more than one library of the chain holds the script, the panel
 lists the holders in a Library select; the one you pick is sent as `?origin=` on the read
 and on the run, and nothing runs until you pick.
 
-A person who holds `workflow:execute` and not `script:admin` picks and runs a script in the
-same panel: the library table loads the run-pick view (name, description, shell, version,
+A person who holds `workflow:execute` and `operator-payload:sign` (the run is signed) and not
+`script:admin` picks and runs a script in the same panel: the library table loads the run-pick view (name, description, shell, version,
 parameters), the approvals, privilege and permission-list panels are not offered, an
-unpublished version cannot be run, and a refused steward listing does not block the run (the
-confirm step has no count). When reading the execution is refused, the panel says the run
+unpublished version cannot be run, and a refused steward listing does not block the run: the
+confirm step still shows the number of stewards in the signed run, which the controller
+resolved. When reading the execution is refused, the panel says the run
 started, names the execution, and says that following it needs `workflow:read`.
 
 #### On a schedule or on an event
