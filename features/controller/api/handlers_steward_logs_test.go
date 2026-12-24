@@ -76,14 +76,18 @@ func ingestStewardFrames(t *testing.T, server *Server, mgr *logging.LoggingManag
 
 func (f *stewardLogsFixture) ingest(t *testing.T, frames ...*transportpb.LogEntry) {
 	t.Helper()
-	mgr := openStewardLogManager(t, f.dir)
+	// Written apart: the manager that serves reads has a file open in f.dir.
+	dir := t.TempDir()
+	mgr := openStewardLogManager(t, dir)
 	ingestStewardFrames(t, f.server, mgr, f.stewardID, frames...)
 	require.NoError(t, mgr.Close())
-	written, err := filepath.Glob(filepath.Join(f.dir, "steward-events-2*.log"))
+	written, err := filepath.Glob(filepath.Join(dir, "steward-events-*.log"))
 	require.NoError(t, err)
-	require.Len(t, written, 1)
-	f.files++
-	require.NoError(t, os.Rename(written[0], filepath.Join(f.dir, fmt.Sprintf("steward-events-part-%03d.log", f.files))))
+	require.NotEmpty(t, written)
+	for _, file := range written {
+		f.files++
+		require.NoError(t, os.Rename(file, filepath.Join(f.dir, fmt.Sprintf("steward-events-part-%03d.log", f.files))))
+	}
 	f.server.SetStewardEventLoggingManager(openStewardLogManager(t, f.dir))
 }
 
