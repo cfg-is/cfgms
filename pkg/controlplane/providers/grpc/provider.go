@@ -103,7 +103,7 @@ type Provider struct {
 	controlSendSlot chan struct{}
 	// sendMu guards the fields of the current connection (grpcConn, grpcClient,
 	// controlStream, controlSendSlot, the stream* facts), the reconnect facts
-	// (credGen, dialedGen, dialing, dialWake, dialConn, closing) and addr while the client
+	// (credGen, dialedGen, dialing, dialWake, dials, closing) and addr while the client
 	// reconnects. It does not serialize sends. Never hold it while waiting for the
 	// slot or inside Send: closing the connection takes it and ends a stuck Send.
 	sendMu sync.Mutex
@@ -114,9 +114,9 @@ type Provider struct {
 	dialing bool
 	// dialWake is closed by Reconnect to end the backoff wait in progress.
 	dialWake chan struct{}
-	// dialConn is the connection of the latest dial. Reconnect closes it, because the
-	// result of a dial in progress would not count.
-	dialConn *grpc.ClientConn
+	// dials holds the connection of every dial in progress: a dial of Start and one of the
+	// loop can run together. Reconnect closes them, because their results would not count.
+	dials map[*grpc.ClientConn]struct{}
 	// closing is closed when every connection that Reconnect has dropped is closed.
 	closing       chan struct{}
 	connState     atomic.Int32
@@ -859,6 +859,7 @@ func (p *Provider) dialAndOpenStream() error {
 		_ = conn.Close()
 		return errDialSuperseded
 	}
+	defer p.unregisterDial(conn)
 
 	stream, err := transportpb.NewStewardTransportClient(conn).ControlChannel(p.streamContext())
 	if err != nil {
@@ -887,8 +888,18 @@ func (p *Provider) registerDial(conn *grpc.ClientConn, gen uint64) bool {
 	if gen != p.credGen.Load() {
 		return false
 	}
-	p.dialConn = conn
+	if p.dials == nil {
+		p.dials = make(map[*grpc.ClientConn]struct{})
+	}
+	p.dials[conn] = struct{}{}
 	return true
+}
+
+// unregisterDial forgets conn when its dial has ended.
+func (p *Provider) unregisterDial(conn *grpc.ClientConn) {
+	p.sendMu.Lock()
+	defer p.sendMu.Unlock()
+	delete(p.dials, conn)
 }
 
 // publishStream makes stream, dialled at generation gen, the current one and closes the
@@ -1436,8 +1447,11 @@ func (p *Provider) Reconnect(_ context.Context) error {
 	// New credentials are being presented, so a refusal of them is a new episode.
 	p.credGen.Add(1)
 	p.identityRejected.Store(false)
-	dropped := []*grpc.ClientConn{p.withdrawConnLocked(), p.dialConn}
-	p.dialConn = nil
+	dropped := []*grpc.ClientConn{p.withdrawConnLocked()}
+	for conn := range p.dials {
+		dropped = append(dropped, conn)
+	}
+	p.dials = nil
 	closed, earlier := make(chan struct{}), p.closing
 	p.closing = closed
 	if p.dialWake != nil {
