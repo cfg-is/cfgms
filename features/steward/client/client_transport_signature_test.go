@@ -43,6 +43,9 @@ func (s *configTransferSession) SendConfig(_ context.Context, _ *dpTypes.ConfigT
 func (s *configTransferSession) ReceiveConfig(_ context.Context) (*dpTypes.ConfigTransfer, error) {
 	return s.transfer, s.err
 }
+func (s *configTransferSession) ReceiveConfigIfChanged(ctx context.Context, _ string) (*dpTypes.ConfigTransfer, error) {
+	return s.ReceiveConfig(ctx)
+}
 func (s *configTransferSession) SendDNA(_ context.Context, _ *dpTypes.DNATransfer) error { return nil }
 func (s *configTransferSession) ReceiveDNA(_ context.Context) (*dpTypes.DNATransfer, error) {
 	return nil, nil
@@ -124,10 +127,10 @@ func TestGetConfiguration_ValidSignature(t *testing.T) {
 		logger:           newTestLogger(t),
 	}
 
-	gotData, gotVersion, err := tc.GetConfiguration(context.Background(), nil)
+	got, err := tc.GetConfiguration(context.Background(), "")
 	require.NoError(t, err, "valid signature must pass verification")
-	assert.Equal(t, payload, gotData)
-	assert.Equal(t, "1.0", gotVersion)
+	assert.Equal(t, payload, got.Data)
+	assert.Equal(t, "1.0", got.Version)
 }
 
 // TestGetConfiguration_TamperedData_ReturnsDataLoss verifies that GetConfiguration
@@ -157,7 +160,7 @@ func TestGetConfiguration_TamperedData_ReturnsDataLoss(t *testing.T) {
 		logger:           newTestLogger(t),
 	}
 
-	_, _, err = tc.GetConfiguration(context.Background(), nil)
+	_, err = tc.GetConfiguration(context.Background(), "")
 	require.Error(t, err)
 	assert.Equal(t, codes.DataLoss, status.Code(err),
 		"tampered data must return codes.DataLoss, got: %v", err)
@@ -177,7 +180,7 @@ func TestGetConfiguration_RejectsWhenNoCert(t *testing.T) {
 		logger:           newTestLogger(t),
 	}
 
-	_, _, err := tc.GetConfiguration(context.Background(), nil)
+	_, err := tc.GetConfiguration(context.Background(), "")
 	require.Error(t, err)
 	assert.Equal(t, codes.FailedPrecondition, status.Code(err))
 }
@@ -200,7 +203,7 @@ func TestGetConfiguration_RejectsEmptySignature(t *testing.T) {
 		logger:           newTestLogger(t),
 	}
 
-	_, _, err := tc.GetConfiguration(context.Background(), nil)
+	_, err := tc.GetConfiguration(context.Background(), "")
 	require.Error(t, err)
 	assert.Equal(t, codes.DataLoss, status.Code(err))
 }

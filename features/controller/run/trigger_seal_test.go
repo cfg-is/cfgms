@@ -184,6 +184,7 @@ func TestSealedTriggerStore_ScheduleClaims(t *testing.T) {
 			require.True(t, ok)
 			nodes[i] = claimer
 		}
+		require.NoError(t, raw.StoreTrigger(ctx, triggerRecord("n-1", "one")))
 		claimed, _, err := nodes[0].ClaimScheduleDue(ctx, "n-1", due, due.Add(time.Minute))
 		require.NoError(t, err)
 		assert.True(t, claimed)

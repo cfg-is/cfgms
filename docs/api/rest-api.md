@@ -5905,6 +5905,54 @@ Each web account has exactly one of:
 
 `root_scope` and `tenant_id` are mutually exclusive — supplying both returns `400 INVALID_SCOPE`. An empty `tenant_id` alone **never** grants root scope; `root_scope: true` must be set explicitly (defense-in-depth).
 
+#### Accounts and RBAC roles
+
+Every account has an RBAC subject whose ID is the account `id`. Creating an account
+(this route, or approving a credential request for a new account) stores the subject
+first. An account that the controller host's own setup tools create (the first
+administrator and admin bundles) gets its subject at the next controller start, or when a
+subject route first addresses it. A new account holds no role. The subject's
+tenant follows the account's tenant; a root-scope account's subject is in the
+deployment's root tenant. A reset that moves an account to another tenant removes all its
+role assignments, recorded as `account.roles_removed`. Deleting an account removes its
+subject and assignments. A reset that keeps the account's tenant goes on when the subject
+cannot be stored: the account event then carries `rbac_subject_store_failed`. A new account
+and a tenant move fail with `500` instead. On a tenant move the roles are removed before the
+account record is written, so a move that then fails with `409` or `500` has already
+removed them; that is audited as `account.roles_removed`. At controller start, every stored account without a subject gets
+one, a subject in another tenant than its account is moved (losing its roles), and a
+subject a deleted account left behind is removed.
+
+On the subject routes the account record decides the tenant: the caller's scope is checked
+on the account's tenant, under the same rule as the account routes, and a subject stored
+in another tenant is repaired before it is served.
+
+`GET`, `POST` and `DELETE /api/v1/rbac/subjects/{id}/roles` list, assign and revoke the
+roles of an account. Every controller node reads the subject from the durable store on
+each of these requests, so a change made on another node is seen; when the store cannot
+be read the answer is `500 STORE_ERROR`. Assigning a role the account already holds
+answers success, adds nothing and writes no audit event. A role is assigned to accounts of
+its own tenant: a role of another tenant than the account's (a root-scope account belongs
+to the deployment's root tenant) is refused with `409 ROLE_TENANT_MISMATCH`. A caller cannot
+assign a system role or a role outside the tenants it can reach. Assigning, changing and
+deleting a role read it from the durable store, so a role deleted on another node answers
+`404`. Assigning a role to an account is audited as `account.role_assigned`, revoking one as
+`account.role_revoked`.
+
+The controller's privilege escalation prevention limits assignments to one account. Each
+node counts its own, in memory, and answers `403 ESCALATION_BLOCKED`:
+
+- after four successful assignments to the account within 2 minutes, every further one;
+- after two successful assignments of high-privilege roles within 5 minutes, another
+  high-privilege role (a role whose name or ID contains `admin`, `super`, `root`, `system`,
+  `manager` or `owner`);
+- after assignment attempts in two tenants within 10 minutes (an account that was moved and
+  given a role on both sides of the move), every further one until the older attempts are
+  more than 10 minutes old.
+
+A role grants an account no permission: those come only from the account's `permissions`
+list, and the RBAC manager answers no permission for the subject of an account.
+
 #### POST /api/v1/accounts
 
 Create a new web admin account, or reset an existing one (upsert: omitted `tenant_id`/`permissions` retained from the existing record). This endpoint provisions the account identity and scope only — there is no password. Passkey credentials are enrolled separately via the WebAuthn registration ceremony (Issue #2782).
