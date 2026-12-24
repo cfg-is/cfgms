@@ -55,7 +55,7 @@ func connectStewardLogs(t *testing.T, server *Server, stewardID string) *grpc.Cl
 
 	grpcServer := grpc.NewServer(grpc.Creds(credentials.NewTLS(serverTLS)))
 	transportpb.RegisterStewardTransportServer(grpcServer, &logStreamServer{
-		handler: controllerTransport.NewLogStreamHandler(server.GetStewardLogStore(), server.controllerService, logging.NewNoopLogger(), controllerTransport.LogStreamConfig{}),
+		handler: controllerTransport.NewLogStreamHandler(server.GetStewardLogStore(), server.controllerService, logging.NewNoopLogger(), controllerTransport.DefaultLogStreamConfig()),
 	})
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
