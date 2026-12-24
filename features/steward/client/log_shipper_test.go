@@ -258,21 +258,33 @@ func TestLogShipper_Watermark(t *testing.T) {
 	}
 }
 
-// While a backlog is being sent, the watermark says how far it got, not "now".
-func TestLogShipper_BacklogWatermarkIsTheLastEntrySent(t *testing.T) {
+// While a backlog is being sent there is no watermark: the times of its entries,
+// here of a clock that was wrong, do not say how far the log is complete.
+func TestLogShipper_BacklogGetsNoWatermarkUntilItsEnd(t *testing.T) {
 	srv := &logCollector{}
 	c := serveTransport(t, srv)
 	w, r := openStore(t, t.TempDir(), testLimits)
-	base := time.Now().Add(-48 * time.Hour).UTC()
-	for i := range 120 {
-		require.NoError(t, w.Append(logoutbox.Entry{Time: base.Add(time.Duration(i) * time.Minute), Level: "INFO", Message: "old"}))
+	base := time.Now().Add(48 * time.Hour).UTC()
+	const total = 120
+	for i := range total {
+		require.NoError(t, w.Append(logoutbox.Entry{Time: base.Add(-time.Duration(i) * time.Minute), Level: "INFO", Message: "old"}))
 	}
+	start := time.Now().Add(-2 * time.Second)
 	startShipper(t, client.LogShipperConfig{Sources: []client.LogSource{{Name: "steward", Store: r}}}, c)
-	require.Eventually(t, func() bool { return len(srv.of("entry")) == 120 && len(srv.of("watermark")) >= 3 }, 20*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return len(srv.of("watermark")) > 0 }, 60*time.Second, 10*time.Millisecond)
 
-	first, err := time.Parse(time.RFC3339, srv.of("watermark")[0].GetFields()["log_through"])
-	require.NoError(t, err)
-	assert.True(t, first.Equal(base.Add(48*time.Minute)), "the first batch holds 49 entries; got %s", first)
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	for i, f := range srv.kept[:total+1] {
+		want := "entry"
+		if i == total {
+			want = "watermark"
+			through, err := time.Parse(time.RFC3339, f.GetFields()["log_through"])
+			require.NoError(t, err)
+			assert.WithinRange(t, through, start, time.Now())
+		}
+		assert.Equal(t, want, f.GetFields()["log_kind"], "frame %d", i)
+	}
 }
 
 func TestLogShipper_GapIsSent(t *testing.T) {
@@ -376,9 +388,9 @@ func TestLogShipper_PausesBetweenTwoSources(t *testing.T) {
 // failingStore is a store whose reader fails after what it returned.
 type failingStore struct{ logoutbox.Source }
 
-func (f failingStore) Next(limit int) ([]logoutbox.Item, error) {
-	items, err := f.Source.Next(limit)
-	return items, errors.Join(err, errors.New("bad sector"))
+func (f failingStore) Next(limit int) (logoutbox.Batch, error) {
+	batch, err := f.Source.Next(limit)
+	return batch, errors.Join(err, errors.New("bad sector"))
 }
 
 // What a failing store still returned is sent, but nothing says that the log is
