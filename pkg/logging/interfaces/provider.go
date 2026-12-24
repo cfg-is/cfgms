@@ -129,7 +129,7 @@ type LogEntry struct {
 type TimeRangeQuery struct {
 	StartTime time.Time              `json:"start_time"`
 	EndTime   time.Time              `json:"end_time"`
-	Filters   map[string]interface{} `json:"filters,omitempty"`   // Field-based filters
+	Filters   map[string]interface{} `json:"filters,omitempty"`   // Field-based filters; nil selects entries without the field, a []string any of its values
 	Limit     int                    `json:"limit,omitempty"`     // Max results (0 = no limit)
 	Offset    int                    `json:"offset,omitempty"`    // Pagination offset
 	OrderBy   string                 `json:"order_by,omitempty"`  // Field to sort by

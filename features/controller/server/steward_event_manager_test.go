@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -25,6 +26,7 @@ import (
 	cfgcert "github.com/cfgis/cfgms/pkg/cert"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
+	"github.com/cfgis/cfgms/pkg/logging/interfaces"
 )
 
 type stewardEventTestStream struct {
@@ -145,4 +147,37 @@ func TestNew_FailsWhenStewardEventManagerCannotBeBuilt(t *testing.T) {
 	require.Error(t, err)
 	assert.Nil(t, srv)
 	assert.Contains(t, err.Error(), "steward event")
+}
+
+// The controller's log level must not drop what a steward sent: the entry is
+// acknowledged, so it has to be stored.
+func TestNew_StewardEventManagerKeepsEntriesBelowControllerLogLevel(t *testing.T) {
+	t.Parallel()
+	cfg := stewardEventTestConfig(t.TempDir())
+	cfg.LogLevel = "warn"
+	srv, err := New(cfg, logging.NewNoopLogger())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = srv.Stop() })
+
+	const stewardID = "steward-7443"
+	stream := &stewardEventTestStream{ctx: stewardEventPeerContext(t, stewardID)}
+	for _, level := range []string{"DEBUG", "INFO"} {
+		stream.entries = append(stream.entries, &transportpb.LogEntry{
+			StewardId: stewardID,
+			Message:   "kept-" + level,
+			Timestamp: timestamppb.Now(),
+			Fields: map[string]string{
+				logging.StewardLogFieldKind:   logging.StewardLogKindEntry,
+				logging.StewardLogFieldSource: logging.StewardLogSourceSteward,
+				logging.StewardLogFieldLevel:  level,
+			},
+		})
+	}
+	require.NoError(t, srv.newLogStreamHandler().HandleGRPC(stream))
+
+	entries, err := srv.GetStewardEventManager().QueryTimeRange(t.Context(), interfaces.TimeRangeQuery{
+		StartTime: time.Now().Add(-time.Hour), EndTime: time.Now().Add(time.Hour),
+	})
+	require.NoError(t, err)
+	assert.Len(t, entries, 2)
 }

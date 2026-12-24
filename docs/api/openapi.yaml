@@ -289,6 +289,78 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
 
+  /stewards/{stewardId}/logs:
+    get:
+      summary: Get steward logs
+      description: >
+        Returns what the controller holds of a steward's log, and how complete it
+        is. Requires steward:read-logs. Log text and fields come from the
+        endpoint and are untrusted. Without since, the window is the 24 hours
+        that end now, or, when the newest watermark of the requested sources is
+        older than 24 hours, the 24 hours that end at that watermark.
+      operationId: getStewardLogs
+      tags:
+        - Stewards
+      parameters:
+        - $ref: '#/components/parameters/stewardId'
+        - name: tail
+          in: query
+          description: Number of newest matches, returned oldest first
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 1000
+            default: 100
+        - name: source
+          in: query
+          description: >
+            Comma list of steward, launcher, events. events is every stored entry
+            that is not log text. Absent means all.
+          schema:
+            type: string
+        - name: level
+          in: query
+          description: Comma list of DEBUG, INFO, WARN, ERROR, FATAL. Absent means all.
+          schema:
+            type: string
+        - name: since
+          in: query
+          description: Go duration before now (1h) or RFC 3339 time
+          schema:
+            type: string
+        - name: until
+          in: query
+          description: Go duration before now or RFC 3339 time. Absent means no upper bound.
+          schema:
+            type: string
+        - name: module
+          in: query
+          description: Component name
+          schema:
+            type: string
+            maxLength: 128
+      responses:
+        '200':
+          description: Events, oldest first, and their completeness
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/StewardLogs'
+                  timestamp:
+                    type: string
+                    format: date-time
+        '400':
+          description: INVALID_PARAMETER, also when since is later than until
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          description: QUERY_ERROR, the event log could not be read
+
   /stewards/{stewardId}/config:
     get:
       summary: Get steward configuration
@@ -6241,6 +6313,85 @@ components:
           type: string
           format: date-time
           nullable: true
+    StewardLogs:
+      type: object
+      properties:
+        events:
+          type: array
+          items:
+            type: object
+            properties:
+              correlation_id:
+                type: string
+              detection:
+                $ref: '#/components/schemas/StewardLogEvent'
+              outcome:
+                $ref: '#/components/schemas/StewardLogEvent'
+              pending_outcome:
+                type: boolean
+                description: The answer holds no outcome for this event
+        completeness:
+          type: object
+          properties:
+            last_seen:
+              type: string
+              format: date-time
+              description: Omitted for a steward never seen
+            window_start:
+              type: string
+              format: date-time
+            truncated:
+              type: boolean
+              description: tail cut off older matches
+            sources:
+              type: object
+              description: The requested log sources, keyed steward and launcher
+              additionalProperties:
+                $ref: '#/components/schemas/StewardLogSourceState'
+
+    StewardLogEvent:
+      type: object
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        level:
+          type: string
+        message:
+          type: string
+        component:
+          type: string
+        source:
+          type: string
+          enum: [steward, launcher, event]
+        correlation_id:
+          type: string
+        fields:
+          type: object
+          additionalProperties: true
+
+    StewardLogSourceState:
+      type: object
+      properties:
+        through:
+          type: string
+          format: date-time
+          description: Omitted when the controller holds no log of this source
+        gaps:
+          type: array
+          description: Spans in the window that the endpoint dropped before it could send them
+          items:
+            type: object
+            properties:
+              from:
+                type: string
+                format: date-time
+              to:
+                type: string
+                format: date-time
+              count:
+                type: integer
+
     StewardInfo:
       type: object
       properties:

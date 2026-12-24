@@ -721,12 +721,15 @@ func TestStewardLogs_JSONFlag(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{
-			"lines": []map[string]string{
-				{
-					"timestamp": now.Format(time.RFC3339),
-					"level":     "info",
-					"module":    "file",
-					"message":   "convergence-complete",
+			"data": map[string]interface{}{
+				"events": []map[string]interface{}{
+					{"detection": map[string]string{
+						"timestamp": now.Format(time.RFC3339),
+						"level":     "INFO",
+						"component": "file",
+						"source":    "steward",
+						"message":   "convergence-complete",
+					}},
 				},
 			},
 		})
@@ -809,11 +812,8 @@ func TestStewardLogs_CallsEndpoint(t *testing.T) {
 	innerHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requestPath = r.URL.Path
 		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusNotImplemented)
-		_ = json.NewEncoder(w).Encode(map[string]string{
-			"code":    "LOGS_UNAVAILABLE",
-			"message": "steward log pull not yet supported; collect logs directly from the steward host",
-		})
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"data":{"events":[{"detection":{"message":"steward ready","source":"steward"}}]}}`))
 	})
 	server := httptest.NewServer(wrapWithResolve(t, "steward-abc", innerHandler))
 	defer server.Close()
@@ -836,10 +836,10 @@ func TestStewardLogs_CallsEndpoint(t *testing.T) {
 	})
 
 	assert.Equal(t, "/api/v1/stewards/steward-abc/logs", requestPath)
-	assert.Contains(t, output, "not yet available")
+	assert.Contains(t, output, "steward ready")
 }
 
-func TestStewardLogs_HandlesNotImplemented(t *testing.T) {
+func TestStewardLogs_NotImplementedIsAnError(t *testing.T) {
 	innerHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusNotImplemented)
@@ -861,7 +861,8 @@ func TestStewardLogs_HandlesNotImplemented(t *testing.T) {
 	stewardLogsTail = 100
 
 	err := runStewardLogs(stewardLogsCmd, []string{"steward-abc"})
-	assert.NoError(t, err, "501 response must not return an error")
+	require.Error(t, err, "a steward that cannot be read must exit non-zero")
+	assert.Contains(t, err.Error(), "501")
 }
 
 func TestStewardLogs_NotFound(t *testing.T) {
@@ -1760,11 +1761,7 @@ func TestStewardLogs_MultiMatchFanOut(t *testing.T) {
 		inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
-			_ = json.NewEncoder(w).Encode(map[string]interface{}{
-				"lines": []map[string]string{
-					{"timestamp": "2026-01-01T00:00:00Z", "level": "INFO", "module": "core", "message": "ok"},
-				},
-			})
+			_, _ = w.Write([]byte(`{"data":{"events":[{"detection":{"timestamp":"2026-01-01T00:00:00Z","level":"INFO","component":"core","source":"steward","message":"ok"}}]}}`))
 		})
 		server := httptest.NewServer(wrapWithMultiResolve(t, twoStewards, inner))
 		defer server.Close()
@@ -1799,7 +1796,7 @@ func TestStewardLogs_MultiMatchFanOut(t *testing.T) {
 				return
 			}
 			w.WriteHeader(http.StatusOK)
-			_ = json.NewEncoder(w).Encode(map[string]interface{}{"lines": []interface{}{}})
+			_, _ = w.Write([]byte(`{"data":{"events":[]}}`))
 		})
 		server := httptest.NewServer(wrapWithMultiResolve(t, twoStewards, inner))
 		defer server.Close()

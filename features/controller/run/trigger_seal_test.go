@@ -172,6 +172,33 @@ func TestSealedTriggerStore_ConditionalWrites(t *testing.T) {
 	})
 }
 
+// TestSealedTriggerStore_ScheduleClaims: the wrapper the controller uses claims in the
+// wrapped store, and fails, never claims, over a store without claims.
+func TestSealedTriggerStore_ScheduleClaims(t *testing.T) {
+	eachTriggerStore(t, func(t *testing.T, raw business.TriggerStore) {
+		ctx := context.Background()
+		due := time.Date(2026, 12, 24, 2, 0, 0, 0, time.UTC)
+		var nodes [2]business.TriggerScheduleClaimer
+		for i := range nodes {
+			claimer, ok := NewSealedTriggerStore(raw, NewTestSecretBackend(t).Store(t), nil).(business.TriggerScheduleClaimer)
+			require.True(t, ok)
+			nodes[i] = claimer
+		}
+		claimed, _, err := nodes[0].ClaimScheduleDue(ctx, "n-1", due, due.Add(time.Minute))
+		require.NoError(t, err)
+		assert.True(t, claimed)
+		claimed, through, err := nodes[1].ClaimScheduleDue(ctx, "n-1", due, due.Add(time.Hour))
+		require.NoError(t, err)
+		assert.False(t, claimed)
+		assert.True(t, due.Add(time.Minute).Equal(through))
+	})
+
+	plain := struct{ business.TriggerStore }{newSQLiteTriggerStore(t)}
+	claimed, _, err := NewSealedTriggerStore(plain, NewTestSecretBackend(t).Store(t), nil).(business.TriggerScheduleClaimer).ClaimScheduleDue(context.Background(), "n-1", time.Now(), time.Now())
+	require.ErrorIs(t, err, errTriggerStoreLacks)
+	assert.False(t, claimed)
+}
+
 // A trigger whose configuration does not open is not loaded, so it does not fire, and
 // nothing writes over what is stored. It does not hold back the others.
 func TestSealedTriggerStore_UnopenableConfigurationFailsClosed(t *testing.T) {

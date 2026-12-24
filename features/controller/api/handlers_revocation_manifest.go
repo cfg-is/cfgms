@@ -7,7 +7,6 @@ import (
 	"context"
 	"crypto/x509"
 	"encoding/json"
-	"encoding/pem"
 	"fmt"
 	"net/http"
 	"sort"
@@ -347,7 +346,8 @@ func (s *Server) accountsHoldingOperatorPayloadSigning(ctx context.Context) ([]*
 // A certificate is listed only when it is unexpired, carries the payload-signing marker and
 // names the owning account in its own account-binding extension; a certificate with no
 // binding (issued before the extension existed) is never listed, matching the verifiers that
-// refuse it. A nil certManager or secretStore yields an empty roster, which is a valid,
+// refuse it. The certificates come from the cluster-wide records (signingCertificatesOf), so
+// every node builds the same roster whichever node issued a certificate. A nil certManager or secretStore yields an empty roster, which is a valid,
 // signable state. Entries are sorted by Serial so the manifest serializes to identical bytes
 // regardless of enumeration order.
 func (s *Server) buildAuthorizedX509Signers(ctx context.Context) ([]AuthorizedX509Signer, error) {
@@ -361,20 +361,21 @@ func (s *Server) buildAuthorizedX509Signers(ctx context.Context) ([]AuthorizedX5
 	if len(accounts) == 0 {
 		return nil, nil
 	}
-	infos, err := s.certManager.ListCertificates()
-	if err != nil {
-		return nil, fmt.Errorf("list certificates: %w", err)
-	}
 	byOwner := make(map[string]*account, len(accounts))
 	for _, acct := range accounts {
 		byOwner[acct.ID] = acct
 	}
 
+	candidates, err := s.signingCertificatesOf(ctx, byOwner)
+	if err != nil {
+		return nil, err
+	}
+
 	var entries []AuthorizedX509Signer
 	coveredByTenant := map[string][]string{}
-	for _, info := range infos {
-		acct := byOwner[info.ClientID]
-		parsed := s.boundSigningCertificate(info, acct)
+	for _, candidate := range candidates {
+		acct := byOwner[candidate.ClientID]
+		parsed := boundSigningCertificate(candidate, acct)
 		if parsed == nil {
 			continue
 		}
@@ -392,23 +393,38 @@ func (s *Server) buildAuthorizedX509Signers(ctx context.Context) ([]AuthorizedX5
 	return entries, nil
 }
 
-// boundSigningCertificate returns the parsed certificate for info when it is a live
+// signingCertificatesOf returns the certificates that may belong on the roster: every recorded
+// payload-signing certificate, whichever node issued it, and the unexpired certificates in this
+// node's certificate directory that are issued to an account in byOwner and have no record.
+func (s *Server) signingCertificatesOf(ctx context.Context, byOwner map[string]*account) ([]*cert.Certificate, error) {
+	candidates, err := s.signingCertificateRecords(ctx)
+	if err != nil {
+		return nil, err
+	}
+	local, err := s.unrecordedLocalCertificates(candidates)
+	if err != nil {
+		return nil, err
+	}
+	for _, info := range local {
+		if byOwner[info.ClientID] == nil || !info.IsValid {
+			continue
+		}
+		if stored, err := s.certManager.GetCertificate(info.SerialNumber); err == nil && stored != nil {
+			candidates = append(candidates, stored)
+		}
+	}
+	return candidates, nil
+}
+
+// boundSigningCertificate returns the parsed certificate for candidate when it is a live
 // payload-signing certificate whose account-binding extension names acct, and nil otherwise
 // (no owning account, expired, unreadable, not a payload-signing certificate, or bound to a
 // different account or to none).
-func (s *Server) boundSigningCertificate(info *cert.CertificateInfo, acct *account) *x509.Certificate {
-	if acct == nil || !info.IsValid {
+func boundSigningCertificate(candidate *cert.Certificate, acct *account) *x509.Certificate {
+	if acct == nil || !candidate.IsValid {
 		return nil
 	}
-	stored, err := s.certManager.GetCertificate(info.SerialNumber)
-	if err != nil || stored == nil {
-		return nil
-	}
-	block, _ := pem.Decode(stored.CertificatePEM)
-	if block == nil {
-		return nil
-	}
-	parsed, err := x509.ParseCertificate(block.Bytes)
+	parsed, err := cert.ParseCertificateFromPEM(candidate.CertificatePEM)
 	if err != nil || !cert.HasPayloadSigningMarker(parsed) {
 		return nil
 	}

@@ -56,11 +56,8 @@ func (cs *CronScheduler) nextDueLocked(scheduled *scheduledTrigger, now time.Tim
 	if config.MaxRuns > 0 && config.CurrentRuns >= config.MaxRuns {
 		return nil
 	}
-	if config.StartTime != nil && now.Before(*config.StartTime) {
-		now = config.StartTime.Add(-time.Nanosecond) // a schedule due at its start time runs
-	}
 	if !scheduled.nextDue.After(now) {
-		scheduled.nextDue = cs.calculateNextRun(scheduled.cronSchedule, now)
+		scheduled.nextDue = cs.nextDueAfter(scheduled.cronSchedule, config, now)
 	}
 	next := scheduled.nextDue.UTC()
 	if config.EndTime != nil && next.After(*config.EndTime) {

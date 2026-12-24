@@ -175,7 +175,7 @@ SHARED_ALWAYS=(
 #     docker-compose.test.yml) and the steward image.
 #   postgres: cross-platform-build.yml runs
 #     go test ./pkg/testing/storage/... ./features/controller/server/...
-#     go test -tags=integration ./pkg/cert/... ./pkg/storage/providers/database/... ./features/controller/run/...
+#     go test -tags=integration ./pkg/cert/... ./pkg/storage/providers/database/... ./features/controller/run/... ./features/controller/fleet/storage/...
 #     and scripts/check-schema-compat.sh, which runs the database package
 #     suite with -tags=integration (inside the second pattern set).
 suite_specs() {
@@ -189,7 +189,7 @@ suite_specs() {
             echo "build||./cmd/cfg ./features/steward/execution/testdata/yaml_module" ;;
         postgres)
             echo "test||./pkg/testing/storage/... ./features/controller/server/..."
-            echo "test|integration|./pkg/cert/... ./pkg/storage/providers/database/... ./features/controller/run/..." ;;
+            echo "test|integration|./pkg/cert/... ./pkg/storage/providers/database/... ./features/controller/run/... ./features/controller/fleet/storage/..." ;;
         *) return 1 ;;
     esac
 }

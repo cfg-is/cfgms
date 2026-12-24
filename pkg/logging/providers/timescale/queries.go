@@ -375,11 +375,29 @@ func (p *TimescaleProvider) buildMessageCondition(value interface{}, argIndex in
 	return "", nil
 }
 
-// buildJSONBCondition builds condition for JSONB field queries
+// buildJSONBCondition builds condition for JSONB field queries. A nil value
+// selects entries without the field; a list selects any of its values.
 func (p *TimescaleProvider) buildJSONBCondition(key string, value interface{}, argIndex int) (string, interface{}) {
+	switch v := value.(type) {
+	case nil:
+		return fmt.Sprintf("NOT jsonb_exists(fields, $%d)", argIndex), key
+	case []string:
+		documents := make([]string, 0, len(v))
+		for _, item := range v {
+			document, err := json.Marshal(map[string]string{key: item})
+			if err != nil {
+				return "", nil
+			}
+			documents = append(documents, string(document))
+		}
+		if len(documents) == 0 {
+			return "", nil
+		}
+		return fmt.Sprintf("fields @> ANY($%d::jsonb[])", argIndex), pq.Array(documents)
+	}
+
 	// Use JSONB containment operator
-	filter := map[string]interface{}{key: value}
-	filterJSON, err := json.Marshal(filter)
+	filterJSON, err := json.Marshal(map[string]interface{}{key: value})
 	if err != nil {
 		return "", nil
 	}

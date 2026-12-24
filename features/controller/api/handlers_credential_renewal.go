@@ -262,15 +262,59 @@ func (s *Server) renewBoundCertificate(
 		return nil, nil, false, errCredentialRenewalNoAccountBinding
 	}
 
+	newCert, err := s.issueRenewedCertificate(ctx, fresh, oldBinding, csr, newKeyFingerprint, markers, actingPrincipalID)
+	if err != nil {
+		return nil, nil, false, err
+	}
+
+	// The new certificate is now live and bound: the host has a working credential
+	// regardless of what happens below. Revoke and unbind the old one.
+	if revokeErr := s.certManager.Revoke(oldSerial); revokeErr != nil {
+		s.logger.Error("Renewed certificate issued and bound, but revoking the old certificate failed; "+
+			"two certificates are live for this account until this is retried",
+			"old_serial", logging.SanitizeLogValue(oldSerial),
+			"new_serial", logging.SanitizeLogValue(newCert.SerialNumber),
+			"error", logging.SanitizeLogValue(revokeErr.Error()))
+		return newCert, fresh, false, nil
+	}
+	if removeErr := s.removeCertBindingFromAccount(ctx, fresh.Username, oldSerial, actingPrincipalID); removeErr != nil {
+		s.logger.Error("Renewed certificate issued and bound and the old certificate was revoked, but removing "+
+			"its binding failed; the old binding will appear active for a certificate that is no longer valid",
+			"old_serial", logging.SanitizeLogValue(oldSerial),
+			"new_serial", logging.SanitizeLogValue(newCert.SerialNumber),
+			"error", logging.SanitizeLogValue(removeErr.Error()))
+		return newCert, fresh, false, nil
+	}
+
+	return newCert, fresh, true, nil
+}
+
+// issueRenewedCertificate signs the certificate that replaces oldBinding's, records it when it
+// is a payload-signing certificate, and binds it to acct. When a step after the signing fails, the
+// new certificate is revoked rather than left live with no binding (mirrors
+// signAndBindCollectedCertificate, #3719); the old one is still bound and valid, so the host has
+// not lost authentication.
+func (s *Server) issueRenewedCertificate(
+	ctx context.Context,
+	acct *account,
+	oldBinding *CertBinding,
+	csr *x509.CertificateRequest,
+	newKeyFingerprint string,
+	markers []string,
+	actingPrincipalID string,
+) (*cert.Certificate, error) {
 	newCert, err := s.certManager.SignClientCertificateRequest(csr.PublicKey, &cert.ClientCertConfig{
-		CommonName:       fresh.Username,
+		CommonName:       acct.Username,
 		Organization:     "CFGMS",
-		ClientID:         fresh.ID,
+		ClientID:         acct.ID,
 		ValidityDays:     credentialCollectValidityDays,
-		TemplateModifier: credentialMarkerModifier(markers, fresh.ID),
+		TemplateModifier: credentialMarkerModifier(markers, acct.ID),
 	})
 	if err != nil {
-		return nil, nil, false, fmt.Errorf("failed to sign renewed certificate: %w", err)
+		return nil, fmt.Errorf("failed to sign renewed certificate: %w", err)
+	}
+	if err := s.recordIssuedSigningCertificate(ctx, newCert); err != nil {
+		return nil, fmt.Errorf("failed to record renewed certificate: %w", err)
 	}
 
 	newBinding := CertBinding{
@@ -282,38 +326,11 @@ func (s *Server) renewBoundCertificate(
 		// "now" by a renewal (Issue #3724 AC).
 		HumanApprovedAt: oldBinding.HumanApprovedAt,
 	}
-
-	if err := s.bindCertOnAccount(ctx, fresh.Username, newBinding, actingPrincipalID); err != nil {
-		// The old certificate is still bound and valid — the host has not lost
-		// authentication. Revoke the orphaned new certificate rather than leaving it
-		// live with no binding (mirrors signAndBindCollectedCertificate, #3719).
-		if revokeErr := s.certManager.Revoke(newCert.SerialNumber); revokeErr != nil {
-			s.logger.Error("Failed to revoke renewed certificate after bind failure",
-				"error", logging.SanitizeLogValue(revokeErr.Error()))
-		}
-		return nil, nil, false, fmt.Errorf("failed to bind renewed certificate: %w", err)
+	if err := s.bindCertOnAccount(ctx, acct.Username, newBinding, actingPrincipalID); err != nil {
+		s.revokeUnusedCertificate(newCert.SerialNumber, "the renewed certificate could not be bound to its account")
+		return nil, fmt.Errorf("failed to bind renewed certificate: %w", err)
 	}
-
-	// The new certificate is now live and bound: the host has a working credential
-	// regardless of what happens below. Revoke and unbind the old one.
-	if revokeErr := s.certManager.Revoke(oldSerial); revokeErr != nil {
-		s.logger.Error("Renewed certificate issued and bound, but revoking the old certificate failed; "+
-			"two certificates are live for this account until this is retried",
-			"old_serial", logging.SanitizeLogValue(oldSerial),
-			"new_serial", newCert.SerialNumber,
-			"error", logging.SanitizeLogValue(revokeErr.Error()))
-		return newCert, fresh, false, nil
-	}
-	if removeErr := s.removeCertBindingFromAccount(ctx, fresh.Username, oldSerial, actingPrincipalID); removeErr != nil {
-		s.logger.Error("Renewed certificate issued and bound and the old certificate was revoked, but removing "+
-			"its binding failed; the old binding will appear active for a certificate that is no longer valid",
-			"old_serial", logging.SanitizeLogValue(oldSerial),
-			"new_serial", newCert.SerialNumber,
-			"error", logging.SanitizeLogValue(removeErr.Error()))
-		return newCert, fresh, false, nil
-	}
-
-	return newCert, fresh, true, nil
+	return newCert, nil
 }
 
 // handleRenewCredential handles POST /api/v1/credential-renewal. Registered on the

@@ -42,12 +42,19 @@ import (
 func setupCertTestServer(t *testing.T) (*Server, *cert.Manager) {
 	t.Helper()
 	setTestSecretsEnv(t)
+	certMgr := newTestCertManager(t)
+	return newCertTestServer(t, pkgtesting.SetupTestStorage(t), certMgr), certMgr
+}
 
+// newCertTestServer builds the server of setupCertTestServer on the given storage and
+// certificate manager. Servers built in one test share the secret store setTestSecretsEnv
+// names, as the nodes of a cluster do.
+func newCertTestServer(t *testing.T, storageManager *storageinterfaces.StorageManager, certMgr *cert.Manager) *Server {
+	t.Helper()
 	cfg := config.DefaultConfig()
 	cfg.Certificate.EnableCertManagement = false
 
 	logger := logging.NewNoopLogger()
-	storageManager := pkgtesting.SetupTestStorage(t)
 
 	rbacManager := rbac.NewManagerWithStorage(
 		storageManager.GetAuditStore(),
@@ -71,8 +78,6 @@ func setupCertTestServer(t *testing.T) (*Server, *cert.Manager) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = auditMgr.Stop(context.Background()) })
 
-	certMgr := newTestCertManager(t)
-
 	server, err := New(
 		cfg, logger, controllerService, configService,
 		nil, rbacService, certMgr, tenantManager, rbacManager,
@@ -93,7 +98,7 @@ func setupCertTestServer(t *testing.T) (*Server, *cert.Manager) {
 		}
 	})
 
-	return server, certMgr
+	return server
 }
 
 // TestHandleListCertificates_ReturnsRealData verifies the list endpoint returns
