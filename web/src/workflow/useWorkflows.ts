@@ -228,7 +228,8 @@ export interface TriggerItem {
   workflow_name?: string
   created_at?: string
   updated_at?: string
-  schedule?: { cron_expression: string }
+  /* next_execution is absent when the schedule is not due again (the trigger is not active, for example). */
+  schedule?: { cron_expression: string; next_execution?: string }
   webhook?: { path: string }
   /*
    * Ownership and pinning (Issue #6490). Every field is absent on a controller that
@@ -575,6 +576,13 @@ function addTriggerOwnership(t: TriggerItem, r: Record<string, unknown>): Trigge
   return t
 }
 
+function parseTriggerSchedule(value: unknown): TriggerItem['schedule'] {
+  const r = obj(value)
+  if (r === null) return undefined
+  const next = str(r.next_execution)
+  return { cron_expression: str(r.cron_expression), ...(next !== '' ? { next_execution: next } : {}) }
+}
+
 export function parseTriggerItem(value: unknown): TriggerItem | null {
   if (typeof value !== 'object' || value === null) return null
   const r = value as Record<string, unknown>
@@ -594,10 +602,7 @@ export function parseTriggerItem(value: unknown): TriggerItem | null {
       r.created_at !== undefined ? str(r.created_at) : undefined,
     updated_at:
       r.updated_at !== undefined ? str(r.updated_at) : undefined,
-    schedule:
-      typeof r.schedule === 'object' && r.schedule !== null
-        ? { cron_expression: str((r.schedule as Record<string, unknown>).cron_expression) }
-        : undefined,
+    schedule: parseTriggerSchedule(r.schedule),
     webhook:
       typeof r.webhook === 'object' && r.webhook !== null
         ? { path: str((r.webhook as Record<string, unknown>).path) }

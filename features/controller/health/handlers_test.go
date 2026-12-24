@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/cfgis/cfgms/pkg/testutil/logcapture"
 )
 
 // newSnapshotHandler returns a real Handler over a real Collector whose current
@@ -64,7 +66,7 @@ func decodeBody(t *testing.T, rec *httptest.ResponseRecorder) map[string]interfa
 }
 
 func TestWriteSuccessResponseEncodeFailure(t *testing.T) {
-	readLogs := captureHealthLogs(t)
+	readLogs := logcapture.Start(t, "controller.health")
 	h := newSnapshotHandler(t, availableMemorySystem())
 	rec := httptest.NewRecorder()
 
@@ -87,7 +89,7 @@ func TestWriteSuccessResponseEncodeFailure(t *testing.T) {
 		t.Fatalf("body status = %v, want 500", body["status"])
 	}
 
-	logged := entriesWith(readLogs(), "ERROR", "Failed to encode health response")
+	logged := logcapture.With(readLogs(), "ERROR", "Failed to encode health response")
 	if len(logged) != 1 {
 		t.Fatalf("logged %d %q error entries, want 1", len(logged), "Failed to encode health response")
 	}

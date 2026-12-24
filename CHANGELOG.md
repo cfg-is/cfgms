@@ -9,12 +9,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A schedule does not fire again when another controller node takes over the scheduler, for
+  example when the leading node restarts (Epic #6490). The node that fires claims the due time
+  in the trigger store first (new table `cfgms_trigger_schedule_claims`, migration 022). The
+  next node still fires, late, a due time that no node claimed, when it had armed the schedule
+  before that time. While nodes of the previous release still run, a takeover can fire the
+  last due time again.
+- A schedule runs only at the times it names. A cron expression whose next date is more than a
+  year away (`0 0 29 2 *`) ran every hour until then; it now waits for its date, and one whose
+  date never comes (`0 0 31 2 *`) is refused.
+- Every controller node answers when a trigger's schedule is due next
+  (`schedule.next_execution`), also before its first run, and when it last started a run
+  (`schedule.last_execution`); `cfg workflow trigger list` and `show` and the web trigger
+  list show the next run (Epic #6490). Before, only the node that had fired the schedule
+  answered them.
+- Publishing a workflow names the published callers it stops, before the tap (Epic #6490).
+  When a version is published again with other workflow bindings, `publish/begin` returns
+  `stopped_callers`: the published workflows of the tenant that bind it, directly or through
+  others, and stop until each is published again, in that order, with `enabled_trigger` on the
+  ones an enabled trigger pins. `cfg workflow publish` prints them before it signs and the web
+  console lists them before the passkey prompt. The publish is not refused for them. The web
+  builder now offers "Publish again" for a verifying published version that calls other
+  workflows, which binds their newest published versions.
 - A trigger says why its last fire was refused or failed, on every controller node
   (Epic #6490). A node answers the stored `last_fire` on its next list or read, whichever node
   fired. A start the engine refuses is recorded with its reason (`step_not_permitted`,
   `step_permissions_unavailable`, `inputs_invalid`, `version_not_verified`,
   `grant_run_refused` or `start_failed`), the refused execution's id and, for a refused step or
-  refused inputs, one sentence (`error_detail`); the executions route lists it as `failed`.
+  refused inputs, one sentence (`error_detail`); the executions route lists it as `failed`, and
+  a run now answers its reason code as `error` where the answer may not name called workflows.
   `GET /api/v1/triggers/{id}` answers `pinned_publication` as the list does, every trigger
   answer follows one rule for who sees the names of called workflows, and `cfg workflow trigger
   show` and the web console show these. The publication message reads right for one workflow to
@@ -421,6 +444,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Cancelling a run frees the device for its next command (Issue #7439). The device's next queued
+  command is now sent within one dispatcher poll interval (30 seconds by default) after the cancel, on
+  a single controller and on a cluster, whichever node served the cancel. The same holds after the
+  controller closes an expired job. Before, the next command waited until the lock of the cancelled
+  execution ended: two times the execution timeout for a script.
+
 - A steward's configuration fetch that gets no answer no longer waits without end (Issue #7384). It
   fails when its stream does not open within 10 seconds or an open stream delivers nothing for 15
   seconds. A fetch at connect, after a re-admission or after a change of the trusted signing
@@ -481,6 +510,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tenant-scoped caller gets one `403` for a path outside its subtree and for one that does not
   resolve. `docs/administration/cli-selectors.md` has the path forms and the answers a root
   caller gets.
+
+- A configuration change reaches its steward also when the steward's connection had gone silent
+  before the controller noticed (Epic #6896). Before, a config sync sent into such a connection
+  was recorded `delivered` and never sent again, so a config upload, a config push, a tag or role
+  change or a launcher rollout, halt or rollback was lost until the next change or a steward
+  restart. A `sync_config` delivery now stays `pending` until the steward reports that it fetched
+  and ran its configuration, is then `acknowledged`, and is sent again when the steward
+  reconnects without having reported it. **API change:** `PUT /api/v1/stewards/{id}/config` and
+  `POST /api/v1/config/push` normally answer `pending` where they answered `delivered`, with the
+  reason in `delivery_detail` (`detail` for a push); read `GET /api/v1/commands/{id}` for the
+  outcome. For these deliveries `delivery_detail` holds a fixed code instead of the raw send error.
+  It works with stewards already installed, and in a cluster once every node is upgraded. The
+  workflow steps `set_ha_role` and `move_resource_to_cluster` now record a delivery too.
 
 - A tenant-level launcher rollout, halt or rollback reaches a steward that was `lost` when it was
   written (Epic #6896). Before, the write left such a steward out and it heard nothing when it
