@@ -12,6 +12,7 @@ import (
 
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	"github.com/cfgis/cfgms/pkg/storage/providers/internal/sqlstore"
+	"github.com/cfgis/cfgms/pkg/storage/sqlitefile"
 )
 
 // SQLiteTriggerStore implements business.TriggerStore using a SQLite database.
@@ -103,7 +104,7 @@ func (s *SQLiteTriggerStore) StoreTrigger(ctx context.Context, record *business.
 	// reads the stored updated_at again.
 	var updatedAt time.Time
 	err = retryOnBusy(ctx, func() error {
-		return inImmediateTx(ctx, s.db, func(conn *sql.Conn) error {
+		return sqlitefile.InImmediateTx(ctx, s.db, func(conn *sql.Conn) error {
 			var err error
 			updatedAt, err = storeTriggerOnConn(ctx, conn, record, methodJSON)
 			return err
@@ -250,7 +251,7 @@ func (s *SQLiteTriggerStore) StoreTriggerIfUnchanged(ctx context.Context, record
 	var applied bool
 	var updatedAt, createdAt time.Time
 	err = retryOnBusy(ctx, func() error {
-		return inImmediateTx(ctx, s.db, func(conn *sql.Conn) error {
+		return sqlitefile.InImmediateTx(ctx, s.db, func(conn *sql.Conn) error {
 			var err error
 			applied, updatedAt, createdAt, err = storeTriggerIfUnchangedOnConn(ctx, conn, record, methodJSON, expectedUpdatedAt)
 			return err
@@ -466,7 +467,7 @@ func (s *SQLiteTriggerStore) ListUnsealedConfigs(ctx context.Context, afterTrigg
 
 // ReplaceConfig implements business.TriggerConfigUpgradeStore. Like every write that
 // replaces a configuration that is not encrypted, it leaves the database file to be
-// compacted (triggerEraseDDL); the run store of the same file does that
+// compacted (sqlitefile.EraseTriggersDDL); the run store of the same file does that
 // (RunStoreSQL.eraseReplaced in features/controller/run).
 func (s *SQLiteTriggerStore) ReplaceConfig(ctx context.Context, triggerID string, old, sealed []byte) error {
 	err := retryOnBusy(ctx, func() error {
