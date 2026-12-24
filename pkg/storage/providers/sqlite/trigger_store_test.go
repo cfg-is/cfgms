@@ -519,3 +519,55 @@ func TestSQLiteTriggerStore_InsertTriggerIsInsertOnly(t *testing.T) {
 	_, err = store.InsertTrigger(ctx, &business.TriggerRecord{ID: "ins-2"})
 	assert.Error(t, err)
 }
+
+// TestSQLiteTriggerStore_ClaimScheduleDue: of many claims of one due time at once exactly one is
+// given, a later due time is claimed again, and a delete of the trigger removes the claim.
+func TestSQLiteTriggerStore_ClaimScheduleDue(t *testing.T) {
+	store := newTestTriggerStore(t)
+	ctx := context.Background()
+	require.NoError(t, store.StoreTrigger(ctx, testTriggerRecord("sq-claim", "tenant-a")))
+	due := time.Date(2026, 12, 24, 2, 0, 0, 0, time.UTC)
+	through := due.Add(1500 * time.Microsecond)
+
+	const nodes = 16
+	type answer struct {
+		claimed bool
+		through time.Time
+		err     error
+	}
+	answers := make(chan answer, nodes)
+	for range nodes {
+		go func() {
+			claimed, at, err := store.ClaimScheduleDue(ctx, "sq-claim", due, through)
+			answers <- answer{claimed, at, err}
+		}()
+	}
+	given := 0
+	for range nodes {
+		got := <-answers
+		require.NoError(t, got.err)
+		if got.claimed {
+			given++
+			continue
+		}
+		assert.True(t, through.Equal(got.through), "%s", got.through)
+	}
+	assert.Equal(t, 1, given)
+
+	claimed, at, err := store.ClaimScheduleDue(ctx, "sq-claim", through, through.Add(time.Hour))
+	require.NoError(t, err)
+	assert.False(t, claimed, "a claim through a due time covers it")
+	assert.True(t, through.Equal(at))
+	claimed, _, err = store.ClaimScheduleDue(ctx, "sq-claim", due.Add(24*time.Hour), due.Add(25*time.Hour))
+	require.NoError(t, err)
+	assert.True(t, claimed)
+
+	require.NoError(t, store.DeleteTrigger(ctx, "sq-claim"))
+	claimed, _, err = store.ClaimScheduleDue(ctx, "sq-claim", due, through)
+	require.NoError(t, err)
+	assert.True(t, claimed, "the claim went with the trigger")
+	require.ErrorIs(t, store.DeleteTrigger(ctx, "sq-claim"), business.ErrTriggerNotFound)
+
+	_, _, err = store.ClaimScheduleDue(ctx, "", due, through)
+	require.Error(t, err)
+}

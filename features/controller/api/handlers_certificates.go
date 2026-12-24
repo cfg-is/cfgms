@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/gorilla/mux"
@@ -452,66 +451,18 @@ func (s *Server) handleListCertificates(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// Get steward_id filter from query params
+	// The steward_id filter matches on common name.
 	stewardID := r.URL.Query().Get("steward_id")
 
-	// Get certificates from certificate manager
-	certificates := make([]CertificateInfo, 0)
-	if stewardID != "" {
-		// Filter by steward ID (common name)
-		certInfos, err := s.certManager.GetCertificateByCommonName(stewardID)
-		if err != nil {
-			s.logger.Error("Failed to get certificates for steward", "steward_id", logging.SanitizeLogValue(stewardID), "error", logging.SanitizeLogValue(err.Error()))
-			s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to get certificates", "INTERNAL_ERROR")
-			return
-		}
-
-		for _, certInfo := range certInfos {
-			// The owning steward is the certificate's recorded ClientID, never the
-			// caller-supplied query param. GetCertificateByCommonName matches on
-			// COMMON NAME, which is independent of the owner (a cert may be issued
-			// with an FQDN common name while ClientID is the steward ID — see
-			// service.CertificateProvisioningRequest). Labelling the result with the
-			// query param would make the tenant-scope filter below evaluate a
-			// caller-controlled string instead of the resource's actual owner,
-			// disclosing other tenants' certificates. Fall back to the query param
-			// only when the cert carries no ClientID at all, in which case it is a
-			// controller-internal cert that the scope filter treats as unattributable.
-			ownerStewardID := certInfo.ClientID
-			if ownerStewardID == "" {
-				ownerStewardID = stewardID
-			}
-			certificates = append(certificates, CertificateInfo{
-				SerialNumber:        certInfo.SerialNumber,
-				CommonName:          certInfo.CommonName,
-				StewardID:           ownerStewardID,
-				IsValid:             certInfo.IsValid,
-				IssuedAt:            certInfo.CreatedAt,
-				ExpiresAt:           certInfo.ExpiresAt,
-				DaysUntilExpiration: safeInt32(certInfo.DaysUntilExpiration), // Safe conversion with bounds validation
-				NeedsRenewal:        certInfo.NeedsRenewal,
-			})
-		}
-	} else {
-		certInfos, err := s.certManager.ListCertificates()
-		if err != nil {
-			s.logger.Error("Failed to list certificates", "error", logging.SanitizeLogValue(err.Error()))
-			s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to list certificates", "INTERNAL_ERROR")
-			return
-		}
-		for _, certInfo := range certInfos {
-			certificates = append(certificates, CertificateInfo{
-				SerialNumber:        certInfo.SerialNumber,
-				CommonName:          certInfo.CommonName,
-				StewardID:           certInfo.ClientID,
-				IsValid:             certInfo.IsValid,
-				IssuedAt:            certInfo.CreatedAt,
-				ExpiresAt:           certInfo.ExpiresAt,
-				DaysUntilExpiration: safeInt32(certInfo.DaysUntilExpiration),
-				NeedsRenewal:        certInfo.NeedsRenewal,
-			})
-		}
+	certInfos, err := s.knownCertificates(r.Context(), stewardID)
+	if err != nil {
+		s.logger.Error("Failed to list certificates",
+			"steward_id", logging.SanitizeLogValue(stewardID),
+			"error", logging.SanitizeLogValue(err.Error()))
+		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to list certificates", "INTERNAL_ERROR")
+		return
 	}
+	certificates := listedCertificates(certInfos, stewardID)
 
 	// A failed owner lookup is fatal only for the boundary-subject read decision
 	// below; for every other caller TenantID is display enrichment and the
@@ -570,6 +521,39 @@ func (s *Server) handleListCertificates(w http.ResponseWriter, r *http.Request) 
 	}
 
 	s.writeSuccessResponse(w, certificates)
+}
+
+// listedCertificates converts certInfos to list rows. stewardID is the caller's steward_id
+// filter, empty when there is none.
+func listedCertificates(certInfos []*cert.CertificateInfo, stewardID string) []CertificateInfo {
+	certificates := make([]CertificateInfo, 0, len(certInfos))
+	for _, certInfo := range certInfos {
+		// The owning steward is the certificate's recorded ClientID, never the
+		// caller-supplied query param. The filter matches on COMMON NAME, which is
+		// independent of the owner (a cert may be issued with an FQDN common name
+		// while ClientID is the steward ID — see
+		// service.CertificateProvisioningRequest). Labelling the result with the
+		// query param would make the tenant-scope filter evaluate a
+		// caller-controlled string instead of the resource's actual owner,
+		// disclosing other tenants' certificates. Fall back to the query param
+		// only when the cert carries no ClientID at all, in which case it is a
+		// controller-internal cert that the scope filter treats as unattributable.
+		ownerStewardID := certInfo.ClientID
+		if ownerStewardID == "" {
+			ownerStewardID = stewardID
+		}
+		certificates = append(certificates, CertificateInfo{
+			SerialNumber:        certInfo.SerialNumber,
+			CommonName:          certInfo.CommonName,
+			StewardID:           ownerStewardID,
+			IsValid:             certInfo.IsValid,
+			IssuedAt:            certInfo.CreatedAt,
+			ExpiresAt:           certInfo.ExpiresAt,
+			DaysUntilExpiration: safeInt32(certInfo.DaysUntilExpiration), // Safe conversion with bounds validation
+			NeedsRenewal:        certInfo.NeedsRenewal,
+		})
+	}
+	return certificates
 }
 
 // attachCertTenants sets TenantID on each certificate from its owning steward's
@@ -701,6 +685,24 @@ type RevokeCertificateResponse struct {
 	IsRevoked    bool   `json:"is_revoked"`
 }
 
+// requireKnownCertificate returns the certificate with this serial, or writes the error response
+// and returns false: 404 when this node does not know it, 500 with failureMsg when the lookup fails.
+func (s *Server) requireKnownCertificate(w http.ResponseWriter, r *http.Request, serial, failureMsg string) (*cert.Certificate, bool) {
+	certData, err := s.knownCertificate(r.Context(), serial)
+	if err != nil {
+		s.logger.Error(failureMsg,
+			"serial", logging.SanitizeLogValue(serial),
+			"error", logging.SanitizeLogValue(err.Error()))
+		s.writeErrorResponse(w, http.StatusInternalServerError, failureMsg, "INTERNAL_ERROR")
+		return nil, false
+	}
+	if certData == nil {
+		s.writeErrorResponse(w, http.StatusNotFound, "Certificate not found", "CERTIFICATE_NOT_FOUND")
+		return nil, false
+	}
+	return certData, true
+}
+
 // handleGetCertificate handles GET /api/v1/certificates/{serial}.
 // Returns CertificateInfo for the given serial number. Callers scoped to a tenant
 // may only see certificates whose owning steward lives within their subtree — an
@@ -715,16 +717,8 @@ func (s *Server) handleGetCertificate(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	serial := vars["serial"]
 
-	certData, err := s.certManager.GetCertificate(serial)
-	if err != nil {
-		if strings.Contains(err.Error(), "not found") {
-			s.writeErrorResponse(w, http.StatusNotFound, "Certificate not found", "CERTIFICATE_NOT_FOUND")
-		} else {
-			s.logger.Error("Failed to get certificate",
-				"serial", logging.SanitizeLogValue(serial),
-				"error", logging.SanitizeLogValue(err.Error()))
-			s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to get certificate", "INTERNAL_ERROR")
-		}
+	certData, ok := s.requireKnownCertificate(w, r, serial, "Failed to get certificate")
+	if !ok {
 		return
 	}
 
@@ -817,16 +811,8 @@ func (s *Server) handleRevokeCertificate(w http.ResponseWriter, r *http.Request)
 	serial := vars["serial"]
 
 	// Resolve the cert first to verify existence and get the owning steward.
-	certData, err := s.certManager.GetCertificate(serial)
-	if err != nil {
-		if strings.Contains(err.Error(), "not found") {
-			s.writeErrorResponse(w, http.StatusNotFound, "Certificate not found", "CERTIFICATE_NOT_FOUND")
-		} else {
-			s.logger.Error("Failed to get certificate for revocation",
-				"serial", logging.SanitizeLogValue(serial),
-				"error", logging.SanitizeLogValue(err.Error()))
-			s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to revoke certificate", "INTERNAL_ERROR")
-		}
+	certData, ok := s.requireKnownCertificate(w, r, serial, "Failed to revoke certificate")
+	if !ok {
 		return
 	}
 

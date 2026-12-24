@@ -57,6 +57,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -176,7 +177,8 @@ func expandEnvWithDefaults(content string) string {
 // the complete configuration before returning.
 //
 // Returns the loaded and validated configuration, or an error if no configuration
-// is found, parsing fails, or validation fails.
+// is found, parsing fails, or validation fails. The error is ErrNoConfiguration
+// only when every candidate is certainly absent.
 func LoadConfiguration(configPath string) (StewardConfig, error) {
 	var config StewardConfig
 
@@ -188,14 +190,61 @@ func LoadConfiguration(configPath string) (StewardConfig, error) {
 	// Search for configuration file in priority order
 	searchPaths := getConfigSearchPaths()
 
+	var unreachable error
 	for _, path := range searchPaths {
-		if _, err := os.Stat(path); err == nil {
+		found, err := findCandidate(path)
+		if found {
+			if unreachable != nil {
+				logging.ForModule("steward-config").Warn("a higher-priority steward configuration file cannot be reached; settings in it have no effect",
+					"loaded_path", logging.SanitizeLogValue(path),
+					"error", logging.SanitizeLogValue(unreachable.Error()))
+			}
 			warnShadowedConfigs(searchPaths, path)
 			return loadAndRecord(path)
 		}
+		if unreachable == nil {
+			unreachable = err
+		}
+	}
+	if unreachable != nil {
+		return config, unreachable
 	}
 
 	return config, fmt.Errorf("%w in search paths", ErrNoConfiguration)
+}
+
+// findCandidate reports whether the configuration file path can be read from.
+// The error is nil only when the file is certainly absent. A file that may exist
+// but cannot be reached (a link whose target is missing, a directory that may
+// not be searched, a drive that is offline) is an error: a caller that applies
+// defaults when there is no file must not apply them over settings it could not
+// read.
+func findCandidate(path string) (bool, error) {
+	_, err := os.Stat(path)
+	if err == nil {
+		return true, nil
+	}
+	absent := func(err error) bool {
+		return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
+	}
+	if !absent(err) {
+		return false, fmt.Errorf("configuration file cannot be reached: %w", err)
+	}
+
+	// Stat follows links, so its not-exist error does not prove absence. The file
+	// is absent when the nearest existing entry above it is itself reachable.
+	for entry := path; ; entry = filepath.Dir(entry) {
+		_, lerr := os.Lstat(entry)
+		if lerr == nil {
+			if _, terr := os.Stat(entry); entry != path && terr == nil {
+				return false, nil
+			}
+			return false, fmt.Errorf("configuration file cannot be reached: %s does not lead to an existing target: %w", entry, err)
+		}
+		if !absent(lerr) || filepath.Dir(entry) == entry {
+			return false, fmt.Errorf("configuration file cannot be reached: %w", lerr)
+		}
+	}
 }
 
 // loadAndRecord loads path and records it with the boot-config write guard, so
@@ -294,6 +343,14 @@ func warnShadowedConfigs(searchPaths []string, loaded string) []string {
 		}
 	}
 	return shadowed
+}
+
+// DefaultConfiguration returns the configuration of a steward that has no
+// configuration file: every default an empty file would get.
+func DefaultConfiguration() StewardConfig {
+	var config StewardConfig
+	applyDefaults(&config)
+	return config
 }
 
 // applyDefaults sets default values for configuration fields

@@ -384,8 +384,8 @@ func (e *Executor) handDeclaredResources(resources []config.ResourceConfig, fail
 		if failedModules[bundle] != "" {
 			continue
 		}
-		module, err := e.factory.CreateModuleInstance(bundle)
-		if err != nil || module == nil {
+		module, err := e.factory.LoadModule(bundle)
+		if err != nil {
 			continue
 		}
 		if aware, ok := module.(modules.DeclaredResourceAware); ok {
@@ -440,21 +440,8 @@ func (e *Executor) ExecuteResource(ctx context.Context, resource config.Resource
 		"resource_id", resourceID,
 		"module", resource.Module)
 
-	module, err := e.factory.CreateModuleInstance(bundle)
-	if err != nil {
-		result.Error = fmt.Sprintf("failed to load module: %v", err)
-		result.ExecutionTime = time.Since(startTime)
-		if rerr := e.handleResourceError(resource, err); rerr != nil {
-			result.Error = rerr.Error()
-			return result
-		}
-		return result
-	}
-
-	if module == nil {
-		// Module loading failed but error handling allowed continuation
-		result.Status = StatusSkipped
-		result.Error = "module loading failed but continuing per configuration"
+	module, ok := e.loadResourceModule(&result, resource, bundle)
+	if !ok {
 		result.ExecutionTime = time.Since(startTime)
 		return result
 	}
@@ -682,6 +669,29 @@ func (e *Executor) ExecuteResource(ctx context.Context, resource config.Resource
 	return result
 }
 
+// loadResourceModule returns the module of a resource. When it does not load, the
+// reason is recorded in result and false is returned: the resource is skipped when
+// the module-load policy continues past the failure, and failed otherwise.
+func (e *Executor) loadResourceModule(result *ResourceResult, resource config.ResourceConfig, bundle string) (modules.Module, bool) {
+	module, err := e.factory.CreateModuleInstance(bundle)
+	if err == nil {
+		return module, true
+	}
+	// The reason can hold text from the installed tree or the module process, and
+	// goes to the controller once per resource: keep it on one line and bounded.
+	reason := logging.SanitizeLogValue(err.Error())
+	if errors.Is(err, factory.ErrModuleLoadSkipped) {
+		result.Status = StatusSkipped
+		result.Error = reason
+		return nil, false
+	}
+	result.Error = "failed to load module: " + reason
+	if rerr := e.handleResourceError(resource, err); rerr != nil {
+		result.Error = logging.SanitizeLogValue(rerr.Error())
+	}
+	return nil, false
+}
+
 // prepareDesiredState builds the desired state of a resource and configures the
 // module with it. When either step fails it records the error in result, handled by
 // the resource-failure policy, and returns false.
@@ -836,16 +846,16 @@ func (e *Executor) handleResourceError(resource config.ResourceConfig, err error
 	switch e.config.ResourceFailure {
 	case config.ActionContinue:
 		e.logger.Error("Resource execution failed, continuing",
-			"resource", resource.Name,
-			"error", err)
+			"resource", logging.SanitizeLogValue(resource.Name),
+			"error", logging.SanitizeLogValue(err.Error()))
 	case config.ActionWarn:
 		e.logger.Warn("Resource execution failed",
-			"resource", resource.Name,
-			"error", err)
+			"resource", logging.SanitizeLogValue(resource.Name),
+			"error", logging.SanitizeLogValue(err.Error()))
 	case config.ActionFail:
 		e.logger.Error("Resource execution failed",
-			"resource", resource.Name,
-			"error", err)
+			"resource", logging.SanitizeLogValue(resource.Name),
+			"error", logging.SanitizeLogValue(err.Error()))
 		return fmt.Errorf("convergence aborted by ActionFail policy: %w", err)
 	}
 	return nil
