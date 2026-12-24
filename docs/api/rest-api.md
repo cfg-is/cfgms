@@ -4030,7 +4030,16 @@ check every run passes.
 - `authorized_by`, `authorized_at` — who last set the owner, workflow, scope, authority,
   version or pinned content, and when.
 - `attention` — computed on every read: `owner_unknown` (no owner), `not_pinned` (no
-  pinned version), `stopped` (the trigger was stopped).
+  pinned version), `stopped` (the trigger was stopped), `cannot_run` (the trigger could
+  not be set up to fire; `status_reason` says why).
+- `status_reason` — why a trigger with `status` `error` does not fire, found when the
+  controller loads it and never stored: for a schedule that cannot run, the sentence a
+  create with it is refused with (`schedule_invalid`), for example `the schedule cannot run: it names a
+  date that never comes`; for anything else a general sentence, and the controller log has
+  the detail. A set-up refuses such a schedule, so it is met on a trigger stored by an
+  earlier release, or on a node that does not know the schedule's time zone. An update
+  with a schedule that runs repairs it. A trigger that is not `active` carries neither the
+  reason nor the marker; enabling it is refused with the reason.
 - `stopped` — `{"reason": ..., "at": ..., "by": ...}` when the trigger was stopped: by a
   fire (`owner_deleted`, `grant_revoked`, `grant_expired`, `grant_unavailable`; no `by`), or
   by an administrator who revoked what its owner set up (`owner_access_revoked`, `by` the
@@ -4085,11 +4094,17 @@ check every run passes.
   trigger (an update, a claim, or a disable followed by an enable) lifts an
   `error_handling` stop and can start the count again. To stop a schedule for good, disable
   the trigger or set the schedule's `end_time`.
+
+  A schedule names times on the clock of its `timezone`. A time that a clock change skips
+  (02:30 on the day the clocks go forward from 02:00 to 03:00) is skipped, not run late:
+  the schedule runs next at the following time it names. A time that a clock change repeats
+  (01:30 on the day the clocks go back from 02:00 to 01:00) comes twice, and the schedule
+  runs both times. A schedule in UTC, the default, meets neither.
 - `schedule.last_execution` — when the schedule last started a run (a refused fire and a run
   now do not count), from the stored fire history, which keeps the last 50 fires.
 
 A request body that sets `owner`, `workflow_hash`, `authorized_by`, `authorized_at`,
-`attention`, `stopped`, `last_fire` or `recent_fires` is ignored for those fields. The fire
+`attention`, `status_reason`, `stopped`, `last_fire` or `recent_fires` is ignored for those fields. The fire
 history behind `recent_fires` is read with `GET /api/v1/triggers/{id}/executions`.
 
 **Fire-time check:** every fire — a schedule and
@@ -4238,7 +4253,8 @@ list or read of the trigger.
 
 **Set-up refusals:** create, update and claim answer a refusal with
 `{"error": "<message>", "code": "<reason>", "timestamp": "..."}`. Codes include
-`not_pinned` and `version_invalid` (`400`), `version_not_found` (`400`),
+`not_pinned` and `version_invalid` (`400`), `schedule_invalid` (`400`: the schedule cannot
+run; the message says why), `version_not_found` (`400`),
 `version_not_published` (`403`), `permission_missing` (the caller lacks the permission,
 or the owner would be refused at fire time) and `not_a_person` (`403`),
 `not_owner` (`409`), `no_authorizer` and `no_principal` (`403`), `authority_kind_invalid`,
@@ -4347,6 +4363,12 @@ are stored and passed to every run; for a version whose script steps read run in
 must be inputs the version takes (`inputs_invalid` otherwise). A `schedule` or `webhook`
 fires only with `"enabled": true`.
 
+A `schedule` that cannot run is refused with `400` and code `schedule_invalid`, whatever the
+trigger's `status`, and `error` says why: `cron_expression` is missing, does not have 5 or 6
+fields or has a value a field does not take, `timezone` is not known, or the expression
+names a date that never comes (`0 0 31 2 *`). `PUT /api/v1/triggers/{id}` and
+`POST /api/v1/triggers/{id}/enable` refuse it in the same way.
+
 **Request Body:**
 
 ```json
@@ -4400,7 +4422,7 @@ List triggers with optional filtering.
 - `tenant_id` — tenant path prefix filter
 - `tags` — comma-separated list
 - `created_after` / `created_before` — RFC 3339 timestamps
-- `attention` — `owner_unknown` | `not_pinned` | `stopped` | `any` (a trigger with at
+- `attention` — `owner_unknown` | `not_pinned` | `stopped` | `cannot_run` | `any` (a trigger with at
   least one marker); any other value is `400`. `?attention=owner_unknown` lists the
   triggers an admin must claim or delete (`cfg workflow trigger claim` or
   `cfg workflow trigger delete`).
@@ -4436,7 +4458,8 @@ Get a trigger by ID.
 Update a trigger. The `{id}` path value overrides any `id` field in the body. Only the
 trigger's owner may update it; anyone else gets `409` with code `not_owner` and claims
 the trigger first. The owner and `last_fire` are kept; a successful update clears a
-fire's `stopped` (the status is the one in the body). A trigger revoked with its owner's
+fire's `stopped`. The status is the one in the body; a body with no `status`, or with the
+`error` a read answered, keeps the stored one. A trigger revoked with its owner's
 access (`stopped.reason` `owner_access_revoked`) stays revoked and `inactive` whatever the
 body says.
 
@@ -4511,7 +4534,8 @@ Enable a previously disabled trigger. Enabling clears a fire's `stopped` and kee
 trigger an admin disabled inactive. A trigger revoked with its owner's access
 (`stopped.reason` `owner_access_revoked`) is not enabled: the request answers `409` with
 code `TRIGGER_REVOKED` (audited as a denied `trigger.enable`), and only a claim resumes it.
-A disable keeps such a trigger revoked.
+A trigger whose stored schedule cannot run is not enabled either: `400` with code
+`schedule_invalid` and the reason (audited the same way). A disable keeps such a trigger revoked.
 
 **Authentication:** Required  
 **Required permission:** `trigger:manage`  
@@ -5886,6 +5910,54 @@ Each web account has exactly one of:
 | neither | Account belongs to the caller's own tenant on creation. A caller with no tenant is refused with `403 NO_TENANT_SCOPE`. |
 
 `root_scope` and `tenant_id` are mutually exclusive — supplying both returns `400 INVALID_SCOPE`. An empty `tenant_id` alone **never** grants root scope; `root_scope: true` must be set explicitly (defense-in-depth).
+
+#### Accounts and RBAC roles
+
+Every account has an RBAC subject whose ID is the account `id`. Creating an account
+(this route, or approving a credential request for a new account) stores the subject
+first. An account that the controller host's own setup tools create (the first
+administrator and admin bundles) gets its subject at the next controller start, or when a
+subject route first addresses it. A new account holds no role. The subject's
+tenant follows the account's tenant; a root-scope account's subject is in the
+deployment's root tenant. A reset that moves an account to another tenant removes all its
+role assignments, recorded as `account.roles_removed`. Deleting an account removes its
+subject and assignments. A reset that keeps the account's tenant goes on when the subject
+cannot be stored: the account event then carries `rbac_subject_store_failed`. A new account
+and a tenant move fail with `500` instead. On a tenant move the roles are removed before the
+account record is written, so a move that then fails with `409` or `500` has already
+removed them; that is audited as `account.roles_removed`. At controller start, every stored account without a subject gets
+one, a subject in another tenant than its account is moved (losing its roles), and a
+subject a deleted account left behind is removed.
+
+On the subject routes the account record decides the tenant: the caller's scope is checked
+on the account's tenant, under the same rule as the account routes, and a subject stored
+in another tenant is repaired before it is served.
+
+`GET`, `POST` and `DELETE /api/v1/rbac/subjects/{id}/roles` list, assign and revoke the
+roles of an account. Every controller node reads the subject from the durable store on
+each of these requests, so a change made on another node is seen; when the store cannot
+be read the answer is `500 STORE_ERROR`. Assigning a role the account already holds
+answers success, adds nothing and writes no audit event. A role is assigned to accounts of
+its own tenant: a role of another tenant than the account's (a root-scope account belongs
+to the deployment's root tenant) is refused with `409 ROLE_TENANT_MISMATCH`. A caller cannot
+assign a system role or a role outside the tenants it can reach. Assigning, changing and
+deleting a role read it from the durable store, so a role deleted on another node answers
+`404`. Assigning a role to an account is audited as `account.role_assigned`, revoking one as
+`account.role_revoked`.
+
+The controller's privilege escalation prevention limits assignments to one account. Each
+node counts its own, in memory, and answers `403 ESCALATION_BLOCKED`:
+
+- after four successful assignments to the account within 2 minutes, every further one;
+- after two successful assignments of high-privilege roles within 5 minutes, another
+  high-privilege role (a role whose name or ID contains `admin`, `super`, `root`, `system`,
+  `manager` or `owner`);
+- after assignment attempts in two tenants within 10 minutes (an account that was moved and
+  given a role on both sides of the move), every further one until the older attempts are
+  more than 10 minutes old.
+
+A role grants an account no permission: those come only from the account's `permissions`
+list, and the RBAC manager answers no permission for the subject of an account.
 
 #### POST /api/v1/accounts
 

@@ -245,8 +245,10 @@ export interface TriggerItem {
   scope?: TriggerScope
   authorized_by?: string
   authorized_at?: string
-  /** Any of owner_unknown, not_pinned, stopped. */
+  /** Any of owner_unknown, not_pinned, stopped, cannot_run. */
   attention?: string[]
+  /** Why the controller could not set the trigger up to fire (status error). */
+  status_reason?: string
   /** Set when the controller stopped the trigger; reason is a fire-time code. */
   stopped?: { reason: string; at: string; by?: string }
   last_fire?: TriggerLastFire
@@ -564,6 +566,7 @@ function addTriggerOwnership(t: TriggerItem, r: Record<string, unknown>): Trigge
   if (str(r.authorized_by) !== '') t.authorized_by = str(r.authorized_by)
   if (str(r.authorized_at) !== '') t.authorized_at = str(r.authorized_at)
   if (Array.isArray(r.attention)) t.attention = strings(r.attention)
+  if (str(r.status_reason) !== '') t.status_reason = str(r.status_reason)
   const stopped = obj(r.stopped)
   if (stopped !== null) {
     t.stopped = { reason: str(stopped.reason), at: str(stopped.at) }
