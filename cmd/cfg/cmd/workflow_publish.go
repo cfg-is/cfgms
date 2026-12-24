@@ -61,6 +61,11 @@ tenant's library, or that names no version, is refused at begin
 (SCRIPT_REFERENCE_UNRESOLVED). Publishing refuses a call it cannot bind: a called
 workflow with no such version, a call by path, a call that names no workflow, a
 script's run workflow name, or more than 64 distinct called workflows is refused at begin (WORKFLOW_REFERENCE_UNRESOLVED): publish the called workflow first.
+Publishing a called version again with other workflow bindings stops the published
+callers that bind it, directly or through other workflows, until each is published
+again. Before it signs, the command names them, in the order to publish them, and marks
+those an enabled trigger pins (on stderr with --json); it says so when the controller
+could not check this. The publish is not refused for them.
 A version edited, a referenced script version changed, a newer version of a called
 workflow published or a called version published again with other workflow bindings
 between begin and finish is refused by the controller
@@ -94,6 +99,10 @@ type workflowPublishBeginResponse struct {
 	ContentHash string          `json:"content_hash"`
 	// WorkflowBindings are the called workflow versions the assertion signs.
 	WorkflowBindings []wfpkg.WorkflowBinding `json:"workflow_bindings"`
+	// StoppedCallers are the published callers this publish stops until each is
+	// published again, in that order. A controller that does not report them sends none.
+	StoppedCallers            []wfpkg.StoppedCaller `json:"stopped_callers"`
+	StoppedCallersUnavailable bool                  `json:"stopped_callers_unavailable"`
 }
 
 // workflowPublishResult is the publication the controller returns from publish/finish.
@@ -177,7 +186,8 @@ func workflowPublishPath(name, version, step string) string {
 
 // publishWorkflowVersion runs the begin and finish steps over client's web session.
 // The assertion is made over the begin options exactly as issued. Before signing, the
-// workflow versions begin says the publication binds are written to announce.
+// workflow versions begin says the publication binds, and the published callers it says
+// this publish stops, are written to announce.
 func publishWorkflowVersion(ctx context.Context, client *APIClient, auth *softauthn.Authenticator, name, version string, announce io.Writer) (*workflowPublishResult, error) {
 	return publishWorkflowVersionExpecting(ctx, client, auth, name, version, "", announce)
 }
@@ -192,7 +202,7 @@ func publishWorkflowVersionExpecting(ctx context.Context, client *APIClient, aut
 	if err := checkPublishBegin(begin, name, version, wantHash); err != nil {
 		return nil, err
 	}
-	if err := writeWorkflowPublishCalls(announce, begin.WorkflowBindings); err != nil {
+	if err := writeWorkflowPublishNotice(announce, begin); err != nil {
 		return nil, err
 	}
 	assertion, err := auth.Assert(begin.Assertion)
@@ -242,20 +252,45 @@ func checkPublishResult(begin *workflowPublishBeginResponse, result *workflowPub
 	return nil
 }
 
-// writeWorkflowPublishCalls prints, before the signature, each called workflow version
-// the signature approves. A version that calls none prints nothing. When the lines
-// cannot be written, nothing is signed.
-func writeWorkflowPublishCalls(w io.Writer, bindings []wfpkg.WorkflowBinding) error {
-	if len(bindings) == 0 {
+// writeWorkflowPublishNotice prints, before the signature, each called workflow version
+// the signature approves and each published caller this publish stops. A publish with
+// neither prints nothing. When the lines cannot be written, nothing is signed.
+func writeWorkflowPublishNotice(w io.Writer, begin *workflowPublishBeginResponse) error {
+	var out strings.Builder
+	if len(begin.WorkflowBindings) > 0 {
+		out.WriteString("Signing this publication also approves:\n")
+		writeCallsLines(&out, begin.WorkflowBindings)
+	}
+	writeStoppedCallerLines(&out, begin.StoppedCallers, begin.StoppedCallersUnavailable)
+	if out.Len() == 0 {
 		return nil
 	}
-	var out strings.Builder
-	out.WriteString("Signing this publication also approves:\n")
-	writeCallsLines(&out, bindings)
 	if _, err := io.WriteString(w, out.String()); err != nil {
-		return errors.New("publish refused: the called workflow versions could not be shown; nothing was signed")
+		return errors.New("publish refused: what the publication approves and stops could not be shown; nothing was signed")
 	}
 	return nil
+}
+
+// writeStoppedCallerLines appends the published callers the publish stops, and what the
+// controller could not check about them.
+func writeStoppedCallerLines(out *strings.Builder, stopped []wfpkg.StoppedCaller, unavailable bool) {
+	if len(stopped) == 0 {
+		if unavailable {
+			out.WriteString("Which published callers this publish stops could not be checked.\n")
+		}
+		return
+	}
+	out.WriteString("This publish stops these published callers until each is published again, in this order:\n")
+	for _, c := range stopped {
+		mark := ""
+		if c.EnabledTrigger {
+			mark = " (has an enabled trigger)"
+		}
+		fmt.Fprintf(out, "  %s %s%s\n", escapeControl(c.Name), escapeControl(c.Version), mark)
+	}
+	if unavailable {
+		out.WriteString("Whether they have an enabled trigger could not be checked.\n")
+	}
 }
 
 // workflowPublishBegin calls publish/begin and decodes its data.
