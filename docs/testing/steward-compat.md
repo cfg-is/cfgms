@@ -20,10 +20,13 @@ Five scenarios against the support floor. The first, in
    delivery record ends `acknowledged` or `delivered`, not `rejected` or `failed`.
 
 The tests in all three files check a delivery record the same way (`deliveryOutcome`
-in `test/e2e/compat/harness_test.go`): `acknowledged` and `delivered` both pass. The
-current controller keeps a `sync_config` record `pending` until the steward reports,
-and then records `acknowledged`; `delivered` is what it records for a sent command of
-any other type. A pass therefore does not show which of the two the record held.
+in `test/e2e/compat/harness_test.go`): `acknowledged` and `delivered` both pass, so a
+pass does not show which of the two the record held. The current controller keeps a
+`sync_config` record `pending` until the steward reports the command completed, and
+then records `acknowledged`. A `command_failed` report leaves it `pending`. The full
+rule is in the
+[controller operating model](../architecture/controller-operating-model.md), under
+"A configuration sync is settled by the steward, not by the send".
 
 If the controller signs a command in a payload version the floor steward cannot
 verify (the negotiation added in Issue #6311), the record ends `rejected`, the
