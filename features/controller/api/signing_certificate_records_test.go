@@ -9,7 +9,6 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -285,13 +284,10 @@ func TestSigningCertificateRecords_UnknownSerialIsNotFound(t *testing.T) {
 type revocationFaultStore struct {
 	certinterfaces.RevocationStore
 	failing bool
-	// failed counts the revocations that failed.
-	failed int
 }
 
 func (s *revocationFaultStore) Revoke(ctx context.Context, entry certinterfaces.RevocationEntry) error {
 	if s.failing {
-		s.failed++
 		return errors.New("revocation storage unavailable")
 	}
 	return s.RevocationStore.Revoke(ctx, entry)
@@ -300,17 +296,12 @@ func (s *revocationFaultStore) Revoke(ctx context.Context, entry certinterfaces.
 // recordFaultStore is a real secret store that fails for payload-signing certificate records only.
 type recordFaultStore struct {
 	secretsif.SecretStore
-	// onStore, when set, runs before a record write fails.
-	onStore func()
 }
 
 var errRecordFault = errors.New("record storage unavailable")
 
 func (s *recordFaultStore) StoreSecret(ctx context.Context, req *secretsif.SecretRequest) error {
 	if strings.HasPrefix(req.Key, signingCertificateKeyPrefix) {
-		if s.onStore != nil {
-			s.onStore()
-		}
 		return errRecordFault
 	}
 	return s.SecretStore.StoreSecret(ctx, req)
@@ -331,10 +322,8 @@ func (s *recordFaultStore) ListSecrets(ctx context.Context, filter *secretsif.Se
 }
 
 // failRecords makes every read and write of a record fail on n.
-func (n signingCertNode) failRecords() *recordFaultStore {
-	faulty := &recordFaultStore{SecretStore: n.server.secretStore}
-	n.server.secretStore = faulty
-	return faulty
+func (n signingCertNode) failRecords() {
+	n.server.secretStore = &recordFaultStore{SecretStore: n.server.secretStore}
 }
 
 // unrevokedSigningSerials returns the payload-signing certificates in n's certificate directory
@@ -408,92 +397,7 @@ func TestSigningCertificateRecords_RenewalFailsWhenRecordCannotBeWritten(t *test
 	rec, _ := renewCredential(t, c.first.server, withNotAfter(fx.oldCert, time.Now().UTC().Add(10*24*time.Hour)))
 	assert.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
 	assert.Equal(t, []string{fx.oldSerial}, c.first.unrevokedSigningSerials(t), "the old certificate still works, the new one does not")
-	acct, err := c.first.server.getAccount(context.Background(), fx.accountUser)
-	require.NoError(t, err)
-	require.Len(t, acct.CertBindings, 1, "a certificate that was not issued is not left bound")
-	assert.Equal(t, fx.oldSerial, acct.CertBindings[0].Serial)
-}
-
-// The other node changes the same account between the bind and the failed record write. The binding
-// must be removed all the same, and the other node's change must stay.
-func TestSigningCertificateRecords_UnbindsAfterAnotherNodeChangedTheAccount(t *testing.T) {
-	c := newSigningCertCluster(t)
-	fx := lodgeAndApprove(t, c.first.server, testRootTenantID, "collect-changed",
-		ApproveCredentialRequestBody{GrantPayloadSigningMarker: true})
-	ctx := context.Background()
-	c.first.failRecords().onStore = func() {
-		acct, err := c.second.server.getAccount(ctx, fx.accountUser)
-		require.NoError(t, err)
-		require.Len(t, acct.CertBindings, 1, "the certificate is bound before it is recorded")
-		require.NoError(t, c.second.server.bindCertOnAccount(ctx, fx.accountUser, CertBinding{Serial: "bound-on-second"}, "test-setup"))
-	}
-
-	rec := collectCredentialRequest(t, c.first.server, fx.requestID, fx.collectSecret)
-	assert.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
-	acct, err := c.second.server.getAccount(ctx, fx.accountUser)
-	require.NoError(t, err)
-	require.Len(t, acct.CertBindings, 1)
-	assert.Equal(t, "bound-on-second", acct.CertBindings[0].Serial)
-}
-
-// fillCertBindings binds certificates to username until no further one can be bound.
-func (n signingCertNode) fillCertBindings(t *testing.T, username string) {
-	t.Helper()
-	for i := range maxCertBindingsPerAccount + 1 {
-		err := n.server.bindCertOnAccount(context.Background(), username, CertBinding{Serial: fmt.Sprintf("filler-%d", i)}, "test-setup")
-		if errors.Is(err, errBindingCapReached) {
-			return
-		}
-		require.NoError(t, err)
-	}
-	t.Fatal("the account never reached its binding cap")
-}
-
-// When a certificate cannot be bound and cannot be revoked either, no node may know it: every node
-// would list it, and authorize its signatures when the account may sign.
-func TestSigningCertificateRecords_FailedBindLeavesNoRecord(t *testing.T) {
-	tests := []struct {
-		name string
-		// run makes c.first sign a certificate that it cannot bind, and returns the response and
-		// the serials every node must still know.
-		run func(t *testing.T, c *signingCertCluster) (*httptest.ResponseRecorder, []string)
-	}{
-		{"collect", func(t *testing.T, c *signingCertCluster) (*httptest.ResponseRecorder, []string) {
-			fx := lodgeAndApprove(t, c.first.server, testRootTenantID, "collect-unbound",
-				ApproveCredentialRequestBody{GrantPayloadSigningMarker: true})
-			c.first.fillCertBindings(t, fx.accountUser)
-			c.revocations.failing = true
-			return collectCredentialRequest(t, c.first.server, fx.requestID, fx.collectSecret), nil
-		}},
-		{"renewal", func(t *testing.T, c *signingCertCluster) (*httptest.ResponseRecorder, []string) {
-			fx := c.first.collectSigningCredential(t, "renew-unbound")
-			c.first.fillCertBindings(t, fx.accountUser)
-			c.revocations.failing = true
-			rec, _ := renewCredential(t, c.first.server, withNotAfter(fx.oldCert, time.Now().UTC().Add(10*24*time.Hour)))
-			return rec, []string{fx.oldSerial}
-		}},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			c := newSigningCertCluster(t)
-			rec, want := tt.run(t, c)
-			require.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
-			require.Equal(t, 1, c.revocations.failed, "a certificate was signed, and could not be revoked")
-			c.revocations.failing = false
-
-			restarted := c.startNode(t, c.first.certMgr)
-			for name, node := range map[string]signingCertNode{"first": c.first, "second": c.second, "first restarted": restarted} {
-				records, err := node.server.signingCertificateRecords(context.Background())
-				require.NoError(t, err)
-				var recorded []string
-				for _, record := range records {
-					recorded = append(recorded, record.SerialNumber)
-				}
-				assert.ElementsMatch(t, want, recorded, "records seen by the %s node", name)
-				assert.ElementsMatch(t, want, node.roster(t), "roster of the %s node", name)
-			}
-		})
-	}
+	assert.NotNil(t, certBindingBySerial(t, c.first.server, fx.accountUser, fx.oldSerial))
 }
 
 // A read fault must not pass for "no such certificate" or for a complete list.

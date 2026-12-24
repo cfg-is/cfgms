@@ -289,8 +289,8 @@ func (s *Server) renewBoundCertificate(
 	return newCert, fresh, true, nil
 }
 
-// issueRenewedCertificate signs the certificate that replaces oldBinding's, binds it to acct,
-// and records it when it is a payload-signing certificate. When a step after the signing fails, the
+// issueRenewedCertificate signs the certificate that replaces oldBinding's, records it when it
+// is a payload-signing certificate, and binds it to acct. When a step after the signing fails, the
 // new certificate is revoked rather than left live with no binding (mirrors
 // signAndBindCollectedCertificate, #3719); the old one is still bound and valid, so the host has
 // not lost authentication.
@@ -313,6 +313,9 @@ func (s *Server) issueRenewedCertificate(
 	if err != nil {
 		return nil, fmt.Errorf("failed to sign renewed certificate: %w", err)
 	}
+	if err := s.recordIssuedSigningCertificate(ctx, newCert); err != nil {
+		return nil, fmt.Errorf("failed to record renewed certificate: %w", err)
+	}
 
 	newBinding := CertBinding{
 		Serial:      newCert.SerialNumber,
@@ -323,8 +326,9 @@ func (s *Server) issueRenewedCertificate(
 		// "now" by a renewal (Issue #3724 AC).
 		HumanApprovedAt: oldBinding.HumanApprovedAt,
 	}
-	if err := s.bindIssuedCertificate(ctx, acct.Username, newCert, newBinding, actingPrincipalID); err != nil {
-		return nil, fmt.Errorf("failed to bind and record renewed certificate: %w", err)
+	if err := s.bindCertOnAccount(ctx, acct.Username, newBinding, actingPrincipalID); err != nil {
+		s.revokeUnusedCertificate(newCert.SerialNumber, "the renewed certificate could not be bound to its account")
+		return nil, fmt.Errorf("failed to bind renewed certificate: %w", err)
 	}
 	return newCert, nil
 }

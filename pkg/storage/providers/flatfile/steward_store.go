@@ -117,6 +117,7 @@ func (s *FlatFileStewardStore) RegisterSteward(_ context.Context, record *busine
 	now := time.Now().UTC()
 	r := *record
 	r.Capabilities = record.Capabilities.Clone()
+	r.LastRun = record.LastRun.Clone()
 	r.RegisteredAt = now
 	r.LastSeen = now
 	if r.Status == "" {
@@ -435,6 +436,26 @@ func (s *FlatFileStewardStore) DeclareCapabilities(_ context.Context, stewardID,
 	return true, nil
 }
 
+// RecordRun replaces the steward's last run result unless run is older than the
+// stored one; the compare and the write happen under one lock.
+func (s *FlatFileStewardStore) RecordRun(_ context.Context, stewardID string, run business.StewardRunResult) (bool, error) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	record, err := s.readSteward(stewardID)
+	if err != nil {
+		return false, err
+	}
+	if !business.StewardRunSupersedes(record.LastRun, run) {
+		return false, nil
+	}
+	record.LastRun = run.Clone()
+	if err := s.writeSteward(record); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // SetStewardProvenance replaces the steward's provenance baseline.
 func (s *FlatFileStewardStore) SetStewardProvenance(_ context.Context, stewardID, provenanceJSON string) error {
 	s.mutex.Lock()
@@ -516,6 +537,7 @@ func (s *FlatFileStewardStore) UpdateStewardTenant(_ context.Context, stewardID,
 		return business.ErrStewardNotFound
 	}
 	record.TenantID = newTenantID
+	record.LastRun = record.LastRun.WithoutDetails()
 	return s.writeSteward(record)
 }
 

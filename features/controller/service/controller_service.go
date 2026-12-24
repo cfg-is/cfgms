@@ -292,12 +292,9 @@ type StewardInfo struct {
 	// heartbeatRecorded is set by UseRecordedHeartbeat when LastHeartbeat was taken from
 	// the durable record. Never set on a registry entry.
 	heartbeatRecorded bool
-	// Status is changed on a registry entry through setStatus only, which counts the
-	// writes in statusWrites: a write of the same value counts too (entryStatusMark).
-	Status       string
-	statusWrites uint64
-	Metrics      map[string]string
-	Token        string
+	Status            string
+	Metrics           map[string]string
+	Token             string
 
 	// ClockOffset is the steward's clock minus the controller's clock at the
 	// last heartbeat (negative when the steward is behind). Only meaningful
@@ -888,7 +885,7 @@ func (s *ControllerService) ProcessHeartbeat(ctx context.Context, req *controlle
 	now := time.Now()
 	steward.LastHeartbeat = now
 	steward.LastContact = now
-	steward.setStatus(req.Status)
+	steward.Status = req.Status
 	steward.Metrics = req.Metrics
 
 	// Persist updated status to durable storage if DNA is known for this steward.
@@ -1403,7 +1400,7 @@ func (s *ControllerService) refreshHeartbeatLocked(steward *StewardInfo, version
 		steward.Version = version
 	}
 	if activeOnContact(steward.Status) {
-		steward.setStatus("active")
+		steward.Status = "active"
 	}
 	return s.recordClockOffset(steward, offset, offsetKnown, receivedAt)
 }
@@ -1910,14 +1907,14 @@ func (s *ControllerService) EnsureSteward(stewardID, tenantID, status string) {
 		durableDNA, dnaUnread = s.lookupDurableDNA(stewardID)
 	}
 
-	// The entry is marked before the record is read: see refreshEnsuredLocked.
-	seen := s.markEntryStatus(stewardID)
+	// The entry's status is taken before the record is read: see refreshEnsuredLocked.
+	entryStatus := s.entryStatus(stewardID)
 	durable := s.durableStatus(stewardID)
 	status, tampered := connectStatus(status, durable, haveDurable)
 
 	s.mu.Lock()
 	if existing, ok := s.stewards[stewardID]; ok {
-		persist := refreshEnsuredLocked(existing, now, tampered, seen, durable)
+		persist := refreshEnsuredLocked(existing, now, tampered, entryStatus, durable)
 		s.mu.Unlock()
 
 		// Persist the status promotion and last-seen to the durable fleet store so
@@ -2008,57 +2005,36 @@ func heldOnContact(status string) bool {
 	return status != string(business.StewardStatusActive) && !activeOnContact(status)
 }
 
-// setStatus sets the status of a registry entry and counts the write. The caller holds
-// the registry's lock.
-func (i *StewardInfo) setStatus(status string) {
-	i.Status = status
-	i.statusWrites++
-}
-
-// entryStatusMark identifies the last write of a registry entry's status. Two marks of a
-// steward are equal only when its entry was neither replaced nor given a status between
-// them, the same value included.
-type entryStatusMark struct {
-	entry  *StewardInfo
-	writes uint64
-}
-
-// statusMark returns the entry's present mark. The caller holds the registry's lock.
-func (i *StewardInfo) statusMark() entryStatusMark {
-	return entryStatusMark{entry: i, writes: i.statusWrites}
-}
-
-// markEntryStatus returns the mark of the steward's entry on this node, the zero mark
-// when there is no entry.
-func (s *ControllerService) markEntryStatus(stewardID string) entryStatusMark {
+// entryStatus returns the status of the steward's entry on this node, "" when there is
+// no entry.
+func (s *ControllerService) entryStatus(stewardID string) string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if info, ok := s.stewards[stewardID]; ok {
-		return info.statusMark()
+		return info.Status
 	}
-	return entryStatusMark{}
+	return ""
 }
 
 // refreshEnsuredLocked applies an authenticated connect to the steward's
 // existing registry entry: last heartbeat and contact, the tampered status when the durable
 // record is tampered, and registered or lost -> active promotion. An entry that holds a
 // status contact does not end is promoted too when the record (status durable) holds none:
-// another node ended it. That needs seen, the entry's mark from before the record was
-// read, to be its mark still: a status set since is newer than durable. It reports
+// another node ended it. That needs seen, the entry's status from before the record was
+// read, to be its status still: a status set since is newer than durable. It reports
 // whether the durable record must become active too: the entry was promoted, or the
 // record is lost, which a steward that went silent while this node ran is in its record
 // only. The caller holds s.mu.
-func refreshEnsuredLocked(existing *StewardInfo, now time.Time, tampered bool, seen entryStatusMark, durable business.StewardStatus) (persist bool) {
+func refreshEnsuredLocked(existing *StewardInfo, now time.Time, tampered bool, seen string, durable business.StewardStatus) (persist bool) {
 	existing.LastHeartbeat = now
 	existing.LastContact = now
-	unchanged := existing.statusMark() == seen
 	if tampered {
-		existing.setStatus(string(business.StewardStatusTampered))
+		existing.Status = string(business.StewardStatusTampered)
 	}
 	persist = durable == business.StewardStatusLost
-	endedElsewhere := durable != "" && !heldOnContact(string(durable)) && unchanged
+	endedElsewhere := durable != "" && !heldOnContact(string(durable)) && existing.Status == seen
 	if activeOnContact(existing.Status) || (endedElsewhere && heldOnContact(existing.Status)) {
-		existing.setStatus("active")
+		existing.Status = "active"
 		persist = true
 	}
 	return persist
@@ -2311,7 +2287,7 @@ func (s *ControllerService) UpdateStewardStatus(stewardID, status string) error 
 	if !exists {
 		return fmt.Errorf("steward %s not found", stewardID)
 	}
-	steward.setStatus(status)
+	steward.Status = status
 	return nil
 }
 
@@ -2330,7 +2306,7 @@ func (s *ControllerService) UpdateStewardStatusDurable(stewardID, tenantID, stat
 	steward, exists := s.stewards[stewardID]
 	var dna *common.DNA
 	if exists {
-		steward.setStatus(status)
+		steward.Status = status
 		dna = cloneDNA(steward.DNA)
 	}
 	s.mu.Unlock()

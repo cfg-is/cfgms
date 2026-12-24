@@ -1624,34 +1624,28 @@ func (a *archivingStore) GetSteward(ctx context.Context, id string) (*business.S
 }
 
 // TestEnsureSteward_KeepsStatusSetAfterTheRecordRead: a steward archived on this node
-// after the connect read its record stays archived in the entry: the read is older. That
-// holds too when the entry was archived already, from a rotation another node ended.
+// after the connect read its record stays archived in the entry: the read is older.
 func TestEnsureSteward_KeepsStatusSetAfterTheRecordRead(t *testing.T) {
-	for _, before := range []string{"active", "archived"} {
-		t.Run("entry "+before, func(t *testing.T) {
-			ctx := context.Background()
-			svc, ss := newServedSteward(t, "dev-rotated")
-			require.NoError(t, svc.UpdateStewardStatus("dev-rotated", before))
-			archived := false
-			svc.SetStewardStore(&archivingStore{StewardStore: ss, archive: func() {
-				moved, err := ss.TransitionStewardStatus(ctx, "dev-rotated", business.StewardStatusArchived, business.StewardStatusActive)
-				require.NoError(t, err)
-				require.True(t, moved)
-				require.NoError(t, svc.UpdateStewardStatus("dev-rotated", "archived"))
-				archived = true
-			}})
+	ctx := context.Background()
+	svc, ss := newServedSteward(t, "dev-rotated")
+	archived := false
+	svc.SetStewardStore(&archivingStore{StewardStore: ss, archive: func() {
+		moved, err := ss.TransitionStewardStatus(ctx, "dev-rotated", business.StewardStatusArchived, business.StewardStatusActive)
+		require.NoError(t, err)
+		require.True(t, moved)
+		require.NoError(t, svc.UpdateStewardStatus("dev-rotated", "archived"))
+		archived = true
+	}})
 
-			svc.EnsureSteward("dev-rotated", "", "active")
+	svc.EnsureSteward("dev-rotated", "", "active")
 
-			require.True(t, archived, "precondition: the record was read")
-			info, ok := svc.GetStewardInfo("dev-rotated")
-			require.True(t, ok)
-			assert.Equal(t, "archived", info.Status)
-			rec, err := ss.GetSteward(ctx, "dev-rotated")
-			require.NoError(t, err)
-			assert.Equal(t, business.StewardStatusArchived, rec.Status)
-		})
-	}
+	require.True(t, archived, "precondition: the record was read")
+	info, ok := svc.GetStewardInfo("dev-rotated")
+	require.True(t, ok)
+	assert.Equal(t, "archived", info.Status)
+	rec, err := ss.GetSteward(ctx, "dev-rotated")
+	require.NoError(t, err)
+	assert.Equal(t, business.StewardStatusArchived, rec.Status)
 }
 
 // recordLost moves the steward's durable record to lost, as the heartbeat

@@ -30,44 +30,7 @@ const (
 	signingCertificateMetaSerial   = "serial"
 	signingCertificateMetaClientID = "client_id"
 	signingCertificateMetaPEM      = "certificate_pem"
-
-	// signingCertificateUnbindTimeout bounds the removal of a binding, which outlives its request.
-	signingCertificateUnbindTimeout = 5 * time.Second
 )
-
-// bindIssuedCertificate binds a certificate this node has just issued to username's account and
-// then records it. The record comes last, so that a request whose bind fails has written nothing
-// to the shared store that would have to be cleaned up. When the record cannot be written, the
-// certificate is revoked and its binding is removed.
-func (s *Server) bindIssuedCertificate(ctx context.Context, username string, issued *cert.Certificate, binding CertBinding, actingPrincipalID string) error {
-	if err := s.bindCertOnAccount(ctx, username, binding, actingPrincipalID); err != nil {
-		s.revokeUnusedCertificate(issued.SerialNumber, "it could not be bound to its account")
-		return fmt.Errorf("bind certificate to account: %w", err)
-	}
-	if err := s.recordIssuedSigningCertificate(ctx, issued); err != nil {
-		s.unbindUnusedCertificate(ctx, username, issued.SerialNumber, actingPrincipalID)
-		return err
-	}
-	return nil
-}
-
-// unbindUnusedCertificate removes the binding of a certificate whose request failed after the bind.
-// The request may have failed because its client went away, so this does not end with the request.
-func (s *Server) unbindUnusedCertificate(ctx context.Context, username, serial, actingPrincipalID string) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), signingCertificateUnbindTimeout)
-	defer cancel()
-	// Another node may have changed the account since the bind. Reading it again brings this node's
-	// copy up to date; the removal is refused as a conflict on an old one.
-	_, err := s.getAccount(ctx, username)
-	if err == nil {
-		err = s.removeCertBindingFromAccount(ctx, username, serial, actingPrincipalID)
-	}
-	if err != nil {
-		s.logger.Error("Failed to remove the binding of a certificate whose request failed",
-			"serial", logging.SanitizeLogValue(serial),
-			"error", logging.SanitizeLogValue(err.Error()))
-	}
-}
 
 // recordIssuedSigningCertificate records a certificate this node has just issued, so that every
 // node knows it. A certificate that cannot be recorded is revoked and the error is returned: the
@@ -81,10 +44,10 @@ func (s *Server) recordIssuedSigningCertificate(ctx context.Context, issued *cer
 	return err
 }
 
-// revokeUnusedCertificate revokes a certificate that was signed for a request that then failed.
-// cause says what failed, for the log when the revocation fails too. The certificate is then
-// deleted from this node's directory instead: left there, it would be recorded for every node at
-// the next start.
+// revokeUnusedCertificate revokes a certificate that was signed for a request that then failed,
+// so that it is never left live. cause says what failed, for the log when the revocation fails too.
+// The certificate is then deleted from this node's directory instead: left there, it would be
+// recorded for every node at the next start.
 func (s *Server) revokeUnusedCertificate(serial, cause string) {
 	err := s.certManager.Revoke(serial)
 	if err == nil {
