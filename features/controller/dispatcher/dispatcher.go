@@ -64,14 +64,15 @@ type lockMetaEntry struct {
 //
 // Per-device serialization: a capacity-1 channel stored in deviceLocks acts as
 // a mutex for each steward. The lock is acquired BEFORE calling DequeueForDevice
-// (so nothing is dequeued when the device is already busy) and released only
-// inside handleCompletionEvent or on send failure, ensuring exactly one
-// execution is in-flight per device at any given time.
+// (so nothing is dequeued when the device is already busy) and is held while the
+// execution is in flight. An execution that lost the slot before its command was
+// sent is not sent.
 //
-// Three release paths ensure the lock is never held permanently:
-//  1. handleCompletionEvent (normal completion)
-//  2. TTL sweep in pollLoop (no completion event within lockTTL)
-//  3. ReleaseDeviceForCancelledExecution (explicit cancellation via CancelRun)
+// Four release paths ensure the lock is never held permanently:
+//  1. handleCompletionEvent (normal completion), or a dispatch that sent nothing
+//  2. TTL sweep in poll (no completion event within lockTTL)
+//  3. ReleaseDeviceForCancelledExecution (a cancel or an expiry served by this node)
+//  4. releaseEndedLocks in poll (the execution ended on another node)
 type Dispatcher struct {
 	queue              *script.ExecutionQueue
 	controlPlane       controlplaneInterfaces.ControlPlaneProvider
@@ -452,14 +453,14 @@ func (d *Dispatcher) admitOrigin(ctx context.Context, deviceID string, exec *scr
 			"device_id", logging.SanitizeLogValue(deviceID),
 			"execution_id", logging.SanitizeLogValue(exec.ExecutionID),
 			"error", logging.SanitizeLogValue(err.Error()))
-		d.releaseDevice(deviceID)
+		d.releaseDeviceIfExecution(deviceID, exec.ExecutionID)
 		return false
 	}
 	if reason == "" {
 		return true
 	}
 	d.endRevoked(ctx, deviceID, exec, reason)
-	d.releaseDevice(deviceID)
+	d.releaseDeviceIfExecution(deviceID, exec.ExecutionID)
 	return false
 }
 
@@ -641,16 +642,26 @@ func (d *Dispatcher) setLockExecutionTTL(deviceID, executionID string, ttl time.
 // setLockCommand records the ID of the execute_script command sent for
 // executionID, while that execution still holds deviceID's slot. It is set
 // before the command is handed to the control plane, because the steward's
-// refusal can arrive before SendCommand returns.
-func (d *Dispatcher) setLockCommand(deviceID, executionID, commandID string) {
+// refusal can arrive before SendCommand returns. It reports false when executionID
+// does not hold the slot any more: a cancel or a sweep freed it while the command
+// was prepared, another execution may have it, and the command must not be sent.
+func (d *Dispatcher) setLockCommand(deviceID, executionID, commandID string) bool {
 	d.lockMetaMu.Lock()
 	defer d.lockMetaMu.Unlock()
 	entry, ok := d.lockMetaMap[deviceID]
 	if !ok || entry.executionID != executionID {
-		return
+		return false
 	}
 	entry.commandID = commandID
 	d.lockMetaMap[deviceID] = entry
+	return true
+}
+
+// holdsDevice reports whether executionID still holds deviceID's slot.
+func (d *Dispatcher) holdsDevice(deviceID, executionID string) bool {
+	d.lockMetaMu.Lock()
+	defer d.lockMetaMu.Unlock()
+	return d.lockMetaMap[deviceID].executionID == executionID
 }
 
 // claimRejectedCommand returns the execution that holds stewardID's slot when
@@ -846,7 +857,7 @@ func (d *Dispatcher) endRefused(ctx context.Context, deviceID string, exec *scri
 			"execution_id", logging.SanitizeLogValue(exec.ExecutionID),
 			"error", logging.SanitizeLogValue(err.Error()))
 	}
-	d.releaseDevice(deviceID)
+	d.releaseDeviceIfExecution(deviceID, exec.ExecutionID)
 }
 
 // abortScriptPrepare handles a failed PrepareExecutionForDevice. Only a failure
@@ -863,13 +874,13 @@ func (d *Dispatcher) endRefused(ctx context.Context, deviceID string, exec *scri
 func (d *Dispatcher) abortScriptPrepare(ctx context.Context, deviceID string, exec *script.QueuedExecution, err error) {
 	reason, final := script.PrepareFailure(err)
 	if !exec.Pinned() || !final || errors.Is(err, script.ErrGuardFailed) {
-		d.releaseDevice(deviceID)
+		d.releaseDeviceIfExecution(deviceID, exec.ExecutionID)
 		return
 	}
 	if d.removeUndeliverable(deviceID, exec) {
 		d.recordNotDelivered(ctx, exec, reason)
 	}
-	d.releaseDevice(deviceID)
+	d.releaseDeviceIfExecution(deviceID, exec.ExecutionID)
 }
 
 // removeUndeliverable cancels the queue entry. An entry that is already gone
@@ -1081,7 +1092,7 @@ func (d *Dispatcher) refuseUnsignedPersonRun(ctx context.Context, deviceID strin
 		d.endGrant(deviceID, exec.ExecutionID, grantEndFinal)
 		d.recordNotDelivered(ctx, exec, script.ReasonPersonRunUnsigned)
 	}
-	d.releaseDevice(deviceID)
+	d.releaseDeviceIfExecution(deviceID, exec.ExecutionID)
 }
 
 // lockedLibraryRunSupported reports whether the locked steward can run exec while
@@ -1109,7 +1120,7 @@ func (d *Dispatcher) stewardDeclares(ctx context.Context, deviceID string, exec 
 			"device_id", logging.SanitizeLogValue(deviceID),
 			"execution_id", logging.SanitizeLogValue(exec.ExecutionID),
 			"error", logging.SanitizeLogValue(err.Error()))
-		d.releaseDevice(deviceID)
+		d.releaseDeviceIfExecution(deviceID, exec.ExecutionID)
 		return false
 	}
 	if !supported {
@@ -1212,7 +1223,7 @@ func (d *Dispatcher) endLockedRun(ctx context.Context, deviceID string, exec *sc
 // dispatched entry is left for background maintenance to re-queue.
 func (d *Dispatcher) skipScriptStatusUnavailable(deviceID string, exec *script.QueuedExecution, err error) {
 	d.logStatusUnavailable(deviceID, exec, err)
-	d.releaseDevice(deviceID)
+	d.releaseDeviceIfExecution(deviceID, exec.ExecutionID)
 }
 
 // abortScriptSend handles a failed execute_script send. A lockdown refusal ends
@@ -1235,9 +1246,7 @@ func (d *Dispatcher) abortScriptSend(ctx context.Context, deviceID string, exec 
 		return
 	}
 	if errors.Is(err, errExecutionNotDispatched) {
-		d.logger.Info("Execution left the dispatched state before its send (cancelled); not sent",
-			"device_id", logging.SanitizeLogValue(deviceID),
-			"execution_id", logging.SanitizeLogValue(exec.ExecutionID))
+		d.logNotDispatched(deviceID, exec)
 		d.releaseDeviceIfExecution(deviceID, exec.ExecutionID)
 		return
 	}
@@ -1250,17 +1259,35 @@ func (d *Dispatcher) abortScriptSend(ctx context.Context, deviceID string, exec 
 	d.releaseDeviceIfExecution(deviceID, exec.ExecutionID)
 }
 
-// releaseDevice drains the device's channel and clears its lock metadata,
-// freeing the slot for the next dispatch.
+// logNotDispatched records that an execution was ended before it was sent.
+func (d *Dispatcher) logNotDispatched(deviceID string, exec *script.QueuedExecution) {
+	d.logger.Info("Execution left the dispatched state before its send (cancelled); not sent",
+		"device_id", logging.SanitizeLogValue(deviceID),
+		"execution_id", logging.SanitizeLogValue(exec.ExecutionID))
+}
+
+// releaseDevice frees the slot of deviceID whichever execution holds it. It is only
+// for a dispatch that holds the slot and has no execution yet; once the execution is
+// known, a cancel or the poll may already have freed the slot for a newer one, so
+// use releaseDeviceIfExecution.
+//
+// The metadata is deleted before the channel is drained: in the other order it
+// would delete the metadata of the dispatch that takes the slot in between, and no
+// release path could free that slot again.
 func (d *Dispatcher) releaseDevice(deviceID string) {
-	ch := d.lockForDevice(deviceID)
-	select {
-	case <-ch:
-	default:
-	}
 	d.lockMetaMu.Lock()
 	delete(d.lockMetaMap, deviceID)
 	d.lockMetaMu.Unlock()
+	d.drainDevice(deviceID)
+}
+
+// drainDevice empties the slot of deviceID. The caller has already deleted the
+// slot's metadata.
+func (d *Dispatcher) drainDevice(deviceID string) {
+	select {
+	case <-d.lockForDevice(deviceID):
+	default:
+	}
 }
 
 // releaseDeviceIfExecution releases the device lock only when the currently-held
@@ -1281,18 +1308,15 @@ func (d *Dispatcher) releaseDeviceIfExecution(deviceID, executionID string) bool
 	delete(d.lockMetaMap, deviceID)
 	d.lockMetaMu.Unlock()
 
-	ch := d.lockForDevice(deviceID)
-	select {
-	case <-ch:
-	default:
-	}
+	d.drainDevice(deviceID)
 	return true
 }
 
 // ReleaseDeviceForCancelledExecution releases the per-device dispatch lock for
 // deviceID when the currently-held execution matches executionID. It is called
-// by run.Manager.CancelRun so the device is unblocked immediately on cancellation
-// rather than waiting for the TTL sweep.
+// by run.Manager when it cancels a run or closes an expired job, so the device is
+// unblocked immediately when this node holds the lock. A lock another node holds is
+// freed by that node's poll (releaseEndedLocks).
 //
 // Returns true if the lock was released; false if the lock is held by a different
 // (newer) execution or is not currently held.
@@ -1347,9 +1371,74 @@ func (d *Dispatcher) sweepExpiredLocks() {
 	}
 }
 
-// pollLoop fires sweepExpiredLocks, sweepActionJobs then dispatchAll on each poll
-// interval tick. The sweeps run first so that any freed device slots are
-// immediately available for the following dispatchAll.
+// heldLock names the execution that holds a device's slot.
+type heldLock struct {
+	deviceID, executionID string
+}
+
+// heldExecutions lists the device slots whose execution is known. A slot taken by a
+// dispatch that has not dequeued its execution yet is left out.
+func (d *Dispatcher) heldExecutions() []heldLock {
+	d.lockMetaMu.Lock()
+	defer d.lockMetaMu.Unlock()
+	held := make([]heldLock, 0, len(d.lockMetaMap))
+	for deviceID, meta := range d.lockMetaMap {
+		if meta.executionID != "" {
+			held = append(held, heldLock{deviceID, meta.executionID})
+		}
+	}
+	return held
+}
+
+// releaseEndedLocks frees every held device slot whose execution is no longer
+// active in the queue. The slot is in this node's memory, so this is how the node
+// learns that another node cancelled the execution, closed its expired job or
+// recorded its result.
+//
+// A slot whose queue entry cannot be read is kept. The entry is read by itself
+// (ActiveExecution): the device's list of active entries leaves out one that cannot
+// be opened, which would read as an execution that ended.
+func (d *Dispatcher) releaseEndedLocks(ctx context.Context) {
+	unread := 0
+	var lastErr error
+	for _, held := range d.heldExecutions() {
+		if ctx.Err() != nil {
+			return
+		}
+		active, err := d.queue.ActiveExecution(held.deviceID, held.executionID)
+		if err != nil {
+			unread++
+			lastErr = err
+			continue
+		}
+		if active != nil {
+			continue
+		}
+		d.endGrant(held.deviceID, held.executionID, grantEndFinal)
+		if d.releaseDeviceIfExecution(held.deviceID, held.executionID) {
+			d.logger.Info("Device lock released: its execution is no longer active in the queue",
+				"event", "device_lock_execution_ended",
+				"device_id", logging.SanitizeLogValue(held.deviceID),
+				"execution_id", logging.SanitizeLogValue(held.executionID))
+		}
+	}
+	if lastErr != nil {
+		d.logger.Warn("Device locks kept: the queue entries of their executions could not be read",
+			"locks", unread,
+			"error", logging.SanitizeLogValue(lastErr.Error()))
+	}
+}
+
+// poll is one tick of the poll loop. The sweeps run first, so that a device slot
+// they free is available to the dispatchAll of the same tick.
+func (d *Dispatcher) poll(ctx context.Context) {
+	d.sweepExpiredLocks()
+	d.sweepActionJobs(ctx)
+	d.releaseEndedLocks(ctx)
+	d.dispatchAll(ctx)
+}
+
+// pollLoop runs poll on each poll interval tick.
 // The initial dispatch on startup is handled synchronously by Start.
 func (d *Dispatcher) pollLoop() {
 	defer d.wg.Done()
@@ -1362,9 +1451,7 @@ func (d *Dispatcher) pollLoop() {
 		case <-d.ctx.Done():
 			return
 		case <-ticker.C:
-			d.sweepExpiredLocks()
-			d.sweepActionJobs(d.ctx)
-			d.dispatchAll(d.ctx)
+			d.poll(d.ctx)
 		}
 	}
 }
@@ -1392,8 +1479,8 @@ func (d *Dispatcher) dispatchAll(ctx context.Context) {
 // entirely — its executions remain in queued state and will be dispatched on
 // the next heartbeat or poll cycle after the current execution completes.
 //
-// The lock is released on error (before the command is sent) or by
-// handleCompletionEvent when the steward reports completion.
+// The lock is released on error (before the command is sent) or by one of the
+// release paths listed on Dispatcher.
 func (d *Dispatcher) dispatchForDevice(ctx context.Context, deviceID string) {
 	if ctx.Err() != nil {
 		return
@@ -1470,9 +1557,8 @@ func (d *Dispatcher) dispatchForDevice(ctx context.Context, deviceID string) {
 		return
 	}
 
-	// Lock is intentionally NOT released here. It is held until handleCompletionEvent
-	// receives the steward's EventScriptCompleted and calls releaseDevice. This ensures
-	// no second execution is dispatched while the first is running.
+	// Lock is intentionally NOT released here, so that no second execution is
+	// dispatched while the first is running (see the release paths on Dispatcher).
 }
 
 // metaInt reads an integer metadata value. A durable queue store returns
@@ -1798,10 +1884,9 @@ func (d *Dispatcher) sendScriptCommand(ctx context.Context, deviceID string, exe
 		return notSent(err)
 	}
 
-	d.setLockCommand(deviceID, exec.ExecutionID, cmd.ID)
-	if err := d.controlPlane.SendCommand(ctx, signed); err != nil {
+	if err := d.sendIfHeld(ctx, signed, d.setLockCommand(deviceID, exec.ExecutionID, cmd.ID)); err != nil {
 		d.clearUnsentStamp(ctx, stamp, err)
-		return notSent(fmt.Errorf("send command: %w", err))
+		return notSent(err)
 	}
 
 	d.logger.Info("Sent execute_script command",
@@ -1809,6 +1894,18 @@ func (d *Dispatcher) sendScriptCommand(ctx context.Context, deviceID string, exe
 		"execution_id", logging.SanitizeLogValue(exec.ExecutionID),
 		"shell", logging.SanitizeLogValue(string(exec.Shell)))
 
+	return nil
+}
+
+// sendIfHeld hands signed to the control plane when its execution still holds the
+// device slot (held), and otherwise returns errExecutionNotDispatched.
+func (d *Dispatcher) sendIfHeld(ctx context.Context, signed *controlplaneTypes.SignedCommand, held bool) error {
+	if !held {
+		return errExecutionNotDispatched
+	}
+	if err := d.controlPlane.SendCommand(ctx, signed); err != nil {
+		return fmt.Errorf("send command: %w", err)
+	}
 	return nil
 }
 
@@ -1909,13 +2006,14 @@ func (d *Dispatcher) clearUnsentStamp(ctx context.Context, stamp sendStamp, send
 	}
 }
 
-// provesNotSent reports whether a SendCommand error shows that the command never
-// left the controller. Any other error may follow a delivery.
+// provesNotSent reports whether a send error shows that the command never left the
+// controller. Any other error may follow a delivery.
 func provesNotSent(err error) bool {
 	if errors.Is(err, controlplaneInterfaces.ErrDeliveryOutcomeUnknown) {
 		return false
 	}
-	return errors.Is(err, controlplaneInterfaces.ErrStewardNotConnected) ||
+	return errors.Is(err, errExecutionNotDispatched) ||
+		errors.Is(err, controlplaneInterfaces.ErrStewardNotConnected) ||
 		errors.Is(err, controlplaneInterfaces.ErrStewardLockedDown) ||
 		errors.Is(err, controlplaneInterfaces.ErrStewardStatusUnavailable)
 }
@@ -1983,8 +2081,9 @@ func (d *Dispatcher) createRunGrant(deviceID string, exec *script.QueuedExecutio
 	return true, nil
 }
 
-// errExecutionNotDispatched reports that the execution left the dispatched
-// state (a cancel) between its dequeue and its send, so it is not sent.
+// errExecutionNotDispatched reports that the execution left the dispatched state
+// or lost the device slot (a cancel, a sweep) between its dequeue and its send, so
+// it is not sent.
 var errExecutionNotDispatched = errors.New("execution is no longer dispatched to the device")
 
 // confirmDispatched re-reads the queue entry of executionID after its grant was
@@ -2517,7 +2616,7 @@ func (d *Dispatcher) dispatchStewardAction(ctx context.Context, deviceID string,
 
 	if !hasOperatorProof(exec.Metadata) {
 		d.failStewardAction(ctx, deviceID, exec, tracked, "steward action has no operator proof")
-		d.releaseDevice(deviceID)
+		d.releaseDeviceIfExecution(deviceID, exec.ExecutionID)
 		return
 	}
 
@@ -2533,7 +2632,14 @@ func (d *Dispatcher) dispatchStewardAction(ctx context.Context, deviceID string,
 // abortStewardActionSend ends a steward action whose send failed. A lockdown
 // refusal ends it as refused; an unavailable lockdown status and any other
 // failure end it as failed.
+//
+// An action that lost the device slot before its send was ended by a cancel or a
+// sweep, which records its outcome.
 func (d *Dispatcher) abortStewardActionSend(ctx context.Context, deviceID string, exec *script.QueuedExecution, tracked bool, err error) {
+	if errors.Is(err, errExecutionNotDispatched) {
+		d.logNotDispatched(deviceID, exec)
+		return
+	}
 	if errors.Is(err, controlplaneInterfaces.ErrStewardLockedDown) {
 		d.refuseLockedDown(ctx, deviceID, exec)
 		return
@@ -2547,7 +2653,7 @@ func (d *Dispatcher) abortStewardActionSend(ctx context.Context, deviceID string
 		"device_id", logging.SanitizeLogValue(deviceID),
 		"execution_id", logging.SanitizeLogValue(exec.ExecutionID),
 		"error", logging.SanitizeLogValue(err.Error()))
-	d.releaseDevice(deviceID)
+	d.releaseDeviceIfExecution(deviceID, exec.ExecutionID)
 }
 
 // failStewardActionStatusUnavailable ends a steward action that was not sent
@@ -2556,7 +2662,7 @@ func (d *Dispatcher) abortStewardActionSend(ctx context.Context, deviceID string
 func (d *Dispatcher) failStewardActionStatusUnavailable(ctx context.Context, deviceID string, exec *script.QueuedExecution, tracked bool, err error) {
 	d.logStatusUnavailable(deviceID, exec, err)
 	d.failStewardAction(ctx, deviceID, exec, tracked, statusUnavailableReason)
-	d.releaseDevice(deviceID)
+	d.releaseDeviceIfExecution(deviceID, exec.ExecutionID)
 }
 
 // refuseStewardAction applies the gates that end a steward action before it is
@@ -2594,7 +2700,7 @@ func (d *Dispatcher) claimStewardAction(ctx context.Context, deviceID string, ex
 			"device_id", logging.SanitizeLogValue(deviceID),
 			"execution_id", logging.SanitizeLogValue(exec.ExecutionID),
 			"error", logging.SanitizeLogValue(err.Error()))
-		d.releaseDevice(deviceID)
+		d.releaseDeviceIfExecution(deviceID, exec.ExecutionID)
 		return false
 	case !claimed && status == jobStatusDispatched:
 		// Already sent: the steward rejects a replayed nonce, and the sweep
@@ -2603,7 +2709,7 @@ func (d *Dispatcher) claimStewardAction(ctx context.Context, deviceID string, ex
 		d.logger.Warn("Steward action already sent; not re-sending",
 			"device_id", logging.SanitizeLogValue(deviceID),
 			"execution_id", logging.SanitizeLogValue(exec.ExecutionID))
-		d.releaseDevice(deviceID)
+		d.releaseDeviceIfExecution(deviceID, exec.ExecutionID)
 		return false
 	case !claimed:
 		// Closed (expired or cancelled) before delivery: never send it.
@@ -2612,7 +2718,7 @@ func (d *Dispatcher) claimStewardAction(ctx context.Context, deviceID string, ex
 			"execution_id", logging.SanitizeLogValue(exec.ExecutionID),
 			"job_status", logging.SanitizeLogValue(status))
 		_ = d.queue.CancelExecution(deviceID, exec.ExecutionID) //nolint:errcheck // entry may already be gone
-		d.releaseDevice(deviceID)
+		d.releaseDeviceIfExecution(deviceID, exec.ExecutionID)
 		return false
 	}
 	return true
@@ -2724,8 +2830,8 @@ func (d *Dispatcher) sendStewardAction(ctx context.Context, deviceID string, exe
 	if err != nil {
 		return err
 	}
-	if err := d.controlPlane.SendCommand(ctx, signed); err != nil {
-		return fmt.Errorf("send command: %w", err)
+	if err := d.sendIfHeld(ctx, signed, d.holdsDevice(deviceID, exec.ExecutionID)); err != nil {
+		return err
 	}
 
 	d.logger.Info("Sent steward_action command",

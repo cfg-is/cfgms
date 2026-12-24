@@ -110,9 +110,11 @@ const (
 	// ReasonPersonRunUnsigned is the reason of a person's run now of a library
 	// script (an entry with an operator principal) whose entry carries no readable
 	// signature of that person, for an unlocked steward: such an entry, a retry copy
-	// included, is never sent. For a locked steward a first attempt ends
-	// locked_run_unsigned instead, and a retry copy ends failed with the retry text
-	// ("retry not sent: an earlier attempt ran ...") and no result code.
+	// included, is never sent. For a locked steward the capability is checked first:
+	// a first attempt ends locked_run_unsupported when the steward cannot run a library
+	// script while locked, and locked_run_unsigned when it can; a retry copy ends failed
+	// with the retry text ("retry not sent: an earlier attempt ran ...") and no result
+	// code.
 	ReasonPersonRunUnsigned = notDeliveredPrefix +
 		"a person's run is sent only with that person's signature over it, and this one carries none; start the run again"
 

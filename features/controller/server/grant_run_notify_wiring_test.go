@@ -37,7 +37,7 @@ func TestServer_New_GrantRunNotifyFollowsTheVersionList(t *testing.T) {
 	_, err := f.srv.workflowEngine.ExecuteRestrictedWorkflow(base, notify, nil, run)
 	require.ErrorIs(t, err, workflow.ErrStepNotPermitted, "the engine New builds holds runs to the version's list")
 
-	vw := storeEditedWorkflowVersion(t, f.srv, approverWiringTenant, notify)
+	vw := storeEditedWorkflowVersion(t, f.srv, approverWiringTenant, notify, "workflow:notify")
 	ctx := workflow.WithPermissionListOf(base, vw, approverWiringTenant)
 	exec, err := f.srv.workflowEngine.ExecuteRestrictedWorkflow(ctx, vw.Workflow, nil, run)
 	require.NoError(t, err, "a version whose list allows notify starts")
@@ -51,13 +51,12 @@ func TestServer_New_GrantRunNotifyFollowsTheVersionList(t *testing.T) {
 }
 
 // storeEditedWorkflowVersion stores wf as version 1.0.0 in owner's workflow library
-// and a permission list a person set on it (holding workflow:notify, which its notify
-// step needs) in the store the server's
-// engine reads lists from, bound to the version's approval hash, and returns the
+// and a permission list a person set on it (holding permissions, which its steps need) in
+// the store the server's engine reads lists from, bound to the version's approval hash, and returns the
 // stored version. The record is the one PUT
 // /api/v1/workflows/{id}/versions/{version}/permissions writes after its checks; the
 // route itself needs a passkey tap, which this package cannot make.
-func storeEditedWorkflowVersion(t *testing.T, srv *Server, owner string, wf workflow.Workflow) *workflow.VersionedWorkflow {
+func storeEditedWorkflowVersion(t *testing.T, srv *Server, owner string, wf workflow.Workflow, permissions ...string) *workflow.VersionedWorkflow {
 	t.Helper()
 	ctx := context.Background()
 	sv, err := workflow.ParseSemanticVersion("1.0.0")
@@ -70,7 +69,7 @@ func storeEditedWorkflowVersion(t *testing.T, srv *Server, owner string, wf work
 	hash, err := workflow.CanonicalWorkflowHash(vw)
 	require.NoError(t, err)
 	rec := api.ContentPermissionList{Kind: "workflow", ContentID: vw.Name, Version: "1.0.0",
-		ApprovalHash: api.WorkflowApprovalHash(owner, vw.Name, "1.0.0", hash), Items: []string{"workflow:notify"},
+		ApprovalHash: api.WorkflowApprovalHash(owner, vw.Name, "1.0.0", hash), Items: permissions,
 		SetBy: "operator-1", SetAt: time.Now().UTC(), Revision: 1}
 	data, err := json.Marshal(rec)
 	require.NoError(t, err)
