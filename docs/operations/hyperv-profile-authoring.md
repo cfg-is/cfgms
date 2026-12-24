@@ -384,8 +384,7 @@ Rules:
 ## 7. Monitoring provisioning state
 
 The module emits a structured log event each time a VM's provisioning record
-advances. Read the steward log of the Hyper-V host
-(`cfg steward logs <hyperv-host>`) and look for:
+advances. Watch the steward log on the Hyper-V host for:
 
 ```
 hyperv: provisioning state advanced  vm_name=stw-lin-02  from_state=absent  to_state=creating  correlation_id=stw-lin-02
