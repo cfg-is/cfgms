@@ -136,11 +136,12 @@ success and failure are reported inline.
 
 ## Reading a steward's log
 
-The controller holds the logs of the steward and of its launcher. Read them with
+The controller holds the logs that the steward and its launcher send. Read them with
 `cfg steward logs` or in the web console. You do not need to sign in to the host.
 
 A steward that never registered, or cannot connect, has no log at the controller. Read the
-log on the host then.
+log on the host then. A steward or launcher of a version that does not send its log has none
+either: the answer then says that the controller holds no log of this source.
 
 ```
 cfg steward logs <selector> [--source ...] [--level ...] [--since ...] [--until ...]

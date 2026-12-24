@@ -50,6 +50,8 @@ goes to stderr: up to what time the controller has each log, each gap, when the
 steward was last seen and whether --tail cut older entries.
 
 A steward that never registered, or cannot connect, has no log at the controller.
+A steward of a version that does not send its log has none either. The answer then
+says that the controller holds no log of this source.
 
 Examples:
   # Exact hostname (bare token, no quotes needed)
