@@ -1188,10 +1188,13 @@ func (d *Dispatcher) endLockedRunUnsupported(ctx context.Context, deviceID strin
 // endLockedRun ends a library script that cannot reach its locked steward, with
 // code ("locked_run_unsigned" or "locked_run_dna_parameter") and text, its
 // controller text; a first attempt is recorded by first. As
-// endLockedRunUnsupported does, the retry of an idempotent run records a plain
-// failure whose text says an earlier attempt ran: a retry is never a person's run
-// (those are never re-queued), so it is the retry of a run no person signed, such
-// as a schedule's, whose earlier attempt ran before the steward was locked.
+// endLockedRunUnsupported does, a retry (retry_count > 0) records a plain failure
+// whose text says an earlier attempt ran. Only an operator-origin entry reaches
+// this function: the retry of a run no person signed, such as a schedule's, is
+// refused by the lockdown gate first (refuseLockedDown). A retry that reaches it
+// is an operator-origin copy (a person's run is never re-queued, and RetryCopy
+// keeps the operator principal and drops the signature) whose earlier attempt was
+// sent before the steward was locked.
 func (d *Dispatcher) endLockedRun(ctx context.Context, deviceID string, exec *script.QueuedExecution, code, text string, first lockedRunRecord) {
 	d.logger.Warn("Execution refused: a library script for a locked steward cannot be sent",
 		"device_id", logging.SanitizeLogValue(deviceID),
