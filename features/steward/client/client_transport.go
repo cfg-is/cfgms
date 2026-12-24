@@ -278,6 +278,10 @@ type TransportClient struct {
 	// Initialised once by InitializeConfigExecutor; nil until then.
 	eventEmitter *EventEmitter
 
+	// logShipper sends this host's logs while the client is connected; nil sends none.
+	logShipper  *LogShipper
+	logShipOnce sync.Once
+
 	// Command authentication settings (Story #919)
 	// moduleTrustMode mirrors TransportConfig.ModuleTrustMode; see that field's doc
 	// comment for why the revocation-manifest fetch (Issue #4400) reuses it rather
@@ -852,6 +856,10 @@ type TransportConfig struct {
 	// offline queue is in memory only whatever QueueDir and SecretStore say.
 	ReportOnly bool
 
+	// LogShipper sends this host's logs while the client is connected, on a
+	// report-only link too. It is shared by all clients of the process.
+	LogShipper *LogShipper
+
 	// Logger for client logging
 	Logger logging.Logger
 }
@@ -1008,6 +1016,7 @@ func NewTransportClient(cfg *TransportConfig) (*TransportClient, error) {
 		localUpgradeAllowDowngrade:      cfg.UpgradeAllowDowngrade,
 		upgradePublisherTrustStore:      cfg.UpgradePublisherTrustStore,
 		launcherUpdatePathsOverride:     cfg.LauncherUpdatePaths,
+		logShipper:                      cfg.LogShipper,
 		launcherGuardSpawnerOverride:    cfg.LauncherGuardSpawner,
 		dataPlaneProviderOverride:       cfg.DataPlaneProvider,
 		// Self-exit after a pushed-upgrade swap only when a launcher is supervising
@@ -1915,6 +1924,7 @@ func (c *TransportClient) commandScriptEmitter(existingEmitter *EventEmitter, st
 		OnPanic:      c.recordComponentPanic,
 	})
 	built.Start(context.Background())
+	c.startLogShipping(grpcProv.TransportClient, stewardID)
 	c.mu.Lock()
 	c.eventEmitter = built
 	c.mu.Unlock()

@@ -159,10 +159,26 @@ type emitterTestEnv struct {
 // newEmitterTestEnv starts an in-process gRPC server and returns a paired client.
 func newEmitterTestEnv(t *testing.T) *emitterTestEnv {
 	t.Helper()
+	srv := &testLogStreamServer{ready: make(chan struct{})}
+	conn := dialTransport(t, srv)
+	return &emitterTestEnv{
+		srv:    srv,
+		client: transportpb.NewStewardTransportClient(conn),
+		conn:   conn,
+	}
+}
+
+// serveTransport serves srv over mutual TLS and returns a client of it.
+func serveTransport(t *testing.T, srv transportpb.StewardTransportServer) transportpb.StewardTransportClient {
+	t.Helper()
+	return transportpb.NewStewardTransportClient(dialTransport(t, srv))
+}
+
+func dialTransport(t *testing.T, srv transportpb.StewardTransportServer) *grpc.ClientConn {
+	t.Helper()
 
 	serverCreds, clientCreds := emitterMTLSCreds(t)
 
-	srv := &testLogStreamServer{ready: make(chan struct{})}
 	grpcSrv := grpc.NewServer(grpc.Creds(serverCreds))
 	transportpb.RegisterStewardTransportServer(grpcSrv, srv)
 
@@ -189,11 +205,7 @@ func newEmitterTestEnv(t *testing.T) *emitterTestEnv {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
 
-	return &emitterTestEnv{
-		srv:    srv,
-		client: transportpb.NewStewardTransportClient(conn),
-		conn:   conn,
-	}
+	return conn
 }
 
 // ---------------------------------------------------------------------------

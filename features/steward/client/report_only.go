@@ -381,6 +381,7 @@ func (c *TransportClient) startReportOnlyEmitter(cp controlplaneInterfaces.Contr
 		OnPanic:      c.recordComponentPanic,
 	})
 	emitter.Start(context.Background())
+	c.startLogShipping(grpcProv.TransportClient, stewardID)
 	c.mu.Lock()
 	c.eventEmitter = emitter
 	c.mu.Unlock()
