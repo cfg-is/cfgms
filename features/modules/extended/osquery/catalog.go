@@ -70,8 +70,8 @@ type CatalogEntry struct {
 	// ID is the stable, human-readable name used in OsqueryQueryRequest.catalog_id.
 	ID string
 
-	// query is the SQL template delivered to runQuery via stdin after parameter
-	// substitution. It is not exported: callers obtain the final query text only
+	// query is the SQL template that BuildQuery fills with the
+	// parameters. It is not exported: callers obtain the final query text only
 	// after admission validation succeeds, via CatalogEntry.BuildQuery.
 	// Parameter placeholders use the form {{param_name}}.
 	query string
@@ -119,7 +119,8 @@ func (s ParamSchema) Validate(name, value string) error {
 }
 
 // BuildQuery substitutes validated parameters into the query template and
-// returns the final SQL string for delivery to runQuery via stdin.
+// returns the final SQL string. That text still has to pass CheckQuery before a
+// Runner accepts it.
 //
 // BuildQuery must only be called after all parameters have been validated via
 // Validate — it performs no validation itself. Callers (the RPC handler's

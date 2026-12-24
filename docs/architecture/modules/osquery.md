@@ -1,0 +1,86 @@
+# The osquery module: which queries may run
+
+The `osquery` module (`features/modules/extended/osquery`) runs read-only queries on a
+device with the official osquery binary of one pinned release. This page describes the
+rules that every query passes and where each rule lives in the code.
+
+**What works today.** The table review, the query check, the limited runner and the bundle
+tool are implemented. No steward opens the live query stream yet, so
+`POST /api/v1/osquery/query` still answers `not_connected` for every steward.
+
+## The rules do not trust the controller
+
+The table review and the query check are compiled into both the controller and the steward.
+The steward must check every query again before it runs, because a controller or an
+administrator account can be compromised. A compromised controller can then read what the
+safe tables show, and nothing else, through this path.
+
+## Safe-table review
+
+`tables.go` holds one entry for each table of the pinned release. An entry says that the
+table is safe, or that it is blocked and why. A table with no entry is refused.
+
+A table is blocked when it sends a request, needs a path or an address that the caller
+chooses, returns secrets or free file content, opens a path that a file of a local user names,
+reads raw disk or process memory, acts on the device, passes caller text into another query
+language, or is filled only by event collection. 101 of the 295 tables are blocked everywhere. A
+second list, `platformReviews`, makes an entry stricter on one platform: `groups` is safe only on
+Windows, and on macOS a query may not name `uid` of `users`.
+
+No safe table contacts an address, or passes on a value, that the caller chooses. The operating
+system may ask the directory of a joined device for the name of an account; on Windows osquery
+does this at every start. Tables in which a value of the caller can cause such a lookup are
+blocked, because it is not decided whether that is allowed: `user_groups`, `shadow`,
+`user_ssh_keys`, `python_packages`, `firefox_addons`, `vscode_extensions`, `jetbrains_plugins`,
+`ai_agent_skills`, `browser_plugins`, `safari_extensions`, `crashes`, and `groups` on Linux and
+macOS.
+
+An entry is `Private` when the table shows what a person did or keeps, or text in which people put
+secrets, such as command lines, script text and URLs. `processes`, `launchd` and `services` show
+command lines too and are not private, because basic facts need them.
+
+Some columns steer what a table reads: a condition on `path`, for example, makes osquery read
+that path. The review lists such columns as `NoName` (a query may not name them) or
+`Accepted` (they only pick rows that the table lists anyway). A test compares the review with
+the table definitions of the release and fails when a table or a steering column has no entry.
+
+## Query check
+
+`CheckQuery(platform, allowedTables, query)` returns a `CheckedQuery` or a refusal. Only a
+`CheckedQuery` can be run. The rules are closed by default:
+
+1. One `SELECT` of at most 8192 bytes, made of plain names, numbers, text in single quotes and
+   a fixed list of signs. No comments, quoted names, semicolon, `WITH`, `NATURAL` or window
+   functions. Keywords and functions come from fixed lists. At most 8 `SELECT`s in all
+   (`maxSelects`) and 4 inside each other (`maxSelectDepth`), counted before SQLite sees the
+   query: SQLite can compile a subquery twice for each level around it, and nothing can stop it.
+2. Every table is reviewed as safe, exists on the platform and is in the caller's set.
+3. No `NoName` column is named, not as an alias or as a text of the same spelling either.
+4. SQLite compiles the query, without running it, against empty tables that have the real
+   columns. The compiled program may open at most four tables and nothing else.
+
+## Runner
+
+`Runner.Run` is the only code that starts osquery. Before each start the bundle passes the
+trust gate, only administrators can write in its folder, that folder holds only files the bundle
+lists, and the binary has the SHA-256 that is compiled in for the release, in every trust mode.
+The work folder must not be a link, and only administrators may write in it. The process gets a private folder, a fixed
+argument list, an environment built from nothing, and the query on its standard input.
+
+| Limit | Value | Linux | Windows | macOS |
+|---|---|---|---|---|
+| Time | 8 s | process killed | process killed | process killed |
+| Memory | 512 MiB | resource limit | job object | measured every 100 ms |
+| Temporary files | 64 MiB | resource limit for each file, sum measured | measured | measured |
+| Output | 4 MiB | answer cut, marked partial | same | same |
+| Rows | 5000 | answer cut, marked partial | same | same |
+
+A process that does not end after a kill cannot block the caller: after 5 s `Run` returns
+`ErrStillRunning`. The runner then refuses every query with `ErrBusy` until that process has ended,
+so there is never a second one. The texts of its errors can hold local paths and are for the
+local log; `errors.Is` tells a caller which answer to give.
+
+## A new osquery release
+
+`scripts/osquery-release` builds the signed bundle from the official release files and writes
+the table schema from the source archive. The steps are in its package comment.

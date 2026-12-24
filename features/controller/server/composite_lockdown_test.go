@@ -115,7 +115,7 @@ func newLockdownEnv(t *testing.T) *lockdownEnv {
 	c.SetLogStreamHandler(controllerTransport.NewLogStreamHandler(nil, nil, logger, controllerTransport.DefaultLogStreamConfig()))
 	c.SetTelemetryHandler(controllerTransport.NewTelemetryHandler(logger, nil).WithLockdown(ld))
 	c.SetTerminalHandler(controllerTransport.NewTerminalHandler(logger, nil, nil, nil, nil, nil))
-	osq := stewardosquery.NewOsqueryHandler(logger, "").WithLockdown(ld)
+	osq := stewardosquery.NewOsqueryHandler(logger).WithLockdown(ld)
 	c.SetOsqueryHandler(osq)
 	return &lockdownEnv{t: t, ld: ld, composite: c, cp: cp, osquery: osq}
 }

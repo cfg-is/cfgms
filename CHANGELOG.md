@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The osquery module checks every query against a review of all 295 osquery tables and runs it
+  inside hard limits (Epic #6542). A query is one `SELECT` over reviewed safe tables; a blocked
+  (101 tables) or unreviewed table is refused with the reason. A run has limits on time, memory, temporary
+  files, output and rows, and starts only the pinned osquery binary. `go run
+  ./scripts/osquery-release bundle` builds the signed bundle from the official release files.
+  Live queries still reach no steward: the steward side of the query stream follows.
 - A schedule does not fire again when another controller node takes over the scheduler, for
   example when the leading node restarts (Epic #6490). The node that fires claims the due time
   in the trigger store first (new table `cfgms_trigger_schedule_claims`, migration 022). The
