@@ -184,7 +184,7 @@ Unit tests do not run here: `make test` runs in the `validator` required status.
 
 **Jobs**:
 - `changes` — PR only: classifies the PR as docs-only or code with `.github/scripts/classify-docs-only.sh`. No job in this workflow reads its output; it stays because the cfgms-tooling test `classify_docs_only.test.sh` asserts this job calls the classifier
-- `integration-tests` (job name `integration-tests (run)`) — daily schedule, `workflow_dispatch` and `v*` tag pushes only: `go test -race -short ./test/integration ./test/integration/ha`, the two test/integration packages no other CI job runs (Issue #4220)
+- `integration-tests` (job name `integration-tests (run)`) — daily schedule, `workflow_dispatch` and `v*` tag pushes only: `go test -race -short ./test/integration ./test/integration/ha`, the two test/integration packages no other CI job runs (Issue #4220), then `go test -v -race -short -count=1 ./pkg/secrets/providers/oskeychain ./pkg/secrets/interfaces`: on a GitHub-hosted Linux runner the tests that need a usable OS keyring fail instead of skipping (Issue #6721)
 - `integration-tests-gate` — posts the `integration-tests` context: a passing stub on every PR (docs-only included; it is the only PR-side poster) and in the merge queue; on other events it reports the real result as `integration-tests (<event>)`
 
 **Runtime**: integration-tests not yet measured after #4220.
