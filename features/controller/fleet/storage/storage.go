@@ -284,17 +284,7 @@ func (m *Manager) Store(ctx context.Context, deviceID string, dna *commonpb.DNA,
 	// Determine shard for storage
 	shardID := m.getShardID(deviceID, time.Now())
 
-	// Get the next version from the durable backend when possible. The in-memory
-	// indexer resets to version 1 on every controller restart, which causes
-	// (device_id, version) collisions with rows written by the previous process.
-	// SQLiteBackend.GetNextVersion reads MAX(version)+1 from dna_history, so it
-	// always picks up where the last process left off.
-	var version int64
-	if sqliteBackend, ok := m.storage.(*SQLiteBackend); ok {
-		version, err = sqliteBackend.GetNextVersion(ctx, deviceID)
-	} else {
-		version, err = m.indexer.GetNextVersion(ctx, deviceID)
-	}
+	version, err := m.nextVersion(ctx, deviceID)
 	if err != nil {
 		return fmt.Errorf("failed to get next version: %w", err)
 	}
@@ -353,6 +343,23 @@ func (m *Manager) Store(ctx context.Context, deviceID string, dna *commonpb.DNA,
 		"duration", duration)
 
 	return nil
+}
+
+// versionSource is a backend that derives a device's next version from its stored
+// records, so the number stays above every stored one after a restart and when
+// several controller nodes write to one database.
+type versionSource interface {
+	GetNextVersion(ctx context.Context, deviceID string) (int64, error)
+}
+
+// nextVersion returns the version for the next record of deviceID: from the
+// backend when it is a versionSource, else from the in-memory indexer, whose
+// count starts again with every process.
+func (m *Manager) nextVersion(ctx context.Context, deviceID string) (int64, error) {
+	if source, ok := m.storage.(versionSource); ok {
+		return source.GetNextVersion(ctx, deviceID)
+	}
+	return m.indexer.GetNextVersion(ctx, deviceID)
 }
 
 // GetHistory retrieves historical DNA records for a device within the specified time range.
