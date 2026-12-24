@@ -363,6 +363,7 @@ func TestConfigloadChar_PublicAPISource(t *testing.T) {
 		{"file sets another case", "certificate:\n  public_api:\n    source: Internal\n", nil},
 		{"variable sets external without a section", "listen_addr: \"127.0.0.1:8080\"\n", map[string]string{sourceVar: "external"}},
 		{"variable overrides internal in the file", "certificate:\n  public_api:\n    source: internal\n", map[string]string{sourceVar: "external"}},
+		{"variable sets external and the certificate section is null", "certificate: null\n", map[string]string{sourceVar: "external"}},
 	}
 	for _, tc := range refused {
 		t.Run("refused: "+tc.name, func(t *testing.T) {
@@ -376,17 +377,64 @@ func TestConfigloadChar_PublicAPISource(t *testing.T) {
 	accepted := []struct {
 		name string
 		yaml string
+		env  map[string]string
 	}{
-		{"no section and no variable", "listen_addr: \"127.0.0.1:8080\"\n"},
-		{"source internal", "certificate:\n  public_api:\n    source: internal\n"},
-		{"section without a source", "certificate:\n  public_api: {}\n"},
-		{"certificate section set to null", "certificate: null\n"},
-		{"cert_path directly under certificate", "certificate:\n  cert_path: /p/c.pem\n"},
+		{"no section and no variable", "listen_addr: \"127.0.0.1:8080\"\n", nil},
+		{"source internal", "certificate:\n  public_api:\n    source: internal\n", nil},
+		{"section without a source", "certificate:\n  public_api: {}\n", nil},
+		{"certificate section set to null", "certificate: null\n", nil},
+		{"variable sets internal and the certificate section is null", "certificate: null\n", map[string]string{sourceVar: "internal"}},
+		{"cert_path directly under certificate", "certificate:\n  cert_path: /p/c.pem\n", nil},
 	}
 	for _, tc := range accepted {
 		t.Run("accepted: "+tc.name, func(t *testing.T) {
-			_, err := configloadCharLoad(t, tc.yaml, nil)
+			_, err := configloadCharLoad(t, tc.yaml, tc.env)
 			require.NoError(t, err)
 		})
 	}
+}
+
+// TestConfigloadChar_CertificateOverridesOnNullSections: an override for a section
+// that the file sets to null applies to an empty section. It does not turn
+// certificate management back on.
+func TestConfigloadChar_CertificateOverridesOnNullSections(t *testing.T) {
+	const nullCertificate = "certificate: null\n"
+	const nullServer = "certificate:\n  enable_cert_management: false\n  server: null\n"
+
+	cases := []struct {
+		name  string
+		yaml  string
+		env   map[string]string
+		check func(t *testing.T, cc *CertificateConfig)
+	}{
+		{"ca path", nullCertificate, map[string]string{"CFGMS_CERT_CA_PATH": "/x/ca"}, func(t *testing.T, cc *CertificateConfig) { assert.Equal(t, "/x/ca", cc.CAPath) }},
+		{"renewal days", nullCertificate, map[string]string{"CFGMS_CERT_RENEWAL_THRESHOLD_DAYS": "7"}, func(t *testing.T, cc *CertificateConfig) { assert.Equal(t, 7, cc.RenewalThresholdDays) }},
+		{"cluster ca vault address", nullCertificate, map[string]string{"CFGMS_CLUSTER_CA_VAULT_ADDRESS": "https://v.example"}, func(t *testing.T, cc *CertificateConfig) {
+			assert.Equal(t, "https://v.example", cc.ClusterCA.VaultAddress)
+		}},
+		{"server common name", nullCertificate, map[string]string{"CFGMS_CERT_SERVER_COMMON_NAME": "cn-a"}, func(t *testing.T, cc *CertificateConfig) { assert.Equal(t, "cn-a", cc.Server.CommonName) }},
+		{"server organization with a null server section", nullServer, map[string]string{"CFGMS_CERT_SERVER_ORGANIZATION": "org-a"}, func(t *testing.T, cc *CertificateConfig) { assert.Equal(t, "org-a", cc.Server.Organization) }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := configloadCharLoad(t, tc.yaml, tc.env)
+			require.NoError(t, err)
+			require.NotNil(t, cfg.Certificate)
+			assert.False(t, cfg.Certificate.EnableCertManagement)
+			tc.check(t, cfg.Certificate)
+		})
+	}
+
+	t.Run("enable management", func(t *testing.T) {
+		cfg, err := configloadCharLoad(t, nullCertificate, map[string]string{"CFGMS_CERT_ENABLE_MANAGEMENT": "true"})
+		require.NoError(t, err)
+		require.NotNil(t, cfg.Certificate)
+		assert.True(t, cfg.Certificate.EnableCertManagement)
+		assert.NotNil(t, cfg.Certificate.Server, "startup reads the server section when management is on")
+	})
+	t.Run("no variable leaves the section unset", func(t *testing.T) {
+		cfg, err := configloadCharLoad(t, nullCertificate, nil)
+		require.NoError(t, err)
+		assert.Nil(t, cfg.Certificate)
+	})
 }
