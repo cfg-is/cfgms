@@ -40,7 +40,24 @@ What becomes easier or harder by making this decision?
 - **Accepted**: Approved and being/has been implemented
 - **Deprecated**: No longer relevant but kept for historical context
 - **Superseded**: Replaced by another ADR (link to replacement)
-- **Amended by ADR-NNN**: Still active; a later ADR changes part of it (state the amendment inline)
+
+## An ADR Holds Only the Current Truth
+
+An ADR says what is true now. When a later decision or the code makes a part of it
+wrong or outdated, rewrite or remove that part in place, in the ADR that holds it.
+
+- Leave no "Note (date)", "Amendment N" or "superseded" paragraph beside text that no
+  longer holds. A reader who looks up a rule must see only the rule.
+- Keep the rationale, the alternatives and the accepted constraints that still explain
+  the decision.
+- Git history keeps the earlier text. Whoever needs it reads the history of the file.
+- Give sections stable names, and point to a section by its name, so that a pointer in
+  code or in another document survives a rewrite. Move the pointers in the same pull
+  request when a name must change.
+
+**Approval:** a new rule, or a changed rule, needs the founder's word-for-word approval.
+A rewrite that only brings the text in line with the current decisions and the code adds
+no rule. It is checked against both and does not need the founder's approval.
 
 ## Index of ADRs
 
@@ -97,9 +114,10 @@ ADR-011 and ADR-029 remain active but are **amended** by ADR-031; see their stat
 1. **Choose the next number**: Look at the index above and use the next sequential number
 2. **Copy the template**: Use an existing ADR as a template
 3. **Fill in the sections**: Focus on context, decision, and consequences
-4. **Set status to "Proposed"**: Start as proposed until team approves
+4. **Set status to "Proposed"**: Start as proposed until the founder approves the text word for word
 5. **Update this index**: Add your ADR to the table above
-6. **Submit PR**: Get team review before merging
+6. **Rewrite what it changes**: If the decision changes a part of another ADR, rewrite that part there, in the same pull request
+7. **Submit PR**: Get team review before merging
 
 ## When to Create an ADR
 
@@ -124,8 +142,8 @@ Create an ADR when making decisions about:
 2. **Include context**: Explain the problem, not just the solution
 3. **Document alternatives**: Show what else was considered
 4. **Be honest about consequences**: Include both positive and negative outcomes
-5. **Link related ADRs**: Reference superseded or related decisions
-6. **Update when superseded**: If a decision is replaced, update the status and link to the new ADR
+5. **Link related ADRs**: Reference related decisions
+6. **Keep only the current truth**: If a part of a decision is replaced, rewrite that part in place. If the whole decision is replaced, remove the ADR; the new ADR records its lineage
 
 ## Resources
 
