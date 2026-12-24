@@ -1036,7 +1036,7 @@ Every run now of a library script by a person carries that person's signature ov
 The run's stored origin records the verified signature (the execution reads do not return it). The run step checks it again when it starts the run: the script version, interpreter, signed values and controller-filled names it starts must be the signed ones and every device it targets must be one of the signed `targets`; otherwise the execution fails with nothing queued (`sign the run again`). It then copies the signature onto each queued command; a queued command's own origin and a relay grant never carry it. The controller sends the person's proof to every target and the steward verifies it itself:
 
 - A steward that is not locked receives the proof (`run_signature_*`, or `webauthn_*` with its roster manifest), the signed `targets`, `nonce` and `expires_at`, the signed parameter values plus, for each name in `controller_parameters`, the value the controller resolved for that device, and the names as `controller_parameters`; the publisher signature is still sent and verified. It is sent only when the steward declares it verifies a person's run (`person_run_verified_v1`); otherwise the job ends `run_unsupported` and nothing is sent. A device that resolves no value for a controller-filled parameter (an optional DNA-bound parameter it lacks) is sent none, and its steward runs the script without it, as a run no person signed would: the signature binds the names the controller fills, not that every device has a value. A value delivered under a name the person neither signed nor listed is still refused.
-- A locked steward that declares it can run a library script while locked receives the proof with exactly the signed parameter values. A locked target that cannot be sent the run ends its job with `locked_run_unsupported` (its version cannot run a library script while locked), `locked_run_unsigned`, `locked_run_dna_parameter` or `expired` ([Run fields for actions](#run-fields-for-actions)). Any library script run that is not a person's run now is refused for a locked steward (`refused`). On a locked steward the script runs without cfg API access, also when its version declares API actions, and the device's result says so (`note`, [Run fields for actions](#run-fields-for-actions)). The script's author must handle a failed API call, because on a locked steward every such call fails.
+- A locked steward that declares it can run a library script while locked receives the proof with exactly the signed parameter values. A locked target that cannot be sent the run ends its job with `locked_run_unsupported` (its version cannot run a library script while locked), `locked_run_unsigned`, `locked_run_dna_parameter` or `expired` ([Run fields for actions](#run-fields-for-actions)). Any library script run that is not a person's run now is refused for a locked steward (`refused`).
 
 A signature that expired before the run reached its steward, locked or not, is not sent: the job ends `expired` with `result_detail` `the person's signature for this run expired before it reached the steward; start the run again`. A person's run is never retried, even for an idempotent script: the person signed one attempt and its nonce is spent, so a failed attempt ends the job with that attempt's result. A queue entry of a person's run that carries no readable signature (a retry copy, which keeps the operator principal and drops the signature, or a damaged record) is never sent, to a locked or an unlocked steward: the job ends `not_delivered` for an unlocked steward and `locked_run_unsigned` for a locked one that can run library scripts (a retry ends `failed` with a text that says an earlier attempt ran, without that code).
 
@@ -1380,15 +1380,6 @@ steward`, or
 `rejected by steward: <reason>`, which names the steward's refusal code. The steward's raw error
 text is never returned. A `self_protect` refusal is visible only as the job `result_code`;
 there is no synchronous 409.
-
-A job also carries `note` `ran without cfg API access (steward locked)` when its device reported
-the result of a script it ran (`completed` or `failed`, with no `result_code`) from a command
-that left out the cfg API access the script version declares because the steward was locked.
-The note follows the command that reported: when an entry was sent more than once, a result
-from a send with access has no note. A command the steward reports it could not run (for
-example no logged-in user, or a script that started and timed out) has no note. Such a job
-has `api_access_withheld` `true`, set as the result is recorded. `note` is absent on every
-other job.
 
 A script job whose `execute_script` the steward refused on receipt (for example as
 `unauthenticated`) ends

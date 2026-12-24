@@ -1199,13 +1199,10 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 // result_detail, the text for an outcome the controller itself assigned ("expired, not
 // run" for an action that was never delivered, "rejected by steward: <reason>" for a
 // script the steward refused, naming a code of the closed rejection set). The
-// steward's own error text is never carried — a result is a code only. note is
-// controllerrun.JobNote: what the device's result has to say about how the script
-// ran.
+// steward's own error text is never carried — a result is a code only.
 type runJobView struct {
 	*controllerrun.JobRecord
 	ResultDetail string `json:"result_detail,omitempty"`
-	Note         string `json:"note,omitempty"`
 }
 
 // handleGetRunJobs handles GET /api/v1/runs/{run_id}/jobs.
@@ -1272,7 +1269,7 @@ func (s *Server) readableRunJobViews(r *http.Request, jobs []*controllerrun.JobR
 				continue
 			}
 		}
-		views = append(views, runJobView{JobRecord: job, ResultDetail: controllerrun.JobResultDetail(job), Note: controllerrun.JobNote(job)})
+		views = append(views, runJobView{JobRecord: job, ResultDetail: controllerrun.JobResultDetail(job)})
 	}
 	return views
 }

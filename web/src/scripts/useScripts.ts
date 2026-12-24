@@ -135,7 +135,6 @@ export interface JobRecord {
   stderr: string
   exit_code: number | null
   result_detail: string
-  note: string
   script_version: string
   script_hash: string
 }
@@ -310,7 +309,6 @@ export function parseJobRecord(value: unknown): JobRecord | null {
     stderr: str(r.stderr),
     exit_code: JOB_RESULT_STATUSES.has(status) ? num(r.exit_code) : null,
     result_detail: str(r.result_detail),
-    note: str(r.note),
     script_version: str(r.script_version),
     script_hash: str(r.script_hash),
   }

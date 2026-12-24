@@ -775,13 +775,3 @@ func TestWaitForRun_TerminalFailedRunIsNotAnError(t *testing.T) {
 
 	require.NoError(t, waitForRun(context.Background(), client, runID, time.Second, io.Discard))
 }
-
-// A job with a note keeps its exit code and shows the note, in both outputs.
-func TestExec_ShowsTheNoteOfAJob(t *testing.T) {
-	job := runJobRecord{DeviceID: "s1", Status: "completed", Note: "ran without cfg API access (steward locked)\x1b"}
-
-	assert.Equal(t, "Exit code: 0 (ran without cfg API access (steward locked)?)", execJobResultLine(job),
-		"the controller's text reaches the terminal sanitized")
-	assert.Equal(t, job.Note, execJobPayload(job)["note"])
-	assert.NotContains(t, execJobPayload(runJobRecord{Status: "completed"}), "note")
-}

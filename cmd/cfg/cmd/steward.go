@@ -1816,9 +1816,6 @@ type runJobRecord struct {
 	ResultDetail string `json:"result_detail,omitempty"`
 	// Stderr is the job's standard error, as the steward reported it.
 	Stderr string `json:"stderr,omitempty"`
-	// Note is what the controller says about how the script ran (for example
-	// that it ran without cfg API access on a locked steward).
-	Note string `json:"note,omitempty"`
 
 	ScriptVersion string `json:"script_version"`
 	ScriptHash    string `json:"script_hash"`
@@ -2327,10 +2324,9 @@ func execJobsError(matches []StewardInfo, jobByDevice map[string]runJobRecord) e
 // result_detail when it words that code. It does not mean that the command did not
 // run: a "no_result" job may have run, and for an "expired" one the controller only
 // has no record of a send.
-// A job with a note carries it as note. Strings are passed as the controller sent
-// them, neither altered nor truncated.
+// Strings are passed as the controller sent them, neither altered nor truncated.
 func execJobPayload(job runJobRecord) map[string]interface{} {
-	payload := map[string]interface{}{
+	return map[string]interface{}{
 		"exit_code":     job.ExitCode,
 		"output":        job.Output,
 		"stderr":        job.Stderr,
@@ -2338,10 +2334,6 @@ func execJobPayload(job runJobRecord) map[string]interface{} {
 		"result_code":   job.ResultCode,
 		"result_detail": job.ResultDetail,
 	}
-	if job.Note != "" {
-		payload["note"] = job.Note
-	}
-	return payload
 }
 
 // printExecJob prints one steward's host-prefixed block of exec on stdout and
@@ -2360,15 +2352,13 @@ func printExecJob(key string, job runJobRecord) {
 // execJobResultLine is the line under a steward's header. A job the controller
 // ended itself prints its result as run-result does (jobResultCell) in place of
 // an exit code it never had, and a job cancelled without a result code says
-// so; any other job prints its exit code, followed by its note when it has one.
+// so; any other job prints its exit code.
 func execJobResultLine(job runJobRecord) string {
 	switch {
 	case job.ResultCode != "" || job.ResultDetail != "":
 		return "Result: " + jobResultCell(job)
 	case job.Status == "cancelled":
 		return "Result: cancelled"
-	case job.Note != "":
-		return fmt.Sprintf("Exit code: %d (%s)", job.ExitCode, sanitizeTerminal(job.Note))
 	default:
 		return fmt.Sprintf("Exit code: %d", job.ExitCode)
 	}
@@ -2521,11 +2511,9 @@ func anyJobHasResultCode(jobs []runJobRecord) bool {
 	return false
 }
 
-// anyJobHasResultDetail reports whether a job carries the controller's words for
-// its result: a result_detail or a note.
 func anyJobHasResultDetail(jobs []runJobRecord) bool {
 	for _, j := range jobs {
-		if j.ResultDetail != "" || j.Note != "" {
+		if j.ResultDetail != "" {
 			return true
 		}
 	}
@@ -2535,14 +2523,10 @@ func anyJobHasResultDetail(jobs []runJobRecord) bool {
 // jobResultCell is a job's RESULT cell. The controller owns the operator-facing
 // text for an outcome, so its result_detail wins, with every control character
 // (ESC, tab, newline) replaced so it can neither reach the terminal nor break the
-// table. A job's note is shown the same way. Without either, the CLI words the
-// result code.
+// table. Without one, the CLI words the result code.
 func jobResultCell(j runJobRecord) string {
 	if j.ResultDetail != "" {
 		return sanitizeTerminal(j.ResultDetail)
-	}
-	if j.Note != "" {
-		return sanitizeTerminal(j.Note)
 	}
 	return jobResultText(j.ResultCode)
 }

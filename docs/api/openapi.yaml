@@ -1593,7 +1593,8 @@ paths:
         failed with result_code locked_run_unsigned and result_detail "a locked
         steward runs a library script only when the person who runs it signs
         that run" when its queue entry carries no readable person's run signature
-        naming that steward, with result_code expired (not a locked-steward refusal) and
+        naming that steward (or a passkey signature with no roster manifest for
+        it), with result_code expired (not a locked-steward refusal) and
         result_detail "the person's signature for this run expired before it
         reached the steward; start the run again" when the signature expired
         before it could be sent (to a locked or an unlocked steward), and with
@@ -1645,13 +1646,7 @@ paths:
         script_version and script_hash, the pinned version and its content hash;
         for a job that ran they are what its steward received. Requires
         steward:read-scripts, or workflow:read for a run a workflow execution
-        started. A locked-down steward gives a script no cfg API access: a job
-        whose device reported the result of a script it ran from a command sent
-        to it without the API access the script version declares has
-        api_access_withheld true and note "ran without cfg API access (steward
-        locked)". A result from a send with access, or of a command the steward
-        could not run, has neither. The script's author must handle a failed
-        API call, because on a locked steward every such call fails.
+        started.
       operationId: getRunJobs
       tags:
         - Steward Actions
@@ -1664,30 +1659,6 @@ paths:
       responses:
         '200':
           description: The run's jobs
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  data:
-                    type: array
-                    items:
-                      type: object
-                      properties:
-                        api_access_withheld:
-                          type: boolean
-                          description: >-
-                            Present and true when the device's result came
-                            from a script it ran from a command that left out
-                            the cfg API access the script version declares,
-                            because the steward was locked.
-                        note:
-                          type: string
-                          description: >-
-                            "ran without cfg API access (steward locked)" when
-                            api_access_withheld is true and the job ended
-                            completed or failed with no result_code; absent
-                            otherwise.
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':

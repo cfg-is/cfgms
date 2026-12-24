@@ -131,18 +131,6 @@ func (a sqliteScriptRunStore) ClearJobSent(_ context.Context, jobID string, at t
 	return a.s.ClearJobSent(jobID, at)
 }
 
-func (a sqliteScriptRunStore) RecordJobWithheldCommand(_ context.Context, jobID, commandID string) (bool, error) {
-	return a.s.RecordJobWithheldCommand(jobID, commandID)
-}
-
-func (a sqliteScriptRunStore) RestoreJobWithheldCommand(_ context.Context, jobID, commandID string) (bool, error) {
-	return a.s.RestoreJobWithheldCommand(jobID, commandID)
-}
-
-func (a sqliteScriptRunStore) SettleJobAPIAccess(_ context.Context, jobID, reportingCommandID string) (bool, error) {
-	return a.s.SettleJobAPIAccess(jobID, reportingCommandID)
-}
-
 func (a sqliteScriptRunStore) ExpireUnsentJob(_ context.Context, jobID, detail string, at time.Time) (bool, error) {
 	return a.s.ExpireUnsentJob(jobID, detail, at)
 }

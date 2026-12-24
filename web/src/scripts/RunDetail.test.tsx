@@ -344,19 +344,6 @@ describe('RunDetail — results', () => {
     expect(screen.getAllByTestId('run-job-result-detail')).toHaveLength(1)
   })
 
-  it("says on the device's row that the script ran without cfg API access", async () => {
-    const note = 'ran without cfg API access (steward locked)'
-    stubApi({
-      status: 'completed',
-      jobs: [makeJob({ note }), makeJob({ job_id: 'job-2', device_id: 'steward-2' })],
-    })
-    renderDetail()
-    await screen.findByTestId('run-jobs-table')
-    const rows = screen.getAllByTestId('run-job-row')
-    expect(within(rows[0]!).getByTestId('run-job-note').textContent).toBe(note)
-    expect(within(rows[1]!).queryByTestId('run-job-note')).not.toBeInTheDocument()
-  })
-
   it('lets a long result detail wrap inside the status cell', async () => {
     stubApi({
       status: 'failed',

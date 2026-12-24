@@ -109,10 +109,6 @@ type ScriptRunJob struct {
 
 	ScriptVersion string
 	ScriptHash    string
-	// APIAccessWithheld records that the result the device reported came from a
-	// command that left out the cfg API scope its script declares, because the
-	// steward was locked: SettleJobAPIAccess sets it as the result arrives.
-	APIAccessWithheld bool
 }
 
 // NarrowGrantScope returns the entries of held that decided also holds, in held's
@@ -328,23 +324,6 @@ type ScriptRunStore interface {
 	// "pending" job when it equals at, and reports whether the row changed. at
 	// must carry no more than microsecond precision.
 	ClearJobSent(ctx context.Context, jobID string, at time.Time) (changed bool, err error)
-	// RecordJobWithheldCommand is a compare-and-set that records commandID as the
-	// latest command of a "pending" job that leaves out the cfg API scope its
-	// script declares, keeping the command it replaces as the previous one. It
-	// reports whether the row changed: false when the job is missing, not pending
-	// or already records commandID as its latest.
-	RecordJobWithheldCommand(ctx context.Context, jobID, commandID string) (changed bool, err error)
-	// RestoreJobWithheldCommand undoes RecordJobWithheldCommand for a command
-	// that was never sent: when commandID is still the latest withheld command of
-	// a "pending" job, the previous one becomes the latest again. It reports
-	// whether the row changed.
-	RestoreJobWithheldCommand(ctx context.Context, jobID, commandID string) (changed bool, err error)
-	// SettleJobAPIAccess sets APIAccessWithheld of a "pending" job to whether
-	// reportingCommandID, the command whose script reported the job's result, is
-	// one of the two withheld commands the job records. An empty
-	// reportingCommandID (the script did not run) sets it false. It reports
-	// whether the job was pending, so that the value was written.
-	SettleJobAPIAccess(ctx context.Context, jobID, reportingCommandID string) (pending bool, err error)
 	// ExpireUnsentJob is a compare-and-set that closes a "pending" job with no
 	// dispatched_at as "expired" (status and result code), stores detail as its
 	// stderr, completed at at, and reports whether the row changed.

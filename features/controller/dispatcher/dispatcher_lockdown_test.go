@@ -5,7 +5,6 @@ package dispatcher
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"sync"
@@ -48,13 +47,6 @@ func (l *lockedSet) lock(id string) {
 	l.locked[id] = true
 }
 
-// set locks id, or unlocks it.
-func (l *lockedSet) set(id string, locked bool) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.locked[id] = locked
-}
-
 type gateAudit struct {
 	mu      sync.Mutex
 	allowed []string
@@ -95,10 +87,6 @@ type lockdownHarness struct {
 
 	library *script.TenantScriptRepository
 	conns   *registry.InMemoryRegistry
-	// db is the run store's database.
-	db *sql.DB
-	// queueStore is the queue's store, for a test that re-sends an entry.
-	queueStore script.QueueStore
 }
 
 // newLockdownHarness wires a dispatcher whose control plane is gated. withPrecheck
@@ -112,8 +100,7 @@ func newLockdownHarness(t *testing.T, withPrecheck bool) *lockdownHarness {
 
 	library, err := script.NewTenantScriptRepository(pkgtesting.SetupTestStorage(t).GetConfigStore())
 	require.NoError(t, err)
-	queueStore := script.NewInMemoryQueueStore()
-	q := script.NewExecutionQueue(script.NewExecutionMonitor(), time.Hour, queueStore, library, time.Hour)
+	q := script.NewExecutionQueue(script.NewExecutionMonitor(), time.Hour, nil, library, time.Hour)
 	t.Cleanup(q.Stop)
 
 	pred := &lockedSet{locked: map[string]bool{}}
@@ -145,7 +132,6 @@ func newLockdownHarness(t *testing.T, withPrecheck bool) *lockdownHarness {
 	return &lockdownHarness{
 		actionHarness: &actionHarness{cp: inner, q: q, store: store, manager: manager, d: d},
 		pred:          pred, audit: audit, logs: logs, library: library, conns: conns,
-		db: db, queueStore: queueStore,
 	}
 }
 
