@@ -11,6 +11,7 @@ import (
 	"time"
 
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
+	"github.com/cfgis/cfgms/pkg/storage/providers/internal/sqlstore"
 )
 
 // SQLiteTriggerStore implements business.TriggerStore using a SQLite database.
@@ -49,6 +50,33 @@ func (s *SQLiteTriggerStore) UpdateTriggerState(ctx context.Context, id string, 
 		return false, fmt.Errorf("sqlite: failed to update trigger %s: %w", id, err)
 	}
 	return n == 1, nil
+}
+
+// Compile-time assertion that SQLiteTriggerStore offers schedule claims.
+var _ business.TriggerScheduleClaimer = (*SQLiteTriggerStore)(nil)
+
+const (
+	// createTriggerScheduleClaims holds the time through which a schedule's due times are
+	// claimed by a node that fires them, in Unix microseconds.
+	createTriggerScheduleClaims = `CREATE TABLE IF NOT EXISTS trigger_schedule_claims (
+		trigger_id         TEXT PRIMARY KEY,
+		claimed_through_us INTEGER NOT NULL
+	)`
+	claimScheduleDue = `
+		INSERT INTO trigger_schedule_claims (trigger_id, claimed_through_us) VALUES (?, ?)
+		ON CONFLICT (trigger_id) DO UPDATE SET claimed_through_us = excluded.claimed_through_us
+		WHERE trigger_schedule_claims.claimed_through_us < ?`
+	readScheduleClaim = `SELECT claimed_through_us FROM trigger_schedule_claims WHERE trigger_id = ?`
+)
+
+// ClaimScheduleDue implements business.TriggerScheduleClaimer: one upsert that applies
+// only while the stored claim is before due.
+func (s *SQLiteTriggerStore) ClaimScheduleDue(ctx context.Context, triggerID string, due, through time.Time) (bool, time.Time, error) {
+	claimed, claimedThrough, err := sqlstore.ClaimThrough(ctx, s.db, claimScheduleDue, readScheduleClaim, triggerID, due, through)
+	if err != nil {
+		return false, time.Time{}, fmt.Errorf("sqlite: %w", err)
+	}
+	return claimed, claimedThrough, nil
 }
 
 // Close closes the underlying database connection.
@@ -295,6 +323,10 @@ func (s *SQLiteTriggerStore) DeleteTrigger(ctx context.Context, id string) error
 		return fmt.Errorf("sqlite: trigger ID is required")
 	}
 
+	// The claim goes first: a claim without a trigger is harmless, but nothing removes it.
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM trigger_schedule_claims WHERE trigger_id = ?`, id); err != nil {
+		return fmt.Errorf("sqlite: failed to delete the schedule claim of trigger %s: %w", id, err)
+	}
 	res, err := s.db.ExecContext(ctx, `DELETE FROM triggers WHERE id = ?`, id)
 	if err != nil {
 		return fmt.Errorf("sqlite: failed to delete trigger %s: %w", id, err)
@@ -401,4 +433,52 @@ func scanTriggerRow(scan func(...interface{}) error) (*business.TriggerRecord, e
 	rec.WebhookMethod = methods
 
 	return &rec, nil
+}
+
+// Compile-time assertion that SQLiteTriggerStore can move to encrypted configurations.
+var _ business.TriggerConfigUpgradeStore = (*SQLiteTriggerStore)(nil)
+
+// SealedConfigAllowed implements business.TriggerConfigUpgradeStore: one controller owns
+// the database.
+func (s *SQLiteTriggerStore) SealedConfigAllowed(context.Context) (bool, error) { return true, nil }
+
+// AllowSealedConfig implements business.TriggerConfigUpgradeStore.
+func (s *SQLiteTriggerStore) AllowSealedConfig(context.Context) (bool, error) { return true, nil }
+
+// ListUnsealedConfigs implements business.TriggerConfigUpgradeStore. The casts make a
+// payload stored as text compare like one stored as a blob.
+func (s *SQLiteTriggerStore) ListUnsealedConfigs(ctx context.Context, afterTriggerID string, limit int) ([]business.TriggerConfig, error) {
+	prefix := []byte(business.SealedTriggerConfigPrefix)
+	rows, err := s.db.QueryContext(ctx, `SELECT id, CAST(payload AS BLOB) FROM triggers
+		WHERE id > ? AND length(payload) > 0 AND substr(CAST(payload AS BLOB), 1, ?) <> ?
+		ORDER BY id LIMIT ?`, afterTriggerID, len(prefix), prefix, limit)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: list trigger configurations: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var configs []business.TriggerConfig
+	for rows.Next() {
+		var c business.TriggerConfig
+		if err := rows.Scan(&c.TriggerID, &c.Payload); err != nil {
+			return nil, fmt.Errorf("sqlite: scan trigger configuration: %w", err)
+		}
+		configs = append(configs, c)
+	}
+	return configs, rows.Err()
+}
+
+// ReplaceConfig implements business.TriggerConfigUpgradeStore. Like every write that
+// replaces a configuration that is not encrypted, it leaves the database file to be
+// compacted (triggerEraseDDL); the run store of the same file does that
+// (RunStoreSQL.eraseReplaced in features/controller/run).
+func (s *SQLiteTriggerStore) ReplaceConfig(ctx context.Context, triggerID string, old, sealed []byte) error {
+	err := retryOnBusy(ctx, func() error {
+		_, err := s.db.ExecContext(ctx, `UPDATE triggers SET payload = ?
+			WHERE id = ? AND CAST(payload AS BLOB) = ?`, sealed, triggerID, old)
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("sqlite: replace trigger configuration: %w", err)
+	}
+	return nil
 }

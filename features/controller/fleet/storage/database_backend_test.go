@@ -40,23 +40,29 @@ func buildDNATestDSN() string {
 		host, port, "cfgms_test", "cfgms_test", password)
 }
 
-// skipIfDatabaseUnavailable skips the test when PostgreSQL is unreachable or
-// when running in short mode.
+// skipIfDatabaseUnavailable skips the test in short mode, or when PostgreSQL is
+// unreachable. With CFGMS_TEST_INTEGRATION=1 an unreachable PostgreSQL fails the
+// test: the PostgreSQL job sets it, and a skip there would look like a pass.
 func skipIfDatabaseUnavailable(t *testing.T) {
 	t.Helper()
 	if testing.Short() {
 		t.Skip("Skipping DNA database backend tests in short mode")
 	}
 
+	unavailable := t.Skip
+	if os.Getenv("CFGMS_TEST_INTEGRATION") == "1" {
+		unavailable = t.Fatal
+	}
+
 	dsn := buildDNATestDSN()
 	db, err := sql.Open("postgres", dsn)
 	if err != nil {
-		t.Skip("PostgreSQL test database not available:", err)
+		unavailable("PostgreSQL test database not available:", err)
 	}
 	defer db.Close() //nolint:errcheck
 
 	if err := db.Ping(); err != nil {
-		t.Skip("PostgreSQL test database not reachable:", err)
+		unavailable("PostgreSQL test database not reachable:", err)
 	}
 }
 
@@ -234,7 +240,7 @@ func TestDatabaseBackend_StoreAndRetrieve(t *testing.T) {
 }
 
 // TestDatabaseBackend_QueryFleet verifies that QueryFleet against the Postgres
-// backend filters records correctly by OS, status, and tenant.
+// backend filters records correctly by status and tenant.
 func TestDatabaseBackend_QueryFleet(t *testing.T) {
 	skipIfDatabaseUnavailable(t)
 
@@ -268,14 +274,9 @@ func TestDatabaseBackend_QueryFleet(t *testing.T) {
 		require.NoError(t, mgr.Store(ctx, s.id, dna, &StoreOptions{TenantID: s.tenant, Status: s.status}))
 	}
 
-	t.Run("FilterByOS", func(t *testing.T) {
-		result, err := mgr.QueryFleet(ctx, &FleetFilter{OS: "linux"})
-		require.NoError(t, err)
-		assert.Equal(t, int64(2), result.TotalCount)
-		for _, r := range result.Records {
-			assert.Equal(t, "linux", r.OS)
-		}
-	})
+	// There is no OS or architecture subtest: the os/architecture columns are not
+	// populated from flat DNA attributes since Issue #3329, so such a filter
+	// matches no row. fleet_query_test.go says the same for the SQLite store.
 
 	t.Run("FilterByStatus", func(t *testing.T) {
 		result, err := mgr.QueryFleet(ctx, &FleetFilter{Status: "online"})
@@ -289,6 +290,55 @@ func TestDatabaseBackend_QueryFleet(t *testing.T) {
 		assert.Equal(t, int64(1), result.TotalCount)
 		assert.Equal(t, "dev-windows-1", result.Records[0].DeviceID)
 	})
+}
+
+// TestDatabaseBackend_GetNextVersion: the next version of a device comes from its
+// rows in dna_history: 1 for a new device, then the highest stored version plus 1,
+// whichever backend stored it.
+func TestDatabaseBackend_GetNextVersion(t *testing.T) {
+	skipIfDatabaseUnavailable(t)
+
+	dsn := buildDNATestDSN()
+	dropDNATables(t, dsn)
+
+	open := func() *DatabaseBackend {
+		cfg := DefaultConfig()
+		cfg.Backend = BackendDatabase
+		cfg.DatabaseURL = dsn
+		backend, err := NewBackend(BackendDatabase, cfg, logging.NewNoopLogger())
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = backend.Close() })
+		db, ok := backend.(*DatabaseBackend)
+		require.True(t, ok)
+		return db
+	}
+	backend, peer := open(), open()
+	ctx := context.Background()
+
+	requireNext := func(b *DatabaseBackend, deviceID string, want int64) {
+		t.Helper()
+		got, err := b.GetNextVersion(ctx, deviceID)
+		require.NoError(t, err)
+		assert.Equal(t, want, got)
+	}
+	store := func(version int64) {
+		t.Helper()
+		require.NoError(t, backend.StoreRecord(ctx, &DNARecord{
+			DeviceID: "nv-device", DNA: &commonpb.DNA{Id: "nv-device"}, StoredAt: time.Now(),
+			ContentHash: fmt.Sprintf("nv-hash-%d", version), Version: version,
+			OriginalSize: 200, CompressedSize: 100, CompressionRatio: 0.5, ShardID: "default",
+		}, nil))
+	}
+
+	requireNext(backend, "nv-device", 1)
+	requireNext(backend, "nv-device", 1) // reading reserves nothing
+	store(1)
+	requireNext(backend, "nv-device", 2)
+	store(7)
+	store(3)
+	requireNext(backend, "nv-device", 8)
+	requireNext(peer, "nv-device", 8)
+	requireNext(backend, "nv-other-device", 1)
 }
 
 // TestDatabaseBackend_DeviceTenant exercises the PostgreSQL implementations of

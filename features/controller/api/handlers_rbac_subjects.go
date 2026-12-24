@@ -31,38 +31,92 @@ func isEscalationError(err error) bool {
 // crossing challenge when only a crossing is missing — and returns ("", false). On
 // success it returns the subject's tenant and true.
 func (s *Server) subjectInCallerScope(w http.ResponseWriter, r *http.Request, subjectID, callerTenant string) (string, bool) {
-	subject, ok := s.subjectRecordInCallerScope(w, r, subjectID, callerTenant)
+	subject, _, ok := s.subjectRecordInCallerScope(w, r, subjectID, callerTenant)
 	if !ok {
 		return "", false
 	}
 	return subject.TenantId, true
 }
 
-// subjectRecordInCallerScope is subjectInCallerScope returning the subject record.
-func (s *Server) subjectRecordInCallerScope(w http.ResponseWriter, r *http.Request, subjectID, callerTenant string) (*common.Subject, bool) {
+// subjectRecordInCallerScope is subjectInCallerScope returning the subject record and,
+// for the subject of an account, the account. For an account the account record decides
+// the tenant: the caller's scope is checked on it before anything is read again or
+// written, and a subject stored in another tenant is repaired or refused, never served.
+func (s *Server) subjectRecordInCallerScope(w http.ResponseWriter, r *http.Request, subjectID, callerTenant string) (*common.Subject, *account, bool) {
+	acct, err := s.subjectAccount(r.Context(), subjectID)
+	if err != nil {
+		s.writeSubjectStoreError(w, subjectID, err)
+		return nil, nil, false
+	}
+	if acct != nil && !s.subjectTenantAllowed(w, r, subjectID, acct.TenantID, callerTenant) {
+		return nil, nil, false
+	}
+
+	// The choke point of the subject routes: read what the durable store holds now, so
+	// that a write made on another node is seen. When it cannot be read, refuse.
+	current, err := s.refreshSubject(r.Context(), subjectID, acct)
+	if err != nil {
+		s.writeSubjectStoreError(w, subjectID, err)
+		return nil, nil, false
+	}
+
 	subjectResp, err := s.rbacService.GetSubject(r.Context(), &controller.GetSubjectRequest{
 		SubjectId: subjectID,
 	})
 	if err != nil || subjectResp == nil || subjectResp.Subject == nil {
 		s.writeErrorResponse(w, http.StatusNotFound, "Subject not found", "SUBJECT_NOT_FOUND")
-		return nil, false
+		return nil, nil, false
 	}
+	subject := subjectResp.Subject
 
-	subjectTenant := subjectResp.Subject.TenantId
+	tenantID, err := s.subjectDecidingTenant(r.Context(), subject, current)
+	if err != nil {
+		s.writeSubjectStoreError(w, subjectID, err)
+		return nil, nil, false
+	}
+	if !s.subjectTenantAllowed(w, r, subjectID, tenantID, callerTenant) {
+		return nil, nil, false
+	}
+	return subject, current, true
+}
+
+// subjectDecidingTenant is the tenant the caller's scope is checked on: the account's for
+// an account's subject, which must be stored in that tenant, and the subject's own without
+// an account.
+func (s *Server) subjectDecidingTenant(ctx context.Context, subject *common.Subject, acct *account) (string, error) {
+	if acct == nil {
+		return subject.TenantId, nil
+	}
+	if subject.TenantId != s.accountPrincipalTenant(ctx, acct) {
+		return "", errAccountSubjectNotSettled
+	}
+	return acct.TenantID, nil
+}
+
+func (s *Server) writeSubjectStoreError(w http.ResponseWriter, subjectID string, err error) {
+	s.logger.Error("Failed to read the subject from the store",
+		"subject_id", logging.SanitizeLogValue(subjectID),
+		"error", logging.SanitizeLogValue(err.Error()))
+	s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to look up subject", "STORE_ERROR")
+}
+
+// subjectTenantAllowed checks the caller's scope on tenantID and writes the refusal (the
+// crossing challenge or 404) when it is outside.
+func (s *Server) subjectTenantAllowed(w http.ResponseWriter, r *http.Request, subjectID, tenantID, callerTenant string) bool {
 	scope, _ := r.Context().Value(ctxkeys.TenantScopeKey).(ctxkeys.TenantScope)
-	if access := s.tenantAccessForScope(r.Context(), scope, subjectTenant, "rbac subject"); access != tenantAuthAllowed {
-		if !s.writeTenantCrossingIfNeeded(w, access, subjectTenant) {
-			s.logger.Warn("Blocked cross-tenant subject operation",
-				"subject_id", logging.SanitizeLogValue(subjectID),
-				"subject_tenant", logging.SanitizeLogValue(subjectTenant),
-				"caller_tenant", logging.SanitizeLogValue(callerTenant))
-			// 404: do not confirm the subject's existence to out-of-scope callers.
-			s.writeErrorResponse(w, http.StatusNotFound, "Subject not found", "SUBJECT_NOT_FOUND")
-		}
-		return nil, false
+	access := s.tenantAccessForScope(r.Context(), scope, tenantID, "rbac subject")
+	if access == tenantAuthAllowed {
+		return true
 	}
-
-	return subjectResp.Subject, true
+	if !s.writeTenantCrossingIfNeeded(w, access, tenantID) {
+		s.logger.Warn("Blocked cross-tenant subject operation",
+			"subject_id", logging.SanitizeLogValue(subjectID),
+			"subject_tenant", logging.SanitizeLogValue(tenantID),
+			"caller_tenant", logging.SanitizeLogValue(callerTenant))
+		// 404: do not confirm the subject's existence to out-of-scope callers.
+		s.writeErrorResponse(w, http.StatusNotFound, "Subject not found", "SUBJECT_NOT_FOUND")
+	}
+	return false
 }
 
 // handleGetSubjectRoles handles GET /api/v1/rbac/subjects/{id}/roles
@@ -126,10 +180,11 @@ func (s *Server) handleAssignSubjectRole(w http.ResponseWriter, r *http.Request)
 	}
 
 	callerTenant := callerTenantFilter(r.Context())
-	subjectTenant, ok := s.subjectInCallerScope(w, r, subjectID, callerTenant)
+	subject, acct, ok := s.subjectRecordInCallerScope(w, r, subjectID, callerTenant)
 	if !ok {
 		return
 	}
+	subjectTenant := subject.TenantId
 
 	var req RoleAssignmentRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -166,28 +221,18 @@ func (s *Server) handleAssignSubjectRole(w http.ResponseWriter, r *http.Request)
 		TenantId:  subjectTenant,
 	}
 
+	// Assigning a role already held changes nothing and is not an event.
+	held := s.holdsRole(ctx, assignment)
+
 	_, err := s.rbacService.AssignRole(ctx, &controller.AssignRoleRequest{
 		Assignment: assignment,
 	})
 	if err != nil {
-		if errors.Is(err, rbac.ErrJustificationRequired) {
-			s.writeErrorResponse(w, http.StatusForbidden, "Justification required for this sensitive operation", "JUSTIFICATION_REQUIRED")
-			return
-		}
-		if isEscalationError(err) {
-			s.logger.Warn("Role assignment blocked by escalation prevention",
-				"subject_id", logging.SanitizeLogValue(subjectID),
-				"role_id", logging.SanitizeLogValue(req.RoleID))
-			s.writeErrorResponse(w, http.StatusForbidden, "Role assignment blocked by privilege escalation prevention", "ESCALATION_BLOCKED")
-			return
-		}
-		s.logger.Error("Failed to assign role",
-			"subject_id", logging.SanitizeLogValue(subjectID),
-			"role_id", logging.SanitizeLogValue(req.RoleID),
-			"error", logging.SanitizeLogValue(err.Error()))
-		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to assign role", "INTERNAL_ERROR")
+		s.writeAssignRoleError(w, subjectID, req.RoleID, err)
 		return
 	}
+
+	s.auditAccountRoleAssigned(ctx, acct, req.RoleID, held)
 
 	s.writeResponse(w, http.StatusCreated, map[string]interface{}{
 		"subject_id": subjectID,
@@ -195,6 +240,41 @@ func (s *Server) handleAssignSubjectRole(w http.ResponseWriter, r *http.Request)
 		"tenant_id":  subjectTenant,
 		"assigned":   true,
 	})
+}
+
+// writeAssignRoleError answers a role assignment the RBAC service refused or failed.
+func (s *Server) writeAssignRoleError(w http.ResponseWriter, subjectID, roleID string, err error) {
+	if errors.Is(err, rbac.ErrJustificationRequired) {
+		s.writeErrorResponse(w, http.StatusForbidden, "Justification required for this sensitive operation", "JUSTIFICATION_REQUIRED")
+		return
+	}
+	if isEscalationError(err) {
+		s.logger.Warn("Role assignment blocked by escalation prevention",
+			"subject_id", logging.SanitizeLogValue(subjectID),
+			"role_id", logging.SanitizeLogValue(roleID))
+		s.writeErrorResponse(w, http.StatusForbidden, "Role assignment blocked by privilege escalation prevention", "ESCALATION_BLOCKED")
+		return
+	}
+	s.logger.Error("Failed to assign role",
+		"subject_id", logging.SanitizeLogValue(subjectID),
+		"role_id", logging.SanitizeLogValue(roleID),
+		"error", logging.SanitizeLogValue(err.Error()))
+	s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to assign role", "INTERNAL_ERROR")
+}
+
+// holdsRole reports whether the assignment would add nothing.
+func (s *Server) holdsRole(ctx context.Context, assignment *common.RoleAssignment) bool {
+	return s.rbacManager != nil && s.rbacManager.HoldsRole(ctx, assignment)
+}
+
+// auditAccountRoleAssigned records account.role_assigned when the subject a role was
+// assigned to is an account that did not hold the role before.
+func (s *Server) auditAccountRoleAssigned(ctx context.Context, acct *account, roleID string, held bool) {
+	if acct == nil || held {
+		return
+	}
+	s.emitAccountAudit(ctx, "account.role_assigned", acct.TenantID, auditActorID(ctx), acct.Username,
+		map[string]interface{}{"role_id": logging.SanitizeLogValue(roleID)})
 }
 
 // handleRevokeSubjectRole handles DELETE /api/v1/rbac/subjects/{id}/roles/{role_id}
@@ -220,7 +300,7 @@ func (s *Server) handleRevokeSubjectRole(w http.ResponseWriter, r *http.Request)
 	callerTenant := callerTenantFilter(r.Context())
 	// tenantID for the revoke call is derived from the subject's tenant (from GetSubject),
 	// never from a client-supplied body field (issue #3128 implementation note).
-	subject, ok := s.subjectRecordInCallerScope(w, r, subjectID, callerTenant)
+	subject, _, ok := s.subjectRecordInCallerScope(w, r, subjectID, callerTenant)
 	if !ok {
 		return
 	}

@@ -397,7 +397,48 @@ func (s *Store) DeleteSubject(ctx context.Context, id string) error {
 	}
 
 	delete(s.subjects, id)
+	s.deleteAssignmentsOf(id)
 	return nil
+}
+
+// deleteAssignmentsOf removes every assignment of a subject. s.mu must be held.
+func (s *Store) deleteAssignmentsOf(subjectID string) {
+	for id, assignment := range s.assignments {
+		if assignment.SubjectId == subjectID {
+			delete(s.assignments, id)
+		}
+	}
+}
+
+// ReplaceSubject replaces, in one step, a subject, its assignments and the roles they
+// name with the given records. A nil subject drops the subject and its assignments; a
+// nil role drops that role. The subject's role list is derived from the assignments.
+// Records are replaced, never changed in place, so a reader that holds an earlier
+// pointer is not raced.
+func (s *Store) ReplaceSubject(subjectID string, subject *common.Subject, assignments []*common.RoleAssignment, roles map[string]*common.Role) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.deleteAssignmentsOf(subjectID)
+	for id, role := range roles {
+		if role == nil {
+			delete(s.roles, id)
+			continue
+		}
+		s.roles[id] = role
+	}
+	if subject == nil {
+		delete(s.subjects, subjectID)
+		return
+	}
+	subject.RoleIds = nil
+	for _, assignment := range assignments {
+		s.assignments[assignment.Id] = assignment
+		if !contains(subject.RoleIds, assignment.RoleId) {
+			subject.RoleIds = append(subject.RoleIds, assignment.RoleId)
+		}
+	}
+	s.subjects[subjectID] = subject
 }
 
 func (s *Store) GetSubjectRoles(ctx context.Context, subjectID string, tenantID string) ([]*common.Role, error) {
@@ -448,7 +489,9 @@ func (s *Store) AssignRole(ctx context.Context, assignment *common.RoleAssignmen
 
 	// Update subject's role list
 	subject := s.subjects[assignment.SubjectId]
-	subject.RoleIds = append(subject.RoleIds, assignment.RoleId)
+	if !contains(subject.RoleIds, assignment.RoleId) {
+		subject.RoleIds = append(subject.RoleIds, assignment.RoleId)
+	}
 	subject.UpdatedAt = time.Now().Unix()
 
 	return nil
@@ -458,20 +501,18 @@ func (s *Store) RevokeRole(ctx context.Context, subjectID, roleID, tenantID stri
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// Find and remove assignment
-	var assignmentID string
+	// Remove every assignment of the role: the durable delete removes them all.
+	removed := false
 	for id, assignment := range s.assignments {
 		if assignment.SubjectId == subjectID && assignment.RoleId == roleID && assignment.TenantId == tenantID {
-			assignmentID = id
-			break
+			delete(s.assignments, id)
+			removed = true
 		}
 	}
 
-	if assignmentID == "" {
+	if !removed {
 		return fmt.Errorf("role assignment not found")
 	}
-
-	delete(s.assignments, assignmentID)
 
 	// Update subject's role list
 	if subject, exists := s.subjects[subjectID]; exists {

@@ -172,28 +172,33 @@ type RunOrigin struct {
 	By *RunOrigin `json:"by,omitempty"`
 	// RunSignature is the person's signature over this run of a library script,
 	// verified by the controller when the run now started (person origin of a
-	// top-level run now of script-run-<id> only). It is what a locked steward runs
-	// the script on. Absent on every other run and on a record written before the
-	// field existed (N-1 reads ignore it).
+	// top-level run now of script-run-<id> only). Every steward the run reaches
+	// verifies it before the script starts. Absent on every other run and on a record
+	// written before the field existed (N-1 reads ignore it).
 	RunSignature *RunSignature `json:"run_signature,omitempty"`
 }
 
 // RunSignature is a person's operator signature over one run of a library script
 // (operatorpayload.LibraryRunShell over operatorpayload.LibraryRunContent), as the
 // controller verified it: the signed run (script id, script hash, interpreter,
-// parameter values), the envelope coordinates (targets, nonce, expiry, execution
-// context) and exactly one proof, X.509 (Algorithm, Value, PublicKey) or WebAuthn
-// (the standard-base64 assertion fields). A locked steward re-verifies all of it;
-// the controller forwards it intact and never re-signs it.
+// parameter values, and the names of the parameters the controller fills at
+// dispatch), the envelope coordinates (targets, nonce, expiry, execution context)
+// and exactly one proof, X.509 (Algorithm, Value, PublicKey) or WebAuthn (the
+// standard-base64 assertion fields). The target steward re-verifies all of it; the
+// controller forwards it intact and never re-signs it.
 type RunSignature struct {
-	ScriptID         string            `json:"script_id"`
-	ScriptSHA256     string            `json:"script_sha256"`
-	Shell            string            `json:"shell"`
-	Parameters       map[string]string `json:"parameters,omitempty"`
-	Targets          []string          `json:"targets"`
-	Nonce            string            `json:"nonce"`
-	ExpiresAt        time.Time         `json:"expires_at"`
-	ExecutionContext string            `json:"execution_context,omitempty"`
+	ScriptID     string            `json:"script_id"`
+	ScriptSHA256 string            `json:"script_sha256"`
+	Shell        string            `json:"shell"`
+	Parameters   map[string]string `json:"parameters,omitempty"`
+	// ControllerParameters are the names of the declared parameters whose values
+	// the controller fills at dispatch (operatorpayload.LibraryRun.ControllerParameters),
+	// sorted; nil when there are none.
+	ControllerParameters []string  `json:"controller_parameters,omitempty"`
+	Targets              []string  `json:"targets"`
+	Nonce                string    `json:"nonce"`
+	ExpiresAt            time.Time `json:"expires_at"`
+	ExecutionContext     string    `json:"execution_context,omitempty"`
 
 	Algorithm string `json:"algorithm,omitempty"`
 	Value     string `json:"value,omitempty"`

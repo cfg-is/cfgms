@@ -11,6 +11,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	stewardtypes "github.com/cfgis/cfgms/features/config/stewardtypes"
+	"github.com/cfgis/cfgms/features/controller/service"
 	"github.com/cfgis/cfgms/features/workflow"
 	"github.com/cfgis/cfgms/pkg/audit"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
@@ -30,7 +32,7 @@ func TestInitializeWorkflowHandler_VerifiesPublicationInOwnerTenant(t *testing.T
 	var asked []string
 	errStop := errors.New("not published in this test")
 	sm := pkgtesting.SetupTestStorage(t)
-	_, triggers, engine, _ := initializeWorkflowHandler(sm, nil, nil, logging.NewNoopLogger(), nil, nil, workflowScriptDeps{
+	_, triggers, engine, _ := initializeWorkflowHandler(sm, sm.GetTriggerStore(), nil, nil, logging.NewNoopLogger(), nil, nil, workflowScriptDeps{
 		VerifyPublication: func(_ context.Context, tenantID string, _ *workflow.VersionedWorkflow) error {
 			asked = append(asked, tenantID)
 			return errStop
@@ -68,7 +70,7 @@ func TestInitializeWorkflowHandler_AuditsRunFinished(t *testing.T) {
 	auditMgr, err := audit.NewManager(sm.GetAuditStore(), "controller")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = auditMgr.Stop(context.Background()) })
-	_, triggers, engine, _ := initializeWorkflowHandler(sm, nil, nil, logging.NewNoopLogger(), nil, nil, workflowScriptDeps{RunAudit: auditMgr})
+	_, triggers, engine, _ := initializeWorkflowHandler(sm, sm.GetTriggerStore(), nil, nil, logging.NewNoopLogger(), nil, nil, workflowScriptDeps{RunAudit: auditMgr})
 	require.NotNil(t, engine)
 	t.Cleanup(engine.Shutdown)
 	if triggers != nil {
@@ -116,7 +118,7 @@ func TestInitializeWorkflowHandler_ChecksEachCalledVersion(t *testing.T) {
 	var asked []string
 	logger := &eventCapturingLogger{}
 	sm := pkgtesting.SetupTestStorage(t)
-	_, triggers, engine, _ := initializeWorkflowHandler(sm, nil, nil, logger, nil, nil, workflowScriptDeps{
+	_, triggers, engine, _ := initializeWorkflowHandler(sm, sm.GetTriggerStore(), nil, nil, logger, nil, nil, workflowScriptDeps{
 		VerifyPublication: func(_ context.Context, tenantID string, _ *workflow.VersionedWorkflow) error {
 			asked = append(asked, tenantID)
 			return errors.New("signer set-up revoked\nin this test")
@@ -174,4 +176,90 @@ func TestInitializeWorkflowHandler_ChecksEachCalledVersion(t *testing.T) {
 	for _, ex := range all {
 		assert.NotEqual(t, "child", ex.WorkflowName, "nothing of the called workflow runs")
 	}
+}
+
+// TestInitializeWorkflowHandler_StepDeliversTheConfigurationItChanged: the engine the
+// composition root builds delivers a steward's configuration, through DeliverStewardConfig,
+// after a set_ha_role and a move_resource_to_cluster step changed it.
+func TestInitializeWorkflowHandler_StepDeliversTheConfigurationItChanged(t *testing.T) {
+	const tenantID, stewardID = "client-1", "steward-wf-deliver"
+	sm := pkgtesting.SetupTestStorage(t)
+	logger := logging.NewNoopLogger()
+	configService := service.NewConfigurationServiceV2(logger, sm, nil)
+	delivered := make(chan string, 4)
+	_, triggers, engine, _ := initializeWorkflowHandler(sm, sm.GetTriggerStore(), nil, nil, logger, nil, configService, workflowScriptDeps{
+		ContentPermissions: func(context.Context, string, string, string, string) (bool, []string, error) {
+			return true, workflow.StepPermissionIDs(), nil
+		},
+		DeliverStewardConfig: func(_ context.Context, tenantID, stewardID string) { delivered <- tenantID + "/" + stewardID },
+	})
+	require.NotNil(t, engine)
+	t.Cleanup(engine.Shutdown)
+	if triggers != nil {
+		t.Cleanup(func() { _ = triggers.Stop(context.Background()) })
+	}
+	require.NoError(t, configService.SetConfiguration(context.Background(), tenantID, stewardID, &stewardtypes.StewardConfig{
+		Steward: stewardtypes.StewardSettings{ID: stewardID},
+		Resources: []stewardtypes.ResourceConfig{
+			{Name: "vm-1", Module: "hyperv.vm", Config: map[string]interface{}{"memory_mb": 2048}},
+		},
+	}))
+
+	vw := &workflow.VersionedWorkflow{
+		Workflow: workflow.Workflow{Name: "promote", Version: "1.0.0", Steps: []workflow.Step{
+			{Name: "role", Type: workflow.StepTypeSetHARole}, {Name: "move", Type: workflow.StepTypeMoveResourceToCluster},
+		}},
+		SemanticVersion: workflow.SemanticVersion{Major: 1},
+	}
+	ctx := workflow.WithPermissionListOf(context.WithValue(context.Background(), ctxkeys.TenantID, tenantID), vw, tenantID)
+	ctx = workflow.WithRunRecord(ctx, workflow.RunRecord{
+		StartedBy: workflow.RunInitiator{Kind: workflow.RunInitiatorUser, ID: "operator"},
+		Authority: workflow.RunAuthorityCaller, Version: "1.0.0", OwnerTenant: tenantID})
+	exec, err := engine.ExecuteWorkflow(ctx, vw.Workflow, map[string]interface{}{
+		"tenant_id": tenantID, "steward_id": stewardID, "vm_name": "vm-1", "cluster_name": "cluster-prod",
+	})
+	require.NoError(t, err)
+	<-exec.Done
+	require.Equal(t, workflow.StatusCompleted, exec.GetStatus(), exec.GetError())
+	require.Len(t, delivered, 2, "one delivery per step that changed the configuration")
+	for range 2 {
+		assert.Equal(t, tenantID+"/"+stewardID, <-delivered)
+	}
+}
+
+// TestServer_New_WorkflowStepLeavesADeliveryRecord: in the server New builds, a step that
+// changed a steward's configuration leaves a delivery record for it, so a steward that is
+// not connected gets the change on its next connect.
+func TestServer_New_WorkflowStepLeavesADeliveryRecord(t *testing.T) {
+	const tenantID, stewardID = "client-1", "steward-wf-record"
+	srv := serverstartCharBuild(t, logging.NewNoopLogger(), true)
+	ctx := context.WithValue(context.Background(), ctxkeys.TenantID, tenantID)
+	require.NoError(t, srv.configService.SetConfiguration(ctx, tenantID, stewardID, &stewardtypes.StewardConfig{
+		Steward: stewardtypes.StewardSettings{ID: stewardID},
+		Resources: []stewardtypes.ResourceConfig{
+			{Name: "vm-1", Module: "hyperv.vm", Config: map[string]interface{}{"memory_mb": 2048}},
+		},
+	}))
+	vw := storeEditedWorkflowVersion(t, srv, tenantID, workflow.Workflow{
+		Name: "promote", Steps: []workflow.Step{{Name: "role", Type: workflow.StepTypeSetHARole}},
+	}, "steward:write-config")
+
+	ctx = workflow.WithRunRecord(workflow.WithPermissionListOf(ctx, vw, tenantID), workflow.RunRecord{
+		StartedBy: workflow.RunInitiator{Kind: workflow.RunInitiatorUser, ID: "operator"},
+		Authority: workflow.RunAuthorityCaller, Version: "1.0.0", OwnerTenant: tenantID})
+	exec, err := srv.workflowEngine.ExecuteWorkflow(ctx, vw.Workflow, map[string]interface{}{
+		"tenant_id": tenantID, "steward_id": stewardID, "vm_name": "vm-1", "cluster_name": "cluster-prod",
+	})
+	require.NoError(t, err)
+	select {
+	case <-exec.Done:
+	case <-time.After(15 * time.Second):
+		t.Fatal("the workflow did not finish")
+	}
+	require.Equal(t, workflow.StatusCompleted, exec.GetStatus(), exec.GetError())
+
+	recs, err := srv.storageManager.GetCommandStore().ListPendingDeliveries(ctx, stewardID, []string{tenantID})
+	require.NoError(t, err)
+	require.Len(t, recs, 1)
+	assert.Equal(t, "workflow", recs[0].IssuedBy)
 }

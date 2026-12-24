@@ -50,7 +50,67 @@ func isNotFoundError(err error) bool {
 	return strings.Contains(err.Error(), "not found")
 }
 
-// CheckPermission checks if a subject has a specific permission
+// accountAttribute marks the subject of an account.
+const accountAttribute = "cfgms.account"
+
+// MarkAccountSubject marks subject as the subject of an account. Its roles are
+// recorded and listed, but give it no permission: the permissions of an account come
+// from the account's own list.
+func MarkAccountSubject(subject *common.Subject) {
+	if subject.Attributes == nil {
+		subject.Attributes = make(map[string]string, 1)
+	}
+	subject.Attributes[accountAttribute] = "true"
+}
+
+// IsAccountSubject reports whether subject was marked by MarkAccountSubject.
+func IsAccountSubject(subject *common.Subject) bool {
+	return subject.GetAttributes()[accountAttribute] == "true"
+}
+
+func (e *AuthEngine) isAccount(ctx context.Context, subjectID string) bool {
+	subject, err := e.subjectStore.GetSubject(ctx, subjectID)
+	return err == nil && IsAccountSubject(subject)
+}
+
+// noPermissionReason says why subject has no permission whatever its roles are, or "".
+func noPermissionReason(subject *common.Subject) string {
+	switch {
+	case IsAccountSubject(subject):
+		return "An account's permissions come from its own list, not from its roles"
+	case !subject.IsActive:
+		return "Subject is inactive"
+	}
+	return ""
+}
+
+// heldRoles returns the roles a subject holds in a tenant through an assignment that is
+// valid now, or the reason why they could not be read. GetSubjectAssignments leaves out
+// expired entries, which enforces ExpiresAt on break-glass and other time-limited ones.
+func (e *AuthEngine) heldRoles(ctx context.Context, subjectID, tenantID string) ([]*common.Role, string) {
+	assignments, err := e.assignmentStore.GetSubjectAssignments(ctx, subjectID, tenantID)
+	if err != nil {
+		return nil, fmt.Sprintf("Failed to get subject assignments: %v", err)
+	}
+	valid := make(map[string]bool, len(assignments))
+	for _, a := range assignments {
+		valid[a.RoleId] = true
+	}
+	roles, err := e.subjectStore.GetSubjectRoles(ctx, subjectID, tenantID)
+	if err != nil {
+		return nil, fmt.Sprintf("Failed to get subject roles: %v", err)
+	}
+	held := make([]*common.Role, 0, len(roles))
+	for _, role := range roles {
+		if valid[role.Id] {
+			held = append(held, role)
+		}
+	}
+	return held, ""
+}
+
+// CheckPermission checks if a subject has a specific permission. The subject of an
+// account has none (MarkAccountSubject).
 func (e *AuthEngine) CheckPermission(ctx context.Context, request *common.AccessRequest) (*common.AccessResponse, error) {
 	// Get subject
 	subject, err := e.subjectStore.GetSubject(ctx, request.SubjectId)
@@ -61,35 +121,13 @@ func (e *AuthEngine) CheckPermission(ctx context.Context, request *common.Access
 		}, nil
 	}
 
-	// Check if subject is active
-	if !subject.IsActive {
-		return &common.AccessResponse{
-			Granted: false,
-			Reason:  "Subject is inactive",
-		}, nil
+	if reason := noPermissionReason(subject); reason != "" {
+		return &common.AccessResponse{Granted: false, Reason: reason}, nil
 	}
 
-	// Get valid (non-expired) role assignments to enforce ExpiresAt on break-glass and other
-	// time-limited assignments. GetSubjectAssignments already filters out expired entries.
-	validAssignments, err := e.assignmentStore.GetSubjectAssignments(ctx, request.SubjectId, request.TenantId)
-	if err != nil {
-		return &common.AccessResponse{
-			Granted: false,
-			Reason:  fmt.Sprintf("Failed to get subject assignments: %v", err),
-		}, nil
-	}
-	validRoleMap := make(map[string]*common.RoleAssignment, len(validAssignments))
-	for _, a := range validAssignments {
-		validRoleMap[a.RoleId] = a
-	}
-
-	// Get subject's roles in the tenant context
-	roles, err := e.subjectStore.GetSubjectRoles(ctx, request.SubjectId, request.TenantId)
-	if err != nil {
-		return &common.AccessResponse{
-			Granted: false,
-			Reason:  fmt.Sprintf("Failed to get subject roles: %v", err),
-		}, nil
+	roles, reason := e.heldRoles(ctx, request.SubjectId, request.TenantId)
+	if reason != "" {
+		return &common.AccessResponse{Granted: false, Reason: reason}, nil
 	}
 
 	var appliedRoles []string
@@ -97,11 +135,6 @@ func (e *AuthEngine) CheckPermission(ctx context.Context, request *common.Access
 
 	// Check each role for the required permission
 	for _, role := range roles {
-		// Skip roles absent from the valid-assignment map; their assignment is expired or not yet recorded.
-		if _, ok := validRoleMap[role.Id]; !ok {
-			continue
-		}
-
 		appliedRoles = append(appliedRoles, role.Name)
 
 		// Get role permissions
@@ -135,6 +168,10 @@ func (e *AuthEngine) CheckPermission(ctx context.Context, request *common.Access
 
 // GetSubjectPermissions retrieves all permissions for a subject in a tenant context
 func (e *AuthEngine) GetSubjectPermissions(ctx context.Context, subjectID, tenantID string) ([]*common.Permission, error) {
+	if e.isAccount(ctx, subjectID) {
+		return nil, nil
+	}
+
 	// Get subject's roles
 	roles, err := e.subjectStore.GetSubjectRoles(ctx, subjectID, tenantID)
 	if err != nil {
@@ -224,6 +261,9 @@ func (e *AuthEngine) permissionMatches(permission *common.Permission, requestedP
 func (e *AuthEngine) GetEffectivePermissions(ctx context.Context, subjectID, tenantID string) ([]*common.Permission, error) {
 	if e.hierarchyEngine == nil {
 		return e.GetSubjectPermissions(ctx, subjectID, tenantID)
+	}
+	if e.isAccount(ctx, subjectID) {
+		return nil, nil
 	}
 
 	roles, err := e.subjectStore.GetSubjectRoles(ctx, subjectID, tenantID)

@@ -343,18 +343,15 @@ true when it is closed), write it with the Write tool to `.pipeline-scratch/tech
 `.md` name), and hand it to `techlead` (`.claude/agents/techlead.md`) with the kind `fix`; only
 `techlead` and Reeve create issues.
 
-**The one exception:** a finding that cannot be described without exploit-grade detail. The
-security review session makes it a private project draft itself
-(`pipeline-helper.sh create-story 0 <title> <body_file> --defer`), never a world-readable issue on
-a public repo. The body's first line is `<!-- private-security-draft -->`. The `/orc` Draft drain
-never hands a draft that has no issue and no `<!-- owner-followup -->` marker; it lists it once
-under `Needs a person` as a legacy private draft for Reeve or the founder. If `techlead` is ever
-handed such a body, it checks nothing, quotes nothing and rejects it as `private`. `techlead` itself
-never passes `--defer`; this session (or an interactive session on the founder's direction) files
-the private draft (ADR-015). The owner flow never builds a draft with
-`<!-- private-security-draft -->`, and this session never adds `<!-- owner-flow -->` to one: it is
-built when the founder releases it (`techlead` with `--release-private`) or in an interactive
-session.
+**The one exception:** a finding that cannot be described without exploit-grade detail. Write the
+fix body to `.pipeline-scratch/techlead/<slug>.md`; its first line is exactly
+`<!-- private-security-draft -->`. Hand it to `techlead` with the kind `fix`. `techlead` checks it
+and files it with `pipeline-helper.sh file-private-fix` (a private draft at `Draft`, no issue).
+Never use a public helper for it: the tooling refuses a marked body there. Its detail and title
+never go into a public issue, PR or comment. Never add `<!-- owner-flow -->` or
+`<!-- owner-followup -->`. Only the founder makes it public (`techlead --release-private`). A
+private fix ships through a plain public PR; the tooling cannot build a private item yet, so
+nobody starts it.
 
 ## Adversarial review of security-fix PRs
 

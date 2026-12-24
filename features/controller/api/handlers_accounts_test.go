@@ -3292,9 +3292,6 @@ func TestAccounts_ListIncludesRoles(t *testing.T) {
 	for _, a := range accounts {
 		byName[a.Username] = a
 	}
-	for _, name := range []string{"roles-user-0", "roles-user-1"} {
-		createSubjectForTenant(t, server, "tenant-roles", byName[name].ID, name)
-	}
 	rec := callHandleAssignSubjectRole(server, "tenant-roles", byName["roles-user-0"].ID, "role-alpha")
 	require.Equal(t, http.StatusCreated, rec.Code, "body: %s", rec.Body.String())
 	rec = callHandleAssignSubjectRole(server, "tenant-roles", byName["roles-user-1"].ID, "role-alpha")

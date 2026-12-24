@@ -1358,8 +1358,9 @@ cfg role revoke 6f1c2d9e-role --account alice --justification "left the company"
 which needs `rbac:list-subject-roles`) and refuses, with nothing assigned, when the account
 already holds the role; then it calls `POST /api/v1/rbac/subjects/{account-id}/roles`, which
 needs `rbac:assign-role` and takes a presence tap (cfg shows where to approve it). The controller
-refuses a system role, a role outside the tenants you can reach and a role holding
-permissions you do not hold yourself, and cfg says which in one sentence.
+refuses a system role and a role outside the tenants you can reach, and cfg says which in one
+sentence. A role grants an account no permission; those come from the account's permission
+list.
 
 `revoke` first reads the account's roles (`rbac:list-subject-roles`) and refuses, with nothing revoked, when the role is not assigned to the account; then it
 calls `DELETE /api/v1/rbac/subjects/{account-id}/roles/{role-id}`, which needs

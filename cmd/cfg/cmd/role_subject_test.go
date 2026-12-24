@@ -120,7 +120,7 @@ func TestRoleSubjectError_Sentences(t *testing.T) {
 		{"SUBJECT_NOT_FOUND", "act: the controller holds no RBAC subject for this account in a tenant you can reach"},
 		{"ROLE_NOT_FOUND", `act: role "r?1" not found in a tenant you can reach`},
 		{"SYSTEM_ROLE_IMMUTABLE", `act: role "r?1" is a system role, which cannot be assigned to an account this way`},
-		{"ESCALATION_BLOCKED", `act: role "r?1" holds permissions you do not hold yourself (privilege escalation prevention)`},
+		{"ESCALATION_BLOCKED", `act: the privilege escalation prevention of the controller refused role "r?1"`},
 		{"REVOKE_SET_UP_NOT_PERMITTED", "act: revoking what this account set up needs account:update and an account of " +
 			"the role's tenant within your scope; nothing was revoked, the role included"},
 		{"SERVICE_UNAVAILABLE", "act: the controller's RBAC service is not available"},

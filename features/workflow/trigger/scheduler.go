@@ -27,14 +27,21 @@ type CronScheduler struct {
 	stopChan          chan struct{}
 	tickerInterval    time.Duration
 	leaseJob          lease.SingletonJob
+	fires             sync.WaitGroup // the starts of due triggers still running
 }
 
 // scheduledTrigger represents a scheduled trigger with its next execution time
 type scheduledTrigger struct {
-	trigger      *Trigger
+	trigger *Trigger
+	// nextRun is when this node fires next: due, plus the jitter it drew when it armed
+	// the schedule. due is a time the schedule names, so it is the same on every node.
 	nextRun      time.Time
+	due          time.Time
 	cronSchedule *CronSchedule
 	enabled      bool
+	// nextDue is the next due time last answered (nextDueLocked). nextRun is not that: it
+	// moves only on the node that fires.
+	nextDue time.Time
 }
 
 // CronSchedule represents a parsed cron expression
@@ -172,7 +179,11 @@ func (cs *CronScheduler) ScheduleWorkflow(ctx context.Context, trigger *Trigger)
 		now = now.In(cronSchedule.timezone)
 	}
 
-	nextRun := cs.calculateNextRun(cronSchedule, now)
+	nextRun := cs.nextDueAfter(cronSchedule, trigger.Schedule, now)
+	if nextRun.IsZero() {
+		return fmt.Errorf("invalid cron expression: it names a date that never comes")
+	}
+	due := nextRun
 
 	// Apply jitter if configured using cryptographically secure random
 	if trigger.Schedule.Jitter > 0 {
@@ -199,6 +210,7 @@ func (cs *CronScheduler) ScheduleWorkflow(ctx context.Context, trigger *Trigger)
 	scheduledTrig := &scheduledTrigger{
 		trigger:      trigger,
 		nextRun:      nextRun,
+		due:          due,
 		cronSchedule: cronSchedule,
 		enabled:      trigger.Schedule.Enabled,
 	}
@@ -207,7 +219,7 @@ func (cs *CronScheduler) ScheduleWorkflow(ctx context.Context, trigger *Trigger)
 
 	logger.InfoCtx(ctx, "Workflow trigger scheduled successfully",
 		"trigger_id", logging.SanitizeLogValue(trigger.ID),
-		"next_run", nextRun.Format(time.RFC3339),
+		"next_run", logging.SanitizeLogValue(nextRun.Format(time.RFC3339)),
 		"timezone", logging.SanitizeLogValue(cronSchedule.timezone.String()))
 
 	return nil
@@ -323,7 +335,11 @@ func (cs *CronScheduler) executeDueTrigger(ctx context.Context, scheduled *sched
 			"current_time", now.Format(time.RFC3339))
 
 		// Calculate next run and continue
-		scheduled.nextRun = cs.calculateNextRun(scheduled.cronSchedule, now)
+		cs.advance(scheduled, now)
+		return
+	}
+
+	if !cs.claimDue(ctx, scheduled, now) {
 		return
 	}
 
@@ -339,7 +355,7 @@ func (cs *CronScheduler) executeDueTrigger(ctx context.Context, scheduled *sched
 	// Execute the workflow
 	// #nosec G118 -- scheduled workflow execution intentionally outlives this
 	// scheduler tick and applies the trigger's configured timeout when present.
-	go func() {
+	cs.fires.Go(func() {
 		// The triggered execution belongs to the trigger's own tenant, not whatever
 		// (usually absent) tenant the scheduler's own long-lived Start(ctx) carried —
 		// the caller who owns this trigger is who debug_engine.StartDebugSession
@@ -368,10 +384,10 @@ func (cs *CronScheduler) executeDueTrigger(ctx context.Context, scheduled *sched
 
 		// Update trigger statistics
 		cs.updateTriggerStatistics(trigger.ID)
-	}()
+	})
 
 	// Calculate next run time
-	scheduled.nextRun = cs.calculateNextRun(scheduled.cronSchedule, now)
+	cs.advance(scheduled, now)
 
 	logger.InfoCtx(ctx, "Next execution scheduled",
 		"trigger_id", logging.SanitizeLogValue(trigger.ID),
@@ -524,47 +540,49 @@ func (cs *CronScheduler) parseCronField(field string, min, max int) (CronField, 
 	return CronField{values: values, step: step, rangeMin: min, rangeMax: max}, nil
 }
 
-// calculateNextRun calculates the next execution time for a cron schedule
+// cronSearchYears bounds the search for a schedule's next time. The rarest date a cron
+// expression can name, 29 February on a given weekday, comes back within 40 years.
+const cronSearchYears = 40
+
+// calculateNextRun is the first time after from that schedule names; the zero time when
+// it names none (31 February, for example).
 func (cs *CronScheduler) calculateNextRun(schedule *CronSchedule, from time.Time) time.Time {
-	// Check if this is a seconds-level cron (has specific seconds defined)
-	hasSecondsLevel := !schedule.second.wildcard || schedule.second.step > 1
-
-	var next time.Time
-	var increment time.Duration
-	var maxAttempts int
-
-	if hasSecondsLevel {
-		// For second-level cron, start from the next second
-		next = from.In(schedule.timezone).Truncate(time.Second).Add(time.Second)
-		increment = time.Second
-		maxAttempts = 366 * 24 * 60 * 60 // Max one year of seconds
-	} else {
-		// For minute-level cron, start from the next minute
-		next = from.In(schedule.timezone).Truncate(time.Minute).Add(time.Minute)
-		increment = time.Minute
-		maxAttempts = 366 * 24 * 60 // Max one year of minutes
+	unit := time.Second
+	if schedule.second.wildcard {
+		unit = time.Minute // any second: the schedule is due once in a minute it names
 	}
-
-	// Find the next matching time
-	for attempts := 0; attempts < maxAttempts; attempts++ {
-		if cs.timeMatches(schedule, next) {
+	next := from.In(schedule.timezone).Truncate(unit).Add(unit)
+	limit := next.AddDate(cronSearchYears, 0, 0)
+	for next.Before(limit) {
+		switch {
+		case !cs.hourMatches(schedule, next):
+			// To the next hour of the clock on the wall, which a time zone can start at any minute.
+			next = next.Add(time.Hour - time.Duration(next.Minute())*time.Minute - time.Duration(next.Second())*time.Second)
+		case !cs.fieldMatches(schedule.minute, next.Minute()):
+			next = next.Add(time.Minute - time.Duration(next.Second())*time.Second)
+		case !cs.fieldMatches(schedule.second, next.Second()):
+			next = next.Add(time.Second)
+		default:
 			return next
 		}
-		next = next.Add(increment)
 	}
-
-	// Fallback: if no match found, schedule for next hour
-	return from.Add(time.Hour)
+	return time.Time{}
 }
 
-// timeMatches checks if a time matches the cron schedule
-func (cs *CronScheduler) timeMatches(schedule *CronSchedule, t time.Time) bool {
-	return cs.fieldMatches(schedule.second, t.Second()) &&
-		cs.fieldMatches(schedule.minute, t.Minute()) &&
-		cs.fieldMatches(schedule.hour, t.Hour()) &&
+// hourMatches checks if the date and hour of t match the cron schedule
+func (cs *CronScheduler) hourMatches(schedule *CronSchedule, t time.Time) bool {
+	return cs.fieldMatches(schedule.hour, t.Hour()) &&
 		cs.fieldMatches(schedule.day, t.Day()) &&
 		cs.fieldMatches(schedule.month, int(t.Month())) &&
 		cs.fieldMatches(schedule.weekday, int(t.Weekday()))
+}
+
+// nextDueAfter is the first due time of a schedule after from, none before its start time.
+func (cs *CronScheduler) nextDueAfter(schedule *CronSchedule, config *ScheduleConfig, from time.Time) time.Time {
+	if config.StartTime != nil && from.Before(*config.StartTime) {
+		from = config.StartTime.Add(-time.Nanosecond) // a schedule due at its start time runs
+	}
+	return cs.calculateNextRun(schedule, from)
 }
 
 // fieldMatches checks if a value matches a cron field
@@ -614,7 +632,6 @@ func (cs *CronScheduler) updateTriggerStatistics(triggerID string) {
 		scheduled.trigger.Schedule.CurrentRuns++
 		scheduled.trigger.Schedule.LastExecution = &time.Time{}
 		*scheduled.trigger.Schedule.LastExecution = time.Now()
-		scheduled.trigger.Schedule.NextExecution = &scheduled.nextRun
 	}
 }
 

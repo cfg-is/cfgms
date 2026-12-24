@@ -75,6 +75,22 @@ func (s *Server) roleReadableByTenant(ctx context.Context, role *common.Role, ca
 	return role != nil && (role.IsSystemRole || callerTenant == "" || s.isWithinTenantScope(ctx, callerTenant, role.TenantId)) //architecture:allow-root-scope -- unrestricted callers keep global scope; a boundary-subject root caller is decided by authorizeCrossingRead at the read site
 }
 
+// getRoleSeeingOtherNodes reads a role, and when this node does not know it, loads it
+// from the durable store and reads it again: it may have been created on another node.
+// storeErr reports a durable store that could not be read.
+func (s *Server) getRoleSeeingOtherNodes(ctx context.Context, roleID string) (resp *controller.GetRoleResponse, err, storeErr error) {
+	req := &controller.GetRoleRequest{RoleId: roleID}
+	resp, err = s.rbacService.GetRole(ctx, req)
+	if err == nil || s.rbacManager == nil {
+		return resp, err, nil
+	}
+	if storeErr = s.rbacManager.ReloadRole(ctx, roleID); storeErr != nil {
+		return nil, err, storeErr
+	}
+	resp, err = s.rbacService.GetRole(ctx, req)
+	return resp, err, nil
+}
+
 // loadRoleForWrite loads roleID and confirms callerTenant may act on it, writing the
 // HTTP error response and returning false when it does not.
 //
@@ -83,7 +99,13 @@ func (s *Server) roleReadableByTenant(ctx context.Context, role *common.Role, ca
 // they are visible to every tenant but owned by none, so no tenant operator may
 // edit or delete them (the store rejects system-role deletion as well).
 func (s *Server) loadRoleForWrite(w http.ResponseWriter, r *http.Request, roleID, callerTenant, action string) (*common.Role, bool) {
-	resp, err := s.rbacService.GetRole(r.Context(), &controller.GetRoleRequest{RoleId: roleID})
+	resp, err, storeErr := s.getRoleSeeingOtherNodes(r.Context(), roleID)
+	if storeErr != nil {
+		s.logger.Error("Failed to read the role from the store", "role_id", logging.SanitizeLogValue(roleID),
+			"action", action, "error", logging.SanitizeLogValue(storeErr.Error()))
+		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to look up role", "STORE_ERROR")
+		return nil, false
+	}
 	if err != nil || resp.Role == nil {
 		errText := ""
 		if err != nil {

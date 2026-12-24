@@ -1221,9 +1221,17 @@ Install is idempotent: running it again updates the binary and restarts the serv
 Linux/macOS, SYSTEM and Administrators only on Windows) and its content is
 copied to the service's own root-only token file.
 
-Compile-baked URL (default — binary built with -ldflags):
+The controller CA issues the controller's TLS certificate, and the steward verifies
+that certificate before it registers. Pass the controller CA certificate with
+--controller-ca, unless this host already has it in its system trust store or from
+an earlier install.
 
-  cfgms-steward install --regtoken-file /path/to/token
+Compile-baked URL (default — binary built with -ldflags; the build carries the URL,
+not the controller CA certificate):
+
+  cfgms-steward install --regtoken-file /path/to/token \
+    --controller-ca /path/to/ca.crt \
+    --fingerprint HEXFP
 
 Install-pinned (controller CA supplied at install, self-hosted deployments — ADR-013 §3):
 
@@ -1232,7 +1240,8 @@ Install-pinned (controller CA supplied at install, self-hosted deployments — A
     --controller-ca /path/to/ca.crt \
     --fingerprint HEXFP
 
-TOFU — trust-on-first-use (lab environments):
+TOFU — trust-on-first-use (lab environments; the controller CA certificate must
+already be in this host's system trust store):
 
   cfgms-steward install --regtoken-file /path/to/token \
     --controller-url https://ctrl.example.com`,
@@ -1243,7 +1252,7 @@ TOFU — trust-on-first-use (lab environments):
 
 	cmd.Flags().StringVar(&regTokenFile, "regtoken-file", "", "Path to a root-only file holding the registration token (required)")
 	cmd.Flags().StringVar(&controllerURL, "controller-url", "", "Controller URL (install-pinned and TOFU modes; omit to use compile-time URL)")
-	cmd.Flags().StringVar(&caCertPath, "controller-ca", "", "Path to controller CA certificate PEM file (install-pinned mode)")
+	cmd.Flags().StringVar(&caCertPath, "controller-ca", "", "Path to controller CA certificate PEM file (needed unless this host already has it)")
 	cmd.Flags().StringVar(&fingerprint, "fingerprint", "", "Expected SHA-256 fingerprint of the CA certificate (hex, from controller --init output)")
 
 	return cmd
@@ -1625,6 +1634,38 @@ type approvedRegistration struct {
 	IssuerChain string
 }
 
+// loadConnectedRuntimeConfig loads the local configuration of a connected
+// steward. With no local file it returns the defaults an empty file gets, so
+// installed modules load under the default module trust mode; the public-beta
+// profile then requires signed ad-hoc commands on top. A file that is rejected
+// is returned as an error, never as defaults.
+func loadConnectedRuntimeConfig(publicBeta bool) (stewardconfig.StewardConfig, error) {
+	cfg, err := stewardconfig.LoadConfiguration("")
+	if err != nil {
+		if !errors.Is(err, stewardconfig.ErrNoConfiguration) {
+			// A configuration that failed to parse or validate is never used,
+			// in any security profile: the decoded value may carry settings
+			// (e.g. module_trust.mode: bypass) that validation rejected.
+			if publicBeta {
+				return stewardconfig.StewardConfig{}, fmt.Errorf("public-beta connected configuration is invalid: %w", err)
+			}
+			return stewardconfig.StewardConfig{}, fmt.Errorf("connected configuration is invalid: %w", err)
+		}
+		cfg = stewardconfig.DefaultConfiguration()
+		if publicBeta {
+			cfg.Steward.ScriptSigning = stewardconfig.ScriptSigningConfig{
+				Policy:             stewardconfig.ScriptSigningPolicyOptional,
+				RequireSignedAdhoc: true,
+			}
+		}
+		return cfg, nil
+	}
+	if publicBeta && !cfg.Steward.ScriptSigning.RequireSignedAdhoc {
+		return cfg, fmt.Errorf("public-beta connected configuration rejects require_signed_adhoc: false or omitted")
+	}
+	return cfg, nil
+}
+
 // registerAndConnect registers the steward using HTTP REST API
 // and then establishes gRPC-over-QUIC connections for ongoing communication.
 // Both control plane and data plane use the transport_address from the registration response.
@@ -1643,32 +1684,6 @@ type approvedRegistration struct {
 //
 // trustSrc and installCAPEM implement the ADR-013 §3 trust anchoring model (Issue #1517).
 // installCAPEM is non-empty only for install-pinned mode; TOFU and compile-baked pass "".
-func loadConnectedRuntimeConfig(publicBeta bool) (stewardconfig.StewardConfig, error) {
-	cfg, err := stewardconfig.LoadConfiguration("")
-	if err != nil {
-		if !errors.Is(err, stewardconfig.ErrNoConfiguration) {
-			// A configuration that failed to parse or validate is never used,
-			// in any security profile: the decoded value may carry settings
-			// (e.g. module_trust.mode: bypass) that validation rejected.
-			if publicBeta {
-				return stewardconfig.StewardConfig{}, fmt.Errorf("public-beta connected configuration is invalid: %w", err)
-			}
-			return stewardconfig.StewardConfig{}, fmt.Errorf("connected configuration is invalid: %w", err)
-		}
-		if publicBeta {
-			cfg.Steward.ScriptSigning = stewardconfig.ScriptSigningConfig{
-				Policy:             stewardconfig.ScriptSigningPolicyOptional,
-				RequireSignedAdhoc: true,
-			}
-		}
-		return cfg, nil
-	}
-	if publicBeta && !cfg.Steward.ScriptSigning.RequireSignedAdhoc {
-		return cfg, fmt.Errorf("public-beta connected configuration rejects require_signed_adhoc: false or omitted")
-	}
-	return cfg, nil
-}
-
 func registerAndConnect(ctx context.Context, token, controllerURL string, trustSrc TrustSource, installCAPEM string, ks identity.KeyStore, publicBeta bool, logger logging.Logger) (*client.TransportClient, error) {
 	logger.Info("Starting steward connect sequence")
 

@@ -393,12 +393,22 @@ func TestUnlockedPersonRun_ControllerParameters(t *testing.T) {
 		delete(p, controllerParametersParam)
 		f.requireRefused(t, "ul-ctl-dropped", p)
 	})
-	t.Run("a signed name with no delivered value", func(t *testing.T) {
+	t.Run("a signed name with no delivered value runs without it", func(t *testing.T) {
+		// An optional DNA-bound parameter the device has no value for: the person
+		// signed that the controller fills the name; the controller had nothing to
+		// fill, as a run no person signed would have nothing.
 		f := newUnlockedRunFx(t, false)
 		p := f.x509Params(t, "ul-ctl-missing", newControllerFilledRun(t), f.op)
 		p["parameters"] = map[string]interface{}{"greeting": "hello-unlocked"}
-		err := f.refusal(t, "ul-ctl-missing", p)
-		assert.ErrorIs(t, err, errControllerParameters)
+		require.NoError(t, f.handle(t, "ul-ctl-missing", p))
+		out := f.requireRanWith(t, "greeting=hello-unlocked")
+		assert.NotContains(t, out, "dna-site-42")
+	})
+	t.Run("a signed name with no delivered value still refuses an unsigned value", func(t *testing.T) {
+		f := newUnlockedRunFx(t, false)
+		p := f.x509Params(t, "ul-ctl-missing-extra", newControllerFilledRun(t), f.op)
+		p["parameters"] = map[string]interface{}{"greeting": "hello-unlocked", "extra": "x"}
+		f.requireRefused(t, "ul-ctl-missing-extra", p)
 	})
 	t.Run("more names than the cap", func(t *testing.T) {
 		f := newUnlockedRunFx(t, false)

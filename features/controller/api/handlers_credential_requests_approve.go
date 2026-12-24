@@ -242,6 +242,60 @@ func (s *Server) existingApprovalAccount(w http.ResponseWriter, r *http.Request,
 	return acct.ID, true
 }
 
+// newApprovalAccount creates the account an approval binds its credential to and
+// returns its ID, or writes the refusal and returns false. The account is created in the
+// requested tenant, or the request's own, which must be in the approver's scope, and
+// never over an existing username.
+func (s *Server) newApprovalAccount(w http.ResponseWriter, r *http.Request, principal *Principal, reqRecord *pendingCredentialRequest, body *ApproveCredentialRequestBody) (string, bool) {
+	if err := validateUsername(body.NewAccountUsername); err != nil {
+		s.writeErrorResponse(w, http.StatusBadRequest, err.Error(), "INVALID_USERNAME")
+		return "", false
+	}
+	targetTenant := body.NewAccountTenantID
+	if targetTenant == "" {
+		targetTenant = reqRecord.TenantID
+	}
+	if access := s.tenantAccessForScope(r.Context(), callerTenantScope(r), targetTenant, "POST /api/v1/credential-requests/{id}/approve"); access != tenantAuthAllowed {
+		if !s.writeTenantCrossingIfNeeded(w, access, targetTenant) {
+			s.writeErrorResponse(w, http.StatusForbidden, "Target tenant is outside caller's tenant subtree", "FORBIDDEN")
+		}
+		return "", false
+	}
+	existing, err := s.getAccount(r.Context(), body.NewAccountUsername)
+	if err != nil {
+		s.logger.Error("Failed to look up account for approval", "error", logging.SanitizeLogValue(err.Error()))
+		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to look up account", "STORE_ERROR")
+		return "", false
+	}
+	if existing != nil {
+		s.writeErrorResponse(w, http.StatusConflict, "Account already exists", "ACCOUNT_EXISTS")
+		return "", false
+	}
+	newAcct := &account{
+		ID:          uuid.New().String(),
+		Username:    body.NewAccountUsername,
+		TenantID:    targetTenant,
+		Permissions: []string{},
+		CreatedAt:   time.Now().UTC(),
+	}
+	// Version 0 is create-if-absent (Issue #5205): a username another writer created
+	// since the existence check above is never overwritten.
+	newVersion, swapped, persistErr := s.persistAccountWithSubject(r.Context(), newAcct, nil, principal.ID)
+	if persistErr != nil {
+		s.logger.Error("Failed to persist headless-host account", "error", logging.SanitizeLogValue(persistErr.Error()))
+		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to create account", "STORE_ERROR")
+		return "", false
+	}
+	if !swapped {
+		s.writeErrorResponse(w, http.StatusConflict,
+			"Account was concurrently modified; retry", "ACCOUNT_MODIFIED")
+		return "", false
+	}
+	newAcct.Version = newVersion
+	s.cacheAccount(newAcct)
+	return newAcct.ID, true
+}
+
 // ---- handler --------------------------------------------------------------------------
 
 // handleApproveCredentialRequest handles POST /api/v1/credential-requests/{id}/approve.
@@ -322,53 +376,9 @@ func (s *Server) handleApproveCredentialRequest(w http.ResponseWriter, r *http.R
 			return
 		}
 	} else {
-		if err := validateUsername(body.NewAccountUsername); err != nil {
-			s.writeErrorResponse(w, http.StatusBadRequest, err.Error(), "INVALID_USERNAME")
+		if boundAccountID, ok = s.newApprovalAccount(w, r, principal, reqRecord, &body); !ok {
 			return
 		}
-		targetTenant := body.NewAccountTenantID
-		if targetTenant == "" {
-			targetTenant = reqRecord.TenantID
-		}
-		if access := s.tenantAccessForScope(r.Context(), callerTenantScope(r), targetTenant, "POST /api/v1/credential-requests/{id}/approve"); access != tenantAuthAllowed {
-			if !s.writeTenantCrossingIfNeeded(w, access, targetTenant) {
-				s.writeErrorResponse(w, http.StatusForbidden, "Target tenant is outside caller's tenant subtree", "FORBIDDEN")
-			}
-			return
-		}
-		existing, err := s.getAccount(r.Context(), body.NewAccountUsername)
-		if err != nil {
-			s.logger.Error("Failed to look up account for approval", "error", logging.SanitizeLogValue(err.Error()))
-			s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to look up account", "STORE_ERROR")
-			return
-		}
-		if existing != nil {
-			s.writeErrorResponse(w, http.StatusConflict, "Account already exists", "ACCOUNT_EXISTS")
-			return
-		}
-		newAcct := &account{
-			ID:          uuid.New().String(),
-			Username:    body.NewAccountUsername,
-			TenantID:    targetTenant,
-			Permissions: []string{},
-			CreatedAt:   time.Now().UTC(),
-		}
-		// Version 0 is create-if-absent (Issue #5205): a username another writer created
-		// since the existence check above is never overwritten.
-		newVersion, swapped, persistErr := s.persistAccountCAS(r.Context(), newAcct, principal.ID)
-		if persistErr != nil {
-			s.logger.Error("Failed to persist headless-host account", "error", logging.SanitizeLogValue(persistErr.Error()))
-			s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to create account", "STORE_ERROR")
-			return
-		}
-		if !swapped {
-			s.writeErrorResponse(w, http.StatusConflict,
-				"Account was concurrently modified; retry", "ACCOUNT_MODIFIED")
-			return
-		}
-		newAcct.Version = newVersion
-		s.cacheAccount(newAcct)
-		boundAccountID = newAcct.ID
 	}
 
 	// Self-approval is explicitly permitted: because a marker set can only be weaker
