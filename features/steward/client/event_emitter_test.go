@@ -5,6 +5,7 @@ package client_test
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	"net"
 	"sync"
@@ -156,6 +157,22 @@ type emitterTestEnv struct {
 	conn   *grpc.ClientConn
 }
 
+// serveUntilCleanup serves grpcSrv on lis until the test ends, and fails the test when the server
+// exited for any other reason: such an exit would otherwise hide behind opaque transport failures.
+// Serve returns nil when it is stopped while running, and ErrServerStopped when the test ended
+// before the goroutine got to call it. Only the cleanup stops the server, so neither is a fault.
+func serveUntilCleanup(t *testing.T, grpcSrv *grpc.Server, lis net.Listener) {
+	t.Helper()
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- grpcSrv.Serve(lis) }()
+	t.Cleanup(func() {
+		grpcSrv.GracefulStop()
+		if err := <-serveErr; err != nil && !errors.Is(err, grpc.ErrServerStopped) {
+			t.Errorf("gRPC test server exited with error: %v", err)
+		}
+	})
+}
+
 // newEmitterTestEnv starts an in-process gRPC server and returns a paired client.
 func newEmitterTestEnv(t *testing.T) *emitterTestEnv {
 	t.Helper()
@@ -169,18 +186,7 @@ func newEmitterTestEnv(t *testing.T) *emitterTestEnv {
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 
-	// Forward the Serve error to the test goroutine. GracefulStop causes Serve
-	// to return nil, so a non-nil error here means the server exited
-	// unexpectedly — surface it instead of swallowing it behind opaque
-	// downstream transport failures.
-	serveErr := make(chan error, 1)
-	go func() { serveErr <- grpcSrv.Serve(lis) }()
-	t.Cleanup(func() {
-		grpcSrv.GracefulStop()
-		if err := <-serveErr; err != nil {
-			t.Errorf("gRPC test server exited with error: %v", err)
-		}
-	})
+	serveUntilCleanup(t, grpcSrv, lis)
 
 	conn, err := grpc.NewClient(
 		lis.Addr().String(),
