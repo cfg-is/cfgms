@@ -37,11 +37,7 @@ func getStewardConfigResources(t *testing.T, server *Server, key, id string) (in
 		} `json:"data"`
 	}
 	require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
-	names := make([]string, 0, len(resp.Data.Config.Resources))
-	for _, r := range resp.Data.Config.Resources {
-		names = append(names, r.Name)
-	}
-	return rec.Code, names
+	return rec.Code, resourceNamesOf(&resp.Data.Config)
 }
 
 // putConfigAsTenant writes the configuration of id as a caller of tenantID and returns the

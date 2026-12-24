@@ -40,23 +40,29 @@ func buildDNATestDSN() string {
 		host, port, "cfgms_test", "cfgms_test", password)
 }
 
-// skipIfDatabaseUnavailable skips the test when PostgreSQL is unreachable or
-// when running in short mode.
+// skipIfDatabaseUnavailable skips the test in short mode, or when PostgreSQL is
+// unreachable. With CFGMS_TEST_INTEGRATION=1 an unreachable PostgreSQL fails the
+// test: the PostgreSQL job sets it, and a skip there would look like a pass.
 func skipIfDatabaseUnavailable(t *testing.T) {
 	t.Helper()
 	if testing.Short() {
 		t.Skip("Skipping DNA database backend tests in short mode")
 	}
 
+	unavailable := t.Skip
+	if os.Getenv("CFGMS_TEST_INTEGRATION") == "1" {
+		unavailable = t.Fatal
+	}
+
 	dsn := buildDNATestDSN()
 	db, err := sql.Open("postgres", dsn)
 	if err != nil {
-		t.Skip("PostgreSQL test database not available:", err)
+		unavailable("PostgreSQL test database not available:", err)
 	}
 	defer db.Close() //nolint:errcheck
 
 	if err := db.Ping(); err != nil {
-		t.Skip("PostgreSQL test database not reachable:", err)
+		unavailable("PostgreSQL test database not reachable:", err)
 	}
 }
 
@@ -234,7 +240,7 @@ func TestDatabaseBackend_StoreAndRetrieve(t *testing.T) {
 }
 
 // TestDatabaseBackend_QueryFleet verifies that QueryFleet against the Postgres
-// backend filters records correctly by OS, status, and tenant.
+// backend filters records correctly by status and tenant.
 func TestDatabaseBackend_QueryFleet(t *testing.T) {
 	skipIfDatabaseUnavailable(t)
 
@@ -268,14 +274,9 @@ func TestDatabaseBackend_QueryFleet(t *testing.T) {
 		require.NoError(t, mgr.Store(ctx, s.id, dna, &StoreOptions{TenantID: s.tenant, Status: s.status}))
 	}
 
-	t.Run("FilterByOS", func(t *testing.T) {
-		result, err := mgr.QueryFleet(ctx, &FleetFilter{OS: "linux"})
-		require.NoError(t, err)
-		assert.Equal(t, int64(2), result.TotalCount)
-		for _, r := range result.Records {
-			assert.Equal(t, "linux", r.OS)
-		}
-	})
+	// There is no OS or architecture subtest: the os/architecture columns are not
+	// populated from flat DNA attributes since Issue #3329, so such a filter
+	// matches no row. fleet_query_test.go says the same for the SQLite store.
 
 	t.Run("FilterByStatus", func(t *testing.T) {
 		result, err := mgr.QueryFleet(ctx, &FleetFilter{Status: "online"})
