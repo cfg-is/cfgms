@@ -125,11 +125,25 @@ type LogEntry struct {
 	Fields map[string]interface{} `json:"fields,omitempty"`
 }
 
+// FlushFailureCounter is implemented by a provider that buffers writes. A writer
+// that must know that its entries are durable reads the count before it writes
+// and after its Flush: a change means that a flush in between, its own or that
+// of another caller, may have lost them.
+type FlushFailureCounter interface {
+	FlushFailures() uint64
+}
+
+// HeldSinceReporter is implemented by a provider that deletes old entries. What
+// was written before HeldSince may be gone.
+type HeldSinceReporter interface {
+	HeldSince() (time.Time, error)
+}
+
 // TimeRangeQuery represents a time-based query for log entries
 type TimeRangeQuery struct {
 	StartTime time.Time              `json:"start_time"`
 	EndTime   time.Time              `json:"end_time"`
-	Filters   map[string]interface{} `json:"filters,omitempty"`   // Field-based filters
+	Filters   map[string]interface{} `json:"filters,omitempty"`   // Field-based filters; nil selects entries without the field, a []string any of its values
 	Limit     int                    `json:"limit,omitempty"`     // Max results (0 = no limit)
 	Offset    int                    `json:"offset,omitempty"`    // Pagination offset
 	OrderBy   string                 `json:"order_by,omitempty"`  // Field to sort by
