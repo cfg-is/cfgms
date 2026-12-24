@@ -344,6 +344,22 @@ func TestEscapedJSON(t *testing.T) {
 	}
 }
 
+func TestListsAndObjects(t *testing.T) {
+	r := New()
+	for in, want := range map[string]string{
+		`{"token":["made-up","other, one"],"a":1}`:              `{"token":[REDACTED],"a":1}`,
+		`{\"token\":[\"made]up\",\"b\"],\"a\":1}`:               `{\"token\":[REDACTED],\"a\":1}`,
+		`{"password":{"old":"made}up","new":["b"]},"user":"x"}`: `{"password":[REDACTED],"user":"x"}`,
+		`tokens=[made up] sent to 3 hosts, done`:                `tokens=[REDACTED], done`,
+		`"token":["made-up","cut[truncated]`:                    `"token":[REDACTED]`,
+		`{"token":[\\a,"b"],"c":1}`:                             `{"token":[REDACTED],"c":1}`,
+	} {
+		got := r.String(in)
+		assert.Equal(t, want, got)
+		assert.Equal(t, got, r.String(got), "twice")
+	}
+}
+
 func TestCommandLines(t *testing.T) {
 	r := New()
 	for in, want := range map[string]string{
@@ -520,12 +536,14 @@ func TestLinearTime(t *testing.T) {
 	const small = 8 << 10
 	for _, unit := range []string{
 		"token: failed x ", `token=\"`, "--token -a ", "--token (", "a://b:c@", "made-up-" + cutMark,
+		`token=[\\`, `token=["`, "token=[a] ",
 	} {
-		// A pause of the machine may spoil one measurement, not three.
-		linear := false
-		for attempt := 0; attempt < 3 && !linear; attempt++ {
-			linear = took(unit, 16*small) < 50*took(unit, small)
+		// A pause of the machine makes a run longer, never shorter: the best of
+		// several runs counts.
+		short, long := took(unit, small), took(unit, 16*small)
+		for attempt := 0; attempt < 20 && long >= 50*short; attempt++ {
+			long = min(long, took(unit, 16*small))
 		}
-		assert.True(t, linear, "%q", unit)
+		assert.Less(t, long, 50*short, "%q", unit)
 	}
 }

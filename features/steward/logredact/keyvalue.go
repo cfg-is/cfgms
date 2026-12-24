@@ -30,8 +30,8 @@ func sensitiveKey(key string) bool {
 }
 
 // redactKeyValues removes the value after every sensitive key and its ":" or
-// "=". A quoted value ends at its closing quote, any other at the next comma or
-// newline.
+// "=". A quoted value ends at its closing quote, a list or an object at its
+// closing bracket, any other at the next comma or newline.
 func redactKeyValues(s string) string {
 	pattern := keyPattern()
 	var out strings.Builder
@@ -48,7 +48,7 @@ func redactKeyValues(s string) string {
 		}
 		at = from
 		to := unquotedEnd
-		if start, end, ok := quoted(s, from); ok {
+		if start, end, ok := enclosed(s, from); ok {
 			from, to = start, end
 		} else if from == to || isErrorText(key, s[from:to]) || isRedacted(s[from:to]) {
 			continue
@@ -70,6 +70,46 @@ func indexFrom(s string, start int, chars string) int {
 		return start + i
 	}
 	return len(s)
+}
+
+// enclosed returns the value at s[at:] when it has an end of its own: a quoted
+// text, or a list or an object with its brackets.
+func enclosed(s string, at int) (from, to int, ok bool) {
+	if at < len(s) && (s[at] == '[' || s[at] == '{') && !strings.HasPrefix(s[at:], Placeholder) {
+		return at, closingBracket(s, at), true
+	}
+	return quoted(s, at)
+}
+
+// closingBracket returns the position after the bracket that closes the one at
+// s[at], or len(s) when none does. Brackets inside quoted texts do not count.
+func closingBracket(s string, at int) int {
+	depth := 0
+	for i := at; i < len(s); i++ {
+		switch s[i] {
+		case '[', '{':
+			depth++
+		case ']', '}':
+			if depth--; depth == 0 {
+				return i + 1
+			}
+		case '\\', '"', '\'':
+			i = lastOfQuoted(s, i)
+		}
+	}
+	return len(s)
+}
+
+// lastOfQuoted returns the position of the closing quote of the text that opens at
+// s[at:], or that of the last backslash there when no quote follows.
+func lastOfQuoted(s string, at int) int {
+	if _, end, ok := quoted(s, at); ok {
+		return indexFrom(s, end, `"'`)
+	}
+	for at+1 < len(s) && s[at+1] == '\\' {
+		at++
+	}
+	return at
 }
 
 // quoted returns what lies between the quote that opens at s[at:] and its
