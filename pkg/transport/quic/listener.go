@@ -41,6 +41,19 @@ func defaultListenerLimits() ListenerLimits {
 	}
 }
 
+func (l ListenerLimits) validate() error {
+	if l.MaxConnections < 1 {
+		return fmt.Errorf("quic: max connections must be at least 1")
+	}
+	if l.ReadyQueueSize < 1 || l.ReadyQueueSize > l.MaxConnections {
+		return fmt.Errorf("quic: ready queue size must be between 1 and max connections")
+	}
+	if l.StreamOpenTimeout <= 0 {
+		return fmt.Errorf("quic: stream open timeout must be positive")
+	}
+	return nil
+}
+
 // LimitsForMaxConnections returns the standard listener budgets with the
 // supplied deployment connection ceiling.
 func LimitsForMaxConnections(maxConnections int) ListenerLimits {
@@ -144,6 +157,7 @@ type Listener struct {
 	streamOpenTimeout time.Duration
 	wg                sync.WaitGroup // tracks acceptLoop and acceptStream goroutines
 	open              *connTracker   // every accepted connection that has not ended
+	closeParallelism  int            // how many connections Close closes at a time
 }
 
 // Compile-time check that Listener implements net.Listener.
@@ -170,14 +184,8 @@ func ListenWithLimits(addr string, tlsConfig *tls.Config, quicConfig *quicgo.Con
 	if err := validateServerTLSConfig(tlsConfig); err != nil {
 		return nil, err
 	}
-	if limits.MaxConnections < 1 {
-		return nil, fmt.Errorf("quic: max connections must be at least 1")
-	}
-	if limits.ReadyQueueSize < 1 || limits.ReadyQueueSize > limits.MaxConnections {
-		return nil, fmt.Errorf("quic: ready queue size must be between 1 and max connections")
-	}
-	if limits.StreamOpenTimeout <= 0 {
-		return nil, fmt.Errorf("quic: stream open timeout must be positive")
+	if err := limits.validate(); err != nil {
+		return nil, err
 	}
 	if quicConfig == nil {
 		quicConfig = defaultQuicConfig()
@@ -222,6 +230,7 @@ func ListenWithLimits(addr string, tlsConfig *tls.Config, quicConfig *quicgo.Con
 		slots:             make(chan struct{}, limits.MaxConnections),
 		streamOpenTimeout: limits.StreamOpenTimeout,
 		open:              newConnTracker(),
+		closeParallelism:  closeParallelism,
 	}
 	l.wg.Add(1)
 	go func() {
@@ -318,7 +327,7 @@ func (l *Listener) Close() error {
 	l.trackUntaken()
 	// Transport.Close ends connections without a CONNECTION_CLOSE, so close
 	// them while the transport can still send one.
-	l.open.closeAll()
+	l.open.closeAll(l.closeParallelism)
 	if l.tr != nil {
 		_ = l.tr.Close()
 		// Transport.Close with createdConn=false does not close the underlying UDP
