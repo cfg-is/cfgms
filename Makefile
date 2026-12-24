@@ -2781,7 +2781,7 @@ test-integration-cleanup:
 	docker compose -f docker-compose.test.yml $(COMPOSE_TEST_PODMAN_FILE) -f docker-compose.test.override.yml --profile database --profile timescale down -v --remove-orphans 2>/dev/null || \
 	docker compose -f docker-compose.test.yml $(COMPOSE_TEST_PODMAN_FILE) --profile database --profile timescale down -v --remove-orphans
 	@echo "🔐 Removing generated credentials..."
-	@rm -f .env.test docker-compose.test.override.yml
+	@rm -f .env.test .cfgms-test-secrets.key docker-compose.test.override.yml
 	@echo "✅ Docker test environment and credentials cleaned up"
 
 # Check status of Docker test services
