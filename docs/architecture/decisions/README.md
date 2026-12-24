@@ -51,9 +51,6 @@ wrong or outdated, rewrite or remove that part in place, in the ADR that holds i
 - Keep the rationale, the alternatives and the accepted constraints that still explain
   the decision.
 - Git history keeps the earlier text. Whoever needs it reads the history of the file.
-- Give sections stable names, and point to a section by its name, so that a pointer in
-  code or in another document survives a rewrite. Move the pointers in the same pull
-  request when a name must change.
 
 **Approval:** a new rule, or a changed rule, needs the founder's word-for-word approval.
 A rewrite that only brings the text in line with the current decisions and the code adds
@@ -116,7 +113,7 @@ ADR-011 and ADR-029 remain active but are **amended** by ADR-031; see their stat
 3. **Fill in the sections**: Focus on context, decision, and consequences
 4. **Set status to "Proposed"**: Start as proposed until the founder approves the text word for word
 5. **Update this index**: Add your ADR to the table above
-6. **Rewrite what it changes**: If the decision changes a part of another ADR, rewrite that part there, in the same pull request
+6. **Rewrite what it changes**: If the decision changes a part of another ADR, rewrite that part there
 7. **Submit PR**: Get team review before merging
 
 ## When to Create an ADR
