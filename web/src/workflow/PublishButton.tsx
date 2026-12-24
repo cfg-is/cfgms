@@ -13,6 +13,9 @@
  * calls, and for a called version that calls workflows the hash of its own workflow
  * bindings. Before the passkey prompt, a confirmation lists those called workflow
  * versions ("This also approves"); the prompt opens only when the publisher continues.
+ * The same confirmation names the published workflows this publish stops until each is
+ * published again, marking those with an enabled trigger, or says it could not be
+ * checked.
  * Once published, the text next to the chip lists the called versions the publication signed.
  *
  * A publication that no longer verifies (publicationState.verifies false: what its
@@ -23,12 +26,17 @@
  * the check could not be made (reason unavailable), the chip stays and the button says
  * nothing new: the publication may still be valid.
  *
- * Security A9.1: the signer, time, called workflow names and versions and the reason
- * come from the controller and are rendered as JSX text only.
+ * A publication that still counts and binds called workflows also offers "Publish again",
+ * with the chip kept: publishing again binds the newest published version of each
+ * workflow the version calls, which is what stops the callers of this one. A counting
+ * publication that binds none offers nothing new, so Publish stays disabled.
+ *
+ * Security A9.1: the signer, time, called and stopped workflow names and versions and the
+ * reason come from the controller and are rendered as JSX text only.
  */
 import { useRef, useState } from 'react'
 import { ControlHttpError, NoPasskeyError, SignCancelledError } from '../fleet/signAction.ts'
-import { publishWorkflow, type PublicationInfo, type WorkflowBindingInfo } from './publishWorkflow.ts'
+import { publishWorkflow, type PublicationInfo, type StoppedCallers, type WorkflowBindingInfo } from './publishWorkflow.ts'
 import { publicationNote, type PublicationState } from './workflowErrors.ts'
 
 interface Props {
@@ -63,8 +71,18 @@ function unchecked(p: Props): boolean {
   return p.publication !== null && p.publicationState?.verifies === false && p.publicationState.reason === 'unavailable'
 }
 
+/* Whether the loaded publication counts and publishing again can change what it binds. */
+function rebinds(p: Props): boolean {
+  return p.publication !== null && !notCounting(p) && !unchecked(p) && p.publication.workflow_bindings.length > 0
+}
+
+/* Publishing is blocked: the loaded publication counts and there is nothing to bind anew. */
+function held(p: Props): boolean {
+  return p.publication !== null && !notCounting(p) && !rebinds(p)
+}
+
 function disabledReason(p: Props): string | null {
-  if (p.publication !== null && !notCounting(p)) return null
+  if (held(p)) return null
   if (p.isNew || p.version === '') return 'Save the workflow before publishing it.'
   if (p.unsaved) return 'Save your changes before publishing — Publish signs the stored version, not the editor.'
   return null
@@ -93,22 +111,77 @@ function signedAtLabel(iso: string): string {
   return Number.isNaN(d.getTime()) ? iso : d.toLocaleString()
 }
 
+interface Confirmation {
+  calls: WorkflowBindingInfo[]
+  stopped: StoppedCallers
+}
+
+/* What the publisher reads before the passkey prompt, and the answer. */
+function ConfirmPublish({ calls, stopped, decide }: Confirmation & { decide: (proceed: boolean) => void }) {
+  return (
+    <div role="group" aria-label="Confirm publish" data-testid="publish-confirm">
+      {calls.length > 0 && (
+        <>
+          <span>This also approves:</span>
+          <ul data-testid="publish-confirm-calls">
+            {calls.map((b) => (
+              <li key={`${b.name}@${b.version}`}>{b.name} {b.version}</li>
+            ))}
+          </ul>
+        </>
+      )}
+      <StoppedNotice {...stopped} />
+      <button type="button" className="wf-btn-secondary" onClick={() => decide(true)} data-testid="publish-confirm-continue">
+        Continue to passkey
+      </button>
+      <button type="button" className="wf-btn-secondary" onClick={() => decide(false)} data-testid="publish-confirm-cancel">
+        Cancel
+      </button>
+    </div>
+  )
+}
+
+function StoppedNotice({ callers, unavailable }: StoppedCallers) {
+  if (callers.length === 0) {
+    return unavailable ? <span>Which published workflows this publish stops could not be checked.</span> : null
+  }
+  return (
+    <>
+      <span>This publish stops these published workflows until each is published again, in this order:</span>
+      <ul data-testid="publish-confirm-stopped">
+        {callers.map((c) => (
+          <li key={`${c.name}@${c.version}`}>
+            {c.name} {c.version}{c.enabled_trigger ? ' (has an enabled trigger)' : ''}
+          </li>
+        ))}
+      </ul>
+      {unavailable && <span>Whether they have an enabled trigger could not be checked.</span>}
+    </>
+  )
+}
+
+function buttonLabel(confirming: Confirmation | null, publishing: boolean, again: boolean): string {
+  if (confirming !== null) return confirming.calls.length > 0 ? 'Confirm the called workflows…' : 'Confirm the publish…'
+  if (publishing) return 'Waiting for passkey…'
+  return again ? 'Publish again' : 'Publish'
+}
+
 export default function PublishButton(props: Props) {
   const { name, version, publication, onPublished } = props
   const [publishing, setPublishing] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  // The called workflow versions awaiting the publisher's answer, and that answer's resolver.
-  const [confirming, setConfirming] = useState<WorkflowBindingInfo[] | null>(null)
+  // What awaits the publisher's answer, and that answer's resolver.
+  const [confirming, setConfirming] = useState<Confirmation | null>(null)
   const answer = useRef<((proceed: boolean) => void) | null>(null)
   const reason = disabledReason(props)
   const stale = notCounting(props)
-  // Publishing is blocked while a publication that still counts is held.
-  const held = publication !== null && !stale
+  const blocked = held(props)
+  const again = rebinds(props)
 
-  function confirmCalls(calls: WorkflowBindingInfo[]): Promise<boolean> {
+  function confirmCalls(calls: WorkflowBindingInfo[], stopped: StoppedCallers): Promise<boolean> {
     return new Promise((resolve) => {
       answer.current = resolve
-      setConfirming(calls)
+      setConfirming({ calls, stopped })
     })
   }
 
@@ -120,7 +193,7 @@ export default function PublishButton(props: Props) {
   }
 
   async function handlePublish() {
-    if (publishing || reason !== null || held) return
+    if (publishing || reason !== null || blocked) return
     setPublishing(true)
     setError(null)
     try {
@@ -162,22 +235,7 @@ export default function PublishButton(props: Props) {
           Calls {publication.workflow_bindings.map((b) => `${b.name} ${b.version}`).join(', ')}
         </span>
       )}
-      {confirming !== null && (
-        <div role="group" aria-label="Confirm publish" data-testid="publish-confirm">
-          <span>This also approves:</span>
-          <ul data-testid="publish-confirm-calls">
-            {confirming.map((b) => (
-              <li key={`${b.name}@${b.version}`}>{b.name} {b.version}</li>
-            ))}
-          </ul>
-          <button type="button" className="wf-btn-secondary" onClick={() => decide(true)} data-testid="publish-confirm-continue">
-            Continue to passkey
-          </button>
-          <button type="button" className="wf-btn-secondary" onClick={() => decide(false)} data-testid="publish-confirm-cancel">
-            Cancel
-          </button>
-        </div>
-      )}
+      {confirming !== null && <ConfirmPublish {...confirming} decide={decide} />}
       {error !== null && <span className="wf-form-error" data-testid="publish-error">{error}</span>}
       {reason !== null && (
         <span className="mut" id="publish-disabled-reason" data-testid="publish-disabled-reason">{reason}</span>
@@ -186,11 +244,12 @@ export default function PublishButton(props: Props) {
         type="button"
         className="wf-btn-secondary"
         onClick={handlePublish}
-        disabled={publishing || reason !== null || held}
+        disabled={publishing || reason !== null || blocked}
+        title={again ? 'Publish again binds the newest published version of each workflow it calls.' : undefined}
         aria-describedby={reason !== null ? 'publish-disabled-reason' : undefined}
         data-testid="builder-publish"
       >
-        {confirming !== null ? 'Confirm the called workflows…' : publishing ? 'Waiting for passkey…' : stale ? 'Publish again' : 'Publish'}
+        {buttonLabel(confirming, publishing, stale || again)}
       </button>
     </>
   )

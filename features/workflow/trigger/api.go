@@ -476,7 +476,7 @@ func (api *APIHandler) handleExecuteTrigger(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	api.sendJSONResponse(w, http.StatusOK, execution)
+	api.sendJSONResponse(w, http.StatusOK, answeredExecution(execution, api.namesFor(r)(tenantID)))
 
 	logger.InfoCtx(ctx, "Trigger executed successfully via API",
 		"trigger_id", logging.SanitizeLogValue(triggerID),
