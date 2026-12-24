@@ -698,7 +698,7 @@ on the same commit:
    `go test -race -short` over `pkg/...` (no build tag), ~82.3s for this package per #4151's
    measurement. `cross-platform-build.yml`'s `Integration Tests (Docker)` job (queue-only,
    part of the required `Build Gate` chain) separately runs
-   `go test -v -race -p 1 -tags=integration -timeout=20m ./pkg/cert/... ./pkg/storage/providers/database/...`
+   `go test -v -race -p 1 -tags=integration -timeout=20m ./pkg/cert/... ./pkg/storage/providers/database/... ./features/controller/run/... ./features/controller/fleet/storage/...`
    — a different build tag and DB dependency, so not a pure duplicate, but the package
    compiles and its non-integration-tagged tests execute in both jobs on the same commit.
 
