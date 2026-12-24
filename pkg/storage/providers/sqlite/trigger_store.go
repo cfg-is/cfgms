@@ -64,14 +64,15 @@ const (
 		claimed_through_us INTEGER NOT NULL
 	)`
 	claimScheduleDue = `
-		INSERT INTO trigger_schedule_claims (trigger_id, claimed_through_us) VALUES (?, ?)
+		INSERT INTO trigger_schedule_claims (trigger_id, claimed_through_us)
+		SELECT id, ?2 FROM triggers WHERE id = ?1
 		ON CONFLICT (trigger_id) DO UPDATE SET claimed_through_us = excluded.claimed_through_us
-		WHERE trigger_schedule_claims.claimed_through_us < ?`
+		WHERE trigger_schedule_claims.claimed_through_us < ?3`
 	readScheduleClaim = `SELECT claimed_through_us FROM trigger_schedule_claims WHERE trigger_id = ?`
 )
 
 // ClaimScheduleDue implements business.TriggerScheduleClaimer: one upsert that applies
-// only while the stored claim is before due.
+// only while the trigger exists and the stored claim is before due.
 func (s *SQLiteTriggerStore) ClaimScheduleDue(ctx context.Context, triggerID string, due, through time.Time) (bool, time.Time, error) {
 	claimed, claimedThrough, err := sqlstore.ClaimThrough(ctx, s.db, claimScheduleDue, readScheduleClaim, triggerID, due, through)
 	if err != nil {
@@ -324,16 +325,12 @@ func (s *SQLiteTriggerStore) DeleteTrigger(ctx context.Context, id string) error
 		return fmt.Errorf("sqlite: trigger ID is required")
 	}
 
-	// The claim goes first: a claim without a trigger is harmless, but nothing removes it.
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM trigger_schedule_claims WHERE trigger_id = ?`, id); err != nil {
-		return fmt.Errorf("sqlite: failed to delete the schedule claim of trigger %s: %w", id, err)
-	}
-	res, err := s.db.ExecContext(ctx, `DELETE FROM triggers WHERE id = ?`, id)
+	found, err := sqlstore.DeleteWithClaim(ctx, s.db,
+		`DELETE FROM triggers WHERE id = ?`, `DELETE FROM trigger_schedule_claims WHERE trigger_id = ?`, id)
 	if err != nil {
-		return fmt.Errorf("sqlite: failed to delete trigger %s: %w", id, err)
+		return fmt.Errorf("sqlite: %w", err)
 	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
+	if !found {
 		return business.ErrTriggerNotFound
 	}
 	return nil

@@ -54,6 +54,16 @@ func newHeldCompaction(t *testing.T) *heldCompaction {
 	t.Setenv("CFGMS_SEED_TEST_API_KEYS", "1")
 	t.Setenv("CFGMS_API_KEY_EAST", h.key)
 	cfg := relayWiringConfig(t)
+	// The run store that is replaced below has its own handle on the database file. It
+	// closes after the controller has stopped; an open file cannot be removed on Windows.
+	var replaced *controllerrun.Manager
+	t.Cleanup(func() {
+		if replaced != nil {
+			assert.NoError(t, replaced.Close())
+		}
+		// SQLite removes the log with the last connection.
+		assert.NoFileExists(t, cfg.Storage.SQLitePath+"-wal", "a handle on the database is still open")
+	})
 	h.srv, h.stop = relayWiringStart(t, cfg)
 	mustCreateTenantForWiring(t, h.srv.storageManager.GetTenantStore(), compactionPauseTenant, compactionPauseTenant, "")
 	h.addApprovedRegistration(t)
@@ -87,7 +97,8 @@ func newHeldCompaction(t *testing.T) *heldCompaction {
 
 	// The controller's run store, built again as New builds it, looks at once whether the
 	// file is to be compacted.
-	h.srv.runManager.StopConversion()
+	replaced = h.srv.runManager
+	replaced.StopConversion()
 	require.NoError(t, execute(`INSERT INTO script_run_text_erase (id, compacted) VALUES (1, 0) ON CONFLICT (id) DO UPDATE SET compacted = 0`))
 	hooks := h.srv.compactionHooks(logging.NewNoopLogger())
 	observe := hooks.Observe
