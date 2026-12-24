@@ -111,6 +111,26 @@ func TestPurge_ContinuesABacklogAfterAMinute(t *testing.T) {
 	}
 }
 
+// Removing the records of a steward in several transactions leaves none behind, and
+// its counters are those of an empty log.
+func TestPurge_RemovesMoreThanOneChunk(t *testing.T) {
+	f := newPurgeFixture(t, "a", "b")
+	f.store.SetPurgeBounds(3, 1000, 100)
+	ctx := context.Background()
+
+	f.store.MaybePurge(ctx)
+
+	for _, id := range []string{"a", "b"} {
+		assert.Zero(t, f.held(t, id))
+		status, err := f.store.Status(ctx, id)
+		require.NoError(t, err)
+		steward := status[timeseries.LogSourceSteward]
+		assert.Zero(t, steward.Entries)
+		assert.Zero(t, steward.Bytes)
+		assert.False(t, steward.RemovedThrough.IsZero())
+	}
+}
+
 func TestPurge_WaitsAnHourWhenNothingIsLeft(t *testing.T) {
 	f := newPurgeFixture(t, "a")
 	ctx := context.Background()
