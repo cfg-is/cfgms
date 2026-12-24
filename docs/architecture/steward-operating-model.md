@@ -856,7 +856,7 @@ The steward binary supports these entry paths:
 | `cfgms-steward install --regtoken-file PATH` | Controller-connected (service) | Installs the steward as a native OS service (systemd on Linux, SCM on Windows, launchd on macOS) and starts it. |
 | `cfgms-steward` (no arguments) | Interactive | Prompts for a registration token, then presents a menu: [1] Install as service, [2] Run once in foreground, [3] Exit. |
 
-The registration token file is kept after a successful registration so clones made from an image can register again, and a plain `cfgms-steward uninstall` keeps it so an uninstall and reinstall cycle still has it. `cfgms-steward uninstall --purge` removes it along with the installed binary.
+The registration token file is kept after a successful registration so clones made from an image can register again, and a plain `cfgms-steward uninstall` keeps it so an uninstall and reinstall cycle still has it. `cfgms-steward uninstall --purge` removes it along with the installed binary and the log that was not sent to the controller yet (`outbox` below the log directory); the local log files stay.
 
 When both `--regtoken-file` and `--config` are supplied, the `--regtoken-file` path takes precedence and `--config` is ignored. The token is never accepted as a command-line value, because a value on the command line is visible to other local users in the process list; `--regtoken` is rejected with an error naming `--regtoken-file`, with one exception for service definitions installed by release v0.10.5 (below).
 
@@ -887,17 +887,26 @@ sends it over `LogStream` while it is connected. The local log files stay as the
 - **Store.** Entries go to numbered files in `outbox/steward` below `CFGMS_LOG_DIR`. The
   directory never holds more than 16 MiB. When it is full, the oldest file is deleted, sent
   or not. Without `CFGMS_LOG_DIR`, or when the store cannot be opened, the newest 1 MiB is
-  kept in memory instead and a restart loses what was not sent.
+  kept in memory instead and a restart loses what was not sent. A run that sends its log
+  from memory therefore first reports a gap of unknown size that ends at its start. On
+  Linux and macOS the store must belong to the user the steward runs as.
+- **Owner.** The store belongs to one steward ID. When the host is enrolled again under
+  another one, the steward discards what is stored, because it may be the log of another
+  tenant, and logs that the log starts anew.
 - **Delivery.** An entry leaves the store only after the controller confirmed that it is
   stored. A connection that ends in between makes the steward send the entry again; the
   controller shows it once. A steward that was offline sends its backlog after it
   reconnects, at most 50 frames a second, which leaves room for events under the
-  controller's limit of 100 a second for each steward.
+  controller's limit of 100 a second for each steward. The controller says at the start of
+  a `LogStream` that it takes log frames. An older controller does not; the steward then
+  sends none and keeps its log.
 - **Clock.** Each frame carries the steward's own time of sending. When that differs from the
   controller's clock by 30 seconds or more, the controller corrects the times of the frame.
 - **Completeness.** Each batch ends with the time up to which the log has been sent, also
-  when the steward had nothing to log. Entries that were deleted before they were sent are
-  reported as a gap with their number and time range.
+  when the steward had nothing to log. Entries that were deleted before they were sent, or
+  that could not be stored, are reported as a gap with their number and time range, also
+  after a restart. When the store cannot be read to its end, the steward sends what it
+  could read and does not say that the log is complete.
 - **Secrets.** The steward removes secrets before an entry is kept and again before it is
   sent: the registration token and every value read from or written to its secret store,
   text that has the form of a secret (private keys, authorization values, tokens,
@@ -913,9 +922,13 @@ sends it over `LogStream` while it is connected. The local log files stay as the
   that predates this keeps no log for the controller; the answer then says that the
   controller has not received it.
 - **Locked steward.** A steward that starts locked writes nothing to its data directory. It
-  keeps its log in memory, and sends it and what an earlier run left in the store over the
-  report-only link. One that is locked while it runs goes on as before.
-- **Standalone.** A steward without a controller keeps no copy.
+  keeps its log in memory, and sends it over the report-only link, ahead of what an earlier
+  run left in the store. One that is locked while it runs goes on as before.
+- **Standalone.** A steward without a controller keeps no copy, but counts the entries. When
+  the host connects to a controller later, they appear as a gap.
+- **Rollback.** A steward version without this function does not read the store. What is in
+  it is sent when a newer version runs again. What the older version logs is only in the
+  local log files, and the controller shows no gap for it.
 
 ## Controller-Connected Capabilities
 

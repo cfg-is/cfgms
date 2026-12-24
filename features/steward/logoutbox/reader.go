@@ -8,11 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"slices"
 	"sync"
-
-	"github.com/cfgis/cfgms/pkg/atomicfile"
 )
 
 // ReaderOptions configures a Reader.
@@ -28,6 +25,12 @@ type Reader struct {
 	dir  string
 	opts ReaderOptions
 	cur  cursor
+	// curUnsaved: cur is further than the cursor file, which could not be written.
+	curUnsaved bool
+
+	owner      string // set by Bind
+	ownerSaved bool   // the owner file holds owner
+	stale      bool   // what is stored may belong to another owner
 }
 
 var _ Source = (*Reader)(nil)
@@ -35,22 +38,35 @@ var _ Source = (*Reader)(nil)
 // OpenReader opens the store in dir for reading. Unless opts.ReadOnly is set the
 // directory is created when missing.
 func OpenReader(dir string, opts ReaderOptions) (*Reader, error) {
-	if !opts.ReadOnly {
-		if err := prepareDir(dir); err != nil {
-			return nil, fmt.Errorf("logoutbox: %w", err)
-		}
+	check := prepareDir
+	if opts.ReadOnly {
+		check = checkDir
+	}
+	if err := check(dir); err != nil && !(opts.ReadOnly && errors.Is(err, os.ErrNotExist)) {
+		return nil, fmt.Errorf("logoutbox: %w", err)
 	}
 	return &Reader{dir: dir, opts: opts, cur: readCursor(dir)}, nil
 }
 
 // Next returns up to limit items after the cursor without moving it. Unreadable
-// lines are reported as part of the gap ahead of the next readable entry.
+// lines are reported as part of the gap ahead of the next readable entry. With an
+// error it returns what it read before.
 func (r *Reader) Next(limit int) ([]Item, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.stale {
+		return nil, errNotCleared
+	}
+	return r.next(limit)
+}
+
+func (r *Reader) next(limit int) ([]Item, error) {
 	if limit <= 0 {
 		return nil, nil
 	}
+	// The last loss is read before the segments: every entry with a lower number
+	// is then either in the segments listed below, or lost.
+	lost, _ := readDrops(r.dir)
 	// The list is taken before any segment is read: a segment with a newer one
 	// in it is finished, so an incomplete last line there is torn, not in flight.
 	numbers, err := listSegments(r.dir)
@@ -60,18 +76,23 @@ func (r *Reader) Next(limit int) ([]Item, error) {
 	if err != nil {
 		return nil, fmt.Errorf("logoutbox: %w", err)
 	}
-	if len(numbers) == 0 {
-		return nil, nil
+	if r.cur.Segment > maxStored && (len(numbers) == 0 || r.cur.Segment > numbers[len(numbers)-1]) {
+		// No writer numbers a segment like that; waiting for it would be for ever.
+		r.cur = cursor{unknown: true}
 	}
-	s := scan{limit: limit, at: r.cur}
-	if err := s.run(r.dir, numbers); err != nil && len(s.items) == 0 {
-		return nil, fmt.Errorf("logoutbox: %w", err)
+	s := scan{limit: limit, at: r.cur, end: r.cur}
+	if err := s.run(r.dir, numbers); err != nil {
+		return s.items, fmt.Errorf("logoutbox: %w", err)
 	}
+	s.lostAtEnd(lost)
 	return s.items, nil
 }
 
 // run reads from the cursor through the listed segments until it has enough.
 func (s *scan) run(dir string, numbers []uint64) error {
+	if len(numbers) == 0 {
+		return nil
+	}
 	newest := numbers[len(numbers)-1]
 	n, offset := s.at.Segment, s.at.Offset
 	if n == 0 {
@@ -105,9 +126,28 @@ type scan struct {
 	items []Item
 	at    cursor // the last entry seen
 	bad   uint64 // unreadable lines since then
+	end   cursor // where the data read so far ends; only its position counts
+}
+
+// lostAtEnd adds a gap for entries that were lost after the last one stored. It
+// does nothing when the limit stopped the scan before the end of the data.
+func (s *scan) lostAtEnd(lost drops) {
+	if len(s.items) >= s.limit || lost.Seq == 0 || (!s.at.unknown && lost.Seq <= s.at.Seq) {
+		return
+	}
+	var count uint64 // 0 when the last entry before the loss is not known
+	if !s.at.unknown {
+		count = missing(s.at, lost.Seq+1, s.bad)
+	}
+	pos := cursor{Segment: max(s.end.Segment, 1), Offset: s.end.Offset, Epoch: lost.Epoch, Seq: lost.Seq, Time: lost.Time}
+	s.items = append(s.items, Item{
+		Gap:   &Gap{From: s.at.Time, To: lost.Time, Count: count},
+		Epoch: lost.Epoch, Seq: lost.Seq, pos: pos,
+	})
 }
 
 func (s *scan) segment(dir string, n uint64, offset int64, final bool) error {
+	s.end = cursor{Segment: n, Offset: offset}
 	f, _, err := openFile(segmentPath(dir, n), openRead)
 	if errors.Is(err, os.ErrNotExist) || errors.Is(err, errUnsafeFile) {
 		return nil // evicted, or not ours; the numbering shows what is missing
@@ -127,6 +167,7 @@ func (s *scan) segment(dir string, n uint64, offset int64, final bool) error {
 		}
 		s.line(cursor{Segment: n, Offset: offset}, offset+size, line, complete)
 		offset += size
+		s.end.Offset = offset
 	}
 	return nil
 }
@@ -145,7 +186,9 @@ func (s *scan) line(before cursor, end int64, line []byte, complete bool) {
 	s.bad = 0
 }
 
-// Commit moves the cursor past item, durably unless the reader is read-only.
+// Commit moves the cursor past item, durably unless the reader is read-only. When
+// the cursor cannot be written it still moves in memory, so that a full disk does
+// not make the same items come again for as long as this process runs.
 func (r *Reader) Commit(item Item) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -158,12 +201,21 @@ func (r *Reader) Commit(item Item) error {
 		(c.Segment == r.cur.Segment && c.Offset == r.cur.Offset && c.Seq <= r.cur.Seq) {
 		return nil
 	}
-	if !r.opts.ReadOnly {
-		if err := writeCursor(r.dir, c); err != nil {
-			return fmt.Errorf("logoutbox: %w", err)
-		}
+	r.cur, r.curUnsaved = c, true
+	if r.opts.ReadOnly {
+		return nil
 	}
-	r.cur = c
+	if err := r.saveCursor(); err != nil {
+		return fmt.Errorf("logoutbox: %w", err)
+	}
+	return nil
+}
+
+func (r *Reader) saveCursor() error {
+	if err := replaceSmall(r.dir, cursorName, r.cur); err != nil {
+		return err
+	}
+	r.curUnsaved = false
 	return nil
 }
 
@@ -179,32 +231,4 @@ func (r *Reader) Position() (item Item, ok bool) {
 func (r *Reader) Pending() bool {
 	items, err := r.Next(1)
 	return err == nil && len(items) > 0
-}
-
-func writeCursor(dir string, c cursor) error {
-	data, err := marshalLine(c)
-	if err != nil {
-		return err
-	}
-	if len(data) > maxCursorBytes {
-		return errors.New("cursor is too large")
-	}
-	tmp := filepath.Join(dir, cursorTempName)
-	if err := os.Remove(tmp); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	f, _, err := openFile(tmp, openCreate)
-	if err != nil {
-		return err
-	}
-	_, werr := f.Write(data)
-	if err := errors.Join(werr, f.Sync(), f.Close()); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := atomicfile.AtomicReplace(tmp, filepath.Join(dir, cursorName)); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return syncDir(dir)
 }

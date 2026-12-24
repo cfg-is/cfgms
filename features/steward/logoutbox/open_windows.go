@@ -16,12 +16,13 @@ type openMode int
 const (
 	openRead openMode = iota
 	openAppend
+	openUpdate // write in place
 	openCreate
 )
 
 // openFile opens path without traversing a reparse point and checks on the
-// handle that it is a plain file. openAppend also refuses a file with more than
-// one name. openCreate fails on an existing name. All handles share delete, so
+// handle that it is a plain file. openAppend and openUpdate also refuse a file with
+// more than one name. openCreate fails on an existing name. All handles share delete, so
 // that the reader's open files do not stop the writer's eviction.
 //
 // pkg/security has a similar no-follow open, not exported and without the
@@ -61,6 +62,8 @@ func createHandle(path string, mode openMode) (syscall.Handle, error) {
 	switch mode {
 	case openAppend:
 		access = syscall.FILE_APPEND_DATA
+	case openUpdate:
+		access = syscall.GENERIC_WRITE
 	case openCreate:
 		access, disposition = syscall.GENERIC_WRITE, syscall.CREATE_NEW
 	}
@@ -75,7 +78,7 @@ func checkHandle(h syscall.Handle, mode openMode) error {
 		return err
 	}
 	if hi.FileAttributes&(syscall.FILE_ATTRIBUTE_REPARSE_POINT|syscall.FILE_ATTRIBUTE_DIRECTORY) != 0 ||
-		(mode == openAppend && hi.NumberOfLinks != 1) {
+		((mode == openAppend || mode == openUpdate) && hi.NumberOfLinks != 1) {
 		return errUnsafeFile
 	}
 	return nil
@@ -86,12 +89,17 @@ func prepareDir(dir string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
+	return checkDir(dir)
+}
+
+// checkDir refuses a name that is not a directory.
+func checkDir(dir string) error {
 	info, err := os.Lstat(dir)
 	if err != nil {
 		return err
 	}
 	if !info.IsDir() {
-		return fmt.Errorf("logoutbox: %s is not a directory", dir)
+		return fmt.Errorf("%s is not a directory", dir)
 	}
 	return nil
 }

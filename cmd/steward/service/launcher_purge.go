@@ -26,13 +26,16 @@ const ensureGuardTimeout = 2 * time.Minute
 // (features/steward/launcherupdate) leaves behind: <root>/launchers (staged
 // and previous launchers, the change markers, the guard lock, the Windows
 // aside directory), the incoming file next to the launcher's fixed path and
-// any temp file an interrupted copy left there. Uninstall --purge calls it on
+// any temp file an interrupted copy left there. It also removes the launcher's
+// log that was not sent yet. Uninstall --purge calls it on
 // every OS; missing files are not an error.
 func removeLauncherChangeFiles(p launcherupdate.Paths) error {
-	if _, err := os.Stat(p.Dir()); err == nil {
-		fmt.Printf("Removing %s...\n", p.Dir())
-		if err := os.RemoveAll(p.Dir()); err != nil {
-			return fmt.Errorf("failed to remove launcher change directory: %w", err)
+	for _, dir := range []string{p.Dir(), p.LogDir()} {
+		if _, err := os.Stat(dir); err == nil {
+			fmt.Printf("Removing %s...\n", dir)
+			if err := os.RemoveAll(dir); err != nil {
+				return fmt.Errorf("failed to remove launcher directory: %w", err)
+			}
 		}
 	}
 	for _, incoming := range incomingFiles(p) {

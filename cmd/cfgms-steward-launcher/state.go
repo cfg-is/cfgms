@@ -99,10 +99,8 @@ func (l Layout) PreviousPath() string { return filepath.Join(l.Root, "previous.t
 // steward binary versions.
 func (l Layout) VersionsDir() string { return filepath.Join(l.Root, "versions") }
 
-// LogDir holds the launcher's log until the steward has sent it. It lies in the
-// install root, which only an administrator can write, and not in the log directory:
-// the launcher runs before the steward has checked its data directory.
-func (l Layout) LogDir() string { return filepath.Join(l.Root, "launcher-log") }
+// LogDir holds the launcher's log; see launcherupdate.Paths.LogDir.
+func (l Layout) LogDir() string { return launcherupdate.Paths{Root: l.Root}.LogDir() }
 
 // StewardExeFor returns the path of the steward binary inside the named
 // version directory. The version is the operator-chosen subdirectory

@@ -43,6 +43,14 @@ const (
 	StewardLogFieldGapCount = "log_gap_count"
 )
 
+// The controller sends StewardLogHeader with the value StewardLogHeaderValue at the
+// start of every LogStream. An older controller does not: it would confirm log
+// frames as if they were events, so a steward sends it none.
+const (
+	StewardLogHeader      = "cfgms-steward-log"
+	StewardLogHeaderValue = "1"
+)
+
 // StewardEventSourceField names what an event is about. An event with
 // StewardEventSourceRepairFlush carries part of a local log file that a repair is
 // about to delete; its time is that of the repair, not that of the text.

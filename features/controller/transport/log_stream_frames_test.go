@@ -309,7 +309,7 @@ func TestClockOffset(t *testing.T) {
 // Each tenant learns only of its own part of a gap, and a gap that is sent again adds
 // nothing.
 func TestAssignTenants_GapOverMoves(t *testing.T) {
-	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	start := time.Now().UTC().Truncate(time.Hour).Add(-48 * time.Hour) // the store refuses what is older than its limit
 	at := func(hours int) time.Time { return start.Add(time.Duration(hours) * time.Hour) }
 	tenancy := service.StewardTenancy{Current: "tenant-c", Moves: []business.StewardTenantMove{
 		{FromTenantID: "tenant-a", At: at(10)}, {FromTenantID: "tenant-b", At: at(20)},

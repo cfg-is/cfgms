@@ -13,12 +13,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestUninstallPurgesRegistrationToken checks, syntactically, that each
-// platform manager's Uninstall calls purgeRegistrationToken(purge) exactly once
-// outside any function literal. Uninstall cannot be run unelevated, and the
+// TestUninstallPurges checks, syntactically, that each platform manager's
+// Uninstall calls purgeRegistrationToken(purge) and purgeLogOutbox(purge, ...)
+// exactly once outside any function literal. Uninstall cannot be run unelevated, and the
 // _darwin/_windows files are excluded from a Linux build, so the files are
 // parsed directly.
-func TestUninstallPurgesRegistrationToken(t *testing.T) {
+func TestUninstallPurges(t *testing.T) {
 	managers := []struct{ file, recv string }{
 		{"manager_linux.go", "linuxManager"},
 		{"manager_darwin.go", "darwinManager"},
@@ -45,7 +45,7 @@ func TestUninstallPurgesRegistrationToken(t *testing.T) {
 			}
 			require.NotNil(t, fn, "Uninstall method on %s not found", m.recv)
 
-			calls, inLiteral := 0, 0
+			calls, inLiteral := map[string]int{}, 0
 			var walk func(n ast.Node, lit bool)
 			walk = func(n ast.Node, lit bool) {
 				ast.Inspect(n, func(c ast.Node) bool {
@@ -55,15 +55,15 @@ func TestUninstallPurgesRegistrationToken(t *testing.T) {
 						return false
 					case *ast.CallExpr:
 						id, ok := x.Fun.(*ast.Ident)
-						if !ok || id.Name != "purgeRegistrationToken" {
+						if !ok || (id.Name != "purgeRegistrationToken" && id.Name != "purgeLogOutbox") {
 							return true
 						}
 						if lit {
 							inLiteral++
 						}
-						if len(x.Args) == 1 {
+						if len(x.Args) > 0 {
 							if arg, ok := x.Args[0].(*ast.Ident); ok && arg.Name == "purge" {
-								calls++
+								calls[id.Name]++
 							}
 						}
 					}
@@ -72,7 +72,7 @@ func TestUninstallPurgesRegistrationToken(t *testing.T) {
 			}
 			walk(fn.Body, false)
 
-			assert.Equal(t, 1, calls, "want exactly one purgeRegistrationToken(purge) call")
+			assert.Equal(t, map[string]int{"purgeRegistrationToken": 1, "purgeLogOutbox": 1}, calls)
 			assert.Zero(t, inLiteral, "call must not be inside a function literal")
 		})
 	}

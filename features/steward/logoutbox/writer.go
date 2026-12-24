@@ -10,12 +10,13 @@ import (
 	"fmt"
 	"os"
 	"sync"
+	"time"
 )
 
 // Limits bounds a disk store. A zero value takes the default.
 type Limits struct {
-	// MaxBytes is the most the directory may hold, cursor included. It must be
-	// at least twice SegmentBytes plus 1 KiB.
+	// MaxBytes is the most the directory may hold, all files included. It must
+	// be at least twice SegmentBytes plus 2 KiB.
 	MaxBytes int64
 	// SegmentBytes is the size of one segment, from 1 KiB to 16 MiB. An entry
 	// longer than a quarter of it (or than 256 KiB) is cut.
@@ -27,6 +28,9 @@ const (
 	DefaultMaxBytes     = 16 << 20
 	DefaultSegmentBytes = 1 << 20
 	minSegmentBytes     = 1 << 10
+
+	// maxSkip bounds one Skip, so that the numbers stay valid.
+	maxSkip = maxCounter / 1000
 )
 
 type segment struct {
@@ -62,7 +66,7 @@ func OpenWriter(dir string, limits Limits) (*Writer, error) {
 		limits.SegmentBytes = DefaultSegmentBytes
 	}
 	if limits.SegmentBytes < minSegmentBytes || limits.SegmentBytes > maxSegmentBytes ||
-		limits.MaxBytes-cursorReserve < 2*limits.SegmentBytes {
+		limits.MaxBytes-fixedReserve < 2*limits.SegmentBytes {
 		return nil, fmt.Errorf("logoutbox: invalid limits: %d bytes in segments of %d", limits.MaxBytes, limits.SegmentBytes)
 	}
 	if err := prepareDir(dir); err != nil {
@@ -101,8 +105,8 @@ func (w *Writer) load() error {
 	// read. Writing below the cursor would hide entries from the reader, so go
 	// to a segment past it. Numbering also continues from the cursor.
 	c := readCursor(w.dir)
-	w.seq = max(w.seq, c.Seq)
-	if c.Segment > w.lastN {
+	w.seq = max(w.seq, usable(c.Seq), w.loadDrops())
+	if usable(c.Segment) > w.lastN {
 		w.lastN, continuable = c.Segment, false
 	}
 	if continuable && (c.Segment != w.lastN || c.Offset <= w.segments[len(w.segments)-1].size) {
@@ -114,12 +118,29 @@ func (w *Writer) load() error {
 	return nil
 }
 
+// loadDrops returns the number of the last entry that an earlier writer lost, and
+// makes the drops file when there is no valid one. A failure must not keep the log
+// from the disk: the file is tried again at the next loss.
+func (w *Writer) loadDrops() uint64 {
+	lost, ok := readDrops(w.dir)
+	if !ok {
+		_ = createDrops(w.dir, drops{Epoch: w.epoch})
+	}
+	return lost.Seq
+}
+
 func (w *Writer) loadSegments() error {
 	numbers, err := listSegments(w.dir)
 	if err != nil {
 		return err
 	}
 	for _, n := range numbers {
+		if usable(n) == 0 {
+			// Not from a writer. The reader reads in the order of the names, so it
+			// would wait there and never see a new segment.
+			_ = os.Remove(segmentPath(w.dir, n))
+			continue
+		}
 		w.lastN = n
 		info, err := os.Lstat(segmentPath(w.dir, n))
 		if err != nil || !info.Mode().IsRegular() {
@@ -161,7 +182,7 @@ func (w *Writer) continueLast() {
 	last.size = info.Size()
 }
 
-// scanSegment returns the sequence number of the last valid line, and whether
+// scanSegment returns the last sequence number that can be continued, and whether
 // the segment is empty or ends in a newline.
 func scanSegment(path string) (seq uint64, complete, ok bool) {
 	f, _, err := openFile(path, openRead)
@@ -180,7 +201,7 @@ func scanSegment(path string) (seq uint64, complete, ok bool) {
 			return seq, complete, true
 		}
 		complete = done
-		if r, valid := decodeRecord(line); done && valid {
+		if r, valid := decodeRecord(line); done && valid && usable(r.Seq) != 0 {
 			seq = r.Seq
 		}
 	}
@@ -198,7 +219,7 @@ func (w *Writer) Append(e Entry) error {
 	limit := int(min(w.limits.SegmentBytes/4, maxLineBytes))
 	line, err := encodeRecord(record{Epoch: w.epoch, Seq: w.seq, Entry: e}, limit)
 	if err != nil {
-		return w.drop(err)
+		return w.drop(e.Time, err)
 	}
 	need := int64(len(line))
 
@@ -206,35 +227,54 @@ func (w *Writer) Append(e Entry) error {
 		w.closeSegment()
 	}
 	if !w.evict(need) {
-		return w.drop(errors.New("no room: an old segment cannot be removed"))
+		return w.drop(e.Time, errors.New("no room: an old segment cannot be removed"))
 	}
 	if w.f == nil {
 		if err := w.newSegment(); err != nil {
-			return w.drop(err)
+			return w.drop(e.Time, err)
 		}
 	}
 	n, err := w.f.Write(line)
 	w.segments[len(w.segments)-1].size += int64(n)
 	w.total += int64(n)
 	if err != nil {
-		// Never append after a partial line.
+		w.cutBack(int64(n))
 		w.closeSegment()
-		return w.drop(err)
+		return w.drop(e.Time, err)
 	}
 	return nil
 }
 
-func (w *Writer) drop(cause error) error {
-	w.dropped++
-	return fmt.Errorf("%w: %w", ErrDropped, cause)
+// cutBack removes the n bytes of a partial line from the open segment, so that the
+// reader does not count it beside the loss. Where it fails the line stays, and
+// nothing is ever appended after it.
+func (w *Writer) cutBack(n int64) {
+	last := &w.segments[len(w.segments)-1]
+	if n == 0 || w.f.Truncate(last.size-n) != nil {
+		return
+	}
+	last.size -= n
+	w.total -= n
 }
 
-// Skip records that count entries were lost before the next one: the reader
-// reports them as a Gap.
+// drop records that the entry numbered w.seq, logged at the given time, is lost.
+func (w *Writer) drop(at time.Time, cause error) error {
+	w.dropped++
+	return errors.Join(fmt.Errorf("%w: %w", ErrDropped, cause), w.saveDrops(at))
+}
+
+// Skip records that count entries were lost: the reader reports them as a Gap. It
+// also works after Close, as long as no other Writer has the directory.
 func (w *Writer) Skip(count uint64) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.seq += min(count, maxCounter)
+	if count == 0 {
+		return
+	}
+	w.seq += min(count, maxSkip)
+	// When this fails the loss is still known from the numbering, unless the
+	// process ends before the next entry.
+	_ = w.saveDrops(time.Now())
 }
 
 // Dropped is the number of entries this writer could not store.
@@ -247,7 +287,7 @@ func (w *Writer) Dropped() uint64 {
 // evict removes the oldest segments until need more bytes fit. The open segment
 // is never removed.
 func (w *Writer) evict(need int64) bool {
-	for w.total+need+cursorReserve > w.limits.MaxBytes {
+	for w.total+need+fixedReserve > w.limits.MaxBytes {
 		if len(w.segments) == 0 || (w.f != nil && len(w.segments) == 1) {
 			return false
 		}

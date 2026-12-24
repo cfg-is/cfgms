@@ -53,7 +53,7 @@ func TestPlantedFiles(t *testing.T) {
 			target := filepath.Join(t.TempDir(), "victim")
 			require.NoError(t, os.WriteFile(target, []byte(line), 0o600))
 			place(t, target, segmentPath(dir, 1))
-			place(t, target, filepath.Join(dir, cursorTempName))
+			place(t, target, filepath.Join(dir, tempName))
 
 			w := openW(t, dir, small)
 			appendRange(t, w, 1, 2)
@@ -80,4 +80,77 @@ func TestLinkedCursorIsNotFollowed(t *testing.T) {
 	require.NoError(t, os.WriteFile(other, []byte(`{"segment":1,"offset":100000,"seq":99}`), 0o600))
 	require.NoError(t, os.Symlink(other, filepath.Join(dir, cursorName)))
 	assert.Equal(t, messages(1, 2), drain(t, openR(t, dir)))
+}
+
+// Files and directories of another user are refused: that user could change them
+// at any time.
+func TestForeignOwnerIsRefused(t *testing.T) {
+	file, dir := "/etc/passwd", "/etc" // of root
+	if os.Geteuid() == 0 {
+		dir = t.TempDir()
+		file = filepath.Join(dir, "f")
+		require.NoError(t, os.WriteFile(file, nil, 0o600))
+		require.NoError(t, os.Chown(file, 1, 1))
+		require.NoError(t, os.Chown(dir, 1, 1))
+	}
+	_, _, err := openFile(file, openRead)
+	assert.ErrorIs(t, err, errUnsafeFile)
+	assert.ErrorContains(t, prepareDir(dir), "belongs to another user")
+	_, err = OpenReader(dir, ReaderOptions{ReadOnly: true})
+	assert.ErrorContains(t, err, "belongs to another user")
+}
+
+// What was read before an error is returned beside it. Root can read any file, so
+// for root there is no error and nothing is missing.
+func TestNextReturnsWhatItReadBeforeAnError(t *testing.T) {
+	dir := t.TempDir()
+	w, r := openW(t, dir, small), openR(t, dir)
+	n := 0
+	for len(segments(t, dir)) < 2 {
+		n++
+		appendRange(t, w, n, n)
+	}
+	require.NoError(t, os.Chmod(segments(t, dir)[1], 0))
+	items, err := r.Next(100)
+	var got []string
+	for _, it := range items {
+		got = append(got, label(it))
+	}
+	if os.Geteuid() == 0 {
+		require.NoError(t, err)
+		assert.Equal(t, messages(1, n), got)
+		return
+	}
+	require.ErrorIs(t, err, os.ErrPermission)
+	assert.Equal(t, messages(1, n-1), got)
+}
+
+// limitFileSize makes every write beyond n bytes of a file fail, the one that
+// crosses n after a part of it, until the returned function is called.
+func limitFileSize(t *testing.T, n uint64) (restore func()) {
+	t.Helper()
+	var old syscall.Rlimit
+	require.NoError(t, syscall.Getrlimit(syscall.RLIMIT_FSIZE, &old))
+	low := old
+	low.Cur = n
+	require.NoError(t, syscall.Setrlimit(syscall.RLIMIT_FSIZE, &low))
+	return func() { require.NoError(t, syscall.Setrlimit(syscall.RLIMIT_FSIZE, &old)) }
+}
+
+// A write that fails half way is one lost entry, and stays one when more follow.
+func TestPartialWriteIsOneLoss(t *testing.T) {
+	dir := t.TempDir()
+	w := openW(t, dir, small)
+	appendRange(t, w, 1, 2)
+	restore := limitFileSize(t, uint64(dirSize(t, dir)-dropsBytes+40))
+	err := w.Append(entry(3))
+	restore()
+	require.ErrorIs(t, err, ErrDropped)
+	require.NoError(t, w.Close())
+
+	w = openW(t, dir, small)
+	r := openR(t, dir)
+	assert.Equal(t, []string{"m1", "m2", "gap:1"}, drain(t, r))
+	appendRange(t, w, 4, 4)
+	assert.Equal(t, []string{"m4"}, drain(t, r))
 }

@@ -658,6 +658,7 @@ func TestRemoveLauncherStateFiles_RemovesStateAndLockOnly(t *testing.T) {
 		filepath.Join(root, "launchers", "previous", "cfgms-steward-launcher.exe"),
 		filepath.Join(root, "launchers", "pending.json"),
 		filepath.Join(root, "launchers", "aside", "cfgms-steward-launcher.exe"),
+		filepath.Join(root, "launcher-log", "0000000000000001.log"),
 	} {
 		require.NoError(t, os.MkdirAll(filepath.Dir(f), 0o755))
 		require.NoError(t, os.WriteFile(f, nil, 0o600))

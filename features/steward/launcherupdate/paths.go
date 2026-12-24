@@ -51,6 +51,11 @@ var ErrInvalidVersion = errors.New("launcherupdate: invalid launcher version")
 // Dir is <Root>/launchers.
 func (p Paths) Dir() string { return filepath.Join(p.Root, "launchers") }
 
+// LogDir holds the launcher's log until the steward has sent it. It lies in the
+// install root, which only an administrator can write, and not in the log
+// directory: the launcher runs before the steward has checked its data directory.
+func (p Paths) LogDir() string { return filepath.Join(p.Root, "launcher-log") }
+
 // VersionDir is <Root>/launchers/<version>. The version must be a semantic
 // version (pkg/version.IsSemantic, a leading v allowed) and must not contain a
 // path separator or "..". That rules out every fixed name under launchers/

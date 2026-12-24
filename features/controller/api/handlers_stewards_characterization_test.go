@@ -551,7 +551,7 @@ func TestHandlersStewardsChar_Logs_CrossTenant_404(t *testing.T) {
 func TestHandlersStewardsChar_Logs_FiltersAndScopesToPathSteward(t *testing.T) {
 	server := setupTestServer(t)
 	store := setTestLogStore(t, server)
-	require.NoError(t, server.controllerService.RegisterSteward("char-logs", "tenant-a", "addr", "active"))
+	require.NoError(t, server.controllerService.RegisterSteward("char-logs", "test-tenant", "addr", "active"))
 
 	writeTestStewardEvent(t, store, "char-logs", "INFO", "mine-info", "")
 	writeTestStewardEvent(t, store, "char-logs", "ERROR", "mine-error", "")
@@ -602,7 +602,7 @@ func TestHandlersStewardsChar_UpdateConfig_WithPublisher_ReportsSentRecord(t *te
 func TestHandlersStewardsChar_Logs_LevelAndModuleFiltersApplied(t *testing.T) {
 	server := setupTestServer(t)
 	store := setTestLogStore(t, server)
-	require.NoError(t, server.controllerService.RegisterSteward("char-logs", "tenant-a", "addr", "active"))
+	require.NoError(t, server.controllerService.RegisterSteward("char-logs", "test-tenant", "addr", "active"))
 	writeTestStewardEvent(t, store, "char-logs", "INFO", "info-entry", "")
 	writeTestStewardEvent(t, store, "char-logs", "ERROR", "error-entry", "")
 

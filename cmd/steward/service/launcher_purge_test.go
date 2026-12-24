@@ -61,7 +61,7 @@ func cancelOnly(p launcherupdate.Paths, stopGuard func() error) error {
 	return stopServiceThenCancelLauncherChange(func() {}, nil, p, stopGuard)
 }
 
-// TestRemoveLauncherChangeFiles removes launchers/ and the incoming temp file
+// TestRemoveLauncherChangeFiles removes launchers/, the launcher's log and the incoming temp file
 // and leaves the launcher at the fixed path and every other file alone.
 func TestRemoveLauncherChangeFiles(t *testing.T) {
 	root := t.TempDir()
@@ -76,7 +76,7 @@ func TestRemoveLauncherChangeFiles(t *testing.T) {
 	leftoverTemp := filepath.Join(binDir, p.IncomingTempPrefix()+"123456")
 	unrelated := filepath.Join(binDir, ".cfgms-launcher.other-123")
 	for _, f := range []string{staged, p.PreviousPath(), p.PendingPath(), p.CommitPath(), p.ResultPath(), p.GuardLockPath(),
-		p.IncomingPath(), leftoverTemp, unrelated, p.LauncherPath, filepath.Join(root, "state.json")} {
+		filepath.Join(p.LogDir(), "0000000000000001.log"), p.IncomingPath(), leftoverTemp, unrelated, p.LauncherPath, filepath.Join(root, "state.json")} {
 		require.NoError(t, os.MkdirAll(filepath.Dir(f), 0o755))
 		require.NoError(t, os.WriteFile(f, nil, 0o600))
 	}

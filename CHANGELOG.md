@@ -26,6 +26,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are shown only to who may read every tenant that the steward has had.
   For this the steward record keeps when the steward was moved and from which tenant. Moves from
   before this release are not known.
+- A steward sends its own log to the controller, so `cfg steward logs` and the web console show
+  why a resource failed without access to the device (Epic #7443). While the controller cannot be
+  reached the log waits in a store of at most 16 MiB in `outbox` below `CFGMS_LOG_DIR` and is sent
+  after the reconnect; when the store is full the oldest entries go and the answer shows a gap. A
+  locked steward sends its log too and writes nothing to disk. Known secret values, values of
+  fields and keys that name a secret, and texts with the shape of a credential are removed before
+  an entry is stored. `uninstall --purge` removes the log that waits. Upgrade the controller first: a steward keeps its log until the controller
+  can take it.
+- The launcher keeps a log of the versions it starts, how each one ended and what it rolled back,
+  and the steward sends it to the controller as source `launcher` (Epic #7443). So the reason of a
+  failed upgrade can be read from the controller. The log waits in at most 2 MiB in `launcher-log`
+  below the install root. On Windows the launcher wrote these lines nowhere before.
 - A schedule does not fire again when another controller node takes over the scheduler, for
   example when the leading node restarts (Epic #6490). The node that fires claims the due time
   in the trigger store first (new table `cfgms_trigger_schedule_claims`, migration 022). The

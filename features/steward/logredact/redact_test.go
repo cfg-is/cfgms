@@ -15,15 +15,18 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	mathrand "math/rand/v2"
 	"net/url"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/cfgis/cfgms/pkg/audit"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/registration"
 	"github.com/cfgis/cfgms/pkg/session"
@@ -140,6 +143,7 @@ func TestShapes(t *testing.T) {
 		"pem unfinished":  {"loaded " + block[:len(block)-40], body[:40]},
 		"bearer":          {"header was Bearer " + opaque + " (rejected)", opaque},
 		"bearer short":    {"sent bearer a1b2c3", "a1b2c3"},
+		"two schemes":     {"tried Basic Bearer " + opaque, opaque},
 		"basic":           {"sent Basic " + basic, basic},
 		"dpop":            {"sent DPoP " + opaque, opaque},
 		"jwt":             {"assertion " + jwt + " expired", jwt[len(jwt)-40:]},
@@ -302,5 +306,244 @@ func TestKeyRulesBehindTheQuickTest(t *testing.T) {
 	r := New()
 	for _, s := range []string{"PASSWORD=hunter22", "Auth: abc123def", "naïve paſſword=hunter22"} {
 		assert.Contains(t, r.String(s), Placeholder, s)
+	}
+}
+
+// inString is s as it stands inside a JSON string.
+func inString(t testing.TB, s string) string {
+	t.Helper()
+	quoted, err := json.Marshal(s)
+	require.NoError(t, err)
+	return string(quoted[1 : len(quoted)-1])
+}
+
+func TestEscapedJSON(t *testing.T) {
+	secret := "made up, \"" + hex.EncodeToString(random(t, 8)) + `\` + "\" tail" + hex.EncodeToString(random(t, 4)) + `\`
+	body, err := json.Marshal(map[string]string{"api-key": secret, "password": secret, "user": "x"})
+	require.NoError(t, err)
+	want := `{"api-key":"[REDACTED]","password":"[REDACTED]","user":"x"}`
+	r := New()
+	text := string(body)
+	for level := range 5 {
+		assert.Equal(t, `body "`+want+`" refused`, r.String(`body "`+text+`" refused`), "level %d", level)
+		text, want = inString(t, text), inString(t, want)
+	}
+
+	for in, want := range map[string]string{
+		`{\"password\":\"made-up\"}`:                `{\"password\":\"[REDACTED]\"}`,
+		`{\"password\" : \"made-up\", \"a\":1}`:     `{\"password\" : \"[REDACTED]\", \"a\":1}`,
+		`{\"token\":12345678,\"a\":1}`:              `{\"token\":[REDACTED],\"a\":1}`,
+		`{"password":"made-up"} was refused`:        `{"password":"[REDACTED]"} was refused`,
+		`{'password': 'made, up'}`:                  `{'password': '[REDACTED]'}`,
+		`X-Api-Key: made-up`:                        `X-Api-Key: [REDACTED]`,
+		`{\"password\":\"made, up`:                  `{\"password\":\"[REDACTED]`,
+		`{\"password\":\"made, up[truncated]`:       `{\"password\":\"[REDACTED]`,
+		`{\"user\":\"x\",\"note\":\"no password\"}`: `{\"user\":\"x\",\"note\":\"no password\"}`,
+	} {
+		assert.Equal(t, want, r.String(in), in)
+	}
+}
+
+func TestListsAndObjects(t *testing.T) {
+	r := New()
+	for in, want := range map[string]string{
+		`{"token":["made-up","other, one"],"a":1}`:              `{"token":[REDACTED],"a":1}`,
+		`{\"token\":[\"made]up\",\"b\"],\"a\":1}`:               `{\"token\":[REDACTED],\"a\":1}`,
+		`{"password":{"old":"made}up","new":["b"]},"user":"x"}`: `{"password":[REDACTED],"user":"x"}`,
+		`tokens=[made up] sent to 3 hosts, done`:                `tokens=[REDACTED], done`,
+		`"token":["made-up","cut[truncated]`:                    `"token":[REDACTED]`,
+		`{"token":[\\a,"b"],"c":1}`:                             `{"token":[REDACTED],"c":1}`,
+	} {
+		got := r.String(in)
+		assert.Equal(t, want, got)
+		assert.Equal(t, got, r.String(got), "twice")
+	}
+}
+
+func TestCommandLines(t *testing.T) {
+	r := New()
+	for in, want := range map[string]string{
+		`tool --password value`:                       `tool --password [REDACTED]`,
+		`--api-key value --user x`:                    `--api-key [REDACTED] --user x`,
+		`tool --api-key=value`:                        `tool --api-key=[REDACTED]`,
+		`setup.exe -Password value -Name x`:           `setup.exe -Password [REDACTED] -Name x`,
+		`setup.exe /password value /quiet`:            `setup.exe /password [REDACTED] /quiet`,
+		`tool --password "two words" --user x`:        `tool --password "[REDACTED]" --user x`,
+		`tool --password 'two "words' x`:              `tool --password '[REDACTED]' x`,
+		`tool --password two\ words x`:                `tool --password [REDACTED] x`,
+		`"cmd":"tool --token \"two words\" x"`:        `"cmd":"tool --token \"[REDACTED]\" x"`,
+		`tool --password "two words, unfinished`:      `tool --password "[REDACTED]`,
+		`args ["--password" "two words" "x"]`:         `args ["--password" "[REDACTED]" "x"]`,
+		`["--password","two words","x"]`:              `["--password","[REDACTED]","x"]`,
+		`[\"--password\",\"two words\",\"x\"]`:        `[\"--password\",\"[REDACTED]\",\"x\"]`,
+		`tool --secret -9f3a2`:                        `tool --secret [REDACTED]`,
+		"tool --secret \\\n  value -v":                "tool --secret \\\n  [REDACTED] -v",
+		`-Password (ConvertTo-SecureString "x y") -v`: `-Password [REDACTED] -v`,
+		`tool --password value, then --token other`:   `tool --password [REDACTED] then --token [REDACTED]`,
+		`tool --password --token value`:               `tool --password --token [REDACTED]`,
+	} {
+		assert.Equal(t, want, r.String(in), in)
+	}
+	for _, s := range []string{
+		"the password was changed",
+		"token file missing",
+		"password reset - token renewed",
+		"tool --password --user x",
+		"tool -Password -Name x",
+		"setup.exe /password /quiet",
+		"tool --password",
+		"tool --password ",
+		"the --token flag is required",
+		"--password is required and --api-key must be set",
+		`unknown option "--token" in the service definition`,
+		"flag provided but not defined: -token\nUsage of tool",
+		"tool --author someone --name x",
+		"tool --user x --verbose value",
+		"POST /token gave status 400",
+		`Get "https://host.test/oauth/token": context deadline exceeded`,
+		"open /etc/acme-corp/token now",
+		"pre-password phase",
+	} {
+		assert.Equal(t, s, r.String(s))
+	}
+}
+
+func TestCutText(t *testing.T) {
+	secret := password(t)
+	r := New()
+	r.AddSecret(secret)
+	const limit = 1024
+	cutAfter := func(value string, keep int) string {
+		return logging.SanitizeLogValue(strings.Repeat(". ", limit)[:limit-keep] + value + strings.Repeat(" .", limit))
+	}
+	for keep := minCutSecret; keep < len(secret); keep++ {
+		got := r.String(cutAfter(secret, keep))
+		assert.True(t, strings.HasSuffix(got, " "+Placeholder+cutMark) || strings.HasSuffix(got, "."+Placeholder+cutMark),
+			"%d: %s", keep, got[limit-keep-8:])
+	}
+	quoted := strconv.Quote(secret)[1:]
+	assert.NotContains(t, r.String(cutAfter(quoted, 20)), quoted[:4])
+	assert.Equal(t, "a "+Placeholder+cutMark+" b", r.String("a "+secret[:9]+cutMark+" b"), "in the middle of a text")
+	assert.Equal(t, "a "+secret[:3]+cutMark, r.String("a "+secret[:3]+cutMark), "too little to tell")
+	assert.Equal(t, "a "+secret[:9], r.String("a "+secret[:9]), "not a cut text")
+
+	overlapping := New()
+	overlapping.AddSecret("abcdefgh")
+	overlapping.AddSecret("efghijkl")
+	assert.Equal(t, "<"+Placeholder+cutMark, overlapping.String("<abcdefghij"+cutMark))
+
+	jwt := "eyJ" + base64.RawURLEncoding.EncodeToString(random(t, 12)) + ".eyJ" + hex.EncodeToString(random(t, 8))
+	for name, token := range map[string]string{
+		"session":      "aB3" + base64.RawURLEncoding.EncodeToString(random(t, 24)),
+		"no digit":     "qWxZvKjPlMtR",
+		"registration": "k7" + strings.ToLower(hex.EncodeToString(random(t, 8))),
+		"letters":      strings.Repeat("kqzvx", 4),
+		"grant":        "cfgag_" + hex.EncodeToString(random(t, 5)),
+		"jwt":          jwt,
+		"two words":    "Token12_" + hex.EncodeToString(random(t, 8)),
+	} {
+		got := r.String("using " + token + cutMark)
+		assert.True(t, strings.HasSuffix(got, Placeholder+cutMark), "%s: %s", name, got)
+		assert.NotContains(t, got, token[len(token)-8:], name)
+	}
+
+	scheme, user := "https://", "admin"
+	assert.Equal(t, "dial "+scheme+Placeholder+cutMark, r.String("dial "+scheme+user+":m4de"+cutMark))
+	for _, s := range []string{
+		"failed to install the package" + cutMark,
+		"see docs/steward-registration" + cutMark,
+		"registration" + cutMark,
+		"open /var/log/acme-corp/steward.log" + cutMark,
+		"dial " + scheme + "host.test:84" + cutMark,
+		"dial " + scheme + "[fe80::1]:84" + cutMark,
+		"dial " + scheme + "host.te" + cutMark,
+		"at 2026-01-01" + cutMark,
+		"----------------" + cutMark,
+		cutMark,
+	} {
+		assert.Equal(t, s, r.String(s))
+	}
+}
+
+// Whatever pkg/audit removes from a text is removed here too.
+func TestNoLessThanTheAuditRules(t *testing.T) {
+	const value = "made-up-value"
+	r := New()
+	for _, key := range audit.RedactedKeys {
+		for _, format := range []string{
+			"%s=%s", "%s: %s", "x_%s_y = %s", `{"%s":"%s"}`, `"my_%s" : "a \"%s\""`, "%s:\n%s", "%s=a b %s,c", `%s="a, %s`,
+		} {
+			for _, name := range []string{key, strings.ToUpper(key)} {
+				in := fmt.Sprintf(format, name, value)
+				got := r.String(in)
+				assert.Contains(t, got, Placeholder, in)
+				assert.NotContains(t, got, value, in)
+			}
+		}
+	}
+	assert.Equal(t, map[string]string{"X-Api-Key": Placeholder}, r.Fields(map[string]string{"X-Api-Key": value}))
+}
+
+func TestPlaceholderIsNotASecret(t *testing.T) {
+	r := New()
+	r.AddSecret("REDACTED")
+	r.AddSecret("truncated")
+	assert.Equal(t, "password="+Placeholder, r.String("password=x"))
+	assert.Equal(t, "a "+cutMark, r.String("a "+cutMark))
+}
+
+// An entry is redacted when it is stored and again when it is sent.
+func TestRedactingTwice(t *testing.T) {
+	const secret = "kmade-up-0a1b2c3d"
+	r := New()
+	r.AddSecret(secret)
+	r.AddSecret(secret[8:] + "-more")
+	parts := []string{
+		"password", "Token", "api-key", "auth", "x", "--password", "-Token", "/secret", "--user", "open", "failed", "EOF",
+		"=", ":", ": ", " ", " ", ",", "\n", `"`, `\"`, `\\\"`, `'`, `\`, "(", ")", "[", "]", "{", "}", "@", "/", ".", "_", "-",
+		"://", "https://", "Bearer ", "Basic ", "eyJhbGci.eyJz.c2ln", "cfgag_ab12_xyz", cutMark, Placeholder,
+		"-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----", "aB3dE5fG7hJ9", "abcdefghijklmnopqrstuvwxyz",
+		strings.Repeat("aB3-", 11)[:43], secret, secret[:6], secret[8:], "é",
+	}
+	rng := mathrand.New(mathrand.NewPCG(7443, 1)) // #nosec G404 -- picks test inputs, the same in every run
+	for range 5000 {
+		var in strings.Builder
+		for range 2 + rng.IntN(9) {
+			in.WriteString(parts[rng.IntN(len(parts))])
+		}
+		once := r.String(in.String())
+		require.Equal(t, once, r.String(once), "input %q", in.String())
+	}
+
+	fields := r.Any(map[string]interface{}{
+		"list": []any{"password: x", map[string]any{"secret": "x", "b": `{"token":"x"}`}, "--token x", "y"},
+		"body": `{"password":"x","a":"b"} refused`,
+	})
+	assert.Equal(t, fields, r.Fields(fields))
+}
+
+// 16 times the text must not take anywhere near 256 times as long. Each unit
+// makes one of the scans start over many times.
+func TestLinearTime(t *testing.T) {
+	r := New()
+	r.AddSecret("made-up-registered-value")
+	took := func(unit string, size int) time.Duration {
+		in := strings.Repeat(unit, size/len(unit)+1)
+		start := time.Now()
+		r.String(in)
+		return time.Since(start)
+	}
+	const small = 8 << 10
+	for _, unit := range []string{
+		"token: failed x ", `token=\"`, "--token -a ", "--token (", "a://b:c@", "made-up-" + cutMark,
+		`token=[\\`, `token=["`, "token=[a] ",
+	} {
+		// A pause of the machine makes a run longer, never shorter: the best of
+		// several runs counts.
+		short, long := took(unit, small), took(unit, 16*small)
+		for attempt := 0; attempt < 20 && long >= 50*short; attempt++ {
+			long = min(long, took(unit, 16*small))
+		}
+		assert.Less(t, long, 50*short, "%q", unit)
 	}
 }

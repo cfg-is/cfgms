@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -30,6 +31,7 @@ const (
 	logShipTimeout   = 30 * time.Second
 	logMarkInterval  = 5 * time.Minute
 	logMarkSafetyGap = time.Second
+	logHeaderWait    = 10 * time.Second
 
 	componentLogShipper = "log_shipper"
 )
@@ -37,6 +39,10 @@ const (
 // errLogsNotConfirmed is returned when the controller confirmed fewer frames
 // than it was sent. The frames are sent again.
 var errLogsNotConfirmed = errors.New("the controller did not confirm every log entry")
+
+// errLogsNotTaken is returned when the controller does not say that it takes log
+// frames. An older one would confirm them as events and store no log.
+var errLogsNotTaken = errors.New("the controller does not take the steward's log")
 
 // errLogStore marks a failure of a store on this host, not of the link.
 var errLogStore = errors.New("log store")
@@ -51,6 +57,8 @@ type LogSource struct {
 	Present func() bool
 }
 
+func (src LogSource) absent() bool { return src.Present != nil && !src.Present() }
+
 // LogShipperConfig configures a LogShipper. Zero durations take the defaults.
 type LogShipperConfig struct {
 	Sources []LogSource
@@ -62,6 +70,7 @@ type LogShipperConfig struct {
 	Interval     time.Duration // between looks at the stores
 	Pause        time.Duration // between batches of a backlog
 	MarkInterval time.Duration // between watermarks of a quiet log
+	HeaderWait   time.Duration // for the controller to say that it takes logs
 }
 
 // LogShipper sends the logs stored on this host to the controller over
@@ -75,6 +84,7 @@ type LogShipper struct {
 	epoch    string
 	seq      uint64
 	lastMark map[string]time.Time
+	unbound  map[string]bool // sources whose owner could not be stored
 	attempt  int
 }
 
@@ -95,6 +105,9 @@ func NewLogShipper(cfg LogShipperConfig) (*LogShipper, error) {
 	if cfg.MarkInterval <= 0 {
 		cfg.MarkInterval = logMarkInterval
 	}
+	if cfg.HeaderWait <= 0 {
+		cfg.HeaderWait = logHeaderWait
+	}
 	id := make([]byte, 8)
 	if _, err := rand.Read(id); err != nil {
 		return nil, fmt.Errorf("log shipper: %w", err)
@@ -104,6 +117,7 @@ func NewLogShipper(cfg LogShipperConfig) (*LogShipper, error) {
 		slot:     make(chan struct{}, 1),
 		epoch:    hex.EncodeToString(id),
 		lastMark: make(map[string]time.Time),
+		unbound:  make(map[string]bool),
 	}, nil
 }
 
@@ -124,24 +138,40 @@ func (s *LogShipper) Run(ctx context.Context, clientSrc func() transportpb.Stewa
 			more, err = s.pass(ctx, clientSrc(), stewardID)
 			return err
 		})
-		wait := s.cfg.Interval
-		switch {
-		case ctx.Err() != nil:
+		if ctx.Err() != nil {
 			return
-		case err != nil:
+		}
+		if err != nil {
 			s.noteFailure(err)
-			wait = max(s.cfg.Pause, emitterBackoff(max(s.attempt-1, 0)))
-		default:
+		} else {
 			s.noteSuccess()
-			if more {
-				wait = s.cfg.Pause
-			}
 		}
-		select {
-		case <-ctx.Done():
+		if !sleepOrDone(ctx, s.untilNextPass(more, err)) {
 			return
-		case <-time.After(wait):
 		}
+	}
+}
+
+// untilNextPass is the wait after a pass. A failure on the link takes longer each
+// time. One of a store does not: the other entries go out as usual.
+func (s *LogShipper) untilNextPass(more bool, err error) time.Duration {
+	switch {
+	case err != nil && !errors.Is(err, errLogStore):
+		return max(s.cfg.Pause, emitterBackoff(max(s.attempt-1, 0)))
+	case more:
+		return s.cfg.Pause
+	default:
+		return s.cfg.Interval
+	}
+}
+
+// sleepOrDone waits for d. It returns false when ctx ended first.
+func sleepOrDone(ctx context.Context, d time.Duration) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(d):
+		return true
 	}
 }
 
@@ -165,60 +195,94 @@ func (s *LogShipper) noteSuccess() {
 	s.attempt = 0
 }
 
-// pass sends at most one batch of every source. more reports that a source has
-// entries left. A store that cannot be read does not hold up the others.
+// pass sends at most one batch of every source, with a pause after each, so that
+// two of them stay below the controller's limit together. more reports that a
+// source has entries left. A store that cannot be read does not hold up the others.
 func (s *LogShipper) pass(ctx context.Context, client transportpb.StewardTransportClient, stewardID string) (more bool, err error) {
 	if client == nil {
 		return false, errNoClient
 	}
 	var storeErr error
+	pause := false
 	for _, src := range s.cfg.Sources {
-		if src.Present != nil && !src.Present() {
+		if src.absent() {
 			continue
 		}
-		full, err := s.shipSource(ctx, client, stewardID, src)
-		if errors.Is(err, errLogStore) {
-			storeErr = errors.Join(storeErr, err)
-			continue
+		if pause && !sleepOrDone(ctx, s.cfg.Pause) {
+			return false, ctx.Err()
 		}
-		if err != nil {
+		sent, err := s.shipSource(ctx, client, stewardID, src)
+		if err != nil && !errors.Is(err, errLogStore) {
 			return false, err
 		}
-		more = more || full
+		storeErr = errors.Join(storeErr, err)
+		pause = sent > 0
+		more = more || sent == logShipBatch-1
 	}
 	return more, storeErr
 }
 
-// shipSource sends one batch of src. full reports that the batch was full, so
-// more may be waiting.
-func (s *LogShipper) shipSource(ctx context.Context, client transportpb.StewardTransportClient, stewardID string, src LogSource) (full bool, err error) {
-	observed := time.Now()
-	items, err := src.Store.Next(logShipBatch - 1)
-	if err != nil {
-		return false, fmt.Errorf("%w: read %s: %w", errLogStore, src.Name, err)
+// bind tells the store of src whose log it is, so that the log of an earlier
+// identity of this host is not sent as the one of stewardID. It takes effect also
+// when the store reports an error; that is only logged, once.
+func (s *LogShipper) bind(src LogSource, stewardID string) {
+	err := src.Store.Bind(stewardID)
+	if errors.Is(err, logoutbox.ErrDiscarded) {
+		s.cfg.Logger.Info("The log kept for the controller starts anew because this steward has a new identity", "log", src.Name)
+		return
 	}
-	if len(items) == 0 && time.Since(s.lastMark[src.Name]) < s.cfg.MarkInterval {
-		return false, nil
+	if err != nil && !s.unbound[src.Name] {
+		s.cfg.Logger.Warn("The owner of the log kept for the controller could not be stored", "log", src.Name,
+			"error", logging.SanitizeLogValue(err.Error()))
 	}
-	full = len(items) == logShipBatch-1
-	if err := s.send(ctx, client, stewardID, src.Name, items, through(items, full, observed)); err != nil {
-		return false, err
-	}
-	s.lastMark[src.Name] = observed
-	if len(items) == 0 {
-		return false, nil
-	}
-	if err := src.Store.Commit(items[len(items)-1]); err != nil {
-		return false, fmt.Errorf("%w: commit %s: %w", errLogStore, src.Name, err)
-	}
-	return full, nil
+	s.unbound[src.Name] = err != nil
 }
 
-// through is the time up to which the log is complete once items are stored.
-// With the store read to its end that is the moment of reading, less a margin
-// for an entry that had its time but was not stored yet.
-func through(items []logoutbox.Item, full bool, observed time.Time) time.Time {
-	if !full {
+// shipSource sends one batch of src and returns how many items the controller
+// confirmed. When the store cannot be read to the end, what it returned is sent
+// without a watermark, because more may be missing.
+func (s *LogShipper) shipSource(ctx context.Context, client transportpb.StewardTransportClient, stewardID string, src LogSource) (sent int, err error) {
+	s.bind(src, stewardID)
+	observed := time.Now()
+	items, readErr := src.Store.Next(logShipBatch - 1)
+	var mark time.Time
+	if readErr != nil {
+		readErr = fmt.Errorf("%w: read %s: %w", errLogStore, src.Name, readErr)
+	} else {
+		mark = s.markDue(src.Name, items, observed)
+	}
+	if len(items) == 0 && mark.IsZero() {
+		return 0, readErr
+	}
+	if err := s.send(ctx, client, stewardID, src.Name, items, mark); err != nil {
+		return 0, err
+	}
+	if !mark.IsZero() {
+		s.lastMark[src.Name] = observed
+	}
+	if len(items) == 0 {
+		return 0, nil
+	}
+	if err := src.Store.Commit(items[len(items)-1]); err != nil {
+		readErr = errors.Join(readErr, fmt.Errorf("%w: commit %s: %w", errLogStore, src.Name, err))
+	}
+	return len(items), readErr
+}
+
+// markDue is the watermark that goes with items. For no items it is zero as long
+// as the last one is recent.
+func (s *LogShipper) markDue(source string, items []logoutbox.Item, observed time.Time) time.Time {
+	if len(items) == 0 && time.Since(s.lastMark[source]) < s.cfg.MarkInterval {
+		return time.Time{}
+	}
+	return through(items, observed)
+}
+
+// through is the time up to which the log is complete once items are stored; zero
+// when that is not known. With the store read to its end it is the moment of
+// reading, less a margin for an entry that had its time but was not stored yet.
+func through(items []logoutbox.Item, observed time.Time) time.Time {
+	if len(items) < logShipBatch-1 {
 		return observed.Add(-logMarkSafetyGap)
 	}
 	last := items[len(items)-1]
@@ -228,12 +292,32 @@ func through(items []logoutbox.Item, full bool, observed time.Time) time.Time {
 	return last.Entry.Time
 }
 
-// send delivers items and a watermark over one LogStream and returns nil only
-// when the controller confirmed all of them.
+// openStream opens a LogStream and waits, for a bounded time, until the controller
+// said that it takes log frames. cancel ends ctx.
+func (s *LogShipper) openStream(ctx context.Context, cancel context.CancelFunc, client transportpb.StewardTransportClient) (transportpb.StewardTransport_LogStreamClient, error) {
+	stream, err := client.LogStream(ctx)
+	if err != nil {
+		return nil, err
+	}
+	timer := time.AfterFunc(s.cfg.HeaderWait, cancel)
+	header, err := stream.Header()
+	timer.Stop()
+	if slices.Contains(header.Get(logging.StewardLogHeader), logging.StewardLogHeaderValue) {
+		return stream, nil
+	}
+	if err == nil {
+		// Refused, or an older controller: the reason comes with the response.
+		_, err = stream.CloseAndRecv()
+	}
+	return nil, errors.Join(errLogsNotTaken, err)
+}
+
+// send delivers items, and a watermark unless mark is zero, over one LogStream. It
+// returns nil only when the controller confirmed all of them.
 func (s *LogShipper) send(ctx context.Context, client transportpb.StewardTransportClient, stewardID, source string, items []logoutbox.Item, mark time.Time) error {
 	ctx, cancel := context.WithTimeout(ctx, logShipTimeout)
 	defer cancel()
-	stream, err := client.LogStream(ctx)
+	stream, err := s.openStream(ctx, cancel, client)
 	if err != nil {
 		return err
 	}
@@ -241,8 +325,10 @@ func (s *LogShipper) send(ctx context.Context, client transportpb.StewardTranspo
 	for _, item := range items {
 		frames = append(frames, s.frame(item))
 	}
-	s.seq++
-	frames = append(frames, watermark(mark, s.epoch, s.seq))
+	if !mark.IsZero() {
+		s.seq++
+		frames = append(frames, watermark(mark, s.epoch, s.seq))
+	}
 	for _, f := range frames {
 		f.StewardId = stewardID
 		f.Fields[logging.StewardLogFieldSource] = source

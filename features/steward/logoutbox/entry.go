@@ -26,7 +26,8 @@ type Entry struct {
 
 // Gap stands for entries that are missing from the store. From is the time of
 // the last entry before the gap (zero when there is none), To the time of the
-// first entry after it.
+// first entry after it, or of the last one lost when nothing follows. Count is 0
+// when it is not known how many there are.
 type Gap struct {
 	From  time.Time
 	To    time.Time
@@ -54,18 +55,27 @@ type Appender interface {
 
 // Source is the reading side of a store.
 type Source interface {
-	// Next returns up to max items after the cursor without moving it.
+	// Next returns up to max items after the cursor without moving it. With an
+	// error it still returns the items it read before it; more may be missing.
 	Next(max int) ([]Item, error)
 	// Commit moves the cursor past item. It never moves the cursor back.
 	Commit(item Item) error
 	// Pending reports whether Next has anything to return.
 	Pending() bool
+	// Bind says whose log this is. The first owner takes what is stored; another
+	// one never gets it: it is discarded, and Bind returns ErrDiscarded once.
+	// Bind takes effect also when it returns an error, except that a store it
+	// could not clear yet returns nothing. Call it again until it returns nil.
+	Bind(owner string) error
 }
 
 var (
 	// ErrDropped is returned by Append when the entry could not be stored within
 	// the size limit. The reader sees it as part of a Gap.
 	ErrDropped = errors.New("logoutbox: entry dropped")
+	// ErrDiscarded is returned by Bind when it removed the entries of another
+	// owner. It is not a failure.
+	ErrDiscarded = errors.New("logoutbox: the entries of another owner were discarded")
 	// ErrClosed is returned by Append after Close.
 	ErrClosed = errors.New("logoutbox: writer is closed")
 )
@@ -75,7 +85,10 @@ const (
 	maxEpochBytes = 64
 	// maxCounter bounds numbers taken from files, so that adding to them cannot
 	// overflow or outgrow the 16-digit segment name.
-	maxCounter    = 1e15
+	maxCounter = 1e15
+	// maxStored is the highest number from a file that a writer continues from.
+	// A higher one is not from this package; it would leave no room to go on.
+	maxStored     = maxCounter / 2
 	truncatedMark = "[truncated]"
 )
 
@@ -100,9 +113,7 @@ func marshalLine(v any) ([]byte, error) {
 // entry the short strings are capped, then fields are removed, then the message
 // is cut.
 func encodeRecord(r record, limit int) ([]byte, error) {
-	if y := r.Time.Year(); y < 0 || y > 9999 {
-		r.Time = time.Now().UTC()
-	}
+	r.Time = storable(r.Time)
 	line, err := marshalLine(r)
 	if err != nil || len(line) <= limit {
 		return line, err
@@ -117,6 +128,22 @@ func encodeRecord(r record, limit int) ([]byte, error) {
 		return nil, err
 	}
 	return fitMessage(r, original, limit)
+}
+
+// storable returns t, or the present when JSON cannot hold the year of t.
+func storable(t time.Time) time.Time {
+	if y := t.Year(); y < 0 || y > 9999 {
+		return time.Now().UTC()
+	}
+	return t
+}
+
+// usable returns n, or 0 when a writer cannot continue from it.
+func usable(n uint64) uint64 {
+	if n > maxStored {
+		return 0
+	}
+	return n
 }
 
 // trimFields returns a copy of r's fields, the largest removed until the line

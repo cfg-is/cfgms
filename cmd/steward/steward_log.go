@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/cfgis/cfgms/features/steward/client"
 	"github.com/cfgis/cfgms/features/steward/logoutbox"
@@ -19,10 +20,6 @@ import (
 	secretsif "github.com/cfgis/cfgms/pkg/secrets/interfaces"
 	"github.com/cfgis/cfgms/pkg/version"
 )
-
-// outboxDirName is the directory below CFGMS_LOG_DIR that holds what the
-// controller does not have yet.
-const outboxDirName = "outbox"
 
 // stewardLog keeps what this process logs until the controller has it. Secrets
 // are removed before an entry is kept.
@@ -37,6 +34,7 @@ const outboxDirName = "outbox"
 type stewardLog struct {
 	redactor *logredact.Redactor
 	dir      string // "" when CFGMS_LOG_DIR is not set: memory only
+	started  time.Time
 
 	memory *logoutbox.Memory
 
@@ -44,20 +42,27 @@ type stewardLog struct {
 	// file access. It is taken after reading.
 	writing sync.RWMutex
 	disk    *logoutbox.Writer
+	closed  bool // entries are only counted, as lost
 
-	reading  sync.Mutex
-	reader   *logoutbox.Reader
-	lastDisk *logoutbox.Item // the last item of the disk store Next returned
-	sender   *client.LogShipper
+	reading sync.Mutex
+	reader  *logoutbox.Reader
+	owner   string // the steward the log is sent for; "" until Bind
+	sender  *client.LogShipper
+
+	// What the last Next returned: the last item of each store, and whether the
+	// gap ahead of the entries in memory was among them.
+	lastDisk, lastMemory *logoutbox.Item
+	startGapReturned     bool
+	startGapSent         bool
 }
 
 var _ logoutbox.Source = (*stewardLog)(nil)
 
 // newStewardLog returns a keeper that writes below logDir once openDisk is called.
 func newStewardLog(logDir string) *stewardLog {
-	s := &stewardLog{redactor: logredact.New(), memory: logoutbox.NewMemory(0)}
+	s := &stewardLog{redactor: logredact.New(), memory: logoutbox.NewMemory(0), started: time.Now().UTC()}
 	if logDir != "" {
-		s.dir = filepath.Join(logDir, outboxDirName, logging.StewardLogSourceSteward)
+		s.dir = filepath.Join(logDir, logoutbox.DirName, logging.StewardLogSourceSteward)
 	}
 	return s
 }
@@ -86,11 +91,14 @@ func (s *stewardLog) keep(e *interfaces.LogEntry) {
 	}
 	s.writing.RLock()
 	defer s.writing.RUnlock()
-	if s.disk != nil {
+	switch {
+	case s.disk == nil:
+		_ = s.memory.Append(entry)
+	case s.closed:
+		s.disk.Skip(1)
+	default:
 		_ = s.disk.Append(entry)
-		return
 	}
-	_ = s.memory.Append(entry)
 }
 
 // openDisk moves the log to disk. The caller has checked that the log directory
@@ -114,11 +122,26 @@ func (s *stewardLog) openDisk() error {
 	if err != nil {
 		return errors.Join(err, w.Close())
 	}
+	if err := bindDisk(r, s.owner); err != nil {
+		return errors.Join(err, w.Close())
+	}
 	if err := s.moveTo(w, r); err != nil {
 		return errors.Join(err, w.Close())
 	}
 	s.disk, s.reader = w, r
 	return nil
+}
+
+// bindDisk makes owner the one r reads for. What it discards is not an error.
+func bindDisk(r *logoutbox.Reader, owner string) error {
+	if owner == "" {
+		return nil
+	}
+	err := r.Bind(owner)
+	if errors.Is(err, logoutbox.ErrDiscarded) {
+		err = r.Bind(owner)
+	}
+	return err
 }
 
 // moveTo brings what a locked start left behind to the disk store: how far the
@@ -149,60 +172,126 @@ func (s *stewardLog) moveTo(w *logoutbox.Writer, r *logoutbox.Reader) error {
 	}
 }
 
-// close ends the disk store. What it holds is sent by the next run.
+// close ends the disk store. What it holds is sent by the next run. What is logged
+// from now on is not kept, but counted, so that it shows up as a gap.
 func (s *stewardLog) close() {
 	if s == nil {
 		return
 	}
 	s.writing.Lock()
 	defer s.writing.Unlock()
+	s.closed = true
 	if s.disk != nil {
 		_ = s.disk.Close() // nothing is buffered in the process
 	}
 }
 
-// Next returns the entries on disk, then those in memory.
+// openForReading opens what an earlier run left on disk, without writing, while
+// this run may not write there. The caller holds reading.
+func (s *stewardLog) openForReading() error {
+	if s.reader != nil || s.dir == "" {
+		return nil
+	}
+	r, err := logoutbox.OpenReader(s.dir, logoutbox.ReaderOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	s.reader = r
+	return bindDisk(r, s.owner)
+}
+
+// Bind says which steward the log is sent for.
+func (s *stewardLog) Bind(owner string) error {
+	s.reading.Lock()
+	defer s.reading.Unlock()
+	// Opened before the owner is set, so that this call reports what it discards.
+	errs := []error{s.openForReading()}
+	s.owner = owner
+	errs = append(errs, s.memory.Bind(owner))
+	if s.reader != nil {
+		errs = append(errs, s.reader.Bind(owner))
+	}
+	return errors.Join(errs...)
+}
+
+// Next returns what is on disk. While this run may not write to the disk, its own
+// entries are in memory and go first: what lies on disk may be planted, and must
+// not hold them up. An error of one store does not hide the items of the other.
 func (s *stewardLog) Next(limit int) ([]logoutbox.Item, error) {
 	s.reading.Lock()
 	defer s.reading.Unlock()
-	var items []logoutbox.Item
-	if s.reader != nil {
-		var err error
-		if items, err = s.reader.Next(limit); err != nil {
-			return nil, err
-		}
+	s.lastDisk, s.lastMemory, s.startGapReturned = nil, nil, false
+	if s.writes() {
+		return s.nextOnDisk(limit)
 	}
-	s.lastDisk = nil
+	// One place is left for the disk. A full batch then ends with an item from
+	// there, and its time, up to which the log is reported complete, is not after
+	// that of anything still on disk.
+	own, err := s.nextInMemory(limit - 1)
+	stored, diskErr := s.nextOnDisk(limit - len(own))
+	if len(stored) == 0 && diskErr == nil {
+		own, err = s.nextInMemory(limit)
+	}
+	return append(own, stored...), errors.Join(err, diskErr)
+}
+
+// writes reports whether entries go to the disk.
+func (s *stewardLog) writes() bool {
+	s.writing.RLock()
+	defer s.writing.RUnlock()
+	return s.disk != nil
+}
+
+func (s *stewardLog) nextOnDisk(limit int) ([]logoutbox.Item, error) {
+	if err := s.openForReading(); err != nil || s.reader == nil {
+		return nil, err
+	}
+	items, err := s.reader.Next(limit)
 	if n := len(items); n > 0 {
 		s.lastDisk = &items[n-1]
 	}
-	if len(items) >= limit {
-		return items, nil
-	}
-	rest, err := s.memory.Next(limit - len(items))
-	return append(items, rest...), err
+	return items, err
 }
 
-// Commit marks item, the last one Next returned, and all before it as sent.
-func (s *stewardLog) Commit(item logoutbox.Item) error {
+// nextInMemory returns entries in memory. Ahead of the first ones it puts a gap of
+// unknown size: an earlier run may have kept its log in memory too, and lost it.
+func (s *stewardLog) nextInMemory(limit int) ([]logoutbox.Item, error) {
+	items, err := s.memory.Next(limit)
+	if len(items) == 0 {
+		return items, err
+	}
+	if !s.startGapSent {
+		// No entry has the number 0, so the gap has its own identity.
+		gap := logoutbox.Item{Gap: &logoutbox.Gap{To: s.started}, Epoch: items[0].Epoch}
+		items = append([]logoutbox.Item{gap}, items...)[:min(limit, len(items)+1)]
+		s.startGapReturned = true
+	}
+	if last := &items[len(items)-1]; last.Seq > 0 {
+		s.lastMemory = last
+	}
+	return items, err
+}
+
+// Commit marks everything the last Next returned as sent; item is the last of it.
+func (s *stewardLog) Commit(logoutbox.Item) error {
 	s.reading.Lock()
 	defer s.reading.Unlock()
-	onDisk := s.lastDisk != nil && s.lastDisk.Epoch == item.Epoch && s.lastDisk.Seq == item.Seq
+	s.startGapSent = s.startGapSent || s.startGapReturned
+	var errs []error
 	if s.lastDisk != nil {
-		if err := s.reader.Commit(*s.lastDisk); err != nil {
-			return err
-		}
+		errs = append(errs, s.reader.Commit(*s.lastDisk))
 	}
-	if onDisk {
-		return nil
+	if s.lastMemory != nil {
+		errs = append(errs, s.memory.Commit(*s.lastMemory))
 	}
-	return s.memory.Commit(item)
+	return errors.Join(errs...)
 }
 
 // Pending reports whether anything is left to send.
 func (s *stewardLog) Pending() bool {
-	items, err := s.Next(1)
-	return err == nil && len(items) > 0
+	s.reading.Lock()
+	defer s.reading.Unlock()
+	return s.memory.Pending() || (s.openForReading() == nil && s.reader != nil && s.reader.Pending())
 }
 
 // redact removes secrets again just before an entry is sent, with the values
@@ -213,8 +302,7 @@ func (s *stewardLog) redact(e logoutbox.Entry) logoutbox.Entry {
 	return e
 }
 
-// shipper returns the one shipper of this process. A steward that started locked
-// has no disk store yet; its earlier entries are then read without writing.
+// shipper returns the one shipper of this process.
 func (s *stewardLog) shipper(logger logging.Logger) *client.LogShipper {
 	if s == nil {
 		return nil
@@ -223,12 +311,6 @@ func (s *stewardLog) shipper(logger logging.Logger) *client.LogShipper {
 	defer s.reading.Unlock()
 	if s.sender != nil {
 		return s.sender
-	}
-	if s.reader == nil && s.dir != "" {
-		r, err := logoutbox.OpenReader(s.dir, logoutbox.ReaderOptions{ReadOnly: true})
-		if err == nil {
-			s.reader = r
-		}
 	}
 	sources := []client.LogSource{{Name: logging.StewardLogSourceSteward, Store: s}}
 	if launcher := launcherLogSource(logger); launcher != nil {

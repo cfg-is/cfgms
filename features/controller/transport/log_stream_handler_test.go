@@ -34,6 +34,7 @@ type testLogStream struct {
 	ctx     context.Context
 	recvErr error
 	before  func(pos int) // runs before the entry at pos is received
+	header  metadata.MD   // sent before the first entry was received
 }
 
 func newTestLogStream(ctx context.Context, entries ...*transportpb.LogEntry) *testLogStream {
@@ -60,12 +61,17 @@ func (s *testLogStream) SendAndClose(resp *transportpb.LogStreamResponse) error 
 	return nil
 }
 
-func (s *testLogStream) SetHeader(metadata.MD) error  { return nil }
-func (s *testLogStream) SendHeader(metadata.MD) error { return nil }
-func (s *testLogStream) SetTrailer(metadata.MD)       {}
-func (s *testLogStream) Context() context.Context     { return s.ctx }
-func (s *testLogStream) SendMsg(interface{}) error    { return nil }
-func (s *testLogStream) RecvMsg(interface{}) error    { return nil }
+func (s *testLogStream) SetHeader(metadata.MD) error { return nil }
+func (s *testLogStream) SendHeader(md metadata.MD) error {
+	if s.pos == 0 {
+		s.header = md
+	}
+	return nil
+}
+func (s *testLogStream) SetTrailer(metadata.MD)    {}
+func (s *testLogStream) Context() context.Context  { return s.ctx }
+func (s *testLogStream) SendMsg(interface{}) error { return nil }
+func (s *testLogStream) RecvMsg(interface{}) error { return nil }
 
 // Compile-time check.
 var _ grpc.ClientStreamingServer[transportpb.LogEntry, transportpb.LogStreamResponse] = (*testLogStream)(nil)
@@ -102,6 +108,15 @@ func heldEntries(t *testing.T, store timeseries.LogStore, stewardID string) []ti
 // ---------------------------------------------------------------------------
 // Acceptance-criteria tests (Issue #2140)
 // ---------------------------------------------------------------------------
+
+// A steward sends its log only to a controller that says in the header that it
+// understands log frames, and says so before it waits for the first one.
+func TestLogStreamHandler_SendsTheLogHeaderFirst(t *testing.T) {
+	stream := newTestLogStream(peerContextWithCA(t, newTestCA(t), "s1"), testFrame("event", nil))
+	h := newTestLogStreamHandler(t, newTestLogStore(t), DefaultLogStreamConfig(), "s1")
+	require.NoError(t, h.HandleGRPC(stream))
+	assert.Equal(t, []string{logging.StewardLogHeaderValue}, stream.header.Get(logging.StewardLogHeader))
+}
 
 // TestLogStreamHandler_CNMismatch_Rejected verifies that a LogEntry whose
 // StewardID differs from the mTLS peer CN is rejected with PermissionDenied
