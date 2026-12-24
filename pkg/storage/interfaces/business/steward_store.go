@@ -211,14 +211,15 @@ type StewardRecord struct {
 }
 
 // StewardTenantMove is one tenant move of a steward: it belonged to
-// FromTenantID until At.
+// FromTenantID until At. An empty FromTenantID means that the tenant is not known.
 type StewardTenantMove struct {
 	FromTenantID string    `json:"from_tenant_id"`
 	At           time.Time `json:"at"`
 }
 
 // maxStewardTenantMoves bounds the history so that a record cannot grow without
-// limit. TenantAt cannot see past the oldest move that is kept.
+// limit. When older moves are dropped, the oldest one that is kept names no tenant
+// that was left.
 const maxStewardTenantMoves = 100
 
 // TenantAt returns the tenant the steward belonged to at time t.
@@ -245,6 +246,8 @@ func AppendStewardTenantMove(moves []StewardTenantMove, from, to string, at time
 	moves = append(moves, StewardTenantMove{FromTenantID: from, At: at})
 	if extra := len(moves) - maxStewardTenantMoves; extra > 0 {
 		moves = moves[extra:]
+		// Where the steward was before the first move that is kept is no longer known.
+		moves[0].FromTenantID = ""
 	}
 	return moves
 }

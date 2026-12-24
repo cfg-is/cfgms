@@ -43,6 +43,14 @@ const (
 	StewardLogFieldGapCount = "log_gap_count"
 )
 
+// StewardEventSourceField names what an event is about. An event with
+// StewardEventSourceRepairFlush carries part of a local log file that a repair is
+// about to delete; its time is that of the repair, not that of the text.
+const (
+	StewardEventSourceField       = "source"
+	StewardEventSourceRepairFlush = "repair_flush"
+)
+
 // Values of StewardLogFieldKind.
 const (
 	StewardLogKindEntry     = "entry"

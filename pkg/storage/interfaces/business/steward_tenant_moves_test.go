@@ -53,7 +53,8 @@ func TestAppendStewardTenantMove_KeepsNewest100(t *testing.T) {
 		moves = AppendStewardTenantMove(moves, fmt.Sprintf("t%d", i), fmt.Sprintf("t%d", i+1), start.Add(time.Duration(i)*time.Minute))
 	}
 	require.Len(t, moves, 100)
-	assert.Equal(t, "t5", moves[0].FromTenantID)
+	assert.Empty(t, moves[0].FromTenantID, "time before the first move that is kept belonged to more than one tenant")
+	assert.Equal(t, "t6", moves[1].FromTenantID)
 	assert.Equal(t, "t104", moves[99].FromTenantID)
 }
 

@@ -18,7 +18,7 @@ import (
 // tenant that anybody has, not to the new one.
 func TestStewardTenancy_MoveFromNoKnownTenant(t *testing.T) {
 	store := pkgtesting.SetupTestStorage(t).GetStewardStore()
-	movedAt := time.Now().Add(-time.Hour).UTC().Truncate(time.Millisecond)
+	movedAt := time.Now().Add(-time.Hour).UTC()
 	require.NoError(t, store.RegisterSteward(t.Context(), &business.StewardRecord{
 		ID: "s1", TenantID: "tenant-b", Status: business.StewardStatusRegistered,
 		TenantMoves: []business.StewardTenantMove{{At: movedAt}},
@@ -30,9 +30,9 @@ func TestStewardTenancy_MoveFromNoKnownTenant(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.Equal(t, "tenant-b", tenancy.Current)
-	assert.Equal(t, unknownStewardTenant, tenancy.At(movedAt.Add(-time.Second)))
-	assert.Equal(t, unknownStewardTenant, tenancy.AtUnknownTime())
-	assert.Equal(t, "tenant-b", tenancy.At(movedAt))
+	assert.Equal(t, UnknownStewardTenant, tenancy.At(movedAt.Add(-time.Hour)))
+	assert.Equal(t, UnknownStewardTenant, tenancy.AtUnknownTime())
+	assert.Equal(t, "tenant-b", tenancy.At(movedAt.Add(StewardMoveMargin+time.Second)))
 }
 
 func TestStewardTenancy_Between(t *testing.T) {

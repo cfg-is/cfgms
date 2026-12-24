@@ -1227,21 +1227,35 @@ type StewardTenancy struct {
 	Moves   []business.StewardTenantMove
 }
 
-// unknownStewardTenant stands for the tenant that a steward left when its record named
-// none. It is no valid tenant ID, so no tenant's people read what is kept under it.
-const unknownStewardTenant = "?"
+// UnknownStewardTenant stands for the tenant of a steward when it is not certain which
+// one it was. It is no valid tenant ID: only who may read every tenant that the steward
+// has had may read what is kept under it.
+const UnknownStewardTenant = "?"
 
-// At returns the tenant the steward belonged to at time t.
+// StewardMoveMargin is how long before and after a move it is not certain on which side
+// of it the steward's clock puts an entry.
+const StewardMoveMargin = 5 * time.Minute
+
+// At returns the tenant for an entry that the steward wrote at time t by its clock.
 func (t StewardTenancy) At(at time.Time) string {
+	for _, move := range t.Moves {
+		if at.Sub(move.At).Abs() < StewardMoveMargin {
+			return UnknownStewardTenant
+		}
+	}
+	return t.exactlyAt(at)
+}
+
+func (t StewardTenancy) exactlyAt(at time.Time) string {
 	record := business.StewardRecord{TenantID: t.Current, TenantMoves: t.Moves}
 	return record.TenantAt(at)
 }
 
-// AtUnknownTime returns the tenant for an entry whose time is not known. After a move
-// that is the tenant before it: the entry may be older than the move.
+// AtUnknownTime returns the tenant for an entry when it is not known at what time it
+// was written.
 func (t StewardTenancy) AtUnknownTime() string {
-	if n := len(t.Moves); n > 0 {
-		return t.Moves[n-1].FromTenantID
+	if len(t.Moves) > 0 {
+		return UnknownStewardTenant
 	}
 	return t.Current
 }
@@ -1266,7 +1280,7 @@ func (t StewardTenancy) Between(from, to time.Time) []StewardTenure {
 		tenures = append(tenures, StewardTenure{TenantID: move.FromTenantID, From: from, To: move.At})
 		from = move.At
 	}
-	return append(tenures, StewardTenure{TenantID: t.At(from), From: from, To: to})
+	return append(tenures, StewardTenure{TenantID: t.exactlyAt(from), From: from, To: to})
 }
 
 // StewardTenancy reads the tenancy of a steward from its record, so a move made on
@@ -1304,7 +1318,7 @@ func (s *ControllerService) durableStewardTenancy(ctx context.Context, stewardID
 			tenancy.Moves = slices.Clone(rec.TenantMoves)
 			for i := range tenancy.Moves {
 				if tenancy.Moves[i].FromTenantID == "" {
-					tenancy.Moves[i].FromTenantID = unknownStewardTenant
+					tenancy.Moves[i].FromTenantID = UnknownStewardTenant
 				}
 			}
 		}

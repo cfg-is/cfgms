@@ -22,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   after the steward is moved to another tenant and also for an entry that arrives after the move
   (Epic #7443). Who may read only the new tenant gets the entries from after the move;
   `withheld_before` in the answer, a line in `cfg steward logs` and one in the web console say so.
+  Entries from the five minutes around a move, and others that cannot be assigned with certainty,
+  are shown only to who may read every tenant that the steward has had.
   For this the steward record keeps when the steward was moved and from which tenant. Moves from
   before this release are not known.
 - A schedule does not fire again when another controller node takes over the scheduler, for
