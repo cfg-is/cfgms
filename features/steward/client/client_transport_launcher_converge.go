@@ -388,7 +388,7 @@ func (s *launcherConvergeState) warnOnce(kind, value string) bool {
 // a halt or another version accepted meanwhile ends it, a later fetch of the
 // same declaration whose apply did not start a run does not.
 func (c *TransportClient) startLauncherConvergence(newer bool, desiredLauncherVersion string, allowLauncherDowngrade bool) {
-	if desiredLauncherVersion == "" || !newer {
+	if desiredLauncherVersion == "" || !newer || c.reportOnly.Load() {
 		return
 	}
 	run := c.launcherConverge.runSeq.Add(1)
