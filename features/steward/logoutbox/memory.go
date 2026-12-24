@@ -22,6 +22,7 @@ type Memory struct {
 	entries []memoryEntry
 	cur     cursor
 	closed  bool
+	owner   string
 }
 
 type memoryEntry struct {
@@ -116,6 +117,26 @@ func (m *Memory) Commit(item Item) error {
 		m.pop()
 	}
 	return nil
+}
+
+// Bind says whose log this is; see Source.
+func (m *Memory) Bind(owner string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if owner == "" {
+		return errors.New("logoutbox: an owner is required")
+	}
+	previous := m.owner
+	m.owner = owner
+	if previous == "" || previous == owner {
+		return nil
+	}
+	m.cur = cursor{Epoch: m.epoch, Seq: m.seq}
+	if len(m.entries) == 0 {
+		return nil
+	}
+	m.entries, m.used = nil, 0
+	return ErrDiscarded
 }
 
 // Pending reports whether anything is unread.

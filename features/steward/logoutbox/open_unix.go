@@ -17,12 +17,14 @@ type openMode int
 const (
 	openRead openMode = iota
 	openAppend
+	openUpdate // write in place
 	openCreate
 )
 
 // openFile opens path without following a link and checks on the handle that it
-// is a regular file. openAppend also refuses a file with more than one name, so
-// a planted hard link is never written to. openCreate fails on an existing name.
+// is a regular file of this process's user. openAppend and openUpdate also refuse
+// a file with more than one name, so a planted hard link is never written to.
+// openCreate fails on an existing name.
 //
 // pkg/security has a similar no-follow open, not exported; this one also needs
 // O_NONBLOCK, so that a planted FIFO cannot block.
@@ -31,6 +33,8 @@ func openFile(path string, mode openMode) (*os.File, os.FileInfo, error) {
 	switch mode {
 	case openAppend:
 		flag = os.O_WRONLY | os.O_APPEND
+	case openUpdate:
+		flag = os.O_WRONLY
 	case openCreate:
 		flag = os.O_WRONLY | os.O_APPEND | os.O_CREATE | os.O_EXCL
 	}
@@ -60,14 +64,21 @@ func openError(path string, err error) error {
 }
 
 func acceptable(info os.FileInfo, mode openMode) bool {
-	if !info.Mode().IsRegular() {
+	if !info.Mode().IsRegular() || !isOurs(info) {
 		return false
 	}
-	if mode != openAppend {
+	if mode != openAppend && mode != openUpdate {
 		return true
 	}
 	st, ok := info.Sys().(*syscall.Stat_t)
 	return ok && uint64(st.Nlink) == 1 //nolint:unconvert // Nlink is narrower on some platforms
+}
+
+// isOurs reports whether info is owned by the user this process runs as. Another
+// user could change the file, or the names in the directory, at any time.
+func isOurs(info os.FileInfo) bool {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	return ok && int64(st.Uid) == int64(os.Geteuid())
 }
 
 // prepareDir creates dir for the owner only.
@@ -75,15 +86,30 @@ func prepareDir(dir string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
+	if err := checkDir(dir); err != nil {
+		return err
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if info.Mode().Perm() != 0o700 {
+		return os.Chmod(dir, 0o700) // #nosec G302 -- a directory needs its search bit
+	}
+	return nil
+}
+
+// checkDir refuses a name that is not a directory of this process's user.
+func checkDir(dir string) error {
 	info, err := os.Lstat(dir)
 	if err != nil {
 		return err
 	}
 	if !info.IsDir() {
-		return fmt.Errorf("logoutbox: %s is not a directory", dir)
+		return fmt.Errorf("%s is not a directory", dir)
 	}
-	if info.Mode().Perm() != 0o700 {
-		return os.Chmod(dir, 0o700) // #nosec G302 -- a directory needs its search bit
+	if !isOurs(info) {
+		return fmt.Errorf("%s belongs to another user", dir)
 	}
 	return nil
 }

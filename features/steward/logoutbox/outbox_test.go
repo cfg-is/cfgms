@@ -417,7 +417,7 @@ func TestCorruptCursorStartsAtTheOldest(t *testing.T) {
 	for name, content := range map[string]string{
 		"garbage": "{{{", "empty": "", "negative": `{"segment":1,"offset":-4}`,
 		"huge segment": `{"segment":18446744073709551615}`, "unknown field": `{"segment":1,"x":1}`,
-		"oversized": strings.Repeat(" ", maxCursorBytes+1) + "{}",
+		"oversized": strings.Repeat(" ", maxSmallBytes+1) + "{}",
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
