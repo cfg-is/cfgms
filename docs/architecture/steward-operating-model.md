@@ -905,6 +905,13 @@ sends it over `LogStream` while it is connected. The local log files stay as the
   controller applies its own rules before it stores the entry. A secret that a program
   prints as free text, that did not come from the secret store and has no recognisable
   form cannot be recognised.
+- **Launcher log.** The launcher keeps its own log in `launcher-log` below its install root,
+  at most 2 MiB: which steward version it started, how that ended, commits, rollbacks and its
+  own faults. The steward sends it like its own log, with the same removal of secrets. The
+  install root is used because the launcher runs before the data directory is checked. What
+  the launcher logs while no steward runs is sent by the next one that connects. A launcher
+  that predates this keeps no log for the controller; the answer then says that the
+  controller has not received it.
 - **Locked steward.** A steward that starts locked writes nothing to its data directory. It
   keeps its log in memory, and sends it and what an earlier run left in the store over the
   report-only link. One that is locked while it runs goes on as before.

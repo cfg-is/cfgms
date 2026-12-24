@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/cfgis/cfgms/features/steward/logoutbox"
 	"github.com/cfgis/cfgms/pkg/version"
 )
 
@@ -55,6 +56,10 @@ type Supervisor struct {
 	// service-manager log captures the child output.
 	Stdout io.Writer
 	Stderr io.Writer
+
+	// Log keeps the launcher's own log for the controller; the steward sends it.
+	// Nil keeps none. It lies in Layout.LogDir, which the steward is told.
+	Log logoutbox.Appender
 
 	// ExtraArgs are appended to the child's argv after argv[0]. Production
 	// callers set it from --child-args, which the OS service definition fills
@@ -174,7 +179,7 @@ func (s *Supervisor) runServiceRegistrationRepair(ctx context.Context, interval 
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			check(s.Stderr)
+			check(warnWriter{s})
 		}
 	}
 }
@@ -221,6 +226,8 @@ type superviseLoop struct {
 // Returns nil on context cancellation.
 func (s *Supervisor) Supervise(ctx context.Context) error {
 	s.normalize()
+	s.logf(levelInfo, "launcher %s started", version.Short())
+	defer s.logf(levelInfo, "launcher stopped")
 	s.cacheLauncherHash()
 
 	// The repair goroutine stops when Supervise returns (any path).
@@ -285,9 +292,7 @@ func (s *Supervisor) startServiceRegistrationRepair(ctx context.Context) context
 func (s *Supervisor) normalize() {
 	if kept, dropped := dropLegacyRegtoken(s.ExtraArgs); dropped {
 		s.ExtraArgs = kept
-		if s.Stderr != nil {
-			_, _ = fmt.Fprintln(s.Stderr, legacyTokenDroppedMessage)
-		}
+		s.logLine(levelWarn, legacyTokenDroppedMessage)
 	}
 	if s.clock == nil {
 		s.clock = realClock{}
@@ -315,9 +320,9 @@ func (l *superviseLoop) retryAfter() {
 	l.backoff = min(l.backoff*2, maxRestartBackoff)
 }
 
-// fault reports a supervision fault to Stderr and backs off before retrying.
+// fault logs a supervision fault and backs off before retrying.
 func (l *superviseLoop) fault(err error) {
-	_, _ = fmt.Fprintln(l.s.Stderr, err.Error())
+	l.s.logLine(levelError, err.Error())
 	l.retryAfter()
 }
 
@@ -350,8 +355,10 @@ func (l *superviseLoop) resolveChild() (current, exe string, ok bool) {
 // the binary that ran is the recorded known-good one.
 func (s *Supervisor) runChild(ctx context.Context, current, exe string) childRun {
 	started := s.clock.Now()
+	s.logf(levelInfo, "starting steward version %q", current)
 	exitErr := s.execOnce(ctx, current, exe)
 	ranFor := s.clock.Since(started)
+	s.logExit(current, ranFor, exitErr)
 
 	// Compute the binary hash AFTER the child exits. Hashing before exec
 	// would delay the child launch on every restart — for a large binary
@@ -439,7 +446,7 @@ func (s *Supervisor) classifyCancelledRun(run childRun) childOutcome {
 	// nothing, and the rollback-suppression guarantee for known-good versions
 	// (Issue #2033) is indistinguishable from a silent crash.
 	if run.isKnownGood {
-		_, _ = fmt.Fprintf(s.Stderr, "launcher: version %q is known-good — fast exit (ran %s) coincided with shutdown; rollback suppressed, exiting cleanly\n", run.current, run.ranFor)
+		s.logf(levelWarn, "version %q is known-good — fast exit (ran %s) coincided with shutdown; rollback suppressed, exiting cleanly", run.current, run.ranFor)
 		return outcomeShutdown
 	}
 	// This looks like a real upgrade failure that happened to coincide with a
@@ -474,14 +481,15 @@ func (s *Supervisor) commitVersion(version, exe string) {
 	// its own commit marker does not depend on it.
 	s.writeLauncherCommit()
 	if lockErr != nil {
-		_, _ = fmt.Fprintf(s.Stderr, "launcher: commit version %q: %v\n", version, lockErr)
+		s.logf(levelError, "commit version %q: %v", version, lockErr)
 		return
 	}
 	if !committed {
 		return
 	}
+	s.logf(levelInfo, "steward version %q committed", version)
 	if flagErr := s.writeFlagFile("upgrade-committed", version); flagErr != nil {
-		_, _ = fmt.Fprintf(s.Stderr, "launcher: write upgrade-committed flag: %v\n", flagErr)
+		s.logf(levelError, "write upgrade-committed flag: %v", flagErr)
 	}
 }
 
@@ -491,10 +499,10 @@ func (s *Supervisor) commitLocked(version, hash string, hashErr error) bool {
 	ps, loadErr := s.Layout.loadState()
 	switch {
 	case loadErr != nil:
-		_, _ = fmt.Fprintf(s.Stderr, "launcher: load state for counter reset: %v\n", loadErr)
+		s.logf(levelError, "load state for counter reset: %v", loadErr)
 		return false
 	case ps.Current != version:
-		_, _ = fmt.Fprintf(s.Stderr, "launcher: version %q ran past the startup window but current is now %q — not committing\n", version, ps.Current)
+		s.logf(levelWarn, "version %q ran past the startup window but current is now %q — not committing", version, ps.Current)
 		return false
 	default:
 		ps.ConsecutiveFailures = 0
@@ -504,11 +512,11 @@ func (s *Supervisor) commitLocked(version, hash string, hashErr error) bool {
 			ps.KnownGoodHash = hash
 		}
 		if saveErr := s.Layout.saveState(ps); saveErr != nil {
-			_, _ = fmt.Fprintf(s.Stderr, "launcher: save state after commit: %v\n", saveErr)
+			s.logf(levelError, "save state after commit: %v", saveErr)
 		}
 	}
 	if _, pruneErr := pruneVersions(s.Layout.VersionsDir(), version, s.RetentionPolicy, s.clock.Now()); pruneErr != nil {
-		_, _ = fmt.Fprintf(s.Stderr, "launcher: retention prune: %v\n", pruneErr)
+		s.logf(levelError, "retention prune: %v", pruneErr)
 	}
 	return true
 }
@@ -522,14 +530,14 @@ func (l *superviseLoop) recordFailure(run childRun) {
 		if ps, loadErr := s.Layout.loadState(); loadErr == nil {
 			ps.ConsecutiveFailures++
 			if saveErr := s.Layout.saveState(ps); saveErr != nil {
-				_, _ = fmt.Fprintf(s.Stderr, "launcher: save state on failure: %v\n", saveErr)
+				s.logf(levelError, "save state on failure: %v", saveErr)
 			}
 		} else {
-			_, _ = fmt.Fprintf(s.Stderr, "launcher: load state for failure counter: %v\n", loadErr)
+			s.logf(levelError, "load state for failure counter: %v", loadErr)
 		}
 		return nil
 	}); err != nil {
-		_, _ = fmt.Fprintf(s.Stderr, "launcher: record failure: %v\n", err)
+		s.logf(levelError, "record failure: %v", err)
 	}
 
 	// A child that ran past the startup window was healthy for a while, so
@@ -545,7 +553,7 @@ func (l *superviseLoop) recordFailure(run childRun) {
 // with backoff — never rolled back (Issue #2033).
 func (l *superviseLoop) handleRestartInPlace(run childRun) {
 	l.recordFailure(run)
-	_, _ = fmt.Fprintf(l.s.Stderr, "launcher: version %q is known-good — restarting in place after failure (ran %s); rollback suppressed\n", run.current, run.ranFor)
+	l.s.logf(levelWarn, "version %q is known-good — restarting in place after failure (ran %s); rollback suppressed", run.current, run.ranFor)
 	l.retryAfter()
 }
 
@@ -574,7 +582,7 @@ func (l *superviseLoop) handleRollback(run childRun) {
 	// are rolling back TO (previous), which is the version that reads the flag
 	// once at its next start.
 	if flagErr := s.writeFlagFile("upgrade-rolled-back", previous); flagErr != nil {
-		_, _ = fmt.Fprintf(s.Stderr, "launcher: write upgrade-rolled-back flag: %v\n", flagErr)
+		s.logf(levelError, "write upgrade-rolled-back flag: %v", flagErr)
 	}
 
 	newCurrent, rbErr := s.Layout.Rollback()
@@ -584,7 +592,7 @@ func (l *superviseLoop) handleRollback(run childRun) {
 	}
 	l.rollbacksRemaining--
 	l.backoff = initialRestartBackoff
-	_, _ = fmt.Fprintf(s.Stderr, "launcher: rolled back to version %q after child failure (ran for %s)\n", newCurrent, run.ranFor)
+	s.logf(levelWarn, "rolled back to version %q after child failure (ran for %s)", newCurrent, run.ranFor)
 }
 
 // execOnce runs the child to completion, returning any non-nil error from
@@ -615,6 +623,9 @@ func (s *Supervisor) execOnce(ctx context.Context, current, exe string) error {
 		version.EnvStewardLauncherManaged+"=1",
 		version.EnvStewardLauncherChild+"=1",
 		version.EnvLauncherVersion+"="+version.Short())
+	if s.Log != nil {
+		cmd.Env = append(cmd.Env, version.EnvLauncherLogDir+"="+s.Layout.LogDir())
+	}
 	if err := cmd.Start(); err != nil {
 		// exec.Cmd.Start declines to fork when ctx is already done and returns
 		// ctx.Err() unchanged. Tag that case so the supervise loop can tell it

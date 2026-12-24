@@ -41,14 +41,14 @@ func (s *Supervisor) writeLauncherCommit() {
 	p := launcherupdate.Paths{Root: s.Layout.Root}
 	pending, err := launcherupdate.ReadPending(p)
 	if err != nil {
-		_, _ = fmt.Fprintf(s.Stderr, "launcher: read pending launcher change: %v\n", err)
+		s.logf(levelError, "read pending launcher change: %v", err)
 		return
 	}
 	if pending == nil {
 		return
 	}
 	if s.launcherHashErr != nil {
-		_, _ = fmt.Fprintf(s.Stderr, "launcher: write launcher commit marker: hash own executable: %v\n", s.launcherHashErr)
+		s.logf(levelError, "write launcher commit marker: hash own executable: %v", s.launcherHashErr)
 		return
 	}
 	// Wall-clock time, not s.clock: the guard compares it with times it took
@@ -58,6 +58,6 @@ func (s *Supervisor) writeLauncherCommit() {
 		Version:     version.Short(),
 		CommittedAt: time.Now(),
 	}); err != nil {
-		_, _ = fmt.Fprintf(s.Stderr, "launcher: write launcher commit marker: %v\n", err)
+		s.logf(levelError, "write launcher commit marker: %v", err)
 	}
 }

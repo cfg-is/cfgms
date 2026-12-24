@@ -24,6 +24,7 @@ import (
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/logging/interfaces"
 	secretsif "github.com/cfgis/cfgms/pkg/secrets/interfaces"
+	"github.com/cfgis/cfgms/pkg/version"
 )
 
 func (s *roServer) shippedFrames() []*transportpb.LogEntry {
@@ -295,6 +296,43 @@ func TestStewardLog_ReleaseContinuesWhereTheLockedRunStopped(t *testing.T) {
 	require.NoError(t, s.openDisk())
 	t.Cleanup(s.close)
 	assert.Equal(t, []string{"released"}, texts(drain(t, s)))
+}
+
+// The steward sends the log of the launcher that supervises it, without its secrets,
+// also one the launcher wrote while no steward ran.
+func TestStewardLog_LauncherLogReachesTheController(t *testing.T) {
+	srv := newROServer(t)
+	dir := filepath.Join(t.TempDir(), "launcher-log")
+	writer, err := logoutbox.OpenWriter(dir, logoutbox.Limits{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = writer.Close() })
+	require.NoError(t, writer.Append(logoutbox.Entry{
+		Time: time.Now(), Level: "WARN", Component: "launcher", Message: "rolled back to version v1, password=hunter2-hunter2"}))
+	t.Setenv(version.EnvLauncherLogDir, dir)
+	logs := newStewardLog(t.TempDir())
+	require.NoError(t, logs.openDisk())
+	t.Cleanup(logs.close)
+	t.Cleanup(connectNormally(t, withStewardLog(context.Background(), logs), srv))
+
+	fromLauncher := func(kind string) (frames []*transportpb.LogEntry) {
+		for _, f := range srv.shippedFrames() {
+			if f.GetFields()[logging.StewardLogFieldSource] == logging.StewardLogSourceLauncher && f.GetFields()[logging.StewardLogFieldKind] == kind {
+				frames = append(frames, f)
+			}
+		}
+		return frames
+	}
+	require.Eventually(t, func() bool { return len(fromLauncher(logging.StewardLogKindWatermark)) > 0 }, 60*time.Second, 50*time.Millisecond)
+	entries := fromLauncher(logging.StewardLogKindEntry)
+	require.Len(t, entries, 1)
+	assert.Contains(t, entries[0].GetMessage(), "rolled back to version v1")
+	assert.NotContains(t, entries[0].GetMessage(), "hunter2")
+}
+
+// Under a launcher that keeps no log, the controller is not told that it has one.
+func TestLauncherLogSource_NoneWithoutADirectory(t *testing.T) {
+	t.Setenv(version.EnvLauncherLogDir, "")
+	assert.Nil(t, launcherLogSource(logging.NewNoopLogger()))
 }
 
 func TestStewardLog_WithoutALogDirectoryStaysInMemory(t *testing.T) {

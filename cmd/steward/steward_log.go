@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sync"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/logging/interfaces"
 	secretsif "github.com/cfgis/cfgms/pkg/secrets/interfaces"
+	"github.com/cfgis/cfgms/pkg/version"
 )
 
 // outboxDirName is the directory below CFGMS_LOG_DIR that holds what the
@@ -228,8 +230,12 @@ func (s *stewardLog) shipper(logger logging.Logger) *client.LogShipper {
 			s.reader = r
 		}
 	}
+	sources := []client.LogSource{{Name: logging.StewardLogSourceSteward, Store: s}}
+	if launcher := launcherLogSource(logger); launcher != nil {
+		sources = append(sources, *launcher)
+	}
 	sender, err := client.NewLogShipper(client.LogShipperConfig{
-		Sources: []client.LogSource{{Name: logging.StewardLogSourceSteward, Store: s}},
+		Sources: sources,
 		Redact:  s.redact,
 		Logger:  logger,
 	})
@@ -239,6 +245,23 @@ func (s *stewardLog) shipper(logger logging.Logger) *client.LogShipper {
 	}
 	s.sender = sender
 	return sender
+}
+
+// launcherLogSource is the log of the launcher that supervises this process, or nil when
+// there is none or the launcher keeps no log. The directory lies in the launcher's
+// install root, not in the steward's data directory, so a locked steward reads and
+// commits it too.
+func launcherLogSource(logger logging.Logger) *client.LogSource {
+	dir := os.Getenv(version.EnvLauncherLogDir)
+	if dir == "" {
+		return nil
+	}
+	reader, err := logoutbox.OpenReader(dir, logoutbox.ReaderOptions{})
+	if err != nil {
+		logger.Warn("The launcher's log is not sent to the controller", "error", logging.SanitizeLogValue(err.Error()))
+		return nil
+	}
+	return &client.LogSource{Name: logging.StewardLogSourceLauncher, Store: reader}
 }
 
 // addSecret makes sure value never appears in a log entry.

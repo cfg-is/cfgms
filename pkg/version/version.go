@@ -41,6 +41,12 @@ const EnvStewardLauncherChild = "CFGMS_STEWARD_LAUNCHER_CHILD"
 // each steward. Absent under launchers that predate it and under a bare steward.
 const EnvLauncherVersion = "CFGMS_LAUNCHER_VERSION"
 
+// EnvLauncherLogDir is the environment variable the steward launcher sets on its
+// steward child to name the directory of its own log (features/steward/logoutbox).
+// The steward sends that log to the controller. Absent under launchers that predate
+// it, under one that could not open the log, and under a bare steward.
+const EnvLauncherLogDir = "CFGMS_LAUNCHER_LOG_DIR"
+
 // Version information set at build time via ldflags.
 // Default values are used when not overridden during build.
 var (

@@ -124,6 +124,9 @@ func TestHelperProcess(t *testing.T) {
 	if lf := os.Getenv("FAKE_STEWARD_RECORD_LAUNCHER_VERSION_FILE"); lf != "" {
 		_ = os.WriteFile(lf, []byte(os.Getenv(version.EnvLauncherVersion)), 0o600)
 	}
+	if df := os.Getenv("FAKE_STEWARD_RECORD_LOG_DIR_FILE"); df != "" {
+		_ = os.WriteFile(df, []byte(os.Getenv(version.EnvLauncherLogDir)), 0o600)
+	}
 	// FAKE_STEWARD_STAGE_VERSION advances state.json to the given version before
 	// exiting, mimicking the steward's upgrade handler calling WriteCurrent after
 	// staging a binary. The install root and binary name arrive in their own env
