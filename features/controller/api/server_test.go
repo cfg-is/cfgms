@@ -1931,7 +1931,7 @@ func TestSeedTestAPIKeys(t *testing.T) {
 				[]string{
 					"steward:read", "steward:read-dna", "steward:auth-refresh",
 					"config:push",
-					"workflow:execute", "workflow:read",
+					"workflow:execute", "workflow:read", "workflow:write",
 					// Read-only HA grants so test/integration/ha can observe the
 					// cluster it starts; every HA route is permission-gated.
 					"ha:read-status", "ha:read-cluster", "ha:read-leader", "ha:read-nodes",

@@ -390,7 +390,8 @@ your RMM tool:
 
 ```bash
 # Download the Windows package (contains the MSI + CA cert)
-curl -O https://<CONTROLLER_IP>:9080/api/v1/installer/download/windows/amd64
+curl --fail --cacert /path/to/controller-ca.crt \
+  -O https://<CONTROLLER_IP>:9080/api/v1/installer/download/windows/amd64
 ```
 
 The MSI takes the registration token by file (`REGTOKEN_FILE`), never as an MSI
@@ -430,7 +431,8 @@ Remove-Item -Recurse -Force $tokenDir
 
 ```bash
 # Download the macOS package
-curl -O https://<CONTROLLER_IP>:9080/api/v1/installer/download/darwin/amd64
+curl --fail --cacert /path/to/controller-ca.crt \
+  -O https://<CONTROLLER_IP>:9080/api/v1/installer/download/darwin/amd64
 ```
 
 Distribute the `.pkg` through your MDM tool or install manually:

@@ -178,7 +178,7 @@ Submits the proof and a CSR over a fresh keypair generated on the steward.
 **Request Body:** `{"nonce": "...", "issued_at": <server_ts>, "signature": "<base64url>", "csr_pem": "-----BEGIN CERTIFICATE REQUEST-----..."}`
 
 **Response:**
-- `200` — issued now (tenant policy `auto_accept`): `client_cert`, `ca_cert`, `issuer_chain`, `signing_cert`/`server_cert`, `steward_id`, `tenant_id`, `transport_address`. No private key is ever returned.
+- `200` — issued now (tenant policy `auto_accept`): `client_cert`, `ca_cert`, `issuer_chain`, `signing_cert` (the current signing certificate followed by its own issuer chain), `server_cert` (the same certificate alone), `steward_id`, `tenant_id`, `transport_address`. No private key is ever returned.
 - `202` — queued for approval: `{"status": "queued", "pending_id": "..."}`. A new request from the same device supersedes its open one.
 - `401` bad or expired proof, `403` revoked or refused by policy, `404` unknown device.
 
@@ -3212,7 +3212,7 @@ bound versions at every depth included, and when it does not, why and what to pu
 {"verifies": false, "reason": "called_not_verified",
  "called": {"name": "collect-logs", "version": "1.4.0"},
  "publish_first": [{"name": "collect-logs", "version": "1.4.0"}],
- "message": "A workflow called by this version, directly or through other workflows, at the version bound (collect-logs version 1.4.0), is no longer stored, is not the content bound, or its own publication does not verify now. Publish collect-logs (bound at 1.4.0) first, in that order; then publish this version again."}
+ "message": "A workflow called by this version, directly or through other workflows, at the version bound (collect-logs version 1.4.0), is no longer stored, is not the content bound, or its own publication does not verify now. Publish collect-logs (bound at 1.4.0) first; then publish this version again."}
 ```
 
 - `verifies` — `true` (with no other field) when the publication and every bound version
@@ -3233,8 +3233,8 @@ bound versions at every depth included, and when it does not, why and what to pu
 
 `called` and `publish_first` are present, and `message` names a workflow, only for a
 caller that acts in the tenant that holds the version. On the automation grant route and
-for a start or a trigger run now a script asks through the relay, they are present only
-when, in addition, the
+for a start, a trigger run now or a trigger list or read a script asks through the relay,
+they are present only when, in addition, the
 run's authority may list workflows in that tenant now (`workflow:list`, the permission of
 `GET /api/v1/workflows`): the account that created the grant, the owner of the trigger
 whose run the script belongs to, or the person or API key whose run it belongs to; the
@@ -3959,16 +3959,28 @@ check every run passes.
 - `last_fire` — the outcome of the last fire: `at`, `outcome` (`started`, `refused`, or
   `failed` when the check allowed the fire but the engine started no run), `reason`,
   `targets`, `dropped` (`[{"tenant": ..., "reason": ...}]`), `execution_ids` (the runs
-  that started), `runs` (every target in order: `{"tenant", "execution_id", "error_reason"}`,
-  `error_reason` `start_failed` for a start that failed), `fanout_id` (for a fan-out) and
+  that started), `runs` (every target in order:
+  `{"tenant", "execution_id", "error_reason", "error_detail"}`), `fanout_id` (for a fan-out) and
   `since` (when the current run of fires with this same outcome and reason began), and
   for a fire refused `version_not_verified` or `calls_other_workflows`, when one is
   available, `publication`: a [publication state](#publication-state) of the pinned
   version that names the called workflows to publish first. A script's one-step workflow
   has none, and neither does a fire whose kept state still reads as verifying. It is
-  recorded with names whoever ran the trigger, and is read through the trigger routes by
-  callers in the trigger's tenant, which holds the pinned version.
-- `pinned_publication` — on `GET /api/v1/triggers` only, for each `active` trigger with a
+  recorded with names whoever ran the trigger; every trigger answer carries it, and
+  `pinned_publication`, under the [rule for called workflow names](#publication-state).
+  For a start that failed, `error_reason` is `step_not_permitted` (the version's permission
+  list does not allow a step), `step_permissions_unavailable` (that list could not be read),
+  `inputs_invalid` (the run's inputs are not the ones the version declares),
+  `version_not_verified` (a version that calls workflows or has a script step did not
+  verify when the engine started it), `grant_run_refused` or `start_failed` (anything else), and `execution_id`,
+  when present, is the execution the engine recorded for the refused start. `error_detail`
+  is present only for a refused step or refused inputs: one sentence, at most 512 bytes,
+  that names the pinned version's own steps, permissions or inputs, never an input value.
+  A step is often named after the workflow it calls, so an answer that may not name called
+  workflows ([publication state](#publication-state)) carries no `error_detail`.
+  The `reason` of a `failed` fire is the runs'
+  `error_reason` when all are the same, else `start_failed`.
+- `pinned_publication` — on `GET /api/v1/triggers` and `GET /api/v1/triggers/{id}`, for each `active` trigger with a
   pinned version: the [publication state](#publication-state) of that version as a fire
   would find it, checked in the trigger's tenant (a state may be kept up to 30 seconds)
   (absent for a script's one-step workflow and for a pinned version that cannot be read). `pinned_content_changed` marks a pinned
@@ -4069,13 +4081,13 @@ tenant). A start that fails in one target does not stop the others; the fire's o
 than one target, is a fan-out: every run record carries one `fanout_id`, and a fan-out
 record is stored under the trigger's tenant (written before the first start, after each
 target and when complete; `started_by` is the trigger, each target `started` with its
-execution or `refused` with `start_failed`), read through
+execution or `refused` with the run's `error_reason`), read through
 [`GET /api/v1/workflows/fanouts/{fanout_id}`](#get-apiv1workflowsfanoutsfanout_id) and
 the fan-out list. Dropped tenants are not targets of that record; they are in
 `last_fire.dropped`. A fan-out fire whose record cannot be created or first stored is
 refused with `record_unavailable` (not a stop) and starts nothing; later updates of the
 record are best effort. A start that fails or panics in one target is that target's
-`start_failed`; the other targets, the fan-out record, the fire record and the audit
+failure, with its `error_reason`; the other targets, the fan-out record, the fire record and the audit
 still complete. Each run gets its own deep copy of the trigger's variables and the event
 data. When the pinned version's script steps read run inputs (a script's one-step
 workflow), only the trigger's stored `variables` set them: an event datum (a payload
@@ -4118,9 +4130,9 @@ after three such conflicts the fire record is dropped (the run, if it started, i
 affected). A trigger store without the conditional update gets no fire record at all;
 the record is kept on the firing node only. What stays possible: the
 check decides on the trigger as read when the fire starts, so a disable, delete or claim
-stored after that read does not stop that one run; and a plain fire record does not
-change `updated_at`, so another controller node shows the new `last_fire` only after it
-next reloads that trigger.
+stored after that read does not stop that one run. A plain fire record does not change
+`updated_at`; every controller node still answers the stored `last_fire` on its next
+list or read of the trigger.
 
 **Set-up refusals:** create, update and claim answer a refusal with
 `{"error": "<message>", "code": "<reason>", "timestamp": "..."}`. Codes include
@@ -4518,8 +4530,9 @@ outside the caller's tenant answers `404`.
 Each entry is one run of a fire:
 
 - `status` `success` for a run that started (`workflow_execution_id` is its id and `tenant_id`
-  the tenant it runs in), `failed` for a target whose start failed (`error` is the reason code,
-  for example `start_failed`) and `skipped` for a refused fire (`error` is the refusal reason
+  the tenant it runs in), `failed` for a target whose start failed (`error` is the run's
+  `error_reason`, for example `step_not_permitted`; `workflow_execution_id` names the refused
+  execution when the engine recorded one) and `skipped` for a refused fire (`error` is the refusal reason
   code; no run started, no `tenant_id`).
 - `id` is the workflow execution id of a started run, otherwise derived from the fire time; it
   is the same on every read.

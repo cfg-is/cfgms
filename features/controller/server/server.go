@@ -5177,6 +5177,7 @@ func newRegistrationTokenStore(logger logging.Logger, storageManager *interfaces
 		// Seed fleet cascade tenant hierarchy and MSP-level parent policy (Issue #1723).
 		// Creates fleet-root → fleet-child-a/fleet-child-b so the InheritanceResolver
 		// can walk the ancestor chain and cascade the parent policy to both child tenants.
+		// Also creates the tenant that the integration tokens above belong to.
 		seedFleetCascadeTestData(context.Background(), storageManager, logger)
 	}
 	return regTokenStore, regStore, nil
@@ -6983,9 +6984,14 @@ func managerSessionStore(storageManager *interfaces.StorageManager) session.Stor
 //	fleet-root (parent)
 //	  fleet-root/fleet-child-a (steward-1 tenant)
 //	  fleet-root/fleet-child-b (steward-2 tenant)
+//	  test-tenant-integration (tenant of the integration tokens and region API keys)
+//
+// The permission gate resolves the tenant of the caller and refuses the request with
+// 503 when no record of it exists, so the integration tenant needs one. It has a
+// parent because a second tenant without one leaves the deployment with no root.
 //
 // Stores an MSP-level policy under fleet-root/msp-policies/global so the
-// InheritanceResolver delivers it to stewards in both child tenants via cascade.
+// InheritanceResolver delivers it to stewards in every child tenant via cascade.
 // Errors are logged as warnings (idempotent — tolerated on controller restart).
 func seedFleetCascadeTestData(ctx context.Context, sm *interfaces.StorageManager, logger logging.Logger) {
 	ts := sm.GetTenantStore()
@@ -6995,6 +7001,7 @@ func seedFleetCascadeTestData(ctx context.Context, sm *interfaces.StorageManager
 		{ID: "fleet-root", Name: "Fleet Root", Status: business.TenantStatusActive},
 		{ID: "fleet-root/fleet-child-a", Name: "Fleet Child A", ParentID: "fleet-root", Status: business.TenantStatusActive},
 		{ID: "fleet-root/fleet-child-b", Name: "Fleet Child B", ParentID: "fleet-root", Status: business.TenantStatusActive},
+		{ID: "test-tenant-integration", Name: "Integration Test Tenant", ParentID: "fleet-root", Status: business.TenantStatusActive},
 	}
 	for i := range tenants {
 		if err := ts.CreateTenant(ctx, &tenants[i]); err != nil {

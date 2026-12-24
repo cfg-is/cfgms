@@ -52,6 +52,8 @@ func TestHAFixtureSelectsClusterCertPath(t *testing.T) {
 	assert.NotEmpty(t, cfg.Certificate.ClusterCA.VaultKeyPath)
 	require.NoError(t, initialization.RequireClusterCAConfig(cfg))
 	assert.True(t, initialization.UsesClusterCA(cfg))
+	assert.Equal(t, "172.20.0.11:9444", cfg.InternalDeliveryListenAddr,
+		"without this listener a node delivers commands only to its own stewards")
 }
 
 // TestOpenBaoTestHealthcheckTargetsBoundAddress parses the compose file and
@@ -83,4 +85,41 @@ func TestOpenBaoTestHealthcheckTargetsBoundAddress(t *testing.T) {
 	probe := strings.Join(svc.Healthcheck.Test, " ")
 	assert.Contains(t, probe, "http://127.0.0.1:8200/v1/sys/health")
 	assert.NotContains(t, probe, "localhost", "localhost resolves to ::1 first, which the IPv4 listener does not serve")
+}
+
+// TestHAHostEntriesMatchComposeAddresses compares x-ha-hosts of the compose file
+// with the fixed addresses of the services it names. A wrong entry sends the HA
+// cluster to an address where nothing listens.
+func TestHAHostEntriesMatchComposeAddresses(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "..", "docker-compose.test.yml"))
+	require.NoError(t, err)
+
+	type fixedAddress struct {
+		IPv4 string `yaml:"ipv4_address"`
+	}
+	var compose struct {
+		Hosts    []string `yaml:"x-ha-hosts"`
+		Services map[string]struct {
+			ExtraHosts []string  `yaml:"extra_hosts"`
+			Networks   yaml.Node `yaml:"networks"`
+		} `yaml:"services"`
+	}
+	require.NoError(t, yaml.Unmarshal(data, &compose))
+	require.Len(t, compose.Hosts, 6)
+
+	for _, entry := range compose.Hosts {
+		service, address, ok := strings.Cut(entry, ":")
+		require.True(t, ok, "entry %q", entry)
+		var networks map[string]fixedAddress
+		node := compose.Services[service].Networks
+		require.NoError(t, node.Decode(&networks), "%s needs a fixed address", service)
+		assert.Equal(t, address, networks["cfgms-test"].IPv4, "address of %s", service)
+	}
+
+	for _, service := range []string{
+		"ha-ca-init", "controller-east", "controller-central", "controller-west",
+		"steward-east", "steward-central", "steward-west", "git-server-ha",
+	} {
+		assert.Equal(t, compose.Hosts, compose.Services[service].ExtraHosts, "extra_hosts of %s", service)
+	}
 }

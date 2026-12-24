@@ -229,12 +229,16 @@ type TransportClient struct {
 	signingPushWaiters signingPushQueue
 	signingPushWait    time.Duration
 
-	// signingTrustMu serializes the push_signing_cert read-compute-persist-apply
-	// sequence so concurrent pushes each start from the previous result and
-	// neither the identity file nor signingCertPEMs loses an update. It is
-	// separate from mu, which hot-path readers take, and is always acquired
-	// before mu.
+	// signingTrustMu serializes the read-compute-persist-apply sequence of
+	// push_signing_cert and ReplaceSigningCertificates, so concurrent updates
+	// each start from the previous result and neither the identity file nor
+	// signingCertPEMs loses an update. It is separate from mu, which hot-path
+	// readers take, and is always acquired before mu.
 	signingTrustMu sync.Mutex
+
+	// readmissionFetchPending is set while a goroutine of ReconnectReadmitted
+	// waits for the control connection before it fetches the configuration.
+	readmissionFetchPending atomic.Bool
 
 	// identityPersistFunc is called by the push-signing-cert handler to atomically
 	// persist updated signing cert PEMs before in-memory state is updated (Issue #1816).
@@ -1378,15 +1382,115 @@ func (c *TransportClient) receiveCommand(
 	dispatch func(context.Context, *cpTypes.SignedCommand) error,
 ) error {
 	attempt := func() error { return c.attemptCommand(ctx, sc, dispatch) }
-	err := attempt()
-	var refused *commands.SignatureCheckError
-	if errors.As(err, &refused) {
-		err = c.retryAfterSigningPush(ctx, sc, refused, attempt)
-	}
+	err := c.checkInStreamOrder(ctx, sc, attempt)
 	if err != nil {
+		// Before the report: a slow control channel must not hold up a later push.
+		sc.Position.EndPush()
 		c.reportRejection(ctx, sc, err)
 	}
 	return err
+}
+
+// checkInStreamOrder checks one command against the state that the signing certificate
+// pushes before it on the control stream leave behind. A push waits for them and is then
+// checked once. Any other command is checked at once, and one more time after them when
+// its signature did not verify.
+//
+// A command has no stream position when it was received in report-only, where no push is
+// accepted, or did not come from a control plane provider. retryAfterSigningPush orders
+// those by their first failed check.
+func (c *TransportClient) checkInStreamOrder(ctx context.Context, sc *cpTypes.SignedCommand, attempt func() error) error {
+	if sc.Position != nil {
+		return c.checkAtPosition(ctx, sc, attempt)
+	}
+	err := attempt()
+	var refused *commands.SignatureCheckError
+	if errors.As(err, &refused) {
+		return c.retryAfterSigningPush(ctx, sc, refused, attempt)
+	}
+	return err
+}
+
+// checkAtPosition checks a command that has a stream position. A waiting push holds no
+// term reservation, which would refuse other commands: the attempt after the wait
+// includes the term fence.
+func (c *TransportClient) checkAtPosition(ctx context.Context, sc *cpTypes.SignedCommand, attempt func() error) error {
+	isPush := sc.Command.Type == cpTypes.CommandPushSigningCert
+	if isPush {
+		c.awaitEarlierPushes(ctx, sc)
+	}
+	// Also for a command that did not wait itself: it can have been held behind one that did.
+	if c.dropsReceivedCommands(ctx) {
+		return fmt.Errorf("%w: the client stopped before the command was checked", commands.ErrUnauthenticatedCommand)
+	}
+	err := attempt()
+	var refused *commands.SignatureCheckError
+	if isPush || !errors.As(err, &refused) {
+		return err
+	}
+	return c.recheckAfterEarlierPushes(ctx, sc, refused, attempt)
+}
+
+// recheckAfterEarlierPushes gives a command that failed the signature check one more
+// attempt after the pushes that came before it. The attempt can only have another result
+// when one of them replaced the verifier since the failed check read it.
+func (c *TransportClient) recheckAfterEarlierPushes(
+	ctx context.Context,
+	sc *cpTypes.SignedCommand,
+	refused *commands.SignatureCheckError,
+	attempt func() error,
+) error {
+	c.awaitEarlierPushes(ctx, sc)
+	_, verifierChanged := refused.SigningPush()
+	if !verifierChanged || c.dropsReceivedCommands(ctx) {
+		return refused
+	}
+	return attempt()
+}
+
+// dropsReceivedCommands reports whether a command that was received before must no longer
+// run. The control plane drops commands from the moment the client is report-only, but
+// only on receipt.
+func (c *TransportClient) dropsReceivedCommands(ctx context.Context) bool {
+	return ctx.Err() != nil || c.reportOnly.Load()
+}
+
+// awaitEarlierPushes blocks until every push that came before sc on the control stream
+// has ended, the time limit is reached or ctx ends. It does not wait when
+// maxSigningPushWaiters commands do.
+func (c *TransportClient) awaitEarlierPushes(ctx context.Context, sc *cpTypes.SignedCommand) {
+	earlierEnded := sc.Position.EarlierPushesEnded()
+	select {
+	case <-earlierEnded:
+		return
+	default:
+	}
+	_, leave, ok := c.signingPushWaiters.join()
+	if !ok {
+		c.logger.Warn("Too many commands wait for signing certificate pushes; checking this one now",
+			"command_id", logging.SanitizeLogValue(sc.Command.ID))
+		return
+	}
+	defer leave()
+	c.logger.Info("Command waits for the signing certificate pushes that came before it",
+		"command_id", logging.SanitizeLogValue(sc.Command.ID),
+		"command_type", logging.SanitizeLogValue(string(sc.Command.Type)))
+
+	ctx, cancel := context.WithTimeout(ctx, c.signingPushWaitLimit())
+	defer cancel()
+	select {
+	case <-earlierEnded:
+	case <-ctx.Done():
+		c.logger.Warn("Signing certificate pushes that came before a command did not end while it waited",
+			"command_id", logging.SanitizeLogValue(sc.Command.ID))
+	}
+}
+
+func (c *TransportClient) signingPushWaitLimit() time.Duration {
+	if c.signingPushWait == 0 {
+		return defaultSigningPushWait
+	}
+	return c.signingPushWait
 }
 
 // attemptCommand runs the fence check and the dispatch for one command, once. It
@@ -1427,8 +1531,8 @@ const (
 	maxSigningPushWaiters = 8
 )
 
-// retryAfterSigningPush gives a command that failed the signature check one more
-// attempt when a signing certificate push can have changed the result. A command
+// retryAfterSigningPush gives a command without a stream position that failed the
+// signature check one more attempt when a signing certificate push can have changed the result. A command
 // signed with a certificate that is still being applied arrives as badly signed, and
 // the controller does not send a refused command again.
 //
@@ -1477,11 +1581,7 @@ func (c *TransportClient) retryAfterSigningPush(
 // awaitSigningPush blocks until it is the command's turn and no signing certificate
 // push is in progress. It reports false when the time limit or ctx ended the wait.
 func (c *TransportClient) awaitSigningPush(ctx context.Context, turn <-chan struct{}, refused *commands.SignatureCheckError) bool {
-	limit := c.signingPushWait
-	if limit == 0 {
-		limit = defaultSigningPushWait
-	}
-	ctx, cancel := context.WithTimeout(ctx, limit)
+	ctx, cancel := context.WithTimeout(ctx, c.signingPushWaitLimit())
 	defer cancel()
 
 	for next := turn; next != nil; next, _ = refused.SigningPush() {
@@ -1495,7 +1595,8 @@ func (c *TransportClient) awaitSigningPush(ctx context.Context, turn <-chan stru
 }
 
 // signingPushQueue holds the waiting commands in the order they joined. The turn of the
-// first one has come.
+// first one has come. A command with a stream position joins only to be counted: its
+// position orders it, not its turn.
 type signingPushQueue struct {
 	mu    sync.Mutex
 	turns []chan struct{}
@@ -3675,6 +3776,130 @@ func (c *TransportClient) ReconnectWithNewCredentials(ctx context.Context) error
 	return nil
 }
 
+// controlStreamPoll is how often waitControlStream looks at the control connection.
+const controlStreamPoll = 250 * time.Millisecond
+
+// ReconnectReadmitted brings a re-admitted client back on its new client
+// certificate. It first renews the data connection, which would otherwise keep
+// presenting the certificate the controller refuses, then the control connection,
+// and fetches the configuration once when the control connection is up. An error
+// means that the client is not back; the caller may call it again. A report-only
+// client gets its control connection only. Calls must not overlap, and ctx must live
+// as long as the client: the wait for the control connection ends with it.
+func (c *TransportClient) ReconnectReadmitted(ctx context.Context) error {
+	if err := c.redialDataPlane(ctx); err != nil && !errors.Is(err, ErrReportOnly) {
+		return fmt.Errorf("renew data connection: %w", err)
+	}
+	if err := c.ReconnectWithNewCredentials(ctx); err != nil {
+		return err
+	}
+	// A goroutine that still waits from an earlier call does the one fetch.
+	if c.readmissionFetchPending.CompareAndSwap(false, true) {
+		go c.guard(componentConfigRefetch, func() { c.fetchAfterReadmission(ctx) })
+	}
+	return nil
+}
+
+// fetchAfterReadmission waits for the control connection and fetches the
+// configuration once. When ctx ends before the connection is up it does nothing;
+// a fetch that has started is not cut short.
+func (c *TransportClient) fetchAfterReadmission(ctx context.Context) {
+	up := c.waitControlStream(ctx)
+	// Cleared before the fetch: a re-admission from here on renews the data
+	// connection under it and has to fetch again.
+	c.readmissionFetchPending.Store(false)
+	if !up {
+		return
+	}
+	// #nosec G118 -- like the on-connect sync, the fetch is not cut short by
+	// its caller; each module operation has its own bound.
+	if err := c.syncConfigNow(context.Background(), "readmission", nil); err != nil {
+		c.logger.Warn("Configuration fetch after re-admission failed",
+			"error", logging.SanitizeLogValue(err.Error()))
+	}
+}
+
+// waitControlStream blocks until the control connection is up and reports true,
+// or false when ctx ends, the client disconnects or it enters report-only first.
+// It must see the connection up twice in a row: the provider's state still shows
+// the old connection for a moment after a re-dial was asked for.
+func (c *TransportClient) waitControlStream(ctx context.Context) bool {
+	ticker := time.NewTicker(controlStreamPoll)
+	defer ticker.Stop()
+	seenUp := false
+	for ctx.Err() == nil && c.dataPlaneRefusal() == nil {
+		up := c.ControlStreamConnected()
+		if up && seenUp {
+			return true
+		}
+		seenUp = up
+		select {
+		case <-ctx.Done():
+			return false
+		case <-c.heartbeatStop:
+			return false
+		case <-ticker.C:
+		}
+	}
+	return false
+}
+
+// errClientDisconnected refuses a new data connection after Disconnect.
+var errClientDisconnected = errors.New("client is disconnected")
+
+// dataPlaneRefusal says why this client must not hold a data connection:
+// ErrReportOnly, errClientDisconnected, or nil when it may.
+func (c *TransportClient) dataPlaneRefusal() error {
+	if c.reportOnly.Load() {
+		return ErrReportOnly
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.disconnected {
+		return errClientDisconnected
+	}
+	return nil
+}
+
+// redialDataPlane replaces the data connection with a new one to the same
+// address. The new handshake loads the newest client certificate from the
+// certificate manager. A report-only or disconnected client is refused, also
+// when it becomes one during the re-dial.
+func (c *TransportClient) redialDataPlane(ctx context.Context) error {
+	if err := c.dataPlaneRefusal(); err != nil {
+		return err
+	}
+	dpProvider := c.dataPlaneProvider()
+	if dpProvider == nil {
+		return fmt.Errorf("gRPC data plane provider not registered")
+	}
+	tlsConfig, err := c.createTLSConfig()
+	if err != nil {
+		return fmt.Errorf("create TLS config: %w", err)
+	}
+	c.mu.RLock()
+	transportAddress, stewardID := c.transportAddress, c.stewardID
+	c.mu.RUnlock()
+	if err := dpProvider.Stop(ctx); err != nil {
+		return fmt.Errorf("stop data plane provider: %w", err)
+	}
+	if err := c.connectDataPlane(ctx, transportAddress, stewardID, tlsConfig); err != nil {
+		return err
+	}
+	if err := c.dataPlaneRefusal(); err != nil {
+		c.dropDataPlaneSession()
+		return errors.Join(err, dpProvider.Stop(ctx))
+	}
+	return nil
+}
+
+// dropDataPlaneSession forgets the data plane session.
+func (c *TransportClient) dropDataPlaneSession() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.dataPlaneSession = nil
+}
+
 // SetIdentityRejectedHandler registers fn to be told, once per rejection episode,
 // that the controller refused this steward's identity mid-session (revoked,
 // tenant policy, admission refusal). The control connection keeps retrying
@@ -4186,32 +4411,11 @@ func (c *TransportClient) handlePushSigningCert(_ context.Context, cmd *cpTypes.
 		return fmt.Errorf("push_signing_cert: decode cert_pem: %w", err)
 	}
 
-	// Parse and validate the cert.
-	x509Cert, err := cert.ParseCertificateFromPEM(pemBytes)
-	if err != nil {
-		return fmt.Errorf("push_signing_cert: parse cert: %w", err)
-	}
-	if time.Now().After(x509Cert.NotAfter) {
-		return fmt.Errorf("push_signing_cert: pushed cert is expired (NotAfter=%s)", x509Cert.NotAfter.Format(time.RFC3339))
-	}
-	hasCodeSigning := false
-	for _, eku := range x509Cert.ExtKeyUsage {
-		if eku == x509.ExtKeyUsageCodeSigning {
-			hasCodeSigning = true
-			break
-		}
-	}
-	if !hasCodeSigning {
-		return fmt.Errorf("push_signing_cert: cert missing ExtKeyUsageCodeSigning")
-	}
-
 	// The pushed certificate must chain to the CA roots this steward pins, in
 	// addition to arriving in a command signed by a trusted key. Applies even
 	// when no trust set exists yet (no command-signature check in that case).
-	c.mu.RLock()
-	caPEM := c.caCertPEM
-	c.mu.RUnlock()
-	if err := verifyPushedSigningCertChain(pemBytes, x509Cert, caPEM, time.Now()); err != nil {
+	x509Cert, err := checkSigningCert(pemBytes, c.pinnedCAPEM(), time.Now())
+	if err != nil {
 		return fmt.Errorf("push_signing_cert: %w", err)
 	}
 
@@ -4241,39 +4445,15 @@ func (c *TransportClient) handlePushSigningCert(_ context.Context, cmd *cpTypes.
 	copy(existing, c.signingCertPEMs)
 	c.mu.RUnlock()
 
-	// Persist only the leaf; any chain carried in the bundle is verification input.
-	leafPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: x509Cert.Raw}))
-	newPEMs, err := nextSigningCertPEMs(existing, leafPEM, x509Cert, retireOld, retireSerials)
+	newPEMs, err := nextSigningCertPEMs(existing, signingLeafPEM(x509Cert), x509Cert, retireOld, retireSerials)
 	if err != nil {
 		return err
 	}
 
-	// Persist BEFORE updating in-memory state (persist-before-ack).
 	// If persist fails, return error — controller will retry.
-	if c.identityPersistFunc != nil {
-		if err := c.identityPersistFunc(newPEMs, overlapExpiresAt); err != nil {
-			return fmt.Errorf("push_signing_cert: persist identity: %w", err)
-		}
-	}
-
-	// Update in-memory state under lock only after successful persistence.
-	c.mu.Lock()
-	c.signingCertPEMs = newPEMs
-	c.overlapExpiresAt = overlapExpiresAt
-	c.signingTrustGen++
-	refetchConfig := c.refetchConfigOnTrustChange
-	c.refetchConfigOnTrustChange = false
-	c.mu.Unlock()
-
-	// Refresh the command handler's verifier so subsequent commands signed with the
-	// newly pushed cert are accepted without reconnecting. Without this, the handler's
-	// verifier remains a snapshot from connection time and rejects commands signed by
-	// the new cert even after the steward's trust set has been updated (Issue #1844).
-	c.mu.RLock()
-	handler := c.commandHandler
-	c.mu.RUnlock()
-	if handler != nil {
-		handler.UpdateVerifier(c.buildVerifierOnDemand())
+	refetchConfig, err := c.applySigningTrustLocked(newPEMs, overlapExpiresAt)
+	if err != nil {
+		return fmt.Errorf("push_signing_cert: %w", err)
 	}
 
 	// Resolve the applied cert's serial for the log. Prefer the controller-supplied
@@ -4285,23 +4465,131 @@ func (c *TransportClient) handlePushSigningCert(_ context.Context, cmd *cpTypes.
 		appliedSerial = x509Cert.SerialNumber.String()
 	}
 
-	trustSerials := make([]string, 0, len(newPEMs))
-	for _, p := range newPEMs {
-		if parsed, perr := cert.ParseCertificateFromPEM([]byte(p)); perr == nil {
-			trustSerials = append(trustSerials, parsed.SerialNumber.String())
-		}
-	}
-
 	c.logger.Info("Signing cert push applied",
 		"command_id", cmd.ID,
 		"serial", appliedSerial,
 		"cert_count", len(newPEMs),
-		"trust_serials", strings.Join(trustSerials, ","),
+		"trust_serials", strings.Join(signingCertSerials(newPEMs), ","),
 		"retire_old", retireOld)
 
 	if refetchConfig {
 		c.startConfigRefetch()
 	}
+	return nil
+}
+
+// checkSigningCert parses the leaf of bundlePEM and accepts it as a signing
+// certificate only when it is unexpired, carries the CodeSigning usage and
+// chains to a root in caPEM, the controller CA this steward pins. Further
+// certificates in the bundle are candidate intermediates. Errors never include
+// certificate bytes.
+func checkSigningCert(bundlePEM []byte, caPEM string, now time.Time) (*x509.Certificate, error) {
+	leaf, err := cert.ParseCertificateFromPEM(bundlePEM)
+	if err != nil {
+		return nil, fmt.Errorf("parse cert: %w", err)
+	}
+	if now.After(leaf.NotAfter) {
+		return nil, fmt.Errorf("pushed cert is expired (NotAfter=%s)", leaf.NotAfter.Format(time.RFC3339))
+	}
+	if !slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageCodeSigning) {
+		return nil, fmt.Errorf("cert missing ExtKeyUsageCodeSigning")
+	}
+	if err := verifyPushedSigningCertChain(bundlePEM, leaf, caPEM, now); err != nil {
+		return nil, err
+	}
+	return leaf, nil
+}
+
+// CheckedSigningCertificate applies the check of ReplaceSigningCertificates to
+// bundlePEM and returns its leaf in stored form. It is for a steward that is
+// re-admitted at process start, before it has a client.
+func CheckedSigningCertificate(bundlePEM, caPEM string) (string, error) {
+	leaf, err := checkSigningCert([]byte(bundlePEM), caPEM, time.Now())
+	if err != nil {
+		return "", err
+	}
+	return signingLeafPEM(leaf), nil
+}
+
+// pinnedCAPEM returns the controller CA this steward pins.
+func (c *TransportClient) pinnedCAPEM() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.caCertPEM
+}
+
+// signingLeafPEM is the form a signing certificate is stored in: the leaf alone,
+// because a chain carried beside it is verification input only.
+func signingLeafPEM(leaf *x509.Certificate) string {
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Raw}))
+}
+
+// signingCertSerials lists the serials of the certificates in pems that parse.
+func signingCertSerials(pems []string) []string {
+	serials := make([]string, 0, len(pems))
+	for _, p := range pems {
+		if parsed, err := cert.ParseCertificateFromPEM([]byte(p)); err == nil {
+			serials = append(serials, parsed.SerialNumber.String())
+		}
+	}
+	return serials
+}
+
+// applySigningTrustLocked makes pems the signing trust set with the given overlap
+// deadline (nil clears it). It persists the set first, so a failed save changes
+// nothing, then puts it in force in memory and in the command handler, which
+// otherwise keeps the verifier it was built with at connect (Issue #1844). It
+// reports whether an earlier configuration transfer was refused under the old
+// set and is due to be fetched again. The caller holds signingTrustMu.
+func (c *TransportClient) applySigningTrustLocked(pems []string, overlapExpiresAt *time.Time) (refetchConfig bool, err error) {
+	if c.identityPersistFunc != nil {
+		if err := c.identityPersistFunc(pems, overlapExpiresAt); err != nil {
+			return false, fmt.Errorf("persist identity: %w", err)
+		}
+	}
+
+	c.mu.Lock()
+	c.signingCertPEMs = pems
+	c.overlapExpiresAt = overlapExpiresAt
+	c.signingTrustGen++
+	refetchConfig = c.refetchConfigOnTrustChange
+	c.refetchConfigOnTrustChange = false
+	handler := c.commandHandler
+	c.mu.Unlock()
+
+	if handler != nil {
+		handler.UpdateVerifier(c.buildVerifierOnDemand())
+	}
+	return refetchConfig, nil
+}
+
+// ReplaceSigningCertificates makes the leaf of bundlePEM the only signing
+// certificate this steward trusts, in the stored identity and in memory, and
+// clears an overlap deadline. It is for the response of an approved re-admission,
+// which reaches the steward over its authenticated HTTPS connection to the
+// controller. Unlike a push, that response is not signed by a certificate the
+// steward already trusts: a steward that holds only old ones could never accept
+// it. The certificate itself passes the same check as a pushed one. On an error
+// the previous set is unchanged. A report-only steward refuses it, as it refuses
+// a push.
+//
+// It starts no configuration fetch: at this point the controller still refuses
+// the old client certificate. ReconnectReadmitted starts it.
+func (c *TransportClient) ReplaceSigningCertificates(bundlePEM string) error {
+	leaf, err := checkSigningCert([]byte(bundlePEM), c.pinnedCAPEM(), time.Now())
+	if err != nil {
+		return fmt.Errorf("replace signing certificates: %w", err)
+	}
+
+	c.signingTrustMu.Lock()
+	defer c.signingTrustMu.Unlock()
+	if c.reportOnly.Load() {
+		return fmt.Errorf("replace signing certificates: %w", ErrReportOnly)
+	}
+	if _, err := c.applySigningTrustLocked([]string{signingLeafPEM(leaf)}, nil); err != nil {
+		return fmt.Errorf("replace signing certificates: %w", err)
+	}
+	c.logger.Info("Signing certificates replaced after re-admission", "serial", leaf.SerialNumber.String())
 	return nil
 }
 
