@@ -53,7 +53,8 @@ const (
 
 // purgeBounds bound one purge: chunk the records that one transaction removes (records
 // that were received at one time are removed together), records those of the whole
-// purge, and stewards the stewards it visits.
+// purge, and stewards the stewards it visits. A transaction that purgeTimeout stops
+// has removed nothing, so chunk is small enough for a slow disk.
 type purgeBounds struct {
 	chunk    int
 	records  int64
@@ -61,7 +62,7 @@ type purgeBounds struct {
 }
 
 func defaultPurgeBounds() purgeBounds {
-	return purgeBounds{chunk: 10_000, records: 50_000, stewards: 1000}
+	return purgeBounds{chunk: 1000, records: 50_000, stewards: 1000}
 }
 
 // Row is a record as it is stored.
