@@ -346,6 +346,7 @@ func retryExecutionContract(t *testing.T, store ScriptRunStore, runID, open, ter
 func sendStampContract(t *testing.T, store ScriptRunStore, runID, open, unsent, terminal string) {
 	t.Helper()
 	at := time.Now().UTC().Truncate(time.Microsecond)
+	apiAccessContract(t, store, runID, open, terminal)
 	firstSendStampContract(t, store, runID, open, at)
 	unsentCloseContract(t, store, runID, open, unsent, terminal, at)
 }
@@ -385,6 +386,50 @@ func firstSendStampContract(t *testing.T, store ScriptRunStore, runID, open stri
 	assertJobCAS(t, true, "the stamp's own time clears it", store.ClearJobSent, open, at)
 	assert.Nil(t, findRunJob(t, store, runID, open).DispatchedAt)
 	assertJobCAS(t, true, "a cleared job is stamped again", store.StampJobSent, open, later)
+}
+
+// apiAccessContract proves that a job records its last two withheld commands,
+// that only the latest one is restored, and that a result is marked withheld
+// only when the command that reported it is one of them.
+func apiAccessContract(t *testing.T, store ScriptRunStore, runID, open, terminal string) {
+	t.Helper()
+	cas := func(op func(context.Context, string, string) (bool, error), commandID string) func(context.Context, string, time.Time) (bool, error) {
+		return func(ctx context.Context, jobID string, _ time.Time) (bool, error) { return op(ctx, jobID, commandID) }
+	}
+	record := func(commandID string) func(context.Context, string, time.Time) (bool, error) {
+		return cas(store.RecordJobWithheldCommand, commandID)
+	}
+	restore := func(commandID string) func(context.Context, string, time.Time) (bool, error) {
+		return cas(store.RestoreJobWithheldCommand, commandID)
+	}
+	settledWithheld := func(reporting string) bool {
+		assertJobCAS(t, true, "a pending job is settled", cas(store.SettleJobAPIAccess, reporting), open, time.Time{})
+		return findRunJob(t, store, runID, open).APIAccessWithheld
+	}
+	assert.False(t, findRunJob(t, store, runID, open).APIAccessWithheld)
+	assert.False(t, settledWithheld(""), "no command recorded: an empty reporting command matches nothing")
+	assert.False(t, settledWithheld("cmd-a"), "no command recorded")
+
+	assertJobCAS(t, true, "a withheld command is recorded", record("cmd-a"), open, time.Time{})
+	assertJobCAS(t, false, "the same command again changes nothing", record("cmd-a"), open, time.Time{})
+	assertJobCAS(t, true, "a later withheld command is recorded", record("cmd-b"), open, time.Time{})
+	assert.True(t, settledWithheld("cmd-a"), "the previous withheld command still matches")
+	assert.True(t, settledWithheld("cmd-b"), "the latest withheld command matches")
+	assert.False(t, settledWithheld("cmd-other"), "a command with access matches neither")
+	assert.False(t, settledWithheld(""), "a command that did not run matches neither")
+
+	assertJobCAS(t, false, "only the latest command is restored", restore("cmd-a"), open, time.Time{})
+	assertJobCAS(t, false, "an empty command restores nothing", restore(""), open, time.Time{})
+	assertJobCAS(t, true, "the latest command is restored", restore("cmd-b"), open, time.Time{})
+	assert.False(t, settledWithheld("cmd-b"), "a restored command no longer matches")
+	assert.True(t, settledWithheld("cmd-a"), "the command it replaced is the latest again")
+
+	assertJobCAS(t, false, "a terminal job records nothing", record("cmd-c"), terminal, time.Time{})
+	assertJobCAS(t, false, "a terminal job is not settled", cas(store.SettleJobAPIAccess, "cmd-c"), terminal, time.Time{})
+	assert.False(t, findRunJob(t, store, runID, terminal).APIAccessWithheld)
+	assertJobCAS(t, false, "a missing job records nothing", record("cmd-d"), runID+"-missing", time.Time{})
+
+	assert.False(t, settledWithheld(""), "the open job is left unmarked")
 }
 
 func unsentCloseContract(t *testing.T, store ScriptRunStore, runID, open, unsent, terminal string, at time.Time) {

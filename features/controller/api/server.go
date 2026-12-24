@@ -177,6 +177,7 @@ type Server struct {
 	membershipStore                 cluster.MembershipStore                  // Issue #2283: cluster node membership (nil when cluster not configured)
 	routingStore                    business.RoutingStore                    // Issue #3895: shared steward-routing table (ADR-031 Decision 3), consulted for the decommission drain-wait's target-node session count; nil falls back to the local registry
 	decommissionTimeout             time.Duration                            // Issue #3895: how long the decommission drain-wait polls before forcing decommission; defaults to defaultDecommissionTimeout in NewServer, overridable in tests
+	changes                         changeGate                               // closed while the database is compacted (PauseChanges)
 	clusterDraining                 atomic.Bool                              // Issue #2283: true after drain is initiated; causes /health to return 503
 	batchJobStore                   business.BatchJobStore                   // Issue #2296: durable batch-job persistence
 	batchJobExecutor                jobExecutor                              // Issue #2296: rolling-batch executor for fleet-wide updates
@@ -923,6 +924,7 @@ func (s *Server) setupRouter() {
 	// ADR-036 Amendment 3: a script relay request reaches only permission-gated routes,
 	// on this router (public routes included), not only on the api subrouter.
 	s.router.Use(s.relayRouteGuard)
+	s.router.Use(s.changeGateMiddleware) // refuses what can change something while PauseChanges holds
 
 	// gorilla/mux's Use() middleware chain is only built for matched routes
 	// (mux.Router.Match skips it whenever MatchErr != nil), so unmatched-route 404s and

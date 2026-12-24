@@ -188,7 +188,10 @@ The app authenticates against the controller's web session endpoints
   requests are exempt — a 401 there is invalid credentials / an
   already-dead session, not expiry.
 - **Logout.** `POST /api/v1/web/logout` (CSRF-checked) revokes the session
-  server-side; the client returns to the fresh signin state.
+  server-side; the client returns to the fresh signin state. While the
+  controller pauses changes it refuses the request (`503`,
+  `CHANGES_PAUSED`): the user stays signed in and is told to try again.
+  A session read or sign-in refused this way shows a neutral notice on the login screen.
 - **In-memory state only (security A7.2).** The signed-in principal lives
   in React context. Nothing auth-related is ever written to web storage —
   enforced by both a runtime test and a source-scan test. A page reload

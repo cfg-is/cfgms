@@ -19,6 +19,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"gopkg.in/yaml.v3"
 
 	"github.com/cfgis/cfgms/features/config/stewardtypes"
@@ -51,6 +53,7 @@ const (
 const (
 	logConnecting     = "Connecting to controller via gRPC transport"
 	logReconnecting   = "reconnecting to controller"
+	logReconnected    = "reconnected to controller"
 	logSyncCommand    = "Received sync_config command"
 	logNoConfig       = "No configuration assigned to this steward yet"
 	logConfigReceived = "Configuration received"
@@ -307,6 +310,21 @@ func (f *scheduledFlow) received(t *testing.T) (configs, bytes int64) {
 	return stats.ConfigTransfers.Received, stats.BytesReceived
 }
 
+// dropControlConnection ends the steward's control connection at the controller and
+// waits until the steward is connected again.
+func (f *scheduledFlow) dropControlConnection(t *testing.T) {
+	t.Helper()
+	conns := f.env.Controller.GetAPIServer().Registry()
+	dropped, ok := conns.Get(f.identity.StewardID)
+	require.True(t, ok, "the steward is connected")
+	back := count(f.log.messages(), logReconnected) + 1
+	dropped.Evict(status.Error(codes.Unavailable, "connection dropped by the test"))
+	f.waitFor(t, "the control connection to come back", func() bool {
+		conn, ok := conns.Get(f.identity.StewardID)
+		return ok && conn != dropped && count(f.log.messages(), logReconnected) == back
+	})
+}
+
 func (f *scheduledFlow) deviceKey() *cfgconfig.ConfigKey {
 	return &cfgconfig.ConfigKey{TenantID: scheduledTenant, Namespace: "stewards", Name: f.identity.StewardID}
 }
@@ -418,4 +436,32 @@ func TestScheduledConfigCheck_FirstConfigurationIsApplied(t *testing.T) {
 	assert.True(t, fileHolds(path, "first"), "the run applied the tenant's configuration")
 	assert.Equal(t, []interface{}{scheduledPull}, f.log.values(logSyncCompleted, "command_id"))
 	f.assertUndisturbed(t)
+}
+
+// The changed configuration makes every request visible: whoever asks receives it.
+func TestScheduledConfigCheck_ReconnectAsksNothingBeforeTheNextRun(t *testing.T) {
+	f := startScheduledFlow(t)
+	path := filepath.Join(t.TempDir(), "device.txt")
+	document := func(content string) stewardtypes.StewardConfig {
+		cfg := f.deviceDocument(fileResource("device-file", path, content))
+		cfg.Steward.ConvergeInterval = "1h" // the loop runs, and has no tick of its own in this test
+		return cfg
+	}
+	f.write(t, f.deviceKey(), document("first"))
+	f.connect(t)
+	f.startLoop(t)
+	f.write(t, f.deviceKey(), document("second"))
+
+	f.dropControlConnection(t)
+	require.Never(t, func() bool {
+		messages := f.log.messages()
+		return count(messages, logConfigReceived) > 1 || slices.Contains(messages, logRunStarted) || slices.Contains(messages, logUnchanged)
+	}, 3*time.Second, 50*time.Millisecond, "the reconnect asked for the configuration")
+	assert.True(t, fileHolds(path, "first"), "the held configuration stays in force")
+
+	// What the loop calls on its next tick.
+	require.NoError(t, f.client.TriggerConvergence(context.Background()))
+	assert.True(t, fileHolds(path, "second"), "the next run applied the changed configuration")
+	assert.Equal(t, []interface{}{onConnectPull, scheduledPull}, f.log.values(logSyncCompleted, "command_id"))
+	assert.Zero(t, count(f.log.messages(), logSyncCommand), "no sync_config was sent")
 }

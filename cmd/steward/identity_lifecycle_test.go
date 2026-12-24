@@ -103,10 +103,7 @@ func newLifecycleServer(t *testing.T, completeMode string, renewedLifetime time.
 	h := &lifecycleHarness{controller: controller, dir: t.TempDir(), ks: newReadmitKeyStore(t)}
 	h.endpoint = newTestEndpoint(t, h.ks.DeviceID())
 
-	serverCert, err := controller.certMgr.GenerateServerCertificate(&cert.ServerCertConfig{
-		CommonName: "localhost", DNSNames: []string{"localhost"}, IPAddresses: []string{"127.0.0.1"}, ValidityDays: 30,
-	})
-	require.NoError(t, err)
+	serverCert := controller.serverCert
 	serverTLS, err := cert.CreateServerTLSConfig(serverCert.CertificatePEM, serverCert.PrivateKeyPEM, []byte(controller.caPEM), tls.VersionTLS13)
 	require.NoError(t, err)
 	serverTLS.NextProtos = []string{quictransport.ALPNProtocol}
@@ -408,14 +405,13 @@ func lifecycleBundle(t *testing.T, controller *readmitTestController, ks identit
 	initialAge, initialLifetime time.Duration) approvedRegistration {
 	t.Helper()
 	deviceID := ks.DeviceID()
-	initial, err := controller.certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	initial := issueStewardCert(t, controller.certMgr, &cert.ClientCertConfig{
 		CommonName: deviceID, ClientID: deviceID, ValidityDays: 30,
 		TemplateModifier: func(tpl *x509.Certificate) {
 			tpl.NotBefore = time.Now().Add(-initialAge)
 			tpl.NotAfter = time.Now().Add(initialLifetime)
 		},
 	})
-	require.NoError(t, err)
 	bundle := approvedRegistration{
 		StewardID:        "steward-lifecycle",
 		TenantID:         lifecycleTenant,
@@ -499,10 +495,7 @@ func diagnosticHandshake(bundle approvedRegistration) error {
 func TestLifecycleHarness_UnreachableControllerFailsWithinBound(t *testing.T) {
 	controller := newReadmitTestController(t, "issue")
 	ks := newReadmitKeyStore(t)
-	serverCert, err := controller.certMgr.GenerateServerCertificate(&cert.ServerCertConfig{
-		CommonName: "localhost", DNSNames: []string{"localhost"}, IPAddresses: []string{"127.0.0.1"}, ValidityDays: 30,
-	})
-	require.NoError(t, err)
+	serverCert := controller.serverCert
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 	require.NoError(t, err)
 	deadAddr := pc.LocalAddr().String()
