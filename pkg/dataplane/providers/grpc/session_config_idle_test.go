@@ -28,11 +28,11 @@ type configStream = grpc.ServerStreamingServer[transportpb.ConfigChunk]
 // with serve.
 type syncConfigServer struct {
 	transportpb.UnimplementedStewardTransportServer
-	serve func(configStream) error
+	serve func(*transportpb.ConfigSyncRequest, configStream) error
 }
 
-func (s *syncConfigServer) SyncConfig(_ *transportpb.ConfigSyncRequest, stream configStream) error {
-	return s.serve(stream)
+func (s *syncConfigServer) SyncConfig(req *transportpb.ConfigSyncRequest, stream configStream) error {
+	return s.serve(req, stream)
 }
 
 // newMutualTLS returns the server and client side of one test CA.
@@ -60,6 +60,12 @@ func newMutualTLS(t *testing.T) (server, client *tls.Config) {
 
 // configServer serves SyncConfig with serve over QUIC and returns its address.
 func configServer(t *testing.T, serverTLS *tls.Config, serve func(configStream) error) string {
+	t.Helper()
+	return configRequestServer(t, serverTLS, func(_ *transportpb.ConfigSyncRequest, s configStream) error { return serve(s) })
+}
+
+// configRequestServer is configServer for a serve that reads the request.
+func configRequestServer(t *testing.T, serverTLS *tls.Config, serve func(*transportpb.ConfigSyncRequest, configStream) error) string {
 	t.Helper()
 	lis, err := quictransport.Listen("127.0.0.1:0", serverTLS, nil)
 	require.NoError(t, err)
@@ -104,20 +110,33 @@ func setConfigBounds(t *testing.T, connect, idle time.Duration) {
 // test when it does not return within limit.
 func receiveWithin(t *testing.T, s interfaces.DataPlaneSession, limit time.Duration) (*types.ConfigTransfer, error) {
 	t.Helper()
+	return fetchWithin(t, limit, s.ReceiveConfig)
+}
+
+// checkWithin is receiveWithin for ReceiveConfigIfChanged.
+func checkWithin(t *testing.T, s interfaces.DataPlaneSession, contentID string, limit time.Duration) (*types.ConfigTransfer, error) {
+	t.Helper()
+	return fetchWithin(t, limit, func(ctx context.Context) (*types.ConfigTransfer, error) {
+		return s.ReceiveConfigIfChanged(ctx, contentID)
+	})
+}
+
+func fetchWithin(t *testing.T, limit time.Duration, fetch func(context.Context) (*types.ConfigTransfer, error)) (*types.ConfigTransfer, error) {
+	t.Helper()
 	type result struct {
 		cfg *types.ConfigTransfer
 		err error
 	}
 	done := make(chan result, 1)
 	go func() {
-		cfg, err := s.ReceiveConfig(context.Background())
+		cfg, err := fetch(context.Background())
 		done <- result{cfg, err}
 	}()
 	select {
 	case r := <-done:
 		return r.cfg, r.err
 	case <-time.After(limit):
-		t.Fatalf("ReceiveConfig did not return within %s", limit)
+		t.Fatalf("the config fetch did not return within %s", limit)
 		return nil, nil
 	}
 }

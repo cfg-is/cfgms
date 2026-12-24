@@ -141,10 +141,14 @@ func (TaskMessageType) EnumDescriptor() ([]byte, []int) {
 }
 
 type ConfigSyncRequest struct {
-	state          protoimpl.MessageState `protogen:"open.v1"`
-	StewardId      string                 `protobuf:"bytes,1,opt,name=steward_id,json=stewardId,proto3" json:"steward_id,omitempty"`
-	CurrentVersion string                 `protobuf:"bytes,2,opt,name=current_version,json=currentVersion,proto3" json:"current_version,omitempty"` // steward's current config version (for delta)
-	Modules        []string               `protobuf:"bytes,3,rep,name=modules,proto3" json:"modules,omitempty"`                                     // optional: specific modules to sync
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	StewardId string                 `protobuf:"bytes,1,opt,name=steward_id,json=stewardId,proto3" json:"steward_id,omitempty"`
+	// Content identifier of the configuration the steward holds, as the controller
+	// sent it with that configuration. When the controller would serve the same
+	// content it answers with one unchanged ConfigChunk. Empty asks for the
+	// configuration itself.
+	CurrentVersion string   `protobuf:"bytes,2,opt,name=current_version,json=currentVersion,proto3" json:"current_version,omitempty"`
+	Modules        []string `protobuf:"bytes,3,rep,name=modules,proto3" json:"modules,omitempty"` // optional: specific modules to sync
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -201,12 +205,16 @@ func (x *ConfigSyncRequest) GetModules() []string {
 }
 
 type ConfigChunk struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Data          []byte                 `protobuf:"bytes,1,opt,name=data,proto3" json:"data,omitempty"` // chunk of signed config data
-	ChunkIndex    int32                  `protobuf:"varint,2,opt,name=chunk_index,json=chunkIndex,proto3" json:"chunk_index,omitempty"`
-	TotalChunks   int32                  `protobuf:"varint,3,opt,name=total_chunks,json=totalChunks,proto3" json:"total_chunks,omitempty"`
-	Version       string                 `protobuf:"bytes,4,opt,name=version,proto3" json:"version,omitempty"`
-	ConfigId      string                 `protobuf:"bytes,5,opt,name=config_id,json=configId,proto3" json:"config_id,omitempty"`
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	Data        []byte                 `protobuf:"bytes,1,opt,name=data,proto3" json:"data,omitempty"` // chunk of signed config data
+	ChunkIndex  int32                  `protobuf:"varint,2,opt,name=chunk_index,json=chunkIndex,proto3" json:"chunk_index,omitempty"`
+	TotalChunks int32                  `protobuf:"varint,3,opt,name=total_chunks,json=totalChunks,proto3" json:"total_chunks,omitempty"`
+	Version     string                 `protobuf:"bytes,4,opt,name=version,proto3" json:"version,omitempty"`
+	ConfigId    string                 `protobuf:"bytes,5,opt,name=config_id,json=configId,proto3" json:"config_id,omitempty"`
+	// The configuration named by ConfigSyncRequest.current_version is the one the
+	// controller would serve. Sent only in answer to a request that names one, as
+	// the only chunk of the stream and without data.
+	Unchanged     bool `protobuf:"varint,6,opt,name=unchanged,proto3" json:"unchanged,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -274,6 +282,13 @@ func (x *ConfigChunk) GetConfigId() string {
 		return x.ConfigId
 	}
 	return ""
+}
+
+func (x *ConfigChunk) GetUnchanged() bool {
+	if x != nil {
+		return x.Unchanged
+	}
+	return false
 }
 
 // FetchModuleBundleRequest names one module bundle. It deliberately carries NO
@@ -1751,14 +1766,15 @@ const file_transport_data_proto_rawDesc = "" +
 	"\n" +
 	"steward_id\x18\x01 \x01(\tR\tstewardId\x12'\n" +
 	"\x0fcurrent_version\x18\x02 \x01(\tR\x0ecurrentVersion\x12\x18\n" +
-	"\amodules\x18\x03 \x03(\tR\amodules\"\x9c\x01\n" +
+	"\amodules\x18\x03 \x03(\tR\amodules\"\xba\x01\n" +
 	"\vConfigChunk\x12\x12\n" +
 	"\x04data\x18\x01 \x01(\fR\x04data\x12\x1f\n" +
 	"\vchunk_index\x18\x02 \x01(\x05R\n" +
 	"chunkIndex\x12!\n" +
 	"\ftotal_chunks\x18\x03 \x01(\x05R\vtotalChunks\x12\x18\n" +
 	"\aversion\x18\x04 \x01(\tR\aversion\x12\x1b\n" +
-	"\tconfig_id\x18\x05 \x01(\tR\bconfigId\"\x82\x01\n" +
+	"\tconfig_id\x18\x05 \x01(\tR\bconfigId\x12\x1c\n" +
+	"\tunchanged\x18\x06 \x01(\bR\tunchanged\"\x82\x01\n" +
 	"\x18FetchModuleBundleRequest\x12\x1c\n" +
 	"\tpublisher\x18\x01 \x01(\tR\tpublisher\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x18\n" +
