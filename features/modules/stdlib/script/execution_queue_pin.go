@@ -109,7 +109,8 @@ const (
 
 	// ReasonPersonRunUnsigned is the reason of a person's run now of a library
 	// script (an entry with an operator principal) whose entry carries no readable
-	// signature of that person: such an entry, a retry copy included, is never sent.
+	// signature of that person, for an unlocked steward: such an entry, a retry copy
+	// included, is never sent. A locked steward's job ends locked_run_unsigned instead.
 	ReasonPersonRunUnsigned = notDeliveredPrefix +
 		"a person's run is sent only with that person's signature over it, and this one carries none; start the run again"
 
@@ -424,8 +425,9 @@ func hasReservedKey(m map[string]interface{}) bool {
 // run, and its single-use nonce is spent on the attempt that ran, so a retry never
 // presents it again. It keeps the operator principal (MetaOperatorPrincipal), which
 // still marks the copy as a person's run: the dispatcher never re-queues a person's
-// run, and a copy that reaches it anyway is never sent, to a locked steward or an
-// unlocked one, as an unsigned run (ReasonPersonRunUnsigned).
+// run, and a copy that reaches it anyway is never sent as an unsigned run: to an
+// unlocked steward it ends with ReasonPersonRunUnsigned, to a locked steward with
+// the locked-run refusal (locked_run_unsigned).
 // Other Metadata is copied as stored, a required_api_scope included: the dispatcher
 // never takes a grant scope from it (an unpinned execution gets none), so a retry
 // of an old unpinned entry carries the key without effect.
