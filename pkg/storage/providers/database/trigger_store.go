@@ -14,6 +14,7 @@ import (
 	_ "github.com/lib/pq"
 
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
+	"github.com/cfgis/cfgms/pkg/storage/providers/internal/sqlstore"
 )
 
 // Compile-time assertion.
@@ -46,6 +47,30 @@ func (s *DatabaseTriggerStore) UpdateTriggerState(ctx context.Context, id string
 		return false, fmt.Errorf("database: failed to update trigger %s: %w", id, err)
 	}
 	return n == 1, nil
+}
+
+// Compile-time assertion that DatabaseTriggerStore offers schedule claims.
+var _ business.TriggerScheduleClaimer = (*DatabaseTriggerStore)(nil)
+
+const (
+	// FOR KEY SHARE makes a claim and a delete of the trigger wait for each other: the
+	// claim then finds no trigger, or the delete finds the claim.
+	claimScheduleDue = `
+		INSERT INTO cfgms_trigger_schedule_claims (trigger_id, claimed_through_us)
+		SELECT id, $2::bigint FROM cfgms_triggers WHERE id = $1 FOR KEY SHARE
+		ON CONFLICT (trigger_id) DO UPDATE SET claimed_through_us = excluded.claimed_through_us
+		WHERE cfgms_trigger_schedule_claims.claimed_through_us < $3`
+	readScheduleClaim = `SELECT claimed_through_us FROM cfgms_trigger_schedule_claims WHERE trigger_id = $1`
+)
+
+// ClaimScheduleDue implements business.TriggerScheduleClaimer: one upsert that applies
+// only while the trigger exists and the stored claim is before due.
+func (s *DatabaseTriggerStore) ClaimScheduleDue(ctx context.Context, triggerID string, due, through time.Time) (bool, time.Time, error) {
+	claimed, claimedThrough, err := sqlstore.ClaimThrough(ctx, s.db, claimScheduleDue, readScheduleClaim, triggerID, due, through)
+	if err != nil {
+		return false, time.Time{}, fmt.Errorf("database: %w", err)
+	}
+	return claimed, claimedThrough, nil
 }
 
 // triggerWriteArgs is the values of the columns a write of record sets, other than its
@@ -130,7 +155,10 @@ func (s *DatabaseTriggerStore) initSchema() error {
 		return fmt.Errorf("database: failed to acquire trigger schema lock: %w", err)
 	}
 	defer func() { _, _ = s.db.ExecContext(ctx, "SELECT pg_advisory_unlock($1)", lockID) }()
-	return NewDatabaseSchemas().CreateTriggersTable(ctx, s.db)
+	if err := NewDatabaseSchemas().CreateTriggersTable(ctx, s.db); err != nil {
+		return err
+	}
+	return NewDatabaseSchemas().CreateTriggerScheduleClaimsTable(ctx, s.db)
 }
 
 // Close releases the database connection.
@@ -269,12 +297,12 @@ func (s *DatabaseTriggerStore) DeleteTrigger(ctx context.Context, id string) err
 	if id == "" {
 		return fmt.Errorf("database: trigger ID is required")
 	}
-	res, err := s.db.ExecContext(ctx, `DELETE FROM cfgms_triggers WHERE id = $1`, id)
+	found, err := sqlstore.DeleteWithClaim(ctx, s.db,
+		`DELETE FROM cfgms_triggers WHERE id = $1`, `DELETE FROM cfgms_trigger_schedule_claims WHERE trigger_id = $1`, id)
 	if err != nil {
-		return fmt.Errorf("database: failed to delete trigger %s: %w", id, err)
+		return fmt.Errorf("database: %w", err)
 	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
+	if !found {
 		return business.ErrTriggerNotFound
 	}
 	return nil

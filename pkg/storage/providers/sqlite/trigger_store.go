@@ -11,6 +11,7 @@ import (
 	"time"
 
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
+	"github.com/cfgis/cfgms/pkg/storage/providers/internal/sqlstore"
 )
 
 // SQLiteTriggerStore implements business.TriggerStore using a SQLite database.
@@ -49,6 +50,34 @@ func (s *SQLiteTriggerStore) UpdateTriggerState(ctx context.Context, id string, 
 		return false, fmt.Errorf("sqlite: failed to update trigger %s: %w", id, err)
 	}
 	return n == 1, nil
+}
+
+// Compile-time assertion that SQLiteTriggerStore offers schedule claims.
+var _ business.TriggerScheduleClaimer = (*SQLiteTriggerStore)(nil)
+
+const (
+	// createTriggerScheduleClaims holds the time through which a schedule's due times are
+	// claimed by a node that fires them, in Unix microseconds.
+	createTriggerScheduleClaims = `CREATE TABLE IF NOT EXISTS trigger_schedule_claims (
+		trigger_id         TEXT PRIMARY KEY,
+		claimed_through_us INTEGER NOT NULL
+	)`
+	claimScheduleDue = `
+		INSERT INTO trigger_schedule_claims (trigger_id, claimed_through_us)
+		SELECT id, ?2 FROM triggers WHERE id = ?1
+		ON CONFLICT (trigger_id) DO UPDATE SET claimed_through_us = excluded.claimed_through_us
+		WHERE trigger_schedule_claims.claimed_through_us < ?3`
+	readScheduleClaim = `SELECT claimed_through_us FROM trigger_schedule_claims WHERE trigger_id = ?`
+)
+
+// ClaimScheduleDue implements business.TriggerScheduleClaimer: one upsert that applies
+// only while the trigger exists and the stored claim is before due.
+func (s *SQLiteTriggerStore) ClaimScheduleDue(ctx context.Context, triggerID string, due, through time.Time) (bool, time.Time, error) {
+	claimed, claimedThrough, err := sqlstore.ClaimThrough(ctx, s.db, claimScheduleDue, readScheduleClaim, triggerID, due, through)
+	if err != nil {
+		return false, time.Time{}, fmt.Errorf("sqlite: %w", err)
+	}
+	return claimed, claimedThrough, nil
 }
 
 // Close closes the underlying database connection.
@@ -295,12 +324,12 @@ func (s *SQLiteTriggerStore) DeleteTrigger(ctx context.Context, id string) error
 		return fmt.Errorf("sqlite: trigger ID is required")
 	}
 
-	res, err := s.db.ExecContext(ctx, `DELETE FROM triggers WHERE id = ?`, id)
+	found, err := sqlstore.DeleteWithClaim(ctx, s.db,
+		`DELETE FROM triggers WHERE id = ?`, `DELETE FROM trigger_schedule_claims WHERE trigger_id = ?`, id)
 	if err != nil {
-		return fmt.Errorf("sqlite: failed to delete trigger %s: %w", id, err)
+		return fmt.Errorf("sqlite: %w", err)
 	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
+	if !found {
 		return business.ErrTriggerNotFound
 	}
 	return nil

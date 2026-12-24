@@ -524,6 +524,12 @@ func New(
 
 	server.loadAPIKeysAndScan()
 
+	// Certificates issued before records existed become known to every node here.
+	if err := server.recordLocalSigningCertificates(context.Background()); err != nil {
+		logger.Warn("Failed to record some of this node's payload-signing certificates; other nodes do not know them",
+			"error", logging.SanitizeLogValue(err.Error()))
+	}
+
 	server.seedTestAPIKeys()
 
 	// M-AUTH-1: Do NOT generate default API keys (security anti-pattern)

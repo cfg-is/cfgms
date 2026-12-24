@@ -499,3 +499,84 @@ func TestDatabaseTriggerStore_InsertTriggerIsInsertOnly(t *testing.T) {
 	_, err = store.InsertTrigger(ctx, &business.TriggerRecord{TenantID: "tenant-a"})
 	assert.Error(t, err)
 }
+
+// TestDatabaseTriggerStore_ClaimScheduleDue: of many claims of one due time at once exactly one is
+// given, a later due time is claimed again, and a delete of the trigger removes the claim.
+func TestDatabaseTriggerStore_ClaimScheduleDue(t *testing.T) {
+	store := newTestTriggerStore(t)
+	ctx := context.Background()
+	require.NoError(t, store.StoreTrigger(ctx, testTriggerRecord("pg-claim", "tenant-a")))
+	due := time.Date(2026, 12, 24, 2, 0, 0, 0, time.UTC)
+	through := due.Add(1500 * time.Microsecond)
+
+	const nodes = 16
+	type answer struct {
+		claimed bool
+		through time.Time
+		err     error
+	}
+	answers := make(chan answer, nodes)
+	for range nodes {
+		go func() {
+			claimed, at, err := store.ClaimScheduleDue(ctx, "pg-claim", due, through)
+			answers <- answer{claimed, at, err}
+		}()
+	}
+	given := 0
+	for range nodes {
+		got := <-answers
+		require.NoError(t, got.err)
+		if got.claimed {
+			given++
+			continue
+		}
+		assert.True(t, through.Equal(got.through), "%s", got.through)
+	}
+	assert.Equal(t, 1, given)
+
+	claimed, at, err := store.ClaimScheduleDue(ctx, "pg-claim", through, through.Add(time.Hour))
+	require.NoError(t, err)
+	assert.False(t, claimed, "a claim through a due time covers it")
+	assert.True(t, through.Equal(at))
+	claimed, _, err = store.ClaimScheduleDue(ctx, "pg-claim", due.Add(24*time.Hour), due.Add(25*time.Hour))
+	require.NoError(t, err)
+	assert.True(t, claimed)
+
+	require.NoError(t, store.DeleteTrigger(ctx, "pg-claim"))
+	claimed, at, err = store.ClaimScheduleDue(ctx, "pg-claim", due, through)
+	require.NoError(t, err)
+	assert.False(t, claimed, "a deleted trigger gets no claim")
+	assert.True(t, due.Equal(at))
+	require.ErrorIs(t, store.DeleteTrigger(ctx, "pg-claim"), business.ErrTriggerNotFound)
+	require.NoError(t, store.StoreTrigger(ctx, testTriggerRecord("pg-claim", "tenant-a")))
+	claimed, _, err = store.ClaimScheduleDue(ctx, "pg-claim", due, through)
+	require.NoError(t, err)
+	assert.True(t, claimed, "the claim went with the trigger")
+
+	_, _, err = store.ClaimScheduleDue(ctx, "", due, through)
+	require.Error(t, err)
+}
+
+// TestDatabaseTriggerStore_ADeleteLeavesNoClaim: whichever of a claim and a delete at the same
+// time comes first, no claim is left: a new trigger with that ID can claim the same due time.
+func TestDatabaseTriggerStore_ADeleteLeavesNoClaim(t *testing.T) {
+	store := newTestTriggerStore(t)
+	ctx := context.Background()
+	due := time.Date(2026, 12, 24, 2, 0, 0, 0, time.UTC)
+	for range 25 {
+		require.NoError(t, store.StoreTrigger(ctx, testTriggerRecord("pg-gone", "tenant-a")))
+		claimErr := make(chan error, 1)
+		go func() {
+			_, _, err := store.ClaimScheduleDue(ctx, "pg-gone", due, due)
+			claimErr <- err
+		}()
+		require.NoError(t, store.DeleteTrigger(ctx, "pg-gone"))
+		require.NoError(t, <-claimErr)
+
+		require.NoError(t, store.StoreTrigger(ctx, testTriggerRecord("pg-gone", "tenant-a")))
+		claimed, _, err := store.ClaimScheduleDue(ctx, "pg-gone", due, due)
+		require.NoError(t, err)
+		require.True(t, claimed)
+		require.NoError(t, store.DeleteTrigger(ctx, "pg-gone"))
+	}
+}

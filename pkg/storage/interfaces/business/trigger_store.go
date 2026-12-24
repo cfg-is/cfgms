@@ -162,6 +162,19 @@ type TriggerConditionalStorer interface {
 	StoreTriggerIfUnchanged(ctx context.Context, record *TriggerRecord, expectedUpdatedAt time.Time) (bool, error)
 }
 
+// TriggerScheduleClaimer is an optional TriggerStore capability: it decides which
+// controller node fires a due time of a schedule. A trigger has one claim, the time
+// through which its due times are claimed. ClaimScheduleDue moves it to through, in one
+// atomic write, when the claim is before due or there is none, and answers claimed true.
+// Otherwise a node claimed due already: claimed is false and claimedThrough is the claim,
+// or due when the claim could not be read. A trigger that is not stored gets no claim:
+// claimed is false and claimedThrough is due.
+// Times are kept to the microsecond. The claim is not part of the TriggerRecord, so no
+// write of the record changes it; DeleteTrigger removes it.
+type TriggerScheduleClaimer interface {
+	ClaimScheduleDue(ctx context.Context, triggerID string, due, through time.Time) (claimed bool, claimedThrough time.Time, err error)
+}
+
 // TriggerInserter is an optional TriggerStore capability: it creates a record only when
 // no record with its ID exists (insert-only). It never replaces an existing record of
 // any tenant. It returns false with a nil error when the ID is taken. created_at and

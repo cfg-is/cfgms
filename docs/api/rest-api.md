@@ -4022,13 +4022,9 @@ check every run passes.
   schedule is due, computed by the node that answers from `cron_expression`, `timezone`,
   `start_time` and `end_time`, so every node answers it, also before the first run. It is
   absent when the trigger is not `active` or the schedule is not due again: it is not
-  `enabled`, `end_time` comes first, it has reached `max_runs`, or the trigger's
-  `error_handling` stopped it (`on_error` set to `pause` or `disable`, or
-  `max_consecutive_failures` reached). The last two are known only to the node that ran the
-  schedule: each node counts the runs it started itself, and an `error_handling` stop is
-  held in that node's memory. Another node can still answer a time for such a schedule, and
-  runs it when it takes over the scheduler. `next_execution` does not include `jitter`,
-  which can start a run up to that many seconds later.
+  `enabled`, `end_time` comes first, or it has reached `max_runs` (each node counts the
+  runs it started itself). It does not include `jitter`, which can start a run up to that
+  many seconds later.
 - `schedule.last_execution` — when the schedule last started a run (a refused fire and a run
   now do not count), from the stored fire history, which keeps the last 50 fires.
 
