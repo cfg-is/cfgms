@@ -18,6 +18,7 @@ import (
 
 	"github.com/gorilla/mux"
 
+	"github.com/cfgis/cfgms/features/controller/service"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces/timeseries"
 )
@@ -144,8 +145,8 @@ type stewardLogAccess struct {
 	// tenants are those of the steward, now and before, that the caller may read.
 	// It is never empty: an empty filter of the store means every tenant.
 	tenants []string
-	// withheldBefore is when the steward last left a tenant that the caller may not
-	// read. Zero when there is none.
+	// withheldBefore is set when the caller may not read every tenant that the steward
+	// has had: entries from before this time may belong to one of those.
 	withheldBefore time.Time
 }
 
@@ -183,12 +184,18 @@ func (s *Server) authorizeStewardLogRead(w http.ResponseWriter, r *http.Request,
 
 	access.tenants = []string{tenancy.Current}
 	scope := s.tenantReadScope(r, route)
+	readsAll := true
 	for _, move := range tenancy.Moves {
 		if scope.decide(move.FromTenantID) != tenantAuthAllowed {
-			access.withheldBefore = move.At
+			readsAll = false
 		} else if !slices.Contains(access.tenants, move.FromTenantID) {
 			access.tenants = append(access.tenants, move.FromTenantID)
 		}
+	}
+	if readsAll {
+		access.tenants = append(access.tenants, service.UnknownStewardTenant)
+	} else {
+		access.withheldBefore = tenancy.Moves[len(tenancy.Moves)-1].At.Add(service.StewardMoveMargin)
 	}
 	return access, true
 }
@@ -382,8 +389,8 @@ func (rd stewardLogReader) read(response *stewardLogsResponse, now time.Time) er
 		return err
 	}
 	completeness.WindowStart = rd.params.windowStart(now, newest)
-	if rd.access.withheldBefore.After(completeness.WindowStart) {
-		completeness.WithheldBefore = &rd.access.withheldBefore
+	if err := rd.readWithheld(completeness); err != nil {
+		return err
 	}
 	if err := rd.readGaps(completeness); err != nil {
 		return err
@@ -399,7 +406,9 @@ func (rd stewardLogReader) read(response *stewardLogsResponse, now time.Time) er
 		entries = entries[:rd.params.tail]
 	}
 	slices.Reverse(entries)
-	response.Events = rollupStewardLogsByCorrelationID(entries, rd.params.seesOutcomes())
+	response.Events = rollupStewardLogsByCorrelationID(entries, func(detected time.Time) bool {
+		return rd.params.seesOutcomes() && (completeness.WithheldBefore == nil || detected.After(*completeness.WithheldBefore))
+	})
 	return rd.readRemoved(completeness)
 }
 
@@ -444,7 +453,31 @@ func (rd stewardLogReader) readThrough(completeness *stewardLogCompleteness) err
 	for _, source := range rd.params.logSources() {
 		if through := status[source].Through; through.After(rd.access.withheldBefore) {
 			completeness.Sources[string(source)].Through = &through
+		} else if !through.IsZero() {
+			completeness.WithheldBefore = &rd.access.withheldBefore
 		}
+	}
+	return nil
+}
+
+// readWithheld says up to when requested entries of the window may be withheld. An
+// entry that nobody can assign to a tenant may also be newer than the last move.
+func (rd stewardLogReader) readWithheld(completeness *stewardLogCompleteness) error {
+	before := rd.access.withheldBefore
+	if before.IsZero() {
+		return nil
+	}
+	query := rd.entryQuery(completeness.WindowStart, 1)
+	query.TenantIDs = []string{service.UnknownStewardTenant}
+	unassigned, err := rd.store.Query(rd.ctx, query)
+	if err != nil {
+		return err
+	}
+	if len(unassigned) > 0 && !unassigned[0].Time.Before(before) {
+		before = unassigned[0].Time.Add(time.Millisecond)
+	}
+	if before.After(completeness.WindowStart) {
+		completeness.WithheldBefore = &before
 	}
 	return nil
 }
@@ -528,10 +561,10 @@ func (p stewardLogParams) overlapsWindow(gap stewardLogGap, start time.Time) boo
 // records in the order of their detection. Log entries, and events without a
 // correlation_id, are records of their own. Correlated events are merged into
 // one record (detection = earlier timestamp, outcome = later). A detection
-// without an outcome is marked PendingOutcome=true, unless seesOutcomes is false:
-// the outcome may then be held and not shown. An outcome whose detection was cut
+// without an outcome is marked PendingOutcome=true, unless seesOutcome is false for its
+// time: the outcome may then be held and not shown. An outcome whose detection was cut
 // off is a record of its own.
-func rollupStewardLogsByCorrelationID(entries []timeseries.LogEntry, seesOutcomes bool) []stewardLogRecord {
+func rollupStewardLogsByCorrelationID(entries []timeseries.LogEntry, seesOutcome func(detected time.Time) bool) []stewardLogRecord {
 	records := []stewardLogRecord{}
 	paired := make(map[string]int) // correlation_id -> index of its record
 
@@ -546,7 +579,7 @@ func rollupStewardLogsByCorrelationID(entries []timeseries.LogEntry, seesOutcome
 			records = append(records, stewardLogRecord{
 				CorrelationID:  e.CorrelationID,
 				Detection:      stewardEventOf(e),
-				PendingOutcome: seesOutcomes && e.Fields["event_kind"] != "outcome",
+				PendingOutcome: seesOutcome(e.Time) && e.Fields["event_kind"] != "outcome",
 			})
 			continue
 		}

@@ -218,10 +218,10 @@ func (c frameClock) correct(t time.Time) (corrected time.Time, ok bool) {
 	return corrected, !corrected.IsZero() && corrected.Year() >= 1 && corrected.Year() <= 9999
 }
 
-// timeIsUnknown reports whether the entry e has the time of its arrival because the frame had
-// no usable one.
+// timeIsUnknown reports whether it is not known when the text of the entry e was
+// written: the frame had no usable time, or it carries part of a local log file.
 func timeIsUnknown(e timeseries.LogEntry) bool {
-	return e.Time.Equal(e.Received)
+	return e.Time.Equal(e.Received) || e.Fields[logging.StewardEventSourceField] == logging.StewardEventSourceRepairFlush
 }
 
 // logFrame is what one log frame adds to the store: entries, or the time up to

@@ -993,7 +993,10 @@ func flushEntries(a repairAssessment, repairID string) []*transportpb.LogEntry {
 				Message:   chunk,
 				Timestamp: timestamppb.Now(),
 				Fields: map[string]string{
-					"source": "repair_flush", "kind": code, "file": filepath.Base(path), "repair_id": repairID,
+					logging.StewardEventSourceField: logging.StewardEventSourceRepairFlush,
+					"kind":                          code,
+					"file":                          filepath.Base(path),
+					"repair_id":                     repairID,
 				},
 			})
 		}

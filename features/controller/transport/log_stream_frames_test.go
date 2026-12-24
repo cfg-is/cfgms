@@ -20,6 +20,7 @@ import (
 	"github.com/cfgis/cfgms/pkg/logging"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces/timeseries"
+	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
 func testFrame(message string, fields map[string]string) *transportpb.LogEntry {
@@ -336,24 +337,67 @@ func TestAssignTenants_GapOverMoves(t *testing.T) {
 	assert.Len(t, heldEntries(t, store, "s1"), 3)
 }
 
-// A gap that ends now belongs to the present tenant, and an entry without a usable time
-// to the one before it.
+// What cannot be assigned with certainty belongs to no tenant. A gap has no text and
+// is divided at the move.
 func TestAssignTenants_AfterAMove(t *testing.T) {
 	now := time.Now().UTC()
+	movedAt := now.Add(-time.Hour)
 	tenancy := service.StewardTenancy{Current: "tenant-b", Moves: []business.StewardTenantMove{
-		{FromTenantID: "tenant-a", At: now.Add(-time.Hour)},
+		{FromTenantID: "tenant-a", At: movedAt},
 	}}
-	base := timeseries.LogEntry{Kind: timeseries.LogKindEntry, Time: now, Received: now}
-	known := base
-	known.Time = now.Add(-time.Minute)
+	at := func(when time.Time) timeseries.LogEntry {
+		return timeseries.LogEntry{Kind: timeseries.LogKindEntry, Time: when, Received: now}
+	}
+	flushed := at(now.Add(-time.Minute))
+	flushed.Fields = map[string]string{logging.StewardEventSourceField: logging.StewardEventSourceRepairFlush}
+	for name, tc := range map[string]struct {
+		entry timeseries.LogEntry
+		want  string
+	}{
+		"long before":             {at(movedAt.Add(-time.Hour)), "tenant-a"},
+		"just before":             {at(movedAt.Add(-time.Minute)), service.UnknownStewardTenant},
+		"just after":              {at(movedAt.Add(time.Minute)), service.UnknownStewardTenant},
+		"long after":              {at(now.Add(-time.Minute)), "tenant-b"},
+		"no usable time":          {at(now), service.UnknownStewardTenant},
+		"part of a log file":      {flushed, service.UnknownStewardTenant},
+		"a gap that ends now":     {gapEntry(at(now), now.Add(-time.Minute), now, 2), "tenant-b"},
+		"a gap just after a move": {gapEntry(at(now), movedAt, movedAt.Add(time.Second), 2), "tenant-b"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assigned := assignTenants([]timeseries.LogEntry{tc.entry}, tenancy)
+			require.Len(t, assigned, 1)
+			assert.Equal(t, tc.want, assigned[0].TenantID)
+			never := assignTenants([]timeseries.LogEntry{tc.entry}, service.StewardTenancy{Current: "tenant-b"})
+			assert.Equal(t, "tenant-b", never[0].TenantID, "a steward that never moved has one tenant")
+		})
+	}
+}
 
-	assigned := assignTenants([]timeseries.LogEntry{gapEntry(base, now.Add(-time.Minute), now, 2), base, known}, tenancy)
+// The steward is moved while it sends: the open stream follows.
+func TestLogStreamHandler_MoveWhileAStreamIsOpen(t *testing.T) {
+	store := newTestLogStore(t)
+	records := pkgtesting.SetupTestStorage(t).GetStewardStore()
+	require.NoError(t, records.RegisterSteward(t.Context(), &business.StewardRecord{ID: "s1", TenantID: "tenant-a", Status: business.StewardStatusActive}))
+	cs := service.NewControllerService(logging.NewNoopLogger())
+	cs.SetStewardStore(records)
+	h := NewLogStreamHandler(store, cs, logging.NewNoopLogger(), DefaultLogStreamConfig())
+	in := &logStreamIngest{h: h, peerID: "s1"}
+	event := func(message string, at time.Time) *transportpb.LogEntry {
+		e := testFrame(message, nil)
+		e.Timestamp = timestamppb.New(at)
+		return e
+	}
 
-	require.Len(t, assigned, 3)
-	assert.Equal(t, "tenant-b", assigned[0].TenantID)
-	assert.Equal(t, "2", assigned[0].Fields[logging.StewardLogFieldGapCount])
-	assert.Equal(t, "tenant-a", assigned[1].TenantID)
-	assert.Equal(t, "tenant-b", assigned[2].TenantID)
+	require.NoError(t, in.accept(t.Context(), event("first", time.Now().Add(-time.Hour))))
+	require.NoError(t, records.UpdateStewardTenant(t.Context(), "s1", "tenant-a", "tenant-b"))
+	require.NoError(t, in.accept(t.Context(), event("near the move", time.Now())))
+	require.NoError(t, in.accept(t.Context(), event("late", time.Now().Add(-time.Hour))))
+
+	tenants := map[string]string{}
+	for _, e := range heldEntries(t, store, "s1") {
+		tenants[e.Message] = e.TenantID
+	}
+	assert.Equal(t, map[string]string{"first": "tenant-a", "near the move": service.UnknownStewardTenant, "late": "tenant-a"}, tenants)
 }
 
 // A field name that only becomes a frame field by cleaning is left out.
