@@ -21,10 +21,10 @@ import (
 
 // terminalStewardManifestStatuses are the ControllerService steward statuses that must
 // never reach the manifest, mirroring the terminal set EnsureSteward already refuses to
-// promote out of (controller_service.go, Issue #3403). A steward's mTLS certificate is
+// promote a durable record out of (controller_service.go, Issue #3403). A steward's mTLS certificate is
 // never revoked or removed on decommission (handleDecommissionSteward tombstones the
-// durable record and best-effort updates this in-memory Status, but issues no
-// certManager.Revoke call and never deletes the registry entry), so a decommissioned
+// durable record and best-effort updates the in-memory Status of its own node, but issues
+// no certManager.Revoke call and never deletes the registry entry), so a decommissioned
 // device keeps a fully chain-valid client certificate indefinitely. Without this check,
 // TenantForDevice's existence-only test would keep answering "known" for that
 // certificate forever, handing a decommissioned steward the live WebAuthn operator
@@ -585,14 +585,13 @@ func (s *Server) handleGetRevocationManifest(w http.ResponseWriter, r *http.Requ
 //
 // Second, the certificate's CommonName must resolve to a known device — the same
 // "known identity, not just a valid chain" bar pkg/transport/quic.PeerStewardID applies
-// on the gRPC control plane (registeredStewardTenant). The node's live registry
-// (controllerService.GetStewardInfo) is asked first and its entry takes precedence. A
-// steward not in the node's live registry is resolved from the durable steward store
-// (durableStewardRecord), so this check accepts a steward that registered through a
-// peer node of a controller cluster on every node (Issue #6806); a durable record with
-// no tenant is refused. Third, that device's Status — from the live entry or the
-// durable record alike — must not be one of the terminal states
-// (terminalStewardManifestStatuses). The status check is required because
+// on the gRPC control plane (registeredStewardTenant). The node's live registry is asked
+// first (fleetStewardInfo). A steward not in it is resolved from the durable steward
+// store (durableStewardRecord), so this check accepts a steward that registered through
+// a peer node of a controller cluster on every node (Issue #6806); a durable record with
+// no tenant is refused. Third, that device's fleet status (service.FleetStatus, or the
+// status of the durable record when the node has no entry) must not be one of the
+// terminal states (terminalStewardManifestStatuses). The status check is required because
 // decommissioning a steward never revokes its mTLS certificate or removes its registry
 // entry (see terminalStewardManifestStatuses), so certificate validity and chain trust
 // alone would keep a decommissioned device "known" forever. A revoked certificate, an
@@ -632,14 +631,15 @@ func (s *Server) stewardTenantFromPeerCertificate(r *http.Request) (tenantID str
 }
 
 // registeredStewardTenant is the identity step of stewardTenantFromPeerCertificate: it
-// returns the tenant of a registered, non-terminal steward. The node's live registry
-// answers first and its entry takes precedence. A steward that registered or is
+// returns the tenant of a registered, non-terminal steward. For a steward in the node's
+// live registry the fleet status decides (fleetStewardInfo), so a status that another node
+// set or ended counts here too. A steward that registered or is
 // connected through a peer node of a controller cluster is not in this node's live
 // registry; it is resolved read-only from the shared durable steward store, the same
 // fallback stewardOwnerTenant uses (Issue #6806). A nil record (no store, not found,
 // or a store read error), a terminal status, or a record with no tenant is refused.
 func (s *Server) registeredStewardTenant(ctx context.Context, stewardID string) (string, bool) {
-	if info, known := s.controllerService.GetStewardInfo(stewardID); known {
+	if info, known := s.fleetStewardInfo(ctx, stewardID); known {
 		if _, terminal := terminalStewardManifestStatuses[info.Status]; terminal {
 			return "", false
 		}
