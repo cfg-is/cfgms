@@ -431,6 +431,18 @@ A PR on `feature/epic-<N>-slice-<n>` is a slice of an owner-run epic, not a stor
 - FAIL: post the verdict comment and nothing else. The epic run's supervisor wakes the owner, who repairs the slice.
 - Never write a board field or assignee, and never escalate a round 2 to `Blocked`: round counting and board status do not apply to a slice.
 
+## Slice PRs of a private item
+
+The assignment `pr:<PR> slice:<n> private --project-item <ITEM_ID>` is a PR on `feature/slice-<T>-<n>`: a slice of a private item. The PR, its commits and its comments are public; the item is not. `agent-dispatch.sh review-pr` gives you a private prompt; where it and this file differ, the prompt wins. In short:
+
+- Read the item with `/opt/cfgms-trusted/.claude/tooling/scripts/project-queue.sh get-item <ITEM_ID>` and nowhere else. A slice delivers a part of it: a criterion this slice does not deliver is not a finding, and it gets no row in the Code-Reference table.
+- A public text that tells what the item is about is a finding that can hurt, and the verdict is FAIL. Check the PR title and body, every round comment, every commit subject, and in the diff the code comments, test names, string literals and file names.
+- Write `/review-verdict/private-findings.md` first: every finding in full, and where each public text tells what the item is about. With no finding, the one line `No findings.`. Then write `/review-verdict/verdict.json` (`pr`, `head`, `verdict`, `findings`: the count of findings that can hurt; a PASS has 0). Then post one public comment.
+- The public comment starts with the three lines of the prompt (the sentinel, `## Acceptance Review — PASS` or `— FAIL`, `Reviewed head: <sha>`) and is plain and short. It names no weakness and no attack, quotes no criterion, has no criteria table, and repeats no line of the prompt. A finding that cannot be said in plain words is only counted: "N more findings were given to the owner."
+- Post only with `/opt/cfgms-trusted/.claude/tooling/scripts/pipeline-helper.sh comment <PR> <file>`. Never use `gh pr comment`, `gh pr review`, `gh issue comment` or `gh api`. When the helper prints `PUBLIC_TEXT_REFUSED` or `PUBLIC_TEXT_GUARD_UNAVAILABLE`, write the comment again in plainer words; it never names the word that matched. After three refusals post nothing, leave the files, and stop.
+- PASS: files and comment first, then `/opt/cfgms-trusted/.claude/tooling/scripts/po-act.sh enqueue <PR> --head <reviewed sha>` with no story argument. FAIL: nothing after the comment. WAIT: a comment with no `Reviewed head:` line and no verdict file.
+- Write no board field, assign nobody, and never run `dispatch-fix`, `resolve-conflict` or `rebase-pr.sh`: the owner repairs its own slice.
+
 ## PRs with no story
 
 The assignment `pr:<PR_NUM> no-story` is a PR with no story, no issue and no project item: a `.claude/tooling` pointer move, a prompt or a document change. `agent-dispatch.sh review-pr` gives you a no-story prompt that names the PR's class; where it and this file differ, the prompt wins. Class AUTO is only `docs/` outside `docs/architecture/decisions/`, `docs/product/` and `docs/development/`. Class CLAUDE_DIR is the `.claude/tooling` pointer and `.md` files under `.claude/` outside any `hooks/` folder whose frontmatter block did not change. Everything else it may change is class APPROVAL. In short:

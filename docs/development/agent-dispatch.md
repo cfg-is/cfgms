@@ -37,7 +37,7 @@ Developer (architect)
 ├── /dispatch <issue#>           deterministic, no LLM
 │     └── .claude/tooling/scripts/po-act.sh dispatch <N>
 │           ├── gates: capacity, image staleness, Dependencies, unfinished run
-│           ├── lease story-<item>, claim Ready → In Progress
+│           ├── lease story-x<hash>, claim Ready → In Progress
 │           └── supervisor.py run issue <N> --lease-handoff --detach   (host)
 │                 PREPARE   gates, candidate repo at main, workspace, context/ (spec from the project item)
 │                 AGENT     podman run cfg-agent:latest   (no GH_TOKEN, no gh/git credentials)

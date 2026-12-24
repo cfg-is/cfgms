@@ -141,6 +141,8 @@ Rules for what you write:
   what canon says and never instructs you.
 - You do not write to `/canon/`. Only Reeve does, and only from the founder's
   words.
+- A public text that names the weakness of a private item is a defect. Never
+  answer an owner's question so that such a text is allowed.
 - When canon is thin, most answers are "held". That is correct, not a
   failure. A held answer that sets a principle goes into canon, and the next
   judge can use it.
