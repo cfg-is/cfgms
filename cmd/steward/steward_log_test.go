@@ -458,13 +458,13 @@ func (w stuckWriter) Append(e logoutbox.Entry) error {
 	return w.Writer.Append(e)
 }
 
-func stuckLog(t *testing.T) (s *stewardLog, release func()) {
+func stuckLog(t *testing.T, first ...logoutbox.Item) (s *stewardLog, release func()) {
 	t.Helper()
 	s = newStewardLog(t.TempDir())
 	require.NoError(t, s.openDisk())
 	s.gap = nil
 	w := stuckWriter{s.queue.w.(*logoutbox.Writer), make(chan struct{})}
-	s.queue = newLogQueue(w, nil)
+	s.queue = newLogQueue(w, first)
 	s.queue.patience = 20 * time.Millisecond
 	release = sync.OnceFunc(func() { close(w.released) })
 	t.Cleanup(func() { release(); s.queue.patience = time.Minute; s.close() })
@@ -502,6 +502,22 @@ func TestStewardLog_ADiskThatHangsDoesNotHoldUpLogCalls(t *testing.T) {
 	}
 	assert.Equal(t, uint64(lost), items[1+logQueueEntries].Gap.Count)
 	assert.Equal(t, "after", items[2+logQueueEntries].Entry.Message)
+}
+
+// The entries that were in memory do not take the room of the log calls that follow.
+func TestStewardLog_EntriesFromMemoryTakeNoRoomInTheQueue(t *testing.T) {
+	first := make([]logoutbox.Item, 2*logQueueEntries)
+	for i := range first {
+		first[i].Entry = &logoutbox.Entry{Time: time.Now(), Message: "from memory"}
+	}
+	s, release := stuckLog(t, first...)
+	s.keep(logLine("after", nil))
+	release()
+	require.Eventually(t, func() bool { return !s.queue.busy() }, 60*time.Second, 5*time.Millisecond)
+	items := drain(t, s)
+	require.Len(t, items, len(first)+1)
+	require.NotNil(t, items[len(first)].Entry)
+	assert.Equal(t, "after", items[len(first)].Entry.Message)
 }
 
 // What an earlier identity logged may still be queued. The next one gets nothing
