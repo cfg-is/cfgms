@@ -226,9 +226,8 @@ func TestCrossNodeCommandDelivery_ReachesStewardConnectedToPeerNode(t *testing.T
 	}
 
 	// The outbox row's lifecycle transition (Issue #3757, ADR-031 Decision 2):
-	// this test records the successful publish as delivered itself. The API's
-	// senders do so for every type but sync_config, whose row stays pending
-	// until the steward confirms it (service.MarkSent).
+	// a successful publish is recorded exactly as handlers_stewards.go records
+	// one after a successful commandPublisher call.
 	require.NoError(t, commandStore.UpdateDeliveryStatus(ctx, rec.ID, business.DeliveryStatusDelivered, ""))
 	after, err := commandStore.GetCommandRecord(ctx, rec.ID)
 	require.NoError(t, err)

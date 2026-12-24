@@ -125,11 +125,11 @@ func (f *pushGateFixture) requireSent(t *testing.T) {
 	t.Helper()
 	select {
 	case cmd := <-f.received:
-		assert.Equal(t, gateTestCommand, service.DeliveryRowID(cmd.Command.ID))
+		assert.Equal(t, gateTestCommand, cmd.Command.ID)
 	case <-time.After(2 * time.Second):
 		t.Fatal("the steward never received the pending command")
 	}
-	f.requireRow(t, business.DeliveryStatusPending, business.DeliveryDetailSentAwaitingSteward)
+	f.requireRow(t, business.DeliveryStatusDelivered, "")
 }
 
 func (f *pushGateFixture) requireRow(t *testing.T, status business.DeliveryStatus, detail string) {

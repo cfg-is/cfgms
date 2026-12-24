@@ -27,19 +27,15 @@ import (
 type MoveResourceToClusterNodeExecutor struct {
 	store     cfgconfig.ConfigStore
 	configSvc *service.ConfigurationServiceV2
-	deliver   DeliverConfigFunc
 }
 
 // NewMoveResourceToClusterNodeExecutor constructs a MoveResourceToClusterNodeExecutor.
 // store handles all reads and the cluster-policies write (no service-layer equivalent for
 // that namespace). configSvc handles the device-scope write via its validated + fan-out path.
-// deliver is called after each successful device-scope write; nil leaves the delivery to the
-// fan-out alone, which a steward that is not connected misses.
-func NewMoveResourceToClusterNodeExecutor(store cfgconfig.ConfigStore, configSvc *service.ConfigurationServiceV2, deliver DeliverConfigFunc) *MoveResourceToClusterNodeExecutor {
+func NewMoveResourceToClusterNodeExecutor(store cfgconfig.ConfigStore, configSvc *service.ConfigurationServiceV2) *MoveResourceToClusterNodeExecutor {
 	return &MoveResourceToClusterNodeExecutor{
 		store:     store,
 		configSvc: configSvc,
-		deliver:   deliver,
 	}
 }
 
@@ -182,7 +178,6 @@ func (e *MoveResourceToClusterNodeExecutor) removeResourceFromDevice(
 		err := fmt.Errorf("move_resource_to_cluster step %q: persist device config for steward %q: %w", stepName, stewardID, writeErr)
 		return failedMoveResult(startTime, err), err
 	}
-	deliverConfig(ctx, e.deliver, tenantID, stewardID)
 	return completedMoveResult(startTime), nil
 }
 

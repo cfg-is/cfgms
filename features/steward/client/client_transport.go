@@ -2443,11 +2443,10 @@ type fetchedConfig struct {
 // applyFetchedConfigLocked applies the result of config fetch fetch holding
 // configApplyMu, unless the client is stopping or the result is stale. It
 // reports the generation of the config it put in force and whether it was
-// applied without error. A stale result is no error, a newer one was applied; a
-// stopping client is (errConfigApplyStopping).
+// applied without error.
 func (c *TransportClient) applyFetchedConfigLocked(fetch fetchedConfig, commandID, version, configHash string, goConfig *stewardconfig.StewardConfig) (gen uint64, applied bool, err error) {
 	if !c.lockConfigApply() {
-		return 0, false, errConfigApplyStopping
+		return 0, false, nil
 	}
 	defer c.configApplyMu.Unlock()
 	if c.staleConfigFetch(fetch.seq, commandID, version) {
@@ -3018,7 +3017,7 @@ func (c *TransportClient) StartConvergenceLoop(ctx context.Context) {
 				c.guard(componentConvergence, func() {
 					c.logger.Info("Scheduled convergence triggered", "interval", interval)
 					if err := c.TriggerConvergence(ctx); err != nil {
-						c.logConfigSyncFailure(c.logger.Warn, "Scheduled convergence failed", err)
+						c.logger.Warn("Scheduled convergence failed", "error", err)
 					}
 					// Tier-2 cadence: run whole-domain observe sweep every Nth cycle.
 					// The counter increments regardless of convergence success so the
@@ -3814,7 +3813,8 @@ func (c *TransportClient) fetchAfterReadmission(ctx context.Context) {
 		return
 	}
 	if err := c.syncConfigInBackground(ctx, "readmission"); err != nil {
-		c.logConfigSyncFailure(c.logger.Warn, "Configuration fetch after re-admission failed", err)
+		c.logger.Warn("Configuration fetch after re-admission failed",
+			"error", logging.SanitizeLogValue(err.Error()))
 	}
 }
 
@@ -4695,7 +4695,7 @@ func (c *TransportClient) startOnConnectSync() {
 	// declared ModuleCallTimeoutSec.
 	go c.guard(componentOnConnectSync, func() {
 		if err := c.syncConfigInBackground(context.Background(), "on-connect"); err != nil {
-			c.logConfigSyncFailure(c.logger.Info, "On-connect config sync skipped", err)
+			c.logger.Info("On-connect config sync skipped", "error", logging.SanitizeLogValue(err.Error()))
 		}
 	})
 }
@@ -4709,7 +4709,7 @@ func (c *TransportClient) startConfigRefetch() {
 	// ModuleCallTimeoutSec.
 	go c.guard(componentConfigRefetch, func() {
 		if err := c.syncConfigInBackground(context.Background(), "signing-trust-change"); err != nil {
-			c.logConfigSyncFailure(c.logger.Info, "Configuration re-fetch after signing-cert trust change failed", err)
+			c.logger.Info("Configuration re-fetch after signing-cert trust change failed", "error", logging.SanitizeLogValue(err.Error()))
 		}
 	})
 }

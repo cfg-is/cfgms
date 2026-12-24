@@ -478,11 +478,12 @@ func (s *Server) recordConfigPushDeliveryOutcomes(r *http.Request, result push.F
 		if rec == nil {
 			continue
 		}
-		// rec takes the stored status and detail, which the response carries.
-		if _, err := service.MarkSent(r.Context(), s.commandStore, rec); err != nil {
-			s.logger.Warn("Failed to record that the config sync was sent", "push_id", pushID,
+		if err := s.commandStore.UpdateDeliveryStatus(r.Context(), rec.ID, business.DeliveryStatusDelivered, ""); err != nil {
+			s.logger.Warn("Failed to record delivered status", "push_id", pushID,
 				"steward_id", logging.SanitizeLogValue(stewardID), "error", logging.SanitizeLogValue(err.Error()))
+			continue
 		}
+		rec.DeliveryStatus = business.DeliveryStatusDelivered
 	}
 	for stewardID, deliveryErr := range result.Failed {
 		s.logger.Error("Config push fan-out delivery failed",
@@ -497,10 +498,13 @@ func (s *Server) recordConfigPushDeliveryOutcomes(r *http.Request, result push.F
 		// terminally failed: the outbox row is the guarantee under the fast
 		// path (ADR-031 Decision 2/3) — it drains on the steward's next
 		// reconnect rather than being abandoned after one failed attempt.
-		if err := service.MarkNotSent(r.Context(), s.commandStore, rec, deliveryErr); err != nil {
+		detail := logging.SanitizeLogValue(deliveryErr.Error())
+		if err := s.commandStore.UpdateDeliveryStatus(r.Context(), rec.ID, business.DeliveryStatusPending, detail); err != nil {
 			s.logger.Warn("Failed to record delivery attempt failure", "push_id", pushID,
 				"steward_id", logging.SanitizeLogValue(stewardID), "error", logging.SanitizeLogValue(err.Error()))
+			continue
 		}
+		rec.DeliveryDetail = detail
 	}
 }
 
@@ -517,7 +521,6 @@ func configPushDeliveries(targeted []*service.StewardInfo, recordsByStewardID ma
 			StewardID: st.ID,
 			CommandID: rec.ID,
 			Status:    string(rec.DeliveryStatus),
-			Detail:    rec.DeliveryDetail,
 		})
 	}
 	return deliveries

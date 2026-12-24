@@ -767,9 +767,10 @@ The fleet registry is backed by a `StewardStore` (see `pkg/storage/interfaces/bu
 
 **Steward lifecycle states**: `registered` → `active` → `lost` / `deregistered`. A steward that raises a tamper alarm, or is admitted locked, is `tampered` until an operator restores, repairs or bans it (`revoked`); see [Tampered State](#tampered-state-epic-5621). Records are retained indefinitely for audit; a `lost` steward can re-register and will have its record updated in place, and one that connects or heartbeats again is `active`. A status set by an operator, and `tampered`, do not change on contact.
 
-<a id="fleet-status"></a>**Fleet Status**: a node holds a registry entry for each steward it has served or loaded at startup, and the durable record is shared by all nodes. The two can differ, because `lost` is written to the record only (see [who writes `lost`](#who-writes-lost)). `service.FleetStatus` decides the one status that is shown, and every list, detail, count and selector reads it: `ListFleetStewards` (and with it the fleet query behind selectors, `GET /api/v1/fleet/health`, rollouts and config push), the steward list, the steward detail and the `connection_status` of a steward's compliance. A steward with no entry on the node has the record's status. For one with an entry:
+<a id="fleet-status"></a>**Fleet Status**: a node holds a registry entry for each steward it has served or loaded at startup, and the durable record is shared by all nodes. The two can differ, because `lost` is written to the record only (see [who writes `lost`](#who-writes-lost)), and because the node that changes a status writes the record and its own entry, not the entries of the other nodes. `service.FleetStatus` decides the one status that is shown, and every list, detail, count and selector reads it: `ListFleetStewards` (and with it the fleet query behind selectors, `GET /api/v1/fleet/health`, rollouts and config push), the steward list, the steward detail and the `connection_status` of a steward's compliance. The operator credential manifest that a passkey-signed command needs, and the HTTPS routes that a steward calls with its certificate (its revocation manifest and the authenticated binary downloads), decide on the same status: they refuse a steward that is `archived`, `dormant`, `revoked` or `deregistered`, whichever node serves the request. (No manifest is built for a steward that has no entry on the node.) A steward with no entry on the node has the record's status. For one with an entry:
 
 - A record that contact does not end (`tampered`, `revoked`, `archived`, `dormant`, `deregistered`, or another status an operator set) decides.
+- An entry that holds such a status (or `quarantined`) while the record is `registered`, `active` or `lost` shows the record's status: another node ended it, by a re-admission, a tamper restore or the claim of an approved registration. Each of these writes the record first, so the record is not older than the entry. The next connect to this node makes the entry, and a `registered` or `lost` record, `active`. A connect or heartbeat never ends such a status while the record itself holds it. An entry with no record, or whose record cannot be read, keeps its status: a registration held as `quarantined` has no record until it is claimed.
 - An entry that is `lost` shows the record's status: a peer node may have served the reconnect.
 - An entry that is `registered` with a record that is `active` shows `active`: the steward registered on this node and connected to a peer node.
 - An entry that is `registered` or `active` with a record that is `lost` is decided by two times. The *time of loss* is the record's `last_seen`, which a transition to `lost` sets. The *last contact* is when this node last received a registration, connect or heartbeat from the steward (`StewardInfo.LastContact`, this node's clock, never the send time in the heartbeat). With no contact since the time of loss, the steward is `lost`. With a later contact, another node wrote the `lost` late, and the steward keeps the entry's status for as long as that contact is no older than the 60-second offline threshold. After that it is `lost`: the contact may not have reached the record, and a record that is already `lost` is not written again when the steward then goes silent. A record without a time of loss does not change the status.
@@ -1863,60 +1864,10 @@ A record-backed command is sent to the steward under its delivery record ID
 (`Publisher.PublishCommandWithID` / `TriggerConfigSyncWithID`): the `command_id`
 an operator sees in the API is the `Command.ID` the steward receives. A drained
 re-send of a `pending` record reuses that same ID, so a steward that already
-accepted it inside its replay window (`ErrCommandDuplicate`, 5 minutes) drops the
+accepted it inside its replay window (`ErrCommandReplay`, 5 minutes) drops the
 re-send instead of running the command a second time. A re-send after the window,
-or after a steward restart, still runs. Send paths with no delivery record keep
-generated IDs. `sync_config` is the exception, described next.
-
-**A configuration sync is settled by the steward, not by the send.** A send into a
-connection that went silent without a close succeeds locally until the QUIC idle
-timeout ends the connection, so for a `sync_config` row a successful send proves
-nothing. The row stays `pending` with detail `sent_awaiting_steward`
-(`service.MarkSent`), and the steward's events for the command decide
-(`service.ConfirmConfigSync`, called for every completion and failure event; only the
-steward that owns the row can settle it):
-
-| Steward event | Row |
-|---|---|
-| `command_completed`: it fetched its configuration and ran it, or was told that it has none | `acknowledged`, which is final |
-| `command_failed`: it could not fetch, verify or read it | stays `pending`, detail `steward_reported_failure` |
-| none, or only `command_received` | stays `pending` |
-
-`acknowledged` does not say that every resource converged. A resource that failed is
-reported in the steward's configuration status, and the steward tries it again on each
-convergence tick because it holds the configuration.
-
-A row that is still `pending` when the steward connects again is sent again. The
-repeat carries a new command ID, the row ID plus `~` and eight hex digits
-(`service.RepeatCommandID`, mapped back by `service.DeliveryRowID`): under the same ID
-the steward's replay window would refuse a repeat of a sync whose fetch was lost in the
-same cut. A repeat can therefore run a sync a second time, which is harmless: the
-command carries no configuration, the steward fetches its current one. All other
-command types keep the rule that a successful send makes the row `delivered`.
-
-One sync brings a steward up to date for all its open rows, so a connect sends one: the
-newest row that is not a config push is sent, and the older ones get the detail
-`covered_by_command:<command ID of the repeat>`. When the steward completes exactly that
-command, they are acknowledged with it. The match is on the command ID and not on time,
-because the clocks of controller nodes differ. Each config push row is still sent by
-itself, because the crossing decision and the push's own status belong to that row. A
-steward whose sync always fails therefore gets one repeat, plus one for each open push,
-at each connect. A steward from before the "no configuration" answer reports a failure
-when its last configuration was removed and is one such case.
-
-While nodes of a cluster run different versions, a node from before this rule still
-records its own sends as `delivered` and does not read the steward's report, so a sync it
-sent into a silent connection is lost as before, and a row stays `pending` until the
-steward connects to an upgraded node.
-
-This covers every configuration change that records a delivery: a config upload or
-delete, a launcher rollout, rollback or halt on a steward or a tenant, a config push, a
-tag or role change, and the workflow steps `set_ha_role` and
-`move_resource_to_cluster`. These have no delivery row: a git sync import and a
-reboot-window change, which send no sync at all (the steward reads them at its next
-configuration fetch); the save=deploy fan-out to the other stewards of the tenant,
-which includes the other cluster members after `move_resource_to_cluster` changed the
-cluster's document; and a batch job, which waits for each steward's completion itself.
+or after a steward restart, still runs; `sync_config` is idempotent. Send paths
+with no delivery record keep generated IDs.
 
 **Steward rejection report (Issue #4569).** When a steward refuses an inbound
 command on its receive path, it sends the controller a `types.Response` with
@@ -1935,9 +1886,7 @@ writes `DeliveryDetail` from its own constants, never the wire string. Two rules
 
 - `duplicate_id` on a `pending` or `delivered` record means the steward already
   holds the ID, so the record becomes `delivered` (this is how a drained re-send
-  of an already-accepted command resolves). A `sync_config` record is left
-  unchanged: that the steward holds the command does not say that it applied the
-  configuration.
+  of an already-accepted command resolves).
 - Any other code on a `pending` or `delivered` record makes it `rejected`.
   Records in any other state are left unchanged.
 
@@ -1945,21 +1894,20 @@ A `term_fenced` rejection is the one exception, and only when the report also
 carries `retryable: true` (Issue #4866). Both the code and the flag are required,
 because the flag comes from a steward that may be compromised. Such a command was
 most likely stamped during a leadership change, so the recorder asks
-`Publisher.RetryFenced` to re-send it — the refused command's ID, with type and params
-from the delivery record — after `FenceRetryDelay` (default 2 seconds), with the term read again at
+`Publisher.RetryFenced` to re-send it — same ID, type and params from the delivery
+record — after `FenceRetryDelay` (default 2 seconds), with the term read again at
 send time. A fence-rejected command never enters the steward's replay cache, so the
-re-send is not a `duplicate_id`. Each delivery record gets at most `MaxFenceRetries` (3)
-re-sends, whatever repeat ID a refusal names. A re-send the steward accepts leaves the record `delivered` with detail
-`term_fenced: delivered on retry <n>` (a `sync_config` record stays `pending` until
-the steward reports the outcome); a transport failure on a re-send returns the
+re-send is not a `duplicate_id`. Each command gets at most `MaxFenceRetries` (3)
+re-sends. A re-send the steward accepts leaves the record `delivered` with detail
+`term_fenced: delivered on retry <n>`; a transport failure on a re-send returns the
 record to `pending` for the on-connect drain. When all 3 re-sends are rejected, the
 record ends `rejected` with detail `term_fenced`. The attempt count is held per
 node in a TTL cache and is not persisted, so a controller restart or a stream that
 moves nodes can restart the budget. Every other rejection code is not retried.
 
-`rejected` and `acknowledged` are terminal: `UpdateDeliveryStatus` never moves a record
-out of them and returns `ErrDeliveryStatusTerminal`, which also settles the race where
-the steward's answer arrives before the sender's own write.
+`rejected` is terminal: `UpdateDeliveryStatus` never moves a record out of it and
+returns `ErrDeliveryStatusTerminal`, which also settles the race where the
+steward's rejection arrives before the publisher's own `delivered` write.
 Commands with no delivery record (generated IDs) are counted, not recorded.
 
 The job dispatcher sends `execute_script` under a generated ID with no delivery

@@ -21,31 +21,15 @@ import (
 type SetHARoleNodeExecutor struct {
 	store     cfgconfig.ConfigStore
 	configSvc *service.ConfigurationServiceV2
-	deliver   DeliverConfigFunc
-}
-
-// DeliverConfigFunc delivers the stored configuration of stewardID in tenantID to the
-// steward, through a durable delivery that is repeated until the steward confirms it. It
-// reports no error: the configuration is already stored when it is called.
-type DeliverConfigFunc = func(ctx context.Context, tenantID, stewardID string)
-
-// deliverConfig calls deliver when there is one.
-func deliverConfig(ctx context.Context, deliver DeliverConfigFunc, tenantID, stewardID string) {
-	if deliver != nil {
-		deliver(ctx, tenantID, stewardID)
-	}
 }
 
 // NewSetHARoleNodeExecutor constructs a SetHARoleNodeExecutor.
 // store is used read-only (GetConfig). configSvc is used for the validated,
-// fan-out write path (SetConfiguration) — never raw ConfigStore.StoreConfig. deliver is
-// called after each successful write; nil leaves the delivery to the fan-out alone, which
-// a steward that is not connected misses.
-func NewSetHARoleNodeExecutor(store cfgconfig.ConfigStore, configSvc *service.ConfigurationServiceV2, deliver DeliverConfigFunc) *SetHARoleNodeExecutor {
+// fan-out write path (SetConfiguration) — never raw ConfigStore.StoreConfig.
+func NewSetHARoleNodeExecutor(store cfgconfig.ConfigStore, configSvc *service.ConfigurationServiceV2) *SetHARoleNodeExecutor {
 	return &SetHARoleNodeExecutor{
 		store:     store,
 		configSvc: configSvc,
-		deliver:   deliver,
 	}
 }
 
@@ -98,11 +82,19 @@ func (e *SetHARoleNodeExecutor) ExecuteSetHARoleStep(ctx context.Context, step w
 	}
 
 	// Find the hyperv.vm resource named vmName.
-	resource := findVMResource(&cfg, vmName)
-	if resource == nil {
+	resourceIdx := -1
+	for i, r := range cfg.Resources {
+		if r.Name == vmName && r.Module == "hyperv.vm" {
+			resourceIdx = i
+			break
+		}
+	}
+	if resourceIdx < 0 {
 		err = fmt.Errorf("set_ha_role step %q: hyperv.vm resource %q not found in steward %q device config", step.Name, vmName, stewardID)
 		return failedHARoleResult(startTime, err), err
 	}
+
+	resource := &cfg.Resources[resourceIdx]
 
 	// Idempotent re-run: if ha_role already matches desired state, no write needed.
 	if haRoleAlreadySet(resource.Config, clusterName, resourceGroupName) {
@@ -125,20 +117,8 @@ func (e *SetHARoleNodeExecutor) ExecuteSetHARoleStep(ctx context.Context, step w
 		err = fmt.Errorf("set_ha_role step %q: persist config for steward %q: %w", step.Name, stewardID, writeErr)
 		return failedHARoleResult(startTime, err), err
 	}
-	deliverConfig(ctx, e.deliver, tenantID, stewardID)
 
 	return completedHARoleResult(startTime), nil
-}
-
-// findVMResource returns the hyperv.vm resource of cfg named vmName, or nil. The pointer is
-// into cfg, so a change through it is a change to cfg.
-func findVMResource(cfg *stewardtypes.StewardConfig, vmName string) *stewardtypes.ResourceConfig {
-	for i := range cfg.Resources {
-		if r := &cfg.Resources[i]; r.Name == vmName && r.Module == "hyperv.vm" {
-			return r
-		}
-	}
-	return nil
 }
 
 // haRoleAlreadySet returns true when ha_role in the resource config already matches

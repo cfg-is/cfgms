@@ -20,7 +20,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/cfgis/cfgms/features/controller/service"
 	controlplaneTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
@@ -153,92 +152,6 @@ func TestConvergenceFailedApplyCounted(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, business.CommandStatusFailed, rec.Status)
 	assert.Equal(t, convergenceFailedMessage, rec.ErrorMessage)
-}
-
-// A failed apply is sent again on the steward's next connect, under a repeat's command ID.
-// When the repeat works the row becomes completed and the convergence is measured once; a
-// failed event after that changes nothing.
-func TestConvergenceFailedRowCompletedByARepeat(t *testing.T) {
-	const rowID = "push-1-steward-1"
-	h := newConvergenceHarness(t, newRealCommandStore(t))
-	h.seedDelivery(t, rowID, "sync_config", pushPayload(), time.Now().Add(-time.Second))
-
-	h.deliver(t, completionEvent(rowID, controlplaneTypes.EventCommandFailed))
-	h.deliver(t, completionEvent(service.RepeatCommandID(rowID), controlplaneTypes.EventCommandFailed))
-	assert.Equal(t, 1.0, h.failures(t), "a repeat that fails too is not another failed delivery")
-
-	h.deliver(t, completionEvent(service.RepeatCommandID(rowID), controlplaneTypes.EventCommandCompleted))
-	h.deliver(t, completionEvent(service.RepeatCommandID(rowID), controlplaneTypes.EventCommandFailed))
-	h.deliver(t, completionEvent(service.RepeatCommandID(rowID), controlplaneTypes.EventCommandCompleted))
-	assert.Equal(t, 1.0, h.failures(t))
-	assert.Equal(t, 1.0, h.observations(t))
-	rec, err := h.store.GetCommandRecord(context.Background(), rowID)
-	require.NoError(t, err)
-	assert.Equal(t, business.CommandStatusCompleted, rec.Status)
-	assert.Empty(t, rec.ErrorMessage)
-}
-
-// A steward reports only on its own delivery: a report that names the row of another
-// steward of the same push measures nothing and leaves that row as it is.
-func TestConvergenceForeignStewardIgnored(t *testing.T) {
-	ctx := context.Background()
-	for _, typ := range []controlplaneTypes.EventType{controlplaneTypes.EventCommandCompleted, controlplaneTypes.EventCommandFailed} {
-		t.Run(string(typ), func(t *testing.T) {
-			h := newConvergenceHarness(t, newRealCommandStore(t))
-			logger := logging.NewCapturingLogger()
-			h.obs.logger = logger
-			for _, id := range []string{"steward-1", "steward-2"} {
-				require.NoError(t, h.store.CreateCommandRecord(ctx, &business.CommandRecord{
-					ID: "push-1-" + id, Type: "sync_config", StewardID: id, TenantID: "tenant-a",
-					Payload: pushPayload(), IssuedAt: time.Now().Add(-time.Second),
-				}))
-			}
-			for _, id := range []string{"push-1-steward-2", service.RepeatCommandID("push-1-steward-2")} {
-				h.deliver(t, completionEvent(id, typ)) // reported by steward-1
-			}
-			assert.Zero(t, h.observations(t))
-			assert.Zero(t, h.failures(t))
-			rec, err := h.store.GetCommandRecord(ctx, "push-1-steward-2")
-			require.NoError(t, err)
-			assert.Equal(t, business.CommandStatusPending, rec.Status)
-			_, warned := logger.FindWarn("Convergence observer dropped a report from a steward that does not own the record")
-			assert.True(t, warned)
-
-			h.deliver(t, completionEvent("push-1-steward-1", typ))
-			assert.Equal(t, 1.0, h.observations(t)+h.failures(t), "its own row is measured")
-		})
-	}
-}
-
-// The steward's report settles the delivery of every sync_config row, with or without a
-// push behind it, through the event handler New subscribes.
-func TestHandleEventFromProvider_SettlesConfigSyncDelivery(t *testing.T) {
-	sm := pkgtesting.SetupTestStorage(t)
-	srv := &Server{logger: logging.NewNoopLogger(), storageManager: sm}
-	store := sm.GetCommandStore()
-	ctx := context.Background()
-	for _, id := range []string{"cfg-update-1", "cfg-update-2"} {
-		require.NoError(t, store.CreateCommandRecord(ctx, &business.CommandRecord{
-			ID: id, Type: string(controlplaneTypes.CommandSyncConfig), StewardID: "steward-1", TenantID: "tenant-a",
-		}))
-	}
-	requireRow := func(id string, status business.DeliveryStatus, detail string) {
-		t.Helper()
-		rec, err := store.GetCommandRecord(ctx, id)
-		require.NoError(t, err)
-		assert.Equal(t, status, rec.DeliveryStatus)
-		assert.Equal(t, detail, rec.DeliveryDetail)
-	}
-
-	require.NoError(t, srv.handleEventFromProvider(ctx, completionEvent("cfg-update-1", controlplaneTypes.EventCommandFailed)))
-	requireRow("cfg-update-1", business.DeliveryStatusPending, business.DeliveryDetailStewardReportedFailure)
-	require.NoError(t, srv.handleEventFromProvider(ctx, completionEvent(service.RepeatCommandID("cfg-update-1"), controlplaneTypes.EventCommandCompleted)))
-	requireRow("cfg-update-1", business.DeliveryStatusAcknowledged, "")
-
-	foreign := completionEvent("cfg-update-2", controlplaneTypes.EventCommandCompleted)
-	foreign.StewardID = "steward-2"
-	require.NoError(t, srv.handleEventFromProvider(ctx, foreign))
-	requireRow("cfg-update-2", business.DeliveryStatusPending, "")
 }
 
 func TestConvergenceUnknownCommandIgnored(t *testing.T) {

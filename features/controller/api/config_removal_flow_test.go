@@ -35,7 +35,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	controllerapi "github.com/cfgis/cfgms/features/controller/api"
-	"github.com/cfgis/cfgms/features/controller/service"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
@@ -79,7 +78,6 @@ func declareUnplaceable(t *testing.T, ctrl *flowController, driver *controllerap
 		return ok && entry["desired_launcher_version"] == flowUnplaceableLauncher
 	})
 	s.waitReportedPlacement(t, ctrl, flowUnplaceableLauncher, "failed")
-	s.waitAllAcknowledged(t, driver)
 	s.assertNothingPlaced(t)
 }
 
@@ -200,8 +198,9 @@ func deliveryIDs(driver *controllerapi.LauncherRolloutDriver, stewardID string) 
 }
 
 // waitConfigRemoved waits, for at most limit, until the steward drops its
-// configuration, and returns the config sync delivery that made it, which the
-// steward acknowledged.
+// configuration, and returns the config sync delivery that made it. The
+// controller records a delivery after its send, so the steward may act on the
+// command before the record says delivered.
 func (s *flowSteward) waitConfigRemoved(t *testing.T, driver *controllerapi.LauncherRolloutDriver, limit time.Duration) string {
 	t.Helper()
 	var removed map[string]interface{}
@@ -210,10 +209,16 @@ func (s *flowSteward) waitConfigRemoved(t *testing.T, driver *controllerapi.Laun
 		removed, ok = s.log.FindWarn(flowConfigRemoved)
 		return ok
 	})
-	commandID, _ := removed["command_id"].(string)
-	id := service.DeliveryRowID(commandID)
+	id, _ := removed["command_id"].(string)
 	require.Contains(t, deliveryIDs(driver, s.id), id, "a config sync the controller recorded removed the configuration")
-	s.waitAcknowledged(t, driver, id)
+	s.waitFor(t, "the controller recording config sync "+id+" delivered", func() bool {
+		for _, d := range driver.ConfigUpdateDeliveries(s.id) {
+			if d.ID == id {
+				return d.DeliveryStatus != business.DeliveryStatusPending
+			}
+		}
+		return false
+	})
 	return id
 }
 

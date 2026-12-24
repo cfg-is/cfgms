@@ -276,16 +276,14 @@ independent lifecycles on the same `CommandRecord`:
   has executed the command: `pending` → `executing` → `completed` / `failed` /
   `cancelled`. Owned and transitioned by `features/steward/commands.Handler` on
   the steward side.
-- **Delivery status** (`DeliveryStatus`, Issue #3757) — whether the command
-  reached the steward: `pending` → `delivered` → `acknowledged`, with terminal
-  failures recorded distinctly as `failed` or `rejected`. `delivered` means that the
-  dispatching controller's send succeeded. A `sync_config` row skips it: it stays
-  `pending` until the steward reports that it ran the sync and is then `acknowledged`
-  (see [Controller operating model](controller-operating-model.md)). Owned and transitioned by the controller (e.g.
+- **Delivery status** (`DeliveryStatus`, Issue #3757) — whether the *dispatching
+  controller* has gotten the command onto the wire to that steward at all:
+  `pending` → `delivered` → `acknowledged`, with terminal failures recorded
+  distinctly as `failed`. Owned and transitioned by the controller (e.g.
   `handleConfigPush` in `features/controller/api`).
 
 The two are orthogonal: a record can be execution-`pending` and
-delivery-`delivered` (sent to the steward, no outcome reported yet), or
+delivery-`delivered` (the steward has it but hasn't started on it yet), or
 execution-`completed` with delivery history irrelevant on the steward's own
 copy of the record (a steward only ever writes its own execution status).
 
@@ -361,9 +359,8 @@ copy of the record (a steward only ever writes its own execution status).
   for in-flight cancellation — durable state is entirely in the store.
 
 **Status values**: execution `pending` → `executing` → `completed` / `failed` /
-`cancelled`. Delivery `pending` → `delivered` → `acknowledged`, `pending` →
-`acknowledged` for a `sync_config` row, or `failed` / `rejected`. `acknowledged` and
-`rejected` are never left again.
+`cancelled`. Delivery `pending` → `delivered` → `acknowledged`, or `pending` →
+`failed` (terminal).
 
 **Implementations**:
 - `pkg/storage/providers/sqlite`: `commands` and `command_transitions` tables in

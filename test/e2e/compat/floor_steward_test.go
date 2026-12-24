@@ -91,7 +91,7 @@ func TestFloorStewardSharedCommand(t *testing.T) {
 		rec := h.waitForSettledDelivery(t, commandID, 60*time.Second)
 		settled, ok := deliveryOutcome(rec.DeliveryStatus)
 		assert.True(t, settled && ok,
-			"delivery record %s ended %q (%s), want delivered or acknowledged", commandID, rec.DeliveryStatus, rec.DeliveryDetail)
+			"delivery record %s ended %q (%s), want delivered", commandID, rec.DeliveryStatus, rec.DeliveryDetail)
 		assert.Equal(t, "sync_config", rec.Type)
 		assert.Equal(t, stewardID, rec.StewardID)
 	})

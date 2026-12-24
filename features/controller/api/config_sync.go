@@ -16,10 +16,11 @@ import (
 
 // syncStewardConfig delivers a steward's current effective configuration after an
 // edit that changes it (tag or role change): it records a durable sync_config
-// CommandRecord and sends it as a config upload does (deliverConfigUpdate). A failed
-// delivery is logged and the record is left pending; it never fails the caller's
-// request, since the edit that prompted the sync is already stored. It is a no-op when
-// either the command store or the command publisher is not configured.
+// CommandRecord and triggers a config sync, then updates the delivery status to
+// match the outcome — the same sequence a config upload uses. A failed delivery is
+// logged and the record is left pending; it never fails the caller's request, since
+// the edit that prompted the sync is already stored. It is a no-op when either the
+// command store or the command publisher is not configured.
 func (s *Server) syncStewardConfig(ctx context.Context, stewardID, tenantID, issuedBy string) {
 	s.mu.RLock()
 	store := s.commandStore
@@ -28,6 +29,7 @@ func (s *Server) syncStewardConfig(ctx context.Context, stewardID, tenantID, iss
 		return
 	}
 
+	stewardIDForLog := logging.SanitizeLogValue(stewardID)
 	rec := &business.CommandRecord{
 		ID:             "cfg-effective-" + stewardID + "-" + uuid.NewString(),
 		Type:           string(controlplaneTypes.CommandSyncConfig),
@@ -39,22 +41,22 @@ func (s *Server) syncStewardConfig(ctx context.Context, stewardID, tenantID, iss
 	}
 	if err := store.CreateCommandRecord(ctx, rec); err != nil {
 		s.logger.Warn("Failed to durably record effective-config sync",
-			"steward_id", logging.SanitizeLogValue(stewardID), "error", logging.SanitizeLogValue(err.Error()))
+			"steward_id", stewardIDForLog, "error", logging.SanitizeLogValue(err.Error()))
 		return
 	}
-	s.deliverConfigUpdate(ctx, rec, stewardID, logging.SanitizeLogValue(stewardID))
-}
-
-// SyncStewardConfigForWorkflow is syncStewardConfig for a workflow step that changed
-// the configuration of stewardID in tenantID. It does nothing when the steward is known to
-// be in another tenant: that configuration is not the one it runs.
-func (s *Server) SyncStewardConfigForWorkflow(ctx context.Context, tenantID, stewardID string) {
-	if current, known := s.controllerService.TenantForDevice(stewardID); known && current != tenantID {
-		s.logger.Debug("Config sync after a workflow step skipped: the steward is in another tenant",
-			"steward_id", logging.SanitizeLogValue(stewardID), "tenant_id", logging.SanitizeLogValue(tenantID))
+	if err := s.commandPublisher.TriggerConfigSyncWithID(ctx, rec.ID, stewardID); err != nil {
+		s.logger.Warn("Failed to trigger config sync after effective-config change",
+			"steward_id", stewardIDForLog, "error", logging.SanitizeLogValue(err.Error()))
+		if updErr := store.UpdateDeliveryStatus(ctx, rec.ID, business.DeliveryStatusPending, logging.SanitizeLogValue(err.Error())); updErr != nil {
+			s.logger.Warn("Failed to record delivery attempt failure",
+				"steward_id", stewardIDForLog, "error", logging.SanitizeLogValue(updErr.Error()))
+		}
 		return
 	}
-	s.syncStewardConfig(ctx, stewardID, tenantID, "workflow")
+	if err := store.UpdateDeliveryStatus(ctx, rec.ID, business.DeliveryStatusDelivered, ""); err != nil {
+		s.logger.Warn("Failed to record delivered status",
+			"steward_id", stewardIDForLog, "error", logging.SanitizeLogValue(err.Error()))
+	}
 }
 
 // syncStewardsMatchingRoleSelectors syncs every steward in tenantID whose selector

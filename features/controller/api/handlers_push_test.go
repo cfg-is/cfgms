@@ -867,18 +867,11 @@ func TestHandleConfigPush_PersistenceStatusFailed(t *testing.T) {
 // asserted on directly.
 func makePushServerWithCommandStore(t *testing.T, cp controlplaneInterfaces.ControlPlaneProvider) (*Server, business.CommandStore) {
 	t.Helper()
-	return makeLoggedPushServerWithCommandStore(t, cp, logging.NewNoopLogger())
-}
-
-// makeLoggedPushServerWithCommandStore is makePushServerWithCommandStore with a logger of
-// the test. New starts goroutines that read the server's logger, so setting it on the
-// finished server is a data race.
-func makeLoggedPushServerWithCommandStore(t *testing.T, cp controlplaneInterfaces.ControlPlaneProvider, logger logging.Logger) (*Server, business.CommandStore) {
-	t.Helper()
 	setTestSecretsEnv(t)
 
 	cfg := config.DefaultConfig()
 	cfg.Certificate.EnableCertManagement = false
+	logger := logging.NewNoopLogger()
 
 	storageManager := pkgtesting.SetupTestStorage(t)
 
@@ -964,16 +957,15 @@ func TestHandleConfigPush_DeliveryRecordsCreated(t *testing.T) {
 	assert.Equal(t, payload.TenantID, got.TenantID)
 }
 
-// TestHandleConfigPush_DeliveryRecordMarkedSentSynchronously proves the
+// TestHandleConfigPush_DeliveryRecordMarkedDeliveredSynchronously proves the
 // detached fire-and-forget goroutine is gone (Issue #3757 required test): by
 // the time handleConfigPush returns — with no cp.wg.Wait() or any other
 // synchronization — the delivery record for a steward whose SendCommand
-// succeeded already says that it was sent and waits for the steward, and so
-// does the response. Under the old detached
+// succeeded already reflects DeliveryStatusDelivered. Under the old detached
 // goroutine, this same assertion made immediately after the handler returns
 // would be racy at best (the goroutine has not necessarily run yet); the new
 // synchronous fan-out makes it deterministic.
-func TestHandleConfigPush_DeliveryRecordMarkedSentSynchronously(t *testing.T) {
+func TestHandleConfigPush_DeliveryRecordMarkedDeliveredSynchronously(t *testing.T) {
 	cp := &syncedControlPlane{}
 	server, commandStore := makePushServerWithCommandStore(t, cp)
 
@@ -995,15 +987,12 @@ func TestHandleConfigPush_DeliveryRecordMarkedSentSynchronously(t *testing.T) {
 	// to completion synchronously before writing the response.
 	got, err := commandStore.GetCommandRecord(context.Background(), resp.Deliveries[0].CommandID)
 	require.NoError(t, err)
-	assert.Equal(t, business.DeliveryStatusPending, got.DeliveryStatus)
-	assert.Equal(t, business.DeliveryDetailSentAwaitingSteward, got.DeliveryDetail)
-	assert.Equal(t, "pending", resp.Deliveries[0].Status)
-	assert.Equal(t, business.DeliveryDetailSentAwaitingSteward, resp.Deliveries[0].Detail)
+	assert.Equal(t, business.DeliveryStatusDelivered, got.DeliveryStatus)
 	assert.ElementsMatch(t, []string{stewardID}, cp.ReceivedIDs())
 }
 
 // TestHandleConfigPush_DeliveryRecordFailedAttemptStaysPending verifies that a
-// failed transport attempt records a code for the failure but leaves the row
+// failed transport attempt records the failure detail but leaves the row
 // pending (not terminally failed) so it drains on the steward's next
 // reconnect — ADR-031 Decision 2/3: "the outbox row is the guarantee under the
 // fast path."
@@ -1032,8 +1021,7 @@ func TestHandleConfigPush_DeliveryRecordFailedAttemptStaysPending(t *testing.T) 
 	require.NoError(t, err)
 	assert.Equal(t, business.DeliveryStatusPending, got.DeliveryStatus,
 		"a failed transport attempt must leave the row pending for a later drain, not mark it terminally failed")
-	assert.Equal(t, "send_failed", got.DeliveryDetail, "a code, never the transport's own text")
-	assert.Equal(t, got.DeliveryDetail, resp.Deliveries[0].Detail)
+	assert.Contains(t, got.DeliveryDetail, "simulated delivery failure")
 }
 
 // TestHandleConfigPush_DeliveryRecordsAtomicAcrossFanout verifies that when

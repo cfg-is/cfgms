@@ -698,25 +698,3 @@ func TestSQLiteCommandStore_DeliveryStatusRejected(t *testing.T) {
 	err = store.UpdateDeliveryStatus(ctx, "no-such-record", business.DeliveryStatusRejected, "term_fenced")
 	assert.ErrorIs(t, err, business.ErrCommandNotFound)
 }
-
-// The steward's confirmation is final: a later write of the sender, of the drain or of a
-// rejection leaves it as it is.
-func TestSQLiteCommandStore_DeliveryStatusAcknowledgedIsFinal(t *testing.T) {
-	store := newTestCommandStore(t)
-	ctx := context.Background()
-
-	require.NoError(t, store.CreateCommandRecord(ctx, testCommandRecord("delivery-acked")))
-	require.NoError(t, store.UpdateDeliveryStatus(ctx, "delivery-acked", business.DeliveryStatusAcknowledged, ""))
-
-	for _, status := range []business.DeliveryStatus{
-		business.DeliveryStatusPending, business.DeliveryStatusDelivered,
-		business.DeliveryStatusRejected, business.DeliveryStatusAcknowledged,
-	} {
-		err := store.UpdateDeliveryStatus(ctx, "delivery-acked", status, "late")
-		assert.ErrorIs(t, err, business.ErrDeliveryStatusTerminal, string(status))
-	}
-	got, err := store.GetCommandRecord(ctx, "delivery-acked")
-	require.NoError(t, err)
-	assert.Equal(t, business.DeliveryStatusAcknowledged, got.DeliveryStatus)
-	assert.Empty(t, got.DeliveryDetail)
-}

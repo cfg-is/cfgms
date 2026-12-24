@@ -505,19 +505,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   resolve. `docs/administration/cli-selectors.md` has the path forms and the answers a root
   caller gets.
 
-- A configuration change reaches its steward also when the steward's connection had gone silent
-  before the controller noticed (Epic #6896). Before, a config sync sent into such a connection
-  was recorded `delivered` and never sent again, so a config upload, a config push, a tag or role
-  change or a launcher rollout, halt or rollback was lost until the next change or a steward
-  restart. A `sync_config` delivery now stays `pending` until the steward reports that it fetched
-  and ran its configuration, is then `acknowledged`, and is sent again when the steward
-  reconnects without having reported it. **API change:** `PUT /api/v1/stewards/{id}/config` and
-  `POST /api/v1/config/push` normally answer `pending` where they answered `delivered`, with the
-  reason in `delivery_detail` (`detail` for a push); read `GET /api/v1/commands/{id}` for the
-  outcome. For these deliveries `delivery_detail` holds a fixed code instead of the raw send error.
-  It works with stewards already installed, and in a cluster once every node is upgraded. The
-  workflow steps `set_ha_role` and `move_resource_to_cluster` now record a delivery too.
-
 - A tenant-level launcher rollout, halt or rollback reaches a steward that was `lost` when it was
   written (Epic #6896). Before, the write left such a steward out and it heard nothing when it
   connected again. The controller now records a config delivery for every steward of the tenant's

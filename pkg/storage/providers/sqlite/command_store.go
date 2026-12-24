@@ -282,8 +282,8 @@ func (s *SQLiteCommandStore) UpdateDeliveryStatus(
 
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE commands SET delivery_status = ?, delivery_detail = ?
-		WHERE id = ? AND delivery_status NOT IN (?, ?)`,
-		string(status), detail, id, string(business.DeliveryStatusRejected), string(business.DeliveryStatusAcknowledged))
+		WHERE id = ? AND delivery_status <> ?`,
+		string(status), detail, id, string(business.DeliveryStatusRejected))
 	if err != nil {
 		return fmt.Errorf("sqlite: failed to update delivery status for %s: %w", id, err)
 	}

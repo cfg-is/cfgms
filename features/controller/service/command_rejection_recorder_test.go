@@ -33,14 +33,9 @@ func newRecorderCommandStore(t *testing.T) business.CommandStore {
 
 func createRecord(t *testing.T, store business.CommandStore, id, stewardID string, status business.DeliveryStatus) {
 	t.Helper()
-	createRecordOfType(t, store, id, stewardID, controlplaneTypes.CommandSyncConfig, status)
-}
-
-func createRecordOfType(t *testing.T, store business.CommandStore, id, stewardID string, cmdType controlplaneTypes.CommandType, status business.DeliveryStatus) {
-	t.Helper()
 	require.NoError(t, store.CreateCommandRecord(context.Background(), &business.CommandRecord{
 		ID:             id,
-		Type:           string(cmdType),
+		Type:           string(controlplaneTypes.CommandSyncConfig),
 		StewardID:      stewardID,
 		TenantID:       "tenant-a",
 		DeliveryStatus: status,
@@ -153,7 +148,7 @@ func TestCommandRejectionRecorder_RuleTable(t *testing.T) {
 	t.Run("duplicate_id_moves_pending_to_delivered", func(t *testing.T) {
 		store := newRecorderCommandStore(t)
 		recorder := service.NewCommandRejectionRecorder(store, logging.NewNoopLogger())
-		createRecordOfType(t, store, "rec", stewardID, controlplaneTypes.CommandSyncDNA, business.DeliveryStatusPending)
+		createRecord(t, store, "rec", stewardID, business.DeliveryStatusPending)
 
 		require.NoError(t, recorder.HandleResponse(ctx, rejectionResponse("rec", stewardID, "duplicate_id")))
 
@@ -335,10 +330,8 @@ func TestCommandRejectionRecorder_FenceRetryDelivers(t *testing.T) {
 	const stewardID = "steward-retry-ok"
 	f := newFenceRetryFixture(t, stewardID, 3, 6)
 
-	// A type other than sync_config, whose row waits for the steward after a retry too
-	// (TestCommandRejectionRecorder_FenceRetryOfConfigSyncAwaitsTheSteward).
-	createRecordOfType(t, f.store, "rec-retry", stewardID, controlplaneTypes.CommandSyncDNA, business.DeliveryStatusPending)
-	require.NoError(t, f.publisher.PublishCommandWithID(ctx, "rec-retry", stewardID, controlplaneTypes.CommandSyncDNA, nil))
+	createRecord(t, f.store, "rec-retry", stewardID, business.DeliveryStatusPending)
+	require.NoError(t, f.publisher.PublishCommandWithID(ctx, "rec-retry", stewardID, controlplaneTypes.CommandSyncConfig, nil))
 
 	require.Eventually(t, func() bool {
 		rec, err := f.store.GetCommandRecord(ctx, "rec-retry")

@@ -618,8 +618,7 @@ func TestRoleConfigChangeTriggersConfigSyncForMatchingStewards(t *testing.T) {
 	assert.Equal(t, []string{"s-tagged"}, cp.ReceivedIDs())
 	recs := syncConfigRecords(t, store, "s-tagged")
 	require.Len(t, recs, 1)
-	assert.Equal(t, business.DeliveryStatusPending, recs[0].DeliveryStatus)
-	assert.Equal(t, business.DeliveryDetailSentAwaitingSteward, recs[0].DeliveryDetail)
+	assert.Equal(t, business.DeliveryStatusDelivered, recs[0].DeliveryStatus)
 
 	// Replace with a selector the steward no longer matches: it matched the old one.
 	rec = do(http.MethodPost, "/api/v1/roles", validRolePayload("e2e", "tag:nobody"))

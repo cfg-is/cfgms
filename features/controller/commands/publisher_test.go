@@ -620,7 +620,7 @@ func TestPublisher_RetryFenced_FreshTermAndBudget(t *testing.T) {
 
 	// The term is raised before the retry fires; the re-send must carry it.
 	terms.term.Store(6)
-	require.True(t, pub.RetryFenced("cmd-1", "cmd-1", "steward-test", types.CommandSyncConfig, nil, onSent))
+	require.True(t, pub.RetryFenced("cmd-1", "steward-test", types.CommandSyncConfig, nil, onSent))
 	select {
 	case cmd := <-received:
 		assert.Equal(t, "cmd-1", cmd.Command.ID)
@@ -638,9 +638,8 @@ func TestPublisher_RetryFenced_FreshTermAndBudget(t *testing.T) {
 
 	// Budget: attempts 2 and 3 are accepted, the 4th call is refused.
 	terms.term.Store(7)
-	// They are counted for the row, whatever command ID is sent.
-	require.True(t, pub.RetryFenced("cmd-1", "cmd-1~0a0a0a0a", "steward-test", types.CommandSyncConfig, nil, onSent))
-	require.True(t, pub.RetryFenced("cmd-1", "cmd-1~0b0b0b0b", "steward-test", types.CommandSyncConfig, nil, onSent))
+	require.True(t, pub.RetryFenced("cmd-1", "steward-test", types.CommandSyncConfig, nil, onSent))
+	require.True(t, pub.RetryFenced("cmd-1", "steward-test", types.CommandSyncConfig, nil, onSent))
 	for i := 0; i < 2; i++ {
 		select {
 		case cmd := <-received:
@@ -649,12 +648,12 @@ func TestPublisher_RetryFenced_FreshTermAndBudget(t *testing.T) {
 			t.Fatal("timed out waiting for retry")
 		}
 	}
-	assert.False(t, pub.RetryFenced("cmd-1", "cmd-1~0c0c0c0c", "steward-test", types.CommandSyncConfig, nil, onSent))
+	assert.False(t, pub.RetryFenced("cmd-1", "steward-test", types.CommandSyncConfig, nil, onSent))
 	time.Sleep(100 * time.Millisecond)
 	assert.Empty(t, received, "an over-budget call must schedule no send")
 
 	// The count was cleared on exhaustion, and other IDs have their own budget.
-	assert.True(t, pub.RetryFenced("cmd-2", "cmd-2", "steward-test", types.CommandSyncConfig, nil, nil))
+	assert.True(t, pub.RetryFenced("cmd-2", "steward-test", types.CommandSyncConfig, nil, nil))
 }
 
 func TestPublisher_Stop_CancelsPendingFenceRetries(t *testing.T) {
@@ -668,9 +667,9 @@ func TestPublisher_Stop_CancelsPendingFenceRetries(t *testing.T) {
 	})))
 
 	// Default 2s delay: Stop lands well before the timer fires.
-	require.True(t, pub.RetryFenced("cmd-stop", "cmd-stop", "steward-test", types.CommandSyncConfig, nil, nil))
+	require.True(t, pub.RetryFenced("cmd-stop", "steward-test", types.CommandSyncConfig, nil, nil))
 	require.NoError(t, pub.Stop(ctx))
-	assert.False(t, pub.RetryFenced("cmd-after", "cmd-after", "steward-test", types.CommandSyncConfig, nil, nil))
+	assert.False(t, pub.RetryFenced("cmd-after", "steward-test", types.CommandSyncConfig, nil, nil))
 
 	select {
 	case <-received:

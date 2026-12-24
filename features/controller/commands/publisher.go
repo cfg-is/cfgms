@@ -307,14 +307,10 @@ func (p *Publisher) SetSignals(s *Signals) {
 // commandID, so the term is read again for that attempt. onSent, when non-nil,
 // receives the 1-based attempt number and the send result.
 //
-// rowID names what the attempts are counted for: the command's delivery row. It must
-// not come from the steward, which could otherwise vary commandID for a new budget each
-// time.
-//
 // It returns true when a retry was scheduled. The call that would exceed
-// MaxFenceRetries for rowID schedules nothing, clears the attempt count and
+// MaxFenceRetries for commandID schedules nothing, clears the attempt count and
 // returns false, as does a call on a stopped publisher.
-func (p *Publisher) RetryFenced(rowID, commandID, stewardID string, cmdType controlplaneTypes.CommandType, params map[string]interface{}, onSent func(attempt int, err error)) bool {
+func (p *Publisher) RetryFenced(commandID, stewardID string, cmdType controlplaneTypes.CommandType, params map[string]interface{}, onSent func(attempt int, err error)) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -323,15 +319,15 @@ func (p *Publisher) RetryFenced(rowID, commandID, stewardID string, cmdType cont
 	}
 
 	used := 0
-	if v, ok := p.fenceAttempts.Get(rowID); ok {
+	if v, ok := p.fenceAttempts.Get(commandID); ok {
 		used, _ = v.(int)
 	}
 	if used >= MaxFenceRetries {
-		p.fenceAttempts.Delete(rowID)
+		p.fenceAttempts.Delete(commandID)
 		return false
 	}
 	attempt := used + 1
-	_ = p.fenceAttempts.Set(rowID, attempt, fenceAttemptTTL)
+	_ = p.fenceAttempts.Set(commandID, attempt, fenceAttemptTTL)
 
 	var timer *time.Timer
 	timer = time.AfterFunc(p.fenceRetryDelay, func() {
