@@ -5,9 +5,20 @@ package interfaces
 
 import (
 	"context"
+	"errors"
+	"fmt"
 
 	"github.com/cfgis/cfgms/pkg/dataplane/types"
 )
+
+// ErrConfigNoAnswer is returned by ReceiveConfig when the peer delivered nothing
+// for the time the session allows, or could not be reached.
+var ErrConfigNoAnswer = errors.New("no answer to the configuration fetch")
+
+// ErrConfigNotConnected is the ErrConfigNoAnswer of a fetch whose stream never
+// opened, because the connection under the session was not established in time or
+// its dial failed.
+var ErrConfigNotConnected = fmt.Errorf("%w: the data connection was not established", ErrConfigNoAnswer)
 
 // DataPlaneSession represents an established data plane connection.
 //
@@ -39,7 +50,8 @@ type DataPlaneSession interface {
 
 	// ReceiveConfig receives configuration data from the peer
 	//
-	// Blocks until configuration is received or context is canceled.
+	// Blocks until configuration is received, the context is canceled, or
+	// nothing arrives for the session's bound (ErrConfigNoAnswer).
 	// Handles decompression and deserialization automatically.
 	ReceiveConfig(ctx context.Context) (*types.ConfigTransfer, error)
 
