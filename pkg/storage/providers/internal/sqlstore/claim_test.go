@@ -47,6 +47,15 @@ func TestClaimThrough(t *testing.T) {
 	assert.False(t, claimed)
 	assert.True(t, due.Equal(at))
 
+	claimed, at, err = ClaimThrough(ctx, db, `INSERT INTO claims SELECT ?1, ?2 WHERE ?3 < 0`, read, "gone", due, through)
+	require.NoError(t, err)
+	assert.False(t, claimed)
+	assert.True(t, through.Equal(at), "no trigger: nothing is left to claim")
+	claimed, at, err = ClaimThrough(ctx, db, `INSERT INTO claims SELECT ?1, ?2 WHERE ?3 < 0`, read, "a", due.Add(time.Hour), due.Add(2*time.Hour))
+	require.NoError(t, err)
+	assert.False(t, claimed)
+	assert.True(t, due.Add(2*time.Hour).Equal(at), "an earlier claim outlived its trigger")
+
 	_, _, err = ClaimThrough(ctx, db, upsert, read, "", due, through)
 	require.Error(t, err)
 	_, _, err = ClaimThrough(ctx, db, `INSERT INTO missing VALUES (?, ?, ?)`, read, "a", due, through)

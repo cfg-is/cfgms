@@ -16,8 +16,8 @@ import (
 // the lease holds due times an earlier holder already fired.
 type dueClaimer interface {
 	// ClaimDue claims every due time of the trigger from due up to now. It does not when
-	// a node already claimed due, or when the trigger was deleted: claimed is then false
-	// and through is the time that claim reached, or due.
+	// a node already claimed due: claimed is then false and through is the time that
+	// claim reached. Nor when the trigger was deleted: through is then now.
 	ClaimDue(ctx context.Context, triggerID string, due, now time.Time) (claimed bool, through time.Time, err error)
 }
 
@@ -41,7 +41,9 @@ const claimTimeout = 10 * time.Second
 // claimDue reports whether this node fires scheduled, which is due, at now. When another
 // node already claimed the due time, scheduled moves on to the first one after that; one
 // no node claimed is still fired, late. A claimed time is not fired again, also when the
-// node that claimed it stopped before its fire ran or its fire was refused.
+// node that claimed it stopped before its fire ran or its fire was refused. A deleted
+// trigger that this node still holds gets no claim: it does not fire, and scheduled moves
+// on past now.
 //
 // When ctx is done (the lease was lost, or this node stops) nothing is claimed or fired:
 // the due time stays for the node that holds the lease next. A claim that was begun is

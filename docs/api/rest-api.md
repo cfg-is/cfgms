@@ -213,7 +213,7 @@ List registered stewards. The returned set depends on the session's tenant scope
 
 Use the `?q=` selector parameter to narrow further (e.g. `?q=root/msp-a/all` or `?q=name:web-01`). The selector grammar is defined in `features/controller/fleet/selector`; the forms a tenant path may take and how it is refused are in [Tenant-path scoping](../administration/cli-selectors.md#tenant-path-scoping).
 
-**Steward reads by ID need a crossing.** For a root session subject to the boundary, every `GET` under `/api/v1/stewards/{id}` — the steward, `/dna`, `/logs`, `/modules`, `/config`, `/config/effective`, `/connection`, `/tags`, `/compliance`, `/compliance/report`, `/reboot-window` and `/pending-deliveries` — on a steward owned by a tenant below root returns the `401` tenant-crossing challenge (see [Tenant Scope](#tenant-scope)) instead of data, whether the steward is attached to this node or served from the durable record. With an active crossing on the owning MSP or on that client, the request succeeds as for any other caller. A steward unknown to the controller is `404` for every caller, and a tenant-scoped caller still receives `404` for a steward outside its subtree. `/pending-deliveries` lists only the records whose owning tenant the caller can read, so a tenant-scoped caller is not shown a pending push made by a tenant above its own. The same rule applies to `GET /api/v1/compliance/summary`, `GET /api/v1/stewards/refresh/pending`, `POST /api/v1/fleet/resolve` and the live telemetry stream `GET /api/v1/telemetry/ws/{id}`: client-tenant rows are omitted from the lists, and the stream is refused with the challenge, until a crossing is active.
+**Steward reads by ID need a crossing.** For a root session subject to the boundary, every `GET` under `/api/v1/stewards/{id}` — the steward, `/dna`, `/logs`, `/modules`, `/config`, `/config/effective`, `/connection`, `/tags`, `/compliance`, `/compliance/report`, `/reboot-window` and `/pending-deliveries` — on a steward owned by a tenant below root returns the `401` tenant-crossing challenge (see [Tenant Scope](#tenant-scope)) instead of data, whether the steward is attached to this node or served from the durable record. With an active crossing on the owning MSP or on that client, the request succeeds as for any other caller. A steward unknown to the controller is `404` for every caller on each of these routes except `/config` and `/config/effective`, which authorize such an ID against the caller's own tenant. On all of them a tenant-scoped caller still receives `404` for a steward outside its subtree. `/pending-deliveries` lists only the records whose owning tenant the caller can read, so a tenant-scoped caller is not shown a pending push made by a tenant above its own. The same rule applies to `GET /api/v1/compliance/summary`, `GET /api/v1/stewards/refresh/pending`, `POST /api/v1/fleet/resolve` and the live telemetry stream `GET /api/v1/telemetry/ws/{id}`: client-tenant rows are omitted from the lists, and the stream is refused with the challenge, until a crossing is active.
 
 <a id="steward-status"></a>**`status` and `lost`.** A steward that is `lost` in its durable record and has had no contact with the answering controller node since is `lost` in every list, detail, count and selector: this list with and without `?q=`, `GET /api/v1/stewards/{id}`, the `unreachable` count of `GET /api/v1/fleet/health` and every other route that shows a steward's fleet status. This includes the node the steward was last connected to. Two times decide it, both controller times: the time the record became `lost`, and the time this node last received a registration, connection or heartbeat from the steward. `last_seen` is not one of them; for a steward this node served it can be the send time on the steward's clock. A steward whose record another node marked `lost` does not show `lost` here while its last contact with this node is later than that and no older than 60 seconds. A record becomes `lost` when its last heartbeat or connection, received by any controller node, is more than 60 seconds old. The node that last served the steward checks this when it stops hearing from it, and one node of the controller checks all active stewards every 30 seconds, starting 6 minutes after that node started. So a steward that goes silent while its controller node is down becomes `lost` too, and one that moves to another node within 60 seconds stays `active`. See [who writes `lost`](../architecture/controller-operating-model.md#who-writes-lost).
 
@@ -1036,9 +1036,9 @@ Every run now of a library script by a person carries that person's signature ov
 The run's stored origin records the verified signature (the execution reads do not return it). The run step checks it again when it starts the run: the script version, interpreter, signed values and controller-filled names it starts must be the signed ones and every device it targets must be one of the signed `targets`; otherwise the execution fails with nothing queued (`sign the run again`). It then copies the signature onto each queued command; a queued command's own origin and a relay grant never carry it. The controller sends the person's proof to every target and the steward verifies it itself:
 
 - A steward that is not locked receives the proof (`run_signature_*`, or `webauthn_*` with its roster manifest), the signed `targets`, `nonce` and `expires_at`, the signed parameter values plus, for each name in `controller_parameters`, the value the controller resolved for that device, and the names as `controller_parameters`; the publisher signature is still sent and verified. It is sent only when the steward declares it verifies a person's run (`person_run_verified_v1`); otherwise the job ends `run_unsupported` and nothing is sent. A device that resolves no value for a controller-filled parameter (an optional DNA-bound parameter it lacks) is sent none, and its steward runs the script without it, as a run no person signed would: the signature binds the names the controller fills, not that every device has a value. A value delivered under a name the person neither signed nor listed is still refused.
-- A locked steward that declares it can run a library script while locked receives the proof with exactly the signed parameter values. A locked target that cannot be sent the run ends its job with `locked_run_unsigned` or `locked_run_dna_parameter` ([Run fields for actions](#run-fields-for-actions)).
+- A locked steward that declares it can run a library script while locked receives the proof with exactly the signed parameter values. A locked target that cannot be sent the run ends its job with `locked_run_unsupported` (its version cannot run a library script while locked), `locked_run_unsigned`, `locked_run_dna_parameter` or `expired` ([Run fields for actions](#run-fields-for-actions)). Any library script run that is not a person's run now is refused for a locked steward (`refused`).
 
-A signature that expired before the run reached its steward, locked or not, is not sent: the job ends `expired` with `result_detail` `the person's signature for this run expired before it reached the steward; start the run again`. A person's run is never retried, even for an idempotent script: the person signed one attempt and its nonce is spent, so a failed attempt ends the job with that attempt's result. A queue entry of a person's run that carries no readable signature (a retry copy, which keeps the operator principal and drops the signature, or a damaged record) is never sent, to a locked or an unlocked steward: the job ends `not_delivered` (a retry's text says an earlier attempt ran).
+A signature that expired before the run reached its steward, locked or not, is not sent: the job ends `expired` with `result_detail` `the person's signature for this run expired before it reached the steward; start the run again`. A person's run is never retried, even for an idempotent script: the person signed one attempt and its nonce is spent, so a failed attempt ends the job with that attempt's result. A queue entry of a person's run that carries no readable signature (a retry copy, which keeps the operator principal and drops the signature, or a damaged record) is never sent, to a locked or an unlocked steward: the job ends `not_delivered` for an unlocked steward and `locked_run_unsigned` for a locked one that can run library scripts (a retry ends `failed` with a text that says an earlier attempt ran, without that code).
 
 #### GET /api/v1/scripts/{id}/versions/{version}/run-workflow
 
@@ -1389,17 +1389,22 @@ A script job whose `execute_script` the steward refused on receipt (for example 
 `invalid_command`). Only the controller assigns `rejected`; nothing ran on the device, and the
 execution is not sent again. Run the command again once the cause is fixed.
 
-A library script job for a locked-down steward whose version cannot run a library script while
+A locked-down steward is sent a library script only for a person's run now. Any other library
+script job for it (a schedule, event, trigger's run now or API key run, a retry of an idempotent one
+included) ends `failed` with `result_code` `refused` and `result_detail` `refused: locked down`. For a
+first attempt nothing was sent. For a retry only the retry was not sent: an earlier attempt of the job
+was sent before the steward was locked, ran on the device and failed (that attempt may still have been
+running when the steward was locked).
+
+A person's run now job for a locked-down steward whose version cannot run a library script while
 locked ends `failed` with `result_code` `locked_run_unsupported`, exit code 1, and that text as
 `result_detail` and `stderr`. Only the controller assigns `locked_run_unsupported`; a steward cannot
 report it. Nothing was sent to the device and the execution is not sent again: update the steward,
-then run the script again. The retry of an idempotent run that the steward cannot run while locked
-ends `failed` without that code, because an earlier attempt ran.
+then run the script again.
 
-A library script job for a locked-down steward that can run a library script while locked, but whose
-run carries no person's run signature naming that steward (any run that is not a person's signed
-run now: a schedule, event or grant run, or a run now without a `run_signature` or signed for other
-targets), ends `failed` with `result_code` `locked_run_unsigned` and `result_detail` `a locked
+A person's run now job for a locked-down steward that can run a library script while locked, but whose
+queue entry carries no readable person's run signature naming that steward (or a passkey signature
+with no roster manifest for it), ends `failed` with `result_code` `locked_run_unsigned` and `result_detail` `a locked
 steward runs a library script only when the person who runs it signs that run`. A signed run whose
 signature expired (its `expires_at`, at most 5 minutes after signing, passed) before the controller
 could send it to its steward, locked or not, is not a locked-steward refusal: it ends `failed` with
@@ -1409,9 +1414,7 @@ script that declares a DNA-bound parameter (a `dna_path`, or an admin DNA bindin
 `result_code` `locked_run_dna_parameter` and `result_detail` `a DNA-bound parameter cannot be signed
 for a locked steward`: the person cannot sign a value the controller resolves per device. Only the
 controller assigns either code; a steward cannot report it. Nothing was sent to the device and the
-execution is not sent again. The retry of an idempotent run no person signed (for example a
-schedule's, whose earlier attempt ran before the steward was locked) ends `failed` without the code,
-because an earlier attempt ran. A person's run is never retried.
+execution is not sent again. A person's run is never retried.
 
 A person's run now of a library script to a steward that is not locked and whose version does not
 declare it verifies a person's run (`person_run_verified_v1`) ends `failed` with `result_code`
@@ -1463,7 +1466,7 @@ script job is open, `dispatched_at` is the time its command was first handed to 
 absent until then.
 
 A job whose run's origin was revoked while its command waited in the queue (the person or API key
-that started the run is disabled, deleted or no longer holds `steward:execute-scripts` in the run
+that started the run is disabled, deleted or no longer holds `workflow:execute` in the run
 tenant; for a run started by an automation grant, the grant is revoked or expired) also ends `failed`
 with `result_code` `not_delivered`; nothing was sent to the device, and `stderr` reads
 `not delivered: the run's origin was revoked` (the specific reason is logged, not shown). The
@@ -4069,9 +4072,19 @@ check every run passes.
   schedule is due, computed by the node that answers from `cron_expression`, `timezone`,
   `start_time` and `end_time`, so every node answers it, also before the first run. It is
   absent when the trigger is not `active` or the schedule is not due again: it is not
-  `enabled`, `end_time` comes first, or it has reached `max_runs` (each node counts the
-  runs it started itself). It does not include `jitter`, which can start a run up to that
-  many seconds later.
+  `enabled`, `end_time` comes first, it has reached `max_runs`, or the trigger's
+  `error_handling` stopped it (`on_error` set to `pause` or `disable`, or
+  `max_consecutive_failures` reached). It does not include `jitter`, which can start a run
+  up to that many seconds later.
+
+  The run count and an `error_handling` stop do not hold for good: only the memory of the
+  node that ran the schedule keeps them. The schedule runs again after that node restarts,
+  also when it is the only node (a scheduled run does not store `current_runs`, so the
+  restart forgets the runs since the trigger was last changed), and when another node takes
+  over the scheduler, which can already answer a `next_execution` for it. A change to the
+  trigger (an update, a claim, or a disable followed by an enable) lifts an
+  `error_handling` stop and can start the count again. To stop a schedule for good, disable
+  the trigger or set the schedule's `end_time`.
 - `schedule.last_execution` — when the schedule last started a run (a refused fire and a run
   now do not count), from the stored fire history, which keeps the last 50 fires.
 

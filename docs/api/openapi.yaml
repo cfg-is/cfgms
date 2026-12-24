@@ -1580,19 +1580,20 @@ paths:
         code 1 and result_detail "rejected by steward: <reason>", naming the
         steward's refusal code (unauthenticated, wrong_steward, stale_timestamp,
         params_too_large or invalid_command); only the controller assigns
-        rejected, nothing ran and the execution is not sent again. A library
-        script job for a locked-down steward whose version cannot run a library
+        rejected, nothing ran and the execution is not sent again. A locked-down
+        steward is sent a library script only for a person's run now; any other
+        library script job for it (a schedule, event, trigger's run now or API key
+        run) ends failed with result_code refused and result_detail "refused:
+        locked down". A person's run now job for a locked-down steward whose version cannot run a library
         script while locked ends failed with result_code locked_run_unsupported,
         which only the controller assigns, and result_detail "this steward's
         version cannot run a library script while it is locked down; update the
-        steward"; nothing was sent and the execution is not sent again. The
-        retry of an idempotent run that the steward cannot run while locked ends
-        failed without that code, because an earlier attempt ran. A library
-        script job for a locked-down steward that can run one while locked ends
+        steward"; nothing was sent and the execution is not sent again. A person's
+        run now job for a locked-down steward that can run one while locked ends
         failed with result_code locked_run_unsigned and result_detail "a locked
         steward runs a library script only when the person who runs it signs
-        that run" when its run carries no person's run signature naming that
-        steward, with result_code expired (not a locked-steward refusal) and
+        that run" when its queue entry carries no readable person's run signature
+        naming that steward, with result_code expired (not a locked-steward refusal) and
         result_detail "the person's signature for this run expired before it
         reached the steward; start the run again" when the signature expired
         before it could be sent (to a locked or an unlocked steward), and with

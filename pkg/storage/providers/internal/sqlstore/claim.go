@@ -31,9 +31,15 @@ func ClaimThrough(ctx context.Context, db *sql.DB, upsert, read, id string, due,
 		return true, time.Time{}, nil
 	}
 	var claimed int64
-	if err := db.QueryRowContext(ctx, read, id).Scan(&claimed); err != nil {
-		// The upsert showed that a node claimed due or that the trigger is gone, which
-		// this read does not change.
+	err = db.QueryRowContext(ctx, read, id).Scan(&claimed)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && claimed < due.UnixMicro() {
+		// Not claimed, and no claim holds due: the trigger is gone, and with it every due
+		// time. A claim before due outlived its trigger (a node of an earlier build
+		// deletes a trigger without it); going on from there would only come back here.
+		return false, through, nil
+	}
+	if err != nil {
+		// The upsert showed that due is not this node's, which this read does not change.
 		return false, due, nil
 	}
 	return false, time.UnixMicro(claimed).UTC(), nil
