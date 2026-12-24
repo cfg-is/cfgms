@@ -1354,7 +1354,7 @@ func newCertificateServices(cfg *config.Config, logger logging.Logger, storageMa
 	if cfg.Certificate.ClientCertValidityDays > 0 {
 		certProvisioningService.SetCertificateDefaults(
 			cfg.Certificate.ClientCertValidityDays,
-			cfg.Certificate.Server.Organization,
+			cfg.Certificate.ServerOrDefault().Organization,
 		)
 	}
 	return certManager, certProvisioningService, signingMigrationSvc, nil
