@@ -656,7 +656,7 @@ func (h *DockerComposeHelper) CheckStewardConnection(ctx context.Context, stewar
 
 // StopService stops a specific service in the cluster
 func (h *DockerComposeHelper) StopService(ctx context.Context, service string) error {
-	return h.serviceCommand(ctx, "stop", service)
+	return h.serviceCommand(ctx, service, "stop")
 }
 
 // StartService starts a stopped controller again. It starts the container and
@@ -675,16 +675,24 @@ func (h *DockerComposeHelper) StartService(ctx context.Context, service string) 
 	return nil
 }
 
-// RestartService restarts a specific service in the cluster
+// restartStopTimeout is how many seconds a restarted service has to stop before
+// it is killed. It is the default of Docker.
+const restartStopTimeout = "10"
+
+// RestartService restarts a service with a clean stop. It names the stop
+// timeout because podman 4 and 5 take a restart without one as timeout 0 on
+// their Docker API and kill the service at once. Its peers then learn of the
+// loss only from their idle timeouts.
 func (h *DockerComposeHelper) RestartService(ctx context.Context, service string) error {
-	return h.serviceCommand(ctx, "restart", service)
+	return h.serviceCommand(ctx, service, "restart", "--timeout", restartStopTimeout)
 }
 
-// serviceCommand runs one Compose lifecycle command on a service.
-func (h *DockerComposeHelper) serviceCommand(ctx context.Context, command, service string) error {
-	output, err := h.compose(ctx, "--profile", "ha", "--profile", "timescale", command, service)
+// serviceCommand runs one Compose lifecycle command, with its flags, on a service.
+func (h *DockerComposeHelper) serviceCommand(ctx context.Context, service string, command ...string) error {
+	args := append([]string{"--profile", "ha", "--profile", "timescale"}, command...)
+	output, err := h.compose(ctx, append(args, service)...)
 	if err != nil {
-		return fmt.Errorf("failed to %s %s: %w\nOutput: %s", command, service, err, output)
+		return fmt.Errorf("failed to %s %s: %w\nOutput: %s", command[0], service, err, output)
 	}
 	return nil
 }
