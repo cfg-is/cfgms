@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -97,9 +98,26 @@ func TestSQLiteLogStore_OwnFile(t *testing.T) {
 	exists, err := tableExists(ctx, business, "cfgms_steward_logs")
 	require.NoError(t, err)
 	assert.False(t, exists, "the business database holds no logs")
-	info, err := os.Stat(filepath.Join(filepath.Dir(path), "cfgms-logs.db"))
-	require.NoError(t, err)
-	assert.True(t, info.Mode().IsRegular())
+	for _, name := range []string{"cfgms-logs.db", "cfgms-logs.db-wal", "cfgms-logs.db-shm"} {
+		info, err := os.Stat(filepath.Join(filepath.Dir(path), name))
+		require.NoError(t, err)
+		assert.True(t, info.Mode().IsRegular())
+		if runtime.GOOS != "windows" { // which has no such modes
+			assert.Equal(t, os.FileMode(0o600), info.Mode().Perm(), name)
+		}
+	}
+}
+
+// TestSQLiteLogStore_FieldsAreStoredAsWritten proves that the characters of markup do
+// not take six bytes each: the byte limit counts them as one.
+func TestSQLiteLogStore_FieldsAreStoredAsWritten(t *testing.T) {
+	store := createLogStore(t, ":memory:", timeseries.DefaultLogLimits())
+	e := logEntry(1)
+	e.Fields = map[string]string{"<k>": strings.Repeat("<&>", 100)}
+	require.NoError(t, store.Append(context.Background(), timeseries.LogBatch{StewardID: "s", Entries: []timeseries.LogEntry{e}}))
+	var fields string
+	require.NoError(t, store.(*SQLiteLogStore).db.QueryRow(`SELECT fields FROM cfgms_steward_logs`).Scan(&fields))
+	assert.Equal(t, `{"<k>":"`+e.Fields["<k>"]+`"}`, fields)
 }
 
 func logEntry(seq uint64) timeseries.LogEntry {
