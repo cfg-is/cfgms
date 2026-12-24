@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -132,6 +133,48 @@ func TestDatabaseLogStore_TwoNodes(t *testing.T) {
 		entries, err := store.Query(ctx, timeseries.LogQuery{StewardID: "s-nodes", Limit: timeseries.MaxLogQueryLimit})
 		require.NoError(t, err)
 		assert.Len(t, entries, 3*batches)
+	}
+}
+
+// TestDatabaseLogStore_QueryPlan proves that a query can read the index of the steward's
+// source from its newest record, and that nothing makes it read the age index.
+func TestDatabaseLogStore_QueryPlan(t *testing.T) {
+	db := setupTestDatabase(t)
+	t.Cleanup(func() { _ = db.Close() })
+	ctx := context.Background()
+	store, err := NewDatabaseLogStore(db, timeseries.DefaultLogLimits())
+	require.NoError(t, err)
+
+	tx, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	// The table is empty, where any plan is cheap; without these the planner shows
+	// whether the index can serve the query.
+	for _, stmt := range []string{"SET LOCAL enable_seqscan = off", "SET LOCAL enable_bitmapscan = off", "SET LOCAL enable_sort = off"} {
+		_, err := tx.ExecContext(ctx, stmt)
+		require.NoError(t, err)
+	}
+	for name, q := range map[string]timeseries.LogQuery{
+		"steward only": {},
+		"every filter": {TenantIDs: []string{"t"}, Kinds: []timeseries.LogKind{timeseries.LogKindEntry}, Levels: []string{"info"},
+			Components: []string{"dna"}, Since: time.Now(), Until: time.Now()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			q.StewardID, q.Limit = "none", 100
+			statement, args := store.QuerySQL(q)
+			rows, err := tx.QueryContext(ctx, "EXPLAIN "+statement, args...)
+			require.NoError(t, err)
+			defer func() { _ = rows.Close() }()
+			var plan strings.Builder
+			for rows.Next() {
+				var line string
+				require.NoError(t, rows.Scan(&line))
+				plan.WriteString(line + "\n")
+			}
+			require.NoError(t, rows.Err())
+			assert.Equal(t, 3, strings.Count(plan.String(), "Index Scan Backward using cfgms_steward_logs_time_key"), "plan:\n%s", plan.String())
+			assert.NotContains(t, plan.String(), "cfgms_steward_logs_received_key", "plan:\n%s", plan.String())
+		})
 	}
 }
 
