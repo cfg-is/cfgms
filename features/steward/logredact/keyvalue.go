@@ -24,6 +24,11 @@ var keyPattern = sync.OnceValue(func() *regexp.Regexp {
 	return regexp.MustCompile(`(?i)(?:` + strings.Join(keys, "|") + `)[\w-]*\\*["']?\s*[:=]\s*`)
 })
 
+// unquotedEnd is where a value without quotes or brackets ends: at a newline, or
+// at a comma that starts something new. Any other comma may belong to a password.
+// A "=" that ends a word may be the padding of base64, so it makes no new key.
+var unquotedEnd = regexp.MustCompile(`\n|,(?:[\s"'\\]|[\w.-]+[ \t]*(?::|=[^\s=]))`)
+
 // sensitiveKey is audit.IsSensitiveKey, with "api-key" taken as "api_key".
 func sensitiveKey(key string) bool {
 	return audit.IsSensitiveKey(key) || audit.IsSensitiveKey(strings.ReplaceAll(key, "-", "_"))
@@ -31,23 +36,23 @@ func sensitiveKey(key string) bool {
 
 // redactKeyValues removes the value after every sensitive key and its ":" or
 // "=". A quoted value ends at its closing quote, a list or an object at its
-// closing bracket, any other at the next comma or newline.
+// closing bracket, any other at unquotedEnd.
 func redactKeyValues(s string) string {
 	pattern := keyPattern()
 	var out strings.Builder
 	copied, at := 0, 0
-	unquotedEnd := -1 // the first comma or newline at or after the last key
+	next := -1 // the first unquotedEnd at or after the last key
 	for at < len(s) {
 		m := pattern.FindStringIndex(s[at:])
 		if m == nil {
 			break
 		}
 		key, from := s[at+m[0]:at+m[1]], at+m[1]
-		if from > unquotedEnd {
-			unquotedEnd = indexFrom(s, from, ",\n")
+		if from > next {
+			next = nextUnquotedEnd(s, from)
 		}
 		at = from
-		to := unquotedEnd
+		to := next
 		if start, end, ok := enclosed(s, from); ok {
 			from, to = start, end
 		} else if from == to || isErrorText(key, s[from:to]) || isRedacted(s[from:to]) {
@@ -62,6 +67,13 @@ func redactKeyValues(s string) string {
 	}
 	out.WriteString(s[copied:])
 	return out.String()
+}
+
+func nextUnquotedEnd(s string, start int) int {
+	if m := unquotedEnd.FindStringIndex(s[start:]); m != nil {
+		return start + m[0]
+	}
+	return len(s)
 }
 
 // indexFrom is the first position from start on of one of chars, else len(s).
@@ -156,7 +168,7 @@ func isRedacted(value string) bool {
 		return false
 	}
 	rest := strings.TrimLeft(after, "\\\"'`)]} ")
-	return rest == "" || (rest[0] == ',' && len(rest) < len(after))
+	return rest == "" || (len(rest) < len(after) && len(rest) > 1 && rest[0] == ',' && strings.IndexByte(" \"'\\[{", rest[1]) >= 0)
 }
 
 // errorStarts are the first words of the error texts that follow "something

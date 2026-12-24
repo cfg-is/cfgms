@@ -11,7 +11,8 @@
 //     registration tokens, API keys, session-style tokens and automation grant
 //     credentials;
 //  3. values that follow a sensitive key of pkg/audit: key=value, key: value,
-//     JSON (also escaped inside a string), and --key value on a command line.
+//     JSON (also escaped inside a string), {"name":key,"value":value}, and
+//     --key value on a command line.
 //
 // A text that was cut ends in "[truncated]". What stands right before that mark
 // is also removed when it is the beginning of a registered value, or could be the
@@ -110,5 +111,5 @@ func (r *Redactor) pass(s string) string {
 	if !mayHoldKey(s) {
 		return s
 	}
-	return redactOptions(redactKeyValues(s))
+	return redactOptions(redactKeyValues(redactPairs(s)))
 }
