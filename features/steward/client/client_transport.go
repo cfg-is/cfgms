@@ -278,6 +278,16 @@ type TransportClient struct {
 	// Initialised once by InitializeConfigExecutor; nil until then.
 	eventEmitter *EventEmitter
 
+	// osqueryStream answers live queries of the controller (osquery_stream.go).
+	// osqueryStopped is set for good by Disconnect and EnterReportOnly. Both are
+	// protected by mu. In tests osqueryRun replaces the runner of the installed
+	// osquery, and osqueryCheckParents the check of the folders above the work
+	// folder; both are nil in production.
+	osqueryStream       *osqueryStream
+	osqueryStopped      bool
+	osqueryRun          osqueryRunFunc
+	osqueryCheckParents func(path string) error
+
 	// Command authentication settings (Story #919)
 	// moduleTrustMode mirrors TransportConfig.ModuleTrustMode; see that field's doc
 	// comment for why the revocation-manifest fetch (Issue #4400) reuses it rather
@@ -1237,6 +1247,7 @@ func (c *TransportClient) Connect(ctx context.Context) error {
 	c.connected = true
 	c.mu.Unlock()
 
+	c.startOsqueryStream()
 	c.autoInitializeConfigExecutor()
 
 	// Drain any events queued during the offline period (Issue #419).
@@ -1941,10 +1952,6 @@ func (c *TransportClient) commandScriptEmitter(existingEmitter *EventEmitter, st
 // (RunPeriodicRefresh's contract) — and X.509 operator payloads are refused once that
 // manifest is older than operatorroster.ManifestMaxAge.
 func (c *TransportClient) startRevocationManifestRefresh(ctx context.Context, revocationVerifier *operatorroster.RevocationVerifier) {
-	moduleTrustMode := c.moduleTrustMode
-	if moduleTrustMode == "" {
-		moduleTrustMode = stewardtypes.ModuleTrustModeController
-	}
 	manifestURL, urlErr := operatorroster.BuildManifestURL(c.controllerHTTPSBaseURL)
 	if urlErr != nil {
 		c.logger.Warn("Revocation manifest fetch disabled: cannot build manifest URL",
@@ -1962,7 +1969,7 @@ func (c *TransportClient) startRevocationManifestRefresh(ctx context.Context, re
 	// VerifyManifest's "unexpected manifest kind %q"), so an attacker-controlled or
 	// tampered response reaches this sink. Same rule as every other error logged in
 	// this file — never log a bare err.
-	go revocationVerifier.RunPeriodicRefresh(ctx, httpClient, manifestURL, moduleTrustMode,
+	go revocationVerifier.RunPeriodicRefresh(ctx, httpClient, manifestURL, c.effectiveModuleTrustMode(),
 		revocationManifestRefreshInterval, func(err error) {
 			c.logger.Warn("Revocation manifest fetch failed; continuing on last verified manifest",
 				"error", logging.SanitizeLogValue(err.Error()))
@@ -3654,6 +3661,9 @@ func (c *TransportClient) SetOnDisconnect(fn func()) {
 func (c *TransportClient) disconnectLocked(ctx context.Context) func() {
 	c.logger.Info("Disconnecting from controller")
 
+	// Before c.mu is taken: it waits for the kill of a running query.
+	c.stopOsqueryStream(ctx)
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -3912,8 +3922,8 @@ func (c *TransportClient) renewDataPlane(ctx context.Context, session dataplaneI
 
 // waitControlStream blocks until the control connection is up and reports true,
 // or false when ctx ends, the client disconnects or it enters report-only first.
-// It must see the connection up twice in a row: the provider's state still shows
-// the old connection for a moment after a re-dial was asked for.
+// It must see the connection up twice in a row: a refusal arrives only on the first
+// receive, so a stream that just opened can still be refused.
 func (c *TransportClient) waitControlStream(ctx context.Context) bool {
 	ticker := time.NewTicker(controlStreamPoll)
 	defer ticker.Stop()
@@ -5396,17 +5406,22 @@ func (c *TransportClient) newModuleInstaller() execution.ModuleInstaller {
 	if tc == nil {
 		return nil
 	}
-	mode := c.moduleTrustMode
-	if mode == "" {
-		mode = stewardtypes.ModuleTrustModeController
-	}
 	return &install.Installer{
-		Mode:                     mode,
+		Mode:                     c.effectiveModuleTrustMode(),
 		AdditionalPublisherNames: c.moduleTrustAdditionalPublishers,
 		Enforcer:                 trust.NewStewardTrustEnforcer(),
 		Client:                   lockdownWatchingClient{inner: tc, onErr: c.HandleLockedDown},
 		Logger:                   c.logger,
 	}
+}
+
+// effectiveModuleTrustMode returns the configured module_trust.mode, or the
+// default when none is configured.
+func (c *TransportClient) effectiveModuleTrustMode() stewardtypes.ModuleTrustMode {
+	if c.moduleTrustMode == "" {
+		return stewardtypes.ModuleTrustModeController
+	}
+	return c.moduleTrustMode
 }
 
 // parseBucketNumbers normalises the buckets param of a bulk=manifest SYNC_DNA

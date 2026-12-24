@@ -867,6 +867,8 @@ Revocation therefore takes effect at admission even while the steward record sta
 
 Every other steward stream on the shared gRPC server (SyncConfig, FetchModuleBundle, SyncDNA, BulkTransfer, LogStream, TelemetryStream, Terminal, OsqueryQuery) is covered by a stream interceptor installed in `Server.Start` (Issue #5370). It checks the peer certificate serial through `cert.Manager.IsRevoked` at admission: a revoked serial is refused with `codes.PermissionDenied`, a lookup error with `codes.Unavailable` (fail closed), and a stream with no peer certificate with `codes.Unauthenticated`. While the stream is open the interceptor re-checks the serial every 30 seconds and cancels the stream context once it is revoked, so the handler returns and the client sees `PermissionDenied`. A transient lookup error during a re-check keeps the stream open and is retried on the next tick. ControlChannel is skipped by the interceptor because the provider already checks it.
 
+**Live queries.** The controller keeps the newest `OsqueryQuery` stream of each steward (`features/controller/osquery`). A newer stream of the same steward ends the older one, and queries that wait on the older one end as disconnected. `QuerySteward` sends a checked query to one steward and waits at most 10 seconds for its answer. When the certificate of the steward is revoked, the interceptor ends the context of its stream, and the handler ends with it. The rows of all answers to one question share 32 MiB, of which one steward gets at most 8 MiB; rows that no longer fit are left out and the answer is partial. One node answers at most 8 live questions at a time and refuses one more with 503 `LIVE_QUERY_BUSY`. The streams are held per controller node: a steward that is connected to another node is `not_connected` for a query on this one. [The osquery module](modules/osquery.md) describes the way of a query.
+
 Unary steward RPCs other than `Register` (which the provider already checks) — `Ping` and the secret-bearing `IssueInitialCredential` (Issue #5555) — are covered by a unary interceptor installed alongside the stream interceptor. It applies the same admission check before the handler runs: a revoked serial is refused with `codes.PermissionDenied`, a lookup error with `codes.Unavailable` (fail closed), and a call with no peer certificate with `codes.Unauthenticated`. Unary calls are short-lived, so there is no re-check.
 
 ### Host Provenance at Admission (Issue #4949, ADR-034 §2)
@@ -1135,7 +1137,7 @@ is sent as locked. An offline steward learns on its next connect.
 | Controller-pushed commands | **Denied by default.** The one allow-list `CommandLockdownPolicy` lets `execute_script`, `open_terminal`, `steward_action`, `observe_modules`, `sync_dna`, `reconnect` and `relay_response` through, and only when the context carries the operator-origin marker. `sync_config`, `push_signing_cert`, `push_steward_binary` and any type not listed are denied even from an operator. Every automated or controller-originated command is denied because it carries no marker. The dispatcher marks exactly one kind of library-script command: the one a person starts with run now of a script-run workflow (`script-run-<id>`), whose script step records the person from the run's recorded origin as `operator_principal` on its queue entries; a schedule, event, grant, API key or any other workflow run is never marked. A `relay_response` is never marked, so a locked steward gets no answer from the controller API. The relay also checks the steward's lockdown state before it serves each call: a locked steward's call is refused and its run's relay access ends, and a state that cannot be read refuses the call. A command to a locked steward names no API scope and gets no relay grant. A library-script command that is not marked is refused for a locked steward (job `refused`). A marked one goes to a locked steward only when the steward has declared it can run one while locked (`locked_library_run_v1`; otherwise the job ends `locked_run_unsupported`) and the queue entry records a person's run signature (`person_run_signature`, which the run step copies from the run's origin) that names the steward (otherwise the job ends `locked_run_unsigned`), binds no DNA-bound parameter (otherwise `locked_run_dna_parameter`) and has not expired (otherwise the job ends `expired`, not a locked-steward refusal, with the text `the person's signature for this run expired before it reached the steward; start the run again`; `dispatcher.endExpiredPersonRun`). A person's run is never re-queued (`completionMeta.shouldRetry` is false for an entry `dispatcher.isPersonRun` marks: one that records `person_run_signature`, readable or not, or an operator principal the dispatcher honours for a library script), so a failed attempt ends its job with that attempt's result. `QueuedExecution.RetryCopy` drops `person_run_signature` and keeps `operator_principal`, so a copy that reaches the dispatcher anyway is still a person's run without a signature: it is never sent, locked or not: for an unlocked steward the job ends `not_delivered` (`refuseUnsignedPersonRun`), for a locked one that can run library scripts `locked_run_unsigned` (`admitPersonRunSignature`), and in both cases a retry's text says an earlier attempt ran instead. The retry of an idempotent run no person signed is unmarked, so it is refused for a locked steward like its first attempt. The command then carries the person's proof (`run_signature_*`, or `webauthn_*` with the steward's roster manifest), the signed `targets`, `nonce` and `expires_at`, and exactly the signed parameter values; the steward verifies the proof itself. In the refused cases nothing is sent, only the controller assigns the code, and the entry is not sent again. A library-script command of a person's run goes to a steward that is not locked only when its entry records a readable signature (otherwise `not_delivered`), the steward has declared it verifies a person's run (`person_run_verified_v1`; otherwise the job ends `run_unsupported`) and the signature has not expired (otherwise `expired` with the same text); it carries the same proof, the signed values plus the controller-resolved value of each name in the signature's `controller_parameters` (none for a name the device resolved no value for; the steward then runs without it), and those names as `controller_parameters` (`dispatcher.BuildPersonRunParams`), beside the publisher signature. Any other library-script command to a steward that is not locked is unchanged. The gate runs before the registry lookup, so a locked steward attached to another node is refused and never forwarded. Refusals are audited as `command_refused_locked_down`; each operator command let through as `operator_command_to_locked_steward`. A command to a steward whose status cannot be read is refused with `ErrStewardStatusUnavailable` and nothing is sent; it is not a tamper lockdown. The refusal is audited under the same action with reason `lookup_failed` and logged as `Command refused: steward lockdown status unavailable`. A batch step counts such a steward as failed, while a tampered steward is refused and skipped. The script dispatcher frees the device slot and leaves an `execute_script` entry in the queue, where a later dispatch cycle for the device tries it again, and ends a `steward_action` as failed |
 | Config fan-out and push | **Excluded**: config fan-out skips a steward whose status is `tampered` |
 | Steward-initiated pulls: `SyncConfig`, `FetchModuleBundle`, the controller-to-steward half of `BulkTransfer`, `IssueInitialCredential` | **Refused** with the typed `FailedPrecondition` error `controller.locked_down` (domain `cfgms.io`), which the steward tells apart from an identity rejection and answers by entering report-only. A lookup error refuses too |
-| Controller-originated requests over a steward-opened stream (`TelemetryRequest`, osquery queries) | **Run only with the operator-origin marker**; otherwise `ErrStewardLockedDown` |
+| Controller-originated requests over a steward-opened stream (`TelemetryRequest`, osquery queries) | **Run only with the operator-origin marker**; otherwise `ErrStewardLockedDown`. The marker does not open osquery on a locked host: the steward closes its `OsqueryQuery` stream when it goes into report-only mode and opens none while it is in it, so an operator cannot query it this way |
 | Ordinary identity move | Refused (`STEWARD_NOT_ACTIVE`); only a locked-copy link, restore or ban ends the state |
 
 The operator-origin marker is set only by `commands.NewOperatorOrigin` for an
@@ -1540,7 +1542,7 @@ Each steward re-verifies the proof it receives. Under `requireSignedAdhoc` the d
 
 **Where the X.509 signer roster comes from.** A steward accepts an X.509 operator signature only when the certificate's serial is in `authorized_x509_signers` of the signed manifest it fetches, and any node of a cluster can serve that manifest. A certificate directory belongs to one node, so every issued account-bound payload-signing certificate is also recorded in the controller's secret store, which all nodes share (`features/controller/api/signing_certificate_records.go`). There is one record per serial. It holds the public certificate, the serial and the owning account's ID, never a private key.
 
-- **Written at issue.** `POST /api/v1/signing-credential/request`, the collect of a credential request and `POST /api/v1/credential-renewal` write the record. When the record cannot be written, the new certificate is revoked and the request fails. When the revocation fails as well, the certificate is deleted from the node's certificate directory. Collect and renewal bind the certificate to its account first and record it last: a request whose bind fails writes no record, and when the record cannot be written the binding is removed again.
+- **Written at issue.** `POST /api/v1/signing-credential/request`, the collect of a credential request and `POST /api/v1/credential-renewal` write the record. When the record cannot be written, the new certificate is revoked and the request fails. When the revocation fails as well, the certificate is deleted from the node's certificate directory. Collect and renewal bind the certificate to its account first and record it last: a request whose bind fails writes no record, and when the record cannot be written the node also tries to remove the binding. That removal is best effort: when it fails, the failure is logged and the binding may stay on the account.
 - **Written at start.** Each node, when it starts, records every unexpired account-bound payload-signing certificate in its own certificate directory that has no record. A certificate issued before records existed is therefore known to every node once the node that holds it has started with this version. A failure is logged as a warning and does not stop the start.
 - **Read on every node.** The roster, `GET /api/v1/certificates`, `GET /api/v1/certificates/{serial}` and `POST /api/v1/certificates/{serial}/revoke` read the records together with the node's own certificate directory, and count each serial once. The roster still lists only unexpired certificates whose account is enabled and holds `operator-payload:sign`.
 
@@ -1663,19 +1665,67 @@ after (Issue #7273). `GET /runs/{id}` and the run list return the text as before
   its jobs and its results stay readable.
 - **Single node.** The SQLite run store writes encrypted texts. After an upgrade the
   controller converts the texts in the older form in the background, those of finished
-  runs included, and then compacts the database file (`VACUUM`) and empties the
-  write-ahead log, so the files keep no copy of a replaced text either. It looks again
-  every hour, or after 5 minutes when a pass failed. A row in `script_run_text_erase`
-  records that the compaction is due, so a restarted controller finishes it. Other
-  writes to the file wait while it is compacted, so only a file of at most 64 MiB is. A
-  transaction that reads before it writes, such as the rotation of a registration
-  token, fails in that time instead of waiting, changes nothing and can be repeated.
-  For a larger file the controller logs a warning once per start: its texts are
-  encrypted, and its free space may hold older bytes until SQLite reuses it. To compact
-  such a file, stop the controller and run
-  `sqlite3 -bail <file> "VACUUM; DELETE FROM script_run_text_erase;"`. A controller
-  of an older version that is started on the database again shows the stored envelope
-  instead of the text.
+  runs included, and looks again every hour, or after 5 minutes when a pass failed. A
+  controller of an older version that is started on the database again shows the stored
+  envelope instead of the text.
+- **Compaction (single node).** SQLite keeps replaced bytes in unused parts of the file,
+  so after a replacement the controller compacts the database file (`VACUUM`) and empties
+  the write-ahead log. It does this by itself, but not without enough disk space and not
+  for a file that it cannot copy in 4 minutes: until that changes, the replaced bytes stay
+  in the file, and the log and the audit trail say so.
+  - *When.* A row in `script_run_text_erase` records that a compaction is due. It is
+    removed once the file is compacted and the log is empty, so a restarted controller
+    finishes the work. The run store looks at the row every 5 minutes. An existing
+    database also gets the row once, when this version first opens it. A file of at most
+    64 MiB is compacted when the run store sees the row. A larger one is not compacted in
+    the first 10 minutes after the controller started, and then at most once in 24 hours
+    while it runs.
+  - *Requests to the API.* A request that can write to the file does not meet the locks
+    that the compaction and the emptying of the log take. These are the requests with a
+    method that changes something, the poll with which a steward claims its approved
+    registration, and the authenticated requests in a session (web UI, `cfg login`),
+    because the check of a session writes. The compaction starts once the changes and
+    session checks in progress are over, for which it waits up to 10 seconds. During that
+    wait, and from then on until the log is empty or given up, a new request of these kinds
+    waits for up to 5 seconds and is then refused with `503`, the code `CHANGES_PAUSED` and
+    `Retry-After`; nothing of it is carried out later, and the session stays as it was. That
+    includes a logout and the revocation of a session, a key or an account: they have to be
+    sent again. When the changes in progress are not over after the 10 seconds, the
+    compaction is put off for 5 minutes. When one of them has already been in progress for 5
+    seconds, as the start of a large workflow fan-out can be, it is put off at once and
+    nothing is refused. Other reads, such as those with an API key, the health and
+    readiness checks and the pages of the web UI go on.
+  - *Other writes.* Reading the file goes on. Writes that do not come through the API, such
+    as the results of runs, wait for up to 10 minutes and are then stored. One that is
+    given a deadline fails at that deadline, except in the run store and the batch job
+    store, which take none. Every other use of the workflow triggers, reading and firing
+    them included, waits behind a trigger change that waits. The workflow engine tries to
+    store the last state of a run again for 15 minutes, or until the controller stops. The
+    audit trail is not in this file and does not wait.
+  - *Time limit.* A compaction that is still copying after 4 minutes, or when the
+    controller stops, ends and changes nothing. The last step, writing the copy back,
+    cannot be interrupted: the controller stops after it. A file that cannot be copied
+    in 4 minutes is not compacted.
+  - *Disk space.* The copy is made in SQLite's directory for temporary files (on Linux
+    and macOS `SQLITE_TMPDIR`, `TMPDIR`, `/var/tmp`, `/usr/tmp`, `/tmp` or the working
+    directory, the first one that is writable) and written back through the write-ahead
+    log beside the database. Each place needs the size of the database plus 10 percent, twice that when both are
+    on one file system (on Windows: under one drive letter). With less, the compaction is
+    not started. File systems that share their free space, such as two subvolumes, count as
+    two.
+  - *After a failure.* A file of at most 64 MiB is tried again after 5 minutes, a larger
+    one after 24 hours, or 10 minutes after a restart; when a change was in progress, any
+    file after 5 minutes. If only the log could not be emptied, that alone is repeated
+    after 5 minutes, with the same pause of the requests to the API.
+  - *Log and audit trail.* The log has the start and the end with the duration and the
+    sizes before and after, and a warning with the cause for a failure; for too little
+    space it names the free and the needed MiB. A compaction that ends because the
+    controller stops is logged as information. The audit trail has, in the system tenant,
+    `database_compaction_started` (`size_before_bytes`), `database_compaction_finished`
+    (also `size_after_bytes` and `duration_ms`) and `database_compaction_failed`
+    (`size_before_bytes`, `duration_ms` and `reason`: `disk_space`, `changes_in_progress`,
+    `time_limit`, `controller_stopped` or `error`). That the log could not be emptied is
+    in the log only.
 - **Cluster.** The shared run store follows the same rule as the queue: schema version
   2 reads encrypted texts and version 3 writes them, only while the database floor
   (`min_node_version`) is 2 or higher. Beside an older node, which would show the
@@ -1720,10 +1770,9 @@ other.
   database and the controller is restarted. The conversion ends before the storage manager closes.
 - **Single node.** The SQLite store writes the encrypted form at once. Replacing or
   deleting a configuration in the older form, by the conversion or by any other write,
-  sets the row in `script_run_text_erase`, so the next pass of the run store compacts the
-  database file as described for the
-  [command text](#command-text-in-the-run-store), within an hour. A replacement during
-  the compaction makes it due again.
+  sets the row in `script_run_text_erase`, and the controller compacts the database file
+  as described for the [command text](#command-text-in-the-run-store). It sees the row
+  within 5 minutes. A replacement during the compaction makes it due again.
 - **Cluster.** Schema version 4 reads the encrypted form and version 5 writes it, only
   while the database floor (`min_node_version`) is 4 or higher. Beside an older node a
   version 5 node writes the older form and converts nothing; it tries the floor again
@@ -2179,7 +2228,23 @@ script text is never changed); no API key reaches the device. The steward sends 
   cannot be read, or an unwired check, is `503` and the grant is kept. The `relay_response`
   carrying either answer is not operator-origin, so the lockdown gate does not send it to
   a locked steward. The dispatcher gives a command to a locked steward no API scope
-  (`withholdAPIScope`), so it creates no grant for it.
+  (`withholdAPIScope`), so it creates no grant for it. When the script's version declares
+  API actions, the dispatcher records that command's ID on the run job before the send
+  (`run.Manager.RecordJobAPIAccess`; a failed record, or a job that is not pending, means
+  the command is not sent, and a command that is then not sent has its record undone).
+  The job keeps the IDs of its last two such send attempts, sent or not: an attempt that
+  was not sent gives its place back to the one before it, but a third attempt has already
+  dropped the oldest. A send with access records nothing.
+  Before the device's result is recorded, the dispatcher matches the command that
+  reported it against them (`run.Manager.SettleJobAPIAccess`): a `script_completed`
+  result from a recorded command says `ran without cfg API access (steward locked)`
+  (`run.JobNote`), and so does a `command_failed` result from a recorded command whose
+  steward reports that the script started (`script_started`), for example a script that
+  started and then failed on its timeout. A command the steward reports it could not run
+  (for example no logged-in user, invalid parameters, a relay or process that could not
+  start) never does, and a steward version that does not report `script_started` gives no
+  note for a script that started and then failed. The script's author must handle a
+  failed API call: on a locked steward every such call fails.
 - **How long a grant lives.** The dispatcher creates the grant when it sends the
   run's `execute_script`, with one lifetime: the script's declared timeout, else the
   steward's default script timeout, never above 60 minutes

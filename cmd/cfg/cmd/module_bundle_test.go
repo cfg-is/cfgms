@@ -76,14 +76,14 @@ func keygen(t *testing.T) (seed, pub, fp string) {
 func TestModuleKeygenPubkeyRoundTrip(t *testing.T) {
 	seed, pub, fp := keygen(t)
 
-	t.Setenv(publisherSeedEnv, "")
+	t.Setenv(bundle.PublisherSeedEnv, "")
 	out, err := runCfg(t, seed+"\n", "module", "pubkey", "--seed-stdin")
 	require.NoError(t, err)
 	assert.Equal(t, pub, field(t, out, "public key"))
 	assert.Equal(t, fp, field(t, out, "fingerprint"))
 	assert.NotContains(t, out, seed)
 
-	t.Setenv(publisherSeedEnv, seed)
+	t.Setenv(bundle.PublisherSeedEnv, seed)
 	out, err = runCfg(t, "", "module", "pubkey")
 	require.NoError(t, err)
 	assert.Equal(t, pub, field(t, out, "public key"))
@@ -148,16 +148,16 @@ func TestModuleBundleBuildRefusesBadSeeds(t *testing.T) {
 		useStdin   bool
 		want       error
 	}{
-		"absent env":     {want: errSeedAbsent},
-		"absent stdin":   {useStdin: true, want: errSeedAbsent},
-		"malformed b64":  {env: "!!!notbase64", want: errSeedMalformed},
-		"short seed":     {stdin: base64.StdEncoding.EncodeToString(make([]byte, 16)), useStdin: true, want: errSeedMalformed},
-		"dev seed env":   {env: devSeed, want: errSeedDevKey},
-		"dev seed stdin": {stdin: devSeed, useStdin: true, want: errSeedDevKey},
+		"absent env":     {want: bundle.ErrSeedAbsent},
+		"absent stdin":   {useStdin: true, want: bundle.ErrSeedAbsent},
+		"malformed b64":  {env: "!!!notbase64", want: bundle.ErrSeedMalformed},
+		"short seed":     {stdin: base64.StdEncoding.EncodeToString(make([]byte, 16)), useStdin: true, want: bundle.ErrSeedMalformed},
+		"dev seed env":   {env: devSeed, want: bundle.ErrSeedDevKey},
+		"dev seed stdin": {stdin: devSeed, useStdin: true, want: bundle.ErrSeedDevKey},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			t.Setenv(publisherSeedEnv, tc.env)
+			t.Setenv(bundle.PublisherSeedEnv, tc.env)
 			root := filepath.Join(t.TempDir(), "root")
 			args := []string{"module", "bundle", "build", "--manifest", manifest, "--binary", "linux-amd64=" + bin, "--out", root}
 			if tc.useStdin {

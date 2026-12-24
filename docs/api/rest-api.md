@@ -115,6 +115,16 @@ Most JSON handlers use the wrappers below. Binary/download, WebSocket and some n
 }
 ```
 
+### Pauses for Changes
+
+A single-node controller compacts its database file when encrypted values have replaced
+older ones (see [Command Text in the Run Store](../architecture/controller-operating-model.md#command-text-in-the-run-store)).
+While it waits for the changes in progress, and until it is over, a request that can change
+something and every authenticated request in a session, also one that only reads, wait for
+up to 5 seconds and are then answered with `503`, the code `CHANGES_PAUSED` and
+`Retry-After` in seconds. Such a request was not carried out and can be sent again. A
+session stays valid; a logout that is answered this way has not ended it.
+
 ## Endpoints
 
 This is an integration/behavior guide, not a second exhaustive schema catalog.
@@ -1036,7 +1046,7 @@ Every run now of a library script by a person carries that person's signature ov
 The run's stored origin records the verified signature (the execution reads do not return it). The run step checks it again when it starts the run: the script version, interpreter, signed values and controller-filled names it starts must be the signed ones and every device it targets must be one of the signed `targets`; otherwise the execution fails with nothing queued (`sign the run again`). It then copies the signature onto each queued command; a queued command's own origin and a relay grant never carry it. The controller sends the person's proof to every target and the steward verifies it itself:
 
 - A steward that is not locked receives the proof (`run_signature_*`, or `webauthn_*` with its roster manifest), the signed `targets`, `nonce` and `expires_at`, the signed parameter values plus, for each name in `controller_parameters`, the value the controller resolved for that device, and the names as `controller_parameters`; the publisher signature is still sent and verified. It is sent only when the steward declares it verifies a person's run (`person_run_verified_v1`); otherwise the job ends `run_unsupported` and nothing is sent. A device that resolves no value for a controller-filled parameter (an optional DNA-bound parameter it lacks) is sent none, and its steward runs the script without it, as a run no person signed would: the signature binds the names the controller fills, not that every device has a value. A value delivered under a name the person neither signed nor listed is still refused.
-- A locked steward that declares it can run a library script while locked receives the proof with exactly the signed parameter values. A locked target that cannot be sent the run ends its job with `locked_run_unsupported` (its version cannot run a library script while locked), `locked_run_unsigned`, `locked_run_dna_parameter` or `expired` ([Run fields for actions](#run-fields-for-actions)). Any library script run that is not a person's run now is refused for a locked steward (`refused`).
+- A locked steward that declares it can run a library script while locked receives the proof with exactly the signed parameter values. A locked target that cannot be sent the run ends its job with `locked_run_unsupported` (its version cannot run a library script while locked), `locked_run_unsigned`, `locked_run_dna_parameter` or `expired` ([Run fields for actions](#run-fields-for-actions)). Any library script run that is not a person's run now is refused for a locked steward (`refused`). On a locked steward the script runs without cfg API access, also when its version declares API actions, and the device's result says so (`note`, [Run fields for actions](#run-fields-for-actions)). The script's author must handle a failed API call, because on a locked steward every such call fails.
 
 A signature that expired before the run reached its steward, locked or not, is not sent: the job ends `expired` with `result_detail` `the person's signature for this run expired before it reached the steward; start the run again`. A person's run is never retried, even for an idempotent script: the person signed one attempt and its nonce is spent, so a failed attempt ends the job with that attempt's result. A queue entry of a person's run that carries no readable signature (a retry copy, which keeps the operator principal and drops the signature, or a damaged record) is never sent, to a locked or an unlocked steward: the job ends `not_delivered` for an unlocked steward and `locked_run_unsigned` for a locked one that can run library scripts (a retry ends `failed` with a text that says an earlier attempt ran, without that code).
 
@@ -1215,25 +1225,29 @@ What an action does:
 #### GET /api/v1/osquery/catalog
 
 Lists the catalog queries a fleet query may run, sorted by `id`, each with its parameter
-schema sorted by name. The query text is never returned.
+schema sorted by name and the platforms it exists for. The query text is never returned.
 
 **Required permission:** `osquery:list-catalog`
 
 Response (excerpt):
 
 ```json
-{"data": [{"id": "host_info", "params": []},
-          {"id": "listening_ports", "params": [{"name": "protocol_num", "type": "enum", "allowed_values": ["6", "17"]}]}],
+{"data": [{"id": "host_info", "params": [], "platforms": ["darwin", "linux", "windows"]},
+          {"id": "installed_packages", "params": [], "platforms": ["linux"]},
+          {"id": "listening_ports", "params": [{"name": "protocol_num", "type": "enum", "allowed_values": ["6", "17"]}],
+           "platforms": ["darwin", "linux", "windows"]}],
  "timestamp": "2026-11-22T14:03:05Z"}
 ```
 
-A parameter's `type` is `enum` or `charset`; `allowed_values` is present for `enum` parameters only.
+A parameter's `type` is `enum`: its value must be one of `allowed_values`.
 
 #### POST /api/v1/osquery/query
 
 Runs one catalog query on every steward the `selector` matches, except a deregistered or
 revoked one (see [Targets of an action](#action-targets)), and waits for all of them before
-responding. The query is dispatched from the controller node that serves the request.
+responding. A steward has 10 seconds to answer. The query is dispatched from the controller node that serves the request.
+One node answers at most 8 of these requests at a time; one more gets 503 `LIVE_QUERY_BUSY` and reaches no steward.
+The number of stewards in one request has no limit, but the rows of all of them together have one: 32 MiB, and 8 MiB for one steward.
 After dispatch the controller records an audit event with the catalog id and the targeted stewards.
 
 **Required permission:** `osquery:execute` (strong assurance with a presence tap: an
@@ -1246,11 +1260,12 @@ subtree is used).
 
 ```json
 {"data": {
-  "summary": {"matched": 3, "answered": 1, "not_connected": 1, "failed": 1, "queried_at": "2026-11-22T14:03:05.123Z"},
+  "summary": {"matched": 4, "answered": 1, "partial": 1, "not_connected": 1, "failed": 1, "queried_at": "2026-11-22T14:03:05.123Z"},
   "results": [
     {"steward_id": "s-1", "rows": [{"hostname": "h"}], "outcome": "answered"},
     {"steward_id": "s-2", "error": "osquery: steward not connected to osquery stream", "outcome": "not_connected", "last_seen": "2026-11-22T13:40:00Z"},
-    {"steward_id": "s-3", "error": "...", "outcome": "failed"}
+    {"steward_id": "s-3", "error": "osquery: not available on the steward: osquery is not installed on this device", "outcome": "failed"},
+    {"steward_id": "s-4", "rows": [{"hostname": "h"}], "reason": "the device cut the answer: row limit of 5000 rows reached", "outcome": "partial"}
   ]},
  "timestamp": "2026-11-22T14:03:06Z"}
 ```
@@ -1261,11 +1276,12 @@ subtree is used).
 |-------|---------|
 | `matched` | Number of stewards the selector matched, without the deregistered and revoked ones; equals the number of entries in `results` |
 | `answered` | Number of results with outcome `answered` |
+| `partial` | Number of results with outcome `partial` |
 | `not_connected` | Number of results with outcome `not_connected` |
 | `failed` | Number of results with outcome `failed` |
 | `queried_at` | UTC time the controller dispatched the query |
 
-`answered + not_connected + failed == matched` always holds. A selector that matches no
+`answered + partial + not_connected + failed == matched` always holds. A selector that matches no
 steward returns 200 with all counts `0`, `queried_at` set, and `results` an empty array.
 
 Result fields (one entry per matched steward):
@@ -1274,17 +1290,19 @@ Result fields (one entry per matched steward):
 |-------|---------|
 | `steward_id` | The steward |
 | `rows` | Result rows, each a map of column name to value; omitted when there are none |
-| `error` | Error text; set on `not_connected` and `failed` results, omitted on `answered` |
-| `outcome` | Always present: `answered`, `not_connected` or `failed` |
-| `last_seen` | UTC time of the steward's last heartbeat in the fleet record. Present on a `not_connected` result when a check-in is on record; absent when the steward has never checked in, and absent on `answered` and `failed` results |
+| `error` | Error text; set on `not_connected` and `failed` results, omitted on `answered` and `partial` |
+| `reason` | Why the rows of a `partial` result are not complete; omitted on every other result |
+| `outcome` | Always present: `answered`, `partial`, `not_connected` or `failed` |
+| `last_seen` | UTC time of the steward's last heartbeat in the fleet record. Present on a `not_connected` result when a check-in is on record; absent when the steward has never checked in, and absent on every other result |
 
 `outcome` values:
 
 | Value | Set when |
 |-------|----------|
-| `answered` | The steward returned a result; `rows` may be empty |
+| `answered` | The steward returned the whole result; `rows` may be empty |
+| `partial` | The steward returned an answer, but not all rows. `reason` says why: the device cut it at its row limit (5000) or size limit (4 MiB), or the controller cut it at the limit for one device (8 MiB) or for all devices of the whole question (32 MiB). `rows` is absent when no row fitted |
 | `not_connected` | The steward has no open query stream on the controller node that served the request, so nothing was sent to it. `error` is set. `last_seen` is the time of its last heartbeat in the fleet record; it is absent when the steward has never checked in |
-| `failed` | Any other dispatch error: the controller refused to send the query to the steward (for example a locked-down steward), could not send it, or the query ended in an error. `error` has the text |
+| `failed` | Any other end. The controller sent no query: the steward is locked down, its operating system is not known yet, or the catalog query does not exist for its platform. Or the steward gave no rows: it refused the query, was busy, has no osquery that it may run, stopped the query, sent an answer in a wrong form, or did not answer in time. `error` has the text |
 
 | Status | Code | Meaning |
 |--------|------|---------|
@@ -1299,6 +1317,7 @@ Result fields (one entry per matched steward):
 | 403 | `CROSS_TENANT` | The selector's tenant path names a tenant outside the caller's subtree, or does not resolve |
 | 404 | `STEWARD_NOT_FOUND` | A matched steward is in a tenant the caller may not act on, or has no tenant |
 | 500 | `INTERNAL_ERROR` | The fleet selector could not be resolved |
+| 503 | `LIVE_QUERY_BUSY` | This node already answers 8 live queries; no steward was asked. Try again in a few seconds |
 | 503 | `SERVICE_UNAVAILABLE` | Query dispatch or the fleet query is not configured on this node, or the tenant hierarchy could not be read for the selector's tenant path |
 
 ### Steward Service and Process Actions
@@ -1380,6 +1399,18 @@ steward`, or
 `rejected by steward: <reason>`, which names the steward's refusal code. The steward's raw error
 text is never returned. A `self_protect` refusal is visible only as the job `result_code`;
 there is no synchronous 409.
+
+A job also carries `note` `ran without cfg API access (steward locked)` when its device reported
+the result of a script it ran (`completed` or `failed`, with no `result_code`) from a command
+that left out the cfg API access the script version declares because the steward was locked.
+The note follows the command that reported: when an entry was sent more than once, a result
+from a send with access has no note. A command the steward reports it could not run (for
+example no logged-in user, invalid parameters, a relay or process that could not start) has
+no note; a script that started and then failed (for example on its timeout) has the note when
+its steward reports that it started (`script_started` on its `command_failed` event); a
+steward version that does not report it gives no note for such a failure. Such a job
+has `api_access_withheld` `true`, set as the result is recorded. `note` is absent on every
+other job.
 
 A script job whose `execute_script` the steward refused on receipt (for example as
 `unauthenticated`) ends

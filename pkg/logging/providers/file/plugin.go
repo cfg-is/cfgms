@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cfgis/cfgms/pkg/diskspace"
 	"github.com/cfgis/cfgms/pkg/logging/interfaces"
 )
 
@@ -475,8 +476,8 @@ func (p *FileProvider) GetStats(ctx context.Context) (interfaces.ProviderStats, 
 
 	// Calculate disk usage if possible
 	if p.config != nil {
-		if usage, err := p.calculateDiskUsage(); err == nil {
-			stats.DiskUsagePercent = usage
+		if usage, err := diskspace.Of(p.config.Directory); err == nil {
+			stats.DiskUsagePercent = usage.UsedPercent()
 		}
 	}
 

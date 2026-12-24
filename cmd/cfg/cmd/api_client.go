@@ -2659,6 +2659,9 @@ type OsqueryCatalogParam struct {
 type OsqueryCatalogEntry struct {
 	ID     string                `json:"id"`
 	Params []OsqueryCatalogParam `json:"params"`
+	// Platforms names the platforms the entry exists for; empty from an older
+	// controller.
+	Platforms []string `json:"platforms,omitempty"`
 }
 
 // ListOsqueryCatalog calls GET /api/v1/osquery/catalog.
@@ -2687,7 +2690,10 @@ type OsqueryStewardResult struct {
 	StewardID string              `json:"steward_id"`
 	Rows      []map[string]string `json:"rows"`
 	Error     string              `json:"error,omitempty"`
-	// Outcome is answered, not_connected or failed; empty from an older controller.
+	// Reason says why the rows of a partial result are not complete.
+	Reason string `json:"reason,omitempty"`
+	// Outcome is answered, partial, not_connected or failed; empty from an older
+	// controller.
 	Outcome string `json:"outcome,omitempty"`
 	// LastSeen is the steward's last check-in; set only on not_connected, and
 	// absent when the steward has never checked in.
@@ -2698,6 +2704,7 @@ type OsqueryStewardResult struct {
 type OsquerySummary struct {
 	Matched      int        `json:"matched"`
 	Answered     int        `json:"answered"`
+	Partial      int        `json:"partial"`
 	NotConnected int        `json:"not_connected"`
 	Failed       int        `json:"failed"`
 	QueriedAt    *time.Time `json:"queried_at,omitempty"`

@@ -205,43 +205,64 @@ message TelemetrySnapshot {
   HostTotals host = 5;
 }
 
-// === Osquery Ad-hoc Query (Issue #3566, Epic #2855) ===
+// === Live endpoint query ===
 
 // OsqueryQueryRequest is sent by the controller (server) to the steward (client)
-// to request execution of a catalog query. The catalog_id must map to an entry in
-// the bundle-embedded catalog registry shipped with the signed osquery module;
-// params must satisfy the declared type/bound schema for that catalog entry.
-// Raw SQL is never accepted on the wire — the steward resolves SQL from the
-// catalog ID after front-door admission validation.
+// to ask for one read-only query. The steward trusts none of it: it checks the
+// text again with the table list and the query check that are compiled into the
+// steward, and refuses what they refuse.
 message OsqueryQueryRequest {
+  // 2 and 3 carried a catalog ID and its parameters. No steward ever opened the
+  // stream with them.
+  reserved 2, 3;
+  reserved "catalog_id", "params";
+
   string steward_id = 1;
-  // catalog_id references a named entry in the osquery module's bundle-embedded
-  // catalog (features/modules/extended/osquery/catalog.go). Unrecognised IDs
-  // are rejected before any query text is constructed or runQuery is called.
-  string catalog_id = 2;
-  // params supplies typed values for template substitution. Each key must match
-  // a parameter name declared in the catalog entry's parameter schema, and each
-  // value must satisfy that parameter's declared type and bounds. Values
-  // containing SQL metacharacters (', --, ;, UNION) are rejected at admission
-  // if the declared parameter type does not explicitly allow them.
-  map<string, string> params = 3;
+  // request_id is unique on the stream. The response repeats it, so a late
+  // answer never reaches another question.
+  string request_id = 4;
+  // sql is one SELECT statement.
+  string sql = 5;
+  // tables names the tables this query may read. The steward allows a table
+  // only when it is named here and its own compiled list allows it.
+  repeated string tables = 6;
 }
 
-// OsqueryQueryResponse is sent by the steward (client) to the controller (server)
-// after executing a catalog query via runQuery. Each row is a flat string map
-// matching osquery's JSON-array output format.
+// OsqueryOutcome says how one query on one steward ended.
+enum OsqueryOutcome {
+  OSQUERY_OUTCOME_UNSPECIFIED = 0;
+  // Every row that matches is in the response. There may be none.
+  OSQUERY_OUTCOME_COMPLETE = 1;
+  // The rows are correct but not all: a limit of the steward cut the result.
+  OSQUERY_OUTCOME_PARTIAL = 2;
+  // The steward's own check refused the query. Nothing ran.
+  OSQUERY_OUTCOME_REFUSED = 3;
+  // The query ran and failed, or was stopped by the time or memory limit.
+  OSQUERY_OUTCOME_FAILED = 4;
+  // Another query runs, or the limit of queries per minute is reached.
+  OSQUERY_OUTCOME_BUSY = 5;
+  // This steward has no verified osquery to run.
+  OSQUERY_OUTCOME_UNAVAILABLE = 6;
+}
+
+// OsqueryQueryResponse is the steward's answer to one OsqueryQueryRequest.
 message OsqueryQueryResponse {
-  string steward_id = 1;
-  string catalog_id = 2;
-  // rows contains the query result rows. Each row is a flat map of column name
-  // to string value, matching osquery's --json output format.
-  repeated OsqueryRow rows = 3;
-}
+  // 2 and 3 were never used by a released steward.
+  reserved 2, 3;
+  reserved "catalog_id", "rows";
 
-// OsqueryRow is one result row from an osquery catalog query.
-// Column names and values are strings, matching osquery's JSON-array output.
-message OsqueryRow {
-  map<string, string> columns = 1;
+  string steward_id = 1;
+  string request_id = 4;
+  OsqueryOutcome outcome = 5;
+  // reason explains every outcome except complete. It holds no query result and
+  // no path of the host.
+  string reason = 6;
+  // table_json is set only, and always, for the outcomes complete and partial:
+  // {"columns":["a","b"],"rows":[["1","2"],["3",""]]}
+  // Every row has one string for each column. A value that osquery did not give
+  // is an empty string. The steward cuts it at 5000 rows and 4 MiB; the controller
+  // refuses a longer one.
+  bytes table_json = 7;
 }
 
 // HostTotals is the host-level resource view carried by a TelemetrySnapshot.

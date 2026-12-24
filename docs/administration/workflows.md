@@ -568,7 +568,10 @@ attempt's result, and a copy of the run without the signature is never sent. A p
 the controller fills from DNA that a device has no value for is sent no value, and the
 steward runs the script without it, as a run no person signed would. Only a person's run now of
 a `script-run-<id>` workflow reaches a locked-down (tampered) steward: its script runs
-there, with no controller API answers, and only with the values the person signed. A
+there without cfg API access, and only with the values the person signed. When the script version
+declares API actions, the result it reports once the script has run says `ran without cfg API
+access (steward locked)`. The
+script's author must handle a failed API call, because on a locked steward every such call fails. A
 script that declares a DNA-bound parameter (a `dna_path` or an admin DNA binding) does not
 run there, with or without a value for it (`locked_run_dna_parameter`), and a steward whose
 version cannot run a library script while locked ends its job `locked_run_unsupported`
