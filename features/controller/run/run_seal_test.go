@@ -36,7 +36,7 @@ func openSealedRunStore(t *testing.T, path string, secrets secretsif.SecretStore
 	raw, err := NewRunStoreSQLFromDSN(walDSN(path))
 	require.NoError(t, err)
 	require.NoError(t, raw.Init(context.Background()))
-	store := NewSealedRunStoreSQL(raw, secrets, logging.NewNoopLogger(), nil)
+	store := NewSealedRunStoreSQL(raw, secrets, logging.NewNoopLogger(), CompactionHooks{})
 	t.Cleanup(func() { closeRunStore(t, store) })
 	return store, raw
 }
@@ -354,7 +354,7 @@ func TestSealedRunStore_WithoutTheKeyRunsStayReadable(t *testing.T) {
 func TestSealedRunStore_CloseReleasesTheDatabase(t *testing.T) {
 	raw, _ := newFileRunStore(t)
 	require.NoError(t, raw.Init(context.Background()))
-	manager := NewManager(NewSealedRunStoreSQL(raw, nil, nil, nil), nil)
+	manager := NewManager(NewSealedRunStoreSQL(raw, nil, nil, CompactionHooks{}), nil)
 	require.NoError(t, manager.Close())
 	assert.Error(t, raw.db.Ping())
 }

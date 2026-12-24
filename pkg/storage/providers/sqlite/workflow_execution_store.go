@@ -9,14 +9,10 @@ import (
 	"fmt"
 
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
-	"github.com/cfgis/cfgms/pkg/storage/providers/internal/sqlstore"
 )
 
-// Compile-time assertions.
-var (
-	_ business.WorkflowExecutionStore        = (*SQLiteWorkflowExecutionStore)(nil)
-	_ business.WorkflowExecutionCleanupStore = (*SQLiteWorkflowExecutionStore)(nil)
-)
+// Compile-time assertion.
+var _ business.WorkflowExecutionStore = (*SQLiteWorkflowExecutionStore)(nil)
 
 // SQLiteWorkflowExecutionStore implements business.WorkflowExecutionStore using the
 // workflow_executions table, keyed by (tenant_id, execution_id). Timestamps are UNIX
@@ -149,30 +145,4 @@ func (s *SQLiteWorkflowExecutionStore) Prune(ctx context.Context, tenantID strin
 		return 0, nil
 	}
 	return int(n), nil
-}
-
-// ListExecutionsContaining implements business.WorkflowExecutionCleanupStore. The cast
-// makes a payload stored as text compare like one stored as a blob.
-func (s *SQLiteWorkflowExecutionStore) ListExecutionsContaining(ctx context.Context, marker string, after business.WorkflowExecutionKey, limit int) ([]business.WorkflowExecutionPayload, error) {
-	payloads, err := sqlstore.QueryExecutionPayloads(ctx, s.db, `SELECT tenant_id, execution_id, CAST(payload AS BLOB) FROM workflow_executions
-		WHERE (tenant_id, execution_id) > (?, ?) AND instr(CAST(payload AS BLOB), ?) > 0
-		ORDER BY tenant_id, execution_id LIMIT ?`, after.TenantID, after.ExecutionID, []byte(marker), limit)
-	if err != nil {
-		return nil, fmt.Errorf("sqlite: %w", err)
-	}
-	return payloads, nil
-}
-
-// ReplaceExecutionPayload implements business.WorkflowExecutionCleanupStore.
-func (s *SQLiteWorkflowExecutionStore) ReplaceExecutionPayload(ctx context.Context, key business.WorkflowExecutionKey, old, payload []byte) error {
-	err := retryOnBusy(ctx, func() error {
-		_, err := s.db.ExecContext(ctx, `UPDATE workflow_executions SET payload = ?
-			WHERE tenant_id = ? AND execution_id = ? AND CAST(payload AS BLOB) = ?`,
-			payload, key.TenantID, key.ExecutionID, old)
-		return err
-	})
-	if err != nil {
-		return fmt.Errorf("sqlite: replace workflow execution payload: %w", err)
-	}
-	return nil
 }

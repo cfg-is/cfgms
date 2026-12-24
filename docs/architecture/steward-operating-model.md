@@ -1236,10 +1236,11 @@ steward's mTLS certificate carries no CFGMS admin marker and cannot authenticate
 `certificate:list` at all. The steward route instead authorizes the caller from its own
 peer certificate: the controller resolves the certificate's CommonName to a registered
 steward via the fleet registry, and refuses any certificate — admin-marked or not — that
-does not resolve to one. This holds on any controller node of a cluster: the node looks
-in its own live registry first and, when the steward is not there (it registered or is
-connected through a peer node), in the shared durable steward store, with the same
-terminal-status bar.
+does not resolve to one, or to one in a terminal status. This holds on any controller node
+of a cluster: a steward in the node's own live registry is judged by its
+[fleet status](controller-operating-model.md#fleet-status), and one that is not there (it
+registered or is connected through a peer node) by its record in the shared durable
+steward store.
 
 The response is filtered per requesting steward, unlike the fleet-wide manifest:
 `revoked_serials` is served in full (a narrower list could only reduce coverage, and
@@ -1679,7 +1680,7 @@ file content or token.
 | The pinned controller CA is unreadable, or does not re-derive to its pin (including a same-level re-enroll against a different CA) | Latches. With a registration token and a compile-baked or install-pinned trust source, and when this is the only latched code, it re-keys and registers as a new device naming the old one ([Broken Trust](#broken-trust-new-identity)). Otherwise stays latched with the reason kept locally | `tamper.ca_mismatch`; then `identity.broken_trust` after the re-key | Restore the installer CA file and restore; or link or ban the locked new identity |
 | The security profile is invalid, or the environment profile downgrades a compiled `public-beta` profile | Latches; the alarm path runs with the strictest (`public-beta`) settings | `tamper.security_profile` | Correct the profile, then restore; or ban |
 | The controller reports the host locked (`TamperState{locked: true}`) or refuses a pull with the typed `controller.locked_down` error | Enters report-only on the same connection. A `TamperState` lock is also persisted in the latch, so a restart stays locked and the steward holds until the controller restores it; a pull refusal alone ends the process's pulls, and the controller sends `TamperState` again on every connect | `tamper.locked` (under component `report_only`; `controller.locked_down` when a pull refusal caused it) | Investigate with [locked-mode tools](#operator-tools-on-a-locked-steward); then restore, repair and restore, or ban |
-| The local steward config is rejected (parse or validation failure, or a value the security profile forbids) | Connects with the strictest settings: `module_trust.mode: strict`, signed ad-hoc commands required, remote terminal off. The file is re-read on every connect attempt, so fixing it clears the fault on the next reconnect | `config.invalid` (component `config`; status `degraded`) | Fix the config file |
+| The local steward config is rejected (parse or validation failure, a value the security profile forbids, or a file that may exist but cannot be reached, such as a link whose target is missing) | Connects with the strictest settings: `module_trust.mode: strict`, signed ad-hoc commands required, remote terminal off. The file is re-read on every connect attempt, so fixing it clears the fault on the next reconnect | `config.invalid` (component `config`; status `degraded`) | Fix the config file |
 | A registration token file is missing, empty, unsafe to read or unusable, and a stored identity exists | Starts on the stored identity with an empty token; the unsafe file's content is never used | `token_file.missing`, `token_file.empty`, `token_file.permissions` or `token_file.invalid` (component `registration_token`) | Repair the token file before the next enrollment or re-registration |
 | No controller URL is configured and a stored identity exists | Uses the address recorded in the stored identity with the stored trust mode, never a weaker one | `controller_url.missing` (component `trust`) | Configure the controller URL |
 | No stored identity, no usable identity and no registration token | Keeps running without connecting. Retries with a backoff of 5 s doubling to a 5 min cap (up to 10% jitter), writes the reason to the local system log, rewrites an unchanged reason once an hour, and enrolls through the normal path as soon as a valid token file appears. It never creates an identity itself | None (not connected). Local system log keys: `no_registration_token`, `identity_unreadable`, `token_file.<kind>` | Supply a valid registration token file |

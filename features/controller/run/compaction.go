@@ -40,13 +40,13 @@ const (
 	truncateLockWait = 2 * time.Second
 
 	// The values of script_run_text_erase.compacted. Every replacement sets eraseDueAll
-	// (the SQL triggers of sqlitefile), also that of a trigger configuration or of an
-	// execution payload with a run signature, which other stores of the same file make at
-	// any time, and so does the first open of an older database (recordSchemaVersion in
-	// pkg/storage/providers/sqlite). The previous version of the controller reads the
-	// column as a boolean, so it never holds another value. Every replacement also adds
-	// the row of script_run_text_replaced, which is removed before the file is compacted
-	// and looked for after it.
+	// (sqlitefile.EraseTriggersDDL), also that of a trigger configuration, which the
+	// trigger store of the same file makes at any time, and so does the first open of an
+	// older database (recordSchemaVersion in pkg/storage/providers/sqlite).
+	// The previous version of the controller reads the column as a boolean, so it never
+	// holds another value. Every replacement also adds the row of
+	// script_run_text_replaced, which is removed before the file is compacted and looked
+	// for after it.
 	eraseDueAll    = 0
 	eraseCompacted = 1
 )
@@ -69,6 +69,7 @@ const (
 // The reasons of a failed compaction.
 const (
 	CompactionReasonDiskSpace = "disk_space"
+	CompactionReasonNotPaused = "changes_in_progress"
 	CompactionReasonTimeLimit = "time_limit"
 	CompactionReasonStopped   = "controller_stopped"
 	CompactionReasonError     = "error"
@@ -83,6 +84,21 @@ type CompactionEvent struct {
 	BytesAfter  int64 // of a finished compaction
 }
 
+// CompactionHooks connect a compaction to the rest of the controller. Both are called on
+// the goroutine that compacts, and each may be nil.
+type CompactionHooks struct {
+	// Pause is called before the compaction takes the write lock. It stops the writes
+	// that must not meet the lock, and returns the function that lets them go on. With
+	// an error the file is not compacted now, or its log not emptied; that try does not
+	// count as the one that a large file has in 24 hours.
+	Pause func(ctx context.Context) (resume func(), err error)
+	// Observe gets the start and the end of each compaction.
+	Observe func(CompactionEvent)
+}
+
+// errNotPaused means that a compaction was not started because CompactionHooks.Pause failed.
+var errNotPaused = errors.New("the other writes could not be paused")
+
 // compactor holds when and how a RunStoreSQL compacts its database file. Only
 // eraseReplaced uses it, on one goroutine at a time.
 type compactor struct {
@@ -93,7 +109,17 @@ type compactor struct {
 	now        func() time.Time
 	usage      func(dir string) (diskspace.Usage, error)
 	logger     logging.Logger
+	pause      func(ctx context.Context) (resume func(), err error)
 	observe    func(CompactionEvent)
+}
+
+func (c *compactor) setHooks(hooks CompactionHooks) {
+	if hooks.Pause != nil {
+		c.pause = hooks.Pause
+	}
+	if hooks.Observe != nil {
+		c.observe = hooks.Observe
+	}
 }
 
 func newCompactor() compactor {
@@ -105,6 +131,7 @@ func newCompactor() compactor {
 		now:        time.Now,
 		usage:      diskspace.Of,
 		logger:     logging.NewNoopLogger(),
+		pause:      func(context.Context) (func(), error) { return func() {}, nil },
 		observe:    func(CompactionEvent) {},
 	}
 }
@@ -144,11 +171,18 @@ func (s *RunStoreSQL) eraseReplaced(ctx context.Context) error {
 	if !due {
 		return nil
 	}
-	if !compacted {
-		if compacted, err = s.compactor.compact(ctx, conn); err != nil || !compacted {
-			return err
-		}
+	// The pause lasts until the log is empty: copying a log of the size of the database
+	// can hold the write lock for long too.
+	var resume func()
+	if compacted {
+		resume, err = s.compactor.pauseWrites(ctx)
+	} else {
+		resume, err = s.compactor.compact(ctx, conn)
 	}
+	if err != nil || resume == nil {
+		return err
+	}
+	defer resume()
 	if err := truncateWAL(ctx, conn); err != nil {
 		return fmt.Errorf("run store: empty the write-ahead log: %w", err)
 	}
@@ -183,39 +217,59 @@ func moveErase(ctx context.Context, conn *sql.Conn, statement string, args ...an
 	return nil
 }
 
-// compact compacts the database file of conn, and reports whether it did: a large file
-// may have to wait.
-func (c *compactor) compact(ctx context.Context, conn *sql.Conn) (bool, error) {
+// pauseWrites pauses the writes that must not meet the write lock.
+func (c *compactor) pauseWrites(ctx context.Context) (resume func(), err error) {
+	resume, err = c.pause(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errNotPaused, err)
+	}
+	return resume, nil
+}
+
+// compact compacts the database file of conn. When it did, the other writes are still
+// paused, until resume is called. resume is nil when it did not: with an error, or because
+// a large file has to wait.
+func (c *compactor) compact(ctx context.Context, conn *sql.Conn) (resume func(), err error) {
 	size, err := databaseSize(ctx, conn)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	var next string
+	notBefore := c.notBefore
 	if size > c.largeBytes {
 		if c.now().Before(c.notBefore) {
-			return false, nil
+			return nil, nil
 		}
 		c.notBefore = c.now().Add(c.interval)
 		next = fmt.Sprintf("; the next try is in %s", c.interval)
 	}
 	start := c.now()
-	sizeAfter, err := c.vacuum(ctx, conn, size)
+	resume, sizeAfter, err := c.vacuum(ctx, conn, size)
 	took := c.now().Sub(start)
+	if errors.Is(err, errNotPaused) {
+		c.notBefore, next = notBefore, ""
+	}
 	if err != nil {
 		c.report(CompactionEvent{State: CompactionFailed, Reason: failureReason(ctx, err), Duration: took, BytesBefore: size})
-		return false, fmt.Errorf("run store: compact the database: failed after %s: %w%s", took, err, next)
+		return nil, fmt.Errorf("run store: compact the database: failed after %s: %w%s", took, err, next)
 	}
 	c.report(CompactionEvent{State: CompactionFinished, Duration: took, BytesBefore: size, BytesAfter: sizeAfter})
 	record, cancel := detachIfDone(ctx)
 	defer cancel()
-	return true, moveErase(record, conn, `UPDATE script_run_text_erase SET compacted = ?
-		WHERE NOT EXISTS (SELECT 1 FROM script_run_text_replaced)`, eraseCompacted)
+	if err := moveErase(record, conn, `UPDATE script_run_text_erase SET compacted = ?
+		WHERE NOT EXISTS (SELECT 1 FROM script_run_text_replaced)`, eraseCompacted); err != nil {
+		resume()
+		return nil, err
+	}
+	return resume, nil
 }
 
 func failureReason(ctx context.Context, err error) string {
 	switch {
 	case ctx.Err() != nil:
 		return CompactionReasonStopped
+	case errors.Is(err, errNotPaused):
+		return CompactionReasonNotPaused
 	case errors.Is(err, context.DeadlineExceeded):
 		return CompactionReasonTimeLimit
 	case errors.Is(err, errDiskSpace):
@@ -286,13 +340,27 @@ func (c *compactor) checkFree(dir, what string, needed int64) error {
 	return nil
 }
 
-// vacuum rewrites the database file and returns its new size. A VACUUM that is interrupted
-// before it writes the copy back changes nothing; one that is interrupted later has taken
-// place.
-func (c *compactor) vacuum(ctx context.Context, conn *sql.Conn, size int64) (sizeAfter int64, err error) {
+// vacuum pauses the other writes, rewrites the database file and returns its new size. A
+// VACUUM that is interrupted before it writes the copy back changes nothing; one that is
+// interrupted later has taken place. Without an error the other writes stay paused until
+// resume is called.
+func (c *compactor) vacuum(ctx context.Context, conn *sql.Conn, size int64) (resume func(), sizeAfter int64, err error) {
 	if err := c.checkSpace(ctx, conn, size); err != nil {
-		return 0, err
+		return nil, 0, err
 	}
+	resume, err = c.pauseWrites(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	if sizeAfter, err = c.rewrite(ctx, conn, size); err != nil {
+		resume()
+		return nil, 0, err
+	}
+	return resume, sizeAfter, nil
+}
+
+// rewrite is the part of vacuum that writes.
+func (c *compactor) rewrite(ctx context.Context, conn *sql.Conn, size int64) (sizeAfter int64, err error) {
 	limited, cancel := context.WithTimeout(ctx, c.timeLimit)
 	defer cancel()
 	if _, err := conn.ExecContext(limited, `DELETE FROM script_run_text_replaced`); err != nil {

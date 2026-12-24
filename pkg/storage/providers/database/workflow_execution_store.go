@@ -9,14 +9,10 @@ import (
 	"fmt"
 
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
-	"github.com/cfgis/cfgms/pkg/storage/providers/internal/sqlstore"
 )
 
-// Compile-time assertions.
-var (
-	_ business.WorkflowExecutionStore        = (*DatabaseWorkflowExecutionStore)(nil)
-	_ business.WorkflowExecutionCleanupStore = (*DatabaseWorkflowExecutionStore)(nil)
-)
+// Compile-time assertion.
+var _ business.WorkflowExecutionStore = (*DatabaseWorkflowExecutionStore)(nil)
 
 // DatabaseWorkflowExecutionStore implements business.WorkflowExecutionStore using
 // PostgreSQL — the execution history every controller node reads and writes.
@@ -139,25 +135,4 @@ func (s *DatabaseWorkflowExecutionStore) Prune(ctx context.Context, tenantID str
 		return 0, nil
 	}
 	return int(n), nil
-}
-
-// ListExecutionsContaining implements business.WorkflowExecutionCleanupStore.
-func (s *DatabaseWorkflowExecutionStore) ListExecutionsContaining(ctx context.Context, marker string, after business.WorkflowExecutionKey, limit int) ([]business.WorkflowExecutionPayload, error) {
-	payloads, err := sqlstore.QueryExecutionPayloads(ctx, s.db, `SELECT tenant_id, execution_id, payload FROM cfgms_workflow_executions
-		WHERE (tenant_id, execution_id) > ($1, $2) AND position($3::bytea IN payload) > 0
-		ORDER BY tenant_id, execution_id LIMIT $4`, after.TenantID, after.ExecutionID, []byte(marker), limit)
-	if err != nil {
-		return nil, fmt.Errorf("database: %w", err)
-	}
-	return payloads, nil
-}
-
-// ReplaceExecutionPayload implements business.WorkflowExecutionCleanupStore.
-func (s *DatabaseWorkflowExecutionStore) ReplaceExecutionPayload(ctx context.Context, key business.WorkflowExecutionKey, old, payload []byte) error {
-	if _, err := s.db.ExecContext(ctx, `UPDATE cfgms_workflow_executions SET payload = $4
-		WHERE tenant_id = $1 AND execution_id = $2 AND payload = $3`,
-		key.TenantID, key.ExecutionID, old, payload); err != nil {
-		return fmt.Errorf("database: replace workflow execution payload: %w", err)
-	}
-	return nil
 }

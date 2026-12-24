@@ -1217,7 +1217,30 @@ func serveIfAuthenticated(next http.Handler, w http.ResponseWriter, req *http.Re
 // mTLS admin certificate, automation grant, Bearer session token, web session cookie,
 // API key. Each is its own method returning authSourceSkipped (not this source's
 // credential), authSourceRejected (response written) or authSourceAuthenticated.
+//
+// The check of a session writes, so a request that only reads passes the change gate for
+// the time of the check; one that can change something has passed it already
+// (changeGateMiddleware).
 func (s *Server) authenticationMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if canChange(r) || !presentsSession(r) {
+			s.authenticate(next).ServeHTTP(w, r)
+			return
+		}
+		leave, ok := s.passChangeGate(w, r)
+		if !ok {
+			return
+		}
+		defer leave()
+		s.authenticate(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			leave()
+			next.ServeHTTP(w, r)
+		})).ServeHTTP(w, r)
+	})
+}
+
+// authenticate tries the credential sources, see authenticationMiddleware.
+func (s *Server) authenticate(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if req, outcome := s.authenticateRelayPrincipal(w, r); outcome != authSourceSkipped {
 			serveIfAuthenticated(next, w, req, outcome)

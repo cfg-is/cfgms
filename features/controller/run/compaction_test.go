@@ -467,11 +467,29 @@ func TestRunStoreSQL_LargeDatabaseIsCompactedOnceADay(t *testing.T) {
 		_, err = reader.ExecContext(ctx, `BEGIN`)
 		require.NoError(t, err)
 		require.NoError(t, reader.QueryRowContext(ctx, `SELECT count(*) FROM script_runs`).Scan(&n))
+		paused, pauses := false, 0
+		busy := errors.New("a change is in progress")
+		var refuse error
+		fx.raw.compactor.setHooks(CompactionHooks{Pause: func(context.Context) (func(), error) {
+			if refuse != nil {
+				return nil, refuse
+			}
+			paused = true
+			pauses++
+			return func() { paused = false }, nil
+		}})
 		require.ErrorContains(t, fx.raw.eraseReplaced(ctx), "the database is in use")
+		require.False(t, paused, "the other writes go on")
 		require.True(t, fx.marked(t))
 		_, err = reader.ExecContext(ctx, `ROLLBACK`)
 		require.NoError(t, err)
+		refuse = busy
+		require.ErrorIs(t, fx.raw.eraseReplaced(ctx), busy, "emptying the log needs the pause too")
+		require.True(t, fx.marked(t))
+		refuse = nil
 		require.NoError(t, fx.raw.eraseReplaced(ctx), "only the log is left, which does not wait for a day")
+		assert.Equal(t, 2, pauses)
+		assert.False(t, paused)
 		assert.Equal(t, []CompactionState{CompactionStarted, CompactionFinished}, fx.states())
 		fx.requireCompacted(t)
 	})
@@ -579,4 +597,58 @@ func TestRunStoreSQL_EveryReplacementOfTheOlderFormIsErased(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The other writes are paused before the compaction takes the write lock and go on when it
+// has ended. When they cannot be paused the file stays as it is, and the next try does not
+// wait for a day.
+func TestRunStoreSQL_CompactionPausesTheOtherWrites(t *testing.T) {
+	ctx := context.Background()
+	fx := newCompactionFixture(t, 40)
+	want := fx.contents(t)
+	fx.now = fx.now.Add(largeCompactionDelay)
+	busy := errors.New("a change is in progress")
+	var steps []string
+	observe := fx.raw.compactor.observe
+	fx.raw.compactor.setHooks(CompactionHooks{
+		Pause: func(context.Context) (func(), error) {
+			if busy != nil {
+				return nil, busy
+			}
+			steps = append(steps, "pause")
+			return func() {
+				// Nothing holds the write lock any more, and the log is empty.
+				assert.False(t, fx.marked(t))
+				other, err := fx.raw.db.Conn(ctx)
+				require.NoError(t, err)
+				defer func() { _ = other.Close() }()
+				exec(t, connExec{other}, `PRAGMA busy_timeout = 0`)
+				exec(t, connExec{other}, `DELETE FROM commands WHERE id = 'none'`)
+				exec(t, connExec{other}, fmt.Sprintf(`PRAGMA busy_timeout = %d`, sqlitefile.LockWait.Milliseconds()))
+				steps = append(steps, "resume")
+			}, nil
+		},
+		Observe: func(e CompactionEvent) { observe(e); steps = append(steps, string(e.State)) },
+	})
+
+	err := fx.raw.eraseReplaced(ctx)
+	require.ErrorIs(t, err, busy)
+	require.NotContains(t, err.Error(), "the next try is in")
+	require.Equal(t, []CompactionState{CompactionFailed}, fx.states())
+	assert.Equal(t, CompactionReasonNotPaused, fx.events[0].Reason)
+	require.True(t, fx.marked(t))
+	require.Equal(t, want, fx.contents(t))
+
+	busy, steps = nil, nil
+	require.NoError(t, fx.raw.eraseReplaced(ctx))
+	assert.Equal(t, []string{"pause", "started", "finished", "resume"}, steps)
+	fx.requireCompacted(t)
+	require.Equal(t, want, fx.contents(t))
+}
+
+// connExec runs a statement on one connection of the pool.
+type connExec struct{ conn *sql.Conn }
+
+func (c connExec) Exec(query string, args ...any) (sql.Result, error) {
+	return c.conn.ExecContext(context.Background(), query, args...)
 }

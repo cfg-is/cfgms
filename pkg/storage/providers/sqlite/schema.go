@@ -14,11 +14,9 @@ import (
 	"github.com/cfgis/cfgms/pkg/storage/sqlitefile"
 )
 
-// currentSchemaVersion is the version recordSchemaVersion writes. Version 4 records that
-// a database that an earlier version wrote was marked for compaction once. An earlier
-// version has no triggers on workflow_executions, so a payload with a run signature may
-// have left bytes in the file without a mark.
-const currentSchemaVersion = 4
+// currentSchemaVersion is the version recordSchemaVersion writes. Version 3 records that
+// a database that an earlier version wrote was marked for compaction once.
+const currentSchemaVersion = 3
 
 // tableExists reports whether the named table is present in the SQLite catalog.
 func tableExists(ctx context.Context, db *sql.DB, name string) (bool, error) {
@@ -1003,6 +1001,7 @@ func initializeSchema(ctx context.Context, db *sql.DB) error {
 			basic_pass_ref   TEXT NOT NULL DEFAULT '',
 			payload          BLOB NOT NULL DEFAULT ''
 		)`,
+		createTriggerScheduleClaims,
 		`CREATE INDEX IF NOT EXISTS idx_triggers_tenant_id ON triggers(tenant_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_triggers_type      ON triggers(type)`,
 		`CREATE INDEX IF NOT EXISTS idx_triggers_status    ON triggers(status)`,
@@ -1339,8 +1338,6 @@ func initializeSchema(ctx context.Context, db *sql.DB) error {
 
 	statements = append(statements, sessionProofIDsDDL, sqlitefile.EraseTablesDDL)
 	statements = append(statements, sqlitefile.EraseTriggersDDL("triggers", "id", "payload", business.SealedTriggerConfigPrefix)...)
-	statements = append(statements, sqlitefile.EraseMarkedTriggersDDL("workflow_executions",
-		[]string{"tenant_id", "execution_id"}, "payload", "$.run_origin", business.StoredRunSignatureMarker)...)
 	create := func(conn sqlConn) error { return createSchema(ctx, conn, statements) }
 
 	// A database that has the schema is only read, so it opens while another connection

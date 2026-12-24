@@ -139,60 +139,6 @@ func withoutRunSignature(o *business.RunOrigin) *business.RunOrigin {
 	return &c
 }
 
-// errUnreadableStoredPayload does not quote the payload, which can hold a signature.
-var errUnreadableStoredPayload = errors.New("the execution payload is not readable JSON")
-
-// WithoutStoredRunSignature returns the stored execution payload without the person's run
-// signature of its run origin and of the origins behind it (By). Every other field stays,
-// one that this build does not know too. changed is false, and cleaned is payload itself,
-// when there is nothing to remove.
-func WithoutStoredRunSignature(payload []byte) (cleaned []byte, changed bool, err error) {
-	if len(payload) == 0 {
-		return payload, false, nil
-	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(payload, &fields); err != nil {
-		return payload, false, errUnreadableStoredPayload
-	}
-	origin, changed, err := originWithoutSignature(fields["run_origin"])
-	if err != nil || !changed {
-		return payload, false, err
-	}
-	fields["run_origin"] = origin
-	if cleaned, err = json.Marshal(fields); err != nil {
-		return payload, false, errUnreadableStoredPayload
-	}
-	return cleaned, true, nil
-}
-
-// originWithoutSignature is WithoutStoredRunSignature for the JSON of one run origin.
-func originWithoutSignature(origin json.RawMessage) (json.RawMessage, bool, error) {
-	if len(origin) == 0 {
-		return origin, false, nil
-	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(origin, &fields); err != nil {
-		return origin, false, errUnreadableStoredPayload
-	}
-	_, changed := fields["run_signature"]
-	delete(fields, "run_signature")
-	by, byChanged, err := originWithoutSignature(fields["by"])
-	if err != nil {
-		return origin, false, err
-	}
-	if byChanged {
-		fields["by"] = by
-	}
-	if !changed && !byChanged {
-		return origin, false, nil
-	}
-	cleaned, err := json.Marshal(fields)
-	if err != nil {
-		return origin, false, errUnreadableStoredPayload
-	}
-	return cleaned, true, nil
-}
-
 // buildExecutionRecord snapshots execution through its thread-safe getters.
 func buildExecutionRecord(execution *WorkflowExecution) (*business.WorkflowExecutionRecord, error) {
 	results := scrubStepResults(execution.GetStepResults())

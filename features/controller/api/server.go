@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -176,6 +177,7 @@ type Server struct {
 	membershipStore                 cluster.MembershipStore                  // Issue #2283: cluster node membership (nil when cluster not configured)
 	routingStore                    business.RoutingStore                    // Issue #3895: shared steward-routing table (ADR-031 Decision 3), consulted for the decommission drain-wait's target-node session count; nil falls back to the local registry
 	decommissionTimeout             time.Duration                            // Issue #3895: how long the decommission drain-wait polls before forcing decommission; defaults to defaultDecommissionTimeout in NewServer, overridable in tests
+	changes                         changeGate                               // closed while the database is compacted (PauseChanges)
 	clusterDraining                 atomic.Bool                              // Issue #2283: true after drain is initiated; causes /health to return 503
 	batchJobStore                   business.BatchJobStore                   // Issue #2296: durable batch-job persistence
 	batchJobExecutor                jobExecutor                              // Issue #2296: rolling-batch executor for fleet-wide updates
@@ -523,6 +525,12 @@ func New(
 	}
 
 	server.loadAPIKeysAndScan()
+
+	// Certificates issued before records existed become known to every node here.
+	if err := server.recordLocalSigningCertificates(context.Background()); err != nil {
+		logger.Warn("Failed to record some of this node's payload-signing certificates; other nodes do not know them",
+			"error", logging.SanitizeLogValue(err.Error()))
+	}
 
 	server.seedTestAPIKeys()
 
@@ -912,6 +920,7 @@ func (s *Server) setupRouter() {
 	// ADR-036 Amendment 3: a script relay request reaches only permission-gated routes,
 	// on this router (public routes included), not only on the api subrouter.
 	s.router.Use(s.relayRouteGuard)
+	s.router.Use(s.changeGateMiddleware) // refuses what can change something while PauseChanges holds
 
 	// gorilla/mux's Use() middleware chain is only built for matched routes
 	// (mux.Router.Match skips it whenever MatchErr != nil), so unmatched-route 404s and
@@ -2958,14 +2967,15 @@ func (s *Server) getServerCertificate() (*cert.Certificate, error) {
 		return nil, fmt.Errorf("no valid API certificate found and certificate lifecycle management is disabled")
 	}
 
+	names := s.cfg.Certificate.ServerOrDefault()
 	s.logger.Info("Generating new API certificate for HTTP server",
-		"common_name", s.cfg.Certificate.Server.CommonName)
+		"common_name", names.CommonName)
 
 	serverConfig := &cert.ServerCertConfig{
-		CommonName:   s.cfg.Certificate.Server.CommonName,
-		DNSNames:     s.cfg.Certificate.Server.DNSNames,
-		IPAddresses:  s.cfg.Certificate.Server.IPAddresses,
-		Organization: s.cfg.Certificate.Server.Organization,
+		CommonName:   names.CommonName,
+		DNSNames:     names.DNSNames,
+		IPAddresses:  names.IPAddresses,
+		Organization: names.Organization,
 		ValidityDays: s.cfg.Certificate.ServerCertValidityDays,
 	}
 
@@ -2990,31 +3000,16 @@ func (s *Server) missingServerCertSANs(c *cert.Certificate) ([]string, error) {
 		return nil, fmt.Errorf("failed to parse API certificate: %w", err)
 	}
 
+	names := s.cfg.Certificate.ServerOrDefault()
 	var missing []string
-	for _, want := range s.cfg.Certificate.Server.DNSNames {
-		found := false
-		for _, have := range parsed.DNSNames {
-			if strings.EqualFold(want, have) {
-				found = true
-				break
-			}
-		}
-		if !found {
+	for _, want := range names.DNSNames {
+		if !slices.ContainsFunc(parsed.DNSNames, func(have string) bool { return strings.EqualFold(want, have) }) {
 			missing = append(missing, want)
 		}
 	}
-	for _, want := range s.cfg.Certificate.Server.IPAddresses {
-		wantIP := net.ParseIP(want)
-		found := false
-		if wantIP != nil {
-			for _, have := range parsed.IPAddresses {
-				if have.Equal(wantIP) {
-					found = true
-					break
-				}
-			}
-		}
-		if !found {
+	for _, want := range names.IPAddresses {
+		// An entry that is not an IP address parses to nil, which equals no SAN.
+		if !slices.ContainsFunc(parsed.IPAddresses, net.ParseIP(want).Equal) {
 			missing = append(missing, want)
 		}
 	}

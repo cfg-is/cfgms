@@ -149,7 +149,6 @@ func TestSchemaVersion_ExistingDatabaseIsMarkedForCompactionOnce(t *testing.T) {
 	for name, older := range map[string]string{
 		"version 1":           `UPDATE schema_version SET version = 1`,
 		"version 2":           `UPDATE schema_version SET version = 2`,
-		"version 3":           `UPDATE schema_version SET version = 3`,
 		"no recorded version": `DELETE FROM schema_version`,
 	} {
 		t.Run(name, func(t *testing.T) {

@@ -767,9 +767,10 @@ The fleet registry is backed by a `StewardStore` (see `pkg/storage/interfaces/bu
 
 **Steward lifecycle states**: `registered` → `active` → `lost` / `deregistered`. A steward that raises a tamper alarm, or is admitted locked, is `tampered` until an operator restores, repairs or bans it (`revoked`); see [Tampered State](#tampered-state-epic-5621). Records are retained indefinitely for audit; a `lost` steward can re-register and will have its record updated in place, and one that connects or heartbeats again is `active`. A status set by an operator, and `tampered`, do not change on contact.
 
-<a id="fleet-status"></a>**Fleet Status**: a node holds a registry entry for each steward it has served or loaded at startup, and the durable record is shared by all nodes. The two can differ, because `lost` is written to the record only (see [who writes `lost`](#who-writes-lost)). `service.FleetStatus` decides the one status that is shown, and every list, detail, count and selector reads it: `ListFleetStewards` (and with it the fleet query behind selectors, `GET /api/v1/fleet/health`, rollouts and config push), the steward list, the steward detail and the `connection_status` of a steward's compliance. A steward with no entry on the node has the record's status. For one with an entry:
+<a id="fleet-status"></a>**Fleet Status**: a node holds a registry entry for each steward it has served or loaded at startup, and the durable record is shared by all nodes. The two can differ, because `lost` is written to the record only (see [who writes `lost`](#who-writes-lost)), and because the node that changes a status writes the record and its own entry, not the entries of the other nodes. `service.FleetStatus` decides the one status that is shown, and every list, detail, count and selector reads it: `ListFleetStewards` (and with it the fleet query behind selectors, `GET /api/v1/fleet/health`, rollouts and config push), the steward list, the steward detail and the `connection_status` of a steward's compliance. The operator credential manifest that a passkey-signed command needs, and the HTTPS routes that a steward calls with its certificate (its revocation manifest and the authenticated binary downloads), decide on the same status: they refuse a steward that is `archived`, `dormant`, `revoked` or `deregistered`, whichever node serves the request. (No manifest is built for a steward that has no entry on the node.) A steward with no entry on the node has the record's status. For one with an entry:
 
 - A record that contact does not end (`tampered`, `revoked`, `archived`, `dormant`, `deregistered`, or another status an operator set) decides.
+- An entry that holds such a status (or `quarantined`) while the record is `registered`, `active` or `lost` shows the record's status: another node ended it, by a re-admission, a tamper restore or the claim of an approved registration. Each of these writes the record first, so the record is not older than the entry. The next connect to this node makes the entry, and a `registered` or `lost` record, `active`. A connect or heartbeat never ends such a status while the record itself holds it. An entry with no record, or whose record cannot be read, keeps its status: a registration held as `quarantined` has no record until it is claimed.
 - An entry that is `lost` shows the record's status: a peer node may have served the reconnect.
 - An entry that is `registered` with a record that is `active` shows `active`: the steward registered on this node and connected to a peer node.
 - An entry that is `registered` or `active` with a record that is `lost` is decided by two times. The *time of loss* is the record's `last_seen`, which a transition to `lost` sets. The *last contact* is when this node last received a registration, connect or heartbeat from the steward (`StewardInfo.LastContact`, this node's clock, never the send time in the heartbeat). With no contact since the time of loss, the steward is `lost`. With a later contact, another node wrote the `lost` late, and the steward keeps the entry's status for as long as that contact is no older than the 60-second offline threshold. After that it is `lost`: the contact may not have reached the record, and a record that is already `lost` is not written again when the steward then goes silent. A record without a time of loss does not change the status.
@@ -1537,6 +1538,14 @@ A caller that needs the result publishes the command with a completion callback 
 
 Each steward re-verifies the proof it receives. Under `requireSignedAdhoc` the dispatcher sends a command only when it carries the full `signature_*` set or the full `webauthn_*` set (including `webauthn_manifest`).
 
+**Where the X.509 signer roster comes from.** A steward accepts an X.509 operator signature only when the certificate's serial is in `authorized_x509_signers` of the signed manifest it fetches, and any node of a cluster can serve that manifest. A certificate directory belongs to one node, so every issued account-bound payload-signing certificate is also recorded in the controller's secret store, which all nodes share (`features/controller/api/signing_certificate_records.go`). There is one record per serial. It holds the public certificate, the serial and the owning account's ID, never a private key.
+
+- **Written at issue.** `POST /api/v1/signing-credential/request`, the collect of a credential request and `POST /api/v1/credential-renewal` write the record. When the record cannot be written, the new certificate is revoked and the request fails. When the revocation fails as well, the certificate is deleted from the node's certificate directory.
+- **Written at start.** Each node, when it starts, records every unexpired account-bound payload-signing certificate in its own certificate directory that has no record. A certificate issued before records existed is therefore known to every node once the node that holds it has started with this version. A failure is logged as a warning and does not stop the start.
+- **Read on every node.** The roster, `GET /api/v1/certificates`, `GET /api/v1/certificates/{serial}` and `POST /api/v1/certificates/{serial}/revoke` read the records together with the node's own certificate directory, and count each serial once. The roster still lists only unexpired certificates whose account is enabled and holds `operator-payload:sign`.
+
+Certificates without the payload-signing marker or without an account binding are not recorded; the certificate routes read them from the certificate directory of the node that serves the request.
+
 An inline command is a duplicate only when its device, text, shell and parameters are all the same as those of an execution the device's queue holds and has not yet sent. The queue's de-duplication key of an inline command (`QueuedExecution.dedupKey`) is a digest over the device, parameters, shell and text; only the digest is stored, and the text never appears in a log or an error. The operator, signature, nonce, target list and timeout are not part of it. Two different commands for one device, or one command in two shells, are therefore separate executions and both run. When `run.SynthesizeCommandRunForDevices` meets a duplicate, nothing is queued for the new run's job: the job ends `cancelled` with result code `deduplicated` and a completion time, exactly as for a library script run (see "A duplicate run ends at once" below), and once the run is `running` it is recomputed, so a run whose every job was a duplicate ends `cancelled`. A failure to record that outcome rolls the run back like any other synthesis failure, and the rollback never cancels the other run's queue entry. An inline command queued by the previous controller version keeps its old key, so one identical command queued after the upgrade is not de-duplicated against it and both run.
 
 A script job whose queue entry expires ends with a trace, for an inline command and a library script run alike. `run.SynthesizeCommandRunForDevices` and `run.StartScriptStep` write the marker `job_send_tracked` (`scriptmodule.MetaJobSendTracked`) into the metadata of every execution they queue; the marker is not sent to the steward and is not part of the de-duplication key. Before the dispatcher first sends an execution that carries the marker, it stamps the job's `dispatched_at` (`run.Manager.MarkScriptJobSent`, a compare-and-set on a `pending` job with no stamp; the job stays `pending`), and a later send leaves the stamp as it is. A failure to stamp means the command is not sent: its grant ends as not sent and the queue sends the entry again later. When the send that set the stamp fails because the steward is not connected, is locked down or its lockdown status cannot be read, nothing left the controller and the stamp is cleared (`run.Manager.ClearScriptJobSent`); after any other send failure it stays, since the command may have reached the steward. When the dispatcher queues the retry of an idempotent run, the retry's execution ID is recorded on the job (`run.Manager.RecordJobRetry`). The poll-loop sweep on every node (`run.Manager.ExpireScriptJobs`, called next to the steward-action sweep) reads each script job still `pending` past the queue's maximum age (24 hours by default) and looks up its queue entry by execution ID. When that entry is `expired`, carries the marker and names the job and its device, the job ends `no_result` ("sent, no result reported": the command may have run) if it was stamped, and otherwise `expired` with the stored detail "expired in the queue, no record that it was sent" (`run.ScriptExpiredDetail`, kept in the job's `stderr`; a node of an earlier release sends without stamping, so the controller does not claim the command did not run). Either way the job gets a completion time and the run is recomputed; an expired or `no_result` job counts as failed. The transition is a compare-and-set: `expired` applies only while the job is `pending` with no stamp (`ExpireUnsentJob`), so a job stamped meanwhile ends `no_result` (`ExpireJobIfStatus`), and only the node whose update changed the row ends the job's relay grant, frees the device slot, recomputes the run and logs `script_job_<result code>` (for example `script_job_expired`), and a job that already ended is never changed. A job whose entry is still queued or dispatched waits until the entry ends.
@@ -1548,6 +1557,14 @@ Ending a queue entry, storing the job's outcome and advancing the run are separa
 - **The outcome was not stored.** A script job still `pending` past the queue's maximum age whose own marked entry is `completed`, `failed` or `cancelled` is closed (`closeLostOutcome` in `features/controller/run/lost_outcome.go`) once the node has seen the entry ended for 10 minutes. A job that already carries a result code (`refused`, `rejected`, `not_delivered`, `locked_run_unsupported`) ends `failed` with that code, also when its entry is `expired`; any other ends `no_result` with the stored detail "its queue entry ended, the controller holds no result" (`run.ScriptOutcomeLostDetail`). The job stays open while the queue holds an active entry of the same job (the retry of an idempotent run) and while the queue cannot be read.
 - **The start stopped midway.** A start creates each job and then queues it, and moves the run from `pending` to `running` once every device is queued. A script job that has no queue entry past the queue's maximum age while its run is still `pending` is closed (`closeInterruptedStart`): `no_result` with the stored detail "starting its run did not finish, the controller holds no result" (`run.ScriptStartInterruptedDetail`), or, when it already carries `deduplicated`, `cancelled` with that code. A job without a queue entry whose run is in any other state, or cannot be read, stays open.
 - **The run was not advanced.** `run.Manager.FinishRuns` recomputes every run, of every kind, that is `running` although all its jobs have ended, and one with no open job that is still `pending` an hour after it was created (a start that stopped midway; it ends `failed` when it has fewer jobs than devices). The recompute writes the run's status only while the run is open (`FinishRun`), so it never overwrites a cancel.
+
+**When a device is free for its next command.** The dispatcher has one command in flight per device. The lock on the device is in the memory of the node that sent the command, and names the execution that holds it. The device is free again when the steward reports, and also when that execution ends before the steward has reported:
+
+- **On the node that holds the lock**, a cancel of the run (`run.Manager.CancelRun`) and the close of an expired job release the lock at once (`Dispatcher.ReleaseDeviceForCancelledExecution`; start-up gives the run manager the dispatcher as its `DeviceLockReleaser`).
+- **On any other node**, the cancel or the close ends the entry in the shared execution queue. On each poll (30 seconds by default), before it sends anything, the dispatcher of the node that holds the lock reads the queue entry of each execution that holds a lock, and releases the lock when the entry is no longer queued or dispatched (`releaseEndedLocks`). An entry that cannot be read keeps its lock. So does one whose end could not be written, when an expired job is closed while the queue store fails; that lock ends with its lifetime.
+- **When the queue entry expires.** Queue maintenance can move the entry of an execution that was sent to `expired`, once it is past its expiry and past the dispatch timeout (see above). The same check on the next poll of the node that holds the lock then releases it, on one node and in a cluster, also while the script may still run.
+
+So the device's next queued command is sent within one poll interval, whichever node served the cancel or closed the job. Every one of these paths also ends the execution's relay grant, and releases a lock only for the execution it names: a late cancel of an older execution leaves the lock of a newer one. When none applies, for example because the steward never reports and its run stays open, the lock ends with its lifetime. A command that was still being prepared when its execution lost the lock is not sent. Releasing the lock does not stop a script that already runs on the endpoint.
 
 A job that has ended keeps its outcome: a cancel of the run (`UpdateJobStatus`) changes only jobs that are still open. When the retry of an idempotent script cannot be queued, for example because another run's identical execution is waiting, the reported failure is the job's outcome.
 
@@ -1661,17 +1678,28 @@ after (Issue #7273). `GET /runs/{id}` and the run list return the text as before
     64 MiB is compacted when the run store sees the row. A larger one is not compacted in
     the first 10 minutes after the controller started, and then at most once in 24 hours
     while it runs.
-  - *Other reads and writes.* Reading the file goes on. Writes to it wait, for up to 10
-    minutes, and are then stored. A request in a session (web UI, `cfg login`) writes to
-    the file when the session is checked and its token renewed, so it waits as well, also
-    when it only reads; the other requests of the session wait behind it. The server
-    sends no response after 15 seconds: the new token of such a request does not arrive,
-    and the user may have to sign in again. A write that is given a deadline fails at
-    that deadline instead of waiting on, except in the run store and the batch job store,
-    which take none. Every other use of the workflow triggers, reading and firing them
-    included, waits behind a trigger change that waits. An API client may stop waiting
-    before that; its change can still be stored afterwards. The workflow engine tries to
-    store the last state of a run again for 15 minutes, or until the controller stops.
+  - *Requests to the API.* A request that can write to the file does not meet the locks
+    that the compaction and the emptying of the log take. These are the requests with a
+    method that changes something, the poll with which a steward claims its approved
+    registration, and the authenticated requests in a session (web UI, `cfg login`),
+    because the check of a session writes. The compaction starts once the changes and
+    session checks in progress are over, for which it waits up to 10 seconds. During that
+    wait, and from then on until the log is empty or given up, a new request of these kinds
+    waits for up to 5 seconds and is then refused with `503`, the code `CHANGES_PAUSED` and
+    `Retry-After`; nothing of it is carried out later, and the session stays as it was. That
+    includes a logout and the revocation of a session, a key or an account: they have to be
+    sent again. When the changes in progress are not over after the 10 seconds, the
+    compaction is put off for 5 minutes. When one of them has already been in progress for 5
+    seconds, as the start of a large workflow fan-out can be, it is put off at once and
+    nothing is refused. Other reads, such as those with an API key, the health and
+    readiness checks and the pages of the web UI go on.
+  - *Other writes.* Reading the file goes on. Writes that do not come through the API, such
+    as the results of runs, wait for up to 10 minutes and are then stored. One that is
+    given a deadline fails at that deadline, except in the run store and the batch job
+    store, which take none. Every other use of the workflow triggers, reading and firing
+    them included, waits behind a trigger change that waits. The workflow engine tries to
+    store the last state of a run again for 15 minutes, or until the controller stops. The
+    audit trail is not in this file and does not wait.
   - *Time limit.* A compaction that is still copying after 4 minutes, or when the
     controller stops, ends and changes nothing. The last step, writing the copy back,
     cannot be interrupted: the controller stops after it. A file that cannot be copied
@@ -1684,18 +1712,18 @@ after (Issue #7273). `GET /runs/{id}` and the run list return the text as before
     not started. File systems that share their free space, such as two subvolumes, count as
     two.
   - *After a failure.* A file of at most 64 MiB is tried again after 5 minutes, a larger
-    one after 24 hours, or 10 minutes after a restart. If only the log could not be
-    emptied, that alone is repeated after 5 minutes.
+    one after 24 hours, or 10 minutes after a restart; when a change was in progress, any
+    file after 5 minutes. If only the log could not be emptied, that alone is repeated
+    after 5 minutes, with the same pause of the requests to the API.
   - *Log and audit trail.* The log has the start and the end with the duration and the
     sizes before and after, and a warning with the cause for a failure; for too little
     space it names the free and the needed MiB. A compaction that ends because the
     controller stops is logged as information. The audit trail has, in the system tenant,
     `database_compaction_started` (`size_before_bytes`), `database_compaction_finished`
     (also `size_after_bytes` and `duration_ms`) and `database_compaction_failed`
-    (`size_before_bytes`, `duration_ms` and `reason`: `disk_space`, `time_limit`,
-    `controller_stopped` or `error`). The entry of the start may have to wait until the
-    compaction is over. That the log could not be
-    emptied is in the log only.
+    (`size_before_bytes`, `duration_ms` and `reason`: `disk_space`, `changes_in_progress`,
+    `time_limit`, `controller_stopped` or `error`). That the log could not be emptied is
+    in the log only.
 - **Cluster.** The shared run store follows the same rule as the queue: schema version
   2 reads encrypted texts and version 3 writes them, only while the database floor
   (`min_node_version`) is 2 or higher. Beside an older node, which would show the
@@ -1891,10 +1919,60 @@ A record-backed command is sent to the steward under its delivery record ID
 (`Publisher.PublishCommandWithID` / `TriggerConfigSyncWithID`): the `command_id`
 an operator sees in the API is the `Command.ID` the steward receives. A drained
 re-send of a `pending` record reuses that same ID, so a steward that already
-accepted it inside its replay window (`ErrCommandReplay`, 5 minutes) drops the
+accepted it inside its replay window (`ErrCommandDuplicate`, 5 minutes) drops the
 re-send instead of running the command a second time. A re-send after the window,
-or after a steward restart, still runs; `sync_config` is idempotent. Send paths
-with no delivery record keep generated IDs.
+or after a steward restart, still runs. Send paths with no delivery record keep
+generated IDs. `sync_config` is the exception, described next.
+
+**A configuration sync is settled by the steward, not by the send.** A send into a
+connection that went silent without a close succeeds locally until the QUIC idle
+timeout ends the connection, so for a `sync_config` row a successful send proves
+nothing. The row stays `pending` with detail `sent_awaiting_steward`
+(`service.MarkSent`), and the steward's events for the command decide
+(`service.ConfirmConfigSync`, called for every completion and failure event; only the
+steward that owns the row can settle it):
+
+| Steward event | Row |
+|---|---|
+| `command_completed`: it fetched its configuration and ran it, or was told that it has none | `acknowledged`, which is final |
+| `command_failed`: it could not fetch, verify or read it | stays `pending`, detail `steward_reported_failure` |
+| none, or only `command_received` | stays `pending` |
+
+`acknowledged` does not say that every resource converged. A resource that failed is
+reported in the steward's configuration status, and the steward tries it again on each
+convergence tick because it holds the configuration.
+
+A row that is still `pending` when the steward connects again is sent again. The
+repeat carries a new command ID, the row ID plus `~` and eight hex digits
+(`service.RepeatCommandID`, mapped back by `service.DeliveryRowID`): under the same ID
+the steward's replay window would refuse a repeat of a sync whose fetch was lost in the
+same cut. A repeat can therefore run a sync a second time, which is harmless: the
+command carries no configuration, the steward fetches its current one. All other
+command types keep the rule that a successful send makes the row `delivered`.
+
+One sync brings a steward up to date for all its open rows, so a connect sends one: the
+newest row that is not a config push is sent, and the older ones get the detail
+`covered_by_command:<command ID of the repeat>`. When the steward completes exactly that
+command, they are acknowledged with it. The match is on the command ID and not on time,
+because the clocks of controller nodes differ. Each config push row is still sent by
+itself, because the crossing decision and the push's own status belong to that row. A
+steward whose sync always fails therefore gets one repeat, plus one for each open push,
+at each connect. A steward from before the "no configuration" answer reports a failure
+when its last configuration was removed and is one such case.
+
+While nodes of a cluster run different versions, a node from before this rule still
+records its own sends as `delivered` and does not read the steward's report, so a sync it
+sent into a silent connection is lost as before, and a row stays `pending` until the
+steward connects to an upgraded node.
+
+This covers every configuration change that records a delivery: a config upload or
+delete, a launcher rollout, rollback or halt on a steward or a tenant, a config push, a
+tag or role change, and the workflow steps `set_ha_role` and
+`move_resource_to_cluster`. These have no delivery row: a git sync import and a
+reboot-window change, which send no sync at all (the steward reads them at its next
+configuration fetch); the save=deploy fan-out to the other stewards of the tenant,
+which includes the other cluster members after `move_resource_to_cluster` changed the
+cluster's document; and a batch job, which waits for each steward's completion itself.
 
 **Steward rejection report (Issue #4569).** When a steward refuses an inbound
 command on its receive path, it sends the controller a `types.Response` with
@@ -1913,7 +1991,9 @@ writes `DeliveryDetail` from its own constants, never the wire string. Two rules
 
 - `duplicate_id` on a `pending` or `delivered` record means the steward already
   holds the ID, so the record becomes `delivered` (this is how a drained re-send
-  of an already-accepted command resolves).
+  of an already-accepted command resolves). A `sync_config` record is left
+  unchanged: that the steward holds the command does not say that it applied the
+  configuration.
 - Any other code on a `pending` or `delivered` record makes it `rejected`.
   Records in any other state are left unchanged.
 
@@ -1921,20 +2001,21 @@ A `term_fenced` rejection is the one exception, and only when the report also
 carries `retryable: true` (Issue #4866). Both the code and the flag are required,
 because the flag comes from a steward that may be compromised. Such a command was
 most likely stamped during a leadership change, so the recorder asks
-`Publisher.RetryFenced` to re-send it — same ID, type and params from the delivery
-record — after `FenceRetryDelay` (default 2 seconds), with the term read again at
+`Publisher.RetryFenced` to re-send it — the refused command's ID, with type and params
+from the delivery record — after `FenceRetryDelay` (default 2 seconds), with the term read again at
 send time. A fence-rejected command never enters the steward's replay cache, so the
-re-send is not a `duplicate_id`. Each command gets at most `MaxFenceRetries` (3)
-re-sends. A re-send the steward accepts leaves the record `delivered` with detail
-`term_fenced: delivered on retry <n>`; a transport failure on a re-send returns the
+re-send is not a `duplicate_id`. Each delivery record gets at most `MaxFenceRetries` (3)
+re-sends, whatever repeat ID a refusal names. A re-send the steward accepts leaves the record `delivered` with detail
+`term_fenced: delivered on retry <n>` (a `sync_config` record stays `pending` until
+the steward reports the outcome); a transport failure on a re-send returns the
 record to `pending` for the on-connect drain. When all 3 re-sends are rejected, the
 record ends `rejected` with detail `term_fenced`. The attempt count is held per
 node in a TTL cache and is not persisted, so a controller restart or a stream that
 moves nodes can restart the budget. Every other rejection code is not retried.
 
-`rejected` is terminal: `UpdateDeliveryStatus` never moves a record out of it and
-returns `ErrDeliveryStatusTerminal`, which also settles the race where the
-steward's rejection arrives before the publisher's own `delivered` write.
+`rejected` and `acknowledged` are terminal: `UpdateDeliveryStatus` never moves a record
+out of them and returns `ErrDeliveryStatusTerminal`, which also settles the race where
+the steward's answer arrives before the sender's own write.
 Commands with no delivery record (generated IDs) are counted, not recorded.
 
 The job dispatcher sends `execute_script` under a generated ID with no delivery
@@ -2189,10 +2270,7 @@ script text is never changed); no API key reaches the device. The steward sends 
     origin beside it in the execution payload and the approval checkpoint, never in an
     execution read (it can name a trigger's owner and the tenant holding a trigger or
     grant). The execution payload is written without the origin's run signature, which
-    names the parameter values of the run (Issue #7273). The controller also removes that
-    signature from the execution records that are already stored, finished ones included.
-    It does this in the background: at start, then every hour, and 5 minutes after a pass
-    that failed (see [Run Signatures in Stored Executions](storage-architecture.md#run-signatures-in-stored-executions)).
+    names the parameter values of the run (Issue #7273).
   - *Revoked.* The trigger is disabled, deleted, revoked with its owner's set-up
     (`owner_access_revoked`, below) or set up again (claimed, by its owner or anyone
     else, or its set-up updated, or deleted and created again under the same id:
@@ -3144,7 +3222,7 @@ since no other node can acquire it before then regardless.
 | Credential-request / enrolment-token expiry sweep | `controller-credential-request-expiry` | True singleton — one tick covers both the enrolment-token and orphaned-collected-certificate sweeps |
 | CLI-login request expiry sweep | `controller-cli-login-request-expiry` | True singleton |
 | DNA storage maintenance (`dnaStorage.Manager.runMaintenance`: flush, optimize, retention) | `controller-dna-storage-maintenance` | True singleton — the longest-running cycle of the set (see the renewal-under-load test below) |
-| Workflow trigger cron scheduler (`CronScheduler.checkAndExecuteDueTriggers`) | `controller-workflow-trigger-scheduler` | True singleton — a due trigger must fire once per cluster, not once per node |
+| Workflow trigger cron scheduler (`CronScheduler.checkAndExecuteDueTriggers`) | `controller-workflow-trigger-scheduler` | True singleton — a due trigger must fire once per cluster, not once per node. Every node arms every schedule, so the holder also claims each due time in the trigger store before it fires (`TriggerManagerImpl.ClaimDue`, `business.TriggerScheduleClaimer`; one atomic write to `cfgms_trigger_schedule_claims`, `trigger_schedule_claims` on SQLite): a node that takes the lease later skips a due time already claimed, and fires, late, one that no node claimed if it had armed the schedule before that time. A claimed due time is not fired again, also when its node stopped before the run started or the fire was refused; a claim the store cannot make does not hold the fire back |
 | Git-sync per-scope polling (`pkg/gitsync.Syncer`) | `controller-gitsync-scope-<tenant_path>/<namespace>` | True singleton, **one lease per scope** — scopes are independent (many may legitimately poll concurrently across a cluster), so this is many small singletons rather than one global sweep or a claimable work queue. Webhook-triggered syncs (`pkg/gitsync/webhook.go`) are **not** gated: a webhook must run on whichever node received the HTTP request, never wherever a different scope's polling lease happens to be held. |
 
 **No loop in the current, live set is queue-shaped** (a table of discrete,

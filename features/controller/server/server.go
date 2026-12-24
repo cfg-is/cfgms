@@ -242,7 +242,6 @@ type Server struct {
 	dnaStorageManager       *dnaStorage.Manager                      // Reports engine DNA storage (must be closed on Stop)
 	triggerManager          *workflowtrigger.TriggerManagerImpl      // Issue #414: Workflow trigger manager
 	triggerStore            business.TriggerStore                    // The trigger manager's store over the storage manager's; its background conversion must end before the storage manager closes
-	stopExecutionCleanup    func()                                   // Ends the background cleanup of stored executions; must run before the storage manager closes
 	workflowEngine          *workflow.Engine                         // Issue #4609: owns approval-gate recovery; shut down on Stop
 	gitSyncer               *gitsync.Syncer                          // Issue #666: git-sync write-through component
 	webhookHandler          *gitsync.WebhookHandler                  // Issue #681: drain in-flight webhook syncs on shutdown
@@ -1355,7 +1354,7 @@ func newCertificateServices(cfg *config.Config, logger logging.Logger, storageMa
 	if cfg.Certificate.ClientCertValidityDays > 0 {
 		certProvisioningService.SetCertificateDefaults(
 			cfg.Certificate.ClientCertValidityDays,
-			cfg.Certificate.Server.Organization,
+			cfg.Certificate.ServerOrDefault().Organization,
 		)
 	}
 	return certManager, certProvisioningService, signingMigrationSvc, nil
@@ -2643,7 +2642,7 @@ func (w *apiWiring) wireDNAGraphRunAndRollback() error {
 
 	// Issue #1673: Wire run/job/execution model into API server.
 	// The run store opens a dedicated connection to the same SQLite database.
-	if runManager := initializeRunManager(context.Background(), s.cfg, s.storageManager, s.executionQueue, s.routerSecretStore, compactionAudit(s.auditManager, logger), logger); runManager != nil {
+	if runManager := initializeRunManager(context.Background(), s.cfg, s.storageManager, s.executionQueue, s.routerSecretStore, s.compactionHooks(logger), logger); runManager != nil {
 		s.runManager = runManager
 		w.openedStores.add(runManager.Close)
 		httpServer.SetRunManager(runManager, s.executionQueue)
@@ -2654,6 +2653,8 @@ func (w *apiWiring) wireDNAGraphRunAndRollback() error {
 			// Per-run relay grants: the dispatcher creates one at dispatch time and
 			// ends it at completion; the relay handler below looks it up.
 			s.jobDispatcher.SetGrantManager(runManager)
+			// A cancelled run or an expired job frees the device for its next command.
+			runManager.SetDeviceLockReleaser(s.jobDispatcher)
 		}
 		s.relayHandler = s.newRelayHandler(runManager)
 		logger.Info("Run manager wired to HTTP API server and job dispatcher")
@@ -2760,15 +2761,6 @@ func (w *apiWiring) wireWorkflow() error {
 		controllerrun.StopTriggerConversion(s.triggerStore)
 		return nil
 	})
-	// Stored executions lose the person's run signature in the background. It ends
-	// before the storage manager closes, like the conversion above.
-	stopCleanup := controllerrun.StartExecutionCleanup(s.storageManager.GetWorkflowExecutionStore(),
-		business.StoredRunSignatureMarker, workflow.WithoutStoredRunSignature, logger)
-	s.stopExecutionCleanup = stopCleanup
-	w.openedStores.add(func() error {
-		stopCleanup()
-		return nil
-	})
 	workflowHandler, triggerMgr, workflowEngine, workflowModuleFactory := initializeWorkflowHandler(s.storageManager, s.triggerStore, w.moduleCache, workflowModuleRuntime, logger, secrets, s.configService, workflowScriptDeps{
 		Queue:   s.executionQueue,
 		Monitor: w.scriptMonitor,
@@ -2788,6 +2780,8 @@ func (w *apiWiring) wireWorkflow() error {
 		ResumeGuard:        s.httpServer.ResumeRunGuard,
 		EndRunBinding:      s.httpServer.EndResumedRun,
 		Runs:               s.runManager,
+
+		DeliverStewardConfig: s.httpServer.SyncStewardConfigForWorkflow,
 	})
 	w.workflowHandler = workflowHandler
 	// Issue #5562: converge the tenants' declared m365-entra-user/-group resources
@@ -3352,6 +3346,11 @@ type workflowScriptDeps struct {
 	// Runs records the run a script's one-step workflow starts (its run step). When
 	// nil such a step refuses to run.
 	Runs *controllerrun.Manager
+	// DeliverStewardConfig delivers a steward's configuration after a step changed it
+	// (api.Server.SyncStewardConfigForWorkflow). It reads the API server's command store
+	// and publisher at each call. When nil the save=deploy fan-out is the only delivery,
+	// and a steward that is not connected misses it.
+	DeliverStewardConfig workflownodes.DeliverConfigFunc
 }
 
 // newWorkflowScriptExecutor builds the script step executor from the queue,
@@ -3437,8 +3436,8 @@ func initializeWorkflowHandler(
 
 	configStore := storageManager.GetConfigStore()
 
-	setHARoleExecutor := workflownodes.NewSetHARoleNodeExecutor(configStore, configService)
-	moveResourceToClusterExecutor := workflownodes.NewMoveResourceToClusterNodeExecutor(configStore, configService)
+	setHARoleExecutor := workflownodes.NewSetHARoleNodeExecutor(configStore, configService, scriptDeps.DeliverStewardConfig)
+	moveResourceToClusterExecutor := workflownodes.NewMoveResourceToClusterNodeExecutor(configStore, configService, scriptDeps.DeliverStewardConfig)
 	// The approval store is the durable home of approval gates (Issue #4609); a nil
 	// store (provider without one) makes approval steps fail with a clear error.
 	engineOpts := []workflow.EngineOption{}
@@ -4261,8 +4260,7 @@ func (s *Server) stopApprovalAndSessions() {
 }
 
 // stopWorkflowEngineAndTriggers stops approval recovery, the workflow trigger
-// manager, the background conversion of its store and the cleanup of stored
-// executions.
+// manager and the background conversion of its store.
 func (s *Server) stopWorkflowEngineAndTriggers() {
 	// Stop approval recovery and cancel runs resumed from approvals; their
 	// claims lapse and another engine finishes them (Issue #4609).
@@ -4278,11 +4276,8 @@ func (s *Server) stopWorkflowEngineAndTriggers() {
 			s.logger.Warn("Failed to stop trigger manager", "error", err)
 		}
 	}
-	// Both run from New on, also when the trigger manager was never started.
+	// It runs from New on, also when the trigger manager was never started.
 	controllerrun.StopTriggerConversion(s.triggerStore)
-	if s.stopExecutionCleanup != nil {
-		s.stopExecutionCleanup()
-	}
 }
 
 // stopDispatchFallbackAndHA closes the dispatch fallback's peer connections and
@@ -5995,6 +5990,8 @@ func (s *Server) handleEventFromProvider(ctx context.Context, event *controlplan
 	case controlplaneTypes.EventObserveSweepRequest:
 		return s.handleObserveSweepRequest(ctx, event)
 	case controlplaneTypes.EventCommandCompleted, controlplaneTypes.EventCommandFailed:
+		// The steward's report settles the delivery of a sync_config; never fails the event.
+		service.ConfirmConfigSync(ctx, s.commandStoreOrNil(), s.logger, event)
 		// Convergence signals: measured off the command id; never fails the event.
 		s.observeConvergence(ctx, event)
 	default:
@@ -6742,7 +6739,7 @@ func initializeRunManager(
 	storageManager *interfaces.StorageManager,
 	executionQueue *scriptmodule.ExecutionQueue,
 	secrets secretsif.SecretStore,
-	onCompaction func(controllerrun.CompactionEvent),
+	compaction controllerrun.CompactionHooks,
 	logger logging.Logger,
 ) *controllerrun.Manager {
 	// Issue #4528: in cluster mode runs live in the shared database so a run
@@ -6775,7 +6772,7 @@ func initializeRunManager(
 	}
 
 	logger.Info("Run manager initialized", "sqlite_path", cfg.Storage.SQLitePath)
-	return controllerrun.NewManager(controllerrun.NewSealedRunStoreSQL(store, secrets, logger, onCompaction), executionQueue)
+	return controllerrun.NewManager(controllerrun.NewSealedRunStoreSQL(store, secrets, logger, compaction), executionQueue)
 }
 
 // initializeTagStore opens a SQLite-backed tag store at cfg.Storage.SQLitePath,
