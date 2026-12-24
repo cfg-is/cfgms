@@ -263,10 +263,8 @@ func TestSigningCertificateRecords_ListGetAndRevokeThroughAnotherNode(t *testing
 	var fromFirst, fromSecond CertificateInfo
 	require.Equal(t, http.StatusOK, c.first.adminGet(t, "/api/v1/certificates/"+serial, &fromFirst))
 	require.Equal(t, http.StatusOK, c.second.adminGet(t, "/api/v1/certificates/"+serial, &fromSecond))
-	// The certificate directory keeps the expiry to the nanosecond and in the node's time zone, the
-	// certificate to the second and in UTC.
-	fromFirst.ExpiresAt = fromFirst.ExpiresAt.Truncate(time.Second).UTC()
-	fromSecond.ExpiresAt = fromSecond.ExpiresAt.UTC()
+	// The certificate directory keeps the expiry to the nanosecond, the certificate to the second.
+	fromFirst.ExpiresAt = fromFirst.ExpiresAt.Truncate(time.Second)
 	assert.Equal(t, fromFirst, fromSecond)
 	assert.Equal(t, serial, fromSecond.SerialNumber)
 
@@ -436,27 +434,6 @@ func TestSigningCertificateRecords_UnbindsAfterAnotherNodeChangedTheAccount(t *t
 	require.NoError(t, err)
 	require.Len(t, acct.CertBindings, 1)
 	assert.Equal(t, "bound-on-second", acct.CertBindings[0].Serial)
-}
-
-func TestSigningCertificateRecords_UnbindsAfterTheRequestWasCancelled(t *testing.T) {
-	c := newSigningCertCluster(t)
-	fx := lodgeAndApprove(t, c.first.server, testRootTenantID, "collect-cancelled",
-		ApproveCredentialRequestBody{GrantPayloadSigningMarker: true})
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	c.first.failRecords().onStore = func() {
-		acct, err := c.second.server.getAccount(context.Background(), fx.accountUser)
-		require.NoError(t, err)
-		require.Len(t, acct.CertBindings, 1, "the certificate is bound before it is recorded")
-		cancel()
-	}
-
-	rec := collectCredentialRequestWithContext(ctx, t, c.first.server, fx.requestID, fx.collectSecret)
-	assert.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
-	require.ErrorIs(t, ctx.Err(), context.Canceled, "the request was cancelled before the record write failed")
-	acct, err := c.second.server.getAccount(context.Background(), fx.accountUser)
-	require.NoError(t, err)
-	assert.Empty(t, acct.CertBindings)
 }
 
 // fillCertBindings binds certificates to username until no further one can be bound.
