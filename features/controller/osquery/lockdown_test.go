@@ -11,7 +11,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	transportpb "github.com/cfgis/cfgms/api/proto/transport"
 	"github.com/cfgis/cfgms/features/controller/fleet"
 	"github.com/cfgis/cfgms/features/controller/osquery"
 	controlplaneInterfaces "github.com/cfgis/cfgms/pkg/controlplane/interfaces"
@@ -38,15 +37,15 @@ func TestQuerySteward_TamperedStewardIsOperatorOnly(t *testing.T) {
 	h := osquery.NewOsqueryHandler(logging.NewNoopLogger()).
 		WithLockdown(fleet.NewLockdown(store, logging.NewNoopLogger()))
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	params := map[string]string{"path": "/etc/os-release"}
+	q := testQuery(t)
 
 	tampered, stopTampered := startStewardStream(t, h, "steward-tampered")
 	defer stopTampered()
 
 	// Without the marker: refused, nothing reaches the endpoint.
-	_, err := h.QuerySteward(ctx, "steward-tampered", "file_info", params)
+	_, err := h.QuerySteward(ctx, "steward-tampered", q, nil)
 	require.ErrorIs(t, err, controlplaneInterfaces.ErrStewardLockedDown)
 	select {
 	case <-tampered.sent:
@@ -57,10 +56,10 @@ func TestQuerySteward_TamperedStewardIsOperatorOnly(t *testing.T) {
 	// With the marker: allowed.
 	go func() {
 		req := <-tampered.sent
-		tampered.incoming <- &transportpb.OsqueryQueryResponse{StewardId: req.GetStewardId(), CatalogId: req.GetCatalogId()}
+		tampered.incoming <- complete(req, "a")
 	}()
 	opCtx := controlplaneInterfaces.WithOperatorOrigin(ctx, "operator-1")
-	_, err = h.QuerySteward(opCtx, "steward-tampered", "file_info", params)
+	_, err = h.QuerySteward(opCtx, "steward-tampered", q, nil)
 	require.NoError(t, err)
 
 	// A normal steward needs no marker.
@@ -68,8 +67,8 @@ func TestQuerySteward_TamperedStewardIsOperatorOnly(t *testing.T) {
 	defer stopNormal()
 	go func() {
 		req := <-normal.sent
-		normal.incoming <- &transportpb.OsqueryQueryResponse{StewardId: req.GetStewardId(), CatalogId: req.GetCatalogId()}
+		normal.incoming <- complete(req, "a")
 	}()
-	_, err = h.QuerySteward(ctx, "steward-normal", "file_info", params)
+	_, err = h.QuerySteward(ctx, "steward-normal", q, nil)
 	assert.NoError(t, err)
 }

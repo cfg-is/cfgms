@@ -93,8 +93,12 @@ func signedInstallation(t *testing.T, content []byte) (*PreExecVerifier, Install
 		TrustMode: stewardtypes.ModuleTrustModeStrict,
 		CheckTree: install.CheckProtectedTree,
 		WorkRoot:  workRoot,
+		// The folders of the tests lie below one that everyone can write to.
+		CheckParents: anyParents,
 	}
 }
+
+func anyParents(string) error { return nil }
 
 // standinRunner returns a Runner that starts the stand-in. Only the pin and the
 // time limit differ from production: a loaded test machine can need seconds to
