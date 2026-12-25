@@ -1541,37 +1541,42 @@ write or clear `WorkKey` yourself.
 copy: it does not read the hashed lease names and can start a second run on
 the item.
 
-**Review by hand.** The preflight lists no keyed slice PR (it reads only
-`feature/epic-<N>-slice-<n>`), so no cycle starts its review. Find the open PRs
-with `gh pr list --repo cfg-is/cfgms --state open --json number,headRefName`
-(an exception to rule 1), and for each one on `feature/slice-<T>-<n>` whose
-head has no review yet run `./.claude/tooling/scripts/agent-dispatch.sh review-pr <PR>`.
-`REVIEW_RUN:<PR>:<review_run_id>:<head>` names the run. A refusal
+**Review.** The preflight reads a PR on `feature/slice-<T>-<n>` as a slice, so
+step 5 handles it like any slice (`spawn_acceptance_reviewer` runs
+`review-pr <PR>`). `REVIEW_RUN:<PR>:<review_run_id>:<head>` names the run. A
+PR on another name in the `feature/slice-` space is a `skip` with the reason
+`keyed_slice_branch`: `Needs a person`. A `review-pr` refusal
 (`work_keys_unreadable`, `work_key_unknown`, `work_key_collision`,
 `private_item_unreadable`, `not_a_private_item`, `private_guard_unavailable`,
 `keyed_slice_branch`) is `Needs a person`, with the line. Never run
-`dispatch-fix`, `resolve-conflict` or `rebase-pr.sh` on such a PR.
+`dispatch-fix`, `resolve-conflict` or `rebase-pr.sh` on such a PR, and write
+no text of your own on it: a `rerun` comment goes through the same
+public-text check.
 
-**Private findings, by hand.** The review leaves its private file at
-`<review record dir>/private/<review_run_id>.md` (`CFGMS_REVIEW_RECORD_DIR`,
-default `~/.local/state/cfgms/review-verdicts`) when it ends, and the counted
-record `runs/<review_run_id>.json` has `pr`, `head`, `verdict` and `findings`.
-Copy no text of either file into a report. When the private file exists and is not the
-one line `No findings.`, give it to the owner: copy it (one `cp` call) to
-`<memory>/areas/<area>/epics/<N>/orc-private-<PR>-<head7>.md` (`<N>` is the number
-in the run id `epic-<N>-<stamp>-<hex>`), run `po-act.sh notes-sync`, then
-`po-act.sh wake <RUN_ID> --slice <S> --note-file <that path>` as in
-[Red and green PRs](#red-and-green-prs). `note_too_large` (over 16 KiB) is
-`Needs a person`. A copy that is not there yet means the review is still
-running: look again next cycle.
+**Private findings.** When a review ends, the host writes the counted record
+`<review record dir>/runs/<review_run_id>.json` (`CFGMS_REVIEW_RECORD_DIR`,
+default `~/.local/state/cfgms/review-verdicts`) with `pr`, `head`, `verdict`,
+`findings` and `private_findings`:
+- `copied`: the reviewer's file is at `<review record dir>/private/<review_run_id>.md`.
+  When it is not the one line `No findings.`, give it to the owner: copy it
+  (one `cp` call) to `<memory>/areas/<area>/epics/<N>/orc-private-<PR>-<head7>.md`
+  (`<N>` is the number in the run id `epic-<N>-<stamp>-<hex>`), run
+  `po-act.sh notes-sync`, then `po-act.sh wake <RUN_ID> --slice <S> --note-file <that path>`
+  as in [Red and green PRs](#red-and-green-prs).
+- `none`: the reviewer wrote no file.
+- `dropped`: a file was there and the host refused it (not UTF-8, a NUL, a
+  link, or over 16 KiB). The host removes it with the outbox, so there is
+  nothing to copy.
+No record yet means the review still runs: look again next cycle. Copy no text
+of either file into a report or onto the PR.
 
-**A PASS stands only when no finding is open.** The reviewer enqueues on PASS
-itself, and the host has no backstop in this version. So read the counted
-record of each PASS as soon as the review ends: `findings` must be 0. A PASS
-with `findings` above 0, or with a finding that can hurt in its private file,
-goes under `Needs a person` with the PR number and `<ITEM_ID>`. Before a
-run's audit, check that the last private file of every slice is repaired in
-a merged round.
+**A PASS of a keyed slice stands only when no finding is open.** The reviewer
+enqueues on PASS itself, and the host has no backstop in this version. So read
+the counted record of each PASS as soon as the review ends: `findings` must be
+0 and `private_findings` must be `copied` with a file that holds no finding
+that can hurt. A PASS with any other value goes under `Needs a person` with
+the PR number, the head and `<ITEM_ID>`. Before a run's audit, check that the
+last private file of every slice is repaired in a merged round.
 
 **Audit and close, on the item.** `audit-context` and `audit-close` refuse a
 number of the private range, and the audit reads no issue. When the run is at
