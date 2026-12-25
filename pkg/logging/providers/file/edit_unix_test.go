@@ -60,13 +60,18 @@ func TestEditStored_FailedReplaceLeavesOriginal(t *testing.T) {
 		}
 		return entry(e)
 	}
-	changed, err := p.EditStored(edit)(context.Background())
+	pass := p.EditStored(edit)
+	changed, err := pass(context.Background())
 	var linkErr *os.LinkError
 	require.ErrorAs(t, err, &linkErr, "the rename is what fails")
 	assert.Zero(t, changed)
 	assert.EqualValues(t, 2, words.entries.Load())
 	requireUntouched(t, path, info)
 	requireNoTemp(t, dir)
+
+	_, again := pass(context.Background())
+	require.ErrorAs(t, again, &linkErr)
+	assert.Equal(t, err.Error(), again.Error(), "the same failure has the same text")
 }
 
 func TestFileProvider_WritesTo_ThroughALink(t *testing.T) {
