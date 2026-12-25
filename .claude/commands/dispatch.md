@@ -92,6 +92,8 @@ For each branch name:
       ```
       Include `--issue <NUM>` only if auto-detected from branch name. When the branch has an open PR whose author is not trusted at its current head, `po-act.sh` refuses with `DISPATCH_REFUSED:<BRANCH>:external_author (…)` (exit 3). The run holds the `branch-<sanitized>` lease (`/` → `--`) and applies the capacity, image staleness and unfinished-run gates; there is no Dependencies gate, no duplicate-PR gate and no board claim. Branch mode passes no project item, so the agent's `spec.md` is empty: it works from the branch's existing commits. On success it prints `DISPATCHED_BRANCH:<BRANCH>`; other outputs are listed under [Launch outputs](#launch-outputs) below.
 
+A private draft (marker `<!-- private-security-draft -->`, no issue) starts with `po-act.sh dispatch --private <ITEM_ID>`, never with `dispatch <NUM>` or `dispatch --epic`. The run works on `feature/slice-<T>-<n>` and ships through plain public pull requests. The audit and the close of a private draft are by hand in this version: see "Private items" in `.claude/commands/orc.md`.
+
 ### 4c. PR-Fix Dispatch
 
 For each `fix-pr <NUM>`:

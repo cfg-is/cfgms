@@ -442,6 +442,7 @@ The assignment `pr:<PR> slice:<n> private --project-item <ITEM_ID>` is a PR on `
 - Post only with `/opt/cfgms-trusted/.claude/tooling/scripts/pipeline-helper.sh comment <PR> <file>`. Never use `gh pr comment`, `gh pr review`, `gh issue comment` or `gh api`. When the helper prints `PUBLIC_TEXT_REFUSED` or `PUBLIC_TEXT_GUARD_UNAVAILABLE`, write the comment again in plainer words; it never names the word that matched. After three refusals post nothing, leave the files, and stop.
 - PASS: files and comment first, then `/opt/cfgms-trusted/.claude/tooling/scripts/po-act.sh enqueue <PR> --head <reviewed sha>` with no story argument. FAIL: nothing after the comment. WAIT: a comment with no `Reviewed head:` line and no verdict file.
 - Write no board field, assign nobody, and never run `dispatch-fix`, `resolve-conflict` or `rebase-pr.sh`: the owner repairs its own slice.
+- The audit and the close of a private draft are by hand in this version; "Private items" in `.claude/commands/orc.md` has the steps. They are not your job.
 
 ## PRs with no story
 

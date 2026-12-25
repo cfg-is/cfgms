@@ -546,9 +546,9 @@ It takes one `--cap` for each tag. It makes a project draft and no issue,
 and prints `CREATED_DRAFT:<ITEM_ID>`. When it says `draft <ITEM_ID> exists
 without a status`, do not file again: run
 `./.claude/tooling/scripts/project-queue.sh update-field <ITEM_ID> status Draft`.
-The item stays at `Draft`; never set it to `Ready`. A private fix is built and
-ships through a plain public PR, but the tooling cannot build a private item
-yet, so nobody starts it. End with `TECHLEAD_PASS:none:<ITEM_ID>:Draft` and
+The item stays at `Draft`; never set it to `Ready`. A private fix is built by
+an owner (`po-act.sh dispatch --private <ITEM_ID>`) and ships through plain
+public PRs. End with `TECHLEAD_PASS:none:<ITEM_ID>:Draft` and
 write the [record](#record) for that item.
 
 ### Feature (`cfgms`)

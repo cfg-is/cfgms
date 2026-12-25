@@ -441,6 +441,9 @@ The supervisor files each one as a private draft. Never copy a follow-up's
 words into a slice text. Keep detail about the item only in
 `/memory/areas/<area>/epics/<epic>/`: other owners read the rest of `/memory/`.
 
+The audit and the close of a private draft are by hand in this version: orc
+does them. You write `done.md` as usual.
+
 ## Done
 
 You are done when every success criterion is advanced to "completes" by a

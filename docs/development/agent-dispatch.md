@@ -63,6 +63,13 @@ validator 75 min (`CFGMS_FSM_VALIDATE_TIMEOUT_MIN`), whole run 480 min
 `--memory=4g --cpus=4`. `po-act.sh dispatch status` lists runs;
 `po-act.sh dispatch resume <RUN_ID>` resumes a crashed one.
 
+A private draft (marker `<!-- private-security-draft -->`, no issue) is built
+by an owner started with `po-act.sh dispatch --private <ITEM_ID>`. The run holds
+the lease `w-<T>`, works on `feature/slice-<T>-<n>` (`<T>`: eight characters of
+`a-z2-7`), and ships through plain public pull requests. The audit and the close
+of a private draft are by hand in this version; `/orc` ("Private items" in
+`.claude/commands/orc.md`) has the steps.
+
 ## Workflow Mapping: Interactive → Headless
 
 | Interactive (human present)            | Headless (FSM run)                                         |

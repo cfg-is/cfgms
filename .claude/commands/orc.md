@@ -1567,6 +1567,11 @@ default `~/.local/state/cfgms/review-verdicts`) with `pr`, `head`, `verdict`,
 - `dropped`: a file was there and the host refused it (not UTF-8, a NUL, a
   link, or over 16 KiB). The host removes it with the outbox, so there is
   nothing to copy.
+
+A FAIL whose `private_findings` is `dropped` or `none` leaves the owner without
+the detail. The FAIL stands. Put it under `Needs a person` with the PR number,
+the head and `<ITEM_ID>`. Do not wake the owner for it with an empty note.
+
 No record yet means the review still runs: look again next cycle. Copy no text
 of either file into a report or onto the PR.
 
@@ -1578,7 +1583,7 @@ that can hurt. A PASS with any other value goes under `Needs a person` with
 the PR number, the head and `<ITEM_ID>`. Before a run's audit, check that the
 last private file of every slice is repaired in a merged round.
 
-**Audit and close, on the item.** `audit-context` and `audit-close` refuse a
+**Audit and close, on the item (by hand in this version).** `audit-context` and `audit-close` refuse a
 number of the private range, and the audit reads no issue. When the run is at
 `REPORT` in `po-act.sh dispatch status`, run the audit workflow of
 [Epic audit](#epic-audit) with the item as the spec
