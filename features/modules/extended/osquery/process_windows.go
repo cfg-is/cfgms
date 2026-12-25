@@ -38,7 +38,7 @@ func makePrivateDir(workRoot string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	path := filepath.Join(workRoot, "run-"+rand.Text())
+	path := filepath.Join(workRoot, runDirPrefix+rand.Text())
 	name, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return "", err
@@ -51,6 +51,14 @@ func makePrivateDir(workRoot string) (string, error) {
 	}
 	return path, nil
 }
+
+// CheckParents accepts every folder. The work folder of a steward lies below
+// %ProgramData%\cfgms. At each start, before a stream is opened, the steward
+// restricts that whole tree to SYSTEM and Administrators (secureStewardDataDir in
+// cmd/steward, with security.AdoptStewardDataDir) and does not go into normal mode
+// when it cannot. In %ProgramData% itself a user can create folders but not rename
+// or remove one of an administrator.
+func CheckParents(string) error { return nil }
 
 // platformEnv adds the few variables Windows programs cannot start without. They
 // come from the system, not from the environment of the steward.

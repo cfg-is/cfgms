@@ -474,22 +474,41 @@ export function useScriptList(): UseScriptListResult {
 
 // ── useRunList ────────────────────────────────────────────────────────────────
 
+/** Runs on one page of the run list. */
+export const RUN_LIST_PAGE = 50
+
+export interface UseRunListOptions {
+  /** The tenant below the person's own to list; '' (the default) sends no ?tenant=. */
+  tenant?: string
+  /** Runs to skip, newest first. */
+  offset?: number
+  /** False: nothing is read yet and the list is loading. */
+  enabled?: boolean
+}
+
 export interface UseRunListResult {
   runs: RunRecord[]
+  /** Runs follow this page. */
+  hasMore: boolean
   loading: boolean
   error: string | null
   retry: () => void
 }
 
-export function useRunList(): UseRunListResult {
+/** One page of GET /api/v1/runs. It asks for one run more than it returns, to know whether a page follows. */
+export function useRunList({ tenant = '', offset = 0, enabled = true }: UseRunListOptions = {}): UseRunListResult {
   const [attempt, setAttempt] = useState(0)
   const [outcome, setOutcome] = useState<FetchOutcome<RunRecord[]> | null>(null)
   const retry = useCallback(() => setAttempt((n) => n + 1), [])
-  const key = `runs:${attempt}`
+  const query = new URLSearchParams({ limit: String(RUN_LIST_PAGE + 1), offset: String(offset) })
+  if (tenant !== '') query.set('tenant', tenant)
+  const url = `/api/v1/runs?${query.toString()}`
+  const key = `${url}:${attempt}`
 
   useEffect(() => {
+    if (!enabled) return
     let cancelled = false
-    apiFetch('/api/v1/runs')
+    apiFetch(url)
       .then(async (response) => {
         if (!response.ok) throw new Error(`GET /api/v1/runs — ${response.status}`)
         const body: unknown = await response.json()
@@ -511,11 +530,12 @@ export function useRunList(): UseRunListResult {
     return () => {
       cancelled = true
     }
-  }, [key, attempt])
+  }, [key, url, enabled])
 
   const current = outcome?.key === key ? outcome : null
   return {
-    runs: current?.data ?? [],
+    runs: (current?.data ?? []).slice(0, RUN_LIST_PAGE),
+    hasMore: (current?.data?.length ?? 0) > RUN_LIST_PAGE,
     loading: current === null,
     error: current?.error ?? null,
     retry,

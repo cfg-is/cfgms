@@ -79,12 +79,17 @@ type StewardTransportClient interface {
 	// The steward (client) sends TelemetrySnapshot frames and receives TelemetryRequest
 	// control messages. Sampling only runs while an inbound subscribe=true request is active.
 	TelemetryStream(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[TelemetrySnapshot, TelemetryRequest], error)
-	// OsqueryQuery is the ad-hoc catalog query channel (Issue #3566, Epic #2855).
-	// The steward (client) opens the stream and sends OsqueryQueryResponse result
-	// frames; the controller (server) sends OsqueryQueryRequest frames to request
-	// execution of a catalog query on the steward. Query text is never sent on the
-	// wire — the steward resolves SQL from the catalog ID after front-door admission.
+	// OsqueryQuery is the live query channel. The steward (client) opens the stream
+	// and keeps it open; the controller (server) sends an OsqueryQueryRequest for
+	// each question, and the steward sends one OsqueryQueryResponse with the same
+	// request_id for each request it receives.
 	OsqueryQuery(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[OsqueryQueryResponse, OsqueryQueryRequest], error)
+	// IssueInitialCredential returns the controller-generated one-time initial
+	// password for one declared resource (Issue #5555). It is unary on purpose: a
+	// control-plane event would pass through the steward offline queue, which
+	// persists to disk, and a secret must never take that path. The caller is the
+	// verified mTLS peer; its tenant comes from the fleet registry, never the
+	// request. The RPC is excluded from payload logging and span attributes.
 	IssueInitialCredential(ctx context.Context, in *IssueInitialCredentialRequest, opts ...grpc.CallOption) (*IssueInitialCredentialResponse, error)
 }
 
@@ -309,12 +314,17 @@ type StewardTransportServer interface {
 	// The steward (client) sends TelemetrySnapshot frames and receives TelemetryRequest
 	// control messages. Sampling only runs while an inbound subscribe=true request is active.
 	TelemetryStream(grpc.BidiStreamingServer[TelemetrySnapshot, TelemetryRequest]) error
-	// OsqueryQuery is the ad-hoc catalog query channel (Issue #3566, Epic #2855).
-	// The steward (client) opens the stream and sends OsqueryQueryResponse result
-	// frames; the controller (server) sends OsqueryQueryRequest frames to request
-	// execution of a catalog query on the steward. Query text is never sent on the
-	// wire — the steward resolves SQL from the catalog ID after front-door admission.
+	// OsqueryQuery is the live query channel. The steward (client) opens the stream
+	// and keeps it open; the controller (server) sends an OsqueryQueryRequest for
+	// each question, and the steward sends one OsqueryQueryResponse with the same
+	// request_id for each request it receives.
 	OsqueryQuery(grpc.BidiStreamingServer[OsqueryQueryResponse, OsqueryQueryRequest]) error
+	// IssueInitialCredential returns the controller-generated one-time initial
+	// password for one declared resource (Issue #5555). It is unary on purpose: a
+	// control-plane event would pass through the steward offline queue, which
+	// persists to disk, and a secret must never take that path. The caller is the
+	// verified mTLS peer; its tenant comes from the fleet registry, never the
+	// request. The RPC is excluded from payload logging and span attributes.
 	IssueInitialCredential(context.Context, *IssueInitialCredentialRequest) (*IssueInitialCredentialResponse, error)
 	mustEmbedUnimplementedStewardTransportServer()
 }

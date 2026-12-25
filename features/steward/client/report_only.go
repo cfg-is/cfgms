@@ -266,14 +266,17 @@ func (c *TransportClient) onLockedCommand(ctx context.Context, cmd *cpTypes.Sign
 const tamperLockedMessage = "controller reports this host locked"
 
 // EnterReportOnly switches a running client to report-only: commands are
-// dropped from now on, no pull runs, module DNA stops leaving the host and the
-// offline queue becomes memory-only. code is the health reason reported on
-// every heartbeat. It is idempotent and one-way: leaving report-only takes a new
-// client.
+// dropped from now on, no pull runs, live queries end (a running one is killed),
+// module DNA stops leaving the host and the offline queue becomes memory-only.
+// It waits for the end of a killed query only after everything else is done. code
+// is the health reason reported on every heartbeat. It is idempotent and one-way:
+// leaving report-only takes a new client.
 func (c *TransportClient) EnterReportOnly(code, message string) {
 	if !c.reportOnly.CompareAndSwap(false, true) {
 		return
 	}
+	// The control connection stays open, so the live query stream must be ended.
+	queriesEnded := c.cancelOsqueryStream()
 	c.SetHealthReason(ReportOnlyReasonComponent, code, message)
 
 	c.mu.Lock()
@@ -302,6 +305,7 @@ func (c *TransportClient) EnterReportOnly(code, message string) {
 		}
 	}
 	c.logger.Warn("Entered report-only mode", "reason", logging.SanitizeLogValue(code))
+	<-queriesEnded
 }
 
 // HandleLockedDown enters report-only when err is the typed lockdown refusal
