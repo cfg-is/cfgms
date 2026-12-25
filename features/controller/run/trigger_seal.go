@@ -89,7 +89,7 @@ func newSealedTriggerStore(store business.TriggerStore, secrets secretsif.Secret
 		sealer:       queueSealer{secrets: secrets, logger: logger, loadTimeout: triggerKeyLoadTimeout},
 		logger:       logger,
 	}
-	s.conversion = startConversion(pace, s.convertConfigs, s.reportPass)
+	s.conversion = startConversion(pace, s.convertConfigs, nil, s.reportPass)
 	return s
 }
 

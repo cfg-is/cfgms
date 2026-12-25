@@ -16,7 +16,6 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/cfgis/cfgms/pkg/logging"
@@ -36,7 +35,6 @@ var ErrInvalidTag = errors.New("invalid tag: must match ^[a-z0-9][a-z0-9-]{0,63}
 type Store struct {
 	db     *sql.DB
 	logger logging.Logger
-	mu     sync.Mutex // serialises read-modify-write updates; Get/Set remain lockless
 }
 
 // NewFromDSN opens a SQLite database at dsn through sqlitefile.Open and returns a
@@ -80,12 +78,24 @@ func (s *Store) Set(ctx context.Context, stewardID string, tags []string) error 
 	if err := validateTags(tags); err != nil {
 		return err
 	}
+	return s.setOn(ctx, s.db, stewardID, tags)
+}
+
+// sqlConn is what a read and a write use of the pool and of a connection in a
+// transaction.
+type sqlConn interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// setOn writes validated tags through db.
+func (s *Store) setOn(ctx context.Context, db sqlConn, stewardID string, tags []string) error {
 	encoded, err := marshalTags(tags)
 	if err != nil {
 		return fmt.Errorf("tagstore: marshal tags: %w", err)
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	_, err = s.db.ExecContext(ctx, `
+	_, err = db.ExecContext(ctx, `
 INSERT INTO steward_tags (steward_id, tags, updated_at)
 VALUES (?, ?, ?)
 ON CONFLICT(steward_id) DO UPDATE SET tags = excluded.tags, updated_at = excluded.updated_at`,
@@ -103,7 +113,11 @@ ON CONFLICT(steward_id) DO UPDATE SET tags = excluded.tags, updated_at = exclude
 // Get returns the tag list for stewardID.
 // Returns an empty slice (not an error) when no entry exists for the steward.
 func (s *Store) Get(ctx context.Context, stewardID string) ([]string, error) {
-	row := s.db.QueryRowContext(ctx,
+	return getOn(ctx, s.db, stewardID)
+}
+
+func getOn(ctx context.Context, db sqlConn, stewardID string) ([]string, error) {
+	row := db.QueryRowContext(ctx,
 		`SELECT tags FROM steward_tags WHERE steward_id = ?`, stewardID)
 	var encoded string
 	if err := row.Scan(&encoded); err != nil {
@@ -116,26 +130,27 @@ func (s *Store) Get(ctx context.Context, stewardID string) ([]string, error) {
 }
 
 // Update atomically reads the current tag list for stewardID, applies fn, and
-// writes the result back. The write is serialised against all other Update calls
-// on this Store so that concurrent POST/DELETE requests for the same steward
-// cannot silently overwrite each other's changes. fn receives the current tag list
-// (never nil) and returns the desired new list. If fn returns an error the store
-// is not modified. Returns the new tag list on success.
+// writes the result back in one transaction that takes the write lock before it
+// reads, so that concurrent POST/DELETE requests for the same steward cannot
+// silently overwrite each other's changes. fn receives the current tag list
+// (never nil) and returns the desired new list; it must not use the store. If fn
+// returns an error the store is not modified. Returns the new tag list on success.
 func (s *Store) Update(ctx context.Context, stewardID string, fn func([]string) ([]string, error)) ([]string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	current, err := s.Get(ctx, stewardID)
+	var updated []string
+	err := sqlitefile.InImmediateTx(ctx, s.db, func(conn *sql.Conn) error {
+		current, err := getOn(ctx, conn, stewardID)
+		if err != nil {
+			return fmt.Errorf("tagstore: update read for %s: %w", logging.SanitizeLogValue(stewardID), err)
+		}
+		if updated, err = fn(current); err != nil {
+			return err
+		}
+		if err := validateTags(updated); err != nil {
+			return err
+		}
+		return s.setOn(ctx, conn, stewardID, updated)
+	})
 	if err != nil {
-		return nil, fmt.Errorf("tagstore: update read for %s: %w", logging.SanitizeLogValue(stewardID), err)
-	}
-
-	updated, err := fn(current)
-	if err != nil {
-		return nil, err
-	}
-
-	if err := s.Set(ctx, stewardID, updated); err != nil {
 		return nil, err
 	}
 	return updated, nil

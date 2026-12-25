@@ -68,6 +68,9 @@ const (
 	AttentionNotPinned    = "not_pinned"
 	// AttentionStopped marks a trigger a fire stopped (Stopped is set).
 	AttentionStopped = "stopped"
+	// AttentionCannotRun marks a trigger that could not be set up to fire (StatusReason
+	// is set).
+	AttentionCannotRun = "cannot_run"
 	// AttentionAny is the list filter value matching a trigger with any marker.
 	AttentionAny = "any"
 )
@@ -113,6 +116,9 @@ type SetupError struct {
 
 func (e *SetupError) Error() string { return e.Message }
 func (e *SetupError) Unwrap() error { return e.Kind }
+
+// ReasonScheduleInvalid is the reason code of a schedule that cannot run.
+const ReasonScheduleInvalid = "schedule_invalid"
 
 // NewSetupError returns a SetupError of the given kind.
 func NewSetupError(kind error, reason, message string) *SetupError {
@@ -220,7 +226,16 @@ func attentionMarkers(t *Trigger) []string {
 	if t.Stopped != nil {
 		out = append(out, AttentionStopped)
 	}
+	if t.StatusReason != "" {
+		out = append(out, AttentionCannotRun)
+	}
 	return out
+}
+
+// clearComputed clears the fields of t that are computed on read, which a caller never
+// sets and the store never holds.
+func clearComputed(t *Trigger) {
+	t.Ownerless, t.Attention, t.StatusReason = false, nil, ""
 }
 
 // readCopy returns the copy of t handed to callers, with the computed fields set and
@@ -267,7 +282,7 @@ func matchesAttention(t *Trigger, want string) bool {
 
 // ValidAttentionFilter reports whether v is an accepted ?attention= value.
 func ValidAttentionFilter(v string) bool {
-	return v == AttentionOwnerUnknown || v == AttentionNotPinned || v == AttentionStopped || v == AttentionAny
+	return v == AttentionOwnerUnknown || v == AttentionNotPinned || v == AttentionStopped || v == AttentionCannotRun || v == AttentionAny
 }
 
 // scopeTenantIDPattern is the path-safe form of a tenant id in a scope.
@@ -513,11 +528,15 @@ func (tm *TriggerManagerImpl) claimTriggerLocked(ctx context.Context, triggerID 
 	if err := tm.authorizeSetupAudited(ctx, SetupActionClaim, next, existing); err != nil {
 		return nil, err
 	}
+	// A schedule that cannot run does not refuse the claim, since only the owner can repair
+	// it. The next reconcile loads such a trigger in error, and the answer says so.
+	broken := refuseUnrunnable(next, next.Status)
 	// A claim changes no credential: it keeps the stored credential references.
-	claim := setupWrite{action: SetupActionClaim, rule: liftRevocation, plan: keepCredentials, inMemory: !base.fromStore}
+	claim := setupWrite{action: SetupActionClaim, rule: liftRevocation, plan: keepCredentials, inMemory: !base.fromStore && broken == nil}
 	if err := tm.replaceTriggerLocked(ctx, base, next, claim); err != nil {
 		return nil, err
 	}
+	markNotSetUp(next, broken)
 	return tm.answeredCopy(next), nil
 }
 
@@ -532,8 +551,7 @@ func claimedCopy(existing *Trigger, req *ClaimRequest, principal string, now tim
 	next.AuthorizedAt = now
 	next.UpdatedBy = principal
 	next.UpdatedAt = now
-	next.Ownerless = false
-	next.Attention = nil
+	clearComputed(&next)
 	// A fire only stops an active trigger, so a stop that is not a revocation resumes
 	// whether or not it records ResumeActive (stops stored before the field existed).
 	if existing.Stopped != nil && (existing.Stopped.ResumeActive || !existing.Revoked()) {
