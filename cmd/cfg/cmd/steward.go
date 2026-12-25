@@ -194,9 +194,9 @@ inputs, and waits, at most a minute, for the execution to name the run it starte
 
 A script version runs now only when a person published it or approved it with a
 tap. When it has not been, nothing is run and cfg says so: a person with
-script:publish publishes the version (web script library) or approves it (script
-approvals), then runs it. Running is one act; nothing is saved or published at run
-time.
+script:publish publishes the version with 'cfg script publish', or a person
+approves it (script approvals), then runs it. Running is one act; nothing is
+saved or published at run time.
 
 Every run is signed by you over the exact run: the script, its parameters and the
 stewards --target matched. The signature is made with your operator signing
