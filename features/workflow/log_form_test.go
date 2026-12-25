@@ -279,6 +279,9 @@ func TestPresentLogForm_LineCutOffAnywhere(t *testing.T) {
 	for message, fields := range map[string]map[string]interface{}{
 		"Switch case matched":       {"case_value": "7781", "module": "workflow", "switch_value": "7781"},
 		"Mapped output variable":    {"module": "workflow", "value": "7781", "variable": "a"},
+		"Switch variable evaluated": {"module": "workflow", "value": map[string]interface{}{"timestamp": "2026-11-01T00:00:00Z", "zone": "7781"}},
+		"Updated variable during debug": {"module": "workflow-debug", "new_value": []interface{}{map[string]interface{}{"timestamp": "2026-11-01T00:00:00Z", "zone": "7781"}},
+			"old_value": "7781"},
 		"Breaking out of for loop":  {"iteration": 7781, "module": "workflow"},
 		"Workflow execution failed": {"error": "for loop iteration 7781 failed: x", "module": "workflow-debug"},
 		"Step failed":               {"error": "WorkflowError: [A] b\n  Variable State:\n    a: 7781\n", "module": "workflow"},
@@ -296,5 +299,13 @@ func TestPresentLogForm_LineCutOffAnywhere(t *testing.T) {
 				require.Equal(t, edited+next, joined)
 			}
 		})
+	}
+}
+
+func TestPresentLogForm_CutOffLineOfAnotherModuleStays(t *testing.T) {
+	const start = `{"timestamp":"2026-11-02T10:00:00Z","level":"INFO","message":"x","fields":{"error":"unable to parse expression: a",`
+	for _, rest := range []string{`"module":"ap`, `"module":"api","z":{"timestamp":"2026","text":"for loop iteration 7 failed"`} {
+		_, changed := PresentLogForm().Damaged(start + rest)
+		assert.False(t, changed, rest)
 	}
 }

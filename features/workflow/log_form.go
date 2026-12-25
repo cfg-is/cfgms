@@ -149,10 +149,12 @@ func afterVariables(text string) string {
 		frames.FindString(text[title[1]:]) + end
 }
 
-// loggedModule is the module of an entry in a line of JSON, loggedStart the start of an entry.
+// loggedModule is the module of an entry in a line of JSON, which can be cut off. loggedStart
+// is the start of an entry; a map in a field has its keys in order, so level is not behind
+// timestamp there.
 var (
-	loggedModule = regexp.MustCompile(`"module":"([^"]*)"`)
-	loggedStart  = regexp.MustCompile(`\{"timestamp":"`)
+	loggedModule = regexp.MustCompile(`"module":"([^"]*)`)
+	loggedStart  = regexp.MustCompile(`\{"timestamp":"[^"]*","level":"`)
 )
 
 // lineInPresentForm shortens a stored line that is no readable entry. An entry that was cut
@@ -171,7 +173,8 @@ func lineInPresentForm(line string) (edited string, changed bool) {
 
 // partInPresentForm shortens a part of a line, except one of another part of the controller.
 func partInPresentForm(line string) string {
-	if module := loggedModule.FindStringSubmatch(line); module != nil && !strings.HasPrefix(module[1], "workflow") {
+	if module := loggedModule.FindStringSubmatch(line); module != nil &&
+		!strings.HasPrefix(module[1], "workflow") && !strings.HasPrefix("workflow", module[1]) {
 		return line
 	}
 	edited := line
