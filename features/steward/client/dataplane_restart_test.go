@@ -138,3 +138,44 @@ func TestDataPlane_FailedConnectLeavesNothingForTheNextClient(t *testing.T) {
 	require.NoError(t, next.Connect(t.Context()))
 	requireFetchesConfig(t, next)
 }
+
+// A controller can be connected and not answer the log stream, as when its log store
+// stalls. The steward opens its next connection only after Disconnect has returned.
+func TestDisconnect_ControllerDoesNotAnswerTheLogStream_EndsAndClosesBothConnections(t *testing.T) {
+	limitedTo := func(limit time.Duration) func() (context.Context, context.CancelFunc) {
+		return func() (context.Context, context.CancelFunc) { return context.WithTimeout(context.Background(), limit) }
+	}
+	for name, tc := range map[string]struct {
+		ctx    func() (context.Context, context.CancelFunc)
+		within time.Duration
+	}{
+		"limit of the caller":  {limitedTo(5 * time.Second), 10 * time.Second},
+		"caller without limit": {func() (context.Context, context.CancelFunc) { return context.WithCancel(context.Background()) }, emitterCloseLimit + 5*time.Second},
+		"limit already over":   {limitedTo(0), 10 * time.Second},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctl, signingPEM := newRestartController(t)
+			ctl.silentLogs.Store(true)
+			c := newRestartClient(t, ctl, signingPEM, nil)
+			require.NoError(t, c.Connect(t.Context()))
+			require.Eventually(t, func() bool { return ctl.silentStreams.Load() == 1 }, 10*time.Second, 5*time.Millisecond)
+			requireFetchesConfig(t, c)
+			require.Equal(t, 2, ctl.ln.ActiveConnections(), "a control and a data connection")
+			require.True(t, c.EnqueueLog(&transportpb.LogEntry{Message: "not acknowledged"}))
+
+			ctx, cancel := tc.ctx()
+			defer cancel()
+			disconnected := make(chan error, 1)
+			go func() { disconnected <- c.Disconnect(ctx) }()
+			select {
+			case err := <-disconnected:
+				require.NoError(t, err)
+			case <-time.After(tc.within):
+				t.Fatal("Disconnect still waits for the controller")
+			}
+			assert.Positive(t, c.LogLoss())
+			require.Eventually(t, func() bool { return ctl.ln.ActiveConnections() == 0 }, 10*time.Second, 10*time.Millisecond)
+		})
+	}
+}
