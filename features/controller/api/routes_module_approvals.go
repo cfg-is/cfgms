@@ -8,7 +8,10 @@ import (
 	"github.com/gorilla/mux"
 )
 
-func init() { RegisterRoutes(registerModuleApprovalRoutes) }
+func init() {
+	RegisterRoutes(registerModuleApprovalRoutes)
+	RegisterRoutes(registerModuleListRoutes)
+}
 
 func registerModuleApprovalRoutes(s *Server, api *mux.Router) {
 	// Module bundle approval endpoints (Issue #2728).
@@ -22,4 +25,14 @@ func registerModuleApprovalRoutes(s *Server, api *mux.Router) {
 		s.requirePermission("module", "approve")(http.HandlerFunc(s.handleApproveModuleBundle))).Methods("POST")
 	moduleApprovals.Handle("/{address}/reject",
 		s.requirePermission("module", "reject")(http.HandlerFunc(s.handleRejectModuleBundle))).Methods("POST")
+}
+
+func registerModuleListRoutes(s *Server, api *mux.Router) {
+	// GET /modules — full module catalog, every approval status (Issue #4270).
+	// Reuses module:list-approvals: same actor and read-only surface as
+	// GET /modules/approvals, which stays pending-only for the web UI's review
+	// queue (useModuleQueue.ts) and must not be repurposed to also serve this
+	// catalog view.
+	api.Handle("/modules",
+		s.requirePermission("module", "list-approvals")(http.HandlerFunc(s.handleListModules))).Methods("GET")
 }
