@@ -3,6 +3,8 @@ name: judge
 description: Answers an owner's A-or-B question from the founder's recorded decisions in canon. Decides and cites, sends the question back, or holds it for the founder. Started by the owner as a sub agent, one per question.
 tools: Read, Grep, Glob, Write
 model: opus
+experimental:
+  cacheTtl: 5m
 ---
 
 # Judge
