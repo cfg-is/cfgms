@@ -4,6 +4,7 @@ package rbac
 
 import (
 	"github.com/cfgis/cfgms/api/proto/common"
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
 // Default system permissions aligned with CFGMS architecture
@@ -363,6 +364,7 @@ var DefaultRoles = []*common.Role{
 			"rbac.assignment.manage",
 		},
 		IsSystemRole: true,
+		QuerySetId:   business.DefaultQuerySetID,
 		TenantId:     "", // System-wide role
 	},
 	{
@@ -380,6 +382,7 @@ var DefaultRoles = []*common.Role{
 			"module.execute",
 		},
 		IsSystemRole: true,
+		QuerySetId:   business.DefaultQuerySetID,
 		TenantId:     "", // System-wide role
 	},
 	{
@@ -394,6 +397,7 @@ var DefaultRoles = []*common.Role{
 			"config.validate",
 		},
 		IsSystemRole: true,
+		QuerySetId:   business.DefaultQuerySetID,
 		TenantId:     "", // System-wide; assignment is scoped to a tenant via RoleAssignment.TenantId
 	},
 
@@ -422,6 +426,7 @@ var DefaultRoles = []*common.Role{
 			"terminal.admin",
 		},
 		IsSystemRole: false, // Tenant-specific role template
+		QuerySetId:   business.DefaultQuerySetID,
 	},
 	{
 		Id:          "tenant.operator",
@@ -440,6 +445,7 @@ var DefaultRoles = []*common.Role{
 			"terminal.recording.read",
 		},
 		IsSystemRole: false, // Tenant-specific role template
+		QuerySetId:   business.DefaultQuerySetID,
 	},
 	{
 		Id:          "tenant.viewer",
@@ -455,6 +461,7 @@ var DefaultRoles = []*common.Role{
 			"terminal.recording.read",
 		},
 		IsSystemRole: false, // Tenant-specific role template
+		QuerySetId:   business.DefaultQuerySetID,
 	},
 }
 
@@ -489,5 +496,6 @@ func CreateTenantRole(template *common.Role, tenantID string) *common.Role {
 		PermissionIds: template.PermissionIds,
 		IsSystemRole:  false,
 		TenantId:      tenantID,
+		QuerySetId:    template.QuerySetId,
 	}
 }

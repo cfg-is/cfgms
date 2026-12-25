@@ -357,20 +357,16 @@ func decodeTriggerJSON(body []byte, out any) error {
 // readTriggerErrorBody returns the filtered, trimmed start of an error body, marked when it is cut at limit bytes.
 func readTriggerErrorBody(r io.Reader, limit int64) string {
 	body, _ := io.ReadAll(io.LimitReader(r, limit+1))
-	cut := int64(len(body)) > limit
-	if cut {
-		body = body[:limit]
-	}
-	text := triggerText(strings.TrimSpace(string(body)))
-	if cut {
+	text := triggerText(strings.TrimSpace(cutText(string(body), int(limit))))
+	if int64(len(body)) > limit {
 		text += " [truncated]"
 	}
 	return text
 }
 
 // triggerText returns s with control characters, bidi and other invisible format characters replaced
-// by '?': a name carrying U+202E can visually reorder the rest of a table row, and sanitizeTerminal
-// leaves format characters alone.
+// by '?': sanitizeTerminal replaces the control and bidirectional characters, and this adds the other
+// format characters and the Unicode line separators.
 func triggerText(s string) string {
 	return strings.Map(func(r rune) rune {
 		if unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp) {

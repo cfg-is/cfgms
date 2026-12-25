@@ -315,7 +315,7 @@ func triggerRunResult(executionID, reason, detail string) string {
 	}
 	result := "failed: " + triggerCodeSentence(reason, "")
 	if detail != "" {
-		result += ": " + triggerText(truncateRunes(detail, maxWorkflowErrorText))
+		result += ": " + triggerText(cutText(detail, maxWorkflowErrorText))
 	}
 	if executionID != "" {
 		result += " (execution " + triggerText(executionID) + ")"
@@ -549,7 +549,7 @@ func triggerStatusReasonRows(t triggerRecord) [][]string {
 	if t.StatusReason == "" {
 		return nil
 	}
-	return [][]string{{"status_reason:", triggerText(truncateRunes(t.StatusReason, maxWorkflowErrorText))}}
+	return [][]string{{"status_reason:", triggerText(cutText(t.StatusReason, maxWorkflowErrorText))}}
 }
 
 // triggerSetChanges is the fields set changes, encoded, keyed by their JSON name.
