@@ -191,12 +191,20 @@ func TestRunSignature_RunReadOfADeletedSignerHasTheIDOnly(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, f.srv.secretStore.DeleteSecret(t.Context(), accountStorageTenant(acct.TenantID)+"/"+accountStoreKey(acct.Username)))
 
+	assertNotNamed := func(node string) {
+		t.Helper()
+		assert.Nil(t, f.signerNameFor(t, wfEditor("rsig-accounts", publishTenant, "account:get"), runID), node)
+		assert.Nil(t, f.signerNameFor(t, wfEditor(f.tech.ID, publishTenant), runID), "%s: also for the signer's own ID", node)
+	}
+	f.srv.mu.Lock()
+	f.srv.accounts[acct.Username] = acct
+	f.srv.mu.Unlock()
+	assertNotNamed("a node that still caches the account")
+
 	f.srv.mu.Lock()
 	delete(f.srv.accounts, acct.Username) // as the account delete does
 	f.srv.mu.Unlock()
-
-	assert.Nil(t, f.signerNameFor(t, wfEditor("rsig-accounts", publishTenant, "account:get"), runID))
-	assert.Nil(t, f.signerNameFor(t, wfEditor(f.tech.ID, publishTenant), runID), "also for the signer's own ID")
+	assertNotNamed("the node that deleted the account")
 }
 
 // A root-scope caller learns the name of a client tenant's account only inside a crossing

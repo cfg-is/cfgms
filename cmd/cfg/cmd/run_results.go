@@ -134,12 +134,18 @@ func drivesTerminal(r rune) bool {
 // terminalSafeText is s with Windows line ends as plain ones and every other character
 // that drives the terminal replaced by '?'.
 func terminalSafeText(s string) string {
+	return maskTerminalControls(strings.ReplaceAll(s, "\r\n", "\n"), "")
+}
+
+// maskTerminalControls is s with every character that drives the terminal, except those
+// in keep, replaced by '?'.
+func maskTerminalControls(s, keep string) string {
 	return strings.Map(func(r rune) rune {
-		if drivesTerminal(r) {
+		if drivesTerminal(r) && !strings.ContainsRune(keep, r) {
 			return '?'
 		}
 		return r
-	}, strings.ReplaceAll(s, "\r\n", "\n"))
+	}, s)
 }
 
 // writeTerminalSafeJSON writes v as indented JSON. encoding/json leaves DEL, the C1

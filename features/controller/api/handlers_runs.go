@@ -1169,10 +1169,11 @@ func newRunView(run *controllerrun.RunRecord) runView {
 // runSignerName is the username of the account that signed run, for a caller who could
 // learn it without this read: the signer, or a caller GET /api/v1/accounts/{username}
 // would answer for that account (mayReadAccountsNow, accountReadableBy). It is empty for
-// every other caller, for a run no person signed, for an account that no longer exists
-// and when the account could not be read; the run read itself never fails on it. Clients
-// poll this read, so the account is read as the session check reads it (getAccountByID:
-// one tenant's records when the account is cached), not from the whole store.
+// every other caller, for a run no person signed, for an account the durable store no
+// longer holds (also when this node still caches it) and when the account could not be
+// read; the run read itself never fails on it. Clients poll this read, so the account is
+// read as the session check reads it (lookupAccountByID: one tenant's records when the
+// account is cached), not from the whole store.
 func (s *Server) runSignerName(r *http.Request, run *controllerrun.RunRecord) string {
 	const route = "GET /api/v1/runs/{run_id}"
 	signer := run.SignedBy()
@@ -1184,13 +1185,13 @@ func (s *Server) runSignerName(r *http.Request, run *controllerrun.RunRecord) st
 	if !self && !s.mayReadAccountsNow(r, principal) {
 		return ""
 	}
-	acct, err := s.getAccountByID(r.Context(), signer)
+	acct, stored, err := s.lookupAccountByID(r.Context(), signer)
 	if err != nil {
 		s.logger.Warn("Signer's account could not be read; the run is returned without the name",
 			"error", logging.SanitizeLogValue(err.Error()))
 		return ""
 	}
-	if acct == nil || (!self && !s.accountReadableBy(r, acct, route)) {
+	if acct == nil || !stored || (!self && !s.accountReadableBy(r, acct, route)) {
 		return ""
 	}
 	return acct.Username

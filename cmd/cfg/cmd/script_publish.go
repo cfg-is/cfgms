@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -109,9 +110,10 @@ own tenant (POST /api/v1/scripts/{id}/versions). Needs script:publish and one ta
 
 Before the tap, cfg prints what you confirm: the script, its version, shell,
 platforms and parameters, the content size, whether it is signed, and the SHA-256
-of the request body, which the confirmation page in the browser shows too. The
-content and the signature are never printed. The file is stored byte for byte; it
-must be valid UTF-8 and at most 1 MiB.
+of the request body. The confirmation page in the browser shows the first 16
+characters of that SHA-256, and all of it when you point at them. The content and
+the signature are never printed. The file is stored byte for byte; it must be valid
+UTF-8 and at most 1 MiB.
 
 A stored version never changes. The same publish again, with the same files, leaves
 the stored version as it is and exits 0; your publish of it is still recorded. Other
@@ -472,17 +474,15 @@ func (p *scriptPublication) signatureText() string {
 }
 
 // describeScriptParameter is one parameter with every field that is set. Free text is
-// quoted, so no value reads as another field.
+// quoted, the name and the text in a default too, so no value reads as another field.
 func describeScriptParameter(p scriptmodule.ScriptParameter) string {
 	need := "optional"
 	if p.Required {
 		need = "required"
 	}
 	parts := []string{fmt.Sprintf("type %q", p.Type), need}
-	if text, ok := p.Default.(string); ok {
-		parts = append(parts, fmt.Sprintf("default %q", text))
-	} else if p.Default != nil {
-		parts = append(parts, fmt.Sprintf("default %v", p.Default))
+	if p.Default != nil {
+		parts = append(parts, "default "+describeParameterDefault(p.Default))
 	}
 	if len(p.AllowedValues) > 0 {
 		parts = append(parts, fmt.Sprintf("allowed values %q", p.AllowedValues))
@@ -493,5 +493,20 @@ func describeScriptParameter(p scriptmodule.ScriptParameter) string {
 	if p.Description != "" {
 		parts = append(parts, fmt.Sprintf("description %q", p.Description))
 	}
-	return p.Name + " (" + strings.Join(parts, ", ") + ")"
+	return fmt.Sprintf("%q (%s)", p.Name, strings.Join(parts, ", "))
+}
+
+// describeParameterDefault is a default as one value: a string quoted, everything else as
+// JSON, which quotes the text inside an array or object.
+func describeParameterDefault(value any) string {
+	if text, ok := value.(string); ok {
+		return strconv.Quote(text)
+	}
+	var b strings.Builder
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false) // a person reads this: "a<b>&c", not "a\u003cb\u003e\u0026c"
+	if err := enc.Encode(value); err != nil {
+		return strconv.Quote(fmt.Sprint(value))
+	}
+	return strings.TrimSuffix(b.String(), "\n")
 }
