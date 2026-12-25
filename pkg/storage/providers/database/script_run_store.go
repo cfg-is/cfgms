@@ -47,11 +47,11 @@ func nullJSON(b []byte) interface{} {
 
 const scriptRunColumns = `run_id, tenant_id, created_by, created_at, status, filter_json,
 	script_ref, inline_content, shell, job_count, completed_jobs, failed_jobs, kind, action_json,
-	script_version, script_hash, script_version_requested, workflow_execution_id, workflow_name`
+	script_version, script_hash, script_version_requested, workflow_execution_id, workflow_name, signature_kind`
 
 const scriptRunJobColumns = `job_id, run_id, device_id, execution_id, status,
 	created_at, completed_at, output, stderr, exit_code, result_code, dispatched_at,
-	script_version, script_hash`
+	script_version, script_hash, api_access_withheld`
 
 // runKindOrScript normalises the empty kind to the script default.
 func runKindOrScript(kind string) string {
@@ -64,11 +64,12 @@ func runKindOrScript(kind string) string {
 // CreateRun implements business.ScriptRunStore.
 func (s *DatabaseScriptRunStore) CreateRun(ctx context.Context, r *business.ScriptRun) error {
 	_, err := s.db.ExecContext(ctx, `INSERT INTO cfgms_script_runs (`+scriptRunColumns+`)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)`,
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)`,
 		r.RunID, r.TenantID, r.CreatedBy, r.CreatedAt.UTC(), r.Status, nullJSON(r.FilterJSON),
 		r.ScriptRef, r.InlineContent, r.Shell, r.JobCount, r.CompletedJobs, r.FailedJobs,
 		runKindOrScript(r.Kind), nullJSON(r.ActionJSON),
-		r.ScriptVersion, r.ScriptHash, r.ScriptVersionRequested, r.WorkflowExecutionID, r.WorkflowName)
+		r.ScriptVersion, r.ScriptHash, r.ScriptVersionRequested, r.WorkflowExecutionID, r.WorkflowName,
+		r.SignatureKind)
 	if err != nil {
 		return fmt.Errorf("database: create script run: %w", err)
 	}
@@ -83,11 +84,11 @@ func (s *DatabaseScriptRunStore) CreateJob(ctx context.Context, j *business.Scri
 	}
 	_, err := s.db.ExecContext(ctx, `INSERT INTO cfgms_script_run_jobs
 		(job_id, run_id, device_id, execution_id, status, created_at, completed_at, output, stderr, exit_code,
-		 result_code, dispatched_at, script_version, script_hash)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+		 result_code, dispatched_at, script_version, script_hash, api_access_withheld)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
 		j.JobID, j.RunID, j.DeviceID, j.ExecutionID, j.Status, j.CreatedAt.UTC(), completedAt,
 		j.Output, j.Stderr, j.ExitCode, j.ResultCode, nullTime(j.DispatchedAt),
-		j.ScriptVersion, j.ScriptHash)
+		j.ScriptVersion, j.ScriptHash, j.APIAccessWithheld)
 	if err != nil {
 		return fmt.Errorf("database: create script run job: %w", err)
 	}
@@ -100,7 +101,7 @@ func scanScriptRun(row rowScanner) (*business.ScriptRun, error) {
 	if err := row.Scan(&r.RunID, &r.TenantID, &r.CreatedBy, &r.CreatedAt, &r.Status, &filter,
 		&r.ScriptRef, &r.InlineContent, &r.Shell, &r.JobCount, &r.CompletedJobs, &r.FailedJobs,
 		&r.Kind, &action, &r.ScriptVersion, &r.ScriptHash, &r.ScriptVersionRequested,
-		&r.WorkflowExecutionID, &r.WorkflowName); err != nil {
+		&r.WorkflowExecutionID, &r.WorkflowName, &r.SignatureKind); err != nil {
 		return nil, err
 	}
 	if filter.Valid {
@@ -162,7 +163,7 @@ func scanScriptRunJob(row rowScanner) (*business.ScriptRunJob, error) {
 	var completedAt, dispatchedAt sql.NullTime
 	if err := row.Scan(&j.JobID, &j.RunID, &j.DeviceID, &j.ExecutionID, &j.Status,
 		&j.CreatedAt, &completedAt, &j.Output, &j.Stderr, &j.ExitCode, &j.ResultCode, &dispatchedAt,
-		&j.ScriptVersion, &j.ScriptHash); err != nil {
+		&j.ScriptVersion, &j.ScriptHash, &j.APIAccessWithheld); err != nil {
 		return nil, err
 	}
 	if completedAt.Valid {
@@ -205,7 +206,7 @@ func (s *DatabaseScriptRunStore) ListRunJobs(ctx context.Context, runID string) 
 // jobColumnsQualified is scriptRunJobColumns prefixed for the jobs/runs join.
 const jobColumnsQualified = `j.job_id, j.run_id, j.device_id, j.execution_id, j.status,
 	j.created_at, j.completed_at, j.output, j.stderr, j.exit_code, j.result_code, j.dispatched_at,
-	j.script_version, j.script_hash`
+	j.script_version, j.script_hash, j.api_access_withheld`
 
 func nullTime(t *time.Time) interface{} {
 	if t == nil {
@@ -297,6 +298,44 @@ func (s *DatabaseScriptRunStore) ClearJobSent(ctx context.Context, jobID string,
 		WHERE job_id = $1 AND status = 'pending' AND dispatched_at = $2`, jobID, at.UTC())
 	if err != nil {
 		return false, fmt.Errorf("database: clear script run job sent: %w", err)
+	}
+	return rowsChanged(res)
+}
+
+// RecordJobWithheldCommand implements business.ScriptRunStore. Every SET
+// expression reads the row as it was before the update, so the replaced command
+// becomes the previous one.
+func (s *DatabaseScriptRunStore) RecordJobWithheldCommand(ctx context.Context, jobID, commandID string) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE cfgms_script_run_jobs
+		SET api_access_prev_command = api_access_command, api_access_command = $1
+		WHERE job_id = $2 AND status = 'pending' AND api_access_command <> $1`, commandID, jobID)
+	if err != nil {
+		return false, fmt.Errorf("database: record script run job withheld command: %w", err)
+	}
+	return rowsChanged(res)
+}
+
+// RestoreJobWithheldCommand implements business.ScriptRunStore.
+func (s *DatabaseScriptRunStore) RestoreJobWithheldCommand(ctx context.Context, jobID, commandID string) (bool, error) {
+	if commandID == "" {
+		return false, nil
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE cfgms_script_run_jobs
+		SET api_access_command = api_access_prev_command, api_access_prev_command = ''
+		WHERE job_id = $1 AND status = 'pending' AND api_access_command = $2`, jobID, commandID)
+	if err != nil {
+		return false, fmt.Errorf("database: restore script run job withheld command: %w", err)
+	}
+	return rowsChanged(res)
+}
+
+// SettleJobAPIAccess implements business.ScriptRunStore.
+func (s *DatabaseScriptRunStore) SettleJobAPIAccess(ctx context.Context, jobID, reportingCommandID string) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE cfgms_script_run_jobs
+		SET api_access_withheld = ($1::text <> '' AND (api_access_command = $1::text OR api_access_prev_command = $1::text))
+		WHERE job_id = $2 AND status = 'pending'`, reportingCommandID, jobID)
+	if err != nil {
+		return false, fmt.Errorf("database: settle script run job API access: %w", err)
 	}
 	return rowsChanged(res)
 }

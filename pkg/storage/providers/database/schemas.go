@@ -933,7 +933,8 @@ func (s DatabaseSchemas) CreateScriptRunTables(ctx context.Context, db schemaExe
 			script_hash    TEXT NOT NULL DEFAULT '',
 			script_version_requested TEXT NOT NULL DEFAULT '',
 			workflow_execution_id TEXT NOT NULL DEFAULT '',
-			workflow_name TEXT NOT NULL DEFAULT ''
+			workflow_name TEXT NOT NULL DEFAULT '',
+			signature_kind TEXT NOT NULL DEFAULT ''
 		);`,
 		// Migration for tables created before steward actions (Issue #4625): existing
 		// rows take the 'script' default.
@@ -945,6 +946,9 @@ func (s DatabaseSchemas) CreateScriptRunTables(ctx context.Context, db schemaExe
 		// A run started by a workflow script step names its execution (Epic #6900).
 		"ALTER TABLE cfgms_script_runs ADD COLUMN IF NOT EXISTS workflow_execution_id TEXT NOT NULL DEFAULT '';",
 		"ALTER TABLE cfgms_script_runs ADD COLUMN IF NOT EXISTS workflow_name TEXT NOT NULL DEFAULT '';",
+		// A person's signed run now records the kind of its signature (Epic #6900);
+		// existing rows read empty (no signature recorded).
+		"ALTER TABLE cfgms_script_runs ADD COLUMN IF NOT EXISTS signature_kind TEXT NOT NULL DEFAULT '';",
 		"CREATE INDEX IF NOT EXISTS idx_script_runs_tenant_created ON cfgms_script_runs(tenant_id, created_at DESC);",
 		`CREATE TABLE IF NOT EXISTS cfgms_script_run_jobs (
 			job_id       TEXT PRIMARY KEY,
@@ -966,6 +970,9 @@ func (s DatabaseSchemas) CreateScriptRunTables(ctx context.Context, db schemaExe
 		"ALTER TABLE cfgms_script_run_jobs ADD COLUMN IF NOT EXISTS dispatched_at TIMESTAMP WITH TIME ZONE;",
 		"ALTER TABLE cfgms_script_run_jobs ADD COLUMN IF NOT EXISTS script_version TEXT NOT NULL DEFAULT '';",
 		"ALTER TABLE cfgms_script_run_jobs ADD COLUMN IF NOT EXISTS script_hash TEXT NOT NULL DEFAULT '';",
+		"ALTER TABLE cfgms_script_run_jobs ADD COLUMN IF NOT EXISTS api_access_withheld BOOLEAN NOT NULL DEFAULT FALSE;",
+		"ALTER TABLE cfgms_script_run_jobs ADD COLUMN IF NOT EXISTS api_access_command TEXT NOT NULL DEFAULT '';",
+		"ALTER TABLE cfgms_script_run_jobs ADD COLUMN IF NOT EXISTS api_access_prev_command TEXT NOT NULL DEFAULT '';",
 		"CREATE INDEX IF NOT EXISTS idx_script_run_jobs_run_id ON cfgms_script_run_jobs(run_id);",
 		"CREATE INDEX IF NOT EXISTS idx_script_run_jobs_open ON cfgms_script_run_jobs(status) WHERE status IN ('pending', 'dispatched');",
 		`CREATE TABLE IF NOT EXISTS cfgms_execution_grants (

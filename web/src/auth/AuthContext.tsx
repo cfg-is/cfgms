@@ -137,12 +137,14 @@ function storeExpiry(ms: number | null): void {
  * signedOut — fresh visit (mockup "signin" state)
  * invalid   — last login attempt was rejected (mockup "invalid"/"no passkey" state)
  * expired   — a plain 401 dropped the session (mockup "expired" state)
+ * paused    — the controller is pausing changes: it refused to check the session or
+ *             to sign in, so it is not known whether a session is still live
  * signedIn  — authenticated
  *
  * Step-up is NOT a new AuthStatus value: the operator remains 'signedIn'
  * while the step-up modal is visible, because their existing session is intact.
  */
-export type AuthStatus = 'signedOut' | 'invalid' | 'expired' | 'signedIn'
+export type AuthStatus = 'signedOut' | 'invalid' | 'expired' | 'paused' | 'signedIn'
 
 export interface AuthValue {
   status: AuthStatus
@@ -166,7 +168,11 @@ export interface AuthValue {
    * starts a usernameless (discoverable) ceremony. Resolves true on success.
    */
   login: (username?: string, signal?: AbortSignal) => Promise<boolean>
-  logout: () => Promise<void>
+  /**
+   * End the session. Resolves true once signed out; false, with the state
+   * unchanged, when the controller is pausing changes and refused the logout.
+   */
+  logout: () => Promise<boolean>
 }
 
 const AuthContext = createContext<AuthValue | null>(null)
@@ -238,7 +244,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     // Through apiFetch: a plain 401 takes the session-expired path above, a
     // valid session fires onSessionConfirmed.
     let cancelled = false
-    function sessionUnconfirmed() {
+    function sessionUnconfirmed(next: AuthStatus) {
       // The session could not be read (server error, network failure, a body
       // without a principal): never treat the caller as signed in without
       // knowing who they are.
@@ -247,7 +253,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       probingRef.current = false
       setProbing(false)
       setPrincipal(null)
-      setStatus('signedOut')
+      setStatus(next)
     }
     fetchWebSession().then(
       (result) => {
@@ -266,10 +272,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           storeExpiry(result.expiresAt)
           setStatus('signedIn')
         } else if (result.status !== 401) {
-          sessionUnconfirmed()
+          sessionUnconfirmed(result.paused ? 'paused' : 'signedOut')
         }
       },
-      sessionUnconfirmed,
+      () => sessionUnconfirmed('signedOut'),
     )
     return () => {
       cancelled = true
@@ -289,7 +295,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const beginResult = await passkeyLoginBeginRequest(username)
     if (!beginResult.ok || beginResult.options === undefined) {
       setPrincipal(null)
-      setStatus('invalid')
+      setStatus(beginResult.paused ? 'paused' : 'invalid')
       return false
     }
 
@@ -347,12 +353,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       return true
     }
     setPrincipal(null)
-    setStatus('invalid')
+    setStatus(result.paused ? 'paused' : 'invalid')
     return false
   }, [])
 
   const logout = useCallback(async () => {
-    await logoutRequest()
+    if (!(await logoutRequest())) return false
     loginSucceededRef.current = false
     setPrincipal(null)
     setExpiresAt(null)
@@ -363,6 +369,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     sessionEstablishedRef.current = false
     probingRef.current = false
     setProbing(false)
+    return true
   }, [])
 
   const value = useMemo(

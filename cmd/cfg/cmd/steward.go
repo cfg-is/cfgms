@@ -206,7 +206,19 @@ authenticator --authenticator names instead. cfg checks the envelope the
 controller built before signing it, and prints any script default it also covers.
 
 --target selects stewards inside the run tenant: your own, or the one --tenant
-names. It never names a tenant itself. A --param value is used as given; a
+names. It never names a tenant itself. The controller names the run tenant when
+cfg reads the script's run state; the preview, the confirm count, the stewards cfg
+signs for and the --json entries are that tenant's stewards only. Matched stewards
+of other tenants (for example a client tenant below yours) are left out: cfg prints
+on stderr how many, and that --tenant <tenant> runs the script there. When no
+steward of the run tenant matches, cfg refuses before anything runs, with the same
+hint. A device of another tenant that --target names by id (id:, or a bare steward
+ID) is not left out: the controller refuses a run that names one, so cfg refuses it
+before the confirm and before anything runs, says how many named devices belong to
+another tenant, and that --tenant <tenant>, or leaving them out of --target, runs
+it. A controller that does not name the run tenant leaves, without --tenant, the
+preview unfiltered and these refusals to the controller; with --tenant cfg keeps
+the matches whose tenant ID is the --tenant value as given. A --param value is used as given; a
 parameter you do not give is filled per device from its DNA binding, then its
 dna_path, then its default.
 
@@ -1798,6 +1810,31 @@ type runRecord struct {
 	// step started the run; both are empty on every other run.
 	WorkflowExecutionID string `json:"workflow_execution_id"`
 	WorkflowName        string `json:"workflow_name"`
+
+	// SignatureKind ("passkey" or "certificate") and SignedBy name the kind and
+	// the account of a person's signature over the run; both are empty on every
+	// other run.
+	SignatureKind string `json:"signature_kind"`
+	SignedBy      string `json:"signed_by"`
+}
+
+// runSignedLine is the line run-status and run-result print for a run a person
+// signed: "Signed by <account> with a passkey" or "... with a certificate". A
+// kind this CLI does not know is printed quoted. It is empty for every other run.
+func runSignedLine(run *runRecord) string {
+	if run.SignatureKind == "" || run.SignedBy == "" {
+		return ""
+	}
+	var with string
+	switch run.SignatureKind {
+	case "passkey":
+		with = "a passkey"
+	case "certificate":
+		with = "a certificate"
+	default:
+		with = fmt.Sprintf("a signature of kind %q", run.SignatureKind)
+	}
+	return fmt.Sprintf("Signed by %s with %s", escapeControl(run.SignedBy), with)
 }
 
 // runJobRecord mirrors the fields returned by GET /api/v1/runs/{run_id}/jobs.
@@ -1816,6 +1853,9 @@ type runJobRecord struct {
 	ResultDetail string `json:"result_detail,omitempty"`
 	// Stderr is the job's standard error, as the steward reported it.
 	Stderr string `json:"stderr,omitempty"`
+	// Note is what the controller says about how the script ran (for example
+	// that it ran without cfg API access on a locked steward).
+	Note string `json:"note,omitempty"`
 
 	ScriptVersion string `json:"script_version"`
 	ScriptHash    string `json:"script_hash"`
@@ -1875,7 +1915,7 @@ func runRunScript(_ *cobra.Command, _ []string) error {
 		return runWorkflowNotRunnable(st, stewardRunScript, stewardRunVersion, stewardRunTenant)
 	}
 
-	matches, err := resolveRunScriptTargets(client)
+	matches, err := resolveRunScriptTargets(client, st.RunTenant)
 	if err != nil {
 		return err
 	}
@@ -2324,9 +2364,10 @@ func execJobsError(matches []StewardInfo, jobByDevice map[string]runJobRecord) e
 // result_detail when it words that code. It does not mean that the command did not
 // run: a "no_result" job may have run, and for an "expired" one the controller only
 // has no record of a send.
-// Strings are passed as the controller sent them, neither altered nor truncated.
+// A job with a note carries it as note. Strings are passed as the controller sent
+// them, neither altered nor truncated.
 func execJobPayload(job runJobRecord) map[string]interface{} {
-	return map[string]interface{}{
+	payload := map[string]interface{}{
 		"exit_code":     job.ExitCode,
 		"output":        job.Output,
 		"stderr":        job.Stderr,
@@ -2334,6 +2375,10 @@ func execJobPayload(job runJobRecord) map[string]interface{} {
 		"result_code":   job.ResultCode,
 		"result_detail": job.ResultDetail,
 	}
+	if job.Note != "" {
+		payload["note"] = job.Note
+	}
+	return payload
 }
 
 // printExecJob prints one steward's host-prefixed block of exec on stdout and
@@ -2352,13 +2397,15 @@ func printExecJob(key string, job runJobRecord) {
 // execJobResultLine is the line under a steward's header. A job the controller
 // ended itself prints its result as run-result does (jobResultCell) in place of
 // an exit code it never had, and a job cancelled without a result code says
-// so; any other job prints its exit code.
+// so; any other job prints its exit code, followed by its note when it has one.
 func execJobResultLine(job runJobRecord) string {
 	switch {
 	case job.ResultCode != "" || job.ResultDetail != "":
 		return "Result: " + jobResultCell(job)
 	case job.Status == "cancelled":
 		return "Result: cancelled"
+	case job.Note != "":
+		return fmt.Sprintf("Exit code: %d (%s)", job.ExitCode, sanitizeTerminal(job.Note))
 	default:
 		return fmt.Sprintf("Exit code: %d", job.ExitCode)
 	}
@@ -2428,6 +2475,9 @@ func runRunStatus(_ *cobra.Command, args []string) error {
 	if run.WorkflowExecutionID != "" {
 		fmt.Printf("Workflow:  %s (execution %s)\n", escapeControl(run.WorkflowName), escapeControl(run.WorkflowExecutionID))
 	}
+	if line := runSignedLine(run); line != "" {
+		fmt.Println(line)
+	}
 	return nil
 }
 
@@ -2443,12 +2493,20 @@ func runRunResult(_ *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to create API client: %w", err)
 	}
 
-	jobs, err := fetchRunJobs(context.Background(), client, runID)
+	ctx := context.Background()
+	run, err := fetchRunRecord(ctx, client, runID)
+	if err != nil {
+		return err
+	}
+	jobs, err := fetchRunJobs(ctx, client, runID)
 	if err != nil {
 		return err
 	}
 	jobs = filterJobsByDevice(jobs, stewardRunResultDevice)
 
+	if line := runSignedLine(run); line != "" {
+		fmt.Println(line)
+	}
 	if len(jobs) == 0 {
 		fmt.Println("No jobs found.")
 		return nil
@@ -2511,9 +2569,11 @@ func anyJobHasResultCode(jobs []runJobRecord) bool {
 	return false
 }
 
+// anyJobHasResultDetail reports whether a job carries the controller's words for
+// its result: a result_detail or a note.
 func anyJobHasResultDetail(jobs []runJobRecord) bool {
 	for _, j := range jobs {
-		if j.ResultDetail != "" {
+		if j.ResultDetail != "" || j.Note != "" {
 			return true
 		}
 	}
@@ -2523,10 +2583,14 @@ func anyJobHasResultDetail(jobs []runJobRecord) bool {
 // jobResultCell is a job's RESULT cell. The controller owns the operator-facing
 // text for an outcome, so its result_detail wins, with every control character
 // (ESC, tab, newline) replaced so it can neither reach the terminal nor break the
-// table. Without one, the CLI words the result code.
+// table. A job's note is shown the same way. Without either, the CLI words the
+// result code.
 func jobResultCell(j runJobRecord) string {
 	if j.ResultDetail != "" {
 		return sanitizeTerminal(j.ResultDetail)
+	}
+	if j.Note != "" {
+		return sanitizeTerminal(j.Note)
 	}
 	return jobResultText(j.ResultCode)
 }

@@ -209,6 +209,42 @@ describe('RunDetail — results', () => {
     expect(screen.queryByTestId('run-workflow-execution')).not.toBeInTheDocument()
   })
 
+  it('says who signed a person\'s run and with which kind of signature, and nothing for another run', async () => {
+    for (const [kind, words] of [
+      ['passkey', 'Signed by alice with a passkey'],
+      ['certificate', 'Signed by alice with a certificate'],
+    ]) {
+      fetchMock.mockImplementation((input) => {
+        const path = String(input)
+        if (path.endsWith('/jobs')) return Promise.resolve(json({ data: [] }))
+        return Promise.resolve(
+          json({ data: makeRun('run-signed', 'completed', { created_by: 'alice', signature_kind: kind, signed_by: 'alice' }) }),
+        )
+      })
+      renderDetail('run-signed')
+      expect(await screen.findByTestId('run-signed-by')).toHaveTextContent(words!)
+      cleanup()
+    }
+
+    stubApi({ status: 'completed', jobs: [] })
+    renderDetail()
+    await screen.findByTestId('run-status')
+    expect(screen.queryByTestId('run-signed-by')).not.toBeInTheDocument()
+  })
+
+  it('renders an HTML-looking signer as text', async () => {
+    fetchMock.mockImplementation((input) => {
+      const path = String(input)
+      if (path.endsWith('/jobs')) return Promise.resolve(json({ data: [] }))
+      return Promise.resolve(
+        json({ data: makeRun('run-signed', 'completed', { signature_kind: 'passkey', signed_by: '<b>alice</b>' }) }),
+      )
+    })
+    const { container } = renderDetail('run-signed')
+    expect(await screen.findByTestId('run-signed-by')).toHaveTextContent('Signed by <b>alice</b> with a passkey')
+    expect(container.querySelector('[data-testid="run-signed-by"] b')).toBeNull()
+  })
+
   it('shows the jobs table with per-device results in text nodes', async () => {
     stubApi({
       status: 'completed',
@@ -342,6 +378,19 @@ describe('RunDetail — results', () => {
     expect(within(rows[0]!).getByTestId('run-job-exit-code').textContent).toBe('—')
     expect(within(rows[1]!).queryByTestId('run-job-result-detail')).not.toBeInTheDocument()
     expect(screen.getAllByTestId('run-job-result-detail')).toHaveLength(1)
+  })
+
+  it("says on the device's row that the script ran without cfg API access", async () => {
+    const note = 'ran without cfg API access (steward locked)'
+    stubApi({
+      status: 'completed',
+      jobs: [makeJob({ note }), makeJob({ job_id: 'job-2', device_id: 'steward-2' })],
+    })
+    renderDetail()
+    await screen.findByTestId('run-jobs-table')
+    const rows = screen.getAllByTestId('run-job-row')
+    expect(within(rows[0]!).getByTestId('run-job-note').textContent).toBe(note)
+    expect(within(rows[1]!).queryByTestId('run-job-note')).not.toBeInTheDocument()
   })
 
   it('lets a long result detail wrap inside the status cell', async () => {

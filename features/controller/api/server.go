@@ -177,6 +177,7 @@ type Server struct {
 	membershipStore                 cluster.MembershipStore                  // Issue #2283: cluster node membership (nil when cluster not configured)
 	routingStore                    business.RoutingStore                    // Issue #3895: shared steward-routing table (ADR-031 Decision 3), consulted for the decommission drain-wait's target-node session count; nil falls back to the local registry
 	decommissionTimeout             time.Duration                            // Issue #3895: how long the decommission drain-wait polls before forcing decommission; defaults to defaultDecommissionTimeout in NewServer, overridable in tests
+	changes                         changeGate                               // closed while the database is compacted (PauseChanges)
 	clusterDraining                 atomic.Bool                              // Issue #2283: true after drain is initiated; causes /health to return 503
 	batchJobStore                   business.BatchJobStore                   // Issue #2296: durable batch-job persistence
 	batchJobExecutor                jobExecutor                              // Issue #2296: rolling-batch executor for fleet-wide updates
@@ -638,8 +639,8 @@ func newServerAuthDefense(server *Server, logger logging.Logger) *authdefense.Au
 	)
 }
 
-// loadAPIKeysAndScan loads the persisted API keys and runs the startup scans
-// over them and over stored accounts. Every failure is logged and construction
+// loadAPIKeysAndScan loads the persisted API keys, runs the startup scans over them
+// and over stored accounts, and gives stored accounts their RBAC subjects. Every failure is logged and construction
 // continues.
 func (s *Server) loadAPIKeysAndScan() {
 	// M-AUTH-1: Load existing API keys from secret store
@@ -659,6 +660,10 @@ func (s *Server) loadAPIKeysAndScan() {
 	if err := s.scanAccountsForStalePermissions(context.Background()); err != nil {
 		s.logger.Warn("Startup scan for accounts with stale permissions failed; continuing", "error", err)
 	}
+
+	// Accounts stored before they had an RBAC subject get one, so that roles can be
+	// assigned to them.
+	s.ensureStoredAccountSubjects(context.Background())
 }
 
 // seedTestAPIKeys seeds test API keys only when explicitly requested via environment variable.
@@ -919,6 +924,7 @@ func (s *Server) setupRouter() {
 	// ADR-036 Amendment 3: a script relay request reaches only permission-gated routes,
 	// on this router (public routes included), not only on the api subrouter.
 	s.router.Use(s.relayRouteGuard)
+	s.router.Use(s.changeGateMiddleware) // refuses what can change something while PauseChanges holds
 
 	// gorilla/mux's Use() middleware chain is only built for matched routes
 	// (mux.Router.Match skips it whenever MatchErr != nil), so unmatched-route 404s and

@@ -184,6 +184,24 @@ type RunRecord struct {
 	// inline command run, a steward action run and a run started by a removed route.
 	WorkflowExecutionID string `json:"workflow_execution_id,omitempty"`
 	WorkflowName        string `json:"workflow_name,omitempty"`
+
+	// SignatureKind is the kind of the person's signature over a run now of a
+	// library script, as the controller verified it when the run started:
+	// business.RunSignatureKindPasskey (a WebAuthn proof) or
+	// business.RunSignatureKindCertificate (an X.509 proof). The signer is the
+	// run's CreatedBy: the controller accepts only the starter's own credential
+	// (SignedBy). It is empty for every other run and for a run stored before the
+	// field existed. Only the kind is stored, never the signature.
+	SignatureKind string `json:"signature_kind,omitempty"`
+}
+
+// SignedBy is the account that signed the run: CreatedBy for a run that records a
+// SignatureKind, and empty for every other run.
+func (r *RunRecord) SignedBy() string {
+	if r == nil || r.SignatureKind == "" {
+		return ""
+	}
+	return r.CreatedBy
 }
 
 // JobRecord tracks the dispatch state for one steward within a run.
@@ -219,6 +237,38 @@ type JobRecord struct {
 
 	ScriptVersion string `json:"script_version,omitempty"`
 	ScriptHash    string `json:"script_hash,omitempty"`
+
+	// APIAccessWithheld records that the result the device reported came from a
+	// command that left out the cfg API scope its script version declares,
+	// because the steward was locked (Epic #6900). It is decided as the result
+	// arrives (Manager.SettleJobAPIAccess): a send records the ID of a command it
+	// sends without that scope (Manager.RecordJobAPIAccess), and the result is
+	// matched to the command whose script reported it. A job keeps only the IDs
+	// of the commands of its last two sends without that scope, so a third such
+	// send drops the first. An attempt without it that was not sent has its
+	// record undone (Manager.RestoreJobAPIAccess), but the undo does not restore
+	// the older of two commands the job kept before that attempt. A send with
+	// access records nothing, since its command ID is never among them. A
+	// command the steward reports it could not run (command_failed without
+	// script_started) matches none. JobNote words it for the device's result.
+	APIAccessWithheld bool `json:"api_access_withheld,omitempty"`
+}
+
+// APIAccessWithheldNote is what the result of a script that ran on a locked
+// steward without its declared cfg API access says.
+const APIAccessWithheldNote = "ran without cfg API access (steward locked)"
+
+// JobNote is APIAccessWithheldNote for a job whose device reported the result of
+// a script it ran from a command sent without the script's declared cfg API
+// access (APIAccessWithheld), and empty for every other job: one not finished
+// yet, one the controller ended with a result code, and one whose command the
+// steward could not run never claims the script ran.
+func JobNote(job *JobRecord) string {
+	if job == nil || !job.APIAccessWithheld || job.ResultCode != "" ||
+		(job.Status != JobStatusCompleted && job.Status != JobStatusFailed) {
+		return ""
+	}
+	return APIAccessWithheldNote
 }
 
 // ExecutionGrant records a per-execution API access grant created at dispatch time.
@@ -308,6 +358,12 @@ type RunStore interface {
 	// decides which job the sweep closes.
 	ListOpenScriptJobs(createdBefore time.Time) ([]*JobRecord, error)
 
+	// RecordJobWithheldCommand, RestoreJobWithheldCommand and SettleJobAPIAccess
+	// are business.ScriptRunStore's methods of the same names (Epic #6900).
+	RecordJobWithheldCommand(jobID, commandID string) (changed bool, err error)
+	RestoreJobWithheldCommand(jobID, commandID string) (changed bool, err error)
+	SettleJobAPIAccess(jobID, reportingCommandID string) (pending bool, err error)
+
 	// Grant management for zero-trust script API access (Issue #1675).
 
 	// CreateExecutionGrant records a JIT grant keyed on (deviceID, executionID).
@@ -339,15 +395,14 @@ type RunStore interface {
 // RunStoreSQL is the SQLite-backed implementation of RunStore.
 // Call Init before any other method — it creates tables and indexes idempotently.
 type RunStoreSQL struct {
-	db                *sql.DB
-	compactMaxBytes   int64
-	tooLargeToCompact bool // eraseReplaced only
+	db        *sql.DB
+	compactor compactor // eraseReplaced only
 }
 
 // NewRunStoreSQL creates a RunStoreSQL that uses db for persistence.
 // The caller must call Init before any other method.
 func NewRunStoreSQL(db *sql.DB) *RunStoreSQL {
-	return &RunStoreSQL{db: db, compactMaxBytes: defaultCompactMaxBytes}
+	return &RunStoreSQL{db: db, compactor: newCompactor()}
 }
 
 // NewRunStoreSQLFromDSN opens a SQLite database at dsn through sqlitefile.Open and
@@ -386,7 +441,8 @@ CREATE TABLE IF NOT EXISTS script_runs (
     script_hash    TEXT,
     script_version_requested TEXT,
     workflow_execution_id TEXT,
-    workflow_name TEXT
+    workflow_name TEXT,
+    signature_kind TEXT NOT NULL DEFAULT ''
 );`
 	const createJobs = `
 CREATE TABLE IF NOT EXISTS script_run_jobs (
@@ -403,7 +459,10 @@ CREATE TABLE IF NOT EXISTS script_run_jobs (
     result_code   TEXT,
     dispatched_at DATETIME,
     script_version TEXT,
-    script_hash    TEXT
+    script_hash    TEXT,
+    api_access_withheld INTEGER NOT NULL DEFAULT 0,
+    api_access_command TEXT NOT NULL DEFAULT '',
+    api_access_prev_command TEXT NOT NULL DEFAULT ''
 );`
 	const createJobsIndex = `
 CREATE INDEX IF NOT EXISTS idx_srj_run_id ON script_run_jobs(run_id);`
@@ -421,22 +480,9 @@ CREATE TABLE IF NOT EXISTS execution_grants (
 );`
 	const createGrantsIndex = `
 CREATE INDEX IF NOT EXISTS idx_eg_device ON execution_grants(device_id, execution_id);`
-	// script_run_text_erase has one row while the database file still has to be compacted
-	// (eraseReplaced), script_run_text_replaced when something was replaced since that
-	// last began. The SQLite provider's schema (pkg/storage/providers/sqlite) repeats both
-	// definitions for its trigger store; they must stay the same.
-	const createTextErase = `
-CREATE TABLE IF NOT EXISTS script_run_text_erase (
-    id        INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
-    compacted INTEGER NOT NULL
-);`
-	const createTextReplaced = `
-CREATE TABLE IF NOT EXISTS script_run_text_replaced (
-    id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1)
-);`
-
-	for _, stmt := range []string{createRuns, createJobs, createJobsIndex, createGrants, createGrantsIndex,
-		createTextErase, createTextReplaced} {
+	statements := append([]string{createRuns, createJobs, createJobsIndex, createGrants, createGrantsIndex, sqlitefile.EraseTablesDDL},
+		sqlitefile.EraseTriggersDDL("script_runs", "run_id", "inline_content", business.SealedScriptRunTextPrefix)...)
+	for _, stmt := range statements {
 		if _, err := s.db.Exec(stmt); err != nil {
 			return fmt.Errorf("run store init: %w", err)
 		}
@@ -461,8 +507,9 @@ CREATE TABLE IF NOT EXISTS script_run_text_replaced (
 
 // migrateJobColumns adds the columns script_run_jobs gained after its first
 // release when they are missing: output/stderr/exit_code (Issue #1995) and the
-// steward-action result_code/dispatched_at (Issue #4625), and the pinned
-// script_version/script_hash.
+// steward-action result_code/dispatched_at (Issue #4625), the pinned
+// script_version/script_hash, and api_access_withheld with the withheld
+// commands api_access_command/api_access_prev_command (Epic #6900).
 func (s *RunStoreSQL) migrateJobColumns() error {
 	return s.addMissingColumns("script_run_jobs", []columnDDL{
 		{"output", "ALTER TABLE script_run_jobs ADD COLUMN output TEXT"},
@@ -472,13 +519,18 @@ func (s *RunStoreSQL) migrateJobColumns() error {
 		{"dispatched_at", "ALTER TABLE script_run_jobs ADD COLUMN dispatched_at DATETIME"},
 		{"script_version", "ALTER TABLE script_run_jobs ADD COLUMN script_version TEXT"},
 		{"script_hash", "ALTER TABLE script_run_jobs ADD COLUMN script_hash TEXT"},
+		{"api_access_withheld", "ALTER TABLE script_run_jobs ADD COLUMN api_access_withheld INTEGER NOT NULL DEFAULT 0"},
+		{"api_access_command", "ALTER TABLE script_run_jobs ADD COLUMN api_access_command TEXT NOT NULL DEFAULT ''"},
+		{"api_access_prev_command", "ALTER TABLE script_run_jobs ADD COLUMN api_access_prev_command TEXT NOT NULL DEFAULT ''"},
 	})
 }
 
 // migrateRunColumns adds the steward-action kind/action_json columns (Issue
-// #4625) and the script_version/script_hash/script_version_requested columns to
-// script_runs when they are missing. Existing rows take the 'script' default for
-// kind, so runs created before steward actions read back as script.
+// #4625), the script_version/script_hash/script_version_requested columns, the
+// workflow_execution_id/workflow_name columns and the signature_kind column
+// (Epic #6900) to script_runs when they are missing. Existing rows take the
+// 'script' default for kind, so runs created before steward actions read back as
+// script, and the empty default for signature_kind, so they record no signature.
 func (s *RunStoreSQL) migrateRunColumns() error {
 	return s.addMissingColumns("script_runs", []columnDDL{
 		{"kind", "ALTER TABLE script_runs ADD COLUMN kind TEXT NOT NULL DEFAULT 'script'"},
@@ -488,6 +540,7 @@ func (s *RunStoreSQL) migrateRunColumns() error {
 		{"script_version_requested", "ALTER TABLE script_runs ADD COLUMN script_version_requested TEXT"},
 		{"workflow_execution_id", "ALTER TABLE script_runs ADD COLUMN workflow_execution_id TEXT"},
 		{"workflow_name", "ALTER TABLE script_runs ADD COLUMN workflow_name TEXT"},
+		{"signature_kind", "ALTER TABLE script_runs ADD COLUMN signature_kind TEXT NOT NULL DEFAULT ''"},
 	})
 }
 
@@ -572,8 +625,9 @@ func (s *RunStoreSQL) CreateRun(r *RunRecord) error {
 INSERT INTO script_runs
     (run_id, tenant_id, created_by, created_at, status, filter_json,
      script_ref, inline_content, shell, job_count, completed_jobs, failed_jobs, kind, action_json,
-     script_version, script_hash, script_version_requested, workflow_execution_id, workflow_name)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+     script_version, script_hash, script_version_requested, workflow_execution_id, workflow_name,
+     signature_kind)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	kind := r.Kind
 	if kind == "" {
 		kind = RunKindScript
@@ -589,6 +643,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 		kind, nullableStr(string(r.ActionJSON)),
 		nullableStr(r.ScriptVersion), nullableStr(r.ScriptHash), nullableStr(r.ScriptVersionRequested),
 		nullableStr(r.WorkflowExecutionID), nullableStr(r.WorkflowName),
+		r.SignatureKind,
 	)
 	return err
 }
@@ -598,8 +653,8 @@ func (s *RunStoreSQL) CreateJob(j *JobRecord) error {
 	const q = `
 INSERT INTO script_run_jobs
     (job_id, run_id, device_id, execution_id, status, created_at, completed_at, output, stderr, exit_code,
-     result_code, dispatched_at, script_version, script_hash)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+     result_code, dispatched_at, script_version, script_hash, api_access_withheld)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	var completedAt, dispatchedAt interface{}
 	if j.CompletedAt != nil {
 		completedAt = *j.CompletedAt
@@ -613,7 +668,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 		string(j.Status), j.CreatedAt, completedAt,
 		nullableStr(j.Output), nullableStr(j.Stderr), j.ExitCode,
 		nullableStr(j.ResultCode), dispatchedAt,
-		nullableStr(j.ScriptVersion), nullableStr(j.ScriptHash),
+		nullableStr(j.ScriptVersion), nullableStr(j.ScriptHash), j.APIAccessWithheld,
 	)
 	return err
 }
@@ -622,7 +677,7 @@ const runSelectCols = `
 SELECT run_id, tenant_id, created_by, created_at, status, filter_json,
        script_ref, inline_content, shell, job_count, completed_jobs, failed_jobs,
        kind, action_json, script_version, script_hash, script_version_requested,
-       workflow_execution_id, workflow_name
+       workflow_execution_id, workflow_name, signature_kind
 FROM script_runs`
 
 // rowScanner is satisfied by *sql.Row and *sql.Rows.
@@ -652,7 +707,7 @@ func scanRun(row rowScanner) (*RunRecord, error) {
 		&scriptRef, &inlineContent, &shell,
 		&r.JobCount, &r.CompletedJobs, &r.FailedJobs,
 		&kind, &actionJSON, &scriptVersion, &scriptHash, &versionReq,
-		&wfExecution, &wfName,
+		&wfExecution, &wfName, &r.SignatureKind,
 	); err != nil {
 		return nil, err
 	}
@@ -729,13 +784,13 @@ LIMIT ? OFFSET ?`, limit, offset)
 }
 
 const jobSelectCols = `job_id, run_id, device_id, execution_id, status, created_at, completed_at, output, stderr, exit_code,
-       result_code, dispatched_at, script_version, script_hash`
+       result_code, dispatched_at, script_version, script_hash, api_access_withheld`
 
 // jobSelectColsQualified is jobSelectCols prefixed with the "j" alias for the
 // jobs/runs joins in ListStaleActionJobs and ListOpenScriptJobs. It is a literal so the query text is
 // never built at runtime; a test keeps it in step with jobSelectCols.
 const jobSelectColsQualified = `j.job_id, j.run_id, j.device_id, j.execution_id, j.status, j.created_at, j.completed_at, j.output, j.stderr, j.exit_code,
-       j.result_code, j.dispatched_at, j.script_version, j.script_hash`
+       j.result_code, j.dispatched_at, j.script_version, j.script_hash, j.api_access_withheld`
 
 func scanJob(row rowScanner) (*JobRecord, error) {
 	j := &JobRecord{}
@@ -754,7 +809,7 @@ func scanJob(row rowScanner) (*JobRecord, error) {
 		&j.JobID, &j.RunID, &j.DeviceID, &executionID,
 		(*string)(&j.Status), &j.CreatedAt, &completedAt,
 		&output, &stderr, &exitCode, &resultCode, &dispatchedAt,
-		&scriptVer, &scriptHash,
+		&scriptVer, &scriptHash, &j.APIAccessWithheld,
 	); err != nil {
 		return nil, err
 	}
@@ -876,6 +931,46 @@ WHERE job_id = ? AND status = ? AND dispatched_at IS NULL`, at.UTC(), jobID, str
 func (s *RunStoreSQL) ClearJobSent(jobID string, at time.Time) (bool, error) {
 	res, err := s.db.Exec(`UPDATE script_run_jobs SET dispatched_at = NULL
 WHERE job_id = ? AND status = ? AND dispatched_at = ?`, jobID, string(JobStatusPending), at.UTC())
+	if err != nil {
+		return false, err
+	}
+	return rowsChanged(res)
+}
+
+// RecordJobWithheldCommand records commandID as the latest withheld command of
+// a pending job, keeping the one it replaces as the previous one. Every SET
+// expression reads the row as it was before the update.
+func (s *RunStoreSQL) RecordJobWithheldCommand(jobID, commandID string) (bool, error) {
+	res, err := s.db.Exec(`UPDATE script_run_jobs
+SET api_access_prev_command = api_access_command, api_access_command = ?
+WHERE job_id = ? AND status = ? AND api_access_command <> ?`, commandID, jobID, string(JobStatusPending), commandID)
+	if err != nil {
+		return false, err
+	}
+	return rowsChanged(res)
+}
+
+// RestoreJobWithheldCommand makes the previous withheld command of a pending
+// job the latest again while commandID is still the latest.
+func (s *RunStoreSQL) RestoreJobWithheldCommand(jobID, commandID string) (bool, error) {
+	if commandID == "" {
+		return false, nil
+	}
+	res, err := s.db.Exec(`UPDATE script_run_jobs
+SET api_access_command = api_access_prev_command, api_access_prev_command = ''
+WHERE job_id = ? AND status = ? AND api_access_command = ?`, jobID, string(JobStatusPending), commandID)
+	if err != nil {
+		return false, err
+	}
+	return rowsChanged(res)
+}
+
+// SettleJobAPIAccess sets api_access_withheld of a pending job to whether
+// reportingCommandID is one of its withheld commands; an empty one matches none.
+func (s *RunStoreSQL) SettleJobAPIAccess(jobID, reportingCommandID string) (bool, error) {
+	res, err := s.db.Exec(`UPDATE script_run_jobs
+SET api_access_withheld = (? <> '' AND (api_access_command = ? OR api_access_prev_command = ?))
+WHERE job_id = ? AND status = ?`, reportingCommandID, reportingCommandID, reportingCommandID, jobID, string(JobStatusPending))
 	if err != nil {
 		return false, err
 	}
@@ -1876,6 +1971,47 @@ func (m *Manager) ClearScriptJobSent(_ context.Context, runID, jobID string, at 
 	return nil
 }
 
+// RecordJobAPIAccess records on a pending job that commandID, the command about
+// to be sent, leaves out the cfg API scope its script declares (Epic #6900). It
+// returns an error, and the command must not be sent, unless the job exists,
+// is pending and now records commandID.
+func (m *Manager) RecordJobAPIAccess(_ context.Context, runID, jobID, commandID string) error {
+	if commandID == "" {
+		return fmt.Errorf("record job API access: job %s of run %s: no command ID", jobID, runID)
+	}
+	changed, err := m.store.RecordJobWithheldCommand(jobID, commandID)
+	if err != nil {
+		return fmt.Errorf("record job API access: job %s of run %s: %w", jobID, runID, err)
+	}
+	if !changed {
+		return fmt.Errorf("record job API access: job %s of run %s is not pending", jobID, runID)
+	}
+	return nil
+}
+
+// RestoreJobAPIAccess undoes RecordJobAPIAccess for commandID, a command that
+// was never sent, so that the record names the commands that may have reached
+// the steward. A job whose latest withheld command is another one, or that is no
+// longer pending, is left as it is, which is not an error.
+func (m *Manager) RestoreJobAPIAccess(_ context.Context, runID, jobID, commandID string) error {
+	if _, err := m.store.RestoreJobWithheldCommand(jobID, commandID); err != nil {
+		return fmt.Errorf("restore job API access: job %s of run %s: %w", jobID, runID, err)
+	}
+	return nil
+}
+
+// SettleJobAPIAccess decides, before the device's result is recorded on the
+// pending job, whether that result came from a command sent without the
+// script's declared cfg API access: reportingCommandID is the command whose
+// script reported it, empty when the steward reports the command did not run. A
+// job that is no longer pending is left as it is, which is not an error.
+func (m *Manager) SettleJobAPIAccess(_ context.Context, runID, jobID, reportingCommandID string) error {
+	if _, err := m.store.SettleJobAPIAccess(jobID, reportingCommandID); err != nil {
+		return fmt.Errorf("settle job API access: job %s of run %s: %w", jobID, runID, err)
+	}
+	return nil
+}
+
 // ExpireScriptJobs closes script jobs, inline command and library script, whose
 // queue entry expired, so no result will come. A job stamped as sent ends
 // "no_result" ("sent, no result reported"). One with no stamp ends "expired"
@@ -2012,6 +2148,15 @@ func (m *Manager) EndGrant(deviceID, executionID string) error {
 // the dispatcher could not send its command; the re-send may revive it.
 func (m *Manager) EndGrantAfterFailedSend(deviceID, executionID string) error {
 	return m.store.EndGrantAfterFailedSend(deviceID, executionID)
+}
+
+// StopConversion ends the background work of the store and waits for it: a running
+// compaction of the database file holds up every other write to it. The store stays
+// usable. It may be called more than once.
+func (m *Manager) StopConversion() {
+	if s, ok := m.store.(*sealedRunStore); ok {
+		s.conversion.stop()
+	}
 }
 
 // Close releases resources held by the Manager's store. If the store does not

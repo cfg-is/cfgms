@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
+	"github.com/cfgis/cfgms/pkg/storage/sqlitefile"
 )
 
 // TestSQLite_TwoStoreInstances_ConcurrentWrites_NoCorruption covers the
@@ -181,13 +182,9 @@ func TestSQLite_WALModeIsActive(t *testing.T) {
 	require.NoError(t, db.QueryRow("PRAGMA journal_mode").Scan(&mode))
 	assert.Equal(t, "wal", mode, "expected journal_mode=wal, got %q", mode)
 
-	// Pin the documented busy_timeout exactly. Previously >= 1000 would
-	// silently allow regression to a value too small for 50k-endpoint
-	// contention; the openDB pragma in plugin.go commits to 15000ms (was
-	// 5000ms — the lower value occasionally tripped SQLITE_BUSY on slow
-	// Windows CI runners under TestSQLite_TwoProcesses).
+	// Every pool on the controller's database file waits as long as the run store may
+	// hold the write lock while it compacts the file.
 	var busyTimeout int
 	require.NoError(t, db.QueryRow("PRAGMA busy_timeout").Scan(&busyTimeout))
-	assert.Equal(t, 15000, busyTimeout,
-		"busy_timeout must be 15000ms per the documented contract; got %d ms", busyTimeout)
+	assert.Equal(t, int(sqlitefile.LockWait.Milliseconds()), busyTimeout)
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"sort"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -292,16 +293,16 @@ func TestRegisterUndoLost_WriteStaysAndIsReported(t *testing.T) {
 		}
 	}
 
-	u := scheduleTrigger("w-1")
-	u.Status = TriggerStatusActive
-	u.Schedule.CronExpression = "x x x x x" // passes validation, fails registration
+	// A window of two days passes validation and fails registration.
+	u := &Trigger{ID: "w-1", Name: "w-1", Type: TriggerTypeSIEM, Status: TriggerStatusActive, WorkflowName: "wf",
+		SIEM: &SIEMConfig{EventTypes: []string{"login"}, WindowSize: 48 * time.Hour, Enabled: true}}
 	err := a.UpdateTrigger(contextWithTenantAndPrincipal("tenant-a", "alice"), u)
 	require.ErrorIs(t, err, ErrSetupAuditUnavailable)
 	var se *SetupError
 	require.True(t, errors.As(err, &se))
 	assert.NotContains(t, se.Message, "not made")
 
-	assert.Equal(t, "x x x x x", storedTrigger(t, ts, "w-1").Schedule.CronExpression, "the write stays")
+	assert.Equal(t, TriggerTypeSIEM, storedTrigger(t, ts, "w-1").Type, "the write stays")
 	last := auditor.events[len(auditor.events)-1]
 	assert.Equal(t, SetupAuditFailure, last.Result)
 	assert.Equal(t, "register_failed_not_undone", last.Reason)

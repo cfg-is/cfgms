@@ -106,7 +106,6 @@ func TestAccountRBAC_CertBoundSessionAuthorizesFromAccountRecord(t *testing.T) {
 	srv, mgr := setupRBACIntegrationServer(t)
 
 	const (
-		accountID  = "test-acct-rbac-e2e-01"
 		certSerial = int64(70001)
 		certCN     = "alice-cert-cn"
 		tenantID   = "default"
@@ -114,19 +113,18 @@ func TestAccountRBAC_CertBoundSessionAuthorizesFromAccountRecord(t *testing.T) {
 
 	// Inject account with audit:list and NOT config:list. CertBindings records the cert
 	// serial so getAccountByCertSerial locates this account during cert-auth.
-	srv.cacheAccount(&account{
-		ID:           accountID,
-		Username:     "alice-rbac-e2e",
-		TenantID:     tenantID,
-		Permissions:  []string{"audit:list"},
-		CertBindings: []CertBinding{{Serial: "70001"}},
+	createRec := postAccount(t, srv, testAdminPrincipal(), AccountRequest{
+		Username: "alice-rbac-e2e", TenantID: tenantID, Permissions: []string{"audit:list"}})
+	require.Equal(t, http.StatusCreated, createRec.Code, createRec.Body.String())
+	commitCompetingWrite(t, srv, "alice-rbac-e2e", func(a *account) {
+		a.CertBindings = []CertBinding{{Serial: "70001"}}
 	})
+	accountID := testAccountID(t, srv, "alice-rbac-e2e")
 
 	peerCert := makeAdminCertWithAttrs(t, certSerial, certCN, false)
 
-	// Set up RBAC: subject for account.ID, role carrying config:list, assignment to
-	// account.ID — the same ID every auth surface uses for this account.
-	createSubjectForTenant(t, srv, tenantID, accountID, "Alice RBAC E2E")
+	// Set up RBAC: a role carrying config:list, assigned to account.ID — the same ID every
+	// auth surface uses for this account. The account's subject was stored with it.
 	createRoleCarryingPermissions(t, srv, tenantID, "rbac-e2e-role-01", "RBAC E2E Role",
 		[]string{"config:list"})
 	roleRec := callHandleAssignSubjectRole(srv, tenantID, accountID, "rbac-e2e-role-01")

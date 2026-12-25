@@ -283,6 +283,15 @@ describe('parseRunRecord', () => {
     expect(parseRunRecord({ run_id: 'r-2' })!.workflow_execution_id).toBe('')
   })
 
+  it('reads the signature kind and signer of a signed run, and empty strings on other runs', () => {
+    const r = parseRunRecord({ run_id: 'r-1', signature_kind: 'passkey', signed_by: 'alice' })
+    expect(r!.signature_kind).toBe('passkey')
+    expect(r!.signed_by).toBe('alice')
+    const unsigned = parseRunRecord({ run_id: 'r-2' })!
+    expect(unsigned.signature_kind).toBe('')
+    expect(unsigned.signed_by).toBe('')
+  })
+
   it('coerces non-number fields to zero', () => {
     const r = parseRunRecord({ run_id: 'r-1', job_count: 'not-a-num', completed_jobs: null })
     expect(r!.job_count).toBe(0)

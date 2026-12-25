@@ -8,6 +8,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/cfgis/cfgms/features/config/stewardtypes"
 )
 
 // TestToProtoFromProto_RoundTrip verifies that the basic StewardConfig fields
@@ -280,4 +282,14 @@ func TestToProto_InvalidConvergeInterval(t *testing.T) {
 	assert.Error(t, err)
 	assert.Nil(t, proto)
 	assert.Contains(t, err.Error(), "invalid converge_interval")
+}
+
+// TestToProtoFromProto_RequiredModules: a steward keeps the modules it must install.
+func TestToProtoFromProto_RequiredModules(t *testing.T) {
+	required := []stewardtypes.RequiredModule{{Name: "vendor-a/widget", Version: "1.2.0"}}
+	proto, err := ToProto(&StewardConfig{Steward: StewardSettings{ID: "s"}, RequiredModules: required})
+	require.NoError(t, err)
+	restored, err := FromProto(proto)
+	require.NoError(t, err)
+	assert.Equal(t, required, restored.RequiredModules)
 }

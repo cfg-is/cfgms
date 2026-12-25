@@ -79,6 +79,7 @@ func toBusinessRun(r *RunRecord) (*business.ScriptRun, error) {
 		Kind: r.Kind, ActionJSON: r.ActionJSON,
 		ScriptVersion: r.ScriptVersion, ScriptHash: r.ScriptHash, ScriptVersionRequested: r.ScriptVersionRequested,
 		WorkflowExecutionID: r.WorkflowExecutionID, WorkflowName: r.WorkflowName,
+		SignatureKind: r.SignatureKind,
 	}, nil
 }
 
@@ -91,6 +92,7 @@ func fromBusinessRun(b *business.ScriptRun) *RunRecord {
 		Kind: b.Kind, ActionJSON: b.ActionJSON,
 		ScriptVersion: b.ScriptVersion, ScriptHash: b.ScriptHash, ScriptVersionRequested: b.ScriptVersionRequested,
 		WorkflowExecutionID: b.WorkflowExecutionID, WorkflowName: b.WorkflowName,
+		SignatureKind: b.SignatureKind,
 	}
 	if len(b.FilterJSON) > 0 {
 		_ = json.Unmarshal(b.FilterJSON, &r.Filter)
@@ -105,6 +107,7 @@ func fromBusinessJob(b *business.ScriptRunJob) *JobRecord {
 		Output: b.Output, Stderr: b.Stderr, ExitCode: b.ExitCode,
 		ResultCode: b.ResultCode, DispatchedAt: b.DispatchedAt,
 		ScriptVersion: b.ScriptVersion, ScriptHash: b.ScriptHash,
+		APIAccessWithheld: b.APIAccessWithheld,
 	}
 }
 
@@ -115,6 +118,7 @@ func toBusinessJob(j *JobRecord) *business.ScriptRunJob {
 		Output: j.Output, Stderr: j.Stderr, ExitCode: j.ExitCode,
 		ResultCode: j.ResultCode, DispatchedAt: j.DispatchedAt,
 		ScriptVersion: j.ScriptVersion, ScriptHash: j.ScriptHash,
+		APIAccessWithheld: j.APIAccessWithheld,
 	}
 }
 
@@ -212,6 +216,18 @@ func (s *sharedRunStore) StampJobSent(jobID string, at time.Time) (bool, error) 
 
 func (s *sharedRunStore) ClearJobSent(jobID string, at time.Time) (bool, error) {
 	return s.store.ClearJobSent(context.Background(), jobID, at)
+}
+
+func (s *sharedRunStore) RecordJobWithheldCommand(jobID, commandID string) (bool, error) {
+	return s.store.RecordJobWithheldCommand(context.Background(), jobID, commandID)
+}
+
+func (s *sharedRunStore) RestoreJobWithheldCommand(jobID, commandID string) (bool, error) {
+	return s.store.RestoreJobWithheldCommand(context.Background(), jobID, commandID)
+}
+
+func (s *sharedRunStore) SettleJobAPIAccess(jobID, reportingCommandID string) (bool, error) {
+	return s.store.SettleJobAPIAccess(context.Background(), jobID, reportingCommandID)
 }
 
 func (s *sharedRunStore) ExpireUnsentJob(jobID, detail string, at time.Time) (bool, error) {

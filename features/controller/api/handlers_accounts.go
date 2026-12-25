@@ -1381,7 +1381,7 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 	if existing != nil && !moved {
 		acct.Version = existing.Version
 	}
-	newVersion, swapped, persistErr := s.persistAccountCAS(r.Context(), acct, actingPrincipalID)
+	newVersion, swapped, subjectFailed, persistErr := s.persistAccountWithSubject(r.Context(), acct, existing, actingPrincipalID)
 	if persistErr != nil {
 		s.logger.Error("Failed to persist account to secret store", "error", logging.SanitizeLogValue(persistErr.Error()),
 			"username", logging.SanitizeLogValue(acct.Username))
@@ -1405,27 +1405,17 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.cacheAccount(acct)
+	s.settleAfterAccountWrite(r.Context(), acct.ID)
 
-	// Issue #3126: a reset that re-provisions to the zero-authenticator state must also
-	// terminate the account's live browser sessions. Same reasoning as the PUT path —
-	// this is the takeover-containment operation, and sessions minted by the passkeys
-	// being wiped would otherwise stay usable for the absolute session lifetime.
-	if existing != nil && req.ResetCredentials {
-		// Best-effort: account still exists, so session-revocation failure does not escalate
-		// privileges (the disabled-or-absent-passkey check still rejects the session on next
-		// use). Error is logged inside revokeSessionsForPrincipal.
-		revoked, _ := s.revokeSessionsForPrincipal(r.Context(), acct.ID)
-		s.logger.Info("Revoked live web sessions for credential reset",
-			"username", logging.SanitizeLogValue(acct.Username),
-			"revoked_sessions", revoked)
-	}
+	s.revokeSessionsOnReset(r.Context(), acct, existing, req.ResetCredentials)
 
 	// Audit records account + whether a link was minted and how it is delivered, and
 	// whether this request approved an enrollment key. The raw token is NEVER logged
 	// or audited.
 	approvedNow := approvedKeyOf(acct, enrollReq)
 	s.emitAccountAudit(r.Context(), action, acct.TenantID, actingPrincipalID, acct.Username,
-		addEnrollmentKeyAudit(accountMintAuditDetails(rawToken, flagCleared), acct, existing, enrollReq))
+		noteSubjectStoreFailure(subjectFailed,
+			addEnrollmentKeyAudit(accountMintAuditDetails(rawToken, flagCleared), acct, existing, enrollReq)))
 	s.logger.Info("Web admin account provisioned",
 		"action", action,
 		"username", logging.SanitizeLogValue(acct.Username),
@@ -1451,6 +1441,23 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// revokeSessionsOnReset ends an account's live sessions after a credential reset.
+func (s *Server) revokeSessionsOnReset(ctx context.Context, acct, existing *account, reset bool) {
+	// Issue #3126: a reset that re-provisions to the zero-authenticator state must also
+	// terminate the account's live browser sessions. Same reasoning as the PUT path —
+	// this is the takeover-containment operation, and sessions minted by the passkeys
+	// being wiped would otherwise stay usable for the absolute session lifetime.
+	if existing != nil && reset {
+		// Best-effort: account still exists, so session-revocation failure does not escalate
+		// privileges (the disabled-or-absent-passkey check still rejects the session on next
+		// use). Error is logged inside revokeSessionsForPrincipal.
+		revoked, _ := s.revokeSessionsForPrincipal(ctx, acct.ID)
+		s.logger.Info("Revoked live web sessions for credential reset",
+			"username", logging.SanitizeLogValue(acct.Username),
+			"revoked_sessions", revoked)
+	}
+}
+
 // removeMovedAccountRecord removes the previous-tenant record after a reset moved the
 // account, which already wrote the destination record (Issue #5205). The secrets
 // interface has no version-conditional delete, so the old record is re-read and removed
@@ -1459,6 +1466,12 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 // live record exists, and the old record is left as it is. A non-zero status means the
 // request must fail with that status, code and message.
 func (s *Server) removeMovedAccountRecord(ctx context.Context, old, dest *account) (status int, code, msg string) {
+	// An aborted move leaves the account where it was: its subject goes back with it.
+	defer func() {
+		if status != 0 {
+			s.undoAccountSubject(ctx, dest, old, false)
+		}
+	}()
 	rollback := func() {
 		destKey := fmt.Sprintf("%s/%s", accountStorageTenant(dest.TenantID), accountStoreKey(dest.Username))
 		if err := s.secretStore.DeleteSecret(ctx, destKey); err != nil {
@@ -2412,7 +2425,9 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 	// up keep running unless the administrator also asked to revoke them (the record was
 	// stored after the disable).
 	s.revokeOwnedSetUp(r.Context(), &setUpRev, acct.ID, actingPrincipalID, "DELETE /api/v1/accounts/{username}")
-	s.emitAccountAudit(r.Context(), "account.deleted", acct.TenantID, actingPrincipalID, username, setUpRev.auditDetails(nil))
+	// The account record is gone, so its RBAC subject and role assignments go too.
+	s.emitAccountAudit(r.Context(), "account.deleted", acct.TenantID, actingPrincipalID, username,
+		s.removeDeletedAccountSubject(r.Context(), acct.ID, setUpRev.auditDetails(nil)))
 	s.logger.Info("Web admin account offboarded and deleted",
 		"username", logging.SanitizeLogValue(username),
 		"tenant_id", logging.SanitizeLogValue(acct.TenantID),

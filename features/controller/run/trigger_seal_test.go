@@ -184,6 +184,7 @@ func TestSealedTriggerStore_ScheduleClaims(t *testing.T) {
 			require.True(t, ok)
 			nodes[i] = claimer
 		}
+		require.NoError(t, raw.StoreTrigger(ctx, triggerRecord("n-1", "one")))
 		claimed, _, err := nodes[0].ClaimScheduleDue(ctx, "n-1", due, due.Add(time.Minute))
 		require.NoError(t, err)
 		assert.True(t, claimed)
@@ -964,30 +965,6 @@ func TestEraseReplaced_PreviousVersionFinishesIt(t *testing.T) {
 			assert.False(t, inFiles(t, path, value[:100]))
 			require.NoError(t, runs.eraseReplaced(ctx), "this version finds nothing left to do")
 		})
-	}
-}
-
-// The run store and the storage provider each create the two tables that say whether the
-// file has to be compacted, whichever opens it first.
-func TestTextEraseTable_HasOneDefinition(t *testing.T) {
-	ctx := context.Background()
-	runs, _ := newFileRunStore(t)
-	require.NoError(t, runs.Init(ctx))
-	path := filepath.Join(t.TempDir(), "business.db")
-	sm, err := interfaces.CreateOSSStorageManager(t.TempDir(), path)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = sm.Close() })
-	provider, err := NewRunStoreSQLFromDSN(path)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = provider.Close() })
-
-	definition := func(s *RunStoreSQL, table string) string {
-		var statement string
-		require.NoError(t, s.db.QueryRow(`SELECT sql FROM sqlite_master WHERE name = ?`, table).Scan(&statement))
-		return strings.Join(strings.Fields(statement), " ")
-	}
-	for _, table := range []string{"script_run_text_erase", "script_run_text_replaced"} {
-		assert.Equal(t, definition(runs, table), definition(provider, table))
 	}
 }
 

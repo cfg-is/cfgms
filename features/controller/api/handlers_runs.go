@@ -1147,10 +1147,29 @@ func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if runs == nil {
-		runs = []*controllerrun.RunRecord{}
+	s.writeSuccessResponse(w, runViews(runs))
+}
+
+// runView is a run as GET /runs and GET /runs/{run_id} return it: the stored record
+// plus signed_by, the account that signed a person's signed run now
+// (controllerrun.RunRecord.SignedBy: the run's created_by, since the controller
+// accepts only the starter's own credential), present only with signature_kind.
+type runView struct {
+	*controllerrun.RunRecord
+	SignedBy string `json:"signed_by,omitempty"`
+}
+
+func newRunView(run *controllerrun.RunRecord) runView {
+	return runView{RunRecord: run, SignedBy: run.SignedBy()}
+}
+
+// runViews is runs as GET /runs returns them; never nil.
+func runViews(runs []*controllerrun.RunRecord) []runView {
+	views := make([]runView, 0, len(runs))
+	for _, run := range runs {
+		views = append(views, newRunView(run))
 	}
-	s.writeSuccessResponse(w, runs)
+	return views
 }
 
 // handleGetRun handles GET /api/v1/runs/{run_id}.
@@ -1192,17 +1211,20 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.writeSuccessResponse(w, run)
+	s.writeSuccessResponse(w, newRunView(run))
 }
 
 // runJobView is a job as GET /runs/{run_id}/jobs returns it: the stored record plus
 // result_detail, the text for an outcome the controller itself assigned ("expired, not
 // run" for an action that was never delivered, "rejected by steward: <reason>" for a
 // script the steward refused, naming a code of the closed rejection set). The
-// steward's own error text is never carried — a result is a code only.
+// steward's own error text is never carried — a result is a code only. note is
+// controllerrun.JobNote: what the device's result has to say about how the script
+// ran.
 type runJobView struct {
 	*controllerrun.JobRecord
 	ResultDetail string `json:"result_detail,omitempty"`
+	Note         string `json:"note,omitempty"`
 }
 
 // handleGetRunJobs handles GET /api/v1/runs/{run_id}/jobs.
@@ -1269,7 +1291,7 @@ func (s *Server) readableRunJobViews(r *http.Request, jobs []*controllerrun.JobR
 				continue
 			}
 		}
-		views = append(views, runJobView{JobRecord: job, ResultDetail: controllerrun.JobResultDetail(job)})
+		views = append(views, runJobView{JobRecord: job, ResultDetail: controllerrun.JobResultDetail(job), Note: controllerrun.JobNote(job)})
 	}
 	return views
 }

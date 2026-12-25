@@ -337,7 +337,7 @@ Author → Validate → Store → Distribute → Monitor Compliance
 1. **Author** — Cfgs are created or updated via the `cfg` CLI (`cfg config upload`), the administration web UI, a GitOps webhook, or workflow output. All sources write through the same ConfigStore — there is no separate "fast path".
 2. **Validate** — Controller validates cfg syntax, module references, and tenant scoping before accepting. Validation is part of the write path; an invalid cfg never lands in storage.
 3. **Store** — Cfg is persisted in durable, version-controlled ConfigStore. Every change is a new version with full audit trail.
-4. **Distribute** — A successful `ConfigStore` write inside `SetConfiguration()` triggers automatic distribution via a service-level callback (Issue #1521, Option A). The callback is registered at server startup (`server.go`) and invokes `push.Fanout()` scoped to the tenant from the write context. Distribution is fire-and-forget: `SetConfiguration()` returns without blocking on fanout completion. Cfgs are signed with the controller's signing certificate so stewards can verify authenticity. Note: debounce (burst-save absorption) and per-steward targeting evaluation are tracked as follow-on stories.
+4. **Distribute** — A successful `ConfigStore` write inside `SetConfiguration()` triggers automatic distribution via a service-level callback (Issue #1521, Option A). The callback is registered at server startup (`server.go`) and invokes `push.Fanout()` scoped to the tenant from the write context. Distribution is fire-and-forget: `SetConfiguration()` returns without blocking on fanout completion. Cfgs are signed with the controller's signing certificate so stewards can verify authenticity. Note: debounce (burst-save absorption) and per-steward targeting evaluation are tracked as follow-on stories. A change that sends no command (a git sync import, an edit of an inherited level), or whose command never arrives, reaches each affected steward at its next scheduled convergence run: the steward names the content identifier of the cfg it holds, and the controller compares it with the effective cfg it would serve and sends that only when it differs. See [Scheduled Configuration Check](steward-operating-model.md#scheduled-configuration-check).
 5. **Monitor** — Controller receives convergence results from stewards and tracks per-device compliance status. Operators view propagation via `cfg config deployments <id>`.
 
 **Save = Deploy:** `SetConfiguration()` automatically triggers fan-out to all active stewards of the affected tenant via the registered `FanoutCallback`. `POST /api/v1/config/push` is retained as an explicit-override / force-push endpoint. See [system operating model — Save = Deploy](operating-model.md#save--deploy) for the cross-component view.
@@ -398,7 +398,7 @@ The `promote-hv-role` workflow (epics #2657/#2807, stories #2667–#2671) is the
 
 ### Role-Policies Namespace (Issues #2543, #2546)
 
-The `role-policies` ConfigStore namespace stores **role configs**: named objects that couple a selector expression with a `StewardConfig` fragment. During config resolution the resolver evaluates all role configs for the tenant, selects those whose selector matches the target steward's DNA + controller-stored tags, and merges the fragments into the effective config after cluster-policies and before device config. Authoring is handled by the `/api/v1/roles` REST endpoint and the `cfg role` CLI verb. Tag and role edits push the new effective config to affected stewards: adding or removing a steward tag that changes its tag set, and creating, replacing or deleting a role config, each record a durable `sync_config` command and trigger a config sync (the same delivery path as a config upload) for every affected steward — the tagged steward, or the stewards in the role's tenant whose selector matches the new or the replaced/deleted role. A failed delivery is logged and left pending; it does not fail the tag or role request. Inherited tenant policy edits are not covered by this trigger.
+The `role-policies` ConfigStore namespace stores **role configs**: named objects that couple a selector expression with a `StewardConfig` fragment. During config resolution the resolver evaluates all role configs for the tenant, selects those whose selector matches the target steward's DNA + controller-stored tags, and merges the fragments into the effective config after cluster-policies and before device config. Authoring is handled by the `/api/v1/roles` REST endpoint and the `cfg role` CLI verb. Tag and role edits push the new effective config to affected stewards: adding or removing a steward tag that changes its tag set, and creating, replacing or deleting a role config, each record a durable `sync_config` command and trigger a config sync (the same delivery path as a config upload) for every affected steward — the tagged steward, or the stewards in the role's tenant whose selector matches the new or the replaced/deleted role. A failed delivery is logged and left pending; it does not fail the tag or role request. An inherited tenant policy edit sends no `sync_config` to the stewards of descendant tenants; they fetch the new effective config at their next scheduled convergence run ([Scheduled Configuration Check](steward-operating-model.md#scheduled-configuration-check)).
 
 **Role config object shape:**
 
@@ -774,7 +774,10 @@ The fleet registry is backed by a `StewardStore` (see `pkg/storage/interfaces/bu
 - An entry that is `lost` shows the record's status: a peer node may have served the reconnect.
 - An entry that is `registered` with a record that is `active` shows `active`: the steward registered on this node and connected to a peer node.
 - An entry that is `registered` or `active` with a record that is `lost` is decided by two times. The *time of loss* is the record's `last_seen`, which a transition to `lost` sets. The *last contact* is when this node last received a registration, connect or heartbeat from the steward (`StewardInfo.LastContact`, this node's clock, never the send time in the heartbeat). With no contact since the time of loss, the steward is `lost`. With a later contact, another node wrote the `lost` late, and the steward keeps the entry's status for as long as that contact is no older than the 60-second offline threshold. After that it is `lost`: the contact may not have reached the record, and a record that is already `lost` is not written again when the steward then goes silent. A record without a time of loss does not change the status.
+- An entry that is `active` with a record that is `registered` shows `registered` when the record's status was set after this node's last contact with the steward, or when that contact is older than the 60-second offline threshold. This is the state after another node re-admitted the steward and before its next connect. The time a status was set is the record's `last_seen`, when it is later than `last_heartbeat_at`. A contact here after that time keeps the entry's status for those 60 seconds.
 - Any other entry keeps its own status.
+
+An authenticated connect to any node makes a `registered` or `lost` record `active`, whatever the status of the entry on that node. A connect whose read or write of the record fails leaves the record as it is until the next connect.
 
 **Heartbeat time**: the last heartbeat or authenticated connect that is shown with the status (`last_seen`, the `healthy` and `degraded` counts, cluster owner liveness) is the one this node received, until the steward has been silent here for 60 seconds and the durable record holds a later heartbeat that this node did not write. Then it is the record's `last_heartbeat_at` (`StewardInfo.UseRecordedHeartbeat`), as it is for a steward with no entry on this node, and for one loaded at startup until it connects or heartbeats here. The two times are compared across controller clocks. The record's `last_seen` is not used, because a change of status sets it.
 
@@ -1515,7 +1518,7 @@ The controller can send commands to stewards over the gRPC control plane service
 
 | Command | Purpose |
 |---------|---------|
-| `sync_config` | Tell steward to fetch its latest cfg now (optimization — steward also checks on schedule). Save=deploy will automatically issue this command for affected stewards once the storage-watch trigger is wired (see issue #1521). |
+| `sync_config` | Tell steward to fetch its latest cfg now (optimization — each scheduled convergence run of the steward also [asks for a changed cfg](steward-operating-model.md#scheduled-configuration-check)). Save = Deploy issues this command to the stewards of the written tenant. |
 | `sync_dna` | Request fresh DNA collection and upload |
 | `reconnect` | Instruct the steward to reconnect to the controller (used during HA failover) |
 | `execute_script` | Run an ad-hoc script (outside the cfg). `CommandExecuteScript` in `pkg/controlplane/types`; the controller dispatcher (`features/controller/dispatcher`) signs and sends it, the steward handles it in `features/steward/commands`. Reachable via the REST API as an inline command (`POST /api/v1/runs/command`) and, for a library script, only as the run a workflow script step starts (a run-now of a library script, which `cfg steward run-script --version <exact version>` and the web script run panel start through the script version's one-step workflow, or a trigger of that workflow). |
@@ -1540,7 +1543,7 @@ Each steward re-verifies the proof it receives. Under `requireSignedAdhoc` the d
 
 **Where the X.509 signer roster comes from.** A steward accepts an X.509 operator signature only when the certificate's serial is in `authorized_x509_signers` of the signed manifest it fetches, and any node of a cluster can serve that manifest. A certificate directory belongs to one node, so every issued account-bound payload-signing certificate is also recorded in the controller's secret store, which all nodes share (`features/controller/api/signing_certificate_records.go`). There is one record per serial. It holds the public certificate, the serial and the owning account's ID, never a private key.
 
-- **Written at issue.** `POST /api/v1/signing-credential/request`, the collect of a credential request and `POST /api/v1/credential-renewal` write the record. When the record cannot be written, the new certificate is revoked and the request fails. When the revocation fails as well, the certificate is deleted from the node's certificate directory. Collect and renewal bind the certificate to its account first and record it last: a request whose bind fails writes no record, and when the record cannot be written the binding is removed again.
+- **Written at issue.** `POST /api/v1/signing-credential/request`, the collect of a credential request and `POST /api/v1/credential-renewal` write the record. When the record cannot be written, the new certificate is revoked and the request fails. When the revocation fails as well, the certificate is deleted from the node's certificate directory. Collect and renewal bind the certificate to its account first and record it last: a request whose bind fails writes no record, and when the record cannot be written the node also tries to remove the binding. That removal is best effort: when it fails, the failure is logged and the binding may stay on the account.
 - **Written at start.** Each node, when it starts, records every unexpired account-bound payload-signing certificate in its own certificate directory that has no record. A certificate issued before records existed is therefore known to every node once the node that holds it has started with this version. A failure is logged as a warning and does not stop the start.
 - **Read on every node.** The roster, `GET /api/v1/certificates`, `GET /api/v1/certificates/{serial}` and `POST /api/v1/certificates/{serial}/revoke` read the records together with the node's own certificate directory, and count each serial once. The roster still lists only unexpired certificates whose account is enabled and holds `operator-payload:sign`.
 
@@ -1561,7 +1564,7 @@ Ending a queue entry, storing the job's outcome and advancing the run are separa
 **When a device is free for its next command.** The dispatcher has one command in flight per device. The lock on the device is in the memory of the node that sent the command, and names the execution that holds it. The device is free again when the steward reports, and also when that execution ends before the steward has reported:
 
 - **On the node that holds the lock**, a cancel of the run (`run.Manager.CancelRun`) and the close of an expired job release the lock at once (`Dispatcher.ReleaseDeviceForCancelledExecution`; start-up gives the run manager the dispatcher as its `DeviceLockReleaser`).
-- **On any other node**, the cancel, the close or a result the steward reports there (it moved to that node while its command ran) ends the entry in the shared execution queue. On each poll (30 seconds by default), before it sends anything, the dispatcher of the node that holds the lock reads the queue entry of each execution that holds a lock, and releases the lock when the entry is no longer queued or dispatched (`releaseEndedLocks`). An entry that cannot be read keeps its lock. So does one whose end could not be written, when an expired job is closed while the queue store fails; that lock ends with its lifetime.
+- **On any other node**, the cancel, the close or a result the steward reports there (it moved to that node while its command ran) ends the entry in the shared execution queue. On each poll (30 seconds by default), before it sends anything, the dispatcher of the node that holds the lock reads the queue entry of each execution that holds a lock, and releases the lock when the entry is no longer queued or dispatched (`releaseEndedLocks`). An entry that cannot be read keeps its lock. So does one whose end could not be written because the queue store failed, for a reported result as for the close of an expired job; that lock ends with its lifetime, unless the queue entry expires first (next item). A cancel that cannot write the end returns an error and leaves the run open, so it can be repeated.
 - **When the queue entry expires.** Queue maintenance can move the entry of an execution that was sent to `expired`, once it is past its expiry and past the dispatch timeout (see above). The same check on the next poll of the node that holds the lock then releases it, on one node and in a cluster, also while the script may still run.
 
 So the device's next queued command is sent within one poll interval, whichever node served the cancel or closed the job. Every one of these paths also ends the execution's relay grant, and releases a lock only for the execution it names: a late cancel of an older execution leaves the lock of a newer one. When none applies, for example because the steward never reports and its run stays open, the lock ends with its lifetime. A command that was still being prepared when its execution lost the lock is not sent. Releasing the lock does not stop a script that already runs on the endpoint.
@@ -1663,19 +1666,67 @@ after (Issue #7273). `GET /runs/{id}` and the run list return the text as before
   its jobs and its results stay readable.
 - **Single node.** The SQLite run store writes encrypted texts. After an upgrade the
   controller converts the texts in the older form in the background, those of finished
-  runs included, and then compacts the database file (`VACUUM`) and empties the
-  write-ahead log, so the files keep no copy of a replaced text either. It looks again
-  every hour, or after 5 minutes when a pass failed. A row in `script_run_text_erase`
-  records that the compaction is due, so a restarted controller finishes it. Other
-  writes to the file wait while it is compacted, so only a file of at most 64 MiB is. A
-  transaction that reads before it writes, such as the rotation of a registration
-  token, fails in that time instead of waiting, changes nothing and can be repeated.
-  For a larger file the controller logs a warning once per start: its texts are
-  encrypted, and its free space may hold older bytes until SQLite reuses it. To compact
-  such a file, stop the controller and run
-  `sqlite3 -bail <file> "VACUUM; DELETE FROM script_run_text_erase;"`. A controller
-  of an older version that is started on the database again shows the stored envelope
-  instead of the text.
+  runs included, and looks again every hour, or after 5 minutes when a pass failed. A
+  controller of an older version that is started on the database again shows the stored
+  envelope instead of the text.
+- **Compaction (single node).** SQLite keeps replaced bytes in unused parts of the file,
+  so after a replacement the controller compacts the database file (`VACUUM`) and empties
+  the write-ahead log. It does this by itself, but not without enough disk space and not
+  for a file that it cannot copy in 4 minutes: until that changes, the replaced bytes stay
+  in the file, and the log and the audit trail say so.
+  - *When.* A row in `script_run_text_erase` records that a compaction is due. It is
+    removed once the file is compacted and the log is empty, so a restarted controller
+    finishes the work. The run store looks at the row every 5 minutes. An existing
+    database also gets the row once, when this version first opens it. A file of at most
+    64 MiB is compacted when the run store sees the row. A larger one is not compacted in
+    the first 10 minutes after the controller started, and then at most once in 24 hours
+    while it runs.
+  - *Requests to the API.* A request that can write to the file does not meet the locks
+    that the compaction and the emptying of the log take. These are the requests with a
+    method that changes something, the poll with which a steward claims its approved
+    registration, and the authenticated requests in a session (web UI, `cfg login`),
+    because the check of a session writes. The compaction starts once the changes and
+    session checks in progress are over, for which it waits up to 10 seconds. During that
+    wait, and from then on until the log is empty or given up, a new request of these kinds
+    waits for up to 5 seconds and is then refused with `503`, the code `CHANGES_PAUSED` and
+    `Retry-After`; nothing of it is carried out later, and the session stays as it was. That
+    includes a logout and the revocation of a session, a key or an account: they have to be
+    sent again. When the changes in progress are not over after the 10 seconds, the
+    compaction is put off for 5 minutes. When one of them has already been in progress for 5
+    seconds, as the start of a large workflow fan-out can be, it is put off at once and
+    nothing is refused. Other reads, such as those with an API key, the health and
+    readiness checks and the pages of the web UI go on.
+  - *Other writes.* Reading the file goes on. Writes that do not come through the API, such
+    as the results of runs, wait for up to 10 minutes and are then stored. One that is
+    given a deadline fails at that deadline, except in the run store and the batch job
+    store, which take none. Every other use of the workflow triggers, reading and firing
+    them included, waits behind a trigger change that waits. The workflow engine tries to
+    store the last state of a run again for 15 minutes, or until the controller stops. The
+    audit trail is not in this file and does not wait.
+  - *Time limit.* A compaction that is still copying after 4 minutes, or when the
+    controller stops, ends and changes nothing. The last step, writing the copy back,
+    cannot be interrupted: the controller stops after it. A file that cannot be copied
+    in 4 minutes is not compacted.
+  - *Disk space.* The copy is made in SQLite's directory for temporary files (on Linux
+    and macOS `SQLITE_TMPDIR`, `TMPDIR`, `/var/tmp`, `/usr/tmp`, `/tmp` or the working
+    directory, the first one that is writable) and written back through the write-ahead
+    log beside the database. Each place needs the size of the database plus 10 percent, twice that when both are
+    on one file system (on Windows: under one drive letter). With less, the compaction is
+    not started. File systems that share their free space, such as two subvolumes, count as
+    two.
+  - *After a failure.* A file of at most 64 MiB is tried again after 5 minutes, a larger
+    one after 24 hours, or 10 minutes after a restart; when a change was in progress, any
+    file after 5 minutes. If only the log could not be emptied, that alone is repeated
+    after 5 minutes, with the same pause of the requests to the API.
+  - *Log and audit trail.* The log has the start and the end with the duration and the
+    sizes before and after, and a warning with the cause for a failure; for too little
+    space it names the free and the needed MiB. A compaction that ends because the
+    controller stops is logged as information. The audit trail has, in the system tenant,
+    `database_compaction_started` (`size_before_bytes`), `database_compaction_finished`
+    (also `size_after_bytes` and `duration_ms`) and `database_compaction_failed`
+    (`size_before_bytes`, `duration_ms` and `reason`: `disk_space`, `changes_in_progress`,
+    `time_limit`, `controller_stopped` or `error`). That the log could not be emptied is
+    in the log only.
 - **Cluster.** The shared run store follows the same rule as the queue: schema version
   2 reads encrypted texts and version 3 writes them, only while the database floor
   (`min_node_version`) is 2 or higher. Beside an older node, which would show the
@@ -1720,10 +1771,9 @@ other.
   database and the controller is restarted. The conversion ends before the storage manager closes.
 - **Single node.** The SQLite store writes the encrypted form at once. Replacing or
   deleting a configuration in the older form, by the conversion or by any other write,
-  sets the row in `script_run_text_erase`, so the next pass of the run store compacts the
-  database file as described for the
-  [command text](#command-text-in-the-run-store), within an hour. A replacement during
-  the compaction makes it due again.
+  sets the row in `script_run_text_erase`, and the controller compacts the database file
+  as described for the [command text](#command-text-in-the-run-store). It sees the row
+  within 5 minutes. A replacement during the compaction makes it due again.
 - **Cluster.** Schema version 4 reads the encrypted form and version 5 writes it, only
   while the database floor (`min_node_version`) is 4 or higher. Beside an older node a
   version 5 node writes the older form and converts nothing; it tries the floor again
@@ -2179,7 +2229,25 @@ script text is never changed); no API key reaches the device. The steward sends 
   cannot be read, or an unwired check, is `503` and the grant is kept. The `relay_response`
   carrying either answer is not operator-origin, so the lockdown gate does not send it to
   a locked steward. The dispatcher gives a command to a locked steward no API scope
-  (`withholdAPIScope`), so it creates no grant for it.
+  (`withholdAPIScope`), so it creates no grant for it. When the script's version declares
+  API actions, the dispatcher records that command's ID on the run job before the send
+  (`run.Manager.RecordJobAPIAccess`; a failed record, or a job that is not pending, means
+  the command is not sent, and a command that is then not sent has its record undone).
+  The job keeps only the IDs of the commands of its last two sends without API access, so
+  a third such send drops the first. An attempt without API access that was not sent has
+  its record undone (`run.Manager.RestoreJobAPIAccess`), but the undo does not restore the
+  older of two commands the job kept before that attempt. A send with access records
+  nothing.
+  Before the device's result is recorded, the dispatcher matches the command that
+  reported it against them (`run.Manager.SettleJobAPIAccess`): a `script_completed`
+  result from a recorded command says `ran without cfg API access (steward locked)`
+  (`run.JobNote`), and so does a `command_failed` result from a recorded command whose
+  steward reports that the script started (`script_started`), for example a script that
+  started and then failed on its timeout. A command the steward reports it could not run
+  (for example no logged-in user, invalid parameters, a relay or process that could not
+  start) never does, and a steward version that does not report `script_started` gives no
+  note for a script that started and then failed. The script's author must handle a
+  failed API call: on a locked steward every such call fails.
 - **How long a grant lives.** The dispatcher creates the grant when it sends the
   run's `execute_script`, with one lifetime: the script's declared timeout, else the
   steward's default script timeout, never above 60 minutes
@@ -2789,9 +2857,11 @@ Two operational consequences follow, and both cut against the operator's expecta
 - **Granting a role does not grant API or web access.** The permission must be present on the account record (`account.Permissions`) for any surface to honour it.
 - **Revoking a role assignment does not revoke access.** This is the direction that matters for containment: a grant already written to `account.Permissions` keeps authorizing after the role assignment is removed. Removing a permission from the account record — or disabling the account, which is rejected at authentication on every surface — is what actually revokes it.
 
-Subject-role assignments are role modelling. `account.Permissions` is the enforced grant set on every surface; `requirePermission` in `features/controller/api/middleware.go` checks it directly.
+Subject-role assignments are role modelling. `account.Permissions` is the enforced grant set on every surface; `requirePermission` in `features/controller/api/middleware.go` checks it directly. The subject of an account is marked (`rbac.MarkAccountSubject`), and the RBAC manager's `CheckPermission`, `GetSubjectPermissions` and `GetEffectivePermissions` answer no permission for it, whatever its roles hold.
 
-When a role *is* assigned, the subject ID must be the account ID returned by `GET /api/v1/accounts/{username}` — never the certificate's CN field. `handleAssignSubjectRole` validates no foreign key against the account type, so a CN string is accepted as a subject ID and records a grant against an identity the auth chain never produces.
+**Every account has an RBAC subject** with the account ID (`features/controller/api/account_subject.go`). The subject is stored before a new account record and removed after a deleted one (an account that the host's setup tools write directly gets it at the next controller start or when a subject route addresses it). Its tenant is the account's tenant; a tenant move removes the old tenant's role assignments before the account record is written. At controller start, stored accounts without a subject get one, a subject in another tenant than its account is moved, and a subject a deleted account left behind is removed; this gives no role. On the subject routes the account record decides the tenant, both for the caller's scope check and for the subject, which is repaired before it is served; a tenant move that removes role assignments is audited as `account.roles_removed`. Each node loads RBAC records into memory once, at start, so the subject routes reload the subject, its assignments and the roles they name from the durable store on each request, and refuse when it cannot be read. Permission checks and the role names of the account list use the node's memory.
+
+When a role *is* assigned, the subject ID must be the account ID returned by `GET /api/v1/accounts/{username}` — never the certificate's CN field. A CN string is not an account ID and has no subject of its own, so the subject routes answer `404` for it.
 
 See `features/controller/api/middleware.go` (`extractAdminPrincipal`, `authenticationMiddleware`, `requirePermission`, `hasPermission`, `emitUnboundAdminCertDenied`) for the implementation; `features/controller/initialization/admin_bundle.go` (`BindAdminCertificate`) for the bootstrap side. `features/controller/api/account_rbac_integration_test.go` asserts both properties above end-to-end (Issue #3583): the identity pin, and that a role carrying `config:list` assigned to the account's own subject ID leaves a `config:list`-gated request denied.
 
@@ -3182,7 +3252,7 @@ since no other node can acquire it before then regardless.
 | Credential-request / enrolment-token expiry sweep | `controller-credential-request-expiry` | True singleton — one tick covers both the enrolment-token and orphaned-collected-certificate sweeps |
 | CLI-login request expiry sweep | `controller-cli-login-request-expiry` | True singleton |
 | DNA storage maintenance (`dnaStorage.Manager.runMaintenance`: flush, optimize, retention) | `controller-dna-storage-maintenance` | True singleton — the longest-running cycle of the set (see the renewal-under-load test below) |
-| Workflow trigger cron scheduler (`CronScheduler.checkAndExecuteDueTriggers`) | `controller-workflow-trigger-scheduler` | True singleton — a due trigger must fire once per cluster, not once per node. Every node arms every schedule, so the holder also claims each due time in the trigger store before it fires (`TriggerManagerImpl.ClaimDue`, `business.TriggerScheduleClaimer`; one atomic write to `cfgms_trigger_schedule_claims`, `trigger_schedule_claims` on SQLite): a node that takes the lease later skips a due time already claimed, and fires, late, one that no node claimed if it had armed the schedule before that time. A claimed due time is not fired again, also when its node stopped before the run started or the fire was refused; a claim the store cannot make does not hold the fire back |
+| Workflow trigger cron scheduler (`CronScheduler.checkAndExecuteDueTriggers`) | `controller-workflow-trigger-scheduler` | True singleton — a due trigger must fire once per cluster, not once per node. Every node arms every schedule, so the holder also claims each due time in the trigger store before it fires (`TriggerManagerImpl.ClaimDue`, `business.TriggerScheduleClaimer`; one atomic write to `cfgms_trigger_schedule_claims`, `trigger_schedule_claims` on SQLite): a node that takes the lease later skips a due time already claimed, and fires, late, one that no node claimed if it had armed the schedule before that time. A claimed due time is not fired again, also when its node stopped before the run started or the fire was refused; a trigger that is no longer stored gets no claim and does not fire, and its claim is deleted with it; a claim the store cannot make does not hold the fire back |
 | Git-sync per-scope polling (`pkg/gitsync.Syncer`) | `controller-gitsync-scope-<tenant_path>/<namespace>` | True singleton, **one lease per scope** — scopes are independent (many may legitimately poll concurrently across a cluster), so this is many small singletons rather than one global sweep or a claimable work queue. Webhook-triggered syncs (`pkg/gitsync/webhook.go`) are **not** gated: a webhook must run on whichever node received the HTTP request, never wherever a different scope's polling lease happens to be held. |
 
 **No loop in the current, live set is queue-shaped** (a table of discrete,
