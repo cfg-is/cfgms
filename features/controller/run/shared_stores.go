@@ -79,6 +79,7 @@ func toBusinessRun(r *RunRecord) (*business.ScriptRun, error) {
 		Kind: r.Kind, ActionJSON: r.ActionJSON,
 		ScriptVersion: r.ScriptVersion, ScriptHash: r.ScriptHash, ScriptVersionRequested: r.ScriptVersionRequested,
 		WorkflowExecutionID: r.WorkflowExecutionID, WorkflowName: r.WorkflowName,
+		SignatureKind: r.SignatureKind,
 	}, nil
 }
 
@@ -91,6 +92,7 @@ func fromBusinessRun(b *business.ScriptRun) *RunRecord {
 		Kind: b.Kind, ActionJSON: b.ActionJSON,
 		ScriptVersion: b.ScriptVersion, ScriptHash: b.ScriptHash, ScriptVersionRequested: b.ScriptVersionRequested,
 		WorkflowExecutionID: b.WorkflowExecutionID, WorkflowName: b.WorkflowName,
+		SignatureKind: b.SignatureKind,
 	}
 	if len(b.FilterJSON) > 0 {
 		_ = json.Unmarshal(b.FilterJSON, &r.Filter)

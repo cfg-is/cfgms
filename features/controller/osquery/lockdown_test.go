@@ -35,7 +35,7 @@ func TestQuerySteward_TamperedStewardIsOperatorOnly(t *testing.T) {
 			RegisteredAt: time.Now(), LastSeen: time.Now(),
 		}))
 	}
-	h := osquery.NewOsqueryHandler(logging.NewNoopLogger(), "/dev/null").
+	h := osquery.NewOsqueryHandler(logging.NewNoopLogger()).
 		WithLockdown(fleet.NewLockdown(store, logging.NewNoopLogger()))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
