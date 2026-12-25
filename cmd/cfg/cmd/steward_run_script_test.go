@@ -283,7 +283,8 @@ func TestStewardRunScript_UnpublishedSaysWhatToDoAndRunsNothing(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "has not been published or approved by a person with a tap")
 	assert.Contains(t, err.Error(), "nothing was run")
-	assert.NotContains(t, err.Error(), "run-workflow publish")
+	assert.Contains(t, err.Error(), "'cfg script publish <file> --id "+rwScript+" --version "+rwVersion+" --shell <shell> --platform <platform>'")
+	assert.NotContains(t, err.Error(), "web script library")
 	assert.False(t, c.executed(), "nothing is executed")
 }
 
@@ -527,7 +528,7 @@ func TestStewardRunStatus_NamesTheWorkflowExecution(t *testing.T) {
 
 func TestStewardRunScript_HelpAndFlags(t *testing.T) {
 	ciReportOnFailure(t)
-	assert.NotContains(t, stewardRunScriptCmd.Long, "run-workflow publish")
+	assert.Contains(t, stewardRunScriptCmd.Long, "'cfg script publish'")
 	assert.Contains(t, stewardRunScriptCmd.Long, "published it or approved it with a")
 	assert.Contains(t, stewardRunScriptCmd.Long, "--tenant acme-corp --target web-01")
 	for _, flag := range []string{"target", "script", "version", "param", "wait", "wait-timeout", "tenant", "json"} {

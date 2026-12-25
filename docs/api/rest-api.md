@@ -739,6 +739,8 @@ Publishes a version; the script id is `metadata.id`. The script is created when 
 
 Publishes a version; the script id is the path `{id}`. When `metadata.id` is present and differs from `{id}`, the request is refused with `400` `ID_MISMATCH`; when it is empty, the path id is used. This is the route clients use, because it needs no read first.
 
+CLI: `cfg script publish <file> --id <id> --version <v> --shell <shell> --platform <platform>` ([flags](../administration/workflows.md#publishing-a-script-version)).
+
 **Authentication:** Required, human channels only: a web session cookie, a `cfg` session bearer or an mTLS channel. An API key or an automation grant principal is refused with `403`.  
 **Required permission:** `script:publish` (the implicit administrator holds it; no default role holds it, and any other account holds it only when an operator grants it explicitly)  
 **Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each request, as for [`POST /api/v1/accounts`](#post-apiv1accounts), with `permission="script:publish"` in the challenge. The token is bound to the exact request body.

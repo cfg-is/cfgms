@@ -124,8 +124,8 @@ func callScriptRunWorkflow(client *APIClient, id, version, tenant, origin string
 	return &st, nil
 }
 
-// runWorkflowNotRunnable explains a state other than published. Nothing was run. a state other than published and names exactly what
-// to do. Nothing was run.
+// runWorkflowNotRunnable explains a state other than published and names what to do.
+// Nothing was run.
 func runWorkflowNotRunnable(st *scriptRunWorkflowState, id, version, tenant string) error {
 	where := "this tenant"
 	if tenant != "" {
@@ -135,8 +135,11 @@ func runWorkflowNotRunnable(st *scriptRunWorkflowState, id, version, tenant stri
 		return fmt.Errorf("the run state of script %s version %s is %q; nothing was run", id, version, escapeControl(st.State))
 	}
 	return fmt.Errorf("script %s version %s has not been published or approved by a person with a tap in %s, so it cannot be run now; nothing was run.\n"+
-		"A person who may publish scripts (script:publish) publishes the version in the web script library, or a person approves it in the script approvals; then run this command again",
-		id, version, where)
+		"A person who may publish scripts (script:publish) publishes the version into the library of their own tenant with "+
+		"'cfg script publish <file> --id %s --version %s --shell <shell> --platform <platform>', "+
+		"or a person approves it in the script approvals; then run this command again. "+
+		"A publish with an admin certificate that is bound to no account does not count",
+		id, version, where, id, version)
 }
 
 // runWorkflowInputs is the inputs object of an execute of the one-step workflow: the
