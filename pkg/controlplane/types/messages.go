@@ -585,10 +585,6 @@ func RepairRotationProofDigest(stewardID, repairID string, newIdentityKeyPub []b
 	return h.Sum(nil)
 }
 
-// ReasonCodeTamperLocked reports that the controller told this host it is locked. It
-// is not a tamper code: it names no local fault, so it never locks a steward.
-const ReasonCodeTamperLocked = "tamper.locked"
-
 // IsTamperCode reports whether code is exactly one of the defined tamper codes.
 // It is an exact-set check: an unknown "tamper.*" code is not a tamper code.
 func IsTamperCode(code string) bool {

@@ -740,9 +740,8 @@ func TestRenewDataPlaneKeepsALaterConnection(t *testing.T) {
 	assert.EqualValues(t, 2, dp.starts.Load())
 }
 
-// The client does not take one connected report right after a re-dial for the new
-// connection. The gRPC provider reports connected only while its current stream is
-// open; the control plane of this test reports the old connection once.
+// Right after a re-dial the provider can still report the old connection. That
+// is not the new one coming up.
 func TestReconnectReadmittedIgnoresTheOldConnection(t *testing.T) {
 	c, dp, cp := newRedialClient(t)
 	cp.onReconnect = func() error {

@@ -777,7 +777,7 @@ The fleet registry is backed by a `StewardStore` (see `pkg/storage/interfaces/bu
 - An entry that is `active` with a record that is `registered` shows `registered` when the record's status was set after this node's last contact with the steward, or when that contact is older than the 60-second offline threshold. This is the state after another node re-admitted the steward and before its next connect. The time a status was set is the record's `last_seen`, when it is later than `last_heartbeat_at`. A contact here after that time keeps the entry's status for those 60 seconds.
 - Any other entry keeps its own status.
 
-An authenticated connect to any node makes a `registered` or `lost` record `active`, whatever the status of the entry on that node. A connect whose read or write of the record fails leaves the record as it is until the next connect.
+An authenticated connect to any node makes a `registered` or `lost` record `active`, whatever the status of the entry on that node. A connect whose read or write of the record fails leaves the record as it is. After that, the next connect or a later heartbeat makes it `active`: for a `lost` record, the next heartbeat that is written to it; for a `registered` record, only the first heartbeat that a node's heartbeat monitor receives from the steward, or the first after that monitor reported it silent.
 
 **Heartbeat time**: the last heartbeat or authenticated connect that is shown with the status (`last_seen`, the `healthy` and `degraded` counts, cluster owner liveness) is the one this node received, until the steward has been silent here for 60 seconds and the durable record holds a later heartbeat that this node did not write. Then it is the record's `last_heartbeat_at` (`StewardInfo.UseRecordedHeartbeat`), as it is for a steward with no entry on this node, and for one loaded at startup until it connects or heartbeats here. The two times are compared across controller clocks. The record's `last_seen` is not used, because a change of status sets it.
 
@@ -1127,16 +1127,6 @@ pulls and controller-originated stream requests refuse as the table below descri
 The controller sends `TamperState{locked}` as each control stream registers and again
 on every transition (restore, return to trusted, entering `tampered`); a lookup error
 is sent as locked. An offline steward learns on its next connect.
-
-A restore handled by a node that does not hold the steward's control stream reaches
-the steward at its next heartbeat, with no message between the nodes. A heartbeat that
-reports `tamper.locked` or `controller.locked_down` makes the node that holds the stream
-compare the report with the durable status (`Lockdown.OnReport`). When the status was
-read and is `active` or `registered`, that node sends `TamperState{locked: false}`. It
-repeats that at most once an hour while the steward keeps reporting `tamper.locked`, and
-at most every 5 minutes for `controller.locked_down`. A read error, or any other status
-such as `revoked`, sends nothing. This ends only a lock that is on record; any other
-lock is settled at the next connect.
 
 #### What `tampered` Blocks and Allows
 
@@ -2243,9 +2233,11 @@ script text is never changed); no API key reaches the device. The steward sends 
   API actions, the dispatcher records that command's ID on the run job before the send
   (`run.Manager.RecordJobAPIAccess`; a failed record, or a job that is not pending, means
   the command is not sent, and a command that is then not sent has its record undone).
-  The job keeps the IDs of its last two such send attempts, sent or not: an attempt that
-  was not sent gives its place back to the one before it, but a third attempt has already
-  dropped the oldest. A send with access records nothing.
+  The job keeps only the IDs of the commands of its last two sends without API access, so
+  a third such send drops the first. An attempt without API access that was not sent has
+  its record undone (`run.Manager.RestoreJobAPIAccess`), but the undo does not restore the
+  older of two commands the job kept before that attempt. A send with access records
+  nothing.
   Before the device's result is recorded, the dispatcher matches the command that
   reported it against them (`run.Manager.SettleJobAPIAccess`): a `script_completed`
   result from a recorded command says `ran without cfg API access (steward locked)`

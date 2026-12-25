@@ -7,13 +7,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
 	"sync/atomic"
-	"time"
 
-	"github.com/cfgis/cfgms/pkg/cache"
-	"github.com/cfgis/cfgms/pkg/controlplane/interfaces"
-	"github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
@@ -23,15 +18,6 @@ import (
 type TamperStateSender interface {
 	SendTamperState(ctx context.Context, stewardID string, locked bool) error
 }
-
-// How long OnReport waits before it tells a steward that still reports the lock once
-// more that it is not locked. A steward told so retries a latch file that it could not
-// remove, which it does by itself once an hour. A steward that reports only a refused
-// pull has no latch: it connects again, and its next pull can be refused as well.
-const (
-	releaseRepeatInterval        = time.Hour
-	refusalReleaseRepeatInterval = 5 * time.Minute
-)
 
 // Lockdown is the single place that decides whether a steward is locked down,
 // and the single place that tells a steward its current tamper state.
@@ -44,21 +30,11 @@ type Lockdown struct {
 	store  business.StewardStore
 	logger logging.Logger
 	sender atomic.Pointer[TamperStateSender]
-	// released holds the stewards that OnReport told not long ago that they are not
-	// locked. It only paces: a restart may tell one again.
-	released *cache.Cache
-	// unproven holds the stewards whose last lock from this node came from a failed
-	// lookup and not from the record.
-	unproven sync.Map
 }
 
 // NewLockdown builds the predicate over the durable steward store.
 func NewLockdown(store business.StewardStore, logger logging.Logger) *Lockdown {
-	return &Lockdown{store: store, logger: logger, released: newReleasedCache(nil)}
-}
-
-func newReleasedCache(clock cache.Clock) *cache.Cache {
-	return cache.NewCache(cache.CacheConfig{Name: "tamper-released", DefaultTTL: releaseRepeatInterval, Clock: clock})
+	return &Lockdown{store: store, logger: logger}
 }
 
 // SetSender binds the control plane that carries TamperState. The sender is
@@ -75,23 +51,17 @@ func (l *Lockdown) SetSender(s TamperStateSender) {
 // failure to establish the status (no store, unknown steward, store error)
 // returns true together with the error.
 func (l *Lockdown) IsLockedDown(ctx context.Context, stewardID string) (bool, error) {
-	status, err := l.status(ctx, stewardID)
-	return err != nil || status == business.StewardStatusTampered, err
-}
-
-// status reads the durable status of the steward.
-func (l *Lockdown) status(ctx context.Context, stewardID string) (business.StewardStatus, error) {
 	if l == nil || l.store == nil {
-		return "", errors.New("steward store unavailable")
+		return true, errors.New("steward store unavailable")
 	}
 	record, err := l.store.GetSteward(ctx, stewardID)
 	if err != nil {
-		return "", fmt.Errorf("read steward status: %w", err)
+		return true, fmt.Errorf("read steward status: %w", err)
 	}
 	if record == nil {
-		return "", errors.New("steward record missing")
+		return true, errors.New("steward record missing")
 	}
-	return record.Status, nil
+	return record.Status == business.StewardStatusTampered, nil
 }
 
 // OnConnect sends the steward its current tamper state as its control stream
@@ -101,130 +71,25 @@ func (l *Lockdown) OnConnect(ctx context.Context, stewardID string) error {
 	return l.send(ctx, stewardID)
 }
 
-// NotifyLocked tells a steward that is connected now that it is locked. The tamper
-// alarm calls it after it moved the steward to tampered. When the status reads as not
-// locked, whoever ended the lock tells the steward, and this sends nothing.
-func (l *Lockdown) NotifyLocked(ctx context.Context, stewardID string) error {
-	locked, err := l.IsLockedDown(ctx, stewardID)
-	if !locked {
-		return nil
-	}
-	return l.sendState(ctx, stewardID, locked, err)
-}
-
 // NotifyTransition re-sends the tamper state to a steward that is connected now.
-// A restore, or another verb that changes the status, calls it so a live steward need
-// not reconnect to learn.
+// The tamper transition calls it so a live steward need not reconnect to learn.
 func (l *Lockdown) NotifyTransition(ctx context.Context, stewardID string) error {
 	return l.send(ctx, stewardID)
 }
 
-// OnReport compares the lock that a connected steward reports in its heartbeat with
-// the durable status, and tells a steward that was restored so. A restore handled by
-// another controller node reaches the steward this way: that node does not hold its
-// control stream, this one does.
-//
-// It ends only a lock that is on record: a status that cannot be read, or is anything
-// but active or registered, sends nothing. Any other lock is settled at the next connect.
-//
-// A steward that keeps reporting the lock is told again only after an interval.
-func (l *Lockdown) OnReport(ctx context.Context, stewardID string, reasons []types.HealthReason) error {
-	code := reportedLock(reasons)
-	if code == "" {
-		return nil
-	}
-	status, err := l.status(ctx, stewardID)
-	if err != nil {
-		return err
-	}
-	switch status {
-	case business.StewardStatusTampered:
-		// The lock is on record from here on, and its restore has to be told.
-		l.unproven.Delete(stewardID)
-		l.forgetReleases(stewardID)
-	case business.StewardStatusActive, business.StewardStatusRegistered:
-		return l.release(ctx, stewardID, code)
-	}
-	return nil
-}
-
-// releaseRepeat is the interval of OnReport for each reason that says that a steward
-// holds itself locked because of the controller: it was told so, or a pull was refused.
-var releaseRepeat = map[string]time.Duration{
-	types.ReasonCodeTamperLocked: releaseRepeatInterval,
-	interfaces.LockedDownReason:  refusalReleaseRepeatInterval,
-}
-
-// reportedLock returns the first reason code that is in releaseRepeat, or "".
-func reportedLock(reasons []types.HealthReason) string {
-	for _, r := range reasons {
-		if _, ok := releaseRepeat[r.Code]; ok {
-			return r.Code
-		}
-	}
-	return ""
-}
-
-// release tells a steward that reports code that it is not locked, unless it was told
-// so for that code within the last interval or the lock is not one on record.
-func (l *Lockdown) release(ctx context.Context, stewardID, code string) error {
-	_, unproven := l.unproven.Load(stewardID)
-	if _, told := l.released.Get(releaseKey(stewardID, code)); told || unproven {
-		return nil
-	}
-	if err := l.tell(ctx, stewardID, false); err != nil {
-		return err
-	}
-	return l.released.Set(releaseKey(stewardID, code), true, releaseRepeat[code])
-}
-
-func releaseKey(stewardID, code string) string { return code + " " + stewardID }
-
-func (l *Lockdown) forgetReleases(stewardID string) {
-	for code := range releaseRepeat {
-		l.released.Delete(releaseKey(stewardID, code))
-	}
-}
-
 func (l *Lockdown) send(ctx context.Context, stewardID string) error {
-	locked, err := l.IsLockedDown(ctx, stewardID)
-	return l.sendState(ctx, stewardID, locked, err)
-}
-
-// sendState tells the steward the result of IsLockedDown, which is locked for a
-// lookup error.
-func (l *Lockdown) sendState(ctx context.Context, stewardID string, locked bool, err error) error {
-	if err == nil {
-		l.unproven.Delete(stewardID)
-		if locked {
-			return l.tellLocked(ctx, stewardID)
-		}
-		return l.tell(ctx, stewardID, false)
-	}
-	if l.logger != nil {
-		l.logger.Warn("tamper state lookup failed, reporting locked",
-			"steward_id", logging.SanitizeLogValue(stewardID),
-			"error", logging.SanitizeLogValue(err.Error()))
-	}
-	// Marked before the send, so that no heartbeat finds the lock without its mark,
-	// and after it, as a send at the same time can have cleared the mark.
-	l.unproven.Store(stewardID, struct{}{})
-	defer l.unproven.Store(stewardID, struct{}{})
-	return l.tellLocked(ctx, stewardID)
-}
-
-func (l *Lockdown) tellLocked(ctx context.Context, stewardID string) error {
-	l.forgetReleases(stewardID)
-	return l.tell(ctx, stewardID, true)
-}
-
-func (l *Lockdown) tell(ctx context.Context, stewardID string, locked bool) error {
 	sp := l.sender.Load()
 	if sp == nil {
 		return errors.New("tamper state sender not bound")
 	}
-	if err := (*sp).SendTamperState(ctx, stewardID, locked); err != nil {
-		return fmt.Errorf("send tamper state: %w", err)
+	locked, err := l.IsLockedDown(ctx, stewardID)
+	if err != nil && l.logger != nil {
+		l.logger.Warn("tamper state lookup failed, reporting locked",
+			"steward_id", logging.SanitizeLogValue(stewardID),
+			"error", logging.SanitizeLogValue(err.Error()))
+	}
+	if sendErr := (*sp).SendTamperState(ctx, stewardID, locked); sendErr != nil {
+		return fmt.Errorf("send tamper state: %w", sendErr)
 	}
 	return nil
 }
