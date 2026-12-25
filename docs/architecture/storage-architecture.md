@@ -489,7 +489,7 @@ What entries written now do not have is cut or is `[removed]`. Every other entry
   directory (`/var/log/cfgms`, prefix `cfgms`) when the controller now logs elsewhere;
   rotated and compressed files too. Only names in the provider's own form count.
 - **When.** A pass runs when the controller starts, then every hour, and 5 minutes after a
-  pass that failed. A file that changed in the last hour waits for a later pass, because
+  pass that failed in a way that the one before did not. A file that changed in the last hour waits for a later pass, because
   another process may still write to it; so does the last file of the process before a
   restart. The open file of this controller is rotated only when it had such an entry
   when the controller opened it. A file that has not changed since a pass is not read again until the controller restarts.
@@ -498,8 +498,9 @@ What entries written now do not have is cut or is `[removed]`. Every other entry
   over it. After a crash there is
   the old or the new file. A pass reads line by line and needs free space for one file.
 - **What cannot be read.** A line that is no readable entry is shortened in its text. A
-  damaged compressed file, or one with a line of more than 16 MiB, stays as it is; each pass
-  logs a warning that names the first such files.
+  damaged compressed file, or one with a line of more than 16 MiB, stays as it is. A warning
+  names the first such files, or the directory when it cannot be listed. It is logged once
+  for as long as every pass fails in the same way, and again after a restart.
 - **Log and audit trail.** The first pass after a start, and each later one that changed an
   entry, has one log line and one audit entry `log_entries_cleaned` in the system tenant,
   with the number of changed entries (`entries_changed`) and nothing of their content.
