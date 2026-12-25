@@ -30,7 +30,6 @@ import (
 	stewardconfig "github.com/cfgis/cfgms/features/steward/config"
 	"github.com/cfgis/cfgms/features/steward/registration"
 	"github.com/cfgis/cfgms/pkg/cert"
-	dataplaneInterfaces "github.com/cfgis/cfgms/pkg/dataplane/interfaces"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/registration/identity"
 )
@@ -350,13 +349,10 @@ func TestReadmit_AtStartReplacesSigningCertificates(t *testing.T) {
 	h.connectReadmitted(t, before)
 	requireOnlyCurrentTrusted("re-admitted process")
 
-	// The next process starts with a stopped data plane provider, which is
-	// global to this one.
 	stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	readmitted := h.tc
 	require.NoError(t, readmitted.Disconnect(stopCtx))
-	require.NoError(t, dataplaneInterfaces.GetProvider("grpc").Stop(stopCtx))
 	h.connectStored(t)
 	require.NotSame(t, readmitted, h.tc)
 	requireOnlyCurrentTrusted("second start")

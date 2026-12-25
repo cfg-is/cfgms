@@ -67,6 +67,9 @@ type writeBase struct {
 	t         *Trigger
 	expected  time.Time
 	fromStore bool
+	// rearm puts t's armed schedule back when a write over it fails or is undone
+	// (keepArmedLocked).
+	rearm func()
 }
 
 // decisionBaseLocked reads triggerID's stored record now and returns what a write is

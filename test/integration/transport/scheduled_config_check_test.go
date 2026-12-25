@@ -206,11 +206,10 @@ func (f *scheduledFlow) identityDir(t *testing.T) string {
 func (f *scheduledFlow) connect(t *testing.T) {
 	t.Helper()
 	c, err := client.NewTransportClient(&client.TransportConfig{
-		ControllerURL: f.env.Controller.GetTransportListenAddr(),
-		TLSCertPath:   f.identityDir(t),
-		CACertPEM:     f.identity.CACert,
-		CertStoreDir:  t.TempDir(),
-		// The registered provider is the controller's in this process.
+		ControllerURL:         f.env.Controller.GetTransportListenAddr(),
+		TLSCertPath:           f.identityDir(t),
+		CACertPEM:             f.identity.CACert,
+		CertStoreDir:          t.TempDir(),
 		DataPlaneProvider:     f.dataPlane,
 		InitialConnectTimeout: scheduledDeadline,
 		Logger:                f.log,
@@ -227,7 +226,6 @@ func (f *scheduledFlow) connect(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		assert.NoError(t, c.Disconnect(ctx), "steward Disconnect")
-		assert.NoError(t, f.dataPlane.Stop(ctx), "steward data plane Stop")
 		stop()
 	})
 	t.Cleanup(func() {
