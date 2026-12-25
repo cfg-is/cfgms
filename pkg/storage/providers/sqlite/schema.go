@@ -14,11 +14,11 @@ import (
 	"github.com/cfgis/cfgms/pkg/storage/sqlitefile"
 )
 
-// currentSchemaVersion is the version recordSchemaVersion writes. Version 5 records that
+// currentSchemaVersion is the version recordSchemaVersion writes. Version 6 records that
 // a database that an earlier version wrote was marked for compaction once. An earlier
 // version has fewer or no triggers on workflow_executions (executionEraseTriggersDDL), so
 // a payload that was changed or deleted may have left bytes in the file without a mark.
-const currentSchemaVersion = 5
+const currentSchemaVersion = 6
 
 // tableExists reports whether the named table is present in the SQLite catalog.
 func tableExists(ctx context.Context, db *sql.DB, name string) (bool, error) {
@@ -1393,8 +1393,8 @@ func initializeSchema(ctx context.Context, db *sql.DB) error {
 }
 
 // executionEraseTriggersDDL returns the SQL triggers for what the background cleanup
-// removes from a stored execution: a run signature in the run origin, and what follows
-// each of business.StoredErrorValueMarkers in the errors of the run and of its steps.
+// changes in a stored execution: a run signature in the run origin, and texts with one of
+// business.StoredErrorValueMarkers in the errors of the run and of its steps.
 func executionEraseTriggersDDL() []string {
 	const table = "workflow_executions"
 	key := []string{"tenant_id", "execution_id"}
@@ -1408,7 +1408,7 @@ func executionEraseTriggersDDL() []string {
 	statements := sqlitefile.EraseMarkedTriggersDDL(table, table, key, "payload", business.StoredRunSignatureMarker,
 		func(json string) string { return sqlitefile.JSONFields(json, "run_origin") })
 	for i, marker := range business.StoredErrorValueMarkers {
-		name := fmt.Sprintf("%s_error%d", table, i)
+		name := fmt.Sprintf("%s_error_text%d", table, i)
 		statements = append(statements, sqlitefile.EraseMarkedTriggersDDL(name, table, key, "payload", marker, withErrors)...)
 	}
 	return statements

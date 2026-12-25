@@ -8,9 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"regexp"
 	"sort"
-	"strings"
 	"time"
 
 	"github.com/cfgis/cfgms/pkg/logging"
@@ -233,50 +231,27 @@ func WithoutStoredErrorValues(payload []byte) (cleaned []byte, changed bool, err
 // shortenErrorFields shortens the texts in the error fields of a run or a step result.
 func shortenErrorFields(fields map[string]any) (changed bool) {
 	for _, name := range []string{"error", "error_details", "retry_attempts"} {
-		if value, ok := shortenTexts(fields[name]); ok {
+		if value, ok := editTexts(fields[name], storedErrorInPresentForm); ok {
 			fields[name], changed = value, true
 		}
 	}
 	return changed
 }
 
-// numberedForLoop is the older text that names a for loop's pass by its loop variable. Only
-// the number is removed, because the error of the step in the loop follows it.
-var numberedForLoop = regexp.MustCompile(`for loop iteration -?\d+ failed`)
-
-// withoutErrorValue returns text without the values that follow
-// business.StoredErrorValueMarkers, and whether text has one. What follows a marker is
-// removed to the end of text, except for a for loop.
-func withoutErrorValue(text string) (shortened string, cut bool) {
-	if numberedForLoop.MatchString(text) {
-		text, cut = numberedForLoop.ReplaceAllString(text, "for loop failed"), true
-	}
-	for _, marker := range business.StoredErrorValueMarkers {
-		if !strings.HasSuffix(marker, ": ") {
-			continue
-		}
-		if before, _, found := strings.Cut(text, marker); found {
-			text, cut = before+strings.TrimSuffix(marker, ": "), true
-		}
-	}
-	return text, cut
-}
-
-// shortenTexts returns value with every string in it cut by withoutErrorValue, and whether
-// one was.
-func shortenTexts(value any) (shortened any, changed bool) {
+// editTexts returns value with edit made to every string in it, and whether one changed.
+func editTexts(value any, edit func(string) (string, bool)) (edited any, changed bool) {
 	switch v := value.(type) {
 	case string:
-		return withoutErrorValue(v)
+		return edit(v)
 	case map[string]any:
 		for key, item := range v {
-			if s, ok := shortenTexts(item); ok {
+			if s, ok := editTexts(item, edit); ok {
 				v[key], changed = s, true
 			}
 		}
 	case []any:
 		for i, item := range v {
-			if s, ok := shortenTexts(item); ok {
+			if s, ok := editTexts(item, edit); ok {
 				v[i], changed = s, true
 			}
 		}

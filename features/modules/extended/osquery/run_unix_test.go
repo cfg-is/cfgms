@@ -233,7 +233,7 @@ func TestGuardProcess_FailsClosed(t *testing.T) {
 	if _, err := guardProcess(cmd.Process, DefaultLimits()); err == nil {
 		t.Error("guardProcess succeeded for a process that is gone")
 	}
-	if err := checkUsage(&processGuard{pid: cmd.Process.Pid}, DefaultLimits()); !errors.Is(err, ErrLimitNotApplied) {
+	if err := checkUsage(context.Background(), &processGuard{pid: cmd.Process.Pid}, DefaultLimits()); !errors.Is(err, ErrLimitNotApplied) {
 		t.Errorf("checkUsage = %v, want ErrLimitNotApplied", err)
 	}
 }

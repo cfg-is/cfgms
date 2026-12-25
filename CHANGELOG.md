@@ -20,6 +20,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A run a person signed names the signer by username beside the account ID, in `cfg steward
   run-status`, `run-result` and the web run detail (Epic #6900). `GET /api/v1/runs/{run_id}`
   carries it as `signed_by_name`, only for the signer and for a caller who may read the account.
+- The run list reaches the runs of a client tenant and more than the newest 50 (Epic #6900).
+  `cfg steward run-list` is new and takes `--tenant`, `--limit` and `--offset`; Run history in the
+  web UI has a Runs of select, opens on the tenant of the last run and has pages; `GET /api/v1/runs`
+  takes `?tenant=`. Without a tenant the list is the same as before. `cfg steward run-result
+  --device` with a device the run has no job for is now an error.
 - The osquery module checks every query against a review of all 295 osquery tables and runs it
   inside hard limits (Epic #6542). A query is one `SELECT` over reviewed safe tables; a blocked
   (97 tables, and more on one platform) or unreviewed table is refused with the reason. A run has limits on time, memory, temporary
@@ -529,6 +534,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Take names that the steward installer provides, such as `firewall`, off the list first: resources
   of such a module fail while it is listed. A module that cannot be installed is reported as `ERROR`
   also when no resource uses it, and one install ends after 15 minutes at the latest.
+- A workflow step that runs another workflow and waits for it (`workflow`, `error_workflow` and every
+  `composite` strategy) ends only after that run has ended, also when a timeout or a failed component
+  cancels it (Epic #6900). It returned at the cancel, so the cancelled run could still be going while
+  the next step ran. A cancelled run also leaves a debugger breakpoint it waits at.
 - Cancelling a run frees the device for its next command (Issue #7439). The device's next queued
   command is now sent within one dispatcher poll interval (30 seconds by default) after the cancel, on
   a single controller and on a cluster, whichever node served the cancel. The same holds after the
