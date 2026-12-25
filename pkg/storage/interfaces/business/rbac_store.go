@@ -25,6 +25,31 @@ type RBACStore interface {
 	ListRoles(ctx context.Context, tenantID string) ([]*common.Role, error)
 	UpdateRole(ctx context.Context, role *common.Role) error
 	DeleteRole(ctx context.Context, id string) error
+	// SetRoleQuerySet changes the query set of a role from previous to next and
+	// nothing else, so it cannot overwrite a change of the role made at the same
+	// time. next must not be empty. When the stored set is not previous it writes
+	// nothing and returns ErrRoleQuerySetChanged.
+	SetRoleQuerySet(ctx context.Context, roleID, previous, next string) error
+	// UpdateRoleAndQuerySet is UpdateRole for a role that names a new query set.
+	// It writes the whole role in one step, and only when the stored set is
+	// previous; otherwise it returns ErrRoleQuerySetChanged.
+	UpdateRoleAndQuerySet(ctx context.Context, role *common.Role, previous string) error
+
+	// Query set management. StoreQuerySet creates the set when its Version is 1
+	// and otherwise replaces the stored set of the same ID and tenant that has a
+	// lower version; else it returns ErrQuerySetVersionConflict. A change writes
+	// the version it read plus one, so of two changes from one version only the
+	// first succeeds. A name that another set of the tenant has, ignoring letter
+	// case, is ErrQuerySetNameTaken. GetQuerySet and DeleteQuerySet return ErrQuerySetNotFound. ListQuerySets returns the sets
+	// owned by tenantID, or every set when tenantID is empty.
+	//
+	// A role stores the ID of its set (Role.query_set_id). StoreRole and
+	// UpdateRole keep the stored ID when the role given names none, and
+	// StoreBulkRoles, which only writes default roles, never changes it.
+	StoreQuerySet(ctx context.Context, set *QuerySet) error
+	GetQuerySet(ctx context.Context, id string) (*QuerySet, error)
+	ListQuerySets(ctx context.Context, tenantID string) ([]*QuerySet, error)
+	DeleteQuerySet(ctx context.Context, id string) error
 
 	// Subject management
 	StoreSubject(ctx context.Context, subject *common.Subject) error

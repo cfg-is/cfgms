@@ -46,7 +46,7 @@ func newRoutedOsqueryDispatcher(offline []string, failing map[string]error) *rou
 	return &routedOsqueryDispatcher{
 		offline: off,
 		failing: failing,
-		real:    stewardosquery.NewOsqueryHandler(nil, ""),
+		real:    stewardosquery.NewOsqueryHandler(nil),
 		rows:    []*transportpb.OsqueryRow{{Columns: map[string]string{"hostname": "h"}}},
 	}
 }
@@ -356,7 +356,7 @@ func TestOsqueryCompleteness_LockedDownOfflineStewardIsFailed(t *testing.T) {
 			RegisteredAt: time.Now(), LastSeen: time.Now(),
 		}))
 	}
-	disp := stewardosquery.NewOsqueryHandler(logging.NewNoopLogger(), "").
+	disp := stewardosquery.NewOsqueryHandler(logging.NewNoopLogger()).
 		WithLockdown(fleet.NewLockdown(store, logging.NewNoopLogger()))
 	hb := time.Date(2026, 11, 20, 8, 30, 0, 0, time.UTC)
 

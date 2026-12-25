@@ -2575,6 +2575,257 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
 
+  /rbac/roles/{id}/query-set:
+    put:
+      summary: Set the query set of a role
+      description: >-
+        Changes the query set of a role and nothing else. Takes rbac:update-role with a
+        presence tap. Refused for automation callers.
+      operationId: setRoleQuerySet
+      tags:
+        - RBAC
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Role ID
+          schema:
+            type: string
+        - name: X-Justification
+          in: header
+          required: true
+          description: Why the change is made
+          schema:
+            type: string
+            minLength: 10
+            maxLength: 1000
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - query_set_id
+              properties:
+                query_set_id:
+                  type: string
+      responses:
+        '200':
+          description: The role names the set
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      id:
+                        type: string
+                      query_set_id:
+                        type: string
+                  timestamp:
+                    type: string
+                    format: date-time
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: The query set of the role was changed in between (VERSION_CONFLICT)
+
+  /rbac/query-sets:
+    get:
+      summary: List query sets
+      description: >-
+        Returns the shipped sets, the sets of the caller's tenant, the sets of each tenant
+        under an active crossing, and, read-only and without version and times, the sets of
+        the tenants above the caller's.
+      operationId: listQuerySets
+      tags:
+        - RBAC
+      responses:
+        '200':
+          description: List of query sets
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/QuerySet'
+                  timestamp:
+                    type: string
+                    format: date-time
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+    post:
+      summary: Create query set
+      description: Creates a custom query set. Takes a presence tap. Refused for automation callers.
+      operationId: createQuerySet
+      tags:
+        - RBAC
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/QuerySetRequest'
+      responses:
+        '201':
+          description: Query set created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QuerySetResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: The name is taken (QUERY_SET_NAME_TAKEN) or the tenant holds the most sets it may (QUERY_SET_LIMIT)
+
+  /rbac/query-sets/kinds:
+    get:
+      summary: List fact kinds and safe tables
+      description: The catalogue from which a query set is built
+      operationId: listQueryFactKinds
+      tags:
+        - RBAC
+      responses:
+        '200':
+          description: Fact kinds and safe tables
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      kinds:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/QueryFactKind'
+                      tables:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/QueryTable'
+                  timestamp:
+                    type: string
+                    format: date-time
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /rbac/query-sets/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Query set ID
+        schema:
+          type: string
+    get:
+      summary: Get query set
+      description: >-
+        Returns what the set grants now. A set of a tenant above the caller's is read-only
+        and has no version and no times, as in the list.
+      operationId: getQuerySet
+      tags:
+        - RBAC
+      responses:
+        '200':
+          description: The query set
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QuerySetResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+    put:
+      summary: Update query set
+      description: >-
+        Replaces a custom set. The body carries the version it was made from. Takes a
+        presence tap. Refused for automation callers.
+      operationId: updateQuerySet
+      tags:
+        - RBAC
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/QuerySetRequest'
+      responses:
+        '200':
+          description: Query set updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QuerySetResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: The set was changed (VERSION_CONFLICT) or the name is taken (QUERY_SET_NAME_TAKEN)
+
+    delete:
+      summary: Delete query set
+      description: Deletes a custom set that no role uses. Takes a presence tap. Refused for automation callers.
+      operationId: deleteQuerySet
+      tags:
+        - RBAC
+      responses:
+        '200':
+          description: Query set deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      id:
+                        type: string
+                      deleted:
+                        type: boolean
+                  timestamp:
+                    type: string
+                    format: date-time
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: A role uses the set (QUERY_SET_IN_USE)
+
   /rbac/check:
     post:
       summary: Check permission
@@ -6509,6 +6760,9 @@ components:
             type: string
         tenant_id:
           type: string
+        query_set_id:
+          type: string
+          description: Query set of the role
 
     RoleRequest:
       type: object
@@ -6526,6 +6780,130 @@ components:
             type: string
         tenant_id:
           type: string
+        query_set_id:
+          type: string
+          description: >-
+            Query set of the role. Omitted in a create it is minimal-technician;
+            omitted in an update the set is kept.
+
+    QuerySet:
+      type: object
+      properties:
+        id:
+          type: string
+        tenant_id:
+          type: string
+          description: Absent for a shipped set
+        name:
+          type: string
+        description:
+          type: string
+        fact_kinds:
+          type: array
+          items:
+            type: string
+        tables:
+          type: array
+          items:
+            type: string
+        allow_raw:
+          type: boolean
+          description: A person may write a raw query with the set
+        version:
+          type: integer
+          format: int64
+          description: Absent for a set of a tenant above the caller's
+        read_only:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    QuerySetRequest:
+      type: object
+      required:
+        - name
+      properties:
+        tenant_id:
+          type: string
+          description: Create only. Omitted, it is the session tenant.
+        name:
+          type: string
+          pattern: '^[A-Za-z0-9][A-Za-z0-9 _.-]*$'
+        description:
+          type: string
+        fact_kinds:
+          type: array
+          items:
+            type: string
+        tables:
+          type: array
+          items:
+            type: string
+        allow_raw:
+          type: boolean
+        version:
+          type: integer
+          format: int64
+          description: Update only. The version the change was made from.
+
+    QuerySetResponse:
+      type: object
+      properties:
+        data:
+          $ref: '#/components/schemas/QuerySet'
+        timestamp:
+          type: string
+          format: date-time
+
+    QueryFactKind:
+      type: object
+      properties:
+        name:
+          type: string
+        description:
+          type: string
+        source:
+          type: string
+        columns:
+          type: array
+          items:
+            type: object
+            properties:
+              name:
+                type: string
+              description:
+                type: string
+        tables:
+          type: array
+          items:
+            type: string
+        platforms:
+          type: array
+          items:
+            type: string
+        private:
+          type: boolean
+
+    QueryTable:
+      type: object
+      properties:
+        name:
+          type: string
+        minimal:
+          type: boolean
+        private:
+          type: boolean
+        command_lines:
+          type: boolean
+          description: The table is not private but shows command lines or script text
+        platforms:
+          type: array
+          items:
+            type: string
 
     PermissionCheckRequest:
       type: object

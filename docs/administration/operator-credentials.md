@@ -1595,6 +1595,30 @@ needs `account:update`). Until it is used, a deleted person's triggers keep runn
 See [Workflow Triggers: when the owner's access changes](workflows.md#when-the-owners-access-changes)
 and [REST API: what an account set up](../api/rest-api.md#what-an-account-set-up).
 
+## cfg query-set — Query Sets
+
+A query set names what a role may ask devices for. The set is stored and managed now; the
+query workspace that follows enforces it. See
+[Query sets](../api/rest-api.md#query-sets) for the rules.
+
+```bash
+cfg query-set list
+cfg query-set show <set-id>
+cfg query-set kinds
+cfg query-set create --name helpdesk --fact-kind os,uptime --table uptime
+cfg query-set create --file set.yaml
+cfg query-set update <set-id> --fact-kind uptime,processes --table uptime,processes
+cfg query-set delete <set-id>
+cfg role set-query-set <role-id> --query-set <set-id> --justification "<text>"
+```
+
+`cfg query-set create --help` lists the flags and the YAML file fields (`name`,
+`description`, `tenant_id`, `fact_kinds`, `tables`, `allow_raw`). Create, update, delete and
+`cfg role set-query-set` each ask for a passkey tap, and automation cannot do them.
+`cfg query-set kinds` marks the tables that show command lines or script text.
+`set-query-set` changes the query set
+alone, so a permission change made to the same role at the same time is kept.
+
 ## Agent software authenticator
 
 `cfg authenticator` manages software WebAuthn authenticators: P-256 keys bound to
