@@ -27,7 +27,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	controllerrun "github.com/cfgis/cfgms/features/controller/run"
 	"github.com/cfgis/cfgms/pkg/ha"
+	secretsif "github.com/cfgis/cfgms/pkg/secrets/interfaces"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 	"github.com/cfgis/cfgms/pkg/testing/storage"
@@ -439,6 +441,120 @@ func TestWebAuthnCluster_PresenceTokenMintedOnAConsumedOnceOnB(t *testing.T) {
 	assert.Equal(t, ceremonyNotFound, out)
 	requireNoLocalCeremonyState(t, a)
 	requireNoLocalCeremonyState(t, b)
+}
+
+// sealedClusterFixture is a cluster whose nodes use the shared NonceStore as the
+// controller does, and that store itself.
+func sealedClusterFixture(t *testing.T, secrets secretsif.SecretStore) (f *clusterFixture, stored business.NonceStore) {
+	t.Helper()
+	f = newClusterFixture(t)
+	stored = f.nonces
+	f.nonces = controllerrun.NewSealedNonceStore(stored, secrets, nil, SealedNonceKeyPrefixes()...)
+	return f, stored
+}
+
+// A pending signature record that node A stores follows the at-rest rule, and node B
+// finishes the ceremony with it. A record in the form of the previous version finishes too.
+func TestWebAuthnCluster_PendingSignatureRecordFollowsTheAtRestRule(t *testing.T) {
+	const sess = "sealed-sign-sess"
+	a, username := setupOperatorPayloadSignServer(t)
+	b, _ := setupOperatorPayloadSignServer(t)
+	f, stored := sealedClusterFixture(t, a.GetSecretStore())
+	f.join(a)
+	f.join(b)
+	credID := []byte("sealed-sign-cred")
+	priv, pubKey := generateSyntheticCredential(t)
+	injectSignCredential(t, a, username, credID, pubKey, 0)
+	shareAccount(t, a, b, username)
+	principal := &Principal{ID: testAccountID(t, a, username)}
+	content := []byte("echo value-of-the-pending-record")
+
+	signCount := uint32(0)
+	for _, previousForm := range []bool{false, true} {
+		signCount++
+		body, err := json.Marshal(OperatorPayloadSignBeginRequest{Selector: "all", Content: content, Shell: "bash"})
+		require.NoError(t, err)
+		rec := doSignBegin(t, a, principal, sess, bytes.NewReader(body))
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var begin struct {
+			Data OperatorPayloadSignBeginResponse `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &begin))
+		challenge := begin.Data.Assertion.Response.Challenge.String()
+
+		// Read the stored record, and store it again: as it is, or in the previous form.
+		key := ceremonyPrefixPayloadSign + sess
+		record, found, err := stored.GetAndConsumeNonce(context.Background(), key)
+		require.NoError(t, err)
+		require.True(t, found)
+		for _, part := range []string{base64.StdEncoding.EncodeToString(content), challenge, "envelope", principal.ID} {
+			assert.NotContains(t, string(record), part)
+		}
+		require.NoError(t, stored.PutNonce(context.Background(), key, record, time.Minute))
+		if previousForm {
+			plain, found, err := f.nonces.GetAndConsumeNonce(context.Background(), key)
+			require.NoError(t, err)
+			require.True(t, found)
+			require.Contains(t, string(plain), "envelope")
+			require.NoError(t, stored.PutNonce(context.Background(), key, plain, time.Minute))
+		}
+
+		assertion := webauthntest.Assert(t, priv, credID, tvRPID, tvOrigin, challenge, webauthntest.WithSignCount(signCount))
+		done := doSignFinish(t, b, principal, sess, assertion.Reader())
+		require.Equal(t, http.StatusOK, done.Code, done.Body.String())
+		assert.Equal(t, "NO_ACTIVE_SIGN_SESSION", errCode(t, doSignFinish(t, a, principal, sess, assertion.Reader()).Body.Bytes()))
+	}
+	requireNoLocalCeremonyState(t, a)
+	requireNoLocalCeremonyState(t, b)
+}
+
+// Without the key, begin is refused and nothing is stored; ceremonies whose records hold
+// no request content go on.
+func TestWebAuthnCluster_PendingSignatureRecordNeedsTheKey(t *testing.T) {
+	a, username := setupOperatorPayloadSignServer(t)
+	f, stored := sealedClusterFixture(t, nil)
+	f.join(a)
+	injectCredentialWithPublicKey(t, a, username, []byte("cred-keyless"), []byte("pk"), 0)
+	principal := principalForAccount(t, a, username)
+
+	rec := doSignBegin(t, a, principal, "keyless-sess", validBeginBody())
+	assert.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+	assert.Equal(t, http.StatusServiceUnavailable, doPresenceBegin(t, a, principal).Code)
+	for _, key := range []string{ceremonyPrefixPayloadSign + "keyless-sess", ceremonyPrefixPresence + principal.ID} {
+		_, found, err := stored.GetAndConsumeNonce(context.Background(), key)
+		require.NoError(t, err)
+		assert.False(t, found, key)
+	}
+	requireNoLocalCeremonyState(t, a)
+	assert.Equal(t, http.StatusOK, doBegin(t, a, username).Code)
+}
+
+// The pending presence session and the presence token name a request, and follow the same
+// rule.
+func TestWebAuthnCluster_PresenceRecordsFollowTheAtRestRule(t *testing.T) {
+	ctx := context.Background()
+	a, b := setupTestServer(t), setupTestServer(t)
+	f, stored := sealedClusterFixture(t, a.GetSecretStore())
+	f.join(a)
+	f.join(b)
+	action := &presenceActionBinding{Method: "POST", Path: "/x", BodyHash: "hash-of-the-body", PermissionID: "perm:1"}
+	require.Equal(t, ceremonyOK, a.putPendingSession(ctx, &a.webAuthnPresenceSessions, ceremonyPrefixPresence, "p",
+		&webAuthnPendingSession{expires: time.Now().Add(time.Minute), binding: "p", action: action}, time.Minute))
+	require.Equal(t, ceremonyOK, a.putPresenceToken(ctx, "h", &presenceTokenRecord{
+		principalID: "p", expires: time.Now().Add(time.Minute), boundBodyHash: "hash-of-the-body"}))
+	for _, key := range []string{ceremonyPrefixPresence + "p", ceremonyPrefixPresenceToken + "h"} {
+		record, found, err := stored.GetAndConsumeNonce(ctx, key)
+		require.NoError(t, err)
+		require.True(t, found)
+		assert.NotContains(t, string(record), "hash-of-the-body")
+		require.NoError(t, stored.PutNonce(ctx, key, record, time.Minute))
+	}
+	session, out := b.takePendingSession(ctx, &b.webAuthnPresenceSessions, ceremonyPrefixPresence, "p")
+	require.Equal(t, ceremonyOK, out)
+	assert.Equal(t, action, session.action)
+	token, out := b.takePresenceToken(ctx, "h")
+	require.Equal(t, ceremonyOK, out)
+	assert.Equal(t, "hash-of-the-body", token.boundBodyHash)
 }
 
 func TestWebAuthnCluster_PresenceTokenKeepsActionBinding(t *testing.T) {

@@ -875,24 +875,58 @@ func TestTriggerStoreContract_ConfigUpgrade(t *testing.T) {
 	})
 }
 
+// TestNonceStoreContract_Expiry runs the shared expiry contract against every provider
+// that has a nonce store.
+func TestNonceStoreContract_Expiry(t *testing.T) {
+	t.Run("flatfile", func(t *testing.T) {
+		store, err := flatfile.NewFlatFileNonceStore(t.TempDir())
+		require.NoError(t, err)
+		business.NonceStoreExpiryContract(t, store)
+	})
+	t.Run("sqlite", func(t *testing.T) {
+		store, err := (&sqlite.SQLiteProvider{}).CreateNonceStore(map[string]interface{}{"path": ":memory:"})
+		require.NoError(t, err)
+		if closer, ok := store.(interface{ Close() error }); ok {
+			t.Cleanup(func() { _ = closer.Close() })
+		}
+		business.NonceStoreExpiryContract(t, store)
+	})
+	t.Run("database", func(t *testing.T) {
+		store, err := newContractDatabaseProviderOrSkip(t).CreateNonceStore(contractDatabaseConfig())
+		require.NoError(t, err)
+		business.NonceStoreExpiryContract(t, store)
+	})
+}
+
 // newContractDatabaseTriggerStoreOrSkip returns a trigger store that the database
 // provider opened, or skips as newContractDatabaseStewardStoreOrSkip does. The store
 // answers from the schema version record, which only the provider creates.
 func newContractDatabaseTriggerStoreOrSkip(t *testing.T) business.TriggerStore {
 	t.Helper()
+	store, err := newContractDatabaseProviderOrSkip(t).CreateTriggerStore(contractDatabaseConfig())
+	require.NoError(t, err)
+	return store
+}
+
+// newContractDatabaseProviderOrSkip returns a database provider for
+// contractDatabaseConfig, or skips as newContractDatabaseStewardStoreOrSkip does.
+func newContractDatabaseProviderOrSkip(t *testing.T) *database.DatabaseProvider {
+	t.Helper()
 	newContractDatabaseStewardStoreOrSkip(t)
+	provider := &database.DatabaseProvider{}
+	t.Cleanup(func() { _ = provider.Close() })
+	return provider
+}
+
+func contractDatabaseConfig() map[string]interface{} {
 	port := 5432
 	if p, err := strconv.Atoi(os.Getenv("CFGMS_TEST_DB_PORT")); err == nil {
 		port = p
 	}
-	provider := &database.DatabaseProvider{}
-	t.Cleanup(func() { _ = provider.Close() })
-	store, err := provider.CreateTriggerStore(map[string]interface{}{
+	return map[string]interface{}{
 		"host": "localhost", "port": port, "database": "cfgms_test", "username": "cfgms_test",
 		"password": os.Getenv("CFGMS_TEST_DB_PASSWORD"), "sslmode": "disable",
-	})
-	require.NoError(t, err)
-	return store
+	}
 }
 
 // TestWorkflowExecutionStoreContract_Cleanup runs the shared

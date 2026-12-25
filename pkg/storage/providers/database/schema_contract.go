@@ -78,6 +78,10 @@ const sealedReaderVersion = 2
 // trigger configurations.
 const sealedTriggerReaderVersion = 4
 
+// sealedNonceReaderVersion is the first schema version whose nodes read encrypted nonce
+// store entries. No contract step names it (see SealedNoncesAllowed).
+const sealedNonceReaderVersion = 6
+
 // contractSteps is the production step list.
 var contractSteps = []ContractStep{
 	{
@@ -218,15 +222,20 @@ type contractState struct {
 // lockContractState locks the version row and reads it. The lock serialises racing
 // nodes and the schema-version gate, which locks the same row.
 func lockContractState(ctx context.Context, tx *sql.Tx) (contractState, error) {
+	return readContractState(ctx, tx, " FOR UPDATE")
+}
+
+// readContractState reads the version row with the given locking clause.
+func readContractState(ctx context.Context, db rlsQuerier, locking string) (contractState, error) {
 	ctx, cancel := context.WithTimeout(ctx, contractStatementTimeout)
 	defer cancel()
 
 	var st contractState
 	var applied sql.NullInt64
-	err := tx.QueryRowContext(ctx, `
+	err := db.QueryRowContext(ctx, `
 		SELECT contract_applied, recent_gate_required,
 		       COALESCE(recent_gate_at >= now() - ($1::double precision * interval '1 second'), false)
-		FROM cfgms_schema_version WHERE id = 1 FOR UPDATE`,
+		FROM cfgms_schema_version WHERE id = 1`+locking,
 		business.NodeRegistryStaleAfter.Seconds(),
 	).Scan(&applied, &st.gateRequired, &st.gateIsRecent)
 	st.applied = applied.Int64
@@ -237,14 +246,29 @@ func lockContractState(ctx context.Context, tx *sql.Tx) (contractState, error) {
 // registered nodes below step.UnusedSince, and a recent gate pass below it from a node
 // that has not registered yet (invisible to the registry).
 func contractBlockers(ctx context.Context, tx *sql.Tx, step ContractStep, st contractState) ([]string, error) {
-	blockers, err := liveNodesBelow(ctx, tx, step.UnusedSince)
+	return blockersBelow(ctx, tx, step.UnusedSince, st)
+}
+
+func blockersBelow(ctx context.Context, db rlsQuerier, version int, st contractState) ([]string, error) {
+	blockers, err := liveNodesBelow(ctx, db, version)
 	if err != nil {
 		return nil, err
 	}
-	if st.gateIsRecent && st.gateRequired.Valid && st.gateRequired.Int64 < int64(step.UnusedSince) {
+	if st.gateIsRecent && st.gateRequired.Valid && st.gateRequired.Int64 < int64(version) {
 		blockers = append(blockers, fmt.Sprintf("a node that passed the schema-version gate at schema version %d and has not registered", st.gateRequired.Int64))
 	}
 	return blockers, nil
+}
+
+// nodesBelow describes every node that a contract step with version as its UnusedSince
+// would wait for. It takes no lock, so a node that starts at the same time can be
+// missing from the answer.
+func nodesBelow(ctx context.Context, db rlsQuerier, version int) ([]string, error) {
+	st, err := readContractState(ctx, db, "")
+	if err != nil {
+		return nil, fmt.Errorf("read version row: %w", err)
+	}
+	return blockersBelow(ctx, db, version, st)
 }
 
 // runContractStep is the body of a step transaction; the caller commits or rolls back.
@@ -297,12 +321,12 @@ func runContractStep(ctx context.Context, tx *sql.Tx, step ContractStep) error {
 // revision created it, can exist without schema_required. Each case is detected from
 // the catalog rather than inferred from a query error. A table without the column is
 // read as schema_required = 0 for every live row, which blocks (fail closed).
-func liveNodesBelow(ctx context.Context, tx *sql.Tx, unusedSince int) ([]string, error) {
+func liveNodesBelow(ctx context.Context, db rlsQuerier, unusedSince int) ([]string, error) {
 	ctx, cancel := context.WithTimeout(ctx, contractStatementTimeout)
 	defer cancel()
 
 	var tableExists, columnExists bool
-	if err := tx.QueryRowContext(ctx, `
+	if err := db.QueryRowContext(ctx, `
 		SELECT to_regclass('cfgms_node_registry') IS NOT NULL,
 		       EXISTS (SELECT 1 FROM information_schema.columns
 		               WHERE table_schema = current_schema()
@@ -319,7 +343,7 @@ func liveNodesBelow(ctx context.Context, tx *sql.Tx, unusedSince int) ([]string,
 	if columnExists {
 		versionExpr = "schema_required"
 	}
-	rows, err := tx.QueryContext(ctx, `
+	rows, err := db.QueryContext(ctx, `
 		SELECT node_id, `+versionExpr+` FROM cfgms_node_registry
 		WHERE updated_at >= now() - ($1::double precision * interval '1 second')
 		  AND `+versionExpr+` < $2::integer
