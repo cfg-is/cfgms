@@ -737,7 +737,9 @@ comes from the version's permission list.
   `?origin=`), whatever Run in and the Library pick say, and changing those does not close
   or reset a form being filled in. When more than one library of your tenant's chain holds
   the script, or the version is not published from your own tenant, they are not offered
-  and the panel says why. "Runs as" binds an
+  and the panel says why. When reading the script in your own tenant fails while a tenant
+  below or a library is picked, they are not offered and the panel says so with the read's
+  error and a Retry that reads it again. "Runs as" binds an
   automation grant, as `--grant` does. A root-scoped person and a person of the root tenant
   set a trigger up that runs only in their own tenant. The panel lists the triggers of that workflow, with when they fire, the pinned
   version and their status; manage them in the workflow's Schedule tab or with
