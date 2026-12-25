@@ -1661,53 +1661,6 @@ paths:
         '503':
           description: WORKFLOW_UNAVAILABLE or SERVICE_UNAVAILABLE
 
-  /runs:
-    get:
-      summary: List runs
-      description: >-
-        Returns the runs of the caller's own tenant, newest first; a root-scoped
-        caller without tenant gets every run it may read. tenant lists the runs of
-        exactly the named tenant instead: a tenant-scoped caller names its own
-        tenant or one below it, a root-scoped caller the root tenant or a tenant
-        its crossing covers; a tenant-scoped caller of the root tenant needs a
-        crossing for a tenant below it too. Requires steward:read-scripts.
-      operationId: listRuns
-      tags:
-        - Steward Actions
-      parameters:
-        - name: tenant
-          in: query
-          required: false
-          description: Tenant whose runs are listed
-          schema:
-            type: string
-        - name: limit
-          in: query
-          required: false
-          description: Runs on a page; a value outside 1-500 is clamped
-          schema:
-            type: integer
-            minimum: 1
-            maximum: 500
-            default: 50
-        - name: offset
-          in: query
-          required: false
-          description: Runs to skip
-          schema:
-            type: integer
-            minimum: 0
-            default: 0
-      responses:
-        '200':
-          description: The runs of the page
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '404':
-          description: TENANT_NOT_FOUND, for a tenant the caller may not list
-        '503':
-          description: SERVICE_UNAVAILABLE; the run service or the tenants could not be read
-
   /runs/{runId}:
     get:
       summary: Get a run

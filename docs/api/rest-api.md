@@ -993,12 +993,6 @@ A library script runs only as a step of a workflow run: run it now or on a sched
 - When every matched steward is offline, the request is refused with `400` `NO_CONNECTED_TARGETS`; no run, job or queue entry is created.
 - `skip_offline` is not part of the signed envelope. `targets` still lists every steward the signature authorizes, the offline ones included, and the caller must be allowed to act on every matched steward, also one that is left out. The `operator_payload.dispatch` audit event names the signed targets and, when stewards were left out, how many in `skipped_offline_count`.
 
-#### GET /api/v1/runs
-
-Permission `steward:read-scripts`. Returns an array of runs, newest first. `limit` (default 50, clamped to 1-500) and `offset` (default 0) select the page; a page shorter than `limit` is the last one.
-
-Without `tenant` a tenant-scoped caller gets the runs of its own tenant only, and a root-scoped caller every run it may read ([Operational record reads](#operational-record-reads-and-the-root-crossing-rule)). `?tenant=<id>` lists the runs of exactly that tenant: a tenant-scoped caller names its own tenant or one below it, a root-scoped caller the root tenant or a tenant its crossing covers. A tenant-scoped caller of the root tenant needs a crossing for a tenant below it too. A tenant that needs a crossing the caller does not have answers `401` with the tenant-crossing challenge; any other tenant, an unknown one, an empty value and a repeated parameter answer `404` `TENANT_NOT_FOUND`. `503` `SERVICE_UNAVAILABLE` means the run service or the tenants could not be read. A run now with `?tenant=` belongs to the tenant it names, so its list is read with the same `?tenant=`.
-
 #### GET /api/v1/runs/{run_id} and GET /api/v1/runs/{run_id}/jobs
 
 A run of a library script carries the version it was pinned to. The run record returns:
@@ -1015,7 +1009,7 @@ A person's run now of a library script, which carries that person's signature ([
 
 `GET /api/v1/runs/{run_id}` adds `signed_by_name`, the username of the `signed_by` account, only for a caller who may read that account: the signer, or a caller that holds `account:get`, meets that permission's assurance requirement without a step-up or a tap, and has the account in its scope as `GET /api/v1/accounts/{username}` decides it. For every other caller, and when the account no longer exists or could not be read, the field is absent and the rest of the answer is the same. The list never carries it.
 
-**Permissions of one run.** `GET /api/v1/runs/{run_id}` and `GET /api/v1/runs/{run_id}/jobs` take `steward:read-scripts`, and `DELETE /api/v1/runs/{run_id}` takes `steward:execute-scripts`, as before. A caller that holds neither but holds `workflow:read` (the reads) or `workflow:execute` (the cancel) passes that permission's gate instead (its own assurance requirement; the cancel takes no tap under either permission) and reaches only a run a workflow execution started, in a tenant the caller may act in; any other run answers `404` `NOT_FOUND`, as a run of another tenant does. `GET /api/v1/runs` (the list) takes `steward:read-scripts` only.
+**Permissions of one run.** `GET /api/v1/runs/{run_id}` and `GET /api/v1/runs/{run_id}/jobs` take `steward:read-scripts`, and `DELETE /api/v1/runs/{run_id}` takes `steward:execute-scripts`, as before. A caller that holds neither but holds `workflow:read` (the reads) or `workflow:execute` (the cancel) passes that permission's gate instead (its own assurance requirement; the cancel takes no tap under either permission) and reaches only a run a workflow execution started, in a tenant the caller may act in; any other run answers `404` `NOT_FOUND`, as a run of another tenant does. `GET /api/v1/runs` (the list) is unchanged.
 
 ### Run now of a library script
 

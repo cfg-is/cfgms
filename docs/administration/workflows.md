@@ -663,10 +663,7 @@ names [`cfg script publish`](#publishing-a-script-version).
 Otherwise it confirms the matched stewards (`--yes` for more than one), runs
 the workflow at that exact version with `--target` as `targets` and each `--param` as
 `param_<name>`, waits at most a minute for the execution to name its run, and
-prints the run ID. `cfg steward run-list` lists the runs of your own tenant, newest first, and
-with `--tenant <tenant>` those of a tenant below it: a run started with `--tenant` is in that
-tenant's list. A page holds 50 runs (`--limit`, at most 500), and `--offset` reads the next one.
-`cfg steward run-status`, `run-result` and `run-cancel` then read and
+prints the run ID. `cfg steward run-status`, `run-result` and `run-cancel` then read and
 cancel that run as any other; `run-status` also names the workflow execution. For a
 person's signed run now, `run-status` and `run-result` (above its job table) print
 `Signed by <username> (<account id>) with a passkey` (a WebAuthn signature) or the same line
@@ -682,7 +679,7 @@ example, or it expired) or that was cancelled shows `Result:` and the reason in 
 exit code; a script that failed without an exit code (it timed out, for example, or did not
 start) shows `Failed with no exit code` and the reason as its error text, without what the
 script printed before, which the steward does not report; a job that has not ended shows `No result yet:` and
-its status. `--device <steward id>` shows one device, and is an error when the run has no job for it. The texts come from the device, so each
+its status. `--device <steward id>` shows one device. The texts come from the device, so each
 line is indented, Windows line ends are shown as plain ones, and every other control character
 except newline and tab, and every Unicode bidirectional control, is shown as `?`. A terminal
 may still wrap a long line, and the next row then starts with the device's own text: use
@@ -769,10 +766,6 @@ that it started, or until nothing was run. Picking another tenant clears the cou
 Library pick. When the tenants below yours cannot be listed, Run in is not offered and the
 script runs in your own tenant; a root-scoped person then gets no count, and the confirm
 step shows the number of stewards in the signed run.
-
-Run history lists the runs of one tenant, newest first, 50 on a page. Its Runs of select offers
-the same tenants as Run in and opens on the tenant of the last run you started since you opened
-Scripts, or else on your own. A root-scoped person has no select and sees every run they may read.
 
 A person who holds `workflow:execute` and `operator-payload:sign` (the run is signed) and not
 `script:admin` picks and runs a script in the same panel: the library table loads the run-pick view (name, description, shell, version,

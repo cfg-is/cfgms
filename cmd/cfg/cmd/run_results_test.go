@@ -145,7 +145,7 @@ func TestStewardRunResult_JSONHoldsTheRunAndTheJobs(t *testing.T) {
 	one, _ := runResultJSONFor(t, "s2", nil, runResultJobs())
 	require.Len(t, one.Jobs, 1)
 	assert.Equal(t, "s2", one.Jobs[0]["device_id"], "--device filters the JSON")
-	_, raw := runResultJSONFor(t, "", nil, []map[string]any{})
+	_, raw := runResultJSONFor(t, "none", nil, runResultJobs())
 	assert.Contains(t, raw, `"jobs": []`)
 }
 

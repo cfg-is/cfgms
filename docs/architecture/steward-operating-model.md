@@ -1287,7 +1287,22 @@ per-steward filtering never requires an unsigned or re-signed-by-a-relay payload
 A fetch failure only logs and leaves the verifier holding whatever manifest, if any, it
 last verified — script execution availability never depends on this round trip
 succeeding. X.509 operator payloads do depend on a recent success: they are refused once
-the last verified manifest is older than the freshness bound (see below). Epic #3571,
+the last verified manifest is older than the freshness bound (see below).
+
+A command with an X.509 operator proof can arrive while the steward holds no fresh
+manifest, for example on a new connection whose first fetch still runs. When the
+controller's signature on it verifies and it is for this steward and recent, the steward
+waits for a fetch before it checks the certificate
+(`TransportClient.awaitRevocationManifest`). Commands that wait at the same
+time share one fetch, and none waits longer than 10 seconds after the start of that fetch.
+The steward starts one when none runs, except in the 2 seconds after the last one ended;
+one fetch may take a minute. At most 32 commands wait; one more is checked at once. A
+waiting command holds up no other command. The check after the wait is the same as without
+it: with no fresh manifest the command is refused. A command whose client was locked or
+disconnected during the wait does not run. A steward with a fresh manifest makes no extra
+fetch. The refresh ends when the client disconnects.
+
+Epic #3571,
 previously cited here as the tracker for this gap, is closed with all sub-issues
 complete and did not add this delivery path; #4400 is the issue that did.
 

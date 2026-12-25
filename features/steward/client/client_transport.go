@@ -265,6 +265,13 @@ type TransportClient struct {
 	// Command handler
 	commandHandler *commands.Handler
 
+	// manifestRefresher keeps the manifest of commandHandler's revocation verifier
+	// current. Nil when no manifest can be fetched and on a client built report-only.
+	// Guarded by mu.
+	manifestRefresher *operatorroster.ManifestRefresher
+	// manifestWaiters counts the commands in awaitRevocationManifest.
+	manifestWaiters atomic.Int32
+
 	// Configuration executor (unified engine — same as standalone mode)
 	configExecutor *execution.Executor
 
@@ -1267,13 +1274,21 @@ func (c *TransportClient) subscribeCommands(ctx context.Context, controlPlane co
 	c.commandHandler = cmdHandler
 	c.mu.Unlock()
 
-	c.logger.Info("Subscribing to commands", "steward_id", logging.RedactedID(stewardID))
-	if err := controlPlane.SubscribeCommands(ctx, stewardID, func(ctx context.Context, sc *cpTypes.SignedCommand) error {
+	receive := func(ctx context.Context, sc *cpTypes.SignedCommand) error {
 		err := c.receiveCommand(ctx, sc, cmdHandler.HandleCommand)
-		// Reached only when the dispatch did not panic (a panic unwinds to the
-		// provider's recover), so a completed command clears the panic reason.
+		// Reached only when the dispatch did not panic (a panic unwinds to the recover
+		// of the provider or of receiveBesideQueue), so a completed command clears the
+		// panic reason.
 		c.healthReasonRegistry().ClearIfCode(componentCommandHandle, healthReasonCodePanic)
 		return err
+	}
+	c.logger.Info("Subscribing to commands", "steward_id", logging.RedactedID(stewardID))
+	if err := controlPlane.SubscribeCommands(ctx, stewardID, func(ctx context.Context, sc *cpTypes.SignedCommand) error {
+		if c.needsRevocationManifest(sc) {
+			go c.receiveBesideQueue(ctx, sc, receive)
+			return nil
+		}
+		return receive(ctx, sc)
 	}); err != nil {
 		return fmt.Errorf("failed to subscribe to commands: %w", err)
 	}
@@ -1403,7 +1418,12 @@ func (c *TransportClient) receiveCommand(
 	sc *cpTypes.SignedCommand,
 	dispatch func(context.Context, *cpTypes.SignedCommand) error,
 ) error {
-	attempt := func() error { return c.attemptCommand(ctx, sc, dispatch) }
+	attempt := func() error {
+		if err := c.awaitRevocationManifest(ctx, sc); err != nil {
+			return err
+		}
+		return c.attemptCommand(ctx, sc, dispatch)
+	}
 	err := c.checkInStreamOrder(ctx, sc, attempt)
 	if err != nil {
 		// Before the report: a slow control channel must not hold up a later push.
@@ -1513,6 +1533,67 @@ func (c *TransportClient) signingPushWaitLimit() time.Duration {
 		return defaultSigningPushWait
 	}
 	return c.signingPushWait
+}
+
+// maxManifestWaiters bounds the commands that wait for a revocation manifest at the
+// same time. A command over the bound is checked at once.
+const maxManifestWaiters = 32
+
+// needsRevocationManifest reports whether sc has an X.509 operator proof while the client
+// has no fresh revocation manifest, as on a new connection whose first fetch still runs.
+func (c *TransportClient) needsRevocationManifest(sc *cpTypes.SignedCommand) bool {
+	c.mu.RLock()
+	refresher := c.manifestRefresher
+	c.mu.RUnlock()
+	return refresher != nil && !refresher.Fresh() && commands.HasX509OperatorProof(sc)
+}
+
+// receiveBesideQueue receives a command that can wait for the revocation manifest. It
+// runs in its own goroutine: the control plane hands over the commands it held before
+// the subscription one after another, and the wait must not delay the ones behind it.
+func (c *TransportClient) receiveBesideQueue(ctx context.Context, sc *cpTypes.SignedCommand, receive func(context.Context, *cpTypes.SignedCommand) error) {
+	if err := recoverToError(c.logger, componentCommandHandle, c.recordComponentPanic, func() error { return receive(ctx, sc) }); err != nil {
+		c.logger.Error("command handler error",
+			"command_id", logging.SanitizeLogValue(sc.Command.ID),
+			"error", logging.SanitizeLogValue(err.Error()))
+	}
+}
+
+// awaitRevocationManifest holds a command that needs a revocation manifest until a fetch
+// has ended (ManifestRefresher.AwaitFresh). The dispatch then checks the certificate, and
+// refuses it when there is still no fresh manifest. The wait comes before the term
+// reservation and before the command ID is recorded, and only for a command of the
+// controller for this steward.
+func (c *TransportClient) awaitRevocationManifest(ctx context.Context, sc *cpTypes.SignedCommand) error {
+	if !c.needsRevocationManifest(sc) {
+		return nil
+	}
+	c.mu.RLock()
+	handler, refresher := c.commandHandler, c.manifestRefresher
+	c.mu.RUnlock()
+	if err := handler.PrecheckOrigin(sc); err != nil {
+		var badSignature *commands.SignatureCheckError
+		if errors.As(err, &badSignature) {
+			// Not left to the dispatch: a signing push that ends in between would let the
+			// command pass there without the wait. The caller checks it again after the push.
+			return err
+		}
+		return nil // The dispatch refuses it.
+	}
+	defer c.manifestWaiters.Add(-1)
+	if c.manifestWaiters.Add(1) > maxManifestWaiters {
+		c.logger.Warn("Too many commands wait for the revocation manifest; checking this one now",
+			"command_id", logging.SanitizeLogValue(sc.Command.ID))
+		return nil
+	}
+	c.logger.Info("Command waits for the revocation manifest",
+		"command_id", logging.SanitizeLogValue(sc.Command.ID),
+		"command_type", logging.SanitizeLogValue(string(sc.Command.Type)))
+	refresher.AwaitFresh(ctx)
+	if c.dropsReceivedCommands(ctx) || c.clientStopping() {
+		return fmt.Errorf("%w: the client stopped while the command waited for the revocation manifest", commands.ErrUnauthenticatedCommand)
+	}
+	return nil
 }
 
 // attemptCommand runs the fence check and the dispatch for one command, once. It
@@ -1944,16 +2025,17 @@ func (c *TransportClient) commandScriptEmitter(existingEmitter *EventEmitter, st
 // manifest endpoint (operatorroster.ManifestPath — see that constant's doc comment for
 // why this is a separate route from the admin-only, certificate:list-gated
 // GET /api/v1/certificates/revocation-manifest a steward certificate cannot reach).
-// Started in a goroutine bound to ctx — the same context Connect received from its
-// caller, which in production is the steward's process-lifetime run context (see
-// cmd/steward/main.go's registerAndConnect and runStewardInternal), never a
-// per-command context — so a slow or unreachable controller never blocks Connect
-// returning: execution availability must not depend on a controller round trip,
-// exactly the case this control exists for (a leaked operator credential coinciding
-// with an attacker blocking the connection). A fetch failure only logs; the
-// verifier keeps answering from whatever manifest, if any, it last verified
-// (RunPeriodicRefresh's contract) — and X.509 operator payloads are refused once that
-// manifest is older than operatorroster.ManifestMaxAge.
+// Started in a goroutine that ends with ctx or when the client disconnects. ctx is the
+// context Connect received from its caller, which in production is the steward's
+// process-lifetime run context (see cmd/steward/main.go's registerAndConnect and
+// runStewardInternal), never a per-command context — so a slow or unreachable
+// controller never blocks Connect returning: execution availability must not depend on
+// a controller round trip, exactly the case this control exists for (a leaked operator
+// credential coinciding with an attacker blocking the connection). A fetch failure only
+// logs; the verifier keeps answering from whatever manifest, if any, it last verified,
+// and X.509 operator payloads are refused once that manifest is older than
+// operatorroster.ManifestMaxAge. A command that carries one when no fresh manifest is
+// held waits for a fetch first (awaitRevocationManifest).
 func (c *TransportClient) startRevocationManifestRefresh(ctx context.Context, revocationVerifier *operatorroster.RevocationVerifier) {
 	moduleTrustMode := c.moduleTrustMode
 	if moduleTrustMode == "" {
@@ -1976,11 +2058,19 @@ func (c *TransportClient) startRevocationManifestRefresh(ctx context.Context, re
 	// VerifyManifest's "unexpected manifest kind %q"), so an attacker-controlled or
 	// tampered response reaches this sink. Same rule as every other error logged in
 	// this file — never log a bare err.
-	go revocationVerifier.RunPeriodicRefresh(ctx, httpClient, manifestURL, moduleTrustMode,
-		revocationManifestRefreshInterval, func(err error) {
+	ctx, cancel := c.untilDisconnect(ctx)
+	refresher := operatorroster.NewManifestRefresher(ctx, revocationVerifier, httpClient, manifestURL, moduleTrustMode,
+		func(err error) {
 			c.logger.Warn("Revocation manifest fetch failed; continuing on last verified manifest",
 				"error", logging.SanitizeLogValue(err.Error()))
 		})
+	c.mu.Lock()
+	c.manifestRefresher = refresher
+	c.mu.Unlock()
+	go func() {
+		defer cancel()
+		refresher.Run(revocationManifestRefreshInterval)
+	}()
 }
 
 // setupCommandHandler creates and configures the command handler with all command types.

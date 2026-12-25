@@ -127,14 +127,7 @@ func startLockedCtl(t *testing.T, mgr *cert.Manager, addr string, acceptClientCA
 		CommonName: "locked-test-signer", Organization: "Locked Test", ValidityDays: 30, KeySize: 2048,
 	})
 	require.NoError(t, err)
-	operator, err := mgr.GenerateClientCertificate(&cert.ClientCertConfig{
-		CommonName: "operator.test", ValidityDays: 30, KeySize: 2048, ClientID: "operator.test",
-		TemplateModifier: func(template *x509.Certificate) {
-			cert.SetPayloadSigningMarker(template)
-			require.NoError(t, cert.SetAccountBinding(template, lockedOperatorAccountID))
-		},
-	})
-	require.NoError(t, err)
+	operator := newOperatorCert(t, mgr)
 
 	c := &lockedCtl{
 		mgr: mgr, caPEM: caPEM, root: root, reg: registry.NewRegistry(), addr: ln.Addr().String(),
@@ -168,6 +161,20 @@ func startLockedCtl(t *testing.T, mgr *cert.Manager, addr string, acceptClientCA
 		return nil
 	}))
 	return c
+}
+
+// newOperatorCert issues the certificate an operator signs payloads with.
+func newOperatorCert(t *testing.T, mgr *cert.Manager) *cert.Certificate {
+	t.Helper()
+	operator, err := mgr.GenerateClientCertificate(&cert.ClientCertConfig{
+		CommonName: "operator.test", ValidityDays: 30, KeySize: 2048, ClientID: "operator.test",
+		TemplateModifier: func(template *x509.Certificate) {
+			cert.SetPayloadSigningMarker(template)
+			require.NoError(t, cert.SetAccountBinding(template, lockedOperatorAccountID))
+		},
+	})
+	require.NoError(t, err)
+	return operator
 }
 
 func (c *lockedCtl) waitConnected(t *testing.T) {

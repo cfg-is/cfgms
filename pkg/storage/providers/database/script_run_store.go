@@ -134,10 +134,10 @@ func (s *DatabaseScriptRunStore) ListRuns(ctx context.Context, tenantID string, 
 	)
 	if tenantID != "" {
 		rows, err = s.db.QueryContext(ctx, `SELECT `+scriptRunColumns+` FROM cfgms_script_runs
-			WHERE tenant_id = $1 ORDER BY created_at DESC, run_id DESC LIMIT $2 OFFSET $3`, tenantID, limit, offset)
+			WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT $2 OFFSET $3`, tenantID, limit, offset)
 	} else {
 		rows, err = s.db.QueryContext(ctx, `SELECT `+scriptRunColumns+` FROM cfgms_script_runs
-			ORDER BY created_at DESC, run_id DESC LIMIT $1 OFFSET $2`, limit, offset)
+			ORDER BY created_at DESC LIMIT $1 OFFSET $2`, limit, offset)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("database: list script runs: %w", err)

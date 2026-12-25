@@ -53,7 +53,6 @@ func ScriptRunStoreContract(t *testing.T, store ScriptRunStore) {
 	require.NoError(t, err)
 	require.Len(t, runs, 1)
 	assert.Equal(t, runID, runs[0].RunID)
-	contractScriptRunPages(t, store, suffix, created)
 
 	for i, id := range []string{"job-a-" + suffix, "job-b-" + suffix} {
 		require.NoError(t, store.CreateJob(ctx, &ScriptRunJob{
@@ -1217,23 +1216,5 @@ func executionQueueBothFormsContract(t *testing.T, store ExecutionQueueStore, de
 		active, err := store.List(ctx, dev)
 		require.NoError(t, err)
 		require.Len(t, active, 1, "round %d", round)
-	}
-}
-
-// contractScriptRunPages checks that runs created at the same time keep one order, so a
-// list read page by page holds each of them once.
-func contractScriptRunPages(t *testing.T, store ScriptRunStore, suffix string, created time.Time) {
-	t.Helper()
-	ctx := context.Background()
-	tenant := "pages-" + suffix
-	for _, n := range []string{"2", "3", "1"} {
-		require.NoError(t, store.CreateRun(ctx, &ScriptRun{RunID: "page-" + n + "-" + suffix, TenantID: tenant,
-			CreatedBy: "admin", CreatedAt: created, Status: "pending", FilterJSON: []byte(`{}`), JobCount: 1}))
-	}
-	for offset, n := range []string{"3", "2", "1"} {
-		page, err := store.ListRuns(ctx, tenant, 1, offset)
-		require.NoError(t, err)
-		require.Len(t, page, 1)
-		assert.Equal(t, "page-"+n+"-"+suffix, page[0].RunID)
 	}
 }

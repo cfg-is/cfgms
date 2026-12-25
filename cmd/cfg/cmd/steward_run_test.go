@@ -765,7 +765,7 @@ func TestStewardRunCommandsRegistered(t *testing.T) {
 	for _, cmd := range stewardCmd.Commands() {
 		names[cmd.Name()] = true
 	}
-	for _, want := range []string{"run-script", "run-command", "run-list", "run-status", "run-result", "run-cancel"} {
+	for _, want := range []string{"run-script", "run-command", "run-status", "run-result", "run-cancel"} {
 		assert.True(t, names[want], "stewardCmd must have %q subcommand", want)
 	}
 }

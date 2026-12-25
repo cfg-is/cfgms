@@ -1092,43 +1092,45 @@ func (s *Server) handlePostRunCommand(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleListRuns handles GET /api/v1/runs.
-// Returns a tenant-scoped, paginated list of runs, newest first. The tenant is the
-// authenticated principal's own; global-scope (admin mTLS) principals receive runs
-// across all tenants. ?tenant= lists the runs of that one tenant instead, when the
-// caller may read it (selectRunListTenant). A tenant_id query param is ignored.
+// Returns a tenant-scoped, paginated list of runs. TenantID is always sourced
+// from the authenticated principal's context — any tenant_id query param supplied
+// by the caller is silently discarded. Global-scope (admin mTLS) principals
+// receive runs across all tenants.
 func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
 	if s.runManager == nil {
 		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Run service not available", "SERVICE_UNAVAILABLE")
 		return
 	}
 
-	principal, tenantID, ok := s.authRunAccess(w, r)
+	_, tenantID, ok := s.authRunAccess(w, r)
 	if !ok {
 		return
 	}
 
-	selected, ok := s.selectRunListTenant(w, r)
-	if !ok {
-		s.logger.Info("Run list refused for the tenant the request names",
-			"principal_id", logging.SanitizeLogValue(principal.ID))
-		return
-	}
-	if selected != "" {
-		tenantID = selected
+	limit := 50
+	if limitStr := r.URL.Query().Get("limit"); limitStr != "" {
+		if l, err := strconv.Atoi(limitStr); err == nil {
+			if l < 1 {
+				l = 1
+			}
+			if l > 500 {
+				l = 500
+			}
+			limit = l
+		}
 	}
 
-	limit, offset := runListPage(r)
+	offset := 0
+	if offsetStr := r.URL.Query().Get("offset"); offsetStr != "" {
+		if o, err := strconv.Atoi(offsetStr); err == nil && o >= 0 {
+			offset = o
+		}
+	}
 
 	readScope := s.tenantReadScope(r, "GET /api/v1/runs")
-	// The read scope decides the named tenant too: it records the use of an MSP's grant,
-	// as it does for the list without a tenant.
-	if selected != "" && !readScope.Allows(selected) {
-		s.writeTenantNotFound(w)
-		return
-	}
 	var runs []*controllerrun.RunRecord
 	var err error
-	if selected == "" && readScope.boundarySubject() {
+	if readScope.boundarySubject() {
 		runs, err = s.listReadableRuns(r.Context(), readScope, limit, offset)
 		readScope.LogSummary()
 	} else {
@@ -1144,51 +1146,6 @@ func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.writeSuccessResponse(w, runViews(runs))
-}
-
-// runListPage is the page a run list request asks for: limit (default 50, clamped to
-// 1-500) and offset (default 0). A value that is not a number is ignored.
-func runListPage(r *http.Request) (limit, offset int) {
-	limit = 50
-	if l, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil {
-		limit = min(max(l, 1), 500)
-	}
-	if o, err := strconv.Atoi(r.URL.Query().Get("offset")); err == nil && o >= 0 {
-		offset = o
-	}
-	return limit, offset
-}
-
-// selectRunListTenant resolves the ?tenant= of a run list to the stored ID of the one
-// tenant to list, "" when the request names none. A tenant-scoped caller names its own
-// tenant or one below it, decided as for the ?tenant= of a workflow run
-// (selectWorkflowTargetTenant); a root-scoped caller names the root tenant or one its
-// ADR-025 crossing covers (selectAuthorizedTenant). Any other tenant, an empty value and
-// a repeated parameter get the 404 of an unknown tenant, a missing crossing its
-// challenge, and 503 answers when the tenants cannot be resolved. It writes the
-// response and returns ok=false on refusal.
-func (s *Server) selectRunListTenant(w http.ResponseWriter, r *http.Request) (tenantID string, ok bool) {
-	values, named := r.URL.Query()["tenant"]
-	if !named {
-		return "", true
-	}
-	scope := callerTenantScope(r)
-	switch {
-	case len(values) != 1 || values[0] == "":
-		s.writeTenantNotFound(w)
-		return "", false
-	case scope.IsRoot(): //architecture:allow-root-scope -- a root caller names one tenant, which passes the ADR-025 crossing
-		return s.selectAuthorizedTenant(w, r, values[0])
-	case scope.IsTenant() && scope.Path() != "":
-		if values[0] == scope.Path() {
-			return scope.Path(), true
-		}
-		tenantID, _, ok = s.selectWorkflowTargetTenant(w, r, values[0])
-		return tenantID, ok
-	default:
-		s.writeTenantNotFound(w)
-		return "", false
-	}
 }
 
 // runView is a run as GET /runs and GET /runs/{run_id} return it: the stored record
