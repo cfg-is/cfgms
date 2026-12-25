@@ -290,7 +290,7 @@ func (s *Server) complianceSteward(w http.ResponseWriter, r *http.Request, route
 // recordedSteward returns a steward from its durable record alone. On false the
 // response has been written.
 func (s *Server) recordedSteward(w http.ResponseWriter, r *http.Request, stewardID, route string) (*service.StewardInfo, bool) {
-	rec, err := (*business.StewardRecord)(nil), error(business.ErrStewardNotFound)
+	rec, err := (*business.StewardRecord)(nil), business.ErrStewardNotFound
 	if s.stewardStore != nil {
 		rec, err = s.stewardStore.GetSteward(r.Context(), stewardID)
 	}

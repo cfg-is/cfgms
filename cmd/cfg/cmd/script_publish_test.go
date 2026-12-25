@@ -145,9 +145,9 @@ func TestScriptPublish_SendsEveryFieldAndTheFileUnchanged(t *testing.T) {
 		"  Description:  Removes files\n", "  Author:       ops\n", "  Category:     maintenance\n", "  Tags:         disk, temp\n",
 		"  Shell:        bash\n", "  Platforms:    linux, darwin, windows\n", "  Timeout:      10m0s\n", "  Idempotent:   yes\n",
 		"  File:         " + file + "\n",
-		`    level (type "int", required, default 12345678901234567890, allowed values ["1" "2"], from DNA "OS.Level", description "How deep")` + "\n",
-		`    dry (type "bool", optional, default false)` + "\n",
-		`    mode (type "string, optional", optional, default "5", allowed values ["a | b" "c"])` + "\n",
+		`    "level" (type "int", required, default 12345678901234567890, allowed values ["1" "2"], from DNA "OS.Level", description "How deep")` + "\n",
+		`    "dry" (type "bool", optional, default false)` + "\n",
+		`    "mode" (type "string, optional", optional, default "5", allowed values ["a | b" "c"])` + "\n",
 		fmt.Sprintf("  Content size: %d bytes\n", len(content)), "  Signed:       yes, ecdsa-sha384\n",
 		"  Request body: sha256:" + sha256Hex(requests[0].body) + "\n",
 	} {
@@ -350,6 +350,26 @@ func TestScriptPublish_ParameterFlagsExcludeEachOther(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "none of the others can be")
 	assert.Empty(t, s.all())
+}
+
+// A parameter's name and default are free JSON: whatever they hold, the confirmation line
+// shows them as one value and never as further fields.
+func TestScriptPublish_NoParameterValueReadsAsAnotherField(t *testing.T) {
+	ciReportOnFailure(t)
+	s := newScriptPublishServer(t, http.StatusCreated, publishedBody("disk-cleanup", "1.2.0", true))
+	run, err := runScriptPublishCommand(t, s.args(writePublishFile(t, "cleanup.sh", []byte("echo ok\n")),
+		"--parameter", `{"name":"list","type":"string","default":["1, allowed values [\"2\"]","a<b>&c",3,null]}`,
+		"--parameter", `{"name":"object","type":"string","default":{"z":{"b":true},"a":"x), from DNA \"OS.Level\"\u009b"}}`,
+		"--parameter", `{"name":"level (type \"int\", required)","type":"string"}`)...)
+	require.NoError(t, err)
+	for _, want := range []string{
+		`    "list" (type "string", optional, default ["1, allowed values [\"2\"]","a<b>&c",3,null])` + "\n",
+		`    "object" (type "string", optional, default {"a":"x), from DNA \"OS.Level\"` + escapeControl("\u009b") + `","z":{"b":true}})` + "\n",
+		`    "level (type \"int\", required)" (type "string", optional)` + "\n",
+	} {
+		assert.Contains(t, run.stderr, want)
+	}
+	assert.NotContains(t, run.stderr, "\u009b")
 }
 
 func TestScriptPublish_FileOfExactlyOneMiBIsSent(t *testing.T) {
