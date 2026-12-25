@@ -245,6 +245,7 @@ type Server struct {
 	watchPingInterval               time.Duration                            // Issue #3613: cockpit watch ping cadence; 0 = defaultWatchPingInterval
 	absentCapabilities              []interfaces.AbsentCapability            // Issue #3409: declared-optional capabilities absent in this deployment
 	osqueryDispatcher               stewardOsqueryDispatcher                 // Issue #3569: controller-side dispatch to steward OsqueryQuery streams
+	osqueryQuestions                atomic.Int32                             // live osquery requests on this node now, at most maxLiveOsqueryQuestions
 	enrolmentTokenMintLimiter       *sourceRateLimiter                       // Issue #3717: per-source rate limit on enrolment-token mint
 	credentialRequestLodgeLimiter   *sourceRateLimiter                       // Issue #3717: per-source rate limit on credential-request lodge
 	stopCredentialRequestSweep      chan struct{}                            // Issue #3717: signals runCredentialRequestExpirySweep to exit

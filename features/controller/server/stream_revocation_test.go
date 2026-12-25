@@ -21,6 +21,9 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
 
+	transportpb "github.com/cfgis/cfgms/api/proto/transport"
+	stewardosquery "github.com/cfgis/cfgms/features/controller/osquery"
+	osquerymodule "github.com/cfgis/cfgms/features/modules/extended/osquery"
 	"github.com/cfgis/cfgms/pkg/cert"
 	"github.com/cfgis/cfgms/pkg/logging"
 )
@@ -43,6 +46,7 @@ type revocationTestEnv struct {
 	// which runs only after the interceptor has passed the admission check and
 	// started the re-check watcher. A stream refused at admission never signals.
 	admittedCh chan struct{}
+	osquery    *stewardosquery.OsqueryHandler // the live query side of the server
 }
 
 // startRevocationServer runs a TCP gRPC server with mTLS from a real
@@ -72,6 +76,9 @@ func startRevocationServer(t *testing.T, checker streamRevocationChecker, interv
 
 	env := &revocationTestEnv{mgr: mgr, handlerCh: make(chan error, 1), admittedCh: make(chan struct{}, 8)}
 	logger := logging.NewLogger("debug")
+	env.osquery = stewardosquery.NewOsqueryHandler(logger)
+	composite := newCompositeTransportServer(newRecordingHandler(), logger)
+	composite.SetOsqueryHandler(env.osquery)
 	var obs revokedPeerObserver
 	if len(observer) > 0 {
 		obs = observer[0]
@@ -92,6 +99,7 @@ func startRevocationServer(t *testing.T, checker streamRevocationChecker, interv
 			return ss.Context().Err()
 		}),
 	)
+	transportpb.RegisterStewardTransportServer(s, composite)
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	go func() { _ = s.Serve(lis) }()
@@ -104,10 +112,8 @@ func startRevocationServer(t *testing.T, checker streamRevocationChecker, interv
 	return env
 }
 
-// openStream issues a fresh client certificate and opens the Hold stream.
-// The returned error is the first RecvMsg result, which carries the
-// admission refusal when the interceptor rejects the stream.
-func (e *revocationTestEnv) openStream(t *testing.T, ctx context.Context, revokeFirst bool) (serial string, recv func() error) {
+// dial issues a fresh client certificate and returns a connection that uses it.
+func (e *revocationTestEnv) dial(t *testing.T, revokeFirst bool) (serial string, conn *grpc.ClientConn) {
 	t.Helper()
 	c, err := e.mgr.GenerateClientCertificate(&cert.ClientCertConfig{
 		CommonName: "steward-test", Organization: "Test", ValidityDays: 30,
@@ -121,13 +127,21 @@ func (e *revocationTestEnv) openStream(t *testing.T, ctx context.Context, revoke
 	cfg := e.clientTLS(t)
 	cfg.Certificates = []tls.Certificate{pair}
 
-	conn, err := grpc.NewClient(e.addr, grpc.WithTransportCredentials(credentials.NewTLS(cfg)))
+	conn, err = grpc.NewClient(e.addr, grpc.WithTransportCredentials(credentials.NewTLS(cfg)))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
+	return c.SerialNumber, conn
+}
 
+// openStream opens the Hold stream with a fresh client certificate.
+// The returned error is the first RecvMsg result, which carries the
+// admission refusal when the interceptor rejects the stream.
+func (e *revocationTestEnv) openStream(t *testing.T, ctx context.Context, revokeFirst bool) (serial string, recv func() error) {
+	t.Helper()
+	serial, conn := e.dial(t, revokeFirst)
 	cs, err := conn.NewStream(ctx, &grpc.StreamDesc{StreamName: "Hold", ServerStreams: true, ClientStreams: true}, revocationTestMethod)
 	require.NoError(t, err)
-	return c.SerialNumber, func() error {
+	return serial, func() error {
 		var out emptypb.Empty
 		return cs.RecvMsg(&out)
 	}
@@ -176,6 +190,42 @@ func TestStreamRevocation_ValidCertCancelledAfterRevocation(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("client did not observe stream termination")
 	}
+}
+
+// TestStreamRevocation_LiveQueryStreamEnds has a revoked steward that keeps its
+// OsqueryQuery stream open. The interceptor ends only the context of the stream, not
+// Recv, so the real handler must watch it.
+func TestStreamRevocation_LiveQueryStreamEnds(t *testing.T) {
+	env := startRevocationServer(t, nil, 25*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	serial, conn := env.dial(t, false)
+	stream, err := transportpb.NewStewardTransportClient(conn).OsqueryQuery(ctx)
+	require.NoError(t, err)
+	q, err := osquerymodule.CheckQuery("linux", []string{"os_version"}, "SELECT name FROM os_version")
+	require.NoError(t, err)
+
+	// The request on the stream proves that the handler holds it.
+	asked := make(chan error, 1)
+	go func() {
+		for {
+			_, err := env.osquery.QuerySteward(ctx, "steward-test", q, nil)
+			if !errors.Is(err, stewardosquery.ErrStewardNotConnected) {
+				asked <- err
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+	_, err = stream.Recv()
+	require.NoError(t, err)
+
+	require.NoError(t, env.mgr.Revoke(serial))
+	_, err = stream.Recv() // the client never closes the stream
+	assert.Equal(t, codes.PermissionDenied, status.Code(err), "%v", err)
+	assert.ErrorIs(t, <-asked, stewardosquery.ErrStewardDisconnected)
+	_, err = env.osquery.QuerySteward(ctx, "steward-test", q, nil)
+	assert.ErrorIs(t, err, stewardosquery.ErrStewardNotConnected)
 }
 
 func TestStreamRevocation_LookupErrorRefusedAtAdmission(t *testing.T) {

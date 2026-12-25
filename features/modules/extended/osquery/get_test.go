@@ -338,7 +338,7 @@ func TestGet_TamperedBinaryRefusedOnNextCall(t *testing.T) {
 		t.Fatalf("first Get(host:cpu) on an untampered bundle failed: %v", err)
 	}
 
-	binPath, err := m.runner.verifiedBinPath()
+	binPath, err := m.runner.verifiedBinPath(m.runner.install)
 	if err != nil {
 		t.Fatalf("resolve verified binary path: %v", err)
 	}
