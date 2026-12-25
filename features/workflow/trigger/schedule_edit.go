@@ -19,6 +19,11 @@ import (
 //   - after the edit only the times the edited schedule names are due.
 //
 // No due time is fired twice: a fire claims it in the store (claimDue).
+//
+// A node that takes over two changes of the schedule at once sees only the later one: the
+// store keeps no earlier version. A due time between the two follows the schedule the node
+// had armed, so it can fire one that the first change removed, as a node does that has not
+// taken over a change yet. The fire passes the same check of its authority as any other.
 
 // keepDue gives next, which takes the place of replaced (nil when nothing was armed), the
 // due time that replaced left. A due time that stays the same keeps its jitter.

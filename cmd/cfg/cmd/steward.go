@@ -24,7 +24,6 @@ import (
 	"strings"
 	"text/tabwriter"
 	"time"
-	"unicode"
 
 	"github.com/cfgis/cfgms/pkg/operatorpayload"
 	"github.com/spf13/cobra"
@@ -1039,18 +1038,6 @@ type stewardHealthReason struct {
 	Component string `json:"component"`
 	Code      string `json:"code"`
 	Message   string `json:"message,omitempty"`
-}
-
-// sanitizeTerminal replaces control characters (including ESC) in steward-supplied
-// text with '?', so a compromised steward cannot inject terminal escape
-// sequences or forge output lines through a health reason.
-func sanitizeTerminal(s string) string {
-	return strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) {
-			return '?'
-		}
-		return r
-	}, s)
 }
 
 // formatReasonsColumn renders the REASONS list column: the first reason code,

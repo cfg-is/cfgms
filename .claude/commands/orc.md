@@ -685,6 +685,14 @@ whose body has `<!-- owner-flow -->`. Its `number` is null; use its
   `.epics_audit_due` (read it with the filter of step 7). List it under
   `Needs a person`: "the item is at Ready, but the last run ended in REPORT
   and is not audited".
+- **Private items are a list of their own.** They are not in
+  `owner_start_recommendations`. In each cycle also run
+  `./.claude/tooling/scripts/po-act.sh state '[.private_items[]?]'`. The cycle
+  starts an entry with `action: start` itself, with `dispatch --private`, by
+  the rules of [Private items](#private-items): one at a time, and none while
+  another private run is live or has no audit yet. The stop rules of this step
+  hold for it too (`dispatch_blocked`, the free places). An entry with
+  `action: hold` needs no action. Name an entry by its `item_id` only.
 - `action: hold` → nothing. List it under `Owners held` with its `reason`:
   - `not_ready` — the epic's project item is at another status (`status`
     names it).
@@ -1517,7 +1525,10 @@ argument; exit 2 otherwise). It checks the reviewer side, canon and memory,
 capacity, the image, an unfinished run, then the item (a `Ready` draft with
 the marker, no issue, no `## Protected Paths`) and its `WorkKey`. Start one
 private item at a time while this is new: start none while another private
-run is live or has no audit yet.
+run is live or has no audit yet. A private run has a run id
+`epic-<N>-<stamp>-<hex>` with `<N>` from 900000000 to 999999998 in
+`po-act.sh dispatch status`; its audit is done when the item's `OwnerAudit`
+names that run. Both the cycle (step 6) and `/orc start <ITEM_ID>` start one.
 
 | Output of `dispatch --private` | Exit | Meaning |
 |---|---|---|

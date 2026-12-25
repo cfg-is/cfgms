@@ -522,7 +522,8 @@ trigger ID, and `ReplaceConfig` overwrites one that has not changed since it was
 leaves `updated_at` and every other column alone. SQLite has one controller and always
 allows them. SQL triggers on its table record in `script_run_text_erase` that the
 database file has to be compacted when a configuration that is not encrypted is replaced
-or deleted. The database store answers from the contract floor
+or deleted; the first open of a database with an older schema version records it too, for
+trigger configurations as for stored executions. The database store answers from the contract floor
 (`min_node_version` at 4 or above). A store without the interface is given encrypted
 configurations only.
 
