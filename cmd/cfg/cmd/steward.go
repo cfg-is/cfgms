@@ -356,10 +356,11 @@ Each steward's block shows its exit code and output. A job the controller ended
 without a result from the steward, or that was cancelled, shows "Result:" with the
 same text as 'cfg steward run-result' in place of an exit code. A job's stderr
 is printed to cfg's stderr under "=== <steward> stderr ===",
-with control characters other than newline, carriage return and tab replaced by
-'?'. Output and stderr are each capped at 64 KB per steward in the CLI display;
-past the cap a truncation warning is printed to stderr. --json carries exit_code,
-output, stderr, status, result_code and result_detail per steward, unaltered.
+with control characters other than newline, carriage return and tab, and Unicode
+bidirectional controls, replaced by '?'. Output and stderr are each capped at 64 KB
+per steward in the CLI display; past the cap a truncation warning is printed to
+stderr. --json carries exit_code, output, stderr, status, result_code and
+result_detail per steward, unaltered.
 
 Exit status: 0 only when every matched steward's job completed and the run ended
 completed. Otherwise, after every block (or the whole JSON) is printed, cfg exits
@@ -2460,14 +2461,14 @@ func execJobResultLine(job runJobRecord) string {
 
 // printExecStderr writes a job's stderr to cfg's stderr under a
 // "=== <key> stderr ===" header, capped and with control characters other than
-// newline, carriage return and tab replaced by '?'. A stderr that is the
-// result_detail already shown on the Result line is not printed again.
+// newline, carriage return and tab, and bidirectional controls, replaced by '?'. A
+// stderr that is the result_detail already shown on the Result line is not printed again.
 func printExecStderr(key string, job runJobRecord) {
 	if job.Stderr == "" || job.Stderr == job.ResultDetail {
 		return
 	}
 	stderr := capExecText(key, "stderr", job.Stderr)
-	fmt.Fprintf(os.Stderr, "=== %s stderr ===\n%s", escapeControl(key), sanitizeExecStderr(stderr))
+	fmt.Fprintf(os.Stderr, "=== %s stderr ===\n%s", escapeControl(key), maskTerminalControls(stderr, "\r"))
 	if !strings.HasSuffix(stderr, "\n") {
 		fmt.Fprintln(os.Stderr)
 	}
@@ -2480,19 +2481,7 @@ func capExecText(key, stream, text string) string {
 		return text
 	}
 	fmt.Fprintf(os.Stderr, "warning: %s for %s truncated at 64 KB\n", stream, escapeControl(key))
-	return text[:execCLIOutputCap]
-}
-
-// sanitizeExecStderr replaces every control character except newline, carriage
-// return and tab with '?': the steward supplies the text, and it must not drive
-// the terminal.
-func sanitizeExecStderr(s string) string {
-	return strings.Map(func(r rune) rune {
-		if r != '\n' && r != '\r' && r != '\t' && unicode.IsControl(r) {
-			return '?'
-		}
-		return r
-	}, s)
+	return cutText(text, execCLIOutputCap)
 }
 
 // ---------------------------------------------------------------------------

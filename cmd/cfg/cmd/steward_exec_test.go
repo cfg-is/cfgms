@@ -634,13 +634,13 @@ func execTwoMatches() []StewardInfo {
 func TestExec_FailedCommandPrintsStderrSanitizedAndErrors(t *testing.T) {
 	stdout, stderr, err := runExecAgainst(t, execOneMatch(), []map[string]interface{}{
 		{"job_id": "j1", "device_id": "s1", "status": "failed", "exit_code": 7,
-			"output": "out\n", "stderr": "boom\x1b[31m\x07 bad\ttab\r\n"},
+			"output": "out\n", "stderr": "boom\x1b[31m\x07 \u202ebad\ttab\r\n"},
 	}, "", false)
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "host-one#s1")
 	assert.Contains(t, stdout, "=== host-one#s1 ===\nExit code: 7\nout\n")
-	assert.Contains(t, stderr, "=== host-one#s1 stderr ===\nboom?[31m? bad\ttab\r\n")
+	assert.Contains(t, stderr, "=== host-one#s1 stderr ===\nboom?[31m? ?bad\ttab\r\n")
 	assert.NotContains(t, stdout, "boom", "stderr text must not reach stdout")
 	assert.NotContains(t, stdout+stderr, "\x1b")
 	assert.NotContains(t, stdout+stderr, "\x07")
@@ -659,6 +659,18 @@ func TestExec_StderrOverCapIsTruncatedWithWarning(t *testing.T) {
 	parts := strings.SplitN(stderr, "=== host-one#s1 stderr ===\n", 2)
 	require.Len(t, parts, 2)
 	assert.True(t, parts[1] == kept+"\n", "stderr must be exactly the first execCLIOutputCap bytes, got %d bytes", len(parts[1]))
+}
+
+// TestExec_CutSplitsNoCharacter proves the display cap never leaves half a character.
+func TestExec_CutSplitsNoCharacter(t *testing.T) {
+	kept := strings.Repeat("e", execCLIOutputCap-1)
+	stdout, stderr, err := runExecAgainst(t, execOneMatch(), []map[string]interface{}{
+		{"job_id": "j1", "device_id": "s1", "status": "completed", "exit_code": 0, "output": kept + "é", "stderr": kept + "é"},
+	}, "", false)
+
+	require.NoError(t, err)
+	assert.True(t, strings.HasSuffix(stdout, "\n"+kept), "output ends before the character that does not fit")
+	assert.True(t, strings.HasSuffix(stderr, "\n"+kept+"\n"), "stderr ends before the character that does not fit")
 }
 
 // TestExec_RejectedJobSaysWhyOnceAndErrors proves a rejection reason that the
