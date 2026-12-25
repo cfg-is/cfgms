@@ -194,9 +194,9 @@ inputs, and waits, at most a minute, for the execution to name the run it starte
 
 A script version runs now only when a person published it or approved it with a
 tap. When it has not been, nothing is run and cfg says so: a person with
-script:publish publishes the version (web script library) or approves it (script
-approvals), then runs it. Running is one act; nothing is saved or published at run
-time.
+script:publish publishes the version with 'cfg script publish', or a person
+approves it (script approvals), then runs it. Running is one act; nothing is
+saved or published at run time.
 
 Every run is signed by you over the exact run: the script, its parameters and the
 stewards --target matched. The signature is made with your operator signing
@@ -216,7 +216,12 @@ hint. A device of another tenant that --target names by id (id:, or a bare stewa
 ID) is not left out: the controller refuses a run that names one, so cfg refuses it
 before the confirm and before anything runs, says how many named devices belong to
 another tenant, and that --tenant <tenant>, or leaving them out of --target, runs
-it. A controller that does not name the run tenant leaves, without --tenant, the
+it. cfg counts only the devices it can run on: a named device of another tenant that
+is deregistered or revoked is dropped before the preview and is not counted as named.
+When no other match is left, or what is left is refused as above, cfg refuses; when
+cfg goes ahead with the run tenant's other matches (or without a preview, when it may
+not list stewards), the controller refuses the run instead, before anything runs.
+A controller that does not name the run tenant leaves, without --tenant, the
 preview unfiltered and these refusals to the controller; with --tenant cfg keeps
 the matches whose tenant ID is the --tenant value as given. A --param value is used as given; a
 parameter you do not give is filled per device from its DNA binding, then its
@@ -487,6 +492,25 @@ Examples:
 	RunE: runStewardDecommission,
 }
 
+// decommissionRefusal words the controller's refusal to decommission the steward. A 503 is
+// the fleet store, unless the controller says that it accepts no changes at the moment.
+func decommissionRefusal(client *APIClient, resp *http.Response, stewardID string) error {
+	switch resp.StatusCode {
+	case http.StatusNotFound:
+		return fmt.Errorf("steward %s not found", stewardID)
+	case http.StatusForbidden:
+		return fmt.Errorf("decommission requires an admin mTLS certificate")
+	case http.StatusServiceUnavailable:
+		if peekAPIErrorCode(resp) == "CHANGES_PAUSED" {
+			return client.parseError(resp)
+		}
+		return fmt.Errorf("fleet store unavailable; retry later")
+	default:
+		body, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("API request failed: %s - %s", resp.Status, string(body))
+	}
+}
+
 func runStewardDecommission(_ *cobra.Command, args []string) error {
 	selector := args[0]
 
@@ -512,19 +536,10 @@ func runStewardDecommission(_ *cobra.Command, args []string) error {
 			}
 			defer func() { _ = resp.Body.Close() }()
 
-			switch resp.StatusCode {
-			case http.StatusOK:
-				return json.RawMessage(`{"status":"decommissioned"}`), nil
-			case http.StatusNotFound:
-				return nil, fmt.Errorf("steward %s not found", s.ID)
-			case http.StatusForbidden:
-				return nil, fmt.Errorf("decommission requires an admin mTLS certificate")
-			case http.StatusServiceUnavailable:
-				return nil, fmt.Errorf("fleet store unavailable; retry later")
-			default:
-				body, _ := io.ReadAll(resp.Body)
-				return nil, fmt.Errorf("API request failed: %s - %s", resp.Status, string(body))
+			if resp.StatusCode != http.StatusOK {
+				return nil, decommissionRefusal(client, resp, s.ID)
 			}
+			return json.RawMessage(`{"status":"decommissioned"}`), nil
 		})
 
 	if stewardDecommissionJSONOutput {

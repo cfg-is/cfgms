@@ -170,37 +170,48 @@ func nodeAfterScheduledAt(t *testing.T, store business.TriggerStore, id string, 
 	return m
 }
 
-// TestSchedule_TwoEditsReadAsOne: a node can read an edit of the schedule and a later edit of
-// something else at once, with a due time between them. The schedule counts from its own edit.
+// TestSchedule_TwoEditsReadAsOne: a node can read two edits at once, with a due time between
+// them. When the second is of something else, the schedule counts from its own edit. When both
+// are of the schedule, the node cannot see the first, and the due time follows the schedule it
+// had armed.
 func TestSchedule_TwoEditsReadAsOne(t *testing.T) {
 	ctx := contextWithTenantAndPrincipal("tenant-a", "alice")
 	due := time.Now().Truncate(time.Minute)
-	atDue := due.UTC().Format("4 15 * * *")
+	atDue, later, evenLater := due.UTC().Format("4 15 * * *"), inAnHour(due), inAnHour(due.Add(time.Hour))
+	const off = "" // the schedule is not enabled
 	for _, tc := range []struct {
-		name          string
-		before, after string
-		runs          int
+		name                  string
+		before, first, second string
+		runs                  int
 	}{
-		{"the first adds the due time", inAnHour(due), atDue, 1},
-		{"the first drops the due time", atDue, inAnHour(due), 0},
+		{"the first adds the due time", later, atDue, atDue, 1},
+		{"the first drops the due time", atDue, later, later, 0},
+		{"the first adds the due time and the second drops it", later, atDue, evenLater, 0},
+		{"the first drops the due time and the second is of the schedule too", atDue, later, evenLater, 1},
+		{"the first turns the schedule off and the second on", atDue, off, atDue, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			before := scheduleTrigger("e-1")
-			before.Schedule.CronExpression = tc.before
+			scheduled := func(cron string) *Trigger {
+				trig := scheduleTrigger("e-1")
+				if trig.Schedule.Enabled = cron != off; trig.Schedule.Enabled {
+					trig.Schedule.CronExpression = cron
+				}
+				return trig
+			}
 			ma, mb, _, store, _ := twoNodesWithStores(t, time.Hour)
 			ma.SetSetupAuthorizer(allowAllAuthorizer{})
 			at(mb, due.Add(-10*time.Second))
-			require.NoError(t, ma.CreateTrigger(ctx, before))
+			require.NoError(t, ma.CreateTrigger(ctx, scheduled(tc.before)))
 			require.NoError(t, mb.reconcileFromStore(ctx))
 
-			edit := scheduleTrigger("e-1")
-			edit.Schedule.CronExpression = tc.after
-			require.NoError(t, ma.UpdateTrigger(ctx, edit))
-			mc := nodeAfterScheduledAt(t, store, "e-1", due.Add(-5*time.Second))
-			described := scheduleTrigger("e-1")
-			described.Description, described.Schedule.CronExpression = "edited", tc.after
-			require.NoError(t, mc.UpdateTrigger(ctx, described))
-			assert.True(t, due.Add(-5*time.Second).Equal(storedTrigger(t, store, "e-1").ScheduledAt), "the schedule was not set again")
+			firstAt := due.Add(-5 * time.Second)
+			require.NoError(t, ma.UpdateTrigger(ctx, scheduled(tc.first)))
+			mc := nodeAfterScheduledAt(t, store, "e-1", firstAt)
+			second := scheduled(tc.second)
+			second.Description = "edited"
+			require.NoError(t, mc.UpdateTrigger(ctx, second))
+			assert.Equal(t, tc.first == tc.second, firstAt.Equal(storedTrigger(t, store, "e-1").ScheduledAt),
+				"scheduled_at changes with the schedule only")
 
 			edited := storedEdit(t, store, "e-1")
 			at(mb, edited)

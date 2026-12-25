@@ -25,10 +25,7 @@ package api_test
 // path are temp dirs, the guard spawner records the start instead of registering an OS
 // guard (the real per-OS guard is covered in features/steward/launcherupdate), and the
 // steward trusts the test publisher key the controller verified the publish with
-// (TransportConfig.UpgradePublisherTrustStore) instead of the key built into it. The
-// steward also gets its own gRPC data plane provider instance
-// (TransportConfig.DataPlaneProvider): the process-wide registered one is the
-// controller's here, while a steward process has its own.
+// (TransportConfig.UpgradePublisherTrustStore) instead of the key built into it.
 
 import (
 	"context"
@@ -61,7 +58,6 @@ import (
 	stewardregistration "github.com/cfgis/cfgms/features/steward/registration"
 	"github.com/cfgis/cfgms/features/tenant"
 	"github.com/cfgis/cfgms/pkg/cert"
-	dpgrpc "github.com/cfgis/cfgms/pkg/dataplane/providers/grpc"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/modules/trust"
 	"github.com/cfgis/cfgms/pkg/registration"
@@ -325,7 +321,6 @@ func connectFlowStewardVia(t *testing.T, base, transportAddr string, reg *stewar
 		require.NoError(t, os.WriteFile(filepath.Join(tlsDir, name), []byte(pem), 0o600))
 	}
 
-	dataPlane := dpgrpc.New()
 	cfg := &client.TransportConfig{
 		ControllerURL:              transportAddr,
 		ControllerHTTPSBaseURL:     base,
@@ -338,9 +333,6 @@ func connectFlowStewardVia(t *testing.T, base, transportAddr string, reg *stewar
 		UpgradePublisherTrustStore: publisher,
 		LauncherUpdatePaths:        &s.paths,
 		LauncherGuardSpawner:       s.spawner,
-		// The controller in this process holds the registered gRPC data plane
-		// provider; the steward has its own, as a steward process does.
-		DataPlaneProvider: dataPlane,
 		// Bounds the first dial; the controller is already up.
 		InitialConnectTimeout: 30 * time.Second,
 		Logger:                s.log,
@@ -361,7 +353,6 @@ func connectFlowStewardVia(t *testing.T, base, transportAddr string, reg *stewar
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		_ = c.Disconnect(ctx)
-		_ = dataPlane.Stop(ctx)
 	})
 	require.NoError(t, c.InitializeConfigExecutor(reg.TenantID), "steward InitializeConfigExecutor")
 	s.client = c

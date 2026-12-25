@@ -739,6 +739,8 @@ Publishes a version; the script id is `metadata.id`. The script is created when 
 
 Publishes a version; the script id is the path `{id}`. When `metadata.id` is present and differs from `{id}`, the request is refused with `400` `ID_MISMATCH`; when it is empty, the path id is used. This is the route clients use, because it needs no read first.
 
+CLI: `cfg script publish <file> --id <id> --version <v> --shell <shell> --platform <platform>` ([flags](../administration/workflows.md#publishing-a-script-version)).
+
 **Authentication:** Required, human channels only: a web session cookie, a `cfg` session bearer or an mTLS channel. An API key or an automation grant principal is refused with `403`.  
 **Required permission:** `script:publish` (the implicit administrator holds it; no default role holds it, and any other account holds it only when an operator grants it explicitly)  
 **Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each request, as for [`POST /api/v1/accounts`](#post-apiv1accounts), with `permission="script:publish"` in the challenge. The token is bound to the exact request body.
@@ -4069,7 +4071,8 @@ check every run passes.
   earlier release, or on a node that does not know the schedule's time zone. An update
   with a schedule that runs repairs it. A trigger stored with another
   status than `active` is not set up to fire, so it carries neither the reason nor the
-  marker, and enabling it is refused (see
+  marker, even when its schedule cannot run. Enabling it is refused in that case; a
+  trigger whose schedule runs is enabled as usual (see
   [enable](#post-apiv1triggersidenable)). One exception: when a node cannot read
   the changed record of a trigger it already knows, it does not fire that trigger and
   answers `error`, the marker and the general sentence, whatever the stored status is, until
@@ -4150,6 +4153,18 @@ check every run passes.
     names from before the change is not run late.
   - A trigger that is disabled and enabled again starts from the moment it is enabled: a time
     that was due before that is not run.
+
+  Three cases are outside this:
+  - Every 15 seconds a node takes over the changes that other nodes made. When it takes over
+    two changes of the schedule at once (also `enabled` off and on again), it sees only the
+    last one. A time between the two then follows the schedule from before both: the node can
+    start a run at a time that the first change had removed, and starts none at a time that
+    only the first change had named.
+  - A node that cannot list the stored triggers when a change is made through it can stop
+    running that schedule until it can list them again. A time that passes before that is
+    lost, unless another node runs the schedules by then.
+  - During an upgrade, a node that still runs an earlier release can lose a time that was due
+    just before a change.
 
   `scheduled_at` is when the schedule was set: at the create, or at the last update that
   changed when it is due (its expression, time zone, start, end or `enabled`). It is absent on
