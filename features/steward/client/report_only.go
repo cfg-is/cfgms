@@ -59,7 +59,7 @@ const (
 	ReasonControllerLockedDown = controlplaneInterfaces.LockedDownReason
 
 	// ReasonTamperLocked is recorded when the controller sent TamperState{locked}.
-	ReasonTamperLocked = "tamper.locked"
+	ReasonTamperLocked = cpTypes.ReasonCodeTamperLocked
 )
 
 // Names of the components a report-only link may start.
