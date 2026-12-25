@@ -151,6 +151,22 @@ func TestRun_LimitsStopTheProcess(t *testing.T) {
 	}
 }
 
+// A process can say in more than one way that it got no memory.
+func TestIsOutOfMemory(t *testing.T) {
+	for text, want := range map[string]bool{
+		"terminate called after throwing an instance of 'std::bad_alloc'": true,
+		"fatal error: runtime: out of memory":                             true,
+		"fatal error: runtime: cannot allocate memory":                    true,
+		"fork: Cannot allocate memory":                                    true,
+		"Error: no such table: x":                                         false,
+		"":                                                                false,
+	} {
+		if got := isOutOfMemory(text); got != want {
+			t.Errorf("isOutOfMemory(%q) = %v, want %v", text, got, want)
+		}
+	}
+}
+
 func TestRun_AnswerLimitsGivePartialResult(t *testing.T) {
 	tests := []struct {
 		name, mode string

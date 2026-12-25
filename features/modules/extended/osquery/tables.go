@@ -4,7 +4,9 @@
 package osquery
 
 // This file is the safe-table review: one entry for every table of the pinned
-// osquery release, made by a person. A table with no entry is refused.
+// osquery release. CheckQuery refuses a table with no entry.
+// Private and Minimal are recorded for query sets, which do not exist yet: today
+// no code reads the two marks.
 //
 // Rules of the review:
 //   - Blocked: the table sends a request, needs a path or address the caller
@@ -14,11 +16,10 @@ package osquery
 //     filled only by event collection, which stays off.
 //   - Private: safe, but shows what a person did or keeps, or text in which
 //     people put secrets: command lines, script text, URLs that can hold a
-//     password. Not in the agent set. processes, launchd and services show
-//     command lines too and are not marked, because basic facts need them. A set
-//     without the raw query reaches them only through a fact kind, and a fact
-//     kind that returns a command line is itself private.
-//   - Minimal: every technician sees it on the asset page of a device.
+//     password. Meant to stay out of a set for agents. processes, launchd and
+//     services show command lines too and are not marked, because basic facts
+//     need them.
+//   - Minimal: basic facts of a device, meant for the smallest set of a technician.
 //   - NoName: columns that steer what the table reads. They may be visible in
 //     a result, but a query that uses the table may not name them.
 //   - NoRead: columns that make osquery open a path a local user chooses. It does

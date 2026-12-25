@@ -27,7 +27,7 @@ import (
 //  2. Only administrators can write the install tree.
 //  3. The folder of the binary holds nothing the bundle does not list. On Windows
 //     a program loads a library from its own folder first.
-//  4. The binary has the SHA-256 compiled into this steward, in every trust mode:
+//  4. The binary has the SHA-256 compiled in for the release, in every trust mode:
 //     in the default mode check 1 compares the files only with an unsigned file
 //     beside them. The pin covers the binary and no other file. It comes last, so
 //     the bytes it reads are already out of reach of other users.

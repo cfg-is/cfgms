@@ -1,19 +1,26 @@
 # The osquery module: which queries may run
 
-The `osquery` module (`features/modules/extended/osquery`) runs read-only queries on a
+The `osquery` module (`features/modules/extended/osquery`) is made to run read-only queries on a
 device with the official osquery binary of one pinned release. This page describes the
-rules that every query passes and where each rule lives in the code.
+rules of the package and where each rule lives in the code.
 
 **What works today.** The table review, the query check, the limited runner and the bundle
-tool are implemented. No steward opens the live query stream yet, so
-`POST /api/v1/osquery/query` still answers `not_connected` for every steward.
+tool are implemented and tested as a package. **Nothing in the product uses the check or the runner yet:**
 
-## The rules do not trust the controller
+- No steward contains the package or runs the module, so no steward checks or refuses a query today.
+- No steward opens the live query stream, so `POST /api/v1/osquery/query` answers `not_connected`
+  for every steward. The controller imports the package only for its query catalog
+  (`catalog.go`). It does not call the query check.
 
-The table review and the query check are compiled into both the controller and the steward.
-The steward must check every query again before it runs, because a controller or an
-administrator account can be compromised. A compromised controller can then read what the
-safe tables show, and nothing else, through this path.
+## The rules must not trust the controller
+
+This is a requirement for the steward side, which is not built yet. When a steward runs live
+queries, it must contain the table review and the query check itself, and it must check every query
+again before it runs, because a controller or an administrator account can be compromised. A
+compromised controller could then read what the safe tables show, and nothing else, through this
+path. The controller must check a query before it sends it. The package takes nothing from the
+controller but the query, the platform and the list of allowed tables, so the same code can serve
+both sides.
 
 ## Safe-table review
 
@@ -55,8 +62,8 @@ that may not even be read is `NoRead`: a query may not name it, and may not use 
 
 ## Query check
 
-`CheckQuery(platform, allowedTables, query)` returns a `CheckedQuery` or a refusal. Only a
-`CheckedQuery` can be run. The rules are closed by default:
+`CheckQuery(platform, allowedTables, query)` returns a `CheckedQuery` or a refusal. The runner
+accepts only a `CheckedQuery`. The rules are closed by default:
 
 1. One `SELECT` of at most 8192 bytes, made of plain names, numbers, text in single quotes and
    a fixed list of signs. No comments, quoted names, semicolon, `WITH`, `NATURAL` or window
@@ -83,6 +90,8 @@ argument list, an environment built from nothing, and the query on its standard 
 | Temporary files | 64 MiB | resource limit for each file, sum measured | measured | measured |
 | Output | 4 MiB | answer cut, marked partial | same | same |
 | Rows | 5000 | answer cut, marked partial | same | same |
+
+The measured sum of the temporary files also counts the output, so its bound is 68 MiB.
 
 A process that does not end after a kill cannot block the caller: after 5 s `Run` returns
 `ErrStillRunning`. The runner then refuses every query with `ErrBusy` until that process has ended,

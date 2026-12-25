@@ -62,9 +62,9 @@ var ErrNoVerifiedInstallation = errors.New(
 // is strict).
 //
 // CheckTree reports an error when anyone but an administrator can write in the
-// folder tree it is given. It is required: with nil nothing is run. The steward
-// passes its module-tree check; this package cannot import that one, because the
-// controller imports this package.
+// folder tree it is given. It is required: with nil nothing is run. The
+// module-tree check of the steward (features/steward/modules/install) fits; this
+// package cannot import it, because the controller imports this package.
 //
 // WorkRoot is the folder, as an absolute path, below which each run gets a
 // private folder. It must be a folder of the steward in which no other user can

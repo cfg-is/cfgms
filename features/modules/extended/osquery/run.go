@@ -25,8 +25,8 @@ import (
 //     the steward's environment is passed on.
 //   - The query is sent only after every limit is in force. A limit that cannot
 //     be applied or checked ends the run.
-//   - The process is always reaped and its private folder always removed. The
-//     next query starts only after that, also when a killed process hangs in the
+//   - The process is always reaped, and its private folder is removed, or the
+//     run ends with an error. The next query starts only after that, also when a killed process hangs in the
 //     kernel and the caller already has an error.
 
 // Limits bounds one run.
@@ -35,7 +35,8 @@ type Limits struct {
 	Timeout time.Duration
 	// MemoryBytes bounds the private memory of the process.
 	MemoryBytes int64
-	// TempBytes bounds what the process may write to files.
+	// TempBytes bounds what the process may write to files. The measured sum
+	// also counts the answer, so its bound is TempBytes + OutputBytes.
 	TempBytes int64
 	// OutputBytes bounds the answer as osquery prints it (JSON).
 	OutputBytes int64
@@ -399,9 +400,12 @@ func checkUsage(guard *processGuard, limits Limits) error {
 	return nil
 }
 
-// isOutOfMemory reports whether osquery said that an allocation failed.
+// isOutOfMemory reports whether osquery said that an allocation failed. "annot
+// allocate memory" is the text of the system error ENOMEM, with either case of its
+// first letter.
 func isOutOfMemory(stderr string) bool {
-	return strings.Contains(stderr, "out of memory") || strings.Contains(stderr, "bad_alloc")
+	return strings.Contains(stderr, "out of memory") || strings.Contains(stderr, "annot allocate memory") ||
+		strings.Contains(stderr, "bad_alloc")
 }
 
 // headBuffer keeps the first max bytes written to it and drops the rest, so a

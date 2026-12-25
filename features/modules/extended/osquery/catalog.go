@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026 Jordan Ritz
 
-// Package osquery: catalog.go defines the bundle-embedded query registry for
+// Package osquery: catalog.go defines the query registry for
 // the ad-hoc osquery RPC path (Issue #3566, Epic #2855).
 //
 // # Governance
 //
-// The catalog is an in-code, compiled registry shipped inside the signed osquery
-// module bundle. It is not runtime-configurable: adding a query requires a code
-// change, a publisher re-sign of the bundle, and a controller-side approval
-// workflow — the same governance path that governs every other module capability.
+// The catalog is Go code that is compiled into the controller. It is not
+// runtime-configurable: adding a query requires a code change and a new
+// controller build. The signed osquery module bundle does not hold the catalog.
 //
 // # Parameter types
 //
@@ -133,10 +132,8 @@ func (e *CatalogEntry) BuildQuery(params map[string]string) string {
 	return q
 }
 
-// catalogRegistry is the fixed, bundle-embedded set of named osquery queries.
-// To add a new query: add an entry here, update the bundle, and obtain a new
-// publisher signature — the same governance path as any other module capability
-// change.
+// catalogRegistry is the fixed set of named osquery queries. To add a new query,
+// add an entry here.
 //
 // The closed set documented here ships with pinnedVersion (5.24.1). host_info,
 // process_list, listening_ports, and file_info query cross-platform osquery
@@ -144,8 +141,6 @@ func (e *CatalogEntry) BuildQuery(params map[string]string) string {
 // (deb_packages, rpm_packages) and must only be dispatched to Linux stewards.
 var catalogRegistry = map[string]*CatalogEntry{
 	// host_info: point-in-time OS and hardware identity facts. No parameters.
-	// Used by the controller to refresh host:os and host:bios DNA fragments
-	// without waiting for the next convergence cycle.
 	"host_info": {
 		ID:    "host_info",
 		query: "SELECT hostname, os_name, platform, platform_like, version, build, kernel_version, arch FROM os_version LIMIT 1",

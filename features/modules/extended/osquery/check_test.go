@@ -75,7 +75,7 @@ func TestCheckQuery_OrdinaryQueries(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tt.tables, checked.Tables())
 			again, err := CheckQuery(tt.platform, checked.Tables(), checked.SQL())
-			require.NoError(t, err, "the steward checks the text of the controller again")
+			require.NoError(t, err, "the text of a checked query passes the check again")
 			assert.Equal(t, checked, again)
 		})
 	}

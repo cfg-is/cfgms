@@ -2,7 +2,7 @@ name: osquery
 version: 0.2.0
 description: >
   Read-only queries with osquery. The bundle carries the official osquery binary
-  of the pinned release for each platform. The steward runs it for one checked
+  of the pinned release for each platform. The module runs it for one checked
   query at a time, with limits on time, memory, temporary files and output. A
   query can use only tables of the safe-table review. The module also reports
   the four host facts host:cpu, host:memory, host:os and host:bios. osquery is

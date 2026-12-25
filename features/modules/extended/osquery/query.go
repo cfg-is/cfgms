@@ -23,7 +23,7 @@ type TableReview struct {
 	// Private marks a safe table that shows what a person did or keeps, or text
 	// in which people put secrets.
 	Private bool
-	// Minimal marks a safe table of the minimal technician set.
+	// Minimal marks a safe table that is meant for the smallest set of a technician.
 	Minimal bool
 	// NoName lists the columns a query over this table may not name.
 	NoName []string

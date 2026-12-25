@@ -3,7 +3,7 @@
 
 // Package osquery implements the controller side of ad-hoc osquery queries for
 // Epic #2855 (Issue #3566). The controller sends queries to stewards; it never
-// runs osquery itself.
+// runs osquery itself. No steward opens the stream yet, so no query reaches one.
 //
 // Raw SQL is never sent. An OsqueryQueryRequest carries a catalog_id and its
 // parameters; the REST handler checks both against the catalog before it calls
