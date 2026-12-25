@@ -799,3 +799,27 @@ func TestWorkflowTrigger_FailedStartSaysWhy(t *testing.T) {
 	require.NoError(t, err)
 	assert.Regexp(t, `failed\s.*exec_1\s+step_not_permitted`, out)
 }
+
+// A trigger whose schedule cannot run is marked in the list, and show says why; enabling one
+// is refused with the controller's sentence.
+func TestWorkflowTrigger_ScheduleThatCannotRun(t *testing.T) {
+	ciReportOnFailure(t)
+	const why = "the schedule cannot run: it names a date that never comes"
+	broken := scheduleTrigger("trg-1", "feb", nil)
+	broken["status"], broken["attention"], broken["status_reason"] = "error", []string{"cannot_run"}, why
+	ts := newTriggerServer(t, respondTriggerJSON(t, http.StatusOK, broken))
+	out, err := runTriggerCmd(t, "workflow", "trigger", "show", "trg-1", "--url", ts.URL)
+	require.NoError(t, err)
+	assert.Regexp(t, `(?m)^attention:\s+cannot_run$`, out)
+	assert.Regexp(t, `(?m)^status_reason:\s+`+why+`$`, out)
+
+	ts = newTriggerServer(t, respondTriggerJSON(t, http.StatusOK, map[string]any{"triggers": []any{broken}}))
+	out, err = runTriggerCmd(t, "workflow", "trigger", "list", "--attention", "cannot_run", "--url", ts.URL)
+	require.NoError(t, err)
+	assert.Contains(t, out, "cannot_run")
+	assert.Equal(t, "attention=cannot_run", ts.requests()[0].query)
+
+	ts = newTriggerServer(t, respondTriggerJSON(t, http.StatusBadRequest, map[string]any{"error": why, "code": "schedule_invalid"}))
+	_, err = runTriggerCmd(t, "workflow", "trigger", "enable", "trg-1", "--url", ts.URL)
+	require.EqualError(t, err, "trigger trg-1: "+why)
+}

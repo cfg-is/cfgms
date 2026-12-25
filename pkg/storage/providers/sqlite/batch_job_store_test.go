@@ -17,6 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
+	"github.com/cfgis/cfgms/pkg/storage/sqlitefile"
 )
 
 // newTestBatchJobStore obtains a BatchJobStore through the provider's creator
@@ -487,7 +488,7 @@ func TestSQLiteBatchJobStore_BusyTimeoutOnEveryPooledConnection(t *testing.T) {
 		var timeout int
 		var mode string
 		if assert.NoError(t, c.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&timeout), "connection %d", i) {
-			assert.Equal(t, 15000, timeout, "connection %d busy_timeout", i)
+			assert.Equal(t, int(sqlitefile.LockWait.Milliseconds()), timeout, "connection %d busy_timeout", i)
 		}
 		if assert.NoError(t, c.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&mode), "connection %d", i) {
 			assert.Equal(t, "wal", mode, "connection %d journal_mode", i)
@@ -638,7 +639,7 @@ func TestSQLiteProvider_CreateBatchJobStore_InMemoryPinned(t *testing.T) {
 // business-store pool writes to the same file. The writes go in rounds because
 // SQLite's busy handler does not queue writers: writers in a tight loop, or a
 // periodic writer in step with its retry interval, can starve one waiter past
-// the 15 s lock wait.
+// its lock wait.
 func TestSQLiteBatchJobStore_ConcurrentStepWritesBesideMainPool(t *testing.T) {
 	const (
 		jobs    = 8

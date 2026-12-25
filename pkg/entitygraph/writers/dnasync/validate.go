@@ -6,6 +6,7 @@ package dnasync
 import (
 	"fmt"
 
+	commonpb "github.com/cfgis/cfgms/api/proto/common"
 	pkgdna "github.com/cfgis/cfgms/pkg/dna"
 )
 
@@ -46,6 +47,26 @@ var osqueryBoundsTable = map[string]osqueryFragmentBounds{
 	"host:bios": {
 		defaultMaxBytes: osqueryDefaultMaxFieldBytes,
 	},
+}
+
+// validateContent checks a fragment before storage: host:software, whatever
+// authority it claims, against the shape and bounds in pkg/dna, and the other
+// host:* kinds of osquery against osqueryBoundsTable. Other fragments pass.
+//
+// The signed module wrapper proves the code path is trusted, not that the
+// hardware/OS state it reports is sane (threat model: steward host may be
+// compromised). Validation is independent of module-wrapper trust.
+func validateContent(frag *commonpb.Fragment) error {
+	if frag.GetFragmentId() == pkgdna.SoftwareFragmentKind {
+		if _, err := pkgdna.DecodeSoftwareInventory(frag.GetCanonicalBytes()); err != nil {
+			return fmt.Errorf("fragment %q: %w", frag.GetFragmentId(), err)
+		}
+		return nil
+	}
+	if frag.GetAuthority() != "osquery" {
+		return nil
+	}
+	return validateOsqueryCanonicalBytes(frag.GetFragmentId(), frag.GetCanonicalBytes())
 }
 
 // validateOsqueryCanonicalBytes decodes the canonical bytes of an

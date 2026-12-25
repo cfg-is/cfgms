@@ -229,7 +229,7 @@ func TestListener_SlowHandshakePeerDoesNotBlockOthers(t *testing.T) {
 	}()
 
 	// Peer-1: complete TLS handshake but never open a stream (simulates stalling peer).
-	peer1, err := quicgo.DialAddr(t.Context(), lis.Addr().String(), tlsPair.client, nil)
+	peer1, err := dialConn(t.Context(), lis.Addr().String(), tlsPair.client, nil)
 	require.NoError(t, err)
 	defer func() { _ = peer1.CloseWithError(0, "") }()
 
@@ -267,7 +267,7 @@ func TestListener_MaxConnectionsIncludesSlowPeers(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = lis.Close() })
 
-	peer1, err := quicgo.DialAddr(t.Context(), lis.Addr().String(), tlsPair.client, nil)
+	peer1, err := dialConn(t.Context(), lis.Addr().String(), tlsPair.client, nil)
 	require.NoError(t, err)
 	require.Eventually(t, func() bool { return lis.ActiveConnections() == 1 },
 		time.Second, 10*time.Millisecond)
@@ -276,7 +276,7 @@ func TestListener_MaxConnectionsIncludesSlowPeers(t *testing.T) {
 	// CONNECTION_CLOSE arrives, but it must never allocate a second slot.
 	peer2Ctx, cancelPeer2 := context.WithTimeout(t.Context(), time.Second)
 	defer cancelPeer2()
-	peer2, _ := quicgo.DialAddr(peer2Ctx, lis.Addr().String(), tlsPair.client, nil)
+	peer2, _ := dialConn(peer2Ctx, lis.Addr().String(), tlsPair.client, nil)
 	if peer2 != nil {
 		_ = peer2.CloseWithError(0, "")
 	}
@@ -403,7 +403,7 @@ func TestListener_CloseEndsConnectionNotYetTaken(t *testing.T) {
 	ticket := &ticketSignal{received: make(chan struct{})}
 	clientTLS := tlsPair.client.Clone()
 	clientTLS.ClientSessionCache = ticket
-	client, err := quicgo.DialAddr(dialCtx, lis.Addr().String(), clientTLS, nil)
+	client, err := dialConn(dialCtx, lis.Addr().String(), clientTLS, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = client.CloseWithError(0, "") })
 	select {
@@ -437,7 +437,7 @@ func TestListener_TracksOnlyOpenConnections(t *testing.T) {
 		requireListenerIdle(t, lis)
 	}
 
-	noStream, err := quicgo.DialAddr(t.Context(), lis.Addr().String(), tlsPair.client, nil)
+	noStream, err := dialConn(t.Context(), lis.Addr().String(), tlsPair.client, nil)
 	require.NoError(t, err)
 	require.Eventually(t, func() bool { return lis.open.len() == 1 }, stopNoticeLimit, 10*time.Millisecond)
 	require.NoError(t, noStream.CloseWithError(0, ""))

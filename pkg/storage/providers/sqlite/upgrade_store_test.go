@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
+	"github.com/cfgis/cfgms/pkg/storage/sqlitefile"
 )
 
 // newTestUpgradeStore creates a file-backed SQLiteUpgradeStore for tests using a
@@ -320,7 +321,7 @@ func TestUpgradeStore_BusyTimeoutOnEveryPooledConnection(t *testing.T) {
 	for i, c := range conns {
 		var timeout int
 		require.NoError(t, c.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&timeout))
-		assert.Equal(t, 15000, timeout, "connection %d busy_timeout", i)
+		assert.Equal(t, int(sqlitefile.LockWait.Milliseconds()), timeout, "connection %d busy_timeout", i)
 	}
 }
 

@@ -53,7 +53,7 @@ pkg/{name}/             → Direct provider (single implementation)
 - Examples: `cert`, `telemetry`, `cache`, `ctxkeys`
 
 **Not Central Providers**:
-- `atomicfile`, `config`, `testing`, `testutil`, `version` - utility packages
+- `atomicfile`, `config`, `diskspace`, `testing`, `testutil`, `version` - utility packages
 
 ## Before Adding to `pkg/`
 

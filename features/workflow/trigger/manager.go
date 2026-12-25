@@ -392,8 +392,7 @@ func (tm *TriggerManagerImpl) CreateTrigger(ctx context.Context, trigger *Trigge
 	principal := extractPrincipalFromContext(ctx)
 	trigger.CreatedBy = principal
 	trigger.UpdatedBy = principal
-	trigger.Ownerless = false
-	trigger.Attention = nil
+	clearComputed(trigger)
 
 	// Set timestamps
 	now := time.Now()
@@ -518,8 +517,7 @@ func (tm *TriggerManagerImpl) updateTriggerLocked(ctx context.Context, trigger *
 	trigger.CreatedBy = existingTrigger.CreatedBy
 	principal := extractPrincipalFromContext(ctx)
 	trigger.UpdatedBy = principal
-	trigger.Ownerless = false
-	trigger.Attention = nil
+	clearComputed(trigger)
 	// The owner is carried over, never taken from the body; the SetupAuthorizer
 	// refuses an update by anyone but the owner (ErrNotTriggerOwner).
 	trigger.Owner = existingTrigger.Owner
@@ -527,6 +525,11 @@ func (tm *TriggerManagerImpl) updateTriggerLocked(ctx context.Context, trigger *
 	// update clears a stop.
 	trigger.LastFire = existingTrigger.LastFire
 	trigger.RecentFires = existingTrigger.RecentFires
+	// A body that names no status keeps the stored one, and so does one that sends back the
+	// error a read answered: stored, either would stop the trigger for good.
+	if trigger.Status == "" || trigger.Status == TriggerStatusError {
+		trigger.Status = existingTrigger.Status
+	}
 	// A revoked set-up stays revoked and inactive (only a claim resumes it); any other
 	// stop is cleared.
 	keepRevokedInactive(trigger, existingTrigger)
@@ -1151,10 +1154,7 @@ func (tm *TriggerManagerImpl) validateTrigger(ctx context.Context, trigger *Trig
 	// Type-specific validation
 	switch trigger.Type {
 	case TriggerTypeSchedule:
-		if trigger.Schedule == nil {
-			return fmt.Errorf("schedule configuration is required for schedule triggers")
-		}
-		return tm.validateScheduleConfig(trigger.Schedule)
+		return checkSchedule(trigger)
 
 	case TriggerTypeWebhook:
 		if trigger.Webhook == nil {
@@ -1177,17 +1177,26 @@ func (tm *TriggerManagerImpl) validateTrigger(ctx context.Context, trigger *Trig
 	}
 }
 
-func (tm *TriggerManagerImpl) validateScheduleConfig(config *ScheduleConfig) error {
-	if config.CronExpression == "" {
-		return fmt.Errorf("cron expression is required")
+// refuseUnrunnable refuses status active for t when its schedule cannot run: it would show
+// active and never fire.
+func refuseUnrunnable(t *Trigger, status TriggerStatus) error {
+	if status != TriggerStatusActive {
+		return nil
 	}
+	return checkSchedule(t)
+}
 
-	// Basic cron validation - could be enhanced
-	if len(config.CronExpression) < 9 { // Minimum valid cron expression
-		return fmt.Errorf("invalid cron expression format")
+// checkSchedule refuses a schedule trigger whose schedule cannot run or is missing; nil for
+// a trigger of another type.
+func checkSchedule(t *Trigger) error {
+	if t.Type != TriggerTypeSchedule {
+		return nil
 	}
-
-	return nil
+	if t.Schedule == nil {
+		return scheduleRefusal("the trigger has no schedule")
+	}
+	_, _, err := new(CronScheduler).firstDue(t.Schedule, time.Now()) // reads no scheduler state
+	return err
 }
 
 func (tm *TriggerManagerImpl) validateWebhookConfig(config *WebhookConfig) error {
@@ -1298,7 +1307,7 @@ func (tm *TriggerManagerImpl) setTriggerStatusLocked(ctx context.Context, trigge
 	if trigger.TenantID != tenantID {
 		return ErrTriggerNotFound
 	}
-	if err := tm.refuseRevokedEnable(ctx, trigger, status); err != nil {
+	if err := tm.refuseEnable(ctx, trigger, status); err != nil {
 		return err
 	}
 
@@ -1354,14 +1363,18 @@ func (tm *TriggerManagerImpl) setTriggerStatusLocked(ctx context.Context, trigge
 	return nil
 }
 
-// refuseRevokedEnable refuses, and audits as a denied trigger.enable, an enable of a
-// trigger whose set-up was revoked with its owner's access: a person must claim it.
-func (tm *TriggerManagerImpl) refuseRevokedEnable(ctx context.Context, t *Trigger, status TriggerStatus) error {
-	if status != TriggerStatusActive || !t.Revoked() {
-		return nil
+// refuseEnable refuses, and audits as a denied trigger.enable, an enable of a trigger whose
+// set-up was revoked with its owner's access (a person must claim it) or whose schedule
+// cannot run.
+func (tm *TriggerManagerImpl) refuseEnable(ctx context.Context, t *Trigger, status TriggerStatus) error {
+	err := refuseUnrunnable(t, status)
+	if status == TriggerStatusActive && t.Revoked() {
+		err = errTriggerRevoked
 	}
-	tm.recordDenied(ctx, "trigger.enable", t, errTriggerRevoked)
-	return errTriggerRevoked
+	if err != nil {
+		tm.recordDenied(ctx, "trigger.enable", t, err)
+	}
+	return err
 }
 
 // syncHandlerForStatus registers or unregisters the trigger with its handler when a
@@ -1454,13 +1467,7 @@ func (tm *TriggerManagerImpl) loadTriggersFromStorage(ctx context.Context) error
 		// active trigger with its scheduler / webhook / SIEM handler (Issue
 		// #4641). One that cannot be registered is marked errored rather than
 		// shown as active while nothing would ever run it.
-		if trigger.Status == TriggerStatusActive {
-			if regErr := tm.registerTriggerWithHandler(ctx, trigger); regErr != nil {
-				tm.logger.WarnCtx(ctx, "failed to register restored trigger",
-					"trigger_id", logging.SanitizeLogValue(record.ID), "error", logging.SanitizeLogValue(regErr.Error()))
-				trigger.Status = TriggerStatusError
-			}
-		}
+		tm.registerRestoredLocked(ctx, trigger)
 		tm.triggers[record.ID] = trigger
 	}
 
@@ -1549,7 +1556,7 @@ func (tm *TriggerManagerImpl) reconcileFromStoreLocked(ctx context.Context) erro
 			if known {
 				tm.unregisterActiveLocked(ctx, existing, "failed to unregister trigger that could not be restored")
 				errored := *existing
-				errored.Status = TriggerStatusError
+				markNotSetUp(&errored, restoreErr)
 				tm.triggers[record.ID] = &errored
 			}
 			continue
@@ -1573,7 +1580,21 @@ func (tm *TriggerManagerImpl) registerRestoredLocked(ctx context.Context, restor
 	if err := tm.registerTriggerWithHandler(ctx, restored); err != nil {
 		tm.logger.WarnCtx(ctx, "failed to register trigger from the store",
 			"trigger_id", logging.SanitizeLogValue(restored.ID), "error", logging.SanitizeLogValue(err.Error()))
-		restored.Status = TriggerStatusError
+		markNotSetUp(restored, err)
+	}
+}
+
+// markNotSetUp sets t in error when err says it could not be set up to fire. Its reason is a
+// refusal's own sentence, else a general one, since any other error's text can name what a
+// caller must not see.
+func markNotSetUp(t *Trigger, err error) {
+	if err == nil {
+		return
+	}
+	t.Status, t.StatusReason = TriggerStatusError, "the controller could not set the trigger up; its log says why"
+	var refused *SetupError
+	if errors.As(err, &refused) {
+		t.StatusReason = refused.Message
 	}
 }
 
@@ -1826,8 +1847,7 @@ type triggerConfigPayload struct {
 func marshalTriggerConfig(trigger *Trigger) ([]byte, error) {
 	clone := *trigger
 	// Computed on read, never persisted.
-	clone.Ownerless = false
-	clone.Attention = nil
+	clearComputed(&clone)
 	if clone.Webhook != nil {
 		webhook := *clone.Webhook
 		if webhook.Authentication != nil {
@@ -1959,14 +1979,20 @@ func credentialRefsOf(record *business.TriggerRecord) []credentialRef {
 }
 
 // triggerFromRecordColumns builds a Trigger from a record's identity, status and
-// timestamp columns, without its config payload or credentials.
+// timestamp columns, without its config payload or credentials. Status error is never
+// stored on purpose: a record with it, or with none (updates of an earlier release left
+// both), does not fire and is read as inactive, so it can be enabled.
 func triggerFromRecordColumns(record *business.TriggerRecord) *Trigger {
+	status := TriggerStatus(record.Status)
+	if status == "" || status == TriggerStatusError {
+		status = TriggerStatusInactive
+	}
 	return &Trigger{
 		ID:           record.ID,
 		TenantID:     record.TenantID,
 		Name:         record.Name,
 		Type:         TriggerType(record.Type),
-		Status:       TriggerStatus(record.Status),
+		Status:       status,
 		WorkflowName: record.WorkflowName,
 		CreatedAt:    record.CreatedAt,
 		UpdatedAt:    record.UpdatedAt,

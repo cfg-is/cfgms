@@ -40,6 +40,11 @@ type fragmentSpec struct {
 // first register it in pkg/entitygraph/types/taxonomy.go's DefaultTaxonomy(),
 // then add a spec below and document the change in the PR.
 //
+// host:software is not in this list: it holds a list rather than attribute
+// strings, and is built in software_inventory.go (shape in pkg/dna/software.go).
+// It carries the programs installed for the whole machine; store apps and
+// programs installed for one user are not included.
+//
 // Key-selection rationale per kind:
 //   - host:cpu: hardware identity and topology (model, vendor, arch, core counts,
 //     cache sizes). Excludes current-frequency keys (cpu_current_frequency_*) which

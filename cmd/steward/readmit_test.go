@@ -39,9 +39,10 @@ import (
 // a real pkg/cert CA: /refresh/challenge, /refresh/complete (issue now, queue, or
 // reject), /refresh/claim, and /register (counted; answers 409 or 503).
 type readmitTestController struct {
-	server  *httptest.Server
-	certMgr *cert.Manager
-	caPEM   string
+	server     *httptest.Server
+	certMgr    *cert.Manager
+	serverCert *cert.Certificate
+	caPEM      string
 
 	completeMode string // "issue" | "queue" | "reject"
 	unknown      bool   // challenge answers 404
@@ -78,15 +79,11 @@ type readmitTestController struct {
 
 func newReadmitTestController(t *testing.T, completeMode string) *readmitTestController {
 	t.Helper()
-	certMgr, err := cert.NewManager(&cert.ManagerConfig{
-		StoragePath: t.TempDir(),
-		CAConfig:    &cert.CAConfig{Organization: "CFGMS Readmit Test CA", Country: "US", ValidityDays: 30},
-	})
-	require.NoError(t, err)
+	certMgr, serverCert := newPooledCA(t)
 	caPEM, err := certMgr.GetCACertificate()
 	require.NoError(t, err)
 
-	c := &readmitTestController{certMgr: certMgr, caPEM: string(caPEM), completeMode: completeMode, registerCode: http.StatusServiceUnavailable,
+	c := &readmitTestController{certMgr: certMgr, serverCert: serverCert, caPEM: string(caPEM), completeMode: completeMode, registerCode: http.StatusServiceUnavailable,
 		transportAddress: "127.0.0.1:1", stewardID: "steward-readmitted"}
 	c.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -745,7 +742,8 @@ func TestRegisterAndConnect_UnreachableForBudgetReadmits(t *testing.T) {
 	defer func() { unreachableReadmitJitter = prevJitter }()
 
 	controller := newReadmitTestController(t, "queue")
-	f := newStoredIdentityFixture(t, unusedUDPAddr(t))
+	f := newStoredIdentityFixture(t, "placeholder")
+	f.setTransportAddress(t, f.refusedQUICAddr(t))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -786,7 +784,8 @@ func TestRegisterAndConnect_OpenRequestIsCollectedUnpaced(t *testing.T) {
 	defer func() { storedIdentityConnectBudget = prevBudget }()
 
 	controller := newReadmitTestController(t, "queue")
-	f := newStoredIdentityFixture(t, unusedUDPAddr(t))
+	f := newStoredIdentityFixture(t, "placeholder")
+	f.setTransportAddress(t, f.refusedQUICAddr(t))
 	saveReadmitPace(f.certStoreDir, time.Now().Add(time.Hour))
 	require.NoError(t, saveRefreshPendingState(f.certStoreDir, PendingState{PendingID: "refresh-pending-1", ClientKeyPEM: "unused"}))
 
@@ -807,7 +806,8 @@ func TestRegisterAndConnect_UnreachablePacedReturnsWithoutReadmitting(t *testing
 	storedIdentityConnectBudget = 2 * time.Second
 	defer func() { storedIdentityConnectBudget = prevBudget }()
 	controller := newReadmitTestController(t, "queue")
-	f := newStoredIdentityFixture(t, unusedUDPAddr(t))
+	f := newStoredIdentityFixture(t, "placeholder")
+	f.setTransportAddress(t, f.refusedQUICAddr(t))
 	saveReadmitPace(f.certStoreDir, time.Now().Add(time.Hour))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)

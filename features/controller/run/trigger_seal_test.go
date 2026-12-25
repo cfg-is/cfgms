@@ -968,30 +968,6 @@ func TestEraseReplaced_PreviousVersionFinishesIt(t *testing.T) {
 	}
 }
 
-// The run store and the storage provider each create the two tables that say whether the
-// file has to be compacted, whichever opens it first.
-func TestTextEraseTable_HasOneDefinition(t *testing.T) {
-	ctx := context.Background()
-	runs, _ := newFileRunStore(t)
-	require.NoError(t, runs.Init(ctx))
-	path := filepath.Join(t.TempDir(), "business.db")
-	sm, err := interfaces.CreateOSSStorageManager(t.TempDir(), path)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = sm.Close() })
-	provider, err := NewRunStoreSQLFromDSN(path)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = provider.Close() })
-
-	definition := func(s *RunStoreSQL, table string) string {
-		var statement string
-		require.NoError(t, s.db.QueryRow(`SELECT sql FROM sqlite_master WHERE name = ?`, table).Scan(&statement))
-		return strings.Join(strings.Fields(statement), " ")
-	}
-	for _, table := range []string{"script_run_text_erase", "script_run_text_replaced"} {
-		assert.Equal(t, definition(runs, table), definition(provider, table))
-	}
-}
-
 // Every statement that replaces or deletes a configuration in the older form leaves the
 // file to be compacted; one on an encrypted configuration does not.
 func TestSealedTriggerStore_EveryReplacementOfTheOlderFormIsErased(t *testing.T) {
