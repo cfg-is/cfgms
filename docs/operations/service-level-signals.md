@@ -201,8 +201,7 @@ signals are rendered.
   `cfgms_osquery_*` instruments register the first time the controller
   dispatches a live fleet osquery request, so a controller that has dispatched
   none exports no `cfgms_osquery_*` series. A request rejected before dispatch
-  records nothing. A steward that returned only a part of its rows counts as
-  `steward_ok`. No catalog identifier, query text or steward identifier is a
+  records nothing. No catalog identifier, query text or steward identifier is a
   label value.
 - **Tenant-scoped rollouts write a marker as well as an audit event.** A rollout
   scoped to a tenant writes its audit event under the owning tenant and a

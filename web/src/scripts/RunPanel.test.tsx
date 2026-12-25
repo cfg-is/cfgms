@@ -924,6 +924,70 @@ describe('RunPanel — the run tenant [REQUIRED]', () => {
     expect(screen.queryByTestId('run-target-count')).not.toBeInTheDocument()
   })
 
+  it('Run command counts every match from the total of one page of one steward', async () => {
+    renderAsMsp()
+    await screen.findByTestId('run-tenant')
+    const inner = fetchMock.getMockImplementation()!
+    fetchMock.mockImplementation((input, init) =>
+      String(input).startsWith('/api/v1/stewards')
+        ? Promise.resolve(
+            jsonResponse({ stewards: [{ id: 'msp-a-steward-1', tenant_id: 'msp-a' }], total: 250, limit: 1, offset: 0 }),
+          )
+        : inner(input, init),
+    )
+    fireEvent.click(screen.getByTestId('mode-command-btn'))
+    await resolveIn('tag:prod')
+    expect(screen.getByTestId('run-target-count')).toHaveTextContent('250 stewards match')
+    const reads = urlsOf('/api/v1/stewards').map((u) => new URL(u, 'http://x').searchParams)
+    expect(reads).toHaveLength(1)
+    expect(reads[0]!.get('limit')).toBe('1')
+    expect(reads[0]!.get('q')).toBe('tag:prod')
+  })
+
+  /** Renders the panel for an MSP person whose own-tenant read of the run workflow fails while ownFails() holds. */
+  function renderWithOwnReadFailing(ownFails: () => boolean) {
+    vi.stubGlobal('fetch', withSessionProbe(fetchMock, MSP_PRINCIPAL))
+    installScriptRoutes({ tenants: MSP_TENANTS, stewards: MSP_STEWARDS })
+    const inner = fetchMock.getMockImplementation()!
+    fetchMock.mockImplementation((input, init) =>
+      String(input).endsWith('/run-workflow') && ownFails()
+        ? Promise.resolve(plainJson({ error: 'the script store is unavailable' }, 500))
+        : inner(input, init),
+    )
+    renderRunPanel()
+  }
+
+  it('a failed own-tenant read while a tenant below is picked says why Schedule and On event are missing; Retry offers them', async () => {
+    let ownFails = true
+    renderWithOwnReadFailing(() => ownFails)
+    fireEvent.change(await screen.findByTestId('run-tenant'), { target: { value: 'client-1' } })
+    await waitFor(() => expect(screen.getByTestId('run-workflow-state')).toHaveTextContent('published — ready to run'))
+    await waitFor(() =>
+      expect(screen.getByTestId('script-trigger-unavailable')).toHaveTextContent(
+        'Schedule and On event are not offered: a trigger is set up in your own tenant, and reading this script there failed — the script store is unavailable',
+      ),
+    )
+    expect(screen.queryByTestId('run-workflow-error')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('script-triggers')).not.toBeInTheDocument()
+
+    ownFails = false
+    fireEvent.click(screen.getByTestId('script-trigger-retry'))
+    await screen.findByTestId('script-triggers')
+    expect(screen.getByTestId('script-schedule-btn')).toBeInTheDocument()
+    expect(screen.getByTestId('script-on-event-btn')).toBeInTheDocument()
+    expect(screen.queryByTestId('script-trigger-unavailable')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('script-trigger-retry')).not.toBeInTheDocument()
+  })
+
+  it('a failed own-tenant read with nothing picked shows only the run error, no second line', async () => {
+    renderWithOwnReadFailing(() => true)
+    await screen.findByTestId('run-tenant')
+    expect(await screen.findByTestId('run-workflow-error')).toHaveTextContent('the script store is unavailable')
+    expect(screen.queryByTestId('script-trigger-unavailable')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('script-trigger-retry')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('script-triggers')).not.toBeInTheDocument()
+  })
+
   it('a tenant change clears a resolve error', async () => {
     renderAsMsp()
     await screen.findByTestId('run-tenant')

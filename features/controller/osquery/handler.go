@@ -1,28 +1,32 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026 Jordan Ritz
 
-// Package osquery is the controller side of live queries. The controller sends a
-// query to a steward and never runs osquery itself.
+// Package osquery implements the controller side of ad-hoc osquery queries for
+// Epic #2855 (Issue #3566). The controller sends queries to stewards; it never
+// runs osquery itself. No steward opens the stream yet, so no query reaches one.
 //
-// A steward opens the OsqueryQuery stream and keeps it open. HandleGRPC holds it,
-// and QuerySteward sends a query over it and waits for the answer with the same
-// request id. QuerySteward takes only a query that passed
-// features/modules/extended/osquery.CheckQuery. The steward checks it again.
+// Raw SQL is never sent. An OsqueryQueryRequest carries a catalog_id and its
+// parameters; the REST handler checks both against the catalog before it calls
+// QuerySteward.
 //
-// What a steward sends is untrusted: answers for another steward or without a
-// waiting query are dropped and never decoded, an answer in a wrong form is refused,
-// the rows of one question have a limit over all stewards (Budget), and reasons are
-// cleaned.
+// OsqueryHandler has two roles:
+//
+//   - HandleGRPC: the controller-side stream handler. Called by
+//     compositeTransportServer.OsqueryQuery when the steward opens the
+//     OsqueryQuery bidi stream. Extracts the mTLS peer ID, registers the stream,
+//     and manages the send/receive loop for the controller side.
+//
+//   - QuerySteward: the controller-side dispatch path (Issue #3569). Sends an
+//     OsqueryQueryRequest to a connected steward's open stream and waits for
+//     the OsqueryQueryResponse. Used by the REST handler POST /api/v1/osquery/query.
 package osquery
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
 	"sync"
-	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -31,130 +35,18 @@ import (
 	"google.golang.org/grpc/status"
 
 	transportpb "github.com/cfgis/cfgms/api/proto/transport"
-	osquerymodule "github.com/cfgis/cfgms/features/modules/extended/osquery"
 	controlplaneInterfaces "github.com/cfgis/cfgms/pkg/controlplane/interfaces"
 	"github.com/cfgis/cfgms/pkg/logging"
 	quictransport "github.com/cfgis/cfgms/pkg/transport/quic"
 )
 
-// answerTimeout bounds one query from the request to the answer. The steward
-// answers within 9 seconds.
-const answerTimeout = 10 * time.Second
-
-// Errors of QuerySteward, for errors.Is. The text of an error that comes from an
-// answer ends with the cleaned reason of the steward.
-var (
-	// ErrStewardNotConnected means the steward has no open OsqueryQuery stream on
-	// this controller node. Nothing was sent.
-	ErrStewardNotConnected = errors.New("osquery: steward not connected to osquery stream")
-	// ErrStewardDisconnected means the stream ended before the answer came.
-	ErrStewardDisconnected = errors.New("osquery: steward disconnected during query")
-	// ErrNoAnswerInTime means the steward did not answer within the time limit.
-	ErrNoAnswerInTime = errors.New("osquery: no answer in time")
-	// ErrRefused means the steward's own check refused the query.
-	ErrRefused = errors.New("osquery: steward refused the query")
-	// ErrQueryFailed means the query failed on the steward, was stopped there or
-	// did not start.
-	ErrQueryFailed = errors.New("osquery: query failed on the steward")
-	// ErrStewardBusy means the steward runs another query or reached its limit of
-	// queries per minute.
-	ErrStewardBusy = errors.New("osquery: steward is busy")
-	// ErrUnavailable means the steward has no osquery that it may run.
-	ErrUnavailable = errors.New("osquery: not available on the steward")
-	// ErrUnknownOutcome means the answer has no outcome this controller knows.
-	ErrUnknownOutcome = errors.New("osquery: steward sent an answer without a known outcome")
-	// ErrMalformedAnswer means the rows of the answer break the rules of their form.
-	ErrMalformedAnswer = osquerymodule.ErrMalformedTable
-)
-
-// outcomeErrors maps the outcomes without rows to their errors.
-var outcomeErrors = map[transportpb.OsqueryOutcome]error{
-	transportpb.OsqueryOutcome_OSQUERY_OUTCOME_REFUSED:     ErrRefused,
-	transportpb.OsqueryOutcome_OSQUERY_OUTCOME_FAILED:      ErrQueryFailed,
-	transportpb.OsqueryOutcome_OSQUERY_OUTCOME_BUSY:        ErrStewardBusy,
-	transportpb.OsqueryOutcome_OSQUERY_OUTCOME_UNAVAILABLE: ErrUnavailable,
-}
-
-// Answer is the result of a query that ran.
-type Answer struct {
-	// Columns names the values of every row, in their order.
-	Columns []string
-	Rows    [][]string
-	// Partial is true when a limit cut the rows off. Reason says which.
-	Partial bool
-	Reason  string
-}
-
-type serverStream = grpc.BidiStreamingServer[transportpb.OsqueryQueryResponse, transportpb.OsqueryQueryRequest]
-
-// stewardStream is the open stream of one steward.
-type stewardStream struct {
-	stream serverStream
-	// turn is held by the one sender. A channel, so that waiting for it can end.
-	turn chan struct{}
-	// done is closed when the stream ended or a newer one replaced it.
-	done chan struct{}
-	end  sync.Once
-
+// osqueryStreamEntry tracks one steward's open OsqueryQuery bidi stream.
+// mu serialises queries so only one is in-flight per steward at a time (v1).
+type osqueryStreamEntry struct {
 	mu      sync.Mutex
-	pending map[string]chan *transportpb.OsqueryQueryResponse // by request id
-}
-
-func newStewardStream(stream serverStream) *stewardStream {
-	return &stewardStream{
-		stream: stream, turn: make(chan struct{}, 1), done: make(chan struct{}),
-		pending: map[string]chan *transportpb.OsqueryQueryResponse{},
-	}
-}
-
-// finish releases everyone who waits on the stream.
-func (s *stewardStream) finish() { s.end.Do(func() { close(s.done) }) }
-
-// expect returns the channel that gets the answer with the request id.
-func (s *stewardStream) expect(id string) <-chan *transportpb.OsqueryQueryResponse {
-	answer := make(chan *transportpb.OsqueryQueryResponse, 1)
-	s.mu.Lock()
-	s.pending[id] = answer
-	s.mu.Unlock()
-	return answer
-}
-
-// take removes and returns the channel that waits for the request id, or nil.
-func (s *stewardStream) take(id string) chan<- *transportpb.OsqueryQueryResponse {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	answer := s.pending[id]
-	delete(s.pending, id)
-	return answer
-}
-
-// send sends req when no other request is being sent. A steward that does not
-// read blocks Send, so the caller waits only until ctx ends. The blocked call
-// keeps the turn, so there is never more than one.
-func (s *stewardStream) send(ctx context.Context, req *transportpb.OsqueryQueryRequest) error {
-	select {
-	case s.turn <- struct{}{}:
-	case <-ctx.Done():
-		return context.Cause(ctx)
-	case <-s.done:
-		return ErrStewardDisconnected
-	}
-	sent := make(chan error, 1)
-	go func() {
-		defer func() { <-s.turn }()
-		sent <- s.stream.Send(req)
-	}()
-	select {
-	case err := <-sent:
-		if err != nil {
-			return fmt.Errorf("osquery: sending request to steward: %w", err)
-		}
-		return nil
-	case <-ctx.Done():
-		return context.Cause(ctx)
-	case <-s.done:
-		return ErrStewardDisconnected
-	}
+	stream  grpc.BidiStreamingServer[transportpb.OsqueryQueryResponse, transportpb.OsqueryQueryRequest]
+	waiting chan *transportpb.OsqueryQueryResponse // non-nil while a query is in-flight
+	done    chan struct{}                          // closed when the stream ends
 }
 
 // OsqueryHandler holds the open OsqueryQuery streams of the connected stewards
@@ -162,16 +54,14 @@ func (s *stewardStream) send(ctx context.Context, req *transportpb.OsqueryQueryR
 type OsqueryHandler struct {
 	logger logging.Logger
 
-	// streams holds the current stream of each steward by its ID.
+	// streams is the controller-side registry of connected steward streams (Issue #3569).
+	// guarded by streamsMu; populated by HandleGRPC, queried by QuerySteward.
 	streamsMu sync.RWMutex
-	streams   map[string]*stewardStream
+	streams   map[string]*osqueryStreamEntry // stewardID → stream entry
 
 	// lockdown, when set, gates QuerySteward: a locked-down steward is queried
 	// only when ctx carries the operator-origin marker (Issue #5666).
 	lockdown controlplaneInterfaces.LockdownChecker
-
-	// answerTimeout is the constant of the same name. Only tests change it.
-	answerTimeout time.Duration
 }
 
 // WithLockdown wires the lockdown predicate used by QuerySteward.
@@ -182,163 +72,148 @@ func (h *OsqueryHandler) WithLockdown(c controlplaneInterfaces.LockdownChecker) 
 
 // NewOsqueryHandler returns an OsqueryHandler with no connected steward.
 func NewOsqueryHandler(logger logging.Logger) *OsqueryHandler {
-	if logger == nil {
-		logger = logging.NewNoopLogger()
+	return &OsqueryHandler{
+		logger:  logger,
+		streams: make(map[string]*osqueryStreamEntry),
 	}
-	return &OsqueryHandler{logger: logger, streams: make(map[string]*stewardStream), answerTimeout: answerTimeout}
 }
 
-// HandleGRPC holds the OsqueryQuery stream a steward opened until it ends. The
-// steward is the mTLS peer. A newer stream of the same steward replaces this one:
-// its waiting queries end as disconnected and it is closed.
-func (h *OsqueryHandler) HandleGRPC(stream serverStream) error {
-	stewardID, err := extractMTLSPeerID(stream.Context())
+// HandleGRPC processes an OsqueryQuery bidi stream on the controller side.
+//
+// The steward (client) opens this stream and sends OsqueryQueryResponse result
+// frames; the controller (server) sends OsqueryQueryRequest frames. HandleGRPC:
+//
+//   - Extracts the steward's mTLS peer ID (returns Unauthenticated if absent)
+//   - Registers the stream in the controller-side stream registry (Issue #3569)
+//   - Receives OsqueryQueryResponse frames and routes them to waiting QuerySteward callers
+//   - Returns when the steward closes the stream or the context is cancelled
+func (h *OsqueryHandler) HandleGRPC(stream grpc.BidiStreamingServer[transportpb.OsqueryQueryResponse, transportpb.OsqueryQueryRequest]) error {
+	ctx := stream.Context()
+
+	peerID, err := extractMTLSPeerID(ctx)
 	if err != nil {
 		return err
 	}
-	s := newStewardStream(stream)
-	h.register(stewardID, s)
-	defer h.unregister(stewardID, s)
 
-	ended := make(chan error, 1)
-	go func() { ended <- h.receive(stewardID, s) }()
-	select {
-	case err := <-ended:
-		return err
-	case <-s.done:
-		// The end of this call ends the stream, and with it the receiver.
-		return status.Error(codes.Aborted, "replaced by a newer stream of this steward")
-	case <-stream.Context().Done():
-		// The check for a revoked certificate ends only this context: Recv reads the
-		// one below it and would go on.
-		return status.FromContextError(stream.Context().Err()).Err()
+	entry := &osqueryStreamEntry{
+		stream: stream,
+		done:   make(chan struct{}),
 	}
-}
 
-func (h *OsqueryHandler) register(stewardID string, s *stewardStream) {
 	h.streamsMu.Lock()
-	old := h.streams[stewardID]
-	h.streams[stewardID] = s
+	h.streams[peerID] = entry
 	h.streamsMu.Unlock()
-	if old != nil {
-		old.finish()
-	}
-	h.logger.Debug("osquery stream opened", "steward_id", logging.SanitizeLogValue(stewardID), "replaced", old != nil)
-}
+	defer func() {
+		h.streamsMu.Lock()
+		delete(h.streams, peerID)
+		h.streamsMu.Unlock()
+		close(entry.done)
+	}()
 
-// unregister removes s, but not a newer stream that took its place.
-func (h *OsqueryHandler) unregister(stewardID string, s *stewardStream) {
-	h.streamsMu.Lock()
-	if h.streams[stewardID] == s {
-		delete(h.streams, stewardID)
+	if h.logger != nil {
+		h.logger.Debug("osquery stream opened",
+			"steward_id", logging.SanitizeLogValue(peerID))
 	}
-	h.streamsMu.Unlock()
-	s.finish()
-	h.logger.Debug("osquery stream closed", "steward_id", logging.SanitizeLogValue(stewardID))
-}
-
-// receive hands each answer to the query that waits for it, until the stream ends.
-func (h *OsqueryHandler) receive(stewardID string, s *stewardStream) error {
-	for {
-		resp, err := s.stream.Recv()
-		if errors.Is(err, io.EOF) {
-			return nil
+	defer func() {
+		if h.logger != nil {
+			h.logger.Debug("osquery stream closed",
+				"steward_id", logging.SanitizeLogValue(peerID))
 		}
+	}()
+
+	for {
+		resp, err := stream.Recv()
 		if err != nil {
+			if err == io.EOF {
+				return nil
+			}
 			return fmt.Errorf("osquery stream recv: %w", err)
 		}
-		if resp.GetStewardId() != stewardID {
-			h.logger.Warn("Dropped an osquery answer in the name of another steward",
-				"steward_id", logging.SanitizeLogValue(stewardID))
-			continue
+		if h.logger != nil {
+			h.logger.Debug("osquery response received from steward",
+				"steward_id", logging.SanitizeLogValue(peerID),
+				"catalog_id", logging.SanitizeLogValue(resp.GetCatalogId()),
+				"row_count", len(resp.GetRows()))
 		}
-		if answer := s.take(resp.GetRequestId()); answer != nil {
-			answer <- resp
-			continue
+
+		// Route response to a waiting QuerySteward caller (Issue #3569).
+		entry.mu.Lock()
+		ch := entry.waiting
+		entry.waiting = nil
+		entry.mu.Unlock()
+
+		if ch != nil {
+			ch <- resp
+		} else if h.logger != nil {
+			h.logger.Debug("osquery response received with no waiting caller (response dropped)",
+				"steward_id", logging.SanitizeLogValue(peerID),
+				"catalog_id", logging.SanitizeLogValue(resp.GetCatalogId()))
 		}
-		h.logger.Debug("Dropped an osquery answer that no query waits for",
-			"steward_id", logging.SanitizeLogValue(stewardID),
-			"request_id", logging.SanitizeLogValue(resp.GetRequestId()))
 	}
 }
 
-// QuerySteward runs q on a connected steward and returns its answer. The answer
-// must come within answerTimeout. A query that gave no rows because the steward
-// refused it, failed, was busy or has no osquery is an error.
+// QuerySteward sends an OsqueryQueryRequest to a connected steward and returns
+// the response rows (Issue #3569). It is called by the REST handler
+// POST /api/v1/osquery/query for each targeted steward.
 //
-// The queries of one question share its budget. Rows that no longer fit are left out,
-// and the answer is partial. A nil budget is one of its own for this query.
-func (h *OsqueryHandler) QuerySteward(ctx context.Context, stewardID string, q *osquerymodule.CheckedQuery, budget *Budget) (*Answer, error) {
+// Only one query may be in-flight per steward at a time (v1 constraint). A second
+// concurrent call for the same steward returns an error immediately rather than
+// blocking. The caller is responsible for retrying or reporting the error.
+//
+// Returns ErrStewardNotConnected when the steward has no open OsqueryQuery stream.
+func (h *OsqueryHandler) QuerySteward(ctx context.Context, stewardID, catalogID string, params map[string]string) ([]*transportpb.OsqueryRow, error) {
 	if err := controlplaneInterfaces.CheckControllerRequest(ctx, h.lockdown, stewardID); err != nil {
 		return nil, err
 	}
-	if q == nil || q.SQL() == "" {
-		return nil, errors.New("osquery: no checked query")
-	}
 	h.streamsMu.RLock()
-	s := h.streams[stewardID]
+	entry := h.streams[stewardID]
 	h.streamsMu.RUnlock()
-	if s == nil {
+
+	if entry == nil {
 		return nil, ErrStewardNotConnected
 	}
-	ctx, cancel := context.WithTimeoutCause(ctx, h.answerTimeout, ErrNoAnswerInTime)
-	defer cancel()
 
-	id := rand.Text()
-	answer := s.expect(id)
-	defer s.take(id)
-	req := &transportpb.OsqueryQueryRequest{StewardId: stewardID, RequestId: id, Sql: q.SQL(), Tables: q.Tables()}
-	if err := s.send(ctx, req); err != nil {
-		return nil, err
+	entry.mu.Lock()
+	if entry.waiting != nil {
+		entry.mu.Unlock()
+		return nil, errors.New("osquery: query already in-flight for this steward")
 	}
+	respCh := make(chan *transportpb.OsqueryQueryResponse, 1)
+	entry.waiting = respCh
+
+	req := &transportpb.OsqueryQueryRequest{
+		StewardId: stewardID,
+		CatalogId: catalogID,
+		Params:    params,
+	}
+	if err := entry.stream.Send(req); err != nil {
+		entry.waiting = nil
+		entry.mu.Unlock()
+		return nil, fmt.Errorf("osquery: sending request to steward: %w", err)
+	}
+	entry.mu.Unlock()
+
 	select {
-	case resp := <-answer:
-		return newAnswer(resp, budget)
+	case resp := <-respCh:
+		if resp == nil {
+			return nil, errors.New("osquery: stream ended without response")
+		}
+		return resp.GetRows(), nil
 	case <-ctx.Done():
-		return nil, context.Cause(ctx)
-	case <-s.done:
-		return nil, ErrStewardDisconnected
+		entry.mu.Lock()
+		if entry.waiting == respCh {
+			entry.waiting = nil
+		}
+		entry.mu.Unlock()
+		return nil, ctx.Err()
+	case <-entry.done:
+		return nil, errors.New("osquery: steward disconnected during query")
 	}
 }
 
-// newAnswer checks what a steward sent. Its rows are decoded only here, so an answer
-// that no query waits for costs nothing.
-func newAnswer(resp *transportpb.OsqueryQueryResponse, budget *Budget) (*Answer, error) {
-	reason := logging.SanitizeLogValue(resp.GetReason()) // also cuts a long text
-	partial := resp.GetOutcome() == transportpb.OsqueryOutcome_OSQUERY_OUTCOME_PARTIAL
-	if !partial && resp.GetOutcome() != transportpb.OsqueryOutcome_OSQUERY_OUTCOME_COMPLETE {
-		return nil, outcomeError(resp.GetOutcome(), reason)
-	}
-	if budget == nil {
-		budget = NewBudget()
-	}
-	taken := &share{budget: budget}
-	table, err := osquerymodule.DecodeTable(resp.GetTableJson(), taken.keep)
-	if err != nil {
-		taken.drop()
-		return nil, err
-	}
-	a := &Answer{Columns: table.Columns, Rows: table.Rows, Partial: partial}
-	switch {
-	case taken.full != "":
-		a.Partial, a.Reason = true, "the controller cut the answer: "+taken.full
-	case partial:
-		a.Reason = reason
-	}
-	return a, nil
-}
-
-// outcomeError returns the error for an outcome without rows.
-func outcomeError(outcome transportpb.OsqueryOutcome, reason string) error {
-	err, known := outcomeErrors[outcome]
-	switch {
-	case !known:
-		return ErrUnknownOutcome
-	case reason == "":
-		return err
-	}
-	return fmt.Errorf("%w: %s", err, reason)
-}
+// ErrStewardNotConnected is returned by QuerySteward when the target steward
+// has no open OsqueryQuery bidi stream on this controller node.
+var ErrStewardNotConnected = errors.New("osquery: steward not connected to osquery stream")
 
 // extractMTLSPeerID extracts the steward ID from the mTLS peer certificate in ctx.
 // Returns Unauthenticated if the peer is absent, non-TLS, or has an empty CN.

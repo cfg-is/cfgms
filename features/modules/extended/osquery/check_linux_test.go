@@ -25,11 +25,6 @@ import (
 // whole disk; a query that runs that long has already been compiled.
 const liveQueryTimeout = 60 * time.Second
 
-// folderWentAway is the start of the error of a table that walks folders, such as
-// suid_bin in /tmp, when another process removes a folder during the walk. It says
-// nothing about the query, so the test asks again.
-const folderWentAway = "recursive_directory_iterator"
-
 // runLive sends one query to the real binary with only the given tables.
 func runLive(t *testing.T, bin, home, query string, tables []string) (stdout, stderr string, err error) {
 	t.Helper()
@@ -60,10 +55,7 @@ func TestLiveLinux_CheckedQueriesCompile(t *testing.T) {
 			checked, err := CheckQuery("linux", safe, "SELECT * FROM "+table+" LIMIT 1")
 			require.NoError(t, err)
 			_, stderr, err := runLive(t, bin, home, checked.SQL(), checked.Tables())
-			for try := 1; try < 5 && strings.Contains(stderr, folderWentAway); try++ {
-				_, stderr, err = runLive(t, bin, home, checked.SQL(), checked.Tables())
-			}
-			assert.NoError(t, err, stderr)
+			assert.NoError(t, err)
 			assert.NotContains(t, stderr, "Error: near line")
 		})
 	}

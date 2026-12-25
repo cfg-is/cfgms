@@ -78,11 +78,7 @@ func decodeRows(dec *json.Decoder, maxRows int, res *Result) error {
 	if err := expectDelim(dec, ']'); err != nil {
 		return err
 	}
-	return expectEnd(dec) // one query gives one array
-}
-
-// expectEnd returns nil when nothing but white space is left.
-func expectEnd(dec *json.Decoder) error {
+	// One query gives one array and nothing after it.
 	switch _, err := dec.Token(); {
 	case errors.Is(err, io.EOF):
 		return nil

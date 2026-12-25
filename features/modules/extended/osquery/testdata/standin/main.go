@@ -59,7 +59,6 @@ var modes = map[string]func(line string){
 	"silent":     func(string) {},
 	"twoarrays":  func(string) { fmt.Println(`[{"n":"1"}][]`) },
 	"fail":       fail,
-	"nomemory":   func(string) { fatal("Error: out of memory") },
 	"limits":     printLimits,
 	"child":      func(string) { leaveChild(os.Stdout) },
 	"quietchild": func(string) { leaveChild(nil) },

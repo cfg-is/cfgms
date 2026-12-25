@@ -305,3 +305,7 @@ func TestRBACStore_GetSubjectRoles(t *testing.T) {
 	require.Len(t, roles, 1)
 	assert.Equal(t, "r-1", roles[0].Id)
 }
+
+func TestRBACStore_QuerySetContract(t *testing.T) {
+	business.QuerySetContract(t, context.Background(), newRBACStore(t))
+}

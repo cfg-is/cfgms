@@ -20,7 +20,6 @@ import (
 	"github.com/cfgis/cfgms/pkg/cert"
 	grpcCP "github.com/cfgis/cfgms/pkg/controlplane/providers/grpc"
 	cpTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
-	dataplaneInterfaces "github.com/cfgis/cfgms/pkg/dataplane/interfaces"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/registration/identity"
 	quictransport "github.com/cfgis/cfgms/pkg/transport/quic"
@@ -278,8 +277,6 @@ func TestRunSteward_TokenDefectHeartbeatCarriesReason(t *testing.T) {
 	for name, d := range tokenDefects(t) {
 		t.Run(name, func(t *testing.T) {
 			resetStartupReasons(t)
-			// An earlier connect in this process leaves the data plane provider started.
-			_ = dataplaneInterfaces.GetProvider("grpc").Stop(context.Background())
 			for len(got) > 0 {
 				<-got
 			}
@@ -319,9 +316,6 @@ func TestRunSteward_TokenDefectHeartbeatCarriesReason(t *testing.T) {
 				<-answered
 				// A cancelled context is a clean shutdown, not an error.
 				assert.NoError(t, <-done)
-				// The client's Disconnect leaves the process-wide data plane provider
-				// started; stop it so the next defect can connect in this process.
-				_ = dataplaneInterfaces.GetProvider("grpc").Stop(context.Background())
 			})
 
 			deadline := time.After(60 * time.Second)

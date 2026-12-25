@@ -37,7 +37,8 @@ function jsonResponse(status: number, body: unknown = {}, headers: Record<string
 const envelope = (data: unknown) => ({ data, timestamp: new Date().toISOString() })
 
 const catalog = [
-  { id: 'host_info', params: [], platforms: ['darwin', 'linux'] },
+  { id: 'file_info', params: [{ name: 'path', type: 'charset' }] },
+  { id: 'host_info', params: [] },
   {
     id: 'process_list',
     params: [{ name: 'name_prefix', type: 'enum', allowed_values: ['cfgms', 'osquery', 'steward'] }],
@@ -89,22 +90,25 @@ describe('OsqueryView catalog picker', () => {
     serve(() => jsonResponse(200, envelope({ results: [] })))
     renderView()
     const select = await ready()
-    expect(Array.from(select.options).map((o) => o.value)).toEqual(['host_info', 'process_list'])
+    expect(Array.from(select.options).map((o) => o.value)).toEqual(['file_info', 'host_info', 'process_list'])
     // The catalog is a closed list: there is no free-text catalog id or SQL input.
     expect(screen.queryByLabelText(/catalog id/i)).toBeNull()
-    fireEvent.change(select, { target: { value: 'process_list' } })
-    expect(screen.getAllByRole('textbox')).toHaveLength(1) // the selector only
+    expect(screen.getAllByRole('textbox')).toHaveLength(2) // the charset param + the selector
+
+    // charset → text field
+    const path = screen.getByTestId('osq-param-path')
+    expect(path.tagName).toBe('INPUT')
 
     // enum → select with exactly the allowed values, first one preselected
+    fireEvent.change(select, { target: { value: 'process_list' } })
     const prefix = screen.getByTestId('osq-param-name_prefix') as HTMLSelectElement
     expect(prefix.tagName).toBe('SELECT')
     expect(Array.from(prefix.options).map((o) => o.value)).toEqual(['cfgms', 'osquery', 'steward'])
     expect(prefix.value).toBe('cfgms')
+    expect(screen.queryByTestId('osq-param-path')).toBeNull()
 
-    // no params → an explicit note; the platforms show when the controller names them
-    expect(screen.queryByTestId('osq-platforms')).toBeNull()
+    // no params → an explicit note
     fireEvent.change(select, { target: { value: 'host_info' } })
-    expect(screen.getByTestId('osq-platforms')).toHaveTextContent('Runs on darwin, linux')
     expect(screen.getByTestId('osq-no-params')).toBeInTheDocument()
   })
 
@@ -407,41 +411,6 @@ describe('OsqueryView outcomes and summary', () => {
     expect(screen.getByTestId('osq-tally-breakdown')).toHaveTextContent('1 with rows · 1 no rows')
   })
 
-  it('a partial answer shows its rows and why rows are missing', async () => {
-    serve(() =>
-      jsonResponse(
-        200,
-        envelope({
-          summary: { matched: 3, answered: 1, partial: 2, not_connected: 0, failed: 0, queried_at: queriedAt },
-          results: [
-            { steward_id: 'steward-cut', rows: rowsFor(2), outcome: 'partial', reason: 'row limit' },
-            { steward_id: 'steward-rows', rows: rowsFor(1), outcome: 'answered' },
-            { steward_id: 'steward-cut-empty', outcome: 'partial' },
-          ],
-        }),
-      ),
-    )
-    renderView()
-    await run()
-    const cards = await screen.findAllByTestId('osq-card')
-    expect(cards.map((c) => c.getAttribute('data-kind'))).toEqual(['partial', 'rows', 'partial'])
-    expect(cards[0]!).toHaveTextContent('2 rows, not complete')
-    expect(within(cards[0]!).getByTestId('osq-partial-text')).toHaveTextContent('Rows are missing: row limit.')
-    expect(within(cards[0]!).getByRole('table')).toBeInTheDocument()
-    expect(within(cards[1]!).queryByTestId('osq-partial-text')).toBeNull()
-    expect(within(cards[2]!).getByTestId('osq-partial-text')).toHaveTextContent('Rows are missing.')
-    expect(within(cards[0]!).getByTestId('osq-collapse')).toBeInTheDocument()
-    expect(within(cards[2]!).queryByTestId('osq-collapse')).toBeNull()
-    expect(within(cards[2]!).queryByRole('table')).toBeNull()
-    expect(screen.getByTestId('osq-tally-partial')).toHaveTextContent('2 partial')
-
-    fireEvent.click(screen.getByTestId('osq-filter-partial'))
-    expect(screen.getAllByTestId('osq-steward-id').map((n) => n.textContent)).toEqual([
-      'steward-cut',
-      'steward-cut-empty',
-    ])
-  })
-
   it('the tally numbers are the API numbers, not a recount of the results', async () => {
     const body = mixed()
     body.summary = { matched: 9, answered: 4, not_connected: 3, failed: 2, queried_at: queriedAt }
@@ -466,7 +435,7 @@ describe('OsqueryView outcomes and summary', () => {
     const group = groups[0]!
     expect(group).toHaveAttribute('data-kind', 'unreached')
     expect(group).toHaveTextContent(
-      '2 stewards had no open query connection to the controller node that ran the query. Nothing was sent to them.',
+      '2 stewards had no connection to the controller node that ran the query. Nothing was sent to them.',
     )
     expect(screen.getByRole('region', { name: 'Not reached' })).toBe(group)
     const items = within(group).getAllByTestId('osq-unreached-item')
@@ -593,7 +562,7 @@ describe('OsqueryView outcomes and summary', () => {
     await run()
     const group = await screen.findByTestId('osq-unreached-group')
     expect(group).toHaveTextContent(
-      '1 steward had no open query connection to the controller node that ran the query. Nothing was sent to them.',
+      '1 steward had no connection to the controller node that ran the query. Nothing was sent to them.',
     )
     expect(group.querySelector('time')).toHaveAttribute('dateTime', '2026-11-22T13:40:00.000Z')
   })
@@ -720,14 +689,6 @@ describe('OsqueryView request states', () => {
     renderView()
     await run()
     expect(await screen.findByTestId('osq-state-unavailable')).toHaveTextContent(/not available/i)
-  })
-
-  it('503 LIVE_QUERY_BUSY says that too many queries are running', async () => {
-    serve(() => jsonResponse(503, { error: { code: 'LIVE_QUERY_BUSY', message: 'Too many live queries' } }))
-    renderView()
-    await run()
-    expect(await screen.findByTestId('osq-state-busy')).toHaveTextContent(/too many live queries/i)
-    expect(screen.queryByTestId('osq-state-unavailable')).toBeNull()
   })
 
   it('500 shows the error card and Try again re-runs the query', async () => {

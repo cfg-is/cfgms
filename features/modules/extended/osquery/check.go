@@ -32,9 +32,10 @@ func show(word string) string {
 
 // CheckQuery decides whether a query may run on a device with the given
 // platform (a GOOS value). allowedTables is the set of the caller; without it no
-// table may be used. The controller calls it before it sends a query, and the
-// steward calls it again before it runs one, so it uses only its arguments and
-// what is compiled in, and trusts nothing else the controller says.
+// table may be used. It uses only its arguments and what is compiled in, so that
+// the controller can call it before it sends a query, and a steward can call it
+// again before it runs one, without trust in the controller. Neither calls it
+// yet: today its callers are this package and the tests.
 //
 // The rules, each closed by default:
 //

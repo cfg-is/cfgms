@@ -9,11 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -21,7 +19,7 @@ import (
 	"github.com/cfgis/cfgms/pkg/modules/bundle"
 )
 
-// verifiedBinPath returns the path of the osquery binary of install after every check that
+// verifiedBinPath returns the path of the osquery binary after every check that
 // must pass before a start, or an error and no path. It runs before each query,
 // so a binary changed on disk is refused by the next one.
 //
@@ -33,19 +31,19 @@ import (
 //     in the default mode check 1 compares the files only with an unsigned file
 //     beside them. The pin covers the binary and no other file. It comes last, so
 //     the bytes it reads are already out of reach of other users.
-func (r *Runner) verifiedBinPath(install Installation) (string, error) {
-	if r.verifier == nil || install.Bundle == nil || install.Root == "" {
+func (r *Runner) verifiedBinPath() (string, error) {
+	if r.verifier == nil || r.install.Bundle == nil || r.install.Root == "" {
 		return "", ErrNoVerifiedInstallation
 	}
 	binPath, err := r.verifier.VerifyBeforeExec(
-		install.Bundle, install.Root, install.TrustMode, install.AdditionalPublishers)
+		r.install.Bundle, r.install.Root, r.install.TrustMode, r.install.AdditionalPublishers)
 	if err != nil {
 		return "", fmt.Errorf("%w: %w", ErrBinaryRefused, err)
 	}
-	if err := checkTree(install.CheckTree, install.Root); err != nil {
+	if err := checkTree(r.install.CheckTree, r.install.Root); err != nil {
 		return "", err
 	}
-	if err := checkFolder(install.Bundle, install.Root, filepath.Dir(binPath)); err != nil {
+	if err := checkFolder(r.install.Bundle, r.install.Root, filepath.Dir(binPath)); err != nil {
 		return "", err
 	}
 	if err := checkPin(binPath, r.pin); err != nil {
@@ -122,96 +120,48 @@ func (d runDir) home() string           { return d.join("home") }
 func (d runDir) temp() string           { return d.join("tmp") }
 func (d runDir) logs() string           { return d.join("log") }
 
-// checkWorkPlace refuses a work folder that is a link, or that lies in a folder
-// where another user can put another one in its place.
-func checkWorkPlace(install Installation) error {
-	info, err := os.Lstat(install.WorkRoot)
+// checkWorkRoot refuses a work folder that is a link or that another user can
+// write to: that user could swap the private folder of a run.
+func checkWorkRoot(workRoot string, check func(string) error) error {
+	info, err := os.Lstat(workRoot)
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrWorkFolder, err)
 	}
 	if !info.IsDir() || info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
 		return fmt.Errorf("%w: it is a link or no folder", ErrWorkFolder)
 	}
-	if err := checkTree(install.CheckParents, install.WorkRoot); err != nil {
-		return fmt.Errorf("%w: a folder above it: %w", ErrWorkFolder, err)
-	}
-	return nil
-}
-
-// checkWorkRoot refuses a work folder in the wrong place (checkWorkPlace) and one
-// that another user can write to: that user could swap the private folder of a run.
-func checkWorkRoot(install Installation) error {
-	if err := checkWorkPlace(install); err != nil {
-		return err
-	}
-	if err := checkTree(install.CheckTree, install.WorkRoot); err != nil {
+	if err := checkTree(check, workRoot); err != nil {
 		return fmt.Errorf("%w: %w", ErrWorkFolder, err)
 	}
 	return nil
 }
 
-// newRunDir creates the private folder of one run below the work folder. The check
-// of the folder rights proves that no other user can write in it: a planted flag
-// file would be code.
-func newRunDir(install Installation) (runDir, error) {
+// newRunDir creates the private folder of one run below workRoot. check proves
+// that no other user can write in it: a planted flag file would be code.
+func newRunDir(workRoot string, check func(string) error) (runDir, error) {
 	// The process runs in another folder, where a relative path means nothing.
-	if !filepath.IsAbs(install.WorkRoot) {
+	if !filepath.IsAbs(workRoot) {
 		return runDir{}, fmt.Errorf("%w: it has no absolute path", ErrWorkFolder)
 	}
-	if err := os.MkdirAll(install.WorkRoot, 0o700); err != nil {
+	if err := os.MkdirAll(workRoot, 0o700); err != nil {
 		return runDir{}, fmt.Errorf("%w: %w", ErrWorkFolder, err)
 	}
-	if err := checkWorkRoot(install); err != nil {
+	if err := checkWorkRoot(workRoot, check); err != nil {
 		return runDir{}, err
 	}
-	path, err := makePrivateDir(install.WorkRoot)
+	path, err := makePrivateDir(workRoot)
 	if err != nil {
 		return runDir{}, fmt.Errorf("%w: %w", ErrWorkFolder, err)
 	}
 	d := runDir{path: path}
 	err = d.fill()
 	if err == nil {
-		err = checkTree(install.CheckTree, d.path)
+		err = checkTree(check, d.path)
 	}
 	if err != nil {
 		return runDir{}, errors.Join(err, d.remove())
 	}
 	return d, nil
-}
-
-// runDirPrefix starts the name of every private folder.
-const runDirPrefix = "run-"
-
-// runDirName matches the names that makePrivateDir gives.
-var runDirName = regexp.MustCompile("^" + runDirPrefix + "[0-9A-Z]+$")
-
-// RemoveLeftRuns removes the private folders that runs of a dead steward left in
-// the work folder of install. Nothing may run while it does. It does not use
-// CheckTree: that one also refuses a file kind that osquery itself left there, and
-// the folder would then block every later query. Instead the work folder is checked
-// like a parent of the folders in it. Links are left alone.
-func RemoveLeftRuns(install Installation) error {
-	if _, err := os.Lstat(install.WorkRoot); errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	if err := checkWorkPlace(install); err != nil {
-		return err
-	}
-	if err := checkTree(install.CheckParents, filepath.Join(install.WorkRoot, runDirPrefix)); err != nil {
-		return fmt.Errorf("%w: %w", ErrWorkFolder, err)
-	}
-	entries, err := os.ReadDir(install.WorkRoot)
-	if err != nil {
-		return fmt.Errorf("%w: %w", ErrWorkFolder, err)
-	}
-	var errs []error
-	for _, entry := range entries {
-		// IsDir is false for a link and for a junction.
-		if entry.IsDir() && runDirName.MatchString(entry.Name()) {
-			errs = append(errs, runDir{path: filepath.Join(install.WorkRoot, entry.Name())}.remove())
-		}
-	}
-	return errors.Join(errs...)
 }
 
 func (d runDir) fill() error {

@@ -9,16 +9,15 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	transportpb "github.com/cfgis/cfgms/api/proto/transport"
 	"github.com/cfgis/cfgms/features/controller/fleet"
 	stewardosquery "github.com/cfgis/cfgms/features/controller/osquery"
-	osquerymodule "github.com/cfgis/cfgms/features/modules/extended/osquery"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
@@ -30,15 +29,13 @@ import (
 // routedOsqueryDispatcher is a real dispatcher that routes each steward ID to a
 // fixed behaviour: offline stewards go to the real controller OsqueryHandler
 // (which has no open streams and so returns the real ErrStewardNotConnected),
-// failing stewards return their configured error, partial stewards answer with
-// rows and a reason, every other steward answers with all rows. It holds no
-// mutable state, so concurrent fan-out calls are safe.
+// failing stewards return their configured error, every other steward answers
+// with rows. It holds no mutable state, so concurrent fan-out calls are safe.
 type routedOsqueryDispatcher struct {
 	offline map[string]bool
 	failing map[string]error
-	partial map[string]string // the reason by steward ID
 	real    *stewardosquery.OsqueryHandler
-	rows    []map[string]string
+	rows    []*transportpb.OsqueryRow
 }
 
 func newRoutedOsqueryDispatcher(offline []string, failing map[string]error) *routedOsqueryDispatcher {
@@ -50,23 +47,18 @@ func newRoutedOsqueryDispatcher(offline []string, failing map[string]error) *rou
 		offline: off,
 		failing: failing,
 		real:    stewardosquery.NewOsqueryHandler(nil),
-		rows:    []map[string]string{{"hostname": "h"}},
+		rows:    []*transportpb.OsqueryRow{{Columns: map[string]string{"hostname": "h"}}},
 	}
 }
 
-func (d *routedOsqueryDispatcher) QuerySteward(ctx context.Context, stewardID string, query *osquerymodule.CheckedQuery, budget *stewardosquery.Budget) (*stewardosquery.Answer, error) {
+func (d *routedOsqueryDispatcher) QuerySteward(ctx context.Context, stewardID, catalogID string, params map[string]string) ([]*transportpb.OsqueryRow, error) {
 	if d.offline[stewardID] {
-		return d.real.QuerySteward(ctx, stewardID, query, budget)
-	}
-	if reason, ok := d.partial[stewardID]; ok {
-		answer := answerWith(d.rows)
-		answer.Partial, answer.Reason = true, reason
-		return answer, nil
+		return d.real.QuerySteward(ctx, stewardID, catalogID, params)
 	}
 	if err, ok := d.failing[stewardID]; ok {
 		return nil, err
 	}
-	return answerWith(d.rows), nil
+	return d.rows, nil
 }
 
 // completenessResponse is the decoded data of a query response, both typed and raw.
@@ -126,11 +118,11 @@ func runCompletenessQuery(t *testing.T, disp stewardOsqueryDispatcher, stewards 
 }
 
 func onlineSteward(id string, lastHeartbeat time.Time) fleet.StewardData {
-	return fleet.StewardData{ID: id, TenantID: "root", Status: "online", LastHeartbeat: lastHeartbeat, DNAAttributes: linuxDNA}
+	return fleet.StewardData{ID: id, TenantID: "root", Status: "online", LastHeartbeat: lastHeartbeat}
 }
 
 func offlineSteward(id string, lastHeartbeat time.Time) fleet.StewardData {
-	return fleet.StewardData{ID: id, TenantID: "root", Status: "offline", LastHeartbeat: lastHeartbeat, DNAAttributes: linuxDNA}
+	return fleet.StewardData{ID: id, TenantID: "root", Status: "offline", LastHeartbeat: lastHeartbeat}
 }
 
 // assertSummaryInvariant checks matched == len(results) and that the outcome
@@ -139,13 +131,12 @@ func assertSummaryInvariant(t *testing.T, resp osqueryQueryResponse) {
 	t.Helper()
 	s := resp.Summary
 	assert.Equal(t, len(resp.Results), s.Matched, "matched must equal the number of results")
-	assert.Equal(t, s.Matched, s.Answered+s.Partial+s.NotConnected+s.Failed, "answered + partial + not_connected + failed must equal matched")
+	assert.Equal(t, s.Matched, s.Answered+s.NotConnected+s.Failed, "answered + not_connected + failed must equal matched")
 	counts := map[string]int{}
 	for _, r := range resp.Results {
 		counts[r.Outcome]++
 	}
 	assert.Equal(t, counts[osqueryResultAnswered], s.Answered)
-	assert.Equal(t, counts[osqueryResultPartial], s.Partial)
 	assert.Equal(t, counts[osqueryResultNotConnected], s.NotConnected)
 	assert.Equal(t, counts[osqueryResultFailed], s.Failed)
 }
@@ -171,69 +162,8 @@ func TestOsqueryCompleteness_OfflineVsFailing(t *testing.T) {
 	ok := resp.result(t, "s-ok")
 	assert.Equal(t, osqueryResultAnswered, ok.Outcome)
 	assert.Empty(t, ok.Error)
-	assert.Equal(t, osqueryTable{columns: []string{"hostname"}, rows: [][]string{{"h"}}}, ok.Rows)
-}
-
-// A cut answer keeps its rows and says why it is not complete.
-func TestOsqueryCompleteness_PartialAnswer(t *testing.T) {
-	hb := time.Date(2026, 11, 20, 8, 30, 0, 0, time.UTC)
-	disp := newRoutedOsqueryDispatcher([]string{"s-offline"}, map[string]error{"s-failing": stewardosquery.ErrUnavailable})
-	disp.partial = map[string]string{"s-cut": "the device cut the answer: row limit"}
-
-	_, resp := runCompletenessQuery(t, disp, onlineSteward("s-cut", hb), onlineSteward("s-ok", hb),
-		onlineSteward("s-failing", hb), offlineSteward("s-offline", hb))
-
-	cut := resp.rawResult(t, "s-cut")
-	assert.Equal(t, "partial", cut["outcome"])
-	assert.Equal(t, "the device cut the answer: row limit", cut["reason"])
-	assert.Equal(t, []interface{}{map[string]interface{}{"hostname": "h"}}, cut["rows"])
-	assert.NotContains(t, cut, "error")
-	for _, id := range []string{"s-ok", "s-failing", "s-offline"} {
-		assert.NotContains(t, resp.rawResult(t, id), "reason", "only a partial result has a reason")
-	}
-
-	s := resp.typed.Summary
-	assert.Equal(t, 1, s.Partial)
-	assert.Equal(t, 1, s.Answered, "a partial answer is not counted as answered")
-	assertSummaryInvariant(t, resp.typed)
-}
-
-// The query is checked for the platform of each steward. A steward without a known
-// platform and one the entry does not exist for are failed, and get no query.
-func TestOsqueryCompleteness_PlatformOfEachSteward(t *testing.T) {
-	hb := time.Date(2026, 11, 20, 8, 30, 0, 0, time.UTC)
-	steward := func(id string, dna map[string]string) fleet.StewardData {
-		return fleet.StewardData{ID: id, TenantID: "root", Status: "online", LastHeartbeat: hb, DNAAttributes: dna}
-	}
-	disp := &stubOsqueryDispatcher{rows: []map[string]string{{"name": "bash"}}}
-	server := setupTestServer(t)
-	server.SetOsqueryDispatcher(disp)
-	server.fleetQuery = seededFleetQuery(
-		steward("s-linux", linuxDNA),
-		steward("s-windows", map[string]string{"os": "windows"}),
-		steward("s-unknown", nil),
-		steward("s-other", map[string]string{"os": "plan9"}))
-
-	rec := postOsqueryQuery(t, server, osqueryQueryRequest{CatalogID: "installed_packages", Selector: "all"})
-	require.Equal(t, http.StatusOK, rec.Code)
-	var body struct {
-		Data osqueryQueryResponse `json:"data"`
-	}
-	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
-	resp := completenessResponse{typed: body.Data}
-
-	assert.Equal(t, osqueryResultAnswered, resp.result(t, "s-linux").Outcome)
-	for id, reason := range map[string]string{
-		"s-windows": "exists only for linux",
-		"s-unknown": "operating system of the steward is not known",
-		"s-other":   "not supported on this platform",
-	} {
-		res := resp.result(t, id)
-		assert.Equal(t, osqueryResultFailed, res.Outcome, id)
-		assert.Contains(t, res.Error, reason, id)
-	}
-	assert.Equal(t, map[string]bool{"s-linux": true}, dispatchedStewardIDs(disp))
-	assertSummaryInvariant(t, body.Data)
+	require.Len(t, ok.Rows, 1)
+	assert.Equal(t, "h", ok.Rows[0]["hostname"])
 }
 
 func TestOsqueryCompleteness_SentinelMatchedByIdentityNotText(t *testing.T) {
@@ -322,7 +252,7 @@ func TestOsqueryCompleteness_SummaryMixed(t *testing.T) {
 
 	summary, ok := resp.raw["summary"].(map[string]interface{})
 	require.True(t, ok, "summary must be a JSON object")
-	for _, key := range []string{"matched", "answered", "partial", "not_connected", "failed", "queried_at"} {
+	for _, key := range []string{"matched", "answered", "not_connected", "failed", "queried_at"} {
 		assert.Contains(t, summary, key)
 	}
 }
@@ -397,21 +327,6 @@ func TestOsqueryCompleteness_SignalsPartialWithNotConnected(t *testing.T) {
 	assert.Contains(t, text, `cfgms_osquery_steward_results_total{result="steward_failed"} 1`)
 }
 
-// A steward with a part of its rows did answer.
-func TestOsqueryCompleteness_SignalsPartialStewardIsOK(t *testing.T) {
-	disp := newRoutedOsqueryDispatcher(nil, nil)
-	disp.partial = map[string]string{"steward-1": "the device cut the answer: row limit"}
-	server, collector := osquerySignalsServer(t, disp, true, "steward-1")
-
-	rec := postOsqueryQuery(t, server, osqueryQueryRequest{CatalogID: "host_info", Selector: "all"})
-	require.Equal(t, http.StatusOK, rec.Code)
-
-	text := osquerySignalText(t, collector)
-	assert.Contains(t, text, `cfgms_osquery_queries_total{outcome="ok"} 1`)
-	assert.Contains(t, text, `cfgms_osquery_steward_results_total{result="steward_ok"} 1`)
-	assert.NotContains(t, text, `result="steward_failed"`)
-}
-
 func TestOsqueryCompleteness_SignalsAllNotConnectedIsFailed(t *testing.T) {
 	disp := newRoutedOsqueryDispatcher([]string{"steward-1", "steward-2"}, nil)
 	server, collector := osquerySignalsServer(t, disp, true, "steward-1", "steward-2")
@@ -480,7 +395,7 @@ func TestOsqueryCompleteness_TimesAreUTCOnTheWire(t *testing.T) {
 // dispatched: completeness data exists only after target authorization.
 func TestOsqueryCompleteness_RefusedTargetGetsNoCompletenessData(t *testing.T) {
 	hb := time.Date(2026, 11, 20, 8, 30, 0, 0, time.UTC)
-	disp := &stubOsqueryDispatcher{rows: []map[string]string{{"hostname": "h"}}}
+	disp := &stubOsqueryDispatcher{rows: []*transportpb.OsqueryRow{{Columns: map[string]string{"hostname": "h"}}}}
 	server := setupTestServer(t)
 	server.SetOsqueryDispatcher(disp)
 	server.fleetQuery = seededFleetQuery(
@@ -496,36 +411,4 @@ func TestOsqueryCompleteness_RefusedTargetGetsNoCompletenessData(t *testing.T) {
 		assert.NotContains(t, body, leaked)
 	}
 	assert.Empty(t, dispatchedStewardIDs(disp), "nothing may be dispatched for a refused request")
-}
-
-// A device that is out of reach stays in the answer: only deregistered and revoked
-// stewards leave the selection (Issue #7322).
-func TestOsqueryCompleteness_DevicesOutOfReachAreNotConnected(t *testing.T) {
-	server := setupTestServer(t)
-	server.SetOsqueryDispatcher(stewardosquery.NewOsqueryHandler(nil))
-	seedTenantTree(t, server)
-	st := wireSharedStewardStore(t, server)
-	want := map[string]bool{}
-	for _, status := range []business.StewardStatus{
-		business.StewardStatusLost, business.StewardStatusDormant, business.StewardStatusArchived,
-	} {
-		want[seedStewardInStatus(t, server, st, "msp-a", status)] = true
-	}
-
-	rec := httptest.NewRecorder()
-	server.handleOsqueryQuery(rec, makeOsqueryRequestForTenant(t, server,
-		osqueryQueryRequest{CatalogID: "host_info", Selector: "all"}, osqueryStrongPrincipal(), "msp-a"))
-	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-	var resp struct {
-		Data osqueryQueryResponse `json:"data"`
-	}
-	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
-
-	assert.Equal(t, 3, resp.Data.Summary.NotConnected)
-	assertSummaryInvariant(t, resp.Data)
-	for _, res := range resp.Data.Results {
-		assert.True(t, want[res.StewardID])
-		assert.Equal(t, osqueryResultNotConnected, res.Outcome)
-		assert.NotNil(t, res.LastSeen)
-	}
 }

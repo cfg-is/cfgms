@@ -140,76 +140,6 @@ func (TaskMessageType) EnumDescriptor() ([]byte, []int) {
 	return file_transport_data_proto_rawDescGZIP(), []int{1}
 }
 
-// OsqueryOutcome says how one query on one steward ended.
-type OsqueryOutcome int32
-
-const (
-	OsqueryOutcome_OSQUERY_OUTCOME_UNSPECIFIED OsqueryOutcome = 0
-	// Every row that matches is in the response. There may be none.
-	OsqueryOutcome_OSQUERY_OUTCOME_COMPLETE OsqueryOutcome = 1
-	// The rows are correct but not all: a limit of the steward cut the result.
-	OsqueryOutcome_OSQUERY_OUTCOME_PARTIAL OsqueryOutcome = 2
-	// The steward's own check refused the query. Nothing ran.
-	OsqueryOutcome_OSQUERY_OUTCOME_REFUSED OsqueryOutcome = 3
-	// The query did not run to its end: osquery failed, a limit on time, memory or
-	// temporary files stopped it, or it did not start, for example because the work
-	// folder is not safe to use.
-	OsqueryOutcome_OSQUERY_OUTCOME_FAILED OsqueryOutcome = 4
-	// Another query runs, or the limit of queries per minute is reached.
-	OsqueryOutcome_OSQUERY_OUTCOME_BUSY OsqueryOutcome = 5
-	// This steward has no verified osquery to run.
-	OsqueryOutcome_OSQUERY_OUTCOME_UNAVAILABLE OsqueryOutcome = 6
-)
-
-// Enum value maps for OsqueryOutcome.
-var (
-	OsqueryOutcome_name = map[int32]string{
-		0: "OSQUERY_OUTCOME_UNSPECIFIED",
-		1: "OSQUERY_OUTCOME_COMPLETE",
-		2: "OSQUERY_OUTCOME_PARTIAL",
-		3: "OSQUERY_OUTCOME_REFUSED",
-		4: "OSQUERY_OUTCOME_FAILED",
-		5: "OSQUERY_OUTCOME_BUSY",
-		6: "OSQUERY_OUTCOME_UNAVAILABLE",
-	}
-	OsqueryOutcome_value = map[string]int32{
-		"OSQUERY_OUTCOME_UNSPECIFIED": 0,
-		"OSQUERY_OUTCOME_COMPLETE":    1,
-		"OSQUERY_OUTCOME_PARTIAL":     2,
-		"OSQUERY_OUTCOME_REFUSED":     3,
-		"OSQUERY_OUTCOME_FAILED":      4,
-		"OSQUERY_OUTCOME_BUSY":        5,
-		"OSQUERY_OUTCOME_UNAVAILABLE": 6,
-	}
-)
-
-func (x OsqueryOutcome) Enum() *OsqueryOutcome {
-	p := new(OsqueryOutcome)
-	*p = x
-	return p
-}
-
-func (x OsqueryOutcome) String() string {
-	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
-}
-
-func (OsqueryOutcome) Descriptor() protoreflect.EnumDescriptor {
-	return file_transport_data_proto_enumTypes[2].Descriptor()
-}
-
-func (OsqueryOutcome) Type() protoreflect.EnumType {
-	return &file_transport_data_proto_enumTypes[2]
-}
-
-func (x OsqueryOutcome) Number() protoreflect.EnumNumber {
-	return protoreflect.EnumNumber(x)
-}
-
-// Deprecated: Use OsqueryOutcome.Descriptor instead.
-func (OsqueryOutcome) EnumDescriptor() ([]byte, []int) {
-	return file_transport_data_proto_rawDescGZIP(), []int{2}
-}
-
 type ConfigSyncRequest struct {
 	state     protoimpl.MessageState `protogen:"open.v1"`
 	StewardId string                 `protobuf:"bytes,1,opt,name=steward_id,json=stewardId,proto3" json:"steward_id,omitempty"`
@@ -1532,20 +1462,24 @@ func (x *TelemetrySnapshot) GetHost() *HostTotals {
 }
 
 // OsqueryQueryRequest is sent by the controller (server) to the steward (client)
-// to ask for one read-only query. The steward trusts none of it: it checks the
-// text again with the table list and the query check that are compiled into the
-// steward, and refuses what they refuse.
+// to request execution of a catalog query. The catalog_id must map to an entry in
+// the bundle-embedded catalog registry shipped with the signed osquery module;
+// params must satisfy the declared type/bound schema for that catalog entry.
+// Raw SQL is never accepted on the wire — the steward resolves SQL from the
+// catalog ID after front-door admission validation.
 type OsqueryQueryRequest struct {
 	state     protoimpl.MessageState `protogen:"open.v1"`
 	StewardId string                 `protobuf:"bytes,1,opt,name=steward_id,json=stewardId,proto3" json:"steward_id,omitempty"`
-	// request_id is unique on the stream. The response repeats it, so a late
-	// answer never reaches another question.
-	RequestId string `protobuf:"bytes,4,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
-	// sql is one SELECT statement.
-	Sql string `protobuf:"bytes,5,opt,name=sql,proto3" json:"sql,omitempty"`
-	// tables names the tables this query may read. The steward allows a table
-	// only when it is named here and its own compiled list allows it.
-	Tables        []string `protobuf:"bytes,6,rep,name=tables,proto3" json:"tables,omitempty"`
+	// catalog_id references a named entry in the osquery module's bundle-embedded
+	// catalog (features/modules/extended/osquery/catalog.go). Unrecognised IDs
+	// are rejected before any query text is constructed or runQuery is called.
+	CatalogId string `protobuf:"bytes,2,opt,name=catalog_id,json=catalogId,proto3" json:"catalog_id,omitempty"`
+	// params supplies typed values for template substitution. Each key must match
+	// a parameter name declared in the catalog entry's parameter schema, and each
+	// value must satisfy that parameter's declared type and bounds. Values
+	// containing SQL metacharacters (', --, ;, UNION) are rejected at admission
+	// if the declared parameter type does not explicitly allow them.
+	Params        map[string]string `protobuf:"bytes,3,rep,name=params,proto3" json:"params,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1587,42 +1521,30 @@ func (x *OsqueryQueryRequest) GetStewardId() string {
 	return ""
 }
 
-func (x *OsqueryQueryRequest) GetRequestId() string {
+func (x *OsqueryQueryRequest) GetCatalogId() string {
 	if x != nil {
-		return x.RequestId
+		return x.CatalogId
 	}
 	return ""
 }
 
-func (x *OsqueryQueryRequest) GetSql() string {
+func (x *OsqueryQueryRequest) GetParams() map[string]string {
 	if x != nil {
-		return x.Sql
-	}
-	return ""
-}
-
-func (x *OsqueryQueryRequest) GetTables() []string {
-	if x != nil {
-		return x.Tables
+		return x.Params
 	}
 	return nil
 }
 
-// OsqueryQueryResponse is the steward's answer to one OsqueryQueryRequest.
+// OsqueryQueryResponse is sent by the steward (client) to the controller (server)
+// after executing a catalog query via runQuery. Each row is a flat string map
+// matching osquery's JSON-array output format.
 type OsqueryQueryResponse struct {
 	state     protoimpl.MessageState `protogen:"open.v1"`
 	StewardId string                 `protobuf:"bytes,1,opt,name=steward_id,json=stewardId,proto3" json:"steward_id,omitempty"`
-	RequestId string                 `protobuf:"bytes,4,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
-	Outcome   OsqueryOutcome         `protobuf:"varint,5,opt,name=outcome,proto3,enum=cfgms.transport.OsqueryOutcome" json:"outcome,omitempty"`
-	// reason explains every outcome except complete. It holds no query result and
-	// no path of the host.
-	Reason string `protobuf:"bytes,6,opt,name=reason,proto3" json:"reason,omitempty"`
-	// table_json is set only, and always, for the outcomes complete and partial:
-	// {"columns":["a","b"],"rows":[["1","2"],["3",""]]}
-	// Every row has one string for each column. A value that osquery did not give
-	// is an empty string. The steward cuts it at 5000 rows and 4 MiB; the controller
-	// refuses a longer one.
-	TableJson     []byte `protobuf:"bytes,7,opt,name=table_json,json=tableJson,proto3" json:"table_json,omitempty"`
+	CatalogId string                 `protobuf:"bytes,2,opt,name=catalog_id,json=catalogId,proto3" json:"catalog_id,omitempty"`
+	// rows contains the query result rows. Each row is a flat map of column name
+	// to string value, matching osquery's --json output format.
+	Rows          []*OsqueryRow `protobuf:"bytes,3,rep,name=rows,proto3" json:"rows,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1664,30 +1586,62 @@ func (x *OsqueryQueryResponse) GetStewardId() string {
 	return ""
 }
 
-func (x *OsqueryQueryResponse) GetRequestId() string {
+func (x *OsqueryQueryResponse) GetCatalogId() string {
 	if x != nil {
-		return x.RequestId
+		return x.CatalogId
 	}
 	return ""
 }
 
-func (x *OsqueryQueryResponse) GetOutcome() OsqueryOutcome {
+func (x *OsqueryQueryResponse) GetRows() []*OsqueryRow {
 	if x != nil {
-		return x.Outcome
+		return x.Rows
 	}
-	return OsqueryOutcome_OSQUERY_OUTCOME_UNSPECIFIED
+	return nil
 }
 
-func (x *OsqueryQueryResponse) GetReason() string {
-	if x != nil {
-		return x.Reason
-	}
-	return ""
+// OsqueryRow is one result row from an osquery catalog query.
+// Column names and values are strings, matching osquery's JSON-array output.
+type OsqueryRow struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Columns       map[string]string      `protobuf:"bytes,1,rep,name=columns,proto3" json:"columns,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
-func (x *OsqueryQueryResponse) GetTableJson() []byte {
+func (x *OsqueryRow) Reset() {
+	*x = OsqueryRow{}
+	mi := &file_transport_data_proto_msgTypes[19]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *OsqueryRow) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*OsqueryRow) ProtoMessage() {}
+
+func (x *OsqueryRow) ProtoReflect() protoreflect.Message {
+	mi := &file_transport_data_proto_msgTypes[19]
 	if x != nil {
-		return x.TableJson
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use OsqueryRow.ProtoReflect.Descriptor instead.
+func (*OsqueryRow) Descriptor() ([]byte, []int) {
+	return file_transport_data_proto_rawDescGZIP(), []int{19}
+}
+
+func (x *OsqueryRow) GetColumns() map[string]string {
+	if x != nil {
+		return x.Columns
 	}
 	return nil
 }
@@ -1712,7 +1666,7 @@ type HostTotals struct {
 
 func (x *HostTotals) Reset() {
 	*x = HostTotals{}
-	mi := &file_transport_data_proto_msgTypes[19]
+	mi := &file_transport_data_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1724,7 +1678,7 @@ func (x *HostTotals) String() string {
 func (*HostTotals) ProtoMessage() {}
 
 func (x *HostTotals) ProtoReflect() protoreflect.Message {
-	mi := &file_transport_data_proto_msgTypes[19]
+	mi := &file_transport_data_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1737,7 +1691,7 @@ func (x *HostTotals) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HostTotals.ProtoReflect.Descriptor instead.
 func (*HostTotals) Descriptor() ([]byte, []int) {
-	return file_transport_data_proto_rawDescGZIP(), []int{19}
+	return file_transport_data_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *HostTotals) GetCpuPercent() float64 {
@@ -1939,25 +1893,28 @@ const file_transport_data_proto_rawDesc = "" +
 	"\tprocesses\x18\x02 \x03(\v2 .cfgms.transport.ProcessSnapshotR\tprocesses\x12<\n" +
 	"\bservices\x18\x03 \x03(\v2 .cfgms.transport.ServiceSnapshotR\bservices\x128\n" +
 	"\ttimestamp\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampR\ttimestamp\x12/\n" +
-	"\x04host\x18\x05 \x01(\v2\x1b.cfgms.transport.HostTotalsR\x04host\"\x9d\x01\n" +
+	"\x04host\x18\x05 \x01(\v2\x1b.cfgms.transport.HostTotalsR\x04host\"\xd8\x01\n" +
 	"\x13OsqueryQueryRequest\x12\x1d\n" +
 	"\n" +
 	"steward_id\x18\x01 \x01(\tR\tstewardId\x12\x1d\n" +
 	"\n" +
-	"request_id\x18\x04 \x01(\tR\trequestId\x12\x10\n" +
-	"\x03sql\x18\x05 \x01(\tR\x03sql\x12\x16\n" +
-	"\x06tables\x18\x06 \x03(\tR\x06tablesJ\x04\b\x02\x10\x03J\x04\b\x03\x10\x04R\n" +
-	"catalog_idR\x06params\"\xe4\x01\n" +
+	"catalog_id\x18\x02 \x01(\tR\tcatalogId\x12H\n" +
+	"\x06params\x18\x03 \x03(\v20.cfgms.transport.OsqueryQueryRequest.ParamsEntryR\x06params\x1a9\n" +
+	"\vParamsEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x85\x01\n" +
 	"\x14OsqueryQueryResponse\x12\x1d\n" +
 	"\n" +
 	"steward_id\x18\x01 \x01(\tR\tstewardId\x12\x1d\n" +
 	"\n" +
-	"request_id\x18\x04 \x01(\tR\trequestId\x129\n" +
-	"\aoutcome\x18\x05 \x01(\x0e2\x1f.cfgms.transport.OsqueryOutcomeR\aoutcome\x12\x16\n" +
-	"\x06reason\x18\x06 \x01(\tR\x06reason\x12\x1d\n" +
+	"catalog_id\x18\x02 \x01(\tR\tcatalogId\x12/\n" +
+	"\x04rows\x18\x03 \x03(\v2\x1b.cfgms.transport.OsqueryRowR\x04rows\"\x8c\x01\n" +
 	"\n" +
-	"table_json\x18\a \x01(\fR\ttableJsonJ\x04\b\x02\x10\x03J\x04\b\x03\x10\x04R\n" +
-	"catalog_idR\x04rows\"\xa7\x03\n" +
+	"OsqueryRow\x12B\n" +
+	"\acolumns\x18\x01 \x03(\v2(.cfgms.transport.OsqueryRow.ColumnsEntryR\acolumns\x1a:\n" +
+	"\fColumnsEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xa7\x03\n" +
 	"\n" +
 	"HostTotals\x12\x1f\n" +
 	"\vcpu_percent\x18\x01 \x01(\x01R\n" +
@@ -1982,15 +1939,7 @@ const file_transport_data_proto_rawDesc = "" +
 	"\x1aTASK_MESSAGE_TYPE_PROGRESS\x10\x02\x12\x1c\n" +
 	"\x18TASK_MESSAGE_TYPE_OUTPUT\x10\x03\x12\x1e\n" +
 	"\x1aTASK_MESSAGE_TYPE_COMPLETE\x10\x04\x12\x1c\n" +
-	"\x18TASK_MESSAGE_TYPE_CANCEL\x10\x05*\xe0\x01\n" +
-	"\x0eOsqueryOutcome\x12\x1f\n" +
-	"\x1bOSQUERY_OUTCOME_UNSPECIFIED\x10\x00\x12\x1c\n" +
-	"\x18OSQUERY_OUTCOME_COMPLETE\x10\x01\x12\x1b\n" +
-	"\x17OSQUERY_OUTCOME_PARTIAL\x10\x02\x12\x1b\n" +
-	"\x17OSQUERY_OUTCOME_REFUSED\x10\x03\x12\x1a\n" +
-	"\x16OSQUERY_OUTCOME_FAILED\x10\x04\x12\x18\n" +
-	"\x14OSQUERY_OUTCOME_BUSY\x10\x05\x12\x1f\n" +
-	"\x1bOSQUERY_OUTCOME_UNAVAILABLE\x10\x06B,Z*github.com/cfgis/cfgms/api/proto/transportb\x06proto3"
+	"\x18TASK_MESSAGE_TYPE_CANCEL\x10\x05B,Z*github.com/cfgis/cfgms/api/proto/transportb\x06proto3"
 
 var (
 	file_transport_data_proto_rawDescOnce sync.Once
@@ -2004,59 +1953,63 @@ func file_transport_data_proto_rawDescGZIP() []byte {
 	return file_transport_data_proto_rawDescData
 }
 
-var file_transport_data_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-var file_transport_data_proto_msgTypes = make([]protoimpl.MessageInfo, 23)
+var file_transport_data_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
+var file_transport_data_proto_msgTypes = make([]protoimpl.MessageInfo, 26)
 var file_transport_data_proto_goTypes = []any{
 	(TransferType)(0),                // 0: cfgms.transport.TransferType
 	(TaskMessageType)(0),             // 1: cfgms.transport.TaskMessageType
-	(OsqueryOutcome)(0),              // 2: cfgms.transport.OsqueryOutcome
-	(*ConfigSyncRequest)(nil),        // 3: cfgms.transport.ConfigSyncRequest
-	(*ConfigChunk)(nil),              // 4: cfgms.transport.ConfigChunk
-	(*FetchModuleBundleRequest)(nil), // 5: cfgms.transport.FetchModuleBundleRequest
-	(*ModuleBundleSignature)(nil),    // 6: cfgms.transport.ModuleBundleSignature
-	(*ModuleBundleHeader)(nil),       // 7: cfgms.transport.ModuleBundleHeader
-	(*ModuleBundleChunk)(nil),        // 8: cfgms.transport.ModuleBundleChunk
-	(*DNAChunk)(nil),                 // 9: cfgms.transport.DNAChunk
-	(*DNASyncResponse)(nil),          // 10: cfgms.transport.DNASyncResponse
-	(*BulkChunk)(nil),                // 11: cfgms.transport.BulkChunk
-	(*TaskMessage)(nil),              // 12: cfgms.transport.TaskMessage
-	(*TerminalData)(nil),             // 13: cfgms.transport.TerminalData
-	(*LogEntry)(nil),                 // 14: cfgms.transport.LogEntry
-	(*LogStreamResponse)(nil),        // 15: cfgms.transport.LogStreamResponse
-	(*TelemetryRequest)(nil),         // 16: cfgms.transport.TelemetryRequest
-	(*ProcessSnapshot)(nil),          // 17: cfgms.transport.ProcessSnapshot
-	(*ServiceSnapshot)(nil),          // 18: cfgms.transport.ServiceSnapshot
-	(*TelemetrySnapshot)(nil),        // 19: cfgms.transport.TelemetrySnapshot
-	(*OsqueryQueryRequest)(nil),      // 20: cfgms.transport.OsqueryQueryRequest
-	(*OsqueryQueryResponse)(nil),     // 21: cfgms.transport.OsqueryQueryResponse
+	(*ConfigSyncRequest)(nil),        // 2: cfgms.transport.ConfigSyncRequest
+	(*ConfigChunk)(nil),              // 3: cfgms.transport.ConfigChunk
+	(*FetchModuleBundleRequest)(nil), // 4: cfgms.transport.FetchModuleBundleRequest
+	(*ModuleBundleSignature)(nil),    // 5: cfgms.transport.ModuleBundleSignature
+	(*ModuleBundleHeader)(nil),       // 6: cfgms.transport.ModuleBundleHeader
+	(*ModuleBundleChunk)(nil),        // 7: cfgms.transport.ModuleBundleChunk
+	(*DNAChunk)(nil),                 // 8: cfgms.transport.DNAChunk
+	(*DNASyncResponse)(nil),          // 9: cfgms.transport.DNASyncResponse
+	(*BulkChunk)(nil),                // 10: cfgms.transport.BulkChunk
+	(*TaskMessage)(nil),              // 11: cfgms.transport.TaskMessage
+	(*TerminalData)(nil),             // 12: cfgms.transport.TerminalData
+	(*LogEntry)(nil),                 // 13: cfgms.transport.LogEntry
+	(*LogStreamResponse)(nil),        // 14: cfgms.transport.LogStreamResponse
+	(*TelemetryRequest)(nil),         // 15: cfgms.transport.TelemetryRequest
+	(*ProcessSnapshot)(nil),          // 16: cfgms.transport.ProcessSnapshot
+	(*ServiceSnapshot)(nil),          // 17: cfgms.transport.ServiceSnapshot
+	(*TelemetrySnapshot)(nil),        // 18: cfgms.transport.TelemetrySnapshot
+	(*OsqueryQueryRequest)(nil),      // 19: cfgms.transport.OsqueryQueryRequest
+	(*OsqueryQueryResponse)(nil),     // 20: cfgms.transport.OsqueryQueryResponse
+	(*OsqueryRow)(nil),               // 21: cfgms.transport.OsqueryRow
 	(*HostTotals)(nil),               // 22: cfgms.transport.HostTotals
 	nil,                              // 23: cfgms.transport.ModuleBundleHeader.BinaryDigestsEntry
 	nil,                              // 24: cfgms.transport.BulkChunk.MetadataEntry
 	nil,                              // 25: cfgms.transport.LogEntry.FieldsEntry
-	(*timestamppb.Timestamp)(nil),    // 26: google.protobuf.Timestamp
-	(Severity)(0),                    // 27: cfgms.transport.Severity
+	nil,                              // 26: cfgms.transport.OsqueryQueryRequest.ParamsEntry
+	nil,                              // 27: cfgms.transport.OsqueryRow.ColumnsEntry
+	(*timestamppb.Timestamp)(nil),    // 28: google.protobuf.Timestamp
+	(Severity)(0),                    // 29: cfgms.transport.Severity
 }
 var file_transport_data_proto_depIdxs = []int32{
-	6,  // 0: cfgms.transport.ModuleBundleHeader.signatures:type_name -> cfgms.transport.ModuleBundleSignature
+	5,  // 0: cfgms.transport.ModuleBundleHeader.signatures:type_name -> cfgms.transport.ModuleBundleSignature
 	23, // 1: cfgms.transport.ModuleBundleHeader.binary_digests:type_name -> cfgms.transport.ModuleBundleHeader.BinaryDigestsEntry
-	7,  // 2: cfgms.transport.ModuleBundleChunk.header:type_name -> cfgms.transport.ModuleBundleHeader
+	6,  // 2: cfgms.transport.ModuleBundleChunk.header:type_name -> cfgms.transport.ModuleBundleHeader
 	0,  // 3: cfgms.transport.BulkChunk.transfer_type:type_name -> cfgms.transport.TransferType
 	24, // 4: cfgms.transport.BulkChunk.metadata:type_name -> cfgms.transport.BulkChunk.MetadataEntry
 	1,  // 5: cfgms.transport.TaskMessage.type:type_name -> cfgms.transport.TaskMessageType
-	26, // 6: cfgms.transport.TaskMessage.timestamp:type_name -> google.protobuf.Timestamp
-	27, // 7: cfgms.transport.LogEntry.level:type_name -> cfgms.transport.Severity
-	26, // 8: cfgms.transport.LogEntry.timestamp:type_name -> google.protobuf.Timestamp
+	28, // 6: cfgms.transport.TaskMessage.timestamp:type_name -> google.protobuf.Timestamp
+	29, // 7: cfgms.transport.LogEntry.level:type_name -> cfgms.transport.Severity
+	28, // 8: cfgms.transport.LogEntry.timestamp:type_name -> google.protobuf.Timestamp
 	25, // 9: cfgms.transport.LogEntry.fields:type_name -> cfgms.transport.LogEntry.FieldsEntry
-	17, // 10: cfgms.transport.TelemetrySnapshot.processes:type_name -> cfgms.transport.ProcessSnapshot
-	18, // 11: cfgms.transport.TelemetrySnapshot.services:type_name -> cfgms.transport.ServiceSnapshot
-	26, // 12: cfgms.transport.TelemetrySnapshot.timestamp:type_name -> google.protobuf.Timestamp
+	16, // 10: cfgms.transport.TelemetrySnapshot.processes:type_name -> cfgms.transport.ProcessSnapshot
+	17, // 11: cfgms.transport.TelemetrySnapshot.services:type_name -> cfgms.transport.ServiceSnapshot
+	28, // 12: cfgms.transport.TelemetrySnapshot.timestamp:type_name -> google.protobuf.Timestamp
 	22, // 13: cfgms.transport.TelemetrySnapshot.host:type_name -> cfgms.transport.HostTotals
-	2,  // 14: cfgms.transport.OsqueryQueryResponse.outcome:type_name -> cfgms.transport.OsqueryOutcome
-	15, // [15:15] is the sub-list for method output_type
-	15, // [15:15] is the sub-list for method input_type
-	15, // [15:15] is the sub-list for extension type_name
-	15, // [15:15] is the sub-list for extension extendee
-	0,  // [0:15] is the sub-list for field type_name
+	26, // 14: cfgms.transport.OsqueryQueryRequest.params:type_name -> cfgms.transport.OsqueryQueryRequest.ParamsEntry
+	21, // 15: cfgms.transport.OsqueryQueryResponse.rows:type_name -> cfgms.transport.OsqueryRow
+	27, // 16: cfgms.transport.OsqueryRow.columns:type_name -> cfgms.transport.OsqueryRow.ColumnsEntry
+	17, // [17:17] is the sub-list for method output_type
+	17, // [17:17] is the sub-list for method input_type
+	17, // [17:17] is the sub-list for extension type_name
+	17, // [17:17] is the sub-list for extension extendee
+	0,  // [0:17] is the sub-list for field type_name
 }
 
 func init() { file_transport_data_proto_init() }
@@ -2070,8 +2023,8 @@ func file_transport_data_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_transport_data_proto_rawDesc), len(file_transport_data_proto_rawDesc)),
-			NumEnums:      3,
-			NumMessages:   23,
+			NumEnums:      2,
+			NumMessages:   26,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

@@ -26,7 +26,7 @@ func configureProcess(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 }
 
-func makePrivateDir(workRoot string) (string, error) { return os.MkdirTemp(workRoot, runDirPrefix) }
+func makePrivateDir(workRoot string) (string, error) { return os.MkdirTemp(workRoot, "run-") }
 
 func platformEnv(d runDir) []string {
 	return []string{"HOME=" + d.home(), "TMPDIR=" + d.temp()}

@@ -131,12 +131,10 @@ func (x *PingResponse) GetResponseTimestampNs() int64 {
 	return 0
 }
 
-// IssueInitialCredentialRequest names the resource a password is wanted for. It
-// carries no steward id and no tenant: both come from the mTLS peer.
 type IssueInitialCredentialRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	ResourceId    string                 `protobuf:"bytes,1,opt,name=resource_id,json=resourceId,proto3" json:"resource_id,omitempty"` // name of an activedirectory.user resource in the caller's own cfg
-	Kind          string                 `protobuf:"bytes,2,opt,name=kind,proto3" json:"kind,omitempty"`                               // resource module kind; only "activedirectory.user" is accepted
+	ResourceId    string                 `protobuf:"bytes,1,opt,name=resource_id,json=resourceId,proto3" json:"resource_id,omitempty"`
+	Kind          string                 `protobuf:"bytes,2,opt,name=kind,proto3" json:"kind,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -185,8 +183,6 @@ func (x *IssueInitialCredentialRequest) GetKind() string {
 	return ""
 }
 
-// IssueInitialCredentialResponse carries the one-time password. It is a secret:
-// never log, trace, queue or persist it.
 type IssueInitialCredentialResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Password      string                 `protobuf:"bytes,1,opt,name=password,proto3" json:"password,omitempty"`

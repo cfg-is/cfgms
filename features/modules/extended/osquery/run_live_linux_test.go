@@ -38,16 +38,12 @@ func TestLiveLinux_RunOrdinaryQuery(t *testing.T) {
 	assertNothingLeft(t, r)
 }
 
-// TestLiveLinux_OnlyTheTablesOfTheQueryWork proves that --enable_tables holds: the
-// same text works only when its table is switched on.
+// TestLiveLinux_OnlyTheTablesOfTheQueryWork proves that --enable_tables holds.
 func TestLiveLinux_OnlyTheTablesOfTheQueryWork(t *testing.T) {
 	r := liveLinuxRunner(t)
-	const sql = "SELECT uid FROM users"
-	if _, err := r.Run(context.Background(), checkedQuery(sql, "users")); err != nil {
-		t.Fatalf("Run with the table = %v", err)
-	}
-	if _, err := r.Run(context.Background(), checkedQuery(sql, "os_version")); !errors.Is(err, ErrOsqueryFailed) {
-		t.Errorf("Run without the table = %v, want ErrOsqueryFailed", err)
+	_, err := r.Run(context.Background(), checkedQuery("SELECT * FROM users", "os_version"))
+	if !errors.Is(err, ErrOsqueryFailed) || !strings.Contains(err.Error(), "users") {
+		t.Errorf("Run = %v, want ErrOsqueryFailed that names the table", err)
 	}
 	assertNothingLeft(t, r)
 }

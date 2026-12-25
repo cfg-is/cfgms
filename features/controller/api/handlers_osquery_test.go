@@ -7,19 +7,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"maps"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	transportpb "github.com/cfgis/cfgms/api/proto/transport"
 	"github.com/cfgis/cfgms/features/controller/fleet"
-	stewardosquery "github.com/cfgis/cfgms/features/controller/osquery"
-	osquerymodule "github.com/cfgis/cfgms/features/modules/extended/osquery"
 	"github.com/cfgis/cfgms/pkg/session"
 )
 
@@ -31,68 +28,39 @@ import (
 // mu — every test exercising more than one target steward hits this
 // concurrently (verified by `go test -race`).
 type stubOsqueryDispatcher struct {
-	rows []map[string]string
+	rows []*transportpb.OsqueryRow
 	err  error
 
-	mu    sync.Mutex
+	mu sync.Mutex
+	// calls records (stewardID, catalogID, params) for assertion.
 	calls []osqueryDispatchCall
 }
 
 type osqueryDispatchCall struct {
 	stewardID string
-	query     *osquerymodule.CheckedQuery
-	budget    *stewardosquery.Budget
+	catalogID string
+	params    map[string]string
 }
 
-// answerWith returns an answer with rows. Every row must have the same columns.
-func answerWith(rows []map[string]string) *stewardosquery.Answer {
-	answer := &stewardosquery.Answer{}
-	if len(rows) > 0 {
-		answer.Columns = slices.Sorted(maps.Keys(rows[0]))
-	}
-	for _, row := range rows {
-		values := make([]string, len(answer.Columns))
-		for i, column := range answer.Columns {
-			values[i] = row[column]
-		}
-		answer.Rows = append(answer.Rows, values)
-	}
-	return answer
-}
-
-// UnmarshalJSON reads the rows of a response back. Only the tests decode a response.
-func (t *osqueryTable) UnmarshalJSON(data []byte) error {
-	var rows []map[string]string
-	if err := json.Unmarshal(data, &rows); err != nil {
-		return err
-	}
-	answer := answerWith(rows)
-	*t = osqueryTable{columns: answer.Columns, rows: answer.Rows}
-	return nil
-}
-
-func (d *stubOsqueryDispatcher) QuerySteward(_ context.Context, stewardID string, query *osquerymodule.CheckedQuery, budget *stewardosquery.Budget) (*stewardosquery.Answer, error) {
+func (d *stubOsqueryDispatcher) QuerySteward(_ context.Context, stewardID, catalogID string, params map[string]string) ([]*transportpb.OsqueryRow, error) {
 	d.mu.Lock()
-	d.calls = append(d.calls, osqueryDispatchCall{stewardID: stewardID, query: query, budget: budget})
+	d.calls = append(d.calls, osqueryDispatchCall{stewardID: stewardID, catalogID: catalogID, params: params})
 	d.mu.Unlock()
-	if d.err != nil {
-		return nil, d.err
-	}
-	return answerWith(d.rows), nil
+	return d.rows, d.err
 }
 
 // partialOsqueryDispatcher fails for a specific steward and succeeds for all others.
 type partialOsqueryDispatcher struct {
 	failSteward string
 	failErr     error
-	rows        []map[string]string
+	rows        []*transportpb.OsqueryRow
 }
 
-func (d *partialOsqueryDispatcher) QuerySteward(_ context.Context, stewardID string, _ *osquerymodule.CheckedQuery, _ *stewardosquery.Budget) (*stewardosquery.Answer, error) {
+func (d *partialOsqueryDispatcher) QuerySteward(_ context.Context, stewardID, _ string, _ map[string]string) ([]*transportpb.OsqueryRow, error) {
 	if stewardID == d.failSteward {
 		return nil, d.failErr
 	}
-	return answerWith(d.rows), nil
+	return d.rows, nil
 }
 
 // ---- Helpers ----------------------------------------------------------------
@@ -124,11 +92,7 @@ func makeOsqueryRequest(t *testing.T, s *Server, body interface{}, principal *Pr
 	return req
 }
 
-// linuxDNA is the operating system of the stewards in the test fleets. A query is
-// checked for the platform of its steward, so a steward without one gets none.
-var linuxDNA = map[string]string{"os": "linux"}
-
-// fleetWithStewardIDs builds a fleet.FleetQuery backed by stewards with the given IDs.
+// stewardIDs builds a fleet.FleetQuery backed by stewards with the given IDs.
 func fleetWithStewardIDs(ids ...string) fleet.FleetQuery {
 	data := make([]fleet.StewardData, len(ids))
 	for i, id := range ids {
@@ -136,8 +100,6 @@ func fleetWithStewardIDs(ids ...string) fleet.FleetQuery {
 			ID:       id,
 			TenantID: "root",
 			Status:   "online",
-
-			DNAAttributes: linuxDNA,
 		}
 	}
 	return seededFleetQuery(data...)
@@ -151,8 +113,6 @@ func fleetWithTenantStewards(pairs map[string]string) fleet.FleetQuery {
 			ID:       id,
 			TenantID: tenant,
 			Status:   "online",
-
-			DNAAttributes: linuxDNA,
 		})
 	}
 	return seededFleetQuery(data...)
@@ -313,8 +273,8 @@ func TestHandleOsqueryQuery_AdminCallerUnrestricted(t *testing.T) {
 // (ClusterMode, no lease ever acquired) the query must dispatch and return its rows.
 func TestHandleOsqueryQuery_SucceedsOnNonAuthoritativeNode(t *testing.T) {
 	disp := &stubOsqueryDispatcher{
-		rows: []map[string]string{
-			{"hostname": "host-a"},
+		rows: []*transportpb.OsqueryRow{
+			{Columns: map[string]string{"hostname": "host-a"}},
 		},
 	}
 	server := setupTestServer(t)
@@ -393,8 +353,8 @@ func TestHandleOsqueryQuery_NoPresenceToken(t *testing.T) {
 // TestHandleOsqueryQuery_FanOutSuccess verifies that a successful dispatch to
 // multiple stewards returns per-steward rows in the response.
 func TestHandleOsqueryQuery_FanOutSuccess(t *testing.T) {
-	rows := []map[string]string{
-		{"hostname": "host-a"},
+	rows := []*transportpb.OsqueryRow{
+		{Columns: map[string]string{"hostname": "host-a"}},
 	}
 	disp := &stubOsqueryDispatcher{rows: rows}
 	server := setupTestServer(t)
@@ -423,7 +383,8 @@ func TestHandleOsqueryQuery_FanOutSuccess(t *testing.T) {
 	require.Len(t, qResp.Results, 2, "must return one result per targeted steward")
 	for _, res := range qResp.Results {
 		assert.Empty(t, res.Error, "successful dispatch must not set error")
-		assert.Equal(t, osqueryTable{columns: []string{"hostname"}, rows: [][]string{{"host-a"}}}, res.Rows)
+		require.Len(t, res.Rows, 1)
+		assert.Equal(t, "host-a", res.Rows[0]["hostname"])
 	}
 
 	// Both stewards must have been dispatched to (fan-out, not short-circuit).
@@ -443,7 +404,7 @@ func TestHandleOsqueryQuery_PartialFailure(t *testing.T) {
 	partialDisp := &partialOsqueryDispatcher{
 		failSteward: "steward-2",
 		failErr:     errors.New("steward not connected to osquery stream"),
-		rows:        []map[string]string{{"hostname": "host-1"}},
+		rows:        []*transportpb.OsqueryRow{{Columns: map[string]string{"hostname": "host-1"}}},
 	}
 	server := setupTestServer(t)
 	server.SetOsqueryDispatcher(partialDisp)
@@ -475,7 +436,8 @@ func TestHandleOsqueryQuery_PartialFailure(t *testing.T) {
 
 	s1 := resultsByID["steward-1"]
 	assert.Empty(t, s1.Error, "steward-1 result must not carry an error")
-	assert.Equal(t, osqueryTable{columns: []string{"hostname"}, rows: [][]string{{"host-1"}}}, s1.Rows, "steward-1 must return the expected row")
+	require.Len(t, s1.Rows, 1, "steward-1 must return the expected row")
+	assert.Equal(t, "host-1", s1.Rows[0]["hostname"])
 
 	s2 := resultsByID["steward-2"]
 	assert.NotEmpty(t, s2.Error, "steward-2 result must carry a per-steward error")
@@ -552,32 +514,40 @@ func TestHandleOsqueryQuery_NoTargets(t *testing.T) {
 	assert.Empty(t, qResp.Results, "zero-target selector must return empty results, not an error")
 }
 
-// TestHandleOsqueryQuery_SendsCheckedQuery verifies that a steward gets the SQL of
-// the catalog entry with the validated params in it.
-func TestHandleOsqueryQuery_SendsCheckedQuery(t *testing.T) {
+// TestHandleOsqueryQuery_ParamPassthrough verifies that params are passed through
+// to the dispatcher without modification once the controller has validated them
+// against the catalog (Issue #5449).
+func TestHandleOsqueryQuery_ParamPassthrough(t *testing.T) {
 	disp := &stubOsqueryDispatcher{}
 	server := setupTestServer(t)
 	server.SetOsqueryDispatcher(disp)
 	server.fleetQuery = fleetWithStewardIDs("steward-1")
 
-	rec := postOsqueryQuery(t, server, osqueryQueryRequest{
-		CatalogID: "listening_ports",
-		Params:    map[string]string{"protocol_num": "17"},
+	body := osqueryQueryRequest{
+		CatalogID: "file_info",
+		Params:    map[string]string{"path": "/etc/os-release"},
 		Selector:  "all",
-	})
+	}
+	req := makeOsqueryRequest(t, server, body, osqueryStrongPrincipal())
+	rec := httptest.NewRecorder()
+
+	handler := server.requirePermission("osquery", "execute")(http.HandlerFunc(server.handleOsqueryQuery))
+	handler.ServeHTTP(rec, req)
 
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.Len(t, disp.calls, 1)
-	assert.Contains(t, disp.calls[0].query.SQL(), "WHERE protocol = 17 ")
-	assert.Equal(t, []string{"listening_ports"}, disp.calls[0].query.Tables())
+	assert.Equal(t, "file_info", disp.calls[0].catalogID,
+		"catalog_id must be passed through unchanged (controller validates, then passes through)")
+	assert.Equal(t, map[string]string{"path": "/etc/os-release"}, disp.calls[0].params,
+		"params must be passed through unchanged (validated by the controller, then passed through)")
 }
 
 // TestHandleOsqueryQuery_AuditEmitted verifies that a successful dispatch results
 // in an audit event being emitted, recording the steward target, the catalog
 // query ID, and the caller identity.
 func TestHandleOsqueryQuery_AuditEmitted(t *testing.T) {
-	rows := []map[string]string{
-		{"hostname": "host-audit"},
+	rows := []*transportpb.OsqueryRow{
+		{Columns: map[string]string{"hostname": "host-audit"}},
 	}
 	server := setupTestServer(t)
 	server.SetOsqueryDispatcher(&stubOsqueryDispatcher{rows: rows})
@@ -616,9 +586,9 @@ type endRequestOsqueryDispatcher struct {
 	endRequest context.CancelFunc
 }
 
-func (d *endRequestOsqueryDispatcher) QuerySteward(context.Context, string, *osquerymodule.CheckedQuery, *stewardosquery.Budget) (*stewardosquery.Answer, error) {
+func (d *endRequestOsqueryDispatcher) QuerySteward(_ context.Context, _, _ string, _ map[string]string) ([]*transportpb.OsqueryRow, error) {
 	d.endRequest()
-	return answerWith([]map[string]string{{"hostname": "h"}}), nil
+	return []*transportpb.OsqueryRow{{Columns: map[string]string{"hostname": "h"}}}, nil
 }
 
 // TestHandleOsqueryQuery_AuditRecordedWhenRequestEndsDuringFanOut verifies that

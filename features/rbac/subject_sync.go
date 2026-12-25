@@ -28,12 +28,6 @@ func (m *Manager) ReloadSubject(ctx context.Context, subjectID string) error {
 	return m.reloadSubjectLocked(ctx, subjectID)
 }
 
-// HoldsRole reports whether the subject already holds the assignment's role in its
-// tenant with no expiry and no condition.
-func (m *Manager) HoldsRole(ctx context.Context, assignment *common.RoleAssignment) bool {
-	return m.holdsPermanentAssignment(ctx, assignment)
-}
-
 // reloadSubjectLocked is ReloadSubject for a caller that holds syncMu.
 func (m *Manager) reloadSubjectLocked(ctx context.Context, subjectID string) error {
 	if m.rbacStore == nil {

@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	transportpb "github.com/cfgis/cfgms/api/proto/transport"
 	"github.com/cfgis/cfgms/features/controller/modules/cache"
 	"github.com/cfgis/cfgms/features/modules/hyperv"
 	"github.com/cfgis/cfgms/pkg/controlplane/types"
@@ -145,7 +146,7 @@ func TestHandleApproveModuleBundle_NoActor_Returns401(t *testing.T) {
 
 // emitOsqueryAudit.
 func TestHandleOsqueryQuery_NoActor_Returns401(t *testing.T) {
-	disp := &stubOsqueryDispatcher{rows: []map[string]string{{"hostname": "h"}}}
+	disp := &stubOsqueryDispatcher{rows: []*transportpb.OsqueryRow{{Columns: map[string]string{"hostname": "h"}}}}
 	server := setupTestServer(t)
 	server.SetOsqueryDispatcher(disp)
 	server.fleetQuery = fleetWithStewardIDs("steward-1")

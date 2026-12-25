@@ -7,9 +7,9 @@
 <!--
   Osquery ad-hoc query screen (Epic #5300 · Story #5460), route /osquery, nav
   entry "Fleet query". The admin picks a catalog query from
-  GET /api/v1/osquery/catalog ({id, params:[{name, type:"enum",
-  allowed_values}]}), fills the inputs built from that entry's schema (enum ->
-  select; no free-text SQL, no typed catalog id), enters
+  GET /api/v1/osquery/catalog ({id, params:[{name, type:"enum"|"charset",
+  allowed_values?}]}), fills the inputs built from that entry's schema (enum ->
+  select, charset -> text field; no free-text SQL, no typed catalog id), enters
   a fleet selector (the shared SelectorInput grammar), and runs
   POST /api/v1/osquery/query {catalog_id, params, selector}. The route needs a
   passkey presence tap (osquery:execute, RequireUserPresence): the StepUpModal
@@ -315,7 +315,7 @@ textarea{resize:vertical; min-height:92px; line-height:1.5;}
 .params .field{flex:1 1 200px; max-width:320px;}
 .params .none{font-size:var(--text-sm); color:var(--text-faint); padding:8px 0;}
 .ptype{font-family:var(--font-mono); font-size:10px; letter-spacing:0; text-transform:none; color:var(--text-faint); font-weight:500; margin-left:6px;}
-select.mono-in{font-family:var(--font-mono); font-size:13px;}
+input.mono-in, select.mono-in{font-family:var(--font-mono); font-size:13px;}
 .selrow{display:flex; flex-direction:column; gap:5px;}
 .selbox{display:flex; align-items:center; gap:9px; border:1px solid var(--border); background:var(--bg-surface); border-radius:var(--radius); padding:0 11px;}
 .selbox svg{flex:none; color:var(--text-faint);}
@@ -610,6 +610,7 @@ body.s-error .flexs[data-s~="error"], body.s-empty .flexs[data-s~="empty"]{displ
 
   // GET /api/v1/osquery/catalog — verbatim shape of osquerymodule.ListCatalog()
   var catalog = [
+    { id:'file_info', params:[{ name:'path', type:'charset' }] },
     { id:'host_info', params:[] },
     { id:'installed_packages', params:[] },
     { id:'listening_ports', params:[{ name:'protocol_num', type:'enum', allowed_values:['6','17'] }] },
@@ -623,8 +624,11 @@ body.s-error .flexs[data-s~="error"], body.s-empty .flexs[data-s~="empty"]{displ
     if (!e.params.length){ $('params').innerHTML = '<span class="none">This query takes no parameters.</span>'; return; }
     $('params').innerHTML = e.params.map(function(p){
       var id = 'p-'+p.name, v = paramVals[p.name] || '';
-      var ctl = '<select id="'+id+'" class="mono-in" data-p="'+esc(p.name)+'">'+p.allowed_values.map(function(a){ return '<option'+(a===v?' selected':'')+'>'+esc(a)+'</option>'; }).join('')+'</select>';
-      return '<div class="field"><label for="'+id+'">'+esc(p.name)+'<span class="ptype">one of '+p.allowed_values.length+'</span></label>'+ctl+'</div>';
+      var ctl = p.type==='enum'
+        ? '<select id="'+id+'" class="mono-in" data-p="'+esc(p.name)+'">'+p.allowed_values.map(function(a){ return '<option'+(a===v?' selected':'')+'>'+esc(a)+'</option>'; }).join('')+'</select>'
+        : '<input type="text" id="'+id+'" class="mono-in" data-p="'+esc(p.name)+'" value="'+esc(v)+'" placeholder="/etc/hosts" spellcheck="false">';
+      var hint = p.type==='enum' ? '' : '<span class="hint">Checked by the controller before it runs.</span>';
+      return '<div class="field"><label for="'+id+'">'+esc(p.name)+'<span class="ptype">'+(p.type==='enum'?'one of '+p.allowed_values.length:'text')+'</span></label>'+ctl+hint+'</div>';
     }).join('');
   }
 

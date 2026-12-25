@@ -35,7 +35,7 @@ var osqueryCatalogCmd = &cobra.Command{
 	Use:   "catalog",
 	Short: "List osquery catalog entries and their parameters",
 	Long: `List the osquery catalog entries the controller accepts, with each entry's
-parameter names and types and the platforms it exists for. Query text is never shown.
+parameter names and types. Query text is never shown.
 
 Examples:
   cfg osquery catalog --url https://controller.example.com --bundle /path/to/admin.bundle.yaml`,
@@ -51,26 +51,23 @@ result per steward. Find catalog ids and their parameters with
 'cfg osquery catalog'.
 
 The first line is a summary: how many stewards the selector matched, how many
-answered, how many answered in part, how many were not reached and how many
-failed, and the time the query ran. The stewards follow, grouped by outcome:
+answered, how many were not reached and how many failed, and the time the query
+ran. The stewards follow, grouped by outcome:
 
-  answered     the steward returned the whole result, possibly no rows; its
-               rows are printed
-  partial      the steward returned rows, but not all of them; its rows are
-               printed with the reason
-  not reached  the steward had no open query connection to the controller node
-               that ran the query, so nothing was sent to it: for example, it
-               is offline, reconnecting, too old for live queries or connected
-               to another node; shown with the time it was last seen, or
-               "no check-in recorded" when it has never checked in
-  failed       the query was not sent to that steward or gave no result
-               there; shown with the error
+  answered     the steward returned a result, possibly no rows; its rows are
+               printed
+  not reached  the steward had no connection to the controller node that ran
+               the query, so nothing was sent to it; shown with the time it
+               was last seen, or "no check-in recorded" when it has never
+               checked in
+  failed       the query ended in an error on that steward; shown with the
+               error
 
 The route requires a strong credential plus a presence check; the presence
 challenge is answered through the same relay other presence-gated commands use.
 
 Examples:
-  cfg osquery query listening_ports --selector tenant:acme --param protocol_num=6`,
+  cfg osquery query listening_ports --selector tenant:acme --param proto=tcp`,
 	Args: cobra.ExactArgs(1),
 	RunE: runOsqueryQuery,
 }
@@ -121,8 +118,8 @@ func runOsqueryCatalog(cmd *cobra.Command, _ []string) error {
 	}
 
 	w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
-	_, _ = fmt.Fprintln(w, "ID\tPLATFORMS\tPARAMETERS")
-	_, _ = fmt.Fprintln(w, "--\t---------\t----------")
+	_, _ = fmt.Fprintln(w, "ID\tPARAMETERS")
+	_, _ = fmt.Fprintln(w, "--\t----------")
 	for _, e := range entries {
 		params := make([]string, 0, len(e.Params))
 		for _, p := range e.Params {
@@ -136,11 +133,7 @@ func runOsqueryCatalog(cmd *cobra.Command, _ []string) error {
 		if len(params) > 0 {
 			list = strings.Join(params, ", ")
 		}
-		platforms := "-"
-		if len(e.Platforms) > 0 {
-			platforms = strings.Join(e.Platforms, ", ")
-		}
-		_, _ = fmt.Fprintf(w, "%s\t%s\t%s\n", e.ID, platforms, list)
+		_, _ = fmt.Fprintf(w, "%s\t%s\n", e.ID, list)
 	}
 	return w.Flush()
 }
@@ -212,14 +205,13 @@ func runOsqueryQuery(cmd *cobra.Command, args []string) error {
 // Per-steward query outcomes as the controller reports them.
 const (
 	osqueryOutcomeAnswered     = "answered"
-	osqueryOutcomePartial      = "partial"
 	osqueryOutcomeNotConnected = "not_connected"
 	osqueryOutcomeFailed       = "failed"
 )
 
 // osqueryOutcome returns the steward's outcome. not_connected and failed are
-// kept as sent. An error always wins over answered and partial, so a result that
-// carries an error is failed and its error is shown, never dropped. A missing or unknown
+// kept as sent. An error always wins over answered, so a result that carries an
+// error is failed and its error is shown, never dropped. A missing or unknown
 // outcome (an older controller) is derived the same way: an error means failed,
 // otherwise answered.
 func osqueryOutcome(r OsqueryStewardResult) string {
@@ -230,15 +222,12 @@ func osqueryOutcome(r OsqueryStewardResult) string {
 	if r.Error != "" {
 		return osqueryOutcomeFailed
 	}
-	if r.Outcome == osqueryOutcomePartial {
-		return osqueryOutcomePartial
-	}
 	return osqueryOutcomeAnswered
 }
 
 // osqueryGroups holds the results split by outcome, each in server order.
 type osqueryGroups struct {
-	answered, partial, notReached, failed []OsqueryStewardResult
+	answered, notReached, failed []OsqueryStewardResult
 }
 
 func groupOsqueryResults(results []OsqueryStewardResult) osqueryGroups {
@@ -249,8 +238,6 @@ func groupOsqueryResults(results []OsqueryStewardResult) osqueryGroups {
 			g.notReached = append(g.notReached, r)
 		case osqueryOutcomeFailed:
 			g.failed = append(g.failed, r)
-		case osqueryOutcomePartial:
-			g.partial = append(g.partial, r)
 		default:
 			g.answered = append(g.answered, r)
 		}
@@ -268,17 +255,16 @@ func formatOsqueryTime(t time.Time) string {
 // the line ends after the counts.
 func osquerySummaryLine(summary *OsquerySummary, g osqueryGroups) string {
 	s := OsquerySummary{
-		Matched:      len(g.answered) + len(g.partial) + len(g.notReached) + len(g.failed),
+		Matched:      len(g.answered) + len(g.notReached) + len(g.failed),
 		Answered:     len(g.answered),
-		Partial:      len(g.partial),
 		NotConnected: len(g.notReached),
 		Failed:       len(g.failed),
 	}
 	if summary != nil {
 		s = *summary
 	}
-	line := fmt.Sprintf("%d matched: %d answered, %d partial, %d not reached, %d failed.",
-		s.Matched, s.Answered, s.Partial, s.NotConnected, s.Failed)
+	line := fmt.Sprintf("%d matched: %d answered, %d not reached, %d failed.",
+		s.Matched, s.Answered, s.NotConnected, s.Failed)
 	if s.QueriedAt != nil {
 		line += " Queried at " + formatOsqueryTime(*s.QueriedAt) + "."
 	}
@@ -296,10 +282,7 @@ func printOsqueryQueryResult(out io.Writer, res *OsqueryQueryResult) error {
 	if res.Summary != nil {
 		queriedAt = res.Summary.QueriedAt
 	}
-	if err := printOsqueryRowGroup(out, "ANSWERED", g.answered); err != nil {
-		return err
-	}
-	if err := printOsqueryRowGroup(out, "PARTIAL", g.partial); err != nil {
+	if err := printOsqueryAnswered(out, g.answered); err != nil {
 		return err
 	}
 	if err := printOsqueryNotReached(out, g.notReached, queriedAt); err != nil {
@@ -308,18 +291,13 @@ func printOsqueryQueryResult(out io.Writer, res *OsqueryQueryResult) error {
 	return printOsqueryFailed(out, g.failed)
 }
 
-// printOsqueryRowGroup prints the stewards that returned rows, each with the reason
-// when its rows are not complete.
-func printOsqueryRowGroup(out io.Writer, title string, results []OsqueryStewardResult) error {
+func printOsqueryAnswered(out io.Writer, results []OsqueryStewardResult) error {
 	if len(results) == 0 {
 		return nil
 	}
-	_, _ = fmt.Fprintf(out, "\n%s (%d)\n", title, len(results))
+	_, _ = fmt.Fprintf(out, "\nANSWERED (%d)\n", len(results))
 	for _, r := range results {
 		_, _ = fmt.Fprintf(out, "STEWARD %s\n", escapeControl(r.StewardID))
-		if r.Reason != "" {
-			_, _ = fmt.Fprintf(out, "  not complete: %s\n", escapeControl(r.Reason))
-		}
 		if err := printOsqueryRows(out, r.Rows); err != nil {
 			return err
 		}
@@ -389,8 +367,8 @@ func osqueryLastSeen(lastSeen, queriedAt *time.Time) string {
 	return desc + " (" + osqueryAge(age) + " before the query)"
 }
 
-// printOsqueryNotReached prints the stewards that had no open query
-// connection when the query ran. Their error text is deliberately not shown.
+// printOsqueryNotReached prints the stewards that had no connection when the
+// query ran. Their error text is deliberately not shown.
 func printOsqueryNotReached(out io.Writer, results []OsqueryStewardResult, queriedAt *time.Time) error {
 	if len(results) == 0 {
 		return nil

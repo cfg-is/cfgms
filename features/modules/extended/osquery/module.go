@@ -70,11 +70,6 @@ var ErrNoVerifiedInstallation = errors.New(
 // private folder. It must be a folder of the steward in which no other user can
 // rename or delete entries.
 //
-// CheckParents reports an error when another user can put another folder in the
-// place of the path it is given. It is required like CheckTree. In production it is
-// the function CheckParents of this package; only tests, whose folders lie in a
-// folder that everyone can write to, change it.
-//
 // The zero value carries no bundle, so a module built from it fails closed.
 type Installation struct {
 	Bundle               *bundle.Bundle
@@ -83,7 +78,6 @@ type Installation struct {
 	AdditionalPublishers []string
 	CheckTree            func(root string) error
 	WorkRoot             string
-	CheckParents         func(path string) error
 }
 
 // osqueryModule implements modules.Module for read-only host fact observation.
@@ -108,7 +102,7 @@ func New(install Installation) modules.Module {
 // Returns false when no installation is configured (ErrNoVerifiedInstallation)
 // or when any check fails.
 func (m *osqueryModule) IsActiveAndHealthy() bool {
-	_, err := m.runner.verifiedBinPath(m.runner.install)
+	_, err := m.runner.verifiedBinPath()
 	return err == nil
 }
 

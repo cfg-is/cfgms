@@ -5,14 +5,14 @@ fleet upgrade flow (Issue #1948).
 
 ## Required infrastructure
 
-All tests except `TestFleetOsqueryLiveTests` require:
+All tests require:
 
 ```
 docker compose --profile fleet -f docker-compose.test.yml up -d
 CFGMS_FLEET_TEST=1
 ```
 
-They guard with `testing.Short()` and are skipped outside the Docker fleet
+All tests guard with `testing.Short()` and are skipped outside the Docker fleet
 environment.
 
 Containers involved:
@@ -103,16 +103,6 @@ creates an upgrade record with status `dispatched` (non-terminal). The second di
 finds this record in `ListUpgradesBySteward` and returns 409 Conflict.
 
 Expected outcome: second dispatch returns HTTP 409 Conflict.
-
-### TestFleetOsqueryLiveTests
-
-`test/e2e/fleet/osquerylive/osquery_live_linux_test.go` needs only `CFGMS_FLEET_TEST=1` and uses no
-container. It is a package of its own, so it has its own 600-second limit.
-It downloads the pinned osquery release, checks its hashes and runs the live osquery tests of the
-osquery module and of the steward client with that binary. With `CFGMS_E2E_OSQUERY_LINUX_BIN` set it
-uses that file and downloads nothing.
-
-Expected outcome: every live test runs, none is skipped as a whole, and all pass.
 
 ## Helper functions
 
