@@ -64,6 +64,26 @@ type ResourceNotAppliedResponse struct {
 	Reason   string `json:"reason"`
 }
 
+// StewardComplianceInfo is the compliance part of GET /api/v1/stewards/{id}: the status
+// and the list of the compliance report, or Error alone.
+type StewardComplianceInfo struct {
+	Status                     string                       `json:"status,omitempty"`
+	ResourcesNotApplied        []ResourceNotAppliedResponse `json:"resources_not_applied,omitzero"`
+	ResourcesNotAppliedOmitted int                          `json:"resources_not_applied_omitted,omitempty"`
+	// Error is one of the compliance* codes; the other fields are then absent.
+	Error string `json:"error,omitempty"`
+}
+
+const (
+	// complianceNotPermitted: the caller does not hold steward:read-compliance.
+	complianceNotPermitted = "not_permitted"
+	// complianceAssuranceRequired: the caller holds it and does not meet its assurance
+	// requirement in this request.
+	complianceAssuranceRequired = "assurance_required"
+	// complianceUnavailable: the verdict could not be determined.
+	complianceUnavailable = "unavailable"
+)
+
 // MissingPatchResponse represents a missing patch
 type MissingPatchResponse struct {
 	ID           string `json:"id"`
@@ -146,6 +166,10 @@ const complianceDashboardWindow = 24 * time.Hour
 // always after the handler's snapshot of "now"; without this buffer the filter
 // inside GetDriftEvents would drop those events.
 const complianceTimeBuffer = time.Minute
+
+// stewardDetailComplianceTimeout bounds the verdict in the steward detail. It is well under
+// the write timeout of the REST server.
+const stewardDetailComplianceTimeout = 5 * time.Second
 
 // riskLevelToCompliance maps a DeviceStats.RiskLevel directly to the
 // compliance status and alert-level strings the API returns.
@@ -307,7 +331,13 @@ func (s *Server) recordedSteward(w http.ResponseWriter, r *http.Request, steward
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return nil, false
 	}
-	return &service.StewardInfo{ID: rec.ID, TenantID: rec.TenantID, Status: string(rec.Status), LastHeartbeat: recordLastSeen(rec)}, true
+	return stewardFromRecord(rec), true
+}
+
+// stewardFromRecord is what the compliance reads need of a steward that is known from its
+// durable record alone.
+func stewardFromRecord(rec *business.StewardRecord) *service.StewardInfo {
+	return &service.StewardInfo{ID: rec.ID, TenantID: rec.TenantID, Status: string(rec.Status), LastHeartbeat: recordLastSeen(rec)}
 }
 
 // stewardCompliance authorizes the request for one steward and reads its
@@ -317,10 +347,26 @@ func (s *Server) stewardCompliance(w http.ResponseWriter, r *http.Request, route
 	if !ok {
 		return data, false
 	}
+	data, err := s.complianceOf(r.Context(), stewardInfo, route)
+	if errors.Is(err, business.ErrStewardNotFound) {
+		http.Error(w, "steward not found", http.StatusNotFound)
+		return data, false
+	}
+	if err != nil {
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return data, false
+	}
+	return data, true
+}
+
+// complianceOf reads the verdict of a steward the caller was authorized to read. It logs
+// a failure before it returns it. A steward that has moved to another tenant since the
+// authorization is business.ErrStewardNotFound.
+func (s *Server) complianceOf(ctx context.Context, stewardInfo *service.StewardInfo, route string) (data stewardComplianceData, err error) {
 	stewardID := stewardInfo.ID
 
 	now := time.Now().UTC()
-	statsMap, err := s.dataProvider.GetDeviceStats(r.Context(), []string{stewardID}, reportinterfaces.TimeRange{
+	statsMap, err := s.dataProvider.GetDeviceStats(ctx, []string{stewardID}, reportinterfaces.TimeRange{
 		Start: now.Add(-complianceDashboardWindow),
 		End:   now.Add(complianceTimeBuffer),
 	})
@@ -328,8 +374,7 @@ func (s *Server) stewardCompliance(w http.ResponseWriter, r *http.Request, route
 		s.logger.Error("Failed to get device stats for compliance",
 			"route", route,
 			"error", logging.SanitizeLogValue(err.Error()))
-		http.Error(w, "internal server error", http.StatusInternalServerError)
-		return data, false
+		return data, fmt.Errorf("get device stats: %w", err)
 	}
 
 	// A DataProvider omits any device whose stats it could not compute: a storage
@@ -343,22 +388,19 @@ func (s *Server) stewardCompliance(w http.ResponseWriter, r *http.Request, route
 		s.logger.Error("No compliance stats returned for steward",
 			"route", route,
 			"steward_id", logging.SanitizeLogValue(stewardID))
-		http.Error(w, "internal server error", http.StatusInternalServerError)
-		return data, false
+		return data, errors.New("no device stats for the steward")
 	}
 
-	run, err := s.lastRun(r.Context(), stewardID, stewardInfo.TenantID)
+	run, err := s.lastRun(ctx, stewardID, stewardInfo.TenantID)
 	if errors.Is(err, business.ErrStewardNotFound) {
-		http.Error(w, "steward not found", http.StatusNotFound)
-		return data, false
+		return data, err
 	}
 	if err != nil {
 		s.logger.Error("Failed to read the last run for compliance",
 			"route", route,
 			"steward_id", logging.SanitizeLogValue(stewardID),
 			"error", logging.SanitizeLogValue(err.Error()))
-		http.Error(w, "internal server error", http.StatusInternalServerError)
-		return data, false
+		return data, err
 	}
 
 	lastSeen := stats.LastSeen
@@ -373,7 +415,36 @@ func (s *Server) stewardCompliance(w http.ResponseWriter, r *http.Request, route
 		now:        now,
 	}
 	data.status, data.alertLevel = complianceVerdict(stats.RiskLevel, run)
-	return data, true
+	return data, nil
+}
+
+// stewardDetailCompliance is the compliance part of the detail of a steward whose tenant
+// the caller was authorized for. It holds the verdict only for a caller that passes the
+// gate of the compliance report without a step-up, and it is never nil. It has its own
+// time limit, so that a slow store costs the detail its verdict and nothing else.
+func (s *Server) stewardDetailCompliance(r *http.Request, stewardInfo *service.StewardInfo) *StewardComplianceInfo {
+	const route = "GET /api/v1/stewards/{id}"
+	principal, _ := r.Context().Value(principalContextKey).(*Principal)
+	permissionID := s.buildPermissionID("steward", "read-compliance")
+	if !s.hasPermission(principal, permissionID) {
+		return &StewardComplianceInfo{Error: complianceNotPermitted}
+	}
+	pr, err := s.assuranceForRead(r, principal, permissionID)
+	if err != nil || s.dataProvider == nil {
+		return &StewardComplianceInfo{Error: complianceUnavailable}
+	}
+	if !assuranceFloorMet(pr) || (pr.assuranceReq.RequireUserPresence && !pr.floorsLifted()) {
+		return &StewardComplianceInfo{Error: complianceAssuranceRequired}
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), stewardDetailComplianceTimeout)
+	defer cancel()
+	data, err := s.complianceOf(ctx, stewardInfo, route)
+	if err != nil {
+		return &StewardComplianceInfo{Error: complianceUnavailable}
+	}
+	info := &StewardComplianceInfo{Status: data.status}
+	info.ResourcesNotApplied, info.ResourcesNotAppliedOmitted = resourcesNotApplied(data.run)
+	return info
 }
 
 // resourcesNotApplied renders the resources of run; the list is never nil.

@@ -1072,7 +1072,7 @@ other available metadata. With --json, emits a
 keyed-by-steward JSON array (one entry per matched steward).
 
 Each steward also shows its compliance status and any resources that its last
-run did not apply ("compliance" in --json). Reading these needs the
+run failed to apply ("data.compliance" in --json). Reading these needs the
 steward:read-compliance permission; without it the rest of the status is shown.
 
 Examples:
@@ -1334,6 +1334,8 @@ type stewardStatusInfo struct {
 		OS           string `json:"os"`
 		Architecture string `json:"architecture"`
 	} `json:"dna,omitempty"`
+	// Compliance is nil when the controller is of a version that does not send it.
+	Compliance *stewardCompliance `json:"compliance,omitempty"`
 }
 
 // formatClockOffset renders a millisecond clock offset as a signed duration
@@ -1464,13 +1466,13 @@ func printStewardStatus(s stewardStatusInfo) {
 	}
 }
 
-// stewardCompliance is the part of a steward's compliance report that status
-// shows. Error replaces the other fields when the report could not be read.
+// stewardCompliance is the compliance part of the steward detail. Error is a code that
+// replaces the other fields when the controller does not show the verdict.
 type stewardCompliance struct {
-	Status                     string              `json:"status,omitempty"`
-	ResourcesNotApplied        []unappliedResource `json:"resources_not_applied,omitzero"`
-	ResourcesNotAppliedOmitted int                 `json:"resources_not_applied_omitted,omitempty"`
-	Error                      string              `json:"error,omitempty"`
+	Status                     string              `json:"status"`
+	ResourcesNotApplied        []unappliedResource `json:"resources_not_applied"`
+	ResourcesNotAppliedOmitted int                 `json:"resources_not_applied_omitted"`
+	Error                      string              `json:"error"`
 }
 
 // unappliedResource is one resource the steward's last run did not apply.
@@ -1478,22 +1480,6 @@ type unappliedResource struct {
 	Resource string `json:"resource"`
 	Module   string `json:"module"`
 	Reason   string `json:"reason"`
-}
-
-const (
-	complianceNotPermitted   = "not permitted"
-	complianceErrorMaxLength = 120
-)
-
-// stewardStatusAction reads one steward's detail and then its compliance.
-func stewardStatusAction(client *APIClient) func(context.Context, StewardInfo) (json.RawMessage, error) {
-	return func(ctx context.Context, s StewardInfo) (json.RawMessage, error) {
-		body, err := fetchStewardDetail(ctx, client, s.ID)
-		if err != nil {
-			return nil, err
-		}
-		return mergeStewardCompliance(body, fetchStewardCompliance(ctx, client, s.ID)), nil
-	}
 }
 
 func fetchStewardDetail(ctx context.Context, client *APIClient, id string) (json.RawMessage, error) {
@@ -1522,112 +1508,48 @@ func fetchStewardDetail(ctx context.Context, client *APIClient, id string) (json
 	return body, nil
 }
 
-// fetchStewardCompliance never fails the status command: a report that cannot
-// be read is described in the Error field.
-func fetchStewardCompliance(ctx context.Context, client *APIClient, id string) stewardCompliance {
-	resp, err := client.Get(ctx, "/api/v1/stewards/"+id+"/compliance/report")
-	if err != nil {
-		return complianceFailure(err)
+// String is the text of the Compliance line. A controller of an earlier version sends no
+// compliance part.
+func (c *stewardCompliance) String() string {
+	switch {
+	case c == nil:
+		return "not reported (this controller version does not send it)"
+	case c.Error == "not_permitted":
+		return "not permitted (needs steward:read-compliance)"
+	case c.Error == "assurance_required":
+		return "not shown (steward:read-compliance asks for more than this sign-in)"
+	case c.Error == "unavailable":
+		return "unavailable (the controller could not determine it)"
+	case c.Error != "":
+		return "unavailable (" + sanitizeTerminal(c.Error) + ")"
+	case c.Status == "":
+		return "unavailable (the controller sent no status)"
 	}
-	defer func() {
-		if err := resp.Body.Close(); err != nil {
-			fmt.Fprintf(os.Stderr, "failed to close response body: %v\n", err)
-		}
-	}()
-
-	if resp.StatusCode == http.StatusForbidden {
-		return stewardCompliance{Error: complianceNotPermitted}
-	}
-	if resp.StatusCode != http.StatusOK {
-		return complianceFailure(errors.New(resp.Status))
-	}
-	return decodeStewardCompliance(resp.Body)
-}
-
-func decodeStewardCompliance(body io.Reader) stewardCompliance {
-	var c stewardCompliance
-	if err := json.NewDecoder(body).Decode(&c); err != nil {
-		return complianceFailure(fmt.Errorf("invalid response: %w", err))
-	}
-	if c.Status == "" {
-		return complianceFailure(errors.New("invalid response: no status"))
-	}
-	c.Error = ""
-	c.Status = sanitizeTerminal(c.Status)
-	if c.ResourcesNotApplied == nil {
-		c.ResourcesNotApplied = []unappliedResource{}
-	}
-	for i, r := range c.ResourcesNotApplied {
-		c.ResourcesNotApplied[i] = unappliedResource{
-			Resource: sanitizeTerminal(r.Resource),
-			Module:   sanitizeTerminal(r.Module),
-			Reason:   sanitizeTerminal(r.Reason),
-		}
-	}
-	return c
-}
-
-// complianceFailure shortens err to a printable reason, without the request URL.
-func complianceFailure(err error) stewardCompliance {
-	var urlErr *url.Error
-	if errors.As(err, &urlErr) {
-		err = urlErr.Err
-	}
-	reason := []rune(sanitizeTerminal(err.Error()))
-	if len(reason) > complianceErrorMaxLength {
-		reason = append(reason[:complianceErrorMaxLength], []rune("...")...)
-	}
-	return stewardCompliance{Error: string(reason)}
-}
-
-// mergeStewardCompliance adds a "compliance" key beside the keys of the steward
-// detail response. A body that is not a JSON object is returned unchanged.
-func mergeStewardCompliance(body json.RawMessage, c stewardCompliance) json.RawMessage {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(body, &fields); err != nil || fields == nil {
-		return body
-	}
-	encoded, err := json.Marshal(c)
-	if err != nil {
-		return body
-	}
-	fields["compliance"] = encoded
-	merged, err := json.Marshal(fields)
-	if err != nil {
-		return body
-	}
-	return merged
+	return sanitizeTerminal(c.Status)
 }
 
 func printStewardCompliance(c *stewardCompliance) {
-	if c == nil {
-		return
-	}
-	switch c.Error {
-	case "":
-		fmt.Printf("Compliance:       %s\n", c.Status)
+	fmt.Printf("Compliance:       %s\n", c)
+	if c != nil && c.Error == "" {
 		printUnappliedResources(c.ResourcesNotApplied, c.ResourcesNotAppliedOmitted)
-	case complianceNotPermitted:
-		fmt.Println("Compliance:       not permitted (needs steward:read-compliance)")
-	default:
-		fmt.Printf("Compliance:       unavailable (%s)\n", c.Error)
 	}
 }
 
 // String is one line of the list. An entry without a resource is a required module,
 // and one without a module as well is the run itself.
 func (r unappliedResource) String() string {
-	name := fmt.Sprintf("%s [%s]", r.Resource, r.Module)
+	resource, module, reason := sanitizeTerminal(r.Resource), sanitizeTerminal(r.Module), sanitizeTerminal(r.Reason)
+	name := fmt.Sprintf("%s [%s]", resource, module)
 	switch {
-	case r.Resource == "" && r.Module == "":
-		return r.Reason
-	case r.Resource == "":
-		name = "module " + r.Module
+	case resource == "" && module == "":
+		return reason
+	case resource == "":
+		name = "module " + module
 	}
-	if r.Reason == "" {
+	if reason == "" {
 		return name
 	}
-	return name + ": " + r.Reason
+	return name + ": " + reason
 }
 
 func printUnappliedResources(resources []unappliedResource, omitted int) {
@@ -1659,18 +1581,33 @@ func runStewardStatus(_ *cobra.Command, args []string) error {
 		return err
 	}
 
-	results, overallErr := fanOutConcurrent(context.Background(), matches, stewardStatusAction(client))
+	results, overallErr := fanOutConcurrent(context.Background(), matches,
+		func(ctx context.Context, s StewardInfo) (json.RawMessage, error) {
+			return fetchStewardDetail(ctx, client, s.ID)
+		})
 
 	if stewardStatusJSONOutput {
-		entries := keyedOutput(matches, results)
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		if err := enc.Encode(entries); err != nil {
+		if err := writeTerminalSafeJSON(os.Stdout, keyedOutput(matches, results)); err != nil {
 			return err
 		}
 		return overallErr
 	}
 
+	printStewardStatusResults(matches, results)
+
+	if overallErr != nil && len(matches) == 1 {
+		for _, r := range results {
+			if r.Err != nil {
+				return r.Err
+			}
+		}
+	}
+	return overallErr
+}
+
+// printStewardStatusResults prints the status of each steward that was read, and the
+// error of each that was not when there is more than one.
+func printStewardStatusResults(matches []StewardInfo, results map[string]fanOutResult) {
 	for _, m := range matches {
 		key := stewardKey(m)
 		r := results[key]
@@ -1686,8 +1623,7 @@ func runStewardStatus(_ *cobra.Command, args []string) error {
 		}
 
 		var apiResp struct {
-			Data       stewardStatusInfo  `json:"data"`
-			Compliance *stewardCompliance `json:"compliance"`
+			Data stewardStatusInfo `json:"data"`
 		}
 		if err := json.Unmarshal(r.Payload, &apiResp); err != nil {
 			fmt.Fprintf(os.Stderr, "error: %s: failed to parse result: %v\n", key, err)
@@ -1695,17 +1631,8 @@ func runStewardStatus(_ *cobra.Command, args []string) error {
 		}
 
 		printStewardStatus(apiResp.Data)
-		printStewardCompliance(apiResp.Compliance)
+		printStewardCompliance(apiResp.Data.Compliance)
 	}
-
-	if overallErr != nil && len(matches) == 1 {
-		for _, r := range results {
-			if r.Err != nil {
-				return r.Err
-			}
-		}
-	}
-	return overallErr
 }
 
 // modulesNotImplementedPayload is the sentinel returned by the fan-out action

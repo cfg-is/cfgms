@@ -4,9 +4,11 @@ package cmd
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -30,19 +32,6 @@ func wrapWithResolve(t *testing.T, stewardID string, next http.HandlerFunc) http
 			}{Data: []StewardInfo{{ID: stewardID}}}); err != nil {
 				t.Errorf("encode resolve: %v", err)
 			}
-			return
-		}
-		next(w, r)
-	}
-}
-
-// withCompliantReport answers the compliance report that `steward status` reads
-// after the steward detail, and leaves every other path to next.
-func withCompliantReport(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/compliance/report") {
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"status":"compliant","resources_not_applied":[]}`))
 			return
 		}
 		next(w, r)
@@ -238,7 +227,7 @@ func TestStewardStatusCommand(t *testing.T) {
 				"timestamp": now,
 			})
 		})
-		server := httptest.NewServer(wrapWithResolve(t, "steward-abc123", withCompliantReport(innerHandler)))
+		server := httptest.NewServer(wrapWithResolve(t, "steward-abc123", innerHandler))
 		defer server.Close()
 
 		origURL := stewardURL
@@ -282,7 +271,7 @@ func TestStewardStatusCommand(t *testing.T) {
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(w).Encode(map[string]interface{}{"data": tc.data})
 			})
-			server := httptest.NewServer(wrapWithResolve(t, "steward-abc123", withCompliantReport(innerHandler)))
+			server := httptest.NewServer(wrapWithResolve(t, "steward-abc123", innerHandler))
 			origURL, origInsecure := stewardURL, stewardTLSInsecure
 			t.Cleanup(func() {
 				server.Close()
@@ -314,7 +303,7 @@ func TestStewardStatusCommand(t *testing.T) {
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(w).Encode(map[string]interface{}{"data": data})
 			})
-			server := httptest.NewServer(wrapWithResolve(t, "steward-abc123", withCompliantReport(innerHandler)))
+			server := httptest.NewServer(wrapWithResolve(t, "steward-abc123", innerHandler))
 			origURL, origInsecure := stewardURL, stewardTLSInsecure
 			t.Cleanup(func() {
 				server.Close()
@@ -346,7 +335,7 @@ func TestStewardStatusCommand(t *testing.T) {
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(w).Encode(map[string]interface{}{"data": data})
 			})
-			server := httptest.NewServer(wrapWithResolve(t, "steward-abc123", withCompliantReport(innerHandler)))
+			server := httptest.NewServer(wrapWithResolve(t, "steward-abc123", innerHandler))
 			origURL, origInsecure := stewardURL, stewardTLSInsecure
 			t.Cleanup(func() {
 				server.Close()
@@ -371,7 +360,7 @@ func TestStewardStatusCommand(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]interface{}{"data": map[string]interface{}{
 				"id": "steward-abc123", "launcher_change_state": "rolled_back", "launcher_change_version": "v1.4.0"}})
 		})
-		server := httptest.NewServer(wrapWithResolve(t, "steward-abc123", withCompliantReport(innerHandler)))
+		server := httptest.NewServer(wrapWithResolve(t, "steward-abc123", innerHandler))
 		defer server.Close()
 		origURL, origInsecure, origJSON := stewardURL, stewardTLSInsecure, stewardStatusJSONOutput
 		t.Cleanup(func() {
@@ -417,7 +406,7 @@ func TestStewardStatusCommand(t *testing.T) {
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(w).Encode(map[string]interface{}{"data": data})
 			})
-			server := httptest.NewServer(wrapWithResolve(t, "steward-abc123", withCompliantReport(innerHandler)))
+			server := httptest.NewServer(wrapWithResolve(t, "steward-abc123", innerHandler))
 			origURL, origInsecure := stewardURL, stewardTLSInsecure
 			t.Cleanup(func() {
 				server.Close()
@@ -448,7 +437,7 @@ func TestStewardStatusCommand(t *testing.T) {
 				"id": "steward-abc123", "launcher_declared_version": "v1.4.0\x1b[2J",
 				"launcher_placement_state": "failed", "launcher_placement_error": "boom\x1b]0;owned\x07\r\nID: forged"}})
 		})
-		server := httptest.NewServer(wrapWithResolve(t, "steward-abc123", withCompliantReport(innerHandler)))
+		server := httptest.NewServer(wrapWithResolve(t, "steward-abc123", innerHandler))
 		origURL, origInsecure := stewardURL, stewardTLSInsecure
 		t.Cleanup(func() {
 			server.Close()
@@ -472,7 +461,7 @@ func TestStewardStatusCommand(t *testing.T) {
 				"id": "steward-abc123", "launcher_declared_version": "v1.4.0",
 				"launcher_placement_state": "failed", "launcher_placement_error": "downgrade not authorized"}})
 		})
-		server := httptest.NewServer(wrapWithResolve(t, "steward-abc123", withCompliantReport(innerHandler)))
+		server := httptest.NewServer(wrapWithResolve(t, "steward-abc123", innerHandler))
 		defer server.Close()
 		origURL, origInsecure, origJSON := stewardURL, stewardTLSInsecure, stewardStatusJSONOutput
 		t.Cleanup(func() {
@@ -494,7 +483,7 @@ func TestStewardStatusCommand(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]interface{}{"data": map[string]interface{}{
 				"id": "steward-abc123", "key_protection_level": "tpm", "key_algorithm": "ecdsa-p256"}})
 		})
-		server := httptest.NewServer(wrapWithResolve(t, "steward-abc123", withCompliantReport(innerHandler)))
+		server := httptest.NewServer(wrapWithResolve(t, "steward-abc123", innerHandler))
 		defer server.Close()
 		origURL, origInsecure, origJSON := stewardURL, stewardTLSInsecure, stewardStatusJSONOutput
 		t.Cleanup(func() {
@@ -521,7 +510,7 @@ func TestStewardStatusCommand(t *testing.T) {
 			w.WriteHeader(http.StatusNotFound)
 			_ = json.NewEncoder(w).Encode(map[string]string{"error": "steward not found"})
 		})
-		server := httptest.NewServer(wrapWithResolve(t, "nonexistent-steward-id", withCompliantReport(innerHandler)))
+		server := httptest.NewServer(wrapWithResolve(t, "nonexistent-steward-id", innerHandler))
 		defer server.Close()
 
 		origURL := stewardURL
@@ -545,7 +534,7 @@ func TestStewardStatusCommand(t *testing.T) {
 			w.WriteHeader(http.StatusInternalServerError)
 			_ = json.NewEncoder(w).Encode(map[string]string{"error": "internal error"})
 		})
-		server := httptest.NewServer(wrapWithResolve(t, "steward-abc123", withCompliantReport(innerHandler)))
+		server := httptest.NewServer(wrapWithResolve(t, "steward-abc123", innerHandler))
 		defer server.Close()
 
 		origURL := stewardURL
@@ -575,7 +564,7 @@ func TestStewardStatusCommand(t *testing.T) {
 				"timestamp": now,
 			})
 		})
-		server := httptest.NewServer(wrapWithResolve(t, "steward-abc123", withCompliantReport(innerHandler)))
+		server := httptest.NewServer(wrapWithResolve(t, "steward-abc123", innerHandler))
 		defer server.Close()
 
 		origURL := stewardURL
@@ -1509,7 +1498,7 @@ func TestStewardStatus_MultiMatchFanOut(t *testing.T) {
 				"data": map[string]interface{}{"id": id, "status": "connected"},
 			})
 		})
-		server := httptest.NewServer(wrapWithMultiResolve(t, twoStewards, withCompliantReport(inner)))
+		server := httptest.NewServer(wrapWithMultiResolve(t, twoStewards, inner))
 		defer server.Close()
 
 		origURL := stewardURL
@@ -1541,7 +1530,7 @@ func TestStewardStatus_MultiMatchFanOut(t *testing.T) {
 				"data": map[string]interface{}{"id": id, "status": "connected"},
 			})
 		})
-		server := httptest.NewServer(wrapWithMultiResolve(t, twoStewards, withCompliantReport(inner)))
+		server := httptest.NewServer(wrapWithMultiResolve(t, twoStewards, inner))
 		defer server.Close()
 
 		origURL := stewardURL
@@ -1586,7 +1575,7 @@ func TestStewardStatus_MultiMatchFanOut(t *testing.T) {
 				"data": map[string]interface{}{"id": id, "status": "connected"},
 			})
 		})
-		server := httptest.NewServer(wrapWithMultiResolve(t, twoStewards, withCompliantReport(inner)))
+		server := httptest.NewServer(wrapWithMultiResolve(t, twoStewards, inner))
 		defer server.Close()
 
 		origURL := stewardURL
@@ -1910,7 +1899,7 @@ func TestStewardStatus_ClockOffsetLine(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]interface{}{"data": data})
 		})
-		server := httptest.NewServer(wrapWithResolve(t, "steward-abc123", withCompliantReport(handler)))
+		server := httptest.NewServer(wrapWithResolve(t, "steward-abc123", handler))
 		defer server.Close()
 		origURL, origInsecure := stewardURL, stewardTLSInsecure
 		t.Cleanup(func() { stewardURL, stewardTLSInsecure = origURL, origInsecure })
@@ -1997,7 +1986,7 @@ func TestStewardGet_PrintsEveryReason(t *testing.T) {
 			"timestamp": now,
 		})
 	})
-	server := httptest.NewServer(wrapWithResolve(t, "steward-r", withCompliantReport(inner)))
+	server := httptest.NewServer(wrapWithResolve(t, "steward-r", inner))
 	defer server.Close()
 
 	origURL, origInsecure := stewardURL, stewardTLSInsecure
@@ -2080,24 +2069,28 @@ func TestStewardList_TamperedFirstWithStatusAndCodes(t *testing.T) {
 	assert.Contains(t, lines["steward-d"], "tamper.trust_downgrade")
 }
 
-// runStatusWithReports runs `steward status` against a controller that answers
-// each steward's compliance report with the given handler.
-func runStatusWithReports(t *testing.T, ids []string, asJSON bool, report http.HandlerFunc) (string, error) {
+// runStatusWithCompliance runs `steward status` against a controller that answers the
+// steward detail with the compliance part that compliance gives for its ID ("" for none).
+// It fails the test on more than one request for each steward, or on another route.
+func runStatusWithCompliance(t *testing.T, ids []string, asJSON bool, compliance func(id string) string) (string, error) {
 	t.Helper()
 	matches := make([]StewardInfo, 0, len(ids))
 	for _, id := range ids {
 		matches = append(matches, StewardInfo{ID: id})
 	}
+	var mu sync.Mutex
+	var paths, want []string
 	server := httptest.NewServer(wrapWithMultiResolve(t, matches, func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/compliance/report") {
-			report(w, r)
-			return
+		mu.Lock()
+		paths = append(paths, r.URL.Path)
+		mu.Unlock()
+		id := stewardIDFromPath(r.URL.Path)
+		part := compliance(id)
+		if part != "" {
+			part = `,"compliance":` + part
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]interface{}{
-			"data":      map[string]interface{}{"id": stewardIDFromPath(r.URL.Path), "status": "connected", "group": "production"},
-			"timestamp": "2026-01-02T03:04:05Z",
-		})
+		_, _ = fmt.Fprintf(w, `{"data":{"id":%q,"status":"connected","group":"production"%s},"timestamp":"2026-01-02T03:04:05Z"}`, id, part)
 	}))
 	t.Cleanup(server.Close)
 
@@ -2111,159 +2104,98 @@ func runStatusWithReports(t *testing.T, ids []string, asJSON bool, report http.H
 	output := captureStdout(t, func() {
 		err = runStewardStatus(stewardStatusCmd, []string{"os:linux"})
 	})
+	for _, id := range ids {
+		want = append(want, "/api/v1/stewards/"+id)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	assert.ElementsMatch(t, want, paths, "one request for each steward")
 	return output, err
 }
 
-func reportBody(status int, body string) http.HandlerFunc {
-	return func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(status)
-		_, _ = w.Write([]byte(body))
-	}
-}
-
-const unappliedReport = `{"status":"warning","resources_not_applied":[` +
+const unappliedCompliance = `{"status":"warning","resources_not_applied":[` +
 	`{"resource":"web-config","module":"file","reason":"allowed_base_path does not exist"},` +
 	`{"resource":"web-service","module":"service","reason":""}]}`
 
 func TestStewardStatus_Compliance(t *testing.T) {
 	one := []string{"steward-abc123"}
 
-	t.Run("shows status and each resource not applied", func(t *testing.T) {
-		var path string
-		out, err := runStatusWithReports(t, one, false, func(w http.ResponseWriter, r *http.Request) {
-			path = r.URL.Path
-			reportBody(http.StatusOK, unappliedReport)(w, r)
-		})
-		require.NoError(t, err)
-		assert.Equal(t, "/api/v1/stewards/steward-abc123/compliance/report", path)
-		assert.Contains(t, out, "Group:            production\n"+
-			"Compliance:       warning\n"+
-			"Resources not applied:\n"+
-			"  - web-config [file]: allowed_base_path does not exist\n"+
-			"  - web-service [service]\n")
-		assert.NotContains(t, out, "more not shown")
-	})
-
-	t.Run("omitted count", func(t *testing.T) {
-		out, err := runStatusWithReports(t, one, false, reportBody(http.StatusOK,
-			`{"status":"critical","resources_not_applied":[{"resource":"a","module":"file","reason":"r"}],"resources_not_applied_omitted":3}`))
-		require.NoError(t, err)
-		assert.Contains(t, out, "  - a [file]: r\n  (3 more not shown)\n")
-	})
-
-	for name, body := range map[string]string{
-		"compliant with an empty list":        `{"status":"compliant","resources_not_applied":[]}`,
-		"older controller without the fields": `{"status":"compliant"}`,
-	} {
-		t.Run(name, func(t *testing.T) {
-			out, err := runStatusWithReports(t, one, false, reportBody(http.StatusOK, body))
-			require.NoError(t, err)
-			assert.Contains(t, out, "Compliance:       compliant\n")
-			assert.NotContains(t, out, "Resources not applied")
-			assert.NotContains(t, out, "more not shown")
-		})
-	}
-
 	for _, tc := range []struct {
-		name   string
-		status int
-		body   string
-		want   string
+		name string
+		part string
+		want string
 	}{
-		{"403", http.StatusForbidden, `{}`, "Compliance:       not permitted (needs steward:read-compliance)\n"},
-		{"404", http.StatusNotFound, `{}`, "Compliance:       unavailable (404 Not Found)\n"},
-		{"401", http.StatusUnauthorized, `{}`, "Compliance:       unavailable ("},
-		{"500", http.StatusInternalServerError, `{}`, "Compliance:       unavailable (500 Internal Server Error)\n"},
-		{"503", http.StatusServiceUnavailable, `{}`, "Compliance:       unavailable (503 Service Unavailable)\n"},
-		{"bad JSON", http.StatusOK, `{`, "Compliance:       unavailable (invalid response: "},
-		{"no status", http.StatusOK, `{}`, "Compliance:       unavailable (invalid response: no status)\n"},
+		{"status and each resource not applied", unappliedCompliance,
+			"Compliance:       warning\nResources not applied:\n" +
+				"  - web-config [file]: allowed_base_path does not exist\n  - web-service [service]\n"},
+		{"omitted count",
+			`{"status":"critical","resources_not_applied":[{"resource":"a","module":"file","reason":"r"}],"resources_not_applied_omitted":3}`,
+			"Compliance:       critical\nResources not applied:\n  - a [file]: r\n  (3 more not shown)\n"},
+		{"only a count", `{"status":"warning","resources_not_applied":[],"resources_not_applied_omitted":2}`,
+			"Compliance:       warning\nResources not applied: 2 (not shown)\n"},
+		{"a module without a resource and a run without either", `{"status":"warning","resources_not_applied":[` +
+			`{"resource":"","module":"widget","reason":"could not be installed"},{"resource":"","module":"gadget","reason":""},` +
+			`{"resource":"","module":"","reason":"Configuration parsing failed"}]}`,
+			"Compliance:       warning\nResources not applied:\n  - module widget: could not be installed\n" +
+				"  - module gadget\n  - Configuration parsing failed\n"},
+		{"compliant with an empty list", `{"status":"compliant","resources_not_applied":[]}`, "Compliance:       compliant\n"},
+		{"without the permission", `{"error":"not_permitted"}`,
+			"Compliance:       not permitted (needs steward:read-compliance)\n"},
+		{"below the assurance requirement", `{"error":"assurance_required"}`,
+			"Compliance:       not shown (steward:read-compliance asks for more than this sign-in)\n"},
+		{"unavailable", `{"error":"unavailable"}`, "Compliance:       unavailable (the controller could not determine it)\n"},
+		{"a code this cfg does not know", `{"error":"later\u001b[2J"}`, "Compliance:       unavailable (later?[2J)\n"},
+		{"neither status nor error", `{}`, "Compliance:       unavailable (the controller sent no status)\n"},
+		{"older controller without the part", "", "Compliance:       not reported (this controller version does not send it)\n"},
+		{"control characters", `{"status":"warning\u001b","resources_not_applied":[` +
+			`{"resource":"a\nID: forged","module":"f\u009b","reason":"x\u001b[2J\u0007"}]}`,
+			"Compliance:       warning?\nResources not applied:\n  - a?ID: forged [f?]: x?[2J?\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			out, err := runStatusWithReports(t, one, false, reportBody(tc.status, tc.body))
+			out, err := runStatusWithCompliance(t, one, false, func(string) string { return tc.part })
 			require.NoError(t, err)
 			assert.Contains(t, out, "ID:               steward-abc123\n")
-			assert.Contains(t, out, "Group:            production\n")
-			assert.Contains(t, out, tc.want)
+			_, got, found := strings.Cut(out, "Group:            production\n")
+			require.True(t, found, out)
+			assert.Equal(t, tc.want, got)
 		})
 	}
 
-	t.Run("transport error", func(t *testing.T) {
-		out, err := runStatusWithReports(t, one, false, func(http.ResponseWriter, *http.Request) {
-			panic(http.ErrAbortHandler)
-		})
-		require.NoError(t, err)
-		assert.Contains(t, out, "Group:            production\n")
-		assert.Contains(t, out, "Compliance:       unavailable (")
-		assert.NotContains(t, out, "/compliance/report")
-	})
-
-	t.Run("control characters do not reach the output", func(t *testing.T) {
-		body := `{"status":"warning\u001b","resources_not_applied":[{"resource":"a\nID: forged","module":"f\u009b","reason":"x\u001b[2J\u0007"}]}`
-		for _, asJSON := range []bool{false, true} {
-			out, err := runStatusWithReports(t, one, asJSON, reportBody(http.StatusOK, body))
+	t.Run("json carries the part as the controller sent it", func(t *testing.T) {
+		for _, part := range []string{unappliedCompliance, `{"error":"not_permitted"}`} {
+			out, err := runStatusWithCompliance(t, one, true, func(string) string { return part })
 			require.NoError(t, err)
-			for _, bad := range []string{"\x1b", "\x07", "\u009b", "\nID: forged", `\u001b`, `\u0007`} {
-				assert.NotContains(t, out, bad)
+			var entries []KeyedOutputEntry
+			require.NoError(t, json.Unmarshal([]byte(out), &entries))
+			require.Len(t, entries, 1)
+			assert.True(t, entries[0].Success)
+			var payload struct {
+				Data struct {
+					Compliance json.RawMessage `json:"compliance"`
+				} `json:"data"`
 			}
-			assert.Contains(t, out, "x?[2J?")
+			require.NoError(t, json.Unmarshal(entries[0].Payload, &payload))
+			assert.JSONEq(t, part, string(payload.Data.Compliance))
 		}
 	})
 
-	jsonCompliance := func(t *testing.T, status int, body string) (map[string]json.RawMessage, string) {
-		out, err := runStatusWithReports(t, one, true, reportBody(status, body))
+	t.Run("json has no terminal control as it is", func(t *testing.T) {
+		out, err := runStatusWithCompliance(t, one, true, func(string) string {
+			return "{\"status\":\"warning\",\"resources_not_applied\":[{\"resource\":\"a\u009b\",\"module\":\"b\u202e\",\"reason\":\"c\u007f\"}]}"
+		})
 		require.NoError(t, err)
-		var entries []KeyedOutputEntry
-		require.NoError(t, json.Unmarshal([]byte(out), &entries))
-		require.Len(t, entries, 1)
-		assert.True(t, entries[0].Success)
-		var payload map[string]json.RawMessage
-		require.NoError(t, json.Unmarshal(entries[0].Payload, &payload))
-		assert.Contains(t, string(payload["data"]), "production")
-		assert.Contains(t, string(payload["timestamp"]), "2026-01-02T03:04:05Z")
-		return payload, string(payload["compliance"])
-	}
-
-	t.Run("json carries the list beside data", func(t *testing.T) {
-		_, got := jsonCompliance(t, http.StatusOK, unappliedReport)
-		assert.JSONEq(t, unappliedReport, got)
+		for _, bad := range []string{"\u009b", "\u202e", "\u007f"} {
+			assert.NotContains(t, out, bad)
+		}
+		assert.Contains(t, out, `"a\u009b"`)
 	})
 
-	t.Run("a module without a resource and a run without either", func(t *testing.T) {
-		out, err := runStatusWithReports(t, one, false, reportBody(http.StatusOK, `{"status":"warning","resources_not_applied":[`+
-			`{"resource":"","module":"widget","reason":"could not be installed"},{"resource":"","module":"gadget","reason":""},`+
-			`{"resource":"","module":"","reason":"Configuration parsing failed"}]}`))
-		require.NoError(t, err)
-		assert.Contains(t, out, "Resources not applied:\n  - module widget: could not be installed\n"+
-			"  - module gadget\n  - Configuration parsing failed\n")
-	})
-
-	t.Run("only a count", func(t *testing.T) {
-		out, err := runStatusWithReports(t, one, false, reportBody(http.StatusOK,
-			`{"status":"warning","resources_not_applied":[],"resources_not_applied_omitted":2}`))
-		require.NoError(t, err)
-		assert.Contains(t, out, "Resources not applied: 2 (not shown)\n")
-	})
-
-	t.Run("json keeps an empty list and the omitted count", func(t *testing.T) {
-		_, got := jsonCompliance(t, http.StatusOK, `{"status":"compliant"}`)
-		assert.JSONEq(t, `{"status":"compliant","resources_not_applied":[]}`, got)
-		_, got = jsonCompliance(t, http.StatusOK, `{"status":"warning","resources_not_applied":[],"resources_not_applied_omitted":2}`)
-		assert.JSONEq(t, `{"status":"warning","resources_not_applied":[],"resources_not_applied_omitted":2}`, got)
-	})
-
-	t.Run("json with 403", func(t *testing.T) {
-		_, got := jsonCompliance(t, http.StatusForbidden, `{}`)
-		assert.JSONEq(t, `{"error":"not permitted"}`, got)
-	})
-
-	t.Run("several matches where one has no permission", func(t *testing.T) {
-		out, err := runStatusWithReports(t, []string{"sw-aaa", "sw-bbb"}, false, func(w http.ResponseWriter, r *http.Request) {
-			if strings.Contains(r.URL.Path, "sw-bbb") {
-				reportBody(http.StatusForbidden, `{}`)(w, r)
-				return
+	t.Run("several matches with one request each", func(t *testing.T) {
+		out, err := runStatusWithCompliance(t, []string{"sw-aaa", "sw-bbb"}, false, func(id string) string {
+			if id == "sw-bbb" {
+				return `{"error":"not_permitted"}`
 			}
-			reportBody(http.StatusOK, unappliedReport)(w, r)
+			return unappliedCompliance
 		})
 		require.NoError(t, err)
 		first, second, found := strings.Cut(out, "ID:               sw-bbb")

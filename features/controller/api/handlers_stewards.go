@@ -714,6 +714,7 @@ func (s *Server) handleGetSteward(w http.ResponseWriter, r *http.Request) {
 	stewardInfo.UseRecordedHeartbeat(durableRec)
 	apiStewardInfo.LastSeen = stewardInfo.LastHeartbeat
 	s.attachTamperCodesTo(r.Context(), &apiStewardInfo)
+	apiStewardInfo.Compliance = s.stewardDetailCompliance(r, stewardInfo)
 
 	// Include DNA information if available
 	if stewardInfo.DNA != nil {
