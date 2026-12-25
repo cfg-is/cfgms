@@ -109,6 +109,9 @@ per-steward tenant scoping. Per-item success and failure are reported inline.
 
 Permanently decommission (tombstone) a steward. The steward's durable record is tombstoned,
 its in-memory status is set to `deregistered`, and its active QUIC/gRPC session is dropped.
+Its waiting and approved refresh requests are set to `expired`. To enroll the
+device again, see
+[Decommissioned stewards](../deployment/steward-refresh-management.md#decommissioned-stewards).
 
 **Authentication and authorization**
 
