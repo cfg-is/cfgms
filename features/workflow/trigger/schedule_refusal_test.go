@@ -33,6 +33,8 @@ var refusedSchedules = []struct{ name, cron, zone, want string }{
 	{"two steps", "*/5/5 * * * *", "", `minute field: step "5/5" is not a number above 0`},
 	{"a word in a field", "0 0 * JAN *", "", `month field: "JAN" is not a number`},
 	{"a time zone nobody knows", "0 2 * * *", "Mars/Olympus", `time zone "Mars/Olympus" is not known`},
+	{"the time zone of the node", "0 2 * * *", "Local", `time zone "Local" is that of a controller node`},
+	{"the time zone of the node by its file", "0 2 * * *", "localtime", `time zone "localtime" is that of a controller node`},
 	{"a time zone that is a folder", "0 2 * * *", "America", `time zone "America" is not known`},
 }
 
@@ -102,7 +104,13 @@ func sqliteTriggers(t *testing.T) business.TriggerStore {
 // storedSchedule stores a schedule trigger as a release that did not check the schedule did.
 func storedSchedule(t *testing.T, ts business.TriggerStore, id, cron string, status TriggerStatus) {
 	t.Helper()
+	storedScheduleIn(t, ts, id, cron, "", status)
+}
+
+func storedScheduleIn(t *testing.T, ts business.TriggerStore, id, cron, zone string, status TriggerStatus) {
+	t.Helper()
 	trig := scheduleTrigger(id)
+	trig.Schedule.Timezone = zone
 	trig.TenantID, trig.Status, trig.Owner, trig.WorkflowVersion = testTenantID, status, "alice", "1.0.0"
 	trig.Schedule.CronExpression = cron
 	trig.CreatedAt = time.Now()
@@ -156,12 +164,51 @@ func TestStoredSchedule_ThatCannotRunSaysWhy(t *testing.T) {
 	assert.NotContains(t, answer, "status_reason")
 }
 
+// TestStoredSchedule_InTheNodesTimeZoneStillRuns: a trigger that an earlier release stored
+// with the time zone Local is not stopped, and can be changed in everything else.
+func TestStoredSchedule_InTheNodesTimeZoneStillRuns(t *testing.T) {
+	ts := sqliteTriggers(t)
+	storedScheduleIn(t, ts, "local", "0 2 * * *", "Local", TriggerStatusActive)
+	m := restartedManager(t, ts)
+	_, answer := apiCall(t, m, "GET", "/triggers/local", "")
+	assert.Equal(t, "active", answer["status"])
+	for _, change := range []string{"disable", "enable"} {
+		code, answer := apiCall(t, m, "POST", "/triggers/local/"+change, "")
+		require.Equal(t, http.StatusOK, code, "%v", answer)
+	}
+	assert.Len(t, scheduledOn(t, m), 1)
+
+	for _, change := range []struct {
+		zone string
+		want int
+	}{{"Local", http.StatusOK}, {"UTC", http.StatusOK}, {"Local", http.StatusBadRequest}} {
+		code, answer := apiCall(t, m, "PUT", "/triggers/local", scheduleBody(t, "local", "0 3 * * *", change.zone, "active"))
+		require.Equal(t, change.want, code, "%v", answer)
+	}
+}
+
+// TestStoredSchedule_ThatIsMissingCanBeClaimed: a schedule trigger that an early release
+// stored without its schedule has no owner, and is claimed like any other before its repair.
+func TestStoredSchedule_ThatIsMissingCanBeClaimed(t *testing.T) {
+	ts := sqliteTriggers(t)
+	now := time.Now()
+	require.NoError(t, ts.StoreTrigger(context.Background(), &business.TriggerRecord{ID: "old", TenantID: testTenantID, Name: "old",
+		Type: string(TriggerTypeSchedule), Status: string(TriggerStatusActive), WorkflowName: "wf", CreatedAt: now, UpdatedAt: now}))
+	m := restartedManager(t, ts)
+	m.SetSetupAuthorizer(allowAllAuthorizer{})
+	got, err := m.ClaimTrigger(contextWithTenantAndPrincipal(testTenantID, "alice"), "old", &ClaimRequest{WorkflowVersion: "1.0.0"})
+	require.NoError(t, err)
+	assert.Equal(t, "alice", got.Owner)
+	assert.Equal(t, TriggerStatusError, got.Status)
+	assert.Contains(t, got.StatusReason, "the trigger has no schedule")
+}
+
 // TestStatusReason_IsNeverTakenFromACaller: status_reason is computed, so a body cannot set
-// it and the store never holds it.
+// it and the store never holds it. Nor can a body set scheduled_at.
 func TestStatusReason_IsNeverTakenFromACaller(t *testing.T) {
 	ts := sqliteTriggers(t)
 	m := restartedManager(t, ts)
-	body := `{"id":"n-1","name":"n-1","type":"manual","workflow_name":"wf","status_reason":"made up"}`
+	body := `{"id":"n-1","name":"n-1","type":"manual","workflow_name":"wf","status_reason":"made up","scheduled_at":"2020-01-01T00:00:00Z"}`
 	code, answer := apiCall(t, m, "POST", "/triggers", body)
 	require.Equal(t, http.StatusCreated, code, "%v", answer)
 	assert.NotContains(t, answer, "status_reason")
@@ -171,6 +218,7 @@ func TestStatusReason_IsNeverTakenFromACaller(t *testing.T) {
 	stored, err := ts.GetTrigger(context.Background(), "n-1")
 	require.NoError(t, err)
 	assert.NotContains(t, string(stored.ConfigPayload), "status_reason")
+	assert.NotContains(t, string(stored.ConfigPayload), "scheduled_at")
 }
 
 // TestSchedule_AtAClockChange: a time the change skips is not run late, and one it repeats
