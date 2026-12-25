@@ -176,6 +176,10 @@ table.tbl {
   vertical-align: middle;
   white-space: nowrap;
 }
+.tbl td.wrap {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .tbl tbody tr:last-child td {
   border-bottom: 0;
 }
@@ -364,6 +368,9 @@ table.tbl {
     padding: 0;
     border: 0;
     white-space: normal;
+  }
+  .tbl td.wrap {
+    grid-column: 1 / -1;
   }
   /* Right column left-aligns to one gutter so status/time/IP scan cleanly. */
   .tbl td.c-name {

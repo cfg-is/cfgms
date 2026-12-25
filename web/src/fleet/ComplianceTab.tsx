@@ -11,6 +11,10 @@
  *   GET /api/v1/stewards/{id}/compliance        → status badge
  *   GET /api/v1/stewards/{id}/compliance/report → detailed report
  *
+ * The report also lists the resources the steward's last run did not apply,
+ * with module and reason; that section is shown only when the list is not
+ * empty. An older controller does not send the fields.
+ *
  * days_until_breach and missing_patches reflect current backend values:
  * placeholder zero and empty list (patch module integration is a separate
  * future story). The UI renders them as-is — no fabricated data.
@@ -54,6 +58,12 @@ export interface PatchPolicy {
   maintenance_windows_configured: boolean
 }
 
+export interface UnappliedResource {
+  resource: string
+  module: string
+  reason: string
+}
+
 export interface ComplianceReportResponse {
   device_id: string
   device_name: string
@@ -65,6 +75,8 @@ export interface ComplianceReportResponse {
   last_patch_date: string     // ISO 8601
   report_generated_at: string // ISO 8601
   policy: PatchPolicy
+  resources_not_applied?: UnappliedResource[]
+  resources_not_applied_omitted?: number
 }
 
 interface FetchOutcome {
@@ -101,6 +113,51 @@ function statusLabel(status: string): string {
     default:
       return status
   }
+}
+
+function ResourcesNotApplied({
+  resources,
+  omitted,
+}: {
+  resources: UnappliedResource[]
+  omitted: number
+}) {
+  if (resources.length === 0 && omitted === 0) return null
+  return (
+    <div data-testid="resources-not-applied">
+      <div className="grp">
+        <div className="lbl">Resources not applied</div>
+      </div>
+      {resources.length > 0 && (
+        <table className="tbl">
+          <thead>
+            <tr>
+              <th>Resource</th>
+              <th>Module</th>
+              <th>Reason</th>
+            </tr>
+          </thead>
+          <tbody>
+            {resources.map((r, i) => (
+              <tr key={i}>
+                <td className="wrap">{r.resource}</td>
+                <td>{r.module}</td>
+                <td className="wrap">{r.reason}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+      {omitted > 0 && (
+        <div className="kv">
+          <span className="k">
+            {resources.length > 0 ? `${omitted} more not shown` : `${omitted} not shown`}
+          </span>
+        </div>
+      )}
+      <div className="gsep" />
+    </div>
+  )
 }
 
 /** Per-steward compliance tab — mounts as Panel: ComplianceTab (no wrapper). */
@@ -220,6 +277,11 @@ export default function ComplianceTab({ stewardId: propId }: { stewardId?: strin
           </div>
           <div className="gsep" />
         </div>
+
+        <ResourcesNotApplied
+          resources={report.resources_not_applied ?? []}
+          omitted={report.resources_not_applied_omitted ?? 0}
+        />
 
         {/* System info section */}
         <div>

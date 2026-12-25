@@ -411,8 +411,8 @@ resources:
 	// Verify execution report - module execution may fail if modules not in registry
 	// but the method itself should work
 	assert.Equal(s.T(), 1, report.TotalResources, "Should have 1 resource in report")
-	s.T().Logf("Execution report: total=%d, success=%d, failed=%d, skipped=%d",
-		report.TotalResources, report.SuccessfulCount, report.FailedCount, report.SkippedCount)
+	s.T().Logf("Execution report: total=%d, success=%d, failed=%d",
+		report.TotalResources, report.SuccessfulCount, report.FailedCount)
 
 	// Cleanup
 	err = stwd.Stop(ctx)
