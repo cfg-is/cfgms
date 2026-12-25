@@ -15,17 +15,19 @@
  * The response carries no hostname: a result is identified by steward_id alone.
  *
  * Each result carries an outcome: 'answered' (the steward ran the query; rows may
- * be empty), 'not_connected' (the steward was not connected to the controller node
- * that ran the query, so nothing was sent to it) or 'failed' (any other dispatch
- * error; the error text says which). An error always wins over 'answered': an
- * answered result that carries an error is 'failed'. An older controller sends no
+ * be empty), 'partial' (the steward ran the query but not all rows came back; reason
+ * says why), 'not_connected' (the steward had no open query connection to the
+ * controller node that ran the query, so nothing was sent to it) or 'failed' (any other dispatch
+ * error; the error text says which). An error always wins over 'answered' and
+ * 'partial': such a result that carries an error is 'failed'. An older controller sends no
  * outcome; it is then derived from the error (parseOutcome). A not_connected
  * result may carry last_seen, kept only when
  * parseLastSeen (fleet/health.ts) accepts it; it is null when the steward has
  * never checked in, and always null for the other outcomes.
  *
- * The response also carries a summary (matched / answered / not_connected /
- * failed, and the server's queried_at). Valid summary counts are used as sent;
+ * The response also carries a summary (matched / answered / partial /
+ * not_connected / failed, and the server's queried_at). Valid summary counts are
+ * used as sent (an older controller sends no partial count, which is zero);
  * when the summary is absent or malformed they are derived from the results
  * (parseSummary). The with-rows / no-rows breakdown is always derived client-side.
  *
@@ -39,38 +41,40 @@ import { parseLastSeen } from '../fleet/health.ts'
 const catalogPath = '/api/v1/osquery/catalog'
 const queryPath = '/api/v1/osquery/query'
 
-export type OsqueryParamType = 'enum' | 'charset'
-
+/** A catalog parameter. Its value is one of a closed list ("type": "enum" on the wire). */
 export interface OsqueryParam {
   name: string
-  type: OsqueryParamType
-  /** Only meaningful for enum parameters. */
   allowedValues: string[]
 }
 
 export interface OsqueryCatalogEntry {
   id: string
   params: OsqueryParam[]
+  /** Platforms the query exists for; empty from an older controller. */
+  platforms: string[]
 }
 
 export type OsqueryRow = Record<string, string>
 
-export type OsqueryOutcome = 'answered' | 'not_connected' | 'failed'
+export type OsqueryOutcome = 'answered' | 'partial' | 'not_connected' | 'failed'
 
 export interface OsqueryStewardResult {
   stewardId: string
   rows: OsqueryRow[]
   error: string | null
+  /** Why the rows of a partial result are not complete; null for every other outcome. */
+  reason: string | null
   outcome: OsqueryOutcome
   /** Wire last_seen of a not_connected steward; null when never seen, and for every other outcome. */
   lastSeen: string | null
 }
 
-export type OsqueryResultKind = 'rows' | 'none' | 'unreached' | 'err'
+export type OsqueryResultKind = 'rows' | 'partial' | 'none' | 'unreached' | 'err'
 
 export interface OsqueryTally {
   total: number
   rows: number
+  partial: number
   none: number
   unreached: number
   err: number
@@ -79,6 +83,7 @@ export interface OsqueryTally {
 export interface OsquerySummary {
   matched: number
   answered: number
+  partial: number
   notConnected: number
   failed: number
   /** Server's queried_at in epoch ms; null when absent or not a valid date. */
@@ -108,16 +113,20 @@ function cell(value: unknown): string {
   return ''
 }
 
+/** The strings of a list; anything else is dropped. */
+function strings(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((v) => typeof v === 'string') : []
+}
+
 function parseParam(value: unknown): OsqueryParam | null {
   if (typeof value !== 'object' || value === null) return null
   const r = value as Record<string, unknown>
   const name = str(r.name)
-  if (!name || (r.type !== 'enum' && r.type !== 'charset')) return null
-  const allowed = Array.isArray(r.allowed_values) ? r.allowed_values.filter((v) => typeof v === 'string') : []
-  return { name, type: r.type, allowedValues: r.type === 'enum' ? allowed : [] }
+  if (!name || r.type !== 'enum') return null
+  return { name, allowedValues: strings(r.allowed_values) }
 }
 
-/** Accepts the catalog payload (an array of `{id, params}`); null is an empty catalog. */
+/** Accepts the catalog payload (an array of `{id, params, platforms}`); null is an empty catalog. */
 export function parseOsqueryCatalog(data: unknown): OsqueryCatalogEntry[] {
   if (data === null || data === undefined) return []
   if (!Array.isArray(data)) throw new Error('unexpected response shape')
@@ -134,7 +143,7 @@ export function parseOsqueryCatalog(data: unknown): OsqueryCatalogEntry[] {
         if (parsed !== null) params.push(parsed)
       }
     }
-    entries.push({ id, params })
+    entries.push({ id, params, platforms: strings(r.platforms) })
   }
   return entries
 }
@@ -146,13 +155,14 @@ function parseRow(value: unknown): OsqueryRow | null {
 
 /**
  * 'not_connected' and 'failed' are kept as sent. An error wins over rows: a wire
- * 'answered' that carries an error is 'failed'. A missing or unknown outcome (an
+ * 'answered' or 'partial' that carries an error is 'failed'. A missing or unknown outcome (an
  * older controller, or an unknown value) is derived the same way: an error means
  * 'failed' and no error means 'answered'.
  */
 function parseOutcome(value: unknown, error: string | null): OsqueryOutcome {
   if (value === 'not_connected' || value === 'failed') return value
-  return error !== null ? 'failed' : 'answered'
+  if (error !== null) return 'failed'
+  return value === 'partial' ? 'partial' : 'answered'
 }
 
 /** last_seen is kept only for not_connected, and only when it is a real check-in time. */
@@ -176,7 +186,8 @@ function parseResult(item: unknown): OsqueryStewardResult | null {
   }
   const error = str(r.error) || null
   const outcome = parseOutcome(r.outcome, error)
-  return { stewardId, rows, error, outcome, lastSeen: parseResultLastSeen(r.last_seen, outcome) }
+  const reason = outcome === 'partial' ? str(r.reason) || null : null
+  return { stewardId, rows, error, reason, outcome, lastSeen: parseResultLastSeen(r.last_seen, outcome) }
 }
 
 /** A summary count: a non-negative integer, else null. */
@@ -192,8 +203,8 @@ function parseQueriedAt(value: unknown): number | null {
 }
 
 /**
- * The wire summary's counts when all four are non-negative integers; otherwise
- * the counts are derived from the parsed results. queried_at is read on its own.
+ * The wire summary's counts when all of them are non-negative integers; otherwise
+ * the counts are derived from the parsed results. Only partial may be absent. queried_at is read on its own.
  */
 function parseSummary(value: unknown, results: OsqueryStewardResult[]): OsquerySummary {
   const s =
@@ -201,18 +212,21 @@ function parseSummary(value: unknown, results: OsqueryStewardResult[]): OsqueryS
   const queriedAt = parseQueriedAt(s.queried_at)
   const matched = parseCount(s.matched)
   const answered = parseCount(s.answered)
+  const partial = s.partial === undefined ? 0 : parseCount(s.partial)
   const notConnected = parseCount(s.not_connected)
   const failed = parseCount(s.failed)
-  if (matched !== null && answered !== null && notConnected !== null && failed !== null) {
-    return { matched, answered, notConnected, failed, queriedAt }
+  if (matched !== null && answered !== null && partial !== null && notConnected !== null && failed !== null) {
+    return { matched, answered, partial, notConnected, failed, queriedAt }
   }
-  const derived: OsquerySummary = { matched: results.length, answered: 0, notConnected: 0, failed: 0, queriedAt }
-  for (const r of results) {
-    if (r.outcome === 'answered') derived.answered += 1
-    else if (r.outcome === 'not_connected') derived.notConnected += 1
-    else derived.failed += 1
+  const count = (outcome: OsqueryOutcome) => results.filter((r) => r.outcome === outcome).length
+  return {
+    matched: results.length,
+    answered: count('answered'),
+    partial: count('partial'),
+    notConnected: count('not_connected'),
+    failed: count('failed'),
+    queriedAt,
   }
-  return derived
 }
 
 /**
@@ -238,15 +252,16 @@ export function parseOsqueryResults(data: unknown): OsqueryStewardResult[] {
   return parseOsqueryResponse(data).results
 }
 
-/** Not reached and failed are their own kinds; an answer is 'rows' or 'none' by row count. */
+/** Partial, not reached and failed are their own kinds; a whole answer is 'rows' or 'none' by row count. */
 export function resultKind(result: OsqueryStewardResult): OsqueryResultKind {
   if (result.outcome === 'not_connected') return 'unreached'
   if (result.outcome === 'failed') return 'err'
+  if (result.outcome === 'partial') return 'partial'
   return result.rows.length > 0 ? 'rows' : 'none'
 }
 
 export function tallyResults(results: OsqueryStewardResult[]): OsqueryTally {
-  const tally: OsqueryTally = { total: results.length, rows: 0, none: 0, unreached: 0, err: 0 }
+  const tally: OsqueryTally = { total: results.length, rows: 0, partial: 0, none: 0, unreached: 0, err: 0 }
   for (const r of results) tally[resultKind(r)] += 1
   return tally
 }
@@ -304,10 +319,10 @@ export function useOsqueryCatalog(): UseOsqueryCatalogResult {
 /**
  * Why a query did not return results: the controller rejected the selector (400),
  * the tenant is outside the caller's subtree (403), fleet query is not configured
- * (503), the passkey tap was cancelled (401 handed back by apiFetch), or any
- * other failure.
+ * (503), too many live queries run on the controller (503 LIVE_QUERY_BUSY), the
+ * passkey tap was cancelled (401 handed back by apiFetch), or any other failure.
  */
-export type OsqueryFailureKind = 'rejected' | 'forbidden' | 'unavailable' | 'cancelled' | 'error'
+export type OsqueryFailureKind = 'rejected' | 'forbidden' | 'unavailable' | 'busy' | 'cancelled' | 'error'
 
 export class OsqueryRequestError extends Error {
   readonly kind: OsqueryFailureKind
@@ -333,6 +348,14 @@ function failureKind(status: number): OsqueryFailureKind {
   }
 }
 
+/** Tells the two meanings of a 503 apart; a body without an error code is 'unavailable'. */
+async function responseFailureKind(response: Response): Promise<OsqueryFailureKind> {
+  const kind = failureKind(response.status)
+  if (kind !== 'unavailable') return kind
+  const body = (await response.json().catch(() => null)) as { error?: { code?: unknown } } | null
+  return body?.error?.code === 'LIVE_QUERY_BUSY' ? 'busy' : kind
+}
+
 export async function runOsqueryQuery(input: OsqueryRequest): Promise<OsqueryResponse> {
   let response: Response
   try {
@@ -349,7 +372,7 @@ export async function runOsqueryQuery(input: OsqueryRequest): Promise<OsqueryRes
     throw new OsqueryRequestError('error', `POST ${queryPath} — request failed`)
   }
   if (!response.ok) {
-    throw new OsqueryRequestError(failureKind(response.status), `POST ${queryPath} — ${response.status}`)
+    throw new OsqueryRequestError(await responseFailureKind(response), `POST ${queryPath} — ${response.status}`)
   }
   try {
     return parseOsqueryResponse(unwrapEnvelope<unknown>(await response.json()))

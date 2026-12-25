@@ -1482,6 +1482,30 @@ When a rolling batch job runs, the `DnaRoleQuorumChecker` partitions the fleet s
 
 Stewards without a `cluster_role` are placed freely into available slots alongside role-bearing stewards, filling up to the requested batch size.
 
+### Live Query Stream
+
+In normal mode the steward opens the `OsqueryQuery` stream after the control plane is connected
+and keeps it open (`features/steward/client/osquery_stream.go`). The controller sends queries on
+it. The steward checks each one itself, runs it with the installed osquery bundle and, while the
+stream lives, sends exactly one answer. One query runs at a time; a second one gets `BUSY` at once,
+and so does a query after 30 in one minute. A request has 9 seconds from its receipt to its answer.
+
+- **Start:** before the first stream the steward removes the work folders that a crashed run left.
+
+- **Reconnect:** a stream that ends is opened again with the back-off of the other client loops
+  (1 second, doubled, at most 60 seconds). The count starts again after a stream that stayed up. A
+  controller that does not know the stream is asked again at the slowest pace.
+- **Flood:** more than 120 requests in one minute, refused ones included, end the stream with one
+  warning in the log. The steward opens it again at the slowest pace.
+- **End:** `Disconnect` and the change to report-only mode stop a running query and close the
+  stream. A steward in report-only mode never opens it. The change to report-only cancels the query
+  first and waits for its process only after every other step is done, so a query that hangs
+  cannot delay a lockdown. `Disconnect` waits for it at most until its own time limit.
+- **Panic:** a panic in a query becomes one `FAILED` answer and a health reason of the component
+  `osquery_stream`. The next query without a panic clears the reason.
+
+[The osquery module](modules/osquery.md) describes the check, the limits and the outcomes.
+
 ### Live Telemetry Snapshots (#2763 / #2764 / epic #2738)
 
 For the Web UI live-operations ("task manager") view, the steward exposes an
@@ -1732,7 +1756,7 @@ file content or token.
 | The stored identity or clone marker cannot be read, or the device key becomes unusable | With a registration token and a compile-baked or install-pinned trust source, re-keys and registers as a new device naming the old one. Without a token, it logs, retries and keeps the stored identity | `identity.broken_trust` after the re-key; `client_cert.device_key_unusable` for an unusable key | Link or ban the locked new identity; or supply a token |
 | The client certificate renewal fails | Renews when less than the greater of 25% of its lifetime or 7 days remains, or when no valid client certificate is left; the check runs every 10 min plus up to 1 min jitter, and after a wake from sleep. Failure retries with a backoff of 1 min doubling to a 10 min cap, never from a weaker credential, and re-dials on the same connection after success | `client_cert.renewal_failed` | Check controller reachability and the tenant refresh policy |
 | The controller refuses the identity mid-session | Re-admits in process with the device key. A refusal is retried every hour and a request queued for an operator is polled every 15 s; an approved credential is stored, the steward's signing certificates are replaced with the one in the response when it carries one (same check as a pushed certificate), and the same client re-dials its control and data connections with the new certificate and fetches its configuration (a report-only steward re-dials the control connection only). The control connection re-dial after an approval does not wait for the end of a reconnect wait that was already running: it starts after the first, short backoff interval. A fetch that gets no answer ends and is repeated, three attempts in all; a data connection that was not established is dialed again for that. A failed replacement is logged, keeps the previous signing certificates and does not stop the reconnect. The stored CA, server certificate, transport address and identity stay as they are | `identity.refused` | Approve the queued refresh (`cfg steward refresh approve`) or leave the refusal in place |
-| A long-running component panics | The panic is contained and logged with a sanitized value and stack; the loop continues. The next clean iteration clears the reason | `panic` under the component name (`heartbeat`, `convergence`, `dna_refresh`, `config_refetch`, `on_connect_sync`, `command_handler`, `event_emitter`, `telemetry_stream`) with the message `<component> recovered from a panic` | Report the recurring component; the panic value never leaves the host |
+| A long-running component panics | The panic is contained and logged with a sanitized value and stack; the loop continues. The next clean iteration clears the reason | `panic` under the component name (`heartbeat`, `convergence`, `dna_refresh`, `config_refetch`, `on_connect_sync`, `command_handler`, `event_emitter`, `telemetry_stream`, `osquery_stream`) with the message `<component> recovered from a panic` | Report the recurring component; the panic value never leaves the host |
 | The steward runs under a non-default account that lacks rights the default account has | Runs, reports the missing rights and never claims compliance it cannot establish | `account.insufficient_rights` (component `run_account`; status `degraded`) | Run the steward as SYSTEM or root, or grant the listed rights |
 | The Windows service exits with a failure | The service manager restarts it; see [Windows Service Recovery](#windows-service-recovery-and-launcher-backoff) | None; the controller sees a heartbeat gap | None |
 | The launcher cannot start or keep the steward running | It never exits on a fault: it logs to stderr, backs off and retries | None; the controller sees a heartbeat gap | Fix the named fault (missing binary, unreadable version state) |
@@ -1864,7 +1888,7 @@ replacement does not strand a locked host.
 |------|--------------------|
 | Heartbeat (status `error` plus the reasons) | Convergence loop, config executor and monitors |
 | DNA inventory, **host facts only** (no module DNA, no osquery source, nothing from the module cache) | Every pull: config, module bundles, bulk transfer and the initial credential |
-| Log and event emitter, so local log output leaves the host; its queue is memory-only and nothing is written to disk | Command subscription, on-connect sync, data plane session, offline-queue drain |
+| Log and event emitter, so local log output leaves the host; its queue is memory-only and nothing is written to disk | Command subscription, on-connect sync, data plane session, live query stream, offline-queue drain |
 | Revocation-manifest refresh for operator tools | Every inbound payload other than `TamperState`, `RepairRequest` and `Command` (dropped and counted) |
 | Operator commands, inline scripts, library-script runs a person signed for that exact run, and the remote shell, verified [only against the baked root](#operator-tools-on-a-locked-steward) | Library scripts without a person's signature over the run (a schedule, an event or a grant run) |
 
