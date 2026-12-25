@@ -537,7 +537,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A workflow step that runs another workflow and waits for it (`workflow`, `error_workflow` and every
   `composite` strategy) ends only after that run has ended, also when a timeout or a failed component
   cancels it (Epic #6900). It returned at the cancel, so the cancelled run could still be going while
-  the next step ran. A cancelled run also leaves a debugger breakpoint it waits at.
+  the next step ran. A run cancelled at a debugger breakpoint also ends, and the step it was paused on
+  does not run.
 - Cancelling a run frees the device for its next command (Issue #7439). The device's next queued
   command is now sent within one dispatcher poll interval (30 seconds by default) after the cancel, on
   a single controller and on a cluster, whichever node served the cancel. The same holds after the

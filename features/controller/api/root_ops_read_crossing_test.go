@@ -347,9 +347,9 @@ func TestRunList_TenantParameter(t *testing.T) {
 }
 
 // TestRunList_TenantParameterRecordsGrantUse: reading a client tenant's run list by name
-// under an MSP's grant tells the MSP who read it, once for each caller: a root-scoped
-// operator, and an API key and an account bound to the root tenant. A read that needs no
-// grant records none.
+// under an MSP's grant tells the MSP who read it, and whether that was a person or an API
+// client, once for each caller: a root-scoped operator, and an API key and an account
+// bound to the root tenant. A read that needs no grant records none.
 func TestRunList_TenantParameterRecordsGrantUse(t *testing.T) {
 	f := setupOpsReadFixture(t)
 	ctx := context.Background()
@@ -365,22 +365,32 @@ func TestRunList_TenantParameterRecordsGrantUse(t *testing.T) {
 		f.server.handleListRuns(rec, caller(httptest.NewRequest(http.MethodGet, "/x?tenant="+tenantID, nil), nil))
 		return rec
 	}
-	recorded := func() []any {
+	type usedBy struct {
+		actor    any
+		userType business.AuditUserType
+	}
+	recorded := func() []usedBy {
 		require.NoError(t, f.server.auditManager.Flush(ctx))
 		entries, err := f.server.auditManager.QueryEntries(ctx, &business.AuditFilter{TenantID: opsMSP})
 		require.NoError(t, err)
-		actors := []any{}
+		uses := []usedBy{}
 		for _, e := range entries {
 			if e.Action == auditActionCrossingGrantUsed {
-				actors = append(actors, e.Details["actor"])
+				uses = append(uses, usedBy{e.Details["actor"], e.UserType})
 			}
 		}
-		return actors
+		return uses
 	}
 	operator := boundRootOperator("ops-run-grant")
 	callers := map[string]opsCaller{operator.ID: rootOperatorCaller(operator)}
+	want := []usedBy{{operator.ID, business.AuditUserTypeHuman}}
 	for _, p := range rootTenantCallers() {
 		callers[p.ID] = inRootTenant(p)
+		userType := business.AuditUserTypeAPI
+		if p.AccountBound {
+			userType = business.AuditUserTypeHuman
+		}
+		want = append(want, usedBy{p.ID, userType})
 	}
 	for id, caller := range callers {
 		assertCrossingChallenge(t, list(caller, opsClient), opsMSP)
@@ -394,12 +404,10 @@ func TestRunList_TenantParameterRecordsGrantUse(t *testing.T) {
 	}
 	assert.Empty(t, recorded(), "none of these reads used the grant")
 
-	want := []any{}
 	for id, caller := range callers {
 		for range 2 {
 			assert.Equal(t, []string{"run-client"}, listIDs(t, list(caller, opsClient), "run_id"), id)
 		}
-		want = append(want, id)
 	}
-	assert.ElementsMatch(t, want, recorded(), "one entry for each caller the grant admitted")
+	assert.ElementsMatch(t, want, recorded(), "one entry for each caller the grant admitted, with its kind of user")
 }
