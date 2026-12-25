@@ -2296,7 +2296,10 @@ script text is never changed); no API key reaches the device. The steward sends 
     origin beside it in the execution payload and the approval checkpoint, never in an
     execution read (it can name a trigger's owner and the tenant holding a trigger or
     grant). The execution payload is written without the origin's run signature, which
-    names the parameter values of the run (Issue #7273).
+    names the parameter values of the run (Issue #7273). The controller also removes that
+    signature from the execution records that are already stored, finished ones included.
+    It does this in the background: at start, then every hour, and 5 minutes after a pass
+    that failed (see [Run Signatures in Stored Executions](storage-architecture.md#run-signatures-in-stored-executions)).
   - *Revoked.* The trigger is disabled, deleted, revoked with its owner's set-up
     (`owner_access_revoked`, below) or set up again (claimed, by its owner or anyone
     else, or its set-up updated, or deleted and created again under the same id:

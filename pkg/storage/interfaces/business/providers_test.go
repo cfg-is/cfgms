@@ -21,6 +21,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -892,4 +893,30 @@ func newContractDatabaseTriggerStoreOrSkip(t *testing.T) business.TriggerStore {
 	})
 	require.NoError(t, err)
 	return store
+}
+
+// TestWorkflowExecutionStoreContract_Cleanup runs the shared
+// WorkflowExecutionCleanupStore contract against every provider that implements it.
+func TestWorkflowExecutionStoreContract_Cleanup(t *testing.T) {
+	t.Run("sqlite", func(t *testing.T) {
+		store, err := (&sqlite.SQLiteProvider{}).CreateWorkflowExecutionStore(
+			map[string]interface{}{"path": filepath.Join(t.TempDir(), "executions.db")})
+		require.NoError(t, err)
+		business.WorkflowExecutionCleanupStoreContract(t, store)
+	})
+	t.Run("database", func(t *testing.T) {
+		newContractDatabaseStewardStoreOrSkip(t)
+		port := 5432
+		if p, err := strconv.Atoi(os.Getenv("CFGMS_TEST_DB_PORT")); err == nil {
+			port = p
+		}
+		provider := &database.DatabaseProvider{}
+		t.Cleanup(func() { _ = provider.Close() })
+		store, err := provider.CreateWorkflowExecutionStore(map[string]interface{}{
+			"host": "localhost", "port": port, "database": "cfgms_test", "username": "cfgms_test",
+			"password": os.Getenv("CFGMS_TEST_DB_PASSWORD"), "sslmode": "disable",
+		})
+		require.NoError(t, err)
+		business.WorkflowExecutionCleanupStoreContract(t, store)
+	})
 }
