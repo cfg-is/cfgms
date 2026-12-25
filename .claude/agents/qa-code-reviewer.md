@@ -2,6 +2,8 @@
 name: qa-code-reviewer
 description: Review code changes for test quality and production reliability. Rejects mocks, skipped tests, and hacky workarounds. Code review specialist for the story-complete review team.
 model: sonnet
+experimental:
+  cacheTtl: 5m
 tools: Read, Grep, Glob, Bash
 ---
 
