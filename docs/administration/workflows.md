@@ -663,9 +663,24 @@ Otherwise it confirms the matched stewards (`--yes` for more than one), runs
 the workflow at that exact version with `--target` as `targets` and each `--param` as
 `param_<name>`, waits at most a minute for the execution to name its run, and
 prints the run ID. `cfg steward run-status`, `run-result` and `run-cancel` then read and
-cancel that run as any other; `run-status` also names the workflow execution. `--target`
+cancel that run as any other; `run-status` also names the workflow execution. For a
+person's signed run now, `run-status` and `run-result` (above its job table) print
+`Signed by <account> with a passkey` (a WebAuthn signature) or `Signed by <account> with a
+certificate` (an X.509 signature), and the web run detail shows the same line; neither shows
+such a line for any other run. `--target`
 selects devices inside the run tenant only; name a child tenant with `--tenant`, never
-in the selector. When more than one library of the run tenant's chain holds the script id,
+in the selector. The run tenant is the tenant the controller names on the state read
+(`run_tenant`): the `--tenant` tenant, otherwise the caller's own. The preview, the
+confirm count, the stewards `cfg` signs for and the `--json` entries are that tenant's
+stewards only. Matched stewards of other tenants are left out: `cfg` prints on stderr how
+many, and that `--tenant <tenant>` runs the script there. When no steward of the run
+tenant matches, `cfg` refuses before anything runs, with the same hint. A device of
+another tenant that `--target` names by id (`id:`, or a bare steward ID) is not left
+out: the controller refuses a run that names one, so `cfg` refuses it before the confirm
+and before anything runs, says how many named devices belong to another tenant, and that
+`--tenant <tenant>`, or leaving them out of `--target`, runs it. Against a controller
+that does not name the run tenant, `cfg` filters and refuses only with `--tenant`, on the
+value as given. When more than one library of the run tenant's chain holds the script id,
 the read is refused (`409` `WORKFLOW_NAME_AMBIGUOUS`): `cfg` prints the holders and the
 `--origin <tenant>` that picks one, and nothing runs. `--origin` is sent on the read and on
 the run. `--skip-offline` is not available for a library script. `cfg` signs the run before

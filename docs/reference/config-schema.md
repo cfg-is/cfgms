@@ -531,7 +531,7 @@ acts on each key.
 | `steward` | object | see [`steward`](#steward-section) | **required** | steward | Steward identity and runtime settings |
 | `resources` | list[object] | `[]` | **required** | steward | Resources to manage (an empty list is valid for a controller-connected steward) |
 | `modules` | map[string]string | `{}` | optional | steward | Custom module paths: `module_name: /path/to/binary` |
-| `required_modules` | list[object] | `[]` | optional | controller | Module bundles that must be present and approved in the controller cache before this cfg can be deployed (`features/controller/modules/resolution/resolution.go` `ResolveCfgRequiredModules`). Each entry is a [`RequiredModule`](#required_modules-entries). |
+| `required_modules` | list[object] | `[]` | optional | controller, steward | Module bundles that must be present and approved in the controller cache before this cfg can be deployed (`features/controller/modules/resolution/resolution.go` `ResolveCfgRequiredModules`). The steward gets the list with its configuration and installs what it does not have. Each entry is a [`RequiredModule`](#required_modules-entries). |
 
 #### `required_modules[]` entries
 
