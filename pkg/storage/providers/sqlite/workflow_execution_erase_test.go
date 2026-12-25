@@ -44,6 +44,7 @@ func TestWorkflowExecutions_ReplacedErrorTextsMarkTheFileForCompaction(t *testin
 				`{"error":"` + marker + `x`,
 			}, []string{
 				`{"error":"unable to parse expression as written: x"}`,
+				`{"error":"template render error in step text: x"}`,
 				`{"error":null,"step_results":null}`,
 				`{"step_results":{"a":{"output":{"error":"` + marker + `x"}}}}`,
 				`{"step_results":{"a":"` + marker + `x"}}`,
