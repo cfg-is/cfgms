@@ -148,6 +148,13 @@ func maskTerminalControls(s, keep string) string {
 	}, s)
 }
 
+// sanitizeTerminal is s for one line of output: every character that drives the terminal
+// is replaced by '?', and so is a newline or a tab, so the text of a steward or of the
+// controller can neither start an escape sequence nor forge a line or a column.
+func sanitizeTerminal(s string) string {
+	return strings.NewReplacer("\n", "?", "\t", "?").Replace(maskTerminalControls(s, ""))
+}
+
 // writeTerminalSafeJSON writes v as indented JSON. encoding/json leaves DEL, the C1
 // controls and the bidirectional controls as they are; they are written as \u escapes, so
 // the document holds the same strings and nothing in it drives a terminal.
