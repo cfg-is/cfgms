@@ -79,6 +79,7 @@ func contractBaseMiddleware(s *Server) []contractMiddleware {
 		{"corsMiddleware", s.corsMiddleware},
 		{"contentTypeMiddleware", s.contentTypeMiddleware},
 		{"relayRouteGuard", s.relayRouteGuard},
+		{"changeGateMiddleware", s.changeGateMiddleware},
 	}
 }
 

@@ -40,15 +40,12 @@ type storedIdentityFixture struct {
 	controller   *cert.Manager
 	caPEM        string
 	stewardID    string
+	server       *cert.Certificate
 }
 
 func newStoredIdentityFixture(t *testing.T, transportAddress string) *storedIdentityFixture {
 	t.Helper()
-	controller, err := cert.NewManager(&cert.ManagerConfig{
-		StoragePath: t.TempDir(),
-		CAConfig:    &cert.CAConfig{Organization: "CFGMS Reconnect Test CA", Country: "US", ValidityDays: 30},
-	})
-	require.NoError(t, err)
+	controller, server := newPooledCA(t)
 	caPEM, err := controller.GetCACertificate()
 	require.NoError(t, err)
 
@@ -57,11 +54,12 @@ func newStoredIdentityFixture(t *testing.T, transportAddress string) *storedIden
 		controller:   controller,
 		caPEM:        string(caPEM),
 		stewardID:    "steward-reconnect-test",
+		server:       server,
 	}
-	clientCert, err := controller.GenerateClientCertificate(&cert.ClientCertConfig{
+	clientCert := issueStewardCert(t, controller, &cert.ClientCertConfig{
 		CommonName: f.stewardID, ClientID: f.stewardID, ValidityDays: 30,
 	})
-	require.NoError(t, err)
+	seedPooledCA(t, f.certStoreDir)
 	require.NotNil(t, buildClientCertManagerAtPath(f.certStoreDir, string(clientCert.CertificatePEM),
 		string(clientCert.PrivateKeyPEM), "", logging.NewLogger("error")))
 
@@ -80,13 +78,8 @@ func newStoredIdentityFixture(t *testing.T, transportAddress string) *storedIden
 	return f
 }
 
-func (f *storedIdentityFixture) serverCert(t *testing.T) *cert.Certificate {
-	t.Helper()
-	c, err := f.controller.GenerateServerCertificate(&cert.ServerCertConfig{
-		CommonName: "localhost", DNSNames: []string{"localhost"}, IPAddresses: []string{"127.0.0.1"}, ValidityDays: 30,
-	})
-	require.NoError(t, err)
-	return c
+func (f *storedIdentityFixture) serverCert(*testing.T) *cert.Certificate {
+	return f.server
 }
 
 func (f *storedIdentityFixture) identityBytes(t *testing.T) []byte {
@@ -120,18 +113,26 @@ func unusedUDPAddr(t *testing.T) string {
 	return addr
 }
 
+// shortAdmissionWindow shortens only the admission window for the test. A test
+// controller that admits a steward sends nothing on connect, so the steward waits
+// the whole window before it counts as admitted.
+func shortAdmissionWindow(t *testing.T) {
+	t.Helper()
+	prev := storedIdentityAdmissionWindow
+	storedIdentityAdmissionWindow = time.Second
+	t.Cleanup(func() { storedIdentityAdmissionWindow = prev })
+}
+
 // fastReconnectTimings shortens the stored-identity connect budget and admission
 // window for the test. An address that cannot be reached fails fast through
 // refusedQUICAddr, so a budget of this size is spent on retries, not on one
 // handshake that has to time out.
 func fastReconnectTimings(t *testing.T) {
 	t.Helper()
-	prevBudget, prevWindow := storedIdentityConnectBudget, storedIdentityAdmissionWindow
+	shortAdmissionWindow(t)
+	prev := storedIdentityConnectBudget
 	storedIdentityConnectBudget = 1500 * time.Millisecond
-	storedIdentityAdmissionWindow = time.Second
-	t.Cleanup(func() {
-		storedIdentityConnectBudget, storedIdentityAdmissionWindow = prevBudget, prevWindow
-	})
+	t.Cleanup(func() { storedIdentityConnectBudget = prev })
 }
 
 // refusedQUICAddr returns the address of a real QUIC listener that refuses every
@@ -402,6 +403,7 @@ func TestStoredIdentityReconnect_NoRegistrationOnFallback(t *testing.T) {
 }
 
 func TestStoredIdentityReconnect_FetchesRevocationManifestFromControllerURL(t *testing.T) {
+	shortAdmissionWindow(t)
 	unsetHTTPSEnv(t)
 	f := newStoredIdentityFixture(t, "placeholder")
 	liveAddr, _ := f.startAcceptingController(t)
