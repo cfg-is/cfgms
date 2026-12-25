@@ -1748,34 +1748,13 @@ func (e *Engine) waitForDebugCommands(session *DebugSession, execution *Workflow
 	for {
 		select {
 		case command := <-session.stepChan:
-			switch command.Action {
-			case DebugActionContinue:
-				// Resume normal execution
-				execution.SetStatus(StatusRunning)
-				session.mutex.Lock()
-				session.Status = DebugStatusActive
-				session.mutex.Unlock()
+			if applyDebugCommand(session, execution, command) {
 				return
-			case DebugActionStep:
-				// Execute next step and pause again
-				execution.SetStatus(StatusRunning)
-				session.mutex.Lock()
-				session.Status = DebugStatusStepping
-				session.mutex.Unlock()
-				return
-			case DebugActionStop:
-				// Stop execution
-				execution.Cancel()
-				return
-			case DebugActionUpdateVariables:
-				// Apply variable updates
-				if command.VariableUpdates != nil {
-					for varName, value := range command.VariableUpdates {
-						execution.SetVariable(varName, value)
-					}
-				}
 			}
 		case <-session.Context.Done():
+			return
+		case <-execution.Context.Done():
+			// A cancelled run leaves the breakpoint: the step that started it waits for its end.
 			return
 		case <-time.After(100 * time.Millisecond):
 			// Check if execution status changed externally
@@ -1784,6 +1763,35 @@ func (e *Engine) waitForDebugCommands(session *DebugSession, execution *Workflow
 			}
 		}
 	}
+}
+
+// applyDebugCommand applies one debugger command to a run paused at a breakpoint and
+// reports whether the run leaves the breakpoint.
+func applyDebugCommand(session *DebugSession, execution *WorkflowExecution, command DebugStepControl) bool {
+	leaveAs := func(status DebugStatus) bool {
+		execution.SetStatus(StatusRunning)
+		session.mutex.Lock()
+		session.Status = status
+		session.mutex.Unlock()
+		return true
+	}
+	switch command.Action {
+	case DebugActionContinue:
+		// Resume normal execution
+		return leaveAs(DebugStatusActive)
+	case DebugActionStep:
+		// Execute next step and pause again
+		return leaveAs(DebugStatusStepping)
+	case DebugActionStop:
+		// Stop execution
+		execution.Cancel()
+		return true
+	case DebugActionUpdateVariables:
+		for varName, value := range command.VariableUpdates {
+			execution.SetVariable(varName, value)
+		}
+	}
+	return false
 }
 
 // generateExecutionID generates a unique execution ID.

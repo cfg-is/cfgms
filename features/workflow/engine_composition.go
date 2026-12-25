@@ -144,10 +144,19 @@ func applyNestedOutputMappings(logger *logging.ModuleLogger, mappings map[string
 	}
 }
 
+// awaitExecution waits until execution, a run a step started under ctx, has ended, and
+// returns ctx's error when ctx ended before that. The end of ctx cancels the run, but the
+// wait goes on until the run has stopped: the step holds the branch its run uses, so
+// returning earlier would leave the run going past the step, beside whatever starts next.
+func awaitExecution(ctx context.Context, execution *WorkflowExecution) error {
+	<-execution.Done
+	return ctx.Err()
+}
+
 // executeNestedWorkflowSync executes a nested workflow synchronously
 //
 // ExecuteWorkflow only starts an execution, so this waits for the nested
-// execution to finish (or the context to end) before returning: the caller maps
+// execution to finish before returning: the caller maps
 // the nested outputs and propagates its failure (Issue #4638). It previously
 // returned at once, so outputs were read before the nested workflow ran, its
 // failure never reached the caller, and a timeout's deferred cancel stopped the
@@ -165,13 +174,8 @@ func (e *Engine) executeNestedWorkflowSync(ctx context.Context, workflow Workflo
 		return nil, err
 	}
 
-	select {
-	case <-execution.Done:
-	case <-execCtx.Done():
-		if execution.Cancel != nil {
-			execution.Cancel()
-		}
-		return execution, execCtx.Err()
+	if err := awaitExecution(execCtx, execution); err != nil {
+		return execution, err
 	}
 	if execution.GetStatus() != StatusCompleted {
 		return execution, fmt.Errorf("nested workflow '%s' %s: %s", workflow.Name, execution.GetStatus(), execution.GetError())
@@ -603,16 +607,7 @@ func (e *Engine) executeErrorWorkflowSync(ctx context.Context, workflow Workflow
 		return nil, err
 	}
 
-	// Block until the workflow goroutine signals completion or the context expires.
-	select {
-	case <-execution.Done:
-		return execution, nil
-	case <-execCtx.Done():
-		if execution.Cancel != nil {
-			execution.Cancel()
-		}
-		return execution, execCtx.Err()
-	}
+	return execution, awaitExecution(execCtx, execution)
 }
 
 // executeErrorWorkflowAsync executes an error workflow asynchronously
@@ -921,13 +916,7 @@ func (e *Engine) executeComponentSync(ctx context.Context, workflow Workflow, pa
 		return nil, err
 	}
 
-	// Block until the workflow goroutine signals completion or the context expires.
-	select {
-	case <-execution.Done:
-		return execution, nil
-	case <-ctx.Done():
-		return execution, ctx.Err()
-	}
+	return execution, awaitExecution(ctx, execution)
 }
 
 // executeComponentAsync executes a component workflow asynchronously
