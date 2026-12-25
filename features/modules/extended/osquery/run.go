@@ -104,6 +104,12 @@ var errEnough = errors.New("osquery: answer limit reached")
 const (
 	// pollInterval is how often the use of the process is measured.
 	pollInterval = 100 * time.Millisecond
+	// exitGrace bounds the wait for the end of a process that cannot be measured any
+	// more. A process that ends can refuse the measurement before the system reports
+	// its end: it still has to give back its memory and files.
+	exitGrace = time.Second
+	// exitPoll is how often that end is looked for.
+	exitPoll = 5 * time.Millisecond
 	// maxStderrBytes is how much of stderr is kept to tell a memory failure.
 	maxStderrBytes = 4096
 	// pipeWaitDelay bounds the wait for stderr after the process ended.
@@ -436,7 +442,7 @@ func (w *watch) loop(ctx context.Context, limits Limits) {
 			w.stop(context.Cause(ctx))
 			return
 		case <-tick.C:
-			if err := checkUsage(w.guard, limits); err != nil {
+			if err := checkUsage(ctx, w.guard, limits); err != nil {
 				w.stop(err)
 				return
 			}
@@ -467,17 +473,37 @@ func (w *watch) finish() error {
 }
 
 // checkUsage compares the measured use of the process with the limits.
-func checkUsage(guard *processGuard, limits Limits) error {
+func checkUsage(ctx context.Context, guard *processGuard, limits Limits) error {
 	memory, written, err := guard.usage()
 	switch {
-	case err != nil && guard.exited():
-		return nil // it ended between two polls
 	case err != nil:
-		return fmt.Errorf("%w: %w", ErrLimitNotApplied, err)
+		return awaitExit(ctx, guard.exited, err)
 	case memory > limits.MemoryBytes:
 		return ErrMemoryLimit
 	case written > limits.writeBudget():
 		return ErrTempLimit
+	}
+	return nil
+}
+
+// awaitExit decides about a process that could not be measured because of
+// measureErr. It returns nil when the process has ended or ends within exitGrace:
+// its exit state then tells why. A process that runs on without a measurement has
+// a limit that is not checked, and one that is still there when ctx ends is stopped
+// for that reason.
+func awaitExit(ctx context.Context, exited func() bool, measureErr error) error {
+	grace := time.NewTimer(exitGrace)
+	defer grace.Stop()
+	poll := time.NewTicker(exitPoll)
+	defer poll.Stop()
+	for !exited() {
+		select {
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case <-grace.C:
+			return fmt.Errorf("%w: %w", ErrLimitNotApplied, measureErr)
+		case <-poll.C:
+		}
 	}
 	return nil
 }

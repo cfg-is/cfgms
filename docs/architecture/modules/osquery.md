@@ -154,6 +154,12 @@ steward removes the folders that a crashed run left before it opens the stream.
 
 The measured sum of the temporary files also counts the output, so its bound is 68 MiB.
 
+A process that cannot be measured any more is killed, and the error says that a limit could not be
+applied. Before that the runner waits up to 1 second for its end, within the time limit: a process that
+is ending can refuse the measurement before the system reports the end, and its exit state then names
+the true reason. During that second the resource limits on Linux and the memory limit of the job object
+on Windows still hold; a limit that is only measured does not.
+
 A request has 9 seconds from its receipt, over the checks, the run and the wait for a killed process,
 so that an answer reaches the controller within its 10 seconds. The process gets less than its 8
 seconds when the checks before it were slow.
