@@ -259,14 +259,19 @@ func finishCompressed(gzWriter *gzip.Writer, dst *os.File, source string) error 
 	if err := dst.Close(); err != nil {
 		return fmt.Errorf("failed to close compressed file: %w", err)
 	}
-	info, err := os.Stat(source)
-	if err != nil {
-		return fmt.Errorf("failed to read the time of the source file: %w", err)
-	}
-	if err := os.Chtimes(dst.Name(), time.Time{}, info.ModTime()); err != nil {
-		return fmt.Errorf("failed to set the time of the compressed file: %w", err)
+	// The entries are complete without it, so a failure does not fail the compression.
+	if err := copyModTime(dst.Name(), source); err != nil {
+		fmt.Printf("Warning: failed to set the time of compressed log file %s: %v\n", dst.Name(), err)
 	}
 	return nil
+}
+
+func copyModTime(path, source string) error {
+	info, err := os.Stat(source)
+	if err != nil {
+		return err
+	}
+	return os.Chtimes(path, time.Time{}, info.ModTime())
 }
 
 // findRelevantLogFiles finds log files that might contain entries within the time range

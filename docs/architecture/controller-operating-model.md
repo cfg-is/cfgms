@@ -1128,7 +1128,9 @@ refused"), which is distinct from the tamper refusal `ErrStewardLockedDown`; ste
 pulls and controller-originated stream requests refuse as the table below describes.
 The controller sends `TamperState{locked}` as each control stream registers and again
 on every transition (restore, return to trusted, entering `tampered`); a lookup error
-is sent as locked. An offline steward learns on its next connect.
+is sent as locked. An offline steward learns on its next connect. For one steward, a node
+finishes one read of the status and the send that follows from it before it starts the
+next, so it never sends a `TamperState` from an older read after one from a newer read.
 
 A restore handled by a node that does not hold the steward's control stream reaches
 the steward through its heartbeats, with no message between the nodes. For a heartbeat

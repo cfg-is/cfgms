@@ -248,6 +248,7 @@ func openProviderOver(t *testing.T, dir, content string, extra map[string]interf
 	var paths []string
 	for i := range 10 {
 		paths = append(paths, putFile(t, dir, logFileName("test", now.Add(time.Duration(i)*time.Second)), content))
+		require.NoError(t, os.Chtimes(paths[i], now, now), "a recent file is not compressed")
 	}
 	p := openProvider(t, dir, extra)
 	require.Contains(t, paths, p.currentFileName())

@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   device's text (other than line ends and tabs) are shown as `?`, and a text longer than 64 KB
   is cut with a line that says so. A script that failed without an exit code (it timed out, for
   example) says that; the web run detail showed `0` for it and now shows no exit code.
+  `cfg steward exec` also shows a bidirectional control in a device's error text as `?`, and its
+  64 KB cut splits no character.
 - A run a person signed names the signer by username beside the account ID, in `cfg steward
   run-status`, `run-result` and the web run detail (Epic #6900). `GET /api/v1/runs/{run_id}`
   carries it as `signed_by_name`, only for the signer and for a caller who may read the account.

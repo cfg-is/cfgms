@@ -128,6 +128,7 @@ func TestStoredErrorInPresentForm(t *testing.T) {
 		"index out of range: 7: unable to parse expression: x":                                                                        "index out of range: unable to parse expression",
 		"a: for loop iteration -7 failed: for loop iteration 48215 failed: boom":                                                      "a: for loop failed: for loop failed: boom",
 		"for loop iteration 7 failed: unable to parse expression: x":                                                                  "for loop failed: unable to parse expression",
+		"index out of range: 7: 5":                    "index out of range",
 		"for loop iteration 48215":                    "for loop failed",
 		"index out of range [7]":                      "",
 		"for loop failed at iteration 2: boom":        "",
@@ -167,6 +168,9 @@ func TestRenderStepString_ErrorNamesTheExpression(t *testing.T) {
 		{"{{ range $i, $v := .zone }}{{ end }}", "can't use"},
 		{"{{ eq .tags .tags }}", "non-comparable type"},
 		{"{{ eq .map .map }}", "non-comparable type"},
+		{`{{ define "part" }}{{ range $a, $b := . }}{{ end }}{{ end }}{{ template "part" .zone }}`, "can't use"},
+		{`{{ define "at <x>: " }}{{ range . }}{{ end }}{{ end }}{{ template "at <x>: " .part }}`, "range can't iterate over"},
+		{`{{ block "a \"part\"" . }}{{ eq .tags .tags }}{{ end }}`, "non-comparable type"},
 		{"{{ eq .text .zone }}", "incompatible types for comparison"},
 		{"{{ index .list .text }}", "cannot index slice/array with type string"},
 		{"{{ .text.name }}", "can't evaluate field name in type"},
@@ -177,7 +181,7 @@ func TestRenderStepString_ErrorNamesTheExpression(t *testing.T) {
 		t.Run(tc.step, func(t *testing.T) {
 			_, err := renderStepString(tc.step, vars)
 			require.Error(t, err)
-			assert.True(t, strings.HasPrefix(err.Error(), templateRenderError+`template: step:1:`), err)
+			assert.True(t, strings.HasPrefix(err.Error(), templateRenderError+`template: `), err)
 			assert.Contains(t, err.Error(), tc.reason)
 			assert.NotContains(t, err.Error(), "48215577")
 

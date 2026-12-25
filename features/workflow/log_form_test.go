@@ -94,6 +94,12 @@ func TestPresentLogForm_ErrorTexts(t *testing.T) {
 		"expression with variables": {full("a: unable to parse expression: value-7781") + olderVariables("value-7781") + olderStack,
 			"WorkflowError: " + from + "a: unable to parse expression" + timestamp + "  Variable State: [removed]_" + logging.SanitizeLogValue(olderStack)},
 		"expression with a timestamp": {full("unable to parse expression: x\n  Timestamp: t\n  Step: value-7781"), "WorkflowError: " + from + "unable to parse expression"},
+		"expression with titles, cut off": {full("unable to parse expression: x\n  Code: A\n  Message: b\n  Timestamp: t\n  Step: value-7781 " + strings.Repeat("p", 900)),
+			"WorkflowError: " + from + "unable to parse expression"},
+		"expression with empty titles, cut off": {full("unable to parse expression: x\n  Code: STEP_EXECUTION_FAILED\n  Message: \n  Timestamp: t\n  Step: value-7781 " + strings.Repeat("p", 1000)),
+			"WorkflowError: " + from + "unable to parse expression"},
+		"expression, cut off behind the head": {full("unable to parse expression: value-7781") + olderVariables(strings.Repeat("value-7781 ", 100)),
+			"WorkflowError: " + from + "unable to parse expression"},
 		"expression with a full error": {full("unable to parse expression: " + olderErrorHead + olderVariables("value-7781")),
 			"WorkflowError: " + from + "unable to parse expression"},
 		"expression with a full error, cut off": {full("unable to parse expression: " + strings.ReplaceAll(olderErrorHead, "step a", strings.Repeat("value-7781 ", 20))),
@@ -171,10 +177,16 @@ func TestPresentLogForm_Fields(t *testing.T) {
 			assert.Equal(t, tc.want, entry.Fields)
 			assert.False(t, PresentLogForm().Entry(&entry), "a second edit changes nothing")
 
-			line := fmt.Sprintf(`{"timestamp":"2026-11-02T10:00:00Z","level":"INFO","message":"%s","fields":{"a":"7781`, message)
-			edited, changed := PresentLogForm().Damaged(line)
+			start := fmt.Sprintf(`{"timestamp":"2026-11-02T10:00:00Z","level":"INFO","message":"%s","fields":{"component":"engine",`, message)
+			field := `"` + olderLogFields[message][0] + `":`
+			edited, changed := PresentLogForm().Damaged(start + field + `"7781`)
 			assert.True(t, changed)
-			assert.Equal(t, strings.TrimSuffix(line, `{"a":"7781`), edited)
+			assert.True(t, strings.HasPrefix(edited, start), edited)
+			assert.NotContains(t, edited, "7781")
+			_, changed = PresentLogForm().Damaged(edited)
+			assert.False(t, changed)
+			_, changed = PresentLogForm().Damaged(start + `"module":"workflow","step":"7781`)
+			assert.False(t, changed, "a line without the older fields")
 		})
 	}
 	for message := range olderLogFields {
@@ -219,6 +231,12 @@ func TestPresentLogForm_EntriesOfOtherModulesStay(t *testing.T) {
 		{"module": 7, "value": "x"},
 		nil,
 	} {
+		line, err := json.Marshal(interfaces.LogEntry{Message: "Mapped output variable", Fields: fields})
+		require.NoError(t, err)
+		if _, named := fields["module"].(string); named {
+			_, changed := PresentLogForm().Damaged(strings.TrimSuffix(string(line), "}"))
+			assert.False(t, changed)
+		}
 		entry := storedEntry(t, "Mapped output variable", fields)
 		before := storedEntry(t, "Mapped output variable", fields)
 		assert.False(t, PresentLogForm().Entry(&entry))
@@ -252,5 +270,31 @@ func TestPresentLogForm_DamagedLine(t *testing.T) {
 		assert.Equal(t, start+want, edited)
 		_, changed = PresentLogForm().Damaged(edited)
 		assert.False(t, changed)
+	}
+}
+
+// An entry can be cut off at any byte, and the next entry can stand on the same line.
+func TestPresentLogForm_LineCutOffAnywhere(t *testing.T) {
+	const next = `{"timestamp":"2026-11-02T10:00:01Z","level":"INFO","message":"older for loop iteration 5512","fields":{"module":"api"}}`
+	for message, fields := range map[string]map[string]interface{}{
+		"Switch case matched":       {"case_value": "7781", "module": "workflow", "switch_value": "7781"},
+		"Mapped output variable":    {"module": "workflow", "value": "7781", "variable": "a"},
+		"Breaking out of for loop":  {"iteration": 7781, "module": "workflow"},
+		"Workflow execution failed": {"error": "for loop iteration 7781 failed: x", "module": "workflow-debug"},
+		"Step failed":               {"error": "WorkflowError: [A] b\n  Variable State:\n    a: 7781\n", "module": "workflow"},
+	} {
+		t.Run(message, func(t *testing.T) {
+			line, err := json.Marshal(interfaces.LogEntry{Message: message, Fields: fields})
+			require.NoError(t, err)
+			for end := range line {
+				edited, _ := PresentLogForm().Damaged(string(line[:end]))
+				require.NotContains(t, edited, "7781")
+				again, changed := PresentLogForm().Damaged(edited)
+				require.False(t, changed, again)
+
+				joined, _ := PresentLogForm().Damaged(string(line[:end]) + next)
+				require.Equal(t, edited+next, joined)
+			}
+		})
 	}
 }

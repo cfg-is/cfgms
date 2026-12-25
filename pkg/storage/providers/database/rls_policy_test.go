@@ -12,6 +12,8 @@ import (
 
 	"github.com/lib/pq"
 	"github.com/stretchr/testify/require"
+
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
 // Issue #4321: rls_update and rls_delete on sessions, steward_records,
@@ -309,6 +311,51 @@ func TestRLSWritePolicy_StewardRecordsTenantMove_IntentionallyAllowed(t *testing
 	require.NoError(t, db.QueryRowContext(context.Background(),
 		`SELECT tenant_id FROM steward_records WHERE id = $1`, id).Scan(&gotTenant))
 	require.Equal(t, rlsWriteTenantB, gotTenant)
+}
+
+// TestRLSWritePolicy_StewardRunAndMove runs RecordRun and UpdateStewardTenant as a role
+// that row-level security applies to: both read the last run in the transaction that
+// writes it, under the tenant of the row.
+func TestRLSWritePolicy_StewardRunAndMove(t *testing.T) {
+	db := getTestDB(t)
+	defer func() { _ = db.Close() }()
+	ctx := context.Background()
+	require.NoError(t, NewDatabaseSchemas().CreateStewardRecordsTable(ctx, db))
+	id := "rls7420-steward-run-" + rlsWriteTenantA
+	rlsSeedStewardRecord(t, db, id, rlsWriteTenantA)
+
+	probe, err := sql.Open("postgres", provisionRLSWriteProbeRole(t, db, []string{"steward_records"}))
+	require.NoError(t, err)
+	defer func() { _ = probe.Close() }()
+	store := &DatabaseStewardStore{db: probe}
+	record := func(tenant string, at time.Time) {
+		t.Helper()
+		applied, err := store.RecordRun(ctx, id, business.StewardRunResult{
+			Status: "ERROR", ReportedAt: at, ReceivedAt: at, ConfigID: business.StewardConfigID(tenant, "c1"),
+			NotApplied: []business.StewardResourceNotApplied{{Resource: "motd", Module: "file", Reason: "no such directory"}}})
+		require.NoError(t, err)
+		require.True(t, applied)
+	}
+	requireNamed := func(tenant string, named int) {
+		t.Helper()
+		rec, err := (&DatabaseStewardStore{db: db}).GetSteward(ctx, id)
+		require.NoError(t, err)
+		require.Equal(t, tenant, rec.TenantID)
+		require.NotNil(t, rec.LastRun)
+		require.Len(t, rec.LastRun.NotApplied, named)
+		require.Equal(t, 1-named, rec.LastRun.NotAppliedOmitted)
+	}
+
+	at := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	record(rlsWriteTenantA, at)
+	requireNamed(rlsWriteTenantA, 1)
+
+	require.NoError(t, store.UpdateStewardTenant(ctx, id, rlsWriteTenantA, rlsWriteTenantB))
+	requireNamed(rlsWriteTenantB, 0)
+	record(rlsWriteTenantA, at.Add(time.Minute))
+	requireNamed(rlsWriteTenantB, 0)
+	record(rlsWriteTenantB, at.Add(2*time.Minute))
+	requireNamed(rlsWriteTenantB, 1)
 }
 
 // TestRLSWritePolicy_StewardRecordsTenantMove_UnauthorizedRefused is the companion

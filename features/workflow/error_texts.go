@@ -14,22 +14,22 @@ const (
 	olderTemplateRenderError = "template render error: "
 )
 
-// numberedErrorTexts are error texts that end with a number of the run, and what stays of
-// them. Text can follow the number. In a line of JSON ">" is written as \u003e.
+// numberedErrorTexts are error texts with a number that the texts written now do not have,
+// and what they are without it. Text can follow the number. In a line of JSON ">" is written as \u003e.
 var numberedErrorTexts = []struct {
 	pattern *regexp.Regexp
 	text    string
 }{
 	{regexp.MustCompile(`for loop iteration -?\d+(?: failed)?`), "for loop failed"},
-	{regexp.MustCompile(`index out of range: -?\d+`), "index out of range"},
+	{regexp.MustCompile(`index out of range(?:: -?\d+)+`), "index out of range"},
 	{regexp.MustCompile(`invalid slice index: -?\d+(?: (?:>|\\u003e) -?\d*)?`), "invalid slice index"},
 }
 
-// openErrorTexts are the error texts whose last part is of any length, so that everything
-// behind them goes: that of an older condition, and those that text/template ends with an
-// operand. The first group that matches is what stays.
+// openErrorTexts are the error texts that end here in the present form: that of an older
+// condition, and those that text/template continues with an operand, in a step's text and
+// in a template that the text defines. The first group that matches is what stays.
 var openErrorTexts = regexp.MustCompile(`(?s)(unable to parse expression): ` +
-	`|(executing \\?"step\\?" at (?:<|\\u003c).*?(?:>|\\u003e): (?:error calling \w+: )?` +
+	`|(executing \\?".*?" at (?:<|\\u003c).*?(?:>|\\u003e): (?:error calling \w+: )?` +
 	`(?:if/with can't use|can't use|range can't iterate over|non-comparable types?)) `)
 
 // withoutErrorNumbers returns text without the numbers of numberedErrorTexts.

@@ -37,7 +37,6 @@ const (
 // The parts of a logged WorkflowError.FullError. Its line breaks are stored as "_".
 var (
 	loggedErrorTimestamp = regexp.MustCompile(`[_\n]  Timestamp: \S+[_\n]  Step: `)
-	loggedErrorMessage   = regexp.MustCompile(`[_\n]  Code: [A-Z_]+[_\n]  Message: `)
 	loggedStackTitle     = regexp.MustCompile(`[_\n]  Stack Trace:[_\n]`)
 	loggedStackFrames    = regexp.MustCompile(`^(?:    \S+\.go:\d+ in \S+\(\)(?:[_\n]|$))*`)
 	loggedOwnFrames      = regexp.MustCompile(`^(?:    \S+\.go:\d+ in github\.com/cfgis/cfgms/\S+\(\)(?:[_\n]|$))*`)
@@ -110,30 +109,27 @@ func fullErrorInPresentForm(text string) string {
 	if !found {
 		return start + head
 	}
-	if !strings.HasPrefix(variables, " "+removedMark) {
+	if !strings.HasPrefix(variables, " "+removedMark) || strings.Contains(variables, variableStateTitle) {
 		variables = " " + removedMark + afterVariables(variables)
 	}
 	return start + head + variableStateTitle + variables
 }
 
-// fullErrorTimestamp returns where the timestamp of the full error text is, which is behind
-// the code and the message, or -1 when that is not certain: what follows an open error text
-// can have the form of a full error itself.
+// fullErrorTimestamp returns where the timestamp of the full error text is, or -1 when that
+// is not certain: a text that was cut off can lack its own, and more than one can stand in
+// the text. The timestamp is behind the open error text, which ends at end.
 func fullErrorTimestamp(text string, end int) int {
 	timestamps := loggedErrorTimestamp.FindAllStringIndex(text, -1)
-	message := loggedErrorMessage.FindStringIndex(text[end:])
-	if len(timestamps) != 1 || message == nil || end+message[1] > timestamps[0][0] ||
-		strings.Count(text, fullErrorStart) != 1 {
+	if strings.HasSuffix(text, truncatedSuffix) || len(timestamps) != 1 || timestamps[0][0] < end {
 		return -1
 	}
 	return timestamps[0][0]
 }
 
 // afterVariables returns what follows the variables in a full error: its details when each
-// is a single word, and its stack trace. A variable can have any text, one that looks like
-// a title too, so the last title counts, and only lines in the form of a detail or a stack
-// frame stay. The last title of a text that was cut off can be that of a variable, so there
-// only frames of CFGMS itself stay.
+// is a single word, and its stack trace. A title can stand in the text more than once: the
+// last one counts, and only lines in the form of a detail or a stack frame stay. A text that
+// was cut off can lack its own last title, so there only frames of CFGMS itself stay.
 func afterVariables(text string) string {
 	frames, end := loggedStackFrames, ""
 	if strings.HasSuffix(text, truncatedSuffix) {
@@ -153,18 +149,52 @@ func afterVariables(text string) string {
 		frames.FindString(text[title[1]:]) + end
 }
 
-// lineInPresentForm shortens a stored line that is no readable entry.
+// loggedModule is the module of an entry in a line of JSON, loggedStart the start of an entry.
+var (
+	loggedModule = regexp.MustCompile(`"module":"([^"]*)"`)
+	loggedStart  = regexp.MustCompile(`\{"timestamp":"`)
+)
+
+// lineInPresentForm shortens a stored line that is no readable entry. An entry that was cut
+// off can have the next one on its line, so each part between the starts of entries is
+// shortened for itself.
 func lineInPresentForm(line string) (edited string, changed bool) {
-	edited = line
-	for message := range olderLogFields {
+	var parts strings.Builder
+	last := 0
+	for _, start := range loggedStart.FindAllStringIndex(line, -1) {
+		parts.WriteString(partInPresentForm(line[last:start[0]]))
+		last = start[0]
+	}
+	parts.WriteString(partInPresentForm(line[last:]))
+	return parts.String(), parts.String() != line
+}
+
+// partInPresentForm shortens a part of a line, except one of another part of the controller.
+func partInPresentForm(line string) string {
+	if module := loggedModule.FindStringSubmatch(line); module != nil && !strings.HasPrefix(module[1], "workflow") {
+		return line
+	}
+	edited := line
+	for message, names := range olderLogFields {
 		if strings.Contains(edited, `"message":"`+message+`"`) {
-			edited = cutFrom(edited, `"fields":`)
+			edited = withoutOlderFields(edited, names)
 		}
 	}
 	edited = cutFrom(edited, variableStateTitle)
 	edited = loggedNumber.ReplaceAllString(edited, "expected integer value")
-	edited = shortErrorText(edited)
-	return edited, edited != line
+	return shortErrorText(edited)
+}
+
+// withoutOlderFields cuts line at the first of the fields names. The fields of an entry are
+// in the order of their names, so the step of a for loop, which now has its name, is behind
+// the others.
+func withoutOlderFields(line string, names []string) string {
+	for _, name := range names {
+		if name != "step" {
+			line = cutFrom(line, `"`+name+`":`)
+		}
+	}
+	return line
 }
 
 // cutFrom returns text up to and with title.
