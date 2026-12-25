@@ -179,7 +179,7 @@ A steward whose stored identity cannot reconnect re-admits with its device ident
 
 Issues a single-use nonce (60 s) for the device.
 
-**Response:** `200 {"nonce": "<base64url>", "server_ts": <unix nanoseconds>, "expires_in": 60}`. `403` revoked device, `404` unknown device.
+**Response:** `200 {"nonce": "<base64url>", "server_ts": <unix nanoseconds>, "expires_in": 60}`. `403` revoked or deregistered steward (no nonce is issued), `404` unknown device.
 
 #### POST /api/v1/stewards/{device_id}/refresh/complete
 
@@ -190,7 +190,7 @@ Submits the proof and a CSR over a fresh keypair generated on the steward.
 **Response:**
 - `200` — issued now (tenant policy `auto_accept`): `client_cert`, `ca_cert`, `issuer_chain`, `signing_cert` (the current signing certificate followed by its own issuer chain), `server_cert` (the same certificate alone), `steward_id`, `tenant_id`, `transport_address`. No private key is ever returned.
 - `202` — queued for approval: `{"status": "queued", "pending_id": "..."}`. A new request from the same device supersedes its open one.
-- `401` bad or expired proof, `403` revoked or refused by policy, `404` unknown device.
+- `401` bad or expired proof, `403` revoked or deregistered steward (whatever the tenant policy says) or refused by policy, `404` unknown device.
 
 #### POST /api/v1/stewards/{device_id}/refresh/claim
 
@@ -201,10 +201,12 @@ Collects the outcome of a queued request, with a fresh challenge's proof. The ap
 **Response:**
 - `200` — approved: the same certificate bundle as `/refresh/complete`'s `200`. Delivered exactly once; the entry is then `claimed`.
 - `202` — still pending.
-- `401` bad or expired proof, `403` rejected or revoked.
-- `404` — unknown, expired, already claimed, or belonging to another device: the steward files a new request. A `200` lost in transit therefore costs one more approval under `require_approval`.
+- `401` bad or expired proof, `403` rejected request, or revoked or deregistered steward.
+- `404` — unknown, expired, already claimed, belonging to another device, or signed for another steward (the device registered again since): the steward files a new request. A `200` lost in transit therefore costs one more approval under `require_approval`.
 
-Operators approve or reject queued requests with `cfg steward refresh list|approve|reject` (`/api/v1/stewards/refresh/pending`, `/api/v1/stewards/refresh/{pending_id}/approve|reject`).
+Operators approve or reject queued requests with `cfg steward refresh list|approve|reject` (`/api/v1/stewards/refresh/pending`, `/api/v1/stewards/refresh/{pending_id}/approve|reject`). An approval answers `403` when the steward is revoked or deregistered, and `409` when the request is no longer `pending`, or was made by an earlier steward of the device before it registered again; neither delivers a certificate. A decommission sets the `pending` and `approved` requests of the steward's device to `expired`.
+
+Each `403` for a revoked or deregistered steward writes an audit event (`refresh_challenge_rejected`, `refresh_rejected`, `refresh_claim_rejected` or `refresh_admin_approve_rejected`) whose `reason` is `revoked` or `deregistered`. The device of a deregistered steward can enroll again with a registration token (`POST /api/v1/register`); it is then a new steward. With an unchanged device key it needs a token that it has not used before: a token it used answers `409`.
 
 Each item in the `GET /api/v1/stewards/refresh/pending` array carries `hostname`, the steward-reported hostname for `device_id` resolved within the entry's own tenant. It is an empty string when the device is unknown, and is untrusted text.
 
@@ -1626,6 +1628,10 @@ registration to a tenant. Root callers may provision for any steward, subject to
 tenant-crossing boundary (see [Tenant Scope](#tenant-scope)) for every existing steward
 the certificate would name.
 
+**Steward status:** a request whose `steward_id` or `common_name` names a revoked or
+deregistered steward is refused with `409 STEWARD_NOT_ACTIVE`. The certificates that such a
+steward already has can still be revoked.
+
 **Certificate subject:** for a tenant-scoped caller, `common_name` is always the
 resolved steward's own ID and `organization` is always the steward certificate
 organization; an explicit value for either is accepted only when it already matches,
@@ -2492,6 +2498,8 @@ List devices quarantined at registration and awaiting approval. Approved, denied
 **Required permission:** `registration:list-pending`
 
 **Tenant scope:** a tenant-scoped caller sees the entries of its own tenant and of every descendant tenant (an MSP sees its clients' pending stewards), ordered by registration time, oldest first. A tenant outside the caller's subtree is never listed, including one whose ID merely starts with the caller's ID. An unscoped caller sees all tenants. `POST /api/v1/registration/approve-all`, `POST /api/v1/registration/approve-by-cidr` and `GET /api/v1/registration/approve-by-cidr/preview` act on the same set: the caller's tenant plus its descendants.
+
+An entry can name a steward that has a record already (a steward admitted locked, or the target of an identity move). When that steward is revoked or deregistered, `POST /api/v1/registration/{id}/approve` answers `409`, the bulk approvals and the preview leave the entry out. It can be denied, or, when it belongs to an [identity move](#post-apiv1stewardsididentitymove) that stopped part-way, completed by repeating that move. An entry approved before that gives no certificate: `GET /api/v1/registration/status/{pending_id}` answers `409` and an audit event `registration_rejected` has the reason.
 
 Each item:
 

@@ -724,3 +724,18 @@ func TestMoveIdentity_RepeatedOrdinaryMoveDoesNotSupersede(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, business.PendingRegistrationStatusApproved, entry.Status)
 }
+
+// TestMoveIdentity_StatusChangesBeforeClaim changes the status of the steward between the
+// move and the poll of the queued machine.
+func TestMoveIdentity_StatusChangesBeforeClaim(t *testing.T) {
+	env := newCloneEnv(t)
+	env.addSteward(t, "steward-mv-gone", cloneTenant, cloneDeviceA, business.StewardStatusActive)
+	env.addPending(t, "pending-mv-gone", cloneTenant, "steward-mv-gone", cloneDeviceB)
+	rec := serveAdmin(t, env.server, http.MethodPost, "/api/v1/stewards/steward-mv-gone/identity/move", `{"pending_id":"pending-mv-gone"}`)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	deleteSteward(t, env.server, "steward-mv-gone")
+
+	rec = env.pollRegistration("pending-mv-gone")
+
+	env.requireRefusedClaim(t, rec, "pending-mv-gone", business.StewardStatusDeregistered)
+}

@@ -1531,9 +1531,38 @@ func (s *Server) backfillForDecommission(w http.ResponseWriter, r *http.Request,
 	return true
 }
 
+// loadStewardForDecommission loads the durable record of the steward to decommission
+// and checks that the caller may act on its tenant. For a steward that has only a
+// registry entry on this node it writes the record and returns a nil one. On false the
+// response has been written.
+func (s *Server) loadStewardForDecommission(w http.ResponseWriter, r *http.Request, stewardID string) (*business.StewardRecord, bool) {
+	record, err := s.stewardStore.GetSteward(r.Context(), stewardID)
+	if err != nil {
+		if !errors.Is(err, business.ErrStewardNotFound) {
+			s.logger.Error("decommission failed: store lookup error",
+				"steward_id", logging.SanitizeLogValue(stewardID), "error", logging.SanitizeLogValue(err.Error()))
+			s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to look up steward", "INTERNAL_ERROR")
+			return nil, false
+		}
+		return nil, s.backfillForDecommission(w, r, stewardID)
+	}
+	// Cross-tenant scope check using the durable record's TenantID as the authoritative
+	// source; a root caller subject to the ADR-025 boundary needs a crossing for a
+	// steward in a tenant below root (Issue #4665).
+	if access := s.tenantAccessForScope(r.Context(), callerTenantScope(r), record.TenantID, "DELETE /api/v1/stewards/{id}"); access != tenantAuthAllowed {
+		if !s.writeTenantCrossingIfNeeded(w, access, record.TenantID) {
+			// 404 instead of 403 to avoid existence disclosure across tenant boundaries.
+			s.writeErrorResponse(w, http.StatusNotFound, "Steward not found", "STEWARD_NOT_FOUND")
+		}
+		return nil, false
+	}
+	return record, true
+}
+
 // handleDecommissionSteward handles DELETE /api/v1/stewards/{id}.
-// Tombstones the steward's durable record (status: deregistered), updates the in-memory
-// registry, and drops any active QUIC/gRPC session. The record is retained for audit.
+// Tombstones the steward's durable record (status: deregistered), ends its refresh
+// requests, updates the in-memory registry, and drops any active QUIC/gRPC session. The
+// record is retained for audit.
 // Requires an admin mTLS certificate (TierMTLSOnly gate). Issue #2408.
 func (s *Server) handleDecommissionSteward(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
@@ -1560,28 +1589,9 @@ func (s *Server) handleDecommissionSteward(w http.ResponseWriter, r *http.Reques
 
 	callerTenant := callerTenantFilter(r.Context())
 
-	record, err := s.stewardStore.GetSteward(r.Context(), stewardID)
-	if err != nil {
-		if !errors.Is(err, business.ErrStewardNotFound) {
-			s.logger.Error("decommission failed: store lookup error",
-				"steward_id", logging.SanitizeLogValue(stewardID), "error", logging.SanitizeLogValue(err.Error()))
-			s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to look up steward", "INTERNAL_ERROR")
-			return
-		}
-		if !s.backfillForDecommission(w, r, stewardID) {
-			return
-		}
-	} else {
-		// Cross-tenant scope check using the durable record's TenantID as the authoritative
-		// source; a root caller subject to the ADR-025 boundary needs a crossing for a
-		// steward in a tenant below root (Issue #4665).
-		if access := s.tenantAccessForScope(r.Context(), callerTenantScope(r), record.TenantID, "DELETE /api/v1/stewards/{id}"); access != tenantAuthAllowed {
-			if !s.writeTenantCrossingIfNeeded(w, access, record.TenantID) {
-				// 404 instead of 403 to avoid existence disclosure across tenant boundaries.
-				s.writeErrorResponse(w, http.StatusNotFound, "Steward not found", "STEWARD_NOT_FOUND")
-			}
-			return
-		}
+	record, ok := s.loadStewardForDecommission(w, r, stewardID)
+	if !ok {
+		return
 	}
 
 	// Tombstone in durable storage — authoritative; must succeed before in-memory updates.
@@ -1591,6 +1601,7 @@ func (s *Server) handleDecommissionSteward(w http.ResponseWriter, r *http.Reques
 		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to decommission steward", "INTERNAL_ERROR")
 		return
 	}
+	s.expireDeviceRefreshes(r.Context(), record)
 
 	// Update in-memory status — best-effort; durable storage already succeeded.
 	if err := s.controllerService.UpdateStewardStatus(stewardID, string(business.StewardStatusDeregistered)); err != nil {

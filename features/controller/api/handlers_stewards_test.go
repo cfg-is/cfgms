@@ -6117,3 +6117,116 @@ func TestHandleDecommissionSteward_FailedTombstoneDoesNotAdmitQuarantined(t *tes
 	rec = deleteDecommissionSteward(server, id)
 	assert.Equal(t, http.StatusOK, rec.Code, "a retry completes the decommission: %s", rec.Body.String())
 }
+
+// ---- Refresh requests of the device -------------------------------------------
+
+// failingRefreshStore wraps a real PendingRefreshStore and fails the listing or the
+// status update. failed counts the calls that it failed.
+type failingRefreshStore struct {
+	business.PendingRefreshStore
+	failList, failUpdate bool
+	failed               int
+}
+
+func (s *failingRefreshStore) ListPendingRefresh(ctx context.Context, tenantID string) ([]*business.PendingRefreshEntry, error) {
+	if s.failList {
+		s.failed++
+		return nil, errors.New("listing unavailable")
+	}
+	return s.PendingRefreshStore.ListPendingRefresh(ctx, tenantID)
+}
+
+func (s *failingRefreshStore) UpdateRefreshStatus(ctx context.Context, pendingID, status string) error {
+	if s.failUpdate {
+		s.failed++
+		return errors.New("update unavailable")
+	}
+	return s.PendingRefreshStore.UpdateRefreshStatus(ctx, pendingID, status)
+}
+
+func addDeviceRefresh(t *testing.T, store business.PendingRefreshStore, pendingID, deviceID, tenantID, status string) {
+	t.Helper()
+	require.NoError(t, store.AddPendingRefresh(context.Background(), &business.PendingRefreshEntry{
+		PendingID: pendingID, DeviceID: deviceID, TenantID: tenantID, Status: status,
+		CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(time.Hour),
+	}))
+}
+
+func requireRefreshStatus(t *testing.T, store business.PendingRefreshStore, pendingID, want string) {
+	t.Helper()
+	entry, err := store.GetPendingRefreshByID(context.Background(), pendingID)
+	require.NoError(t, err)
+	assert.Equal(t, want, entry.Status, pendingID)
+}
+
+// setupDecommissionRefreshServer is setupDecommissionServer with a real pending
+// refresh store and one active steward "s-old" holding "device-a".
+func setupDecommissionRefreshServer(t *testing.T) (*Server, business.StewardStore, business.PendingRefreshStore) {
+	t.Helper()
+	server, st := setupDecommissionServer(t)
+	pending := pkgtesting.SetupTestStorage(t).GetPendingRefreshStore()
+	require.NotNil(t, pending)
+	server.SetPendingRefreshStore(pending)
+	require.NoError(t, st.RegisterSteward(context.Background(), &business.StewardRecord{
+		ID: "s-old", DeviceID: "device-a", TenantID: "test-tenant", Status: business.StewardStatusActive,
+	}))
+	return server, st, pending
+}
+
+func TestHandleDecommissionSteward_RefreshRequests(t *testing.T) {
+	server, _, pending := setupDecommissionRefreshServer(t)
+	cases := []struct{ id, device, tenant, status, want string }{
+		{"waiting", "device-a", "test-tenant", business.PendingRefreshStatusPending, business.PendingRefreshStatusExpired},
+		{"approved", "device-a", "test-tenant", business.PendingRefreshStatusApproved, business.PendingRefreshStatusExpired},
+		{"rejected", "device-a", "test-tenant", business.PendingRefreshStatusRejected, business.PendingRefreshStatusRejected},
+		{"claimed", "device-a", "test-tenant", business.PendingRefreshStatusClaimed, business.PendingRefreshStatusClaimed},
+		{"other-device", "device-b", "test-tenant", business.PendingRefreshStatusPending, business.PendingRefreshStatusPending},
+		{"other-tenant", "device-a", "other-tenant", business.PendingRefreshStatusPending, business.PendingRefreshStatusPending},
+	}
+	for _, c := range cases {
+		addDeviceRefresh(t, pending, c.id, c.device, c.tenant, c.status)
+	}
+
+	rec := deleteDecommissionSteward(server, "s-old")
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	for _, c := range cases {
+		requireRefreshStatus(t, pending, c.id, c.want)
+	}
+}
+
+func TestHandleDecommissionSteward_RefreshRequestsOnRepeat(t *testing.T) {
+	server, st, pending := setupDecommissionRefreshServer(t)
+	require.Equal(t, http.StatusOK, deleteDecommissionSteward(server, "s-old").Code)
+	require.NoError(t, st.RegisterSteward(context.Background(), &business.StewardRecord{
+		ID: "s-new", DeviceID: "device-a", TenantID: "test-tenant", Status: business.StewardStatusRegistered,
+	}))
+	addDeviceRefresh(t, pending, "of-new", "device-a", "test-tenant", business.PendingRefreshStatusPending)
+
+	rec := deleteDecommissionSteward(server, "s-old")
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	requireRefreshStatus(t, pending, "of-new", business.PendingRefreshStatusPending)
+}
+
+func TestHandleDecommissionSteward_RefreshStoreError(t *testing.T) {
+	for name, failing := range map[string]*failingRefreshStore{
+		"listing fails": {failList: true},
+		"update fails":  {failUpdate: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server, st, pending := setupDecommissionRefreshServer(t)
+			addDeviceRefresh(t, pending, "waiting", "device-a", "test-tenant", business.PendingRefreshStatusPending)
+			failing.PendingRefreshStore = pending
+			server.SetPendingRefreshStore(failing)
+
+			rec := deleteDecommissionSteward(server, "s-old")
+
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			got, err := st.GetSteward(context.Background(), "s-old")
+			require.NoError(t, err)
+			assert.Equal(t, 1, failing.failed, "the store was called")
+			assert.Equal(t, business.StewardStatusDeregistered, got.Status)
+		})
+	}
+}
