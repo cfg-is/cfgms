@@ -271,6 +271,7 @@ describe('TriggerPanel — schedule/webhook fields', () => {
     fireEvent.change(screen.getByTestId('trigger-schedule-expression-input'), {
       target: { value: '0 * * * *' },
     })
+    fireEvent.change(screen.getByLabelText('Time zone'), { target: { value: 'Europe/Berlin' } })
 
     fetchMock.mockResolvedValueOnce(
       new Response(JSON.stringify(makeTrigger({ type: 'schedule' })), {
@@ -294,8 +295,7 @@ describe('TriggerPanel — schedule/webhook fields', () => {
     )
     expect(postCall).toBeDefined()
     const body = JSON.parse((postCall![1] as RequestInit).body as string) as Record<string, unknown>
-    expect((body.schedule as Record<string, unknown>)?.cron_expression).toBe('0 * * * *')
-    expect((body.schedule as Record<string, unknown>)?.enabled).toBe(true)
+    expect(body.schedule).toEqual({ cron_expression: '0 * * * *', timezone: 'Europe/Berlin', enabled: true })
   })
 
   it('includes webhook path in create POST body', async () => {
@@ -406,6 +406,36 @@ describe('TriggerPanel — edit', () => {
     const body = JSON.parse((putCall![1] as RequestInit).body as string) as Record<string, unknown>
     expect(body.variables).toEqual({ targets: 'tag:web', param_zone: 'eu' })
     expect(body.schedule).toEqual({ cron_expression: '0 3 * * *', timezone: 'Europe/Berlin', enabled: false })
+  })
+
+  it.each([
+    { name: 'another time zone', typed: ' Europe/Berlin ', want: { cron_expression: '0 2 * * *', timezone: 'Europe/Berlin', enabled: true } },
+    { name: 'no time zone (UTC)', typed: '', want: { cron_expression: '0 2 * * *', enabled: true } },
+  ])('repairs a schedule with a wrong time zone: $name', async ({ typed, want }) => {
+    const stored = makeTrigger({
+      type: 'schedule',
+      status: 'error',
+      schedule: { cron_expression: '0 2 * * *', timezone: 'Europe/Nowhere', enabled: true },
+    })
+    fetchMock.mockResolvedValueOnce(makeTriggersResponse([stored]))
+    renderTriggerPanel()
+    await waitFor(() => expect(screen.getByTestId('trigger-table')).toBeInTheDocument())
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify(stored), { status: 200, headers: { 'Content-Type': 'application/json' } }),
+    )
+    fireEvent.click(screen.getByTestId('trigger-edit-btn'))
+    await waitFor(() => expect(screen.getByTestId('trigger-create-form')).toBeInTheDocument())
+    expect(screen.getByLabelText('Time zone')).toHaveValue('Europe/Nowhere')
+    fireEvent.change(screen.getByLabelText('Time zone'), { target: { value: typed } })
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify(stored), { status: 200, headers: { 'Content-Type': 'application/json' } }),
+    )
+    fetchMock.mockResolvedValueOnce(makeTriggersResponse([stored]))
+    fireEvent.click(screen.getByTestId('trigger-create-submit-btn'))
+    await waitFor(() => expect(screen.queryByTestId('trigger-create-form')).toBeNull())
+    const putCall = fetchMock.mock.calls.find(([, opts]) => (opts as RequestInit)?.method === 'PUT')
+    const body = JSON.parse((putCall![1] as RequestInit).body as string) as Record<string, unknown>
+    expect(body.schedule).toEqual(want)
   })
 
   it('shows edit form pre-filled when edit button is clicked', async () => {
@@ -1192,6 +1222,20 @@ describe('TriggerPanel — workflow version on create', () => {
 })
 
 describe('TriggerPanel — owner, version, attention and last fire in the list', () => {
+  it('shows when an active schedule is due next, and nothing for one that is not due', async () => {
+    const next = '2026-12-25T02:00:00Z'
+    routeFetch(() => [
+      makeTrigger({ id: 'due', name: 'due', type: 'schedule', status: 'active', schedule: { cron_expression: '0 2 * * *', next_execution: next } }),
+      makeTrigger({ id: 'none', name: 'none', type: 'schedule', status: 'active', schedule: { cron_expression: '0 2 * * *' } }),
+      makeTrigger({ id: 'off', name: 'off', type: 'schedule', status: 'inactive', schedule: { cron_expression: '0 2 * * *', next_execution: next } }),
+    ])
+    renderTriggerPanel()
+    const rows = await screen.findAllByTestId('trigger-row')
+    expect(within(rows[0]!).getByTestId('trigger-next-run')).toHaveTextContent(`Next run ${new Date(next).toLocaleString()}`)
+    expect(within(rows[1]!).queryByTestId('trigger-next-run')).toBeNull()
+    expect(within(rows[2]!).queryByTestId('trigger-next-run')).toBeNull()
+  })
+
   it('shows owner, pinned version, every attention marker, the stopped reason and last fires', async () => {
     routeFetch(() => [
       makeTrigger({
@@ -1279,6 +1323,52 @@ describe('TriggerPanel — owner, version, attention and last fire in the list',
     expect(within(future).getByTestId('trigger-last-fire')).toHaveTextContent(
       `deferred: ${triggerReasonSentence('version_not_verified')}`,
     )
+  })
+
+  it('says what to publish for a pinned version that does not verify, and why its last fire was refused', async () => {
+    const message = 'This version calls child 1.0.0, which is not published. Publish child first.'
+    routeFetch(() => [
+      makeTrigger({
+        id: 'p',
+        name: 'pinned-stale',
+        owner: 'acct-7',
+        workflow_version: '1.2.0',
+        pinned_publication: {
+          verifies: false,
+          reason: 'called_not_verified',
+          called: { name: 'child', version: '1.0.0' },
+          publish_first: [{ name: 'child', version: '1.0.0' }, { name: 'parent' }],
+          message,
+        },
+        last_fire: {
+          at: '2026-12-04T09:00:00Z',
+          outcome: 'refused',
+          reason: 'version_not_verified',
+          publication: { verifies: false, reason: 'called_not_verified', message },
+        },
+      }),
+      makeTrigger({
+        id: 'ok',
+        name: 'pinned-fine',
+        owner: 'acct-7',
+        workflow_version: '1.2.0',
+        pinned_publication: { verifies: true },
+        last_fire: { at: '2026-12-04T09:00:00Z', outcome: 'started' },
+      }),
+    ])
+    renderTriggerPanel()
+    const [stale, fine] = (await screen.findAllByTestId('trigger-row')) as [HTMLElement, HTMLElement]
+    expect(within(stale).getByTestId('trigger-pinned-publication')).toHaveTextContent(
+      'Publish again after: child 1.0.0, then parent',
+    )
+    expect(within(stale).getByTestId('trigger-pinned-publication-message')).toHaveTextContent(message)
+    expect(within(stale).getByTestId('trigger-last-fire')).toHaveTextContent(
+      `refused: ${triggerReasonSentence('version_not_verified')}`,
+    )
+    expect(within(stale).getByTestId('trigger-last-fire-publication')).toHaveTextContent(message)
+    expect(within(fine).queryByTestId('trigger-pinned-publication')).toBeNull()
+    expect(within(fine).queryByTestId('trigger-pinned-publication-message')).toBeNull()
+    expect(within(fine).queryByTestId('trigger-last-fire-publication')).toBeNull()
   })
 
   it('renders an old controller\'s triggers as before: no marker, no owner, no version, no crash', async () => {
@@ -1541,6 +1631,16 @@ describe('TriggerPanel — markers from the data', () => {
     expect(screen.getAllByTestId('trigger-attention').map((m) => m.textContent)).toEqual([
       `Stopped: ${triggerReasonSentence('owner_deleted')}`,
     ])
+  })
+
+  it('says why a trigger with a schedule that cannot run does not run', async () => {
+    const why = 'the schedule cannot run: it names a date that never comes'
+    routeFetch(() => [
+      makeTrigger({ owner: 'a', workflow_version: '1.0.0', status: 'error', attention: ['cannot_run'], status_reason: why }),
+    ])
+    renderTriggerPanel()
+    await screen.findAllByTestId('trigger-row')
+    expect(screen.getAllByTestId('trigger-attention').map((m) => m.textContent)).toEqual([`Does not run: ${why}`])
   })
 
   it('shows two markers at once, each once', async () => {
@@ -1887,6 +1987,28 @@ describe('TriggerPanel — last fire across tenants', () => {
     )
   })
 
+  it('says why a run did not start, with the controller\'s detail and the refused execution', async () => {
+    const detail = 'step "tell" (type "notify") needs permission "workflow:notify"'
+    routeFetch(() => [
+      makeTrigger({
+        last_fire: {
+          at: '2026-12-06T09:00:00Z',
+          outcome: 'failed',
+          reason: 'step_not_permitted',
+          runs: [
+            { tenant: 'client-1', execution_id: 'exec-9', error_reason: 'step_not_permitted', error_detail: detail },
+          ],
+        },
+      }),
+    ])
+    renderTriggerPanel()
+    await screen.findAllByTestId('trigger-row')
+    const run = screen.getByTestId('trigger-last-fire-run')
+    expect(run).toHaveTextContent(
+      `client-1: ${triggerReasonSentence('step_not_permitted')} ${detail} (execution exec-9)`,
+    )
+  })
+
   it('opens the shared fan-out panel for the fire\'s fanout_id', async () => {
     const sent = routeFetch(() => [fanned()], (method, url) =>
       method === 'GET' && url === '/api/v1/workflows/fanouts/fo-7'
@@ -2072,6 +2194,25 @@ describe('TriggerPanel — set-up refusals for scope and grant', () => {
     fireEvent.click(screen.getByTestId('trigger-create-submit-btn'))
     const alert = await screen.findByRole('alert')
     expect(alert).toHaveTextContent(triggerReasonSentence(code))
+  })
+})
+
+describe('TriggerPanel — a version that does not opt in to automation', () => {
+  it('shows what to add in the form', async () => {
+    const reason = 'workflow does not request pre-approval for automation: set `preapproved_for_automation: true` on the version and save it again'
+    routeFetch(() => [], (method, url) =>
+      method === 'POST' && url === '/api/v1/triggers'
+        ? json(400, { error: `the pinned workflow version is not approved for automation: ${reason}`, code: 'version_not_approved' })
+        : undefined,
+    )
+    render(panelWith({}))
+    await waitFor(() => expect(screen.getByTestId('trigger-empty')).toBeInTheDocument())
+    fireEvent.click(screen.getByTestId('toggle-trigger-create-btn'))
+    fireEvent.change(screen.getByTestId('trigger-name-input'), { target: { value: 'n' } })
+    fireEvent.change(screen.getByTestId('trigger-workflow-input'), { target: { value: 'wf-1' } })
+    fireEvent.change(screen.getByTestId('trigger-version-input'), { target: { value: '1.0.0' } })
+    fireEvent.click(screen.getByTestId('trigger-create-submit-btn'))
+    expect(await screen.findByRole('alert')).toHaveTextContent(reason)
   })
 })
 

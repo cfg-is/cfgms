@@ -154,6 +154,11 @@ so the next ordinary cfg command against this controller succeeds.
 A denial, an expiry, or an operator interrupt (Ctrl-C) each exit with a distinct
 message and leave no credential on disk.
 
+A connection name that is signing-key or begins with signing-key. or authenticator. (in
+any letter case) is refused before the token is spent, whether given or derived from the
+--url host: cfg stores signing keys and authenticators under those names. Use
+--name <other> then.
+
 Examples:
   cfg credential enrol --token <token> --url https://controller:9443
   cfg credential enrol --token <token> --url https://controller:9443 --name prod`,
@@ -374,9 +379,9 @@ func resolveEnrolParams() (*enrolParams, error) {
 	if err := requireHTTPS(controllerURL); err != nil {
 		return nil, err
 	}
-	name := credentialEnrolName
-	if name == "" {
-		name = deriveConnectionName(controllerURL)
+	name, err := bundleConnectionName(credentialEnrolName, controllerURL)
+	if err != nil {
+		return nil, err
 	}
 	hostname := credentialEnrolHostname
 	if hostname == "" {

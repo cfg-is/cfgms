@@ -70,9 +70,11 @@ var stewardLauncherHaltCmd = &cobra.Command{
 	Short: "Remove the launcher declaration from a steward or tenant",
 	Long: `Remove the launcher declaration stored on one steward or one tenant.
 
-Stewards keep the launcher they run; nothing is reverted. A declaration at another
-level (for example a parent tenant) still applies. Requires installer:dispatch:steward;
-no passkey tap.
+Stewards under that level no longer place the removed version, now or when they
+reconnect. A change a steward already placed finishes or rolls back as usual, and
+stewards keep the launcher they run; nothing is reverted. A declaration at another
+level (a parent tenant or the steward's own) still applies. Requires
+installer:dispatch:steward; no passkey tap.
 
 Examples:
   cfg steward launcher halt --tenant acme-corp`,
@@ -137,8 +139,14 @@ func runStewardLauncherRollout(_ *cobra.Command, args []string) error {
 	return runStewardLauncherWrite(args[0], "Launcher rollout declared", (*APIClient).StartLauncherRollout)
 }
 
+// launcherHaltedHeadline is what cfg prints after a halt: what the stewards under
+// the halted level do from then on.
+const launcherHaltedHeadline = "Launcher rollout halted. Stewards under this level no longer place the removed version, now or when they reconnect.\n" +
+	"A change a steward already placed finishes or rolls back as usual, and stewards keep the launcher they run;\n" +
+	"a declaration at another level (a parent tenant or the steward's own) still applies."
+
 func runStewardLauncherHalt(_ *cobra.Command, _ []string) error {
-	return runStewardLauncherWrite("", "Launcher rollout halted; stewards keep the launcher they run", (*APIClient).HaltLauncherRollout)
+	return runStewardLauncherWrite("", launcherHaltedHeadline, (*APIClient).HaltLauncherRollout)
 }
 
 func runStewardLauncherRollback(_ *cobra.Command, args []string) error {

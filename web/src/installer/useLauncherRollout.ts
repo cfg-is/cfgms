@@ -39,6 +39,12 @@ export interface LauncherDeclaration {
 // eslint-disable-next-line security/detect-unsafe-regex
 const VERSION_RE = /^v\d+\.\d+\.\d+(-[a-zA-Z0-9][a-zA-Z0-9.-]*)?$/
 
+/** What the stewards under a halted level do from then on (the halt success note). */
+export const LAUNCHER_HALTED_NOTE =
+  'Launcher rollout halted. Stewards under this level no longer place the removed version, now or when they ' +
+  'reconnect. A change a steward already placed finishes or rolls back as usual, and stewards keep the launcher ' +
+  "they run; a declaration at another level (a parent tenant or the steward's own) still applies."
+
 /** True when the (trimmed) text is a v-prefixed semantic version (as the server requires). */
 export function isValidLauncherVersion(raw: string): boolean {
   return VERSION_RE.test(raw.trim())
@@ -163,7 +169,7 @@ export function useLauncherRollout(): UseLauncherRollout {
   )
   const halt = useCallback(
     (target: LauncherTarget) =>
-      run('Halt failed', 'Launcher rollout halted. Stewards stay on their current launcher.', () =>
+      run('Halt failed', LAUNCHER_HALTED_NOTE, () =>
         post('/api/v1/launcher-rollout/halt', targetBody(target)),
       ),
     [run],

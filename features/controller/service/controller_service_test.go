@@ -5,6 +5,7 @@ package service
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -1363,6 +1364,699 @@ func TestEnsureSteward_FirstCheckin_PromotesRegisteredSteward(t *testing.T) {
 	assert.Len(t, all, 1, "first check-in must not create a duplicate StewardStore entry")
 }
 
+// contactStatuses are the statuses a steward's registry entry and durable record can
+// hold when it connects or heartbeats after a controller restart, and the status it has
+// afterwards: only registered and lost end, a status set by an operator or a tamper
+// alarm stays.
+var contactStatuses = map[business.StewardStatus]business.StewardStatus{
+	business.StewardStatusRegistered: business.StewardStatusActive,
+	business.StewardStatusLost:       business.StewardStatusActive,
+	business.StewardStatusActive:     business.StewardStatusActive,
+	business.StewardStatusTampered:   business.StewardStatusTampered,
+	business.StewardStatusRevoked:    business.StewardStatusRevoked,
+	business.StewardStatusArchived:   business.StewardStatusArchived,
+	business.StewardStatusDormant:    business.StewardStatusDormant,
+}
+
+// TestEnsureSteward_ConnectEndsLost: a steward that was lost when the controller
+// restarted is warm-loaded as lost; its connect shows it active in the registry and in
+// the durable record, before any heartbeat.
+func TestEnsureSteward_ConnectEndsLost(t *testing.T) {
+	assertContactStatuses(t, "connect", func(svc *ControllerService, id string) {
+		svc.EnsureSteward(id, "", "active")
+	})
+}
+
+// TestRecordHeartbeat_EndsRegistryLost is the same for a heartbeat. The store ends only a
+// lost record on a heartbeat, so the durable status is checked for the others.
+func TestRecordHeartbeat_EndsRegistryLost(t *testing.T) {
+	assertContactStatuses(t, "heartbeat", func(svc *ControllerService, id string) {
+		require.True(t, svc.RecordHeartbeat(id, "v1.0.0", time.Now()))
+	})
+}
+
+func assertContactStatuses(t *testing.T, contact string, do func(svc *ControllerService, id string)) {
+	t.Helper()
+	ctx := context.Background()
+	ss := pkgtesting.SetupTestStorage(t).GetStewardStore()
+	for status := range contactStatuses {
+		require.NoError(t, ss.RegisterSteward(ctx, &business.StewardRecord{
+			ID: "dev-" + string(status), TenantID: "tenant-a", Status: status, RegisteredAt: time.Now().UTC(),
+		}))
+	}
+	svc := NewControllerService(logging.NewNoopLogger())
+	svc.SetStewardStore(ss)
+	require.NoError(t, svc.LoadFromStorage(ctx))
+
+	for status, want := range contactStatuses {
+		id := "dev-" + string(status)
+		info, ok := svc.GetStewardInfo(id)
+		require.True(t, ok)
+		require.Equal(t, string(status), info.Status, "precondition: warm-loaded with the durable status")
+
+		do(svc, id)
+
+		info, _ = svc.GetStewardInfo(id)
+		assert.Equal(t, string(want), info.Status, "registry status of a %s steward after a %s", status, contact)
+		if status == business.StewardStatusRegistered && contact == "heartbeat" {
+			continue // the durable promotion is the heartbeat service's (server.makeHeartbeatStatusChangeCallback)
+		}
+		rec, err := ss.GetSteward(ctx, id)
+		require.NoError(t, err)
+		assert.Equal(t, want, rec.Status, "durable status of a %s steward after a %s", status, contact)
+	}
+}
+
+// TestEnsureSteward_ConnectMovesTheRecordOfAnActiveEntry: the entry here is active, and
+// only the durable record holds what another node wrote: lost, or registered after that
+// node served both a credential rotation and the re-admission. A connect here makes the
+// record active. It does not end a status that contact does not end.
+func TestEnsureSteward_ConnectMovesTheRecordOfAnActiveEntry(t *testing.T) {
+	cases := []struct{ record, want business.StewardStatus }{
+		{business.StewardStatusLost, business.StewardStatusActive},
+		{business.StewardStatusRegistered, business.StewardStatusActive},
+		{business.StewardStatusArchived, business.StewardStatusArchived},
+	}
+	for _, c := range cases {
+		t.Run(string(c.record)+" record", func(t *testing.T) {
+			ctx := context.Background()
+			ss := pkgtesting.SetupTestStorage(t).GetStewardStore()
+			require.NoError(t, ss.RegisterSteward(ctx, &business.StewardRecord{
+				ID: "dev-served", TenantID: "tenant-a", Status: c.record, RegisteredAt: time.Now().UTC(),
+			}))
+			svc := NewControllerService(logging.NewNoopLogger())
+			svc.SetStewardStore(ss)
+			require.NoError(t, svc.RegisterSteward("dev-served", "tenant-a", "addr", "active"))
+
+			svc.EnsureSteward("dev-served", "", "active")
+
+			rec, err := ss.GetSteward(ctx, "dev-served")
+			require.NoError(t, err)
+			assert.Equal(t, c.want, rec.Status, "record")
+			assert.Equal(t, string(c.want), listedStatus(t, svc, "dev-served"), "fleet list")
+		})
+	}
+}
+
+// TestFleetStatus_LostEntryOnAPeerNode: a steward lost when this node started and
+// connected to a peer node since has a lost entry here and an active durable record; the
+// fleet list shows the record's status. A record a peer moved to tampered, or an operator
+// to revoked, shows too, and so does a record that became lost after the last contact
+// here; any other entry keeps its own status.
+func TestFleetStatus_LostEntryOnAPeerNode(t *testing.T) {
+	ctx := context.Background()
+	ss := pkgtesting.SetupTestStorage(t).GetStewardStore()
+	cases := []struct {
+		id, local string
+		record    business.StewardStatus
+		want      string
+	}{
+		{"dev-peer-connected", "lost", business.StewardStatusActive, "active"},
+		{"dev-still-lost", "lost", business.StewardStatusLost, "lost"},
+		{"dev-peer-tampered", "lost", business.StewardStatusTampered, "tampered"},
+		{"dev-active-tampered", "active", business.StewardStatusTampered, "tampered"},
+		{"dev-revoked", "lost", business.StewardStatusRevoked, "revoked"},
+		{"dev-active-revoked", "active", business.StewardStatusRevoked, "revoked"},
+		{"dev-active-archived", "active", business.StewardStatusArchived, "archived"},
+		{"dev-active-dormant", "active", business.StewardStatusDormant, "dormant"},
+		{"dev-active", "active", business.StewardStatusRegistered, "active"},
+		// Its record becomes lost below, after the contact its registration here is.
+		{"dev-active-silent", "active", business.StewardStatusLost, "lost"},
+	}
+	svc := NewControllerService(logging.NewNoopLogger())
+	svc.SetStewardStore(ss)
+	for _, c := range cases {
+		seeded := c.record
+		if c.id == "dev-active-silent" {
+			seeded = business.StewardStatusActive
+		}
+		require.NoError(t, ss.RegisterSteward(ctx, &business.StewardRecord{
+			ID: c.id, TenantID: "tenant-a", Status: seeded, RegisteredAt: time.Now().UTC(),
+		}))
+		require.NoError(t, svc.RegisterSteward(c.id, "tenant-a", "addr", c.local))
+	}
+	recordLost(t, ss, "dev-active-silent")
+	// A steward with no durable record keeps its entry's status.
+	require.NoError(t, svc.RegisterSteward("dev-no-record", "tenant-a", "addr", "lost"))
+
+	got := make(map[string]string)
+	for _, st := range svc.ListFleetStewards(ctxkeys.WithSystem(ctx)) {
+		got[st.ID] = st.Status
+	}
+	for _, c := range cases {
+		assert.Equal(t, c.want, got[c.id], c.id)
+	}
+	assert.Equal(t, "lost", got["dev-no-record"])
+}
+
+// TestFleetStatus_StaleEntryOnAPeerNode: another node ended the archived, tampered or
+// quarantined status that the entry here still holds, so the record decides. With no
+// record the entry keeps it.
+func TestFleetStatus_StaleEntryOnAPeerNode(t *testing.T) {
+	ctx := context.Background()
+	ss := pkgtesting.SetupTestStorage(t).GetStewardStore()
+	svc := NewControllerService(logging.NewNoopLogger())
+	svc.SetStewardStore(ss)
+	for _, local := range []string{"archived", "tampered", "quarantined"} {
+		for _, status := range []business.StewardStatus{business.StewardStatusRegistered, business.StewardStatusActive, business.StewardStatusLost} {
+			t.Run(local+" entry, "+string(status)+" record", func(t *testing.T) {
+				id := "dev-" + local + "-" + string(status)
+				require.NoError(t, ss.RegisterSteward(ctx, &business.StewardRecord{
+					ID: id, TenantID: "tenant-a", Status: status, RegisteredAt: time.Now().UTC(),
+				}))
+				require.NoError(t, svc.RegisterSteward(id, "tenant-a", "addr", local))
+				rec, err := ss.GetSteward(ctx, id)
+				require.NoError(t, err)
+				info, ok := svc.GetStewardInfo(id)
+				require.True(t, ok)
+				require.Equal(t, local, info.Status, "precondition: the entry on this node is old")
+
+				assert.Equal(t, string(status), FleetStatus(info.Status, info.LastContact, rec))
+				assert.Equal(t, string(status), listedStatus(t, svc, id))
+			})
+		}
+		t.Run(local+" entry, no record", func(t *testing.T) {
+			id := "dev-" + local + "-no-record"
+			require.NoError(t, svc.RegisterSteward(id, "tenant-a", "addr", local))
+			assert.Equal(t, local, FleetStatus(local, time.Now(), nil))
+			assert.Equal(t, local, listedStatus(t, svc, id))
+		})
+	}
+}
+
+// TestEnsureSteward_ConnectReplacesStaleEntryStatus: a connect to the node whose entry is
+// still archived makes the entry and the record active, once another node ended the
+// archived status in the record. While the record holds it, a connect ends neither.
+func TestEnsureSteward_ConnectReplacesStaleEntryStatus(t *testing.T) {
+	cases := []struct{ record, want business.StewardStatus }{
+		{business.StewardStatusRegistered, business.StewardStatusActive},
+		{business.StewardStatusActive, business.StewardStatusActive},
+		{business.StewardStatusLost, business.StewardStatusActive},
+		{business.StewardStatusArchived, business.StewardStatusArchived},
+	}
+	for _, c := range cases {
+		t.Run(string(c.record)+" record", func(t *testing.T) {
+			ctx := context.Background()
+			ss := pkgtesting.SetupTestStorage(t).GetStewardStore()
+			require.NoError(t, ss.RegisterSteward(ctx, &business.StewardRecord{
+				ID: "dev-back", TenantID: "tenant-a", Status: c.record, RegisteredAt: time.Now().UTC(),
+			}))
+			svc := NewControllerService(logging.NewNoopLogger())
+			svc.SetStewardStore(ss)
+			require.NoError(t, svc.RegisterSteward("dev-back", "tenant-a", "addr", "archived"))
+
+			svc.EnsureSteward("dev-back", "", "active")
+
+			info, ok := svc.GetStewardInfo("dev-back")
+			require.True(t, ok)
+			assert.Equal(t, string(c.want), info.Status, "entry")
+			assert.Equal(t, string(c.want), listedStatus(t, svc, "dev-back"), "fleet list")
+			rec, err := ss.GetSteward(ctx, "dev-back")
+			require.NoError(t, err)
+			assert.Equal(t, c.want, rec.Status, "record")
+		})
+	}
+}
+
+// unreadableStore is a real steward store whose single records cannot be read.
+type unreadableStore struct{ business.StewardStore }
+
+func (unreadableStore) GetSteward(context.Context, string) (*business.StewardRecord, error) {
+	return nil, errors.New("store unavailable")
+}
+
+// TestEnsureSteward_KeepsEntryStatusWithoutARecord: a connect does not end a status that
+// contact does not end when no record says that it is over.
+func TestEnsureSteward_KeepsEntryStatusWithoutARecord(t *testing.T) {
+	ss := pkgtesting.SetupTestStorage(t).GetStewardStore()
+	require.NoError(t, ss.RegisterSteward(context.Background(), &business.StewardRecord{
+		ID: "dev-unread", TenantID: "tenant-a", Status: business.StewardStatusActive, RegisteredAt: time.Now().UTC(),
+	}))
+	cases := map[string]struct {
+		id    string
+		store business.StewardStore
+	}{
+		"no record":               {"dev-held", ss},
+		"record cannot be read":   {"dev-unread", unreadableStore{ss}},
+		"no steward store at all": {"dev-no-store", nil},
+	}
+	for name, c := range cases {
+		for _, held := range []string{"archived", "quarantined"} {
+			t.Run(name+", "+held, func(t *testing.T) {
+				svc := NewControllerService(logging.NewNoopLogger())
+				if c.store != nil {
+					svc.SetStewardStore(c.store)
+				}
+				require.NoError(t, svc.RegisterSteward(c.id, "tenant-a", "addr", held))
+
+				svc.EnsureSteward(c.id, "", "active")
+
+				info, ok := svc.GetStewardInfo(c.id)
+				require.True(t, ok)
+				assert.Equal(t, held, info.Status)
+			})
+		}
+	}
+}
+
+// archivingStore is a real steward store on which the steward is archived on this node,
+// record and then entry, right after the first read of its record.
+type archivingStore struct {
+	business.StewardStore
+	archive func()
+}
+
+func (a *archivingStore) GetSteward(ctx context.Context, id string) (*business.StewardRecord, error) {
+	rec, err := a.StewardStore.GetSteward(ctx, id)
+	if archive := a.archive; archive != nil {
+		a.archive = nil
+		archive()
+	}
+	return rec, err
+}
+
+// TestEnsureSteward_KeepsStatusSetAfterTheRecordRead: a steward archived on this node
+// after the connect read its record stays archived in the entry: the read is older. That
+// holds too when the entry was archived already, from a rotation another node ended.
+func TestEnsureSteward_KeepsStatusSetAfterTheRecordRead(t *testing.T) {
+	for _, before := range []string{"active", "archived"} {
+		t.Run("entry "+before, func(t *testing.T) {
+			ctx := context.Background()
+			svc, ss := newServedSteward(t, "dev-rotated")
+			require.NoError(t, svc.UpdateStewardStatus("dev-rotated", before))
+			archived := false
+			svc.SetStewardStore(&archivingStore{StewardStore: ss, archive: func() {
+				moved, err := ss.TransitionStewardStatus(ctx, "dev-rotated", business.StewardStatusArchived, business.StewardStatusActive)
+				require.NoError(t, err)
+				require.True(t, moved)
+				require.NoError(t, svc.UpdateStewardStatus("dev-rotated", "archived"))
+				archived = true
+			}})
+
+			svc.EnsureSteward("dev-rotated", "", "active")
+
+			require.True(t, archived, "precondition: the record was read")
+			info, ok := svc.GetStewardInfo("dev-rotated")
+			require.True(t, ok)
+			assert.Equal(t, "archived", info.Status)
+			rec, err := ss.GetSteward(ctx, "dev-rotated")
+			require.NoError(t, err)
+			assert.Equal(t, business.StewardStatusArchived, rec.Status)
+		})
+	}
+}
+
+// TestFleetStatus_RecordedRegistered: for an entry that is active here and a record that
+// is registered, the time the record's status was set against the last contact on this
+// node decides.
+func TestFleetStatus_RecordedRegistered(t *testing.T) {
+	now := time.Now()
+	setAt := func(at, heartbeat time.Time) *business.StewardRecord {
+		return &business.StewardRecord{Status: business.StewardStatusRegistered, LastSeen: at, LastHeartbeatAt: heartbeat}
+	}
+	cases := map[string]struct {
+		lastContact time.Time
+		rec         *business.StewardRecord
+		want        string
+	}{
+		"set after the last contact":             {now.Add(-10 * time.Second), setAt(now.Add(-time.Second), now.Add(-10*time.Second)), "registered"},
+		"set after the last contact, no beat":    {now.Add(-10 * time.Second), setAt(now.Add(-time.Second), time.Time{}), "registered"},
+		"never contacted on this node":           {time.Time{}, setAt(now, time.Time{}), "registered"},
+		"contact since it was set":               {now.Add(-time.Second), setAt(now.Add(-10*time.Second), time.Time{}), "active"},
+		"set at the time of the last contact":    {now, setAt(now, time.Time{}), "active"},
+		"heartbeat written after the contact":    {now.Add(-time.Second), setAt(now, now), "active"},
+		"contact since it was set, silent since": {now.Add(-stewardOfflineAfter - time.Second), setAt(now.Add(-stewardOfflineAfter-10*time.Second), time.Time{}), "registered"},
+		"heartbeat by a peer, silent here":       {now.Add(-stewardOfflineAfter - time.Second), setAt(now, now), "registered"},
+		"no time":                                {now.Add(-time.Hour), setAt(time.Time{}, time.Time{}), "active"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, c.want, FleetStatus("active", c.lastContact, c.rec))
+		})
+	}
+}
+
+// TestFleetStatus_ReadmittedByAPeerNode: another node archives and re-admits a steward
+// that this node holds as active. The fleet list follows the record at each step.
+func TestFleetStatus_ReadmittedByAPeerNode(t *testing.T) {
+	ctx := context.Background()
+	svc, ss := newServedSteward(t, "dev-readmitted")
+	svc.EnsureSteward("dev-readmitted", "", "active")
+	rec, err := ss.GetSteward(ctx, "dev-readmitted")
+	require.NoError(t, err)
+	waitForClockAfter(t, rec.LastHeartbeatAt) // written by the connect, after its contact
+	for _, status := range []business.StewardStatus{business.StewardStatusArchived, business.StewardStatusRegistered} {
+		moved, err := ss.TransitionStewardStatus(ctx, "dev-readmitted", status,
+			business.StewardStatusActive, business.StewardStatusArchived)
+		require.NoError(t, err)
+		require.True(t, moved)
+		assert.Equal(t, string(status), listedStatus(t, svc, "dev-readmitted"))
+	}
+
+	svc.EnsureSteward("dev-readmitted", "", "active")
+
+	assert.Equal(t, "active", listedStatus(t, svc, "dev-readmitted"))
+	rec, err = ss.GetSteward(ctx, "dev-readmitted")
+	require.NoError(t, err)
+	assert.Equal(t, business.StewardStatusActive, rec.Status)
+}
+
+// recordLost moves the steward's durable record to lost, as the heartbeat
+// monitor does (server.makeHeartbeatStatusChangeCallback), and returns the record.
+func recordLost(t *testing.T, ss business.StewardStore, id string) *business.StewardRecord {
+	t.Helper()
+	ctx := context.Background()
+	moved, err := ss.TransitionStewardStatus(ctx, id, business.StewardStatusLost,
+		business.StewardStatusRegistered, business.StewardStatusActive)
+	require.NoError(t, err)
+	require.True(t, moved, "precondition: %s becomes lost", id)
+	rec, err := ss.GetSteward(ctx, id)
+	require.NoError(t, err)
+	require.False(t, rec.LastSeen.IsZero(), "a lost record carries its time of loss")
+	return rec
+}
+
+// waitForClockAfter returns once this node's clock is past at, so that a contact made
+// next is later than at whatever the clock's resolution is.
+func waitForClockAfter(t *testing.T, at time.Time) {
+	t.Helper()
+	require.Eventually(t, func() bool { return time.Now().After(at) }, 5*time.Second, time.Millisecond)
+}
+
+// newServedSteward returns a service with a real steward store and the active steward id,
+// which has an entry on this node and an active durable record.
+func newServedSteward(t *testing.T, id string) (*ControllerService, business.StewardStore) {
+	t.Helper()
+	ss := pkgtesting.SetupTestStorage(t).GetStewardStore()
+	require.NoError(t, ss.RegisterSteward(context.Background(), &business.StewardRecord{
+		ID: id, TenantID: "tenant-a", Status: business.StewardStatusActive, RegisteredAt: time.Now().UTC(),
+	}))
+	svc := NewControllerService(logging.NewNoopLogger())
+	svc.SetStewardStore(ss)
+	require.NoError(t, svc.RegisterSteward(id, "tenant-a", "addr", "active"))
+	return svc, ss
+}
+
+// listedStatus is the status ListFleetStewards returns for the steward id.
+func listedStatus(t *testing.T, svc *ControllerService, id string) string {
+	t.Helper()
+	for _, st := range svc.ListFleetStewards(ctxkeys.WithSystem(context.Background())) {
+		if st.ID == id {
+			return st.Status
+		}
+	}
+	t.Fatalf("steward %s is not in the fleet list", id)
+	return ""
+}
+
+// TestFleetStatus_RecordedLost: for an entry that is registered or active here and a
+// record that is lost, the time of loss against the last contact on this node decides.
+func TestFleetStatus_RecordedLost(t *testing.T) {
+	now := time.Now()
+	lostAt := func(at time.Time) *business.StewardRecord {
+		return &business.StewardRecord{Status: business.StewardStatusLost, LastSeen: at}
+	}
+	cases := map[string]struct {
+		local       string
+		lastContact time.Time
+		rec         *business.StewardRecord
+		want        string
+	}{
+		"no contact since the loss":            {"active", now.Add(-3 * time.Minute), lostAt(now.Add(-2 * time.Minute)), "lost"},
+		"loss at the time of the last contact": {"active", now, lostAt(now), "lost"},
+		"never contacted on this node":         {"active", time.Time{}, lostAt(now), "lost"},
+		"contact after the loss":               {"active", now.Add(-time.Second), lostAt(now.Add(-10 * time.Second)), "active"},
+		"contact after the loss, silent since": {"active", now.Add(-stewardOfflineAfter - time.Second), lostAt(now.Add(-stewardOfflineAfter - 10*time.Second)), "lost"},
+		"no time of loss":                      {"active", now.Add(-time.Hour), lostAt(time.Time{}), "active"},
+		"registered here, no contact since":    {"registered", now.Add(-3 * time.Minute), lostAt(now.Add(-2 * time.Minute)), "lost"},
+		"registered here after the loss":       {"registered", now.Add(-time.Second), lostAt(now.Add(-10 * time.Second)), "registered"},
+		"registered here, no time of loss":     {"registered", now.Add(-time.Hour), lostAt(time.Time{}), "registered"},
+		"registered here and in the record":    {"registered", now.Add(-time.Hour), &business.StewardRecord{Status: business.StewardStatusRegistered, LastSeen: now}, "registered"},
+		"registered here, active on a peer":    {"registered", now, &business.StewardRecord{Status: business.StewardStatusActive, LastSeen: now}, "active"},
+		"record active, old contact":           {"active", now.Add(-time.Hour), &business.StewardRecord{Status: business.StewardStatusActive, LastSeen: now}, "active"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, c.want, FleetStatus(c.local, c.lastContact, c.rec))
+		})
+	}
+}
+
+// TestListFleetStewards_SilentStewardIsLost: a steward that goes silent while this node
+// runs is lost in its record only. It is listed as lost, and as active again after a
+// heartbeat or a connect on this node, which also ends the record's lost.
+func TestListFleetStewards_SilentStewardIsLost(t *testing.T) {
+	contacts := map[string]func(svc *ControllerService, id string){
+		"heartbeat": func(svc *ControllerService, id string) {
+			require.True(t, svc.RecordHeartbeat(id, "v1.0.0", time.Now()))
+		},
+		"connect": func(svc *ControllerService, id string) { svc.EnsureSteward(id, "", "active") },
+	}
+	for name, contact := range contacts {
+		t.Run(name, func(t *testing.T) {
+			svc, ss := newServedSteward(t, "dev-silent")
+			require.Equal(t, "active", listedStatus(t, svc, "dev-silent"))
+
+			rec := recordLost(t, ss, "dev-silent")
+
+			info, ok := svc.GetStewardInfo("dev-silent")
+			require.True(t, ok)
+			require.Equal(t, "active", info.Status, "precondition: the entry on this node stays active")
+			assert.Equal(t, "lost", FleetStatus(info.Status, info.LastContact, rec))
+			assert.Equal(t, "lost", listedStatus(t, svc, "dev-silent"))
+
+			contact(svc, "dev-silent")
+
+			assert.Equal(t, "active", listedStatus(t, svc, "dev-silent"))
+			rec, err := ss.GetSteward(context.Background(), "dev-silent")
+			require.NoError(t, err)
+			assert.Equal(t, business.StewardStatusActive, rec.Status)
+		})
+	}
+}
+
+// TestListFleetStewards_ServedByAPeer: a steward that registered on this node and
+// connected to a peer has a registered entry here for as long as this node runs. It is
+// listed as active here while the peer serves it. When it goes silent the peer writes lost
+// to the record, and it is lost here too.
+func TestListFleetStewards_ServedByAPeer(t *testing.T) {
+	ctx := context.Background()
+	ss := pkgtesting.SetupTestStorage(t).GetStewardStore()
+	require.NoError(t, ss.RegisterSteward(ctx, &business.StewardRecord{
+		ID: "dev-peer", TenantID: "tenant-a", Status: business.StewardStatusRegistered, RegisteredAt: time.Now().UTC(),
+	}))
+	here := NewControllerService(logging.NewNoopLogger())
+	here.SetStewardStore(ss)
+	require.NoError(t, here.RegisterSteward("dev-peer", "tenant-a", "addr", "registered"))
+	peer := NewControllerService(logging.NewNoopLogger())
+	peer.SetStewardStore(ss)
+	require.NoError(t, peer.LoadFromStorage(ctx))
+	peer.EnsureSteward("dev-peer", "", "active")
+
+	info, ok := here.GetStewardInfo("dev-peer")
+	require.True(t, ok)
+	require.Equal(t, "registered", info.Status, "precondition: this node saw the registration only")
+	assert.Equal(t, "active", listedStatus(t, here, "dev-peer"), "node that registered it, while the peer serves it")
+
+	recordLost(t, ss, "dev-peer")
+
+	assert.Equal(t, "lost", listedStatus(t, here, "dev-peer"), "node that registered it")
+	assert.Equal(t, "lost", listedStatus(t, peer, "dev-peer"), "node that served it")
+}
+
+// TestListFleetStewards_LateLostFromAnotherNode: a lost that another node wrote before
+// this node's latest contact does not hide the steward, although that contact did not
+// reach the record (heartbeatPersistInterval).
+func TestListFleetStewards_LateLostFromAnotherNode(t *testing.T) {
+	svc, ss := newServedSteward(t, "dev-moved")
+	require.True(t, svc.RecordHeartbeat("dev-moved", "v1.0.0", time.Now()))
+	waitForClockAfter(t, recordLost(t, ss, "dev-moved").LastSeen)
+
+	require.True(t, svc.RecordHeartbeat("dev-moved", "v1.0.0", time.Now()))
+
+	rec, err := ss.GetSteward(context.Background(), "dev-moved")
+	require.NoError(t, err)
+	require.Equal(t, business.StewardStatusLost, rec.Status, "precondition: the heartbeat was not written")
+	info, ok := svc.GetStewardInfo("dev-moved")
+	require.True(t, ok)
+	assert.Equal(t, "active", FleetStatus(info.Status, info.LastContact, rec))
+	assert.Equal(t, "active", listedStatus(t, svc, "dev-moved"))
+}
+
+// TestListFleetStewards_StewardClockDoesNotDecideLost: the time of loss is a controller
+// time, so it is compared with the receipt of the last heartbeat, not with the send time
+// the steward put in it.
+func TestListFleetStewards_StewardClockDoesNotDecideLost(t *testing.T) {
+	t.Run("a fast steward clock does not hide the loss", func(t *testing.T) {
+		svc, ss := newServedSteward(t, "dev-fast")
+		require.True(t, svc.RecordHeartbeat("dev-fast", "v1.0.0", time.Now().Add(time.Hour)))
+		recordLost(t, ss, "dev-fast")
+		assert.Equal(t, "lost", listedStatus(t, svc, "dev-fast"))
+	})
+	t.Run("a slow steward clock does not hide the contact", func(t *testing.T) {
+		svc, ss := newServedSteward(t, "dev-slow")
+		require.True(t, svc.RecordHeartbeat("dev-slow", "v1.0.0", time.Now().Add(-time.Hour)))
+		waitForClockAfter(t, recordLost(t, ss, "dev-slow").LastSeen)
+		require.True(t, svc.RecordHeartbeat("dev-slow", "v1.0.0", time.Now().Add(-time.Hour)))
+		assert.Equal(t, "active", listedStatus(t, svc, "dev-slow"))
+	})
+}
+
+// TestUseRecordedHeartbeat: a node that has not heard from a steward for a while shows the
+// heartbeat time of its record when that is later; a node that serves it keeps its own.
+func TestUseRecordedHeartbeat(t *testing.T) {
+	now := time.Now()
+	own := now.Add(-7 * time.Hour) // the entry's own time, on the steward's clock
+	cases := map[string]struct {
+		lastContact time.Time
+		rec         *business.StewardRecord
+		recorded    bool
+	}{
+		"served here, the record is written just after": {now.Add(-10 * time.Second), &business.StewardRecord{LastHeartbeatAt: now.Add(-9 * time.Second)}, false},
+		"served by a peer since":                        {now.Add(-10 * time.Minute), &business.StewardRecord{LastHeartbeatAt: now.Add(-20 * time.Second)}, true},
+		"never contacted on this node":                  {time.Time{}, &business.StewardRecord{LastHeartbeatAt: now.Add(-20 * time.Second)}, true},
+		"silent here, last contact not in the record":   {now.Add(-10 * time.Minute), &business.StewardRecord{LastHeartbeatAt: now.Add(-11 * time.Minute)}, false},
+		"record without a heartbeat":                    {time.Time{}, &business.StewardRecord{LastSeen: now}, false},
+		"no record":                                     {time.Time{}, nil, false},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			info := &StewardInfo{LastHeartbeat: own, LastContact: c.lastContact}
+			info.UseRecordedHeartbeat(c.rec)
+			want := own
+			if c.recorded {
+				want = c.rec.LastHeartbeatAt
+			}
+			assert.True(t, info.LastHeartbeat.Equal(want), "got %v, want %v", info.LastHeartbeat, want)
+			assert.Equal(t, c.recorded, info.heartbeatRecorded)
+		})
+	}
+}
+
+// TestUseRecordedHeartbeat_OwnWriteIsNotAPeers: the node that served a steward wrote its
+// last heartbeat to the record just after it received it. When the steward goes silent
+// that record is no news from a peer, so the node keeps the time it received; a heartbeat
+// a peer records later is.
+func TestUseRecordedHeartbeat_OwnWriteIsNotAPeers(t *testing.T) {
+	ctx := context.Background()
+	svc, ss := newServedSteward(t, "dev-silent")
+	sent := time.Now().Add(-stewardOfflineAfter - time.Second).Round(0)
+	require.True(t, svc.RecordHeartbeat("dev-silent", "v1.0.0", sent))
+	// The last contact was over a minute ago; the write followed it within a second.
+	svc.mu.Lock()
+	entry := svc.stewards["dev-silent"]
+	entry.LastContact = entry.LastContact.Add(-stewardOfflineAfter - time.Second)
+	svc.mu.Unlock()
+
+	listed := func() *StewardInfo {
+		stewards := svc.ListFleetStewards(ctxkeys.WithSystem(ctx))
+		require.Len(t, stewards, 1)
+		return stewards[0]
+	}
+	rec, err := ss.GetSteward(ctx, "dev-silent")
+	require.NoError(t, err)
+	require.True(t, rec.LastHeartbeatAt.After(entry.LastContact), "precondition: the write is later than the contact")
+	assert.True(t, listed().LastHeartbeat.Equal(sent))
+	assert.False(t, listed().Live(), "its own last heartbeat is over the limit, and the record says nothing newer")
+
+	waitForClockAfter(t, entry.heartbeatWritten)
+	require.NoError(t, ss.UpdateHeartbeat(ctx, "dev-silent", ""))
+	rec, err = ss.GetSteward(ctx, "dev-silent")
+	require.NoError(t, err)
+	assert.True(t, listed().LastHeartbeat.Equal(rec.LastHeartbeatAt))
+	assert.True(t, listed().Live())
+}
+
+// TestStewardInfo_Live: a lost steward is not live; for any other the age of its last
+// heartbeat decides, with the write interval added for one taken from the record.
+func TestStewardInfo_Live(t *testing.T) {
+	cases := map[string]struct {
+		status   string
+		age      time.Duration
+		recorded bool
+		want     bool
+	}{
+		"received here":                        {"active", stewardOfflineAfter - 10*time.Second, false, true},
+		"received here, too old":               {"active", stewardOfflineAfter + 10*time.Second, false, false},
+		"from the record, inside the interval": {"active", stewardOfflineAfter + 10*time.Second, true, true},
+		"from the record, too old":             {"active", stewardOfflineAfter + heartbeatPersistInterval + 10*time.Second, true, false},
+		"lost, recent heartbeat":               {"lost", time.Second, true, false},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			info := &StewardInfo{Status: c.status, LastHeartbeat: time.Now().Add(-c.age), heartbeatRecorded: c.recorded}
+			assert.Equal(t, c.want, info.Live())
+		})
+	}
+}
+
+// TestLastContact_SetByEveryContact: every path on which this node hears from a steward
+// sets the entry's last contact to the receive time; an entry built from storage has none.
+func TestLastContact_SetByEveryContact(t *testing.T) {
+	ctx := context.Background()
+	newService := func(t *testing.T) *ControllerService {
+		storage := newTestFleetStorage(t)
+		require.NoError(t, storage.SetDeviceTenant(ctx, "dev-1", "tenant-a"))
+		return NewControllerServiceWithStorage(logging.NewNoopLogger(), storage)
+	}
+	skewed := func() time.Time { return time.Now().Add(-time.Hour) }
+	contacts := map[string]func(t *testing.T, svc *ControllerService) string{
+		"register": func(t *testing.T, svc *ControllerService) string {
+			require.NoError(t, svc.RegisterSteward("dev-1", "tenant-a", "addr", "registered"))
+			return "dev-1"
+		},
+		"accept registration": func(t *testing.T, svc *ControllerService) string {
+			resp, err := svc.AcceptRegistration(context.WithValue(ctx, ctxkeys.TenantID, "tenant-a"), &controllerpb.RegisterRequest{
+				Version: "v1", InitialDna: makeTestDNA("dna-1", map[string]string{"os": "linux", "hostname": "h1"}),
+			})
+			require.NoError(t, err)
+			return resp.StewardId
+		},
+		"connect, no entry": func(_ *testing.T, svc *ControllerService) string { svc.EnsureSteward("dev-1", "", ""); return "dev-1" },
+		"heartbeat, no entry": func(t *testing.T, svc *ControllerService) string {
+			require.True(t, svc.RecordHeartbeat("dev-1", "v1", skewed()))
+			return "dev-1"
+		},
+		"connect, loaded entry": func(t *testing.T, svc *ControllerService) string {
+			loadWithoutContact(t, svc, "dev-1")
+			svc.EnsureSteward("dev-1", "", "")
+			return "dev-1"
+		},
+		"heartbeat, loaded entry": func(t *testing.T, svc *ControllerService) string {
+			loadWithoutContact(t, svc, "dev-1")
+			require.True(t, svc.RecordHeartbeat("dev-1", "v1", skewed()))
+			return "dev-1"
+		},
+		"processed heartbeat": func(t *testing.T, svc *ControllerService) string {
+			loadWithoutContact(t, svc, "dev-1")
+			_, err := svc.ProcessHeartbeat(ctx, &controllerpb.HeartbeatRequest{StewardId: "dev-1", Status: "active"})
+			require.NoError(t, err)
+			return "dev-1"
+		},
+	}
+	for name, contact := range contacts {
+		t.Run(name, func(t *testing.T) {
+			svc := newService(t)
+			before := time.Now()
+			id := contact(t, svc)
+			info, ok := svc.GetStewardInfo(id)
+			require.True(t, ok)
+			assert.False(t, info.LastContact.Before(before), "last contact %v is before the contact at %v", info.LastContact, before)
+			assert.False(t, info.LastContact.After(time.Now()))
+		})
+	}
+}
+
+// loadWithoutContact warm-loads the registry and checks that the steward's entry records
+// no contact with this node.
+func loadWithoutContact(t *testing.T, svc *ControllerService, id string) {
+	t.Helper()
+	require.NoError(t, svc.LoadFromStorage(context.Background()))
+	info, ok := svc.GetStewardInfo(id)
+	require.True(t, ok, "precondition: warm-loaded")
+	require.True(t, info.LastContact.IsZero(), "an entry built from storage has had no contact here")
+}
+
 // TestLoadFromStorage_UnapprovedStewardNotIncluded: AC3 — a steward whose
 // registration is pending (quarantined, awaiting operator approval) must NOT
 // appear in the in-memory registry. Only the claim step (buildClaimResponse)
@@ -1861,6 +2555,102 @@ func TestListFleetStewards_TenantMapUnavailableUsesFleetRegistryTenant(t *testin
 	}
 	assert.True(t, foundInB,
 		"the fleet registry tenant is rewritten on a move, so it must still resolve the steward to tenant-b")
+}
+
+// fleetTenantOf returns the tenant the fleet list a caller scoped by ctx gets names for
+// stewardID, or "" when the list leaves the steward out.
+func fleetTenantOf(ctx context.Context, svc *ControllerService, stewardID string) string {
+	for _, s := range svc.ListFleetStewards(ctx) {
+		if s.ID == stewardID {
+			return s.TenantID
+		}
+	}
+	return ""
+}
+
+// TestListFleetStewards_TenantIsTheRecordedOne: a move made through a peer node changes
+// the durable stores only, so the list and its tenant scoping follow them, whether or not
+// this node has an entry for the steward. The steward record, which a move writes first,
+// decides over the device_tenant mapping.
+func TestListFleetStewards_TenantIsTheRecordedOne(t *testing.T) {
+	const id = "dev-moved"
+	for _, tt := range []struct {
+		name            string
+		entry           bool
+		record, mapping string
+		want            string
+	}{
+		{"entry, record and mapping moved", true, "tenant-b", "tenant-b", "tenant-b"},
+		{"entry, only the record moved yet", true, "tenant-b", "tenant-a", "tenant-b"},
+		{"entry, no record, mapping moved", true, "", "tenant-b", "tenant-b"},
+		{"entry, nothing recorded", true, "", "", "tenant-a"},
+		{"no entry, only the record moved yet", false, "tenant-b", "tenant-a", "tenant-b"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			mgr := openFleetStorageAt(t, t.TempDir())
+			t.Cleanup(func() { _ = mgr.Close() })
+			svc := NewControllerServiceWithStorage(logging.NewNoopLogger(), mgr)
+			stewardStore := pkgtesting.SetupTestStorage(t).GetStewardStore()
+			svc.SetStewardStore(stewardStore)
+			if tt.entry {
+				svc.stewards[id] = newDurableEntry(id, "tenant-a", "active", nil, false, time.Now())
+			}
+			if tt.record != "" {
+				require.NoError(t, stewardStore.RegisterSteward(ctx, &business.StewardRecord{
+					ID: id, TenantID: tt.record, Status: business.StewardStatusActive,
+				}))
+			}
+			if tt.mapping != "" {
+				require.NoError(t, mgr.SetDeviceTenant(ctx, id, tt.mapping))
+			}
+
+			assert.Equal(t, tt.want, fleetTenantOf(ctxkeys.WithSystem(ctx), svc, id))
+			for _, caller := range []string{"tenant-a", "tenant-b"} {
+				want := ""
+				if caller == tt.want {
+					want = tt.want
+				}
+				assert.Equal(t, want, fleetTenantOf(context.WithValue(ctx, ctxkeys.TenantID, caller), svc, id), "caller %s", caller)
+			}
+		})
+	}
+}
+
+// unlistableStewardStore is a real steward store whose record list cannot be read.
+type unlistableStewardStore struct {
+	business.StewardStore
+}
+
+func (unlistableStewardStore) ListStewards(context.Context) ([]*business.StewardRecord, error) {
+	return nil, errors.New("forced steward list failure")
+}
+
+// TestListFleetStewardsWithRecordedTenant: unreadable steward records are an error. An
+// unreadable device_tenant mapping is not, because the record names the tenant.
+func TestListFleetStewardsWithRecordedTenant(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	mgr := openFleetStorageAt(t, dataDir)
+	t.Cleanup(func() { _ = mgr.Close() })
+	svc := NewControllerServiceWithStorage(logging.NewNoopLogger(), mgr)
+	stewardStore := pkgtesting.SetupTestStorage(t).GetStewardStore()
+	svc.SetStewardStore(stewardStore)
+	svc.stewards["dev-1"] = newDurableEntry("dev-1", "tenant-a", "active", nil, false, time.Now())
+	require.NoError(t, stewardStore.RegisterSteward(ctx, &business.StewardRecord{
+		ID: "dev-1", TenantID: "tenant-b", Status: business.StewardStatusActive,
+	}))
+	dropDeviceTenantTable(t, dataDir)
+
+	stewards, err := svc.ListFleetStewardsWithRecordedTenant(ctxkeys.WithSystem(ctx))
+	require.NoError(t, err)
+	require.Len(t, stewards, 1)
+	assert.Equal(t, "tenant-b", stewards[0].TenantID)
+
+	svc.SetStewardStore(unlistableStewardStore{stewardStore})
+	stewards, err = svc.ListFleetStewardsWithRecordedTenant(ctxkeys.WithSystem(ctx))
+	require.ErrorIs(t, err, errFleetSourcesUnreadable)
+	assert.Empty(t, stewards)
 }
 
 // TestListFleetStewards_TenantMapUnavailableSkipsDNAOnlyDevice covers the

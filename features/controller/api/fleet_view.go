@@ -6,7 +6,9 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"time"
 
+	"github.com/cfgis/cfgms/features/controller/service"
 	controlplaneTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/logging"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
@@ -73,6 +75,18 @@ func (s *Server) fleetRecords(ctx context.Context, callerTenant string) (map[str
 	return out, true
 }
 
+// fleetStewardInfo is GetStewardInfo with the steward's status and last heartbeat as the
+// fleet knows them (service.FleetStatus, StewardInfo.UseRecordedHeartbeat).
+func (s *Server) fleetStewardInfo(ctx context.Context, stewardID string) (*service.StewardInfo, bool) {
+	info, ok := s.controllerService.GetStewardInfo(stewardID)
+	if ok {
+		rec := s.durableStewardRecord(ctx, stewardID)
+		info.Status = service.FleetStatus(info.Status, info.LastContact, rec)
+		info.UseRecordedHeartbeat(rec)
+	}
+	return info, ok
+}
+
 // durableStewardRecord fetches one steward from the durable store, or nil when
 // there is no store, no such record, or the lookup fails. Used as the
 // cluster-wide fallback when a steward is not attached to this node.
@@ -93,6 +107,16 @@ func (s *Server) durableStewardRecord(ctx context.Context, stewardID string) *bu
 		return nil
 	}
 	return rec
+}
+
+// recordLastSeen is the last_seen of a steward known from its durable record alone: its
+// last heartbeat, or its registration when it has sent none. The record's LastSeen is not
+// used: a change of status sets it, so it would show the loss of a lost steward.
+func recordLastSeen(rec *business.StewardRecord) time.Time {
+	if rec.LastHeartbeatAt.IsZero() {
+		return rec.RegisteredAt
+	}
+	return rec.LastHeartbeatAt
 }
 
 // writeStewardFromDurableRecord answers GET /stewards/{id} for a steward that
@@ -119,7 +143,7 @@ func (s *Server) writeStewardFromDurableRecord(w http.ResponseWriter, r *http.Re
 		TenantID:        rec.TenantID,
 		Version:         rec.Version,
 		Status:          string(rec.Status),
-		LastSeen:        rec.LastSeen,
+		LastSeen:        recordLastSeen(rec),
 		Hidden:          rec.Hidden,
 		ConnectionState: "disconnected",
 		ActiveSessions:  0,
@@ -127,16 +151,8 @@ func (s *Server) writeStewardFromDurableRecord(w http.ResponseWriter, r *http.Re
 		KeyProtectionLevel: rec.KeyProtectionLevel,
 		KeyAlgorithm:       effectiveKeyAlgorithm(rec.KeyAlgorithm),
 		HealthReasons:      healthReasonsFromRecord(rec),
-		LauncherVersion:    rec.LauncherVersion,
-		LauncherSHA256:     rec.LauncherSHA256,
-
-		LauncherChangeState:   rec.LauncherChangeState,
-		LauncherChangeVersion: rec.LauncherChangeVersion,
-
-		LauncherDeclaredVersion: rec.LauncherDeclaredVersion,
-		LauncherPlacementState:  rec.LauncherPlacementState,
-		LauncherPlacementError:  rec.LauncherPlacementError,
 	}
+	setLauncherView(&info, business.LauncherReportOf(rec))
 	s.attachTamperCodesTo(r.Context(), &info)
 	s.writeSuccessResponse(w, info)
 }

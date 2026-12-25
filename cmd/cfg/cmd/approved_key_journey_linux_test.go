@@ -91,6 +91,8 @@ type journeyController struct {
 
 	mu   sync.Mutex
 	taps []journeyTap // every presence request the browser approved
+	// tapBodies holds, for each of taps, the request body digest its page showed.
+	tapBodies []string
 	// running is the test (or subtest) whose cfg run the browser is answering.
 	running testing.TB
 }
@@ -106,7 +108,7 @@ type journeyTap struct {
 // service do, issues the administrator's admin bundle and seeds its passkey.
 //
 //duplication:justified test/integration/controller/health_routes_test.go -- the integration controller start lives in _test.go files of another package, which cannot be imported
-func startJourneyController(t *testing.T) *journeyController {
+func startJourneyController(t *testing.T, configure ...func(*controllerConfig.Config)) *journeyController {
 	t.Helper()
 	testutil.SetupSecretsEnvForTest(t)
 	root := t.TempDir()
@@ -141,6 +143,10 @@ func startJourneyController(t *testing.T) *journeyController {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = metrics.Close() })
 	cfg.MetricsListenAddr = metrics.Addr().String()
+
+	for _, change := range configure {
+		change(cfg)
+	}
 
 	logger := logging.NewNoopLogger()
 	_, err = initialization.Run(cfg, logger)
@@ -267,7 +273,10 @@ func (c *journeyController) approve(confirmURL string) error {
 	}
 	id := u.Query().Get("request_id")
 
-	var shown journeyTap
+	var shown struct {
+		journeyTap
+		BodySHA256 string `json:"body_sha256"`
+	}
 	if err := c.browserCall(http.MethodGet, "/api/v1/cli-presence/"+url.PathEscape(id), nil, &shown); err != nil {
 		return err
 	}
@@ -290,7 +299,8 @@ func (c *journeyController) approve(confirmURL string) error {
 		return err
 	}
 	c.mu.Lock()
-	c.taps = append(c.taps, shown)
+	c.taps = append(c.taps, shown.journeyTap)
+	c.tapBodies = append(c.tapBodies, shown.BodySHA256)
 	c.mu.Unlock()
 	return nil
 }
@@ -331,6 +341,16 @@ func (c *journeyController) tapped() []journeyTap {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return append([]journeyTap(nil), c.taps...)
+}
+
+// lastTapBody returns the request body digest the page of the last approved request showed.
+func (c *journeyController) lastTapBody() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.tapBodies) == 0 {
+		return ""
+	}
+	return c.tapBodies[len(c.tapBodies)-1]
 }
 
 // adminCall is a setup request on cfg's own admin-bundle client; a presence-gated route

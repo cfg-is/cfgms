@@ -89,6 +89,15 @@ func generateTestSigningCredential(t *testing.T) {
 	dir := t.TempDir()
 	ownByCurrentUser(t, dir)
 	overrideCredentialsDir(t, dir)
+	storeTestSigningCredential(t, signingCredentialName)
+}
+
+// storeTestSigningCredential adds that credential under keyName to the current credential
+// store, leaving what the store already holds, and points CFGMS_SIGNING_CERT at its
+// certificate.
+func storeTestSigningCredential(t *testing.T, keyName string) {
+	t.Helper()
+	dir := t.TempDir()
 
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
@@ -108,7 +117,7 @@ func generateTestSigningCredential(t *testing.T) {
 
 	credStore, err := newCredentialStore()
 	require.NoError(t, err)
-	require.NoError(t, credStore.Store(context.Background(), signingCredentialName, keyPEM))
+	require.NoError(t, credStore.Store(context.Background(), keyName, keyPEM))
 
 	certPath := filepath.Join(dir, "signing-cert.pem")
 	require.NoError(t, os.WriteFile(certPath, certPEM, 0600))
@@ -472,7 +481,7 @@ func TestStewardRunResult_PrintsJobInfo(t *testing.T) {
 	var requestPath string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requestPath = r.URL.Path
-		writeRunAPIResponse(w, []map[string]interface{}{
+		writeRunResultAPI(w, r, nil, []map[string]interface{}{
 			{
 				"job_id":       "job-001",
 				"run_id":       "run-result-id",
@@ -509,7 +518,7 @@ func TestStewardRunResult_PrintsJobInfo(t *testing.T) {
 
 func TestStewardRunResult_DeviceFilterShowsOnlyMatchingJobs(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeRunAPIResponse(w, []map[string]interface{}{
+		writeRunResultAPI(w, r, nil, []map[string]interface{}{
 			{"job_id": "job-001", "device_id": "device-alpha", "status": "completed"},
 			{"job_id": "job-002", "device_id": "device-beta", "status": "running"},
 		})
@@ -532,7 +541,7 @@ func TestStewardRunResult_DeviceFilterShowsOnlyMatchingJobs(t *testing.T) {
 
 func TestStewardRunResult_PrintsVersionAndHashColumns(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeRunAPIResponse(w, []map[string]interface{}{
+		writeRunResultAPI(w, r, nil, []map[string]interface{}{
 			{"job_id": "job-001", "device_id": "device-alpha", "status": "completed", "script_version": "1.2.0", "script_hash": "1a3c5e7f9b0d2f4a6c8e0a2c4e6f8b1d3f5a7c9e1b3d5f7a9c0e2a4c6e8f0b2d"},
 			{"job_id": "job-002", "device_id": "device-beta", "status": "pending"},
 			{"job_id": "job-003", "device_id": "device-gamma", "status": "completed", "script_version": "1.1.0", "script_hash": "2b4d6f8a0c1e3a5b7d9f1c3e5a7b9d0f2a4c6e8b0d1f3a5c7e9a1c3e5b7d9f0a"},
@@ -548,6 +557,7 @@ func TestStewardRunResult_PrintsVersionAndHashColumns(t *testing.T) {
 	output := captureStdout(t, func() {
 		require.NoError(t, runRunResult(stewardRunResultCmd, []string{"run-result-id"}))
 	})
+	output = runResultTable(t, output)
 
 	lines := strings.Split(strings.TrimSpace(output), "\n")
 	require.Len(t, lines, 5)
@@ -559,7 +569,7 @@ func TestStewardRunResult_PrintsVersionAndHashColumns(t *testing.T) {
 
 func TestStewardRunResult_WithoutVersionsPrintsNoVersionColumns(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeRunAPIResponse(w, []map[string]interface{}{
+		writeRunResultAPI(w, r, nil, []map[string]interface{}{
 			{"job_id": "job-001", "device_id": "device-alpha", "execution_id": "exec-111", "status": "completed"},
 		})
 	}))
@@ -573,6 +583,7 @@ func TestStewardRunResult_WithoutVersionsPrintsNoVersionColumns(t *testing.T) {
 	output := captureStdout(t, func() {
 		require.NoError(t, runRunResult(stewardRunResultCmd, []string{"run-result-id"}))
 	})
+	output = runResultTable(t, output)
 
 	var legacy bytes.Buffer
 	w := tabwriter.NewWriter(&legacy, 0, 0, 2, ' ', 0)
@@ -644,7 +655,7 @@ func TestStewardRunResult_DeviceFilterDecidesResultColumn(t *testing.T) {
 		{"job_id": "job-002", "device_id": "device-beta", "execution_id": "exec-222", "status": "expired", "result_detail": "expired, not run"},
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeRunAPIResponse(w, jobs)
+		writeRunResultAPI(w, r, nil, jobs)
 	}))
 	defer server.Close()
 
@@ -912,6 +923,13 @@ func TestStewardExecFlagsRegistered(t *testing.T) {
 // newRunCommandResolveServer creates a minimal test server for run-command confirm-gate tests.
 func newRunCommandResolveServer(t *testing.T, runID string, resolveMatches []map[string]interface{}, capturedBody *[]byte) *httptest.Server {
 	t.Helper()
+	return newRunCommandAnswerServer(t, map[string]interface{}{"run_id": runID}, resolveMatches, capturedBody)
+}
+
+// newRunCommandAnswerServer is newRunCommandResolveServer with the whole answer to the
+// command given.
+func newRunCommandAnswerServer(t *testing.T, answer map[string]interface{}, resolveMatches []map[string]interface{}, capturedBody *[]byte) *httptest.Server {
+	t.Helper()
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/fleet/resolve":
@@ -920,7 +938,7 @@ func newRunCommandResolveServer(t *testing.T, runID string, resolveMatches []map
 			if capturedBody != nil {
 				*capturedBody, _ = io.ReadAll(r.Body)
 			}
-			writeRunAPIResponse(w, map[string]string{"run_id": runID})
+			writeRunAPIResponse(w, answer)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -1042,6 +1060,98 @@ func TestRunCommand_JSONOutput_KeyedBySteward(t *testing.T) {
 	}
 	assert.True(t, keys["host-one#s1"], "output must contain key 'host-one#s1'")
 	assert.True(t, keys["host-two#s2"], "output must contain key 'host-two#s2'")
+}
+
+// runCommandSkipOffline runs `cfg steward run-command --skip-offline` for the stewards s1
+// (host-one) and s2 (host-two) against a controller that answers with answer, and returns
+// stdout, the "skipped" lines of stderr and the request body it received.
+func runCommandSkipOffline(t *testing.T, target string, jsonOutput bool, answer map[string]interface{}) (stdout string, skippedLines []string, body map[string]interface{}) {
+	t.Helper()
+	bundleFile := generateTestBundleWithRSA(t, t.TempDir())
+	var captured []byte
+	srv := newRunCommandAnswerServer(t, answer,
+		[]map[string]interface{}{
+			{"id": "s1", "dna": map[string]interface{}{"hostname": "host-one"}},
+			{"id": "s2", "dna": map[string]interface{}{"hostname": "host-two\x1b[31m"}},
+		},
+		&captured,
+	)
+	t.Cleanup(srv.Close)
+
+	saveStewardRunGlobals(t)
+	stewardURL = srv.URL
+	stewardTLSInsecure = true
+	bundlePath = bundleFile
+	stewardRunShell = "bash"
+	stewardRunTarget = target
+	stewardRunSkipOffline = true
+	stewardYes = true
+	stewardRunCommandJSONOutput = jsonOutput
+
+	stderr := captureStderr(t, func() {
+		stdout = captureStdout(t, func() {
+			require.NoError(t, runRunCommand(stewardRunCommandCmd, []string{"echo hello"}))
+		})
+	})
+	for _, line := range strings.Split(stderr, "\n") {
+		if strings.HasPrefix(line, "skipped ") {
+			skippedLines = append(skippedLines, line)
+		}
+	}
+	require.NoError(t, json.Unmarshal(captured, &body))
+	return stdout, skippedLines, body
+}
+
+// TestRunCommand_SkipOffline_NamesSkippedStewards verifies that each steward the
+// controller left out is named on stderr, with and without --target, and that stdout
+// still carries only the run ID.
+func TestRunCommand_SkipOffline_NamesSkippedStewards(t *testing.T) {
+	for _, target := range []string{"os:linux", ""} {
+		stdout, skippedLines, body := runCommandSkipOffline(t, target, false,
+			map[string]interface{}{"run_id": "run-skip", "skipped_offline": []string{"s2", "s-unlisted"}})
+
+		assert.Equal(t, true, body["skip_offline"])
+		assert.Equal(t, []interface{}{"s1", "s2"}, body["targets"], "the signed list names every matched steward")
+		assert.Equal(t, "run-skip\n", stdout)
+		assert.Equal(t, []string{
+			"skipped host-two\\x1b[31m#s2: offline, nothing was queued for it",
+			"skipped s-unlisted: offline, nothing was queued for it",
+		}, skippedLines)
+	}
+}
+
+// TestRunCommand_SkipOffline_JSONMarksSkippedStewards verifies that with --json a skipped
+// steward's entry is a failure with no run_id payload, and the others are successes.
+func TestRunCommand_SkipOffline_JSONMarksSkippedStewards(t *testing.T) {
+	stdout, skippedLines, _ := runCommandSkipOffline(t, "os:linux", true,
+		map[string]interface{}{"run_id": "run-skip", "skipped_offline": []string{"s2"}})
+
+	require.Len(t, skippedLines, 1)
+	assert.Contains(t, skippedLines[0], "#s2: offline")
+	var entries []KeyedOutputEntry
+	require.NoError(t, json.Unmarshal([]byte(stdout), &entries))
+	require.Len(t, entries, 2)
+	assert.Equal(t, "host-one#s1", entries[0].Key)
+	assert.True(t, entries[0].Success)
+	assert.JSONEq(t, `{"run_id":"run-skip"}`, string(entries[0].Payload))
+	assert.Empty(t, entries[0].Error)
+	assert.False(t, entries[1].Success)
+	assert.Empty(t, entries[1].Payload)
+	assert.Contains(t, entries[1].Error, "skipped: the steward is offline")
+}
+
+// TestRunCommand_SkipOffline_NoneSkipped verifies that an answer without skipped_offline
+// names no steward as skipped and marks every steward as a success.
+func TestRunCommand_SkipOffline_NoneSkipped(t *testing.T) {
+	stdout, skippedLines, _ := runCommandSkipOffline(t, "os:linux", true, map[string]interface{}{"run_id": "run-all"})
+
+	assert.Empty(t, skippedLines)
+	var entries []KeyedOutputEntry
+	require.NoError(t, json.Unmarshal([]byte(stdout), &entries))
+	require.Len(t, entries, 2)
+	for _, e := range entries {
+		assert.True(t, e.Success, e.Key)
+	}
 }
 
 // ---------------------------------------------------------------------------

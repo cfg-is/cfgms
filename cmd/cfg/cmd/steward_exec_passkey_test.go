@@ -54,6 +54,9 @@ type passkeyExecController struct {
 	auth  *softauthn.Authenticator
 
 	targets []StewardInfo
+	// resolved, when set, is what fleet/resolve answers in place of targets; the sign
+	// ceremony still binds targets, as the controller does when it leaves stewards out.
+	resolved []StewardInfo
 
 	// beginMutate edits the begin response before it is sent (nil: honest).
 	beginMutate func(resp *passkeyBeginView)
@@ -68,6 +71,7 @@ type passkeyExecController struct {
 	mu            sync.Mutex
 	pending       map[string]operatorpayload.Envelope // session cookie -> envelope awaiting finish
 	beginBodies   [][]byte
+	beginQueries  []string
 	dispatchBody  []byte
 	dispatchError string
 	begins        int
@@ -107,6 +111,10 @@ func (c *passkeyExecController) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	switch {
 	case r.Method == http.MethodPost && r.URL.Path == "/api/v1/fleet/resolve":
+		if c.resolved != nil {
+			writeRunAPIResponse(w, c.resolved)
+			return
+		}
 		writeRunAPIResponse(w, c.targets)
 	case r.Method == http.MethodPost && r.URL.Path == operatorPayloadSignBeginPath:
 		c.begin(w, r, session)
@@ -193,10 +201,11 @@ func (c *passkeyExecController) verifyProof(envelope operatorpayload.Envelope, p
 
 func (c *passkeyExecController) begin(w http.ResponseWriter, r *http.Request, session string) {
 	var req struct {
-		Selector         string `json:"selector"`
-		Content          []byte `json:"content"`
-		Shell            string `json:"shell"`
-		ExecutionContext string `json:"execution_context"`
+		Selector         string          `json:"selector"`
+		Content          []byte          `json:"content"`
+		Shell            string          `json:"shell"`
+		ExecutionContext string          `json:"execution_context"`
+		LibraryRun       *libraryRunName `json:"library_run"`
 	}
 	raw := readAll(c.t, r)
 	require.NoError(c.t, json.Unmarshal(raw, &req))
@@ -205,6 +214,7 @@ func (c *passkeyExecController) begin(w http.ResponseWriter, r *http.Request, se
 	defer c.mu.Unlock()
 	c.begins++
 	c.beginBodies = append(c.beginBodies, raw)
+	c.beginQueries = append(c.beginQueries, r.URL.RawQuery)
 	if c.beginStatus != 0 {
 		c.writeError(w, c.beginStatus, c.beginError)
 		return
@@ -213,6 +223,10 @@ func (c *passkeyExecController) begin(w http.ResponseWriter, r *http.Request, se
 	targets := make([]string, 0, len(c.targets))
 	for _, m := range c.targets {
 		targets = append(targets, m.ID)
+	}
+	if req.LibraryRun != nil {
+		built := libraryRunTestEnvelope(c.t, *req.LibraryRun, targets)
+		req.Content, req.Shell = built.Content, built.Shell
 	}
 	nonce := make([]byte, 32)
 	_, err := rand.Read(nonce)

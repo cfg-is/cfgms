@@ -227,6 +227,18 @@ func TestEvaluateWorkflow_CommentModeNeverApprovesWithoutOptIn(t *testing.T) {
 	assert.Empty(t, d.Method)
 }
 
+// A published, verified version without the opt-in is pending with the named reason,
+// which a caller is shown as it is.
+func TestEvaluateWorkflow_MissingOptInNamesWhatToAdd(t *testing.T) {
+	env := newWFEvalEnv(t)
+	d := env.evalWF(wfOwner, env.stagePublished(false), wfOwner)
+	assert.Equal(t, ContentDecisionPending, d.State)
+	assert.Equal(t, workflow.ApprovalReasonNotOptedIn, d.Reason)
+	assert.Contains(t, d.Reason, "preapproved_for_automation: true")
+	assert.True(t, workflow.IsAutomationOptInMissingReason(d.Reason))
+	assert.Equal(t, d.Reason, workflow.CallerApprovalReason(d.Reason))
+}
+
 func TestEvaluateWorkflow_PublishedWithoutOptInIsNotApprovedInAnyMode(t *testing.T) {
 	signer := newEvalSigner(t)
 	env := newWFEvalEnv(t)

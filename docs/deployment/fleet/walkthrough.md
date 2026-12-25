@@ -375,13 +375,20 @@ The script:
 
 > **Compile-baked URL** (alternative): if the binary was built with
 > `make build-steward STEWARD_CONTROLLER_URL=https://<IP>:9080`, you can omit
-> `--controller-url` and `--controller-ca`. The URL is baked in and trusted as strongly
-> as the signed binary itself. Install-pinned is preferred when distributing the same
-> binary to multiple controllers.
+> `--controller-url`. The URL is baked in and trusted as strongly as the signed binary
+> itself. The build does not carry the controller CA certificate, so still pass
+> `--controller-ca` and `--fingerprint`. You can omit them only when the host already has
+> the controller CA certificate, at `/etc/cfgms/controller-ca.crt` or in its system trust
+> store. Install-pinned is preferred when distributing the same binary to multiple
+> controllers.
 
-> **TOFU (lab only)**: omit `--controller-ca` to use trust-on-first-use semantics. The CA
-> from the first registration response is pinned and immutable thereafter. Only use TOFU in
-> lab environments where the initial registration is known to be untampered.
+> **TOFU (lab only)**: omit `--controller-ca`, and keep no `ca.crt` beside `install.sh`
+> (the script uses it), to use trust-on-first-use semantics. The CA
+> from the first registration response is pinned and immutable thereafter. The steward
+> verifies the controller's TLS certificate before it registers, so the controller CA
+> certificate must already be in the host's system trust store. Without it, registration
+> fails. Only use TOFU in lab environments where the initial registration is known to be
+> untampered.
 
 ### 4d — Install on Windows (MSI via RMM — `msiexec /qn`)
 
@@ -390,7 +397,8 @@ your RMM tool:
 
 ```bash
 # Download the Windows package (contains the MSI + CA cert)
-curl -O https://<CONTROLLER_IP>:9080/api/v1/installer/download/windows/amd64
+curl --fail --cacert /path/to/controller-ca.crt \
+  -O https://<CONTROLLER_IP>:9080/api/v1/installer/download/windows/amd64
 ```
 
 The MSI takes the registration token by file (`REGTOKEN_FILE`), never as an MSI
@@ -430,7 +438,8 @@ Remove-Item -Recurse -Force $tokenDir
 
 ```bash
 # Download the macOS package
-curl -O https://<CONTROLLER_IP>:9080/api/v1/installer/download/darwin/amd64
+curl --fail --cacert /path/to/controller-ca.crt \
+  -O https://<CONTROLLER_IP>:9080/api/v1/installer/download/darwin/amd64
 ```
 
 Distribute the `.pkg` through your MDM tool or install manually:

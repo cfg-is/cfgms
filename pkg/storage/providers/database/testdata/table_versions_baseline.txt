@@ -18,7 +18,6 @@ cfgms_batch_jobs 1
 cfgms_cert_revocations 1
 cfgms_execution_grants 1
 cfgms_execution_queue 1
-cfgms_execution_queue_v2 1
 cfgms_ip_trust_ranges 1
 cfgms_leases 1
 cfgms_module_approvals 1
@@ -38,6 +37,7 @@ cfgms_signing_cursor 1
 cfgms_signing_trust_acks 1
 cfgms_tenant_pending_deletions 1
 cfgms_tenants 1
+cfgms_trigger_schedule_claims 5
 cfgms_triggers 1
 cfgms_upgrade_records 1
 cfgms_workflow_approvals 1
@@ -48,6 +48,7 @@ config_history 1
 configs 1
 pending_refresh_requests 1
 rbac_permissions 1
+rbac_query_sets 5
 rbac_role_assignments 1
 rbac_roles 1
 rbac_subjects 1

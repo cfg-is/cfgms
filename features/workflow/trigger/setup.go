@@ -68,6 +68,9 @@ const (
 	AttentionNotPinned    = "not_pinned"
 	// AttentionStopped marks a trigger a fire stopped (Stopped is set).
 	AttentionStopped = "stopped"
+	// AttentionCannotRun marks a trigger that could not be set up to fire (StatusReason
+	// is set).
+	AttentionCannotRun = "cannot_run"
 	// AttentionAny is the list filter value matching a trigger with any marker.
 	AttentionAny = "any"
 )
@@ -81,8 +84,9 @@ const (
 	SetupActionClaim  SetupAction = "claim"
 )
 
-// Sentinel kinds of a refused set-up. The REST handlers map them to 400, 403, 404
-// and 409; a SetupError wraps one of them.
+// Sentinel kinds of a refused set-up. The REST handlers map them to 400, 403, 404,
+// 409 and 503; a SetupError wraps one of them. ErrSetupCheckUnavailable is a check
+// that could not be made (a store read failed): nothing was found wrong with the set-up.
 var (
 	ErrSetupInvalid            = errors.New("trigger set-up is invalid")
 	ErrSetupForbidden          = errors.New("trigger set-up is not allowed")
@@ -90,6 +94,7 @@ var (
 	ErrGrantUnavailable        = errors.New("the automation grant is not available")
 	ErrNotTriggerOwner         = errors.New("caller is not the trigger owner")
 	ErrSetupAuditUnavailable   = errors.New("trigger set-up could not be audited")
+	ErrSetupCheckUnavailable   = errors.New("trigger set-up could not be checked")
 	errSetupAuthorizerRequired = "this set-up requires a set-up authorizer"
 )
 
@@ -104,10 +109,16 @@ type SetupError struct {
 	Kind    error
 	Reason  string
 	Message string
+	// Publication says why the pinned version does not verify and which called workflows
+	// to publish first; nil for a refusal about something else.
+	Publication *workflow.PublicationState
 }
 
 func (e *SetupError) Error() string { return e.Message }
 func (e *SetupError) Unwrap() error { return e.Kind }
+
+// ReasonScheduleInvalid is the reason code of a schedule that cannot run.
+const ReasonScheduleInvalid = "schedule_invalid"
 
 // NewSetupError returns a SetupError of the given kind.
 func NewSetupError(kind error, reason, message string) *SetupError {
@@ -215,7 +226,16 @@ func attentionMarkers(t *Trigger) []string {
 	if t.Stopped != nil {
 		out = append(out, AttentionStopped)
 	}
+	if t.StatusReason != "" {
+		out = append(out, AttentionCannotRun)
+	}
 	return out
+}
+
+// clearComputed clears the fields of t that are computed on read, which a caller never
+// sets and the store never holds.
+func clearComputed(t *Trigger) {
+	t.Ownerless, t.Attention, t.StatusReason = false, nil, ""
 }
 
 // readCopy returns the copy of t handed to callers, with the computed fields set and
@@ -262,7 +282,7 @@ func matchesAttention(t *Trigger, want string) bool {
 
 // ValidAttentionFilter reports whether v is an accepted ?attention= value.
 func ValidAttentionFilter(v string) bool {
-	return v == AttentionOwnerUnknown || v == AttentionNotPinned || v == AttentionStopped || v == AttentionAny
+	return v == AttentionOwnerUnknown || v == AttentionNotPinned || v == AttentionStopped || v == AttentionCannotRun || v == AttentionAny
 }
 
 // scopeTenantIDPattern is the path-safe form of a tenant id in a scope.
@@ -400,6 +420,9 @@ func (tm *TriggerManagerImpl) checkSetup(ctx context.Context, action SetupAction
 func (tm *TriggerManagerImpl) authorizeSetupAudited(ctx context.Context, action SetupAction, proposed, stored *Trigger) error {
 	err := validateSetupFields(proposed)
 	if err == nil {
+		err = refuseNodeTimezone(proposed, stored)
+	}
+	if err == nil {
 		err = tm.authorizeSetup(ctx, action, proposed, stored)
 	}
 	if err != nil {
@@ -484,7 +507,7 @@ func (tm *TriggerManagerImpl) ClaimTrigger(ctx context.Context, triggerID string
 // the store first. The write is conditional on the record the claim was decided on, so a
 // claim lifts a revocation only when it read it. Caller holds tm.mutex.
 func (tm *TriggerManagerImpl) claimTriggerLocked(ctx context.Context, triggerID string, req *ClaimRequest) (*Trigger, error) {
-	tm.reconcileFromStoreLocked(ctx)
+	_ = tm.reconcileFromStoreLocked(ctx) // logged there; this node's copy answers
 
 	tenantID := extractTenantFromContext(ctx)
 	base, err := tm.decisionBaseLocked(ctx, triggerID)
@@ -508,12 +531,16 @@ func (tm *TriggerManagerImpl) claimTriggerLocked(ctx context.Context, triggerID 
 	if err := tm.authorizeSetupAudited(ctx, SetupActionClaim, next, existing); err != nil {
 		return nil, err
 	}
+	// A schedule that cannot run does not refuse the claim, since only the owner can repair
+	// it. The next reconcile loads such a trigger in error, and the answer says so.
+	broken := refuseUnrunnable(next, next.Status)
 	// A claim changes no credential: it keeps the stored credential references.
-	claim := setupWrite{action: SetupActionClaim, rule: liftRevocation, plan: keepCredentials, inMemory: !base.fromStore}
+	claim := setupWrite{action: SetupActionClaim, rule: liftRevocation, plan: keepCredentials, inMemory: !base.fromStore && broken == nil}
 	if err := tm.replaceTriggerLocked(ctx, base, next, claim); err != nil {
 		return nil, err
 	}
-	return readCopy(next), nil
+	markNotSetUp(next, broken)
+	return tm.answeredCopy(next), nil
 }
 
 // claimedCopy is existing as claimed by principal at now with req applied.
@@ -527,8 +554,7 @@ func claimedCopy(existing *Trigger, req *ClaimRequest, principal string, now tim
 	next.AuthorizedAt = now
 	next.UpdatedBy = principal
 	next.UpdatedAt = now
-	next.Ownerless = false
-	next.Attention = nil
+	clearComputed(&next)
 	// A fire only stops an active trigger, so a stop that is not a revocation resumes
 	// whether or not it records ResumeActive (stops stored before the field existed).
 	if existing.Stopped != nil && (existing.Stopped.ResumeActive || !existing.Revoked()) {

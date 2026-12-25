@@ -176,13 +176,16 @@ type CertificateProvisionResult struct {
 
 // RoleInfo represents role information
 type RoleInfo struct {
-	ID          string    `json:"id"`
-	Name        string    `json:"name"`
-	Description string    `json:"description"`
-	Permissions []string  `json:"permissions"`
-	TenantID    string    `json:"tenant_id"`
-	CreatedAt   time.Time `json:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	Description string   `json:"description"`
+	Permissions []string `json:"permissions"`
+	TenantID    string   `json:"tenant_id"`
+	// QuerySetID is the query set of the role. Omitted in a create it is the
+	// minimal technician set; omitted in an update the set is kept.
+	QuerySetID string    `json:"query_set_id,omitempty"`
+	CreatedAt  time.Time `json:"created_at"`
+	UpdatedAt  time.Time `json:"updated_at"`
 }
 
 // SubjectInfo represents subject information
@@ -279,11 +282,14 @@ type ConfigPushResponse struct {
 
 // ConfigPushDelivery references one steward's durable delivery record for a
 // config push (Issue #3757). CommandID is the ID to pass to
-// GET /api/v1/commands/{id} to watch this specific delivery's lifecycle.
+// GET /api/v1/commands/{id} to watch this specific delivery's lifecycle. Status is
+// normally pending with the detail sent_awaiting_steward: the sync was sent, and the
+// delivery becomes acknowledged when the steward reports it completed.
 type ConfigPushDelivery struct {
 	StewardID string `json:"steward_id"`
 	CommandID string `json:"command_id"`
 	Status    string `json:"status"`
+	Detail    string `json:"detail,omitempty"`
 }
 
 // DeploymentSummary holds aggregate counts for a config deployment query.

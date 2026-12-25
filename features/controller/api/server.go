@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -29,6 +30,7 @@ import (
 	clusterdeliverypb "github.com/cfgis/cfgms/api/proto/clusterdelivery"
 	commonpb "github.com/cfgis/cfgms/api/proto/common"
 	"github.com/cfgis/cfgms/features/config/rollback"
+	"github.com/cfgis/cfgms/features/controller/changegate"
 	"github.com/cfgis/cfgms/features/controller/cluster"
 	"github.com/cfgis/cfgms/features/controller/commands"
 	"github.com/cfgis/cfgms/features/controller/config"
@@ -113,6 +115,7 @@ type Server struct {
 	mspEmailExtra                   map[string]interface{}                   // extra provider keys for the MSP sender (tests only, same role as emailExtra)
 	emailExtra                      map[string]interface{}                   // Issue #4710: extra provider keys (tests only, e.g. root_ca_pem for an in-process SMTP server)
 	secretStore                     secretsif.SecretStore                    // M-AUTH-1: Central secrets provider for API keys
+	payloadDigester                 *controllerrun.PayloadDigester           // Keyed digest of a signed payload in its audit entry
 	accounts                        map[string]*account                      // Issue #2490: web-admin account cache (lazy-init, guarded by mu; durable copy lives in secretStore)
 	registrationTokenStore          registration.Store                       // Registration token store for steward registration
 	corsConfig                      *CORSConfig                              // CORS configuration
@@ -129,9 +132,6 @@ type Server struct {
 	fleetQuery                      fleet.FleetQuery                         // ADR-031 Decision 3, Issue #3764: one cluster-safe-by-construction fleet source (retires the Issue #603/#3495 node-local vs. cluster-wide split)
 	gitSyncWebhookHandler           http.Handler                             // Issue #666: git-sync webhook endpoint (optional)
 	auditManager                    *audit.Manager                           // Issue #775: registration audit events
-	scriptTracker                   script.ExecutionTracker                  // Issue #708: durable execution audit records
-	scriptAuditLogger               *script.AuditLogger                      // Issue #708: in-memory execution metrics
-	scriptMonitor                   *script.ExecutionMonitor                 // Issue #708: active execution tracking
 	scriptRepo                      script.ScriptRepository                  // Issue #1670: git-backed script library
 	privilegeStore                  cfgconfig.ConfigStore                    // Issue #1670: controller-side script privilege metadata
 	commandPublisher                *commands.Publisher                      // Issue #1319: fan-out config push to active stewards
@@ -179,6 +179,7 @@ type Server struct {
 	membershipStore                 cluster.MembershipStore                  // Issue #2283: cluster node membership (nil when cluster not configured)
 	routingStore                    business.RoutingStore                    // Issue #3895: shared steward-routing table (ADR-031 Decision 3), consulted for the decommission drain-wait's target-node session count; nil falls back to the local registry
 	decommissionTimeout             time.Duration                            // Issue #3895: how long the decommission drain-wait polls before forcing decommission; defaults to defaultDecommissionTimeout in NewServer, overridable in tests
+	changes                         changegate.Gate                          // closed while the database is compacted (PauseChanges)
 	clusterDraining                 atomic.Bool                              // Issue #2283: true after drain is initiated; causes /health to return 503
 	batchJobStore                   business.BatchJobStore                   // Issue #2296: durable batch-job persistence
 	batchJobExecutor                jobExecutor                              // Issue #2296: rolling-batch executor for fleet-wide updates
@@ -465,6 +466,7 @@ func New(
 		stopCredentialRequestSweep:    make(chan struct{}),
 		credentialRequestSweepDone:    make(chan struct{}),
 		credentialRequestSweepLease:   leases.credentialRequest,
+		payloadDigester:               controllerrun.NewPayloadDigester(secretStore, logger),
 
 		stopTenantCrossingExpirySweep:  make(chan struct{}),
 		tenantCrossingExpirySweepDone:  make(chan struct{}),
@@ -526,6 +528,12 @@ func New(
 	}
 
 	server.loadAPIKeysAndScan()
+
+	// Certificates issued before records existed become known to every node here.
+	if err := server.recordLocalSigningCertificates(context.Background()); err != nil {
+		logger.Warn("Failed to record some of this node's payload-signing certificates; other nodes do not know them",
+			"error", logging.SanitizeLogValue(err.Error()))
+	}
 
 	server.seedTestAPIKeys()
 
@@ -634,8 +642,8 @@ func newServerAuthDefense(server *Server, logger logging.Logger) *authdefense.Au
 	)
 }
 
-// loadAPIKeysAndScan loads the persisted API keys and runs the startup scans
-// over them and over stored accounts. Every failure is logged and construction
+// loadAPIKeysAndScan loads the persisted API keys, runs the startup scans over them
+// and over stored accounts, and gives stored accounts their RBAC subjects. Every failure is logged and construction
 // continues.
 func (s *Server) loadAPIKeysAndScan() {
 	// M-AUTH-1: Load existing API keys from secret store
@@ -655,6 +663,10 @@ func (s *Server) loadAPIKeysAndScan() {
 	if err := s.scanAccountsForStalePermissions(context.Background()); err != nil {
 		s.logger.Warn("Startup scan for accounts with stale permissions failed; continuing", "error", err)
 	}
+
+	// Accounts stored before they had an RBAC subject get one, so that roles can be
+	// assigned to them.
+	s.ensureStoredAccountSubjects(context.Background())
 }
 
 // seedTestAPIKeys seeds test API keys only when explicitly requested via environment variable.
@@ -687,10 +699,11 @@ func (s *Server) seedRegionAPIKeys() {
 				// steward:read-dna and config:push cover the other endpoints
 				// that suite calls: GET /stewards/{id}/dna for the config hash
 				// and POST /config/push for configuration continuity.
+				// workflow:write lets it create the workflows that it executes.
 				Permissions: []string{
 					"steward:read", "steward:read-dna", "steward:auth-refresh",
 					"config:push",
-					"workflow:execute", "workflow:read",
+					"workflow:execute", "workflow:read", "workflow:write",
 					"ha:read-status", "ha:read-cluster", "ha:read-leader", "ha:read-nodes",
 				},
 				// Steward lookups are tenant-scoped. These keys exist to observe
@@ -914,6 +927,7 @@ func (s *Server) setupRouter() {
 	// ADR-036 Amendment 3: a script relay request reaches only permission-gated routes,
 	// on this router (public routes included), not only on the api subrouter.
 	s.router.Use(s.relayRouteGuard)
+	s.router.Use(s.changeGateMiddleware) // refuses what can change something while PauseChanges holds
 
 	// gorilla/mux's Use() middleware chain is only built for matched routes
 	// (mux.Router.Match skips it whenever MatchErr != nil), so unmatched-route 404s and
@@ -1895,11 +1909,14 @@ func (s *Server) SetWorkflowHandler(h *WorkflowHandler) {
 	// Epic #6900: every manual run start passes the one start check, and every step of
 	// a running run checks that its origin is still live (the check's liveness part).
 	h.SetRunStartCheck(s.authorizeRunStart)
+	h.SetWorkflowListCheck(s.originMayListWorkflowsIn)
 	if h.engine != nil {
 		h.engine.SetRunOriginCheck(s.RunOriginLive)
 	}
 	// Epic #6900: script-run-<id> is derived from the script library whenever it runs.
 	h.scriptRuns = s
+	// Epic #6900: a run now of a library script may carry the person's run signature.
+	h.runSignatures = s
 	// ADR-036 Amendment 3: the trigger manager checks and audits every set-up.
 	s.installTriggerSetup(h)
 	workflowRouter := s.apiRouter.PathPrefix("/workflows").Subrouter()
@@ -1922,19 +1939,10 @@ func (s *Server) SetWorkflowHandler(h *WorkflowHandler) {
 	}); err != nil {
 		panic(fmt.Sprintf("SetWorkflowHandler: %v", err))
 	}
+	if err := s.validateSignedRunRoutes(); err != nil {
+		panic(fmt.Sprintf("SetWorkflowHandler: %v", err))
+	}
 	s.logger.Info("Workflow and trigger API routes registered")
-}
-
-// GetRouter returns the HTTP router for testing purposes.
-func (s *Server) GetRouter() http.Handler {
-	return s.router
-}
-
-// GetSecretStore returns the central secrets provider so callers outside the api
-// package (e.g. server.initializeWorkflowHandler) can thread it into subsystems
-// that require secret access (Issue #2374).
-func (s *Server) GetSecretStore() secretsif.SecretStore {
-	return s.secretStore
 }
 
 // SetApprovalHook replaces the registration approval hook (Issue #422).
@@ -1947,15 +1955,16 @@ func (s *Server) SetApprovalHook(hook RegistrationApprovalHook) {
 	}
 }
 
-// SetScriptModule wires the script module components so the script API handlers
-// return real execution data (Issue #708). Call this after New() returns but
-// before Start() is called.
-func (s *Server) SetScriptModule(tracker script.ExecutionTracker, auditLogger *script.AuditLogger, monitor *script.ExecutionMonitor) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.scriptTracker = tracker
-	s.scriptAuditLogger = auditLogger
-	s.scriptMonitor = monitor
+// GetRouter returns the HTTP router for testing purposes.
+func (s *Server) GetRouter() http.Handler {
+	return s.router
+}
+
+// GetSecretStore returns the central secrets provider so callers outside the api
+// package (e.g. server.initializeWorkflowHandler) can thread it into subsystems
+// that require secret access (Issue #2374).
+func (s *Server) GetSecretStore() secretsif.SecretStore {
+	return s.secretStore
 }
 
 // SetScriptRepository wires the git-backed script library so that
@@ -2867,12 +2876,6 @@ func (s *Server) setupTLS() (*tls.Config, error) {
 
 // setupManagedTLS configures TLS using managed certificates.
 func (s *Server) setupManagedTLS() (*tls.Config, error) {
-	// External source: load API cert from disk (e.g., certbot/Let's Encrypt)
-	if s.cfg.Certificate != nil && s.cfg.Certificate.GetPublicAPISource() == "external" {
-		return s.setupExternalPublicAPICert()
-	}
-
-	// Internal source: use or generate a purpose-scoped PublicAPI certificate
 	serverCert, err := s.getServerCertificate()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get server certificate: %w", err)
@@ -2904,41 +2907,6 @@ func (s *Server) setupManagedTLS() (*tls.Config, error) {
 			tlsConfig.ClientCAs.AppendCertsFromPEM(haCACertPEM)
 		}
 	}
-
-	return tlsConfig, nil
-}
-
-// setupExternalPublicAPICert loads TLS certificates from external files (e.g., certbot/Let's Encrypt)
-func (s *Server) setupExternalPublicAPICert() (*tls.Config, error) {
-	if s.cfg.Certificate.PublicAPI == nil {
-		return nil, fmt.Errorf("public API certificate configuration required for external source")
-	}
-
-	certPath := s.cfg.Certificate.PublicAPI.CertPath
-	keyPath := s.cfg.Certificate.PublicAPI.KeyPath
-	if certPath == "" || keyPath == "" {
-		return nil, fmt.Errorf("cert_path and key_path required for external public API certificate")
-	}
-
-	// #nosec G304 - Certificate paths are controlled via configuration
-	certPEM, err := os.ReadFile(certPath)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read external public API certificate: %w", err)
-	}
-
-	// #nosec G304 - Certificate paths are controlled via configuration
-	keyPEM, err := os.ReadFile(keyPath)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read external public API key: %w", err)
-	}
-
-	tlsConfig, err := cert.CreateServerTLSConfig(certPEM, keyPEM, nil, tls.VersionTLS12)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create TLS config from external certificates: %w", err)
-	}
-
-	s.logger.Info("HTTP API using external public API certificate",
-		"cert_path", certPath)
 
 	return tlsConfig, nil
 }
@@ -3006,14 +2974,15 @@ func (s *Server) getServerCertificate() (*cert.Certificate, error) {
 		return nil, fmt.Errorf("no valid API certificate found and certificate lifecycle management is disabled")
 	}
 
+	names := s.cfg.Certificate.ServerOrDefault()
 	s.logger.Info("Generating new API certificate for HTTP server",
-		"common_name", s.cfg.Certificate.Server.CommonName)
+		"common_name", names.CommonName)
 
 	serverConfig := &cert.ServerCertConfig{
-		CommonName:   s.cfg.Certificate.Server.CommonName,
-		DNSNames:     s.cfg.Certificate.Server.DNSNames,
-		IPAddresses:  s.cfg.Certificate.Server.IPAddresses,
-		Organization: s.cfg.Certificate.Server.Organization,
+		CommonName:   names.CommonName,
+		DNSNames:     names.DNSNames,
+		IPAddresses:  names.IPAddresses,
+		Organization: names.Organization,
 		ValidityDays: s.cfg.Certificate.ServerCertValidityDays,
 	}
 
@@ -3038,31 +3007,16 @@ func (s *Server) missingServerCertSANs(c *cert.Certificate) ([]string, error) {
 		return nil, fmt.Errorf("failed to parse API certificate: %w", err)
 	}
 
+	names := s.cfg.Certificate.ServerOrDefault()
 	var missing []string
-	for _, want := range s.cfg.Certificate.Server.DNSNames {
-		found := false
-		for _, have := range parsed.DNSNames {
-			if strings.EqualFold(want, have) {
-				found = true
-				break
-			}
-		}
-		if !found {
+	for _, want := range names.DNSNames {
+		if !slices.ContainsFunc(parsed.DNSNames, func(have string) bool { return strings.EqualFold(want, have) }) {
 			missing = append(missing, want)
 		}
 	}
-	for _, want := range s.cfg.Certificate.Server.IPAddresses {
-		wantIP := net.ParseIP(want)
-		found := false
-		if wantIP != nil {
-			for _, have := range parsed.IPAddresses {
-				if have.Equal(wantIP) {
-					found = true
-					break
-				}
-			}
-		}
-		if !found {
+	for _, want := range names.IPAddresses {
+		// An entry that is not an IP address parses to nil, which equals no SAN.
+		if !slices.ContainsFunc(parsed.IPAddresses, net.ParseIP(want).Equal) {
 			missing = append(missing, want)
 		}
 	}

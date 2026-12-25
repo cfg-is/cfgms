@@ -12,7 +12,6 @@ import (
 
 	"github.com/cfgis/cfgms/features/controller/fleet"
 	"github.com/cfgis/cfgms/features/controller/fleet/selector"
-	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
@@ -128,30 +127,17 @@ type SelectorResolveRequest struct {
 	Selector string `json:"selector"`
 }
 
-// selectorResolveError carries the HTTP status/code/message a selector-resolution failure
-// should produce. It lets resolveSelectorFilter be shared between handleResolveSelector and
-// handleOperatorPayloadSignBegin (Issue #3695) while each handler keeps its own response
-// envelope and success-path shaping.
-type selectorResolveError struct {
-	status  int
-	message string
-	code    string
-}
-
 // resolveSelectorFilter parses selectorExpr and enforces the caller's tenant subtree scope,
-// returning a filter ready for fleetQuery.Search. An explicit tenant prefix in the selector
-// must be at or below the caller's own node; an absent prefix defaults to the caller's entire
-// subtree. Root-scoped callers (ctxkeys.TenantScope) are unrestricted.
-//
-// This is the sole tenant-scoping enforcement path for selector-driven target resolution —
-// shared rather than duplicated so every caller (handleResolveSelector,
-// handleOperatorPayloadSignBegin) enforces identical cross-tenant boundaries.
+// returning a filter ready for fleetQuery.Search. The tenant the selector names, or the
+// caller's entire subtree when it names none, is resolved by scopeSelector. actionRoute is
+// that of selectorScope: empty for the read (handleResolveSelector), the route for an
+// action (handleOperatorPayloadSignBegin).
 //
 // Migrated to ctxkeys.TenantScope (Issue #4335): an unset scope is refused rather than
 // silently treated as unrestricted the way a raw ctxkeys.TenantID=="" comparison would —
 // that ambiguity is exactly what let a plumbing bug (a dropped context, or a wrong
 // context key) resolve every selector fleet-wide instead of denying the request.
-func (s *Server) resolveSelectorFilter(ctx context.Context, selectorExpr string) (fleet.Filter, *selectorResolveError) {
+func (s *Server) resolveSelectorFilter(r *http.Request, selectorExpr, actionRoute string) (fleet.Filter, *selectorResolveError) {
 	if selectorExpr == "" {
 		return fleet.Filter{}, &selectorResolveError{
 			status: http.StatusBadRequest, code: "MISSING_SELECTOR",
@@ -168,7 +154,7 @@ func (s *Server) resolveSelectorFilter(ctx context.Context, selectorExpr string)
 		}
 	}
 
-	scope, _ := ctx.Value(ctxkeys.TenantScopeKey).(ctxkeys.TenantScope)
+	scope := callerTenantScope(r)
 	var tid string
 	switch {
 	case scope.IsRoot(): //architecture:allow-root-scope -- builds the query filter only; a read filters its results with splitReadableResults and an action applies authorizeFleetTargets
@@ -183,21 +169,9 @@ func (s *Server) resolveSelectorFilter(ctx context.Context, selectorExpr string)
 		}
 	}
 
-	if parsedTenantPath != "" {
-		if tid != "" && !selectorPathWithinCaller(tid, parsedTenantPath) {
-			s.logger.Info("Selector tenant outside caller subtree",
-				"parsed_tenant", logging.SanitizeLogValue(parsedTenantPath),
-				"caller_tenant", logging.SanitizeLogValue(tid))
-			return fleet.Filter{}, &selectorResolveError{
-				status: http.StatusForbidden, code: "CROSS_TENANT",
-				message: "Target tenant is outside the caller's authorized subtree",
-			}
-		}
-		filter.TenantSubtree = parsedTenantPath
-	} else if tid != "" {
-		s.scopeFilterToTenantSubtree(ctx, &filter, tid)
+	if rerr := s.scopeSelector(r, &filter, parsedTenantPath, selectorScope{bound: tid, actionRoute: actionRoute}); rerr != nil {
+		return fleet.Filter{}, rerr
 	}
-
 	return filter, nil
 }
 
@@ -215,9 +189,9 @@ func (s *Server) handleResolveSelector(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	filter, rerr := s.resolveSelectorFilter(r.Context(), req.Selector)
+	filter, rerr := s.resolveSelectorFilter(r, req.Selector, "")
 	if rerr != nil {
-		s.writeErrorResponse(w, rerr.status, rerr.message, rerr.code)
+		s.writeSelectorResolveError(w, rerr)
 		return
 	}
 

@@ -9,6 +9,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, renderHook, waitFor } from '@testing-library/react'
 import { parseTriggerItem, useTriggerList } from './useWorkflows.ts'
+import { parseApiError } from './workflowErrors.ts'
 import {
   TriggerRequestError,
   addScopeAndAuthority,
@@ -75,11 +76,14 @@ describe('triggerReasonSentence', () => {
     expect(triggerReasonSentence('no_pinned_version')).toBe('No pinned version. Pin a published version to let it run.')
     expect(triggerReasonSentence('not_pinned')).toBe('No pinned version. Pin a published version to let it run.')
     expect(triggerReasonSentence('version_not_verified')).toBe(
-      'The pinned version was changed after it was pinned, or is no longer published. Pin a published version again.',
+      'The pinned version, or a workflow it calls at the version its publication binds, was changed or is no longer published, or the workflows it calls nest deeper than 8, call each other in a cycle or bind more than 64 versions in all. Publish it again and pin a published version.',
     )
     expect(triggerReasonSentence('start_failed')).toBe('The run could not be started.')
+    for (const code of ['step_not_permitted', 'step_permissions_unavailable']) {
+      expect(triggerReasonSentence(code)).not.toBe(code)
+    }
     expect(triggerReasonSentence('calls_other_workflows')).toBe(
-      'The pinned version calls other workflows. A trigger or an automation grant runs only a version that calls none.',
+      'The pinned version calls other workflows its publication does not bind. A run calls each workflow at the version its publication binds: publish it again to bind the workflows it calls.',
     )
   })
 
@@ -105,10 +109,28 @@ describe('triggerErrorMessage', () => {
     )
   })
 
+  it('names the automation opt-in a version lacks', () => {
+    const reason = 'workflow does not request pre-approval for automation: set `preapproved_for_automation: true` on the version and save it again'
+    const message = `the pinned workflow version is not approved for automation: ${reason}`
+    expect(triggerErrorMessage({ status: 400, code: 'version_not_approved', message, holders: [] }, 'fb')).toContain(reason)
+  })
+
   it('uses the sentence of a known code', () => {
     expect(triggerErrorMessage({ status: 403, code: 'permission_missing', message: 'x', holders: [] }, 'fb')).toBe(
       triggerReasonSentence('permission_missing'),
     )
+  })
+
+  it('adds why a pinned version does not verify and what to publish first', () => {
+    const message = 'This version calls child 1.0.0, which is not published. Publish child first.'
+    const info = parseApiError(409, {
+      error: 'x',
+      code: 'version_not_verified',
+      publication: { verifies: false, reason: 'not_published', message },
+    })
+    expect(triggerErrorMessage(info, 'fb')).toBe(`${triggerReasonSentence('version_not_verified')} ${message}`)
+    const plain = parseApiError(409, { error: 'x', code: 'version_not_verified' })
+    expect(triggerErrorMessage(plain, 'fb')).toBe(triggerReasonSentence('version_not_verified'))
   })
 
   it('uses the controller text for an unknown code, then the fallback', () => {
@@ -377,5 +399,19 @@ describe('stoppedSentence', () => {
       'Revoked with its owner’s access. A person must claim it to resume it.',
     )
     expect(stoppedSentence({ reason: 'owner_deleted', at: 't' })).toBe(triggerReasonSentence('owner_deleted'))
+  })
+})
+
+describe('parseTriggerItem — a run that did not start', () => {
+  it('keeps the error detail and the refused execution', () => {
+    const run = { tenant: 'c1', execution_id: 'e1', error_reason: 'inputs_invalid', error_detail: 'region: is required' }
+    const t = parseTriggerItem({
+      id: 't1',
+      name: 'n',
+      type: 'manual',
+      status: 'active',
+      last_fire: { at: '2026-12-06T09:00:00Z', outcome: 'failed', runs: [run] },
+    })!
+    expect(t.last_fire?.runs).toEqual([run])
   })
 })

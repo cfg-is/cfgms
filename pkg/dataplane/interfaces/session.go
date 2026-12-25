@@ -5,9 +5,24 @@ package interfaces
 
 import (
 	"context"
+	"errors"
+	"fmt"
 
 	"github.com/cfgis/cfgms/pkg/dataplane/types"
 )
+
+// ErrConfigNoAnswer is returned by ReceiveConfig when the peer delivered nothing
+// for the time the session allows, or could not be reached.
+var ErrConfigNoAnswer = errors.New("no answer to the configuration fetch")
+
+// ErrConfigNotConnected is the ErrConfigNoAnswer of a fetch whose stream never
+// opened, because the connection under the session was not established in time or
+// its dial failed.
+var ErrConfigNotConnected = fmt.Errorf("%w: the data connection was not established", ErrConfigNoAnswer)
+
+// ErrConfigUnchanged is returned by ReceiveConfigIfChanged when the peer would
+// send the configuration the caller already holds. Nothing was transferred.
+var ErrConfigUnchanged = errors.New("the configuration is unchanged")
 
 // DataPlaneSession represents an established data plane connection.
 //
@@ -39,9 +54,16 @@ type DataPlaneSession interface {
 
 	// ReceiveConfig receives configuration data from the peer
 	//
-	// Blocks until configuration is received or context is canceled.
+	// Blocks until configuration is received, the context is canceled, or
+	// nothing arrives for the session's bound (ErrConfigNoAnswer).
 	// Handles decompression and deserialization automatically.
 	ReceiveConfig(ctx context.Context) (*types.ConfigTransfer, error)
+
+	// ReceiveConfigIfChanged is ReceiveConfig for a caller that holds the
+	// configuration with the given ConfigTransfer.ContentID: it returns
+	// ErrConfigUnchanged when the peer would send that same configuration. A
+	// peer that does not know the check sends the configuration.
+	ReceiveConfigIfChanged(ctx context.Context, contentID string) (*types.ConfigTransfer, error)
 
 	// =================================================================
 	// DNA Transfers

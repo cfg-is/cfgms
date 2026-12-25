@@ -142,8 +142,7 @@ func TestAPIHandler_HandleCreateTrigger(t *testing.T) {
 			expectedError:  "Invalid JSON payload",
 		},
 		{
-			// A schedule trigger with no schedule configuration fails real
-			// validation inside the manager, which the handler maps to 500.
+			// A schedule trigger with no schedule is refused, and the caller is told why.
 			name: "trigger validation failure",
 			requestBody: Trigger{
 				ID:           "test-2",
@@ -151,8 +150,8 @@ func TestAPIHandler_HandleCreateTrigger(t *testing.T) {
 				Type:         TriggerTypeSchedule,
 				WorkflowName: "test-workflow",
 			},
-			expectedStatus: http.StatusInternalServerError,
-			expectedError:  "Failed to create trigger",
+			expectedStatus: http.StatusBadRequest,
+			expectedError:  "the schedule cannot run: the trigger has no schedule",
 		},
 	}
 
@@ -506,8 +505,8 @@ func TestAPIHandler_HandleUpdateTrigger(t *testing.T) {
 			expectedError:  "Trigger not found",
 		},
 		{
-			// Updating an existing trigger with an invalid schedule config fails
-			// real validation, which the handler maps to 500.
+			// Updating a trigger to a schedule trigger with no schedule is refused,
+			// and the caller is told why.
 			name:      "update validation failure",
 			triggerID: "test-1",
 			requestBody: Trigger{
@@ -516,8 +515,8 @@ func TestAPIHandler_HandleUpdateTrigger(t *testing.T) {
 				Type:         TriggerTypeSchedule,
 				WorkflowName: "test-workflow",
 			},
-			expectedStatus: http.StatusInternalServerError,
-			expectedError:  "Failed to update trigger",
+			expectedStatus: http.StatusBadRequest,
+			expectedError:  "the schedule cannot run: the trigger has no schedule",
 		},
 	}
 
@@ -741,6 +740,33 @@ func TestAPIHandler_HandleExecuteTrigger(t *testing.T) {
 		var execution TriggerExecution
 		require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &execution))
 		assert.Equal(t, "test-1", execution.TriggerID)
+	})
+
+	t.Run("a run signature is refused and nothing runs", func(t *testing.T) {
+		// Epic #6900: a person's run signature belongs only to that person's own run
+		// now of a library script; a trigger's run never carries one.
+		mgr := newRealTriggerManager()
+		seedTrigger(t, mgr, &Trigger{
+			ID: "test-1", Name: "Test Trigger", Type: TriggerTypeManual, Status: TriggerStatusActive, WorkflowName: "test-workflow",
+		})
+		router := newTestTriggerRouter(NewAPIHandler(mgr))
+
+		body := mustJSON(t, map[string]interface{}{"run_signature": map[string]interface{}{"nonce": "n-1"}})
+		req, err := http.NewRequest("POST", "/triggers/test-1/execute", bytes.NewReader(body))
+		require.NoError(t, err)
+		req = withTestTenant(req)
+		req.Header.Set("Content-Type", "application/json")
+
+		rr := httptest.NewRecorder()
+		router.ServeHTTP(rr, req)
+
+		require.Equal(t, http.StatusForbidden, rr.Code)
+		var errorResponse map[string]interface{}
+		require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &errorResponse))
+		assert.Equal(t, "RUN_SIGNATURE_NOT_ALLOWED", errorResponse["code"])
+		executions, err := mgr.GetTriggerExecutions(withTestTenant(req).Context(), "test-1", 10)
+		require.NoError(t, err)
+		assert.Empty(t, executions, "nothing ran")
 	})
 
 	t.Run("execute non-existent trigger", func(t *testing.T) {

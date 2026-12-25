@@ -56,6 +56,7 @@ func TestRelayStart_GrantOriginStartsOnlyContentApprovedForAutomation(t *testing
 
 	rec := f.relayStartRun(t, "unapproved-wf", relay)
 	assert.NotEqual(t, http.StatusAccepted, rec.Code, "a grant's run may not start content that is not approved for automation: %s", rec.Body.String())
+	assert.Contains(t, rec.Body.String(), "preapproved_for_automation: true")
 	assert.Empty(t, f.executionsOfRunTenant(t), "nothing started")
 	denied := 0
 	for _, e := range f.auditEntries(t, runClient1, workflowRunAuditAction) {
@@ -407,14 +408,16 @@ func namedVersion(name string, steps ...workflow.Step) *workflow.VersionedWorkfl
 		SemanticVersion: workflow.SemanticVersion{Major: 1}}
 }
 
-// TestRelayStart_TriggerRunStartsOnlyAPublishedVersionCallingNone: a script of a run of a
-// trigger under no grant starts through the relay as the trigger's run would: a version
-// with no Publication is refused 409 WORKFLOW_PUBLICATION_NOT_VERIFIED, a published
-// version that calls another workflow is refused 409 WORKFLOW_CALLS_OTHER_WORKFLOWS (each
-// audited as refused, nothing runs), and a published version that calls none starts and
-// runs as a run started through the relay with the trigger's origin. A script of a
-// person's run starts the unpublished version as before.
-func TestRelayStart_TriggerRunStartsOnlyAPublishedVersionCallingNone(t *testing.T) {
+// TestRelayStart_TriggerRunStartsOnlyAPublishedVersionThatBindsItsCalls: a script of a
+// run of a trigger under no grant starts through the relay as the trigger's run would: a
+// version with no Publication is refused 409 WORKFLOW_PUBLICATION_NOT_VERIFIED, a
+// version published before publications bound the workflows they call that calls another
+// workflow is refused 409 WORKFLOW_CALLS_OTHER_WORKFLOWS (each audited as refused,
+// nothing runs), a published version that calls none starts and runs as a run started
+// through the relay with the trigger's origin, and a published version whose Publication
+// binds its call starts and calls the bound version. A script of a person's run starts
+// the unpublished version as before.
+func TestRelayStart_TriggerRunStartsOnlyAPublishedVersionThatBindsItsCalls(t *testing.T) {
 	f := newTriggerFireFixture(t)
 	composeAsTheController(f.engine, f.server, f.server.workflowHandler)
 	f.publish(t, "1.0.0", false)
@@ -423,11 +426,13 @@ func TestRelayStart_TriggerRunStartsOnlyAPublishedVersionCallingNone(t *testing.
 	triggerRun := *trigger.RunOrigin(f.stored(t, alice, "plain"), nil, time.Now())
 
 	require.NoError(t, f.pub.store.StoreWorkflow(context.Background(), namedVersion("unpublished-wf", delayStep("unpublished-step", time.Millisecond))))
-	f.storeTriggerChild(t, "1.0.0", "child-step")
-	f.publishVersion(t, namedVersion("calling-wf", delayStep("calling-step", time.Millisecond), callStep("call-child", "child")))
+	f.publishTriggerChild(t, "1.0.0", "child-step")
+	f.legacyPublishVersion(t, namedVersion("calling-wf", delayStep("calling-step", time.Millisecond), callStep("call-child", "child")))
 	cs := f.server.workflowHandler.configStore
 	setWorkflowPerms(t, cs, tsMSPA, storedWorkflow(t, cs, tsMSPA, "calling-wf", "1.0.0"), permWfExecute)
 	f.publishVersion(t, namedVersion("plain-wf", delayStep("plain-step", time.Millisecond)))
+	f.publishVersion(t, namedVersion("bound-wf", delayStep("bound-step", time.Millisecond), callStep("call-child", "child")))
+	setWorkflowPerms(t, cs, tsMSPA, storedWorkflow(t, cs, tsMSPA, "bound-wf", "1.0.0"), permWfExecute)
 
 	for name, code := range map[string]string{
 		"unpublished-wf": errCodePublicationNotVerified,
@@ -451,7 +456,18 @@ func TestRelayStart_TriggerRunStartsOnlyAPublishedVersionCallingNone(t *testing.
 		"calling-wf":     trigger.FireReasonCallsOtherWorkflows,
 	}, denied, "each refused start is audited as refused with its reason")
 
-	rec := f.relayStartIn(t, "plain-wf", triggerRun)
+	f.storeTriggerChild(t, "2.0.0", "newer-child-step")
+	rec := f.relayStartIn(t, "bound-wf", triggerRun)
+	require.Equal(t, http.StatusAccepted, rec.Code, rec.Body.String())
+	bound := waitDone(t, f.engine, decodeMap(t, rec)["execution_id"].(string))
+	assert.Equal(t, workflow.StatusCompleted, bound.Status, bound.Error)
+	require.Eventually(t, func() bool {
+		children := runsIn(t, f.engine, tsMSPA, "child")
+		return len(children) == 1 && finished(children[0].Status)
+	}, 10*time.Second, 10*time.Millisecond)
+	assert.Equal(t, []string{"child-step"}, ranSteps(runsIn(t, f.engine, tsMSPA, "child")[0]), "the bound child runs, not the latest")
+
+	rec = f.relayStartIn(t, "plain-wf", triggerRun)
 	require.Equal(t, http.StatusAccepted, rec.Code, rec.Body.String())
 	id, _ := decodeMap(t, rec)["execution_id"].(string)
 	var ex *workflow.WorkflowExecution

@@ -366,7 +366,7 @@ plus the relative-path reads a grep of every `GOOS=windows` test file found (`fi
 one counts as a scanner. `go.mod`, `go.sum`, `Makefile`,
 `cross-platform-build-pr.yml`, `scripts/go-fetch-retry.sh` and the filter run every leg. The filter fails closed like the
 macOS one: any defect gives `true` for every leg. `build-gate-pr-stub` judges each Windows leg with
-`scripts/macos-gate-rule.sh` and that leg's output. A daily `schedule` (and `workflow_dispatch`) runs all nine legs with no
+`scripts/macos-gate-rule.sh` and that leg's output. A daily `schedule` (and `workflow_dispatch`) runs all nine legs, and the three live launcher jobs below, with no
 filter on the default branch, to catch flakes and graph misses. Those runs post no `Build Gate` check (`build-gate-pr-stub`
 is skipped there, and a job skipped by its `if:` posts the raw `${{ ... }}` text of its name expression, not the evaluated
 name, measured on PR #6774), because a skipped required check name on the develop head would count for
@@ -389,17 +389,29 @@ out of `golangci-lint` and `make test-macos-compile`. `build-gate-pr-stub` judge
 **Live launcher guard jobs (PR side, current state, Epic #6896).** The launcher guard's real-mechanism tests in
 `features/steward/launcherupdate` start, enable and restart real system services, which needs root or an elevated token,
 so the Linux and macOS unit legs skip them. Three further jobs, none a unit-test leg, run them on every OS:
-`linux-launcher-guard-live` on `ubuntu-latest` (trigger `changes.outputs.code == 'true'`, runs `^TestRealSystemd`, real
-systemd), `macos-launcher-guard-live` on `macos-latest` (trigger `changes.outputs.macos == 'true'`, runs `^TestRealLaunchd`,
-real launchd) and `windows-launcher-guard-live` on `windows-latest` (trigger `changes.outputs.code == 'true'`, runs
-`^TestRealWindows`, the real Service Control Manager and Task Scheduler). Each job has `permissions: contents: read`;
+`linux-launcher-guard-live` on `ubuntu-latest` (runs `^TestRealSystemd`, real
+systemd), `macos-launcher-guard-live` on `macos-latest` (runs `^TestRealLaunchd`,
+real launchd) and `windows-launcher-guard-live` on `windows-latest` (runs
+`^TestRealWindows`, the real Service Control Manager and Task Scheduler). All three have the same trigger,
+`changes.outputs.live_launcher == 'true'`: they run on the daily `schedule`, on a manual `workflow_dispatch`, and on a pull
+request that changes launcher or install code. `scripts/live-launcher-pr-filter.sh` decides that for a pull request from an
+explicit list of paths, not from the Go package closure (the rollout tests build `features/controller/api`, whose closure is
+nearly the whole controller). The list names the launcher update code (`features/steward/launcherupdate/`), the launcher program
+(`cmd/cfgms-steward-launcher/`), the steward install code (`cmd/steward/service/` and the launcher guard and registration-token
+files of `cmd/steward/`), the launcher and upgrade files of `features/steward/client/` and `features/controller/api/`, the
+launcher declaration files of `features/controller/service/` and `pkg/config/`, `pkg/modules/trust/launcher.go`, the floor release
+inputs (`scripts/compat/build-tag-steward.sh`, `test/compat/steward-support.yaml`), the PR workflow, the filter and
+`scripts/macos-gate-rule.sh`; the script holds the exact entries. `go.mod` and `go.sum` are not in it: the daily run covers a
+dependency change. The filter fails closed like the others: it prints `false` only when it ran to completion on the full file list
+(renamed files' old names included) and no file matched; any defect, and any list entry that matches nothing in the checkout, gives
+`true`. Each job has `permissions: contents: read`;
 the Linux job has `timeout-minutes: 90` (its second and third test steps, below), the macOS job 50 and the Windows job 60, because of their second test step (below). Each builds the test binary as the runner user (`go test -c`, so the Go caches stay
 runner-owned) and runs only that binary, restricted with `-test.run` to its pattern, from the package directory because the
 tests `go build` their helper programs from `./testdata`: under `sudo` on Linux and macOS, directly on Windows, where the
 hosted runner is already elevated. All three set `CFGMS_REQUIRE_REAL_MECHANISM=1`, which turns a skip of a real-mechanism
 test (no root or elevation, no systemd as PID 1) into a failure, so a job cannot pass on skipped tests. The
 `windows-steward` unit leg also runs the Windows tests (the runner is elevated) when its own closure changes; the dedicated
-job makes sure they run on every code change.
+job runs them whenever `live_launcher` is `true`.
 All three jobs then run `TestLiveStewardLauncherRollout` (`features/controller/api`): it builds that package's test
 binary as the runner user and runs it from the package directory (on Linux and macOS as root, on Windows directly), after warming the
 build cache by building `./cmd/steward` and `./cmd/cfgms-steward-launcher` with the test step's environment and `-trimpath`, with
@@ -432,8 +444,10 @@ bytes), replaced by the placeholder `legacy-token-removed`, and that the steward
 `CFGMS_LIVE_STEWARD_INSTALL=1` and no `CFGMS_FLOOR_SRC` it fails. Its cleanup uninstalls with the current steward's
 `uninstall --purge` and removes what the floor install left at the production paths.
 `build-gate-pr-stub` judges each job with its own
-`scripts/macos-gate-rule.sh` call (Linux and Windows with `$CODE_CHANGES` and the labels `Linux` and `Windows`, macOS with
-`$MACOS_CHANGES`), never in the unit-leg loop.
+`scripts/macos-gate-rule.sh` call with `$LIVE_LAUNCHER_CHANGES` (the labels are `Linux`, `Windows` and the default `macOS`), never
+in the unit-leg loop. A skipped job passes only when `changes` succeeded and the output is exactly `false`; a failed or cancelled
+job fails the gate. `test_live_launcher_pr_filter` and `test_build_gate_live_launcher_jobs` in `scripts/test-scripts.sh` cover the
+filter and the wiring.
 
 **Queue Linux native build (current state).** `cross-platform-build.yml` runs one `native-builds` job, `Native Build (Linux)`,
 on `merge_group` and `workflow_dispatch`: `make build` against the merge commit, and no unit group. All four groups
@@ -684,7 +698,7 @@ on the same commit:
    `go test -race -short` over `pkg/...` (no build tag), ~82.3s for this package per #4151's
    measurement. `cross-platform-build.yml`'s `Integration Tests (Docker)` job (queue-only,
    part of the required `Build Gate` chain) separately runs
-   `go test -v -race -p 1 -tags=integration -timeout=20m ./pkg/cert/... ./pkg/storage/providers/database/...`
+   `go test -v -race -p 1 -tags=integration -timeout=20m ./pkg/cert/... ./pkg/storage/providers/database/... ./features/controller/run/... ./features/controller/fleet/storage/...`
    — a different build tag and DB dependency, so not a pure duplicate, but the package
    compiles and its non-integration-tagged tests execute in both jobs on the same commit.
 

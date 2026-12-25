@@ -971,12 +971,31 @@ func TestSignedCommandFromProto_MarksUnmappedWireType(t *testing.T) {
 	}
 }
 
+func TestSignedCommandToProto_PositionIsNotOnTheWire(t *testing.T) {
+	sc := &types.SignedCommand{Command: types.Command{
+		ID: "push", Type: types.CommandPushSigningCert, StewardID: "steward-1",
+		Timestamp: time.Now(), Params: map[string]interface{}{"key": "val"},
+	}}
+	without := signedCommandToProto(sc)
+	sc.Position = types.NewStreamPosition(make(chan struct{}), func() {})
+	with := signedCommandToProto(sc)
+
+	assert.True(t, proto.Equal(without, with), "a position must not change the wire form")
+	decoded := signedCommandFromProto(with)
+	require.NotNil(t, decoded)
+	assert.Nil(t, decoded.Position)
+}
+
 func TestLocalCapabilitiesDerivedFromBuild(t *testing.T) {
 	caps := LocalCapabilities("steward-1")
 
 	assert.Equal(t, "steward-1", caps.StewardID)
 	assert.Equal(t, types.SupportedSigningPayloadVersions(), caps.SigningPayloadVersions)
 	assert.Contains(t, caps.SigningPayloadVersions, types.SigningPayloadV2)
+	assert.Equal(t, []string{types.FeatureLockedLibraryRun, types.FeaturePersonRunVerified}, caps.Features,
+		"this build runs a person-signed library run while locked and verifies one while unlocked")
+	assert.Equal(t, caps.Features, types.NormalizeDeclaredFeatures(caps.Features),
+		"the declared names survive the receiver's normalisation")
 
 	require.Len(t, caps.CommandTypes, len(protoToCommandType))
 	for i, n := range caps.CommandTypes {
@@ -993,6 +1012,7 @@ func TestCapabilitiesRoundTrip(t *testing.T) {
 		StewardID:              "steward-1",
 		CommandTypes:           []int32{1, 2, 13},
 		SigningPayloadVersions: []uint32{1, 2},
+		Features:               []string{types.FeatureLockedLibraryRun, "other_feature"},
 	}
 
 	pb := capabilitiesToProto(in)
@@ -1000,13 +1020,35 @@ func TestCapabilitiesRoundTrip(t *testing.T) {
 	assert.Equal(t, in.CommandTypes, pb.GetCommandTypes())
 	assert.Equal(t, in.SigningPayloadVersions, pb.GetSigningPayloadVersions())
 	assert.Equal(t, "steward-1", pb.GetStewardId())
+	assert.Equal(t, in.Features, pb.GetFeatures())
 
-	out := capabilitiesFromProto(pb)
+	// Through the encoded bytes, as on the wire.
+	raw, err := proto.Marshal(pb)
+	require.NoError(t, err)
+	decoded := &transportpb.StewardCapabilities{}
+	require.NoError(t, proto.Unmarshal(raw, decoded))
+
+	out := capabilitiesFromProto(decoded)
 	assert.Equal(t, in, out)
 
 	// The copy is independent of the wire message.
 	pb.CommandTypes[0] = 99
+	pb.Features[0] = "changed"
 	assert.Equal(t, int32(1), in.CommandTypes[0])
+	assert.Equal(t, types.FeatureLockedLibraryRun, in.Features[0])
+}
+
+// A declaration from a steward built before features existed carries none; it
+// decodes with no features and its other lists unchanged.
+func TestCapabilitiesWithoutFeaturesDecodeAsNone(t *testing.T) {
+	pb := &transportpb.StewardCapabilities{CommandTypes: []int32{1}, SigningPayloadVersions: []uint32{1}, StewardId: "s"}
+	raw, err := proto.Marshal(pb)
+	require.NoError(t, err)
+	decoded := &transportpb.StewardCapabilities{}
+	require.NoError(t, proto.Unmarshal(raw, decoded))
+	out := capabilitiesFromProto(decoded)
+	assert.Empty(t, out.Features)
+	assert.Equal(t, []int32{1}, out.CommandTypes)
 }
 
 func TestCapabilitiesNil(t *testing.T) {

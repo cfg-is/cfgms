@@ -952,24 +952,12 @@ type CertificateConfig struct {
 	ClusterCA *ClusterCAConfig `yaml:"cluster_ca,omitempty"`
 }
 
-// PublicAPICertConfig contains configuration for the public-facing API certificate
+// PublicAPICertConfig contains configuration for the public-facing API certificate.
+// Its names come from Server (ServerCertificateConfig).
 type PublicAPICertConfig struct {
-	// Source specifies where the certificate comes from: "internal" (default) or "external"
-	// External: Load from CertPath/KeyPath (e.g., certbot/Let's Encrypt managed)
-	// Internal: Generate from internal CA
+	// Source accepts only "internal" (the default when empty): the controller CA
+	// issues the certificate. ValidatePublicAPISource refuses any other value.
 	Source string `yaml:"source"`
-
-	// CertPath is the path to the certificate file (for source=external)
-	CertPath string `yaml:"cert_path"`
-
-	// KeyPath is the path to the private key file (for source=external)
-	KeyPath string `yaml:"key_path"`
-
-	// CommonName for the public API certificate
-	CommonName string `yaml:"common_name"`
-
-	// DNSNames for Subject Alternative Names
-	DNSNames []string `yaml:"dns_names"`
 }
 
 // InternalCertConfig contains configuration for the internal mTLS certificate
@@ -1317,6 +1305,17 @@ func (t *TransportConfig) Validate() error {
 	return nil
 }
 
+// defaultServerCertificate returns the certificate.server section that applies when
+// the configuration has none.
+func defaultServerCertificate() *ServerCertificateConfig {
+	return &ServerCertificateConfig{
+		CommonName:   "cfgms-controller",
+		DNSNames:     []string{"localhost", "cfgms-controller", "controller-standalone"},
+		IPAddresses:  []string{"127.0.0.1"},
+		Organization: "CFGMS",
+	}
+}
+
 // DefaultConfig returns a Config with reasonable defaults
 func DefaultConfig() *Config {
 	cfg := &Config{
@@ -1333,12 +1332,7 @@ func DefaultConfig() *Config {
 			RenewalThresholdDays:   30,
 			ServerCertValidityDays: 365,
 			ClientCertValidityDays: 365,
-			Server: &ServerCertificateConfig{
-				CommonName:   "cfgms-controller",
-				DNSNames:     []string{"localhost", "cfgms-controller", "controller-standalone"},
-				IPAddresses:  []string{"127.0.0.1"},
-				Organization: "CFGMS",
-			},
+			Server:                 defaultServerCertificate(),
 		},
 		Storage: &StorageConfig{
 			Provider:     "flatfile",
@@ -1622,51 +1616,77 @@ func envString(name string, dst func() *string) {
 	}
 }
 
+// materializeCertificate returns cfg.Certificate, creating an empty section when the
+// file set it to null. An empty section keeps certificate management off, as null does.
+func materializeCertificate(cfg *Config) *CertificateConfig {
+	if cfg.Certificate == nil {
+		cfg.Certificate = &CertificateConfig{}
+	}
+	return cfg.Certificate
+}
+
+// materializeServerCertificate returns the certificate.server section, creating it with
+// the default names on first use.
+func materializeServerCertificate(cfg *Config) *ServerCertificateConfig {
+	cc := materializeCertificate(cfg)
+	cc.Server = cc.ServerOrDefault()
+	return cc.Server
+}
+
+// materializeStorage returns cfg.Storage, creating an empty section when the file set it
+// to null.
+func materializeStorage(cfg *Config) *StorageConfig {
+	if cfg.Storage == nil {
+		cfg.Storage = &StorageConfig{}
+	}
+	return cfg.Storage
+}
+
+// materializeLogging returns cfg.Logging. When the file set it to null it creates the
+// section that null stands for: the default settings without provider settings
+// (logging.config), so the code that reads it still chooses those itself.
+func materializeLogging(cfg *Config) *LoggingConfig {
+	if cfg.Logging == nil {
+		cfg.Logging = DefaultConfig().Logging
+		cfg.Logging.Config = map[string]interface{}{}
+	}
+	return cfg.Logging
+}
+
 // applyEnvCertificateOverrides applies the CFGMS_CERT_* overrides.
 func applyEnvCertificateOverrides(cfg *Config) {
 	if enableCertMgmt := os.Getenv("CFGMS_CERT_ENABLE_MANAGEMENT"); enableCertMgmt != "" {
 		if val, err := strconv.ParseBool(enableCertMgmt); err == nil {
-			cfg.Certificate.EnableCertManagement = val
+			materializeCertificate(cfg).EnableCertManagement = val
 		}
 	}
 
-	envString("CFGMS_CERT_CA_PATH", func() *string { return &cfg.Certificate.CAPath })
-	envAtoi("CFGMS_CERT_RENEWAL_THRESHOLD_DAYS", func() *int { return &cfg.Certificate.RenewalThresholdDays })
-	envAtoi("CFGMS_CERT_SERVER_VALIDITY_DAYS", func() *int { return &cfg.Certificate.ServerCertValidityDays })
-	envAtoi("CFGMS_CERT_CLIENT_VALIDITY_DAYS", func() *int { return &cfg.Certificate.ClientCertValidityDays })
-	envString("CFGMS_CERT_SERVER_COMMON_NAME", func() *string { return &cfg.Certificate.Server.CommonName })
-	envString("CFGMS_CERT_SERVER_ORGANIZATION", func() *string { return &cfg.Certificate.Server.Organization })
+	envString("CFGMS_CERT_CA_PATH", func() *string { return &materializeCertificate(cfg).CAPath })
+	envAtoi("CFGMS_CERT_RENEWAL_THRESHOLD_DAYS", func() *int { return &materializeCertificate(cfg).RenewalThresholdDays })
+	envAtoi("CFGMS_CERT_SERVER_VALIDITY_DAYS", func() *int { return &materializeCertificate(cfg).ServerCertValidityDays })
+	envAtoi("CFGMS_CERT_CLIENT_VALIDITY_DAYS", func() *int { return &materializeCertificate(cfg).ClientCertValidityDays })
+	envString("CFGMS_CERT_SERVER_COMMON_NAME", func() *string { return &materializeServerCertificate(cfg).CommonName })
+	envString("CFGMS_CERT_SERVER_ORGANIZATION", func() *string { return &materializeServerCertificate(cfg).Organization })
 
 	// CFGMS_CERT_ARCHITECTURE: parsed for legacy detection only.
 	// Setting to "unified" triggers a startup error at ValidateCertificateArchitecture.
-	envString("CFGMS_CERT_ARCHITECTURE", func() *string { return &cfg.Certificate.Architecture })
+	envString("CFGMS_CERT_ARCHITECTURE", func() *string { return &materializeCertificate(cfg).Architecture })
 
-	envAtoi("CFGMS_CERT_SIGNING_VALIDITY_DAYS", func() *int { return &cfg.Certificate.SigningCertValidityDays })
+	envAtoi("CFGMS_CERT_SIGNING_VALIDITY_DAYS", func() *int { return &materializeCertificate(cfg).SigningCertValidityDays })
 
 	applyEnvPublicAPICertOverrides(cfg)
 }
 
-// applyEnvPublicAPICertOverrides applies the CFGMS_CERT_PUBLIC_API_* overrides,
-// creating the public API section on first use.
+// applyEnvPublicAPICertOverrides applies the CFGMS_CERT_PUBLIC_API_SOURCE
+// override, creating the public API section on first use.
 func applyEnvPublicAPICertOverrides(cfg *Config) {
-	publicAPI := func() *PublicAPICertConfig {
-		if cfg.Certificate.PublicAPI == nil {
-			cfg.Certificate.PublicAPI = &PublicAPICertConfig{}
+	envString("CFGMS_CERT_PUBLIC_API_SOURCE", func() *string {
+		cc := materializeCertificate(cfg)
+		if cc.PublicAPI == nil {
+			cc.PublicAPI = &PublicAPICertConfig{}
 		}
-		return cfg.Certificate.PublicAPI
-	}
-
-	if publicAPISource := os.Getenv("CFGMS_CERT_PUBLIC_API_SOURCE"); publicAPISource != "" {
-		publicAPI().Source = publicAPISource
-	}
-
-	if publicAPICertPath := os.Getenv("CFGMS_CERT_PUBLIC_API_CERT_PATH"); publicAPICertPath != "" {
-		publicAPI().CertPath = publicAPICertPath
-	}
-
-	if publicAPIKeyPath := os.Getenv("CFGMS_CERT_PUBLIC_API_KEY_PATH"); publicAPIKeyPath != "" {
-		publicAPI().KeyPath = publicAPIKeyPath
-	}
+		return &cc.PublicAPI.Source
+	})
 }
 
 // envFirst returns the first non-empty value among the named variables.
@@ -1686,19 +1706,20 @@ func applyEnvStorageOverrides(cfg *Config) {
 	if storageProvider == "" {
 		return
 	}
-	cfg.Storage.Provider = storageProvider
+	storage := materializeStorage(cfg)
+	storage.Provider = storageProvider
 
 	// Initialize storage config map if nil
-	if cfg.Storage.Config == nil {
-		cfg.Storage.Config = make(map[string]interface{})
+	if storage.Config == nil {
+		storage.Config = make(map[string]interface{})
 	}
 
 	// Map provider-specific environment variables to config
 	switch storageProvider {
 	case "database":
-		applyEnvDatabaseStorageOverrides(cfg.Storage.Config)
+		applyEnvDatabaseStorageOverrides(storage.Config)
 	case "git":
-		applyEnvGitStorageOverrides(cfg.Storage.Config)
+		applyEnvGitStorageOverrides(storage.Config)
 	}
 }
 
@@ -1745,10 +1766,10 @@ func applyEnvGitStorageOverrides(conf map[string]interface{}) {
 
 // applyEnvLoggingOverrides applies the logging configuration overrides.
 func applyEnvLoggingOverrides(cfg *Config) {
-	envString("CFGMS_LOGGING_PROVIDER", func() *string { return &cfg.Logging.Provider })
-	envString("CFGMS_LOG_LEVEL", func() *string { return &cfg.Logging.Level })
-	envString("CFGMS_LOGGING_SERVICE_NAME", func() *string { return &cfg.Logging.ServiceName })
-	envString("CFGMS_LOGGING_COMPONENT", func() *string { return &cfg.Logging.Component })
+	envString("CFGMS_LOGGING_PROVIDER", func() *string { return &materializeLogging(cfg).Provider })
+	envString("CFGMS_LOG_LEVEL", func() *string { return &materializeLogging(cfg).Level })
+	envString("CFGMS_LOGGING_SERVICE_NAME", func() *string { return &materializeLogging(cfg).ServiceName })
+	envString("CFGMS_LOGGING_COMPONENT", func() *string { return &materializeLogging(cfg).Component })
 }
 
 // applyEnvTransportOverrides applies the CFGMS_TRANSPORT_* overrides and the
@@ -1849,10 +1870,11 @@ func applyEnvClusterOverrides(cfg *Config) {
 // HMAC key overrides (Issue #2119).
 func applyEnvClusterStorageOverrides(cfg *Config) {
 	clusterStorage := func() *ClusterStorageConfig {
-		if cfg.Storage.Cluster == nil {
-			cfg.Storage.Cluster = &ClusterStorageConfig{}
+		storage := materializeStorage(cfg)
+		if storage.Cluster == nil {
+			storage.Cluster = &ClusterStorageConfig{}
 		}
-		return cfg.Storage.Cluster
+		return storage.Cluster
 	}
 
 	// CFGMS_STORAGE_CLUSTER_POSTGRES_DSN overrides storage.cluster.postgres_dsn.
@@ -1871,10 +1893,11 @@ func applyEnvClusterStorageOverrides(cfg *Config) {
 // OPENBAO_TOKEN or BAO_TOKEN environment variables, never from a config file.
 func applyEnvClusterCAOverrides(cfg *Config) {
 	clusterCA := func() *ClusterCAConfig {
-		if cfg.Certificate.ClusterCA == nil {
-			cfg.Certificate.ClusterCA = &ClusterCAConfig{}
+		cc := materializeCertificate(cfg)
+		if cc.ClusterCA == nil {
+			cc.ClusterCA = &ClusterCAConfig{}
 		}
-		return cfg.Certificate.ClusterCA
+		return cc.ClusterCA
 	}
 
 	if vaultAddr := os.Getenv("CFGMS_CLUSTER_CA_VAULT_ADDRESS"); vaultAddr != "" {
@@ -1891,10 +1914,8 @@ func validateLoadedConfig(cfg *Config) error {
 		return err
 	}
 
-	if cfg.Certificate != nil && cfg.Certificate.CAPath != "" {
-		if err := ValidateCAPath(cfg.Certificate.CAPath); err != nil {
-			return err
-		}
+	if err := validateLoadedCertificate(cfg.Certificate); err != nil {
+		return err
 	}
 
 	if err := cfg.ValidateWebAuthn(); err != nil {
@@ -1914,6 +1935,16 @@ func validateLoadedConfig(cfg *Config) error {
 	}
 
 	return cfg.ValidateModuleTrust()
+}
+
+// validateLoadedCertificate checks the certificate section; nil passes.
+func validateLoadedCertificate(cc *CertificateConfig) error {
+	if cc != nil && cc.CAPath != "" {
+		if err := ValidateCAPath(cc.CAPath); err != nil {
+			return err
+		}
+	}
+	return cc.ValidatePublicAPISource()
 }
 
 // ValidateCAPath returns an error when caPath's final component is not "ca".
@@ -2076,12 +2107,32 @@ func (cc *CertificateConfig) ValidateCertificateArchitecture() error {
 	return nil
 }
 
-// GetPublicAPISource returns the public API certificate source, defaulting to "internal"
-func (cc *CertificateConfig) GetPublicAPISource() string {
-	if cc != nil && cc.PublicAPI != nil && cc.PublicAPI.Source != "" {
-		return cc.PublicAPI.Source
+// ServerOrDefault returns the certificate.server section, or the default one when the
+// section is null.
+func (cc *CertificateConfig) ServerOrDefault() *ServerCertificateConfig {
+	if cc.Server == nil {
+		return defaultServerCertificate()
 	}
-	return "internal"
+	return cc.Server
+}
+
+// ValidatePublicAPISource refuses every certificate.public_api.source other than
+// "internal". Stewards and cfg trust only the controller CA, so they cannot use a
+// listener whose certificate comes from anywhere else. An unset source means internal.
+func (cc *CertificateConfig) ValidatePublicAPISource() error {
+	if cc == nil || cc.PublicAPI == nil {
+		return nil
+	}
+	switch cc.PublicAPI.Source {
+	case "", "internal":
+		return nil
+	default:
+		return fmt.Errorf(
+			"invalid certificate.public_api.source %q: use \"internal\"; "+
+				"the controller CA issues the public API certificate",
+			cc.PublicAPI.Source,
+		)
+	}
 }
 
 // GetIPTrustThreshold returns the IP-trust establishment threshold, defaulting

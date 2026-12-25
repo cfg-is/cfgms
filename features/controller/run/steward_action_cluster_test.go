@@ -12,6 +12,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"sync"
@@ -29,6 +30,7 @@ import (
 	controlplaneTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces"
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	"github.com/cfgis/cfgms/pkg/testutil"
 )
 
@@ -106,17 +108,21 @@ type clusterNode struct {
 	audit   *auditLog
 }
 
+func clusterDSN() string {
+	port := os.Getenv("CFGMS_TEST_DB_PORT")
+	if port == "" {
+		port = "5432"
+	}
+	return fmt.Sprintf("host=localhost port=%s dbname=cfgms_test user=cfgms_test password=%s sslmode=disable",
+		port, testutil.GetTestDBPassword())
+}
+
 func newClusterStorage(t *testing.T) *interfaces.StorageManager {
 	t.Helper()
 	if testing.Short() {
 		t.Skip("skipping PostgreSQL-backed test in short mode")
 	}
-	port := os.Getenv("CFGMS_TEST_DB_PORT")
-	if port == "" {
-		port = "5432"
-	}
-	dsn := fmt.Sprintf("host=localhost port=%s dbname=cfgms_test user=cfgms_test password=%s sslmode=disable",
-		port, testutil.GetTestDBPassword())
+	dsn := clusterDSN()
 	db, err := sql.Open("postgres", dsn)
 	require.NoError(t, err)
 	if err := db.Ping(); err != nil {
@@ -138,16 +144,24 @@ func newClusterStorage(t *testing.T) *interfaces.StorageManager {
 // which steward, as the session registry does in cluster mode.
 func newClusterNode(t *testing.T, secrets run.TestSecretBackend, holdsSession func(string) bool) *clusterNode {
 	t.Helper()
+	return newPollingClusterNode(t, secrets, holdsSession, 24*time.Hour)
+}
+
+// newPollingClusterNode is newClusterNode with a poll loop that runs every poll.
+func newPollingClusterNode(t *testing.T, secrets run.TestSecretBackend, holdsSession func(string) bool, poll time.Duration) *clusterNode {
+	t.Helper()
 	sm := newClusterStorage(t)
+	secretStore, logger := secrets.Store(t), logging.NewNoopLogger()
 	queue := script.NewExecutionQueue(script.NewExecutionMonitor(), 0,
-		run.NewSharedQueueStore(sm.GetExecutionQueueStore(), secrets.Store(t), logging.NewNoopLogger()), nil, 0)
+		run.NewSharedQueueStore(sm.GetExecutionQueueStore(), secretStore, logger), nil, 0)
 	t.Cleanup(queue.Stop)
-	manager := run.NewManager(run.NewSharedRunStore(sm.GetScriptRunStore()), queue)
+	manager := run.NewManager(run.NewSharedRunStore(sm.GetScriptRunStore(), secretStore, logger), queue)
+	t.Cleanup(func() { _ = manager.Close() })
 
 	cp := &clusterCP{}
 	audit := &auditLog{}
 	d, err := dispatcher.New(&dispatcher.Config{
-		Queue: queue, ControlPlane: cp, PollInterval: 24 * time.Hour,
+		Queue: queue, ControlPlane: cp, PollInterval: poll,
 		IsLocallyConnected: holdsSession, ActionAudit: audit, Logger: logging.NewNoopLogger(),
 	})
 	require.NoError(t, err)
@@ -219,6 +233,122 @@ func TestStewardAction_AcceptedOnOneNodeDeliveredAndCompletedOnAnother(t *testin
 	require.NoError(t, err)
 	assert.Equal(t, run.RunStatusFailed, r.Status)
 	assert.Equal(t, run.RunKindStewardAction, r.Kind)
+}
+
+// TestDeviceLock_FreedByAnotherNode covers the device lock over the shared stores of
+// a cluster: node B holds the steward's session and the lock, node A cancels the run,
+// closes its expired job or records its result, and node B's poll then sends the device's next command.
+func TestDeviceLock_FreedByAnotherNode(t *testing.T) {
+	ctx := context.Background()
+	proof := &run.CommandSignature{Algorithm: "ecdsa-sha256", Value: "v", PublicKey: "k"}
+	for name, end := range map[string]func(t *testing.T, nodeA *clusterNode, device, runID, executionID string){
+		"cancel": func(t *testing.T, nodeA *clusterNode, _, runID, _ string) {
+			require.NoError(t, nodeA.manager.CancelRun(ctx, runID))
+		},
+		"expired job": func(t *testing.T, nodeA *clusterNode, _, runID, _ string) {
+			closed, err := nodeA.manager.ExpireActionJobs(ctx, time.Now().Add(script.StewardActionTimeout+time.Second))
+			require.NoError(t, err)
+			for _, job := range closed {
+				if job.RunID == runID {
+					return
+				}
+			}
+			t.Fatal("node A closed no job of the run")
+		},
+		// Node A records the steward's result while node B holds the lock.
+		"result": func(t *testing.T, nodeA *clusterNode, device, _, executionID string) {
+			require.NoError(t, nodeA.cp.inject(ctx, &controlplaneTypes.Event{
+				ID: "evt-" + executionID, Type: controlplaneTypes.EventScriptCompleted, StewardID: device, Timestamp: time.Now(),
+				Details: map[string]interface{}{"execution_id": executionID, "exit_code": float64(0)},
+			}))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			device := fmt.Sprintf("steward-lock-%d", time.Now().UnixNano())
+			secrets := run.NewTestSecretBackend(t)
+			nodeA := newClusterNode(t, secrets, func(string) bool { return false })
+			nodeB := newPollingClusterNode(t, secrets, func(id string) bool { return id == device }, 50*time.Millisecond)
+
+			runID, first := enqueueClusterAction(t, nodeA, device, proof)
+			require.Eventually(t, func() bool { return len(nodeB.cp.sentCommands()) == 1 }, 10*time.Second, 10*time.Millisecond)
+			nextRun, err := run.SynthesizeCommandRunForDevices(ctx, nodeA.manager, nodeA.queue,
+				[]fleet.StewardResult{{ID: device, TenantID: "tenant-x"}}, "tenant-x", "admin", fleet.Filter{},
+				"hostname", script.ShellBash, nil, nil, nil, nil, "", time.Time{}, 0)
+			require.NoError(t, err)
+			jobs, err := nodeA.manager.ListRunJobs(ctx, nextRun)
+			require.NoError(t, err)
+			require.Len(t, jobs, 1)
+
+			end(t, nodeA, device, runID, first)
+
+			// The lock's own lifetime is script.StewardActionTimeout, a minute.
+			require.Eventually(t, func() bool { return len(nodeB.cp.sentCommands()) == 2 }, 20*time.Second, 10*time.Millisecond)
+			sent := nodeB.cp.sentCommands()
+			assert.Equal(t, first, sent[0].Command.Params["execution_id"])
+			assert.Equal(t, jobs[0].ExecutionID, sent[1].Command.Params["execution_id"])
+		})
+	}
+}
+
+// storeInOlderFormat rewrites the payload of a queued execution as a node of the
+// previous version stores it.
+func storeInOlderFormat(t *testing.T, queue *script.ExecutionQueue, executionID string) {
+	t.Helper()
+	entry, err := queue.LookupEntry(executionID)
+	require.NoError(t, err)
+	payload, err := json.Marshal(entry)
+	require.NoError(t, err)
+	db, err := sql.Open("postgres", clusterDSN())
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	res, err := db.Exec(`UPDATE cfgms_execution_queue SET payload = $1::jsonb WHERE execution_id = $2`, string(payload), executionID)
+	require.NoError(t, err)
+	n, err := res.RowsAffected()
+	require.NoError(t, err)
+	require.EqualValues(t, 1, n)
+}
+
+// The result of an execution is recorded on its run by a node that cannot load the
+// sealing key, also while the device has a sealed entry that node cannot read.
+func TestDispatch_ResultIsRecordedBesideAnEntryTheNodeCannotRead(t *testing.T) {
+	ctx := context.Background()
+	device := fmt.Sprintf("steward-keyless-%d", time.Now().UnixNano())
+	secrets := run.NewTestSecretBackend(t)
+	nodeA := newClusterNode(t, secrets, func(string) bool { return false })
+	runID, err := run.SynthesizeCommandRunForDevices(ctx, nodeA.manager, nodeA.queue,
+		[]fleet.StewardResult{{ID: device, TenantID: "tenant-x"}}, "tenant-x", "admin", fleet.Filter{},
+		"hostname", script.ShellBash, nil, nil, nil, nil, "", time.Time{}, 0)
+	require.NoError(t, err)
+	jobs, err := nodeA.manager.ListRunJobs(ctx, runID)
+	require.NoError(t, err)
+	require.Len(t, jobs, 1)
+	storeInOlderFormat(t, nodeA.queue, jobs[0].ExecutionID)
+	keyless := newClusterNode(t, secrets.WithoutKeyFile(t), func(id string) bool { return id == device })
+	keyless.d.OnHeartbeat(device)
+	require.Eventually(t, func() bool { return len(keyless.cp.sentCommands()) == 1 }, 5*time.Second, 20*time.Millisecond)
+
+	now := time.Now()
+	require.NoError(t, newClusterStorage(t).GetExecutionQueueStore().Enqueue(ctx, &business.ExecutionQueueEntry{
+		ExecutionID: "exec-sealed-" + device, DeviceID: device, ParamHash: "keyed", State: business.ExecutionQueueStateQueued,
+		QueuedAt: now, ExpiresAt: now.Add(time.Hour),
+		Payload: []byte(`{"cfgms_sealed_queue_entry":{"v":1,"kid":"00","nonce":"AAAA","ciphertext":"AAAA"},"timeout":"sealed"}`),
+	}))
+	_, err = keyless.queue.ActiveEntryState(device, "exec-sealed-"+device)
+	require.Error(t, err, "the node cannot read the device's sealed entry")
+
+	execID, _ := keyless.cp.sentCommands()[0].Command.Params["execution_id"].(string)
+	require.NoError(t, keyless.cp.inject(ctx, &controlplaneTypes.Event{
+		ID: "evt-" + execID, Type: controlplaneTypes.EventScriptCompleted, StewardID: device, Timestamp: now,
+		Details: map[string]interface{}{"execution_id": execID, "exit_code": float64(0), "stdout": "HOST"},
+	}))
+
+	r, err := nodeA.manager.GetRun(ctx, runID)
+	require.NoError(t, err)
+	assert.Equal(t, run.RunStatusCompleted, r.Status)
+	jobs, err = nodeA.manager.ListRunJobs(ctx, runID)
+	require.NoError(t, err)
+	require.Len(t, jobs, 1)
+	assert.Equal(t, "HOST", jobs[0].Output)
 }
 
 // TestStewardAction_ConcurrentSweepsAcrossNodesAuditOnce races both nodes'

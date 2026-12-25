@@ -194,7 +194,7 @@ func SynthesizeCommandRun(
 	if err != nil {
 		return "", fmt.Errorf("synthesize command run: fleet search: %w", err)
 	}
-	return SynthesizeCommandRunForDevices(ctx, manager, executionQueue, devices, tenantID, createdBy, filter,
+	return SynthesizeCommandRunForDevices(ctx, manager, executionQueue, fleet.OnlyReachable(devices), tenantID, createdBy, filter,
 		inlineContent, shell, params, commandSignature, nil, targets, nonce, expiresAt, timeout)
 }
 
@@ -278,6 +278,9 @@ func SynthesizeCommandRunForDevices(
 			"workflow_run_id":       runID,
 			"job_id":                jobID,
 			"inline_script_content": inlineContent,
+			// The job records when the command is sent and is closed when the
+			// queue entry expires.
+			scriptmodule.MetaJobSendTracked: true,
 		}
 		stampOperatorPrincipal(metadata, createdBy)
 		if commandSignature != nil {

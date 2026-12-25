@@ -26,7 +26,6 @@ import (
 	"github.com/cfgis/cfgms/pkg/cert"
 	controlplaneInterfaces "github.com/cfgis/cfgms/pkg/controlplane/interfaces"
 	grpcCP "github.com/cfgis/cfgms/pkg/controlplane/providers/grpc"
-	dataplaneInterfaces "github.com/cfgis/cfgms/pkg/dataplane/interfaces"
 	"github.com/cfgis/cfgms/pkg/logging"
 	quictransport "github.com/cfgis/cfgms/pkg/transport/quic"
 	"github.com/cfgis/cfgms/pkg/transport/registry"
@@ -40,15 +39,12 @@ type storedIdentityFixture struct {
 	controller   *cert.Manager
 	caPEM        string
 	stewardID    string
+	server       *cert.Certificate
 }
 
 func newStoredIdentityFixture(t *testing.T, transportAddress string) *storedIdentityFixture {
 	t.Helper()
-	controller, err := cert.NewManager(&cert.ManagerConfig{
-		StoragePath: t.TempDir(),
-		CAConfig:    &cert.CAConfig{Organization: "CFGMS Reconnect Test CA", Country: "US", ValidityDays: 30},
-	})
-	require.NoError(t, err)
+	controller, server := newPooledCA(t)
 	caPEM, err := controller.GetCACertificate()
 	require.NoError(t, err)
 
@@ -57,11 +53,12 @@ func newStoredIdentityFixture(t *testing.T, transportAddress string) *storedIden
 		controller:   controller,
 		caPEM:        string(caPEM),
 		stewardID:    "steward-reconnect-test",
+		server:       server,
 	}
-	clientCert, err := controller.GenerateClientCertificate(&cert.ClientCertConfig{
+	clientCert := issueStewardCert(t, controller, &cert.ClientCertConfig{
 		CommonName: f.stewardID, ClientID: f.stewardID, ValidityDays: 30,
 	})
-	require.NoError(t, err)
+	seedPooledCA(t, f.certStoreDir)
 	require.NotNil(t, buildClientCertManagerAtPath(f.certStoreDir, string(clientCert.CertificatePEM),
 		string(clientCert.PrivateKeyPEM), "", logging.NewLogger("error")))
 
@@ -80,13 +77,8 @@ func newStoredIdentityFixture(t *testing.T, transportAddress string) *storedIden
 	return f
 }
 
-func (f *storedIdentityFixture) serverCert(t *testing.T) *cert.Certificate {
-	t.Helper()
-	c, err := f.controller.GenerateServerCertificate(&cert.ServerCertConfig{
-		CommonName: "localhost", DNSNames: []string{"localhost"}, IPAddresses: []string{"127.0.0.1"}, ValidityDays: 30,
-	})
-	require.NoError(t, err)
-	return c
+func (f *storedIdentityFixture) serverCert(*testing.T) *cert.Certificate {
+	return f.server
 }
 
 func (f *storedIdentityFixture) identityBytes(t *testing.T) []byte {
@@ -120,18 +112,26 @@ func unusedUDPAddr(t *testing.T) string {
 	return addr
 }
 
+// shortAdmissionWindow shortens only the admission window for the test. A test
+// controller that admits a steward sends nothing on connect, so the steward waits
+// the whole window before it counts as admitted.
+func shortAdmissionWindow(t *testing.T) {
+	t.Helper()
+	prev := storedIdentityAdmissionWindow
+	storedIdentityAdmissionWindow = time.Second
+	t.Cleanup(func() { storedIdentityAdmissionWindow = prev })
+}
+
 // fastReconnectTimings shortens the stored-identity connect budget and admission
 // window for the test. An address that cannot be reached fails fast through
 // refusedQUICAddr, so a budget of this size is spent on retries, not on one
 // handshake that has to time out.
 func fastReconnectTimings(t *testing.T) {
 	t.Helper()
-	prevBudget, prevWindow := storedIdentityConnectBudget, storedIdentityAdmissionWindow
+	shortAdmissionWindow(t)
+	prev := storedIdentityConnectBudget
 	storedIdentityConnectBudget = 1500 * time.Millisecond
-	storedIdentityAdmissionWindow = time.Second
-	t.Cleanup(func() {
-		storedIdentityConnectBudget, storedIdentityAdmissionWindow = prevBudget, prevWindow
-	})
+	t.Cleanup(func() { storedIdentityConnectBudget = prev })
 }
 
 // refusedQUICAddr returns the address of a real QUIC listener that refuses every
@@ -280,14 +280,13 @@ func (f *storedIdentityFixture) startAcceptingController(t *testing.T) (string, 
 }
 
 // releaseReconnected disconnects a client returned by tryReconnectWithStoredIdentity
-// and releases the process-global data plane provider for the next test.
+// at the end of the test.
 func releaseReconnected(t *testing.T, tc *client.TransportClient) {
 	t.Helper()
 	t.Cleanup(func() {
 		dctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = tc.Disconnect(dctx)
-		_ = dataplaneInterfaces.GetProvider("grpc").Stop(dctx)
 	})
 }
 
@@ -402,6 +401,7 @@ func TestStoredIdentityReconnect_NoRegistrationOnFallback(t *testing.T) {
 }
 
 func TestStoredIdentityReconnect_FetchesRevocationManifestFromControllerURL(t *testing.T) {
+	shortAdmissionWindow(t)
 	unsetHTTPSEnv(t)
 	f := newStoredIdentityFixture(t, "placeholder")
 	liveAddr, _ := f.startAcceptingController(t)
@@ -441,11 +441,6 @@ func TestStoredIdentityReconnect_DisconnectEndsSlowCollection(t *testing.T) {
 	f := newStoredIdentityFixture(t, "placeholder")
 	liveAddr, _ := f.startAcceptingController(t)
 	refused := f.refusedQUICAddr(t)
-	t.Cleanup(func() {
-		dctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = dataplaneInterfaces.GetProvider("grpc").Stop(dctx)
-	})
 
 	const bound = 30 * time.Second
 	for i, viaFallback := range []bool{false, true, false} {
@@ -467,7 +462,6 @@ func TestStoredIdentityReconnect_DisconnectEndsSlowCollection(t *testing.T) {
 		require.NoError(t, tc.Disconnect(dctx), "connect %d", i+1)
 		receiveWithin(t, g.ended, bound, "Disconnect must end the slow software collection")
 		require.Zero(t, g.live.Load(), "no slow run may outlive its connection")
-		require.NoError(t, dataplaneInterfaces.GetProvider("grpc").Stop(dctx))
 		cancel()
 	}
 

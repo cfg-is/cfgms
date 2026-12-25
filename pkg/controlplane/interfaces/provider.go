@@ -27,6 +27,12 @@ import (
 // try a peer" from a genuine transport failure worth surfacing as-is.
 var ErrStewardNotConnected = errors.New("steward not connected")
 
+// ErrDeliveryOutcomeUnknown is wrapped into a SendCommand error, beside
+// ErrStewardNotConnected, when the command was forwarded to a peer node and the
+// forward failed in a way that does not show whether the peer delivered it. An
+// ErrStewardNotConnected without it means the command never left.
+var ErrDeliveryOutcomeUnknown = errors.New("command delivery outcome unknown")
+
 // ErrIdentityRejected reports that the controller definitively refused the
 // steward's identity: the control channel was refused as unauthenticated or not
 // approved (unknown, deregistered or revoked steward). It is never returned for an
@@ -116,6 +122,10 @@ type ControlPlaneProvider interface {
 
 	// Reconnect tears down the current connection and re-establishes it without
 	// cancelling the provider's internal context (client mode only).
+	// Every call on a started provider leads to a dial that starts after the call,
+	// also when a reconnect attempt is already running: that attempt does not count as
+	// the answer, and its backoff wait does not delay the dial. Reconnect may return
+	// before the new connection is up. After Stop it dials nothing.
 	// Returns an error if called on a server-mode provider.
 	Reconnect(ctx context.Context) error
 
@@ -148,6 +158,15 @@ type ControlPlaneProvider interface {
 	//
 	// The handler is called for each command received by this steward.
 	// Returns an error if subscription fails.
+	//
+	// Handler calls for live commands run concurrently, so they can start in any
+	// order. SignedCommand.Position keeps the stream order that matters: it is set
+	// in the order in which the stream delivered the commands, also for commands
+	// held before the subscription, and tells when every push_signing_cert that
+	// came before a command has ended. A handler that accepts a push (returns nil)
+	// must call Position.EndPush when the push has been applied or has failed. The
+	// provider ends the place of a push whose handler call returns an error or
+	// panics.
 	SubscribeCommands(ctx context.Context, stewardID string, handler CommandHandler) error
 
 	// SendTamperState tells a connected steward whether the controller considers

@@ -67,6 +67,9 @@ type writeBase struct {
 	t         *Trigger
 	expected  time.Time
 	fromStore bool
+	// rearm puts t's armed schedule back when a write over it fails or is undone
+	// (keepArmedLocked).
+	rearm func()
 }
 
 // decisionBaseLocked reads triggerID's stored record now and returns what a write is
@@ -120,7 +123,7 @@ func (tm *TriggerManagerImpl) forgetCopyLocked(ctx context.Context, triggerID st
 	}
 	tm.unregisterActiveLocked(ctx, local, "failed to unregister a trigger written from the store")
 	stale := *local
-	stale.Status, stale.UpdatedAt = TriggerStatusError, time.Time{}
+	stale.Status, stale.StatusReason, stale.UpdatedAt = TriggerStatusError, "", time.Time{}
 	tm.triggers[triggerID] = &stale
 }
 
