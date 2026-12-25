@@ -21,6 +21,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -253,6 +254,41 @@ func TestStewardStoreContract_DeregisteredReleasesDeviceID(t *testing.T) {
 	})
 }
 
+// assertHeartbeatEndsOnlyLost: a heartbeat moves a lost record to active and keeps
+// every other status, whoever set it.
+func assertHeartbeatEndsOnlyLost(t *testing.T, store business.StewardStore) {
+	t.Helper()
+	ctx := context.Background()
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	for status, want := range map[business.StewardStatus]business.StewardStatus{
+		business.StewardStatusLost:         business.StewardStatusActive,
+		business.StewardStatusRegistered:   business.StewardStatusRegistered,
+		business.StewardStatusActive:       business.StewardStatusActive,
+		business.StewardStatusTampered:     business.StewardStatusTampered,
+		business.StewardStatusDeregistered: business.StewardStatusDeregistered,
+		business.StewardStatusRevoked:      business.StewardStatusRevoked,
+		business.StewardStatusArchived:     business.StewardStatusArchived,
+		business.StewardStatusDormant:      business.StewardStatusDormant,
+	} {
+		id := "steward-hb-" + string(status) + "-" + suffix
+		require.NoError(t, store.RegisterSteward(ctx, contractStewardRec(id, "tenant-hb-"+suffix, "dev-hb-"+string(status)+"-"+suffix)))
+		require.NoError(t, store.UpdateStewardStatus(ctx, id, status))
+		require.NoError(t, store.UpdateHeartbeat(ctx, id, "v3.0.0"))
+		got, err := store.GetSteward(ctx, id)
+		require.NoError(t, err)
+		assert.Equal(t, want, got.Status, "status after a heartbeat of a %s steward", status)
+		assert.Equal(t, "v3.0.0", got.Version)
+	}
+}
+
+// TestStewardStoreContract_HeartbeatEndsOnlyLost runs the contract across all three
+// StewardStore providers.
+func TestStewardStoreContract_HeartbeatEndsOnlyLost(t *testing.T) {
+	t.Run("flatfile", func(t *testing.T) { assertHeartbeatEndsOnlyLost(t, newContractFlatFileStewardStore(t)) })
+	t.Run("sqlite", func(t *testing.T) { assertHeartbeatEndsOnlyLost(t, newContractSQLiteStewardStore(t)) })
+	t.Run("database", func(t *testing.T) { assertHeartbeatEndsOnlyLost(t, newContractDatabaseStewardStoreOrSkip(t)) })
+}
+
 // assertHealthReasonsRoundTrip is the Issue #5651 contract: SetHealthReasons is
 // read back by GetSteward and by every list path, an empty set clears it, a
 // fresh record has none, and an unknown steward reports ErrStewardNotFound.
@@ -349,8 +385,9 @@ func TestStewardStoreContract_HealthReasons(t *testing.T) {
 // SetLauncherIdentity is read back by GetSteward and by every list path, it
 // replaces the pair (an empty member clears that member), it leaves the
 // heartbeat timestamps, the version and other records alone, RegisterSteward
-// persists a pair given at registration, and an unknown steward reports
-// ErrStewardNotFound.
+// persists a pair given at registration, the change status and the declared
+// version with its placement state and error travel with it, and an unknown
+// steward reports ErrStewardNotFound.
 func assertLauncherIdentityRoundTrip(t *testing.T, store business.StewardStore) {
 	t.Helper()
 	ctx := context.Background()
@@ -372,7 +409,7 @@ func assertLauncherIdentityRoundTrip(t *testing.T, store business.StewardStore) 
 	assert.Empty(t, got.LauncherSHA256)
 	before := got.LastHeartbeatAt
 
-	require.NoError(t, store.SetLauncherIdentity(ctx, id, "v1.4.0", sum, "", ""))
+	require.NoError(t, store.SetLauncherIdentity(ctx, id, launcherReport("v1.4.0", sum, "", "")))
 
 	find := func(list []*business.StewardRecord) *business.StewardRecord {
 		for _, r := range list {
@@ -428,7 +465,7 @@ func assertLauncherIdentityRoundTrip(t *testing.T, store business.StewardStore) 
 
 	// The pair is replaced as a unit: a launcher too old to report a version.
 	other64 := strings.Repeat("cd", 32)
-	require.NoError(t, store.SetLauncherIdentity(ctx, id, "", other64, "", ""))
+	require.NoError(t, store.SetLauncherIdentity(ctx, id, launcherReport("", other64, "", "")))
 	got, err = store.GetSteward(ctx, id)
 	require.NoError(t, err)
 	check(got, "", other64)
@@ -444,7 +481,7 @@ func assertLauncherIdentityRoundTrip(t *testing.T, store business.StewardStore) 
 	// The launcher change status travels with the pair, reads back through every
 	// read path, and is replaced as part of the set. A record that never had one
 	// reads back empty (checked above for the other steward).
-	require.NoError(t, store.SetLauncherIdentity(ctx, id, "v1.4.0", sum, "pending", "v1.5.0"))
+	require.NoError(t, store.SetLauncherIdentity(ctx, id, launcherReport("v1.4.0", sum, "pending", "v1.5.0")))
 	checkChange := func(r *business.StewardRecord, wantState, wantVersion string) {
 		t.Helper()
 		require.NotNil(t, r)
@@ -465,13 +502,13 @@ func assertLauncherIdentityRoundTrip(t *testing.T, store business.StewardStore) 
 	require.NoError(t, err)
 	checkChange(o, "", "")
 
-	require.NoError(t, store.SetLauncherIdentity(ctx, id, "v1.5.0", sum, "rolled_back", "v1.5.0"))
+	require.NoError(t, store.SetLauncherIdentity(ctx, id, launcherReport("v1.5.0", sum, "rolled_back", "v1.5.0")))
 	got, err = store.GetSteward(ctx, id)
 	require.NoError(t, err)
 	check(got, "v1.5.0", sum)
 	checkChange(got, "rolled_back", "v1.5.0")
 
-	require.NoError(t, store.SetLauncherIdentity(ctx, id, "v1.5.0", sum, "", ""))
+	require.NoError(t, store.SetLauncherIdentity(ctx, id, launcherReport("v1.5.0", sum, "", "")))
 	got, err = store.GetSteward(ctx, id)
 	require.NoError(t, err)
 	checkChange(got, "", "")
@@ -484,7 +521,79 @@ func assertLauncherIdentityRoundTrip(t *testing.T, store business.StewardStore) 
 	require.NoError(t, err)
 	checkChange(got, "committed", "v1.6.0")
 
-	assert.ErrorIs(t, store.SetLauncherIdentity(ctx, "ghost-"+suffix, "v1", sum, "", ""), business.ErrStewardNotFound)
+	// The declared launcher version and its placement state and error travel
+	// with the rest of the report, read back through every read path and are
+	// replaced as part of the set; the change status and identity are kept by
+	// the caller passing them again.
+	failed := business.LauncherReport{
+		LauncherVersion: "v1.5.0", LauncherSHA256: sum,
+		LauncherChangeState: "rolled_back", LauncherChangeVersion: "v1.6.0",
+		LauncherDeclaredVersion: "v1.6.0", LauncherPlacementState: "failed",
+		LauncherPlacementError: "no launcher guard can run: no systemd unit directory",
+	}
+	require.NoError(t, store.SetLauncherIdentity(ctx, id, failed))
+	checkPlacement := func(r *business.StewardRecord, want business.LauncherReport) {
+		t.Helper()
+		require.NotNil(t, r)
+		assert.Equal(t, want, business.LauncherReportOf(r))
+	}
+	got, err = store.GetSteward(ctx, id)
+	require.NoError(t, err)
+	checkPlacement(got, failed)
+	all, err = store.ListStewards(ctx)
+	require.NoError(t, err)
+	checkPlacement(find(all), failed)
+	reg, err = store.ListStewardsByStatus(ctx, business.StewardStatusRegistered)
+	require.NoError(t, err)
+	checkPlacement(find(reg), failed)
+	seen, err = store.GetStewardsSeen(ctx, time.Now().Add(-time.Hour))
+	require.NoError(t, err)
+	checkPlacement(find(seen), failed)
+	byDev, err = store.GetStewardByDeviceIDForTenant(ctx, "dev-li-"+suffix, tenant)
+	require.NoError(t, err)
+	checkPlacement(byDev, failed)
+	byDevAny, err = store.GetStewardByDeviceID(ctx, "dev-li-"+suffix)
+	require.NoError(t, err)
+	checkPlacement(byDevAny, failed)
+	o, err = store.GetSteward(ctx, other)
+	require.NoError(t, err)
+	assert.Empty(t, o.LauncherDeclaredVersion)
+	assert.Empty(t, o.LauncherPlacementState)
+	assert.Empty(t, o.LauncherPlacementError)
+
+	// A heartbeat keeps the placement report.
+	require.NoError(t, store.UpdateHeartbeat(ctx, id, "v2.0.2"))
+	got, err = store.GetSteward(ctx, id)
+	require.NoError(t, err)
+	checkPlacement(got, failed)
+
+	none := failed
+	none.LauncherDeclaredVersion, none.LauncherPlacementState, none.LauncherPlacementError = "", "none", ""
+	require.NoError(t, store.SetLauncherIdentity(ctx, id, none))
+	got, err = store.GetSteward(ctx, id)
+	require.NoError(t, err)
+	checkPlacement(got, none)
+
+	// A placement report given at registration is persisted.
+	withPlacement := contractStewardRec("steward-li-plc-"+suffix, tenant, "dev-li5-"+suffix)
+	withPlacement.LauncherDeclaredVersion, withPlacement.LauncherPlacementState = "v1.7.0", "ok"
+	require.NoError(t, store.RegisterSteward(ctx, withPlacement))
+	got, err = store.GetSteward(ctx, withPlacement.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "v1.7.0", got.LauncherDeclaredVersion)
+	assert.Equal(t, "ok", got.LauncherPlacementState)
+	assert.Empty(t, got.LauncherPlacementError)
+
+	assert.ErrorIs(t, store.SetLauncherIdentity(ctx, "ghost-"+suffix, launcherReport("v1", sum, "", "")), business.ErrStewardNotFound)
+}
+
+// launcherReport is a launcher report with no declared version or placement
+// state.
+func launcherReport(launcherVersion, launcherSHA256, changeState, changeVersion string) business.LauncherReport {
+	return business.LauncherReport{
+		LauncherVersion: launcherVersion, LauncherSHA256: launcherSHA256,
+		LauncherChangeState: changeState, LauncherChangeVersion: changeVersion,
+	}
 }
 
 func TestStewardStoreContract_LauncherIdentity(t *testing.T) {
@@ -746,5 +855,76 @@ func TestAuditStoreContract_AppendChainedEntry(t *testing.T) {
 	t.Run("database", func(t *testing.T) {
 		store := newContractDatabaseAuditStoreOrSkip(t)
 		assertAuditChainAppendGapFreeAndLinked(t, store)
+	})
+}
+
+// TestTriggerStoreContract_ConfigUpgrade runs the shared TriggerConfigUpgradeStore
+// contract against every provider that has a trigger store.
+func TestTriggerStoreContract_ConfigUpgrade(t *testing.T) {
+	t.Run("sqlite", func(t *testing.T) {
+		store, err := (&sqlite.SQLiteProvider{}).CreateTriggerStore(map[string]interface{}{"path": ":memory:"})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = store.Close() })
+		allowed, err := store.(business.TriggerConfigUpgradeStore).SealedConfigAllowed(context.Background())
+		require.NoError(t, err)
+		assert.True(t, allowed, "one controller owns the database")
+		business.TriggerConfigUpgradeStoreContract(t, store)
+	})
+	t.Run("database", func(t *testing.T) {
+		business.TriggerConfigUpgradeStoreContract(t, newContractDatabaseTriggerStoreOrSkip(t))
+	})
+}
+
+// newContractDatabaseTriggerStoreOrSkip returns a trigger store that the database
+// provider opened, or skips as newContractDatabaseStewardStoreOrSkip does. The store
+// answers from the schema version record, which only the provider creates.
+func newContractDatabaseTriggerStoreOrSkip(t *testing.T) business.TriggerStore {
+	t.Helper()
+	newContractDatabaseStewardStoreOrSkip(t)
+	port := 5432
+	if p, err := strconv.Atoi(os.Getenv("CFGMS_TEST_DB_PORT")); err == nil {
+		port = p
+	}
+	provider := &database.DatabaseProvider{}
+	t.Cleanup(func() { _ = provider.Close() })
+	store, err := provider.CreateTriggerStore(map[string]interface{}{
+		"host": "localhost", "port": port, "database": "cfgms_test", "username": "cfgms_test",
+		"password": os.Getenv("CFGMS_TEST_DB_PASSWORD"), "sslmode": "disable",
+	})
+	require.NoError(t, err)
+	return store
+}
+
+// TestWorkflowExecutionStoreContract_Cleanup runs the shared
+// WorkflowExecutionCleanupStore contract against every provider that implements it.
+func TestWorkflowExecutionStoreContract_Cleanup(t *testing.T) {
+	t.Run("sqlite", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "executions.db")
+		store, err := (&sqlite.SQLiteProvider{}).CreateWorkflowExecutionStore(map[string]interface{}{"path": path})
+		require.NoError(t, err)
+		sqliteStore, ok := store.(*sqlite.SQLiteWorkflowExecutionStore)
+		require.True(t, ok)
+		t.Cleanup(func() {
+			require.NoError(t, sqliteStore.Close())
+			// SQLite removes the log with the last connection. Windows does not remove an
+			// open file, so a connection left open fails the test only there.
+			require.NoFileExists(t, path+"-wal", "a connection to the database is still open")
+		})
+		business.WorkflowExecutionCleanupStoreContract(t, store)
+	})
+	t.Run("database", func(t *testing.T) {
+		newContractDatabaseStewardStoreOrSkip(t)
+		port := 5432
+		if p, err := strconv.Atoi(os.Getenv("CFGMS_TEST_DB_PORT")); err == nil {
+			port = p
+		}
+		provider := &database.DatabaseProvider{}
+		t.Cleanup(func() { _ = provider.Close() })
+		store, err := provider.CreateWorkflowExecutionStore(map[string]interface{}{
+			"host": "localhost", "port": port, "database": "cfgms_test", "username": "cfgms_test",
+			"password": os.Getenv("CFGMS_TEST_DB_PASSWORD"), "sslmode": "disable",
+		})
+		require.NoError(t, err)
+		business.WorkflowExecutionCleanupStoreContract(t, store)
 	})
 }

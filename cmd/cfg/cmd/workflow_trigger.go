@@ -60,8 +60,12 @@ type triggerRecord struct {
 	AuthorizedBy    string                `json:"authorized_by"`
 	AuthorizedAt    *time.Time            `json:"authorized_at"`
 	Attention       []string              `json:"attention"`
+	StatusReason    string                `json:"status_reason"`
 	Stopped         *triggerStoppedView   `json:"stopped"`
 	LastFire        *triggerLastFireView  `json:"last_fire"`
+	// PinnedPublication is the list's and the read's publication state of an enabled
+	// trigger's pinned version.
+	PinnedPublication *publicationStateView `json:"pinned_publication"`
 }
 
 // triggerWebhookView is the part of a trigger's webhook object the CLI prints.
@@ -109,11 +113,12 @@ var workflowTriggerListCmd = &cobra.Command{
 	Long: `Print a table of workflow triggers, sorted by name: id, name, type, status, workflow, the next
 execution time the controller reports for the trigger, the pinned version, the owner, where it runs
 (RUNS IN: own, clients or N tenants), who authorizes its start (RUNS AS: owner or grant <id>) and
-what needs attention (ATTENTION: owner_unknown, not_pinned, stopped). "-" marks a value the controller
+what needs attention (ATTENTION: owner_unknown, not_pinned, stopped, cannot_run). "-" marks a value the controller
 does not report.
 
---attention owner_unknown|not_pinned|stopped|any lists only the triggers that need that attention; a
-trigger with no owner or no pinned version does not fire until someone claims it.
+--attention owner_unknown|not_pinned|stopped|cannot_run|any lists only the triggers that need that
+attention; a trigger with no owner or no pinned version does not fire until someone claims it, and
+'cfg workflow trigger show <id>' says why one marked cannot_run does not.
 
 Examples:
   cfg workflow trigger list --url=https://controller.example.com
@@ -130,9 +135,12 @@ var workflowTriggerShowCmd = &cobra.Command{
 shows its cron expression, whether the schedule is enabled, and the last and next execution
 times the controller reports ("-" when it reports none). Then its owner, pinned version, scope
 (with the tenant list), authority (with the grant's tenant), who authorized it and when, what needs
-attention, why the controller stopped it (for a trigger revoked with its owner's access, who revoked it
-and when), and the last time it fired: the outcome and reason, the
-run in each tenant, the tenants dropped and the fan-out id.
+attention (with, for an active trigger whose pinned version's publication does not verify,
+what to publish and why), why the controller could not set it up to fire (a schedule whose date
+never comes, for example), why the controller stopped it (for a trigger revoked with its
+owner's access, who revoked it and when), and the last time it fired: the outcome and
+reason, the run in each tenant (for a run that did not start, why, and its execution id
+when one was recorded), the tenants dropped and the fan-out id.
 
 Examples:
   cfg workflow trigger show nightly-backup --url=https://controller.example.com
@@ -148,7 +156,8 @@ var workflowTriggerExecutionsCmd = &cobra.Command{
 	Long: `Print a table of the trigger's recent fires, newest first, from the controller's durable
 record: every schedule firing and run now, one row per run it started (or
 failed to start, or refused). Columns: id, status, tenant the run started in, start and end
-time, workflow execution id and error (the refusal reason for a skipped fire).
+time, workflow execution id and error (the reason code of a skipped fire or of a failed
+start; a start the engine refused keeps the execution id of the refused run).
 --limit caps the rows, one per run (a fire that started runs in many tenants can fill the
 default limit); the controller keeps the 50 most recent fires, and a fire of more than 20
 tenants keeps its first 20 runs.
@@ -301,10 +310,13 @@ func callWorkflowTriggerRaw(ctx context.Context, method, path, id string) ([]byt
 	switch {
 	case resp.StatusCode == http.StatusNotFound && id != "":
 		return nil, fmt.Errorf("trigger %q not found", id)
-	case resp.StatusCode == http.StatusConflict:
+	case resp.StatusCode == http.StatusConflict || resp.StatusCode == http.StatusBadRequest:
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxTriggerErrorBodyBytes))
-		if e := parseWorkflowAPIError(resp.StatusCode, raw); e.code == "TRIGGER_REVOKED" {
+		switch e := parseWorkflowAPIError(resp.StatusCode, raw); e.code {
+		case "TRIGGER_REVOKED":
 			return nil, fmt.Errorf("trigger %s: %s", triggerText(id), triggerCodeSentences[e.code])
+		case "schedule_invalid":
+			return nil, fmt.Errorf("trigger %s: %s", triggerText(id), triggerText(e.message))
 		}
 		return nil, fmt.Errorf("controller returned %s: %s", triggerText(resp.Status), readTriggerErrorBody(bytes.NewReader(raw), maxTriggerErrorBodyBytes))
 	case resp.StatusCode != http.StatusOK:
@@ -458,7 +470,22 @@ func triggerListRow(t triggerRecord) []string {
 	return []string{triggerCell(t.ID), triggerCell(t.Name), triggerCell(t.Type),
 		triggerCell(t.Status), triggerCell(t.WorkflowName), triggerNextRun(t), triggerCell(t.WorkflowVersion), triggerCell(t.Owner),
 		triggerRunsIn(t.Scope), triggerRunsAs(t.Authority),
-		triggerAttentionText(t.Attention)}
+		triggerListAttention(t)}
+}
+
+// triggerListAttention is the ATTENTION cell of the list: the attention markers and, for
+// an enabled trigger whose pinned version's publication does not verify now, what to
+// publish (publicationNote).
+func triggerListAttention(t triggerRecord) string {
+	text := triggerAttentionText(t.Attention)
+	note := publicationNote(t.PinnedPublication)
+	switch {
+	case note == "":
+		return text
+	case text == "-":
+		return note
+	}
+	return text + "," + note
 }
 
 func runWorkflowTriggerShow(cmd *cobra.Command, args []string) error {

@@ -21,8 +21,9 @@ was removed (Issue #3688), the only — CLI path to a signing credential: there 
 ```bash
 cfg credential request-signing-cert --bundle /etc/cfgms/admin.bundle.yaml
 
-cfg credential request-signing-cert \
-  --cert-out ~/.config/cfgms/signing-cert.pem
+# also write a copy of the issued certificate to ./signing-cert.pem
+cfg credential request-signing-cert --bundle /etc/cfgms/admin.bundle.yaml \
+  --cert-out ./signing-cert.pem
 
 # store under an explicit name instead of the active connection's default
 cfg credential request-signing-cert --signing-credential ops-laptop
@@ -53,9 +54,12 @@ account or from a web session of that same account), and that the account is ena
 and still holds `operator-payload:sign`; disabling the account or removing the grant takes
 effect on the next request, not at certificate expiry. The steward independently accepts
 the signature only when the controller's signed signer roster lists the certificate under
-an account that holds the grant and whose tenant covers the steward. A payload-signing
-certificate issued before the binding existed is refused everywhere; request a new
-credential with `cfg credential request-signing-cert`.
+an account that holds the grant and whose tenant covers the steward. A steward refreshes
+that roster every 5 minutes, so it accepts a newly issued certificate after its next
+roster refresh, up to 5 minutes after `cfg credential request-signing-cert` returns; until
+then it refuses a command signed with that certificate. The command's output says so.
+A payload-signing certificate issued before the binding existed is refused everywhere;
+request a new credential with `cfg credential request-signing-cert`.
 
 **Per-connection credentials:** a signing credential (key plus certificate) belongs to
 one controller connection, so an operator who works with more than one connection or
@@ -67,12 +71,28 @@ whether or not a `cfg connect` session is stored. Without an authenticator and w
 live session the key is stored
 in the credential store as `signing-key.<connection>` (the connection name `cfg
 connect` registered) and the certificate is written to
-`<user config dir>/cfgms/signing-cert.<connection>.pem`. `--signing-credential
+`<user config dir>/cfgms/signing-cert.<connection>.pem`. When the connection name
+begins with `authenticator.` or `_connection.` (in any letter case, for example a
+controller host `authenticator.acme-corp.example`), the key is stored as
+`signing-key._connection.<connection>` and the certificate as
+`signing-cert._connection.<connection>.pem`, so a connection and an authenticator never
+share a signing credential. A credential that such a connection stored earlier as
+`signing-key.<connection>` is not chosen for it; the error names `cfg credential
+request-signing-cert`, which creates the connection's own. An authenticator `<name>`
+loads whatever is stored as `signing-key.authenticator.<name>`; when a connection stored
+that entry earlier, run `cfg --authenticator <name> credential request-signing-cert` to
+replace it with the authenticator's own. `--signing-credential
 <name>` stores the key as `<name>` instead, with the certificate at
 `signing-cert.<name>.pem` (a `<name>` of the form `signing-key.<x>` uses
-`signing-cert.<x>.pem`, matching the derived form). `--cert-out` and
-`CFGMS_SIGNING_CERT` override only the certificate path. The command prints the
-selector to use. With a session stored and no `--signing-credential`, a request made
+`signing-cert.<x>.pem`, matching the derived form). The certificate is always written
+to that default path, which is the file signing commands read; `--cert-out <path>`
+writes an extra copy to `<path>` and does not change what signing commands read.
+`CFGMS_SIGNING_CERT`, when set, is the certificate file signing commands read instead
+of the default path. When it names a file the command did not write, the command says
+that signing commands read that file and will not use the new certificate until
+`CFGMS_SIGNING_CERT` is unset or that file is updated. The command prints the
+certificate paths it wrote and the selector to use.
+With a session stored and no `--signing-credential`, a request made
 with `--bundle` still stores the key as `signing-key.<connection>` of that session.
 The credential signs only for the bundle's account, not for the session's when the
 two differ, so use a bundle bound to the session's account.
@@ -85,7 +105,9 @@ operator envelope with this credential. The credential is resolved in this order
 2. `signing-key.authenticator.<name>` when an authenticator is selected
    (`--authenticator <name>` or `CFGMS_AUTHENTICATOR=<name>`); the stored `cfg connect`
    session and the legacy `signing-key` are not used then;
-3. `signing-key.<connection>` for the active session's connection;
+3. `signing-key.<connection>` for the active session's connection
+   (`signing-key._connection.<connection>` when the connection name begins with
+   `authenticator.` or `_connection.`);
 4. with no session (for example bundle-only use), the legacy `signing-key`.
 
 Key and certificate are loaded together and the certificate's public key must match
@@ -137,12 +159,14 @@ The confirming account is any account with a passkey, tenant-scoped accounts inc
 (see [Presence-protected actions](#presence-protected-actions)).
 
 **Where the private key is kept:** the generated key is stored encrypted at rest in
-the machine-bound credential store — `<user config dir>/cfgms/credentials/signing-key.<connection>.enc` (`signing-key.enc` for the legacy name, `signing-key.authenticator.<name>.enc` for an authenticator),
+the machine-bound credential store — `<user config dir>/cfgms/credentials/signing-key.<connection>.enc` (`signing-key.enc` for the legacy name, `signing-key.authenticator.<name>.enc` for an authenticator, `signing-key._connection.<connection>.enc` for a connection whose name begins with `authenticator.` or `_connection.`),
 the same store `cfg connect` uses for the admin bundle's private key — not as a
 cleartext PEM file. Mode 0600 alone is access control, not encryption at rest: it
 does not protect the key from another process running as the operator, from a
 backup, or from a cloud-synced config directory. Only the certificate, which
-carries no secret, is written to `--cert-out`.
+carries no secret, is written as a file: always at the credential's default path
+(see the `--cert-out` row below), and with `--cert-out <path>` also as a copy at
+`<path>`.
 
 A cleartext export is available for development interop, but only on explicit
 opt-in: `--key-out` without `--export-plaintext-key` is refused with an error
@@ -154,13 +178,33 @@ naming the exported path.
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--cert-out` | `<user config dir>/cfgms/signing-cert.authenticator.<name>.pem` under `--authenticator <name>`; else `<user config dir>/cfgms/signing-cert.<connection>.pem` (`signing-cert.pem` for the legacy `signing-key`) | Path to write the issued certificate PEM (mode 0600) |
-| `--signing-credential` | `signing-key.authenticator.<name>` under `--authenticator <name>`; else `signing-key.<active connection>`; `signing-key` with no session | Name the encrypted signing key is stored under; pass the same flag to the signing commands to select it. Replaces the removed `--credential-name` |
+| `--cert-out` | none; the default path is `<user config dir>/cfgms/signing-cert.authenticator.<name>.pem` under `--authenticator <name>`; else `<user config dir>/cfgms/signing-cert.<connection>.pem` (`signing-cert._connection.<connection>.pem` when the connection name begins with `authenticator.` or `_connection.`; `signing-cert.pem` for the legacy `signing-key`) | The certificate PEM is always written to the default path, which signing commands read; `--cert-out <path>` also writes a copy to `<path>`; a file the command creates gets mode 0600 |
+| `--signing-credential` | `signing-key.authenticator.<name>` under `--authenticator <name>`; else `signing-key.<active connection>` (`signing-key._connection.<active connection>` when the connection name begins with `authenticator.` or `_connection.`); `signing-key` with no session | Name the encrypted signing key is stored under; pass the same flag to the signing commands to select it. Replaces the removed `--credential-name` |
 | `--export-plaintext-key` | false | Also export the private key as a cleartext PEM (development only); required to use `--key-out` |
 | `--key-out` | `<user config dir>/cfgms/<signing credential name>.pem` | Path for the cleartext key export; ignored unless `--export-plaintext-key` is passed, and an error if passed without it |
 | `--url` | — | Controller REST API URL (env: `CFGMS_API_URL`). Use the controller's configured API listener address (`--listen-api-addr`, `CFGMS_HTTP_LISTEN_ADDR` or the config file; default port `9080`). Examples below write it as `https://<controller-api>`. |
 | `--tls-insecure` | false | Skip TLS certificate verification (development only, env: `CFGMS_TLS_INSECURE`) |
 | `--server-name` | — | Override the TLS server name used for certificate verification |
+
+### Reserved connection names
+
+The credential store holds three kinds of entry in one directory: the admin bundle of a
+connection under the connection's name, signing keys under `signing-key` and
+`signing-key.<name>`, and software authenticators under `authenticator.<name>`. `cfg
+connect --bundle` and `cfg credential enrol` therefore refuse a connection name that is
+`signing-key` or begins with `signing-key.` or `authenticator.`, in any letter case and
+whether it was given or derived from the `--url` host. A Windows short file name of such
+an entry (for example `AUTHEN~1`) is refused too. They refuse it before they store
+anything and before an enrolment token is spent:
+
+```
+connection name "authenticator.acme-corp.example" is reserved: cfg stores signing keys under signing-key and signing-key.<name>, and authenticators under authenticator.<name>; give the connection another name with --name <other>
+```
+
+A controller whose host name begins with `authenticator.` is used under another
+connection name: pass `--name <other>`. `cfg login` stores no admin bundle and accepts
+any of these names. A connection that is already stored under a reserved name still
+reconnects with `cfg connect <name>`.
 
 ### Credential store errors
 
@@ -294,7 +338,7 @@ at any verbosity.
 |------|---------|-------------|
 | `--token` | — | Enrolment token minted by an administrator (env: `CFGMS_ENROLMENT_TOKEN`); required |
 | `--url` | — | Controller HTTPS URL; required, and must be HTTPS for any non-loopback address (same rule as `cfg connect`) |
-| `--name` | derived from URL host | Connection name to register |
+| `--name` | derived from URL host | Connection name to register; see [Reserved connection names](#reserved-connection-names) |
 | `--hostname` | this machine's hostname | Display-only text sent with the request (shown to the administrator alongside the fingerprint) |
 | `--label` | — | Display-only label sent with the request |
 | `--platform` | — | Display-only platform sent with the request |
@@ -1314,8 +1358,14 @@ cfg role revoke 6f1c2d9e-role --account alice --justification "left the company"
 which needs `rbac:list-subject-roles`) and refuses, with nothing assigned, when the account
 already holds the role; then it calls `POST /api/v1/rbac/subjects/{account-id}/roles`, which
 needs `rbac:assign-role` and takes a presence tap (cfg shows where to approve it). The controller
-refuses a system role, a role outside the tenants you can reach and a role holding
-permissions you do not hold yourself, and cfg says which in one sentence.
+refuses a system role and a role outside the tenants you can reach, and cfg says which in one
+sentence. A role is assigned to accounts of its own tenant (`ROLE_TENANT_MISMATCH` otherwise;
+a root-scope account belongs to the root tenant). Two limits can refuse an assignment with
+`ESCALATION_BLOCKED`, counted per controller node: more than four assignments to one account
+within 2 minutes (and more than two high-privilege roles within 5 minutes), and, after an
+account was moved to another tenant, assignments in both tenants within 10 minutes. The exact
+rules are in the [REST API reference](../api/rest-api.md#accounts-and-rbac-roles). A role grants an account no permission; those come from the account's permission
+list.
 
 `revoke` first reads the account's roles (`rbac:list-subject-roles`) and refuses, with nothing revoked, when the role is not assigned to the account; then it
 calls `DELETE /api/v1/rbac/subjects/{account-id}/roles/{role-id}`, which needs

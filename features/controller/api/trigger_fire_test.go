@@ -51,7 +51,8 @@ func newTriggerFireFixture(t *testing.T) *triggerFireFixture {
 	engine := workflow.NewEngine(workflow.NewWorkflowModuleFactory(nil, nil), logger, nil, nil, nil, nil, nil,
 		workflow.WithExecutionStore(pkgtesting.SetupTestStorage(t).GetWorkflowExecutionStore()),
 		workflow.WithRunFinishedHook(RunFinishedAuditHook(f.server.auditManager, logger)),
-		workflow.WithContentPermissionLookup(workflowStepPermissionsIn(f.server.workflowHandler.configStore)))
+		workflow.WithContentPermissionLookup(workflowStepPermissionsIn(f.server.workflowHandler.configStore)),
+		workflow.WithPublicationVerifier(engineVerifierOf(f.server)))
 	t.Cleanup(engine.Shutdown)
 	// One engine, as in the composition root: the trigger's default start and a grant
 	// run start through the handler's engine.
@@ -184,13 +185,13 @@ func (f *triggerFireFixture) stored(t *testing.T, caller *Principal, id string) 
 func waitDone(t *testing.T, engine *workflow.Engine, id string) *workflow.WorkflowExecution {
 	t.Helper()
 	var exec *workflow.WorkflowExecution
-	require.Eventually(t, func() bool {
+	await(t, 10*time.Millisecond, func() bool {
 		var err error
 		exec, err = engine.GetExecution(context.Background(), tsMSPA, id)
 		require.NoError(t, err)
 		s := exec.GetStatus()
 		return s == workflow.StatusCompleted || s == workflow.StatusFailed || s == workflow.StatusCancelled
-	}, 10*time.Second, 10*time.Millisecond)
+	}, "the execution is terminal")
 	return exec
 }
 

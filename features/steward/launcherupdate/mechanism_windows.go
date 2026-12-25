@@ -229,6 +229,11 @@ type windowsGuardSpawner struct {
 	busyWait time.Duration
 }
 
+// GuardFacility names the OS facility the guard runs through on this OS.
+// Preflight returns ErrUnsupported when it is not available on the host
+// (schtasks.exe in the system directory missing).
+const GuardFacility = "Task Scheduler"
+
 // NewGuardSpawner returns the spawner of the \CFGMS\LauncherGuard task.
 func NewGuardSpawner() GuardSpawner { return productionTaskSpawner() }
 

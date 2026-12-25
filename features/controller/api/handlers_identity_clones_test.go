@@ -222,7 +222,7 @@ func TestRotateCredentials_RevokesSerialsAndArchives(t *testing.T) {
 	var resp rotateCredentialsResponse
 	decodeCloneData(t, rec, &resp)
 	assert.ElementsMatch(t, serials, resp.RevokedSerials)
-	assert.Contains(t, resp.NextStep, "cfg refresh approve")
+	assert.Contains(t, resp.NextStep, "cfg steward refresh approve")
 
 	for _, s := range serials {
 		revoked, err := env.certMgr.IsRevoked(s)
@@ -660,6 +660,11 @@ func TestListIdentityClones_ShowsLockedCopyWithUnverifiedEvidence(t *testing.T) 
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	// An ordinary queued copy is listed without the locked fields.
 	env.addPending(t, "pending-ordinary-ls", cloneTenant, "steward-old-ls", cloneDeviceB)
+	// Becoming lost is not a sign of life of the old steward.
+	require.NoError(t, env.steward.UpdateHeartbeat(context.Background(), "steward-old-ls", ""))
+	require.NoError(t, env.steward.UpdateStewardStatus(context.Background(), "steward-old-ls", business.StewardStatusLost))
+	old, err := env.steward.GetSteward(context.Background(), "steward-old-ls")
+	require.NoError(t, err)
 
 	rec = callClone(env.server.handleListIdentityClones, http.MethodGet, "/", nil, cloneTenant, nil)
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
@@ -682,7 +687,8 @@ func TestListIdentityClones_ShowsLockedCopyWithUnverifiedEvidence(t *testing.T) 
 	assert.Equal(t, "front-desk", locked.TokenLabel)
 	require.NotNil(t, locked.ClaimVerified)
 	assert.False(t, *locked.ClaimVerified, "the claim is shown as unverified evidence")
-	assert.NotNil(t, locked.OldLastSeen)
+	require.NotNil(t, locked.OldLastSeen)
+	assert.True(t, locked.OldLastSeen.Equal(old.LastHeartbeatAt), "%v, want the last heartbeat %v", locked.OldLastSeen, old.LastHeartbeatAt)
 	assert.Equal(t, "pending-ordinary-ls", ordinary.PendingID)
 }
 

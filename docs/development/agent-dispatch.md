@@ -37,10 +37,10 @@ Developer (architect)
 ├── /dispatch <issue#>           deterministic, no LLM
 │     └── .claude/tooling/scripts/po-act.sh dispatch <N>
 │           ├── gates: capacity, image staleness, Dependencies, unfinished run
-│           ├── lease story-<item>, claim Ready → In Progress
+│           ├── lease story-x<hash>, claim Ready → In Progress
 │           └── supervisor.py run issue <N> --lease-handoff --detach   (host)
 │                 PREPARE   gates, candidate repo at main, workspace, context/ (spec from the project item)
-│                 AGENT     docker run cfg-agent:latest   (no GH_TOKEN, no gh/git credentials)
+│                 AGENT     podman run cfg-agent:latest   (no GH_TOKEN, no gh/git credentials)
 │                 │           ├── Firewall: GitHub + Anthropic API + Go proxy only
 │                 │           ├── Claude auth via CLAUDE_CODE_OAUTH_TOKEN (token mode) or host ~/.claude/.credentials.json (fallback)
 │                 │           └── claude: implement (TDD), own advisory checks/story-review, write /fsm/out/*
@@ -63,6 +63,13 @@ validator 75 min (`CFGMS_FSM_VALIDATE_TIMEOUT_MIN`), whole run 480 min
 `--memory=4g --cpus=4`. `po-act.sh dispatch status` lists runs;
 `po-act.sh dispatch resume <RUN_ID>` resumes a crashed one.
 
+A private draft (marker `<!-- private-security-draft -->`, no issue) is built
+by an owner started with `po-act.sh dispatch --private <ITEM_ID>`. The run holds
+the lease `w-<T>`, works on `feature/slice-<T>-<n>` (`<T>`: eight characters of
+`a-z2-7`), and ships through plain public pull requests. The audit and the close
+of a private draft are by hand in this version; `/orc` ("Private items" in
+`.claude/commands/orc.md`) has the steps.
+
 ## Workflow Mapping: Interactive → Headless
 
 | Interactive (human present)            | Headless (FSM run)                                         |
@@ -82,7 +89,7 @@ validator 75 min (`CFGMS_FSM_VALIDATE_TIMEOUT_MIN`), whole run 480 min
 
 ### Claude OAuth Token
 
-Headless agent containers authenticate with a separate long-lived subscription token (`claude setup-token`) passed as `CLAUDE_CODE_OAUTH_TOKEN`, so they no longer share the host's refreshing OAuth session (a refresh by either side used to invalidate the other). The token is a TPM2-bound `systemd-creds` credential at `~/.config/cfgms/claude-oauth-token.cred`; the launcher decrypts it under a 15 s timeout, hands it to `docker run` through the process environment only (`-e CLAUDE_CODE_OAUTH_TOKEN`, never in argv, never on disk), and does not mount the host credentials file. One-time operator setup and rotation: `/agent-setup` ("Agent token setup").
+Headless agent containers authenticate with a separate long-lived subscription token (`claude setup-token`) passed as `CLAUDE_CODE_OAUTH_TOKEN`, so they no longer share the host's refreshing OAuth session (a refresh by either side used to invalidate the other). The token is a TPM2-bound `systemd-creds` credential at `~/.config/cfgms/claude-oauth-token.cred`; the launcher decrypts it under a 15 s timeout, hands it to `podman run` through the process environment only (`-e CLAUDE_CODE_OAUTH_TOKEN`, never in argv, never on disk), and does not mount the host credentials file. One-time operator setup and rotation: `/agent-setup` ("Agent token setup").
 
 If the credential is absent, cannot be decrypted, or times out, the launch falls back to bind-mounting the host's live `~/.claude/.credentials.json` and prints one `WARN:agent_token:<absent|decrypt_failed|timeout>` line. In fallback mode a `LOW` or `EXPIRED` token is not a dispatch blocker; only a missing or unparseable file blocks a launch (`CREDS_MISSING`; a dev dispatch prints `DISPATCH_DEFERRED:<N>:creds` and exits 10).
 

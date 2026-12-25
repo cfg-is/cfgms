@@ -20,6 +20,8 @@ import (
 	egsqlite "github.com/cfgis/cfgms/pkg/entitygraph/providers/sqlite"
 	egtypes "github.com/cfgis/cfgms/pkg/entitygraph/types"
 	"github.com/cfgis/cfgms/pkg/logging"
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
+	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
 // setupComplianceTestServer creates a test server with a real DataProvider backed
@@ -29,7 +31,12 @@ import (
 func setupComplianceTestServer(t *testing.T) (*Server, *egsqlite.SQLiteEntityGraphProvider) {
 	t.Helper()
 	server := setupTestServer(t)
+	return server, attachComplianceProvider(t, server)
+}
 
+// attachComplianceProvider gives server the DataProvider of setupComplianceTestServer.
+func attachComplianceProvider(t *testing.T, server *Server) *egsqlite.SQLiteEntityGraphProvider {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "eg.db")
 	egProvider, err := egsqlite.NewSQLiteEntityGraphProvider(path)
 	require.NoError(t, err, "failed to create test entity graph provider")
@@ -41,7 +48,7 @@ func setupComplianceTestServer(t *testing.T) (*Server, *egsqlite.SQLiteEntityGra
 
 	dp := reportsprovider.New(egProvider, logging.NewNoopLogger())
 	server.SetDataProvider(dp)
-	return server, egProvider
+	return egProvider
 }
 
 // storeDNAPair records one drift-diff observation for deviceID's fragment
@@ -116,13 +123,13 @@ func TestHandleGetStewardCompliance(t *testing.T) {
 
 	// [REQUIRED AC TEST] A steward with real detected drift (fixture DNA history
 	// showing a genuine attribute change) reports non-compliant status even though
-	// its connection status is "online."
-	t.Run("drift detected reports non-compliant even when online", func(t *testing.T) {
+	// its connection status is "active."
+	t.Run("drift detected reports non-compliant even when active", func(t *testing.T) {
 		server, sm := setupComplianceTestServer(t)
 		apiKey := NewTestKey(t, server, []string{"steward:read-compliance"})
 
-		// Register the steward as "online" — liveness says it is healthy.
-		require.NoError(t, server.controllerService.RegisterSteward("drifted-steward", "test-tenant", "addr-1", "online"))
+		// Register the steward as "active" — liveness says it is healthy.
+		require.NoError(t, server.controllerService.RegisterSteward("drifted-steward", "test-tenant", "addr-1", "active"))
 
 		// Store two DNA snapshots with a changed network fragment. A hostname change
 		// produces SeverityWarning; combined with 3 pairs we need ≥3 warning events to
@@ -143,7 +150,7 @@ func TestHandleGetStewardCompliance(t *testing.T) {
 		// Compliance must reflect the drift signal, not liveness.
 		assert.NotEqual(t, "compliant", resp.Status, "drifted-steward should not report compliant")
 		// Liveness must remain available separately.
-		assert.Equal(t, "online", resp.ConnectionStatus, "connection_status must reflect the actual liveness")
+		assert.Equal(t, "active", resp.ConnectionStatus, "connection_status must reflect the actual liveness")
 	})
 
 	// [REQUIRED AC TEST] A steward with no drift and no history reports compliant
@@ -153,10 +160,10 @@ func TestHandleGetStewardCompliance(t *testing.T) {
 		server, _ := setupComplianceTestServer(t)
 		apiKey := NewTestKey(t, server, []string{"steward:read-compliance"})
 
-		// Register as "offline" — liveness says it is down. No DNA records exist.
-		require.NoError(t, server.controllerService.RegisterSteward("offline-no-drift", "test-tenant", "addr-2", "offline"))
+		// Register as "lost" — liveness says it is down. No DNA records exist.
+		require.NoError(t, server.controllerService.RegisterSteward("lost-no-drift", "test-tenant", "addr-2", "lost"))
 
-		req := httptest.NewRequest("GET", "/api/v1/stewards/offline-no-drift/compliance", nil)
+		req := httptest.NewRequest("GET", "/api/v1/stewards/lost-no-drift/compliance", nil)
 		req.Header.Set("X-API-Key", apiKey)
 		rec := httptest.NewRecorder()
 		server.router.ServeHTTP(rec, req)
@@ -169,7 +176,7 @@ func TestHandleGetStewardCompliance(t *testing.T) {
 		// No drift events → score=1.0 → RiskLevelLow → compliant.
 		assert.Equal(t, "compliant", resp.Status)
 		// Connection status is still visible separately.
-		assert.Equal(t, "offline", resp.ConnectionStatus)
+		assert.Equal(t, "lost", resp.ConnectionStatus)
 	})
 
 	// [REQUIRED AC TEST] A steward with one fixture critical-severity drift event
@@ -251,6 +258,48 @@ func TestHandleGetStewardCompliance(t *testing.T) {
 		require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
 		assert.NotEmpty(t, resp.LastChecked)
 	})
+
+	t.Run("last_checked of a steward a peer serves is its recorded heartbeat", func(t *testing.T) {
+		p := newPeerServedSteward(t, true)
+		attachComplianceProvider(t, p.server)
+		beat := p.recordHeartbeatAge(t, 6*time.Minute)
+
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/stewards/"+p.id+"/compliance", nil)
+		req.Header.Set("X-API-Key", NewEphemeralTestKey(t, p.server, []string{"steward:read-compliance"}, "msp-a", 5*time.Minute))
+		rec := httptest.NewRecorder()
+		p.server.router.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var resp ComplianceStatusResponse
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
+		assert.Equal(t, beat.UTC().Format(time.RFC3339), resp.LastChecked)
+	})
+}
+
+// A steward this node loaded as lost and that connected to a peer node since is active in
+// its durable record: both compliance routes show it active, not lost.
+func TestHandleGetStewardCompliance_LostEntryOnAPeerNodeIsNotLost(t *testing.T) {
+	server, _ := setupComplianceTestServer(t)
+	store := pkgtesting.SetupTestStorage(t).GetStewardStore()
+	server.stewardStore = store
+	apiKey := NewTestKey(t, server, []string{"steward:read-compliance"})
+	require.NoError(t, server.controllerService.RegisterSteward("peer-steward", "test-tenant", "addr", "lost"))
+	require.NoError(t, store.RegisterSteward(context.Background(), &business.StewardRecord{
+		ID: "peer-steward", TenantID: "test-tenant", Status: business.StewardStatusActive, RegisteredAt: time.Now().UTC(),
+	}))
+
+	for _, path := range []string{"/compliance", "/compliance/report"} {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/stewards/peer-steward"+path, nil)
+		req.Header.Set("X-API-Key", apiKey)
+		rec := httptest.NewRecorder()
+		server.router.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var resp struct {
+			ConnectionStatus string `json:"connection_status"`
+		}
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
+		assert.Equal(t, "active", resp.ConnectionStatus, path)
+	}
 }
 
 func TestHandleGetStewardCompliance_TenantIsolation(t *testing.T) {
@@ -364,7 +413,7 @@ func TestHandleGetStewardComplianceReport(t *testing.T) {
 		server, sm := setupComplianceTestServer(t)
 		apiKey := NewTestKey(t, server, []string{"steward:read-compliance"})
 
-		require.NoError(t, server.controllerService.RegisterSteward("drifted-report", "test-tenant", "addr-2", "online"))
+		require.NoError(t, server.controllerService.RegisterSteward("drifted-report", "test-tenant", "addr-2", "active"))
 		storeDNAPair(t, sm, "drifted-report", "security:firewall_rules", "allow-all", "deny-all")
 
 		req := httptest.NewRequest("GET", "/api/v1/stewards/drifted-report/compliance/report", nil)
@@ -378,7 +427,7 @@ func TestHandleGetStewardComplianceReport(t *testing.T) {
 		require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
 		assert.Equal(t, "critical", resp.Status)
 		// Liveness is present separately; drift drove the status, not the connection.
-		assert.Equal(t, "online", resp.ConnectionStatus)
+		assert.Equal(t, "active", resp.ConnectionStatus)
 	})
 
 	// Storage-failure path for the report handler: same mechanism as
@@ -387,7 +436,7 @@ func TestHandleGetStewardComplianceReport(t *testing.T) {
 		server, sm := setupComplianceTestServer(t)
 		apiKey := NewTestKey(t, server, []string{"steward:read-compliance"})
 
-		require.NoError(t, server.controllerService.RegisterSteward("report-storage-down", "test-tenant", "addr-4", "online"))
+		require.NoError(t, server.controllerService.RegisterSteward("report-storage-down", "test-tenant", "addr-4", "active"))
 		require.NoError(t, sm.Close(), "closing the storage manager must succeed")
 
 		req := httptest.NewRequest("GET", "/api/v1/stewards/report-storage-down/compliance/report", nil)
@@ -405,9 +454,9 @@ func TestHandleGetStewardComplianceReport(t *testing.T) {
 		server, _ := setupComplianceTestServer(t)
 		apiKey := NewTestKey(t, server, []string{"steward:read-compliance"})
 
-		require.NoError(t, server.controllerService.RegisterSteward("s-offline", "test-tenant", "addr-3", "offline"))
+		require.NoError(t, server.controllerService.RegisterSteward("s-lost", "test-tenant", "addr-3", "lost"))
 
-		req := httptest.NewRequest("GET", "/api/v1/stewards/s-offline/compliance/report", nil)
+		req := httptest.NewRequest("GET", "/api/v1/stewards/s-lost/compliance/report", nil)
 		req.Header.Set("X-API-Key", apiKey)
 		rec := httptest.NewRecorder()
 		server.router.ServeHTTP(rec, req)
@@ -416,10 +465,10 @@ func TestHandleGetStewardComplianceReport(t *testing.T) {
 
 		var resp ComplianceReportResponse
 		require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
-		// No DNA history → compliant, even though offline.
+		// No DNA history → compliant, even though lost.
 		assert.Equal(t, "compliant", resp.Status)
 		// Connection status is the real liveness — not mislabeled as compliance.
-		assert.Equal(t, "offline", resp.ConnectionStatus)
+		assert.Equal(t, "lost", resp.ConnectionStatus)
 	})
 }
 

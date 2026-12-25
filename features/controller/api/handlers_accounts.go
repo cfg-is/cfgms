@@ -638,7 +638,7 @@ func (s *Server) loadAccountFromStore(ctx context.Context, username, tenantHint 
 		Username:    m.Metadata["username"],
 		TenantID:    m.TenantID,
 		Permissions: parsePermissions(m.Metadata["permissions"]),
-		CreatedAt:   m.CreatedAt,
+		CreatedAt:   accountCreatedAt(m.Metadata, m.CreatedAt),
 	}
 	// Issue #2919: restore root-scoped accounts. They are stored under the
 	// "system" sentinel tenant; the metadata flag is the authoritative marker.
@@ -790,6 +790,17 @@ func decodeMetadataJSON[T any](metadata map[string]string, key string, dst *T) {
 	if err := json.Unmarshal([]byte(raw), &v); err == nil {
 		*dst = v
 	}
+}
+
+// accountCreatedAt is the creation date of an account record: the created_at
+// metadata it was stored with, set once when the account was created. recordTime,
+// the store's time of the latest write of the record, is used only when that value
+// is missing or does not parse; it moves on every write, so it is never preferred.
+func accountCreatedAt(metadata map[string]string, recordTime time.Time) time.Time {
+	if createdAt := metaTime(metadata, "created_at"); !createdAt.IsZero() {
+		return createdAt
+	}
+	return recordTime
 }
 
 // retainOnReset keeps, on a reset (upsert) of existing, its identity (ID, creation
@@ -1370,7 +1381,7 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 	if existing != nil && !moved {
 		acct.Version = existing.Version
 	}
-	newVersion, swapped, persistErr := s.persistAccountCAS(r.Context(), acct, actingPrincipalID)
+	newVersion, swapped, subjectFailed, persistErr := s.persistAccountWithSubject(r.Context(), acct, existing, actingPrincipalID)
 	if persistErr != nil {
 		s.logger.Error("Failed to persist account to secret store", "error", logging.SanitizeLogValue(persistErr.Error()),
 			"username", logging.SanitizeLogValue(acct.Username))
@@ -1394,27 +1405,17 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.cacheAccount(acct)
+	s.settleAfterAccountWrite(r.Context(), acct.ID)
 
-	// Issue #3126: a reset that re-provisions to the zero-authenticator state must also
-	// terminate the account's live browser sessions. Same reasoning as the PUT path —
-	// this is the takeover-containment operation, and sessions minted by the passkeys
-	// being wiped would otherwise stay usable for the absolute session lifetime.
-	if existing != nil && req.ResetCredentials {
-		// Best-effort: account still exists, so session-revocation failure does not escalate
-		// privileges (the disabled-or-absent-passkey check still rejects the session on next
-		// use). Error is logged inside revokeSessionsForPrincipal.
-		revoked, _ := s.revokeSessionsForPrincipal(r.Context(), acct.ID)
-		s.logger.Info("Revoked live web sessions for credential reset",
-			"username", logging.SanitizeLogValue(acct.Username),
-			"revoked_sessions", revoked)
-	}
+	s.revokeSessionsOnReset(r.Context(), acct, existing, req.ResetCredentials)
 
 	// Audit records account + whether a link was minted and how it is delivered, and
 	// whether this request approved an enrollment key. The raw token is NEVER logged
 	// or audited.
 	approvedNow := approvedKeyOf(acct, enrollReq)
 	s.emitAccountAudit(r.Context(), action, acct.TenantID, actingPrincipalID, acct.Username,
-		addEnrollmentKeyAudit(accountMintAuditDetails(rawToken, flagCleared), acct, existing, enrollReq))
+		noteSubjectStoreFailure(subjectFailed,
+			addEnrollmentKeyAudit(accountMintAuditDetails(rawToken, flagCleared), acct, existing, enrollReq)))
 	s.logger.Info("Web admin account provisioned",
 		"action", action,
 		"username", logging.SanitizeLogValue(acct.Username),
@@ -1440,6 +1441,23 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// revokeSessionsOnReset ends an account's live sessions after a credential reset.
+func (s *Server) revokeSessionsOnReset(ctx context.Context, acct, existing *account, reset bool) {
+	// Issue #3126: a reset that re-provisions to the zero-authenticator state must also
+	// terminate the account's live browser sessions. Same reasoning as the PUT path —
+	// this is the takeover-containment operation, and sessions minted by the passkeys
+	// being wiped would otherwise stay usable for the absolute session lifetime.
+	if existing != nil && reset {
+		// Best-effort: account still exists, so session-revocation failure does not escalate
+		// privileges (the disabled-or-absent-passkey check still rejects the session on next
+		// use). Error is logged inside revokeSessionsForPrincipal.
+		revoked, _ := s.revokeSessionsForPrincipal(ctx, acct.ID)
+		s.logger.Info("Revoked live web sessions for credential reset",
+			"username", logging.SanitizeLogValue(acct.Username),
+			"revoked_sessions", revoked)
+	}
+}
+
 // removeMovedAccountRecord removes the previous-tenant record after a reset moved the
 // account, which already wrote the destination record (Issue #5205). The secrets
 // interface has no version-conditional delete, so the old record is re-read and removed
@@ -1448,6 +1466,12 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 // live record exists, and the old record is left as it is. A non-zero status means the
 // request must fail with that status, code and message.
 func (s *Server) removeMovedAccountRecord(ctx context.Context, old, dest *account) (status int, code, msg string) {
+	// An aborted move leaves the account where it was: its subject goes back with it.
+	defer func() {
+		if status != 0 {
+			s.undoAccountSubject(ctx, dest, old, false)
+		}
+	}()
 	rollback := func() {
 		destKey := fmt.Sprintf("%s/%s", accountStorageTenant(dest.TenantID), accountStoreKey(dest.Username))
 		if err := s.secretStore.DeleteSecret(ctx, destKey); err != nil {
@@ -1679,12 +1703,6 @@ func (s *Server) handleListAccounts(w http.ResponseWriter, r *http.Request) {
 		if !listed {
 			continue
 		}
-		createdAt := meta.CreatedAt
-		if ts, ok := meta.Metadata["created_at"]; ok {
-			if t, parseErr := time.Parse(time.RFC3339, ts); parseErr == nil {
-				createdAt = t
-			}
-		}
 		hasOutstandingLink := outstandingLinkInMetadata(meta.Metadata)
 
 		info := AccountInfo{
@@ -1694,7 +1712,7 @@ func (s *Server) handleListAccounts(w http.ResponseWriter, r *http.Request) {
 			RootScope:                    rootScope,
 			Permissions:                  parsePermissions(meta.Metadata["permissions"]),
 			Disabled:                     meta.Metadata["disabled"] == "true", // Issue #3126
-			CreatedAt:                    createdAt,
+			CreatedAt:                    accountCreatedAt(meta.Metadata, meta.CreatedAt),
 			HasOutstandingEnrollmentLink: hasOutstandingLink,
 			EnrollmentKey:                enrollmentKeyFromMetadata(meta.Metadata).info(),
 		}
@@ -1912,15 +1930,45 @@ func (s *Server) writeAccountNotFound(w http.ResponseWriter) {
 // when the account may not be read.
 func (s *Server) accountReadable(w http.ResponseWriter, r *http.Request, acct *account, route string) bool {
 	notFound := func() { s.writeAccountNotFound(w) }
-	callerTenant := callerTenantFilter(r.Context())
 	if !s.authorizeCrossingRead(w, r, s.accountPrincipalTenant(r.Context(), acct), route, notFound) {
 		return false
 	}
-	if !s.isWithinTenantScope(r.Context(), callerTenant, acct.TenantID) { //architecture:allow-root-scope -- tenant-scoped subtree check; a boundary-subject root caller is decided by authorizeCrossingRead above
+	if !s.accountInCallerSubtree(r, acct) {
 		notFound()
 		return false
 	}
 	return true
+}
+
+// accountInCallerSubtree reports whether acct is in the caller's tenant subtree. A
+// boundary-subject root caller passes it for every account: its crossing is decided apart.
+func (s *Server) accountInCallerSubtree(r *http.Request, acct *account) bool {
+	return s.isWithinTenantScope(r.Context(), callerTenantFilter(r.Context()), acct.TenantID) //architecture:allow-root-scope -- tenant-scoped subtree check; a boundary-subject root caller is decided by its callers' crossing check
+}
+
+// accountReadableBy is accountReadable's decision with no response written, for a read
+// that shows an account's name beside another record.
+func (s *Server) accountReadableBy(r *http.Request, acct *account, route string) bool {
+	return !s.tenantReadScope(r, route).Skips(s.accountPrincipalTenant(r.Context(), acct)) && s.accountInCallerSubtree(r, acct)
+}
+
+// mayReadAccountsNow reports whether principal passes the gate of GET
+// /api/v1/accounts/{username} as it is: it holds account:get and meets the permission's
+// assurance requirement, with the tenant overrides, without a step-up. A requirement that
+// asks for a tap, or that cannot be read, answers false for every principal.
+func (s *Server) mayReadAccountsNow(r *http.Request, principal *Principal) bool {
+	permissionID := s.buildPermissionID("account", "get")
+	if !s.hasPermission(principal, permissionID) {
+		return false
+	}
+	tenantID, _ := r.Context().Value(ctxkeys.TenantID).(string)
+	pr := &permissionRequest{principal: principal, tenantID: tenantID, permissionID: permissionID}
+	if err := s.loadAssuranceRequirement(r.Context(), pr); err != nil {
+		s.logger.Warn("Assurance requirement of the account read could not be resolved",
+			"error", logging.SanitizeLogValue(err.Error()))
+		return false
+	}
+	return assuranceFloorMet(pr) && !pr.assuranceReq.RequireUserPresence
 }
 
 // accountInCallerScope loads the account named by username for a mutation and enforces
@@ -2407,7 +2455,9 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 	// up keep running unless the administrator also asked to revoke them (the record was
 	// stored after the disable).
 	s.revokeOwnedSetUp(r.Context(), &setUpRev, acct.ID, actingPrincipalID, "DELETE /api/v1/accounts/{username}")
-	s.emitAccountAudit(r.Context(), "account.deleted", acct.TenantID, actingPrincipalID, username, setUpRev.auditDetails(nil))
+	// The account record is gone, so its RBAC subject and role assignments go too.
+	s.emitAccountAudit(r.Context(), "account.deleted", acct.TenantID, actingPrincipalID, username,
+		s.removeDeletedAccountSubject(r.Context(), acct.ID, setUpRev.auditDetails(nil)))
 	s.logger.Info("Web admin account offboarded and deleted",
 		"username", logging.SanitizeLogValue(username),
 		"tenant_id", logging.SanitizeLogValue(acct.TenantID),

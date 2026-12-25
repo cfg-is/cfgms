@@ -22,6 +22,16 @@ const DefaultExecutionRetention = 1000
 // stalls a run for long.
 const executionStoreTimeout = 10 * time.Second
 
+const (
+	// terminalSaveWindow is how long the engine goes on trying to store the last snapshot
+	// of an execution, which no later one replaces. It is longer than a write can wait for
+	// the lock of a single-node controller's database (sqlitefile.LockWait).
+	terminalSaveWindow = 15 * time.Minute
+
+	// terminalSavePause is the pause between two of these tries.
+	terminalSavePause = 2 * time.Second
+)
+
 // ErrExecutionNotFound is returned when no execution with the id exists for the tenant,
 // on this node or in the durable store.
 var ErrExecutionNotFound = errors.New("execution not found")
@@ -59,7 +69,9 @@ type executionPayload struct {
 	// record, and a reader that predates it ignores the field.
 	RunRecord *RunRecord `json:"run_record,omitempty"`
 	// RunOrigin is the origin the run record names (RunRecord.Origin), stored beside
-	// it because it is never part of an execution read. Additive like RunRecord.
+	// it because it is never part of an execution read. Additive like RunRecord. It
+	// has no run signature: that names the parameter values of the run, which are left
+	// out for the same reason as Variables.
 	RunOrigin *business.RunOrigin `json:"run_origin,omitempty"`
 }
 
@@ -115,6 +127,72 @@ func scrubTrace(trace []ExecutionStep) []ExecutionStep {
 	return trace
 }
 
+// withoutRunSignature returns o without the person's run signature, on the origins
+// behind it (By) too. o itself is the live run's and is not changed.
+func withoutRunSignature(o *business.RunOrigin) *business.RunOrigin {
+	if o == nil {
+		return nil
+	}
+	c := *o
+	c.RunSignature = nil
+	c.By = withoutRunSignature(o.By)
+	return &c
+}
+
+// errUnreadableStoredPayload does not quote the payload, which can hold a signature.
+var errUnreadableStoredPayload = errors.New("the execution payload is not readable JSON")
+
+// WithoutStoredRunSignature returns the stored execution payload without the person's run
+// signature of its run origin and of the origins behind it (By). Every other field stays,
+// one that this build does not know too. changed is false, and cleaned is payload itself,
+// when there is nothing to remove.
+func WithoutStoredRunSignature(payload []byte) (cleaned []byte, changed bool, err error) {
+	if len(payload) == 0 {
+		return payload, false, nil
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &fields); err != nil {
+		return payload, false, errUnreadableStoredPayload
+	}
+	origin, changed, err := originWithoutSignature(fields["run_origin"])
+	if err != nil || !changed {
+		return payload, false, err
+	}
+	fields["run_origin"] = origin
+	if cleaned, err = json.Marshal(fields); err != nil {
+		return payload, false, errUnreadableStoredPayload
+	}
+	return cleaned, true, nil
+}
+
+// originWithoutSignature is WithoutStoredRunSignature for the JSON of one run origin.
+func originWithoutSignature(origin json.RawMessage) (json.RawMessage, bool, error) {
+	if len(origin) == 0 {
+		return origin, false, nil
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(origin, &fields); err != nil {
+		return origin, false, errUnreadableStoredPayload
+	}
+	_, changed := fields["run_signature"]
+	delete(fields, "run_signature")
+	by, byChanged, err := originWithoutSignature(fields["by"])
+	if err != nil {
+		return origin, false, err
+	}
+	if byChanged {
+		fields["by"] = by
+	}
+	if !changed && !byChanged {
+		return origin, false, nil
+	}
+	cleaned, err := json.Marshal(fields)
+	if err != nil {
+		return origin, false, errUnreadableStoredPayload
+	}
+	return cleaned, true, nil
+}
+
 // buildExecutionRecord snapshots execution through its thread-safe getters.
 func buildExecutionRecord(execution *WorkflowExecution) (*business.WorkflowExecutionRecord, error) {
 	results := scrubStepResults(execution.GetStepResults())
@@ -126,7 +204,7 @@ func buildExecutionRecord(execution *WorkflowExecution) (*business.WorkflowExecu
 		Error:          execution.GetError(),
 		ErrorDetails:   scrubErrorDetails(execution.GetErrorDetails()),
 		RunRecord:      execution.Record,
-		RunOrigin:      storedOrigin(execution.Record),
+		RunOrigin:      withoutRunSignature(storedOrigin(execution.Record)),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("marshal execution payload: %w", err)
@@ -182,9 +260,9 @@ func executionFromRecord(rec *business.WorkflowExecutionRecord) (*WorkflowExecut
 
 // persistExecution writes execution's current state through to the durable store, and
 // prunes the tenant's history when the execution is terminal. A store failure is
-// logged and otherwise ignored: persistence never fails or blocks the run. Snapshot
-// and write are serialized per execution so an older snapshot cannot land after a
-// newer one.
+// logged and never fails or blocks the run; a terminal snapshot is tried again in the
+// background (retryTerminalSave). Snapshot and write are serialized per execution so an
+// older snapshot cannot land after a newer one.
 func (e *Engine) persistExecution(execution *WorkflowExecution) {
 	if e.saveExecution(execution) {
 		e.pruneExecutions(execution)
@@ -195,35 +273,72 @@ func (e *Engine) persistExecution(execution *WorkflowExecution) {
 // reports whether it stored a terminal snapshot, so the caller can prune. It is the
 // only part of a terminal write a Done waiter depends on. Every terminal snapshot of an
 // execution passes here (a finished or failed run, a cancelled one, a run resumed after
-// an approval, a refused start), so the run-finished hook is called here, once.
+// an approval, a refused start), so the run-finished hook is called here, once, or by
+// retryTerminalSave.
 func (e *Engine) saveExecution(execution *WorkflowExecution) bool {
-	terminal := e.writeExecution(execution)
-	if terminal {
-		e.reportRunFinished(execution)
+	terminal, err := e.writeExecution(execution)
+	if err != nil && execution != nil {
+		e.logExecutionStoreFailure("save", execution.ID, err)
 	}
-	return terminal
+	switch {
+	case !terminal:
+		return false
+	case err != nil:
+		e.retryTerminalSave(execution)
+		return false
+	}
+	e.reportRunFinished(execution)
+	return true
 }
 
-// writeExecution stores the snapshot and reports whether it was a terminal one.
-func (e *Engine) writeExecution(execution *WorkflowExecution) bool {
+// retryTerminalSave stores the terminal snapshot of an execution in the background, after
+// a first try failed. Shutdown waits for it: it then tries once more and gives up. After
+// Shutdown nothing is started.
+func (e *Engine) retryTerminalSave(execution *WorkflowExecution) {
+	if !execution.terminalRetry.CompareAndSwap(false, true) {
+		return
+	}
+	if !e.startBackground() {
+		execution.terminalRetry.Store(false)
+		return
+	}
+	go func() {
+		defer e.background.Done()
+		defer execution.terminalRetry.Store(false)
+		err := errors.New("no time left")
+		end := time.Now().Add(e.terminalSaveWindow)
+		for last := false; !last && time.Now().Before(end); {
+			select {
+			case <-e.baseCtx.Done():
+				last = true
+			case <-time.After(e.terminalSavePause):
+			}
+			if _, err = e.writeExecution(execution); err == nil {
+				e.reportRunFinished(execution)
+				e.pruneExecutions(execution)
+				return
+			}
+		}
+		e.logger.Error("Workflow execution store: the last state of an execution was not stored",
+			"execution_id", logging.SanitizeLogValue(execution.ID), "error", logging.SanitizeLogValue(err.Error()))
+	}()
+}
+
+// writeExecution stores the snapshot and reports whether it is a terminal one.
+func (e *Engine) writeExecution(execution *WorkflowExecution) (terminal bool, err error) {
 	if e.executionStore == nil || execution == nil {
-		return false
+		return false, nil
 	}
 	execution.persistMu.Lock()
 	defer execution.persistMu.Unlock()
 
 	rec, err := buildExecutionRecord(execution)
 	if err != nil {
-		e.logExecutionStoreFailure("snapshot", execution.ID, err)
-		return false
+		return false, err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), executionStoreTimeout)
 	defer cancel()
-	if err := e.executionStore.Save(ctx, rec); err != nil {
-		e.logExecutionStoreFailure("save", execution.ID, err)
-		return false
-	}
-	return business.IsTerminalWorkflowExecutionStatus(rec.Status)
+	return business.IsTerminalWorkflowExecutionStatus(rec.Status), e.executionStore.Save(ctx, rec)
 }
 
 // pruneExecutions trims the tenant's retained terminal executions. Retention is

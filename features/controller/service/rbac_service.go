@@ -88,7 +88,7 @@ func (s *RBACService) CreateRole(ctx context.Context, req *controller.CreateRole
 	ctx = injectJustification(ctx)
 	err := s.rbacManager.CreateRole(ctx, req.Role)
 	if err != nil {
-		return nil, fmt.Errorf("role already exists: %w", err)
+		return nil, fmt.Errorf("failed to create role: %w", err)
 	}
 
 	return &controller.CreateRoleResponse{

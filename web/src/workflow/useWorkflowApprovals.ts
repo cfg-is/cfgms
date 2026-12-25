@@ -26,6 +26,8 @@
 import { useCallback, useEffect, useState } from 'react'
 import { apiFetch, unwrapEnvelope } from '../api/client.ts'
 import {
+  approvalOutcomeSummary,
+  approveAnswerBody,
   parseLibraryMode,
   type ActionResult,
   type ApprovalInfo,
@@ -162,7 +164,7 @@ export async function approveWorkflowVersion(
         content_hash: entry.content_hash,
       }),
     })
-    if (response.ok) return { ok: true }
+    if (response.ok) return { ok: true, summary: approvalOutcomeSummary(await approveAnswerBody(response)) }
     return { ok: false, error: await refusal(response, 'Approval failed', 'nothing was approved') }
   } catch (cause: unknown) {
     return { ok: false, error: thrownMessage(cause) }

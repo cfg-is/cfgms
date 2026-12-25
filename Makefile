@@ -2781,7 +2781,7 @@ test-integration-cleanup:
 	docker compose -f docker-compose.test.yml $(COMPOSE_TEST_PODMAN_FILE) -f docker-compose.test.override.yml --profile database --profile timescale down -v --remove-orphans 2>/dev/null || \
 	docker compose -f docker-compose.test.yml $(COMPOSE_TEST_PODMAN_FILE) --profile database --profile timescale down -v --remove-orphans
 	@echo "🔐 Removing generated credentials..."
-	@rm -f .env.test docker-compose.test.override.yml
+	@rm -f .env.test .cfgms-test-secrets.key docker-compose.test.override.yml
 	@echo "✅ Docker test environment and credentials cleaned up"
 
 # Check status of Docker test services
@@ -2799,18 +2799,17 @@ test-integration-status:
 	fi
 
 # Run unified integration tests with complete Docker infrastructure
-# This runs HA tests (which manage their own cluster) + standalone/in-process tests
+# This runs the standalone and in-process tests. The HA suite has its own
+# target, test-integration-ha.
 test-integration-unified:
-	@echo "🚀 Running Unified Integration Tests (HA + Standalone)"
+	@echo "🚀 Running Unified Integration Tests (Standalone)"
 	@echo "======================================================"
 	@if [ ! -f .env.test ]; then \
 		echo "❌ .env.test not found. Run: make test-integration-setup"; \
 		exit 1; \
 	fi
 	@echo ""
-	@echo "🧪 Running HA cluster tests (self-managed infrastructure)..."
-	@set -a && . ./.env.test && set +a && \
-	go test -v -race ./test/integration/ha/... -timeout=20m || (echo "❌ HA tests failed"; exit 1)
+	@echo "ℹ️  test/integration/ha is not run here; run: make test-integration-ha"
 	@echo ""
 	@echo "🐳 Starting standalone controller for Docker integration tests..."
 	@set -a && . ./.env.test && set +a && \
@@ -3064,7 +3063,9 @@ test-transport-cleanup:
 
 .PHONY: test-e2e-ci test-e2e-transport test-e2e-controller test-e2e-scenarios
 
-# CI-style E2E tests - matches GitHub Actions production-gates.yml exactly
+# CI-style E2E tests, modelled on GitHub Actions production-gates.yml.
+# test/integration/ha is not run here: it does not fit the 10 minute go test
+# limit (see test-integration-ha).
 # Self-contained: sets up infrastructure, runs tests, cleans up
 # Use this single command to reproduce CI test behavior locally for troubleshooting
 test-e2e-ci:
@@ -3089,10 +3090,10 @@ test-e2e-ci:
 # mounted host socket, so bind-mount paths in `docker-compose.test.yml` are resolved by
 # the *host* daemon, not inside this container. Under a `/workspace` mount, compose sent
 # the daemon `/workspace/test/fixtures/ha/controller-ha.cfg`, which does not exist on the
-# host; the daemon then created it as an empty directory, and every HA test died on
-# `read /etc/cfgms/controller.cfg: is a directory` (16 tests in test/integration/ha) while
-# littering root-owned `/workspace/...` stubs on the host. Mounting at the identical
-# absolute path makes container-side and host-side paths agree.
+# host; the daemon then created it as an empty directory, the controllers died on
+# `read /etc/cfgms/controller.cfg: is a directory`, and root-owned `/workspace/...`
+# stubs stayed on the host. Mounting at the identical absolute path makes
+# container-side and host-side paths agree.
 	@docker build -t cfgms-test-runner -f Dockerfile.test-runner . >/dev/null 2>&1 && \
 	DOCKER_GID=$$(docker run --rm -v /var/run/docker.sock:/var/run/docker.sock --entrypoint stat cfgms-test-runner -c '%g' /var/run/docker.sock) && \
 	docker run --rm \
@@ -3113,7 +3114,8 @@ test-e2e-ci:
 			go mod download && \
 			echo "" && \
 			echo "🧪 Running integration tests (container-to-container networking)..." && \
-			go test -v -race -timeout=10m $$(go list ./test/integration/... | grep -v "test/integration$$" | grep -v "test/integration/standalone") && \
+			echo "ℹ️  test/integration/ha is not run here; run: make test-integration-ha" && \
+			go test -v -race -timeout=10m $$(go list ./test/integration/... | grep -v "test/integration$$" | grep -v "test/integration/ha$$" | grep -v "test/integration/standalone") && \
 			echo "" && \
 			echo "🧪 Running E2E tests..." && \
 			go test -v -race -timeout=15m ./test/e2e/... -run "TestE2EScenarios/(TestControllerStewardIntegration|TestRBACIntegration|TestWorkflowIntegration|TestDataFlow)" \
@@ -3308,13 +3310,14 @@ test-e2e-compat:
 #   compat                  steward-compat-e2e (test-e2e-compat), steward-compat-e2e.yml
 # Runs them in sequence, cleans up after each, prints one PASS/FAIL line per
 # suite and fails if any suite failed. CFGMS_DOCKER_TIER_SUITES (default
-# "controller_integration postgres fleet compat") limits which suites run;
+# "controller_integration postgres fleet compat") limits which suites run ("ha"
+# is also valid, see test-integration-ha);
 # CFGMS_TEST_CONTAINER_ENGINE=podman runs them under rootless podman. The compat
 # suite needs the support floor tag in the clone (git fetch --tags).
 # Host prerequisites: make, git, go, the docker CLI with the compose plugin (also
 # under podman), and psql + jq for the postgres suite.
 # Logic and tests: scripts/validator-docker-tier.sh, scripts/validator-docker-tier_test.sh.
-.PHONY: test-validator-docker test-validator-docker-controller-integration test-validator-docker-postgres test-validator-docker-fleet test-validator-docker-compat
+.PHONY: test-validator-docker test-validator-docker-controller-integration test-validator-docker-postgres test-validator-docker-fleet test-validator-docker-compat test-validator-docker-ha
 test-validator-docker:  ## Run the four Docker test suites (Docker or rootless podman)
 	@./scripts/validator-docker-tier.sh
 
@@ -3329,6 +3332,18 @@ test-validator-docker-fleet:
 
 test-validator-docker-compat:
 	@./scripts/validator-docker-tier.sh suite compat
+
+test-validator-docker-ha:
+	@./scripts/validator-docker-tier.sh suite ha
+
+# HA suite (./test/integration/ha) under the Docker tier script, which cleans up
+# after it. It has its own target because it does not fit the 10 minute limit of
+# test-e2e-ci; its own go test limit is 60 minutes.
+# CFGMS_TEST_CONTAINER_ENGINE=podman runs it under rootless podman. It is not
+# part of test-validator-docker, test-complete or test-agent-complete.
+.PHONY: test-integration-ha
+test-integration-ha:  ## Run the HA integration suite (Docker or rootless podman, up to 60 minutes)
+	@CFGMS_DOCKER_TIER_SUITES=ha ./scripts/validator-docker-tier.sh
 
 # Story completion validation - comprehensive validation for /story-complete
 # Story #315: Now matches ALL CI required checks (100% parity except Windows/macOS native builds)

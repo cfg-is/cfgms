@@ -191,10 +191,7 @@ func (s *Server) signAndBindCollectedCertificate(ctx context.Context, claimed *p
 	// and revoke, rather than an untracked live credential.
 	claimed.CollectedSerial = issued.SerialNumber
 	if err := s.persistPendingCredentialRequest(ctx, claimed); err != nil {
-		if revokeErr := s.certManager.Revoke(issued.SerialNumber); revokeErr != nil {
-			s.logger.Error("Failed to revoke collected certificate after serial-persist failure",
-				"error", logging.SanitizeLogValue(revokeErr.Error()))
-		}
+		s.revokeUnusedCertificate(issued.SerialNumber, "the collected serial could not be stored")
 		return nil, nil, fmt.Errorf("failed to record collected certificate serial: %w", err)
 	}
 
@@ -209,12 +206,8 @@ func (s *Server) signAndBindCollectedCertificate(ctx context.Context, claimed *p
 		// the date a person last vouched for it.
 		HumanApprovedAt: claimed.ApprovedAt,
 	}
-	if err := s.bindCertOnAccount(ctx, acct.Username, newBinding, credentialRequestCollectActor); err != nil {
-		if revokeErr := s.certManager.Revoke(issued.SerialNumber); revokeErr != nil {
-			s.logger.Error("Failed to revoke collected certificate after bind failure",
-				"error", logging.SanitizeLogValue(revokeErr.Error()))
-		}
-		return nil, nil, fmt.Errorf("failed to bind collected certificate to account: %w", err)
+	if err := s.bindIssuedCertificate(ctx, acct.Username, issued, newBinding, credentialRequestCollectActor); err != nil {
+		return nil, nil, fmt.Errorf("failed to bind and record collected certificate: %w", err)
 	}
 
 	return issued, acct, nil

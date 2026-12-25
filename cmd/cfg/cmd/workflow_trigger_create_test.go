@@ -137,6 +137,9 @@ func TestWorkflowTriggerCreate_ControllerRefusals(t *testing.T) {
 		{"undeclared param", http.StatusBadRequest,
 			map[string]any{"error": "invalid workflow inputs: param_bogus: is not a parameter of the script version", "code": "inputs_invalid"},
 			[]string{"the pinned version does not take the trigger's stored inputs", "param_bogus: is not a parameter of the script version", "(inputs_invalid)"}},
+		{"a schedule that never comes", http.StatusBadRequest,
+			map[string]any{"error": "the schedule cannot run: it names a date that never comes", "code": "schedule_invalid"},
+			[]string{"create trigger: controller returned status 400: the schedule cannot run: it names a date that never comes"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newCreateTriggerController(t)
@@ -165,6 +168,9 @@ func TestWorkflowTriggerCreate_LocalRefusals(t *testing.T) {
 		{"bad version", []string{"--script", "s", "--target", "all", "--cron", "0 2 * * *", "--version", "1.2"}, "MAJOR.MINOR.PATCH"},
 		{"timezone on an event", []string{"--script", "s", "--target", "all", "--webhook-path", "/h", "--timezone", "UTC"}, "--timezone"},
 		{"relative webhook path", []string{"--script", "s", "--target", "all", "--webhook-path", "h"}, "must start with '/'"},
+		{"empty cron", []string{"--script", "s", "--target", "all", "--cron", ""}, "--cron must not be blank"},
+		{"empty cron with a time zone", []string{"--script", "s", "--target", "all", "--cron", "", "--timezone", "UTC"}, "--cron must not be blank"},
+		{"empty webhook path", []string{"--script", "s", "--target", "all", "--webhook-path", ""}, "--webhook-path"},
 		{"schedule and event", []string{"--script", "s", "--target", "all", "--cron", "0 2 * * *", "--webhook-path", "/h"}, "none of the others"},
 		{"neither schedule nor event", []string{"--script", "s", "--target", "all"}, "at least one of the flags"},
 		{"workflow and script", []string{"--script", "s", "--workflow", "w", "--cron", "0 2 * * *"}, "none of the others"},

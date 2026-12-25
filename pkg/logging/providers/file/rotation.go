@@ -558,10 +558,6 @@ func (p *FileProvider) calculateTotalStorageSize() (int64, error) {
 	return totalSize, nil
 }
 
-// calculateDiskUsage is implemented in platform-specific files:
-// - rotation_unix.go for Linux/macOS/BSD
-// - rotation_windows.go for Windows
-
 // updateStatsLocked updates provider statistics. The caller must already hold
 // p.mutex for writing: the write paths check p.initialized, perform the write,
 // and record their stats under a single lock acquisition, because releasing the

@@ -22,8 +22,8 @@ import (
 // syncs do not prune it; the launcher rollout API's halt clears the declaration.
 const LauncherDeclarationRetainedSource = "launcher-declaration-retained"
 
-// LauncherDeclarationGuard is the document guard git sync runs with
-// (gitsync.WithDocumentGuard). It applies the general config write rule to every
+// LauncherDeclarationGuard is the launcher declaration part of the document guard git
+// sync runs with (GitSyncGuard). It applies the general config write rule to every
 // document a sync stores or prunes in a namespace the resolver reads a launcher
 // declaration from (config.IsLauncherDeclarationNamespace: the tenant policy documents
 // and the steward documents): a repository document never sets, changes,
@@ -96,9 +96,8 @@ func (LauncherDeclarationGuard) PreparePrune(key *cfgconfig.ConfigKey, current *
 	}, nil
 }
 
-// Guards reports whether documents under key go through the guard: those in a namespace
-// the resolver reads a launcher declaration from. Git sync stores and prunes every other
-// document as it does without a guard.
+// Guards reports whether documents under key go through this guard: those in a namespace
+// the resolver reads a launcher declaration from.
 func (LauncherDeclarationGuard) Guards(key *cfgconfig.ConfigKey) bool {
 	return holdsLauncherDeclaration(key)
 }

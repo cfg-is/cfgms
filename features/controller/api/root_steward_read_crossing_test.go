@@ -16,7 +16,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/cfgis/cfgms/features/controller/fleet"
-	"github.com/cfgis/cfgms/features/modules/stdlib/script"
 	reportsprovider "github.com/cfgis/cfgms/features/reports/provider"
 	"github.com/cfgis/cfgms/features/tenant"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
@@ -48,6 +47,7 @@ type stewardReadFixture struct {
 func newStewardReadFixture(t *testing.T) *stewardReadFixture {
 	t.Helper()
 	server := seedRootTenant(t, setupCrossingTestServer(t))
+	server.controllerService.SetTenantAncestry(server.tenantManager.IsTenantAncestor)
 	ctx := context.Background()
 	for _, tr := range []*tenant.TenantRequest{
 		{ID: stewardReadMSP, ParentID: testRootTenantID},
@@ -79,7 +79,6 @@ func newStewardReadFixture(t *testing.T) *stewardReadFixture {
 	}})
 
 	// Backing services the by-ID reads need before they reach the tenant decision.
-	server.SetScriptModule(newTestScriptTracker(t), script.NewAuditLogger(1000), script.NewExecutionMonitor())
 	egProvider, err := egsqlite.NewSQLiteEntityGraphProvider(filepath.Join(t.TempDir(), "eg.db"))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = egProvider.Close() })
@@ -130,10 +129,6 @@ func TestRootStewardReads_ByIDCrossingBoundary(t *testing.T) {
 		{"GET /stewards/{id}/config", s.handleGetStewardConfig, f.clientSteward, func(c int) bool { return c != http.StatusUnauthorized }},
 		{"GET /stewards/{id}/config/effective", s.handleGetEffectiveConfig, f.clientSteward, func(c int) bool { return c != http.StatusUnauthorized }},
 		{"GET /stewards/{id}/connection", s.handleGetStewardConnection, f.clientSteward, func(c int) bool { return c == http.StatusOK }},
-		{"GET /stewards/{id}/scripts/executions", s.handleGetScriptExecutions, f.clientSteward, func(c int) bool { return c != http.StatusUnauthorized }},
-		{"GET /stewards/{id}/scripts/executions/{execution_id}", s.handleGetScriptExecution, f.clientSteward, func(c int) bool { return c != http.StatusUnauthorized }},
-		{"GET /stewards/{id}/scripts/metrics", s.handleGetScriptMetrics, f.clientSteward, func(c int) bool { return c != http.StatusUnauthorized }},
-		{"GET /stewards/{id}/scripts/status", s.handleGetScriptStatus, f.clientSteward, func(c int) bool { return c != http.StatusUnauthorized }},
 		{"GET /stewards/{id}/tags", s.handleListStewardTags, f.clientSteward, func(c int) bool { return c != http.StatusUnauthorized }},
 		{"GET /stewards/{id}/compliance", s.handleGetStewardCompliance, f.clientSteward, func(c int) bool { return c != http.StatusUnauthorized }},
 		{"GET /stewards/{id}/compliance/report", s.handleGetStewardComplianceReport, f.clientSteward, func(c int) bool { return c != http.StatusUnauthorized }},
@@ -236,14 +231,21 @@ func TestRootStewardReads_ListsOmitClientTenants(t *testing.T) {
 	})
 
 	t.Run("a tenant-scoped MSP admin sees its subtree as before", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/api/v1/stewards", nil)
-		ctx := context.WithValue(req.Context(), principalContextKey, &Principal{ID: "msp-admin", TenantID: stewardReadMSP})
-		ctx = context.WithValue(ctx, ctxkeys.TenantID, stewardReadMSP)
-		ctx = context.WithValue(ctx, ctxkeys.TenantScopeKey, ctxkeys.NewTenantScope(stewardReadMSP))
-		rec := httptest.NewRecorder()
-		s.handleListStewards(rec, req.WithContext(ctx))
-		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-		assert.ElementsMatch(t, []string{f.clientSteward, "client-lost"}, idsOf(decodeData[[]StewardInfo](t, rec)))
+		// The filtered list comes from the fixture's fleet query, the plain one from its
+		// service and steward store.
+		for query, want := range map[string][]string{
+			"":            {f.clientSteward, f.durableOnly},
+			"?status=any": {f.clientSteward, "client-lost"},
+		} {
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/stewards"+query, nil)
+			ctx := context.WithValue(req.Context(), principalContextKey, &Principal{ID: "msp-admin", TenantID: stewardReadMSP})
+			ctx = context.WithValue(ctx, ctxkeys.TenantID, stewardReadMSP)
+			ctx = context.WithValue(ctx, ctxkeys.TenantScopeKey, ctxkeys.NewTenantScope(stewardReadMSP))
+			rec := httptest.NewRecorder()
+			s.handleListStewards(rec, req.WithContext(ctx))
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			assert.ElementsMatch(t, want, idsOf(decodeData[[]StewardInfo](t, rec)), "query %q", query)
+		}
 	})
 }
 

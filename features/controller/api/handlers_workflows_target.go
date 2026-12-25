@@ -13,6 +13,7 @@ import (
 
 	"github.com/gorilla/mux"
 
+	"github.com/cfgis/cfgms/features/modules/stdlib/script"
 	"github.com/cfgis/cfgms/features/tenant"
 	"github.com/cfgis/cfgms/features/workflow"
 	"github.com/cfgis/cfgms/features/workflow/trigger"
@@ -388,6 +389,12 @@ type manualRun struct {
 	share *workflow.WorkflowShare
 	// fanoutID names the fan-out that starts this run, one of its runs per tenant.
 	fanoutID string
+	// vs is the library script version of a run of a script-run workflow (nil for
+	// any other run): what a run signature is rebuilt from.
+	vs *script.VersionedScript
+	// runSignature is the person's verified signature over this run of vs
+	// (admitRunSignature); the run's origin records it.
+	runSignature *business.RunSignature
 }
 
 // foreignOwner is the owner tenant when it is not the run tenant, else "".
@@ -408,8 +415,18 @@ func (m manualRun) record(principal *Principal, checkedAt time.Time) workflow.Ru
 		OwnerTenant: m.foreignOwner(),
 		Shared:      m.share != nil,
 		FanoutID:    m.fanoutID,
-		Origin:      manualRunOrigin(principal, m.scope.tenant, checkedAt),
+		Origin:      m.origin(principal, checkedAt),
 	}
+}
+
+// origin is the run's origin (manualRunOrigin); a person's origin also records the
+// verified run signature.
+func (m manualRun) origin(principal *Principal, checkedAt time.Time) *business.RunOrigin {
+	o := manualRunOrigin(principal, m.scope.tenant, checkedAt)
+	if o != nil && o.Kind == business.RunOriginPerson && m.runSignature != nil {
+		o.RunSignature = m.runSignature
+	}
+	return o
 }
 
 // manualRunOrigin is the origin of a person's manual run (Epic #6900): the account of
@@ -506,11 +523,20 @@ func (h *WorkflowHandler) SetRunStartCheck(check func(ctx context.Context, start
 }
 
 // runStartRefusedError is a manual start the one start check refused; reason is its
-// refusal reason, and approvalPending tells a version_not_approved refusal whose version
-// awaits an approval apart from one that is denied.
+// refusal reason, shared says the run was of a version an ancestor shares, and
+// approvalPending tells a version_not_approved refusal whose version awaits an approval
+// apart from one that is denied, and approvalReason is that decision's reason.
 type runStartRefusedError struct {
 	reason          string
+	shared          bool
 	approvalPending bool
+	approvalReason  string
+	// publication says why the version does not verify (publicationAnswer): with the
+	// called workflows' names when the run acts in the tenant that holds the version
+	// (for a start through the relay, when its run's authority may also list workflows
+	// there, namesCalledWorkflows), otherwise without them, and nil for a run through a
+	// share.
+	publication *workflow.PublicationState
 }
 
 func (e *runStartRefusedError) Error() string { return "workflow start refused: " + e.reason }
@@ -532,9 +558,14 @@ func (h *WorkflowHandler) checkManualStart(ctx context.Context, principal *Princ
 	}
 	plan, refusal := h.runStartFn(ctx, runStart{origin: runOriginPerson, person: principal, tenant: run.scope.tenant, content: content})
 	if refusal != nil {
-		refused := &runStartRefusedError{reason: refusal.Reason}
+		refused := &runStartRefusedError{reason: refusal.Reason, shared: run.share != nil}
+		if refusal.Publication != nil {
+			refused.publication = publicationAnswer(refusal.Publication, run.share != nil,
+				h.namesCalledWorkflows(ctx, principal, content.owner, run.scope.tenant))
+		}
 		if plan != nil && refusal.Reason == trigger.FireReasonVersionNotApproved {
 			refused.approvalPending = plan.approval.State == ContentDecisionPending
+			refused.approvalReason = plan.approval.Reason
 		}
 		return refused
 	}
@@ -545,7 +576,9 @@ func (h *WorkflowHandler) checkManualStart(ctx context.Context, principal *Princ
 // version in the run tenant with the caller's record, and audits the start under the run
 // tenant. ctx is the request context. It returns the execution, which for a start the
 // engine refused is the failed execution it recorded (or nil), and the error: a
-// *runStartRefusedError for a start the check refused, which never reaches the engine.
+// *runStartRefusedError for a start the start check refused, which never reaches the
+// engine, and for one the engine refuses at admission (admissionRefusal), answered the
+// same way.
 func (h *WorkflowHandler) launchManualRun(ctx context.Context, principal *Principal, run manualRun, values map[string]interface{}) (*workflow.WorkflowExecution, error) {
 	// The run starts when its start check begins (Epic #6900): a disable that lands
 	// between the check and the engine start then still ends the run.
@@ -569,14 +602,29 @@ func (h *WorkflowHandler) launchManualRun(ctx context.Context, principal *Princi
 	execCtx = workflow.WithRunRecord(execCtx, run.record(principal, checkedAt))
 
 	execution, err := h.engine.ExecuteWorkflow(execCtx, run.vw.Workflow, values)
+	err = admissionRefusal(run, err)
 	h.auditManualRun(ctx, principal, run, execution, err)
 	return execution, err
+}
+
+// admissionRefusal turns the engine's refusal of a calling version whose publication no
+// longer verifies at admission (workflow.ErrCallingVersionNotVerified) into the start
+// check's version_not_verified refusal, so it is audited and answered as the check
+// answers it: 409 SHARED_VERSION_NOT_VERIFIED for a run through a share, else 409
+// WORKFLOW_PUBLICATION_NOT_VERIFIED. Any other error is returned as it is.
+func admissionRefusal(run manualRun, err error) error {
+	if errors.Is(err, workflow.ErrCallingVersionNotVerified) {
+		return &runStartRefusedError{reason: trigger.FireReasonVersionNotVerified, shared: run.share != nil}
+	}
+	return err
 }
 
 // refuseManualRunStart answers a refused start: one the start check refused
 // (manualStartRefusal), invalid inputs as a 400 naming the fields, a version permission
 // list refusal, a script-run workflow whose script version the engine found
-// unpublished at start as a 409 VERSION_NOT_PUBLISHED, anything else a 500.
+// unpublished at start as a 409 VERSION_NOT_PUBLISHED, anything else a 500. A calling
+// version whose publication the engine found no longer verifying at admission arrives
+// as the start check's refusal (admissionRefusal).
 func (h *WorkflowHandler) refuseManualRunStart(w http.ResponseWriter, name string, err error) {
 	var refused *runStartRefusedError
 	if errors.As(err, &refused) {
@@ -619,6 +667,81 @@ func (h *WorkflowHandler) refuseManualRunStart(w http.ResponseWriter, name strin
 	h.sendError(w, http.StatusInternalServerError, "failed to start workflow execution")
 }
 
+// SetWorkflowListCheck wires whether the authority of a run may list workflows in a
+// tenant (Server.originMayListWorkflowsIn): a start a script asks through the relay names
+// called workflows only when it may.
+func (h *WorkflowHandler) SetWorkflowListCheck(check func(ctx context.Context, origin business.RunOrigin, tenantID string) bool) {
+	h.mayListWorkflowsFn = check
+}
+
+// namesCalledWorkflows reports whether a refused start by principal, run in runTenant,
+// may name the called workflows of owner, the tenant that holds the version: only when
+// the run acts in owner, and, for a start a script asks through the relay, only when the
+// authority of the run the script belongs to may list workflows in owner
+// (mayListWorkflowsFn); the relay token is held by a script on a managed host.
+func (h *WorkflowHandler) namesCalledWorkflows(ctx context.Context, principal *Principal, owner, runTenant string) bool {
+	return namesCalledWorkflowsTo(ctx, principal, owner, runTenant, h.mayListWorkflowsFn)
+}
+
+// namesCalledWorkflowsTo is namesCalledWorkflows with mayList deciding whether a run's
+// authority may list workflows in a tenant; a nil mayList names nothing to the relay.
+func namesCalledWorkflowsTo(ctx context.Context, principal *Principal, owner, runTenant string,
+	mayList func(ctx context.Context, origin business.RunOrigin, tenantID string) bool) bool {
+	if owner != runTenant {
+		return false
+	}
+	if principal == nil || principal.Channel != AuthChannelRelay {
+		return true
+	}
+	return principal.RunOrigin != nil && mayList != nil && mayList(ctx, *principal.RunOrigin, owner)
+}
+
+// triggerNamesWorkflows is the trigger.NamesWorkflowsFunc: whether an answer to r about
+// a trigger may name the workflows called by the versions of the trigger's tenant. It
+// may, except for a script on the relay whose run's authority may not list workflows in
+// that tenant (namesCalledWorkflowsTo), and for a request with no principal. The
+// authority is read fresh, once per tenant per answer.
+func (s *Server) triggerNamesWorkflows(r *http.Request) func(tenantID string) bool {
+	principal, _ := actingPrincipal(r)
+	named := map[string]bool{}
+	return func(tenantID string) bool {
+		if principal == nil {
+			return false
+		}
+		may, known := named[tenantID]
+		if !known {
+			may = namesCalledWorkflowsTo(r.Context(), principal, tenantID, tenantID, s.originMayListWorkflowsIn)
+			named[tenantID] = may
+		}
+		return may
+	}
+}
+
+// publicationAnswer is the publication state a refused start may answer its caller:
+// none for a run through a share (shared), whose client is never told why the owner's
+// version failed; state as it is when the caller may see the called workflows it names
+// (named: it acts in the tenant that holds the version, where they are held too, and,
+// for a grant start or a start through the relay, the run's authority may list
+// workflows there); else state without names (workflow.PublicationState.WithoutNames).
+func publicationAnswer(state *workflow.PublicationState, shared, named bool) *workflow.PublicationState {
+	switch {
+	case state == nil || shared:
+		return nil
+	case named:
+		return state
+	}
+	return state.WithoutNames()
+}
+
+// withPublicationBody adds the "publication" field to body and makes its "error" the
+// state's message, when refused carries a state.
+func withPublicationBody(refused *runStartRefusedError, body map[string]interface{}) map[string]interface{} {
+	if refused.publication != nil && !refused.publication.Verifies {
+		body["error"], body["publication"] = refused.publication.Message, refused.publication
+	}
+	return body
+}
+
 // manualStartRefusal is the answer to a manual start the start check refused. Every
 // definite refusal has its own status and code; 503 START_CHECK_UNAVAILABLE is only for a
 // check that could not be made (authorization_unavailable):
@@ -627,8 +750,17 @@ func (h *WorkflowHandler) refuseManualRunStart(w http.ResponseWriter, name strin
 //     in a run tenant that is unavailable or outside the grant's reach;
 //   - 409 SHARED_VERSION_NOT_VERIFIED: a shared version whose content no longer verifies
 //     (or is not the content shared);
+//   - 409 WORKFLOW_PUBLICATION_NOT_VERIFIED: a version of the caller's own library chain
+//     that carries a publication which no longer verifies, or a version it binds that no
+//     longer holds; "publication" says why and "error" is its message
+//     (publicationAnswer);
 //   - 409 APPROVAL_PENDING or 403 CONTENT_NOT_APPROVED: a start under an automation
 //     grant of a version not approved for automation (automationApprovalRefusal);
+//   - 409 WORKFLOW_CALLS_OTHER_WORKFLOWS: a start under an automation grant (a start a
+//     script of a grant's run asks through the relay) of a version that calls other
+//     workflows its publication does not bind, with "publication" as above; 409
+//     WORKFLOW_NOT_SHAREABLE for such a
+//     shared version (a run calls each workflow at the version its publication binds);
 //   - 403 RUN_ORIGIN_ENDED: a start a script asks through the relay for a run whose
 //     trigger or automation grant was revoked, expired, removed, disabled or set up
 //     again since the run started;
@@ -643,11 +775,21 @@ func manualStartRefusal(refused *runStartRefusedError) (int, map[string]interfac
 		return http.StatusForbidden, map[string]interface{}{"error": "the run tenant is unavailable or outside the automation grant's reach",
 			"code": "OUTSIDE_GRANT_REACH"}
 	case trigger.FireReasonVersionNotVerified:
+		if !refused.shared {
+			return http.StatusConflict, withPublicationBody(refused,
+				map[string]interface{}{"error": msgPublicationNotVerified, "code": errCodePublicationNotVerified})
+		}
 		return http.StatusConflict, map[string]interface{}{"error": "the shared workflow version is no longer published by its owner tenant",
 			"code": errCodeSharedVersionNotVerified}
 	case trigger.FireReasonVersionNotApproved:
-		status, message, code := automationApprovalRefusal(refused.approvalPending)
+		status, message, code := automationApprovalRefusal(refused.approvalPending, refused.approvalReason)
 		return status, map[string]interface{}{"error": message, "code": code}
+	case trigger.FireReasonCallsOtherWorkflows:
+		if refused.shared {
+			return http.StatusConflict, map[string]interface{}{"error": msgWorkflowNotShareable, "code": errCodeWorkflowNotShareable}
+		}
+		return http.StatusConflict, withPublicationBody(refused,
+			map[string]interface{}{"error": msgCallsOtherWorkflows, "code": errCodeCallsOtherWorkflows})
 	case trigger.FireReasonGrantRevoked, trigger.FireReasonGrantExpired, trigger.FireReasonGrantUnavailable,
 		trigger.FireReasonTriggerNotActive, runReasonTriggerDeleted, runReasonTriggerReclaimed, runReasonTriggerSetUpAgain:
 		return http.StatusForbidden, map[string]interface{}{"error": "the run that asks acts under a trigger or automation grant that no longer allows it",

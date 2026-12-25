@@ -328,6 +328,8 @@ func TestPlace_SpawnFailureRestoresPreviousAndRemovesPending(t *testing.T) {
 
 	err := Place(context.Background(), f.p, f.request("v1.1.0", "v1.0.0"), sp, fixedNow)
 	require.ErrorIs(t, err, spawnErr)
+	require.ErrorIs(t, err, ErrGuardStartFailed, "a guard that did not start is marked as such")
+	require.NotErrorIs(t, err, ErrNoGuardCanRun)
 
 	fixed, readErr := os.ReadFile(f.p.LauncherPath)
 	require.NoError(t, readErr)
@@ -476,6 +478,8 @@ func TestPlace_MoveFailureRemovesPending(t *testing.T) {
 
 	err := Place(context.Background(), f.p, f.request("v1.1.0", "v1.0.0"), sp, fixedNow)
 	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrNoGuardCanRun, "a failed placement step is not a missing guard")
+	require.NotErrorIs(t, err, ErrGuardStartFailed, "a failed placement step is not a guard start")
 
 	fixed, readErr := os.ReadFile(f.p.LauncherPath)
 	require.NoError(t, readErr)
@@ -490,6 +494,8 @@ func TestPlace_NoGuardPossibleChangesNothing(t *testing.T) {
 
 	err := Place(context.Background(), f.p, f.request("v1.1.0", "v1.0.0"), sp, fixedNow)
 	require.ErrorIs(t, err, ErrUnsupported)
+	require.ErrorIs(t, err, ErrNoGuardCanRun, "a Preflight refusal is marked as no guard can run")
+	require.NotErrorIs(t, err, ErrGuardStartFailed)
 
 	assert.Equal(t, []string{testStewardExe}, sp.preflighted(), "Place asks the mechanism with the guard exe")
 	assertNothingPlaced(t, f, sp)
@@ -512,7 +518,9 @@ func TestEnsureGuard_PreflightFailureStartsNoGuard(t *testing.T) {
 	sp := &recordingSpawner{preflightErr: boom}
 	f.pendingChange(t)
 
-	require.ErrorIs(t, EnsureGuard(context.Background(), f.p, sp, testStewardExe), boom)
+	err := EnsureGuard(context.Background(), f.p, sp, testStewardExe)
+	require.ErrorIs(t, err, boom)
+	require.ErrorIs(t, err, ErrNoGuardCanRun)
 	assert.Equal(t, []string{testStewardExe}, sp.preflighted())
 	assert.Empty(t, sp.spawned())
 }

@@ -8,7 +8,7 @@
  * GET/PUT/DELETE /api/v1/triggers/{id}, and POST /api/v1/triggers/{id}/enable|disable.
  *
  * Owner and pinned version (Issue #6490): every trigger runs one pinned published
- * workflow version, started with its owner's access. The list shows both, marks a
+ * workflow version, started on its owner's authority. The list shows both, marks a
  * trigger that does not run (no owner, no pinned version, stopped) and its last
  * fire; Claim (POST /api/v1/triggers/{id}/claim) makes the caller the owner and
  * pins a version; Run now (POST /api/v1/triggers/{id}/execute) answers a refused
@@ -32,7 +32,14 @@ import TriggerScopeFields, {
   type ScopeAuthority,
 } from './TriggerScopeFields.tsx'
 import type { RunTenantOption } from './runTenants.ts'
-import { parseTriggerItem, useTriggerList, type TriggerAuthority, type TriggerItem, type TriggerScope } from './useWorkflows.ts'
+import {
+  parseTriggerItem,
+  useTriggerList,
+  type TriggerAuthority,
+  type TriggerFireRun,
+  type TriggerItem,
+  type TriggerScope,
+} from './useWorkflows.ts'
 import {
   TriggerRequestError,
   addScopeAndAuthority,
@@ -44,7 +51,7 @@ import {
   triggerReasonSentence,
   stoppedSentence,
 } from './useTriggers.ts'
-import { parseApiError } from './workflowErrors.ts'
+import { parseApiError, publicationNote } from './workflowErrors.ts'
 
 const TRIGGER_TYPES = ['schedule', 'webhook', 'siem', 'manual'] as const
 
@@ -66,7 +73,7 @@ const VERSION_HELP =
   'A trigger always runs this published version. Publishing a newer version does not change it.'
 const CLAIM_REACTIVATES = 'A trigger the controller had stopped becomes active again.'
 const CLAIM_SENTENCE =
-  'You become the owner. Your access lets the trigger start runs, and it stops if your account is disabled.'
+  'You become the owner. A later change to your access does not stop the trigger; only a revocation of what you set up does.'
 
 /* Why a version cannot be pinned, or null when it can. */
 function versionProblem(version: string): string | null {
@@ -111,6 +118,9 @@ function attentionMarkers(t: TriggerItem): { key: string; text: string; tone: st
           text: t.stopped?.reason ? `Stopped: ${stoppedSentence(t.stopped)}` : 'Stopped',
           tone: 'crit',
         })
+        break
+      case 'cannot_run':
+        markers.push({ key: a, text: `Does not run: ${t.status_reason ?? 'the controller could not set it up'}`, tone: 'crit' })
         break
       default:
         markers.push({ key: a, text: a, tone: 'neutral' })
@@ -198,6 +208,7 @@ interface TriggerForm {
   workflowName: string
   description: string
   scheduleExpression: string
+  scheduleTimezone: string
   webhookPath: string
   workflowVersion: string
 }
@@ -209,6 +220,7 @@ function defaultForm(workflowName = ''): TriggerForm {
     workflowName,
     description: '',
     scheduleExpression: '',
+    scheduleTimezone: '',
     webhookPath: '',
     workflowVersion: '',
   }
@@ -244,7 +256,7 @@ export default function TriggerPanel({
       : allTriggers.filter((t) => t.workflow_name === workflowName)
 
   const [formMode, setFormMode] = useState<'create' | 'edit' | null>(null)
-  // What an edit sends back as it was read: the stored inputs and the schedule's time zone.
+  // What an edit sends back as it was read: the stored inputs, schedule and webhook, but for the fields of the form.
   const editingStored = useRef<StoredParts>({})
   const [editingTriggerId, setEditingTriggerId] = useState<string | null>(null)
   const [form, setForm] = useState<TriggerForm>(() => defaultForm(workflowName))
@@ -381,14 +393,19 @@ export default function TriggerPanel({
       if (version !== '') body.workflow_version = version
       addScopeAndAuthority(body, sa.scope, sa.authority)
 
-      // An update replaces the trigger: the stored schedule and webhook go back whole (time
-      // zone, authentication, allowed IPs, methods, validation, rate limit and enabled as
-      // stored), with only the expression or path the form edits; the stored inputs go back
+      // An update replaces the trigger: the stored schedule and webhook go back whole
+      // (authentication, allowed IPs, methods, validation, rate limit and enabled as stored),
+      // with only the expression, time zone or path the form edits; the stored inputs go back
       // unchanged. Only a new schedule or webhook is enabled by default.
       const stored = isEdit ? editingStored.current : {}
       if (form.type === 'schedule' && form.scheduleExpression.trim()) {
         const cron = form.scheduleExpression.trim()
-        body.schedule = stored.schedule ? { ...stored.schedule, cron_expression: cron } : { cron_expression: cron, enabled: true }
+        // An empty time zone is left out: the controller then reads the schedule in UTC.
+        body.schedule = {
+          ...(stored.schedule ?? { enabled: true }),
+          cron_expression: cron,
+          timezone: form.scheduleTimezone.trim() || undefined,
+        }
       }
       if (form.type === 'webhook' && form.webhookPath.trim()) {
         const path = form.webhookPath.trim()
@@ -503,6 +520,7 @@ export default function TriggerPanel({
         workflowName: String(trigger.workflow_name ?? ''),
         description: String(trigger.description ?? ''),
         scheduleExpression: String(sched?.cron_expression ?? ''),
+        scheduleTimezone: String(sched?.timezone ?? ''),
         webhookPath: String(wh?.path ?? ''),
         workflowVersion:
           typeof trigger.workflow_version === 'string' ? trigger.workflow_version : '',
@@ -690,17 +708,30 @@ export default function TriggerPanel({
               />
             </div>
             {form.type === 'schedule' && (
-              <div className="wf-form-field">
-                <span className="wf-form-label">Cron expression</span>
-                <input
-                  type="text"
-                  aria-label="Cron expression"
-                  placeholder="0 * * * *"
-                  value={form.scheduleExpression}
-                  onChange={(e) => setField('scheduleExpression', e.target.value)}
-                  data-testid="trigger-schedule-expression-input"
-                />
-              </div>
+              <>
+                <div className="wf-form-field">
+                  <span className="wf-form-label">Cron expression</span>
+                  <input
+                    type="text"
+                    aria-label="Cron expression"
+                    placeholder="0 * * * *"
+                    value={form.scheduleExpression}
+                    onChange={(e) => setField('scheduleExpression', e.target.value)}
+                    data-testid="trigger-schedule-expression-input"
+                  />
+                </div>
+                <div className="wf-form-field">
+                  <span className="wf-form-label">Time zone</span>
+                  <input
+                    type="text"
+                    aria-label="Time zone"
+                    placeholder="UTC"
+                    value={form.scheduleTimezone}
+                    onChange={(e) => setField('scheduleTimezone', e.target.value)}
+                    data-testid="trigger-schedule-timezone-input"
+                  />
+                </div>
+              </>
             )}
             {form.type === 'webhook' && (
               <div className="wf-form-field">
@@ -1117,6 +1148,19 @@ function RunsIn({ scope }: { scope: TriggerScope | undefined }) {
   )
 }
 
+/* The run's execution, or why it did not start, with the refused execution if recorded. */
+function FireRunResult({ run }: { run: TriggerFireRun }) {
+  const id = run.execution_id !== undefined ? <span className="mono2">{run.execution_id}</span> : null
+  if (run.error_reason === undefined) return id
+  return (
+    <>
+      {triggerReasonSentence(run.error_reason)}
+      {run.error_detail !== undefined && ` ${run.error_detail}`}
+      {id !== null && <> (execution {id})</>}
+    </>
+  )
+}
+
 /* "started", or "<outcome>: <reason sentence>", with the time and any dropped tenants. */
 function LastFire({ trigger, onOpenRuns }: { trigger: TriggerItem; onOpenRuns: (fanoutId: string) => void }) {
   const fire = trigger.last_fire
@@ -1129,12 +1173,19 @@ function LastFire({ trigger, onOpenRuns }: { trigger: TriggerItem; onOpenRuns: (
       : `${fire.outcome}: ${triggerReasonSentence(fire.reason)}`
   const tone = fire.outcome === 'started' ? 'ok' : fire.outcome === 'refused' || fire.outcome === 'failed' ? 'crit' : 'neutral'
   const dropped = fire.dropped ?? []
+  // Why the pinned version did not verify and what to publish first (Issue #6490).
+  const why = fire.publication !== undefined && !fire.publication.verifies ? (fire.publication.message ?? '') : ''
   return (
     <div data-testid="trigger-last-fire">
       <span className="mono2">{timeLabel(fire.at)}</span>{' '}
       <span className={`pill ${tone}`}>
         {outcome}
       </span>
+      {why !== '' && (
+        <div className="mut" data-testid="trigger-last-fire-publication">
+          {why}
+        </div>
+      )}
       {dropped.length > 0 && (
         <div className="mut" data-testid="trigger-last-fire-dropped">
           Not run in:{' '}
@@ -1151,11 +1202,7 @@ function LastFire({ trigger, onOpenRuns }: { trigger: TriggerItem; onOpenRuns: (
           {(fire.runs ?? []).map((r) => (
             <li key={r.tenant} data-testid="trigger-last-fire-run">
               <span className="mono2">{r.tenant}</span>:{' '}
-              {r.execution_id !== undefined ? (
-                <span className="mono2">{r.execution_id}</span>
-              ) : (
-                triggerReasonSentence(r.error_reason ?? '')
-              )}
+              <FireRunResult run={r} />
             </li>
           ))}
         </ul>
@@ -1245,7 +1292,28 @@ function TriggerRow({
               {m.text}
             </span>
           ))}
+          {publicationNote(trigger.pinned_publication) !== '' && (
+            // An enabled trigger whose pinned version does not verify fails with nobody
+            // watching: say what to publish before it fires.
+            <span
+              className="pill warn"
+              title={trigger.pinned_publication?.message ?? ''}
+              data-testid="trigger-pinned-publication"
+            >
+              {publicationNote(trigger.pinned_publication)}
+            </span>
+          )}
         </div>
+        {trigger.pinned_publication?.message && !trigger.pinned_publication.verifies && (
+          <div className="mut" data-testid="trigger-pinned-publication-message">
+            {trigger.pinned_publication.message}
+          </div>
+        )}
+        {trigger.status === 'active' && trigger.schedule?.next_execution !== undefined && (
+          <div className="mut" data-testid="trigger-next-run">
+            Next run <span className="mono2">{timeLabel(trigger.schedule.next_execution)}</span>
+          </div>
+        )}
       </td>
       <td className="wf-trigger-fire">
         <LastFire trigger={trigger} onOpenRuns={onOpenRuns} />

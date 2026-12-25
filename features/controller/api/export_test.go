@@ -6,12 +6,18 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/cfgis/cfgms/pkg/session"
 
 	controlplaneTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/modules/trust"
@@ -37,13 +43,72 @@ type LauncherRolloutDriver struct {
 
 // NewLauncherRolloutDriver wires a test publisher key into srv (the key publish
 // verifies launcher and steward binary signatures with) and registers the steward
-// binary, steward upgrade, launcher and launcher rollout routes on a router of its
-// own over srv.
+// binary, steward upgrade, launcher, launcher rollout and steward routes on a
+// router of its own over srv.
 func NewLauncherRolloutDriver(t *testing.T, srv *Server) *LauncherRolloutDriver {
 	t.Helper()
 	f := launcherRolloutFixtureOn(launcherFixtureOn(newApproveFixtureOn(t, srv, newStewardBinaryFixture(t))))
 	registerStewardUpgradeRoutes(srv, f.router.PathPrefix("/api/v1").Subrouter())
+	registerStewardRoutes(srv, f.router.PathPrefix("/api/v1").Subrouter())
 	return &LauncherRolloutDriver{f: f}
+}
+
+// configWriter is a person who may write and delete steward configuration in
+// LauncherFlowTenant.
+func configWriter() *Principal {
+	return &Principal{
+		ID: "lr-config-admin", Assurance: session.AssuranceStrong, TenantID: approveTestTenant,
+		Permissions: []string{"steward:write-config", "steward:delete-config"},
+	}
+}
+
+// PutStewardConfig stores yamlBody as stewardID's configuration document through
+// PUT /api/v1/stewards/{id}/config as a person with the write-config permission.
+func (d *LauncherRolloutDriver) PutStewardConfig(stewardID, yamlBody string) *httptest.ResponseRecorder {
+	d.f.t.Helper()
+	req := httptest.NewRequest(http.MethodPut, "/api/v1/stewards/"+url.PathEscape(stewardID)+"/config", strings.NewReader(yamlBody))
+	req.Header.Set("Content-Type", "application/yaml")
+	req = withPrincipal(req, configWriter())
+	rec := httptest.NewRecorder()
+	d.f.router.ServeHTTP(rec, req)
+	return rec
+}
+
+// DeleteStewardConfig deletes stewardID's configuration document through DELETE
+// /api/v1/stewards/{id}/config as a person with the delete-config permission.
+func (d *LauncherRolloutDriver) DeleteStewardConfig(stewardID string) *httptest.ResponseRecorder {
+	return d.f.do(configWriter(), http.MethodDelete, "/api/v1/stewards/"+url.PathEscape(stewardID)+"/config", "", false)
+}
+
+// StewardConnected reports whether stewardID has a control channel registered
+// on this controller.
+func (d *LauncherRolloutDriver) StewardConnected(stewardID string) bool {
+	d.f.srv.mu.RLock()
+	reg := d.f.srv.registry
+	d.f.srv.mu.RUnlock()
+	if reg == nil {
+		return false
+	}
+	_, ok := reg.Get(stewardID)
+	return ok
+}
+
+// DropStewardConnection ends stewardID's control channel from the controller's
+// side, as a lost connection ends it, and reports whether one was registered.
+// The steward sees its stream end and reconnects.
+func (d *LauncherRolloutDriver) DropStewardConnection(stewardID string) bool {
+	d.f.srv.mu.RLock()
+	reg := d.f.srv.registry
+	d.f.srv.mu.RUnlock()
+	if reg == nil {
+		return false
+	}
+	conn, ok := reg.Get(stewardID)
+	if !ok || conn.Evict == nil {
+		return false
+	}
+	conn.Evict(status.Error(codes.Unavailable, "connection dropped by the test"))
+	return true
 }
 
 // PublisherTrustStore holds the test publisher key. A steward given it verifies
@@ -89,6 +154,66 @@ func (d *LauncherRolloutDriver) StartTenantLauncherRollout(tenantID, version str
 // downgrade authorized, through POST /api/v1/launcher-rollout/rollback.
 func (d *LauncherRolloutDriver) RollbackLauncher(stewardID, version string) *httptest.ResponseRecorder {
 	return d.launcherRollout("/rollback", launcherRolloutRequest{StewardID: stewardID, Version: version}, false)
+}
+
+// RollbackTenantLauncher declares the older version for tenantID's policy document, with
+// the launcher downgrade authorized, through POST /api/v1/launcher-rollout/rollback.
+func (d *LauncherRolloutDriver) RollbackTenantLauncher(tenantID, version string) *httptest.ResponseRecorder {
+	return d.launcherRollout("/rollback", launcherRolloutRequest{TenantID: tenantID, Version: version}, false)
+}
+
+// MarkStewardLost puts stewardID in the state a controller that restarted after the
+// steward went silent holds it in: lost in the durable record and in the live registry.
+func (d *LauncherRolloutDriver) MarkStewardLost(stewardID string) {
+	d.f.t.Helper()
+	_, err := d.f.srv.stewardStore.TransitionStewardStatus(context.Background(), stewardID,
+		business.StewardStatusLost, business.StewardStatusRegistered, business.StewardStatusActive)
+	require.NoError(d.f.t, err)
+	require.NoError(d.f.t, d.f.srv.controllerService.UpdateStewardStatus(stewardID, string(business.StewardStatusLost)))
+	live, durable := d.StewardStatuses(stewardID)
+	require.Equal(d.f.t, []string{"lost", "lost"}, []string{live, durable})
+}
+
+// failingBatchStore is a command store whose batch insert reports a failure: before
+// anything is written, or, with committed set, after the batch was written, as a
+// connection that breaks during the commit does.
+type failingBatchStore struct {
+	business.CommandStore
+	committed bool
+}
+
+func (s failingBatchStore) CreateCommandRecords(ctx context.Context, records []*business.CommandRecord) error {
+	if s.committed {
+		if err := s.CommandStore.CreateCommandRecords(ctx, records); err != nil {
+			return err
+		}
+	}
+	return errors.New("connection broken by the test")
+}
+
+// FailBatchRecords makes the controller's batch insert of delivery records report a
+// failure from now on; committed says whether the batch is written all the same.
+func (d *LauncherRolloutDriver) FailBatchRecords(committed bool) {
+	store := d.f.srv.commandStore
+	if failing, ok := store.(failingBatchStore); ok {
+		store = failing.CommandStore
+	}
+	d.f.srv.commandStore = failingBatchStore{CommandStore: store, committed: committed}
+}
+
+// WaitConfigDeliveries waits until the background deliveries of the tenant-level writes
+// made so far have ended.
+func (d *LauncherRolloutDriver) WaitConfigDeliveries() { d.f.srv.configDeliveryWG.Wait() }
+
+// StewardStatuses returns stewardID's status in the live registry and in the durable
+// record.
+func (d *LauncherRolloutDriver) StewardStatuses(stewardID string) (live, durable string) {
+	d.f.t.Helper()
+	info, ok := d.f.srv.controllerService.GetStewardInfo(stewardID)
+	require.True(d.f.t, ok, "the steward has a registry entry")
+	rec, err := d.f.srv.stewardStore.GetSteward(context.Background(), stewardID)
+	require.NoError(d.f.t, err)
+	return info.Status, string(rec.Status)
 }
 
 // HaltLauncherRollout removes stewardID's own launcher declaration through POST

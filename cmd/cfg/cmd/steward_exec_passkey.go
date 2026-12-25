@@ -40,10 +40,13 @@ func init() {
 // authenticator login produces.
 var errPasskeyNeedsAuthenticator = errors.New("--passkey requires --authenticator <name> (or CFGMS_AUTHENTICATOR): the operator-payload sign ceremony needs a web session from a software authenticator")
 
-// checkPasskeyExecFlags refuses flag combinations --passkey cannot honour. It makes
-// no network call and accepts everything when --passkey is not set.
-func checkPasskeyExecFlags() error {
-	if !stewardExecPasskey {
+// checkPasskeyExecFlags is checkPasskeyFlags for `cfg steward exec`.
+func checkPasskeyExecFlags() error { return checkPasskeyFlags(stewardExecPasskey) }
+
+// checkPasskeyFlags refuses flag combinations --passkey (of exec and run-script) cannot
+// honour. It makes no network call and accepts everything when passkey is not set.
+func checkPasskeyFlags(passkey bool) error {
+	if !passkey {
 		return nil
 	}
 	if selectedAuthenticator() == "" {
@@ -55,8 +58,8 @@ func checkPasskeyExecFlags() error {
 	return nil
 }
 
-// passkeySignedEnvelope is the envelope the sign begin endpoint returns, in the
-// controller's JSON view (operatorpayload.Envelope with JSON tags).
+// passkeySignedEnvelope is the envelope the sign begin and library-run envelope
+// endpoints return, in the controller's JSON view (operatorpayload.Envelope with JSON tags).
 type passkeySignedEnvelope struct {
 	Content          []byte    `json:"content"`
 	Shell            string    `json:"shell"`
@@ -169,7 +172,13 @@ func checkPasskeyBeginResponse(begin *passkeySignBeginResponse, content []byte, 
 		return err
 	}
 
-	want, err := operatorpayload.ChallengeHash(env.envelope())
+	return checkPasskeyBeginChallenge(begin)
+}
+
+// checkPasskeyBeginChallenge refuses a begin response whose assertion challenge is not
+// the challenge hash of the returned envelope.
+func checkPasskeyBeginChallenge(begin *passkeySignBeginResponse) error {
+	want, err := operatorpayload.ChallengeHash(begin.Envelope.envelope())
 	if err != nil {
 		return fmt.Errorf("refusing to sign: the controller's envelope is invalid: %w", err)
 	}
@@ -212,7 +221,7 @@ func (c *APIClient) passkeySignBegin(ctx context.Context, selector string, conte
 		return nil, fmt.Errorf("failed to encode sign request: %w", err)
 	}
 	var out passkeySignBeginResponse
-	if err := c.passkeySignStep(ctx, operatorPayloadSignBeginPath, body, "begin", &out); err != nil {
+	if err := c.signStep(ctx, operatorPayloadSignBeginPath, body, "passkey sign begin", &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -222,7 +231,7 @@ func (c *APIClient) passkeySignBegin(ctx context.Context, selector string, conte
 // assertion and returns the proof for the dispatch.
 func (c *APIClient) passkeySignFinish(ctx context.Context, assertion []byte) (*passkeyWebAuthnProof, error) {
 	var out passkeyWebAuthnProof
-	if err := c.passkeySignStep(ctx, operatorPayloadSignFinishPath, assertion, "finish", &out); err != nil {
+	if err := c.signStep(ctx, operatorPayloadSignFinishPath, assertion, "passkey sign finish", &out); err != nil {
 		return nil, err
 	}
 	if len(out.AuthenticatorData) == 0 || len(out.ClientDataJSON) == 0 || len(out.Signature) == 0 || len(out.CredentialID) == 0 {
@@ -231,28 +240,29 @@ func (c *APIClient) passkeySignFinish(ctx context.Context, assertion []byte) (*p
 	return &out, nil
 }
 
-// passkeySignStep POSTs body to path and decodes the API envelope's data into out.
-func (c *APIClient) passkeySignStep(ctx context.Context, path string, body []byte, step string, out interface{}) error {
+// signStep POSTs body to a signing endpoint and decodes the API envelope's data into
+// out; what names the step in errors.
+func (c *APIClient) signStep(ctx context.Context, path string, body []byte, what string, out interface{}) error {
 	resp, err := c.doRequest(ctx, http.MethodPost, path, bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("passkey sign %s failed: %w", step, err)
+		return fmt.Errorf("%s failed: %w", what, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("passkey sign %s failed: %w", step, c.parseError(resp))
+		return fmt.Errorf("%s failed: %w", what, c.parseError(resp))
 	}
 	var env struct {
 		Data json.RawMessage `json:"data"`
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxPasskeySignResponseBytes))
 	if err != nil {
-		return fmt.Errorf("passkey sign %s failed: could not read the controller's response", step)
+		return fmt.Errorf("%s failed: could not read the controller's response", what)
 	}
 	if err := json.Unmarshal(raw, &env); err != nil || len(env.Data) == 0 {
-		return fmt.Errorf("passkey sign %s failed: the controller's response is malformed", step)
+		return fmt.Errorf("%s failed: the controller's response is malformed", what)
 	}
 	if err := json.Unmarshal(env.Data, out); err != nil {
-		return fmt.Errorf("passkey sign %s failed: the controller's response is malformed", step)
+		return fmt.Errorf("%s failed: the controller's response is malformed", what)
 	}
 	return nil
 }

@@ -8,6 +8,7 @@ import (
 	"github.com/cfgis/cfgms/api/proto/common"
 	controller "github.com/cfgis/cfgms/api/proto/controller"
 	"github.com/cfgis/cfgms/features/controller/service"
+	sdna "github.com/cfgis/cfgms/pkg/dna"
 )
 
 // APIResponse represents a standard API response wrapper
@@ -45,11 +46,23 @@ type StewardInfo struct {
 	// LauncherChangeState is the state of the steward's most recent launcher
 	// change ("pending", "committed" or "rolled_back") and LauncherChangeVersion
 	// its target version. Both are omitted when no change was reported.
-	LauncherChangeState   string            `json:"launcher_change_state,omitempty"`
-	LauncherChangeVersion string            `json:"launcher_change_version,omitempty"`
-	ConnectedAt           time.Time         `json:"connected_at"`
-	Metrics               map[string]string `json:"metrics,omitempty"`
-	DNA                   *DNAInfo          `json:"dna,omitempty"`
+	LauncherChangeState   string `json:"launcher_change_state,omitempty"`
+	LauncherChangeVersion string `json:"launcher_change_version,omitempty"`
+	// LauncherDeclaredVersion is the steward.upgrade.desired_launcher_version
+	// in the last config the steward applied, and LauncherPlacementState
+	// whether placing it failed: "none" (no launcher version declared), "ok"
+	// (a launcher convergence run found the declared launcher running, a
+	// change pending or placed it) or "failed", with LauncherPlacementError
+	// the reason for "failed", as the steward last reported them. A steward
+	// reports none of them until a run has judged the declared version, so
+	// the previous report stays until then. All three are omitted when the
+	// steward never reported them (older stewards).
+	LauncherDeclaredVersion string            `json:"launcher_declared_version,omitempty"`
+	LauncherPlacementState  string            `json:"launcher_placement_state,omitempty"`
+	LauncherPlacementError  string            `json:"launcher_placement_error,omitempty"`
+	ConnectedAt             time.Time         `json:"connected_at"`
+	Metrics                 map[string]string `json:"metrics,omitempty"`
+	DNA                     *DNAInfo          `json:"dna,omitempty"`
 	// Hidden is the operator-controlled fleet-view visibility flag (Issue #2918).
 	Hidden bool `json:"hidden,omitempty"`
 	// Tags are the steward's operator-assigned tags (Issue #4595). Omitted when empty.
@@ -266,11 +279,14 @@ type ConfigPushResponse struct {
 
 // ConfigPushDelivery references one steward's durable delivery record for a
 // config push (Issue #3757). CommandID is the ID to pass to
-// GET /api/v1/commands/{id} to watch this specific delivery's lifecycle.
+// GET /api/v1/commands/{id} to watch this specific delivery's lifecycle. Status is
+// normally pending with the detail sent_awaiting_steward: the sync was sent, and the
+// delivery becomes acknowledged when the steward reports it completed.
 type ConfigPushDelivery struct {
 	StewardID string `json:"steward_id"`
 	CommandID string `json:"command_id"`
 	Status    string `json:"status"`
+	Detail    string `json:"detail,omitempty"`
 }
 
 // DeploymentSummary holds aggregate counts for a config deployment query.
@@ -327,7 +343,7 @@ func DNAFromProto(dna *common.DNA) *DNAInfo {
 		return nil
 	}
 
-	attrs := service.FlattenDNAFragments(dna.Fragments)
+	attrs := sdna.WithPlatformArch(service.FlattenDNAFragments(dna.Fragments))
 
 	// A missing LastUpdated is reported as absent, never as the Unix epoch.
 	var collectedAt *time.Time
@@ -340,7 +356,7 @@ func DNAFromProto(dna *common.DNA) *DNAInfo {
 	return &DNAInfo{
 		Hostname:     attrs["hostname"],
 		OS:           attrs["os"],
-		Architecture: attrs["architecture"],
+		Architecture: attrs[sdna.ArchAttr],
 		ConfigHash:   dna.ConfigHash,
 		Attributes:   attrs,
 		CollectedAt:  collectedAt,

@@ -32,15 +32,18 @@ import (
 	configsignature "github.com/cfgis/cfgms/features/config/signature"
 	"github.com/cfgis/cfgms/features/controller/fleet"
 	controllerrun "github.com/cfgis/cfgms/features/controller/run"
+	"github.com/cfgis/cfgms/features/controller/service"
 	scriptmodule "github.com/cfgis/cfgms/features/modules/stdlib/script"
 	"github.com/cfgis/cfgms/features/tenant"
 	"github.com/cfgis/cfgms/pkg/cert"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
+	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/operatorpayload"
 	"github.com/cfgis/cfgms/pkg/session"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
+	"github.com/cfgis/cfgms/pkg/transport/registry"
 )
 
 // testBlastRadiusPolicyStore is a real in-memory BlastRadiusPolicyStore (Issue #3698),
@@ -2520,4 +2523,386 @@ func TestPostRun_NoMatchingSteward_RefusedAndNothingCreated(t *testing.T) {
 		assertNoRunCreated(t, manager)
 		assert.Zero(t, queue.GetTotalQueueDepth(), "%s: nothing is queued", name)
 	}
+}
+
+// TestGetRunJobs_NoteSaysTheScriptRanWithoutAPIAccess verifies that a job whose
+// device reported the result of a command that left out the script's cfg API
+// scope reads back with the note saying so, and that no other job does.
+func TestGetRunJobs_NoteSaysTheScriptRanWithoutAPIAccess(t *testing.T) {
+	stewards := []fleet.StewardResult{
+		{ID: "device-locked", TenantID: "test-tenant"}, {ID: "device-open", TenantID: "test-tenant"},
+	}
+	server, manager, _ := setupRunServer(t, stewards)
+	execPrincipal := runPrincipal("exec-caller", []string{"steward:execute-scripts"}, "test-tenant")
+	storeRunScript(t, server, "test-tenant", "check", "1.0.0", "echo check\n")
+	apiKey := NewTestKey(t, server, []string{"steward:read-scripts"})
+
+	runID := startStepRun(t, server, "test-tenant", execPrincipal.ID, "check")
+	ctx := context.Background()
+	jobs, err := manager.ListRunJobs(ctx, runID)
+	require.NoError(t, err)
+	require.Len(t, jobs, 2)
+	for _, job := range jobs {
+		// Each device's script reports from the command it was sent; only the
+		// locked device's command left out the script's API access.
+		reporting := "cmd-" + job.DeviceID
+		if job.DeviceID == "device-locked" {
+			require.NoError(t, manager.RecordJobAPIAccess(ctx, runID, job.JobID, reporting))
+		}
+		require.NoError(t, manager.SettleJobAPIAccess(ctx, runID, job.JobID, reporting))
+		require.NoError(t, manager.RecordJobResult(ctx, runID, job.JobID, job.ExecutionID, false, "done", "", 0))
+	}
+
+	rec := getRunJobs(t, server, apiKey, runID)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var resp struct {
+		Data []map[string]interface{} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Len(t, resp.Data, 2)
+	for _, job := range resp.Data {
+		if job["device_id"] == "device-locked" {
+			assert.Equal(t, "ran without cfg API access (steward locked)", job["note"])
+			assert.Equal(t, true, job["api_access_withheld"])
+			assert.Equal(t, "done", job["output"])
+			continue
+		}
+		assert.NotContains(t, job, "note")
+		assert.NotContains(t, job, "api_access_withheld")
+	}
+}
+
+// setupFleetStatusRunServer is a run server over the production fleet query, backed by a
+// durable steward store that holds one steward of msp-a per status. No steward ever
+// connected to this node and its connection registry is empty, as when every steward is
+// connected to another controller node. It returns the steward IDs in the given order.
+func setupFleetStatusRunServer(t *testing.T, statuses ...business.StewardStatus) (*Server, *controllerrun.Manager, *scriptmodule.ExecutionQueue, []string) {
+	t.Helper()
+	server, manager, queue := setupRunServer(t, nil)
+	seedTenantTree(t, server)
+	server.SetRegistry(registry.NewRegistry())
+	st, _ := newTestStewardDurableStore(t)
+	svc := service.NewControllerService(logging.NewNoopLogger())
+	svc.SetStewardStore(st)
+	server.controllerService = svc
+	server.SetStewardStore(st)
+	server.fleetQuery = fleet.NewMemoryQuery(&controllerServiceAdapter{svc: svc})
+
+	ids := make([]string, len(statuses))
+	for i, status := range statuses {
+		ids[i] = "s-" + string(status)
+		seedSteward(t, st, &business.StewardRecord{ID: ids[i], TenantID: "msp-a", Status: status, LastSeen: time.Now()})
+		_, state := server.stewardConnectionState(ids[i])
+		require.Equal(t, "disconnected", state, ids[i])
+	}
+	return server, manager, queue, ids
+}
+
+// postSkipOfflineCommand posts a command to every steward of msp-a, signed for
+// signedTargets. A nil skip sends no skip_offline.
+func postSkipOfflineCommand(t *testing.T, server *Server, signedTargets []string, skip interface{}) *httptest.ResponseRecorder {
+	t.Helper()
+	caller := runPrincipal("msp-a-admin", []string{"steward:execute-scripts"}, "msp-a")
+	body := signedCommandBody(t, server, caller.ID, "all", signedTargets)
+	if skip != nil {
+		body["skip_offline"] = skip
+	}
+	return postRunCommand(t, server, caller, body)
+}
+
+// startedRun returns the answer's data and the device IDs of the jobs of the run it names.
+func startedRun(t *testing.T, manager *controllerrun.Manager, rec *httptest.ResponseRecorder) (data map[string]interface{}, devices []string) {
+	t.Helper()
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var resp APIResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	data = resp.Data.(map[string]interface{})
+	jobs, err := manager.ListRunJobs(context.Background(), data["run_id"].(string))
+	require.NoError(t, err)
+	for _, job := range jobs {
+		devices = append(devices, job.DeviceID)
+	}
+	return data, devices
+}
+
+// TestPostRunCommand_SkipOffline: skip_offline makes a job for the active steward, which
+// is not connected to this node, and none for the lost one, which the answer names. The
+// queue entry carries the whole signed target list, or the steward could not verify it.
+func TestPostRunCommand_SkipOffline(t *testing.T) {
+	server, manager, queue, ids := setupFleetStatusRunServer(t, business.StewardStatusActive, business.StewardStatusLost)
+
+	data, devices := startedRun(t, manager, postSkipOfflineCommand(t, server, ids, true))
+
+	assert.Equal(t, []string{"s-active"}, devices)
+	assert.Equal(t, []interface{}{"s-lost"}, data["skipped_offline"])
+	assert.Equal(t, 1, queue.GetTotalQueueDepth())
+	queued := queue.PeekForDevice("s-active")
+	require.Len(t, queued, 1)
+	assert.Equal(t, ids, queued[0].Metadata["targets"], "the signed target list is forwarded whole")
+
+	run, err := manager.GetRun(context.Background(), data["run_id"].(string))
+	require.NoError(t, err)
+	assert.Equal(t, 1, run.JobCount, "a skipped steward is not counted, so the run can complete")
+
+	details := dispatchAuditDetails(t, server, "msp-a")
+	assert.Equal(t, "2", details["target_count"], "the audit event keeps the signed target list")
+	assert.Equal(t, "s-active", details["target_0"])
+	assert.Equal(t, "s-lost", details["target_1"])
+	assert.Equal(t, "1", details["skipped_offline_count"])
+}
+
+// dispatchAuditDetails returns the details of the tenant's one operator_payload.dispatch event.
+func dispatchAuditDetails(t *testing.T, server *Server, tenantID string) map[string]interface{} {
+	t.Helper()
+	require.NoError(t, server.auditManager.Flush(context.Background()))
+	entries, err := server.auditManager.QueryEntries(context.Background(), &business.AuditFilter{TenantID: tenantID})
+	require.NoError(t, err)
+	var found []map[string]interface{}
+	for _, e := range entries {
+		if e.Action == "operator_payload.dispatch" {
+			found = append(found, e.Details)
+		}
+	}
+	require.Len(t, found, 1)
+	return found[0]
+}
+
+// TestPostRunCommand_WithoutSkipOffline: absent or false, an offline steward gets a job as
+// before and the answer has no skipped_offline.
+func TestPostRunCommand_WithoutSkipOffline(t *testing.T) {
+	for name, skip := range map[string]interface{}{"absent": nil, "false": false} {
+		t.Run(name, func(t *testing.T) {
+			server, manager, queue, ids := setupFleetStatusRunServer(t, business.StewardStatusActive, business.StewardStatusLost)
+
+			data, devices := startedRun(t, manager, postSkipOfflineCommand(t, server, ids, skip))
+
+			assert.ElementsMatch(t, ids, devices)
+			assert.NotContains(t, data, "skipped_offline")
+			assert.Equal(t, 2, queue.GetTotalQueueDepth())
+			assert.NotContains(t, dispatchAuditDetails(t, server, "msp-a"), "skipped_offline_count")
+		})
+	}
+}
+
+// TestPostRunCommand_SkipOffline_NothingToSkip: with no offline match every steward gets a
+// job and the answer has no skipped_offline. A tampered steward is not offline.
+func TestPostRunCommand_SkipOffline_NothingToSkip(t *testing.T) {
+	server, manager, _, ids := setupFleetStatusRunServer(t, business.StewardStatusActive, business.StewardStatusTampered)
+
+	data, devices := startedRun(t, manager, postSkipOfflineCommand(t, server, ids, true))
+
+	assert.ElementsMatch(t, ids, devices)
+	assert.NotContains(t, data, "skipped_offline")
+}
+
+// TestPostRunCommand_SkipOffline_AllOffline: when every matched steward is offline the run
+// is refused and nothing is created; a selector that matches nothing keeps its own code.
+func TestPostRunCommand_SkipOffline_AllOffline(t *testing.T) {
+	server, manager, queue, ids := setupFleetStatusRunServer(t, business.StewardStatusLost,
+		business.StewardStatusDormant, business.StewardStatusArchived, business.StewardStatusRegistered)
+
+	rec := postSkipOfflineCommand(t, server, ids, true)
+
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	assert.Equal(t, "NO_CONNECTED_TARGETS", codeOf(t, rec))
+	assert.Contains(t, rec.Body.String(), "every matched steward is offline (4 matched)")
+	assertNoRunCreated(t, manager)
+	assert.Zero(t, queue.GetTotalQueueDepth())
+
+	caller := runPrincipal("msp-a-admin", []string{"steward:execute-scripts"}, "msp-a")
+	body := signedCommandBody(t, server, caller.ID, "id:does-not-exist", []string{"does-not-exist"})
+	body["skip_offline"] = true
+	rec = postRunCommand(t, server, caller, body)
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	assert.Equal(t, "NO_TARGETS_MATCHED", codeOf(t, rec))
+}
+
+// TestPostRunCommand_SkipOffline_RetiredStewardIsNotReported: a retired steward is no
+// target at all, so it is neither named nor counted as skipped.
+func TestPostRunCommand_SkipOffline_RetiredStewardIsNotReported(t *testing.T) {
+	server, manager, _, ids := setupFleetStatusRunServer(t, business.StewardStatusActive, business.StewardStatusLost,
+		business.StewardStatusDeregistered, business.StewardStatusRevoked)
+
+	data, devices := startedRun(t, manager, postSkipOfflineCommand(t, server, ids[:2], true))
+
+	assert.Equal(t, []string{"s-active"}, devices)
+	assert.Equal(t, []interface{}{"s-lost"}, data["skipped_offline"])
+}
+
+// TestSkipOfflineRunTargets_EveryStatus states the answer for each lifecycle status.
+func TestSkipOfflineRunTargets_EveryStatus(t *testing.T) {
+	server := setupTestServer(t)
+	for status, offline := range map[business.StewardStatus]bool{
+		business.StewardStatusActive:       false,
+		business.StewardStatusTampered:     false,
+		business.StewardStatusRegistered:   true,
+		business.StewardStatusLost:         true,
+		business.StewardStatusArchived:     true,
+		business.StewardStatusDormant:      true,
+		business.StewardStatusDeregistered: true,
+		business.StewardStatusRevoked:      true,
+	} {
+		rec := httptest.NewRecorder()
+		kept, skipped, ok := server.skipOfflineRunTargets(rec, true, []fleet.StewardResult{
+			{ID: "s-active", Status: string(business.StewardStatusActive)},
+			{ID: "s-other", Status: string(status)},
+		})
+		require.True(t, ok, status)
+		if offline {
+			assert.Equal(t, []string{"s-other"}, skipped, status)
+			assert.Len(t, kept, 1, status)
+			continue
+		}
+		assert.Empty(t, skipped, status)
+		assert.Len(t, kept, 2, status)
+	}
+}
+
+// TestPostRunCommand_SkipOffline_CrossingStillJudgesSkippedStewards: a skipped steward is
+// authorized like any other match, so skip_offline does not get a root caller past the
+// tenant-crossing challenge.
+func TestPostRunCommand_SkipOffline_CrossingStillJudgesSkippedStewards(t *testing.T) {
+	lost := runStewardMSP
+	lost.Status = string(business.StewardStatusLost)
+	server, manager, _ := setupCrossingRunServer(t, []fleet.StewardData{runStewardRoot, lost})
+	body := signedCommandBody(t, server, "root-operator-run", "all", []string{"steward-root", "steward-msp"})
+	body["skip_offline"] = true
+
+	rec := postRunWithPrincipal(t, server.handlePostRunCommand, "/api/v1/runs/command", boundRootScopedPrincipal("root-operator-run"), body)
+
+	require.Equal(t, http.StatusUnauthorized, rec.Code, rec.Body.String())
+	assert.NotContains(t, rec.Body.String(), "steward-msp")
+	assertNoRunCreated(t, manager)
+}
+
+// TestPostRunCommand_SkipOffline_WebAuthnNeedsNoManifestForSkipped: an offline steward for
+// which no roster manifest can be built does not refuse a run that leaves it out.
+func TestPostRunCommand_SkipOffline_WebAuthnNeedsNoManifestForSkipped(t *testing.T) {
+	f, p, ids := newWebAuthnRunFixture(t)
+	f.server.fleetQuery = &staticRunFleetQuery{results: []fleet.StewardResult{
+		{ID: ids[0], Status: string(business.StewardStatusActive)},
+		{ID: "steward-no-manifest", Status: string(business.StewardStatusLost)},
+	}}
+	signed := []string{ids[0], "steward-no-manifest"}
+	body := webAuthnRunBody(t, f, runCmdEnvelope(signed))
+	body["target"] = "all"
+	body["skip_offline"] = true
+
+	rec := postRunWithPrincipal(t, f.server.handlePostRunCommand, "/api/v1/runs/command", p, body)
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	queued := f.server.runExecutionQueue.PeekForDevice(ids[0])
+	require.Len(t, queued, 1)
+	assert.Equal(t, signed, queued[0].Metadata["targets"])
+	assert.Empty(t, f.server.runExecutionQueue.PeekForDevice("steward-no-manifest"))
+}
+
+// useServerFleetQuery puts back the fleet query New gives a server, over its real
+// controller service, after a setup helper replaced it.
+func useServerFleetQuery(server *Server) {
+	server.fleetQuery = fleet.NewMemoryQuery(&controllerServiceAdapter{svc: server.controllerService})
+}
+
+// seedStewardInStatus registers a steward of tenantID with the real controller service
+// and moves its record in st from connected to status.
+func seedStewardInStatus(t *testing.T, server *Server, st business.StewardStore, tenantID string, status business.StewardStatus) string {
+	t.Helper()
+	id := registerTestStewardWithDNA(t, server, map[string]string{"hostname": "h-" + string(status), "os": "linux"}, tenantID)
+	seedSteward(t, st, &business.StewardRecord{ID: id, TenantID: tenantID, Status: business.StewardStatusRegistered})
+	server.controllerService.EnsureSteward(id, "", "active")
+	if status != business.StewardStatusActive {
+		moved, err := st.TransitionStewardStatus(context.Background(), id, status,
+			business.StewardStatusRegistered, business.StewardStatusActive)
+		require.NoError(t, err)
+		require.True(t, moved)
+	}
+	return id
+}
+
+// assertFleetReports is the precondition of the retired-steward tests: the server's
+// fleet query returns exactly these stewards with these statuses.
+func assertFleetReports(t *testing.T, server *Server, want map[string]business.StewardStatus) {
+	t.Helper()
+	results, err := server.fleetQuery.Search(context.Background(), fleet.Filter{})
+	require.NoError(t, err)
+	got := make(map[string]business.StewardStatus, len(results))
+	for _, res := range results {
+		got[res.ID] = business.StewardStatus(res.Status)
+	}
+	require.Equal(t, want, got, "seeded fleet statuses")
+}
+
+// seedOneStewardPerReach seeds tenantID with an active, a lost, a deregistered and a
+// revoked steward in one real steward store.
+func seedOneStewardPerReach(t *testing.T, server *Server, tenantID string) (active, lost, deregistered, revoked string) {
+	t.Helper()
+	seedTenantTree(t, server)
+	st := wireSharedStewardStore(t, server)
+	active = seedStewardInStatus(t, server, st, tenantID, business.StewardStatusActive)
+	lost = seedStewardInStatus(t, server, st, tenantID, business.StewardStatusLost)
+	deregistered = seedStewardInStatus(t, server, st, tenantID, business.StewardStatusDeregistered)
+	revoked = seedStewardInStatus(t, server, st, tenantID, business.StewardStatusRevoked)
+	assertFleetReports(t, server, map[string]business.StewardStatus{
+		active:       business.StewardStatusActive,
+		lost:         business.StewardStatusLost,
+		deregistered: business.StewardStatusDeregistered,
+		revoked:      business.StewardStatusRevoked,
+	})
+	return active, lost, deregistered, revoked
+}
+
+// TestPostRunCommand_All_LeavesOutRetiredStewards: a run to "all" has a job and a
+// queue entry for the active and the lost steward only.
+func TestPostRunCommand_All_LeavesOutRetiredStewards(t *testing.T) {
+	server, manager, queue := setupRunServer(t, nil)
+	useServerFleetQuery(server)
+	active, lost, deregistered, revoked := seedOneStewardPerReach(t, server, "msp-a")
+	caller := runPrincipal("msp-a-admin", []string{"steward:execute-scripts"}, "msp-a")
+
+	devices := runJobDevices(t, server, manager, caller, "all", []string{active, lost})
+
+	assert.ElementsMatch(t, []string{active, lost}, devices)
+	assert.Len(t, queue.PeekForDevice(active), 1)
+	assert.Len(t, queue.PeekForDevice(lost), 1)
+	assert.Empty(t, queue.PeekForDevice(deregistered))
+	assert.Empty(t, queue.PeekForDevice(revoked))
+	assert.Equal(t, 2, queue.GetTotalQueueDepth())
+}
+
+// TestPostRunCommand_RetiredSteward_RunCompletesAndIDRefused: a deregistered steward
+// gets no job that would keep a run to "all" open, and naming it matches nothing.
+func TestPostRunCommand_RetiredSteward_RunCompletesAndIDRefused(t *testing.T) {
+	ctx := context.Background()
+	server, manager, queue := setupRunServer(t, nil)
+	useServerFleetQuery(server)
+	seedTenantTree(t, server)
+	st := wireSharedStewardStore(t, server)
+	active := seedStewardInStatus(t, server, st, "msp-a", business.StewardStatusActive)
+	deregistered := seedStewardInStatus(t, server, st, "msp-a", business.StewardStatusDeregistered)
+	assertFleetReports(t, server, map[string]business.StewardStatus{
+		active:       business.StewardStatusActive,
+		deregistered: business.StewardStatusDeregistered,
+	})
+	caller := runPrincipal("msp-a-admin", []string{"steward:execute-scripts"}, "msp-a")
+
+	rec := postRunCommand(t, server, caller, signedCommandBody(t, server, caller.ID, "id:"+deregistered, []string{deregistered}))
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	assert.Equal(t, "NO_TARGETS_MATCHED", codeOf(t, rec))
+	assertNoRunCreated(t, manager)
+	assert.Zero(t, queue.GetTotalQueueDepth())
+
+	rec = postRunCommand(t, server, caller, signedCommandBody(t, server, caller.ID, "all", []string{active}))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	runs, err := manager.ListRuns(ctx, "", 100, 0)
+	require.NoError(t, err)
+	require.Len(t, runs, 1)
+	jobs, err := manager.ListRunJobs(ctx, runs[0].RunID)
+	require.NoError(t, err)
+	require.Len(t, jobs, 1)
+	assert.Equal(t, active, jobs[0].DeviceID)
+
+	require.NoError(t, manager.RecordJobCompletion(ctx, runs[0].RunID, jobs[0].JobID, jobs[0].ExecutionID, false))
+	run, err := manager.GetRun(ctx, runs[0].RunID)
+	require.NoError(t, err)
+	assert.Equal(t, controllerrun.RunStatusCompleted, run.Status)
 }

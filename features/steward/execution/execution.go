@@ -159,6 +159,7 @@ func (g *genericConfigState) GetManagedFields() []string {
 	// and `tenant_id`; future modules may add their own) plumbs them in
 	// through resource.config and consumes them at Configure-time only.
 	excludedFields := map[string]bool{
+		"recursive":                true, // tells the file module's Set to create missing parents; never reported by its Get
 		"path":                     true, // resourceID, not state
 		"name":                     true, // resource identifier
 		"transport":                true, // module operational: which client to use

@@ -124,21 +124,21 @@ func (f *triggerSetupFixture) publish(t *testing.T, version string, preapproved 
 	f.publishVersion(t, vw)
 }
 
-// publishVersion stores vw (a version of the fixture workflow) in ts-msp-a and
-// tap-publishes it.
+// publishVersion stores vw (a version of the fixture workflow, or of the workflow vw
+// names) in ts-msp-a and tap-publishes it.
 func (f *triggerSetupFixture) publishVersion(t *testing.T, vw *workflow.VersionedWorkflow) {
 	t.Helper()
 	version := vw.SemanticVersion.String()
 	require.NoError(t, f.pub.store.StoreWorkflow(context.Background(), vw))
 	f.pub.nextSess++
 	sess := fmt.Sprintf("ts-sess-%d", f.pub.nextSess)
-	rec := f.pub.call(t, "begin", version, sess, tsMSPA, nil)
+	rec := f.pub.callNamed(t, vw.Name, "begin", version, sess, tsMSPA, nil)
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	var resp struct {
 		Data WorkflowPublishBeginResponse `json:"data"`
 	}
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
-	rec = f.pub.call(t, "finish", version, sess, tsMSPA, f.pub.assertion(t, resp.Data.Assertion.Response.Challenge.String(), 0x05))
+	rec = f.pub.callNamed(t, vw.Name, "finish", version, sess, tsMSPA, f.pub.assertion(t, resp.Data.Assertion.Response.Challenge.String(), 0x05))
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 }
 
@@ -264,6 +264,33 @@ func TestTriggerSetup_VersionRules(t *testing.T) {
 	var se *trigger.SetupError
 	require.ErrorAs(t, err, &se)
 	assert.Equal(t, "version_not_published", se.Reason)
+}
+
+// TestTriggerSetup_RepeatedTargetTermRefused: a trigger of a script's one-step workflow
+// whose stored targets repeat a single-value term is refused at set-up and not stored;
+// the same trigger with the term given once is set up.
+func TestTriggerSetup_RepeatedTargetTermRefused(t *testing.T) {
+	f := newRWTriggers(t)
+	ctx := ctxFor(f.person, publishTenant)
+	withTargets := func(targets string) *trigger.Trigger {
+		tr := setupTrigger("repeat", "1.0.0", nil)
+		tr.WorkflowName = f.name
+		tr.Variables = map[string]interface{}{"targets": targets, "param_zone": "eu"}
+		return tr
+	}
+
+	for _, targets := range []string{"os:linux os:windows", "web-01 name:web-02", "dna.role:a dna.role:a"} {
+		err := f.mgr.CreateTrigger(ctx, withTargets(targets))
+		require.ErrorIs(t, err, trigger.ErrSetupInvalid, targets)
+		var se *trigger.SetupError
+		require.ErrorAs(t, err, &se, targets)
+		assert.Equal(t, "inputs_invalid", se.Reason, targets)
+	}
+	list, err := f.mgr.ListTriggers(context.WithValue(context.Background(), ctxkeys.TenantID, publishTenant), nil)
+	require.NoError(t, err)
+	assert.Empty(t, list, "no refused trigger was stored")
+
+	require.NoError(t, f.mgr.CreateTrigger(ctx, withTargets("os:linux")))
 }
 
 func TestTriggerSetup_UpdateClaimAndRestart(t *testing.T) {

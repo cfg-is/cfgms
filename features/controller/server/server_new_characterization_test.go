@@ -346,6 +346,14 @@ func TestServernewChar_CertificateManager(t *testing.T) {
 		assert.NotNil(t, srv.signingMigrationSvc)
 	})
 
+	t.Run("enabled with a null server section", func(t *testing.T) {
+		cfg := servernewCharCertConfig(t)
+		cfg.Certificate.Server = nil
+
+		srv := servernewCharNewServer(t, cfg, logging.NewNoopLogger())
+		assert.NotNil(t, srv.certProvisioningService)
+	})
+
 	t.Run("enabled with custom validity days and common names", func(t *testing.T) {
 		cfg := servernewCharCertConfig(t)
 		// The custom names and validity apply when New mints the transport and
@@ -519,5 +527,15 @@ func TestServernewChar_RegionFailures(t *testing.T) {
 		assert.Nil(t, srv)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), `certificate architecture "unified" is no longer supported`)
+	})
+
+	t.Run("an external public API certificate source is refused", func(t *testing.T) {
+		cfg := servernewCharCertConfig(t)
+		cfg.Certificate.PublicAPI = &config.PublicAPICertConfig{Source: "external"}
+
+		srv, err := New(cfg, logging.NewNoopLogger())
+		assert.Nil(t, srv)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "certificate.public_api.source")
 	})
 }
