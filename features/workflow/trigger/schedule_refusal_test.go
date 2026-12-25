@@ -34,7 +34,8 @@ var refusedSchedules = []struct{ name, cron, zone, want string }{
 	{"a word in a field", "0 0 * JAN *", "", `month field: "JAN" is not a number`},
 	{"a time zone nobody knows", "0 2 * * *", "Mars/Olympus", `time zone "Mars/Olympus" is not known`},
 	{"the time zone of the node", "0 2 * * *", "Local", `time zone "Local" is that of a controller node`},
-	{"the time zone of the node by its file", "0 2 * * *", "localtime", `time zone "localtime" is that of a controller node`},
+	// Known only where the system has a file of that name; refused as unknown elsewhere (Windows).
+	{"the time zone of the node by its file", "0 2 * * *", "localtime", `time zone "localtime" is `},
 	{"a time zone that is a folder", "0 2 * * *", "America", `time zone "America" is not known`},
 }
 

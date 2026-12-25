@@ -196,8 +196,39 @@ func ScriptRunStoreContract(t *testing.T, store ScriptRunStore) {
 	require.NoError(t, err)
 	assert.True(t, closed, "the contract leaves no stale job behind")
 
+	t.Run("signature kind", func(t *testing.T) { signatureKindContract(t, store, suffix) })
 	t.Run("steward action kind", func(t *testing.T) { stewardActionContract(t, store) })
 	t.Run("terminal job is not rewritten", func(t *testing.T) { terminalJobContract(t, store) })
+}
+
+// signatureKindContract checks that the signature kind of a run round-trips through
+// GetRun and ListRuns, and that a run created without one reads back empty.
+func signatureKindContract(t *testing.T, store ScriptRunStore, suffix string) {
+	ctx := context.Background()
+	tenant := "tenant-sigkind-" + suffix
+	created := time.Now().UTC().Truncate(time.Millisecond)
+	kinds := map[string]string{
+		"sigkind-passkey-" + suffix:     RunSignatureKindPasskey,
+		"sigkind-certificate-" + suffix: RunSignatureKindCertificate,
+		"sigkind-none-" + suffix:        "",
+	}
+	i := 0
+	for runID, kind := range kinds {
+		i++
+		require.NoError(t, store.CreateRun(ctx, &ScriptRun{
+			RunID: runID, TenantID: tenant, CreatedBy: "alice", CreatedAt: created.Add(time.Duration(i) * time.Second),
+			Status: "pending", Kind: ScriptRunKindScript, JobCount: 1, SignatureKind: kind,
+		}))
+		got, err := store.GetRun(ctx, runID)
+		require.NoError(t, err)
+		assert.Equal(t, kind, got.SignatureKind, "GetRun reads back the signature kind of %s", runID)
+	}
+	listed, err := store.ListRuns(ctx, tenant, 10, 0)
+	require.NoError(t, err)
+	require.Len(t, listed, len(kinds))
+	for _, r := range listed {
+		assert.Equal(t, kinds[r.RunID], r.SignatureKind, "ListRuns reads back the signature kind of %s", r.RunID)
+	}
 }
 
 // unfinishedRunsContract proves ListUnfinishedRuns lists a running run of any kind
@@ -423,6 +454,15 @@ func apiAccessContract(t *testing.T, store ScriptRunStore, runID, open, terminal
 	assertJobCAS(t, true, "the latest command is restored", restore("cmd-b"), open, time.Time{})
 	assert.False(t, settledWithheld("cmd-b"), "a restored command no longer matches")
 	assert.True(t, settledWithheld("cmd-a"), "the command it replaced is the latest again")
+
+	assertJobCAS(t, true, "a second withheld command is recorded", record("cmd-b"), open, time.Time{})
+	assertJobCAS(t, true, "a third withheld command is recorded", record("cmd-c"), open, time.Time{})
+	assert.False(t, settledWithheld("cmd-a"), "a third withheld command drops the first")
+	assert.True(t, settledWithheld("cmd-b"), "the second still matches")
+	assertJobCAS(t, true, "the third command, not sent, is restored", restore("cmd-c"), open, time.Time{})
+	assert.True(t, settledWithheld("cmd-b"), "the command the unsent one replaced is the latest again")
+	assert.False(t, settledWithheld("cmd-c"), "the unsent command no longer matches")
+	assert.False(t, settledWithheld("cmd-a"), "the undo does not restore the older of the two commands kept before the attempt")
 
 	assertJobCAS(t, false, "a terminal job records nothing", record("cmd-c"), terminal, time.Time{})
 	assertJobCAS(t, false, "a terminal job is not settled", cas(store.SettleJobAPIAccess, "cmd-c"), terminal, time.Time{})
